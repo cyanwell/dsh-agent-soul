@@ -624,6 +624,7 @@ pub fn render_left_rail(
     ui.add_space(4.0);
 
     let hubs: &[(&str, &str, Color32)] = &[
+        ("themes", "主题", tp.accent_primary),
         ("vital", "体征", tp.accent_highlight),
         ("events", "事件", tp.semantic_warn),
         ("plugins", "插件工坊", tp.accent_secondary),

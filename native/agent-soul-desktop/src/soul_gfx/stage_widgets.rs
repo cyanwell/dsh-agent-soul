@@ -9,7 +9,7 @@
 //! 6. `paint_golden_dusk_audio_spectrum`（10 暖暮书斋：落日暖金音频微频谱柱阵）；
 //! 7. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令七曜卡片一眼可辨）。
 
-use crate::theme::{StageWidgetStyle, ThemePalette, palette};
+use crate::theme::{MotionMode, StageWidgetStyle, ThemePalette, active_theme_overrides, palette};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
     vec2,
@@ -321,6 +321,98 @@ pub fn paint_golden_dusk_audio_spectrum(
     }
 }
 
+/// 11 `GeminiStarcat`：绘制异色瞳星辉金×蔷薇粉双星轨、极光弧与四芒星徽（零豆腐块纯矢量，响应 `MotionMode`）。
+pub fn paint_starcat_constellation(
+    painter: &Painter,
+    rect: Rect,
+    gold: Color32,
+    rose: Color32,
+    lilac: Color32,
+    elapsed: f32,
+) {
+    if rect.width() < 56.0 || rect.height() < 28.0 {
+        return;
+    }
+    let motion = active_theme_overrides().motion_mode;
+    let eff_t = match motion {
+        MotionMode::Full => elapsed,
+        MotionMode::Reduced => elapsed * 0.25,
+        MotionMode::Off => 0.0,
+    };
+    let shimmer = if motion == MotionMode::Off {
+        0.72
+    } else {
+        0.58 + 0.42 * (eff_t * 2.2).sin().abs()
+    };
+
+    let clipped = painter.with_clip_rect(rect);
+    let anchor = pos2(rect.right() - 22.0, rect.top() + 18.0);
+    let r_outer = (rect.height() * 0.56).clamp(16.0, 44.0);
+    let r_inner = r_outer * 0.68;
+
+    // 1. 异色瞳双星轨极光细弧（金轨 + 蔷薇轨 + 丁香紫柔光桥弧）
+    let gold_arc = sample_arc(anchor, r_outer, PI * 0.58, PI * 1.06, 20);
+    let rose_arc = sample_arc(anchor, r_inner, PI * 0.48, PI * 0.96, 18);
+    let aura_arc = sample_arc(
+        anchor + vec2(-3.0, 2.0),
+        r_outer * 0.84,
+        PI * 0.64,
+        PI * 1.02,
+        14,
+    );
+    clipped.add(Shape::line(
+        aura_arc,
+        Stroke::new(1.6_f32, palette::with_alpha(lilac, (42.0 * shimmer) as u8)),
+    ));
+    clipped.add(Shape::line(
+        gold_arc,
+        Stroke::new(0.95_f32, palette::with_alpha(gold, (148.0 * shimmer) as u8)),
+    ));
+    clipped.add(Shape::line(
+        rose_arc,
+        Stroke::new(0.90_f32, palette::with_alpha(rose, (142.0 * shimmer) as u8)),
+    ));
+
+    // 2. 四芒星徽（纯凸双菱形拼接，任意 DPI 锐利零豆腐块）
+    let star_c = pos2(rect.right() - 18.0, rect.top() + 16.0);
+    let arm = (rect.height() * 0.14).clamp(5.0, 9.0);
+    let waist = (arm * 0.28).max(1.5);
+    let star_col = palette::mix_color(gold, rose, 0.28, (220.0 * shimmer) as u8);
+    let vert_diamond = vec![
+        pos2(star_c.x, star_c.y - arm),
+        pos2(star_c.x + waist, star_c.y),
+        pos2(star_c.x, star_c.y + arm),
+        pos2(star_c.x - waist, star_c.y),
+    ];
+    let horiz_diamond = vec![
+        pos2(star_c.x - arm, star_c.y),
+        pos2(star_c.x, star_c.y - waist),
+        pos2(star_c.x + arm, star_c.y),
+        pos2(star_c.x, star_c.y + waist),
+    ];
+    clipped.circle_filled(star_c, arm * 1.15, palette::with_alpha(lilac, (30.0 * shimmer) as u8));
+    clipped.add(Shape::convex_polygon(vert_diamond, star_col, Stroke::NONE));
+    clipped.add(Shape::convex_polygon(horiz_diamond, star_col, Stroke::NONE));
+    clipped.circle_filled(star_c, 1.4, Color32::from_rgba_unmultiplied(246, 244, 255, 235));
+
+    // 3. 异色双伴星节点（星辉金 & 蔷薇粉）
+    let drift = if motion == MotionMode::Off {
+        0.0
+    } else {
+        (eff_t * 0.85).sin() * 0.06
+    };
+    let p_gold = pos2(
+        anchor.x + (PI * 0.88 + drift).cos() * r_outer,
+        anchor.y + (PI * 0.88 + drift).sin() * r_outer,
+    );
+    let p_rose = pos2(
+        anchor.x + (PI * 0.66 - drift).cos() * r_inner,
+        anchor.y + (PI * 0.66 - drift).sin() * r_inner,
+    );
+    clipped.circle_filled(p_gold, 1.8, palette::with_alpha(gold, (195.0 * shimmer) as u8));
+    clipped.circle_filled(p_rose, 1.8, palette::with_alpha(rose, (195.0 * shimmer) as u8));
+}
+
 /// 为重点卡片（如工作台页头 `workspace_header` 与皮肤预览卡）绘制克制雅致的当前皮肤签名微饰。
 pub fn paint_card_theme_ornament(
     painter: &Painter,
@@ -393,6 +485,16 @@ pub fn paint_card_theme_ornament(
             }
         }
         StageWidgetStyle::SpatialAstralHalo => {}
+        StageWidgetStyle::StarcatConstellation => {
+            paint_starcat_constellation(
+                painter,
+                rect,
+                tp.accent_primary,
+                tp.accent_secondary,
+                tp.accent_highlight,
+                elapsed,
+            );
+        }
     }
 }
 

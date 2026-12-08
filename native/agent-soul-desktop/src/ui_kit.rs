@@ -527,8 +527,11 @@ fn build_themed_control_surface_shapes(
             }
         }
 
-        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋：通透精致圆角玻璃，克制光晕去浑浊 ──
-        ThemeId::SpatialAstralStudy | ThemeId::AbyssalBiolume | ThemeId::GoldenDuskStudy => {
+        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘：通透精致圆角玻璃，克制光晕去浑浊 ──
+        ThemeId::SpatialAstralStudy
+        | ThemeId::AbyssalBiolume
+        | ThemeId::GoldenDuskStudy
+        | ThemeId::GeminiStarcat => {
             let default_r = if tp.id == ThemeId::SpatialAstralStudy {
                 (rect.height() * 0.5).min(14.0)
             } else {
@@ -1704,6 +1707,9 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GoldenDuskStudy => {
             palette::mix_color(tp.accent_primary, tp.accent_warm, 0.42, 255)
         }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
+        }
     };
     let tl_alpha = if is_light {
         (14.0 + 6.0 * breath_a).round() as u8
@@ -1743,6 +1749,9 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GoldenDuskStudy => {
             palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.40, 255)
         }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.44, 255)
+        }
     };
     let br_alpha = if is_light {
         (12.0 + 5.0 * breath_b).round() as u8
@@ -1780,6 +1789,9 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GoldenDuskStudy => {
             palette::mix_color(tp.accent_highlight, tp.accent_warm, 0.36, 255)
         }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.38, 255)
+        }
     };
     let tr_alpha = if is_light {
         (9.0 + 4.0 * breath_c).round() as u8
@@ -1816,6 +1828,9 @@ pub fn paint_ambient_panel_backdrop(
         }
         ThemeId::GoldenDuskStudy => {
             palette::mix_color(tp.accent_warm, tp.accent_secondary, 0.30, 255)
+        }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.36, 255)
         }
     };
     let bl_alpha = if is_light {
@@ -2137,8 +2152,11 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
             st.blur_layer = soul_gfx::BlurSourceLayer::None;
             shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
         }
-        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋：通透圆角玻璃托盘
-        ThemeId::SpatialAstralStudy | ThemeId::AbyssalBiolume | ThemeId::GoldenDuskStudy => {
+        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘：通透圆角玻璃托盘
+        ThemeId::SpatialAstralStudy
+        | ThemeId::AbyssalBiolume
+        | ThemeId::GoldenDuskStudy
+        | ThemeId::GeminiStarcat => {
             let eff_r = radius.clamp(0.0, rect.height() * 0.5);
             let r_u8 = eff_r.round() as u8;
             let cr = CornerRadius::same(r_u8);

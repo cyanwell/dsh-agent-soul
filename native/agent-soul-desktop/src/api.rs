@@ -29,7 +29,8 @@ use crate::models::{
     CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
     CognitiveTimelineResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
-    ToolOutputResponse,
+    ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeOverridesRemoteDto,
+    ThemesCatalogResponse, ToolOutputResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -382,6 +383,10 @@ pub enum ApiExtEvent {
     CognitiveQuery(Result<CognitiveQueryResponse, String>),
     CognitiveTimeline(Result<CognitiveTimelineResponse, String>),
     CognitiveFeedback(Result<CognitiveFeedbackResponse, String>),
+
+    // ── 11. v2.4 主题中心可选在线同步 (/api/themes & /api/themes/active) ──
+    ThemesCatalog(Result<ThemesCatalogResponse, String>),
+    ThemeSynced(Result<ThemeActiveSyncResponse, String>),
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -4116,6 +4121,56 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveFeedback(res));
+        });
+    }
+
+    // ── 11. v2.4 主题中心可选在线同步 (/api/themes & POST /api/themes/active) ──
+
+    /// 拉取远端主题目录与当前激活状态（`GET /api/themes`，离线失败静默透传 Err）。
+    #[allow(dead_code)]
+    pub fn fetch_themes(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<ThemesCatalogResponse>(
+                &cfg,
+                Method::GET,
+                "/api/themes",
+                None,
+                Duration::from_secs(4),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemesCatalog(res));
+        });
+    }
+
+    /// 将当前激活主题与 5 轴覆写异步同步至 Core `POST /api/themes/active`（离线时静默失败，本地 `desktop-prefs.json` 仍为权威）。
+    pub fn set_active_theme_remote(
+        &self,
+        theme_id: crate::theme::ThemeId,
+        overrides: &crate::theme::ThemeOverrides,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let req_payload = ThemeActiveSyncRequest {
+            active_theme_id: theme_id.as_str().to_string(),
+            overrides: ThemeOverridesRemoteDto::from_local(overrides),
+            reset_overrides: None,
+            sync_stage_mode: None,
+        };
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeActiveSyncResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/active",
+                Some(body),
+                Duration::from_secs(4),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
         });
     }
 }

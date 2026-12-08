@@ -7934,6 +7934,139 @@ pub struct CognitiveFeedbackResponse {
     pub error: Option<String>,
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.4 主题中心可选在线同步 DTO (/api/themes & POST /api/themes/active)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 面向 7310 `/api/themes/active` 的 5 轴覆写传输对象（`surfaceStyle` 严格使用 kebab-case 对齐 `themes.mjs`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeOverridesRemoteDto {
+    #[serde(default)]
+    pub palette_theme_id: Option<String>,
+    #[serde(default)]
+    pub backdrop_mode: Option<String>,
+    #[serde(default)]
+    pub backdrop_opacity: Option<f32>,
+    #[serde(default)]
+    pub surface_style: Option<String>,
+    #[serde(default)]
+    pub glass_blur_px: Option<u8>,
+    #[serde(default)]
+    pub motion_mode: Option<String>,
+    #[serde(default)]
+    pub font_scale: Option<f32>,
+    #[serde(default = "default_true_theme_sync")]
+    pub sync_avatar_on_theme_change: bool,
+}
+
+fn default_true_theme_sync() -> bool {
+    true
+}
+
+impl ThemeOverridesRemoteDto {
+    pub fn from_local(ov: &crate::theme::ThemeOverrides) -> Self {
+        let clean = ov.clone().sanitized();
+        let backdrop_mode = match clean.backdrop_mode {
+            crate::theme::BackdropMode::Image => "image",
+            crate::theme::BackdropMode::Ambient => "ambient",
+            crate::theme::BackdropMode::Minimal => "minimal",
+            crate::theme::BackdropMode::None => "none",
+        };
+        let surface_style = clean.surface_style.map(|s| match s {
+            crate::theme::SurfaceStyleOverride::Glass => "glass".to_string(),
+            crate::theme::SurfaceStyleOverride::LiquidGlass => "liquid-glass".to_string(),
+            crate::theme::SurfaceStyleOverride::Paper => "paper".to_string(),
+            crate::theme::SurfaceStyleOverride::Chamfer => "chamfer".to_string(),
+            crate::theme::SurfaceStyleOverride::Bookmark => "bookmark".to_string(),
+            crate::theme::SurfaceStyleOverride::DoubleRim => "double-rim".to_string(),
+            crate::theme::SurfaceStyleOverride::Solid => "solid".to_string(),
+        });
+        let motion_mode = match clean.motion_mode {
+            crate::theme::MotionMode::Full => "full",
+            crate::theme::MotionMode::Reduced => "reduced",
+            crate::theme::MotionMode::Off => "off",
+        };
+        Self {
+            palette_theme_id: clean.palette_theme_id.map(|t| t.as_str().to_string()),
+            backdrop_mode: Some(backdrop_mode.to_string()),
+            backdrop_opacity: Some(clean.backdrop_opacity),
+            surface_style,
+            glass_blur_px: clean.glass_blur_px,
+            motion_mode: Some(motion_mode.to_string()),
+            font_scale: Some(clean.font_scale),
+            sync_avatar_on_theme_change: clean.sync_avatar_on_theme_change,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeActiveSyncRequest {
+    pub active_theme_id: String,
+    pub overrides: ThemeOverridesRemoteDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_overrides: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_stage_mode: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeRemoteState {
+    #[serde(default)]
+    pub active_theme_id: String,
+    #[serde(default)]
+    pub overrides: ThemeOverridesRemoteDto,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeSyncedAvatarInfo {
+    #[serde(default)]
+    pub synced: bool,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeActiveSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub synced_avatar: Option<ThemeSyncedAvatarInfo>,
+    #[serde(default)]
+    pub active_theme: Option<Value>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemesCatalogResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;

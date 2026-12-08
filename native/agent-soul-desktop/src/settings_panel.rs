@@ -74,11 +74,14 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "确认删除",
     "全部加入",
     "全部移除",
+    "主题中心",
+    "打开完整主题中心",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSubTab {
     ModelAndCore,
+    ThemeCenter,
     HostsAndWorkspaces,
     MobilePairing,
     SoulArk,
@@ -86,8 +89,9 @@ pub enum SettingsSubTab {
 }
 
 impl SettingsSubTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ModelAndCore,
+        Self::ThemeCenter,
         Self::HostsAndWorkspaces,
         Self::MobilePairing,
         Self::SoulArk,
@@ -97,6 +101,7 @@ impl SettingsSubTab {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::ModelAndCore => "模型与核心配置",
+            Self::ThemeCenter => "主题中心",
             Self::HostsAndWorkspaces => "5 大平台宿主接入 & 专属工作区",
             Self::MobilePairing => "手机配对与远程通道",
             Self::SoulArk => "灵魂方舟",
@@ -104,9 +109,21 @@ impl SettingsSubTab {
         }
     }
 
+    pub fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::ModelAndCore => "LLM 供应商、默认模型、Harness 步数与核心配置",
+            Self::ThemeCenter => "八曜旗舰画廊 · 实时试穿 · 五维混搭",
+            Self::HostsAndWorkspaces => "5 大平台宿主接入配置与联邦专属工作区",
+            Self::MobilePairing => "移动端 6 位配对码与远程通道授权管理",
+            Self::SoulArk => "零凭据泄露加密导出、校验与离线恢复",
+            Self::Notify => "桌面提示音与语音播报偏好配置",
+        }
+    }
+
     pub fn icon(self) -> IconKind {
         match self {
             Self::ModelAndCore => IconKind::Layers,
+            Self::ThemeCenter => IconKind::Sparkles,
             Self::HostsAndWorkspaces => IconKind::FederationMesh,
             Self::MobilePairing => IconKind::Lock,
             Self::SoulArk => IconKind::ArkShield,
@@ -118,6 +135,7 @@ impl SettingsSubTab {
         let tp = active_palette();
         match self {
             Self::ModelAndCore => tp.semantic_info,
+            Self::ThemeCenter => tp.accent_primary,
             Self::HostsAndWorkspaces => tp.semantic_ok,
             Self::MobilePairing => tp.accent_secondary,
             Self::SoulArk => tp.accent_highlight,
@@ -373,6 +391,11 @@ impl SettingsPanelState {
     /// 取出用户在设置页双主题画廊中选中的新主题，供 `main.rs` 统一热切换与持久化落盘。
     pub fn take_pending_theme_change(&mut self) -> Option<ThemeId> {
         self.pending_theme_change.take()
+    }
+
+    /// 切换设置面板至原生主题中心子页。
+    pub fn open_theme_center(&mut self) {
+        self.sub_tab = SettingsSubTab::ThemeCenter;
     }
 
     pub fn ensure_loaded(&mut self, api: &ApiHub) {
@@ -1297,7 +1320,7 @@ fn suggest_dpapi_key_ref(provider_id: &str) -> Option<String> {
     }
 }
 
-/// 渲染原生设置、5 大宿主一键接入与手机配对面板。
+/// 渲染原生设置、5 大宿主一键接入与手机配对面板（兼容无头自检与外部旧调用签名）。
 pub fn render_settings_panel(
     ui: &mut Ui,
     api: &ApiHub,
@@ -1305,8 +1328,35 @@ pub fn render_settings_panel(
     harnesses: Option<&HarnessesResponse>,
     elapsed: f32,
 ) {
+    let mut fallback_tc = crate::theme_center::ThemeCenterState::new(
+        active_theme(),
+        crate::theme::active_theme_overrides(),
+    );
+    let _ = render_settings_panel_with_theme_center(
+        ui,
+        api,
+        state,
+        harnesses,
+        &mut fallback_tc,
+        None,
+        elapsed,
+    );
+}
+
+/// 渲染原生设置面板并接管 `SettingsSubTab::ThemeCenter` 的旗舰主题中心动作输出。
+#[allow(clippy::too_many_arguments)]
+pub fn render_settings_panel_with_theme_center(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    harnesses: Option<&HarnessesResponse>,
+    theme_center: &mut crate::theme_center::ThemeCenterState,
+    theme_assets: Option<crate::theme_center::ThemeCenterAssets<'_>>,
+    elapsed: f32,
+) -> Option<crate::theme_center::ThemeCenterAction> {
     state.ensure_loaded(api);
     state.flush_pending_requests(api);
+    let mut theme_center_action = None;
 
     ScrollArea::vertical()
         .id_salt("settings_panel_main_scroll")
@@ -1316,7 +1366,7 @@ pub fn render_settings_panel(
             render_settings_header(ui, api, state, elapsed);
             ui.add_space(10.0);
 
-            // ── 3 子页暗玻璃分段切换器 ─────────────────────────────────────
+            // ── 子页暗玻璃分段切换器 ───────────────────────────────────────
             render_settings_subtabs(ui, api, state, elapsed);
             ui.add_space(12.0);
 
@@ -1353,6 +1403,15 @@ pub fn render_settings_panel(
             // ── 子页内容 ───────────────────────────────────────────────────
             match state.sub_tab {
                 SettingsSubTab::ModelAndCore => render_model_core_tab(ui, api, state, elapsed),
+                SettingsSubTab::ThemeCenter => {
+                    let tc_out = crate::theme_center::render_theme_center(
+                        ui,
+                        theme_center,
+                        theme_assets,
+                        elapsed,
+                    );
+                    theme_center_action = tc_out.action;
+                }
                 SettingsSubTab::HostsAndWorkspaces => {
                     render_hosts_workspaces_tab(ui, api, state, harnesses, elapsed)
                 }
@@ -1366,7 +1425,7 @@ pub fn render_settings_panel(
             ui.add_space(18.0);
         });
 
-    // 自定义供应商新建/编辑弹窗、删除确认弹窗与「同步模型」管理弹窗（全部遵循 active_palette 4 主题）
+    // 自定义供应商新建/编辑弹窗、删除确认弹窗与「同步模型」管理弹窗（全部遵循 active_palette 8 主题）
     if state.custom_form_open {
         render_custom_provider_modal(ui.ctx(), api, state, elapsed);
     }
@@ -1376,6 +1435,7 @@ pub fn render_settings_panel(
     if state.sync_modal_open {
         render_sync_models_modal(ui.ctx(), api, state, elapsed);
     }
+    theme_center_action
 }
 
 fn themed_modal_frame() -> Frame {
@@ -2272,13 +2332,14 @@ fn render_settings_subtabs(
                             text_col,
                         );
                     }
-                    if resp.clicked() {
+                    if resp.on_hover_text(tab.subtitle_zh()).clicked() {
                         state.sub_tab = tab;
                         match tab {
                             SettingsSubTab::ModelAndCore => {
                                 api.fetch_config();
                                 api.fetch_llm_providers();
                             }
+                            SettingsSubTab::ThemeCenter => {}
                             SettingsSubTab::HostsAndWorkspaces => {
                                 api.fetch_harnesses();
                                 api.fetch_federation_workspaces();
@@ -4720,13 +4781,14 @@ fn render_dual_theme_gallery_section(
                         ThemeId::SunlitConservatory => IconKind::VitalPulse,
                         ThemeId::AstrolabeLattice => IconKind::Galaxy,
                         ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
+                        ThemeId::GeminiStarcat => IconKind::Sparkles,
                     },
                     tp.accent_primary,
                     elapsed,
                 );
             }
             ui.label(
-                crate::ui_kit::bold_text("一母多相 · 七曜旗舰主题画廊", 16.0, tp.text_primary),
+                crate::ui_kit::bold_text("一母多相 · 八曜旗舰主题画廊", 16.0, tp.text_primary),
             );
             mini_badge(ui, cur.display_name(), tp.accent_secondary);
             ui.label(
@@ -4734,6 +4796,21 @@ fn render_dual_theme_gallery_section(
                     .size(11.0)
                     .color(tp.text_muted),
             );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    "打开完整主题中心",
+                    tp.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .on_hover_text("进入原生主题中心：八曜旗舰画廊、实时试穿与五维混搭微调")
+                .clicked()
+                {
+                    state.open_theme_center();
+                }
+            });
         });
         ui.add_space(10.0);
 
@@ -4870,6 +4947,18 @@ fn render_theme_world_card(
                 tpal.accent_primary,
                 tpal.accent_secondary,
                 tpal.accent_warm,
+            ],
+        ),
+        ThemeId::GeminiStarcat => (
+            "11 Gemini 星语猫娘 · Starcat",
+            "深午夜蓝星穹 · 异色瞳星辉金×蔷薇粉 · 极光双细线",
+            "联动星穹旗舰风：深午夜蓝星海表面搭配异色瞳星辉金与蔷薇粉双核强调、极光双细线与四芒星徽。",
+            IconKind::Sparkles,
+            [
+                tpal.surface_0,
+                tpal.accent_primary,
+                tpal.accent_secondary,
+                tpal.accent_highlight,
             ],
         ),
     };

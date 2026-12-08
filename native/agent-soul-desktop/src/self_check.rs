@@ -30,6 +30,7 @@ use crate::theme::{
     build_visuals_for, glass_card_frame, metric_tile, set_active_theme, status_pill,
     verify_all_themes_wcag_compliance, wcag_contrast_ratio, ThemeId,
 };
+use crate::theme_center::THEME_CENTER_UI_LABELS;
 #[cfg(test)]
 use crate::theme::palette;
 use crate::ui_kit::{
@@ -337,7 +338,7 @@ fn check_visuals_light_contrast(v: &egui::Visuals) -> bool {
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 一母多相七曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
+    // 1. 一母多相八曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
     let visuals = build_dark_visuals();
     let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
     let v_celadon = build_visuals_for(ThemeId::NeoCeladonEditorial);
@@ -346,6 +347,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let v_sunlit = build_visuals_for(ThemeId::SunlitConservatory);
     let v_astrolabe = build_visuals_for(ThemeId::AstrolabeLattice);
     let v_dusk = build_visuals_for(ThemeId::GoldenDuskStudy);
+    let v_starcat = build_visuals_for(ThemeId::GeminiStarcat);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
@@ -354,12 +356,13 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == ThemeId::default().palette().surface_0
         && visuals.window_fill == ThemeId::default().palette().surface_1
-        && ThemeId::ALL.len() == 7
+        && ThemeId::ALL.len() == 8
         && check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
         && check_visuals_dark_luma(&v_astrolabe)
         && check_visuals_dark_luma(&v_dusk)
+        && check_visuals_dark_luma(&v_starcat)
         && check_visuals_light_contrast(&v_celadon)
         && check_visuals_light_contrast(&v_sunlit)
         && wcag_res.is_ok()
@@ -372,7 +375,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ok: theme_ok,
         detail: match wcag_res {
             Ok(()) => format!(
-                "7 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1), WCAG 2.1 gate PASS"
+                "8 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1), WCAG 2.1 gate PASS"
             ),
             Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
         },
@@ -510,6 +513,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let widgets_theme_ok = check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_whale)
         && check_visuals_dark_luma(&v_monolith)
+        && check_visuals_dark_luma(&v_starcat)
         && check_visuals_light_contrast(&v_celadon);
     checks.push(CheckEntry {
         name: "ui_kit_no_tofu_and_dark_widgets",
@@ -539,7 +543,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .unwrap_or((0, 0));
     let tabs_parity_ok = WorkspaceTab::ALL.len() == 7
         && PluginsHubSubTab::ALL.len() == 3
-        && SettingsSubTab::ALL.len() == 5;
+        && SettingsSubTab::ALL.len() == 6;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
         .chain(WorkspaceTab::PLUGIN_TABS.iter())
@@ -560,6 +564,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SETTINGS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && THEME_CENTER_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SOULRIG_STAGE_UI_LABELS
@@ -965,7 +972,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 7);
+        assert_eq!(ThemeId::ALL.len(), 8);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -1347,6 +1354,12 @@ mod tests {
                 "settings_panel.rs 标签含易乱码符号: {label}"
             );
         }
+        for label in THEME_CENTER_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "theme_center.rs 标签含易乱码符号: {label}"
+            );
+        }
         for label in SOULRIG_STAGE_UI_LABELS {
             assert!(
                 check_text_no_tofu_symbols(label),
@@ -1354,8 +1367,8 @@ mod tests {
             );
         }
 
-        // 2. 官方应用图标与 10/10 双世界自检全量通过校验
-        assert_eq!(SettingsSubTab::ALL.len(), 5);
+        // 2. 官方应用图标与 11/11 双世界自检全量通过校验
+        assert_eq!(SettingsSubTab::ALL.len(), 6);
         let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
         assert!(icon.width >= 64 && icon.height >= 64);
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
@@ -1732,10 +1745,10 @@ mod tests {
 
     #[test]
     fn test_20_flagship_four_themes_manifest_and_ten_motions_contract() {
-        // 1. 7 套视觉主题闭环循环与短名/ID 往返
+        // 1. 8 套视觉主题闭环循环与短名/ID 往返
         let mut cur = ThemeId::AstralLiquidGlass;
         let mut seen = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..ThemeId::COUNT {
             assert_eq!(ThemeId::from_str_id(cur.as_str()), cur);
             assert!(check_text_no_tofu_symbols(cur.display_name()));
             assert!(check_text_no_tofu_symbols(cur.short_label_zh()));
@@ -1743,7 +1756,7 @@ mod tests {
             cur = cur.next();
         }
         assert_eq!(cur, ThemeId::AstralLiquidGlass);
-        assert_eq!(seen.len(), 7);
+        assert_eq!(seen.len(), ThemeId::COUNT);
 
         // 2. 全部 13 项内置 SoulRig v4 3D 动作与 SkinInteractionManifest 4 区域合同
         assert_eq!(BUILTIN_MOTION_SPECS.len(), 13);
@@ -2036,7 +2049,7 @@ mod tests {
                 fname
             );
         }
-        assert_eq!(backdrops.len(), 7);
+        assert_eq!(backdrops.len(), ThemeId::COUNT);
 
         // 行为校验 3 (P1-3): 工作台三栏布局偏好向后兼容反序列化与往返
         let empty_default: WorkspaceLayoutPrefs =

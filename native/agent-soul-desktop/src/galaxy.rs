@@ -1,5 +1,8 @@
 use crate::models::{HarnessesResponse, HealthResponse, StatusLayer, StatusResponse};
-use crate::theme::{active_palette, active_theme, ThemeId, ThemePalette};
+use crate::theme::{
+    active_palette, active_theme, active_theme_overrides, BackdropMode, MotionMode, ThemeId,
+    ThemePalette,
+};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -122,6 +125,14 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0x5E, 0xDB, 0xA8),        // 暮林薄荷
                 Self::Events => Color32::from_rgb(0xFF, 0x8C, 0x69),     // 余晖暖橙
             },
+            ThemeId::GeminiStarcat => match self {
+                Self::Echo => Color32::from_rgb(0x9B, 0xB6, 0xFF),       // 星穹冰蓝
+                Self::Vital => Color32::from_rgb(0x5C, 0xE6, 0xC8),      // 星辉翡翠
+                Self::Capability => Color32::from_rgb(0xF6, 0xC8, 0x6E), // 异色瞳星辉金
+                Self::Archive => Color32::from_rgb(0xC7, 0xA6, 0xFF),    // 极光丁香紫
+                Self::Ops => Color32::from_rgb(0xF5, 0x9A, 0xC2),        // 异色瞳蔷薇粉
+                Self::Events => Color32::from_rgb(0xFF, 0x8A, 0xA8),     // 星尘绯红
+            },
         }
     }
 }
@@ -239,6 +250,12 @@ pub fn render_galaxy_stage(
 ) -> Option<GalaxyDimension> {
     let cur_theme = active_theme();
     let tp = active_palette();
+    let overrides = active_theme_overrides();
+    let elapsed = match overrides.motion_mode {
+        MotionMode::Full => elapsed,
+        MotionMode::Reduced => elapsed * 0.25,
+        MotionMode::Off => 0.0,
+    };
 
     let avail = ui.available_rect_before_wrap();
     let (rect, response) = ui.allocate_exact_size(avail.size(), Sense::click());
@@ -425,10 +442,12 @@ pub fn render_galaxy_stage(
         || hovered_idx.is_some()
         || core_hovered
         || (zoom > 0.01 && zoom < 0.99);
-    let delay = if !focused {
+    let delay = if !focused || (overrides.motion_mode == MotionMode::Off && !active_60fps) {
         std::time::Duration::from_millis(500)
     } else if active_60fps {
         std::time::Duration::from_millis(16)
+    } else if overrides.motion_mode == MotionMode::Reduced {
+        std::time::Duration::from_millis(66)
     } else {
         std::time::Duration::from_millis(33)
     };
@@ -510,40 +529,51 @@ fn draw_deep_space_backdrop(
 ) {
     let is_whale = theme == ThemeId::DeepSeekWhale;
     let is_light = theme.is_light();
+    let overrides = active_theme_overrides();
+    let bg_opacity = overrides.backdrop_opacity.clamp(0.0, 1.0);
     // 底层曜石 / 深海 / 星穹月光 / 月白宣纸底色
     painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
 
-    // 四界专属 2048×1152 高定舞台背景（按 cover 居中裁切，零拉伸变形；浅色宣纸清爽通透、碳黑零偏色）
-    if let Some(bg) = telemetry.nebula_bg {
-        let uv = cover_uv(rect, bg.size_vec2());
-        let bg_alpha = if is_light {
-            165
-        } else if is_whale {
-            156
-        } else if theme == ThemeId::KineticMonolith {
-            150
-        } else {
-            172
-        };
-        painter.image(
-            bg.id(),
-            rect,
-            uv,
-            Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
-        );
-        let veil = match theme {
-            ThemeId::AbyssalBiolume => Color32::from_rgba_unmultiplied(5, 12, 24, 108),
-            ThemeId::ObsidianPrism => Color32::from_rgba_unmultiplied(6, 7, 8, 122),
-            ThemeId::NeoCeladonEditorial => Color32::from_rgba_unmultiplied(245, 243, 238, 96),
-            ThemeId::SunlitConservatory => Color32::from_rgba_unmultiplied(251, 248, 241, 96),
-            ThemeId::SpatialAstralStudy => Color32::from_rgba_unmultiplied(7, 9, 15, 104),
-            ThemeId::AstrolabeLattice => Color32::from_rgba_unmultiplied(8, 13, 26, 110),
-            ThemeId::GoldenDuskStudy => Color32::from_rgba_unmultiplied(22, 13, 20, 108),
-        };
-        painter.rect_filled(rect, CornerRadius::ZERO, veil);
+    if overrides.backdrop_mode == BackdropMode::None {
+        draw_edge_vignette(painter, rect, tp);
+        return;
     }
 
-    // 大气散射柔云（七曜自适应）
+    // 八曜专属 2048×1152 高定舞台背景（按 cover 居中裁切，零拉伸变形；尊重 backdrop_mode 与 backdrop_opacity）
+    if overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01 {
+        if let Some(bg) = telemetry.nebula_bg {
+            let uv = cover_uv(rect, bg.size_vec2());
+            let base_alpha = if is_light {
+                165.0
+            } else if is_whale {
+                156.0
+            } else if theme == ThemeId::KineticMonolith {
+                150.0
+            } else {
+                172.0
+            };
+            let bg_alpha = (base_alpha * bg_opacity).round().clamp(0.0, 255.0) as u8;
+            painter.image(
+                bg.id(),
+                rect,
+                uv,
+                Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha),
+            );
+            let veil = match theme {
+                ThemeId::AbyssalBiolume => Color32::from_rgba_unmultiplied(5, 12, 24, 108),
+                ThemeId::ObsidianPrism => Color32::from_rgba_unmultiplied(6, 7, 8, 122),
+                ThemeId::NeoCeladonEditorial => Color32::from_rgba_unmultiplied(245, 243, 238, 96),
+                ThemeId::SunlitConservatory => Color32::from_rgba_unmultiplied(251, 248, 241, 96),
+                ThemeId::SpatialAstralStudy => Color32::from_rgba_unmultiplied(7, 9, 15, 104),
+                ThemeId::AstrolabeLattice => Color32::from_rgba_unmultiplied(8, 13, 26, 110),
+                ThemeId::GoldenDuskStudy => Color32::from_rgba_unmultiplied(22, 13, 20, 108),
+                ThemeId::GeminiStarcat => Color32::from_rgba_unmultiplied(6, 9, 24, 102),
+            };
+            painter.rect_filled(rect, CornerRadius::ZERO, veil);
+        }
+    }
+
+    // 大气散射柔云（八曜自适应）
     let max_r = rect.width().max(rect.height()) * 0.62;
     let tp_stage = theme.palette();
     let tint = telemetry
@@ -558,16 +588,27 @@ fn draw_deep_space_backdrop(
         ThemeId::SpatialAstralStudy => Color32::from_rgb(0x18, 0x20, 0x32),
         ThemeId::AstrolabeLattice => Color32::from_rgb(0x14, 0x22, 0x42),
         ThemeId::GoldenDuskStudy => Color32::from_rgb(0x2E, 0x1B, 0x28),
+        ThemeId::GeminiStarcat => Color32::from_rgb(0x16, 0x1D, 0x42),
+    };
+    let scatter_scale = if overrides.backdrop_mode == BackdropMode::Minimal {
+        0.45
+    } else {
+        1.0
     };
     for i in (0..8).rev() {
         let t = i as f32 / 7.0;
         let r = max_r * (0.28 + t * 0.72);
         let falloff = (1.0 - t).powf(2.0);
         let col = lerp_color(tint, deep_scatter, t);
-        let a = (falloff * if is_whale { 18.0 } else { 14.0 }).round() as u8;
+        let a = (falloff * if is_whale { 18.0 } else { 14.0 } * scatter_scale).round() as u8;
         if a > 0 {
             painter.circle_filled(center, r, with_alpha(col, a));
         }
+    }
+
+    if overrides.backdrop_mode == BackdropMode::Minimal {
+        draw_edge_vignette(painter, rect, tp);
+        return;
     }
 
     // Theme B 专属：深海斜向钴蓝/海沫丁达尔水光束 + 远景柔和水波纹扩散晕

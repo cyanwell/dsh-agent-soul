@@ -41,6 +41,7 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "唤出透明悬浮桌宠",
     "收起透明悬浮桌宠",
     "同步遥测",
+    "打开主题中心 · 八曜旗舰与五维混搭",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +105,7 @@ pub enum PaletteCommand {
     ToggleFloatingCompanion,
     ToggleMiniCompanion,
     NewChat,
+    OpenThemeCenter,
     OpenSoulArk,
     SyncTelemetry,
     PlayMotion(&'static str),
@@ -458,6 +460,15 @@ impl CommandPaletteState {
                 IconKind::RefreshSync,
                 tp.accent_primary,
                 PaletteCommand::SyncTelemetry,
+            ),
+            (
+                "打开主题中心 · 八曜旗舰与五维混搭",
+                "八曜旗舰画廊 · 实时试穿 · 五维混搭 · WCAG 2.1 对比度检验",
+                "主题",
+                "主题中心 theme center 八曜 混搭 试穿 外观 皮肤 skin",
+                IconKind::Sparkles,
+                tp.accent_primary,
+                PaletteCommand::OpenThemeCenter,
             ),
             (
                 "灵魂方舟",
@@ -1043,6 +1054,7 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::SunlitConservatory => IconKind::VitalPulse,
         ThemeId::AstrolabeLattice => IconKind::Galaxy,
         ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
+        ThemeId::GeminiStarcat => IconKind::Sparkles,
     }
 }
 
@@ -1110,11 +1122,11 @@ mod tests {
             .iter()
             .any(|it| matches!(&it.cmd, PaletteCommand::SelectSession(id) if id == "sess-alpha")));
 
-        // 3. 七曜主题实时无闪预览与 Esc 回退
+        // 3. 八曜主题实时无闪预览与 Esc 回退
         st.query.clear();
         st.category = PaletteCategory::Themes;
         let theme_items = st.build_items(&data);
-        assert_eq!(theme_items.len(), 7);
+        assert_eq!(theme_items.len(), ThemeId::COUNT);
         let celadon_item = theme_items
             .iter()
             .find(|it| matches!(it.cmd, PaletteCommand::CommitTheme(ThemeId::NeoCeladonEditorial)))

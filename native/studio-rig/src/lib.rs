@@ -32,6 +32,7 @@ pub mod ik;
 pub mod ir;
 pub mod mesh;
 pub mod motion;
+pub mod multiview;
 pub mod physics;
 pub mod plugins;
 pub mod psd;
@@ -114,4 +115,13 @@ pub fn decompose_image_and_auto_rig(
     plugins: Option<&plugins::RigPluginHost>,
 ) -> Result<decompose::DecomposeOutput> {
     decompose::decompose_image_with_inpaint(image_bytes, cloud, options, plugins)
+}
+
+/// 便捷一键入口：将三视图设定图自动切分、侧面 3D 校准、背面真实纹理融合并产出 60–90 层 SoulRig v5。
+pub fn decompose_turnaround_and_auto_rig(
+    turnaround_image_bytes: &[u8],
+    options: &multiview::TurnaroundBuildOptions,
+    plugins: Option<&plugins::RigPluginHost>,
+) -> Result<multiview::TurnaroundBuildOutput> {
+    multiview::decompose_turnaround_v5(turnaround_image_bytes, options, plugins)
 }

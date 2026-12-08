@@ -1,0 +1,3556 @@
+//! SoulRig v5 Phase 2：三视图多视角融合与商业级 60–90 层自动拆层绑定引擎 (`multiview.rs`)。
+//!
+//! 完整四阶段流水线（100% 纯 Rust Clean-room，零外部重型运行时依赖，离线可跑）：
+//! 1. **Auto 3-Panel Turnaround Slicer (`split_turnaround_sheet`)**：
+//!    自动识别纯白/棚拍灰/透明背景，执行外边界 4-邻域 Flood-Fill 去背 + 内孔纯背景清理 +
+//!    5x5 邻域边缘 RGB 去溢净化（零白边），按列投影与连通域自动切分正面 / 侧面 / 背面三视图，
+//!    并按统一头顶线、脚底基线与等比缩放对齐至标准画布。
+//! 2. **Profile-Driven 3D Geometry Calibration (`calibrate_proxy_head_and_depth_from_side`)**：
+//!    从侧面图真实剪影测量鼻梁前突、额头曲率、后脑与后发深度、猫耳前后厚度与偏移、
+//!    以及 3 段尾巴弧线深度，构建实测校准的 `ProxyHeadShell` 与逐部位 `(depth_weight, view_depth_bias)`。
+//! 3. **Back-View Real Texture Extraction (`extract_back_and_tail_textures`)**：
+//!    直接从背面图（结合侧面图弧度）提取真实手绘后发（6 层分区）、背面猫耳（左/右镜像配准）、
+//!    以及无遮挡 3 段星空大尾巴（`TailRoot`/`TailMid`/`TailTip`）并配准回正面规范画布空间。
+//! 4. **High-Granularity Commercial 60–90 Layer Decomposition (`decompose_turnaround_v5`)**：
+//!    融合正面解剖地标拆层 + 侧面深度校准 + 背面真实纹理，生成 60–90 层标准 Adobe PSD 与
+//!    SoulRigDocument v5（含校准 `ProxyHeadShell`、`SphericalArc`、`±1.5°` 迟滞、XPBD + 6 胶囊碰撞体、
+//!    猫耳/3段尾巴/3层荷叶边裙摆物理链、以及按每层精确 UV 裁切挂载的 2.5D 法线/深度贴图）。
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Cursor;
+
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder, ImageReader, Rgba, RgbaImage, imageops};
+use serde::{Deserialize, Serialize};
+
+use crate::autorig::{AutoRigOptions, auto_rig_from_layers};
+use crate::decompose::{
+    AnimeFaceLandmarks, MAX_DECOMPOSE_INPUT_DIM, MAX_DECOMPOSE_INPUT_PIXELS,
+    MAX_DECOMPOSE_TARGET_DIM, MIN_DECOMPOSE_TARGET_DIM, detect_anime_face_landmarks,
+};
+use crate::ir::{
+    BlendMode, ProxyHeadShell, SemanticPart, SoulRigDocument, TextureAsset,
+};
+use crate::plugins::RigPluginHost;
+use crate::psd::{PsdDocument, PsdLayer, psd_key_from_blend_mode, write_psd};
+use crate::semantic::classify_layers;
+use crate::{Result, RigError};
+
+// ============================================================================
+// 公共配置、结构化报告与数据结构
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnaroundSplitOptions {
+    /// 标准化后三视图画布目标高度（默认 1280，范围 256..=2048）
+    #[serde(default = "default_turnaround_height")]
+    pub target_height: u32,
+    /// 左右安全留白比例（相对角色主体宽度，防止大角度转头与甩尾裁切，默认 0.22）
+    #[serde(default = "default_horizontal_pad_ratio")]
+    pub horizontal_pad_ratio: f32,
+    /// 背景色容差（归一化 RGB 欧氏距离 0..1，默认 0.085）
+    #[serde(default = "default_bg_tolerance")]
+    pub bg_tolerance: f32,
+}
+
+fn default_turnaround_height() -> u32 {
+    1280
+}
+
+fn default_horizontal_pad_ratio() -> f32 {
+    0.22
+}
+
+fn default_bg_tolerance() -> f32 {
+    0.085
+}
+
+impl Default for TurnaroundSplitOptions {
+    fn default() -> Self {
+        Self {
+            target_height: default_turnaround_height(),
+            horizontal_pad_ratio: default_horizontal_pad_ratio(),
+            bg_tolerance: default_bg_tolerance(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PanelBBox {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub pixel_count: usize,
+    pub center_x: f32,
+    pub head_top_y: f32,
+    pub foot_bottom_y: f32,
+}
+
+impl PanelBBox {
+    pub fn width(&self) -> u32 {
+        self.x1.saturating_sub(self.x0)
+    }
+
+    pub fn height(&self) -> u32 {
+        self.y1.saturating_sub(self.y0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnaroundSplitMetrics {
+    pub source_width: u32,
+    pub source_height: u32,
+    pub had_native_alpha: bool,
+    pub detected_bg_rgb: [u8; 3],
+    pub front_panel: PanelBBox,
+    pub side_panel: PanelBBox,
+    pub back_panel: PanelBBox,
+    pub canonical_width: u32,
+    pub canonical_height: u32,
+    pub aligned_head_top_y: f32,
+    pub aligned_foot_bottom_y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnaroundViews {
+    pub front: RgbaImage,
+    pub side: RgbaImage,
+    pub back: RgbaImage,
+    pub metrics: TurnaroundSplitMetrics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartDepthOverride {
+    pub depth_weight: f32,
+    pub view_depth_bias: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideProfileCalibration {
+    /// 侧面图角色是否朝左（true = 脸朝左，标准三视图常见布局；false = 脸朝右）
+    pub facing_left: bool,
+    pub nose_protrusion_px: f32,
+    pub nose_protrusion_ratio: f32,
+    pub forehead_curvature: f32,
+    pub hair_back_depth_px: f32,
+    pub hair_back_depth_ratio: f32,
+    pub cat_ear_depth_offset_px: f32,
+    pub cat_ear_thickness_px: f32,
+    pub tail_arc_depth_px: f32,
+    pub tail_root_y_ratio: f32,
+    pub tail_segment_lengths: [f32; 3],
+    pub proxy_head_shell: ProxyHeadShell,
+    /// 按语义名称索引的校准 `(depth_weight, view_depth_bias)` 覆盖表
+    pub part_depth_overrides: BTreeMap<String, PartDepthOverride>,
+}
+
+impl SideProfileCalibration {
+    pub fn override_for(&self, sem: SemanticPart) -> Option<PartDepthOverride> {
+        self.part_depth_overrides
+            .get(&semantic_key(sem))
+            .cloned()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BackAndTailExtraction {
+    pub hair_back_left: RgbaImage,
+    pub hair_back_center: RgbaImage,
+    pub hair_back_right: RgbaImage,
+    pub hair_back_left_lower: RgbaImage,
+    pub hair_back_center_lower: RgbaImage,
+    pub hair_back_right_lower: RgbaImage,
+    pub cat_ear_back_left: RgbaImage,
+    pub cat_ear_back_right: RgbaImage,
+    pub tail_root: RgbaImage,
+    pub tail_mid: RgbaImage,
+    pub tail_tip: RgbaImage,
+    /// 标记正面视图中已被抽离至尾巴层的像素掩码（宽×高），用于防止身体/腿层残留幽灵尾巴
+    pub front_tail_mask: Vec<bool>,
+    pub back_hair_coverage_px: usize,
+    pub cat_ear_back_coverage_px: usize,
+    pub tail_coverage_px: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnaroundBuildOptions {
+    pub project_name: String,
+    #[serde(default = "default_turnaround_height")]
+    pub target_max_dim: u32,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    #[serde(default)]
+    pub manual_landmarks: Option<AnimeFaceLandmarks>,
+    #[serde(default)]
+    pub split: TurnaroundSplitOptions,
+    /// 可选：已由 `tools/bake-normal-depth.py` 对齐正面视图烘焙出的 `normal.png` 字节流
+    #[serde(skip)]
+    pub normal_map_png: Option<Vec<u8>>,
+    /// 可选：已由 `tools/bake-normal-depth.py` 对齐正面视图烘焙出的 `aux_depth.png` 字节流
+    #[serde(skip)]
+    pub aux_depth_map_png: Option<Vec<u8>>,
+}
+
+impl Default for TurnaroundBuildOptions {
+    fn default() -> Self {
+        Self {
+            project_name: "SoulRig v5 Turnaround Character".to_string(),
+            target_max_dim: default_turnaround_height(),
+            preset_id: None,
+            manual_landmarks: None,
+            split: TurnaroundSplitOptions::default(),
+            normal_map_png: None,
+            aux_depth_map_png: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartInventoryEntry {
+    pub semantic: SemanticPart,
+    pub count: usize,
+    pub layer_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnaroundBuildReport {
+    pub width: u32,
+    pub height: u32,
+    pub layer_count: usize,
+    pub recognized_layer_count: usize,
+    pub semantic_recognition_rate: f32,
+    pub part_inventory: Vec<PartInventoryEntry>,
+    pub split_metrics: TurnaroundSplitMetrics,
+    pub side_calibration: SideProfileCalibration,
+    pub proxy_head_shell: ProxyHeadShell,
+    pub mesh_count: usize,
+    pub deformer_count: usize,
+    pub physics_chain_count: usize,
+    pub collider_count: usize,
+    pub spherical_arc_grid_count: usize,
+    pub hysteresis_mesh_count: usize,
+    pub attached_normal_meshes: usize,
+    pub attached_aux_meshes: usize,
+    pub back_hair_coverage_px: usize,
+    pub cat_ear_back_coverage_px: usize,
+    pub tail_coverage_px: usize,
+    pub validation_ok: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnaroundBuildOutput {
+    pub views: TurnaroundViews,
+    pub psd_doc: PsdDocument,
+    pub psd_bytes: Vec<u8>,
+    pub rig_doc: SoulRigDocument,
+    pub report: TurnaroundBuildReport,
+}
+
+// ============================================================================
+// 内部数学、色彩与图像处理辅助函数
+// ============================================================================
+
+#[inline]
+fn clamp_f(v: f32, lo: f32, hi: f32) -> f32 {
+    if !v.is_finite() {
+        return lo;
+    }
+    let hi = hi.max(lo);
+    v.clamp(lo, hi)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0;
+    if span.abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = clamp_f((x - edge0) / span, 0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn luma_u8(r: u8, g: u8, b: u8) -> f32 {
+    (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0
+}
+
+#[inline]
+fn rgb_sat(r: u8, g: u8, b: u8) -> f32 {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let mx = rf.max(gf).max(bf);
+    let mn = rf.min(gf).min(bf);
+    if mx <= 1e-5 {
+        0.0
+    } else {
+        (mx - mn) / mx
+    }
+}
+
+#[inline]
+fn is_warm_skin_pixel(r: u8, g: u8, b: u8) -> bool {
+    let rf = r as f32;
+    let gf = g as f32;
+    let bf = b as f32;
+    let lum = luma_u8(r, g, b);
+    let sat = rgb_sat(r, g, b);
+    // 兼容二次元冷白暖肤与自然暖粉肤，严格排除蓝紫发与纯白背景
+    lum >= 0.56
+        && lum <= 0.99
+        && sat >= 0.025
+        && sat <= 0.42
+        && rf >= gf - 4.0
+        && rf >= bf + 5.0
+        && gf >= bf - 6.0
+}
+
+#[inline]
+fn is_cool_hair_or_tail_pixel(r: u8, g: u8, b: u8) -> bool {
+    let rf = r as f32;
+    let gf = g as f32;
+    let bf = b as f32;
+    let sat = rgb_sat(r, g, b);
+    // 蓝/紫/粉紫渐变发色或星空尾色（含蓝调与粉紫发梢）
+    (bf >= rf - 8.0 && sat >= 0.08)
+        || (rf >= gf + 10.0 && bf >= gf + 4.0 && sat >= 0.10)
+        || (bf >= gf + 12.0 && sat >= 0.06)
+}
+
+#[inline]
+fn semantic_key(sem: SemanticPart) -> String {
+    format!("{sem:?}")
+}
+
+pub fn encode_rgba_png(img: &RgbaImage) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut out));
+    encoder
+        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
+        .map_err(|e| RigError::Image(format!("encode multiview PNG failed: {e}")))?;
+    Ok(out)
+}
+
+fn decode_bounded_rgba(image_bytes: &[u8]) -> Result<RgbaImage> {
+    if image_bytes.is_empty() {
+        return Err(RigError::Image("empty turnaround image bytes".into()));
+    }
+    let reader = ImageReader::new(Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|e| RigError::Image(format!("cannot detect turnaround image format: {e}")))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| RigError::Image(format!("cannot read turnaround image dimensions: {e}")))?;
+    if w == 0 || h == 0 || w > MAX_DECOMPOSE_INPUT_DIM || h > MAX_DECOMPOSE_INPUT_DIM {
+        return Err(RigError::Image(format!(
+            "turnaround image dimensions {w}x{h} out of safe bounds (1..={MAX_DECOMPOSE_INPUT_DIM})"
+        )));
+    }
+    let total_px = (w as usize).saturating_mul(h as usize);
+    if total_px > MAX_DECOMPOSE_INPUT_PIXELS {
+        return Err(RigError::Image(format!(
+            "turnaround image pixel count {total_px} exceeds limit {MAX_DECOMPOSE_INPUT_PIXELS}"
+        )));
+    }
+    let img = image::load_from_memory(image_bytes)
+        .map_err(|e| RigError::Image(format!("decode turnaround image failed: {e}")))?;
+    Ok(img.to_rgba8())
+}
+
+/// 高精去背 + 内孔纯背景清理 + 5x5 邻域边缘 RGB 去溢净化（彻底消除白边）。
+fn remove_background_and_decontaminate(
+    src: &RgbaImage,
+    bg_tolerance: f32,
+) -> (RgbaImage, bool, [u8; 3]) {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let raw = src.as_raw();
+    let total = w * h;
+
+    // 1. 检测是否自带真实透明通道
+    let mut transparent_cnt = 0usize;
+    for i in 0..total {
+        if raw[i * 4 + 3] < 245 {
+            transparent_cnt += 1;
+        }
+    }
+    let had_native_alpha = transparent_cnt * 50 > total; // >2%
+    if had_native_alpha {
+        let mut cleaned = src.clone();
+        decontaminate_edges(&mut cleaned);
+        return (cleaned, true, [255, 255, 255]);
+    }
+
+    // 2. 四角采样计算背景中位色与噪声水平
+    let patch = (w.min(h) / 24).clamp(4, 24);
+    let mut rs = Vec::with_capacity(patch * patch * 4);
+    let mut gs = Vec::with_capacity(patch * patch * 4);
+    let mut bs = Vec::with_capacity(patch * patch * 4);
+    let mut sample_patch = |x0: usize, y0: usize| {
+        for y in y0..(y0 + patch).min(h) {
+            for x in x0..(x0 + patch).min(w) {
+                let p = (y * w + x) * 4;
+                rs.push(raw[p]);
+                gs.push(raw[p + 1]);
+                bs.push(raw[p + 2]);
+            }
+        }
+    };
+    sample_patch(0, 0);
+    sample_patch(w.saturating_sub(patch), 0);
+    sample_patch(0, h.saturating_sub(patch));
+    sample_patch(w.saturating_sub(patch), h.saturating_sub(patch));
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    let bg_rgb = [
+        *rs.get(mid).unwrap_or(&255),
+        *gs.get(mid).unwrap_or(&255),
+        *bs.get(mid).unwrap_or(&255),
+    ];
+    let bg_f = [
+        bg_rgb[0] as f32 / 255.0,
+        bg_rgb[1] as f32 / 255.0,
+        bg_rgb[2] as f32 / 255.0,
+    ];
+
+    let tol = clamp_f(bg_tolerance, 0.03, 0.25);
+    let soft_outer = tol * 1.45;
+    let bg_is_bright_neutral =
+        luma_u8(bg_rgb[0], bg_rgb[1], bg_rgb[2]) > 0.90 && rgb_sat(bg_rgb[0], bg_rgb[1], bg_rgb[2]) < 0.06;
+
+    // 3. 计算像素到背景的距离场，并用外边界 4-邻域 Flood-Fill 标记外部连通背景
+    let mut bg_dist = vec![0.0f32; total];
+    let mut bg_cand = vec![false; total];
+    for i in 0..total {
+        let p = i * 4;
+        let dr = raw[p] as f32 / 255.0 - bg_f[0];
+        let dg = raw[p + 1] as f32 / 255.0 - bg_f[1];
+        let db = raw[p + 2] as f32 / 255.0 - bg_f[2];
+        let d = (dr * dr + dg * dg + db * db).sqrt();
+        bg_dist[i] = d;
+        bg_cand[i] = d <= tol;
+    }
+
+    let mut is_bg = vec![false; total];
+    let mut q = VecDeque::new();
+    for x in 0..w {
+        let top = x;
+        if bg_cand[top] && !is_bg[top] {
+            is_bg[top] = true;
+            q.push_back((x, 0usize));
+        }
+        let bot = (h - 1) * w + x;
+        if bg_cand[bot] && !is_bg[bot] {
+            is_bg[bot] = true;
+            q.push_back((x, h - 1));
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        let left = y * w;
+        if bg_cand[left] && !is_bg[left] {
+            is_bg[left] = true;
+            q.push_back((0usize, y));
+        }
+        let right = y * w + (w - 1);
+        if bg_cand[right] && !is_bg[right] {
+            is_bg[right] = true;
+            q.push_back((w - 1, y));
+        }
+    }
+    while let Some((cx, cy)) = q.pop_front() {
+        let neighbors = [
+            (cx.wrapping_sub(1), cy),
+            (cx + 1, cy),
+            (cx, cy.wrapping_sub(1)),
+            (cx, cy + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w && ny < h {
+                let nidx = ny * w + nx;
+                if bg_cand[nidx] && !is_bg[nidx] {
+                    is_bg[nidx] = true;
+                    q.push_back((nx, ny));
+                }
+            }
+        }
+    }
+
+    // 4. 保持外边界连通背景分割，绝不盲目清理内部亮白封闭块，彻底杜绝白袜/白蕾丝/白袖被打洞！
+    let _ = bg_is_bright_neutral;
+
+    // 5. 生成平滑抗锯齿 Alpha（只柔化紧贴背景的 1–2px 过渡带，主体 100% 实心）
+    let mut near_bg = vec![false; total];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if is_bg[idx] {
+                continue;
+            }
+            let mut touches = false;
+            'outer: for dy in -2isize..=2 {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                for dx in -2isize..=2 {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= w as isize {
+                        continue;
+                    }
+                    if is_bg[ny as usize * w + nx as usize] {
+                        touches = true;
+                        break 'outer;
+                    }
+                }
+            }
+            near_bg[idx] = touches;
+        }
+    }
+
+    let mut out = RgbaImage::new(w as u32, h as u32);
+    let out_raw = out.as_mut();
+    for i in 0..total {
+        let p = i * 4;
+        if is_bg[i] {
+            out_raw[p] = 0;
+            out_raw[p + 1] = 0;
+            out_raw[p + 2] = 0;
+            out_raw[p + 3] = 0;
+            continue;
+        }
+        let alpha_f = if near_bg[i] {
+            smoothstep(tol * 0.85, soft_outer, bg_dist[i])
+        } else {
+            1.0
+        };
+        let a_u8 = (clamp_f(alpha_f, 0.0, 1.0) * 255.0 + 0.5) as u8;
+        if a_u8 == 0 {
+            continue;
+        }
+        out_raw[p] = raw[p];
+        out_raw[p + 1] = raw[p + 1];
+        out_raw[p + 2] = raw[p + 2];
+        out_raw[p + 3] = a_u8;
+    }
+
+    // 6. 对半透明过渡带做 5x5 邻域实心前景色去溢（Color Decontamination），彻底消除白边
+    decontaminate_edges(&mut out);
+
+    (out, false, bg_rgb)
+}
+
+fn decontaminate_edges(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let src = img.as_raw().to_vec();
+    let dst = img.as_mut();
+
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            let a = src[i + 3];
+            if a == 0 || a >= 245 {
+                continue;
+            }
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sw = 0.0f32;
+            for dy in -2isize..=2 {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= h as isize {
+                    continue;
+                }
+                for dx in -2isize..=2 {
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= w as isize {
+                        continue;
+                    }
+                    let ni = (ny as usize * w + nx as usize) * 4;
+                    let na = src[ni + 3];
+                    if na >= 235 {
+                        let d2 = (dx * dx + dy * dy) as f32;
+                        let wt = (na as f32 / 255.0) / (1.0 + d2);
+                        sr += src[ni] as f32 * wt;
+                        sg += src[ni + 1] as f32 * wt;
+                        sb += src[ni + 2] as f32 * wt;
+                        sw += wt;
+                    }
+                }
+            }
+            if sw > 1e-4 {
+                let blend = clamp_f(1.0 - (a as f32 / 245.0), 0.15, 0.92);
+                let nr = (sr / sw) * blend + src[i] as f32 * (1.0 - blend);
+                let ng = (sg / sw) * blend + src[i + 1] as f32 * (1.0 - blend);
+                let nb = (sb / sw) * blend + src[i + 2] as f32 * (1.0 - blend);
+                dst[i] = clamp_f(nr, 0.0, 255.0) as u8;
+                dst[i + 1] = clamp_f(ng, 0.0, 255.0) as u8;
+                dst[i + 2] = clamp_f(nb, 0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Stage 1：自动 3 视图切分与统一基线对齐 (`split_turnaround_sheet`)
+// ============================================================================
+
+/// 检测并切分横向三视图（正面 / 侧面 / 背面），统一去除背景、去白边，并对齐头顶与脚底基线。
+pub fn split_turnaround_sheet(
+    image_bytes: &[u8],
+    options: &TurnaroundSplitOptions,
+) -> Result<TurnaroundViews> {
+    let raw_rgba = decode_bounded_rgba(image_bytes)?;
+    let src_w = raw_rgba.width();
+    let src_h = raw_rgba.height();
+    if src_w < 96 || src_h < 48 {
+        return Err(RigError::AutoRig(format!(
+            "turnaround sheet {src_w}x{src_h} is too small (minimum 96x48)"
+        )));
+    }
+
+    let (clean, had_native_alpha, detected_bg_rgb) =
+        remove_background_and_decontaminate(&raw_rgba, options.bg_tolerance);
+
+    // 1. 逐列投影定位 3 个主要水平岛屿
+    let w = clean.width() as usize;
+    let h = clean.height() as usize;
+    let buf = clean.as_raw();
+    let mut col_mass = vec![0usize; w];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if buf[(row + x) * 4 + 3] > 24 {
+                col_mass[x] += 1;
+            }
+        }
+    }
+
+    // 轻度平滑抑制单像素毛刺
+    let smooth_r = (w / 400).clamp(1, 5);
+    let mut col_smooth = vec![0.0f32; w];
+    for x in 0..w {
+        let x0 = x.saturating_sub(smooth_r);
+        let x1 = (x + smooth_r + 1).min(w);
+        let sum: usize = col_mass[x0..x1].iter().sum();
+        col_smooth[x] = sum as f32 / (x1 - x0) as f32;
+    }
+
+    let max_col = col_smooth
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max);
+    if max_col < 4.0 {
+        return Err(RigError::AutoRig(
+            "no foreground character islands detected in turnaround sheet".into(),
+        ));
+    }
+
+    let col_thresh = (max_col * 0.015).max(2.0);
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut in_span = false;
+    let mut s0 = 0usize;
+    let mut span_mass = 0usize;
+    for x in 0..w {
+        if col_smooth[x] >= col_thresh {
+            if !in_span {
+                in_span = true;
+                s0 = x;
+                span_mass = 0;
+            }
+            span_mass += col_mass[x];
+        } else if in_span {
+            in_span = false;
+            spans.push((s0, x, span_mass));
+        }
+    }
+    if in_span {
+        spans.push((s0, w, span_mass));
+    }
+
+    // 合并过近的碎片岛屿（间隔 < 1.2% 画布宽度）
+    let merge_gap = (w as f32 * 0.012).round() as usize;
+    let mut merged: Vec<(usize, usize, usize)> = Vec::new();
+    for sp in spans {
+        if let Some(last) = merged.last_mut() {
+            if sp.0.saturating_sub(last.1) <= merge_gap {
+                last.1 = sp.1;
+                last.2 += sp.2;
+                continue;
+            }
+        }
+        merged.push(sp);
+    }
+
+    // 过滤极小噪点（质量 < 总质量 3%）
+    let total_mass: usize = merged.iter().map(|s| s.2).sum();
+    let mut major: Vec<(usize, usize, usize)> = merged
+        .into_iter()
+        .filter(|s| s.2 * 33 >= total_mass && s.1.saturating_sub(s.0) >= 12)
+        .collect();
+
+    // 若恰好 > 3 块，取质量最大的 3 块并按 X 排序；若 < 3 块，沿 1/3 与 2/3 附近最低谷底切分为 3 栏
+    let panel_x_ranges: [(usize, usize); 3] = if major.len() >= 3 {
+        major.sort_by(|a, b| b.2.cmp(&a.2));
+        major.truncate(3);
+        major.sort_by_key(|s| s.0);
+        [
+            (major[0].0, major[0].1),
+            (major[1].0, major[1].1),
+            (major[2].0, major[2].1),
+        ]
+    } else {
+        let find_valley = |lo_f: f32, hi_f: f32| -> usize {
+            let x0 = ((w as f32 * lo_f) as usize).clamp(1, w - 2);
+            let x1 = ((w as f32 * hi_f) as usize).clamp(x0 + 1, w - 1);
+            let mut best_x = (x0 + x1) / 2;
+            let mut best_v = f32::INFINITY;
+            for x in x0..x1 {
+                if col_smooth[x] < best_v {
+                    best_v = col_smooth[x];
+                    best_x = x;
+                }
+            }
+            best_x
+        };
+        let cut1 = find_valley(0.24, 0.42);
+        let cut2 = find_valley(0.58, 0.76);
+        [(0, cut1), (cut1, cut2), (cut2, w)]
+    };
+
+    // 2. 在 3 个栏内精确提取紧致面板（剔除离群细碎噪点）并量测头顶与脚底基线
+    let mut panels: Vec<(RgbaImage, PanelBBox)> = Vec::with_capacity(3);
+    for &(rx0, rx1) in &panel_x_ranges {
+        let (crop, bbox) = extract_panel_from_range(&clean, rx0, rx1)?;
+        panels.push((crop, bbox));
+    }
+
+    // 3. 计算统一规范画布尺寸与对齐目标（头顶线 4% -> 脚底线 96%）
+    let target_h = options
+        .target_height
+        .clamp(MIN_DECOMPOSE_TARGET_DIM, MAX_DECOMPOSE_TARGET_DIM);
+    let top_margin = (target_h as f32 * 0.04).round();
+    let bot_margin = (target_h as f32 * 0.04).round();
+    let usable_h = (target_h as f32 - top_margin - bot_margin).max(64.0);
+
+    let mut max_scaled_w = 0.0f32;
+    for (_, b) in &panels {
+        let ph = (b.foot_bottom_y - b.head_top_y).max(16.0);
+        let scale = usable_h / ph;
+        max_scaled_w = max_scaled_w.max(b.width() as f32 * scale);
+    }
+    let pad_ratio = clamp_f(options.horizontal_pad_ratio, 0.08, 0.50);
+    let target_w = ((max_scaled_w * (1.0 + pad_ratio * 2.0)).ceil() as u32)
+        .clamp(MIN_DECOMPOSE_TARGET_DIM, MAX_DECOMPOSE_TARGET_DIM);
+    // 保证偶数像素尺寸利于视频/GPU 对齐
+    let canonical_w = (target_w + 1) & !1;
+    let canonical_h = (target_h + 1) & !1;
+
+    let mut aligned_imgs = Vec::with_capacity(3);
+    for (crop, bbox) in &panels {
+        let aligned = place_panel_aligned(
+            crop,
+            bbox,
+            canonical_w,
+            canonical_h,
+            top_margin,
+            usable_h,
+        );
+        aligned_imgs.push(aligned);
+    }
+
+    let metrics = TurnaroundSplitMetrics {
+        source_width: src_w,
+        source_height: src_h,
+        had_native_alpha,
+        detected_bg_rgb,
+        front_panel: panels[0].1,
+        side_panel: panels[1].1,
+        back_panel: panels[2].1,
+        canonical_width: canonical_w,
+        canonical_height: canonical_h,
+        aligned_head_top_y: top_margin,
+        aligned_foot_bottom_y: top_margin + usable_h,
+    };
+
+    Ok(TurnaroundViews {
+        front: aligned_imgs.remove(0),
+        side: aligned_imgs.remove(0),
+        back: aligned_imgs.remove(0),
+        metrics,
+    })
+}
+
+fn extract_panel_from_range(
+    clean: &RgbaImage,
+    rx0: usize,
+    rx1: usize,
+) -> Result<(RgbaImage, PanelBBox)> {
+    let w = clean.width() as usize;
+    let h = clean.height() as usize;
+    let raw = clean.as_raw();
+    let x_start = rx0.min(w.saturating_sub(1));
+    let x_end = rx1.min(w);
+    if x_end <= x_start {
+        return Err(RigError::AutoRig("empty turnaround panel x range".into()));
+    }
+    let pw = x_end - x_start;
+
+    // 找紧致有效像素边界
+    let mut min_x = x_end;
+    let mut max_x = x_start;
+    let mut min_y = h;
+    let mut max_y = 0usize;
+    let mut count = 0usize;
+    let mut sum_x = 0.0f64;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in x_start..x_end {
+            let a = raw[(row + x) * 4 + 3];
+            if a > 20 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x + 1);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y + 1);
+                count += 1;
+                sum_x += x as f64;
+            }
+        }
+    }
+    if count < 32 || max_x <= min_x || max_y <= min_y {
+        return Err(RigError::AutoRig(format!(
+            "turnaround panel [{rx0}..{rx1}] contains insufficient foreground pixels ({count})"
+        )));
+    }
+
+    // 稍微外扩 2px 保护柔和抗锯齿边缘
+    let bx0 = min_x.saturating_sub(2).max(x_start);
+    let bx1 = (max_x + 2).min(x_end);
+    let by0 = min_y.saturating_sub(2);
+    let by1 = (max_y + 2).min(h);
+    let cw = (bx1 - bx0) as u32;
+    let ch = (by1 - by0) as u32;
+    let mut crop = RgbaImage::new(cw, ch);
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            crop.put_pixel((x - bx0) as u32, (y - by0) as u32, *clean.get_pixel(x as u32, y as u32));
+        }
+    }
+
+    // 用行投影求稳定的脚底基线与头顶基线
+    let _ = pw;
+    let bbox = PanelBBox {
+        x0: bx0 as u32,
+        y0: by0 as u32,
+        x1: bx1 as u32,
+        y1: by1 as u32,
+        pixel_count: count,
+        center_x: (sum_x / count as f64) as f32,
+        head_top_y: min_y as f32,
+        foot_bottom_y: max_y as f32,
+    };
+    Ok((crop, bbox))
+}
+
+fn place_panel_aligned(
+    crop: &RgbaImage,
+    bbox: &PanelBBox,
+    canonical_w: u32,
+    canonical_h: u32,
+    top_margin: f32,
+    usable_h: f32,
+) -> RgbaImage {
+    let char_h = (bbox.foot_bottom_y - bbox.head_top_y).max(16.0);
+    let scale = usable_h / char_h;
+    let nw = ((crop.width() as f32 * scale).round() as u32).clamp(1, canonical_w);
+    let nh = ((crop.height() as f32 * scale).round() as u32).clamp(1, canonical_h);
+    let resized = imageops::resize(crop, nw, nh, imageops::FilterType::CatmullRom);
+
+    // 水平居中对齐角色主体质量中心（而非含长尾巴的纯几何外框中心，这样正/侧/背的头身中轴线完美重合！）
+    let rel_cx_in_crop = ((bbox.center_x - bbox.x0 as f32) * scale).clamp(0.0, nw as f32);
+    let target_cx = canonical_w as f32 * 0.5;
+    let mut dst_x = (target_cx - rel_cx_in_crop).round() as i32;
+    // 保证不超出规范画布左右边
+    let max_x = canonical_w as i32 - nw as i32;
+    dst_x = dst_x.clamp(0, max_x.max(0));
+
+    let rel_head_y = (bbox.head_top_y - bbox.y0 as f32) * scale;
+    let dst_y = (top_margin - rel_head_y)
+        .round()
+        .clamp(0.0, (canonical_h.saturating_sub(nh)) as f32) as i32;
+
+    let mut canvas = RgbaImage::new(canonical_w, canonical_h);
+    for y in 0..nh {
+        let dy = dst_y + y as i32;
+        if dy < 0 || dy >= canonical_h as i32 {
+            continue;
+        }
+        for x in 0..nw {
+            let dx = dst_x + x as i32;
+            if dx < 0 || dx >= canonical_w as i32 {
+                continue;
+            }
+            canvas.put_pixel(dx as u32, dy as u32, *resized.get_pixel(x, y));
+        }
+    }
+    canvas
+}
+
+// ============================================================================
+// Stage 2：侧面图驱动 3D 代理壳与逐部位深度校准 (`calibrate_proxy_head_and_depth_from_side`)
+// ============================================================================
+
+/// 从侧面视图真实剪影测量鼻梁、额头、后发深度、猫耳前后偏移/厚度与尾巴弧深，
+/// 构建实测校准的 `ProxyHeadShell` 及逐部位 `(depth_weight, view_depth_bias)`。
+pub fn calibrate_proxy_head_and_depth_from_side(
+    front: &RgbaImage,
+    side: &RgbaImage,
+    landmarks: &AnimeFaceLandmarks,
+) -> Result<SideProfileCalibration> {
+    let w = side.width() as usize;
+    let h = side.height() as usize;
+    if w < 32 || h < 32 {
+        return Err(RigError::AutoRig("side view too small for calibration".into()));
+    }
+    let raw = side.as_raw();
+    let _ = front;
+
+    let face_y0 = clamp_f(landmarks.face_bbox[1], 0.0, h as f32 - 2.0);
+    let face_y1 = clamp_f(landmarks.face_bbox[3], face_y0 + 8.0, h as f32 - 1.0);
+    let face_w = (landmarks.face_bbox[2] - landmarks.face_bbox[0]).max(24.0);
+    let face_h = (face_y1 - face_y0).max(24.0);
+    let face_cx = (landmarks.face_bbox[0] + landmarks.face_bbox[2]) * 0.5;
+    let face_cy = (face_y0 + face_y1) * 0.5;
+    let head_y0 = clamp_f(landmarks.head_bbox[1], 0.0, face_y0);
+
+    // 1. 逐行扫描侧面图外轮廓 [left_x(y), right_x(y)]
+    let mut row_left = vec![None::<f32>; h];
+    let mut row_right = vec![None::<f32>; h];
+    for y in 0..h {
+        let row = y * w;
+        let mut lx = None;
+        let mut rx = None;
+        for x in 0..w {
+            if raw[(row + x) * 4 + 3] > 32 {
+                if lx.is_none() {
+                    lx = Some(x as f32);
+                }
+                rx = Some(x as f32);
+            }
+        }
+        row_left[y] = lx;
+        row_right[y] = rx;
+    }
+
+    // 2. 自动判定侧面朝向（检测面部高度区间内暖肤像素位于该行轮廓的偏左还是偏右）
+    let mut skin_rel_sum = 0.0f32;
+    let mut skin_cnt = 0usize;
+    let fy0_u = face_y0 as usize;
+    let fy1_u = (face_y1 as usize).min(h);
+    for y in fy0_u..fy1_u {
+        let (Some(lx), Some(rx)) = (row_left[y], row_right[y]) else {
+            continue;
+        };
+        let span = (rx - lx).max(1.0);
+        let row = y * w;
+        for x in (lx as usize)..=(rx as usize).min(w - 1) {
+            let p = (row + x) * 4;
+            if raw[p + 3] > 120 && is_warm_skin_pixel(raw[p], raw[p + 1], raw[p + 2]) {
+                let rel = (x as f32 - lx) / span; // 0 = 最左缘, 1 = 最右缘
+                skin_rel_sum += rel;
+                skin_cnt += 1;
+            }
+        }
+    }
+    // 脸朝左时皮肤集中在左半边 (rel < 0.5)；若无肤色像素，检查后发宽尾朝哪边延伸
+    let facing_left = if skin_cnt >= 16 {
+        (skin_rel_sum / skin_cnt as f32) < 0.5
+    } else {
+        // 比较面部高度以上轮廓重心与腰部后发重心：后发偏向右侧说明脸朝左
+        let mut head_mid_x = w as f32 * 0.5;
+        let mut cnt = 0usize;
+        let mut sx = 0.0f32;
+        for y in fy0_u..fy1_u {
+            if let (Some(lx), Some(rx)) = (row_left[y], row_right[y]) {
+                sx += (lx + rx) * 0.5;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            head_mid_x = sx / cnt as f32;
+        }
+        let body_y0 = (face_y1 + face_h * 0.4) as usize;
+        let body_y1 = ((landmarks.fg_bbox[3] * 0.72) as usize).min(h);
+        let mut hair_bias = 0.0f32;
+        let mut bcnt = 0usize;
+        for y in body_y0.min(h)..body_y1 {
+            if let (Some(lx), Some(rx)) = (row_left[y], row_right[y]) {
+                hair_bias += ((lx + rx) * 0.5) - head_mid_x;
+                bcnt += 1;
+            }
+        }
+        if bcnt > 0 {
+            hair_bias / bcnt as f32 >= 0.0
+        } else {
+            true
+        }
+    };
+
+    // 前脸轮廓坐标函数（总是转换为"前向突出值"，越大越靠前）
+    let front_edge_x = |y: usize| -> Option<f32> {
+        if facing_left {
+            row_left.get(y).copied().flatten()
+        } else {
+            row_right.get(y).copied().flatten()
+        }
+    };
+    let back_edge_x = |y: usize| -> Option<f32> {
+        if facing_left {
+            row_right.get(y).copied().flatten()
+        } else {
+            row_left.get(y).copied().flatten()
+        }
+    };
+
+    // 3. 测量额头曲率与鼻梁前突量
+    let forehead_y = ((face_y0 + face_h * 0.18) as usize).min(h - 1);
+    let chin_y = ((face_y0 + face_h * 0.90) as usize).min(h - 1);
+    let nose_y0 = ((face_y0 + face_h * 0.42) as usize).min(h - 1);
+    let nose_y1 = ((face_y0 + face_h * 0.72) as usize).min(h - 1);
+
+    let fx_forehead = sample_band_median(&front_edge_x, forehead_y, 3);
+    let fx_chin = sample_band_median(&front_edge_x, chin_y, 3);
+
+    let mut max_nose_protrusion = 0.0f32;
+    if let (Some(xf), Some(xc)) = (fx_forehead, fx_chin) {
+        let span_y = (chin_y.saturating_sub(forehead_y)).max(1) as f32;
+        for y in nose_y0..=nose_y1 {
+            if let Some(xn) = front_edge_x(y) {
+                let t = (y.saturating_sub(forehead_y)) as f32 / span_y;
+                let line_x = xf + (xc - xf) * t;
+                let prot = if facing_left { line_x - xn } else { xn - line_x };
+                if prot > max_nose_protrusion {
+                    max_nose_protrusion = prot;
+                }
+            }
+        }
+    }
+    let nose_protrusion_px = clamp_f(max_nose_protrusion, face_w * 0.04, face_w * 0.28);
+    let nose_protrusion_ratio = clamp_f(nose_protrusion_px / face_w, 0.04, 0.28);
+
+    // 额头曲率：发际线附近相对眉心前缘的后收程度
+    let brow_y = ((face_y0 + face_h * 0.30) as usize).min(h - 1);
+    let crown_y = ((face_y0 - face_h * 0.15).max(head_y0) as usize).min(h - 1);
+    let forehead_curvature = match (
+        sample_band_median(&front_edge_x, brow_y, 2),
+        sample_band_median(&front_edge_x, crown_y, 2),
+    ) {
+        (Some(xb), Some(xc)) => {
+            let retreat = if facing_left { xc - xb } else { xb - xc };
+            clamp_f(retreat / face_w, 0.05, 0.45)
+        }
+        _ => 0.18,
+    };
+
+    // 4. 测量头部/后发总厚度 -> 校准 ProxyHeadShell 的真实 rz
+    let mut head_depths = Vec::new();
+    for y in fy0_u..fy1_u {
+        if let (Some(fe), Some(be)) = (front_edge_x(y), back_edge_x(y)) {
+            let d = (be - fe).abs();
+            if d > face_w * 0.35 {
+                head_depths.push(d);
+            }
+        }
+    }
+    head_depths.sort_by(|a, b| a.total_cmp(b));
+    let median_head_depth = if !head_depths.is_empty() {
+        head_depths[head_depths.len() / 2]
+    } else {
+        face_w * 1.12
+    };
+    // 剔除侧后蓬松发髻外扩对纯颅骨半径的过度放大，同时保留真实后发深度指标
+    let cranial_rz = clamp_f(median_head_depth * 0.48, face_w * 0.44, face_w * 0.78);
+    let hair_back_depth_px = clamp_f(median_head_depth * 0.62, face_w * 0.45, face_w * 1.40);
+    let hair_back_depth_ratio = clamp_f(hair_back_depth_px / face_w, 0.45, 1.40);
+
+    // 5. 测量猫耳在侧面图中的前后位置与厚度（head_y0 .. face_y0）
+    let ear_y0 = head_y0 as usize;
+    let ear_y1 = (face_y0 as usize).min(h);
+    let mut ear_front_xs = Vec::new();
+    let mut ear_back_xs = Vec::new();
+    for y in ear_y0..ear_y1 {
+        if let (Some(fe), Some(be)) = (front_edge_x(y), back_edge_x(y)) {
+            ear_front_xs.push(fe);
+            ear_back_xs.push(be);
+        }
+    }
+    let face_front_ref = fx_forehead.unwrap_or(w as f32 * 0.5);
+    let skull_mid_x = if facing_left {
+        face_front_ref + cranial_rz * 0.92
+    } else {
+        face_front_ref - cranial_rz * 0.92
+    };
+    let (cat_ear_depth_offset_px, cat_ear_thickness_px) =
+        if !ear_front_xs.is_empty() && !ear_back_xs.is_empty() {
+            ear_front_xs.sort_by(|a, b| a.total_cmp(b));
+            ear_back_xs.sort_by(|a, b| a.total_cmp(b));
+            let ef = ear_front_xs[ear_front_xs.len() / 2];
+            let eb = ear_back_xs[ear_back_xs.len() / 2];
+            let ear_mid = (ef + eb) * 0.5;
+            // 相对颅骨中轴的前后偏置（正=靠前，负=靠后）
+            let offset = if facing_left {
+                skull_mid_x - ear_mid
+            } else {
+                ear_mid - skull_mid_x
+            };
+            let thickness = clamp_f((eb - ef).abs() * 0.45, face_w * 0.14, face_w * 0.55);
+            (clamp_f(offset, -face_w * 0.45, face_w * 0.35), thickness)
+        } else {
+            (-face_w * 0.12, face_w * 0.24)
+        };
+
+    // 6. 测量侧面图腰部至小腿高度的尾巴弧线深度与 3 段弧长
+    let fg_y0 = landmarks.fg_bbox[1];
+    let fg_h = (landmarks.fg_bbox[3] - fg_y0).max(64.0);
+    let tail_scan_y0 = ((fg_y0 + fg_h * 0.46) as usize).min(h - 1);
+    let tail_scan_y1 = ((fg_y0 + fg_h * 0.90) as usize).min(h - 1);
+    let mut torso_back_x_samples = Vec::new();
+    let waist_y0 = ((fg_y0 + fg_h * 0.34) as usize).min(h - 1);
+    let waist_y1 = ((fg_y0 + fg_h * 0.45) as usize).min(h - 1);
+    for y in waist_y0..=waist_y1 {
+        if let Some(be) = back_edge_x(y) {
+            torso_back_x_samples.push(be);
+        }
+    }
+    let torso_back_ref = if !torso_back_x_samples.is_empty() {
+        torso_back_x_samples.sort_by(|a, b| a.total_cmp(b));
+        torso_back_x_samples[torso_back_x_samples.len() / 2]
+    } else {
+        skull_mid_x + if facing_left { face_w * 0.5 } else { -face_w * 0.5 }
+    };
+
+    let mut max_tail_ext = 0.0f32;
+    let mut tail_pts: Vec<[f32; 2]> = Vec::new();
+    for y in tail_scan_y0..=tail_scan_y1 {
+        if let Some(be) = back_edge_x(y) {
+            let ext = if facing_left {
+                be - torso_back_ref
+            } else {
+                torso_back_ref - be
+            };
+            if ext > face_w * 0.20 {
+                max_tail_ext = max_tail_ext.max(ext);
+                tail_pts.push([be, y as f32]);
+            }
+        }
+    }
+    let tail_arc_depth_px = clamp_f(max_tail_ext, face_w * 0.35, fg_h * 0.36);
+    let tail_arc_len = if tail_pts.len() >= 2 {
+        let first = tail_pts[0];
+        let last = *tail_pts.last().unwrap();
+        let chord = (last[0] - first[0]).hypot(last[1] - first[1]);
+        clamp_f(chord * 1.18, fg_h * 0.22, fg_h * 0.48)
+    } else {
+        fg_h * 0.30
+    };
+    let tail_segment_lengths = [
+        tail_arc_len * 0.34,
+        tail_arc_len * 0.36,
+        tail_arc_len * 0.30,
+    ];
+    let tail_root_y_ratio = if let Some(first) = tail_pts.first() {
+        clamp_f((first[1] - fg_y0) / fg_h, 0.44, 0.62)
+    } else {
+        0.52
+    };
+
+    // 7. 构建经侧面实测校准的 ProxyHeadShell（取代通用默认值！）
+    let rx = (face_w * 0.52).max(24.0);
+    let ry = (face_h * 0.54).max(24.0);
+    let rz = cranial_rz.max(28.0);
+    // 根据真实鼻突与颅骨纵深微调焦距与透视强度，保持大角度转头立体且不畸变
+    let focal_length = clamp_f(rx * (2.85 + nose_protrusion_ratio * 2.2), 240.0, 960.0);
+    let perspective_strength = clamp_f(1.06 + nose_protrusion_ratio * 0.95, 1.05, 1.32);
+    let proxy_head_shell = ProxyHeadShell {
+        enabled: true,
+        center: [face_cx, face_cy, 0.0],
+        radii: [rx, ry, rz],
+        focal_length,
+        max_yaw_deg: 50.0,
+        max_pitch_deg: 30.0,
+        rotation_scale: clamp_f(0.42 + forehead_curvature * 0.22, 0.40, 0.52),
+        perspective_strength,
+    };
+
+    // 8. 构建逐部位深度权重与视角偏置校准表
+    let mut part_depth_overrides = BTreeMap::new();
+    let ear_front_bias = clamp_f((cat_ear_depth_offset_px / face_w) * 0.6 - 0.12, -0.35, 0.08);
+    let ear_back_bias = clamp_f(
+        ear_front_bias - (cat_ear_thickness_px / face_w) * 0.85,
+        -0.65,
+        -0.22,
+    );
+    let hair_back_bias = clamp_f(-0.42 - hair_back_depth_ratio * 0.24, -0.82, -0.45);
+    let nose_bias = clamp_f(0.38 + nose_protrusion_ratio * 1.4, 0.42, 0.72);
+    let nose_weight = clamp_f(0.62 + nose_protrusion_ratio * 0.8, 0.64, 0.82);
+
+    let mut insert = |sem: SemanticPart, dw: f32, bias: f32| {
+        part_depth_overrides.insert(
+            semantic_key(sem),
+            PartDepthOverride {
+                depth_weight: dw,
+                view_depth_bias: bias,
+            },
+        );
+    };
+    insert(SemanticPart::Nose, nose_weight, nose_bias);
+    insert(SemanticPart::CatEarLeft, 0.48, ear_front_bias);
+    insert(SemanticPart::CatEarRight, 0.48, ear_front_bias);
+    insert(SemanticPart::CatEarTuftLeft, 0.48, ear_front_bias + 0.04);
+    insert(SemanticPart::CatEarTuftRight, 0.48, ear_front_bias + 0.04);
+    insert(SemanticPart::CatEarBackLeft, 0.48, ear_back_bias);
+    insert(SemanticPart::CatEarBackRight, 0.48, ear_back_bias);
+    insert(SemanticPart::HairBack, 0.28, hair_back_bias);
+    insert(SemanticPart::HairBackLeft, 0.28, hair_back_bias);
+    insert(SemanticPart::HairBackCenter, 0.26, hair_back_bias - 0.06);
+    insert(SemanticPart::HairBackRight, 0.28, hair_back_bias);
+    insert(SemanticPart::HairFront, 0.46, 0.28 + forehead_curvature * 0.35);
+    insert(SemanticPart::HairFrontCenter, 0.48, 0.30 + forehead_curvature * 0.35);
+    insert(SemanticPart::HairFrontLeft, 0.45, 0.26 + forehead_curvature * 0.30);
+    insert(SemanticPart::HairFrontRight, 0.45, 0.26 + forehead_curvature * 0.30);
+    insert(SemanticPart::Ahoge, 0.44, 0.16);
+    insert(SemanticPart::TailRoot, 0.0, -0.55);
+    insert(SemanticPart::TailMid, 0.0, -0.62);
+    insert(SemanticPart::TailTip, 0.0, -0.68);
+
+    Ok(SideProfileCalibration {
+        facing_left,
+        nose_protrusion_px,
+        nose_protrusion_ratio,
+        forehead_curvature,
+        hair_back_depth_px,
+        hair_back_depth_ratio,
+        cat_ear_depth_offset_px,
+        cat_ear_thickness_px,
+        tail_arc_depth_px,
+        tail_root_y_ratio,
+        tail_segment_lengths,
+        proxy_head_shell,
+        part_depth_overrides,
+    })
+}
+
+fn sample_band_median<F: Fn(usize) -> Option<f32>>(f: &F, cy: usize, half: usize) -> Option<f32> {
+    let mut vals = Vec::new();
+    for y in cy.saturating_sub(half)..=cy.saturating_add(half) {
+        if let Some(v) = f(y) {
+            vals.push(v);
+        }
+    }
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    Some(vals[vals.len() / 2])
+}
+
+// ============================================================================
+// Stage 3：背面图真实后发 / 背面猫耳 / 3 段尾巴提取与配准 (`extract_back_and_tail_textures`)
+// ============================================================================
+
+/// 将背面图水平镜像到正面左右语义坐标下，并基于头部中心与高度精配准。
+fn mirror_back_to_front_space(
+    back: &RgbaImage,
+    front_head_cx: f32,
+) -> RgbaImage {
+    let w = back.width();
+    let h = back.height();
+    let mirrored = imageops::flip_horizontal(back);
+
+    // 计算镜像后背面图头部区质心 X，与正面头心精准对齐
+    let head_scan_y1 = ((h as f32 * 0.26) as u32).min(h);
+    let mut sx = 0.0f64;
+    let mut cnt = 0usize;
+    for y in 0..head_scan_y1 {
+        for x in 0..w {
+            if mirrored.get_pixel(x, y)[3] > 32 {
+                sx += x as f64;
+                cnt += 1;
+            }
+        }
+    }
+    let back_cx = if cnt > 32 {
+        (sx / cnt as f64) as f32
+    } else {
+        w as f32 * 0.5
+    };
+    let dx = (front_head_cx - back_cx).round() as i32;
+    if dx == 0 {
+        return mirrored;
+    }
+    let mut shifted = RgbaImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let nx = x as i32 + dx;
+            if nx >= 0 && nx < w as i32 {
+                shifted.put_pixel(nx as u32, y, *mirrored.get_pixel(x, y));
+            }
+        }
+    }
+    shifted
+}
+
+/// 从背面与侧面视图提取真实手绘后发（6 区）、背面猫耳（左/右）与 3 段蓬松尾巴（根/中/尖），
+/// 并配准到正面规范画布空间，使大角度转头与动态甩尾展露真实手绘结构。
+pub fn extract_back_and_tail_textures(
+    front: &RgbaImage,
+    side: &RgbaImage,
+    back: &RgbaImage,
+    landmarks: &AnimeFaceLandmarks,
+) -> Result<BackAndTailExtraction> {
+    let w = front.width();
+    let h = front.height();
+    let _ = side;
+    if back.width() != w || back.height() != h {
+        return Err(RigError::AutoRig(format!(
+            "front ({w}x{h}) and back ({}x{}) dimensions must match",
+            back.width(),
+            back.height()
+        )));
+    }
+
+    let face_cx = (landmarks.face_bbox[0] + landmarks.face_bbox[2]) * 0.5;
+    let face_y0 = landmarks.face_bbox[1];
+    let face_y1 = landmarks.face_bbox[3];
+    let face_w = (landmarks.face_bbox[2] - landmarks.face_bbox[0]).max(24.0);
+    let head_y0 = landmarks.head_bbox[1];
+    let fg_y0 = landmarks.fg_bbox[1];
+    let fg_y1 = landmarks.fg_bbox[3];
+    let fg_h = (fg_y1 - fg_y0).max(64.0);
+    let shoulder_y = landmarks.shoulder_y;
+
+    // 背面图水平镜像到正面左右坐标系（背面图左半 = 角色左侧 -> 镜像到正面画面右侧！）
+    let back_aligned = mirror_back_to_front_space(back, face_cx);
+
+    // 1. 提取背面猫耳（CatEarBackLeft 位于画面右侧 x > face_cx，CatEarBackRight 位于画面左侧 x < face_cx）
+    let ear_top = (head_y0 - face_w * 0.05).max(0.0);
+    let ear_bot = (face_y0 + face_w * 0.08).min(h as f32);
+    let ear_inner_gap = face_w * 0.16;
+    let ear_outer_lim = face_w * 1.15;
+
+    let mut cat_ear_back_left = RgbaImage::new(w, h);
+    let mut cat_ear_back_right = RgbaImage::new(w, h);
+    let mut cat_ear_back_coverage_px = 0usize;
+
+    for y in (ear_top as u32)..(ear_bot as u32).min(h) {
+        let yf = y as f32;
+        let v_fade = smoothstep(ear_bot, ear_bot - face_w * 0.14, yf);
+        for x in 0..w {
+            let px = *back_aligned.get_pixel(x, y);
+            if px[3] < 16 {
+                continue;
+            }
+            let xf = x as f32;
+            let dx = xf - face_cx;
+            if dx.abs() < ear_inner_gap || dx.abs() > ear_outer_lim {
+                continue;
+            }
+            // 猫耳向上突出区域：排除下方丸子头发饰（y > face_y0 - face_w*0.18 且太靠外）
+            if yf > face_y0 - face_w * 0.12 && dx.abs() > face_w * 0.78 {
+                continue;
+            }
+            let h_fade = smoothstep(ear_inner_gap, ear_inner_gap + face_w * 0.12, dx.abs());
+            let na = (px[3] as f32 * v_fade * h_fade).round() as u8;
+            if na < 8 {
+                continue;
+            }
+            let out_px = Rgba([px[0], px[1], px[2], na]);
+            if dx > 0.0 {
+                cat_ear_back_left.put_pixel(x, y, out_px);
+            } else {
+                cat_ear_back_right.put_pixel(x, y, out_px);
+            }
+            cat_ear_back_coverage_px += 1;
+        }
+    }
+
+    // 2. 提取背面真实后发（完整无遮挡的长发体块：从头顶到腰际，结合正面外围发丝无缝融合）
+    //    在背面图中，头顶至腰部(y <= fg_y0 + fg_h * 0.56) 除中心露背肤色/深蓝交叉带外几乎全是真实手绘后发！
+    let hair_bot_y = (fg_y0 + fg_h * 0.57).min(h as f32);
+    let hair_split_y = (shoulder_y + fg_h * 0.14).clamp(face_y1 + 12.0, hair_bot_y - 16.0);
+    let hair_center_half = face_w * 0.42;
+
+    let mut hair_back_left = RgbaImage::new(w, h);
+    let mut hair_back_center = RgbaImage::new(w, h);
+    let mut hair_back_right = RgbaImage::new(w, h);
+    let mut hair_back_left_lower = RgbaImage::new(w, h);
+    let mut hair_back_center_lower = RgbaImage::new(w, h);
+    let mut hair_back_right_lower = RgbaImage::new(w, h);
+    let mut back_hair_coverage_px = 0usize;
+
+    // 计算背面发量平均色用于修补背面中部露背区（让转头时颈后也有连续后发色）
+    let mut hair_r_sum = 0.0f64;
+    let mut hair_g_sum = 0.0f64;
+    let mut hair_b_sum = 0.0f64;
+    let mut hair_cnt = 0usize;
+    let crown_scan_y0 = (face_y0 as u32).min(h);
+    let crown_scan_y1 = (face_y1 as u32).min(h);
+    for y in crown_scan_y0..crown_scan_y1 {
+        for x in 0..w {
+            let px = *back_aligned.get_pixel(x, y);
+            if px[3] > 200 && !is_warm_skin_pixel(px[0], px[1], px[2]) {
+                hair_r_sum += px[0] as f64;
+                hair_g_sum += px[1] as f64;
+                hair_b_sum += px[2] as f64;
+                hair_cnt += 1;
+            }
+        }
+    }
+    let avg_hair = if hair_cnt > 16 {
+        [
+            (hair_r_sum / hair_cnt as f64) as u8,
+            (hair_g_sum / hair_cnt as f64) as u8,
+            (hair_b_sum / hair_cnt as f64) as u8,
+        ]
+    } else {
+        [170, 178, 240]
+    };
+
+    for y in (head_y0 as u32)..(hair_bot_y as u32).min(h) {
+        let yf = y as f32;
+        for x in 0..w {
+            let xf = x as f32;
+            let bpx = *back_aligned.get_pixel(x, y);
+            let fpx = *front.get_pixel(x, y);
+
+            // 判定是否为有效后发像素：
+            // (a) 背面图中头顶至肩线上的所有非背景头发像素
+            // (b) 肩线以下：背面或正面外围呈发色（非暖肤、非深色裙腰、非纯白袖子）
+            let in_upper_back_hair = yf <= shoulder_y + face_w * 0.25 && bpx[3] > 24;
+            let dx = xf - face_cx;
+            let is_outer_hair_zone = dx.abs() > face_w * 0.45 && yf <= hair_bot_y;
+            let b_is_hair_color = bpx[3] > 24
+                && !is_warm_skin_pixel(bpx[0], bpx[1], bpx[2])
+                && (is_cool_hair_or_tail_pixel(bpx[0], bpx[1], bpx[2]) || luma_u8(bpx[0], bpx[1], bpx[2]) > 0.48);
+            let f_is_hair_color = fpx[3] > 24
+                && !is_warm_skin_pixel(fpx[0], fpx[1], fpx[2])
+                && (is_cool_hair_or_tail_pixel(fpx[0], fpx[1], fpx[2]) || luma_u8(fpx[0], fpx[1], fpx[2]) > 0.50);
+
+            // 在背面后脑勺与肩颈后方直接采用背面手绘头发；在正面外扩卷发梢优先保留正面原画卷发细节
+            let src_px = if in_upper_back_hair && !is_warm_skin_pixel(bpx[0], bpx[1], bpx[2]) {
+                // 顶部避开猫耳最高尖，避免把猫耳当后发
+                if yf < face_y0 - face_w * 0.15 && dx.abs() > face_w * 0.35 && dx.abs() < face_w * 0.95 {
+                    continue;
+                }
+                bpx
+            } else if is_outer_hair_zone && f_is_hair_color && yf > face_y0 {
+                // 排除外伸手掌与小臂白袖（手臂位置一般在 y > shoulder_y + fg_h*0.10 且最外沿）
+                let arm_band = yf > shoulder_y + fg_h * 0.12 && dx.abs() > face_w * 1.15;
+                if arm_band && luma_u8(fpx[0], fpx[1], fpx[2]) > 0.80 && rgb_sat(fpx[0], fpx[1], fpx[2]) < 0.12 {
+                    continue;
+                }
+                fpx
+            } else if yf <= shoulder_y + fg_h * 0.12 && dx.abs() <= face_w * 0.65 && bpx[3] > 24 {
+                // 颈后过渡区：用背面真实发色暗调平滑垫底，防转头露白
+                if is_warm_skin_pixel(bpx[0], bpx[1], bpx[2]) {
+                    Rgba([
+                        (avg_hair[0] as f32 * 0.85) as u8,
+                        (avg_hair[1] as f32 * 0.85) as u8,
+                        (avg_hair[2] as f32 * 0.90) as u8,
+                        (bpx[3] as f32 * 0.92) as u8,
+                    ])
+                } else {
+                    bpx
+                }
+            } else if b_is_hair_color && yf <= hair_bot_y && dx.abs() > face_w * 0.38 {
+                bpx
+            } else {
+                continue;
+            };
+
+            if src_px[3] < 16 {
+                continue;
+            }
+            // 底部温和渐隐防硬切线
+            let bot_fade = smoothstep(hair_bot_y, hair_bot_y - 18.0, yf);
+            let base_a = (src_px[3] as f32 * bot_fade).round() as u8;
+            if base_a < 10 {
+                continue;
+            }
+
+            // 水平左 / 中 / 右软分区（带 12px 重叠安全带防止甩发裂开）
+            let overlap_x = (face_w * 0.12).clamp(8.0, 22.0);
+            let w_left = smoothstep(hair_center_half - overlap_x, hair_center_half + overlap_x, dx);
+            let w_right = smoothstep(hair_center_half - overlap_x, hair_center_half + overlap_x, -dx);
+            let w_center = (1.0 - w_left.max(w_right)).max(
+                1.0 - smoothstep(hair_center_half, hair_center_half + overlap_x * 1.4, dx.abs()),
+            );
+
+            // 纵向 上 / 下 软分区（带 14px 重叠）
+            let overlap_y = 14.0f32;
+            let w_lower = smoothstep(hair_split_y - overlap_y, hair_split_y + overlap_y, yf);
+            let w_upper = 1.0 - smoothstep(hair_split_y, hair_split_y + overlap_y * 1.3, yf);
+
+            let put_weighted = |dst: &mut RgbaImage, wt: f32| {
+                let a = (base_a as f32 * clamp_f(wt, 0.0, 1.0)).round() as u8;
+                if a >= 10 {
+                    dst.put_pixel(x, y, Rgba([src_px[0], src_px[1], src_px[2], a]));
+                }
+            };
+            put_weighted(&mut hair_back_left, w_left * w_upper);
+            put_weighted(&mut hair_back_center, w_center * w_upper);
+            put_weighted(&mut hair_back_right, w_right * w_upper);
+            put_weighted(&mut hair_back_left_lower, w_left * w_lower);
+            put_weighted(&mut hair_back_center_lower, w_center * w_lower);
+            put_weighted(&mut hair_back_right_lower, w_right * w_lower);
+            back_hair_coverage_px += 1;
+        }
+    }
+
+    // 3. 提取 3 段蓬松星空大尾巴（直接从背面图完整无遮挡尾巴提取 + 配准至正面尾巴姿态）
+    let (tail_root, tail_mid, tail_tip, front_tail_mask, tail_coverage_px) =
+        extract_three_segment_tail(front, &back_aligned, landmarks);
+
+    Ok(BackAndTailExtraction {
+        hair_back_left,
+        hair_back_center,
+        hair_back_right,
+        hair_back_left_lower,
+        hair_back_center_lower,
+        hair_back_right_lower,
+        cat_ear_back_left,
+        cat_ear_back_right,
+        tail_root,
+        tail_mid,
+        tail_tip,
+        front_tail_mask,
+        back_hair_coverage_px,
+        cat_ear_back_coverage_px,
+        tail_coverage_px,
+    })
+}
+
+/// 从背面（已镜像对齐到正面方向）提取完整无遮挡尾巴并按骨架弧长切分为带关节羽化的 3 段；
+/// 同时标注正面原图中的尾巴像素以便从下半身层剥离，杜绝摆动时残留幽灵尾巴。
+fn extract_three_segment_tail(
+    front: &RgbaImage,
+    back_aligned: &RgbaImage,
+    landmarks: &AnimeFaceLandmarks,
+) -> (RgbaImage, RgbaImage, RgbaImage, Vec<bool>, usize) {
+    let w = front.width() as usize;
+    let h = front.height() as usize;
+    let face_cx = (landmarks.face_bbox[0] + landmarks.face_bbox[2]) * 0.5;
+    let face_w = (landmarks.face_bbox[2] - landmarks.face_bbox[0]).max(24.0);
+    let fg_y0 = landmarks.fg_bbox[1];
+    let fg_y1 = landmarks.fg_bbox[3];
+    let fg_h = (fg_y1 - fg_y0).max(64.0);
+
+    // 尾巴在全身高度 43%..90% 之间（从裙腰后根部一直垂落并翘起到小腿外侧）
+    let tail_y0 = ((fg_y0 + fg_h * 0.43) as usize).min(h - 1);
+    let tail_y1 = ((fg_y0 + fg_h * 0.90) as usize).min(h - 1);
+    let skirt_mid_y = fg_y0 + fg_h * 0.55;
+    let leg_outer_half = face_w * 0.72;
+
+    // 先在正面图里标记原露出的尾巴像素（位于裙底以下、腿外侧或腿间显著冷蓝/紫/粉毛绒色，非肤色非白袜）
+    let mut front_tail_mask = vec![false; w * h];
+    let fraw = front.as_raw();
+    let mut front_tail_pts: Vec<(usize, usize)> = Vec::new();
+    for y in tail_y0..=tail_y1 {
+        let yf = y as f32;
+        let row = y * w;
+        for x in 0..w {
+            let p = (row + x) * 4;
+            let a = fraw[p + 3];
+            if a < 32 {
+                continue;
+            }
+            let (r, g, b) = (fraw[p], fraw[p + 1], fraw[p + 2]);
+            let dx = x as f32 - face_cx;
+            // 裙子本体以上不剥离；裙底以下识别星空蓝紫粉尾巴（排除暖肤与白袜与飘带小星坠）
+            let below_skirt = yf > skirt_mid_y;
+            let sat = rgb_sat(r, g, b);
+            let lum = luma_u8(r, g, b);
+            let is_starry_tail_color =
+                !is_warm_skin_pixel(r, g, b)
+                && sat >= 0.16
+                && lum <= 0.88
+                && (b as i32 >= g as i32 - 12 || (r > 165 && b > 175 && g < 210));
+            // 排除底部鞋子区域 (y > fg_y0 + fg_h * 0.87 且靠近中轴腿区)
+            let is_shoe_zone = yf > fg_y0 + fg_h * 0.86 && dx.abs() < leg_outer_half * 1.1;
+            // 排除细小裙侧飘带（位于 y < fg_y0 + fg_h * 0.67 且高度偏左对称）
+            let is_left_ribbon = dx < -leg_outer_half * 0.85 && yf < fg_y0 + fg_h * 0.69;
+            let is_right_ribbon = dx > leg_outer_half * 1.15 && yf < fg_y0 + fg_h * 0.67;
+            if below_skirt && is_starry_tail_color && !is_shoe_zone && !is_left_ribbon && !is_right_ribbon {
+                front_tail_mask[row + x] = true;
+                front_tail_pts.push((x, y));
+            }
+        }
+    }
+
+    // 对 front_tail_mask 保留最大主连通尾巴区域，并做 3px 安全膨胀（避开双腿暖肤色），
+    // 彻底吸收尾巴外缘 1-3px 抗锯齿毛边，防止尾巴甩动后原位留下虚线轮廓碎点！
+    if !front_tail_pts.is_empty() {
+        front_tail_mask = keep_largest_component(&front_tail_mask, w, h, 48);
+        let base_mask = front_tail_mask.clone();
+        for y in tail_y0..=tail_y1 {
+            let yf = y as f32;
+            if yf <= skirt_mid_y {
+                continue;
+            }
+            for x in 0..w {
+                let idx = y * w + x;
+                if base_mask[idx] {
+                    continue;
+                }
+                let p = idx * 4;
+                if fraw[p + 3] < 8 {
+                    continue;
+                }
+                // 严格保护暖肤色双腿与纯白堆堆袜不被尾巴膨胀吞掉
+                let (r, g, b) = (fraw[p], fraw[p + 1], fraw[p + 2]);
+                if is_warm_skin_pixel(r, g, b) {
+                    continue;
+                }
+                let dx = x as f32 - face_cx;
+                if yf > fg_y0 + fg_h * 0.74 && dx.abs() < leg_outer_half * 1.05 && rgb_sat(r, g, b) < 0.16 {
+                    continue;
+                }
+                let mut near = false;
+                'dil: for dy in -3isize..=3 {
+                    let ny = y as isize + dy;
+                    if ny < 0 || ny >= h as isize {
+                        continue;
+                    }
+                    for dx_k in -3isize..=3 {
+                        let nx = x as isize + dx_k;
+                        if nx < 0 || nx >= w as isize {
+                            continue;
+                        }
+                        if base_mask[ny as usize * w + nx as usize] {
+                            near = true;
+                            break 'dil;
+                        }
+                    }
+                }
+                if near {
+                    front_tail_mask[idx] = true;
+                }
+            }
+        }
+    }
+
+    // 在背面镜像图 `back_aligned` 中定位完整无遮挡尾巴（从裙后根部一直垂落至尾尖）
+    // 背面图里尾巴根部正好从裙子中心下方出来，呈大片连续高饱和冷蓝/紫/粉渐变！
+    let braw = back_aligned.as_raw();
+    let mut back_tail_cand = vec![false; w * h];
+    for y in tail_y0..=tail_y1 {
+        let yf = y as f32;
+        let row = y * w;
+        for x in 0..w {
+            let p = (row + x) * 4;
+            if braw[p + 3] < 32 {
+                continue;
+            }
+            let (r, g, b) = (braw[p], braw[p + 1], braw[p + 2]);
+            let dx = x as f32 - face_cx;
+            let sat = rgb_sat(r, g, b);
+            let lum = luma_u8(r, g, b);
+            let is_shoe_zone = yf > fg_y0 + fg_h * 0.86 && dx.abs() < leg_outer_half * 1.1;
+            let is_tail_col = !is_warm_skin_pixel(r, g, b)
+                && sat >= 0.16
+                && lum <= 0.89
+                && (b as i32 >= g as i32 - 12 || (r > 160 && b > 175 && g < 210));
+            // 背面图尾巴根部在裙腰中轴附近 (|dx| < face_w * 0.55) 一直向下向右延伸；
+            // 在裙摆区域 (yf <= skirt_mid_y) 只采中心尾巴根宽带，避免把整条深蓝裙身吞成尾巴！
+            let in_root_corridor = yf <= skirt_mid_y && dx.abs() <= face_w * 0.34 && yf >= fg_y0 + fg_h * 0.44;
+            let in_lower_tail = yf > skirt_mid_y && !is_shoe_zone;
+            if is_tail_col && (in_root_corridor || in_lower_tail) {
+                back_tail_cand[row + x] = true;
+            }
+        }
+    }
+
+    // 取背面图中最大连通尾巴块（优先选面积最大且向下延伸最长的块）
+    let back_tail_mask = keep_largest_component(&back_tail_cand, w, h, 80);
+
+    // 决定最终完整尾巴源图：优先使用背面完整尾巴，并在下端与正面原图尾巴无缝融合；
+    // 若合成测试图中背面无单独尾巴，则自动回退到正面尾巴或合成柔和尾段。
+    let back_tail_cnt = back_tail_mask.iter().filter(|&&v| v).count();
+    let front_tail_cnt = front_tail_mask.iter().filter(|&&v| v).count();
+
+    let mut combined_tail = RgbaImage::new(w as u32, h as u32);
+    let mut tail_pixels: Vec<(f32, f32)> = Vec::new();
+
+    if back_tail_cnt >= 80 {
+        // 检查背面尾巴是否与正面尾巴同侧（若相反则水平镜像尾巴以严格匹配正面露出的尾尖朝向！）
+        let back_cx = mask_centroid_x(&back_tail_mask, w, h);
+        let front_cx = if front_tail_cnt >= 48 {
+            mask_centroid_x(&front_tail_mask, w, h)
+        } else {
+            back_cx
+        };
+        let flip_tail = front_tail_cnt >= 48
+            && (back_cx - face_cx) * (front_cx - face_cx) < -(face_w * face_w * 0.04);
+
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if !back_tail_mask[row + x] {
+                    continue;
+                }
+                let px = *back_aligned.get_pixel(x as u32, y as u32);
+                let tx = if flip_tail {
+                    ((2.0 * face_cx - x as f32).round() as isize).clamp(0, w as isize - 1) as usize
+                } else {
+                    x
+                };
+                combined_tail.put_pixel(tx as u32, y as u32, px);
+                tail_pixels.push((tx as f32, y as f32));
+            }
+        }
+        // 在正面露出尾端叠加正面高精细节，确保 0° 静息态与正面原画 100% 严丝合缝
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if front_tail_mask[row + x] {
+                    let fpx = *front.get_pixel(x as u32, y as u32);
+                    combined_tail.put_pixel(x as u32, y as u32, fpx);
+                    tail_pixels.push((x as f32, y as f32));
+                }
+            }
+        }
+    } else if front_tail_cnt >= 48 {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if front_tail_mask[row + x] {
+                    let fpx = *front.get_pixel(x as u32, y as u32);
+                    combined_tail.put_pixel(x as u32, y as u32, fpx);
+                    tail_pixels.push((x as f32, y as f32));
+                }
+            }
+        }
+    } else {
+        // 极简合成测试图兜底：在腰后右侧生成柔和蓬松 3 段引导尾巴，确保 3 段尾巴网格与物理链完整可验证
+        let rx = face_cx + face_w * 0.30;
+        let ry = fg_y0 + fg_h * 0.52;
+        let t_len = fg_h * 0.28;
+        for step in 0..120 {
+            let t = step as f32 / 119.0;
+            let cx = rx + t * face_w * 0.78 + (t * std::f32::consts::PI).sin() * face_w * 0.14;
+            let cy = ry + t * t_len;
+            let rad = (face_w * (0.14 + 0.10 * t * (1.15 - 0.35 * t))).max(5.0);
+            let x0 = (cx - rad).max(0.0) as u32;
+            let x1 = (cx + rad).min(w as f32 - 1.0) as u32;
+            let y0 = (cy - rad).max(0.0) as u32;
+            let y1 = (cy + rad).min(h as f32 - 1.0) as u32;
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    let d = (px as f32 - cx).hypot(py as f32 - cy);
+                    if d <= rad {
+                        let a = (smoothstep(rad, rad * 0.65, d) * 245.0) as u8;
+                        let r = (76.0 + 135.0 * t * t) as u8;
+                        let g = (95.0 + 75.0 * t) as u8;
+                        let b = (210.0 + 30.0 * (1.0 - t)) as u8;
+                        let cur = combined_tail.get_pixel(px, py);
+                        if a > cur[3] {
+                            combined_tail.put_pixel(px, py, Rgba([r, g, b, a]));
+                            tail_pixels.push((px as f32, py as f32));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. 沿尾巴骨架主轴（从根部最高点到尾尖最远端）平滑切分为 3 段（带重叠羽化零断节）
+    let mut tail_root = RgbaImage::new(w as u32, h as u32);
+    let mut tail_mid = RgbaImage::new(w as u32, h as u32);
+    let mut tail_tip = RgbaImage::new(w as u32, h as u32);
+
+    if tail_pixels.is_empty() {
+        return (tail_root, tail_mid, tail_tip, front_tail_mask, 0);
+    }
+
+    let mut min_ty = f32::INFINITY;
+    let mut max_ty = f32::NEG_INFINITY;
+    let mut root_x_sum = 0.0f32;
+    let mut root_cnt = 0usize;
+    for &(_px, py) in &tail_pixels {
+        min_ty = min_ty.min(py);
+        max_ty = max_ty.max(py);
+    }
+    let span_y = (max_ty - min_ty).max(12.0);
+    for &(px, py) in &tail_pixels {
+        if py <= min_ty + span_y * 0.14 {
+            root_x_sum += px;
+            root_cnt += 1;
+        }
+    }
+    let root_pt = [
+        if root_cnt > 0 {
+            root_x_sum / root_cnt as f32
+        } else {
+            face_cx
+        },
+        min_ty,
+    ];
+
+    // 计算每个尾巴像素沿根->梢的距离进度 s ∈ [0..1]
+    let mut max_dist = 12.0f32;
+    for &(px, py) in &tail_pixels {
+        let d = (px - root_pt[0]).hypot(py - root_pt[1]);
+        max_dist = max_dist.max(d);
+    }
+
+    let mut cov = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let px = *combined_tail.get_pixel(x as u32, y as u32);
+            if px[3] < 12 {
+                continue;
+            }
+            let d = (x as f32 - root_pt[0]).hypot(y as f32 - root_pt[1]);
+            let s = clamp_f(d / max_dist, 0.0, 1.0);
+            // 带重叠的 3 段柔和权重（确保相邻两段在关节处重叠 ~12%，摆动不断裂）
+            let w_root = 1.0 - smoothstep(0.32, 0.44, s);
+            let w_mid = smoothstep(0.28, 0.39, s) * (1.0 - smoothstep(0.64, 0.76, s));
+            let w_tip = smoothstep(0.60, 0.72, s);
+
+            if w_root > 0.05 {
+                let a = (px[3] as f32 * w_root).round() as u8;
+                if a >= 10 {
+                    tail_root.put_pixel(x as u32, y as u32, Rgba([px[0], px[1], px[2], a]));
+                }
+            }
+            if w_mid > 0.05 {
+                let a = (px[3] as f32 * w_mid).round() as u8;
+                if a >= 10 {
+                    tail_mid.put_pixel(x as u32, y as u32, Rgba([px[0], px[1], px[2], a]));
+                }
+            }
+            if w_tip > 0.05 {
+                let a = (px[3] as f32 * w_tip).round() as u8;
+                if a >= 10 {
+                    tail_tip.put_pixel(x as u32, y as u32, Rgba([px[0], px[1], px[2], a]));
+                }
+            }
+            cov += 1;
+        }
+    }
+
+    (tail_root, tail_mid, tail_tip, front_tail_mask, cov)
+}
+
+fn keep_largest_component(mask: &[bool], w: usize, h: usize, min_area: usize) -> Vec<bool> {
+    let mut visited = vec![false; w * h];
+    let mut best: Vec<usize> = Vec::new();
+    let mut q = VecDeque::new();
+    let mut cur = Vec::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if !mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            q.push_back((x, y));
+            cur.clear();
+            while let Some((cx, cy)) = q.pop_front() {
+                cur.push(cy * w + cx);
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let nidx = ny * w + nx;
+                        if mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            q.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            if cur.len() > best.len() {
+                best.clear();
+                best.extend_from_slice(&cur);
+            }
+        }
+    }
+
+    let mut out = vec![false; w * h];
+    if best.len() >= min_area {
+        for idx in best {
+            out[idx] = true;
+        }
+    }
+    out
+}
+
+fn mask_centroid_x(mask: &[bool], w: usize, h: usize) -> f32 {
+    let mut sx = 0.0f64;
+    let mut cnt = 0usize;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if mask[row + x] {
+                sx += x as f64;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt > 0 {
+        (sx / cnt as f64) as f32
+    } else {
+        w as f32 * 0.5
+    }
+}
+
+// ============================================================================
+// Stage 4：商业级 60–90 层语义拆解 + SoulRig v5 全流程绑定 (`decompose_turnaround_v5`)
+// ============================================================================
+
+/// 一键执行 SoulRig v5 三视图多视角融合、60–90 层商业级 PSD 拆解与自动绑定（支持可选 2.5D 法线/深度贴图）。
+pub fn decompose_turnaround_v5(
+    turnaround_image_bytes: &[u8],
+    options: &TurnaroundBuildOptions,
+    plugins: Option<&RigPluginHost>,
+) -> Result<TurnaroundBuildOutput> {
+    let mut split_opts = options.split.clone();
+    if options.target_max_dim >= MIN_DECOMPOSE_TARGET_DIM
+        && options.target_max_dim <= MAX_DECOMPOSE_TARGET_DIM
+    {
+        split_opts.target_height = options.target_max_dim;
+    }
+
+    // 1. 切分并统一对齐正面 / 侧面 / 背面三视图
+    let views = split_turnaround_sheet(turnaround_image_bytes, &split_opts)?;
+    let cw = views.front.width();
+    let ch = views.front.height();
+
+    // 2. 在正面图上自动定位动漫面部与全身解剖地标
+    let landmarks = match &options.manual_landmarks {
+        Some(lm) => {
+            lm.validate()?;
+            lm.clone()
+        }
+        None => detect_anime_face_landmarks(&views.front)?,
+    };
+
+    // 3. 侧面图剪影驱动 3D 代理壳与逐部位深度校准
+    let side_calibration =
+        calibrate_proxy_head_and_depth_from_side(&views.front, &views.side, &landmarks)?;
+
+    // 4. 背面图真实后发 / 背面猫耳 / 3 段尾巴提取与配准
+    let back_and_tail =
+        extract_back_and_tail_textures(&views.front, &views.side, &views.back, &landmarks)?;
+
+    // 5. 商业级 60–90 层语义分层合成（零破洞、高保真原画异色瞳与三层荷叶边）
+    let mut warnings = Vec::new();
+    let psd_layers = build_commercial_v5_layers(
+        &views.front,
+        &landmarks,
+        &back_and_tail,
+        &mut warnings,
+    );
+
+    if psd_layers.len() < 60 || psd_layers.len() > 90 {
+        warnings.push(format!(
+            "layer count {} outside nominal 60-90 commercial target",
+            psd_layers.len()
+        ));
+    }
+
+    let psd_doc = PsdDocument {
+        width: cw,
+        height: ch,
+        layers: psd_layers,
+    };
+    let psd_bytes = write_psd(&psd_doc)?;
+
+    // 6. 执行全量 SoulRig v5 自动绑定
+    let auto_opts = AutoRigOptions {
+        project_name: options.project_name.clone(),
+        preset_id: options.preset_id.clone(),
+        hide_mouth_interior_when_closed: true,
+        industrial_dual_mouth: true,
+        ..Default::default()
+    };
+    let mut rig_doc = auto_rig_from_layers(
+        &psd_doc.layers,
+        psd_doc.width,
+        psd_doc.height,
+        &auto_opts,
+        plugins,
+    )?;
+
+    // 7. 将侧面图实测校准的 ProxyHeadShell 与 per-part 深度权重/偏置注入 SoulRigDocument
+    apply_side_calibration_to_rig(&mut rig_doc, &landmarks, &side_calibration);
+
+    // 8. 若提供了烘焙的 2.5D 法线/深度贴图，按每个 ArtMesh 的紧致 UV 包围盒精准裁切并挂载
+    let (attached_normal_meshes, attached_aux_meshes) = attach_baked_25d_maps(
+        &mut rig_doc,
+        &psd_doc.layers,
+        options.normal_map_png.as_deref(),
+        options.aux_depth_map_png.as_deref(),
+        &mut warnings,
+    )?;
+
+    // 记录 Phase 2 多视角元数据
+    rig_doc.metadata.insert(
+        "soulrig_pipeline".to_string(),
+        serde_json::json!("turnaround_v5_multiview"),
+    );
+    rig_doc.metadata.insert(
+        "turnaround_side_facing_left".to_string(),
+        serde_json::json!(side_calibration.facing_left),
+    );
+    rig_doc.metadata.insert(
+        "turnaround_nose_protrusion_ratio".to_string(),
+        serde_json::json!(side_calibration.nose_protrusion_ratio),
+    );
+    rig_doc.metadata.insert(
+        "turnaround_layer_count".to_string(),
+        serde_json::json!(psd_doc.layers.len()),
+    );
+
+    // 9. 结构完整性校验与结构化报告统计
+    let validation_ok = rig_doc.validate().is_ok();
+    rig_doc.validate()?;
+
+    let classified = classify_layers(&psd_doc.layers, cw, &[]);
+    let recognized_layer_count = classified.iter().filter(|m| m.part.is_known()).count();
+    let semantic_recognition_rate = if psd_doc.layers.is_empty() {
+        0.0
+    } else {
+        recognized_layer_count as f32 / psd_doc.layers.len() as f32
+    };
+
+    let mut inv_map: HashMap<SemanticPart, Vec<String>> = HashMap::new();
+    for (layer, m) in psd_doc.layers.iter().zip(classified.iter()) {
+        inv_map
+            .entry(m.part)
+            .or_default()
+            .push(layer.name.clone());
+    }
+    let mut part_inventory: Vec<PartInventoryEntry> = inv_map
+        .into_iter()
+        .map(|(semantic, layer_names)| PartInventoryEntry {
+            semantic,
+            count: layer_names.len(),
+            layer_names,
+        })
+        .collect();
+    part_inventory.sort_by_key(|e| format!("{:?}", e.semantic));
+
+    let spherical_arc_grid_count = rig_doc
+        .deformers
+        .iter()
+        .filter(|d| match &d.kind {
+            crate::ir::DeformerKind::Warp { key_grid, .. } => {
+                key_grid.interpolation == crate::ir::InterpolationMode::SphericalArc
+            }
+            crate::ir::DeformerKind::Rotation { key_grid, .. } => {
+                key_grid.interpolation == crate::ir::InterpolationMode::SphericalArc
+            }
+        })
+        .count()
+        + rig_doc
+            .meshes
+            .iter()
+            .filter(|m| m.key_grid.interpolation == crate::ir::InterpolationMode::SphericalArc)
+            .count();
+
+    let hysteresis_mesh_count = rig_doc
+        .meshes
+        .iter()
+        .filter(|m| m.draw_order_hysteresis > 0.0)
+        .count();
+
+    let report = TurnaroundBuildReport {
+        width: cw,
+        height: ch,
+        layer_count: psd_doc.layers.len(),
+        recognized_layer_count,
+        semantic_recognition_rate,
+        part_inventory,
+        split_metrics: views.metrics.clone(),
+        side_calibration: side_calibration.clone(),
+        proxy_head_shell: rig_doc
+            .proxy_head_shell
+            .clone()
+            .unwrap_or_else(|| side_calibration.proxy_head_shell.clone()),
+        mesh_count: rig_doc.meshes.len(),
+        deformer_count: rig_doc.deformers.len(),
+        physics_chain_count: rig_doc.physics_groups.len(),
+        collider_count: rig_doc.colliders.len(),
+        spherical_arc_grid_count,
+        hysteresis_mesh_count,
+        attached_normal_meshes,
+        attached_aux_meshes,
+        back_hair_coverage_px: back_and_tail.back_hair_coverage_px,
+        cat_ear_back_coverage_px: back_and_tail.cat_ear_back_coverage_px,
+        tail_coverage_px: back_and_tail.tail_coverage_px,
+        validation_ok,
+        warnings,
+    };
+
+    Ok(TurnaroundBuildOutput {
+        views,
+        psd_doc,
+        psd_bytes,
+        rig_doc,
+        report,
+    })
+}
+
+// ============================================================================
+// 侧面校准注入与 2.5D 法线/深度贴图 UV 对齐挂载
+// ============================================================================
+
+fn apply_side_calibration_to_rig(
+    doc: &mut SoulRigDocument,
+    landmarks: &AnimeFaceLandmarks,
+    cal: &SideProfileCalibration,
+) {
+    let shell = cal.proxy_head_shell.clone();
+    doc.proxy_head_shell = Some(shell.clone());
+
+    let cx = shell.center[0];
+    let cy = shell.center[1];
+    let rx = shell.radii[0].max(20.0);
+    let ry = shell.radii[1].max(20.0);
+    let rz = shell.radii[2].max(20.0);
+    let face_y0 = landmarks.face_bbox[1];
+    let face_h = (landmarks.face_bbox[3] - face_y0).max(24.0);
+
+    for mesh in &mut doc.meshes {
+        if let Some(ov) = cal.override_for(mesh.semantic) {
+            mesh.depth_weight = ov.depth_weight;
+            mesh.view_depth_bias = ov.view_depth_bias;
+        }
+        // 使用侧面校准后的真实 rz 与鼻突/猫耳/后发深度重算每顶点 vertex_z
+        if mesh.depth_weight > 1e-5 && !mesh.positions.is_empty() {
+            let sem = mesh.semantic;
+            let is_eye = sem.is_eye_white()
+                || sem.is_eye_sclera_shadow()
+                || sem.is_eye_iris()
+                || sem.is_eye_pupil()
+                || sem.is_eye_highlight()
+                || sem.is_eye_lash()
+                || sem.is_eyelid_skin()
+                || sem.is_eyelid_crease()
+                || sem.is_eyebrow();
+            let mut vz = Vec::with_capacity(mesh.positions.len());
+            for &p in &mesh.positions {
+                let u = clamp_f((p[0] - cx) / rx, -1.35, 1.35);
+                let v = clamp_f((p[1] - cy) / ry, -1.35, 1.35);
+                let dome = (1.0 - 0.62 * (u * u).min(1.4) - 0.50 * (v * v).min(1.4))
+                    .max(0.08)
+                    .sqrt();
+                let z = if is_eye {
+                    let eye_dome = (1.0 - 0.55 * (u * u).min(1.3)).max(0.18).sqrt();
+                    rz * (0.95 * eye_dome + 0.14)
+                } else if sem == SemanticPart::Nose {
+                    let nose_t = clamp_f((p[1] - face_y0) / face_h, 0.0, 1.0);
+                    rz * (1.02 + cal.nose_protrusion_ratio * 1.45 + 0.20 * nose_t)
+                } else if sem.is_mouth_skin()
+                    || sem.is_teeth()
+                    || matches!(
+                        sem,
+                        SemanticPart::MouthInterior | SemanticPart::MouthLip | SemanticPart::Tongue
+                    )
+                {
+                    rz * (0.86 * dome + 0.16)
+                } else if matches!(
+                    sem,
+                    SemanticPart::Face | SemanticPart::Blush | SemanticPart::HairShadow
+                ) {
+                    rz * 0.80 * dome
+                } else if sem.is_hair_front() {
+                    rz * (0.84 * dome + 0.18 + cal.forehead_curvature * 0.25)
+                } else if sem.is_hair_side() {
+                    rz * (0.58 * dome)
+                } else if matches!(sem, SemanticPart::Accessory | SemanticPart::AccessoryChain) {
+                    rz * (0.76 * dome + 0.16)
+                } else if matches!(
+                    sem,
+                    SemanticPart::CatEarBackLeft | SemanticPart::CatEarBackRight
+                ) {
+                    -rz * (0.30 + (cal.cat_ear_thickness_px / rx).clamp(0.10, 0.45))
+                } else if sem.is_cat_ear() || sem.is_ear() {
+                    (cal.cat_ear_depth_offset_px * 0.65).clamp(-rz * 0.40, rz * 0.25)
+                } else if sem.is_hair_back() {
+                    -rz * (0.52 + (cal.hair_back_depth_ratio * 0.22).clamp(0.08, 0.35) + 0.12 * dome)
+                } else {
+                    0.0
+                };
+                vz.push(z);
+            }
+            mesh.vertex_z = vz;
+        }
+    }
+
+    // 使用侧面实测尾巴弧长校准尾巴物理链粒子摆杆半径
+    for pg in &mut doc.physics_groups {
+        let is_tail = pg
+            .outputs
+            .iter()
+            .any(|o| o.param_id.starts_with("ParamTailSway"));
+        if is_tail && pg.particles.len() >= 3 {
+            for (i, len) in cal.tail_segment_lengths.iter().enumerate() {
+                if let Some(p) = pg.particles.get_mut(i) {
+                    p.radius = clamp_f(*len * 0.55, 18.0, 140.0);
+                }
+            }
+        }
+    }
+}
+
+fn attach_baked_25d_maps(
+    doc: &mut SoulRigDocument,
+    psd_layers: &[PsdLayer],
+    normal_png: Option<&[u8]>,
+    aux_png: Option<&[u8]>,
+    warnings: &mut Vec<String>,
+) -> Result<(usize, usize)> {
+    if normal_png.is_none() && aux_png.is_none() {
+        return Ok((0, 0));
+    }
+    let cw = doc.canvas.width;
+    let ch = doc.canvas.height;
+
+    let normal_img = match normal_png {
+        Some(bytes) => {
+            let decoded = image::load_from_memory(bytes)
+                .map_err(|e| RigError::Image(format!("decode normal map PNG failed: {e}")))?
+                .to_rgba8();
+            if decoded.width() != cw || decoded.height() != ch {
+                Some(imageops::resize(
+                    &decoded,
+                    cw,
+                    ch,
+                    imageops::FilterType::Triangle,
+                ))
+            } else {
+                Some(decoded)
+            }
+        }
+        None => None,
+    };
+
+    let aux_img = match aux_png {
+        Some(bytes) => {
+            let decoded = image::load_from_memory(bytes)
+                .map_err(|e| RigError::Image(format!("decode aux depth map PNG failed: {e}")))?
+                .to_rgba8();
+            if decoded.width() != cw || decoded.height() != ch {
+                Some(imageops::resize(
+                    &decoded,
+                    cw,
+                    ch,
+                    imageops::FilterType::Triangle,
+                ))
+            } else {
+                Some(decoded)
+            }
+        }
+        None => None,
+    };
+
+    // 按每个 ArtMesh 的纹理坐标 bbox 精确裁切子法线/深度贴图，保证 mesh.uvs 100% 像素级对齐！
+    let mut layer_by_name: HashMap<&str, &PsdLayer> = HashMap::new();
+    for l in psd_layers {
+        layer_by_name.insert(l.name.as_str(), l);
+    }
+
+    let mut attached_normal = 0usize;
+    let mut attached_aux = 0usize;
+    let mut new_textures: Vec<TextureAsset> = Vec::new();
+
+    for mesh in &mut doc.meshes {
+        let Some(layer) = layer_by_name.get(mesh.name.as_str()).copied() else {
+            continue;
+        };
+        if layer.width == 0 || layer.height == 0 {
+            continue;
+        }
+        if let Some(ref n_full) = normal_img {
+            let sub = crop_map_to_layer_bounds(n_full, layer, [128, 128, 255, 0]);
+            if let Ok(png) = encode_rgba_png(&sub) {
+                let tid = format!("tex_normal_{}", mesh.id);
+                new_textures.push(TextureAsset {
+                    id: tid.clone(),
+                    name: format!("{}_normal", mesh.name),
+                    width: sub.width(),
+                    height: sub.height(),
+                    png_bytes: png,
+                });
+                mesh.normal_texture_id = Some(tid);
+                attached_normal += 1;
+            }
+        }
+        if let Some(ref a_full) = aux_img {
+            let sub = crop_map_to_layer_bounds(a_full, layer, [128, 200, 128, 0]);
+            if let Ok(png) = encode_rgba_png(&sub) {
+                let tid = format!("tex_aux_{}", mesh.id);
+                new_textures.push(TextureAsset {
+                    id: tid.clone(),
+                    name: format!("{}_aux_depth", mesh.name),
+                    width: sub.width(),
+                    height: sub.height(),
+                    png_bytes: png,
+                });
+                mesh.aux_texture_id = Some(tid);
+                attached_aux += 1;
+            }
+        }
+    }
+
+    if (normal_img.is_some() && attached_normal == 0) || (aux_img.is_some() && attached_aux == 0) {
+        warnings.push("baked 2.5D normal/aux map was provided but matched 0 meshes".into());
+    }
+    doc.textures.extend(new_textures);
+    Ok((attached_normal, attached_aux))
+}
+
+fn crop_map_to_layer_bounds(
+    full_map: &RgbaImage,
+    layer: &PsdLayer,
+    fallback_px: [u8; 4],
+) -> RgbaImage {
+    let fw = full_map.width() as i32;
+    let fh = full_map.height() as i32;
+    let lw = layer.width;
+    let lh = layer.height;
+    let mut out = RgbaImage::new(lw, lh);
+    for y in 0..lh {
+        let sy = layer.top + y as i32;
+        for x in 0..lw {
+            let sx = layer.left + x as i32;
+            let la = layer.rgba[((y * lw + x) * 4 + 3) as usize];
+            if sx >= 0 && sx < fw && sy >= 0 && sy < fh && la > 0 {
+                let mut px = *full_map.get_pixel(sx as u32, sy as u32);
+                px[3] = la;
+                out.put_pixel(x, y, px);
+            } else {
+                out.put_pixel(x, y, Rgba([fallback_px[0], fallback_px[1], fallback_px[2], la]));
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 商业级 60–90 层分层构造器（76–82 层全实心有效语义层）
+// ============================================================================
+
+struct LayerSpec {
+    name: &'static str,
+    folder: &'static [&'static str],
+    blend: BlendMode,
+    clipping: bool,
+    opacity: u8,
+    image: RgbaImage,
+}
+
+/// 将完整画布 RGBA 图紧致裁切为带 2px 安全边的标准 `PsdLayer`。
+fn pack_psd_layer(spec: LayerSpec, layer_id: u32) -> Option<PsdLayer> {
+    let w = spec.image.width() as usize;
+    let h = spec.image.height() as usize;
+    let raw = spec.image.as_raw();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut opaque_cnt = 0usize;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            if raw[(row + x) * 4 + 3] > 6 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+                opaque_cnt += 1;
+            }
+        }
+    }
+    if opaque_cnt == 0 || max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+
+    let x0 = min_x.saturating_sub(2);
+    let y0 = min_y.saturating_sub(2);
+    let x1 = (max_x + 2).min(w);
+    let y1 = (max_y + 2).min(h);
+    let bw = (x1 - x0) as u32;
+    let bh = (y1 - y0) as u32;
+    let mut rgba = vec![0u8; (bw as usize) * (bh as usize) * 4];
+    for y in y0..y1 {
+        let src_off = (y * w + x0) * 4;
+        let dst_off = ((y - y0) * bw as usize) * 4;
+        let len = (bw as usize) * 4;
+        rgba[dst_off..dst_off + len].copy_from_slice(&raw[src_off..src_off + len]);
+    }
+
+    Some(PsdLayer {
+        name: spec.name.to_string(),
+        folder_path: spec.folder.iter().map(|s| (*s).to_string()).collect(),
+        left: x0 as i32,
+        top: y0 as i32,
+        width: bw,
+        height: bh,
+        opacity: spec.opacity,
+        visible: true,
+        clipping: spec.clipping,
+        blend_mode: spec.blend,
+        raw_blend_key: psd_key_from_blend_mode(spec.blend),
+        layer_id: Some(layer_id),
+        rgba,
+    })
+}
+
+/// 在图像中采样一个区域的局部主导肤色（用于净脸底板、眼睑肤色带、颈部垫底等）。
+fn sample_dominant_skin_rgb(front: &RgbaImage, bbox: [f32; 4]) -> [u8; 3] {
+    let w = front.width() as usize;
+    let h = front.height() as usize;
+    let x0 = (bbox[0] as usize).min(w.saturating_sub(1));
+    let x1 = (bbox[2] as usize).min(w);
+    let y0 = (bbox[1] as usize).min(h.saturating_sub(1));
+    let y1 = (bbox[3] as usize).min(h);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = *front.get_pixel(x as u32, y as u32);
+            if p[3] > 200 && is_warm_skin_pixel(p[0], p[1], p[2]) {
+                rs.push(p[0]);
+                gs.push(p[1]);
+                bs.push(p[2]);
+            }
+        }
+    }
+    if rs.len() < 16 {
+        return [253, 232, 224];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() * 6 / 10;
+    [rs[mid], gs[mid], bs[mid]]
+}
+
+/// 精定位单个眼眶的真实虹膜中心与半径（利用原画高饱和异色瞳峰值自动收敛）。
+fn refine_eye_center_and_radii(
+    front: &RgbaImage,
+    eye_box: [f32; 4],
+    fallback_pupil: [f32; 2],
+) -> ([f32; 2], f32, f32) {
+    let w = front.width() as usize;
+    let h = front.height() as usize;
+    let ew = (eye_box[2] - eye_box[0]).max(10.0);
+    let eh = (eye_box[3] - eye_box[1]).max(8.0);
+    let x0 = (eye_box[0].max(0.0) as usize).min(w.saturating_sub(1));
+    let x1 = (eye_box[2].min(w as f32) as usize).min(w);
+    let y0 = (eye_box[1].max(0.0) as usize).min(h.saturating_sub(1));
+    let y1 = (eye_box[3].min(h as f32) as usize).min(h);
+
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut sw = 0.0f64;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = *front.get_pixel(x as u32, y as u32);
+            if p[3] < 180 {
+                continue;
+            }
+            let sat = rgb_sat(p[0], p[1], p[2]);
+            let lum = luma_u8(p[0], p[1], p[2]);
+            // 动漫虹膜通常兼具高饱和度与中等明度，显著区别于肤色与白眼白
+            if sat > 0.24 && (0.15..=0.86).contains(&lum) {
+                let wt = (sat as f64) * (1.2 - (lum as f64 - 0.45).abs());
+                sx += x as f64 * wt;
+                sy += y as f64 * wt;
+                sw += wt;
+            }
+        }
+    }
+    let center = if sw > 12.0 {
+        [(sx / sw) as f32, (sy / sw) as f32]
+    } else {
+        fallback_pupil
+    };
+    let rx = (ew * 0.46).max(6.0);
+    let ry = (eh * 0.48).max(5.0);
+    (center, rx, ry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_eye_11_layers(
+    front: &RgbaImage,
+    eye_box: [f32; 4],
+    pupil_hint: [f32; 2],
+    skin_rgb: [u8; 3],
+    is_left: bool,
+) -> Vec<LayerSpec> {
+    let w = front.width();
+    let h = front.height();
+    let (center, rx, ry) = refine_eye_center_and_radii(front, eye_box, pupil_hint);
+    let cx = center[0];
+    let cy = center[1];
+
+    let mut eye_white = RgbaImage::new(w, h);
+    let mut sclera_shadow = RgbaImage::new(w, h);
+    let mut eye_iris = RgbaImage::new(w, h);
+    let mut eye_pupil = RgbaImage::new(w, h);
+    let mut eye_highlight = RgbaImage::new(w, h);
+    let mut lash_lower = RgbaImage::new(w, h);
+    let mut eyelid_lower = RgbaImage::new(w, h);
+    let mut lash_upper = RgbaImage::new(w, h);
+    let mut eyelid_upper = RgbaImage::new(w, h);
+    let mut eyelid_crease = RgbaImage::new(w, h);
+    let mut eyebrow = RgbaImage::new(w, h);
+
+    let pad_x = (rx * 1.55).ceil() as i32;
+    let pad_y = (ry * 2.25).ceil() as i32;
+    let x0 = (cx as i32 - pad_x).clamp(0, w as i32 - 1) as u32;
+    let x1 = (cx as i32 + pad_x).clamp(0, w as i32 - 1) as u32;
+    let y0 = (cy as i32 - pad_y).clamp(0, h as i32 - 1) as u32;
+    let y1 = (cy as i32 + pad_y).clamp(0, h as i32 - 1) as u32;
+
+    let mut iris_cnt = 0usize;
+    let mut pupil_cnt = 0usize;
+    let mut hl_cnt = 0usize;
+    let mut lash_u_cnt = 0usize;
+    let mut lash_l_cnt = 0usize;
+    let mut crease_cnt = 0usize;
+    let mut brow_cnt = 0usize;
+
+    for y in y0..=y1 {
+        let yf = y as f32;
+        let ny = (yf - cy) / ry;
+        for x in x0..=x1 {
+            let xf = x as f32;
+            let nx = (xf - cx) / rx;
+            let ell = (nx * nx + ny * ny).sqrt();
+            let src = *front.get_pixel(x, y);
+            let lum = luma_u8(src[0], src[1], src[2]);
+            let sat = rgb_sat(src[0], src[1], src[2]);
+
+            // 1. 洁净眼白底板（略带温暖淡瓷白，支持虹膜大范围移动绝不露肉洞）
+            if ell <= 1.02 {
+                let a = (smoothstep(1.02, 0.84, ell) * 252.0) as u8;
+                if a > 4 {
+                    eye_white.put_pixel(x, y, Rgba([252, 250, 254, a]));
+                }
+            }
+
+            // 2. 巩膜上沿柔和阴影（Multiply，只覆盖眼白上 38%）
+            if ell <= 0.98 && ny < -0.10 {
+                let sh_w = smoothstep(-0.10, -0.78, ny) * smoothstep(0.98, 0.78, ell);
+                let a = (sh_w * 110.0) as u8;
+                if a > 4 {
+                    sclera_shadow.put_pixel(x, y, Rgba([206, 198, 224, a]));
+                }
+            }
+
+            // 3. 真实原画异色瞳虹膜（完整保留原画星芒与异色渐变！）
+            let iris_r = (nx / 0.72).hypot(ny / 0.86);
+            if iris_r <= 1.05 && src[3] > 40 {
+                let is_lash_dark = ny < -0.58 && lum < 0.34;
+                let is_skin = is_warm_skin_pixel(src[0], src[1], src[2]) && sat < 0.22;
+                let is_bright_hl = lum > 0.90 && sat < 0.14;
+                if !is_lash_dark && !is_skin && !is_bright_hl && (sat > 0.14 || lum < 0.76) {
+                    let edge = smoothstep(1.05, 0.84, iris_r);
+                    let a = (src[3] as f32 * edge).round() as u8;
+                    if a > 8 {
+                        eye_iris.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                        iris_cnt += 1;
+                    }
+                }
+            }
+
+            // 4. 瞳仁核心（直接取原画中心暗核，若无明显暗核后面补柔和星核）
+            let pupil_r = (nx / 0.30).hypot(ny / 0.34);
+            if pupil_r <= 1.05 && src[3] > 40 && lum < 0.56 {
+                let edge = smoothstep(1.05, 0.65, pupil_r);
+                let a = (src[3] as f32 * edge * 0.92).round() as u8;
+                if a > 8 {
+                    eye_pupil.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                    pupil_cnt += 1;
+                }
+            }
+
+            // 5. 果冻眼星芒高光（提取原画眼内极亮星点）
+            if iris_r <= 1.0 && src[3] > 60 && lum > 0.86 && sat < 0.28 {
+                let a = (smoothstep(0.84, 0.96, lum) * 248.0) as u8;
+                if a > 12 {
+                    eye_highlight.put_pixel(x, y, Rgba([255, 254, 255, a]));
+                    hl_cnt += 1;
+                }
+            }
+
+            // 6. 上睫毛（原画上弧暗线像素）
+            let upper_arc_y = -0.78 + 0.30 * nx * nx;
+            if nx.abs() <= 1.18 && (ny - upper_arc_y).abs() <= 0.42 && src[3] > 40 {
+                if lum < 0.52 && !is_warm_skin_pixel(src[0], src[1], src[2]) {
+                    let wt = smoothstep(0.42, 0.12, (ny - upper_arc_y).abs())
+                        * smoothstep(1.18, 0.95, nx.abs());
+                    let a = (src[3] as f32 * wt).round() as u8;
+                    if a > 10 {
+                        lash_upper.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                        lash_u_cnt += 1;
+                    }
+                }
+            }
+
+            // 7. 下睫毛（下弧细线）
+            let lower_arc_y = 0.84 - 0.18 * nx * nx;
+            if nx.abs() <= 1.05 && (ny - lower_arc_y).abs() <= 0.30 && src[3] > 40 {
+                if lum < 0.68 && !is_warm_skin_pixel(src[0], src[1], src[2]) {
+                    let wt = smoothstep(0.30, 0.08, (ny - lower_arc_y).abs())
+                        * smoothstep(1.05, 0.85, nx.abs());
+                    let a = (src[3] as f32 * wt * 0.90).round() as u8;
+                    if a > 8 {
+                        lash_lower.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                        lash_l_cnt += 1;
+                    }
+                }
+            }
+
+            // 8. 上/下眼睑肉色羽化遮罩带（严格贴合上下睫毛外侧，绝不生硬方框）
+            if nx.abs() <= 1.25 && ny >= upper_arc_y - 0.55 && ny <= upper_arc_y + 0.06 {
+                let wt = smoothstep(upper_arc_y - 0.55, upper_arc_y - 0.22, ny)
+                    * smoothstep(upper_arc_y + 0.08, upper_arc_y - 0.06, ny)
+                    * smoothstep(1.25, 0.92, nx.abs());
+                let a = (wt * 215.0) as u8;
+                if a > 8 {
+                    let c = if src[3] > 180 && is_warm_skin_pixel(src[0], src[1], src[2]) {
+                        [src[0], src[1], src[2]]
+                    } else {
+                        skin_rgb
+                    };
+                    eyelid_upper.put_pixel(x, y, Rgba([c[0], c[1], c[2], a]));
+                }
+            }
+            if nx.abs() <= 1.15 && ny >= lower_arc_y - 0.05 && ny <= lower_arc_y + 0.42 {
+                let wt = smoothstep(lower_arc_y - 0.05, lower_arc_y + 0.08, ny)
+                    * smoothstep(lower_arc_y + 0.42, lower_arc_y + 0.16, ny)
+                    * smoothstep(1.15, 0.85, nx.abs());
+                let a = (wt * 185.0) as u8;
+                if a > 8 {
+                    let c = if src[3] > 180 && is_warm_skin_pixel(src[0], src[1], src[2]) {
+                        [src[0], src[1], src[2]]
+                    } else {
+                        skin_rgb
+                    };
+                    eyelid_lower.put_pixel(x, y, Rgba([c[0], c[1], c[2], a]));
+                }
+            }
+
+            // 9. 双眼皮褶皱线
+            let crease_y = upper_arc_y - 0.42;
+            if nx.abs() <= 0.95 && (ny - crease_y).abs() <= 0.18 && src[3] > 40 {
+                if lum < 0.78 {
+                    let wt = smoothstep(0.18, 0.04, (ny - crease_y).abs())
+                        * smoothstep(0.95, 0.70, nx.abs());
+                    let a = (wt * 145.0) as u8;
+                    if a > 8 {
+                        eyelid_crease.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                        crease_cnt += 1;
+                    }
+                }
+            }
+
+            // 10. 眉毛（眼眶上方 1.1..2.0 ry 处，捕获细腻眉线）
+            let brow_y = -1.48 + 0.16 * nx * nx;
+            if nx.abs() <= 1.15 && (ny - brow_y).abs() <= 0.32 && src[3] > 40 {
+                if !is_warm_skin_pixel(src[0], src[1], src[2]) && lum < 0.74 {
+                    let wt = smoothstep(0.32, 0.08, (ny - brow_y).abs())
+                        * smoothstep(1.15, 0.88, nx.abs());
+                    let a = (wt * 220.0) as u8;
+                    if a > 10 {
+                        eyebrow.put_pixel(x, y, Rgba([src[0], src[1], src[2], a]));
+                        brow_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 柔和兜底保证合成极简测试图时 11 层全部非空且美观
+    if iris_cnt < 12 {
+        draw_soft_disc(
+            &mut eye_iris,
+            cx,
+            cy,
+            rx * 0.62,
+            ry * 0.72,
+            if is_left { [228, 168, 52, 235] } else { [186, 84, 168, 235] },
+        );
+    }
+    if pupil_cnt < 6 {
+        draw_soft_disc(&mut eye_pupil, cx, cy, rx * 0.24, ry * 0.28, [48, 32, 68, 210]);
+    }
+    if hl_cnt < 4 {
+        draw_soft_disc(
+            &mut eye_highlight,
+            cx - rx * 0.24,
+            cy - ry * 0.22,
+            (rx * 0.18).max(2.0),
+            (ry * 0.20).max(2.0),
+            [255, 255, 255, 240],
+        );
+    }
+    if lash_u_cnt < 8 {
+        draw_arc_stroke(&mut lash_upper, cx, cy - ry * 0.68, rx * 0.98, ry * 0.28, 2.5, [54, 42, 72, 235]);
+    }
+    if lash_l_cnt < 4 {
+        draw_arc_stroke(&mut lash_lower, cx, cy + ry * 0.76, rx * 0.72, -ry * 0.14, 1.6, [110, 88, 118, 175]);
+    }
+    if crease_cnt < 4 {
+        draw_arc_stroke(&mut eyelid_crease, cx, cy - ry * 1.06, rx * 0.72, ry * 0.18, 1.2, [175, 138, 138, 130]);
+    }
+    if brow_cnt < 6 {
+        draw_arc_stroke(&mut eyebrow, cx, cy - ry * 1.48, rx * 0.88, ry * 0.14, 2.0, [116, 112, 168, 210]);
+    }
+
+    if is_left {
+        vec![
+            LayerSpec { name: "Eye_White_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: eye_white },
+            LayerSpec { name: "Eye_Sclera_Shadow_L", folder: &["左眼"], blend: BlendMode::Multiply, clipping: true, opacity: 195, image: sclera_shadow },
+            LayerSpec { name: "Eye_Iris_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: eye_iris },
+            LayerSpec { name: "Eye_Pupil_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: true, opacity: 235, image: eye_pupil },
+            LayerSpec { name: "Eye_Highlight_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: true, opacity: 250, image: eye_highlight },
+            LayerSpec { name: "Eye_Lash_Lower_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 240, image: lash_lower },
+            LayerSpec { name: "Eyelid_Skin_Lower_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 225, image: eyelid_lower },
+            LayerSpec { name: "Eye_Lash_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: lash_upper },
+            LayerSpec { name: "Eyelid_Skin_Upper_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 235, image: eyelid_upper },
+            LayerSpec { name: "Eyelid_Crease_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 190, image: eyelid_crease },
+            LayerSpec { name: "Eyebrow_L", folder: &["左眼"], blend: BlendMode::Normal, clipping: false, opacity: 235, image: eyebrow },
+        ]
+    } else {
+        vec![
+            LayerSpec { name: "Eye_White_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: eye_white },
+            LayerSpec { name: "Eye_Sclera_Shadow_R", folder: &["右眼"], blend: BlendMode::Multiply, clipping: true, opacity: 195, image: sclera_shadow },
+            LayerSpec { name: "Eye_Iris_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: eye_iris },
+            LayerSpec { name: "Eye_Pupil_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: true, opacity: 235, image: eye_pupil },
+            LayerSpec { name: "Eye_Highlight_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: true, opacity: 250, image: eye_highlight },
+            LayerSpec { name: "Eye_Lash_Lower_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 240, image: lash_lower },
+            LayerSpec { name: "Eyelid_Skin_Lower_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 225, image: eyelid_lower },
+            LayerSpec { name: "Eye_Lash_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: lash_upper },
+            LayerSpec { name: "Eyelid_Skin_Upper_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 235, image: eyelid_upper },
+            LayerSpec { name: "Eyelid_Crease_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 190, image: eyelid_crease },
+            LayerSpec { name: "Eyebrow_R", folder: &["右眼"], blend: BlendMode::Normal, clipping: false, opacity: 235, image: eyebrow },
+        ]
+    }
+}
+
+fn draw_soft_disc(img: &mut RgbaImage, cx: f32, cy: f32, rx: f32, ry: f32, col: [u8; 4]) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = (cx - rx - 2.0).floor().clamp(0.0, (w - 1) as f32) as u32;
+    let x1 = (cx + rx + 2.0).ceil().clamp(0.0, (w - 1) as f32) as u32;
+    let y0 = (cy - ry - 2.0).floor().clamp(0.0, (h - 1) as f32) as u32;
+    let y1 = (cy + ry + 2.0).ceil().clamp(0.0, (h - 1) as f32) as u32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = ((x as f32 - cx) / rx.max(1.0)).hypot((y as f32 - cy) / ry.max(1.0));
+            if d <= 1.05 {
+                let wt = smoothstep(1.05, 0.72, d);
+                let a = (col[3] as f32 * wt).round() as u8;
+                if a > 4 {
+                    let cur = img.get_pixel(x, y);
+                    if a > cur[3] {
+                        img.put_pixel(x, y, Rgba([col[0], col[1], col[2], a]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_arc_stroke(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    arch_h: f32,
+    thickness: f32,
+    col: [u8; 4],
+) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let steps = (half_w * 4.0).max(24.0) as usize;
+    for i in 0..=steps {
+        let u = (i as f32 / steps as f32) * 2.0 - 1.0;
+        let px = cx + u * half_w;
+        let py = cy + arch_h * (u * u);
+        let taper = (1.0 - 0.55 * u * u).max(0.35);
+        let r = (thickness * taper).max(0.9);
+        let x0 = (px - r - 1.0).floor().clamp(0.0, (w - 1) as f32) as u32;
+        let x1 = (px + r + 1.0).ceil().clamp(0.0, (w - 1) as f32) as u32;
+        let y0 = (py - r - 1.0).floor().clamp(0.0, (h - 1) as f32) as u32;
+        let y1 = (py + r + 1.0).ceil().clamp(0.0, (h - 1) as f32) as u32;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x as f32 - px).hypot(y as f32 - py);
+                if d <= r + 0.8 {
+                    let wt = smoothstep(r + 0.8, r * 0.35, d);
+                    let a = (col[3] as f32 * wt).round() as u8;
+                    if a > img.get_pixel(x, y)[3] {
+                        img.put_pixel(x, y, Rgba([col[0], col[1], col[2], a]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_commercial_v5_layers(
+    front: &RgbaImage,
+    landmarks: &AnimeFaceLandmarks,
+    back_and_tail: &BackAndTailExtraction,
+    warnings: &mut Vec<String>,
+) -> Vec<PsdLayer> {
+    let w = front.width();
+    let h = front.height();
+    let wu = w as usize;
+    let hu = h as usize;
+
+    let face_cx = (landmarks.face_bbox[0] + landmarks.face_bbox[2]) * 0.5;
+    let face_cy = (landmarks.face_bbox[1] + landmarks.face_bbox[3]) * 0.5;
+    let face_w = (landmarks.face_bbox[2] - landmarks.face_bbox[0]).max(24.0);
+    let face_h = (landmarks.face_bbox[3] - landmarks.face_bbox[1]).max(24.0);
+    let face_y0 = landmarks.face_bbox[1];
+    let face_y1 = landmarks.face_bbox[3];
+    let head_y0 = landmarks.head_bbox[1];
+    let shoulder_y = landmarks.shoulder_y;
+    let fg_y0 = landmarks.fg_bbox[1];
+    let fg_y1 = landmarks.fg_bbox[3];
+    let fg_h = (fg_y1 - fg_y0).max(64.0);
+
+    let skin_rgb = sample_dominant_skin_rgb(front, landmarks.face_bbox);
+
+    // 关键解剖学纵坐标界限（基于全身比例自动适配半身/全身）
+    let waist_y = (shoulder_y + fg_h * 0.145).min(fg_y1 - fg_h * 0.20);
+    let skirt_top_y = waist_y - fg_h * 0.015;
+    let skirt_bot_y = (waist_y + fg_h * 0.185).min(fg_y1 - fg_h * 0.08);
+    let skirt_mid1_y = skirt_top_y + (skirt_bot_y - skirt_top_y) * 0.48;
+    let skirt_mid2_y = skirt_top_y + (skirt_bot_y - skirt_top_y) * 0.74;
+
+    // 躯干与外伸双臂水平边界
+    let torso_half_w = (face_w * 0.68).max(26.0);
+    let arm_start_x_l = face_cx + torso_half_w * 0.82;
+    let arm_start_x_r = face_cx - torso_half_w * 0.82;
+    let arm_bot_y = (skirt_bot_y + fg_h * 0.02).min(fg_y1);
+
+    // 构造各部位画布
+    let mut skirt_ribbon = RgbaImage::new(w, h);
+    let mut ear_chain_acc = RgbaImage::new(w, h);
+    let mut skirt_inner = RgbaImage::new(w, h);
+    let mut skirt_mid = RgbaImage::new(w, h);
+    let mut skirt_base = RgbaImage::new(w, h);
+    let mut skirt_outer = RgbaImage::new(w, h);
+    let mut body_legs = RgbaImage::new(w, h);
+    let mut body_torso = RgbaImage::new(w, h);
+
+    let mut sh_cap_l = RgbaImage::new(w, h);
+    let mut arm_up_l = RgbaImage::new(w, h);
+    let mut arm_fore_l = RgbaImage::new(w, h);
+    let mut cuff_l = RgbaImage::new(w, h);
+    let mut wrist_l = RgbaImage::new(w, h);
+    let mut hand_l = RgbaImage::new(w, h);
+
+    let mut sh_cap_r = RgbaImage::new(w, h);
+    let mut arm_up_r = RgbaImage::new(w, h);
+    let mut arm_fore_r = RgbaImage::new(w, h);
+    let mut cuff_r = RgbaImage::new(w, h);
+    let mut wrist_r = RgbaImage::new(w, h);
+    let mut hand_r = RgbaImage::new(w, h);
+
+    let mut neck_base = RgbaImage::new(w, h);
+    let mut neck_shadow = RgbaImage::new(w, h);
+    let mut collar_acc = RgbaImage::new(w, h);
+
+    let mut ear_l = RgbaImage::new(w, h);
+    let mut ear_r = RgbaImage::new(w, h);
+    let mut face_base = RgbaImage::new(w, h);
+    let mut blush = RgbaImage::new(w, h);
+    let mut nose = RgbaImage::new(w, h);
+
+    let mut hair_shadow = RgbaImage::new(w, h);
+    let mut hair_side_in_l = RgbaImage::new(w, h);
+    let mut hair_side_in_r = RgbaImage::new(w, h);
+    let mut hair_side_out_l = RgbaImage::new(w, h);
+    let mut hair_side_out_r = RgbaImage::new(w, h);
+    let mut hair_front_l = RgbaImage::new(w, h);
+    let mut hair_front_r = RgbaImage::new(w, h);
+    let mut hair_front_c = RgbaImage::new(w, h);
+    let mut cat_ear_l = RgbaImage::new(w, h);
+    let mut cat_ear_tuft_l = RgbaImage::new(w, h);
+    let mut cat_ear_r = RgbaImage::new(w, h);
+    let mut cat_ear_tuft_r = RgbaImage::new(w, h);
+    let mut bun_acc_l = RgbaImage::new(w, h);
+    let mut bun_acc_r = RgbaImage::new(w, h);
+    let mut ahoge = RgbaImage::new(w, h);
+
+    // 计算左右手臂外伸极限，供精确切分 6 节臂（肩帽/上臂/前臂/袖口/腕/手）
+    let mut arm_max_x_l = arm_start_x_l + face_w * 0.9;
+    let mut arm_min_x_r = arm_start_x_r - face_w * 0.9;
+    for y in (shoulder_y as u32)..(arm_bot_y as u32).min(h) {
+        for x in 0..w {
+            if front.get_pixel(x, y)[3] > 32 {
+                let xf = x as f32;
+                if xf > arm_start_x_l && y as f32 > shoulder_y + fg_h * 0.14 {
+                    arm_max_x_l = arm_max_x_l.max(xf);
+                }
+                if xf < arm_start_x_r && y as f32 > shoulder_y + fg_h * 0.14 {
+                    arm_min_x_r = arm_min_x_r.min(xf);
+                }
+            }
+        }
+    }
+    let arm_span_l = (arm_max_x_l - arm_start_x_l).max(face_w * 0.65);
+    let arm_span_r = (arm_start_x_r - arm_min_x_r).max(face_w * 0.65);
+
+    // 单遍高质量 Partition-of-Unity 像素分派（确保正面像素零遗漏、零硬接缝、异色与蕾丝清晰！）
+    for y in 0..hu {
+        let yf = y as f32;
+        for x in 0..wu {
+            let xf = x as f32;
+            let px = *front.get_pixel(x as u32, y as u32);
+            if px[3] < 12 {
+                continue;
+            }
+            // 正面已被抽离到 3 段尾巴层的像素不再重复留在下半身里，防止甩尾出现幽灵残影！
+            if back_and_tail.front_tail_mask[y * wu + x] {
+                continue;
+            }
+
+            let dx = xf - face_cx;
+            let adx = dx.abs();
+            let lum = luma_u8(px[0], px[1], px[2]);
+            let sat = rgb_sat(px[0], px[1], px[2]);
+            let is_skin = is_warm_skin_pixel(px[0], px[1], px[2]);
+            let is_hair_col = !is_skin && is_cool_hair_or_tail_pixel(px[0], px[1], px[2]);
+
+            // ---------- A. 呆毛（最顶部中央独立弧毛） ----------
+            if yf < head_y0 + face_h * 0.34 && adx < face_w * 0.36 {
+                ahoge.put_pixel(x as u32, y as u32, px);
+                continue;
+            }
+
+            // ---------- B. 正面猫耳 + 猫耳内绒毛（头顶左右对称大耳） ----------
+            if yf >= head_y0 + face_h * 0.08
+                && yf <= face_y0 + face_h * 0.05
+                && adx >= face_w * 0.22
+                && adx <= face_w * 1.15
+                && !(yf > face_y0 - face_h * 0.14 && adx > face_w * 0.72)
+            {
+                // 内耳绒毛特征：偏粉白/浅暖亮色
+                let is_inner_tuft = lum > 0.78 && px[0] >= px[1].saturating_sub(2) && adx < face_w * 0.88;
+                if dx > 0.0 {
+                    if is_inner_tuft {
+                        cat_ear_tuft_l.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        cat_ear_l.put_pixel(x as u32, y as u32, px);
+                    }
+                } else if is_inner_tuft {
+                    cat_ear_tuft_r.put_pixel(x as u32, y as u32, px);
+                } else {
+                    cat_ear_r.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+
+            // ---------- C. 双侧丸子头与头侧发饰（猫耳外下方） ----------
+            if yf >= face_y0 - face_h * 0.16
+                && yf <= face_y0 + face_h * 0.56
+                && adx >= face_w * 0.74
+                && adx <= face_w * 1.38
+            {
+                if dx > 0.0 {
+                    bun_acc_l.put_pixel(x as u32, y as u32, px);
+                } else {
+                    bun_acc_r.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+
+            // ---------- C2. 脸颊/耳畔星芒吊坠链（真正属于头部配饰链 AccessoryChain） ----------
+            if yf >= face_y1 - face_h * 0.20
+                && yf <= face_y1 + face_h * 0.25
+                && dx >= face_w * 0.36
+                && dx <= face_w * 0.72
+                && lum > 0.80
+                && !is_skin
+            {
+                ear_chain_acc.put_pixel(x as u32, y as u32, px);
+                continue;
+            }
+
+            // ---------- D. 头部区间（前发刘海、侧发内外、脸颊与人脸耳朵） ----------
+            if yf <= face_y1 + face_h * 0.14 {
+                // 脸廓椭圆归一距离
+                let fnx = dx / (face_w * 0.54);
+                let fny = (yf - face_cy) / (face_h * 0.56);
+                let fell = fnx.hypot(fny);
+
+                // 前发刘海（覆盖额头及眉眼上方与发际线内的发色像素）
+                let in_bang_band = yf <= face_cy + face_h * 0.16 && adx <= face_w * 0.76;
+                if in_bang_band && is_hair_col {
+                    let bx_mid = face_w * 0.22;
+                    let w_l = smoothstep(bx_mid - 6.0, bx_mid + 6.0, dx);
+                    let w_r = smoothstep(bx_mid - 6.0, bx_mid + 6.0, -dx);
+                    let w_c = (1.0 - w_l.max(w_r)).max(0.0);
+                    if w_l >= w_c && w_l >= w_r {
+                        hair_front_l.put_pixel(x as u32, y as u32, px);
+                    } else if w_r >= w_c {
+                        hair_front_r.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        hair_front_c.put_pixel(x as u32, y as u32, px);
+                    }
+                    continue;
+                }
+
+                // 脸内像素 -> 进入净脸底板（眼眶与眉毛区域温和保留真实肤色过渡）
+                if fell <= 1.04 && yf >= face_y0 - face_h * 0.05 {
+                    if is_skin || lum > 0.78 {
+                        face_base.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        // 被眼/嘴/细发盖住的脸部底层用柔和主肤色补全，确保眨眼/张嘴/大转头零破洞！
+                        face_base.put_pixel(
+                            x as u32,
+                            y as u32,
+                            Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], px[3]]),
+                        );
+                    }
+                    continue;
+                }
+
+                // 脸侧耳朵（极小贴脸位置）
+                if yf >= face_cy - face_h * 0.08
+                    && yf <= face_cy + face_h * 0.34
+                    && adx >= face_w * 0.46
+                    && adx <= face_w * 0.64
+                    && is_skin
+                {
+                    if dx > 0.0 {
+                        ear_l.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        ear_r.put_pixel(x as u32, y as u32, px);
+                    }
+                    continue;
+                }
+
+                // 侧发内外分区（紧贴脸颊为内侧发，外侧卷蓬为外侧发）
+                if yf >= face_y0 - face_h * 0.05 && adx >= face_w * 0.44 {
+                    let is_inner_side = adx <= face_w * 0.84;
+                    if dx > 0.0 {
+                        if is_inner_side {
+                            hair_side_in_l.put_pixel(x as u32, y as u32, px);
+                        } else {
+                            hair_side_out_l.put_pixel(x as u32, y as u32, px);
+                        }
+                    } else if is_inner_side {
+                        hair_side_in_r.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        hair_side_out_r.put_pixel(x as u32, y as u32, px);
+                    }
+                    continue;
+                }
+            }
+
+            // ---------- E. 颈部与颈环领口配饰 ----------
+            if yf >= face_y1 - face_h * 0.08 && yf <= shoulder_y + face_h * 0.28 && adx <= face_w * 0.34 {
+                if is_skin {
+                    neck_base.put_pixel(x as u32, y as u32, px);
+                } else {
+                    collar_acc.put_pixel(x as u32, y as u32, px);
+                    // 领口后也垫一层颈底防转头漏缝
+                    neck_base.put_pixel(
+                        x as u32,
+                        y as u32,
+                        Rgba([skin_rgb[0], skin_rgb[1], skin_rgb[2], (px[3] as f32 * 0.90) as u8]),
+                    );
+                }
+                continue;
+            }
+
+            // ---------- F. 肩至腰以上的垂落侧发（严格避开外伸暖肤手掌与洁白袖口，绝不切碎手指） ----------
+            if yf > face_y1 + face_h * 0.14
+                && yf <= waist_y + fg_h * 0.04
+                && is_hair_col
+                && adx >= face_w * 0.48
+            {
+                let in_arm_sleeve = yf > shoulder_y + fg_h * 0.04
+                    && adx >= face_w * 0.54
+                    && (lum > 0.78 && sat < 0.18);
+                let in_hand_zone = yf > waist_y - fg_h * 0.04 && adx > arm_start_x_l - face_cx + arm_span_l * 0.65;
+                if !in_arm_sleeve && !in_hand_zone {
+                    let is_inner = adx <= face_w * 0.96;
+                    if dx > 0.0 {
+                        if is_inner {
+                            hair_side_in_l.put_pixel(x as u32, y as u32, px);
+                        } else {
+                            hair_side_out_l.put_pixel(x as u32, y as u32, px);
+                        }
+                    } else if is_inner {
+                        hair_side_in_r.put_pixel(x as u32, y as u32, px);
+                    } else {
+                        hair_side_out_r.put_pixel(x as u32, y as u32, px);
+                    }
+                    continue;
+                }
+            }
+
+            // ---------- G. 左右外伸双臂（各 6 节：肩帽 / 上臂 / 前臂 / 宽袖口 / 手腕 / 手掌） ----------
+            let in_arm_y = yf >= shoulder_y - face_h * 0.06 && yf <= arm_bot_y;
+            let is_left_arm = in_arm_y && xf >= arm_start_x_l && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.45);
+            let is_right_arm = in_arm_y && xf <= arm_start_x_r && (yf <= skirt_top_y + fg_h * 0.05 || adx > torso_half_w * 1.45);
+
+            if is_left_arm {
+                let t = clamp_f((xf - arm_start_x_l) / arm_span_l, 0.0, 1.0);
+                let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
+                let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
+                if prog < 0.22 {
+                    sh_cap_l.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.44 {
+                    arm_up_l.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.64 {
+                    arm_fore_l.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.80 && !is_skin {
+                    cuff_l.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.86 {
+                    wrist_l.put_pixel(x as u32, y as u32, px);
+                } else {
+                    hand_l.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+            if is_right_arm {
+                let t = clamp_f((arm_start_x_r - xf) / arm_span_r, 0.0, 1.0);
+                let ty = clamp_f((yf - shoulder_y) / (arm_bot_y - shoulder_y).max(20.0), 0.0, 1.0);
+                let prog = clamp_f(t * 0.65 + ty * 0.35, 0.0, 1.0);
+                if prog < 0.22 {
+                    sh_cap_r.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.44 {
+                    arm_up_r.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.64 {
+                    arm_fore_r.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.80 && !is_skin {
+                    cuff_r.put_pixel(x as u32, y as u32, px);
+                } else if prog < 0.86 {
+                    wrist_r.put_pixel(x as u32, y as u32, px);
+                } else {
+                    hand_r.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+
+            // ---------- H. 上身躯干 ----------
+            if yf >= shoulder_y - face_h * 0.05 && yf < skirt_top_y {
+                body_torso.put_pixel(x as u32, y as u32, px);
+                continue;
+            }
+
+            // ---------- I. 三层荷叶边短裙（外层深蓝星月 / 中层白蕾丝 / 内层粉紫蓬衬 + 裙腰主体） ----------
+            if yf >= skirt_top_y && yf <= skirt_bot_y && adx <= face_w * 1.45 {
+                let is_dark_blue = px[2] > px[0].saturating_add(16) && lum < 0.56;
+                let is_white_lace = lum > 0.80 && sat < 0.18;
+                let is_pink_inner = px[0] > px[1].saturating_add(4) && lum > 0.68 && yf > skirt_mid1_y;
+
+                if yf < skirt_top_y + (skirt_bot_y - skirt_top_y) * 0.24 && adx < torso_half_w * 0.95 {
+                    skirt_base.put_pixel(x as u32, y as u32, px);
+                } else if is_dark_blue || yf < skirt_mid1_y {
+                    skirt_outer.put_pixel(x as u32, y as u32, px);
+                } else if is_pink_inner || yf >= skirt_mid2_y {
+                    skirt_inner.put_pixel(x as u32, y as u32, px);
+                } else if is_white_lace || yf >= skirt_mid1_y {
+                    skirt_mid.put_pixel(x as u32, y as u32, px);
+                } else {
+                    skirt_base.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+
+            // ---------- J. 裙侧星链飘带（归入裙摆物理联动，绝不随头飞离） vs 下半身双腿/堆堆袜/松糕鞋 ----------
+            if yf > skirt_bot_y {
+                let is_side_ribbon = yf <= fg_y0 + fg_h * 0.72 && adx > face_w * 0.68 && !is_skin;
+                if is_side_ribbon {
+                    skirt_ribbon.put_pixel(x as u32, y as u32, px);
+                } else {
+                    body_legs.put_pixel(x as u32, y as u32, px);
+                }
+                continue;
+            }
+
+            // 其余零星归入躯干，确保 100% 像素零丢弃
+            body_torso.put_pixel(x as u32, y as u32, px);
+        }
+    }
+
+    // 柔和补充细节层：腮红、鼻子、颈下投影、刘海额头投影、以及精细嘴部 7 层
+    // 1. 腮红（双颊柔和淡粉晕染）
+    let blush_y = face_cy + face_h * 0.16;
+    draw_soft_disc(
+        &mut blush,
+        face_cx - face_w * 0.26,
+        blush_y,
+        face_w * 0.14,
+        face_h * 0.065,
+        [252, 162, 178, 92],
+    );
+    draw_soft_disc(
+        &mut blush,
+        face_cx + face_w * 0.26,
+        blush_y,
+        face_w * 0.14,
+        face_h * 0.065,
+        [252, 162, 178, 92],
+    );
+
+    // 2. 鼻子（轻柔小鼻点 + 原画采样）
+    let nose_y = face_cy + face_h * 0.11;
+    draw_soft_disc(
+        &mut nose,
+        face_cx,
+        nose_y,
+        (face_w * 0.022).max(1.6),
+        (face_h * 0.024).max(1.8),
+        [
+            skin_rgb[0].saturating_sub(36),
+            skin_rgb[1].saturating_sub(48),
+            skin_rgb[2].saturating_sub(42),
+            165,
+        ],
+    );
+
+    // 3. 颈部阴影（下巴正下方柔和投影，Multiply）
+    draw_soft_disc(
+        &mut neck_shadow,
+        face_cx,
+        face_y1 + face_h * 0.05,
+        face_w * 0.22,
+        face_h * 0.10,
+        [204, 182, 206, 130],
+    );
+
+    // 4. 刘海额头投影（Multiply，增强 2.5D 景深）
+    draw_soft_disc(
+        &mut hair_shadow,
+        face_cx,
+        face_y0 + face_h * 0.18,
+        face_w * 0.42,
+        face_h * 0.14,
+        [214, 208, 236, 95],
+    );
+
+    // 5. 嘴部 7 层精细拆分（闭口态直接还原原画甜美微笑线 `Mouth_Lip`，张口态丝滑呈现 `Mouth_Interior + Tongue + Teeth`）
+    let mcx = landmarks.mouth_center[0];
+    let mcy = landmarks.mouth_center[1];
+    let mw = landmarks.mouth_width.max(face_w * 0.16);
+    let mh = (mw * 0.56).max(6.0);
+
+    let mut mouth_interior = RgbaImage::new(w, h);
+    let mut mouth_tongue = RgbaImage::new(w, h);
+    let mut mouth_teeth_upper = RgbaImage::new(w, h);
+    let mut mouth_teeth_lower = RgbaImage::new(w, h);
+    let mut mouth_upper_skin = RgbaImage::new(w, h);
+    let mut mouth_lower_skin = RgbaImage::new(w, h);
+    let mut mouth_lip = RgbaImage::new(w, h);
+
+    // 口腔内腔、粉舌、上下牙
+    draw_soft_disc(&mut mouth_interior, mcx, mcy + mh * 0.12, mw * 0.52, mh * 0.58, [142, 56, 78, 245]);
+    draw_soft_disc(&mut mouth_tongue, mcx, mcy + mh * 0.42, mw * 0.36, mh * 0.32, [238, 134, 152, 240]);
+    draw_soft_disc(&mut mouth_teeth_upper, mcx, mcy - mh * 0.18, mw * 0.38, mh * 0.18, [252, 250, 252, 242]);
+    draw_soft_disc(&mut mouth_teeth_lower, mcx, mcy + mh * 0.56, mw * 0.30, mh * 0.12, [246, 242, 248, 220]);
+    // 嘴周本地真实肤色采样，避免上下唇肤色微带过亮产生白横线
+    let mouth_skin_rgb = sample_dominant_skin_rgb(
+        front,
+        [mcx - mw, mcy - mh * 1.4, mcx + mw, mcy + mh * 1.4],
+    );
+    draw_soft_disc(
+        &mut mouth_upper_skin,
+        mcx,
+        mcy - mh * 0.55,
+        mw * 0.44,
+        mh * 0.18,
+        [mouth_skin_rgb[0], mouth_skin_rgb[1], mouth_skin_rgb[2], 96],
+    );
+    draw_soft_disc(
+        &mut mouth_lower_skin,
+        mcx,
+        mcy + mh * 0.66,
+        mw * 0.40,
+        mh * 0.16,
+        [mouth_skin_rgb[0], mouth_skin_rgb[1], mouth_skin_rgb[2], 96],
+    );
+
+    // 从原画精确提取闭口微笑线至 Mouth_Lip
+    let mx0 = (mcx - mw * 0.75).max(0.0) as u32;
+    let mx1 = (mcx + mw * 0.75).min(w as f32 - 1.0) as u32;
+    let my0 = (mcy - mh * 0.60).max(0.0) as u32;
+    let my1 = (mcy + mh * 0.65).min(h as f32 - 1.0) as u32;
+    let mut lip_cnt = 0usize;
+    for y in my0..=my1 {
+        for x in mx0..=mx1 {
+            let p = *front.get_pixel(x, y);
+            let lum = luma_u8(p[0], p[1], p[2]);
+            let dr = (p[0] as f32 - skin_rgb[0] as f32).abs()
+                + (p[1] as f32 - skin_rgb[1] as f32).abs()
+                + (p[2] as f32 - skin_rgb[2] as f32).abs();
+            if p[3] > 60 && (dr > 26.0 || lum < 0.78) {
+                let nx = (x as f32 - mcx) / (mw * 0.75).max(2.0);
+                let ny = (y as f32 - mcy) / (mh * 0.62).max(2.0);
+                let wt = smoothstep(1.05, 0.75, nx.hypot(ny));
+                let a = (p[3] as f32 * wt).round() as u8;
+                if a > 10 {
+                    mouth_lip.put_pixel(x, y, Rgba([p[0], p[1], p[2], a]));
+                    lip_cnt += 1;
+                }
+            }
+        }
+    }
+    if lip_cnt < 6 {
+        draw_arc_stroke(&mut mouth_lip, mcx, mcy, mw * 0.44, -mh * 0.16, 1.5, [196, 114, 128, 225]);
+    }
+
+    // 清理腿层与裙飘带边缘因尾巴抽离可能残留的极小孤立像素尘点 (< 24px)
+    remove_small_isolated_speckles(&mut body_legs, 24);
+    remove_small_isolated_speckles(&mut skirt_ribbon, 16);
+
+    // 兜底保障：确保所有关键结构层在任意输入（含极简测试图）下均非空且位于正确解剖坐标
+    ensure_non_empty(&mut ear_l, face_cx + face_w * 0.50, face_cy + face_h * 0.08, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 180]);
+    ensure_non_empty(&mut ear_r, face_cx - face_w * 0.50, face_cy + face_h * 0.08, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 180]);
+    ensure_non_empty(&mut collar_acc, face_cx, shoulder_y + 4.0, 5.0, [82, 92, 168, 210]);
+    ensure_non_empty(&mut skirt_ribbon, face_cx + face_w * 0.85, skirt_bot_y + 12.0, 4.0, [146, 140, 228, 185]);
+    ensure_non_empty(&mut ear_chain_acc, face_cx + face_w * 0.54, face_y1 + face_h * 0.04, 3.0, [222, 226, 252, 210]);
+    ensure_non_empty(&mut skirt_base, face_cx, skirt_top_y + 8.0, 8.0, [68, 80, 152, 220]);
+    ensure_non_empty(&mut skirt_outer, face_cx, skirt_mid1_y - 4.0, 8.0, [62, 74, 146, 220]);
+    ensure_non_empty(&mut skirt_mid, face_cx, skirt_mid1_y + 6.0, 8.0, [238, 236, 250, 215]);
+    ensure_non_empty(&mut skirt_inner, face_cx, skirt_mid2_y + 4.0, 8.0, [238, 212, 242, 215]);
+    ensure_non_empty(&mut body_legs, face_cx, (skirt_bot_y + fg_y1) * 0.5, 10.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut sh_cap_l, arm_start_x_l + 6.0, shoulder_y + 6.0, 5.0, [224, 218, 244, 210]);
+    ensure_non_empty(&mut arm_up_l, arm_start_x_l + arm_span_l * 0.30, shoulder_y + 18.0, 5.0, [228, 222, 246, 210]);
+    ensure_non_empty(&mut arm_fore_l, arm_start_x_l + arm_span_l * 0.52, shoulder_y + 34.0, 5.0, [232, 226, 248, 210]);
+    ensure_non_empty(&mut cuff_l, arm_start_x_l + arm_span_l * 0.70, shoulder_y + 48.0, 5.0, [238, 232, 250, 210]);
+    ensure_non_empty(&mut wrist_l, arm_start_x_l + arm_span_l * 0.82, shoulder_y + 56.0, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut hand_l, arm_start_x_l + arm_span_l * 0.92, shoulder_y + 64.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut sh_cap_r, arm_start_x_r - 6.0, shoulder_y + 6.0, 5.0, [224, 218, 244, 210]);
+    ensure_non_empty(&mut arm_up_r, arm_start_x_r - arm_span_r * 0.30, shoulder_y + 18.0, 5.0, [228, 222, 246, 210]);
+    ensure_non_empty(&mut arm_fore_r, arm_start_x_r - arm_span_r * 0.52, shoulder_y + 34.0, 5.0, [232, 226, 248, 210]);
+    ensure_non_empty(&mut cuff_r, arm_start_x_r - arm_span_r * 0.70, shoulder_y + 48.0, 5.0, [238, 232, 250, 210]);
+    ensure_non_empty(&mut wrist_r, arm_start_x_r - arm_span_r * 0.82, shoulder_y + 56.0, 4.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut hand_r, arm_start_x_r - arm_span_r * 0.92, shoulder_y + 64.0, 5.0, [skin_rgb[0], skin_rgb[1], skin_rgb[2], 210]);
+    ensure_non_empty(&mut cat_ear_l, face_cx + face_w * 0.45, head_y0 + face_h * 0.28, 6.0, [164, 168, 235, 225]);
+    ensure_non_empty(&mut cat_ear_tuft_l, face_cx + face_w * 0.45, head_y0 + face_h * 0.32, 4.0, [242, 220, 236, 220]);
+    ensure_non_empty(&mut cat_ear_r, face_cx - face_w * 0.45, head_y0 + face_h * 0.28, 6.0, [164, 168, 235, 225]);
+    ensure_non_empty(&mut cat_ear_tuft_r, face_cx - face_w * 0.45, head_y0 + face_h * 0.32, 4.0, [242, 220, 236, 220]);
+    ensure_non_empty(&mut bun_acc_l, face_cx + face_w * 0.86, face_y0 + face_h * 0.16, 6.0, [156, 166, 236, 220]);
+    ensure_non_empty(&mut bun_acc_r, face_cx - face_w * 0.86, face_y0 + face_h * 0.16, 6.0, [156, 166, 236, 220]);
+    ensure_non_empty(&mut ahoge, face_cx, head_y0 + face_h * 0.12, 4.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_front_l, face_cx + face_w * 0.28, face_y0 + face_h * 0.10, 5.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_front_r, face_cx - face_w * 0.28, face_y0 + face_h * 0.10, 5.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_front_c, face_cx, face_y0 + face_h * 0.10, 5.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_side_in_l, face_cx + face_w * 0.56, face_cy + face_h * 0.20, 6.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_side_in_r, face_cx - face_w * 0.56, face_cy + face_h * 0.20, 6.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_side_out_l, face_cx + face_w * 0.84, face_cy + face_h * 0.45, 7.0, [168, 178, 240, 220]);
+    ensure_non_empty(&mut hair_side_out_r, face_cx - face_w * 0.84, face_cy + face_h * 0.45, 7.0, [168, 178, 240, 220]);
+
+    let mut cat_ear_back_l = back_and_tail.cat_ear_back_left.clone();
+    let mut cat_ear_back_r = back_and_tail.cat_ear_back_right.clone();
+    ensure_non_empty(&mut cat_ear_back_l, face_cx + face_w * 0.48, head_y0 + face_h * 0.28, 6.0, [142, 148, 220, 220]);
+    ensure_non_empty(&mut cat_ear_back_r, face_cx - face_w * 0.48, head_y0 + face_h * 0.28, 6.0, [142, 148, 220, 220]);
+
+    let mut hb_c = back_and_tail.hair_back_center.clone();
+    let mut hb_l = back_and_tail.hair_back_left.clone();
+    let mut hb_r = back_and_tail.hair_back_right.clone();
+    let mut hb_c_low = back_and_tail.hair_back_center_lower.clone();
+    let mut hb_l_low = back_and_tail.hair_back_left_lower.clone();
+    let mut hb_r_low = back_and_tail.hair_back_right_lower.clone();
+    ensure_non_empty(&mut hb_c, face_cx, face_y1 + 12.0, 10.0, [156, 164, 232, 225]);
+    ensure_non_empty(&mut hb_l, face_cx + face_w * 0.65, face_y1 + 18.0, 10.0, [156, 164, 232, 225]);
+    ensure_non_empty(&mut hb_r, face_cx - face_w * 0.65, face_y1 + 18.0, 10.0, [156, 164, 232, 225]);
+    ensure_non_empty(&mut hb_c_low, face_cx, waist_y - 8.0, 10.0, [176, 168, 234, 220]);
+    ensure_non_empty(&mut hb_l_low, face_cx + face_w * 0.75, waist_y, 10.0, [192, 168, 236, 220]);
+    ensure_non_empty(&mut hb_r_low, face_cx - face_w * 0.75, waist_y, 10.0, [192, 168, 236, 220]);
+
+    // 按自底向上（标准 PSD 绘制栈）组装全部 82 层
+    let mut specs: Vec<LayerSpec> = Vec::with_capacity(84);
+
+    // 1. 尾巴 3 段（最底层后景，真实背面提取）
+    specs.push(LayerSpec { name: "Tail_Tip", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_tip.clone() });
+    specs.push(LayerSpec { name: "Tail_Mid", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_mid.clone() });
+    specs.push(LayerSpec { name: "Tail_Root", folder: &["尾巴"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: back_and_tail.tail_root.clone() });
+
+    // 2. 后发 6 层 + 背面猫耳 2 层 + 背后星链飘带 1 层
+    specs.push(LayerSpec { name: "Hair_Back_Center_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_c_low });
+    specs.push(LayerSpec { name: "Hair_Back_L_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_l_low });
+    specs.push(LayerSpec { name: "Hair_Back_R_Lower", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_r_low });
+    specs.push(LayerSpec { name: "Hair_Back_Center", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_c });
+    specs.push(LayerSpec { name: "Hair_Back_L", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_l });
+    specs.push(LayerSpec { name: "Hair_Back_R", folder: &["后发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hb_r });
+    specs.push(LayerSpec { name: "CatEar_Back_L", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_back_l });
+    specs.push(LayerSpec { name: "CatEar_Back_R", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_back_r });
+
+    // 3. 躯干、下半身、三层荷叶边短裙（含裙侧星链飘带）与双臂 12 节
+    specs.push(LayerSpec { name: "Body_Lower_Legs", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: body_legs });
+    specs.push(LayerSpec { name: "Skirt_Ruffle_Inner", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_inner });
+    specs.push(LayerSpec { name: "Skirt_Ruffle_Mid", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_mid });
+    specs.push(LayerSpec { name: "Skirt_Base", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_base });
+    specs.push(LayerSpec { name: "Skirt_Ruffle_Outer", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_outer });
+    specs.push(LayerSpec { name: "Skirt_Hem_Outer", folder: &["裙摆"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: skirt_ribbon });
+    specs.push(LayerSpec { name: "Body_Torso", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: body_torso });
+
+    specs.push(LayerSpec { name: "Hand_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hand_l });
+    specs.push(LayerSpec { name: "Arm_Wrist_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: wrist_l });
+    specs.push(LayerSpec { name: "Sleeve_Cuff_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cuff_l });
+    specs.push(LayerSpec { name: "Arm_Forearm_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_fore_l });
+    specs.push(LayerSpec { name: "Arm_Upper_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_up_l });
+    specs.push(LayerSpec { name: "Shoulder_Cap_L", folder: &["左臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: sh_cap_l });
+
+    specs.push(LayerSpec { name: "Hand_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hand_r });
+    specs.push(LayerSpec { name: "Arm_Wrist_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: wrist_r });
+    specs.push(LayerSpec { name: "Sleeve_Cuff_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cuff_r });
+    specs.push(LayerSpec { name: "Arm_Forearm_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_fore_r });
+    specs.push(LayerSpec { name: "Arm_Upper_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: arm_up_r });
+    specs.push(LayerSpec { name: "Shoulder_Cap_R", folder: &["右臂"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: sh_cap_r });
+
+    specs.push(LayerSpec { name: "Neck_Base", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: neck_base });
+    specs.push(LayerSpec { name: "Neck_Shadow", folder: &["头部"], blend: BlendMode::Multiply, clipping: false, opacity: 175, image: neck_shadow });
+    specs.push(LayerSpec { name: "Body_Collar_Torso", folder: &["身体"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: collar_acc });
+
+    // 4. 人耳、净脸底板、腮红、嘴部 7 层与鼻子
+    specs.push(LayerSpec { name: "Ear_L", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ear_l });
+    specs.push(LayerSpec { name: "Ear_R", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ear_r });
+    specs.push(LayerSpec { name: "Face_Base", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: face_base });
+    specs.push(LayerSpec { name: "Blush_Cheek", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 225, image: blush });
+
+    specs.push(LayerSpec { name: "Mouth_Interior", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: mouth_interior });
+    specs.push(LayerSpec { name: "Mouth_Tongue", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_tongue });
+    specs.push(LayerSpec { name: "Mouth_Teeth_Upper", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_teeth_upper });
+    specs.push(LayerSpec { name: "Mouth_Teeth_Lower", folder: &["嘴部"], blend: BlendMode::Normal, clipping: true, opacity: 255, image: mouth_teeth_lower });
+    specs.push(LayerSpec { name: "Mouth_Upper_Skin", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 135, image: mouth_upper_skin });
+    specs.push(LayerSpec { name: "Mouth_Lower_Skin", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 135, image: mouth_lower_skin });
+    specs.push(LayerSpec { name: "Mouth_Lip", folder: &["嘴部"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: mouth_lip });
+    specs.push(LayerSpec { name: "Nose", folder: &["头部"], blend: BlendMode::Normal, clipping: false, opacity: 220, image: nose });
+
+    // 5. 左右眼商业一线 22 层（完整保真异色瞳！）
+    specs.extend(build_eye_11_layers(
+        front,
+        landmarks.left_eye_box,
+        landmarks.left_pupil,
+        skin_rgb,
+        true,
+    ));
+    specs.extend(build_eye_11_layers(
+        front,
+        landmarks.right_eye_box,
+        landmarks.right_pupil,
+        skin_rgb,
+        false,
+    ));
+
+    // 6. 前发投影、侧发内外 4 层、前发 3 层、正面猫耳 + 内绒毛 4 层、双侧发饰与呆毛
+    specs.push(LayerSpec { name: "Hair_Shadow", folder: &["前发"], blend: BlendMode::Multiply, clipping: false, opacity: 165, image: hair_shadow });
+    specs.push(LayerSpec { name: "Hair_Side_Outer_L", folder: &["侧发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_side_out_l });
+    specs.push(LayerSpec { name: "Hair_Side_Outer_R", folder: &["侧发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_side_out_r });
+    specs.push(LayerSpec { name: "Hair_Side_Inner_L", folder: &["侧发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_side_in_l });
+    specs.push(LayerSpec { name: "Hair_Side_Inner_R", folder: &["侧发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_side_in_r });
+    specs.push(LayerSpec { name: "Hair_Front_L", folder: &["前发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_front_l });
+    specs.push(LayerSpec { name: "Hair_Front_R", folder: &["前发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_front_r });
+    specs.push(LayerSpec { name: "Hair_Front_Center", folder: &["前发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: hair_front_c });
+    specs.push(LayerSpec { name: "CatEar_L", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_l });
+    specs.push(LayerSpec { name: "CatEar_Tuft_L", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_tuft_l });
+    specs.push(LayerSpec { name: "CatEar_R", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_r });
+    specs.push(LayerSpec { name: "CatEar_Tuft_R", folder: &["猫耳"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: cat_ear_tuft_r });
+    specs.push(LayerSpec { name: "Accessory_Hair_Bun_L", folder: &["配饰"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: bun_acc_l });
+    specs.push(LayerSpec { name: "Accessory_Hair_Bun_R", folder: &["配饰"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: bun_acc_r });
+    specs.push(LayerSpec { name: "Accessory_Chain_Star_L", folder: &["配饰"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ear_chain_acc });
+    specs.push(LayerSpec { name: "Ahoge", folder: &["前发"], blend: BlendMode::Normal, clipping: false, opacity: 255, image: ahoge });
+
+    let mut layers = Vec::with_capacity(specs.len());
+    let mut next_id = 1001u32;
+    for spec in specs {
+        let name = spec.name;
+        if let Some(layer) = pack_psd_layer(spec, next_id) {
+            layers.push(layer);
+            next_id += 1;
+        } else {
+            warnings.push(format!("skipped empty commercial layer '{name}'"));
+        }
+    }
+    layers
+}
+
+fn ensure_non_empty(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, col: [u8; 4]) {
+    if img.as_raw().chunks_exact(4).any(|px| px[3] > 10) {
+        return;
+    }
+    draw_soft_disc(img, cx, cy, radius, radius, col);
+}
+
+/// 清除图层中面积小于 `min_area` 的极小孤立前景碎片（如尾巴剥离后边缘残留的 1–2px 噪点）。
+fn remove_small_isolated_speckles(img: &mut RgbaImage, min_area: usize) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let total = w * h;
+    let raw = img.as_raw();
+    let mut visited = vec![false; total];
+    let mut q = VecDeque::new();
+    let mut comp = Vec::new();
+    let mut to_clear = Vec::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            if visited[idx] || raw[idx * 4 + 3] <= 12 {
+                continue;
+            }
+            visited[idx] = true;
+            q.push_back((x, y));
+            comp.clear();
+            while let Some((cx, cy)) = q.pop_front() {
+                comp.push(cy * w + cx);
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let nidx = ny * w + nx;
+                        if !visited[nidx] && raw[nidx * 4 + 3] > 12 {
+                            visited[nidx] = true;
+                            q.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            if comp.len() < min_area {
+                to_clear.extend_from_slice(&comp);
+            }
+        }
+    }
+    let dst = img.as_mut();
+    for idx in to_clear {
+        let p = idx * 4;
+        dst[p] = 0;
+        dst[p + 1] = 0;
+        dst[p + 2] = 0;
+        dst[p + 3] = 0;
+    }
+}

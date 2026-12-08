@@ -889,11 +889,12 @@ fn hash_2d(x: u32, y: u32) -> u32 {
 // v2.3 资产目录定位器（三级回退：私享 v23 -> 私享 v22 -> 公开大肥鱼 assets/v22）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// 自动发现 `assets/v22/` 公开资产目录与可选私享 `agentsoul-v23-yanqing` / `v22-yanqing` 覆盖层的定位器。
+/// 自动发现 `assets/v22/` 公开资产目录、`src/web` 主题/立绘目录与可选私享 `agentsoul-v23-yanqing` / `v22-yanqing` 覆盖层的定位器。
 #[derive(Debug, Clone, Default)]
 pub struct V22AssetLocator {
     search_dirs: Vec<PathBuf>,
     fallback_dirs: Vec<PathBuf>,
+    web_roots: Vec<PathBuf>,
     skin_override: Option<DiscoveredSkinOverride>,
 }
 
@@ -922,7 +923,13 @@ impl V22AssetLocator {
     ) -> Self {
         let mut search_dirs = Vec::new();
         let mut fallback_dirs = Vec::new();
+        let mut web_roots = Vec::new();
         let mut config_candidates = Vec::new();
+        let mut push_web_root = |p: PathBuf| {
+            if p.is_dir() && !web_roots.contains(&p) {
+                web_roots.push(p);
+            }
+        };
 
         if let Some(root) = app_root {
             let code_dir = resolve_code_dir(root);
@@ -936,6 +943,7 @@ impl V22AssetLocator {
             search_dirs.push(code_dir.join("assets").join("v22"));
             search_dirs.push(code_dir.join("src").join("web").join("assets").join("v22"));
             fallback_dirs.push(code_dir.join("src").join("web").join("assets"));
+            push_web_root(code_dir.join("src").join("web"));
             config_candidates.push(code_dir.join("config.json"));
             config_candidates.push(code_dir.join("data").join("config.json"));
             if code_dir != root {
@@ -948,6 +956,7 @@ impl V22AssetLocator {
                 search_dirs.push(root.join("assets").join("v22"));
                 search_dirs.push(root.join("src").join("web").join("assets").join("v22"));
                 fallback_dirs.push(root.join("src").join("web").join("assets"));
+                push_web_root(root.join("src").join("web"));
                 config_candidates.push(root.join("config.json"));
                 config_candidates.push(root.join("data").join("config.json"));
             }
@@ -956,6 +965,17 @@ impl V22AssetLocator {
             if let Some(dir) = exe.parent() {
                 search_dirs.push(dir.join("assets").join("v22"));
                 fallback_dirs.push(dir.join("assets"));
+            }
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                if let Some(dir) = cur {
+                    let code_dir = resolve_code_dir(dir);
+                    push_web_root(code_dir.join("src").join("web"));
+                    push_web_root(dir.join("src").join("web"));
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
             }
         }
         if let Ok(cwd) = std::env::current_dir() {
@@ -968,6 +988,15 @@ impl V22AssetLocator {
             );
             search_dirs.push(cwd.join("src").join("web").join("assets").join("v22"));
             fallback_dirs.push(cwd.join("src").join("web").join("assets"));
+            let mut cur: Option<&Path> = Some(cwd.as_path());
+            for _ in 0..4 {
+                if let Some(dir) = cur {
+                    push_web_root(dir.join("src").join("web"));
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
             config_candidates.push(cwd.join("config.json"));
         }
 
@@ -1044,6 +1073,7 @@ impl V22AssetLocator {
         Self {
             search_dirs,
             fallback_dirs,
+            web_roots,
             skin_override,
         }
     }
@@ -1061,6 +1091,7 @@ impl V22AssetLocator {
         Self {
             search_dirs: vec![public_v22_dir],
             fallback_dirs: Vec::new(),
+            web_roots: Vec::new(),
             skin_override,
         }
     }
@@ -1089,6 +1120,16 @@ impl V22AssetLocator {
         None
     }
 
+    /// 定位 `src/web/<rel_path>` 资产（如 `themes/<slug>/backdrop.webp` 或 `avatars/<slug>/base.png`）。
+    pub fn resolve_web(&self, rel_path: &str) -> Option<PathBuf> {
+        for dir in &self.web_roots {
+            if let Some(p) = resolve_safe_child(dir, rel_path) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     fn resolve_in_private_override(&self, rel_path: &str) -> Option<PathBuf> {
         let ov = self.skin_override.as_ref()?;
         resolve_safe_child(&ov.base_dir, rel_path).or_else(|| {
@@ -1098,26 +1139,40 @@ impl V22AssetLocator {
         })
     }
 
-    /// 定位七曜旗舰高清舞台背景图：
-    /// 优先级：1) 私享 `themes/<slug>/backdrop-2k.webp` -> 2) 公版 `assets/v22/themes/<slug>/backdrop-2k.webp`
-    /// -> 3) 公版 `assets/v22/bg-*-v22.webp` -> 4) 旧版兜底资产。
+    /// 定位八曜旗舰高清舞台背景图：
+    /// 优先级：1) 私享 `themes/<slug>/backdrop-2k.webp`（04 深海鲸歌与 11 星语猫娘除外）
+    /// -> 2) 公版 `assets/v22/themes/<slug>/backdrop-2k.webp`
+    /// -> 3) Web 主题目录 `src/web/themes/<slug>/backdrop.webp`
+    /// -> 4) 公版 `assets/v22/bg-*-v22.webp` -> 5) 旧版兜底资产。
     pub fn resolve_theme_backdrop(&self, theme: ThemeId) -> Option<PathBuf> {
         let slug = theme.as_str();
         let theme_rel = theme.backdrop_filename();
 
-        if let Some(ov) = &self.skin_override {
-            if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
-                if let Some(p) = self.resolve_in_private_override(mapped) {
+        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
+            if let Some(ov) = &self.skin_override {
+                if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
+                    if let Some(p) = self.resolve_in_private_override(mapped) {
+                        return Some(p);
+                    }
+                }
+                if let Some(p) = self.resolve_in_private_override(theme_rel) {
                     return Some(p);
                 }
-            }
-            if let Some(p) = self.resolve_in_private_override(theme_rel) {
-                return Some(p);
             }
         }
 
         if let Some(p) = self.resolve_v22(theme_rel) {
             return Some(p);
+        }
+
+        for web_cand in [
+            format!("themes/{slug}/backdrop.webp"),
+            format!("themes/{slug}/backdrop-2k.webp"),
+            format!("themes/{slug}/backdrop.png"),
+        ] {
+            if let Some(p) = self.resolve_web(&web_cand) {
+                return Some(p);
+            }
         }
 
         for cand in theme.v22_shared_backdrop_candidates() {
@@ -1136,16 +1191,19 @@ impl V22AssetLocator {
         None
     }
 
-    /// 定位新目录规范主题舞台主立绘 (`portraits/<slug>.png` 或 `themes/<slug>/stage-mascot.{png,webp}`)，返回 `(路径, 是否私享)`。
+    /// 定位新目录规范主题舞台主立绘 (`portraits/<slug>.png`、`themes/<slug>/stage-mascot.{png,webp}` 或 `src/web/avatars/<slug>/base.png`)，返回 `(路径, 是否私享)`。
     pub fn resolve_theme_stage_mascot(&self, theme: ThemeId) -> Option<(PathBuf, bool)> {
         let slug = theme.as_str();
+        let avatar_id = theme.avatar_id();
         let rel_png = theme.stage_mascot_relpath();
         let rel_webp = format!("themes/{slug}/stage-mascot.webp");
+        let rel_mascot_png = format!("themes/{slug}/mascot.png");
+        let rel_mascot_webp = format!("themes/{slug}/mascot.webp");
         let rel_portrait_png = format!("portraits/{slug}.png");
         let rel_portrait_webp = format!("portraits/{slug}.webp");
 
-        // 04 深海鲸歌（开源公版默认主题）始终优先展示公开深海鲸尾少女吉祥物
-        if theme != ThemeId::AbyssalBiolume {
+        // 04 深海鲸歌与 11 星语猫娘始终优先展示自身专属公开立绘，不走私享皮肤覆盖
+        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov
                     .manifest
@@ -1174,12 +1232,32 @@ impl V22AssetLocator {
         for cand in [
             rel_png,
             rel_webp.as_str(),
+            rel_mascot_png.as_str(),
+            rel_mascot_webp.as_str(),
             rel_portrait_png.as_str(),
             rel_portrait_webp.as_str(),
+        ] {
+            if let Some(p) = self.resolve_v22(cand) {
+                return Some((p, false));
+            }
+        }
+
+        for web_cand in [
+            format!("avatars/{avatar_id}/base.png"),
+            format!("avatars/{slug}/base.png"),
+            format!("themes/{slug}/stage-mascot.png"),
+            format!("themes/{slug}/mascot.png"),
+        ] {
+            if let Some(p) = self.resolve_web(&web_cand) {
+                return Some((p, false));
+            }
+        }
+
+        for fallback in [
             "themes/abyssal-biolume/stage-mascot.png",
             "themes/abyssal-biolume/stage-mascot.webp",
         ] {
-            if let Some(p) = self.resolve_v22(cand) {
+            if let Some(p) = self.resolve_v22(fallback) {
                 return Some((p, false));
             }
         }
@@ -1195,7 +1273,7 @@ impl V22AssetLocator {
             }
         };
         let slug = theme.as_str();
-        if theme != ThemeId::AbyssalBiolume {
+        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
             if let Some(ov) = &self.skin_override {
                 push_unique(ov.base_dir.clone());
                 push_unique(ov.base_dir.join("themes").join(slug));
@@ -1210,6 +1288,10 @@ impl V22AssetLocator {
             push_unique(dir.clone());
             push_unique(dir.join("themes").join("abyssal-biolume"));
         }
+        for web in &self.web_roots {
+            push_unique(web.join("themes").join(slug));
+            push_unique(web.join("avatars").join(theme.avatar_id()));
+        }
         roots
     }
 
@@ -1223,7 +1305,8 @@ impl V22AssetLocator {
             ThemeId::AbyssalBiolume
             | ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
-            | ThemeId::GoldenDuskStudy => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
+            | ThemeId::GoldenDuskStudy
+            | ThemeId::GeminiStarcat => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
         };
         for name in candidates {
             if let Some(p) = self.resolve_v22(name) {
@@ -1244,12 +1327,13 @@ impl V22AssetLocator {
         let legacy_key = match theme {
             ThemeId::AbyssalBiolume => "deep-whale",
             ThemeId::ObsidianPrism => "kinetic-monolith",
-            ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => {
-                "astral-study"
-            }
+            ThemeId::SpatialAstralStudy
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy
+            | ThemeId::GeminiStarcat => "astral-study",
             ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => "celadon-editorial",
         };
-        if theme != ThemeId::AbyssalBiolume {
+        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
             if let Some(ov) = &self.skin_override {
                 let fallback_key = if theme.is_light() {
                     "celadon-editorial"

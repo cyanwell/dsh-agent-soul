@@ -5942,3 +5942,293 @@ fn test_v5_psd_layer_mask_channel_minus2_and_minus3_alpha_multiply() {
     assert_eq!(alpha_at(l2, 0, 0), 200);
     assert_eq!(alpha_at(l2, 1, 2), 200);
 }
+
+fn fill_ellipse_rgb(
+    img: &mut image::RgbaImage,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    col: [u8; 4],
+) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = (cx - rx - 1.0).floor().clamp(0.0, (w - 1) as f32) as u32;
+    let x1 = (cx + rx + 1.0).ceil().clamp(0.0, (w - 1) as f32) as u32;
+    let y0 = (cy - ry - 1.0).floor().clamp(0.0, (h - 1) as f32) as u32;
+    let y1 = (cy + ry + 1.0).ceil().clamp(0.0, (h - 1) as f32) as u32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = ((x as f32 - cx) / rx.max(1.0)).hypot((y as f32 - cy) / ry.max(1.0));
+            if d <= 1.0 {
+                img.put_pixel(x, y, image::Rgba(col));
+            }
+        }
+    }
+}
+
+fn fill_triangle_rgb(
+    img: &mut image::RgbaImage,
+    a: [f32; 2],
+    b: [f32; 2],
+    c: [f32; 2],
+    col: [u8; 4],
+) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let x0 = a[0].min(b[0]).min(c[0]).floor().clamp(0.0, (w - 1) as f32) as u32;
+    let x1 = a[0].max(b[0]).max(c[0]).ceil().clamp(0.0, (w - 1) as f32) as u32;
+    let y0 = a[1].min(b[1]).min(c[1]).floor().clamp(0.0, (h - 1) as f32) as u32;
+    let y1 = a[1].max(b[1]).max(c[1]).ceil().clamp(0.0, (h - 1) as f32) as u32;
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| {
+        (p[0] - p0[0]) * (p1[1] - p0[1]) - (p[1] - p0[1]) * (p1[0] - p0[0])
+    };
+    let area = edge(a, b, c);
+    if area.abs() < 1e-4 {
+        return;
+    }
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            let w0 = edge(b, c, p) / area;
+            let w1 = edge(c, a, p) / area;
+            let w2 = edge(a, b, p) / area;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                img.put_pixel(x, y, image::Rgba(col));
+            }
+        }
+    }
+}
+
+/// 离线合成一张标准白底 3 视图猫娘设定图（正面异色瞳 / 左侧面含鼻突与尾弧 / 背面含完整后发与星空尾）。
+fn synthesize_offline_turnaround_png() -> Vec<u8> {
+    let w: u32 = 1140;
+    let h: u32 = 640;
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+
+    let hair_blue = [156, 168, 240, 255];
+    let hair_pink = [226, 168, 232, 255];
+    let skin = [252, 224, 212, 255];
+    let dress_navy = [56, 68, 138, 255];
+    let lace_white = [238, 238, 250, 255];
+    let lace_pink = [242, 206, 238, 255];
+    let tail_star = [72, 92, 208, 255];
+    let tail_tip = [212, 142, 226, 255];
+
+    // === Panel 1: Front View (cx = 190) ===
+    let fx = 190.0f32;
+    // 长后发
+    fill_ellipse_rgb(&mut img, fx, 230.0, 96.0, 128.0, hair_blue);
+    fill_ellipse_rgb(&mut img, fx - 55.0, 305.0, 42.0, 58.0, hair_pink);
+    fill_ellipse_rgb(&mut img, fx + 55.0, 305.0, 42.0, 58.0, hair_pink);
+    // 露出的大尾巴
+    fill_ellipse_rgb(&mut img, fx + 45.0, 445.0, 32.0, 62.0, tail_star);
+    fill_ellipse_rgb(&mut img, fx + 72.0, 495.0, 28.0, 32.0, tail_tip);
+    // 双腿与鞋
+    fill_ellipse_rgb(&mut img, fx - 24.0, 480.0, 16.0, 96.0, skin);
+    fill_ellipse_rgb(&mut img, fx + 24.0, 480.0, 16.0, 96.0, skin);
+    fill_ellipse_rgb(&mut img, fx - 24.0, 582.0, 18.0, 18.0, dress_navy);
+    fill_ellipse_rgb(&mut img, fx + 24.0, 582.0, 18.0, 18.0, dress_navy);
+    // 三层荷叶边短裙
+    fill_ellipse_rgb(&mut img, fx, 376.0, 82.0, 32.0, lace_pink);
+    fill_ellipse_rgb(&mut img, fx, 362.0, 78.0, 28.0, lace_white);
+    fill_ellipse_rgb(&mut img, fx, 344.0, 72.0, 28.0, dress_navy);
+    // 上身与双臂
+    fill_ellipse_rgb(&mut img, fx, 268.0, 42.0, 54.0, dress_navy);
+    fill_ellipse_rgb(&mut img, fx, 298.0, 30.0, 22.0, skin);
+    fill_ellipse_rgb(&mut img, fx - 72.0, 290.0, 32.0, 48.0, lace_white);
+    fill_ellipse_rgb(&mut img, fx + 72.0, 290.0, 32.0, 48.0, lace_white);
+    fill_ellipse_rgb(&mut img, fx - 102.0, 338.0, 12.0, 14.0, skin);
+    fill_ellipse_rgb(&mut img, fx + 102.0, 338.0, 12.0, 14.0, skin);
+    // 脖子与脸
+    fill_ellipse_rgb(&mut img, fx, 206.0, 14.0, 22.0, skin);
+    fill_ellipse_rgb(&mut img, fx, 146.0, 50.0, 54.0, skin);
+    // 猫耳与呆毛
+    fill_triangle_rgb(&mut img, [fx - 48.0, 114.0], [fx - 14.0, 92.0], [fx - 54.0, 58.0], hair_blue);
+    fill_triangle_rgb(&mut img, [fx + 48.0, 114.0], [fx + 14.0, 92.0], [fx + 54.0, 58.0], hair_blue);
+    fill_triangle_rgb(&mut img, [fx - 42.0, 108.0], [fx - 22.0, 94.0], [fx - 48.0, 70.0], lace_pink);
+    fill_triangle_rgb(&mut img, [fx + 42.0, 108.0], [fx + 22.0, 94.0], [fx + 48.0, 70.0], lace_pink);
+    fill_ellipse_rgb(&mut img, fx, 54.0, 10.0, 18.0, hair_blue);
+    // 异色瞳（画面左=右眼紫粉、画面右=左眼金黄）+ 眉毛 + 微笑嘴
+    fill_ellipse_rgb(&mut img, fx - 21.0, 148.0, 12.0, 10.0, [252, 250, 255, 255]);
+    fill_ellipse_rgb(&mut img, fx + 21.0, 148.0, 12.0, 10.0, [252, 250, 255, 255]);
+    fill_ellipse_rgb(&mut img, fx - 21.0, 148.0, 8.0, 8.0, [198, 72, 168, 255]);
+    fill_ellipse_rgb(&mut img, fx + 21.0, 148.0, 8.0, 8.0, [232, 168, 42, 255]);
+    fill_ellipse_rgb(&mut img, fx - 21.0, 148.0, 3.0, 3.0, [36, 22, 48, 255]);
+    fill_ellipse_rgb(&mut img, fx + 21.0, 148.0, 3.0, 3.0, [36, 22, 48, 255]);
+    fill_ellipse_rgb(&mut img, fx - 24.0, 145.0, 2.2, 2.2, [255, 255, 255, 255]);
+    fill_ellipse_rgb(&mut img, fx + 18.0, 145.0, 2.2, 2.2, [255, 255, 255, 255]);
+    fill_ellipse_rgb(&mut img, fx, 174.0, 8.0, 2.2, [190, 112, 124, 255]);
+    // 刘海
+    fill_ellipse_rgb(&mut img, fx, 104.0, 48.0, 22.0, hair_blue);
+
+    // === Panel 2: Left-Profile Side View (cx = 565, facing left) ===
+    let sx = 565.0f32;
+    // 后发深度体积（明显向右侧延伸）
+    fill_ellipse_rgb(&mut img, sx + 38.0, 235.0, 62.0, 124.0, hair_blue);
+    fill_ellipse_rgb(&mut img, sx + 56.0, 320.0, 40.0, 54.0, hair_pink);
+    // 侧面尾巴弧线（从腰后向右下甩出）
+    fill_ellipse_rgb(&mut img, sx + 48.0, 415.0, 26.0, 48.0, tail_star);
+    fill_ellipse_rgb(&mut img, sx + 82.0, 472.0, 34.0, 42.0, tail_star);
+    fill_ellipse_rgb(&mut img, sx + 108.0, 512.0, 26.0, 26.0, tail_tip);
+    // 侧面身体/裙/腿
+    fill_ellipse_rgb(&mut img, sx, 480.0, 22.0, 96.0, skin);
+    fill_ellipse_rgb(&mut img, sx - 6.0, 582.0, 28.0, 18.0, dress_navy);
+    fill_ellipse_rgb(&mut img, sx, 360.0, 64.0, 36.0, dress_navy);
+    fill_ellipse_rgb(&mut img, sx, 268.0, 34.0, 52.0, dress_navy);
+    // 侧面脸（朝左）+ 清晰鼻突
+    fill_ellipse_rgb(&mut img, sx - 16.0, 146.0, 38.0, 52.0, skin);
+    fill_triangle_rgb(&mut img, [sx - 50.0, 142.0], [sx - 66.0, 158.0], [sx - 48.0, 166.0], skin);
+    // 侧面猫耳（具真实前后厚度）
+    fill_triangle_rgb(&mut img, [sx - 12.0, 108.0], [sx + 24.0, 108.0], [sx + 4.0, 56.0], hair_blue);
+    fill_ellipse_rgb(&mut img, sx - 4.0, 54.0, 10.0, 18.0, hair_blue);
+
+    // === Panel 3: Back View (cx = 945) ===
+    let bx = 945.0f32;
+    // 完整无遮挡后发
+    fill_ellipse_rgb(&mut img, bx, 215.0, 96.0, 134.0, hair_blue);
+    fill_ellipse_rgb(&mut img, bx - 52.0, 305.0, 44.0, 58.0, hair_pink);
+    fill_ellipse_rgb(&mut img, bx + 52.0, 305.0, 44.0, 58.0, hair_pink);
+    // 背面猫耳（背毛无内耳粉绒毛）
+    fill_triangle_rgb(&mut img, [bx - 48.0, 114.0], [bx - 14.0, 92.0], [bx - 54.0, 58.0], [132, 142, 218, 255]);
+    fill_triangle_rgb(&mut img, [bx + 48.0, 114.0], [bx + 14.0, 92.0], [bx + 54.0, 58.0], [132, 142, 218, 255]);
+    fill_ellipse_rgb(&mut img, bx, 54.0, 10.0, 18.0, hair_blue);
+    // 背面双腿与三层裙摆
+    fill_ellipse_rgb(&mut img, bx - 24.0, 480.0, 16.0, 96.0, skin);
+    fill_ellipse_rgb(&mut img, bx + 24.0, 480.0, 16.0, 96.0, skin);
+    fill_ellipse_rgb(&mut img, bx - 24.0, 582.0, 18.0, 18.0, dress_navy);
+    fill_ellipse_rgb(&mut img, bx + 24.0, 582.0, 18.0, 18.0, dress_navy);
+    fill_ellipse_rgb(&mut img, bx, 376.0, 82.0, 32.0, lace_pink);
+    fill_ellipse_rgb(&mut img, bx, 362.0, 78.0, 28.0, lace_white);
+    fill_ellipse_rgb(&mut img, bx, 344.0, 72.0, 28.0, dress_navy);
+    // 背面完整无遮挡 3 段星空大尾巴（从腰中根部垂向左下，水平镜像后正好对应正面右下尾巴！）
+    fill_ellipse_rgb(&mut img, bx - 6.0, 376.0, 22.0, 38.0, tail_star);
+    fill_ellipse_rgb(&mut img, bx - 32.0, 442.0, 30.0, 54.0, tail_star);
+    fill_ellipse_rgb(&mut img, bx - 68.0, 498.0, 30.0, 32.0, tail_tip);
+
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(Cursor::new(&mut out));
+    image::ImageEncoder::write_image(enc, img.as_raw(), w, h, image::ColorType::Rgba8.into())
+        .expect("encode synthetic turnaround png");
+    out
+}
+
+#[test]
+fn test_soulrig_v5_phase2_multiview_turnaround_60_90_layers_e2e() {
+    use studio_rig::multiview::*;
+
+    let png_bytes = synthesize_offline_turnaround_png();
+
+    // 1. 验证三视图自动切分、零白边去背与基线对齐
+    let split_opts = TurnaroundSplitOptions {
+        target_height: 512,
+        ..Default::default()
+    };
+    let views = split_turnaround_sheet(&png_bytes, &split_opts).expect("split turnaround sheet");
+    assert!(!views.metrics.had_native_alpha);
+    assert_eq!(views.metrics.detected_bg_rgb, [255, 255, 255]);
+    assert_eq!(views.front.dimensions(), views.side.dimensions());
+    assert_eq!(views.front.dimensions(), views.back.dimensions());
+    assert_eq!(views.front.height(), 512);
+    // 四角必须完全透明（背景干净去除）
+    assert_eq!(views.front.get_pixel(0, 0)[3], 0);
+    assert_eq!(views.side.get_pixel(0, 0)[3], 0);
+    assert_eq!(views.back.get_pixel(0, 0)[3], 0);
+
+    // 2. 构造合成 2.5D normal & aux map 测试每层 UV 精准挂载
+    let cw = views.front.width();
+    let ch = views.front.height();
+    let normal_img = image::RgbaImage::from_pixel(cw, ch, image::Rgba([138, 128, 250, 255]));
+    let aux_img = image::RgbaImage::from_pixel(cw, ch, image::Rgba([180, 220, 160, 255]));
+    let mut normal_png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(Cursor::new(&mut normal_png)),
+        normal_img.as_raw(),
+        cw,
+        ch,
+        image::ColorType::Rgba8.into(),
+    )
+    .unwrap();
+    let mut aux_png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(Cursor::new(&mut aux_png)),
+        aux_img.as_raw(),
+        cw,
+        ch,
+        image::ColorType::Rgba8.into(),
+    )
+    .unwrap();
+
+    // 3. 执行完整 decompose_turnaround_v5
+    let build_opts = TurnaroundBuildOptions {
+        project_name: "Offline Starcat Turnaround Test".into(),
+        target_max_dim: 512,
+        split: split_opts,
+        normal_map_png: Some(normal_png),
+        aux_depth_map_png: Some(aux_png),
+        ..Default::default()
+    };
+    let out = decompose_turnaround_v5(&png_bytes, &build_opts, None)
+        .expect("decompose_turnaround_v5 must succeed");
+
+    // 4. 核验商业级 60–90 层、100% 语义识别率、无损 PSD 往返
+    assert!(
+        (60..=90).contains(&out.report.layer_count),
+        "expected 60..=90 layers, got {}",
+        out.report.layer_count
+    );
+    assert_eq!(
+        out.report.recognized_layer_count,
+        out.report.layer_count,
+        "all commercial layers must be recognized (0 Unknown), inventory={:?}",
+        out.report.part_inventory
+    );
+    assert!((out.report.semantic_recognition_rate - 1.0).abs() < 1e-5);
+
+    let psd_roundtrip = read_psd(&out.psd_bytes).expect("PSD must roundtrip cleanly");
+    assert_eq!(psd_roundtrip.layers.len(), out.report.layer_count);
+
+    // 5. 核验侧面 3D 校准、背面融合、v5 物理/碰撞/弧线/迟滞与 2.5D 贴图挂载
+    assert!(out.report.side_calibration.facing_left);
+    assert!(out.report.side_calibration.nose_protrusion_px > 1.0);
+    assert!(out.report.side_calibration.cat_ear_thickness_px > 2.0);
+    assert!(out.report.side_calibration.tail_arc_depth_px > 10.0);
+    assert!(out.report.back_hair_coverage_px > 500);
+    assert!(out.report.tail_coverage_px > 200);
+    assert!(out.report.validation_ok);
+    assert!(out.rig_doc.validate().is_ok());
+
+    let shell = out
+        .rig_doc
+        .proxy_head_shell
+        .as_ref()
+        .expect("calibrated ProxyHeadShell must be present");
+    assert!(shell.enabled);
+    assert!(shell.radii[2] > 15.0);
+    assert_eq!(out.report.collider_count, 6);
+    assert!(out.report.physics_chain_count >= 10);
+    assert!(out.report.spherical_arc_grid_count >= 1);
+    assert!(out.report.hysteresis_mesh_count >= 4);
+    assert_eq!(out.report.attached_normal_meshes, out.report.mesh_count);
+    assert_eq!(out.report.attached_aux_meshes, out.report.mesh_count);
+
+    // 6. 核验 .soulrig 容器往返 + 多角度求值与 CPU 软光栅渲染无崩溃
+    let sr_bytes = write_soulrig_bytes(&out.rig_doc).expect("write .soulrig");
+    let reloaded = read_soulrig_bytes(&sr_bytes).expect("read .soulrig");
+    assert!(reloaded.validate().is_ok());
+
+    let mut rt = RigRuntime::from_document(&reloaded);
+    rt.set_param(&reloaded, PARAM_ANGLE_X, 38.0);
+    rt.set_param(&reloaded, PARAM_CAT_EAR_L, 0.8);
+    rt.set_param(&reloaded, PARAM_TAIL_SWAY_1, 0.7);
+    rt.set_param(&reloaded, PARAM_TAIL_SWAY_2, 0.85);
+    rt.set_param(&reloaded, PARAM_TAIL_SWAY_3, 0.95);
+    let eval = rt.evaluate(&reloaded, Vec::new());
+    assert_eq!(eval.meshes.len(), reloaded.meshes.len());
+
+    let rasterizer = CpuRasterizer::from_document(&reloaded).expect("build rasterizer");
+    let frame_rgba = rasterizer
+        .render_rgba(&reloaded, &eval, 256, 256, Some([18, 22, 36, 255]))
+        .expect("render multiview rig");
+    assert_eq!(frame_rgba.len(), 256 * 256 * 4);
+}

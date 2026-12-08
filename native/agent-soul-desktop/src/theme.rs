@@ -1,13 +1,14 @@
-//! AgentSoulNative v2.3「七曜旗舰」设计系统单一真相源 (Design Token SSOT) 与三阶排印骨相。
+//! AgentSoulNative v2.4「八曜旗舰」设计系统单一真相源 (Design Token SSOT)、5 轴主题定制底座与三阶排印骨相。
 //!
-//! 七曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
+//! 八曜旗舰皮肤矩阵（默认开源主题为 `AbyssalBiolume` 深海鲸歌 · 开源大肥鱼）：
 //! - `04` `AbyssalBiolume`（深海鲸歌 · 生物荧光，**默认 `#[default]`**）：海渊深蓝阶梯 + 荧光青/电光蓝 + 鎏金贝壳；
 //! - `01` `ObsidianPrism`（玄曜棱镜 · 终末仪轨）：零偏色碳黑 + 翡翠棱镜青 + 45° 非对称精密斜切角；
 //! - `02` `SpatialAstralStudy`（星穹液璃书房）：星夜深空阶梯 + 冰蝶蓝/星纱紫 + 20px 液态折射玻璃与居中悬浮灵动岛；
 //! - `03` `NeoCeladonEditorial`（天青宋韵宣纸，白昼）：暖宣纸 + 0.5px 乌丝栏细墨线 + 松烟墨 + 汝窑青瓷 + 朱砂篆印；
 //! - `08` `SunlitConservatory`（白昼温室 · 建筑手账，白昼）：暖奶油活页纸 + 燕尾彩色书签索引 + 深鼠尾草绿；
 //! - `09` `AstrolabeLattice`（星象仪轨 · 量子天文台）：皇家深靛 + 6px 菱形切角 + 香槟星金外框与内缩双细线；
-//! - `10` `GoldenDuskStudy`（暖暮书斋 · 黄昏电车）：暖烟紫红磨砂玻璃 + 落日橘金琥珀 + 暖金声波微谱。
+//! - `10` `GoldenDuskStudy`（暖暮书斋 · 黄昏电车）：暖烟紫红磨砂玻璃 + 落日橘金琥珀 + 暖金声波微谱；
+//! - `11` `GeminiStarcat`（Gemini 星语猫娘 · Starcat）：深午夜蓝星穹 + 异色瞳星辉金×蔷薇粉 + 极光双细线。
 //!
 //! 所有旧版配置名（`yanqing_obsidian` / `moonlight_glass` / `celadon_light` / `deepseek_whale` / `kinetic_monolith` / `astral-liquid-glass` 等）
 //! 均通过 `serde(alias)`、旧关联常量别名与 `ThemeId::from_str_id` 100% 向后兼容无缝反序列化。
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
 #[allow(dead_code)]
@@ -69,6 +70,8 @@ pub enum StageWidgetStyle {
     AstrolabeBrassArcs,
     /// 10 暖暮书斋：落日暖金音频微频谱柱阵
     GoldenDuskSpectrum,
+    /// 11 Gemini 星语猫娘：异色瞳双星轨 + 四芒星徽 + 极光弧
+    StarcatConstellation,
 }
 
 /// AgentSoulNative 七曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
@@ -149,6 +152,15 @@ pub enum ThemeId {
         alias = "GoldenDuskStudy"
     )]
     GoldenDuskStudy,
+
+    /// 11 · Gemini 星语猫娘 · Starcat（深午夜蓝星穹 + 异色瞳星辉金×蔷薇粉 + 极光双细线）
+    #[serde(
+        rename = "gemini-starcat",
+        alias = "gemini_starcat",
+        alias = "GeminiStarcat",
+        alias = "starcat"
+    )]
+    GeminiStarcat,
 }
 
 /// 统一单一真相源 `ThemePalette`：涵盖 5 级表面阶梯、深浅自适应 WCAG 语义色、`decor_*` 非文本装饰色与 `soul-gfx` SDF 材质特征。
@@ -262,7 +274,9 @@ impl ThemeId {
     #[allow(non_upper_case_globals, dead_code)]
     pub const CeladonLight: Self = Self::NeoCeladonEditorial;
 
-    pub const ALL: [ThemeId; 7] = [
+    pub const COUNT: usize = 8;
+
+    pub const ALL: [ThemeId; Self::COUNT] = [
         ThemeId::AbyssalBiolume,
         ThemeId::ObsidianPrism,
         ThemeId::SpatialAstralStudy,
@@ -270,6 +284,7 @@ impl ThemeId {
         ThemeId::SunlitConservatory,
         ThemeId::AstrolabeLattice,
         ThemeId::GoldenDuskStudy,
+        ThemeId::GeminiStarcat,
     ];
 
     #[inline]
@@ -282,6 +297,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => 4,
             ThemeId::AstrolabeLattice => 5,
             ThemeId::GoldenDuskStudy => 6,
+            ThemeId::GeminiStarcat => 7,
         }
     }
 
@@ -295,6 +311,7 @@ impl ThemeId {
             4 => ThemeId::SunlitConservatory,
             5 => ThemeId::AstrolabeLattice,
             6 => ThemeId::GoldenDuskStudy,
+            7 => ThemeId::GeminiStarcat,
             _ => ThemeId::AbyssalBiolume,
         }
     }
@@ -309,6 +326,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "08",
             ThemeId::AstrolabeLattice => "09",
             ThemeId::GoldenDuskStudy => "10",
+            ThemeId::GeminiStarcat => "11",
         }
     }
 
@@ -329,13 +347,20 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "sunlit-conservatory",
             ThemeId::AstrolabeLattice => "astrolabe-lattice",
             ThemeId::GoldenDuskStudy => "golden-dusk-study",
+            ThemeId::GeminiStarcat => "gemini-starcat",
         }
     }
 
-    /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.3 新旧配置名与中文别名，未知值回退开源默认 `AbyssalBiolume`）。
+    /// 100% 向后兼容字符串解析（覆盖全部 v2.0..v2.4 新旧配置名与中文别名，未知值回退开源默认 `AbyssalBiolume`）。
     pub fn from_str_id(raw: &str) -> Self {
         let s = raw.trim().to_ascii_lowercase();
-        if s.contains("sunlit")
+        if s.contains("starcat")
+            || s.contains("gemini")
+            || s.contains("星语")
+            || s.contains("猫娘")
+        {
+            ThemeId::GeminiStarcat
+        } else if s.contains("sunlit")
             || s.contains("conservatory")
             || s.contains("温室")
             || s.contains("花房")
@@ -415,6 +440,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "白昼温室 · Sunlit",
             ThemeId::AstrolabeLattice => "星象仪轨 · Astrolabe",
             ThemeId::GoldenDuskStudy => "暖暮书斋 · Dusk",
+            ThemeId::GeminiStarcat => "Gemini 星语猫娘 · Starcat",
         }
     }
 
@@ -427,6 +453,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "温室",
             ThemeId::AstrolabeLattice => "星象",
             ThemeId::GoldenDuskStudy => "暖暮",
+            ThemeId::GeminiStarcat => "星语猫娘",
         }
     }
 
@@ -439,6 +466,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "暖奶油活页纸 · 燕尾彩色书签 · 鼠尾草绿日光花房",
             ThemeId::AstrolabeLattice => "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
             ThemeId::GoldenDuskStudy => "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
+            ThemeId::GeminiStarcat => "深午夜蓝星穹 · 异色瞳星辉金×蔷薇粉 · 极光双细线",
         }
     }
 
@@ -451,6 +479,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "jade_pendant",
             ThemeId::AstrolabeLattice => "compass_astrolabe",
             ThemeId::GoldenDuskStudy => "lantern_warmth",
+            ThemeId::GeminiStarcat => "starcat",
         }
     }
 
@@ -463,12 +492,14 @@ impl ThemeId {
             ThemeId::SunlitConservatory => StageWidgetStyle::SunlitSwallowtailBookmark,
             ThemeId::AstrolabeLattice => StageWidgetStyle::AstrolabeBrassArcs,
             ThemeId::GoldenDuskStudy => StageWidgetStyle::GoldenDuskSpectrum,
+            ThemeId::GeminiStarcat => StageWidgetStyle::StarcatConstellation,
         }
     }
 
     pub fn avatar_id(self) -> &'static str {
         match self {
             ThemeId::AbyssalBiolume => "deepseek-whale",
+            ThemeId::GeminiStarcat => "gemini-starcat",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -478,7 +509,7 @@ impl ThemeId {
         }
     }
 
-    /// 七曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
+    /// 八曜专属新目录规范 2048×1152 高定 WebP 舞台背景相对路径（`assets/v22/themes/<slug>/backdrop-2k.webp`）。
     pub fn backdrop_filename(self) -> &'static str {
         match self {
             ThemeId::AbyssalBiolume => "themes/abyssal-biolume/backdrop-2k.webp",
@@ -488,6 +519,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "themes/sunlit-conservatory/backdrop-2k.webp",
             ThemeId::AstrolabeLattice => "themes/astrolabe-lattice/backdrop-2k.webp",
             ThemeId::GoldenDuskStudy => "themes/golden-dusk-study/backdrop-2k.webp",
+            ThemeId::GeminiStarcat => "themes/gemini-starcat/backdrop-2k.webp",
         }
     }
 
@@ -501,6 +533,7 @@ impl ThemeId {
             ThemeId::SunlitConservatory => "themes/sunlit-conservatory/stage-mascot.png",
             ThemeId::AstrolabeLattice => "themes/astrolabe-lattice/stage-mascot.png",
             ThemeId::GoldenDuskStudy => "themes/golden-dusk-study/stage-mascot.png",
+            ThemeId::GeminiStarcat => "themes/gemini-starcat/stage-mascot.png",
         }
     }
 
@@ -532,6 +565,11 @@ impl ThemeId {
                 "bg-kinetic-monolith-v22.webp",
                 "bg-astral-study-v22.png",
             ],
+            ThemeId::GeminiStarcat => &[
+                "themes/gemini-starcat/backdrop-2k.webp",
+                "bg-astral-study-v22.webp",
+                "bg-astral-study-v22.png",
+            ],
         }
     }
 
@@ -539,6 +577,7 @@ impl ThemeId {
     pub fn legacy_backdrop_filename(self) -> &'static str {
         match self {
             ThemeId::AbyssalBiolume => "bg-whale-abyss.jpg",
+            ThemeId::GeminiStarcat => "bg-nebula-ink.jpg",
             ThemeId::ObsidianPrism
             | ThemeId::SpatialAstralStudy
             | ThemeId::NeoCeladonEditorial
@@ -955,8 +994,294 @@ impl ThemeId {
                 ambient_mult: [1.06, 0.96, 0.94],
                 ambient_screen: [0.11, 0.06, 0.07],
             },
+
+            // ── 11 · Gemini 星语猫娘 · Starcat（深午夜蓝星穹 + 异色瞳星辉金×蔷薇粉 + 极光双细线） ──
+            ThemeId::GeminiStarcat => ThemePalette {
+                id: self,
+                surface_0: Color32::from_rgb(0x06, 0x09, 0x18),
+                surface_1: Color32::from_rgb(0x0B, 0x10, 0x24),
+                surface_2: Color32::from_rgb(0x13, 0x1B, 0x3A),
+                surface_3: Color32::from_rgb(0x1A, 0x24, 0x4A),
+                surface_4: Color32::from_rgb(0x22, 0x2F, 0x5E),
+                bg_void: Color32::from_rgb(0x06, 0x09, 0x18),
+                bg_deep: Color32::from_rgb(0x03, 0x05, 0x10),
+                bg_card: Color32::from_rgb(0x0B, 0x10, 0x24),
+                bg_elevated: Color32::from_rgb(0x13, 0x1B, 0x3A),
+                bg_input: Color32::from_rgb(0x08, 0x0D, 0x20),
+                bg_chrome: Color32::from_rgba_unmultiplied(9, 13, 30, 236),
+                bg_glass: Color32::from_rgba_unmultiplied(11, 16, 36, 174),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(15, 22, 48, 206),
+                bg_tray: Color32::from_rgba_unmultiplied(8, 12, 28, 226),
+                hairline: Color32::from_rgb(0x2A, 0x34, 0x5C),
+                specular_rim: Color32::from_rgb(0xF6, 0xEC, 0xFF),
+                border_glass: Color32::from_rgb(0x2E, 0x3A, 0x66),
+                border_glow: Color32::from_rgba_unmultiplied(245, 154, 194, 140),
+                accent_primary: Color32::from_rgb(0xF6, 0xC8, 0x6E),   // 异色瞳星辉金
+                accent_secondary: Color32::from_rgb(0xF5, 0x9A, 0xC2), // 异色瞳蔷薇粉
+                accent_highlight: Color32::from_rgb(0xC7, 0xA6, 0xFF), // 极光丁香紫
+                accent_warm: Color32::from_rgb(0xF6, 0xC8, 0x6E),
+                semantic_ok: Color32::from_rgb(0x5C, 0xE6, 0xC8),
+                semantic_warn: Color32::from_rgb(0xF6, 0xC8, 0x6E),
+                semantic_err: Color32::from_rgb(0xFF, 0x8A, 0xA8),
+                semantic_info: Color32::from_rgb(0x9B, 0xB6, 0xFF),
+                semantic_accent_soft: Color32::from_rgba_unmultiplied(0xD4, 0xBA, 0xFF, 38),
+                seal_red: Color32::from_rgb(0xFF, 0x8A, 0xA8),
+                decor_seal: Color32::from_rgb(0xF5, 0x9A, 0xC2),
+                decor_bookmark_primary: Color32::from_rgb(0xF6, 0xC8, 0x6E),
+                decor_bookmark_secondary: Color32::from_rgb(0xF5, 0x9A, 0xC2),
+                decor_double_rim: Color32::from_rgba_unmultiplied(0xF6, 0xC8, 0x6E, 140),
+                code_bg: Color32::from_rgb(0x07, 0x0B, 0x1C),
+                code_text: Color32::from_rgb(0xE6, 0xEC, 0xFF),
+                text_primary: Color32::from_rgb(0xF3, 0xF5, 0xFF),
+                text_secondary: Color32::from_rgb(0xB8, 0xC3, 0xE6),
+                text_muted: Color32::from_rgb(0x8F, 0x9D, 0xC6),
+                is_light: false,
+                use_chamfer: false,
+                chamfer_px: 0.0,
+                chamfer_corners: [0.0; 4],
+                card_radius: 16.0,
+                border_width: 1.0,
+                double_border_inset: 3.0,
+                glass_refraction: 0.48,
+                noise_amount: 0.03,
+                floating_island_chrome: false,
+                ambient_mult: [0.95, 0.94, 1.04],
+                ambient_screen: [0.03, 0.02, 0.06],
+            },
         }
     }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5 轴主题定制底座 (ThemeOverrides: 配色 / 背景 / 表面材质 / 动效 / 排印字号)
+// ═════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackdropMode {
+    #[default]
+    Image,
+    Ambient,
+    Minimal,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SurfaceStyleOverride {
+    Glass,
+    LiquidGlass,
+    Paper,
+    Chamfer,
+    Bookmark,
+    DoubleRim,
+    Solid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MotionMode {
+    #[default]
+    Full,
+    Reduced,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThemeOverrides {
+    pub palette_theme_id: Option<ThemeId>,
+    pub backdrop_mode: BackdropMode,
+    pub backdrop_opacity: f32,
+    pub surface_style: Option<SurfaceStyleOverride>,
+    pub glass_blur_px: Option<u8>,
+    pub motion_mode: MotionMode,
+    pub font_scale: f32,
+    pub sync_avatar_on_theme_change: bool,
+}
+
+impl Default for ThemeOverrides {
+    fn default() -> Self {
+        Self {
+            palette_theme_id: None,
+            backdrop_mode: BackdropMode::Image,
+            backdrop_opacity: 1.0,
+            surface_style: None,
+            glass_blur_px: None,
+            motion_mode: MotionMode::Full,
+            font_scale: 1.0,
+            sync_avatar_on_theme_change: true,
+        }
+    }
+}
+
+impl ThemeOverrides {
+    /// 清洗越界数值与 NaN，确保运行时永不出现非法透明度、模糊度或字体比例。
+    pub fn sanitized(mut self) -> Self {
+        self.backdrop_opacity = if self.backdrop_opacity.is_finite() {
+            self.backdrop_opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.glass_blur_px = self.glass_blur_px.map(|px| px.min(48));
+        self.font_scale = if self.font_scale.is_finite() {
+            self.font_scale.clamp(0.85, 1.35)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.palette_theme_id.is_none()
+            && self.backdrop_mode == BackdropMode::Image
+            && (self.backdrop_opacity - 1.0).abs() < 1e-4
+            && self.surface_style.is_none()
+            && self.glass_blur_px.is_none()
+            && self.motion_mode == MotionMode::Full
+            && (self.font_scale - 1.0).abs() < 1e-4
+            && self.sync_avatar_on_theme_change
+    }
+}
+
+static ACTIVE_THEME_OVERRIDES: OnceLock<RwLock<ThemeOverrides>> = OnceLock::new();
+
+fn overrides_lock() -> &'static RwLock<ThemeOverrides> {
+    ACTIVE_THEME_OVERRIDES.get_or_init(|| RwLock::new(ThemeOverrides::default()))
+}
+
+pub fn active_theme_overrides() -> ThemeOverrides {
+    overrides_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_active_theme_overrides(overrides: ThemeOverrides) {
+    let clean = overrides.sanitized();
+    if let Ok(mut g) = overrides_lock().write() {
+        *g = clean;
+    }
+}
+
+/// 按基础主题 + 5 轴覆写计算最终生效的 `ThemePalette`：
+/// 1. 若指定 `palette_theme_id`，套用其色板槽位同时保留基础主题的几何工艺；
+/// 2. 若指定 `surface_style`，覆写切角/圆角/双细线/折射工艺参数；
+/// 3. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.65`)。
+pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> ThemePalette {
+    let base = theme.palette();
+    let mut p = if let Some(pal_theme) = overrides.palette_theme_id {
+        let mut swapped = pal_theme.palette();
+        swapped.id = base.id;
+        swapped.use_chamfer = base.use_chamfer;
+        swapped.chamfer_px = base.chamfer_px;
+        swapped.chamfer_corners = base.chamfer_corners;
+        swapped.card_radius = base.card_radius;
+        swapped.border_width = base.border_width;
+        swapped.double_border_inset = base.double_border_inset;
+        if swapped.double_border_inset > 0.0 && swapped.decor_double_rim.a() == 0 {
+            swapped.decor_double_rim = palette::with_alpha(swapped.accent_primary, 136);
+        }
+        swapped.glass_refraction = base.glass_refraction;
+        swapped.noise_amount = base.noise_amount;
+        swapped.floating_island_chrome = base.floating_island_chrome;
+        swapped
+    } else {
+        base
+    };
+
+    if let Some(surface) = overrides.surface_style {
+        match surface {
+            SurfaceStyleOverride::Glass => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 16.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.44;
+                p.floating_island_chrome = false;
+            }
+            SurfaceStyleOverride::LiquidGlass => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 20.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.58;
+                p.floating_island_chrome = true;
+            }
+            SurfaceStyleOverride::Paper => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 6.0;
+                p.border_width = 0.65;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.06;
+                p.noise_amount = 0.036;
+                p.floating_island_chrome = false;
+            }
+            SurfaceStyleOverride::Chamfer => {
+                p.use_chamfer = true;
+                p.chamfer_px = 8.0;
+                p.chamfer_corners = [3.0, 10.0, 3.0, 10.0];
+                p.card_radius = 0.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.24;
+                p.floating_island_chrome = false;
+            }
+            SurfaceStyleOverride::Bookmark => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 12.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.08;
+                p.floating_island_chrome = false;
+            }
+            SurfaceStyleOverride::DoubleRim => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 16.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 3.0;
+                if p.decor_double_rim.a() == 0 {
+                    p.decor_double_rim = palette::with_alpha(p.accent_primary, 140);
+                }
+                p.glass_refraction = 0.46;
+                p.floating_island_chrome = false;
+            }
+            SurfaceStyleOverride::Solid => {
+                p.use_chamfer = false;
+                p.chamfer_px = 0.0;
+                p.chamfer_corners = [0.0; 4];
+                p.card_radius = 12.0;
+                p.border_width = 1.0;
+                p.double_border_inset = 0.0;
+                p.glass_refraction = 0.0;
+                p.noise_amount = 0.0;
+                p.floating_island_chrome = false;
+                p.bg_glass = p.surface_1;
+                p.bg_glass_strong = p.surface_2;
+            }
+        }
+    }
+
+    if let Some(blur_px) = overrides.glass_blur_px {
+        let clamped = blur_px.min(48) as f32;
+        p.glass_refraction = if clamped <= 0.5 {
+            0.0
+        } else {
+            (clamped / 48.0 * 0.65).clamp(0.0, 0.65)
+        };
+    }
+
+    p
 }
 
 pub fn active_theme() -> ThemeId {
@@ -964,12 +1289,14 @@ pub fn active_theme() -> ThemeId {
 }
 
 pub fn active_palette() -> ThemePalette {
-    active_theme().palette()
+    effective_palette_for(active_theme(), &active_theme_overrides())
 }
 
 #[allow(dead_code)]
 pub fn active_spec() -> ThemeSpec {
-    active_theme().spec()
+    let mut spec = active_theme().spec();
+    spec.palette = active_palette();
+    spec
 }
 
 pub fn set_active_theme(id: ThemeId) {
@@ -1128,9 +1455,13 @@ pub fn build_dark_visuals() -> Visuals {
     build_visuals_for(ThemeId::default())
 }
 
-/// 基于单一真相源 `ThemePalette` 统一构建七曜 `egui::Visuals`（5 暗/暖暮界严守暗玻璃亮度红线；2 白昼界 >= 7:1 高对比度）。
+/// 基于单一真相源 `ThemePalette` 统一构建八曜 `egui::Visuals`（6 暗/暖暮界严守暗玻璃亮度红线；2 白昼界 >= 7:1 高对比度）。
 pub fn build_visuals_for(theme: ThemeId) -> Visuals {
-    let tp = theme.palette();
+    build_visuals_for_palette(theme.palette())
+}
+
+/// 基于任意已合成的 `ThemePalette` 构建 `egui::Visuals`（供 5 轴 `ThemeOverrides` 实时渲染）。
+pub fn build_visuals_for_palette(tp: ThemePalette) -> Visuals {
     let base_r = tp.card_radius.clamp(4.0, 20.0).round() as u8;
     let cr_win = CornerRadius::same(if tp.use_chamfer { 4 } else { base_r });
     let cr_widget = CornerRadius::same(if tp.use_chamfer {
@@ -1359,30 +1690,39 @@ pub fn serif_family_for(ctx: &egui::Context) -> FontFamily {
     FontFamily::Proportional
 }
 
-pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
+pub fn apply_theme_with_overrides(
+    ctx: &egui::Context,
+    theme: ThemeId,
+    overrides: &ThemeOverrides,
+) {
     ensure_custom_font_families(ctx);
+    let clean = overrides.clone().sanitized();
     set_active_theme(theme);
-    let mut style = Style::default();
-    style.visuals = build_visuals_for(theme);
+    set_active_theme_overrides(clean.clone());
+    let tp = effective_palette_for(theme, &clean);
+    let scale = clean.font_scale.clamp(0.85, 1.35);
 
-    // 严格对齐 6 档 Type Scale + 真 Bold 标题
+    let mut style = Style::default();
+    style.visuals = build_visuals_for_palette(tp);
+
+    // 严格对齐 6 档 Type Scale + 真 Bold 标题，并响应用户排印字号缩放覆写
     style.text_styles.insert(
         TextStyle::Heading,
-        FontId::new(type_scale::TITLE, font_family_bold()),
+        FontId::new(type_scale::TITLE * scale, font_family_bold()),
     );
     style
         .text_styles
-        .insert(TextStyle::Body, FontId::proportional(type_scale::BODY));
+        .insert(TextStyle::Body, FontId::proportional(type_scale::BODY * scale));
     style.text_styles.insert(
         TextStyle::Button,
-        FontId::proportional(type_scale::CAPTION),
+        FontId::proportional(type_scale::CAPTION * scale),
     );
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(type_scale::MICRO));
+        .insert(TextStyle::Small, FontId::proportional(type_scale::MICRO * scale));
     style.text_styles.insert(
         TextStyle::Monospace,
-        FontId::monospace(type_scale::CAPTION),
+        FontId::monospace(type_scale::CAPTION * scale),
     );
 
     style.spacing.item_spacing = vec2(10.0, 8.0);
@@ -1396,6 +1736,11 @@ pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
     style.spacing.scroll.floating = true;
 
     ctx.set_style(style);
+}
+
+pub fn apply_theme_for(ctx: &egui::Context, theme: ThemeId) {
+    let overrides = active_theme_overrides();
+    apply_theme_with_overrides(ctx, theme, &overrides);
 }
 
 #[allow(dead_code)]
@@ -1619,15 +1964,16 @@ mod tests {
     #[test]
     fn default_theme_is_open_source_abyssal_biolume() {
         assert_eq!(ThemeId::default(), ThemeId::AbyssalBiolume);
-        assert_eq!(ThemeId::ALL.len(), 7);
+        assert_eq!(ThemeId::COUNT, 8);
+        assert_eq!(ThemeId::ALL.len(), 8);
         assert_eq!(ThemeId::from_str_id("unknown-random-theme"), ThemeId::AbyssalBiolume);
     }
 
     #[test]
-    fn wcag_gate_all_seven_themes_all_semantic_tokens_pass() {
+    fn wcag_gate_all_eight_themes_all_semantic_tokens_pass() {
         if let Err(violations) = verify_all_themes_wcag_compliance() {
             panic!(
-                "WCAG 2.1 contrast gate failed across 7 themes with {} violations:\n{}",
+                "WCAG 2.1 contrast gate failed across 8 themes with {} violations:\n{}",
                 violations.len(),
                 violations.join("\n")
             );
@@ -1655,6 +2001,10 @@ mod tests {
             ("\"sunlit-conservatory\"", ThemeId::SunlitConservatory),
             ("\"astrolabe-lattice\"", ThemeId::AstrolabeLattice),
             ("\"golden-dusk-study\"", ThemeId::GoldenDuskStudy),
+            ("\"gemini-starcat\"", ThemeId::GeminiStarcat),
+            ("\"gemini_starcat\"", ThemeId::GeminiStarcat),
+            ("\"GeminiStarcat\"", ThemeId::GeminiStarcat),
+            ("\"starcat\"", ThemeId::GeminiStarcat),
         ];
         for &(json_str, expected) in cases {
             let parsed: ThemeId = serde_json::from_str(json_str)
@@ -1670,14 +2020,53 @@ mod tests {
         assert_eq!(ThemeId::from_str_id("sunlit-conservatory"), ThemeId::SunlitConservatory);
         assert_eq!(ThemeId::from_str_id("astrolabe-lattice"), ThemeId::AstrolabeLattice);
         assert_eq!(ThemeId::from_str_id("golden-dusk-study"), ThemeId::GoldenDuskStudy);
+        assert_eq!(ThemeId::from_str_id("gemini-starcat"), ThemeId::GeminiStarcat);
+        assert_eq!(ThemeId::from_str_id("starcat"), ThemeId::GeminiStarcat);
+        assert_eq!(ThemeId::from_str_id("星语猫娘"), ThemeId::GeminiStarcat);
 
-        // 校验全部 7 套新主题序列化再反序列化闭环无损
+        // 校验全部 8 套主题序列化再反序列化闭环无损
         for theme in ThemeId::ALL {
             let encoded = serde_json::to_string(&theme).unwrap();
             let decoded: ThemeId = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, theme);
             assert_eq!(ThemeId::from_str_id(theme.as_str()), theme);
+            assert_eq!(ThemeId::from_slot_index(theme.slot_index() as u8), theme);
         }
+    }
+
+    #[test]
+    fn theme_overrides_sanitize_effective_palette_and_font_scale() {
+        let dirty = ThemeOverrides {
+            palette_theme_id: Some(ThemeId::GeminiStarcat),
+            backdrop_mode: BackdropMode::Ambient,
+            backdrop_opacity: f32::NAN,
+            surface_style: Some(SurfaceStyleOverride::Chamfer),
+            glass_blur_px: Some(99),
+            motion_mode: MotionMode::Reduced,
+            font_scale: 2.5,
+            sync_avatar_on_theme_change: false,
+        };
+        let clean = dirty.sanitized();
+        assert!(!clean.is_default());
+        assert!((clean.backdrop_opacity - 1.0).abs() < 1e-5);
+        assert_eq!(clean.glass_blur_px, Some(48));
+        assert!((clean.font_scale - 1.35).abs() < 1e-5);
+
+        let eff = effective_palette_for(ThemeId::AbyssalBiolume, &clean);
+        assert_eq!(eff.id, ThemeId::AbyssalBiolume);
+        assert_eq!(eff.accent_primary, ThemeId::GeminiStarcat.palette().accent_primary);
+        assert!(eff.use_chamfer);
+        assert!(eff.glass_refraction > 0.6);
+
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+        let ctx = egui::Context::default();
+        apply_theme_with_overrides(&ctx, ThemeId::GeminiStarcat, &clean);
+        let body_size = ctx.style().text_styles[&TextStyle::Body].size;
+        assert!((body_size - type_scale::BODY * 1.35).abs() < 0.05);
+        // 恢复默认全局状态，避免污染其他并行测试
+        set_active_theme(prev_theme);
+        set_active_theme_overrides(prev_ov);
     }
 
     #[test]
@@ -1724,5 +2113,17 @@ mod tests {
 
         let dusk = ThemeId::GoldenDuskStudy.palette();
         assert!(!dusk.is_light);
+
+        let starcat = ThemeId::GeminiStarcat.palette();
+        assert!(!starcat.is_light);
+        assert!(!starcat.use_chamfer);
+        assert!((starcat.card_radius - 16.0).abs() < 0.01);
+        assert!((starcat.double_border_inset - 3.0).abs() < 0.01);
+        assert_eq!(ThemeId::GeminiStarcat.code_num(), "11");
+        assert_eq!(ThemeId::GeminiStarcat.avatar_id(), "gemini-starcat");
+        assert_eq!(
+            ThemeId::GeminiStarcat.widget_style(),
+            StageWidgetStyle::StarcatConstellation
+        );
     }
 }

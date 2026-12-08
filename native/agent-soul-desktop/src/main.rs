@@ -19,6 +19,7 @@ mod soul_gfx;
 mod soulrig_stage;
 mod stage;
 mod theme;
+mod theme_center;
 mod ui_assets;
 mod ui_kit;
 mod ui_motion;
@@ -42,9 +43,10 @@ use egui::{
 use events_panel::{render_events_panel, EventsPanelAction, EventsPanelState};
 use galaxy::{render_galaxy_stage, GalaxyDimension, GalaxyTelemetry};
 use lifecycle::{
-    load_desktop_theme_pref, load_workspace_layout_pref, resolve_desktop_prefs_dir,
-    save_desktop_theme_pref, save_workspace_layout_pref, CoreLifecycle, GlobalHotkeyService,
-    SingleInstanceGuard, SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
+    load_desktop_theme_overrides_in_dir, load_desktop_theme_pref, load_workspace_layout_pref,
+    resolve_desktop_prefs_dir, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
+    save_workspace_layout_pref, CoreLifecycle, GlobalHotkeyService, SingleInstanceGuard,
+    SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
 };
 use live2d::{
     render_live2d_stage_full, render_live2d_stage_v24, Live2DAction, Live2DState,
@@ -60,7 +62,8 @@ use panels::{
     render_vital_panel_with_state, EchoSubTab, PanelsState, VitalSubTab,
 };
 use settings_panel::{
-    render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
+    render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
+    SettingsSubTab,
 };
 use soulrig_stage::{
     ambient_light_for_palette, find_motion_spec, FloatingRigGlSlot, SoulRigStageController,
@@ -72,9 +75,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{
-    active_palette, active_theme, apply_theme_for, install_cjk_fonts, palette, set_active_theme,
-    FontLoadReport, ThemeId,
+    active_palette, active_theme, active_theme_overrides, apply_theme_for,
+    apply_theme_with_overrides, install_cjk_fonts, palette, set_active_theme,
+    set_active_theme_overrides, BackdropMode, FontLoadReport, ThemeId, ThemeOverrides,
 };
+use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState};
 use ui_kit::{
     action_pill_button, layer_dock_pill, nav_pill_button, nav_pill_button_in_tray,
     paint_fading_hairline, paint_glass_panel_into_slot, paint_icon, paint_metric_ring,
@@ -100,6 +105,7 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "委员会",
     "插件·双核",
     "设置",
+    "主题中心",
     "指令板 Ctrl+K",
     "微内核插件工坊",
     "Harness · 双核自愈 & MCP Hub",
@@ -415,6 +421,7 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
         ThemeId::SunlitConservatory => IconKind::VitalPulse,
         ThemeId::AstrolabeLattice => IconKind::Galaxy,
         ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
+        ThemeId::GeminiStarcat => IconKind::Sparkles,
     }
 }
 
@@ -481,6 +488,7 @@ struct AgentSoulApp {
     chat: ChatPanelState,
     events: EventsPanelState,
     settings: SettingsPanelState,
+    theme_center: ThemeCenterState,
     toast: Option<Toast>,
     powertools: powertools::PowertoolsUi,
 }
@@ -494,11 +502,11 @@ impl AgentSoulApp {
         hotkey_service: GlobalHotkeyService,
         tray_icon: SystemTrayIcon,
     ) -> Self {
-        // 1. 启动即加载持久化双世界主题偏好并同步 Visuals + Live2D 双世界舞台
+        // 1. 启动即加载持久化主题偏好与 5 轴定制覆写并同步 Visuals + Live2D 舞台
         let prefs_dir = resolve_desktop_prefs_dir(cfg.app_root.as_deref());
         let saved_theme = load_desktop_theme_pref(&prefs_dir);
-        set_active_theme(saved_theme);
-        apply_theme_for(&cc.egui_ctx, saved_theme);
+        let saved_overrides = load_desktop_theme_overrides_in_dir(&prefs_dir);
+        apply_theme_with_overrides(&cc.egui_ctx, saved_theme, &saved_overrides);
 
         let font_report = install_cjk_fonts(&cc.egui_ctx);
         // 第一时间绑定 egui::Context，确保真 SSE Token、全局热键与托盘激活 60FPS 即时重绘
@@ -567,6 +575,7 @@ impl AgentSoulApp {
         chat.configure_assets(cfg.app_root.as_deref(), None);
         chat.apply_layout_prefs(saved_layout_prefs);
 
+        let theme_center = ThemeCenterState::new(saved_theme, saved_overrides.clone());
         Self {
             cfg,
             prefs_dir,
@@ -621,6 +630,7 @@ impl AgentSoulApp {
             chat,
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
+            theme_center,
             toast: None,
             powertools,
         }
@@ -664,14 +674,72 @@ impl AgentSoulApp {
         }
     }
 
+    fn open_theme_center(&mut self) {
+        self.settings.open_theme_center();
+        self.switch_to_tab(WorkspaceTab::Settings);
+    }
+
+    fn apply_theme_live(&mut self, ctx: &egui::Context, target: ThemeId, overrides: &ThemeOverrides) {
+        let clean = overrides.clone().sanitized();
+        set_active_theme(target);
+        set_active_theme_overrides(clean.clone());
+        apply_theme_with_overrides(ctx, target, &clean);
+        if clean.sync_avatar_on_theme_change {
+            self.live2d_state.sync_theme(target);
+            self.live2d_bank.sync_theme(ctx, target);
+            self.sync_stage_actor(target);
+        }
+        ctx.request_repaint();
+    }
+
+    fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
+        match action {
+            ThemeCenterAction::Preview { theme, overrides } => {
+                self.apply_theme_live(ctx, theme, &overrides);
+            }
+            ThemeCenterAction::ApplyAndSave { theme, overrides } => {
+                let clean = overrides.sanitized();
+                if clean.sync_avatar_on_theme_change {
+                    self.avatar_custom_active = false;
+                }
+                self.apply_theme_live(ctx, theme, &clean);
+                let _ = save_desktop_theme_pref(&self.prefs_dir, theme);
+                let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
+                self.api.set_active_theme_remote(theme, &clean);
+                self.show_toast(format!("已应用并保存 {}", theme.display_name()), true);
+            }
+            ThemeCenterAction::RevertPreview { theme, overrides } => {
+                let clean = overrides.sanitized();
+                self.apply_theme_live(ctx, theme, &clean);
+                self.live2d_state.sync_theme(theme);
+                self.live2d_bank.sync_theme(ctx, theme);
+                self.sync_stage_actor(theme);
+                self.show_toast(format!("已取消试穿并还原至 {}", theme.display_name()), true);
+            }
+            ThemeCenterAction::OpenStage => {
+                self.stage_mode = StageMode::Live2D;
+                self.switch_to_tab(WorkspaceTab::Stage);
+            }
+        }
+    }
+
     fn apply_and_persist_theme(&mut self, ctx: &egui::Context, target: ThemeId) {
-        self.avatar_custom_active = false;
+        let overrides = active_theme_overrides();
+        let sync_avatar = overrides.sync_avatar_on_theme_change;
+        if sync_avatar {
+            self.avatar_custom_active = false;
+        }
         set_active_theme(target);
         apply_theme_for(ctx, target);
-        self.live2d_state.sync_theme(target);
-        self.live2d_bank.sync_theme(ctx, target);
-        self.sync_stage_actor(target);
+        if sync_avatar {
+            self.live2d_state.sync_theme(target);
+            self.live2d_bank.sync_theme(ctx, target);
+            self.sync_stage_actor(target);
+        }
+        self.theme_center
+            .sync_external_committed(target, overrides.clone());
         let _ = save_desktop_theme_pref(&self.prefs_dir, target);
+        self.api.set_active_theme_remote(target, &overrides);
         self.show_toast(format!("已切换至 {}", target.display_name()), true);
         ctx.request_repaint();
     }
@@ -1865,6 +1933,16 @@ impl AgentSoulApp {
                         50,
                     );
                 }
+                ApiExtEvent::ThemeSynced(res) => match res {
+                    Ok(r) if r.ok => {
+                        self.theme_center.remote_sync_status =
+                            Some(("已同步 Core".to_string(), true));
+                    }
+                    _ => {
+                        self.theme_center.remote_sync_status =
+                            Some(("离线 · 仅本地持久化".to_string(), true));
+                    }
+                },
                 _ => {}
             }
         }
@@ -1970,6 +2048,7 @@ impl AgentSoulApp {
         let cur_theme = active_theme();
         let active_accent = self.tab.accent();
         let mut switch_theme_to: Option<ThemeId> = None;
+        let mut open_theme_center = false;
         let mut toggle_floating = false;
         let mut unlock_passthrough = false;
         let mut open_kernel_diag = false;
@@ -2377,6 +2456,21 @@ impl AgentSoulApp {
                             }
 
                             let next_theme = cur_theme.next();
+                            if render_astral_micro_icon_btn(
+                                ui,
+                                IconKind::Sparkles,
+                                "",
+                                tp.accent_primary,
+                                self.tab == WorkspaceTab::Settings
+                                    && self.settings.sub_tab == SettingsSubTab::ThemeCenter,
+                                self.elapsed,
+                            )
+                            .on_hover_text("主题中心：八曜旗舰画廊、实时试穿与五维混搭")
+                            .clicked()
+                            {
+                                open_theme_center = true;
+                            }
+
                             if render_astral_micro_icon_btn(
                                 ui,
                                 theme_icon_for(cur_theme),
@@ -2889,6 +2983,21 @@ impl AgentSoulApp {
                                 toggle_floating = true;
                             }
 
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Sparkles),
+                                if compact { "" } else { "主题中心" },
+                                tp.accent_primary,
+                                self.tab == WorkspaceTab::Settings
+                                    && self.settings.sub_tab == SettingsSubTab::ThemeCenter,
+                                self.elapsed,
+                            )
+                            .on_hover_text("主题中心：八曜旗舰画廊、实时试穿与五维混搭")
+                            .clicked()
+                            {
+                                open_theme_center = true;
+                            }
+
                             if show_seven_theme_pills {
                                 let pill_slot = ui.painter().add(Shape::Noop);
                                 let pill_inner = Frame::NONE
@@ -3050,6 +3159,9 @@ impl AgentSoulApp {
 
         if open_kernel_diag {
             self.open_kernel_diagnostics();
+        }
+        if open_theme_center {
+            self.open_theme_center();
         }
         if let Some(target) = switch_theme_to {
             self.apply_and_persist_theme(ctx, target);
@@ -3650,6 +3762,12 @@ impl AgentSoulApp {
                     }
                     self.switch_to_tab(WorkspaceTab::Chat);
                     self.chat.trigger_new_session(&self.api);
+                }
+                command_palette::PaletteCommand::OpenThemeCenter => {
+                    if self.companion_mode {
+                        self.toggle_companion_mode(ctx);
+                    }
+                    self.open_theme_center();
                 }
                 command_palette::PaletteCommand::OpenSoulArk => {
                     if self.companion_mode {
@@ -5279,6 +5397,9 @@ impl AgentSoulApp {
                     ThemeId::GoldenDuskStudy => {
                         modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.40);
                     }
+                    ThemeId::GeminiStarcat => {
+                        modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.52);
+                    }
                     ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {}
                 }
 
@@ -6121,6 +6242,7 @@ impl eframe::App for AgentSoulApp {
         let frame_id = ctx.cumulative_pass_nr();
 
         let mut pending_stage_deck_action: Option<StageDeckAction> = None;
+        let mut pending_theme_center_action: Option<ThemeCenterAction> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(tp.bg_void).inner_margin(inner_margin))
@@ -6143,21 +6265,30 @@ impl eframe::App for AgentSoulApp {
                             .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
                     });
 
-                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（降低黑纱至深 56 / 浅 44，释放苹果级 Vibrancy 真毛玻璃折射！）
+                let overrides = active_theme_overrides();
+                let bg_opacity = overrides.backdrop_opacity.clamp(0.0, 1.0);
+                let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
+                let effective_bg_src = if use_bg_image { theme_bg_src } else { None };
+
+                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（响应 glass_blur_px 与 backdrop_mode）
                 if tp.glass_refraction > 0.02 {
                     let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 44 } else { 56 });
+                    let blur_radius = overrides
+                        .glass_blur_px
+                        .map(|px| (px as f32 / 14.0).clamp(0.35, 2.6))
+                        .unwrap_or(1.4);
                     soul_gfx::ensure_l1_stage_backdrop_blur(
                         ui.painter(),
                         screen_rect,
                         cur_theme,
-                        theme_bg_src.map(|(id, _)| id),
-                        theme_bg_src.map(|(_, sz)| sz),
+                        effective_bg_src.map(|(id, _)| id),
+                        effective_bg_src.map(|(_, sz)| sz),
                         veil,
-                        1.4,
+                        blur_radius,
                     );
                 }
 
-                // 非 Stage 页全站铺设主题差异化柔化 2K 背景层（彻底告别糊灰青水泥噪点墙！）
+                // 非 Stage 页全站铺设主题差异化柔化 2K 背景层（尊重 5 轴 BackdropMode / backdrop_opacity）
                 if self.tab != WorkspaceTab::Stage {
                     let bg_painter = ui.painter().with_clip_rect(panel_full_rect);
                     let micro_tex_id = self
@@ -6167,93 +6298,129 @@ impl eframe::App for AgentSoulApp {
                     let repeat_y = (panel_full_rect.height() / 512.0).max(1.0);
                     let tile_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(repeat_x, repeat_y));
 
-                    match cur_theme {
-                        ThemeId::SpatialAstralStudy
-                        | ThemeId::AbyssalBiolume
-                        | ThemeId::AstrolabeLattice
-                        | ThemeId::GoldenDuskStudy => {
-                            bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
-                            if let Some((bg_id, bg_sz)) = theme_bg_src {
-                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
-                                bg_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
-                            }
-                            let veil_alpha = match cur_theme {
-                                ThemeId::SpatialAstralStudy => 128u8,
-                                ThemeId::GoldenDuskStudy => 136u8,
-                                ThemeId::AbyssalBiolume => 142u8,
-                                _ => 148u8,
-                            };
-                            bg_painter.rect_filled(
-                                panel_full_rect,
-                                CornerRadius::ZERO,
-                                palette::with_alpha(tp.bg_void, veil_alpha),
-                            );
-                            bg_painter.image(
-                                micro_tex_id,
-                                panel_full_rect,
-                                tile_uv,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 5),
-                            );
-                        }
-                        ThemeId::ObsidianPrism => {
-                            // 01 玄曜：极深纯碳黑 #090C0E + 低透 2K 底图 (44) + 极克制 45° 战术斜线暗纹
-                            let carbon = Color32::from_rgb(0x09, 0x0C, 0x0E);
-                            bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, carbon);
-                            if let Some((bg_id, bg_sz)) = theme_bg_src {
-                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                    if overrides.backdrop_mode == BackdropMode::None {
+                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                    } else if overrides.backdrop_mode == BackdropMode::Minimal {
+                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        bg_painter.image(
+                            micro_tex_id,
+                            panel_full_rect,
+                            tile_uv,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 4),
+                        );
+                    } else if overrides.backdrop_mode == BackdropMode::Ambient {
+                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        crate::ui_kit::paint_ambient_panel_backdrop(
+                            &bg_painter,
+                            panel_full_rect,
+                            tp.accent_primary,
+                            self.elapsed,
+                        );
+                        bg_painter.image(
+                            micro_tex_id,
+                            panel_full_rect,
+                            tile_uv,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 4),
+                        );
+                    } else {
+                        match cur_theme {
+                            ThemeId::SpatialAstralStudy
+                            | ThemeId::AbyssalBiolume
+                            | ThemeId::AstrolabeLattice
+                            | ThemeId::GoldenDuskStudy
+                            | ThemeId::GeminiStarcat => {
+                                bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                                if let Some((bg_id, bg_sz)) = effective_bg_src {
+                                    let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                    let img_a = (255.0 * bg_opacity).round().clamp(0.0, 255.0) as u8;
+                                    bg_painter.image(
+                                        bg_id,
+                                        screen_rect,
+                                        uv,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                    );
+                                }
+                                let veil_alpha = match cur_theme {
+                                    ThemeId::SpatialAstralStudy => 128u8,
+                                    ThemeId::GeminiStarcat => 126u8,
+                                    ThemeId::GoldenDuskStudy => 136u8,
+                                    ThemeId::AbyssalBiolume => 142u8,
+                                    _ => 148u8,
+                                };
+                                bg_painter.rect_filled(
+                                    panel_full_rect,
+                                    CornerRadius::ZERO,
+                                    palette::with_alpha(tp.bg_void, veil_alpha),
+                                );
                                 bg_painter.image(
-                                    bg_id,
-                                    screen_rect,
-                                    uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                                    micro_tex_id,
+                                    panel_full_rect,
+                                    tile_uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 5),
                                 );
                             }
-                            let step = 42.0_f32;
-                            let h = panel_full_rect.height();
-                            let w = panel_full_rect.width();
-                            let diag_col = palette::with_alpha(tp.accent_primary, 7);
-                            let mut x = panel_full_rect.left() - h;
-                            while x < panel_full_rect.right() + step {
-                                bg_painter.line_segment(
-                                    [
-                                        pos2(x, panel_full_rect.bottom()),
-                                        pos2(x + h, panel_full_rect.top()),
-                                    ],
-                                    Stroke::new(0.8_f32, diag_col),
-                                );
-                                x += step;
-                            }
-                            let _ = w;
-                            bg_painter.image(
-                                micro_tex_id,
-                                panel_full_rect,
-                                tile_uv,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 4),
-                            );
-                        }
-                        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
-                            // 03 暖宣纸 #F4F1EA / 08 奶油纸 #F7F3EB + 清晰宣纸纤维 (18) + 极轻柔 2K 竹影/窗影 (24)
-                            let paper_base = if cur_theme == ThemeId::NeoCeladonEditorial {
-                                Color32::from_rgb(0xF4, 0xF1, 0xEA)
-                            } else {
-                                Color32::from_rgb(0xF7, 0xF3, 0xEB)
-                            };
-                            bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, paper_base);
-                            if let Some((bg_id, bg_sz)) = theme_bg_src {
-                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                            ThemeId::ObsidianPrism => {
+                                // 01 玄曜：极深纯碳黑 #090C0E + 低透 2K 底图 (44) + 极克制 45° 战术斜线暗纹
+                                let carbon = Color32::from_rgb(0x09, 0x0C, 0x0E);
+                                bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, carbon);
+                                if let Some((bg_id, bg_sz)) = effective_bg_src {
+                                    let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                    let img_a = (44.0 * bg_opacity).round().clamp(0.0, 255.0) as u8;
+                                    bg_painter.image(
+                                        bg_id,
+                                        screen_rect,
+                                        uv,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                    );
+                                }
+                                let step = 42.0_f32;
+                                let h = panel_full_rect.height();
+                                let w = panel_full_rect.width();
+                                let diag_col = palette::with_alpha(tp.accent_primary, 7);
+                                let mut x = panel_full_rect.left() - h;
+                                while x < panel_full_rect.right() + step {
+                                    bg_painter.line_segment(
+                                        [
+                                            pos2(x, panel_full_rect.bottom()),
+                                            pos2(x + h, panel_full_rect.top()),
+                                        ],
+                                        Stroke::new(0.8_f32, diag_col),
+                                    );
+                                    x += step;
+                                }
+                                let _ = w;
                                 bg_painter.image(
-                                    bg_id,
-                                    screen_rect,
-                                    uv,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                    micro_tex_id,
+                                    panel_full_rect,
+                                    tile_uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                                 );
                             }
-                            bg_painter.image(
-                                micro_tex_id,
-                                panel_full_rect,
-                                tile_uv,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                            );
+                            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+                                // 03 暖宣纸 #F4F1EA / 08 奶油纸 #F7F3EB + 清晰宣纸纤维 (18) + 极轻柔 2K 竹影/窗影 (24)
+                                let paper_base = if cur_theme == ThemeId::NeoCeladonEditorial {
+                                    Color32::from_rgb(0xF4, 0xF1, 0xEA)
+                                } else {
+                                    Color32::from_rgb(0xF7, 0xF3, 0xEB)
+                                };
+                                bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, paper_base);
+                                if let Some((bg_id, bg_sz)) = effective_bg_src {
+                                    let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                    let img_a = (24.0 * bg_opacity).round().clamp(0.0, 255.0) as u8;
+                                    bg_painter.image(
+                                        bg_id,
+                                        screen_rect,
+                                        uv,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                    );
+                                }
+                                bg_painter.image(
+                                    micro_tex_id,
+                                    panel_full_rect,
+                                    tile_uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                );
+                            }
                         }
                     }
                 }
@@ -6464,13 +6631,21 @@ impl eframe::App for AgentSoulApp {
                         render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)
                     }
                     WorkspaceTab::PluginsHub => self.render_plugins_hub_workspace(ctx, ui),
-                    WorkspaceTab::Settings => render_settings_panel(
-                        ui,
-                        &self.api,
-                        &mut self.settings,
-                        self.harnesses.as_ref(),
-                        self.elapsed,
-                    ),
+                    WorkspaceTab::Settings => {
+                        pending_theme_center_action = render_settings_panel_with_theme_center(
+                            ui,
+                            &self.api,
+                            &mut self.settings,
+                            self.harnesses.as_ref(),
+                            &mut self.theme_center,
+                            Some(ThemeCenterAssets {
+                                v22_assets: &self.v22_assets,
+                                tex_cache: &mut self.v22_tex_cache,
+                                live2d_bank: &self.live2d_bank,
+                            }),
+                            self.elapsed,
+                        );
+                    }
                 }
 
                 // 160ms ease-out 主工作台丝滑切场微淡入遮罩（轻柔不拖泥带水）
@@ -6486,6 +6661,11 @@ impl eframe::App for AgentSoulApp {
                     }
                 }
             });
+
+        // 每帧消费原生主题中心产出的实时试穿 / 持久化保存 / Esc 还原 / 前往灵境舞台动作
+        if let Some(tc_action) = pending_theme_center_action {
+            self.handle_theme_center_action(ctx, tc_action);
+        }
 
         // 每帧消费 Live2D 原生形象切换器选中的待切换角色 ID
         if let Some(avatar_id) = self.live2d_state.take_pending_avatar_select() {
@@ -6516,6 +6696,7 @@ impl eframe::App for AgentSoulApp {
         if let Some(nav) = self.chat.take_pending_cross_nav() {
             match nav {
                 WorkspaceCrossNav::OpenTabKey(key) => match key.as_str() {
+                    "themes" => self.open_theme_center(),
                     "team" => self.switch_to_tab(WorkspaceTab::Team),
                     "cognitive" => self.switch_to_tab(WorkspaceTab::Cognitive),
                     "vital" => self.switch_to_tab(WorkspaceTab::Vital),

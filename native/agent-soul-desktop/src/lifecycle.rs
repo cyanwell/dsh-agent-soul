@@ -384,6 +384,66 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
     Ok(())
 }
 
+/// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
+pub fn load_desktop_theme_overrides_in_dir(data_dir: &Path) -> crate::theme::ThemeOverrides {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::theme::ThemeOverrides::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return crate::theme::ThemeOverrides::default();
+    };
+    val.get("themeOverrides")
+        .and_then(|v| serde_json::from_value::<crate::theme::ThemeOverrides>(v.clone()).ok())
+        .map(crate::theme::ThemeOverrides::sanitized)
+        .unwrap_or_default()
+}
+
+/// 保存 5 轴主题定制覆写到指定数据目录的 `desktop-prefs.json`（保留 `"theme"`、`"workspaceLayout"` 等既有键，原子落盘）。
+pub fn save_desktop_theme_overrides_in_dir(
+    data_dir: &Path,
+    overrides: &crate::theme::ThemeOverrides,
+) -> Result<(), String> {
+    if !data_dir.exists() {
+        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
+    }
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let mut obj = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let clean = overrides.clone().sanitized();
+    let v = serde_json::to_value(&clean).map_err(|e| format!("序列化主题定制失败: {e}"))?;
+    obj.insert("themeOverrides".to_string(), v);
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("序列化偏好失败: {e}"))?;
+    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+    if fs::rename(&tmp_path, &path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 读取用户持久化 5 轴主题定制覆写（按 `resolve_desktop_prefs_dir(app_root)` 定位 `desktop-prefs.json`）。
+#[allow(dead_code)]
+pub fn load_desktop_theme_overrides(app_root: Option<&Path>) -> crate::theme::ThemeOverrides {
+    let data_dir = resolve_desktop_prefs_dir(app_root);
+    load_desktop_theme_overrides_in_dir(&data_dir)
+}
+
+/// 持久化 5 轴主题定制覆写到 `desktop-prefs.json`（保留 `"theme"`、`"workspaceLayout"` 等既有键，原子落盘）。
+#[allow(dead_code)]
+pub fn save_desktop_theme_overrides(
+    app_root: Option<&Path>,
+    overrides: &crate::theme::ThemeOverrides,
+) -> Result<(), String> {
+    let data_dir = resolve_desktop_prefs_dir(app_root);
+    save_desktop_theme_overrides_in_dir(&data_dir, overrides)
+}
+
 fn default_pref_true() -> bool {
     true
 }
@@ -1691,7 +1751,7 @@ mod tests {
         // 1. 缺失文件优雅回退开源默认主题 AbyssalBiolume
         assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AbyssalBiolume);
 
-        // 2. 保存全部 7 主题并逐一读回验证
+        // 2. 保存全部 8 主题并逐一读回验证
         for theme in ThemeId::ALL {
             assert!(save_desktop_theme_pref(&tmp_dir, theme).is_ok());
             assert_eq!(load_desktop_theme_pref(&tmp_dir), theme);
@@ -1734,5 +1794,58 @@ mod tests {
         assert!(!tray.is_active());
         assert!(tray.drain_actions().is_empty());
         drop(tray);
+    }
+
+    #[test]
+    fn desktop_theme_overrides_roundtrip_preserves_theme_key() {
+        use crate::theme::{BackdropMode, MotionMode, SurfaceStyleOverride, ThemeOverrides};
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-overrides-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 先写入主题偏好，确认后续写 themeOverrides 绝不覆盖 theme 键
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::GeminiStarcat).is_ok());
+        assert_eq!(
+            load_desktop_theme_overrides_in_dir(&data_dir),
+            ThemeOverrides::default()
+        );
+
+        let custom = ThemeOverrides {
+            palette_theme_id: Some(ThemeId::SpatialAstralStudy),
+            backdrop_mode: BackdropMode::Ambient,
+            backdrop_opacity: 0.72,
+            surface_style: Some(SurfaceStyleOverride::DoubleRim),
+            glass_blur_px: Some(24),
+            motion_mode: MotionMode::Reduced,
+            font_scale: 1.12,
+            sync_avatar_on_theme_change: false,
+        };
+        assert!(save_desktop_theme_overrides_in_dir(&data_dir, &custom).is_ok());
+
+        let loaded = load_desktop_theme_overrides_in_dir(&data_dir);
+        assert_eq!(loaded, custom);
+        assert_eq!(
+            load_desktop_theme_pref(&data_dir),
+            ThemeId::GeminiStarcat,
+            "saving themeOverrides must preserve existing theme key"
+        );
+
+        // 当未设置 AGENT_SOUL_DATA 时，也一并校验 Option<&Path> 外层 API
+        if std::env::var_os("AGENT_SOUL_DATA").is_none() {
+            assert_eq!(load_desktop_theme_overrides(Some(&tmp_root)), custom);
+            let updated = ThemeOverrides {
+                backdrop_mode: BackdropMode::None,
+                ..custom
+            };
+            assert!(save_desktop_theme_overrides(Some(&tmp_root), &updated).is_ok());
+            assert_eq!(load_desktop_theme_overrides(Some(&tmp_root)), updated);
+            assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::GeminiStarcat);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

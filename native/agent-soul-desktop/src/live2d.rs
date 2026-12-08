@@ -129,7 +129,7 @@ impl Live2DAction {
                 Self::Alert => Color32::from_rgb(0xB4, 0x53, 0x09),
                 Self::Sleepy => Color32::from_rgb(0x47, 0x6A, 0x6F),
             },
-            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => {
+            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy | ThemeId::GeminiStarcat => {
                 let tp = theme.palette();
                 match self {
                     Self::Idle | Self::Happy => tp.accent_primary,
@@ -166,6 +166,15 @@ impl Live2DAction {
             ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy => self.default_speech(),
+            ThemeId::GeminiStarcat => match self {
+                Self::Idle => "午夜星穹已连线，异色双星轨静候你的指令。",
+                Self::Happy => "星辉在耳畔闪烁——今天也要一起愉快前行！",
+                Self::Think => "喵……让我沿着星语星座梳理一下记忆线索。",
+                Self::Focus => "进入星穹专注态，六层核心遥测实时守望中。",
+                Self::Butterfly => "星光双轨共鸣——跨平台记忆信使正在传讯！",
+                Self::Alert => "星轨捕捉到异常波动，请留意体征与双核看护。",
+                Self::Sleepy => "午夜极光轻落……进入轻度星海小憩模式。",
+            },
             ThemeId::AbyssalBiolume => match self {
                 Self::Idle => "深海极光水殿已点亮，大肥鱼随时待命！",
                 Self::Happy => "噗噜噗噜——今天也元气满满地一起探索吧！",
@@ -689,7 +698,7 @@ fn build_theme_orbiters(theme: ThemeId) -> Vec<OrbitButterfly> {
                 1 => Color32::from_rgb(0x2B, 0x5E, 0x87),
                 _ => Color32::from_rgb(0x0E, 0x74, 0x90),
             },
-            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => {
+            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy | ThemeId::GeminiStarcat => {
                 let tp = theme.palette();
                 match i % 3 {
                     0 => tp.accent_primary,
@@ -812,6 +821,7 @@ impl Live2DState {
                     ThemeId::SunlitConservatory => "白昼温室已迎光展开——鼠尾草手账已就位。",
                     ThemeId::AstrolabeLattice => "星象仪轨已校准——黄铜天球星轨实时守望中。",
                     ThemeId::GoldenDuskStudy => "暖暮书斋已点亮——落日琥珀微光陪你温润夜读。",
+                    ThemeId::GeminiStarcat => "Gemini 星语猫娘已就位——午夜星穹与异色瞳双星轨已点亮。",
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
                 self.show_bubble_silent(whisper, 3.2);
@@ -832,6 +842,8 @@ impl Live2DState {
             self.sync_theme(ThemeId::AstralLiquidGlass);
         } else if lower == "deepseek-whale" {
             self.sync_theme(ThemeId::DeepSeekWhale);
+        } else if lower == "gemini-starcat" || lower == "starcat" {
+            self.sync_theme(ThemeId::GeminiStarcat);
         } else {
             self.action_blend = 0.0;
             self.pulse_rings.push(StagePulseRing {
@@ -1783,8 +1795,8 @@ pub fn discover_theme_assets(app_root: Option<&Path>, theme: ThemeId) -> ThemeAs
         ("sleepy", "sleepy.png"),
     ];
 
-    // 优先命中 v2.2/v2.3 七曜专属高定立绘（04 为正版蓝发鲸尾美少女，其余 6 套为私享正版长卷发立绘）
-    if theme == ThemeId::AbyssalBiolume {
+    // 优先命中 v2.2/v2.4 八曜专属高定立绘（04 深海鲸歌与 11 星语猫娘优先检索自身公开立绘/头像包，不走私享皮肤覆盖）
+    if matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
         for web in &web_roots {
             let dir = web.join("avatars").join(avatar_id);
             if dir.is_dir() {
@@ -1859,9 +1871,9 @@ pub struct Live2DTextureBank {
     pub nebula_bg: Option<TextureHandle>,
     pub workshop_bg: Option<TextureHandle>,
     textures: HashMap<&'static str, TextureHandle>,
-    theme_loaded: [bool; 7],
-    theme_backdrops: [Option<TextureHandle>; 7],
-    theme_textures: [HashMap<&'static str, TextureHandle>; 7],
+    theme_loaded: [bool; ThemeId::COUNT],
+    theme_backdrops: [Option<TextureHandle>; ThemeId::COUNT],
+    theme_textures: [HashMap<&'static str, TextureHandle>; ThemeId::COUNT],
 }
 
 impl Live2DTextureBank {
@@ -1875,7 +1887,7 @@ impl Live2DTextureBank {
             nebula_bg: None,
             workshop_bg: None,
             textures: HashMap::new(),
-            theme_loaded: [false; 7],
+            theme_loaded: [false; ThemeId::COUNT],
             theme_backdrops: std::array::from_fn(|_| None),
             theme_textures: std::array::from_fn(|_| HashMap::new()),
         }
@@ -2287,6 +2299,7 @@ pub fn render_live2d_stage_v24(
             ThemeId::SunlitConservatory => Color32::from_rgba_unmultiplied(248, 244, 236, 14),
             ThemeId::AstrolabeLattice => Color32::from_rgba_unmultiplied(7, 11, 28, 20),
             ThemeId::GoldenDuskStudy => Color32::from_rgba_unmultiplied(20, 12, 22, 18),
+            ThemeId::GeminiStarcat => Color32::from_rgba_unmultiplied(6, 9, 24, 20),
         };
         painter.rect_filled(rect, CornerRadius::ZERO, veil);
     }
@@ -2296,7 +2309,7 @@ pub fn render_live2d_stage_v24(
             draw_abyss_tyndall_beams(&painter, rect, anim_t, aura);
             draw_rising_abyss_bubbles(&painter, rect, anim_t);
         }
-        ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice => {
+        ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => {
             draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
         }
         _ => {}
@@ -2566,6 +2579,7 @@ pub fn render_live2d_stage_v24(
             ThemeId::SunlitConservatory => "AgentSoul 灵境 · 白昼温室\n（未发现本地立绘 PNG，已启用矢量守护形态）",
             ThemeId::AstrolabeLattice => "AgentSoul 灵境 · 星象仪轨\n（未发现本地立绘 PNG，已启用矢量守护形态）",
             ThemeId::GoldenDuskStudy => "AgentSoul 灵境 · 暖暮书斋\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::GeminiStarcat => "AgentSoul 灵境 · 星语猫娘\n（未发现本地立绘 PNG，已启用矢量守护形态）",
         };
         painter.text(
             r.center(),
@@ -5318,6 +5332,108 @@ fn render_golden_stage_left_deck(
                 consumed = true;
             }
         }
+
+        // ── 11 · Gemini 星语猫娘：STARCAT CONSTELLATION 异色双星轨脉冲卡 + STARLIGHT LOG ──
+        ThemeId::GeminiStarcat => {
+            let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
+            let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
+            let star_resp = ui.interact(star_r, ui.id().with("stage_deck_11_starcat"), Sense::click());
+            if star_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let star_st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                None,
+                Some(tp.accent_primary),
+                Some(tp.accent_secondary),
+                true,
+                if star_resp.hovered() { mouse_pos } else { None },
+            );
+            crate::soul_gfx::paint_sdf_surface(painter, star_r, &star_st);
+            crate::soul_gfx::stage_widgets::paint_starcat_constellation(
+                painter,
+                star_r,
+                tp.accent_primary,
+                tp.accent_secondary,
+                tp.accent_highlight,
+                elapsed,
+            );
+            painter.text(
+                star_r.left_top() + vec2(18.0, 14.0),
+                Align2::LEFT_TOP,
+                "STARCAT CONSTELLATION // 双星轨脉冲",
+                FontId::monospace(11.0),
+                tp.accent_primary,
+            );
+            painter.text(
+                star_r.left_top() + vec2(18.0, 40.0),
+                Align2::LEFT_TOP,
+                format!("会话 {} · 记忆 {} · {}", telem.session_count, telem.memory_entries, lat_txt),
+                FontId::new(13.0, bold_fam.clone()),
+                tp.text_primary,
+            );
+            painter.text(
+                star_r.left_bottom() + vec2(18.0, -14.0),
+                Align2::LEFT_BOTTOM,
+                "异色瞳星辉金×蔷薇粉 · 点击开启内核诊断",
+                FontId::proportional(11.0),
+                tp.text_muted,
+            );
+            if star_resp.clicked() {
+                action = Some(StageDeckAction::OpenKernelDiag);
+                consumed = true;
+            }
+
+            let log_y = star_r.bottom() + 14.0;
+            let log_h = (bottom_limit - log_y).clamp(118.0, 178.0);
+            let log_r = Rect::from_min_size(pos2(deck_left, log_y), vec2(deck_w, log_h));
+            let log_resp = ui.interact(log_r, ui.id().with("stage_deck_11_log"), Sense::click());
+            if log_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let log_st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
+                tp,
+                None,
+                None,
+                Some(tp.accent_secondary),
+                Some(tp.accent_primary),
+                false,
+                if log_resp.hovered() { mouse_pos } else { None },
+            );
+            crate::soul_gfx::paint_sdf_surface(painter, log_r, &log_st);
+            painter.text(
+                log_r.left_top() + vec2(18.0, 14.0),
+                Align2::LEFT_TOP,
+                format!("STARLIGHT LOG · {} ENTRIES", telem.memory_entries),
+                FontId::monospace(11.0),
+                tp.accent_secondary,
+            );
+            let lg = painter.layout(
+                truncate_l2d_label(note_text, 78),
+                FontId::new(13.0, serif_fam),
+                tp.text_primary,
+                log_r.width() - 56.0,
+            );
+            painter.galley(log_r.left_top() + vec2(18.0, 38.0), lg, tp.text_primary);
+            painter.text(
+                log_r.left_bottom() + vec2(18.0, -12.0),
+                Align2::LEFT_BOTTOM,
+                format!("活跃会话 {} · 点击翻阅星语记忆", telem.session_count),
+                FontId::proportional(11.0),
+                tp.text_muted,
+            );
+            paint_chevron_right_vec(
+                painter,
+                pos2(log_r.right() - 20.0, log_r.center().y),
+                5.0,
+                tp.accent_secondary,
+            );
+            if log_resp.clicked() {
+                action = Some(StageDeckAction::GoTab(StageDeckTabTarget::Echo));
+                consumed = true;
+            }
+        }
     }
 
     (action, consumed)
@@ -5646,6 +5762,7 @@ fn draw_stage_status_card(
         ThemeId::SunlitConservatory => "白昼温室",
         ThemeId::AstrolabeLattice => "星象仪轨",
         ThemeId::GoldenDuskStudy => "暖暮书斋",
+        ThemeId::GeminiStarcat => "星语猫娘",
     };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
@@ -7483,7 +7600,7 @@ fn draw_ambient_starfield(
                 2 => with_alpha(Color32::from_rgb(0x0E, 0x74, 0x90), alpha),
                 _ => with_alpha(Color32::from_rgb(0x6C, 0x8B, 0x84), alpha),
             },
-            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy => {
+            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy | ThemeId::GeminiStarcat => {
                 let tp = theme.palette();
                 match i % 4 {
                     0 => with_alpha(tp.text_primary, alpha),
