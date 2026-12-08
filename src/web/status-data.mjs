@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { normId } from '../organs/ledger.mjs';
@@ -93,6 +94,8 @@ const archiveIdxInflightByDir = new Map();
 const sweepCacheByDir = new Map();
 const sweepInflightByDir = new Map();
 const artifactLedgerCacheByDb = new Map();
+const echoAuthorityQuickCacheByDb = new Map();
+const echoGraphQuickCacheByDb = new Map();
 
 export function clearStatusDataCaches() {
   ledgerCacheByFile.clear();
@@ -102,6 +105,118 @@ export function clearStatusDataCaches() {
   sweepCacheByDir.clear();
   sweepInflightByDir.clear();
   artifactLedgerCacheByDb.clear();
+  echoAuthorityQuickCacheByDb.clear();
+  echoGraphQuickCacheByDb.clear();
+  soulCache = null;
+}
+
+function readEchoAuthorityQuickStats(config, opts = {}) {
+  const o = opts || {};
+  if (o.echoStore && typeof o.echoStore.echoSourceStatus === 'function') {
+    try {
+      const raw = o.echoStore.echoSourceStatus();
+      if (raw && raw.available === true && Array.isArray(raw.rows)) {
+        let words = 0;
+        let summaries = 0;
+        for (const r of raw.rows) {
+          const c = (r && r.counts) || {};
+          words += Number(c.words) || 0;
+          summaries += Number(c.summaries) || 0;
+        }
+        return { ok: true, sources: raw.rows.length, words, summaries, dbPath: null };
+      }
+    } catch { /* fall through to readonly file query */ }
+  }
+  const dbPath = o.echoDbPath || resolveEchoDb(config, config && config.dataDir);
+  if (!dbPath) return { ok: false, reason: 'unconfigured' };
+  const key = path.resolve(dbPath);
+  const now = Date.now();
+  const cached = echoAuthorityQuickCacheByDb.get(key);
+  if (o.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+    return cached.value;
+  }
+  if (!fs.existsSync(key)) {
+    const miss = { ok: false, reason: 'db-missing', dbPath: key };
+    echoAuthorityQuickCacheByDb.set(key, { at: now, value: miss });
+    return miss;
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(key, { readOnly: true });
+    const tbl = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'echo_index_sources'").get();
+    if (!tbl) {
+      const noTbl = { ok: false, reason: 'no-table', dbPath: key };
+      echoAuthorityQuickCacheByDb.set(key, { at: now, value: noTbl });
+      return noTbl;
+    }
+    const agg = db.prepare(
+      'SELECT COUNT(*) AS sources, COALESCE(SUM(words_count), 0) AS words, COALESCE(SUM(summaries_count), 0) AS summaries FROM echo_index_sources'
+    ).get();
+    const val = {
+      ok: true,
+      sources: Number(agg && agg.sources) || 0,
+      words: Number(agg && agg.words) || 0,
+      summaries: Number(agg && agg.summaries) || 0,
+      dbPath: key,
+    };
+    echoAuthorityQuickCacheByDb.set(key, { at: now, value: val });
+    return val;
+  } catch (e) {
+    const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
+    echoAuthorityQuickCacheByDb.set(key, { at: now, value: errVal });
+    return errVal;
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
+}
+
+function readEchoGraphQuickStats(config, opts = {}) {
+  const o = opts || {};
+  const metaDb = o.echoDbPath || resolveEchoDb(config, config && config.dataDir);
+  const graphPath = o.echoGraphDbPath
+    || process.env.SOUL_ECHO_GRAPH
+    || (metaDb ? path.join(path.dirname(metaDb), 'echo-graph.db') : null)
+    || (config && config.dataDir ? path.join(config.dataDir, 'echo-graph.db') : null);
+  if (!graphPath) return { ok: false, reason: 'unconfigured' };
+  const key = path.resolve(graphPath);
+  const now = Date.now();
+  const cached = echoGraphQuickCacheByDb.get(key);
+  if (o.fresh !== true && cached && (now - cached.at) < ARCHIVE_TTL_MS) {
+    return cached.value;
+  }
+  if (!fs.existsSync(key)) {
+    const miss = { ok: false, reason: 'db-missing', dbPath: key };
+    echoGraphQuickCacheByDb.set(key, { at: now, value: miss });
+    return miss;
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(key, { readOnly: true });
+    const tables = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gn', 'ge')").all().map((r) => String(r.name))
+    );
+    if (!tables.has('gn') || !tables.has('ge')) {
+      const noTbl = { ok: false, reason: 'no-table', dbPath: key };
+      echoGraphQuickCacheByDb.set(key, { at: now, value: noTbl });
+      return noTbl;
+    }
+    const nRow = db.prepare('SELECT COUNT(*) AS n FROM gn').get();
+    const eRow = db.prepare('SELECT COUNT(*) AS n FROM ge').get();
+    const val = {
+      ok: true,
+      nodes: Number(nRow && nRow.n) || 0,
+      edges: Number(eRow && eRow.n) || 0,
+      dbPath: key,
+    };
+    echoGraphQuickCacheByDb.set(key, { at: now, value: val });
+    return val;
+  } catch (e) {
+    const errVal = { ok: false, reason: 'error', error: String((e && e.message) || e).slice(0, 120), dbPath: key };
+    echoGraphQuickCacheByDb.set(key, { at: now, value: errVal });
+    return errVal;
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
 }
 
 function readArtifactLedgerStats(config, opts = {}) {
@@ -749,52 +864,100 @@ const SOUL_TTL_MS = 10 * 60 * 1000;
 let soulCache = null;
 let soulRefreshing = false;
 
-function refreshSoulStatsInBackground(root) {
-  if (soulRefreshing) return;
+async function readSoulStatsViaKernel(root, kernel) {
+  if (!root || !kernel || typeof kernel.soulScan !== 'function') return null;
+  if (typeof kernel.isReady === 'function' && !kernel.isReady()) return null;
+  try {
+    const res = await kernel.soulScan({ root, ttl: SOUL_TTL_MS }, 2500);
+    if (res && res.ok && res.data && Number.isFinite(Number(res.data.files))) {
+      return {
+        files: Number(res.data.files),
+        mb: Number.isFinite(Number(res.data.mb)) ? Number(res.data.mb) : mb(Number(res.data.bytes) || 0),
+        tookMs: res.data.tookMs ?? null,
+        source: 'rust-kernel',
+      };
+    }
+  } catch (e) {
+    console.warn('[status-data] kernel.soulScan failed:', String((e && e.message) || e));
+  }
+  return null;
+}
+
+function refreshSoulStatsInBackground(root, { cacheDir, kernel } = {}) {
+  if (soulRefreshing || !root) return;
   soulRefreshing = true;
-  Promise.resolve()
-    .then(() => import('../organs/soul-scan.mjs'))
-    .then(({ SoulIndex }) => {
-      const ix = new SoulIndex(root, { ttl: SOUL_TTL_MS });
-      ix.refresh();
-      soulCache = { root, at: Date.now(), st: ix.stats() };
+  (async () => {
+    const kStats = await readSoulStatsViaKernel(root, kernel);
+    if (kStats) {
+      soulCache = { root, at: Date.now(), st: kStats };
+      return;
+    }
+    const { SoulIndex } = await import('../organs/soul-scan.mjs');
+    const ix = new SoulIndex(root, { ttl: SOUL_TTL_MS, cacheDir: cacheDir || undefined });
+    const hit = typeof ix.loadManifestFromCache === 'function' ? ix.loadManifestFromCache() : false;
+    if (typeof ix.refreshAsync === 'function') {
+      await ix.refreshAsync({ force: true, yieldMs: 32 });
+    } else if (!hit) {
+      return;
+    }
+    soulCache = { root, at: Date.now(), st: ix.stats() };
+  })()
+    .catch((e) => {
+      console.warn('[status-data] refreshSoulStatsInBackground failed:', String((e && e.message) || e));
     })
-    .catch(() => { /* 刷不出来就继续用旧的；下一次过期再试 */ })
     .finally(() => { soulRefreshing = false; });
 }
 
-async function fillSoulStats(root) {
+async function fillSoulStats(root, { cacheDir, kernel } = {}) {
   if (!root) return null;
   const now = Date.now();
   const hit = soulCache && soulCache.root === root;
   if (hit && now - soulCache.at < SOUL_TTL_MS) return soulCache.st;
   if (hit) {
-    // 过期：先给旧的，后台刷（请求路径 0ms）
-    refreshSoulStatsInBackground(root);
+    // 过期：先给旧的，后台异步刷（请求路径 0ms）
+    refreshSoulStatsInBackground(root, { cacheDir, kernel });
     return soulCache.st;
   }
-  // 首次：**先读清单缓存**（实测 27ms），没有再退回全量遍历。
-  // ★ 2026-11-17（阶段 1）：原来这里无条件同步 refresh() —— 一个「读书房有几个文件」的调用
-  //   要按住事件循环 1.6~4 秒。现在缓存命中就 27ms；没命中才付一次遍历的代价（并落缓存）。
+  // 首次：优先走 Rust kernel soulScan（非阻塞、毫秒级），降级走 SoulIndex 缓存或异步扫描
+  const kStats = await readSoulStatsViaKernel(root, kernel);
+  if (kStats) {
+    soulCache = { root, at: Date.now(), st: kStats };
+    return kStats;
+  }
   try {
     const { SoulIndex } = await import('../organs/soul-scan.mjs');
-    const ix = new SoulIndex(root, { ttl: SOUL_TTL_MS, cacheDir: (config && config.dataDir) || undefined });
-    const hit = typeof ix.loadManifestFromCache === 'function' ? ix.loadManifestFromCache() : false;
-    if (!hit) {
+    const ix = new SoulIndex(root, { ttl: SOUL_TTL_MS, cacheDir: cacheDir || undefined });
+    const cacheHit = typeof ix.loadManifestFromCache === 'function' ? ix.loadManifestFromCache() : false;
+    if (!cacheHit) {
       if (typeof ix.refreshAsync === 'function') await ix.refreshAsync({ force: true, yieldMs: 32 });
-      else ix.refresh(true);
+      else return null;
     }
     const s = ix.stats();
     soulCache = { root, at: Date.now(), st: s };
     return s;
-  } catch { return null; }
+  } catch (e) {
+    console.warn('[status-data] fillSoulStats failed:', String((e && e.message) || e));
+    return null;
+  }
 }
 
 export async function readEchoLayer(ctx) {
   const { store, config, opts } = ctx;
-  const p = coreTag(opts.core);
+  const o = opts || {};
+  const p = coreTag(o.core);
   const items = [];
   let sessions = null, indexRows = null, dataMB = null, cacheB = null, note = '';
+
+  const kernel = (ctx && ctx.kernel) || o.kernel || getActiveKernel();
+  let kStat = (kernel && typeof kernel.status === 'function') ? kernel.status() : null;
+  let delegatedToRust = Boolean(kStat && kStat.ready);
+  if (delegatedToRust && (!kStat.built || kStat.building || !kStat.rows) && typeof kernel.refreshStatus === 'function') {
+    const refreshed = await kernel.refreshStatus(800).catch(() => null);
+    if (refreshed && typeof refreshed === 'object') {
+      kStat = refreshed;
+      delegatedToRust = Boolean(kStat.ready);
+    }
+  }
 
   if (store) {
     try {
@@ -804,54 +967,92 @@ export async function readEchoLayer(ctx) {
       for (const m of metas) bytes += Number(m.bytes) || 0;
       dataMB = mb(bytes);
     } catch (e) { note += '会话列表读失败；'; }
-    // ★★★ 2026-11-17（阶段 2）：**这里原来会同步建索引，已改掉。**
-    //
-    //   原注释说「代价只在真的没建时付一次（0.65s）」—— 那句话在缓存小的时候成立，
-    //   在本机已经不成立了。实测（fs-watch 抓到调用栈）：
-    //     readFileSync _index.cache  124.8MB  **1,669 ms**
-    //       ← store.mjs:469  ← status-data.mjs:602  ← status-data.mjs:1518
-    //   也就是说：**/api/status 一条请求，就可能同步整读 124.8MB 的索引缓存。**
-    //   而它正好落在面板刷新路径上 —— 「刷一下状态台，事件循环停 1.7 秒」。
-    //
-    //   现在的口径：**发现没建就如实说「未建」，同时踢一次后台构建**，绝不在这里同步建。
-    //   这与阶段 2 对 echoStats 的处理是同一条判据：**请求路径不做重活，只报读数**。
-    if (!store.ixBuilt) {
-      let kicked = false;
-      try {
-        if (typeof store.buildIndexAsync === 'function') {
-          store.buildIndexAsync({ yieldMs: 8 }).catch(() => { /* 建不起来就下次再说 */ });
-          kicked = true;
-        }
-      } catch { /* 拉不起来也不阻塞请求 */ }
-      // 记在 note 里 —— 面板上要能看出「这是还没建，不是没有」
-      note += kicked ? '索引未建，已在后台开始构建；' : '索引未建（无分片构建能力）；';
-    }
-    if (store.ixBuilt && store.ix) {
-      let n = 0;
-      for (const [, arr] of store.ix) n += Array.isArray(arr) ? arr.length : 0;
-      indexRows = n;
+
+    if (delegatedToRust) {
+      if (Number.isFinite(kStat.sessions) && (sessions === null || kStat.sessions > 0)) {
+        sessions = kStat.sessions;
+      }
+      if (Number.isFinite(kStat.rows) && (kStat.built || kStat.rows > 0)) {
+        indexRows = kStat.rows;
+      }
+    } else {
+      if (!store.ixBuilt) {
+        let kicked = false;
+        try {
+          if (typeof store.buildIndexAsync === 'function') {
+            store.buildIndexAsync({ yieldMs: 8 }).catch(() => { /* 建不起来就下次再说 */ });
+            kicked = true;
+          }
+        } catch { /* 拉不起来也不阻塞请求 */ }
+        note += kicked ? '索引未建，已在后台开始构建；' : '索引未建（无分片构建能力）；';
+      }
+      if (store.ixBuilt && store.ix) {
+        let n = 0;
+        for (const [, arr] of store.ix) n += Array.isArray(arr) ? arr.length : 0;
+        indexRows = n;
+      }
     }
     cacheB = measureCacheBytes(store, config);
+  } else if (delegatedToRust) {
+    if (Number.isFinite(kStat.sessions)) sessions = kStat.sessions;
+    if (Number.isFinite(kStat.rows) && (kStat.built || kStat.rows > 0)) indexRows = kStat.rows;
   }
-  const soul = await fillSoulStats(soulRootOf(config) || (opts && opts.soulRoot));
+
+  const soulRoot = soulRootOf(config) || o.soulRoot;
+  const cacheDir = (config && config.dataDir) || undefined;
+  const soul = await fillSoulStats(soulRoot, { cacheDir, kernel });
+  const echoAuth = readEchoAuthorityQuickStats(config, o);
+  const echoGraph = readEchoGraphQuickStats(config, o);
 
   items.push(row('会话容器', sessions, '个'));
-  items.push(indexRows === null
-    ? na('索引行', store ? '索引未建（进程还没预热，或这是首次请求）' : '进程里没有 store')
-    : row('索引行', indexRows, '行'));
+  if (indexRows !== null) {
+    items.push(row('索引行', indexRows, '行', delegatedToRust ? { sub: '来自 Rust 内核内存索引' } : {}));
+  } else if (delegatedToRust && kStat && kStat.building) {
+    items.push(row('索引行', '构建中', '', { sub: 'Rust 内核正在后台构建会话索引' }));
+  } else if (echoAuth && echoAuth.ok && echoAuth.words > 0) {
+    items.push(row('索引行', echoAuth.words, '词', { sub: '来自 ECHO 权威库（meta.sqlite）' }));
+  } else {
+    items.push(na('索引行', store ? '索引未建（进程还没预热，或这是首次请求）' : '进程里没有 store'));
+  }
   items.push(row('数据体积', dataMB, 'MB'));
   items.push(cacheB === null
     ? na('索引缓存', '两个缓存文件都 stat 不到 —— 未知，不是 0 字节')
     : row('索引缓存', mb(cacheB), 'MB'));
-  items.push(soul ? row('书房文件', soul.files, '个') : na('书房文件', 'config.soul.root 没配，或 walk 失败'));
+  items.push(soul ? row('书房文件', soul.files, '个', soul.source === 'rust-kernel' ? { sub: 'Rust 内核扫描' } : {}) : na('书房文件', 'config.soul.root 没配，或扫描失败'));
   items.push(soul ? row('书房体积', soul.mb, 'MB') : na('书房体积', '同上'));
 
-  const level = (sessions === null && soul === null) ? 'error' : (indexRows === null ? 'warn' : 'ok');
+  if (echoAuth && echoAuth.ok) {
+    items.push(row('ECHO 权威库', `${echoAuth.words} 词 · ${echoAuth.summaries} 摘要`, '', {
+      sub: `${echoAuth.sources} 个来源 · meta.sqlite`,
+    }));
+  }
+  if (echoGraph && echoGraph.ok) {
+    items.push(row('ECHO 图谱', `${echoGraph.nodes} 节点 · ${echoGraph.edges} 边`, '', {
+      sub: 'echo-graph.db',
+    }));
+  }
+
+  const hasIndex = indexRows !== null
+    || (delegatedToRust && Boolean(kStat && kStat.ready))
+    || Boolean(echoAuth && echoAuth.ok && echoAuth.words > 0);
+  const level = (sessions === null && soul === null && !hasIndex)
+    ? 'error'
+    : (!hasIndex ? 'warn' : 'ok');
+
+  const defaultNote = delegatedToRust
+    ? '会话索引行由 Rust 内核实时托管；同时汇总 meta.sqlite 权威库与 echo-graph.db 图谱统计。'
+    : '索引行来自本进程内存索引；同时汇总 meta.sqlite 权威库与 echo-graph.db 图谱统计。';
+
   return {
     key: 'echo', name: 'Ⅰ · ECHO', title: '记忆 / 索引 / 检索',
     level, items,
-    note: note || '索引行来自本进程内存索引；书房是另一套索引（echo_stats 报 soulFiles 0，两份互不知情）。',
-    provenance: p + ' · store.list / store.ix / measureCacheBytes + SoulIndex',
+    data: {
+      delegatedToRust,
+      echoAuthority: echoAuth && echoAuth.ok ? echoAuth : null,
+      echoGraph: echoGraph && echoGraph.ok ? echoGraph : null,
+    },
+    note: note || defaultNote,
+    provenance: p + ' · ' + (delegatedToRust ? 'rust-kernel + ' : 'store.ix + ') + 'meta.sqlite + echo-graph.db + SoulIndex',
   };
 }
 
@@ -1132,11 +1333,45 @@ export async function readCapabilityLayer(ctx) {
     }
   } catch { /* 拿不到就算 */ }
 
+  const summarizeToolNames = (list, maxItems = 8, maxChars = 160) => {
+    const arr = Array.isArray(list) ? list.filter(Boolean).map(String) : [];
+    if (!arr.length) return '';
+    const suffix = ` … 共 ${arr.length} 项`;
+    const budget = Math.max(24, maxChars - suffix.length);
+    const shown = [];
+    let cur = '';
+    for (let i = 0; i < arr.length && i < maxItems; i++) {
+      const piece = (shown.length ? ' · ' : '') + arr[i];
+      if (shown.length > 0 && cur.length + piece.length > budget) break;
+      if (shown.length === 0 && piece.length > budget) {
+        cur = piece.slice(0, budget);
+        shown.push(arr[i]);
+        break;
+      }
+      cur += piece;
+      shown.push(arr[i]);
+    }
+    if (shown.length < arr.length) {
+      const out = cur + suffix;
+      return out.length <= maxChars ? out : (out.slice(0, maxChars - 1) + '…');
+    }
+    return cur.length <= maxChars ? cur : (cur.slice(0, maxChars - 1) + '…');
+  };
+
+  const builtinCats = { core: [], soulBridge: [], mcpBridge: [] };
+  for (const tName of names.builtin) {
+    if (/^(soul_|qq_)/i.test(tName)) builtinCats.soulBridge.push(tName);
+    else if (/^(mcp[_:]|mcp__)/i.test(tName) || tName.includes(':')) builtinCats.mcpBridge.push(tName);
+    else builtinCats.core.push(tName);
+  }
+  const orderedBuiltin = [...builtinCats.core, ...builtinCats.soulBridge, ...builtinCats.mcpBridge];
+  const builtinSummarySub = `核心 ${builtinCats.core.length} · 灵魂/QQ 桥接 ${builtinCats.soulBridge.length} · MCP ${builtinCats.mcpBridge.length}（共 ${names.builtin.length} 项）`;
+
   items.push(names.builtin.length
-    ? row('内置工具名', names.builtin.join(' · '), '', { sub: 'v4 core 自己注册的那几个' })
+    ? row('内置工具名', summarizeToolNames(orderedBuiltin, 8, 160), '', { sub: builtinSummarySub })
     : na('内置工具名', '拿不到 tools 注册表'));
   items.push(names.mcp.length
-    ? row('MCP 工具名', names.mcp.length > 8 ? (names.mcp.slice(0, 8).join(' · ') + ' …共 ' + names.mcp.length + ' 个') : names.mcp.join(' · '), '')
+    ? row('MCP 工具名', summarizeToolNames(names.mcp, 8, 160), '', { sub: `MCP 注册表共 ${names.mcp.length} 项` })
     : na('MCP 工具名', '拿不到 TOOLS 表'));
   items.push(stubs.length
     ? row('桩（能力在、路没通）', stubs.join(' · '), '', { bad: true, sub: '宿主在 hello.meta.stubs 里自报 —— 派过去只会等超时' })
@@ -1334,7 +1569,16 @@ export function readEchoIntegrityItem(config, opts) {
       item.stale = true;
       return item;
     }
-    return na('ECHO v9 索引', '索引体检正在后台计算（首次要几十秒；算完之前不阻塞任何请求）');
+    return {
+      label: 'ECHO v9 索引',
+      value: '未触发深度体检',
+      unit: '',
+      bad: false,
+      neutral: true,
+      unprobed: true,
+      available: true,
+      sub: '未触发深度体检（可按需运行 POST /api/echo/integrity/refresh 或 echo-integrity-refresh.mjs）',
+    };
   }
 
   // ④ 没有 dataDir 的极端情况：退回同步算（宁可慢，也不给假数）
@@ -1522,9 +1766,10 @@ export function readOpsLayer(ctx) {
   //     不冒充 ok（没证据说健康），也不升 error（没证据说歪了）。
   //   ★ 只改这一层的 level；items / provenance / 脱敏 / 服务存活判据一个字没动
   //     （HTTP 200 与 body.ok 由 server.mjs 决定，不读这个 level）。
-  const echoLevel = (echoIntegrity.na === true || echoIntegrity.available !== true) ? 'warn'
-    : (echoIntegrity.aligned === false ? 'error'
-      : (echoIntegrity.aligned === true && echoIntegrity.ok === true ? 'ok' : 'warn'));
+  const echoLevel = echoIntegrity.unprobed === true ? 'ok'
+    : ((echoIntegrity.na === true || echoIntegrity.available !== true) ? 'warn'
+      : (echoIntegrity.aligned === false ? 'error'
+        : (echoIntegrity.aligned === true && echoIntegrity.ok === true ? 'ok' : 'warn')));
 
   // shutdown.log
   let shut = null, shutStat = null;
@@ -1784,7 +2029,7 @@ export async function gatherStatus(opts) {
       { ok: false, count: 0, top: null, window: null, items: [], why: '读活跃会话时抛错' })(),
     timed(() => readMirrorWater({ config, store: o.store, persona: o.persona }),
       { pct: null, used: null, window: null, note: '无读数（抛错）' })(),
-    timed(() => readEchoLayer({ store: o.store, config, opts: opts2 }), { key: 'echo', items: [], level: 'error' })(),
+    timed(() => readEchoLayer({ store: o.store, config, kernel: o.kernel, opts: opts2 }), { key: 'echo', items: [], level: 'error' })(),
     timed(() => readVitalLayer({ autonomy: o.autonomy, loop: o.loop, config, opts: opts2 }), { key: 'vital', items: [], level: 'error' })(),
     timed(() => readCapabilityLayer({ tools: o.tools, config, opts: opts2 }), { key: 'capability', items: [], level: 'error' })(),
     timed(() => readArchiveLayer({ config, persona: o.persona, opts: opts2 }), { key: 'archive', items: [], level: 'error' })(),

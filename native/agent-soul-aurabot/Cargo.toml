@@ -1,0 +1,34 @@
+[package]
+name = "agent-soul-aurabot"
+version = "0.1.0"
+edition = "2021"
+description = "Pure Rust AuraBot core library for AgentSoul v2.5: RFC6455 WS client, OneBot v11 dual-channel + outbox, config redaction, group/title policies, leak-guard, media/persona/SQLite ledger, and Axum API"
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.22.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std", "serde"] }
+parking_lot = "0.12.5"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+ring = "0.17.14"
+rusqlite = { version = "0.37.0", features = ["bundled"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+http = "1.5.0"
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

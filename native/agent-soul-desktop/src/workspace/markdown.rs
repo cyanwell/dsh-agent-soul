@@ -1197,9 +1197,7 @@ pub fn render_reasoning_collapsible(
     let tp = active_palette();
     let chars_n = reasoning.chars().count();
     let header_id = Id::new(id_salt).with("reasoning_open_t");
-    let open_t = ui
-        .ctx()
-        .animate_bool_with_time(header_id, *open, 0.16);
+    let open_t = crate::ui_motion::animate_bool(ui.ctx(), header_id, *open, 0.16);
 
     let bg = palette::mix_color(
         tp.surface_1,
@@ -1300,9 +1298,12 @@ pub fn render_message_hover_actions(
     allow_speak: bool,
     elapsed: f32,
 ) -> Option<MessageHoverAction> {
-    let alpha_t = ui
-        .ctx()
-        .animate_bool_with_time(Id::new(id_salt).with("msg_hov_bar"), visible, 0.12);
+    let alpha_t = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        Id::new(id_salt).with("msg_hov_bar"),
+        visible,
+        0.12,
+    );
     if alpha_t <= 0.02 {
         return None;
     }

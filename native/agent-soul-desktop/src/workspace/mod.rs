@@ -19,9 +19,10 @@ use crate::affective::AffectiveDirector;
 use crate::api::{ApiExtEvent, ApiHub};
 use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
 use crate::models::{
-    CacheTelemetrySnapshot, HealthResponse, ImageView, PromptPreviewResponse, QuestionItem,
-    SelectableModelsResponse, SessionEngineSnapshot, SessionFrame, SessionMeta,
-    SetSessionModelRequest, SixSlotBreakdown, StatusResponse, TurnRequest, TurnStreamEvent,
+    CacheTelemetrySnapshot, ContextVitalsResponse, HealthResponse, ImageView,
+    PromptPreviewResponse, QuestionItem, SelectableModelsResponse, SessionEngineSnapshot,
+    SessionFrame, SessionMeta, SetSessionModelRequest, SixSlotBreakdown, StatusResponse,
+    TurnRequest, TurnStreamEvent,
 };
 use crate::powertools::{PowertoolsNav, PowertoolsUi};
 use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
@@ -136,6 +137,10 @@ pub const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "回到底部",
     "加载更早历史",
     "一键恢复会话",
+    "肺活量",
+    "换气",
+    "视觉门禁",
+    "前往模型设置开启图片识别",
 ];
 
 /// 图片对话安全配额（与加固后端保持一致）
@@ -704,6 +709,11 @@ pub struct ChatPanelState {
     pub engine_snapshot: Option<SessionEngineSnapshot>,
     pub engine_loading: bool,
     pub pending_engine_refresh: bool,
+    // 提案 C：会话上下文肺活量与一键优雅换气
+    pub context_vitals: Option<ContextVitalsResponse>,
+    pub huanqi_busy: bool,
+    pub pending_vitals_refresh: bool,
+    pub last_vitals_poll_elapsed: f32,
     pub pending_open_settings: Option<(Option<String>, String)>,
     pub pending_cross_nav: Option<WorkspaceCrossNav>,
     pub pending_powertools_nav: Option<PowertoolsNav>,
@@ -822,6 +832,10 @@ impl Default for ChatPanelState {
             engine_snapshot: None,
             engine_loading: false,
             pending_engine_refresh: false,
+            context_vitals: None,
+            huanqi_busy: false,
+            pending_vitals_refresh: false,
+            last_vitals_poll_elapsed: -30.0,
             pending_open_settings: None,
             pending_cross_nav: None,
             pending_powertools_nav: None,
@@ -1096,6 +1110,7 @@ impl ChatPanelState {
 
         self.engine_loading = true;
         api.fetch_harness_engine(target_id.clone());
+        api.fetch_context_vitals(Some(target_id.clone()));
         api.list_artifacts(Some(target_id), None);
     }
 
@@ -1463,6 +1478,43 @@ impl ChatPanelState {
             }
             if fallback.is_none() {
                 fallback = Some(m.supports_reasoning);
+            }
+        }
+        fallback
+    }
+
+    /// 返回当前激活模型是否支持多模态图片识别（未知时返回 `None`，避免误拦）。
+    pub fn current_model_supports_vision(&self) -> Option<bool> {
+        let catalog = self.selectable_models.as_ref()?;
+        let sel_model = self
+            .selected_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let sel_prov = self
+            .selected_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut fallback: Option<bool> = None;
+        for m in catalog
+            .providers
+            .iter()
+            .flat_map(|g| g.models.iter())
+            .chain(catalog.models.iter())
+        {
+            let model_match =
+                m.model.eq_ignore_ascii_case(sel_model) || m.id.eq_ignore_ascii_case(sel_model);
+            if !model_match {
+                continue;
+            }
+            if let Some(p) = sel_prov {
+                if m.provider.eq_ignore_ascii_case(p) {
+                    return Some(m.supports_image_input());
+                }
+            }
+            if fallback.is_none() {
+                fallback = Some(m.supports_image_input());
             }
         }
         fallback
@@ -1874,6 +1926,44 @@ impl ChatPanelState {
                 }
             }
 
+            ApiExtEvent::ContextVitals(res) => {
+                if let Ok(v) = res {
+                    if v.ok {
+                        self.context_vitals = Some(v.clone());
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::ContextHuanqi(res) => {
+                self.huanqi_busy = false;
+                self.pending_vitals_refresh = true;
+                match res {
+                    Ok(r) if r.ok => {
+                        let msg = if r.compacted {
+                            format!(
+                                "换气完成：已轻装 {} 帧（保留 {} 帧）",
+                                r.dropped_frames, r.kept_frames
+                            )
+                        } else {
+                            r.note
+                                .clone()
+                                .or_else(|| r.summary.clone())
+                                .unwrap_or_else(|| "已执行换气检查，当前上下文窗口通畅".to_string())
+                        };
+                        self.last_compact_note = Some(msg.clone());
+                        Some((msg, true))
+                    }
+                    Ok(r) => Some((
+                        r.error
+                            .clone()
+                            .unwrap_or_else(|| "一键换气未成功".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("换气请求失败: {e}"), false)),
+                }
+            }
+
             ApiExtEvent::Questions(res) => {
                 self.questions_loading = false;
                 if let Ok(q) = res {
@@ -1963,6 +2053,7 @@ impl ChatPanelState {
                         }
                         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
                             self.pending_engine_refresh = true;
+                            self.pending_vitals_refresh = true;
                         }
                         let m_label = self.selected_model.as_deref().unwrap_or("默认模型");
                         if unsupported_reasoning {
@@ -2721,6 +2812,7 @@ impl ChatPanelState {
                     }
                 }
                 self.pending_engine_refresh = true;
+                self.pending_vitals_refresh = true;
                 if !self.user_scrolled_up {
                     self.auto_scroll_bottom = true;
                 }
@@ -3122,6 +3214,13 @@ pub fn render_chat_panel_with_companion(
         }
     }
 
+    // 提案 C：自动刷新当前会话肺活量水位（事件触发 + 20 秒低频保底刷新）
+    if state.pending_vitals_refresh || (elapsed - state.last_vitals_poll_elapsed) >= 20.0 {
+        state.pending_vitals_refresh = false;
+        state.last_vitals_poll_elapsed = elapsed;
+        api.fetch_context_vitals(state.selected_session_id.clone());
+    }
+
     // 同步伴随展开态标记（用于 main.rs 决定 60fps 重绘节拍）
     state.companion_pip_expanded =
         !state.zen_mode && state.inspector.open && state.inspector.active_tab == InspectorTab::SoulRig;
@@ -3169,13 +3268,13 @@ pub fn render_chat_panel_with_companion(
         "ws_left_w",
         left_target,
         left_target,
-        SpringConfig::SMOOTH,
+        SpringConfig::DRAWER_SLIDE,
     );
     let right_w = state.layout_springs.animate(
         "ws_right_w",
         right_target,
         right_target,
-        SpringConfig::SMOOTH,
+        SpringConfig::DRAWER_SLIDE,
     );
     state.layout_springs.tick_and_request_repaint(ui.ctx(), dt);
 
@@ -4005,6 +4104,7 @@ fn render_center_column(
         .filter(|s| !s.is_empty())
         .unwrap_or("选择模型")
         .to_string();
+    let model_supports_vision = state.current_model_supports_vision();
     let mut composer_actions = Vec::new();
     let comp_resp = ui.horizontal(|ui| {
         ui.add_space(side_pad);
@@ -4023,6 +4123,9 @@ fn render_center_column(
                     state.compact_busy,
                     state.viewing_archived_session.is_some(),
                     &model_lbl,
+                    model_supports_vision,
+                    state.context_vitals.as_ref(),
+                    state.huanqi_busy,
                     state.step_budget,
                     elapsed,
                 );
@@ -4058,7 +4161,27 @@ fn render_center_column(
                 }
             }
             ComposerAction::ExecuteSlash(cmd) => state.execute_slash_command(api, &cmd),
-            ComposerAction::TriggerPasteImage => state.request_clipboard_image_async(ui.ctx(), false),
+            ComposerAction::TriggerPasteImage => {
+                if state.current_model_supports_vision() == Some(false) {
+                    state.composer_ui.vision_gate_warning = Some(format!(
+                        "当前模型「{model_lbl}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
+                    ));
+                } else {
+                    state.request_clipboard_image_async(ui.ctx(), false);
+                }
+            }
+            ComposerAction::OpenVisionModelSettings => {
+                state.pending_cross_nav = Some(WorkspaceCrossNav::OpenSettings(
+                    state.selected_provider.clone(),
+                    format!("请为当前模型「{model_lbl}」展开「配置」并打开多模态图片识别开关"),
+                ));
+            }
+            ComposerAction::TriggerHuanqi => {
+                if let Some(sid) = state.selected_session_id.clone() {
+                    state.huanqi_busy = true;
+                    api.trigger_context_huanqi(sid, true);
+                }
+            }
             ComposerAction::RemovePendingImage(idx) => state.remove_pending_image(idx),
             ComposerAction::OpenPendingImage(idx) => {
                 if !state.zen_mode {

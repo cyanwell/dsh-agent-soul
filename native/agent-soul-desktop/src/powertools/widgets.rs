@@ -4,7 +4,7 @@ use crate::onyx::{
     alpha, apply_onyx_style, mix, mono, opacity, paint_onyx_icon, sans, OnyxIcon, OnyxTokens,
 };
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
-use crate::theme::{active_palette, palette, wcag_relative_luminance};
+use crate::theme::{active_palette, contrast_on, palette};
 use crate::ui_kit::{paint_themed_control_surface, ControlRole};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -132,7 +132,7 @@ pub fn pt_sdf_card(
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
 }
 
-/// 浮层阴影（浅色纸面下自动柔化阴影浓度，避免发黑发脏）。
+/// 浮层阴影（全主题自适应，浅色纸面暖调柔和阴影，深色深邃不发脏）。
 pub fn popup_shadow() -> Shadow {
     let tp = active_palette();
     Shadow {
@@ -140,9 +140,9 @@ pub fn popup_shadow() -> Shadow {
         blur: if tp.is_light { 18 } else { 24 },
         spread: 0,
         color: if tp.is_light {
-            Color32::from_rgba_unmultiplied(24, 34, 30, 42)
+            palette::mix_color(tp.text_primary, tp.bg_deep, 0.35, 38)
         } else {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 120)
+            palette::with_alpha(tp.bg_deep, 128)
         },
     }
 }
@@ -211,9 +211,12 @@ pub fn icon_button_at(
     tooltip: &str,
 ) -> Response {
     let resp = ui.interact(rect, id, Sense::click());
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("pt_icon_hov"), resp.hovered(), 0.14);
+    let hov = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("pt_icon_hov"),
+        resp.hovered(),
+        0.14,
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -263,9 +266,12 @@ pub fn tool_button(
     tooltip: &str,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("pt_tool_hov"), resp.hovered(), 0.12);
+    let hov = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("pt_tool_hov"),
+        resp.hovered(),
+        0.12,
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -362,11 +368,7 @@ pub fn primary_button(ui: &mut Ui, _t: &OnyxTokens, label: &str, enabled: bool) 
     st.blur_layer = BlurSourceLayer::None;
     soul_gfx::paint_sdf_surface(p, rect, &st);
 
-    let fg = if wcag_relative_luminance(fill) > 0.34 {
-        Color32::from_rgb(0x0B, 0x10, 0x12)
-    } else {
-        Color32::from_rgb(0xF8, 0xFA, 0xFC)
-    };
+    let fg = contrast_on(fill);
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -553,7 +555,7 @@ pub fn segmented(
                 p.rect_filled(
                     r.translate(vec2(0.0, 1.0)),
                     CornerRadius::same(inner_r),
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+                    palette::with_alpha(tp.bg_deep, 64),
                 );
             }
             p.rect_filled(r, CornerRadius::same(inner_r), tp.surface_1);
@@ -604,9 +606,12 @@ pub fn onyx_select(
         .clamp(min_w, max_w.max(min_w));
     let (rect, resp) = ui.allocate_exact_size(vec2(w.ceil(), 34.0), Sense::click());
     let open = ui.memory(|m| m.is_popup_open(popup_id));
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hov"), resp.hovered() || open, 0.12);
+    let hov = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        id.with("hov"),
+        resp.hovered() || open,
+        0.12,
+    );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }

@@ -417,8 +417,8 @@ test('3. Custom Providers + Provider Models + GET /api/config 热重载标注（
     for (const f of llmGroup.fields) {
       assert.equal(f.restart, false, `llm 字段 ${f.key} 应标注 restart: false`);
     }
-    const ctxGroup = rCfg.json.groups.find((g) => g.id === 'context');
-    assert.ok(ctxGroup.fields.every((f) => f.restart === true), '非热重载组仍应标注 restart: true');
+    const srvGroup = rCfg.json.groups.find((g) => g.id === 'server');
+    assert.ok(srvGroup && srvGroup.fields.every((f) => f.restart === true), '非热重载组仍应标注 restart: true');
 
     // B) 拒绝原型污染键、非法 ID 与全部内置供应商（含别名与超出旧 5 项列表的 openrouter/ollama/dashscope 等）
     for (const badId of ['__proto__', 'constructor', 'prototype', 'BadUpper', '../escape', 'openrouter', 'ollama', 'siliconflow', 'dashscope', 'claude']) {

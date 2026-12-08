@@ -585,16 +585,16 @@ test('任务 4 (P0-3 & P1-4)：LlmClient.reconfigure() 真热生效且保留 sta
     assert.equal(config.llm.model, 'deepseek-v4.1-flash', '内存 config.llm 必须原地同步');
     assert.equal(llm.stat.calls, 7, '热重载后 LlmClient.stat 统计不得丢失');
 
-    // 场景 5：同时改 llm.* 与非热生效字段（context.maxFrames）→ restartRequired 仅保留 context.maxFrames
+    // 场景 5：同时改 llm.* 与非热生效字段（events.intervalMs）→ restartRequired 仅保留 events.intervalMs
     const rMixed = await httpJsonReq(port, 'POST', '/api/config', {
       patch: {
         'llm.temperature': 0.4,
-        'context.maxFrames': 80,
+        'events.intervalMs': 45000,
       },
     }, token);
     assert.equal(rMixed.status, 200, rMixed.raw);
     assert.equal(rMixed.json.restartRequired.length, 1);
-    assert.equal(rMixed.json.restartRequired[0].key, 'context.maxFrames');
+    assert.equal(rMixed.json.restartRequired[0].key, 'events.intervalMs');
     assert.equal(llm.temperature, 0.4);
   } finally {
     if (srv) {

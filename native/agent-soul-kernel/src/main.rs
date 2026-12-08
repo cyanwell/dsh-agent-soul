@@ -1,3 +1,4 @@
+mod aurabot_host;
 mod diagnose;
 mod fs_sweep;
 mod peer_probe;
@@ -50,6 +51,7 @@ struct AppState {
     soul_scanning: Arc<AtomicBool>,
     peer_probe: PeerProbeState,
     turbo_proxy: TurboProxyManager,
+    aurabot: aurabot_host::AurabotRuntimeState,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -374,7 +376,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "engine": "rust",
         "version": env!("CARGO_PKG_VERSION"),
-        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep"],
+        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep", "aurabot-rust-v2.5"],
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
@@ -385,6 +387,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "dataBytes": data_bytes,
         "cacheBytes": cache_bytes,
         "lastBuildMs": last_build_ms,
+        "aurabot": st.aurabot.health_probe(),
     }))
 }
 
@@ -1104,9 +1107,45 @@ async fn fs_sweep_handler(Json(payload): Json<FsSweepRequest>) -> impl IntoRespo
     }
 }
 
+async fn aurabot_kernel_status_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(st.aurabot.status_summary())
+}
+
 async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     let _ = st.shutdown_tx.send(true);
     Json(json!({ "ok": true, "shuttingDown": true }))
+}
+
+fn build_app(state: AppState) -> Router {
+    let aurabot_api = state.aurabot.api_state.clone();
+    Router::new()
+        .route("/kernel/health", get(health))
+        .route("/kernel/overview", get(overview))
+        .route("/kernel/search", get(search_handler))
+        .route("/kernel/sessions", get(sessions_handler))
+        .route("/kernel/sessions/{id}/search", get(session_search_handler))
+        .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
+        .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
+        .route("/kernel/push", post(push_row_handler))
+        .route("/kernel/diagnose", get(diagnose_handler))
+        .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
+        .route("/kernel/soul-scan", get(soul_scan_handler))
+        .route("/kernel/peer/status", get(peer_status_handler))
+        .route("/kernel/peer/probe", post(peer_probe_handler))
+        .route("/kernel/dsh-proxy/start", post(dsh_proxy_start_handler))
+        .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
+        .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
+        .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
+        .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
+        .route("/kernel/aurabot/status", get(aurabot_kernel_status_handler))
+        .route("/kernel/shutdown", post(shutdown_handler))
+        .with_state(state)
+        // 同时暴露 `/aurabot/api/*` 与 `/kernel/aurabot/api/*` 兼容路由，方便 Core 与桌面端无缝切换
+        .merge(agent_soul_aurabot::http_api::router(aurabot_api.clone()))
+        .nest(
+            "/kernel/aurabot/api",
+            agent_soul_aurabot::http_api::api_subrouter(aurabot_api),
+        )
 }
 
 struct CliArgs {
@@ -1194,6 +1233,8 @@ async fn main() {
     let cli = parse_args_from(std::env::args().skip(1));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
+    let aurabot = aurabot_host::AurabotRuntimeState::init(&cli.data_dir);
+
     let state = AppState {
         data_dir: cli.data_dir,
         soul_root: cli.soul_root.clone(),
@@ -1208,8 +1249,12 @@ async fn main() {
         soul_scanning: Arc::new(AtomicBool::new(false)),
         peer_probe: PeerProbeState::new(),
         turbo_proxy: TurboProxyManager::new(),
+        aurabot,
         shutdown_tx,
     };
+
+    // 默认安全待命：仅当 enabled==true 且显式开启 Rust 直连模式且未设 AURABOT_NO_CONNECT=1 时拉起后台 WS 维护协程
+    let _ = state.aurabot.spawn_ws_worker_if_enabled(shutdown_rx.clone());
 
     // Optional CLI startup of DSH Turbo Reverse Proxy (--dsh-proxy-port)
     let mut started_dsh_proxy_port: Option<u16> = None;
@@ -1267,27 +1312,7 @@ async fn main() {
 
     let turbo_proxy_shutdown = state.turbo_proxy.clone();
 
-    let app = Router::new()
-        .route("/kernel/health", get(health))
-        .route("/kernel/overview", get(overview))
-        .route("/kernel/search", get(search_handler))
-        .route("/kernel/sessions", get(sessions_handler))
-        .route("/kernel/sessions/{id}/search", get(session_search_handler))
-        .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
-        .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
-        .route("/kernel/push", post(push_row_handler))
-        .route("/kernel/diagnose", get(diagnose_handler))
-        .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
-        .route("/kernel/soul-scan", get(soul_scan_handler))
-        .route("/kernel/peer/status", get(peer_status_handler))
-        .route("/kernel/peer/probe", post(peer_probe_handler))
-        .route("/kernel/dsh-proxy/start", post(dsh_proxy_start_handler))
-        .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
-        .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
-        .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
-        .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
-        .route("/kernel/shutdown", post(shutdown_handler))
-        .with_state(state);
+    let app = build_app(state);
 
     let listener = match TcpListener::bind(("127.0.0.1", cli.port)).await {
         Ok(l) => l,
@@ -1445,6 +1470,7 @@ mod tests {
             soul_scanning: Arc::new(AtomicBool::new(false)),
             peer_probe: PeerProbeState::new(),
             turbo_proxy: TurboProxyManager::new(),
+            aurabot: aurabot_host::AurabotRuntimeState::init(&dir),
             shutdown_tx,
         };
 
@@ -1488,5 +1514,224 @@ mod tests {
         assert_eq!(hits[0].seq, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_state(dir: &Path) -> AppState {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        AppState {
+            data_dir: dir.to_path_buf(),
+            soul_root: None,
+            started_at: Instant::now(),
+            index: Arc::new(RwLock::new(KernelIndex::default())),
+            building: Arc::new(AtomicBool::new(false)),
+            pending_pushes: Arc::new(SyncMutex::new(Vec::new())),
+            build_lock: Arc::new(AsyncMutex::new(())),
+            diag_cache: Arc::new(RwLock::new(DiagCache::new(64))),
+            diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
+            soul_cache: Arc::new(RwLock::new(None)),
+            soul_scanning: Arc::new(AtomicBool::new(false)),
+            peer_probe: PeerProbeState::new(),
+            turbo_proxy: TurboProxyManager::new(),
+            aurabot: aurabot_host::AurabotRuntimeState::init(dir),
+            shutdown_tx,
+        }
+    }
+
+    async fn oneshot_json(
+        app: &Router,
+        method: http::Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String, Value) {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let req_body = match body {
+            Some(v) => axum::body::Body::from(v.to_string()),
+            None => axum::body::Body::empty(),
+        };
+        let req = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(req_body)
+            .expect("build request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        (status, raw, parsed)
+    }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_routes_status_config_simulate_zero_secret_leak() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-aurabot-api-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let ab_dir = dir.join("aurabot");
+        fs::create_dir_all(&ab_dir).expect("mkdir aurabot");
+
+        let secrets = [
+            "KERN_OB_SECRET_TOKEN_001".to_string(),
+            "KERN_SL_HTTP_TOKEN_002".to_string(),
+            "KERN_SL_WS_TOKEN_003".to_string(),
+            format!("{}-{}", "sk", "kernel-imagegen-fixture-004"),
+            "KERN_BRIDGE_TOKEN_005".to_string(),
+        ];
+        let seed_cfg = json!({
+            "enabled": true,
+            "dryRun": true,
+            "botQq": "1000000001",
+            "ownerQq": "1000000002",
+            "allow": { "groups": ["800000001"] },
+            "onebot": { "httpUrl": "http://127.0.0.1:3002", "accessToken": secrets[0] },
+            "snowluma": { "httpToken": secrets[1], "wsToken": secrets[2] },
+            "imageGen": { "apiKey": secrets[3] },
+            "bridge": { "token": secrets[4] }
+        });
+        fs::write(
+            ab_dir.join("config.json"),
+            serde_json::to_string_pretty(&seed_cfg).unwrap(),
+        )
+        .expect("write seed config.json");
+
+        let app = build_app(make_test_state(&dir));
+
+        // 1) GET 路由：/kernel/health, /kernel/aurabot/status, /aurabot/api/*, /kernel/aurabot/api/*
+        for uri in [
+            "/kernel/health",
+            "/kernel/aurabot/status",
+            "/aurabot/api/status",
+            "/kernel/aurabot/api/status",
+            "/aurabot/api/config",
+            "/kernel/aurabot/api/config",
+        ] {
+            let (st, raw, parsed) = oneshot_json(&app, http::Method::GET, uri, None).await;
+            assert_eq!(st, StatusCode::OK, "GET {uri} must return 200");
+            assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
+            for sec in &secrets {
+                assert!(!raw.contains(sec.as_str()), "route {uri} leaked secret {sec}");
+            }
+        }
+
+        // 校验 /kernel/aurabot/status 报告 rust-v2.5、standby 与 outboxDepth
+        let (_, _, ks) =
+            oneshot_json(&app, http::Method::GET, "/kernel/aurabot/status", None).await;
+        assert_eq!(ks.get("engine").and_then(Value::as_str), Some("rust-v2.5"));
+        assert_eq!(ks.get("mode").and_then(Value::as_str), Some("standby"));
+        assert_eq!(ks.get("outboxDepth").and_then(Value::as_u64), Some(0));
+        assert_eq!(
+            ks.pointer("/config/onebot/accessTokenSet")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 2) POST /aurabot/api/simulate 与 /kernel/aurabot/api/simulate 均 200 OK 且完成清洗
+        for uri in ["/aurabot/api/simulate", "/kernel/aurabot/api/simulate"] {
+            let (st, raw, sim) = oneshot_json(
+                &app,
+                http::Method::POST,
+                uri,
+                Some(json!({
+                    "groupId": "800000001",
+                    "text": "小鲸在吗",
+                    "mentioned": true,
+                    "sampleReply": "</p>\n在呀<system-reminder>hide</system-reminder>"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "POST {uri} must return 200");
+            assert_eq!(sim.get("reply").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                sim.get("cleanedReplyPreview").and_then(Value::as_str),
+                Some("在呀")
+            );
+            for sec in &secrets {
+                assert!(!raw.contains(sec.as_str()));
+            }
+        }
+
+        // 3) POST /aurabot/api/config 空串保存保留原密钥、响应零泄露并落盘
+        let (st_upd, raw_upd, upd) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/aurabot/api/config",
+            Some(json!({
+                "dryRun": false,
+                "onebot": { "accessToken": "" }
+            })),
+        )
+        .await;
+        assert_eq!(st_upd, StatusCode::OK);
+        assert_eq!(
+            upd.pointer("/config/dryRun").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            upd.pointer("/config/onebot/accessTokenSet")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        for sec in &secrets {
+            assert!(!raw_upd.contains(sec.as_str()), "POST /aurabot/api/config leaked {sec}");
+        }
+        let reloaded =
+            agent_soul_aurabot::config::AurabotConfig::load_from_path(&ab_dir.join("config.json"))
+                .expect("reload saved config");
+        assert!(!reloaded.dry_run);
+        assert_eq!(reloaded.onebot.access_token, secrets[0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kernel_aurabot_safe_standby_and_no_connect_guard() {
+        use agent_soul_aurabot::config::AurabotConfig;
+        use aurabot_host::AurabotRuntimeState;
+
+        // 1) enabled=true 但未显式开启 rustDirectWs → 默认待命，绝不抢占 Core WS
+        let cfg_default = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": true,
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_default,
+            None,
+            None
+        ));
+
+        // 2) 显式开启 rustDirectWs=true 且未设 AURABOT_NO_CONNECT → 允许直连
+        let cfg_direct = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": true,
+                "rustDirectWs": true,
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_direct,
+            None,
+            None
+        ));
+
+        // 3) 设置了 AURABOT_NO_CONNECT=1 → 即使 rustDirectWs=true 也严格禁止连接
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_direct,
+            Some("1"),
+            Some("1")
+        ));
     }
 }

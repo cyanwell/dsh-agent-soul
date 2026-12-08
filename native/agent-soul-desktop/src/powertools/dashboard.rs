@@ -1060,14 +1060,23 @@ impl Dashboard {
         if self.open_rx.is_some() {
             self.poll_open_result(ctx.input(|i| i.time));
         }
-        if !self.open {
+        let pop_t = crate::ui_motion::animate_bool(
+            ctx,
+            Id::new("pt_dashboard_modal_pop"),
+            self.open,
+            0.17,
+        );
+        if !self.open && pop_t <= 0.01 {
             self.was_open_last_frame = false;
             return;
         }
-        if !self.was_open_last_frame {
+        if self.open && !self.was_open_last_frame {
             soul_gfx::bump_modal_rack_focus_epoch();
             self.was_open_last_frame = true;
+        } else if !self.open {
+            self.was_open_last_frame = false;
         }
+        let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
         let tp = active_palette();
         let cur_theme = active_theme();
         let t = onyx();
@@ -1100,15 +1109,21 @@ impl Dashboard {
             (clamped, vec2(w, h))
         };
 
-        // L2 Cinema Rack Focus 全屏景深模糊暗幕（位于所有 Panel 之上、Powertools 主窗之下）
+        // L2 Cinema Rack Focus 全屏景深模糊渐进暗幕（随 ModalPop 同步淡入/淡出）
         egui::Area::new(Id::new("pt_dashboard_rack_focus_backdrop"))
             .order(Order::Middle)
             .fixed_pos(screen.min)
             .interactable(false)
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
-                soul_gfx::paint_rack_focus_backdrop(ui.painter(), screen, &tp);
+                soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), screen, &tp, modal_opacity);
             });
+
+        let anim_size = size * modal_scale;
+        let anim_pos = pos2(
+            pos.x + (size.x - anim_size.x) * 0.5,
+            pos.y + (size.y - anim_size.y) * 0.5 + modal_dy,
+        );
 
         let mut close = false;
         egui::Window::new("Powertools")
@@ -1118,19 +1133,20 @@ impl Dashboard {
             .resizable(false)
             .collapsible(false)
             .movable(false)
-            .fixed_pos(pos)
-            .fixed_size(size)
+            .fixed_pos(anim_pos)
+            .fixed_size(anim_size)
             .frame(Frame::NONE)
             .show(ctx, |ui| {
+                ui.multiply_opacity(modal_opacity);
                 apply_onyx_style(ui.style_mut(), t);
                 let win_slot = ui.painter().add(Shape::Noop);
-                let win_rect = Rect::from_min_size(pos, size);
+                let win_rect = Rect::from_min_size(anim_pos, anim_size);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                ui.set_min_size(size);
-                if self.header(ui, t, now, size.x, pos) {
+                ui.set_min_size(anim_size);
+                if self.header(ui, t, now, anim_size.x, anim_pos) {
                     close = true;
                 }
-                let body_h = (size.y - 50.0).max(60.0);
+                let body_h = (anim_size.y - 50.0).max(60.0);
                 ScrollArea::vertical()
                     .id_salt(("pt_dash_scroll", self.tab.as_str()))
                     .auto_shrink([false, false])
@@ -1310,7 +1326,7 @@ impl Dashboard {
             p.rect_filled(
                 ind.translate(vec2(0.0, 1.0)),
                 CornerRadius::same(ind_r),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+                palette::with_alpha(tp.bg_deep, 64),
             );
         }
         p.rect_filled(ind, CornerRadius::same(ind_r), tp.surface_1);

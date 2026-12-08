@@ -29,8 +29,10 @@ use crate::models::{
     CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
     CognitiveTimelineResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
     TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
-    ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeOverridesRemoteDto,
-    ThemesCatalogResponse, ToolOutputResponse,
+    ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
+    ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
+    ToolOutputResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
+    ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse, ModelOverridePayload,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -387,6 +389,38 @@ pub enum ApiExtEvent {
     // ── 11. v2.4 主题中心可选在线同步 (/api/themes & /api/themes/active) ──
     ThemesCatalog(Result<ThemesCatalogResponse, String>),
     ThemeSynced(Result<ThemeActiveSyncResponse, String>),
+    ThemePackaged(Result<ThemePackageResponse, String>),
+    ThemeImported(Result<ThemeImportResponse, String>),
+    ThemePrPrepared(Result<ThemePreparePrResponse, String>),
+    MicroRigValidated(Result<MicroRigValidateResponse, String>),
+    ThemeDeleted {
+        id: String,
+        result: Result<ThemeDeleteResponse, String>,
+    },
+
+    // ── 11b. v2.5 提案 C：上下文肺活量与一键优雅换气 (/api/context/*) ──
+    ContextVitals(Result<ContextVitalsResponse, String>),
+    ContextHuanqi(Result<ContextHuanqiResponse, String>),
+
+    // ── 12. v2.5 无痛检测更新 (/api/update/*) ──
+    UpdateChecked {
+        force: bool,
+        result: Result<UpdateCheckResponse, String>,
+    },
+    UpdateDownloadStarted(Result<UpdateDownloadStatus, String>),
+    UpdateDownloadStatus(Result<UpdateDownloadStatus, String>),
+    UpdateApplied(Result<UpdateApplyResponse, String>),
+
+    // ── 13. v2.5 Wave 5 AuraBot Rust 原生控制面 (/api/aurabot/rust/*) ──
+    AurabotRustStatus(Result<Value, String>),
+    AurabotRustConfig(Result<Value, String>),
+    AurabotRustConfigSaved(Result<Value, String>),
+    AurabotRustPersonas(Result<Value, String>),
+    AurabotRustPersonaSaved(Result<Value, String>),
+    AurabotRustSimulate(Result<Value, String>),
+    AurabotRustLogs(Result<Value, String>),
+    AurabotRustUsage(Result<Value, String>),
+    AurabotRustBackup(Result<Value, String>),
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -1676,12 +1710,41 @@ impl ApiHub {
     }
 
     /// 保存指定供应商的快捷模型清单（`POST /api/llm/provider-models`）。
+    #[allow(dead_code)]
     pub fn save_provider_models(&self, provider: String, models: Vec<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
             let body = json!({ "provider": provider, "models": models });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/provider-models",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ProviderModelsSaved(res));
+        });
+    }
+
+    /// 保存指定供应商的逐模型结构化配置与能力覆写（`POST /api/llm/provider-models`，热生效）。
+    pub fn save_provider_models_structured(
+        &self,
+        provider: String,
+        models: Vec<ModelOverridePayload>,
+        model_overrides: serde_json::Map<String, Value>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = json!({
+                "provider": provider,
+                "models": models,
+                "modelOverrides": Value::Object(model_overrides),
+            });
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
@@ -2050,6 +2113,240 @@ impl ApiHub {
                     result: res,
                 },
             );
+        });
+    }
+
+    // ── 2b. v2.5 Wave 5 AuraBot Rust 原生控制面 (/api/aurabot/rust/*) ────────
+
+    /// 拉取 Rust AuraBot 引擎健康与状态摘要（`GET /api/aurabot/rust/status`）。
+    pub fn fetch_aurabot_rust_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustStatus(res));
+        });
+    }
+
+    /// 拉取脱敏 AuraBot 配置（`GET /api/aurabot/rust/api/config`）。
+    pub fn fetch_aurabot_rust_config(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/config",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfig(res));
+        });
+    }
+
+    /// 保存脱敏 AuraBot 配置补丁（优先 `POST /api/aurabot/rust/api/config`，不可用时平滑回退 `POST /aurabot/api/config`）。
+    /// 安全铁律：绝不在日志或错误消息中打印 patch 原文。
+    pub fn save_aurabot_rust_config(&self, patch: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let primary = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/config",
+                Some(body.clone()),
+                Duration::from_secs(8),
+            )
+            .await;
+
+            let use_fallback = match &primary {
+                Ok(v) => {
+                    v.get("available").and_then(Value::as_bool) == Some(false)
+                        || v.get("ok").and_then(Value::as_bool) == Some(false)
+                }
+                Err(_) => true,
+            };
+
+            let res = if use_fallback {
+                let fb = request_json_lenient::<Value>(
+                    &cfg,
+                    Method::POST,
+                    "/aurabot/api/config",
+                    Some(body),
+                    Duration::from_secs(8),
+                )
+                .await;
+                if fb.is_ok() {
+                    fb
+                } else {
+                    primary
+                }
+            } else {
+                primary
+            };
+
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 拉取人格卡列表（`GET /api/aurabot/rust/api/personas`）。
+    pub fn fetch_aurabot_rust_personas(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/personas",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustPersonas(res));
+        });
+    }
+
+    /// 保存/新建人格卡（`POST /api/aurabot/rust/api/personas`）。
+    pub fn save_aurabot_rust_persona(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/personas",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustPersonaSaved(res));
+        });
+    }
+
+    /// 单独更新群聊策略（`POST /api/aurabot/rust/api/groups/policy`）。
+    pub fn save_aurabot_rust_group_policy(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/groups/policy",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 单独更新鱼头衔过滤规则（`POST /api/aurabot/rust/api/title-filter`）。
+    pub fn save_aurabot_rust_title_filter(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/title-filter",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 运行离线模拟推演（`POST /api/aurabot/rust/api/simulate`，零真 QQ 发送）。
+    pub fn run_aurabot_rust_simulate(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/simulate",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustSimulate(res));
+        });
+    }
+
+    /// 拉取脱敏运行日志与 SQLite 聊天流水（`GET /api/aurabot/rust/api/logs`）。
+    pub fn fetch_aurabot_rust_logs(&self, limit: usize) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let path = format!("/api/aurabot/rust/api/logs?limit={}", limit.clamp(10, 200));
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                &path,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustLogs(res));
+        });
+    }
+
+    /// 拉取 Token 用量账本汇总（`GET /api/aurabot/rust/api/usage`）。
+    pub fn fetch_aurabot_rust_usage(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/usage",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustUsage(res));
+        });
+    }
+
+    /// 一键导出脱敏配置、人格与用量账本快照（`POST /api/aurabot/rust/api/backup`）。
+    pub fn export_aurabot_rust_backup(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/backup",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustBackup(res));
         });
     }
 
@@ -4171,6 +4468,279 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
+        });
+    }
+
+    // ── 12. v2.5 无痛检测更新 (/api/update/*，全部走本机 Core HTTP，零新增 TLS crate) ──
+
+    /// 检查是否有新版本可用（`GET /api/update/check?force=0|1`）。
+    pub fn check_update(&self, force: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = if force {
+            "/api/update/check?force=1"
+        } else {
+            "/api/update/check?force=0"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<UpdateCheckResponse>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::UpdateChecked { force, result: res },
+            );
+        });
+    }
+
+    /// 触发后台下载并校验更新包（`POST /api/update/download`）。
+    pub fn start_update_download(&self, version: String, asset_kind: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "version": version,
+                "assetKind": asset_kind,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<UpdateDownloadStatus>(
+                &cfg,
+                Method::POST,
+                "/api/update/download",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateDownloadStarted(res));
+        });
+    }
+
+    /// 轮询下载进度与 SHA256 校验状态（`GET /api/update/download-status`）。
+    pub fn fetch_update_download_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<UpdateDownloadStatus>(
+                &cfg,
+                Method::GET,
+                "/api/update/download-status",
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateDownloadStatus(res));
+        });
+    }
+
+    /// 按指定模式应用已下载更新（`POST /api/update/apply`：`in_place` | `open_folder` | `launch_setup`）。
+    pub fn apply_update(&self, mode: String, version: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "mode": mode,
+                "version": version,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<UpdateApplyResponse>(
+                &cfg,
+                Method::POST,
+                "/api/update/apply",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateApplied(res));
+        });
+    }
+
+    // ── 13. v2.5 提案 C：上下文肺活量与一键优雅换气 (/api/context/*) ──
+
+    /// 拉取当前会话的上下文肺活量与三档水位（`GET /api/context/vitals?session=<id>`）。
+    pub fn fetch_context_vitals(&self, session_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("session", sid.trim())
+                        .finish();
+                    format!("/api/context/vitals?{qs}")
+                }
+                None => "/api/context/vitals".to_string(),
+            };
+            let res = request_json_lenient::<ContextVitalsResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ContextVitals(res));
+        });
+    }
+
+    /// 触发一键优雅换气压缩（`POST /api/context/huanqi`）。
+    pub fn trigger_context_huanqi(&self, session_id: String, force: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "sessionId": session_id,
+                "force": force,
+                "reason": "desktop-vitals-bar",
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ContextHuanqiResponse>(
+                &cfg,
+                Method::POST,
+                "/api/context/huanqi",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ContextHuanqi(res));
+        });
+    }
+
+    // ── 14. Wave 4 · 主题工坊打包 / 导入 / 社区 PR 投稿 / 活体 MicroRig 校验 ──
+
+    /// 按任意主题 ID（含社区自制主题）激活远端主题（`POST /api/themes/active`）。
+    pub fn set_active_theme_remote_by_id(
+        &self,
+        theme_id: String,
+        overrides: &crate::theme::ThemeOverrides,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let req_payload = ThemeActiveSyncRequest {
+            active_theme_id: theme_id,
+            overrides: ThemeOverridesRemoteDto::from_local(overrides),
+            reset_overrides: None,
+            sync_stage_mode: None,
+        };
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeActiveSyncResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/active",
+                Some(body),
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
+        });
+    }
+
+    /// 一键打包 `.soultheme` 单文件（`POST /api/themes/package`）。
+    pub fn package_theme(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemePackageResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/package",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemePackaged(res));
+        });
+    }
+
+    /// 导入 `.soultheme` 或主题 manifest JSON（`POST /api/themes/import`）。
+    pub fn import_theme(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeImportResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/import",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeImported(res));
+        });
+    }
+
+    /// 生成社区 PR 投稿目录与 GitHub PR 提交模板（`POST /api/themes/prepare-pr`）。
+    pub fn prepare_theme_pr(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemePreparePrResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/prepare-pr",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemePrPrepared(res));
+        });
+    }
+
+    /// 校验 `.microrig` 活体动作容器（`POST /api/themes/validate-microrig`）。
+    pub fn validate_microrig(&self, file_path: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "filePath": file_path }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<MicroRigValidateResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/validate-microrig",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::MicroRigValidated(res));
+        });
+    }
+
+    /// 删除用户自定义主题（`DELETE /api/themes/:id`）。
+    pub fn delete_theme(&self, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/themes/{}", encode_segment(&id));
+            let res = request_json_lenient::<ThemeDeleteResponse>(
+                &cfg,
+                Method::DELETE,
+                &ep,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeDeleted { id, result: res });
         });
     }
 }

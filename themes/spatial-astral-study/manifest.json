@@ -1,0 +1,99 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "spatial-astral-study",
+  "codeNum": "02",
+  "name": "星穹液璃 · Astral",
+  "shortLabel": "星穹",
+  "subtitle": "星夜深空阶梯 · 冰蝶蓝星纱紫 · 悬浮灵动岛液璃",
+  "description": "星夜深空阶梯配合 20px 液态折射玻璃、冰蝶蓝与星纱紫光晕及悬浮灵动岛结构。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "dark",
+    "spatial_astral_study",
+    "astral-liquid-glass",
+    "yanqing-obsidian",
+    "moonlight-glass"
+  ],
+  "tags": [
+    "dark",
+    "glass",
+    "astral",
+    "spatial"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#070B14",
+      "canvas": "#070B14",
+      "card": "#0C1220",
+      "elevated": "#121A2E",
+      "input": "#090E1B",
+      "code": "#080C17",
+      "glass": "rgba(12, 18, 32, 0.62)",
+      "glassStrong": "rgba(15, 22, 38, 0.82)"
+    },
+    "text": {
+      "primary": "#EEF3FF",
+      "secondary": "#A8B7D8",
+      "muted": "#7C8DB2",
+      "code": "#DCEAFF"
+    },
+    "accent": {
+      "primary": "#6BB8FF",
+      "secondary": "#A98CFF",
+      "highlight": "#52DFC4",
+      "warm": "#E6B86A",
+      "gradient": "linear-gradient(135deg, #6BB8FF 0%, #A98CFF 100%)",
+      "glow": "rgba(107, 184, 255, 0.42)"
+    },
+    "semantic": {
+      "ok": "#4ADEB8",
+      "warn": "#F0BC5E",
+      "err": "#FF8282",
+      "info": "#6BB8FF"
+    },
+    "border": {
+      "subtle": "rgba(36, 50, 78, 0.56)",
+      "default": "#24324E",
+      "glow": "rgba(107, 184, 255, 0.55)",
+      "specular": "#E2EEFF"
+    },
+    "decor": {
+      "seal": "#EB766C",
+      "bookmarkPrimary": "#6BB8FF",
+      "bookmarkSecondary": "#A98CFF",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "liquid-glass",
+    "radiusPx": 20,
+    "glassBlurPx": 22,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.032,
+    "floatingIsland": true
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": null,
+    "fallbackAsset": "/assets/bg-nebula-ink.jpg",
+    "opacity": 0.42,
+    "scrim": "linear-gradient(180deg, rgba(7, 11, 20, 0.42), rgba(7, 11, 20, 0.64) 45%, rgba(7, 11, 20, 0.86))",
+    "ambient": "radial-gradient(circle at 24% 20%, rgba(107, 184, 255, 0.16), transparent 50%), radial-gradient(circle at 78% 72%, rgba(169, 140, 255, 0.14), transparent 52%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

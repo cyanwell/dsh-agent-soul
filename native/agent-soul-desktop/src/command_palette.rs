@@ -32,7 +32,7 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "动作",
     "灵犀指令板",
     "输入关键词、/命令、会话名或主题名...",
-    "七曜实时预览中 · Enter 确认 / Esc 还原",
+    "八曜实时预览中 · Enter 确认 / Esc 还原",
     "未匹配到对应指令，按 Enter 可直接检索 ECHO",
     "切换会话",
     "新建对话会话",
@@ -41,6 +41,9 @@ pub(crate) const COMMAND_PALETTE_UI_LABELS: &[&str] = &[
     "唤出透明悬浮桌宠",
     "收起透明悬浮桌宠",
     "同步遥测",
+    "刷新当前页面",
+    "重启 AgentSoul",
+    "检查软件更新",
     "打开主题中心 · 八曜旗舰与五维混搭",
 ];
 
@@ -108,6 +111,8 @@ pub enum PaletteCommand {
     OpenThemeCenter,
     OpenSoulArk,
     SyncTelemetry,
+    RestartApp,
+    CheckUpdate,
     PlayMotion(&'static str),
 }
 
@@ -360,10 +365,10 @@ impl CommandPaletteState {
             });
         }
 
-        // 2. 七曜旗舰视觉主题（支持上下键实时无闪预览！）
+        // 2. 八曜旗舰视觉主题（支持上下键实时无闪预览！）
         for theme in ThemeId::ALL {
             let blob = format!(
-                "主题 theme 七曜 四界 皮肤 {} {} {} {}",
+                "主题 theme 八曜 七曜 四界 皮肤 {} {} {} {}",
                 theme.display_name(),
                 theme.short_label_zh(),
                 theme.as_str(),
@@ -453,13 +458,31 @@ impl CommandPaletteState {
                 PaletteCommand::ToggleMiniCompanion,
             ),
             (
-                "同步遥测",
-                "立即向 Core 拉取全部最新实时状态与指标",
-                "同步",
-                "同步 遥测 sync refresh telemetry",
+                "刷新当前页面",
+                "清空瞬态异常并重新拉取当前页与 Core 实时状态 (F5 / Ctrl+R)",
+                "F5",
+                "刷新 页面 同步 遥测 sync refresh reload f5 telemetry",
                 IconKind::RefreshSync,
                 tp.accent_primary,
                 PaletteCommand::SyncTelemetry,
+            ),
+            (
+                "检查软件更新",
+                "向本地 Core 检测最新发行版与更新亮点（非强制无痛更新）",
+                "更新",
+                "更新 检查更新 update release upgrade 版本",
+                IconKind::Sparkles,
+                tp.accent_highlight,
+                PaletteCommand::CheckUpdate,
+            ),
+            (
+                "重启 AgentSoul",
+                "优雅释放单实例锁与托管 Core 后自动重新拉起桌面端",
+                "系统",
+                "重启 重新启动 restart reboot",
+                IconKind::RefreshSync,
+                tp.semantic_warn,
+                PaletteCommand::RestartApp,
             ),
             (
                 "打开主题中心 · 八曜旗舰与五维混搭",
@@ -501,7 +524,7 @@ impl CommandPaletteState {
         // 4. 全部工作台页面（含顶栏 6 大核心空间 + Hub 扩展页，保证零功能丢失）
         let pages: &[(WorkspaceTab, &str, &str)] = &[
             (WorkspaceTab::Chat, "对话工作台 · 真 SSE 流式与三栏工作台", "Ctrl+1 chat"),
-            (WorkspaceTab::Stage, "星系与灵境双舞台 · 3D 骨骼与六维星海", "Ctrl+2 stage live2d"),
+            (WorkspaceTab::Stage, "灵境活体舞台 · 八曜看板与六层星轨遥测", "Ctrl+2 stage live2d 灵境"),
             (WorkspaceTab::Team, "原生智能体团队指挥台 · Swarm x Committee", "Ctrl+3 team swarm committee"),
             (WorkspaceTab::Cognitive, "原生认知哨兵 · DejaVu 既视感 x HMM 状态解码", "Ctrl+4 cognitive dejavu hmm"),
             (WorkspaceTab::Echo, "ECHO 记忆中枢 · FTS5 / 3D 星图 / 墨 / 体检 / 日记", "Ctrl+5 echo memory"),
@@ -647,12 +670,19 @@ pub fn render_command_palette(
     data: &PaletteContext<'_>,
 ) -> PaletteFrameOutput {
     let mut out = PaletteFrameOutput::default();
-    if !state.open {
+    let pop_t = crate::ui_motion::animate_bool(
+        ctx,
+        Id::new("cmd_palette_modal_pop"),
+        state.open,
+        if state.open { 0.16 } else { 0.11 },
+    );
+    if !state.open && pop_t <= 0.01 {
         return out;
     }
+    let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
 
     // Esc 关闭并无痕还原预览主题
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if state.open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         out.preview_theme_changed = state.cancel_and_restore_theme();
         return out;
     }
@@ -690,19 +720,20 @@ pub fn render_command_palette(
 
     let tp = active_palette();
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 40.0).clamp(360.0, 620.0);
+    let base_w = (screen.width() - 40.0).clamp(360.0, 620.0);
+    let modal_w = (base_w * modal_scale).max(320.0);
     let modal_x = screen.center().x - modal_w * 0.5;
-    let modal_y = (screen.top() + 72.0).min(screen.center().y - 160.0).max(24.0);
+    let modal_y = (screen.top() + 72.0).min(screen.center().y - 160.0).max(24.0) + modal_dy;
 
-    // L2 Cinema Rack Focus 模态景深暗角背景（点击背景关闭并无痕还原主题）
+    // L2 Cinema Rack Focus 渐进景深暗角背景（点击背景关闭并无痕还原主题）
     let mut clicked_backdrop = false;
     egui::Area::new(Id::new("cmd_palette_backdrop"))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            soul_gfx::paint_rack_focus_backdrop(ui.painter(), rect, &tp);
-            if resp.clicked() {
+            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), rect, &tp, modal_opacity);
+            if resp.clicked() && state.open {
                 clicked_backdrop = true;
             }
         });
@@ -715,6 +746,7 @@ pub fn render_command_palette(
         .order(Order::Tooltip)
         .fixed_pos(pos2(modal_x, modal_y))
         .show(ctx, |ui| {
+            ui.multiply_opacity(modal_opacity);
             ui.set_width(modal_w);
             let bg_slot = ui.painter().add(egui::Shape::Noop);
             let inner = Frame::NONE
@@ -735,10 +767,10 @@ pub fn render_command_palette(
                         );
                         let input_w = (ui.available_width() - 96.0).max(160.0);
                         let te_resp = ui.add_sized(
-                            vec2(input_w, 30.0),
+                            vec2(input_w, (30.0 * crate::theme::font_scale()).ceil()),
                             TextEdit::singleline(&mut state.query)
                                 .hint_text("输入关键词、/命令、会话名或主题名...")
-                                .font(FontId::proportional(type_scale::BODY))
+                                .font(FontId::proportional(crate::theme::scaled_px(type_scale::BODY)))
                                 .frame(false),
                         );
                         if state.focus_pending {
@@ -783,7 +815,7 @@ pub fn render_command_palette(
                                 semantic_badge(
                                     ui,
                                     &tp,
-                                    "七曜实时预览中 · Enter 确认 / Esc 还原",
+                                    "八曜实时预览中 · Enter 确认 / Esc 还原",
                                     tp.accent_highlight,
                                 );
                             });
@@ -809,9 +841,10 @@ pub fn render_command_palette(
                                 return;
                             }
 
+                            let s = crate::theme::font_scale();
+                            let row_h = (46.0 * s).clamp(42.0, 62.0);
                             for (idx, item) in items.iter().enumerate() {
                                 let is_sel = idx == state.selected_idx;
-                                let row_h = 46.0_f32;
                                 let row_w = ui.available_width();
                                 let (rect, resp) =
                                     ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
@@ -821,7 +854,7 @@ pub fn render_command_palette(
                                         hovered_theme = Some(t);
                                     }
                                 }
-                                let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 10 });
+                                let cr = CornerRadius::same(tp.chip_radius());
                                 if is_sel {
                                     let bg = palette::mix_color(
                                         tp.surface_2,
@@ -893,16 +926,12 @@ pub fn render_command_palette(
 
                                 let title_galley = ui.painter().layout(
                                     item.title.clone(),
-                                    FontId::proportional(type_scale::BODY - 0.5),
-                                    if is_sel {
-                                        tp.text_primary
-                                    } else {
-                                        tp.text_primary
-                                    },
+                                    FontId::proportional(crate::theme::scaled_px(type_scale::BODY - 0.5)),
+                                    tp.text_primary,
                                     text_max_w,
                                 );
                                 ui.painter().galley(
-                                    pos2(text_left, rect.top() + 7.0),
+                                    pos2(text_left, rect.top() + (row_h * 0.14).max(5.0)),
                                     title_galley,
                                     tp.text_primary,
                                 );
@@ -910,11 +939,11 @@ pub fn render_command_palette(
                                 let sub_clip: String = item.subtitle.chars().take(58).collect();
                                 let sub_galley = ui.painter().layout_no_wrap(
                                     sub_clip,
-                                    FontId::proportional(type_scale::MICRO),
+                                    FontId::proportional(crate::theme::scaled_px(type_scale::MICRO)),
                                     tp.text_muted,
                                 );
                                 ui.painter().galley(
-                                    pos2(text_left, rect.top() + 25.0),
+                                    pos2(text_left, rect.top() + row_h * 0.54),
                                     sub_galley,
                                     tp.text_muted,
                                 );
@@ -922,7 +951,7 @@ pub fn render_command_palette(
                                 // 右侧标签
                                 let b_galley = ui.painter().layout_no_wrap(
                                     item.badge.clone(),
-                                    FontId::monospace(type_scale::MICRO),
+                                    FontId::monospace(crate::theme::scaled_px(type_scale::MICRO)),
                                     if is_sel { item.accent } else { tp.text_secondary },
                                 );
                                 let bw = (b_galley.size().x + 14.0).max(36.0);

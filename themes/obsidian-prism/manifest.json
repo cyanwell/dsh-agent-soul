@@ -1,0 +1,97 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "obsidian-prism",
+  "codeNum": "01",
+  "name": "玄曜棱镜 · Prism",
+  "shortLabel": "棱镜",
+  "subtitle": "零偏色碳黑 · 翡翠棱镜青 · 45度斜切终末仪轨",
+  "description": "零偏色纯碳黑机械界面，搭配 45° 非对称战术斜切角、翡翠棱镜青主色与信号橙点缀。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "obsidian_prism",
+    "kinetic-monolith",
+    "kinetic_monolith"
+  ],
+  "tags": [
+    "dark",
+    "chamfer",
+    "tactical",
+    "monolith"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#090C0E",
+      "canvas": "#090C0E",
+      "card": "#101418",
+      "elevated": "#171D23",
+      "input": "#0C0F12",
+      "code": "#0A0D10",
+      "glass": "rgba(16, 20, 24, 0.80)",
+      "glassStrong": "rgba(20, 25, 31, 0.90)"
+    },
+    "text": {
+      "primary": "#F2F5F8",
+      "secondary": "#AAB4C0",
+      "muted": "#7E8896",
+      "code": "#E4EEF4"
+    },
+    "accent": {
+      "primary": "#1CE5A8",
+      "secondary": "#69B4FF",
+      "highlight": "#36EBB5",
+      "warm": "#F59E3D",
+      "gradient": "linear-gradient(135deg, #1CE5A8 0%, #69B4FF 100%)",
+      "glow": "rgba(28, 229, 168, 0.42)"
+    },
+    "semantic": {
+      "ok": "#1CE5A8",
+      "warn": "#F5A63D",
+      "err": "#FF6B78",
+      "info": "#69B4FF"
+    },
+    "border": {
+      "subtle": "rgba(40, 49, 59, 0.58)",
+      "default": "#28313B",
+      "glow": "rgba(28, 229, 168, 0.55)",
+      "specular": "#E8F4F2"
+    },
+    "decor": {
+      "seal": "#F24957",
+      "bookmarkPrimary": "#1CE5A8",
+      "bookmarkSecondary": "#F59E3D",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 0,
+    "glassBlurPx": 12,
+    "borderWidthPx": 1,
+    "chamferPx": 8,
+    "chamferCorners": [3, 10, 3, 10],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.03,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.3,
+    "scrim": "linear-gradient(180deg, rgba(9, 12, 14, 0.50), rgba(9, 12, 14, 0.78))",
+    "ambient": "radial-gradient(circle at 16% 18%, rgba(28, 229, 168, 0.10), transparent 44%), radial-gradient(circle at 86% 82%, rgba(105, 180, 255, 0.08), transparent 46%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

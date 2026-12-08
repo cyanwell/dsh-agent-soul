@@ -4,7 +4,24 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.4.3.md`](release-notes-2.4.3.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.5.0.md`](release-notes-2.5.0.md)。
+
+---
+
+### 2.5.0 原生 8 主题一镜到底美学升级、AuraBot 纯 Rust 吸收与事件层工坊、无痛更新、Harness 精细配置与社区皮肤中心（2026-12-09）
+
+- **原生 8 主题全量美学精修 & 一镜到底动效（详见 [`release-notes-2.5.0.md`](release-notes-2.5.0.md)）**：
+  - 清零 27 个 Rust 文件硬编码漏色，补齐全部 8 主题 × `surface_0..=surface_4` 全表面 WCAG 2.1 AA 对比度门禁（0 违规项）；打通 `FontRole` 7 档与 `font_scale`（0.85x–1.35x）零截断缩放；全仓 56 处裸动效 100% 接入 `MotionMode`（`Off` 零多余重绘）；移除 160ms 全屏黑幕，落地「灵境 ↔ 对话右翼」Live2D 共享坐标镜头推移（`HeroStageMorphState` + `RectSpring`）、全站 L2 模态 `ModalPop` 渐进景深与 240ms 平滑换肤。
+- **彻底退役「星系（Galaxy）」& 根治社区 P0 Bug**：
+  - 无损迁入 Rust Kernel 行数、宿主管线接入数、联邦星网在线数与手动遥测刷新至灵境 HUD，彻底移除旧星系代码路径；根治 `kernel-client.mjs` 快照假死、ECHO 面板三行 `无读数`（`fillSoulStats` 自由变量 `ReferenceError` 与 Rust 委托孤岛）、`Capability` 长文本撑爆弹窗黑屏、Ops 假消息、`echo-authority-view` `freshness` 与 `ledger` 配置回显；提前合入 `dev` 跨语言 API 契约门禁、关闭窗口 `X` 托盘确认、`CoreRecoveryTracker` 冷启动自愈、F5 刷新与托盘重启。
+- **无痛检测更新（`v4main` GitHub Release 权威源）**：
+  - 零新增 Rust TLS 依赖（Core Node 代理 + 白名单域名防 SSRF + `SHA256SUMS.txt` 强制校验）；底栏常驻版本更新胶囊、启动仅温和提醒一次（支持跳过此版本）、同时提供便携版一键原地热替（保留 `data/` 与密钥）与打开目录手点双模式。
+- **Harness 逐模型精细自定义 & 灵魂机制设置窗 & 对话区肺活量微条**：
+  - 融合 `dev` 三协议轮内推理链透传（OpenAI/Anthropic/Gemini）与上下文窗口自动拉取/1M 默认/手动覆盖/跨上游关思考兼容；支持草稿探测保留上游元数据、逐模型自定义视觉多模态开关（联动对话传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/压缩/退化/自治/ECHO/HMM 参数热生效设置；对话输入框上方新增 3.5px 呼吸「肺活量」微条与一键优雅换气。
+- **社区皮肤中心 (`themes/`) + `.soultheme` 打包 + 一键社区 PR + `.microrig` 活体校验台**：
+  - 仓库顶层新增权威 `themes/` 目录并迁入原生 8 主题与 `_template/`、`registry.json`（制定 `<= 2MB` 轻量进 git、大型 `.microrig` 走 `externalAssets` 红线）；桌面端皮肤中心动态加载 `GET /api/themes` 解锁无限社区主题，内建 6 色可视化编辑 + WCAG 实时体检 + `.soultheme` 一键打包/SHA256 导入 + 一键生成 `v4main` PR 投稿包 + `.microrig` 20 字节魔数/CRC32/隐私校验台。
+- **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：
+  - 新建纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，零外网新依赖：RFC6455 WS、OneBot v11 双通道/断线补发、上游 `v1.3.2+` `leak-guard` 防泄露清洗、SQLite 账本与 `/aurabot/api/*` 路由）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」（4,273 行，0 硬编码色、0 外部浏览器外跳）。
 
 ---
 

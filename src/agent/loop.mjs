@@ -648,7 +648,14 @@ export class AgentLoop {
               }
               return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
             })(),
-            windowTokens: (this.config && this.config.context && this.config.context.windowTokens) || 1048576,
+            windowTokens: (() => {
+              const mi = (this.llm && typeof this.llm.resolveModelInfo === 'function')
+                ? this.llm.resolveModelInfo()
+                : null;
+              return (mi && Number(mi.contextWindow) >= 2048 ? Number(mi.contextWindow) : null)
+                || (this.config && this.config.context && this.config.context.windowTokens)
+                || 1048576;
+            })(),
             watermark: this.config && this.config.context && this.config.context.watermark,
           }));
         }
@@ -1004,6 +1011,9 @@ export class AgentLoop {
     const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
       ? Number(turnOpts.compactWatermarkRatio)
       : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
+    const compactRatioCfg = (turnOpts && turnOpts.compactRatio !== undefined)
+      ? Number(turnOpts.compactRatio)
+      : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50);
     const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
       || ctxCfg.prefixCacheMode
       || 'sticky-epoch';
@@ -1323,8 +1333,9 @@ export class AgentLoop {
       const obs = { step: steps, sessionId, text: '', reasoning: '', hasOutput: false };
       for (const o of this.organs) { try { o.beforeCall && o.beforeCall(obs); } catch {} }
 
-      // ★ 换气（过程判据）：监视推理过程
-      const guard = (this.config.huanqi && this.config.huanqi.processGuard !== false)
+      // ★ 换气（过程判据）：监视推理过程（兼顾 organs.huanqi.enabled 总开关与 huanqi.processGuard）
+      const hqMasterEnabled = !(this.config.organs && this.config.organs.huanqi && this.config.organs.huanqi.enabled === false);
+      const guard = (hqMasterEnabled && !(this.config.huanqi && this.config.huanqi.processGuard === false))
         ? createProcessGuard(this.config.huanqi && this.config.huanqi.processGuardOptions)
         : null;
 
@@ -1400,6 +1411,7 @@ export class AgentLoop {
                 sessionId,
                 reason: 'huanqi-break',
                 keepTailFrames: Math.min(keepTailCfg, 8),
+                compactRatio: compactRatioCfg,
                 force: true,
               });
               if (cRes && cRes.ok && cRes.compacted) {
@@ -1623,6 +1635,7 @@ export class AgentLoop {
                 sessionId: sid,
                 reason: 'huanqi-intervene',
                 keepTailFrames: keepTailCfg,
+                compactRatio: compactRatioCfg,
                 force: true,
               });
               this.store.append(sid, FRAME.EVENT, {

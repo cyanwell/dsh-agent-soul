@@ -865,12 +865,13 @@ test('5. 清理过时僵尸配置 organs.huanqi.enabled & 新增安全 POST /api
     const port = await listen(server);
     const token = readToken(dir);
 
-    // 5a. GET /api/config 不再包含未接线的 organs.huanqi.enabled，stats.unwired === 0
+    // 5a. GET /api/config 中 organs.huanqi.enabled 已在 v2.5 真实接线生效，且 stats.unwired === 0
     const cfgRes = await httpJson(port, 'GET', '/api/config');
     assert.equal(cfgRes.status, 200);
     const organsGroup = cfgRes.json.groups.find((g) => g.id === 'organs');
     assert.ok(organsGroup);
-    assert.equal(organsGroup.fields.some((f) => f.key === 'organs.huanqi.enabled'), false, '过时未接线僵尸项 organs.huanqi.enabled 应已清理');
+    const hqField = organsGroup.fields.find((f) => f.key === 'organs.huanqi.enabled');
+    assert.ok(hqField && hqField.wired === true, 'v2.5 organs.huanqi.enabled 应已真实接线且 wired === true');
     assert.equal(cfgRes.json.stats.unwired, 0, '未接线配置项计数应归零');
 
     // 5b. POST /api/system/restart-core 安全校验与优雅重启触发

@@ -397,6 +397,13 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/artifacts': '登记新 Artifact 元数据（含托管内联正文落盘）至 meta.sqlite artifacts 表',
   'POST /api/cognitive/query': '融合 HMM 认知状态加权执行既视感召回与风险/经验提示',
   'POST /api/cognitive/feedback': '记录认知哨兵采纳/忽略反馈并持久化至 DejaVu belief_events 与 HMM 图节点正反馈',
+  // ★ v2.5：无痛版本更新下载与应用写面 + 对话区一键优雅换气写面 + 社区皮肤中心打包/PR 写面
+  'POST /api/update/download': '从 GitHub 白名单域名流式下载指定发行版安装包与 SHA256SUMS.txt 至 <dataDir>/updates/',
+  'POST /api/update/apply': '校验 SHA256 后打开更新目录、启动安装包或触发便携版就地更新脚本',
+  'POST /api/context/huanqi': '对指定原生会话执行一键优雅换气检查点压缩：追加写入 summary 帧',
+  'POST /api/themes/package': '校验并打包用户主题为 .soultheme 单文件落盘至 <dataDir>/themes/exports/',
+  'POST /api/themes/prepare-pr': '生成符合 v4main 规范的 themes/<slug>/ 投稿目录与 PR 模板落盘至 <dataDir>/themes/pr-submissions/',
+  'POST /api/themes/validate-microrig': '只读校验本地 .microrig 活体包魔数/清单/隐私红线（POST 传路径故需鉴权）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -527,8 +534,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/artifacts', '/api/p/soul-swarm/swarms',
   '/api/team/overview', '/api/team/instances',
   '/api/cognitive/overview', '/api/cognitive/timeline',
-  // ★ v2.4：主题中心页面与注册表只读视图（含资产 /api/themes/asset/:id/:file 与导出 /api/themes/export/:id）
-  '/themes', '/api/themes',
+  // ★ v2.4 / v2.5：主题中心、无痛检测更新与对话区肺活量只读视图
+  '/themes', '/api/themes', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
 ];
 
 /**

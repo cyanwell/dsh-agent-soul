@@ -1,10 +1,11 @@
 [package]
 name = "agent-soul-kernel"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Agent Soul v4 native Rust kernel for fast session indexing, search, diagnose, overview, peer probe, fs-sweep and DSH turbo proxy"
 
 [dependencies]
+agent-soul-aurabot = { path = "../agent-soul-aurabot" }
 axum = "0.8.9"
 bytes = "1.12.2"
 http = "1.5.0"
@@ -17,6 +18,9 @@ parking_lot = "0.12.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 opt-level = 3

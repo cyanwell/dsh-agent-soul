@@ -132,7 +132,8 @@ pub fn render_focus_capsule(
         .count();
     let total_steps = state.steps.len();
 
-    let drawer_t = ui.ctx().animate_bool_with_time(
+    let drawer_t = crate::ui_motion::animate_bool(
+        ui.ctx(),
         Id::new("live_steps_drawer_t"),
         state.steps_drawer_open && total_steps > 0,
         0.18,

@@ -1,0 +1,443 @@
+//! Axum HTTP API 路由骨架（`/aurabot/api/*`）。
+//!
+//! 暴露核心接口供后续挂载到 `agent-soul-kernel` 并被原生桌面端 UI 消费：
+//! - `GET  /aurabot/api/status`
+//! - `GET  /aurabot/api/config` / `POST /aurabot/api/config`（严格返回 `PublicAurabotConfig`，零明文凭据）
+//! - `GET  /aurabot/api/personas` / `POST /aurabot/api/personas`
+//! - `GET  /aurabot/api/groups/policy` / `POST /aurabot/api/groups/policy`
+//! - `GET  /aurabot/api/title-filter` / `POST /aurabot/api/title-filter`
+//! - `POST /aurabot/api/simulate`
+//! - `GET  /aurabot/api/logs`
+//! - `GET  /aurabot/api/usage`
+//! - `POST /aurabot/api/backup`
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::chat::group_policy::{
+    decide_group_reply, policy_for, topic_relevance, GroupPolicy, GroupReplyInput,
+};
+use crate::chat::hub::ChatHub;
+use crate::chat::outbound_guard::clean_outbound_text;
+use crate::chat::title_filter::TitleFilter;
+use crate::config::{redact_secrets, AurabotConfig, TitleFilterConfig};
+use crate::onebot::now_millis;
+use crate::persona::PersonaStore;
+use crate::storage::AurabotStorage;
+use crate::VERSION;
+
+pub struct AurabotApiState {
+    pub config: RwLock<AurabotConfig>,
+    pub config_path: Option<PathBuf>,
+    pub storage: Arc<AurabotStorage>,
+    pub title_filter: Arc<TitleFilter>,
+    pub hub: Arc<ChatHub>,
+    pub personas: Arc<PersonaStore>,
+    pub runtime_logs: Mutex<Vec<String>>,
+}
+
+impl AurabotApiState {
+    pub fn new(
+        config: AurabotConfig,
+        storage: Arc<AurabotStorage>,
+        title_filter: Arc<TitleFilter>,
+        hub: Arc<ChatHub>,
+        personas: Arc<PersonaStore>,
+    ) -> Arc<Self> {
+        Self::with_config_path(config, None, storage, title_filter, hub, personas)
+    }
+
+    pub fn with_config_path(
+        config: AurabotConfig,
+        config_path: Option<PathBuf>,
+        storage: Arc<AurabotStorage>,
+        title_filter: Arc<TitleFilter>,
+        hub: Arc<ChatHub>,
+        personas: Arc<PersonaStore>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config: RwLock::new(config.normalized()),
+            config_path,
+            storage,
+            title_filter,
+            hub,
+            personas,
+            runtime_logs: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn push_log(&self, line: impl Into<String>) {
+        let cfg = self.config.read();
+        let safe = redact_secrets(
+            &line.into(),
+            &[
+                cfg.effective_http_token(),
+                cfg.effective_ws_token(),
+                &cfg.image_gen.api_key,
+                &cfg.snowluma.webui_password,
+                &cfg.bridge.token,
+            ],
+        );
+        drop(cfg);
+        let mut logs = self.runtime_logs.lock();
+        if logs.len() >= 500 {
+            logs.remove(0);
+        }
+        logs.push(safe);
+    }
+}
+
+/// 构建相对路径子路由（`/status`, `/config`, ...），便于 `.nest("/aurabot/api", ...)` 或 `.nest("/kernel/aurabot/api", ...)` 挂载。
+pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
+    Router::new()
+        .route("/status", get(get_status))
+        .route("/config", get(get_config).post(post_config))
+        .route("/personas", get(get_personas).post(post_persona))
+        .route(
+            "/groups/policy",
+            get(get_groups_policy).post(post_groups_policy),
+        )
+        .route(
+            "/title-filter",
+            get(get_title_filter).post(post_title_filter),
+        )
+        .route("/simulate", post(post_simulate))
+        .route("/logs", get(get_logs))
+        .route("/usage", get(get_usage))
+        .route("/backup", post(post_backup))
+        .with_state(state)
+}
+
+/// 构建完整 `/aurabot/api/*` Axum Router。
+pub fn build_router(state: Arc<AurabotApiState>) -> Router {
+    Router::new().nest("/aurabot/api", api_subrouter(state))
+}
+
+/// 与 `build_router` 等价的简短别名，方便宿主内核直接调用 `agent_soul_aurabot::http_api::router(state)`。
+pub fn router(state: Arc<AurabotApiState>) -> Router {
+    build_router(state)
+}
+
+async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let cfg = state.config.read();
+    let pub_cfg = cfg.to_public();
+    let tf_stats = state.title_filter.stats();
+    let outbox_count = state.storage.list_outbox().map(|v| v.len()).unwrap_or(0);
+    let usage = state.storage.summarize_usage(0).unwrap_or_default();
+
+    Json(json!({
+        "ok": true,
+        "version": VERSION,
+        "enabled": pub_cfg.enabled,
+        "dryRun": pub_cfg.dry_run,
+        "gateway": pub_cfg.gateway,
+        "botQq": pub_cfg.bot_qq,
+        "allowedGroupsCount": pub_cfg.allow.groups.len(),
+        "titleFilter": {
+            "enabled": pub_cfg.title_filter.enabled,
+            "title": pub_cfg.title_filter.title,
+            "stats": tf_stats,
+        },
+        "outboxQueued": outbox_count,
+        "usage": usage,
+    }))
+}
+
+async fn get_config(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let pub_cfg = state.config.read().to_public();
+    Json(json!({
+        "ok": true,
+        "config": pub_cfg,
+    }))
+}
+
+async fn post_config(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(incoming): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let current = state.config.read().clone();
+    match AurabotConfig::merge_from_panel(&current, &incoming) {
+        Ok(next) => {
+            if let Some(ref path) = state.config_path {
+                if let Err(err) = next.save_to_path(path) {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": format!("保存配置失败: {err}") })),
+                    );
+                }
+            }
+            let pub_cfg = next.to_public();
+            *state.config.write() = next;
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "config": pub_cfg })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        ),
+    }
+}
+
+async fn get_personas(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let current = state.config.read().persona.current.clone();
+    let list = state.personas.list();
+    Json(json!({
+        "ok": true,
+        "current": current,
+        "personas": list,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavePersonaBody {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    body: String,
+    #[serde(default)]
+    activate: bool,
+}
+
+async fn post_persona(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(req): Json<SavePersonaBody>,
+) -> (StatusCode, Json<Value>) {
+    match state
+        .personas
+        .save(&req.id, &req.name, &req.tags, &req.body)
+    {
+        Ok(doc) => {
+            if req.activate {
+                state.config.write().persona.current = doc.id.clone();
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "persona": doc })))
+        }
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        ),
+    }
+}
+
+async fn get_groups_policy(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let cfg = state.config.read();
+    Json(json!({
+        "ok": true,
+        "policy": cfg.group.policy,
+        "overrides": cfg.group.overrides,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateGroupPolicyBody {
+    policy: Option<GroupPolicy>,
+    overrides: Option<BTreeMap<String, GroupPolicy>>,
+}
+
+async fn post_groups_policy(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(req): Json<UpdateGroupPolicyBody>,
+) -> Json<Value> {
+    let mut cfg = state.config.write();
+    if let Some(mut pol) = req.policy {
+        pol.normalize();
+        cfg.group.policy = pol;
+    }
+    if let Some(mut ovs) = req.overrides {
+        for pol in ovs.values_mut() {
+            pol.normalize();
+        }
+        cfg.group.overrides = ovs;
+    }
+    Json(json!({
+        "ok": true,
+        "policy": cfg.group.policy,
+        "overrides": cfg.group.overrides,
+    }))
+}
+
+async fn get_title_filter(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let cfg = state.config.read();
+    Json(json!({
+        "ok": true,
+        "titleFilter": cfg.title_filter,
+        "stats": state.title_filter.stats(),
+    }))
+}
+
+async fn post_title_filter(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(tf): Json<TitleFilterConfig>,
+) -> Json<Value> {
+    let mut cfg = state.config.write();
+    cfg.title_filter = tf;
+    cfg.normalize();
+    Json(json!({
+        "ok": true,
+        "titleFilter": cfg.title_filter,
+        "stats": state.title_filter.stats(),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SimulateRequest {
+    group_id: String,
+    text: String,
+    #[serde(default)]
+    mentioned: bool,
+    #[serde(default)]
+    replied_to_bot: bool,
+    #[serde(default)]
+    from_owner: bool,
+    #[serde(default = "default_sim_hour")]
+    hour: u8,
+    #[serde(default)]
+    sample_reply: Option<String>,
+}
+
+fn default_sim_hour() -> u8 {
+    14
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SimulateResponse {
+    ok: bool,
+    group_id: String,
+    relevance: f64,
+    reply: bool,
+    mode: String,
+    reason: String,
+    cleaned_reply_preview: Option<String>,
+}
+
+async fn post_simulate(
+    State(state): State<Arc<AurabotApiState>>,
+    Json(req): Json<SimulateRequest>,
+) -> Json<SimulateResponse> {
+    let cfg = state.config.read();
+    let pol = policy_for(&cfg.group.policy, &cfg.group.overrides, &req.group_id);
+    let recent_texts = vec![req.text.clone()];
+    let rel = topic_relevance(&recent_texts, &pol.interests, 0.0);
+    let now = now_millis();
+    let recent_times = vec![now, now.saturating_sub(1000), now.saturating_sub(2000), now.saturating_sub(3000), now.saturating_sub(4000)];
+    let decision = decide_group_reply(&GroupReplyInput {
+        policy: &pol,
+        mentioned: req.mentioned,
+        replied_to_bot: req.replied_to_bot,
+        from_owner: req.from_owner,
+        text: &req.text,
+        now_ms: now,
+        hour: req.hour.min(23),
+        relevance: Some(rel),
+        engaged_until_ms: state.hub.engaged_until(&req.group_id),
+        recent_times_ms: &recent_times,
+        interject_times_ms: &[],
+        bot_reply_times_ms: &[],
+        rand_val: 0.05,
+    });
+
+    let cleaned_reply_preview = req.sample_reply.as_deref().map(clean_outbound_text);
+    Json(SimulateResponse {
+        ok: true,
+        group_id: req.group_id,
+        relevance: rel,
+        reply: decision.reply,
+        mode: format!("{:?}", decision.mode).to_ascii_lowercase(),
+        reason: decision.reason,
+        cleaned_reply_preview,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    #[serde(default = "default_logs_limit")]
+    limit: usize,
+    chat_id: Option<String>,
+}
+
+fn default_logs_limit() -> usize {
+    50
+}
+
+async fn get_logs(
+    State(state): State<Arc<AurabotApiState>>,
+    Query(q): Query<LogsQuery>,
+) -> Json<Value> {
+    let chat_logs = state
+        .storage
+        .list_chat_logs(q.chat_id.as_deref(), q.limit)
+        .unwrap_or_default();
+    let runtime_logs: Vec<String> = {
+        let guard = state.runtime_logs.lock();
+        let take = q.limit.clamp(1, 200);
+        let skip = guard.len().saturating_sub(take);
+        guard[skip..].to_vec()
+    };
+    Json(json!({
+        "ok": true,
+        "chatLogs": chat_logs,
+        "runtimeLogs": runtime_logs,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    #[serde(default)]
+    since_ms: u64,
+    #[serde(default = "default_usage_limit")]
+    limit: usize,
+}
+
+fn default_usage_limit() -> usize {
+    50
+}
+
+async fn get_usage(
+    State(state): State<Arc<AurabotApiState>>,
+    Query(q): Query<UsageQuery>,
+) -> Json<Value> {
+    let summary = state
+        .storage
+        .summarize_usage(q.since_ms)
+        .unwrap_or_default();
+    let recent = state.storage.recent_usage(q.limit).unwrap_or_default();
+    Json(json!({
+        "ok": true,
+        "summary": summary,
+        "recent": recent,
+    }))
+}
+
+async fn post_backup(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
+    let pub_cfg = state.config.read().to_public();
+    let personas = state.personas.list();
+    let profiles = state.storage.list_profiles(500).unwrap_or_default();
+    let usage = state.storage.summarize_usage(0).unwrap_or_default();
+
+    Json(json!({
+        "ok": true,
+        "exportedAtMs": now_millis(),
+        "version": VERSION,
+        "config": pub_cfg,
+        "personas": personas,
+        "profiles": profiles,
+        "usageSummary": usage,
+    }))
+}

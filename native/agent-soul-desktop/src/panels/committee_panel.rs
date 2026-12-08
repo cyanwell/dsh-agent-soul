@@ -577,13 +577,14 @@ fn paint_state_machine_canvas(ui: &mut Ui, graph: &CommitteeGraphResponse, elaps
         if let Some(&cnt) = sess_counts.get(st) {
             if cnt > 0 {
                 let badge_c = pos2(r.right() - 8.0, r.top() + 8.0);
-                p.circle_filled(badge_c, 7.5, crate::theme::active_palette().semantic_warn);
+                let badge_bg = tp.semantic_warn;
+                p.circle_filled(badge_c, 7.5, badge_bg);
                 p.text(
                     badge_c,
                     Align2::CENTER_CENTER,
                     format!("{cnt}"),
-                    FontId::monospace(11.0),
-                    Color32::from_rgb(0x10, 0x14, 0x20),
+                    FontId::monospace(crate::theme::scaled_px(11.0)),
+                    crate::theme::contrast_on(badge_bg),
                 );
             }
         }

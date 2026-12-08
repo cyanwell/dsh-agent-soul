@@ -9,15 +9,302 @@
 export const PROTOCOLS = Object.freeze(['openai', 'anthropic', 'gemini']);
 
 export const REASONING_EFFORT_LEVELS = Object.freeze(['off', 'low', 'medium', 'high', 'max']);
+export const CUSTOM_REASONING_EFFORT_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high', 'max', 'xhigh']);
+export const VALID_INPUT_MODALITIES = Object.freeze(['text', 'image', 'audio', 'pdf']);
+export const DEFAULT_CONTEXT_WINDOW_FALLBACK = 1048576;
 
-/** 归一化 5 档思考强度（off | low | medium | high | max），无效值返回空串。 */
+/** 归一化思考强度（off | minimal | low | medium | high | max | xhigh），无效值返回空串。 */
 export function normalizeReasoningEffort(raw) {
   if (raw === false || raw === 0) return 'off';
   const s = String(raw == null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
   if (s === 'none' || s === 'disabled' || s === 'false' || s === '0') return 'off';
-  if (REASONING_EFFORT_LEVELS.includes(s)) return s;
+  if (REASONING_EFFORT_LEVELS.includes(s) || CUSTOM_REASONING_EFFORT_LEVELS.includes(s)) return s;
   return '';
+}
+
+/** 归一化单个模型的自定义配置对象（兼容 string 与结构化对象，严格钳制范围）。 */
+export function normalizeModelOverrideEntry(raw, { maxIdLen = 160 } = {}) {
+  if (typeof raw === 'string') {
+    const id = raw.trim();
+    if (!id) return null;
+    if (id.length > maxIdLen || /[\r\n\0]/.test(id)) return { error: '模型名格式不合法或过长' };
+    return { id, hasCustomOverride: false };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = String(raw.id || raw.model || '').trim();
+  if (!id) return null;
+  if (id.length > maxIdLen || /[\r\n\0]/.test(id)) return { error: '模型名格式不合法或过长' };
+
+  const out = { id };
+  let hasCustom = false;
+
+  if (typeof raw.label === 'string' && raw.label.trim()) {
+    out.label = raw.label.trim().slice(0, 120);
+    hasCustom = true;
+  } else if (typeof raw.name === 'string' && raw.name.trim() && raw.name.trim() !== id) {
+    out.label = raw.name.trim().slice(0, 120);
+    hasCustom = true;
+  }
+
+  if (Array.isArray(raw.inputModalities)) {
+    const mods = [];
+    for (const m of raw.inputModalities) {
+      const k = String(m == null ? '' : m).trim().toLowerCase();
+      if (VALID_INPUT_MODALITIES.includes(k) && !mods.includes(k)) mods.push(k);
+    }
+    if (!mods.includes('text')) mods.unshift('text');
+    out.inputModalities = mods;
+    hasCustom = true;
+  } else if (typeof raw.supportsVision === 'boolean') {
+    out.inputModalities = raw.supportsVision ? ['text', 'image'] : ['text'];
+    hasCustom = true;
+  }
+
+  if (raw.contextWindow !== undefined && raw.contextWindow !== null && raw.contextWindow !== '') {
+    const cw = Math.floor(Number(raw.contextWindow));
+    if (Number.isFinite(cw) && cw >= 2048 && cw <= 10485760) {
+      out.contextWindow = cw;
+      hasCustom = true;
+    }
+  }
+
+  if (raw.maxTokens !== undefined && raw.maxTokens !== null && raw.maxTokens !== '') {
+    const mt = Math.floor(Number(raw.maxTokens));
+    if (Number.isFinite(mt) && mt >= 256 && mt <= 1048576) {
+      out.maxTokens = mt;
+      hasCustom = true;
+    }
+  }
+
+  if (typeof raw.supportsReasoning === 'boolean') {
+    out.supportsReasoning = raw.supportsReasoning;
+    hasCustom = true;
+  }
+
+  if (Array.isArray(raw.reasoningEfforts)) {
+    const effs = [];
+    for (const e of raw.reasoningEfforts) {
+      const ne = normalizeReasoningEffort(e);
+      if (ne && ne !== 'off' && !effs.includes(ne)) effs.push(ne);
+    }
+    out.reasoningEfforts = effs;
+    if (out.supportsReasoning === undefined) out.supportsReasoning = effs.length > 0;
+    hasCustom = true;
+  } else if (raw.reasoning && typeof raw.reasoning === 'object' && Array.isArray(raw.reasoning.efforts)) {
+    const effs = [];
+    for (const e of raw.reasoning.efforts) {
+      const ne = normalizeReasoningEffort(e);
+      if (ne && ne !== 'off' && !effs.includes(ne)) effs.push(ne);
+    }
+    out.reasoningEfforts = effs;
+    if (out.supportsReasoning === undefined) out.supportsReasoning = effs.length > 0;
+    hasCustom = true;
+  }
+
+  const rawDefEff = raw.defaultReasoningEffort !== undefined
+    ? raw.defaultReasoningEffort
+    : (raw.reasoning && typeof raw.reasoning === 'object' ? raw.reasoning.defaultEffort : undefined);
+  if (rawDefEff !== undefined && rawDefEff !== null && rawDefEff !== '') {
+    const defEff = normalizeReasoningEffort(rawDefEff);
+    if (defEff) {
+      out.defaultReasoningEffort = defEff;
+      hasCustom = true;
+    }
+  }
+
+  if (typeof raw.disableThinkingCompat === 'boolean') {
+    out.disableThinkingCompat = raw.disableThinkingCompat;
+    hasCustom = true;
+  }
+
+  out.hasCustomOverride = hasCustom;
+  return out;
+}
+
+/** 从上游 /models 单条原始 JSON 提取保守安全的 ModelProfile（未知视觉默认仅 ['text']）。 */
+export function extractUpstreamModelProfile(rawItem, providerId = '') {
+  if (typeof rawItem === 'string') {
+    const clean = rawItem.replace(/^models\//, '').trim();
+    if (!clean) return null;
+    const base = resolveStaticModelInfo(providerId, clean);
+    return {
+      id: clean,
+      label: base.name || clean,
+      inputModalities: Array.isArray(base.inputModalities) && base.inputModalities.length ? [...base.inputModalities] : ['text'],
+      supportsVision: Boolean(Array.isArray(base.inputModalities) && base.inputModalities.includes('image')),
+      contextWindow: Number(base.contextWindow) || DEFAULT_CONTEXT_WINDOW_FALLBACK,
+      contextWindowSource: base.contextWindowSource || 'default',
+      maxTokens: Number(base.maxTokens) || 4096,
+      supportsReasoning: Boolean(base.supportsReasoning || base.reasoning),
+      reasoningEfforts: (base.reasoning && Array.isArray(base.reasoning.efforts) && base.reasoning.efforts.length)
+        ? [...base.reasoning.efforts]
+        : (base.supportsReasoning ? ['low', 'medium', 'high'] : []),
+      defaultReasoningEffort: (base.reasoning && base.reasoning.defaultEffort) || (base.supportsReasoning ? 'medium' : 'off'),
+    };
+  }
+  if (!rawItem || typeof rawItem !== 'object') return null;
+  const rawId = String(rawItem.id || rawItem.name || rawItem.model || '').trim();
+  const clean = rawId.replace(/^models\//, '').trim();
+  if (!clean) return null;
+  const base = resolveStaticModelInfo(providerId, clean);
+
+  const pickPosInt = (...vals) => {
+    for (const v of vals) {
+      const n = Math.floor(Number(v));
+      if (Number.isFinite(n) && n >= 256 && n <= 10485760) return n;
+    }
+    return null;
+  };
+
+  const upCtx = pickPosInt(
+    rawItem.context_length,
+    rawItem.context_window,
+    rawItem.max_context_length,
+    rawItem.max_model_len,
+    rawItem.inputTokenLimit,
+    rawItem.input_token_limit,
+    rawItem.top_provider && rawItem.top_provider.context_length,
+  );
+  const upMaxOut = pickPosInt(
+    rawItem.max_output_tokens,
+    rawItem.max_completion_tokens,
+    rawItem.outputTokenLimit,
+    rawItem.output_token_limit,
+    rawItem.top_provider && rawItem.top_provider.max_completion_tokens,
+  );
+
+  let mods = null;
+  const rawMods = Array.isArray(rawItem.input_modalities)
+    ? rawItem.input_modalities
+    : (rawItem.architecture && Array.isArray(rawItem.architecture.input_modalities)
+        ? rawItem.architecture.input_modalities
+        : (Array.isArray(rawItem.modalities) ? rawItem.modalities : null));
+  if (rawMods && rawMods.length) {
+    mods = [];
+    for (const x of rawMods) {
+      const k = String(x || '').trim().toLowerCase();
+      if (VALID_INPUT_MODALITIES.includes(k) && !mods.includes(k)) mods.push(k);
+    }
+    if (!mods.includes('text')) mods.unshift('text');
+  } else if (typeof rawItem.architecture?.modality === 'string') {
+    const mStr = rawItem.architecture.modality.toLowerCase();
+    mods = mStr.includes('image') ? ['text', 'image'] : ['text'];
+  } else if (base.contextWindowSource === 'preset' && Array.isArray(base.inputModalities) && base.inputModalities.length) {
+    mods = [...base.inputModalities];
+  } else {
+    // DSH 保守安全原则：上游未明确声明视觉能力时默认 ['text']，由用户按需勾选开启
+    mods = ['text'];
+  }
+
+  const supportedParams = Array.isArray(rawItem.supported_parameters)
+    ? rawItem.supported_parameters.map((x) => String(x || '').toLowerCase())
+    : [];
+  const upReasoning = supportedParams.includes('reasoning')
+    || supportedParams.includes('reasoning_effort')
+    || supportedParams.includes('include_reasoning')
+    || Boolean(rawItem.supports_reasoning || rawItem.thinking);
+  const supportsReasoning = upReasoning || Boolean(base.supportsReasoning || base.reasoning);
+  const reasoningEfforts = (base.reasoning && Array.isArray(base.reasoning.efforts) && base.reasoning.efforts.length)
+    ? [...base.reasoning.efforts]
+    : (supportsReasoning ? ['low', 'medium', 'high'] : []);
+
+  const label = String(rawItem.displayName || rawItem.display_name || (rawItem.name && rawItem.name !== rawId ? rawItem.name : '') || base.name || clean).trim();
+
+  return {
+    id: clean,
+    label,
+    inputModalities: mods,
+    supportsVision: mods.includes('image'),
+    contextWindow: upCtx || Number(base.contextWindow) || DEFAULT_CONTEXT_WINDOW_FALLBACK,
+    contextWindowSource: upCtx ? 'upstream' : (base.contextWindowSource || 'default'),
+    maxTokens: upMaxOut || Number(base.maxTokens) || 4096,
+    supportsReasoning,
+    reasoningEfforts,
+    defaultReasoningEffort: (base.reasoning && base.reasoning.defaultEffort) || (supportsReasoning ? 'medium' : 'off'),
+  };
+}
+
+/** 合并「用户逐模型覆写 > 上游探测 > 静态预设 > 保守默认」产出完整模型能力对象。 */
+export function mergeModelProfile(baseInfo, userOverride = null, upstreamInfo = null) {
+  const base = baseInfo || {};
+  const up = upstreamInfo && typeof upstreamInfo === 'object' ? upstreamInfo : null;
+  const ov = userOverride && typeof userOverride === 'object' ? userOverride : null;
+
+  // 视觉模态：用户覆写 > 上游明确声明 > 预设静态声明 > 保守 ['text']
+  let inputModalities;
+  if (ov && Array.isArray(ov.inputModalities) && ov.inputModalities.length) {
+    inputModalities = [...ov.inputModalities];
+  } else if (up && Array.isArray(up.inputModalities) && up.inputModalities.length) {
+    inputModalities = [...up.inputModalities];
+  } else if (Array.isArray(base.inputModalities) && base.inputModalities.length) {
+    inputModalities = [...base.inputModalities];
+  } else {
+    inputModalities = ['text'];
+  }
+  if (!inputModalities.includes('text')) inputModalities.unshift('text');
+
+  let contextWindow = Number(base.contextWindow) || DEFAULT_CONTEXT_WINDOW_FALLBACK;
+  let contextWindowSource = base.contextWindowSource || 'default';
+  if (up && Number(up.contextWindow) >= 2048) {
+    contextWindow = Math.floor(Number(up.contextWindow));
+    contextWindowSource = 'upstream';
+  }
+  if (ov && Number(ov.contextWindow) >= 2048) {
+    contextWindow = Math.floor(Number(ov.contextWindow));
+    contextWindowSource = 'user';
+  }
+
+  let maxTokens = Number(base.maxTokens) || 4096;
+  if (up && Number(up.maxTokens) >= 256) maxTokens = Math.floor(Number(up.maxTokens));
+  if (ov && Number(ov.maxTokens) >= 256) maxTokens = Math.floor(Number(ov.maxTokens));
+
+  const baseSupportsReasoning = Boolean(base.supportsReasoning || base.reasoning);
+  const supportsReasoning = (ov && typeof ov.supportsReasoning === 'boolean')
+    ? ov.supportsReasoning
+    : ((up && typeof up.supportsReasoning === 'boolean') ? up.supportsReasoning : baseSupportsReasoning);
+
+  let reasoningEfforts;
+  if (!supportsReasoning) {
+    reasoningEfforts = [];
+  } else if (ov && Array.isArray(ov.reasoningEfforts) && ov.reasoningEfforts.length) {
+    reasoningEfforts = [...ov.reasoningEfforts];
+  } else if (up && Array.isArray(up.reasoningEfforts) && up.reasoningEfforts.length) {
+    reasoningEfforts = [...up.reasoningEfforts];
+  } else if (base.reasoning && Array.isArray(base.reasoning.efforts) && base.reasoning.efforts.length) {
+    reasoningEfforts = [...base.reasoning.efforts];
+  } else {
+    reasoningEfforts = ['low', 'medium', 'high', 'max'];
+  }
+
+  const defaultReasoningEffort = !supportsReasoning
+    ? 'off'
+    : (
+        (ov && ov.defaultReasoningEffort)
+        || (up && up.defaultReasoningEffort)
+        || (base.reasoning && base.reasoning.defaultEffort)
+        || (reasoningEfforts.includes('medium') ? 'medium' : (reasoningEfforts[0] || 'off'))
+      );
+
+  const label = (ov && ov.label) || (up && up.label) || base.name || base.id || '';
+  const disableThinkingCompat = Boolean(ov && ov.disableThinkingCompat);
+
+  return {
+    ...base,
+    name: label || base.id || 'custom-model',
+    label: label || base.id || 'custom-model',
+    inputModalities,
+    supportsVision: inputModalities.includes('image'),
+    contextWindow,
+    contextWindowSource,
+    maxTokens,
+    supportsReasoning,
+    reasoningEfforts,
+    defaultReasoningEffort,
+    reasoning: supportsReasoning ? { efforts: reasoningEfforts, defaultEffort: defaultReasoningEffort } : null,
+    disableThinkingCompat,
+    hasCustomOverride: Boolean(ov && ov.hasCustomOverride),
+  };
 }
 
 export const DEFAULT_BASE = Object.freeze({
@@ -264,6 +551,7 @@ export function resolveStaticModelInfo(providerId, modelId) {
       return {
         provider: preset.id,
         ...exact,
+        contextWindowSource: 'preset',
         supportsReasoning: exact.supportsReasoning !== undefined ? Boolean(exact.supportsReasoning) : Boolean(exact.reasoning),
         supportsCache: exact.supportsCache !== undefined ? Boolean(exact.supportsCache) : true,
       };
@@ -276,13 +564,14 @@ export function resolveStaticModelInfo(providerId, modelId) {
         return {
           provider: providerId || p.id,
           ...hit,
+          contextWindowSource: 'preset',
           supportsReasoning: hit.supportsReasoning !== undefined ? Boolean(hit.supportsReasoning) : Boolean(hit.reasoning),
           supportsCache: hit.supportsCache !== undefined ? Boolean(hit.supportsCache) : true,
         };
       }
     }
   }
-  // 未知自定义模型：按名称关键词仅给出安全启发式（vision 留空 null = 由宿主/默认策略决定）
+  // 未知自定义模型：按名称关键词仅给出安全启发式（vision 留空 null = 默认保守 ['text']，由用户勾选开启）
   const low = mKey.toLowerCase();
   const isDeepSeekV4 = /deepseek[-_/]?(?:v4|flash)/i.test(low);
   const deepSeekV4Name = isDeepSeekV4 ? resolveDeepSeekV4FriendlyName(mKey) : '';
@@ -293,7 +582,8 @@ export function resolveStaticModelInfo(providerId, modelId) {
     provider: String(providerId || 'custom'),
     id: mKey,
     name: deepSeekV4Name || mKey || 'custom-model',
-    contextWindow: isDeepSeekV4 ? 1048576 : 128000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW_FALLBACK,
+    contextWindowSource: 'default',
     maxTokens: isDeepSeekV4 ? 32768 : 4096,
     inputModalities: visionGuess,
     reasoning: isDeepSeekV4 ? { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' } : null,
@@ -345,12 +635,23 @@ export function listSelectableModels(config = {}, opts = {}) {
     const enabled = !spec || spec.enabled !== false;
     const configured = enabled && Boolean(baseUrl) && (hasKey || isLocalKeylessEndpoint(id, baseUrl));
     const modelIds = [];
+    const modelOverrides = {};
     const pushModel = (m) => {
-      const mid = typeof m === 'string' ? m.trim() : (m && m.id ? String(m.id).trim() : '');
-      if (mid && !modelIds.includes(mid)) modelIds.push(mid);
+      const parsed = normalizeModelOverrideEntry(m);
+      if (!parsed || parsed.error || !parsed.id) return;
+      if (!modelIds.includes(parsed.id)) modelIds.push(parsed.id);
+      if (parsed.hasCustomOverride) {
+        modelOverrides[parsed.id] = { ...(modelOverrides[parsed.id] || {}), ...parsed };
+      }
     };
     if (spec && spec.model) pushModel(spec.model);
     if (spec && Array.isArray(spec.models)) spec.models.forEach(pushModel);
+    if (spec && spec.modelOverrides && typeof spec.modelOverrides === 'object' && !Array.isArray(spec.modelOverrides)) {
+      for (const [mid, ov] of Object.entries(spec.modelOverrides)) {
+        if (!ov || typeof ov !== 'object') continue;
+        pushModel({ ...ov, id: ov.id || mid });
+      }
+    }
     if (preset && Array.isArray(preset.models)) preset.models.forEach((m) => pushModel(m.id));
 
     providerMap.set(id, {
@@ -361,6 +662,7 @@ export function listSelectableModels(config = {}, opts = {}) {
       enabled,
       configured,
       models: modelIds,
+      modelOverrides,
       defaultModel: String((spec && spec.model) || modelIds[0] || ''),
     });
   };
@@ -410,23 +712,34 @@ export function listSelectableModels(config = {}, opts = {}) {
       const key = prof.id + '/' + modelId;
       if (seen.has(key)) continue;
       seen.add(key);
-      const info = resolveStaticModelInfo(prof.id, modelId);
-      const supportsReasoning = Boolean(info.supportsReasoning || info.reasoning);
+      const staticInfo = resolveStaticModelInfo(prof.id, modelId);
+      const userOv = (prof.modelOverrides && prof.modelOverrides[modelId]) || null;
+      const info = mergeModelProfile(staticInfo, userOv, null);
+      const supportsReasoning = Boolean(info.supportsReasoning);
+      const effortsOut = supportsReasoning
+        ? (Array.isArray(info.reasoningEfforts) && info.reasoningEfforts.length ? ['off', ...info.reasoningEfforts.filter((e) => e !== 'off')] : [...REASONING_EFFORT_LEVELS])
+        : ['off'];
       out.push({
         id: key,
         provider: prof.id,
         providerName: prof.name,
         protocol: prof.protocol,
         model: modelId,
-        name: info.name || modelId,
+        name: info.label || modelId,
+        label: info.label || modelId,
         configured: prof.configured,
         active: prof.id === activeProvider && modelId === activeModel,
         supportsReasoning,
-        reasoningEfforts: supportsReasoning ? [...REASONING_EFFORT_LEVELS] : ['off'],
+        reasoningEfforts: effortsOut,
+        defaultReasoningEffort: info.defaultReasoningEffort || (supportsReasoning ? 'medium' : 'off'),
         supportsCache: Boolean(info.supportsCache),
-        contextWindow: Number(info.contextWindow) || 128000,
+        supportsVision: Boolean(info.supportsVision),
+        contextWindow: Number(info.contextWindow) || DEFAULT_CONTEXT_WINDOW_FALLBACK,
+        contextWindowSource: info.contextWindowSource || 'default',
         maxTokens: Number(info.maxTokens) || 4096,
         inputModalities: info.inputModalities || ['text'],
+        disableThinkingCompat: Boolean(info.disableThinkingCompat),
+        hasCustomOverride: Boolean(info.hasCustomOverride),
       });
     }
   }

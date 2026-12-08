@@ -189,6 +189,10 @@ export function needsAuth(pathname, method, req) {
   if ((p === '/api/notify' || p.indexOf('/api/notify/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
   // ★ 2026-12：Powertools —— GET（概览 / 事件 / 价格 / 实时）只读不设卡；POST 价格表会写盘，要 token
   if ((p === '/api/powertools' || p.indexOf('/api/powertools/') === 0) && m !== 'GET' && m !== 'HEAD') return true;
+  // ★ v2.5：版本更新 —— GET check / download-status 只读放行；POST download / apply 写盘或启动更新脚本，必须鉴权
+  if ((p === '/api/update' || p.indexOf('/api/update/') === 0) && isWriteMethod(m)) return true;
+  // ★ v2.5：对话区肺活量与一键优雅换气 —— GET /api/context/vitals 只读放行；POST /api/context/huanqi 写检查点帧，必须鉴权
+  if ((p === '/api/context' || p.indexOf('/api/context/') === 0) && isWriteMethod(m)) return true;
   // /api/ark/*（含 GET /api/ark/verify）统一纳入鉴权，防止无 token 探测本机目录
   if (p === '/api/ark' || p.indexOf('/api/ark/') === 0) return true;
   return false;

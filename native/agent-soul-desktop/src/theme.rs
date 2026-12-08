@@ -24,7 +24,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
@@ -53,7 +53,68 @@ pub fn font_family_serif() -> FontFamily {
     FontFamily::Name(FONT_FAMILY_SERIF.into())
 }
 
-/// 七曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
+/// 零锁排印字号缩放缓存（与 `ThemeOverrides::font_scale` 同步，供 `scaled_px` 每帧高频读取）。
+static ACTIVE_FONT_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// 零锁动效模式缓存（0=Full, 1=Reduced, 2=Off，供 `ui_motion` / `stage` 每帧零锁读取）。
+static ACTIVE_MOTION_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// 7 档语义排印角色（全仓统一经 `scaled_px` 响应 0.85x–1.35x 缩放）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FontRole {
+    /// 26.0px * scale（Hero / KPI 大数字）
+    Display,
+    /// 20.0px * scale（页头主标题，浅色自动走 Serif，深色走 Bold）
+    Title,
+    /// 16.0px * scale（分区 / 弹窗标题，Bold）
+    Subtitle,
+    /// 14.0px * scale（舒适正文，Proportional）
+    Body,
+    /// 12.5px * scale（按钮 / 次级说明，Proportional）
+    Caption,
+    /// 12.0px * scale（代码 / 遥测 / 延迟数字，Monospace）
+    Mono,
+    /// 11.0px * scale（徽章 / 键帽 / 极小注脚，受下限 9.5px 保护）
+    Micro,
+}
+
+#[inline]
+pub fn font_scale() -> f32 {
+    let raw = f32::from_bits(ACTIVE_FONT_SCALE.load(Ordering::Relaxed));
+    if raw.is_finite() {
+        raw.clamp(0.85, 1.35)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+pub fn scaled_px(base_px: f32) -> f32 {
+    (base_px * font_scale()).clamp(9.5, 42.0)
+}
+
+#[allow(dead_code)]
+pub fn font_id(ctx: &egui::Context, role: FontRole) -> FontId {
+    let tp = active_palette();
+    match role {
+        FontRole::Display => FontId::new(scaled_px(type_scale::HERO), bold_family_for(ctx)),
+        FontRole::Title => FontId::new(
+            scaled_px(type_scale::TITLE),
+            if tp.is_light {
+                serif_family_for(ctx)
+            } else {
+                bold_family_for(ctx)
+            },
+        ),
+        FontRole::Subtitle => FontId::new(scaled_px(type_scale::SUBTITLE), bold_family_for(ctx)),
+        FontRole::Body => FontId::proportional(scaled_px(type_scale::BODY)),
+        FontRole::Caption => FontId::proportional(scaled_px(type_scale::CAPTION)),
+        FontRole::Mono => FontId::monospace(scaled_px(12.0)),
+        FontRole::Micro => FontId::proportional(scaled_px(type_scale::MICRO)),
+    }
+}
+
+/// 八曜旗舰主题专属舞台视觉仪轨风格枚举（驱动 `soul_gfx::stage_widgets`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StageWidgetStyle {
     /// 04 深海鲸歌：实时声呐波形 + 80K 三水位深度标尺
@@ -74,7 +135,7 @@ pub enum StageWidgetStyle {
     StarcatConstellation,
 }
 
-/// AgentSoulNative 七曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
+/// AgentSoulNative 八曜旗舰主题枚举（默认 `AbyssalBiolume` 开源大肥鱼，100% 向后兼容旧版 JSON 配置名）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ThemeId {
     /// 04 · 深海鲸歌 · 生物荧光（全网开源默认旗舰 · 大肥鱼主场）
@@ -626,9 +687,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(8, 23, 38, 168),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(11, 28, 46, 194),
                 bg_tray: Color32::from_rgba_unmultiplied(5, 14, 25, 224),
-                hairline: Color32::from_rgb(0x1B, 0x3A, 0x5A),
+                hairline: Color32::from_rgb(0x21, 0x45, 0x69),
                 specular_rim: Color32::from_rgb(0xDA, 0xF5, 0xFF),
-                border_glass: Color32::from_rgb(0x1B, 0x3A, 0x5A),
+                border_glass: Color32::from_rgb(0x21, 0x45, 0x69),
                 border_glow: Color32::from_rgba_unmultiplied(44, 230, 216, 138),
                 accent_primary: Color32::from_rgb(0x2C, 0xE6, 0xD8),   // 生物荧光青
                 accent_secondary: Color32::from_rgb(0x54, 0xAC, 0xFF), // 深海电光蓝
@@ -639,7 +700,7 @@ impl ThemeId {
                 semantic_err: Color32::from_rgb(0xFF, 0x82, 0x88),
                 semantic_info: Color32::from_rgb(0x5A, 0xB0, 0xFF),
                 semantic_accent_soft: Color32::from_rgba_unmultiplied(44, 230, 216, 36),
-                seal_red: Color32::from_rgb(0xF0, 0x76, 0x6A),
+                seal_red: Color32::from_rgb(0xFF, 0x8A, 0x80),
                 decor_seal: Color32::from_rgb(0xEB, 0xC2, 0x78),
                 decor_bookmark_primary: Color32::from_rgb(0x2C, 0xE6, 0xD8),
                 decor_bookmark_secondary: Color32::from_rgb(0x3A, 0x9C, 0xFF),
@@ -648,7 +709,7 @@ impl ThemeId {
                 code_text: Color32::from_rgb(0xE0, 0xF2, 0xFF),
                 text_primary: Color32::from_rgb(0xEF, 0xF7, 0xFF),
                 text_secondary: Color32::from_rgb(0xA4, 0xC6, 0xE4),
-                text_muted: Color32::from_rgb(0x76, 0x9B, 0xBF),
+                text_muted: Color32::from_rgb(0x8C, 0xB2, 0xD6),
                 is_light: false,
                 use_chamfer: false,
                 chamfer_px: 0.0,
@@ -681,9 +742,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(16, 20, 24, 204),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(20, 25, 31, 222),
                 bg_tray: Color32::from_rgba_unmultiplied(9, 12, 15, 236),
-                hairline: Color32::from_rgb(0x28, 0x31, 0x3B),
+                hairline: Color32::from_rgb(0x32, 0x3E, 0x4A),
                 specular_rim: Color32::from_rgb(0xE8, 0xF4, 0xF2),
-                border_glass: Color32::from_rgb(0x28, 0x31, 0x3B),
+                border_glass: Color32::from_rgb(0x32, 0x3E, 0x4A),
                 border_glow: Color32::from_rgba_unmultiplied(28, 229, 168, 140),
                 accent_primary: Color32::from_rgb(0x1C, 0xE5, 0xA8),   // 翡翠棱镜青
                 accent_secondary: Color32::from_rgb(0x69, 0xB4, 0xFF), // 战术冷电蓝
@@ -694,7 +755,7 @@ impl ThemeId {
                 semantic_err: Color32::from_rgb(0xFF, 0x6B, 0x78),
                 semantic_info: Color32::from_rgb(0x69, 0xB4, 0xFF),
                 semantic_accent_soft: Color32::from_rgba_unmultiplied(28, 229, 168, 32),
-                seal_red: Color32::from_rgb(0xF2, 0x49, 0x57),
+                seal_red: Color32::from_rgb(0xFF, 0x7B, 0x87),
                 decor_seal: Color32::from_rgb(0xF2, 0x49, 0x57),
                 decor_bookmark_primary: Color32::from_rgb(0x1C, 0xE5, 0xA8),
                 decor_bookmark_secondary: Color32::from_rgb(0xF5, 0x9E, 0x3D),
@@ -703,7 +764,7 @@ impl ThemeId {
                 code_text: Color32::from_rgb(0xE4, 0xEE, 0xF4),
                 text_primary: Color32::from_rgb(0xF2, 0xF5, 0xF8),
                 text_secondary: Color32::from_rgb(0xAA, 0xB4, 0xC0),
-                text_muted: Color32::from_rgb(0x7E, 0x88, 0x96),
+                text_muted: Color32::from_rgb(0x92, 0x9E, 0xAD),
                 is_light: false,
                 use_chamfer: true,
                 chamfer_px: 8.0,
@@ -737,9 +798,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(12, 18, 32, 148),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(15, 22, 38, 178),
                 bg_tray: Color32::from_rgba_unmultiplied(8, 12, 23, 210),
-                hairline: Color32::from_rgb(0x24, 0x32, 0x4E),
+                hairline: Color32::from_rgb(0x2E, 0x40, 0x63),
                 specular_rim: Color32::from_rgb(0xE2, 0xEE, 0xFF),
-                border_glass: Color32::from_rgb(0x24, 0x32, 0x4E),
+                border_glass: Color32::from_rgb(0x2E, 0x40, 0x63),
                 border_glow: Color32::from_rgba_unmultiplied(107, 184, 255, 140),
                 accent_primary: Color32::from_rgb(0x6B, 0xB8, 0xFF),   // 冰蝶蓝
                 accent_secondary: Color32::from_rgb(0xA9, 0x8C, 0xFF), // 星纱紫
@@ -759,7 +820,7 @@ impl ThemeId {
                 code_text: Color32::from_rgb(0xDC, 0xEA, 0xFF),
                 text_primary: Color32::from_rgb(0xEE, 0xF3, 0xFF),
                 text_secondary: Color32::from_rgb(0xA8, 0xB7, 0xD8),
-                text_muted: Color32::from_rgb(0x7C, 0x8D, 0xB2),
+                text_muted: Color32::from_rgb(0x8F, 0xA2, 0xC9),
                 is_light: false,
                 use_chamfer: false,
                 chamfer_px: 0.0,
@@ -848,9 +909,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(252, 249, 243, 242),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(254, 252, 248, 250),
                 bg_tray: Color32::from_rgba_unmultiplied(236, 230, 219, 244),
-                hairline: Color32::from_rgb(0xD4, 0xCC, 0xBE),
+                hairline: Color32::from_rgb(0xC6, 0xBB, 0xA8),
                 specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                border_glass: Color32::from_rgb(0xD0, 0xC8, 0xBA),
+                border_glass: Color32::from_rgb(0xC2, 0xB6, 0xA3),
                 border_glow: Color32::from_rgba_unmultiplied(62, 117, 94, 122),
                 accent_primary: Color32::from_rgb(0x24, 0x5F, 0x4A),   // 深鼠尾草绿 (>= 5.9:1)
                 accent_secondary: Color32::from_rgb(0x6E, 0x47, 0x26), // 烘焙胡桃木 (>= 6.4:1)
@@ -903,9 +964,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(13, 18, 40, 176),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(16, 23, 48, 200),
                 bg_tray: Color32::from_rgba_unmultiplied(8, 12, 27, 228),
-                hairline: Color32::from_rgb(0x3B, 0x38, 0x56),
+                hairline: Color32::from_rgb(0x3F, 0x3D, 0x5E),
                 specular_rim: Color32::from_rgb(0xF6, 0xE6, 0xC2),     // 香槟星辉迎光边
-                border_glass: Color32::from_rgb(0x46, 0x3F, 0x5C),
+                border_glass: Color32::from_rgb(0x4A, 0x44, 0x66),
                 border_glow: Color32::from_rgba_unmultiplied(228, 195, 128, 142),
                 accent_primary: Color32::from_rgb(0xE4, 0xC3, 0x80),   // 香槟星金 (>= 9.5:1)
                 accent_secondary: Color32::from_rgb(0x52, 0xC7, 0xFF), // 量子冰蓝 (>= 8.8:1)
@@ -916,7 +977,7 @@ impl ThemeId {
                 semantic_err: Color32::from_rgb(0xFF, 0x85, 0x8E),
                 semantic_info: Color32::from_rgb(0x52, 0xC7, 0xFF),
                 semantic_accent_soft: Color32::from_rgba_unmultiplied(228, 195, 128, 34),
-                seal_red: Color32::from_rgb(0xEE, 0x76, 0x7A),
+                seal_red: Color32::from_rgb(0xFF, 0x88, 0x90),
                 decor_seal: Color32::from_rgb(0xE4, 0xC3, 0x80),
                 decor_bookmark_primary: Color32::from_rgb(0xE4, 0xC3, 0x80),
                 decor_bookmark_secondary: Color32::from_rgb(0x52, 0xC7, 0xFF),
@@ -925,7 +986,7 @@ impl ThemeId {
                 code_text: Color32::from_rgb(0xEA, 0xEE, 0xFF),
                 text_primary: Color32::from_rgb(0xF2, 0xF4, 0xFF),
                 text_secondary: Color32::from_rgb(0xAE, 0xB9, 0xDC),
-                text_muted: Color32::from_rgb(0x80, 0x8C, 0xB5),
+                text_muted: Color32::from_rgb(0x96, 0xA4, 0xCE),
                 is_light: false,
                 use_chamfer: true,
                 chamfer_px: 6.0,
@@ -955,12 +1016,12 @@ impl ThemeId {
                 bg_elevated: Color32::from_rgb(0x29, 0x20, 0x36),
                 bg_input: Color32::from_rgb(0x19, 0x13, 0x22),
                 bg_chrome: Color32::from_rgba_unmultiplied(24, 18, 33, 236),
-                bg_glass: Color32::from_rgba_unmultiplied(31, 24, 41, 168),
-                bg_glass_strong: Color32::from_rgba_unmultiplied(37, 28, 49, 194),
+                bg_glass: Color32::from_rgba_unmultiplied(31, 24, 41, 182),
+                bg_glass_strong: Color32::from_rgba_unmultiplied(37, 28, 49, 198),
                 bg_tray: Color32::from_rgba_unmultiplied(20, 15, 28, 224),
-                hairline: Color32::from_rgb(0x48, 0x37, 0x59),
+                hairline: Color32::from_rgb(0x51, 0x3F, 0x64),
                 specular_rim: Color32::from_rgb(0xFF, 0xE6, 0xCF),     // 夕阳金霞迎光边
-                border_glass: Color32::from_rgb(0x4C, 0x39, 0x5C),
+                border_glass: Color32::from_rgb(0x55, 0x42, 0x68),
                 border_glow: Color32::from_rgba_unmultiplied(244, 155, 96, 138),
                 accent_primary: Color32::from_rgb(0xF4, 0x9B, 0x60),   // 落日橘金琥珀 (>= 7.1:1)
                 accent_secondary: Color32::from_rgb(0xC4, 0xA1, 0xF5), // 暮云薰衣紫 (>= 7.0:1)
@@ -971,7 +1032,7 @@ impl ThemeId {
                 semantic_err: Color32::from_rgb(0xFF, 0x8C, 0x8C),
                 semantic_info: Color32::from_rgb(0x82, 0xBE, 0xFF),
                 semantic_accent_soft: Color32::from_rgba_unmultiplied(244, 155, 96, 38),
-                seal_red: Color32::from_rgb(0xF4, 0x7E, 0x78),
+                seal_red: Color32::from_rgb(0xFF, 0x90, 0x8A),
                 decor_seal: Color32::from_rgb(0xF0, 0x94, 0x58),
                 decor_bookmark_primary: Color32::from_rgb(0xF4, 0x9B, 0x60),
                 decor_bookmark_secondary: Color32::from_rgb(0xC4, 0xA1, 0xF5),
@@ -980,7 +1041,7 @@ impl ThemeId {
                 code_text: Color32::from_rgb(0xFB, 0xEC, 0xE1),
                 text_primary: Color32::from_rgb(0xFD, 0xF4, 0xEC),     // 暖霞白 (~14:1)
                 text_secondary: Color32::from_rgb(0xD5, 0xC2, 0xD1),   // 柔暮粉灰 (>= 8.8:1)
-                text_muted: Color32::from_rgb(0xA3, 0x8F, 0xA8),
+                text_muted: Color32::from_rgb(0xB9, 0xA6, 0xBF),
                 is_light: false,
                 use_chamfer: false,
                 chamfer_px: 0.0,
@@ -1012,9 +1073,9 @@ impl ThemeId {
                 bg_glass: Color32::from_rgba_unmultiplied(11, 16, 36, 174),
                 bg_glass_strong: Color32::from_rgba_unmultiplied(15, 22, 48, 206),
                 bg_tray: Color32::from_rgba_unmultiplied(8, 12, 28, 226),
-                hairline: Color32::from_rgb(0x2A, 0x34, 0x5C),
+                hairline: Color32::from_rgb(0x31, 0x3D, 0x6B),
                 specular_rim: Color32::from_rgb(0xF6, 0xEC, 0xFF),
-                border_glass: Color32::from_rgb(0x2E, 0x3A, 0x66),
+                border_glass: Color32::from_rgb(0x36, 0x43, 0x73),
                 border_glow: Color32::from_rgba_unmultiplied(245, 154, 194, 140),
                 accent_primary: Color32::from_rgb(0xF6, 0xC8, 0x6E),   // 异色瞳星辉金
                 accent_secondary: Color32::from_rgb(0xF5, 0x9A, 0xC2), // 异色瞳蔷薇粉
@@ -1144,10 +1205,191 @@ impl ThemeOverrides {
     }
 }
 
+impl ThemePalette {
+    /// 统一交互芯片圆角半径：切角(3/4) / 宣纸(4) / 温室(6) / 玻璃(10)，消灭胖圆药丸串味。
+    #[inline]
+    pub fn chip_radius(&self) -> u8 {
+        if self.use_chamfer {
+            if self.chamfer_corners[0] >= 5.5 {
+                4
+            } else {
+                3
+            }
+        } else if self.card_radius <= 8.0 {
+            4
+        } else if self.card_radius <= 13.0 {
+            6
+        } else {
+            10
+        }
+    }
+
+    /// 统一语义徽章圆角半径：切角(2/4) / 宣纸(3) / 温室(5) / 玻璃(9)。
+    #[inline]
+    pub fn badge_radius(&self) -> u8 {
+        if self.use_chamfer {
+            if self.chamfer_corners[0] >= 5.5 {
+                4
+            } else {
+                2
+            }
+        } else if self.card_radius <= 8.0 {
+            3
+        } else if self.card_radius <= 13.0 {
+            5
+        } else {
+            9
+        }
+    }
+
+    /// 240ms 主题切换全量色板线性插值（非预乘 sRGB 四通道 + 连续几何浮点 + 离散布尔中点翻面）。
+    pub fn lerp(from: &Self, to: &Self, t: f32) -> Self {
+        let k = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if k <= 0.0001 {
+            return *from;
+        }
+        if k >= 0.9999 {
+            return *to;
+        }
+        let inv = 1.0 - k;
+        let lc = |a: Color32, b: Color32| -> Color32 {
+            let [ar, ag, ab, aa] = a.to_srgba_unmultiplied();
+            let [br, bg, bb, ba] = b.to_srgba_unmultiplied();
+            Color32::from_rgba_unmultiplied(
+                (ar as f32 * inv + br as f32 * k).round() as u8,
+                (ag as f32 * inv + bg as f32 * k).round() as u8,
+                (ab as f32 * inv + bb as f32 * k).round() as u8,
+                (aa as f32 * inv + ba as f32 * k).round() as u8,
+            )
+        };
+        let lf = |a: f32, b: f32| -> f32 { a * inv + b * k };
+        let half = k >= 0.5;
+        Self {
+            id: if half { to.id } else { from.id },
+            surface_0: lc(from.surface_0, to.surface_0),
+            surface_1: lc(from.surface_1, to.surface_1),
+            surface_2: lc(from.surface_2, to.surface_2),
+            surface_3: lc(from.surface_3, to.surface_3),
+            surface_4: lc(from.surface_4, to.surface_4),
+            bg_void: lc(from.bg_void, to.bg_void),
+            bg_deep: lc(from.bg_deep, to.bg_deep),
+            bg_card: lc(from.bg_card, to.bg_card),
+            bg_elevated: lc(from.bg_elevated, to.bg_elevated),
+            bg_input: lc(from.bg_input, to.bg_input),
+            bg_chrome: lc(from.bg_chrome, to.bg_chrome),
+            bg_glass: lc(from.bg_glass, to.bg_glass),
+            bg_glass_strong: lc(from.bg_glass_strong, to.bg_glass_strong),
+            bg_tray: lc(from.bg_tray, to.bg_tray),
+            hairline: lc(from.hairline, to.hairline),
+            specular_rim: lc(from.specular_rim, to.specular_rim),
+            border_glass: lc(from.border_glass, to.border_glass),
+            border_glow: lc(from.border_glow, to.border_glow),
+            accent_primary: lc(from.accent_primary, to.accent_primary),
+            accent_secondary: lc(from.accent_secondary, to.accent_secondary),
+            accent_highlight: lc(from.accent_highlight, to.accent_highlight),
+            accent_warm: lc(from.accent_warm, to.accent_warm),
+            semantic_ok: lc(from.semantic_ok, to.semantic_ok),
+            semantic_warn: lc(from.semantic_warn, to.semantic_warn),
+            semantic_err: lc(from.semantic_err, to.semantic_err),
+            semantic_info: lc(from.semantic_info, to.semantic_info),
+            semantic_accent_soft: lc(from.semantic_accent_soft, to.semantic_accent_soft),
+            seal_red: lc(from.seal_red, to.seal_red),
+            decor_seal: lc(from.decor_seal, to.decor_seal),
+            decor_bookmark_primary: lc(from.decor_bookmark_primary, to.decor_bookmark_primary),
+            decor_bookmark_secondary: lc(
+                from.decor_bookmark_secondary,
+                to.decor_bookmark_secondary,
+            ),
+            decor_double_rim: lc(from.decor_double_rim, to.decor_double_rim),
+            code_bg: lc(from.code_bg, to.code_bg),
+            code_text: lc(from.code_text, to.code_text),
+            text_primary: lc(from.text_primary, to.text_primary),
+            text_secondary: lc(from.text_secondary, to.text_secondary),
+            text_muted: lc(from.text_muted, to.text_muted),
+            is_light: if half { to.is_light } else { from.is_light },
+            use_chamfer: if half {
+                to.use_chamfer
+            } else {
+                from.use_chamfer
+            },
+            chamfer_px: lf(from.chamfer_px, to.chamfer_px),
+            chamfer_corners: [
+                lf(from.chamfer_corners[0], to.chamfer_corners[0]),
+                lf(from.chamfer_corners[1], to.chamfer_corners[1]),
+                lf(from.chamfer_corners[2], to.chamfer_corners[2]),
+                lf(from.chamfer_corners[3], to.chamfer_corners[3]),
+            ],
+            card_radius: lf(from.card_radius, to.card_radius),
+            border_width: lf(from.border_width, to.border_width),
+            double_border_inset: lf(from.double_border_inset, to.double_border_inset),
+            glass_refraction: lf(from.glass_refraction, to.glass_refraction),
+            noise_amount: lf(from.noise_amount, to.noise_amount),
+            floating_island_chrome: if half {
+                to.floating_island_chrome
+            } else {
+                from.floating_island_chrome
+            },
+            ambient_mult: [
+                lf(from.ambient_mult[0], to.ambient_mult[0]),
+                lf(from.ambient_mult[1], to.ambient_mult[1]),
+                lf(from.ambient_mult[2], to.ambient_mult[2]),
+            ],
+            ambient_screen: [
+                lf(from.ambient_screen[0], to.ambient_screen[0]),
+                lf(from.ambient_screen[1], to.ambient_screen[1]),
+                lf(from.ambient_screen[2], to.ambient_screen[2]),
+            ],
+        }
+    }
+}
+
 static ACTIVE_THEME_OVERRIDES: OnceLock<RwLock<ThemeOverrides>> = OnceLock::new();
+static ACTIVE_RENDER_PALETTE: OnceLock<RwLock<Option<ThemePalette>>> = OnceLock::new();
 
 fn overrides_lock() -> &'static RwLock<ThemeOverrides> {
     ACTIVE_THEME_OVERRIDES.get_or_init(|| RwLock::new(ThemeOverrides::default()))
+}
+
+fn render_palette_lock() -> &'static RwLock<Option<ThemePalette>> {
+    ACTIVE_RENDER_PALETTE.get_or_init(|| RwLock::new(None))
+}
+
+#[inline]
+fn motion_mode_to_u8(m: MotionMode) -> u8 {
+    match m {
+        MotionMode::Full => 0,
+        MotionMode::Reduced => 1,
+        MotionMode::Off => 2,
+    }
+}
+
+#[inline]
+pub fn active_motion_mode() -> MotionMode {
+    match ACTIVE_MOTION_MODE.load(Ordering::Relaxed) {
+        1 => MotionMode::Reduced,
+        2 => MotionMode::Off,
+        _ => MotionMode::Full,
+    }
+}
+
+/// 仅供测试或瞬时状态切换直接同步动效模式缓存。
+#[allow(dead_code)]
+pub fn set_active_motion_mode(mode: MotionMode) {
+    ACTIVE_MOTION_MODE.store(motion_mode_to_u8(mode), Ordering::Relaxed);
+    if let Ok(mut g) = overrides_lock().write() {
+        g.motion_mode = mode;
+    }
+}
+
+/// 供 240ms 主题平滑插值期间写入当前帧混合色板；收敛后传入 `None` 还原常规读取。
+pub fn set_render_palette_override(palette: Option<ThemePalette>) {
+    if let Ok(mut g) = render_palette_lock().write() {
+        *g = palette;
+    }
 }
 
 pub fn active_theme_overrides() -> ThemeOverrides {
@@ -1159,6 +1401,8 @@ pub fn active_theme_overrides() -> ThemeOverrides {
 
 pub fn set_active_theme_overrides(overrides: ThemeOverrides) {
     let clean = overrides.sanitized();
+    ACTIVE_FONT_SCALE.store(clean.font_scale.to_bits(), Ordering::Relaxed);
+    ACTIVE_MOTION_MODE.store(motion_mode_to_u8(clean.motion_mode), Ordering::Relaxed);
     if let Ok(mut g) = overrides_lock().write() {
         *g = clean;
     }
@@ -1289,6 +1533,11 @@ pub fn active_theme() -> ThemeId {
 }
 
 pub fn active_palette() -> ThemePalette {
+    if let Ok(g) = render_palette_lock().read() {
+        if let Some(blended) = *g {
+            return blended;
+        }
+    }
     effective_palette_for(active_theme(), &active_theme_overrides())
 }
 
@@ -1324,9 +1573,22 @@ pub fn wcag_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// 统一实心填充背景上的高对比度反色前景色选择（数学保证总是取 WCAG 对比度更高的一侧）。
+#[inline]
+pub fn contrast_on(bg: Color32) -> Color32 {
+    const DARK_INK: Color32 = Color32::from_rgb(0x0B, 0x10, 0x12);
+    const LIGHT_INK: Color32 = Color32::from_rgb(0xF8, 0xFA, 0xFC);
+    if wcag_contrast_ratio(DARK_INK, bg) >= wcag_contrast_ratio(LIGHT_INK, bg) {
+        DARK_INK
+    } else {
+        LIGHT_INK
+    }
+}
+
 /// 强制 WCAG 2.1 自动对比度门禁校验：
-/// 遍历全部 **7 套旗舰主题**的所有 `(text_primary, text_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, accent_primary)`
-/// 在 `(surface_0, surface_1, surface_2)` 上，全部必须 `>= 4.5:1`，且主正文 `text_primary` 必须 `>= 7.0:1`。
+/// 遍历全部 **8 套旗舰主题**的所有 `(text_primary, text_secondary, text_muted, accent_primary, accent_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, seal_red)`
+/// 在 `(surface_0, surface_1, surface_2, surface_3, surface_4)` 上全部必须 `>= 4.5:1`（`text_primary >= 7.0:1`），
+/// 且 `code_text / code_bg >= 7.0:1`、`hairline / surface_1 >= 1.65:1`。
 pub fn verify_all_themes_wcag_compliance() -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     for theme in ThemeId::ALL {
@@ -1335,15 +1597,20 @@ pub fn verify_all_themes_wcag_compliance() -> Result<(), Vec<String>> {
             ("surface_0", tp.surface_0),
             ("surface_1", tp.surface_1),
             ("surface_2", tp.surface_2),
+            ("surface_3", tp.surface_3),
+            ("surface_4", tp.surface_4),
         ];
         let foregrounds = [
             ("text_primary", tp.text_primary, 7.0_f32),
             ("text_secondary", tp.text_secondary, 4.5_f32),
+            ("text_muted", tp.text_muted, 4.5_f32),
+            ("accent_primary", tp.accent_primary, 4.5_f32),
+            ("accent_secondary", tp.accent_secondary, 4.5_f32),
             ("semantic_ok", tp.semantic_ok, 4.5_f32),
             ("semantic_warn", tp.semantic_warn, 4.5_f32),
             ("semantic_err", tp.semantic_err, 4.5_f32),
             ("semantic_info", tp.semantic_info, 4.5_f32),
-            ("accent_primary", tp.accent_primary, 4.5_f32),
+            ("seal_red", tp.seal_red, 4.5_f32),
         ];
         for (s_name, bg) in surfaces {
             for (f_name, fg, min_ratio) in foregrounds {
@@ -1355,6 +1622,20 @@ pub fn verify_all_themes_wcag_compliance() -> Result<(), Vec<String>> {
                     ));
                 }
             }
+        }
+        let code_ratio = wcag_contrast_ratio(tp.code_text, tp.code_bg);
+        if code_ratio < 7.0 {
+            violations.push(format!(
+                "{:?} code_text on code_bg: contrast {code_ratio:.2}:1 < 7.0:1",
+                theme
+            ));
+        }
+        let hairline_ratio = wcag_contrast_ratio(tp.hairline, tp.surface_1);
+        if hairline_ratio < 1.65 {
+            violations.push(format!(
+                "{:?} hairline on surface_1: contrast {hairline_ratio:.2}:1 < 1.65:1",
+                theme
+            ));
         }
     }
     if violations.is_empty() {
@@ -1872,7 +2153,7 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> FontLoadReport {
     report
 }
 
-/// 主题自适应玻璃卡片容器（自动跟随七曜色板与切角圆角语义）。
+/// 主题自适应玻璃卡片容器（自动跟随八曜色板与切角圆角语义）。
 pub fn glass_card_frame(accent: Option<Color32>) -> Frame {
     let tp = active_palette();
     let stroke_color = accent
@@ -1907,7 +2188,7 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         if tp.is_light { 238 } else { 218 },
     );
     let border = palette::with_alpha(color, if tp.is_light { 138 } else { 118 });
-    let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 20 });
+    let cr = CornerRadius::same(tp.badge_radius());
     Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
@@ -1917,13 +2198,13 @@ pub fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
             let fam = bold_family_for(ui.ctx());
             ui.label(
                 egui::RichText::new(text)
-                    .font(FontId::new(type_scale::MICRO, fam))
+                    .font(FontId::new(scaled_px(type_scale::MICRO), fam))
                     .color(color),
             );
         });
 }
 
-/// 渲染 KPI 磁贴（严格对齐 6 档排印与真 Bold 字重）。
+/// 渲染 KPI 磁贴（严格对齐 6 档排印与真 Bold 字重，响应 `font_scale`）。
 pub fn metric_tile(
     ui: &mut egui::Ui,
     title: &str,
@@ -1937,25 +2218,28 @@ pub fn metric_tile(
         ui.vertical(|ui| {
             ui.label(
                 egui::RichText::new(title)
-                    .size(type_scale::MICRO)
+                    .size(scaled_px(type_scale::MICRO))
                     .color(tp.text_muted),
             );
             ui.add_space(4.0);
             let fam = bold_family_for(ui.ctx());
             ui.label(
                 egui::RichText::new(value)
-                    .font(FontId::new(type_scale::TITLE, fam))
+                    .font(FontId::new(scaled_px(type_scale::TITLE), fam))
                     .color(accent),
             );
             ui.add_space(3.0);
             ui.label(
                 egui::RichText::new(subtitle)
-                    .size(type_scale::MICRO)
+                    .size(scaled_px(type_scale::MICRO))
                     .color(tp.text_secondary),
             );
         });
     });
 }
+
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -2036,6 +2320,9 @@ mod tests {
 
     #[test]
     fn theme_overrides_sanitize_effective_palette_and_font_scale() {
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dirty = ThemeOverrides {
             palette_theme_id: Some(ThemeId::GeminiStarcat),
             backdrop_mode: BackdropMode::Ambient,
@@ -2125,5 +2412,78 @@ mod tests {
             ThemeId::GeminiStarcat.widget_style(),
             StageWidgetStyle::StarcatConstellation
         );
+    }
+
+    #[test]
+    fn theme_palette_lerp_and_contrast_on_are_accurate() {
+        let dark = ThemeId::ObsidianPrism.palette();
+        let light = ThemeId::NeoCeladonEditorial.palette();
+
+        let p0 = ThemePalette::lerp(&dark, &light, 0.0);
+        assert_eq!(p0.surface_0, dark.surface_0);
+        assert!(!p0.is_light);
+        assert!(p0.use_chamfer);
+
+        let p1 = ThemePalette::lerp(&dark, &light, 1.0);
+        assert_eq!(p1.surface_0, light.surface_0);
+        assert!(p1.is_light);
+        assert!(!p1.use_chamfer);
+
+        let mid = ThemePalette::lerp(&dark, &light, 0.5);
+        assert!(mid.is_light);
+        assert!(mid.surface_0.r() > dark.surface_0.r() && mid.surface_0.r() < light.surface_0.r());
+        assert!((mid.card_radius - 3.0).abs() < 0.05);
+
+        // 验证 contrast_on 在全部 8 主题的语义色上均 >= 4.5:1
+        for t in ThemeId::ALL {
+            let tp = t.palette();
+            for bg in [
+                tp.accent_primary,
+                tp.accent_secondary,
+                tp.semantic_ok,
+                tp.semantic_warn,
+                tp.semantic_err,
+                tp.seal_red,
+            ] {
+                let fg = contrast_on(bg);
+                let ratio = wcag_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{:?}: contrast_on({bg:?}) returned {fg:?} with ratio {ratio:.2}:1 < 4.5:1",
+                    t
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn font_scale_bounds_and_roles_scale_monotonically() {
+        let _guard = TEST_GLOBAL_THEME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = active_theme_overrides();
+        let ctx = egui::Context::default();
+        let mut ov = prev.clone();
+
+        ov.font_scale = 0.50; // 低于下限应钳制到 0.85
+        set_active_theme_overrides(ov.clone());
+        assert!((font_scale() - 0.85).abs() < 1e-4);
+        let s_min = scaled_px(type_scale::BODY);
+        let micro_min = scaled_px(type_scale::MICRO);
+        assert!(micro_min >= 9.5, "micro font must obey 9.5px floor: {micro_min}");
+
+        ov.font_scale = 1.00;
+        set_active_theme_overrides(ov.clone());
+        let s_mid = scaled_px(type_scale::BODY);
+
+        ov.font_scale = 1.90; // 高于上限应钳制到 1.35
+        set_active_theme_overrides(ov);
+        assert!((font_scale() - 1.35).abs() < 1e-4);
+        let s_max = scaled_px(type_scale::BODY);
+
+        assert!(s_min < s_mid && s_mid < s_max, "{s_min} < {s_mid} < {s_max}");
+        assert!(font_id(&ctx, FontRole::Display).size > font_id(&ctx, FontRole::Body).size);
+
+        set_active_theme_overrides(prev);
     }
 }

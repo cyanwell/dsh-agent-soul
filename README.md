@@ -143,13 +143,14 @@ agent-soul/
 
 ## 最新版本摘要
 
-### 2.4.3 MicroRig v4 一镜到底流式播片引擎、星语猫娘 12 段双向全动与 `pack-microrig.py`（2026-12-08）
+### 2.5.0 原生 8 主题一镜到底美学升级、AuraBot 纯 Rust 吸收与事件层工坊、无痛更新、Harness 精细配置与社区皮肤中心（2026-12-09）
 
-- **MicroRig v4 一镜到底流式播片引擎**：原生桌面端 `MicroMotionActor` 新增 `pose_variants` + `enter_clip` / `exit_clip` 单纹理按需流式过渡播片（峰值仅多占 ~2.5 MB 显存，加载零预解码），支持跨姿态链式连播、首尾 2 帧无缝羽化、缺省自动倒放与 `v1–v3` 完全向后兼容。
-- **随包内置「星语猫娘」v4 一镜到底活体**：`assets/v22/themes/gemini-starcat/gemini-starcat.microrig`（`20.91 MB`，266 块）完整封装 4K 原画主图、7 组亚像素脸部 ROI（眨眼/口型/脸红）、6 套视频同源定格姿态与 12 段双向 252 帧 WebP 过渡短片，切姿态与摸头互动全程丝滑无碎裂。
-- **独立打包 CLI 与 SoulRig v6 镜像**：新增开源零硬编码打包自校验工具 `tools/pack-microrig.py`（支持 `--strict-pose-size` 与 `--inspect`），并同步镜像 SoulRig v6 零发白脸部渲染修复。
+- **原生 8 主题美学精修 & 一镜到底动效（含共享坐标镜头推移）**：全量清零 27 个 Rust 文件硬编码漏色并补齐 8 主题 × `surface_0..=surface_4` 全表面 WCAG 2.1 AA 门禁；打通 `FontRole` 7 档与 `font_scale`（0.85x–1.35x）缩放；全仓 56 处动效 100% 接入 `MotionMode`（`Off` 零多余重绘）；移除 160ms 切 Tab 纯色黑幕，落地「灵境 ↔ 对话右翼」Live2D 共享坐标镜头推移（`HeroStageMorphState` + `RectSpring`）、全站 L2 模态 `ModalPop` 渐进景深与 240ms 平滑换肤。
+- **彻底退役「星系（Galaxy）」& 根治社区 P0 Bug**：将 Rust Kernel 行数、宿主管线接入数、联邦星网在线数与手动遥测刷新无损迁入「灵境」；根治便携版 Kernel 指标快照假死、ECHO 面板三行 `无读数`、`Capability` 长文本撑爆弹窗黑屏及 `freshness` / `ledger` 回显缺陷。
+- **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
+- **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-2.4.3.md`](release-notes-2.4.3.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-2.5.0.md`](release-notes-2.5.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -159,7 +160,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-2.4.3.md`](release-notes-2.4.3.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-2.5.0.md`](release-notes-2.5.0.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

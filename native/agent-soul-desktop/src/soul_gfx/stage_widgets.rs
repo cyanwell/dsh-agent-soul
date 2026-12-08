@@ -1,4 +1,4 @@
-//! `soul_gfx::stage_widgets` —— 七曜旗舰皮肤专属纯矢量高审美仪轨与签名装饰原语库（100% 零豆腐块风险）。
+//! `soul_gfx::stage_widgets` —— 八曜旗舰皮肤专属纯矢量高审美仪轨与签名装饰原语库（100% 零豆腐块风险）。
 //!
 //! 涵盖：
 //! 1. `paint_prism_hex_core_and_connectors`（01 玄曜棱镜：六边形核芯 + 45° 精密折线拓扑连接器）；
@@ -7,14 +7,28 @@
 //! 4. `paint_cinnabar_seal_stamp`（03 天青宋韵：东方朱砂篆印双线章框）；
 //! 5. `paint_astrolabe_brass_arcs`（09 星象仪轨：`0.75px` 香槟黄铜星象细弧与星座连线）；
 //! 6. `paint_golden_dusk_audio_spectrum`（10 暖暮书斋：落日暖金音频微频谱柱阵）；
-//! 7. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令七曜卡片一眼可辨）。
+//! 7. `paint_spatial_astral_halo`（02 星穹液璃：右上 1px 液态折射微弧高光）；
+//! 8. `paint_card_theme_ornament`（卡片级克制签名微饰调度器，令八曜卡片一眼可辨）。
 
-use crate::theme::{MotionMode, StageWidgetStyle, ThemePalette, active_theme_overrides, palette};
+use crate::theme::{
+    MotionMode, StageWidgetStyle, ThemePalette, active_motion_mode, active_palette, palette,
+    scaled_px,
+};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2,
     vec2,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+/// 集中式动效时间换算：`Full => elapsed`、`Reduced => elapsed * 0.25`、`Off => 0.0`（静止不跳动）。
+#[inline]
+pub fn effective_elapsed(elapsed: f32) -> f32 {
+    match active_motion_mode() {
+        MotionMode::Full => elapsed,
+        MotionMode::Reduced => elapsed * 0.25,
+        MotionMode::Off => 0.0,
+    }
+}
 
 /// 01 `ObsidianPrism`：绘制六边形棱镜核芯 + 45° 精密折线连接器与焊点。
 pub fn paint_prism_hex_core_and_connectors(
@@ -27,7 +41,12 @@ pub fn paint_prism_hex_core_and_connectors(
     elapsed: f32,
 ) {
     let r = core_radius.max(6.0);
-    let pulse = 0.5 + 0.5 * (elapsed * 2.4).sin();
+    let eff_t = effective_elapsed(elapsed);
+    let pulse = if active_motion_mode() == MotionMode::Off {
+        0.65
+    } else {
+        0.5 + 0.5 * (eff_t * 2.4).sin()
+    };
 
     // 1. 45° 精密折线拓扑连接器（先走 45° 斜线段再水平/垂直抵达目标点）
     let line_stroke = Stroke::new(1.1_f32, palette::with_alpha(accent, 145));
@@ -57,7 +76,11 @@ pub fn paint_prism_hex_core_and_connectors(
         palette::with_alpha(secondary, (76.0 + 48.0 * pulse) as u8),
         Stroke::new(0.95_f32, palette::with_alpha(secondary, 210)),
     ));
-    painter.circle_filled(core_center, (r * 0.18).max(1.8), Color32::WHITE);
+    painter.circle_filled(
+        core_center,
+        (r * 0.18).max(1.8),
+        active_palette().specular_rim,
+    );
 }
 
 /// 04 `AbyssalBiolume`：绘制深海实时声呐双频正弦波形 + `80K` 三水位深度标尺 (`0.0..=1.0` 水位比例)。
@@ -85,12 +108,16 @@ pub fn paint_abyssal_sonar_and_depth_gauge(
     let mut sub_wave = Vec::with_capacity(samples + 1);
     let amp = (wave_rect.height() * 0.34).clamp(3.0, 14.0);
     let mid_y = wave_rect.center().y;
+    let eff_t = effective_elapsed(elapsed);
     for i in 0..=samples {
         let u = i as f32 / samples as f32;
         let x = wave_rect.left() + u * wave_rect.width();
         let env = (u * PI).sin();
-        let y1 = mid_y + ((u * 10.5 - elapsed * 2.8).sin() * 0.7 + (u * 21.0 + elapsed * 1.7).cos() * 0.3) * amp * env;
-        let y2 = mid_y + ((u * 8.0 - elapsed * 1.9 + 1.2).sin()) * (amp * 0.58) * env;
+        let y1 = mid_y
+            + ((u * 10.5 - eff_t * 2.8).sin() * 0.7 + (u * 21.0 + eff_t * 1.7).cos() * 0.3)
+                * amp
+                * env;
+        let y2 = mid_y + ((u * 8.0 - eff_t * 1.9 + 1.2).sin()) * (amp * 0.58) * env;
         main_wave.push(pos2(x, y1));
         sub_wave.push(pos2(x, y2));
     }
@@ -135,7 +162,7 @@ pub fn paint_abyssal_sonar_and_depth_gauge(
         pos2(gauge_rect.right(), gauge_rect.top()),
         Align2::RIGHT_TOP,
         "80K",
-        FontId::monospace(11.0),
+        FontId::monospace(scaled_px(11.0)),
         tp.text_muted,
     );
 }
@@ -272,7 +299,8 @@ pub fn paint_astrolabe_brass_arcs(
     }
 
     // 3 颗微光星节点与星座细连线
-    let drift = (elapsed * 0.25).sin() * 0.025;
+    let eff_t = effective_elapsed(elapsed);
+    let drift = (eff_t * 0.25).sin() * 0.025;
     let s_angles = [PI * 0.63 + drift, PI * 0.76 + drift, PI * 0.89 + drift];
     let s_radii = [r2, r1, (r1 + r2) * 0.5];
     let mut stars = Vec::with_capacity(3);
@@ -308,10 +336,16 @@ pub fn paint_golden_dusk_audio_spectrum(
     let x_start = rect.right() - total_w;
     let max_h = rect.height().clamp(8.0, 24.0);
 
+    let motion = active_motion_mode();
+    let eff_t = effective_elapsed(elapsed);
     for i in 0..bars {
         let fi = i as f32;
         let bell = ((fi + 0.5) / bars as f32 * PI).sin();
-        let wave = 0.5 + 0.5 * (elapsed * 3.1 + fi * 0.85).sin();
+        let wave = if motion == MotionMode::Off {
+            0.66
+        } else {
+            0.5 + 0.5 * (eff_t * 3.1 + fi * 0.85).sin()
+        };
         let h_ratio = (0.22 + (0.26 + 0.52 * e) * wave * bell).clamp(0.18, 1.0);
         let bh = (max_h * h_ratio).max(2.5);
         let bx = x_start + fi * (bar_w + gap);
@@ -333,12 +367,8 @@ pub fn paint_starcat_constellation(
     if rect.width() < 56.0 || rect.height() < 28.0 {
         return;
     }
-    let motion = active_theme_overrides().motion_mode;
-    let eff_t = match motion {
-        MotionMode::Full => elapsed,
-        MotionMode::Reduced => elapsed * 0.25,
-        MotionMode::Off => 0.0,
-    };
+    let motion = active_motion_mode();
+    let eff_t = effective_elapsed(elapsed);
     let shimmer = if motion == MotionMode::Off {
         0.72
     } else {
@@ -393,7 +423,11 @@ pub fn paint_starcat_constellation(
     clipped.circle_filled(star_c, arm * 1.15, palette::with_alpha(lilac, (30.0 * shimmer) as u8));
     clipped.add(Shape::convex_polygon(vert_diamond, star_col, Stroke::NONE));
     clipped.add(Shape::convex_polygon(horiz_diamond, star_col, Stroke::NONE));
-    clipped.circle_filled(star_c, 1.4, Color32::from_rgba_unmultiplied(246, 244, 255, 235));
+    clipped.circle_filled(
+        star_c,
+        1.4,
+        palette::with_alpha(active_palette().specular_rim, 235),
+    );
 
     // 3. 异色双伴星节点（星辉金 & 蔷薇粉）
     let drift = if motion == MotionMode::Off {
@@ -411,6 +445,56 @@ pub fn paint_starcat_constellation(
     );
     clipped.circle_filled(p_gold, 1.8, palette::with_alpha(gold, (195.0 * shimmer) as u8));
     clipped.circle_filled(p_rose, 1.8, palette::with_alpha(rose, (195.0 * shimmer) as u8));
+}
+
+/// 02 `SpatialAstralStudy`：绘制极克制右上 1px 液态折射微弧高光与柔光星点（响应 `MotionMode`）。
+pub fn paint_spatial_astral_halo(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    elapsed: f32,
+) {
+    if rect.width() < 84.0 || rect.height() < 32.0 {
+        return;
+    }
+    let motion = active_motion_mode();
+    let eff_t = effective_elapsed(elapsed);
+    let glint = if motion == MotionMode::Off {
+        0.72
+    } else {
+        0.56 + 0.44 * (eff_t * 1.4).sin().abs()
+    };
+    let clipped = painter.with_clip_rect(rect);
+    let r = (rect.height() * 0.48).clamp(16.0, 42.0);
+    let pivot = pos2(rect.right() - 10.0, rect.top() + 10.0);
+    let arc_outer = sample_arc(pivot, r, PI * 0.56, PI * 0.94, 18);
+    let arc_inner = sample_arc(pivot, r * 0.72, PI * 0.62, PI * 0.90, 14);
+    clipped.add(Shape::line(
+        arc_outer,
+        Stroke::new(
+            1.0_f32,
+            palette::with_alpha(tp.specular_rim, (72.0 * glint) as u8),
+        ),
+    ));
+    clipped.add(Shape::line(
+        arc_inner,
+        Stroke::new(
+            0.8_f32,
+            palette::with_alpha(tp.accent_primary, (86.0 * glint) as u8),
+        ),
+    ));
+    let drift = if motion == MotionMode::Off {
+        0.0
+    } else {
+        (eff_t * 0.7).sin() * 0.05
+    };
+    let ang = PI * 0.74 + drift;
+    let dot_pos = pos2(pivot.x + ang.cos() * r, pivot.y + ang.sin() * r);
+    clipped.circle_filled(
+        dot_pos,
+        1.7,
+        palette::with_alpha(tp.accent_secondary, (165.0 * glint) as u8),
+    );
 }
 
 /// 为重点卡片（如工作台页头 `workspace_header` 与皮肤预览卡）绘制克制雅致的当前皮肤签名微饰。
@@ -484,7 +568,9 @@ pub fn paint_card_theme_ornament(
                 );
             }
         }
-        StageWidgetStyle::SpatialAstralHalo => {}
+        StageWidgetStyle::SpatialAstralHalo => {
+            paint_spatial_astral_halo(painter, rect, tp, elapsed);
+        }
         StageWidgetStyle::StarcatConstellation => {
             paint_starcat_constellation(
                 painter,

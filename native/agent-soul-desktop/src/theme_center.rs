@@ -8,6 +8,9 @@
 //! - **底部实时试穿控制坞**：未保存试穿或五维微调时自动弹出，支持 `Esc` 无痕还原快照或一键持久化落盘。
 
 use crate::live2d::Live2DTextureBank;
+use crate::models::{
+    MicroRigValidateResponse, ThemePackageResponse, ThemePreparePrResponse,
+};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{
     active_palette, bold_family_for, effective_palette_for, palette, serif_family_for, type_scale,
@@ -81,6 +84,21 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "手账书签",
     "极光双线",
     "纯色素面",
+    "主题工坊 · 自定义与打包投稿",
+    "收起主题工坊",
+    "同步社区主题",
+    "从当前主题克隆",
+    "保存到本地主题库",
+    "一键打包 .soultheme",
+    "一键导入 .soultheme",
+    "一键投稿社区 PR (v4main)",
+    "打开 GitHub PR 提交页",
+    "活体 .microrig 预览校验台",
+    "校验 .microrig",
+    "社区与自制主题画廊",
+    "应用此主题",
+    "载入工坊",
+    "删除",
 ];
 
 /// 主题中心画廊筛选标签。
@@ -123,6 +141,186 @@ pub struct ThemeCenterFeedback {
     pub until: f32,
 }
 
+/// 远端或社区自定义主题条目（来自 `GET /api/themes`）。
+#[derive(Debug, Clone)]
+pub struct CommunityThemeEntry {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub color_scheme: String,
+    pub surface_style: String,
+    #[allow(dead_code)]
+    pub builtin: bool,
+    pub swatches: [Color32; 5],
+    pub raw_manifest: Value,
+}
+
+/// 主题工坊可编辑草稿（从当前主题克隆新建，实时计算 WCAG 2.1 AA 对比度）。
+#[derive(Debug, Clone)]
+pub struct ThemeWorkshopDraft {
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub color_scheme: String,
+    pub surface_style: String,
+    pub radius_px: f32,
+    pub canvas_hex: String,
+    pub card_hex: String,
+    pub text_hex: String,
+    pub text_muted_hex: String,
+    pub accent_hex: String,
+    pub accent_secondary_hex: String,
+}
+
+impl Default for ThemeWorkshopDraft {
+    fn default() -> Self {
+        Self::from_theme_palette(ThemeId::default(), &ThemeId::default().palette())
+    }
+}
+
+impl ThemeWorkshopDraft {
+    pub fn from_theme_palette(theme: ThemeId, pal: &ThemePalette) -> Self {
+        Self {
+            id: format!("{}-custom", theme.as_str()),
+            name: format!("{} · 定制版", theme.short_label_zh()),
+            author: "Community".to_string(),
+            color_scheme: if pal.is_light {
+                "light".to_string()
+            } else {
+                "dark".to_string()
+            },
+            surface_style: if pal.use_chamfer {
+                "chamfer".to_string()
+            } else if pal.floating_island_chrome {
+                "liquid-glass".to_string()
+            } else if pal.is_light && pal.border_width < 0.8 {
+                "paper".to_string()
+            } else if pal.double_border_inset > 0.5 {
+                "double-rim".to_string()
+            } else {
+                "glass".to_string()
+            },
+            radius_px: if pal.use_chamfer { 4.0 } else { 12.0 },
+            canvas_hex: format_hex(pal.surface_0),
+            card_hex: format_hex(pal.surface_1),
+            text_hex: format_hex(pal.text_primary),
+            text_muted_hex: format_hex(pal.text_secondary),
+            accent_hex: format_hex(pal.accent_primary),
+            accent_secondary_hex: format_hex(pal.accent_secondary),
+        }
+    }
+
+    pub fn from_community_entry(entry: &CommunityThemeEntry) -> Self {
+        let mut d = Self {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            author: entry.author.clone(),
+            color_scheme: entry.color_scheme.clone(),
+            surface_style: entry.surface_style.clone(),
+            radius_px: entry
+                .raw_manifest
+                .pointer("/surface/radiusPx")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(12.0) as f32,
+            canvas_hex: format_hex(entry.swatches[0]),
+            card_hex: format_hex(entry.swatches[1]),
+            text_hex: format_hex(entry.swatches[4]),
+            text_muted_hex: format_hex(entry.swatches[4]),
+            accent_hex: format_hex(entry.swatches[2]),
+            accent_secondary_hex: format_hex(entry.swatches[3]),
+        };
+        if let Some(s) = entry.raw_manifest.pointer("/tokens/text/secondary").and_then(|v| v.as_str()) {
+            d.text_muted_hex = s.to_string();
+        }
+        d
+    }
+
+    /// 构造严格符合 `agentsoul.theme/v1` 规范的 manifest JSON。
+    pub fn build_manifest_value(&self) -> Value {
+        let id = self.id.trim().to_ascii_lowercase();
+        let name = if self.name.trim().is_empty() {
+            "Custom Theme"
+        } else {
+            self.name.trim()
+        };
+        let author = if self.author.trim().is_empty() {
+            "Community"
+        } else {
+            self.author.trim()
+        };
+        let scheme = if self.color_scheme.eq_ignore_ascii_case("light") {
+            "light"
+        } else {
+            "dark"
+        };
+        serde_json::json!({
+            "schema": "agentsoul.theme/v1",
+            "id": id,
+            "name": name,
+            "author": author,
+            "version": "1.0.0",
+            "colorScheme": scheme,
+            "surface": {
+                "style": self.surface_style.trim(),
+                "radiusPx": self.radius_px.round() as i32,
+            },
+            "backdrop": {
+                "mode": "ambient",
+                "opacity": 0.72,
+            },
+            "tokens": {
+                "surface": {
+                    "void": self.canvas_hex.trim(),
+                    "canvas": self.canvas_hex.trim(),
+                    "card": self.card_hex.trim(),
+                    "elevated": self.card_hex.trim(),
+                },
+                "text": {
+                    "primary": self.text_hex.trim(),
+                    "secondary": self.text_muted_hex.trim(),
+                    "muted": self.text_muted_hex.trim(),
+                },
+                "accent": {
+                    "primary": self.accent_hex.trim(),
+                    "secondary": self.accent_secondary_hex.trim(),
+                    "highlight": self.accent_hex.trim(),
+                }
+            }
+        })
+    }
+
+    /// 计算核心 3 组实时 WCAG 2.1 对比度（正文/卡片、次字/卡片、强调/底色）。
+    pub fn wcag_preview(&self) -> Option<(f32, f32, f32)> {
+        let bg = parse_hex_color(&self.canvas_hex)?;
+        let card = parse_hex_color(&self.card_hex).unwrap_or(bg);
+        let text = parse_hex_color(&self.text_hex)?;
+        let muted = parse_hex_color(&self.text_muted_hex)?;
+        let accent = parse_hex_color(&self.accent_hex)?;
+        Some((
+            wcag_contrast_ratio(text, card),
+            wcag_contrast_ratio(muted, card),
+            wcag_contrast_ratio(accent, bg),
+        ))
+    }
+}
+
+fn parse_hex_color(raw: &str) -> Option<Color32> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        Some(Color32::from_rgb(r, g, b))
+    } else if hex.len() == 3 {
+        let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        Some(Color32::from_rgb(r, g, b))
+    } else {
+        None
+    }
+}
+
 /// 原生主题中心持久化与试穿交互状态（挂于 `AgentSoulApp`）。
 #[derive(Debug, Clone)]
 pub struct ThemeCenterState {
@@ -138,6 +336,21 @@ pub struct ThemeCenterState {
     pub feedback: Option<ThemeCenterFeedback>,
     pub copy_hex_toast: Option<(String, f32)>,
     pub remote_sync_status: Option<(String, bool)>,
+
+    // Wave 4 · Track 5 & 提案 D：社区主题库 + 主题工坊 + 打包投稿 + MicroRig 活体校验台
+    pub remote_themes_loaded: bool,
+    pub remote_themes: Vec<CommunityThemeEntry>,
+    pub active_remote_theme_id: Option<String>,
+    pub workshop_open: bool,
+    pub workshop: ThemeWorkshopDraft,
+    pub import_file_path: String,
+    pub package_busy: bool,
+    pub last_package: Option<ThemePackageResponse>,
+    pub pr_busy: bool,
+    pub last_pr: Option<ThemePreparePrResponse>,
+    pub microrig_path: String,
+    pub microrig_busy: bool,
+    pub last_microrig: Option<MicroRigValidateResponse>,
 }
 
 impl Default for ThemeCenterState {
@@ -166,6 +379,22 @@ pub enum ThemeCenterAction {
     },
     /// 跳转至灵境 Live2D 舞台检视联动陪伴立绘。
     OpenStage,
+    /// 刷新 Core `/api/themes`（拉取全部社区/自制主题）。
+    RefreshRemoteThemes,
+    /// 激活指定远端社区主题。
+    ActivateRemoteTheme(String),
+    /// 删除指定用户自定义主题（`DELETE /api/themes/:id`）。
+    DeleteRemoteTheme(String),
+    /// 一键打包 `.soultheme`（`POST /api/themes/package`）。
+    PackageTheme(Value),
+    /// 导入 `.soultheme` 或工坊 manifest JSON（`POST /api/themes/import`）。
+    ImportThemePayload(Value),
+    /// 生成社区 PR 投稿目录与模板（`POST /api/themes/prepare-pr`）。
+    PrepareThemePr(Value),
+    /// 校验 `.microrig` 活体动作容器（`POST /api/themes/validate-microrig`）。
+    ValidateMicroRig(String),
+    /// 打开受信任的外部 https 链接（如 GitHub PR 提交页）。
+    OpenExternalUrl(String),
 }
 
 /// `render_theme_center` 每帧渲染输出。
@@ -204,7 +433,99 @@ impl ThemeCenterState {
             feedback: None,
             copy_hex_toast: None,
             remote_sync_status: None,
+            remote_themes_loaded: false,
+            remote_themes: Vec::new(),
+            active_remote_theme_id: None,
+            workshop_open: false,
+            workshop: ThemeWorkshopDraft::from_theme_palette(theme, &theme.palette()),
+            import_file_path: String::new(),
+            package_busy: false,
+            last_package: None,
+            pr_busy: false,
+            last_pr: None,
+            microrig_path: String::new(),
+            microrig_busy: false,
+            last_microrig: None,
         }
+    }
+
+    /// 从 Core `GET /api/themes` 或导入/删除响应中的 `themes` 列表更新社区主题画廊。
+    pub fn update_remote_themes_from_values(
+        &mut self,
+        themes: &[Value],
+        active_id: Option<&str>,
+    ) {
+        self.remote_themes_loaded = true;
+        if let Some(aid) = active_id {
+            self.active_remote_theme_id = Some(aid.to_string());
+        }
+        let mut parsed = Vec::new();
+        for item in themes {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let builtin = obj
+                .get("builtin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| ThemeId::ALL.iter().any(|t| t.as_str().eq_ignore_ascii_case(&id)));
+            if builtin {
+                continue;
+            }
+            let name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let author = obj
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Community")
+                .to_string();
+            let color_scheme = obj
+                .get("colorScheme")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dark")
+                .to_string();
+            let surface_style = item
+                .pointer("/surface/style")
+                .and_then(|v| v.as_str())
+                .unwrap_or("glass")
+                .to_string();
+            let pick_col = |ptr: &str, fb: Color32| {
+                item.pointer(ptr)
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_hex_color)
+                    .unwrap_or(fb)
+            };
+            let def_pal = ThemeId::default().palette();
+            let swatches = [
+                pick_col("/tokens/surface/canvas", def_pal.surface_0),
+                pick_col("/tokens/surface/card", def_pal.surface_1),
+                pick_col("/tokens/accent/primary", def_pal.accent_primary),
+                pick_col("/tokens/accent/secondary", def_pal.accent_secondary),
+                pick_col("/tokens/text/primary", def_pal.text_primary),
+            ];
+            parsed.push(CommunityThemeEntry {
+                id,
+                name,
+                author,
+                color_scheme,
+                surface_style,
+                builtin: false,
+                swatches,
+                raw_manifest: item.clone(),
+            });
+        }
+        self.remote_themes = parsed;
     }
 
     /// 外部通道（顶栏切换 / `Ctrl+Shift+T` / 灵犀指令板）正式提交新主题时同步锚点。
@@ -681,6 +1002,12 @@ pub fn render_theme_center(
         ui.add_space(12.0);
     }
 
+    // 3b. Wave 4 · Track 5 & 提案 D：高自由度主题工坊 + 打包投稿 + MicroRig 活体校验台
+    if state.workshop_open {
+        render_theme_workshop_drawer(ui, state, &tp, &eff_pal, elapsed, &mut out);
+        ui.add_space(12.0);
+    }
+
     // 4. 筛选标签条 + 实时搜索框
     render_filter_and_search_bar(ui, state, &tp, elapsed);
     ui.add_space(12.0);
@@ -688,10 +1015,30 @@ pub fn render_theme_center(
     // 5. 八曜旗舰画廊网格（响应式 2-3 列微缩桌面仿真卡片）
     render_flagship_gallery_grid(ui, state, &tp, &mut assets, elapsed, &mut out);
 
-    // 6. 底部实时试穿控制坞（仅在试穿或存在未保存微调时呈现）
-    if state.is_previewing() {
-        ui.add_space(12.0);
-        render_live_preview_dock(ui, state, &tp, elapsed, &mut out);
+    // 5b. 社区与自制主题画廊（来自 GET /api/themes）
+    if !state.remote_themes.is_empty() {
+        ui.add_space(14.0);
+        render_community_themes_gallery(ui, state, &tp, elapsed, &mut out);
+    }
+
+    // 6. 底部实时试穿控制坞（DrawerSlide 浮起/收回动画，严格响应 MotionMode）
+    let dock_t = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        egui::Id::new("theme_center_live_preview_dock_t"),
+        state.is_previewing(),
+        0.20,
+    );
+    if dock_t > 0.01 {
+        let slide_y = if crate::theme::active_motion_mode() == crate::theme::MotionMode::Full {
+            (1.0 - dock_t) * 28.0
+        } else {
+            0.0
+        };
+        ui.add_space(12.0 + slide_y);
+        ui.scope(|ui| {
+            ui.multiply_opacity(dock_t);
+            render_live_preview_dock(ui, state, &tp, elapsed, &mut out);
+        });
     }
 
     out
@@ -921,6 +1268,38 @@ fn render_hero_left_column(
         .clicked()
         {
             state.customize_expanded = !state.customize_expanded;
+        }
+
+        if action_pill_button(
+            ui,
+            Some(IconKind::Sparkles),
+            if state.workshop_open {
+                "收起主题工坊"
+            } else {
+                "主题工坊 · 自定义与打包投稿"
+            },
+            eff_pal.accent_highlight,
+            state.workshop_open,
+            elapsed,
+        )
+        .on_hover_text("克隆自制主题、实时 WCAG 检验、一键打包 .soultheme、投稿社区 PR 与 .microrig 校验")
+        .clicked()
+        {
+            state.workshop_open = !state.workshop_open;
+        }
+
+        if action_pill_button(
+            ui,
+            Some(IconKind::RefreshSync),
+            "同步社区主题",
+            tp.text_secondary,
+            false,
+            elapsed,
+        )
+        .on_hover_text("从本机 Core 刷新已导入/自制的社区主题画廊")
+        .clicked()
+        {
+            out.action = Some(ThemeCenterAction::RefreshRemoteThemes);
         }
 
         if action_pill_button(
@@ -1187,7 +1566,7 @@ fn render_hero_companion_card(
 }
 
 /// 原生八曜主题自适应精密滑轨控件（替代原生 `egui::Slider`，全面遵循 11px 排印下限与切角/圆角骨相）。
-fn themed_range_slider(
+pub(crate) fn themed_range_slider(
     ui: &mut Ui,
     tp: &ThemePalette,
     value: &mut f32,
@@ -2107,21 +2486,13 @@ fn paint_miniature_desktop_mockup(
             StrokeKind::Inside,
         );
     } else if tid == ThemeId::SunlitConservatory {
-        // 右上燕尾书签
-        let bx = main_rect.right() - 15.0;
-        let by = main_rect.top();
-        let pts = vec![
-            pos2(bx, by),
-            pos2(bx + 10.0, by),
-            pos2(bx + 10.0, by + 15.0),
-            pos2(bx + 5.0, by + 11.0),
-            pos2(bx, by + 15.0),
-        ];
-        painter.add(Shape::convex_polygon(
-            pts,
+        // 右上燕尾书签：复用双凸四边形拆分逻辑，杜绝凹五边形 convex_polygon 填死缺口
+        soul_gfx::stage_widgets::paint_swallowtail_bookmark(
+            painter,
+            main_rect,
             pal.decor_bookmark_primary,
-            Stroke::NONE,
-        ));
+            Some(pal.decor_bookmark_secondary),
+        );
     }
 
     // 中央迷你排印线与主 CTA 胶囊
@@ -2170,17 +2541,22 @@ fn paint_miniature_desktop_mockup(
     );
 
     let paint_corner_tag = |x_right: f32, y_top: f32, txt: &str, col: Color32| -> f32 {
-        let g = painter.layout_no_wrap(txt.to_string(), FontId::monospace(type_scale::MICRO), col);
+        let g = painter.layout_no_wrap(
+            txt.to_string(),
+            FontId::monospace(crate::theme::scaled_px(type_scale::MICRO)),
+            col,
+        );
         let tw = g.size().x + 10.0;
-        let tr = Rect::from_min_size(pos2(x_right - tw, y_top), vec2(tw, 17.0));
+        let th = (g.size().y + 5.0).max(17.0);
+        let tr = Rect::from_min_size(pos2(x_right - tw, y_top), vec2(tw, th));
         painter.rect_filled(
             tr,
-            CornerRadius::same(4),
+            CornerRadius::same(pal.badge_radius()),
             palette::mix_color(pal.surface_0, col, 0.18, 236),
         );
         painter.rect_stroke(
             tr,
-            CornerRadius::same(4),
+            CornerRadius::same(pal.badge_radius()),
             Stroke::new(0.8_f32, palette::with_alpha(col, 190)),
             StrokeKind::Inside,
         );
@@ -2290,6 +2666,809 @@ fn render_live_preview_dock(
     st.border_width = 1.4;
     st.border_color = palette::with_alpha(tp.semantic_warn, 224);
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
+}
+
+const WORKSHOP_SURFACE_STYLES: &[(&str, &str)] = &[
+    ("glass", "磨砂玻璃"),
+    ("liquid-glass", "液态折射"),
+    ("paper", "宣纸乌丝"),
+    ("chamfer", "战术斜切"),
+    ("bookmark", "手账书签"),
+    ("double-rim", "极光双线"),
+    ("solid", "纯色素面"),
+];
+
+/// Wave 4 · Track 5 & 提案 D：主题工坊抽屉（克隆编辑 + WCAG 实时条 + 打包/导入/投稿 PR + MicroRig 校验台）。
+fn render_theme_workshop_drawer(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    eff_pal: &ThemePalette,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let dropped_paths: Vec<std::path::PathBuf> = ui.ctx().input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect()
+    });
+    for p in dropped_paths {
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "microrig" {
+            state.microrig_path = p.display().to_string();
+        } else if ext == "soultheme" || ext == "json" {
+            state.import_file_path = p.display().to_string();
+        }
+    }
+
+    themed_sdf_section(ui, tp, eff_pal.accent_highlight, 14, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "主题工坊 · 自定义与打包投稿",
+                type_scale::TITLE,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "agentsoul.theme/v1", eff_pal.accent_highlight);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "从当前主题克隆",
+                    eff_pal.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .on_hover_text("复制当前选中主题的 6 核心色板与表面工艺作为新主题起点")
+                .clicked()
+                {
+                    state.workshop =
+                        ThemeWorkshopDraft::from_theme_palette(state.draft_theme, eff_pal);
+                    state.set_feedback("已从当前主题克隆至工坊草稿", true, elapsed);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            workshop_text_input(ui, tp, "主题 ID", &mut state.workshop.id, "如 my-aurora-study", 150.0);
+            workshop_text_input(ui, tp, "名称", &mut state.workshop.name, "主题展示名称", 150.0);
+            workshop_text_input(ui, tp, "作者", &mut state.workshop.author, "署名或 GitHub ID", 120.0);
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            ui.label(
+                RichText::new("极性:")
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            for (val, lbl) in [("dark", "深色 (dark)"), ("light", "浅色 (light)")] {
+                if interactive_chip(
+                    ui,
+                    tp,
+                    lbl,
+                    state.workshop.color_scheme.eq_ignore_ascii_case(val),
+                    tp.accent_primary,
+                )
+                .clicked()
+                {
+                    state.workshop.color_scheme = val.to_string();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("表面工艺:")
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            for &(code, lbl) in WORKSHOP_SURFACE_STYLES {
+                if interactive_chip(
+                    ui,
+                    tp,
+                    lbl,
+                    state.workshop.surface_style.eq_ignore_ascii_case(code),
+                    tp.accent_secondary,
+                )
+                .clicked()
+                {
+                    state.workshop.surface_style = code.to_string();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("圆角:")
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            let rad_lbl = format!("{} px", state.workshop.radius_px.round() as i32);
+            themed_range_slider(
+                ui,
+                tp,
+                &mut state.workshop.radius_px,
+                0.0,
+                24.0,
+                1.0,
+                &rad_lbl,
+                tp.accent_primary,
+            );
+        });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("核心 6 色 Token（输入 #RRGGBB 实时预览色块与 WCAG 2.1 对比度）:")
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            workshop_hex_field(ui, tp, "画布底色", &mut state.workshop.canvas_hex);
+            workshop_hex_field(ui, tp, "卡片面", &mut state.workshop.card_hex);
+            workshop_hex_field(ui, tp, "主正文", &mut state.workshop.text_hex);
+            workshop_hex_field(ui, tp, "次正文", &mut state.workshop.text_muted_hex);
+            workshop_hex_field(ui, tp, "主强调", &mut state.workshop.accent_hex);
+            workshop_hex_field(ui, tp, "辅强调", &mut state.workshop.accent_secondary_hex);
+        });
+
+        ui.add_space(6.0);
+        if let Some((r_text, r_muted, r_accent)) = state.workshop.wcag_preview() {
+            let text_ok = r_text >= 4.5;
+            let muted_ok = r_muted >= 4.5;
+            let accent_ok = r_accent >= 3.0;
+            let all_ok = text_ok && muted_ok;
+            Frame::NONE
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    if all_ok { tp.semantic_ok } else { tp.semantic_warn },
+                    0.10,
+                    224,
+                ))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(if all_ok { tp.semantic_ok } else { tp.semantic_warn }, 160),
+                ))
+                .corner_radius(tp.chip_radius())
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        semantic_badge(
+                            ui,
+                            tp,
+                            if all_ok { "WCAG 2.1 AA 通过" } else { "WCAG 对比度不足" },
+                            if all_ok { tp.semantic_ok } else { tp.semantic_err },
+                        );
+                        ui.label(mono_meta(
+                            format!("主正文/卡片 {r_text:.2}:1 (>=4.5)"),
+                            type_scale::MICRO,
+                            if text_ok { tp.semantic_ok } else { tp.semantic_err },
+                        ));
+                        ui.label(mono_meta(
+                            format!("次正文/卡片 {r_muted:.2}:1 (>=4.5)"),
+                            type_scale::MICRO,
+                            if muted_ok { tp.semantic_ok } else { tp.semantic_warn },
+                        ));
+                        ui.label(mono_meta(
+                            format!("主强调/底色 {r_accent:.2}:1 (>=3.0)"),
+                            type_scale::MICRO,
+                            if accent_ok { tp.accent_primary } else { tp.semantic_warn },
+                        ));
+                    });
+                });
+        } else {
+            ui.label(
+                RichText::new("请输入合法 6 位 Hex 色值（如 #0E1624）以实时计算 WCAG 2.1 对比度。")
+                    .size(crate::theme::scaled_px(type_scale::MICRO))
+                    .color(tp.semantic_warn),
+            );
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            if action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                "保存到本地主题库",
+                tp.semantic_ok,
+                true,
+                elapsed,
+            )
+            .on_hover_text("校验并写入本地用户主题目录（POST /api/themes/import）")
+            .clicked()
+            {
+                let manifest = state.workshop.build_manifest_value();
+                out.action = Some(ThemeCenterAction::ImportThemePayload(serde_json::json!({
+                    "manifest": manifest,
+                    "activate": false,
+                })));
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::ArkShield),
+                if state.package_busy {
+                    "打包中..."
+                } else {
+                    "一键打包 .soultheme"
+                },
+                tp.accent_primary,
+                !state.package_busy,
+                elapsed,
+            )
+            .on_hover_text("生成含 SHA256 与 2MB PR 体积体检的标准 .soultheme 单文件")
+            .clicked()
+                && !state.package_busy
+            {
+                state.package_busy = true;
+                let manifest = state.workshop.build_manifest_value();
+                out.action = Some(ThemeCenterAction::PackageTheme(serde_json::json!({
+                    "manifest": manifest,
+                })));
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.pr_busy {
+                    "生成投稿包中..."
+                } else {
+                    "一键投稿社区 PR (v4main)"
+                },
+                tp.accent_highlight,
+                !state.pr_busy,
+                elapsed,
+            )
+            .on_hover_text("校验 <=2MB 与 WCAG 后导出投稿目录、PR 模板与 GitHub 一键投稿链接")
+            .clicked()
+                && !state.pr_busy
+            {
+                state.pr_busy = true;
+                let manifest = state.workshop.build_manifest_value();
+                out.action = Some(ThemeCenterAction::PrepareThemePr(serde_json::json!({
+                    "manifest": manifest,
+                })));
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            workshop_text_input(
+                ui,
+                tp,
+                "导入文件路径",
+                &mut state.import_file_path,
+                "输入或拖入 .soultheme / .json 文件路径...",
+                300.0,
+            );
+            if action_pill_button(
+                ui,
+                Some(IconKind::Layers),
+                "一键导入 .soultheme",
+                tp.accent_secondary,
+                !state.import_file_path.trim().is_empty(),
+                elapsed,
+            )
+            .clicked()
+                && !state.import_file_path.trim().is_empty()
+            {
+                let p = state.import_file_path.trim().trim_matches('"');
+                match std::fs::read_to_string(p) {
+                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(val) => {
+                            out.action = Some(ThemeCenterAction::ImportThemePayload(val));
+                        }
+                        Err(e) => {
+                            state.set_feedback(format!("解析主题文件 JSON 失败: {e}"), false, elapsed);
+                        }
+                    },
+                    Err(e) => {
+                        state.set_feedback(format!("读取主题文件失败: {e}"), false, elapsed);
+                    }
+                }
+            }
+        });
+
+        if let Some(pkg) = state.last_package.clone() {
+            ui.add_space(8.0);
+            let col = if pkg.ok && pkg.pr_eligible {
+                tp.semantic_ok
+            } else if pkg.ok {
+                tp.semantic_warn
+            } else {
+                tp.semantic_err
+            };
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, col, 0.09, 224))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 165)))
+                .corner_radius(tp.chip_radius())
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    if pkg.ok {
+                        ui.horizontal_wrapped(|ui| {
+                            semantic_badge(ui, tp, ".soultheme 已打包", tp.semantic_ok);
+                            semantic_badge(
+                                ui,
+                                tp,
+                                if pkg.pr_eligible {
+                                    "<= 2MB PR 绿灯"
+                                } else {
+                                    "超过 2MB · 建议外链资产"
+                                },
+                                if pkg.pr_eligible {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.semantic_warn
+                                },
+                            );
+                            ui.label(mono_meta(
+                                format!("{:.1} KB", pkg.size_bytes as f64 / 1024.0),
+                                type_scale::MICRO,
+                                tp.text_secondary,
+                            ));
+                        });
+                        ui.add_space(3.0);
+                        ui.label(mono_meta(
+                            format!("路径: {}", pkg.file_path),
+                            type_scale::MICRO,
+                            tp.text_primary,
+                        ));
+                        let sha_short: String = pkg.sha256.chars().take(24).collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(mono_meta(
+                                format!("SHA256: {sha_short}..."),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                            if interactive_chip(ui, tp, "复制路径", false, tp.accent_secondary)
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(pkg.file_path.clone());
+                                state.set_feedback("已复制 .soultheme 打包路径", true, elapsed);
+                            }
+                            if interactive_chip(ui, tp, "复制 SHA256", false, tp.accent_primary)
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(pkg.sha256.clone());
+                                state.set_feedback("已复制 SHA256 校验值", true, elapsed);
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "打包失败: {}",
+                                pkg.error.as_deref().unwrap_or("校验未通过")
+                            ))
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
+                            .color(tp.semantic_err),
+                        );
+                    }
+                });
+        }
+
+        if let Some(pr) = state.last_pr.clone() {
+            ui.add_space(8.0);
+            let col = if pr.ok && pr.within_git_limit {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, col, 0.09, 224))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 165)))
+                .corner_radius(tp.chip_radius())
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    if pr.ok {
+                        ui.horizontal_wrapped(|ui| {
+                            semantic_badge(ui, tp, "PR 投稿目录已就绪", tp.semantic_ok);
+                            semantic_badge(
+                                ui,
+                                tp,
+                                if pr.within_git_limit {
+                                    "<= 2MB 绿灯"
+                                } else {
+                                    "超 2MB 需拆外链"
+                                },
+                                if pr.within_git_limit {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.semantic_warn
+                                },
+                            );
+                            ui.label(mono_meta(
+                                format!("{} 个文件 · {:.1} KB", pr.files.len(), pr.size_bytes as f64 / 1024.0),
+                                type_scale::MICRO,
+                                tp.text_secondary,
+                            ));
+                        });
+                        ui.add_space(3.0);
+                        ui.label(mono_meta(
+                            format!("导出目录: {}", pr.submission_dir),
+                            type_scale::MICRO,
+                            tp.text_primary,
+                        ));
+                        if !pr.gh_command.is_empty() {
+                            ui.label(mono_meta(
+                                format!("gh 命令: {}", pr.gh_command),
+                                type_scale::MICRO,
+                                tp.text_muted,
+                            ));
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if !pr.gh_command.is_empty()
+                                && interactive_chip(ui, tp, "复制 gh 命令", false, tp.accent_secondary)
+                                    .clicked()
+                            {
+                                ui.ctx().copy_text(pr.gh_command.clone());
+                                state.set_feedback("已复制 gh PR 命令", true, elapsed);
+                            }
+                            if !pr.github_pr_url.is_empty()
+                                && action_pill_button(
+                                    ui,
+                                    Some(IconKind::Sparkles),
+                                    "打开 GitHub PR 提交页",
+                                    tp.accent_primary,
+                                    true,
+                                    elapsed,
+                                )
+                                .clicked()
+                            {
+                                out.action =
+                                    Some(ThemeCenterAction::OpenExternalUrl(pr.github_pr_url.clone()));
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "生成投稿包失败: {}",
+                                pr.error.as_deref().unwrap_or("未通过门禁")
+                            ))
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
+                            .color(tp.semantic_err),
+                        );
+                    }
+                });
+        }
+
+        // ── D. 提案 D：活体 `.microrig` 预览校验台 ───────────────────────────
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "活体 .microrig 预览校验台",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "MicroRig v4 · CRC32 & 隐私门禁", tp.accent_secondary);
+        });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            workshop_text_input(
+                ui,
+                tp,
+                ".microrig 路径",
+                &mut state.microrig_path,
+                "输入或拖入本地 .microrig 文件路径...",
+                320.0,
+            );
+            if action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                if state.microrig_busy {
+                    "校验中..."
+                } else {
+                    "校验 .microrig"
+                },
+                tp.accent_secondary,
+                !state.microrig_busy && !state.microrig_path.trim().is_empty(),
+                elapsed,
+            )
+            .clicked()
+                && !state.microrig_busy
+                && !state.microrig_path.trim().is_empty()
+            {
+                state.microrig_busy = true;
+                out.action = Some(ThemeCenterAction::ValidateMicroRig(
+                    state.microrig_path.trim().trim_matches('"').to_string(),
+                ));
+            }
+        });
+
+        if let Some(mr) = state.last_microrig.clone() {
+            ui.add_space(8.0);
+            let mr_ok = mr.ok && mr.crc_verified && mr.privacy_clean;
+            let col = if mr_ok {
+                tp.semantic_ok
+            } else {
+                tp.semantic_err
+            };
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, col, 0.09, 224))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 165)))
+                .corner_radius(tp.chip_radius())
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    if mr.ok {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            semantic_badge(
+                                ui,
+                                tp,
+                                &format!("格式 v{} / Schema v{}", mr.format_version, mr.schema_version),
+                                tp.accent_primary,
+                            );
+                            semantic_badge(
+                                ui,
+                                tp,
+                                if mr.crc_verified { "CRC32 通过" } else { "CRC32 失败" },
+                                if mr.crc_verified { tp.semantic_ok } else { tp.semantic_err },
+                            );
+                            semantic_badge(
+                                ui,
+                                tp,
+                                if mr.privacy_clean { "隐私零命中" } else { "疑似含隐私路径" },
+                                if mr.privacy_clean { tp.semantic_ok } else { tp.semantic_err },
+                            );
+                            ui.label(mono_meta(
+                                format!(
+                                    "{} · {:.2} MB · {} 姿态 · {} 过渡视频 · {} Blob",
+                                    mr.file_name,
+                                    mr.size_bytes as f64 / (1024.0 * 1024.0),
+                                    mr.pose_count,
+                                    mr.transition_clip_count,
+                                    mr.blob_count,
+                                ),
+                                type_scale::MICRO,
+                                tp.text_primary,
+                            ));
+                        });
+                        if !mr.poses.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(mono_meta("姿态清单:", type_scale::MICRO, tp.text_muted));
+                                for pose in &mr.poses {
+                                    semantic_badge(ui, tp, pose, tp.accent_secondary);
+                                }
+                            });
+                        }
+                        if mr.requires_external_hosting {
+                            let ext_tpl = serde_json::json!({
+                                "externalAssets": {
+                                    "microrig": {
+                                        "url": format!("https://github.com/<owner>/<repo>/releases/download/v1/{}", mr.file_name),
+                                        "sizeBytes": mr.size_bytes,
+                                        "formatVersion": mr.format_version,
+                                        "sha256": "<请填入本地计算的 sha256>"
+                                    }
+                                }
+                            });
+                            let ext_str = serde_json::to_string_pretty(&ext_tpl).unwrap_or_default();
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                semantic_badge(
+                                    ui,
+                                    tp,
+                                    "体积 > 2MB · 请使用外链托管",
+                                    tp.semantic_warn,
+                                );
+                                if interactive_chip(
+                                    ui,
+                                    tp,
+                                    "复制 externalAssets.microrig 模板",
+                                    false,
+                                    tp.accent_highlight,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().copy_text(ext_str.clone());
+                                    state.set_feedback("已复制 externalAssets.microrig 外链模板", true, elapsed);
+                                }
+                            });
+                            ui.label(mono_meta(ext_str, type_scale::MICRO, tp.text_secondary));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "活体容器校验未通过: {}",
+                                mr.error.as_deref().unwrap_or("非法或损坏的 .microrig 文件")
+                            ))
+                            .size(crate::theme::scaled_px(type_scale::CAPTION))
+                            .color(tp.semantic_err),
+                        );
+                    }
+                });
+        }
+    });
+}
+
+fn workshop_text_input(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    label: &str,
+    val: &mut String,
+    hint: &str,
+    width: f32,
+) {
+    ui.label(
+        RichText::new(format!("{label}:"))
+            .size(crate::theme::scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    Frame::NONE
+        .fill(tp.bg_input)
+        .stroke(Stroke::new(1.0_f32, tp.border_glass))
+        .corner_radius(tp.badge_radius())
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(val)
+                    .frame(false)
+                    .hint_text(hint)
+                    .desired_width(width),
+            );
+        });
+}
+
+fn workshop_hex_field(ui: &mut Ui, tp: &ThemePalette, label: &str, hex: &mut String) {
+    let parsed = parse_hex_color(hex);
+    Frame::NONE
+        .fill(palette::with_alpha(tp.surface_2, 210))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if parsed.is_some() {
+                tp.hairline
+            } else {
+                tp.semantic_err
+            },
+        ))
+        .corner_radius(tp.badge_radius())
+        .inner_margin(Margin::symmetric(7, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                ui.painter().rect_filled(
+                    dot,
+                    CornerRadius::same(3),
+                    parsed.unwrap_or(tp.semantic_err),
+                );
+                ui.painter().rect_stroke(
+                    dot,
+                    CornerRadius::same(3),
+                    Stroke::new(0.8_f32, palette::with_alpha(tp.text_primary, 110)),
+                    StrokeKind::Inside,
+                );
+                ui.label(
+                    RichText::new(label)
+                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                        .color(tp.text_secondary),
+                );
+                ui.add(
+                    TextEdit::singleline(hex)
+                        .frame(false)
+                        .font(FontId::monospace(crate::theme::scaled_px(type_scale::MICRO)))
+                        .desired_width(64.0),
+                );
+            });
+        });
+}
+
+/// 社区与自制主题画廊（支持切换、载入工坊二次编辑、删除）。
+fn render_community_themes_gallery(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    themed_sdf_section(ui, tp, tp.accent_secondary, 14, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                format!("社区与自制主题画廊 ({})", state.remote_themes.len()),
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "支持切换 · 二次编辑 · 删除", tp.accent_secondary);
+        });
+        ui.add_space(8.0);
+
+        let entries = state.remote_themes.clone();
+        for entry in &entries {
+            let is_active = state
+                .active_remote_theme_id
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&entry.id));
+            Frame::NONE
+                .fill(if is_active {
+                    palette::mix_color(tp.surface_2, tp.accent_primary, 0.12, 232)
+                } else {
+                    palette::with_alpha(tp.surface_2, 206)
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_active {
+                        tp.accent_primary
+                    } else {
+                        tp.hairline
+                    },
+                ))
+                .corner_radius(tp.chip_radius())
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        for col in entry.swatches {
+                            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(3), col);
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(3),
+                                Stroke::new(0.8_f32, palette::with_alpha(tp.text_primary, 96)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        ui.label(bold_text(
+                            entry.name.as_str(),
+                            type_scale::CAPTION,
+                            tp.text_primary,
+                        ));
+                        ui.label(mono_meta(
+                            format!("{} · by {} · {} · {}", entry.id, entry.author, entry.color_scheme, entry.surface_style),
+                            type_scale::MICRO,
+                            tp.text_muted,
+                        ));
+                        if is_active {
+                            semantic_badge(ui, tp, "当前生效", tp.semantic_ok);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if interactive_chip(ui, tp, "删除", false, tp.semantic_err)
+                                .on_hover_text("从用户主题目录删除此社区主题")
+                                .clicked()
+                            {
+                                out.action = Some(ThemeCenterAction::DeleteRemoteTheme(entry.id.clone()));
+                            }
+                            if interactive_chip(ui, tp, "载入工坊", false, tp.accent_secondary)
+                                .on_hover_text("载入到上方主题工坊继续调整并重新打包")
+                                .clicked()
+                            {
+                                state.workshop = ThemeWorkshopDraft::from_community_entry(entry);
+                                state.workshop_open = true;
+                                state.set_feedback(format!("已将「{}」载入主题工坊", entry.name), true, elapsed);
+                            }
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Check),
+                                "应用此主题",
+                                tp.accent_primary,
+                                !is_active,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                out.action = Some(ThemeCenterAction::ActivateRemoteTheme(entry.id.clone()));
+                            }
+                        });
+                    });
+                });
+            ui.add_space(5.0);
+        }
+    });
 }
 
 #[cfg(test)]

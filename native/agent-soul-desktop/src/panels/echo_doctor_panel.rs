@@ -1357,9 +1357,9 @@ pub(super) fn render_echo_diary_subtab(
 
 fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
     let tp = active_palette();
-    let warm_body = Color32::from_rgb(0xF3, 0xEE, 0xE6);
-    let warm_quote = Color32::from_rgb(0xD8, 0xCE, 0xC2);
-    let warm_heading = Color32::from_rgb(0xFB, 0xF6, 0xEE);
+    let warm_body = tp.text_primary;
+    let warm_quote = tp.text_secondary;
+    let warm_heading = tp.text_primary;
 
     let mut in_code = false;
     let mut code_lines: Vec<&str> = Vec::new();
@@ -1375,14 +1375,14 @@ fn render_markdown_reader_body(ui: &mut Ui, src: &str) {
                         1.0_f32,
                         palette::with_alpha(tp.accent_secondary, 78),
                     ))
-                    .corner_radius(CornerRadius::same(10))
+                    .corner_radius(CornerRadius::same(tp.chip_radius()))
                     .inner_margin(Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.label(
                             RichText::new(code_txt)
                                 .monospace()
-                                .size(12.5)
+                                .size(crate::theme::scaled_px(12.5))
                                 .color(tp.accent_secondary),
                         );
                     });

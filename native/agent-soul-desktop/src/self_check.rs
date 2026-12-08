@@ -7,6 +7,7 @@ use crate::config::{
     discover_assets, discover_cjk_font_paths, load_embedded_app_icon, validate_target_url,
     LaunchConfig, APP_VERSION,
 };
+use crate::aurabot_ui::AURABOT_STUDIO_UI_LABELS;
 use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
 use crate::lifecycle::TRAY_MENU_ITEMS;
@@ -561,6 +562,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && EVENTS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && AURABOT_STUDIO_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SETTINGS_PANEL_UI_LABELS
@@ -1346,6 +1350,12 @@ mod tests {
             assert!(
                 check_text_no_tofu_symbols(label),
                 "events_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in AURABOT_STUDIO_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "aurabot_ui 标签含易乱码符号: {label}"
             );
         }
         for label in SETTINGS_PANEL_UI_LABELS {

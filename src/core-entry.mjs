@@ -411,11 +411,18 @@ loop.__huanqiByRound = huanqiByRound;
 loop.organs.push({
   name: 'huanqi',
   beforeCall: (obs) => {
-    if (!huanqiByRound.has(obs.sessionId)) huanqiByRound.set(obs.sessionId, new HuanqiDetector({
-      stallThreshold: (config.organs && config.organs.huanqi && config.organs.huanqi.stallThreshold) || 3,
-    }));
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return;
+    if (!huanqiByRound.has(obs.sessionId)) {
+      huanqiByRound.set(obs.sessionId, new HuanqiDetector({
+        stallThreshold: Number(hqCfg.stallThreshold) || 3,
+        containmentMin: Number.isFinite(Number(hqCfg.containmentMin)) ? Number(hqCfg.containmentMin) : 0.85,
+      }));
+    }
   },
   afterCall: (obs) => {
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return undefined;
     const d = huanqiByRound.get(obs.sessionId);
     if (!d) return undefined;
     const v = d.observe({ hasOutput: obs.hasOutput, reasoning: obs.reasoning });
@@ -428,6 +435,8 @@ loop.organs.push({
   },
   // ★ 回合要「自然结束」时再看一眼：这一轮真的是完成，还是废轮？
   endTurn: (obs) => {
+    const hqCfg = (config.organs && config.organs.huanqi) || {};
+    if (hqCfg.enabled === false) return undefined;
     const d = huanqiByRound.get(obs.sessionId);
     const v = obs.huanqi;
     if (!v || !v.stalled) return undefined;
@@ -990,8 +999,10 @@ sched.rule({
       //     而换气要的是「低频扫全部活跃会话」（扫一次几十秒），单独起规则反而更容易
       //     和 autonomy 撞在同一个 tick 上。这里加一道时间闸，30 分钟才真跑一次。
       //   ★ dryRun 默认 true —— 只诊断不动手。要真清，仍走手动 /api/huanqi/auto。
-      const HUANQI_EVERY = 30 * 60 * 1000;
-      if (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY) {
+      const hqEnabled = !(config.organs && config.organs.huanqi && config.organs.huanqi.enabled === false);
+      const patrolMins = Math.max(5, Math.min(1440, Number(config.organs && config.organs.huanqi && config.organs.huanqi.autoPatrolMinutes) || 30));
+      const HUANQI_EVERY = patrolMins * 60 * 1000;
+      if (hqEnabled && (!globalThis.__lastHuanqiAutoAt || Date.now() - globalThis.__lastHuanqiAutoAt >= HUANQI_EVERY)) {
         globalThis.__lastHuanqiAutoAt = Date.now();
         try {
           // ★ 2026-11-13：dryRun 传 false —— 但真正的闸在 autoHuanqi 里：

@@ -2793,6 +2793,10 @@ pub struct ConfigField {
     #[serde(default)]
     pub restart: bool,
     #[serde(default)]
+    pub hot_reload: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
     pub restart_why: Option<String>,
     #[serde(default)]
     pub wired: Option<bool>,
@@ -2994,6 +2998,97 @@ pub struct ConfigSaveResponse {
     pub stats: Option<ConfigStats>,
 }
 
+/// 逐模型能力与用户覆写元数据（`GET /api/llm/providers` & `POST /api/llm/probe-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+    #[serde(default)]
+    pub has_custom_override: bool,
+}
+
+impl ProviderModelProfile {
+    #[allow(dead_code)]
+    pub fn effective_supports_vision(&self) -> bool {
+        self.supports_vision
+            || self
+                .input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+    }
+}
+
+/// 逐模型精细覆写提交载荷（`POST /api/llm/provider-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverridePayload {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+}
+
+/// 端点草稿/已存探测响应（`POST /api/llm/probe-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeModelsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model_profiles: Vec<ProviderModelProfile>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3016,6 +3111,8 @@ pub struct LlmProviderInfo {
     pub created_at: i64,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_profiles: Vec<ProviderModelProfile>,
     #[serde(default)]
     pub configured: bool,
     #[serde(default)]
@@ -4689,6 +4786,26 @@ pub struct SelectableModelItem {
     pub max_tokens: u64,
     #[serde(default)]
     pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+}
+
+impl SelectableModelItem {
+    /// 当前模型是否支持图片/视觉多模态输入。
+    #[allow(dead_code)]
+    pub fn supports_image_input(&self) -> bool {
+        self.supports_vision
+            || self
+                .input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+    }
 }
 
 /// 17.2 按供应商归类的模型分组（供 UI 下拉选择器分组展示）。
@@ -8064,6 +8181,363 @@ pub struct ThemesCatalogResponse {
     #[serde(default)]
     pub themes: Vec<Value>,
     #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── 11b. v2.5 提案 C（肺活量与一键换气）& Wave 4 主题工坊 / 社区投稿 / MicroRig 校验 ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextWatermarkSpec {
+    #[serde(default)]
+    pub warn: f64,
+    #[serde(default)]
+    pub alert: f64,
+    #[serde(default)]
+    pub emergency: f64,
+    #[serde(default)]
+    pub compact: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextVitalsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub estimated_tokens: u64,
+    #[serde(default)]
+    pub window_tokens: u64,
+    #[serde(default)]
+    pub frame_count: usize,
+    #[serde(default)]
+    pub max_frames: usize,
+    #[serde(default)]
+    pub usage_ratio: f64,
+    #[serde(default)]
+    pub watermark: ContextWatermarkSpec,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextHuanqiResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub compacted: bool,
+    #[serde(default)]
+    pub dropped_frames: usize,
+    #[serde(default)]
+    pub kept_frames: usize,
+    #[serde(default)]
+    pub before_tokens: u64,
+    #[serde(default)]
+    pub after_tokens: u64,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePackageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub max_pr_bytes: u64,
+    #[serde(default)]
+    pub pr_eligible: bool,
+    #[serde(default)]
+    pub pr_hint: Option<String>,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeImportResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub theme: Option<Value>,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePreparePrResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub submission_dir: String,
+    #[serde(default)]
+    pub theme_dir: String,
+    #[serde(default)]
+    pub pr_template_path: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub within_git_limit: bool,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default)]
+    pub pr_title: String,
+    #[serde(default)]
+    pub pr_body: String,
+    #[serde(default)]
+    pub github_pr_url: String,
+    #[serde(default)]
+    pub gh_command: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigValidateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub crc_verified: bool,
+    #[serde(default)]
+    pub blob_count: usize,
+    #[serde(default)]
+    pub pose_count: usize,
+    #[serde(default)]
+    pub poses: Vec<String>,
+    #[serde(default)]
+    pub transition_clip_count: usize,
+    #[serde(default)]
+    pub privacy_clean: bool,
+    #[serde(default)]
+    pub requires_external_hosting: bool,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDeleteResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── 12. v2.5 无痛检测更新 (/api/update/*) ──────────────────────────────────
+
+fn de_update_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetInfo {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResponse {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub has_update: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub current_version: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub latest_version: String,
+    #[serde(default)]
+    pub tag_name: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub release_name: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub assets: Vec<UpdateAssetInfo>,
+    #[serde(default)]
+    pub recommended_asset_kind: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub cached: bool,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadStatus {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub asset_kind: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub downloaded_bytes: u64,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub total_bytes: u64,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub progress_pct: f32,
+    #[serde(default)]
+    pub sha256_verified: Option<bool>,
+    #[serde(default)]
+    pub sha256_expected: Option<String>,
+    #[serde(default)]
+    pub sha256_actual: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl UpdateDownloadStatus {
+    pub fn effective_pct(&self) -> f32 {
+        if self.state.eq_ignore_ascii_case("ready") {
+            return 100.0;
+        }
+        if self.progress_pct.is_finite() && self.progress_pct > 0.0 {
+            return self.progress_pct.clamp(0.0, 100.0);
+        }
+        if self.total_bytes > 0 {
+            return ((self.downloaded_bytes as f64 / self.total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32;
+        }
+        0.0
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state.to_ascii_lowercase().as_str(),
+            "downloading" | "verifying" | "applying"
+        )
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state.eq_ignore_ascii_case("ready")
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateApplyResponse {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub launched: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub should_exit_desktop: bool,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 

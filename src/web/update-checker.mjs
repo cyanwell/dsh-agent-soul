@@ -1,0 +1,947 @@
+// AgentSoul 无痛检测更新与下载应用模块 (src/web/update-checker.mjs)
+//
+// 零新增 npm 依赖：基于 Node 22 内置 fetch / crypto / fs / child_process。
+// 提供 4 个后端能力，对齐 Rust 原生桌面端契约：
+//   1. GET  /api/update/check?force=0|1
+//   2. POST /api/update/download
+//   3. GET  /api/update/download-status
+//   4. POST /api/update/apply
+
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { appRoot } from '../config.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PKG_JSON_PATH = path.resolve(HERE, '..', '..', 'package.json');
+
+export const DEFAULT_UPDATE_RELEASE_URL = 'https://api.github.com/repos/cyanwell/dsh-agent-soul/releases/latest';
+export const DEFAULT_CHECK_CACHE_TTL_MS = 20 * 60 * 1000; // 20 分钟
+export const ALLOWED_DOWNLOAD_HOSTS = Object.freeze([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+// ── 1 · SemVer 解析与严格比较 ──────────────────────────────────────────
+
+export function stripVersionPrefix(raw) {
+  return String(raw || '').trim().replace(/^[vV]+/, '');
+}
+
+export function parseSemver(raw) {
+  const s = stripVersionPrefix(raw);
+  if (!s) return null;
+  const noBuild = s.split('+')[0];
+  const dashIdx = noBuild.indexOf('-');
+  const corePart = dashIdx >= 0 ? noBuild.slice(0, dashIdx) : noBuild;
+  const prePart = dashIdx >= 0 ? noBuild.slice(dashIdx + 1) : '';
+  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(corePart);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  const prerelease = prePart
+    ? prePart.split('.').filter((p) => p.length > 0).map((p) => (/^\d+$/.test(p) ? Number(p) : p))
+    : [];
+  return { major, minor, patch, prerelease, normalized: `${major}.${minor}.${patch}${prePart ? '-' + prePart : ''}` };
+}
+
+/**
+ * 严格 SemVer 2.0.0 对比：a > b 返回 1，a < b 返回 -1，相等返回 0。
+ * 任一无法解析时返回 null。
+ */
+export function compareSemver(aRaw, bRaw) {
+  const a = parseSemver(aRaw);
+  const b = parseSemver(bRaw);
+  if (!a || !b) return null;
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+  const aPre = a.prerelease;
+  const bPre = b.prerelease;
+  if (!aPre.length && !bPre.length) return 0;
+  if (!aPre.length) return 1;
+  if (!bPre.length) return -1;
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const x = aPre[i];
+    const y = bPre[i];
+    if (x === y) continue;
+    const xNum = typeof x === 'number';
+    const yNum = typeof y === 'number';
+    if (xNum && yNum) return x > y ? 1 : -1;
+    if (xNum && !yNum) return -1;
+    if (!xNum && yNum) return 1;
+    return String(x) > String(y) ? 1 : -1;
+  }
+  return 0;
+}
+
+// ── 2 · URL 白名单校验（防 SSRF）与路径边界校验 ─────────────────────────
+
+export function isAllowedDownloadUrl(rawUrl, opts = {}) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const allowInsecureLocal = Boolean(opts.allowLocalhostForTest);
+  if (allowInsecureLocal && (u.protocol === 'http:' || u.protocol === 'https:') && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+    return true;
+  }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  const extra = Array.isArray(opts.allowedHosts) ? opts.allowedHosts.map((h) => String(h).toLowerCase()) : [];
+  const allowed = extra.length ? new Set([...ALLOWED_DOWNLOAD_HOSTS, ...extra]) : new Set(ALLOWED_DOWNLOAD_HOSTS);
+  return allowed.has(host);
+}
+
+function isSafeVersionDirName(ver) {
+  const s = String(ver || '').trim();
+  if (!s || s.length > 64) return false;
+  if (s === '.' || s === '..' || s.includes('/') || s.includes('\\') || s.includes('..')) return false;
+  return /^[0-9A-Za-z][0-9A-Za-z._-]*$/.test(s);
+}
+
+function isPathInsideDir(childPath, parentDir) {
+  const parent = path.resolve(parentDir);
+  const child = path.resolve(childPath);
+  const rel = path.relative(parent, child);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+// ── 3 · 安装形态识别、Release 解析与 SHA256SUMS 解析 ───────────────────
+
+export function readCurrentPackageVersion(pkgPath = PKG_JSON_PATH) {
+  try {
+    const raw = fs.readFileSync(pkgPath, 'utf8');
+    const j = JSON.parse(raw);
+    return stripVersionPrefix(j && j.version) || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+export function detectInstallMode({ installRoot, env = process.env } = {}) {
+  const home = String(installRoot || (env && env.AGENT_SOUL_HOME) || appRoot() || '').trim();
+  if (!home) return 'portable';
+  try {
+    const abs = path.resolve(home);
+    if (fs.existsSync(path.join(abs, 'current.txt')) || fs.existsSync(path.join(abs, 'portable.flag'))) {
+      return 'portable';
+    }
+    if (
+      fs.existsSync(path.join(abs, 'unins000.exe')) ||
+      fs.existsSync(path.join(abs, 'Uninstall.exe')) ||
+      /[\\/](Program Files|Program Files \(x86\)|AppData[\\/]Local[\\/]Programs)[\\/]/i.test(abs)
+    ) {
+      return 'installed';
+    }
+    if (fs.existsSync(path.join(abs, 'app')) && fs.existsSync(path.join(abs, 'data'))) {
+      return 'portable';
+    }
+  } catch { /* fallback */ }
+  return 'portable';
+}
+
+export function extractReleaseHighlights(body, limit = 5) {
+  const text = String(body || '');
+  if (!text.trim()) return [];
+  const out = [];
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    if (out.length >= limit) break;
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = /^(?:[-*+]|(?:\d+[.)]))\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const cleaned = m[1]
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .trim();
+    if (!cleaned || /^[-=_*]{3,}$/.test(cleaned)) continue;
+    out.push(cleaned.slice(0, 220));
+  }
+  return out;
+}
+
+function normalizeAsset(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const name = String(raw.name || '').trim();
+  const downloadUrl = String(raw.browser_download_url || raw.downloadUrl || '').trim();
+  if (!name || !downloadUrl) return null;
+  const size = Number.isFinite(Number(raw.size)) ? Number(raw.size) : null;
+  return {
+    name,
+    size,
+    downloadUrl,
+    contentType: raw.content_type || raw.contentType || null,
+    updatedAt: raw.updated_at || raw.updatedAt || null,
+  };
+}
+
+export function pickReleaseAssets(rawAssets, installMode = 'portable') {
+  const assets = (Array.isArray(rawAssets) ? rawAssets : []).map(normalizeAsset).filter(Boolean);
+  const setupAsset =
+    assets.find((a) => /^AgentSoul-Setup-.*\.exe$/i.test(a.name)) ||
+    assets.find((a) => /setup.*\.exe$/i.test(a.name)) ||
+    null;
+  const portableAsset =
+    assets.find((a) => /^AgentSoul-.*-portable\.zip$/i.test(a.name)) ||
+    assets.find((a) => /portable.*\.zip$/i.test(a.name)) ||
+    null;
+  const sha256Asset =
+    assets.find((a) => /^SHA256SUMS\.txt$/i.test(a.name)) ||
+    assets.find((a) => /sha256.*\.txt$/i.test(a.name)) ||
+    null;
+  const recommendedAsset = installMode === 'installed'
+    ? (setupAsset || portableAsset || null)
+    : (portableAsset || setupAsset || null);
+  return { setupAsset, portableAsset, sha256Asset, recommendedAsset };
+}
+
+export function parseSha256Sums(content, targetFileName) {
+  const target = path.basename(String(targetFileName || '').trim());
+  if (!target) return null;
+  const lines = String(content || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (!m) continue;
+    const hash = m[1].toLowerCase();
+    const fname = path.basename(m[2].trim().replace(/^\.\//, ''));
+    if (fname.toLowerCase() === target.toLowerCase()) {
+      return hash;
+    }
+  }
+  return null;
+}
+
+export function buildPortableUpdateScript({
+  zipPath,
+  installRoot,
+  version,
+  corePid,
+  logPath,
+}) {
+  const esc = (s) => String(s || '').replace(/'/g, "''");
+  return [
+    '# AgentSoul Portable In-Place Updater (auto-generated)',
+    '$ErrorActionPreference = "Stop"',
+    `$zipPath = '${esc(zipPath)}'`,
+    `$installRoot = '${esc(installRoot)}'`,
+    `$version = '${esc(version)}'`,
+    `$corePid = ${Number.isFinite(Number(corePid)) ? Math.floor(Number(corePid)) : 0}`,
+    `$logPath = '${esc(logPath)}'`,
+    '',
+    'function Write-Log([string]$msg) {',
+    '  $ts = (Get-Date).ToString("o")',
+    '  try { Add-Content -LiteralPath $logPath -Value "[$ts] $msg" -Encoding UTF8 } catch {}',
+    '}',
+    '',
+    'Write-Log "Starting portable update to $version from $zipPath"',
+    'Start-Sleep -Milliseconds 600',
+    '',
+    '# 1. Wait up to 30s for AgentSoulNative.exe and Core process to exit cleanly',
+    '$deadline = (Get-Date).AddSeconds(30)',
+    'while ((Get-Date) -lt $deadline) {',
+    '  $desk = Get-Process -Name "AgentSoulNative" -ErrorAction SilentlyContinue',
+    '  $coreAlive = $false',
+    '  if ($corePid -gt 0) {',
+    '    try { $null = Get-Process -Id $corePid -ErrorAction Stop; $coreAlive = $true } catch { $coreAlive = $false }',
+    '  }',
+    '  if ((-not $desk) -and (-not $coreAlive)) { break }',
+    '  Start-Sleep -Milliseconds 400',
+    '}',
+    '',
+    '$stageDir = Join-Path ([System.IO.Path]::GetDirectoryName($zipPath)) ("stage-" + $version)',
+    'if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }',
+    'New-Item -ItemType Directory -Path $stageDir -Force | Out-Null',
+    '',
+    'Write-Log "Extracting archive to $stageDir"',
+    'Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir -Force',
+    '',
+    '# Unwrap single top-level folder if archive contains one wrapper directory',
+    '$entries = Get-ChildItem -LiteralPath $stageDir',
+    '$payloadRoot = $stageDir',
+    'if ($entries.Count -eq 1 -and $entries[0].PSIsContainer -and ($entries[0].Name -ne "app")) {',
+    '  $payloadRoot = $entries[0].FullName',
+    '}',
+    '',
+    '# 2. Install new version into <installRoot>\\app\\<version> without touching <installRoot>\\data',
+    '$appRootDir = Join-Path $installRoot "app"',
+    '$targetAppVerDir = Join-Path $appRootDir $version',
+    'New-Item -ItemType Directory -Path $appRootDir -Force | Out-Null',
+    'if (Test-Path -LiteralPath $targetAppVerDir) { Remove-Item -LiteralPath $targetAppVerDir -Recurse -Force }',
+    '',
+    '$bundledAppVer = Join-Path (Join-Path $payloadRoot "app") $version',
+    '$bundledAppDir = Join-Path $payloadRoot "app"',
+    'if (Test-Path -LiteralPath $bundledAppVer) {',
+    '  Copy-Item -LiteralPath $bundledAppVer -Destination $targetAppVerDir -Recurse -Force',
+    '} elseif (Test-Path -LiteralPath $bundledAppDir) {',
+    '  $subVers = Get-ChildItem -LiteralPath $bundledAppDir -Directory',
+    '  if ($subVers.Count -eq 1) {',
+    '    Copy-Item -LiteralPath $subVers[0].FullName -Destination $targetAppVerDir -Recurse -Force',
+    '  } else {',
+    '    Copy-Item -LiteralPath $bundledAppDir -Destination $targetAppVerDir -Recurse -Force',
+    '  }',
+    '} else {',
+    '  New-Item -ItemType Directory -Path $targetAppVerDir -Force | Out-Null',
+    '  Get-ChildItem -LiteralPath $payloadRoot | ForEach-Object {',
+    '    if ($_.Name -ieq "data" -or $_.Name -ieq "config.json" -or $_.Name -ieq "token.txt" -or $_.Name -like "*.sqlite*" -or $_.Name -like "*.db*" -or $_.Name -like "*.key") {',
+    '      return',
+    '    }',
+    '    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $targetAppVerDir $_.Name) -Recurse -Force',
+    '  }',
+    '}',
+    '',
+    '# 3. Update root AgentSoulNative.exe if provided in archive (never overwrite data/ or secrets)',
+    'foreach ($exeName in @("AgentSoulNative.exe", "AgentSoul.exe")) {',
+    '  $cand = Join-Path $payloadRoot $exeName',
+    '  if (Test-Path -LiteralPath $cand) {',
+    '    Copy-Item -LiteralPath $cand -Destination (Join-Path $installRoot $exeName) -Force',
+    '    Write-Log "Updated root binary: $exeName"',
+    '  }',
+    '}',
+    '',
+    '# 4. Atomically write current.txt',
+    '$curTmp = Join-Path $installRoot "current.txt.tmp"',
+    '$curFile = Join-Path $installRoot "current.txt"',
+    'Set-Content -LiteralPath $curTmp -Value $version -NoNewline -Encoding UTF8',
+    'Move-Item -LiteralPath $curTmp -Destination $curFile -Force',
+    'Write-Log "Updated current.txt -> $version"',
+    '',
+    '# Cleanup staging directory',
+    'try { Remove-Item -LiteralPath $stageDir -Recurse -Force } catch {}',
+    '',
+    '# 5. Relaunch AgentSoulNative.exe',
+    '$desktopExe = Join-Path $installRoot "AgentSoulNative.exe"',
+    'if (Test-Path -LiteralPath $desktopExe) {',
+    '  Write-Log "Relaunching $desktopExe"',
+    '  Start-Process -FilePath $desktopExe -WorkingDirectory $installRoot',
+    '} else {',
+    '  Write-Log "AgentSoulNative.exe not found at $desktopExe; skipping relaunch"',
+    '}',
+    'Write-Log "Portable update complete"',
+  ].join('\r\n') + '\r\n';
+}
+
+// ── 4 · 带白名单校验的重定向安全 Fetch ─────────────────────────────────
+
+async function safeWhitelistedFetch(url, { fetchImpl = globalThis.fetch, headers = {}, whitelistOpts = {}, maxRedirects = 5, timeoutMs = 30000 } = {}) {
+  let currentUrl = String(url || '');
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    if (!isAllowedDownloadUrl(currentUrl, whitelistOpts)) {
+      const err = new Error('下载 URL 不在允许的白名单域名内（已拦截）: ' + currentUrl);
+      err.code = 'URL_NOT_WHITELISTED';
+      throw err;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    let res;
+    try {
+      res = await fetchImpl(currentUrl, {
+        method: 'GET',
+        headers: Object.assign({ 'User-Agent': 'AgentSoul-Updater' }, headers),
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+      if (!loc) {
+        const err = new Error(`重定向响应缺少 Location 头（HTTP ${res.status}）`);
+        err.code = 'REDIRECT_INVALID';
+        throw err;
+      }
+      currentUrl = new URL(loc, currentUrl).toString();
+      continue;
+    }
+    return res;
+  }
+  const err = new Error('下载重定向次数过多');
+  err.code = 'TOO_MANY_REDIRECTS';
+  throw err;
+}
+
+// ── 5 · 更新检查与下载器实例 ───────────────────────────────────────────
+
+export function createUpdateChecker(opts = {}) {
+  const dataDir = path.resolve(opts.dataDir || path.join(appRoot(), 'data'));
+  const updatesRoot = path.join(dataDir, 'updates');
+  const fetchImpl = opts.fetch || globalThis.fetch;
+  const cacheTtlMs = Number(opts.cacheTtlMs) > 0 ? Number(opts.cacheTtlMs) : DEFAULT_CHECK_CACHE_TTL_MS;
+  const spawnProcess = typeof opts.spawnProcess === 'function'
+    ? opts.spawnProcess
+    : (cmd, args, spawnOpts) => {
+        const child = spawn(cmd, args, spawnOpts);
+        child.unref?.();
+        return child;
+      };
+  const whitelistOpts = {
+    allowedHosts: opts.allowedHosts,
+    allowLocalhostForTest: Boolean(opts.allowLocalhostForTest),
+  };
+
+  let checkCache = null; // { at, etag, payload }
+  let checkInflight = null;
+
+  let downloadState = {
+    state: 'idle', // 'idle' | 'downloading' | 'verifying' | 'ready' | 'error'
+    version: null,
+    assetName: null,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    progress: 0,
+    sha256Verified: false,
+    filePath: null,
+    dirPath: null,
+    error: null,
+  };
+  let activeDownloadPromise = null;
+
+  function getReleaseUrl() {
+    if (opts.releaseUrl) return String(opts.releaseUrl);
+    if (process.env.AGENT_SOUL_UPDATE_URL && process.env.AGENT_SOUL_UPDATE_URL.trim()) {
+      return process.env.AGENT_SOUL_UPDATE_URL.trim();
+    }
+    return DEFAULT_UPDATE_RELEASE_URL;
+  }
+
+  function getCurrentVersion() {
+    if (opts.currentVersion) return stripVersionPrefix(opts.currentVersion);
+    return readCurrentPackageVersion(opts.packageJsonPath || PKG_JSON_PATH);
+  }
+
+  function getInstallMode() {
+    if (opts.installMode === 'portable' || opts.installMode === 'installed') return opts.installMode;
+    return detectInstallMode({ installRoot: opts.installRoot });
+  }
+
+  function buildCheckResponse(releaseData, { fromCache = false, checkedAt = new Date().toISOString(), error = null, ok = true } = {}) {
+    const currentVersion = getCurrentVersion();
+    const installMode = getInstallMode();
+    if (!releaseData) {
+      return {
+        ok,
+        currentVersion,
+        latestVersion: null,
+        hasUpdate: false,
+        releaseUrl: null,
+        releaseName: null,
+        publishedAt: null,
+        notes: '',
+        highlights: [],
+        installMode,
+        recommendedAsset: null,
+        setupAsset: null,
+        portableAsset: null,
+        sha256Asset: null,
+        checkedAt,
+        fromCache,
+        error,
+      };
+    }
+    const latestVersion = stripVersionPrefix(releaseData.tag_name || releaseData.name || '');
+    const cmp = latestVersion ? compareSemver(latestVersion, currentVersion) : null;
+    const hasUpdate = cmp !== null ? cmp > 0 : false;
+    const notes = String(releaseData.body || '');
+    const highlights = extractReleaseHighlights(notes, 5);
+    const { setupAsset, portableAsset, sha256Asset, recommendedAsset } = pickReleaseAssets(releaseData.assets, installMode);
+
+    return {
+      ok,
+      currentVersion,
+      latestVersion: latestVersion || null,
+      hasUpdate,
+      releaseUrl: releaseData.html_url || null,
+      releaseName: releaseData.name || releaseData.tag_name || null,
+      publishedAt: releaseData.published_at || null,
+      notes,
+      highlights,
+      installMode,
+      recommendedAsset,
+      setupAsset,
+      portableAsset,
+      sha256Asset,
+      checkedAt,
+      fromCache,
+      error,
+    };
+  }
+
+  async function checkUpdate({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && checkCache && (now - checkCache.at) < cacheTtlMs) {
+      return buildCheckResponse(checkCache.releaseData, {
+        fromCache: true,
+        checkedAt: new Date(checkCache.at).toISOString(),
+        ok: true,
+        error: null,
+      });
+    }
+    if (!force && checkInflight) {
+      return checkInflight;
+    }
+
+    const job = (async () => {
+      const releaseUrl = getReleaseUrl();
+      const headers = {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'AgentSoul-Updater/' + getCurrentVersion(),
+      };
+      if (checkCache && checkCache.etag) {
+        headers['If-None-Match'] = checkCache.etag;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Number(opts.checkTimeoutMs) > 0 ? Number(opts.checkTimeoutMs) : 12000);
+      timer.unref?.();
+      try {
+        const res = await fetchImpl(releaseUrl, { method: 'GET', headers, signal: controller.signal });
+        const checkedAt = new Date().toISOString();
+
+        if (res.status === 304 && checkCache && checkCache.releaseData) {
+          checkCache.at = Date.now();
+          return buildCheckResponse(checkCache.releaseData, {
+            fromCache: true,
+            checkedAt,
+            ok: true,
+            error: null,
+          });
+        }
+
+        if (!res.ok) {
+          const msg = `检查更新失败（HTTP ${res.status}）`;
+          if (checkCache && checkCache.releaseData) {
+            return buildCheckResponse(checkCache.releaseData, {
+              fromCache: true,
+              checkedAt,
+              ok: false,
+              error: msg,
+            });
+          }
+          return buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg });
+        }
+
+        const releaseData = await res.json();
+        const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null;
+        checkCache = { at: Date.now(), etag: etag || (checkCache && checkCache.etag) || null, releaseData };
+        return buildCheckResponse(releaseData, { fromCache: false, checkedAt, ok: true, error: null });
+      } catch (e) {
+        const checkedAt = new Date().toISOString();
+        const msg = '检查更新请求失败：' + String((e && e.message) || e);
+        if (checkCache && checkCache.releaseData) {
+          return buildCheckResponse(checkCache.releaseData, {
+            fromCache: true,
+            checkedAt,
+            ok: false,
+            error: msg,
+          });
+        }
+        return buildCheckResponse(null, { fromCache: false, checkedAt, ok: false, error: msg });
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+
+    if (!force) {
+      checkInflight = job.finally(() => { checkInflight = null; });
+      return checkInflight;
+    }
+    return job;
+  }
+
+  function getDownloadStatus() {
+    return Object.assign({ ok: downloadState.state !== 'error' }, downloadState);
+  }
+
+  async function startDownload({ version, assetKind = 'auto' } = {}) {
+    if (downloadState.state === 'downloading' || downloadState.state === 'verifying') {
+      return { httpStatus: 200, body: getDownloadStatus() };
+    }
+
+    const kind = String(assetKind || 'auto').toLowerCase();
+    if (!['auto', 'portable', 'setup'].includes(kind)) {
+      return {
+        httpStatus: 400,
+        body: { ok: false, error: '无效的 assetKind，只能是 auto / portable / setup' },
+      };
+    }
+
+    let checkRes = checkCache && checkCache.releaseData
+      ? buildCheckResponse(checkCache.releaseData, { fromCache: true, ok: true })
+      : await checkUpdate({ force: false });
+    if (version && checkRes.latestVersion && stripVersionPrefix(version) !== checkRes.latestVersion) {
+      checkRes = await checkUpdate({ force: true });
+    }
+    if (!checkRes.ok && !checkRes.latestVersion) {
+      return {
+        httpStatus: 502,
+        body: { ok: false, error: checkRes.error || '无法获取最新发行版信息' },
+      };
+    }
+
+    const targetVersion = stripVersionPrefix(version || checkRes.latestVersion || '');
+    if (!isSafeVersionDirName(targetVersion)) {
+      return { httpStatus: 400, body: { ok: false, error: '版本号非法，无法创建更新目录' } };
+    }
+
+    const chosenAsset = kind === 'setup'
+      ? checkRes.setupAsset
+      : (kind === 'portable' ? checkRes.portableAsset : checkRes.recommendedAsset);
+    if (!chosenAsset) {
+      return { httpStatus: 404, body: { ok: false, error: `发行版中未找到匹配的安装包资产（assetKind=${kind}）` } };
+    }
+    if (!checkRes.sha256Asset) {
+      return { httpStatus: 422, body: { ok: false, error: '发行版缺少 SHA256SUMS.txt，拒绝未校验下载' } };
+    }
+
+    if (!isAllowedDownloadUrl(chosenAsset.downloadUrl, whitelistOpts)) {
+      return { httpStatus: 403, body: { ok: false, error: '安装包下载地址不在允许的 GitHub 域名白名单内' } };
+    }
+    if (!isAllowedDownloadUrl(checkRes.sha256Asset.downloadUrl, whitelistOpts)) {
+      return { httpStatus: 403, body: { ok: false, error: 'SHA256SUMS.txt 下载地址不在允许的 GitHub 域名白名单内' } };
+    }
+
+    const targetDir = path.resolve(updatesRoot, targetVersion);
+    if (!isPathInsideDir(targetDir, updatesRoot)) {
+      return { httpStatus: 400, body: { ok: false, error: '目标目录越界，已拒绝' } };
+    }
+    const safeAssetName = path.basename(chosenAsset.name);
+    const finalFilePath = path.resolve(targetDir, safeAssetName);
+    if (!isPathInsideDir(finalFilePath, targetDir)) {
+      return { httpStatus: 400, body: { ok: false, error: '资产文件名非法，已拒绝' } };
+    }
+
+    downloadState = {
+      state: 'downloading',
+      version: targetVersion,
+      assetName: safeAssetName,
+      downloadedBytes: 0,
+      totalBytes: Number.isFinite(chosenAsset.size) ? chosenAsset.size : 0,
+      progress: 0,
+      sha256Verified: false,
+      filePath: finalFilePath,
+      dirPath: targetDir,
+      error: null,
+    };
+
+    activeDownloadPromise = (async () => {
+      const partPath = finalFilePath + '.part';
+      const sumsPath = path.join(targetDir, 'SHA256SUMS.txt');
+      try {
+        await fsPromises.mkdir(targetDir, { recursive: true });
+
+        // 1. 下载 SHA256SUMS.txt
+        const sumRes = await safeWhitelistedFetch(checkRes.sha256Asset.downloadUrl, {
+          fetchImpl,
+          whitelistOpts,
+          timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 60000,
+        });
+        if (!sumRes.ok) {
+          throw new Error(`下载 SHA256SUMS.txt 失败（HTTP ${sumRes.status}）`);
+        }
+        const sumsText = await sumRes.text();
+        await fsPromises.writeFile(sumsPath, sumsText, 'utf8');
+        const expectedSha256 = parseSha256Sums(sumsText, safeAssetName);
+        if (!expectedSha256) {
+          throw new Error(`SHA256SUMS.txt 中未找到 ${safeAssetName} 的校验条目`);
+        }
+
+        // 2. 流式下载资产并同步计算 SHA256
+        const assetRes = await safeWhitelistedFetch(chosenAsset.downloadUrl, {
+          fetchImpl,
+          whitelistOpts,
+          timeoutMs: Number(opts.downloadTimeoutMs) > 0 ? Number(opts.downloadTimeoutMs) : 10 * 60 * 1000,
+        });
+        if (!assetRes.ok) {
+          throw new Error(`下载安装包失败（HTTP ${assetRes.status}）`);
+        }
+        const cl = assetRes.headers && typeof assetRes.headers.get === 'function'
+          ? Number(assetRes.headers.get('content-length'))
+          : 0;
+        if (Number.isFinite(cl) && cl > 0) {
+          downloadState.totalBytes = cl;
+        }
+
+        const hash = crypto.createHash('sha256');
+        const outStream = fs.createWriteStream(partPath);
+        try {
+          if (assetRes.body && typeof assetRes.body[Symbol.asyncIterator] === 'function') {
+            for await (const chunk of assetRes.body) {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              hash.update(buf);
+              if (!outStream.write(buf)) {
+                await new Promise((r) => outStream.once('drain', r));
+              }
+              downloadState.downloadedBytes += buf.length;
+              if (downloadState.totalBytes > 0) {
+                downloadState.progress = Math.min(0.99, Number((downloadState.downloadedBytes / downloadState.totalBytes).toFixed(4)));
+              }
+            }
+          } else {
+            const buf = Buffer.from(await assetRes.arrayBuffer());
+            hash.update(buf);
+            outStream.write(buf);
+            downloadState.downloadedBytes = buf.length;
+            if (!downloadState.totalBytes) downloadState.totalBytes = buf.length;
+            downloadState.progress = 0.99;
+          }
+          await new Promise((resolve, reject) => {
+            outStream.once('error', reject);
+            outStream.end(resolve);
+          });
+        } catch (streamErr) {
+          try { outStream.destroy(); } catch {}
+          throw streamErr;
+        }
+
+        // 3. 校验 SHA256
+        downloadState.state = 'verifying';
+        const actualSha256 = hash.digest('hex').toLowerCase();
+        if (actualSha256 !== expectedSha256) {
+          try { await fsPromises.unlink(partPath); } catch {}
+          try { await fsPromises.unlink(finalFilePath); } catch {}
+          throw new Error(`SHA256 校验失败：期望 ${expectedSha256.slice(0, 12)}… 实际 ${actualSha256.slice(0, 12)}…（已删除损坏文件）`);
+        }
+
+        if (fs.existsSync(finalFilePath)) {
+          await fsPromises.unlink(finalFilePath);
+        }
+        await fsPromises.rename(partPath, finalFilePath);
+        if (!downloadState.totalBytes) {
+          downloadState.totalBytes = downloadState.downloadedBytes;
+        }
+        await fsPromises.writeFile(
+          path.join(targetDir, '.verified.json'),
+          JSON.stringify({
+            version: targetVersion,
+            assetName: safeAssetName,
+            sha256: actualSha256,
+            size: downloadState.downloadedBytes,
+            verifiedAt: new Date().toISOString(),
+          }, null, 2),
+          'utf8',
+        );
+
+        downloadState = {
+          state: 'ready',
+          version: targetVersion,
+          assetName: safeAssetName,
+          downloadedBytes: downloadState.downloadedBytes,
+          totalBytes: downloadState.totalBytes,
+          progress: 1,
+          sha256Verified: true,
+          filePath: finalFilePath,
+          dirPath: targetDir,
+          error: null,
+        };
+      } catch (e) {
+        try { if (fs.existsSync(partPath)) await fsPromises.unlink(partPath); } catch {}
+        downloadState = Object.assign({}, downloadState, {
+          state: 'error',
+          sha256Verified: false,
+          error: String((e && e.message) || e),
+        });
+      } finally {
+        activeDownloadPromise = null;
+      }
+    })();
+
+    return { httpStatus: 200, body: getDownloadStatus() };
+  }
+
+  function resolveVerifiedArtifact(requestedVersion) {
+    const reqVer = requestedVersion ? stripVersionPrefix(requestedVersion) : null;
+    if (
+      downloadState.state === 'ready' &&
+      downloadState.sha256Verified === true &&
+      downloadState.filePath &&
+      fs.existsSync(downloadState.filePath) &&
+      (!reqVer || reqVer === downloadState.version)
+    ) {
+      return {
+        version: downloadState.version,
+        assetName: downloadState.assetName,
+        filePath: downloadState.filePath,
+        dirPath: downloadState.dirPath,
+        sha256Verified: true,
+      };
+    }
+
+    // 兼容进程重启后从磁盘 .verified.json 恢复（仍严格校验路径边界与文件存在）
+    const ver = reqVer || downloadState.version;
+    if (ver && isSafeVersionDirName(ver)) {
+      const dir = path.resolve(updatesRoot, ver);
+      if (isPathInsideDir(dir, updatesRoot)) {
+        const metaFile = path.join(dir, '.verified.json');
+        try {
+          if (fs.existsSync(metaFile)) {
+            const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+            const assetName = path.basename(String(meta && meta.assetName || ''));
+            const fp = assetName ? path.resolve(dir, assetName) : null;
+            if (fp && isPathInsideDir(fp, dir) && fs.existsSync(fp) && meta.sha256) {
+              return {
+                version: ver,
+                assetName,
+                filePath: fp,
+                dirPath: dir,
+                sha256Verified: true,
+              };
+            }
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    return null;
+  }
+
+  async function applyUpdate({ mode, version } = {}) {
+    const m = String(mode || '').trim();
+    if (!['in_place', 'open_folder', 'launch_setup'].includes(m)) {
+      return { httpStatus: 400, body: { ok: false, error: '无效的 mode，只能是 in_place / open_folder / launch_setup' } };
+    }
+
+    const verified = resolveVerifiedArtifact(version);
+
+    if (m === 'open_folder') {
+      let dirPath = verified ? verified.dirPath : null;
+      let filePath = verified ? verified.filePath : null;
+      if (!dirPath) {
+        const ver = version ? stripVersionPrefix(version) : downloadState.version;
+        if (ver && isSafeVersionDirName(ver)) {
+          const candDir = path.resolve(updatesRoot, ver);
+          if (isPathInsideDir(candDir, updatesRoot) && fs.existsSync(candDir)) {
+            dirPath = candDir;
+            if (downloadState.filePath && isPathInsideDir(downloadState.filePath, candDir) && fs.existsSync(downloadState.filePath)) {
+              filePath = downloadState.filePath;
+            }
+          }
+        }
+      }
+      if (!dirPath || !isPathInsideDir(dirPath, updatesRoot) || !fs.existsSync(dirPath)) {
+        return { httpStatus: 404, body: { ok: false, error: '更新目录不存在或不在安全 updates 目录内' } };
+      }
+
+      if (process.platform === 'win32') {
+        const args = filePath && fs.existsSync(filePath)
+          ? ['/select,' + filePath]
+          : [dirPath];
+        spawnProcess('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: false });
+      }
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          mode: 'open_folder',
+          shouldExitDesktop: false,
+          message: '已打开更新文件目录',
+          dirPath,
+          filePath,
+        },
+      };
+    }
+
+    if (!verified || verified.sha256Verified !== true || !verified.filePath || !isPathInsideDir(verified.filePath, updatesRoot)) {
+      return {
+        httpStatus: 409,
+        body: { ok: false, error: '更新包尚未完成下载或未通过 SHA256 校验，禁止应用更新' },
+      };
+    }
+
+    const ext = path.extname(verified.filePath).toLowerCase();
+    const launchDelayMs = Number.isFinite(Number(opts.applyLaunchDelayMs)) ? Math.max(0, Number(opts.applyLaunchDelayMs)) : 300;
+
+    if (m === 'launch_setup' || (m === 'in_place' && ext === '.exe')) {
+      if (ext !== '.exe') {
+        return { httpStatus: 400, body: { ok: false, error: '当前已下载的更新包不是 .exe 安装包，无法使用 launch_setup' } };
+      }
+      const launchTimer = setTimeout(() => {
+        try {
+          spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+        } catch { /* ignore */ }
+      }, launchDelayMs);
+      launchTimer.unref?.();
+      return {
+        httpStatus: 200,
+        body: {
+          ok: true,
+          mode: m,
+          shouldExitDesktop: true,
+          message: '即将拉起安装程序，请等待当前桌面端退出完成升级',
+          dirPath: verified.dirPath,
+          filePath: verified.filePath,
+        },
+      };
+    }
+
+    // m === 'in_place' && 便携版 .zip
+    if (ext !== '.zip') {
+      return { httpStatus: 400, body: { ok: false, error: `不支持的便携包格式：${ext || '(无扩展名)'}` } };
+    }
+
+    const installRoot = path.resolve(opts.installRoot || process.env.AGENT_SOUL_HOME || appRoot());
+    const scriptPath = path.join(verified.dirPath, 'apply-portable-update.ps1');
+    const logPath = path.join(verified.dirPath, 'apply-portable-update.log');
+    const scriptBody = buildPortableUpdateScript({
+      zipPath: verified.filePath,
+      installRoot,
+      version: verified.version,
+      corePid: process.pid,
+      logPath,
+    });
+    await fsPromises.writeFile(scriptPath, scriptBody, 'utf8');
+
+    const launchTimer = setTimeout(() => {
+      try {
+        spawnProcess(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+          { detached: true, stdio: 'ignore', windowsHide: true },
+        );
+      } catch { /* ignore */ }
+    }, launchDelayMs);
+    launchTimer.unref?.();
+
+    return {
+      httpStatus: 200,
+      body: {
+        ok: true,
+        mode: 'in_place',
+        shouldExitDesktop: true,
+        message: '已启动便携版无缝就地更新脚本（严格保留 data/ 与密钥配置），正在退出桌面端以完成替换',
+        dirPath: verified.dirPath,
+        filePath: verified.filePath,
+        scriptPath,
+      },
+    };
+  }
+
+  return {
+    checkUpdate,
+    startDownload,
+    getDownloadStatus,
+    applyUpdate,
+    waitForActiveDownload: () => activeDownloadPromise,
+  };
+}

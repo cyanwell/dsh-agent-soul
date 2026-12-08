@@ -1,0 +1,160 @@
+{
+  "schema": "agentsoul.theme-registry/v1",
+  "maxGitThemeBytes": 2097152,
+  "count": 8,
+  "themes": [
+    {
+      "id": "obsidian-prism",
+      "codeNum": "01",
+      "name": "玄曜棱镜 · Prism",
+      "shortLabel": "棱镜",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "chamfer",
+        "tactical",
+        "monolith"
+      ],
+      "sizeBytes": 2502,
+      "wcagPass": true,
+      "path": "themes/obsidian-prism/manifest.json"
+    },
+    {
+      "id": "spatial-astral-study",
+      "codeNum": "02",
+      "name": "星穹液璃 · Astral",
+      "shortLabel": "星穹",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "glass",
+        "astral",
+        "spatial"
+      ],
+      "sizeBytes": 2598,
+      "wcagPass": true,
+      "path": "themes/spatial-astral-study/manifest.json"
+    },
+    {
+      "id": "neo-celadon-editorial",
+      "codeNum": "03",
+      "name": "天青宋韵 · Celadon",
+      "shortLabel": "天青",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "paper",
+        "editorial",
+        "celadon"
+      ],
+      "sizeBytes": 2573,
+      "wcagPass": true,
+      "path": "themes/neo-celadon-editorial/manifest.json"
+    },
+    {
+      "id": "abyssal-biolume",
+      "codeNum": "04",
+      "name": "深海鲸歌 · Abyssal",
+      "shortLabel": "鲸歌",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "default",
+        "ocean",
+        "bioluminescent"
+      ],
+      "sizeBytes": 2608,
+      "wcagPass": true,
+      "path": "themes/abyssal-biolume/manifest.json"
+    },
+    {
+      "id": "sunlit-conservatory",
+      "codeNum": "08",
+      "name": "白昼温室 · Sunlit",
+      "shortLabel": "温室",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "bookmark",
+        "journal",
+        "botanical"
+      ],
+      "sizeBytes": 2498,
+      "wcagPass": true,
+      "path": "themes/sunlit-conservatory/manifest.json"
+    },
+    {
+      "id": "astrolabe-lattice",
+      "codeNum": "09",
+      "name": "星象仪轨 · Astrolabe",
+      "shortLabel": "星象",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "double-rim",
+        "observatory",
+        "gold"
+      ],
+      "sizeBytes": 2502,
+      "wcagPass": true,
+      "path": "themes/astrolabe-lattice/manifest.json"
+    },
+    {
+      "id": "golden-dusk-study",
+      "codeNum": "10",
+      "name": "暖暮书斋 · Dusk",
+      "shortLabel": "暖暮",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "warm",
+        "dusk",
+        "study"
+      ],
+      "sizeBytes": 2525,
+      "wcagPass": true,
+      "path": "themes/golden-dusk-study/manifest.json"
+    },
+    {
+      "id": "gemini-starcat",
+      "codeNum": "11",
+      "name": "Gemini 星语猫娘 · Starcat",
+      "shortLabel": "星语猫娘",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "flagship",
+        "double-rim",
+        "aurora",
+        "starcat"
+      ],
+      "sizeBytes": 279531,
+      "wcagPass": true,
+      "path": "themes/gemini-starcat/manifest.json"
+    }
+  ]
+}

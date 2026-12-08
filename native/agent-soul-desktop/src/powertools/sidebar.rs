@@ -865,7 +865,12 @@ impl OverviewSidebar {
                 self.peek_until = now + 0.35;
             }
             let want = now < self.peek_until;
-            let fade = ctx.animate_bool_with_time(Id::new("pt_overview_peek_fade"), want, 0.15);
+            let fade = crate::ui_motion::animate_bool(
+                ctx,
+                Id::new("pt_overview_peek_fade"),
+                want,
+                0.15,
+            );
             if want {
                 ctx.request_repaint_after(Duration::from_secs_f64(
                     (self.peek_until - now).clamp(0.02, 0.4),
@@ -1126,11 +1131,15 @@ impl OverviewSidebar {
             Rect::from_center_size(pos2(rect.right() - 8.0 - 11.0, cy), vec2(22.0, 22.0));
         let pin_rect = more_rect.translate(vec2(-24.0, 0.0));
 
-        let pin_rot = ui.ctx().animate_value_with_time(
-            Id::new("pt_overview_pin_rot"),
-            if self.pinned { 0.0 } else { 35.0 },
-            0.14,
-        );
+        let pin_rot = if crate::theme::active_motion_mode() == crate::theme::MotionMode::Off {
+            if self.pinned { 0.0 } else { 35.0 }
+        } else {
+            ui.ctx().animate_value_with_time(
+                Id::new("pt_overview_pin_rot"),
+                if self.pinned { 0.0 } else { 35.0 },
+                0.14,
+            )
+        };
         let pin = super::widgets::icon_button_at(
             ui,
             pin_rect,
@@ -1263,9 +1272,12 @@ impl OverviewSidebar {
                 vec2(w - 8.0, 32.0),
             );
             let resp = ui.interact(r, Id::new(("pt_overview_nav", i)), Sense::click());
-            let hov = ui
-                .ctx()
-                .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
+            let hov = crate::ui_motion::animate_bool(
+                ui.ctx(),
+                resp.id.with("hov"),
+                resp.hovered(),
+                0.12,
+            );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1319,14 +1331,18 @@ impl OverviewSidebar {
             pos2(outer.right() - 4.0, outer.bottom() - 4.0),
         );
         let resp = ui.interact(toggle, Id::new(("pt_overview_sec", key)), Sense::click());
-        let hov = ui.ctx().animate_bool_with_time(
+        let hov = crate::ui_motion::animate_bool(
+            ui.ctx(),
             resp.id.with("hov"),
             resp.hovered() || resp.has_focus(),
             0.15,
         );
-        let rot = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("rot"), expanded, 0.15);
+        let rot = crate::ui_motion::animate_bool(
+            ui.ctx(),
+            resp.id.with("rot"),
+            expanded,
+            0.15,
+        );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }

@@ -84,6 +84,12 @@ export function createKernelClient(opts = {}) {
   const dataDir = opts.dataDir || 'data';
   const soulRoot = opts.soulRoot || '';
   const log = typeof opts.log === 'function' ? opts.log : () => {};
+  const spawnFn = typeof opts.spawnFn === 'function' ? opts.spawnFn : spawn;
+  const fastPollMs = Number(opts.fastPollMs) > 0 ? Math.floor(Number(opts.fastPollMs)) : 2000;
+  const keepalivePollMs = Number(opts.keepalivePollMs) > 0 ? Math.floor(Number(opts.keepalivePollMs)) : 30000;
+  const maxBuildingPollMs = Number(opts.maxBuildingPollMs) > 0 ? Math.floor(Number(opts.maxBuildingPollMs)) : 10 * 60 * 1000;
+  const statusRefreshGapMs = Number(opts.statusRefreshGapMs) > 0 ? Math.floor(Number(opts.statusRefreshGapMs)) : 1500;
+  const healthTimeoutMs = Number(opts.healthTimeoutMs) > 0 ? Math.floor(Number(opts.healthTimeoutMs)) : 1200;
 
   let child = null;
   let port = 0;
@@ -93,6 +99,11 @@ export function createKernelClient(opts = {}) {
   let startPromise = null;
   let lastError = null;
   let agent = null;
+  let pollTimer = null;
+  let pollMode = null; // 'fast' | 'keepalive' | null
+  let buildingPollStartedAt = 0;
+  let lastHealthAt = 0;
+  let refreshInflight = null;
   let metrics = {
     rssMb: 0,
     built: false,
@@ -109,6 +120,48 @@ export function createKernelClient(opts = {}) {
       sessions: 0,
       rows: 0,
     };
+  }
+
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollMode = null;
+    buildingPollStartedAt = 0;
+  }
+
+  function ensurePolling() {
+    if (!ready || !port || stopping) {
+      stopPolling();
+      return;
+    }
+    const needsFast = !metrics.built || metrics.building;
+    const now = Date.now();
+    if (needsFast && !buildingPollStartedAt) {
+      buildingPollStartedAt = now;
+    } else if (!needsFast) {
+      buildingPollStartedAt = 0;
+    }
+    const fastExpired = needsFast && buildingPollStartedAt > 0 && (now - buildingPollStartedAt) >= maxBuildingPollMs;
+    const wantMode = (needsFast && !fastExpired) ? 'fast' : 'keepalive';
+    if (pollMode === wantMode && pollTimer) return;
+
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollMode = wantMode;
+    const intervalMs = wantMode === 'fast' ? fastPollMs : keepalivePollMs;
+    pollTimer = setInterval(() => {
+      if (!ready || !port || stopping) {
+        stopPolling();
+        return;
+      }
+      if (refreshInflight) return;
+      refreshStatus(healthTimeoutMs).catch(() => null);
+    }, intervalMs);
+    pollTimer.unref?.();
   }
 
   function syncMetrics(payload) {
@@ -211,8 +264,13 @@ export function createKernelClient(opts = {}) {
   }
 
   async function health(ms = 1500) {
+    lastHealthAt = Date.now();
     const res = await requestJson('GET', '/kernel/health', null, ms);
+    lastHealthAt = Date.now();
     syncMetrics(res);
+    if (ready && port && !stopping) {
+      ensurePolling();
+    }
     return res;
   }
 
@@ -231,7 +289,7 @@ export function createKernelClient(opts = {}) {
 
       let spawned;
       try {
-        spawned = spawn(binPath, args, {
+        spawned = spawnFn(binPath, args, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -261,10 +319,13 @@ export function createKernelClient(opts = {}) {
         lastError = String((e && e.message) || e);
         log('[rust-kernel] 进程错误：' + lastError);
         if (child === spawned) {
+          stopPolling();
           ready = false;
           port = 0;
           pid = 0;
           child = null;
+          lastHealthAt = 0;
+          refreshInflight = null;
           resetMetrics();
         }
         settle(false);
@@ -322,11 +383,14 @@ export function createKernelClient(opts = {}) {
       spawned.on('exit', (code, signal) => {
         const wasReady = ready && child === spawned;
         if (child === spawned) {
+          stopPolling();
           ready = false;
           port = 0;
           pid = 0;
           child = null;
           startPromise = null;
+          lastHealthAt = 0;
+          refreshInflight = null;
           if (activeKernelClient === api) activeKernelClient = null;
           resetMetrics();
         }
@@ -342,12 +406,16 @@ export function createKernelClient(opts = {}) {
     const ok = await startPromise;
     if (ok) {
       await health(400).catch(() => null);
+      if (ready && port && !stopping) {
+        ensurePolling();
+      }
     }
     return ok;
   }
 
   async function stop(timeoutMs = 1500) {
     stopping = true;
+    stopPolling();
     const c = child;
     const wasReady = ready && port > 0;
     if (wasReady) {
@@ -358,6 +426,8 @@ export function createKernelClient(opts = {}) {
     pid = 0;
     child = null;
     startPromise = null;
+    lastHealthAt = 0;
+    refreshInflight = null;
     if (activeKernelClient === api) activeKernelClient = null;
     resetMetrics();
     if (agent) {
@@ -395,7 +465,7 @@ export function createKernelClient(opts = {}) {
     }
   }
 
-  function status() {
+  function buildStatusSnapshot() {
     return {
       available: computeAvailable(),
       ready,
@@ -411,11 +481,33 @@ export function createKernelClient(opts = {}) {
     };
   }
 
-  async function refreshStatus(ms = 1500) {
-    if (ready && port) {
-      await health(ms).catch(() => null);
+  function status() {
+    if (
+      ready &&
+      port > 0 &&
+      !stopping &&
+      (!metrics.built || metrics.building) &&
+      !refreshInflight &&
+      (Date.now() - lastHealthAt) >= statusRefreshGapMs
+    ) {
+      lastHealthAt = Date.now();
+      refreshStatus(healthTimeoutMs).catch(() => null);
     }
-    return status();
+    return buildStatusSnapshot();
+  }
+
+  async function refreshStatus(ms = 1500) {
+    if (!ready || !port || stopping) return buildStatusSnapshot();
+    if (refreshInflight) return refreshInflight;
+    refreshInflight = (async () => {
+      try {
+        await health(ms).catch(() => null);
+        return buildStatusSnapshot();
+      } finally {
+        refreshInflight = null;
+      }
+    })();
+    return refreshInflight;
   }
 
   async function getOverview(optsOrFresh = false, timeoutMs = 4000) {
@@ -428,7 +520,11 @@ export function createKernelClient(opts = {}) {
       fresh = Boolean(optsOrFresh);
     }
     const res = await requestJson('GET', '/kernel/overview?fresh=' + (fresh ? '1' : '0'), null, ms);
-    syncMetrics(res);
+    if (res && res.ok) {
+      lastHealthAt = Date.now();
+      syncMetrics(res);
+      if (ready && port && !stopping) ensurePolling();
+    }
     return res;
   }
 
@@ -573,6 +669,17 @@ export function createKernelClient(opts = {}) {
     return requestJson('POST', '/kernel/fs/sweep-stats', body, ms);
   }
 
+  function aurabotStatus(ms = 2000) {
+    if (!ready || !port) return Promise.resolve(null);
+    return requestJson('GET', '/kernel/aurabot/status', null, ms);
+  }
+
+  function aurabotApi(method, subPath, body = null, ms = 4000) {
+    if (!ready || !port) return Promise.resolve(null);
+    const cleanSub = String(subPath || '').replace(/^\/+/, '');
+    return requestJson(method, '/kernel/aurabot/api/' + cleanSub, body, ms);
+  }
+
   const api = {
     get binPath() { return binPath; },
     isAvailable: computeAvailable,
@@ -593,6 +700,8 @@ export function createKernelClient(opts = {}) {
     pushIndexRow,
     soulScan,
     fsSweepStats,
+    aurabotStatus,
+    aurabotApi,
 
     // Backwards-compatible aliases used by existing web/store callers
     overview: (fresh = false, ms = 4000) => getOverview(fresh, ms),

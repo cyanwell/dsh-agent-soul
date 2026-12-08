@@ -1,0 +1,667 @@
+//! 组 1 视图（`总览仪盘` + `网关与连接`）与工坊共享美学原语。
+//!
+//! 全量遵循 AgentSoul 8 主题设计系统：
+//! - 颜色统一取自 `active_palette()` / `palette::mix_color` / `contrast_on`；
+//! - 字号统一经 `scaled_px` 与 `type_scale::*`；
+//! - 卡片与徽章严格响应 `tp.card_radius` / `tp.chip_radius()` / `tp.badge_radius()`。
+
+use crate::aurabot_ui::state::{
+    AurabotContextInfo, AurabotSection, AurabotStudioAction, AurabotStudioState,
+};
+use crate::theme::{
+    active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette,
+};
+use crate::ui_kit::{
+    action_pill_button, bold_text, mono_meta, paint_glass_panel_into_slot, paint_icon,
+    serif_heading, status_beacon, toggle_pill_switch, IconKind,
+};
+use egui::{vec2, Color32, CornerRadius, Frame, Margin, RichText, Shape, Stroke, Ui};
+
+/// 8 主题统一卡片容器（接入 `paint_glass_panel_into_slot` 自动同步 SDF 几何与材质）。
+pub(crate) fn studio_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    accent: Option<Color32>,
+    top_shimmer: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+    let rect = inner.response.rect;
+    let fill = accent
+        .map(|c| palette::mix_color(tp.bg_card, c, 0.05, 226))
+        .unwrap_or(tp.bg_glass);
+    paint_glass_panel_into_slot(
+        ui.painter(),
+        slot,
+        rect,
+        tp.card_radius,
+        fill,
+        accent.unwrap_or(tp.accent_primary),
+        top_shimmer,
+    );
+}
+
+/// 语义徽章胶囊（前景文字自动经 `contrast_on` 保障高对比度）。
+pub(crate) fn semantic_chip(ui: &mut Ui, tp: &ThemePalette, label: &str, tone: Color32, solid: bool) {
+    let r = CornerRadius::same(tp.chip_radius());
+    let (fill, text_col, border) = if solid {
+        (tone, contrast_on(tone), Stroke::NONE)
+    } else {
+        (
+            palette::mix_color(tp.surface_2, tone, 0.16, 215),
+            tone,
+            Stroke::new(0.9_f32, palette::with_alpha(tone, 140)),
+        )
+    };
+    Frame::NONE
+        .fill(fill)
+        .stroke(border)
+        .corner_radius(r)
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(bold_text(label, type_scale::MICRO, text_col));
+        });
+}
+
+/// 分区页头横幅（浅色走衬线展示字，深色走真 Bold 字重）。
+pub(crate) fn section_banner(ui: &mut Ui, tp: &ThemePalette, section: AurabotSection, elapsed: f32) {
+    let accent = section.group().accent(tp);
+    ui.horizontal(|ui| {
+        let icon_sz = scaled_px(18.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(icon_sz + 8.0, icon_sz + 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(tp.badge_radius()),
+            palette::mix_color(tp.surface_2, accent, 0.18, 220),
+        );
+        paint_icon(
+            ui.painter(),
+            rect.center(),
+            icon_sz,
+            section.icon(),
+            accent,
+            elapsed,
+        );
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            if tp.is_light {
+                ui.label(serif_heading(section.label_zh(), type_scale::TITLE, tp.text_primary));
+            } else {
+                ui.label(bold_text(section.label_zh(), type_scale::TITLE, tp.text_primary));
+            }
+            ui.label(
+                RichText::new(section.subtitle_zh())
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+        });
+    });
+    ui.add_space(10.0);
+}
+
+/// 卡片内小节标题。
+pub(crate) fn card_heading(ui: &mut Ui, tp: &ThemePalette, title: &str, subtitle: &str) {
+    ui.label(bold_text(title, type_scale::SUBTITLE, tp.text_primary));
+    if !subtitle.is_empty() {
+        ui.label(
+            RichText::new(subtitle)
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_muted),
+        );
+    }
+    ui.add_space(8.0);
+}
+
+/// KPI 指标瓦片。
+pub(crate) fn kpi_tile(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    title: &str,
+    value: &str,
+    footnote: &str,
+    accent: Color32,
+) {
+    studio_card(ui, tp, Some(accent), false, |ui| {
+        ui.label(
+            RichText::new(title)
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+        ui.add_space(4.0);
+        ui.label(mono_meta(value, type_scale::TITLE, accent));
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(footnote)
+                .size(scaled_px(type_scale::MICRO))
+                .color(tp.text_muted),
+        );
+    });
+}
+
+/// 组 1-1：总览仪盘。
+pub fn render_overview(
+    ui: &mut Ui,
+    state: &mut AurabotStudioState,
+    ctx_info: &AurabotContextInfo<'_>,
+) -> Option<AurabotStudioAction> {
+    let tp = active_palette();
+    let mut action = None;
+
+    section_banner(ui, &tp, AurabotSection::Overview, ctx_info.elapsed);
+
+    // KPI 四联卡片（响应式列数：宽屏 4 列，窄屏 2 列）
+    let avail = ui.available_width();
+    let cols = if avail >= 760.0 { 4 } else { 2 };
+    let today = state.usage.effective_today();
+    let u7 = &state.usage.last_7d;
+    let u30 = state.usage.effective_30d();
+
+    let today_tokens = format_tokens(today.total_tokens);
+    let today_cost = format!("今日约 ${:.4} / {} 次调用", today.total_cost_usd, today.total_calls);
+    let week_tokens = format_tokens(u7.total_tokens);
+    let month_note = format!(
+        "30日累计 {} · ${:.3}",
+        format_tokens(u30.total_tokens),
+        u30.total_cost_usd
+    );
+    let sess_val = format!("{}", state.status.active_sessions);
+    let sess_note = format!(
+        "白名单群 {} · 拦截头衔 {}",
+        state.draft_config.allow.groups.len(),
+        state.status.title_filter_stats.blocked
+    );
+    let outbox_val = format!("{}", state.status.outbox_depth);
+    let outbox_note = format!(
+        "模式 {} · 网关 {}",
+        if state.status.mode.is_empty() {
+            "standby"
+        } else {
+            &state.status.mode
+        },
+        state.draft_config.gateway
+    );
+
+    egui::Grid::new("ab_overview_kpi_grid")
+        .num_columns(cols)
+        .spacing(vec2(10.0, 10.0))
+        .show(ui, |ui| {
+            let cell_w = ((avail - (cols as f32 - 1.0) * 10.0) / cols as f32).max(160.0);
+            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                kpi_tile(ui, &tp, "今日 Token 用量", &today_tokens, &today_cost, tp.accent_primary);
+            });
+            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                kpi_tile(ui, &tp, "近 7 日用量", &week_tokens, &month_note, tp.accent_secondary);
+            });
+            if cols == 2 {
+                ui.end_row();
+            }
+            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                kpi_tile(ui, &tp, "活跃社交会话", &sess_val, &sess_note, tp.accent_highlight);
+            });
+            ui.allocate_ui(vec2(cell_w, 0.0), |ui| {
+                kpi_tile(ui, &tp, "断线补发队列", &outbox_val, &outbox_note, tp.semantic_info);
+            });
+            ui.end_row();
+        });
+
+    ui.add_space(12.0);
+
+    // 核心态势与快捷控制卡片
+    studio_card(ui, &tp, Some(tp.accent_primary), true, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "运行引擎与安全闸门状态",
+            "全部能力原生内嵌于 AgentSoul 桌面端，无需跳出浏览器，且所有 API 返回均经过编译期脱敏",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            let engine_label = if state.status.is_rust_engine() {
+                format!("Rust 原生引擎 {}", state.status.engine)
+            } else {
+                "Node 兼容引擎".to_string()
+            };
+            semantic_chip(ui, &tp, &engine_label, tp.accent_primary, true);
+
+            let online_col = if state.status.online {
+                tp.semantic_ok
+            } else {
+                tp.semantic_warn
+            };
+            let online_lbl = if state.status.online {
+                "OneBot 已连通"
+            } else {
+                "控制面待命"
+            };
+            semantic_chip(ui, &tp, online_lbl, online_col, false);
+
+            let sl_lbl = if state.status.snowluma_running {
+                if state.status.snowluma_attached {
+                    "SnowLuma 已注入"
+                } else {
+                    "SnowLuma 运行中"
+                }
+            } else {
+                "SnowLuma 未运行"
+            };
+            semantic_chip(
+                ui,
+                &tp,
+                sl_lbl,
+                if state.status.snowluma_running {
+                    tp.semantic_ok
+                } else {
+                    tp.text_muted
+                },
+                false,
+            );
+
+            semantic_chip(ui, &tp, "零明文密钥回显", tp.semantic_ok, false);
+        });
+
+        ui.add_space(10.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::SearchEcho),
+                "进入离线模拟器",
+                tp.accent_highlight,
+                true,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                state.active_section = AurabotSection::OfflineSimulator;
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::ArkShield),
+                "调整头衔双冷却",
+                tp.accent_secondary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                state.active_section = AurabotSection::GroupTitleFilter;
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::FederationMesh),
+                "配置网关与打通",
+                tp.semantic_info,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                state.active_section = AurabotSection::Gateway;
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                if state.busy { "刷新中..." } else { "同步全部遥测" },
+                tp.accent_primary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::RefreshAll);
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
+    // 快捷信息摘要
+    studio_card(ui, &tp, None, false, |ui| {
+        card_heading(ui, &tp, "当前身份与通道快照", "只读脱敏摘要，修改请前往对应子视图");
+        egui::Grid::new("ab_overview_meta_grid")
+            .num_columns(2)
+            .spacing(vec2(18.0, 6.0))
+            .show(ui, |ui| {
+                kv_row(ui, &tp, "机器人 QQ", non_empty(&state.draft_config.bot_qq, "未填写"));
+                kv_row(
+                    ui,
+                    &tp,
+                    "主人 QQ / 称呼",
+                    &format!(
+                        "{} ({})",
+                        non_empty(&state.draft_config.owner_qq, "未填写"),
+                        state.draft_config.owner_name
+                    ),
+                );
+                kv_row(ui, &tp, "当前人格卡", &state.draft_config.persona.current);
+                kv_row(
+                    ui,
+                    &tp,
+                    "受控头衔防护",
+                    &format!(
+                        "{} · 头衔「{}」 · 单人 {}s / 整群 {}s",
+                        if state.draft_config.title_filter.enabled { "开启" } else { "关闭" },
+                        state.draft_config.title_filter.title,
+                        state.draft_config.title_filter.at_cooldown_sec,
+                        state.draft_config.title_filter.group_at_cooldown_sec
+                    ),
+                );
+                kv_row(
+                    ui,
+                    &tp,
+                    "群聊追聊窗口",
+                    if state.draft_config.group.engage_sec == 0 {
+                        "0 秒（已关闭免冷却追聊）"
+                    } else {
+                        "开启追聊窗口"
+                    },
+                );
+                kv_row(
+                    ui,
+                    &tp,
+                    "QQ 网关探诊",
+                    if ctx_info.qq_gateway_hint.is_empty() {
+                        ctx_info.qq_gateway_status
+                    } else {
+                        ctx_info.qq_gateway_hint
+                    },
+                );
+            });
+    });
+
+    action
+}
+
+/// 组 1-2：网关与连接（SnowLuma 启停附着 + OneBot 端点 + 4 步打通联动）。
+pub fn render_gateway(
+    ui: &mut Ui,
+    state: &mut AurabotStudioState,
+    ctx_info: &AurabotContextInfo<'_>,
+) -> Option<AurabotStudioAction> {
+    let tp = active_palette();
+    let mut action = None;
+
+    section_banner(ui, &tp, AurabotSection::Gateway, ctx_info.elapsed);
+
+    // 4 步 QQ / OneBot 一键打通联动卡
+    studio_card(ui, &tp, Some(tp.semantic_ok), true, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "QQ / OneBot 四步一键打通",
+            "1 端口探测 -> 2 鉴权核验 -> 3 脱敏配置落盘 -> 4 通道重连（绝不落盘明文 Token）",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            let (lbl, col) = match ctx_info.qq_gateway_status {
+                "ready" => ("已打通在线", tp.semantic_ok),
+                "auth_failed" => ("Token 认证失败", tp.semantic_err),
+                "not_logged_in" => ("待扫码登录", tp.semantic_warn),
+                _ => ("网关待探测", tp.semantic_info),
+            };
+            status_beacon(ui, lbl, col, ctx_info.qq_gateway_status == "ready", ctx_info.elapsed);
+            ui.add_space(6.0);
+            if !ctx_info.qq_gateway_hint.is_empty() {
+                ui.label(
+                    RichText::new(ctx_info.qq_gateway_hint)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::SearchEcho),
+                if ctx_info.qq_probe_busy { "探测中..." } else { "一键探测 QQ 网关" },
+                tp.semantic_info,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::ProbeGateway);
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::FederationMesh),
+                if ctx_info.qq_connect_busy { "打通中..." } else { "一键打通 QQ / OneBot" },
+                tp.semantic_ok,
+                true,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::ConnectGateway);
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
+    // SnowLuma 托管与启停
+    studio_card(ui, &tp, Some(tp.accent_primary), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "接入方式与 SnowLuma 进程管理",
+            "选择由插件管理本机 SnowLuma，或对接外部 NapCat / LLOneBot / Lagrange OneBot v11 服务",
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("网关类型", type_scale::CAPTION, tp.text_secondary));
+            for (val, title) in [("snowluma", "SnowLuma 托管"), ("onebot", "标准 OneBot v11")] {
+                let selected = state.draft_config.gateway == val;
+                if action_pill_button(
+                    ui,
+                    None,
+                    title,
+                    tp.accent_primary,
+                    selected,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                    && !selected
+                {
+                    state.draft_config.gateway = val.to_string();
+                    state.mark_dirty();
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.snowluma.auto_start,
+                "随宿主自动启动 SnowLuma",
+                tp.accent_primary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+            if toggle_pill_switch(
+                ui,
+                &mut state.draft_config.snowluma.auto_attach,
+                "自动注入机器人 QQ 进程",
+                tp.accent_secondary,
+            )
+            .changed()
+            {
+                state.mark_dirty();
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Play),
+                "启动 SnowLuma",
+                tp.semantic_ok,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::StartSnowLuma);
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::Close),
+                "停止 SnowLuma",
+                tp.semantic_err,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::StopSnowLuma);
+            }
+        });
+    });
+
+    ui.add_space(12.0);
+
+    // OneBot 端点编辑（凭据仅显示已设置状态，严禁展示明文）
+    studio_card(ui, &tp, None, false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "OneBot v11 HTTP / 正向 WebSocket 端点",
+            "访问令牌由环境变量或密钥槽托管，界面仅显示是否已配置，绝不回显明文",
+        );
+
+        egui::Grid::new("ab_gateway_endpoints_grid")
+            .num_columns(2)
+            .spacing(vec2(14.0, 8.0))
+            .show(ui, |ui| {
+                ui.label(bold_text("HTTP API 地址", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.onebot.http_url)
+                            .desired_width(340.0)
+                            .hint_text("http://127.0.0.1:3002"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("正向 WS 地址", type_scale::CAPTION, tp.text_secondary));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.draft_config.onebot.ws_url)
+                            .desired_width(340.0)
+                            .hint_text("ws://127.0.0.1:3003/"),
+                    )
+                    .changed()
+                {
+                    state.mark_dirty();
+                }
+                ui.end_row();
+
+                ui.label(bold_text("WebUI 端口", type_scale::CAPTION, tp.text_secondary));
+                let mut port_str = state.draft_config.snowluma.webui_port.to_string();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut port_str)
+                            .desired_width(110.0)
+                            .hint_text("5099"),
+                    )
+                    .changed()
+                {
+                    if let Ok(p) = port_str.trim().parse::<u16>() {
+                        if p > 0 {
+                            state.draft_config.snowluma.webui_port = p;
+                            state.mark_dirty();
+                        }
+                    }
+                }
+                ui.end_row();
+
+                ui.label(bold_text("Token 脱敏状态", type_scale::CAPTION, tp.text_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    semantic_chip(
+                        ui,
+                        &tp,
+                        if state.draft_config.onebot.access_token_set
+                            || state.draft_config.snowluma.http_token_set
+                        {
+                            "HTTP Token 已配置"
+                        } else {
+                            "HTTP Token 未设置"
+                        },
+                        if state.draft_config.onebot.access_token_set
+                            || state.draft_config.snowluma.http_token_set
+                        {
+                            tp.semantic_ok
+                        } else {
+                            tp.semantic_warn
+                        },
+                        false,
+                    );
+                    semantic_chip(
+                        ui,
+                        &tp,
+                        if state.draft_config.onebot.access_token_set
+                            || state.draft_config.snowluma.ws_token_set
+                        {
+                            "WS Token 已配置"
+                        } else {
+                            "WS Token 未设置"
+                        },
+                        if state.draft_config.onebot.access_token_set
+                            || state.draft_config.snowluma.ws_token_set
+                        {
+                            tp.semantic_ok
+                        } else {
+                            tp.semantic_warn
+                        },
+                        false,
+                    );
+                });
+                ui.end_row();
+            });
+    });
+
+    action
+}
+
+pub(crate) fn kv_row(ui: &mut Ui, tp: &ThemePalette, key: &str, val: &str) {
+    ui.label(
+        RichText::new(key)
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_muted),
+    );
+    ui.label(mono_meta(val, type_scale::CAPTION, tp.text_primary));
+    ui.end_row();
+}
+
+pub(crate) fn non_empty<'a>(s: &'a str, fallback: &'a str) -> &'a str {
+    if s.trim().is_empty() {
+        fallback
+    } else {
+        s.trim()
+    }
+}
+
+pub(crate) fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}

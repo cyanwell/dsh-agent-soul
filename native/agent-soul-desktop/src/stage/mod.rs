@@ -30,7 +30,7 @@ use studio_rig::ir::AmbientLightConfig;
 
 use crate::affective::{AffectiveModulation, AffectiveState};
 use crate::live2d::{Live2DAction, Live2DState};
-use crate::theme::ThemePalette;
+use crate::theme::{active_motion_mode, MotionMode, ThemePalette};
 
 pub use alpha_video::{
     decode_bt709_packed_pixel_cpu, discover_ffmpeg_binary, AlphaVideoActor,
@@ -181,6 +181,7 @@ pub struct StageAffectiveInput {
     pub zen_mode: bool,
     pub ambient: StageAmbientTint,
     pub bottom_feather: BottomFeather,
+    pub motion_mode: MotionMode,
 }
 
 impl Default for StageAffectiveInput {
@@ -197,6 +198,7 @@ impl Default for StageAffectiveInput {
             zen_mode: false,
             ambient: StageAmbientTint::IDENTITY,
             bottom_feather: BottomFeather::STAGE_SOFT,
+            motion_mode: MotionMode::Full,
         }
     }
 }
@@ -230,6 +232,7 @@ impl StageAffectiveInput {
             zen_mode,
             ambient: StageAmbientTint::from_palette(palette),
             bottom_feather,
+            motion_mode: active_motion_mode(),
         }
     }
 }

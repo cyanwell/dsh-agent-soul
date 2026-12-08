@@ -165,17 +165,18 @@ pub fn render_tool_group_card(
         ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
     );
     let is_open = group_state.expanded_groups.contains(&span.start);
-    let open_t = ui.ctx().animate_bool_with_time(
+    let open_t = crate::ui_motion::animate_bool(
+        ui.ctx(),
         Id::new("tool_group_open").with(span.start),
         is_open,
         0.16,
     );
 
-    // 01 玄曜标志性左侧信号橙 #F59E3D / 翡翠青，1:1 呼应 `ui_page_01` 的 `WORKED FOR 1.8S · 4 TOOLS`
+    // 01 玄曜标志性左侧信号橙 / 翡翠青，全面跟随当前 ThemePalette
     let accent = if span.err_count > 0 {
         tp.semantic_err
     } else if cur_theme == ThemeId::ObsidianPrism {
-        Color32::from_rgb(0xF5, 0x9E, 0x3D)
+        tp.accent_warm
     } else if span.running_count > 0 {
         tp.semantic_warn
     } else {

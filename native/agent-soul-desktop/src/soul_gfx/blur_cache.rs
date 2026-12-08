@@ -609,18 +609,35 @@ pub fn ensure_l1_stage_backdrop_blur(
     painter.add(Shape::Callback(cb));
 }
 
-/// 绘制 L2 Cinema Rack Focus 模态一次性景深模糊快照 + 径向暗角背景（供 `CommandPalette` 与灵境模态调用）。
+/// 绘制 L2 Cinema Rack Focus 模态一次性景深模糊快照 + 径向暗角背景（不透明度 1.0 兼容入口）。
+#[allow(dead_code)]
 pub fn paint_rack_focus_backdrop(painter: &Painter, screen_rect: Rect, tp: &ThemePalette) {
-    if screen_rect.width() < 16.0 || screen_rect.height() < 16.0 {
+    paint_rack_focus_backdrop_alpha(painter, screen_rect, tp, 1.0);
+}
+
+/// 绘制支持平滑渐进不透明度 `alpha` (`0.0..=1.0`) 的 L2 Cinema Rack Focus 景深模糊暗幕。
+pub fn paint_rack_focus_backdrop_alpha(
+    painter: &Painter,
+    screen_rect: Rect,
+    tp: &ThemePalette,
+    alpha: f32,
+) {
+    let a = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if a <= 0.005 || screen_rect.width() < 16.0 || screen_rect.height() < 16.0 {
         return;
     }
 
     if !is_gl_ready() {
-        // 无头或非 GL 环境优雅回退：深邃半透明遮罩
+        // 无头或非 GL 环境优雅回退：随 alpha 渐进的半透明遮罩
+        let max_a = if tp.is_light { 126.0 } else { 172.0 };
         painter.rect_filled(
             screen_rect,
             CornerRadius::ZERO,
-            palette::with_alpha(tp.bg_deep, if tp.is_light { 126 } else { 172 }),
+            palette::with_alpha(tp.bg_deep, (max_a * a).round() as u8),
         );
         return;
     }
@@ -628,14 +645,14 @@ pub fn paint_rack_focus_backdrop(painter: &Painter, screen_rect: Rect, tp: &Them
     let epoch = current_modal_rack_focus_epoch();
     let tint_base = if tp.is_light { tp.surface_0 } else { tp.bg_deep };
     let [tr, tg, tb, _] = tint_base.to_srgba_unmultiplied();
-    let tint_alpha = if tp.is_light { 0.42_f32 } else { 0.56_f32 };
+    let tint_alpha = (if tp.is_light { 0.42_f32 } else { 0.56_f32 }) * a;
     let tint_vec = [
         tr as f32 / 255.0,
         tg as f32 / 255.0,
         tb as f32 / 255.0,
         tint_alpha,
     ];
-    let vignette = if tp.is_light { 0.35_f32 } else { 0.68_f32 };
+    let vignette = (if tp.is_light { 0.35_f32 } else { 0.68_f32 }) * a;
 
     let cb = egui::PaintCallback {
         rect: screen_rect,
@@ -683,7 +700,12 @@ pub fn paint_rack_focus_backdrop(painter: &Painter, screen_rect: Rect, tp: &Them
                         clip.width_px,
                         clip.height_px,
                     );
-                    gl.disable(glow::BLEND);
+                    if a < 0.995 {
+                        gl.enable(glow::BLEND);
+                        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    } else {
+                        gl.disable(glow::BLEND);
+                    }
                     gl.disable(glow::DEPTH_TEST);
                     gl.disable(glow::CULL_FACE);
 
@@ -704,6 +726,9 @@ pub fn paint_rack_focus_backdrop(painter: &Painter, screen_rect: Rect, tp: &Them
                     }
                     if let Some(loc) = &eng.programs.rack_u.vignette {
                         gl.uniform_1_f32(Some(loc), vignette);
+                    }
+                    if let Some(loc) = &eng.programs.rack_u.alpha {
+                        gl.uniform_1_f32(Some(loc), a);
                     }
                     eng.quad.draw(gl);
                 });

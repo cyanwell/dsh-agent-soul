@@ -1,8 +1,10 @@
 use crate::soul_gfx::{self, SdfSurfaceStyle};
 use crate::theme::{
-    active_palette, active_theme, bold_family_for, font_family_bold, font_family_serif, palette,
-    serif_family_for, type_scale, ThemeId, ThemePalette,
+    active_motion_mode, active_palette, active_theme, bold_family_for, font_family_bold,
+    font_family_serif, font_scale, palette, scaled_px, serif_family_for, type_scale, MotionMode,
+    ThemeId, ThemePalette,
 };
+use crate::ui_motion;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
@@ -14,30 +16,36 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 // 三阶排印原语（真 Bold / 展示 Serif / 等宽遥测 Mono · 严格对齐 6 档 Type Scale）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// 真 Bold 字重富文本（自动使用 `FontFamily::Name("Bold")`，下限锁定 `type_scale::MICRO`）。
+/// 真 Bold 字重富文本（自动使用 `FontFamily::Name("Bold")`，自动响应 `font_scale`）。
 #[allow(dead_code)]
 #[inline]
 pub fn bold_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into())
-        .font(FontId::new(size.max(type_scale::MICRO), font_family_bold()))
+        .font(FontId::new(
+            scaled_px(size.max(type_scale::MICRO)),
+            font_family_bold(),
+        ))
         .color(color)
 }
 
-/// 展示衬线标题富文本（自动使用 `FontFamily::Name("Serif")`，适合天青宋韵编辑部大标题与引文）。
+/// 展示衬线标题富文本（自动使用 `FontFamily::Name("Serif")`，自动响应 `font_scale`）。
 #[allow(dead_code)]
 #[inline]
 pub fn serif_heading(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into())
-        .font(FontId::new(size.max(type_scale::SUBTITLE), font_family_serif()))
+        .font(FontId::new(
+            scaled_px(size.max(type_scale::SUBTITLE)),
+            font_family_serif(),
+        ))
         .color(color)
 }
 
-/// 等宽代码 / 遥测指标富文本（下限锁定 `type_scale::MICRO`）。
+/// 等宽代码 / 遥测指标富文本（自动响应 `font_scale`）。
 #[allow(dead_code)]
 #[inline]
 pub fn mono_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s.into())
-        .font(FontId::monospace(size.max(type_scale::MICRO)))
+        .font(FontId::monospace(scaled_px(size.max(type_scale::MICRO))))
         .color(color)
 }
 
@@ -45,20 +53,22 @@ pub fn mono_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
 // v2.2 统一规范组件（Raycast 键帽 / Warp 对象化卡片 / 唯一徽章 / 唯一芯片 / 唯一页头）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// Raycast 硬件键帽（微渐变顶面 + 1px 迎光顶高光 + 2px 底部沉影 + 等宽键帽字）。
+/// Raycast 硬件键帽（微渐变顶面 + 1px 迎光顶高光 + 2px 底部沉影 + 等宽键帽字，自适应字号缩放）。
 pub fn kbd_chip(ui: &mut Ui, tp: &ThemePalette, keys: &str) {
-    let font = FontId::monospace(type_scale::MICRO);
+    let s = font_scale();
+    let font = FontId::monospace(scaled_px(type_scale::MICRO));
     let galley = ui
         .painter()
         .layout_no_wrap(keys.to_string(), font, tp.text_secondary);
-    let w = (galley.size().x + 12.0).max(22.0).ceil();
-    let h = 21.0_f32;
+    let w = (galley.size().x + 12.0 * s).max(22.0 * s).ceil();
+    let h = (galley.size().y + 7.0).max(21.0 * s).ceil();
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let r = if tp.use_chamfer { 3.0 } else { 5.0 };
-        let cr = CornerRadius::same(r as u8);
+        let r_u8 = tp.badge_radius().min(5);
+        let r = r_u8 as f32;
+        let cr = CornerRadius::same(r_u8);
 
         // 底部 2px 物理沉影底座
         let base_shadow = rect.translate(vec2(0.0, 1.5));
@@ -689,7 +699,7 @@ pub fn clipped_block_card<R>(
     soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents)
 }
 
-/// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，深浅四界对比度自适应）。
+/// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，八曜对比度与圆角自适应）。
 #[allow(dead_code)]
 pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color32) {
     let bg = palette::mix_color(
@@ -699,7 +709,7 @@ pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color3
         if tp.is_light { 240 } else { 222 },
     );
     let border = palette::with_alpha(color, if tp.is_light { 136 } else { 122 });
-    let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 10 });
+    let cr = CornerRadius::same(tp.badge_radius());
     Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
@@ -709,13 +719,13 @@ pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color3
             let fam = bold_family_for(ui.ctx());
             ui.label(
                 RichText::new(label)
-                    .font(FontId::new(type_scale::MICRO, fam))
+                    .font(FontId::new(scaled_px(type_scale::MICRO), fam))
                     .color(color),
             );
         });
 }
 
-/// 唯一规范可交互筛选/切换芯片（统一悬停阻尼与四界高对比态）。
+/// 唯一规范可交互筛选/切换芯片（统一悬停阻尼、字号缩放自适应与八曜高对比态）。
 pub fn interactive_chip(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -723,30 +733,28 @@ pub fn interactive_chip(
     active: bool,
     accent: Color32,
 ) -> Response {
+    let s = font_scale();
+    let fsize = scaled_px(type_scale::MICRO);
     let font = if active {
-        FontId::new(type_scale::MICRO, bold_family_for(ui.ctx()))
+        FontId::new(fsize, bold_family_for(ui.ctx()))
     } else {
-        FontId::proportional(type_scale::MICRO)
+        FontId::proportional(fsize)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (galley.size().x + 18.0).ceil();
-    let h = 24.0_f32;
+    let h = (galley.size().y + 10.0).max(24.0 * s).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("ichip_hov"), resp.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("ichip_act"), active, 0.16);
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_hov"), resp.hovered(), 0.14);
+    let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, 0.16);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 12 });
+        let cr = CornerRadius::same(tp.chip_radius());
         let mix_t = (0.16 * act + 0.08 * hov).clamp(0.0, 0.28);
         let fill = palette::mix_color(
             tp.surface_2,
@@ -1684,10 +1692,10 @@ pub fn paint_ambient_panel_backdrop(
     let min_dim = rect.width().min(rect.height());
     let max_dim = rect.width().max(rect.height());
 
-    // 1. 四角极低透明缓慢呼吸径向极光/月晕/青釉水波/暖暮余晖
-    let breath_a = 0.5 + 0.5 * (elapsed * 0.46).sin();
-    let breath_b = 0.5 + 0.5 * (elapsed * 0.38 + 2.1).sin();
-    let breath_c = 0.5 + 0.5 * (elapsed * 0.34 + 4.3).sin();
+    // 1. 四角极低透明缓慢呼吸径向极光/月晕/青釉水波/暖暮余晖（严格响应 MotionMode）
+    let breath_a = ui_motion::motion_pulse(elapsed as f64, 0.46);
+    let breath_b = ui_motion::motion_pulse(elapsed as f64 + 5.5, 0.38);
+    let breath_c = ui_motion::motion_pulse(elapsed as f64 + 12.6, 0.34);
 
     let primary_glow = match theme {
         ThemeId::AbyssalBiolume => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
@@ -2241,7 +2249,7 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
     soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
 }
 
-/// 旗舰级顶栏导航按钮（28px 黄金高度，全面接入七曜主题变形系统）
+/// 旗舰级顶栏导航按钮（随 `font_scale` 自适应撑开，全面接入八曜主题变形系统）
 pub fn nav_pill_button(
     ui: &mut Ui,
     icon: IconKind,
@@ -2251,32 +2259,35 @@ pub fn nav_pill_button(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
+    let s = font_scale();
+    let fsize = scaled_px(12.0);
     let font = if active {
-        FontId::new(12.0, bold_family_for(ui.ctx()))
+        FontId::new(fsize, bold_family_for(ui.ctx()))
     } else {
-        FontId::proportional(12.0)
+        FontId::proportional(fsize)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = 13.5_f32;
+    let icon_sz = (13.5 * s).clamp(11.5, 17.0);
     let pad_l = 9.5_f32;
     let gap = 5.5_f32;
     let pad_r = 10.5_f32;
     let w = (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil();
-    let h = 28.0_f32;
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("nav_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("nav_act"), active, 0.18);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("nav_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("nav_act"), active, 0.18);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2321,7 +2332,7 @@ pub fn nav_pill_button(
     response
 }
 
-/// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，悬停走七曜主题变形系统）。
+/// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，悬停走八曜主题变形系统）。
 pub fn nav_pill_button_in_tray(
     ui: &mut Ui,
     icon: IconKind,
@@ -2332,7 +2343,8 @@ pub fn nav_pill_button_in_tray(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font_sz = if compact { 11.2 } else { 12.0 };
+    let s = font_scale();
+    let font_sz = scaled_px(if compact { 11.2 } else { 12.0 });
     let font = if active {
         FontId::new(font_sz, bold_family_for(ui.ctx()))
     } else {
@@ -2341,24 +2353,25 @@ pub fn nav_pill_button_in_tray(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = if compact { 12.5_f32 } else { 13.5_f32 };
+    let icon_sz = (if compact { 12.5_f32 } else { 13.5_f32 } * s).clamp(11.0, 17.0);
     let pad_l = if compact { 7.0_f32 } else { 9.5_f32 };
     let gap = if compact { 4.2_f32 } else { 5.5_f32 };
     let pad_r = if compact { 7.5_f32 } else { 10.0_f32 };
     let w = (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil();
-    let h = 28.0_f32;
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("tnav_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("tnav_act"), active, 0.16);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("tnav_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("tnav_act"), active, 0.16);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2430,7 +2443,7 @@ pub fn paint_spring_nav_capsule_into_slot(
     painter.set(slot, Shape::Vec(shapes));
 }
 
-/// 旗舰级操作按钮（全面按七曜主题变形系统切换轮廓骨相，保持原签名 100% 兼容）
+/// 旗舰级操作按钮（全面按八曜主题变形系统切换轮廓骨相，自适应字号缩放，保持原签名 100% 兼容）
 pub fn action_pill_button(
     ui: &mut Ui,
     icon: Option<IconKind>,
@@ -2440,28 +2453,37 @@ pub fn action_pill_button(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
+    let s = font_scale();
+    let fsize = scaled_px(12.5);
     let font = if primary {
-        FontId::new(12.5, bold_family_for(ui.ctx()))
+        FontId::new(fsize, bold_family_for(ui.ctx()))
     } else {
-        FontId::proportional(12.5)
+        FontId::proportional(fsize)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = if icon.is_some() { 13.5_f32 } else { 0.0 };
+    let icon_sz = if icon.is_some() {
+        (13.5 * s).clamp(11.5, 17.0)
+    } else {
+        0.0
+    };
     let gap = if icon.is_some() && !label.is_empty() { 6.0_f32 } else { 0.0 };
     let pad_x = if label.is_empty() { 8.0_f32 } else { 11.5_f32 };
     let w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
-    let h = 28.0_f32;
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("act_hov"), response.hovered(), 0.14);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("act_hov"),
+        response.hovered(),
+        0.14,
+    );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2530,12 +2552,13 @@ fn render_status_beacon_inner(
     clickable: bool,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.0);
+    let s = font_scale();
+    let font = FontId::proportional(scaled_px(11.0));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (10.0 + 10.0 + 6.0 + galley.size().x + 11.0).ceil();
-    let h = 26.0_f32;
+    let h = (galley.size().y + 10.0).max(26.0 * s).ceil();
     let sense = if clickable {
         Sense::click()
     } else {
@@ -2568,7 +2591,7 @@ fn render_status_beacon_inner(
 
         let dot_c = pos2(rect.left() + 14.0, rect.center().y);
         if pulsing {
-            let phase = (elapsed * 2.6).sin() * 0.5 + 0.5;
+            let phase = ui_motion::motion_pulse(elapsed as f64, 2.6);
             let halo_r = 5.0 + phase * 2.8;
             let halo_a = (76.0 * (1.0 - phase * 0.65)) as u8;
             p.circle_filled(dot_c, halo_r, palette::with_alpha(color, halo_a));
@@ -2739,7 +2762,7 @@ pub fn paint_sparkline(painter: &Painter, rect: Rect, values: &[f32], color: Col
     }
 }
 
-/// 底部 Soul 六层一镜到底快捷胶囊（21px 紧凑高度适配 26px 瘦身底栏，全面接入七曜主题变形系统）
+/// 底部 Soul 六层一镜到底快捷胶囊（随 `font_scale` 自适应，全面接入八曜主题变形系统）
 pub fn layer_dock_pill(
     ui: &mut Ui,
     label: &str,
@@ -2749,28 +2772,31 @@ pub fn layer_dock_pill(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
+    let s = font_scale();
+    let fsize = scaled_px(11.5);
     let font = if active {
-        FontId::new(11.5, bold_family_for(ui.ctx()))
+        FontId::new(fsize, bold_family_for(ui.ctx()))
     } else {
-        FontId::proportional(11.5)
+        FontId::proportional(fsize)
     };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (9.0 + 6.5 + 5.5 + galley.size().x + 10.0).ceil();
-    let h = 21.0_f32;
+    let h = (galley.size().y + 7.0).max(21.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("dock_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("dock_act"), active, 0.18);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("dock_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("dock_act"), active, 0.18);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2787,7 +2813,7 @@ pub fn layer_dock_pill(
 
         let dot_c = pos2(rect.left() + 12.0, rect.center().y);
         if active {
-            let pulse = 0.5 + 0.5 * (elapsed * 3.0).sin();
+            let pulse = ui_motion::motion_pulse(elapsed as f64, 3.0);
             p.circle_filled(dot_c, 4.6 + pulse * 1.6, palette::with_alpha(status_color, 44));
         } else {
             p.circle_filled(
@@ -2828,17 +2854,18 @@ pub fn layer_dock_pill(
     response
 }
 
-/// 精致暗玻璃迷你滑动开关（实时响应双世界色板）
+/// 精致迷你滑动开关（实时响应八曜色板与字号缩放）
 pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color32) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.0);
+    let s = font_scale();
+    let font = FontId::proportional(scaled_px(11.0));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_secondary);
     let track_w = 28.0_f32;
     let track_h = 16.0_f32;
     let w = (8.0 + track_w + 7.0 + galley.size().x + 9.0).ceil();
-    let h = 26.0_f32;
+    let h = (galley.size().y + 10.0).max(26.0 * s).ceil();
 
     let (rect, mut response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
@@ -2849,12 +2876,13 @@ pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color
         response.mark_changed();
     }
 
-    let anim = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("sw_on"), *on, 0.14);
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("sw_hov"), response.hovered(), 0.12);
+    let anim = ui_motion::animate_bool(ui.ctx(), response.id.with("sw_on"), *on, 0.14);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("sw_hov"),
+        response.hovered(),
+        0.12,
+    );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2987,27 +3015,31 @@ fn paint_four_point_star(painter: &Painter, c: Pos2, r: f32, color: Color32) {
 // v2.2 统一规范交互控件（替代全部原生 egui Slider / DragValue / ComboBox / small_button）
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// 精致微胶囊按钮（全仓替代裸 `ui.small_button`，全面接入七曜主题变形系统与 WCAG 高对比度）。
+/// 精致微胶囊按钮（全仓替代裸 `ui.small_button`，全面接入八曜主题变形系统、字号缩放与 WCAG 高对比度）。
 pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: bool) -> Response {
     let tp = active_palette();
+    let s = font_scale();
     let fam = if primary {
         bold_family_for(ui.ctx())
     } else {
         egui::FontFamily::Proportional
     };
-    let font = FontId::new(type_scale::MICRO, fam);
+    let font = FontId::new(scaled_px(type_scale::MICRO), fam);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (galley.size().x + 16.0).ceil();
-    let h = 22.0_f32;
+    let h = (galley.size().y + 8.0).max(22.0 * s).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("mpill_hov"), resp.hovered(), 0.12);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("mpill_hov"),
+        resp.hovered(),
+        0.12,
+    );
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let role = if primary {
@@ -3088,7 +3120,8 @@ pub fn styled_slider<Num: egui::emath::Numeric>(
         }
     }
 
-    let hov = ui.ctx().animate_bool_with_time(
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
         resp.id.with("sslider_hov"),
         resp.hovered() || resp.dragged(),
         0.12,
@@ -3289,8 +3322,9 @@ pub fn styled_dropdown(
         .ctx()
         .data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
 
+    let s = font_scale();
     let w = width.max(120.0);
-    let h = 28.0_f32;
+    let h = (28.0 * s).ceil();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3299,16 +3333,12 @@ pub fn styled_dropdown(
         is_open = !is_open;
     }
 
-    let open_t = ui
-        .ctx()
-        .animate_bool_with_time(popup_id.with("rot"), is_open, 0.14);
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(popup_id.with("hov"), resp.hovered(), 0.12);
+    let open_t = ui_motion::animate_bool(ui.ctx(), popup_id.with("rot"), is_open, 0.14);
+    let hov = ui_motion::animate_bool(ui.ctx(), popup_id.with("hov"), resp.hovered(), 0.12);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 8 });
+        let cr = CornerRadius::same(tp.chip_radius());
         let fill = palette::mix_color(
             tp.bg_input,
             accent,
@@ -3329,7 +3359,7 @@ pub fn styled_dropdown(
         );
         let galley = p.layout_no_wrap(
             selected_label.to_string(),
-            FontId::proportional(type_scale::CAPTION),
+            FontId::proportional(scaled_px(type_scale::CAPTION)),
             tp.text_primary,
         );
         p.with_clip_rect(text_clip).galley(
@@ -3415,14 +3445,16 @@ pub fn styled_dropdown_option(
     accent: Color32,
 ) -> Response {
     let tp = active_palette();
+    let s = font_scale();
     let w = ui.available_width().max(100.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let h = (26.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 6 });
+        let cr = CornerRadius::same(tp.badge_radius());
         if selected {
             p.rect_filled(
                 rect,
@@ -3446,7 +3478,11 @@ pub fn styled_dropdown_option(
         } else {
             tp.text_secondary
         };
-        let galley = p.layout_no_wrap(label.to_string(), FontId::new(type_scale::MICRO + 0.5, fam), col);
+        let galley = p.layout_no_wrap(
+            label.to_string(),
+            FontId::new(scaled_px(type_scale::MICRO + 0.5), fam),
+            col,
+        );
         p.with_clip_rect(rect.shrink2(vec2(8.0, 2.0))).galley(
             pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
             galley,
@@ -3454,6 +3490,87 @@ pub fn styled_dropdown_option(
         );
     }
     resp
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// L2 统一模态壳（ModalPop 弹簧缩放/淡入 + 渐进 Cinema Rack Focus 景深暗幕）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 根据归一化弹簧进度 `pop_t` (`0.0..=1.0`) 与当前 `MotionMode` 计算模态 `(opacity, scale, offset_y)`。
+#[inline]
+pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
+    let t = pop_t.clamp(0.0, 1.0);
+    match active_motion_mode() {
+        MotionMode::Full => (t, 0.96 + 0.04 * t, (1.0 - t) * 10.0),
+        MotionMode::Reduced => (t, 1.0, 0.0),
+        MotionMode::Off => (if t > 0.01 { 1.0 } else { 0.0 }, 1.0, 0.0),
+    }
+}
+
+/// 统一 L2 模态壳：提供渐进景深暗幕、背景点击关闭、Esc 关闭以及 `ModalPop` 弹簧入场/退场动画。
+/// 返回 `true` 表示用户触发了关闭（点击遮罩或按 `Esc`）。
+#[allow(dead_code)]
+pub fn show_themed_modal(
+    ctx: &egui::Context,
+    id: egui::Id,
+    tp: &ThemePalette,
+    pop_t: f32,
+    width: f32,
+    max_height: f32,
+    accent: Color32,
+    allow_esc: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let (opacity, scale, offset_y) = modal_pop_anim_values(pop_t);
+    if opacity <= 0.01 {
+        return false;
+    }
+
+    let screen = ctx.screen_rect();
+    let mut close_requested = false;
+    if allow_esc && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close_requested = true;
+    }
+
+    // 1. 渐进景深模糊暗幕 + 遮罩点击拦截
+    egui::Area::new(id.with("backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), bg_rect, tp, opacity);
+            if bg_resp.clicked() && opacity > 0.25 {
+                close_requested = true;
+            }
+        });
+
+    // 2. 居中有界模态卡片本体
+    let modal_w = (width * scale).min((screen.width() - 32.0).max(280.0));
+    let modal_h = max_height.min((screen.height() - 48.0).max(200.0));
+    egui::Area::new(id.with("surface"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, offset_y))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(opacity);
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    ui.set_max_height(modal_h);
+                    add_contents(ui);
+                });
+            let rect = inner.response.rect;
+            let fill = palette::with_alpha(
+                tp.bg_glass_strong,
+                if tp.is_light { 248 } else { 236 },
+            );
+            let style =
+                SdfSurfaceStyle::from_theme(tp, None, Some(fill), Some(accent), None, true, None);
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+        });
+
+    close_requested
 }
 
 #[cfg(test)]

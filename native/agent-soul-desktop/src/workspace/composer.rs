@@ -8,8 +8,9 @@
 //! - **流式期双轨操作**：支持「加入排队 (Queue)」在回合结束自动接续发送，或「立即插话 (Steer)」即时向运行中的 Harness 纠偏。
 
 use crate::chat_panel::{PendingImage, StepBudget, MAX_PENDING_IMAGES, MAX_SINGLE_IMAGE_BYTES};
+use crate::models::ContextVitalsResponse;
 use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
-use crate::theme::{active_palette, active_theme, palette, type_scale, wcag_relative_luminance, ThemeId};
+use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_assets::paint_rounded_image;
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, kbd_chip, mono_meta,
@@ -52,6 +53,8 @@ pub enum ComposerAction {
     AbortTurn,
     ExecuteSlash(String),
     TriggerPasteImage,
+    OpenVisionModelSettings,
+    TriggerHuanqi,
     RemovePendingImage(usize),
     OpenPendingImage(usize),
     ToggleModelPicker,
@@ -76,6 +79,7 @@ pub struct ComposerUiState {
     pub mentions: Vec<MentionChip>,
     pub queued_messages: Vec<String>,
     pub drag_hover_active: bool,
+    pub vision_gate_warning: Option<String>,
 }
 
 impl ComposerUiState {
@@ -126,6 +130,9 @@ pub fn render_composer(
     compact_busy: bool,
     read_only_archived: bool,
     model_label: &str,
+    model_supports_vision: Option<bool>,
+    context_vitals: Option<&ContextVitalsResponse>,
+    huanqi_busy: bool,
     step_budget: StepBudget,
     elapsed: f32,
 ) -> Vec<ComposerAction> {
@@ -137,6 +144,10 @@ pub fn render_composer(
     );
     let mut actions = Vec::new();
 
+    if model_supports_vision == Some(true) {
+        composer_state.vision_gate_warning = None;
+    }
+
     // 0. 拖放文件 / 图片检测（来自 OS 拖拽到主窗口）
     let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
     composer_state.drag_hover_active = hovering_files;
@@ -144,21 +155,39 @@ pub fn render_composer(
     if !dropped_files.is_empty() && !read_only_archived {
         for f in dropped_files {
             if let Some(path) = f.path {
-                handle_dropped_path(&path, pending_images.len(), composer_state, &mut actions);
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif");
+                if is_img && model_supports_vision == Some(false) {
+                    composer_state.vision_gate_warning = Some(format!(
+                        "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
+                    ));
+                } else {
+                    handle_dropped_path(&path, pending_images.len(), composer_state, &mut actions);
+                }
             } else if let Some(bytes) = f.bytes {
                 let name = f.name.to_ascii_lowercase();
                 if name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".webp") {
-                    let mt = if name.ends_with(".jpg") || name.ends_with(".jpeg") {
-                        "image/jpeg"
-                    } else if name.ends_with(".webp") {
-                        "image/webp"
+                    if model_supports_vision == Some(false) {
+                        composer_state.vision_gate_warning = Some(format!(
+                            "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
+                        ));
                     } else {
-                        "image/png"
-                    };
-                    actions.push(ComposerAction::DroppedImageBytes {
-                        media_type: mt.to_string(),
-                        bytes: bytes.to_vec(),
-                    });
+                        let mt = if name.ends_with(".jpg") || name.ends_with(".jpeg") {
+                            "image/jpeg"
+                        } else if name.ends_with(".webp") {
+                            "image/webp"
+                        } else {
+                            "image/png"
+                        };
+                        actions.push(ComposerAction::DroppedImageBytes {
+                            media_type: mt.to_string(),
+                            bytes: bytes.to_vec(),
+                        });
+                    }
                 }
             }
         }
@@ -316,6 +345,58 @@ pub fn render_composer(
                 ui.add_space(5.0);
             }
         }
+    }
+
+    // 3b. 提案 C：输入框紧上方 3.5px 呼吸「肺活量」微条 + 右侧紧凑百分比与一键换气
+    if !read_only_archived {
+        if let Some(v) = context_vitals.filter(|v| v.ok && v.window_tokens > 0) {
+            render_context_vitals_strip(ui, &tp, v, huanqi_busy, elapsed, &mut actions);
+            ui.add_space(4.0);
+        }
+    }
+
+    // 3c. Track 3：视觉传图温和门禁提示条（模型未开 supportsVision 时给出直达模型设置入口）
+    if let Some(warn_msg) = composer_state.vision_gate_warning.clone() {
+        let mut dismiss_warn = false;
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, tp.semantic_warn, 0.12, 234))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_warn, 165)))
+            .corner_radius(tp.chip_radius())
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    semantic_badge(ui, &tp, "视觉门禁", tp.semantic_warn);
+                    ui.label(
+                        RichText::new(warn_msg)
+                            .size(crate::theme::scaled_px(type_scale::MICRO))
+                            .color(tp.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui_kit::micro_pill_button(ui, "关闭", tp.text_secondary, false)
+                            .clicked()
+                        {
+                            dismiss_warn = true;
+                        }
+                        if interactive_chip(
+                            ui,
+                            &tp,
+                            "前往模型设置开启图片识别",
+                            true,
+                            tp.accent_primary,
+                        )
+                        .clicked()
+                        {
+                            dismiss_warn = true;
+                            actions.push(ComposerAction::OpenVisionModelSettings);
+                        }
+                    });
+                });
+            });
+        if dismiss_warn {
+            composer_state.vision_gate_warning = None;
+        }
+        ui.add_space(5.0);
     }
 
     // 4. 超级输入舱主体 `soul_gfx` SDF 表面（01 45°斜切 / 02 液态折射 / 03&08 宣纸细墨方框 / 09 菱形双细线）
@@ -515,10 +596,20 @@ pub fn render_composer(
 
                 if !read_only_archived {
                     if interactive_chip(ui, &tp, "贴图", false, tp.accent_highlight)
-                        .on_hover_text("从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框")
+                        .on_hover_text(if model_supports_vision == Some(false) {
+                            "当前模型尚未开启图片识别，点击可前往模型设置开启"
+                        } else {
+                            "从剪贴板粘贴图片 (Ctrl+V)，或直接拖拽图片/文件进入输入框"
+                        })
                         .clicked()
                     {
-                        actions.push(ComposerAction::TriggerPasteImage);
+                        if model_supports_vision == Some(false) {
+                            composer_state.vision_gate_warning = Some(format!(
+                                "当前模型「{model_label}」尚未开启多模态图片识别，请先在模型设置中打开图片识别开关。"
+                            ));
+                        } else {
+                            actions.push(ComposerAction::TriggerPasteImage);
+                        }
                     }
                     if interactive_chip(
                         ui,
@@ -680,6 +771,102 @@ pub fn render_composer(
     actions
 }
 
+/// 提案 C：输入框紧上方 3.5px 呼吸「肺活量」微条 + 右侧紧凑百分比与一键换气入口。
+fn render_context_vitals_strip(
+    ui: &mut Ui,
+    tp: &crate::theme::ThemePalette,
+    vitals: &ContextVitalsResponse,
+    huanqi_busy: bool,
+    elapsed: f32,
+    actions: &mut Vec<ComposerAction>,
+) {
+    let ratio = (vitals.usage_ratio as f32).clamp(0.0, 1.0);
+    let pct = (ratio * 100.0).round() as u32;
+    let level = vitals.level.trim().to_ascii_lowercase();
+    let (bar_col, pulse_speed, level_zh) = match level.as_str() {
+        "emergency" => (tp.semantic_err, 3.8_f32, "紧急"),
+        "alert" => (tp.semantic_warn, 2.4_f32, "预警"),
+        "warn" => (tp.semantic_info, 1.5_f32, "温和"),
+        _ => (tp.accent_primary, 0.9_f32, "充沛"),
+    };
+    let pulse = crate::ui_motion::motion_pulse(elapsed as f64, pulse_speed as f64);
+
+    let tooltip = format!(
+        "会话肺活量 · {level_zh} ({pct}%)\n估算 Token: {} / 有效窗口 {} ({})\n上下文帧数: {} / {}\n自动压缩触发线: {:.0}%  (warn {:.0}% / alert {:.0}% / emergency {:.0}%)",
+        vitals.estimated_tokens,
+        vitals.window_tokens,
+        if vitals.context_window_source.trim().is_empty() {
+            "default"
+        } else {
+            vitals.context_window_source.as_str()
+        },
+        vitals.frame_count,
+        vitals.max_frames,
+        vitals.watermark.compact * 100.0,
+        vitals.watermark.warn * 100.0,
+        vitals.watermark.alert * 100.0,
+        vitals.watermark.emergency * 100.0,
+    );
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+        let right_reserve = 128.0_f32;
+        let bar_w = (ui.available_width() - right_reserve).max(80.0);
+        let (bar_rect, bar_resp) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
+        if ui.is_rect_visible(bar_rect) {
+            let p = ui.painter();
+            let cy = bar_rect.center().y;
+            let track_rect = Rect::from_min_max(
+                pos2(bar_rect.left(), cy - 1.75),
+                pos2(bar_rect.right(), cy + 1.75),
+            );
+            let cr = CornerRadius::same(2);
+            p.rect_filled(track_rect, cr, palette::with_alpha(tp.surface_3, 210));
+
+            let fill_w = (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
+            if fill_w > 0.5 {
+                let fill_rect = Rect::from_min_max(
+                    track_rect.min,
+                    pos2(track_rect.left() + fill_w, track_rect.max.y),
+                );
+                let fill_alpha = (205.0 + 45.0 * pulse).round() as u8;
+                p.rect_filled(fill_rect, cr, palette::with_alpha(bar_col, fill_alpha));
+            }
+
+            // 自动压缩触发线微刻痕
+            let compact_x = track_rect.left()
+                + track_rect.width() * (vitals.watermark.compact as f32).clamp(0.05, 0.98);
+            p.line_segment(
+                [pos2(compact_x, cy - 4.0), pos2(compact_x, cy + 4.0)],
+                Stroke::new(1.2_f32, palette::with_alpha(tp.text_muted, 175)),
+            );
+        }
+        bar_resp.on_hover_text(tooltip.clone());
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let btn_lbl = if huanqi_busy { "换气中..." } else { "换气" };
+            let btn_resp = crate::ui_kit::micro_pill_button(
+                ui,
+                btn_lbl,
+                bar_col,
+                !huanqi_busy && matches!(level.as_str(), "alert" | "emergency"),
+            )
+            .on_hover_text("一键优雅换气压缩旧历史，立即释放上下文窗口");
+            if btn_resp.clicked() && !huanqi_busy {
+                actions.push(ComposerAction::TriggerHuanqi);
+            }
+            ui.label(mono_meta(
+                format!("肺活量 {pct}%"),
+                type_scale::MICRO,
+                bar_col,
+            ))
+            .on_hover_text(tooltip);
+        });
+    });
+}
+
 /// 主题变形主行动按钮（01 实心斜切翡翠块 / 02 发光冰蓝胶囊 / 03&08 利落青瓷实心方钮 / 09 菱形金钮）。
 fn render_themed_cta_button(
     ui: &mut Ui,
@@ -747,11 +934,7 @@ fn render_themed_cta_button(
             st.blur_layer = BlurSourceLayer::None;
             soul_gfx::paint_sdf_surface(p, rect, &st);
 
-            let fg = if wcag_relative_luminance(fill) > 0.32 {
-                Color32::from_rgb(0x09, 0x0D, 0x0F)
-            } else {
-                Color32::from_rgb(0xF8, 0xFA, 0xFC)
-            };
+            let fg = crate::theme::contrast_on(fill);
             p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
         } else {
             paint_themed_control_surface(

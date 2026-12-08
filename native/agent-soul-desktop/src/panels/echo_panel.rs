@@ -994,10 +994,10 @@ pub(crate) fn classify_star_node(node: &GraphTopologyNode) -> StarNodeClass {
 fn star_class_color(class: StarNodeClass) -> Color32 {
     let tp = active_palette();
     match class {
-        StarNodeClass::MoAnchor => crate::theme::active_palette().semantic_warn,
-        StarNodeClass::Dsh => Color32::from_rgb(0x3B, 0x82, 0xF6),
-        StarNodeClass::Antigravity => crate::theme::active_palette().accent_secondary,
-        StarNodeClass::NativeOther => palette::mix_color(crate::theme::active_palette().accent_highlight, tp.accent_secondary, 0.35, 255),
+        StarNodeClass::MoAnchor => tp.semantic_warn,
+        StarNodeClass::Dsh => tp.semantic_info,
+        StarNodeClass::Antigravity => tp.accent_secondary,
+        StarNodeClass::NativeOther => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255),
     }
 }
 
@@ -1453,10 +1453,10 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
             }
 
             ui.add_space(6.0);
-            render_chip_badge(ui, "鎏金星芒: 墨锚点", crate::theme::active_palette().semantic_warn);
-            render_chip_badge(ui, "钴蓝: DSH", Color32::from_rgb(0x3B, 0x82, 0xF6));
-            render_chip_badge(ui, "紫罗兰: Antigravity", crate::theme::active_palette().accent_secondary);
-            render_chip_badge(ui, "海沫青: Native", crate::theme::active_palette().accent_highlight);
+            render_chip_badge(ui, "鎏金星芒: 墨锚点", tp.semantic_warn);
+            render_chip_badge(ui, "钴蓝: DSH", tp.semantic_info);
+            render_chip_badge(ui, "紫罗兰: Antigravity", tp.accent_secondary);
+            render_chip_badge(ui, "海沫青: Native", tp.accent_highlight);
         });
 
         // 织网回执条（诚实展示 dry_run / 只读拒写 / 错误原因，绝不静默吞错）

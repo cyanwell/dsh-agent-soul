@@ -2361,6 +2361,12 @@ impl StageActor for MicroMotionActor {
     }
 
     fn needs_continuous_60fps(&self) -> bool {
+        if crate::theme::active_motion_mode() == crate::theme::MotionMode::Off {
+            // 动效关闭模式：仅在说话口型或过渡切片播放时唤醒，静止后 0% CPU 休眠
+            return self.active_clip.is_some()
+                || self.lip_smooth > 0.02
+                || self.pose_blend < 0.999;
+        }
         self.active_clip.is_some()
             || self.blink_active
             || self.lip_smooth > 0.02
@@ -2388,6 +2394,12 @@ impl StageActor for MicroMotionActor {
             1.0 / 60.0
         };
 
+        let motion_scale = match input.motion_mode {
+            crate::theme::MotionMode::Full => 1.0_f32,
+            crate::theme::MotionMode::Reduced => 0.35_f32,
+            crate::theme::MotionMode::Off => 0.0_f32,
+        };
+
         let period = match input.action {
             Live2DAction::Sleepy => self.manifest.breath_period_sec * 1.35,
             Live2DAction::Happy | Live2DAction::Butterfly => self.manifest.breath_period_sec * 0.84,
@@ -2396,8 +2408,10 @@ impl StageActor for MicroMotionActor {
         .clamp(1.6, 8.0);
 
         let zen_scale = if input.zen_mode { 0.45 } else { 1.0 };
-        self.breath_phase = (self.breath_phase + (TAU / period) * dt) % TAU;
-        self.wind_phase = (self.wind_phase + 1.35 * dt) % (TAU * 4.0);
+        if motion_scale > 0.0 {
+            self.breath_phase = (self.breath_phase + (TAU / period) * dt) % TAU;
+            self.wind_phase = (self.wind_phase + 1.35 * dt) % (TAU * 4.0);
+        }
         if input.modulation.nod_intensity > 0.01 {
             self.nod_phase = (self.nod_phase + 3.5 * dt) % TAU;
         }
@@ -2531,15 +2545,15 @@ impl StageActor for MicroMotionActor {
         let lip_k = 1.0 - (-16.0 * dt).exp();
         self.lip_smooth += (target_lip - self.lip_smooth) * lip_k;
 
-        // 非对称自然胸廓呼吸波形（吸气轻盈饱满，呼气悠长舒展）
+        // 非对称自然胸廓呼吸波形（严格乘 motion_scale：Reduced 0.35x / Off 0.0x 冻结周期呼吸）
         let raw_sin = (self.breath_phase - 0.24 * self.breath_phase.sin()).sin();
-        let breath_wave = raw_sin * zen_scale;
+        let breath_wave = raw_sin * zen_scale * motion_scale;
 
         let cw = self.manifest.canvas_width.max(1) as f32;
         let ch = self.manifest.canvas_height.max(1) as f32;
-        let px_amp_x = self.manifest.parallax_px[0];
-        let px_amp_y = self.manifest.parallax_px[1];
-        let bounce_scale_px = (ch * 0.0055).clamp(4.4, 6.2);
+        let px_amp_x = self.manifest.parallax_px[0] * motion_scale;
+        let px_amp_y = self.manifest.parallax_px[1] * motion_scale;
+        let bounce_scale_px = (ch * 0.0055).clamp(4.4, 6.2) * motion_scale;
         self.pose_bounce_y = self.pose_bounce_spring.pos[1] * bounce_scale_px * zen_scale;
 
         let nod_offset_y = if input.modulation.nod_intensity > 0.01 {

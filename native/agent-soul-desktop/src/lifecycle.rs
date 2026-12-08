@@ -502,6 +502,16 @@ pub fn save_workspace_layout_pref(
     data_dir: &Path,
     prefs: WorkspaceLayoutPrefs,
 ) -> Result<(), String> {
+    let v = serde_json::to_value(prefs).map_err(|e| format!("序列化布局偏好失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("workspaceLayout".to_string(), v);
+    })
+}
+
+fn mutate_desktop_prefs<F>(data_dir: &Path, mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+{
     if !data_dir.exists() {
         fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
     }
@@ -511,8 +521,7 @@ pub fn save_workspace_layout_pref(
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    let v = serde_json::to_value(prefs).map_err(|e| format!("序列化布局偏好失败: {e}"))?;
-    obj.insert("workspaceLayout".to_string(), v);
+    mutate(&mut obj);
     let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
         .map_err(|e| format!("序列化偏好失败: {e}"))?;
     let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
@@ -522,6 +531,118 @@ pub fn save_workspace_layout_pref(
         fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
     }
     Ok(())
+}
+
+/// 读取用户已跳过的更新版本号（`desktop-prefs.json` 中的 `"skippedUpdateVersion"`）。
+pub fn load_skipped_update_version(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("skippedUpdateVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 持久化（或清除）用户已跳过的更新版本号到 `desktop-prefs.json`（保留其余既有键）。
+pub fn save_skipped_update_version(
+    data_dir: &Path,
+    version: Option<&str>,
+) -> Result<(), String> {
+    let cleaned = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    mutate_desktop_prefs(data_dir, |obj| match cleaned {
+        Some(v) => {
+            obj.insert("skippedUpdateVersion".to_string(), serde_json::Value::String(v));
+        }
+        None => {
+            obj.remove("skippedUpdateVersion");
+        }
+    })
+}
+
+/// 点击主窗口右上角 `X` 时的默认行为偏好（支持每次询问或记住选择）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseWindowBehavior {
+    #[default]
+    Ask,
+    HideToTray,
+    Exit,
+}
+
+impl CloseWindowBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::HideToTray => "hide_to_tray",
+            Self::Exit => "exit",
+        }
+    }
+
+    pub fn from_str_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hide_to_tray" | "hide" | "tray" => Self::HideToTray,
+            "exit" | "quit" => Self::Exit,
+            _ => Self::Ask,
+        }
+    }
+}
+
+/// 读取 `desktop-prefs.json` 中点击 `X` 的关闭行为偏好（缺失回退 `Ask`）。
+pub fn load_close_window_behavior(data_dir: &Path) -> CloseWindowBehavior {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return CloseWindowBehavior::Ask;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return CloseWindowBehavior::Ask;
+    };
+    val.get("closeWindowBehavior")
+        .and_then(|v| v.as_str())
+        .map(CloseWindowBehavior::from_str_id)
+        .unwrap_or_default()
+}
+
+/// 持久化点击 `X` 的关闭行为偏好到 `desktop-prefs.json`（保留其余既有键）。
+pub fn save_close_window_behavior(
+    data_dir: &Path,
+    behavior: CloseWindowBehavior,
+) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "closeWindowBehavior".to_string(),
+            serde_json::Value::String(behavior.as_str().to_string()),
+        );
+    })
+}
+
+/// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
+/// 保留端口与 `--no-autostart`，绝不透传 `--self-check` 或命令行明文 token。
+pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {
+    let mut args = vec!["--port".to_string(), cfg.port.to_string()];
+    if !cfg.auto_start_core {
+        args.push("--no-autostart".to_string());
+    }
+    args
+}
+
+/// 在当前进程释放单实例互斥锁与托管资源之后拉起新的 `AgentSoulNative` 进程实现平滑重启。
+pub fn spawn_relaunch_self(cfg: &LaunchConfig) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
+    let args = build_relaunch_args(cfg);
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.env("AGENT_SOUL_TOKEN", tok);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("重启 AgentSoul 失败: {e}"))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -702,6 +823,7 @@ pub enum TrayAction {
     FocusMainWindow,
     ToggleFloatingCompanion,
     CycleTheme,
+    RestartApp,
     ExitApp,
 }
 
@@ -709,6 +831,8 @@ pub const IDM_TRAY_FOCUS: u32 = 1001;
 pub const IDM_TRAY_FLOATING: u32 = 1002;
 pub const IDM_TRAY_THEME: u32 = 1003;
 pub const IDM_TRAY_EXIT: u32 = 1004;
+/// 使用 1007 与 dev 分支命令编号体系保持一致，绝不与其余托盘命令 ID 撞号。
+pub const IDM_TRAY_RESTART: u32 = 1007;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
     (IDM_TRAY_FOCUS, "显示 / 聚焦主窗口", TrayAction::FocusMainWindow),
@@ -718,6 +842,7 @@ pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
         TrayAction::ToggleFloatingCompanion,
     ),
     (IDM_TRAY_THEME, "切换视觉主题", TrayAction::CycleTheme),
+    (IDM_TRAY_RESTART, "重启 AgentSoul", TrayAction::RestartApp),
     (IDM_TRAY_EXIT, "退出 AgentSoul", TrayAction::ExitApp),
 ];
 
@@ -782,8 +907,8 @@ unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
     let _menu_guard = PopupMenuGuard(hmenu);
 
-    for (idx, &(cmd_id, label, _)) in TRAY_MENU_ITEMS.iter().enumerate() {
-        if idx + 1 == TRAY_MENU_ITEMS.len() {
+    for &(cmd_id, label, action) in TRAY_MENU_ITEMS {
+        if action == TrayAction::RestartApp {
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         }
         let wide = encode_utf16_nul(label);
@@ -1759,8 +1884,8 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 3. 验证托盘右键菜单 4 项命令 ID 映射、UTF-16 NUL 结尾与零豆腐块
-        assert_eq!(TRAY_MENU_ITEMS.len(), 4);
+        // 3. 验证托盘右键菜单 5 项命令 ID 映射（含「重启 AgentSoul」）、UTF-16 NUL 结尾与零豆腐块
+        assert_eq!(TRAY_MENU_ITEMS.len(), 5);
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
@@ -1774,6 +1899,10 @@ mod tests {
             Some(TrayAction::CycleTheme)
         );
         assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_RESTART),
+            Some(TrayAction::RestartApp)
+        );
+        assert_eq!(
             tray_command_id_to_action(IDM_TRAY_EXIT),
             Some(TrayAction::ExitApp)
         );
@@ -1783,6 +1912,52 @@ mod tests {
             assert_eq!(wide.last(), Some(&0u16));
             assert!(crate::ui_kit::check_text_no_tofu_symbols(label));
         }
+
+        // 3b. 验证重启参数构造保留端口与 --no-autostart，且剥离 --self-check
+        let relaunch_cfg = LaunchConfig::parse_from(
+            &[
+                "AgentSoulNative.exe".to_string(),
+                "--port".to_string(),
+                "7390".to_string(),
+                "--no-autostart".to_string(),
+                "--self-check".to_string(),
+            ],
+            |_| None,
+        )
+        .expect("parse relaunch LaunchConfig");
+        let relaunch_args = build_relaunch_args(&relaunch_cfg);
+        assert_eq!(relaunch_args, vec!["--port", "7390", "--no-autostart"]);
+        let mut relaunch_argv = vec!["AgentSoulNative.exe".to_string()];
+        relaunch_argv.extend(relaunch_args);
+        let parsed_relaunch =
+            LaunchConfig::parse_from(&relaunch_argv, |_| None).expect("roundtrip relaunch args");
+        assert_eq!(parsed_relaunch.port, 7390);
+        assert!(!parsed_relaunch.auto_start_core);
+        assert!(!parsed_relaunch.self_check);
+
+        // 3c. 验证 skippedUpdateVersion 与 closeWindowBehavior 持久化且保留既有键
+        let pref_tmp = std::env::temp_dir().join(format!(
+            "as-desktop-v25-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&pref_tmp);
+        assert!(save_desktop_theme_pref(&pref_tmp, ThemeId::ObsidianPrism).is_ok());
+        assert_eq!(load_skipped_update_version(&pref_tmp), None);
+        assert!(save_skipped_update_version(&pref_tmp, Some("2.5.0")).is_ok());
+        assert_eq!(
+            load_skipped_update_version(&pref_tmp).as_deref(),
+            Some("2.5.0")
+        );
+        assert_eq!(load_close_window_behavior(&pref_tmp), CloseWindowBehavior::Ask);
+        assert!(save_close_window_behavior(&pref_tmp, CloseWindowBehavior::HideToTray).is_ok());
+        assert_eq!(
+            load_close_window_behavior(&pref_tmp),
+            CloseWindowBehavior::HideToTray
+        );
+        assert_eq!(load_desktop_theme_pref(&pref_tmp), ThemeId::ObsidianPrism);
+        assert!(save_skipped_update_version(&pref_tmp, None).is_ok());
+        assert_eq!(load_skipped_update_version(&pref_tmp), None);
+        let _ = fs::remove_dir_all(&pref_tmp);
 
         // 4. --self-check 模式安全跳过托盘与全局热键
         let hk = GlobalHotkeyService::start(true);

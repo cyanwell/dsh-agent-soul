@@ -1,4 +1,9 @@
 use crate::api::{ApiExtEvent, ApiHub};
+use crate::aurabot_ui::{
+    render_aurabot_studio, AurabotContextInfo, AurabotLogEntry, AurabotPersonaView,
+    AurabotPublicConfigView, AurabotRustStatus, AurabotSimulateResult, AurabotStudioAction,
+    AurabotStudioState, AurabotUsageSummaryView,
+};
 use crate::models::{
     AurabotPanelStateResponse, AurabotStatusResponse, EventsResponse, OutboxResponse,
     QqConnectResponse, QqProbeResponse, QuestionItem, QuestionsResponse, WakerDecideRequest,
@@ -40,7 +45,7 @@ pub(crate) const EVENTS_PANEL_UI_LABELS: &[&str] = &[
     "总开关 (启用 Aurabot)",
     "试运行模式 (不实发 QQ)",
     "刷新 Aurabot 面板",
-    "打开完整 /aurabot 控制台",
+    "AuraBot 原生工坊",
     "发送自测消息",
     "启动 SnowLuma",
     "停止 SnowLuma",
@@ -65,12 +70,6 @@ pub(crate) const EVENTS_PANEL_UI_LABELS: &[&str] = &[
     "4 通道重连",
 ];
 
-/// 事件中心向外冒泡的宿主动作（例如调用安全回环浏览器打开完整 `/aurabot` 控制台）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventsPanelAction {
-    OpenAurabotWeb,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventsSubTab {
     AurabotPanel,
@@ -91,7 +90,7 @@ impl EventsSubTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::AurabotPanel => "Aurabot 控制面板",
+            Self::AurabotPanel => "AuraBot 原生工坊",
             Self::AurabotQq => "QQ / OneBot 打通",
             Self::Waker => "唤醒台账 (Waker)",
             Self::Questions => "向你提问 (Ask)",
@@ -175,6 +174,7 @@ pub struct EventsPanelState {
     pub pending_aurabot_refresh: bool,
     pub last_error: Option<String>,
     pub aurabot_panel_err: Option<String>,
+    #[allow(dead_code)]
     pub show_aurabot_logs: bool,
 
     // Aurabot QQ 一键打通可选高级参数（严格空默认，零本机路径/QQ硬编码）
@@ -191,6 +191,9 @@ pub struct EventsPanelState {
     pub waker_filter: WakerViewFilter,
     pub waker_notes: BTreeMap<String, String>,
     pub waker_busy_key: Option<String>,
+
+    // Aurabot 原生工坊（6 组 16 视图）状态机
+    pub aurabot_studio: AurabotStudioState,
 
     // Questions 回答草稿
     pub question_drafts: BTreeMap<String, String>,
@@ -232,6 +235,7 @@ impl Default for EventsPanelState {
             waker_filter: WakerViewFilter::Act,
             waker_notes: BTreeMap::new(),
             waker_busy_key: None,
+            aurabot_studio: AurabotStudioState::default(),
             question_drafts: BTreeMap::new(),
             answering_id: None,
         }
@@ -250,9 +254,15 @@ impl EventsPanelState {
         self.refreshing = true;
         self.probe_busy = true;
         self.aurabot_panel_busy = true;
+        self.aurabot_studio.busy = true;
         api.fetch_aurabot_status();
         api.fetch_aurabot_panel_state();
         api.fetch_aurabot_logs(40);
+        api.fetch_aurabot_rust_status();
+        api.fetch_aurabot_rust_config();
+        api.fetch_aurabot_rust_personas();
+        api.fetch_aurabot_rust_logs(80);
+        api.fetch_aurabot_rust_usage();
         api.probe_qq_gateway();
         api.fetch_waker();
         api.fetch_questions();
@@ -267,13 +277,21 @@ impl EventsPanelState {
             api.fetch_outbox();
             api.fetch_aurabot_status();
             api.fetch_aurabot_panel_state();
+            api.fetch_aurabot_rust_status();
+            api.fetch_aurabot_rust_config();
         }
         if self.pending_aurabot_refresh {
             self.pending_aurabot_refresh = false;
             self.aurabot_panel_busy = true;
+            self.aurabot_studio.busy = true;
             api.fetch_aurabot_status();
             api.fetch_aurabot_panel_state();
             api.fetch_aurabot_logs(40);
+            api.fetch_aurabot_rust_status();
+            api.fetch_aurabot_rust_config();
+            api.fetch_aurabot_rust_personas();
+            api.fetch_aurabot_rust_logs(80);
+            api.fetch_aurabot_rust_usage();
         }
     }
 
@@ -306,6 +324,30 @@ impl EventsPanelState {
                                 .or_else(|| Some("Aurabot 面板接口返回未就绪".to_string()))
                         };
                         self.aurabot_panel = Some(st.clone());
+                        // 若 Rust 引擎暂未就绪，自动把兼容态面板数据同步进原生工坊，保证零空白降级
+                        if !self.aurabot_studio.status.is_rust_engine() {
+                            if !st.config.is_null() {
+                                if let Ok(pub_cfg) =
+                                    serde_json::from_value::<AurabotPublicConfigView>(
+                                        st.config.clone(),
+                                    )
+                                {
+                                    self.aurabot_studio.apply_remote_config(pub_cfg);
+                                }
+                            }
+                            if !st.snowluma.is_null() {
+                                self.aurabot_studio.status.snowluma_running = st
+                                    .snowluma
+                                    .get("running")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                self.aurabot_studio.status.snowluma_attached = st
+                                    .snowluma
+                                    .get("attached")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                            }
+                        }
                     }
                     Err(e) => {
                         self.aurabot_panel_err = Some(e.clone());
@@ -345,9 +387,286 @@ impl EventsPanelState {
                 if let Ok(lg) = res {
                     if lg.ok {
                         self.aurabot_logs = lg.entries.clone();
+                        if self.aurabot_studio.runtime_logs.is_empty() {
+                            self.aurabot_studio.runtime_logs = lg
+                                .entries
+                                .iter()
+                                .map(|v| {
+                                    if let Some(s) = v.as_str() {
+                                        s.to_string()
+                                    } else {
+                                        let lvl = v
+                                            .get("level")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("info");
+                                        let msg = v
+                                            .get("msg")
+                                            .or_else(|| v.get("message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        format!("[{lvl}] {msg}")
+                                    }
+                                })
+                                .collect();
+                        }
                     }
                 }
                 None
+            }
+
+            ApiExtEvent::AurabotRustStatus(res) => {
+                self.aurabot_studio.busy = false;
+                match res {
+                    Ok(val) => {
+                        let available = val
+                            .get("available")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_else(|| val.get("ok").and_then(Value::as_bool).unwrap_or(false));
+                        if available {
+                            let body = val.get("status").unwrap_or(val);
+                            if let Ok(mut parsed) =
+                                serde_json::from_value::<AurabotRustStatus>(body.clone())
+                            {
+                                if parsed.engine.is_empty() {
+                                    parsed.engine = "rust-v2.5".to_string();
+                                }
+                                self.aurabot_studio.status = parsed;
+                            } else {
+                                self.aurabot_studio.status.engine = "rust-v2.5".to_string();
+                                self.aurabot_studio.status.ok = true;
+                            }
+                            if let Some(cfg_v) = body.get("config") {
+                                if let Ok(pub_cfg) =
+                                    serde_json::from_value::<AurabotPublicConfigView>(cfg_v.clone())
+                                {
+                                    self.aurabot_studio.apply_remote_config(pub_cfg);
+                                }
+                            }
+                        } else {
+                            self.aurabot_studio.status.engine = "node-compat".to_string();
+                            self.aurabot_studio.status.mode = "compat".to_string();
+                        }
+                    }
+                    Err(_) => {
+                        self.aurabot_studio.status.engine = "node-compat".to_string();
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::AurabotRustConfig(res) => {
+                self.aurabot_studio.busy = false;
+                if let Ok(val) = res {
+                    if val.get("available").and_then(Value::as_bool) != Some(false) {
+                        let cfg_node = val.get("config").unwrap_or(val);
+                        if let Ok(pub_cfg) =
+                            serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone())
+                        {
+                            self.aurabot_studio.apply_remote_config(pub_cfg);
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::AurabotRustConfigSaved(res) => {
+                self.aurabot_studio.saving = false;
+                self.aurabot_studio.busy = false;
+                match res {
+                    Ok(val) => {
+                        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                            && val.get("available").and_then(Value::as_bool) != Some(false);
+                        if ok {
+                            self.aurabot_studio.dirty = false;
+                            if let Some(cfg_node) = val.get("config") {
+                                if let Ok(pub_cfg) =
+                                    serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone())
+                                {
+                                    self.aurabot_studio.apply_remote_config(pub_cfg);
+                                }
+                            } else {
+                                self.aurabot_studio.saved_config =
+                                    self.aurabot_studio.draft_config.clone();
+                            }
+                            self.aurabot_studio.set_notice("AuraBot 配置已保存生效", false);
+                            self.pending_aurabot_refresh = true;
+                            Some(("AuraBot 配置已保存生效".to_string(), true))
+                        } else {
+                            let err = val
+                                .get("error")
+                                .or_else(|| val.get("message"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("保存配置失败（后端引擎暂不可用）")
+                                .to_string();
+                            self.aurabot_studio.set_notice(err.clone(), true);
+                            Some((err, false))
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("保存 AuraBot 配置失败: {e}");
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::AurabotRustPersonas(res) => {
+                if let Ok(val) = res {
+                    if let Some(list) = val.get("personas") {
+                        if let Ok(parsed) =
+                            serde_json::from_value::<Vec<AurabotPersonaView>>(list.clone())
+                        {
+                            if !parsed.is_empty() {
+                                self.aurabot_studio.personas = parsed;
+                                let cur = val
+                                    .get("current")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !cur.is_empty() {
+                                    self.aurabot_studio.draft_config.persona.current = cur.clone();
+                                    if !self.aurabot_studio.persona_dirty {
+                                        self.aurabot_studio.select_persona(&cur);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::AurabotRustPersonaSaved(res) => match res {
+                Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    self.aurabot_studio.persona_dirty = false;
+                    self.aurabot_studio.set_notice("人格卡已保存并同步", false);
+                    self.pending_aurabot_refresh = true;
+                    Some(("人格卡已保存并同步".to_string(), true))
+                }
+                Ok(val) => {
+                    let msg = val
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("保存人格卡失败")
+                        .to_string();
+                    self.aurabot_studio.set_notice(msg.clone(), true);
+                    Some((msg, false))
+                }
+                Err(e) => {
+                    let msg = format!("保存人格卡失败: {e}");
+                    self.aurabot_studio.set_notice(msg.clone(), true);
+                    Some((msg, false))
+                }
+            },
+
+            ApiExtEvent::AurabotRustSimulate(res) => {
+                self.aurabot_studio.sim_busy = false;
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        if let Ok(mut parsed) =
+                            serde_json::from_value::<AurabotSimulateResult>(val.clone())
+                        {
+                            // 本地叠加模拟头衔命中提示，直观反馈鱼头衔过滤规则
+                            let target_title =
+                                self.aurabot_studio.draft_config.title_filter.title.trim();
+                            let sim_title = self.aurabot_studio.sim_sender_title.trim();
+                            if self.aurabot_studio.draft_config.title_filter.enabled
+                                && !target_title.is_empty()
+                                && sim_title == target_title
+                            {
+                                parsed.title_filter_verdict = if self.aurabot_studio.sim_mentioned
+                                    && self.aurabot_studio.draft_config.title_filter.allow_at
+                                {
+                                    format!(
+                                        "命中受控头衔「{target_title}」：显式 @ 按双冷却放行 1 次（出站剥反 @/引用）"
+                                    )
+                                } else {
+                                    format!("命中受控头衔「{target_title}」：将被头衔过滤器静默拦截")
+                                };
+                            }
+                            self.aurabot_studio.sim_result = Some(parsed);
+                            self.aurabot_studio
+                                .set_notice("离线推演完成（零真 QQ 发送）", false);
+                        }
+                        None
+                    }
+                    Ok(val) => {
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("离线推演暂不可用（Rust 微内核未启动）")
+                            .to_string();
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("离线推演请求失败: {e}");
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                }
+            }
+
+            ApiExtEvent::AurabotRustLogs(res) => {
+                if let Ok(val) = res {
+                    if let Some(arr) = val.get("runtimeLogs").and_then(Value::as_array) {
+                        self.aurabot_studio.runtime_logs = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect();
+                    }
+                    if let Some(chats) = val.get("chatLogs") {
+                        if let Ok(rows) =
+                            serde_json::from_value::<Vec<AurabotLogEntry>>(chats.clone())
+                        {
+                            self.aurabot_studio.chat_logs = rows;
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::AurabotRustUsage(res) => {
+                if let Ok(val) = res {
+                    if let Some(summary) = val.get("summary") {
+                        if let Ok(s) =
+                            serde_json::from_value::<AurabotUsageSummaryView>(summary.clone())
+                        {
+                            self.aurabot_studio.usage.summary = s.clone();
+                            self.aurabot_studio.usage.today = s;
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::AurabotRustBackup(res) => {
+                self.aurabot_studio.backup_busy = false;
+                match res {
+                    Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        let pretty = serde_json::to_string_pretty(val)
+                            .unwrap_or_else(|_| val.to_string());
+                        self.aurabot_studio.last_backup_preview = Some(pretty);
+                        self.aurabot_studio
+                            .set_notice("已生成脱敏配置与用量备份快照（零明文密钥）", false);
+                        Some(("已导出 AuraBot 脱敏备份快照".to_string(), true))
+                    }
+                    Ok(val) => {
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("导出备份失败")
+                            .to_string();
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                    Err(e) => {
+                        let msg = format!("导出备份失败: {e}");
+                        self.aurabot_studio.set_notice(msg.clone(), true);
+                        Some((msg, false))
+                    }
+                }
             }
 
             ApiExtEvent::AurabotAction { action, result } => {
@@ -515,23 +834,22 @@ impl EventsPanelState {
     }
 }
 
-/// 渲染原生事件、唤醒、拍板与内置 Aurabot 控制中心。
+/// 渲染原生事件、唤醒、拍板与 AuraBot 原生工坊中心（彻底移除任何外部浏览器跳转）。
 pub fn render_events_panel(
     ui: &mut Ui,
     api: &ApiHub,
     state: &mut EventsPanelState,
     elapsed: f32,
-) -> Option<EventsPanelAction> {
+) {
     state.ensure_loaded(api);
     state.flush_pending_refresh(api);
-    let mut panel_action: Option<EventsPanelAction> = None;
 
     ScrollArea::vertical()
         .id_salt("events_panel_main_scroll")
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             // ── 1. 顶部高定标题栏 ───────────────────────────────────────────
-            render_panel_banner(ui, api, state, elapsed, &mut panel_action);
+            render_panel_banner(ui, api, state, elapsed);
             ui.add_space(10.0);
 
             // ── 2. 顶部 6 联暗玻璃 KPI 统计卡 ───────────────────────────────
@@ -545,7 +863,7 @@ pub fn render_events_panel(
             // ── 4. 当前子页主体 ─────────────────────────────────────────────
             match state.sub_tab {
                 EventsSubTab::AurabotPanel => {
-                    render_aurabot_panel_tab(ui, api, state, elapsed, &mut panel_action);
+                    render_aurabot_studio_tab(ui, api, state, elapsed);
                 }
                 EventsSubTab::AurabotQq => render_aurabot_qq_tab(ui, api, state, elapsed),
                 EventsSubTab::Waker => render_waker_tab(ui, api, state, elapsed),
@@ -555,8 +873,6 @@ pub fn render_events_panel(
 
             ui.add_space(16.0);
         });
-
-    panel_action
 }
 
 fn render_panel_banner(
@@ -564,7 +880,6 @@ fn render_panel_banner(
     api: &ApiHub,
     state: &mut EventsPanelState,
     elapsed: f32,
-    panel_action: &mut Option<EventsPanelAction>,
 ) {
     let tp = active_palette();
     crate::ui_kit::workspace_header(
@@ -572,22 +887,10 @@ fn render_panel_banner(
         &tp,
         IconKind::Butterfly,
         "事件、唤醒、拍板与 Aurabot QQ 中心",
-        "统一掌控内置 Aurabot 控制面板、QQ 一键打通、唤醒审批、ask_user 拍板与事件入出站总线",
+        "统一掌控 AuraBot 原生工坊、QQ 一键打通、唤醒审批、ask_user 拍板与事件入出站总线",
         tp.accent_highlight,
         elapsed,
         |ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::Butterfly),
-                "打开完整 /aurabot 控制台",
-                tp.accent_highlight,
-                false,
-                elapsed,
-            )
-            .clicked()
-            {
-                *panel_action = Some(EventsPanelAction::OpenAurabotWeb);
-            }
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
@@ -878,831 +1181,117 @@ fn render_subtab_bar(
 // 子页 1：内置 Aurabot Native 完整原生控制面板（直连 /aurabot/api/*）
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_aurabot_panel_tab(
+fn render_aurabot_studio_tab(
     ui: &mut Ui,
     api: &ApiHub,
     state: &mut EventsPanelState,
     elapsed: f32,
-    panel_action: &mut Option<EventsPanelAction>,
 ) {
-    let tp = active_palette();
-    let ab_status = state.aurabot.as_ref();
-    let ab_mounted = ab_status.map(|a| a.ready).unwrap_or(false);
-    let panel = state.aurabot_panel.as_ref();
-    let panel_ok = panel.map(|p| p.ok).unwrap_or(false);
-
-    let cfg_enabled = panel
-        .and_then(|p| p.config.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let cfg_dry_run = panel
-        .and_then(|p| p.config.get("dryRun"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let cfg_gateway = panel
-        .and_then(|p| p.config.get("gateway"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("onebot");
-    let cfg_safe_mode = panel
-        .and_then(|p| p.config.get("safeMode"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let cur_persona = panel
-        .and_then(|p| p.config.get("persona"))
-        .and_then(|p| p.get("current"))
-        .and_then(|v| v.as_str())
+    let dt = ui.ctx().input(|i| i.stable_dt);
+    let qq_status = state
+        .qq_probe
+        .as_ref()
+        .map(|p| p.status.as_str())
+        .unwrap_or("unknown");
+    let qq_hint = state
+        .qq_probe
+        .as_ref()
+        .map(|p| p.hint.as_str())
         .unwrap_or("");
-    let allow_groups_cnt = panel
-        .and_then(|p| p.config.get("allow"))
-        .and_then(|a| a.get("groups"))
-        .and_then(|g| g.as_array())
-        .map(|arr| arr.len())
-        .unwrap_or(0);
 
-    let hero_accent = if ab_mounted && cfg_enabled {
-        tp.semantic_ok
-    } else if ab_mounted {
-        tp.accent_highlight
-    } else {
-        tp.semantic_warn
+    let ctx_info = AurabotContextInfo {
+        elapsed,
+        dt,
+        qq_gateway_status: qq_status,
+        qq_gateway_hint: qq_hint,
+        qq_probe_busy: state.probe_busy,
+        qq_connect_busy: state.connect_busy,
     };
 
-    // ── 1. Aurabot Native 控制台 Hero（总开关 / 试运行 / 自测 / 独立网页控制台） ──
-    let mut save_patch: Option<Value> = None;
-    let mut switch_to_qq_tab = false;
-
-    let hero_slot = ui.painter().add(Shape::Noop);
-    let hero_inner = Frame::NONE
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
-
-            ui.horizontal_wrapped(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                let breath = 0.5 + 0.5 * (elapsed * 2.0).sin();
-                paint_radial_glow(
-                    ui.painter(),
-                    ir.center(),
-                    24.0 + breath * 5.0,
-                    hero_accent,
-                    (44.0 + 24.0 * breath) as u8,
-                );
-                ui.painter().circle_filled(
-                    ir.center(),
-                    16.5,
-                    palette::mix_color(tp.bg_card, hero_accent, 0.22, 232),
-                );
-                ui.painter().circle_stroke(
-                    ir.center(),
-                    16.5,
-                    Stroke::new(1.1_f32, palette::with_alpha(hero_accent, 175)),
-                );
-                paint_icon(
-                    ui.painter(),
-                    ir.center(),
-                    20.0,
-                    IconKind::Butterfly,
-                    hero_accent,
-                    elapsed,
-                );
-
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(crate::ui_kit::bold_text(
-                            "内置 Aurabot Native 社交控制面板",
-                            16.0,
-                            tp.text_primary,
-                        ));
-                        let state_text = if ab_mounted {
-                            format!(
-                                "已挂载 · {}",
-                                ab_status.and_then(|a| a.mode.as_deref()).unwrap_or("native")
-                            )
-                        } else {
-                            ab_status
-                                .and_then(|a| a.state.as_deref())
-                                .unwrap_or("待初始化")
-                                .to_string()
-                        };
-                        status_beacon(ui, &state_text, hero_accent, ab_mounted, elapsed);
-                        if let Some(p) = panel {
-                            if !p.version.is_empty() {
-                                mini_badge(ui, &format!("v{}", p.version), tp.accent_secondary);
-                            }
-                        }
-                        if cfg_safe_mode {
-                            mini_badge(ui, "安全模式", tp.semantic_warn);
-                        }
-                    });
-                    ui.add_space(3.0);
-                    let subtitle = ab_status
-                        .and_then(|a| a.reason.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .or(state.aurabot_panel_err.as_deref())
-                        .unwrap_or("AgentSoul v4 原生内置社交闭环：直接掌控总开关、SnowLuma、人格、模块热重载与实时日志。");
-                    ui.label(RichText::new(subtitle).size(12.5).color(tp.text_secondary));
-                });
-            });
-
-            if let Some(err) = state
-                .aurabot_panel_err
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                ui.add_space(8.0);
-                Frame::NONE
-                    .fill(palette::mix_color(tp.bg_card, tp.semantic_warn, 0.12, 224))
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_warn, 130)))
-                    .corner_radius(CornerRadius::same(9))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("面板遥测提示: {err}"))
-                                .size(12.0)
-                                .color(tp.text_primary),
-                        );
-                    });
+    if let Some(action) = render_aurabot_studio(ui, &mut state.aurabot_studio, &ctx_info) {
+        match action {
+            AurabotStudioAction::RefreshAll => {
+                state.aurabot_studio.busy = true;
+                api.fetch_aurabot_status();
+                api.fetch_aurabot_panel_state();
+                api.fetch_aurabot_logs(40);
+                api.fetch_aurabot_rust_status();
+                api.fetch_aurabot_rust_config();
+                api.fetch_aurabot_rust_personas();
+                api.fetch_aurabot_rust_logs(80);
+                api.fetch_aurabot_rust_usage();
             }
-
-            ui.add_space(12.0);
-            let sep_y = ui.cursor().min.y;
-            let sx = ui.cursor().min.x;
-            paint_fading_hairline(
-                ui.painter(),
-                sx + 8.0,
-                sx + ui.available_width() - 8.0,
-                sep_y,
-                1.0,
-                palette::mix_color(tp.border_glass, hero_accent, 0.36, 118),
-            );
-            ui.add_space(12.0);
-
-            // 热开关行：总开关 & 试运行
-            if panel_ok {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(16.0, 8.0);
-                    let mut en = cfg_enabled;
-                    if toggle_pill_switch(ui, &mut en, "总开关 (启用 Aurabot)", tp.semantic_ok)
-                        .changed()
-                        && !state.aurabot_action_busy
-                    {
-                        save_patch = Some(json!({ "enabled": en }));
-                    }
-                    let mut dry = cfg_dry_run;
-                    if toggle_pill_switch(
-                        ui,
-                        &mut dry,
-                        "试运行模式 (不实发 QQ)",
-                        tp.semantic_warn,
-                    )
-                    .changed()
-                        && !state.aurabot_action_busy
-                    {
-                        save_patch = Some(json!({ "dryRun": dry }));
-                    }
-                    mini_badge(
-                        ui,
-                        &format!("网关模式: {cfg_gateway}"),
-                        tp.accent_secondary,
-                    );
-                    mini_badge(
-                        ui,
-                        &format!("白名单群: {allow_groups_cnt}"),
-                        tp.accent_primary,
-                    );
-                });
-                ui.add_space(12.0);
+            AurabotStudioAction::ToggleEnabled(v) => {
+                state.aurabot_studio.saving = true;
+                api.save_aurabot_rust_config(json!({ "enabled": v }));
             }
-
-            // 操作胶囊行
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::RefreshSync),
-                    if state.aurabot_panel_busy {
-                        "读取面板中..."
-                    } else {
-                        "刷新 Aurabot 面板"
-                    },
-                    tp.accent_secondary,
-                    true,
-                    elapsed,
-                )
-                .clicked()
-                    && !state.aurabot_panel_busy
-                {
-                    state.aurabot_panel_busy = true;
-                    api.fetch_aurabot_status();
-                    api.fetch_aurabot_panel_state();
-                    api.fetch_aurabot_logs(40);
-                }
-
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Sparkles),
-                    "打开完整 /aurabot 控制台",
-                    tp.accent_highlight,
-                    false,
-                    elapsed,
-                )
-                .clicked()
-                {
-                    *panel_action = Some(EventsPanelAction::OpenAurabotWeb);
-                }
-
-                if panel_ok
-                    && action_pill_button(
-                        ui,
-                        Some(IconKind::Butterfly),
-                        if state.aurabot_action_busy {
-                            "执行中..."
-                        } else {
-                            "发送自测消息"
-                        },
-                        tp.semantic_ok,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
-                    && !state.aurabot_action_busy
-                {
-                    state.aurabot_action_busy = true;
-                    api.aurabot_test_send();
-                }
-
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::DualCoreShield),
-                    "前往 QQ / OneBot 打通",
-                    tp.semantic_info,
-                    false,
-                    elapsed,
-                )
-                .clicked()
-                {
-                    switch_to_qq_tab = true;
-                }
-            });
-        });
-
-    let hero_rect = hero_inner.response.rect;
-    paint_glass_panel_into_slot(
-        ui.painter(),
-        hero_slot,
-        hero_rect,
-        16.0,
-        palette::mix_color(tp.bg_glass_strong, hero_accent, 0.06, 236),
-        hero_accent,
-        true,
-    );
-    if hero_rect.width() > 60.0 {
-        paint_fading_hairline(
-            ui.painter(),
-            hero_rect.left() + 22.0,
-            hero_rect.right() - 22.0,
-            hero_rect.top() + 1.4,
-            1.8,
-            palette::with_alpha(hero_accent, 185),
-        );
-    }
-
-    if let Some(patch) = save_patch {
-        state.aurabot_action_busy = true;
-        api.save_aurabot_config(patch);
-    }
-    if switch_to_qq_tab {
-        state.sub_tab = EventsSubTab::AurabotQq;
-        api.probe_qq_gateway();
-    }
-
-    let Some(p) = state.aurabot_panel.clone().filter(|x| x.ok) else {
-        ui.add_space(12.0);
-        glass_section_box(ui, tp.accent_secondary, |ui| {
-            ui.label(crate::ui_kit::bold_text(
-                "Aurabot 面板数据尚未就绪",
-                14.0,
-                tp.text_primary,
-            ));
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new(
-                    "请确认 Core 已开启 aurabot.enabled = true 并完成挂载；也可直接点击上方「打开完整 /aurabot 控制台」在浏览器查看。",
-                )
-                .size(12.5)
-                .color(tp.text_secondary),
-            );
-        });
-        return;
-    };
-
-    // ── 2. 四联核心生态状态卡（心情 / 表情与语音 / SnowLuma / OneBot 通道） ──
-    ui.add_space(12.0);
-    let mood_val = p
-        .mood
-        .get("value")
-        .and_then(|v| v.as_f64())
-        .map(|v| format!("{v:.0} / 100"))
-        .unwrap_or_else(|| "--".to_string());
-    let mood_lbl = p
-        .mood
-        .get("label")
-        .and_then(|v| v.as_str())
-        .unwrap_or("心情平稳");
-    let sticker_cnt = p
-        .stickers
-        .get("count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let edge_tts = p
-        .voice
-        .get("edgeInstalled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let sl_installed = p
-        .snowluma
-        .get("installed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let sl_running = p
-        .snowluma
-        .get("running")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let ob_owner = p
-        .onebot
-        .get("owner")
-        .and_then(|v| v.as_str())
-        .unwrap_or("core-events-ingress");
-    let ob_state = p
-        .onebot
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("stopped");
-    let ob_nick = p
-        .onebot
-        .get("login")
-        .and_then(|l| l.get("nickname"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
-
-    let cols_w = ui.available_width().max(320.0);
-    if cols_w >= 860.0 {
-        ui.columns(4, |cols| {
-            sub_metric_card(
-                &mut cols[0],
-                "当前心情状态",
-                &mood_val,
-                mood_lbl,
-                tp.accent_highlight,
-            );
-            sub_metric_card(
-                &mut cols[1],
-                "表情库与语音引擎",
-                &format!("{sticker_cnt} 张表情"),
-                if edge_tts {
-                    "Edge 语音可用"
-                } else {
-                    "本地/默认语音"
-                },
-                tp.accent_secondary,
-            );
-            sub_metric_card(
-                &mut cols[2],
-                "活跃社交会话",
-                &format!("{} 个会话", p.sessions.len()),
-                &format!("已加载 {} 个模块", p.modules.len()),
-                tp.semantic_info,
-            );
-            sub_metric_card(
-                &mut cols[3],
-                "OneBot & SnowLuma",
-                if sl_running {
-                    "SnowLuma 运行中"
-                } else if ob_owner == "core-events-ingress" {
-                    "Core 事件托管"
-                } else {
-                    ob_state
-                },
-                ob_nick.unwrap_or(if sl_installed {
-                    "SnowLuma 已安装"
-                } else {
-                    "标准 OneBot 接入"
-                }),
-                if sl_running || ob_owner == "core-events-ingress" {
-                    tp.semantic_ok
-                } else {
-                    tp.semantic_warn
-                },
-            );
-        });
-    } else {
-        ui.columns(2, |cols| {
-            sub_metric_card(
-                &mut cols[0],
-                "当前心情状态",
-                &mood_val,
-                mood_lbl,
-                tp.accent_highlight,
-            );
-            sub_metric_card(
-                &mut cols[1],
-                "表情库与会话",
-                &format!("{sticker_cnt} 表情 / {} 会话", p.sessions.len()),
-                if sl_running {
-                    "SnowLuma 运行中"
-                } else {
-                    ob_owner
-                },
-                tp.accent_secondary,
-            );
-        });
-    }
-
-    if sl_installed {
-        ui.add_space(10.0);
-        glass_section_box(
-            ui,
-            if sl_running {
-                tp.semantic_ok
-            } else {
-                tp.semantic_warn
-            },
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(crate::ui_kit::bold_text(
-                        "SnowLuma 本地网关控制",
-                        14.0,
-                        tp.text_primary,
-                    ));
-                    status_beacon(
-                        ui,
-                        if sl_running { "运行中" } else { "已停止" },
-                        if sl_running {
-                            tp.semantic_ok
-                        } else {
-                            tp.semantic_warn
-                        },
-                        sl_running,
-                        elapsed,
-                    );
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Sparkles),
-                        "启动 SnowLuma",
-                        tp.semantic_ok,
-                        !sl_running,
-                        elapsed,
-                    )
-                    .clicked()
-                        && !state.aurabot_action_busy
-                    {
-                        state.aurabot_action_busy = true;
-                        api.aurabot_snowluma_action(true);
-                    }
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Close),
-                        "停止 SnowLuma",
-                        tp.semantic_err,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
-                        && !state.aurabot_action_busy
-                    {
-                        state.aurabot_action_busy = true;
-                        api.aurabot_snowluma_action(false);
-                    }
-                });
-            },
-        );
-    }
-
-    // ── 3. 人格与角色热切换 ───────────────────────────────────────────────────
-    ui.add_space(12.0);
-    glass_section_box(ui, tp.accent_primary, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text(
-                "人格与角色切换",
-                14.0,
-                tp.text_primary,
-            ));
-            mini_badge(
-                ui,
-                &format!("共 {} 套人格", p.personas.len()),
-                tp.accent_primary,
-            );
-            if !cur_persona.is_empty() {
-                mini_badge(ui, &format!("当前: {cur_persona}"), tp.semantic_ok);
+            AurabotStudioAction::ToggleDryRun(v) => {
+                state.aurabot_studio.saving = true;
+                api.save_aurabot_rust_config(json!({ "dryRun": v }));
             }
-        });
-        ui.add_space(8.0);
-        if p.personas.is_empty() {
-            ui.label(
-                RichText::new("暂未发现可切换的 Aurabot 人格配置。")
-                    .size(12.5)
-                    .color(tp.text_muted),
-            );
-        } else {
-            let mut pick_persona: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for item in &p.personas {
-                    let pid = item
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if pid.is_empty() {
-                        continue;
-                    }
-                    let pname = item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(pid);
-                    let active = pid == cur_persona;
-                    let label = if active {
-                        format!("{pname} (当前)")
-                    } else {
-                        pname.to_string()
-                    };
-                    if mini_toggle_chip(ui, &label, active, tp.accent_primary).clicked()
-                        && !active
-                        && !state.aurabot_action_busy
-                    {
-                        pick_persona = Some(pid.to_string());
-                    }
+            AurabotStudioAction::SaveConfig(patch) => {
+                state.aurabot_studio.saving = true;
+                api.save_aurabot_rust_config(patch);
+            }
+            AurabotStudioAction::SavePersona {
+                id,
+                name,
+                tags,
+                body,
+                activate,
+            } => {
+                api.save_aurabot_rust_persona(json!({
+                    "id": id,
+                    "name": name,
+                    "tags": tags,
+                    "body": body,
+                    "activate": activate,
+                }));
+            }
+            AurabotStudioAction::SaveGroupPolicy(payload) => {
+                state.aurabot_studio.saving = true;
+                api.save_aurabot_rust_group_policy(payload);
+            }
+            AurabotStudioAction::SaveTitleFilter(payload) => {
+                state.aurabot_studio.saving = true;
+                api.save_aurabot_rust_title_filter(payload);
+            }
+            AurabotStudioAction::RunSimulate(req) => {
+                state.aurabot_studio.sim_busy = true;
+                if let Ok(payload) = serde_json::to_value(&req) {
+                    api.run_aurabot_rust_simulate(payload);
                 }
-            });
-            if let Some(pid) = pick_persona {
+            }
+            AurabotStudioAction::ExportBackup => {
+                state.aurabot_studio.backup_busy = true;
+                api.export_aurabot_rust_backup();
+            }
+            AurabotStudioAction::ProbeGateway => {
+                state.sub_tab = EventsSubTab::AurabotQq;
+                state.probe_busy = true;
+                api.probe_qq_gateway();
+            }
+            AurabotStudioAction::ConnectGateway => {
+                state.sub_tab = EventsSubTab::AurabotQq;
+            }
+            AurabotStudioAction::StartSnowLuma => {
                 state.aurabot_action_busy = true;
-                api.use_aurabot_persona(pid);
+                api.aurabot_snowluma_action(true);
             }
-        }
-    });
-
-    // ── 4. 已加载扩展模块管理与热重载 ─────────────────────────────────────────
-    ui.add_space(12.0);
-    glass_section_box(ui, tp.accent_secondary, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text(
-                "已加载扩展模块",
-                14.0,
-                tp.text_primary,
-            ));
-            mini_badge(
-                ui,
-                &format!("{} 个模块", p.modules.len()),
-                tp.accent_secondary,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::RefreshSync),
-                    "重载全部模块",
-                    tp.accent_secondary,
-                    false,
-                    elapsed,
-                )
-                .clicked()
-                    && !state.aurabot_action_busy
-                {
-                    state.aurabot_action_busy = true;
-                    api.reload_aurabot_module(None);
-                }
-            });
-        });
-        ui.add_space(8.0);
-        if p.modules.is_empty() {
-            ui.label(
-                RichText::new("当前没有已注册的 Aurabot 模块。")
-                    .size(12.5)
-                    .color(tp.text_muted),
-            );
-        } else {
-            let mut reload_id: Option<String> = None;
-            for m in &p.modules {
-                let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("module");
-                let mname = m
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(mid);
-                let enabled = m
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let builtin = m
-                    .get("builtin")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let err = m
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let desc = m
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| m.get("summary").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                let m_accent = if err.is_some() {
-                    tp.semantic_err
-                } else if enabled {
-                    tp.semantic_ok
-                } else {
-                    tp.text_muted
-                };
-                accent_item_card(ui, m_accent, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(crate::ui_kit::bold_text(mname, 13.0, tp.text_primary));
-                        mini_badge(ui, mid, tp.accent_secondary);
-                        if builtin {
-                            mini_badge(ui, "内置", tp.accent_primary);
-                        }
-                        mini_badge(
-                            ui,
-                            if err.is_some() {
-                                "异常"
-                            } else if enabled {
-                                "运行中"
-                            } else {
-                                "已关闭"
-                            },
-                            m_accent,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if mini_toggle_chip(ui, "重载", false, tp.accent_secondary).clicked()
-                                && !state.aurabot_action_busy
-                            {
-                                reload_id = Some(mid.to_string());
-                            }
-                        });
-                    });
-                    if let Some(e) = err {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(truncate_chars(e, 160))
-                                .size(11.5)
-                                .color(tp.semantic_err),
-                        );
-                    } else if !desc.trim().is_empty() {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(truncate_chars(desc, 140))
-                                .size(11.5)
-                                .color(tp.text_secondary),
-                        );
-                    }
-                });
-                ui.add_space(5.0);
-            }
-            if let Some(id) = reload_id {
+            AurabotStudioAction::StopSnowLuma => {
                 state.aurabot_action_busy = true;
-                api.reload_aurabot_module(Some(id));
+                api.aurabot_snowluma_action(false);
+            }
+            AurabotStudioAction::ReloadModules => {
+                state.aurabot_action_busy = true;
+                api.reload_aurabot_module(None);
+            }
+            AurabotStudioAction::JumpToWaker => {
+                state.sub_tab = EventsSubTab::Waker;
+                api.fetch_waker();
             }
         }
-    });
-
-    // ── 5. 活跃社交会话与实时运行日志 ─────────────────────────────────────────
-    ui.add_space(12.0);
-    glass_section_box(ui, tp.semantic_info, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(crate::ui_kit::bold_text(
-                "活跃社交会话与实时运行日志",
-                14.0,
-                tp.text_primary,
-            ));
-            mini_badge(
-                ui,
-                &format!("{} 个活跃会话", p.sessions.len()),
-                tp.semantic_info,
-            );
-            mini_badge(
-                ui,
-                &format!("{} 条最近日志", state.aurabot_logs.len()),
-                tp.accent_secondary,
-            );
-            if mini_toggle_chip(
-                ui,
-                if state.show_aurabot_logs {
-                    "收起日志流"
-                } else {
-                    "展开实时日志"
-                },
-                state.show_aurabot_logs,
-                tp.semantic_info,
-            )
-            .clicked()
-            {
-                state.show_aurabot_logs = !state.show_aurabot_logs;
-                if state.show_aurabot_logs {
-                    api.fetch_aurabot_logs(60);
-                }
-            }
-        });
-
-        if !p.sessions.is_empty() {
-            ui.add_space(8.0);
-            for sess in p.sessions.iter().take(12) {
-                let sid = sess
-                    .get("chatId")
-                    .or_else(|| sess.get("sessionId"))
-                    .or_else(|| sess.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("session");
-                let title = sess
-                    .get("name")
-                    .or_else(|| sess.get("title"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(sid);
-                let turns = sess
-                    .get("turns")
-                    .or_else(|| sess.get("messages"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let busy = sess
-                    .get("busy")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                accent_item_card(
-                    ui,
-                    if busy { tp.semantic_warn } else { tp.semantic_info },
-                    |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(crate::ui_kit::bold_text(
-                                truncate_chars(title, 42),
-                                12.5,
-                                tp.text_primary,
-                            ));
-                            mini_badge(
-                                ui,
-                                if busy { "处理中" } else { "空闲" },
-                                if busy { tp.semantic_warn } else { tp.semantic_ok },
-                            );
-                            if turns > 0 {
-                                mini_badge(ui, &format!("{turns} 轮"), tp.accent_secondary);
-                            }
-                        });
-                    },
-                );
-                ui.add_space(4.0);
-            }
-        }
-
-        if state.show_aurabot_logs {
-            ui.add_space(8.0);
-            if state.aurabot_logs.is_empty() {
-                ui.label(
-                    RichText::new("暂无 Aurabot 运行日志记录。")
-                        .size(12.0)
-                        .color(tp.text_muted),
-                );
-            } else {
-                Frame::NONE
-                    .fill(tp.bg_input)
-                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        for entry in state.aurabot_logs.iter().rev().take(24) {
-                            let lvl = entry
-                                .get("level")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("info");
-                            let area = entry
-                                .get("area")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("aurabot");
-                            let msg = entry
-                                .get("message")
-                                .or_else(|| entry.get("text"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let col = match lvl {
-                                "error" => tp.semantic_err,
-                                "warn" => tp.semantic_warn,
-                                _ => tp.text_secondary,
-                            };
-                            ui.label(
-                                RichText::new(format!(
-                                    "[{}][{}] {}",
-                                    lvl.to_uppercase(),
-                                    area,
-                                    truncate_chars(msg, 120)
-                                ))
-                                .size(11.0)
-                                .monospace()
-                                .color(col),
-                            );
-                        }
-                    });
-            }
-        }
-    });
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

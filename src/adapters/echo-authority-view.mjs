@@ -70,11 +70,61 @@ function sourceStatus(store) {
   } catch { return unknown; }
 }
 
-export function echoAuthorityView({ store, echoLive, now = Date.now() } = {}) {
+function parseTimestampMs(value) {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e11 ? value : value * 1000;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) return n > 1e11 ? n : n * 1000;
+    }
+    const ms = Date.parse(trimmed);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
+function deriveFreshness({ sources, sync, now }) {
+  const checkedAt = new Date(now).toISOString();
+  const candidates = [];
+  if (sources && Array.isArray(sources.rows)) {
+    for (const row of sources.rows) {
+      if (!row || typeof row !== 'object') continue;
+      const imp = parseTimestampMs(row.importedAt);
+      if (imp !== null) candidates.push(imp);
+      else {
+        const built = parseTimestampMs(row.builtAt);
+        if (built !== null) candidates.push(built);
+      }
+    }
+  }
+  const statsLastAt = parseTimestampMs(sync && sync.stats && sync.stats.lastAt);
+  if (statsLastAt !== null) candidates.push(statsLastAt);
+  const lastAt = parseTimestampMs(sync && sync.last && sync.last.at);
+  if (lastAt !== null) candidates.push(lastAt);
+
+  if (!candidates.length) {
+    return { generatedAt: null, checkedAt, ageMs: null };
+  }
+  const latestMs = Math.max(...candidates);
   return {
-    sync: syncView(echoLive),
-    sources: sourceStatus(store),
-    freshness: { generatedAt: null, checkedAt: new Date(now).toISOString(), ageMs: null },
+    generatedAt: new Date(latestMs).toISOString(),
+    checkedAt,
+    ageMs: Math.max(0, Math.round(now - latestMs)),
+  };
+}
+
+export function echoAuthorityView({ store, echoLive, now = Date.now() } = {}) {
+  const sync = syncView(echoLive);
+  const sources = sourceStatus(store);
+  return {
+    sync,
+    sources,
+    freshness: deriveFreshness({ sources, sync, now }),
     query: { status: 'not-queried' },
     issue: store && typeof store.echoSourceStatus === 'function' ? null : 'database-not-wired',
   };

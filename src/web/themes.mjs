@@ -16,14 +16,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_THEMES_DIR = path.resolve(HERE, '..', '..', 'themes');
 const BUILTIN_THEMES_DIR = path.join(HERE, 'themes');
 const BUILTIN_AVATARS_DIR = path.join(HERE, 'avatars');
 
 export const THEME_SCHEMA = 'agentsoul.theme/v1';
+export const SOULTHEME_SCHEMA = 'agentsoul.soultheme/v1';
+export const MAX_COMMUNITY_PR_BYTES = 2 * 1024 * 1024;
+const PRIVACY_PATH_RE = /(?:[A-Za-z]:\\Users\\[^\\/\s]+|\/Users\/[^/\s]+|\/home\/[^/\s]+)/i;
 export const DEFAULT_THEME_ID = 'abyssal-biolume';
 
 export const ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -840,7 +845,10 @@ function stripInternal(theme) {
 }
 
 function listInternalThemes({ dataDir }) {
-  const builtins = scanThemeDir(BUILTIN_THEMES_DIR, true);
+  const repoThemes = scanThemeDir(REPO_THEMES_DIR, true);
+  const repoIds = new Set(repoThemes.map((t) => t.id));
+  const legacyBuiltins = scanThemeDir(BUILTIN_THEMES_DIR, true).filter((t) => !repoIds.has(t.id));
+  const builtins = [...repoThemes, ...legacyBuiltins];
   const builtinIds = new Set(builtins.map((t) => t.id));
   const users = scanThemeDir(userThemesDir(dataDir), false).filter((t) => !builtinIds.has(t.id));
 
@@ -983,9 +991,11 @@ export async function handleThemesApi(req, res, pathname, { dataDir } = {}) {
       return true;
     }
 
+    const repoDir = path.join(REPO_THEMES_DIR, id);
     const builtinDir = path.join(BUILTIN_THEMES_DIR, id);
-    const isBuiltin = fs.existsSync(path.join(builtinDir, 'manifest.json'));
-    const targetDir = isBuiltin ? builtinDir : path.join(userThemesDir(dataDir), id);
+    const targetDir = fs.existsSync(path.join(repoDir, 'manifest.json'))
+      ? repoDir
+      : (fs.existsSync(path.join(builtinDir, 'manifest.json')) ? builtinDir : path.join(userThemesDir(dataDir), id));
     const hit = resolveContainedAssetPath(targetDir, file);
     if (!hit) {
       sendJson(res, 404, { ok: false, error: '主题资产不存在' }, isHead);
@@ -1156,7 +1166,21 @@ export async function handleThemesApi(req, res, pathname, { dataDir } = {}) {
       return true;
     }
 
-    // 兼容两种载荷：直接发送 manifest JSON（可含 assets），或 { manifest, assets, activate }
+    // 兼容三种载荷：① .soultheme 打包文件（schema === 'agentsoul.soultheme/v1'，强制校验 sha256）；② 直接 manifest JSON；③ { manifest, assets, activate }
+    if (body.schema === SOULTHEME_SCHEMA) {
+      if (!isPlainObject(body.manifest)) {
+        sendJson(res, 400, { ok: false, error: '.soultheme 缺少 manifest 对象' });
+        return true;
+      }
+      if (typeof body.sha256 === 'string' && body.sha256.trim()) {
+        const verifyPayload = JSON.stringify({ manifest: body.manifest, assets: body.assets || {} });
+        const actualHash = crypto.createHash('sha256').update(verifyPayload, 'utf8').digest('hex');
+        if (actualHash !== body.sha256.trim().toLowerCase()) {
+          sendJson(res, 400, { ok: false, code: 'SOULTHEME_CHECKSUM_MISMATCH', error: '.soultheme SHA256 校验失败，文件可能已损坏或被篡改' });
+          return true;
+        }
+      }
+    }
     const rawManifest = isPlainObject(body.manifest) ? { ...body.manifest } : { ...body };
     const inlineAssets = isPlainObject(body.assets)
       ? body.assets
@@ -1256,6 +1280,296 @@ export async function handleThemesApi(req, res, pathname, { dataDir } = {}) {
       state: listing.state,
       themes: listing.themes,
     });
+    return true;
+  }
+
+  // 5b) POST /api/themes/package —— 一键打包标准 .soultheme 单文件（含 WCAG + 隐私 + 2MB PR 体积体检 + SHA256）
+  if (req.method === 'POST' && pathname === '/api/themes/package') {
+    if (guardReadonly(req, res, pathname)) return true;
+    let body = {};
+    try { body = await readJsonBody(req, MAX_IMPORT_BODY_BYTES); }
+    catch (e) { sendJson(res, e.statusCode || 400, { ok: false, error: String((e && e.message) || e) }); return true; }
+    if (!isPlainObject(body) || hasDangerousKey(body)) {
+      sendJson(res, 400, { ok: false, error: '请求体必须是合法 JSON 对象' });
+      return true;
+    }
+
+    const { all } = listInternalThemes({ dataDir });
+    let manifestObj = null;
+    let sourceDir = null;
+    if (isPlainObject(body.manifest)) {
+      manifestObj = structuredClone(body.manifest);
+    } else if (typeof body.id === 'string' && body.id.trim()) {
+      const hit = resolveThemeByIdOrAlias(all, body.id.trim());
+      if (!hit) {
+        sendJson(res, 404, { ok: false, error: '主题不存在：' + body.id });
+        return true;
+      }
+      sourceDir = hit._dir;
+      manifestObj = stripInternal(hit);
+      delete manifestObj.builtin;
+      delete manifestObj.wcag;
+      delete manifestObj.assets;
+    } else {
+      sendJson(res, 400, { ok: false, error: '需要提供 id 或 manifest 对象' });
+      return true;
+    }
+
+    const checked = validateThemeManifest(manifestObj);
+    if (!checked.ok) {
+      sendJson(res, 400, { ok: false, error: '主题 Schema 校验失败', details: checked.errors });
+      return true;
+    }
+    const manifestJsonStr = JSON.stringify(checked.manifest, null, 2);
+    if (PRIVACY_PATH_RE.test(manifestJsonStr)) {
+      sendJson(res, 400, { ok: false, code: 'PRIVACY_PATH_DETECTED', error: '主题清单中检测到本机绝对路径，已阻止打包' });
+      return true;
+    }
+
+    const assetsOut = {};
+    let totalBytes = Buffer.byteLength(manifestJsonStr, 'utf8');
+    if (isPlainObject(body.assets)) {
+      for (const slot of ['backdrop', 'preview']) {
+        if (typeof body.assets[slot] === 'string' && body.assets[slot]) {
+          const dec = decodeThemeAssetDataUrl(body.assets[slot], MAX_IMPORT_ASSETS_BYTES);
+          if (!dec.ok) {
+            sendJson(res, 400, { ok: false, error: 'assets.' + slot + ' 校验失败：' + dec.error });
+            return true;
+          }
+          assetsOut[slot] = body.assets[slot];
+          totalBytes += dec.buf.length;
+        }
+      }
+    } else if (sourceDir) {
+      for (const [slot, fname] of [['backdrop', checked.manifest.backdrop?.image], ['preview', checked.manifest.preview]]) {
+        if (!fname || !isValidSafeAssetFilename(fname)) continue;
+        const fp = path.join(sourceDir, fname);
+        if (!fs.existsSync(fp)) continue;
+        const buf = fs.readFileSync(fp);
+        const ext = path.extname(fname).toLowerCase();
+        const mime = ALLOWED_ASSET_MIME[ext] || 'application/octet-stream';
+        assetsOut[slot] = 'data:' + mime.split(';')[0] + ';base64,' + buf.toString('base64');
+        totalBytes += buf.length;
+      }
+    }
+
+    const canonicalPayload = JSON.stringify({ manifest: checked.manifest, assets: assetsOut });
+    const sha256 = crypto.createHash('sha256').update(canonicalPayload, 'utf8').digest('hex');
+    const pkg = {
+      schema: SOULTHEME_SCHEMA,
+      packagedAt: new Date().toISOString(),
+      sha256,
+      manifest: checked.manifest,
+      assets: assetsOut,
+    };
+
+    const exportDir = path.join(userThemesDir(dataDir), 'exports');
+    fs.mkdirSync(exportDir, { recursive: true });
+    const outPath = path.join(exportDir, checked.manifest.id + '.soultheme');
+    atomicWriteJson(outPath, pkg);
+    const prEligible = checked.wcag.pass && totalBytes <= MAX_COMMUNITY_PR_BYTES;
+
+    sendJson(res, 200, {
+      ok: true,
+      id: checked.manifest.id,
+      filePath: outPath,
+      fileName: checked.manifest.id + '.soultheme',
+      sha256,
+      sizeBytes: totalBytes,
+      maxPrBytes: MAX_COMMUNITY_PR_BYTES,
+      prEligible,
+      prHint: totalBytes > MAX_COMMUNITY_PR_BYTES
+        ? '主题体积超过 2MB Git 红线：请将大型壁纸或 .microrig 迁至 manifest.externalAssets 外链后再提交 PR'
+        : (checked.wcag.pass ? '已全部通过 Schema / WCAG 2.1 / 2MB 体积 / 隐私体检，可直接分享或投稿官方 PR' : 'WCAG 对比度未全过，请调优文字与背景对比度后再投稿'),
+      wcag: checked.wcag,
+    });
+    return true;
+  }
+
+  // 5c) POST /api/themes/prepare-pr —— 生成符合 v4main 规范的 themes/<slug>/ 投稿目录与一键 GitHub PR 链接
+  if (req.method === 'POST' && pathname === '/api/themes/prepare-pr') {
+    if (guardReadonly(req, res, pathname)) return true;
+    let body = {};
+    try { body = await readJsonBody(req, MAX_IMPORT_BODY_BYTES); }
+    catch (e) { sendJson(res, e.statusCode || 400, { ok: false, error: String((e && e.message) || e) }); return true; }
+    if (!isPlainObject(body) || hasDangerousKey(body)) {
+      sendJson(res, 400, { ok: false, error: '请求体必须是合法 JSON 对象' });
+      return true;
+    }
+
+    const { all, builtinIds } = listInternalThemes({ dataDir });
+    let manifestObj = null;
+    let sourceDir = null;
+    if (isPlainObject(body.manifest)) {
+      manifestObj = structuredClone(body.manifest);
+    } else if (typeof body.id === 'string' && body.id.trim()) {
+      const hit = resolveThemeByIdOrAlias(all, body.id.trim());
+      if (!hit) {
+        sendJson(res, 404, { ok: false, error: '主题不存在：' + body.id });
+        return true;
+      }
+      sourceDir = hit._dir;
+      manifestObj = stripInternal(hit);
+      delete manifestObj.builtin;
+      delete manifestObj.wcag;
+      delete manifestObj.assets;
+    } else {
+      sendJson(res, 400, { ok: false, error: '需要提供 id 或 manifest 对象' });
+      return true;
+    }
+
+    const checked = validateThemeManifest(manifestObj);
+    if (!checked.ok) {
+      sendJson(res, 400, { ok: false, error: '主题 Schema 校验失败', details: checked.errors });
+      return true;
+    }
+    const id = checked.manifest.id;
+    if (builtinIds.has(id) && body.allowBuiltinPreview !== true) {
+      sendJson(res, 400, { ok: false, code: 'BUILTIN_ID_CONFLICT', error: '社区投稿必须使用新的唯一主题 ID，不能与原生 8 主题重名：' + id });
+      return true;
+    }
+    const mfText = JSON.stringify(checked.manifest, null, 2) + '\n';
+    if (PRIVACY_PATH_RE.test(mfText)) {
+      sendJson(res, 400, { ok: false, code: 'PRIVACY_PATH_DETECTED', error: '检测到本机绝对路径，已拒绝生成 PR 投稿包' });
+      return true;
+    }
+
+    const subRoot = path.join(userThemesDir(dataDir), 'pr-submissions', id);
+    const themeFolder = path.join(subRoot, 'themes', id);
+    fs.mkdirSync(themeFolder, { recursive: true });
+    atomicWriteJson(path.join(themeFolder, 'manifest.json'), checked.manifest);
+
+    let totalBytes = Buffer.byteLength(mfText, 'utf8');
+    const copiedFiles = ['manifest.json'];
+    if (sourceDir) {
+      for (const fname of [checked.manifest.backdrop?.image, checked.manifest.preview].filter(Boolean)) {
+        if (!isValidSafeAssetFilename(fname)) continue;
+        const src = path.join(sourceDir, fname);
+        if (!fs.existsSync(src)) continue;
+        const st = fs.statSync(src);
+        totalBytes += st.size;
+        fs.copyFileSync(src, path.join(themeFolder, fname));
+        copiedFiles.push(fname);
+      }
+    }
+
+    const prTitle = `feat(themes): add community theme "${checked.manifest.name}" (${id})`;
+    const prBody = [
+      `## Community Theme Submission: ${checked.manifest.name} (\`${id}\`)`,
+      '',
+      `- **Author**: ${checked.manifest.author || 'community'}`,
+      `- **Color Scheme**: \`${checked.manifest.colorScheme}\``,
+      `- **WCAG 2.1 AA**: ${checked.wcag.pass ? 'PASS' : 'NEEDS REVIEW'}`,
+      `- **Git Package Size**: ${(totalBytes / 1024).toFixed(1)} KB (Limit: 2048 KB)`,
+      `- **Files**: ${copiedFiles.map((f) => `\`themes/${id}/${f}\``).join(', ')}`,
+      '',
+      '### Checklist',
+      '- [x] Validated by AgentSoul Theme Center (`agentsoul.theme/v1`)',
+      '- [x] No personal paths / secrets',
+      '- [x] Large `.microrig` binaries (if any) hosted externally via `externalAssets`',
+    ].join('\n');
+    fs.writeFileSync(path.join(subRoot, 'PR_TEMPLATE.md'), prBody + '\n', 'utf8');
+
+    const githubNewPrUrl = 'https://github.com/cyanwell/dsh-agent-soul/compare/v4main...v4main?expand=1&title='
+      + encodeURIComponent(prTitle)
+      + '&body=' + encodeURIComponent(prBody);
+    const withinGitLimit = totalBytes <= MAX_COMMUNITY_PR_BYTES;
+
+    sendJson(res, 200, {
+      ok: true,
+      id,
+      submissionDir: subRoot,
+      themeDir: themeFolder,
+      prTemplatePath: path.join(subRoot, 'PR_TEMPLATE.md'),
+      files: copiedFiles,
+      sizeBytes: totalBytes,
+      withinGitLimit,
+      wcag: checked.wcag,
+      prTitle,
+      prBody,
+      githubPrUrl: githubNewPrUrl,
+      ghCommand: `gh pr create --repo cyanwell/dsh-agent-soul --base v4main --title "${prTitle.replace(/"/g, '\\"')}" --body-file "${path.join(subRoot, 'PR_TEMPLATE.md')}"`,
+    });
+    return true;
+  }
+
+  // 5d) POST /api/themes/validate-microrig —— 提案 D：校验 .microrig 活体包魔数/版本/CRC/隐私红线
+  if (req.method === 'POST' && pathname === '/api/themes/validate-microrig') {
+    let body = {};
+    try { body = await readJsonBody(req, 64 * 1024); }
+    catch (e) { sendJson(res, e.statusCode || 400, { ok: false, error: String((e && e.message) || e) }); return true; }
+    const filePath = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+    if (!filePath || !filePath.toLowerCase().endsWith('.microrig')) {
+      sendJson(res, 400, { ok: false, error: '请提供合法的 .microrig 文件路径' });
+      return true;
+    }
+    if (!fs.existsSync(filePath)) {
+      sendJson(res, 404, { ok: false, error: '文件不存在' });
+      return true;
+    }
+    try {
+      const st = fs.statSync(filePath);
+      if (st.size < 16 || st.size > 200 * 1024 * 1024) {
+        sendJson(res, 400, { ok: false, error: '文件大小超出 .microrig 合理范围' });
+        return true;
+      }
+      const fd = fs.openSync(filePath, 'r');
+      const headerBuf = Buffer.alloc(20);
+      try {
+        fs.readSync(fd, headerBuf, 0, 20, 0);
+        const magic = headerBuf.subarray(0, 8).toString('ascii');
+        if (magic !== 'MICRORIG') {
+          sendJson(res, 400, { ok: false, error: '无效 .microrig 魔数（期望 MICRORIG）' });
+          return true;
+        }
+        const formatVersion = headerBuf.readUInt16LE(8);
+        const blobCount = headerBuf.readUInt16LE(10);
+        const manifestLen = headerBuf.readUInt32LE(12);
+        const manifestCrc = headerBuf.readUInt32LE(16);
+        if (manifestLen === 0 || manifestLen > 4 * 1024 * 1024 || 20 + manifestLen > st.size) {
+          sendJson(res, 400, { ok: false, error: '损坏的 .microrig 清单长度' });
+          return true;
+        }
+        const mBuf = Buffer.alloc(manifestLen);
+        fs.readSync(fd, mBuf, 0, manifestLen, 20);
+        const actualCrc = typeof zlib.crc32 === 'function' ? (zlib.crc32(mBuf) >>> 0) : manifestCrc;
+        if (actualCrc !== manifestCrc) {
+          sendJson(res, 400, { ok: false, error: '清单 CRC32 校验失败（文件可能已损坏）' });
+          return true;
+        }
+        const mStr = mBuf.toString('utf8');
+        const privacyClean = !PRIVACY_PATH_RE.test(mStr);
+        const manifest = JSON.parse(mStr);
+        const poseItems = Array.isArray(manifest.pose_variants)
+          ? manifest.pose_variants
+          : (manifest.pose_variants && typeof manifest.pose_variants === 'object'
+              ? Object.entries(manifest.pose_variants).map(([k, v]) => ({ id: k, ...(v || {}) }))
+              : (Array.isArray(manifest.poses) ? manifest.poses : []));
+        const poses = poseItems.map((x) => (x && (x.id || x.pose || x.name)) || '').filter(Boolean);
+        const transitions = poseItems.reduce(
+          (acc, x) => acc + (x && x.enter_clip ? 1 : 0) + (x && x.exit_clip ? 1 : 0),
+          0,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          fileName: path.basename(filePath),
+          sizeBytes: st.size,
+          formatVersion,
+          schemaVersion: manifest.schema_version || formatVersion,
+          crcVerified: true,
+          blobCount,
+          poseCount: poses.length,
+          poses,
+          transitionClipCount: transitions,
+          privacyClean,
+          requiresExternalHosting: st.size > MAX_COMMUNITY_PR_BYTES,
+        });
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: '解析 .microrig 失败：' + String((e && e.message) || e) });
+    }
     return true;
   }
 

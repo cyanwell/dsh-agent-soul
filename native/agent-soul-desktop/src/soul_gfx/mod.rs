@@ -8,7 +8,7 @@
 //!    **0 次 `glGetIntegerv`**），令任意 `egui` 文本/图片/图表自动享受像素级 45°/六边形裁切；
 //! 3. **双层脏区缓存 Dual-Kawase 真毛玻璃 (`blur_cache.rs`)**：L1 静态舞台模糊日常 60fps 零 FBO 切换，
 //!    L2 Cinema Rack Focus 模态首帧 `blit_framebuffer` 景深快照；
-//! 4. **无头测试 / 非 GL 高精多边形无感回退 (`fallback_cpu.rs`)** 与 **七曜纯矢量仪轨库 (`stage_widgets.rs`)**。
+//! 4. **无头测试 / 非 GL 高精多边形无感回退 (`fallback_cpu.rs`)** 与 **八曜纯矢量仪轨库 (`stage_widgets.rs`)**。
 
 pub mod batch;
 pub mod blur_cache;
@@ -18,9 +18,10 @@ pub mod shaders;
 pub mod stage_widgets;
 pub mod stencil;
 
+#[allow(unused_imports)]
 pub use blur_cache::{
     L1BlurKey, bump_modal_rack_focus_epoch, ensure_l1_stage_backdrop_blur,
-    paint_rack_focus_backdrop,
+    paint_rack_focus_backdrop, paint_rack_focus_backdrop_alpha,
 };
 pub use stencil::with_sdf_clipped_surface;
 
@@ -116,7 +117,7 @@ pub struct SdfSurfaceStyle {
 }
 
 impl SdfSurfaceStyle {
-    /// 从当前 `ThemePalette` 一键派生与七曜皮肤 100% 同步的 SDF 光学卡片样式。
+    /// 从当前 `ThemePalette` 一键派生与八曜皮肤 100% 同步的 SDF 光学卡片样式。
     pub fn from_theme(
         tp: &ThemePalette,
         radius_override: Option<f32>,
@@ -184,22 +185,26 @@ impl SdfSurfaceStyle {
             border_base
         };
 
-        let shadow_base = if tp.is_light {
-            Color32::from_rgb(0x18, 0x22, 0x20)
+        let shadow_color = if tp.is_light {
+            palette::mix_color(tp.text_primary, tp.bg_deep, 0.35, 34)
         } else {
-            tp.bg_deep
+            palette::with_alpha(tp.bg_deep, 128)
         };
-        let shadow_alpha = if tp.is_light { 34u8 } else { 128u8 };
-        let shadow_color = palette::with_alpha(shadow_base, shadow_alpha);
+        let (border_color_alt, dual_rail_glow) =
+            if tp.id == crate::theme::ThemeId::GeminiStarcat && (top_shimmer || accent.is_some()) {
+                (palette::with_alpha(tp.accent_secondary, 168), 0.18)
+            } else {
+                (Color32::TRANSPARENT, 0.0)
+            };
 
         Self {
             shape,
             fill_top,
             fill_bottom,
             border_color,
-            border_color_alt: Color32::TRANSPARENT,
+            border_color_alt,
             border_width: tp.border_width,
-            dual_rail_glow: 0.0,
+            dual_rail_glow,
             double_border_inset: tp.double_border_inset,
             double_border_color: tp.decor_double_rim,
             left_bar_color: left_bar.unwrap_or(Color32::TRANSPARENT),

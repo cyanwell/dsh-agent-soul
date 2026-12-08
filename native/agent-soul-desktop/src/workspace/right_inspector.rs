@@ -928,7 +928,7 @@ fn render_media_tab(
 
     ui.painter().rect_filled(
         canvas_rect,
-        CornerRadius::same(10),
+        CornerRadius::same(tp.chip_radius()),
         palette::mix_color(tp.bg_deep, tp.surface_1, 0.35, 240),
     );
 
@@ -1014,7 +1014,7 @@ fn render_media_tab(
 
     ui.painter().rect_stroke(
         canvas_rect,
-        CornerRadius::same(10),
+        CornerRadius::same(tp.chip_radius()),
         Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 190)),
         StrokeKind::Inside,
     );
@@ -1101,6 +1101,8 @@ fn render_soulrig_wide_stage_tab(
     let stage_h = ui.available_height().max(260.0);
     let (stage_rect, stage_resp) =
         ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::click());
+    // 提案 A：每帧精确注册 Chat 右翼 SoulRig 锚点矩形，供共享坐标镜头推移实时跟踪纠偏
+    comp.live2d.last_registered_chat_wing_rect = Some(stage_rect);
     let stage_painter = ui.painter().with_clip_rect(stage_rect);
 
     // 实时眼珠追视：优先采样全局指针位置，即使在中栏打字也能温柔追视
@@ -1171,67 +1173,70 @@ fn render_soulrig_wide_stage_tab(
     }
 
     // 2. 活体演员 3 级渲染优先级：SoulRig > StageController(.microrig/微动) > Live2D 3:4 贴底回退
+    // 提案 A 防重影：当置顶共享镜头推移层 (`hero_morph_overlay_active`) 处于活跃期时，跳过槽内立绘绘制
     let mut painted = false;
     let mut hit_draw_rect = stage_rect;
 
-    if comp.soulrig.is_render_active() {
-        painted = comp.soulrig.paint_gl_pip(
-            &stage_painter,
-            comp.frame_id,
-            stage_rect,
-            stage_rect,
-            comp.live2d,
-            comp.dt,
-        );
-    }
-
-    if !painted {
-        if let Some(stage_ctrl) = comp.stage_ctrl.as_deref_mut() {
-            let aff_input = StageAffectiveInput::from_live2d(
-                comp.frame_id.max(1),
-                comp.dt,
-                comp.live2d,
-                chat_snapshot.affective.current_state(),
-                chat_snapshot.affective.current_modulation(),
-                chat_snapshot.zen_mode,
-                &tp,
-                BottomFeather::NONE,
-            );
-            stage_ctrl.sync_companion_input(&aff_input);
-            hit_draw_rect = stage_ctrl.compute_grounded_draw_rect(stage_rect, 0.0);
-            painted = stage_ctrl.paint_companion_stage(
+    if !comp.live2d.hero_morph_overlay_active {
+        if comp.soulrig.is_render_active() {
+            painted = comp.soulrig.paint_gl_pip(
                 &stage_painter,
+                comp.frame_id,
                 stage_rect,
-                BottomFeather::NONE,
+                stage_rect,
+                comp.live2d,
+                comp.dt,
             );
         }
-    }
 
-    if !painted {
-        if let Some(tex) = comp.live2d_bank.texture_for_action(comp.live2d.action) {
-            let sz = tex.size();
-            let contain_rect = compute_grounded_contain_rect(
-                stage_rect,
-                sz[0].max(1) as u32,
-                sz[1].max(1) as u32,
-                0.0,
-                0.0,
-            );
-            hit_draw_rect = contain_rect;
-            stage_painter.image(
-                tex.id(),
-                contain_rect,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            stage_painter.text(
-                stage_rect.center(),
-                Align2::CENTER_CENTER,
-                "灵境舞台已就绪",
-                FontId::proportional(type_scale::CAPTION),
-                tp.text_muted,
-            );
+        if !painted {
+            if let Some(stage_ctrl) = comp.stage_ctrl.as_deref_mut() {
+                let aff_input = StageAffectiveInput::from_live2d(
+                    comp.frame_id.max(1),
+                    comp.dt,
+                    comp.live2d,
+                    chat_snapshot.affective.current_state(),
+                    chat_snapshot.affective.current_modulation(),
+                    chat_snapshot.zen_mode,
+                    &tp,
+                    BottomFeather::NONE,
+                );
+                stage_ctrl.sync_companion_input(&aff_input);
+                hit_draw_rect = stage_ctrl.compute_grounded_draw_rect(stage_rect, 0.0);
+                painted = stage_ctrl.paint_companion_stage(
+                    &stage_painter,
+                    stage_rect,
+                    BottomFeather::NONE,
+                );
+            }
+        }
+
+        if !painted {
+            if let Some(tex) = comp.live2d_bank.texture_for_action(comp.live2d.action) {
+                let sz = tex.size();
+                let contain_rect = compute_grounded_contain_rect(
+                    stage_rect,
+                    sz[0].max(1) as u32,
+                    sz[1].max(1) as u32,
+                    0.0,
+                    0.0,
+                );
+                hit_draw_rect = contain_rect;
+                stage_painter.image(
+                    tex.id(),
+                    contain_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                stage_painter.text(
+                    stage_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "灵境舞台已就绪",
+                    FontId::proportional(crate::theme::scaled_px(type_scale::CAPTION)),
+                    tp.text_muted,
+                );
+            }
         }
     }
 
@@ -1240,7 +1245,7 @@ fn render_soulrig_wide_stage_tab(
         || comp.soulrig.lip_level() > 0.08
         || comp.live2d.mouth_val > 0.08;
     if speaking {
-        let pulse = 0.5 + 0.5 * (elapsed * 5.2).sin();
+        let pulse = crate::ui_motion::motion_pulse(elapsed as f64, 5.2);
         let bar_w = stage_rect.width() * (0.45 + 0.35 * pulse);
         let bar = Rect::from_center_size(
             pos2(stage_rect.center().x, stage_rect.top() + 1.5),
@@ -1259,7 +1264,8 @@ fn render_soulrig_wide_stage_tab(
         stage_rect.right_bottom(),
     );
     let in_hot_zone = global_hover.is_some_and(|p| hot_zone.contains(p));
-    let dock_alpha = ui.ctx().animate_bool_with_time(
+    let dock_alpha = crate::ui_motion::animate_bool(
+        ui.ctx(),
         Id::new("soulrig_stage_bottom_dock_alpha"),
         in_hot_zone,
         0.18,

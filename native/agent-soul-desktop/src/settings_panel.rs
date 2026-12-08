@@ -2,8 +2,8 @@ use crate::api::{ApiExtEvent, ApiHub};
 use crate::models::{
     ConfigSaveResponse, ConfigViewResponse, FederationDeliverResponse, FederationHostWorkspace,
     FederationWorkspacesResponse, HarnessHostItem, HarnessesResponse, HostLinkState,
-    LlmModelInfo, LlmProviderInfo, PairingCodeResponse, PairingStatusResponse,
-    SetupStatusResponse, SoulArkResponse,
+    LlmModelInfo, LlmProviderInfo, ModelOverridePayload, PairingCodeResponse,
+    PairingStatusResponse, ProviderModelProfile, SetupStatusResponse, SoulArkResponse,
 };
 use crate::notify::panel::{render_notify_settings_tab, NotifySettingsState};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
@@ -23,17 +23,18 @@ use std::collections::BTreeMap;
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
 pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
-    "系统设置、七曜主题与灵魂方舟",
+    "系统设置、八曜主题与灵魂方舟",
     "刷新配置",
     "模型与核心配置",
     "5 大平台宿主接入 & 专属工作区",
     "手机配对与远程通道",
     "灵魂方舟",
-    "一母多相 · 七曜旗舰主题画廊",
-    "星穹液璃书房 · Astral",
-    "天青宋韵编辑部 · Celadon",
-    "玄曜精密仪轨 · Monolith",
-    "深海鲸歌 v2 · Whale",
+    "八曜旗舰主题中心",
+    "星穹液璃 · Astral",
+    "天青宋韵 · Celadon",
+    "玄曜棱镜 · Prism",
+    "深海鲸歌 · Abyssal",
+    "前往主题中心",
     "一键重启 Core",
     "当前世界",
     "切换至此世界",
@@ -76,6 +77,24 @@ pub(crate) const SETTINGS_PANEL_UI_LABELS: &[&str] = &[
     "全部移除",
     "主题中心",
     "打开完整主题中心",
+    "探测可用模型",
+    "保存模型配置 (热生效)",
+    "恢复默认",
+    "多模态图片识别",
+    "上下文窗口",
+    "最大输出 Token",
+    "思考强度挡位",
+    "跨上游关思考兼容",
+    "灵魂机制 · 换气与自治",
+    "换气与上下文压缩",
+    "退化守门与工具约束",
+    "自主思考 (Autonomy)",
+    "ECHO / HMM 与《墨》记忆",
+    "高级微调",
+    "保存生效",
+    "恢复推荐默认",
+    "热生效",
+    "需重启",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +130,8 @@ impl SettingsSubTab {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::ModelAndCore => "LLM 供应商、默认模型、Harness 步数与核心配置",
-            Self::ThemeCenter => "八曜旗舰画廊 · 实时试穿 · 五维混搭",
+            Self::ModelAndCore => "LLM 供应商、逐模型能力覆写、灵魂换气与自治机制",
+            Self::ThemeCenter => "八曜旗舰画廊 · 实时试穿 · 五维混搭 · 社区工坊",
             Self::HostsAndWorkspaces => "5 大平台宿主接入配置与联邦专属工作区",
             Self::MobilePairing => "移动端 6 位配对码与远程通道授权管理",
             Self::SoulArk => "零凭据泄露加密导出、校验与离线恢复",
@@ -141,6 +160,559 @@ impl SettingsSubTab {
             Self::SoulArk => tp.accent_highlight,
             Self::Notify => tp.semantic_warn,
         }
+    }
+}
+
+/// 逐模型精细配置草稿（对齐 `POST /api/llm/provider-models` 结构化覆写契约）。
+#[derive(Debug, Clone)]
+pub struct ModelProfileEditorDraft {
+    pub id: String,
+    pub label: String,
+    pub supports_vision: bool,
+    pub context_window_text: String,
+    pub context_window_source: String,
+    pub max_tokens_text: String,
+    pub supports_reasoning: bool,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: String,
+    pub disable_thinking_compat: bool,
+    pub has_custom_override: bool,
+}
+
+impl ModelProfileEditorDraft {
+    pub fn from_profile(p: &ProviderModelProfile) -> Self {
+        let cw = if p.context_window >= 2048 {
+            p.context_window
+        } else {
+            131_072
+        };
+        let mt = if p.max_tokens >= 256 {
+            p.max_tokens
+        } else {
+            8_192
+        };
+        Self {
+            id: p.id.clone(),
+            label: if p.label.trim().is_empty() {
+                p.id.clone()
+            } else {
+                p.label.clone()
+            },
+            supports_vision: p.effective_supports_vision(),
+            context_window_text: format_token_shorthand(cw),
+            context_window_source: if p.context_window_source.trim().is_empty() {
+                "default".to_string()
+            } else {
+                p.context_window_source.clone()
+            },
+            max_tokens_text: format_token_shorthand(mt),
+            supports_reasoning: p.supports_reasoning,
+            reasoning_efforts: if p.supports_reasoning && p.reasoning_efforts.is_empty() {
+                vec!["low".into(), "medium".into(), "high".into()]
+            } else {
+                p.reasoning_efforts.clone()
+            },
+            default_reasoning_effort: if !p.supports_reasoning {
+                "off".to_string()
+            } else if p.default_reasoning_effort.trim().is_empty() {
+                "medium".to_string()
+            } else {
+                p.default_reasoning_effort.clone()
+            },
+            disable_thinking_compat: p.disable_thinking_compat,
+            has_custom_override: p.has_custom_override,
+        }
+    }
+
+    pub fn fallback_for_id(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            label: id.to_string(),
+            supports_vision: false,
+            context_window_text: "128K".to_string(),
+            context_window_source: "default".to_string(),
+            max_tokens_text: "8K".to_string(),
+            supports_reasoning: false,
+            reasoning_efforts: Vec::new(),
+            default_reasoning_effort: "off".to_string(),
+            disable_thinking_compat: false,
+            has_custom_override: false,
+        }
+    }
+
+    pub fn to_payload(&self) -> ModelOverridePayload {
+        let input_modalities = if self.supports_vision {
+            vec!["text".to_string(), "image".to_string()]
+        } else {
+            vec!["text".to_string()]
+        };
+        let efforts = if self.supports_reasoning {
+            if self.reasoning_efforts.is_empty() {
+                vec!["low".into(), "medium".into(), "high".into()]
+            } else {
+                self.reasoning_efforts.clone()
+            }
+        } else {
+            Vec::new()
+        };
+        let def_effort = if !self.supports_reasoning {
+            Some("off".to_string())
+        } else if !self.default_reasoning_effort.trim().is_empty()
+            && efforts.iter().any(|e| e == &self.default_reasoning_effort)
+        {
+            Some(self.default_reasoning_effort.clone())
+        } else {
+            efforts.first().cloned().or_else(|| Some("medium".to_string()))
+        };
+        ModelOverridePayload {
+            id: self.id.clone(),
+            label: if self.label.trim().is_empty() || self.label == self.id {
+                None
+            } else {
+                Some(self.label.clone())
+            },
+            input_modalities,
+            supports_vision: self.supports_vision,
+            context_window: parse_token_shorthand(&self.context_window_text)
+                .filter(|&v| v >= 2048),
+            max_tokens: parse_token_shorthand(&self.max_tokens_text).filter(|&v| v >= 256),
+            supports_reasoning: self.supports_reasoning,
+            reasoning_efforts: efforts,
+            default_reasoning_effort: def_effort,
+            disable_thinking_compat: self.disable_thinking_compat,
+        }
+    }
+}
+
+/// 解析 `64K` / `256k` / `1M` / `1.5M` / `128000` / `1,048,576` 等 Token 简写格式。
+pub fn parse_token_shorthand(raw: &str) -> Option<u64> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let upper = cleaned.to_ascii_uppercase();
+    if let Some(num_str) = upper.strip_suffix('M') {
+        let v: f64 = num_str.parse().ok()?;
+        if v.is_finite() && v > 0.0 {
+            return Some((v * 1_048_576.0).round() as u64);
+        }
+        return None;
+    }
+    if let Some(num_str) = upper.strip_suffix('K') {
+        let v: f64 = num_str.parse().ok()?;
+        if v.is_finite() && v > 0.0 {
+            return Some((v * 1024.0).round() as u64);
+        }
+        return None;
+    }
+    upper.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+/// 将 Token 数量格式化为可读简写（`1M` / `256K` / `128K` / `8K` / 整数）。
+pub fn format_token_shorthand(n: u64) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    if n % 1_048_576 == 0 {
+        format!("{}M", n / 1_048_576)
+    } else if n == 1_000_000 {
+        "1M".to_string()
+    } else if n % 1024 == 0 && n >= 4096 {
+        format!("{}K", n / 1024)
+    } else if n % 1000 == 0 && n >= 4000 {
+        format!("{}K", n / 1000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// AgentSoul 独有灵魂机制设置草稿（换气 / 水位 / 退化守门 / 自主思考 / ECHO & HMM & 墨）。
+#[derive(Debug, Clone)]
+pub struct SoulMechanismsDraft {
+    // ① 换气与上下文压缩
+    pub huanqi_enabled: bool,
+    pub huanqi_process_guard: bool,
+    pub watermark_warn: f32,
+    pub watermark_alert: f32,
+    pub watermark_emergency: f32,
+    pub compact_watermark_ratio: f32,
+    pub compact_ratio: f32,
+    pub keep_tail_frames: u32,
+    pub max_frames: u32,
+    pub max_tokens: u64,
+    pub window_tokens: u64,
+    pub stall_threshold: u32,
+    pub containment_min: u32,
+    pub auto_patrol_minutes: u32,
+
+    // ② 退化守门与工具约束
+    pub deg_low_output_tokens: u32,
+    pub deg_same_turn_growth_min: f32,
+    pub deg_watch_at: u32,
+    pub deg_intervene_at: u32,
+    pub deg_break_zero_streak: u32,
+
+    // ③ 自主思考 (Autonomy)
+    pub autonomy_enabled: bool,
+    pub autonomy_idle_threshold_min: u32,
+    pub autonomy_warmup_min: u32,
+    pub autonomy_max_runs_per_day: u32,
+    pub autonomy_quiet_hours: String,
+    pub autonomy_push_to_host: bool,
+
+    // ④ ECHO / HMM 与《墨》记忆
+    pub echo_live_enabled: bool,
+    pub echo_live_interval_sec: u32,
+    pub index_auto_sync: bool,
+    pub index_interval_min: u32,
+    pub hmm_enabled: bool,
+    pub hmm_milestone_delta_threshold: f32,
+    pub ledger_enabled: bool,
+    pub aurabot_engine: String,
+
+    // UI 折叠与元数据
+    pub show_adv_huanqi: bool,
+    pub show_adv_degradation: bool,
+    pub show_adv_autonomy: bool,
+    pub show_adv_memory: bool,
+    pub hot_reload_by_key: BTreeMap<String, bool>,
+    pub baseline: BTreeMap<String, Value>,
+}
+
+impl Default for SoulMechanismsDraft {
+    fn default() -> Self {
+        Self {
+            huanqi_enabled: true,
+            huanqi_process_guard: true,
+            watermark_warn: 0.55,
+            watermark_alert: 0.75,
+            watermark_emergency: 0.90,
+            compact_watermark_ratio: 0.72,
+            compact_ratio: 0.50,
+            keep_tail_frames: 8,
+            max_frames: 60,
+            max_tokens: 120_000,
+            window_tokens: 131_072,
+            stall_threshold: 4,
+            containment_min: 5,
+            auto_patrol_minutes: 10,
+            deg_low_output_tokens: 64,
+            deg_same_turn_growth_min: 1.5,
+            deg_watch_at: 3,
+            deg_intervene_at: 6,
+            deg_break_zero_streak: 4,
+            autonomy_enabled: true,
+            autonomy_idle_threshold_min: 20,
+            autonomy_warmup_min: 5,
+            autonomy_max_runs_per_day: 24,
+            autonomy_quiet_hours: "01:00-07:30".to_string(),
+            autonomy_push_to_host: true,
+            echo_live_enabled: true,
+            echo_live_interval_sec: 15,
+            index_auto_sync: true,
+            index_interval_min: 10,
+            hmm_enabled: true,
+            hmm_milestone_delta_threshold: 0.35,
+            ledger_enabled: true,
+            aurabot_engine: "native".to_string(),
+            show_adv_huanqi: false,
+            show_adv_degradation: false,
+            show_adv_autonomy: false,
+            show_adv_memory: false,
+            hot_reload_by_key: BTreeMap::new(),
+            baseline: BTreeMap::new(),
+        }
+    }
+}
+
+impl SoulMechanismsDraft {
+    pub fn reset_recommended_defaults(&mut self) {
+        let keep_hot = self.hot_reload_by_key.clone();
+        let keep_base = self.baseline.clone();
+        let show_h = self.show_adv_huanqi;
+        let show_d = self.show_adv_degradation;
+        let show_a = self.show_adv_autonomy;
+        let show_m = self.show_adv_memory;
+        *self = Self::default();
+        self.hot_reload_by_key = keep_hot;
+        self.baseline = keep_base;
+        self.show_adv_huanqi = show_h;
+        self.show_adv_degradation = show_d;
+        self.show_adv_autonomy = show_a;
+        self.show_adv_memory = show_m;
+    }
+
+    pub fn hydrate_from_config(&mut self, view: &ConfigViewResponse) {
+        for group in &view.groups {
+            for f in &group.fields {
+                let hr = f.hot_reload.unwrap_or(!f.restart);
+                self.hot_reload_by_key.insert(f.key.clone(), hr);
+                self.baseline.insert(f.key.clone(), f.value.clone());
+                let as_f32 = || f.value.as_f64().map(|v| v as f32);
+                let as_u32 = || f.value.as_u64().map(|v| v as u32);
+                let as_u64 = || f.value.as_u64();
+                let as_bool = || f.value.as_bool();
+                match f.key.as_str() {
+                    "organs.huanqi.enabled" => {
+                        if let Some(b) = as_bool() {
+                            self.huanqi_enabled = b;
+                        }
+                    }
+                    "huanqi.processGuard" => {
+                        if let Some(b) = as_bool() {
+                            self.huanqi_process_guard = b;
+                        }
+                    }
+                    "context.watermark.warn" => {
+                        if let Some(v) = as_f32() {
+                            self.watermark_warn = v.clamp(0.10, 0.95);
+                        }
+                    }
+                    "context.watermark.alert" => {
+                        if let Some(v) = as_f32() {
+                            self.watermark_alert = v.clamp(0.20, 0.98);
+                        }
+                    }
+                    "context.watermark.emergency" => {
+                        if let Some(v) = as_f32() {
+                            self.watermark_emergency = v.clamp(0.30, 0.99);
+                        }
+                    }
+                    "context.compactWatermarkRatio" => {
+                        if let Some(v) = as_f32() {
+                            self.compact_watermark_ratio = v.clamp(0.20, 0.98);
+                        }
+                    }
+                    "context.compactRatio" => {
+                        if let Some(v) = as_f32() {
+                            self.compact_ratio = v.clamp(0.10, 0.90);
+                        }
+                    }
+                    "context.keepTailFrames" => {
+                        if let Some(v) = as_u32() {
+                            self.keep_tail_frames = v.clamp(2, 64);
+                        }
+                    }
+                    "context.maxFrames" => {
+                        if let Some(v) = as_u32() {
+                            self.max_frames = v.clamp(8, 500);
+                        }
+                    }
+                    "context.maxTokens" => {
+                        if let Some(v) = as_u64() {
+                            self.max_tokens = v.clamp(4096, 2_000_000);
+                        }
+                    }
+                    "context.windowTokens" => {
+                        if let Some(v) = as_u64() {
+                            self.window_tokens = v.clamp(4096, 2_097_152);
+                        }
+                    }
+                    "organs.huanqi.stallThreshold" => {
+                        if let Some(v) = as_u32() {
+                            self.stall_threshold = v.clamp(1, 30);
+                        }
+                    }
+                    "organs.huanqi.containmentMin" => {
+                        if let Some(v) = as_u32() {
+                            self.containment_min = v.clamp(1, 120);
+                        }
+                    }
+                    "organs.huanqi.autoPatrolMinutes" => {
+                        if let Some(v) = as_u32() {
+                            self.auto_patrol_minutes = v.clamp(1, 240);
+                        }
+                    }
+                    "organs.degradation.lowOutputTokens" => {
+                        if let Some(v) = as_u32() {
+                            self.deg_low_output_tokens = v.clamp(8, 2048);
+                        }
+                    }
+                    "organs.degradation.sameTurnGrowthMin" => {
+                        if let Some(v) = as_f32() {
+                            self.deg_same_turn_growth_min = v.clamp(1.0, 20.0);
+                        }
+                    }
+                    "organs.degradation.watchAt" => {
+                        if let Some(v) = as_u32() {
+                            self.deg_watch_at = v.clamp(1, 20);
+                        }
+                    }
+                    "organs.degradation.interveneAt" => {
+                        if let Some(v) = as_u32() {
+                            self.deg_intervene_at = v.clamp(2, 40);
+                        }
+                    }
+                    "organs.degradation.breakZeroStreak" => {
+                        if let Some(v) = as_u32() {
+                            self.deg_break_zero_streak = v.clamp(1, 20);
+                        }
+                    }
+                    "autonomy.enabled" => {
+                        if let Some(b) = as_bool() {
+                            self.autonomy_enabled = b;
+                        }
+                    }
+                    "autonomy.idleThresholdMinutes" => {
+                        if let Some(v) = as_u32() {
+                            self.autonomy_idle_threshold_min = v.clamp(1, 480);
+                        }
+                    }
+                    "autonomy.warmupMinutes" => {
+                        if let Some(v) = as_u32() {
+                            self.autonomy_warmup_min = v.clamp(0, 120);
+                        }
+                    }
+                    "autonomy.maxRunsPerDay" => {
+                        if let Some(v) = as_u32() {
+                            self.autonomy_max_runs_per_day = v.clamp(1, 500);
+                        }
+                    }
+                    "autonomy.quietHours" => {
+                        if let Some(s) = f.value.as_str() {
+                            self.autonomy_quiet_hours = s.to_string();
+                        }
+                    }
+                    "autonomy.pushToHost" => {
+                        if let Some(b) = as_bool() {
+                            self.autonomy_push_to_host = b;
+                        }
+                    }
+                    "echoLive.enabled" => {
+                        if let Some(b) = as_bool() {
+                            self.echo_live_enabled = b;
+                        }
+                    }
+                    "echoLive.intervalSec" => {
+                        if let Some(v) = as_u32() {
+                            self.echo_live_interval_sec = v.clamp(3, 600);
+                        }
+                    }
+                    "index.autoSync" => {
+                        if let Some(b) = as_bool() {
+                            self.index_auto_sync = b;
+                        }
+                    }
+                    "index.intervalMin" => {
+                        if let Some(v) = as_u32() {
+                            self.index_interval_min = v.clamp(1, 240);
+                        }
+                    }
+                    "hmm.enabled" => {
+                        if let Some(b) = as_bool() {
+                            self.hmm_enabled = b;
+                        }
+                    }
+                    "hmm.milestoneDeltaThreshold" => {
+                        if let Some(v) = as_f32() {
+                            self.hmm_milestone_delta_threshold = v.clamp(0.05, 1.0);
+                        }
+                    }
+                    "ledger.enabled" => {
+                        if let Some(b) = as_bool() {
+                            self.ledger_enabled = b;
+                        }
+                    }
+                    "aurabot.engine" => {
+                        if let Some(s) = f.value.as_str() {
+                            self.aurabot_engine = s.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn build_patch(&self) -> Map<String, Value> {
+        let mut all = Map::new();
+        let r2 = |v: f32| ((v as f64) * 100.0).round() / 100.0;
+        all.insert("organs.huanqi.enabled".into(), json!(self.huanqi_enabled));
+        all.insert("huanqi.processGuard".into(), json!(self.huanqi_process_guard));
+        all.insert("context.watermark.warn".into(), json!(r2(self.watermark_warn)));
+        all.insert("context.watermark.alert".into(), json!(r2(self.watermark_alert)));
+        all.insert(
+            "context.watermark.emergency".into(),
+            json!(r2(self.watermark_emergency)),
+        );
+        all.insert(
+            "context.compactWatermarkRatio".into(),
+            json!(r2(self.compact_watermark_ratio)),
+        );
+        all.insert("context.compactRatio".into(), json!(r2(self.compact_ratio)));
+        all.insert("context.keepTailFrames".into(), json!(self.keep_tail_frames));
+        all.insert("context.maxFrames".into(), json!(self.max_frames));
+        all.insert("context.maxTokens".into(), json!(self.max_tokens));
+        all.insert("context.windowTokens".into(), json!(self.window_tokens));
+        all.insert("organs.huanqi.stallThreshold".into(), json!(self.stall_threshold));
+        all.insert("organs.huanqi.containmentMin".into(), json!(self.containment_min));
+        all.insert(
+            "organs.huanqi.autoPatrolMinutes".into(),
+            json!(self.auto_patrol_minutes),
+        );
+        all.insert(
+            "organs.degradation.lowOutputTokens".into(),
+            json!(self.deg_low_output_tokens),
+        );
+        all.insert(
+            "organs.degradation.sameTurnGrowthMin".into(),
+            json!(r2(self.deg_same_turn_growth_min)),
+        );
+        all.insert("organs.degradation.watchAt".into(), json!(self.deg_watch_at));
+        all.insert("organs.degradation.interveneAt".into(), json!(self.deg_intervene_at));
+        all.insert(
+            "organs.degradation.breakZeroStreak".into(),
+            json!(self.deg_break_zero_streak),
+        );
+        all.insert("autonomy.enabled".into(), json!(self.autonomy_enabled));
+        all.insert(
+            "autonomy.idleThresholdMinutes".into(),
+            json!(self.autonomy_idle_threshold_min),
+        );
+        all.insert("autonomy.warmupMinutes".into(), json!(self.autonomy_warmup_min));
+        all.insert(
+            "autonomy.maxRunsPerDay".into(),
+            json!(self.autonomy_max_runs_per_day),
+        );
+        all.insert(
+            "autonomy.quietHours".into(),
+            json!(self.autonomy_quiet_hours.trim()),
+        );
+        all.insert("autonomy.pushToHost".into(), json!(self.autonomy_push_to_host));
+        all.insert("echoLive.enabled".into(), json!(self.echo_live_enabled));
+        all.insert("echoLive.intervalSec".into(), json!(self.echo_live_interval_sec));
+        all.insert("index.autoSync".into(), json!(self.index_auto_sync));
+        all.insert("index.intervalMin".into(), json!(self.index_interval_min));
+        all.insert("hmm.enabled".into(), json!(self.hmm_enabled));
+        all.insert(
+            "hmm.milestoneDeltaThreshold".into(),
+            json!(r2(self.hmm_milestone_delta_threshold)),
+        );
+        all.insert("ledger.enabled".into(), json!(self.ledger_enabled));
+        if !self.aurabot_engine.trim().is_empty() {
+            all.insert("aurabot.engine".into(), json!(self.aurabot_engine.trim()));
+        }
+
+        if self.baseline.is_empty() {
+            return all;
+        }
+        let mut diff = Map::new();
+        for (k, v) in all {
+            match self.baseline.get(&k) {
+                Some(prev) if prev == &v => {}
+                Some(_) => {
+                    diff.insert(k, v);
+                }
+                None => {
+                    // 仅当后端已声明过该 key 或从未收到 config_view 时才提交，避免未知键校验报错
+                }
+            }
+        }
+        diff
     }
 }
 
@@ -235,6 +807,20 @@ pub struct SettingsPanelState {
     pub sync_models: Vec<String>,
     pub sync_state: u8, // 0=空闲 1=拉取中 2=成功 3=失败
     pub sync_error: Option<String>,
+
+    // Wave 2 · Track 3：逐模型精细能力覆写与草稿直探状态
+    pub model_profile_drafts: BTreeMap<String, ModelProfileEditorDraft>,
+    pub probed_model_profiles: BTreeMap<String, ProviderModelProfile>,
+    pub expanded_model_config: Option<String>,
+    pub model_config_springs: crate::ui_motion::SpringPool,
+    pub draft_probe_busy: bool,
+    pub draft_probe_hint: Option<(String, bool)>,
+    pub saving_model_profiles: bool,
+
+    // Wave 2 · Track 4：AgentSoul 独有灵魂机制设置草稿（模型页内双分区：0=模型与核心 / 1=灵魂机制 · 换气与自治）
+    pub model_core_section: u8,
+    pub soul_mech: SoulMechanismsDraft,
+    pub saving_soul_mech: bool,
 
     pub harness_max_steps: u32, // 120 | 300 | 0(无限)
     pub harness_parallel_ro: bool,
@@ -345,6 +931,16 @@ impl Default for SettingsPanelState {
             sync_models: Vec::new(),
             sync_state: 0,
             sync_error: None,
+            model_profile_drafts: BTreeMap::new(),
+            probed_model_profiles: BTreeMap::new(),
+            expanded_model_config: None,
+            model_config_springs: crate::ui_motion::SpringPool::default(),
+            draft_probe_busy: false,
+            draft_probe_hint: None,
+            saving_model_profiles: false,
+            model_core_section: 0,
+            soul_mech: SoulMechanismsDraft::default(),
+            saving_soul_mech: false,
             harness_max_steps: 120,
             harness_parallel_ro: true,
             harness_bridge_soul: true,
@@ -439,6 +1035,7 @@ impl SettingsPanelState {
 
             ApiExtEvent::ConfigSaved(res) => {
                 self.saving_config = false;
+                self.saving_soul_mech = false;
                 // 安全红线：提交后立刻清空密码输入框并复位显隐
                 self.api_key_input.clear();
                 self.show_api_key = false;
@@ -504,73 +1101,129 @@ impl SettingsPanelState {
                 }
             }
 
-            ApiExtEvent::ProbeModels(res) => match res {
-                Ok(v) => {
-                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if ok {
-                        let mut ids: Vec<String> = v
-                            .get("models")
-                            .and_then(|x| x.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| {
-                                        x.as_str()
-                                            .or_else(|| x.get("id").and_then(|id| id.as_str()))
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .map(str::to_string)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        ids.truncate(MAX_SYNCED_PROVIDER_MODELS);
-                        if self.sync_modal_open {
-                            self.sync_models = ids.clone();
-                            self.sync_state = 2;
-                            self.sync_error = None;
+            ApiExtEvent::ProbeModels(res) => {
+                self.draft_probe_busy = false;
+                match res {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        if ok {
+                            let mut ids: Vec<String> = v
+                                .get("models")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| {
+                                            x.as_str()
+                                                .or_else(|| x.get("id").and_then(|id| id.as_str()))
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            ids.truncate(MAX_SYNCED_PROVIDER_MODELS);
+
+                            // 解析上游探测返回的 modelProfiles（含 contextWindow/maxTokens/模态/思考档）
+                            let profiles: Vec<ProviderModelProfile> = v
+                                .get("modelProfiles")
+                                .and_then(|x| {
+                                    serde_json::from_value::<Vec<ProviderModelProfile>>(x.clone())
+                                        .ok()
+                                })
+                                .unwrap_or_default();
+                            for prof in &profiles {
+                                if !prof.id.trim().is_empty() {
+                                    self.probed_model_profiles
+                                        .insert(prof.id.clone(), prof.clone());
+                                    let existing_custom = self
+                                        .model_profile_drafts
+                                        .get(&prof.id)
+                                        .is_some_and(|d| d.has_custom_override);
+                                    if !existing_custom {
+                                        self.model_profile_drafts.insert(
+                                            prof.id.clone(),
+                                            ModelProfileEditorDraft::from_profile(prof),
+                                        );
+                                    }
+                                }
+                            }
+
+                            if self.sync_modal_open {
+                                self.sync_models = ids.clone();
+                                self.sync_state = 2;
+                                self.sync_error = None;
+                            }
+                            if self.custom_form_open {
+                                self.probed_models = ids.clone();
+                                self.probe_state = 2;
+                                self.probe_error = None;
+                            }
+                            if !self.sync_modal_open && !self.custom_form_open {
+                                for m in ids.iter().take(24) {
+                                    if !self.managed_models.contains(m) {
+                                        self.managed_models.push(m.clone());
+                                    }
+                                    self.model_profile_drafts
+                                        .entry(m.clone())
+                                        .or_insert_with(|| {
+                                            ModelProfileEditorDraft::fallback_for_id(m)
+                                        });
+                                }
+                                let prof_n = profiles.len();
+                                self.draft_probe_hint = Some((
+                                    format!(
+                                        "草稿探测成功：发现 {} 个可用模型（含 {} 条能力画像）",
+                                        ids.len(),
+                                        prof_n
+                                    ),
+                                    true,
+                                ));
+                            }
+                        } else {
+                            let msg = v
+                                .get("error")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("探测失败")
+                                .to_string();
+                            let hint = v
+                                .get("hint")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| format!("（{s}）"))
+                                .unwrap_or_default();
+                            let full = format!("{msg}{hint}");
+                            if self.sync_modal_open {
+                                self.sync_error = Some(full.clone());
+                                self.sync_state = 3;
+                            }
+                            if self.custom_form_open {
+                                self.probe_error = Some(full.clone());
+                                self.probe_state = 3;
+                            }
+                            if !self.sync_modal_open && !self.custom_form_open {
+                                self.draft_probe_hint = Some((full, false));
+                            }
                         }
-                        if self.custom_form_open {
-                            self.probed_models = ids;
-                            self.probe_state = 2;
-                            self.probe_error = None;
-                        }
-                    } else {
-                        let msg = v
-                            .get("error")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("探测失败")
-                            .to_string();
-                        let hint = v
-                            .get("hint")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| format!("（{s}）"))
-                            .unwrap_or_default();
-                        let full = format!("{msg}{hint}");
+                        None
+                    }
+                    Err(e) => {
+                        let msg = format!("探测请求失败: {e}");
                         if self.sync_modal_open {
-                            self.sync_error = Some(full.clone());
+                            self.sync_error = Some(msg.clone());
                             self.sync_state = 3;
                         }
                         if self.custom_form_open {
-                            self.probe_error = Some(full);
+                            self.probe_error = Some(msg.clone());
                             self.probe_state = 3;
                         }
+                        if !self.sync_modal_open && !self.custom_form_open {
+                            self.draft_probe_hint = Some((msg, false));
+                        }
+                        None
                     }
-                    None
                 }
-                Err(e) => {
-                    let msg = format!("探测请求失败: {e}");
-                    if self.sync_modal_open {
-                        self.sync_error = Some(msg.clone());
-                        self.sync_state = 3;
-                    }
-                    if self.custom_form_open {
-                        self.probe_error = Some(msg);
-                        self.probe_state = 3;
-                    }
-                    None
-                }
-            },
+            }
 
             ApiExtEvent::CustomProviderSaved(res) => {
                 self.custom_form_saving = false;
@@ -616,19 +1269,22 @@ impl SettingsPanelState {
                 }
             }
 
-            ApiExtEvent::ProviderModelsSaved(res) => match res {
-                Ok(v) => {
-                    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-                        let msg = v
-                            .get("error")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("保存快捷模型清单失败");
-                        return Some((format!("保存模型清单失败: {msg}"), false));
+            ApiExtEvent::ProviderModelsSaved(res) => {
+                self.saving_model_profiles = false;
+                match res {
+                    Ok(v) => {
+                        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+                            let msg = v
+                                .get("error")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("保存快捷模型清单失败");
+                            return Some((format!("保存模型清单失败: {msg}"), false));
+                        }
+                        Some(("已保存逐模型能力配置并热生效".to_string(), true))
                     }
-                    Some(("已保存快捷模型清单并刷新目录".to_string(), true))
+                    Err(e) => Some((format!("保存模型清单失败: {e}"), false)),
                 }
-                Err(e) => Some((format!("保存模型清单失败: {e}"), false)),
-            },
+            }
 
             ApiExtEvent::LlmProviders(res) => {
                 self.providers_loading = false;
@@ -658,6 +1314,14 @@ impl SettingsPanelState {
                             if let Some(m) = &list.active_model {
                                 self.model = m.clone();
                             }
+                        }
+                        if let Some(cur) = self
+                            .providers
+                            .iter()
+                            .find(|p| p.id == self.selected_provider)
+                            .cloned()
+                        {
+                            self.hydrate_provider_model_profiles(&cur);
                         }
                     }
                 }
@@ -1078,6 +1742,7 @@ impl SettingsPanelState {
                 }
             }
         }
+        self.soul_mech.hydrate_from_config(view);
     }
 
     /// 供外部工作台（如对话页点击未配置模型）直达设置页时预选对应供应商。
@@ -1164,6 +1829,69 @@ impl SettingsPanelState {
                 }
             }
         }
+        self.draft_probe_hint = None;
+        self.expanded_model_config = None;
+        self.hydrate_provider_model_profiles(p);
+    }
+
+    /// 从当前供应商的 `models` 与 `model_profiles` 水合逐模型精细配置草稿表。
+    pub(crate) fn hydrate_provider_model_profiles(&mut self, p: &LlmProviderInfo) {
+        let mut ordered = p.models.clone();
+        for prof in &p.model_profiles {
+            if !prof.id.trim().is_empty() && !ordered.contains(&prof.id) {
+                ordered.push(prof.id.clone());
+            }
+        }
+        if !p.default_model.trim().is_empty() && !ordered.contains(&p.default_model) {
+            ordered.insert(0, p.default_model.clone());
+        }
+        self.managed_models = ordered;
+        self.model_profile_drafts.clear();
+        for prof in &p.model_profiles {
+            if !prof.id.trim().is_empty() {
+                self.model_profile_drafts
+                    .insert(prof.id.clone(), ModelProfileEditorDraft::from_profile(prof));
+            }
+        }
+        for mid in &self.managed_models {
+            self.model_profile_drafts
+                .entry(mid.clone())
+                .or_insert_with(|| {
+                    if let Some(probed) = self.probed_model_profiles.get(mid) {
+                        ModelProfileEditorDraft::from_profile(probed)
+                    } else {
+                        ModelProfileEditorDraft::fallback_for_id(mid)
+                    }
+                });
+        }
+    }
+
+    /// 构造并提交结构化逐模型能力配置（`POST /api/llm/provider-models`，热生效）。
+    pub(crate) fn save_structured_provider_models(&mut self, api: &ApiHub) {
+        let provider = self.selected_provider.trim().to_string();
+        if provider.is_empty() {
+            return;
+        }
+        let mut model_ids = self.managed_models.clone();
+        if !self.model.trim().is_empty() && !model_ids.contains(&self.model) {
+            model_ids.insert(0, self.model.clone());
+        }
+        let mut payloads = Vec::with_capacity(model_ids.len());
+        let mut overrides = Map::new();
+        for mid in &model_ids {
+            let draft = self
+                .model_profile_drafts
+                .get(mid)
+                .cloned()
+                .unwrap_or_else(|| ModelProfileEditorDraft::fallback_for_id(mid));
+            let p = draft.to_payload();
+            if let Ok(v) = serde_json::to_value(&p) {
+                overrides.insert(mid.clone(), v);
+            }
+            payloads.push(p);
+        }
+        self.saving_model_profiles = true;
+        api.save_provider_models_structured(provider, payloads, overrides);
     }
 
     pub(crate) fn select_provider(&mut self, p: &LlmProviderInfo, api: &ApiHub) {
@@ -2066,7 +2794,7 @@ fn render_sync_models_modal(
                         state.sync_error = None;
                         api.probe_models(
                             state.base_url.trim().to_string(),
-                            String::new(),
+                            state.api_key_input.trim().to_string(),
                             state.protocol.clone(),
                             state.selected_provider.clone(),
                         );
@@ -2189,10 +2917,7 @@ fn render_sync_models_modal(
         });
 
     if save {
-        let provider = state.selected_provider.trim().to_string();
-        if !provider.is_empty() {
-            api.save_provider_models(provider, state.managed_models.clone());
-        }
+        state.save_structured_provider_models(api);
         state.sync_modal_open = false;
     } else if close {
         state.sync_modal_open = false;
@@ -2210,8 +2935,8 @@ fn render_settings_header(
         ui,
         &tp,
         IconKind::Layers,
-        "系统设置、七曜主题与灵魂方舟",
-        "一母多相七曜旗舰画廊、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
+        "系统设置、八曜主题与灵魂方舟",
+        "八曜旗舰主题中心、模型安全凭据配置、5 大平台宿主接入、手机配对与 Soul Ark 迁徙中心",
         tp.accent_secondary,
         elapsed,
         |ui| {
@@ -2394,9 +3119,46 @@ fn render_model_core_tab(
 ) {
     let tp = active_palette();
 
-    // ── 0. 双世界沉浸主题视觉画廊切换卡 ─────────────────────────────────────
-    render_dual_theme_gallery_section(ui, state, elapsed);
-    ui.add_space(12.0);
+    // ── 分区切换栏：模型与核心配置 / 灵魂机制 · 换气与自治 ───────────────────
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        if action_pill_button(
+            ui,
+            Some(IconKind::Layers),
+            "模型与核心配置",
+            tp.accent_primary,
+            state.model_core_section == 0,
+            elapsed,
+        )
+        .clicked()
+        {
+            state.model_core_section = 0;
+        }
+        if action_pill_button(
+            ui,
+            Some(IconKind::VitalPulse),
+            "灵魂机制 · 换气与自治",
+            tp.semantic_ok,
+            state.model_core_section == 1,
+            elapsed,
+        )
+        .on_hover_text("调节三档肺活量水位、换气压缩、退化守门、自主思考与 ECHO/HMM/《墨》引擎")
+        .clicked()
+        {
+            state.model_core_section = 1;
+            api.fetch_config();
+        }
+    });
+    ui.add_space(10.0);
+
+    if state.model_core_section == 1 {
+        render_soul_mechanisms_tab(ui, api, state, elapsed);
+        return;
+    }
+
+    // ── 0. 当前外观紧凑摘要条（52px 一行，一键直达主题中心） ───────────────
+    render_compact_theme_summary_bar(ui, state, elapsed);
+    ui.add_space(10.0);
 
     // ── 1. 供应商快速选择网格 ───────────────────────────────────────────────
     glass_section_box(ui, tp.accent_secondary, |ui| {
@@ -2509,13 +3271,16 @@ fn render_model_core_tab(
                 ui.add_space(7.0);
             }
 
-            // 列表末尾：「+ 新增自定义供应商」卡片（100% 4 主题自适应）
+            // 列表末尾：「+ 新增自定义供应商」卡片（全主题自适应）
             ui.add_space(2.0);
             let add_w = card_w.min(avail_w);
             let (add_rect, add_resp) = ui.allocate_exact_size(vec2(add_w, 44.0), Sense::click());
-            let ah = ui
-                .ctx()
-                .animate_bool_with_time(add_resp.id.with("prov_add_hov"), add_resp.hovered(), 0.14);
+            let ah = crate::ui_motion::animate_bool(
+                ui.ctx(),
+                add_resp.id.with("prov_add_hov"),
+                add_resp.hovered(),
+                0.14,
+            );
             if ui.is_rect_visible(add_rect) {
                 let p = ui.painter();
                 p.rect_filled(
@@ -2641,18 +3406,47 @@ fn render_model_core_tab(
                     state.sync_state = 1;
                     state.sync_error = None;
                     let cur_provider = state.selected_provider.clone();
-                    state.managed_models = state
-                        .providers
-                        .iter()
-                        .find(|p| p.id == cur_provider)
-                        .map(|p| p.models.clone())
-                        .unwrap_or_default();
+                    if state.managed_models.is_empty() {
+                        state.managed_models = state
+                            .providers
+                            .iter()
+                            .find(|p| p.id == cur_provider)
+                            .map(|p| p.models.clone())
+                            .unwrap_or_default();
+                    }
                     state.managed_model_input.clear();
                     api.probe_models(
                         state.base_url.trim().to_string(),
-                        String::new(),
+                        state.api_key_input.trim().to_string(),
                         state.protocol.clone(),
                         cur_provider,
+                    );
+                }
+                ui.add_space(6.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    if state.draft_probe_busy {
+                        "探测中..."
+                    } else {
+                        "探测可用模型"
+                    },
+                    tp.accent_primary,
+                    !state.draft_probe_busy && !state.base_url.trim().is_empty(),
+                    elapsed,
+                )
+                .on_hover_text("保存前直接用当前 Base URL 与 API Key 探测上游模型及其上下文/模态能力")
+                .clicked()
+                    && !state.draft_probe_busy
+                    && !state.base_url.trim().is_empty()
+                {
+                    state.draft_probe_busy = true;
+                    state.draft_probe_hint = None;
+                    api.probe_models(
+                        state.base_url.trim().to_string(),
+                        state.api_key_input.trim().to_string(),
+                        state.protocol.clone(),
+                        state.selected_provider.clone(),
                     );
                 }
             });
@@ -2792,6 +3586,20 @@ fn render_model_core_tab(
                     );
                 });
         }
+
+        // 草稿探测反馈条
+        if let Some((hint, ok)) = &state.draft_probe_hint {
+            ui.add_space(6.0);
+            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            ui.label(
+                RichText::new(hint.as_str())
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                    .color(col),
+            );
+        }
+
+        // ── 2b. 逐模型能力精细自定义（多模态视觉 / 上下文窗口 / 最大输出 / 思考强度 / 关思考兼容）──
+        render_provider_model_profiles_editor(ui, api, state, elapsed);
     });
 
     ui.add_space(12.0);
@@ -2989,12 +3797,13 @@ fn render_provider_card(
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("prov_hov"), resp.hovered(), 0.14);
-    let sel = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("prov_sel"), selected, 0.18);
+    let hov = crate::ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("prov_hov"),
+        resp.hovered(),
+        0.14,
+    );
+    let sel = crate::ui_motion::animate_bool(ui.ctx(), resp.id.with("prov_sel"), selected, 0.18);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -3132,6 +3941,1139 @@ const FIVE_HOSTS_SPEC: [(&str, &str, &str); 5] = [
     ("codex", "OpenAI Codex CLI", "CLI MCP 工具桥接与图记忆检索"),
     ("zcode", "ZCode", "多平台 MCP 协议与跨会话联邦协作"),
 ];
+
+const CTX_WINDOW_PRESETS: &[(&str, &str)] = &[
+    ("64K", "64K"),
+    ("128K", "128K"),
+    ("256K", "256K"),
+    ("512K", "512K"),
+    ("1M", "1M"),
+];
+
+const MAX_TOKENS_PRESETS: &[(&str, &str)] = &[
+    ("4K", "4K"),
+    ("8K", "8K"),
+    ("16K", "16K"),
+    ("32K", "32K"),
+    ("64K", "64K"),
+];
+
+const ALL_REASONING_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "max", "xhigh"];
+
+/// Wave 2 · Track 3：逐模型能力精细自定义区（接入 `SpringPool` 顺滑展开）。
+fn render_provider_model_profiles_editor(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let mut visible_models = state.managed_models.clone();
+    if visible_models.is_empty() && !state.model.trim().is_empty() {
+        visible_models.push(state.model.trim().to_string());
+    }
+    if visible_models.is_empty() {
+        return;
+    }
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(8.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(crate::ui_kit::bold_text(
+            format!("逐模型能力精细自定义 ({} 个)", visible_models.len()),
+            type_scale::BODY,
+            tp.text_primary,
+        ));
+        crate::ui_kit::semantic_badge(ui, &tp, "热生效", tp.semantic_ok);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                if state.saving_model_profiles {
+                    "保存中..."
+                } else {
+                    "保存模型配置 (热生效)"
+                },
+                tp.accent_primary,
+                !state.saving_model_profiles && !state.selected_provider.trim().is_empty(),
+                elapsed,
+            )
+            .on_hover_text("将所有模型的视觉/窗口/输出/思考档位配置落盘并热生效")
+            .clicked()
+                && !state.saving_model_profiles
+                && !state.selected_provider.trim().is_empty()
+            {
+                state.save_structured_provider_models(api);
+            }
+        });
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("点击任意模型旁的「配置」可展开编辑多模态视觉、上下文窗口、最大输出与思考强度挡位。")
+            .size(crate::theme::scaled_px(type_scale::MICRO))
+            .color(tp.text_muted),
+    );
+    ui.add_space(6.0);
+
+    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
+    let mut any_animating = false;
+
+    for mid in visible_models.iter().take(24) {
+        state
+            .model_profile_drafts
+            .entry(mid.clone())
+            .or_insert_with(|| {
+                if let Some(probed) = state.probed_model_profiles.get(mid) {
+                    ModelProfileEditorDraft::from_profile(probed)
+                } else {
+                    ModelProfileEditorDraft::fallback_for_id(mid)
+                }
+            });
+
+        let is_expanded = state.expanded_model_config.as_deref() == Some(mid.as_str());
+        let spring_key = format!("model_cfg::{mid}");
+        let target = if is_expanded { 1.0 } else { 0.0 };
+        let open_t = state.model_config_springs.animate(
+            &spring_key,
+            target,
+            dt,
+            crate::ui_motion::SpringConfig::DRAWER_SLIDE,
+        );
+        if (open_t - target).abs() > 0.004 {
+            any_animating = true;
+        }
+
+        let is_active_model = state.model == *mid;
+        let row_fill = if is_expanded {
+            palette::mix_color(tp.surface_2, tp.accent_primary, 0.09, 236)
+        } else if is_active_model {
+            palette::mix_color(tp.surface_2, tp.semantic_ok, 0.07, 224)
+        } else {
+            palette::with_alpha(tp.surface_2, 200)
+        };
+        let row_stroke = if is_expanded {
+            palette::with_alpha(tp.accent_primary, 170)
+        } else {
+            palette::with_alpha(tp.hairline, 155)
+        };
+
+        Frame::NONE
+            .fill(row_fill)
+            .stroke(Stroke::new(1.0_f32, row_stroke))
+            .corner_radius(tp.chip_radius())
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                let (vision_on, ctx_txt, max_txt, reasoning_on, has_ov) = {
+                    let d = state.model_profile_drafts.get(mid).unwrap();
+                    (
+                        d.supports_vision,
+                        d.context_window_text.clone(),
+                        d.max_tokens_text.clone(),
+                        d.supports_reasoning,
+                        d.has_custom_override,
+                    )
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    if mini_chip(ui, mid, is_active_model, tp.semantic_ok)
+                        .on_hover_text("设为当前默认模型")
+                        .clicked()
+                    {
+                        state.model = mid.clone();
+                    }
+                    if vision_on {
+                        crate::ui_kit::semantic_badge(ui, &tp, "视觉", tp.accent_highlight);
+                    }
+                    crate::ui_kit::semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("窗口 {ctx_txt}"),
+                        tp.accent_secondary,
+                    );
+                    crate::ui_kit::semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("输出 {max_txt}"),
+                        tp.text_secondary,
+                    );
+                    if reasoning_on {
+                        crate::ui_kit::semantic_badge(ui, &tp, "思考", tp.accent_primary);
+                    }
+                    if has_ov {
+                        crate::ui_kit::semantic_badge(ui, &tp, "已覆写", tp.semantic_info);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if mini_chip(
+                            ui,
+                            if is_expanded { "收起" } else { "配置" },
+                            is_expanded,
+                            tp.accent_primary,
+                        )
+                        .clicked()
+                        {
+                            state.expanded_model_config = if is_expanded {
+                                None
+                            } else {
+                                Some(mid.clone())
+                            };
+                        }
+                    });
+                });
+
+                if open_t > 0.02 {
+                    let alpha_scale = open_t.clamp(0.0, 1.0);
+                    ui.add_space(6.0 * alpha_scale);
+                    ui.separator();
+                    ui.add_space(6.0 * alpha_scale);
+
+                    let mut reset_to_default = false;
+                    let mut save_now = false;
+
+                    if let Some(draft) = state.model_profile_drafts.get_mut(mid) {
+                        // 1) 多模态图片识别开关
+                        ui.horizontal_wrapped(|ui| {
+                            if toggle_pill_switch(
+                                ui,
+                                &mut draft.supports_vision,
+                                "多模态图片识别 (supportsVision)",
+                                tp.accent_highlight,
+                            )
+                            .changed()
+                            {
+                                draft.has_custom_override = true;
+                            }
+                            ui.label(
+                                RichText::new(if draft.supports_vision {
+                                    "模态: text + image（允许贴图与拖拽发图）"
+                                } else {
+                                    "模态: text（发图前将在输入舱提示门禁）"
+                                })
+                                .size(crate::theme::scaled_px(type_scale::MICRO))
+                                .color(tp.text_muted),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+                        // 2) 上下文窗口 Context Window
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            ui.label(
+                                RichText::new("上下文窗口:")
+                                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_secondary),
+                            );
+                            for &(lbl, val) in CTX_WINDOW_PRESETS {
+                                let active = draft
+                                    .context_window_text
+                                    .trim()
+                                    .eq_ignore_ascii_case(val);
+                                if mini_chip(ui, lbl, active, tp.accent_secondary).clicked() {
+                                    draft.context_window_text = val.to_string();
+                                    draft.context_window_source = "user".to_string();
+                                    draft.has_custom_override = true;
+                                }
+                            }
+                            Frame::NONE
+                                .fill(tp.bg_input)
+                                .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                                .corner_radius(tp.badge_radius())
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut draft.context_window_text,
+                                            )
+                                            .frame(false)
+                                            .hint_text("如 256K / 1M / 200000")
+                                            .desired_width(92.0),
+                                        )
+                                        .changed()
+                                    {
+                                        draft.context_window_source = "user".to_string();
+                                        draft.has_custom_override = true;
+                                    }
+                                });
+                            let src_zh = match draft.context_window_source.as_str() {
+                                "upstream" => "来源: 上游探测",
+                                "user" => "来源: 手动覆写",
+                                _ => "来源: 默认",
+                            };
+                            ui.label(
+                                RichText::new(src_zh)
+                                    .size(crate::theme::scaled_px(type_scale::MICRO))
+                                    .color(tp.text_muted),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+                        // 3) 最大输出 Token
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            ui.label(
+                                RichText::new("最大输出 Token:")
+                                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_secondary),
+                            );
+                            for &(lbl, val) in MAX_TOKENS_PRESETS {
+                                let active =
+                                    draft.max_tokens_text.trim().eq_ignore_ascii_case(val);
+                                if mini_chip(ui, lbl, active, tp.accent_primary).clicked() {
+                                    draft.max_tokens_text = val.to_string();
+                                    draft.has_custom_override = true;
+                                }
+                            }
+                            Frame::NONE
+                                .fill(tp.bg_input)
+                                .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                                .corner_radius(tp.badge_radius())
+                                .inner_margin(Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut draft.max_tokens_text)
+                                                .frame(false)
+                                                .hint_text("如 16K / 8192")
+                                                .desired_width(82.0),
+                                        )
+                                        .changed()
+                                    {
+                                        draft.has_custom_override = true;
+                                    }
+                                });
+                        });
+
+                        ui.add_space(6.0);
+                        // 4) 思考强度挡位预选 + 跨上游关思考兼容
+                        ui.horizontal_wrapped(|ui| {
+                            if toggle_pill_switch(
+                                ui,
+                                &mut draft.supports_reasoning,
+                                "支持思考强度挡位 (supportsReasoning)",
+                                tp.accent_primary,
+                            )
+                            .changed()
+                            {
+                                draft.has_custom_override = true;
+                                if draft.supports_reasoning && draft.reasoning_efforts.is_empty() {
+                                    draft.reasoning_efforts =
+                                        vec!["low".into(), "medium".into(), "high".into()];
+                                    draft.default_reasoning_effort = "medium".to_string();
+                                }
+                            }
+                            if toggle_pill_switch(
+                                ui,
+                                &mut draft.disable_thinking_compat,
+                                "跨上游关思考兼容 (disableThinkingCompat)",
+                                tp.semantic_warn,
+                            )
+                            .on_hover_text("关闭思考时兼容中转站/异构上游，自动移除不识别的 thinking 参数")
+                            .changed()
+                            {
+                                draft.has_custom_override = true;
+                            }
+                        });
+
+                        if draft.supports_reasoning {
+                            ui.add_space(5.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                ui.label(
+                                    RichText::new("可用挡位 (多选):")
+                                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                                        .color(tp.text_secondary),
+                                );
+                                for &eff in ALL_REASONING_EFFORTS {
+                                    let on = draft.reasoning_efforts.iter().any(|x| x == eff);
+                                    if mini_chip(ui, eff, on, tp.accent_secondary).clicked() {
+                                        if on {
+                                            draft.reasoning_efforts.retain(|x| x != eff);
+                                        } else {
+                                            draft.reasoning_efforts.push(eff.to_string());
+                                        }
+                                        draft.has_custom_override = true;
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                ui.label(
+                                    RichText::new("默认挡位:")
+                                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                                        .color(tp.text_secondary),
+                                );
+                                let choices: Vec<String> = if draft.reasoning_efforts.is_empty() {
+                                    vec!["off".into(), "low".into(), "medium".into(), "high".into()]
+                                } else {
+                                    let mut v = vec!["off".to_string()];
+                                    v.extend(draft.reasoning_efforts.clone());
+                                    v
+                                };
+                                for eff in &choices {
+                                    let is_def = draft.default_reasoning_effort == *eff;
+                                    if mini_chip(ui, eff, is_def, tp.accent_primary).clicked() {
+                                        draft.default_reasoning_effort = eff.clone();
+                                        draft.has_custom_override = true;
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::RefreshSync),
+                                "恢复默认",
+                                tp.text_secondary,
+                                true,
+                                elapsed,
+                            )
+                            .on_hover_text("还原为上游探测或默认能力预设")
+                            .clicked()
+                            {
+                                reset_to_default = true;
+                            }
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Check),
+                                "保存模型配置 (热生效)",
+                                tp.semantic_ok,
+                                !state.saving_model_profiles,
+                                elapsed,
+                            )
+                            .clicked()
+                                && !state.saving_model_profiles
+                            {
+                                save_now = true;
+                            }
+                        });
+                    }
+
+                    if reset_to_default {
+                        let base_draft = if let Some(probed) = state.probed_model_profiles.get(mid) {
+                            ModelProfileEditorDraft::from_profile(probed)
+                        } else {
+                            ModelProfileEditorDraft::fallback_for_id(mid)
+                        };
+                        state.model_profile_drafts.insert(mid.clone(), base_draft);
+                    }
+                    if save_now {
+                        state.save_structured_provider_models(api);
+                    }
+                }
+            });
+        ui.add_space(5.0);
+    }
+
+    if any_animating {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Wave 2 · Track 4：AgentSoul 独有灵魂机制设置窗（4 块高定卡片 + 热生效/需重启徽章 + 高级微调折叠）。
+fn render_soul_mechanisms_tab(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut SettingsPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+
+    // 顶部操作条
+    glass_section_box(ui, tp.semantic_ok, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "灵魂机制 · 换气与自治",
+                type_scale::TITLE,
+                tp.text_primary,
+            ));
+            crate::ui_kit::semantic_badge(ui, &tp, "核心安全网 · 全参数可控", tp.semantic_ok);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    if state.saving_soul_mech {
+                        "写入生效中..."
+                    } else {
+                        "保存生效"
+                    },
+                    tp.accent_primary,
+                    !state.saving_soul_mech,
+                    elapsed,
+                )
+                .on_hover_text("将本页变更的灵魂机制参数原子写入 Core 并触发热重载")
+                .clicked()
+                    && !state.saving_soul_mech
+                {
+                    let patch = state.soul_mech.build_patch();
+                    if patch.is_empty() {
+                        state.last_error = Some("当前所有灵魂机制参数与运行值一致，无需重复保存".to_string());
+                    } else {
+                        state.saving_soul_mech = true;
+                        state.last_error = None;
+                        api.save_config(Value::Object(patch));
+                    }
+                }
+                ui.add_space(6.0);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "恢复推荐默认",
+                    tp.text_secondary,
+                    true,
+                    elapsed,
+                )
+                .on_hover_text("将本页 4 组参数恢复为推荐稳态默认值（需点「保存生效」落盘）")
+                .clicked()
+                {
+                    state.soul_mech.reset_recommended_defaults();
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("这里集中控制 AgentSoul 独有的三档肺活量水位、换气压缩、退化守门、自主思考以及 ECHO / HMM / 《墨》记忆引擎。")
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+    });
+
+    ui.add_space(10.0);
+
+    // ── 卡片 ①：换气与上下文压缩 ────────────────────────────────────────────
+    glass_section_box(ui, tp.accent_primary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "1. 换气与上下文压缩",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if mini_chip(
+                    ui,
+                    if state.soul_mech.show_adv_huanqi {
+                        "收起高级微调"
+                    } else {
+                        "高级微调"
+                    },
+                    state.soul_mech.show_adv_huanqi,
+                    tp.text_secondary,
+                )
+                .clicked()
+                {
+                    state.soul_mech.show_adv_huanqi = !state.soul_mech.show_adv_huanqi;
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        ui.horizontal_wrapped(|ui| {
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.huanqi_enabled,
+                "启用自动换气器官 (organs.huanqi.enabled)",
+                tp.semantic_ok,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "organs.huanqi.enabled");
+            ui.add_space(10.0);
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.huanqi_process_guard,
+                "过程复读熔断 (huanqi.processGuard)",
+                tp.accent_highlight,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "huanqi.processGuard");
+        });
+
+        ui.add_space(8.0);
+        render_mech_ratio_slider(
+            ui,
+            &state.soul_mech.hot_reload_by_key,
+            "context.watermark.warn",
+            "温和水位线 (warn)",
+            &mut state.soul_mech.watermark_warn,
+            0.30..=0.85,
+            tp.semantic_info,
+        );
+        render_mech_ratio_slider(
+            ui,
+            &state.soul_mech.hot_reload_by_key,
+            "context.watermark.alert",
+            "预警水位线 (alert)",
+            &mut state.soul_mech.watermark_alert,
+            0.45..=0.92,
+            tp.semantic_warn,
+        );
+        render_mech_ratio_slider(
+            ui,
+            &state.soul_mech.hot_reload_by_key,
+            "context.watermark.emergency",
+            "紧急水位线 (emergency)",
+            &mut state.soul_mech.watermark_emergency,
+            0.60..=0.98,
+            tp.semantic_err,
+        );
+        // 保持三档水位单调递增
+        if state.soul_mech.watermark_alert < state.soul_mech.watermark_warn + 0.05 {
+            state.soul_mech.watermark_alert = (state.soul_mech.watermark_warn + 0.05).min(0.92);
+        }
+        if state.soul_mech.watermark_emergency < state.soul_mech.watermark_alert + 0.05 {
+            state.soul_mech.watermark_emergency = (state.soul_mech.watermark_alert + 0.05).min(0.98);
+        }
+
+        render_mech_ratio_slider(
+            ui,
+            &state.soul_mech.hot_reload_by_key,
+            "context.compactWatermarkRatio",
+            "自动压缩触发线 (compactWatermarkRatio)",
+            &mut state.soul_mech.compact_watermark_ratio,
+            0.40..=0.95,
+            tp.accent_primary,
+        );
+        render_mech_ratio_slider(
+            ui,
+            &state.soul_mech.hot_reload_by_key,
+            "context.compactRatio",
+            "单次裁切比例 (compactRatio)",
+            &mut state.soul_mech.compact_ratio,
+            0.15..=0.85,
+            tp.accent_secondary,
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "context.keepTailFrames",
+                "尾部保留帧",
+                &mut state.soul_mech.keep_tail_frames,
+                2..=48,
+                "帧",
+            );
+            ui.add_space(12.0);
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "context.maxFrames",
+                "单会话最大帧数",
+                &mut state.soul_mech.max_frames,
+                12..=300,
+                "帧",
+            );
+        });
+
+        if state.soul_mech.show_adv_huanqi {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                render_mech_u64_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "context.maxTokens",
+                    "上下文 Token 上限",
+                    &mut state.soul_mech.max_tokens,
+                    8192..=1_500_000,
+                    "tok",
+                );
+                ui.add_space(10.0);
+                render_mech_u64_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "context.windowTokens",
+                    "默认窗口估值",
+                    &mut state.soul_mech.window_tokens,
+                    8192..=2_097_152,
+                    "tok",
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "organs.huanqi.stallThreshold",
+                    "卡顿判定阈值",
+                    &mut state.soul_mech.stall_threshold,
+                    1..=20,
+                    "次",
+                );
+                ui.add_space(10.0);
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "organs.huanqi.containmentMin",
+                    "冷却隔离时长",
+                    &mut state.soul_mech.containment_min,
+                    1..=60,
+                    "分",
+                );
+                ui.add_space(10.0);
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "organs.huanqi.autoPatrolMinutes",
+                    "自动巡检周期",
+                    &mut state.soul_mech.auto_patrol_minutes,
+                    1..=120,
+                    "分",
+                );
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // ── 卡片 ②：退化守门与工具约束 ──────────────────────────────────────────
+    glass_section_box(ui, tp.semantic_warn, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "2. 退化守门与工具约束",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if mini_chip(
+                    ui,
+                    if state.soul_mech.show_adv_degradation {
+                        "收起高级微调"
+                    } else {
+                        "高级微调"
+                    },
+                    state.soul_mech.show_adv_degradation,
+                    tp.text_secondary,
+                )
+                .clicked()
+                {
+                    state.soul_mech.show_adv_degradation = !state.soul_mech.show_adv_degradation;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "organs.degradation.watchAt",
+                "观察预警计数 (watchAt)",
+                &mut state.soul_mech.deg_watch_at,
+                1..=15,
+                "轮",
+            );
+            ui.add_space(12.0);
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "organs.degradation.interveneAt",
+                "介入干预计数 (interveneAt)",
+                &mut state.soul_mech.deg_intervene_at,
+                2..=30,
+                "轮",
+            );
+            ui.add_space(12.0);
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "organs.degradation.breakZeroStreak",
+                "零有效输出熔断",
+                &mut state.soul_mech.deg_break_zero_streak,
+                1..=15,
+                "连击",
+            );
+        });
+        if state.soul_mech.show_adv_degradation {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "organs.degradation.lowOutputTokens",
+                    "低输出 Token 阈值",
+                    &mut state.soul_mech.deg_low_output_tokens,
+                    8..=1024,
+                    "tok",
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("同回合增长倍数下限:")
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+                let g_lbl = format!("{:.1}x", state.soul_mech.deg_same_turn_growth_min);
+                crate::theme_center::themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut state.soul_mech.deg_same_turn_growth_min,
+                    1.0,
+                    12.0,
+                    0.1,
+                    &g_lbl,
+                    tp.semantic_warn,
+                );
+                render_mech_hot_badge(ui, &state.soul_mech, "organs.degradation.sameTurnGrowthMin");
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // ── 卡片 ③：自主思考 (Autonomy) ─────────────────────────────────────────
+    glass_section_box(ui, tp.accent_secondary, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "3. 自主思考 (Autonomy)",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if mini_chip(
+                    ui,
+                    if state.soul_mech.show_adv_autonomy {
+                        "收起高级微调"
+                    } else {
+                        "高级微调"
+                    },
+                    state.soul_mech.show_adv_autonomy,
+                    tp.text_secondary,
+                )
+                .clicked()
+                {
+                    state.soul_mech.show_adv_autonomy = !state.soul_mech.show_adv_autonomy;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.autonomy_enabled,
+                "启用空闲自主思考 (autonomy.enabled)",
+                tp.accent_secondary,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "autonomy.enabled");
+            ui.add_space(10.0);
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.autonomy_push_to_host,
+                "自主产出推送宿主 (autonomy.pushToHost)",
+                tp.accent_primary,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "autonomy.pushToHost");
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "autonomy.idleThresholdMinutes",
+                "空闲触发阈值",
+                &mut state.soul_mech.autonomy_idle_threshold_min,
+                1..=360,
+                "分",
+            );
+            ui.add_space(12.0);
+            render_mech_u32_control(
+                ui,
+                &state.soul_mech.hot_reload_by_key,
+                "autonomy.maxRunsPerDay",
+                "每日上限",
+                &mut state.soul_mech.autonomy_max_runs_per_day,
+                1..=200,
+                "次",
+            );
+        });
+        if state.soul_mech.show_adv_autonomy {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "autonomy.warmupMinutes",
+                    "启动预热缓冲",
+                    &mut state.soul_mech.autonomy_warmup_min,
+                    0..=60,
+                    "分",
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("勿扰静默时段 (quietHours):")
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+                Frame::NONE
+                    .fill(tp.bg_input)
+                    .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                    .corner_radius(tp.badge_radius())
+                    .inner_margin(Margin::symmetric(7, 3))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.soul_mech.autonomy_quiet_hours)
+                                .frame(false)
+                                .hint_text("如 01:00-07:30")
+                                .desired_width(116.0),
+                        );
+                    });
+                render_mech_hot_badge(ui, &state.soul_mech, "autonomy.quietHours");
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // ── 卡片 ④：ECHO / HMM 与《墨》记忆（含 aurabot.engine 切换）──────────────
+    glass_section_box(ui, tp.accent_highlight, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::ui_kit::bold_text(
+                "4. ECHO / HMM 与《墨》记忆",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if mini_chip(
+                    ui,
+                    if state.soul_mech.show_adv_memory {
+                        "收起高级微调"
+                    } else {
+                        "高级微调"
+                    },
+                    state.soul_mech.show_adv_memory,
+                    tp.text_secondary,
+                )
+                .clicked()
+                {
+                    state.soul_mech.show_adv_memory = !state.soul_mech.show_adv_memory;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.echo_live_enabled,
+                "ECHO 实时增量 (echoLive.enabled)",
+                tp.accent_highlight,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "echoLive.enabled");
+            ui.add_space(8.0);
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.index_auto_sync,
+                "索引自动同步 (index.autoSync)",
+                tp.accent_secondary,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "index.autoSync");
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.hmm_enabled,
+                "HMM 认知状态机 (hmm.enabled)",
+                tp.accent_primary,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "hmm.enabled");
+            ui.add_space(8.0);
+            toggle_pill_switch(
+                ui,
+                &mut state.soul_mech.ledger_enabled,
+                "SQLite 《墨》台账 (ledger.enabled)",
+                tp.semantic_ok,
+            );
+            render_mech_hot_badge(ui, &state.soul_mech, "ledger.enabled");
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Aurabot 社交引擎 (aurabot.engine):")
+                    .size(crate::theme::scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            for (eng, lbl) in [("native", "原生 Rust 引擎 (native)"), ("legacy", "兼容脚本引擎 (legacy)")] {
+                if mini_chip(
+                    ui,
+                    lbl,
+                    state.soul_mech.aurabot_engine.eq_ignore_ascii_case(eng),
+                    tp.accent_highlight,
+                )
+                .clicked()
+                {
+                    state.soul_mech.aurabot_engine = eng.to_string();
+                }
+            }
+            render_mech_hot_badge(ui, &state.soul_mech, "aurabot.engine");
+        });
+        if state.soul_mech.show_adv_memory {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "echoLive.intervalSec",
+                    "ECHO 刷新间隔",
+                    &mut state.soul_mech.echo_live_interval_sec,
+                    3..=300,
+                    "秒",
+                );
+                ui.add_space(10.0);
+                render_mech_u32_control(
+                    ui,
+                    &state.soul_mech.hot_reload_by_key,
+                    "index.intervalMin",
+                    "索引同步周期",
+                    &mut state.soul_mech.index_interval_min,
+                    1..=180,
+                    "分",
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("HMM 里程碑跃迁阈值:")
+                        .size(crate::theme::scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+                let hmm_lbl = format!("{:.2}", state.soul_mech.hmm_milestone_delta_threshold);
+                crate::theme_center::themed_range_slider(
+                    ui,
+                    &tp,
+                    &mut state.soul_mech.hmm_milestone_delta_threshold,
+                    0.05,
+                    0.95,
+                    0.05,
+                    &hmm_lbl,
+                    tp.accent_primary,
+                );
+                render_mech_hot_badge(ui, &state.soul_mech, "hmm.milestoneDeltaThreshold");
+            });
+        }
+    });
+}
+
+fn is_mech_key_hot_reload(hot_map: &BTreeMap<String, bool>, key: &str) -> bool {
+    if let Some(&b) = hot_map.get(key) {
+        return b;
+    }
+    !matches!(key, "aurabot.engine" | "ledger.enabled")
+}
+
+fn render_mech_hot_badge(ui: &mut Ui, draft: &SoulMechanismsDraft, key: &str) {
+    render_mech_hot_badge_map(ui, &draft.hot_reload_by_key, key);
+}
+
+fn render_mech_hot_badge_map(ui: &mut Ui, hot_map: &BTreeMap<String, bool>, key: &str) {
+    let tp = active_palette();
+    if is_mech_key_hot_reload(hot_map, key) {
+        crate::ui_kit::semantic_badge(ui, &tp, "热生效", tp.semantic_ok);
+    } else {
+        crate::ui_kit::semantic_badge(ui, &tp, "需重启", tp.semantic_warn);
+    }
+}
+
+fn render_mech_ratio_slider(
+    ui: &mut Ui,
+    hot_map: &BTreeMap<String, bool>,
+    key: &str,
+    label: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    accent: Color32,
+) {
+    let tp = active_palette();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!("{label}:"))
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+        let pct_lbl = format!("{:.0}%", *val * 100.0);
+        crate::theme_center::themed_range_slider(
+            ui,
+            &tp,
+            val,
+            *range.start(),
+            *range.end(),
+            0.01,
+            &pct_lbl,
+            accent,
+        );
+        render_mech_hot_badge_map(ui, hot_map, key);
+    });
+}
+
+fn render_mech_u32_control(
+    ui: &mut Ui,
+    hot_map: &BTreeMap<String, bool>,
+    key: &str,
+    label: &str,
+    val: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    suffix: &str,
+) {
+    let tp = active_palette();
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let step: u32 = if max_v - min_v >= 100 { 5 } else { 1 };
+    ui.label(
+        RichText::new(format!("{label}:"))
+            .size(crate::theme::scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    if mini_chip(ui, "-", false, tp.text_secondary).clicked() {
+        *val = val.saturating_sub(step).max(min_v);
+    }
+    ui.label(crate::ui_kit::mono_meta(
+        format!("{} {suffix}", *val),
+        type_scale::MICRO,
+        tp.text_primary,
+    ));
+    if mini_chip(ui, "+", false, tp.accent_primary).clicked() {
+        *val = val.saturating_add(step).min(max_v);
+    }
+    render_mech_hot_badge_map(ui, hot_map, key);
+}
+
+fn render_mech_u64_control(
+    ui: &mut Ui,
+    hot_map: &BTreeMap<String, bool>,
+    key: &str,
+    label: &str,
+    val: &mut u64,
+    range: std::ops::RangeInclusive<u64>,
+    suffix: &str,
+) {
+    let tp = active_palette();
+    let min_v = *range.start();
+    let max_v = *range.end();
+    let step: u64 = 16_384;
+    ui.label(
+        RichText::new(format!("{label}:"))
+            .size(crate::theme::scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    if mini_chip(ui, "-16K", false, tp.text_secondary).clicked() {
+        *val = val.saturating_sub(step).max(min_v);
+    }
+    ui.label(crate::ui_kit::mono_meta(
+        format!("{} {suffix}", format_token_shorthand(*val)),
+        type_scale::MICRO,
+        tp.text_primary,
+    ));
+    if mini_chip(ui, "+16K", false, tp.accent_primary).clicked() {
+        *val = val.saturating_add(step).min(max_v);
+    }
+    render_mech_hot_badge_map(ui, hot_map, key);
+}
 
 fn render_hosts_workspaces_tab(
     ui: &mut Ui,
@@ -4019,9 +5961,16 @@ pub fn render_setup_wizard_overlay(
     harnesses: Option<&HarnessesResponse>,
     elapsed: f32,
 ) {
-    if !state.wizard_open {
+    let pop_t = crate::ui_motion::animate_bool(
+        ctx,
+        Id::new("agentsoul_setup_wizard_pop"),
+        state.wizard_open,
+        if state.wizard_open { 0.18 } else { 0.12 },
+    );
+    if !state.wizard_open && pop_t <= 0.01 {
         return;
     }
+    let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
 
     let tp = active_palette();
     let screen = ctx.screen_rect();
@@ -4029,17 +5978,17 @@ pub fn render_setup_wizard_overlay(
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            // 深空柔暗遮罩 + 背景居中双色极光径向大晕（让引导卡片如浮于宇宙观测穹顶中央）
+            // 渐进 Cinema Rack Focus 景深暗幕 + 居中双色极光径向大晕
             let _backdrop = ui.allocate_rect(screen, Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                palette::with_alpha(tp.bg_deep, 0xCE),
+            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), screen, &tp, modal_opacity);
+            ui.multiply_opacity(modal_opacity);
+            let modal_w = (screen.width() * 0.72).clamp(540.0, 748.0) * modal_scale;
+            let modal_h = (screen.height() * 0.78).clamp(450.0, 610.0) * modal_scale;
+            let modal_rect = Rect::from_center_size(
+                screen.center() + vec2(0.0, modal_dy),
+                vec2(modal_w, modal_h),
             );
-            let modal_w = (screen.width() * 0.72).clamp(540.0, 748.0);
-            let modal_h = (screen.height() * 0.78).clamp(450.0, 610.0);
-            let modal_rect = Rect::from_center_size(screen.center(), vec2(modal_w, modal_h));
-            let wiz_breath = 0.5 + 0.5 * (elapsed * 1.4).sin();
+            let wiz_breath = crate::ui_motion::motion_pulse(elapsed as f64, 1.4);
             paint_radial_glow(
                 ui.painter(),
                 modal_rect.center() + vec2(-modal_w * 0.22, -modal_h * 0.24),
@@ -4747,364 +6696,93 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// 七曜旗舰沉浸主题画廊切换卡
+// 紧凑外观摘要条（52px 一行，取代旧版重复 8 主题大卡画廊，点击直达主题中心）
 // ═════════════════════════════════════════════════════════════════════════════
 
-fn render_dual_theme_gallery_section(
+fn render_compact_theme_summary_bar(
     ui: &mut Ui,
     state: &mut SettingsPanelState,
     elapsed: f32,
 ) {
     let cur = active_theme();
     let tp = active_palette();
-    glass_section_box(ui, tp.accent_primary, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-            let drew_badge = crate::ui_assets::paint_context_atlas_badge(
-                ui.ctx(),
-                ui.painter(),
-                ir,
-                cur.badge_id(),
-                4.0,
-                Color32::WHITE,
-            );
-            if !drew_badge {
-                paint_icon(
-                    ui.painter(),
-                    ir.center(),
-                    17.0,
-                    match cur {
-                        ThemeId::AbyssalBiolume => IconKind::Whale,
-                        ThemeId::ObsidianPrism => IconKind::Layers,
-                        ThemeId::SpatialAstralStudy => IconKind::MoonGlass,
-                        ThemeId::NeoCeladonEditorial => IconKind::CeladonLeaf,
-                        ThemeId::SunlitConservatory => IconKind::VitalPulse,
-                        ThemeId::AstrolabeLattice => IconKind::Galaxy,
-                        ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
-                        ThemeId::GeminiStarcat => IconKind::Sparkles,
-                    },
-                    tp.accent_primary,
-                    elapsed,
-                );
-            }
-            ui.label(
-                crate::ui_kit::bold_text("一母多相 · 八曜旗舰主题画廊", 16.0, tp.text_primary),
-            );
-            mini_badge(ui, cur.display_name(), tp.accent_secondary);
-            ui.label(
-                RichText::new("点击切换或按 Ctrl+Shift+T 即时热重载全站语义色板、SDF 异形切角与 Dual-Kawase 光学玻璃材质，并自动持久化保存")
-                    .size(11.0)
-                    .color(tp.text_muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Sparkles),
-                    "打开完整主题中心",
-                    tp.accent_primary,
-                    true,
-                    elapsed,
-                )
-                .on_hover_text("进入原生主题中心：八曜旗舰画廊、实时试穿与五维混搭微调")
-                .clicked()
-                {
-                    state.open_theme_center();
+    let ov = crate::theme::active_theme_overrides();
+    let swatches = [
+        tp.surface_0,
+        tp.accent_primary,
+        tp.accent_secondary,
+        tp.accent_warm,
+    ];
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_height(32.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // 4 枚主题色票圆珠
+                for sw in swatches {
+                    let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    ui.painter().circle_filled(sr.center(), 6.0, sw);
+                    ui.painter().circle_stroke(
+                        sr.center(),
+                        6.0,
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.text_primary, 130)),
+                    );
                 }
-            });
-        });
-        ui.add_space(10.0);
-
-        let avail_w = ui.available_width().max(320.0);
-        if avail_w >= 620.0 {
-            let gap = 12.0_f32;
-            let card_w = ((avail_w - gap) * 0.5).max(260.0);
-            for row in ThemeId::ALL.chunks(2) {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for &tid in row {
-                        if render_theme_world_card(ui, tid, cur, card_w, elapsed) {
-                            state.pending_theme_change = Some(tid);
-                        }
+                ui.label(crate::ui_kit::bold_text(
+                    format!("当前外观 · {}", cur.display_name()),
+                    type_scale::CAPTION,
+                    tp.text_primary,
+                ));
+                let meta = format!(
+                    "字号 {:.0}% · 动效 {:?}",
+                    ov.font_scale * 100.0,
+                    ov.motion_mode
+                );
+                ui.label(
+                    RichText::new(meta)
+                        .size(crate::theme::scaled_px(type_scale::MICRO))
+                        .color(tp.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Sparkles),
+                        "前往主题中心",
+                        tp.accent_primary,
+                        true,
+                        elapsed,
+                    )
+                    .on_hover_text("在原生主题中心切换八曜皮肤、实时试穿与五维混搭微调 (Ctrl+Shift+T)")
+                    .clicked()
+                    {
+                        state.open_theme_center();
                     }
                 });
-                ui.add_space(10.0);
-            }
-        } else {
-            for (idx, &tid) in ThemeId::ALL.iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(10.0);
-                }
-                if render_theme_world_card(ui, tid, cur, avail_w, elapsed) {
-                    state.pending_theme_change = Some(tid);
-                }
-            }
-        }
-    });
-}
+            });
+        });
 
-fn render_theme_world_card(
-    ui: &mut Ui,
-    target: ThemeId,
-    active: ThemeId,
-    width: f32,
-    elapsed: f32,
-) -> bool {
-    let is_active = target == active;
-    let tpal = target.palette();
-    let card_h = 162.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("theme_card_hov"), resp.hovered(), 0.16);
-    let sel = ui
-        .ctx()
-        .animate_bool_with_time(resp.id.with("theme_card_sel"), is_active, 0.20);
-
-    let (title, tagline, desc, icon, swatches) = match target {
-        ThemeId::AbyssalBiolume => (
-            "04 深海鲸歌 · Abyssal",
-            "海渊生物荧光 · 声呐水位标尺 · 开源大肥鱼旗舰",
-            "默认开源旗舰：深海梯阶底色搭配清爽鲸歌青蓝主色、海沫生物荧光与声呐 80K 水位标尺。",
-            IconKind::Whale,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.accent_warm,
-            ],
-        ),
-        ThemeId::ObsidianPrism => (
-            "01 玄曜棱镜 · Prism",
-            "零偏色纯碳黑 · 翡翠棱镜青 · 45度斜切终末仪轨",
-            "终末地极客精密风：零偏色碳黑表面搭配翡翠棱镜青，非对称四角 45° 斜切与六边形核芯折线连接器。",
-            IconKind::Layers,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.semantic_err,
-            ],
-        ),
-        ThemeId::SpatialAstralStudy => (
-            "02 星穹液璃 · Astral",
-            "星夜深空阶梯 · 冰蝶蓝星纱紫 · 悬浮灵动岛液璃",
-            "visionOS 空间计算风：顶部居中悬浮灵动岛导航、20px 大圆角与 Dual-Kawase 液态真毛玻璃折射。",
-            IconKind::MoonGlass,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.accent_warm,
-            ],
-        ),
-        ThemeId::NeoCeladonEditorial => (
-            "03 天青宋韵 · Celadon",
-            "暖宣纸乌丝栏 · 松烟墨正体 · 汝窑青瓷与朱砂印",
-            "东方人文编辑部：暖月白宣纸与 0.5px 乌丝栏细线、松烟墨高对比衬线标题与克制朱砂篆印框。",
-            IconKind::CeladonLeaf,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.decor_seal,
-            ],
-        ),
-        ThemeId::SunlitConservatory => (
-            "08 白昼温室 · Sunlit",
-            "暖奶油活页纸 · 燕尾彩色书签 · 鼠尾草绿日光花房",
-            "清爽白昼手账工作台：暖奶油活页纸卡搭配森林鼠尾草绿与陶土暖棕，右上角点缀燕尾彩色书签。",
-            IconKind::VitalPulse,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.decor_bookmark_primary,
-            ],
-        ),
-        ThemeId::AstrolabeLattice => (
-            "09 星象仪轨 · Astrolabe",
-            "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
-            "古典星盘精密风：皇家深靛天球底色配香槟金内缩双细线边框、6px 对称菱形切角与黄铜星轨。",
-            IconKind::Galaxy,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.decor_double_rim,
-            ],
-        ),
-        ThemeId::GoldenDuskStudy => (
-            "10 暖暮书斋 · Dusk",
-            "落日暖烟紫红 · 橘金逆光琥珀 · 暖金声波陪伴书斋",
-            "黄昏温暖陪伴风：落日暖烟紫红半透毛玻璃搭配橘金琥珀逆光描边与暖金音频微频谱呼吸。",
-            IconKind::VoiceWave,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.accent_warm,
-            ],
-        ),
-        ThemeId::GeminiStarcat => (
-            "11 Gemini 星语猫娘 · Starcat",
-            "深午夜蓝星穹 · 异色瞳星辉金×蔷薇粉 · 极光双细线",
-            "联动星穹旗舰风：深午夜蓝星海表面搭配异色瞳星辉金与蔷薇粉双核强调、极光双细线与四芒星徽。",
-            IconKind::Sparkles,
-            [
-                tpal.surface_0,
-                tpal.accent_primary,
-                tpal.accent_secondary,
-                tpal.accent_highlight,
-            ],
-        ),
-    };
-
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let accent = tpal.accent_primary;
-        let card_fill = palette::mix_color(
-            tpal.bg_card,
-            accent,
-            0.05 + 0.08 * sel + 0.04 * hov,
-            242,
-        );
-        let hover_pos = ui
-            .ctx()
-            .input(|i| i.pointer.hover_pos())
-            .filter(|&m| rect.expand(48.0).contains(m));
-        let mut card_style = crate::soul_gfx::SdfSurfaceStyle::from_theme(
-            &tpal,
-            None,
-            Some(card_fill),
-            Some(accent),
-            if is_active { Some(accent) } else { None },
-            is_active || hov > 0.05,
-            hover_pos,
-        );
-        if is_active {
-            card_style.border_width = card_style.border_width.max(1.5);
-            card_style.border_color = palette::with_alpha(accent, 226);
-        }
-        crate::soul_gfx::paint_sdf_surface(p, rect, &card_style);
-
-        let clipped = p.with_clip_rect(rect);
-        paint_radial_glow(
-            &clipped,
-            pos2(rect.right() - 48.0, rect.top() + 34.0),
-            90.0,
-            tpal.accent_primary,
-            (28.0 + 18.0 * sel + 10.0 * hov) as u8,
-        );
-        paint_radial_glow(
-            &clipped,
-            pos2(rect.right() - 22.0, rect.bottom() - 26.0),
-            74.0,
-            tpal.accent_highlight,
-            (18.0 + 14.0 * sel) as u8,
-        );
-        crate::soul_gfx::stage_widgets::paint_card_theme_ornament(
-            &clipped, rect, &tpal, elapsed,
-        );
-    }
-
-    let mut switch_clicked = resp.clicked();
-    let mut inner_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(16.0, 13.0)))
-            .layout(Layout::top_down(Align::Min)),
+    let rect = inner.response.rect;
+    let fill = palette::mix_color(
+        tp.bg_glass_strong,
+        tp.accent_primary,
+        if tp.is_light { 0.03 } else { 0.05 },
+        if tp.is_light { 244 } else { 226 },
     );
-
-    inner_ui.horizontal(|ui| {
-        let (ic_r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-        ui.painter().circle_filled(
-            ic_r.center(),
-            14.5,
-            palette::with_alpha(tpal.accent_primary, 40),
-        );
-        ui.painter().circle_stroke(
-            ic_r.center(),
-            14.5,
-            Stroke::new(1.0_f32, palette::with_alpha(tpal.accent_secondary, 155)),
-        );
-        let drew_badge = crate::ui_assets::paint_context_atlas_badge(
-            ui.ctx(),
-            ui.painter(),
-            ic_r.shrink(3.5),
-            target.badge_id(),
-            5.0,
-            Color32::WHITE,
-        );
-        if !drew_badge {
-            paint_icon(
-                ui.painter(),
-                ic_r.center(),
-                17.0,
-                icon,
-                tpal.accent_secondary,
-                elapsed,
-            );
-        }
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(
-                crate::ui_kit::bold_text(title, 14.0, tpal.text_primary),
-            );
-            ui.label(
-                RichText::new(tagline)
-                    .size(11.0)
-                    .color(tpal.accent_secondary),
-            );
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if is_active {
-                mini_badge(ui, "当前世界", tpal.accent_highlight);
-            } else if mini_chip(ui, "切换至此世界", false, tpal.accent_primary).clicked() {
-                switch_clicked = true;
-            }
-        });
-    });
-
-    inner_ui.add_space(8.0);
-    inner_ui.label(
-        RichText::new(desc)
-            .size(11.0)
-            .color(tpal.text_secondary),
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(fill),
+        Some(tp.accent_primary),
+        Some(tp.accent_primary),
+        false,
+        None,
     );
-
-    inner_ui.add_space(10.0);
-    // 4 色色板预览珠 + 资产标识
-    inner_ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("色板预览")
-                .size(11.0)
-                .color(tpal.text_muted),
-        );
-        ui.add_space(4.0);
-        for sw in swatches {
-            let (sr, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            ui.painter().circle_filled(sr.center(), 6.8, sw);
-            ui.painter().circle_stroke(
-                sr.center(),
-                6.8,
-                Stroke::new(1.0_f32, palette::with_alpha(tpal.text_primary, 130)),
-            );
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(target.as_str())
-                    .size(11.0)
-                    .monospace()
-                    .color(tpal.text_muted),
-            );
-        });
-    });
-
-    switch_clicked && !is_active
+    if tp.glass_refraction > 0.02 {
+        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, rect, &st);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════

@@ -334,6 +334,7 @@ out vec4 frag_color;
 uniform sampler2D u_blur_tex;
 uniform vec4 u_tint;        // 主题压暗/柔白基色及基础混合度
 uniform float u_vignette;   // 电影暗角强度
+uniform float u_alpha;      // 模态入场/退场整体渐进不透明度 (0.0..=1.0)
 
 void main() {
     vec3 blur_rgb = texture(u_blur_tex, clamp(v_uv, vec2(0.002), vec2(0.998))).rgb;
@@ -342,7 +343,7 @@ void main() {
     float vig = smoothstep(0.22, 0.86, dist) * u_vignette;
     float mix_k = clamp(u_tint.a + vig * 0.34, 0.0, 0.94);
     vec3 out_rgb = mix(blur_rgb, u_tint.rgb, mix_k);
-    frag_color = vec4(out_rgb, 1.0);
+    frag_color = vec4(out_rgb, clamp(u_alpha, 0.0, 1.0));
 }
 "#;
 
@@ -400,6 +401,7 @@ pub struct RackFocusUniforms {
     pub blur_tex: Option<glow::UniformLocation>,
     pub tint: Option<glow::UniformLocation>,
     pub vignette: Option<glow::UniformLocation>,
+    pub alpha: Option<glow::UniformLocation>,
 }
 
 pub struct SoulGfxPrograms {
@@ -499,6 +501,7 @@ impl SoulGfxPrograms {
             blur_tex: gl.get_uniform_location(rack_prog, "u_blur_tex"),
             tint: gl.get_uniform_location(rack_prog, "u_tint"),
             vignette: gl.get_uniform_location(rack_prog, "u_vignette"),
+            alpha: gl.get_uniform_location(rack_prog, "u_alpha"),
         };
 
         Ok(Self {

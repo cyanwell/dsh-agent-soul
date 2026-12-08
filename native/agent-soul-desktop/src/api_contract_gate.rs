@@ -1,0 +1,667 @@
+//! 跨语言（Node HTTP ↔ Rust `models.rs`）API 契约自动化测试门禁（v2.5 扩展版）。
+//!
+//! 职责：
+//! 1. **离线常态回归（`cargo test --offline` 默认必跑）**：
+//!    - 用真实非空 JSON 样本 + 显式 `null` 抗性样本校验核心 API 契约（含 `/api/health`、
+//!      `/api/status`、`/api/update/check`、`/api/update/download-status`、`/api/update/apply`、
+//!      `/api/themes`、`/api/sessions`、`/api/swarms`、`/api/committee/graph`、`/api/team/instances`），
+//!      杜绝空数组 `[]` 假绿；
+//!    - 反证 `#[serde(alias = "...")]` 在主字段与别名双键共存时触发 `duplicate field`，锁死跨语言守卫。
+//! 2. **端到端真机契约联调**：
+//!    - 当环境变量 `AGENT_SOUL_API_CONTRACT_BUNDLE` 指向 Node 真实 HTTP 采样契约包时，逐条执行
+//!      真实 `serde_json::from_str::<ExactModel>` 校验。
+
+use crate::models::{
+    AutonomyResponse, AvatarsListResponse, CleanupResponse, CommitteeGraphResponse,
+    CommitteeOverviewResponse, ConfigViewResponse, ContextHuanqiResponse, ContextVitalsResponse,
+    EventsResponse, HarnessStatusResponse, HarnessesResponse, HealthResponse, LlmModelsResponse,
+    LlmProvidersResponse, MicroRigValidateResponse, OrgansResponse, OutboxResponse,
+    PairingStatusResponse, PluginSnapshotsResponse, PluginsViewResponse, ProbeModelsResponse,
+    ProviderModelProfile, QuestionsResponse, SessionFramesResponse, SessionsListResponse,
+    SetupStatusResponse, StatusResponse, SwarmOverviewResponse, TeamInstancesResponse,
+    ThemeDeleteResponse, ThemeImportResponse, ThemePackageResponse, ThemePreparePrResponse,
+    ThemesCatalogResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
+    VitalsResponse, WakerResponse,
+};
+use serde::Deserialize;
+use std::env;
+use std::fs;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContractBundle {
+    ok: bool,
+    samples: Vec<ContractSample>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContractSample {
+    id: String,
+    route: String,
+    rust_type: String,
+    raw_json: String,
+    #[serde(default)]
+    null_stress_json: Option<String>,
+}
+
+fn deserialize_by_model_name(rust_type: &str, raw_json: &str) -> Result<(), String> {
+    macro_rules! check_type {
+        ($ty:ty) => {
+            serde_json::from_str::<$ty>(raw_json)
+                .map(|_| ())
+                .map_err(|e| format!("{rust_type}: {e}"))
+        };
+    }
+
+    match rust_type {
+        "HealthResponse" => check_type!(HealthResponse),
+        "StatusResponse" => check_type!(StatusResponse),
+        "HarnessesResponse" => check_type!(HarnessesResponse),
+        "SessionsListResponse" => check_type!(SessionsListResponse),
+        "SessionFramesResponse" => check_type!(SessionFramesResponse),
+        "EventsResponse" => check_type!(EventsResponse),
+        "OutboxResponse" => check_type!(OutboxResponse),
+        "QuestionsResponse" => check_type!(QuestionsResponse),
+        "WakerResponse" => check_type!(WakerResponse),
+        "ConfigViewResponse" => check_type!(ConfigViewResponse),
+        "LlmProvidersResponse" => check_type!(LlmProvidersResponse),
+        "LlmModelsResponse" => check_type!(LlmModelsResponse),
+        "SetupStatusResponse" => check_type!(SetupStatusResponse),
+        "PairingStatusResponse" => check_type!(PairingStatusResponse),
+        "AvatarsListResponse" => check_type!(AvatarsListResponse),
+        "VitalsResponse" => check_type!(VitalsResponse),
+        "OrgansResponse" => check_type!(OrgansResponse),
+        "AutonomyResponse" => check_type!(AutonomyResponse),
+        "CleanupResponse" => check_type!(CleanupResponse),
+        "PluginsViewResponse" => check_type!(PluginsViewResponse),
+        "PluginSnapshotsResponse" => check_type!(PluginSnapshotsResponse),
+        "HarnessStatusResponse" => check_type!(HarnessStatusResponse),
+        "SwarmOverviewResponse" => check_type!(SwarmOverviewResponse),
+        "CommitteeOverviewResponse" => check_type!(CommitteeOverviewResponse),
+        "CommitteeGraphResponse" => check_type!(CommitteeGraphResponse),
+        "TeamInstancesResponse" => check_type!(TeamInstancesResponse),
+        "ThemesCatalogResponse" => check_type!(ThemesCatalogResponse),
+        "ProviderModelProfile" => check_type!(ProviderModelProfile),
+        "ProbeModelsResponse" => check_type!(ProbeModelsResponse),
+        "ContextVitalsResponse" => check_type!(ContextVitalsResponse),
+        "ContextHuanqiResponse" => check_type!(ContextHuanqiResponse),
+        "ThemePackageResponse" => check_type!(ThemePackageResponse),
+        "ThemeImportResponse" => check_type!(ThemeImportResponse),
+        "ThemePreparePrResponse" => check_type!(ThemePreparePrResponse),
+        "MicroRigValidateResponse" => check_type!(MicroRigValidateResponse),
+        "ThemeDeleteResponse" => check_type!(ThemeDeleteResponse),
+        "UpdateCheckResponse" => check_type!(UpdateCheckResponse),
+        "UpdateDownloadStatus" => check_type!(UpdateDownloadStatus),
+        "UpdateApplyResponse" => check_type!(UpdateApplyResponse),
+        other => Err(format!(
+            "unregistered contract rustType '{other}' in api_contract_gate.rs"
+        )),
+    }
+}
+
+#[test]
+fn api_contract_gate_offline_core_v25_and_null_resilience() {
+    // 1. /api/health（含 kernel / federation / control / 显式 null 字段）
+    let health_json = r#"{
+        "ok": true,
+        "service": "agent-soul",
+        "version": "2.5.0",
+        "pid": 14820,
+        "port": 7310,
+        "kernel": {
+            "available": true,
+            "ready": true,
+            "pid": 14901,
+            "port": 7311,
+            "rssMB": 42.5,
+            "sessions": 18,
+            "rows": 32410,
+            "built": true,
+            "building": false,
+            "lastError": null
+        },
+        "federation": { "peers": 3, "online": 2 },
+        "llmReady": true,
+        "llmUsable": true,
+        "llmLastError": null,
+        "model": "deepseek-chat",
+        "sessions": 18,
+        "control": {
+            "ok": true,
+            "hostCount": 1,
+            "hosts": [{ "id": "h1", "host": "antigravity", "caps": ["exec", "memory"] }]
+        }
+    }"#;
+    let health: HealthResponse =
+        serde_json::from_str(health_json).expect("/api/health contract parse");
+    assert!(health.ok);
+    assert_eq!(health.kernel.as_ref().and_then(|k| k.rows), Some(32410));
+    assert_eq!(health.federation.as_ref().map(|f| f.online), Some(2));
+
+    // 2. /api/status（含六层指标与 Capability 超长值）
+    let status_json = r#"{
+        "at": "2026-12-08T16:30:00Z",
+        "tookMs": 12,
+        "core": { "pid": 14820, "uptimeSec": 3620, "node": "v22.22.2", "port": 7310, "rssMB": 128.4 },
+        "watermarks": {
+            "lead": { "ok": true, "pct": 34.5, "used": 69000, "window": 200000, "source": "live" },
+            "active": { "ok": true, "count": 2, "scanned": 12, "top": { "title": "v2.5 更新联调", "pct": 34.5 } },
+            "mirror": null
+        },
+        "layers": {
+            "capability": {
+                "key": "capability",
+                "name": "Capability",
+                "level": "ok",
+                "ms": 4,
+                "note": "动态工具总线健康",
+                "items": [
+                    { "label": "动态工具", "value": "tool_a, tool_b, tool_c", "unit": "", "na": false, "why": null, "sub": "已注册 3 项" }
+                ]
+            }
+        }
+    }"#;
+    let status: StatusResponse =
+        serde_json::from_str(status_json).expect("/api/status contract parse");
+    assert_eq!(status.layers.len(), 1);
+    assert_eq!(status.layers["capability"].items.len(), 1);
+
+    // 3. /api/update/check（正常 + 显式 null 抗性）
+    let update_check_json = r#"{
+        "ok": true,
+        "hasUpdate": true,
+        "currentVersion": "2.4.3",
+        "latestVersion": "2.5.0",
+        "tagName": "v2.5.0",
+        "publishedAt": "2026-12-08T16:00:00Z",
+        "releaseUrl": "https://github.com/agentsoul/agent-soul/releases/tag/v2.5.0",
+        "releaseName": "AgentSoul v2.5.0",
+        "highlights": ["星系退役与灵境遥测无损迁移", "无痛热更新支持"],
+        "notes": null,
+        "assets": [
+            { "kind": "portable", "name": "AgentSoul-2.5.0-win-x64.zip", "url": "https://example.com/a.zip", "size": 24000000, "sha256": "abc123", "recommended": true }
+        ],
+        "recommendedAssetKind": "auto",
+        "cached": false,
+        "checkedAt": "2026-12-08T16:35:00Z",
+        "error": null
+    }"#;
+    let upd_check: UpdateCheckResponse =
+        serde_json::from_str(update_check_json).expect("/api/update/check contract parse");
+    assert!(upd_check.ok && upd_check.has_update && upd_check.latest_version == "2.5.0");
+    assert_eq!(upd_check.highlights.len(), 2);
+    assert_eq!(upd_check.assets.len(), 1);
+
+    let update_check_nulls = r#"{"ok":true,"hasUpdate":false,"currentVersion":null,"latestVersion":null,"highlights":null,"assets":null,"error":null}"#;
+    let upd_null: UpdateCheckResponse =
+        serde_json::from_str(update_check_nulls).expect("/api/update/check null resilience");
+    assert!(upd_null.ok && !upd_null.has_update);
+
+    // 4. /api/update/download-status & /api/update/apply
+    let dl_json = r#"{
+        "ok": true,
+        "state": "downloading",
+        "version": "2.5.0",
+        "assetKind": "auto",
+        "assetName": "AgentSoul-2.5.0-win-x64.zip",
+        "filePath": null,
+        "downloadedBytes": 10000000,
+        "totalBytes": 20000000,
+        "progressPct": 50.0,
+        "sha256Verified": null,
+        "error": null
+    }"#;
+    let dl: UpdateDownloadStatus =
+        serde_json::from_str(dl_json).expect("/api/update/download-status contract parse");
+    assert!(dl.ok && dl.is_active());
+    assert!((dl.effective_pct() - 50.0).abs() < 0.01);
+
+    let apply_json = r#"{
+        "ok": true,
+        "mode": "in_place",
+        "version": "2.5.0",
+        "launched": true,
+        "shouldExitDesktop": true,
+        "targetPath": "C:\\ProgramData\\AgentSoul\\updates\\AgentSoul-2.5.0.zip",
+        "message": "更新程序已拉起",
+        "error": null
+    }"#;
+    let apply: UpdateApplyResponse =
+        serde_json::from_str(apply_json).expect("/api/update/apply contract parse");
+    assert!(apply.ok && apply.should_exit_desktop);
+
+    // 5. /api/themes
+    let themes_json = r#"{
+        "ok": true,
+        "state": {
+            "activeThemeId": "obsidian_prism",
+            "overrides": { "backdropMode": "image", "backdropOpacity": 0.9, "syncAvatarOnThemeChange": true },
+            "updatedAt": null
+        },
+        "themes": [{ "id": "obsidian_prism", "name": "玄曜棱镜" }],
+        "error": null
+    }"#;
+    let themes: ThemesCatalogResponse =
+        serde_json::from_str(themes_json).expect("/api/themes contract parse");
+    assert!(themes.ok && themes.themes.len() == 1);
+
+    // 6. 非空会话列表 / Swarm / Committee / TeamInstances + 显式 null 字段
+    let sessions_json = r#"{
+        "ok": true,
+        "sessions": [
+            {
+                "id": "s_contract_1",
+                "title": "Contract Session",
+                "cwd": null,
+                "preset": "default",
+                "frames": 2,
+                "bytes": 512,
+                "archived": false,
+                "updatedAt": null
+            }
+        ],
+        "error": null
+    }"#;
+    let parsed_sessions: SessionsListResponse =
+        serde_json::from_str(sessions_json).expect("SessionsListResponse with explicit nulls");
+    assert_eq!(parsed_sessions.sessions.len(), 1);
+    assert_eq!(parsed_sessions.sessions[0].id, "s_contract_1");
+
+    let swarm_json = r#"{
+        "ok": true,
+        "hosts": {},
+        "swarms": [
+            {
+                "id": "sw_contract_1",
+                "title": "Contract Swarm",
+                "status": "active",
+                "membersCount": 2,
+                "workingCount": 0,
+                "queuedCount": 0,
+                "boardSeq": 3,
+                "openAttentions": 0
+            }
+        ],
+        "error": null
+    }"#;
+    let parsed_swarm: SwarmOverviewResponse =
+        serde_json::from_str(swarm_json).expect("SwarmOverviewResponse with explicit nulls");
+    assert_eq!(parsed_swarm.swarms.len(), 1);
+
+    let graph_json = r#"{
+        "ok": true,
+        "rev": 7,
+        "generatedAt": null,
+        "stateMachine": { "current": "REVIEWING", "states": ["CONVENED", "REVIEWING"] },
+        "committee": {
+            "committeeId": "cm_contract_1",
+            "topic": "Contract Verification",
+            "phase": "REVIEWING"
+        },
+        "discussion": null,
+        "sessions": [
+            {
+                "key": "member-a",
+                "alias": "M1",
+                "role": "architect",
+                "status": "waiting"
+            }
+        ],
+        "dag": null,
+        "forensic": null,
+        "board": [],
+        "attentions": [],
+        "hosts": {},
+        "error": null
+    }"#;
+    let parsed_graph: CommitteeGraphResponse =
+        serde_json::from_str(graph_json).expect("CommitteeGraphResponse with explicit nulls");
+    assert_eq!(parsed_graph.rev, "7");
+    assert_eq!(parsed_graph.sessions.len(), 1);
+
+    let team_json = r#"{
+        "ok": true,
+        "instances": [{
+            "kind": "swarm",
+            "id": "sw-1",
+            "title": "Wave 1",
+            "status": "running",
+            "membersCount": 2,
+            "workingCount": 1,
+            "workers": [{
+                "name": "desktop-eng",
+                "role": "rust",
+                "status": "working"
+            }]
+        }]
+    }"#;
+    let team: TeamInstancesResponse =
+        serde_json::from_str(team_json).expect("/api/team/instances contract parse");
+    assert!(team.ok && team.instances.len() == 1);
+}
+
+#[test]
+fn api_contract_gate_wave2_wave4_models_vitals_themes_and_microrig() {
+    // 1. ProviderModelProfile + ProbeModelsResponse + LlmProvidersResponse.modelProfiles
+    let probe_json = r#"{
+        "ok": true,
+        "models": ["claude-sonnet-4", "deepseek-chat"],
+        "modelProfiles": [
+            {
+                "id": "claude-sonnet-4",
+                "label": "Claude Sonnet 4",
+                "inputModalities": ["text", "image"],
+                "supportsVision": true,
+                "contextWindow": 200000,
+                "contextWindowSource": "upstream",
+                "maxTokens": 16384,
+                "supportsReasoning": true,
+                "reasoningEfforts": ["low", "medium", "high", "max"],
+                "defaultReasoningEffort": "medium",
+                "disableThinkingCompat": false,
+                "hasCustomOverride": true
+            }
+        ],
+        "count": 2,
+        "endpoint": "https://api.example.com/v1/models"
+    }"#;
+    let probe: ProbeModelsResponse =
+        serde_json::from_str(probe_json).expect("/api/llm/probe-models contract parse");
+    assert!(probe.ok && probe.count == 2 && probe.model_profiles.len() == 1);
+    let p0: &ProviderModelProfile = &probe.model_profiles[0];
+    assert!(p0.effective_supports_vision());
+    assert_eq!(p0.context_window, 200_000);
+    assert_eq!(p0.max_tokens, 16_384);
+    assert_eq!(p0.default_reasoning_effort, "medium");
+
+    // 2. ContextVitalsResponse & ContextHuanqiResponse (提案 C)
+    let vitals_json = r#"{
+        "ok": true,
+        "sessionId": "sess-vitals-1",
+        "model": "deepseek-chat",
+        "contextWindowSource": "upstream",
+        "estimatedTokens": 44200,
+        "windowTokens": 131072,
+        "frameCount": 18,
+        "maxFrames": 60,
+        "usageRatio": 0.3372,
+        "watermark": { "warn": 0.55, "alert": 0.75, "emergency": 0.90, "compact": 0.72 },
+        "level": "ok"
+    }"#;
+    let vitals: ContextVitalsResponse =
+        serde_json::from_str(vitals_json).expect("/api/context/vitals contract parse");
+    assert!(vitals.ok && vitals.level == "ok");
+    assert_eq!(vitals.window_tokens, 131_072);
+    assert!((vitals.watermark.compact - 0.72).abs() < 1e-6);
+
+    let huanqi_json = r#"{
+        "ok": true,
+        "sessionId": "sess-vitals-1",
+        "compacted": true,
+        "droppedFrames": 10,
+        "keptFrames": 8,
+        "beforeTokens": 98000,
+        "afterTokens": 32000,
+        "summary": "已压缩早期探索帧"
+    }"#;
+    let huanqi: ContextHuanqiResponse =
+        serde_json::from_str(huanqi_json).expect("/api/context/huanqi contract parse");
+    assert!(huanqi.ok && huanqi.compacted && huanqi.dropped_frames == 10);
+
+    // 3. ThemePackageResponse / ThemeImportResponse / ThemePreparePrResponse / ThemeDeleteResponse (Wave 4 · Track 5)
+    let pkg_json = r#"{
+        "ok": true,
+        "id": "aurora-custom",
+        "filePath": "C:\\ProgramData\\AgentSoul\\themes\\aurora-custom.soultheme",
+        "fileName": "aurora-custom.soultheme",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sizeBytes": 14820,
+        "maxPrBytes": 2097152,
+        "prEligible": true,
+        "prHint": "符合 <=2MB PR 门禁",
+        "wcag": { "pass": true, "level": "AA", "minRatio": 7.12 }
+    }"#;
+    let pkg: ThemePackageResponse =
+        serde_json::from_str(pkg_json).expect("/api/themes/package contract parse");
+    assert!(pkg.ok && pkg.pr_eligible && pkg.size_bytes == 14_820);
+
+    let pr_json = r#"{
+        "ok": true,
+        "id": "aurora-custom",
+        "submissionDir": "D:\\AI\\data\\pr\\aurora-custom",
+        "themeDir": "D:\\AI\\data\\pr\\aurora-custom\\themes\\aurora-custom",
+        "prTemplatePath": "D:\\AI\\data\\pr\\aurora-custom\\PR_BODY.md",
+        "files": ["manifest.json", "PR_BODY.md"],
+        "sizeBytes": 14820,
+        "withinGitLimit": true,
+        "wcag": { "pass": true },
+        "prTitle": "feat(themes): add community theme aurora-custom",
+        "prBody": "WCAG AA verified",
+        "githubPrUrl": "https://github.com/example/agent-soul/compare/v4main...feat-theme-aurora-custom",
+        "ghCommand": "gh pr create --base v4main --title \"feat(themes): add aurora-custom\""
+    }"#;
+    let pr: ThemePreparePrResponse =
+        serde_json::from_str(pr_json).expect("/api/themes/prepare-pr contract parse");
+    assert!(pr.ok && pr.within_git_limit && pr.files.len() == 2);
+
+    let imp_json = r#"{
+        "ok": true,
+        "id": "aurora-custom",
+        "themes": [{ "id": "aurora-custom", "name": "极光定制", "builtin": false }]
+    }"#;
+    let imp: ThemeImportResponse =
+        serde_json::from_str(imp_json).expect("/api/themes/import contract parse");
+    assert!(imp.ok && imp.id == "aurora-custom" && imp.themes.len() == 1);
+
+    let del_json = r#"{"ok": true, "id": "aurora-custom", "deleted": true, "themes": []}"#;
+    let del: ThemeDeleteResponse =
+        serde_json::from_str(del_json).expect("DELETE /api/themes/:id contract parse");
+    assert!(del.ok && del.deleted);
+
+    // 4. MicroRigValidateResponse (提案 D)
+    let mr_json = r#"{
+        "ok": true,
+        "fileName": "starcat.microrig",
+        "sizeBytes": 3145728,
+        "formatVersion": 4,
+        "schemaVersion": 2,
+        "crcVerified": true,
+        "blobCount": 18,
+        "poseCount": 4,
+        "poses": ["idle", "happy", "think", "alert"],
+        "transitionClipCount": 12,
+        "privacyClean": true,
+        "requiresExternalHosting": true
+    }"#;
+    let mr: MicroRigValidateResponse =
+        serde_json::from_str(mr_json).expect("/api/themes/validate-microrig contract parse");
+    assert!(mr.ok && mr.crc_verified && mr.privacy_clean && mr.requires_external_hosting);
+    assert_eq!(mr.pose_count, 4);
+    assert_eq!(mr.transition_clip_count, 12);
+
+    // 5. 辅助函数与工坊 Manifest 生成验证
+    assert_eq!(
+        crate::settings_panel::parse_token_shorthand("256K"),
+        Some(262_144)
+    );
+    assert_eq!(
+        crate::settings_panel::parse_token_shorthand("1M"),
+        Some(1_048_576)
+    );
+    assert_eq!(crate::settings_panel::format_token_shorthand(131_072), "128K");
+
+    let draft = crate::theme_center::ThemeWorkshopDraft::default();
+    let mf = draft.build_manifest_value();
+    assert_eq!(mf["schema"], "agentsoul.theme/v1");
+    assert!(mf.pointer("/tokens/surface/canvas").is_some());
+    assert!(mf.pointer("/tokens/text/primary").is_some());
+    assert!(mf.pointer("/tokens/accent/primary").is_some());
+    assert!(draft.wcag_preview().is_some());
+}
+
+#[test]
+fn api_contract_gate_alias_duplicate_field_hazard_proof() {
+    #[derive(Debug, Deserialize)]
+    struct AliasProbe {
+        #[serde(default, alias = "id")]
+        name: String,
+    }
+
+    let ok_name: AliasProbe = serde_json::from_str(r#"{"name":"worker-a"}"#).unwrap();
+    assert_eq!(ok_name.name, "worker-a");
+    let ok_id: AliasProbe = serde_json::from_str(r#"{"id":"worker-a"}"#).unwrap();
+    assert_eq!(ok_id.name, "worker-a");
+
+    // 反证：主字段与 #[serde(alias)] 同键并存必定触发 duplicate field
+    let err = serde_json::from_str::<AliasProbe>(r#"{"name":"worker-a","id":"worker-a"}"#)
+        .expect_err("coexisting canonical key and serde alias must fail deserialization");
+    assert!(
+        err.to_string().contains("duplicate field"),
+        "expected duplicate field error, got: {err}"
+    );
+}
+
+#[test]
+fn api_contract_gate_verify_live_node_bundle_if_provided() {
+    let Ok(bundle_path) = env::var("AGENT_SOUL_API_CONTRACT_BUNDLE") else {
+        return;
+    };
+    let trimmed = bundle_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let raw = fs::read_to_string(trimmed).unwrap_or_else(|e| {
+        panic!("failed to read AGENT_SOUL_API_CONTRACT_BUNDLE ({trimmed}): {e}")
+    });
+    let bundle: ContractBundle = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("invalid contract bundle JSON ({trimmed}): {e}"));
+    assert!(
+        bundle.ok,
+        "Node side contract sampling reported errors before Rust verification"
+    );
+
+    let mut failures = Vec::new();
+    for sample in &bundle.samples {
+        if let Err(err) = deserialize_by_model_name(&sample.rust_type, &sample.raw_json) {
+            let preview: String = sample.raw_json.chars().take(240).collect();
+            failures.push(format!(
+                "[RAW] id={} route={} -> {} | body_head={}",
+                sample.id, sample.route, err, preview
+            ));
+        }
+        if let Some(ref null_json) = sample.null_stress_json {
+            if let Err(err) = deserialize_by_model_name(&sample.rust_type, null_json) {
+                failures.push(format!(
+                    "[NULL_STRESS] id={} route={} -> {}",
+                    sample.id, sample.route, err
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Cross-language API contract deserialization failed ({} failures):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn api_contract_gate_aurabot_rust_v25_routes() {
+    use crate::aurabot_ui::{
+        AurabotLogEntry, AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus,
+        AurabotSimulateResult, AurabotUsageSummaryView,
+    };
+
+    // 1. /api/aurabot/rust/status & /aurabot/api/status
+    let status_json = r#"{
+        "ok": true,
+        "engine": "rust-v2.5",
+        "version": "0.1.0",
+        "enabled": true,
+        "dryRun": false,
+        "online": true,
+        "mode": "standby",
+        "gateway": "onebot",
+        "botQq": "1000000001",
+        "allowedGroupsCount": 2,
+        "activeSessions": 3,
+        "outboxDepth": 1,
+        "snowlumaRunning": true,
+        "snowlumaAttached": true,
+        "titleFilterStats": { "blocked": 12, "allowedAt": 2, "cachedEntries": 8 },
+        "usage": {
+            "totalCalls": 15,
+            "promptTokens": 12400,
+            "completionTokens": 3100,
+            "cachedTokens": 5000,
+            "totalTokens": 15500,
+            "totalCostUsd": 0.0185
+        }
+    }"#;
+    let st: AurabotRustStatus =
+        serde_json::from_str(status_json).expect("AurabotRustStatus contract");
+    assert!(st.is_rust_engine());
+    assert_eq!(st.outbox_depth, 1);
+    assert_eq!(st.title_filter_stats.blocked, 12);
+
+    // 2. /api/aurabot/rust/api/config（脱敏配置，物理不含明文密钥）
+    let cfg_json = r#"{
+        "enabled": true,
+        "dryRun": false,
+        "botQq": "1000000001",
+        "ownerQq": "1000000002",
+        "ownerName": "主人",
+        "gateway": "snowluma",
+        "allow": { "private": ["1000000002"], "groups": ["800000001"] },
+        "onebot": { "httpUrl": "http://127.0.0.1:3002", "wsUrl": "ws://127.0.0.1:3003/", "accessTokenSet": true, "timeoutMs": 30000 },
+        "snowluma": { "autoStart": true, "webuiPort": 5099, "webuiPasswordSet": true, "autoAttach": true, "httpTokenSet": true, "wsTokenSet": true },
+        "compactionThreshold": 0.82,
+        "group": { "engageSec": 0, "quietHours": [23, 7], "interjectChance": 0.02, "minRelevance": 0.92 },
+        "titleFilter": { "enabled": true, "title": "鱼", "allAllowedGroups": true, "allowAt": true, "atCooldownSec": 300, "groupAtCooldownSec": 180 },
+        "imageGen": { "enabled": true, "provider": "codex", "apiKeySet": true, "ownerOnly": false, "groupCooldownSec": 300 }
+    }"#;
+    let pub_cfg: AurabotPublicConfigView =
+        serde_json::from_str(cfg_json).expect("AurabotPublicConfigView contract");
+    assert!(pub_cfg.onebot.access_token_set);
+    assert_eq!(pub_cfg.group.engage_sec, 0);
+    assert_eq!(pub_cfg.title_filter.at_cooldown_sec, 300);
+    assert_eq!(pub_cfg.image_gen.group_cooldown_sec, 300);
+
+    // 3. /api/aurabot/rust/api/simulate
+    let sim_json = r#"{
+        "ok": true,
+        "groupId": "800000001",
+        "relevance": 0.75,
+        "reply": true,
+        "mode": "must",
+        "reason": "被 @",
+        "cleanedReplyPreview": "晚上好呀"
+    }"#;
+    let sim: AurabotSimulateResult =
+        serde_json::from_str(sim_json).expect("AurabotSimulateResult contract");
+    assert!(sim.reply);
+    assert_eq!(sim.cleaned_reply_preview.as_deref(), Some("晚上好呀"));
+
+    // 4. /api/aurabot/rust/api/personas, /logs, /usage
+    let personas: Vec<AurabotPersonaView> = serde_json::from_str(
+        r#"[{"id":"assistant","name":"小鲸","tags":["温和"],"body":"我是小鲸","chars":4}]"#,
+    )
+    .expect("AurabotPersonaView contract");
+    assert_eq!(personas.len(), 1);
+
+    let logs: Vec<AurabotLogEntry> = serde_json::from_str(
+        r#"[{"id":1,"chatId":"group:800000001","senderId":"1000000002","senderName":"主人","role":"user","content":"你好","createdAtMs":1700000000000}]"#,
+    )
+    .expect("AurabotLogEntry contract");
+    assert_eq!(logs[0].sender_name, "主人");
+
+    let usage: AurabotUsageSummaryView = serde_json::from_str(
+        r#"{"totalCalls":5,"promptTokens":2000,"completionTokens":500,"cachedTokens":800,"totalTokens":2500,"totalCostUsd":0.004}"#,
+    )
+    .expect("AurabotUsageSummaryView contract");
+    assert_eq!(usage.total_tokens, 2500);
+}

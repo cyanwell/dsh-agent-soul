@@ -90,22 +90,30 @@ export const DEFAULTS = {
     apiKey: '',
     apiKeyRef: '',                 // env:NAME / dpapi:<providerId>；解析结果只留在内存
     model: 'deepseek-chat',
+    contextWindow: null,           // null = 自动拉取上游上下文窗口（获取不到时按预设或默认 1M）；填正整数则强制覆盖当前模型有效窗口
+    modelWindows: {},              // 可选按模型手动覆盖映射：{ 'provider/model' | 'model': contextWindow }
     maxTokens: 4096,
     temperature: 0.7,
-    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, maxTokens, temperature } }
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, modelOverrides, contextWindow, maxTokens, temperature } }
     providers: {},
   },
 
-  // 上下文：不做压缩，只按「最近 N 帧」截断（索引不参与上下文组装）
+  // 上下文与换气压缩预算（单一真相源，支持用户自定义调节）
   context: {
     maxFrames: 60,
-    // ★ 2026-11-11：按 token 的上下文预算（v4 自己的「裁剪」，对应 DSH 的 ACP/pruner）。
-    //   40,000 是这么定的：deepseek-chat 窗口 64K，人格约 15K token（33,262 字符 / 2.2），
-    //   再留 8K 给输出 —— 剩下的给历史。**宁可折得早，不要等到报错才折。**
     maxTokens: 40000,
-    // 尾部强制保留的帧数：最近的对话是它正在做的事，不能被折。
-    keepTailFrames: 10,
-    windowTokens: 1048576,         // 水位百分比的分母
+    budgetRatio: 0.80,
+    safetyMargin: 4096,
+    // 尾部强制保留的帧数（统一为 12，消除历史 10/12 漂移）
+    keepTailFrames: 12,
+    compactWatermarkRatio: 0.72,   // 触发自动压缩水位占比
+    compactRatio: 0.50,            // 单次检查点压缩比例（0.2..0.85）
+    windowTokens: 1048576,         // 兜底窗口分母（运行期优先用当前模型有效窗口）
+    watermark: {
+      warn: 0.45,
+      alert: 0.60,
+      emergency: 0.80,
+    },
   },
 
   // 人格层：指向书房或任意 markdown
@@ -183,16 +191,26 @@ export const DEFAULTS = {
 
   // 器官
   organs: {
-    huanqi: { enabled: true, stallThreshold: 3 },
+    huanqi: {
+      enabled: true,
+      stallThreshold: 3,
+      containmentMin: 0.85,
+      autoPatrolMinutes: 30,
+    },
     // ★ 2026-11-07：数值抄自 organs/degradation.mjs 的 DEFAULT（那是没人配置时的兜底）。
     //   两处必须同值 —— 面板要显示「默认是几」，那个数只能有一个口径。
-    //   ★ 四项都是「拍的」，还没被真实数据标定过（理由写在 degradation.mjs 的注释里）。
     degradation: {
       lowOutputTokens: 24,       // 产出 ≤ 它算「低」：一句中文回答约 10–20 token
       sameTurnGrowthMin: 8000,   // 同一轮里涨这么多，才算「在往里塞东西」
       watchAt: 2,                // 几分进 watch
       interveneAt: 4,            // 几分进 intervene
+      breakZeroStreak: 3,        // 连续 0 产出熔断阈值
     },
+  },
+
+  // 换气过程守卫（流式推理复读熔断）
+  huanqi: {
+    processGuard: true,
   },
 
   // 自主循环——★ 默认关着。要它自己动，得明确打开
@@ -205,6 +223,7 @@ export const DEFAULTS = {
     //   显式填写 = 固定覆盖。两者都不新建 autonomy 容器。
     targetSession: null,
     idleThresholdMinutes: 15,
+    warmupMinutes: 5,
     // ★ 2026-11-11（开发者定 8）：这里和 organs/autonomy.mjs 的 DEFAULT_AUTONOMY 是**两处默认值** ——
     //   实测踩到：那边改成 8，配置里没写，界面仍显示 /24。因为运行时读的是**这一份**。
     //   **同一个数写两遍，早晚有一处是旧的。** 改这两处要一起改；更好的做法是让 config.mjs 引用
@@ -215,10 +234,11 @@ export const DEFAULTS = {
     hostMutationPolicy: 'read-only-proposal', // 跨宿主安全红线：禁止无人值守自动改宿主源码或重启宿主
   },
 
-  // 内置 Aurabot Native（完整灵魂内置能力，可显式 enabled:false 关闭）
+  // 内置 Aurabot Native（完整灵魂内置能力，可显式 enabled:false 关闭；engine 支持 rust | auto | node）
   aurabot: {
     enabled: true,
     runtime: 'native',
+    engine: 'auto',
   },
 
   // 原生 Rust 内核（高性能索引 / 搜索 / 诊断 / 扫描）
@@ -300,6 +320,7 @@ export const DEFAULTS = {
   //   · autoMigrateJsonl: true   —— 发现尚未迁移的历史 JSONL 时允许按迁移引擎无损导入并退役为只读归档；
   //   · readonly: false          —— 下游部署可显式置 true 表达全只读态，默认 false 零破坏。
   ledger: {
+    enabled: true,
     backend: 'sqlite',
     autoMigrateJsonl: true,
     readonly: false,

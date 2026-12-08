@@ -80,8 +80,8 @@ export function isTestArtifact(rel) {
   return /-selftest\.mjs$/i.test(norm) || /\.test\.mjs$/i.test(norm) || /(^|\/)tools\/fixtures\//i.test(norm);
 }
 
-/** 运行时本体：整树打包的目录（完整单包，含 src/aurabot/ 与 bin/agent-soul-kernel.exe）。 */
-export const PAYLOAD_TREES = Object.freeze(['src', 'sql', 'seed', 'bin']);
+/** 运行时本体：整树打包的目录（完整单包，含 src/aurabot/、bin/agent-soul-kernel.exe 与顶层官方 themes/ 社区主题库）。 */
+export const PAYLOAD_TREES = Object.freeze(['src', 'sql', 'seed', 'bin', 'themes']);
 
 /**
  * 使用者要自己跑的命令行工具（文档 / howToFix / 迁移说明点名的）。
