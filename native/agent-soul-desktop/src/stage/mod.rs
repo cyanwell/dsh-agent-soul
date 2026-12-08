@@ -46,7 +46,8 @@ pub use gl_common::{compute_grounded_contain_rect, glow, StageGlStateGuard, Stag
 pub use micro_motion::{
     pack_microrig_container, unpack_microrig_container, MicroHitRegion, MicroMotionActor,
     MicroRigManifest, PoseVariantSpec, RoiPatchRole, RoiPatchSpec, SecondOrderSpring2D,
-    SpringAppendageSpec, GRID_COLS, GRID_ROWS, MICRORIG_MAGIC, POSE_CROSSFADE_DURATION_SEC,
+    SpringAppendageSpec, TransitionClipSpec, GRID_COLS, GRID_ROWS, MAX_BLOB_COUNT, MICRORIG_MAGIC,
+    POSE_CROSSFADE_DURATION_SEC,
 };
 pub use soulrig_actor::SoulRigStageActor;
 
@@ -1060,7 +1061,7 @@ mod tests {
     }
 
     #[test]
-    fn test_gemini_starcat_bundled_microrig_v3_loads_and_crossfades() {
+    fn test_gemini_starcat_bundled_microrig_v4_loads_and_plays_clips() {
         let v22_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
             .join("v22");
@@ -1068,9 +1069,26 @@ mod tests {
         let rig_file = starcat_dir.join("gemini-starcat.microrig");
         assert!(
             rig_file.is_file(),
-            "bundled Gemini Starcat MicroRig v3 asset must exist at {}",
+            "bundled Gemini Starcat MicroRig v4 asset must exist at {}",
             rig_file.display()
         );
+
+        // Verify direct container load exposes all 6 poses & 12 directional one-shot clips
+        let mut actor = MicroMotionActor::load_from_container(&rig_file)
+            .expect("bundled gemini-starcat.microrig v4 should load cleanly");
+        assert_eq!(actor.pose_variant_count(), 6);
+        assert_eq!(actor.transition_clip_count(), 12);
+        actor.step(&StageAffectiveInput {
+            frame_id: 1,
+            dt: 1.0 / 24.0,
+            action: Live2DAction::Happy,
+            ..Default::default()
+        });
+        assert!(
+            actor.is_playing_transition_clip(),
+            "switching Idle -> Happy must enter bundled one-shot transition clip playback"
+        );
+        assert!(actor.active_clip_frame_index().is_some());
 
         let mut ctrl = StageController::new(false);
         let kind = ctrl
@@ -1079,7 +1097,7 @@ mod tests {
         assert_eq!(
             kind,
             ActorKind::MicroRig,
-            "Gemini Starcat theme should load as MicroRig v3 multi-pose actor"
+            "Gemini Starcat theme should load as MicroRig v4 one-shot actor"
         );
         assert_eq!(
             ctrl.active_source_path()

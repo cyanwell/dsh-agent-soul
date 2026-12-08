@@ -35,10 +35,16 @@ use crate::live2d::Live2DAction;
 pub const MICRORIG_MAGIC: &[u8; 8] = b"MICRORIG";
 /// `.microrig` 单文件容器版本。
 pub const MICRORIG_CONTAINER_VERSION: u16 = 1;
+/// `.microrig` 单文件容器最大图像块数量（v4 提升至 1024 以支持 6 姿势双向过渡帧）。
+pub const MAX_BLOB_COUNT: usize = 1024;
 /// 单张图像或容器最大安全体积（64 MiB）。
 const MAX_MICRORIG_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// 清单 JSON 最大安全体积（1 MiB）。
 const MAX_MANIFEST_JSON_BYTES: u64 = 1024 * 1024;
+/// OpenGL 单槽流式过渡帧纹理保留键名（避免与静态贴图键冲突）。
+const CLIP_STREAM_TEX_KEY: &str = "__microrig_clip_stream__";
+/// 过渡动画切片首尾无缝交接羽化帧数。
+const CLIP_SEAM_FEATHER_FRAMES: f32 = 2.0;
 
 /// 主立绘呼吸视差网格列数（12 列 -> 13 列顶点）。
 pub const GRID_COLS: usize = 12;
@@ -86,6 +92,16 @@ fn default_parallax_scale() -> f32 {
 }
 fn default_tip_dir() -> [f32; 2] {
     [0.0, 1.0]
+}
+fn default_clip_fps() -> f32 {
+    24.0
+}
+fn sanitize_clip_fps(fps: f32) -> f32 {
+    if fps.is_finite() && fps > 0.0 {
+        fps.clamp(1.0, 120.0)
+    } else {
+        default_clip_fps()
+    }
 }
 
 /// 局部差分 ROI 贴片语义角色（v2 扩展：支持眼白衬底、左右追视虹膜与半闭眼柔化）。
@@ -154,7 +170,15 @@ pub struct SpringAppendageSpec {
     pub z_order: i32,
 }
 
-/// 多姿势差分变体定义（Visual Novel / 二游差分立绘平滑交叉淡入淡出）。
+/// 过渡动画切片定义（MicroRig v4：进入/退出动作的单次 WebP/PNG 序列帧）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TransitionClipSpec {
+    #[serde(default = "default_clip_fps")]
+    pub fps: f32,
+    pub frames: Vec<String>,
+}
+
+/// 多姿势差分变体定义（Visual Novel / 二游差分立绘平滑交叉淡入淡出 + v4 过渡动画切片）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PoseVariantSpec {
     pub id: String,
@@ -167,6 +191,12 @@ pub struct PoseVariantSpec {
     /// 可选关联动作 ID（如 `"wink_playful"`, `"shy_fidget"`, `"wave_hello"`, `"butterfly_twirl"`）
     #[serde(default, alias = "motionIds")]
     pub motion_ids: Vec<String>,
+    /// 可选进入动作过渡切片（Idle -> Pose）
+    #[serde(default, alias = "enterClip")]
+    pub enter_clip: Option<TransitionClipSpec>,
+    /// 可选退出动作过渡切片（Pose -> Idle；缺省时自动倒放 `enter_clip`）
+    #[serde(default, alias = "exitClip")]
+    pub exit_clip: Option<TransitionClipSpec>,
 }
 
 /// 归一化触控交互热点。
@@ -339,6 +369,16 @@ fn validate_manifest_asset_paths(manifest: &MicroRigManifest) -> Result<(), Stri
     }
     for pose in &manifest.pose_variants {
         validate_microrig_rel_path(&pose.image)?;
+        if let Some(clip) = &pose.enter_clip {
+            for frame_path in &clip.frames {
+                validate_microrig_rel_path(frame_path)?;
+            }
+        }
+        if let Some(clip) = &pose.exit_clip {
+            for frame_path in &clip.frames {
+                validate_microrig_rel_path(frame_path)?;
+            }
+        }
     }
     Ok(())
 }
@@ -354,8 +394,8 @@ pub fn pack_microrig_container(
     if manifest_bytes.len() as u64 > MAX_MANIFEST_JSON_BYTES {
         return Err("microrig 清单体积超出安全上限".to_string());
     }
-    if blobs.len() > 256 {
-        return Err("microrig 图像块数量超出上限 (256)".to_string());
+    if blobs.len() > MAX_BLOB_COUNT {
+        return Err(format!("microrig 图像块数量超出上限 ({MAX_BLOB_COUNT})"));
     }
 
     let mut out = Vec::new();
@@ -396,8 +436,10 @@ pub fn unpack_microrig_container(
         return Err(format!("不支持的 .microrig 容器版本: {version}"));
     }
     let blob_count = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
-    if blob_count > 256 {
-        return Err("容器图像块数量超过安全上限".to_string());
+    if blob_count > MAX_BLOB_COUNT {
+        return Err(format!(
+            "容器图像块数量超过安全上限 ({blob_count} > {MAX_BLOB_COUNT})"
+        ));
     }
     let manifest_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     let manifest_crc = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -549,6 +591,11 @@ struct EvaluatedMicroScene {
     batches: Vec<DrawBatch>,
     ambient: StageAmbientTint,
     bottom_feather: BottomFeather,
+    clip_frame: Option<Arc<DecodedPremulImage>>,
+    clip_frame_seq: u64,
+    clip_opacity: f32,
+    clip_edge_bg_tex_key: Option<String>,
+    clip_edge_bg_opacity: f32,
 }
 
 struct RuntimeRoiLayer {
@@ -568,6 +615,66 @@ struct RuntimePoseVariant {
     id_lower: String,
     action_lower: String,
     motion_ids_lower: Vec<String>,
+    enter_clip_blobs: Vec<Arc<Vec<u8>>>,
+    enter_clip_fps: f32,
+    exit_clip_blobs: Vec<Arc<Vec<u8>>>,
+    exit_clip_fps: f32,
+}
+
+/// 活跃中的单次过渡动画切片播放状态机（零显存爆炸流式解码驱动）。
+#[derive(Debug, Clone)]
+struct ActiveClipPlayback {
+    pose_idx: usize,
+    is_exit: bool,
+    reversed: bool,
+    fps: f32,
+    elapsed_sec: f32,
+    frame_count: usize,
+    speed_scale: f32,
+    from_pose: Option<usize>,
+    to_pose: Option<usize>,
+    chained_next_pose: Option<usize>,
+}
+
+impl ActiveClipPlayback {
+    #[inline]
+    fn effective_fps(&self) -> f32 {
+        (self.fps * self.speed_scale).max(1.0)
+    }
+
+    #[inline]
+    fn total_duration_sec(&self) -> f32 {
+        (self.frame_count.max(1) as f32) / self.effective_fps()
+    }
+
+    #[inline]
+    fn frame_pos_f32(&self) -> f32 {
+        (self.elapsed_sec * self.effective_fps()).clamp(0.0, self.frame_count.max(1) as f32)
+    }
+
+    #[inline]
+    fn progress_fraction(&self) -> f32 {
+        let dur = self.total_duration_sec().max(1e-5);
+        (self.elapsed_sec / dur).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn current_frame_index(&self) -> usize {
+        if self.frame_count == 0 {
+            return 0;
+        }
+        let forward_idx = (self.frame_pos_f32().floor() as usize).min(self.frame_count - 1);
+        if self.reversed {
+            self.frame_count - 1 - forward_idx
+        } else {
+            forward_idx
+        }
+    }
+
+    #[inline]
+    fn final_target(&self) -> Option<usize> {
+        self.chained_next_pose.or(self.to_pose)
+    }
 }
 
 // ============================================================================
@@ -645,6 +752,9 @@ struct MicroMotionGlRenderer {
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     textures: HashMap<String, UploadedTex>,
+    clip_tex: Option<(glow::Texture, u32, u32)>,
+    clip_tex_vram_bytes: u64,
+    last_clip_seq: u64,
 }
 
 impl MicroMotionGlRenderer {
@@ -704,8 +814,146 @@ impl MicroMotionGlRenderer {
                 vbo,
                 ebo,
                 textures: HashMap::new(),
+                clip_tex: None,
+                clip_tex_vram_bytes: 0,
+                last_clip_seq: 0,
             })
         }
+    }
+
+    #[inline]
+    fn total_vram_bytes(&self) -> u64 {
+        self.textures
+            .values()
+            .map(|t| t.vram_bytes)
+            .sum::<u64>()
+            .saturating_add(self.clip_tex_vram_bytes)
+    }
+
+    unsafe fn ensure_clip_texture(
+        &mut self,
+        gl: &glow::Context,
+        frame: &DecodedPremulImage,
+        frame_seq: u64,
+    ) -> Result<(), String> {
+        let w = frame.width;
+        let h = frame.height;
+        let expected = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "过渡帧 RGBA8 纹理尺寸溢出".to_string())?;
+        if frame.premul_rgba.len() != expected {
+            return Err(format!(
+                "过渡帧 RGBA8 缓冲长度不匹配: 期望 {expected}，实际 {}",
+                frame.premul_rgba.len()
+            ));
+        }
+
+        if let Some((_, cur_w, cur_h)) = self.clip_tex {
+            if cur_w == w && cur_h == h && self.last_clip_seq == frame_seq {
+                return Ok(());
+            }
+        }
+
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+
+            match self.clip_tex {
+                Some((handle, cur_w, cur_h)) if cur_w == w && cur_h == h => {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(handle));
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&frame.premul_rgba)),
+                    );
+                }
+                Some((handle, _, _)) => {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(handle));
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_S,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_T,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&frame.premul_rgba)),
+                    );
+                    self.clip_tex = Some((handle, w, h));
+                    self.clip_tex_vram_bytes = estimate_rgba8_vram_bytes(w, h, false);
+                }
+                None => {
+                    let handle = gl
+                        .create_texture()
+                        .map_err(|e| format!("create reusable clip texture failed: {e}"))?;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(handle));
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::LINEAR as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_S,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_WRAP_T,
+                        glow::CLAMP_TO_EDGE as i32,
+                    );
+                    gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        w as i32,
+                        h as i32,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&frame.premul_rgba)),
+                    );
+                    self.clip_tex = Some((handle, w, h));
+                    self.clip_tex_vram_bytes = estimate_rgba8_vram_bytes(w, h, false);
+                }
+            }
+            self.last_clip_seq = frame_seq;
+        }
+        Ok(())
     }
 
     unsafe fn ensure_textures(
@@ -754,11 +1002,15 @@ impl MicroMotionGlRenderer {
         zoom: f32,
     ) -> Result<u64, String> {
         if !vp.is_valid() {
-            return Ok(self.textures.values().map(|t| t.vram_bytes).sum());
+            return Ok(self.total_vram_bytes());
         }
         unsafe {
             let guard = StageGlStateGuard::capture(gl);
-            let vram = self.ensure_textures(gl, images)?;
+            let _ = self.ensure_textures(gl, images)?;
+            if let Some(clip_frame) = scene.clip_frame.as_deref() {
+                self.ensure_clip_texture(gl, clip_frame, scene.clip_frame_seq)?;
+            }
+            let vram = self.total_vram_bytes();
 
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, guard.target_draw_fbo());
             gl.viewport(vp.x, vp.y, vp.width, vp.height);
@@ -802,8 +1054,16 @@ impl MicroMotionGlRenderer {
                 if batch.opacity <= 0.001 || batch.vertices_xyuv.len() < 12 {
                     continue;
                 }
-                let Some(tex) = self.textures.get(&batch.tex_key) else {
-                    continue;
+                let tex_handle = if batch.tex_key == CLIP_STREAM_TEX_KEY {
+                    match self.clip_tex {
+                        Some((handle, _, _)) => handle,
+                        None => continue,
+                    }
+                } else {
+                    match self.textures.get(&batch.tex_key) {
+                        Some(tex) => tex.handle,
+                        None => continue,
+                    }
                 };
                 let vertex_count = batch.vertices_xyuv.len() / 4;
                 sanitize_triangle_indices(&batch.indices, vertex_count, &mut clean_indices);
@@ -812,7 +1072,7 @@ impl MicroMotionGlRenderer {
                 }
 
                 gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(tex.handle));
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex_handle));
                 gl.uniform_1_f32(
                     self.uniforms.opacity.as_ref(),
                     (batch.opacity * scene.ambient.opacity).clamp(0.0, 1.0),
@@ -857,6 +1117,9 @@ impl MicroMotionGlRenderer {
             for (_, tex) in self.textures {
                 gl.delete_texture(tex.handle);
             }
+            if let Some((clip_handle, _, _)) = self.clip_tex {
+                gl.delete_texture(clip_handle);
+            }
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vbo);
             gl.delete_buffer(self.ebo);
@@ -898,6 +1161,12 @@ pub struct MicroMotionActor {
     pose_bounce_spring: SecondOrderSpring2D,
     pose_bounce_y: f32,
     master_weight: f32,
+
+    // MicroRig v4：过渡动画切片单帧流式解码状态机（零显存爆炸）
+    active_clip: Option<ActiveClipPlayback>,
+    decoded_clip_key: Option<(usize, bool, usize)>,
+    decoded_clip_frame: Option<Arc<DecodedPremulImage>>,
+    clip_frame_seq: u64,
 
     // 自然眨眼（含偶发灵动双眨）与表情平滑状态
     blink_value: f32,
@@ -1006,6 +1275,16 @@ impl MicroMotionActor {
         }
         for pose in &manifest.pose_variants {
             load_rel(&pose.image)?;
+            if let Some(clip) = &pose.enter_clip {
+                for frame_path in &clip.frames {
+                    load_rel(frame_path)?;
+                }
+            }
+            if let Some(clip) = &pose.exit_clip {
+                for frame_path in &clip.frames {
+                    load_rel(frame_path)?;
+                }
+            }
         }
         Self::from_manifest_and_blobs(manifest, blobs)
     }
@@ -1111,6 +1390,7 @@ impl MicroMotionActor {
         appendages.sort_by_key(|a| a.spec.z_order);
 
         let mut pose_variants = Vec::with_capacity(manifest.pose_variants.len());
+        let mut raw_clip_cache: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
         for spec in &manifest.pose_variants {
             let key = Self::decode_named_blob(
                 &spec.image,
@@ -1118,6 +1398,20 @@ impl MicroMotionActor {
                 &mut decoded_images,
                 &mut loaded_keys,
             )?;
+            let (enter_clip_blobs, enter_clip_fps) = match &spec.enter_clip {
+                Some(clip) => (
+                    Self::collect_compressed_clip_blobs(&clip.frames, &blobs, &mut raw_clip_cache)?,
+                    sanitize_clip_fps(clip.fps),
+                ),
+                None => (Vec::new(), default_clip_fps()),
+            };
+            let (exit_clip_blobs, exit_clip_fps) = match &spec.exit_clip {
+                Some(clip) => (
+                    Self::collect_compressed_clip_blobs(&clip.frames, &blobs, &mut raw_clip_cache)?,
+                    sanitize_clip_fps(clip.fps),
+                ),
+                None => (Vec::new(), default_clip_fps()),
+            };
             pose_variants.push(RuntimePoseVariant {
                 id_lower: spec.id.trim().to_ascii_lowercase(),
                 action_lower: spec.action.trim().to_ascii_lowercase(),
@@ -1129,6 +1423,10 @@ impl MicroMotionActor {
                     .collect(),
                 spec: spec.clone(),
                 tex_key: key,
+                enter_clip_blobs,
+                enter_clip_fps,
+                exit_clip_blobs,
+                exit_clip_fps,
             });
         }
 
@@ -1141,6 +1439,32 @@ impl MicroMotionActor {
             appendages,
             pose_variants,
         )
+    }
+
+    /// 仅保存原始压缩字节（WebP/PNG），严禁在加载阶段预解码为 RGBA8，确保零显存爆炸。
+    fn collect_compressed_clip_blobs(
+        frame_paths: &[String],
+        blobs: &HashMap<String, Vec<u8>>,
+        raw_cache: &mut HashMap<String, Arc<Vec<u8>>>,
+    ) -> Result<Vec<Arc<Vec<u8>>>, String> {
+        let mut out = Vec::with_capacity(frame_paths.len());
+        for frame_path in frame_paths {
+            validate_microrig_rel_path(frame_path)?;
+            if let Some(cached) = raw_cache.get(frame_path) {
+                out.push(Arc::clone(cached));
+                continue;
+            }
+            let raw = blobs
+                .get(frame_path)
+                .ok_or_else(|| format!("缺少 microrig 过渡帧图像块 '{frame_path}'"))?;
+            if raw.is_empty() {
+                return Err(format!("microrig 过渡帧图像块为空 '{frame_path}'"));
+            }
+            let shared = Arc::new(raw.clone());
+            raw_cache.insert(frame_path.clone(), Arc::clone(&shared));
+            out.push(shared);
+        }
+        Ok(out)
     }
 
     fn decode_named_blob(
@@ -1216,6 +1540,10 @@ impl MicroMotionActor {
             pose_bounce_spring: SecondOrderSpring2D::new(3.6, 0.34),
             pose_bounce_y: 0.0,
             master_weight: 1.0,
+            active_clip: None,
+            decoded_clip_key: None,
+            decoded_clip_frame: None,
+            clip_frame_seq: 0,
             blink_value: 0.0,
             blink_cooldown: 2.8,
             blink_progress: 0.0,
@@ -1362,6 +1690,273 @@ impl MicroMotionActor {
     #[inline]
     pub fn pose_bounce_y(&self) -> f32 {
         self.pose_bounce_y
+    }
+
+    #[inline]
+    pub fn is_playing_transition_clip(&self) -> bool {
+        self.active_clip.is_some()
+    }
+
+    #[inline]
+    pub fn active_clip_frame_index(&self) -> Option<usize> {
+        self.active_clip.as_ref().map(|c| c.current_frame_index())
+    }
+
+    #[inline]
+    pub fn transition_clip_count(&self) -> usize {
+        self.pose_variants
+            .iter()
+            .map(|p| {
+                usize::from(!p.enter_clip_blobs.is_empty())
+                    + usize::from(!p.exit_clip_blobs.is_empty())
+            })
+            .sum()
+    }
+
+    #[inline]
+    fn pose_has_enter_clip(&self, idx: usize) -> bool {
+        self.pose_variants
+            .get(idx)
+            .is_some_and(|p| !p.enter_clip_blobs.is_empty())
+    }
+
+    #[inline]
+    fn pose_has_exit_clip(&self, idx: usize) -> bool {
+        self.pose_variants
+            .get(idx)
+            .is_some_and(|p| !p.exit_clip_blobs.is_empty())
+    }
+
+    #[inline]
+    fn pose_can_exit_with_clip(&self, idx: usize) -> bool {
+        self.pose_has_exit_clip(idx) || self.pose_has_enter_clip(idx)
+    }
+
+    fn make_enter_clip(
+        &self,
+        pose_idx: usize,
+        from_pose: Option<usize>,
+        speed_scale: f32,
+        chained_next_pose: Option<usize>,
+    ) -> Option<ActiveClipPlayback> {
+        let variant = self.pose_variants.get(pose_idx)?;
+        if variant.enter_clip_blobs.is_empty() {
+            return None;
+        }
+        Some(ActiveClipPlayback {
+            pose_idx,
+            is_exit: false,
+            reversed: false,
+            fps: variant.enter_clip_fps,
+            elapsed_sec: 0.0,
+            frame_count: variant.enter_clip_blobs.len(),
+            speed_scale: speed_scale.max(0.1),
+            from_pose,
+            to_pose: Some(pose_idx),
+            chained_next_pose,
+        })
+    }
+
+    fn make_exit_clip(
+        &self,
+        pose_idx: usize,
+        to_pose: Option<usize>,
+        speed_scale: f32,
+        chained_next_pose: Option<usize>,
+    ) -> Option<ActiveClipPlayback> {
+        let variant = self.pose_variants.get(pose_idx)?;
+        if !variant.exit_clip_blobs.is_empty() {
+            Some(ActiveClipPlayback {
+                pose_idx,
+                is_exit: true,
+                reversed: false,
+                fps: variant.exit_clip_fps,
+                elapsed_sec: 0.0,
+                frame_count: variant.exit_clip_blobs.len(),
+                speed_scale: speed_scale.max(0.1),
+                from_pose: Some(pose_idx),
+                to_pose,
+                chained_next_pose,
+            })
+        } else if !variant.enter_clip_blobs.is_empty() {
+            Some(ActiveClipPlayback {
+                pose_idx,
+                is_exit: false,
+                reversed: true,
+                fps: variant.enter_clip_fps,
+                elapsed_sec: 0.0,
+                frame_count: variant.enter_clip_blobs.len(),
+                speed_scale: speed_scale.max(0.1),
+                from_pose: Some(pose_idx),
+                to_pose,
+                chained_next_pose,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn clear_active_clip(&mut self) {
+        self.active_clip = None;
+        self.decoded_clip_key = None;
+        self.decoded_clip_frame = None;
+    }
+
+    /// 处理目标姿势变化：优先驱动 v4 过渡切片与链式衔接，无切片时无缝回退至 v3 280ms crossfade。
+    /// 返回 `true` 表示本帧刚刚启动了新的 `ActiveClipPlayback`（应先展示首帧再从下一帧推进时间）。
+    fn handle_pose_target_change(&mut self, next_pose: Option<usize>) -> bool {
+        if let Some(clip) = self.active_clip.as_mut() {
+            if next_pose == clip.final_target() {
+                return false;
+            }
+            // 1) 目标直接变为当前切片的直接落地态（如退出途中取消链式跳转）
+            if next_pose == clip.to_pose {
+                clip.chained_next_pose = None;
+                return false;
+            }
+            // 2) 当前正在退回 Idle，中途切到另一个新姿势 -> 顺滑改写链式下一姿势
+            if clip.to_pose.is_none() && next_pose.is_some() && next_pose != clip.from_pose {
+                clip.chained_next_pose = next_pose;
+                return false;
+            }
+            // 3) 中途折返起点姿势 -> 原地倒放当前切片，保持画面零跳变
+            if next_pose == clip.from_pose {
+                let frac = clip.progress_fraction();
+                clip.reversed = !clip.reversed;
+                std::mem::swap(&mut clip.from_pose, &mut clip.to_pose);
+                clip.chained_next_pose = None;
+                clip.speed_scale = 1.0;
+                let dur = clip.total_duration_sec();
+                clip.elapsed_sec = ((1.0 - frac) * dur).clamp(0.0, dur);
+                return false;
+            }
+            // 4) 正在从 Idle 进入 pose B，用户快速改点 pose C -> 原地加速退回 Idle 并链接 pose C
+            if clip.from_pose.is_none() && next_pose.is_some() {
+                let frac = clip.progress_fraction();
+                clip.reversed = !clip.reversed;
+                std::mem::swap(&mut clip.from_pose, &mut clip.to_pose);
+                clip.chained_next_pose = next_pose;
+                clip.speed_scale = 1.45;
+                let dur = clip.total_duration_sec();
+                clip.elapsed_sec = ((1.0 - frac) * dur).clamp(0.0, dur);
+                return false;
+            }
+            // 5) 其他复杂改目标（例如 pose A 直接进 pose B 中途切 pose C 或 Idle）：安全收束并重启动
+            let anchor = clip.to_pose;
+            self.clear_active_clip();
+            self.curr_pose = anchor;
+            self.prev_pose = anchor;
+            self.pose_blend = 1.0;
+        }
+
+        if next_pose == self.curr_pose {
+            return false;
+        }
+
+        let started_clip = match (self.curr_pose, next_pose) {
+            (None, Some(b)) => self.make_enter_clip(b, None, 1.0, None),
+            (Some(a), None) => self.make_exit_clip(a, None, 1.0, None),
+            (Some(a), Some(b)) => {
+                if self.pose_can_exit_with_clip(a) && self.pose_has_enter_clip(b) {
+                    self.make_exit_clip(a, None, 1.45, Some(b))
+                } else if !self.pose_can_exit_with_clip(a) && self.pose_has_enter_clip(b) {
+                    self.make_enter_clip(b, Some(a), 1.0, None)
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        };
+
+        if let Some(clip) = started_clip {
+            self.prev_pose = self.curr_pose;
+            self.pose_blend = 1.0;
+            self.active_clip = Some(clip);
+            true
+        } else {
+            // 无过渡切片时 100% 回退至既有 v3 280ms smoothstep 交叉淡入 + 回弹物理
+            self.prev_pose = self.curr_pose;
+            self.curr_pose = next_pose;
+            self.pose_blend = 0.0;
+            self.pose_bounce_spring.inject_impulse(0.0, 34.0);
+            false
+        }
+    }
+
+    fn advance_active_clip(&mut self, dt: f32, just_started: bool) {
+        if just_started {
+            return;
+        }
+        let finished_opt = if let Some(clip) = self.active_clip.as_mut() {
+            clip.elapsed_sec += dt;
+            if clip.elapsed_sec >= clip.total_duration_sec() {
+                self.active_clip.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(finished) = finished_opt {
+            if let Some(next_b) = finished.chained_next_pose {
+                if let Some(enter_b) = self.make_enter_clip(next_b, finished.to_pose, 1.25, None) {
+                    self.curr_pose = finished.to_pose;
+                    self.prev_pose = finished.to_pose;
+                    self.pose_blend = 1.0;
+                    self.active_clip = Some(enter_b);
+                    return;
+                }
+                self.decoded_clip_key = None;
+                self.decoded_clip_frame = None;
+                self.prev_pose = finished.to_pose;
+                self.curr_pose = Some(next_b);
+                self.pose_blend = 0.0;
+                self.pose_bounce_spring.inject_impulse(0.0, 34.0);
+                return;
+            }
+            self.decoded_clip_key = None;
+            self.decoded_clip_frame = None;
+            self.curr_pose = finished.to_pose;
+            self.prev_pose = finished.to_pose;
+            self.pose_blend = 1.0;
+        }
+    }
+
+    /// 仅在 `(pose_idx, is_exit, frame_idx)` 变化时按需解码单帧至 Premultiplied RGBA8。
+    fn ensure_decoded_active_clip_frame(&mut self) -> Option<Arc<DecodedPremulImage>> {
+        let clip = self.active_clip.as_ref()?;
+        let frame_idx = clip.current_frame_index();
+        let key = (clip.pose_idx, clip.is_exit, frame_idx);
+        if self.decoded_clip_key == Some(key) {
+            return self.decoded_clip_frame.clone();
+        }
+        let variant = self.pose_variants.get(clip.pose_idx)?;
+        let blob_arc = if clip.is_exit {
+            variant.exit_clip_blobs.get(frame_idx)
+        } else {
+            variant.enter_clip_blobs.get(frame_idx)
+        }?;
+        match decode_image_to_premultiplied_rgba8(blob_arc) {
+            Ok((w, h, premul)) => {
+                let decoded = Arc::new(DecodedPremulImage {
+                    id: CLIP_STREAM_TEX_KEY.to_string(),
+                    width: w,
+                    height: h,
+                    premul_rgba: Arc::new(premul),
+                    estimated_vram: estimate_rgba8_vram_bytes(w, h, false),
+                });
+                self.decoded_clip_key = Some(key);
+                self.decoded_clip_frame = Some(Arc::clone(&decoded));
+                self.clip_frame_seq = self.clip_frame_seq.saturating_add(1);
+                Some(decoded)
+            }
+            Err(_) => {
+                self.decoded_clip_key = None;
+                self.decoded_clip_frame = None;
+                None
+            }
+        }
     }
 
     fn pose_tex_key(&self, pose: Option<usize>) -> &str {
@@ -1766,7 +2361,8 @@ impl StageActor for MicroMotionActor {
     }
 
     fn needs_continuous_60fps(&self) -> bool {
-        self.blink_active
+        self.active_clip.is_some()
+            || self.blink_active
             || self.lip_smooth > 0.02
             || self.active_motion_timer > 0.01
             || self.pat_blush_timer > 0.01
@@ -1840,19 +2436,17 @@ impl StageActor for MicroMotionActor {
             }
         }
 
-        // 多姿势目标判定、280ms 零黑闪交叉淡入淡出与 Anticipation/Overshoot 回弹物理
+        // 多姿势目标判定：v4 过渡动画切片（含链式退出->进入与中途改向）+ v3 280ms 零黑闪交叉淡入回退
         let next_pose = self.resolve_target_pose(input);
-        if next_pose != self.curr_pose {
-            self.prev_pose = self.curr_pose;
-            self.curr_pose = next_pose;
-            self.pose_blend = 0.0;
-            self.pose_bounce_spring.inject_impulse(0.0, 34.0);
-        }
-        if self.pose_blend < 1.0 {
-            self.pose_blend = (self.pose_blend + dt / POSE_CROSSFADE_DURATION_SEC).min(1.0);
-        }
-        if self.pose_blend >= 1.0 {
-            self.prev_pose = self.curr_pose;
+        let clip_just_started = self.handle_pose_target_change(next_pose);
+        self.advance_active_clip(dt, clip_just_started);
+        if self.active_clip.is_none() {
+            if self.pose_blend < 1.0 {
+                self.pose_blend = (self.pose_blend + dt / POSE_CROSSFADE_DURATION_SEC).min(1.0);
+            }
+            if self.pose_blend >= 1.0 {
+                self.prev_pose = self.curr_pose;
+            }
         }
         self.pose_bounce_spring.step([0.0, 0.0], dt);
 
@@ -2034,9 +2628,19 @@ impl StageActor for MicroMotionActor {
             app.spring.step([target_deg, target_bend], dt);
         }
 
-        // 计算当前帧主立绘权重（多姿势交叉淡入淡出期间平滑衰减，避免 master ROI 与外延部件鬼影）
+        // 按需解码当前过渡切片单帧（若正在播放过渡动画）
+        let active_clip_snapshot = self.active_clip.clone();
+        let active_clip_frame = if active_clip_snapshot.is_some() {
+            self.ensure_decoded_active_clip_frame()
+        } else {
+            None
+        };
+
+        // 计算当前帧主立绘权重（过渡切片播放期间严格为 0.0，避免 master ROI 与外延部件鬼影）
         let pose_t = smoothstep01(self.pose_blend);
-        let master_weight = if self.prev_pose == self.curr_pose {
+        let master_weight = if active_clip_snapshot.is_some() {
+            0.0
+        } else if self.prev_pose == self.curr_pose {
             if self.curr_pose.is_none() {
                 1.0
             } else {
@@ -2062,15 +2666,100 @@ impl StageActor for MicroMotionActor {
             master_weight
         };
 
-        // 按层次组装绘制批次：底层外延 (z < 0) -> 主图/多姿势交叉淡入 -> 锁位局部 ROI -> 顶层外延 (z >= 0)
+        // 按层次组装绘制批次：底层外延 (z < 0) -> 过渡切片 / 主图多姿势交叉淡入 -> 锁位局部 ROI -> 顶层外延 (z >= 0)
         let mut batches =
             Vec::with_capacity(2 + self.roi_layers.len() + self.appendages.len());
+        let mut scene_clip_frame: Option<Arc<DecodedPremulImage>> = None;
+        let mut scene_clip_seq: u64 = 0;
+        let mut scene_clip_opacity: f32 = 0.0;
+        let mut scene_clip_edge_bg_tex_key: Option<String> = None;
+        let mut scene_clip_edge_bg_opacity: f32 = 0.0;
+
         if appendage_opacity > 0.004 {
             for app in self.appendages.iter().filter(|a| a.spec.z_order < 0) {
                 batches.push(self.build_appendage_batch(app, appendage_opacity));
             }
         }
-        if self.prev_pose != self.curr_pose && pose_t < 0.999 {
+        if let (Some(clip), Some(decoded_frame)) = (active_clip_snapshot.as_ref(), active_clip_frame)
+        {
+            let total_f = clip.frame_count.max(1) as f32;
+            let seam_f = CLIP_SEAM_FEATHER_FRAMES.min((total_f * 0.45).max(0.5));
+            let pos_f = clip.frame_pos_f32();
+
+            let (clip_op, edge_bg_key, edge_bg_op, draw_bg_under) = if pos_f < seam_f {
+                let t = smoothstep01(pos_f / seam_f);
+                (
+                    t,
+                    Some(self.pose_tex_key(clip.from_pose).to_string()),
+                    (1.0 - t).clamp(0.0, 1.0),
+                    true,
+                )
+            } else if pos_f > total_f - seam_f {
+                let t = smoothstep01((pos_f - (total_f - seam_f)) / seam_f);
+                (
+                    (1.0 - t).clamp(0.0, 1.0),
+                    Some(self.pose_tex_key(clip.to_pose).to_string()),
+                    t,
+                    false,
+                )
+            } else {
+                (1.0, None, 0.0, true)
+            };
+
+            scene_clip_frame = Some(decoded_frame);
+            scene_clip_seq = self.clip_frame_seq;
+            scene_clip_opacity = clip_op;
+            scene_clip_edge_bg_tex_key = edge_bg_key.clone();
+            scene_clip_edge_bg_opacity = edge_bg_op;
+
+            if draw_bg_under {
+                if let Some(bg_key) = edge_bg_key {
+                    if edge_bg_op > 0.001 {
+                        batches.push(DrawBatch {
+                            tex_key: bg_key,
+                            vertices_xyuv: master_batch_verts.clone(),
+                            indices: self.base_indices.clone(),
+                            opacity: edge_bg_op,
+                            feather_uv: 0.0,
+                            apply_bottom_feather: true,
+                        });
+                    }
+                }
+                if clip_op > 0.001 {
+                    batches.push(DrawBatch {
+                        tex_key: CLIP_STREAM_TEX_KEY.to_string(),
+                        vertices_xyuv: master_batch_verts,
+                        indices: self.base_indices.clone(),
+                        opacity: clip_op,
+                        feather_uv: 0.0,
+                        apply_bottom_feather: true,
+                    });
+                }
+            } else {
+                if clip_op > 0.001 {
+                    batches.push(DrawBatch {
+                        tex_key: CLIP_STREAM_TEX_KEY.to_string(),
+                        vertices_xyuv: master_batch_verts.clone(),
+                        indices: self.base_indices.clone(),
+                        opacity: clip_op,
+                        feather_uv: 0.0,
+                        apply_bottom_feather: true,
+                    });
+                }
+                if let Some(bg_key) = edge_bg_key {
+                    if edge_bg_op > 0.001 {
+                        batches.push(DrawBatch {
+                            tex_key: bg_key,
+                            vertices_xyuv: master_batch_verts,
+                            indices: self.base_indices.clone(),
+                            opacity: edge_bg_op,
+                            feather_uv: 0.0,
+                            apply_bottom_feather: true,
+                        });
+                    }
+                }
+            }
+        } else if self.prev_pose != self.curr_pose && pose_t < 0.999 {
             let prev_opacity = (1.0 - pose_t).clamp(0.0, 1.0);
             let curr_opacity = pose_t.clamp(0.0, 1.0);
             if prev_opacity > 0.001 {
@@ -2123,6 +2812,11 @@ impl StageActor for MicroMotionActor {
             batches,
             ambient: input.ambient,
             bottom_feather: input.bottom_feather,
+            clip_frame: scene_clip_frame,
+            clip_frame_seq: scene_clip_seq,
+            clip_opacity: scene_clip_opacity,
+            clip_edge_bg_tex_key: scene_clip_edge_bg_tex_key,
+            clip_edge_bg_opacity: scene_clip_edge_bg_opacity,
         }));
     }
 
@@ -2923,6 +3617,8 @@ mod tests {
                     image: "poses/happy.png".to_string(),
                     label: "开心挥手".to_string(),
                     motion_ids: vec!["wave_hello".to_string(), "butterfly_twirl".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
                 PoseVariantSpec {
                     id: "think".to_string(),
@@ -2930,6 +3626,8 @@ mod tests {
                     image: "poses/think.png".to_string(),
                     label: "托腮思考".to_string(),
                     motion_ids: vec!["think_chin".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
                 PoseVariantSpec {
                     id: "shy".to_string(),
@@ -2937,6 +3635,8 @@ mod tests {
                     image: "poses/shy.png".to_string(),
                     label: "轻羞微偏".to_string(),
                     motion_ids: vec!["shy_fidget".to_string(), "wink_playful".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
             ],
         };
@@ -3065,6 +3765,8 @@ mod tests {
                     image: "poses/happy.png".to_string(),
                     label: "开心".to_string(),
                     motion_ids: vec!["wave_hello".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
                 PoseVariantSpec {
                     id: "think".to_string(),
@@ -3072,6 +3774,8 @@ mod tests {
                     image: "poses/think.png".to_string(),
                     label: "思考".to_string(),
                     motion_ids: vec!["think_chin".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
                 PoseVariantSpec {
                     id: "shy".to_string(),
@@ -3079,6 +3783,8 @@ mod tests {
                     image: "poses/shy.png".to_string(),
                     label: "害羞".to_string(),
                     motion_ids: vec!["shy_fidget".to_string()],
+                    enter_clip: None,
+                    exit_clip: None,
                 },
             ],
         };
@@ -3233,6 +3939,518 @@ mod tests {
             frame += 1;
             actor.step(&inp);
         }
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_microrig_v4_container_roundtrip_lazy_clip_vram_and_path_gate() {
+        assert_eq!(MAX_BLOB_COUNT, 1024);
+        let master_png = make_synthetic_rgba_png(240, 360, [60, 120, 210, 255]);
+        let happy_png = make_synthetic_rgba_png(240, 360, [110, 210, 170, 255]);
+        let clip_frame_png = make_synthetic_rgba_png(120, 180, [180, 160, 240, 255]);
+
+        let enter_frames: Vec<String> = (0..6)
+            .map(|i| format!("clips/happy_enter/f{i:02}.png"))
+            .collect();
+        let exit_frames: Vec<String> = (0..5)
+            .map(|i| format!("clips/happy_exit/f{i:02}.png"))
+            .collect();
+
+        let manifest = MicroRigManifest {
+            schema_version: 4,
+            id: "v4-roundtrip".to_string(),
+            name: "微动四代容器测试".to_string(),
+            canvas_width: 240,
+            canvas_height: 360,
+            master_image: "master.png".to_string(),
+            breath_amp_y: 0.005,
+            breath_amp_x: 0.006,
+            breath_period_sec: 3.8,
+            parallax_px: [10.0, 6.0],
+            roi_patches: Vec::new(),
+            spring_appendages: Vec::new(),
+            hit_regions: default_portrait_hit_regions(),
+            pose_variants: vec![PoseVariantSpec {
+                id: "happy".to_string(),
+                action: "happy".to_string(),
+                image: "poses/happy.png".to_string(),
+                label: "开心挥手".to_string(),
+                motion_ids: vec!["wave_hello".to_string()],
+                enter_clip: Some(TransitionClipSpec {
+                    fps: 24.0,
+                    frames: enter_frames.clone(),
+                }),
+                exit_clip: Some(TransitionClipSpec {
+                    fps: 24.0,
+                    frames: exit_frames.clone(),
+                }),
+            }],
+        };
+
+        let mut blobs = BTreeMap::new();
+        blobs.insert("master.png".to_string(), master_png.clone());
+        blobs.insert("poses/happy.png".to_string(), happy_png.clone());
+        for f in enter_frames.iter().chain(exit_frames.iter()) {
+            blobs.insert(f.clone(), clip_frame_png.clone());
+        }
+
+        let container = pack_microrig_container(&manifest, &blobs).expect("pack v4 container");
+        let (unpacked_m, unpacked_blobs) =
+            unpack_microrig_container(&container).expect("unpack v4 container");
+        assert_eq!(unpacked_blobs.len(), 2 + 6 + 5);
+        assert_eq!(
+            unpacked_m.pose_variants[0]
+                .enter_clip
+                .as_ref()
+                .map(|c| c.frames.len()),
+            Some(6)
+        );
+        assert_eq!(
+            unpacked_m.pose_variants[0]
+                .exit_clip
+                .as_ref()
+                .map(|c| c.frames.len()),
+            Some(5)
+        );
+
+        let actor =
+            MicroMotionActor::from_manifest_and_blobs(unpacked_m, unpacked_blobs).expect("load v4");
+        assert_eq!(actor.transition_clip_count(), 2);
+        // 关键门禁：11 帧过渡动画绝不在加载期预解码进常驻图像表，VRAM 仅含 master + happy 两张静态图！
+        assert_eq!(
+            actor.images.len(),
+            2,
+            "transition clip frames must NOT be eagerly decoded into images vec"
+        );
+        let expected_static_vram = estimate_rgba8_vram_bytes(240, 360, true) * 2;
+        assert_eq!(actor.estimated_vram_bytes(), expected_static_vram);
+
+        // 校验超过 256 块（如 270 块）也能顺畅打包解包
+        let mut many_blobs = blobs.clone();
+        for i in 0..260 {
+            many_blobs.insert(format!("extra/f{i:03}.png"), clip_frame_png.clone());
+        }
+        let big_container =
+            pack_microrig_container(&manifest, &many_blobs).expect("pack >256 blobs");
+        let (_, big_unpacked) =
+            unpack_microrig_container(&big_container).expect("unpack >256 blobs");
+        assert_eq!(big_unpacked.len(), many_blobs.len());
+
+        // 校验 camelCase 别名与默认 24fps 兼容
+        let camel_json = r#"{
+            "schemaVersion": 4,
+            "id": "camel-v4",
+            "masterImage": "master.png",
+            "poseVariants": [{
+                "id": "happy",
+                "action": "happy",
+                "image": "poses/happy.png",
+                "enterClip": { "frames": ["clips/a.png"] },
+                "exitClip": { "fps": 30.0, "frames": ["clips/b.png"] }
+            }]
+        }"#;
+        let parsed: MicroRigManifest =
+            serde_json::from_str(camel_json).expect("camelCase v4 manifest");
+        assert_eq!(
+            parsed.pose_variants[0].enter_clip.as_ref().unwrap().fps,
+            24.0
+        );
+        assert_eq!(
+            parsed.pose_variants[0].exit_clip.as_ref().unwrap().fps,
+            30.0
+        );
+
+        // 路径穿越门禁：enter_clip / exit_clip 中的非法路径必须被拒绝
+        let mut bad_enter = manifest.clone();
+        bad_enter.pose_variants[0]
+            .enter_clip
+            .as_mut()
+            .unwrap()
+            .frames[0] = "../escape.png".to_string();
+        assert!(pack_microrig_container(&bad_enter, &blobs).is_err());
+
+        let mut bad_exit = manifest.clone();
+        bad_exit.pose_variants[0]
+            .exit_clip
+            .as_mut()
+            .unwrap()
+            .frames[0] = "C:/abs.png".to_string();
+        assert!(pack_microrig_container(&bad_exit, &blobs).is_err());
+    }
+
+    #[test]
+    fn test_microrig_v4_full_transition_lifecycle_chained_and_retarget() {
+        let master_png = make_synthetic_rgba_png(240, 360, [70, 120, 210, 255]);
+        let happy_png = make_synthetic_rgba_png(240, 360, [110, 215, 175, 255]);
+        let think_png = make_synthetic_rgba_png(240, 360, [145, 130, 230, 255]);
+        let mouth_png = make_synthetic_rgba_png(40, 24, [215, 95, 115, 255]);
+        let tail_png = make_synthetic_rgba_png(60, 90, [60, 195, 225, 255]);
+
+        let make_frame = |r: u8, g: u8, b: u8| make_synthetic_rgba_png(120, 180, [r, g, b, 255]);
+
+        let happy_enter: Vec<String> = (0..8)
+            .map(|i| format!("clips/happy_enter/f{i:02}.png"))
+            .collect();
+        let happy_exit: Vec<String> = (0..6)
+            .map(|i| format!("clips/happy_exit/f{i:02}.png"))
+            .collect();
+        let think_enter: Vec<String> = (0..8)
+            .map(|i| format!("clips/think_enter/f{i:02}.png"))
+            .collect();
+        let think_exit: Vec<String> = (0..6)
+            .map(|i| format!("clips/think_exit/f{i:02}.png"))
+            .collect();
+
+        let manifest = MicroRigManifest {
+            schema_version: 4,
+            id: "v4-lifecycle".to_string(),
+            name: "过渡动画全生命周期测试".to_string(),
+            canvas_width: 240,
+            canvas_height: 360,
+            master_image: "master.png".to_string(),
+            breath_amp_y: 0.005,
+            breath_amp_x: 0.006,
+            breath_period_sec: 3.8,
+            parallax_px: [10.0, 6.0],
+            roi_patches: vec![RoiPatchSpec {
+                id: "mouth_open".to_string(),
+                role: RoiPatchRole::MouthOpen,
+                image: "mouth_open.png".to_string(),
+                rect_px: [100, 110, 40, 24],
+                feather_uv: 0.08,
+                z_order: 2,
+                gaze_shift_px: [0.0, 0.0],
+            }],
+            spring_appendages: vec![SpringAppendageSpec {
+                id: "whale_tail".to_string(),
+                image: "tail.png".to_string(),
+                rect_px: [150, 220, 60, 90],
+                pivot_px: [160.0, 240.0],
+                tip_dir: [0.8, 0.6],
+                freq_hz: 1.9,
+                damping_ratio: 0.35,
+                wind_amp_deg: 8.0,
+                parallax_scale: 1.1,
+                z_order: -1,
+            }],
+            hit_regions: default_portrait_hit_regions(),
+            pose_variants: vec![
+                PoseVariantSpec {
+                    id: "happy".to_string(),
+                    action: "happy".to_string(),
+                    image: "poses/happy.png".to_string(),
+                    label: "开心".to_string(),
+                    motion_ids: vec!["wave_hello".to_string()],
+                    enter_clip: Some(TransitionClipSpec {
+                        fps: 24.0,
+                        frames: happy_enter.clone(),
+                    }),
+                    exit_clip: Some(TransitionClipSpec {
+                        fps: 24.0,
+                        frames: happy_exit.clone(),
+                    }),
+                },
+                PoseVariantSpec {
+                    id: "think".to_string(),
+                    action: "think".to_string(),
+                    image: "poses/think.png".to_string(),
+                    label: "思考".to_string(),
+                    motion_ids: vec!["think_chin".to_string()],
+                    enter_clip: Some(TransitionClipSpec {
+                        fps: 24.0,
+                        frames: think_enter.clone(),
+                    }),
+                    exit_clip: Some(TransitionClipSpec {
+                        fps: 24.0,
+                        frames: think_exit.clone(),
+                    }),
+                },
+            ],
+        };
+
+        let mut blobs = HashMap::new();
+        blobs.insert("master.png".to_string(), master_png);
+        blobs.insert("poses/happy.png".to_string(), happy_png);
+        blobs.insert("poses/think.png".to_string(), think_png);
+        blobs.insert("mouth_open.png".to_string(), mouth_png);
+        blobs.insert("tail.png".to_string(), tail_png);
+        for (i, f) in happy_enter.iter().enumerate() {
+            blobs.insert(f.clone(), make_frame(100 + i as u8 * 10, 200, 160));
+        }
+        for (i, f) in happy_exit.iter().enumerate() {
+            blobs.insert(f.clone(), make_frame(180 - i as u8 * 10, 180, 160));
+        }
+        for (i, f) in think_enter.iter().enumerate() {
+            blobs.insert(f.clone(), make_frame(130, 120 + i as u8 * 10, 220));
+        }
+        for (i, f) in think_exit.iter().enumerate() {
+            blobs.insert(f.clone(), make_frame(130, 200 - i as u8 * 10, 220));
+        }
+
+        let mut actor =
+            MicroMotionActor::from_manifest_and_blobs(manifest, blobs).expect("load v4 lifecycle");
+        assert_eq!(actor.transition_clip_count(), 4);
+        assert!(!actor.is_playing_transition_clip());
+        assert_eq!(actor.active_clip_frame_index(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+
+        let dt = 1.0 / 60.0;
+        let mut frame_id = 10u64;
+        let mut inp = StageAffectiveInput {
+            dt,
+            action: Live2DAction::Happy,
+            speaking: true,
+            lip_energy: 0.9,
+            ..Default::default()
+        };
+
+        // 1. Idle -> Happy (enter_clip: 8 frames @ 24fps = 0.333s ~= 20 steps @ 60fps)
+        let mut enter_indices = Vec::new();
+        let mut saw_start_seam = false;
+        let mut saw_mid_full = false;
+        let mut saw_end_seam = false;
+        for _ in 0..30 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if actor.is_playing_transition_clip() {
+                assert!(actor.needs_continuous_60fps());
+                assert!(
+                    actor.master_weight().abs() < 1e-5,
+                    "master_weight must stay 0.0 during transition clip"
+                );
+                let idx = actor.active_clip_frame_index().expect("frame idx");
+                enter_indices.push(idx);
+                let sc = actor.latest_scene.as_ref().unwrap();
+                assert!(sc.clip_frame.is_some());
+                assert!(
+                    !sc.batches.iter().any(|b| b.tex_key == "tex:mouth_open.png"),
+                    "master ROI must be suppressed during clip playback"
+                );
+                assert!(
+                    !sc.batches.iter().any(|b| b.tex_key == "tex:tail.png"),
+                    "master appendage must be suppressed during clip playback"
+                );
+                if sc.clip_edge_bg_tex_key.as_deref() == Some("tex:master.png") {
+                    saw_start_seam = true;
+                }
+                if sc.clip_edge_bg_tex_key.is_none() && (sc.clip_opacity - 1.0).abs() < 1e-4 {
+                    saw_mid_full = true;
+                }
+                if sc.clip_edge_bg_tex_key.as_deref() == Some("tex:poses/happy.png") {
+                    saw_end_seam = true;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(saw_start_seam, "first 2 frames should feather from master");
+        assert!(saw_mid_full, "middle frames should draw clip at opacity 1.0");
+        assert!(saw_end_seam, "last 2 frames should feather into happy pose");
+        assert_eq!(enter_indices.first().copied(), Some(0));
+        assert_eq!(enter_indices.last().copied(), Some(7));
+        assert!(!actor.is_playing_transition_clip());
+        assert_eq!(actor.active_pose_id(), Some("happy"));
+        assert!(actor.master_weight().abs() < 1e-5);
+
+        // 2. Happy Hold: 保持在 happy 静态姿势，不触发任何过渡切片
+        for _ in 0..5 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            assert!(!actor.is_playing_transition_clip());
+            assert_eq!(actor.active_pose_id(), Some("happy"));
+        }
+
+        // 3. Happy -> Think: 链式 exit(happy) @ 1.45x -> enter(think) @ 1.25x
+        inp.action = Live2DAction::Think;
+        let mut saw_exit_happy = false;
+        let mut saw_enter_think = false;
+        for _ in 0..45 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if let Some(clip) = actor.active_clip.as_ref() {
+                assert!(actor.master_weight().abs() < 1e-5);
+                assert!(actor.needs_continuous_60fps());
+                if clip.pose_idx == 0 && clip.is_exit {
+                    saw_exit_happy = true;
+                    assert!((clip.speed_scale - 1.45).abs() < 1e-4);
+                    assert_eq!(clip.chained_next_pose, Some(1));
+                } else if clip.pose_idx == 1 && !clip.is_exit {
+                    saw_enter_think = true;
+                    assert!((clip.speed_scale - 1.25).abs() < 1e-4);
+                    assert_eq!(clip.chained_next_pose, None);
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(saw_exit_happy, "chained transition must play exit(happy) first");
+        assert!(
+            saw_enter_think,
+            "chained transition must seamlessly start enter(think) immediately after exit(happy)"
+        );
+        assert!(!actor.is_playing_transition_clip());
+        assert_eq!(actor.active_pose_id(), Some("think"));
+        assert!(actor.master_weight().abs() < 1e-5);
+
+        // 4. Think -> Idle (exit_clip): 播完后平稳落回 Idle，master_weight == 1.0 且 ROI 恢复
+        inp.action = Live2DAction::Idle;
+        inp.speaking = true;
+        inp.lip_energy = 0.9;
+        let mut exit_frames_seen = 0usize;
+        for _ in 0..30 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if actor.is_playing_transition_clip() {
+                exit_frames_seen += 1;
+                assert!(actor.master_weight().abs() < 1e-5);
+            } else {
+                break;
+            }
+        }
+        assert!(exit_frames_seen > 0);
+        assert!(!actor.is_playing_transition_clip());
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+        let sc_idle = actor.latest_scene.as_ref().unwrap();
+        assert!(
+            sc_idle
+                .batches
+                .iter()
+                .any(|b| b.tex_key == "tex:mouth_open.png"),
+            "mouth_open ROI should return once settled back on Idle"
+        );
+
+        // 5. 中途快速改目标：Idle -> Happy 播放到一半立即切回 Idle，验证原地平滑倒放回 Idle
+        inp.action = Live2DAction::Happy;
+        for _ in 0..8 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+        }
+        assert!(actor.is_playing_transition_clip());
+        inp.action = Live2DAction::Idle;
+        inp.frame_id = frame_id;
+        frame_id += 1;
+        actor.step(&inp);
+        assert!(
+            actor
+                .active_clip
+                .as_ref()
+                .is_some_and(|c| c.reversed && c.to_pose.is_none()),
+            "retargeting back to from_pose mid-clip should reverse playback smoothly"
+        );
+        for _ in 0..30 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if !actor.is_playing_transition_clip() {
+                break;
+            }
+        }
+        assert!(!actor.is_playing_transition_clip());
+        assert_eq!(actor.active_pose_id(), None);
+        assert!((actor.master_weight() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_microrig_v4_reversed_enter_clip_fallback_when_exit_missing() {
+        let master_png = make_synthetic_rgba_png(200, 300, [70, 120, 210, 255]);
+        let happy_png = make_synthetic_rgba_png(200, 300, [225, 145, 185, 255]);
+        let enter_frames: Vec<String> = (0..6)
+            .map(|i| format!("clips/happy_enter/f{i:02}.png"))
+            .collect();
+
+        let manifest = MicroRigManifest {
+            schema_version: 4,
+            id: "v4-reverse-fallback".to_string(),
+            name: "缺省退出倒放测试".to_string(),
+            canvas_width: 200,
+            canvas_height: 300,
+            master_image: "master.png".to_string(),
+            breath_amp_y: 0.005,
+            breath_amp_x: 0.006,
+            breath_period_sec: 3.8,
+            parallax_px: [10.0, 6.0],
+            roi_patches: Vec::new(),
+            spring_appendages: Vec::new(),
+            hit_regions: default_portrait_hit_regions(),
+            pose_variants: vec![PoseVariantSpec {
+                id: "happy".to_string(),
+                action: "happy".to_string(),
+                image: "poses/happy.png".to_string(),
+                label: "开心".to_string(),
+                motion_ids: Vec::new(),
+                enter_clip: Some(TransitionClipSpec {
+                    fps: 24.0,
+                    frames: enter_frames.clone(),
+                }),
+                exit_clip: None,
+            }],
+        };
+
+        let mut blobs = HashMap::new();
+        blobs.insert("master.png".to_string(), master_png);
+        blobs.insert("poses/happy.png".to_string(), happy_png);
+        for (i, f) in enter_frames.iter().enumerate() {
+            blobs.insert(
+                f.clone(),
+                make_synthetic_rgba_png(100, 150, [100 + i as u8 * 20, 150, 200, 255]),
+            );
+        }
+
+        let mut actor =
+            MicroMotionActor::from_manifest_and_blobs(manifest, blobs).expect("load reverse actor");
+        assert_eq!(actor.transition_clip_count(), 1);
+
+        let dt = 1.0 / 60.0;
+        let mut frame_id = 1u64;
+        let mut inp = StageAffectiveInput {
+            dt,
+            action: Live2DAction::Happy,
+            ..Default::default()
+        };
+
+        // 先正放进入 Happy 并落定
+        for _ in 0..30 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if !actor.is_playing_transition_clip() {
+                break;
+            }
+        }
+        assert_eq!(actor.active_pose_id(), Some("happy"));
+
+        // 切回 Idle：因为 exit_clip 为 None，必须自动倒放 enter_clip（帧索引从 5 递减到 0）
+        inp.action = Live2DAction::Idle;
+        let mut reversed_seq = Vec::new();
+        for _ in 0..30 {
+            inp.frame_id = frame_id;
+            frame_id += 1;
+            actor.step(&inp);
+            if let Some(clip) = actor.active_clip.as_ref() {
+                assert!(clip.reversed, "exit fallback must play enter_clip in reverse");
+                assert!(!clip.is_exit);
+                assert!(actor.master_weight().abs() < 1e-5);
+                let idx = actor.active_clip_frame_index().unwrap();
+                if reversed_seq.last().copied() != Some(idx) {
+                    reversed_seq.push(idx);
+                }
+            } else {
+                break;
+            }
+        }
+        assert_eq!(
+            reversed_seq,
+            vec![5, 4, 3, 2, 1, 0],
+            "reversed enter_clip must traverse frame indices 5 -> 0"
+        );
+        assert!(!actor.is_playing_transition_clip());
         assert_eq!(actor.active_pose_id(), None);
         assert!((actor.master_weight() - 1.0).abs() < 1e-5);
     }

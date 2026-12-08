@@ -7,7 +7,7 @@ Binary container layout (all integers little-endian, CRC32 = IEEE 802.3):
   Header (20 bytes):
     [0..8]   b"MICRORIG"        (8-byte magic)
     [8..10]  version: u16       (1)
-    [10..12] blob_count: u16    (<= 256)
+    [10..12] blob_count: u16    (<= 1024)
     [12..16] manifest_len: u32  (1..=1048576)
     [16..20] manifest_crc: u32  (IEEE CRC32 of manifest JSON bytes)
   Manifest:
@@ -44,7 +44,7 @@ MICRORIG_MAGIC = b"MICRORIG"
 MICRORIG_CONTAINER_VERSION = 1
 MAX_MICRORIG_FILE_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_JSON_BYTES = 1024 * 1024
-MAX_BLOB_COUNT = 256
+MAX_BLOB_COUNT = 1024
 
 VALID_POSE_ACTIONS = {
     "happy",
@@ -375,6 +375,36 @@ def pack_directory(
         raise ValueError("pose_variants must be a JSON array")
     warnings: List[str] = []
     seen_pose_ids = set()
+    transition_clip_count = 0
+    transition_frame_count = 0
+
+    def load_transition_clip(pose_id: str, clip_label: str, clip_obj: Any) -> int:
+        if clip_obj is None:
+            return 0
+        if not isinstance(clip_obj, dict):
+            raise ValueError(
+                f"pose '{pose_id}' {clip_label} must be an object, got {type(clip_obj).__name__}"
+            )
+        if "fps" in clip_obj and clip_obj["fps"] is not None:
+            fps = clip_obj["fps"]
+            if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps <= 0:
+                raise ValueError(f"pose '{pose_id}' {clip_label}.fps must be a positive number, got {fps!r}")
+        frames = clip_obj.get("frames")
+        if not isinstance(frames, list):
+            raise ValueError(f"pose '{pose_id}' {clip_label}.frames must be a JSON array")
+        normalized_frames: List[str] = []
+        for f_idx, frame_rel in enumerate(frames):
+            if not isinstance(frame_rel, str):
+                raise ValueError(
+                    f"pose '{pose_id}' {clip_label}.frames[{f_idx}] must be a relative path string"
+                )
+            # Validate path & image header, intentionally skipping --strict-pose-size so
+            # streaming transition frames (e.g. 672x960) can use clean scaled ratios.
+            norm_frame, _ = load_asset(frame_rel)
+            normalized_frames.append(norm_frame)
+        clip_obj["frames"] = normalized_frames
+        return len(normalized_frames)
+
     for idx, pose in enumerate(pose_variants):
         if not isinstance(pose, dict):
             raise ValueError(f"pose_variants[{idx}] must be an object")
@@ -402,6 +432,20 @@ def pack_directory(
                 raise ValueError(msg)
             warnings.append(msg)
 
+        enter_clip = get_first_key(pose, "enter_clip", "enterClip", default=None)
+        if enter_clip is not None:
+            n_enter = load_transition_clip(pose_id, "enter_clip", enter_clip)
+            if n_enter > 0:
+                transition_clip_count += 1
+                transition_frame_count += n_enter
+
+        exit_clip = get_first_key(pose, "exit_clip", "exitClip", default=None)
+        if exit_clip is not None:
+            n_exit = load_transition_clip(pose_id, "exit_clip", exit_clip)
+            if n_exit > 0:
+                transition_clip_count += 1
+                transition_frame_count += n_exit
+
     container_bytes = pack_container_bytes(manifest, blobs)
     if len(container_bytes) > MAX_MICRORIG_FILE_BYTES:
         raise ValueError(
@@ -424,6 +468,8 @@ def pack_directory(
         "roi_count": len(roi_patches),
         "appendage_count": len(appendages),
         "pose_count": len(pose_variants),
+        "transition_clip_count": transition_clip_count,
+        "transition_frame_count": transition_frame_count,
         "manifest_id": verified_manifest.get("id") or verified_manifest.get("name") or "",
         "warnings": warnings,
     }
@@ -435,6 +481,28 @@ def inspect_container(path: Path) -> Dict[str, Any]:
     poses = get_first_key(manifest, "pose_variants", "poseVariants", default=[])
     rois = get_first_key(manifest, "roi_patches", "roiPatches", default=[])
     apps = get_first_key(manifest, "spring_appendages", "springAppendages", default=[])
+    pose_summaries = []
+    total_clip_frames = 0
+    for p in poses:
+        enter_clip = get_first_key(p, "enter_clip", "enterClip", default=None)
+        exit_clip = get_first_key(p, "exit_clip", "exitClip", default=None)
+        enter_frames = len(enter_clip.get("frames", [])) if isinstance(enter_clip, dict) else 0
+        exit_frames = len(exit_clip.get("frames", [])) if isinstance(exit_clip, dict) else 0
+        total_clip_frames += enter_frames + exit_frames
+        entry: Dict[str, Any] = {
+            "id": p.get("id", ""),
+            "action": p.get("action", ""),
+            "image": p.get("image", ""),
+            "motion_ids": get_first_key(p, "motion_ids", "motionIds", default=[]),
+            "enter_clip_frames": enter_frames,
+            "exit_clip_frames": exit_frames,
+        }
+        if isinstance(enter_clip, dict) and "fps" in enter_clip:
+            entry["enter_clip_fps"] = enter_clip["fps"]
+        if isinstance(exit_clip, dict) and "fps" in exit_clip:
+            entry["exit_clip_fps"] = exit_clip["fps"]
+        pose_summaries.append(entry)
+
     return {
         "file": str(path),
         "bytes": len(raw),
@@ -450,15 +518,8 @@ def inspect_container(path: Path) -> Dict[str, Any]:
         ),
         "roi_count": len(rois),
         "appendage_count": len(apps),
-        "pose_variants": [
-            {
-                "id": p.get("id", ""),
-                "action": p.get("action", ""),
-                "image": p.get("image", ""),
-                "motion_ids": get_first_key(p, "motion_ids", "motionIds", default=[]),
-            }
-            for p in poses
-        ],
+        "transition_clip_frames_total": total_clip_frames,
+        "pose_variants": pose_summaries,
         "blobs": {k: len(v) for k, v in sorted(blobs.items())},
     }
 
