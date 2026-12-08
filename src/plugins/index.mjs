@@ -6,6 +6,9 @@
 //   2. 提供统一的 `createBuiltinPluginDescriptors(deps)`，方便 Lead 在 core-entry.mjs 中
 //      将 `dsh-harness-plugin`、`peer-watchdog-plugin` 及其他内置能力适配插件无缝接入 PluginHost。
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PLUGIN_ID_RE } from '../kernel/plugin-host.mjs';
 import { createCompanionWhatToEatPlugin } from './companion-what-to-eat.mjs';
 
@@ -225,4 +228,128 @@ export function createBuiltinPluginDescriptors(deps = {}) {
   }
 
   return descriptors;
+}
+
+// ═══════════════════════════════════════════════════════════
+// 一等原生插件（first-class native plugins）
+//
+// ★ 为什么需要：soul-swarm / agent-committee / dejavu 是随发行版分发的
+//   目录式插件（plugins/<id>/index.mjs），不需要用户手工装到 dataDir/plugins。
+//   这一组函数把它们纳入「内置描述符」，让 PluginHost 和 HPA 都能直接装载。
+//
+// ★ 来源：v4main 分支的同名实现（移植到 dev，保持两侧行为一致）。
+// ═══════════════════════════════════════════════════════════
+
+const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * 定位「发行版自带的 plugins 目录」。
+ * 两处候选：仓库布局 <root>/plugins、安装包布局 <installRoot>/plugins。
+ */
+function resolveDefaultRepoPluginsDir() {
+  const candidates = [
+    path.resolve(HERE_DIR, '..', '..', 'plugins'),
+    // 兼容发行包安装布局 app/<version>/src/plugins -> <installRoot>/plugins
+    path.resolve(HERE_DIR, '..', '..', '..', '..', 'plugins'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return candidates[0];
+}
+
+const DEFAULT_REPO_PLUGINS_DIR = resolveDefaultRepoPluginsDir();
+
+/** 一等原生插件的 id 白名单 */
+export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
+  'soul-swarm',
+  'agent-committee',
+  'dejavu',
+]);
+
+/**
+ * 把发行版自带的一等插件目录转成内置描述符。
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.repoPluginsDir] 仓库插件目录（缺省自动定位）
+ * @param {string|null} [opts.userPluginsDir] 用户插件目录（用于避让旧副本）
+ * @param {string[]} [opts.ids] 要纳入的插件 id
+ * @returns {Array} 描述符数组（每条带 entryPath）
+ */
+export function createFirstClassRepoPluginDescriptors({
+  repoPluginsDir = DEFAULT_REPO_PLUGINS_DIR,
+  userPluginsDir = null,
+  ids = FIRST_CLASS_REPO_PLUGIN_IDS,
+} = {}) {
+  const out = [];
+  if (!repoPluginsDir || !fs.existsSync(repoPluginsDir)) return out;
+
+  for (const id of (Array.isArray(ids) ? ids : FIRST_CLASS_REPO_PLUGIN_IDS)) {
+    const cleanId = String(id || '').trim();
+    if (!PLUGIN_ID_RE.test(cleanId)) continue;
+
+    const pluginDir = path.join(repoPluginsDir, cleanId);
+    const manifestPath = path.join(pluginDir, 'plugin.json');
+    if (!fs.existsSync(manifestPath)) continue;
+
+    let mf = null;
+    try {
+      mf = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^﻿/, ''));
+    } catch {
+      continue;
+    }
+    if (!mf || typeof mf !== 'object') continue;
+
+    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version >= 仓库内置版本时
+    // 主动避让；旧版残余副本（如历史拷贝的 0.4.1）不得遮蔽更新的一等内置核心。
+    if (userPluginsDir) {
+      const userManifestPath = path.join(userPluginsDir, cleanId, 'plugin.json');
+      if (fs.existsSync(userManifestPath)) {
+        let userMf = null;
+        try {
+          userMf = JSON.parse(fs.readFileSync(userManifestPath, 'utf8').replace(/^﻿/, ''));
+        } catch {
+          userMf = null;
+        }
+        if (userMf && typeof userMf === 'object') {
+          const userVer = String(userMf.version || '');
+          const repoVer = String(mf.version || '');
+          // 用户副本没写 version 或版本 >= 仓库版 → 让给用户副本
+          if (!userVer || (userVer && compareSemverLoose(userVer, repoVer) >= 0)) {
+            continue;
+          }
+        }
+      }
+    }
+
+    const entryPath = path.join(pluginDir, 'index.mjs');
+    if (!fs.existsSync(entryPath)) continue;
+
+    out.push({
+      id: cleanId,
+      name: String(mf.name || cleanId),
+      version: String(mf.version || '0.0.0'),
+      description: String(mf.description || ''),
+      category: String(mf.category || 'plugin'),
+      enabled: mf.enabled !== false,
+      capabilities: Array.isArray(mf.capabilities) ? [...mf.capabilities] : [],
+      requires: Array.isArray(mf.requires) ? [...mf.requires] : [],
+      entryPath,
+      meta: { ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}), firstClassNative: true },
+    });
+  }
+  return out;
+}
+
+/** 宽松版语义化比较：只比数字段，拿不准就当相等（0） */
+function compareSemverLoose(a, b) {
+  const pa = String(a).split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b).split('.').map((x) => parseInt(x, 10) || 0);
+  const n = Math.max(pa.length, pb.length);
+  for (let i = 0; i < n; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
 }

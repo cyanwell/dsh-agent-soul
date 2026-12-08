@@ -110,7 +110,7 @@ import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
 import { createPluginHost } from './kernel/plugin-host.mjs';
 import { isPluginsPath, handlePluginsApi, hasPluginRoute, dispatchPluginRoute, bindPluginHost } from './kernel/plugins-http.mjs';
-import { createBuiltinPluginDescriptors } from './plugins/index.mjs';
+import { createBuiltinPluginDescriptors, createFirstClassRepoPluginDescriptors } from './plugins/index.mjs';
 import { registerCoderTools } from './harness/coder-tools.mjs';
 import { createMcpClientHub } from './harness/mcp-client-hub.mjs';
 import { createHarnessRuntime } from './harness/session-runtime.mjs';
@@ -1217,10 +1217,22 @@ const peerWatchdogPlugin = createPeerWatchdogPlugin({
   },
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
+// ★ 一等原生插件（soul-swarm / agent-committee / dejavu）：
+//   随发行版分发的目录式插件，免手工安装到 dataDir/plugins。
+//   若用户目录已有同 id 副本则自动避让，零双实例冲突。
+const firstClassRepoPlugins = (!isSafeReadonlyOrManaged
+  && !(config.plugins && config.plugins.enabled === false))
+  ? createFirstClassRepoPluginDescriptors({
+      userPluginsDir: (config.plugins && config.plugins.userDir)
+        ? resolvePath(config.plugins.userDir)
+        : (config.dataDir ? path.join(config.dataDir, 'plugins') : null),
+    })
+  : [];
 const builtinPlugins = createBuiltinPluginDescriptors({
   includeTelemetry: true,
   dshHarnessPlugin,
   peerWatchdogPlugin,
+  extraPlugins: firstClassRepoPlugins,
 });
 // ★ Live2D 桌宠统一开放总线（PluginHost 共享服务 ctx.services.companion + HTTP /api/companion/bus/* + 统一 Soul MCP soul_companion_bus）
 const companionWatcher = configureGlobalSessionWatcher({ config, llm, store, control });
@@ -1273,8 +1285,9 @@ if (!(config.plugins && config.plugins.enabled === false)) {
 }
 
 // ── HPA 新宿主：接管 /api/p/* 的插件路由 ──
-// ★ 通用接线：只依赖 builtinPlugins，不引用任何版本特有变量
-//   （v4main 有 firstClassRepoPlugins、dev 没有，所以这里不能碰它）。
+// ★ 通用接线：只依赖 builtinPlugins —— 它已经聚合了全部内置插件
+//   （含 firstClassRepoPlugins 里的一等原生插件），所以接线本身不需要知道
+//   有几个插件、是哪个版本，dev 和 v4main 都能直接跑。
 // ★ 回退开关：AGENTSOUL_HPA=off 即完全走旧路径。
 // ★ 任何异常都只降级、不影响核心服务。
 let hpaRuntime = null;
