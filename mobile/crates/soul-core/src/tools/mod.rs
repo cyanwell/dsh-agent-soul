@@ -18,6 +18,7 @@ pub mod patch;
 pub mod soul;
 pub mod todo;
 pub mod tool_log;
+pub mod workspace;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -144,6 +145,7 @@ impl ToolRegistry {
         r.register(Arc::new(patch::PatchFile));
         r.register(Arc::new(tool_log::ToolLogRead));
         r.register(Arc::new(echo::SoulEchoSearch));
+        r.register(Arc::new(workspace::WorkspaceStatus));
         r
     }
 
