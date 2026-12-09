@@ -18,6 +18,12 @@ import { BREAKER, Breaker, withTimeout } from './breaker.mjs';
 import { createEventBus } from './events.mjs';
 import { activateInSandbox } from './sandbox-boot.mjs';
 import {
+  reloadPlugin,
+  installWithStore,
+  upgradeWithStore,
+  uninstallWithStore,
+} from './hot-reload.mjs';
+import {
   ERROR_CODES,
   DEFAULT_QUOTA,
   makeError,
@@ -70,6 +76,7 @@ export class Host {
     this._descriptors = new Map(); // id → 归一化描述符
     this._breakers = new Map();    // id → Breaker
     this._sandboxes = new Map();   // id → 沙箱对象（inline 档位没有）
+    this._storeProvider = null;    // 可选插件商店提供者
 
     // 事件总线：插件之间、宿主与插件之间唯一的跨边界通知通道
     this.bus = options.bus || createEventBus({ logger: (m) => this.logger(null, m) });
@@ -353,6 +360,35 @@ const neg = negotiate(
   listRoutes() {
     return this.ctx.listRoutes();
   }
+
+  /** 注销插件：若正在运行则先停用，再从注册表与本地映射移除 */
+  async unregister(id) {
+    const rec = this.registry.get(id);
+    if (!rec) return makeError(ERROR_CODES.NOT_FOUND, `插件不存在：${id}`, id);
+    if (rec.state === STATE.ACTIVE || rec.state === STATE.DEGRADED) {
+      await this.deactivate(id);
+    }
+    const res = this.registry.unregister(id);
+    if (!res.ok) return res;
+    this._descriptors.delete(id);
+    this._breakers.delete(id);
+    this.bus.emit('plugin:unregistered', { pluginId: id });
+    return { ok: true, id };
+  }
+
+  /** 热更新插件：停用旧实例 → 可选替换描述符 → 重新激活（失败自动回滚） */
+  async reload(id, nextRawDescriptor, defaults = {}) {
+    return reloadPlugin(this, id, nextRawDescriptor, defaults);
+  }
+
+  /** 注册外部插件商店提供者（install / upgrade / uninstall / verify?） */
+  registerStoreProvider(provider) {
+    this._storeProvider = provider || null;
+  }
+
+  installPlugin(spec) { return installWithStore(this, spec); }
+  upgradePlugin(id, spec) { return upgradeWithStore(this, id, spec); }
+  uninstallPlugin(id, opts) { return uninstallWithStore(this, id, opts); }
 
   /** 观测快照 */
   snapshot() {
