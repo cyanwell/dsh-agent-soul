@@ -86,6 +86,7 @@ import dev.agentsoul.mobile.ui.components.Dot
 import dev.agentsoul.mobile.ui.components.SemanticBadge
 import dev.agentsoul.mobile.ui.components.SoulChip
 import dev.agentsoul.mobile.ui.components.SoulIcons
+import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.blockShape
 import dev.agentsoul.mobile.ui.theme.mix
@@ -677,14 +678,13 @@ private fun SessionRow(
             Modifier
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
-                .height(IntrinsicSize.Min)
                 .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
                 .background(if (selected) mix(p.surface2, p.accentPrimary, 0.14f) else Color.Transparent)
                 .combinedClickable(onClick = { onSelect(s.sessionId) }, onLongClick = { menu = true })
-                .testTag("session_row_${s.sessionId}"),
+                .testTag("session_row_${s.sessionId}")
+                .leftBar(if (selected) p.accentPrimary else null, 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(3.dp).fillMaxHeight().background(if (selected) p.accentPrimary else Color.Transparent))
             Column(Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 6.dp)) {
                 Text(
                     if (title.length > 18) title.take(18) + "…" else title,

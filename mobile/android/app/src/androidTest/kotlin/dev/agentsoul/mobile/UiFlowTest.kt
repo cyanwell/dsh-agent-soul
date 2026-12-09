@@ -169,7 +169,12 @@ class UiFlowTest {
         llm.close()
     }
 
-    private fun waitTag(tag: String, ms: Long = 15_000) = rule.waitUntilAtLeastOneExists(hasTestTag(tag), ms)
+    /**
+     * 等某个 testTag 出现。查「未合并」的语义树：可点的容器（整条助手消息、会话行）会把子节点的语义合并进来，
+     * 合并后只留父节点的 testTag，子节点的 tag（代码块、星标点）在合并树里就找不到了。
+     */
+    private fun waitTag(tag: String, ms: Long = 15_000) =
+        rule.waitUntil(ms) { rule.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
 
     private fun waitText(text: String, ms: Long = 15_000) = rule.waitUntilAtLeastOneExists(hasText(text, substring = true), ms)
 
@@ -677,7 +682,7 @@ class UiFlowTest {
         waitText("内容还少，不用换气")
     }
 
-    private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
 
     /** 输入框里现在的内容（不是标签文字）。 */
     private fun inputOf(tag: String): String? =

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -82,7 +83,11 @@ fun StageScreen(vm: StageVm = viewModel()) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(SoulSpacing.pageMargin),
         verticalArrangement = Arrangement.spacedBy(SoulSpacing.gutter),
     ) {
-        StageSlot(Modifier.fillMaxWidth().aspectRatio(3f / 4f).heightIn(max = 520.dp), p)
+        // 舞台高度：竖屏按 3:4，但不超过可视高度的 60%（横屏时屏高只有 400 多 dp，原来 520dp 比屏幕还高，
+        // 人物只露一截、一滑就从头跳到脚）。用屏幕尺寸算，不用 BoxWithConstraints，免得碰上固有尺寸测量的问题。
+        val cfg = androidx.compose.ui.platform.LocalConfiguration.current
+        val stageH = minOf((cfg.screenWidthDp - 32) * 4f / 3f, cfg.screenHeightDp * 0.6f, 520f).coerceAtLeast(160f)
+        StageSlot(Modifier.fillMaxWidth().height(stageH.dp), p)
         ErrorLine(err) { vm.dismissError() }
         t?.let { tel -> Telemetry(tel, doctor) }
     }

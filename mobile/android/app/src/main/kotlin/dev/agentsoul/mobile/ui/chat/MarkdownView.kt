@@ -49,6 +49,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import dev.agentsoul.mobile.ui.components.Hairline
 import dev.agentsoul.mobile.ui.components.SemanticBadge
+import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
 import dev.agentsoul.mobile.ui.theme.mix
@@ -88,11 +89,9 @@ private fun MdBlockView(b: MdBlock) {
         is MdBlock.Quote -> Row(
             Modifier
                 .fillMaxWidth()
-                .height(IntrinsicSize.Min)
                 .clip(RoundedCornerShape(if (p.isLight) 4.dp else 8.dp))
-                .background(mix(p.surface1, p.accentSecondary, 0.07f)),
+                .background(mix(p.surface1, p.accentSecondary, 0.07f)).leftBar(p.accentSecondary, 3.dp),
         ) {
-            Box(Modifier.width(3.dp).fillMaxHeight().background(p.accentSecondary))
             Text(inline(b.text, p), style = t.body.copy(color = p.textSecondary, fontSize = t.body.fontSize * 0.96f), modifier = Modifier.padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp))
         }
         is MdBlock.ListItem -> Row(Modifier.padding(start = (b.indent * 14).dp)) {
