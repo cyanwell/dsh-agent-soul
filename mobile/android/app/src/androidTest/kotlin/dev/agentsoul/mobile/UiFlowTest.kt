@@ -156,6 +156,12 @@ class UiFlowTest {
 
     @Before
     fun setUp() {
+        // 第一次发送时 App 会申请通知权限：系统权限弹窗盖在 App 上面，会让后面的点按和取节点失效
+        // （设备测试里 l、s 在清过数据后报「No compose hierarchies」/ 发送没反应）。这里先授予，弹窗就不会出现。
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            val instr = InstrumentationRegistry.getInstrumentation()
+            instr.uiAutomation.grantRuntimePermission(instr.targetContext.packageName, android.Manifest.permission.POST_NOTIFICATIONS)
+        }
         llm = ScriptedSse()
         runBlocking {
             val e = app.engineHolder.engine()
