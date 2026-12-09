@@ -27,6 +27,7 @@ pub mod feedback;
 pub mod harness;
 pub mod link;
 mod logging;
+pub mod memsync;
 pub mod notify;
 pub mod p4;
 pub mod p5;
@@ -40,6 +41,7 @@ pub use engine::SoulEngine;
 pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
 pub use feedback::{FeedbackCategory, FeedbackDraft, FeedbackInput};
 pub use link::{LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget};
+pub use memsync::{MemorySyncMode, MemorySyncPreview, MemorySyncReport, MemorySyncStatus, SyncSample, SyncSide, SyncSkip};
 pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
 pub use turn::TurnHandle;
 pub use types::*;
@@ -56,7 +58,9 @@ pub use types::*;
 /// 期 D 换气设置、VITAL、工具原文分页（`huanqi_settings`、`set_huanqi_settings`、`vitals`、`tool_log_slice`）为 11；
 /// `NotifyStatus` 加 `api_key_needs_reentry`、`breezeblue_key_needs_reentry`（密钥解不开时提示重新输入）为 12；
 /// 连接电脑：局域网配对（`link_status`、`link_pair`、`link_check`、`link_recent`、`link_send`、`link_unpair`）为 13；
-/// 反馈 / 提 Issue（`feedback_draft`）为 14。
-pub const FFI_API_VERSION: u32 = 14;
+/// 反馈 / 提 Issue（`feedback_draft`）为 14；
+/// 记忆同步与独立（`memory_sync_status`、`set_memory_sync_mode`、`memory_sync_reset_peer`、`memory_sync_preview`、
+/// `memory_sync_run`，`LedgerEntryView.origin`）为 15。
+pub const FFI_API_VERSION: u32 = 15;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

@@ -93,6 +93,10 @@ pub(crate) struct Inner {
     pub(crate) link_rt: Mutex<crate::link::LinkRuntime>,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
+    /// 记忆同步（FFI 15）：同一时刻只跑一次预演或执行。
+    pub(crate) memsync_run: Arc<tokio::sync::Mutex<()>>,
+    /// 记忆同步：`config/memsync.json` 的读-改-写串行。
+    pub(crate) memsync_file: Mutex<()>,
 }
 
 impl Inner {
@@ -189,8 +193,15 @@ impl Drop for OpenGuard {
     }
 }
 
+/// 本机行（或不需要来源标签的地方）。
 fn entry_view(e: &LedgerEntry) -> LedgerEntryView {
+    entry_view_with(e, None)
+}
+
+/// `origin`：记忆同步进来的行是「来自 <电脑名>」（FFI 15），其余为 `None`。
+fn entry_view_with(e: &LedgerEntry, origin: Option<String>) -> LedgerEntryView {
     LedgerEntryView {
+        origin,
         row_id: e.row_id,
         t: e.t.clone(),
         entry_type: e.entry_type.clone(),
@@ -207,7 +218,7 @@ fn entry_view(e: &LedgerEntry) -> LedgerEntryView {
     }
 }
 
-fn ledger_error(e: soul_core::ledger::LedgerError) -> SoulError {
+pub(crate) fn ledger_error(e: soul_core::ledger::LedgerError) -> SoulError {
     match e.code {
         "READONLY" => SoulError::ReadOnly { code: e.code.into(), detail: e.message },
         "STORE_WRITE_FAILED" => SoulError::Io { detail: e.message },
@@ -402,6 +413,8 @@ impl SoulEngine {
             last_doctor: Mutex::new(None),
             link_rt: Mutex::new(crate::link::LinkRuntime::default()),
             heartbeat_lock: tokio::sync::Mutex::new(()),
+            memsync_run: Arc::new(tokio::sync::Mutex::new(())),
+            memsync_file: Mutex::new(()),
         };
         *inner.activity.lock().unwrap_or_else(|p| p.into_inner()) = crate::p4::load_activity(&inner.paths);
         if inner.whole_read_only.is_none() {
@@ -517,7 +530,13 @@ impl SoulEngine {
         let ledger = self.inner.ledger();
         let page = ledger.page(query.after_row, limit);
         let last = page.last().map(|e| e.row_id).unwrap_or(query.after_row);
-        Ok(LedgerPage { entries: page.iter().map(entry_view).collect(), total: ledger.len(), has_more: last < ledger.len() })
+        // 同步进来的行标出「来自 <电脑名>」：电脑名记在 config/memsync.json（这一页有导入行才去读）
+        let sync = page.iter().any(|e| !e.is_local()).then(|| soul_core::memsync::load_state(&self.inner.paths));
+        let origin = |e: &LedgerEntry| {
+            let s = sync.as_ref()?;
+            ledger.sync_source(e).map(|id| soul_core::memsync::origin_text(&s.peer_name(id)))
+        };
+        Ok(LedgerPage { entries: page.iter().map(|e| entry_view_with(e, origin(e))).collect(), total: ledger.len(), has_more: last < ledger.len() })
     }
 
     /// 界面上写一条账本：算用户本人的操作，promise 的人签由这里置位（§5.1）。

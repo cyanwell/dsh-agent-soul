@@ -527,7 +527,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `filtered: UInt`、`hasMore: Boolean`。
 - `MemorySyncReport`
   - `pulled: UInt`、`pushed: UInt`。
-  - `skipped: List<SyncSkip>`：`reason` 的取值有 `SECRET`、`DUP`、`DUP_CONTENT`、`HASH_MISMATCH`、`TYPE`、`AUDIENCE`。
+  - `skipped: List<SyncSkip>`：`reason` 的取值有 `SECRET`、`DUP`、`DUP_CONTENT`、`HASH_MISMATCH`、`TYPE`、`AUDIENCE`，以及极少见的 `TOO_LARGE`（单行序列化后超过 48 KB，发送方越过它，免得分页卡死）、`EMPTY`（收到的正文为空）。
   - `pullDone: Boolean`、`pushDone: Boolean`：这个方向是否已经追平。没追平就再调一次。
   - `desktopAccept: MemorySyncMode`。
 
@@ -542,6 +542,10 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | 收到的是自己发出的页 | `Gate` | `MEMSYNC_SELF_LOOP` |
 | 电脑端发现这台手机换了实例 ID | `Gate` | `MEMSYNC_INSTANCE_MISMATCH` |
 | 电脑端的页格式不对 | `Gate` | `MEMSYNC_BAD_PAGE` |
+| 电脑端是只读部署，不收推送（403） | `Gate` | `MEMSYNC_READONLY` |
+| 电脑端还没有实例 ID（503） | `Gate` | `MEMSYNC_NO_INSTANCE` |
+| 电脑端正忙（503），或本机已有一次预演 / 执行在跑。可以稍后重试 | `Busy` | `MEMSYNC_BUSY` |
+| 推送的一页超过电脑端的请求体上限（413）。正常不会出现：手机端每页不超过 48 KB | `Invalid(field = page)` | `BODY_TOO_LARGE` |
 | 其余 | 同 §1.13 | `LINK_UNPAIRED`、`Network` 等 |
 
 **来源标记**（界面必须展示）

@@ -1,0 +1,509 @@
+//! 记忆同步与独立（FFI 15）。契约见 `UI-CONTRACT.md` §1.15，协议见 `MEMSYNC-PROTOCOL.md`。
+//!
+//! 手机和电脑各是一个灵魂，只交换账本里本机写的 `fact` / `gain` / `loss` / `shelved`；收到的一律落成导入行。
+//! 传输走 §1.13 的配对通道（`soul_llm::link::DesktopLink` 的 `memory_*`），手机永远是发起方。
+//!
+//! - 本地状态 `config/memsync.json`（`soul_core::memsync::MemsyncState`）：模式、按电脑实例 ID 分的拉取游标、
+//!   第一次见到的首行指纹、电脑名、累计数、最近一次的时间和错误。`config/` 不进导出包。
+//! - 拉：每拉一页先落库、再推进游标，所以能断点续传；电脑的实例 ID 或首行指纹变了就停下报 `MEMSYNC_ORIGIN_CHANGED`，
+//!   一个字都不写，等用户确认后调 `memory_sync_reset_peer`。
+//! - 推：先问电脑端收到哪了（`received.lastRow`），从那里逐页 POST。一行都没有的页不发（被过滤的行下次会再扫一遍，只在本机）。
+//! - 两端都允许的方向才走；一个方向都走不了报 `MEMSYNC_DESKTOP_DISABLED`。预演不报这个，把 `desktopAccept` 交给界面。
+//! - 整体只读：改模式、重置、执行报 `ReadOnly`；预演照常（不写任何东西）。
+
+use std::sync::Arc;
+
+use serde_json::Value;
+use soul_core::ledger::parse_sync_page;
+use soul_core::memsync::{self as ms, MemsyncState, SyncOrigin, SyncPage};
+use soul_llm::link::DesktopLink;
+use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
+
+use crate::engine::{Inner, SoulEngine, ledger_error};
+use crate::error::SoulError;
+use crate::link::{connect, map_err, note};
+
+/// `memory_sync_run` 每个方向最多走几页。
+pub const MAX_PAGES: u32 = 50;
+/// 预演最多给几条样例。
+pub const SAMPLES: usize = 5;
+/// 样例正文截到多少个字。
+pub const SAMPLE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MemorySyncMode {
+    Off,
+    /// 手机从电脑拉（电脑导出）。
+    Pull,
+    /// 手机推给电脑（电脑导入）。
+    Push,
+    Both,
+}
+
+impl MemorySyncMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Pull => "pull",
+            Self::Push => "push",
+            Self::Both => "both",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s.trim() {
+            "pull" => Self::Pull,
+            "push" => Self::Push,
+            "both" => Self::Both,
+            _ => Self::Off,
+        }
+    }
+
+    fn pull(self) -> bool {
+        matches!(self, Self::Pull | Self::Both)
+    }
+
+    fn push(self) -> bool {
+        matches!(self, Self::Push | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MemorySyncStatus {
+    pub mode: MemorySyncMode,
+    /// 本机实例 ID（32 位十六进制）。整体只读且还没生成过时为空串（只读时不落盘生成）。
+    pub instance_id: String,
+    /// 拉取过的那台电脑。
+    pub peer_instance_id: Option<String>,
+    pub peer_label: Option<String>,
+    /// 拉取游标：电脑端的 row。
+    pub pull_after: Option<u64>,
+    pub pulled_total: u64,
+    pub pushed_total: u64,
+    pub last_run_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncSample {
+    /// 发送方的 row。
+    pub row: u64,
+    pub entry_type: String,
+    /// 截到 200 字。
+    pub text: String,
+    pub t: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncSkip {
+    pub row: u64,
+    /// `SECRET`、`DUP`、`DUP_CONTENT`、`HASH_MISMATCH`、`TYPE`、`AUDIENCE`（另有极少见的 `TOO_LARGE`、`EMPTY`）。
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SyncSide {
+    /// 这一页能导入或能发出的条数。
+    pub rows: u32,
+    pub samples: Vec<SyncSample>,
+    pub skipped: Vec<SyncSkip>,
+    pub filtered: u32,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MemorySyncPreview {
+    /// 电脑端允许的方向。
+    pub desktop_accept: MemorySyncMode,
+    /// 本次会走的方向才有。
+    pub pull: Option<SyncSide>,
+    pub push: Option<SyncSide>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MemorySyncReport {
+    pub pulled: u32,
+    pub pushed: u32,
+    pub skipped: Vec<SyncSkip>,
+    /// 这个方向是否已经追平（这次不走的方向为 true）。没追平就再调一次。
+    pub pull_done: bool,
+    pub push_done: bool,
+    pub desktop_accept: MemorySyncMode,
+}
+
+fn gate(code: &str, detail: impl Into<String>) -> SoulError {
+    SoulError::Gate { code: code.into(), detail: detail.into() }
+}
+
+/// 传输层错误 → FFI 错误：大多同 §1.13；电脑端忙（503 `MEMSYNC_BUSY`）报可重试的 `Busy`，
+/// 413 是这一页太大（字段 `page`，不是 `text`）。其余（`MEMSYNC_READONLY`、`MEMSYNC_NO_INSTANCE` 等）原样透传成 `Gate`。
+fn link_err(e: soul_llm::link::LinkError) -> SoulError {
+    match map_err(e) {
+        SoulError::Gate { code, detail } if code == "MEMSYNC_BUSY" => SoulError::Busy { code, detail },
+        SoulError::Invalid { code, detail, .. } if code == "BODY_TOO_LARGE" => SoulError::Invalid { code, field: "page".into(), detail },
+        other => other,
+    }
+}
+
+fn now_iso() -> String {
+    soul_core::clock::now_local_iso()
+}
+
+fn skips(v: &[ms::SyncSkip]) -> impl Iterator<Item = SyncSkip> + '_ {
+    v.iter().map(|s| SyncSkip { row: s.row, reason: s.reason.clone() })
+}
+
+fn sample(row: u64, entry_type: &str, text: &str, t: &str) -> SyncSample {
+    SyncSample { row, entry_type: entry_type.into(), text: text.chars().take(SAMPLE_CHARS).collect(), t: t.into() }
+}
+
+fn u32_of(n: u64) -> u32 {
+    n.min(u32::MAX as u64) as u32
+}
+
+/// `config/memsync.json` 的读-改-写（进程内串行，原子替换）。
+fn update_state(inner: &Inner, f: impl FnOnce(&mut MemsyncState)) -> Result<MemsyncState, SoulError> {
+    let _g = inner.memsync_file.lock().unwrap_or_else(|p| p.into_inner());
+    let mut s = ms::load_state(&inner.paths);
+    f(&mut s);
+    ms::save_state(&inner.paths, &s)?;
+    Ok(s)
+}
+
+/// 本机实例 ID：可写时没有就生成；整体只读时只读，没有就是 `None`。
+fn instance_id(inner: &Inner) -> Result<Option<String>, SoulError> {
+    if inner.writable().is_ok() {
+        Ok(Some(ms::ensure_instance_id(&inner.paths, &now_iso())?))
+    } else {
+        Ok(ms::read_instance_id(&inner.paths))
+    }
+}
+
+fn status_of(inner: &Inner) -> MemorySyncStatus {
+    let me = instance_id(inner).unwrap_or_else(|e| {
+        log::warn!("实例 ID 取不到：{e}");
+        None
+    });
+    let s = ms::load_state(&inner.paths);
+    let peer = s.peers.get(s.peer.as_deref().unwrap_or(""));
+    MemorySyncStatus {
+        mode: MemorySyncMode::parse(s.mode()),
+        instance_id: me.unwrap_or_default(),
+        peer_instance_id: s.peer.clone(),
+        peer_label: peer.and_then(|p| p.label.clone()),
+        pull_after: peer.and_then(|p| p.pull_after),
+        pulled_total: s.pulled_total,
+        pushed_total: s.pushed_total,
+        last_run_at: s.last_run_at.clone(),
+        last_error: s.last_error.clone(),
+    }
+}
+
+/// 电脑端 `/api/memory/status` 的要点。
+struct Desk {
+    instance_id: String,
+    label: Option<String>,
+    accept: MemorySyncMode,
+    first_row_hash: String,
+    received_last_row: Option<u64>,
+}
+
+fn desk_of(v: &Value, me: &str) -> Result<Desk, SoulError> {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(f) = s("format")
+        && f != ms::FORMAT
+    {
+        return Err(gate("MEMSYNC_BAD_PAGE", format!("电脑端的同步格式是 {f}，这台手机只认 {}", ms::FORMAT)));
+    }
+    let id = s("instanceId").unwrap_or_default();
+    if !ms::is_instance_id(&id) {
+        return Err(gate("MEMSYNC_BAD_PAGE", "电脑端没有给出合法的实例 ID（电脑端版本太旧？）"));
+    }
+    if id == me {
+        return Err(gate("MEMSYNC_SELF_LOOP", "电脑端的实例 ID 和这台手机一样：不能和自己同步"));
+    }
+    Ok(Desk {
+        instance_id: id,
+        label: s("label").filter(|l| !l.trim().is_empty()),
+        accept: MemorySyncMode::parse(&s("accept").unwrap_or_default()),
+        first_row_hash: s("firstRowHash").unwrap_or_default(),
+        received_last_row: v.pointer("/received/lastRow").and_then(Value::as_u64),
+    })
+}
+
+/// 纪元：记下的电脑换了实例 ID，或同一台电脑的首行指纹变了（重装、还原、清空），就停下。
+/// 空的首行指纹不算纪元（对端账本原来是空的，写了第一条以后指纹必然变化），见 `memsync::epoch_changed`。
+fn check_epoch(state: &MemsyncState, desk_id: &str, first_row_hash: &str) -> Result<(), SoulError> {
+    let changed = || {
+        gate(
+            "MEMSYNC_ORIGIN_CHANGED",
+            "电脑的实例 ID 或账本首行变了（重装或还原过）。没有写入任何东西；确认要从头对一遍后，调 memorySyncResetPeer 再同步",
+        )
+    };
+    if state.peer.as_deref().is_some_and(|p| p != desk_id) {
+        return Err(changed());
+    }
+    if ms::epoch_changed(state.peers.get(desk_id).and_then(|p| p.first_row_hash.as_deref()), first_row_hash) {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// 拉来的页要和 status 报的是同一台电脑、同一个纪元，游标也要对得上。
+/// status 报的首行指纹是空串时（电脑账本当时是空的），页头带上非空指纹不算变。
+fn check_pulled(page: &SyncPage, desk: &Desk, after: u64) -> Result<(), SoulError> {
+    if page.origin.instance_id != desk.instance_id || ms::epoch_changed(Some(&desk.first_row_hash), &page.origin.first_row_hash) {
+        return Err(gate("MEMSYNC_ORIGIN_CHANGED", "拉到的页和电脑端报的实例 ID 或首行指纹对不上：没有写入任何东西"));
+    }
+    if page.after != after || (page.has_more && page.next <= after) {
+        return Err(gate("MEMSYNC_BAD_PAGE", "电脑端的页游标对不上"));
+    }
+    Ok(())
+}
+
+fn my_origin(inner: &Inner, me: &str) -> SyncOrigin {
+    SyncOrigin {
+        instance_id: me.into(),
+        kind: ms::KIND_MOBILE.into(),
+        label: Some(format!("AgentSoul 手机 · {}", inner.config.device_model)),
+        first_row_hash: String::new(),
+    }
+}
+
+/// 一次预演或执行要用到的东西。
+struct Job {
+    inner: Arc<Inner>,
+    link: Box<dyn DesktopLink>,
+    token: Zeroizing<String>,
+    me: String,
+    mode: MemorySyncMode,
+}
+
+impl Job {
+    fn secrets(&self) -> Vec<Zeroizing<String>> {
+        // 密钥柜里的全部明文（供应商 key、TTS key、连接电脑的凭证）：只在内存里比对，Zeroizing 负责清零
+        self.inner.llm.vault.reveal_all()
+    }
+
+    async fn desk(&self, cancel: &CancellationToken) -> Result<Desk, SoulError> {
+        let v = self.link.memory_status(&self.token, &self.me, cancel).await.map_err(link_err)?;
+        desk_of(&v, &self.me)
+    }
+
+    async fn preview(self, cancel: CancellationToken) -> Result<MemorySyncPreview, SoulError> {
+        let desk = self.desk(&cancel).await?;
+        let keys = self.secrets();
+        let secrets: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
+        let mut out = MemorySyncPreview { desktop_accept: desk.accept, pull: None, push: None };
+        if self.mode.pull() && desk.accept.pull() {
+            let state = ms::load_state(&self.inner.paths);
+            check_epoch(&state, &desk.instance_id, &desk.first_row_hash)?;
+            let after = state.peers.get(&desk.instance_id).and_then(|p| p.pull_after).unwrap_or(0);
+            let raw = self.link.memory_export(&self.token, after, ms::LIMIT_DEFAULT as u32, &cancel).await.map_err(link_err)?;
+            let page = parse_sync_page(&raw).map_err(ledger_error)?;
+            check_pulled(&page, &desk, after)?;
+            let plan = self.inner.ledger().plan_sync_import(&raw, &page, &self.me, &secrets).map_err(ledger_error)?;
+            out.pull = Some(SyncSide {
+                rows: plan.rows.len() as u32,
+                samples: plan.rows.iter().take(SAMPLES).map(|e| sample(e.legacy_line.unwrap_or(0), &e.entry_type, &e.text, &e.t)).collect(),
+                skipped: skips(&page.skipped).chain(skips(&plan.skipped)).collect(),
+                filtered: u32_of(page.filtered),
+                has_more: page.has_more,
+            });
+        }
+        if self.mode.push() && desk.accept.push() {
+            // 和执行一样越过一行都没有的页，给出第一张真正会发出去的页
+            let origin = my_origin(&self.inner, &self.me);
+            let mut after = desk.received_last_row.unwrap_or(0);
+            let mut side = SyncSide { rows: 0, samples: vec![], skipped: vec![], filtered: 0, has_more: false };
+            loop {
+                let page = self.inner.ledger().export_sync_page(after, ms::LIMIT_DEFAULT, ms::PAGE_MAX_BYTES, &secrets, &origin);
+                side.skipped.extend(skips(&page.skipped));
+                side.filtered = side.filtered.saturating_add(u32_of(page.filtered));
+                side.has_more = page.has_more;
+                if !page.rows.is_empty() || !page.has_more {
+                    side.rows = page.rows.len() as u32;
+                    side.samples = page.rows.iter().take(SAMPLES).map(|r| sample(r.row, &r.entry_type, &r.text, &r.t)).collect();
+                    break;
+                }
+                after = page.next;
+            }
+            out.push = Some(side);
+        }
+        Ok(out)
+    }
+
+    async fn run(self, max_pages: u32, cancel: CancellationToken) -> Result<MemorySyncReport, SoulError> {
+        let desk = self.desk(&cancel).await?;
+        let do_pull = self.mode.pull() && desk.accept.pull();
+        let do_push = self.mode.push() && desk.accept.push();
+        if !do_pull && !do_push {
+            return Err(gate(
+                "MEMSYNC_DESKTOP_DISABLED",
+                format!("电脑端没有打开记忆同步，或不允许这个方向（电脑端允许：{}）：在电脑的「手机配对」页里打开", desk.accept.as_str()),
+            ));
+        }
+        let keys = self.secrets();
+        let secrets: Vec<&str> = keys.iter().map(|k| k.as_str()).collect();
+        let mut report = MemorySyncReport { pulled: 0, pushed: 0, skipped: vec![], pull_done: !do_pull, push_done: !do_push, desktop_accept: desk.accept };
+        let inner = &self.inner;
+        let id = desk.instance_id.clone();
+
+        if do_pull {
+            let state = ms::load_state(&inner.paths);
+            check_epoch(&state, &id, &desk.first_row_hash)?;
+            // 钉住这台电脑：第一次见到的非空首行指纹记下来，之后对不上就停（空的不记，等对端写了第一条再记）
+            update_state(inner, |s| {
+                s.peer = Some(id.clone());
+                let p = s.peers.entry(id.clone()).or_default();
+                ms::pin_epoch(&mut p.first_row_hash, &desk.first_row_hash);
+                if desk.label.is_some() {
+                    p.label = desk.label.clone();
+                }
+                p.last_seen_at = Some(now_iso());
+            })?;
+            let mut after = state.peers.get(&id).and_then(|p| p.pull_after).unwrap_or(0);
+            for _ in 0..max_pages {
+                let raw = self.link.memory_export(&self.token, after, ms::LIMIT_DEFAULT as u32, &cancel).await.map_err(link_err)?;
+                let page = parse_sync_page(&raw).map_err(ledger_error)?;
+                check_pulled(&page, &desk, after)?;
+                // 先落库……
+                let rep = inner.ledger().import_sync_page(&raw, &page, &self.me, &secrets).map_err(ledger_error)?;
+                report.pulled = report.pulled.saturating_add(u32_of(rep.imported));
+                report.skipped.extend(skips(&page.skipped).chain(skips(&rep.skipped)));
+                // ……再推进游标
+                update_state(inner, |s| {
+                    let p = s.peers.entry(id.clone()).or_default();
+                    p.pull_after = Some(page.next);
+                    ms::pin_epoch(&mut p.first_row_hash, &page.origin.first_row_hash);
+                    if let Some(l) = page.origin.label.as_deref().filter(|l| !l.trim().is_empty()) {
+                        p.label = Some(l.to_string());
+                    }
+                    s.pulled_total = s.pulled_total.saturating_add(rep.imported);
+                })?;
+                after = page.next;
+                if !page.has_more {
+                    report.pull_done = true;
+                    break;
+                }
+            }
+        }
+
+        if do_push {
+            // 推送的游标以电脑端为准：手机本地丢了也能续上
+            let origin = my_origin(inner, &self.me);
+            let mut after = desk.received_last_row.unwrap_or(0);
+            let mut posted = 0;
+            while posted < max_pages {
+                let page = inner.ledger().export_sync_page(after, ms::LIMIT_DEFAULT, ms::PAGE_MAX_BYTES, &secrets, &origin);
+                report.skipped.extend(skips(&page.skipped));
+                if !page.rows.is_empty() {
+                    let body = serde_json::to_vec(&page).map_err(|e| SoulError::internal(e.to_string()))?;
+                    let v = self.link.memory_import(&self.token, body, &cancel).await.map_err(link_err)?;
+                    let imported = v.get("imported").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(sk) = v.get("skipped").and_then(|x| serde_json::from_value::<Vec<ms::SyncSkip>>(x.clone()).ok()) {
+                        report.skipped.extend(skips(&sk));
+                    }
+                    report.pushed = report.pushed.saturating_add(u32_of(imported));
+                    update_state(inner, |s| s.pushed_total = s.pushed_total.saturating_add(imported))?;
+                    posted += 1;
+                }
+                after = page.next;
+                if !page.has_more {
+                    report.push_done = true;
+                    break;
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+impl SoulEngine {
+    /// 准备一次预演或执行：模式 off 报 `MEMSYNC_DISABLED`；没配对报 `LINK_NOT_PAIRED`。
+    fn memsync_job(&self, writable: bool) -> Result<Job, SoulError> {
+        let inner = &self.inner;
+        let mode = MemorySyncMode::parse(ms::load_state(&inner.paths).mode());
+        if mode == MemorySyncMode::Off {
+            return Err(gate("MEMSYNC_DISABLED", "记忆同步是关着的：先在设置里选拉取、推送或双向"));
+        }
+        let (link, token) = connect(inner)?;
+        let me = if writable {
+            ms::ensure_instance_id(&inner.paths, &now_iso())?
+        } else {
+            // 预演不写盘：还没生成过实例 ID 就用一个临时的（只当页头，不发送、不记下）
+            ms::read_instance_id(&inner.paths).unwrap_or_else(ms::ephemeral_instance_id)
+        };
+        Ok(Job { inner: inner.clone(), link, token, me, mode })
+    }
+}
+
+#[uniffi::export]
+impl SoulEngine {
+    /// 本地记录（不联网）。
+    pub fn memory_sync_status(&self) -> MemorySyncStatus {
+        status_of(&self.inner)
+    }
+
+    /// 设模式（默认 `Off`）。整体只读时报 `ReadOnly`。
+    pub fn set_memory_sync_mode(&self, mode: MemorySyncMode) -> Result<MemorySyncStatus, SoulError> {
+        self.inner.writable()?;
+        ms::ensure_instance_id(&self.inner.paths, &now_iso())?;
+        update_state(&self.inner, |s| s.mode = mode.as_str().into())?;
+        Ok(status_of(&self.inner))
+    }
+
+    /// 遇到 `MEMSYNC_ORIGIN_CHANGED`、用户确认「从头对一遍」后调用：清掉记下的电脑实例 ID、首行指纹和拉取游标，
+    /// 下次从头拉，重复的行由 `DUP_CONTENT`（跨来源比较）跳过。电脑名保留，老的导入行照样标得出来源。
+    pub fn memory_sync_reset_peer(&self) -> Result<MemorySyncStatus, SoulError> {
+        self.inner.writable()?;
+        update_state(&self.inner, |s| {
+            s.reset_peer();
+            s.last_error = None;
+        })?;
+        Ok(status_of(&self.inner))
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SoulEngine {
+    /// 预演一次，不写入任何东西：拉取方向只取电脑端的第一页、不落库；推送方向只生成本机的第一页、不发送。
+    pub async fn memory_sync_preview(&self) -> Result<MemorySyncPreview, SoulError> {
+        let job = self.memsync_job(false)?;
+        let guard = self.inner.memsync_run.clone().try_lock_owned().map_err(|_| SoulError::busy("MEMSYNC_BUSY", "记忆同步正在进行"))?;
+        self.inner
+            .run_cancellable(move |cancel| async move {
+                let _guard = guard;
+                job.preview(cancel).await
+            })
+            .await
+    }
+
+    /// 真正执行。每个方向最多走 `max_pages` 页（1..=50）。账本只能追加，同步进来的条目撤不掉：界面要先展示预览。
+    pub async fn memory_sync_run(&self, max_pages: u32) -> Result<MemorySyncReport, SoulError> {
+        self.inner.writable()?;
+        if !(1..=MAX_PAGES).contains(&max_pages) {
+            return Err(SoulError::invalid("INVALID_INPUT", "maxPages", format!("maxPages 取 1..={MAX_PAGES}")));
+        }
+        let job = self.memsync_job(true)?;
+        let guard = self.inner.memsync_run.clone().try_lock_owned().map_err(|_| SoulError::busy("MEMSYNC_BUSY", "记忆同步正在进行"))?;
+        let r = self
+            .inner
+            .run_cancellable(move |cancel| async move {
+                let _guard = guard;
+                job.run(max_pages, cancel).await
+            })
+            .await;
+        note(&self.inner, &r);
+        let at = now_iso();
+        let last_error = r.as_ref().err().map(|e| e.to_string());
+        if let Err(e) = update_state(&self.inner, |s| {
+            s.last_run_at = Some(at);
+            s.last_error = last_error;
+        }) {
+            log::warn!("记不下这次同步的结果：{e}");
+        }
+        r
+    }
+}
