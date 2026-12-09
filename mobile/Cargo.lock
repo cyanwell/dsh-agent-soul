@@ -1234,6 +1234,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "log",
+ "regex",
  "serde",
  "serde_json",
  "soul-core",
