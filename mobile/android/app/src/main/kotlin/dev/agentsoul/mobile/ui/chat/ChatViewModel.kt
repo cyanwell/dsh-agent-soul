@@ -19,6 +19,9 @@ import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnHandle
 import dev.agentsoul.mobile.core.TurnOutcome
+import dev.agentsoul.mobile.core.ContextVitals
+import dev.agentsoul.mobile.core.ModelProfileView
+import dev.agentsoul.mobile.core.UsageView
 import dev.agentsoul.mobile.core.UserInput
 import dev.agentsoul.mobile.engine.TurnSession
 import dev.agentsoul.mobile.engine.TurnUiState
@@ -59,6 +62,10 @@ data class ChatUi(
     val restoreInput: String? = null,
     /** 最近一轮结束时的用量（检查器「遥测」用）。 */
     val lastUsage: dev.agentsoul.mobile.core.UsageView? = null,
+    /** 当前会话的上下文水位（肺活量微条，UI-CONTRACT §1.10）。 */
+    val vitals: ContextVitals? = null,
+    /** 当前选中模型的能力（视觉门禁用 supportsVision）。 */
+    val profile: ModelProfileView? = null,
 )
 
 /** 排队的一条消息（只有文字；带图请等本轮结束后直接发）。 */
@@ -135,6 +142,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun describe(e: SoulException): String = when (e) {
+        is SoulException.Invalid -> if (e.code == "MODEL_NO_VISION") "当前模型没开图片识别，图片没有发出去。到模型设置里打开「图片识别」，或者去掉图片再发。" else e.detail
         is SoulException.NotConfigured -> "还没配好模型：${e.detail}（到「设置 → 供应商与密钥」填 Key，或选本机服务）"
         is SoulException.Busy -> "这个会话已经有一个回合在跑"
         is SoulException.ReadOnly -> "现在是只读状态：${e.detail}"
@@ -162,6 +170,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         // 换了会话：先放掉原来那个会话的回合（只 close 句柄，回合照常跑）
         following.get()?.let { if (it.sid != sid) detach() }
+        refreshHarness(engine, sid)
         val active = engine.activeTurns().firstOrNull { it.sessionId == sid }
         val cur = followFor(sid)
         if (active != null && cur?.turnId != active.turnId) {
@@ -181,15 +190,34 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * 取一次水位和当前模型能力。时机按 UI-CONTRACT §1.10：切换会话、回合结束（都走 open()）、
+     * 回合中 onUsage 时；不轮询。查不到（比如模型名为空）就当没有，不报错。
+     */
+    private fun refreshHarness(engine: SoulEngine, sid: String) {
+        val r = engine.status().llm
+        val vit = try { engine.contextVitals(sid) } catch (e: SoulException) { null }
+        val prof = try { engine.modelProfile(r.provider, r.model) } catch (e: SoulException) { null }
+        _ui.update { if (it.current == sid) it.copy(vitals = vit, profile = prof) else it }
+    }
+
+    /**
      * 跟一个回合。收集到回合结束就自己停（不在收集里取消自己）；只有它还是「当前跟着的回合」时才更新界面。
-     * 换下来的旧句柄在这里 close。
+     * 换下来的旧句柄在这里 close。回合中用量（onUsage）变了就取一次水位。
      */
     private fun follow(s: TurnSession, h: TurnHandle?, sid: String, turnId: String?) {
         var meRef: Follow? = null
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val me = meRef
+            var lastUsage: UsageView? = null
             val last = s.ui.first { st ->
-                if (following.get() === me) _turn.value = st
+                if (following.get() === me) {
+                    _turn.value = st
+                    val u = st.usage
+                    if (u != null && u != lastUsage && st.finished == null) {
+                        lastUsage = u
+                        io { engine -> refreshHarness(engine, sid) }
+                    }
+                }
                 st.finished != null
             }
             val fin = last.finished ?: return@launch

@@ -49,6 +49,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.agentsoul.mobile.core.KeyState
 import dev.agentsoul.mobile.core.LlmReadiness
 import dev.agentsoul.mobile.core.ModelSelection
+import dev.agentsoul.mobile.core.ModelOverride
+import dev.agentsoul.mobile.core.ModelProfileView
 import dev.agentsoul.mobile.core.ProbeInput
 import dev.agentsoul.mobile.core.ProviderInput
 import dev.agentsoul.mobile.core.ProviderView
@@ -201,6 +203,35 @@ class ProvidersVm(app: Application) : EngineVm(app) {
         _ui.update { it.copy(probed = emptyList(), probedFor = null) }
         withContext(Dispatchers.Main) { onSaved() }
         "已保存「${v.name}」。下一步：测试连接，或者探测模型后点一个选用"
+    }
+
+    // —— 逐模型能力（UI-CONTRACT §1.10）——
+    private val _profiles = MutableStateFlow<Map<String, ModelProfileView>>(emptyMap())
+    val profiles: StateFlow<Map<String, ModelProfileView>> = _profiles.asStateFlow()
+    private val _fieldError = MutableStateFlow<Pair<String, String>?>(null)
+    /** 覆写被 Rust 拒绝时点名的字段（camelCase）和原因。 */
+    val fieldError: StateFlow<Pair<String, String>?> = _fieldError.asStateFlow()
+
+    private fun put(v: ModelProfileView) = _profiles.update { it + ("${v.provider}/${v.model}" to v) }
+
+    fun loadProfile(id: String, model: String) = io { e -> put(e.modelProfile(id, model)) }
+
+    fun saveOverride(o: ModelOverride) = act(null) { e ->
+        _fieldError.value = null
+        val v = try {
+            e.setModelOverride(o)
+        } catch (x: SoulException.Invalid) {
+            _fieldError.value = x.field to x.detail
+            throw x
+        }
+        put(v)
+        "已保存「${v.name}」的模型配置，下一步起生效"
+    }
+
+    fun clearOverride(id: String, model: String) = act(null) { e ->
+        _fieldError.value = null
+        put(e.clearModelOverride(id, model))
+        "已恢复默认"
     }
 
     fun removeCustom(id: String) = act(null) { e ->
@@ -449,14 +480,39 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
         }
         val shown = models.filter { filter.isBlank() || it.contains(filter.trim(), ignoreCase = true) }.take(40)
         if (shown.isNotEmpty()) Text("点一个模型就选用：", style = MaterialTheme.typography.labelMedium)
+        val profiles by vm.profiles.collectAsStateWithLifecycle()
+        val fieldError by vm.fieldError.collectAsStateWithLifecycle()
+        var editing by rememberSaveable(p.id) { mutableStateOf<String?>(null) }
         shown.forEach { m ->
             val using = ui.readiness?.let { it.provider == p.id && it.model == m } == true
-            Row(
-                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = SoulSpacing.s).testTag("provider_model_$m"),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(m + if (using) "（正在使用）" else "", style = MaterialTheme.typography.bodyMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.weight(1f).clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = SoulSpacing.s).testTag("provider_model_$m"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(m + if (using) "（正在使用）" else "", style = MaterialTheme.typography.bodyMedium)
+                }
+                // 逐模型能力（电脑端 settings_panel.rs:4186-4310 每行的「配置」）
+                TextButton(
+                    onClick = {
+                        editing = if (editing == m) null else m
+                        if (editing == m) vm.loadProfile(p.id, m)
+                    },
+                    modifier = Modifier.testTag("provider_model_cfg_$m"),
+                ) { Text(if (editing == m) "收起" else "配置") }
+            }
+            if (editing == m) {
+                profiles["${p.id}/$m"]?.let { prof ->
+                    dev.agentsoul.mobile.ui.harness.ProfileBadges(prof)
+                    dev.agentsoul.mobile.ui.harness.ModelHarnessEditor(
+                        v = prof,
+                        working = ui.working,
+                        fieldError = fieldError,
+                        onSave = { vm.saveOverride(it) },
+                        onReset = { vm.clearOverride(p.id, m) },
+                    )
+                } ?: Text("读取中……", style = MaterialTheme.typography.bodySmall)
             }
         }
         if (models.size > shown.size) Text("还有 ${models.size - shown.size} 个，输入关键字筛选", style = MaterialTheme.typography.labelSmall)

@@ -606,6 +606,41 @@ class UiFlowTest {
         rule.waitUntil(15_000) { textOf("notify_notice")?.contains("已保存") == true && !exists("notify_field_error") }
     }
 
+    /**
+     * 逐模型能力（UI-CONTRACT §1.10）：打开图片识别保存；窗口填越界值被整包拒绝并点名到字段；恢复默认。
+     * 回到对话发一句，肺活量微条出现。
+     */
+    @Test
+    fun n_modelHarnessEditorAndLungBar() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_providers")
+        rule.onNodeWithTag("open_providers").performScrollTo().performClick()
+        waitTag("custom_item_mock-ui")
+        rule.onNodeWithTag("custom_item_mock-ui").performScrollTo().performClick()
+        waitTag("provider_model_cfg_m")
+        rule.onNodeWithTag("provider_model_cfg_m").performScrollTo().performClick()
+        waitTag("harness_editor_m")
+        try {
+            rule.onNodeWithTag("harness_vision").performScrollTo().performClick()
+            rule.onNodeWithTag("harness_save").performScrollTo().performClick()
+            rule.waitUntil(15_000) { textOf("providers_notice")?.contains("已保存") == true }
+            // 越界：窗口 100 < 2048，整包拒绝，错误落在窗口那一项
+            rule.onNodeWithTag("harness_window").performScrollTo().performTextReplacement("100")
+            rule.onNodeWithTag("harness_save").performScrollTo().performClick()
+            waitTag("harness_field_error")
+            waitText("上下文窗口")
+        } finally {
+            runBlocking { app.engineHolder.engine().clearModelOverride("mock-ui", "m") }
+        }
+        rule.onNodeWithTag("sub_back").performClick()
+        rule.onNodeWithTag("tab_chat").performClick()
+        llm.text("水位来了")
+        send("看看肺活量")
+        waitText("水位来了")
+        waitTag("lung_bar")
+    }
+
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
 
     /** 输入框里现在的内容（不是标签文字）。 */

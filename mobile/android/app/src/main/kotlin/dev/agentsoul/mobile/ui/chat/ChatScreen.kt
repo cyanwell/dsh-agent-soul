@@ -212,6 +212,14 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 onClear = { vm.clearQueue() },
                 onSendHead = { vm.sendQueuedHead() },
             )
+            // 视觉门禁：当前模型没开图片识别时，贴图入口置灰；点了或已经选了图就给去设置的入口（UI-CONTRACT §1.10）
+            val noVision = ui.profile?.supportsVision == false
+            var showGate by remember { mutableStateOf(false) }
+            if (noVision && (showGate || ui.images.isNotEmpty())) {
+                dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
+            }
+            // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v) }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -219,7 +227,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 images = ui.images,
                 model = ui.readiness?.let { if (it.ready) it.model else null },
                 onRemoveImage = { vm.removeImage(it) },
-                onPick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                visionOff = noVision,
+                onPick = {
+                    if (noVision) showGate = true
+                    else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
                 onStop = { vm.stop() },
                 onOpenModels = onOpenModels,
                 onQueue = {
@@ -481,6 +493,7 @@ private fun Composer(
     images: List<PendingImage>,
     model: String?,
     onRemoveImage: (Int) -> Unit,
+    visionOff: Boolean,
     onPick: () -> Unit,
     onStop: () -> Unit,
     onOpenModels: () -> Unit,
@@ -529,7 +542,7 @@ private fun Composer(
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             SoulChip(model ?: "模型没配好", selected = false, onClick = onOpenModels, accent = if (model == null) p.warn else p.accentPrimary, modifier = Modifier.weight(1f, fill = false).testTag("chat_model_chip"))
             IconButton(onClick = onPick, enabled = !running, modifier = Modifier.testTag("chat_pick_image")) {
-                Icon(SoulIcons.Image, contentDescription = "贴图", tint = if (running) p.textMuted else p.textSecondary)
+                Icon(SoulIcons.Image, contentDescription = if (visionOff) "贴图（当前模型没开图片识别）" else "贴图", tint = if (running || visionOff) p.textMuted.copy(alpha = 0.5f) else p.textSecondary)
             }
             Spacer(Modifier.weight(1f))
             if (running) {
