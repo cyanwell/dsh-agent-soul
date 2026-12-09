@@ -3,6 +3,7 @@ package dev.agentsoul.mobile
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -172,14 +173,20 @@ class UiFlowTest {
     /** 首启做过就跳过（同一次运行里各用例共用 App 数据）。这一次真做了首启就返回 true。 */
     private fun ensureOnboarded(): Boolean {
         rule.waitUntil(15_000) {
-            rule.onAllNodes(hasTestTag("onboarding_done")).fetchSemanticsNodes().isNotEmpty() ||
+            rule.onAllNodes(hasTestTag("onboarding_name")).fetchSemanticsNodes().isNotEmpty() ||
                 rule.onAllNodes(hasTestTag("tab_chat")).fetchSemanticsNodes().isNotEmpty()
         }
         var did = false
-        if (rule.onAllNodes(hasTestTag("onboarding_done")).fetchSemanticsNodes().isNotEmpty()) {
+        if (rule.onAllNodes(hasTestTag("onboarding_name")).fetchSemanticsNodes().isNotEmpty()) {
+            // 首启三步：① 认识 → ② 配置模型（setUp 里已经配好模拟供应商）→ ③ 启程
             rule.onNodeWithTag("onboarding_name").performTextReplacement("小墨")
             rule.onNodeWithTag("onboarding_call").performTextReplacement("你")
             rule.onNodeWithTag("onboarding_ledger").performTextReplacement("测试账本")
+            rule.onNodeWithTag("onboarding_next").performClick()
+            waitTag("onboarding_next_model")
+            rule.onNodeWithTag("onboarding_next_model").performClick()
+            waitTag("onboarding_done")
+            rule.waitUntil(15_000) { textOf("onboarding_llm")?.contains("可以对话") == true }
             rule.onNodeWithTag("onboarding_done").performClick()
             did = true
         }
@@ -476,6 +483,55 @@ class UiFlowTest {
         rule.onNodeWithTag("open_soul").performScrollTo().performClick()
         waitTag("soul_page")
         waitText("既视感续接")
+    }
+
+    /** 焦点胶囊在回合进行中出现；归档会话能打开、只读、一键恢复；检查器的遥测页能打开。 */
+    @Test
+    fun o_focusCapsuleArchivedReadOnlyInspector() {
+        ensureOnboarded()
+        rule.onNodeWithTag("chat_new_session").performClick()
+        llm.text("慢一点的回答".repeat(20), chunks = 20, delayMs = 100)
+        send("这个会话等会儿归档")
+        waitTag("focus_capsule")
+        rule.waitUntil(30_000) { !exists("chat_stop") }
+        // 归档当前会话，再从抽屉的归档区打开它
+        rule.onNodeWithTag("chat_manage").performClick()
+        waitTag("chat_archive")
+        rule.onNodeWithTag("chat_archive").performClick()
+        rule.onNodeWithTag("chat_drawer").performClick()
+        waitTag("drawer_archived")
+        rule.onNodeWithTag("drawer_archived").performClick()
+        val row = SemanticsMatcher("session_row_*") { it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("session_row_") == true }
+        rule.waitUntilAtLeastOneExists(row, 15_000)
+        rule.onAllNodes(row).onFirst().performClick()
+        waitTag("archived_banner")
+        waitTag("archived_readonly")
+        assertTrue("归档会话不该有输入框", !exists("chat_input"))
+        rule.onNodeWithTag("archived_restore").performClick()
+        rule.waitUntil(15_000) { !exists("archived_banner") }
+        waitTag("chat_input")
+        // 检查器：遥测页
+        rule.onNodeWithTag("chat_inspector").performClick()
+        waitTag("inspector")
+        rule.onNodeWithTag("inspector_telemetry").performClick()
+        waitText("前缀缓存遥测")
+    }
+
+    /** 提示与语音：能进页面、改开关保存、再改回来。 */
+    @Test
+    fun p_notifySettingsSave() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_notify")
+        rule.onNodeWithTag("open_notify").performScrollTo().performClick()
+        waitTag("notify_page")
+        waitTag("notify_enabled")
+        rule.onNodeWithTag("notify_enabled").performClick()
+        rule.onNodeWithTag("notify_save").performScrollTo().performClick()
+        rule.waitUntil(15_000) { textOf("notify_notice")?.contains("已保存") == true }
+        rule.onNodeWithTag("notify_enabled").performScrollTo().performClick()
+        rule.onNodeWithTag("notify_save").performScrollTo().performClick()
+        rule.waitUntil(15_000) { textOf("notify_notice")?.contains("已保存") == true && !exists("notify_field_error") }
     }
 
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()

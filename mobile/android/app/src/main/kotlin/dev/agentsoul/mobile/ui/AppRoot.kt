@@ -90,6 +90,7 @@ object Routes {
     const val SOUL = "settings/soul"
     const val ARK = "settings/ark"
     const val ABOUT = "settings/about"
+    const val NOTIFY = "settings/notify"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -109,6 +110,7 @@ private val SUB_TITLES = mapOf(
     Routes.SOUL to "灵魂机制",
     Routes.ARK to "灵魂方舟",
     Routes.ABOUT to "关于与诊断",
+    Routes.NOTIFY to "提示与语音",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -210,6 +212,7 @@ private fun MainScaffold(vm: RootVm) {
                     onOpenProviders = { nav.open(Routes.PROVIDERS) },
                     onOpenAppearance = { nav.open(Routes.APPEARANCE) },
                     onOpenSoul = { nav.open(Routes.SOUL) },
+                    onOpenNotify = { nav.open(Routes.NOTIFY) },
                     onOpenArk = { nav.open(Routes.ARK) },
                     onOpenAbout = { nav.open(Routes.ABOUT) },
                     onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
@@ -222,6 +225,7 @@ private fun MainScaffold(vm: RootVm) {
             composable(Routes.SOUL) { SoulMechanismsScreen() }
             composable(Routes.ARK) { ArkScreen() }
             composable(Routes.ABOUT) { AboutScreen() }
+            composable(Routes.NOTIFY) { dev.agentsoul.mobile.ui.settings.NotifyScreen() }
         }
     }
 }
