@@ -15,6 +15,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.agentsoul.mobile.core.ModelSelection
@@ -522,6 +524,39 @@ class UiFlowTest {
         waitTag("inspector")
         rule.onNodeWithTag("inspector_telemetry").performClick()
         waitText("前缀缓存遥测")
+    }
+
+    /** 会话抽屉：长按置顶、加星标、重命名（只存本地），顶栏标题跟着变；用完清掉本地记录。 */
+    @Test
+    fun q_sessionPinStarRename() {
+        ensureOnboarded()
+        val store = dev.agentsoul.mobile.ui.chat.SessionPrefs.get(app)
+        rule.onNodeWithTag("chat_new_session").performClick()
+        rule.onNodeWithTag("chat_drawer").performClick()
+        waitTag("session_drawer")
+        val row = SemanticsMatcher("session_row_*") { it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("session_row_") == true }
+        rule.waitUntilAtLeastOneExists(row, 15_000)
+        val sid = rule.onAllNodes(row).fetchSemanticsNodes().first().config[SemanticsProperties.TestTag].removePrefix("session_row_")
+        try {
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_pin")
+            rule.onNodeWithTag("session_pin").performClick()
+            waitText("置顶会话")
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_star")
+            rule.onNodeWithTag("session_star").performClick()
+            waitTag("session_star_$sid")
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_rename")
+            rule.onNodeWithTag("session_rename").performClick()
+            waitTag("rename_field")
+            rule.onNodeWithTag("rename_field").performTextReplacement("手机上的新名字")
+            rule.onNodeWithTag("rename_save").performClick()
+            waitText("手机上的新名字")
+            assertTrue("置顶、星标、改名只存本地", store.state.value.let { sid in it.pinned && sid in it.starred && it.titles[sid] == "手机上的新名字" })
+        } finally {
+            store.forget(sid)
+        }
     }
 
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
