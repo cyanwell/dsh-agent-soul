@@ -46,6 +46,9 @@ pub struct LlmReply {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCallReq>,
     pub usage: Option<LlmUsage>,
+    /// 协议原样的思考载荷（期 C）：`{"protocol":"anthropic","blocks":[…]}`、`{"protocol":"gemini","parts":[…]}` 等。
+    /// 回合循环把它挂在这一步的工具调用上，后续各步原样回传；不落盘。
+    pub thinking: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

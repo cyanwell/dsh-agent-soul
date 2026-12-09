@@ -585,3 +585,28 @@ async fn usage_calibrates_and_auto_compact_can_be_off() {
     fill_history(&h, 4, 900).await;
     assert!(checkpoints(&h).is_empty(), "关掉自动压缩就不压");
 }
+/// 期 C：anthropic 这类协议，后端给出原样思考载荷（签名块），回合把它挂在工具调用上，后续步骤以 `__thinking` 回传；
+/// 只在内存里，不落盘。
+#[tokio::test]
+async fn protocol_thinking_payload_is_passed_back() {
+    let payload = json!({"protocol": "anthropic", "blocks": [{"type": "thinking", "thinking": "先看看", "signature": "sig-test-1"}]});
+    let step = Script::Reply {
+        reply: LlmReply {
+            reasoning: "先看看".into(),
+            tool_calls: vec![call("c1", "list_dir", json!({"path": "."}))],
+            thinking: Some(payload.clone()),
+            ..Default::default()
+        },
+        delay_ms: 0,
+    };
+    let h = harness(ScriptedLlm::new([step, Script::text("好")]));
+    let prof = crate::agent::StepProfile { key: "anthropic-x\nclaude\nhigh".into(), protocol: "anthropic".into(), context_window: 200_000, max_output: 4096 };
+    h.llm.set_profile(Some(prof));
+    h.lp.run(TurnInput::user(&h.sid, "看"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    let tc = reqs[1].messages.iter().find(|m| m.get("tool_calls").is_some()).unwrap();
+    assert_eq!(tc["__thinking"], payload, "原样挂上，由 soul-llm 按协议回填");
+    assert!(tc.get("reasoning_content").is_none(), "不是 openai 就不写 reasoning_content");
+    assert!(reasoning_contents(&reqs[1]).is_empty());
+    assert!(frames(&h).iter().all(|f| !f.fields.contains_key("__thinking")), "不落盘");
+}

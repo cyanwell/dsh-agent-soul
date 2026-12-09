@@ -385,12 +385,9 @@ impl Llm {
             model: input.model,
             models: input.models,
         })?;
-        if clean.protocol != "openai" {
-            return Err(SoulError::invalid(
-                "PROTOCOL_NOT_IMPLEMENTED",
-                "protocol",
-                "anthropic / gemini 协议在手机端还没实现（排在 P6 之前补齐），自定义供应商目前只能用 openai 兼容协议",
-            ));
+        // 期 C 起 openai、anthropic、gemini 三种协议都实现了；这里只拦「认识但还没实现」的协议
+        if !soul_llm::profile::normalize_protocol(&clean.protocol).map(|p| p.implemented()).unwrap_or(false) {
+            return Err(SoulError::invalid("PROTOCOL_NOT_IMPLEMENTED", "protocol", format!("{} 协议在手机端还没实现", clean.protocol)));
         }
         let key = validate_api_key(&key)?;
         let mut s = lock(&self.settings);

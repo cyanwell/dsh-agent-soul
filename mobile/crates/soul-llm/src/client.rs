@@ -1,6 +1,6 @@
-//! LLM 客户端（移植仓库 `client.mjs` 的 `LlmClient`，DESIGN.md §2.11）。P2 实现 openai 兼容协议。
+//! LLM 客户端（移植仓库 `client.mjs` 的 `LlmClient`，DESIGN.md §2.11）。openai 兼容、anthropic、gemini 三种协议。
 //!
-//! 一次调用的流程（`chat`）：
+//! 一次 openai 兼容调用的流程（`chat`；anthropic / gemini 见 `chat_anthropic` / `chat_gemini`）：
 //! 1. 解析档案；没地址、没 key 又不是免 key 的端点 → `NotConfigured`（发出前就失败，不重试）。
 //! 2. 组装请求体；这个「地址 + 模型」之前拒收过「工具结果 → user」的话，包尾直接并进工具结果。
 //! 3. 严格模板兜底：400 / 422 / 500 且报错是「角色顺序 / 模板渲染」类，把包尾并进最后一条工具结果重发一次；
@@ -8,11 +8,14 @@
 //! 4. 400 降级，最多 2 轮：只去掉报错里点名的扩展字段；一个都没点名但说了 unknown / unsupported 之类就全去掉；
 //!    这一轮一个都没去掉而请求体里还有扩展字段，也全去掉再试一次（简陋网关只回 bad request）。
 //!    DeepSeek 特例：报错只点名 `reasoning_effort` 时，改发一次 `thinking: enabled`。
-//! 5. 读流或读 JSON。
+//!    上下文超长的 400 不降级，原样报错（交给上层压缩自愈）。
+//! 5. 关思考兼容（逐模型覆写 `disable_thinking_compat`，电脑端 `strictNoThinking`）：DeepSeek、挡位 off 时
+//!    在 `reasoning_effort: "none"`、`thinking: disabled`、什么都不发三种写法间试探，按「地址 + 模型」记住实测可用的写法。
+//! 6. 读流或读 JSON。
 //!
 //! `chat_retry` 在外面包一层退避重试：只重试发出前的网络失败、429 和 5xx，其余直接停。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,18 +23,32 @@ use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::Method;
 use regex::Regex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::body::{ChatRequest, WireBody, build_openai_body, has_extensions, merge_tail_into_tool_result, strip_reasoning_content};
-use crate::error::{LlmError, provider_error_excerpt, safe_error_text};
+use crate::body::{
+    ChatRequest, OffThinkingMode, WireBody, build_openai_body_with, has_extensions, merge_tail_into_tool_result, strip_reasoning_content,
+};
+use crate::body_anthropic::build_anthropic_body;
+use crate::body_gemini::{build_gemini_body, encode_path_segment, strip_thinking_config};
+use crate::error::{LlmError, is_context_overflow, provider_error_excerpt, safe_error_text};
 use crate::http::{Http, Resolver, Sent, Timeouts};
 use crate::model_profile::ModelOverride;
 use crate::presets::resolve_provider_preset;
-use crate::profile::{Profile, ProviderConfig, effort, is_deepseek, normalize_provider_profile, preset_profile};
-use crate::sse::{Delta, OpenAiStream, SseDecoder, ToolCall, parse_non_stream};
+use crate::profile::{
+    AuthStyle, Profile, Protocol, ProviderConfig, effort, is_deepseek, is_deepseek_v4_or_flash, is_official_deepseek_endpoint,
+    normalize_provider_profile, preset_profile,
+};
+use crate::sse::{Delta, OpenAiStream, Parsed, SseDecoder, ToolCall, parse_non_stream};
+use crate::sse_anthropic::{AnthropicStream, parse_anthropic_message};
+use crate::sse_gemini::{GeminiStream, parse_gemini_response};
 use crate::usage::{Usage, UsageAcc};
+
+/// anthropic Messages API 必填的版本头（电脑端 `ANTHROPIC_VERSION`）。
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// 非流式响应体的上限。
+const MAX_JSON_BODY: usize = 16 * 1024 * 1024;
 
 /// 按引用取出明文 key（`keystore:<槽位>`）。只在组装请求时调用，用完即清（`Zeroizing`）。
 pub trait KeySource: Send + Sync {
@@ -98,6 +115,19 @@ pub struct ChatResult {
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<Usage>,
+    /// 本次回复的「协议原样思考载荷」（电脑端 `thinkingPayload`），供同一回合后续步骤以 `__thinking` 回传：
+    /// - openai：`{"protocol":"openai","reasoningContent":"…"}`（有思考文字时）；
+    /// - anthropic：`{"protocol":"anthropic","blocks":[{"type":"thinking","thinking":"…","signature":"…"}, {"type":"redacted_thinking","data":"…"}]}`
+    ///   （按收到的顺序，只收带签名的 thinking 和带 data 的 redacted_thinking）；
+    /// - gemini：`{"protocol":"gemini","thoughtParts":[{"thought":true,"text":"…","thoughtSignature":"…"}],"callSignatures":{"<工具调用 id>":"<签名>"}}`
+    ///   （收到过任何签名才有）。
+    pub thinking: Option<Value>,
+}
+
+impl ChatResult {
+    fn from_parsed(p: Parsed, usage: Option<Usage>) -> Self {
+        Self { text: p.text, reasoning: p.reasoning, tool_calls: p.tool_calls, usage, thinking: p.thinking }
+    }
 }
 
 /// 运行统计（绝不含密钥）。`reconfigure` 不清零。
@@ -151,6 +181,8 @@ static STRICT_TEMPLATE_REJECT: LazyLock<Regex> = LazyLock::new(|| {
 });
 const STRICT_TEMPLATE_STATUSES: [u16; 3] = [400, 422, 500];
 const MAX_STRICT_TEMPLATES: usize = 64;
+/// 关思考写法、gemini 拒收 `thinkingBudget: 0` 这两份记忆的上限（满了清空，同严格模板）。
+const MAX_REMEMBERED: usize = 64;
 
 /// 一次 HTTP 往返的结果：还没读的响应，或已经读出来的报错正文（严格模板判断时读过一次）。
 enum Resp {
@@ -182,6 +214,10 @@ pub struct LlmClient {
     http: Http,
     state: RwLock<Arc<Resolved>>,
     strict_templates: Mutex<HashSet<String>>,
+    /// 关思考兼容：「地址 + 模型」→ 实测可用的关思考写法（电脑端 `#offThinkingModes`）。
+    off_thinking_modes: Mutex<HashMap<String, OffThinkingMode>>,
+    /// 拒收 gemini `thinkingBudget: 0` 的「地址 + 模型」：记住后挡位 off 时直接不发 thinkingConfig（电脑端 `#noGeminiThinkingOff`）。
+    no_gemini_thinking_off: Mutex<HashSet<String>>,
     stats: Mutex<ClientStats>,
     keys: Arc<dyn KeySource>,
 }
@@ -198,6 +234,8 @@ impl LlmClient {
             http,
             state: RwLock::new(Arc::new(Resolved::build(settings))),
             strict_templates: Mutex::new(HashSet::new()),
+            off_thinking_modes: Mutex::new(HashMap::new()),
+            no_gemini_thinking_off: Mutex::new(HashSet::new()),
             stats: Mutex::new(ClientStats::default()),
             keys,
         }
@@ -237,6 +275,7 @@ impl LlmClient {
         let ov = s.model_override(&p.id, &p.model);
         let ov_effort = ov.and_then(|o| o.default_reasoning_effort.as_deref()).filter(|e| !e.is_empty());
         p.reasoning_effort = effort(opts.reasoning_effort.as_deref().or(ov_effort).or(s.reasoning_effort.as_deref()));
+        p.strict_no_thinking = ov.and_then(|o| o.disable_thinking_compat).unwrap_or(false);
         p.max_tokens = opts.max_tokens.or(ov.and_then(|o| o.max_output_tokens)).or(s.max_tokens).unwrap_or(4096);
         p.temperature = opts.temperature.or(s.temperature).unwrap_or(0.7);
         p.prompt_cache = s.prompt_cache;
@@ -244,10 +283,39 @@ impl LlmClient {
         Ok(p)
     }
 
-    /// 组装请求体（会用到严格模板记忆）。
+    /// 组装请求体（按协议；会用到严格模板、关思考写法、gemini 关思考这几份记忆）。
     pub fn build_body(&self, req: &ChatRequest, prof: &Profile) -> WireBody {
-        let strict = self.strict_templates.lock().unwrap_or_else(|p| p.into_inner()).contains(&strict_key(prof));
-        build_openai_body(req, prof, self.current().settings.stream, strict)
+        let stream = self.current().settings.stream;
+        match prof.protocol {
+            Protocol::OpenAi => {
+                let key = strict_key(prof);
+                let strict = self.strict_templates.lock().unwrap_or_else(|p| p.into_inner()).contains(&key);
+                let off_mode = self.off_thinking_modes.lock().unwrap_or_else(|p| p.into_inner()).get(&key).copied();
+                build_openai_body_with(req, prof, stream, strict, off_mode)
+            }
+            Protocol::Anthropic => build_anthropic_body(req, prof, stream, prof.prompt_cache),
+            Protocol::Gemini => build_gemini_body(req, prof, self.gemini_effort(prof)),
+        }
+    }
+
+    /// 关思考兼容记住的写法（测试和排障用）。
+    pub fn remembered_off_thinking(&self, prof: &Profile) -> Option<OffThinkingMode> {
+        self.off_thinking_modes.lock().unwrap_or_else(|p| p.into_inner()).get(&strict_key(prof)).copied()
+    }
+
+    fn remember_off_thinking(&self, prof: &Profile, mode: OffThinkingMode) {
+        let key = strict_key(prof);
+        let mut map = self.off_thinking_modes.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_REMEMBERED && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, mode);
+    }
+
+    /// gemini 这次实际用的挡位：端点拒收过 `thinkingBudget: 0` 时，off 换成空串（不发 thinkingConfig）。
+    fn gemini_effort(&self, prof: &Profile) -> &'static str {
+        let eff = prof.reasoning_effort;
+        if eff == "off" && self.no_gemini_thinking_off.lock().unwrap_or_else(|p| p.into_inner()).contains(&strict_key(prof)) { "" } else { eff }
     }
 
     /// 一次调用（不重试）。
@@ -307,15 +375,53 @@ impl LlmClient {
         } else {
             key
         };
-        self.chat_openai(req, &prof, &key, on_delta, cancel).await
+        match prof.protocol {
+            Protocol::OpenAi => self.chat_openai(req, &prof, &key, on_delta, cancel).await,
+            Protocol::Anthropic => self.chat_anthropic(req, &prof, &key, on_delta, cancel).await,
+            Protocol::Gemini => self.chat_gemini(req, &prof, &key, on_delta, cancel).await,
+        }
     }
 
-    /// openai 兼容协议的请求头：Bearer 鉴权（anthropic / gemini 的 x-api-key、x-goog-api-key 随协议在 P6 前补上）。
-    fn headers(key: &str) -> Result<Vec<(HeaderName, HeaderValue)>, LlmError> {
-        let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| LlmError::NotConfigured("API Key 里有不能放进请求头的字符".into()))?;
-        auth.set_sensitive(true);
-        Ok(vec![(CONTENT_TYPE, HeaderValue::from_static("application/json")), (AUTHORIZATION, auth)])
+    /// 请求头（电脑端 `headers()`），key 一律标成敏感值（不进 Debug 输出）：
+    /// - openai：`Authorization: Bearer <key>`；
+    /// - anthropic：`anthropic-version: 2023-06-01`，按鉴权写法带 `x-api-key`（Bearer 以外）和 / 或 `Authorization: Bearer`（Bearer、Both）；
+    /// - gemini：`x-goog-api-key`（绝不拼进查询串）。
+    fn headers(prof: &Profile, key: &str) -> Result<Vec<(HeaderName, HeaderValue)>, LlmError> {
+        let secret = |s: String| -> Result<HeaderValue, LlmError> {
+            let mut v = HeaderValue::from_str(&s).map_err(|_| LlmError::NotConfigured("API Key 里有不能放进请求头的字符".into()))?;
+            v.set_sensitive(true);
+            Ok(v)
+        };
+        let mut h = vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))];
+        match prof.protocol {
+            Protocol::OpenAi => h.push((AUTHORIZATION, secret(format!("Bearer {key}"))?)),
+            Protocol::Anthropic => {
+                h.push((HeaderName::from_static("anthropic-version"), HeaderValue::from_static(ANTHROPIC_VERSION)));
+                if prof.auth_style != AuthStyle::Bearer {
+                    h.push((HeaderName::from_static("x-api-key"), secret(key.to_string())?));
+                }
+                if matches!(prof.auth_style, AuthStyle::Bearer | AuthStyle::Both) {
+                    h.push((AUTHORIZATION, secret(format!("Bearer {key}"))?));
+                }
+            }
+            Protocol::Gemini => h.push((HeaderName::from_static("x-goog-api-key"), secret(key.to_string())?)),
+        }
+        Ok(h)
+    }
+
+    /// 这次调用的端点（电脑端 `endpoint()`）。
+    pub fn endpoint(&self, prof: &Profile) -> String {
+        match prof.protocol {
+            Protocol::OpenAi => format!("{}/chat/completions", prof.base_url),
+            Protocol::Anthropic => {
+                if prof.base_url.ends_with("/v1") { format!("{}/messages", prof.base_url) } else { format!("{}/v1/messages", prof.base_url) }
+            }
+            Protocol::Gemini => {
+                let model = if prof.model.is_empty() { "gemini-2.5-flash" } else { prof.model.as_str() };
+                let tail = if self.current().settings.stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" };
+                format!("{}/models/{}{tail}", prof.base_url, encode_path_segment(model))
+            }
+        }
     }
 
     async fn post(&self, url: &str, headers: &[(HeaderName, HeaderValue)], body: &Value, cancel: &CancellationToken) -> Result<Resp, LlmError> {
@@ -341,9 +447,14 @@ impl LlmClient {
     ) -> Result<ChatResult, LlmError> {
         let stream = self.current().settings.stream;
         let mut wire = self.build_body(req, prof);
-        let url = format!("{}/chat/completions", prof.base_url);
-        let headers = Self::headers(key)?;
+        let url = self.endpoint(prof);
+        let headers = Self::headers(prof, key)?;
         let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
+        // 关思考兼容：这次是否按「关思考」发了 reasoning_effort: none 或 thinking: disabled，以及最初用的写法
+        let sent_off_thinking = prof.strict_no_thinking
+            && prof.reasoning_effort == "off"
+            && OffThinkingMode::of_body(&wire.body) != OffThinkingMode::Omit;
+        let initial_off_mode = OffThinkingMode::of_body(&wire.body);
 
         // 严格聊天模板兜底
         if !resp.ok() && STRICT_TEMPLATE_STATUSES.contains(&resp.status())
@@ -379,6 +490,10 @@ impl LlmClient {
                 break;
             }
             let err_text = resp.text(cancel).await;
+            // 上下文超长：不降级重发，原样报错（交给上层压缩自愈）
+            if is_context_overflow(400, &err_text, "openai") {
+                return Err(LlmError::Http { status: 400, excerpt: provider_error_excerpt(&err_text) });
+            }
             let mut retry = wire.body.clone();
             let obj = retry.as_object_mut().expect("请求体是对象");
             let had_thinking = obj.contains_key("thinking");
@@ -410,9 +525,10 @@ impl LlmClient {
                     && mentions_effort
                     && !fallback_to_thinking_tried
                     && !want.is_empty()
-                    && want != "off"
                 {
-                    obj.insert("thinking".into(), serde_json::json!({"type": "enabled"}));
+                    // 关思考兼容下拒收 reasoning_effort: none 时改发 thinking: disabled（电脑端 2.5.0）
+                    let kind = if want == "off" { "disabled" } else { "enabled" };
+                    obj.insert("thinking".into(), json!({"type": kind}));
                     fallback_to_thinking_tried = true;
                 }
             }
@@ -439,17 +555,16 @@ impl LlmClient {
             }
             wire.body = retry;
             resp = self.post(&url, &headers, &wire.body, cancel).await?;
+            // 关思考兼容：降级重发成功了，记住这次实际用的写法（含「什么都不发」）
+            if resp.ok() && sent_off_thinking {
+                self.remember_off_thinking(prof, OffThinkingMode::of_body(&wire.body));
+            }
         }
 
-        if !resp.ok() {
-            let status = resp.status();
-            let t = resp.text(cancel).await;
-            return Err(LlmError::Http { status, excerpt: provider_error_excerpt(&t) });
-        }
-        let Resp::Live(mut sent) = resp else { unreachable!("成功的响应一定还没读") };
-
+        let sent = into_live(resp, cancel).await?;
         let mut usage = UsageAcc::default();
         let (text, reasoning, tool_calls) = if stream {
+            let mut sent = sent;
             let mut dec = SseDecoder::default();
             let mut acc = OpenAiStream::default();
             while let Some(chunk) = sent.next_chunk(cancel).await? {
@@ -459,13 +574,124 @@ impl LlmClient {
             }
             acc.finish()
         } else {
-            let body = match sent.read_limited(16 * 1024 * 1024, cancel).await? {
-                Ok(b) => b,
-                Err(_) => return Err(LlmError::Decode("响应体超过 16MB".into())),
-            };
-            parse_non_stream(&String::from_utf8_lossy(&body), &mut usage, on_delta)?
+            parse_non_stream(&read_json_body(sent, cancel).await?, &mut usage, on_delta)?
         };
-        Ok(ChatResult { text, reasoning, tool_calls, usage: usage.usage })
+        if sent_off_thinking {
+            self.observe_off_thinking(prof, initial_off_mode, &reasoning);
+        }
+        let thinking = (!reasoning.is_empty()).then(|| json!({"protocol": "openai", "reasoningContent": reasoning}));
+        Ok(ChatResult { text, reasoning, tool_calls, usage: usage.usage, thinking })
+    }
+
+    /// 关思考兼容：第一次就成功时看效果再记（电脑端 `observeOffThinkingEffect`）。
+    /// 还没记住写法时：没出思考 → 记住最初的写法；出了思考 → 换一种（`none` 换 `disabled`；
+    /// V4 / Flash 走中转站时 `disabled` 换 `none`）。
+    fn observe_off_thinking(&self, prof: &Profile, initial: OffThinkingMode, reasoning: &str) {
+        if initial == OffThinkingMode::Omit || !is_deepseek(prof) || self.remembered_off_thinking(prof).is_some() {
+            return;
+        }
+        if reasoning.is_empty() {
+            self.remember_off_thinking(prof, initial);
+        } else if initial == OffThinkingMode::ReasoningEffortNone {
+            self.remember_off_thinking(prof, OffThinkingMode::ThinkingDisabled);
+        } else if initial == OffThinkingMode::ThinkingDisabled && is_deepseek_v4_or_flash(&prof.model) && !is_official_deepseek_endpoint(prof) {
+            self.remember_off_thinking(prof, OffThinkingMode::ReasoningEffortNone);
+        }
+    }
+
+    /// anthropic Messages（电脑端 `#chatAnthropic`）。400 且报错点名 `cache_control` 时去掉全部缓存断点重发一次；
+    /// 别的 400（含上下文超长）原样报错。
+    async fn chat_anthropic(
+        &self,
+        req: &ChatRequest,
+        prof: &Profile,
+        key: &str,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<ChatResult, LlmError> {
+        static MENTIONS_CACHE_CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)cache_control").expect("合法正则"));
+        let stream = self.current().settings.stream;
+        let url = self.endpoint(prof);
+        let headers = Self::headers(prof, key)?;
+        let wire = self.build_body(req, prof);
+        let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
+        if !resp.ok() && resp.status() == 400 && prof.prompt_cache {
+            let err_text = resp.text(cancel).await;
+            if !MENTIONS_CACHE_CONTROL.is_match(&err_text) {
+                return Err(LlmError::Http { status: 400, excerpt: provider_error_excerpt(&err_text) });
+            }
+            let retry = build_anthropic_body(req, prof, stream, false);
+            resp = self.post(&url, &headers, &retry.body, cancel).await?;
+        }
+        let sent = into_live(resp, cancel).await?;
+        let mut usage = UsageAcc::default();
+        let parsed = if stream {
+            let mut sent = sent;
+            let mut dec = SseDecoder::default();
+            let mut acc = AnthropicStream::default();
+            while let Some(chunk) = sent.next_chunk(cancel).await? {
+                for ev in dec.push_events(&chunk)? {
+                    acc.feed_event(&ev.event, &ev.data, &mut usage, on_delta)?;
+                }
+            }
+            acc.finish()
+        } else {
+            parse_anthropic_message(&read_json_body(sent, cancel).await?, &mut usage, on_delta)?
+        };
+        Ok(ChatResult::from_parsed(parsed, usage.usage))
+    }
+
+    /// gemini generateContent（电脑端 `#chatGemini`）。400 / 422 且请求里有 thinkingConfig、报错像是不认思考参数
+    /// （不是上下文超长）时，去掉 thinkingConfig 重发一次；挡位 off 时这样成功了，按「地址 + 模型」记住以后不再发。
+    async fn chat_gemini(
+        &self,
+        req: &ChatRequest,
+        prof: &Profile,
+        key: &str,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+        cancel: &CancellationToken,
+    ) -> Result<ChatResult, LlmError> {
+        static MENTIONS_THINKING: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)thinking|budget|unknown|unrecognized|unsupported|invalid").expect("合法正则"));
+        let stream = self.current().settings.stream;
+        let url = self.endpoint(prof);
+        let headers = Self::headers(prof, key)?;
+        let wire = self.build_body(req, prof);
+        let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
+        let has_thinking_config = wire.body.pointer("/generationConfig/thinkingConfig").is_some();
+        if !resp.ok() && matches!(resp.status(), 400 | 422) && has_thinking_config {
+            let status = resp.status();
+            let err_text = resp.text(cancel).await;
+            if is_context_overflow(status, &err_text, "gemini") || !MENTIONS_THINKING.is_match(&err_text) {
+                return Err(LlmError::Http { status, excerpt: provider_error_excerpt(&err_text) });
+            }
+            let mut retry = wire.body.clone();
+            strip_thinking_config(&mut retry);
+            resp = self.post(&url, &headers, &retry, cancel).await?;
+            if resp.ok() && prof.reasoning_effort == "off" {
+                let mut set = self.no_gemini_thinking_off.lock().unwrap_or_else(|p| p.into_inner());
+                if set.len() >= MAX_REMEMBERED {
+                    set.clear();
+                }
+                set.insert(strict_key(prof));
+            }
+        }
+        let sent = into_live(resp, cancel).await?;
+        let mut usage = UsageAcc::default();
+        let parsed = if stream {
+            let mut sent = sent;
+            let mut dec = SseDecoder::default();
+            let mut acc = GeminiStream::default();
+            while let Some(chunk) = sent.next_chunk(cancel).await? {
+                for data in dec.push(&chunk)? {
+                    acc.feed_data(&data, &mut usage, on_delta)?;
+                }
+            }
+            acc.finish()
+        } else {
+            parse_gemini_response(&read_json_body(sent, cancel).await?, &mut usage, on_delta)?
+        };
+        Ok(ChatResult::from_parsed(parsed, usage.usage))
     }
 
     /// 带退避的重试：`tries` 次以内，只重试发出前的网络失败、429 和 5xx；取消、未配置、其余 4xx、
@@ -501,7 +727,75 @@ impl LlmClient {
     }
 }
 
+/// 成功的响应交出去读；失败的读出报错正文，变成 `LlmError::Http`。
+async fn into_live(resp: Resp, cancel: &CancellationToken) -> Result<Sent, LlmError> {
+    match resp {
+        Resp::Live(s) if s.ok() => Ok(s),
+        other => {
+            let status = other.status();
+            let t = other.text(cancel).await;
+            Err(LlmError::Http { status, excerpt: provider_error_excerpt(&t) })
+        }
+    }
+}
+
+/// 读非流式响应体（最多 16MB）。
+async fn read_json_body(sent: Sent, cancel: &CancellationToken) -> Result<String, LlmError> {
+    match sent.read_limited(MAX_JSON_BODY, cancel).await? {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Err(_) => Err(LlmError::Decode("响应体超过 16MB".into())),
+    }
+}
+
 /// 严格模板记忆的键：地址 + 模型。
 fn strict_key(prof: &Profile) -> String {
     format!("{}\n{}", prof.base_url, prof.model)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prof(protocol: &str, style: AuthStyle) -> Profile {
+        let mut p = normalize_provider_profile(&ProviderConfig {
+            id: "p".into(),
+            protocol: Some(protocol.into()),
+            base_url: Some("https://x.example".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        p.auth_style = style;
+        p
+    }
+
+    fn names(h: &[(HeaderName, HeaderValue)]) -> Vec<String> {
+        h.iter().map(|(k, _)| k.as_str().to_string()).collect()
+    }
+
+    /// 鉴权头（电脑端 `headers()`）：anthropic 按写法带 x-api-key / Bearer；key 一律是敏感值，不进 Debug 输出。
+    #[test]
+    fn auth_headers_per_protocol() {
+        const KEY: &str = "sk-test-fake-EXAMPLE-1234";
+        let h = LlmClient::headers(&prof("anthropic", AuthStyle::XApiKey), KEY).unwrap();
+        assert_eq!(names(&h), ["content-type", "anthropic-version", "x-api-key"]);
+        assert_eq!(prof("anthropic", AuthStyle::XApiKey).auth_style, AuthStyle::default_for(Protocol::Anthropic));
+        let both = LlmClient::headers(&prof("anthropic", AuthStyle::Both), KEY).unwrap();
+        assert_eq!(names(&both), ["content-type", "anthropic-version", "x-api-key", "authorization"]);
+        assert_eq!(both[3].1.to_str().unwrap(), format!("Bearer {KEY}"));
+        let bearer = LlmClient::headers(&prof("anthropic", AuthStyle::Bearer), KEY).unwrap();
+        assert_eq!(names(&bearer), ["content-type", "anthropic-version", "authorization"]);
+        let g = LlmClient::headers(&prof("gemini", AuthStyle::Bearer), KEY).unwrap();
+        assert_eq!(names(&g), ["content-type", "x-goog-api-key"], "gemini 只用 x-goog-api-key");
+        let o = LlmClient::headers(&prof("openai", AuthStyle::Bearer), KEY).unwrap();
+        assert_eq!(names(&o), ["content-type", "authorization"]);
+        for h in [h, both, bearer, g, o] {
+            for (k, v) in &h {
+                if k != CONTENT_TYPE && k.as_str() != "anthropic-version" {
+                    assert!(v.is_sensitive(), "{k} 应标为敏感值");
+                }
+            }
+            assert!(!format!("{h:?}").contains(KEY), "Debug 输出不含 key");
+        }
+    }
 }

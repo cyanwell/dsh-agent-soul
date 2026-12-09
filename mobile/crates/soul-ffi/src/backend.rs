@@ -80,6 +80,7 @@ impl LlmBackend for SoulLlm {
                     reasoning: r.reasoning,
                     tool_calls: r.tool_calls.into_iter().map(|c| ToolCallReq { id: c.id, name: c.name, args: c.args }).collect(),
                     usage: r.usage.map(usage),
+                    thinking: r.thinking,
                 }),
                 Err(e) => Err(map_failure(e)),
             }
