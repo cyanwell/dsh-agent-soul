@@ -195,7 +195,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
 
             ui.error?.let { e ->
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(e, color = p.err, modifier = Modifier.weight(1f), style = Soul.type.caption.copy(color = p.err))
+                    Text(e, color = p.err, modifier = Modifier.weight(1f).testTag("chat_error"), style = Soul.type.caption.copy(color = p.err))
                     TextButton(onClick = { vm.dismissError() }) { Text("知道了") }
                 }
             }

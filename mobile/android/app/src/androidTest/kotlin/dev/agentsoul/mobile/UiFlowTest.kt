@@ -469,6 +469,8 @@ class UiFlowTest {
     @Test
     fun l_queueSendOnlyAfterCompleted() {
         ensureOnboarded()
+        // 新开一个会话：不受前面用例留下的历史和状态影响
+        rule.onNodeWithTag("chat_new_session").performClick()
         // 正常结束 → 自动发队首
         llm.text("慢慢讲".repeat(30), chunks = 30, delayMs = 100)
         llm.text("队列里的那条收到了")
@@ -485,7 +487,7 @@ class UiFlowTest {
         // 用户自己停下 → 不自动发，扣住
         llm.text("又一个很长的回答".repeat(30), chunks = 40, delayMs = 150)
         send("再讲个长的")
-        waitTag("chat_stop")
+        waitTagOrExplain("chat_stop")
         rule.onNodeWithTag("chat_input").performTextInput("不该自动发出去")
         rule.onNodeWithTag("chat_queue").performClick()
         waitTag("chat_queue_strip")
@@ -676,13 +678,20 @@ class UiFlowTest {
             waitTag("desktop_chat_error")
             waitText("取消了这台手机的配对")
             rule.waitUntil(15_000) { inputOf("desktop_chat_input") == "撤销后再发" }
+            // 先在引擎这一层确认：收到 401 后本地状态已经记成「要重配」（分清是核心层还是界面没刷新）
+            val st = runBlocking { app.engineHolder.engine().linkStatus() }
+            assertTrue("引擎没把状态记成要重配：paired=${st.paired} needsRepair=${st.needsRepair} lastError=${st.lastError}", st.needsRepair)
 
             // 设置页：凭证失效，取消配对
             rule.onNodeWithTag("sub_back").performClick()
             rule.onNodeWithTag("tab_settings").performClick()
             waitTag("open_desktop")
             rule.onNodeWithTag("open_desktop").performScrollTo().performClick()
-            rule.waitUntil(15_000) { textOf("desktop_link_status")?.contains("凭证失效") == true }
+            try {
+                rule.waitUntil(15_000) { textOf("desktop_link_status")?.contains("凭证失效") == true }
+            } catch (e: Throwable) {
+                throw AssertionError("设置页状态没变成凭证失效，现在是「${textOf("desktop_link_status")}」，错误「${textOf("desktop_error")}」", e)
+            }
         } finally {
             runCatching { runBlocking { app.engineHolder.engine().linkUnpair() } }
             desk.close()
@@ -735,6 +744,8 @@ class UiFlowTest {
         }
         rule.onNodeWithTag("sub_back").performClick()
         rule.onNodeWithTag("tab_chat").performClick()
+        // 新开一个会话：帧数少，换气的结果才确定是「内容还少」（老会话里攒了前面用例的历史，结果不确定）
+        rule.onNodeWithTag("chat_new_session").performClick()
         llm.text("水位来了")
         send("看看肺活量")
         waitText("水位来了")
@@ -744,6 +755,15 @@ class UiFlowTest {
         // 换气（§1.11）：帧还少时不压缩，给「内容还少，不用换气」的短提示，不算错误
         rule.onNodeWithTag("lung_compact").performClick()
         waitText("内容还少，不用换气")
+    }
+
+    /** 等某个 tag 出现；等不到就把对话页上的错误、队列提示带进失败信息，方便看是哪里挡住了。 */
+    private fun waitTagOrExplain(tag: String, ms: Long = 15_000) {
+        try {
+            waitTag(tag, ms)
+        } catch (e: Throwable) {
+            throw AssertionError("等不到 $tag；对话页错误「${textOf("chat_error")}」，队列条「${textOf("chat_queue_strip")}」，输入框「${inputOf("chat_input")}」", e)
+        }
     }
 
     /** 等当前回合真正结束（「停止」按钮消失）。看到回复文字时回合可能还在收尾。 */
