@@ -269,7 +269,7 @@ mod tests {
             names,
             [
                 "ask_user", "edit_file", "glob", "grep", "list_dir", "patch_file", "read_file", "read_file_range", "soul_echo_search",
-                "soul_health", "soul_ledger", "soul_ledger_append", "todo_read", "todo_write", "tool_log_read", "write_file"
+                "soul_health", "soul_ledger", "soul_ledger_append", "todo_read", "todo_write", "tool_log_read", "workspace_status", "write_file"
             ]
         );
         for n in &names {
