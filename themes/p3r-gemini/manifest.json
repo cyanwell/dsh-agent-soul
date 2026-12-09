@@ -1,0 +1,114 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-gemini",
+  "codeNum": "P1",
+  "name": "P3R 哈基米 · 星海紫玫",
+  "shortLabel": "P3R哈基米",
+  "subtitle": "ARCANA XVII THE STAR · 午夜星紫与玫粉四芒星 · 异瞳极光斜切",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：01 号哈基米（Gemini）专属主题，以星夜深紫为底、玫粉与星穹紫双极光为强调色，配套总攻击 16:9 轻量 WebP 背景并无缝联动本地 4K 双画风壁纸包。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "p3r-hakimi",
+    "p3r_gemini",
+    "哈基米"
+  ],
+  "tags": [
+    "dark",
+    "community",
+    "p3r",
+    "gemini",
+    "chamfer",
+    "purple",
+    "pink"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#0C0622",
+      "canvas": "#130933",
+      "card": "#1D104D",
+      "elevated": "#2A1869",
+      "input": "#160B3B",
+      "code": "#0F0729",
+      "glass": "rgba(29, 16, 77, 0.80)",
+      "glassStrong": "rgba(29, 16, 77, 0.92)"
+    },
+    "text": {
+      "primary": "#FBF7FF",
+      "secondary": "#D8C8FA",
+      "muted": "#A994DE",
+      "code": "#EFE6FF"
+    },
+    "accent": {
+      "primary": "#FF6BB5",
+      "secondary": "#9D88FF",
+      "highlight": "#FFA6D4",
+      "warm": "#FFD166",
+      "gradient": "linear-gradient(125deg, #FF6BB5 0%, #9D88FF 100%)",
+      "glow": "rgba(255, 107, 181, 0.44)"
+    },
+    "semantic": {
+      "ok": "#3BE8B0",
+      "warn": "#FFBE55",
+      "err": "#FF6B8B",
+      "info": "#9D88FF"
+    },
+    "border": {
+      "subtle": "rgba(255, 107, 181, 0.24)",
+      "default": "#4B2E99",
+      "glow": "rgba(255, 107, 181, 0.62)",
+      "specular": "#FFE6F3"
+    },
+    "decor": {
+      "seal": "#F54BA6",
+      "bookmarkPrimary": "#FF6BB5",
+      "bookmarkSecondary": "#9D88FF",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(255, 107, 181, 0.24), rgba(157, 136, 255, 0.26))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.34,
+    "scrim": "linear-gradient(180deg, rgba(5, 10, 24, 0.48) 0%, rgba(5, 10, 24, 0.86) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(255, 107, 181, 0.44), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "gemini-starcat",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3R哈基米 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

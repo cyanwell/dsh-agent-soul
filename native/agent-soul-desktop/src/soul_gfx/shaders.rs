@@ -347,8 +347,8 @@ void main() {
 }
 "#;
 
-/// HORIZON 引力透镜黑洞光子环 + 极光吸积盘大气层着色器（适配 HorizonVoid 深空 & HorizonPorcelain 瓷白双极性）。
-/// 参考 HORIZON 开源项目 `dist/src/scene/blackHoleCore.js`（MIT License）并重制为克制零干扰的桌面级背景着色器。
+/// HORIZON V8 引力透镜黑洞奇点 + 双层爱因斯坦光子环 + 3 道弯折星光弧 + 前后 3D 倾斜电光蓝丝绸吸积盘着色器
+/// （适配 HorizonVoid 深渊钴黑宇宙 & HorizonPorcelain 博物馆级瓷白晴空双极性，参考 HORIZON `blackHoleCore.js` MIT License）。
 pub const FRAG_EVENT_HORIZON: &str = r#"#version 330 core
 in vec2 v_uv;
 out vec4 frag_color;
@@ -357,6 +357,7 @@ uniform vec2 u_size_px;
 uniform float u_time;
 uniform float u_is_light;
 uniform float u_hue_shift;      // 情绪色偏 (-1.0..=1.0，正值偏暖红移，负值偏冷蓝移)
+uniform float u_intensity;      // 光晕与吸积盘强度倍率 (阅读页克制压柔，舞台/主视界 1.0)
 uniform vec3 u_accent_primary;
 uniform vec3 u_accent_secondary;
 uniform vec3 u_accent_warm;
@@ -379,56 +380,210 @@ float eh_noise(vec2 p) {
     );
 }
 
+float eh_fbm(vec2 p) {
+    float v = 0.0;
+    float a = 0.54;
+    mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+    for (int i = 0; i < 4; i++) {
+        v += a * eh_noise(p);
+        p = rot * p * 2.04 + vec2(5.3, 3.9);
+        a *= 0.48;
+    }
+    return v;
+}
+
+vec4 eval_accretion_disk(
+    vec2 p,
+    float r_horizon,
+    float t,
+    float rm,
+    float is_light,
+    float front_only,
+    vec3 c_abyss,
+    vec3 c_electric,
+    vec3 c_ice,
+    vec3 c_diamond
+) {
+    // 倾斜 3D 赤道吸积盘投影（左微低、右微扬，后半盘在球后，前半盘掠过黑洞球下沿前方）
+    float tilt = -0.24;
+    float ct = cos(tilt);
+    float st = sin(tilt);
+    vec2 rot_p = vec2(p.x * ct - p.y * st, p.x * st + p.y * ct);
+    // 压扁 Y 轴形成 3D 透视椭圆盘（rot_p.y <= 0 为下沿前半盘，rot_p.y > 0 为上沿后半盘）
+    vec2 disk_p = vec2(rot_p.x, rot_p.y * 3.15);
+
+    // 用平滑边界区分前后半盘，避免赤道接缝锯齿
+    float front_mask = smoothstep(0.018, -0.022, rot_p.y);
+    float half_mask = (front_only > 0.5) ? front_mask : (1.0 - front_mask);
+    if (half_mask < 0.002) {
+        return vec4(0.0);
+    }
+
+    float disk_r = length(disk_p);
+    float r_inner = r_horizon * 1.04;
+    float r_outer = r_horizon * 3.45;
+    if (disk_r < r_inner * 0.92 || disk_r > r_outer * 1.08) {
+        return vec4(0.0);
+    }
+
+    float ang = atan(disk_p.y, disk_p.x);
+    float r_norm = max(1.0, disk_r / r_horizon);
+    float log_r = log(r_norm);
+
+    // 丝滑恒定螺距多臂对数等离子涡旋（复刻 HORIZON V8 Reference 2 丝绸吸积盘）
+    float rot1 = ang - t * 0.48;
+    float rot2 = ang - t * 0.72;
+    float sp1 = rot1 * 2.0 + log_r * 9.6;
+    float sp2 = rot2 * 3.0 + log_r * 13.8;
+
+    vec2 drift1 = vec2(cos(t * 0.20), sin(t * 0.20)) * 0.65;
+    vec2 drift2 = vec2(cos(-t * 0.26 + 1.7), sin(-t * 0.26 + 1.7)) * 0.78;
+    float n1 = eh_fbm(vec2(cos(rot1 + log_r * 2.8), sin(rot1 + log_r * 2.8)) * (2.0 + log_r * 1.2) + drift1);
+    float n2 = eh_fbm(vec2(cos(rot2 * 2.0 + log_r * 3.8), sin(rot2 * 2.0 + log_r * 3.8)) * 2.4 + drift2);
+
+    float silk1 = pow(0.5 + 0.5 * sin(sp1 + n1 * 3.0), 1.9);
+    float silk2 = pow(0.5 + 0.5 * cos(sp2 + n2 * 2.6), 2.3);
+    float mist = smoothstep(0.30, 0.86, n1 * 0.62 + n2 * 0.38) * 0.30;
+    float wisps = clamp(silk1 * 0.58 + silk2 * 0.42 + mist, 0.0, 1.35);
+
+    float inner_fade = smoothstep(r_inner * 0.94, r_inner + 0.022, disk_r);
+    float outer_fade = pow(smoothstep(r_outer, r_horizon * 1.48, disk_r), 1.50);
+    float inner_collar = exp(-pow((disk_r - (r_inner + 0.022)) / 0.036, 2.0)) * 0.95;
+
+    // 相对论多普勒增亮（左侧迎向观测者略亮）
+    float doppler = 0.88 + 0.20 * (-disk_p.x / max(0.08, disk_r));
+    float energy = clamp(inner_fade * outer_fade * (wisps * 0.92 + inner_collar) * doppler, 0.0, 1.55);
+
+    // 前半盘贴近球缘下方时保持丝滑发光带
+    float front_boost = (front_only > 0.5) ? 1.12 : 0.86;
+    energy *= front_boost;
+
+    vec3 col = mix(c_abyss, c_electric, smoothstep(0.05, 0.34, energy));
+    col = mix(col, c_ice, smoothstep(0.32, 0.72, energy));
+    col = mix(col, c_diamond, smoothstep(0.76, 1.18, energy));
+    col = mix(col, vec3(1.0, 0.58, 0.26), rm * 0.32);
+
+    float base_a = (is_light > 0.5) ? 0.36 : 0.88;
+    float alpha = clamp(smoothstep(0.03, 0.60, energy) * base_a, 0.0, 0.92) * half_mask;
+    return vec4(col * alpha, alpha);
+}
+
 void main() {
+    float min_dim = max(min(u_size_px.x, u_size_px.y), 1.0);
     vec2 aspect = vec2(u_size_px.x / max(u_size_px.y, 1.0), 1.0);
-    // 视界中心略偏右上方，避开左侧主对话/阅读焦点的视线中心
-    vec2 center = vec2(0.56, 0.46);
+    // 居中偏上 (0.50, 0.48)（GLSL v_uv.y 从底向上，故 1.0 - 0.48 = 0.52）
+    vec2 center = vec2(0.50, 0.52);
     vec2 p = (v_uv - center) * aspect;
     float r = length(p);
     float ang = atan(p.y, p.x);
 
-    float r_horizon = 0.165;
+    float r_horizon = 0.148;
     float dr = r - r_horizon;
+    float px_unit = 1.0 / min_dim;
     float t = mod(u_time, 6283.1853);
+    float gain = clamp(u_intensity, 0.12, 1.25);
 
-    // 1. 爱因斯坦光子环与引力透镜双折弧
-    float photon_core = exp(-pow((dr - 0.004) / 0.009, 2.0));
-    float photon_bloom = exp(-pow(max(0.0, dr) / 0.068, 1.55)) * 0.52;
-    float swirl = eh_noise(vec2(cos(ang * 2.0 - t * 0.22), sin(ang * 2.0 - t * 0.22)) * 2.1 + vec2(r * 4.5, t * 0.08));
-    float lens_arc1 = exp(-pow((dr - 0.085) / 0.007, 2.0)) * smoothstep(0.32, 0.88, sin(ang * 2.0 + t * 0.18 + swirl * 1.9) * 0.5 + 0.5);
-    float lens_arc2 = exp(-pow((dr - 0.165) / 0.008, 2.0)) * smoothstep(0.40, 0.90, cos(ang * 3.0 - t * 0.14 + swirl * 2.1) * 0.5 + 0.5);
-
-    // 2. 倾斜吸积盘丝滑涡流（椭圆平面投影）
-    vec2 disk_p = vec2(p.x * 0.92 + p.y * 0.38, (-p.x * 0.38 + p.y * 0.92) * 2.85);
-    float disk_r = length(disk_p);
-    float disk_ang = atan(disk_p.y, disk_p.x);
-    float disk_band = exp(-pow((disk_r - 0.25) / 0.11, 2.0)) * smoothstep(0.11, 0.19, r);
-    float disk_filament = 0.55 + 0.45 * sin(disk_ang * 3.0 - t * 0.55 + disk_r * 14.0);
-    float accretion = disk_band * disk_filament * 0.46;
-
-    // 3. 情绪色偏调色（红移偏向暖琥珀，冷态维持冰川蓝与极光星紫）
+    // 情绪色偏调色（蓝移冰青 / 红移琥珀，常驻 HORIZON V8 电光蓝 -> 冰青 -> 钻石白）
     float shift = clamp(u_hue_shift, -1.0, 1.0);
-    vec3 c_prim = (shift >= 0.0)
-        ? mix(u_accent_primary, u_accent_warm, shift * 0.55)
-        : mix(u_accent_primary, u_accent_secondary, (-shift) * 0.55);
-    vec3 c_sec = mix(u_accent_secondary, u_accent_primary, 0.35 + shift * 0.20);
-
-    float halo_energy = photon_core * 0.72 + photon_bloom * 0.55 + (lens_arc1 * 0.34 + lens_arc2 * 0.22) + accretion;
-    vec3 glow_col = mix(c_sec, c_prim, smoothstep(0.08, 0.65, halo_energy));
-    glow_col = mix(glow_col, vec3(0.95, 0.98, 1.0), smoothstep(0.70, 1.18, halo_energy) * 0.65);
-
-    // 4. 暗色深空与瓷白晴空双极性输出（严格克制透明度，确保正文高对比易读）
-    if (u_is_light > 0.5) {
-        float core_ink = (1.0 - smoothstep(r_horizon - 0.012, r_horizon + 0.018, r)) * 0.085;
-        float veil_a = clamp(halo_energy * 0.19 + core_ink, 0.0, 0.26);
-        vec3 porcelain_tint = mix(glow_col, vec3(0.07, 0.22, 0.58), core_ink * 4.0);
-        frag_color = vec4(porcelain_tint * veil_a, veil_a);
-    } else {
-        float core_shadow = (1.0 - smoothstep(r_horizon - 0.010, r_horizon + 0.015, r)) * 0.68;
-        float veil_a = clamp(halo_energy * 0.42 + core_shadow * 0.48, 0.0, 0.72);
-        vec3 col = mix(glow_col, u_bg_void * 0.35, core_shadow);
-        frag_color = vec4(col * veil_a, veil_a);
+    float rm = max(0.0, shift);
+    vec3 c_abyss    = mix(vec3(0.04, 0.16, 0.54), vec3(0.38, 0.04, 0.10), rm * 0.75);
+    vec3 c_electric = mix(vec3(0.12, 0.54, 1.00), vec3(0.92, 0.28, 0.16), rm * 0.72);
+    vec3 c_ice      = mix(vec3(0.48, 0.92, 1.00), vec3(1.00, 0.62, 0.30), rm * 0.68);
+    vec3 c_diamond  = mix(vec3(0.96, 0.99, 1.00), vec3(1.00, 0.92, 0.80), rm * 0.55);
+    if (shift < 0.0) {
+        float bm = -shift;
+        c_electric = mix(c_electric, u_accent_secondary, bm * 0.32);
+        c_ice = mix(c_ice, u_accent_primary, bm * 0.25);
     }
+
+    vec4 accum = vec4(0.0);
+
+    // ── Layer 1: 后半 3D 电光蓝丝绸吸积盘（位于黑洞球体后方） ────────────────
+    vec4 disk_back = eval_accretion_disk(
+        p, r_horizon, t, rm, u_is_light, 0.0, c_abyss, c_electric, c_ice, c_diamond
+    );
+    disk_back *= gain;
+    accum = disk_back + accum * (1.0 - disk_back.a);
+
+    // ── Layer 2: 双层爱因斯坦光子环 + 3 道锐利引力透镜弯折星光弧 + 深蓝日冕 ──
+    if (dr > -0.015) {
+        float photon_core = exp(-pow((dr - 0.003) / 0.0075, 2.0)) * 1.32;
+        float photon_bloom = exp(-pow(max(0.0, dr) / 0.044, 1.60)) * 0.58;
+
+        float swirl_a = eh_fbm(
+            vec2(cos(ang * 2.0 - t * 0.18), sin(ang * 2.0 - t * 0.18)) * 2.2
+            + vec2(r * 5.0, sin(t * 0.14) * 1.2)
+        );
+        float arc1 = exp(-pow((dr - 0.068) / 0.0052, 2.0))
+            * smoothstep(0.34, 0.86, sin(ang * 2.0 + 0.6 + t * 0.22 + swirl_a * 2.2) * 0.5 + 0.5);
+        float arc2 = exp(-pow((dr - 0.122) / 0.0062, 2.0))
+            * smoothstep(0.40, 0.88, cos(ang * 3.0 - 0.9 - t * 0.16 + swirl_a * 2.4) * 0.5 + 0.5);
+        float arc3 = exp(-pow((dr - 0.178) / 0.0070, 2.0))
+            * smoothstep(0.46, 0.90, sin(ang * 2.0 - 1.4 + t * 0.11) * 0.5 + 0.5);
+        float lensing_arcs = (arc1 * 0.64 + arc2 * 0.42 + arc3 * 0.26) * smoothstep(0.55, 0.18, r);
+
+        float outer_corona = exp(-pow(max(0.0, dr) / 0.18, 1.55)) * 0.24 * smoothstep(0.56, 0.24, r);
+        float halo_e = (photon_core + photon_bloom * 0.72 + lensing_arcs + outer_corona) * gain;
+
+        vec3 h_col = mix(c_abyss, c_electric, smoothstep(0.05, 0.34, halo_e));
+        h_col = mix(h_col, c_ice, smoothstep(0.30, 0.74, halo_e));
+        h_col = mix(h_col, c_diamond, smoothstep(0.78, 1.25, halo_e));
+
+        float h_a = (u_is_light > 0.5)
+            ? clamp(halo_e * 0.32, 0.0, 0.44)
+            : clamp(halo_e * 0.88, 0.0, 0.96);
+        vec4 halo_pm = vec4(h_col * h_a, h_a);
+        accum = halo_pm + accum * (1.0 - halo_pm.a);
+    }
+
+    // ── Layer 3: 漆黑事件视界球 (#01030A) + 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF) ──
+    float sphere_aa = 1.0 - smoothstep(r_horizon - px_unit * 1.4, r_horizon + px_unit * 0.9, r);
+    if (sphere_aa > 0.001) {
+        float rn = clamp(r / r_horizon, 0.0, 1.0);
+        float ndv = sqrt(max(0.0, 1.0 - rn * rn));
+        // 球内极微弱暗深渊旋流（无极点捏合伪影）
+        float spin = -t * 0.28 + rn * 0.35;
+        mat2 srot = mat2(cos(spin), -sin(spin), sin(spin), cos(spin));
+        vec2 sp_uv = srot * (p / max(r_horizon, 0.001));
+        float dark_tide = eh_noise(sp_uv * 2.2) * 0.62 + eh_noise(sp_uv * 3.8 + vec2(t * 0.14)) * 0.38;
+
+        // 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF)
+        float fresnel_px = exp(-pow(max(0.0, r_horizon - r) / max(px_unit * 1.65, 0.0022), 2.0));
+        float fresnel_soft = pow(1.0 - ndv, 3.2);
+        vec3 fresnel_cyan = mix(vec3(0.478, 0.922, 1.00), vec3(1.00, 0.72, 0.44), rm * 0.70);
+
+        if (u_is_light > 0.5) {
+            // 瓷白晴空模式：极淡深渊钴蓝水墨奇点核心（克制通透，不破坏白昼清透感）
+            vec3 ink_core = vec3(0.06, 0.18, 0.46);
+            float core_a = (0.075 + dark_tide * 0.045 + fresnel_soft * 0.09) * sphere_aa * gain;
+            vec3 rim_c = mix(ink_core, vec3(0.12, 0.42, 0.92), fresnel_px * 0.75);
+            vec4 sp_pm = vec4(rim_c * core_a, core_a);
+            accum = sp_pm + accum * (1.0 - sp_pm.a);
+        } else {
+            // 深空黑洞模式：纯黑曜球体 #01030A + 1.5px 锋利冰青 Fresnel 光边
+            vec3 core_black = vec3(0.004, 0.012, 0.039);
+            vec3 abyss_glow = mix(vec3(0.04, 0.22, 0.56), vec3(0.48, 0.06, 0.10), rm * 0.72);
+            vec3 sp_col = core_black;
+            sp_col += abyss_glow * smoothstep(0.32, 0.88, dark_tide) * (0.14 + 0.34 * (1.0 - ndv)) * gain;
+            sp_col += c_electric * fresnel_soft * 0.34 * gain;
+            sp_col += fresnel_cyan * fresnel_px * (1.05 * gain);
+            float sp_a = sphere_aa * mix(0.84, 0.98, clamp(gain, 0.0, 1.0));
+            vec4 sp_pm = vec4(sp_col * sp_a, sp_a);
+            accum = sp_pm + accum * (1.0 - sp_pm.a);
+        }
+    }
+
+    // ── Layer 4: 前半 3D 电光蓝丝绸吸积盘（掠过黑洞球体下沿前方，形成强烈 3D 纵深） ──
+    vec4 disk_front = eval_accretion_disk(
+        p, r_horizon, t, rm, u_is_light, 1.0, c_abyss, c_electric, c_ice, c_diamond
+    );
+    disk_front *= gain;
+    accum = disk_front + accum * (1.0 - disk_front.a);
+
+    if (accum.a <= 0.002) {
+        discard;
+    }
+    frag_color = accum;
 }
 "#;
 
@@ -494,6 +649,7 @@ pub struct EventHorizonUniforms {
     pub time: Option<glow::UniformLocation>,
     pub is_light: Option<glow::UniformLocation>,
     pub hue_shift: Option<glow::UniformLocation>,
+    pub intensity: Option<glow::UniformLocation>,
     pub accent_primary: Option<glow::UniformLocation>,
     pub accent_secondary: Option<glow::UniformLocation>,
     pub accent_warm: Option<glow::UniformLocation>,
@@ -617,6 +773,7 @@ impl SoulGfxPrograms {
             time: gl.get_uniform_location(horizon_prog, "u_time"),
             is_light: gl.get_uniform_location(horizon_prog, "u_is_light"),
             hue_shift: gl.get_uniform_location(horizon_prog, "u_hue_shift"),
+            intensity: gl.get_uniform_location(horizon_prog, "u_intensity"),
             accent_primary: gl.get_uniform_location(horizon_prog, "u_accent_primary"),
             accent_secondary: gl.get_uniform_location(horizon_prog, "u_accent_secondary"),
             accent_warm: gl.get_uniform_location(horizon_prog, "u_accent_warm"),

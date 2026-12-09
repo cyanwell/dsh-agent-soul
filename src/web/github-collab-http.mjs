@@ -28,7 +28,7 @@ import {
 import {
   scanAndSanitizeText,
   loadLocalPrivacyRules,
-} from '../../.githooks/privacy-guard.mjs';
+} from './privacy-sanitizer.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(HERE, '..', '..');
@@ -696,45 +696,62 @@ function rebuildThemesRegistryInDir(themesRoot) {
   return registry;
 }
 
-function validateThemeForPr({ themeId, dataDir, repoRoot, allowBuiltinPreview = false }) {
+function validateThemeForPr({ themeId, manifest: inlineManifest = null, dataDir, repoRoot, allowBuiltinPreview = false }) {
   const errors = [];
-  if (typeof themeId !== 'string' || !ID_RE.test(themeId) || FORBIDDEN_KEYS.has(themeId)) {
+  const hasInlineManifest = isPlainObject(inlineManifest);
+  const effectiveId = (typeof themeId === 'string' && themeId.trim())
+    ? themeId.trim()
+    : (hasInlineManifest && typeof inlineManifest.id === 'string' ? inlineManifest.id.trim() : '');
+
+  if (!effectiveId || !ID_RE.test(effectiveId) || FORBIDDEN_KEYS.has(effectiveId)) {
     return { ok: false, status: 400, errors: ['非法 themeId：仅允许小写字母、数字、连字符和下划线'] };
   }
 
-  const userDir = dataDir ? path.join(dataDir, 'themes', themeId) : null;
-  const builtinRepoDir = path.join(repoRoot || DEFAULT_REPO_ROOT, 'themes', themeId);
-  const builtinLegacyDir = path.join(HERE, 'themes', themeId);
+  const userDir = dataDir ? path.join(dataDir, 'themes', effectiveId) : null;
+  const builtinRepoDir = path.join(repoRoot || DEFAULT_REPO_ROOT, 'themes', effectiveId);
+  const builtinLegacyDir = path.join(HERE, 'themes', effectiveId);
 
   const existsUser = Boolean(userDir && fs.existsSync(path.join(userDir, 'manifest.json')));
   const existsBuiltin = fs.existsSync(path.join(builtinRepoDir, 'manifest.json'))
     || fs.existsSync(path.join(builtinLegacyDir, 'manifest.json'));
 
-  if (!existsUser && (!allowBuiltinPreview || !existsBuiltin)) {
-    return {
-      ok: false,
-      status: 404,
-      errors: [existsBuiltin ? `主题 "${themeId}" 已是官方/仓库主题，请使用新的自定义主题 ID` : `未找到本地自定义主题：${themeId}`],
-    };
-  }
-  if (existsUser && existsBuiltin && !allowBuiltinPreview) {
+  if (existsBuiltin && !allowBuiltinPreview) {
     return {
       ok: false,
       status: 400,
-      errors: [`主题 ID "${themeId}" 与仓库已有主题重名，请更换新的唯一 ID 后再提交 PR`],
+      errors: [`主题 ID "${effectiveId}" 与仓库已有主题重名，请更换新的唯一 ID 后再提交 PR`],
     };
   }
 
-  const themeDir = existsUser ? userDir : (fs.existsSync(path.join(builtinRepoDir, 'manifest.json')) ? builtinRepoDir : builtinLegacyDir);
-  const manifestRawText = fs.readFileSync(path.join(themeDir, 'manifest.json'), 'utf8');
-  let rawManifest;
-  try {
-    rawManifest = JSON.parse(manifestRawText.replace(/^\uFEFF/, ''));
-  } catch (e) {
-    return { ok: false, status: 400, errors: ['manifest.json JSON 解析失败：' + e.message] };
+  if (!existsUser && !hasInlineManifest && (!allowBuiltinPreview || !existsBuiltin)) {
+    return {
+      ok: false,
+      status: 404,
+      errors: [`未找到本地自定义主题 "${effectiveId}"：请先点击「保存到本地主题库」，或在请求体中直接附带 manifest 对象。`],
+    };
   }
 
-  const checked = validateThemeManifest({ ...rawManifest, id: themeId });
+  const themeDir = existsUser
+    ? userDir
+    : ((!hasInlineManifest && allowBuiltinPreview)
+      ? (fs.existsSync(path.join(builtinRepoDir, 'manifest.json')) ? builtinRepoDir : builtinLegacyDir)
+      : null);
+
+  let rawManifest;
+  let manifestRawText;
+  if (hasInlineManifest) {
+    rawManifest = inlineManifest;
+    manifestRawText = JSON.stringify(inlineManifest, null, 2);
+  } else {
+    manifestRawText = fs.readFileSync(path.join(themeDir, 'manifest.json'), 'utf8');
+    try {
+      rawManifest = JSON.parse(manifestRawText.replace(/^\uFEFF/, ''));
+    } catch (e) {
+      return { ok: false, status: 400, errors: ['manifest.json JSON 解析失败：' + e.message] };
+    }
+  }
+
+  const checked = validateThemeManifest({ ...rawManifest, id: effectiveId });
   const schemaOk = Boolean(checked.ok);
   if (!schemaOk) {
     errors.push(...(checked.errors || ['Schema 校验失败']));
@@ -746,33 +763,60 @@ function validateThemeForPr({ themeId, dataDir, repoRoot, allowBuiltinPreview = 
     errors.push('WCAG 2.1 AA 对比度门禁未通过：' + (wcag && wcag.violations ? wcag.violations.join('; ') : '对比度不足'));
   }
 
-  const sizeBytes = dirSizeBytes(themeDir);
+  const normalizedManifestText = checked.ok
+    ? JSON.stringify(checked.manifest, null, 2) + '\n'
+    : manifestRawText;
+  let sizeBytes = 0;
+  let files = ['manifest.json'];
+  let disallowed = [];
+  if (themeDir && fs.existsSync(themeDir)) {
+    const collected = collectSafeThemeFiles(themeDir);
+    files = collected.files;
+    disallowed = collected.disallowed;
+    sizeBytes = dirSizeBytes(themeDir);
+    if (hasInlineManifest) {
+      const diskMfSize = fs.existsSync(path.join(themeDir, 'manifest.json'))
+        ? fs.statSync(path.join(themeDir, 'manifest.json')).size
+        : 0;
+      sizeBytes = Math.max(0, sizeBytes - diskMfSize) + Buffer.byteLength(normalizedManifestText, 'utf8');
+    }
+  } else {
+    sizeBytes = Buffer.byteLength(normalizedManifestText, 'utf8');
+  }
+
   const sizePass = sizeBytes <= MAX_COMMUNITY_PR_BYTES;
   if (!sizePass) {
     errors.push(`主题包总体积 ${sizeBytes} 字节超过 2MB（${MAX_COMMUNITY_PR_BYTES} 字节）Git PR 限制，请将大资源迁移至 externalAssets`);
   }
 
-  const { files, disallowed } = collectSafeThemeFiles(themeDir);
   if (disallowed.length > 0) {
     errors.push('主题目录包含不允许提交的文件类型：' + disallowed.join(', '));
   }
 
-  // 隐私零违规扫描（manifest.json + README.md）
+  // 隐私零违规扫描（manifest.json + 可选磁盘 README.md）
   const localRules = getLocalPrivacyRulesSafe();
   const privacyFindings = [];
-  for (const textFile of ['manifest.json', 'README.md']) {
-    const fp = path.join(themeDir, textFile);
-    if (!fs.existsSync(fp)) continue;
-    const content = fs.readFileSync(fp, 'utf8');
-    const scan = scanAndSanitizeText(`themes/${themeId}/${textFile}`, content, localRules, { autoFix: false });
+  const manifestScan = scanAndSanitizeText(`themes/${effectiveId}/manifest.json`, manifestRawText, localRules, { autoFix: false });
+  if (manifestScan.secretHits.length > 0) {
+    privacyFindings.push(`manifest.json 命中密钥规则 (${manifestScan.secretHits.length} 处)`);
+  }
+  if (manifestScan.privacyHits.length > 0) {
+    privacyFindings.push(`manifest.json 命中本机隐私/路径规则 (${manifestScan.privacyHits.length} 处)`);
+  }
+  if (manifestScan.unknownIdHits.length > 0) {
+    privacyFindings.push(`manifest.json 命中非占位 QQ/群号规则 (${manifestScan.unknownIdHits.length} 处)`);
+  }
+  if (themeDir && fs.existsSync(path.join(themeDir, 'README.md'))) {
+    const content = fs.readFileSync(path.join(themeDir, 'README.md'), 'utf8');
+    const scan = scanAndSanitizeText(`themes/${effectiveId}/README.md`, content, localRules, { autoFix: false });
     if (scan.secretHits.length > 0) {
-      privacyFindings.push(`${textFile} 命中密钥规则 (${scan.secretHits.length} 处)`);
+      privacyFindings.push(`README.md 命中密钥规则 (${scan.secretHits.length} 处)`);
     }
     if (scan.privacyHits.length > 0) {
-      privacyFindings.push(`${textFile} 命中本机隐私/路径规则 (${scan.privacyHits.length} 处)`);
+      privacyFindings.push(`README.md 命中本机隐私/路径规则 (${scan.privacyHits.length} 处)`);
     }
     if (scan.unknownIdHits.length > 0) {
-      privacyFindings.push(`${textFile} 命中非占位 QQ/群号规则 (${scan.unknownIdHits.length} 处)`);
+      privacyFindings.push(`README.md 命中非占位 QQ/群号规则 (${scan.unknownIdHits.length} 处)`);
     }
   }
   const privacyPass = privacyFindings.length === 0;
@@ -791,6 +835,7 @@ function validateThemeForPr({ themeId, dataDir, repoRoot, allowBuiltinPreview = 
   return {
     ok: errors.length === 0,
     status: errors.length === 0 ? 200 : 400,
+    themeId: effectiveId,
     errors,
     checks,
     themeDir,
@@ -1188,9 +1233,12 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
     return true;
   }
 
-  // 5) POST /api/github/theme-pr（自定义主题严格门禁 + gh CLI PR / Web 降级）
+  // 5) POST /api/github/theme-pr（自定义主题严格门禁 + gh CLI PR / Web 降级；支持直接附带 manifest 免先落盘）
   if (pathname === '/api/github/theme-pr') {
-    const themeId = typeof body.themeId === 'string' ? body.themeId.trim() : '';
+    const inlineManifest = isPlainObject(body.manifest) ? body.manifest : null;
+    const rawThemeId = typeof body.themeId === 'string' && body.themeId.trim()
+      ? body.themeId.trim()
+      : (inlineManifest && typeof inlineManifest.id === 'string' ? inlineManifest.id.trim() : '');
     const dryRun = body.dryRun === true;
     const allowBuiltinPreview = body.allowBuiltinPreview === true;
 
@@ -1199,14 +1247,24 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       return true;
     }
 
-    const gate = validateThemeForPr({ themeId, dataDir, repoRoot, allowBuiltinPreview });
+    const gate = validateThemeForPr({
+      themeId: rawThemeId,
+      manifest: inlineManifest,
+      dataDir,
+      repoRoot,
+      allowBuiltinPreview,
+    });
+    const themeId = gate.themeId || rawThemeId;
     if (!gate.ok) {
+      const primaryMsg = Array.isArray(gate.errors) && gate.errors.length ? gate.errors[0] : '主题投稿校验未通过';
       sendJson(res, gate.status || 400, {
         ok: false,
-        code: 'THEME_PR_GATE_FAILED',
+        code: gate.status === 404 ? 'THEME_NOT_FOUND' : 'THEME_PR_GATE_FAILED',
         themeId,
         checks: gate.checks || null,
         errors: gate.errors,
+        error: primaryMsg,
+        message: primaryMsg,
       });
       return true;
     }
@@ -1328,7 +1386,7 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       fs.mkdirSync(dstThemeDir, { recursive: true });
       fs.writeFileSync(path.join(dstThemeDir, 'manifest.json'), JSON.stringify(mf, null, 2) + '\n', 'utf8');
       for (const fname of gate.files) {
-        if (fname === 'manifest.json') continue;
+        if (fname === 'manifest.json' || !gate.themeDir) continue;
         fs.copyFileSync(path.join(gate.themeDir, fname), path.join(dstThemeDir, fname));
       }
       rebuildThemesRegistryInDir(dstThemesRoot);

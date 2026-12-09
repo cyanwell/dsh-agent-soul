@@ -3370,10 +3370,12 @@ pub(super) fn render_empty_glass_notice(
 ) {
     let tp = active_palette();
     themed_glass_card(ui, Some(accent), |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             render_icon_disc(ui, icon, accent, 28.0, elapsed);
             ui.add_space(4.0);
-            ui.label(RichText::new(text).size(12.5).color(tp.text_secondary));
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.5).color(tp.text_secondary)).wrap(),
+            );
         });
     });
 }

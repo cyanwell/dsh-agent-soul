@@ -26,7 +26,7 @@ import {
 import {
   scanAndSanitizeText,
   loadLocalPrivacyRules,
-} from '../../.githooks/privacy-guard.mjs';
+} from './privacy-sanitizer.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(HERE, '..', '..');

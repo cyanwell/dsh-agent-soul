@@ -1,0 +1,113 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-qwen",
+  "codeNum": "P6",
+  "name": "P3R 千问 · 青花瓷白",
+  "shortLabel": "P3R千问",
+  "subtitle": "ARCANA II THE PRIESTESS · 高调青花瓷白浅色 × 景泰青靛蓝",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：06 号千问（Qwen）专属高调浅色主题，青花白瓷釉面配景泰青靛蓝强调与东方雅韵。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "p3r_qwen",
+    "千问"
+  ],
+  "tags": [
+    "light",
+    "community",
+    "p3r",
+    "qwen",
+    "chamfer",
+    "porcelain",
+    "blue"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#DCE6F8",
+      "canvas": "#EBF0FA",
+      "card": "#F6F9FE",
+      "elevated": "#FFFFFF",
+      "input": "#F0F4FC",
+      "code": "#E4ECF9",
+      "glass": "rgba(246, 249, 254, 0.86)",
+      "glassStrong": "rgba(246, 249, 254, 0.95)"
+    },
+    "text": {
+      "primary": "#0F1A45",
+      "secondary": "#2D3F78",
+      "muted": "#4B5E94",
+      "code": "#14245C"
+    },
+    "accent": {
+      "primary": "#2B45C7",
+      "secondary": "#435CE6",
+      "highlight": "#1D4ED8",
+      "warm": "#B45309",
+      "gradient": "linear-gradient(125deg, #2B45C7 0%, #435CE6 100%)",
+      "glow": "rgba(43, 69, 199, 0.26)"
+    },
+    "semantic": {
+      "ok": "#047857",
+      "warn": "#B45309",
+      "err": "#BE123C",
+      "info": "#1D4ED8"
+    },
+    "border": {
+      "subtle": "rgba(43, 69, 199, 0.18)",
+      "default": "#A2B4E0",
+      "glow": "rgba(43, 69, 199, 0.48)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#1D358A",
+      "bookmarkPrimary": "#2B45C7",
+      "bookmarkSecondary": "#435CE6",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(43, 69, 199, 0.14), rgba(67, 92, 230, 0.16))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.22,
+    "scrim": "linear-gradient(180deg, rgba(235, 240, 250, 0.72) 0%, rgba(235, 240, 250, 0.88) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(43, 69, 199, 0.26), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "astral-companion",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3R千问 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

@@ -646,50 +646,98 @@ pub fn paint_p3r_tactical_slash_ornament(
     );
 }
 
-/// 13 / 14 `HorizonPorcelain` & `HorizonVoid`：右上角绘制极克制微型引力透镜黑洞光子环与双戴森细弧。
+/// 13 / 14 `HorizonPorcelain` & `HorizonVoid`：极简光学液态玻璃顶部内棱镜高光细线（对齐 HORIZON 原版 `inset 0 1px 0` 折射高光，绝不绘制圆圈/圆点压破卡片圆角）。
 pub fn paint_horizon_mini_singularity_ornament(
     painter: &Painter,
     rect: Rect,
     tp: &ThemePalette,
     elapsed: f32,
 ) {
-    if rect.width() < 96.0 || rect.height() < 32.0 {
+    if rect.width() < 48.0 || rect.height() < 18.0 {
         return;
     }
+    let inset = tp
+        .card_radius
+        .clamp(8.0, 20.0)
+        .min(rect.width() * 0.22);
+    let x0 = rect.left() + inset;
+    let x1 = rect.right() - inset;
+    if x1 - x0 < 16.0 {
+        return;
+    }
+
     let motion = active_motion_mode();
     let eff_t = effective_elapsed(elapsed);
-    let phase = if motion == MotionMode::Off {
-        0.0
+    // 极克制的横向光学焦散中心偏移（Off 时固定在正中 0.5）
+    let focal_u = if motion == MotionMode::Off {
+        0.5_f32
     } else {
-        eff_t * 0.65
+        0.5 + 0.14 * (eff_t * 0.55).sin()
     };
+
+    let y_top = rect.top() + 1.0;
     let clipped = painter.with_clip_rect(rect);
-    let center = pos2(rect.right() - 20.0, rect.top() + 18.0);
-    let r_core = (rect.height() * 0.12).clamp(4.5, 7.5);
-    let r_orbit = r_core * 2.15;
+    let segs = 18usize;
 
-    let core_fill = if tp.is_light {
-        palette::with_alpha(tp.text_primary, 42)
+    let (base_col, peak_alpha) = if tp.is_light {
+        (Color32::from_rgb(0xFF, 0xFF, 0xFF), 218.0_f32)
     } else {
-        palette::with_alpha(tp.bg_deep, 220)
+        (
+            palette::mix_color(
+                Color32::from_rgb(0xC4, 0xEC, 0xFF),
+                tp.accent_primary,
+                0.22,
+                255,
+            ),
+            134.0_f32,
+        )
     };
-    clipped.circle_filled(center, r_core, core_fill);
-    clipped.circle_stroke(
-        center,
-        r_core + 1.0,
-        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 152)),
-    );
 
-    let arc1 = sample_arc(center, r_orbit, phase, phase + PI * 0.82, 16);
-    let arc2 = sample_arc(center, r_orbit * 1.38, PI + phase * 0.7, PI * 1.68 + phase * 0.7, 16);
-    clipped.add(Shape::line(
-        arc1,
-        Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 96)),
-    ));
-    clipped.add(Shape::line(
-        arc2,
-        Stroke::new(0.75_f32, palette::with_alpha(tp.accent_secondary, 82)),
-    ));
+    for i in 0..segs {
+        let u0 = i as f32 / segs as f32;
+        let u1 = (i + 1) as f32 / segs as f32;
+        let u_mid = (u0 + u1) * 0.5;
+        // 两端平滑渐隐包络 + 中央轻微光学折射聚焦
+        let edge_fade = (u_mid * PI).sin().powf(1.35);
+        let prism_boost = 0.72 + 0.28 * (-((u_mid - focal_u) / 0.26).powi(2)).exp();
+        let a = (peak_alpha * edge_fade * prism_boost).clamp(0.0, 235.0) as u8;
+        if a <= 2 {
+            continue;
+        }
+        let px0 = x0 + (x1 - x0) * u0;
+        let px1 = x0 + (x1 - x0) * u1;
+        clipped.line_segment(
+            [pos2(px0, y_top), pos2(px1, y_top)],
+            Stroke::new(1.0_f32, palette::with_alpha(base_col, a)),
+        );
+    }
+
+    // 紧贴顶部高光下缘 1px 的极淡冰蓝光学折射副辉（仅当卡片高度足够时绘制）
+    if rect.height() >= 36.0 {
+        let sub_col = if tp.is_light {
+            Color32::from_rgb(0x7D, 0xD3, 0xFC)
+        } else {
+            tp.accent_primary
+        };
+        let sub_peak = if tp.is_light { 34.0_f32 } else { 42.0_f32 };
+        let y_sub = y_top + 1.0;
+        for i in 0..segs {
+            let u0 = i as f32 / segs as f32;
+            let u1 = (i + 1) as f32 / segs as f32;
+            let u_mid = (u0 + u1) * 0.5;
+            let edge_fade = (u_mid * PI).sin().powf(1.75);
+            let a = (sub_peak * edge_fade).clamp(0.0, 64.0) as u8;
+            if a <= 2 {
+                continue;
+            }
+            let px0 = x0 + (x1 - x0) * u0;
+            let px1 = x0 + (x1 - x0) * u1;
+            clipped.line_segment(
+                [pos2(px0, y_sub), pos2(px1, y_sub)],
+                Stroke::new(0.8_f32, palette::with_alpha(sub_col, a)),
+            );
+        }
+    }
 }
 
 fn regular_hexagon_points(center: Pos2, radius: f32, pointy_top: bool) -> Vec<Pos2> {

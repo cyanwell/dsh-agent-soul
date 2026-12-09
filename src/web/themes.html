@@ -993,6 +993,7 @@
       <select class="as-select tc-surface-select" id="tcSurfaceFilter" aria-label="表面材质筛选">
         <option value="all">全部表面工艺</option>
         <option value="glass">墨曜玻璃 (glass)</option>
+        <option value="liquid-glass">光学液璃 (liquid-glass)</option>
         <option value="double-rim">双檐镶边 (double-rim)</option>
         <option value="chamfer">切角工业 (chamfer)</option>
         <option value="paper">宣纸手作 (paper)</option>
@@ -1173,11 +1174,12 @@ initShell({
 const $ = (id) => document.getElementById(id);
 
 const SURFACE_META = {
-  glass:        { label: '墨曜玻璃', short: '玻璃' },
-  'double-rim': { label: '双檐镶边', short: '双檐' },
-  chamfer:      { label: '切角工业', short: '切角' },
-  paper:        { label: '宣纸手作', short: '宣纸' },
-  bookmark:     { label: '藏书票签', short: '书签' },
+  glass:          { label: '墨曜玻璃', short: '玻璃' },
+  'liquid-glass': { label: '光学液璃', short: '液璃' },
+  'double-rim':   { label: '双檐镶边', short: '双檐' },
+  chamfer:        { label: '切角工业', short: '切角' },
+  paper:          { label: '宣纸手作', short: '宣纸' },
+  bookmark:       { label: '藏书票签', short: '书签' },
 };
 
 const MOTION_META = {
@@ -1221,7 +1223,10 @@ function getFilteredThemes() {
   return all.filter((t) => {
     const scheme = (t.meta && t.meta.colorScheme) || 'dark';
     const cat = String((t.meta && t.meta.category) || '').toLowerCase();
-    const isChar = cat === 'character' || Boolean(t.meta && t.meta.characterId && t.meta.characterId !== 'default') || t.id === 'gemini-starcat';
+    const isChar = cat === 'character'
+      || Boolean(t.meta && t.meta.characterId && t.meta.characterId !== 'default')
+      || t.id === 'gemini-starcat'
+      || (t.id.startsWith('p3r-') && t.id !== 'p3r-reload');
     if (UI.category === 'builtin' && !t.builtin) return false;
     if (UI.category === 'custom' && t.builtin) return false;
     if (UI.category === 'character' && !isChar) return false;
@@ -1258,7 +1263,7 @@ function renderCategoryChips() {
   const defs = [
     { id: 'all',       label: '全部主题', count: all.length },
     { id: 'builtin',   label: '典藏内置', count: countOf((t) => t.builtin) },
-    { id: 'character', label: '角色联动', count: countOf((t) => (t.meta && t.meta.category === 'character') || (t.meta && t.meta.characterId && t.meta.characterId !== 'default') || t.id === 'gemini-starcat') },
+    { id: 'character', label: '角色联动', count: countOf((t) => (t.meta && t.meta.category === 'character') || (t.meta && t.meta.characterId && t.meta.characterId !== 'default') || t.id === 'gemini-starcat' || (t.id.startsWith('p3r-') && t.id !== 'p3r-reload')) },
     { id: 'dark',      label: '深色静谧', count: countOf((t) => (t.meta && t.meta.colorScheme) !== 'light') },
     { id: 'light',     label: '浅色书房', count: countOf((t) => (t.meta && t.meta.colorScheme) === 'light') },
     { id: 'custom',    label: '我的自定义', count: countOf((t) => !t.builtin) },
@@ -1380,7 +1385,9 @@ function buildMiniStageHtml(t, isAct, isPrev) {
   const assetUrl = themeEngine.resolveAssetUrl(t);
   const ambientBg = Array.isArray(bd.ambientGradients) && bd.ambientGradients.length
     ? `${bd.ambientGradients.join(', ')}, linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`
-    : `radial-gradient(circle at 18% 12%, ${acc1}33, transparent 58%), radial-gradient(circle at 86% 20%, ${acc2}2d, transparent 58%), linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`;
+    : (typeof bd.ambient === 'string' && bd.ambient.trim()
+      ? `${bd.ambient.trim()}, linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`
+      : `radial-gradient(circle at 18% 12%, ${acc1}33, transparent 58%), radial-gradient(circle at 86% 20%, ${acc2}2d, transparent 58%), linear-gradient(145deg, ${bgVoid}, ${bgCanvas})`);
 
   const craft = sf.style || 'glass';
   const rad = Math.min(12, Math.max(2, Number(sf.radiusMd ?? 10)));

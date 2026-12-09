@@ -4,8 +4,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { fileURLToPath } from 'node:url';
 
 import { handleThemesApi, listThemes, SOULTHEME_SCHEMA } from '../src/web/themes.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..');
+
+const P3R_CHARACTER_IDS = [
+  'p3r-gemini',
+  'p3r-deepseek',
+  'p3r-gpt',
+  'p3r-claude',
+  'p3r-kimi',
+  'p3r-qwen',
+  'p3r-minimax',
+  'p3r-grok',
+  'p3r-glm',
+];
 
 function startThemeServer(dataDir) {
   const srv = http.createServer(async (req, res) => {
@@ -21,13 +37,13 @@ function startThemeServer(dataDir) {
   });
 }
 
-test('Wave4: top-level themes/ loads all 8 official + 3 community themes and registry.json is valid', () => {
-  const regPath = path.resolve('themes', 'registry.json');
+test('Wave4: top-level themes/ loads all 20 themes (8 official + 12 community incl. 9 P3R characters) and registry.json is valid', async () => {
+  const regPath = path.join(REPO_ROOT, 'themes', 'registry.json');
   assert.ok(fs.existsSync(regPath), 'themes/registry.json should exist');
   const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-  assert.equal(reg.count, 11);
+  assert.equal(reg.count, 20);
   assert.equal(reg.themes.filter((t) => t.official).length, 8);
-  assert.equal(reg.themes.filter((t) => !t.official).length, 3);
+  assert.equal(reg.themes.filter((t) => !t.official).length, 12);
   assert.equal(reg.maxGitThemeBytes, 2 * 1024 * 1024);
   for (const t of reg.themes) {
     assert.ok(t.sizeBytes <= reg.maxGitThemeBytes, `${t.id} exceeds 2MB limit`);
@@ -35,15 +51,38 @@ test('Wave4: top-level themes/ loads all 8 official + 3 community themes and reg
   }
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-w4-themes-'));
+  const { srv, base } = await startThemeServer(tmp);
   try {
     const listing = listThemes({ dataDir: tmp });
-    assert.equal(listing.themes.length, 11);
+    assert.equal(listing.themes.length, 20);
     assert.ok(listing.themes.some((t) => t.id === 'abyssal-biolume'));
     assert.ok(listing.themes.some((t) => t.id === 'gemini-starcat'));
     assert.ok(listing.themes.some((t) => t.id === 'p3r-reload'));
     assert.ok(listing.themes.some((t) => t.id === 'horizon-porcelain'));
     assert.ok(listing.themes.some((t) => t.id === 'horizon-void'));
+    for (const pid of P3R_CHARACTER_IDS) {
+      const found = listing.themes.find((t) => t.id === pid);
+      assert.ok(found, `missing P3R character theme ${pid}`);
+      assert.ok(found.backdrop && found.backdrop.image === 'backdrop.webp', `${pid} should reference backdrop.webp`);
+      const assetRes = await fetch(`${base}/api/themes/asset/${pid}/backdrop.webp`);
+      assert.equal(assetRes.status, 200, `${pid} backdrop.webp HTTP status should be 200`);
+      assert.equal(assetRes.headers.get('content-type'), 'image/webp');
+      const buf = Buffer.from(await assetRes.arrayBuffer());
+      assert.ok(buf.length > 1024, `${pid} backdrop.webp should be non-empty`);
+    }
+
+    // Switching active theme to any of the 9 P3R character themes works cleanly
+    const swRes = await fetch(`${base}/api/themes/active`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ activeThemeId: 'p3r-deepseek' }),
+    });
+    assert.equal(swRes.status, 200);
+    const swJson = await swRes.json();
+    assert.equal(swJson.ok, true);
+    assert.equal(swJson.state.activeThemeId, 'p3r-deepseek');
   } finally {
+    await new Promise((resolve) => srv.close(resolve));
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -52,7 +91,7 @@ test('Wave4: package .soultheme, re-import with SHA256 verify, prepare-pr & vali
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-w4-pr-'));
   const { srv, base } = await startThemeServer(tmp);
   try {
-    const templatePath = path.resolve('themes', '_template', 'manifest.json');
+    const templatePath = path.join(REPO_ROOT, 'themes', '_template', 'manifest.json');
     const tpl = JSON.parse(fs.readFileSync(templatePath, 'utf8'));
     tpl.id = 'starlight-mint';
     tpl.name = '星光薄荷 · Starlight Mint';
@@ -108,7 +147,7 @@ test('Wave4: package .soultheme, re-import with SHA256 verify, prepare-pr & vali
     assert.ok(prJson.githubPrUrl.includes('cyanwell/dsh-agent-soul/compare/v4main'));
 
     // 5. Validate a real bundled .microrig v4 (Proposal D)
-    const rigPath = path.resolve('native', 'agent-soul-desktop', 'assets', 'v22', 'themes', 'gemini-starcat', 'gemini-starcat.microrig');
+    const rigPath = path.join(REPO_ROOT, 'native', 'agent-soul-desktop', 'assets', 'v22', 'themes', 'gemini-starcat', 'gemini-starcat.microrig');
     if (fs.existsSync(rigPath)) {
       const rigRes = await fetch(`${base}/api/themes/validate-microrig`, {
         method: 'POST',

@@ -1434,6 +1434,9 @@ pub struct ThemeOverrides {
     /// 当前选用的 P3R 角色 4K 壁纸 slug（例如 `"deepseek_s2"`）。
     #[serde(default)]
     pub p3r_wallpaper_slug: Option<String>,
+    /// 当前选用的 P3R 九姐妹角色专属色板 ID（`"gemini" | "deepseek" | "gpt" | "claude" | "kimi" | "qwen" | "minimax" | "grok" | "glm"`）。
+    #[serde(default)]
+    pub p3r_cast_id: Option<String>,
 }
 
 #[inline]
@@ -1455,6 +1458,7 @@ impl Default for ThemeOverrides {
             reading_dim_backdrop: true,
             mood_border_beam: true,
             p3r_wallpaper_slug: None,
+            p3r_cast_id: None,
         }
     }
 }
@@ -1484,6 +1488,11 @@ impl ThemeOverrides {
                     && !s.contains('\\')
                     && s.len() <= 64
             })
+            .map(str::to_string);
+        self.p3r_cast_id = self
+            .p3r_cast_id
+            .as_deref()
+            .and_then(normalize_p3r_cast_id)
             .map(str::to_string);
         self
     }
@@ -1517,6 +1526,7 @@ impl ThemeOverrides {
             && self.reading_dim_backdrop
             && self.mood_border_beam
             && self.p3r_wallpaper_slug.is_none()
+            && self.p3r_cast_id.is_none()
     }
 }
 
@@ -1723,12 +1733,697 @@ pub fn set_active_theme_overrides(overrides: ThemeOverrides) {
     }
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// P3R Reload 九姐妹独立原生主题色板引擎（取自 AgentSoul-P3R-Reload 原版 CAST 设定，
+// 100% 满足 WCAG 2.1 AA/AAA 对比度，含白龙前辈 & 千问高调浅色模式自动切换）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// P3R Reload 九位 AI 娘独立原生主题规格。
+#[derive(Debug, Clone, Copy)]
+pub struct P3rCastThemeSpec {
+    pub id: &'static str,
+    pub num: &'static str,
+    pub name_zh: &'static str,
+    pub en: &'static str,
+    pub title_zh: &'static str,
+    pub arcana: &'static str,
+    pub tagline: &'static str,
+    pub is_light: bool,
+    pub surface_0: Color32,
+    pub surface_1: Color32,
+    pub accent_primary: Color32,
+    pub accent_secondary: Color32,
+    pub seal: Color32,
+}
+
+pub const P3R_CAST_THEMES: [P3rCastThemeSpec; 9] = [
+    P3rCastThemeSpec {
+        id: "gemini",
+        num: "01",
+        name_zh: "哈基米",
+        en: "GEMINI",
+        title_zh: "P3R 星海紫玫",
+        arcana: "ARCANA XVII // THE STAR",
+        tagline: "午夜星海紫底 · 玫粉星芒 · 百万大胃袋",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x13, 0x09, 0x33),
+        surface_1: Color32::from_rgb(0x1D, 0x10, 0x4D),
+        accent_primary: Color32::from_rgb(0xFF, 0x72, 0xBF),
+        accent_secondary: Color32::from_rgb(0xA9, 0x97, 0xFF),
+        seal: Color32::from_rgb(0xFF, 0x6E, 0xC7),
+    },
+    P3rCastThemeSpec {
+        id: "deepseek",
+        num: "02",
+        name_zh: "鲸禾",
+        en: "DEEPSEEK",
+        title_zh: "P3R 深海钴青",
+        arcana: "ARCANA IX // THE HERMIT",
+        tagline: "深海钴蓝主调 · 冰电青高光 · 开源大肥鱼",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x05, 0x0C, 0x1F),
+        surface_1: Color32::from_rgb(0x09, 0x17, 0x38),
+        accent_primary: Color32::from_rgb(0x38, 0xDC, 0xFF),
+        accent_secondary: Color32::from_rgb(0x5C, 0xB4, 0xFF),
+        seal: Color32::from_rgb(0xE1, 0x1D, 0x48),
+    },
+    P3rCastThemeSpec {
+        id: "gpt",
+        num: "03",
+        name_zh: "白龙前辈",
+        en: "GPT",
+        title_zh: "P3R 冰银秩序",
+        arcana: "ARCANA XI // JUSTICE",
+        tagline: "高调冰银雪白 · 深墨蓝正文 · 六边形秩序护航",
+        is_light: true,
+        surface_0: Color32::from_rgb(0xE8, 0xEE, 0xF8),
+        surface_1: Color32::from_rgb(0xF4, 0xF7, 0xFD),
+        accent_primary: Color32::from_rgb(0x32, 0x44, 0xC2),
+        accent_secondary: Color32::from_rgb(0x3E, 0x4D, 0xC0),
+        seal: Color32::from_rgb(0x20, 0x26, 0x44),
+    },
+    P3rCastThemeSpec {
+        id: "claude",
+        num: "04",
+        name_zh: "小C",
+        en: "CLAUDE",
+        title_zh: "P3R 赤陶暖橘",
+        arcana: "ARCANA I // THE MAGICIAN",
+        tagline: "浓缩赤陶深底 · 琥珀暖橘 · 精密丝网克制美学",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x1D, 0x0B, 0x05),
+        surface_1: Color32::from_rgb(0x2C, 0x12, 0x09),
+        accent_primary: Color32::from_rgb(0xFF, 0x9B, 0x42),
+        accent_secondary: Color32::from_rgb(0xFF, 0xBB, 0x55),
+        seal: Color32::from_rgb(0xE8, 0x59, 0x1C),
+    },
+    P3rCastThemeSpec {
+        id: "kimi",
+        num: "05",
+        name_zh: "月之暗面",
+        en: "KIMI",
+        title_zh: "P3R 暗月银虹",
+        arcana: "ARCANA XVIII // THE MOON",
+        tagline: "深邃暗月夜空 · 棱镜银蓝微光 · 百万长文扫书",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x0B, 0x0C, 0x16),
+        surface_1: Color32::from_rgb(0x14, 0x16, 0x28),
+        accent_primary: Color32::from_rgb(0xA8, 0xC4, 0xFF),
+        accent_secondary: Color32::from_rgb(0xC4, 0xB5, 0xFD),
+        seal: Color32::from_rgb(0x38, 0xBD, 0xF8),
+    },
+    P3rCastThemeSpec {
+        id: "qwen",
+        num: "06",
+        name_zh: "千问",
+        en: "QWEN",
+        title_zh: "P3R 青花瓷白",
+        arcana: "ARCANA II // THE PRIESTESS",
+        tagline: "高调青花瓷白 · 景泰靛蓝折扇 · 东方雅韵全栈",
+        is_light: true,
+        surface_0: Color32::from_rgb(0xEB, 0xF0, 0xFA),
+        surface_1: Color32::from_rgb(0xF6, 0xF9, 0xFE),
+        accent_primary: Color32::from_rgb(0x2B, 0x45, 0xC7),
+        accent_secondary: Color32::from_rgb(0x36, 0x51, 0xD1),
+        seal: Color32::from_rgb(0x1D, 0x35, 0x8A),
+    },
+    P3rCastThemeSpec {
+        id: "minimax",
+        num: "07",
+        name_zh: "海螺娘",
+        en: "MINIMAX",
+        title_zh: "P3R 珊瑚暖绯",
+        arcana: "ARCANA III // THE EMPRESS",
+        tagline: "深绯酒红底色 · 珊瑚暖粉与蜜金 · 音画双修元气",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x27, 0x0B, 0x10),
+        surface_1: Color32::from_rgb(0x3A, 0x12, 0x19),
+        accent_primary: Color32::from_rgb(0xFF, 0x8F, 0x7D),
+        accent_secondary: Color32::from_rgb(0xFF, 0xE0, 0xB5),
+        seal: Color32::from_rgb(0xF2, 0x72, 0x62),
+    },
+    P3rCastThemeSpec {
+        id: "grok",
+        num: "08",
+        name_zh: "Ani",
+        en: "GROK",
+        title_zh: "P3R 绯红熔金",
+        arcana: "ARCANA 0 // THE FOOL",
+        tagline: "暗红哥特墨底 · 绯红刃光与熔金王冠 · 破界先锋",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x16, 0x09, 0x0D),
+        surface_1: Color32::from_rgb(0x25, 0x0D, 0x15),
+        accent_primary: Color32::from_rgb(0xFF, 0x75, 0x96),
+        accent_secondary: Color32::from_rgb(0xF5, 0xC5, 0x42),
+        seal: Color32::from_rgb(0xE1, 0x1D, 0x48),
+    },
+    P3rCastThemeSpec {
+        id: "glm",
+        num: "09",
+        name_zh: "Z狐娘",
+        en: "GLM",
+        title_zh: "P3R 午夜炭青",
+        arcana: "ARCANA VII // THE CHARIOT",
+        tagline: "冷冽深炭灰黑 · 青蓝菱钻与冷银灰 · 深夜补觉卷王",
+        is_light: false,
+        surface_0: Color32::from_rgb(0x12, 0x16, 0x1D),
+        surface_1: Color32::from_rgb(0x1B, 0x20, 0x29),
+        accent_primary: Color32::from_rgb(0x49, 0xE6, 0xFF),
+        accent_secondary: Color32::from_rgb(0xAC, 0xB5, 0xC4),
+        seal: Color32::from_rgb(0x38, 0xBD, 0xF8),
+    },
+];
+
+/// 清洗并归一化 P3R 角色 ID（支持 `"claude"`、`"p3r-claude"`、`"chatgpt"`、`"p3r-chatgpt"` 等写法）。
+pub fn normalize_p3r_cast_id(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("p3r-")
+        .or_else(|| lower.strip_prefix("p3r_"))
+        .unwrap_or(&lower);
+    match stripped {
+        "gemini" => Some("gemini"),
+        "deepseek" => Some("deepseek"),
+        "gpt" | "chatgpt" => Some("gpt"),
+        "claude" => Some("claude"),
+        "kimi" => Some("kimi"),
+        "qwen" => Some("qwen"),
+        "minimax" => Some("minimax"),
+        "grok" | "ani" => Some("grok"),
+        "glm" => Some("glm"),
+        _ => None,
+    }
+}
+
+/// 按角色 ID 查找 `P3rCastThemeSpec`。
+pub fn p3r_cast_spec(cast_id: &str) -> Option<&'static P3rCastThemeSpec> {
+    let norm = normalize_p3r_cast_id(cast_id)?;
+    P3R_CAST_THEMES.iter().find(|s| s.id == norm)
+}
+
+/// 构造指定 P3R 角色的完整原生 `ThemePalette`（保留 P3R 招牌斜切 `[0.0, 12.0, 0.0, 12.0]`，
+/// 100% 通过 `verify_palette_wcag_compliance` 全部表面对比度门禁）。
+pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
+    let norm = normalize_p3r_cast_id(cast_id)?;
+    let spec = P3R_CAST_THEMES.iter().find(|s| s.id == norm)?;
+    let pal = match norm {
+        // 01 哈基米 · P3R 星海紫玫（深色）
+        "gemini" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x13, 0x09, 0x33),
+            surface_1: Color32::from_rgb(0x1D, 0x10, 0x4D),
+            surface_2: Color32::from_rgb(0x22, 0x13, 0x57),
+            surface_3: Color32::from_rgb(0x27, 0x17, 0x61),
+            surface_4: Color32::from_rgb(0x2D, 0x1B, 0x6E),
+            bg_void: Color32::from_rgb(0x0E, 0x06, 0x26),
+            bg_deep: Color32::from_rgb(0x0A, 0x04, 0x1C),
+            bg_card: Color32::from_rgb(0x1D, 0x10, 0x4D),
+            bg_elevated: Color32::from_rgb(0x24, 0x14, 0x5E),
+            bg_input: Color32::from_rgb(0x16, 0x0B, 0x3C),
+            bg_chrome: Color32::from_rgba_unmultiplied(19, 9, 51, 240),
+            bg_glass: Color32::from_rgba_unmultiplied(29, 16, 77, 198),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(29, 16, 77, 228),
+            bg_tray: Color32::from_rgba_unmultiplied(22, 11, 60, 234),
+            hairline: Color32::from_rgb(0x52, 0x3E, 0x99),
+            specular_rim: Color32::from_rgb(0xFF, 0xE6, 0xF5),
+            border_glass: Color32::from_rgb(0x47, 0x34, 0x8A),
+            border_glow: Color32::from_rgba_unmultiplied(245, 75, 166, 160),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0xFF, 0x9C, 0xD2),
+            accent_warm: Color32::from_rgb(0xFF, 0xCE, 0x73),
+            semantic_ok: Color32::from_rgb(0x4E, 0xEC, 0xC2),
+            semantic_warn: Color32::from_rgb(0xFF, 0xC8, 0x62),
+            semantic_err: Color32::from_rgb(0xFF, 0x85, 0xA6),
+            semantic_info: Color32::from_rgb(0x88, 0xCC, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(245, 75, 166, 40),
+            seal_red: Color32::from_rgb(0xFF, 0x85, 0xA6),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0xF5, 0x4B, 0xA6),
+            decor_bookmark_secondary: Color32::from_rgb(0x82, 0x68, 0xFF),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x0F, 0x07, 0x2B),
+            code_text: Color32::from_rgb(0xF6, 0xEE, 0xFF),
+            text_primary: Color32::from_rgb(0xFA, 0xF5, 0xFF),
+            text_secondary: Color32::from_rgb(0xD5, 0xC7, 0xF5),
+            text_muted: Color32::from_rgb(0xB4, 0xA2, 0xDF),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.30,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [1.02, 0.92, 1.12],
+            ambient_screen: [0.10, 0.04, 0.18],
+        },
+        // 02 鲸禾 · P3R 深海钴青（深色）
+        "deepseek" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x05, 0x0C, 0x1F),
+            surface_1: Color32::from_rgb(0x09, 0x17, 0x38),
+            surface_2: Color32::from_rgb(0x0D, 0x1F, 0x4A),
+            surface_3: Color32::from_rgb(0x12, 0x29, 0x5E),
+            surface_4: Color32::from_rgb(0x17, 0x33, 0x70),
+            bg_void: Color32::from_rgb(0x03, 0x07, 0x14),
+            bg_deep: Color32::from_rgb(0x02, 0x05, 0x10),
+            bg_card: Color32::from_rgb(0x09, 0x17, 0x38),
+            bg_elevated: Color32::from_rgb(0x0E, 0x23, 0x54),
+            bg_input: Color32::from_rgb(0x06, 0x10, 0x29),
+            bg_chrome: Color32::from_rgba_unmultiplied(5, 12, 31, 240),
+            bg_glass: Color32::from_rgba_unmultiplied(9, 23, 56, 198),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(9, 23, 56, 228),
+            bg_tray: Color32::from_rgba_unmultiplied(6, 14, 36, 234),
+            hairline: Color32::from_rgb(0x2D, 0x56, 0xA3),
+            specular_rim: Color32::from_rgb(0xDD, 0xF9, 0xFF),
+            border_glass: Color32::from_rgb(0x24, 0x4B, 0x94),
+            border_glow: Color32::from_rgba_unmultiplied(56, 220, 255, 158),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0x7A, 0xF0, 0xFF),
+            accent_warm: Color32::from_rgb(0xFF, 0x7A, 0xA8),
+            semantic_ok: Color32::from_rgb(0x3B, 0xE8, 0xB0),
+            semantic_warn: Color32::from_rgb(0xFF, 0xBE, 0x55),
+            semantic_err: Color32::from_rgb(0xFF, 0x7C, 0x9A),
+            semantic_info: Color32::from_rgb(0x38, 0xDC, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(56, 220, 255, 38),
+            seal_red: Color32::from_rgb(0xFF, 0x7C, 0x9A),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0x38, 0xDC, 0xFF),
+            decor_bookmark_secondary: Color32::from_rgb(0x14, 0x8E, 0xFF),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x04, 0x0A, 0x1A),
+            code_text: Color32::from_rgb(0xE6, 0xF4, 0xFF),
+            text_primary: Color32::from_rgb(0xF5, 0xFA, 0xFF),
+            text_secondary: Color32::from_rgb(0xB6, 0xD8, 0xFA),
+            text_muted: Color32::from_rgb(0x9A, 0xC0, 0xEA),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.30,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [0.88, 0.96, 1.12],
+            ambient_screen: [0.03, 0.08, 0.20],
+        },
+        // 03 白龙前辈 · P3R 冰银秩序（浅色高调模式 is_light = true）
+        "gpt" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0xE8, 0xEE, 0xF8),
+            surface_1: Color32::from_rgb(0xF4, 0xF7, 0xFD),
+            surface_2: Color32::from_rgb(0xDE, 0xE6, 0xF5),
+            surface_3: Color32::from_rgb(0xD3, 0xDE, 0xF1),
+            surface_4: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_void: Color32::from_rgb(0xE0, 0xE8, 0xF6),
+            bg_deep: Color32::from_rgb(0xD0, 0xDC, 0xF0),
+            bg_card: Color32::from_rgb(0xF4, 0xF7, 0xFD),
+            bg_elevated: Color32::from_rgb(0xE2, 0xEA, 0xF7),
+            bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_chrome: Color32::from_rgba_unmultiplied(238, 243, 252, 244),
+            bg_glass: Color32::from_rgba_unmultiplied(244, 247, 253, 224),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(249, 251, 255, 242),
+            bg_tray: Color32::from_rgba_unmultiplied(226, 234, 248, 240),
+            hairline: Color32::from_rgb(0x94, 0xA6, 0xCC),
+            specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            border_glass: Color32::from_rgb(0xA4, 0xB6, 0xDA),
+            border_glow: Color32::from_rgba_unmultiplied(61, 79, 212, 132),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0x28, 0x39, 0xB0),
+            accent_warm: Color32::from_rgb(0x8C, 0x42, 0x06),
+            semantic_ok: Color32::from_rgb(0x09, 0x62, 0x48),
+            semantic_warn: Color32::from_rgb(0x8C, 0x42, 0x06),
+            semantic_err: Color32::from_rgb(0xA6, 0x16, 0x38),
+            semantic_info: Color32::from_rgb(0x1E, 0x4D, 0x9C),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(61, 79, 212, 28),
+            seal_red: Color32::from_rgb(0xA6, 0x16, 0x38),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0x3D, 0x4F, 0xD4),
+            decor_bookmark_secondary: Color32::from_rgb(0x5A, 0x6C, 0xE0),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0xE2, 0xEA, 0xF8),
+            code_text: Color32::from_rgb(0x10, 0x19, 0x35),
+            text_primary: Color32::from_rgb(0x10, 0x19, 0x35),
+            text_secondary: Color32::from_rgb(0x27, 0x36, 0x5E),
+            text_muted: Color32::from_rgb(0x3B, 0x4D, 0x7A),
+            is_light: true,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.22,
+            noise_amount: 0.018,
+            floating_island_chrome: false,
+            ambient_mult: [0.98, 0.99, 1.04],
+            ambient_screen: [0.03, 0.04, 0.09],
+        },
+        // 04 小C · P3R 赤陶暖橘（深色）
+        "claude" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x1D, 0x0B, 0x05),
+            surface_1: Color32::from_rgb(0x2C, 0x12, 0x09),
+            surface_2: Color32::from_rgb(0x36, 0x17, 0x0C),
+            surface_3: Color32::from_rgb(0x41, 0x1D, 0x10),
+            surface_4: Color32::from_rgb(0x4D, 0x23, 0x14),
+            bg_void: Color32::from_rgb(0x16, 0x08, 0x03),
+            bg_deep: Color32::from_rgb(0x10, 0x05, 0x02),
+            bg_card: Color32::from_rgb(0x2C, 0x12, 0x09),
+            bg_elevated: Color32::from_rgb(0x38, 0x18, 0x0D),
+            bg_input: Color32::from_rgb(0x22, 0x0D, 0x06),
+            bg_chrome: Color32::from_rgba_unmultiplied(29, 11, 5, 240),
+            bg_glass: Color32::from_rgba_unmultiplied(44, 18, 9, 200),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(44, 18, 9, 230),
+            bg_tray: Color32::from_rgba_unmultiplied(33, 13, 6, 234),
+            hairline: Color32::from_rgb(0x7A, 0x45, 0x2B),
+            specular_rim: Color32::from_rgb(0xFF, 0xEC, 0xD6),
+            border_glass: Color32::from_rgb(0x6E, 0x3D, 0x24),
+            border_glow: Color32::from_rgba_unmultiplied(255, 155, 66, 156),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0xFF, 0xCE, 0x7A),
+            accent_warm: Color32::from_rgb(0xFF, 0xBB, 0x55),
+            semantic_ok: Color32::from_rgb(0x5E, 0xE6, 0xB8),
+            semantic_warn: Color32::from_rgb(0xFF, 0xC6, 0x5E),
+            semantic_err: Color32::from_rgb(0xFF, 0x8F, 0x8A),
+            semantic_info: Color32::from_rgb(0x8A, 0xCB, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(255, 155, 66, 40),
+            seal_red: Color32::from_rgb(0xFF, 0x8F, 0x8A),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0xFF, 0x9B, 0x42),
+            decor_bookmark_secondary: Color32::from_rgb(0xE8, 0x59, 0x1C),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x18, 0x09, 0x04),
+            code_text: Color32::from_rgb(0xFF, 0xF1, 0xE4),
+            text_primary: Color32::from_rgb(0xFF, 0xF6, 0xEE),
+            text_secondary: Color32::from_rgb(0xE8, 0xC7, 0xB2),
+            text_muted: Color32::from_rgb(0xCE, 0xA6, 0x8E),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.28,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [1.08, 0.95, 0.88],
+            ambient_screen: [0.14, 0.06, 0.02],
+        },
+        // 05 月之暗面 · P3R 暗月银虹（深色）
+        "kimi" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x0B, 0x0C, 0x16),
+            surface_1: Color32::from_rgb(0x14, 0x16, 0x28),
+            surface_2: Color32::from_rgb(0x1C, 0x1F, 0x37),
+            surface_3: Color32::from_rgb(0x24, 0x28, 0x46),
+            surface_4: Color32::from_rgb(0x2D, 0x32, 0x56),
+            bg_void: Color32::from_rgb(0x08, 0x09, 0x12),
+            bg_deep: Color32::from_rgb(0x05, 0x06, 0x0D),
+            bg_card: Color32::from_rgb(0x14, 0x16, 0x28),
+            bg_elevated: Color32::from_rgb(0x1D, 0x20, 0x39),
+            bg_input: Color32::from_rgb(0x0E, 0x10, 0x1E),
+            bg_chrome: Color32::from_rgba_unmultiplied(11, 12, 22, 240),
+            bg_glass: Color32::from_rgba_unmultiplied(20, 22, 40, 198),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(20, 22, 40, 228),
+            bg_tray: Color32::from_rgba_unmultiplied(14, 16, 30, 234),
+            hairline: Color32::from_rgb(0x45, 0x4C, 0x7A),
+            specular_rim: Color32::from_rgb(0xEE, 0xF3, 0xFF),
+            border_glass: Color32::from_rgb(0x3C, 0x42, 0x6D),
+            border_glow: Color32::from_rgba_unmultiplied(168, 196, 255, 152),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+            accent_warm: Color32::from_rgb(0xF6, 0xCA, 0x78),
+            semantic_ok: Color32::from_rgb(0x52, 0xE5, 0xC2),
+            semantic_warn: Color32::from_rgb(0xF6, 0xCA, 0x78),
+            semantic_err: Color32::from_rgb(0xFF, 0x88, 0xA0),
+            semantic_info: Color32::from_rgb(0x7D, 0xD3, 0xFC),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(168, 196, 255, 38),
+            seal_red: Color32::from_rgb(0xFF, 0x88, 0xA0),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0xA8, 0xC4, 0xFF),
+            decor_bookmark_secondary: Color32::from_rgb(0xC4, 0xB5, 0xFD),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x0A, 0x0B, 0x15),
+            code_text: Color32::from_rgb(0xEC, 0xF0, 0xFF),
+            text_primary: Color32::from_rgb(0xF5, 0xF7, 0xFF),
+            text_secondary: Color32::from_rgb(0xC2, 0xCA, 0xE6),
+            text_muted: Color32::from_rgb(0xA4, 0xAE, 0xD2),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.30,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [0.94, 0.95, 1.08],
+            ambient_screen: [0.04, 0.05, 0.14],
+        },
+        // 06 千问 · P3R 青花瓷白（浅色高调模式 is_light = true）
+        "qwen" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0xEB, 0xF0, 0xFA),
+            surface_1: Color32::from_rgb(0xF6, 0xF9, 0xFE),
+            surface_2: Color32::from_rgb(0xE0, 0xE7, 0xF6),
+            surface_3: Color32::from_rgb(0xD5, 0xE0, 0xF3),
+            surface_4: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_void: Color32::from_rgb(0xE3, 0xEB, 0xF8),
+            bg_deep: Color32::from_rgb(0xD2, 0xDD, 0xF2),
+            bg_card: Color32::from_rgb(0xF6, 0xF9, 0xFE),
+            bg_elevated: Color32::from_rgb(0xE4, 0xEC, 0xFA),
+            bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_chrome: Color32::from_rgba_unmultiplied(240, 245, 253, 244),
+            bg_glass: Color32::from_rgba_unmultiplied(246, 249, 254, 224),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(250, 252, 255, 244),
+            bg_tray: Color32::from_rgba_unmultiplied(229, 236, 249, 240),
+            hairline: Color32::from_rgb(0x91, 0xA4, 0xCF),
+            specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            border_glass: Color32::from_rgb(0xA2, 0xB4, 0xDC),
+            border_glow: Color32::from_rgba_unmultiplied(43, 69, 199, 134),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0x1D, 0x35, 0x8A),
+            accent_warm: Color32::from_rgb(0x8D, 0x41, 0x06),
+            semantic_ok: Color32::from_rgb(0x07, 0x63, 0x49),
+            semantic_warn: Color32::from_rgb(0x8D, 0x41, 0x06),
+            semantic_err: Color32::from_rgb(0xA8, 0x15, 0x36),
+            semantic_info: Color32::from_rgb(0x1A, 0x4B, 0x9E),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(43, 69, 199, 28),
+            seal_red: Color32::from_rgb(0xA8, 0x15, 0x36),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0x2B, 0x45, 0xC7),
+            decor_bookmark_secondary: Color32::from_rgb(0x43, 0x61, 0xEE),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0xE4, 0xEC, 0xF9),
+            code_text: Color32::from_rgb(0x0F, 0x1A, 0x45),
+            text_primary: Color32::from_rgb(0x0F, 0x1A, 0x45),
+            text_secondary: Color32::from_rgb(0x24, 0x34, 0x66),
+            text_muted: Color32::from_rgb(0x3A, 0x4B, 0x80),
+            is_light: true,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.22,
+            noise_amount: 0.018,
+            floating_island_chrome: false,
+            ambient_mult: [0.97, 0.99, 1.05],
+            ambient_screen: [0.02, 0.04, 0.10],
+        },
+        // 07 海螺娘 · P3R 珊瑚暖绯（深色）
+        "minimax" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x27, 0x0B, 0x10),
+            surface_1: Color32::from_rgb(0x3A, 0x12, 0x19),
+            surface_2: Color32::from_rgb(0x44, 0x16, 0x1F),
+            surface_3: Color32::from_rgb(0x4F, 0x1B, 0x25),
+            surface_4: Color32::from_rgb(0x5A, 0x20, 0x2B),
+            bg_void: Color32::from_rgb(0x1E, 0x08, 0x0C),
+            bg_deep: Color32::from_rgb(0x16, 0x05, 0x08),
+            bg_card: Color32::from_rgb(0x3A, 0x12, 0x19),
+            bg_elevated: Color32::from_rgb(0x46, 0x17, 0x20),
+            bg_input: Color32::from_rgb(0x2E, 0x0D, 0x13),
+            bg_chrome: Color32::from_rgba_unmultiplied(39, 11, 16, 240),
+            bg_glass: Color32::from_rgba_unmultiplied(58, 18, 25, 200),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(58, 18, 25, 230),
+            bg_tray: Color32::from_rgba_unmultiplied(45, 13, 19, 234),
+            hairline: Color32::from_rgb(0x8A, 0x44, 0x4E),
+            specular_rim: Color32::from_rgb(0xFF, 0xEC, 0xE6),
+            border_glass: Color32::from_rgb(0x7D, 0x3C, 0x46),
+            border_glow: Color32::from_rgba_unmultiplied(255, 143, 125, 156),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0xFF, 0xB8, 0xA8),
+            accent_warm: Color32::from_rgb(0xFF, 0xE0, 0xB5),
+            semantic_ok: Color32::from_rgb(0x6C, 0xEC, 0xC4),
+            semantic_warn: Color32::from_rgb(0xFF, 0xD2, 0x72),
+            semantic_err: Color32::from_rgb(0xFF, 0x94, 0x9C),
+            semantic_info: Color32::from_rgb(0x94, 0xD2, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(255, 143, 125, 40),
+            seal_red: Color32::from_rgb(0xFF, 0x94, 0x9C),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0xFF, 0x8F, 0x7D),
+            decor_bookmark_secondary: Color32::from_rgb(0xFF, 0xE0, 0xB5),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x21, 0x09, 0x0E),
+            code_text: Color32::from_rgb(0xFF, 0xF0, 0xEC),
+            text_primary: Color32::from_rgb(0xFF, 0xF5, 0xF2),
+            text_secondary: Color32::from_rgb(0xF0, 0xCB, 0xC8),
+            text_muted: Color32::from_rgb(0xD8, 0xAC, 0xAC),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.28,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [1.09, 0.94, 0.92],
+            ambient_screen: [0.16, 0.04, 0.05],
+        },
+        // 08 Ani · P3R 绯红熔金（深色）
+        "grok" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x16, 0x09, 0x0D),
+            surface_1: Color32::from_rgb(0x25, 0x0D, 0x15),
+            surface_2: Color32::from_rgb(0x30, 0x12, 0x1C),
+            surface_3: Color32::from_rgb(0x3B, 0x17, 0x24),
+            surface_4: Color32::from_rgb(0x46, 0x1D, 0x2C),
+            bg_void: Color32::from_rgb(0x10, 0x06, 0x09),
+            bg_deep: Color32::from_rgb(0x0A, 0x04, 0x06),
+            bg_card: Color32::from_rgb(0x25, 0x0D, 0x15),
+            bg_elevated: Color32::from_rgb(0x32, 0x13, 0x1E),
+            bg_input: Color32::from_rgb(0x1B, 0x0A, 0x10),
+            bg_chrome: Color32::from_rgba_unmultiplied(22, 9, 13, 242),
+            bg_glass: Color32::from_rgba_unmultiplied(37, 13, 21, 202),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(37, 13, 21, 232),
+            bg_tray: Color32::from_rgba_unmultiplied(26, 10, 16, 236),
+            hairline: Color32::from_rgb(0x78, 0x3A, 0x4E),
+            specular_rim: Color32::from_rgb(0xFF, 0xEB, 0xF0),
+            border_glass: Color32::from_rgb(0x6B, 0x32, 0x45),
+            border_glow: Color32::from_rgba_unmultiplied(255, 79, 120, 160),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0xFF, 0xA4, 0xBA),
+            accent_warm: Color32::from_rgb(0xF5, 0xC5, 0x42),
+            semantic_ok: Color32::from_rgb(0x52, 0xE6, 0xBC),
+            semantic_warn: Color32::from_rgb(0xF5, 0xC5, 0x42),
+            semantic_err: Color32::from_rgb(0xFF, 0x82, 0xA0),
+            semantic_info: Color32::from_rgb(0x88, 0xCA, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(255, 79, 120, 42),
+            seal_red: Color32::from_rgb(0xFF, 0x82, 0xA0),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0xFF, 0x4F, 0x78),
+            decor_bookmark_secondary: Color32::from_rgb(0xF5, 0xC5, 0x42),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x12, 0x07, 0x0B),
+            code_text: Color32::from_rgb(0xFC, 0xEE, 0xF2),
+            text_primary: Color32::from_rgb(0xFF, 0xF4, 0xF7),
+            text_secondary: Color32::from_rgb(0xE2, 0xC0, 0xCA),
+            text_muted: Color32::from_rgb(0xC8, 0x9F, 0xAC),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.28,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [1.08, 0.92, 0.94],
+            ambient_screen: [0.14, 0.03, 0.05],
+        },
+        // 09 Z狐娘 · P3R 午夜炭青（深色）
+        "glm" => ThemePalette {
+            id: ThemeId::P3rReload,
+            surface_0: Color32::from_rgb(0x12, 0x16, 0x1D),
+            surface_1: Color32::from_rgb(0x1B, 0x20, 0x29),
+            surface_2: Color32::from_rgb(0x23, 0x2A, 0x36),
+            surface_3: Color32::from_rgb(0x2B, 0x33, 0x42),
+            surface_4: Color32::from_rgb(0x33, 0x3D, 0x4E),
+            bg_void: Color32::from_rgb(0x0D, 0x10, 0x16),
+            bg_deep: Color32::from_rgb(0x08, 0x0A, 0x0F),
+            bg_card: Color32::from_rgb(0x1B, 0x20, 0x29),
+            bg_elevated: Color32::from_rgb(0x24, 0x2B, 0x38),
+            bg_input: Color32::from_rgb(0x15, 0x19, 0x22),
+            bg_chrome: Color32::from_rgba_unmultiplied(18, 22, 29, 242),
+            bg_glass: Color32::from_rgba_unmultiplied(27, 32, 41, 204),
+            bg_glass_strong: Color32::from_rgba_unmultiplied(27, 32, 41, 232),
+            bg_tray: Color32::from_rgba_unmultiplied(21, 25, 33, 236),
+            hairline: Color32::from_rgb(0x47, 0x54, 0x69),
+            specular_rim: Color32::from_rgb(0xE6, 0xF7, 0xFF),
+            border_glass: Color32::from_rgb(0x3E, 0x4A, 0x5E),
+            border_glow: Color32::from_rgba_unmultiplied(73, 230, 255, 148),
+            accent_primary: spec.accent_primary,
+            accent_secondary: spec.accent_secondary,
+            accent_highlight: Color32::from_rgb(0x7D, 0xF0, 0xFF),
+            accent_warm: Color32::from_rgb(0xF5, 0xC6, 0x6E),
+            semantic_ok: Color32::from_rgb(0x52, 0xE6, 0xC0),
+            semantic_warn: Color32::from_rgb(0xF5, 0xC6, 0x6E),
+            semantic_err: Color32::from_rgb(0xFF, 0x8C, 0x9C),
+            semantic_info: Color32::from_rgb(0x49, 0xE6, 0xFF),
+            semantic_accent_soft: Color32::from_rgba_unmultiplied(73, 230, 255, 36),
+            seal_red: Color32::from_rgb(0xFF, 0x8C, 0x9C),
+            decor_seal: spec.seal,
+            decor_bookmark_primary: Color32::from_rgb(0x49, 0xE6, 0xFF),
+            decor_bookmark_secondary: Color32::from_rgb(0x9D, 0xA6, 0xB4),
+            decor_double_rim: Color32::TRANSPARENT,
+            code_bg: Color32::from_rgb(0x0E, 0x11, 0x17),
+            code_text: Color32::from_rgb(0xEC, 0xF2, 0xFA),
+            text_primary: Color32::from_rgb(0xF4, 0xF7, 0xFC),
+            text_secondary: Color32::from_rgb(0xC2, 0xCA, 0xD8),
+            text_muted: Color32::from_rgb(0xAC, 0xB5, 0xC4),
+            is_light: false,
+            use_chamfer: true,
+            chamfer_px: 10.0,
+            chamfer_corners: [0.0, 12.0, 0.0, 12.0],
+            card_radius: 0.0,
+            border_width: 1.2,
+            double_border_inset: 0.0,
+            glass_refraction: 0.28,
+            noise_amount: 0.025,
+            floating_island_chrome: false,
+            ambient_mult: [0.95, 0.98, 1.02],
+            ambient_screen: [0.03, 0.05, 0.07],
+        },
+        _ => return None,
+    };
+    Some(pal)
+}
+
 /// 按基础主题 + 5 轴覆写计算最终生效的 `ThemePalette`：
+/// 0. 若当前为 `ThemeId::P3rReload` 且指定了合法 `p3r_cast_id`，直接以该 P3R 角色完整色板为基底（含浅/深自动切）；
 /// 1. 若指定 `palette_theme_id`，套用其色板槽位同时保留基础主题的几何工艺；
 /// 2. 若指定 `surface_style`，覆写切角/圆角/双细线/折射工艺参数；
 /// 3. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.65`)。
 pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> ThemePalette {
-    let base = theme.palette();
+    let base = if theme == ThemeId::P3rReload {
+        overrides
+            .p3r_cast_id
+            .as_deref()
+            .and_then(p3r_cast_palette)
+            .unwrap_or_else(|| theme.palette())
+    } else {
+        theme.palette()
+    };
     let mut p = if let Some(pal_theme) = overrides.palette_theme_id {
         let mut swapped = pal_theme.palette();
         swapped.id = base.id;
@@ -1900,57 +2595,68 @@ pub fn contrast_on(bg: Color32) -> Color32 {
     }
 }
 
-/// 强制 WCAG 2.1 自动对比度门禁校验：
-/// 遍历全部 **8 套旗舰主题**的所有 `(text_primary, text_secondary, text_muted, accent_primary, accent_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, seal_red)`
-/// 在 `(surface_0, surface_1, surface_2, surface_3, surface_4)` 上全部必须 `>= 4.5:1`（`text_primary >= 7.0:1`），
+/// 单个 `ThemePalette` 的 WCAG 2.1 强制对比度门禁校验：
+/// 所有 `(text_primary, text_secondary, text_muted, accent_primary, accent_secondary, semantic_ok, semantic_warn, semantic_err, semantic_info, seal_red)`
+/// 在 `(surface_0..=surface_4)` 上全部必须 `>= 4.5:1`（`text_primary >= 7.0:1`），
 /// 且 `code_text / code_bg >= 7.0:1`、`hairline / surface_1 >= 1.65:1`。
+pub fn verify_palette_wcag_compliance(label: &str, tp: &ThemePalette) -> Result<(), Vec<String>> {
+    let mut violations = Vec::new();
+    let surfaces = [
+        ("surface_0", tp.surface_0),
+        ("surface_1", tp.surface_1),
+        ("surface_2", tp.surface_2),
+        ("surface_3", tp.surface_3),
+        ("surface_4", tp.surface_4),
+    ];
+    let foregrounds = [
+        ("text_primary", tp.text_primary, 7.0_f32),
+        ("text_secondary", tp.text_secondary, 4.5_f32),
+        ("text_muted", tp.text_muted, 4.5_f32),
+        ("accent_primary", tp.accent_primary, 4.5_f32),
+        ("accent_secondary", tp.accent_secondary, 4.5_f32),
+        ("semantic_ok", tp.semantic_ok, 4.5_f32),
+        ("semantic_warn", tp.semantic_warn, 4.5_f32),
+        ("semantic_err", tp.semantic_err, 4.5_f32),
+        ("semantic_info", tp.semantic_info, 4.5_f32),
+        ("seal_red", tp.seal_red, 4.5_f32),
+    ];
+    for (s_name, bg) in surfaces {
+        for (f_name, fg, min_ratio) in foregrounds {
+            let ratio = wcag_contrast_ratio(fg, bg);
+            if ratio < min_ratio {
+                violations.push(format!(
+                    "{label} {f_name} on {s_name}: contrast {ratio:.2}:1 < {min_ratio:.1}:1"
+                ));
+            }
+        }
+    }
+    let code_ratio = wcag_contrast_ratio(tp.code_text, tp.code_bg);
+    if code_ratio < 7.0 {
+        violations.push(format!(
+            "{label} code_text on code_bg: contrast {code_ratio:.2}:1 < 7.0:1"
+        ));
+    }
+    let hairline_ratio = wcag_contrast_ratio(tp.hairline, tp.surface_1);
+    if hairline_ratio < 1.65 {
+        violations.push(format!(
+            "{label} hairline on surface_1: contrast {hairline_ratio:.2}:1 < 1.65:1"
+        ));
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+/// 强制 WCAG 2.1 自动对比度门禁校验：
+/// 遍历全部旗舰主题的所有前景语义色在 `(surface_0..=surface_4)` 上的对比度。
 pub fn verify_all_themes_wcag_compliance() -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
     for theme in ThemeId::ALL {
         let tp = theme.palette();
-        let surfaces = [
-            ("surface_0", tp.surface_0),
-            ("surface_1", tp.surface_1),
-            ("surface_2", tp.surface_2),
-            ("surface_3", tp.surface_3),
-            ("surface_4", tp.surface_4),
-        ];
-        let foregrounds = [
-            ("text_primary", tp.text_primary, 7.0_f32),
-            ("text_secondary", tp.text_secondary, 4.5_f32),
-            ("text_muted", tp.text_muted, 4.5_f32),
-            ("accent_primary", tp.accent_primary, 4.5_f32),
-            ("accent_secondary", tp.accent_secondary, 4.5_f32),
-            ("semantic_ok", tp.semantic_ok, 4.5_f32),
-            ("semantic_warn", tp.semantic_warn, 4.5_f32),
-            ("semantic_err", tp.semantic_err, 4.5_f32),
-            ("semantic_info", tp.semantic_info, 4.5_f32),
-            ("seal_red", tp.seal_red, 4.5_f32),
-        ];
-        for (s_name, bg) in surfaces {
-            for (f_name, fg, min_ratio) in foregrounds {
-                let ratio = wcag_contrast_ratio(fg, bg);
-                if ratio < min_ratio {
-                    violations.push(format!(
-                        "{:?} {f_name} on {s_name}: contrast {ratio:.2}:1 < {min_ratio:.1}:1",
-                        theme
-                    ));
-                }
-            }
-        }
-        let code_ratio = wcag_contrast_ratio(tp.code_text, tp.code_bg);
-        if code_ratio < 7.0 {
-            violations.push(format!(
-                "{:?} code_text on code_bg: contrast {code_ratio:.2}:1 < 7.0:1",
-                theme
-            ));
-        }
-        let hairline_ratio = wcag_contrast_ratio(tp.hairline, tp.surface_1);
-        if hairline_ratio < 1.65 {
-            violations.push(format!(
-                "{:?} hairline on surface_1: contrast {hairline_ratio:.2}:1 < 1.65:1",
-                theme
-            ));
+        if let Err(mut errs) = verify_palette_wcag_compliance(&format!("{theme:?}"), &tp) {
+            violations.append(&mut errs);
         }
     }
     if violations.is_empty() {
@@ -2667,6 +3373,7 @@ mod tests {
             reading_dim_backdrop: true,
             mood_border_beam: false,
             p3r_wallpaper_slug: Some(" ../evil ".to_string()),
+            p3r_cast_id: Some("not-a-valid-cast".to_string()),
         };
         let clean = dirty.sanitized();
         assert!(!clean.is_default());
@@ -2674,6 +3381,7 @@ mod tests {
         assert_eq!(clean.glass_blur_px, Some(48));
         assert!((clean.font_scale - 1.35).abs() < 1e-5);
         assert!(clean.p3r_wallpaper_slug.is_none());
+        assert!(clean.p3r_cast_id.is_none());
         assert!((clean.effective_backdrop_opacity(true) - 0.20).abs() < 1e-5);
         assert!((clean.effective_backdrop_opacity(false) - 1.0).abs() < 1e-5);
 
@@ -2857,5 +3565,56 @@ mod tests {
         assert!(font_id(&ctx, FontRole::Display).size > font_id(&ctx, FontRole::Body).size);
 
         set_active_theme_overrides(prev);
+    }
+
+    #[test]
+    fn p3r_all_nine_cast_palettes_pass_wcag_and_auto_switch_light_dark() {
+        assert_eq!(P3R_CAST_THEMES.len(), 9);
+        assert_eq!(ThemeId::COUNT, 11);
+
+        let mut violations = Vec::new();
+        for spec in &P3R_CAST_THEMES {
+            let pal = p3r_cast_palette(spec.id)
+                .unwrap_or_else(|| panic!("missing p3r_cast_palette for {}", spec.id));
+            assert_eq!(pal.id, ThemeId::P3rReload);
+            assert!(pal.use_chamfer);
+            assert_eq!(pal.chamfer_corners, [0.0, 12.0, 0.0, 12.0]);
+            assert_eq!(pal.is_light, spec.is_light);
+            if let Err(mut errs) =
+                verify_palette_wcag_compliance(&format!("P3R({})", spec.id), &pal)
+            {
+                violations.append(&mut errs);
+            }
+
+            let ov = ThemeOverrides {
+                p3r_cast_id: Some(format!("p3r-{}", spec.id)),
+                ..ThemeOverrides::default()
+            }
+            .sanitized();
+            assert_eq!(ov.p3r_cast_id.as_deref(), Some(spec.id));
+            let eff = effective_palette_for(ThemeId::P3rReload, &ov);
+            assert_eq!(eff.surface_0, pal.surface_0);
+            assert_eq!(eff.is_light, spec.is_light);
+            let vis = build_visuals_for_palette(eff);
+            assert_eq!(vis.dark_mode, !spec.is_light);
+        }
+        assert!(
+            violations.is_empty(),
+            "P3R 9 cast themes WCAG 2.1 gate failed with {} violations:\n{}",
+            violations.len(),
+            violations.join("\n")
+        );
+
+        // 验证白龙前辈 & 千问为高调浅色，其余 7 位为深色
+        assert!(p3r_cast_palette("gpt").unwrap().is_light);
+        assert!(p3r_cast_palette("chatgpt").unwrap().is_light);
+        assert!(p3r_cast_palette("qwen").unwrap().is_light);
+        assert!(!p3r_cast_palette("gemini").unwrap().is_light);
+        assert!(!p3r_cast_palette("deepseek").unwrap().is_light);
+        assert!(!p3r_cast_palette("claude").unwrap().is_light);
+        assert!(!p3r_cast_palette("kimi").unwrap().is_light);
+        assert!(!p3r_cast_palette("minimax").unwrap().is_light);
+        assert!(!p3r_cast_palette("grok").unwrap().is_light);
+        assert!(!p3r_cast_palette("glm").unwrap().is_light);
     }
 }

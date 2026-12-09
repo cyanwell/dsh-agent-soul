@@ -1,0 +1,114 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-gpt",
+  "codeNum": "P3",
+  "name": "P3R 白龙前辈 · 冰银秩序",
+  "shortLabel": "P3R白龙",
+  "subtitle": "ARCANA XI JUSTICE · 高调冰银紫浅色舞台 · 皇家靛蓝秩序线",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：03 号白龙前辈（ChatGPT）专属高调浅色主题，冰银微紫瓷面配深墨蓝文字与皇家靛蓝强调，清爽克制。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "p3r-chatgpt",
+    "p3r_gpt",
+    "白龙前辈"
+  ],
+  "tags": [
+    "light",
+    "community",
+    "p3r",
+    "gpt",
+    "chamfer",
+    "silver",
+    "indigo"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#DCE5F4",
+      "canvas": "#E8EEF8",
+      "card": "#F4F7FD",
+      "elevated": "#FFFFFF",
+      "input": "#EEF3FB",
+      "code": "#E2E9F6",
+      "glass": "rgba(244, 247, 253, 0.84)",
+      "glassStrong": "rgba(244, 247, 253, 0.94)"
+    },
+    "text": {
+      "primary": "#101935",
+      "secondary": "#33436E",
+      "muted": "#4F608E",
+      "code": "#15234A"
+    },
+    "accent": {
+      "primary": "#384AD4",
+      "secondary": "#5046C8",
+      "highlight": "#2563EB",
+      "warm": "#B45309",
+      "gradient": "linear-gradient(125deg, #384AD4 0%, #5A6CE0 100%)",
+      "glow": "rgba(56, 74, 212, 0.28)"
+    },
+    "semantic": {
+      "ok": "#047857",
+      "warn": "#B45309",
+      "err": "#BE123C",
+      "info": "#1D4ED8"
+    },
+    "border": {
+      "subtle": "rgba(56, 74, 212, 0.18)",
+      "default": "#A6B6DC",
+      "glow": "rgba(56, 74, 212, 0.48)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#202644",
+      "bookmarkPrimary": "#384AD4",
+      "bookmarkSecondary": "#5A6CE0",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(56, 74, 212, 0.14), rgba(90, 108, 224, 0.16))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.22,
+    "scrim": "linear-gradient(180deg, rgba(235, 240, 250, 0.72) 0%, rgba(235, 240, 250, 0.88) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(56, 74, 212, 0.28), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "astral-companion",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3R白龙 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

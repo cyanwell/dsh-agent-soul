@@ -106,6 +106,22 @@ function hasAnySessionFast(store) {
   try { return store.list().length > 0; } catch { return false; }
 }
 
+function hasExistingUserData(dataDir) {
+  if (!dataDir) return false;
+  try {
+    const abs = path.resolve(String(dataDir));
+    const secretsDir = path.join(abs, 'secrets');
+    if (fs.existsSync(secretsDir) && fs.readdirSync(secretsDir).some((f) => f.toLowerCase().endsWith('.dpapi'))) {
+      return true;
+    }
+    const metaFile = path.join(abs, 'meta.sqlite');
+    if (fs.existsSync(metaFile) && fs.statSync(metaFile).size > 0) {
+      return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
 export function shouldRedirectToSetup({ dataDir, store }) {
   const key = dataDir ? path.resolve(String(dataDir)) : '';
   if (key && _setupDoneCache.has(key)) return false;
@@ -113,7 +129,7 @@ export function shouldRedirectToSetup({ dataDir, store }) {
     if (key) _setupDoneCache.add(key);
     return false;
   }
-  const hasAny = hasAnySessionFast(store);
+  const hasAny = hasAnySessionFast(store) || hasExistingUserData(dataDir);
   if (hasAny && key) _setupDoneCache.add(key);
   return !hasAny;
 }
@@ -285,10 +301,12 @@ export function saveSetupConfig(payload, { root = appRoot() } = {}) {
         }
         next.llm.apiKeyRef = ref;
         next.llm.apiKey = '';
-      } else {
+        updated.push('llm.apiKeyRef');
+      } else if (l.clearApiKeyRef === true || !next.llm.apiKeyRef) {
+        // 保护已有 DPAPI / env 密钥槽位：仅在显式 clearApiKeyRef:true 或原本为空时才置空
         next.llm.apiKeyRef = '';
+        updated.push('llm.apiKeyRef');
       }
-      updated.push('llm.apiKeyRef');
     }
     if (typeof l.apiKey === 'string' && l.apiKey.trim() && l.keyless !== true) {
       next.llm.apiKey = l.apiKey.trim();

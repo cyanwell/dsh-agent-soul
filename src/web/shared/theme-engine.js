@@ -126,12 +126,15 @@ export function computeContrastRatio(fg, bg) {
 }
 
 export function getThemeWcag(theme) {
-  if (theme && theme.wcag && Number.isFinite(Number(theme.wcag.ratio))) {
-    const ratio = Number(theme.wcag.ratio);
-    return {
-      ratio,
-      grade: theme.wcag.grade || (ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : 'A'),
-    };
+  if (theme && theme.wcag) {
+    const rawRatio = theme.wcag.ratio ?? theme.wcag.minRatio;
+    if (Number.isFinite(Number(rawRatio)) && Number(rawRatio) > 0) {
+      const ratio = Number(rawRatio);
+      return {
+        ratio,
+        grade: theme.wcag.grade || theme.wcag.level || (ratio >= 7 ? 'AAA' : ratio >= 4.5 ? 'AA' : 'A'),
+      };
+    }
   }
   const p = (theme && theme.palette) || {};
   const text = (p.text && (p.text.primary || p.text.ink)) || '#EEF3FF';
@@ -799,6 +802,13 @@ export const FALLBACK_THEMES = Object.freeze([
 
 export function resolveThemeAssetUrl(theme) {
   if (!theme || typeof theme !== 'object') return '';
+  const bd = theme.backdrop || {};
+  const mode = typeof bd.mode === 'string' ? bd.mode.trim().toLowerCase() : '';
+  const hasExplicitImg = typeof bd.image === 'string' && bd.image.trim().length > 0;
+  // 纯渐变 / 无图模式（如 horizon-void / horizon-porcelain）：显式不渲染古风或星云位图底图
+  if ((mode === 'ambient' || mode === 'none' || mode === 'minimal') && !hasExplicitImg) {
+    return '';
+  }
   const as = theme.assets || {};
   if (typeof as.resolvedBackdropUrl === 'string' && as.resolvedBackdropUrl.trim()) {
     return as.resolvedBackdropUrl.trim();
@@ -806,11 +816,10 @@ export function resolveThemeAssetUrl(theme) {
   if (typeof as.backdropUrl === 'string' && as.backdropUrl.trim()) {
     return as.backdropUrl.trim();
   }
-  const bd = theme.backdrop || {};
   if (typeof bd.assetUrl === 'string' && bd.assetUrl.trim()) {
     return bd.assetUrl.trim();
   }
-  if (typeof bd.image === 'string' && bd.image.trim()) {
+  if (hasExplicitImg) {
     const img = bd.image.trim();
     if (/^(https?:|data:|\/)/i.test(img)) return img;
     if (theme.id) {
@@ -867,7 +876,7 @@ function sanitizeOverrides(raw) {
   return out;
 }
 
-function normalizeTheme(raw) {
+export function normalizeTheme(raw) {
   if (!raw || typeof raw !== 'object') return FALLBACK_THEMES[0];
   const rawMeta = (raw.meta && typeof raw.meta === 'object') ? raw.meta : {};
   const schemeRaw = rawMeta.colorScheme || raw.colorScheme || 'dark';
@@ -943,7 +952,21 @@ function normalizeTheme(raw) {
   };
   if (!SURFACE_STYLES.has(surface.style)) surface.style = colorScheme === 'light' ? 'paper' : 'glass';
 
-  const backdrop = { ...base.backdrop, ...(raw.backdrop || {}) };
+  const rawBd = (raw.backdrop && typeof raw.backdrop === 'object') ? raw.backdrop : null;
+  const rawBdMode = rawBd && typeof rawBd.mode === 'string' ? rawBd.mode.trim().toLowerCase() : '';
+  const isArtlessRaw = Boolean(
+    rawBd && (
+      ((rawBdMode === 'ambient' || rawBdMode === 'none' || rawBdMode === 'minimal') && !rawBd.image) ||
+      (rawBd.image === null && rawBd.fallbackAsset === null)
+    )
+  );
+  const hasCustomAmbientStr = Boolean(rawBd && typeof rawBd.ambient === 'string' && rawBd.ambient.trim());
+  const backdrop = {
+    ...base.backdrop,
+    ...(rawBd || {}),
+    ...(isArtlessRaw ? { assetUrl: '', fallbackAsset: '' } : {}),
+    ...(hasCustomAmbientStr && !Array.isArray(rawBd.ambientGradients) ? { ambientGradients: [] } : {}),
+  };
   const rawMo = (raw.motion && typeof raw.motion === 'object') ? raw.motion : {};
   const mappedMode = rawMo.defaultMode === 'full' ? 'normal' : rawMo.defaultMode;
   const motion = {
@@ -1044,9 +1067,13 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
   const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.2);
 
   const assetUrl = resolveThemeAssetUrl(theme);
+  const isArtlessBackdrop = !assetUrl && (
+    bd.mode === 'ambient' || bd.mode === 'none' || bd.mode === 'minimal' ||
+    (bd.image === null && !bd.fallbackAsset)
+  );
   const wpOpacity = ov.wallpaperOpacity !== undefined
     ? ov.wallpaperOpacity
-    : clamp(bd.opacity ?? (isLight ? 0.045 : 0.76), 0, 1);
+    : (isArtlessBackdrop ? clamp(bd.opacity ?? (isLight ? 0.24 : 0.42), 0, 1) : clamp(bd.opacity ?? (isLight ? 0.045 : 0.76), 0, 1));
   const stageOpacity = ov.wallpaperOpacity !== undefined
     ? Math.round(clamp(ov.wallpaperOpacity * 0.56, 0, 0.85) * 100) / 100
     : clamp(bd.stageOpacity ?? (isLight ? 0.16 : 0.28), 0, 1);
@@ -1192,8 +1219,8 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
     `--font-scale: ${fontScale};`,
 
     `--bg-art-global: ${cssUrlValue(assetUrl)};`,
-    `--bg-art-stage: ${cssUrlValue(assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg')};`,
-    `--bg-art-nebula: ${cssUrlValue(assetUrl || '/assets/bg-nebula-ink.jpg')};`,
+    `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
+    `--bg-art-nebula: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || '/assets/bg-nebula-ink.jpg'))};`,
     `--bg-art-opacity: ${wpOpacity};`,
     `--bg-art-stage-opacity: ${stageOpacity};`,
     `--bg-ambient: ${bgAmbient};`,

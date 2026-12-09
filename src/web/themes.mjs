@@ -887,7 +887,9 @@ function listInternalThemes({ dataDir }) {
     if (ia >= 0 && ib >= 0) return ia - ib;
     if (ia >= 0) return -1;
     if (ib >= 0) return 1;
-    return a.id.localeCompare(b.id);
+    const ca = String(a.codeNum || 'ZZ');
+    const cb = String(b.codeNum || 'ZZ');
+    return ca.localeCompare(cb, undefined, { numeric: true }) || a.id.localeCompare(b.id);
   });
   users.sort((a, b) => a.id.localeCompare(b.id));
 
@@ -1454,7 +1456,7 @@ export async function handleThemesApi(req, res, pathname, { dataDir } = {}) {
     }
     const id = checked.manifest.id;
     if (builtinIds.has(id) && body.allowBuiltinPreview !== true) {
-      sendJson(res, 400, { ok: false, code: 'BUILTIN_ID_CONFLICT', error: '社区投稿必须使用新的唯一主题 ID，不能与原生 8 主题重名：' + id });
+      sendJson(res, 400, { ok: false, code: 'BUILTIN_ID_CONFLICT', error: '社区投稿必须使用新的唯一主题 ID，不能与内置/仓库已有主题重名：' + id });
       return true;
     }
     const mfText = JSON.stringify(checked.manifest, null, 2) + '\n';

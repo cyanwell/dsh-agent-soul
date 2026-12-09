@@ -1,0 +1,114 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-glm",
+  "codeNum": "P9",
+  "name": "P3R Z狐娘 · 午夜炭青",
+  "shortLabel": "P3RZ狐娘",
+  "subtitle": "ARCANA VII THE CHARIOT · 午夜炭黑冷银 × 发光青蓝菱钻",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：09 号 Z狐娘（GLM）专属主题，绝蓝深炭黑配冷银灰层次与一抹高能青蓝领结菱钻。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "p3r-zfox",
+    "p3r_glm",
+    "Z狐娘"
+  ],
+  "tags": [
+    "dark",
+    "community",
+    "p3r",
+    "glm",
+    "chamfer",
+    "charcoal",
+    "cyan"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#0C0F14",
+      "canvas": "#12161D",
+      "card": "#1B2029",
+      "elevated": "#272E3B",
+      "input": "#151922",
+      "code": "#0E1117",
+      "glass": "rgba(27, 32, 41, 0.82)",
+      "glassStrong": "rgba(27, 32, 41, 0.93)"
+    },
+    "text": {
+      "primary": "#F4F8FC",
+      "secondary": "#C2CDD9",
+      "muted": "#8E9BAA",
+      "code": "#E4F1FA"
+    },
+    "accent": {
+      "primary": "#49E6FF",
+      "secondary": "#A8B5C7",
+      "highlight": "#86F0FF",
+      "warm": "#FBBF24",
+      "gradient": "linear-gradient(125deg, #49E6FF 0%, #9DA6B4 100%)",
+      "glow": "rgba(73, 230, 255, 0.40)"
+    },
+    "semantic": {
+      "ok": "#3BE8B0",
+      "warn": "#FFBE55",
+      "err": "#FB7185",
+      "info": "#49E6FF"
+    },
+    "border": {
+      "subtle": "rgba(73, 230, 255, 0.20)",
+      "default": "#384252",
+      "glow": "rgba(73, 230, 255, 0.54)",
+      "specular": "#E0FAFF"
+    },
+    "decor": {
+      "seal": "#38BDF8",
+      "bookmarkPrimary": "#49E6FF",
+      "bookmarkSecondary": "#9DA6B4",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(73, 230, 255, 0.20), rgba(157, 166, 180, 0.22))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.34,
+    "scrim": "linear-gradient(180deg, rgba(5, 10, 24, 0.48) 0%, rgba(5, 10, 24, 0.86) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(73, 230, 255, 0.40), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "astral-companion",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3RZ狐娘 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

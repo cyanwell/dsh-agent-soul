@@ -1,0 +1,113 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-claude",
+  "codeNum": "P4",
+  "name": "P3R 小C · 赤陶暖橘",
+  "shortLabel": "P3R小C",
+  "subtitle": "ARCANA I THE MAGICIAN · 浓缩咖啡深棕 × 赤陶暖橘与琥珀金",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：04 号小C（Claude）专属主题，以深浓缩咖啡暗棕衬托丝网赤陶暖橘与向日葵琥珀金，克制精工。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "p3r_claude",
+    "小C"
+  ],
+  "tags": [
+    "dark",
+    "community",
+    "p3r",
+    "claude",
+    "chamfer",
+    "terracotta",
+    "amber"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#140703",
+      "canvas": "#1D0B05",
+      "card": "#2C1209",
+      "elevated": "#3F1C0F",
+      "input": "#220D06",
+      "code": "#170804",
+      "glass": "rgba(44, 18, 9, 0.82)",
+      "glassStrong": "rgba(44, 18, 9, 0.93)"
+    },
+    "text": {
+      "primary": "#FFF7F0",
+      "secondary": "#F2CEB8",
+      "muted": "#C99A7E",
+      "code": "#FFE9D6"
+    },
+    "accent": {
+      "primary": "#FF9B42",
+      "secondary": "#FFCC66",
+      "highlight": "#FFB870",
+      "warm": "#FF7849",
+      "gradient": "linear-gradient(125deg, #FF9B42 0%, #FFCC66 100%)",
+      "glow": "rgba(255, 155, 66, 0.42)"
+    },
+    "semantic": {
+      "ok": "#3BE8B0",
+      "warn": "#FFD166",
+      "err": "#FF6B7A",
+      "info": "#6EC6FF"
+    },
+    "border": {
+      "subtle": "rgba(255, 155, 66, 0.22)",
+      "default": "#6E351B",
+      "glow": "rgba(255, 155, 66, 0.58)",
+      "specular": "#FFEBD6"
+    },
+    "decor": {
+      "seal": "#E8591C",
+      "bookmarkPrimary": "#FF9B42",
+      "bookmarkSecondary": "#FFCC66",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(255, 155, 66, 0.24), rgba(255, 204, 102, 0.22))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.34,
+    "scrim": "linear-gradient(180deg, rgba(5, 10, 24, 0.48) 0%, rgba(5, 10, 24, 0.86) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(255, 155, 66, 0.42), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "astral-companion",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3R小C 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

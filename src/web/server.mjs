@@ -3128,11 +3128,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
         // ★ 同步更新 next.llm.providers[activePid]：用户在主设置页改填供应商/Base URL/模型/槽位并点「保存并原子生效」后，
         //   不仅顶层 config.llm 生效，providers 字典里对应条目也同步落盘，避免切卡/刷新后被旧条目弹回。
+        // ★ 零串味护栏（v2.6.0）：当本次仅切换 llm.provider 到已存在的 providers[activePid] 而未显式提交
+        //   llm.protocol / llm.baseUrl / llm.apiKeyRef 时，绝不把旧供应商残留在顶层的字段覆写进目标供应商！
         const touchedLlmEndpoint = Object.keys(clean).some((k) => (
           k === 'llm.provider' || k === 'llm.protocol' || k === 'llm.baseUrl' || k === 'llm.model' || k === 'llm.apiKeyRef'
         ));
         if (touchedLlmEndpoint && next.llm && typeof next.llm === 'object') {
           const activePid = String(next.llm.provider || '').trim();
+          const prevActivePid = (before.data && before.data.llm && typeof before.data.llm.provider === 'string')
+            ? before.data.llm.provider.trim()
+            : '';
+          const providerSwitched = Boolean(
+            Object.prototype.hasOwnProperty.call(clean, 'llm.provider') && activePid && activePid !== prevActivePid
+          );
           if (activePid && isValidProviderId(activePid)) {
             const pdict = (next.llm.providers && typeof next.llm.providers === 'object' && !Array.isArray(next.llm.providers))
               ? next.llm.providers
@@ -3147,9 +3155,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 custom: !isBuiltin,
                 createdAt: Date.now(),
               };
-              if (next.llm.protocol) prevEntry.protocol = String(next.llm.protocol).trim().toLowerCase();
-              if (next.llm.baseUrl) prevEntry.baseUrl = String(next.llm.baseUrl).trim();
-              if (next.llm.model) {
+              const explicitProtocol = Object.prototype.hasOwnProperty.call(clean, 'llm.protocol');
+              const explicitBaseUrl = Object.prototype.hasOwnProperty.call(clean, 'llm.baseUrl');
+              const explicitModel = Object.prototype.hasOwnProperty.call(clean, 'llm.model');
+              const explicitApiKeyRef = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKeyRef');
+              if (next.llm.protocol && (explicitProtocol || (!providerSwitched && !prevEntry.protocol))) {
+                prevEntry.protocol = String(next.llm.protocol).trim().toLowerCase();
+              }
+              if (next.llm.baseUrl && (explicitBaseUrl || (!providerSwitched && !prevEntry.baseUrl))) {
+                prevEntry.baseUrl = String(next.llm.baseUrl).trim();
+              }
+              if (next.llm.model && (explicitModel || !providerSwitched || !prevEntry.defaultModel)) {
                 const m = String(next.llm.model).trim();
                 if (m && m.toLowerCase() !== '[object object]') {
                   prevEntry.defaultModel = m;
@@ -3160,7 +3176,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                   if (!hasModel) prevEntry.models = [m, ...curModels];
                 }
               }
-              if (typeof next.llm.apiKeyRef === 'string' && next.llm.apiKeyRef.trim()) {
+              if (
+                typeof next.llm.apiKeyRef === 'string' && next.llm.apiKeyRef.trim()
+                && (explicitApiKeyRef || (!providerSwitched && !prevEntry.apiKeyRef))
+              ) {
                 prevEntry.apiKeyRef = next.llm.apiKeyRef.trim();
               }
               pdict[activePid] = prevEntry;

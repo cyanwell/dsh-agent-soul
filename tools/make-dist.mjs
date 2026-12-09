@@ -265,6 +265,38 @@ const OWN_BINARIES = ['AgentSoulNative.exe', 'AgentSoul.exe', 'runtime/SecretSto
   if (leaks.length) die('自家二进制里带着本机用户目录路径（重新构建时重映射路径）：' + leaks.slice(0, 5).join(' | '));
   log('  ✓ 自家二进制 ' + OWN_BINARIES.length + ' 个：没有用户目录路径');
 }
+// ★ 真 ESM 模块导入闭环自检：确保 STAGE/app/<ver>/src/core-entry.mjs 递归引用的所有本地模块 100% 随包打包，彻底杜绝 Core 启动报 ERR_MODULE_NOT_FOUND
+{
+  const appVerRoot = path.join(STAGE, 'app', VER);
+  const entryFile = path.join(appVerRoot, 'src', 'core-entry.mjs');
+  if (!fs.existsSync(entryFile)) die('缺 Core 入口文件: ' + entryFile);
+  const seen = new Set();
+  const queue = [entryFile];
+  const missingImports = [];
+  const IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"\n]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+  while (queue.length) {
+    const cur = queue.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const code = fs.readFileSync(cur, 'utf8');
+    IMPORT_RE.lastIndex = 0;
+    let m;
+    while ((m = IMPORT_RE.exec(code)) !== null) {
+      const spec = m[1];
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const target = path.resolve(path.dirname(cur), spec);
+      if (!fs.existsSync(target)) {
+        missingImports.push(path.relative(appVerRoot, cur) + ' -> ' + spec);
+      } else if (fs.statSync(target).isFile() && /\.(mjs|js)$/.test(target)) {
+        queue.push(target);
+      }
+    }
+  }
+  if (missingImports.length) {
+    die('Core ESM 静态导入依赖缺失（极可能是新增文件未 git add 或漏进白名单）：' + missingImports.slice(0, 8).join(' | '));
+  }
+  log('  ✓ Core ESM 模块导入图闭环校验通过（已递归核验 ' + seen.size + ' 个模块，0 缺失）');
+}
 if (SIGN.enabled) {
   log('[' + VER + '] 签名自家二进制（' + SIGN.mode + '）');
   signFiles(OWN_BINARIES, SIGN, { log });
@@ -351,7 +383,11 @@ const inZip = [
   'README.md',
   'runtime/node.exe',
   'app/current.txt',
+  'app/' + VER + '/src/core-entry.mjs',
   'app/' + VER + '/src/db/echo-vector-cache.mjs',
+  'app/' + VER + '/src/web/server.mjs',
+  'app/' + VER + '/src/web/theme-store-http.mjs',
+  'app/' + VER + '/src/web/github-collab-http.mjs',
   'app/' + VER + '/src/aurabot/src/host.js',
   'assets/v22/bg-astral-study-v22.webp',
   'assets/v22/hero-welcome-whale-night-v22.webp',

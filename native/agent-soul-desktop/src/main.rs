@@ -856,6 +856,7 @@ struct AgentSoulApp {
     wallpaper_mount: Option<WallpaperMountState>,
     p3r_wipe_progress: f32,
     last_p3r_slug: Option<String>,
+    last_p3r_cast: Option<String>,
     last_always_on_poll: Instant,
 
     live2d_state: Live2DState,
@@ -1026,6 +1027,7 @@ impl AgentSoulApp {
             wallpaper_mount: None,
             p3r_wipe_progress: 1.0,
             last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
+            last_p3r_cast: saved_overrides.p3r_cast_id.clone(),
             last_always_on_poll: Instant::now() - Duration::from_secs(20),
             toast: None,
             powertools,
@@ -1281,17 +1283,73 @@ impl AgentSoulApp {
         }
     }
 
+    /// 根据 P3R 角色 ID 自动在本地 4K 目录中匹配对应壁纸条目（兼容 `"gpt"` <-> `"chatgpt"`，优先总攻击 16:9 画风）。
+    fn find_p3r_wallpaper_for_cast(&self, cast_id: &str) -> Option<&ui_assets::P3rWallpaperEntry> {
+        let matches_char = |e: &ui_assets::P3rWallpaperEntry| -> bool {
+            e.character_id.eq_ignore_ascii_case(cast_id)
+                || (cast_id == "gpt" && e.character_id.eq_ignore_ascii_case("chatgpt"))
+                || theme::normalize_p3r_cast_id(e.character_id) == Some(cast_id)
+        };
+        let preferred = self.theme_center.p3r_style_filter;
+        self.p3r_wallpapers
+            .entries()
+            .iter()
+            .find(|e| matches_char(e) && e.style == preferred)
+            .or_else(|| self.p3r_wallpapers.entries().iter().find(|e| matches_char(e)))
+    }
+
+    /// 识别形如 `"p3r-<char>"`（例如 `"p3r-claude"`、`"p3r-gpt"`）的远端/社区主题 ID，
+    /// 直接切换原生桌面端至 `ThemeId::P3rReload` + 对应角色完整色板 + 匹配 4K 壁纸 + 对角线斜切转场。
+    fn try_apply_p3r_cast_theme_by_id(&mut self, ctx: &egui::Context, theme_id: &str) -> bool {
+        let trimmed = theme_id.trim().to_ascii_lowercase();
+        let has_p3r_prefix = trimmed.starts_with("p3r-") || trimmed.starts_with("p3r_");
+        if !has_p3r_prefix {
+            return false;
+        }
+        let Some(cast_id) = theme::normalize_p3r_cast_id(&trimmed) else {
+            return false;
+        };
+        let mut next_ov = self.theme_center.draft_overrides.clone();
+        next_ov.p3r_cast_id = Some(cast_id.to_string());
+        next_ov.palette_theme_id = None;
+        if let Some(wp) = self.find_p3r_wallpaper_for_cast(cast_id) {
+            next_ov.p3r_wallpaper_slug = Some(wp.slug.clone());
+            next_ov.backdrop_mode = BackdropMode::Image;
+        }
+        let clean = next_ov.sanitized();
+        if clean.motion_mode != theme::MotionMode::Off {
+            self.p3r_wipe_progress = 0.0;
+        }
+        self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
+        self.last_p3r_cast = clean.p3r_cast_id.clone();
+        self.theme_center
+            .sync_external_committed(ThemeId::P3rReload, clean.clone());
+        self.theme_center.active_remote_theme_id = Some(theme_id.to_string());
+        self.apply_theme_live(ctx, ThemeId::P3rReload, &clean);
+        let _ = save_desktop_theme_pref(&self.prefs_dir, ThemeId::P3rReload);
+        let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
+        self.api
+            .set_active_theme_remote_by_id(theme_id.to_string(), &clean);
+        let label = theme::p3r_cast_spec(cast_id)
+            .map(|s| format!("{} {} · {}", s.num, s.name_zh, s.title_zh))
+            .unwrap_or_else(|| theme_id.to_string());
+        self.show_toast(format!("已原生变身 P3R 主题「{label}」"), true);
+        true
+    }
+
     fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
         match action {
             ThemeCenterAction::Preview { theme, overrides } => {
-                if (theme == ThemeId::P3rReload && active_theme() != ThemeId::P3rReload)
-                    || (theme == ThemeId::P3rReload
-                        && overrides.p3r_wallpaper_slug != self.last_p3r_slug)
+                if theme == ThemeId::P3rReload
+                    && (active_theme() != ThemeId::P3rReload
+                        || overrides.p3r_wallpaper_slug != self.last_p3r_slug
+                        || overrides.p3r_cast_id != self.last_p3r_cast)
                 {
                     if overrides.motion_mode != theme::MotionMode::Off {
                         self.p3r_wipe_progress = 0.0;
                     }
                     self.last_p3r_slug = overrides.p3r_wallpaper_slug.clone();
+                    self.last_p3r_cast = overrides.p3r_cast_id.clone();
                 }
                 self.apply_theme_live(ctx, theme, &overrides);
             }
@@ -1302,22 +1360,35 @@ impl AgentSoulApp {
                 }
                 if theme == ThemeId::P3rReload
                     && (active_theme() != ThemeId::P3rReload
-                        || clean.p3r_wallpaper_slug != self.last_p3r_slug)
+                        || clean.p3r_wallpaper_slug != self.last_p3r_slug
+                        || clean.p3r_cast_id != self.last_p3r_cast)
                 {
                     if clean.motion_mode != theme::MotionMode::Off {
                         self.p3r_wipe_progress = 0.0;
                     }
                     self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
+                    self.last_p3r_cast = clean.p3r_cast_id.clone();
                 }
                 self.apply_theme_live(ctx, theme, &clean);
                 let _ = save_desktop_theme_pref(&self.prefs_dir, theme);
                 let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
                 self.api.set_active_theme_remote(theme, &clean);
-                self.show_toast(format!("已应用并保存 {}", theme.display_name()), true);
+                let toast_name = if theme == ThemeId::P3rReload {
+                    clean
+                        .p3r_cast_id
+                        .as_deref()
+                        .and_then(theme::p3r_cast_spec)
+                        .map(|s| format!("{} {} · {}", s.num, s.name_zh, s.title_zh))
+                        .unwrap_or_else(|| theme.display_name().to_string())
+                } else {
+                    theme.display_name().to_string()
+                };
+                self.show_toast(format!("已应用并保存 {toast_name}"), true);
             }
             ThemeCenterAction::RevertPreview { theme, overrides } => {
                 let clean = overrides.sanitized();
                 self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
+                self.last_p3r_cast = clean.p3r_cast_id.clone();
                 self.apply_theme_live(ctx, theme, &clean);
                 self.live2d_state.sync_theme(theme);
                 self.live2d_bank.sync_theme(ctx, theme);
@@ -1331,10 +1402,12 @@ impl AgentSoulApp {
                 self.api.fetch_themes();
             }
             ThemeCenterAction::ActivateRemoteTheme(theme_id) => {
-                let clean = self.theme_center.draft_overrides.clone().sanitized();
-                self.theme_center.active_remote_theme_id = Some(theme_id.clone());
-                self.api.set_active_theme_remote_by_id(theme_id.clone(), &clean);
-                self.show_toast(format!("已向 Core 请求切换社区主题「{theme_id}」"), true);
+                if !self.try_apply_p3r_cast_theme_by_id(ctx, &theme_id) {
+                    let clean = self.theme_center.draft_overrides.clone().sanitized();
+                    self.theme_center.active_remote_theme_id = Some(theme_id.clone());
+                    self.api.set_active_theme_remote_by_id(theme_id.clone(), &clean);
+                    self.show_toast(format!("已向 Core 请求切换社区主题「{theme_id}」"), true);
+                }
             }
             ThemeCenterAction::DeleteRemoteTheme(theme_id) => {
                 self.api.delete_theme(theme_id);
@@ -3373,6 +3446,8 @@ impl AgentSoulApp {
                             if ok {
                                 self.api.fetch_themes();
                                 self.api.fetch_theme_store(false);
+                                // 若刚安装的是 P3R 九姐妹角色主题（如 "p3r-claude" / "p3r-gpt"），直接原生变身
+                                self.try_apply_p3r_cast_theme_by_id(ctx, &id);
                             }
                         }
                         Err(e) => {
@@ -3403,6 +3478,8 @@ impl AgentSoulApp {
                             if ok {
                                 self.api.fetch_themes();
                                 self.api.fetch_theme_store(false);
+                                // 若刚安装的是 P3R 九姐妹角色主题（如 "p3r-claude" / "p3r-gpt"），直接原生变身
+                                self.try_apply_p3r_cast_theme_by_id(ctx, &id);
                             }
                         }
                         Err(e) => {
@@ -8138,13 +8215,27 @@ impl eframe::App for AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
                 let overrides = active_theme_overrides();
-                let theme_bg_src = if cur_theme == ThemeId::P3rReload {
+                let theme_bg_src = if matches!(
+                    cur_theme,
+                    ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
+                ) {
+                    // HORIZON 系列严禁叠加任何古风/回退照片底图，仅渲染纯正宇宙径向渐变 + V8 真黑洞引力奇点
+                    None
+                } else if cur_theme == ThemeId::P3rReload {
                     let p3r_entry = overrides
                         .p3r_wallpaper_slug
                         .as_deref()
                         .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
-                        .or_else(|| self.p3r_wallpapers.default_allout_or_first());
+                        .or_else(|| {
+                            overrides
+                                .p3r_cast_id
+                                .as_deref()
+                                .and_then(|cid| self.find_p3r_wallpaper_for_cast(cid))
+                        })
+                        .or_else(|| self.p3r_wallpapers.default_allout_or_first())
+                        .cloned();
                     p3r_entry
+                        .as_ref()
                         .and_then(|e| self.v22_tex_cache.load_p3r_wallpaper_full(ctx, e))
                         .or_else(|| {
                             self.live2d_bank
@@ -8243,32 +8334,71 @@ impl eframe::App for AgentSoulApp {
                         );
                     } else {
                         match cur_theme {
+                            ThemeId::HorizonVoid => {
+                                // 事件视界 · HORIZON V8：深渊钴黑宇宙径向渐变 (#07122A -> #030816 -> #01030A)
+                                // + 通透 4 层黑洞引力奇点与 6 道超细微戴森环，严禁叠任何照片底图或糊黑纱
+                                soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                                    &bg_painter,
+                                    panel_full_rect,
+                                    false,
+                                );
+                                let mood_shift = match self.panels.current_mood_label() {
+                                    "focused" => 0.08,
+                                    "curious" => 0.22,
+                                    "delighted" => -0.14,
+                                    "alert" => 0.42,
+                                    "fatigued" => -0.28,
+                                    _ => 0.0,
+                                };
+                                let horizon_intensity = if is_reading_surface
+                                    && overrides.reading_dim_backdrop
+                                {
+                                    0.48_f32
+                                } else {
+                                    1.0_f32
+                                };
+                                soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop_scaled(
+                                    &bg_painter,
+                                    panel_full_rect,
+                                    &tp,
+                                    mood_shift,
+                                    self.elapsed,
+                                    motion_mode,
+                                    horizon_intensity,
+                                );
+                            }
+                            ThemeId::HorizonPorcelain => {
+                                // 视界瓷白 · HORIZON Porcelain：博物馆级瓷白晴空径向渐变 (#FBFDFF -> #F3F7FD -> #E6EFFA)
+                                // + 极淡深渊钴蓝水墨奇点与细微轨道弧，严禁叠任何古风纸灯笼回退图
+                                soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                                    &bg_painter,
+                                    panel_full_rect,
+                                    true,
+                                );
+                                let horizon_intensity = if is_reading_surface
+                                    && overrides.reading_dim_backdrop
+                                {
+                                    0.56_f32
+                                } else {
+                                    1.0_f32
+                                };
+                                soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop_scaled(
+                                    &bg_painter,
+                                    panel_full_rect,
+                                    &tp,
+                                    0.0,
+                                    self.elapsed,
+                                    motion_mode,
+                                    horizon_intensity,
+                                );
+                            }
                             ThemeId::SpatialAstralStudy
                             | ThemeId::AbyssalBiolume
                             | ThemeId::AstrolabeLattice
                             | ThemeId::GoldenDuskStudy
                             | ThemeId::GeminiStarcat
-                            | ThemeId::P3rReload
-                            | ThemeId::HorizonVoid => {
+                            | ThemeId::P3rReload => {
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
-                                if cur_theme == ThemeId::HorizonVoid {
-                                    let mood_shift = match self.panels.current_mood_label() {
-                                        "focused" => 0.08,
-                                        "curious" => 0.22,
-                                        "delighted" => -0.14,
-                                        "alert" => 0.42,
-                                        "fatigued" => -0.28,
-                                        _ => 0.0,
-                                    };
-                                    liquid_glass::paint_horizon_event_horizon_backdrop(
-                                        &bg_painter,
-                                        panel_full_rect,
-                                        &tp,
-                                        mood_shift,
-                                        self.elapsed,
-                                        motion_mode,
-                                    );
-                                }
                                 if let Some((prev_id, prev_sz)) = xfade_prev_bg_src {
                                     if use_bg_image && xfade_t < 0.995 {
                                         let uv = ui_assets::compute_cover_uv(screen_rect, prev_sz, 0.5, 0.5);
@@ -8302,8 +8432,13 @@ impl eframe::App for AgentSoulApp {
                                     ThemeId::GeminiStarcat => 126.0_f32,
                                     ThemeId::GoldenDuskStudy => 136.0_f32,
                                     ThemeId::AbyssalBiolume => 142.0_f32,
-                                    ThemeId::P3rReload => 122.0_f32,
-                                    ThemeId::HorizonVoid => 96.0_f32,
+                                    ThemeId::P3rReload => {
+                                        if tp.is_light {
+                                            112.0_f32
+                                        } else {
+                                            122.0_f32
+                                        }
+                                    }
                                     _ => 148.0_f32,
                                 };
                                 // 提案 A 共享背景暗纱平滑插值：Stage(22) <---> Chat(base_veil)
@@ -8366,21 +8501,9 @@ impl eframe::App for AgentSoulApp {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                                 );
                             }
-                            ThemeId::NeoCeladonEditorial
-                            | ThemeId::SunlitConservatory
-                            | ThemeId::HorizonPorcelain => {
-                                // 03 暖宣纸 / 08 奶油纸 / 13 视界瓷白：全面跟随 tp.surface_0（兼容 5 轴混搭）
+                            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+                                // 03 暖宣纸 / 08 奶油纸：全面跟随 tp.surface_0（兼容 5 轴混搭）
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
-                                if cur_theme == ThemeId::HorizonPorcelain {
-                                    liquid_glass::paint_horizon_event_horizon_backdrop(
-                                        &bg_painter,
-                                        panel_full_rect,
-                                        &tp,
-                                        0.0,
-                                        self.elapsed,
-                                        motion_mode,
-                                    );
-                                }
                                 if let Some((bg_id, bg_sz)) = effective_bg_src {
                                     let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
                                     let img_a = (46.0 * bg_opacity * xfade_t)
@@ -8825,7 +8948,7 @@ impl eframe::App for AgentSoulApp {
                     ctx.screen_rect(),
                     self.p3r_wipe_progress,
                     tp.accent_primary,
-                    tp.seal_red,
+                    tp.decor_seal,
                 );
                 ctx.request_repaint();
             }

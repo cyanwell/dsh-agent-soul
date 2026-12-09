@@ -516,6 +516,51 @@ test('GitHub Collab: POST /api/github/theme-pr WCAG / 2MB / 隐私三重门禁�
     assert.equal(rFallback.status, 200);
     assert.equal(rFallback.body.mode, 'web-fallback');
     assert.ok(rFallback.body.soulthemeHint.includes('.soultheme'));
+
+    // 5) 未先保存到本地主题库时，支持请求体直接传 manifest（桌面端一键提 PR 场景）
+    const inlineManifest = makeValidThemeManifest('inline-glass-breeze');
+    const rInlineDry = await callHandler(handleGithubCollabApi, {
+      method: 'POST',
+      url: '/api/github/theme-pr',
+      body: { manifest: inlineManifest, dryRun: true },
+    }, { dataDir: tmpData });
+    assert.equal(rInlineDry.status, 200);
+    assert.equal(rInlineDry.body.ok, true);
+    assert.equal(rInlineDry.body.themeId, 'inline-glass-breeze');
+    assert.equal(rInlineDry.body.checks.wcag.pass, true);
+    assert.equal(rInlineDry.body.checks.privacy.pass, true);
+
+    const rInlineFallback = await callHandler(handleGithubCollabApi, {
+      method: 'POST',
+      url: '/api/github/theme-pr',
+      body: { manifest: inlineManifest, dryRun: false },
+    }, {
+      dataDir: tmpData,
+      existsSyncFn: () => false,
+      execFileSyncFn: () => { throw new Error('no gh'); },
+    });
+    assert.equal(rInlineFallback.status, 200);
+    assert.equal(rInlineFallback.body.mode, 'web-fallback');
+    assert.equal(rInlineFallback.body.themeId, 'inline-glass-breeze');
+
+    // 6) inline manifest 同样走 WCAG + 隐私 + 内置重名拦截
+    const rInlineDup = await callHandler(handleGithubCollabApi, {
+      method: 'POST',
+      url: '/api/github/theme-pr',
+      body: { manifest: makeValidThemeManifest('p3r-gemini'), dryRun: true },
+    }, { dataDir: tmpData });
+    assert.equal(rInlineDup.status, 400);
+    assert.equal(rInlineDup.body.code, 'THEME_PR_GATE_FAILED');
+
+    // 7) 既未保存到本地又未传 manifest -> 404 且给出清晰中文引导
+    const rMissing = await callHandler(handleGithubCollabApi, {
+      method: 'POST',
+      url: '/api/github/theme-pr',
+      body: { themeId: 'unsaved-theme-id', dryRun: true },
+    }, { dataDir: tmpData });
+    assert.equal(rMissing.status, 404);
+    assert.equal(rMissing.body.code, 'THEME_NOT_FOUND');
+    assert.ok(String(rMissing.body.message || '').includes('保存到本地主题库'));
   } finally {
     fs.rmSync(tmpData, { recursive: true, force: true });
   }

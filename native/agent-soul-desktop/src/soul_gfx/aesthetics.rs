@@ -273,11 +273,53 @@ pub fn paint_mood_border_beam(
     }
 }
 
-/// 2. HORIZON 深空引力透镜黑洞光子环 + 6 层细微戴森轨道弧线大气层背景。
+/// HORIZON 深渊钴黑宇宙 / 博物馆级瓷白晴空径向渐变底色（精准对齐 `horizon.css` `circle at 50% 48%`）。
 ///
-/// - OpenGL 3.3 就绪时走 `FRAG_EVENT_HORIZON` 硬件着色器叠加 6 层超锐利矢量戴森轨道；
-/// - 无头测试或 CPU 模式自动无缝回退至高颜值纯 `egui::Painter` 径向引力透镜 + 6 层戴森轨道绘制；
-/// - 在 `HorizonVoid`（深空暗色）与 `HorizonPorcelain`（瓷白浅色）双极性下均保持克制通透，绝不抢文字焦点。
+/// - `is_light == false` (`HorizonVoid`)：`#01030A`（外缘）-> `#030816`（中环）-> `#07122A`（中心深渊钴蓝）；
+/// - `is_light == true` (`HorizonPorcelain`)：`#E6EFFA`（外缘）-> `#F3F7FD`（中环）-> `#FBFDFF`（中心瓷白晴空）。
+pub fn paint_horizon_radial_backdrop_gradient(painter: &Painter, rect: Rect, is_light: bool) {
+    if rect.width() < 4.0 || rect.height() < 4.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    let (c_inner, c_mid, c_outer) = if is_light {
+        (
+            Color32::from_rgb(0xFB, 0xFD, 0xFF),
+            Color32::from_rgb(0xF3, 0xF7, 0xFD),
+            Color32::from_rgb(0xE6, 0xEF, 0xFA),
+        )
+    } else {
+        (
+            Color32::from_rgb(0x07, 0x12, 0x2A),
+            Color32::from_rgb(0x03, 0x08, 0x16),
+            Color32::from_rgb(0x01, 0x03, 0x0A),
+        )
+    };
+    clipped.rect_filled(rect, CornerRadius::ZERO, c_outer);
+
+    let center = pos2(
+        rect.left() + rect.width() * 0.50,
+        rect.top() + rect.height() * 0.48,
+    );
+    let max_r = (rect.width().hypot(rect.height()) * 0.62).max(32.0);
+    let steps = 16usize;
+    for i in (0..steps).rev() {
+        let u = (i as f32 + 1.0) / steps as f32;
+        let rad = max_r * u;
+        let col = if u <= 0.54 {
+            palette::mix_color(c_inner, c_mid, u / 0.54, 255)
+        } else {
+            palette::mix_color(c_mid, c_outer, (u - 0.54) / 0.46, 255)
+        };
+        clipped.circle_filled(center, rad, col);
+    }
+}
+
+/// 2. HORIZON V8 深空引力透镜黑洞奇点 + 双层爱因斯坦光子环 + 3 道弯折星光弧 + 倾斜 3D 丝绸吸积盘 + 6 道超细微戴森轨道环。
+///
+/// - OpenGL 3.3 就绪时走 `FRAG_EVENT_HORIZON` 硬件着色器叠加 6 道 `0.7px` 矢量戴森轨道；
+/// - 无头测试或 CPU 模式自动无缝回退至高定 4 层矢量真黑洞 + 6 道戴森轨道绘制；
+/// - 在 `HorizonVoid`（深空暗色）与 `HorizonPorcelain`（瓷白浅色）双极性下均通透克制。
 pub fn paint_horizon_event_horizon_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -285,6 +327,27 @@ pub fn paint_horizon_event_horizon_backdrop(
     emotion_hue_shift: f32,
     elapsed: f32,
     motion_mode: MotionMode,
+) {
+    paint_horizon_event_horizon_backdrop_scaled(
+        painter,
+        rect,
+        tp,
+        emotion_hue_shift,
+        elapsed,
+        motion_mode,
+        1.0,
+    );
+}
+
+/// 可调粒子光晕强度版本的 HORIZON V8 黑洞视界绘制（供阅读密集页压柔光晕而不盖糊黑纱）。
+pub fn paint_horizon_event_horizon_backdrop_scaled(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    emotion_hue_shift: f32,
+    elapsed: f32,
+    motion_mode: MotionMode,
+    intensity: f32,
 ) {
     if rect.width() < 24.0 || rect.height() < 24.0 {
         return;
@@ -294,6 +357,11 @@ pub fn paint_horizon_event_horizon_backdrop(
         emotion_hue_shift.clamp(-1.0, 1.0)
     } else {
         0.0
+    };
+    let safe_intensity = if intensity.is_finite() {
+        intensity.clamp(0.15, 1.2)
+    } else {
+        1.0
     };
     let eff_t = match motion_mode {
         MotionMode::Full => {
@@ -315,7 +383,7 @@ pub fn paint_horizon_event_horizon_backdrop(
 
     let clipped = painter.with_clip_rect(rect);
 
-    // 1. 主引力透镜光子环与吸积盘层（GL 硬件着色器优先，无头/软件自动回退高精矢量）
+    // 1. 主引力透镜 4 层黑洞奇点与前后 3D 丝绸吸积盘（GL 硬件着色器优先，无头/CPU 自动回退高精矢量）
     if is_gl_ready() {
         let pal_copy = *tp;
         let target_rect = rect;
@@ -334,6 +402,7 @@ pub fn paint_horizon_event_horizon_backdrop(
                             &pal_copy,
                             safe_shift,
                             eff_t,
+                            safe_intensity,
                         );
                     });
                 }
@@ -341,11 +410,11 @@ pub fn paint_horizon_event_horizon_backdrop(
         };
         clipped.add(Shape::Callback(cb));
     } else {
-        paint_event_horizon_cpu_core(&clipped, rect, tp, safe_shift, eff_t);
+        paint_event_horizon_cpu_core(&clipped, rect, tp, safe_shift, eff_t, safe_intensity);
     }
 
-    // 2. 6 层细微戴森轨道弧线（6 concentric Dyson orbital arcs）——双通路共享超锐利视网膜矢量绘制
-    paint_dyson_six_orbital_arcs(&clipped, rect, tp, safe_shift, eff_t);
+    // 2. 6 道超细微低透明度戴森轨道环（0.7px，双通路共享视网膜矢量绘制，绝不喧宾夺主）
+    paint_dyson_six_orbital_arcs(&clipped, rect, tp, safe_shift, eff_t, safe_intensity);
 }
 
 fn paint_event_horizon_cpu_core(
@@ -354,90 +423,187 @@ fn paint_event_horizon_cpu_core(
     tp: &ThemePalette,
     hue_shift: f32,
     eff_t: f32,
+    intensity: f32,
 ) {
     let min_dim = rect.width().min(rect.height()).max(64.0);
+    // 居中偏上 (0.50, 0.48)，严格对齐 HORIZON V8 构图
     let center = pos2(
-        rect.left() + rect.width() * 0.56,
-        rect.top() + rect.height() * 0.46,
+        rect.left() + rect.width() * 0.50,
+        rect.top() + rect.height() * 0.48,
     );
-    let r_horizon = (min_dim * 0.165).clamp(24.0, 210.0);
+    let r_horizon = (min_dim * 0.148).clamp(24.0, 195.0);
 
-    let shifted_primary = if hue_shift >= 0.0 {
-        palette::mix_color(tp.accent_primary, tp.accent_warm, hue_shift * 0.55, 255)
+    let c_electric = if hue_shift > 0.0 {
+        palette::mix_color(
+            Color32::from_rgb(0x1D, 0x8A, 0xFF),
+            Color32::from_rgb(0xEA, 0x48, 0x28),
+            hue_shift * 0.65,
+            255,
+        )
     } else {
-        palette::mix_color(tp.accent_primary, tp.accent_secondary, (-hue_shift) * 0.55, 255)
+        palette::mix_color(
+            Color32::from_rgb(0x1D, 0x8A, 0xFF),
+            tp.accent_secondary,
+            (-hue_shift) * 0.35,
+            255,
+        )
     };
-    let shifted_secondary = palette::mix_color(tp.accent_secondary, shifted_primary, 0.35, 255);
+    let c_ice_cyan = if hue_shift > 0.0 {
+        palette::mix_color(
+            Color32::from_rgb(0x7A, 0xEB, 0xFF),
+            Color32::from_rgb(0xFF, 0x9E, 0x4C),
+            hue_shift * 0.60,
+            255,
+        )
+    } else {
+        Color32::from_rgb(0x7A, 0xEB, 0xFF)
+    };
+    let c_diamond = Color32::from_rgb(0xF4, 0xFC, 0xFF);
+    let c_abyss = Color32::from_rgb(0x0D, 0x3A, 0x9E);
 
-    // 径向软星云日冕（克制透明，不淹没正文）
-    let corona_steps = 8usize;
-    let max_corona_r = r_horizon * 2.55;
+    // 1. 外层柔光蓝宝石星云日冕
+    let corona_steps = 9usize;
+    let max_corona_r = r_horizon * 2.75;
     for i in (0..corona_steps).rev() {
         let t = i as f32 / (corona_steps as f32);
         let rad = r_horizon + (max_corona_r - r_horizon) * t;
-        let col = palette::mix_color(shifted_primary, shifted_secondary, t, 255);
-        let base_a = if tp.is_light { 16.0 } else { 28.0 };
-        let a = ((1.0 - t).powf(2.1) * base_a).clamp(1.0, 48.0) as u8;
-        painter.circle_filled(center, rad, palette::with_alpha(col, a));
+        let col = palette::mix_color(c_electric, c_abyss, t, 255);
+        let base_a = if tp.is_light { 12.0 } else { 32.0 };
+        let a = ((1.0 - t).powf(2.15) * base_a * intensity).clamp(0.0, 56.0) as u8;
+        if a > 0 {
+            painter.circle_filled(center, rad, palette::with_alpha(col, a));
+        }
     }
 
-    // 视界暗核（深空为深邃黑曜，瓷白为极淡钴蓝水墨核心）
+    // 倾斜 3D 丝绸吸积盘公共参数（倾斜角 -0.24 rad；后半盘 PI..TAU 在球后，前半盘 0..PI 掠过球下沿前方）
+    let tilt = -0.24_f32;
+    let cos_t = tilt.cos();
+    let sin_t = tilt.sin();
+    let paint_accretion_half = |front_half: bool| {
+        let a_start = if front_half { 0.0_f32 } else { PI };
+        let a_end = if front_half { PI } else { TAU };
+        let bands: [(f32, f32, Color32, f32, f32); 5] = [
+            (2.85, 0.86, c_abyss, 4.4, 0.34),
+            (2.42, 0.72, c_electric, 3.6, 0.56),
+            (2.02, 0.59, c_electric, 2.8, 0.74),
+            (1.64, 0.47, c_ice_cyan, 2.2, 0.86),
+            (1.30, 0.37, c_diamond, 1.4, 0.88),
+        ];
+        let segs = 36usize;
+        let phase = eff_t * 0.42;
+        for (idx, &(sx, sy, col, sw, w_gain)) in bands.iter().enumerate() {
+            let rx = r_horizon * sx;
+            let ry = r_horizon * sy;
+            let mut pts = Vec::with_capacity(segs + 1);
+            for i in 0..=segs {
+                let u = i as f32 / segs as f32;
+                let a = a_start + (a_end - a_start) * u;
+                let ripple = 1.0 + 0.025 * (a * 3.0 - phase + idx as f32 * 0.9).sin();
+                let ex = a.cos() * rx * ripple;
+                let ey = a.sin() * ry * ripple;
+                let px = center.x + ex * cos_t - ey * sin_t;
+                let py = center.y + ex * sin_t + ey * cos_t;
+                pts.push(pos2(px, py));
+            }
+            let base_a = if tp.is_light {
+                if front_half { 42.0 } else { 30.0 }
+            } else if front_half {
+                138.0
+            } else {
+                92.0
+            };
+            let alpha = (base_a * w_gain * intensity).clamp(0.0, 210.0) as u8;
+            if alpha > 2 {
+                painter.add(Shape::line(pts, Stroke::new(sw, palette::with_alpha(col, alpha))));
+            }
+        }
+    };
+
+    // 2. 后半 3D 倾斜电光蓝丝绸吸积盘（在黑洞球体后方）
+    paint_accretion_half(false);
+
+    // 3. 3 道锐利优雅的引力透镜弯折星光弧
+    let lensing_specs: [(f32, f32, f32, f32, f32); 3] = [
+        (1.44, -2.55, 1.85, 1.15, 0.78),
+        (1.78, 0.55, 1.60, 0.95, 0.56),
+        (2.14, -1.25, 1.35, 0.85, 0.40),
+    ];
+    for (idx, &(r_mul, a0, span, sw, weight)) in lensing_specs.iter().enumerate() {
+        let rad = r_horizon * r_mul;
+        let drift = eff_t * if idx % 2 == 0 { 0.16 } else { -0.12 };
+        let start = a0 + drift;
+        let segs = 28usize;
+        let pts: Vec<Pos2> = (0..=segs)
+            .map(|i| {
+                let u = i as f32 / segs as f32;
+                let a = start + span * u;
+                pos2(center.x + a.cos() * rad, center.y + a.sin() * rad)
+            })
+            .collect();
+        let col = if idx == 0 { c_ice_cyan } else { c_electric };
+        let base_a = if tp.is_light { 58.0 } else { 142.0 };
+        let alpha = (base_a * weight * intensity).clamp(0.0, 185.0) as u8;
+        if alpha > 2 {
+            painter.add(Shape::line(pts, Stroke::new(sw, palette::with_alpha(col, alpha))));
+        }
+    }
+
+    // 4. 漆黑事件视界球 (#01030A) + 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF)
     if tp.is_light {
+        // 瓷白晴空模式：极淡深渊钴蓝水墨奇点核心（绝不黑坨）
         painter.circle_filled(
             center,
             r_horizon,
-            palette::with_alpha(tp.text_primary, 14),
+            palette::with_alpha(Color32::from_rgb(0x0B, 0x25, 0x5C), (22.0 * intensity) as u8),
         );
         painter.circle_filled(
             center,
-            r_horizon * 0.72,
-            palette::with_alpha(tp.surface_1, 36),
+            r_horizon * 0.76,
+            palette::with_alpha(Color32::from_rgb(0xF3, 0xF7, 0xFD), 44),
+        );
+        painter.circle_stroke(
+            center,
+            r_horizon,
+            Stroke::new(
+                1.5_f32,
+                palette::with_alpha(Color32::from_rgb(0x1D, 0x5B, 0xFF), (96.0 * intensity) as u8),
+            ),
         );
     } else {
         painter.circle_filled(
             center,
             r_horizon,
-            palette::with_alpha(tp.bg_deep, 172),
+            Color32::from_rgba_unmultiplied(0x01, 0x03, 0x0A, (246.0 * intensity.min(1.0)) as u8),
+        );
+        painter.circle_stroke(
+            center,
+            r_horizon - 0.4,
+            Stroke::new(1.5_f32, palette::with_alpha(c_ice_cyan, (224.0 * intensity).clamp(0.0, 240.0) as u8)),
         );
     }
 
-    // 爱因斯坦光子环（内锐环 + 外晕环）
-    let ring_a = if tp.is_light { 74 } else { 142 };
-    let halo_a = if tp.is_light { 34 } else { 62 };
+    // 5. 紧贴黑洞外沿的双层爱因斯坦光子环（电光蓝外辉 + 冰青过渡 + 炽白钻石锋线）
+    let bloom_a = ((if tp.is_light { 36.0 } else { 96.0 }) * intensity).clamp(0.0, 130.0) as u8;
+    let cyan_a = ((if tp.is_light { 62.0 } else { 172.0 }) * intensity).clamp(0.0, 210.0) as u8;
+    let core_a = ((if tp.is_light { 74.0 } else { 228.0 }) * intensity).clamp(0.0, 245.0) as u8;
     painter.circle_stroke(
         center,
-        r_horizon + 2.5,
-        Stroke::new(3.6_f32, palette::with_alpha(shifted_primary, halo_a)),
+        r_horizon + 3.8,
+        Stroke::new(5.2_f32, palette::with_alpha(c_electric, bloom_a)),
     );
     painter.circle_stroke(
         center,
-        r_horizon + 0.8,
-        Stroke::new(1.35_f32, palette::with_alpha(tp.specular_rim, ring_a)),
+        r_horizon + 1.8,
+        Stroke::new(2.2_f32, palette::with_alpha(c_ice_cyan, cyan_a)),
+    );
+    painter.circle_stroke(
+        center,
+        r_horizon + 0.7,
+        Stroke::new(1.1_f32, palette::with_alpha(c_diamond, core_a)),
     );
 
-    // 倾斜椭圆吸积盘双细丝
-    let tilt = -0.36_f32;
-    let cos_t = tilt.cos();
-    let sin_t = tilt.sin();
-    let phase = eff_t * 0.25;
-    for (scale_a, scale_b, col, alpha_u8) in [
-        (2.05_f32, 0.56_f32, shifted_primary, if tp.is_light { 42 } else { 78 }),
-        (1.62_f32, 0.44_f32, shifted_secondary, if tp.is_light { 32 } else { 58 }),
-    ] {
-        let rx = r_horizon * scale_a;
-        let ry = r_horizon * scale_b;
-        let segs = 40usize;
-        let mut pts = Vec::with_capacity(segs + 1);
-        for i in 0..=segs {
-            let a = phase + (i as f32 / segs as f32) * TAU;
-            let ex = a.cos() * rx;
-            let ey = a.sin() * ry;
-            let px = center.x + ex * cos_t - ey * sin_t;
-            let py = center.y + ex * sin_t + ey * cos_t;
-            pts.push(pos2(px, py));
-        }
-        painter.add(Shape::line(pts, Stroke::new(1.1_f32, palette::with_alpha(col, alpha_u8))));
-    }
+    // 6. 前半 3D 倾斜电光蓝丝绸吸积盘（掠过黑洞球下沿前方，形成震撼 3D 纵深）
+    paint_accretion_half(true);
 }
 
 fn paint_dyson_six_orbital_arcs(
@@ -446,36 +612,37 @@ fn paint_dyson_six_orbital_arcs(
     tp: &ThemePalette,
     hue_shift: f32,
     eff_t: f32,
+    intensity: f32,
 ) {
     let min_dim = rect.width().min(rect.height()).max(64.0);
     let center = pos2(
-        rect.left() + rect.width() * 0.56,
-        rect.top() + rect.height() * 0.46,
+        rect.left() + rect.width() * 0.50,
+        rect.top() + rect.height() * 0.48,
     );
-    let r_base = (min_dim * 0.165).clamp(24.0, 210.0);
+    let r_base = (min_dim * 0.148).clamp(24.0, 195.0);
     let c_prim = if hue_shift >= 0.0 {
-        palette::mix_color(tp.accent_primary, tp.accent_warm, hue_shift * 0.48, 255)
+        palette::mix_color(tp.accent_primary, tp.accent_warm, hue_shift * 0.42, 255)
     } else {
-        palette::mix_color(tp.accent_primary, tp.accent_secondary, (-hue_shift) * 0.48, 255)
+        palette::mix_color(tp.accent_primary, tp.accent_secondary, (-hue_shift) * 0.42, 255)
     };
     let c_sec = tp.accent_secondary;
 
-    // 6 层细微戴森轨道弧线参数：(半径倍率, 起始角, 弧长, 角速度, 线宽, 透明度权重)
-    const LAYERS: [(f32, f32, f32, f32, f32, f32); 6] = [
-        (1.28, 0.25, 1.85, 0.22, 0.95, 0.85),
-        (1.56, 2.15, 2.20, -0.17, 0.85, 0.72),
-        (1.88, 4.10, 1.65, 0.13, 0.80, 0.62),
-        (2.24, 0.85, 2.45, -0.10, 0.75, 0.52),
-        (2.65, 3.20, 1.90, 0.08, 0.70, 0.42),
-        (3.10, 5.05, 2.15, -0.06, 0.65, 0.34),
+    // 6 道超细微低透明度戴森轨道环（统一 0.7px 极克制细线，不喧宾夺主）
+    const LAYERS: [(f32, f32, f32, f32, f32); 6] = [
+        (1.36, 0.25, 1.95, 0.16, 0.85),
+        (1.68, 2.15, 2.25, -0.13, 0.74),
+        (2.04, 4.10, 1.75, 0.10, 0.64),
+        (2.44, 0.85, 2.40, -0.08, 0.52),
+        (2.88, 3.20, 1.95, 0.06, 0.42),
+        (3.36, 5.05, 2.15, -0.05, 0.34),
     ];
 
-    let max_alpha = if tp.is_light { 58.0_f32 } else { 88.0_f32 };
-    for (idx, &(r_mul, a0, span, speed, stroke_w, weight)) in LAYERS.iter().enumerate() {
+    let max_alpha = (if tp.is_light { 38.0_f32 } else { 54.0_f32 }) * intensity;
+    for (idx, &(r_mul, a0, span, speed, weight)) in LAYERS.iter().enumerate() {
         let rad = r_base * r_mul;
         let start = a0 + eff_t * speed;
         let end = start + span;
-        let segs = 28usize;
+        let segs = 32usize;
         let pts: Vec<Pos2> = (0..=segs)
             .map(|i| {
                 let a = start + (end - start) * (i as f32 / segs as f32);
@@ -483,15 +650,15 @@ fn paint_dyson_six_orbital_arcs(
             })
             .collect();
         let col = if idx % 2 == 0 { c_prim } else { c_sec };
-        let alpha = (max_alpha * weight).clamp(12.0, 96.0) as u8;
-        painter.add(Shape::line(pts, Stroke::new(stroke_w, palette::with_alpha(col, alpha))));
+        let alpha = (max_alpha * weight).clamp(4.0, 62.0) as u8;
+        painter.add(Shape::line(pts, Stroke::new(0.7_f32, palette::with_alpha(col, alpha))));
 
-        // 轨道首端极微光星节点
+        // 轨道首端极微光星点
         let node_pt = pos2(center.x + start.cos() * rad, center.y + start.sin() * rad);
         painter.circle_filled(
             node_pt,
-            if idx < 2 { 1.8 } else { 1.3 },
-            palette::with_alpha(col, (alpha as f32 * 1.45).clamp(18.0, 148.0) as u8),
+            1.1,
+            palette::with_alpha(col, (alpha as f32 * 1.45).clamp(6.0, 88.0) as u8),
         );
     }
 }
@@ -503,6 +670,7 @@ unsafe fn emit_gl_event_horizon_draw(
     tp: &ThemePalette,
     hue_shift: f32,
     eff_t: f32,
+    intensity: f32,
 ) {
     let vp = info.viewport_in_pixels();
     if vp.width_px <= 0 || vp.height_px <= 0 {
@@ -546,6 +714,9 @@ unsafe fn emit_gl_event_horizon_draw(
     }
     if let Some(loc) = &u.hue_shift {
         gl.uniform_1_f32(Some(loc), hue_shift);
+    }
+    if let Some(loc) = &u.intensity {
+        gl.uniform_1_f32(Some(loc), intensity);
     }
     let set_rgb = |loc: Option<&glow::UniformLocation>, c: Color32| {
         if let Some(l) = loc {

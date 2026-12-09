@@ -1,0 +1,113 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-kimi",
+  "codeNum": "P5",
+  "name": "P3R 月之暗面 · 暗月银虹",
+  "shortLabel": "P3R暗月",
+  "subtitle": "ARCANA XVIII THE MOON · 零点暗月夜空 × 三角棱镜银蓝微光",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：05 号月之暗面（Kimi）专属主题，深邃暗月蓝黑底衬托银白月光与三角棱镜冰蓝折射。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "p3r_kimi",
+    "月之暗面"
+  ],
+  "tags": [
+    "dark",
+    "community",
+    "p3r",
+    "kimi",
+    "chamfer",
+    "moon",
+    "silver"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#070810",
+      "canvas": "#0B0C16",
+      "card": "#141628",
+      "elevated": "#1E223D",
+      "input": "#0E101E",
+      "code": "#080912",
+      "glass": "rgba(20, 22, 40, 0.80)",
+      "glassStrong": "rgba(20, 22, 40, 0.92)"
+    },
+    "text": {
+      "primary": "#F6F8FF",
+      "secondary": "#C5CEE8",
+      "muted": "#8E9BC0",
+      "code": "#E6ECFF"
+    },
+    "accent": {
+      "primary": "#A8C4FF",
+      "secondary": "#C4B5FD",
+      "highlight": "#7DD3FC",
+      "warm": "#F9A8D4",
+      "gradient": "linear-gradient(125deg, #A8C4FF 0%, #C4B5FD 55%, #7DD3FC 100%)",
+      "glow": "rgba(168, 196, 255, 0.40)"
+    },
+    "semantic": {
+      "ok": "#4ADE80",
+      "warn": "#FBBF24",
+      "err": "#FB7185",
+      "info": "#7DD3FC"
+    },
+    "border": {
+      "subtle": "rgba(168, 196, 255, 0.20)",
+      "default": "#343B63",
+      "glow": "rgba(168, 196, 255, 0.56)",
+      "specular": "#EDF2FF"
+    },
+    "decor": {
+      "seal": "#38BDF8",
+      "bookmarkPrimary": "#A8C4FF",
+      "bookmarkSecondary": "#C4B5FD",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(168, 196, 255, 0.22), rgba(196, 181, 253, 0.22))"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [
+      0,
+      12,
+      0,
+      12
+    ],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.02,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.34,
+    "scrim": "linear-gradient(180deg, rgba(5, 10, 24, 0.48) 0%, rgba(5, 10, 24, 0.86) 100%)",
+    "ambient": "radial-gradient(circle at 20% 18%, rgba(168, 196, 255, 0.40), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "astral-companion",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "配套 P3R P3R暗月 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    }
+  }
+}

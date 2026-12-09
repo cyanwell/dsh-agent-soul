@@ -159,6 +159,25 @@ if (!launchIdentityResult.ok) {
 }
 const launchIdentity = launchIdentityResult.identity;
 const managedPreflight = process.env.AGENT_SOUL_PREFLIGHT === '1';
+// ★ 零丢配置护栏（v2.6.0）：若从发行版布局 <installRoot>/app/<ver>/src/ 直接启动且外部未设置 AGENT_SOUL_HOME，
+//   自动上退两级定位真实安装根目录，确保 config.json / config.local.json / data/ / runtime/SecretStore.exe
+//   永远落在安装根，绝不误读空配置或把用户配置写进随升级替换的 app/<ver>/ 目录。
+if (!managedPreflight && !process.env.AGENT_SOUL_HOME) {
+  try {
+    const parentDir = path.dirname(ROOT);
+    if (path.basename(parentDir).toLowerCase() === 'app') {
+      const candidateHome = path.dirname(parentDir);
+      if (
+        fs.existsSync(path.join(parentDir, 'current.txt')) ||
+        fs.existsSync(path.join(candidateHome, 'config.json')) ||
+        fs.existsSync(path.join(candidateHome, 'AgentSoulNative.exe')) ||
+        fs.existsSync(path.join(candidateHome, 'AgentSoul.exe'))
+      ) {
+        process.env.AGENT_SOUL_HOME = candidateHome;
+      }
+    }
+  } catch { /* ignore */ }
+}
 let config;
 let syncRootPolicy;
 try {

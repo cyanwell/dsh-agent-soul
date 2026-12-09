@@ -12,9 +12,13 @@ import readline from 'node:readline';
 import { createJsEngineFallback } from './js-engine-fallback.mjs';
 
 export function resolveNativeEngineBin(pluginRoot, explicitBinPath = '') {
+  const envBin = String(process.env.ALWAYS_ON_ENGINE_BIN || '').trim();
+  if (envBin && /^(none|off|false|0|js)$/i.test(envBin)) {
+    return null;
+  }
   const exe = process.platform === 'win32' ? 'always-on-engine.exe' : 'always-on-engine';
   const candidates = [
-    process.env.ALWAYS_ON_ENGINE_BIN || '',
+    envBin,
     explicitBinPath || '',
     pluginRoot ? path.join(pluginRoot, 'bin', exe) : '',
     pluginRoot ? path.join(pluginRoot, 'engine-rs', 'target', 'release', exe) : '',
@@ -65,12 +69,42 @@ export function createRustEngineClient({
     }
     if (proc) return;
 
-    proc = spawn(
-      resolvedBin,
-      ['--data-dir', dataDir, '--now-ms', String(Date.now()), '--interval-hours', String(intervalHours)],
-      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
-    );
+    try {
+      proc = spawn(
+        resolvedBin,
+        ['--data-dir', dataDir, '--now-ms', String(Date.now()), '--interval-hours', String(intervalHours)],
+        { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+      );
+    } catch (e) {
+      proc = null;
+      fallback = createJsEngineFallback({ dataDir, intervalHours });
+      ready = true;
+      log(`拉起 Rust 引擎失败（${String(e?.message || e)}），已自动无缝降级至纯 Node 协议兼容引擎`, 'warn');
+      return;
+    }
     ready = true;
+
+    proc.on('error', (err) => {
+      if (rl) { try { rl.close(); } catch {} rl = null; }
+      proc = null;
+      if (!closed && !fallback) {
+        fallback = createJsEngineFallback({ dataDir, intervalHours });
+        ready = true;
+        log(`Rust 状态机进程启动异常（${String(err?.message || err)}），已自动无缝降级至纯 Node 协议兼容引擎`, 'warn');
+        // 将已排队但未发出/未响应的 RPC 转交给 JS 兼容引擎，避免调用方超时或崩溃
+        const pending = queue.splice(0, queue.length);
+        for (const item of pending) {
+          clearTimeout(item.timer);
+          if (item.cmd) {
+            fallback.rpc(item.cmd).then(item.resolve, item.reject);
+          } else {
+            item.reject(err);
+          }
+        }
+      } else {
+        failAll(`rust engine spawn error: ${String(err?.message || err)}`);
+      }
+    });
 
     rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
@@ -92,6 +126,7 @@ export function createRustEngineClient({
     });
 
     proc.on('exit', (code, signal) => {
+      if (fallback) return;
       ready = false;
       proc = null;
       if (rl) { try { rl.close(); } catch {} rl = null; }
@@ -113,7 +148,7 @@ export function createRustEngineClient({
         if (idx >= 0) queue.splice(idx, 1);
         reject(new Error(`rust rpc timeout (${cmd.cmd})`));
       }, timeoutMs);
-      queue.push({ resolve, reject, timer });
+      queue.push({ resolve, reject, timer, cmd });
       try {
         proc.stdin.write(JSON.stringify(cmd) + '\n');
       } catch (e) {

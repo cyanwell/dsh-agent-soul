@@ -134,8 +134,32 @@ export function readCurrentPackageVersion(pkgPath = PKG_JSON_PATH) {
   }
 }
 
+export function resolveInstallRoot({ installRoot, env = process.env } = {}) {
+  const explicit = String(installRoot || (env && env.AGENT_SOUL_HOME) || '').trim();
+  let resolved = path.resolve(explicit || appRoot() || '.');
+  // 当 Core 运行在 <installRoot>/app/<ver>/src/core-entry.mjs（无论是否误传入了 app/<ver> 或未设 AGENT_SOUL_HOME），
+  // 自动上退两级定位真实安装根目录，避免把新版本嵌套写进 app/<ver>/app/<newVer> 或丢掉根目录 config.json
+  const parentDir = path.dirname(resolved);
+  if (path.basename(parentDir).toLowerCase() === 'app') {
+    const grandParent = path.dirname(parentDir);
+    if (
+      !explicit ||
+      fs.existsSync(path.join(parentDir, 'current.txt')) ||
+      fs.existsSync(path.join(grandParent, 'config.json')) ||
+      fs.existsSync(path.join(grandParent, 'AgentSoulNative.exe')) ||
+      fs.existsSync(path.join(grandParent, 'AgentSoul.exe')) ||
+      fs.existsSync(path.join(grandParent, 'uninstall.exe')) ||
+      fs.existsSync(path.join(grandParent, 'Uninstall.exe')) ||
+      fs.existsSync(path.join(grandParent, 'unins000.exe'))
+    ) {
+      resolved = grandParent;
+    }
+  }
+  return resolved;
+}
+
 export function detectInstallMode({ installRoot, env = process.env } = {}) {
-  const home = String(installRoot || (env && env.AGENT_SOUL_HOME) || appRoot() || '').trim();
+  const home = resolveInstallRoot({ installRoot, env });
   if (!home) return 'portable';
   try {
     const abs = path.resolve(home);
@@ -145,6 +169,7 @@ export function detectInstallMode({ installRoot, env = process.env } = {}) {
     if (
       fs.existsSync(path.join(abs, 'unins000.exe')) ||
       fs.existsSync(path.join(abs, 'Uninstall.exe')) ||
+      fs.existsSync(path.join(abs, 'uninstall.exe')) ||
       /[\\/](Program Files|Program Files \(x86\)|AppData[\\/]Local[\\/]Programs)[\\/]/i.test(abs)
     ) {
       return 'installed';
@@ -257,15 +282,40 @@ export function buildPortableUpdateScript({
     'Write-Log "Starting portable update to $version from $zipPath"',
     'Start-Sleep -Milliseconds 600',
     '',
-    '# 1. Wait up to 30s for AgentSoulNative.exe and Core process to exit cleanly',
+    '# 0. Snapshot existing user config.json / config.local.json before touching any files (never overwrites user config)',
+    'try {',
+    '  $cfgMain = Join-Path $installRoot "config.json"',
+    '  $cfgLocal = Join-Path $installRoot "config.local.json"',
+    '  if ((Test-Path -LiteralPath $cfgMain) -or (Test-Path -LiteralPath $cfgLocal)) {',
+    '    $bakRoot = Join-Path (Join-Path (Join-Path $installRoot "data") "backups") ("pre-update-" + $version + "-" + (Get-Date).ToString("yyyyMMdd-HHmmss"))',
+    '    New-Item -ItemType Directory -Path $bakRoot -Force | Out-Null',
+    '    if (Test-Path -LiteralPath $cfgMain) { Copy-Item -LiteralPath $cfgMain -Destination (Join-Path $bakRoot "config.json") -Force }',
+    '    if (Test-Path -LiteralPath $cfgLocal) { Copy-Item -LiteralPath $cfgLocal -Destination (Join-Path $bakRoot "config.local.json") -Force }',
+    '    Write-Log "Backed up user config to $bakRoot"',
+    '  }',
+    '} catch {',
+    '  Write-Log ("Config backup skipped: " + $_.Exception.Message)',
+    '}',
+    '',
+    '# 1. Wait up to 30s for AgentSoulNative.exe / AgentSoul.exe / Core / kernel / always-on-engine under $installRoot to exit cleanly',
+    '$normRoot = [System.IO.Path]::GetFullPath($installRoot).TrimEnd("\\") + "\\"',
     '$deadline = (Get-Date).AddSeconds(30)',
     'while ((Get-Date) -lt $deadline) {',
-    '  $desk = Get-Process -Name "AgentSoulNative" -ErrorAction SilentlyContinue',
-    '  $coreAlive = $false',
-    '  if ($corePid -gt 0) {',
-    '    try { $null = Get-Process -Id $corePid -ErrorAction Stop; $coreAlive = $true } catch { $coreAlive = $false }',
+    '  $alive = $false',
+    '  foreach ($pname in @("AgentSoulNative", "AgentSoul", "agent-soul-kernel", "always-on-engine")) {',
+    '    $procs = Get-Process -Name $pname -ErrorAction SilentlyContinue',
+    '    foreach ($pr in $procs) {',
+    '      try {',
+    '        $pPath = $pr.Path',
+    '        if (-not $pPath -or $pPath.StartsWith($normRoot, [System.StringComparison]::OrdinalIgnoreCase)) { $alive = $true; break }',
+    '      } catch { $alive = $true; break }',
+    '    }',
+    '    if ($alive) { break }',
     '  }',
-    '  if ((-not $desk) -and (-not $coreAlive)) { break }',
+    '  if (-not $alive -and $corePid -gt 0) {',
+    '    try { $null = Get-Process -Id $corePid -ErrorAction Stop; $alive = $true } catch { $alive = $false }',
+    '  }',
+    '  if (-not $alive) { break }',
     '  Start-Sleep -Milliseconds 400',
     '}',
     '',
@@ -283,35 +333,44 @@ export function buildPortableUpdateScript({
     '  $payloadRoot = $entries[0].FullName',
     '}',
     '',
-    '# 2. Install new version into <installRoot>\\app\\<version> without touching <installRoot>\\data',
+    '# 2. Stage new version into <installRoot>\\app\\<version>.new, verify critical entry files, then swap (never touch data/ or config.json)',
     '$appRootDir = Join-Path $installRoot "app"',
     '$targetAppVerDir = Join-Path $appRootDir $version',
+    '$stagingAppVerDir = Join-Path $appRootDir ($version + ".new")',
     'New-Item -ItemType Directory -Path $appRootDir -Force | Out-Null',
-    'if (Test-Path -LiteralPath $targetAppVerDir) { Remove-Item -LiteralPath $targetAppVerDir -Recurse -Force }',
+    'if (Test-Path -LiteralPath $stagingAppVerDir) { Remove-Item -LiteralPath $stagingAppVerDir -Recurse -Force }',
     '',
     '$bundledAppVer = Join-Path (Join-Path $payloadRoot "app") $version',
     '$bundledAppDir = Join-Path $payloadRoot "app"',
     'if (Test-Path -LiteralPath $bundledAppVer) {',
-    '  Copy-Item -LiteralPath $bundledAppVer -Destination $targetAppVerDir -Recurse -Force',
+    '  Copy-Item -LiteralPath $bundledAppVer -Destination $stagingAppVerDir -Recurse -Force',
     '} elseif (Test-Path -LiteralPath $bundledAppDir) {',
     '  $subVers = Get-ChildItem -LiteralPath $bundledAppDir -Directory',
     '  if ($subVers.Count -eq 1) {',
-    '    Copy-Item -LiteralPath $subVers[0].FullName -Destination $targetAppVerDir -Recurse -Force',
+    '    Copy-Item -LiteralPath $subVers[0].FullName -Destination $stagingAppVerDir -Recurse -Force',
     '  } else {',
-    '    Copy-Item -LiteralPath $bundledAppDir -Destination $targetAppVerDir -Recurse -Force',
+    '    Copy-Item -LiteralPath $bundledAppDir -Destination $stagingAppVerDir -Recurse -Force',
     '  }',
     '} else {',
-    '  New-Item -ItemType Directory -Path $targetAppVerDir -Force | Out-Null',
+    '  New-Item -ItemType Directory -Path $stagingAppVerDir -Force | Out-Null',
     '  Get-ChildItem -LiteralPath $payloadRoot | ForEach-Object {',
-    '    if ($_.Name -ieq "data" -or $_.Name -ieq "config.json" -or $_.Name -ieq "token.txt" -or $_.Name -like "*.sqlite*" -or $_.Name -like "*.db*" -or $_.Name -like "*.key") {',
+    '    if ($_.Name -ieq "data" -or $_.Name -ieq "workspace" -or $_.Name -ieq "config.json" -or $_.Name -ieq "config.local.json" -or $_.Name -ieq "SELF.md" -or $_.Name -ieq "token.txt" -or $_.Name -like "*.sqlite*" -or $_.Name -like "*.db*" -or $_.Name -like "*.key" -or $_.Name -like "*.dpapi") {',
     '      return',
     '    }',
-    '    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $targetAppVerDir $_.Name) -Recurse -Force',
+    '    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagingAppVerDir $_.Name) -Recurse -Force',
     '  }',
     '}',
+    '$entryCore = Join-Path (Join-Path $stagingAppVerDir "src") "core-entry.mjs"',
+    '$entryIdx = Join-Path (Join-Path $stagingAppVerDir "src") "index.mjs"',
+    'if ((-not (Test-Path -LiteralPath $entryCore)) -or (-not (Test-Path -LiteralPath $entryIdx))) {',
+    '  try { Remove-Item -LiteralPath $stagingAppVerDir -Recurse -Force } catch {}',
+    '  throw "Update verification failed: missing src/core-entry.mjs or src/index.mjs; aborted without touching current.txt or config.json"',
+    '}',
+    'if (Test-Path -LiteralPath $targetAppVerDir) { Remove-Item -LiteralPath $targetAppVerDir -Recurse -Force }',
+    'Move-Item -LiteralPath $stagingAppVerDir -Destination $targetAppVerDir -Force',
     '',
-    '# 3. Update root AgentSoulNative.exe if provided in archive (never overwrite data/ or secrets)',
-    'foreach ($exeName in @("AgentSoulNative.exe", "AgentSoul.exe")) {',
+    '# 3. Update root AgentSoulNative.exe / AgentSoul.exe if provided in archive (never overwrite config.json / config.local.json / data/ / workspace/ / secrets)',
+    'foreach ($exeName in @("AgentSoulNative.exe", "AgentSoul.exe", "AgentSoul.exe.config")) {',
     '  $cand = Join-Path $payloadRoot $exeName',
     '  if (Test-Path -LiteralPath $cand) {',
     '    Copy-Item -LiteralPath $cand -Destination (Join-Path $installRoot $exeName) -Force',
@@ -319,12 +378,29 @@ export function buildPortableUpdateScript({
     '  }',
     '}',
     '',
-    '# 4. Atomically write current.txt',
-    '$curTmp = Join-Path $installRoot "current.txt.tmp"',
-    '$curFile = Join-Path $installRoot "current.txt"',
+    '# 3b. Sync plugins/ and assets/ if provided (never overwrite user data/, workspace/, or config.json)',
+    'foreach ($syncDir in @("plugins", "assets")) {',
+    '  $bundledSub = Join-Path $payloadRoot $syncDir',
+    '  if (Test-Path -LiteralPath $bundledSub) {',
+    '    $dstSub = Join-Path $installRoot $syncDir',
+    '    New-Item -ItemType Directory -Path $dstSub -Force | Out-Null',
+    '    Copy-Item -Path (Join-Path $bundledSub "*") -Destination $dstSub -Recurse -Force',
+    '    Write-Log "Synced $syncDir/ directory"',
+    '  }',
+    '}',
+    '',
+    '# 4. Atomically write app\\current.txt (and root current.txt fallback only if it already exists)',
+    '$curTmp = Join-Path $appRootDir "current.txt.tmp"',
+    '$curFile = Join-Path $appRootDir "current.txt"',
     'Set-Content -LiteralPath $curTmp -Value $version -NoNewline -Encoding UTF8',
     'Move-Item -LiteralPath $curTmp -Destination $curFile -Force',
-    'Write-Log "Updated current.txt -> $version"',
+    '$rootCur = Join-Path $installRoot "current.txt"',
+    'if (Test-Path -LiteralPath $rootCur) {',
+    '  $rootTmp = Join-Path $installRoot "current.txt.tmp"',
+    '  Set-Content -LiteralPath $rootTmp -Value $version -NoNewline -Encoding UTF8',
+    '  Move-Item -LiteralPath $rootTmp -Destination $rootCur -Force',
+    '}',
+    'Write-Log "Updated app\\current.txt -> $version (config.json & data/ untouched)"',
     '',
     '# Cleanup staging directory',
     'try { Remove-Item -LiteralPath $stageDir -Recurse -Force } catch {}',
@@ -900,7 +976,7 @@ export function createUpdateChecker(opts = {}) {
       return { httpStatus: 400, body: { ok: false, error: `不支持的便携包格式：${ext || '(无扩展名)'}` } };
     }
 
-    const installRoot = path.resolve(opts.installRoot || process.env.AGENT_SOUL_HOME || appRoot());
+    const installRoot = resolveInstallRoot({ installRoot: opts.installRoot });
     const scriptPath = path.join(verified.dirPath, 'apply-portable-update.ps1');
     const logPath = path.join(verified.dirPath, 'apply-portable-update.log');
     const scriptBody = buildPortableUpdateScript({
