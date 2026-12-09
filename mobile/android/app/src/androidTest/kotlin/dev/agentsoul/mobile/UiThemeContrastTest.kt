@@ -14,19 +14,23 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * 8 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 11 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
  * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
  */
 @RunWith(AndroidJUnit4::class)
 class UiThemeContrastTest {
 
     @Test
-    fun eightThemesInDesktopOrder() {
+    fun elevenThemesInDesktopOrder() {
+        // 顺序同电脑端 ThemeId::ALL（theme.rs:378-390 @5dad624）：2.5 的 8 套 + 2.6 新增 3 套
         assertEquals(
-            listOf("abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat"),
+            listOf(
+                "abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat",
+                "p3r-reload", "horizon-porcelain", "horizon-void",
+            ),
             SoulThemeId.entries.map { it.slug },
         )
-        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit), SoulPalettes.all.filter { it.isLight }.map { it.id })
+        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit, SoulThemeId.HorizonPorcelain), SoulPalettes.all.filter { it.isLight }.map { it.id })
     }
 
     @Test
@@ -90,5 +94,19 @@ class UiThemeContrastTest {
         val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))
         assertEquals(SoulThemeId.Starcat, ThemePrefs.effectiveTheme(chosen, systemDark = false))
+    }
+
+    /** 2.6 阅读场景自动降暗：阅读页 min(1, 0.20)，灵境和设置全画幅；关掉开关全页统一（电脑端 effective_backdrop_opacity）。 */
+    @Test
+    fun readingDimBackdrop() {
+        val on = AppearancePrefs()
+        assertTrue("默认开着阅读降暗", on.readingDim)
+        assertEquals(0.20f, ThemePrefs.effectiveBackdropAlpha(on, readingSurface = true), 1e-6f)
+        assertEquals(1f, ThemePrefs.effectiveBackdropAlpha(on, readingSurface = false), 1e-6f)
+        val off = on.copy(readingDim = false)
+        assertEquals(1f, ThemePrefs.effectiveBackdropAlpha(off, readingSurface = true), 1e-6f)
+        // 哪些页算阅读页
+        listOf("chat", "chat/desktop", "memory", "events").forEach { assertTrue(it, dev.agentsoul.mobile.ui.isReadingRoute(it)) }
+        listOf("stage", "settings", "settings/appearance", "settings/desktop").forEach { assertTrue(it, !dev.agentsoul.mobile.ui.isReadingRoute(it)) }
     }
 }

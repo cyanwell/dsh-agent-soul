@@ -17,6 +17,8 @@ data class AppearancePrefs(
     val fontScale: Float = 1f,
     /** 主题背景图（默认开；电脑端 BackdropMode::Image 是默认）。 */
     val backdrop: Boolean = true,
+    /** 阅读场景自动降暗背景（2.6 reading_dim_backdrop，默认开）：对话、记忆、事件页背景图不透明度不高于 0.20，灵境和设置保持全画幅。 */
+    val readingDim: Boolean = true,
 )
 
 class ThemePrefs private constructor(context: Context) {
@@ -29,7 +31,13 @@ class ThemePrefs private constructor(context: Context) {
         motion = sp.getString(K_MOTION, null)?.let { v -> MotionMode.entries.firstOrNull { it.name == v } },
         fontScale = sp.getFloat(K_FONT, 1f).takeIf { it.isFinite() }?.coerceIn(FONT_SCALE_MIN, FONT_SCALE_MAX) ?: 1f,
         backdrop = sp.getBoolean(K_BACKDROP, true),
+        readingDim = sp.getBoolean(K_READING_DIM, true),
     )
+
+    fun setReadingDim(on: Boolean) {
+        sp.edit().putBoolean(K_READING_DIM, on).apply()
+        _state.value = _state.value.copy(readingDim = on)
+    }
 
     fun setBackdrop(on: Boolean) {
         sp.edit().putBoolean(K_BACKDROP, on).apply()
@@ -58,6 +66,14 @@ class ThemePrefs private constructor(context: Context) {
         private const val K_MOTION = "motion"
         private const val K_FONT = "font_scale"
         private const val K_BACKDROP = "backdrop"
+        private const val K_READING_DIM = "reading_dim"
+
+        /** 阅读页背景不透明度上限（电脑端 effective_backdrop_opacity，theme.rs:1495-1506 @5dad624）。 */
+        const val READING_DIM_MAX = 0.20f
+
+        /** 生效的背景图不透明度：阅读页且开着降暗时 min(1, 0.20)，否则 1（手机上没有单独的背景不透明度设置，底数恒为 1）。 */
+        fun effectiveBackdropAlpha(p: AppearancePrefs, readingSurface: Boolean): Float =
+            if (readingSurface && p.readingDim) READING_DIM_MAX else 1f
 
         @Volatile
         private var instance: ThemePrefs? = null

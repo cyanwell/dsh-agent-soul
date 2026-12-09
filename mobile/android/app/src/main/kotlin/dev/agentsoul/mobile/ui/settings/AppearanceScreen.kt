@@ -120,6 +120,18 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                         androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
                     }
                     Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
+                    // 2.6：阅读场景自动降暗（电脑端 theme_center.rs:2926-2960 @5dad624 的开关 1）
+                    androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("阅读场景自动降暗背景", style = Soul.type.body, modifier = Modifier.weight(1f))
+                        SemanticBadge(if (prefs.readingDim) "阅读页 ≤ 20%" else "全页统一", if (prefs.readingDim) Soul.palette.ok else Soul.palette.textMuted)
+                        androidx.compose.material3.Switch(
+                            checked = prefs.readingDim,
+                            onCheckedChange = { store.setReadingDim(it) },
+                            enabled = prefs.backdrop,
+                            modifier = Modifier.testTag("appearance_reading_dim"),
+                        )
+                    }
+                    Text("对话、记忆、事件页把背景图压到 20% 以下，看字不累；灵境和设置保持全画幅。", style = Soul.type.caption)
                 }
 
                 SoulCard {

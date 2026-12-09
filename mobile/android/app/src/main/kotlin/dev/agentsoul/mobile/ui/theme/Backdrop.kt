@@ -35,6 +35,11 @@ fun SoulThemeId.backdropRes(): Int = when (this) {
     SoulThemeId.Astrolabe -> R.drawable.backdrop_astrolabe_lattice
     SoulThemeId.Dusk -> R.drawable.backdrop_golden_dusk_study
     SoulThemeId.Starcat -> R.drawable.backdrop_gemini_starcat
+    // 2.6：P3R 用自带的 themes/p3r-reload/backdrop.webp；两套 Horizon 的 manifest 是 ambient、没带图，
+    // 照电脑端 v22_shared_backdrop_candidates（theme.rs:703-738 @5dad624）的同族回退：瓷白 → 天青那张，事件视界 → 星穹那张
+    SoulThemeId.P3rReload -> R.drawable.backdrop_p3r_reload
+    SoulThemeId.HorizonPorcelain -> R.drawable.backdrop_neo_celadon_editorial
+    SoulThemeId.HorizonVoid -> R.drawable.backdrop_spatial_astral_study
 }
 
 /**
@@ -43,7 +48,7 @@ fun SoulThemeId.backdropRes(): Int = when (this) {
  * 用户在「外观」里关掉背景图时只铺纯色 surface_0。
  */
 @Composable
-fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier) {
+fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier, imageAlpha: Float = 1f) {
     val p = Soul.palette
     if (!enabled) {
         Box(modifier.fillMaxSize().background(p.surface0))
@@ -64,7 +69,9 @@ fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier) {
         }
     }
     Box(modifier.fillMaxSize().background(p.surface0).testTag("theme_backdrop")) {
-        bmp?.let { Image(bitmap = it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        // 阅读页降暗：背景图本身压到 <= 0.20（透明度通道，Reduced 档 90ms 淡化，Off 档直接到位）
+        val a by androidx.compose.animation.core.animateFloatAsState(imageAlpha, soulSpec(SoulSpring.ThemeCrossfade, MotionChannel.OpacityOrColor), label = "backdrop_alpha")
+        bmp?.let { Image(bitmap = it, contentDescription = null, contentScale = ContentScale.Crop, alpha = a, modifier = Modifier.fillMaxSize().testTag("theme_backdrop_image")) }
         val (top, bottom) = if (p.isLight) 0.62f to 0.88f else 0.55f to 0.85f
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(p.surface0.copy(alpha = top), p.surface0.copy(alpha = bottom)))))
     }
