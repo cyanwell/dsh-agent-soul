@@ -209,7 +209,7 @@ fun NotifyScreen(vm: NotifyVm = viewModel()) {
                         Text("念之前去掉 Markdown 记号", style = Soul.type.body, modifier = Modifier.weight(1f))
                         Switch(checked = b.cleanMarkdown, onCheckedChange = { s = s.copy(tts = s.tts.copy(breezeblue = b.copy(cleanMarkdown = it))) })
                     }
-                    KeyBox(TtsEngine.BREEZEBLUE, status?.breezeblueHasKey == true, vm)
+                    KeyBox(TtsEngine.BREEZEBLUE, status?.breezeblueHasKey == true, status?.breezeblueKeyNeedsReentry == true, vm)
                 }
                 TtsEngine.API -> {
                     val a = s.tts.api
@@ -229,7 +229,7 @@ fun NotifyScreen(vm: NotifyVm = viewModel()) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         TtsAudioFormat.entries.forEach { f -> SoulChip(f.name.lowercase(), selected = a.format == f, onClick = { s = s.copy(tts = s.tts.copy(api = a.copy(format = f))) }) }
                     }
-                    KeyBox(TtsEngine.API, status?.apiHasKey == true, vm)
+                    KeyBox(TtsEngine.API, status?.apiHasKey == true, status?.apiKeyNeedsReentry == true, vm)
                 }
             }
             var sample by remember { mutableStateOf("你好，我是你的 AgentSoul。") }
@@ -301,11 +301,24 @@ private fun NumField(label: String, value: UInt, error: String?, onChange: (UInt
 
 /** 密钥：只在输入框里待到点「保存密钥」，提交后立刻清空；不回显明文（UI-CONTRACT §3.1 第 4 条）。 */
 @Composable
-private fun KeyBox(engine: TtsEngine, has: Boolean, vm: NotifyVm) {
+private fun KeyBox(engine: TtsEngine, has: Boolean, needsReentry: Boolean, vm: NotifyVm) {
     val key = remember(engine) { TextFieldState() }
+    // 存过但解不开（比如换机、Keystore 被清）：提示重新输入，样式同供应商页的 KeyState.NeedsReentry
+    if (needsReentry) {
+        Text("密钥需要重新输入（存过，但现在解不开）", style = Soul.type.caption.copy(color = Soul.palette.err), modifier = Modifier.testTag("tts_key_reentry_${engine.name}"))
+    }
     OutlinedSecureTextField(
         state = key,
-        label = { Text(if (has) "密钥（已保存；重新填会覆盖）" else "密钥（只存加密后的密文）") },
+        label = {
+            Text(
+                when {
+                    needsReentry -> "密钥（需要重新输入）"
+                    has -> "密钥（已保存；重新填会覆盖）"
+                    else -> "密钥（只存加密后的密文）"
+                },
+            )
+        },
+        isError = needsReentry,
         modifier = Modifier.fillMaxWidth().testTag("tts_key_${engine.name}"),
     )
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -313,6 +326,6 @@ private fun KeyBox(engine: TtsEngine, has: Boolean, vm: NotifyVm) {
             vm.setKey(engine, key.text.toString())
             key.clearText()
         }) { Text("保存密钥") }
-        if (has) OutlinedButton(onClick = { vm.clearKey(engine) }) { Text("清除密钥") }
+        if (has || needsReentry) OutlinedButton(onClick = { vm.clearKey(engine) }) { Text("清除密钥") }
     }
 }
