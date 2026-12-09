@@ -53,6 +53,8 @@ data class ChatUi(
     val queue: List<Queued> = emptyList(),
     /** 上一轮没有正常结束时队列被扣住的原因；为 null 表示没扣住。 */
     val queueHeld: String? = null,
+    /** 发送失败时要还给输入框的原文；界面取走后清空。 */
+    val restoreInput: String? = null,
     /** 最近一轮结束时的用量（检查器「遥测」用）。 */
     val lastUsage: dev.agentsoul.mobile.core.UsageView? = null,
 )
@@ -265,13 +267,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val sid = _ui.value.current ?: return@io
             if (running) {
                 val h = handle ?: engine.activeTurns().firstOrNull { it.sessionId == sid }?.let { engine.turnHandle(it.turnId) }
-                h?.steer(t)
+                try {
+                    h?.steer(t)
+                } catch (e: SoulException) {
+                    _ui.update { it.copy(error = describe(e), restoreInput = t) }
+                }
                 return@io
             }
             val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
             // 用户自己发了新消息：扣住的队列提示就不再显示（队列本身保留，由用户决定）
             _ui.update { it.copy(queueHeld = null) }
-            start(engine, sid, t, imgs)
+            try {
+                start(engine, sid, t, imgs)
+            } catch (e: SoulException) {
+                // 没发出去：把原文还给输入框（界面已经清空了），错误照常显示
+                _ui.update { it.copy(error = describe(e), restoreInput = t) }
+            }
         }
     }
 
@@ -310,6 +321,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissError() = _ui.update { it.copy(error = null) }
+
+    fun consumeRestoreInput() = _ui.update { it.copy(restoreInput = null) }
 
     /** PickVisualMedia 选回来的图：读出字节交给 Rust 校验（最多 6 张、单张 4MB、合计 12MB、看文件头）。 */
     fun attach(uris: List<android.net.Uri>) = io { _ ->

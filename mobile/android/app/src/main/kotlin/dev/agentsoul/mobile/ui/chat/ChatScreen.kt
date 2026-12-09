@@ -117,6 +117,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     // 每次回到对话页都刷新一次：在供应商页选了模型、在别处改了东西，横幅和会话列表要跟上
     LaunchedEffect(Unit) { vm.refresh() }
     val quote: (String) -> Unit = { t -> input = "> " + t.replace('\n', ' ').take(120) + "\n" + input }
+    // 发送失败：把原文还回输入框（用户已经又打了字就不覆盖）
+    LaunchedEffect(ui.restoreInput) {
+        ui.restoreInput?.let { if (input.isBlank()) input = it }
+        if (ui.restoreInput != null) vm.consumeRestoreInput()
+    }
 
     ModalNavigationDrawer(
         drawerState = drawer,
