@@ -193,11 +193,23 @@ class UiFlowTest {
         rule.onNodeWithTag("chat_send").performClick()
     }
 
+    /** 打开「记忆」底栏页，再点其中的子页签（tab_ledger / tab_doctor）。 */
+    private fun openMemory(sub: String) {
+        rule.onNodeWithTag("tab_memory").performClick()
+        waitTag(sub)
+        rule.onNodeWithTag(sub).performClick()
+    }
+
     @Test
     fun a_onboardingThenChatTabs() {
-        // 首启时起的账本名直接出现在底部的账本页签上（不叫《墨》）
-        if (ensureOnboarded()) waitText("测试账本")
-        rule.onNodeWithTag("tab_inbox").performClick()
+        val did = ensureOnboarded()
+        // 底栏五页：对话 / 灵境 / 记忆 / 事件 / 设置
+        listOf("tab_chat", "tab_stage", "tab_memory", "tab_events", "tab_settings").forEach { waitTag(it) }
+        // 首启时起的账本名直接出现在「记忆」里账本的页签上（不叫《墨》）
+        rule.onNodeWithTag("tab_memory").performClick()
+        waitTag("tab_ledger")
+        if (did) rule.waitUntil(15_000) { textOf("tab_ledger")?.contains("测试账本") == true }
+        rule.onNodeWithTag("tab_events").performClick()
         waitTag("inbox_list")
         rule.onNodeWithTag("tab_chat").performClick()
         waitTag("chat_input")
@@ -244,7 +256,7 @@ class UiFlowTest {
     @Test
     fun e_ledgerAppendRejectedByGateShowsReason() {
         ensureOnboarded()
-        rule.onNodeWithTag("tab_ledger").performClick()
+        openMemory("tab_ledger")
         waitTag("ledger_type")
         rule.onNodeWithTag("ledger_type").performClick()
         waitTag("ledger_type_promise")
@@ -281,8 +293,12 @@ class UiFlowTest {
         waitTag("ledger_name_field")
         rule.onNodeWithTag("ledger_name_field").performScrollTo().performTextReplacement("小本本")
         rule.onNodeWithTag("ledger_name_save").performScrollTo().performClick()
-        rule.waitUntil(15_000) { textOf("tab_ledger")?.contains("小本本") == true }
+        rule.waitUntil(15_000) { rule.onAllNodes(hasText("账本现在叫「小本本」", substring = true)).fetchSemanticsNodes().isNotEmpty() }
 
+        // 「记忆」里账本的页签跟着改名
+        rule.onNodeWithTag("tab_memory").performClick()
+        waitTag("tab_ledger")
+        rule.waitUntil(15_000) { textOf("tab_ledger")?.contains("小本本") == true }
         rule.onNodeWithTag("tab_ledger").performClick()
         rule.waitUntil(15_000) { textOf("ledger_title")?.contains("小本本") == true }
         // 宽屏（MuMu 横屏 1920）一行能放八十来个字，写长一些，保证超过折叠的四行
@@ -351,6 +367,43 @@ class UiFlowTest {
         waitText("中转站回话了")
         assertTrue("对话请求用的是选中的模型 m2", llm.bodies.any { it.contains("走中转站") && it.contains("\"model\":\"m2\"") })
         assertTrue("key 只走请求头，不出现在任何请求正文里", llm.bodies.none { it.contains("fake-ui-key-EXAMPLE-0001") })
+    }
+
+    /** 外观：主题卡先预览、点「应用」才保存；动效档选了立即保存；用完还原成「跟随系统」。 */
+    @Test
+    fun i_appearanceThemePreviewApplyAndMotion() {
+        ensureOnboarded()
+        val prefs = dev.agentsoul.mobile.ui.theme.ThemePrefs.get(app)
+        try {
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_appearance")
+            rule.onNodeWithTag("open_appearance").performScrollTo().performClick()
+            waitTag("appearance_page")
+            rule.onNodeWithTag("appearance_theme_gemini-starcat").performScrollTo().performClick()
+            // 只是预览：还没保存
+            assertTrue("预览不应直接保存", prefs.state.value.themeId == null)
+            rule.onNodeWithTag("appearance_apply").performScrollTo().performClick()
+            rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
+            rule.onNodeWithTag("motion_Off").performScrollTo().performClick()
+            rule.waitUntil(5_000) { prefs.state.value.motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off }
+            rule.onNodeWithTag("sub_back").performClick()
+            // 设置首页的外观摘要条跟着变
+            waitText("Gemini 星语猫娘")
+        } finally {
+            prefs.setTheme(null)
+            prefs.setMotion(null)
+            prefs.setFontScale(1f)
+        }
+    }
+
+    /** 灵境：舞台位置和遥测卡都在；遥测里能看到账本行数和模型。 */
+    @Test
+    fun j_stageShowsTelemetry() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_stage").performClick()
+        waitTag("stage_slot")
+        waitTag("stage_telemetry")
+        waitText("mock-ui / m")
     }
 
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()

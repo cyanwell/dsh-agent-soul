@@ -1,34 +1,53 @@
 package dev.agentsoul.mobile.ui
 
 import android.app.Application
-import androidx.activity.compose.BackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Badge
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
 import dev.agentsoul.mobile.BuildConfig
+import dev.agentsoul.mobile.core.ReadOnlyState
 import dev.agentsoul.mobile.ui.chat.ChatScreen
+import dev.agentsoul.mobile.ui.components.ReadOnlyBanner
+import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.probe.ProbeScreen
 import dev.agentsoul.mobile.ui.providers.ProvidersScreen
+import dev.agentsoul.mobile.ui.settings.AppearanceScreen
+import dev.agentsoul.mobile.ui.theme.Soul
+import dev.agentsoul.mobile.ui.theme.motionTween
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,91 +62,156 @@ class RootVm(app: Application) : EngineVm(app) {
     val unread: StateFlow<Int> = _unread.asStateFlow()
     private val _ledgerName = MutableStateFlow(DEFAULT_LEDGER_NAME)
     val ledgerName: StateFlow<String> = _ledgerName.asStateFlow()
+    private val _statusReadOnly = MutableStateFlow<ReadOnlyState?>(null)
+
+    /** 只读告警：回调推来的（onReadOnly）为准；还没推过时用 status() 里的。 */
+    val pushedReadOnly: StateFlow<ReadOnlyState?> = holder.events.readOnly
+    val statusReadOnly: StateFlow<ReadOnlyState?> = _statusReadOnly.asStateFlow()
 
     fun refresh() = io { e ->
         val s = e.status()
         _onboarded.value = s.onboardingDone
         _unread.value = s.unreadInbox.toInt()
         _ledgerName.value = s.ledgerName
+        _statusReadOnly.value = s.readOnly
     }
 }
 
-private data class Tab(val label: String, val glyph: String, val tag: String)
+/** 页面路由。底栏五页：对话 / 灵境 / 记忆 / 事件 / 设置（对应电脑端顶栏 main.rs:180-188，团队、认知暂不进底栏）。 */
+object Routes {
+    const val CHAT = "chat"
+    const val STAGE = "stage"
+    const val MEMORY = "memory"
+    const val EVENTS = "events"
+    const val SETTINGS = "settings"
+    const val PROVIDERS = "settings/providers"
+    const val APPEARANCE = "settings/appearance"
+    const val DEVTOOLS = "settings/devtools"
+}
 
-/** 设置里打开的二级页。 */
-private enum class Sub { PROVIDERS, DEVTOOLS }
+private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
 
-/** 应用的根：首启没做完先走向导，之后是五个页（对话 / 收件箱 / 账本 / 体检 / 设置）。账本那一页用用户起的名字。 */
+private val TABS = listOf(
+    Tab(Routes.CHAT, "对话", SoulIcons.Chat, "tab_chat"),
+    Tab(Routes.STAGE, "灵境", SoulIcons.Stage, "tab_stage"),
+    Tab(Routes.MEMORY, "记忆", SoulIcons.Memory, "tab_memory"),
+    Tab(Routes.EVENTS, "事件", SoulIcons.Events, "tab_events"),
+    Tab(Routes.SETTINGS, "设置", SoulIcons.Settings, "tab_settings"),
+)
+
+private val SUB_TITLES = mapOf(
+    Routes.PROVIDERS to "模型与供应商",
+    Routes.APPEARANCE to "外观",
+    Routes.DEVTOOLS to "开发者工具",
+)
+
+/** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
 @Composable
 fun AppRoot(vm: RootVm = viewModel()) {
     val onboarded by vm.onboarded.collectAsStateWithLifecycle()
-    val unread by vm.unread.collectAsStateWithLifecycle()
-    val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
+    val pushedRo by vm.pushedReadOnly.collectAsStateWithLifecycle()
+    val statusRo by vm.statusReadOnly.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
-    when (onboarded) {
-        null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-        false -> OnboardingScreen(onDone = { vm.refresh() })
-        true -> {
-            var tab by rememberSaveable { mutableIntStateOf(0) }
-            var sub by rememberSaveable { mutableStateOf<Sub?>(null) }
-            BackHandler(enabled = sub != null) {
-                sub = null
-                vm.refresh()
-            }
-            val tabs = listOf(
-                Tab("对话", "💬", "tab_chat"),
-                Tab(if (unread > 0) "收件箱($unread)" else "收件箱", "📥", "tab_inbox"),
-                Tab(ledgerName, "📜", "tab_ledger"),
-                Tab("体检", "🩺", "tab_doctor"),
-                Tab("设置", "⚙", "tab_settings"),
-            )
-            Scaffold(
-                bottomBar = {
-                    if (sub == null) {
-                        NavigationBar {
-                            tabs.forEachIndexed { i, t ->
-                                NavigationBarItem(
-                                    selected = tab == i,
-                                    onClick = {
-                                        tab = i
-                                        vm.refresh()
-                                    },
-                                    icon = { Text(t.glyph) },
-                                    label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.testTag(t.tag),
-                                )
-                            }
-                        }
-                    }
-                },
-            ) { pad ->
-                Box(Modifier.fillMaxSize().padding(pad)) {
-                    when (sub) {
-                        Sub.PROVIDERS -> Column(Modifier.fillMaxSize()) {
-                            TextButton(onClick = {
-                                sub = null
-                                vm.refresh()
-                            }, modifier = Modifier.testTag("sub_back")) { Text("← 返回设置") }
-                            ProvidersScreen()
-                        }
-                        Sub.DEVTOOLS -> Column(Modifier.fillMaxSize()) {
-                            TextButton(onClick = { sub = null }, modifier = Modifier.testTag("sub_back")) { Text("← 返回设置") }
-                            ProbeScreen()
-                        }
-                        null -> when (tab) {
-                            0 -> ChatScreen()
-                            1 -> InboxScreen()
-                            2 -> LedgerScreen()
-                            3 -> DoctorScreen()
-                            else -> SettingsScreen(
-                                onOpenProviders = { sub = Sub.PROVIDERS },
-                                onOpenDevTools = if (BuildConfig.DEBUG) ({ sub = Sub.DEVTOOLS }) else null,
-                                onLedgerRenamed = { vm.refresh() },
-                            )
-                        }
-                    }
-                }
+    Column(Modifier.fillMaxSize()) {
+        ReadOnlyBanner(pushedRo ?: statusRo)
+        Box(Modifier.weight(1f)) {
+            when (onboarded) {
+                null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                false -> OnboardingScreen(onDone = { vm.refresh() })
+                true -> MainScaffold(vm)
             }
         }
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MainScaffold(vm: RootVm) {
+    val nav = rememberNavController()
+    val unread by vm.unread.collectAsStateWithLifecycle()
+    val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
+    val entry by nav.currentBackStackEntryAsState()
+    val route = entry?.destination?.route
+    val isTop = TABS.any { it.route == route } || route == null
+    val motion = Soul.motion
+    Scaffold(
+        topBar = {
+            SUB_TITLES[route]?.let { title ->
+                TopAppBar(
+                    title = { Text(title, style = Soul.type.subtitle) },
+                    navigationIcon = {
+                        IconButton(onClick = {
+                            nav.popBackStack()
+                            vm.refresh()
+                        }, modifier = Modifier.testTag("sub_back")) { Icon(SoulIcons.Back, contentDescription = "返回") }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Soul.palette.surface1),
+                )
+            }
+        },
+        bottomBar = {
+            if (isTop) {
+                val p = Soul.palette
+                NavigationBar(containerColor = p.surface1) {
+                    TABS.forEach { t ->
+                        NavigationBarItem(
+                            selected = route == t.route || (route == null && t.route == Routes.CHAT),
+                            onClick = {
+                                vm.refresh()
+                                nav.navigate(t.route) {
+                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                    launchSingleTop = true
+                                    restoreState = true
+                                }
+                            },
+                            icon = {
+                                if (t.route == Routes.EVENTS && unread > 0) {
+                                    BadgedBox(badge = { Badge(modifier = Modifier.testTag("events_unread")) { Text(if (unread > 99) "99+" else "$unread") } }) {
+                                        Icon(t.icon, contentDescription = null)
+                                    }
+                                } else {
+                                    Icon(t.icon, contentDescription = null)
+                                }
+                            },
+                            label = { Text(t.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = p.accentPrimary,
+                                selectedTextColor = p.accentPrimary,
+                                indicatorColor = p.surface3,
+                                unselectedIconColor = p.textMuted,
+                                unselectedTextColor = p.textMuted,
+                            ),
+                            modifier = Modifier.testTag(t.tag),
+                        )
+                    }
+                }
+            }
+        },
+    ) { pad ->
+        NavHost(
+            navController = nav,
+            startDestination = Routes.CHAT,
+            modifier = Modifier.padding(pad),
+            enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, 160)) },
+            exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, 120)) },
+        ) {
+            composable(Routes.CHAT) { ChatScreen() }
+            composable(Routes.STAGE) { StageScreen() }
+            composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
+            composable(Routes.EVENTS) { InboxScreen() }
+            composable(Routes.SETTINGS) {
+                SettingsScreen(
+                    onOpenProviders = { nav.open(Routes.PROVIDERS) },
+                    onOpenAppearance = { nav.open(Routes.APPEARANCE) },
+                    onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
+                    onLedgerRenamed = { vm.refresh() },
+                )
+            }
+            composable(Routes.PROVIDERS) { ProvidersScreen() }
+            composable(Routes.APPEARANCE) { AppearanceScreen() }
+            composable(Routes.DEVTOOLS) { ProbeScreen() }
+        }
+    }
+}
+
+private fun NavHostController.open(route: String) = navigate(route) { launchSingleTop = true }

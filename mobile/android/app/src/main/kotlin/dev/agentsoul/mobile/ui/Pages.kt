@@ -201,6 +201,7 @@ fun InboxScreen(vm: InboxVm = viewModel()) {
     var replyTo by remember { mutableStateOf<InboxItem?>(null) }
     LaunchedEffect(Unit) { vm.refresh() }
     Column(Modifier.fillMaxSize()) {
+        dev.agentsoul.mobile.ui.components.PageHeader("事件", "收件箱：分身的上报经心跳读进来、过宪章闸后放在这里")
         Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { vm.refresh() }) { Text("刷新") }
             OutlinedButton(onClick = { vm.heartbeat() }) { Text("立即心跳（读上报）") }
@@ -380,12 +381,17 @@ class DoctorVm(app: Application) : EngineVm(app) {
     }
 }
 
-private fun color(s: CheckStatus): Color = when (s) {
-    CheckStatus.OK -> Color(0xFF2E9E6E)
-    CheckStatus.WARN -> Color(0xFFD4A017)
-    CheckStatus.ERROR -> Color(0xFFD14343)
-    CheckStatus.PENDING -> Color(0xFF8A8F98)
-    CheckStatus.INFO -> Color(0xFF5B8DEF)
+/** 体检状态色：用主题的语义色（电脑端 semantic_ok / warn / err / info）。 */
+@Composable
+private fun color(s: CheckStatus): Color {
+    val p = dev.agentsoul.mobile.ui.theme.Soul.palette
+    return when (s) {
+        CheckStatus.OK -> p.ok
+        CheckStatus.WARN -> p.warn
+        CheckStatus.ERROR -> p.err
+        CheckStatus.PENDING -> p.textMuted
+        CheckStatus.INFO -> p.info
+    }
 }
 
 @Composable
