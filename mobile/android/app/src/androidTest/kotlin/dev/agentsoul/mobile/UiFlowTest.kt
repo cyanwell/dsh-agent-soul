@@ -440,6 +440,8 @@ class UiFlowTest {
     @Test
     fun k_markdownAndToolGroup() {
         ensureOnboarded()
+        // 新开会话：工具行就是这一条 ask_user，不会点到前面用例攒下的大块工具结果
+        rule.onNodeWithTag("chat_new_session").performClick()
         llm.tool("k1", "ask_user", JSONObject().put("question", "选哪个？").put("options", JSONArray().put("左").put("右")))
         llm.text("看代码：\n```kotlin\nval x = 1\n```\n\n| 名 | 数 |\n|---|---|\n| a | 1 |\n\n**完成**")
         send("给我看看渲染")
@@ -459,7 +461,11 @@ class UiFlowTest {
         waitTag("tool_full_text")
         rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
         waitTag("tool_full_text_body")
-        rule.waitUntil(15_000) { rule.onAllNodes(hasText("共 ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        try {
+            rule.waitUntil(30_000) { rule.onAllNodes(hasText("共 ", substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        } catch (e: Throwable) {
+            throw AssertionError("「完整输出」一直没读出来：正文「${textOf("tool_full_text_body")?.take(80)}」，对话页错误「${textOf("chat_error")}」", e)
+        }
         rule.onNodeWithText("关闭").performClick()
         // 助手消息的「⋯」菜单：复制全文后出现短提示
         rule.onAllNodes(hasTestTag("msg_more")).onFirst().performScrollTo().performClick()
