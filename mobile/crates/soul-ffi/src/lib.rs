@@ -24,6 +24,7 @@ pub mod dispatch;
 pub mod engine;
 pub mod error;
 pub mod harness;
+pub mod link;
 mod logging;
 pub mod notify;
 pub mod p4;
@@ -36,6 +37,7 @@ pub mod types;
 pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
 pub use engine::SoulEngine;
 pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
+pub use link::{LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget};
 pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
 pub use turn::TurnHandle;
 pub use types::*;
@@ -50,7 +52,8 @@ pub use types::*;
 /// `start_turn` 的图片门禁 `MODEL_NO_VISION`）为 9；
 /// 期 B 换气检查点压缩（`compact_session`）为 10；
 /// 期 D 换气设置、VITAL、工具原文分页（`huanqi_settings`、`set_huanqi_settings`、`vitals`、`tool_log_slice`）为 11；
-/// `NotifyStatus` 加 `api_key_needs_reentry`、`breezeblue_key_needs_reentry`（密钥解不开时提示重新输入）为 12。
-pub const FFI_API_VERSION: u32 = 12;
+/// `NotifyStatus` 加 `api_key_needs_reentry`、`breezeblue_key_needs_reentry`（密钥解不开时提示重新输入）为 12；
+/// 连接电脑：局域网配对（`link_status`、`link_pair`、`link_check`、`link_recent`、`link_send`、`link_unpair`）为 13。
+pub const FFI_API_VERSION: u32 = 13;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

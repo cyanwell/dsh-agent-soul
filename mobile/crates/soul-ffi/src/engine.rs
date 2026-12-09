@@ -89,6 +89,8 @@ pub(crate) struct Inner {
     pub(crate) manual_compactions: AtomicU64,
     /// 最近一次体检的时间和计数（VITAL，FFI 11）。
     pub(crate) last_doctor: Mutex<Option<(String, CheckCounts)>>,
+    /// 连接电脑的运行态（FFI 13，只在内存里）。
+    pub(crate) link_rt: Mutex<crate::link::LinkRuntime>,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
 }
@@ -398,6 +400,7 @@ impl SoulEngine {
             opened_at: std::time::Instant::now(),
             manual_compactions: AtomicU64::new(0),
             last_doctor: Mutex::new(None),
+            link_rt: Mutex::new(crate::link::LinkRuntime::default()),
             heartbeat_lock: tokio::sync::Mutex::new(()),
         };
         *inner.activity.lock().unwrap_or_else(|p| p.into_inner()) = crate::p4::load_activity(&inner.paths);
