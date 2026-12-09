@@ -3,7 +3,7 @@ package dev.agentsoul.mobile.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// 8 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0）。
+// 11 套主题的色板，逐个抄自电脑端原生桌面 native/agent-soul-desktop/src/theme.rs 的 ThemePalette（2.5.0 的 8 套，2.6.0 加 3 套）。
 // 色值以 theme.rs 为准（顶层 themes/*/manifest.json 的个别值和它不一致，不用）。
 // 只取手机用得上的字段；名字和 theme.rs 一一对应（snake_case → camelCase）。
 
@@ -16,7 +16,12 @@ enum class SoulThemeId(val slug: String, val displayName: String, val shortLabel
     Sunlit("sunlit-conservatory", "白昼温室 · Sunlit", "温室"),
     Astrolabe("astrolabe-lattice", "星象仪轨 · Astrolabe", "星象"),
     Dusk("golden-dusk-study", "暖暮书斋 · Dusk", "暖暮"),
-    Starcat("gemini-starcat", "Gemini 星语猫娘 · Starcat", "星语猫娘");
+    Starcat("gemini-starcat", "Gemini 星语猫娘 · Starcat", "星语猫娘"),
+
+    // 2.6 新增（theme.rs @5dad624 的 ThemeId::ALL 末尾三项）
+    P3rReload("p3r-reload", "午夜电青 · P3R Reload", "P3R电青"),
+    HorizonPorcelain("horizon-porcelain", "视界瓷白 · Horizon Porcelain", "视界瓷白"),
+    HorizonVoid("horizon-void", "事件视界 · Horizon Void", "事件视界");
 
     companion object {
         /** 电脑端默认主题是深海鲸歌。 */
@@ -67,7 +72,7 @@ data class SoulPalette(
     val doubleBorderInset: Float,
     val glassRefraction: Float,
 ) {
-    /** 编辑类主题（天青、白昼）：助手消息不用气泡，用菱形标记和发丝线分隔（电脑端 workspace/mod.rs:4804-4886）。 */
+    /** 编辑类主题（天青、白昼；2.6 的视界瓷白不算，它是液态悬浮岛玻璃风格）：助手消息不用气泡，用菱形标记和发丝线分隔（电脑端 workspace/mod.rs:4804-4886）。 */
     val isEditorial: Boolean get() = id == SoulThemeId.Celadon || id == SoulThemeId.Sunlit
 
     /** chip 圆角（电脑端 theme.rs:1211-1225）。 */
@@ -105,6 +110,9 @@ object SoulPalettes {
         SoulThemeId.Astrolabe -> ASTROLABE
         SoulThemeId.Dusk -> DUSK
         SoulThemeId.Starcat -> STARCAT
+        SoulThemeId.P3rReload -> P3R_RELOAD
+        SoulThemeId.HorizonPorcelain -> HORIZON_PORCELAIN
+        SoulThemeId.HorizonVoid -> HORIZON_VOID
     }
 
     val all: List<SoulPalette> get() = SoulThemeId.entries.map(::of)
@@ -211,5 +219,46 @@ object SoulPalettes {
         codeBg = rgb(0x070B1C), codeText = rgb(0xE6ECFF),
         textPrimary = rgb(0xF3F5FF), textSecondary = rgb(0xB8C3E6), textMuted = rgb(0x8F9DC6),
         cardRadius = 16f, borderWidth = 1f, chamfer = null, doubleBorderInset = 3f, glassRefraction = 0.48f,
+    )
+
+    // —— 2.6 新增 ——
+
+    // theme.rs:1218-1270 @5dad624：深钴午夜 + 冰电青 + 绯红印记，非对称战术斜切角
+    private val P3R_RELOAD = SoulPalette(
+        id = SoulThemeId.P3rReload, isLight = false,
+        surface0 = rgb(0x050C1F), surface1 = rgb(0x081538), surface2 = rgb(0x0D1F4F), surface3 = rgb(0x132B69), surface4 = rgb(0x1A3780),
+        bgDeep = rgb(0x020510), bgInput = rgb(0x061029), bgGlass = rgba(8, 21, 56, 198), bgGlassStrong = rgba(8, 21, 56, 228),
+        hairline = rgb(0x2D56A3), borderGlass = rgb(0x244B94), borderGlow = rgba(73, 230, 255, 158),
+        accentPrimary = rgb(0x49E6FF), accentSecondary = rgb(0xAE9DFF), accentHighlight = rgb(0x7AF0FF), accentWarm = rgb(0xFF7AA8),
+        ok = rgb(0x3BE8B0), warn = rgb(0xFFBE55), err = rgb(0xFF7C9A), info = rgb(0x49E6FF), sealRed = rgb(0xFF7C9A),
+        codeBg = rgb(0x040A1A), codeText = rgb(0xE6F4FF),
+        textPrimary = rgb(0xF5FAFF), textSecondary = rgb(0xB6D8FA), textMuted = rgb(0x9AC0EA),
+        cardRadius = 0f, borderWidth = 1.2f, chamfer = Chamfer(0f, 12f, 0f, 12f), doubleBorderInset = 0f, glassRefraction = 0.30f,
+    )
+
+    // theme.rs:1272-1324 @5dad624：浅色瓷白晴空 + 液态悬浮岛
+    private val HORIZON_PORCELAIN = SoulPalette(
+        id = SoulThemeId.HorizonPorcelain, isLight = true,
+        surface0 = rgb(0xF3F7FD), surface1 = rgb(0xFBFDFF), surface2 = rgb(0xEAF0FA), surface3 = rgb(0xDFE9F7), surface4 = rgb(0xFFFFFF),
+        bgDeep = rgb(0xD8E5F6), bgInput = rgb(0xFFFFFF), bgGlass = rgba(255, 255, 255, 198), bgGlassStrong = rgba(255, 255, 255, 232),
+        hairline = rgb(0x98B3DB), borderGlass = rgb(0xB4CAEC), borderGlow = rgba(29, 91, 255, 126),
+        accentPrimary = rgb(0x1646CC), accentSecondary = rgb(0x035E91), accentHighlight = rgb(0x133EB0), accentWarm = rgb(0x964406),
+        ok = rgb(0x046A4C), warn = rgb(0x964406), err = rgb(0xAE1238), info = rgb(0x035E91), sealRed = rgb(0xAE1238),
+        codeBg = rgb(0xEDF3FC), codeText = rgb(0x0D2356),
+        textPrimary = rgb(0x0B1E46), textSecondary = rgb(0x234170), textMuted = rgb(0x3D5B88),
+        cardRadius = 18f, borderWidth = 1f, chamfer = null, doubleBorderInset = 1.5f, glassRefraction = 0.56f,
+    )
+
+    // theme.rs:1326-1378 @5dad624：引力透镜黑洞深空（电脑端的 GLSL 黑洞着色器手机上不做，见 android-port/parity/UI-2.6评估.md）
+    private val HORIZON_VOID = SoulPalette(
+        id = SoulThemeId.HorizonVoid, isLight = false,
+        surface0 = rgb(0x030816), surface1 = rgb(0x091634), surface2 = rgb(0x0F2149), surface3 = rgb(0x162D5E), surface4 = rgb(0x1E3A75),
+        bgDeep = rgb(0x010207), bgInput = rgb(0x050E22), bgGlass = rgba(9, 22, 52, 162), bgGlassStrong = rgba(9, 22, 52, 214),
+        hairline = rgb(0x2E5792), borderGlass = rgb(0x28508A), borderGlow = rgba(145, 212, 255, 146),
+        accentPrimary = rgb(0x38BDF8), accentSecondary = rgb(0xAA9FFF), accentHighlight = rgb(0x6EE7B7), accentWarm = rgb(0xFBBF24),
+        ok = rgb(0x6EE7B7), warn = rgb(0xFBBF24), err = rgb(0xFF8298), info = rgb(0x7DD3FC), sealRed = rgb(0xFF8298),
+        codeBg = rgb(0x040C1E), codeText = rgb(0xE6F4FF),
+        textPrimary = rgb(0xF4F9FF), textSecondary = rgb(0xBFD7F0), textMuted = rgb(0x98BADE),
+        cardRadius = 18f, borderWidth = 1f, chamfer = null, doubleBorderInset = 1.5f, glassRefraction = 0.58f,
     )
 }

@@ -35,6 +35,11 @@ fun SoulThemeId.backdropRes(): Int = when (this) {
     SoulThemeId.Astrolabe -> R.drawable.backdrop_astrolabe_lattice
     SoulThemeId.Dusk -> R.drawable.backdrop_golden_dusk_study
     SoulThemeId.Starcat -> R.drawable.backdrop_gemini_starcat
+    // 2.6：P3R 用自带的 themes/p3r-reload/backdrop.webp；两套 Horizon 的 manifest 是 ambient、没带图，
+    // 照电脑端 v22_shared_backdrop_candidates（theme.rs:703-738 @5dad624）的同族回退：瓷白 → 天青那张，事件视界 → 星穹那张
+    SoulThemeId.P3rReload -> R.drawable.backdrop_p3r_reload
+    SoulThemeId.HorizonPorcelain -> R.drawable.backdrop_neo_celadon_editorial
+    SoulThemeId.HorizonVoid -> R.drawable.backdrop_spatial_astral_study
 }
 
 /**
