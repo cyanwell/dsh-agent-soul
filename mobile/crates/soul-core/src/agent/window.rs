@@ -6,9 +6,8 @@
 //! - 水位：从最后一个 summary 帧起累加每帧 `text` / `args` / `content` / `message` 的估算 token，
 //!   除以窗口（不是除以预算），上限 1.5；按三档水位线定级。
 
-use serde_json::Value;
 
-use super::context::{canonical_json, estimate_tokens};
+
 use crate::session::Frame;
 
 pub const BUDGET_RATIO: f64 = 0.80;
@@ -65,24 +64,10 @@ impl Watermarks {
     }
 }
 
-/// 一帧占多少 token（电脑端 `frameTokens`）：`text`、`args`（按 JSON）、`content`、`message` 都算。
+/// 一帧占多少 token（电脑端 `frameTokens`）：`text`、`args`（按 JSON）、`content`、`message` 都算，
+/// 分段估算口径（期 B 起，同电脑端 `estimateSegmentedTokens`），见 [`crate::compact::frame_tokens`]。
 pub fn frame_tokens(f: &Frame) -> u64 {
-    let mut total = 0;
-    let s = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => canonical_json(other),
-    };
-    for key in ["text", "content", "message"] {
-        let t = s(f.fields.get(key));
-        if !t.is_empty() {
-            total += estimate_tokens(&t);
-        }
-    }
-    if let Some(args) = f.fields.get("args").filter(|a| !a.is_null()) {
-        total += estimate_tokens(&canonical_json(args));
-    }
-    total
+    crate::compact::frame_tokens(f)
 }
 
 /// 水位的原始数据：估算 token、参与估算的帧数、最近一个压缩检查点的 seq。
@@ -109,7 +94,7 @@ pub fn usage_ratio(estimated: u64, window: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
 
     fn frame(seq: u64, kind: &str, fields: Value) -> Frame {
         Frame { seq, t: 0, kind: kind.into(), fields: fields.as_object().cloned().unwrap_or_else(Map::new) }
@@ -156,7 +141,7 @@ mod tests {
         assert_eq!((u.frame_count, u.last_checkpoint_seq), (5, Some(2)));
         let want: u64 = frames[2..7].iter().map(frame_tokens).sum();
         assert_eq!(u.estimated_tokens, want);
-        assert_eq!(frame_tokens(&frames[4]), estimate_tokens("{\"q\":\"x\"}"), "args 按 JSON 算");
+        assert_eq!(frame_tokens(&frames[4]), crate::compact::estimate_segmented_tokens("{\"q\":\"x\"}"), "args 按 JSON 算，分段估算");
         // 续接帧也是 summary：从它开始算（同电脑端），但它不算压缩检查点
         let u2 = window_usage(&frames);
         assert_eq!((u2.frame_count, u2.last_checkpoint_seq), (1, Some(2)));

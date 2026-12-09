@@ -81,6 +81,8 @@ pub(crate) struct Inner {
     pub(crate) platform: Mutex<PlatformStatus>,
     /// S8 自主正在跑回合的会话（与用户回合互斥）。
     pub(crate) s8_busy: Mutex<HashMap<String, CancellationToken>>,
+    /// 正在手动换气（`compact_session`）的会话：这期间不开新回合、不归档删除（FFI 10）。
+    pub(crate) compacting: Mutex<std::collections::HashSet<String>>,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
 }
@@ -100,7 +102,7 @@ impl Inner {
 
     /// 在引擎自己的运行时上跑一个任务。调用方（Kotlin 协程）被取消时，Rust 这边的 future 被丢弃，
     /// 守卫随之触发取消令牌，任务里的网络请求也跟着停下来。
-    async fn run_cancellable<T, F, Fut>(&self, f: F) -> Result<T, SoulError>
+    pub(crate) async fn run_cancellable<T, F, Fut>(&self, f: F) -> Result<T, SoulError>
     where
         T: Send + 'static,
         F: FnOnce(CancellationToken) -> Fut,
@@ -382,6 +384,7 @@ impl SoulEngine {
             activity: Mutex::new(HashMap::new()),
             platform: Mutex::new(PlatformStatus::default()),
             s8_busy: Mutex::new(HashMap::new()),
+            compacting: Mutex::new(std::collections::HashSet::new()),
             heartbeat_lock: tokio::sync::Mutex::new(()),
         };
         *inner.activity.lock().unwrap_or_else(|p| p.into_inner()) = crate::p4::load_activity(&inner.paths);

@@ -198,3 +198,61 @@ fn reasoning_passback_and_context_vitals() {
     engine.archive_session(sid.clone()).unwrap();
     assert_eq!(engine.context_vitals(sid).unwrap().estimated_tokens, est);
 }
+
+/// FFI 10：手动换气。规则版不联网；用模型时模型回的不是 JSON 就退回规则版；帧太少不算错；会话不存在报 NotFound。
+#[test]
+fn compact_session_manual() {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    // 检查点填写请求里有「会话检查点语义提炼」：回一段不是 JSON 的话；其余请求正常回答
+    let srv = rt.block_on(mock::start(|c, _| {
+        if String::from_utf8_lossy(&c.body).contains("会话检查点语义提炼") { mock::sse_text(&["这不是 JSON"]) } else { mock::sse_text(&["好的，记下了。"]) }
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    engine
+        .save_provider(ProviderInput {
+            id: "mock-local".into(),
+            name: "本机模拟".into(),
+            protocol: "openai".into(),
+            base_url: format!("{}/v1", srv.url),
+            model: Some("mock-model".into()),
+            models: None,
+            api_key: None,
+        })
+        .unwrap();
+    engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
+    let sid = engine.create_session(Some("换气".into())).unwrap().session_id;
+    assert!(matches!(rt.block_on(engine.compact_session("s_nope".into(), false)), Err(SoulError::NotFound { .. })));
+    // 只有一问一答：帧太少，不压，也不报错
+    engine.start_turn(sid.clone(), UserInput { text: "第一句".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    wait_idle(&engine);
+    let r = rt.block_on(engine.compact_session(sid.clone(), false)).unwrap();
+    assert_eq!((r.compacted, r.reason.as_str()), (false, "below-min-frames"));
+    for i in 0..8 {
+        engine.start_turn(sid.clone(), UserInput { text: format!("第 {i} 件事：决定先把渲染管线修好"), images: vec![] }, Arc::new(Quiet)).unwrap();
+        wait_idle(&engine);
+    }
+    // 规则版
+    let r = rt.block_on(engine.compact_session(sid.clone(), false)).unwrap();
+    assert!(r.compacted && !r.used_model && r.degrade_reason.is_none(), "{r:?}");
+    assert_eq!(r.reason, "manual-lung-huanqi");
+    let seq = r.summary_seq.unwrap();
+    let page = engine.frames(sid.clone(), None, 200).unwrap();
+    let cp = page.frames.iter().find(|f| f.seq == seq).unwrap();
+    assert_eq!((cp.kind.as_str(), cp.sub_kind.as_deref()), ("summary", Some("native-checkpoint")));
+    assert!(cp.text.contains("会话检查点") && cp.text.contains("【时间-事件轴】"), "{}", cp.text);
+    assert!(page.frames.iter().any(|f| f.kind == "event" && f.sub_kind.as_deref() == Some("huanqi-native-compact")));
+    assert_eq!(engine.context_vitals(sid.clone()).unwrap().last_checkpoint_seq, Some(seq));
+    // 用模型：回的不是 JSON → 退回规则版，照样压缩
+    for i in 0..6 {
+        engine.start_turn(sid.clone(), UserInput { text: format!("后来又聊了第 {i} 件"), images: vec![] }, Arc::new(Quiet)).unwrap();
+        wait_idle(&engine);
+    }
+    let r = rt.block_on(engine.compact_session(sid.clone(), true)).unwrap();
+    assert!(r.compacted && !r.used_model, "{r:?}");
+    assert_eq!((r.reason.as_str(), r.degrade_reason.as_deref()), ("manual-compact", Some("invalid-json")));
+    assert!(srv.bodies().iter().any(|b| b.to_string().contains("会话检查点语义提炼")), "确实问过模型");
+    // 换气期间登记的占用已经放开：可以接着发消息
+    engine.start_turn(sid.clone(), UserInput { text: "接着聊".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    wait_idle(&engine);
+}

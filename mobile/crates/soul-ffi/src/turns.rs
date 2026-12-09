@@ -180,6 +180,10 @@ impl SoulEngine {
             return Err(SoulError::busy("TURN_ACTIVE", "灵魂正在这个会话里自主做事，等它结束再发"));
         }
         let mut turns = lock(&inner.turns);
+        // 先拿 turns 锁再查换气：compact_session 也是在 turns 锁里登记的，两边不会同时放行
+        if lock(&inner.compacting).contains(sid) {
+            return Err(SoulError::busy("TURN_ACTIVE", "这个会话正在换气，等它结束再发"));
+        }
         if turns.values().any(|t| t.session_id == sid) {
             return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
         }

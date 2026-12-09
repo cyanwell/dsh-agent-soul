@@ -24,9 +24,12 @@ fn io_err(e: impl std::fmt::Display) -> SoulError {
     SoulError::Io { detail: e.to_string() }
 }
 
-fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
+pub(crate) fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
     if lock(&inner.turns).values().any(|t| t.session_id == sid) || lock(&inner.s8_busy).contains_key(sid) {
         return Err(SoulError::busy("TURN_ACTIVE", "这个会话有回合在跑，等它结束再操作"));
+    }
+    if lock(&inner.compacting).contains(sid) {
+        return Err(SoulError::busy("TURN_ACTIVE", "这个会话正在换气，等它结束再操作"));
     }
     Ok(())
 }

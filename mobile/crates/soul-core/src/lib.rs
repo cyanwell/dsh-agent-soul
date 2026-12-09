@@ -16,6 +16,7 @@ pub mod autonomy;
 pub mod capabilities;
 pub mod capability;
 pub mod clock;
+pub mod compact;
 pub mod components;
 pub mod config;
 pub mod continuity;

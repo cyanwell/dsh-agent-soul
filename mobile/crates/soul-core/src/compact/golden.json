@@ -1,0 +1,848 @@
+{
+ "scenarios": {
+  "A": {
+   "summary": {
+    "seq": 11,
+    "t": 1796705110000,
+    "type": "summary",
+    "text": "> ⛬ 会话检查点（内嵌 Harness 检查点摘要 · 原因：manual-compact · 生成于 2026-12-08 12:45 · 覆盖 v4log:s_0123456789abcdef#seq=2-8）\n> 时间均为绝对时间（UTC+8）；判断“多久以前”请以包尾里的当前时间换算。\n\n【时间-事件轴】\n  12-08 09:00–09:03    T1 webgpu·排查·渲染  [完成] 排查 WebGPU 渲染报错  v4log:s_0123456789abcdef#seq=2-6\n  —— 间隔约 3 小时 ——\n  12-08 12:30–12:31    T1 webgpu·排查·渲染  [互动/情绪] 好累，某次先到这里吧  v4log:s_0123456789abcdef#seq=7-8\n\n【线索现状】\n  T1（已结）webgpu·排查·渲染：排查 WebGPU 渲染报错  自 12-08 09:03 起\n\n【工具与事实证据】\n  · shell ×1（成功 1 / 失败 0）\n\n【未决与下一步】\n  · T1 (seq=2)：排查 WebGPU 渲染报错\n  · 下方紧接未压缩热尾（自 seq=9 起），请无缝延续当前任务。\n\n【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 v4log:s_0123456789abcdef#seq=2-8）。",
+    "kind": "native-checkpoint",
+    "format": "thread-timeline-v1",
+    "reason": "manual-compact",
+    "coveredFromSeq": 2,
+    "coveredToSeq": 8,
+    "coveredEndMs": 1796704280000,
+    "tailStartSeq": 9,
+    "compactedFrames": 7,
+    "keptTailFrames": 2,
+    "beforeTokens": 66,
+    "afterTokens": 288,
+    "savedTokens": 0,
+    "ptr": "v4log:s_0123456789abcdef#seq=2-8",
+    "timelineState": {
+     "version": 1,
+     "format": "thread-timeline-v1",
+     "sessionId": "s_0123456789abcdef",
+     "reason": "manual-compact",
+     "generatedAtMs": 1796705110000,
+     "tzOffsetMinutes": 480,
+     "gapMs": 7200000,
+     "keepRelational": true,
+     "coveredFromSeq": 2,
+     "coveredToSeq": 8,
+     "tailStartSeq": 9,
+     "coveredStartMs": 1796691605000,
+     "coveredEndMs": 1796704280000,
+     "activeThreadId": "T1",
+     "threads": [
+      {
+       "threadId": "T1",
+       "title": "webgpu·排查·渲染",
+       "titleLockedByModel": false,
+       "status": "closed",
+       "weight": 0.5514,
+       "lastMilestoneWeight": 0.5514,
+       "state": "排查 WebGPU 渲染报错",
+       "stateUpdatedAt": 1796691820000,
+       "stateHistory": [],
+       "lastActivityAt": 1796704860000
+      }
+     ],
+     "events": [
+      {
+       "episodeId": "E1",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796691605000,
+       "tEnd": 1796691820000,
+       "seqFrom": 2,
+       "seqTo": 6,
+       "medoidSeq": 2,
+       "kind": "完成",
+       "decider": null,
+       "fact": "排查 WebGPU 渲染报错",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E2",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796704200000,
+       "tEnd": 1796704280000,
+       "seqFrom": 7,
+       "seqTo": 8,
+       "medoidSeq": 7,
+       "kind": "互动/情绪",
+       "decider": null,
+       "fact": "好累，某次先到这里吧",
+       "relation": "好累，某次先到这里吧",
+       "mergedCount": 0,
+       "inherited": false
+      }
+     ],
+     "flips": [],
+     "openItems": [
+      {
+       "threadId": "T1",
+       "text": "排查 WebGPU 渲染报错",
+       "seq": 2
+      }
+     ],
+     "nextSteps": [],
+     "toolStats": {
+      "totalCalls": 1,
+      "byTool": [
+       {
+        "name": "shell",
+        "calls": 1,
+        "ok": 1,
+        "fail": 0
+       }
+      ]
+     },
+     "modelFillMeta": {
+      "usedModel": false,
+      "degraded": false,
+      "degradeReason": null,
+      "rejectedFields": 0,
+      "rejectedDetails": []
+     }
+    },
+    "createdAt": "2026-12-08T04:45:10.000Z"
+   },
+   "event": {
+    "seq": 12,
+    "t": 1796705110000,
+    "type": "event",
+    "kind": "huanqi-native-compact",
+    "reason": "manual-compact",
+    "format": "thread-timeline-v1",
+    "summarySeq": 11,
+    "coveredFromSeq": 2,
+    "coveredToSeq": 8,
+    "tailStartSeq": 9,
+    "compactedFrames": 7,
+    "keptTailFrames": 2,
+    "beforeTokens": 66,
+    "afterTokens": 288,
+    "savedTokens": 0,
+    "ptr": "v4log:s_0123456789abcdef#seq=2-8",
+    "telemetry": {
+     "format": "thread-timeline-v1",
+     "threadCount": 1,
+     "eventCount": 2,
+     "flipCount": 0,
+     "usedModel": false,
+     "degraded": false,
+     "degradeReason": null,
+     "rejectedFields": 0,
+     "summaryTokens": 269
+    },
+    "text": "[换气检查点压缩] reason=manual-compact 压缩 7 帧 (v4log:s_0123456789abcdef#seq=2-8)，节省约 0 tokens，检查点 seq=11"
+   },
+   "sidecar": "{\"version\":1,\"sessionId\":\"s_0123456789abcdef\",\"lastSeq\":10,\"nextThreadNum\":2,\"nextEpisodeNum\":4,\"activeThreadId\":\"T1\",\"lastRoutedThreadId\":\"__candidate__\",\"updatedAt\":1796705110000,\"threads\":[{\"threadId\":\"T1\",\"title\":\"webgpu·排查·渲染\",\"titleLockedByModel\":false,\"status\":\"active\",\"weight\":0.5514,\"lastMilestoneWeight\":0.36,\"state\":\"\",\"stateUpdatedAt\":1796691605000,\"stateHistory\":[],\"centroid\":null,\"centroidCount\":0,\"topicBag\":{\"排查\":3,\"渲染\":3,\"webgpu\":2,\"报错\":2,\"染报\":2,\"wgpu\":2,\"定位\":2,\"到根\":2,\"根因\":2,\"版本\":2,\"不兼\":2,\"兼容\":2,\"升级\":2,\"级到\":2,\"位到\":2,\"本不\":2,\"要升\":2,\"已修\":2,\"修复\":2,\"测试\":2,\"全部\":2,\"部通\":2,\"试全\":2,\"好累\":1,\"先到\":1,\"天先\":1,\"辛苦\":1,\"早点\":1,\"休息\":1,\"点休\":1,\"性能\":1,\"天继\":1,\"续排\":1,\"查渲\":1,\"染性\":1,\"收到\":1},\"entities\":[\"dom:webgpu\",\"dom:wgpu\"],\"lastActivityAt\":1796704860000,\"lastSeq\":10,\"episodes\":[{\"episodeId\":\"E1\",\"threadId\":\"T1\",\"tStart\":1796691605000,\"tEnd\":1796691820000,\"seqFrom\":2,\"seqTo\":6,\"medoidSeq\":2,\"medoidText\":\"帮我排查 WebGPU 渲染报错\",\"medoidRole\":\"user\",\"frameCount\":3,\"toolNames\":[\"shell\"],\"_samples\":[{\"seq\":2,\"t\":1796691605000,\"role\":\"user\",\"cleanText\":\"帮我排查 WebGPU 渲染报错\",\"terms\":[\"webgpu\",\"排查\",\"渲染\",\"报错\",\"染报\"]},{\"seq\":3,\"t\":1796691670000,\"role\":\"assistant\",\"cleanText\":\"定位到根因是 wgpu 版本不兼容，需要升级到 0.20。\",\"terms\":[\"wgpu\",\"定位\",\"到根\",\"根因\",\"版本\",\"不兼\",\"兼容\",\"升级\",\"级到\",\"位到\",\"本不\",\"要升\"]},{\"seq\":6,\"t\":1796691820000,\"role\":\"assistant\",\"cleanText\":\"已修复，测试全部通过。\",\"terms\":[\"已修\",\"修复\",\"测试\",\"全部\",\"部通\",\"试全\"]}]},{\"episodeId\":\"E2\",\"threadId\":\"T1\",\"tStart\":1796704200000,\"tEnd\":1796704280000,\"seqFrom\":7,\"seqTo\":8,\"medoidSeq\":7,\"medoidText\":\"好累，今天先到这里吧\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":7,\"t\":1796704200000,\"role\":\"user\",\"cleanText\":\"好累，今天先到这里吧\",\"terms\":[\"好累\",\"先到\",\"天先\"]},{\"seq\":8,\"t\":1796704280000,\"role\":\"assistant\",\"cleanText\":\"辛苦了，早点休息。\",\"terms\":[\"辛苦\",\"早点\",\"休息\",\"点休\"]}]},{\"episodeId\":\"E3\",\"threadId\":\"T1\",\"tStart\":1796704800000,\"tEnd\":1796704860000,\"seqFrom\":9,\"seqTo\":10,\"medoidSeq\":9,\"medoidText\":\"明天继续排查渲染性能\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":9,\"t\":1796704800000,\"role\":\"user\",\"cleanText\":\"明天继续排查渲染性能\",\"terms\":[\"排查\",\"渲染\",\"性能\",\"天继\",\"续排\",\"查渲\",\"染性\"]},{\"seq\":10,\"t\":1796704860000,\"role\":\"assistant\",\"cleanText\":\"收到，届时从着色器编译耗时查起。\",\"terms\":[\"收到\",\"届时\",\"时从\",\"色器\",\"编译\",\"耗时\",\"查起\",\"器编\",\"译耗\",\"时查\"]}]}]}],\"candidates\":[]}"
+  },
+  "B": {
+   "summary": {
+    "seq": 21,
+    "t": 1796720000000,
+    "type": "summary",
+    "text": "> ⛬ 会话检查点（内嵌 Harness 检查点摘要 · 原因：watermark · 生成于 2026-12-08 16:53 · 覆盖 v4log:s_0123456789abcdef#seq=2-18）\n> 时间均为绝对时间（UTC+8）；判断“多久以前”请以包尾里的当前时间换算。\n\n【时间-事件轴】\n  12-08 09:00–09:03    T1 webgpu·排查·渲染  [完成] 排查 WebGPU 渲染报错  v4log:s_0123456789abcdef#seq=2-6\n  —— 间隔约 3 小时 ——\n  12-08 12:30–12:31    T1 webgpu·排查·渲染  [互动/情绪] 好累，某次先到这里吧  v4log:s_0123456789abcdef#seq=7-8\n  12-08 12:40–12:41    T1 webgpu·排查·渲染  [发现] 某次继续排查渲染性能  v4log:s_0123456789abcdef#seq=9-10\n  12-08 12:46–12:47    T1 webgpu·排查·渲染  [决定·助手] 继续排查渲染性能，先看着色器编译耗时  v4log:s_0123456789abcdef#seq=13-14\n  12-08 12:50–12:51    T1 webgpu·排查·渲染  [决定·用户] 就按这个方案，记得写进 README.md  v4log:s_0123456789abcdef#seq=17-18\n\n【线索现状】\n  T1（活跃）webgpu·排查·渲染：就按这个方案，记得写进 README.md  自 12-08 12:51 起\n\n【工具与事实证据】\n  · shell ×1（成功 0 / 失败 1）\n\n【未决与下一步】\n  · 下方紧接未压缩热尾（自 seq=19 起），请无缝延续当前任务。\n\n【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 v4log:s_0123456789abcdef#seq=2-18）。",
+    "kind": "native-checkpoint",
+    "format": "thread-timeline-v1",
+    "reason": "watermark",
+    "coveredFromSeq": 2,
+    "coveredToSeq": 18,
+    "coveredEndMs": 1796705460000,
+    "tailStartSeq": 19,
+    "compactedFrames": 9,
+    "keptTailFrames": 2,
+    "beforeTokens": 369,
+    "afterTokens": 392,
+    "savedTokens": 0,
+    "ptr": "v4log:s_0123456789abcdef#seq=2-18",
+    "timelineState": {
+     "version": 1,
+     "format": "thread-timeline-v1",
+     "sessionId": "s_0123456789abcdef",
+     "reason": "watermark",
+     "generatedAtMs": 1796720000000,
+     "tzOffsetMinutes": 480,
+     "gapMs": 7200000,
+     "keepRelational": true,
+     "coveredFromSeq": 2,
+     "coveredToSeq": 18,
+     "tailStartSeq": 19,
+     "coveredStartMs": 1796691605000,
+     "coveredEndMs": 1796705460000,
+     "activeThreadId": "T1",
+     "threads": [
+      {
+       "threadId": "T1",
+       "title": "webgpu·排查·渲染",
+       "titleLockedByModel": false,
+       "status": "active",
+       "weight": 0.6464,
+       "lastMilestoneWeight": 0.6464,
+       "state": "就按这个方案，记得写进 README.md",
+       "stateUpdatedAt": 1796705460000,
+       "stateHistory": [
+        {
+         "text": "排查 WebGPU 渲染报错",
+         "validFrom": 1796691820000,
+         "validUntil": 1796705260000,
+         "reason": "决定",
+         "ptr": "v4log:s_0123456789abcdef#seq=13"
+        },
+        {
+         "text": "继续排查渲染性能，先看着色器编译耗时",
+         "validFrom": 1796705260000,
+         "validUntil": 1796705460000,
+         "reason": "决定",
+         "ptr": "v4log:s_0123456789abcdef#seq=17"
+        }
+       ],
+       "lastActivityAt": 1796712060000
+      }
+     ],
+     "events": [
+      {
+       "episodeId": "E1",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796691605000,
+       "tEnd": 1796691820000,
+       "seqFrom": 2,
+       "seqTo": 6,
+       "medoidSeq": 2,
+       "kind": "完成",
+       "decider": null,
+       "fact": "排查 WebGPU 渲染报错",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E2",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796704200000,
+       "tEnd": 1796704280000,
+       "seqFrom": 7,
+       "seqTo": 8,
+       "medoidSeq": 7,
+       "kind": "互动/情绪",
+       "decider": null,
+       "fact": "好累，某次先到这里吧",
+       "relation": "好累，某次先到这里吧",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E3",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796704800000,
+       "tEnd": 1796704860000,
+       "seqFrom": 9,
+       "seqTo": 10,
+       "medoidSeq": 9,
+       "kind": "发现",
+       "decider": null,
+       "fact": "某次继续排查渲染性能",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E4",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796705200000,
+       "tEnd": 1796705260000,
+       "seqFrom": 13,
+       "seqTo": 14,
+       "medoidSeq": 13,
+       "kind": "决定",
+       "decider": "助手",
+       "fact": "继续排查渲染性能，先看着色器编译耗时",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E5",
+       "threadId": "T1",
+       "threadTitle": "webgpu·排查·渲染",
+       "tier": "L0",
+       "tStart": 1796705400000,
+       "tEnd": 1796705460000,
+       "seqFrom": 17,
+       "seqTo": 18,
+       "medoidSeq": 17,
+       "kind": "决定",
+       "decider": "用户",
+       "fact": "就按这个方案，记得写进 README.md",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      }
+     ],
+     "flips": [],
+     "openItems": [],
+     "nextSteps": [],
+     "toolStats": {
+      "totalCalls": 1,
+      "byTool": [
+       {
+        "name": "shell",
+        "calls": 1,
+        "ok": 0,
+        "fail": 1
+       }
+      ]
+     },
+     "modelFillMeta": {
+      "usedModel": false,
+      "degraded": false,
+      "degradeReason": null,
+      "rejectedFields": 0,
+      "rejectedDetails": []
+     }
+    },
+    "createdAt": "2026-12-08T08:53:20.000Z"
+   },
+   "event": {
+    "seq": 22,
+    "t": 1796720000000,
+    "type": "event",
+    "kind": "huanqi-native-compact",
+    "reason": "watermark",
+    "format": "thread-timeline-v1",
+    "summarySeq": 21,
+    "coveredFromSeq": 2,
+    "coveredToSeq": 18,
+    "tailStartSeq": 19,
+    "compactedFrames": 9,
+    "keptTailFrames": 2,
+    "beforeTokens": 369,
+    "afterTokens": 392,
+    "savedTokens": 0,
+    "ptr": "v4log:s_0123456789abcdef#seq=2-18",
+    "telemetry": {
+     "format": "thread-timeline-v1",
+     "threadCount": 1,
+     "eventCount": 5,
+     "flipCount": 0,
+     "usedModel": false,
+     "degraded": false,
+     "degradeReason": null,
+     "rejectedFields": 0,
+     "summaryTokens": 375
+    },
+    "text": "[换气检查点压缩] reason=watermark 压缩 9 帧 (v4log:s_0123456789abcdef#seq=2-18)，节省约 0 tokens，检查点 seq=21"
+   },
+   "sidecar": "{\"version\":1,\"sessionId\":\"s_0123456789abcdef\",\"lastSeq\":20,\"nextThreadNum\":2,\"nextEpisodeNum\":7,\"activeThreadId\":\"T1\",\"lastRoutedThreadId\":\"__candidate__\",\"updatedAt\":1796720000000,\"threads\":[{\"threadId\":\"T1\",\"title\":\"webgpu·排查·渲染\",\"titleLockedByModel\":false,\"status\":\"active\",\"weight\":0.6464,\"lastMilestoneWeight\":0.36,\"state\":\"\",\"stateUpdatedAt\":1796691605000,\"stateHistory\":[],\"centroid\":null,\"centroidCount\":0,\"topicBag\":{\"排查\":4,\"渲染\":4,\"性能\":3,\"webgpu\":2,\"报错\":2,\"染报\":2,\"wgpu\":2,\"定位\":2,\"到根\":2,\"根因\":2,\"版本\":2,\"不兼\":2,\"兼容\":2,\"升级\":2,\"级到\":2,\"位到\":2,\"本不\":2,\"要升\":2,\"已修\":2,\"修复\":2,\"测试\":2,\"全部\":2,\"部通\":2,\"试全\":2,\"续排\":2,\"查渲\":2,\"染性\":2,\"收到\":2,\"好累\":1,\"先到\":1,\"天先\":1,\"辛苦\":1,\"早点\":1,\"休息\":1,\"点休\":1,\"天继\":1},\"entities\":[\"dom:webgpu\",\"dom:wgpu\",\"file:pipeline_cache.rs\",\"file:render/pipeline.rs\"],\"lastActivityAt\":1796712060000,\"lastSeq\":20,\"episodes\":[{\"episodeId\":\"E1\",\"threadId\":\"T1\",\"tStart\":1796691605000,\"tEnd\":1796691820000,\"seqFrom\":2,\"seqTo\":6,\"medoidSeq\":2,\"medoidText\":\"帮我排查 WebGPU 渲染报错\",\"medoidRole\":\"user\",\"frameCount\":3,\"toolNames\":[\"shell\"],\"_samples\":[{\"seq\":2,\"t\":1796691605000,\"role\":\"user\",\"cleanText\":\"帮我排查 WebGPU 渲染报错\",\"terms\":[\"webgpu\",\"排查\",\"渲染\",\"报错\",\"染报\"]},{\"seq\":3,\"t\":1796691670000,\"role\":\"assistant\",\"cleanText\":\"定位到根因是 wgpu 版本不兼容，需要升级到 0.20。\",\"terms\":[\"wgpu\",\"定位\",\"到根\",\"根因\",\"版本\",\"不兼\",\"兼容\",\"升级\",\"级到\",\"位到\",\"本不\",\"要升\"]},{\"seq\":6,\"t\":1796691820000,\"role\":\"assistant\",\"cleanText\":\"已修复，测试全部通过。\",\"terms\":[\"已修\",\"修复\",\"测试\",\"全部\",\"部通\",\"试全\"]}]},{\"episodeId\":\"E2\",\"threadId\":\"T1\",\"tStart\":1796704200000,\"tEnd\":1796704280000,\"seqFrom\":7,\"seqTo\":8,\"medoidSeq\":7,\"medoidText\":\"好累，今天先到这里吧\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":7,\"t\":1796704200000,\"role\":\"user\",\"cleanText\":\"好累，今天先到这里吧\",\"terms\":[\"好累\",\"先到\",\"天先\"]},{\"seq\":8,\"t\":1796704280000,\"role\":\"assistant\",\"cleanText\":\"辛苦了，早点休息。\",\"terms\":[\"辛苦\",\"早点\",\"休息\",\"点休\"]}]},{\"episodeId\":\"E3\",\"threadId\":\"T1\",\"tStart\":1796704800000,\"tEnd\":1796704860000,\"seqFrom\":9,\"seqTo\":10,\"medoidSeq\":9,\"medoidText\":\"明天继续排查渲染性能\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":9,\"t\":1796704800000,\"role\":\"user\",\"cleanText\":\"明天继续排查渲染性能\",\"terms\":[\"排查\",\"渲染\",\"性能\",\"天继\",\"续排\",\"查渲\",\"染性\"]},{\"seq\":10,\"t\":1796704860000,\"role\":\"assistant\",\"cleanText\":\"收到，届时从着色器编译耗时查起。\",\"terms\":[\"收到\",\"届时\",\"时从\",\"色器\",\"编译\",\"耗时\",\"查起\",\"器编\",\"译耗\",\"时查\"]}]},{\"episodeId\":\"E4\",\"threadId\":\"T1\",\"tStart\":1796705200000,\"tEnd\":1796705260000,\"seqFrom\":13,\"seqTo\":14,\"medoidSeq\":13,\"medoidText\":\"继续排查渲染性能，先看着色器编译耗时\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[\"shell\"],\"_samples\":[{\"seq\":13,\"t\":1796705200000,\"role\":\"user\",\"cleanText\":\"继续排查渲染性能，先看着色器编译耗时\",\"terms\":[\"排查\",\"渲染\",\"性能\",\"先看\",\"色器\",\"编译\",\"耗时\",\"续排\",\"查渲\",\"染性\",\"器编\",\"译耗\"]},{\"seq\":14,\"t\":1796705260000,\"role\":\"assistant\",\"cleanText\":\"实测着色器编译占 70%，决定改用管线缓存。\",\"terms\":[\"实测\",\"色器\",\"编译\",\"译占\",\"决定\",\"改用\",\"管线\",\"缓存\",\"器编\",\"定改\",\"用管\",\"线缓\"]}]},{\"episodeId\":\"E5\",\"threadId\":\"T1\",\"tStart\":1796705400000,\"tEnd\":1796705460000,\"seqFrom\":17,\"seqTo\":18,\"medoidSeq\":17,\"medoidText\":\"好的，就按这个方案，记得写进 README.md\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":17,\"t\":1796705400000,\"role\":\"user\",\"cleanText\":\"好的，就按这个方案，记得写进 README.md\",\"terms\":[\"readme\",\"md\",\"个方\",\"方案\",\"记得\",\"写进\",\"得写\"]},{\"seq\":18,\"t\":1796705460000,\"role\":\"assistant\",\"cleanText\":\"收到，已提交 pipeline_cache.rs 改动。\",\"terms\":[\"pipeline_cache\",\"rs\",\"收到\",\"已提\",\"提交\",\"改动\"]}]},{\"episodeId\":\"E6\",\"threadId\":\"T1\",\"tStart\":1796712000000,\"tEnd\":1796712060000,\"seqFrom\":19,\"seqTo\":20,\"medoidSeq\":19,\"medoidText\":\"下午3点再看看 src/render/pipeline.rs 的性能\",\"medoidRole\":\"user\",\"frameCount\":2,\"toolNames\":[],\"_samples\":[{\"seq\":19,\"t\":1796712000000,\"role\":\"user\",\"cleanText\":\"下午3点再看看 src/render/pipeline.rs 的性能\",\"terms\":[\"src\",\"render\",\"pipeline\",\"rs\",\"下午\",\"点再\",\"性能\",\"再看\"]},{\"seq\":20,\"t\":1796712060000,\"role\":\"assistant\",\"cleanText\":\"好的。\",\"terms\":[]}]}]}],\"candidates\":[]}"
+  },
+  "C": {
+   "summary": {
+    "seq": 49,
+    "t": 1796700000000,
+    "type": "summary",
+    "text": "> ⛬ 会话检查点（内嵌 Harness 检查点摘要 · 原因：manual · 生成于 2026-12-08 11:20 · 覆盖 v4log:s_00000000000000cc#seq=1-39）\n> 时间均为绝对时间（UTC+8）；判断“多久以前”请以包尾里的当前时间换算。\n\n【时间-事件轴】\n  12-07 07:33–14:14    T2 sqlite·定位·到原  [完成] 优化 sqlite 索引查询性能 第9步（另 5 件）  v4log:s_00000000000000cc#seq=1-22\n  12-07 14:53–15:34    T1 webgpu·定位·到原  [完成] 排查 WebGPU 着色器编译报错 第12步  v4log:s_00000000000000cc#seq=23-26\n                       · 互动：好累，想聊聊天 第11步\n  12-07 16:13–16:54    T2 sqlite·定位·到原  [发现] 优化 sqlite 索引查询性能 第13步  v4log:s_00000000000000cc#seq=27-30\n  12-07 17:33–18:14    T1 webgpu·定位·到原  [完成] 排查 WebGPU 着色器编译报错 第16步  v4log:s_00000000000000cc#seq=31-34\n                       · 互动：好累，想聊聊天 第15步\n  12-07 18:53–19:34    T2 sqlite·定位·到原  [完成] 优化 sqlite 索引查询性能 第17步  v4log:s_00000000000000cc#seq=35-38\n  12-07 20:13          T1 webgpu·定位·到原  [互动/情绪] 好累，想聊聊天 第19步  v4log:s_00000000000000cc#seq=39\n\n【线索现状】\n  T1（已结）webgpu·定位·到原：排查 WebGPU 着色器编译报错 第16步  自 12-07 18:14 起\n  T2（已结）sqlite·定位·到原：优化 sqlite 索引查询性能 第17步  自 12-07 19:34 起\n\n【工具与事实证据】\n  · 本段未执行工具调用（其中表述仅属讨论，未经工具实证）。\n\n【未决与下一步】\n  · T1 (seq=17)：排查 WebGPU 着色器编译报错 第8步\n  · T1 (seq=25)：排查 WebGPU 着色器编译报错 第12步\n  · T1 (seq=33)：排查 WebGPU 着色器编译报错 第16步\n  · 下方紧接未压缩热尾（自 seq=40 起），请无缝延续当前任务。\n\n【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 v4log:s_00000000000000cc#seq=1-39）。",
+    "kind": "native-checkpoint",
+    "format": "thread-timeline-v1",
+    "reason": "manual",
+    "coveredFromSeq": 1,
+    "coveredToSeq": 39,
+    "coveredEndMs": 1796645600000,
+    "tailStartSeq": 40,
+    "compactedFrames": 39,
+    "keptTailFrames": 9,
+    "beforeTokens": 487,
+    "afterTokens": 614,
+    "savedTokens": 0,
+    "ptr": "v4log:s_00000000000000cc#seq=1-39",
+    "timelineState": {
+     "version": 1,
+     "format": "thread-timeline-v1",
+     "sessionId": "s_00000000000000cc",
+     "reason": "manual",
+     "generatedAtMs": 1796700000000,
+     "tzOffsetMinutes": 480,
+     "gapMs": 7200000,
+     "keepRelational": true,
+     "coveredFromSeq": 1,
+     "coveredToSeq": 39,
+     "tailStartSeq": 40,
+     "coveredStartMs": 1796600000000,
+     "coveredEndMs": 1796645600000,
+     "activeThreadId": "T1",
+     "threads": [
+      {
+       "threadId": "T1",
+       "title": "webgpu·定位·到原",
+       "titleLockedByModel": false,
+       "status": "closed",
+       "weight": 0.4995,
+       "lastMilestoneWeight": 0.4995,
+       "state": "排查 WebGPU 着色器编译报错 第16步",
+       "stateUpdatedAt": 1796638460000,
+       "stateHistory": [
+        {
+         "text": "排查 WebGPU 着色器编译报错 第0步",
+         "validFrom": 1796600060000,
+         "validUntil": 1796609660000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=9"
+        },
+        {
+         "text": "排查 WebGPU 着色器编译报错 第4步",
+         "validFrom": 1796609660000,
+         "validUntil": 1796628860000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=25"
+        },
+        {
+         "text": "排查 WebGPU 着色器编译报错 第12步",
+         "validFrom": 1796628860000,
+         "validUntil": 1796638460000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=33"
+        }
+       ],
+       "lastActivityAt": 1796655260000
+      },
+      {
+       "threadId": "T2",
+       "title": "sqlite·定位·到原",
+       "titleLockedByModel": false,
+       "status": "closed",
+       "weight": 0.1091,
+       "lastMilestoneWeight": 0.1091,
+       "state": "优化 sqlite 索引查询性能 第17步",
+       "stateUpdatedAt": 1796643260000,
+       "stateHistory": [
+        {
+         "text": "优化 sqlite 索引查询性能 第1步",
+         "validFrom": 1796604860000,
+         "validUntil": 1796614460000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=11"
+        },
+        {
+         "text": "优化 sqlite 索引查询性能 第5步",
+         "validFrom": 1796614460000,
+         "validUntil": 1796624060000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=19"
+        },
+        {
+         "text": "优化 sqlite 索引查询性能 第9步",
+         "validFrom": 1796624060000,
+         "validUntil": 1796643260000,
+         "reason": "完成",
+         "ptr": "v4log:s_00000000000000cc#seq=35"
+        }
+       ],
+       "lastActivityAt": 1796652860000
+      }
+     ],
+     "events": [
+      {
+       "episodeId": "E6",
+       "threadId": "T2",
+       "threadTitle": "sqlite·定位·到原",
+       "tier": "L2",
+       "tStart": 1796600000000,
+       "tEnd": 1796624060000,
+       "seqFrom": 1,
+       "seqTo": 22,
+       "medoidSeq": 19,
+       "kind": "完成",
+       "decider": null,
+       "fact": "优化 sqlite 索引查询性能 第9步",
+       "relation": "",
+       "mergedCount": 5,
+       "inherited": true
+      },
+      {
+       "episodeId": "E7",
+       "threadId": "T1",
+       "threadTitle": "webgpu·定位·到原",
+       "tier": "L2",
+       "tStart": 1796626400000,
+       "tEnd": 1796628860000,
+       "seqFrom": 23,
+       "seqTo": 26,
+       "medoidSeq": 25,
+       "kind": "完成",
+       "decider": null,
+       "fact": "排查 WebGPU 着色器编译报错 第12步",
+       "relation": "好累，想聊聊天 第11步",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E8",
+       "threadId": "T2",
+       "threadTitle": "sqlite·定位·到原",
+       "tier": "L2",
+       "tStart": 1796631200000,
+       "tEnd": 1796633660000,
+       "seqFrom": 27,
+       "seqTo": 30,
+       "medoidSeq": 27,
+       "kind": "发现",
+       "decider": null,
+       "fact": "优化 sqlite 索引查询性能 第13步",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E9",
+       "threadId": "T1",
+       "threadTitle": "webgpu·定位·到原",
+       "tier": "L2",
+       "tStart": 1796636000000,
+       "tEnd": 1796638460000,
+       "seqFrom": 31,
+       "seqTo": 34,
+       "medoidSeq": 33,
+       "kind": "完成",
+       "decider": null,
+       "fact": "排查 WebGPU 着色器编译报错 第16步",
+       "relation": "好累，想聊聊天 第15步",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E10",
+       "threadId": "T2",
+       "threadTitle": "sqlite·定位·到原",
+       "tier": "L2",
+       "tStart": 1796640800000,
+       "tEnd": 1796643260000,
+       "seqFrom": 35,
+       "seqTo": 38,
+       "medoidSeq": 35,
+       "kind": "完成",
+       "decider": null,
+       "fact": "优化 sqlite 索引查询性能 第17步",
+       "relation": "",
+       "mergedCount": 0,
+       "inherited": false
+      },
+      {
+       "episodeId": "E11",
+       "threadId": "T1",
+       "threadTitle": "webgpu·定位·到原",
+       "tier": "L2",
+       "tStart": 1796645600000,
+       "tEnd": 1796645600000,
+       "seqFrom": 39,
+       "seqTo": 39,
+       "medoidSeq": 39,
+       "kind": "互动/情绪",
+       "decider": null,
+       "fact": "好累，想聊聊天 第19步",
+       "relation": "好累，想聊聊天 第19步",
+       "mergedCount": 0,
+       "inherited": false
+      }
+     ],
+     "flips": [],
+     "openItems": [
+      {
+       "threadId": "T1",
+       "text": "排查 WebGPU 着色器编译报错 第8步",
+       "seq": 17
+      },
+      {
+       "threadId": "T1",
+       "text": "排查 WebGPU 着色器编译报错 第12步",
+       "seq": 25
+      },
+      {
+       "threadId": "T1",
+       "text": "排查 WebGPU 着色器编译报错 第16步",
+       "seq": 33
+      }
+     ],
+     "nextSteps": [],
+     "toolStats": {
+      "totalCalls": 0,
+      "byTool": []
+     },
+     "modelFillMeta": {
+      "usedModel": false,
+      "degraded": false,
+      "degradeReason": null,
+      "rejectedFields": 0,
+      "rejectedDetails": []
+     }
+    },
+    "createdAt": "2026-12-08T03:20:00.000Z"
+   },
+   "event": {
+    "seq": 50,
+    "t": 1796700000000,
+    "type": "event",
+    "kind": "huanqi-native-compact",
+    "reason": "manual",
+    "format": "thread-timeline-v1",
+    "summarySeq": 49,
+    "coveredFromSeq": 1,
+    "coveredToSeq": 39,
+    "tailStartSeq": 40,
+    "compactedFrames": 39,
+    "keptTailFrames": 9,
+    "beforeTokens": 487,
+    "afterTokens": 614,
+    "savedTokens": 0,
+    "ptr": "v4log:s_00000000000000cc#seq=1-39",
+    "telemetry": {
+     "format": "thread-timeline-v1",
+     "threadCount": 2,
+     "eventCount": 6,
+     "flipCount": 0,
+     "usedModel": false,
+     "degraded": false,
+     "degradeReason": null,
+     "rejectedFields": 0,
+     "summaryTokens": 516
+    },
+    "text": "[换气检查点压缩] reason=manual 压缩 39 帧 (v4log:s_00000000000000cc#seq=1-39)，节省约 0 tokens，检查点 seq=49"
+   },
+   "sidecar": null
+  }
+ },
+ "pure": {
+  "terms": [
+   [
+    "webgpu",
+    "排查",
+    "渲染",
+    "报错",
+    "染报"
+   ],
+   [
+    "wgpu",
+    "定位",
+    "到根",
+    "根因",
+    "版本",
+    "不兼",
+    "兼容",
+    "升级",
+    "级到",
+    "位到",
+    "本不",
+    "要升"
+   ],
+   [
+    "src",
+    "agent",
+    "context-manager",
+    "mjs",
+    "db",
+    "echo-graph",
+    "buildtimelineskeleton",
+    "tail_frames_v2"
+   ],
+   [
+    "fix",
+    "sessionstore",
+    "in",
+    "session_store",
+    "rs",
+    "readme",
+    "md",
+    "version",
+    "a-1",
+    "gsas-ii",
+    "plus",
+    "sqlite"
+   ],
+   [
+    "聊天",
+    "得怎",
+    "天聊"
+   ],
+   [
+    "扩展",
+    "区汉",
+    "汉字",
+    "表情",
+    "展区"
+   ]
+  ],
+  "entities": [
+   [
+    "dom:webgpu"
+   ],
+   [
+    "dom:wgpu"
+   ],
+   [
+    "file:agent/context-manager.mjs",
+    "file:db/echo-graph.mjs",
+    "sym:buildtimelineskeleton",
+    "id:tail_frames_v2"
+   ],
+   [
+    "file:session_store.rs",
+    "sym:sessionstore",
+    "id:gsas-ii",
+    "dom:sqlite"
+   ],
+   [],
+   []
+  ],
+  "tokens": [
+   8,
+   16,
+   30,
+   28,
+   12,
+   8
+  ],
+  "sim": 0.533333,
+  "title": "webgpu·排查·渲染",
+  "title2": "很长很长的一句话 用来当作兜",
+  "forbidden": [
+   {
+    "reason": "invented-time",
+    "match": "2026年3"
+   },
+   {
+    "reason": "invented-time",
+    "match": "下午3点"
+   },
+   {
+    "reason": "invented-time",
+    "match": "下午 3 点"
+   },
+   {
+    "reason": "invented-time",
+    "match": "10:30"
+   },
+   null,
+   {
+    "reason": "invented-time",
+    "match": "12月8日"
+   },
+   {
+    "reason": "bare-relative-time",
+    "match": "刚才"
+   },
+   null,
+   {
+    "reason": "invented-time",
+    "match": "2026-12-08"
+   }
+  ],
+  "overflow": [
+   true,
+   true,
+   true,
+   false,
+   false,
+   true,
+   true,
+   true
+  ],
+  "spans": [
+   "12-08 09:00",
+   "12-08 09:00–09:03",
+   "12-08 09:00–次日 09:00",
+   "12-08 09:00–12-11 09:00",
+   "12-08 09:00",
+   "1970-01-01 08:00"
+  ],
+  "gaps": [
+   "—— 间隔约 1 分钟 ——",
+   "—— 间隔约 89 分钟 ——",
+   "—— 间隔约 2 小时 ——",
+   "—— 间隔约 35 小时 ——",
+   "—— 间隔约 2 天 ——",
+   "—— 间隔约 4 天 ——"
+  ],
+  "prompt": "你正在执行会话检查点语义提炼。请严格基于下方给出的骨架片段（不要参考未给出的内容），输出一个合法 JSON 对象，禁止输出任何 Markdown 代码块以外的解释文字。\n\n【硬性铁律（违者该字段将被系统自动驳回）】\n1. 严禁在任何文本字段中写出日期、时刻（如 2026-12-08、10:30、12月8日）或相对时间词（如 刚才、之前、昨天、今天、上次、稍早、刚刚）；时间完全由系统代码自动拼接。\n2. episodeId 必须原样取自下方骨架，严禁编造新的 episodeId。\n3. kind 只能取以下 7 个值之一：决定、否决/翻转、约定、完成、发现、互动/情绪、问题。若 kind=\"决定\"，必须填写 decider（\"用户\" 或 \"助手\"）。\n4. 严格字数上限：fact ≤ 40 字；relation ≤ 30 字；thread.title ≤ 14 字（若 currentTitle 为文件名或词频拼接，请改写为清晰的主题名）；thread.state ≤ 60 字；每条 openItem / nextStep ≤ 50 字。\n5. 若某片段含用户情绪、分享、闲聊或陪伴互动，请如实填写 relation（≤30字），纯技术片段则 relation 填 \"\"。\n6. 仅当确实发生方案推翻/改弦更张时才填写 flips；没有则填 []。\n\n【严格输出 JSON 结构】\n{\n  \"threads\": [{\"threadId\":\"T1\",\"title\":\"<=14字短标题\",\"status\":\"active|dormant|closed\",\"state\":\"<=60字当前状态\"}],\n  \"episodes\": [{\"episodeId\":\"E1\",\"kind\":\"发现\",\"decider\":null,\"fact\":\"<=40字核心事实\",\"relation\":\"\"}],\n  \"flips\": [{\"threadId\":\"T1\",\"episodeId\":\"E2\",\"summary\":\"<=55字：原方案 -> 原因 -> 新方案\"}],\n  \"openItems\": [{\"threadId\":\"T1\",\"text\":\"<=50字未决事项\"}],\n  \"nextSteps\": [\"<=50字建议下一步\"]\n}\n\n【线索清单】\n[{\"threadId\":\"T1\",\"currentTitle\":\"webgpu·排查·渲染\",\"status\":\"closed\",\"prevState\":\"排查 WebGPU 渲染报错\",\"isActive\":true}]\n\n【本次待提炼新片段】\n[{\"episodeId\":\"E1\",\"threadId\":\"T1\",\"absTime\":\"12-08 09:00–09:03\",\"ruleKind\":\"完成\",\"medoid\":\"帮我排查 WebGPU 渲染报错\",\"snippets\":[{\"role\":\"用户\",\"text\":\"帮我排查 WebGPU 渲染报错\"},{\"role\":\"助手\",\"text\":\"定位到根因是 wgpu 版本不兼容，需要升级到 0.20。\"},{\"role\":\"助手\",\"text\":\"已修复，测试全部通过。\"}],\"tools\":[\"shell\"]},{\"episodeId\":\"E2\",\"threadId\":\"T1\",\"absTime\":\"12-08 12:30–12:31\",\"ruleKind\":\"互动/情绪\",\"medoid\":\"好累，今天先到这里吧\",\"snippets\":[{\"role\":\"用户\",\"text\":\"好累，今天先到这里吧\"},{\"role\":\"助手\",\"text\":\"辛苦了，早点休息。\"}],\"tools\":[]}]",
+  "mergeMeta": {
+   "usedModel": true,
+   "degraded": false,
+   "degradeReason": null,
+   "rejectedFields": 5,
+   "rejectedDetails": [
+    {
+     "field": "episode:E2.fact",
+     "reason": "exceeds-max-len(61>56)",
+     "sample": "用户疲惫收工，助手提醒休息，这一句故意写得非常非常长长长长长长长长长长长长长长长长长长长长长长长"
+    },
+    {
+     "field": "episode:E9",
+     "reason": "unknown-episode-id",
+     "sample": "E9"
+    },
+    {
+     "field": "episode:E1.kind",
+     "reason": "invalid-kind",
+     "sample": "瞎写"
+    },
+    {
+     "field": "thread:T9",
+     "reason": "unknown-thread-id",
+     "sample": "T9"
+    },
+    {
+     "field": "nextStep",
+     "reason": "invented-time",
+     "sample": "2026-12-09 in 2026-12-09 继续"
+    }
+   ]
+  },
+  "mergeText": "> ⛬ 会话检查点（内嵌 Harness 检查点摘要 · 原因：manual-compact · 生成于 2026-12-08 12:45 · 覆盖 v4log:s_0123456789abcdef#seq=2-8）\n> 时间均为绝对时间（UTC+8）；判断“多久以前”请以包尾里的当前时间换算。\n\n【时间-事件轴】\n  12-08 09:00–09:03    T1 WebGPU 渲染排障  [完成] 升级 wgpu 修复 WebGPU 渲染报错  v4log:s_0123456789abcdef#seq=2-6\n  —— 间隔约 3 小时 ——\n  12-08 12:30–12:31    T1 WebGPU 渲染排障  [互动/情绪] 好累，某次先到这里吧  v4log:s_0123456789abcdef#seq=7-8\n\n【线索现状】\n  T1（活跃）WebGPU 渲染排障：已修复 wgpu 版本问题，待查渲染性能  自 12-08 12:31 起\n\n【决策翻转】\n  T1（12-08 09:03）：原方案手动降级 -> 不兼容 -> 改为升级 wgpu v4log:s_0123456789abcdef#seq=2\n\n【工具与事实证据】\n  · shell ×1（成功 1 / 失败 0）\n\n【未决与下一步】\n  · 下一步：从着色器编译耗时查起\n  · 下方紧接未压缩热尾（自 seq=9 起），请无缝延续当前任务。\n\n【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 v4log:s_0123456789abcdef#seq=2-8）。",
+  "invalidMeta": {
+   "usedModel": false,
+   "degraded": true,
+   "degradeReason": "invalid-json",
+   "rejectedFields": 1,
+   "rejectedDetails": [
+    {
+     "field": "root",
+     "reason": "invalid-json",
+     "sample": "不是 JSON"
+    }
+   ]
+  },
+  "decideMeta": {
+   "usedModel": true,
+   "degraded": false,
+   "degradeReason": null,
+   "rejectedFields": 2,
+   "rejectedDetails": [
+    {
+     "field": "episode:E1.decider",
+     "reason": "missing-decider-for-decision",
+     "sample": "别人"
+    },
+    {
+     "field": "episode:E1.fact",
+     "reason": "invented-time",
+     "sample": "2026年3 in 于2026年3月决定"
+    }
+   ]
+  },
+  "decideText": "> ⛬ 会话检查点（内嵌 Harness 检查点摘要 · 原因：manual-compact · 生成于 2026-12-08 12:45 · 覆盖 v4log:s_0123456789abcdef#seq=2-8）\n> 时间均为绝对时间（UTC+8）；判断“多久以前”请以包尾里的当前时间换算。\n\n【时间-事件轴】\n  12-08 09:00–09:03    T1 webgpu·排查·渲染  [决定·用户] 排查 WebGPU 渲染报错  v4log:s_0123456789abcdef#seq=2-6\n  —— 间隔约 3 小时 ——\n  12-08 12:30–12:31    T1 webgpu·排查·渲染  [互动/情绪] 好累，某次先到这里吧  v4log:s_0123456789abcdef#seq=7-8\n\n【线索现状】\n  T1（已结）webgpu·排查·渲染：排查 WebGPU 渲染报错  自 12-08 09:03 起\n\n【工具与事实证据】\n  · shell ×1（成功 1 / 失败 0）\n\n【未决与下一步】\n  · T1：补测试\n  · 下方紧接未压缩热尾（自 seq=9 起），请无缝延续当前任务。\n\n【回取】任一行可凭门牌用 soul_frame / soul_query / tool_log_read 回取原文（总范围 v4log:s_0123456789abcdef#seq=2-8）。"
+ }
+}

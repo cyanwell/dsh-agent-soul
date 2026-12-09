@@ -97,9 +97,9 @@ pub struct ContextVitals {
     pub watermark_emergency: f64,
     pub frame_count: u32,
     pub last_checkpoint_seq: Option<u64>,
-    /// 期 A 恒为 false（usage 校准在期 B）。
+    /// 本进程里这个模型用真实 usage 校准过（期 B 起）；校准过时 `estimated_tokens` 已乘上校准因子。
     pub calibrated: bool,
-    /// level ≥ Alert。一键换气（compactSession）期 B 才提供。
+    /// level ≥ Alert：肺活量微条上的「换气」按钮可点（`compact_session`）。
     pub can_compact: bool,
 }
 
@@ -193,7 +193,12 @@ impl SoulEngine {
         let frames = store.load(&session_id).map_err(|e| SoulError::Io { detail: e.to_string() })?;
         let (p, m) = self.inner.llm.current_model();
         let (e, _) = self.inner.llm.effective(&p, &m)?;
-        let usage = window_usage(&frames);
+        let mut usage = window_usage(&frames);
+        // 期 B：这个模型在本进程里用真实 usage 校准过，就把估算乘上校准因子
+        let factor = self.inner.agent.calibration(&self.inner.llm.step_profile().key);
+        if let Some(f) = factor {
+            usage.estimated_tokens = (usage.estimated_tokens as f64 * f).ceil() as u64;
+        }
         let wm = Watermarks::default();
         let ratio = usage_ratio(usage.estimated_tokens, e.context_window);
         let level = wm.level(ratio);
@@ -212,8 +217,108 @@ impl SoulEngine {
             watermark_emergency: wm.emergency,
             frame_count: usage.frame_count,
             last_checkpoint_seq: usage.last_checkpoint_seq,
-            calibrated: false,
+            calibrated: factor.is_some(),
             can_compact: matches!(level, Level::Alert | Level::Emergency),
         })
+    }
+}
+
+// —— 期 B：换气（FFI 10）——
+
+/// 一次检查点压缩的结果。契约见 `UI-CONTRACT.md` §1.11。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CompactReport {
+    pub compacted: bool,
+    /// 写了：触发原因；没写：跳过原因（`below-min-frames` / `no-safe-cut-point`）。
+    pub reason: String,
+    pub summary_seq: Option<u64>,
+    pub covered_from_seq: Option<u64>,
+    pub covered_to_seq: Option<u64>,
+    pub tail_start_seq: Option<u64>,
+    pub compacted_frames: u32,
+    pub kept_tail_frames: u32,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub saved_tokens: u64,
+    pub used_model: bool,
+    /// 想用模型但退回了规则版的原因。
+    pub degrade_reason: Option<String>,
+}
+
+impl From<soul_core::compact::CompactOutcome> for CompactReport {
+    fn from(o: soul_core::compact::CompactOutcome) -> Self {
+        CompactReport {
+            compacted: o.compacted,
+            reason: o.reason,
+            summary_seq: o.summary_seq,
+            covered_from_seq: o.covered_from_seq,
+            covered_to_seq: o.covered_to_seq,
+            tail_start_seq: o.tail_start_seq,
+            compacted_frames: o.compacted_frames,
+            kept_tail_frames: o.kept_tail_frames,
+            before_tokens: o.before_tokens,
+            after_tokens: o.after_tokens,
+            saved_tokens: o.saved_tokens,
+            used_model: o.used_model,
+            degrade_reason: o.degrade_reason,
+        }
+    }
+}
+
+/// 换气期间占住这个会话（不开新回合、不归档删除），结束时（含被取消）放开。
+struct CompactingGuard {
+    inner: std::sync::Arc<crate::engine::Inner>,
+    sid: String,
+}
+
+impl Drop for CompactingGuard {
+    fn drop(&mut self) {
+        self.inner.compacting.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.sid);
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl SoulEngine {
+    /// 手动换气（肺活量微条上的按钮）。`use_model = false` 是纯规则版（电脑端 `POST /api/context/huanqi`），
+    /// `true` 是两段式（`POST /api/harness/compact`），模型填写失败就退回规则版。
+    pub async fn compact_session(&self, session_id: String, use_model: bool) -> Result<CompactReport, SoulError> {
+        self.inner.writable()?;
+        if !self.inner.sessions.exists(&session_id) {
+            return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
+        }
+        {
+            // 在 turns 锁里查忙、登记换气：spawn_turn 也是在 turns 锁里查换气的，两边不会同时放行
+            let turns = self.inner.turns.lock().unwrap_or_else(|p| p.into_inner());
+            let s8 = self.inner.s8_busy.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&session_id);
+            let mut compacting = self.inner.compacting.lock().unwrap_or_else(|p| p.into_inner());
+            if turns.values().any(|t| t.session_id == session_id) || s8 || compacting.contains(&session_id) {
+                return Err(SoulError::busy("TURN_ACTIVE", "这个会话有回合在跑或正在换气，等它结束再换气"));
+            }
+            compacting.insert(session_id.clone());
+        }
+        let guard = CompactingGuard { inner: self.inner.clone(), sid: session_id.clone() };
+        let inner = self.inner.clone();
+        self.inner
+            .run_cancellable(move |cancel| async move {
+                let _guard = guard;
+                let opts = soul_core::compact::CompactOptions {
+                    reason: if use_model { "manual-compact" } else { "manual-lung-huanqi" }.into(),
+                    force: true,
+                    model_fill: use_model,
+                    ..Default::default()
+                };
+                let llm = inner.agent.llm.clone();
+                let filler = soul_core::agent::backend::BackendFiller(llm.as_ref());
+                let work = soul_core::compact::compact_session(&inner.sessions, &session_id, &opts, use_model.then_some(&filler as &dyn soul_core::compact::CheckpointFiller), now_ms());
+                tokio::select! {
+                    r = work => r.map(CompactReport::from).map_err(|e| SoulError::Io { detail: e.to_string() }),
+                    _ = cancel.cancelled() => Err(SoulError::Cancelled),
+                }
+            })
+            .await
     }
 }
