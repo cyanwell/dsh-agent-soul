@@ -149,7 +149,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun describe(e: SoulException): String = when (e) {
         is SoulException.Invalid -> if (e.code == "MODEL_NO_VISION") "当前模型没开图片识别，图片没有发出去。到模型设置里打开「图片识别」，或者去掉图片再发。" else e.detail
         is SoulException.NotConfigured -> "还没配好模型：${e.detail}（到「设置 → 供应商与密钥」填 Key，或选本机服务）"
-        is SoulException.Busy -> "这个会话已经有一个回合在跑"
+        // 收尾阶段插话被拒（UI-CONTRACT §1.5）：原文已经还回输入框
+        is SoulException.Busy -> if (e.code == "TURN_FINISHING") "这一轮刚好在收尾，没插进去，原文还给你了" else "这个会话已经有一个回合在跑"
         is SoulException.ReadOnly -> "现在是只读状态：${e.detail}"
         else -> e.message ?: e.javaClass.simpleName
     }
