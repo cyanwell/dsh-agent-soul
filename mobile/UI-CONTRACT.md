@@ -2,16 +2,17 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 13`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 14`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
   - 11 新增：§1.12 换气设置、过程熔断、工具结果折叠、VITAL（核心层期 D）。
   - 12 新增：`NotifyStatus.apiKeyNeedsReentry` / `breezeblueKeyNeedsReentry`（§1.7a，主会话，交叉审查 L6）。
   - 13 新增：§1.13 连接电脑（局域网配对，预留远程）。
+  - 14 新增：§1.14 反馈 / 提 Issue（脱敏后的预填链接）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 83 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 84 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -434,6 +435,56 @@ App 作为电脑端「手机通道」的客户端。电脑端在 2.5.0 的 `src/
 - 请求时用 `X-Chat-Token` 头携带凭证，不带 `Origin`，这和电脑端 README 里写的「脚本调用」方式一致。
 - debug 构建额外允许回环地址（`127.0.0.0/8`、`::1`），给模拟器转发和测试用；release 构建不收。安卓模拟器访问宿主机的 `10.0.2.2` 本身就是私有地址。
 - 只读：`linkPair` 和 `linkUnpair` 要写本地文件，整体只读时报 `ReadOnly`；`linkRecent`、`linkSend`、`linkCheck` 不写本地，照常可用。
+
+### 1.14 反馈 / 提 Issue（FFI 14）
+
+对齐电脑端 2.6 的「反馈 / 提 Issue」（`native/.../github_feedback_ui.rs`、Core 的 `POST /api/github/diagnostics`，见 `src/web/github-collab-http.mjs`）。
+
+手机上没有 `gh`，所以只走一条路：在 Rust 里生成**脱敏后**的预填 Issue 链接，交给浏览器打开，由用户在 GitHub 页面上确认提交。引擎本身不联网，也不替用户提交。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `feedbackDraft(FeedbackInput): FeedbackDraft` | 同步 | 抛 | 生成预览和预填链接。会读盘（最近的体检结果、引擎状态），所以要在 IO 线程上调。标题为空，或标题、正文超长，报 `Invalid` |
+
+**`FeedbackInput`**
+- `category: FeedbackCategory`：取值为 `Bug` / `Feature` / `Theme` / `Question`。
+- `title: String`：去掉首尾空白后不能为空，最多 200 字。
+- `body: String`：最多 20000 字。
+- `includeDiagnostics: Boolean`。
+
+**`FeedbackDraft`**
+
+| 字段 | 说明 |
+|---|---|
+| `title` | 加了前缀的标题，前缀同电脑端：`[Bug]` / `[Feature]` / `[Theme]` / `[Question]`。已脱敏 |
+| `body` | 用户写的正文，已脱敏。`includeDiagnostics` 时后面接一段「诊断信息」 |
+| `diagnosticsMarkdown` | String?：脱敏后的诊断快照，单独给出来，供界面折叠预览；没勾选时为 `null` |
+| `labels` | 同电脑端：bug → `bug, community-report`，feature → `enhancement, community-report`，theme → `theme, community-report`，question → `question, community-report` |
+| `blockedSecrets` | UInt：抹掉的密钥条数 |
+| `redactedPrivacy` | UInt：抹掉的隐私条数（路径、QQ 号、邮箱等） |
+| `verifiedClean` | Boolean：脱敏之后再扫一遍，确认零命中才为 `true` |
+| `prefillUrl` | String?：`https://github.com/cyanwell/dsh-agent-soul/issues/new?title=…&body=…&labels=…`（URL 编码在 Rust 里做）。**`verifiedClean = false` 时为 `null`**，界面只给预览，不给打开 |
+| `truncated` | Boolean：链接超过长度上限，诊断被截短了；截短时正文末尾会注明「诊断已截短」 |
+
+**脱敏规则**（Rust 决定）
+- 密钥：
+  - 密钥柜里每一个明文都按字面值匹配，包括供应商 key、TTS key、连接电脑的设备凭证；
+  - 加上电脑端 `github-collab-http.mjs` 里的模式：`sk-…`、`AKIA…`、`AIza…`、`xox?-…`、`Bearer …`、`api_key=` / `password:` 这类写成键值的字面量；
+  - 命中的一律换成 `[REDACTED_SECRET]`（`Bearer` 这类保留前缀）。
+- 隐私：
+  - 本机路径，包括数据根、`/data/user/…`、`/storage/emulated/…`、`content://…`，以及电脑端的 `C:\Users\<名字>` 和 `/home/<名字>`；
+  - QQ 号，规则同电脑端 `EXTRA_QQ_SCRUBBERS`：`QQ号:`、`群号:`、`[CQ:at,qq=`、`group:` / `private:`、`user_id=` 等；
+  - 邮箱。
+- 诊断快照里只有这些：
+  - App 版本、核心版本、FFI 版本、构建类型；
+  - 机型和 Android API、语言；
+  - 当前供应商 id、协议、模型名，**不含地址和 key**；
+  - 整体只读状态码；
+  - 最近一次体检的时间、计数和不通过的项 id；
+  - 连接电脑的状态（是否配对、最近的错误码，**不含地址**）；
+  - 各组件的实现名。
+  - **不含任何会话原文、账本内容、自我层。**
+- 长度：整条链接最多 7000 个字符（GitHub 新建 Issue 的链接长度有上限）。超了先截诊断，还不够再截用户正文，截过的都在末尾注明。
 
 ### 1.8 调试接口
 
