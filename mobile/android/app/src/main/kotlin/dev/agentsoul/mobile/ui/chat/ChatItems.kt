@@ -61,6 +61,7 @@ import dev.agentsoul.mobile.ui.components.Hairline
 import dev.agentsoul.mobile.ui.components.SemanticBadge
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.theme.MotionChannel
+import dev.agentsoul.mobile.ui.components.leftBar
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
 import dev.agentsoul.mobile.ui.theme.SoulSpring
@@ -123,12 +124,10 @@ fun CheckpointCard(f: FrameView) {
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
-            .height(IntrinsicSize.Min)
             .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
             .background(mix(p.surface1, p.accentHighlight, if (p.isLight) 0.05f else 0.08f))
-            .testTag("checkpoint_card"),
+            .testTag("checkpoint_card").leftBar(p.accentHighlight, 3.dp),
     ) {
-        Box(Modifier.width(3.dp).fillMaxHeight().background(p.accentHighlight))
         Column(Modifier.weight(1f)) {
             Row(
                 Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -375,11 +374,9 @@ fun ReasoningBlock(text: String, streaming: Boolean) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
             .clip(RoundedCornerShape(if (p.isLight) 4.dp else 9.dp))
-            .background(mix(p.surface1, p.accentPrimary, 0.07f)),
+            .background(mix(p.surface1, p.accentPrimary, 0.07f)).leftBar(p.accentPrimary, 2.5.dp),
     ) {
-        Box(Modifier.width(2.5.dp).fillMaxHeight().background(p.accentPrimary))
         Column(Modifier.weight(1f)) {
             Row(
                 Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 10.dp, vertical = 8.dp).testTag("reasoning_toggle"),
@@ -433,12 +430,10 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
         modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 3.dp)
-            .height(IntrinsicSize.Min)
             .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
             .background(mix(p.surface1, color, if (p.isLight) 0.03f else 0.055f))
-            .testTag("tool_group"),
+            .testTag("tool_group").leftBar(color, 3.dp),
     ) {
-        Box(Modifier.width(3.dp).fillMaxHeight().background(color))
         Column(Modifier.weight(1f)) {
             Row(
                 Modifier.fillMaxWidth().clickable { open = !open }.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp).testTag("tool_group_toggle"),
@@ -476,12 +471,10 @@ private fun ToolRow(key: String, c: ToolCallView, onFullText: ((ULong) -> Unit)?
     Row(
         Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
             .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 7.dp))
             .background(mix(p.surface2, color, 0.05f))
-            .testTag("tool_row"),
+            .testTag("tool_row").leftBar(color, 2.5.dp),
     ) {
-        Box(Modifier.width(2.5.dp).fillMaxHeight().background(color))
         Column(Modifier.weight(1f).clickable { open = !open }.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Dot(color, size = 6.dp)
@@ -533,11 +526,9 @@ fun NoticeCard(title: String, detail: String, kind: NoticeKind, modifier: Modifi
         modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 4.dp)
-            .height(IntrinsicSize.Min)
             .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
-            .background(mix(p.surface1, c, if (p.isLight) 0.06f else 0.09f)),
+            .background(mix(p.surface1, c, if (p.isLight) 0.06f else 0.09f)).leftBar(c, 3.dp),
     ) {
-        Box(Modifier.width(3.dp).fillMaxHeight().background(c))
         Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             SemanticBadge(title, c)
             if (detail.isNotBlank()) Text(detail, style = Soul.type.caption.copy(color = p.textPrimary))

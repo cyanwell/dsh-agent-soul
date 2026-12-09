@@ -107,6 +107,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val following = java.util.concurrent.atomic.AtomicReference<Follow?>(null)
 
+    /** 第一次打开会话完成（init 里的 open）。在这之前点发送要等它，不然 current 还是 null，消息会被悄悄丢掉。 */
+    private val opened = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     /** 这个会话当前跟着的回合（没有或者是别的会话的就返回 null）。 */
     private fun followFor(sid: String): Follow? = following.get()?.takeIf { it.sid == sid }
 
@@ -189,6 +192,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         } else if (active == null && cur == null) {
             _turn.value = null
         }
+        opened.complete(Unit)
     }
 
     /**
@@ -346,6 +350,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val t = text.trim()
         if (t.isEmpty() && _ui.value.images.isEmpty()) return
         io { engine ->
+            // 页面刚打开时第一个会话可能还没开好：等一下（最多 10 秒），还是没有就把原文还回输入框
+            if (kotlinx.coroutines.withTimeoutOrNull(10_000) { opened.await() } == null || _ui.value.current == null) {
+                _ui.update { it.copy(error = "会话还没打开好，这句没发出去，已放回输入框", restoreInput = t) }
+                return@io
+            }
             val sid = _ui.value.current ?: return@io
             // 只有「这个会话」有回合在跟着才算插话；别的会话的回合不算（切会话后不能插进原来那个会话）
             if (followFor(sid) != null) {

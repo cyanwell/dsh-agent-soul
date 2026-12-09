@@ -22,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
@@ -65,11 +66,18 @@ fun SoulCard(
         .background(p.glassBrush(accentBar ?: p.accentPrimary), shape)
         .border(p.borderWidth.dp, p.hairline, shape)
     if (onClick != null) m = m.clickable(role = Role.Button, onClick = onClick)
-    Row(m.height(IntrinsicSize.Min)) {
-        if (accentBar != null) Box(Modifier.width(3.dp).fillMaxHeight().background(accentBar))
-        Column(Modifier.weight(1f).padding(padding), verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemY), content = content)
-    }
+    // 左侧色条用 drawBehind 画，不用 height(IntrinsicSize.Min)：卡片里有 BoxWithConstraints / lazy 列表时
+    // 求固有高度会直接崩（「Asking for intrinsic measurements of SubcomposeLayout layouts is not supported」）
+    Column(
+        m.leftBar(accentBar).padding(start = if (accentBar != null) 3.dp else 0.dp).padding(padding),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemY),
+        content = content,
+    )
 }
+
+/** 在左边画一条竖色条（高度跟着内容走）；[color] 为 null 不画。代替「Row + 固有高度 + fillMaxHeight」的写法。 */
+fun Modifier.leftBar(color: Color?, width: Dp = 3.dp): Modifier =
+    if (color == null) this else this.drawBehind { drawRect(color, size = androidx.compose.ui.geometry.Size(width.toPx(), size.height)) }
 
 /** 卡片标题行：粗体小标题 + 可选右侧内容。 */
 @Composable
