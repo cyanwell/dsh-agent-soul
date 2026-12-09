@@ -581,7 +581,115 @@ pub fn paint_card_theme_ornament(
                 elapsed,
             );
         }
+        StageWidgetStyle::P3rTacticalSlash => {
+            paint_p3r_tactical_slash_ornament(painter, rect, tp, elapsed);
+        }
+        StageWidgetStyle::HorizonEventHorizon => {
+            paint_horizon_mini_singularity_ornament(painter, rect, tp, elapsed);
+        }
     }
+}
+
+/// 12 `P3rReload`：在卡片右上角绘制极克制电青+绯红双斜切战术刻度微饰（零豆腐块纯凸多边形）。
+pub fn paint_p3r_tactical_slash_ornament(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    elapsed: f32,
+) {
+    if rect.width() < 96.0 || rect.height() < 32.0 {
+        return;
+    }
+    let motion = active_motion_mode();
+    let eff_t = effective_elapsed(elapsed);
+    let glint = if motion == MotionMode::Off {
+        0.78
+    } else {
+        0.65 + 0.35 * (eff_t * 2.1).sin().abs()
+    };
+    let clipped = painter.with_clip_rect(rect);
+    let rx = rect.right() - 14.0;
+    let ty = rect.top() + 6.0;
+    let h = (rect.height() * 0.28).clamp(10.0, 20.0);
+    let slant = h * 0.42;
+
+    // 冰电青主斜切刃
+    let cyan_blade = vec![
+        pos2(rx - 14.0, ty),
+        pos2(rx - 8.5, ty),
+        pos2(rx - 8.5 - slant, ty + h),
+        pos2(rx - 14.0 - slant, ty + h),
+    ];
+    clipped.add(Shape::convex_polygon(
+        cyan_blade,
+        palette::with_alpha(tp.accent_primary, (175.0 * glint) as u8),
+        Stroke::NONE,
+    ));
+
+    // 午夜绯红副斜切印记
+    let crimson_blade = vec![
+        pos2(rx - 5.5, ty + 2.0),
+        pos2(rx - 2.0, ty + 2.0),
+        pos2(rx - 2.0 - slant * 0.85, ty + h * 0.85),
+        pos2(rx - 5.5 - slant * 0.85, ty + h * 0.85),
+    ];
+    clipped.add(Shape::convex_polygon(
+        crimson_blade,
+        palette::with_alpha(tp.decor_seal, (195.0 * glint) as u8),
+        Stroke::NONE,
+    ));
+
+    // 战术准星短横标
+    clipped.line_segment(
+        [pos2(rx - 30.0, ty + 2.0), pos2(rx - 18.0, ty + 2.0)],
+        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 96)),
+    );
+}
+
+/// 13 / 14 `HorizonPorcelain` & `HorizonVoid`：右上角绘制极克制微型引力透镜黑洞光子环与双戴森细弧。
+pub fn paint_horizon_mini_singularity_ornament(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    elapsed: f32,
+) {
+    if rect.width() < 96.0 || rect.height() < 32.0 {
+        return;
+    }
+    let motion = active_motion_mode();
+    let eff_t = effective_elapsed(elapsed);
+    let phase = if motion == MotionMode::Off {
+        0.0
+    } else {
+        eff_t * 0.65
+    };
+    let clipped = painter.with_clip_rect(rect);
+    let center = pos2(rect.right() - 20.0, rect.top() + 18.0);
+    let r_core = (rect.height() * 0.12).clamp(4.5, 7.5);
+    let r_orbit = r_core * 2.15;
+
+    let core_fill = if tp.is_light {
+        palette::with_alpha(tp.text_primary, 42)
+    } else {
+        palette::with_alpha(tp.bg_deep, 220)
+    };
+    clipped.circle_filled(center, r_core, core_fill);
+    clipped.circle_stroke(
+        center,
+        r_core + 1.0,
+        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 152)),
+    );
+
+    let arc1 = sample_arc(center, r_orbit, phase, phase + PI * 0.82, 16);
+    let arc2 = sample_arc(center, r_orbit * 1.38, PI + phase * 0.7, PI * 1.68 + phase * 0.7, 16);
+    clipped.add(Shape::line(
+        arc1,
+        Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 96)),
+    ));
+    clipped.add(Shape::line(
+        arc2,
+        Stroke::new(0.75_f32, palette::with_alpha(tp.accent_secondary, 82)),
+    ));
 }
 
 fn regular_hexagon_points(center: Pos2, radius: f32, pointy_top: bool) -> Vec<Pos2> {

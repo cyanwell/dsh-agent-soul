@@ -10,6 +10,7 @@
 //!    L2 Cinema Rack Focus 模态首帧 `blit_framebuffer` 景深快照；
 //! 4. **无头测试 / 非 GL 高精多边形无感回退 (`fallback_cpu.rs`)** 与 **八曜纯矢量仪轨库 (`stage_widgets.rs`)**。
 
+pub mod aesthetics;
 pub mod batch;
 pub mod blur_cache;
 pub mod fallback_cpu;
@@ -18,6 +19,11 @@ pub mod shaders;
 pub mod stage_widgets;
 pub mod stencil;
 
+#[allow(unused_imports)]
+pub use aesthetics::{
+    MoodBeamState, paint_horizon_event_horizon_backdrop, paint_mood_border_beam,
+    paint_p3r_diagonal_wipe, paint_rack_focus_scrim,
+};
 #[allow(unused_imports)]
 pub use blur_cache::{
     L1BlurKey, bump_modal_rack_focus_epoch, ensure_l1_stage_backdrop_blur,
@@ -190,12 +196,21 @@ impl SdfSurfaceStyle {
         } else {
             palette::with_alpha(tp.bg_deep, 128)
         };
-        let (border_color_alt, dual_rail_glow) =
-            if tp.id == crate::theme::ThemeId::GeminiStarcat && (top_shimmer || accent.is_some()) {
+        let (border_color_alt, dual_rail_glow) = match tp.id {
+            crate::theme::ThemeId::GeminiStarcat if top_shimmer || accent.is_some() => {
                 (palette::with_alpha(tp.accent_secondary, 168), 0.18)
-            } else {
-                (Color32::TRANSPARENT, 0.0)
-            };
+            }
+            crate::theme::ThemeId::P3rReload if top_shimmer || accent.is_some() => {
+                (palette::with_alpha(tp.accent_primary, 184), 0.22)
+            }
+            crate::theme::ThemeId::HorizonVoid if top_shimmer => {
+                (palette::with_alpha(tp.specular_rim, 148), 0.16)
+            }
+            crate::theme::ThemeId::HorizonPorcelain if top_shimmer => {
+                (palette::with_alpha(tp.specular_rim, 232), 0.08)
+            }
+            _ => (Color32::TRANSPARENT, 0.0),
+        };
 
         Self {
             shape,

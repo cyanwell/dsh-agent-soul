@@ -404,6 +404,15 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/themes/package': '校验并打包用户主题为 .soultheme 单文件落盘至 <dataDir>/themes/exports/',
   'POST /api/themes/prepare-pr': '生成符合 v4main 规范的 themes/<slug>/ 投稿目录与 PR 模板落盘至 <dataDir>/themes/pr-submissions/',
   'POST /api/themes/validate-microrig': '只读校验本地 .microrig 活体包魔数/清单/隐私红线（POST 传路径故需鉴权）',
+  // ★ v2.6：在线社区主题商店与 GitHub CLI 社区协作（一键反馈提 Issue / 主题 PR / 脱敏诊断快照）
+  'POST /api/themes/store/install': '从白名单 GitHub 域名拉取并校验 WCAG/体积/隐私后安装社区主题至 <dataDir>/themes/',
+  'POST /api/themes/store/uninstall': '卸载用户已安装的社区主题（内置主题不可删除）',
+  'POST /api/themes/store/external-asset': '按需下载并校验 SHA256 后安全解压外置主题大资源（如 P3R 4K 壁纸包）至用户壁纸目录',
+  'POST /api/github/install-hint': '返回 GitHub CLI (gh) 一键安装与 OAuth 登录指引',
+  'POST /api/github/auth-login': '安全唤起本机 gh auth login --web 浏览器授权登录',
+  'POST /api/github/diagnostics': '收集强制经 privacy-guard 脱敏的系统诊断快照供提交 Issue 前预览',
+  'POST /api/github/issue': '双重脱敏后通过本机 gh CLI 创建 GitHub Issue（或降级生成预填 URL）',
+  'POST /api/github/theme-pr': '校验 WCAG/体积/隐私三门禁后通过 gh CLI 提交社区主题 PR 至 v4main',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -534,8 +543,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/artifacts', '/api/p/soul-swarm/swarms',
   '/api/team/overview', '/api/team/instances',
   '/api/cognitive/overview', '/api/cognitive/timeline',
-  // ★ v2.4 / v2.5：主题中心、无痛检测更新与对话区肺活量只读视图
-  '/themes', '/api/themes', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
+  // ★ v2.4 / v2.5 / v2.6：主题中心、在线主题商店、GitHub CLI 状态、无痛检测更新与对话区肺活量只读视图
+  '/themes', '/api/themes', '/api/themes/store', '/api/github/status', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
 ];
 
 /**

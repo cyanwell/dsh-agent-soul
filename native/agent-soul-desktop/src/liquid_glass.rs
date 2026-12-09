@@ -9,6 +9,13 @@ use crate::soul_gfx::{self, SdfSurfaceStyle};
 use crate::theme::{ThemePalette, palette};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, pos2, vec2};
 
+// ── AgentSoul v2.6 HORIZON & P3R GPU/CPU 美学渲染原语直接透出 ──────────────
+#[allow(unused_imports)]
+pub use crate::soul_gfx::aesthetics::{
+    MoodBeamState, paint_horizon_event_horizon_backdrop, paint_mood_border_beam,
+    paint_p3r_diagonal_wipe, paint_rack_focus_scrim,
+};
+
 /// 查询当前进程是否启用了 `soul_gfx` OpenGL 3.3 硬件着色器通道。
 #[allow(dead_code)]
 #[inline]
@@ -210,5 +217,40 @@ mod tests {
         assert_eq!(pts[0], pos2(16.0, 20.0));
         assert_eq!(pts[1], pos2(124.0, 20.0));
         assert_eq!(pts[2], pos2(130.0, 26.0));
+    }
+
+    #[test]
+    fn v26_reexported_aesthetics_headless_smoke() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r = Rect::from_min_size(pos2(16.0, 16.0), vec2(320.0, 180.0));
+                paint_mood_border_beam(
+                    ui.painter(),
+                    r,
+                    18.0,
+                    MoodBeamState::Curious,
+                    0.8,
+                    crate::theme::MotionMode::Full,
+                );
+                paint_horizon_event_horizon_backdrop(
+                    ui.painter(),
+                    r,
+                    &ThemeId::HorizonVoid.palette(),
+                    0.2,
+                    0.8,
+                    crate::theme::MotionMode::Reduced,
+                );
+                paint_p3r_diagonal_wipe(
+                    ui.painter(),
+                    r,
+                    0.4,
+                    Color32::from_rgb(0x49, 0xE6, 0xFF),
+                    Color32::from_rgb(0xE1, 0x1D, 0x48),
+                );
+                paint_rack_focus_scrim(ui.painter(), r, 0.75, true);
+            });
+        });
+        assert!(!out.shapes.is_empty());
     }
 }

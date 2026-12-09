@@ -9,7 +9,7 @@ mod plugins_panel;
 mod team_panel;
 mod vital_panel;
 
-pub use cognitive_panel::render_cognitive_panel;
+pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
@@ -229,6 +229,28 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "采纳",
     "忽略",
     "统一认知时间线",
+    // ⑨ v2.6 认知双子页与主动意图情绪池 (Always-On Intent v2.5)
+    "认知哨兵 (DejaVu x HMM)",
+    "主动意图与情绪池 (v2.5)",
+    "常驻主动意图与情绪池工作台",
+    "当前主导情绪",
+    "情绪引擎开关",
+    "活跃规则与传感器",
+    "最近情绪校准",
+    "刷新状态",
+    "一键历史情绪校准",
+    "手动采样桌面传感器",
+    "逐规则情绪池矩阵",
+    "锁定情绪池",
+    "解锁情绪池",
+    "重置池",
+    "已锁定",
+    "自动演化",
+    "已启用",
+    "已暂停",
+    "紧急安全护栏",
+    "打开 Web 完整工坊",
+    "主动意图插件未启用或暂未就绪",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,6 +418,462 @@ impl CommitteeSubTab {
             Self::Dag => crate::theme::active_palette().semantic_info,
             Self::SwarmAudit => tp.accent_primary,
         }
+    }
+}
+
+/// 认知工作台双子页枚举（默认 `Sentinel` 保持 100% 向后兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CognitiveSubTab {
+    #[default]
+    Sentinel,
+    AlwaysOnIntent,
+}
+
+impl CognitiveSubTab {
+    pub const ALL: [Self; 2] = [Self::Sentinel, Self::AlwaysOnIntent];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Sentinel => "认知哨兵 (DejaVu x HMM)",
+            Self::AlwaysOnIntent => "主动意图与情绪池 (v2.5)",
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Sentinel => IconKind::EyeDejaVu,
+            Self::AlwaysOnIntent => IconKind::Sparkles,
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Sentinel => tp.semantic_ok,
+            Self::AlwaysOnIntent => tp.accent_highlight,
+        }
+    }
+}
+
+/// 单条规则情绪池中的候选情绪与权重项。
+#[derive(Debug, Clone, Default)]
+pub struct EmotionPoolCandidate {
+    pub emotion: String,
+    #[allow(dead_code)]
+    pub cluster: String,
+    pub weight: f32,
+}
+
+/// 逐规则情绪池展示行（映射 `/api/p/always-on-intent/emotion` 的 `effectiveRulePools`）。
+#[derive(Debug, Clone, Default)]
+pub struct EmotionPoolRow {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub domain: String,
+    #[allow(dead_code)]
+    pub outreach: String,
+    pub source: String,
+    pub locked: bool,
+    pub is_urgent: bool,
+    pub last_emitted: Option<String>,
+    pub candidates: Vec<EmotionPoolCandidate>,
+}
+
+/// 主动意图与情绪池原生工作台操作指令（交由主应用异步调用 `/api/p/always-on-intent/*`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlwaysOnIntentAction {
+    Refresh,
+    ToggleEmotion(bool),
+    RunCalibrate,
+    TriggerDesktopSample,
+    ToggleRuleLock { rule_id: String, locked: bool },
+    ResetRulePool(String),
+}
+
+/// 主动意图与情绪池 (Always-On Intent v2.5) 原生状态机。
+#[derive(Debug, Clone)]
+pub struct AlwaysOnIntentState {
+    pub loaded: bool,
+    pub busy: bool,
+    pub enabled: bool,
+    pub emotion_enabled: bool,
+    pub dominant_emotion: String,
+    pub mood_valence: f32,
+    pub mood_arousal: f32,
+    pub sensor_summary: String,
+    pub rules_count: usize,
+    pub emotion_pools: Vec<EmotionPoolRow>,
+    pub calibration_busy: bool,
+    pub last_calibrated_at: Option<String>,
+    pub notice: Option<(String, bool)>,
+    pub raw_status_json: Option<Value>,
+    // 扩展展示与离线降级态
+    pub preset_label: String,
+    pub recent_emotions: Vec<String>,
+    pub plugin_offline: bool,
+    pub offline_reason: Option<String>,
+    pub pending_action: Option<AlwaysOnIntentAction>,
+}
+
+impl Default for AlwaysOnIntentState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            busy: false,
+            enabled: false,
+            emotion_enabled: false,
+            dominant_emotion: "neutral".to_string(),
+            mood_valence: 0.0,
+            mood_arousal: 0.15,
+            sensor_summary: "未采样".to_string(),
+            rules_count: 0,
+            emotion_pools: Vec::new(),
+            calibration_busy: false,
+            last_calibrated_at: None,
+            notice: None,
+            raw_status_json: None,
+            preset_label: "balanced".to_string(),
+            recent_emotions: Vec::new(),
+            plugin_offline: false,
+            offline_reason: None,
+            pending_action: None,
+        }
+    }
+}
+
+impl AlwaysOnIntentState {
+    /// 返回当前主导情绪标准码，供主窗口「绕边情绪流光边框」直接消费。
+    pub fn current_mood_label(&self) -> &str {
+        let s = self.dominant_emotion.trim();
+        if s.is_empty() {
+            "neutral"
+        } else {
+            s
+        }
+    }
+
+    /// 返回当前主导情绪的中文语义名。
+    pub fn current_mood_zh(&self) -> &'static str {
+        emotion_code_label_zh(self.current_mood_label())
+    }
+
+    /// 取出最近一次 UI 触发的待处理动作（兼容无返回值的 `render_cognitive_panel` 调用方）。
+    #[allow(dead_code)]
+    pub fn take_pending_action(&mut self) -> Option<AlwaysOnIntentAction> {
+        self.pending_action.take()
+    }
+
+    /// 标记插件未启用或离线，触发优雅引导卡片而非报错白屏。
+    #[allow(dead_code)]
+    pub fn mark_offline(&mut self, reason: impl Into<String>) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        self.plugin_offline = true;
+        self.offline_reason = Some(reason.into());
+    }
+
+    /// 解析 `GET /api/p/always-on-intent/status` 返回的完整 JSON 快照。
+    #[allow(dead_code)]
+    pub fn apply_status_json(&mut self, val: &Value) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        self.raw_status_json = Some(val.clone());
+
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("always-on-intent 插件暂不可用");
+            self.plugin_offline = true;
+            self.offline_reason = Some(err.to_string());
+            return;
+        }
+        self.plugin_offline = false;
+        self.offline_reason = None;
+
+        if let Some(settings) = val.get("settings").and_then(Value::as_object) {
+            let initialized = settings
+                .get("initialized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sensor_on = settings
+                .get("sensorEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.enabled = initialized || sensor_on;
+        } else {
+            self.enabled = true;
+        }
+
+        // 统计活跃规则数
+        if let Some(cnt) = val
+            .get("maintainabilityMetrics")
+            .and_then(|m| m.get("enabledRules"))
+            .and_then(Value::as_u64)
+        {
+            self.rules_count = cnt as usize;
+        } else if let Some(arr) = val
+            .get("rulebook")
+            .and_then(|rb| rb.get("rules"))
+            .and_then(Value::as_array)
+        {
+            self.rules_count = arr
+                .iter()
+                .filter(|r| r.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+                .count();
+        }
+
+        // 解析桌面传感器摘要
+        if let Some(desktop) = val.get("desktop").and_then(Value::as_object) {
+            let paused = desktop
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let snap = desktop.get("snapshot").and_then(Value::as_object);
+            let app_cat = snap
+                .and_then(|s| s.get("appCategory"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rhythm = snap
+                .and_then(|s| s.get("rhythm"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let state_tag = if paused { "已暂停" } else { "采样中" };
+            if !app_cat.is_empty() && !rhythm.is_empty() {
+                self.sensor_summary = format!("{state_tag} · {app_cat} / {rhythm}");
+            } else if !app_cat.is_empty() {
+                self.sensor_summary = format!("{state_tag} · {app_cat}");
+            } else {
+                self.sensor_summary = format!("{state_tag} · 等待桌面事件");
+            }
+        }
+
+        // 解析情绪子对象（同时兼容直接传入 emotion 对象的情况）
+        if let Some(em) = val.get("emotion").filter(|e| e.is_object()) {
+            self.apply_emotion_inner(em);
+        } else if val.get("effectiveRulePools").is_some() || val.get("profile").is_some() {
+            self.apply_emotion_inner(val);
+        }
+    }
+
+    /// 解析 `GET /api/p/always-on-intent/emotion` 或情绪写接口返回 JSON。
+    #[allow(dead_code)]
+    pub fn apply_emotion_json(&mut self, val: &Value) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("情绪引擎操作失败");
+            self.notice = Some((err.to_string(), false));
+            return;
+        }
+        self.plugin_offline = false;
+        self.offline_reason = None;
+        if let Some(em) = val.get("emotion").filter(|e| e.is_object()) {
+            self.apply_emotion_inner(em);
+        } else {
+            self.apply_emotion_inner(val);
+        }
+    }
+
+    fn apply_emotion_inner(&mut self, em: &Value) {
+        if let Some(en) = em.get("enabled").and_then(Value::as_bool) {
+            self.emotion_enabled = en;
+        }
+        if let Some(preset) = em
+            .get("profile")
+            .and_then(|p| p.get("preset"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.preset_label = preset.trim().to_string();
+        }
+        if let Some(recent) = em.get("recentEmotions").and_then(Value::as_array) {
+            self.recent_emotions = recent
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(cal_at) = em
+            .get("lastCalibrationReport")
+            .and_then(|r| {
+                r.get("calibratedAt")
+                    .or_else(|| r.get("generatedAt"))
+                    .or_else(|| r.get("at"))
+            })
+            .and_then(Value::as_str)
+            .or_else(|| em.get("updatedAt").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.last_calibrated_at = Some(cal_at.trim().to_string());
+        }
+
+        // 解析逐规则情绪池
+        if let Some(pools_obj) = em.get("effectiveRulePools").and_then(Value::as_object) {
+            let mut rows = Vec::with_capacity(pools_obj.len());
+            for (key, entry) in pools_obj {
+                let rule_id = entry
+                    .get("ruleId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(key.as_str())
+                    .to_string();
+                let rule_name = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&rule_id)
+                    .to_string();
+                let domain = entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mixed")
+                    .to_string();
+                let outreach = entry
+                    .get("outreach")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OUT_AMBIENT")
+                    .to_string();
+                let source = entry
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("profile_default")
+                    .to_string();
+                let locked = entry
+                    .get("locked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_urgent = entry
+                    .get("isUrgent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let last_emitted = entry
+                    .get("lastEmittedEmotion")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let mut candidates = Vec::new();
+                if let Some(items) = entry.get("items").and_then(Value::as_array) {
+                    for it in items {
+                        if let Some(code) = it.get("emotion").and_then(Value::as_str) {
+                            let w = it.get("weight").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                            let cluster = it
+                                .get("cluster")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            candidates.push(EmotionPoolCandidate {
+                                emotion: code.trim().to_ascii_lowercase(),
+                                cluster,
+                                weight: w.clamp(0.0, 1.0),
+                            });
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    b.weight
+                        .partial_cmp(&a.weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                rows.push(EmotionPoolRow {
+                    rule_id,
+                    rule_name,
+                    domain,
+                    outreach,
+                    source,
+                    locked,
+                    is_urgent,
+                    last_emitted,
+                    candidates,
+                });
+            }
+            rows.sort_by(|a, b| {
+                b.locked
+                    .cmp(&a.locked)
+                    .then_with(|| b.is_urgent.cmp(&a.is_urgent))
+                    .then_with(|| a.rule_id.cmp(&b.rule_id))
+            });
+            if self.rules_count == 0 {
+                self.rules_count = rows.len();
+            }
+            self.emotion_pools = rows;
+        }
+
+        // 推算当前主导情绪与效价/唤醒度（valence / arousal）
+        let explicit_dom = em
+            .get("dominantEmotion")
+            .or_else(|| em.get("dominant_emotion"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let picked = explicit_dom
+            .or_else(|| self.recent_emotions.last().cloned())
+            .or_else(|| {
+                em.get("profile")
+                    .and_then(|p| p.get("emotionSensitivities"))
+                    .and_then(Value::as_object)
+                    .and_then(|sens| {
+                        sens.iter()
+                            .filter_map(|(k, v)| v.as_f64().map(|n| (k.clone(), n)))
+                            .max_by(|a, b| {
+                                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(k, _)| k.to_ascii_lowercase())
+                    })
+            })
+            .unwrap_or_else(|| "neutral".to_string());
+
+        self.dominant_emotion = picked;
+        let (default_v, default_a) = emotion_code_va(&self.dominant_emotion);
+        self.mood_valence = em
+            .get("moodValence")
+            .or_else(|| em.get("mood_valence"))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(-1.0, 1.0))
+            .unwrap_or(default_v);
+        self.mood_arousal = em
+            .get("moodArousal")
+            .or_else(|| em.get("mood_arousal"))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(-1.0, 1.0))
+            .unwrap_or(default_a);
+    }
+}
+
+pub(super) fn emotion_code_label_zh(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "happy" => "开心明快",
+        "tease" => "调侃坏笑",
+        "warm" => "温柔关切",
+        "think" => "专注思索",
+        "curious" => "好奇倾听",
+        "shock" => "干脆告警",
+        "shy" => "害羞反差",
+        "pout" => "轻嗔吐槽",
+        "sleepy" => "慵懒留白",
+        _ => "平静稳态",
+    }
+}
+
+pub(super) fn emotion_code_va(code: &str) -> (f32, f32) {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "happy" => (0.78, 0.68),
+        "tease" => (0.52, 0.58),
+        "warm" => (0.66, 0.25),
+        "curious" => (0.42, 0.55),
+        "think" => (0.10, 0.36),
+        "shy" => (0.22, 0.42),
+        "sleepy" => (0.08, -0.45),
+        "pout" => (-0.28, 0.48),
+        "shock" => (-0.35, 0.88),
+        _ => (0.00, 0.15),
     }
 }
 
@@ -1048,6 +1526,10 @@ pub struct PanelsState {
     pub cognitive_timeline_source: Option<String>,
     pub cognitive_timeline: Vec<CognitiveTimelineEvent>,
     pub cognitive_feedback_marks: BTreeMap<String, String>,
+
+    // ── v2.6 认知双子页与主动意图情绪池 (Always-On Intent v2.5) ──────────────
+    pub cognitive_sub_tab: CognitiveSubTab,
+    pub always_on_intent: AlwaysOnIntentState,
 }
 
 impl Default for PanelsState {
@@ -1280,11 +1762,20 @@ impl Default for PanelsState {
             cognitive_timeline_source: None,
             cognitive_timeline: Vec::new(),
             cognitive_feedback_marks: BTreeMap::new(),
+
+            cognitive_sub_tab: CognitiveSubTab::Sentinel,
+            always_on_intent: AlwaysOnIntentState::default(),
         }
     }
 }
 
 impl PanelsState {
+    /// 供主窗口「绕边情绪流光边框」直接读取当前主动意图主导情绪标签。
+    #[allow(dead_code)]
+    pub fn current_mood_label(&self) -> &str {
+        self.always_on_intent.current_mood_label()
+    }
+
     /// 统一消费全部 ECHO / 3D 星图 / 候选《墨》 / 四域存储 / Vital / Diary / MCP / Avatar 扩展事件，
     /// 返回可选 Toast 提示 `(text, ok)`。
     #[allow(dead_code)]

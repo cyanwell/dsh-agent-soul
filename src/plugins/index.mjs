@@ -24,7 +24,12 @@ function resolveDefaultRepoPluginsDir() {
   return candidates[0];
 }
 const DEFAULT_REPO_PLUGINS_DIR = resolveDefaultRepoPluginsDir();
-export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze(['soul-swarm', 'agent-committee', 'dejavu']);
+export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
+  'soul-swarm',
+  'agent-committee',
+  'dejavu',
+  'always-on-intent',
+]);
 
 /**
  * 将插件模块或描述符标准化为 PluginHost 可直接注册的内置描述符。
@@ -254,7 +259,7 @@ function compareSemver(a, b) {
 }
 
 /**
- * 将仓库内置的一等核心插件（soul-swarm / agent-committee / dejavu）转换为内置描述符：
+ * 将仓库内置的一等核心插件（soul-swarm / agent-committee / dejavu / always-on-intent）转换为内置描述符：
  *   - 无需用户手动复制到 <dataDir>/plugins 即可开箱启用（含全部 /api/p/* 兼容路由与 MCP 工具）；
  *   - 若用户目录 userPluginsDir 已安装同 id 副本：
  *     · 若用户副本未声明版本或版本 >= 内置版本，自动让位给用户副本；

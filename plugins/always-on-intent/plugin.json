@@ -1,0 +1,21 @@
+{
+  "id": "always-on-intent",
+  "name": "常驻主动意图状态机（v2.5 · 情绪引擎联动与多模型策略）",
+  "version": "2.5.0",
+  "description": "面向常驻型 Agent 的确定性事件触发状态机插件：内置可随时维护的情绪引擎（历史语料校准倾向系数、最终情绪参数与逐规则情绪池联动 SM-C 审计及双轴防复读）、全量接入 Soul 已配置模型按环节分设策略、首次触发自动在 Soul 新建真会话，以及开放 data/sensors 外挂探针目录。",
+  "category": "companion",
+  "main": "index.mjs",
+  "spc": "1.0",
+  "ns": "standard",
+  "isolation": "inline",
+  "requires": [],
+  "optional": ["service:llm", "service:store"],
+  "capabilities": ["tool", "mcp", "route", "service", "timer"],
+  "meta": {
+    "license": "MIT",
+    "ui": {
+      "webUrl": "/api/p/always-on-intent/ui",
+      "navLabel": "常驻意图"
+    }
+  }
+}

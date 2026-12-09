@@ -874,6 +874,62 @@ impl TextureLruCache {
         self.grain_loaded = false;
         self.cached_atlas_meta = None;
     }
+
+    /// 按需加载 P3R 4K 全图壁纸进 LRU 纹理缓存（单张 4K PNG 仅在使用时懒加载，由 LRU 预算自动回收）。
+    pub fn load_p3r_wallpaper_full(
+        &mut self,
+        ctx: &Context,
+        entry: &P3rWallpaperEntry,
+    ) -> Option<(TextureId, [usize; 2])> {
+        let key = format!("p3r_wp_full_{}", entry.slug);
+        self.load_or_get_file_with_size(ctx, &key, &entry.path, TextureOptions::LINEAR)
+    }
+
+    /// 按需解码并缩放 P3R 壁纸缩略图进 LRU 纹理缓存（供画廊网格展示 18 张壁纸，零启动卡顿、极低显存占用）。
+    pub fn load_p3r_wallpaper_thumbnail(
+        &mut self,
+        ctx: &Context,
+        entry: &P3rWallpaperEntry,
+        max_edge_px: u32,
+    ) -> Option<(TextureId, [usize; 2])> {
+        let clamped_edge = max_edge_px.clamp(96, 1024);
+        let key = format!("p3r_wp_thumb_{}_{}", entry.slug, clamped_edge);
+        if let Some(h) = self.inner.get(&key) {
+            return Some((h.id(), h.size()));
+        }
+        if self.failed_keys.contains_key(&key) {
+            return None;
+        }
+        let Ok(bytes) = fs::read(&entry.path) else {
+            self.failed_keys.insert(key, self.inner.current_frame());
+            return None;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            self.failed_keys.insert(key, self.inner.current_frame());
+            return None;
+        };
+        let resized = if img.width() > clamped_edge || img.height() > clamped_edge {
+            img.resize(
+                clamped_edge,
+                clamped_edge,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            self.failed_keys.insert(key, self.inner.current_frame());
+            return None;
+        }
+        let dims = [w as usize, h as usize];
+        let color_img = ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
+        let handle = ctx.load_texture(&key, color_img, TextureOptions::LINEAR);
+        let id = handle.id();
+        self.insert(key, handle);
+        Some((id, dims))
+    }
 }
 
 #[inline]
@@ -944,6 +1000,7 @@ impl V22AssetLocator {
             search_dirs.push(code_dir.join("src").join("web").join("assets").join("v22"));
             fallback_dirs.push(code_dir.join("src").join("web").join("assets"));
             push_web_root(code_dir.join("src").join("web"));
+            push_web_root(code_dir.clone());
             config_candidates.push(code_dir.join("config.json"));
             config_candidates.push(code_dir.join("data").join("config.json"));
             if code_dir != root {
@@ -1148,7 +1205,14 @@ impl V22AssetLocator {
         let slug = theme.as_str();
         let theme_rel = theme.backdrop_filename();
 
-        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
+        if !matches!(
+            theme,
+            ThemeId::AbyssalBiolume
+                | ThemeId::GeminiStarcat
+                | ThemeId::P3rReload
+                | ThemeId::HorizonPorcelain
+                | ThemeId::HorizonVoid
+        ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov.manifest.assets.stage_backgrounds.get(slug) {
                     if let Some(p) = self.resolve_in_private_override(mapped) {
@@ -1203,7 +1267,14 @@ impl V22AssetLocator {
         let rel_portrait_webp = format!("portraits/{slug}.webp");
 
         // 04 深海鲸歌与 11 星语猫娘始终优先展示自身专属公开立绘，不走私享皮肤覆盖
-        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
+        if !matches!(
+            theme,
+            ThemeId::AbyssalBiolume
+                | ThemeId::GeminiStarcat
+                | ThemeId::P3rReload
+                | ThemeId::HorizonPorcelain
+                | ThemeId::HorizonVoid
+        ) {
             if let Some(ov) = &self.skin_override {
                 if let Some(mapped) = ov
                     .manifest
@@ -1273,7 +1344,14 @@ impl V22AssetLocator {
             }
         };
         let slug = theme.as_str();
-        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
+        if !matches!(
+            theme,
+            ThemeId::AbyssalBiolume
+                | ThemeId::GeminiStarcat
+                | ThemeId::P3rReload
+                | ThemeId::HorizonPorcelain
+                | ThemeId::HorizonVoid
+        ) {
             if let Some(ov) = &self.skin_override {
                 push_unique(ov.base_dir.clone());
                 push_unique(ov.base_dir.join("themes").join(slug));
@@ -1298,15 +1376,18 @@ impl V22AssetLocator {
     /// 定位无缝微肌理文件（宣纸 / 墨曜颗粒 / 碳黑磨砂）。
     pub fn resolve_micro_texture(&self, theme: ThemeId) -> Option<PathBuf> {
         let candidates: &[&str] = match theme {
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
-                &["tex-xuan-paper.png", "tex-xuan-paper.webp"]
+            ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::HorizonPorcelain => &["tex-xuan-paper.png", "tex-xuan-paper.webp"],
+            ThemeId::ObsidianPrism | ThemeId::P3rReload => {
+                &["tex-slate-matte.png", "tex-obsidian-grain.png"]
             }
-            ThemeId::ObsidianPrism => &["tex-slate-matte.png", "tex-obsidian-grain.png"],
             ThemeId::AbyssalBiolume
             | ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
-            | ThemeId::GeminiStarcat => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
+            | ThemeId::GeminiStarcat
+            | ThemeId::HorizonVoid => &["tex-obsidian-grain.png", "tex-slate-matte.png"],
         };
         for name in candidates {
             if let Some(p) = self.resolve_v22(name) {
@@ -1326,14 +1407,24 @@ impl V22AssetLocator {
         let slug = theme.as_str();
         let legacy_key = match theme {
             ThemeId::AbyssalBiolume => "deep-whale",
-            ThemeId::ObsidianPrism => "kinetic-monolith",
+            ThemeId::ObsidianPrism | ThemeId::P3rReload => "kinetic-monolith",
             ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
-            | ThemeId::GeminiStarcat => "astral-study",
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => "celadon-editorial",
+            | ThemeId::GeminiStarcat
+            | ThemeId::HorizonVoid => "astral-study",
+            ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::HorizonPorcelain => "celadon-editorial",
         };
-        if !matches!(theme, ThemeId::AbyssalBiolume | ThemeId::GeminiStarcat) {
+        if !matches!(
+            theme,
+            ThemeId::AbyssalBiolume
+                | ThemeId::GeminiStarcat
+                | ThemeId::P3rReload
+                | ThemeId::HorizonPorcelain
+                | ThemeId::HorizonVoid
+        ) {
             if let Some(ov) = &self.skin_override {
                 let fallback_key = if theme.is_light() {
                     "celadon-editorial"
@@ -1561,6 +1652,383 @@ fn scan_soul_root_skin_override(soul_root: &Path) -> Option<DiscoveredSkinOverri
         primary.fallback_base_dir = Some(secondary.base_dir);
     }
     Some(primary)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.6 P3R 九角色 18 张 4K 壁纸智能发现器 (P3rWallpaperCatalog)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// P3R 4K 壁纸双画风枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum P3rWallpaperStyle {
+    /// 负空间立绘 (2160x3240，slug 后缀 `_s1`)
+    Portrait,
+    /// 16:9 总攻击 4K 壁纸 (3840x2160，slug 后缀 `_s2`)
+    AllOut,
+}
+
+#[allow(dead_code)]
+impl P3rWallpaperStyle {
+    #[inline]
+    pub fn slug_suffix(self) -> &'static str {
+        match self {
+            Self::Portrait => "s1",
+            Self::AllOut => "s2",
+        }
+    }
+
+    #[inline]
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Portrait => "负空间立绘",
+            Self::AllOut => "16:9 总攻击 4K",
+        }
+    }
+}
+
+/// 九位 AI 角色静态元数据定义。
+#[derive(Debug, Clone, Copy)]
+pub struct P3rCharacterSpec {
+    pub order: u8,
+    pub id: &'static str,
+    pub display_name_zh: &'static str,
+    pub short_name_zh: &'static str,
+    pub accent_rgb: [u8; 3],
+    pub match_keywords: &'static [&'static str],
+}
+
+pub const P3R_CHARACTER_SPECS: [P3rCharacterSpec; 9] = [
+    P3rCharacterSpec {
+        order: 1,
+        id: "gemini",
+        display_name_zh: "Gemini 哈基米",
+        short_name_zh: "哈基米",
+        accent_rgb: [0x49, 0xE6, 0xFF],
+        match_keywords: &["gemini", "哈基米", "hajimi"],
+    },
+    P3rCharacterSpec {
+        order: 2,
+        id: "deepseek",
+        display_name_zh: "DeepSeek 鲸禾",
+        short_name_zh: "鲸禾",
+        accent_rgb: [0x38, 0xBD, 0xF8],
+        match_keywords: &["deepseek", "鲸禾", "jinghe", "whale"],
+    },
+    P3rCharacterSpec {
+        order: 3,
+        id: "chatgpt",
+        display_name_zh: "ChatGPT 白龙",
+        short_name_zh: "白龙",
+        accent_rgb: [0x3B, 0xE8, 0xB0],
+        match_keywords: &["chatgpt", "gpt", "白龙", "bailong"],
+    },
+    P3rCharacterSpec {
+        order: 4,
+        id: "claude",
+        display_name_zh: "Claude 小C",
+        short_name_zh: "小C",
+        accent_rgb: [0xF5, 0x9E, 0x0B],
+        match_keywords: &["claude", "小c", "xiaoc"],
+    },
+    P3rCharacterSpec {
+        order: 5,
+        id: "kimi",
+        display_name_zh: "Kimi",
+        short_name_zh: "Kimi",
+        accent_rgb: [0x9A, 0x85, 0xFF],
+        match_keywords: &["kimi"],
+    },
+    P3rCharacterSpec {
+        order: 6,
+        id: "qwen",
+        display_name_zh: "Qwen 千问",
+        short_name_zh: "千问",
+        accent_rgb: [0x63, 0x66, 0xF1],
+        match_keywords: &["qwen", "千问", "qianwen"],
+    },
+    P3rCharacterSpec {
+        order: 7,
+        id: "minimax",
+        display_name_zh: "MiniMax 海螺娘",
+        short_name_zh: "海螺娘",
+        accent_rgb: [0xF4, 0x72, 0xB6],
+        match_keywords: &["minimax", "海螺", "hailuo"],
+    },
+    P3rCharacterSpec {
+        order: 8,
+        id: "grok",
+        display_name_zh: "Grok Ani",
+        short_name_zh: "Ani",
+        accent_rgb: [0xE1, 0x1D, 0x48],
+        match_keywords: &["grok", "_ani", "ani_"],
+    },
+    P3rCharacterSpec {
+        order: 9,
+        id: "glm",
+        display_name_zh: "GLM 青鸾",
+        short_name_zh: "青鸾",
+        accent_rgb: [0x2D, 0xD4, 0xBF],
+        match_keywords: &["glm", "青鸾", "qingluan"],
+    },
+];
+
+/// 单张已发现的 P3R 4K 壁纸条目（仅保存轻量路径元数据，按需延迟加载纹理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P3rWallpaperEntry {
+    /// 规范 slug（如 `"deepseek_s2"`、`"gemini_s1"`），可直接写入 `ThemeOverrides::p3r_wallpaper_slug`。
+    pub slug: String,
+    pub character_order: u8,
+    pub character_id: &'static str,
+    pub character_name_zh: &'static str,
+    pub short_name_zh: &'static str,
+    pub accent_rgb: [u8; 3],
+    pub style: P3rWallpaperStyle,
+    pub path: PathBuf,
+    pub file_size_bytes: u64,
+}
+
+/// P3R 九角色 18 张 4K 壁纸动态扫描目录（零启动解码、零用户名硬编码）。
+#[derive(Debug, Clone, Default)]
+pub struct P3rWallpaperCatalog {
+    root_dir: Option<PathBuf>,
+    entries: Vec<P3rWallpaperEntry>,
+}
+
+#[allow(dead_code)]
+impl P3rWallpaperCatalog {
+    /// 运行时自动探测候选壁纸目录：
+    /// 1) `AGENT_SOUL_P3R_WALLPAPERS_DIR` 环境变量；
+    /// 2) `%USERPROFILE%\AgentSoulData\wallpapers\p3r-4k`（Unix 回退 `$HOME/AgentSoulData/wallpapers/p3r-4k`）；
+    /// 3) `<exe_dir>\wallpapers\p3r-4k`；
+    /// 4) `<app_root>\themes\p3r-reload\wallpapers`。
+    pub fn discover() -> Self {
+        let mut roots = Vec::new();
+        if let Some(env_dir) = std::env::var_os("AGENT_SOUL_P3R_WALLPAPERS_DIR") {
+            let p = PathBuf::from(env_dir);
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            roots.push(
+                PathBuf::from(home)
+                    .join("AgentSoulData")
+                    .join("wallpapers")
+                    .join("p3r-4k"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                roots.push(exe_dir.join("wallpapers").join("p3r-4k"));
+            }
+        }
+        if let Some(app_root) = discover_app_root() {
+            let code_dir = resolve_code_dir(&app_root);
+            roots.push(
+                code_dir
+                    .join("themes")
+                    .join("p3r-reload")
+                    .join("wallpapers"),
+            );
+            roots.push(app_root.join("wallpapers").join("p3r-4k"));
+        }
+        Self::discover_in_dirs(&roots)
+    }
+
+    /// 在指定目录列表中递归扫描（深度上限 3 层）并识别 P3R 9 角色 × 2 画风壁纸。
+    pub fn discover_in_dirs(candidate_roots: &[PathBuf]) -> Self {
+        let mut entries: Vec<P3rWallpaperEntry> = Vec::new();
+        let mut seen_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut primary_root: Option<PathBuf> = None;
+
+        for root in candidate_roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_image_files_recursive(root, 3, &mut files);
+            files.sort();
+            let before = entries.len();
+            for path in files {
+                let Some(entry) = classify_p3r_wallpaper_file(&path) else {
+                    continue;
+                };
+                if seen_slugs.insert(entry.slug.clone()) {
+                    entries.push(entry);
+                }
+            }
+            if entries.len() > before && primary_root.is_none() {
+                primary_root = Some(root.clone());
+            }
+        }
+
+        // 确定性排序：按 1..9 角色顺序，同角色先 16:9 总攻击 (_s2) 后负空间立绘 (_s1)
+        entries.sort_by_key(|e| {
+            let style_rank = match e.style {
+                P3rWallpaperStyle::AllOut => 0u8,
+                P3rWallpaperStyle::Portrait => 1u8,
+            };
+            (e.character_order, style_rank, e.slug.clone())
+        });
+
+        Self {
+            root_dir: primary_root,
+            entries,
+        }
+    }
+
+    #[inline]
+    pub fn root_dir(&self) -> Option<&Path> {
+        self.root_dir.as_deref()
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[P3rWallpaperEntry] {
+        &self.entries
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 按规范 slug 查找壁纸（不区分大小写，支持 `"deepseek_s2"` / `"deepseek"` 简写回退）。
+    pub fn find_by_slug(&self, slug: &str) -> Option<&P3rWallpaperEntry> {
+        let q = slug.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.slug.eq_ignore_ascii_case(&q))
+            .or_else(|| {
+                // 若只传入角色名（如 "deepseek"），优先命中 16:9 总攻击壁纸
+                self.entries
+                    .iter()
+                    .find(|e| e.character_id == q && e.style == P3rWallpaperStyle::AllOut)
+                    .or_else(|| self.entries.iter().find(|e| e.character_id == q))
+            })
+    }
+
+    /// 过滤指定画风的全部壁纸（9 张负空间立绘或 9 张 16:9 总攻击壁纸）。
+    pub fn entries_for_style(&self, style: P3rWallpaperStyle) -> Vec<&P3rWallpaperEntry> {
+        self.entries.iter().filter(|e| e.style == style).collect()
+    }
+
+    /// 过滤指定角色的双画风壁纸。
+    pub fn entries_for_character(&self, character_id: &str) -> Vec<&P3rWallpaperEntry> {
+        let q = character_id.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| e.character_id == q)
+            .collect()
+    }
+
+    /// 返回默认推荐壁纸（优先 DeepSeek 鲸禾 16:9 总攻击 `"deepseek_s2"`，否则任意首张 16:9，否则首张）。
+    pub fn default_allout_or_first(&self) -> Option<&P3rWallpaperEntry> {
+        self.find_by_slug("deepseek_s2")
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.style == P3rWallpaperStyle::AllOut)
+            })
+            .or_else(|| self.entries.first())
+    }
+}
+
+fn collect_image_files_recursive(dir: &Path, depth_left: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if depth_left > 0 {
+                collect_image_files_recursive(&p, depth_left - 1, out);
+            }
+        } else if p.is_file() {
+            let is_img = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "webp" | "jpg" | "jpeg"
+                    )
+                })
+                .unwrap_or(false);
+            if is_img {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn classify_p3r_wallpaper_file(path: &Path) -> Option<P3rWallpaperEntry> {
+    let fname = path.file_name()?.to_str()?;
+    let fname_lower = fname.to_ascii_lowercase();
+    let parent_lower = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let spec = P3R_CHARACTER_SPECS.iter().find(|spec| {
+        spec.match_keywords
+            .iter()
+            .any(|kw| fname_lower.contains(kw))
+    })?;
+
+    let is_allout = fname_lower.contains("总攻击")
+        || fname_lower.contains("allout")
+        || fname_lower.contains("all_out")
+        || fname_lower.contains("3840x2160")
+        || fname_lower.contains("_s2")
+        || fname_lower.contains("-s2")
+        || parent_lower.contains("总攻击")
+        || parent_lower.contains("style2")
+        || parent_lower.contains("3840x2160")
+        || parent_lower.contains("16比9");
+
+    let is_portrait = fname_lower.contains("初始立绘")
+        || fname_lower.contains("立绘")
+        || fname_lower.contains("portrait")
+        || fname_lower.contains("2160x3240")
+        || fname_lower.contains("_s1")
+        || fname_lower.contains("-s1")
+        || parent_lower.contains("立绘")
+        || parent_lower.contains("style1")
+        || parent_lower.contains("2160x3240");
+
+    let style = if is_allout {
+        P3rWallpaperStyle::AllOut
+    } else if is_portrait {
+        P3rWallpaperStyle::Portrait
+    } else {
+        P3rWallpaperStyle::AllOut
+    };
+
+    let slug = format!("{}_{}", spec.id, style.slug_suffix());
+    let file_size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    Some(P3rWallpaperEntry {
+        slug,
+        character_order: spec.order,
+        character_id: spec.id,
+        character_name_zh: spec.display_name_zh,
+        short_name_zh: spec.short_name_zh,
+        accent_rgb: spec.accent_rgb,
+        style,
+        path: path.to_path_buf(),
+        file_size_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1872,6 +2340,54 @@ mod tests {
                 .join("spatial-astral-study.microrig")
                 .is_file()
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p3r_wallpaper_catalog_discovers_all_9_characters_and_2_styles_lazily() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(77);
+        let root = std::env::temp_dir().join(format!("agentsoul_p3r_wp_test_{nonce}"));
+        let pack = root.join("AgentSoul-P3R-4K超清壁纸包");
+        let dir_s1 = pack.join("01_初始负空间立绘_9张_2160x3240");
+        let dir_s2 = pack.join("02_16比9总攻击壁纸_9张_3840x2160_4K");
+        fs::create_dir_all(&dir_s1).unwrap();
+        fs::create_dir_all(&dir_s2).unwrap();
+
+        let files = [
+            "01_哈基米_Gemini",
+            "02_鲸禾_DeepSeek",
+            "03_白龙前辈_ChatGPT",
+            "04_小C_Claude",
+            "05_Kimi_Kimi",
+            "06_千问_Qwen",
+            "07_海螺娘_MiniMax",
+            "08_Ani_Grok",
+            "09_青鸾_GLM",
+        ];
+        for stem in files {
+            fs::write(dir_s1.join(format!("{stem}_初始立绘_2160x3240.png")), b"stub").unwrap();
+            fs::write(dir_s2.join(format!("{stem}_总攻击4K_3840x2160.png")), b"stub").unwrap();
+        }
+
+        let catalog = P3rWallpaperCatalog::discover_in_dirs(&[root.clone()]);
+        assert_eq!(catalog.len(), 18, "must discover all 9x2 = 18 P3R wallpapers");
+        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::Portrait).len(), 9);
+        assert_eq!(catalog.entries_for_style(P3rWallpaperStyle::AllOut).len(), 9);
+
+        let ds = catalog.find_by_slug("deepseek_s2").expect("deepseek_s2 must exist");
+        assert_eq!(ds.character_name_zh, "DeepSeek 鲸禾");
+        assert_eq!(ds.style, P3rWallpaperStyle::AllOut);
+        assert_eq!(catalog.default_allout_or_first().map(|e| e.slug.as_str()), Some("deepseek_s2"));
+        assert_eq!(catalog.find_by_slug("glm_s1").map(|e| e.character_name_zh), Some("GLM 青鸾"));
+        assert_eq!(catalog.find_by_slug("grok_s2").map(|e| e.character_name_zh), Some("Grok Ani"));
+
+        // 缺失目录必须安全返回空列表且不 panic
+        let empty = P3rWallpaperCatalog::discover_in_dirs(&[PathBuf::from("Z:/missing_p3r_dir_xyz")]);
+        assert!(empty.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

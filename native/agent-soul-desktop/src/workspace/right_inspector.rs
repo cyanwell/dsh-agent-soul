@@ -213,9 +213,12 @@ pub fn render_right_inspector(
             | ThemeId::AbyssalBiolume
             | ThemeId::AstrolabeLattice
             | ThemeId::GoldenDuskStudy
-            | ThemeId::GeminiStarcat => palette::with_alpha(tp.bg_chrome, 120),
-            ThemeId::ObsidianPrism => palette::with_alpha(tp.surface_0, 215),
-            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+            | ThemeId::GeminiStarcat
+            | ThemeId::HorizonVoid => palette::with_alpha(tp.bg_chrome, 120),
+            ThemeId::ObsidianPrism | ThemeId::P3rReload => palette::with_alpha(tp.surface_0, 215),
+            ThemeId::NeoCeladonEditorial
+            | ThemeId::SunlitConservatory
+            | ThemeId::HorizonPorcelain => {
                 palette::with_alpha(tp.surface_0, 232)
             }
         }
@@ -1153,6 +1156,8 @@ fn render_soulrig_wide_stage_tab(
                 | ThemeId::AstrolabeLattice
                 | ThemeId::GoldenDuskStudy
                 | ThemeId::GeminiStarcat
+                | ThemeId::P3rReload
+                | ThemeId::HorizonVoid
         ) {
             let left_fade_w = 24.0_f32.min(stage_rect.width() * 0.12);
             paint_horizontal_gradient_strip(

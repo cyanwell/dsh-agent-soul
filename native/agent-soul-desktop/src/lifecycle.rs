@@ -2228,6 +2228,7 @@ mod tests {
             motion_mode: MotionMode::Reduced,
             font_scale: 1.12,
             sync_avatar_on_theme_change: false,
+            ..Default::default()
         };
         assert!(save_desktop_theme_overrides_in_dir(&data_dir, &custom).is_ok());
 

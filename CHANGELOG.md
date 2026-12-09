@@ -4,7 +4,21 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.5.0.md`](release-notes-2.5.0.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.6.0.md`](release-notes-2.6.0.md)。
+
+---
+
+### 2.6.0 十一曜旗舰美学与四分页主题商店、HPA 插件架构、Always-On 主动意图情绪引擎、GitHub CLI 协作反馈与桌面动态壁纸挂载（2026-12-10）
+
+- **十一曜旗舰原生美学体系 & 社区大师三件套一等实装（详见 [`release-notes-2.6.0.md`](release-notes-2.6.0.md)）**：
+  - 原生桌面端升级至 11 套一等主题（新增 `P3R Reload` 午夜电青斜切风 + 9 角色 18×4K 壁纸动态速切与对角线转场、`Horizon Porcelain` 视界瓷白光学内棱镜、`Horizon Void` GLSL 330 Core 引力黑洞吸积盘着色器 + CPU 自动回退），全 11 主题 × 5 级表面 100% 通过 WCAG 2.1 AA/AAA 对比度门禁。
+  - 实装阅读场景自动降暗背景（`<= 0.20`）、联动实时主导情绪的绕边流光边框（`MoodBorderBeam`）、Rack-Focus 景深暗纱，以及 `tools/ui-design-gate.mjs` 美学反模式自动化门禁。
+- **四分页主题中心工作台 + 在线社区商店 + Win32 `WorkerW` 桌面动态壁纸挂载**：
+  - 主题中心重构为「旗舰十一曜 / 在线社区商店 / 五维深度工坊 / 打包投稿与 PR 发布」4 分页；支持直连 `v4main/themes/registry.json` 拉取商店、10 秒试穿（`Esc` 还原）、一键安装/卸载与按需下载 4K 扩展包（HTTPS 白名单 + 302 SSRF 拦截 + SHA-256 + Zip Slip 防护）；吸收 HORIZON（MIT）Win32 `WorkerW` 桌面壁纸挂载（兼容 Win10 / Win11 24H2 `RaisedDesktop`，全屏遮挡自动 0% GPU 休眠）。
+- **内置 GitHub CLI (`gh`) 协作引擎 & 一键脱敏提 Issue**：
+  - 底栏新增「反馈 / 提 Issue」原生弹窗，支持自动收集 `privacy-guard` 双重脱敏诊断快照预览、调用 `gh` CLI 直发 Issue 或主题 PR，未安装/未登录时优雅降级至浏览器 OAuth / Web 预填链接。
+- **合并 `dev` 核心架构突破（HPA v1.2 + Always-On Intent v2.5 + GSV.CPP 按需接入）**：
+  - 完整合入 6 模块 HPA 插件架构与热重载生命周期、`always-on-intent v2.5.0`（Rust 确定性状态机 + 1,228 行可维护情绪引擎 + 桌面端认知双子页情绪池工作台）、`core-guard` / `echo-live` / `peer-watchdog` 稳定性修复与 `mobile/` 契约对齐；`gsv.cpp` 保留轻量接口与 `gsv.cpp/install-gsv.ps1` 按需一键安装（不预装大模型）。
 
 ---
 

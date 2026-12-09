@@ -31,6 +31,7 @@ use crate::theme::{
     build_visuals_for, glass_card_frame, metric_tile, set_active_theme, status_pill,
     verify_all_themes_wcag_compliance, wcag_contrast_ratio, ThemeId,
 };
+use crate::github_feedback_ui::GITHUB_FEEDBACK_UI_LABELS;
 use crate::theme_center::THEME_CENTER_UI_LABELS;
 #[cfg(test)]
 use crate::theme::palette;
@@ -339,7 +340,7 @@ fn check_visuals_light_contrast(v: &egui::Visuals) -> bool {
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 一母多相八曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
+    // 1. 一母多相十一曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
     let visuals = build_dark_visuals();
     let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
     let v_celadon = build_visuals_for(ThemeId::NeoCeladonEditorial);
@@ -349,6 +350,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let v_astrolabe = build_visuals_for(ThemeId::AstrolabeLattice);
     let v_dusk = build_visuals_for(ThemeId::GoldenDuskStudy);
     let v_starcat = build_visuals_for(ThemeId::GeminiStarcat);
+    let v_p3r = build_visuals_for(ThemeId::P3rReload);
+    let v_porcelain = build_visuals_for(ThemeId::HorizonPorcelain);
+    let v_void = build_visuals_for(ThemeId::HorizonVoid);
     let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
@@ -357,15 +361,18 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let theme_ok = visuals.dark_mode
         && visuals.panel_fill == ThemeId::default().palette().surface_0
         && visuals.window_fill == ThemeId::default().palette().surface_1
-        && ThemeId::ALL.len() == 8
+        && ThemeId::ALL.len() == 11
         && check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
         && check_visuals_dark_luma(&v_astrolabe)
         && check_visuals_dark_luma(&v_dusk)
         && check_visuals_dark_luma(&v_starcat)
+        && check_visuals_dark_luma(&v_p3r)
+        && check_visuals_dark_luma(&v_void)
         && check_visuals_light_contrast(&v_celadon)
         && check_visuals_light_contrast(&v_sunlit)
+        && check_visuals_light_contrast(&v_porcelain)
         && wcag_res.is_ok()
         && v_astral.panel_fill != v_whale.panel_fill
         && v_astral.panel_fill != v_monolith.panel_fill
@@ -376,7 +383,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ok: theme_ok,
         detail: match wcag_res {
             Ok(()) => format!(
-                "8 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1), WCAG 2.1 gate PASS"
+                "11 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS"
             ),
             Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
         },
@@ -571,6 +578,9 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && THEME_CENTER_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && GITHUB_FEEDBACK_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SOULRIG_STAGE_UI_LABELS
@@ -976,7 +986,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 8);
+        assert_eq!(ThemeId::ALL.len(), 11);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -1368,6 +1378,12 @@ mod tests {
             assert!(
                 check_text_no_tofu_symbols(label),
                 "theme_center.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in GITHUB_FEEDBACK_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "github_feedback_ui.rs 标签含易乱码符号: {label}"
             );
         }
         for label in SOULRIG_STAGE_UI_LABELS {
@@ -2076,8 +2092,8 @@ mod tests {
         let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
 
-        // 行为校验 4 (Wave 2.5 -> v2.5.0): 版本 2.5.0 与悬浮桌宠自适应帧率门禁
-        assert_eq!(APP_VERSION, "2.5.0");
+        // 行为校验 4 (v2.6.0): 版本 2.6.0 与悬浮桌宠自适应帧率门禁
+        assert_eq!(APP_VERSION, "2.6.0");
         assert_eq!(
             crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, false),
             66

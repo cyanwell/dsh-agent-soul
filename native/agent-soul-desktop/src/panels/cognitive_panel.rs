@@ -1,23 +1,32 @@
-//! `panels/cognitive_panel.rs` —— 原生融合「认知哨兵（DejaVu 3.0 x HMM 观察窗）」。
+//! `panels/cognitive_panel.rs` —— 原生融合「认知哨兵（DejaVu 3.0 x HMM 观察窗）」与「主动意图与情绪池 (Always-On Intent v2.5)」。
 //!
-//! 对接后端统一原生路由 `/api/cognitive/*`：
+//! 子页 1（`CognitiveSubTab::Sentinel`）对接后端 `/api/cognitive/*`：
 //! - `GET /api/cognitive/overview`：当前 HMM 5 态认知状态解码（`idle / exploring / focused / transitioning / recall_ready`）、
 //!   置信度、5 态归一化概率分布条、活跃主题词胶囊与认识卡统计；
 //! - `POST /api/cognitive/query`：融合 HMM 上下文加权的既视感即时检索盒，展示 `baseScore` + `+hmmContextBoost` 亮彩增幅徽章与 `matchedState` 风险警示；
 //! - `POST /api/cognitive/feedback`：每张召回卡片内置「采纳 / 忽略」反馈按钮，实时反哺权重并写入时间线；
 //! - `GET /api/cognitive/timeline`：融合 HMM 状态跃迁 + 既视感触发 + 人工反馈的统一认知时间线。
+//!
+//! 子页 2（`CognitiveSubTab::AlwaysOnIntent`）对接后端 `/api/p/always-on-intent/*`：
+//! - 情绪态势 KPI 四卡（主导情绪 / 情绪引擎开关 / 活跃规则与桌面传感器 / 最近校准时间）；
+//! - 一键历史情绪校准、手动采样桌面传感器、逐规则情绪池锁定/解锁与重置池操作闭环。
 
-use super::{render_empty_glass_notice, render_kpi_glass_tile, truncate_chars, PanelsState};
+use super::{
+    draw_aurora_progress, emotion_code_label_zh, render_empty_glass_notice, render_kpi_glass_tile,
+    render_semantic_accent_card, truncate_chars, AlwaysOnIntentAction, CognitiveSubTab,
+    EmotionPoolRow, PanelsState,
+};
 use crate::api::ApiHub;
 use crate::theme::{active_palette, palette, type_scale};
 use crate::ui_kit::{
-    action_pill_button, block_card, bold_text, interactive_chip, mono_meta, paint_icon,
-    semantic_badge, status_beacon, workspace_header, IconKind,
+    action_pill_button, block_card, bold_text, interactive_chip, mono_meta, nav_pill_button,
+    paint_icon, paint_pill_tray_into_slot, semantic_badge, status_beacon, toggle_pill_switch,
+    workspace_header, IconKind,
 };
 use crate::ui_motion::SpringConfig;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, ScrollArea,
-    Sense, Stroke, TextEdit, Ui,
+    Sense, Shape, Stroke, TextEdit, Ui,
 };
 
 const HMM_FIVE_STATES: [(&str, &str); 5] = [
@@ -62,7 +71,127 @@ fn short_iso(s: &str) -> String {
     }
 }
 
+fn emotion_color(code: &str) -> Color32 {
+    let tp = active_palette();
+    match code.trim().to_ascii_lowercase().as_str() {
+        "happy" => tp.accent_highlight,
+        "tease" => tp.accent_primary,
+        "warm" => tp.semantic_ok,
+        "curious" => tp.accent_secondary,
+        "think" => tp.semantic_info,
+        "shock" => tp.semantic_err,
+        "pout" => tp.semantic_warn,
+        "shy" => tp.seal_red,
+        "sleepy" => tp.text_secondary,
+        _ => tp.accent_secondary,
+    }
+}
+
+fn preset_label_zh(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "lively" => "活泼外向 (lively)",
+        "gentle" => "温柔治愈 (gentle)",
+        "tsundere" => "灵动傲娇 (tsundere)",
+        "calm" => "沉静克制 (calm)",
+        _ => "均衡自然 (balanced)",
+    }
+}
+
+fn domain_label_zh(domain: &str) -> &'static str {
+    match domain.trim().to_ascii_lowercase().as_str() {
+        "task" => "工程任务",
+        "life" => "日常陪伴",
+        "boundary" => "勿扰边界",
+        _ => "综合场景",
+    }
+}
+
+fn pool_source_label_zh(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "user_edited" => "用户精调",
+        "audit" => "12h 审计演化",
+        _ => "档案默认推导",
+    }
+}
+
+/// 保持原签名 100% 向后兼容；若在「主动意图与情绪池」子页产生操作指令，会同步暂存到
+/// `state.always_on_intent.pending_action`，主窗口也可直接改调 `render_cognitive_panel_with_actions`。
 pub fn render_cognitive_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
+    if let Some(act) = render_cognitive_panel_with_actions(ui, api, state, elapsed) {
+        state.always_on_intent.pending_action = Some(act);
+    }
+}
+
+/// 渲染认知双子页工作台，并在用户在「主动意图与情绪池 (v2.5)」子页点击控制项时返回对应动作。
+pub fn render_cognitive_panel_with_actions(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) -> Option<AlwaysOnIntentAction> {
+    let mut action: Option<AlwaysOnIntentAction> = None;
+
+    // 顶部双子页胶囊切换条（默认 Sentinel 保持兼容）
+    let sub_accent = state.cognitive_sub_tab.accent();
+    let tray_slot = ui.painter().add(Shape::Noop);
+    let tray_inner = Frame::NONE
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                for sub in CognitiveSubTab::ALL {
+                    let active = state.cognitive_sub_tab == sub;
+                    if nav_pill_button(
+                        ui,
+                        sub.icon(),
+                        sub.label_zh(),
+                        active,
+                        sub.accent(),
+                        elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.cognitive_sub_tab = sub;
+                        if sub == CognitiveSubTab::AlwaysOnIntent
+                            && !state.always_on_intent.loaded
+                            && !state.always_on_intent.busy
+                        {
+                            state.always_on_intent.busy = true;
+                            action = Some(AlwaysOnIntentAction::Refresh);
+                        }
+                    }
+                }
+            });
+        });
+    paint_pill_tray_into_slot(
+        ui.painter(),
+        tray_slot,
+        tray_inner.response.rect,
+        13.0,
+        sub_accent,
+    );
+    ui.add_space(10.0);
+
+    match state.cognitive_sub_tab {
+        CognitiveSubTab::Sentinel => {
+            render_cognitive_sentinel_subtab(ui, api, state, elapsed);
+        }
+        CognitiveSubTab::AlwaysOnIntent => {
+            if let Some(a) = render_always_on_intent_subtab(ui, state, elapsed) {
+                action = Some(a);
+            }
+        }
+    }
+
+    action
+}
+
+fn render_cognitive_sentinel_subtab(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
     let tp = active_palette();
 
     if !state.cognitive_loaded {
@@ -621,7 +750,7 @@ pub fn render_cognitive_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                             "cognitive" | "feedback" => tp.accent_highlight,
                             _ => tp.accent_secondary,
                         };
-                        super::render_semantic_accent_card(ui, col, false, |ui| {
+                        render_semantic_accent_card(ui, col, false, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 semantic_badge(ui, &tp, &ev.source, col);
                                 if !ev.event_type.is_empty() {
@@ -654,4 +783,563 @@ pub fn render_cognitive_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 }
             });
         });
+}
+
+fn render_always_on_intent_subtab(
+    ui: &mut Ui,
+    state: &mut PanelsState,
+    elapsed: f32,
+) -> Option<AlwaysOnIntentAction> {
+    let tp = active_palette();
+    let mut action: Option<AlwaysOnIntentAction> = None;
+
+    if !state.always_on_intent.loaded && !state.always_on_intent.busy {
+        state.always_on_intent.busy = true;
+        action = Some(AlwaysOnIntentAction::Refresh);
+    }
+
+    let dom_code = state.always_on_intent.current_mood_label().to_string();
+    let dom_zh = state.always_on_intent.current_mood_zh();
+    let dom_col = emotion_color(&dom_code);
+
+    // 1. 统一页头
+    workspace_header(
+        ui,
+        &tp,
+        IconKind::Sparkles,
+        "常驻主动意图与情绪池工作台",
+        "Always-On Intent v2.5 · 实时情绪态势监控 · 一键历史情绪校准 · 逐规则正交情绪池锁控",
+        dom_col,
+        elapsed,
+        |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Galaxy),
+                "打开 Web 完整工坊",
+                tp.accent_primary,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.pending_open_url = Some("/api/p/always-on-intent/ui".to_string());
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                if state.always_on_intent.busy {
+                    "同步中..."
+                } else {
+                    "刷新状态"
+                },
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && !state.always_on_intent.busy
+            {
+                state.always_on_intent.busy = true;
+                action = Some(AlwaysOnIntentAction::Refresh);
+            }
+        },
+    );
+    ui.add_space(10.0);
+
+    // 若插件未启用或离线，优雅渲染引导卡片（绝不白屏或崩溃）
+    if state.always_on_intent.plugin_offline {
+        let reason = state
+            .always_on_intent
+            .offline_reason
+            .clone()
+            .unwrap_or_else(|| {
+                "后端尚未挂载 always-on-intent 插件路由，或插件当前处于停用状态。".to_string()
+            });
+        block_card(ui, &tp, Some(tp.semantic_warn), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    16.0,
+                    IconKind::PluginCube,
+                    tp.semantic_warn,
+                    elapsed,
+                );
+                ui.label(bold_text(
+                    "主动意图插件未启用或暂未就绪",
+                    type_scale::SUBTITLE,
+                    tp.text_primary,
+                ));
+                semantic_badge(ui, &tp, "优雅离线态", tp.semantic_warn);
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(reason)
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "你可以在「插件工坊」启用 always-on-intent (v2.5)，或点击下方按钮重新探测连接。",
+                )
+                .size(type_scale::MICRO)
+                .color(tp.text_muted),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "重新探测连接",
+                    tp.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.always_on_intent.busy
+                {
+                    state.always_on_intent.busy = true;
+                    action = Some(AlwaysOnIntentAction::Refresh);
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::PluginCube),
+                    "前往插件工坊",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.pending_open_tab = Some("plugins".to_string());
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Galaxy),
+                    "打开 Web 完整工坊",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.pending_open_url = Some("/api/p/always-on-intent/ui".to_string());
+                }
+            });
+        });
+        return action;
+    }
+
+    // 2. 顶部情绪态势 KPI 四卡
+    let valence = state.always_on_intent.mood_valence;
+    let arousal = state.always_on_intent.mood_arousal;
+    let mood_sub = format!("{dom_code} · 效价 {valence:+.2} / 唤醒 {arousal:+.2}");
+    let emotion_on = state.always_on_intent.emotion_enabled;
+    let preset_sub = preset_label_zh(&state.always_on_intent.preset_label);
+    let rules_val = format!("{} 条活跃", state.always_on_intent.rules_count);
+    let sensor_sub = if state.always_on_intent.sensor_summary.trim().is_empty() {
+        "等待桌面传感器采样".to_string()
+    } else {
+        truncate_chars(&state.always_on_intent.sensor_summary, 24)
+    };
+    let cal_val = state
+        .always_on_intent
+        .last_calibrated_at
+        .as_deref()
+        .map(short_iso)
+        .unwrap_or_else(|| "尚未校准".to_string());
+    let cal_sub = if state.always_on_intent.calibration_busy {
+        "正在分析本地会话历史...".to_string()
+    } else if state.always_on_intent.recent_emotions.is_empty() {
+        "支持随时基于历史重校".to_string()
+    } else {
+        format!("近期触发 {} 次情绪", state.always_on_intent.recent_emotions.len())
+    };
+
+    ui.columns(4, |cols| {
+        render_kpi_glass_tile(
+            &mut cols[0],
+            IconKind::Sparkles,
+            "当前主导情绪",
+            dom_zh,
+            &mood_sub,
+            dom_col,
+            elapsed,
+        );
+        render_kpi_glass_tile(
+            &mut cols[1],
+            IconKind::VitalPulse,
+            "情绪引擎开关",
+            if emotion_on { "已启用" } else { "已暂停" },
+            preset_sub,
+            if emotion_on {
+                tp.semantic_ok
+            } else {
+                tp.text_muted
+            },
+            elapsed,
+        );
+        render_kpi_glass_tile(
+            &mut cols[2],
+            IconKind::Layers,
+            "活跃规则与传感器",
+            &rules_val,
+            &sensor_sub,
+            tp.accent_secondary,
+            elapsed,
+        );
+        render_kpi_glass_tile(
+            &mut cols[3],
+            IconKind::RefreshSync,
+            "最近情绪校准",
+            &cal_val,
+            &cal_sub,
+            tp.accent_primary,
+            elapsed,
+        );
+    });
+    ui.add_space(10.0);
+
+    // 3. 原生操作栏（情绪引擎开关 + 刷新状态 + 一键历史情绪校准 + 手动采样桌面传感器）
+    block_card(ui, &tp, Some(tp.accent_primary), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let mut next_emotion_on = state.always_on_intent.emotion_enabled;
+            let sw = toggle_pill_switch(
+                ui,
+                &mut next_emotion_on,
+                "情绪引擎开关",
+                tp.semantic_ok,
+            );
+            if sw.clicked() && !state.always_on_intent.busy {
+                state.always_on_intent.emotion_enabled = next_emotion_on;
+                state.always_on_intent.busy = true;
+                action = Some(AlwaysOnIntentAction::ToggleEmotion(next_emotion_on));
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                if state.always_on_intent.busy {
+                    "刷新中..."
+                } else {
+                    "刷新状态"
+                },
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && !state.always_on_intent.busy
+            {
+                state.always_on_intent.busy = true;
+                action = Some(AlwaysOnIntentAction::Refresh);
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.always_on_intent.calibration_busy {
+                    "校准中..."
+                } else {
+                    "一键历史情绪校准"
+                },
+                tp.accent_highlight,
+                !state.always_on_intent.calibration_busy,
+                elapsed,
+            )
+            .clicked()
+                && !state.always_on_intent.calibration_busy
+            {
+                state.always_on_intent.calibration_busy = true;
+                action = Some(AlwaysOnIntentAction::RunCalibrate);
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::Play),
+                "手动采样桌面传感器",
+                tp.accent_primary,
+                false,
+                elapsed,
+            )
+            .clicked()
+                && !state.always_on_intent.busy
+            {
+                state.always_on_intent.busy = true;
+                action = Some(AlwaysOnIntentAction::TriggerDesktopSample);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                status_beacon(
+                    ui,
+                    if state.always_on_intent.enabled {
+                        "状态机运行中"
+                    } else {
+                        "待冷启动初始化"
+                    },
+                    if state.always_on_intent.enabled {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_warn
+                    },
+                    state.always_on_intent.enabled,
+                    elapsed,
+                );
+            });
+        });
+
+        if !state.always_on_intent.recent_emotions.is_empty() {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold_text(
+                    "近期情绪轨迹:",
+                    type_scale::MICRO,
+                    tp.text_secondary,
+                ));
+                for code in state.always_on_intent.recent_emotions.iter().rev().take(8) {
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("{} ({code})", emotion_code_label_zh(code)),
+                        emotion_color(code),
+                    );
+                }
+            });
+        }
+
+        if let Some((msg, ok)) = state.always_on_intent.notice.as_ref() {
+            ui.add_space(8.0);
+            let col = if *ok { tp.semantic_ok } else { tp.semantic_err };
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, col, 0.14, 230))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(col, 155)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            ir.center(),
+                            13.0,
+                            if *ok { IconKind::Check } else { IconKind::Warn },
+                            col,
+                            elapsed,
+                        );
+                        ui.label(
+                            RichText::new(msg)
+                                .size(type_scale::CAPTION)
+                                .color(tp.text_primary),
+                        );
+                    });
+                });
+        }
+    });
+    ui.add_space(10.0);
+
+    // 4. 逐规则情绪池卡片列表
+    ScrollArea::vertical()
+        .id_salt("always_on_intent_pools_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            block_card(ui, &tp, Some(dom_col), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text(
+                        "逐规则情绪池矩阵",
+                        type_scale::SUBTITLE,
+                        tp.text_primary,
+                    ));
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("{} 条情绪池", state.always_on_intent.emotion_pools.len()),
+                        dom_col,
+                    );
+                    let locked_cnt = state
+                        .always_on_intent
+                        .emotion_pools
+                        .iter()
+                        .filter(|r| r.locked)
+                        .count();
+                    if locked_cnt > 0 {
+                        semantic_badge(
+                            ui,
+                            &tp,
+                            &format!("已锁定 {locked_cnt} 条"),
+                            tp.semantic_warn,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("5 大正交语用簇去重 · 锁定后免疫 12h 审计覆盖")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                if state.always_on_intent.emotion_pools.is_empty() {
+                    let empty_msg = if state.always_on_intent.busy {
+                        "正在拉取常驻主动意图状态与逐规则情绪池快照，请稍候..."
+                    } else {
+                        "当前暂无非静默规则的情绪池快照。点击上方「刷新状态」或前往 Web 完整工坊配置规则后将在此实时呈现。"
+                    };
+                    render_empty_glass_notice(
+                        ui,
+                        IconKind::Sparkles,
+                        empty_msg,
+                        tp.accent_secondary,
+                        elapsed,
+                    );
+                } else {
+                    let busy = state.always_on_intent.busy;
+                    let pools_snapshot: Vec<EmotionPoolRow> =
+                        state.always_on_intent.emotion_pools.clone();
+                    for row in &pools_snapshot {
+                        if let Some(row_act) = render_emotion_pool_card(ui, &tp, row, busy, elapsed)
+                        {
+                            state.always_on_intent.busy = true;
+                            action = Some(row_act);
+                        }
+                        ui.add_space(8.0);
+                    }
+                }
+            });
+        });
+
+    action
+}
+
+fn render_emotion_pool_card(
+    ui: &mut Ui,
+    tp: &crate::theme::ThemePalette,
+    row: &EmotionPoolRow,
+    busy: bool,
+    elapsed: f32,
+) -> Option<AlwaysOnIntentAction> {
+    let mut act: Option<AlwaysOnIntentAction> = None;
+    let card_accent = if row.is_urgent {
+        tp.semantic_err
+    } else if row.locked {
+        tp.semantic_warn
+    } else {
+        row.candidates
+            .first()
+            .map(|c| emotion_color(&c.emotion))
+            .unwrap_or(tp.accent_secondary)
+    };
+
+    render_semantic_accent_card(ui, card_accent, false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                truncate_chars(&row.rule_name, 36),
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            ui.label(mono_meta(&row.rule_id, type_scale::MICRO, tp.text_muted));
+            semantic_badge(ui, tp, domain_label_zh(&row.domain), tp.accent_secondary);
+            semantic_badge(
+                ui,
+                tp,
+                if row.locked { "已锁定" } else { "自动演化" },
+                if row.locked {
+                    tp.semantic_warn
+                } else {
+                    tp.semantic_ok
+                },
+            );
+            semantic_badge(ui, tp, pool_source_label_zh(&row.source), tp.text_secondary);
+            if row.is_urgent {
+                semantic_badge(ui, tp, "紧急安全护栏", tp.semantic_err);
+            }
+            if let Some(last) = row.last_emitted.as_deref() {
+                semantic_badge(
+                    ui,
+                    tp,
+                    &format!("上次: {}", emotion_code_label_zh(last)),
+                    emotion_color(last),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "重置池",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                {
+                    act = Some(AlwaysOnIntentAction::ResetRulePool(row.rule_id.clone()));
+                }
+
+                let lock_lbl = if row.locked {
+                    "解锁情绪池"
+                } else {
+                    "锁定情绪池"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Lock),
+                    lock_lbl,
+                    if row.locked {
+                        tp.semantic_ok
+                    } else {
+                        tp.semantic_warn
+                    },
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                {
+                    act = Some(AlwaysOnIntentAction::ToggleRuleLock {
+                        rule_id: row.rule_id.clone(),
+                        locked: !row.locked,
+                    });
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        if row.candidates.is_empty() {
+            ui.label(
+                RichText::new("该规则暂未分配候选情绪项，将按人格档案动态回退。")
+                    .size(type_scale::MICRO)
+                    .color(tp.text_muted),
+            );
+        } else {
+            for cand in &row.candidates {
+                let col = emotion_color(&cand.emotion);
+                let pct = (cand.weight * 100.0).clamp(0.0, 100.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.allocate_ui(vec2(148.0, 18.0), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(bold_text(
+                                emotion_code_label_zh(&cand.emotion),
+                                type_scale::MICRO,
+                                col,
+                            ));
+                            ui.label(mono_meta(&cand.emotion, type_scale::MICRO, tp.text_muted));
+                        });
+                    });
+                    ui.allocate_ui(vec2(52.0, 18.0), |ui| {
+                        ui.label(mono_meta(format!("{pct:.0}%"), type_scale::MICRO, col));
+                    });
+                    draw_aurora_progress(ui, cand.weight, col, 8.0);
+                });
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    act
 }

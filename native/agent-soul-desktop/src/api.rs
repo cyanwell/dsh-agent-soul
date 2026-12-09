@@ -421,6 +421,33 @@ pub enum ApiExtEvent {
     AurabotRustLogs(Result<Value, String>),
     AurabotRustUsage(Result<Value, String>),
     AurabotRustBackup(Result<Value, String>),
+
+    // ── 14. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
+    GithubStatus(Result<Value, String>),
+    GithubInstallHint(Result<Value, String>),
+    GithubAuthLogin(Result<Value, String>),
+    GithubDiagnostics(Result<Value, String>),
+    GithubIssueCreated(Result<Value, String>),
+    GithubThemePrCreated(Result<Value, String>),
+    ThemeStoreCatalog(Result<Value, String>),
+    ThemeStoreInstalled {
+        id: String,
+        result: Result<Value, String>,
+    },
+    ThemeStoreUninstalled {
+        id: String,
+        result: Result<Value, String>,
+    },
+    ThemeStoreExternalAsset {
+        theme_id: String,
+        result: Result<Value, String>,
+    },
+    AlwaysOnStatus(Result<Value, String>),
+    AlwaysOnEmotion(Result<Value, String>),
+    AlwaysOnAction {
+        action: String,
+        result: Result<Value, String>,
+    },
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -2375,6 +2402,288 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustBackup(res));
+        });
+    }
+
+    // ── 2b. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
+
+    /// 探测本机 GitHub CLI (`gh`) 安装状态与登录态（`GET /api/github/status`，零凭据回显）。
+    pub fn fetch_github_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/github/status",
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubStatus(res));
+        });
+    }
+
+    /// 获取各平台 GitHub CLI 一键安装命令与浏览器 OAuth 指引（`POST /api/github/install-hint`）。
+    #[allow(dead_code)]
+    pub fn fetch_github_install_hint(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/install-hint",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubInstallHint(res));
+        });
+    }
+
+    /// 受控唤起 `gh auth login --web` 浏览器 OAuth 登录（`POST /api/github/auth-login`）。
+    pub fn trigger_github_auth_login(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/auth-login",
+                Some(b"{\"launch\":true}".to_vec()),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubAuthLogin(res));
+        });
+    }
+
+    /// 收集并强制双重脱敏本机诊断快照供提交前预览（`POST /api/github/diagnostics`）。
+    pub fn collect_github_diagnostics(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/diagnostics",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubDiagnostics(res));
+        });
+    }
+
+    /// 提交脱敏社区反馈 Issue（`POST /api/github/issue`，支持 gh CLI 或 Web 降级）。
+    pub fn create_github_issue(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/issue",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));
+        });
+    }
+
+    /// 校验并通过 GitHub CLI 一键提交主题 PR 到 v4main（`POST /api/github/theme-pr`）。
+    pub fn submit_github_theme_pr(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/theme-pr",
+                Some(body),
+                Duration::from_secs(45),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubThemePrCreated(res));
+        });
+    }
+
+    /// 拉取 v4main 在线社区主题商店清单（`GET /api/themes/store`）。
+    pub fn fetch_theme_store(&self, force_refresh: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = if force_refresh {
+                "/api/themes/store?fresh=1"
+            } else {
+                "/api/themes/store"
+            };
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeStoreCatalog(res));
+        });
+    }
+
+    /// 一键安装商店主题到本地（`POST /api/themes/store/install`）。
+    pub fn install_store_theme(&self, id: String, raw_manifest: Option<Value>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(id));
+            if let Some(m) = raw_manifest {
+                obj.insert("manifest".into(), m);
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/install",
+                Some(body),
+                Duration::from_secs(25),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreInstalled { id, result: res },
+            );
+        });
+    }
+
+    /// 一键卸载商店已安装主题（`POST /api/themes/store/uninstall`）。
+    pub fn uninstall_store_theme(&self, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "id": id })).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/uninstall",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreUninstalled { id, result: res },
+            );
+        });
+    }
+
+    /// 按需下载主题关联的大型外链 4K 壁纸/动效资源包（`POST /api/themes/store/external-asset`）。
+    pub fn download_theme_external_asset(&self, theme_id: String, url: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("themeId".into(), json!(theme_id));
+            obj.insert("assetKey".into(), json!("wallpapers4k"));
+            if !url.trim().is_empty() {
+                obj.insert("downloadUrl".into(), json!(url.trim()));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/external-asset",
+                Some(body),
+                Duration::from_secs(120),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreExternalAsset {
+                    theme_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取常驻意图与状态机概览（`GET /api/p/always-on-intent/status`）。
+    pub fn fetch_always_on_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/always-on-intent/status",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AlwaysOnStatus(res));
+        });
+    }
+
+    /// 读取 Always-On 情绪引擎快照与动态规则池（`GET /api/p/always-on-intent/emotion`）。
+    pub fn fetch_always_on_emotion(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/always-on-intent/emotion",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AlwaysOnEmotion(res));
+        });
+    }
+
+    /// 执行 Always-On 情绪引擎与桌面传感器的各类写入动作（`POST /api/p/always-on-intent/<subpath>`）。
+    pub fn post_always_on_action(&self, subpath: &str, action: String, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = format!("/api/p/always-on-intent/{}", subpath.trim_start_matches('/'));
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AlwaysOnAction {
+                    action,
+                    result: res,
+                },
+            );
         });
     }
 

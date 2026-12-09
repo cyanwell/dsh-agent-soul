@@ -11,6 +11,7 @@ mod command_palette;
 mod config;
 mod events_panel;
 mod galaxy;
+mod github_feedback_ui;
 mod lifecycle;
 mod liquid_glass;
 mod live2d;
@@ -29,6 +30,7 @@ mod ui_kit;
 mod ui_motion;
 mod ui_recovery;
 mod update_ui;
+mod wallpaper;
 mod workspace;
 // Powertools 设计稿融合：Onyx Token + 嵌入遥测 + 仪表盘浮窗
 mod onyx;
@@ -48,6 +50,9 @@ use egui::{
 };
 use events_panel::{render_events_panel, EventsPanelState};
 use galaxy::GalaxyDimension;
+use github_feedback_ui::{
+    render_github_feedback_modal, GithubFeedbackAction, GithubFeedbackState,
+};
 use lifecycle::{
     load_close_window_behavior, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
     load_skipped_update_version, load_workspace_layout_pref, resolve_desktop_prefs_dir,
@@ -65,9 +70,10 @@ use models::{
     TurnStreamEvent,
 };
 use panels::{
-    render_cognitive_panel, render_committee_panel, render_dejavu_panel, render_dualcore_panel,
-    render_echo_panel, render_federation_panel, render_plugins_panel, render_team_panel,
-    render_vital_panel_with_state, EchoSubTab, PanelsState, VitalSubTab,
+    render_cognitive_panel_with_actions, render_committee_panel, render_dejavu_panel,
+    render_dualcore_panel, render_echo_panel, render_federation_panel, render_plugins_panel,
+    render_team_panel, render_vital_panel_with_state, AlwaysOnIntentAction, EchoSubTab,
+    PanelsState, VitalSubTab,
 };
 use settings_panel::{
     render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
@@ -87,8 +93,10 @@ use theme::{
     apply_theme_with_overrides, install_cjk_fonts, palette, BackdropMode, FontLoadReport, ThemeId,
     ThemeOverrides,
 };
-use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState};
+use theme_center::{ThemeCenterAction, ThemeCenterAssets, ThemeCenterState, ThemeCenterTab};
+use ui_assets::P3rWallpaperCatalog;
 use ui_recovery::{reconnect_toast_text, CoreRecoveryTracker, HealthTransition};
+use wallpaper::WallpaperMountState;
 use update_ui::{
     render_update_modal, render_update_status_pill, UpdatePillClick, UpdateUiAction, UpdateUiState,
 };
@@ -127,6 +135,7 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "刷新当前页面",
     "重启 AgentSoul",
     "检查更新",
+    "反馈 / 提 Issue",
     "关窗停 Core",
     "进入工作台",
     "返回灵境",
@@ -444,7 +453,66 @@ fn theme_icon_for(theme: ThemeId) -> IconKind {
         ThemeId::AstrolabeLattice => IconKind::Galaxy,
         ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
         ThemeId::GeminiStarcat => IconKind::Sparkles,
+        ThemeId::P3rReload => IconKind::Sparkles,
+        ThemeId::HorizonPorcelain => IconKind::MoonGlass,
+        ThemeId::HorizonVoid => IconKind::Galaxy,
     }
+}
+
+/// 查找当前进程主窗口的 Win32 `HWND`（供桌面动态壁纸层 WorkerW 挂载/卸载使用）。
+#[cfg(target_os = "windows")]
+fn find_own_main_hwnd() -> isize {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct OwnHwndSearch {
+        my_pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam as *mut OwnHwndSearch);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != state.my_pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 || len > 512 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        if title.starts_with("AgentSoul v") || title.starts_with("AgentSoul Native") {
+            state.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    unsafe {
+        let mut state = OwnHwndSearch {
+            my_pid: GetCurrentProcessId(),
+            found: std::ptr::null_mut(),
+        };
+        let _ = EnumWindows(
+            Some(enum_proc),
+            (&mut state as *mut OwnHwndSearch) as LPARAM,
+        );
+        state.found as isize
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_own_main_hwnd() -> isize {
+    0
 }
 
 /// 提案 A：灵境 ↔ 对话右翼共享坐标镜头推移方向。
@@ -782,6 +850,14 @@ struct AgentSoulApp {
     // v2.5 无痛检测更新状态（启动仅提醒一次 + 底栏胶囊 + 双模式应用）
     update_ui: UpdateUiState,
 
+    // v2.6.0 GitHub 反馈提 Issue / P3R 4K 壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询
+    github_feedback: GithubFeedbackState,
+    p3r_wallpapers: P3rWallpaperCatalog,
+    wallpaper_mount: Option<WallpaperMountState>,
+    p3r_wipe_progress: f32,
+    last_p3r_slug: Option<String>,
+    last_always_on_poll: Instant,
+
     live2d_state: Live2DState,
     live2d_bank: Live2DTextureBank,
     soulrig: SoulRigStageController,
@@ -945,6 +1021,12 @@ impl AgentSoulApp {
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
             theme_center,
+            github_feedback: GithubFeedbackState::default(),
+            p3r_wallpapers: P3rWallpaperCatalog::discover(),
+            wallpaper_mount: None,
+            p3r_wipe_progress: 1.0,
+            last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
+            last_always_on_poll: Instant::now() - Duration::from_secs(20),
             toast: None,
             powertools,
         }
@@ -1202,12 +1284,30 @@ impl AgentSoulApp {
     fn handle_theme_center_action(&mut self, ctx: &egui::Context, action: ThemeCenterAction) {
         match action {
             ThemeCenterAction::Preview { theme, overrides } => {
+                if (theme == ThemeId::P3rReload && active_theme() != ThemeId::P3rReload)
+                    || (theme == ThemeId::P3rReload
+                        && overrides.p3r_wallpaper_slug != self.last_p3r_slug)
+                {
+                    if overrides.motion_mode != theme::MotionMode::Off {
+                        self.p3r_wipe_progress = 0.0;
+                    }
+                    self.last_p3r_slug = overrides.p3r_wallpaper_slug.clone();
+                }
                 self.apply_theme_live(ctx, theme, &overrides);
             }
             ThemeCenterAction::ApplyAndSave { theme, overrides } => {
                 let clean = overrides.sanitized();
                 if clean.sync_avatar_on_theme_change {
                     self.avatar_custom_active = false;
+                }
+                if theme == ThemeId::P3rReload
+                    && (active_theme() != ThemeId::P3rReload
+                        || clean.p3r_wallpaper_slug != self.last_p3r_slug)
+                {
+                    if clean.motion_mode != theme::MotionMode::Off {
+                        self.p3r_wipe_progress = 0.0;
+                    }
+                    self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
                 }
                 self.apply_theme_live(ctx, theme, &clean);
                 let _ = save_desktop_theme_pref(&self.prefs_dir, theme);
@@ -1217,6 +1317,7 @@ impl AgentSoulApp {
             }
             ThemeCenterAction::RevertPreview { theme, overrides } => {
                 let clean = overrides.sanitized();
+                self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
                 self.apply_theme_live(ctx, theme, &clean);
                 self.live2d_state.sync_theme(theme);
                 self.live2d_bank.sync_theme(ctx, theme);
@@ -1251,16 +1352,197 @@ impl AgentSoulApp {
                 self.api.validate_microrig(file_path);
             }
             ThemeCenterAction::OpenExternalUrl(url) => {
-                let clean = url.trim();
-                if clean.starts_with("https://") && !clean.contains(['\r', '\n', '"']) {
-                    #[cfg(target_os = "windows")]
-                    {
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", "", clean])
-                            .spawn();
-                    }
-                    self.show_toast("已在浏览器打开社区 PR 提交页".to_string(), true);
+                self.open_trusted_external_url(&url);
+            }
+            ThemeCenterAction::FetchThemeStore { force_refresh } => {
+                self.theme_center.store_busy = true;
+                self.theme_center.store_error = None;
+                self.api.fetch_theme_store(force_refresh);
+            }
+            ThemeCenterAction::InstallStoreTheme { id, raw_manifest } => {
+                self.theme_center.store_installing_id = Some(id.clone());
+                self.api.install_store_theme(id, raw_manifest);
+            }
+            ThemeCenterAction::UninstallStoreTheme(id) => {
+                self.theme_center.store_installing_id = Some(id.clone());
+                self.api.uninstall_store_theme(id);
+            }
+            ThemeCenterAction::DownloadExternalAsset { theme_id, url } => {
+                self.theme_center.external_asset_busy_id = Some(theme_id.clone());
+                self.api.download_theme_external_asset(theme_id, url);
+                self.show_toast("正在按需下载外置 4K 扩展资源包（已启用白名单与 SHA-256 校验）…", true);
+            }
+            ThemeCenterAction::SubmitThemePrViaGh {
+                manifest,
+                title,
+                notes,
+            } => {
+                let theme_id = manifest
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                self.theme_center.gh_pr_busy = true;
+                self.theme_center.last_gh_pr_msg = Some("正在校验并调用 GitHub CLI 提交主题 PR…".to_string());
+                self.api.submit_github_theme_pr(serde_json::json!({
+                    "themeId": theme_id,
+                    "title": title,
+                    "description": notes,
+                }));
+            }
+            ThemeCenterAction::ToggleWallpaperMount(enable) => {
+                self.toggle_wallpaper_mount(enable);
+            }
+        }
+    }
+
+    fn open_trusted_external_url(&mut self, url: &str) {
+        let clean = url.trim();
+        if clean.starts_with("https://") && !clean.contains(['\r', '\n', '"']) {
+            #[cfg(target_os = "windows")]
+            {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", clean])
+                    .spawn();
+            }
+            self.show_toast("已在浏览器打开外部页面".to_string(), true);
+        }
+    }
+
+    fn toggle_wallpaper_mount(&mut self, enable: bool) {
+        if enable {
+            if self.wallpaper_mount.is_some() {
+                self.theme_center.wallpaper_mounted = true;
+                return;
+            }
+            let hwnd = find_own_main_hwnd();
+            match wallpaper::mount_hwnd_as_wallpaper(hwnd) {
+                Ok(st) => {
+                    let msg = format!(
+                        "已挂载至桌面动态壁纸层 ({}x{}, {})",
+                        st.mounted_size.0,
+                        st.mounted_size.1,
+                        if st.is_raised_desktop {
+                            "Win11 24H2 RaisedDesktop"
+                        } else {
+                            "Win10/11 WorkerW"
+                        }
+                    );
+                    self.wallpaper_mount = Some(st);
+                    self.theme_center.wallpaper_mounted = true;
+                    self.theme_center.wallpaper_status_msg = Some(msg.clone());
+                    self.show_toast(msg, true);
                 }
+                Err(e) => {
+                    self.theme_center.wallpaper_mounted = false;
+                    self.theme_center.wallpaper_status_msg = Some(format!("挂载失败: {e}"));
+                    self.show_toast(format!("动态壁纸挂载失败: {e}"), false);
+                }
+            }
+        } else if let Some(st) = self.wallpaper_mount.take() {
+            match wallpaper::unmount_hwnd_from_wallpaper(st.hwnd, &st) {
+                Ok(()) => {
+                    self.theme_center.wallpaper_mounted = false;
+                    self.theme_center.wallpaper_status_msg =
+                        Some("已无损恢复为普通桌面窗口".to_string());
+                    self.show_toast("已从桌面壁纸层无损恢复为普通窗口", true);
+                }
+                Err(e) => {
+                    self.theme_center.wallpaper_mounted = false;
+                    self.theme_center.wallpaper_status_msg = Some(format!("恢复异常: {e}"));
+                    self.show_toast(format!("恢复普通窗口异常: {e}"), false);
+                }
+            }
+        } else {
+            self.theme_center.wallpaper_mounted = false;
+        }
+    }
+
+    fn handle_github_feedback_action(&mut self, action: GithubFeedbackAction) {
+        match action {
+            GithubFeedbackAction::RefreshStatus => {
+                self.github_feedback.busy = true;
+                self.api.fetch_github_status();
+            }
+            GithubFeedbackAction::LaunchAuthLogin => {
+                self.github_feedback.busy = true;
+                self.api.trigger_github_auth_login();
+                self.show_toast("正在唤起 GitHub 浏览器 OAuth 登录…", true);
+            }
+            GithubFeedbackAction::CollectDiagnostics => {
+                self.github_feedback.busy = true;
+                self.api.collect_github_diagnostics();
+            }
+            GithubFeedbackAction::SubmitIssue {
+                title,
+                body,
+                category,
+                include_diagnostics,
+            } => {
+                self.github_feedback.submitting = true;
+                self.api.create_github_issue(serde_json::json!({
+                    "title": title,
+                    "body": body,
+                    "category": category.api_key(),
+                    "includeDiagnostics": include_diagnostics,
+                }));
+            }
+            GithubFeedbackAction::CopyDiagnostics => {
+                self.show_toast("已复制脱敏后的系统诊断快照到剪贴板", true);
+            }
+            GithubFeedbackAction::OpenUrl(url) => {
+                self.open_trusted_external_url(&url);
+            }
+        }
+    }
+
+    fn handle_always_on_intent_action(&mut self, action: AlwaysOnIntentAction) {
+        match action {
+            AlwaysOnIntentAction::Refresh => {
+                self.panels.always_on_intent.busy = true;
+                self.api.fetch_always_on_status();
+                self.api.fetch_always_on_emotion();
+            }
+            AlwaysOnIntentAction::ToggleEmotion(enabled) => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "emotion/toggle",
+                    "toggle_emotion".to_string(),
+                    serde_json::json!({ "enabled": enabled }),
+                );
+            }
+            AlwaysOnIntentAction::RunCalibrate => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "emotion/calibrate",
+                    "calibrate".to_string(),
+                    serde_json::json!({}),
+                );
+            }
+            AlwaysOnIntentAction::TriggerDesktopSample => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "desktop-sample",
+                    "desktop_sample".to_string(),
+                    serde_json::json!({}),
+                );
+            }
+            AlwaysOnIntentAction::ToggleRuleLock { rule_id, locked } => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "emotion/rule-pool/toggle-lock",
+                    "toggle_rule_lock".to_string(),
+                    serde_json::json!({ "ruleId": rule_id, "locked": locked }),
+                );
+            }
+            AlwaysOnIntentAction::ResetRulePool(rule_id) => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "emotion/rule-pool/reset",
+                    "reset_rule_pool".to_string(),
+                    serde_json::json!({ "ruleId": rule_id }),
+                );
             }
         }
     }
@@ -1851,6 +2133,8 @@ impl AgentSoulApp {
                     self.panels.cognitive_timeline_source.clone(),
                     50,
                 );
+                self.api.fetch_always_on_status();
+                self.api.fetch_always_on_emotion();
             }
             WorkspaceTab::Vital => {
                 self.api.fetch_vitals();
@@ -2968,6 +3252,230 @@ impl AgentSoulApp {
                     let acts = self.update_ui.on_apply_result(res);
                     self.apply_update_ui_actions(ctx, acts);
                 }
+                ApiExtEvent::GithubStatus(res) => {
+                    self.github_feedback.busy = false;
+                    match res {
+                        Ok(val) => self.github_feedback.apply_status_json(&val),
+                        Err(e) => {
+                            self.github_feedback.notice = Some((format!("探测 GitHub CLI 失败: {e}"), false));
+                        }
+                    }
+                }
+                ApiExtEvent::GithubInstallHint(res) => {
+                    self.github_feedback.busy = false;
+                    if let Ok(val) = res {
+                        self.github_feedback.apply_status_json(&val);
+                    }
+                }
+                ApiExtEvent::GithubAuthLogin(res) => {
+                    self.github_feedback.busy = false;
+                    match res {
+                        Ok(val) => {
+                            self.github_feedback.apply_auth_login_json(&val);
+                            self.api.fetch_github_status();
+                        }
+                        Err(e) => {
+                            self.github_feedback.notice = Some((format!("唤起 OAuth 登录失败: {e}"), false));
+                        }
+                    }
+                }
+                ApiExtEvent::GithubDiagnostics(res) => {
+                    self.github_feedback.busy = false;
+                    match res {
+                        Ok(val) => self.github_feedback.apply_diagnostics_json(&val),
+                        Err(e) => {
+                            self.github_feedback.notice = Some((format!("收集脱敏诊断包失败: {e}"), false));
+                        }
+                    }
+                }
+                ApiExtEvent::GithubIssueCreated(res) => {
+                    self.github_feedback.submitting = false;
+                    match res {
+                        Ok(val) => {
+                            self.github_feedback.apply_issue_submit_json(&val);
+                            if let Some(url) = self.github_feedback.last_issue_url.clone() {
+                                self.show_toast(format!("Issue 已提交成功: {url}"), true);
+                            }
+                        }
+                        Err(e) => {
+                            self.github_feedback.notice = Some((format!("提交 Issue 失败: {e}"), false));
+                        }
+                    }
+                }
+                ApiExtEvent::GithubThemePrCreated(res) => {
+                    self.theme_center.gh_pr_busy = false;
+                    match res {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let url = val
+                                .get("prUrl")
+                                .or_else(|| val.get("webPrUrl"))
+                                .or_else(|| val.get("url"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if let Some(u) = url.clone() {
+                                self.theme_center.last_gh_pr_url = Some(u);
+                            }
+                            let msg = val
+                                .get("message")
+                                .or_else(|| val.get("error"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if ok {
+                                        "主题 PR 流程已完成".to_string()
+                                    } else {
+                                        "主题 PR 门禁未通过或提交失败".to_string()
+                                    }
+                                });
+                            self.theme_center.last_gh_pr_msg = Some(msg.clone());
+                            self.theme_center.set_feedback(msg.clone(), ok, self.elapsed);
+                            self.show_toast(msg, ok);
+                        }
+                        Err(e) => {
+                            let msg = format!("通过 GitHub CLI 提 PR 失败: {e}");
+                            self.theme_center.last_gh_pr_msg = Some(msg.clone());
+                            self.theme_center.set_feedback(msg.clone(), false, self.elapsed);
+                            self.show_toast(msg, false);
+                        }
+                    }
+                }
+                ApiExtEvent::ThemeStoreCatalog(res) => {
+                    self.theme_center.store_busy = false;
+                    match res {
+                        Ok(val) => {
+                            self.theme_center.update_store_catalog_from_value(&val);
+                        }
+                        Err(e) => {
+                            self.theme_center.store_loaded = true;
+                            self.theme_center.store_error = Some(format!("拉取在线主题商店失败: {e}"));
+                        }
+                    }
+                }
+                ApiExtEvent::ThemeStoreInstalled { id, result } => {
+                    self.theme_center.store_installing_id = None;
+                    match result {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let msg = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if ok {
+                                        format!("已安装社区主题「{id}」")
+                                    } else {
+                                        format!("安装社区主题「{id}」失败")
+                                    }
+                                });
+                            self.theme_center.set_feedback(msg.clone(), ok, self.elapsed);
+                            self.show_toast(msg, ok);
+                            if ok {
+                                self.api.fetch_themes();
+                                self.api.fetch_theme_store(false);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("安装社区主题「{id}」失败: {e}");
+                            self.theme_center.set_feedback(msg.clone(), false, self.elapsed);
+                            self.show_toast(msg, false);
+                        }
+                    }
+                }
+                ApiExtEvent::ThemeStoreUninstalled { id, result } => {
+                    self.theme_center.store_installing_id = None;
+                    match result {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let msg = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if ok {
+                                        format!("已卸载社区主题「{id}」")
+                                    } else {
+                                        format!("卸载社区主题「{id}」失败")
+                                    }
+                                });
+                            self.theme_center.set_feedback(msg.clone(), ok, self.elapsed);
+                            self.show_toast(msg, ok);
+                            if ok {
+                                self.api.fetch_themes();
+                                self.api.fetch_theme_store(false);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("卸载社区主题「{id}」失败: {e}");
+                            self.theme_center.set_feedback(msg.clone(), false, self.elapsed);
+                            self.show_toast(msg, false);
+                        }
+                    }
+                }
+                ApiExtEvent::ThemeStoreExternalAsset { theme_id, result } => {
+                    self.theme_center.external_asset_busy_id = None;
+                    match result {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let msg = val
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if ok {
+                                        format!("已按需下载并校验「{theme_id}」4K 资源包")
+                                    } else {
+                                        format!("下载「{theme_id}」外置资源失败")
+                                    }
+                                });
+                            if ok {
+                                self.p3r_wallpapers = P3rWallpaperCatalog::discover();
+                            }
+                            self.theme_center.set_feedback(msg.clone(), ok, self.elapsed);
+                            self.show_toast(msg, ok);
+                        }
+                        Err(e) => {
+                            let msg = format!("下载「{theme_id}」外置资源失败: {e}");
+                            self.theme_center.set_feedback(msg.clone(), false, self.elapsed);
+                            self.show_toast(msg, false);
+                        }
+                    }
+                }
+                ApiExtEvent::AlwaysOnStatus(res) => {
+                    self.panels.always_on_intent.busy = false;
+                    match res {
+                        Ok(val) => self.panels.always_on_intent.apply_status_json(&val),
+                        Err(e) => self.panels.always_on_intent.mark_offline(e),
+                    }
+                }
+                ApiExtEvent::AlwaysOnEmotion(res) => {
+                    self.panels.always_on_intent.busy = false;
+                    match res {
+                        Ok(val) => self.panels.always_on_intent.apply_emotion_json(&val),
+                        Err(e) => self.panels.always_on_intent.mark_offline(e),
+                    }
+                }
+                ApiExtEvent::AlwaysOnAction { action, result } => {
+                    self.panels.always_on_intent.busy = false;
+                    match result {
+                        Ok(val) => {
+                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+                            let msg = val
+                                .get("error")
+                                .or_else(|| val.get("message"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("主动意图动作 ({action}) 已生效"));
+                            self.panels.always_on_intent.notice = Some((msg.clone(), ok));
+                            self.api.fetch_always_on_status();
+                            self.api.fetch_always_on_emotion();
+                        }
+                        Err(e) => {
+                            self.panels.always_on_intent.notice =
+                                Some((format!("执行 {action} 失败: {e}"), false));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -3016,6 +3524,8 @@ impl AgentSoulApp {
                     self.panels.cognitive_timeline_source.clone(),
                     50,
                 );
+                self.api.fetch_always_on_status();
+                self.api.fetch_always_on_emotion();
             }
             WorkspaceTab::Vital => {
                 self.api.fetch_status();
@@ -4395,6 +4905,7 @@ impl AgentSoulApp {
 
         let mut open_web_clicked = false;
         let mut open_lingxi_clicked = false;
+        let mut open_feedback_clicked = false;
         let mut update_pill_clicked: Option<UpdatePillClick> = None;
         let global_hk = self.hotkey_service.is_registered();
 
@@ -4604,6 +5115,31 @@ impl AgentSoulApp {
                             update_pill_clicked = Some(click);
                         }
 
+                        // v2.6.0 底栏常驻「反馈 / 提 Issue」社区协作胶囊（内置 gh CLI + 强制双重脱敏）
+                        {
+                            let fb_col = tp.accent_secondary;
+                            let fb_resp = ui.add(
+                                egui::Button::new(
+                                    RichText::new("反馈 / 提 Issue")
+                                        .font(FontId::proportional(11.0))
+                                        .color(tp.text_primary),
+                                )
+                                .fill(palette::mix_color(tp.surface_2, fb_col, 0.14, 215))
+                                .stroke(Stroke::new(0.85_f32, palette::with_alpha(fb_col, 130)))
+                                .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 8 }))
+                                .min_size(vec2(96.0, 20.0)),
+                            );
+                            if fb_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if fb_resp
+                                .on_hover_text("一键脱敏收集诊断并提交 GitHub Issue（支持 gh CLI 与浏览器降级）")
+                                .clicked()
+                            {
+                                open_feedback_clicked = true;
+                            }
+                        }
+
 
                         if let Some(toast) = &self.toast {
                             let col = if toast.ok {
@@ -4630,6 +5166,14 @@ impl AgentSoulApp {
         }
         if open_lingxi_clicked {
             self.open_lingxi_launcher();
+        }
+        if open_feedback_clicked {
+            if !self.github_feedback.open {
+                soul_gfx::bump_modal_rack_focus_epoch();
+            }
+            self.github_feedback.open_modal();
+            self.github_feedback.busy = true;
+            self.api.fetch_github_status();
         }
         if let Some(click) = update_pill_clicked {
             match click {
@@ -6557,7 +7101,19 @@ impl AgentSoulApp {
                         ThemeId::GeminiStarcat => {
                             modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.52);
                         }
-                        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {}
+                        ThemeId::P3rReload => {
+                            modal_style.shape = soul_gfx::ClipShape::Chamfer45 {
+                                corners: [0.0, 14.0, 0.0, 14.0],
+                            };
+                            modal_style.border_color = tp.accent_primary;
+                            modal_style = modal_style.with_dual_rail(tp.seal_red, 0.72);
+                        }
+                        ThemeId::HorizonVoid => {
+                            modal_style = modal_style.with_dual_rail(tp.accent_secondary, 0.48);
+                        }
+                        ThemeId::NeoCeladonEditorial
+                        | ThemeId::SunlitConservatory
+                        | ThemeId::HorizonPorcelain => {}
                     }
                 }
 
@@ -7327,6 +7883,24 @@ impl eframe::App for AgentSoulApp {
             return;
         }
 
+        // 1b. v2.6.0 Win32 WorkerW 动态壁纸模式：当任意全屏/最大化窗口遮挡桌面时自动进入 0% GPU 休眠
+        if let Some(ref wp_st) = self.wallpaper_mount {
+            if wallpaper::is_desktop_occluded_for(wp_st.hwnd) {
+                self.poll_periodic(true);
+                ctx.request_repaint_after(Duration::from_millis(500));
+                return;
+            }
+        }
+
+        // 1c. 若开启绕边情绪流光，每 25 秒低功耗静默同步一次 Always-On 主导情绪态
+        if self.online
+            && active_theme_overrides().mood_border_beam
+            && self.last_always_on_poll.elapsed() >= Duration::from_secs(25)
+        {
+            self.last_always_on_poll = Instant::now();
+            self.api.fetch_always_on_emotion();
+        }
+
         self.handle_global_shortcuts(ctx);
         if let Some(new_theme) = self.settings.take_pending_theme_change() {
             self.apply_and_persist_theme(ctx, new_theme);
@@ -7548,6 +8122,7 @@ impl eframe::App for AgentSoulApp {
 
         let mut pending_stage_deck_action: Option<StageDeckAction> = None;
         let mut pending_theme_center_action: Option<ThemeCenterAction> = None;
+        let mut pending_always_on_action: Option<AlwaysOnIntentAction> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(tp.bg_void).inner_margin(inner_margin))
@@ -7562,14 +8137,33 @@ impl eframe::App for AgentSoulApp {
                 self.last_panel_rect = panel_full_rect;
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
-                let theme_bg_src = self
-                    .live2d_bank
-                    .backdrop_for_theme(cur_theme)
-                    .map(|h| (h.id(), h.size()))
-                    .or_else(|| {
-                        self.v22_tex_cache
-                            .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
-                    });
+                let overrides = active_theme_overrides();
+                let theme_bg_src = if cur_theme == ThemeId::P3rReload {
+                    let p3r_entry = overrides
+                        .p3r_wallpaper_slug
+                        .as_deref()
+                        .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
+                        .or_else(|| self.p3r_wallpapers.default_allout_or_first());
+                    p3r_entry
+                        .and_then(|e| self.v22_tex_cache.load_p3r_wallpaper_full(ctx, e))
+                        .or_else(|| {
+                            self.live2d_bank
+                                .backdrop_for_theme(cur_theme)
+                                .map(|h| (h.id(), h.size()))
+                        })
+                        .or_else(|| {
+                            self.v22_tex_cache
+                                .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                        })
+                } else {
+                    self.live2d_bank
+                        .backdrop_for_theme(cur_theme)
+                        .map(|h| (h.id(), h.size()))
+                        .or_else(|| {
+                            self.v22_tex_cache
+                                .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                        })
+                };
                 let xfade_prev_bg_src = if self.theme_xfade.active
                     && self.theme_xfade.from_theme != cur_theme
                 {
@@ -7587,8 +8181,11 @@ impl eframe::App for AgentSoulApp {
                     1.0
                 };
 
-                let overrides = active_theme_overrides();
-                let bg_opacity = overrides.backdrop_opacity.clamp(0.0, 1.0);
+                let is_reading_surface = !matches!(
+                    self.tab,
+                    WorkspaceTab::Stage | WorkspaceTab::Settings
+                );
+                let bg_opacity = overrides.effective_backdrop_opacity(is_reading_surface);
                 let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
                 let effective_bg_src = if use_bg_image { theme_bg_src } else { None };
 
@@ -7650,8 +8247,28 @@ impl eframe::App for AgentSoulApp {
                             | ThemeId::AbyssalBiolume
                             | ThemeId::AstrolabeLattice
                             | ThemeId::GoldenDuskStudy
-                            | ThemeId::GeminiStarcat => {
+                            | ThemeId::GeminiStarcat
+                            | ThemeId::P3rReload
+                            | ThemeId::HorizonVoid => {
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                                if cur_theme == ThemeId::HorizonVoid {
+                                    let mood_shift = match self.panels.current_mood_label() {
+                                        "focused" => 0.08,
+                                        "curious" => 0.22,
+                                        "delighted" => -0.14,
+                                        "alert" => 0.42,
+                                        "fatigued" => -0.28,
+                                        _ => 0.0,
+                                    };
+                                    liquid_glass::paint_horizon_event_horizon_backdrop(
+                                        &bg_painter,
+                                        panel_full_rect,
+                                        &tp,
+                                        mood_shift,
+                                        self.elapsed,
+                                        motion_mode,
+                                    );
+                                }
                                 if let Some((prev_id, prev_sz)) = xfade_prev_bg_src {
                                     if use_bg_image && xfade_t < 0.995 {
                                         let uv = ui_assets::compute_cover_uv(screen_rect, prev_sz, 0.5, 0.5);
@@ -7685,6 +8302,8 @@ impl eframe::App for AgentSoulApp {
                                     ThemeId::GeminiStarcat => 126.0_f32,
                                     ThemeId::GoldenDuskStudy => 136.0_f32,
                                     ThemeId::AbyssalBiolume => 142.0_f32,
+                                    ThemeId::P3rReload => 122.0_f32,
+                                    ThemeId::HorizonVoid => 96.0_f32,
                                     _ => 148.0_f32,
                                 };
                                 // 提案 A 共享背景暗纱平滑插值：Stage(22) <---> Chat(base_veil)
@@ -7747,9 +8366,21 @@ impl eframe::App for AgentSoulApp {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                                 );
                             }
-                            ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
-                                // 03 暖宣纸 / 08 奶油纸：全面跟随 tp.surface_0（兼容 5 轴混搭），2K 窗影基础 alpha 46
+                            ThemeId::NeoCeladonEditorial
+                            | ThemeId::SunlitConservatory
+                            | ThemeId::HorizonPorcelain => {
+                                // 03 暖宣纸 / 08 奶油纸 / 13 视界瓷白：全面跟随 tp.surface_0（兼容 5 轴混搭）
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
+                                if cur_theme == ThemeId::HorizonPorcelain {
+                                    liquid_glass::paint_horizon_event_horizon_backdrop(
+                                        &bg_painter,
+                                        panel_full_rect,
+                                        &tp,
+                                        0.0,
+                                        self.elapsed,
+                                        motion_mode,
+                                    );
+                                }
                                 if let Some((bg_id, bg_sz)) = effective_bg_src {
                                     let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
                                     let img_a = (46.0 * bg_opacity * xfade_t)
@@ -7963,7 +8594,12 @@ impl eframe::App for AgentSoulApp {
                         render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
                     }
                     WorkspaceTab::Cognitive => {
-                        render_cognitive_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                        pending_always_on_action = render_cognitive_panel_with_actions(
+                            ui,
+                            &self.api,
+                            &mut self.panels,
+                            self.elapsed,
+                        );
                     }
                     WorkspaceTab::Vital => render_vital_panel_with_state(
                         ui,
@@ -7997,6 +8633,14 @@ impl eframe::App for AgentSoulApp {
                             self.theme_center.remote_themes_loaded = true;
                             self.api.fetch_themes();
                         }
+                        if self.settings.sub_tab == SettingsSubTab::ThemeCenter
+                            && self.theme_center.active_tab == ThemeCenterTab::OnlineStore
+                            && !self.theme_center.store_loaded
+                            && !self.theme_center.store_busy
+                        {
+                            self.theme_center.store_busy = true;
+                            self.api.fetch_theme_store(false);
+                        }
                         pending_theme_center_action = render_settings_panel_with_theme_center(
                             ui,
                             &self.api,
@@ -8007,6 +8651,7 @@ impl eframe::App for AgentSoulApp {
                                 v22_assets: &self.v22_assets,
                                 tex_cache: &mut self.v22_tex_cache,
                                 live2d_bank: &self.live2d_bank,
+                                p3r_catalog: Some(&self.p3r_wallpapers),
                             }),
                             self.elapsed,
                         );
@@ -8147,11 +8792,75 @@ impl eframe::App for AgentSoulApp {
         // ── 压轴 L2 Cinema Rack Focus 双光轨内核诊断总览弹窗（内部 ModalPop 自控进退场） ──
         self.render_kernel_diagnostics_modal(ctx);
 
+        if let Some(ao_act) = pending_always_on_action {
+            self.handle_always_on_intent_action(ao_act);
+        }
+
+        // ── v2.6.0 实时情绪流光边框（MoodBorderBeam）& P3R 对角线斜切转场 ──
+        {
+            let ov = active_theme_overrides();
+            if ov.mood_border_beam {
+                let fg_painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::new("mood_border_beam_layer"),
+                ));
+                let screen = ctx.screen_rect();
+                liquid_glass::paint_mood_border_beam(
+                    &fg_painter,
+                    screen.shrink(1.0),
+                    if tp.use_chamfer { 3.0 } else { 10.0 },
+                    self.panels.current_mood_label(),
+                    self.elapsed,
+                    motion_mode,
+                );
+            }
+            if self.p3r_wipe_progress < 1.0 {
+                self.p3r_wipe_progress = (self.p3r_wipe_progress + dt * 2.6).min(1.0);
+                let wipe_painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::new("p3r_diagonal_wipe_layer"),
+                ));
+                liquid_glass::paint_p3r_diagonal_wipe(
+                    &wipe_painter,
+                    ctx.screen_rect(),
+                    self.p3r_wipe_progress,
+                    tp.accent_primary,
+                    tp.seal_red,
+                );
+                ctx.request_repaint();
+            }
+        }
+
         // ── v2.5 非侵入式更新提醒与双模式应用卡（内部 ModalPop 自控进退场） ──
         {
             let upd_acts = render_update_modal(ctx, &mut self.update_ui, self.elapsed);
             if !upd_acts.is_empty() {
                 self.apply_update_ui_actions(ctx, upd_acts);
+            }
+        }
+
+        // ── v2.6.0 GitHub 反馈 / 一键脱敏提 Issue 模态窗（带 Rack-Focus 景深暗纱） ──
+        if self.github_feedback.open {
+            let scrim_t = ui_motion::animate_bool(
+                ctx,
+                Id::new("github_feedback_rack_focus"),
+                self.github_feedback.open,
+                0.20,
+            );
+            let scrim_painter = ctx.layer_painter(egui::LayerId::new(
+                Order::Middle,
+                Id::new("github_feedback_scrim"),
+            ));
+            liquid_glass::paint_rack_focus_scrim(
+                &scrim_painter,
+                ctx.screen_rect(),
+                scrim_t,
+                tp.is_light,
+            );
+            if let Some(fb_act) =
+                render_github_feedback_modal(ctx, &mut self.github_feedback, self.elapsed)
+            {
+                self.handle_github_feedback_action(fb_act);
             }
         }
 
@@ -8184,6 +8893,10 @@ impl eframe::App for AgentSoulApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        // 若主窗口正挂载在桌面动态壁纸层，退出前安全清理 WorkerW 句柄避免桌面残影
+        if let Some(wp_st) = self.wallpaper_mount.take() {
+            wallpaper::cleanup_wallpaper_on_exit(wp_st.hwnd);
+        }
         // 提示音：断开事件流、停掉后台线程与正在放的声音（最多等 1.5 秒）
         notify::shutdown();
         self.soulrig.stop_audio();

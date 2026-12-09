@@ -209,6 +209,33 @@ impl Live2DAction {
                 Self::Alert => "暖灯轻闪提醒：捕获到轻微波动，记得看一眼体征。",
                 Self::Sleepy => "晚霞渐入暮云……安心歇息片刻，我一直都在。",
             },
+            ThemeId::P3rReload => match self {
+                Self::Idle => "午夜电青战术面板已就位，随时听候总攻击指令。",
+                Self::Happy => "全员同步率极佳，今天也一鼓作气突破目标。",
+                Self::Think => "正在交叉检索记忆图谱与战术节点……",
+                Self::Focus => "冰电青专注态已锁定，六层核心体征全频监守中。",
+                Self::Butterfly => "绯红战术信标已触发，跨端联邦链路同步中。",
+                Self::Alert => "检测到高优先级波动信号，请立即核查体征与双核状态。",
+                Self::Sleepy => "午夜钟声渐缓……切入静默值守模式，随时一键唤醒。",
+            },
+            ThemeId::HorizonPorcelain => match self {
+                Self::Idle => "视界瓷白晴空已澄明展开，空间工作台随时待命。",
+                Self::Happy => "清澈通透的节奏正好，今天也一起稳稳推进。",
+                Self::Think => "正在沿着星轨梳理记忆脉络与上下文关联……",
+                Self::Focus => "进入瓷白空间聚焦态，六层核心指标静谧守望中。",
+                Self::Butterfly => "光学信使沿轨道掠过，跨端联邦讯息同步中。",
+                Self::Alert => "轨道检测到异常波动，请留意体征与系统告警。",
+                Self::Sleepy => "日光渐柔……暂入低功耗静息巡航。",
+            },
+            ThemeId::HorizonVoid => match self {
+                Self::Idle => "事件视界深空环已校准，引力透镜静候你的指令。",
+                Self::Happy => "吸积盘流光平稳如常，今天的一切运转顺畅。",
+                Self::Think => "沿着深空星环检索记忆奇点中的隐含线索……",
+                Self::Focus => "深空视界聚焦态已开启，六层遥测实时守望中。",
+                Self::Butterfly => "蓝移星环脉冲已发射，跨端联邦链路正在传讯。",
+                Self::Alert => "引力红移告警触发，请立即查看体征与双核看护。",
+                Self::Sleepy => "深空归于静谧……切入低功耗轨道巡航模式。",
+            },
         }
     }
 }
@@ -819,6 +846,9 @@ impl Live2DState {
                     ThemeId::AstrolabeLattice => "星象仪轨已校准——黄铜天球星轨实时守望中。",
                     ThemeId::GoldenDuskStudy => "暖暮书斋已点亮——落日琥珀微光陪你温润夜读。",
                     ThemeId::GeminiStarcat => "Gemini 星语猫娘已就位——午夜星穹与异色瞳双星轨已点亮。",
+                    ThemeId::P3rReload => "午夜电青 · P3R Reload 已部署——深钴战术斜切与电青光刃就绪。",
+                    ThemeId::HorizonPorcelain => "视界瓷白已澄明展开——光学液璃与悬浮灵动岛已就位。",
+                    ThemeId::HorizonVoid => "事件视界已校准——深空黑洞引力环与极光星环已点亮。",
                     ThemeId::AbyssalBiolume => "深海鲸歌已响起。",
                 };
                 self.show_bubble_silent(whisper, 3.2);
@@ -2319,7 +2349,10 @@ pub fn render_live2d_stage_v24(
                 draw_abyss_tyndall_beams(&painter, rect, anim_t, aura);
                 draw_rising_abyss_bubbles(&painter, rect, anim_t);
             }
-            ThemeId::SpatialAstralStudy | ThemeId::AstrolabeLattice | ThemeId::GeminiStarcat => {
+            ThemeId::SpatialAstralStudy
+            | ThemeId::AstrolabeLattice
+            | ThemeId::GeminiStarcat
+            | ThemeId::HorizonVoid => {
                 draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
             }
             _ => {}
@@ -2597,6 +2630,9 @@ pub fn render_live2d_stage_v24(
             ThemeId::AstrolabeLattice => "AgentSoul 灵境 · 星象仪轨\n（未发现本地立绘 PNG，已启用矢量守护形态）",
             ThemeId::GoldenDuskStudy => "AgentSoul 灵境 · 暖暮书斋\n（未发现本地立绘 PNG，已启用矢量守护形态）",
             ThemeId::GeminiStarcat => "AgentSoul 灵境 · 星语猫娘\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::P3rReload => "AgentSoul 灵境 · P3R Reload\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::HorizonPorcelain => "AgentSoul 灵境 · 视界瓷白\n（未发现本地立绘 PNG，已启用矢量守护形态）",
+            ThemeId::HorizonVoid => "AgentSoul 灵境 · 事件视界\n（未发现本地立绘 PNG，已启用矢量守护形态）",
         };
         painter.text(
             r.center(),
@@ -5403,8 +5439,11 @@ fn render_golden_stage_left_deck(
             }
         }
 
-        // ── 11 · Gemini 星语猫娘：STARCAT CONSTELLATION 异色双星轨脉冲卡 + STARLIGHT LOG ──
-        ThemeId::GeminiStarcat => {
+        // ── 11 · Gemini 星语猫娘 / 12-14 社区旗舰主题：签名态势脉冲卡 + 记忆日志卡 ──
+        ThemeId::GeminiStarcat
+        | ThemeId::P3rReload
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => {
             let star_h = (deck_h * 0.52).clamp(168.0, 218.0);
             let star_r = Rect::from_min_size(pos2(deck_left, top_y + 8.0), vec2(deck_w, star_h));
             let star_resp = ui.interact(star_r, ui.id().with("stage_deck_11_starcat"), Sense::click());
@@ -5958,6 +5997,9 @@ fn draw_stage_status_card(
         ThemeId::AstrolabeLattice => "星象仪轨",
         ThemeId::GoldenDuskStudy => "暖暮书斋",
         ThemeId::GeminiStarcat => "星语猫娘",
+        ThemeId::P3rReload => "午夜电青",
+        ThemeId::HorizonPorcelain => "视界瓷白",
+        ThemeId::HorizonVoid => "事件视界",
     };
     painter.text(
         card.left_top() + vec2(26.0, 12.0),
@@ -7874,7 +7916,12 @@ fn draw_ambient_starfield(
                 2 => with_alpha(Color32::from_rgb(0x0E, 0x74, 0x90), alpha),
                 _ => with_alpha(Color32::from_rgb(0x6C, 0x8B, 0x84), alpha),
             },
-            ThemeId::AstrolabeLattice | ThemeId::GoldenDuskStudy | ThemeId::GeminiStarcat => {
+            ThemeId::AstrolabeLattice
+            | ThemeId::GoldenDuskStudy
+            | ThemeId::GeminiStarcat
+            | ThemeId::P3rReload
+            | ThemeId::HorizonPorcelain
+            | ThemeId::HorizonVoid => {
                 let tp = theme.palette();
                 match i % 4 {
                     0 => with_alpha(tp.text_primary, alpha),

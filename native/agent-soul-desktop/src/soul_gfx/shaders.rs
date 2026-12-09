@@ -347,6 +347,91 @@ void main() {
 }
 "#;
 
+/// HORIZON 引力透镜黑洞光子环 + 极光吸积盘大气层着色器（适配 HorizonVoid 深空 & HorizonPorcelain 瓷白双极性）。
+/// 参考 HORIZON 开源项目 `dist/src/scene/blackHoleCore.js`（MIT License）并重制为克制零干扰的桌面级背景着色器。
+pub const FRAG_EVENT_HORIZON: &str = r#"#version 330 core
+in vec2 v_uv;
+out vec4 frag_color;
+
+uniform vec2 u_size_px;
+uniform float u_time;
+uniform float u_is_light;
+uniform float u_hue_shift;      // 情绪色偏 (-1.0..=1.0，正值偏暖红移，负值偏冷蓝移)
+uniform vec3 u_accent_primary;
+uniform vec3 u_accent_secondary;
+uniform vec3 u_accent_warm;
+uniform vec3 u_bg_void;
+
+float eh_hash(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.53);
+    return fract(p.x * p.y);
+}
+
+float eh_noise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(eh_hash(i), eh_hash(i + vec2(1.0, 0.0)), f.x),
+        mix(eh_hash(i + vec2(0.0, 1.0)), eh_hash(i + vec2(1.0, 1.0)), f.x),
+        f.y
+    );
+}
+
+void main() {
+    vec2 aspect = vec2(u_size_px.x / max(u_size_px.y, 1.0), 1.0);
+    // 视界中心略偏右上方，避开左侧主对话/阅读焦点的视线中心
+    vec2 center = vec2(0.56, 0.46);
+    vec2 p = (v_uv - center) * aspect;
+    float r = length(p);
+    float ang = atan(p.y, p.x);
+
+    float r_horizon = 0.165;
+    float dr = r - r_horizon;
+    float t = mod(u_time, 6283.1853);
+
+    // 1. 爱因斯坦光子环与引力透镜双折弧
+    float photon_core = exp(-pow((dr - 0.004) / 0.009, 2.0));
+    float photon_bloom = exp(-pow(max(0.0, dr) / 0.068, 1.55)) * 0.52;
+    float swirl = eh_noise(vec2(cos(ang * 2.0 - t * 0.22), sin(ang * 2.0 - t * 0.22)) * 2.1 + vec2(r * 4.5, t * 0.08));
+    float lens_arc1 = exp(-pow((dr - 0.085) / 0.007, 2.0)) * smoothstep(0.32, 0.88, sin(ang * 2.0 + t * 0.18 + swirl * 1.9) * 0.5 + 0.5);
+    float lens_arc2 = exp(-pow((dr - 0.165) / 0.008, 2.0)) * smoothstep(0.40, 0.90, cos(ang * 3.0 - t * 0.14 + swirl * 2.1) * 0.5 + 0.5);
+
+    // 2. 倾斜吸积盘丝滑涡流（椭圆平面投影）
+    vec2 disk_p = vec2(p.x * 0.92 + p.y * 0.38, (-p.x * 0.38 + p.y * 0.92) * 2.85);
+    float disk_r = length(disk_p);
+    float disk_ang = atan(disk_p.y, disk_p.x);
+    float disk_band = exp(-pow((disk_r - 0.25) / 0.11, 2.0)) * smoothstep(0.11, 0.19, r);
+    float disk_filament = 0.55 + 0.45 * sin(disk_ang * 3.0 - t * 0.55 + disk_r * 14.0);
+    float accretion = disk_band * disk_filament * 0.46;
+
+    // 3. 情绪色偏调色（红移偏向暖琥珀，冷态维持冰川蓝与极光星紫）
+    float shift = clamp(u_hue_shift, -1.0, 1.0);
+    vec3 c_prim = (shift >= 0.0)
+        ? mix(u_accent_primary, u_accent_warm, shift * 0.55)
+        : mix(u_accent_primary, u_accent_secondary, (-shift) * 0.55);
+    vec3 c_sec = mix(u_accent_secondary, u_accent_primary, 0.35 + shift * 0.20);
+
+    float halo_energy = photon_core * 0.72 + photon_bloom * 0.55 + (lens_arc1 * 0.34 + lens_arc2 * 0.22) + accretion;
+    vec3 glow_col = mix(c_sec, c_prim, smoothstep(0.08, 0.65, halo_energy));
+    glow_col = mix(glow_col, vec3(0.95, 0.98, 1.0), smoothstep(0.70, 1.18, halo_energy) * 0.65);
+
+    // 4. 暗色深空与瓷白晴空双极性输出（严格克制透明度，确保正文高对比易读）
+    if (u_is_light > 0.5) {
+        float core_ink = (1.0 - smoothstep(r_horizon - 0.012, r_horizon + 0.018, r)) * 0.085;
+        float veil_a = clamp(halo_energy * 0.19 + core_ink, 0.0, 0.26);
+        vec3 porcelain_tint = mix(glow_col, vec3(0.07, 0.22, 0.58), core_ink * 4.0);
+        frag_color = vec4(porcelain_tint * veil_a, veil_a);
+    } else {
+        float core_shadow = (1.0 - smoothstep(r_horizon - 0.010, r_horizon + 0.015, r)) * 0.68;
+        float veil_a = clamp(halo_energy * 0.42 + core_shadow * 0.48, 0.0, 0.72);
+        vec3 col = mix(glow_col, u_bg_void * 0.35, core_shadow);
+        frag_color = vec4(col * veil_a, veil_a);
+    }
+}
+"#;
+
 pub struct SdfUniforms {
     pub outer_size: Option<glow::UniformLocation>,
     pub inner_size: Option<glow::UniformLocation>,
@@ -404,6 +489,17 @@ pub struct RackFocusUniforms {
     pub alpha: Option<glow::UniformLocation>,
 }
 
+pub struct EventHorizonUniforms {
+    pub size_px: Option<glow::UniformLocation>,
+    pub time: Option<glow::UniformLocation>,
+    pub is_light: Option<glow::UniformLocation>,
+    pub hue_shift: Option<glow::UniformLocation>,
+    pub accent_primary: Option<glow::UniformLocation>,
+    pub accent_secondary: Option<glow::UniformLocation>,
+    pub accent_warm: Option<glow::UniformLocation>,
+    pub bg_void: Option<glow::UniformLocation>,
+}
+
 pub struct SoulGfxPrograms {
     pub sdf_prog: glow::Program,
     pub sdf_u: SdfUniforms,
@@ -413,10 +509,12 @@ pub struct SoulGfxPrograms {
     pub up_u: KawaseUpUniforms,
     pub rack_prog: glow::Program,
     pub rack_u: RackFocusUniforms,
+    pub horizon_prog: glow::Program,
+    pub horizon_u: EventHorizonUniforms,
 }
 
 impl SoulGfxPrograms {
-    /// 编译并链接全部 4 个 GLSL 330 Core 着色器程序，一次性预缓存全部 Uniform 槽位。
+    /// 编译并链接全部 5 个 GLSL 330 Core 着色器程序，一次性预缓存全部 Uniform 槽位。
     ///
     /// # Safety
     /// 必须在有效 OpenGL 3.3 上下文中调用。
@@ -443,6 +541,16 @@ impl SoulGfxPrograms {
                 gl.delete_program(sdf_prog);
                 gl.delete_program(down_prog);
                 gl.delete_program(up_prog);
+                return Err(e);
+            }
+        };
+        let horizon_prog = match compile_program(gl, VERT_NDC_QUAD, FRAG_EVENT_HORIZON) {
+            Ok(p) => p,
+            Err(e) => {
+                gl.delete_program(sdf_prog);
+                gl.delete_program(down_prog);
+                gl.delete_program(up_prog);
+                gl.delete_program(rack_prog);
                 return Err(e);
             }
         };
@@ -504,6 +612,17 @@ impl SoulGfxPrograms {
             alpha: gl.get_uniform_location(rack_prog, "u_alpha"),
         };
 
+        let horizon_u = EventHorizonUniforms {
+            size_px: gl.get_uniform_location(horizon_prog, "u_size_px"),
+            time: gl.get_uniform_location(horizon_prog, "u_time"),
+            is_light: gl.get_uniform_location(horizon_prog, "u_is_light"),
+            hue_shift: gl.get_uniform_location(horizon_prog, "u_hue_shift"),
+            accent_primary: gl.get_uniform_location(horizon_prog, "u_accent_primary"),
+            accent_secondary: gl.get_uniform_location(horizon_prog, "u_accent_secondary"),
+            accent_warm: gl.get_uniform_location(horizon_prog, "u_accent_warm"),
+            bg_void: gl.get_uniform_location(horizon_prog, "u_bg_void"),
+        };
+
         Ok(Self {
             sdf_prog,
             sdf_u,
@@ -513,6 +632,8 @@ impl SoulGfxPrograms {
             up_u,
             rack_prog,
             rack_u,
+            horizon_prog,
+            horizon_u,
         })
     }
 
@@ -521,6 +642,7 @@ impl SoulGfxPrograms {
         gl.delete_program(self.down_prog);
         gl.delete_program(self.up_prog);
         gl.delete_program(self.rack_prog);
+        gl.delete_program(self.horizon_prog);
     }
 }
 
@@ -576,6 +698,7 @@ mod tests {
             ("FRAG_KAWASE_DOWN", FRAG_KAWASE_DOWN),
             ("FRAG_KAWASE_UP", FRAG_KAWASE_UP),
             ("FRAG_RACK_FOCUS", FRAG_RACK_FOCUS),
+            ("FRAG_EVENT_HORIZON", FRAG_EVENT_HORIZON),
         ] {
             assert!(
                 src.starts_with("#version 330 core"),

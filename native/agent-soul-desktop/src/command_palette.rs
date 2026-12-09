@@ -1084,6 +1084,9 @@ fn theme_icon(theme: ThemeId) -> IconKind {
         ThemeId::AstrolabeLattice => IconKind::Galaxy,
         ThemeId::GoldenDuskStudy => IconKind::VoiceWave,
         ThemeId::GeminiStarcat => IconKind::Sparkles,
+        ThemeId::P3rReload => IconKind::Layers,
+        ThemeId::HorizonPorcelain => IconKind::MoonGlass,
+        ThemeId::HorizonVoid => IconKind::Galaxy,
     }
 }
 

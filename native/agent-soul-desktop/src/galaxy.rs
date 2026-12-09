@@ -126,6 +126,30 @@ impl GalaxyDimension {
                 Self::Ops => Color32::from_rgb(0xF5, 0x9A, 0xC2),
                 Self::Events => Color32::from_rgb(0xFF, 0x8A, 0xA8),
             },
+            ThemeId::P3rReload => match self {
+                Self::Echo => Color32::from_rgb(0x49, 0xE6, 0xFF),
+                Self::Vital => Color32::from_rgb(0x3B, 0xE8, 0xB0),
+                Self::Capability => Color32::from_rgb(0xFF, 0xBE, 0x55),
+                Self::Archive => Color32::from_rgb(0xAE, 0x9D, 0xFF),
+                Self::Ops => Color32::from_rgb(0x7A, 0xF0, 0xFF),
+                Self::Events => Color32::from_rgb(0xFF, 0x7C, 0x9A),
+            },
+            ThemeId::HorizonPorcelain => match self {
+                Self::Echo => Color32::from_rgb(0x16, 0x46, 0xCC),
+                Self::Vital => Color32::from_rgb(0x04, 0x6A, 0x4C),
+                Self::Capability => Color32::from_rgb(0x96, 0x44, 0x06),
+                Self::Archive => Color32::from_rgb(0x03, 0x5E, 0x91),
+                Self::Ops => Color32::from_rgb(0x13, 0x3E, 0xB0),
+                Self::Events => Color32::from_rgb(0xAE, 0x12, 0x38),
+            },
+            ThemeId::HorizonVoid => match self {
+                Self::Echo => Color32::from_rgb(0x38, 0xBD, 0xF8),
+                Self::Vital => Color32::from_rgb(0x6E, 0xE7, 0xB7),
+                Self::Capability => Color32::from_rgb(0xFB, 0xBF, 0x24),
+                Self::Archive => Color32::from_rgb(0xAA, 0x9F, 0xFF),
+                Self::Ops => Color32::from_rgb(0x7D, 0xD3, 0xFC),
+                Self::Events => Color32::from_rgb(0xFF, 0x82, 0x98),
+            },
         }
     }
 }

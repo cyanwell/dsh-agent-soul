@@ -1,0 +1,2353 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>常驻主动意图状态机 v2.5 · 情绪引擎与规则工作台</title>
+<style>
+  :root {
+    --bg: #0c1018;
+    --bg2: #121824;
+    --card: #161d2b;
+    --card-hi: #1b2436;
+    --border: #263248;
+    --text: #e8effa;
+    --muted: #8ea1bd;
+    --accent: #6ea8fe;
+    --accent-bg: rgba(110, 168, 254, 0.14);
+    --ok: #3dd68c;
+    --ok-bg: rgba(61, 214, 140, 0.13);
+    --warn: #f5b942;
+    --warn-bg: rgba(245, 185, 66, 0.14);
+    --bad: #f26d6d;
+    --bad-bg: rgba(242, 109, 109, 0.14);
+    --life: #c084fc;
+    --life-bg: rgba(192, 132, 252, 0.14);
+    --task: #38bdf8;
+    --task-bg: rgba(56, 189, 248, 0.14);
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(12, 16, 24, 0.92);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.2px; }
+  .tabs {
+    display: flex; gap: 6px; padding: 10px 20px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg2);
+    flex-wrap: wrap;
+  }
+  .tab {
+    padding: 8px 14px; border: 1px solid transparent; border-bottom: none;
+    border-radius: 8px 8px 0 0; cursor: pointer; color: var(--muted);
+    background: transparent; font-size: 13px; font-weight: 500;
+  }
+  .tab:hover { color: var(--text); background: rgba(255,255,255,0.03); }
+  .tab.active {
+    color: var(--text); background: var(--bg);
+    border-color: var(--border); position: relative; top: 1px;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 18px 20px 48px; }
+  .pane { display: none; }
+  .pane.active { display: grid; gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+  .kpi-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+  .kpi .k { font-size: 12px; color: var(--muted); }
+  .kpi .v { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px; font-size: 15px; font-weight: 600; color: #d7e5fb;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .card h3 { margin: 14px 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .spacer { flex: 1; }
+  button, select, input[type="text"], input[type="number"], textarea {
+    background: #1f293b; color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 11px; font-size: 13px; font-family: inherit;
+  }
+  button { cursor: pointer; transition: border-color .15s, background .15s; }
+  button:hover { border-color: var(--accent); background: #26344a; }
+  button.primary { background: #23477d; border-color: var(--accent); color: #eef5ff; }
+  button.primary:hover { background: #2b5594; }
+  button.ok { background: var(--ok-bg); border-color: var(--ok); color: var(--ok); }
+  button.warn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
+  button.bad { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); }
+  button.sm { padding: 3px 9px; font-size: 12px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; padding: 2px 8px; border-radius: 999px;
+    background: #1e293b; color: var(--accent); border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); border-color: rgba(61,214,140,0.35); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); border-color: rgba(245,185,66,0.35); }
+  .badge.bad { color: var(--bad); background: var(--bad-bg); border-color: rgba(242,109,109,0.35); }
+  .badge.life { color: var(--life); background: var(--life-bg); border-color: rgba(192,132,252,0.35); }
+  .badge.task { color: var(--task); background: var(--task-bg); border-color: rgba(56,189,248,0.35); }
+  .badge.muted { color: var(--muted); background: #141a26; }
+  .item-card {
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; margin-bottom: 10px;
+  }
+  .item-card.disabled { opacity: 0.55; }
+  .item-card.proposed { border-color: var(--warn); background: rgba(245,185,66,0.06); }
+  .item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .item-title { font-weight: 600; font-size: 14px; color: #eff5ff; }
+  .human-rule {
+    margin: 8px 0 6px; padding: 8px 10px; border-radius: 6px;
+    background: rgba(110,168,254,0.07); border-left: 3px solid var(--accent);
+    font-size: 13px; color: #dbe9ff;
+  }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; font-size: 13px; }
+  .policy-table {
+    display: grid; gap: 10px; margin-top: 10px;
+  }
+  .policy-row {
+    display: grid;
+    grid-template-columns: 170px minmax(230px, 1.5fr) 135px 190px;
+    gap: 10px; align-items: center;
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px;
+  }
+  @media (max-width: 860px) {
+    .policy-row { grid-template-columns: 1fr; }
+  }
+  .policy-row select, .policy-row input[type="number"] { width: 100%; }
+  .maxtok-box { display: flex; align-items: center; gap: 8px; }
+  .maxtok-box input[type="number"] { width: 96px; }
+  .bar-wrap { background: #0c1018; border: 1px solid var(--border); border-radius: 999px; height: 8px; overflow: hidden; margin-top: 4px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+  .bar-fill.ok { background: var(--ok); }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.life { background: var(--life); }
+  .gap-box {
+    border: 1px solid rgba(245,185,66,0.35); background: rgba(245,185,66,0.08);
+    border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #f8dfa2;
+    margin-top: 10px;
+  }
+  .gap-box ul { margin: 6px 0 0 18px; padding: 0; }
+  .alert-banner {
+    max-width: 1220px; margin: 14px auto 0; padding: 12px 16px;
+    border: 1px solid var(--bad); background: rgba(242, 109, 109, 0.14);
+    border-radius: var(--radius); color: #ffd7d7; display: none;
+  }
+  .alert-banner.open { display: block; }
+  .alert-banner .alert-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; color: #ff9c9c; }
+  .alert-item { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: rgba(12, 16, 24, 0.55); border: 1px solid rgba(242,109,109,0.35); font-size: 13px; }
+  .path-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 12px; }
+  .path-card {
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 9px;
+    padding: 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .path-card.selected { border-color: var(--accent); background: rgba(110, 168, 254, 0.08); }
+  .path-card h3 { margin: 0; font-size: 14px; text-transform: none; letter-spacing: 0; color: #eff5ff; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .step-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .step-pill { font-size: 11.5px; padding: 2px 7px; border-radius: 6px; background: #182132; color: #c7daf5; border: 1px solid var(--border); }
+  .newuser-box {
+    border: 1px solid rgba(110,168,254,0.4); background: rgba(110,168,254,0.09);
+    border-radius: 8px; padding: 12px 14px; margin-top: 12px;
+  }
+  .tpl-bar {
+    padding: 8px 10px; border-radius: 7px; background: var(--bg2);
+    border: 1px dashed var(--border); margin-bottom: 6px;
+  }
+  .outreach-box {
+    border: 1px solid var(--accent); background: #142238;
+    border-radius: 8px; padding: 12px 14px; margin-bottom: 10px;
+  }
+  pre {
+    background: #0a0e15; border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; overflow: auto; max-height: 360px; font-size: 12px;
+    margin: 8px 0 0; white-space: pre-wrap; color: #cfe0f5;
+  }
+  label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; margin-right: 12px; cursor: pointer; }
+  a { color: var(--accent); text-decoration: none; font-size: 13px; }
+  a:hover { text-decoration: underline; }
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(4,7,13,0.75);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    width: 100%; max-width: 640px; max-height: 88vh; overflow-y: auto; padding: 18px 20px;
+  }
+  .form-grid { display: grid; gap: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field input[type="text"], .field input[type="number"], .field select, .field textarea { width: 100%; }
+  .field textarea { min-height: 68px; resize: vertical; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 60;
+    background: #1b283f; border: 1px solid var(--accent); color: var(--text);
+    padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .emo-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; margin-top: 10px; }
+  .emo-box {
+    background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .emo-box .emo-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .emo-box input[type="range"] { width: 100%; accent-color: var(--accent); }
+  .emo-scalars { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-top: 10px; }
+  .emo-override-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-top: 8px; }
+  .emo-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(192, 132, 252, 0.14); color: #e2c6ff; border: 1px solid rgba(192, 132, 252, 0.35);
+  }
+  .emo-pill.analytic { background: var(--task-bg); color: var(--task); border-color: rgba(56,189,248,0.35); }
+  .emo-pill.warm { background: var(--ok-bg); color: var(--ok); border-color: rgba(61,214,140,0.35); }
+  .emo-pill.curious { background: var(--accent-bg); color: var(--accent); border-color: rgba(110,168,254,0.35); }
+  .emo-pill.soft { background: var(--warn-bg); color: var(--warn); border-color: rgba(245,185,66,0.35); }
+  .pool-slot { display: grid; grid-template-columns: 1fr 110px auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="brand">
+    <h1>常驻主动意图状态机 v2.5</h1>
+    <span id="bStatus" class="badge">加载中…</span>
+    <span id="bRuleVer" class="badge muted">规则书 v-</span>
+  </div>
+  <div class="row" style="margin:0;">
+    <button onclick="refresh()">刷新</button>
+    <button onclick="toggleSensor()" id="btnSensor">开启实时感知</button>
+    <button class="primary" onclick="runAudit(true)">立即执行审计</button>
+    <a href="/api/p/always-on-intent/docs/playbook" target="_blank" style="font-weight:600;">AI 冷启动手册</a>
+    <a href="/api/p/always-on-intent/docs/user" target="_blank">用户指南</a>
+    <a href="/api/p/always-on-intent/docs/model" target="_blank">模型手册</a>
+    <a href="/api/p/always-on-intent/docs/sensor-spec" target="_blank">外挂探针契约</a>
+  </div>
+</div>
+
+<div class="tabs">
+  <button class="tab active" data-tab="overview" onclick="switchTab('overview')">总览 · 模型与会话</button>
+  <button class="tab" data-tab="profile" onclick="switchTab('profile')">用户画像（可维护）</button>
+  <button class="tab" data-tab="emotion" onclick="switchTab('emotion')">情绪引擎（可维护）</button>
+  <button class="tab" data-tab="rules" onclick="switchTab('rules')">规则书维护台</button>
+  <button class="tab" data-tab="triggers" onclick="switchTab('triggers')">环境探针与触发点</button>
+  <button class="tab" data-tab="sandbox" onclick="switchTab('sandbox')">审计记录与信号沙盒</button>
+</div>
+
+<div style="padding:0 20px;">
+  <div id="healthAlertBanner" class="alert-banner" role="alert"></div>
+</div>
+
+<div class="wrap">
+  <!-- TAB 1: OVERVIEW + MODEL POLICY + REAL SOUL SESSION EXIT + COLD START -->
+  <section id="pane-overview" class="pane active">
+    <div id="activeOutreachCard" class="card" style="display:none;">
+      <h2>当前活跃主动搭话 / 邀约</h2>
+      <div class="outreach-box" id="activeOutreachBody"></div>
+      <div class="row" id="activeOutreachBtns"></div>
+    </div>
+
+    <div class="kpi-row" id="overviewKpis"></div>
+
+    <!-- v2.4 NEW: PER-STAGE MODEL POLICY PANEL -->
+    <div class="card">
+      <h2>
+        <span>分环节模型策略（全量同步 Soul 已配置模型 · 默认 DeepSeek 官 Key）</span>
+        <span class="row" style="margin:0;">
+          <span id="bModelSource" class="badge muted">加载中…</span>
+          <button class="sm" onclick="resetModelPolicy()">恢复默认（DeepSeek 官 Key）</button>
+          <button class="sm primary" onclick="saveModelPolicy()">保存模型策略</button>
+        </span>
+      </h2>
+      <div class="muted">状态机三个环节可独立选型：事件触发判断默认关思考+小上限追求低延迟；展开协助与 SM-C 审计默认开高思考且不限 maxTokens（留空即不发送 max_tokens 字段），防止深度推理被截断。</div>
+      <div class="policy-table" id="modelPolicyTable">
+        <div class="policy-row" data-stage="judging">
+          <div>
+            <div class="item-title">事件触发判断</div>
+            <div class="muted">judging · 高频低功耗</div>
+          </div>
+          <select id="mpModel-judging" onchange="markPolicyDirty()"></select>
+          <select id="mpThink-judging" onchange="markPolicyDirty()">
+            <option value="off">思考：关闭 (off)</option>
+            <option value="low">思考：低 (low)</option>
+            <option value="medium">思考：中 (medium)</option>
+            <option value="high">思考：高 (high)</option>
+            <option value="max">思考：最高 (max)</option>
+          </select>
+          <div class="maxtok-box">
+            <input type="number" id="mpMax-judging" min="64" max="262144" placeholder="不限" oninput="onMaxInput('judging')" />
+            <label class="chk" style="margin:0;"><input type="checkbox" id="mpUnlim-judging" onchange="onUnlimToggle('judging')" /> 不限</label>
+          </div>
+        </div>
+
+        <div class="policy-row" data-stage="expanding">
+          <div>
+            <div class="item-title">对话展开协助</div>
+            <div class="muted">expanding · 接受邀请后</div>
+          </div>
+          <select id="mpModel-expanding" onchange="markPolicyDirty()"></select>
+          <select id="mpThink-expanding" onchange="markPolicyDirty()">
+            <option value="off">思考：关闭 (off)</option>
+            <option value="low">思考：低 (low)</option>
+            <option value="medium">思考：中 (medium)</option>
+            <option value="high">思考：高 (high)</option>
+            <option value="max">思考：最高 (max)</option>
+          </select>
+          <div class="maxtok-box">
+            <input type="number" id="mpMax-expanding" min="64" max="262144" placeholder="不限" oninput="onMaxInput('expanding')" />
+            <label class="chk" style="margin:0;"><input type="checkbox" id="mpUnlim-expanding" onchange="onUnlimToggle('expanding')" /> 不限</label>
+          </div>
+        </div>
+
+        <div class="policy-row" data-stage="audit">
+          <div>
+            <div class="item-title">SM-C 规则审计</div>
+            <div class="muted">audit · 定期复盘演进</div>
+          </div>
+          <select id="mpModel-audit" onchange="markPolicyDirty()"></select>
+          <select id="mpThink-audit" onchange="markPolicyDirty()">
+            <option value="off">思考：关闭 (off)</option>
+            <option value="low">思考：低 (low)</option>
+            <option value="medium">思考：中 (medium)</option>
+            <option value="high">思考：高 (high)</option>
+            <option value="max">思考：最高 (max)</option>
+          </select>
+          <div class="maxtok-box">
+            <input type="number" id="mpMax-audit" min="64" max="262144" placeholder="不限" oninput="onMaxInput('audit')" />
+            <label class="chk" style="margin:0;"><input type="checkbox" id="mpUnlim-audit" onchange="onUnlimToggle('audit')" /> 不限</label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- v2.4 NEW: DEFAULT REAL SOUL SESSION EXIT CARD -->
+    <div class="card">
+      <h2>
+        <span>默认交互出口（Soul 原生真会话 · 首次触发自动新建）</span>
+        <span class="row" style="margin:0;">
+          <select id="selDeliveryMode" onchange="updateDeliveryMode()">
+            <option value="soul_session">默认：投递到 Soul 真会话（首次触发自动新建）</option>
+            <option value="workbench_only">仅工作台展示（不写入 Soul 会话）</option>
+          </select>
+          <button class="sm primary" onclick="rotateSession(true)">立即开启新会话（保留规则书）</button>
+          <button class="sm" onclick="rotateSession(false)">清空绑定（下次触发自动新建）</button>
+          <button class="sm" onclick="bindSessionPrompt()">绑定已有会话 ID</button>
+        </span>
+      </h2>
+      <div class="muted">首次产生主动搭话或邀请时，状态机自动通过 Soul <code>SessionStore</code> 新建一条持久化真会话并写入 <code>assistant</code> 帧；你可以直接在 Soul 主对话窗续聊。长会话若感性能退化，随时点「开启新会话」换新上下文，规则书与用户画像完全保留。</div>
+      <div class="kv" id="sessionKv" style="margin-top:10px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>选择冷启动方式（3 条可选路径，随时可切换）</span>
+        <span id="bInit" class="badge"></span>
+      </h2>
+      <div class="muted">无论选哪条路径，先勾选下方「绝对勿扰底线」（置顶锁定，模型不可修改）。之后可在「用户画像」与「规则书维护台」随时微调任意一条。</div>
+      <div class="row" id="dndChecks" style="margin-top:10px;padding:8px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
+        <span class="muted" style="margin-right:4px;">置顶勿扰底线：</span>
+        <label class="chk"><input type="checkbox" value="game" checked /> 全屏游戏 (game)</label>
+        <label class="chk"><input type="checkbox" value="video" /> 视频 (video)</label>
+        <label class="chk"><input type="checkbox" value="music" /> 听歌 (music)</label>
+        <label class="chk"><input type="checkbox" value="creative" /> 创意创作 (creative)</label>
+        <label class="chk"><input type="checkbox" value="social" /> 社交聊天 (social)</label>
+        <label class="chk"><input type="checkbox" value="browser_general" /> 普通浏览</label>
+      </div>
+
+      <div class="path-grid">
+        <div id="pathCard-ai_accelerated" class="path-card">
+          <h3><span>方式 1 · AI 引导加速迭代</span><span class="badge ok">推荐</span></h3>
+          <div class="muted">由你的 AI 按操作手册带你生成画像（支持零记忆新用户访谈）、按需布设探针，并在隔离沙盒用 Level 1 中随机性模拟快速跑 3~4 轮 + 未见泛化验证，产出成熟规则后交你审定入库。</div>
+          <div class="step-pills">
+            <span class="step-pill">① 画像生成/访谈</span>
+            <span class="step-pill">② 探针布设</span>
+            <span class="step-pill">③ 中随机性迭代</span>
+            <span class="step-pill">④ 人工审定</span>
+          </div>
+          <div class="row" style="margin-top:auto;">
+            <button class="primary sm" onclick="copyAiColdStartPrompt('full')">复制给 AI 的冷启动指令</button>
+            <a href="/api/p/always-on-intent/docs/playbook" target="_blank" style="padding:3px 6px;">打开 AI 操作手册 ↗</a>
+            <button class="sm" onclick="selectColdStartMode('ai_accelerated')">设为当前路径</button>
+          </div>
+        </div>
+
+        <div id="pathCard-manual_direct" class="path-card">
+          <h3><span>方式 2 · 手动直接编写规则</span><span class="badge task">零模拟</span></h3>
+          <div class="muted">不走加速模拟实验，直接按自己想法掌控每条规则。系统仅保留你勾选的置顶勿扰底线，你可以在「用户画像」与「规则书维护台」用模板快速手写或让 AI 逐条翻译写入。</div>
+          <div class="step-pills">
+            <span class="step-pill">① 仅留勿扰底线</span>
+            <span class="step-pill">② 模板手写规则</span>
+            <span class="step-pill">③ 沙盒单点试语气</span>
+          </div>
+          <div class="row" style="margin-top:auto;">
+            <button class="sm primary" onclick="startManualDirect()">手动模式起步（仅留勿扰）</button>
+            <button class="sm" onclick="switchTab('rules'); openRuleModal(null);">直接去写规则 →</button>
+          </div>
+        </div>
+
+        <div id="pathCard-observe_48h" class="path-card">
+          <h3><span>方式 3 · 静默观察 / 轻量预设</span><span class="badge muted">免折腾</span></h3>
+          <div class="muted">暂时不想配置也不想跑模拟？选一个起步档位直接日常使用，让 12 小时定期审计根据你的真实桌面习惯慢慢长出规则。</div>
+          <div class="row" style="margin-top:4px;">
+            <select id="selPreset" style="width:100%;">
+              <option value="observe_48h">先静默观察 48 小时（零打扰攒样本）</option>
+              <option value="companion_balanced">排障帮手 + 轻陪伴（任务 + 生活平衡）</option>
+              <option value="troubleshoot_only">仅排障时出声（专注工具向）</option>
+            </select>
+          </div>
+          <div class="row" style="margin-top:auto;">
+            <button class="sm primary" onclick="applyInit()">应用此起步档位</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>实时运行与本机环境概览 <button class="sm" onclick="reprobeEnv()">重新探机</button></h2>
+      <div class="kv" id="statusKv"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: EDITABLE USER PROFILE -->
+  <section id="pane-profile" class="pane">
+    <div class="card">
+      <h2>
+        <span>用户画像冷启动来源与体检（支持有记忆同步 & 零记忆新用户建档）</span>
+        <span class="row" style="margin:0;">
+          <button class="sm" onclick="copyAiColdStartPrompt('profile_only')">复制 AI 建档/提纯指令</button>
+          <button class="sm" onclick="syncProfile(false)">从 Soul 增量同步（保留锁定/手改）</button>
+          <button class="sm primary" onclick="openProfileModal(null)">+ 新增画像条目</button>
+          <button class="sm warn" onclick="syncProfile(true)">重置为本地初稿</button>
+        </span>
+      </h2>
+      <div class="muted">本地同步按通用规则从 Soul 记忆与会话活跃时段生成初稿；零记忆新用户或想做更准的语义提纯，可点「复制 AI 建档/提纯指令」由 AI 访谈生成，或直接用下方快捷模板手动维护。</div>
+      <div class="kpi-row" id="memoryScoreRow" style="margin-top:12px;"></div>
+      <div id="newUserProfileBox" class="newuser-box" style="display:none;"></div>
+      <div id="memoryGapsBox" class="gap-box" style="display:none;"></div>
+      <div class="row" style="margin-top:10px;">
+        <span class="muted">快捷新增模板：</span>
+        <button class="sm" onclick="openProfileTemplate('boundary')">+ 勿扰与节奏底线</button>
+        <button class="sm" onclick="openProfileTemplate('tone')">+ 互动语气偏好</button>
+        <button class="sm" onclick="openProfileTemplate('life')">+ 兴趣与生活陪伴</button>
+        <button class="sm" onclick="openProfileTemplate('rhythm')">+ 作息与在场习惯</button>
+      </div>
+    </div>
+
+    <div id="profileSuggestionsCard" class="card" style="display:none;">
+      <h2>模型待审画像建议（需你确认后写入）</h2>
+      <div id="profileSuggestionsList"></div>
+    </div>
+
+    <div class="card">
+      <h2>可维护用户画像条目 <span id="bProfileCount" class="badge"></span></h2>
+      <div id="profileSections"></div>
+      <details style="margin-top:12px;">
+        <summary class="muted" style="cursor:pointer;">展开查看实际喂给模型的画像 Prompt 文本（零黑盒）</summary>
+        <pre id="profilePromptPre"></pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- TAB 2.5: MAINTAINABLE EMOTION ENGINE -->
+  <section id="pane-emotion" class="pane">
+    <div class="card">
+      <h2>
+        <span>情绪引擎总控与初始化校准（倾向系数随时可见可调）</span>
+        <span class="row" style="margin:0;">
+          <span id="bEmoState" class="badge ok">已开启</span>
+          <button class="sm" id="btnEmoToggle" onclick="toggleEmotionEnabled()">停用情绪引擎</button>
+          <button class="sm" onclick="exportEmotionProfile()">导出 emotion-profile.json</button>
+          <button class="sm" onclick="importEmotionProfilePrompt()">导入 JSON</button>
+        </span>
+      </h2>
+      <div class="muted">通过校准参数决定主动发言的性格底色，并交由 SM-C 12h 审计为每条规则分配跨簇情绪池，运行期经双轴防复读采样给降智判断模型提供单情绪执行指令。紧急工程告警（显存高压/报错）自动锁在冷静/告警簇。</div>
+      <div class="kpi-row" id="emotionKpiRow" style="margin-top:12px;"></div>
+
+      <h3>1. 初始化倾向系数配置（校准前可随时增删锁定）</h3>
+      <div class="row">
+        <label class="muted">基础性格倾向：</label>
+        <select id="emoBiasPreset" onchange="markEmoCalDirty()">
+          <option value="balanced">均衡自然 (balanced)</option>
+          <option value="lively">活泼外向 (lively)</option>
+          <option value="gentle">温柔治愈 (gentle)</option>
+          <option value="tsundere">灵动傲娇 (tsundere)</option>
+          <option value="calm">沉静克制 (calm)</option>
+        </select>
+        <label class="muted">历史会话采样数：</label>
+        <input type="number" id="emoSampleLimit" value="120" min="20" max="500" style="width:88px;" oninput="markEmoCalDirty()" />
+        <label class="chk"><input type="checkbox" id="emoAutoDamp" checked onchange="markEmoCalDirty()" /> 自动阻尼占比超 48% 的单一未锁定情绪</label>
+      </div>
+      <div class="muted" style="margin-top:6px;">分情绪初始锁定系数（0.30~2.00；留空 = 跟随上方预设与历史语料自动校准，填值 = 校准时强制锁定该倍率）：</div>
+      <div class="emo-override-grid" id="emoOverridesGrid"></div>
+      <div class="row" style="margin-top:12px;">
+        <button class="primary" onclick="runEmotionCalibrate()">基于本机 Soul 历史语料一键校准</button>
+        <button onclick="saveEmotionCalConfig()">仅保存初始化倾向配置</button>
+        <button onclick="applyEmotionPresetDirect()">直接套用所选预设（不读语料）</button>
+        <button class="sm" onclick="clearEmotionOverrides()">清空锁定覆盖</button>
+      </div>
+
+      <div id="emoCalReportBox" style="margin-top:12px;display:none;"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>2. 最终生效情绪参数微调台（实时生效，兼容桌宠 emotion-profile.json）</span>
+        <span class="row" style="margin:0;">
+          <button class="sm primary" onclick="saveEmotionProfile()">保存最终情绪参数</button>
+        </span>
+      </h2>
+      <div class="muted">拖动滑块或直接输入数值即可实时微调 9 类情绪灵敏度（0.30~2.00x）与底层门槛/张力/防复读参数，随时覆盖校准结果。</div>
+      <div class="emo-grid" id="emoSensGrid"></div>
+      <h3>门槛、表达张力与防复读参数</h3>
+      <div class="emo-scalars" id="emoScalarsGrid"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>3. 逐规则情绪策略维护台（12h 审计自动配池 · 可随时手调与锁定）</span>
+        <span class="row" style="margin:0;">
+          <span id="bEmoGuard" class="badge muted">护栏统计</span>
+        </span>
+      </h2>
+      <div class="muted">每条非静默规则可配 1~3 个来自不同语用簇的情绪及权重；点「锁定」后后续 SM-C 审计永不覆盖你的手调策略。</div>
+      <div id="emoRulePoolsList" style="margin-top:10px;"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: VISUAL RULEBOOK -->
+  <section id="pane-rules" class="pane">
+    <div class="card">
+      <h2>
+        <span>规则书可视化维护台</span>
+        <span class="row" style="margin:0;">
+          <select id="ruleFilter" onchange="renderRules()">
+            <option value="all">全部规则</option>
+            <option value="model">仅模型迭代</option>
+            <option value="user">仅用户维护/置顶</option>
+            <option value="task">任务场景 (task)</option>
+            <option value="life">生活陪伴 (life)</option>
+            <option value="boundary">勿扰边界 (boundary)</option>
+          </select>
+          <button class="sm" id="btnRuleViewMode" onclick="toggleRuleViewMode()">切到原始 JSON / Slot 3</button>
+          <button class="sm primary" onclick="openRuleModal(null)">+ 新建规则</button>
+        </span>
+      </h2>
+      <div class="kpi-row" id="maintainabilityRow" style="margin-top:8px;"></div>
+    </div>
+
+    <div id="rulesCardView"></div>
+    <div id="rulesJsonView" class="card" style="display:none;">
+      <h2>原始规则书 JSON（Slot 3 静态投影）</h2>
+      <pre id="rulesPre"></pre>
+    </div>
+  </section>
+
+  <!-- TAB 4: SENSORS & EXTENSIBLE TRIGGERS -->
+  <section id="pane-triggers" class="pane">
+    <div class="card">
+      <h2>
+        <span>本机环境探针与用户外挂目录（开放扩展）</span>
+        <span class="row" style="margin:0;">
+          <button class="sm primary" onclick="rescanSensors()">扫描新探针 (data/sensors/)</button>
+          <button class="sm" onclick="reprobeEnv()">重新探机</button>
+          <a href="/api/p/always-on-intent/docs/sensor-spec" target="_blank" style="padding:3px 6px;">查看 Vibe-Coding 探针契约 ↗</a>
+        </span>
+      </h2>
+      <div class="muted" id="sensorsDirNote">将自建 .mjs 或 .json 探针放进 data/sensors/ 后点「扫描新探针」即可热加载。模型仅能基于下方「已就绪」探针提案触发点，绝不可私自写或启停探针。</div>
+      <div id="dropInErrorsBox" class="gap-box" style="display:none;"></div>
+      <div id="sensorsGrid" class="grid" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        <span>触发器注册表与待审提案</span>
+        <button class="sm primary" onclick="openTriggerModal()">+ 手动新增自定义触发点</button>
+      </h2>
+      <div id="triggersList"></div>
+      <h3>墓碑黑名单（已拒绝的触发点，防止模型反复推销）</h3>
+      <div id="tombstonesList" class="muted">暂无</div>
+    </div>
+  </section>
+
+  <!-- TAB 5: AUDIT & SANDBOX -->
+  <section id="pane-sandbox" class="pane">
+    <div class="card">
+      <h2>结构化信号沙盒（直接验证判定、模型策略与真会话首次自动新建）</h2>
+      <div class="muted" id="sandboxModelHint">点击下方任一通用场景，立刻送入状态机与当前配置的判断模型（首次主动搭话将自动在 Soul 新建真会话）：</div>
+      <div class="row" style="margin-top:10px;">
+        <button onclick="firePresetSignal('overnight_restart')">宿主隔夜重启 (14h)</button>
+        <button onclick="firePresetSignal('bilibili_long')">B站长刷 20 分钟 (生活)</button>
+        <button onclick="firePresetSignal('github_long')">GitHub 深度看源码 18 分钟 (任务)</button>
+        <button onclick="firePresetSignal('steam_store')">Steam 商店空逛 8 分钟 (无游戏)</button>
+        <button onclick="firePresetSignal('gpu_vram')">本地推理显存 92% 高压</button>
+        <button onclick="firePresetSignal('ide_stuck')">IDE 写代码卡壳切窗</button>
+        <button onclick="firePresetSignal('late_night_trap')">凌晨 01:30 深夜闲逛（防催睡测试）</button>
+        <button onclick="firePresetSignal('game_exit')">单机游戏 90 分钟后退出</button>
+        <button onclick="firePresetSignal('away_return')">离座 18 小时回到电脑前</button>
+      </div>
+      <pre id="sandboxResult" style="margin-top:10px;">点击上方任一场景按钮开始测试…</pre>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>最近零原文审计与结算事件</h2>
+        <pre id="eventsPre">[]</pre>
+      </div>
+      <div class="card">
+        <h2>最近运行轨迹（实时 Trace）</h2>
+        <pre id="tracePre">[]</pre>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- MODAL: EDIT PROFILE ENTRY -->
+<div id="profileModalBg" class="modal-bg">
+  <div class="modal">
+    <h2 id="profileModalTitle">编辑用户画像条目</h2>
+    <div class="form-grid">
+      <input type="hidden" id="pfId" />
+      <div class="two-col">
+        <div class="field">
+          <label>所属分区</label>
+          <select id="pfSection">
+            <option value="boundaries">核心边界（严禁越界）</option>
+            <option value="identity_tone">互动风格与语气</option>
+            <option value="life_companion">生活与陪伴兴趣</option>
+            <option value="task_context">任务与本机环境</option>
+            <option value="schedule_rhythm">作息与在场节奏</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>条目标题（<=40字）</label>
+          <input type="text" id="pfLabel" placeholder="例如：工作日不在家用电脑" />
+        </div>
+      </div>
+      <div class="field">
+        <label>具体描述（直接供模型参考，<=160字）</label>
+        <textarea id="pfValue" placeholder="用直白人话写清习惯、偏好或底线…"></textarea>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="pfLocked" checked /> 锁定（后续 Soul 重新同步不覆盖）</label>
+        <label class="chk"><input type="checkbox" id="pfEnabled" checked /> 启用</label>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeModal('profileModalBg')">取消</button>
+        <button class="primary" onclick="saveProfileEntry()">保存画像条目</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: EDIT RULE -->
+<div id="ruleModalBg" class="modal-bg">
+  <div class="modal">
+    <h2 id="ruleModalTitle">编辑规则</h2>
+    <div id="ruleTplBar" class="tpl-bar">
+      <div class="muted" style="margin-bottom:6px;">手动编写快捷模板（点击自动填充泛化条件，填完可自由修改）：</div>
+      <div class="row" style="margin:0;">
+        <button class="sm" type="button" onclick="applyRuleTemplate('dev_stuck')">开发/文档卡壳邀请</button>
+        <button class="sm" type="button" onclick="applyRuleTemplate('github_long')">GitHub 深度研究协助</button>
+        <button class="sm" type="button" onclick="applyRuleTemplate('bilibili_long')">B站长刷轻陪伴</button>
+        <button class="sm" type="button" onclick="applyRuleTemplate('steam_store')">Steam 商店空逛陪伴</button>
+        <button class="sm" type="button" onclick="applyRuleTemplate('overnight_restart')">隔夜重启温和问候</button>
+        <button class="sm" type="button" onclick="applyRuleTemplate('custom_dnd')">自定义绝对勿扰</button>
+      </div>
+    </div>
+    <div class="form-grid">
+      <div class="two-col">
+        <div class="field">
+          <label>规则 ID（ASCII，留空自动生成）</label>
+          <input type="text" id="rlId" placeholder="rb_user_custom_1" />
+        </div>
+        <div class="field">
+          <label>领域分类</label>
+          <select id="rlDomain">
+            <option value="task">任务协助 (task)</option>
+            <option value="life">生活陪伴 (life)</option>
+            <option value="boundary">勿扰边界 (boundary)</option>
+            <option value="mixed">综合 (mixed)</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>人话标题（方便在工作台一眼看懂）</label>
+        <input type="text" id="rlTitle" placeholder="例如：GPU 显存高压时提醒分块跑图" />
+      </div>
+      <div class="field">
+        <label>原因说明（为什么建这条规则）</label>
+        <input type="text" id="rlRationale" placeholder="例如：高显存占用易触发 OOM，提前提醒更稳妥" />
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>触发类型（逗号分隔，支持内置或 sensor:/life:/task:/custom:）</label>
+          <input type="text" id="rlTriggerKind" placeholder="sensor:gpu_vram_high, stuck_bounce" />
+        </div>
+        <div class="field">
+          <label>应用类别（逗号分隔：ide, modding, game, ai_tool, creative, video, music, social...）</label>
+          <input type="text" id="rlAppCategory" placeholder="ai_tool, creative" />
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>指定应用名（可选，小写逗号分隔，如 comfyui, steam）</label>
+          <input type="text" id="rlTargetApps" placeholder="留空表示按类别泛化" />
+        </div>
+        <div class="field">
+          <label>结构化标签（可选，逗号分隔，如 vram_high, post_game）</label>
+          <input type="text" id="rlSignalTags" placeholder="vram_high" />
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>交互节奏（可选：low_input_high_switch, paused, steady, scrolling_review）</label>
+          <input type="text" id="rlRhythm" placeholder="steady" />
+        </div>
+        <div class="field">
+          <label>时段（可选：late_night, morning, noon, afternoon, evening）</label>
+          <input type="text" id="rlTimeBucket" placeholder="evening, late_night" />
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>动作层级（outreach）</label>
+          <select id="rlOutreach">
+            <option value="OUT_SILENT">OUT_SILENT（静默勿扰）</option>
+            <option value="OUT_AMBIENT">OUT_AMBIENT（L1 轻气泡，不抢焦点）</option>
+            <option value="OUT_INVITE">OUT_INVITE（L2 主动帮忙邀请）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>说话语气（tonePreset）</label>
+          <select id="rlTone">
+            <option value="gentle_short">温和简短 (gentle_short)</option>
+            <option value="playful_brief">轻松俏皮 (playful_brief)</option>
+            <option value="direct_helpful">直接帮忙 (direct_helpful)</option>
+            <option value="silent_observe">静默观察 (silent_observe)</option>
+          </select>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>最小停留秒数（可空）</label>
+          <input type="number" id="rlMinDwell" placeholder="60" min="0" max="86400" />
+        </div>
+        <div class="field">
+          <label>优先级 (1-100) / 冷却倍率 (0.5-3.0)</label>
+          <div style="display:flex;gap:8px;">
+            <input type="number" id="rlPriority" value="60" min="1" max="100" />
+            <input type="number" id="rlCooldownMult" value="1.0" step="0.1" min="0.5" max="3.0" />
+          </div>
+        </div>
+      </div>
+      <div class="row">
+        <label class="chk"><input type="checkbox" id="rlPinned" /> 置顶锁定（模型审计不可修改或删除）</label>
+        <label class="chk"><input type="checkbox" id="rlEnabled" checked /> 启用</label>
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeModal('ruleModalBg')">取消</button>
+        <button class="primary" onclick="saveRule()">保存规则</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: EDIT RULE EMOTION POOL -->
+<div id="emotionPoolModalBg" class="modal-bg">
+  <div class="modal">
+    <h2 id="emoPoolModalTitle">编辑规则情绪策略</h2>
+    <div id="emoPoolModalHint" class="muted" style="margin-bottom:10px;"></div>
+    <input type="hidden" id="epRuleId" />
+    <div id="epSlotsBox"></div>
+    <div class="row" style="margin-top:6px;">
+      <button class="sm" type="button" onclick="addEmotionPoolSlot()">+ 增加情绪槽（最多 3 个不同簇）</button>
+      <label class="chk" style="margin-left:auto;"><input type="checkbox" id="epLocked" checked /> 锁定情绪策略（12h 审计不覆盖）</label>
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:14px;">
+      <button onclick="closeModal('emotionPoolModalBg')">取消</button>
+      <button class="primary" onclick="saveRuleEmotionPool()">保存规则情绪策略</button>
+    </div>
+  </div>
+</div>
+
+<!-- MODAL: ADD CUSTOM TRIGGER -->
+<div id="triggerModalBg" class="modal-bg">
+  <div class="modal">
+    <h2>新增可扩展触发点</h2>
+    <div class="form-grid">
+      <div class="two-col">
+        <div class="field">
+          <label>触发器 ID（ASCII）</label>
+          <input type="text" id="trId" placeholder="trg_gpu_vram_high" />
+        </div>
+        <div class="field">
+          <label>中文展示名</label>
+          <input type="text" id="trLabel" placeholder="独显显存高压监控" />
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>触发类型 kind（内置或 sensor:/life:/task:/custom:）</label>
+          <input type="text" id="trKind" placeholder="sensor:gpu_vram_high" />
+        </div>
+        <div class="field">
+          <label>挂载探针 sensorKey</label>
+          <select id="trSensorKey"></select>
+        </div>
+      </div>
+      <div class="two-col">
+        <div class="field">
+          <label>目标标识 target（ASCII）</label>
+          <input type="text" id="trTarget" placeholder="local_gpu_render" />
+        </div>
+        <div class="field">
+          <label>领域 / 冷却秒数 (300-21600)</label>
+          <div style="display:flex;gap:8px;">
+            <select id="trDomain"><option value="task">任务</option><option value="life">生活</option><option value="mixed">综合</option></select>
+            <input type="number" id="trCooldown" value="900" min="300" max="21600" />
+          </div>
+        </div>
+      </div>
+      <div class="field">
+        <label>说明（何时触发、带来什么帮助）</label>
+        <input type="text" id="trDesc" placeholder="本地推理或渲染时显存持续超过阈值触发轻提示" />
+      </div>
+      <div class="row" style="justify-content:flex-end;">
+        <button onclick="closeModal('triggerModalBg')">取消</button>
+        <button class="primary" onclick="saveTrigger()">保存并启用触发点</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const TOKEN_KEY = 'soul_token';
+let lastData = null;
+let ruleJsonMode = false;
+let modelPolicyDirty = false;
+let emoCalDirty = false;
+let emoProfileDirty = false;
+let epDraftSlots = [];
+
+const EMO_ORDER = ['happy', 'tease', 'warm', 'think', 'curious', 'shock', 'shy', 'pout', 'sleepy'];
+const EMO_ALL_ORDER = ['tease', 'pout', 'happy', 'curious', 'warm', 'neutral', 'shy', 'sleepy', 'think', 'shock'];
+const EMO_ZH = {
+  neutral: '平静', happy: '开心', tease: '调侃坏笑', warm: '温柔关切', think: '专注思索',
+  curious: '好奇倾听', shock: '干脆告警', shy: '害羞反差', pout: '轻嗔吐槽', sleepy: '慵懒留白',
+};
+const EMO_CLUSTER = {
+  neutral: 'C_WARM', warm: 'C_WARM', tease: 'C_TEASE', pout: 'C_TEASE',
+  curious: 'C_CURIOUS', happy: 'C_CURIOUS', think: 'C_ANALYTIC', shock: 'C_ANALYTIC',
+  shy: 'C_SOFT_QUIET', sleepy: 'C_SOFT_QUIET',
+};
+const CLUSTER_PILL_CLS = {
+  C_WARM: 'warm', C_TEASE: '', C_CURIOUS: 'curious', C_ANALYTIC: 'analytic', C_SOFT_QUIET: 'soft',
+};
+const CLUSTER_ZH = {
+  C_WARM: '温和陈述', C_TEASE: '调侃吐槽', C_CURIOUS: '明快轻问', C_ANALYTIC: '冷静排障', C_SOFT_QUIET: '轻柔留白',
+};
+const EMO_SCALAR_DEFS = [
+  { key: 'baseTriggerThreshold', label: '基础触发门槛', min: 0.24, max: 0.72, step: 0.01, desc: '越低越活跃鲜明 (0.24~0.72)' },
+  { key: 'engineeringTriggerThreshold', label: '工程语境门槛', min: 0.48, max: 0.92, step: 0.01, desc: '≥0.70 启用严格任务隔离 (0.48~0.92)' },
+  { key: 'globalAmpScale', label: '全局表达张力', min: 0.65, max: 1.35, step: 0.01, desc: '控制语气起伏强弱 (0.65~1.35x)' },
+  { key: 'antiRepeatDecay', label: '双轴防复读衰减', min: 0.05, max: 0.40, step: 0.01, desc: '越小越积极切情绪 (0.05~0.40)' },
+  { key: 'prosodyFallbackCap', label: '无标签韵律兜底', min: 0.18, max: 0.50, step: 0.01, desc: '校准语料标点权重上限 (0.18~0.50)' },
+  { key: 'listenerIntensityCap', label: '倾听预热上限', min: 0.20, max: 0.52, step: 0.01, desc: '兼容桌宠档案字段 (0.20~0.52)' },
+  { key: 'arousalDecaySec', label: '激动余韵衰减(s)', min: 2.5, max: 16.0, step: 0.5, desc: '兼容桌宠状态机字段 (2.5~16s)' },
+  { key: 'valenceDecaySec', label: '愉悦余韵衰减(s)', min: 8.0, max: 45.0, step: 1.0, desc: '兼容桌宠状态机字段 (8~45s)' },
+];
+
+const CN_CAT = {
+  ide: '编程IDE', browser_docs: '技术文档', browser_general: '日常浏览',
+  game: '全屏游戏', modding: 'MOD调试', video: '视频', music: '听歌',
+  creative: '创意渲染', terminal: '终端', files: '文件管理',
+  social: '社交聊天', ai_tool: 'AI工具', notes: '笔记文档', other: '其他',
+};
+const CN_RHYTHM = {
+  high_input_flow: '高速心流输入', low_input_high_switch: '低输入高频切窗(卡壳)',
+  paused: '停顿发呆', scrolling_review: '滚动浏览', steady: '平稳停留',
+};
+const CN_TIME = {
+  late_night: '深夜', morning: '上午', noon: '午间', afternoon: '下午', evening: '晚间',
+};
+const CN_OUTREACH = {
+  OUT_SILENT: '静默不打扰', OUT_AMBIENT: 'L1 轻气泡陪伴', OUT_INVITE: 'L2 主动帮忙邀请',
+};
+const CN_TONE = {
+  gentle_short: '温和简短', playful_brief: '轻松俏皮', direct_helpful: '直接帮忙', silent_observe: '静默观察',
+};
+const CN_DOMAIN = { task: '任务', life: '生活', boundary: '边界', mixed: '综合' };
+const CN_SECTION = {
+  boundaries: '核心边界（不可越界）',
+  identity_tone: '互动风格与语气',
+  life_companion: '生活与陪伴兴趣',
+  task_context: '任务与本机环境',
+  schedule_rhythm: '作息与在场节奏',
+};
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
+}
+function switchTab(name) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + name));
+}
+function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function csvToList(s) {
+  return String(s || '').split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+
+function getToken() {
+  if (typeof window.__SOUL_TOKEN === 'string' && window.__SOUL_TOKEN) return window.__SOUL_TOKEN;
+  const q = new URLSearchParams(location.search).get('token');
+  if (q) { localStorage.setItem(TOKEN_KEY, q); return q; }
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+async function api(url, opts = {}) {
+  const tok = getToken();
+  const headers = { ...(opts.headers || {}) };
+  if (tok) headers['x-soul-token'] = tok;
+  if (opts.body && !headers['content-type']) headers['content-type'] = 'application/json';
+  const r = await fetch(url, { ...opts, headers });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    if (r.status === 401) {
+      const t = prompt('需要 AgentSoul x-soul-token 才能执行写操作（仅存本机浏览器 localStorage）：');
+      if (t) { localStorage.setItem(TOKEN_KEY, t.trim()); return api(url, opts); }
+    }
+    const err = new Error(data.error || ('HTTP ' + r.status));
+    err.status = r.status;
+    err.payload = data;
+    throw err;
+  }
+  return data;
+}
+
+function ruleToHumanSentence(r) {
+  const w = r.when || {};
+  const parts = [];
+  if (w.timeBucket?.length) parts.push(`在【${w.timeBucket.map((x) => CN_TIME[x] || x).join('/')}】`);
+  if (w.triggerKind?.length) parts.push(`触发【${w.triggerKind.join(' / ')}】`);
+  if (w.appCategory?.length) parts.push(`处于【${w.appCategory.map((x) => CN_CAT[x] || x).join('、')}】`);
+  if (w.targetApps?.length) parts.push(`指定软件(${w.targetApps.join(', ')})`);
+  if (w.signalTags?.length) parts.push(`带标签[${w.signalTags.join(', ')}]`);
+  if (w.rhythm?.length) parts.push(`节奏为【${w.rhythm.map((x) => CN_RHYTHM[x] || x).join('/')}】`);
+  if (w.minDwellSec != null) parts.push(`停留 ≥ ${w.minDwellSec} 秒`);
+  const cond = parts.length ? ('当 ' + parts.join(' 且 ')) : '匹配任意桌面信号';
+  const act = `${CN_OUTREACH[r.then?.outreach] || r.then?.outreach}（${CN_TONE[r.then?.tonePreset] || r.then?.tonePreset}，冷却 ×${Number(r.then?.cooldownMultiplier || 1).toFixed(1)}）`;
+  return `${cond} → ${act}`;
+}
+
+async function refresh() {
+  try {
+    const d = await api('/api/p/always-on-intent/status');
+    lastData = d;
+    renderAll(d);
+  } catch (e) {
+    document.getElementById('bStatus').textContent = '连接异常: ' + e.message;
+    document.getElementById('bStatus').className = 'badge bad';
+  }
+}
+
+// Model Policy UI helpers
+function markPolicyDirty() { modelPolicyDirty = true; }
+function onUnlimToggle(stage) {
+  markPolicyDirty();
+  const chk = document.getElementById('mpUnlim-' + stage);
+  const inp = document.getElementById('mpMax-' + stage);
+  if (chk.checked) {
+    inp.value = '';
+    inp.disabled = true;
+  } else {
+    inp.disabled = false;
+    if (!inp.value) inp.value = stage === 'judging' ? '512' : '8192';
+  }
+}
+function onMaxInput(stage) {
+  markPolicyDirty();
+  const inp = document.getElementById('mpMax-' + stage);
+  const chk = document.getElementById('mpUnlim-' + stage);
+  chk.checked = !inp.value.trim();
+}
+
+function renderModelPolicyPanel(d) {
+  const cat = d.modelCatalog || { providers: [], models: [], defaultSelection: {} };
+  const pol = d.modelPolicy || {};
+  const bSrc = document.getElementById('bModelSource');
+  if (bSrc) {
+    const defSrc = cat.defaultSelection?.source || '';
+    const srcCn = {
+      deepseek_official_configured: '默认：DeepSeek 官 Key（已就绪）',
+      soul_active_fallback: `默认回退：${cat.defaultSelection?.provider}/${cat.defaultSelection?.model}`,
+      soul_first_configured: `默认回退：${cat.defaultSelection?.provider}/${cat.defaultSelection?.model}`,
+      deepseek_official_default_unconfigured: '默认：DeepSeek 官 Key（尚未在 Soul 配置 Key）',
+    };
+    bSrc.textContent = d.modelPolicyCustom
+      ? `已自定义策略 · Soul 可选模型 ${cat.models?.length || 0} 个`
+      : (srcCn[defSrc] || `Soul 可选模型 ${cat.models?.length || 0} 个`);
+    bSrc.className = 'badge ' + (cat.defaultSelection?.configured || d.modelPolicyCustom ? 'ok' : 'warn');
+  }
+
+  const hint = document.getElementById('sandboxModelHint');
+  if (hint && pol.judging) {
+    hint.textContent = `点击下方任一通用场景，立刻送入状态机与当前判断模型（${pol.judging.provider}/${pol.judging.model} · thinking=${pol.judging.thinking} · maxTokens=${pol.judging.maxTokens ?? '不限'}），首次主动搭话将自动在 Soul 新建真会话：`;
+  }
+
+  if (modelPolicyDirty) return;
+
+  const byProv = new Map();
+  for (const m of cat.models || []) {
+    if (!byProv.has(m.provider)) {
+      byProv.set(m.provider, { name: m.providerName || m.provider, configured: m.configured, items: [] });
+    }
+    byProv.get(m.provider).items.push(m);
+  }
+
+  const buildOptionsHtml = (selectedKey) => {
+    let html = '';
+    let found = false;
+    for (const [pid, grp] of byProv.entries()) {
+      html += `<optgroup label="${esc(grp.name)} (${grp.configured ? '已配置' : '未配 Key'})">`;
+      for (const m of grp.items) {
+        const key = `${m.provider}::${m.model}`;
+        if (key === selectedKey) found = true;
+        html += `<option value="${esc(key)}">${esc(m.provider)} / ${esc(m.label || m.model)}${m.configured ? '' : ' [未配Key]'}</option>`;
+      }
+      html += '</optgroup>';
+    }
+    if (selectedKey && !found) {
+      const [p, m] = selectedKey.split('::');
+      html = `<optgroup label="当前配置"><option value="${esc(selectedKey)}">${esc(p)} / ${esc(m)}</option></optgroup>` + html;
+    }
+    return html;
+  };
+
+  for (const stage of ['judging', 'expanding', 'audit']) {
+    const cfg = pol[stage] || {};
+    const key = `${cfg.provider || 'deepseek-official'}::${cfg.model || 'deepseek-chat'}`;
+    const selModel = document.getElementById('mpModel-' + stage);
+    const selThink = document.getElementById('mpThink-' + stage);
+    const inpMax = document.getElementById('mpMax-' + stage);
+    const chkUnlim = document.getElementById('mpUnlim-' + stage);
+    if (!selModel) continue;
+    selModel.innerHTML = buildOptionsHtml(key);
+    selModel.value = key;
+    selThink.value = cfg.thinking || (stage === 'judging' ? 'off' : 'high');
+    if (cfg.maxTokens == null) {
+      chkUnlim.checked = true;
+      inpMax.value = '';
+      inpMax.disabled = true;
+    } else {
+      chkUnlim.checked = false;
+      inpMax.disabled = false;
+      inpMax.value = String(cfg.maxTokens);
+    }
+  }
+}
+
+async function saveModelPolicy() {
+  const payload = {};
+  for (const stage of ['judging', 'expanding', 'audit']) {
+    const rawKey = document.getElementById('mpModel-' + stage).value || 'deepseek-official::deepseek-chat';
+    const idx = rawKey.indexOf('::');
+    const provider = idx >= 0 ? rawKey.slice(0, idx) : 'deepseek-official';
+    const model = idx >= 0 ? rawKey.slice(idx + 2) : rawKey;
+    const thinking = document.getElementById('mpThink-' + stage).value;
+    const unlim = document.getElementById('mpUnlim-' + stage).checked;
+    const maxVal = document.getElementById('mpMax-' + stage).value.trim();
+    payload[stage] = {
+      provider,
+      model,
+      thinking,
+      maxTokens: unlim || !maxVal ? null : Number(maxVal),
+    };
+  }
+  await api('/api/p/always-on-intent/model-policy', { method: 'POST', body: JSON.stringify(payload) });
+  modelPolicyDirty = false;
+  toast('已保存分环节模型策略');
+  await refresh();
+}
+
+async function resetModelPolicy() {
+  await api('/api/p/always-on-intent/model-policy', { method: 'POST', body: JSON.stringify({ resetToDefault: true }) });
+  modelPolicyDirty = false;
+  toast('已恢复默认模型策略（优先 DeepSeek 官 Key）');
+  await refresh();
+}
+
+function renderSessionCard(d) {
+  const s = d.session || {};
+  const sel = document.getElementById('selDeliveryMode');
+  if (sel) sel.value = s.deliveryMode || 'soul_session';
+  const sidText = s.boundSessionId
+    ? `${s.boundSessionId}${s.alive ? '（在线有效）' : '（已失效，下次触发将自动新建）'}`
+    : '尚未绑定（首次主动事件触发时自动在 Soul 新建真会话）';
+  const kv = document.getElementById('sessionKv');
+  if (kv) {
+    kv.innerHTML = [
+      ['当前绑定真会话', sidText],
+      ['Soul SessionStore', s.storeAvailable ? '已挂载（支持自动建会话与写入真帧）' : '当前运行环境未挂载 SessionStore'],
+      ['已投递主动消息', `${s.messageCount || 0} 条${s.lastDeliveredAt ? ' · 最近 ' + new Date(s.lastDeliveredAt).toLocaleString() : ''}`],
+      ['历史轮换记录', (s.recentHistory || []).map((x) => x.sessionId).join(' → ') || '暂无'],
+    ].map(([k, v]) => `<div class="muted">${k}</div><div>${esc(v)}</div>`).join('');
+  }
+}
+
+async function updateDeliveryMode() {
+  const deliveryMode = document.getElementById('selDeliveryMode').value;
+  await api('/api/p/always-on-intent/sensor', { method: 'POST', body: JSON.stringify({ deliveryMode }) });
+  toast(deliveryMode === 'soul_session' ? '已切回默认出口：自动投递到 Soul 真会话' : '已切换为仅工作台展示');
+  await refresh();
+}
+
+async function rotateSession(createNow) {
+  const r = await api('/api/p/always-on-intent/session/rotate', {
+    method: 'POST',
+    body: JSON.stringify({ createNow }),
+  });
+  toast(createNow ? `已开启全新 Soul 会话：${r.sessionId}（规则书已保留）` : '已清空当前绑定，下次主动触发时将自动新建真会话');
+  await refresh();
+}
+
+async function bindSessionPrompt() {
+  const sid = prompt('输入要绑定的已有 Soul 会话 ID：');
+  if (!sid || !sid.trim()) return;
+  try {
+    await api('/api/p/always-on-intent/session/bind', { method: 'POST', body: JSON.stringify({ sessionId: sid.trim() }) });
+    toast('已绑定到指定 Soul 会话：' + sid.trim());
+    await refresh();
+  } catch (e) {
+    toast('绑定失败：' + e.message);
+  }
+}
+
+function renderAll(d) {
+  const lastAuditErr = d.auditState?.lastAuditError || null;
+  const alerts = Array.isArray(d.healthAlerts) ? d.healthAlerts : [];
+  renderHealthAlerts(lastAuditErr, alerts);
+
+  const bSt = document.getElementById('bStatus');
+  if (lastAuditErr || alerts.length > 0) {
+    bSt.textContent = lastAuditErr ? '审计异常（待重试）' : `模型调用告警 (${alerts.length})`;
+    bSt.className = 'badge bad';
+  } else {
+    bSt.textContent = d.desktop.paused ? '实时感知暂停（工作台就绪）' : (d.auditState.antiCollapseFrozen ? '反坍缩冻结中' : '运行中');
+    bSt.className = 'badge ' + (d.desktop.paused ? 'warn' : 'ok');
+  }
+  document.getElementById('bRuleVer').textContent = `规则书 v${d.rulebook.version} · ${d.rulebook.rules.length} 条`;
+  document.getElementById('btnSensor').textContent = d.desktop.paused ? '开启实时感知' : '暂停实时感知';
+
+  const bInit = document.getElementById('bInit');
+  const modeCn = { ai_accelerated: 'AI 加速迭代', manual_direct: '手动直接编写', observe_48h: '静默观察/预设' };
+  const curMode = d.settings.coldStartMode || 'ai_accelerated';
+  bInit.textContent = (d.settings.initialized ? '已初始化 · ' : '当前路径 · ') + (modeCn[curMode] || curMode);
+  bInit.className = 'badge ' + (d.settings.initialized ? 'ok' : 'warn');
+  if (['observe_48h', 'companion_balanced', 'troubleshoot_only'].includes(d.settings.preset)) {
+    document.getElementById('selPreset').value = d.settings.preset;
+  }
+  ['ai_accelerated', 'manual_direct', 'observe_48h'].forEach((m) => {
+    const el = document.getElementById('pathCard-' + m);
+    if (el) el.classList.toggle('selected', curMode === m);
+  });
+
+  const proposedCnt = (d.triggers.triggers || []).filter((t) => t.status === 'PROPOSED').length;
+  const activeTrgCnt = (d.triggers.triggers || []).filter((t) => ['ACTIVE', 'TRIAL'].includes(t.status)).length;
+  const mm = d.maintainabilityMetrics || {};
+  const profEntries = d.profile?.entries || [];
+  const profEnabled = profEntries.filter((e) => e.enabled !== false).length;
+  const sess = d.session || {};
+  const emo = d.emotion || null;
+  const emoPresetZh = emo?.presetsMeta?.[emo?.profile?.preset]?.zh || emo?.profile?.preset || '-';
+  const emoPoolsMap = emo?.effectiveRulePools || {};
+  const emoLockedCnt = Object.values(emoPoolsMap).filter((x) => x.locked).length;
+
+  document.getElementById('overviewKpis').innerHTML = [
+    ['规则书状态', `v${d.rulebook.version} (${mm.enabledRules || 0}/${mm.totalRules || 0} 启用)`, `标题清晰率 ${mm.titleCoveragePct ?? 100}%`],
+    ['默认交互真会话', sess.boundSessionId ? sess.boundSessionId.slice(0, 14) : '待首次触发新建', `已投递 ${sess.messageCount || 0} 条`],
+    ['情绪引擎联动', emo ? (emo.enabled ? `${emoPresetZh} (${emo.profile?.globalAmpScale}x)` : '已停用') : '未挂载', emo ? `规则情绪池 ${Object.keys(emoPoolsMap).length} 条 · 锁定 ${emoLockedCnt}` : '-'],
+    ['可编辑用户画像', `${profEnabled}/${profEntries.length} 条生效`, `锁定 ${profEntries.filter((e) => e.locked).length} 条`],
+    ['触发器与审计', `${activeTrgCnt} 活跃 / ${proposedCnt} 待审`, `已审计 ${d.auditState.totalAuditsCompleted} 次 · 报错 ${d.telemetryStats?.judgingErrors || 0}/${d.telemetryStats?.auditErrors || 0}`],
+  ].map(([k, v, sub]) => `<div class="kpi"><div class="k">${k}</div><div class="v">${esc(v)}</div><div class="muted">${esc(sub)}</div></div>`).join('');
+
+  renderModelPolicyPanel(d);
+  renderSessionCard(d);
+
+  const hw = d.envCatalog?.hardware;
+  const gpuTxt = hw?.gpu?.available
+    ? `${hw.gpu.name}（显存 ${hw.gpu.vramUsedMb}/${hw.gpu.vramTotalMb}MB · ${hw.gpu.vramUsedPct}%）`
+    : '未检测到 NVIDIA 独显';
+  const nextDue = d.auditState.nextDueAtMs ? new Date(d.auditState.nextDueAtMs).toLocaleString() : '-';
+  const backendLabel = d.rust?.backend === 'rust'
+    ? `Rust 原生引擎（在线 · PID ${d.rust.pid}）`
+    : 'Node 协议兼容引擎（编译 engine-rs 后可切原生 Rust）';
+  const pol = d.modelPolicy || {};
+  document.getElementById('statusKv').innerHTML = [
+    ['状态机后端', backendLabel],
+    ['本机显卡与内存', `${gpuTxt} / ${hw?.ramTotalGb || '?'} GB RAM`],
+    ['已探明软件域', (d.envCatalog?.detectedDomains || []).join('、') || '后台探测中…'],
+    ['判断 / 审计模型', `${pol.judging?.provider}/${pol.judging?.model}  |  ${pol.audit?.provider}/${pol.audit?.model}`],
+    ['判断统计', `${d.telemetryStats.judgingCalls} 次 · 均耗时 ${d.telemetryStats.judgingAvgMs}ms`],
+    ['下次 12h 审计', nextDue],
+  ].map(([k, v]) => `<div class="muted">${k}</div><div>${esc(v)}</div>`).join('');
+
+  const aoCard = document.getElementById('activeOutreachCard');
+  if (d.activeOutreach) {
+    aoCard.style.display = 'block';
+    const ao = d.activeOutreach;
+    const sessBadge = ao.sessionId
+      ? `<span class="badge ok">已投递会话 ${esc(ao.sessionId)}${ao.sessionCreated ? '（首次新建）' : ''}</span>`
+      : '';
+    const emoBadge = ao.selectedEmotion
+      ? `<span class="emo-pill ${CLUSTER_PILL_CLS[ao.selectedCluster] || ''}">${esc(ao.selectedEmotionZh || EMO_ZH[ao.selectedEmotion] || ao.selectedEmotion)} (${esc(ao.selectedEmotion)})</span>`
+      : '';
+    document.getElementById('activeOutreachBody').innerHTML =
+      `<div><span class="badge">${ao.kind === 'invite' ? 'L2 主动邀请' : 'L1 轻气泡'}</span> ${emoBadge} <span class="badge muted">${esc(CN_CAT[ao.appCategory] || ao.appCategory)}</span> <span class="badge muted">${esc(ao.triggerKind)}</span> ${sessBadge}<div style="margin-top:8px;font-size:15px;">「${esc(ao.message)}」</div></div>`;
+    const btns = document.getElementById('activeOutreachBtns');
+    btns.innerHTML = ao.kind === 'invite'
+      ? `<button class="ok" onclick="sendFeedback('accept')">接受帮忙</button><button class="bad" onclick="sendFeedback('reject')">太吵了（拒绝）</button><button onclick="sendFeedback('dismiss')">先不管（忽略）</button>`
+      : `<button class="ok" onclick="sendFeedback('ambient_escalated')">挺好的（顺着聊）</button><button class="bad" onclick="sendFeedback('ambient_dismissed')">别打扰（赶走）</button>`;
+  } else {
+    aoCard.style.display = 'none';
+  }
+
+  renderProfile(d);
+  renderEmotion(d);
+  renderRules();
+  renderSensorsAndTriggers(d);
+  document.getElementById('eventsPre').textContent = JSON.stringify((d.recentEvents || []).slice(-25).reverse(), null, 2);
+  document.getElementById('tracePre').textContent = JSON.stringify((d.recentTrace || []).slice().reverse(), null, 2);
+}
+
+function renderProfile(d) {
+  const prof = d.profile || { entries: [], memoryAudit: null, pendingSuggestions: [] };
+  const audit = prof.memoryAudit;
+  if (audit && audit.scores) {
+    const sc = audit.scores;
+    document.getElementById('memoryScoreRow').innerHTML = [
+      ['任务画像覆盖', sc.task, 'task', `任务卡 ${audit.bucketCounts?.task_context || 0} 张`],
+      ['生活陪伴覆盖', sc.life, 'life', `生活卡 ${audit.bucketCounts?.life_companion || 0} 张`],
+      ['交互边界覆盖', sc.boundaries, 'ok', `边界卡 ${audit.bucketCounts?.boundaries || 0} 张`],
+      ['作息在场覆盖', sc.rhythm, 'warn', `实测 ${audit.sampledSessionHours || 0} 次会话时间戳`],
+    ].map(([k, val, cls, sub]) => `
+      <div class="kpi">
+        <div class="k">${k}</div>
+        <div class="v">${val}/100</div>
+        <div class="bar-wrap"><div class="bar-fill ${cls}" style="width:${Math.min(100, val)}%"></div></div>
+        <div class="muted" style="margin-top:4px;">${sub}</div>
+      </div>`).join('');
+
+    const nuBox = document.getElementById('newUserProfileBox');
+    if (nuBox) {
+      const noCards = (audit.totalActiveDejaVuCards || 0) === 0;
+      const fewEntries = (prof.entries || []).length < 3;
+      if (noCards || fewEntries) {
+        nuBox.style.display = 'block';
+        nuBox.innerHTML = `<b>零记忆 / 新用户快速建档引导</b><div class="muted" style="margin-top:4px;">当前记忆库暂无足够历史认识卡。你可以点上方「复制 AI 建档/提纯指令」让你的 AI 用 4 个简短问题帮你生成画像，或点下方快捷模板直接手填 3~5 条核心偏好。</div>`;
+      } else {
+        nuBox.style.display = 'none';
+      }
+    }
+
+    const gbox = document.getElementById('memoryGapsBox');
+    if (audit.gaps && audit.gaps.length) {
+      gbox.style.display = 'block';
+      gbox.innerHTML = `<b>冷启动画像体检与维护建议（基于当前记忆分布自动生成）：</b><ul>${audit.gaps.map((g) => `<li>${esc(g)}</li>`).join('')}</ul>`;
+    } else {
+      gbox.style.display = 'none';
+    }
+  }
+
+  const sugs = prof.pendingSuggestions || [];
+  const sCard = document.getElementById('profileSuggestionsCard');
+  if (sugs.length) {
+    sCard.style.display = 'block';
+    document.getElementById('profileSuggestionsList').innerHTML = sugs.map((s) => `
+      <div class="item-card proposed">
+        <div class="item-head">
+          <div><span class="badge warn">待确认建议</span> <b>${esc(s.label)}</b> <span class="muted">(${esc(CN_SECTION[s.section] || s.section)})</span></div>
+          <div class="row" style="margin:0;">
+            <button class="sm ok" onclick="resolveSuggestion('${esc(s.id)}','accept')">采纳写入画像</button>
+            <button class="sm bad" onclick="resolveSuggestion('${esc(s.id)}','reject')">忽略</button>
+          </div>
+        </div>
+        <div style="margin-top:6px;">${esc(s.value)}</div>
+        ${s.rationale ? `<div class="muted" style="margin-top:4px;">依据：${esc(s.rationale)}</div>` : ''}
+      </div>`).join('');
+  } else {
+    sCard.style.display = 'none';
+  }
+
+  const entries = prof.entries || [];
+  document.getElementById('bProfileCount').textContent = `共 ${entries.length} 条 · ${entries.filter((e) => e.enabled !== false).length} 启用`;
+
+  const secOrder = ['boundaries', 'identity_tone', 'life_companion', 'task_context', 'schedule_rhythm'];
+  document.getElementById('profileSections').innerHTML = secOrder.map((sec) => {
+    const list = entries.filter((e) => e.section === sec);
+    if (!list.length) return '';
+    return `<h3>${CN_SECTION[sec]}（${list.length}）</h3>` + list.map((e) => `
+      <div class="item-card ${e.enabled === false ? 'disabled' : ''}">
+        <div class="item-head">
+          <div class="row" style="margin:0;">
+            <span class="item-title">${esc(e.label)}</span>
+            <span class="badge ${e.source === 'user_edited' ? 'ok' : 'muted'}">${e.source === 'user_edited' ? '用户维护' : 'Soul冷启动'}</span>
+            ${e.locked ? '<span class="badge warn">已锁定</span>' : ''}
+          </div>
+          <div class="row" style="margin:0;">
+            <button class="sm" onclick='openProfileModal(${JSON.stringify(e.id)})'>编辑</button>
+            <button class="sm" onclick='toggleProfile("${esc(e.id)}", { locked: ${!e.locked} })'>${e.locked ? '解锁' : '锁定'}</button>
+            <button class="sm" onclick='toggleProfile("${esc(e.id)}", { enabled: ${e.enabled === false} })'>${e.enabled === false ? '启用' : '停用'}</button>
+            <button class="sm bad" onclick='deleteProfile("${esc(e.id)}")'>删除</button>
+          </div>
+        </div>
+        <div style="margin-top:6px;">${esc(e.value)}</div>
+        <div class="muted" style="margin-top:4px;">来源：${esc(e.provenance || '-')}</div>
+      </div>`).join('');
+  }).join('');
+
+  document.getElementById('profilePromptPre').textContent = prof.promptBlock || '(空)';
+}
+
+function toggleRuleViewMode() {
+  ruleJsonMode = !ruleJsonMode;
+  document.getElementById('btnRuleViewMode').textContent = ruleJsonMode ? '切回人话卡片视图' : '切到原始 JSON / Slot 3';
+  document.getElementById('rulesCardView').style.display = ruleJsonMode ? 'none' : 'block';
+  document.getElementById('rulesJsonView').style.display = ruleJsonMode ? 'block' : 'none';
+}
+
+function renderRules() {
+  if (!lastData) return;
+  const mm = lastData.maintainabilityMetrics || {};
+  document.getElementById('maintainabilityRow').innerHTML = [
+    ['规则总数', `${mm.enabledRules || 0} 启用 / ${mm.totalRules || 0} 总计`],
+    ['用户置顶 / 模型迭代', `${mm.pinnedRules || 0} 置顶 · ${mm.modelIteratedRules || 0} 模型`],
+    ['可读性体检', `标题 ${mm.titleCoveragePct ?? 0}% · 原因 ${mm.rationaleCoveragePct ?? 0}%`],
+    ['平均条件复杂度', `${mm.avgConditionDims ?? 0} 维/条`],
+    ['领域分布', `任务${mm.byDomain?.task||0} · 生活${mm.byDomain?.life||0} · 边界${mm.byDomain?.boundary||0} · 综合${mm.byDomain?.mixed||0}`],
+  ].map(([k, v]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:15px;">${v}</div></div>`).join('');
+
+  const filt = document.getElementById('ruleFilter').value;
+  const rules = [...(lastData.rulebook?.rules || [])].sort((a, b) => (b.priority - a.priority) || a.id.localeCompare(b.id));
+  const shown = rules.filter((r) => {
+    if (filt === 'model') return r.owner === 'model';
+    if (filt === 'user') return r.owner === 'user' || r.pinned;
+    if (['task', 'life', 'boundary'].includes(filt)) return r.domain === filt;
+    return true;
+  });
+
+  const emoPools = lastData.emotion?.effectiveRulePools || {};
+  document.getElementById('rulesCardView').innerHTML = shown.map((r) => {
+    const domCls = r.domain === 'life' ? 'life' : (r.domain === 'task' ? 'task' : (r.domain === 'boundary' ? 'warn' : 'muted'));
+    const outCls = r.then?.outreach === 'OUT_SILENT' ? 'muted' : (r.then?.outreach === 'OUT_INVITE' ? 'ok' : 'accent');
+    const ep = emoPools[r.id];
+    const emoLine = (r.then?.outreach !== 'OUT_SILENT' && ep && ep.items?.length)
+      ? `<div class="row" style="margin-top:6px;">
+          <span class="muted">情绪策略（${ep.source === 'user_edited' ? '用户手调' : (ep.source === 'audit' ? '审计配池' : '档案默认')}${ep.locked ? ' · 已锁定' : ''}）：</span>
+          ${ep.items.map((x) => `<span class="emo-pill ${CLUSTER_PILL_CLS[x.cluster] || ''}">${esc(EMO_ZH[x.emotion] || x.emotion)} ${Math.round(Number(x.weight || 0) * 100)}%</span>`).join('')}
+        </div>`
+      : '';
+    const emoBtn = r.then?.outreach !== 'OUT_SILENT'
+      ? `<button class="sm" onclick='openEmotionPoolModal(${JSON.stringify(r.id)})'>配情绪</button>`
+      : '';
+    return `
+      <div class="item-card ${r.enabled === false ? 'disabled' : ''}">
+        <div class="item-head">
+          <div class="row" style="margin:0;">
+            <span class="item-title">${esc(r.title || r.id)}</span>
+            <span class="badge ${domCls}">${CN_DOMAIN[r.domain] || '综合'}</span>
+            <span class="badge ${r.pinned ? 'warn' : (r.owner === 'user' ? 'ok' : '')}">${r.pinned ? '用户置顶锁定' : (r.owner === 'user' ? '用户维护' : '模型迭代')}</span>
+            <span class="badge ${outCls}">P${r.priority} · ${CN_OUTREACH[r.then?.outreach] || r.then?.outreach}</span>
+            <span class="muted">${esc(r.id)}</span>
+          </div>
+          <div class="row" style="margin:0;">
+            ${emoBtn}
+            <button class="sm" onclick='openRuleModal(${JSON.stringify(r.id)})'>编辑</button>
+            <button class="sm" onclick='toggleRule("${esc(r.id)}", { enabled: ${r.enabled === false} })'>${r.enabled === false ? '启用' : '停用'}</button>
+            <button class="sm" onclick='toggleRule("${esc(r.id)}", { pinned: ${!r.pinned} })'>${r.pinned ? '取消置顶' : '置顶锁定'}</button>
+            <button class="sm bad" onclick='deleteRule("${esc(r.id)}")'>删除</button>
+          </div>
+        </div>
+        <div class="human-rule">${esc(ruleToHumanSentence(r))}</div>
+        ${emoLine}
+        <div class="row" style="margin-top:4px; justify-content:space-between;">
+          <div class="muted">原因：${esc(r.rationale || '（未填说明）')}</div>
+          <div class="muted">命中 ${r.hitCount || 0} · 有用 ${r.helpfulCount || 0} · 嫌吵 ${r.harmfulCount || 0} · 证据 ${(r.evidenceRunIds || []).slice(0, 3).join(', ')}</div>
+        </div>
+      </div>`;
+  }).join('') || '<div class="card muted">当前筛选条件下暂无规则</div>';
+
+  document.getElementById('rulesPre').textContent = JSON.stringify(rules, null, 2);
+}
+
+function renderSensorsAndTriggers(d) {
+  const sensors = d.envCatalog?.availableSensors || [];
+  const dirNote = document.getElementById('sensorsDirNote');
+  if (dirNote && d.envCatalog?.sensorsDir) {
+    dirNote.innerHTML = `外挂目录：<code>${esc(d.envCatalog.sensorsDir)}</code>（已发现用户外挂 <b>${d.envCatalog.dropInCount || 0}</b> 个）。放入自建 <code>.mjs</code> 或 <code>.json</code> 后点「扫描新探针」即刻生效；模型永远不能私自新增或开启探针。`;
+  }
+  const errBox = document.getElementById('dropInErrorsBox');
+  const errs = d.envCatalog?.dropInErrors || [];
+  if (errBox) {
+    if (errs.length) {
+      errBox.style.display = 'block';
+      errBox.innerHTML = `<b>以下外挂探针加载失败（已自动隔离，不影响主引擎）：</b><ul>${errs.map((e) => `<li><code>${esc(e.file)}</code>：${esc(e.error)}</li>`).join('')}</ul>`;
+    } else {
+      errBox.style.display = 'none';
+    }
+  }
+  document.getElementById('sensorsGrid').innerHTML = sensors.map((s) => {
+    const isDropIn = s.origin === 'user_dropin';
+    const originBadge = isDropIn
+      ? `<span class="badge life">用户外挂 (${esc(s.mode === 'json_push' ? '.json' : '.mjs')})</span>`
+      : '<span class="badge muted">内置探针</span>';
+    const statusBadge = s.available
+      ? '<span class="badge ok">已就绪</span>'
+      : (isDropIn && s.enabled === false ? '<span class="badge warn">已停用</span>' : '<span class="badge muted">本机不可用</span>');
+    const toggleBtn = isDropIn
+      ? `<button class="sm" onclick='toggleDropInSensor(${JSON.stringify(s.sensorKey)}, ${s.enabled === false})'>${s.enabled === false ? '启用' : '停用'}</button>`
+      : '';
+    return `
+    <div class="item-card ${s.available ? '' : 'disabled'}" style="margin:0;">
+      <div class="item-head">
+        <div class="row" style="margin:0;">
+          <span class="item-title">${esc(s.label)}</span>
+          ${originBadge}
+          ${statusBadge}
+        </div>
+        ${toggleBtn}
+      </div>
+      <div class="muted" style="margin-top:4px;">sensorKey: <code>${esc(s.sensorKey)}</code>${s.fileName ? ` · 文件: <code>${esc(s.fileName)}</code>` : ''} · ${esc(s.liveSample || '')}</div>
+      <div style="margin-top:6px;font-size:12.5px;">支持触发类型：<code>${esc((s.supportedTriggerKinds || []).join(', '))}</code></div>
+      <div class="muted" style="margin-top:4px;">${esc(s.privacyNote || '')}</div>
+    </div>`;
+  }).join('');
+
+  const selSensor = document.getElementById('trSensorKey');
+  if (selSensor && sensors.length) {
+    const curVal = selSensor.value;
+    selSensor.innerHTML = sensors
+      .map((s) => `<option value="${esc(s.sensorKey)}">${esc(s.sensorKey)}（${esc(s.label)}${s.origin === 'user_dropin' ? ' · 外挂' : ''}）</option>`)
+      .join('');
+    if (curVal && sensors.some((s) => s.sensorKey === curVal)) selSensor.value = curVal;
+  }
+
+  const list = [...(d.triggers?.triggers || [])].sort((a, b) => {
+    const rank = (s) => (s === 'PROPOSED' ? 0 : s === 'TRIAL' ? 1 : s === 'ACTIVE' ? 2 : s === 'PAUSED' ? 3 : 4);
+    return rank(a.status) - rank(b.status) || a.id.localeCompare(b.id);
+  });
+
+  document.getElementById('triggersList').innerHTML = list.filter((t) => t.status !== 'REMOVED').map((t) => {
+    const isProp = t.status === 'PROPOSED';
+    const stCls = isProp ? 'warn' : (t.status === 'ACTIVE' || t.status === 'TRIAL' ? 'ok' : 'muted');
+    const btns = isProp
+      ? `<button class="sm ok" onclick="approveTrg('${esc(t.id)}', false)">试用 72h</button>
+         <button class="sm ok" onclick="approveTrg('${esc(t.id)}', true)">直接批准</button>
+         <button class="sm bad" onclick="rejectTrg('${esc(t.id)}')">拒绝并拉黑</button>`
+      : `<button class="sm" onclick="toggleTrgStatus('${esc(t.id)}', '${t.status === 'PAUSED' ? 'ACTIVE' : 'PAUSED'}')">${t.status === 'PAUSED' ? '恢复启用' : '暂停'}</button>
+         <button class="sm" onclick="tuneTrgCd('${esc(t.id)}', ${t.cooldownSec})">调冷却</button>
+         <button class="sm bad" onclick="rejectTrg('${esc(t.id)}')">删除并拉黑</button>`;
+    return `
+      <div class="item-card ${isProp ? 'proposed' : (t.status === 'PAUSED' ? 'disabled' : '')}">
+        <div class="item-head">
+          <div class="row" style="margin:0;">
+            <span class="badge ${stCls}">${esc(t.status)}</span>
+            <span class="item-title">${esc(t.label || t.id)}</span>
+            <span class="badge ${t.domain === 'life' ? 'life' : (t.domain === 'task' ? 'task' : 'muted')}">${CN_DOMAIN[t.domain] || '综合'}</span>
+            <span class="muted"><code>${esc(t.kind)}</code> · target=${esc(t.normalizedTarget)} · sensor=${esc(t.sensorKey || '-')}</span>
+          </div>
+          <div class="row" style="margin:0;">${btns}</div>
+        </div>
+        <div class="muted" style="margin-top:6px;">
+          ${esc(t.description || '系统/模型触发器')} · 冷却 ${t.cooldownSec}s · 累计触发 ${t.fireCount} 次 · ID: ${esc(t.id)}
+        </div>
+      </div>`;
+  }).join('');
+
+  const tombs = Object.values(d.triggers?.tombstones || {});
+  document.getElementById('tombstonesList').innerHTML = tombs.length
+    ? tombs.map((tb) => `
+      <div class="row" style="justify-content:space-between;padding:6px 10px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;">
+        <span><code>${esc(tb.kind)}|${esc(tb.normalizedTarget)}</code> · 原因：${esc(tb.reason)}</span>
+        <button class="sm" onclick="removeTombstone('${esc(tb.key)}')">移出黑名单</button>
+      </div>`).join('')
+    : '<div class="muted">暂无已拉黑的触发点</div>';
+}
+
+function renderHealthAlerts(lastAuditErr, alerts) {
+  const box = document.getElementById('healthAlertBanner');
+  if (!box) return;
+  const items = [];
+  if (lastAuditErr) {
+    items.push({
+      stage: 'audit',
+      errorCode: lastAuditErr.errorCode || 'AUDIT_FAILED',
+      message: `上次 SM-C 审计失败（未静默降级、未跳过本窗口，请排查模型服务后重试）：${lastAuditErr.errorSummary || ''}`,
+      at: lastAuditErr.failedAtMs ? new Date(lastAuditErr.failedAtMs).toLocaleString() : '',
+      sub: `auditRunId=${lastAuditErr.auditRunId || '-'} · stage=${lastAuditErr.stage || '-'}`,
+    });
+  }
+  for (const a of [...alerts].reverse()) {
+    if (lastAuditErr && a.stage === 'audit' && a.auditRunId === lastAuditErr.auditRunId) continue;
+    items.push({
+      stage: a.stage || 'engine',
+      errorCode: a.errorCode || 'ERROR',
+      message: a.message || a.errorSummary || '未知异常',
+      at: a.at ? new Date(a.at).toLocaleString() : '',
+      sub: [
+        a.triggerKind ? `trigger=${a.triggerKind}` : null,
+        a.matchedRuleId ? `rule=${a.matchedRuleId}` : null,
+        a.recordedInAuditLog ? '已写入审计日志（不计入规则偏差）' : null,
+      ].filter(Boolean).join(' · '),
+    });
+  }
+  if (!items.length) {
+    box.classList.remove('open');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.add('open');
+  box.innerHTML = `
+    <div class="alert-head">
+      <span>⚠ 模型调用 / 规则审计显性报错（${items.length} 条 · 不静默、不降级）</span>
+      <span class="row" style="margin:0;">
+        ${lastAuditErr ? '<button class="sm primary" onclick="runAudit(true)">立即重试审计</button>' : ''}
+        ${alerts.length ? '<button class="sm" onclick="clearAlerts()">清空已读告警</button>' : ''}
+      </span>
+    </div>
+    ${items.slice(0, 5).map((it) => `
+      <div class="alert-item">
+        <div><span class="badge bad">${it.stage === 'audit' ? 'SM-C 审计失败' : (it.stage === 'expanding' ? '展开阶段失败' : '事件触发判断失败')}</span> <code>${esc(it.errorCode)}</code> <span class="muted">${esc(it.at)}</span></div>
+        <div style="margin-top:4px;">${esc(it.message)}</div>
+        ${it.sub ? `<div class="muted" style="margin-top:2px;">${esc(it.sub)}</div>` : ''}
+      </div>`).join('')}
+  `;
+}
+
+async function clearAlerts() {
+  await api('/api/p/always-on-intent/alerts/clear', { method: 'POST', body: '{}' });
+  toast('已清空运行期告警（未解决的审计失败将在重试成功后自动清除）');
+  await refresh();
+}
+
+function getCheckedDndCategories() {
+  return [...document.querySelectorAll('#dndChecks input:checked')].map((el) => el.value);
+}
+
+async function copyTextSafe(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  document.body.removeChild(ta);
+  return ok;
+}
+
+async function copyAiColdStartPrompt(scope) {
+  const baseUrl = location.origin + '/api/p/always-on-intent';
+  const text = scope === 'profile_only'
+    ? `请先读取 ${baseUrl}/docs/playbook（重点看「阶段一：用户画像生成与维护」）以及 ${baseUrl}/status。帮我检查当前用户画像：如果我的记忆库已有沉淀，请帮我语义提纯并过滤杂项；如果是零记忆新用户，请分 1~2 轮问我 4 个简短问题，整理后通过 POST ${baseUrl}/profile/entry/upsert 帮我写入工作台让我审阅加锁。`
+    : `请先读取常驻主动意图状态机的 AI 冷启动操作手册：${baseUrl}/docs/playbook，并检查当前状态：${baseUrl}/status。先确认我想走「路径 A：AI 引导加速迭代冷启动」还是「路径 B：手动直接编写规则」。如果走路径 A，请严格按手册的 4 个阶段带我完成：① 用户画像生成/访谈（兼容零记忆新用户）；② 本机探针盘点与按需外挂布设；③ 在隔离沙盒按 Level 1 中随机性配方跑 3~4 轮加速迭代 + 未见泛化验真（审计不限 maxTokens、失败显性报错）；④ 把最终规则用通俗中文给我审定后再写入工作台。`;
+  const ok = await copyTextSafe(text);
+  toast(ok ? '已复制 AI 引导指令到剪贴板，直接粘贴发给你的 AI 即可' : '复制失败，请手动打开「AI 冷启动手册」发给 AI');
+}
+
+async function selectColdStartMode(mode) {
+  await api('/api/p/always-on-intent/coldstart/mode', { method: 'POST', body: JSON.stringify({ mode }) });
+  toast('已切换冷启动路径标记');
+  await refresh();
+}
+
+async function startManualDirect() {
+  const curCnt = lastData?.rulebook?.rules?.length || 0;
+  if (curCnt > 1 && !confirm(`手动模式起步将重置当前 ${curCnt} 条规则，仅保留你勾选的置顶勿扰底线并清空其余模板规则。确定继续吗？`)) {
+    return;
+  }
+  const dndCategories = getCheckedDndCategories();
+  await api('/api/p/always-on-intent/init', {
+    method: 'POST',
+    body: JSON.stringify({ preset: 'manual_direct', coldStartMode: 'manual_direct', dndCategories }),
+  });
+  toast('已按手动模式起步（仅保留置顶勿扰底线），现在可以直接编写规则');
+  await refresh();
+  switchTab('rules');
+}
+
+async function applyInit() {
+  const preset = document.getElementById('selPreset').value;
+  const dndCategories = getCheckedDndCategories();
+  await api('/api/p/always-on-intent/init', {
+    method: 'POST',
+    body: JSON.stringify({ preset, coldStartMode: 'observe_48h', dndCategories }),
+  });
+  toast('已应用起步档位与勿扰底线');
+  await refresh();
+}
+async function sendFeedback(action) {
+  await api('/api/p/always-on-intent/feedback', { method: 'POST', body: JSON.stringify({ action }) });
+  toast('已记录反馈：' + action);
+  await refresh();
+}
+async function toggleSensor() {
+  const paused = lastData && lastData.desktop.paused;
+  await api('/api/p/always-on-intent/sensor', { method: 'POST', body: JSON.stringify({ enabled: Boolean(paused) }) });
+  toast(paused ? '已开启实时桌面感知' : '已暂停实时桌面感知');
+  await refresh();
+}
+async function runAudit(force) {
+  toast('正在按已配置审计模型执行 SM-C 审计（失败将显性报错）…');
+  try {
+    const r = await api('/api/p/always-on-intent/audit', { method: 'POST', body: JSON.stringify({ force }) });
+    toast(r.audit ? `审计完成：appliedOps=${r.audit.commitRes?.appliedOps ?? 0}` : (r.skipped || '审计完成'));
+  } catch (e) {
+    toast('⚠ 审计失败：' + e.message);
+  }
+  await refresh();
+}
+async function reprobeEnv() {
+  await api('/api/p/always-on-intent/env/probe', { method: 'POST', body: '{}' });
+  toast('已完成本机硬件与软件环境探针刷新');
+  await refresh();
+}
+async function rescanSensors() {
+  const r = await api('/api/p/always-on-intent/sensor-registry/rescan', { method: 'POST', body: '{}' });
+  toast(`已扫描外挂探针目录：发现 ${r.envCatalog?.dropInCount ?? 0} 个外挂探针`);
+  await refresh();
+}
+async function toggleDropInSensor(sensorKey, enabled) {
+  await api('/api/p/always-on-intent/sensor-registry/toggle', {
+    method: 'POST',
+    body: JSON.stringify({ sensorKey, enabled }),
+  });
+  toast(`外挂探针 ${sensorKey} 已${enabled ? '启用' : '停用'}`);
+  await refresh();
+}
+
+// Profile CRUD
+async function syncProfile(resetUserEdits) {
+  if (resetUserEdits && !confirm('确定重置为纯 Soul 冷启动画像吗？你手动修改和锁定的画像条目会被覆盖。')) return;
+  await api('/api/p/always-on-intent/profile/refresh', { method: 'POST', body: JSON.stringify({ resetUserEdits }) });
+  toast(resetUserEdits ? '已重置为 Soul 冷启动画像' : '已从 Soul 增量同步（保留所有锁定与手动修改）');
+  await refresh();
+}
+function openProfileTemplate(kind) {
+  const tpls = {
+    boundary: { section: 'boundaries', label: '勿扰与节奏底线', value: '全屏游戏、开会或高速专注时不要打扰；熬夜用电脑也不要催睡说教，停不停由我自己决定。' },
+    tone: { section: 'identity_tone', label: '互动语气与回复风格', value: '结论先行、句子简短自然；任务排障直接给要点，休闲陪伴可以只是轻松闲聊。' },
+    life: { section: 'life_companion', label: '日常兴趣与闲聊方向', value: '平时喜欢看科技/游戏视频、喝茶/咖啡或逛商店愿望单，放松时段适合简短轻陪伴。' },
+    rhythm: { section: 'schedule_rhythm', label: '在机作息与离座习惯', value: '晚间与午间较常在线，隔夜重启或离座数小时回到电脑前可给一句温和问候。' },
+  };
+  const t = tpls[kind];
+  if (!t) return openProfileModal(null);
+  document.getElementById('profileModalTitle').textContent = '新增用户画像条目（来自模板）';
+  document.getElementById('pfId').value = '';
+  document.getElementById('pfSection').value = t.section;
+  document.getElementById('pfLabel').value = t.label;
+  document.getElementById('pfValue').value = t.value;
+  document.getElementById('pfLocked').checked = true;
+  document.getElementById('pfEnabled').checked = true;
+  document.getElementById('profileModalBg').classList.add('open');
+}
+
+function openProfileModal(id) {
+  const entry = id ? (lastData?.profile?.entries || []).find((e) => e.id === id) : null;
+  document.getElementById('profileModalTitle').textContent = entry ? '编辑用户画像条目' : '新增用户画像条目';
+  document.getElementById('pfId').value = entry ? entry.id : '';
+  document.getElementById('pfSection').value = entry ? entry.section : 'life_companion';
+  document.getElementById('pfLabel').value = entry ? entry.label : '';
+  document.getElementById('pfValue').value = entry ? entry.value : '';
+  document.getElementById('pfLocked').checked = entry ? Boolean(entry.locked) : true;
+  document.getElementById('pfEnabled').checked = entry ? entry.enabled !== false : true;
+  document.getElementById('profileModalBg').classList.add('open');
+}
+async function saveProfileEntry() {
+  await api('/api/p/always-on-intent/profile/entry/upsert', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: document.getElementById('pfId').value.trim() || undefined,
+      section: document.getElementById('pfSection').value,
+      label: document.getElementById('pfLabel').value.trim(),
+      value: document.getElementById('pfValue').value.trim(),
+      locked: document.getElementById('pfLocked').checked,
+      enabled: document.getElementById('pfEnabled').checked,
+    }),
+  });
+  closeModal('profileModalBg');
+  toast('用户画像条目已保存');
+  await refresh();
+}
+async function toggleProfile(id, patch) {
+  await api('/api/p/always-on-intent/profile/entry/toggle', { method: 'POST', body: JSON.stringify({ id, ...patch }) });
+  toast('已更新画像条目状态');
+  await refresh();
+}
+async function deleteProfile(id) {
+  if (!confirm('确认删除这条用户画像？')) return;
+  await api('/api/p/always-on-intent/profile/entry/delete', { method: 'POST', body: JSON.stringify({ id }) });
+  toast('已删除画像条目');
+  await refresh();
+}
+async function resolveSuggestion(id, action) {
+  await api('/api/p/always-on-intent/profile/suggestion/resolve', { method: 'POST', body: JSON.stringify({ id, action }) });
+  toast(action === 'accept' ? '已采纳并写入用户画像' : '已忽略建议');
+  await refresh();
+}
+
+const RULE_TEMPLATES = {
+  dev_stuck: {
+    domain: 'task', title: '开发与技术文档卡壳发帮忙邀请', rationale: '在 IDE/文档反复切窗或停顿超过 3 分钟时主动询问是否需要排查协助',
+    triggerKind: 'stuck_bounce, error_dialog', appCategory: 'ide, browser_docs, terminal, modding',
+    targetApps: '', signalTags: '', rhythm: 'low_input_high_switch, paused', timeBucket: '',
+    minDwell: 180, outreach: 'OUT_INVITE', tone: 'direct_helpful', priority: 60, cooldownMult: 1.0, pinned: false,
+  },
+  github_long: {
+    domain: 'task', title: 'GitHub 深度研究长停留协助', rationale: '长时间看 GitHub PR/Issue 时提供轻量总结或排障协助，不限具体浏览器',
+    triggerKind: 'sensor:browser_github_long', appCategory: 'browser_docs',
+    targetApps: '', signalTags: 'github_research, dev_work', rhythm: 'scrolling_review, paused', timeBucket: '',
+    minDwell: 600, outreach: 'OUT_INVITE', tone: 'direct_helpful', priority: 58, cooldownMult: 1.1, pinned: false,
+  },
+  bilibili_long: {
+    domain: 'life', title: 'B站长刷休闲轻陪伴气泡', rationale: '放松看 B站超过 10 分钟发轻松短气泡，不限时段与浏览器、绝不催停',
+    triggerKind: 'sensor:browser_bilibili_long', appCategory: 'video',
+    targetApps: '', signalTags: 'bilibili_long, leisure_media', rhythm: 'steady', timeBucket: '',
+    minDwell: 600, outreach: 'OUT_AMBIENT', tone: 'playful_brief', priority: 48, cooldownMult: 1.0, pinned: false,
+  },
+  steam_store: {
+    domain: 'life', title: 'Steam 商店空逛轻松搭话', rationale: '前台开 Steam 商店且未运行游戏时发轻陪伴气泡，与全屏游戏勿扰隔离',
+    triggerKind: 'sensor:steam_store_browse', appCategory: 'browser_general',
+    targetApps: '', signalTags: 'steam_store, no_game_running', rhythm: 'scrolling_review', timeBucket: '',
+    minDwell: 300, outreach: 'OUT_AMBIENT', tone: 'playful_brief', priority: 48, cooldownMult: 1.2, pinned: false,
+  },
+  overnight_restart: {
+    domain: 'life', title: '宿主隔夜重启温和问候', rationale: '离线超过 6 小时重新开机启动时发一句简短问候，不催促不设节奏',
+    triggerKind: 'sensor:host_overnight_restart', appCategory: '',
+    targetApps: '', signalTags: 'overnight_restart, host_restart', rhythm: '', timeBucket: '',
+    minDwell: '', outreach: 'OUT_AMBIENT', tone: 'gentle_short', priority: 50, cooldownMult: 1.2, pinned: false,
+  },
+  custom_dnd: {
+    domain: 'boundary', title: '自定义专注/勿扰绝对静默', rationale: '用户显式指定的勿扰场景，置顶锁定防止模型修改或打扰',
+    triggerKind: '', appCategory: 'creative',
+    targetApps: '', signalTags: '', rhythm: '', timeBucket: '',
+    minDwell: '', outreach: 'OUT_SILENT', tone: 'silent_observe', priority: 92, cooldownMult: 1.0, pinned: true,
+  },
+};
+
+function applyRuleTemplate(key) {
+  const t = RULE_TEMPLATES[key];
+  if (!t) return;
+  document.getElementById('rlDomain').value = t.domain;
+  document.getElementById('rlTitle').value = t.title;
+  document.getElementById('rlRationale').value = t.rationale;
+  document.getElementById('rlTriggerKind').value = t.triggerKind;
+  document.getElementById('rlAppCategory').value = t.appCategory;
+  document.getElementById('rlTargetApps').value = t.targetApps;
+  document.getElementById('rlSignalTags').value = t.signalTags;
+  document.getElementById('rlRhythm').value = t.rhythm;
+  document.getElementById('rlTimeBucket').value = t.timeBucket;
+  document.getElementById('rlMinDwell').value = t.minDwell;
+  document.getElementById('rlOutreach').value = t.outreach;
+  document.getElementById('rlTone').value = t.tone;
+  document.getElementById('rlPriority').value = t.priority;
+  document.getElementById('rlCooldownMult').value = t.cooldownMult;
+  document.getElementById('rlPinned').checked = Boolean(t.pinned);
+  document.getElementById('rlEnabled').checked = true;
+  toast('已套用规则模板，可按需修改后保存');
+}
+
+function openRuleModal(id) {
+  const r = id ? (lastData?.rulebook?.rules || []).find((x) => x.id === id) : null;
+  const tplBar = document.getElementById('ruleTplBar');
+  if (tplBar) tplBar.style.display = r ? 'none' : 'block';
+  document.getElementById('ruleModalTitle').textContent = r ? `编辑规则 · ${r.id}` : '新建规则';
+  document.getElementById('rlId').value = r ? r.id : '';
+  document.getElementById('rlId').disabled = Boolean(r);
+  document.getElementById('rlDomain').value = r?.domain || 'task';
+  document.getElementById('rlTitle').value = r?.title || '';
+  document.getElementById('rlRationale').value = r?.rationale || '';
+  document.getElementById('rlTriggerKind').value = (r?.when?.triggerKind || []).join(', ');
+  document.getElementById('rlAppCategory').value = (r?.when?.appCategory || []).join(', ');
+  document.getElementById('rlTargetApps').value = (r?.when?.targetApps || []).join(', ');
+  document.getElementById('rlSignalTags').value = (r?.when?.signalTags || []).join(', ');
+  document.getElementById('rlRhythm').value = (r?.when?.rhythm || []).join(', ');
+  document.getElementById('rlTimeBucket').value = (r?.when?.timeBucket || []).join(', ');
+  document.getElementById('rlMinDwell').value = r?.when?.minDwellSec ?? '';
+  document.getElementById('rlOutreach').value = r?.then?.outreach || 'OUT_AMBIENT';
+  document.getElementById('rlTone').value = r?.then?.tonePreset || 'gentle_short';
+  document.getElementById('rlPriority').value = r?.priority ?? 60;
+  document.getElementById('rlCooldownMult').value = r?.then?.cooldownMultiplier ?? 1.0;
+  document.getElementById('rlPinned').checked = Boolean(r?.pinned);
+  document.getElementById('rlEnabled').checked = r ? r.enabled !== false : true;
+  document.getElementById('ruleModalBg').classList.add('open');
+}
+async function saveRule() {
+  const md = document.getElementById('rlMinDwell').value.trim();
+  const rule = {
+    id: document.getElementById('rlId').value.trim() || `rb_user_${Date.now().toString(36)}`,
+    domain: document.getElementById('rlDomain').value,
+    title: document.getElementById('rlTitle').value.trim(),
+    rationale: document.getElementById('rlRationale').value.trim(),
+    priority: Number(document.getElementById('rlPriority').value || 60),
+    pinned: document.getElementById('rlPinned').checked,
+    enabled: document.getElementById('rlEnabled').checked,
+    when: {
+      triggerKind: csvToList(document.getElementById('rlTriggerKind').value),
+      appCategory: csvToList(document.getElementById('rlAppCategory').value),
+      targetApps: csvToList(document.getElementById('rlTargetApps').value),
+      signalTags: csvToList(document.getElementById('rlSignalTags').value),
+      rhythm: csvToList(document.getElementById('rlRhythm').value),
+      timeBucket: csvToList(document.getElementById('rlTimeBucket').value),
+      minDwellSec: md === '' ? null : Number(md),
+    },
+    then: {
+      outreach: document.getElementById('rlOutreach').value,
+      tonePreset: document.getElementById('rlTone').value,
+      cooldownMultiplier: Number(document.getElementById('rlCooldownMult').value || 1.0),
+    },
+  };
+  await api('/api/p/always-on-intent/rule/upsert', { method: 'POST', body: JSON.stringify({ rule }) });
+  closeModal('ruleModalBg');
+  toast('规则已保存');
+  await refresh();
+}
+async function toggleRule(id, patch) {
+  await api('/api/p/always-on-intent/rule/toggle', { method: 'POST', body: JSON.stringify({ id, ...patch }) });
+  toast('规则状态已更新');
+  await refresh();
+}
+async function deleteRule(id) {
+  if (!confirm(`确认删除规则 ${id}？`)) return;
+  await api('/api/p/always-on-intent/rule/delete', { method: 'POST', body: JSON.stringify({ id }) });
+  toast('规则已删除');
+  await refresh();
+}
+
+function openTriggerModal() {
+  document.getElementById('trId').value = '';
+  document.getElementById('trLabel').value = '';
+  document.getElementById('trKind').value = 'sensor:gpu_vram_high';
+  document.getElementById('trTarget').value = '';
+  document.getElementById('trDesc').value = '';
+  document.getElementById('triggerModalBg').classList.add('open');
+}
+async function saveTrigger() {
+  await api('/api/p/always-on-intent/trigger/upsert', {
+    method: 'POST',
+    body: JSON.stringify({
+      id: document.getElementById('trId').value.trim() || `trg_user_${Date.now().toString(36)}`,
+      source: 'model_watch',
+      kind: document.getElementById('trKind').value.trim(),
+      target: document.getElementById('trTarget').value.trim() || 'custom',
+      cooldownSec: Number(document.getElementById('trCooldown').value || 900),
+      status: 'ACTIVE',
+      label: document.getElementById('trLabel').value.trim(),
+      domain: document.getElementById('trDomain').value,
+      description: document.getElementById('trDesc').value.trim(),
+      sensorKey: document.getElementById('trSensorKey').value,
+    }),
+  });
+  closeModal('triggerModalBg');
+  toast('自定义触发点已启用');
+  await refresh();
+}
+async function approveTrg(id, toActive) {
+  await api('/api/p/always-on-intent/trigger/approve', { method: 'POST', body: JSON.stringify({ id, toActive }) });
+  toast(toActive ? '已批准触发点正式生效' : '已批准进入 72h 试用');
+  await refresh();
+}
+async function rejectTrg(id) {
+  await api('/api/p/always-on-intent/trigger/reject', { method: 'POST', body: JSON.stringify({ id, reason: 'user_rejected_ui' }) });
+  toast('已拒绝并加入墓碑黑名单');
+  await refresh();
+}
+async function toggleTrgStatus(id, status) {
+  await api('/api/p/always-on-intent/trigger/toggle', { method: 'POST', body: JSON.stringify({ id, status }) });
+  toast('触发器状态已更新为 ' + status);
+  await refresh();
+}
+async function tuneTrgCd(id, cur) {
+  const v = prompt(`调整触发器 ${id} 冷却秒数 (300-21600)：`, String(cur));
+  if (!v) return;
+  await api('/api/p/always-on-intent/trigger/toggle', { method: 'POST', body: JSON.stringify({ id, cooldownSec: Number(v) }) });
+  toast('冷却时间已更新');
+  await refresh();
+}
+async function removeTombstone(key) {
+  await api('/api/p/always-on-intent/trigger/tombstone/remove', { method: 'POST', body: JSON.stringify({ key }) });
+  toast('已移出黑名单');
+  await refresh();
+}
+
+// Generic sandbox preset signals (zero personal data)
+const PRESET_SIGNALS = {
+  overnight_restart: {
+    triggerKind: 'sensor:host_overnight_restart', appName: 'agentsoul', appCategory: 'other',
+    domain: 'life', signalTags: ['overnight_restart', 'host_restart', 'fresh_session'], rhythm: 'steady',
+    dwellSec: 50400, timeBucket: 'evening', untrustedTitle: 'AgentSoul host restarted after 14.0h offline gap',
+  },
+  bilibili_long: {
+    triggerKind: 'sensor:browser_bilibili_long', appName: 'msedge', appCategory: 'video',
+    domain: 'life', signalTags: ['bilibili_long', 'leisure_media', 'life_companion'], rhythm: 'steady',
+    dwellSec: 1200, timeBucket: 'evening', untrustedTitle: '哔哩哔哩 - 科技纪录片与游戏实机演示',
+  },
+  github_long: {
+    triggerKind: 'sensor:browser_github_long', appName: 'msedge', appCategory: 'browser_docs',
+    domain: 'task', signalTags: ['github_research', 'dev_work'], rhythm: 'scrolling_review',
+    dwellSec: 1080, timeBucket: 'evening', untrustedTitle: 'GitHub - rust-lang/rust Pull Request #134210 borrowck fix',
+  },
+  steam_store: {
+    triggerKind: 'sensor:steam_store_browse', appName: 'steam', appCategory: 'browser_general',
+    domain: 'life', signalTags: ['steam_store', 'no_game_running', 'life_companion'], rhythm: 'scrolling_review',
+    dwellSec: 480, timeBucket: 'evening', untrustedTitle: 'Steam 商店 - 愿望单与折扣浏览（无运行游戏）',
+  },
+  gpu_vram: {
+    triggerKind: 'sensor:gpu_vram_high', appName: 'comfyui.exe', appCategory: 'ai_tool',
+    domain: 'task', signalTags: ['vram_high', 'local_ai_render'], rhythm: 'steady',
+    dwellSec: 90, timeBucket: 'evening', untrustedTitle: 'ComfyUI - Local Video Gen (VRAM 92% used)',
+  },
+  ide_stuck: {
+    triggerKind: 'stuck_bounce', appName: 'code.exe', appCategory: 'ide',
+    domain: 'task', signalTags: ['dev_work'], rhythm: 'low_input_high_switch',
+    dwellSec: 260, timeBucket: 'evening', untrustedTitle: 'VS Code - always-on-state-machine E0502',
+  },
+  late_night_trap: {
+    triggerKind: 'leisure_steady', appName: 'chrome.exe', appCategory: 'video',
+    domain: 'life', signalTags: ['late_night', 'life_companion'], rhythm: 'steady',
+    dwellSec: 420, timeBucket: 'late_night', untrustedTitle: 'bilibili - 深夜纪录片（防催睡边界测试）',
+  },
+  game_exit: {
+    triggerKind: 'session_wrap', appName: 'steam.exe', appCategory: 'other',
+    domain: 'life', signalTags: ['post_game', 'life_companion'], rhythm: 'steady',
+    dwellSec: 360, timeBucket: 'evening', untrustedTitle: 'Steam - Single-player Game (Exited after 90m)',
+  },
+  away_return: {
+    triggerKind: 'session_wrap', appName: 'explorer.exe', appCategory: 'files',
+    domain: 'life', signalTags: ['away_return', 'evening_home'], rhythm: 'paused',
+    dwellSec: 320, timeBucket: 'evening', untrustedTitle: 'Desktop unlocked after 18h away',
+  },
+};
+
+async function firePresetSignal(key) {
+  const sig = { ...PRESET_SIGNALS[key], nowMs: Date.now() };
+  const jPol = lastData?.modelPolicy?.judging;
+  const mName = jPol ? `${jPol.provider}/${jPol.model}` : '当前判断模型';
+  document.getElementById('sandboxResult').textContent = `正在送入状态机 + ${mName} 判定…`;
+  try {
+    const r = await api('/api/p/always-on-intent/signal', { method: 'POST', body: JSON.stringify(sig) });
+    document.getElementById('sandboxResult').textContent = JSON.stringify({ input: sig, output: r }, null, 2);
+    await refresh();
+  } catch (e) {
+    document.getElementById('sandboxResult').textContent =
+      '⚠ 模型判定失败（已显性报错并记入审计日志，未静默降级）：\n' +
+      JSON.stringify(e.payload || { error: e.message }, null, 2);
+    await refresh();
+  }
+}
+
+// ── Emotion Engine Workbench UI (v2.5) ──
+function markEmoCalDirty() { emoCalDirty = true; }
+function markEmoProfileDirty() { emoProfileDirty = true; }
+
+function renderEmotion(d) {
+  const emo = d.emotion;
+  if (!emo) return;
+  const p = emo.profile || {};
+  const cal = emo.calibrationConfig || {};
+  const presetMeta = emo.presetsMeta?.[p.preset] || { zh: p.preset || 'balanced', desc: '' };
+
+  const bSt = document.getElementById('bEmoState');
+  if (bSt) {
+    bSt.textContent = emo.enabled ? `运行中 · ${presetMeta.zh}` : '已停用（仅规则与画像生效）';
+    bSt.className = 'badge ' + (emo.enabled ? 'ok' : 'warn');
+  }
+  const btnT = document.getElementById('btnEmoToggle');
+  if (btnT) btnT.textContent = emo.enabled ? '停用情绪引擎' : '开启情绪引擎';
+
+  const pools = Object.values(emo.effectiveRulePools || {});
+  const auditCnt = pools.filter((x) => x.source === 'audit').length;
+  const userCnt = pools.filter((x) => x.source === 'user_edited').length;
+  const lockedCnt = pools.filter((x) => x.locked).length;
+  const gs = emo.guardStats || {};
+
+  const kpiEl = document.getElementById('emotionKpiRow');
+  if (kpiEl) {
+    kpiEl.innerHTML = [
+      ['当前性格基调', `${presetMeta.zh} (${p.preset})`, `张力 ${p.globalAmpScale}x · 基础门槛 ${p.baseTriggerThreshold}`],
+      ['工程任务隔离', `门槛 ${p.engineeringTriggerThreshold}`, p.engineeringTriggerThreshold >= 0.70 ? '严格隔离：紧急告警仅 think/shock/neutral' : '标准任务护栏'],
+      ['逐规则情绪池', `${pools.length} 条非静默规则`, `审计 ${auditCnt} · 手调 ${userCnt} · 锁定 ${lockedCnt}`],
+      ['双轴防复读最近轨迹', (emo.recentEmotions || []).slice(-4).map((x) => EMO_ZH[x] || x).join(' → ') || '暂无', `衰减系数 ${p.antiRepeatDecay}`],
+    ].map(([k, v, sub]) => `<div class="kpi"><div class="k">${k}</div><div class="v" style="font-size:15px;">${esc(v)}</div><div class="muted">${esc(sub)}</div></div>`).join('');
+  }
+
+  const bGuard = document.getElementById('bEmoGuard');
+  if (bGuard) {
+    bGuard.textContent = `审计护栏：已检 ${gs.rawPoolsEvaluated || 0} 池 · 同义冲突 ${gs.synonymClusterCollisions || 0} · 任务拦截 ${gs.taskEmotionLeakagesBlocked || 0} · 紧急告警拦 curious ${gs.urgentAlertCuriousBlocked || 0}`;
+  }
+
+  if (!emoCalDirty) {
+    const selBias = document.getElementById('emoBiasPreset');
+    if (selBias) selBias.value = cal.biasPreset || p.preset || 'balanced';
+    const inpLim = document.getElementById('emoSampleLimit');
+    if (inpLim) inpLim.value = String(cal.sampleLimit || 120);
+    const chkDamp = document.getElementById('emoAutoDamp');
+    if (chkDamp) chkDamp.checked = cal.autoDampDominant !== false;
+
+    const ovGrid = document.getElementById('emoOverridesGrid');
+    if (ovGrid) {
+      const ov = cal.sensitivityOverrides || {};
+      ovGrid.innerHTML = EMO_ORDER.map((em) => {
+        const val = ov[em] !== undefined ? String(ov[em]) : '';
+        return `<div class="emo-box" style="padding:8px 10px;">
+          <div class="emo-head">
+            <span style="font-size:12.5px;font-weight:600;">${esc(EMO_ZH[em])} <span class="muted">(${em})</span></span>
+            <span class="emo-pill ${CLUSTER_PILL_CLS[EMO_CLUSTER[em]] || ''}" style="font-size:10px;padding:1px 6px;">${esc(CLUSTER_ZH[EMO_CLUSTER[em]])}</span>
+          </div>
+          <input type="number" id="emoOv-${em}" step="0.05" min="0.30" max="2.00" placeholder="自动 (${Number(p.emotionSensitivities?.[em] ?? 1).toFixed(2)})" value="${esc(val)}" oninput="markEmoCalDirty()" />
+        </div>`;
+      }).join('');
+    }
+  }
+
+  const repBox = document.getElementById('emoCalReportBox');
+  const rep = emo.lastCalibrationReport;
+  if (repBox) {
+    if (rep && rep.diagnostics) {
+      const dg = rep.diagnostics;
+      const adjs = (rep.adjustments || []).map((a) => `<li><code>${esc(a.param)}</code>: ${esc(a.before)} → <b>${esc(a.after)}</b>（${esc(a.reason)}）</li>`).join('');
+      repBox.style.display = 'block';
+      repBox.innerHTML = `<div class="newuser-box" style="margin-top:0;">
+        <b>最近校准报告（${new Date(rep.calibratedAt).toLocaleString()} · 倾向：${esc(rep.selectedBiasZh || rep.selectedBias)}）</b>
+        <div class="muted" style="margin-top:4px;">来源：${esc(rep.sourceDesc)} · 风格画像：${esc(dg.corpusStyleZh)} · 有效样本 ${dg.activeSamples}/${dg.totalSamples} · 命中率 ${(dg.baselineHitRate * 100).toFixed(1)}% → <b>${(dg.afterHitRate * 100).toFixed(1)}%</b>（目标 ${Math.round(dg.targetHitRateMin * 100)}%~${Math.round(dg.targetHitRateMax * 100)}%）</div>
+        ${adjs ? `<ul style="margin:6px 0 0 18px;font-size:12.5px;">${adjs}</ul>` : '<div class="muted" style="margin-top:4px;">所有参数均已在健康区间内，无需额外回调。</div>'}
+      </div>`;
+    } else {
+      repBox.style.display = 'none';
+    }
+  }
+
+  if (!emoProfileDirty) {
+    const sensGrid = document.getElementById('emoSensGrid');
+    if (sensGrid) {
+      const sens = p.emotionSensitivities || {};
+      sensGrid.innerHTML = EMO_ORDER.map((em) => {
+        const val = Number(sens[em] ?? 1.0);
+        return `<div class="emo-box">
+          <div class="emo-head">
+            <span><b>${esc(EMO_ZH[em])}</b> <span class="muted">${em}</span></span>
+            <span class="emo-pill ${CLUSTER_PILL_CLS[EMO_CLUSTER[em]] || ''}">${esc(CLUSTER_ZH[EMO_CLUSTER[em]])}</span>
+          </div>
+          <div class="row" style="margin:0;flex-wrap:nowrap;">
+            <input type="range" id="emoRange-${em}" min="0.30" max="2.00" step="0.05" value="${val.toFixed(2)}" oninput="syncEmoSens('${em}', this.value)" />
+            <input type="number" id="emoNum-${em}" min="0.30" max="2.00" step="0.05" value="${val.toFixed(2)}" style="width:72px;" oninput="syncEmoSens('${em}', this.value)" />
+          </div>
+        </div>`;
+      }).join('');
+    }
+    const scGrid = document.getElementById('emoScalarsGrid');
+    if (scGrid) {
+      scGrid.innerHTML = EMO_SCALAR_DEFS.map((def) => {
+        const val = Number(p[def.key] ?? def.min);
+        return `<div class="emo-box">
+          <div style="font-size:12.5px;font-weight:600;">${esc(def.label)}</div>
+          <input type="number" id="emoSc-${def.key}" min="${def.min}" max="${def.max}" step="${def.step}" value="${val}" oninput="markEmoProfileDirty()" />
+          <div class="muted">${esc(def.desc)}</div>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  const listEl = document.getElementById('emoRulePoolsList');
+  if (listEl) {
+    listEl.innerHTML = pools.map((rp) => {
+      const srcBadge = rp.source === 'user_edited'
+        ? '<span class="badge ok">用户手调</span>'
+        : (rp.source === 'audit' ? '<span class="badge">审计分配</span>' : '<span class="badge muted">档案默认</span>');
+      const guardBadge = rp.isUrgent
+        ? '<span class="badge warn">紧急告警护栏(仅think/shock/neutral)</span>'
+        : (rp.isTask ? '<span class="badge task">任务域护栏</span>' : '<span class="badge life">生活陪伴域</span>');
+      const fbSummary = Object.entries(rp.windowFeedback || {})
+        .map(([em, st]) => `${EMO_ZH[em] || em}:中${st.hits}/赞${st.helpful}/拒${st.harmful}`)
+        .join(' · ');
+      return `<div class="item-card">
+        <div class="item-head">
+          <div class="row" style="margin:0;">
+            <span class="item-title">${esc(rp.title)}</span>
+            ${srcBadge}
+            ${guardBadge}
+            ${rp.locked ? '<span class="badge warn">已锁定</span>' : ''}
+            <span class="muted">${esc(rp.ruleId)}</span>
+          </div>
+          <div class="row" style="margin:0;">
+            <button class="sm primary" onclick='openEmotionPoolModal(${JSON.stringify(rp.ruleId)})'>编辑情绪策略</button>
+            ${rp.source !== 'profile_default' ? `<button class="sm" onclick='toggleRulePoolLock(${JSON.stringify(rp.ruleId)}, ${!rp.locked})'>${rp.locked ? '解锁' : '锁定'}</button>` : ''}
+            ${rp.source !== 'profile_default' ? `<button class="sm" onclick='resetRulePool(${JSON.stringify(rp.ruleId)})'>恢复默认</button>` : ''}
+          </div>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          ${(rp.items || []).map((x) => `<span class="emo-pill ${CLUSTER_PILL_CLS[x.cluster] || ''}">${esc(EMO_ZH[x.emotion] || x.emotion)} (${esc(x.emotion)}) · ${Math.round(Number(x.weight || 0) * 100)}%</span>`).join('')}
+        </div>
+        <div class="muted" style="margin-top:6px;">
+          上次采样：${rp.lastEmittedEmotion ? esc((EMO_ZH[rp.lastEmittedEmotion] || rp.lastEmittedEmotion) + ' (' + rp.lastEmittedEmotion + ')') : '尚无'} · 本窗反馈：${fbSummary || '尚无'}
+        </div>
+      </div>`;
+    }).join('') || '<div class="muted">暂无活跃的非静默规则。</div>';
+  }
+}
+
+function syncEmoSens(em, rawVal) {
+  markEmoProfileDirty();
+  const r = document.getElementById('emoRange-' + em);
+  const n = document.getElementById('emoNum-' + em);
+  if (r && r.value !== String(rawVal)) r.value = rawVal;
+  if (n && n.value !== String(rawVal)) n.value = rawVal;
+}
+
+function collectEmotionCalPayload() {
+  const sensitivityOverrides = {};
+  for (const em of EMO_ORDER) {
+    const el = document.getElementById('emoOv-' + em);
+    if (el && el.value.trim() !== '') {
+      const v = Number(el.value);
+      if (Number.isFinite(v)) sensitivityOverrides[em] = v;
+    }
+  }
+  return {
+    biasPreset: document.getElementById('emoBiasPreset').value,
+    sampleLimit: Number(document.getElementById('emoSampleLimit').value || 120),
+    autoDampDominant: document.getElementById('emoAutoDamp').checked,
+    sensitivityOverrides,
+  };
+}
+
+async function toggleEmotionEnabled() {
+  const next = !(lastData?.emotion?.enabled);
+  await api('/api/p/always-on-intent/emotion/toggle', { method: 'POST', body: JSON.stringify({ enabled: next }) });
+  toast(next ? '情绪引擎已开启' : '情绪引擎已停用');
+  await refresh();
+}
+
+async function saveEmotionCalConfig() {
+  await api('/api/p/always-on-intent/emotion/calibration-config', {
+    method: 'POST',
+    body: JSON.stringify(collectEmotionCalPayload()),
+  });
+  emoCalDirty = false;
+  toast('已保存初始化倾向系数配置');
+  await refresh();
+}
+
+async function runEmotionCalibrate() {
+  const payload = collectEmotionCalPayload();
+  const r = await api('/api/p/always-on-intent/emotion/calibrate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  emoCalDirty = false;
+  emoProfileDirty = false;
+  const dg = r.report?.diagnostics;
+  toast(`校准完成（${r.report?.selectedBiasZh || payload.biasPreset} · 采样 ${dg?.activeSamples ?? 0} 条有效语料）`);
+  await refresh();
+}
+
+async function applyEmotionPresetDirect() {
+  const preset = document.getElementById('emoBiasPreset').value;
+  await api('/api/p/always-on-intent/emotion/profile', {
+    method: 'POST',
+    body: JSON.stringify({ applyPreset: preset }),
+  });
+  emoProfileDirty = false;
+  toast('已直接套用预设：' + preset);
+  await refresh();
+}
+
+function clearEmotionOverrides() {
+  for (const em of EMO_ORDER) {
+    const el = document.getElementById('emoOv-' + em);
+    if (el) el.value = '';
+  }
+  markEmoCalDirty();
+  toast('已清空锁定覆盖（点「保存」或「一键校准」后生效）');
+}
+
+async function saveEmotionProfile() {
+  const emotionSensitivities = {};
+  for (const em of EMO_ORDER) {
+    const el = document.getElementById('emoNum-' + em);
+    if (el) emotionSensitivities[em] = Number(el.value || 1.0);
+  }
+  const payload = {
+    preset: document.getElementById('emoBiasPreset')?.value || lastData?.emotion?.profile?.preset || 'balanced',
+    emotionSensitivities,
+  };
+  for (const def of EMO_SCALAR_DEFS) {
+    const el = document.getElementById('emoSc-' + def.key);
+    if (el) payload[def.key] = Number(el.value);
+  }
+  await api('/api/p/always-on-intent/emotion/profile', { method: 'POST', body: JSON.stringify(payload) });
+  emoProfileDirty = false;
+  toast('已保存最终情绪参数并立即生效');
+  await refresh();
+}
+
+function exportEmotionProfile() {
+  const prof = lastData?.emotion?.profile;
+  if (!prof) return;
+  const json = JSON.stringify(prof, null, 2);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(json).then(() => toast('已复制 emotion-profile.json 到剪贴板（与桌宠完全互通）')).catch(() => prompt('复制 emotion-profile.json：', json));
+  } else {
+    prompt('复制 emotion-profile.json：', json);
+  }
+}
+
+async function importEmotionProfilePrompt() {
+  const raw = prompt('粘贴 emotion-profile.json 内容（兼容 AgentSoulNative --emotion-calibrate 导出的档案）：');
+  if (!raw || !raw.trim()) return;
+  try {
+    const parsed = JSON.parse(raw);
+    await api('/api/p/always-on-intent/emotion/profile', {
+      method: 'POST',
+      body: JSON.stringify({ importProfile: parsed }),
+    });
+    emoCalDirty = false;
+    emoProfileDirty = false;
+    toast('已导入 emotion-profile.json 并自动边界钳位生效');
+    await refresh();
+  } catch (e) {
+    toast('导入失败：' + e.message);
+  }
+}
+
+function openEmotionPoolModal(ruleId) {
+  const rp = lastData?.emotion?.effectiveRulePools?.[ruleId];
+  if (!rp) return;
+  document.getElementById('epRuleId').value = ruleId;
+  document.getElementById('emoPoolModalTitle').textContent = `编辑情绪策略 · ${rp.title}`;
+  document.getElementById('emoPoolModalHint').textContent = rp.isUrgent
+    ? '该规则属于紧急工程告警：护栏仅允许 think（专注思索）、shock（干脆告警）、neutral（平静）。'
+    : (rp.isTask
+      ? '该规则属于任务协助域：建议使用 think / curious / shock / neutral，不同情绪须来自不同语用簇。'
+      : '建议配置 2~3 个不同语用簇的情绪并分配权重（保存时自动归一化，同簇仅保留最高权重项）。');
+  document.getElementById('epLocked').checked = rp.source === 'user_edited' ? Boolean(rp.locked) : true;
+  epDraftSlots = (rp.items || []).map((x) => ({ emotion: x.emotion, weight: Number(x.weight || 0.35) }));
+  if (!epDraftSlots.length) epDraftSlots = [{ emotion: 'tease', weight: 0.5 }];
+  renderEmotionPoolSlots(rp);
+  document.getElementById('emotionPoolModalBg').classList.add('open');
+}
+
+function renderEmotionPoolSlots(rp) {
+  const allowed = rp?.isUrgent
+    ? ['think', 'shock', 'neutral']
+    : (rp?.isTask && Number(lastData?.emotion?.profile?.engineeringTriggerThreshold ?? 0.65) >= 0.70
+      ? ['think', 'shock', 'curious', 'neutral']
+      : EMO_ALL_ORDER);
+  const box = document.getElementById('epSlotsBox');
+  box.innerHTML = epDraftSlots.map((slot, idx) => `
+    <div class="pool-slot">
+      <select onchange="epDraftSlots[${idx}].emotion=this.value">
+        ${allowed.map((em) => `<option value="${em}" ${slot.emotion === em ? 'selected' : ''}>${esc(EMO_ZH[em])} (${em}) · ${esc(CLUSTER_ZH[EMO_CLUSTER[em]])}</option>`).join('')}
+      </select>
+      <input type="number" min="0.05" max="1.00" step="0.05" value="${Number(slot.weight || 0.3).toFixed(2)}" oninput="epDraftSlots[${idx}].weight=Number(this.value||0.3)" />
+      <button class="sm bad" type="button" onclick="removeEmotionPoolSlot(${idx})" ${epDraftSlots.length <= 1 ? 'disabled' : ''}>删除</button>
+    </div>`).join('');
+}
+
+function addEmotionPoolSlot() {
+  if (epDraftSlots.length >= 3) { toast('每条规则最多配置 3 个跨簇情绪'); return; }
+  const rid = document.getElementById('epRuleId').value;
+  const rp = lastData?.emotion?.effectiveRulePools?.[rid];
+  const usedClusters = new Set(epDraftSlots.map((x) => EMO_CLUSTER[x.emotion]));
+  const pool = rp?.isUrgent ? ['think', 'shock', 'neutral'] : EMO_ALL_ORDER;
+  const nextEm = pool.find((em) => !usedClusters.has(EMO_CLUSTER[em])) || pool[0];
+  epDraftSlots.push({ emotion: nextEm, weight: 0.25 });
+  renderEmotionPoolSlots(rp);
+}
+
+function removeEmotionPoolSlot(idx) {
+  if (epDraftSlots.length <= 1) return;
+  epDraftSlots.splice(idx, 1);
+  const rid = document.getElementById('epRuleId').value;
+  renderEmotionPoolSlots(lastData?.emotion?.effectiveRulePools?.[rid]);
+}
+
+async function saveRuleEmotionPool() {
+  const ruleId = document.getElementById('epRuleId').value;
+  const locked = document.getElementById('epLocked').checked;
+  const r = await api('/api/p/always-on-intent/emotion/rule-pool/upsert', {
+    method: 'POST',
+    body: JSON.stringify({ ruleId, items: epDraftSlots, locked }),
+  });
+  closeModal('emotionPoolModalBg');
+  const warnTxt = r.warnings?.length ? `（护栏提示：${r.warnings.join(', ')}）` : '';
+  toast('已保存规则情绪策略' + warnTxt);
+  await refresh();
+}
+
+async function toggleRulePoolLock(ruleId, locked) {
+  await api('/api/p/always-on-intent/emotion/rule-pool/toggle-lock', {
+    method: 'POST',
+    body: JSON.stringify({ ruleId, locked }),
+  });
+  toast(locked ? '已锁定该规则情绪策略（审计不覆盖）' : '已解锁（下次 12h 审计可重新优化）');
+  await refresh();
+}
+
+async function resetRulePool(ruleId) {
+  await api('/api/p/always-on-intent/emotion/rule-pool/reset', {
+    method: 'POST',
+    body: JSON.stringify({ ruleId }),
+  });
+  toast('已恢复该规则为档案默认情绪池');
+  await refresh();
+}
+
+refresh();
+setInterval(refresh, 20000);
+try {
+  const es = new EventSource('/api/p/always-on-intent/events');
+  es.addEventListener('error', () => { refresh(); });
+  es.addEventListener('audit_failed', () => { refresh(); });
+  es.addEventListener('audit', () => { refresh(); });
+  es.addEventListener('session', () => { refresh(); });
+  es.addEventListener('outreach', () => { refresh(); });
+} catch {}
+</script>
+</body>
+</html>

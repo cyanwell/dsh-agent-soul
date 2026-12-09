@@ -44,6 +44,8 @@ import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-gu
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
 import { isThemesPath, handleThemesApi } from './themes.mjs';
+import { isThemeStorePath, handleThemeStoreApi } from './theme-store-http.mjs';
+import { isGithubCollabPath, handleGithubCollabApi } from './github-collab-http.mjs';
 import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
@@ -2735,6 +2737,27 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       if (isAvatarsPath(p)) {
         await handleAvatarsApi(req, res, p, { dataDir: config.dataDir });
         return;
+      }
+      if (isGithubCollabPath(p)) {
+        const handled = await handleGithubCollabApi(req, res, url, {
+          config,
+          dataDir: config.dataDir,
+          auth,
+          isLoopbackReq,
+          readonly: readonlyEnabled(),
+          kernel,
+        });
+        if (handled) return;
+      }
+      if (isThemeStorePath(p)) {
+        const handled = await handleThemeStoreApi(req, res, url, {
+          config,
+          dataDir: config.dataDir,
+          auth,
+          isLoopbackReq,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
       }
       if (isThemesPath(p)) {
         await handleThemesApi(req, res, p, { dataDir: config.dataDir });

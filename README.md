@@ -143,6 +143,13 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 2.6.0 十一曜旗舰美学与四分页主题商店、HPA 插件架构、Always-On 主动意图情绪引擎、GitHub CLI 协作反馈与桌面动态壁纸挂载（2026-12-10）
+
+- **十一曜原生主题体系 + GPU 引力黑洞着色器 + P3R 9 角色 18×4K 动态切换**：在既有 8 套原生旗舰主题上正式实装社区大师美学三件套——`P3R Reload`（午夜电青斜切风 + 按需动态读取 9 角色 18×4K 壁纸与对角线斜切转场）、`Horizon Porcelain`（视界瓷白光学内棱镜玻璃）与 `Horizon Void`（GLSL 330 Core 事件视界引力黑洞 + 吸积盘涡流，含 CPU 高精回退）；全 11 主题 × 5 级表面 100% 通过 WCAG 2.1 AA/AAA 对比度门禁。
+- **四分页主题中心工作台 + 在线社区商店 + 情绪流光边框 + Win32 动态壁纸挂载**：升级主题中心为「旗舰十一曜 / 在线社区商店 / 五维深度工坊 / 打包投稿与 PR 发布」四分页；支持无脑拉取 `v4main` 主题商店清单、10 秒实时试穿（`Esc` 无痕还原）、一键安装/卸载与按需下载 4K 扩展资源；新增阅读场景自动降暗背景（`<= 0.20`）、联动实时情绪状态的绕边流光边框（`MoodBorderBeam`），以及吸收自 HORIZON（MIT）的 Win32 `WorkerW` 桌面动态壁纸层挂载（兼容 Win10/Win11 24H2，全屏窗口遮挡自动 0% GPU 休眠）。
+- **合并 `dev` 核心架构突破（HPA v1.2 + Always-On Intent v2.5 + GSV.CPP 按需语音接入）**：完整合入 6 模块 HPA 插件架构与热重载生命周期、一等原生插件 `always-on-intent v2.5.0`（Rust 确定性状态机 + 1,228 行可维护情绪池 + 桌面端「认知 → 主动意图与情绪池」原生工作台），并同步 `core-guard` / `echo-live` / `peer-watchdog` 稳定性修复；`gsv.cpp` 语音合成保留接口与按需一键安装脚本（`gsv.cpp/install-gsv.ps1`），绝不预装大模型撑胖安装包。
+- **内置 GitHub CLI (`gh`) 社区协作引擎 & UI 美学自动化门禁**：底栏新增「反馈 / 提 Issue」入口，自动收集并经 `privacy-guard` 双重脱敏的诊断快照供用户预览确认后，通过本机 `gh` CLI 一键创建带标签 Issue 或提交社区主题 PR（未安装/未登录 `gh` 时自动优雅降级至浏览器预填链接）；新增 `tools/ui-design-gate.mjs` 美学反模式自动化扫描门禁。
+
 ### 2.5.0 原生 8 主题一镜到底美学升级、AuraBot 纯 Rust 吸收与事件层工坊、无痛更新、Harness 精细配置与社区皮肤中心（2026-12-09）
 
 - **原生 8 主题美学精修 & 一镜到底动效（含共享坐标镜头推移）**：全量清零 27 个 Rust 文件硬编码漏色并补齐 8 主题 × `surface_0..=surface_4` 全表面 WCAG 2.1 AA 门禁；打通 `FontRole` 7 档与 `font_scale`（0.85x–1.35x）缩放；全仓 56 处动效 100% 接入 `MotionMode`（`Off` 零多余重绘）；移除 160ms 切 Tab 纯色黑幕，落地「灵境 ↔ 对话右翼」Live2D 共享坐标镜头推移（`HeroStageMorphState` + `RectSpring`）、全站 L2 模态 `ModalPop` 渐进景深与 240ms 平滑换肤。
@@ -150,7 +157,7 @@ agent-soul/
 - **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
 - **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-2.5.0.md`](release-notes-2.5.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-2.6.0.md`](release-notes-2.6.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -160,7 +167,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-2.5.0.md`](release-notes-2.5.0.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-2.6.0.md`](release-notes-2.6.0.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

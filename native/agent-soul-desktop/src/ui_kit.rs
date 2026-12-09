@@ -252,8 +252,8 @@ fn build_themed_control_surface_shapes(
     let is_cta = matches!(role, ControlRole::PrimaryCta | ControlRole::DangerCta);
 
     match tp.id {
-        // ── 01 · 玄曜棱镜：45° 非对称斜切 + 左侧斜切高亮块 + 无圆框锐利翡翠光条 ──
-        ThemeId::ObsidianPrism => {
+        // ── 01 · 玄曜棱镜 / 12 · P3R Reload：45° 非对称斜切 + 左侧斜切高亮块 + 无圆框锐利电光条 ──
+        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
             if is_nav {
                 if active || hovered {
                     let cut = (rect.height() * 0.24).clamp(3.0, 6.0);
@@ -537,12 +537,19 @@ fn build_themed_control_surface_shapes(
             }
         }
 
-        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘：通透精致圆角玻璃，克制光晕去浑浊 ──
+        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透精致圆角玻璃 ──
         ThemeId::SpatialAstralStudy
         | ThemeId::AbyssalBiolume
         | ThemeId::GoldenDuskStudy
-        | ThemeId::GeminiStarcat => {
-            let default_r = if tp.id == ThemeId::SpatialAstralStudy {
+        | ThemeId::GeminiStarcat
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => {
+            let default_r = if matches!(
+                tp.id,
+                ThemeId::SpatialAstralStudy
+                    | ThemeId::HorizonPorcelain
+                    | ThemeId::HorizonVoid
+            ) {
                 (rect.height() * 0.5).min(14.0)
             } else {
                 (rect.height() * 0.40).min(10.0)
@@ -1718,6 +1725,12 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
         }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_primary, tp.decor_seal, 0.24, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
+        }
     };
     let tl_alpha = if is_light {
         (14.0 + 6.0 * breath_a).round() as u8
@@ -1760,6 +1773,12 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.44, 255)
         }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
+        }
     };
     let br_alpha = if is_light {
         (12.0 + 5.0 * breath_b).round() as u8
@@ -1800,6 +1819,12 @@ pub fn paint_ambient_panel_backdrop(
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.38, 255)
         }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_highlight, tp.decor_seal, 0.22, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.24, 255)
+        }
     };
     let tr_alpha = if is_light {
         (9.0 + 4.0 * breath_c).round() as u8
@@ -1839,6 +1864,12 @@ pub fn paint_ambient_panel_backdrop(
         }
         ThemeId::GeminiStarcat => {
             palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.36, 255)
+        }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.32, 255)
         }
     };
     let bl_alpha = if is_light {
@@ -2092,8 +2123,8 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
     let mut shapes = Vec::with_capacity(6);
 
     match tp.id {
-        // 01 玄曜棱镜：非对称 45° 斜切战术暗轨，零圆胶囊
-        ThemeId::ObsidianPrism => {
+        // 01 玄曜棱镜 / 12 P3R Reload：非对称 45° 斜切战术暗轨，零圆胶囊
+        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
             let cut = (rect.height() * 0.24).clamp(4.0, 8.0);
             let mut st = SdfSurfaceStyle::from_theme(
                 &tp,
@@ -2160,11 +2191,13 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
             st.blur_layer = soul_gfx::BlurSourceLayer::None;
             shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
         }
-        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘：通透圆角玻璃托盘
+        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透圆角玻璃托盘
         ThemeId::SpatialAstralStudy
         | ThemeId::AbyssalBiolume
         | ThemeId::GoldenDuskStudy
-        | ThemeId::GeminiStarcat => {
+        | ThemeId::GeminiStarcat
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => {
             let eff_r = radius.clamp(0.0, rect.height() * 0.5);
             let r_u8 = eff_r.round() as u8;
             let cr = CornerRadius::same(r_u8);
