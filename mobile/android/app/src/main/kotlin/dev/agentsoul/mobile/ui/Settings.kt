@@ -231,6 +231,7 @@ fun SettingsScreen(
     onOpenAppearance: () -> Unit = {},
     onOpenSoul: () -> Unit = {},
     onOpenNotify: () -> Unit = {},
+    onOpenDesktop: () -> Unit = {},
     onOpenArk: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
@@ -278,6 +279,11 @@ fun SettingsScreen(
                 "只改界面上的叫法；空着就叫「$DEFAULT_LEDGER_NAME」。底层文件（ledger/02-墨）和门牌写法（墨:<行号>）不变，和电脑端照常互通。",
                 style = Soul.type.caption,
             )
+        }
+
+        GroupLabel("连接")
+        Section("") {
+            EntryRow("连接电脑", "局域网配对电脑端，在手机上看电脑当前会话、给它发消息", "open_desktop", onOpenDesktop)
         }
 
         GroupLabel("数据")
