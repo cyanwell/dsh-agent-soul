@@ -339,11 +339,10 @@ class UiFlowTest {
         waitTag("open_providers")
         rule.onNodeWithTag("open_providers").performScrollTo().performClick()
 
-        // 内置供应商：下拉选，不再手输 id
-        waitTag("providers_builtin")
-        rule.onNodeWithTag("providers_builtin").performClick()
+        // 内置供应商：卡片网格里点一张（电脑端「快速选型」），不再手输 id
+        waitTag("providers_grid")
         waitTag("builtin_item_siliconflow")
-        rule.onNodeWithTag("builtin_item_siliconflow").performClick()
+        rule.onNodeWithTag("builtin_item_siliconflow").performScrollTo().performClick()
         rule.waitUntil(15_000) { textOf("provider_base_url")?.contains("api.siliconflow.cn") == true }
 
         // 自定义供应商表单
