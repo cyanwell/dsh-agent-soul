@@ -53,6 +53,8 @@ data class ChatUi(
     val queue: List<Queued> = emptyList(),
     /** 上一轮没有正常结束时队列被扣住的原因；为 null 表示没扣住。 */
     val queueHeld: String? = null,
+    /** 发送失败时要还给输入框的原文；界面取走后清空。 */
+    val restoreInput: String? = null,
     /** 最近一轮结束时的用量（检查器「遥测」用）。 */
     val lastUsage: dev.agentsoul.mobile.core.UsageView? = null,
 )
@@ -183,9 +185,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(queueHeld = "上一轮没有正常结束（${outcomeLabel(outcome)}），队列先不发。点「发送队首」继续，或者清空。") }
             return
         }
-        val head = mine.first()
+        sendHead(engine, sid, mine.first())
+    }
+
+    /** 发队首：回合真的开起来了才从队列里拿掉；开不起来（比如 Busy）就留在队列里并扣住，不丢消息。 */
+    private fun sendHead(engine: SoulEngine, sid: String, head: Queued) {
+        try {
+            start(engine, sid, head.text, emptyList())
+        } catch (e: SoulException) {
+            _ui.update { it.copy(queueHeld = "队首没发出去（${describe(e)}），还在队列里。点「发送队首」重试，或者清空。") }
+            return
+        }
         _ui.update { u -> u.copy(queue = u.queue - head, queueHeld = null) }
-        start(engine, sid, head.text, emptyList())
     }
 
     /** 生成中点「排队」：进队列，本轮正常结束后自动发。 */
@@ -208,8 +219,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         io { engine ->
             val sid = _ui.value.current ?: return@io
             val head = _ui.value.queue.firstOrNull { it.sessionId == sid } ?: return@io
-            _ui.update { u -> u.copy(queue = u.queue - head, queueHeld = null) }
-            start(engine, sid, head.text, emptyList())
+            sendHead(engine, sid, head)
         }
     }
 
@@ -219,10 +229,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val h = engine.startTurn(sid, UserInput(text, imgs), s)
         _ui.update { it.copy(pending = null, error = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
         follow(s, h, sid)
-        // 保留往前翻过的历史
-        val limit = maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES)
-        val page = engine.frames(sid, null, limit.toUInt())
-        _ui.update { it.copy(frames = page.frames, hasMore = page.hasMore) }
+        // 回合已经开起来了：后面刷新失败也不能往外抛（否则调用方会以为没发出去而重发）
+        try {
+            // 保留往前翻过的历史
+            val limit = maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES)
+            val page = engine.frames(sid, null, limit.toUInt())
+            _ui.update { it.copy(frames = page.frames, hasMore = page.hasMore) }
+        } catch (e: SoulException) {
+            // 回合结束时 open() 会再刷一次
+        }
     }
 
     fun refresh() = io { engine -> _ui.value.current?.let { open(engine, it) } }
@@ -252,13 +267,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val sid = _ui.value.current ?: return@io
             if (running) {
                 val h = handle ?: engine.activeTurns().firstOrNull { it.sessionId == sid }?.let { engine.turnHandle(it.turnId) }
-                h?.steer(t)
+                try {
+                    h?.steer(t)
+                } catch (e: SoulException) {
+                    _ui.update { it.copy(error = describe(e), restoreInput = t) }
+                }
                 return@io
             }
             val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
             // 用户自己发了新消息：扣住的队列提示就不再显示（队列本身保留，由用户决定）
             _ui.update { it.copy(queueHeld = null) }
-            start(engine, sid, t, imgs)
+            try {
+                start(engine, sid, t, imgs)
+            } catch (e: SoulException) {
+                // 没发出去：把原文还给输入框（界面已经清空了），错误照常显示
+                _ui.update { it.copy(error = describe(e), restoreInput = t) }
+            }
         }
     }
 
@@ -297,6 +321,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissError() = _ui.update { it.copy(error = null) }
+
+    fun consumeRestoreInput() = _ui.update { it.copy(restoreInput = null) }
 
     /** PickVisualMedia 选回来的图：读出字节交给 Rust 校验（最多 6 张、单张 4MB、合计 12MB、看文件头）。 */
     fun attach(uris: List<android.net.Uri>) = io { _ ->
