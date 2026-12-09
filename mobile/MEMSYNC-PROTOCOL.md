@@ -91,7 +91,7 @@
    - `HASH_MISMATCH`：重算 `hash` 对不上；
    - `SECRET`：接收方再做一遍写前脱敏和密钥扫描；
    - `DUP`：`(来源, row)` 已经导入过；
-   - `DUP_CONTENT`：同一来源里已经有 `type` 和 `text` 完全相同的导入行。
+   - `DUP_CONTENT`：本机已经有一条**任意同步来源**（`sync:*`）导入的行，`type` 和 `text` 都与这一行完全相同。要跨来源比较，是因为对端重装后实例 ID 会变，用户确认重新对齐（`memorySyncResetPeer`）之后会从头再拉一遍，这时就靠这一条防止重复。
 5. `ref` 改写：`墨:<k>` 如果对应 `(来源, k)` 已经导入本机，就改写成本机的 `墨:<本机 row>`，否则改成 `null`。原值保留在 `legacy_raw` 里。
 6. 落库：一页对应一个导入批次。
    - `source_path = "sync:<origin.instanceId>"`；
@@ -121,7 +121,8 @@
 
 - **拉**：游标存在本机 `config/memsync.json`，键是电脑的 `instanceId`，值是 `{pullAfter, firstRowHash, label}`。
   - 每拉一页，先落库，再推进游标。
-  - 电脑的 `instanceId` 或 `firstRowHash` 变了，就停下来报 `MEMSYNC_ORIGIN_CHANGED`。
+  - 电脑的 `instanceId` 或 `firstRowHash` 变了，就停下来报 `MEMSYNC_ORIGIN_CHANGED`。用户在界面上确认后，调 `memorySyncResetPeer()`：清掉记下的电脑实例 ID、首行指纹和拉取游标，下次从头拉，重复的行由 `DUP_CONTENT` 跳过。
+  - 推送时电脑端报 `MEMSYNC_ORIGIN_CHANGED`，说明电脑认为这台手机的账本换了：手机端没法替电脑确认，界面提示用户到电脑的「手机配对」页处理。实际上很少发生：手机重装后实例 ID 会变，配对也要重做，电脑会把它当成一个新来源。
 - **推**：先调 `/api/memory/status?instance=<本机>`，拿到 `received.lastRow` 作为 `after`。然后按 `export_sync_page(after)` 逐页 POST，直到 `hasMore = false`。
 - **预览（dry-run）**：
   - 拉：只取第一页，不落库，返回条数、样例和跳过原因；

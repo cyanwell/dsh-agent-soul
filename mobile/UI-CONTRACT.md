@@ -13,7 +13,7 @@
   - 15 新增：§1.15 记忆同步与独立，`LedgerEntryView.origin`。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 88 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 4）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -501,6 +501,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `setMemorySyncMode(MemorySyncMode): MemorySyncStatus` | 同步 | 抛 | 默认 `Off`。整体只读时报 `ReadOnly` |
 | `memorySyncPreview(): MemorySyncPreview` | suspend | 抛 | 预演一次，**不写入任何东西**。拉取方向只取电脑端的第一页、不落库；推送方向只生成本机的第一页、不发送 |
 | `memorySyncRun(maxPages): MemorySyncReport` | suspend | 抛 | 真正执行。每个方向最多走 `maxPages` 页（1..=50）；每拉一页先落库，再推进游标，所以可以断点续传。账本只能追加，同步进来的条目撤不掉，**界面要先展示预览，用户确认后再调用** |
+| `memorySyncResetPeer(): MemorySyncStatus` | 同步 | 抛 | 遇到 `MEMSYNC_ORIGIN_CHANGED`，用户在界面上确认「从头对一遍」后调用。它会清掉记下的电脑实例 ID、首行指纹和拉取游标，下次从头拉，重复的行自动跳过（`DUP_CONTENT` 跨来源比较）。整体只读时报 `ReadOnly` |
 
 **记录与枚举**
 
@@ -537,7 +538,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | 本机模式是 `Off` | `Gate` | `MEMSYNC_DISABLED` |
 | 电脑端没开、或者不允许这个方向（`memorySync.accept`，默认关，在电脑端「手机配对」页里打开） | `Gate` | `MEMSYNC_DESKTOP_DISABLED` |
 | 还没连接电脑 | `NotConfigured` | `LINK_NOT_PAIRED` |
-| 电脑的实例 ID 或账本首行变了（重装、还原）。不写入任何东西，要用户确认 | `Gate` | `MEMSYNC_ORIGIN_CHANGED` |
+| 电脑的实例 ID 或账本首行变了（重装、还原）。不写入任何东西；用户确认后调 `memorySyncResetPeer()`。如果是推送时电脑端报的，就提示用户到电脑的「手机配对」页处理 | `Gate` | `MEMSYNC_ORIGIN_CHANGED` |
 | 收到的是自己发出的页 | `Gate` | `MEMSYNC_SELF_LOOP` |
 | 电脑端发现这台手机换了实例 ID | `Gate` | `MEMSYNC_INSTANCE_MISMATCH` |
 | 电脑端的页格式不对 | `Gate` | `MEMSYNC_BAD_PAGE` |
