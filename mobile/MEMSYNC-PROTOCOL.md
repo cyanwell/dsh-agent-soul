@@ -144,7 +144,8 @@
   - 每拉一页，先落库，再推进游标。
   - 电脑的 `instanceId` 或 `firstRowHash` 变了，就停下来报 `MEMSYNC_ORIGIN_CHANGED`。`firstRowHash` 的比较规则同第 4 节第 2 条：空串不算纪元。
   - 游标按纪元：`pullAfter` 只属于当前记下的纪元。`memorySyncResetPeer()` 把它连同纪元一起清掉，从 0 重新扫，重复的行由 `DUP_CONTENT` 挡住。用户在界面上确认后，调 `memorySyncResetPeer()`：清掉记下的电脑实例 ID、首行指纹和拉取游标，下次从头拉，重复的行由 `DUP_CONTENT` 跳过。
-  - 推送时电脑端报 `MEMSYNC_ORIGIN_CHANGED`，说明电脑认为这台手机的账本换了：手机端没法替电脑确认，界面提示用户到电脑的「手机配对」页处理。实际上很少发生：手机重装后实例 ID 会变，配对也要重做，电脑会把它当成一个新来源。
+  - 推送时电脑端报 `MEMSYNC_ORIGIN_CHANGED`，说明电脑认为这台手机的账本换了：手机端没法替电脑确认，界面提示用户到电脑的「手机配对」页处理。
+    - 手机端对界面改报 `MEMSYNC_DESKTOP_EPOCH`（12-10 补），和拉取时自己发现的 `MEMSYNC_ORIGIN_CHANGED` 区分开：两者的处理方式相反，前者在电脑上重置纪元，后者在手机上 `memorySyncResetPeer()`。实际上很少发生：手机重装后实例 ID 会变，配对也要重做，电脑会把它当成一个新来源。
 - **推**：先调 `/api/memory/status?instance=<本机>`，拿到 `received.lastRow` 作为 `after`。然后按 `export_sync_page(after)` 逐页 POST，直到 `hasMore = false`。
 - **预览（dry-run）**：
   - 拉：只取第一页，不落库，返回条数、样例和跳过原因；

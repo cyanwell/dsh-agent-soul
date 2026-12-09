@@ -303,11 +303,12 @@ fn memsync_pull_push_resume_origin_and_labels() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1]["after"].as_u64(), Some(last_row), "从电脑端报的 received.lastRow 续推");
     assert_eq!(sent[1]["rows"].as_array().unwrap().len(), 1);
-    // 电脑端认为手机的账本换了：报 MEMSYNC_ORIGIN_CHANGED，记进 lastError
+    // 电脑端认为手机的账本换了（推送时回 409 MEMSYNC_ORIGIN_CHANGED）：手机端改报 MEMSYNC_DESKTOP_EPOCH，
+    // 和拉取时自己发现的 ORIGIN_CHANGED 区分开（处理方式相反：要去电脑上重置纪元），记进 lastError
     *d.refuse_origin.lock().unwrap() = true;
     engine.ledger_append(draft("手机第三条", None)).unwrap();
-    assert_eq!(gate_code(rt.block_on(engine.memory_sync_run(5))), "MEMSYNC_ORIGIN_CHANGED");
-    assert!(engine.memory_sync_status().last_error.unwrap().contains("MEMSYNC_ORIGIN_CHANGED"));
+    assert_eq!(gate_code(rt.block_on(engine.memory_sync_run(5))), "MEMSYNC_DESKTOP_EPOCH");
+    assert!(engine.memory_sync_status().last_error.unwrap().contains("MEMSYNC_DESKTOP_EPOCH"));
     *d.refuse_origin.lock().unwrap() = false;
 
     // —— 拉时电脑换了（重装：新实例 ID、新首行）：ORIGIN_CHANGED，不写入；重置后从头拉，重复的行跳过 ——
