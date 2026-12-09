@@ -95,4 +95,18 @@ class UiThemeContrastTest {
         assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))
         assertEquals(SoulThemeId.Starcat, ThemePrefs.effectiveTheme(chosen, systemDark = false))
     }
+
+    /** 2.6 阅读场景自动降暗：阅读页 min(1, 0.20)，灵境和设置全画幅；关掉开关全页统一（电脑端 effective_backdrop_opacity）。 */
+    @Test
+    fun readingDimBackdrop() {
+        val on = AppearancePrefs()
+        assertTrue("默认开着阅读降暗", on.readingDim)
+        assertEquals(0.20f, ThemePrefs.effectiveBackdropAlpha(on, readingSurface = true), 1e-6f)
+        assertEquals(1f, ThemePrefs.effectiveBackdropAlpha(on, readingSurface = false), 1e-6f)
+        val off = on.copy(readingDim = false)
+        assertEquals(1f, ThemePrefs.effectiveBackdropAlpha(off, readingSurface = true), 1e-6f)
+        // 哪些页算阅读页
+        listOf("chat", "chat/desktop", "memory", "events").forEach { assertTrue(it, dev.agentsoul.mobile.ui.isReadingRoute(it)) }
+        listOf("stage", "settings", "settings/appearance", "settings/desktop").forEach { assertTrue(it, !dev.agentsoul.mobile.ui.isReadingRoute(it)) }
+    }
 }

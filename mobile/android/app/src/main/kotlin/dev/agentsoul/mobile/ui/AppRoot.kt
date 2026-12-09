@@ -25,6 +25,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -135,14 +138,19 @@ fun AppRoot(vm: RootVm = viewModel()) {
     val appearance by dev.agentsoul.mobile.ui.theme.ThemePrefs.get(ctx).state.collectAsStateWithLifecycle()
     Box(Modifier.fillMaxSize()) {
         // 主题背景图垫在最底下；各页面背景透明（电脑端 BackdropMode::Image）
-        dev.agentsoul.mobile.ui.theme.ThemeBackdrop(enabled = appearance.backdrop)
+        // 阅读场景自动降暗（2.6 reading_dim_backdrop）：电脑端除灵境、设置外都算阅读页（main.rs:8184-8188 @5dad624）
+        var readingSurface by remember { mutableStateOf(false) }
+        dev.agentsoul.mobile.ui.theme.ThemeBackdrop(
+            enabled = appearance.backdrop,
+            imageAlpha = dev.agentsoul.mobile.ui.theme.ThemePrefs.effectiveBackdropAlpha(appearance, readingSurface),
+        )
         Column(Modifier.fillMaxSize()) {
             ReadOnlyBanner(pushedRo ?: statusRo)
             Box(Modifier.weight(1f)) {
                 when (onboarded) {
                     null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     false -> OnboardingScreen(onDone = { vm.refresh() })
-                    true -> MainScaffold(vm)
+                    true -> MainScaffold(vm, onReadingSurface = { readingSurface = it })
                 }
             }
         }
@@ -152,13 +160,14 @@ fun AppRoot(vm: RootVm = viewModel()) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScaffold(vm: RootVm) {
+private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
     val nav = rememberNavController()
     val unread by vm.unread.collectAsStateWithLifecycle()
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val isTop = TABS.any { it.route == route } || route == null
+    LaunchedEffect(route) { onReadingSurface(isReadingRoute(route)) }
     val motion = Soul.motion
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -253,3 +262,7 @@ private fun MainScaffold(vm: RootVm) {
 }
 
 private fun NavHostController.open(route: String) = navigate(route) { launchSingleTop = true }
+
+/** 阅读页：对话（含电脑上的灵魂）、记忆、事件。灵境和设置（含各二级页）保持全画幅背景。 */
+fun isReadingRoute(route: String?): Boolean = route == null || route == Routes.CHAT || route == Routes.DESKTOP_CHAT ||
+    route == Routes.MEMORY || route == Routes.EVENTS
