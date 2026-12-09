@@ -108,8 +108,14 @@ class UiMockDesktop(
     /** 记忆同步各路由按到达顺序记下「方法 路径」（测试用来确认预览没有发出 import）。 */
     val memCalls = ConcurrentLinkedQueue<String>()
 
+    /** 电脑端账本只读（只读部署或 ledger.readonly）：import 回 403 MEMSYNC_READONLY，status / export 照常。 */
+    @Volatile var memReadonly = false
+
+    /** 电脑端账本正被别的写入占着：import 回 503 MEMSYNC_BUSY（手机端映射成可重试的 Busy）。 */
+    @Volatile var memBusy = false
+
     private val memPagesSeen = HashSet<String>()
-    private val memEpochs = HashMap<String, String>() // 手机实例 → 第一次见到的 firstRowHash
+    private val memEpochs = HashMap<String, String>() // 手机实例 → 记下的纪元（首行指纹；空串 = 还没有纪元）
     private val memLastRow = HashMap<String, Long>() // 带纪元的来源 → 收到的最大行号
     private var memBound: String? = null // 这台配对设备第一次推送用的手机实例
 
@@ -138,6 +144,16 @@ class UiMockDesktop(
         memRows = rows
     }
 
+    /**
+     * 电脑端「重置这台手机的同步纪元」（7310 管理口）：纪元清掉、这个来源的推送进度清零，
+     * status 的 received 变成 {lastRow:0, rows:0, firstRowHash:null}，手机下次从 0 推。
+     */
+    @Synchronized
+    fun resetEpoch(phoneInstanceId: String) {
+        memEpochs[phoneInstanceId] = ""
+        memLastRow.remove(sourceOf(phoneInstanceId, ""))
+    }
+
     /** 模拟电脑重装：实例 ID 换了，账本也换了（第一行不同，第 3 行内容和以前一样），收到过的记录都没了。 */
     @Synchronized
     fun reinstall(firstText: String = "重装后电脑上的第一条事实：周四上午开会（$tag）") {
@@ -164,16 +180,13 @@ class UiMockDesktop(
     @Synchronized
     private fun memStatus(instance: String?): Pair<Int, JSONObject> {
         val id = instance.orEmpty()
-        val epoch = memEpochs[id]
         // 推送游标按纪元：只算当前纪元收到的
-        val source = epoch?.let { sourceOf(id, it) }
-        val got = memReceived.filter { it.source == source }
-        val received: Any = if (epoch == null) {
-            JSONObject.NULL
-        } else {
+        val received: Any = memEpochs[id]?.let { epoch ->
+            val source = sourceOf(id, epoch)
+            val got = memReceived.filter { it.source == source }
             JSONObject().put("lastRow", maxOf(memLastRow[source] ?: 0L, got.maxOfOrNull { it.row } ?: 0L)).put("rows", got.size)
-                .put("firstRowHash", epoch)
-        }
+                .put("firstRowHash", epoch.ifEmpty { null } ?: JSONObject.NULL)
+        } ?: JSONObject.NULL
         return 200 to JSONObject().put("ok", true).put("format", MEMSYNC_FORMAT).put("instanceId", memInstanceId).put("label", memLabel)
             .put("accept", memAccept).put("firstRowHash", firstRowHash()).put("received", received)
     }
@@ -189,22 +202,35 @@ class UiMockDesktop(
         val skipped = JSONArray()
         var filtered = 0
         var next = after
+        var rowsBytes = 0
         for (r in scanned) {
-            next = r.row
             if (r.type !in SYNC_TYPES || r.audience !in SYNC_AUDIENCES || r.scene !in SYNC_SCENES) {
                 filtered++
+                next = r.row
                 continue
             }
             if (r.secret) {
                 skipped.put(JSONObject().put("row", r.row).put("reason", "SECRET"))
+                next = r.row
                 continue
             }
             val ref = r.ref?.takeIf { MO_REF.matches(it) }
-            rows.put(
-                JSONObject().put("row", r.row).put("t", r.t).put("type", r.type).put("text", r.text)
-                    .put("ref", ref ?: JSONObject.NULL).put("feel", r.feel ?: JSONObject.NULL).put("by", r.by ?: JSONObject.NULL)
-                    .put("audience", r.audience).put("scene", r.scene).put("hash", rowHash(r.audience, r.feel, ref, r.scene, r.t, r.text, r.type)),
-            )
+            val o = JSONObject().put("row", r.row).put("t", r.t).put("type", r.type).put("text", r.text)
+                .put("ref", ref ?: JSONObject.NULL).put("feel", r.feel ?: JSONObject.NULL).put("by", r.by ?: JSONObject.NULL)
+                .put("audience", r.audience).put("scene", r.scene).put("hash", rowHash(r.audience, r.feel, ref, r.scene, r.t, r.text, r.type))
+            val bytes = o.toString().toByteArray(Charsets.UTF_8).size + 1
+            if (PAGE_SKELETON_RESERVE + rowsBytes + bytes > PAGE_MAX_BYTES) {
+                // 整页不超过 48 KB：这一页还一行都没放、这一行自己就超了，列 TOO_LARGE 越过它；否则这一页到此为止
+                if (rows.length() == 0) {
+                    skipped.put(JSONObject().put("row", r.row).put("reason", "TOO_LARGE"))
+                    next = r.row
+                    continue
+                }
+                break
+            }
+            rows.put(o)
+            rowsBytes += bytes
+            next = r.row
         }
         return 200 to JSONObject().put("format", MEMSYNC_FORMAT).put("origin", originJson()).put("after", after).put("next", next)
             .put("hasMore", memRows.any { it.row > next }).put("rows", rows).put("skipped", skipped).put("filtered", filtered)
@@ -221,15 +247,28 @@ class UiMockDesktop(
         val id = origin.optString("instanceId")
         if (!INSTANCE_ID.matches(id)) return bad("origin.instanceId 必须是 32 位小写十六进制")
         val rows = page.optJSONArray("rows") ?: return bad("rows 必须是数组")
+        if (rows.length() > 500) return bad("一页最多 500 行")
+        val frh = if (origin.isNull("firstRowHash")) "" else (origin.opt("firstRowHash") as? String ?: return bad("origin.firstRowHash 必须是字符串"))
+        if (frh.isNotEmpty() && !HASH64.matches(frh)) return bad("origin.firstRowHash 必须是空串或 64 位小写十六进制")
+        if (frh.isEmpty() && rows.length() > 0) return bad("有行时 origin.firstRowHash 不能是空串")
+        for (i in 0 until rows.length()) {
+            // 单行结构坏了整页报 BAD_PAGE（发送方实现有毛病，不是内容问题）
+            val r = rows.optJSONObject(i) ?: return bad("rows 里有非对象")
+            val n = r.opt("row")
+            if (n !is Int && n !is Long || (n as Number).toLong() < 1) return bad("row 必须是正整数")
+            for (k in listOf("t", "type", "text", "hash")) if (r.opt(k) !is String) return bad("第 $n 行的 $k 必须是字符串")
+        }
         if (id == memInstanceId) return memFail(409, "MEMSYNC_SELF_LOOP", "这一页来自本机自己，拒收。")
         val bound = memBound
         if (bound != null && bound != id) return memFail(403, "MEMSYNC_INSTANCE_MISMATCH", "这台已配对设备之前推送用的是另一个实例 ID。")
-        val frh = strOrNull(origin, "firstRowHash").orEmpty()
+        // 纪元：记下的非空指纹之后对不上才算变（这次是空串也算：账本被清空）；记下的为空或没有，见到非空就补记
         val prev = memEpochs[id]
-        if (prev != null && prev != frh) {
+        if (!prev.isNullOrEmpty() && prev != frh) {
             return memFail(409, "MEMSYNC_ORIGIN_CHANGED", "手机的账本像是被替换过（首行指纹变了），没有写入任何东西。")
         }
         memBound = id
+        if (memReadonly) return memFail(403, "MEMSYNC_READONLY", "电脑端账本是只读的（只读部署或 ledger.readonly），不收推送。")
+        if (memBusy) return memFail(503, "MEMSYNC_BUSY", "账本正被别的写入占着，稍后重试。")
         val source = sourceOf(id, frh)
         val list = (0 until rows.length()).map { rows.getJSONObject(it) }.sortedBy { it.optLong("row") }
         val maxRow = list.maxOfOrNull { it.optLong("row") } ?: 0L
@@ -252,6 +291,7 @@ class UiMockDesktop(
                     memHashMismatch.add(row)
                     "HASH_MISMATCH"
                 }
+                text.isBlank() -> "EMPTY"
                 memReceived.any { it.source == source && it.row == row } -> "DUP"
                 memReceived.any { it.type == type && it.text == text } -> "DUP_CONTENT"
                 else -> null
@@ -263,7 +303,7 @@ class UiMockDesktop(
                 imported++
             }
         }
-        memEpochs.putIfAbsent(id, frh)
+        if (memEpochs[id].isNullOrEmpty()) memEpochs[id] = frh
         memLastRow[source] = maxOf(memLastRow[source] ?: 0L, lastRow, page.optLong("next"))
         return 200 to JSONObject().put("ok", true).put("imported", imported).put("skipped", skipped).put("lastRow", lastRow).put("replayed", false)
     }
@@ -421,6 +461,13 @@ class UiMockDesktop(
         val SYNC_AUDIENCES = setOf("self", "owner", "public")
         val SYNC_SCENES = setOf("direct", "system")
         val INSTANCE_ID = Regex("^[0-9a-f]{32}$")
+        val HASH64 = Regex("^[0-9a-f]{64}$")
+
+        /** 序列化后的整页上限（电脑端手机通道的请求体上限是 64 KB）。 */
+        const val PAGE_MAX_BYTES = 48 * 1024
+
+        /** 页骨架（format、origin、游标、skipped 等）预留的字节数。 */
+        const val PAGE_SKELETON_RESERVE = 2048
         val MO_REF = Regex("^墨:\\d+$")
         val ROUTES = listOf(
             "GET /", "POST /api/pair", "GET /api/recent", "POST /api/send", "GET /api/status",
