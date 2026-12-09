@@ -134,7 +134,25 @@ class SettingsVm(app: Application) : EngineVm(app) {
     }
 
     /** 先导出到缓存目录；扫到密钥就整个拦下（[ExportReport.blocked] 非空）。 */
-    fun export() = io { e -> _export.value = e.exportBundle() }
+    fun export() = io { e ->
+        exportLaunched = false
+        _export.value = e.exportBundle()
+    }
+
+    /** 系统保存对话框已经弹过了（转屏后不再弹第二次）。存在 ViewModel 里，转屏不丢。 */
+    var exportLaunched = false
+        private set
+
+    fun markExportLaunched() {
+        exportLaunched = true
+    }
+
+    /** 用户在保存对话框里取消了：删掉缓存里的导出包。 */
+    fun cancelExport() = io { _ ->
+        _export.value?.path?.takeIf { it.isNotEmpty() }?.let { File(it).delete() }
+        _export.value = null
+        exportLaunched = false
+    }
 
     /** SAF 选好位置后复制过去，再删掉缓存里的那份。 */
     fun copyTo(uri: Uri) = io { _ ->
@@ -314,11 +332,14 @@ fun ArkScreen(vm: SettingsVm = viewModel()) {
     val export by vm.export.collectAsStateWithLifecycle()
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
-    val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) }
+    val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) else vm.cancelExport() }
     LaunchedEffect(Unit) { vm.refresh() }
     LaunchedEffect(export) {
         val r = export
-        if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
+        if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty() && !vm.exportLaunched) {
+            vm.markExportLaunched()
+            saf.launch(File(r.path).name)
+        }
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = SoulSpacing.m).testTag("ark_page")) {
         ErrorLine(err) { vm.dismissError() }

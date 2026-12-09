@@ -564,6 +564,31 @@ class UiFlowTest {
         }
     }
 
+    /**
+     * 交叉审查 H1：会话 A 还在生成时切到新会话 B，B 里不能出现 A 的流式内容和「停止」，
+     * 在 B 里发送必须是 B 的新回合（请求里没有 A 的历史），不能插话进 A。
+     */
+    @Test
+    fun s_switchSessionWhileRunningStartsNewTurnInB() {
+        ensureOnboarded()
+        rule.onNodeWithTag("chat_new_session").performClick()
+        llm.text("A 还在慢慢讲".repeat(30), chunks = 40, delayMs = 150)
+        llm.text("B 回复了")
+        send("先在 A 讲个长的")
+        waitTag("chat_stop")
+        waitTag("live_turn")
+        // 生成中切到新会话 B
+        rule.onNodeWithTag("chat_new_session").performClick()
+        rule.waitUntil(15_000) { !exists("chat_stop") && !exists("live_turn") }
+        send("B 的新消息")
+        waitText("B 回复了", 30_000)
+        assertTrue(
+            "B 里发送应该是 B 的新回合，请求里不该带 A 的历史",
+            llm.bodies.any { it.contains("B 的新消息") && !it.contains("先在 A 讲个长的") },
+        )
+        assertTrue("B 里的消息不该是插话", rule.onAllNodes(hasText("实时插话", substring = true)).fetchSemanticsNodes().isEmpty())
+    }
+
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
     @Test
     fun p_notifySettingsSave() {

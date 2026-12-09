@@ -110,7 +110,13 @@ class NotifyVm(app: Application) : EngineVm(app) {
 
     fun preview(text: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val why = notifier.preview(text)
+            val why = try {
+                notifier.preview(text)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            }
             _notice.value = why?.let { "试听没成功：$it" } ?: "试听已播放"
         }
     }
