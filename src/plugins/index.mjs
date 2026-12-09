@@ -265,6 +265,7 @@ export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
   'soul-swarm',
   'agent-committee',
   'dejavu',
+  'always-on-intent',
 ]);
 
 /**

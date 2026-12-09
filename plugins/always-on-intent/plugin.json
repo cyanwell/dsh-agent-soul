@@ -1,0 +1,21 @@
+{
+  "id": "always-on-intent",
+  "name": "常驻主动意图状态机（v2.4 · 开放探针与多模型策略）",
+  "version": "2.4.0",
+  "description": "面向常驻型 Agent 的确定性事件触发状态机插件：全量接入 Soul 已配置模型并按环节分设模型/思考/maxTokens策略、首次触发自动在 Soul 新建真会话作为默认交互出口、开放 data/sensors 外挂探针目录、支持 AI 加速迭代与手动直配可选冷启动，以及无上限显性失败 SM-C 审计。",
+  "category": "companion",
+  "main": "index.mjs",
+  "spc": "1.0",
+  "ns": "standard",
+  "isolation": "inline",
+  "requires": [],
+  "optional": ["service:llm", "service:store"],
+  "capabilities": ["tool", "mcp", "route", "service", "timer"],
+  "meta": {
+    "license": "MIT",
+    "ui": {
+      "webUrl": "/api/p/always-on-intent/ui",
+      "navLabel": "常驻意图"
+    }
+  }
+}
