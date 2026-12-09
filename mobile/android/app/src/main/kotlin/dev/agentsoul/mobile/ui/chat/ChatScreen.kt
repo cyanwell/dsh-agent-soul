@@ -11,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -174,16 +176,30 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     TextButton(onClick = { vm.dismissError() }) { Text("知道了") }
                 }
             }
+            // ask_user：内联「待你拍板」卡，钉在输入框上方（电脑端 tool_group.rs:541-662）
+            turn?.pendingAsk?.let { ask -> AskCard(ask, onAnswer = { vm.answer(ask.askId, it) }) }
+            QueueStrip(
+                queue = ui.queue.filter { it.sessionId == ui.current },
+                held = ui.queueHeld,
+                running = running,
+                onRemove = { vm.removeQueued(it) },
+                onClear = { vm.clearQueue() },
+                onSendHead = { vm.sendQueuedHead() },
+            )
             Composer(
                 input = input,
                 onInput = { input = it },
                 running = running,
-                images = ui.images.size,
+                images = ui.images,
                 model = ui.readiness?.let { if (it.ready) it.model else null },
-                onClearImages = { vm.clearImages() },
+                onRemoveImage = { vm.removeImage(it) },
                 onPick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onStop = { vm.stop() },
                 onOpenModels = onOpenModels,
+                onQueue = {
+                    vm.enqueue(input)
+                    input = ""
+                },
                 onSend = {
                     if (!askedNotif && Build.VERSION.SDK_INT >= 33) {
                         // 第一次发起回合时申请通知权限；拒绝也不影响回合，只是通知栏看不到
@@ -243,34 +259,6 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             title = { Text("第 ${i + 1} 张") },
             text = { bmp?.let { Image(bitmap = it, contentDescription = "图片原图", modifier = Modifier.fillMaxWidth()) } ?: Text("读取中……") },
             confirmButton = { TextButton(onClick = { lightbox = null }) { Text("关闭") } },
-        )
-    }
-
-    turn?.pendingAsk?.let { ask ->
-        var free by remember(ask.askId) { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { vm.answer(ask.askId, AskAnswer.Dismissed) },
-            title = { Text("灵魂问你") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(ask.question)
-                    ask.options.forEachIndexed { i, o ->
-                        OutlinedButton(
-                            onClick = { vm.answer(ask.askId, AskAnswer.Choice(i.toUInt())) },
-                            modifier = Modifier.fillMaxWidth().testTag("ask_option_$i"),
-                        ) { Text(o) }
-                    }
-                    if (ask.allowFreeText) {
-                        OutlinedTextField(value = free, onValueChange = { free = it }, modifier = Modifier.testTag("ask_free_text"))
-                    }
-                }
-            },
-            confirmButton = {
-                if (ask.allowFreeText) {
-                    TextButton(onClick = { vm.answer(ask.askId, AskAnswer.Text(free)) }, enabled = free.isNotBlank()) { Text("回答") }
-                }
-            },
-            dismissButton = { TextButton(onClick = { vm.answer(ask.askId, AskAnswer.Dismissed) }) { Text("不回答") } },
         )
     }
 
@@ -433,12 +421,13 @@ private fun Composer(
     input: String,
     onInput: (String) -> Unit,
     running: Boolean,
-    images: Int,
+    images: List<PendingImage>,
     model: String?,
-    onClearImages: () -> Unit,
+    onRemoveImage: (Int) -> Unit,
     onPick: () -> Unit,
     onStop: () -> Unit,
     onOpenModels: () -> Unit,
+    onQueue: () -> Unit,
     onSend: () -> Unit,
     canSend: Boolean,
 ) {
@@ -455,10 +444,13 @@ private fun Composer(
             .border(if (running) 1.2.dp else p.borderWidth.dp, ring, shape)
             .padding(horizontal = 6.dp, vertical = 4.dp),
     ) {
-        if (images > 0) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("已选 $images 张图（发出时交给核心校验）", style = Soul.type.caption, modifier = Modifier.weight(1f))
-                TextButton(onClick = onClearImages) { Text("清掉") }
+        if (images.isNotEmpty()) {
+            // 附件缩略图 58dp，右上角删除（电脑端 composer.rs:464-526）；发出时交给核心校验（最多 6 张、单张 4MB、合计 12MB）
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 8.dp, end = 8.dp, top = 6.dp).testTag("chat_attachments"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                images.forEachIndexed { i, img -> Thumb(img, onRemove = { onRemoveImage(i) }) }
             }
         }
         TextField(
@@ -485,6 +477,8 @@ private fun Composer(
             Spacer(Modifier.weight(1f))
             if (running) {
                 TextButton(onClick = onStop, modifier = Modifier.testTag("chat_stop")) { Text("停止", color = p.err) }
+                // 排队：只有用户明确点了才进队列（PARITY-PLAN 拍板 2）
+                TextButton(onClick = onQueue, enabled = input.isNotBlank(), modifier = Modifier.testTag("chat_queue")) { Text("排队", color = if (input.isNotBlank()) p.accentSecondary else p.textMuted) }
             }
             Button(
                 onClick = onSend,
@@ -591,5 +585,90 @@ private fun SessionDrawer(
             }
         }
         Text(if (showArchived) "长按会话行：恢复 / 删除" else "长按会话行：归档 / 删除", style = Soul.type.micro)
+    }
+}
+
+/** 附件缩略图：按采样率解码，不把原图整张放进内存。 */
+@Composable
+private fun Thumb(img: PendingImage, onRemove: () -> Unit) {
+    val p = Soul.palette
+    val bmp = remember(img) {
+        val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, o)
+        var s = 1
+        while (o.outWidth / (s * 2) >= 116 && o.outHeight / (s * 2) >= 116) s *= 2
+        android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })?.asImageBitmap()
+    }
+    Box(Modifier.size(58.dp)) {
+        Box(Modifier.size(58.dp).clip(RoundedCornerShape(8.dp)).background(p.surface3).border(p.borderWidth.dp, p.hairline, RoundedCornerShape(8.dp))) {
+            if (bmp != null) {
+                Image(bitmap = bmp, contentDescription = img.name, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.size(58.dp))
+            } else {
+                Text("图片", style = Soul.type.micro, modifier = Modifier.align(Alignment.Center))
+            }
+        }
+        Box(
+            Modifier
+                .align(Alignment.TopEnd)
+                .size(20.dp)
+                .clip(androidx.compose.foundation.shape.CircleShape)
+                .background(p.err)
+                .clickable(onClick = onRemove)
+                .testTag("chat_attachment_remove"),
+            contentAlignment = Alignment.Center,
+        ) { Text("×", style = Soul.type.caption.copy(color = dev.agentsoul.mobile.ui.theme.contrastOn(p.err), fontWeight = FontWeight.Bold)) }
+    }
+}
+
+/** 「待你拍板」：ask_user 的内联卡（电脑端 tool_group.rs:541-662）。选项、可选的自由回答、不回答。 */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun AskCard(ask: dev.agentsoul.mobile.core.AskUserRequest, onAnswer: (AskAnswer) -> Unit) {
+    val p = Soul.palette
+    var free by remember(ask.askId) { mutableStateOf("") }
+    NoticeCard("待你拍板 · ask_user", "", NoticeKind.Warn, Modifier.testTag("ask_card")) {
+        Text(ask.question, style = Soul.type.body)
+        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ask.options.forEachIndexed { i, o ->
+                SoulChip(o, selected = false, onClick = { onAnswer(AskAnswer.Choice(i.toUInt())) }, accent = p.warn, modifier = Modifier.testTag("ask_option_$i"))
+            }
+        }
+        if (ask.allowFreeText) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(
+                    value = free,
+                    onValueChange = { free = it },
+                    placeholder = { Text("输入自定义回答…") },
+                    modifier = Modifier.weight(1f).testTag("ask_free_text"),
+                    maxLines = 3,
+                )
+                TextButton(onClick = { onAnswer(AskAnswer.Text(free)) }, enabled = free.isNotBlank(), modifier = Modifier.testTag("ask_submit")) { Text("回答") }
+            }
+        }
+        TextButton(onClick = { onAnswer(AskAnswer.Dismissed) }, modifier = Modifier.testTag("ask_dismiss")) { Text("不回答", color = p.textMuted) }
+    }
+}
+
+/** 待发送队列（电脑端 composer.rs:196-245）。只存在内存里；上一轮没正常结束时扣住，给「发送队首」。 */
+@Composable
+private fun QueueStrip(queue: List<Queued>, held: String?, running: Boolean, onRemove: (Queued) -> Unit, onClear: () -> Unit, onSendHead: () -> Unit) {
+    if (queue.isEmpty()) return
+    val p = Soul.palette
+    NoticeCard(
+        "待发送队列（${queue.size} 条）",
+        held ?: "本轮正常结束后自动发送第一条。队列只存在内存里，App 被系统杀掉就没了。",
+        if (held != null) NoticeKind.Warn else NoticeKind.Info,
+        Modifier.testTag("chat_queue_strip"),
+    ) {
+        queue.forEach { q ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(q.text.replace('\n', ' '), style = Soul.type.caption.copy(color = p.textPrimary), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                TextButton(onClick = { onRemove(q) }) { Text("移除") }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (held != null && !running) Button(onClick = onSendHead, modifier = Modifier.testTag("chat_queue_send_head")) { Text("发送队首") }
+            TextButton(onClick = onClear, modifier = Modifier.testTag("chat_queue_clear")) { Text("清空队列") }
+        }
     }
 }

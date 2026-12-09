@@ -87,6 +87,9 @@ object Routes {
     const val PROVIDERS = "settings/providers"
     const val APPEARANCE = "settings/appearance"
     const val DEVTOOLS = "settings/devtools"
+    const val SOUL = "settings/soul"
+    const val ARK = "settings/ark"
+    const val ABOUT = "settings/about"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -103,6 +106,9 @@ private val SUB_TITLES = mapOf(
     Routes.PROVIDERS to "模型与供应商",
     Routes.APPEARANCE to "外观",
     Routes.DEVTOOLS to "开发者工具",
+    Routes.SOUL to "灵魂机制",
+    Routes.ARK to "灵魂方舟",
+    Routes.ABOUT to "关于与诊断",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -203,6 +209,9 @@ private fun MainScaffold(vm: RootVm) {
                 SettingsScreen(
                     onOpenProviders = { nav.open(Routes.PROVIDERS) },
                     onOpenAppearance = { nav.open(Routes.APPEARANCE) },
+                    onOpenSoul = { nav.open(Routes.SOUL) },
+                    onOpenArk = { nav.open(Routes.ARK) },
+                    onOpenAbout = { nav.open(Routes.ABOUT) },
                     onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
                     onLedgerRenamed = { vm.refresh() },
                 )
@@ -210,6 +219,9 @@ private fun MainScaffold(vm: RootVm) {
             composable(Routes.PROVIDERS) { ProvidersScreen() }
             composable(Routes.APPEARANCE) { AppearanceScreen() }
             composable(Routes.DEVTOOLS) { ProbeScreen() }
+            composable(Routes.SOUL) { SoulMechanismsScreen() }
+            composable(Routes.ARK) { ArkScreen() }
+            composable(Routes.ABOUT) { AboutScreen() }
         }
     }
 }

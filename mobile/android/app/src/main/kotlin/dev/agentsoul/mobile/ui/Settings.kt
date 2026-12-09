@@ -41,6 +41,9 @@ import dev.agentsoul.mobile.core.HeartbeatPolicy
 import dev.agentsoul.mobile.core.QuietHours
 import dev.agentsoul.mobile.engine.WorkScheduler
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import dev.agentsoul.mobile.ui.components.CardTitle
 import dev.agentsoul.mobile.ui.components.PageHeader
@@ -140,44 +143,80 @@ class SettingsVm(app: Application) : EngineVm(app) {
     }
 }
 
+
 @Composable
-private fun Section(title: String, content: @Composable () -> Unit) {
-    SoulCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp)) {
-        CardTitle(title)
+private fun Section(title: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    SoulCard(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), padding = if (title.isBlank()) 6.dp else dev.agentsoul.mobile.ui.theme.SoulSpacing.cardPadding) {
+        if (title.isNotBlank()) CardTitle(title)
         content()
     }
 }
 
+/** 设置首页的一行入口（电脑端是子页签 pill，settings_panel.rs:3136-3270；手机上做成分组列表，点进二级页）。 */
+@Composable
+private fun EntryRow(title: String, subtitle: String, tag: String, onClick: () -> Unit) {
+    val p = Soul.palette
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 8.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = Soul.type.body.copy(fontWeight = FontWeight.Medium))
+            Text(subtitle, style = Soul.type.caption)
+        }
+        Icon(SoulIcons.ChevronRight, contentDescription = null, tint = p.textMuted)
+    }
+}
+
+@Composable
+private fun GroupLabel(text: String) {
+    Text(text, style = Soul.type.micro.copy(color = Soul.palette.accentPrimary, fontWeight = FontWeight.Bold), modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 2.dp))
+}
+
+/**
+ * 设置首页：外观摘要条 + 分组入口（模型 / 灵魂 / 数据 / 关于）。账本名称就地改。
+ * 电脑端还有「5 大平台宿主接入」「手机配对」两页，手机上不适用（见 android-port/parity/UI差距.md 第五节）。
+ */
 @Composable
 fun SettingsScreen(
     onOpenProviders: () -> Unit,
     onOpenAppearance: () -> Unit = {},
+    onOpenSoul: () -> Unit = {},
+    onOpenArk: () -> Unit = {},
+    onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
     onLedgerRenamed: () -> Unit = {},
     vm: SettingsVm = viewModel(),
 ) {
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val auto by vm.auto.collectAsStateWithLifecycle()
-    val cont by vm.cont.collectAsStateWithLifecycle()
-    val policy by vm.policy.collectAsStateWithLifecycle()
-    val caps by vm.caps.collectAsStateWithLifecycle()
-    val export by vm.export.collectAsStateWithLifecycle()
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
-    val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) }
     LaunchedEffect(Unit) { vm.refresh() }
-    LaunchedEffect(export) {
-        val r = export
-        if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
         PageHeader("设置", "模型、外观、灵魂机制与导出")
         AppearanceSummary(onOpenAppearance)
         ErrorLine(err) { vm.dismissError() }
-        notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp)) }
-        Section("供应商与密钥") {
-            Text("内置供应商下拉选，中转站和自建服务加成自定义供应商；填 Key、测试连接、探测模型、选用。Key 只存 Keystore 加密后的密文。", style = MaterialTheme.typography.bodySmall)
-            Button(onClick = onOpenProviders, modifier = Modifier.testTag("open_providers")) { Text("打开供应商设置") }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
+
+        GroupLabel("模型")
+        Section("") {
+            EntryRow("模型与供应商", "内置供应商、中转站和自建服务；Key 只存 Keystore 加密后的密文", "open_providers", onOpenProviders)
+        }
+
+        GroupLabel("灵魂")
+        Section("") {
+            EntryRow(
+                "灵魂机制",
+                "自主思考" + (auto?.let { if (it.enabled) "（已打开）" else "（关闭）" } ?: "") + "、心跳、既视感续接",
+                "open_soul",
+                onOpenSoul,
+            )
         }
         Section("账本名称") {
             var name by rememberSaveable(ledgerName) { mutableStateOf(ledgerName) }
@@ -191,12 +230,38 @@ fun SettingsScreen(
             )
             Button(onClick = { vm.renameLedger(name, onLedgerRenamed) }, enabled = name.trim() != ledgerName, modifier = Modifier.testTag("ledger_name_save")) { Text("保存名称") }
             Text(
-                "只改界面上的叫法；空着就叫「$DEFAULT_LEDGER_NAME」。底层文件（ledger/02-墨）和门牌写法（墨:<行号>）不变，和电脑端 2.1.0 照常互通。",
-                style = MaterialTheme.typography.bodySmall,
+                "只改界面上的叫法；空着就叫「$DEFAULT_LEDGER_NAME」。底层文件（ledger/02-墨）和门牌写法（墨:<行号>）不变，和电脑端照常互通。",
+                style = Soul.type.caption,
             )
         }
+
+        GroupLabel("数据")
+        Section("") {
+            EntryRow("灵魂方舟", "导出书房、账本、会话；扫到密钥整个拦下", "open_ark", onOpenArk)
+        }
+
+        GroupLabel("关于")
+        Section("") {
+            EntryRow("关于与诊断", "版本、能力清单", "open_about", onOpenAbout)
+            onOpenDevTools?.let { EntryRow("开发者工具（只在调试版里有）", "引擎身份、调试错误、压力写入、让密钥失效等", "open_devtools", it) }
+        }
+    }
+}
+
+/** 灵魂机制（电脑端「灵魂机制 · 换气与自治」四张卡，settings_panel.rs:4611-5186）。手机端现在有：自主、心跳、既视感续接。换气参数等任务2 的接口。 */
+@Composable
+fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
+    val auto by vm.auto.collectAsStateWithLifecycle()
+    val cont by vm.cont.collectAsStateWithLifecycle()
+    val policy by vm.policy.collectAsStateWithLifecycle()
+    val notice by vm.notice.collectAsStateWithLifecycle()
+    val err by vm.error.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.refresh() }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("soul_page")) {
+        ErrorLine(err) { vm.dismissError() }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
         auto?.let { a ->
-            Section("自主（后台定时，默认关闭）") {
+            Section("自主思考（后台定时，默认关闭）") {
                 var enabled by rememberSaveable(a.enabled) { mutableStateOf(a.enabled) }
                 var idle by rememberSaveable(a.idleThresholdMinutes) { mutableStateOf(a.idleThresholdMinutes.toString()) }
                 var maxRuns by rememberSaveable(a.maxRunsPerDay) { mutableStateOf(a.maxRunsPerDay.toString()) }
@@ -216,48 +281,76 @@ fun SettingsScreen(
                 }) { Text("保存") }
             }
         }
+        policy?.let { p ->
+            Section("心跳") {
+                Text("定时心跳每 ${p.periodicMinutes} 分钟（弹性 ${p.flexMinutes} 分钟），回到前台时距上次超过 10 分钟会补做一次；没有「错过」这回事，不追补。", style = Soul.type.caption)
+            }
+        }
         Section("既视感续接") {
             val c = cont
             if (c != null && c.armed) {
-                Text("已装填（${c.mode}）：${c.sourceSummary}，${c.chars} 字${c.remainingSec?.let { "，还有 ${it / 60u} 分钟过期" } ?: "，不过期"}", style = MaterialTheme.typography.bodySmall)
-                c.preview?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                Text("已装填（${c.mode}）：${c.sourceSummary}，${c.chars} 字${c.remainingSec?.let { "，还有 ${it / 60u} 分钟过期" } ?: "，不过期"}", style = Soul.type.caption)
+                c.preview?.let { Text(it, style = Soul.type.caption) }
                 OutlinedButton(onClick = { vm.disarm() }) { Text("撤回") }
             } else {
-                Text("下一个新会话开头，会带上最近一个会话末尾几轮的原文（只注入一次）。", style = MaterialTheme.typography.bodySmall)
+                Text("下一个新会话开头，会带上最近一个会话末尾几轮的原文（只注入一次）。", style = Soul.type.caption)
                 Button(onClick = { vm.armRecent() }, modifier = Modifier.testTag("continuity_arm")) { Text("装填最近会话的尾巴") }
             }
         }
-        policy?.let { p ->
-            Section("心跳") {
-                Text("定时心跳每 ${p.periodicMinutes} 分钟（弹性 ${p.flexMinutes} 分钟），回到前台时距上次超过 10 分钟会补做一次；没有「错过」这回事，不追补。", style = MaterialTheme.typography.bodySmall)
-            }
-        }
+    }
+}
+
+/** 灵魂方舟：导出（电脑端 settings_panel.rs:7082-7246）。校验和还原等任务2 的接口。 */
+@Composable
+fun ArkScreen(vm: SettingsVm = viewModel()) {
+    val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
+    val export by vm.export.collectAsStateWithLifecycle()
+    val notice by vm.notice.collectAsStateWithLifecycle()
+    val err by vm.error.collectAsStateWithLifecycle()
+    val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) }
+    LaunchedEffect(Unit) { vm.refresh() }
+    LaunchedEffect(export) {
+        val r = export
+        if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("ark_page")) {
+        ErrorLine(err) { vm.dismissError() }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
         Section("导出（经系统文件选择器保存）") {
-            Text("只打包书房、账本、会话、hub、事件层；config/（密钥）永不出包。扫到任何密钥会整个拦下。", style = MaterialTheme.typography.bodySmall)
+            Text("只打包书房、账本、会话、hub、事件层；config/（密钥）永不出包。扫到任何密钥会整个拦下。", style = Soul.type.caption)
             Button(onClick = { vm.export() }, modifier = Modifier.testTag("export_button")) { Text("导出") }
             export?.let { r ->
                 if (r.blocked.isNotEmpty()) {
                     Text(
                         "导出被拦下：在 ${r.blocked.size} 处发现疑似密钥，一个字节都没写。\n" +
                             r.blocked.take(8).joinToString("\n") { "· ${displayRef(it.location, ledgerName)}（${it.kind}）" },
-                        color = MaterialTheme.colorScheme.error,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = Soul.type.caption.copy(color = Soul.palette.err),
                         modifier = Modifier.testTag("export_blocked"),
                     )
                 }
             }
         }
+    }
+}
+
+/** 关于与诊断：版本和能力清单。 */
+@Composable
+fun AboutScreen(vm: SettingsVm = viewModel()) {
+    val caps by vm.caps.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.refresh() }
+    val p = Soul.palette
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("about_page")) {
+        Section("版本") {
+            Text("AgentSoul 手机端 ${dev.agentsoul.mobile.BuildConfig.VERSION_NAME}" + if (dev.agentsoul.mobile.BuildConfig.DEBUG) "（调试版）" else "", style = Soul.type.body)
+        }
         caps?.let { c ->
             Section("能力清单") {
                 c.items.forEach { cap ->
-                    Text((if (cap.available) "✓ " else "✗ ") + cap.name + (cap.why?.let { "：$it" } ?: ""), style = MaterialTheme.typography.bodySmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        dev.agentsoul.mobile.ui.components.Dot(if (cap.available) p.ok else p.textMuted)
+                        Text(" " + cap.name + (cap.why?.let { "：$it" } ?: ""), style = Soul.type.caption)
+                    }
                 }
-            }
-        }
-        onOpenDevTools?.let { open ->
-            Section("开发者工具（只在调试版里有）") {
-                Text("引擎身份、调试错误、压力写入、让密钥失效等。", style = MaterialTheme.typography.bodySmall)
-                OutlinedButton(onClick = open, modifier = Modifier.testTag("open_devtools")) { Text("打开开发者工具") }
             }
         }
     }

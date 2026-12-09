@@ -276,8 +276,10 @@ class UiFlowTest {
         send("我的 key 是 sk-test-FAKE-0123456789abcdefEXAMPLE")
         waitText("收到。")
         rule.onNodeWithTag("tab_settings").performClick()
+        // 导出在「设置 → 灵魂方舟」二级页里；设置首页是可滚动的长列，入口可能在屏幕外，先滚过去再点
+        waitTag("open_ark")
+        rule.onNodeWithTag("open_ark").performScrollTo().performClick()
         waitTag("export_button")
-        // 设置页是可滚动的长列：按钮可能在屏幕外，先滚过去再点
         rule.onNodeWithTag("export_button").performScrollTo().performClick()
         rule.waitUntil(30_000) { exists("export_blocked") || exists("error_text") }
         assertTrue("导出没有被拦下：${textOf("error_text")}", exists("export_blocked"))
@@ -424,6 +426,56 @@ class UiFlowTest {
         rule.onAllNodes(hasTestTag("tool_group_toggle")).onFirst().performClick()
         waitTag("tool_row")
         waitText("ask_user")
+    }
+
+    /**
+     * 排队发送（PARITY-PLAN 拍板 2）：生成中明确点「排队」才进队列；上一轮 Completed 自动发队首；
+     * 用户自己停下（Cancelled）不自动发，队列扣住并给「发送队首」。
+     */
+    @Test
+    fun l_queueSendOnlyAfterCompleted() {
+        ensureOnboarded()
+        // 正常结束 → 自动发队首
+        llm.text("慢慢讲".repeat(30), chunks = 30, delayMs = 100)
+        llm.text("队列里的那条收到了")
+        send("先讲个长的")
+        waitTag("chat_stop")
+        rule.onNodeWithTag("chat_input").performTextInput("排队的问题")
+        rule.onNodeWithTag("chat_queue").performClick()
+        waitTag("chat_queue_strip")
+        waitText("队列里的那条收到了", 60_000)
+        rule.waitUntil(15_000) { !exists("chat_queue_strip") }
+
+        // 用户自己停下 → 不自动发，扣住
+        llm.text("又一个很长的回答".repeat(30), chunks = 40, delayMs = 150)
+        send("再讲个长的")
+        waitTag("chat_stop")
+        rule.onNodeWithTag("chat_input").performTextInput("不该自动发出去")
+        rule.onNodeWithTag("chat_queue").performClick()
+        waitTag("chat_queue_strip")
+        rule.onNodeWithTag("chat_stop").performClick()
+        waitTag("chat_queue_send_head")
+        waitText("上一轮没有正常结束")
+        assertTrue("被扣住的队列不应自动发出", llm.bodies.none { it.contains("不该自动发出去") })
+        rule.onNodeWithTag("chat_queue_clear").performClick()
+        rule.waitUntil(15_000) { !exists("chat_queue_strip") }
+    }
+
+    /** 设置首页分组，各二级页能进能回：灵魂机制（自主开关、续接）、灵魂方舟、关于与诊断。 */
+    @Test
+    fun m_settingsSubPages() {
+        ensureOnboarded()
+        rule.onNodeWithTag("tab_settings").performClick()
+        listOf("open_soul" to "autonomy_switch", "open_ark" to "export_button", "open_about" to "about_page").forEach { (entry, inside) ->
+            waitTag(entry)
+            rule.onNodeWithTag(entry).performScrollTo().performClick()
+            waitTag(inside)
+            rule.onNodeWithTag("sub_back").performClick()
+            waitTag("open_appearance")
+        }
+        rule.onNodeWithTag("open_soul").performScrollTo().performClick()
+        waitTag("soul_page")
+        waitText("既视感续接")
     }
 
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
