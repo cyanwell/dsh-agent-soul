@@ -358,6 +358,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val sid = _ui.value.current ?: return@io
             // 只有「这个会话」有回合在跟着才算插话；别的会话的回合不算（切会话后不能插进原来那个会话）
             if (followFor(sid) != null) {
+                // 收尾阶段（Finishing）引擎已经排空过插话，再插会被丢：当作「排队」，沿用队列语义
+                // （本轮 Completed 自动发；其他结束状态扣住并提示「上一轮没有正常结束」）
+                if (_turn.value?.state == dev.agentsoul.mobile.core.TurnState.Finishing && _turn.value?.finished == null) {
+                    enqueue(t)
+                    return@io
+                }
+                // 插话失败（NotFound、收尾时关闭插话通道的新错误等 SoulException）都把原文还回输入框
                 val ok = try {
                     withHandle(sid) { it.steer(t) }
                 } catch (e: SoulException) {
