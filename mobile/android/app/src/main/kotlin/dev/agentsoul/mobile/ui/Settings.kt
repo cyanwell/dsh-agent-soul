@@ -232,6 +232,7 @@ fun SettingsScreen(
     onOpenSoul: () -> Unit = {},
     onOpenNotify: () -> Unit = {},
     onOpenDesktop: () -> Unit = {},
+    onOpenFeedback: () -> Unit = {},
     onOpenArk: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
@@ -294,6 +295,7 @@ fun SettingsScreen(
         GroupLabel("关于")
         Section("") {
             EntryRow("关于与诊断", "版本、能力清单", "open_about", onOpenAbout)
+            EntryRow("反馈 / 提 Issue", "Bug、功能许愿、主题建议、使用疑问；本机脱敏后用浏览器提交", "open_feedback", onOpenFeedback)
             onOpenDevTools?.let { EntryRow("开发者工具（只在调试版里有）", "引擎身份、调试错误、压力写入、让密钥失效等", "open_devtools", it) }
         }
     }
