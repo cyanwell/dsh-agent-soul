@@ -335,10 +335,24 @@
 | `sessions`、`archivedSessions`、`activeTurns` | |
 | `context` | ContextVitals?：只有传了 `sessionId`、而且这个会话存在时才有 |
 | `huanqi` | HuanqiSettings：当前设置 |
-| `compactions`、`guardBreaks` | 本进程里自动压缩、手动换气、过程熔断各发生了几次；进程重启从 0 开始 |
+| `autoCompactions`、`manualCompactions`、`guardBreaks` | ULong：本进程里回合中自动压缩、手动换气、过程熔断各成功了几次；进程重启从 0 开始 |
 | `autonomyEnabled` | |
 | `lastDoctorAt` | String?：最近一次体检的时间（ISO 8601） |
 | `doctorFailed`、`doctorWarned`、`doctorPending` | 最近一次体检的计数；没体检过都是 0 |
+
+**`ToolLogSlice`**（偏移和长度都按字符计，不按字节）
+
+| 字段 | 说明 |
+|---|---|
+| `sessionId`、`seq` | |
+| `kind` | `tool_call`（读的是参数 JSON）或 `tool_result`（读的是结果原文） |
+| `toolName` | String? |
+| `offset` | 这一页从第几个字符开始（超出总长时夹到总长） |
+| `text` | 这一页的原文 |
+| `totalChars` | ULong：原文总字符数 |
+| `nextOffset` | ULong?：下一页从哪里开始；读完了是 `null` |
+
+**类型补充**：`HuanqiSettings` 的 `keepTailFrames` 是 UInt，`contextMaxTokens` 是 ULong，其余比例和水位都是 Double，开关是 Boolean。`VitalsView` 里的 `sessions`、`archivedSessions`、`activeTurns` 和三个体检计数是 UInt，`uptimeSecs` 是 ULong。
 
 **设置窗里不适用、没有放出来的项**
 - `stallThreshold`、`containmentMin`、退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主。

@@ -610,3 +610,185 @@ async fn protocol_thinking_payload_is_passed_back() {
     assert!(reasoning_contents(&reqs[1]).is_empty());
     assert!(frames(&h).iter().all(|f| !f.fields.contains_key("__thinking")), "不落盘");
 }
+
+/// 测试用的 read_file：按 path 返回 60 行长文本（不碰工作区）。
+struct LongRead;
+impl Tool for LongRead {
+    fn name(&self) -> &'static str {
+        "read_file"
+    }
+    fn description(&self) -> &'static str {
+        "测试用：返回长文本"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"path": {"type": "string"}}})
+    }
+    fn level(&self) -> Level {
+        Level::L1
+    }
+    fn parallel_safe(&self, _: &Value) -> bool {
+        true
+    }
+    fn run<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { ToolOutput::ok(long_body(args["path"].as_str().unwrap_or("?"))) })
+    }
+}
+
+/// 测试用的 tool_log_read（同事那边的真工具还没合进来，这里只要名字在表里）。
+struct FakeLogRead;
+impl Tool for FakeLogRead {
+    fn name(&self) -> &'static str {
+        "tool_log_read"
+    }
+    fn description(&self) -> &'static str {
+        "测试用"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type": "object", "properties": {"ptr": {"type": "string"}}})
+    }
+    fn level(&self) -> Level {
+        Level::L1
+    }
+    fn run<'a>(&'a self, _args: &'a Value, _ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move { ToolOutput::ok("原文") })
+    }
+}
+
+fn long_body(path: &str) -> String {
+    (1..=60).map(|i| format!("{path} 第 {i} 行：这是一段足够长的文件正文，折叠才划算。")).collect::<Vec<_>>().join("\n")
+}
+
+fn fold_registry() -> ToolRegistry {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(LongRead));
+    reg.register(Arc::new(FakeLogRead));
+    reg
+}
+
+fn tool_msg<'a>(req: &'a LlmRequest, call_id: &str) -> &'a str {
+    req.messages.iter().find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id).and_then(|m| m["content"].as_str()).unwrap()
+}
+
+/// turn-fold：过往回合的工具结果在报文里折成「摘要 + 门牌」，当前回合给原文；帧不变；manual 里有回查协议。
+#[tokio::test]
+async fn turn_fold_folds_past_turn_results_only() {
+    let h = harness_with(
+        ScriptedLlm::new([
+            Script::tools(vec![call("c1", "read_file", json!({"path": "a.md"}))]),
+            Script::text("读完了"),
+            Script::tools(vec![call("c2", "read_file", json!({"path": "b.md"}))]),
+            Script::text("也读完了"),
+        ]),
+        fold_registry(),
+        vec![],
+        LoopConfig::default(),
+        false,
+    );
+    h.lp.run(TurnInput::user(&h.sid, "读 a"), &io(&h), &CancellationToken::new()).await;
+    h.lp.run(TurnInput::user(&h.sid, "读 b"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    assert_eq!(tool_msg(&reqs[1], "c1"), long_body("a.md"), "当前回合给原文");
+    let c1_seq = frames(&h).iter().find(|f| f.kind == "tool_result" && f.str_field("callId") == Some("c1")).unwrap().seq;
+    for r in [&reqs[2], &reqs[3]] {
+        let folded = tool_msg(r, "c1");
+        assert!(folded.starts_with(&format!("[TOOL_REF v4log:{}#seq={c1_seq} | read_file | ok | ", h.sid)), "{folded}");
+        assert!(folded.contains("\ntarget: path=\"a.md\"\ndigest: a.md L1-60 (60L, "), "{folded}");
+    }
+    assert_eq!(tool_msg(&reqs[3], "c2"), long_body("b.md"), "新回合自己的结果给原文");
+    let manual = reqs[0].messages[0]["content"].as_str().unwrap();
+    assert!(manual.contains("【折叠工具回查协议】") && manual.contains("`tool_log_read`") && manual.contains("`ptr`"), "{manual}");
+    // 帧原样
+    let res: Vec<String> = frames(&h).iter().filter(|f| f.kind == "tool_result").map(|f| f.str_field("content").unwrap().to_string()).collect();
+    assert_eq!(res, [long_body("a.md"), long_body("b.md")]);
+}
+
+/// 热更新：set_config 之后下一个回合生效（这里关掉 turn-fold、限 1 步）；config() 是快照。
+#[tokio::test]
+async fn set_config_applies_from_next_turn() {
+    let h = harness_with(
+        ScriptedLlm::new([
+            Script::tools(vec![call("c1", "read_file", json!({"path": "a.md"}))]),
+            Script::text("读完了"),
+            Script::text("二"),
+            Script::tools(vec![call("c3", "read_file", json!({"path": "c.md"}))]),
+        ]),
+        fold_registry(),
+        vec![],
+        LoopConfig::default(),
+        false,
+    );
+    assert!(h.lp.config().turn_fold && h.lp.config().process_guard);
+    assert_eq!((h.lp.config().compact_ratio, h.lp.config().watermarks), (0.5, crate::agent::window::Watermarks::default()));
+    h.lp.run(TurnInput::user(&h.sid, "读 a"), &io(&h), &CancellationToken::new()).await;
+    h.lp.set_config(LoopConfig { turn_fold: false, max_steps: 1, ..h.lp.config() });
+    assert!(!h.lp.config().turn_fold);
+    h.lp.run(TurnInput::user(&h.sid, "二"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(tool_msg(&h.llm.requests()[2], "c1"), long_body("a.md"), "关掉 turn-fold 后过往结果原文发送");
+    let r = h.lp.run(TurnInput::user(&h.sid, "三"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::StepLimit, 1), "max_steps 也是下一回合生效");
+}
+
+fn repeating_reasoning() -> Script {
+    Script::ReasoningChunks {
+        chunks: vec!["好的，我现在开始写这个文件。".to_string(); 300],
+        reply: LlmReply { text: "不该落下的正文".into(), tool_calls: vec![call("x", "list_dir", json!({}))], ..Default::default() },
+    }
+}
+
+/// 过程熔断：推理大段复读 → 掐断请求，回合 LoopFused；落半截 assistant 与 huanqi-break 事件；开着自动压缩就压一次。
+#[tokio::test]
+async fn process_guard_breaks_repeating_reasoning() {
+    let cfg = LoopConfig { keep_tail_frames: 2, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 3, 50).await;
+    h.llm.push(repeating_reasoning());
+    let io = io(&h);
+    let r = h.lp.run(TurnInput::user(&h.sid, "写文件"), &io, &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.starts_with("换气过程熔断") && reason.contains("重复 n-gram")), "{:?}", r.outcome);
+    let fs = frames(&h);
+    let ev = fs.iter().find(|f| f.sub_kind() == Some("huanqi-break")).expect("有 huanqi-break 事件帧");
+    assert_eq!(ev.fields["step"], 1);
+    assert!(ev.str_field("reason").unwrap().starts_with("尾部 "));
+    assert!(ev.fields["chars"].as_u64().unwrap() >= 260 && ev.fields["tailSpan"].as_u64().unwrap() >= 260);
+    assert!(ev.fields["repeatRatio"].as_f64().unwrap() >= 0.85);
+    // 半截输出落成 assistant 帧：思考被掐在半路，正文和工具调用都没有
+    let full = "好的，我现在开始写这个文件。".repeat(300);
+    let a = fs.iter().rev().find(|f| f.kind == "assistant").unwrap();
+    let partial = a.str_field("reasoning").unwrap();
+    assert!(!partial.is_empty() && partial.len() < full.len() / 2, "请求被立刻取消，没等它推完");
+    assert_eq!(a.text(), "");
+    assert!(!io.text.lock().unwrap().contains("不该落下"));
+    assert!(fs.iter().all(|f| f.kind != "tool_call"));
+    let cps = checkpoints(&h);
+    assert_eq!(cps.last().and_then(|c| c.str_field("reason")), Some("huanqi-break"), "规则版压缩一次");
+    assert_eq!(h.lp.stats(), crate::agent::LoopStats { auto_compactions: 0, guard_breaks: 1 });
+}
+
+/// 关掉自动压缩：照样熔断，但不压；关掉过程熔断：回合照常走完。
+#[tokio::test]
+async fn process_guard_respects_switches() {
+    let cfg = LoopConfig { keep_tail_frames: 2, auto_compact: false, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 3, 50).await;
+    h.llm.push(repeating_reasoning());
+    let r = h.lp.run(TurnInput::user(&h.sid, "写"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(r.outcome, Outcome::LoopFused { .. }));
+    assert!(checkpoints(&h).is_empty());
+    assert_eq!(h.lp.stats().guard_breaks, 1);
+
+    let h = harness_with(ScriptedLlm::new([repeating_reasoning(), Script::text("好")]), ToolRegistry::standard(), vec![], LoopConfig { process_guard: false, ..Default::default() }, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "写"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::Completed);
+    assert_eq!(h.lp.stats().guard_breaks, 0);
+    assert!(frames(&h).iter().all(|f| f.sub_kind() != Some("huanqi-break")));
+}
+
+/// 模型照抄过往回合的折叠占位符去写文件：执行前就拒绝，不落到磁盘。
+#[tokio::test]
+async fn folded_arg_placeholder_is_rejected() {
+    let ph = "[FOLDED_ARG: 1,234 chars / 40 lines | 40 lines | ref=v4log:s#seq=3:args.content]";
+    let h = harness(ScriptedLlm::new([Script::tools(vec![call("w", "write_file", json!({"path": "a.md", "content": ph}))]), Script::text("好")]));
+    h.lp.run(TurnInput::user(&h.sid, "写"), &io(&h), &CancellationToken::new()).await;
+    let res = frames(&h).into_iter().find(|f| f.kind == "tool_result").unwrap();
+    assert!(res.str_field("content").unwrap().contains("检测到历史入参折叠占位符（args.content）"), "{res:?}");
+}

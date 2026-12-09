@@ -126,6 +126,9 @@ pub enum Script {
     Fail(LlmFailure),
     /// 一直等到被取消（模拟请求发出后卡住）。
     Hang,
+    /// 推理分块推送（模拟流式思考）：每推一块前看一次取消，被取消就立刻报 `Cancelled`，后面的块不再推；
+    /// 推完后照 `Reply` 推正文。`reply.reasoning` 为空时回复里的思考就是各块拼起来。
+    ReasoningChunks { chunks: Vec<String>, reply: LlmReply },
 }
 
 impl Script {
@@ -220,37 +223,49 @@ impl LlmBackend for ScriptedLlm {
             self.requests.lock().unwrap_or_else(|p| p.into_inner()).push(req.clone());
             let step = self.queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
             let step = step.or_else(|| self.fallback.clone()).unwrap_or_else(|| Script::text("（脚本用完了）"));
-            match step {
-                Script::Fail(f) => Err(f),
+            let (reply, delay_ms, chunks) = match step {
+                Script::Fail(f) => return Err(f),
                 Script::Hang => {
                     cancel.cancelled().await;
-                    Err(LlmFailure::Cancelled)
+                    return Err(LlmFailure::Cancelled);
                 }
                 Script::Reply { reply, delay_ms } => {
-                    if !reply.reasoning.is_empty() {
-                        on_delta(LlmDelta::Reasoning(reply.reasoning.clone()));
-                    }
-                    // 文本分两块推出来，模拟流式
-                    let chars: Vec<char> = reply.text.chars().collect();
-                    let mid = chars.len() / 2;
-                    for part in [&chars[..mid], &chars[mid..]] {
-                        if part.is_empty() {
-                            continue;
-                        }
-                        if delay_ms > 0 {
-                            tokio::select! {
-                                _ = cancel.cancelled() => return Err(LlmFailure::Cancelled),
-                                _ = tokio::time::sleep(Duration::from_millis(delay_ms / 2)) => {}
-                            }
-                        }
-                        on_delta(LlmDelta::Text(part.iter().collect()));
-                    }
-                    if cancel.is_cancelled() {
-                        return Err(LlmFailure::Cancelled);
-                    }
-                    Ok(reply)
+                    let chunks = if reply.reasoning.is_empty() { vec![] } else { vec![reply.reasoning.clone()] };
+                    (reply, delay_ms, chunks)
                 }
+                Script::ReasoningChunks { chunks, mut reply } => {
+                    if reply.reasoning.is_empty() {
+                        reply.reasoning = chunks.concat();
+                    }
+                    (reply, 0, chunks)
+                }
+            };
+            // 思考逐块推，每块前看一次取消（被过程熔断掐断时后面的块不再推）
+            for c in chunks {
+                if cancel.is_cancelled() {
+                    return Err(LlmFailure::Cancelled);
+                }
+                on_delta(LlmDelta::Reasoning(c));
             }
+            // 文本分两块推出来，模拟流式
+            let chars: Vec<char> = reply.text.chars().collect();
+            let mid = chars.len() / 2;
+            for part in [&chars[..mid], &chars[mid..]] {
+                if part.is_empty() {
+                    continue;
+                }
+                if delay_ms > 0 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(LlmFailure::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms / 2)) => {}
+                    }
+                }
+                on_delta(LlmDelta::Text(part.iter().collect()));
+            }
+            if cancel.is_cancelled() {
+                return Err(LlmFailure::Cancelled);
+            }
+            Ok(reply)
         })
     }
 }

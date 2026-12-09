@@ -268,13 +268,13 @@ mod tests {
         assert_eq!(
             names,
             [
-                "ask_user", "edit_file", "glob", "grep", "list_dir", "read_file", "read_file_range", "soul_health", "soul_ledger",
-                "soul_ledger_append", "todo_read", "todo_write", "write_file"
+                "ask_user", "edit_file", "glob", "grep", "list_dir", "patch_file", "read_file", "read_file_range", "soul_echo_search",
+                "soul_health", "soul_ledger", "soul_ledger_append", "todo_read", "todo_write", "tool_log_read", "write_file"
             ]
         );
         for n in &names {
             let t = reg.get(n).unwrap();
-            let expect = if ["write_file", "edit_file", "soul_ledger_append"].contains(n) { Level::L2 } else { Level::L1 };
+            let expect = if ["write_file", "edit_file", "patch_file", "soul_ledger_append"].contains(n) { Level::L2 } else { Level::L1 };
             assert_eq!(t.level(), expect, "{n}");
         }
         // 放行上限

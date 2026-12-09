@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use soul_core::agent::{AgentLoop, ContextSample, LoopConfig, SystemPrompt};
+use soul_core::agent::{AgentLoop, ContextSample, SystemPrompt};
 use soul_core::capability::TicketGate;
 use soul_core::ledger::{AppendRequest, Ledger, LedgerEntry, SeedInfo};
 use soul_core::session::SessionStore;
@@ -83,6 +83,12 @@ pub(crate) struct Inner {
     pub(crate) s8_busy: Mutex<HashMap<String, CancellationToken>>,
     /// 正在手动换气（`compact_session`）的会话：这期间不开新回合、不归档删除（FFI 10）。
     pub(crate) compacting: Mutex<std::collections::HashSet<String>>,
+    /// 引擎打开的时刻（VITAL 的 uptime，FFI 11）。
+    pub(crate) opened_at: std::time::Instant,
+    /// 本进程里手动换气成功的次数（VITAL，FFI 11）。
+    pub(crate) manual_compactions: AtomicU64,
+    /// 最近一次体检的时间和计数（VITAL，FFI 11）。
+    pub(crate) last_doctor: Mutex<Option<(String, CheckCounts)>>,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
 }
@@ -356,7 +362,8 @@ impl SoulEngine {
             tickets.clone(),
             // 先给一份；之后每个回合开头由 Inner::refresh_persona 重读
             SystemPrompt { persona: crate::turns::persona(&paths, crate::appcfg::DEFAULT_LEDGER_NAME), index: String::new() },
-            LoopConfig::default(),
+            // 换气设置（FFI 11）：读 config/harness.json，没有就用默认值
+            crate::harness::loop_config_from_disk(&paths),
         ));
 
         let archive = Arc::new(SessionStore::archive(paths.clone()));
@@ -385,6 +392,9 @@ impl SoulEngine {
             platform: Mutex::new(PlatformStatus::default()),
             s8_busy: Mutex::new(HashMap::new()),
             compacting: Mutex::new(std::collections::HashSet::new()),
+            opened_at: std::time::Instant::now(),
+            manual_compactions: AtomicU64::new(0),
+            last_doctor: Mutex::new(None),
             heartbeat_lock: tokio::sync::Mutex::new(()),
         };
         *inner.activity.lock().unwrap_or_else(|p| p.into_inner()) = crate::p4::load_activity(&inner.paths);
@@ -560,6 +570,7 @@ impl SoulEngine {
             }
             let report = report_view(doctor::run(&ctx, core_mode), &crate::appcfg::ledger_name(&inner));
             drop(ledger);
+            *inner.last_doctor.lock().unwrap_or_else(|p| p.into_inner()) = Some((report.at.clone(), report.counts.clone()));
             let ev = inner.events.clone();
             let pushed = report.clone();
             inner.dispatcher.post(move || {

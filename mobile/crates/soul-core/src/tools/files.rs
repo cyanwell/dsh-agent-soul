@@ -41,7 +41,7 @@ fn workspace(ctx: &ToolCtx<'_>) -> Result<PathBuf, ToolOutput> {
 }
 
 /// 解析工具参数里的路径；`.` 或不填表示工作区根。
-fn resolve(ctx: &ToolCtx<'_>, rel: Option<&str>, allow_root: bool) -> Result<(PathBuf, PathBuf), ToolOutput> {
+pub(crate) fn resolve(ctx: &ToolCtx<'_>, rel: Option<&str>, allow_root: bool) -> Result<(PathBuf, PathBuf), ToolOutput> {
     let root = workspace(ctx)?;
     let rel = rel.map(str::trim).unwrap_or("");
     if allow_root && (rel.is_empty() || rel == ".") {
@@ -51,7 +51,7 @@ fn resolve(ctx: &ToolCtx<'_>, rel: Option<&str>, allow_root: bool) -> Result<(Pa
     Ok((root, p))
 }
 
-fn rel_of(root: &Path, p: &Path) -> String {
+pub(crate) fn rel_of(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
@@ -178,7 +178,7 @@ impl Tool for ReadFileRange {
     }
 }
 
-fn write_inside(root: &Path, p: &Path, bytes: &[u8]) -> Result<(), ToolOutput> {
+pub(crate) fn write_inside(root: &Path, p: &Path, bytes: &[u8]) -> Result<(), ToolOutput> {
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent).map_err(|e| ToolOutput::fail(format!("建不了目录：{e}")))?;
         // 建完再核一次：途经的每一段都不许是符号链接（防止与外部并发换成链接）
@@ -441,7 +441,7 @@ impl Tool for Grep {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::agent::io::NullIo;
     use crate::agent::tail::NoteSink;
