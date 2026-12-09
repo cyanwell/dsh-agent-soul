@@ -1,0 +1,16 @@
+[package]
+name = "always-on-engine"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "AgentSoul v4 Phase 3.6 v2.1 Rust-First Always-On Proactive Intent State Machine Engine"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
