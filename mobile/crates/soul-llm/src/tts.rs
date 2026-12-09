@@ -217,6 +217,13 @@ pub fn percent_encode(s: &str) -> String {
     out
 }
 
+/// 带密钥的请求头：标成 sensitive，HTTP/2 不进头部压缩表（同 client.rs、probe.rs 的做法）。
+fn secret_hv(s: &str) -> Result<HeaderValue, TtsError> {
+    let mut v = hv(s)?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
 fn hv(s: &str) -> Result<HeaderValue, TtsError> {
     HeaderValue::from_str(s).map_err(|_| TtsError::new("TTS_NOT_CONFIGURED", "密钥或参数里有不能放进请求头的字符"))
 }
@@ -244,7 +251,7 @@ pub fn build_api_request(
 ) -> Result<RequestSpec, TtsError> {
     let (origin, mut path) = split_base(base_url)?;
     let bearer = |k: &str| -> Result<Vec<(HeaderName, HeaderValue)>, TtsError> {
-        if k.is_empty() { Ok(vec![]) } else { Ok(vec![(http::header::AUTHORIZATION, hv(&format!("Bearer {k}"))?)]) }
+        if k.is_empty() { Ok(vec![]) } else { Ok(vec![(http::header::AUTHORIZATION, secret_hv(&format!("Bearer {k}"))?)]) }
     };
     let ct_json = (http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     match provider {
@@ -311,7 +318,7 @@ pub fn build_api_request(
             };
             let mut headers = vec![ct_json, (http::header::ACCEPT, HeaderValue::from_static("application/json, audio/*;q=0.9"))];
             if !token.is_empty() {
-                headers.push((http::header::AUTHORIZATION, hv(&format!("Bearer;{token}"))?));
+                headers.push((http::header::AUTHORIZATION, secret_hv(&format!("Bearer;{token}"))?));
             }
             let voice_type = if voice.is_empty() { "zh_female_cancan_mars_bigtts" } else { voice };
             let body = json_body(serde_json::json!({
@@ -429,8 +436,8 @@ pub fn build_breezeblue_request(
     let headers = vec![
         (http::header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
         (http::header::ACCEPT, HeaderValue::from_static("audio/mpeg, audio/*;q=0.9")),
-        (HeaderName::from_static("xi-api-key"), hv(key)?),
-        (http::header::AUTHORIZATION, hv(&format!("Bearer {key}"))?),
+        (HeaderName::from_static("xi-api-key"), secret_hv(key)?),
+        (http::header::AUTHORIZATION, secret_hv(&format!("Bearer {key}"))?),
     ];
     let body = json_body(serde_json::json!({
         "text": spoken,
@@ -704,6 +711,7 @@ mod tests {
         assert_eq!(body["input"], "你好");
         assert_eq!(header(&spec, "authorization"), Some(format!("Bearer {FAKE}").as_str()));
         assert!(!format!("{spec:?}").contains(FAKE), "Debug 输出不能带密钥");
+        assert!(spec.headers.iter().filter(|(k, _)| k == http::header::AUTHORIZATION).all(|(_, v)| v.is_sensitive()), "鉴权头要标 sensitive");
     }
 
     #[test]
@@ -760,6 +768,7 @@ mod tests {
         let spec = build_breezeblue_request("", &v, 0.5, 2.0, true, "**做完了** 见 https://x.example/a", FAKE).unwrap();
         assert_eq!(spec.url, "https://api.breeze.blue/v1/text-to-speech/zhVoice");
         assert_eq!(header(&spec, "xi-api-key"), Some(FAKE));
+        assert!(spec.headers.iter().filter(|(k, _)| k.as_str() == "xi-api-key" || k == http::header::AUTHORIZATION).all(|(_, v)| v.is_sensitive()));
         let b: serde_json::Value = serde_json::from_slice(&spec.body).unwrap();
         assert_eq!(b["text"], "做完了 见");
         assert_eq!(b["voice_settings"]["similarity_boost"], 1.0, "超范围收进 0..1");
