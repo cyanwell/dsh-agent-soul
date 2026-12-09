@@ -157,6 +157,27 @@ fn deepseek_v4_friendly_name(model_id: &str) -> String {
     parts.join(" ")
 }
 
+/// 只查预设表：先查所在供应商的预设，再查全部预设；都没有返回 None（不做名称推断）。
+/// 窗口解析要靠它区分「预设」和「默认」两种来源。
+pub fn lookup_preset_model(provider_id: &str, model_id: &str) -> Option<ModelInfo> {
+    let m_key = model_id.trim();
+    if m_key.is_empty() {
+        return None;
+    }
+    if let Some(p) = resolve_provider_preset(provider_id)
+        && let Some(exact) = p.models.iter().find(|m| m.id == m_key)
+    {
+        return Some(info_from(p.id.clone(), exact));
+    }
+    for p in presets() {
+        if let Some(hit) = p.models.iter().find(|m| m.id == m_key) {
+            let provider = if provider_id.is_empty() { p.id.clone() } else { provider_id.to_string() };
+            return Some(info_from(provider, hit));
+        }
+    }
+    None
+}
+
 /// 推断模型能力：先查所在供应商的预设，再查全部预设，最后按名称关键词给保守的猜测（不猜图片支持）。
 pub fn resolve_static_model_info(provider_id: &str, model_id: &str) -> ModelInfo {
     static V4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)deepseek[-_/]?(?:v4|flash)").expect("合法正则"));
@@ -171,18 +192,8 @@ pub fn resolve_static_model_info(provider_id: &str, model_id: &str) -> ModelInfo
         LazyLock::new(|| Regex::new(r"(?i)(?:deepseek|claude|gpt-4|gpt-5|o1|o3|o4|gemini|kimi|qwen|glm)").expect("合法正则"));
 
     let m_key = model_id.trim();
-    if !m_key.is_empty() {
-        if let Some(p) = resolve_provider_preset(provider_id)
-            && let Some(exact) = p.models.iter().find(|m| m.id == m_key)
-        {
-            return info_from(p.id.clone(), exact);
-        }
-        for p in presets() {
-            if let Some(hit) = p.models.iter().find(|m| m.id == m_key) {
-                let provider = if provider_id.is_empty() { p.id.clone() } else { provider_id.to_string() };
-                return info_from(provider, hit);
-            }
-        }
+    if let Some(hit) = lookup_preset_model(provider_id, model_id) {
+        return hit;
     }
     let low = m_key.to_lowercase();
     let is_v4 = V4.is_match(&low);

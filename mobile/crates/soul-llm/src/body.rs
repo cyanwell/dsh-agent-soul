@@ -286,9 +286,27 @@ pub fn build_openai_body(req: &ChatRequest, prof: &Profile, stream: bool, strict
     wire
 }
 
-/// 请求体里还剩哪些可剥离的扩展字段。
+/// 请求体里还剩哪些可剥离的扩展字段（含消息里轮内回传的 `reasoning_content`）。
 pub(crate) fn has_extensions(body: &Value) -> bool {
-    ["stream_options", "thinking", "prompt_cache_key", "reasoning_effort"].iter().any(|k| body.get(*k).is_some())
+    ["stream_options", "thinking", "prompt_cache_key", "reasoning_effort"].iter().any(|k| body.get(*k).is_some()) || has_reasoning_content(body)
+}
+
+/// 消息里有没有轮内回传的思考（`reasoning_content`）。
+pub(crate) fn has_reasoning_content(body: &Value) -> bool {
+    body.get("messages").and_then(Value::as_array).is_some_and(|ms| ms.iter().any(|m| m.get("reasoning_content").is_some()))
+}
+
+/// 去掉全部消息里的 `reasoning_content`（不认这个字段的网关报 400 时用，同电脑端 `stripReasoningContent`）。
+pub(crate) fn strip_reasoning_content(body: &mut Value) -> bool {
+    let mut stripped = false;
+    if let Some(ms) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for m in ms {
+            if let Some(o) = m.as_object_mut() {
+                stripped |= o.remove("reasoning_content").is_some();
+            }
+        }
+    }
+    stripped
 }
 
 #[cfg(test)]

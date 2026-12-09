@@ -325,6 +325,15 @@ impl SoulEngine {
             return Err(SoulError::invalid("EMPTY", "text", "消息不能为空"));
         }
         // 图片：最多 6 张、单张 4MB、合计 12MB，只收 png / jpeg / gif / webp（看文件头），照仓库 base64 内联进帧
+        // 图片门禁（FFI 8）：当前模型不收图片就不开回合，由 Rust 判定，不靠界面
+        if !input.images.is_empty() && !self.current_supports_vision() {
+            let (p, m) = self.inner.llm.current_model();
+            return Err(SoulError::invalid(
+                "MODEL_NO_VISION",
+                "images",
+                format!("当前模型 {p}/{m} 不收图片；可以换一个能看图的模型，或者在模型设置里打开图片识别"),
+            ));
+        }
         let raw: Vec<(String, Vec<u8>)> = input.images.into_iter().map(|i| (i.media_type, i.bytes)).collect();
         let images = soul_core::session::images::to_frame_images(&raw, |b| BASE64.encode(b))
             .map_err(|e| SoulError::invalid("INVALID_IMAGE", "images", e.0))?;

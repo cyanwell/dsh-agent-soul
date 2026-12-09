@@ -7,7 +7,8 @@
 //! - [`backend`]：对 LLM 的唯一依赖（trait）与脚本化的模拟 LLM；
 //! - [`io`]：回合与界面之间的接口；
 //! - [`turn`]：中断与「发出后结果不明」的判定、处理记录；
-//! - [`run`]：回合循环本身。
+//! - [`run`]：回合循环本身；
+//! - [`window`]：按模型窗口算预算与水位（FFI 8）。
 
 pub mod backend;
 pub mod budget;
@@ -17,8 +18,9 @@ pub mod run;
 pub mod runtime_tail;
 pub mod tail;
 pub mod turn;
+pub mod window;
 
-pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, ToolCallReq};
+pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
 pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, ToolNote, ToolPhase, TurnIo};
 pub use run::{AgentLoop, ContextSample, LoopConfig, Outcome, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};
