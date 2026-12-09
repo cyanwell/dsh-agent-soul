@@ -16,7 +16,7 @@ const LEGACY_THEME_KEY = 'as-theme';
 const RECENT_KEY = 'as-theme-recent-v1';
 const STYLE_EL_ID = 'as-theme-vars';
 
-const SURFACE_STYLES = new Set(['glass', 'chamfer', 'double-rim', 'paper', 'bookmark']);
+const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark']);
 const MOTION_MODES = new Set(['rich', 'normal', 'reduced', 'zen']);
 
 // ── Color & WCAG Utilities ──────────────────────────────────────────────────
@@ -835,7 +835,7 @@ function sanitizeOverrides(raw) {
   if (typeof raw.accentColor === 'string' && parseColorToRgb(raw.accentColor)) {
     out.accentColor = rgbToHex(parseColorToRgb(raw.accentColor));
   }
-  const rawStyle = raw.surfaceStyle === 'liquid-glass' ? 'glass' : raw.surfaceStyle;
+  const rawStyle = raw.surfaceStyle;
   if (typeof rawStyle === 'string' && SURFACE_STYLES.has(rawStyle)) {
     out.surfaceStyle = rawStyle;
   }
@@ -941,7 +941,6 @@ function normalizeTheme(raw) {
     ...(rawSf.doubleRimInsetPx != null ? { doubleBorderInset: Number(rawSf.doubleRimInsetPx) } : {}),
     ...(rawSf.noiseAmount != null ? { noiseOpacity: Number(rawSf.noiseAmount) } : {}),
   };
-  if (surface.style === 'liquid-glass') surface.style = 'glass';
   if (!SURFACE_STYLES.has(surface.style)) surface.style = colorScheme === 'light' ? 'paper' : 'glass';
 
   const backdrop = { ...base.backdrop, ...(raw.backdrop || {}) };

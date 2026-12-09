@@ -2302,12 +2302,38 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
-        let path = format!("/api/aurabot/rust/api/logs?limit={}", limit.clamp(10, 200));
+        let path = format!("/api/aurabot/rust/api/logs?limit={}", limit.clamp(10, 300));
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::GET,
                 &path,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustLogs(res));
+        });
+    }
+
+    /// 清空 Rust AuraBot 持久化运行日志并立刻拉回最新列表（`POST /api/aurabot/rust/api/logs/clear`）。
+    pub fn clear_aurabot_rust_logs(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let _ = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/logs/clear",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(6),
+            )
+            .await;
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/logs?limit=160",
                 None,
                 Duration::from_secs(6),
             )

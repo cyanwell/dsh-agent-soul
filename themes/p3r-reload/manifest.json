@@ -1,0 +1,115 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "p3r-reload",
+  "codeNum": "C1",
+  "name": "午夜电青 · P3R Reload",
+  "shortLabel": "P3R电青",
+  "subtitle": "Persona 3 Reload 深钴午夜 · 冰电青高能切角 · 绯红战术印记",
+  "description": "改编自社区开源作品 AgentSoul // P3R Reload（MIT License）：以极深钴蓝午夜为基底，结合高能冰电青主色、星穹紫辅色、午夜绯红印记与 45° 战术斜切装甲工艺，配套轻量 WebP 鲸禾总攻击背景；完整 18 张 4K 无损壁纸包与独立 Tauri 动态壁纸包通过 externalAssets 外置分发。",
+  "author": "AgentSoul P3R Reload Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "p3r",
+    "p3r_reload",
+    "persona3",
+    "reload"
+  ],
+  "tags": [
+    "dark",
+    "community",
+    "p3r",
+    "chamfer",
+    "cobalt",
+    "cyan"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#030714",
+      "canvas": "#050C1F",
+      "card": "#081538",
+      "elevated": "#0E245E",
+      "input": "#061029",
+      "code": "#040A1A",
+      "glass": "rgba(8, 21, 56, 0.78)",
+      "glassStrong": "rgba(8, 21, 56, 0.90)"
+    },
+    "text": {
+      "primary": "#F5FAFF",
+      "secondary": "#B6D8FA",
+      "muted": "#7DA8DC",
+      "code": "#E6F4FF"
+    },
+    "accent": {
+      "primary": "#49E6FF",
+      "secondary": "#9A85FF",
+      "highlight": "#7AF0FF",
+      "warm": "#FF6B9E",
+      "gradient": "linear-gradient(125deg, #49E6FF 0%, #38A8FF 48%, #9A85FF 100%)",
+      "glow": "rgba(73, 230, 255, 0.44)"
+    },
+    "semantic": {
+      "ok": "#3BE8B0",
+      "warn": "#FFBE55",
+      "err": "#FF6384",
+      "info": "#49E6FF"
+    },
+    "border": {
+      "subtle": "rgba(73, 230, 255, 0.20)",
+      "default": "#1C3F82",
+      "glow": "rgba(73, 230, 255, 0.62)",
+      "specular": "#DDF9FF"
+    },
+    "decor": {
+      "seal": "#E11D48",
+      "bookmarkPrimary": "#49E6FF",
+      "bookmarkSecondary": "#F54BA6",
+      "doubleRim": null,
+      "auroraSweep": "linear-gradient(115deg, rgba(73, 230, 255, 0.24) 0%, rgba(154, 133, 255, 0.26) 54%, rgba(245, 75, 166, 0.22) 100%)"
+    }
+  },
+  "surface": {
+    "style": "chamfer",
+    "radiusPx": 2,
+    "glassBlurPx": 14,
+    "borderWidthPx": 1.2,
+    "chamferPx": 10,
+    "chamferCorners": [0, 12, 0, 12],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.025,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "image",
+    "image": "backdrop.webp",
+    "fallbackAsset": "/assets/bg-whale-abyss.jpg",
+    "opacity": 0.36,
+    "scrim": "linear-gradient(180deg, rgba(5, 12, 31, 0.48) 0%, rgba(5, 12, 31, 0.72) 52%, rgba(3, 7, 20, 0.90) 100%)",
+    "ambient": "radial-gradient(circle at 18% 16%, rgba(73, 230, 255, 0.16), transparent 46%), radial-gradient(circle at 82% 80%, rgba(130, 104, 255, 0.16), transparent 50%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "deepseek-whale",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {
+    "wallpapers4k": {
+      "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
+      "description": "18张 4K 无损原画壁纸包（9张 2160x3240 初始负空间立绘 + 9张 3840x2160 总攻击 4K 壁纸），请安装至用户数据目录 themes/p3r-reload/wallpapers/ 或从社区 Release 下载",
+      "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
+      "sizeBytes": 79457721
+    },
+    "standaloneWallpaperApp": {
+      "filename": "AgentSoul-P3R-Reload-GitHub.zip",
+      "description": "独立 Tauri v2 + 9 位 AI 娘动态桌面壁纸源码与扩展包（MIT License，源码构建前请以环境变量覆盖本地路径）",
+      "sha256": "8a900d32b415c427e3e7ee06795ca4e9efbe5b643061daff7eaf4c48df6fa4de",
+      "sizeBytes": 37160843
+    }
+  }
+}

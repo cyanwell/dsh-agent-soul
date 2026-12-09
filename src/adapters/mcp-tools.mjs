@@ -365,7 +365,8 @@ async function runEchoTool(name, args) {
   }
   try {
     if (name === 'soul_echo_stats') {
-      const r = st.echoStats();
+      const deep = args && args.deep === true;
+      const r = st.echoStats({ fast: !deep, deep });
       return JSON.stringify(Object.assign({ ok: r.ok === true, db: dbPath, readonly: true }, r), null, 2);
     }
 
@@ -820,10 +821,18 @@ export const TOOLS = [
   },
   {
     name: 'soul_echo_stats',
-    description: 'ECHO 派生索引的状态：每个来源（路径/版本/namespace/代次/state/游标）+ words/summaries 与两张 FTS 的计数与对齐，'
-      + '以及构建审计（echo_source_builds 只追加、一代一行）是否自洽。'
+    description: 'ECHO 派生索引的状态：每个来源（路径/版本/namespace/代次/state/游标）+ words/summaries 计数与对齐，'
+      + '以及构建审计是否自洽。默认走毫秒级快速统计（不触发 FTS5 全表扫描）；如需逐源逐行与孤儿 FTS 深度体检，请传 deep: true。'
       + '★ 库没有 v9 表时回 available:false + ECHO_INDEX_MISSING（不抛、不冒充「0 条」）。',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deep: {
+          type: 'boolean',
+          description: '可选：true 时执行完整 FTS 逐源对齐与孤儿行深度校验（GB 级大库可能耗时数十秒）；默认 false 走毫秒级快速统计。',
+        },
+      },
+    },
   },
   {
     name: 'soul_self',

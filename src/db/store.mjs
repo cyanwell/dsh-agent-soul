@@ -689,7 +689,131 @@ function echoSearchIn(db, query, options, validatedIndex) {
 //     aligned    = 计数对齐 → 决定 searchable / 检索闸
 //     ok         = aligned 且 problems 为空 → 诊断结论
 //   游标坏掉属于「元数据脏了」，**不**闸检索；FTS 缺行属于「会静默少命中」，闸。
-function echoStatsIn(db) {
+function echoStatsFastIn(db) {
+  const missing = echoMissingTables(db);
+  if (missing.length > 0) {
+    return {
+      available: false,
+      code: 'ECHO_INDEX_MISSING',
+      missing,
+      why: '这个库还没有 v9 的 ECHO 派生索引表（不是「索引是空的」，是「没建过」）。',
+      howToFix: 'node tools/echo-index-import.mjs --manifest <f.json> --sha256 <64hex> --generation 1 --db <meta.sqlite>',
+    };
+  }
+  db.exec('SAVEPOINT echo_stats_fast_read');
+  let baseRows, buildsMap, maxGenMap, ftsWordsDocsize = null, ftsSummariesDocsize = null;
+  try {
+    baseRows = db.prepare([
+      'SELECT s.echo_source_id AS sid, s.source_path AS path, s.source_version AS version, s.namespace AS ns,',
+      '  s.generation AS generation, s.state AS state, s.cursor_seq AS cursor_seq, s.cursor_json AS cursor_json,',
+      '  s.words_count AS declared_words, s.summaries_count AS declared_summaries, s.src_seq_count AS declared_src_seqs,',
+      '  s.source_sha256 AS sha, s.source_bytes AS bytes, s.built_at AS built_at, s.imported_at AS imported_at, s.importer AS importer',
+      'FROM echo_index_sources s ORDER BY s.source_path, s.source_version',
+    ].join(' ')).all();
+    buildsMap = new Map();
+    maxGenMap = new Map();
+    for (const r of db.prepare('SELECT echo_source_id AS sid, COUNT(*) AS builds, MAX(generation) AS max_gen FROM echo_source_builds GROUP BY echo_source_id').all()) {
+      buildsMap.set(r.sid, Number(r.builds) || 0);
+      maxGenMap.set(r.sid, r.max_gen === null ? null : Number(r.max_gen));
+    }
+    // 毫秒级 B-tree 计数（FTS5 _docsize 影子表仅统计文档行数，不触发 1.77GB 全文表扫描）
+    try {
+      const rw = db.prepare('SELECT COUNT(*) AS n FROM echo_words_fts_docsize').get();
+      if (rw && rw.n != null) ftsWordsDocsize = Number(rw.n);
+    } catch (_) { ftsWordsDocsize = null; }
+    try {
+      const rs = db.prepare('SELECT COUNT(*) AS n FROM echo_summaries_fts_docsize').get();
+      if (rs && rs.n != null) ftsSummariesDocsize = Number(rs.n);
+    } catch (_) { ftsSummariesDocsize = null; }
+  } finally {
+    db.exec('RELEASE echo_stats_fast_read');
+  }
+
+  const problems = [];
+  let declaredWordsTotal = 0;
+  let declaredSummariesTotal = 0;
+  const sources = baseRows.map((row) => {
+    const declaredWords = Number(row.declared_words) || 0;
+    const declaredSummaries = Number(row.declared_summaries) || 0;
+    const declaredSrcSeqs = Number(row.declared_src_seqs) || 0;
+    declaredWordsTotal += declaredWords;
+    declaredSummariesTotal += declaredSummaries;
+    const generation = Number(row.generation);
+    const builds = buildsMap.get(row.sid) || 0;
+    const maxBuildGeneration = maxGenMap.has(row.sid) ? maxGenMap.get(row.sid) : null;
+    if (maxBuildGeneration !== generation) {
+      problems.push({ echoSourceId: row.sid, kind: 'generation-vs-builds', generation, builds, maxBuildGeneration });
+    }
+    if (row.state !== 'committed') {
+      problems.push({ echoSourceId: row.sid, kind: 'state', state: row.state });
+    }
+    let cursor = null;
+    try { cursor = JSON.parse(row.cursor_json); } catch (_) { cursor = null; }
+    if (!cursor || typeof cursor !== 'object' || Number(cursor.seq) !== Number(row.cursor_seq)) {
+      problems.push({ echoSourceId: row.sid, kind: 'cursor-seq-json-mismatch', cursorSeq: Number(row.cursor_seq), cursor });
+    }
+    return {
+      echoSourceId: row.sid,
+      sourcePath: row.path,
+      sourceVersion: row.version,
+      namespace: row.ns,
+      generation,
+      state: row.state,
+      cursorSeq: Number(row.cursor_seq),
+      cursorJson: row.cursor_json,
+      declared: { words: declaredWords, summaries: declaredSummaries, srcSeqs: declaredSrcSeqs },
+      sourceSha256: row.sha,
+      sourceBytes: Number(row.bytes),
+      builtAt: row.built_at,
+      importedAt: row.imported_at,
+      importer: row.importer,
+      words: declaredWords,
+      wordsFts: declaredWords,
+      summaries: declaredSummaries,
+      summariesFts: declaredSummaries,
+      declaredSeqRows: declaredSrcSeqs,
+      seqRows: declaredSrcSeqs,
+      builds,
+      maxBuildGeneration,
+      aligned: row.state === 'committed',
+    };
+  });
+
+  let aligned = sources.every((x) => x.aligned);
+  if (ftsWordsDocsize !== null && ftsWordsDocsize !== declaredWordsTotal) {
+    aligned = false;
+    problems.push({ kind: 'words-fts-total-mismatch', declaredWords: declaredWordsTotal, ftsDocsizeRows: ftsWordsDocsize });
+  }
+  if (ftsSummariesDocsize !== null && ftsSummariesDocsize !== declaredSummariesTotal) {
+    aligned = false;
+    problems.push({ kind: 'summaries-fts-total-mismatch', declaredSummaries: declaredSummariesTotal, ftsDocsizeRows: ftsSummariesDocsize });
+  }
+
+  return {
+    available: true,
+    mode: 'fast',
+    deepChecked: false,
+    sources,
+    words: declaredWordsTotal,
+    summaries: declaredSummariesTotal,
+    ftsDocsize: { words: ftsWordsDocsize, summaries: ftsSummariesDocsize },
+    wordContentClasses: null,
+    aligned,
+    orphanFts: null,
+    problems,
+    ok: aligned && problems.length === 0,
+    searchable: aligned,
+    hint: '已走毫秒级快速统计（汇总 echo_index_sources + FTS _docsize B-tree，跳过全表 FTS 与孤儿行扫描）；如需逐源逐行完整核验请传 deep: true。',
+    note: aligned
+      ? '检索可用（快速核验通过：来源声明与 FTS 文档总量一致，状态与构建审计无异常）。'
+      : '快速核验发现来源状态或 FTS 总量漂移，请传 deep: true 做逐源完整排查。',
+  };
+}
+
+function echoStatsIn(db, options) {
+  if (options && options.fast === true && options.deep !== true) {
+    return echoStatsFastIn(db);
+  }
   const integrity = analyzeEchoIntegrity(db);
   if (!integrity.available) {
     return {
@@ -700,15 +824,64 @@ function echoStatsIn(db) {
       howToFix: 'node tools/echo-index-import.mjs --manifest <f.json> --sha256 <64hex> --generation 1 --db <meta.sqlite>',
     };
   }
-  // 富来源行（含 sha / 时间戳 / declared 三列）只能在 Store 这边拼 —— integrity 只认判据用得上的字段。
-  const info = echoIndexInfo(db);
+  // 复用 analyzeEchoIntegrity 已算好的逐源计数，只补查轻量 meta/builds 小表，彻底消除第二次 FTS5 全表扫描！
+  const metaMap = new Map();
+  for (const r of db.prepare([
+    'SELECT s.echo_source_id AS sid, s.namespace AS ns, s.generation AS generation, s.state AS state,',
+    '  s.cursor_seq AS cursor_seq, s.cursor_json AS cursor_json,',
+    '  s.words_count AS declared_words, s.summaries_count AS declared_summaries, s.src_seq_count AS declared_src_seqs,',
+    '  s.source_sha256 AS sha, s.source_bytes AS bytes, s.built_at AS built_at, s.imported_at AS imported_at, s.importer AS importer',
+    'FROM echo_index_sources s',
+  ].join(' ')).all()) {
+    metaMap.set(r.sid, r);
+  }
+  const buildsMap = new Map();
+  const maxGenMap = new Map();
+  for (const r of db.prepare('SELECT echo_source_id AS sid, COUNT(*) AS builds, MAX(generation) AS max_gen FROM echo_source_builds GROUP BY echo_source_id').all()) {
+    buildsMap.set(r.sid, Number(r.builds) || 0);
+    maxGenMap.set(r.sid, r.max_gen === null ? null : Number(r.max_gen));
+  }
+  const richSources = integrity.index.sources.map((s) => {
+    const m = metaMap.get(s.echoSourceId) || {};
+    return {
+      echoSourceId: s.echoSourceId,
+      sourcePath: s.sourcePath,
+      sourceVersion: s.sourceVersion,
+      namespace: m.ns || 'log',
+      generation: Number(m.generation || 0),
+      state: m.state || 'unknown',
+      cursorSeq: Number(m.cursor_seq || 0),
+      cursorJson: m.cursor_json || '',
+      declared: {
+        words: Number(m.declared_words || 0),
+        summaries: Number(m.declared_summaries || 0),
+        srcSeqs: Number(m.declared_src_seqs || 0),
+      },
+      sourceSha256: m.sha || null,
+      sourceBytes: Number(m.bytes || 0),
+      builtAt: m.built_at || null,
+      importedAt: m.imported_at || null,
+      importer: m.importer || null,
+      words: s.words,
+      wordsFts: s.wordsFts,
+      summaries: s.summaries,
+      summariesFts: s.summariesFts,
+      declaredSeqRows: s.declaredSeqRows,
+      seqRows: s.seqRows,
+      builds: buildsMap.get(s.echoSourceId) || 0,
+      maxBuildGeneration: maxGenMap.has(s.echoSourceId) ? maxGenMap.get(s.echoSourceId) : null,
+      aligned: s.aligned,
+    };
+  });
   const contentClasses = Object.fromEntries(db.prepare('SELECT content_class, COUNT(*) AS n FROM echo_words GROUP BY content_class').all().map(row => [row.content_class, Number(row.n)]));
   const wordContentClasses = { dialogue: contentClasses.dialogue || 0, injection: contentClasses.injection || 0, other: contentClasses.other || 0 };
   return {
     available: true,
-    sources: info.sources,
-    words: info.words,
-    summaries: info.summaries,
+    mode: 'deep',
+    deepChecked: true,
+    sources: richSources,
+    words: integrity.index.words,
+    summaries: integrity.index.summaries,
     wordContentClasses,
     aligned: integrity.aligned,
     orphanFts: integrity.orphanFts,
@@ -1165,10 +1338,10 @@ export function openMetaStore(options) {
 
     // 索引状态：来源 / 计数 / 对齐 / 构建审计。**缺表不抛** —— 它是「看状态」的入口，
     // 「索引没建」必须能读成 available:false，而不是一个 MIGRATION_REQUIRED 的堆栈。
-    echoStats() {
+    echoStats(options) {
       store.assertOpen();
       store.ensureReady();
-      return echoStatsIn(db);
+      return echoStatsIn(db, options);
     },
 
     // Bounded, read-only authority rows for status surfaces. No source paths, text, or integrity scan.

@@ -16,6 +16,7 @@ pub mod http_api;
 pub mod media;
 pub mod onebot;
 pub mod persona;
+pub mod runtime_log;
 pub mod storage;
 pub mod ws_rfc6455;
 

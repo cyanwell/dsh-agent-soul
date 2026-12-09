@@ -1048,8 +1048,9 @@ export function openEchoPtr(db, ptr, options) {
 // ── 统计（诊断面：**不闸**，把问题报出来）──────────────────────────────────
 export function echoStatsFor(db, options) {
   const o = options || {};
-  const index = echoIndexInfoFor(db);
+  // 只执行一次 verifyEchoIntegrity，复用其内含的 index，避免再额外全表扫一次 FTS5
   const integrity = verifyEchoIntegrity(db);
+  const index = (integrity && integrity.index) ? integrity.index : echoIndexInfoFor(db);
   const sources = listEchoSources(db).map(function (s) {
     const info = index.sources.filter(function (x) { return x.echoSourceId === s.echoSourceId; })[0] || null;
     return {

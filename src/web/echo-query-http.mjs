@@ -146,6 +146,31 @@ const ECHO_QUERY_PATH_SET = new Set([
 
 let _defaultTracker = null;
 const _fallbackDispatcherByTracker = new WeakMap();
+const TOPOLOGY_CACHE_TTL_MS = 30_000;
+const TOPOLOGY_CACHE_MAX_ENTRIES = 16;
+const _topologyCache = new Map();
+
+export function clearTopologyCache() {
+  _topologyCache.clear();
+}
+
+function topologyCacheGet(key) {
+  const hit = _topologyCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TOPOLOGY_CACHE_TTL_MS) {
+    _topologyCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function topologyCacheSet(key, payload) {
+  if (_topologyCache.size >= TOPOLOGY_CACHE_MAX_ENTRIES) {
+    const oldestKey = _topologyCache.keys().next().value;
+    if (oldestKey !== undefined) _topologyCache.delete(oldestKey);
+  }
+  _topologyCache.set(key, { at: Date.now(), payload });
+}
 
 function getTracker(deps) {
   if (deps && deps.hmmDispatcher && deps.hmmDispatcher.tracker) return deps.hmmDispatcher.tracker;
@@ -1038,6 +1063,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         graphDb: graph.db,
         metaDb: opened.store ? opened.store.db : null,
       });
+      if (ackRes && ackRes.ok) clearTopologyCache();
       const status = ackRes.ok
         ? 200
         : (ackRes.code === 'ACK_TARGET_NOT_FOUND' ? 404 : (ackRes.code === 'GRAPH_READONLY' ? 403 : 400));
@@ -1074,6 +1100,16 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const limitNodes = clampInt(url.searchParams.get('limitNodes'), 240, 1, 1000);
     const limitEdges = clampInt(url.searchParams.get('limitEdges'), 480, 1, 3000);
     const activeSessionId = String(url.searchParams.get('session') || url.searchParams.get('activeSessionId') || '').trim() || null;
+    const forceFresh = parseBoolParam(url.searchParams.get('fresh')) || parseBoolParam(url.searchParams.get('nocache'));
+    const cacheKey = [graphDbPath || '', limitNodes, limitEdges, activeSessionId || ''].join('|');
+
+    if (!forceFresh && !(deps && deps.graphDb)) {
+      const cached = topologyCacheGet(cacheKey);
+      if (cached) {
+        sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, cached, { cached: true, ms: Date.now() - t0 }), isHead);
+        return true;
+      }
+    }
 
     const opened = openReadonlyMeta(deps, metaDbPath);
     const graph = openGraphHandle(deps, graphDbPath, 'readonly');
@@ -1083,7 +1119,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         opened.store ? opened.store.db : null,
         { limitNodes, limitEdges, activeSessionId, hmmTracker: tracker }
       );
-      sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, sample, { ms: Date.now() - t0 }), isHead);
+      if (sample && sample.ok && !(deps && deps.graphDb)) {
+        topologyCacheSet(cacheKey, sample);
+      }
+      sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, sample, { cached: false, ms: Date.now() - t0 }), isHead);
       return true;
     } catch (e) {
       sendJson(res, 503, {
@@ -1192,6 +1231,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         enableCoEntity: body.enableCoEntity !== false,
       });
 
+      if (buildRes && buildRes.ok && !dryRun) clearTopologyCache();
       const status = buildRes.ok ? 200 : (buildRes.code === 'SOUL_READONLY' ? 403 : 503);
       sendJson(res, status, Object.assign({ engine: 'echo-graph-v2' }, buildRes, { ms: Date.now() - t0 }));
       return true;

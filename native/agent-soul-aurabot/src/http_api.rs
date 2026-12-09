@@ -19,7 +19,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -29,9 +29,10 @@ use crate::chat::group_policy::{
 use crate::chat::hub::ChatHub;
 use crate::chat::outbound_guard::clean_outbound_text;
 use crate::chat::title_filter::TitleFilter;
-use crate::config::{redact_secrets, AurabotConfig, TitleFilterConfig};
+use crate::config::{AurabotConfig, TitleFilterConfig};
 use crate::onebot::now_millis;
 use crate::persona::PersonaStore;
+use crate::runtime_log::RuntimeLogStore;
 use crate::storage::AurabotStorage;
 use crate::VERSION;
 
@@ -42,7 +43,7 @@ pub struct AurabotApiState {
     pub title_filter: Arc<TitleFilter>,
     pub hub: Arc<ChatHub>,
     pub personas: Arc<PersonaStore>,
-    pub runtime_logs: Mutex<Vec<String>>,
+    pub runtime_log: Arc<RuntimeLogStore>,
 }
 
 impl AurabotApiState {
@@ -64,6 +65,12 @@ impl AurabotApiState {
         hub: Arc<ChatHub>,
         personas: Arc<PersonaStore>,
     ) -> Arc<Self> {
+        let log_store = match config_path.as_ref().and_then(|p| p.parent()) {
+            Some(dir) => Arc::new(RuntimeLogStore::with_log_file(
+                dir.join("logs").join("aurabot-runtime.jsonl"),
+            )),
+            None => Arc::new(RuntimeLogStore::in_memory()),
+        };
         Arc::new(Self {
             config: RwLock::new(config.normalized()),
             config_path,
@@ -71,28 +78,41 @@ impl AurabotApiState {
             title_filter,
             hub,
             personas,
-            runtime_logs: Mutex::new(Vec::new()),
+            runtime_log: log_store,
         })
     }
 
-    pub fn push_log(&self, line: impl Into<String>) {
+    pub fn log_event(
+        &self,
+        level: &str,
+        module: &str,
+        code: &str,
+        message: &str,
+        detail: Option<&str>,
+    ) {
         let cfg = self.config.read();
-        let safe = redact_secrets(
-            &line.into(),
-            &[
-                cfg.effective_http_token(),
-                cfg.effective_ws_token(),
-                &cfg.image_gen.api_key,
-                &cfg.snowluma.webui_password,
-                &cfg.bridge.token,
-            ],
-        );
-        drop(cfg);
-        let mut logs = self.runtime_logs.lock();
-        if logs.len() >= 500 {
-            logs.remove(0);
-        }
-        logs.push(safe);
+        let secrets = [
+            cfg.effective_http_token(),
+            cfg.effective_ws_token(),
+            &cfg.image_gen.api_key,
+            &cfg.snowluma.webui_password,
+            &cfg.bridge.token,
+        ];
+        self.runtime_log
+            .record(level, module, code, message, detail, &secrets);
+    }
+
+    pub fn push_log(&self, line: impl Into<String>) {
+        let raw = line.into();
+        let cfg = self.config.read();
+        let secrets = [
+            cfg.effective_http_token(),
+            cfg.effective_ws_token(),
+            &cfg.image_gen.api_key,
+            &cfg.snowluma.webui_password,
+            &cfg.bridge.token,
+        ];
+        self.runtime_log.record_legacy_line(&raw, &secrets);
     }
 }
 
@@ -113,6 +133,7 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
         )
         .route("/simulate", post(post_simulate))
         .route("/logs", get(get_logs))
+        .route("/logs/clear", post(post_clear_logs))
         .route("/usage", get(get_usage))
         .route("/backup", post(post_backup))
         .with_state(state)
@@ -135,6 +156,13 @@ async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     let outbox_count = state.storage.list_outbox().map(|v| v.len()).unwrap_or(0);
     let usage = state.storage.summarize_usage(0).unwrap_or_default();
 
+    let log_counts = state.runtime_log.counts();
+    let last_err = state.runtime_log.last_error();
+    let log_file = state
+        .runtime_log
+        .log_file_path()
+        .map(|p| p.display().to_string());
+
     Json(json!({
         "ok": true,
         "version": VERSION,
@@ -150,6 +178,9 @@ async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
         },
         "outboxQueued": outbox_count,
         "usage": usage,
+        "recentErrorCount": log_counts.error,
+        "lastError": last_err,
+        "logFile": log_file,
     }))
 }
 
@@ -170,23 +201,34 @@ async fn post_config(
         Ok(next) => {
             if let Some(ref path) = state.config_path {
                 if let Err(err) = next.save_to_path(path) {
+                    let msg = format!("保存配置失败: {err}");
+                    state.log_event("error", "config", "CONFIG_SAVE_ERR", &msg, Some(&path.display().to_string()));
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "ok": false, "error": format!("保存配置失败: {err}") })),
+                        Json(json!({ "ok": false, "error": msg })),
                     );
                 }
             }
+            let summary = format!(
+                "配置已热更新并落盘（enabled={}, dryRun={}, gateway={}）",
+                next.enabled, next.dry_run, next.gateway
+            );
             let pub_cfg = next.to_public();
             *state.config.write() = next;
+            state.log_event("info", "config", "CONFIG_SAVED", &summary, None);
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "config": pub_cfg })),
             )
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        ),
+        Err(e) => {
+            let msg = e.to_string();
+            state.log_event("error", "config", "CONFIG_INVALID", "面板配置校验失败", Some(&msg));
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": msg })),
+            )
+        }
     }
 }
 
@@ -377,10 +419,13 @@ struct LogsQuery {
     #[serde(default = "default_logs_limit")]
     limit: usize,
     chat_id: Option<String>,
+    level: Option<String>,
+    module: Option<String>,
+    q: Option<String>,
 }
 
 fn default_logs_limit() -> usize {
-    50
+    120
 }
 
 async fn get_logs(
@@ -389,19 +434,36 @@ async fn get_logs(
 ) -> Json<Value> {
     let chat_logs = state
         .storage
-        .list_chat_logs(q.chat_id.as_deref(), q.limit)
+        .list_chat_logs(q.chat_id.as_deref(), q.limit.clamp(1, 200))
         .unwrap_or_default();
-    let runtime_logs: Vec<String> = {
-        let guard = state.runtime_logs.lock();
-        let take = q.limit.clamp(1, 200);
-        let skip = guard.len().saturating_sub(take);
-        guard[skip..].to_vec()
-    };
+    let res = state.runtime_log.query(
+        q.level.as_deref(),
+        q.module.as_deref(),
+        q.q.as_deref(),
+        q.limit.clamp(1, 500),
+    );
     Json(json!({
         "ok": true,
+        "logFile": res.log_file,
+        "total": res.total,
+        "counts": res.counts,
+        "entries": res.entries,
         "chatLogs": chat_logs,
-        "runtimeLogs": runtime_logs,
+        "runtimeLogs": res.lines,
     }))
+}
+
+async fn post_clear_logs(State(state): State<Arc<AurabotApiState>>) -> (StatusCode, Json<Value>) {
+    match state.runtime_log.clear() {
+        Ok(()) => {
+            state.log_event("info", "boot", "LOGS_CLEARED", "已手动清空 AuraBot 运行日志", None);
+            (StatusCode::OK, Json(json!({ "ok": true })))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("清空日志失败: {err}") })),
+        ),
+    }
 }
 
 #[derive(Debug, Deserialize)]

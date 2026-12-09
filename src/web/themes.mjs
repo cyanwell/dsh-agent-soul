@@ -549,6 +549,10 @@ export function validateThemeManifest(rawInput) {
     }
   }
 
+  if (raw.externalAssets != null && !isPlainObject(raw.externalAssets)) {
+    errors.push('externalAssets 必须是对象');
+  }
+
   if (errors.length) {
     return { ok: false, errors };
   }
@@ -567,6 +571,7 @@ export function validateThemeManifest(rawInput) {
     subtitle: typeof raw.subtitle === 'string' ? raw.subtitle.trim().slice(0, 120) : '',
     description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 400) : '',
     author: typeof raw.author === 'string' ? raw.author.trim().slice(0, 64) : 'Custom',
+    ...(typeof raw.license === 'string' && raw.license.trim() ? { license: raw.license.trim().slice(0, 32) } : {}),
     version: typeof raw.version === 'string' ? raw.version.trim().slice(0, 24) : '1.0.0',
     colorScheme,
     aliases: Array.isArray(raw.aliases)
@@ -649,6 +654,30 @@ export function validateThemeManifest(rawInput) {
       stageMode: comp.stageMode || null,
     },
     preview: raw.preview || null,
+    ...(isPlainObject(raw.externalAssets)
+      ? {
+          externalAssets: Object.fromEntries(
+            Object.entries(raw.externalAssets)
+              .filter(([k, v]) => typeof k === 'string' && k && !FORBIDDEN_KEYS.has(k) && isPlainObject(v))
+              .slice(0, 12)
+              .map(([k, v]) => {
+                const entry = {};
+                if (typeof v.filename === 'string' && v.filename.trim()) entry.filename = v.filename.trim().slice(0, 128);
+                if (typeof v.url === 'string' && /^https?:\/\//i.test(v.url.trim())) entry.url = v.url.trim().slice(0, 320);
+                if (typeof v.description === 'string' && v.description.trim() && !PRIVACY_PATH_RE.test(v.description)) {
+                  entry.description = v.description.trim().slice(0, 280);
+                }
+                if (typeof v.sha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(v.sha256.trim())) {
+                  entry.sha256 = v.sha256.trim().toLowerCase();
+                }
+                if (Number.isFinite(Number(v.sizeBytes)) && Number(v.sizeBytes) >= 0) {
+                  entry.sizeBytes = Math.round(Number(v.sizeBytes));
+                }
+                return [k.slice(0, 48), entry];
+              }),
+          ),
+        }
+      : {}),
     ...(typeof raw.createdAt === 'string' ? { createdAt: raw.createdAt } : {}),
   };
 

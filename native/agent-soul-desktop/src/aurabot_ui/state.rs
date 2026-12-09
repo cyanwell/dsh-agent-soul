@@ -340,6 +340,30 @@ pub struct AurabotRustStatus {
     pub snowluma_attached: bool,
     pub title_filter_stats: TitleFilterStatsView,
     pub usage: AurabotUsageSummaryView,
+    pub recent_error_count: usize,
+    pub log_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AurabotLogCounts {
+    pub info: usize,
+    pub warn: usize,
+    pub error: usize,
+    pub debug: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AurabotRuntimeLogItem {
+    pub id: u64,
+    pub ts: String,
+    pub ts_ms: u64,
+    pub level: String,
+    pub module: String,
+    pub code: String,
+    pub message: String,
+    pub detail: Option<String>,
 }
 
 impl AurabotRustStatus {
@@ -1422,6 +1446,7 @@ pub enum AurabotStudioAction {
     StopSnowLuma,
     ReloadModules,
     JumpToWaker,
+    ClearRuntimeLogs,
 }
 
 /// AuraBot 原生工坊完整前端状态机。
@@ -1447,6 +1472,11 @@ pub struct AurabotStudioState {
     // 用量、日志、流水、表情与模块
     pub usage: AurabotUsageView,
     pub runtime_logs: Vec<String>,
+    pub runtime_log_entries: Vec<AurabotRuntimeLogItem>,
+    pub runtime_log_counts: AurabotLogCounts,
+    pub runtime_log_file: Option<String>,
+    pub log_module_filter: String,
+    pub expanded_log_id: Option<u64>,
     pub chat_logs: Vec<AurabotLogEntry>,
     pub stickers: Vec<AurabotStickerView>,
     pub modules: Vec<AurabotModuleView>,
@@ -1575,6 +1605,8 @@ impl Default for AurabotStudioState {
                 snowluma_attached: false,
                 title_filter_stats: TitleFilterStatsView::default(),
                 usage: AurabotUsageSummaryView::default(),
+                recent_error_count: 0,
+                log_file: None,
             },
             saved_config: default_cfg.clone(),
             draft_config: default_cfg,
@@ -1588,6 +1620,11 @@ impl Default for AurabotStudioState {
             persona_dirty: false,
             usage: AurabotUsageView::default(),
             runtime_logs: Vec::new(),
+            runtime_log_entries: Vec::new(),
+            runtime_log_counts: AurabotLogCounts::default(),
+            runtime_log_file: None,
+            log_module_filter: "all".to_string(),
+            expanded_log_id: None,
             chat_logs: Vec::new(),
             stickers: Vec::new(),
             modules: default_modules,
@@ -1802,5 +1839,11 @@ impl AurabotStudioState {
     pub fn set_notice(&mut self, text: impl Into<String>, is_err: bool) {
         self.notice_text = Some(text.into());
         self.notice_is_err = is_err;
+    }
+
+    pub fn error_log_count(&self) -> usize {
+        self.runtime_log_counts
+            .error
+            .max(self.status.recent_error_count)
     }
 }

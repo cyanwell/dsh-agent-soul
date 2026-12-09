@@ -60,14 +60,20 @@ impl AurabotRuntimeState {
         let db_path = base.join("aurabot.db");
         let personas_dir = base.join("personas");
 
+        let mut boot_warnings: Vec<(&'static str, &'static str, &'static str, String, Option<String>)> =
+            Vec::new();
         let cfg = match AurabotConfig::load_from_path(&config_path) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!(
-                    "[kernel-aurabot] 读取 {} 失败，回落默认安全配置: {}",
-                    config_path.display(),
-                    err
-                );
+                let detail = format!("path={} err={}", config_path.display(), err);
+                eprintln!("[kernel-aurabot] 读取配置失败，回落默认安全配置: {detail}");
+                boot_warnings.push((
+                    "error",
+                    "config",
+                    "CONFIG_LOAD_ERR",
+                    "读取 config.json 失败，已回落默认安全配置".to_string(),
+                    Some(detail),
+                ));
                 AurabotConfig::default().normalized()
             }
         };
@@ -75,11 +81,15 @@ impl AurabotRuntimeState {
         let storage = match AurabotStorage::open_file(&db_path) {
             Ok(s) => Arc::new(s),
             Err(err) => {
-                eprintln!(
-                    "[kernel-aurabot] 打开 SQLite {} 失败，回落内存账本: {}",
-                    db_path.display(),
-                    err
-                );
+                let detail = format!("db={} err={}", db_path.display(), err);
+                eprintln!("[kernel-aurabot] 打开 SQLite 失败，回落内存账本: {detail}");
+                boot_warnings.push((
+                    "error",
+                    "boot",
+                    "STORAGE_FALLBACK_ERR",
+                    "打开 SQLite 账本失败，已临时回落内存账本".to_string(),
+                    Some(detail),
+                ));
                 Arc::new(
                     AurabotStorage::open_in_memory()
                         .expect("in-memory sqlite for aurabot fallback"),
@@ -87,9 +97,24 @@ impl AurabotRuntimeState {
             }
         };
 
+        let eff_http = cfg.effective_http_url().to_string();
+        let eff_ws = cfg.effective_ws_url().to_string();
+        if cfg.gateway.eq_ignore_ascii_case("snowluma")
+            && (cfg.snowluma.http_url.trim().is_empty() || cfg.snowluma.ws_url.trim().is_empty())
+            && (!eff_http.is_empty() || !eff_ws.is_empty())
+        {
+            boot_warnings.push((
+                "warn",
+                "gateway",
+                "GATEWAY_URL_FALLBACK",
+                "当前 gateway=snowluma 但 snowluma HTTP/WS 地址留空，已自动平滑回退到 onebot 端点".to_string(),
+                Some(format!("effectiveHttp={eff_http} effectiveWs={eff_ws}")),
+            ));
+        }
+
         let onebot = Arc::new(OneBotClient::new(
-            cfg.effective_http_url(),
-            cfg.effective_ws_url(),
+            eff_http.clone(),
+            eff_ws.clone(),
             cfg.effective_http_token(),
             cfg.effective_ws_token(),
         ));
@@ -97,6 +122,10 @@ impl AurabotRuntimeState {
         let hub = Arc::new(ChatHub::new(200));
         let personas = Arc::new(PersonaStore::new(personas_dir));
 
+        let boot_summary = format!(
+            "AuraBot 原生宿主已初始化（gateway={}, enabled={}, dryRun={}, http={}, ws={}）",
+            cfg.gateway, cfg.enabled, cfg.dry_run, eff_http, eff_ws
+        );
         let api_state = AurabotApiState::with_config_path(
             cfg,
             Some(config_path.clone()),
@@ -105,6 +134,10 @@ impl AurabotRuntimeState {
             hub,
             personas,
         );
+        api_state.log_event("info", "boot", "BOOT_INIT", &boot_summary, None);
+        for (lvl, module, code, msg, detail) in boot_warnings {
+            api_state.log_event(lvl, module, code, &msg, detail.as_deref());
+        }
 
         Self {
             api_state,
@@ -151,8 +184,22 @@ impl AurabotRuntimeState {
         let no_connect = std::env::var("AURABOT_NO_CONNECT").ok();
         let direct_env = std::env::var("AURABOT_RUST_DIRECT_WS").ok();
         if !Self::should_auto_connect_ws(&cfg, no_connect.as_deref(), direct_env.as_deref()) {
-            self.api_state
-                .push_log("[kernel-aurabot] 控制面已就绪（standby 待命模式，未抢占 OneBot WS）");
+            let reason = if is_truthy_flag(no_connect.as_deref()) {
+                "AURABOT_NO_CONNECT=1"
+            } else if !cfg.enabled {
+                "config.enabled=false"
+            } else if cfg.effective_ws_url().is_empty() {
+                "effective_ws_url 为空"
+            } else {
+                "未显式开启 rustDirectWs（默认交由 Core 维护 OneBot WS）"
+            };
+            self.api_state.log_event(
+                "info",
+                "gateway",
+                "WS_STANDBY",
+                &format!("控制面已就绪，WS 处于 standby 待命模式（{reason}）"),
+                None,
+            );
             return false;
         }
 
@@ -162,7 +209,13 @@ impl AurabotRuntimeState {
         let worker_active = Arc::clone(&self.ws_worker_active);
         let api_state = Arc::clone(&self.api_state);
         worker_active.store(true, Ordering::Release);
-        api_state.push_log("[kernel-aurabot] Rust 直连模式已开启，正在启动后台 WS 维护协程");
+        api_state.log_event(
+            "info",
+            "ws",
+            "WS_WORKER_START",
+            &format!("Rust 直连模式已开启，正在连接 {ws_url}"),
+            None,
+        );
 
         tokio::spawn(async move {
             let policy = ReconnectPolicy {
@@ -187,7 +240,13 @@ impl AurabotRuntimeState {
                     Ok(mut client) => {
                         failures = 0;
                         online.store(true, Ordering::Release);
-                        api_state.push_log("[kernel-aurabot] OneBot WS 已连通");
+                        api_state.log_event(
+                            "info",
+                            "ws",
+                            "WS_CONNECTED",
+                            &format!("OneBot WS 已连通 ({ws_url})"),
+                            None,
+                        );
                         loop {
                             tokio::select! {
                                 changed = shutdown_rx.changed() => {
@@ -200,7 +259,36 @@ impl AurabotRuntimeState {
                                 }
                                 msg = client.recv_message() => {
                                     match msg {
-                                        Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => break,
+                                        Ok(Some(WsMessage::Close(frame))) => {
+                                            api_state.log_event(
+                                                "warn",
+                                                "ws",
+                                                "WS_CLOSED",
+                                                "OneBot WS 连接被对端关闭，准备退避重连",
+                                                Some(&format!("{frame:?}")),
+                                            );
+                                            break;
+                                        }
+                                        Ok(None) => {
+                                            api_state.log_event(
+                                                "warn",
+                                                "ws",
+                                                "WS_EOF",
+                                                "OneBot WS 连接意外结束 (EOF)，准备退避重连",
+                                                None,
+                                            );
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            api_state.log_event(
+                                                "error",
+                                                "ws",
+                                                "WS_RECV_ERR",
+                                                "OneBot WS 接收消息异常，准备退避重连",
+                                                Some(&err.to_string()),
+                                            );
+                                            break;
+                                        }
                                         Ok(Some(WsMessage::Text(_))) | Ok(Some(_)) => {}
                                     }
                                 }
@@ -211,9 +299,14 @@ impl AurabotRuntimeState {
                     Err(err) => {
                         online.store(false, Ordering::Release);
                         failures = failures.saturating_add(1);
-                        api_state.push_log(format!(
-                            "[kernel-aurabot] OneBot WS 连接失败（第 {failures} 次）: {err}"
-                        ));
+                        let wait_sec = policy.backoff_for(failures.max(1)).as_secs();
+                        api_state.log_event(
+                            "error",
+                            "ws",
+                            "WS_CONNECT_ERR",
+                            &format!("OneBot WS 连接失败（第 {failures} 次，{wait_sec}s 后重试）"),
+                            Some(&format!("url={ws_url} err={err}")),
+                        );
                     }
                 }
 
@@ -253,11 +346,22 @@ impl AurabotRuntimeState {
         let online = self.ws_online.load(Ordering::Acquire);
         let worker_active = self.ws_worker_active.load(Ordering::Acquire);
 
+        let log_counts = self.api_state.runtime_log.counts();
+        let last_err = self.api_state.runtime_log.last_error();
+        let log_file = self
+            .api_state
+            .runtime_log
+            .log_file_path()
+            .map(|p| p.display().to_string());
+
         json!({
             "ok": true,
             "engine": AURABOT_RUST_ENGINE_VERSION,
             "crateVersion": agent_soul_aurabot::VERSION,
             "online": online,
+            "recentErrorCount": log_counts.error,
+            "lastError": last_err,
+            "logFile": log_file,
             "wsWorkerActive": worker_active,
             "mode": if worker_active { "direct-ws" } else { "standby" },
             "outboxDepth": outbox_depth,

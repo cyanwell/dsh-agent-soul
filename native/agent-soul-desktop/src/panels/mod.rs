@@ -94,6 +94,21 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "自动自转",
     "聚焦跨平台桥边",
     "重置视角",
+    "关系星座视图",
+    "平台拓扑视图",
+    "仅看主干",
+    "显示全部",
+    "《墨》锚点",
+    "语义星桥",
+    "共现实体",
+    "推理链条",
+    "时序邻接",
+    "《墨》锚点星环",
+    "语义星桥星区",
+    "共现实体星区",
+    "推理链星区",
+    "时序银道带",
+    "在 ECHO 中检索",
     "鎏金星芒: 墨锚点",
     "钴蓝: DSH",
     "紫罗兰: Antigravity",
@@ -482,6 +497,119 @@ impl HmmSessionWindow {
     }
 }
 
+/// 3D 记忆星图双视角布局模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarMapViewMode {
+    /// 关系星座视图（默认）：按 5 大关系类别划分为 5 个清晰天球星区与轨道层
+    RelationConstellation,
+    /// 平台拓扑视图：按来源平台（MoAnchor / DSH / Antigravity / Native）分区
+    PlatformTopology,
+}
+
+impl StarMapViewMode {
+    pub const ALL: [Self; 2] = [Self::RelationConstellation, Self::PlatformTopology];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::RelationConstellation => "关系星座视图",
+            Self::PlatformTopology => "平台拓扑视图",
+        }
+    }
+}
+
+/// 3D 天文星图 5 大关系类别（统一色相、天球星区与筛选索引）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarRelationKind {
+    MoAnchor,
+    SemanticBridge,
+    CoEntity,
+    BlockChain,
+    Adjacent,
+}
+
+impl StarRelationKind {
+    pub const ALL: [Self; 5] = [
+        Self::MoAnchor,
+        Self::SemanticBridge,
+        Self::CoEntity,
+        Self::BlockChain,
+        Self::Adjacent,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::MoAnchor => 0,
+            Self::SemanticBridge => 1,
+            Self::CoEntity => 2,
+            Self::BlockChain => 3,
+            Self::Adjacent => 4,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "mo_anchor",
+            Self::SemanticBridge => "semantic_bridge",
+            Self::CoEntity => "co_entity",
+            Self::BlockChain => "block_chain",
+            Self::Adjacent => "adjacent",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "《墨》锚点",
+            Self::SemanticBridge => "语义星桥",
+            Self::CoEntity => "共现实体",
+            Self::BlockChain => "推理链条",
+            Self::Adjacent => "时序邻接",
+        }
+    }
+
+    pub fn sector_title(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "《墨》锚点星环",
+            Self::SemanticBridge => "语义星桥星区",
+            Self::CoEntity => "共现实体星区",
+            Self::BlockChain => "推理链星区",
+            Self::Adjacent => "时序银道带",
+        }
+    }
+
+    /// 宽容解析后端边/节点关系字符串（兼容历史与新后端命名）
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mo_anchor" | "mo" | "anchor" => Some(Self::MoAnchor),
+            "semantic_bridge" | "semantic" | "bridge" => Some(Self::SemanticBridge),
+            "co_entity" | "cooccur" | "entity" => Some(Self::CoEntity),
+            "block_chain" | "chain" | "reasoning_chain" | "same_block" => Some(Self::BlockChain),
+            "adjacent" | "temporal" | "seq_adjacent" | "next" => Some(Self::Adjacent),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::from_str_opt(raw).unwrap_or(Self::Adjacent)
+    }
+
+    /// 天文星图标准色（浅色宣纸主题自动柔和压深，确保高对比清晰）
+    pub fn color(self) -> Color32 {
+        let base = match self {
+            Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E),       // 暖星金 #F6C86E
+            Self::SemanticBridge => Color32::from_rgb(0x4C, 0xE0, 0xD2), // 极光青 #4CE0D2
+            Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF),       // 星云紫 #B68CFF
+            Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A),     // 珊瑚橙 #FF8B6A
+            Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8),       // 苍穹银蓝 #7EA8D8
+        };
+        let tp = active_palette();
+        if tp.is_light {
+            palette::mix_color(base, tp.text_primary, 0.30, 255)
+        } else {
+            base
+        }
+    }
+}
+
 /// 3D 记忆星图轨道相机与布局缓存状态
 #[derive(Debug, Clone)]
 pub struct StarMapState {
@@ -496,6 +624,17 @@ pub struct StarMapState {
     pub selected_node_id: Option<String>,
     pub layout_fingerprint: u64,
     pub layout_positions: Vec<[f32; 3]>,
+    pub view_mode: StarMapViewMode,
+    pub layout_mode_cached: StarMapViewMode,
+    pub relation_enabled: [bool; 5],
+    pub relation_alpha: [f32; 5],
+    pub backbone_only: bool,
+    pub search_query: String,
+    pub search_match_cursor: usize,
+    pub focus_target_yaw: Option<f32>,
+    pub focus_target_pitch: Option<f32>,
+    pub focus_target_zoom: Option<f32>,
+    pub node_primary_relations: Vec<StarRelationKind>,
 }
 
 impl Default for StarMapState {
@@ -512,6 +651,17 @@ impl Default for StarMapState {
             selected_node_id: None,
             layout_fingerprint: 0,
             layout_positions: Vec::new(),
+            view_mode: StarMapViewMode::RelationConstellation,
+            layout_mode_cached: StarMapViewMode::RelationConstellation,
+            relation_enabled: [true; 5],
+            relation_alpha: [1.0; 5],
+            backbone_only: true,
+            search_query: String::new(),
+            search_match_cursor: 0,
+            focus_target_yaw: None,
+            focus_target_pitch: None,
+            focus_target_zoom: None,
+            node_primary_relations: Vec::new(),
         }
     }
 }
@@ -523,6 +673,116 @@ impl StarMapState {
         self.vel_yaw = 0.0;
         self.vel_pitch = 0.0;
         self.zoom = 1.0;
+        self.focus_target_yaw = None;
+        self.focus_target_pitch = None;
+        self.focus_target_zoom = None;
+    }
+
+    pub fn is_relation_enabled(&self, kind: StarRelationKind) -> bool {
+        self.relation_enabled[kind.index()]
+    }
+
+    pub fn relation_fade(&self, kind: StarRelationKind) -> f32 {
+        self.relation_alpha[kind.index()].clamp(0.0, 1.0)
+    }
+
+    pub fn any_relation_disabled(&self) -> bool {
+        self.relation_enabled.iter().any(|&v| !v)
+    }
+
+    pub fn reset_relations(&mut self) {
+        self.relation_enabled = [true; 5];
+    }
+
+    pub fn toggle_relation(&mut self, kind: StarRelationKind) {
+        let idx = kind.index();
+        let enabled_cnt = self.relation_enabled.iter().filter(|&&v| v).count();
+        if self.relation_enabled[idx] && enabled_cnt <= 1 {
+            // 若点击的是唯一保留的关系类别，自动恢复全部开启，避免全黑空屏
+            self.relation_enabled = [true; 5];
+        } else {
+            self.relation_enabled[idx] = !self.relation_enabled[idx];
+        }
+    }
+
+    pub fn solo_relation(&mut self, kind: StarRelationKind) {
+        let idx = kind.index();
+        let is_already_solo = self
+            .relation_enabled
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == (i == idx));
+        if is_already_solo {
+            self.relation_enabled = [true; 5];
+        } else {
+            self.relation_enabled = [false; 5];
+            self.relation_enabled[idx] = true;
+        }
+    }
+
+    /// 逐帧平滑插值关系可见透明度，返回是否仍在动画过渡中
+    pub fn step_relation_fades(&mut self, dt: f32) -> bool {
+        let mut animating = false;
+        let k = (1.0 - (-10.0 * dt).exp()).clamp(0.08, 1.0);
+        for i in 0..5 {
+            let target = if self.relation_enabled[i] { 1.0 } else { 0.0 };
+            let diff = target - self.relation_alpha[i];
+            if diff.abs() > 0.008 {
+                self.relation_alpha[i] += diff * k;
+                animating = true;
+            } else {
+                self.relation_alpha[i] = target;
+            }
+        }
+        animating
+    }
+
+    /// 根据 3D 球面坐标反解轨道相机目标角度，将目标星平滑旋转到前景视野中央
+    pub fn focus_on_position(&mut self, pos3: [f32; 3]) {
+        let r_xz = (pos3[0] * pos3[0] + pos3[2] * pos3[2]).sqrt();
+        let target_yaw = (-pos3[0]).atan2(pos3[2]);
+        let target_pitch = pos3[1].atan2(r_xz.max(0.001)).clamp(-1.12, 1.12);
+        self.focus_target_yaw = Some(target_yaw);
+        self.focus_target_pitch = Some(target_pitch);
+        self.focus_target_zoom = Some(self.zoom.max(1.22).min(1.65));
+        self.vel_yaw = 0.0;
+        self.vel_pitch = 0.0;
+        self.auto_rotate = false;
+    }
+
+    /// 步进聚焦镜头插值，返回是否仍在平滑移动中
+    pub fn step_focus_camera(&mut self, dt: f32) -> bool {
+        let (Some(ty), Some(tp)) = (self.focus_target_yaw, self.focus_target_pitch) else {
+            return false;
+        };
+        let k = (1.0 - (-7.5 * dt).exp()).clamp(0.06, 1.0);
+        let mut dy = (ty - self.yaw) % TAU;
+        if dy > PI {
+            dy -= TAU;
+        } else if dy < -PI {
+            dy += TAU;
+        }
+        let dp = tp - self.pitch;
+        let dz = self.focus_target_zoom.map(|tz| tz - self.zoom).unwrap_or(0.0);
+
+        if dy.abs() < 0.004 && dp.abs() < 0.004 && dz.abs() < 0.006 {
+            self.yaw = ty.rem_euclid(TAU);
+            self.pitch = tp;
+            if let Some(tz) = self.focus_target_zoom {
+                self.zoom = tz;
+            }
+            self.focus_target_yaw = None;
+            self.focus_target_pitch = None;
+            self.focus_target_zoom = None;
+            false
+        } else {
+            self.yaw = (self.yaw + dy * k).rem_euclid(TAU);
+            self.pitch = (self.pitch + dp * k).clamp(-1.28, 1.28);
+            if let Some(tz) = self.focus_target_zoom {
+                self.zoom += (tz - self.zoom) * k;
+            }
+            true
+        }
     }
 }
 

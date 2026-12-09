@@ -1,12 +1,12 @@
 use super::echo_doctor_panel::{render_echo_diary_subtab, render_echo_doctor_subtab};
 use super::echo_hmm_panel::{render_echo_hmm_subtab, render_echo_index_sync_subtab};
 use super::{
-    build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, non_empty_opt,
-    paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots, quad_bezier_points,
-    render_chip_badge, render_empty_glass_notice, render_icon_disc, render_inline_icon,
-    render_panel_header, render_section_title, render_segmented_glass_bar_wrapped,
-    render_semantic_accent_card, themed_glass_card, truncate_chars, EchoSubTab, PanelsState,
-    StarMapState, ledger_types,
+    build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, ledger_types,
+    non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
+    quad_bezier_eval, quad_bezier_points, render_chip_badge, render_empty_glass_notice,
+    render_icon_disc, render_inline_icon, render_panel_header, render_section_title,
+    render_segmented_glass_bar_wrapped, render_semantic_accent_card, themed_glass_card,
+    truncate_chars, EchoSubTab, PanelsState, StarMapState, StarMapViewMode, StarRelationKind,
 };
 use crate::api::{ApiHub, EchoSurface, SearchMode};
 use crate::models::{
@@ -20,9 +20,9 @@ use crate::ui_kit::{
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
-    Painter, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, Ui,
+    Painter, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -955,7 +955,7 @@ fn render_neighbor_row(
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 子页 2：60FPS 交互式 3D 记忆星图画布 (`EchoSubTab::StarMap`)
+// 子页 2：60FPS 交互式 3D 天文记忆星图画布 (`EchoSubTab::StarMap`)
 // ════════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -964,6 +964,16 @@ pub(crate) enum StarNodeClass {
     Dsh,
     Antigravity,
     NativeOther,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StarMagnitude {
+    /// 一等亮星（枢纽/锚点）：核心 4.6px，外晕 r*1.9，alpha <= 24，选中/悬停展开十字星芒
+    First,
+    /// 二等星：核心 3.1px，外晕 r*1.6，alpha <= 18
+    Second,
+    /// 三等伴星：核心 2.0px，无厚重光晕
+    Third,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -976,7 +986,7 @@ pub(crate) struct ProjectedStar {
     pub radius: f32,
 }
 
-/// 分类星图节点平台/锚点归属（用于确定分层半径与星点主色）。
+/// 分类星图节点平台/锚点归属（用于平台拓扑视图分层与星点主色）。
 pub(crate) fn classify_star_node(node: &GraphTopologyNode) -> StarNodeClass {
     let k = node.kind.trim().to_ascii_lowercase();
     let s = node.source.trim().to_ascii_lowercase();
@@ -994,11 +1004,118 @@ pub(crate) fn classify_star_node(node: &GraphTopologyNode) -> StarNodeClass {
 fn star_class_color(class: StarNodeClass) -> Color32 {
     let tp = active_palette();
     match class {
-        StarNodeClass::MoAnchor => tp.semantic_warn,
+        StarNodeClass::MoAnchor => StarRelationKind::MoAnchor.color(),
         StarNodeClass::Dsh => tp.semantic_info,
-        StarNodeClass::Antigravity => tp.accent_secondary,
-        StarNodeClass::NativeOther => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255),
+        StarNodeClass::Antigravity => StarRelationKind::CoEntity.color(),
+        StarNodeClass::NativeOther => StarRelationKind::SemanticBridge.color(),
     }
+}
+
+fn classify_star_magnitude(node: &GraphTopologyNode, class: StarNodeClass) -> StarMagnitude {
+    if class == StarNodeClass::MoAnchor
+        || node.is_primary_chain
+        || node.degree >= 5
+        || node.calls >= 5
+        || node.active_pulse > 0.35
+    {
+        StarMagnitude::First
+    } else if node.degree >= 2 || node.calls >= 2 || node.active_pulse > 0.05 {
+        StarMagnitude::Second
+    } else {
+        StarMagnitude::Third
+    }
+}
+
+/// 零耦合推算每个节点的主关系类别：
+/// 1) 优先读取后端返回的 `primary_relation`；
+/// 2) 其次真《墨》锚点节点归入 `MoAnchor`；
+/// 3) 其次读取后端 `relation_counts` 按语义加权择优（抑制高频 `adjacent` 淹没语义关系）；
+/// 4) 否则直接扫描 `edges` 自行推算，100% 兼容旧后端！
+pub(crate) fn infer_node_primary_relations(
+    nodes: &[GraphTopologyNode],
+    edges: &[GraphTopologyEdge],
+) -> Vec<StarRelationKind> {
+    // 语义优先权重（对非《墨》节点，优先突出语义桥/推理链/共现归属，避免全部吸回核心环）
+    const SEMANTIC_WEIGHTS: [f32; 5] = [3.2, 5.4, 4.4, 4.8, 0.55];
+
+    let n = nodes.len();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        id_to_idx.insert(node.id.as_str(), i);
+    }
+
+    let mut edge_scores: Vec<[f32; 5]> = vec![[0.0; 5]; n];
+    for e in edges {
+        let rk = StarRelationKind::from_str_lossy(&e.kind);
+        let w = (e.weight as f32).clamp(0.4, 2.5);
+        if let Some(&ia) = id_to_idx.get(e.src.as_str()) {
+            edge_scores[ia][rk.index()] += w;
+        }
+        if let Some(&ib) = id_to_idx.get(e.dst.as_str()) {
+            edge_scores[ib][rk.index()] += w;
+        }
+    }
+
+    let pick_best = |raw_scores: [f32; 5]| -> Option<StarRelationKind> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_val = 0.0_f32;
+        for i in 0..5 {
+            let v = raw_scores[i] * SEMANTIC_WEIGHTS[i];
+            if v > best_val {
+                best_val = v;
+                best_idx = Some(i);
+            }
+        }
+        best_idx.map(|i| StarRelationKind::ALL[i])
+    };
+
+    let mut out = Vec::with_capacity(n);
+    for (i, node) in nodes.iter().enumerate() {
+        // 1. 优先采用后端显式给出的 primary_relation
+        if let Some(rk) = node
+            .primary_relation
+            .as_deref()
+            .and_then(StarRelationKind::from_str_opt)
+        {
+            out.push(rk);
+            continue;
+        }
+
+        // 2. 真《墨》锚点节点归入核心《墨》星环
+        if classify_star_node(node) == StarNodeClass::MoAnchor {
+            out.push(StarRelationKind::MoAnchor);
+            continue;
+        }
+
+        // 3. 若后端提供 relation_counts，按语义加权择优
+        if !node.relation_counts.is_empty() {
+            let mut counts_arr = [0.0_f32; 5];
+            for (k, &c) in &node.relation_counts {
+                let rk = StarRelationKind::from_str_lossy(k);
+                counts_arr[rk.index()] += c as f32;
+            }
+            if let Some(rk) = pick_best(counts_arr) {
+                out.push(rk);
+                continue;
+            }
+        }
+
+        // 4. 从采样 edges 自行推算
+        if let Some(rk) = pick_best(edge_scores[i]) {
+            out.push(rk);
+            continue;
+        }
+
+        // 5. 孤立节点兜底归类
+        if node.is_primary_chain {
+            out.push(StarRelationKind::BlockChain);
+        } else if node.kind.eq_ignore_ascii_case("summary") {
+            out.push(StarRelationKind::SemanticBridge);
+        } else {
+            out.push(StarRelationKind::Adjacent);
+        }
+    }
+    out
 }
 
 fn fnv1a_hash_str(s: &str) -> u64 {
@@ -1019,14 +1136,28 @@ fn topology_fingerprint(nodes: &[GraphTopologyNode], edges: &[GraphTopologyEdge]
     h
 }
 
-/// 确定性 3D 球面分层力导布局器：
-/// - `mo_anchor` 锚点聚于核心恒星球层（r=0.22..0.44）
-/// - `DSH` 与 `Antigravity` 分别聚于东西半球星团扇区（r=0.58..0.95）
-/// - 其他/Native 分布于外环赤道与高纬星带（r=0.64..1.02）
-/// - 经 18 轮轻量级 3D 弹簧吸引 + 球壳排斥松弛，让跨平台桥边与星座脉络清晰舒展。
+/// 确定性 3D 天文星图布局默认入口（默认走「关系星座视图」，保留旧签名以兼容单测与调用方）。
 pub(crate) fn compute_starmap_layout(
     nodes: &[GraphTopologyNode],
     edges: &[GraphTopologyEdge],
+) -> Vec<[f32; 3]> {
+    let primary_rels = infer_node_primary_relations(nodes, edges);
+    compute_starmap_layout_for_mode(
+        nodes,
+        edges,
+        StarMapViewMode::RelationConstellation,
+        &primary_rels,
+    )
+}
+
+/// 双视角 3D 球面分层力导布局器：
+/// - 「关系星座视图」：按 5 大关系类别划分 5 个天球星区（半径 0.42..1.28）+ 28 轮增强斥力松弛，彻底消除中心堆叠毛球；
+/// - 「平台拓扑视图」：按来源平台（MoAnchor / DSH / Antigravity / Native）清晰分区舒展。
+pub(crate) fn compute_starmap_layout_for_mode(
+    nodes: &[GraphTopologyNode],
+    edges: &[GraphTopologyEdge],
+    mode: StarMapViewMode,
+    primary_rels: &[StarRelationKind],
 ) -> Vec<[f32; 3]> {
     let n = nodes.len();
     if n == 0 {
@@ -1034,65 +1165,159 @@ pub(crate) fn compute_starmap_layout(
     }
 
     let mut pos: Vec<[f32; 3]> = Vec::with_capacity(n);
-    let mut target_r: Vec<f32> = Vec::with_capacity(n);
+    let mut anchor_pos: Vec<[f32; 3]> = Vec::with_capacity(n);
+    let mut target_r_bounds: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut is_true_mo: Vec<bool> = Vec::with_capacity(n);
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
 
-    let golden_angle = PI * (3.0 - 5.0_f32.sqrt());
+    // 预统计各分区节点总数与组内序号，采用均匀黄金格点铺开避免同区扎堆
+    let mut group_counts = [0usize; 5];
+    let mut node_group = vec![0usize; n];
+    let mut node_local_idx = vec![0usize; n];
+
     for (i, node) in nodes.iter().enumerate() {
         id_to_idx.insert(node.id.as_str(), i);
         let class = classify_star_node(node);
+        is_true_mo.push(class == StarNodeClass::MoAnchor);
+        let g = match mode {
+            StarMapViewMode::RelationConstellation => primary_rels
+                .get(i)
+                .copied()
+                .unwrap_or(StarRelationKind::Adjacent)
+                .index(),
+            StarMapViewMode::PlatformTopology => match class {
+                StarNodeClass::MoAnchor => 0,
+                StarNodeClass::Dsh => 1,
+                StarNodeClass::Antigravity => 2,
+                StarNodeClass::NativeOther => 3,
+            },
+        };
+        node_group[i] = g;
+        node_local_idx[i] = group_counts[g];
+        group_counts[g] += 1;
+    }
+
+    let golden_ratio_frac = 0.618_034_f32;
+    for (i, node) in nodes.iter().enumerate() {
+        let g = node_group[i];
+        let local_i = node_local_idx[i];
+        let g_total = group_counts[g].max(1) as f32;
+        let frac = (local_i as f32 + 0.5) / g_total;
+        let gold_u = (local_i as f32 * golden_ratio_frac).fract();
+
         let h = fnv1a_hash_str(&node.id);
         let jitter_a = ((h & 0xFFFF) as f32 / 65535.0) - 0.5;
         let jitter_b = (((h >> 16) & 0xFFFF) as f32 / 65535.0) - 0.5;
         let jitter_c = (((h >> 32) & 0xFFFF) as f32 / 65535.0) - 0.5;
+        let deg_pull = (node.degree as f32 / 14.0).clamp(0.0, 1.0);
 
-        let t = (i as f32 + 0.5) / n as f32;
-        let y_fib = 1.0 - 2.0 * t;
-        let ring_r = (1.0 - y_fib * y_fib).max(0.0).sqrt();
-
-        let (theta, y_unit, base_r) = match class {
-            StarNodeClass::MoAnchor => {
-                let th = i as f32 * golden_angle + jitter_a * 0.45;
-                let r = if node.is_primary_chain {
-                    0.22 + (jitter_c.abs() * 0.14)
-                } else {
-                    0.30 + (jitter_c.abs() * 0.16)
-                };
-                (th, (y_fib * 0.8 + jitter_b * 0.25).clamp(-0.95, 0.95), r)
+        let (theta, y_unit, base_r, r_min, r_max) = match mode {
+            StarMapViewMode::RelationConstellation => {
+                let rel = StarRelationKind::ALL[g];
+                match rel {
+                    StarRelationKind::MoAnchor => {
+                        // 北天拱极核心星环：半径 0.42..0.62 均匀环形展开，彻底告别 0.22 小球毛球
+                        let th = frac * TAU + jitter_a * 0.14;
+                        let (r, rmin, rmax) = if is_true_mo[i] {
+                            let tier = (local_i % 3) as f32 * 0.042;
+                            let rr = (0.43 + tier + jitter_c.abs() * 0.032).clamp(0.42, 0.55);
+                            (rr, 0.41, 0.56)
+                        } else {
+                            let rr = (0.57 + jitter_c.abs() * 0.05).clamp(0.56, 0.63);
+                            (rr, 0.56, 0.64)
+                        };
+                        let y_ring = (0.20 + 0.22 * (th * 2.0 + 0.4).sin() + jitter_b * 0.16)
+                            .clamp(-0.26, 0.58);
+                        (th, y_ring, r, rmin, rmax)
+                    }
+                    StarRelationKind::SemanticBridge => {
+                        // 东天扇区（0 deg ~ 90 deg，留边界缓冲 7 deg ~ 83 deg），半径 0.68..1.18
+                        let th = 0.12 + frac * (PI * 0.5 - 0.24) + jitter_a * 0.08;
+                        let r = (0.72 + (1.0 - deg_pull * 0.55) * 0.36 + (gold_u - 0.5) * 0.16)
+                            .clamp(0.68, 1.18);
+                        let y_u = ((gold_u * 2.0 - 1.0) * 0.54 + jitter_b * 0.14).clamp(-0.62, 0.62);
+                        (th, y_u, r, 0.66, 1.20)
+                    }
+                    StarRelationKind::CoEntity => {
+                        // 南天扇区（90 deg ~ 180 deg），半径 0.68..1.18
+                        let th = PI * 0.5 + 0.12 + frac * (PI * 0.5 - 0.24) + jitter_a * 0.08;
+                        let r = (0.72 + (1.0 - deg_pull * 0.55) * 0.36 + (gold_u - 0.5) * 0.16)
+                            .clamp(0.68, 1.18);
+                        let y_u = ((gold_u * 2.0 - 1.0) * 0.54 + jitter_b * 0.14).clamp(-0.62, 0.62);
+                        (th, y_u, r, 0.66, 1.20)
+                    }
+                    StarRelationKind::BlockChain => {
+                        // 西天扇区（180 deg ~ 270 deg），半径 0.68..1.18
+                        let th = PI + 0.12 + frac * (PI * 0.5 - 0.24) + jitter_a * 0.08;
+                        let r = (0.72 + (1.0 - deg_pull * 0.55) * 0.36 + (gold_u - 0.5) * 0.16)
+                            .clamp(0.68, 1.18);
+                        let y_u = ((gold_u * 2.0 - 1.0) * 0.54 + jitter_b * 0.14).clamp(-0.62, 0.62);
+                        (th, y_u, r, 0.66, 1.20)
+                    }
+                    StarRelationKind::Adjacent => {
+                        // 外环银道带（270 deg ~ 360 deg 为主扇区，半径 0.85..1.28）
+                        let span = if group_counts[g] > 36 {
+                            PI * 0.62
+                        } else {
+                            PI * 0.5 - 0.22
+                        };
+                        let center_th = PI * 1.75;
+                        let th = center_th + (frac - 0.5) * span + jitter_a * 0.08;
+                        let r = (0.88 + gold_u * 0.36 + jitter_c * 0.05).clamp(0.85, 1.28);
+                        // 优雅银道倾斜面
+                        let y_u =
+                            ((frac - 0.5) * 0.52 + (gold_u - 0.5) * 0.34 + jitter_b * 0.12)
+                                .clamp(-0.46, 0.46);
+                        (th, y_u, r, 0.84, 1.30)
+                    }
+                }
             }
-            StarNodeClass::Dsh => {
-                // 东半球星团扇区
-                let th = jitter_a * 1.65 + (i as f32 * 0.37).sin() * 0.45;
-                let r = (0.64 + (1.0 - (node.degree as f32 / 14.0).clamp(0.0, 0.5)) * 0.28
-                    + jitter_c * 0.08)
-                    .clamp(0.54, 0.96);
-                (th, (y_fib * 0.85 + jitter_b * 0.22).clamp(-0.92, 0.92), r)
-            }
-            StarNodeClass::Antigravity => {
-                // 西半球星团扇区
-                let th = PI + jitter_a * 1.65 + (i as f32 * 0.41).cos() * 0.45;
-                let r = (0.64 + (1.0 - (node.degree as f32 / 14.0).clamp(0.0, 0.5)) * 0.28
-                    + jitter_c * 0.08)
-                    .clamp(0.54, 0.96);
-                (th, (y_fib * 0.85 + jitter_b * 0.22).clamp(-0.92, 0.92), r)
-            }
-            StarNodeClass::NativeOther => {
-                let th = i as f32 * golden_angle + jitter_a * 0.55;
-                let r = (0.70 + jitter_c * 0.22).clamp(0.58, 1.02);
-                (th, (y_fib * 0.92 + jitter_b * 0.18).clamp(-0.95, 0.95), r)
-            }
+            StarMapViewMode::PlatformTopology => match g {
+                0 => {
+                    // MoAnchor 核心星环
+                    let th = frac * TAU + jitter_a * 0.14;
+                    let r = (0.43 + (local_i % 3) as f32 * 0.042 + jitter_c.abs() * 0.03)
+                        .clamp(0.42, 0.55);
+                    let y_u = (0.18 + 0.24 * (th * 2.0).sin() + jitter_b * 0.18).clamp(-0.35, 0.56);
+                    (th, y_u, r, 0.41, 0.56)
+                }
+                1 => {
+                    // DSH 东半球星团
+                    let th = -PI * 0.36 + frac * (PI * 0.72) + jitter_a * 0.12;
+                    let r = (0.76 + (1.0 - deg_pull * 0.5) * 0.32 + (gold_u - 0.5) * 0.14)
+                        .clamp(0.70, 1.18);
+                    let y_u = ((gold_u * 2.0 - 1.0) * 0.58 + jitter_b * 0.14).clamp(-0.68, 0.68);
+                    (th, y_u, r, 0.68, 1.20)
+                }
+                2 => {
+                    // Antigravity 西半球星团
+                    let th = PI - PI * 0.36 + frac * (PI * 0.72) + jitter_a * 0.12;
+                    let r = (0.76 + (1.0 - deg_pull * 0.5) * 0.32 + (gold_u - 0.5) * 0.14)
+                        .clamp(0.70, 1.18);
+                    let y_u = ((gold_u * 2.0 - 1.0) * 0.58 + jitter_b * 0.14).clamp(-0.68, 0.68);
+                    (th, y_u, r, 0.68, 1.20)
+                }
+                _ => {
+                    // Native / 其它外环星带
+                    let th = frac * TAU + 0.35 + jitter_a * 0.16;
+                    let r = (0.86 + gold_u * 0.36 + jitter_c * 0.05).clamp(0.84, 1.26);
+                    let y_u = ((gold_u * 2.0 - 1.0) * 0.50 + jitter_b * 0.14).clamp(-0.60, 0.60);
+                    (th, y_u, r, 0.82, 1.28)
+                }
+            },
         };
 
-        let radial_xy = (1.0 - y_unit * y_unit).max(0.05).sqrt().max(ring_r * 0.25);
+        let radial_xy = (1.0 - y_unit * y_unit).max(0.08).sqrt();
         let x = theta.cos() * radial_xy * base_r;
         let y = y_unit * base_r;
         let z = theta.sin() * radial_xy * base_r;
         pos.push([x, y, z]);
-        target_r.push(base_r);
+        anchor_pos.push([x, y, z]);
+        target_r_bounds.push((r_min, r_max));
     }
 
-    // 预构建边索引列表
-    let edge_pairs: Vec<(usize, usize, f32)> = edges
+    // 预构建力导向弹簧边（跨星区边设定较长理想距离，防止把分区拉塌回圆心）
+    let edge_pairs: Vec<(usize, usize, f32, f32)> = edges
         .iter()
         .filter_map(|e| {
             let a = *id_to_idx.get(e.src.as_str())?;
@@ -1100,36 +1325,44 @@ pub(crate) fn compute_starmap_layout(
             if a == b {
                 return None;
             }
-            let k = e.kind.to_ascii_lowercase();
-            let strength = if k == "mo_anchor" {
-                0.038
-            } else if k == "semantic_bridge" {
-                0.024
-            } else {
-                0.016
-            } * (e.weight as f32).clamp(0.4, 2.0);
-            Some((a, b, strength))
+            let rk = StarRelationKind::from_str_lossy(&e.kind);
+            let same_group = node_group[a] == node_group[b];
+            let base_s = match rk {
+                StarRelationKind::MoAnchor => 0.018,
+                StarRelationKind::SemanticBridge => 0.016,
+                StarRelationKind::BlockChain => 0.020,
+                StarRelationKind::CoEntity => 0.015,
+                StarRelationKind::Adjacent => 0.006,
+            };
+            let strength = base_s * (e.weight as f32).clamp(0.4, 2.0) * if same_group { 1.0 } else { 0.45 };
+            let ideal = if same_group { 0.30 } else { 0.68 };
+            Some((a, b, strength, ideal))
         })
         .collect();
 
-    // 18 轮轻量级 3D 力导松弛（上限 220 节点 O(N^2) 仅数十万次浮点操作，<1ms）
+    // 28 轮增强 3D 斥力 + 轻量弹簧 + 扇区软锚定松弛
     let mut disp = vec![[0.0_f32; 3]; n];
-    let repulse_stride = if n > 180 { 2 } else { 1 };
-    for _iter in 0..18 {
+    let repulse_stride = if n > 200 { 2 } else { 1 };
+    for _iter in 0..28 {
         for d in &mut disp {
             *d = [0.0, 0.0, 0.0];
         }
 
-        // 排斥力：避免近距星点重叠
+        // 增强排斥力：确保同区星点与核心星环均匀疏朗、零毛球堆叠
         for i in 0..n {
             let mut j = i + 1;
             while j < n {
                 let dx = pos[i][0] - pos[j][0];
                 let dy = pos[i][1] - pos[j][1];
                 let dz = pos[i][2] - pos[j][2];
-                let d2 = dx * dx + dy * dy + dz * dz + 0.008;
-                if d2 < 0.28 {
-                    let f = 0.0042 / d2;
+                let d2 = dx * dx + dy * dy + dz * dz + 0.012;
+                if d2 < 0.42 {
+                    let boost = if node_group[i] == node_group[j] && d2 < 0.16 {
+                        1.55
+                    } else {
+                        1.0
+                    };
+                    let f = (0.0085 * boost) / d2;
                     let fx = dx * f;
                     let fy = dy * f;
                     let fz = dz * f;
@@ -1144,13 +1377,12 @@ pub(crate) fn compute_starmap_layout(
             }
         }
 
-        // 弹簧引力：拉近关联记忆节点形成星座
-        for &(a, b, strength) in &edge_pairs {
+        // 柔和弹簧引力：拉近同星座关联恒星
+        for &(a, b, strength, ideal) in &edge_pairs {
             let dx = pos[b][0] - pos[a][0];
             let dy = pos[b][1] - pos[a][1];
             let dz = pos[b][2] - pos[a][2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(0.001);
-            let ideal = 0.34_f32;
             let delta = (dist - ideal) * strength / dist;
             disp[a][0] += dx * delta;
             disp[a][1] += dy * delta;
@@ -1160,28 +1392,36 @@ pub(crate) fn compute_starmap_layout(
             disp[b][2] -= dz * delta;
         }
 
-        // 积分更新 + 软球壳归位
+        // 积分更新 + 扇区软锚定 + 轨道壳层限幅
         for i in 0..n {
             let step_len = (disp[i][0] * disp[i][0]
                 + disp[i][1] * disp[i][1]
                 + disp[i][2] * disp[i][2])
                 .sqrt();
-            let cap = 0.06_f32;
+            let cap = 0.065_f32;
             let scale = if step_len > cap { cap / step_len } else { 1.0 };
             pos[i][0] += disp[i][0] * scale;
             pos[i][1] += disp[i][1] * scale;
             pos[i][2] += disp[i][2] * scale;
+
+            // 16% 柔拉向初始星座扇区锚点，保持 5 大天区边界清朗
+            pos[i][0] = pos[i][0] * 0.84 + anchor_pos[i][0] * 0.16;
+            pos[i][1] = pos[i][1] * 0.84 + anchor_pos[i][1] * 0.16;
+            pos[i][2] = pos[i][2] * 0.84 + anchor_pos[i][2] * 0.16;
 
             let cur_r = (pos[i][0] * pos[i][0]
                 + pos[i][1] * pos[i][1]
                 + pos[i][2] * pos[i][2])
                 .sqrt()
                 .max(0.01);
-            let blended_r = cur_r * 0.72 + target_r[i] * 0.28;
-            let r_ratio = blended_r / cur_r;
-            pos[i][0] *= r_ratio;
-            pos[i][1] *= r_ratio;
-            pos[i][2] *= r_ratio;
+            let (r_min, r_max) = target_r_bounds[i];
+            let clamped_r = cur_r.clamp(r_min, r_max);
+            if (clamped_r - cur_r).abs() > 1e-4 {
+                let r_ratio = clamped_r / cur_r;
+                pos[i][0] *= r_ratio;
+                pos[i][1] *= r_ratio;
+                pos[i][2] *= r_ratio;
+            }
         }
     }
 
@@ -1211,9 +1451,9 @@ pub(crate) fn project_star_3d(
     let y2 = y1 * cp - z1 * sp;
     let z2 = y1 * sp + z1 * cp;
 
-    let cam_dist = 3.15_f32;
+    let cam_dist = 3.45_f32;
     let persp = cam_dist / (cam_dist - z2).max(0.45);
-    let base_scale = rect.width().min(rect.height()) * 0.40 * zoom.clamp(0.4, 3.0);
+    let base_scale = rect.width().min(rect.height()) * 0.34 * zoom.clamp(0.4, 3.0);
     let center = rect.center();
     let screen = pos2(
         center.x + x2 * base_scale * persp,
@@ -1252,10 +1492,112 @@ pub(crate) fn hit_test_projected_stars(
 
 fn ensure_starmap_layout(star_map: &mut StarMapState, topo: &GraphTopologyResponse) {
     let fp = topology_fingerprint(&topo.nodes, &topo.edges);
-    if star_map.layout_fingerprint != fp || star_map.layout_positions.len() != topo.nodes.len() {
-        star_map.layout_positions = compute_starmap_layout(&topo.nodes, &topo.edges);
+    let needs_recompute = star_map.layout_fingerprint != fp
+        || star_map.layout_positions.len() != topo.nodes.len()
+        || star_map.node_primary_relations.len() != topo.nodes.len()
+        || star_map.layout_mode_cached != star_map.view_mode;
+    if needs_recompute {
+        if star_map.layout_fingerprint != fp
+            || star_map.node_primary_relations.len() != topo.nodes.len()
+        {
+            star_map.node_primary_relations =
+                infer_node_primary_relations(&topo.nodes, &topo.edges);
+        }
+        star_map.layout_positions = compute_starmap_layout_for_mode(
+            &topo.nodes,
+            &topo.edges,
+            star_map.view_mode,
+            &star_map.node_primary_relations,
+        );
         star_map.layout_fingerprint = fp;
+        star_map.layout_mode_cached = star_map.view_mode;
     }
+}
+
+fn render_relation_filter_pill(
+    ui: &mut Ui,
+    kind: StarRelationKind,
+    sampled_cnt: usize,
+    total_cnt: usize,
+    enabled: bool,
+    solo_active: bool,
+) -> Response {
+    let tp = active_palette();
+    let col = kind.color();
+    let label_txt = format!("{} {}", kind.label_zh(), sampled_cnt);
+    let galley = ui.painter().layout_no_wrap(
+        label_txt,
+        FontId::proportional(11.5),
+        if enabled { tp.text_primary } else { tp.text_muted },
+    );
+    let desired = vec2(galley.size().x + 26.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(12);
+        let fill = if enabled {
+            let mix = if solo_active {
+                0.24
+            } else if resp.hovered() {
+                0.19
+            } else {
+                0.13
+            };
+            palette::mix_color(tp.bg_input, col, mix, 232)
+        } else if resp.hovered() {
+            palette::with_alpha(tp.bg_input, 190)
+        } else {
+            palette::with_alpha(tp.bg_input, 128)
+        };
+        let stroke_col = if enabled {
+            palette::with_alpha(col, if solo_active { 220 } else if resp.hovered() { 195 } else { 145 })
+        } else {
+            palette::with_alpha(tp.border_glass, 95)
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(if solo_active { 1.35_f32 } else { 1.0_f32 }, stroke_col),
+            StrokeKind::Inside,
+        );
+
+        let dot_c = pos2(rect.left() + 11.0, rect.center().y);
+        if enabled {
+            p.circle_filled(dot_c, 5.0, palette::with_alpha(col, 46));
+            p.circle_filled(dot_c, 3.2, col);
+            p.circle_filled(
+                dot_c,
+                1.1,
+                palette::with_alpha(Color32::WHITE, if tp.is_light { 160 } else { 220 }),
+            );
+        } else {
+            p.circle_stroke(
+                dot_c,
+                3.0,
+                Stroke::new(1.0_f32, palette::with_alpha(col, 110)),
+            );
+        }
+
+        let txt_pos = pos2(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5);
+        p.galley(
+            txt_pos,
+            galley,
+            if enabled { tp.text_primary } else { tp.text_muted },
+        );
+    }
+
+    resp.on_hover_text(format!(
+        "{} ({})\n当前采样 {} 条 · 全库 {} 条\n单击开关该关系星群 · 双击独奏该星区",
+        kind.sector_title(),
+        kind.key(),
+        sampled_cnt,
+        total_cnt.max(sampled_cnt)
+    ))
 }
 
 fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
@@ -1272,16 +1614,70 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         );
     }
 
-    // ── 顶部统计栏 + 交互控制栏 ────────────────────────────────────────────
+    // 预提取当前拓扑的 5 类关系边统计与搜索命中列表（避免闭包内可变/不可变借用冲突）
+    let mut sampled_rel_counts = [0usize; 5];
+    let mut total_rel_counts = [0usize; 5];
+    let mut search_matches: Vec<(usize, String, String)> = Vec::new();
+    let search_needle = state.star_map.search_query.trim().to_lowercase();
+
+    if let Some(topo) = &state.graph_topology {
+        for e in &topo.edges {
+            let rk = StarRelationKind::from_str_lossy(&e.kind);
+            sampled_rel_counts[rk.index()] += 1;
+        }
+        if !topo.stats.edges_by_kind.is_empty() {
+            for (k, st) in &topo.stats.edges_by_kind {
+                let rk = StarRelationKind::from_str_lossy(k);
+                total_rel_counts[rk.index()] += st.count;
+            }
+        } else {
+            for (k, &c) in &topo.stats.edge_counts {
+                let rk = StarRelationKind::from_str_lossy(k);
+                total_rel_counts[rk.index()] += c;
+            }
+        }
+        if !search_needle.is_empty() {
+            for (idx, n) in topo.nodes.iter().enumerate() {
+                if n.label.to_lowercase().contains(&search_needle)
+                    || n.id.to_lowercase().contains(&search_needle)
+                    || n.ptr.to_lowercase().contains(&search_needle)
+                    || n.source.to_lowercase().contains(&search_needle)
+                {
+                    search_matches.push((idx, n.id.clone(), n.ptr.clone()));
+                }
+            }
+        }
+    }
+
+    let mut ptr_to_open: Option<String> = None;
+    let mut jump_search_query: Option<String> = None;
+    let mut focus_node_idx: Option<usize> = None;
+
+    // ── 顶部控制台：双视角切换 + 5 类可交互关系筛选 + 星图定位搜索 ──────────
     themed_glass_card(ui, Some(tp.accent_highlight), |ui| {
+        // 第 1 行：标题 + 双视角胶囊切换 + 右侧织网/刷新动作
         ui.horizontal_wrapped(|ui| {
             render_section_title(
                 ui,
                 IconKind::Galaxy,
-                "3D 记忆星图 · 跨平台异构拓扑与织网控制台",
+                "3D 记忆星图 · 天文星座拓扑台",
                 tp.accent_highlight,
                 elapsed,
             );
+            ui.add_space(6.0);
+
+            // 双视角布局切换胶囊（关系星座视图 / 平台拓扑视图）
+            for mode in StarMapViewMode::ALL {
+                let active = state.star_map.view_mode == mode;
+                let accent = match mode {
+                    StarMapViewMode::RelationConstellation => StarRelationKind::SemanticBridge.color(),
+                    StarMapViewMode::PlatformTopology => tp.accent_primary,
+                };
+                if filter_chip(ui, mode.label_zh(), None, active, accent, elapsed).clicked() {
+                    state.star_map.view_mode = mode;
+                }
+            }
+
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
@@ -1352,25 +1748,69 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
 
         ui.add_space(7.0);
 
-        // 统计徽章行：总节点数、总边数、跨平台桥边数、各边类型占比徽章
+        // 第 2 行：可交互 5 类关系筛选徽章（单击开关 / 双击独奏）+ 核心摘要计数
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            let enabled_count = state
+                .star_map
+                .relation_enabled
+                .iter()
+                .filter(|&&v| v)
+                .count();
+            for kind in StarRelationKind::ALL {
+                let enabled = state.star_map.is_relation_enabled(kind);
+                let solo = enabled && enabled_count == 1;
+                let resp = render_relation_filter_pill(
+                    ui,
+                    kind,
+                    sampled_rel_counts[kind.index()],
+                    total_rel_counts[kind.index()],
+                    enabled,
+                    solo,
+                );
+                if resp.double_clicked() {
+                    state.star_map.solo_relation(kind);
+                } else if resp.clicked() {
+                    state.star_map.toggle_relation(kind);
+                }
+            }
+
+            if state.star_map.any_relation_disabled() {
+                if action_pill_button(
+                    ui,
+                    None,
+                    "显示全部",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .on_hover_text("恢复显示全部 5 类关系星区")
+                .clicked()
+                {
+                    state.star_map.reset_relations();
+                }
+            }
+
+            ui.add_space(4.0);
             if let Some(topo) = &state.graph_topology {
                 let st = &topo.stats;
                 let total_nodes = st.total_nodes.max(topo.nodes.len());
                 let total_edges = st.total_edges.max(topo.edges.len());
                 render_chip_badge(
                     ui,
-                    &format!("总节点 {total_nodes} (采样 {})", topo.nodes.len()),
+                    &format!("星体 {}/{}", topo.nodes.len(), total_nodes),
                     tp.accent_secondary,
                 );
                 render_chip_badge(
                     ui,
-                    &format!("总边数 {total_edges} (采样 {})", topo.edges.len()),
+                    &format!("星轨 {}/{}", topo.edges.len(), total_edges),
                     tp.accent_primary,
                 );
                 render_chip_badge(
                     ui,
-                    &format!("跨平台桥边 {}", st.cross_platform_edges),
+                    &format!("跨平台桥 {}", st.cross_platform_edges),
                     crate::theme::active_palette().semantic_ok,
                 );
                 if st.active_pulse_nodes > 0 {
@@ -1382,33 +1822,6 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 }
                 if let Some(ms) = topo.ms {
                     render_chip_badge(ui, &format!("{ms}ms"), tp.text_muted);
-                }
-
-                // 各边类型占比徽章（按 count 降序）
-                let mut kind_stats: Vec<(&String, usize, f64)> = if !st.edges_by_kind.is_empty() {
-                    st.edges_by_kind
-                        .iter()
-                        .map(|(k, v)| (k, v.count, v.ratio))
-                        .collect()
-                } else {
-                    let sum = st.edge_counts.values().sum::<usize>().max(1) as f64;
-                    st.edge_counts
-                        .iter()
-                        .map(|(k, &c)| (k, c, c as f64 / sum))
-                        .collect()
-                };
-                kind_stats.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-
-                for (kind, count, ratio) in kind_stats.into_iter().take(6) {
-                    let pct = if ratio > 0.0 {
-                        ratio * 100.0
-                    } else if total_edges > 0 {
-                        (count as f64 / total_edges as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let col = edge_kind_color(kind);
-                    render_chip_badge(ui, &format!("{kind} {count} ({pct:.1}%)"), col);
                 }
             } else if state.graph_topology_busy {
                 status_beacon(
@@ -1425,20 +1838,91 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
 
         ui.add_space(7.0);
 
-        // 交互控制与图例行：自动自转开关 + 重置视角 + 仅看跨平台桥边 + 节点图例
+        // 第 3 行：星图定位搜索框 + 主干密度/跨平台/自转开关 + 重置视角
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.y = 5.0;
+
+            let search_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.star_map.search_query)
+                    .hint_text("定位恒星名称 / 门牌 / 来源…")
+                    .desired_width(196.0)
+                    .margin(Margin::symmetric(9, 5)),
+            );
+            let enter_focus =
+                search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+            if !search_needle.is_empty() {
+                let match_cnt = search_matches.len();
+                render_chip_badge(
+                    ui,
+                    &format!("命中 {match_cnt}"),
+                    if match_cnt > 0 {
+                        crate::theme::active_palette().semantic_ok
+                    } else {
+                        tp.text_muted
+                    },
+                );
+                if match_cnt > 0
+                    && (enter_focus
+                        || action_pill_button(
+                            ui,
+                            Some(IconKind::SearchEcho),
+                            "聚焦定位",
+                            StarRelationKind::SemanticBridge.color(),
+                            false,
+                            elapsed,
+                        )
+                        .on_hover_text("将视野平滑旋转至下一颗匹配恒星并选中查看详情")
+                        .clicked())
+                {
+                    let pick = state.star_map.search_match_cursor % match_cnt;
+                    state.star_map.search_match_cursor = (pick + 1) % match_cnt;
+                    let (idx, nid, ptr) = &search_matches[pick];
+                    state.star_map.selected_node_id = Some(nid.clone());
+                    focus_node_idx = Some(*idx);
+                    if !ptr.trim().is_empty() {
+                        ptr_to_open = Some(ptr.clone());
+                    }
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    "",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .on_hover_text("清空星图搜索")
+                .clicked()
+                {
+                    state.star_map.search_query.clear();
+                    state.star_map.search_match_cursor = 0;
+                }
+            }
+
             toggle_pill_switch(
                 ui,
-                &mut state.star_map.auto_rotate,
-                "自动自转",
-                crate::theme::active_palette().semantic_ok,
-            );
+                &mut state.star_map.backbone_only,
+                "仅看主干",
+                StarRelationKind::SemanticBridge.color(),
+            )
+            .on_hover_text("默认弱化/隐藏密集的时序邻接细丝，避免蜘蛛网糊屏；悬停某颗星时仍自动显现其全部 1-hop 时序连线");
+
             toggle_pill_switch(
                 ui,
                 &mut state.star_map.only_cross_platform,
                 "聚焦跨平台桥边",
                 tp.accent_primary,
             );
+
+            toggle_pill_switch(
+                ui,
+                &mut state.star_map.auto_rotate,
+                "自动自转",
+                crate::theme::active_palette().semantic_ok,
+            );
+
             if action_pill_button(
                 ui,
                 Some(IconKind::RefreshSync),
@@ -1452,11 +1936,13 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 state.star_map.reset_camera();
             }
 
-            ui.add_space(6.0);
-            render_chip_badge(ui, "鎏金星芒: 墨锚点", tp.semantic_warn);
-            render_chip_badge(ui, "钴蓝: DSH", tp.semantic_info);
-            render_chip_badge(ui, "紫罗兰: Antigravity", tp.accent_secondary);
-            render_chip_badge(ui, "海沫青: Native", tp.accent_highlight);
+            if state.star_map.view_mode == StarMapViewMode::PlatformTopology {
+                ui.add_space(4.0);
+                render_chip_badge(ui, "鎏金星芒: 墨锚点", StarRelationKind::MoAnchor.color());
+                render_chip_badge(ui, "钴蓝: DSH", tp.semantic_info);
+                render_chip_badge(ui, "紫罗兰: Antigravity", StarRelationKind::CoEntity.color());
+                render_chip_badge(ui, "海沫青: Native", StarRelationKind::SemanticBridge.color());
+            }
         });
 
         // 织网回执条（诚实展示 dry_run / 只读拒写 / 错误原因，绝不静默吞错）
@@ -1554,19 +2040,63 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         }
     });
 
+    // 若用户点击「聚焦定位」，先确保布局已计算并立即平滑旋转相机至目标星
+    if let Some(idx) = focus_node_idx {
+        if let Some(topo) = state.graph_topology.clone() {
+            ensure_starmap_layout(&mut state.star_map, &topo);
+            if let Some(&pos3) = state.star_map.layout_positions.get(idx) {
+                state.star_map.focus_on_position(pos3);
+            }
+        }
+    }
+
     ui.add_space(10.0);
 
-    // ── 主画布区：开启了一手原文抽屉时分左右双栏，否则全宽展示 3D 记忆星图 ──
+    // 准备当前选中恒星快照（用于在右侧展示恒星档案 + 一键聚焦/跳转检索）
+    let selected_star_snap: Option<(usize, GraphTopologyNode, StarRelationKind, [usize; 5])> =
+        state.star_map.selected_node_id.as_deref().and_then(|sel_id| {
+            let topo = state.graph_topology.as_ref()?;
+            let idx = topo.nodes.iter().position(|n| n.id == sel_id)?;
+            let node = topo.nodes[idx].clone();
+            let rel = state
+                .star_map
+                .node_primary_relations
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| {
+                    node.primary_relation
+                        .as_deref()
+                        .and_then(StarRelationKind::from_str_opt)
+                        .unwrap_or_else(|| {
+                            if classify_star_node(&node) == StarNodeClass::MoAnchor {
+                                StarRelationKind::MoAnchor
+                            } else {
+                                StarRelationKind::Adjacent
+                            }
+                        })
+                });
+            let mut rel_deg = [0usize; 5];
+            for e in &topo.edges {
+                if e.src == sel_id || e.dst == sel_id {
+                    let rk = StarRelationKind::from_str_lossy(&e.kind);
+                    rel_deg[rk.index()] += 1;
+                }
+            }
+            Some((idx, node, rel, rel_deg))
+        });
+
     let has_open_drawer = state.open_busy
         || state.open_result.is_some()
         || state.open_error.is_some()
         || state.open_ptr.is_some();
+    let has_side_panel = selected_star_snap.is_some() || has_open_drawer;
 
-    let mut ptr_to_open: Option<String> = None;
     let mut close_open_drawer = false;
-    let canvas_h = ui.available_height().clamp(360.0, 620.0);
+    let mut clear_selected_star = false;
+    let mut focus_selected_idx: Option<usize> = None;
+    let canvas_h = ui.available_height().clamp(380.0, 660.0);
 
-    if has_open_drawer {
+    if has_side_panel {
         let total_w = ui.available_width();
         let left_w = (total_w * 0.62).max(360.0);
         let right_w = (total_w - left_w - 12.0).max(260.0);
@@ -1583,13 +2113,32 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
                 vec2(right_w, canvas_h),
                 Layout::top_down(Align::LEFT),
                 |ui| {
-                    render_echo_open_drawer(
-                        ui,
-                        state,
-                        elapsed,
-                        &mut ptr_to_open,
-                        &mut close_open_drawer,
-                    );
+                    if let Some((sel_idx, sel_node, sel_rel, rel_deg)) = &selected_star_snap {
+                        render_selected_star_card(
+                            ui,
+                            *sel_idx,
+                            sel_node,
+                            *sel_rel,
+                            *rel_deg,
+                            elapsed,
+                            &mut focus_selected_idx,
+                            &mut ptr_to_open,
+                            &mut jump_search_query,
+                            &mut clear_selected_star,
+                        );
+                        if has_open_drawer {
+                            ui.add_space(8.0);
+                        }
+                    }
+                    if has_open_drawer {
+                        render_echo_open_drawer(
+                            ui,
+                            state,
+                            elapsed,
+                            &mut ptr_to_open,
+                            &mut close_open_drawer,
+                        );
+                    }
                 },
             );
         });
@@ -1597,6 +2146,17 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         render_starmap_3d_canvas(ui, state, canvas_h, elapsed, &mut ptr_to_open);
     }
 
+    if let Some(idx) = focus_selected_idx {
+        if let Some(&pos3) = state.star_map.layout_positions.get(idx) {
+            state.star_map.focus_on_position(pos3);
+        }
+    }
+    if clear_selected_star {
+        state.star_map.selected_node_id = None;
+        if !has_open_drawer {
+            close_open_drawer = true;
+        }
+    }
     if close_open_drawer {
         state.open_ptr = None;
         state.open_result = None;
@@ -1609,17 +2169,158 @@ fn render_echo_starmap_subtab(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState
         state.open_error = None;
         api.open_echo_ptr(ptr);
     }
+    if let Some(q) = jump_search_query {
+        state.search_query = q.clone();
+        state.search_mode = SearchMode::EchoGraph;
+        state.echo_sub_tab = EchoSubTab::Search;
+        state.search_busy = true;
+        state.search_error = None;
+        api.search_unified(
+            q,
+            state.search_mode,
+            state.echo_surface,
+            state.search_limit,
+            non_empty_opt(&state.hmm_session_id),
+        );
+    }
 }
 
-fn edge_kind_color(kind: &str) -> Color32 {
+#[allow(clippy::too_many_arguments)]
+fn render_selected_star_card(
+    ui: &mut Ui,
+    idx: usize,
+    node: &GraphTopologyNode,
+    primary_rel: StarRelationKind,
+    rel_deg: [usize; 5],
+    elapsed: f32,
+    focus_idx: &mut Option<usize>,
+    ptr_to_open: &mut Option<String>,
+    jump_search_query: &mut Option<String>,
+    close_clicked: &mut bool,
+) {
     let tp = active_palette();
-    match kind.to_ascii_lowercase().as_str() {
-        "semantic_bridge" => crate::theme::active_palette().semantic_ok,
-        "mo_anchor" => crate::theme::active_palette().semantic_warn,
-        "co_entity" => tp.accent_secondary,
-        "cooccur" => tp.accent_primary,
-        _ => tp.text_secondary,
-    }
+    let accent = primary_rel.color();
+    themed_glass_card(ui, Some(accent), |ui| {
+        ui.horizontal(|ui| {
+            render_inline_icon(ui, IconKind::Galaxy, 14.5, accent, elapsed);
+            let title = if !node.label.trim().is_empty() {
+                truncate_chars(&node.label, 22)
+            } else {
+                truncate_chars(&node.id, 22)
+            };
+            ui.label(crate::ui_kit::bold_text(&title, 13.5, tp.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Close),
+                    "",
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .on_hover_text("取消选中恒星")
+                .clicked()
+                {
+                    *close_clicked = true;
+                }
+            });
+        });
+
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            render_chip_badge(ui, primary_rel.sector_title(), accent);
+            if !node.source.trim().is_empty() {
+                render_chip_badge(ui, &node.source, tp.accent_secondary);
+            }
+            if !node.kind.trim().is_empty() {
+                render_chip_badge(ui, &node.kind, tp.text_secondary);
+            }
+            render_chip_badge(
+                ui,
+                &format!("度 {} · 调用 {}", node.degree, node.calls),
+                tp.text_muted,
+            );
+            if node.active_pulse > 0.01 {
+                render_chip_badge(
+                    ui,
+                    &format!("脉搏 {:.2}", node.active_pulse),
+                    crate::theme::active_palette().seal_red,
+                );
+            }
+        });
+
+        // 1-hop 关系构成微徽章
+        let has_rel_breakdown = rel_deg.iter().any(|&c| c > 0);
+        if has_rel_breakdown {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for kind in StarRelationKind::ALL {
+                    let c = rel_deg[kind.index()];
+                    if c > 0 {
+                        render_chip_badge(ui, &format!("{} {}", kind.label_zh(), c), kind.color());
+                    }
+                }
+            });
+        }
+
+        if !node.ptr.trim().is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("门牌: {}", truncate_chars(&node.ptr, 42)))
+                    .monospace()
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_ok),
+            );
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Galaxy),
+                "聚焦视角",
+                accent,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                *focus_idx = Some(idx);
+            }
+            if !node.ptr.trim().is_empty()
+                && action_pill_button(
+                    ui,
+                    Some(IconKind::Layers),
+                    "展开一手原文",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+            {
+                *ptr_to_open = Some(node.ptr.clone());
+            }
+            let search_seed = if !node.label.trim().is_empty() {
+                node.label.trim().to_string()
+            } else {
+                node.id.trim().to_string()
+            };
+            if !search_seed.is_empty()
+                && action_pill_button(
+                    ui,
+                    Some(IconKind::SearchEcho),
+                    "在 ECHO 中检索",
+                    tp.accent_primary,
+                    false,
+                    elapsed,
+                )
+                .on_hover_text("携带该恒星关键词跳转至真 ECHO 图记忆检索")
+                .clicked()
+            {
+                *jump_search_query = Some(truncate_chars(&search_seed, 32));
+            }
+        });
+    });
 }
 
 fn render_starmap_3d_canvas(
@@ -1636,35 +2337,45 @@ fn render_starmap_3d_canvas(
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
     let p = ui.painter_at(rect);
 
-    // 1. 深空暗玻璃底座 + 双极光径向辉光 + 精密网格 + 背景星尘
+    // 1. 深空暗玻璃底座 + 克制星云底辉 + 轻盈经纬网格 + 远景背景星尘
     paint_glass_panel(&p, rect, 16.0, tp.bg_deep, tp.accent_highlight, true);
+    let nebula_a = if tp.is_light { 10 } else { 14 };
     paint_radial_glow(
         &p,
-        pos2(rect.left() + rect.width() * 0.25, rect.top() + rect.height() * 0.28),
-        rect.width().min(rect.height()) * 0.55,
+        pos2(rect.left() + rect.width() * 0.24, rect.top() + rect.height() * 0.26),
+        rect.width().min(rect.height()) * 0.52,
         tp.accent_primary,
-        18,
+        nebula_a,
     );
     paint_radial_glow(
         &p,
-        pos2(rect.right() - rect.width() * 0.24, rect.bottom() - rect.height() * 0.24),
-        rect.width().min(rect.height()) * 0.50,
+        pos2(rect.right() - rect.width() * 0.22, rect.bottom() - rect.height() * 0.22),
+        rect.width().min(rect.height()) * 0.46,
         tp.accent_secondary,
-        16,
+        nebula_a,
     );
-    paint_canvas_tech_grid(&p, rect, tp.accent_secondary, 44.0);
-    paint_starfield_dots(&p, rect, 64, elapsed);
+    paint_canvas_tech_grid(&p, rect, tp.accent_secondary, 48.0);
+    paint_starfield_dots(&p, rect, 54, elapsed);
 
-    // 2. 轨道相机交互：鼠标左键拖拽 360° 旋转 + 松手惯性滑行 + 滚轮缩放 + 自动缓慢自转
+    // 2. 平滑更新关系筛选淡隐与聚焦相机动画
+    let fade_animating = state.star_map.step_relation_fades(dt);
+    let mut focus_animating = false;
+
+    // 轨道相机交互：鼠标左键拖拽 360 deg 旋转 + 松手惯性滑行 + 滚轮缩放 + 自动缓慢自转
     if resp.dragged_by(egui::PointerButton::Primary) {
         let delta = resp.drag_delta();
         let dyaw = delta.x * 0.0085;
         let dpitch = delta.y * 0.0075;
+        state.star_map.focus_target_yaw = None;
+        state.star_map.focus_target_pitch = None;
+        state.star_map.focus_target_zoom = None;
         state.star_map.yaw = (state.star_map.yaw + dyaw) % TAU;
         state.star_map.pitch = (state.star_map.pitch + dpitch).clamp(-1.28, 1.28);
         state.star_map.vel_yaw = dyaw / dt.max(0.008);
         state.star_map.vel_pitch = dpitch / dt.max(0.008);
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if state.star_map.focus_target_yaw.is_some() {
+        focus_animating = state.star_map.step_focus_camera(dt);
     } else {
         // 惯性阻尼旋转
         let damping = (-4.2 * dt).exp();
@@ -1678,7 +2389,7 @@ fn render_starmap_3d_canvas(
             state.star_map.vel_yaw = 0.0;
             state.star_map.vel_pitch = 0.0;
             if state.star_map.auto_rotate {
-                state.star_map.yaw = (state.star_map.yaw + dt * 0.16) % TAU;
+                state.star_map.yaw = (state.star_map.yaw + dt * 0.13) % TAU;
             }
         }
     }
@@ -1686,18 +2397,21 @@ fn render_starmap_3d_canvas(
     if resp.hovered() {
         let scroll_y = ui.ctx().input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.1 {
+            state.star_map.focus_target_zoom = None;
             let factor = (1.0 + scroll_y * 0.0018).clamp(0.82, 1.22);
             state.star_map.zoom = (state.star_map.zoom * factor).clamp(0.45, 2.8);
         }
     }
 
-    // 3. 3D 旋转天球大圆星盘（赤道环 + 两条倾斜经纬星轨，随相机 yaw/pitch 真实透视旋转）
-    paint_celestial_sphere_rings(
+    // 3. 3D 旋转天球经纬星环 + 5 大星座分区中文名自然投影
+    paint_celestial_sphere_and_sectors(
         &p,
         rect,
         state.star_map.yaw,
         state.star_map.pitch,
         state.star_map.zoom,
+        state.star_map.view_mode,
+        &state.star_map.relation_alpha,
         tp.accent_secondary,
         tp.accent_primary,
     );
@@ -1753,11 +2467,27 @@ fn render_starmap_3d_canvas(
 
     ensure_starmap_layout(&mut state.star_map, &topo);
 
-    // 4. 投影所有 3D 星点
-    let mut projected: Vec<ProjectedStar> = Vec::with_capacity(topo.nodes.len());
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(topo.nodes.len());
+    let n = topo.nodes.len();
+    let search_needle = state.star_map.search_query.trim().to_lowercase();
+    let mut search_hits: HashSet<usize> = HashSet::new();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+
+    // 4. 投影所有 3D 星点（克制三档星等尺寸）
+    let mut projected: Vec<ProjectedStar> = Vec::with_capacity(n);
+    let mut magnitudes: Vec<StarMagnitude> = Vec::with_capacity(n);
+    let mut node_classes: Vec<StarNodeClass> = Vec::with_capacity(n);
+
     for (idx, node) in topo.nodes.iter().enumerate() {
         id_to_idx.insert(node.id.as_str(), idx);
+        if !search_needle.is_empty()
+            && (node.label.to_lowercase().contains(&search_needle)
+                || node.id.to_lowercase().contains(&search_needle)
+                || node.ptr.to_lowercase().contains(&search_needle)
+                || node.source.to_lowercase().contains(&search_needle))
+        {
+            search_hits.insert(idx);
+        }
+
         let pos3 = state
             .star_map
             .layout_positions
@@ -1772,13 +2502,16 @@ fn render_starmap_3d_canvas(
             rect,
         );
         let class = classify_star_node(node);
-        let deg_bonus = (node.degree as f32).sqrt().min(4.0) * 0.9;
-        let call_bonus = ((node.calls as f32 + 1.0).ln()).min(3.5) * 0.7;
-        let base_r = match class {
-            StarNodeClass::MoAnchor => 6.2 + deg_bonus + call_bonus * 0.6,
-            _ => 3.4 + deg_bonus * 0.7 + call_bonus * 0.45,
+        let mag = classify_star_magnitude(node, class);
+        // 克制的三档星等基础半径（一等 4.6px / 二等 3.1px / 三等 2.0px）
+        let (base_r, r_min, r_max) = match mag {
+            StarMagnitude::First => (4.6_f32, 3.3_f32, 6.2_f32),
+            StarMagnitude::Second => (3.1_f32, 2.2_f32, 4.3_f32),
+            StarMagnitude::Third => (2.0_f32, 1.5_f32, 2.9_f32),
         };
-        let radius = (base_r * persp).clamp(2.4, 15.0);
+        let radius = (base_r * persp.clamp(0.74, 1.32)).clamp(r_min, r_max);
+        node_classes.push(class);
+        magnitudes.push(mag);
         projected.push(ProjectedStar {
             index: idx,
             screen,
@@ -1788,10 +2521,47 @@ fn render_starmap_3d_canvas(
         });
     }
 
-    // 5. 悬停与点击命中测试
+    // 计算每个节点在当前 5 类关系开关下的平滑可见度（专属星点随关系关闭平滑淡隐）
+    let mut node_vis_fade: Vec<f32> = (0..n)
+        .map(|i| {
+            let rk = state
+                .star_map
+                .node_primary_relations
+                .get(i)
+                .copied()
+                .unwrap_or(StarRelationKind::Adjacent);
+            state.star_map.relation_fade(rk)
+        })
+        .collect();
+    for edge in &topo.edges {
+        if state.star_map.only_cross_platform && !edge.cross_platform {
+            continue;
+        }
+        let rk = StarRelationKind::from_str_lossy(&edge.kind);
+        if state.star_map.backbone_only && rk == StarRelationKind::Adjacent {
+            continue;
+        }
+        let ef = state.star_map.relation_fade(rk);
+        if ef <= 0.02 {
+            continue;
+        }
+        if let Some(&ia) = id_to_idx.get(edge.src.as_str()) {
+            node_vis_fade[ia] = node_vis_fade[ia].max(ef);
+        }
+        if let Some(&ib) = id_to_idx.get(edge.dst.as_str()) {
+            node_vis_fade[ib] = node_vis_fade[ib].max(ef);
+        }
+    }
+
+    // 5. 悬停与点击命中测试（仅命中当前可见度 > 0.15 的恒星）
+    let visible_projected: Vec<ProjectedStar> = projected
+        .iter()
+        .copied()
+        .filter(|st| node_vis_fade[st.index] > 0.15)
+        .collect();
     let hovered_idx = resp
         .hover_pos()
-        .and_then(|ptr_pos| hit_test_projected_stars(&projected, ptr_pos));
+        .and_then(|ptr_pos| hit_test_projected_stars(&visible_projected, ptr_pos));
     if hovered_idx.is_some() && !resp.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -1806,10 +2576,46 @@ fn render_starmap_3d_canvas(
         }
     }
 
-    // 6. 渲染边（按类型区分流光极光弧线 / mo_anchor 引力连线 / co_entity 共现边）
+    // 预构建悬停星 1-hop 星座聚光灯邻接集
     let only_cp = state.star_map.only_cross_platform;
+    let backbone_only = state.star_map.backbone_only;
+    let mut hover_neighbors: HashSet<usize> = HashSet::new();
+    let mut hover_rel_counts = [0usize; 5];
+    if let Some(h) = hovered_idx {
+        for edge in &topo.edges {
+            if only_cp && !edge.cross_platform {
+                continue;
+            }
+            let rk = StarRelationKind::from_str_lossy(&edge.kind);
+            if state.star_map.relation_fade(rk) <= 0.04 {
+                continue;
+            }
+            let (Some(&ia), Some(&ib)) =
+                (id_to_idx.get(edge.src.as_str()), id_to_idx.get(edge.dst.as_str()))
+            else {
+                continue;
+            };
+            if ia == h {
+                hover_neighbors.insert(ib);
+                hover_rel_counts[rk.index()] += 1;
+            } else if ib == h {
+                hover_neighbors.insert(ia);
+                hover_rel_counts[rk.index()] += 1;
+            }
+        }
+    }
+
+    // 6. 差异化渲染 5 类星连线（含悬停聚光灯 16% 降噪与中点关系标签采集）
+    let mut hover_edge_mid_tags: Vec<(Pos2, StarRelationKind)> = Vec::new();
+    let mut bridge_comet_budget = 0usize;
+
     for (edge_idx, edge) in topo.edges.iter().enumerate() {
         if only_cp && !edge.cross_platform {
+            continue;
+        }
+        let rk = StarRelationKind::from_str_lossy(&edge.kind);
+        let rel_fade = state.star_map.relation_fade(rk);
+        if rel_fade <= 0.02 {
             continue;
         }
         let Some(&ia) = id_to_idx.get(edge.src.as_str()) else {
@@ -1818,229 +2624,504 @@ fn render_starmap_3d_canvas(
         let Some(&ib) = id_to_idx.get(edge.dst.as_str()) else {
             continue;
         };
+        if ia == ib {
+            continue;
+        }
+
+        let touches_hover = hovered_idx.is_some_and(|h| h == ia || h == ib);
+        // 仅看主干模式：过滤背景 adjacent 细丝，但悬停星的直接时序边依然在聚光灯下呈现
+        if backbone_only && rk == StarRelationKind::Adjacent && !touches_hover {
+            continue;
+        }
+
         let pa = projected[ia];
         let pb = projected[ib];
-
         let avg_z = (pa.depth_z + pb.depth_z) * 0.5;
-        let depth_factor = ((avg_z + 1.2) / 2.4).clamp(0.22, 1.0);
-        let touches_hover = hovered_idx.is_some_and(|h| h == ia || h == ib);
-        let dim_factor = if hovered_idx.is_some() && !touches_hover {
-            0.32
-        } else if touches_hover {
-            1.75
+        let depth_factor = ((avg_z + 1.35) / 2.65).clamp(0.24, 1.0);
+        let spotlight = if hovered_idx.is_some() {
+            if touches_hover { 1.0 } else { 0.16 }
         } else {
             1.0
         };
+        let col = rk.color();
 
-        let kind_l = edge.kind.to_ascii_lowercase();
-        if kind_l == "semantic_bridge" || edge.cross_platform {
-            // 跨平台 semantic_bridge 极光动态流光弧线
-            let mid = pa.screen.lerp(pb.screen, 0.5);
-            let delta = pb.screen - pa.screen;
-            let perp = vec2(-delta.y, delta.x);
-            let len = perp.length().max(1.0);
-            let bend = (len * 0.16).clamp(10.0, 42.0) * if edge_idx % 2 == 0 { 1.0 } else { -1.0 };
-            let ctrl = mid + (perp / len) * bend;
-            let arc_pts = quad_bezier_points(pa.screen, ctrl, pb.screen, 18);
-
-            let bridge_col = if kind_l == "semantic_bridge" {
-                palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, 0.32, 255)
-            } else if kind_l == "mo_anchor" {
-                crate::theme::active_palette().semantic_warn
-            } else {
-                tp.accent_secondary
-            };
-
-            let halo_a = (28.0 * depth_factor * dim_factor).clamp(4.0, 96.0) as u8;
-            let core_a = (135.0 * depth_factor * dim_factor).clamp(24.0, 235.0) as u8;
-            p.add(Shape::line(
-                arc_pts.clone(),
-                Stroke::new(3.8_f32, palette::with_alpha(bridge_col, halo_a)),
-            ));
-            p.add(Shape::line(
-                arc_pts,
-                Stroke::new(
-                    if touches_hover { 1.9_f32 } else { 1.25_f32 },
-                    palette::with_alpha(bridge_col, core_a),
-                ),
-            ));
-
-            // 流光粒子流（控制粒子数确保 60FPS 零卡顿）
-            if edge_idx < 48 || touches_hover {
-                let speed = 0.24 + (edge_idx % 5) as f32 * 0.035;
-                let flow_t = (elapsed * speed + edge_idx as f32 * 0.173).fract();
-                paint_bezier_comet(&p, pa.screen, ctrl, pb.screen, flow_t, 5, bridge_col, 2.2);
+        match rk {
+            StarRelationKind::MoAnchor => {
+                // 暖星金微光实线 (1.4px)
+                let halo_a = (18.0 * depth_factor * rel_fade * spotlight).clamp(0.0, 26.0) as u8;
+                let core_a = (if touches_hover { 215.0 } else { 112.0 }
+                    * depth_factor
+                    * rel_fade
+                    * spotlight)
+                    .clamp(4.0, 235.0) as u8;
+                if halo_a > 2 {
+                    p.line_segment(
+                        [pa.screen, pb.screen],
+                        Stroke::new(2.6_f32, palette::with_alpha(col, halo_a)),
+                    );
+                }
+                p.line_segment(
+                    [pa.screen, pb.screen],
+                    Stroke::new(
+                        if touches_hover { 2.0_f32 } else { 1.4_f32 },
+                        palette::with_alpha(col, core_a),
+                    ),
+                );
+                if touches_hover && hover_edge_mid_tags.len() < 16 {
+                    hover_edge_mid_tags.push((pa.screen.lerp(pb.screen, 0.5), rk));
+                }
             }
-        } else if kind_l == "mo_anchor" {
-            let a = (82.0 * depth_factor * dim_factor).clamp(14.0, 210.0) as u8;
-            p.line_segment(
-                [pa.screen, pb.screen],
-                Stroke::new(
-                    if touches_hover { 1.6_f32 } else { 1.0_f32 },
-                    palette::with_alpha(crate::theme::active_palette().semantic_warn, a),
-                ),
-            );
-        } else if kind_l == "co_entity" {
-            let a = (58.0 * depth_factor * dim_factor).clamp(10.0, 170.0) as u8;
-            p.line_segment(
-                [pa.screen, pb.screen],
-                Stroke::new(
-                    if touches_hover { 1.4_f32 } else { 0.85_f32 },
-                    palette::with_alpha(tp.accent_secondary, a),
-                ),
-            );
-        } else {
-            let a = (38.0 * depth_factor * dim_factor).clamp(8.0, 140.0) as u8;
-            p.line_segment(
-                [pa.screen, pb.screen],
-                Stroke::new(0.75_f32, palette::with_alpha(tp.text_muted, a)),
-            );
+            StarRelationKind::SemanticBridge => {
+                // 极光青微弧贝塞尔星桥连线 (1.25px)
+                let mid = pa.screen.lerp(pb.screen, 0.5);
+                let delta = pb.screen - pa.screen;
+                let perp = vec2(-delta.y, delta.x);
+                let len = perp.length().max(1.0);
+                let bend = (len * 0.14).clamp(8.0, 34.0) * if edge_idx % 2 == 0 { 1.0 } else { -1.0 };
+                let ctrl = mid + (perp / len) * bend;
+                let arc_pts = quad_bezier_points(pa.screen, ctrl, pb.screen, 16);
+
+                let halo_a = (18.0 * depth_factor * rel_fade * spotlight).clamp(0.0, 34.0) as u8;
+                let core_a = (if touches_hover { 225.0 } else { 128.0 }
+                    * depth_factor
+                    * rel_fade
+                    * spotlight)
+                    .clamp(5.0, 240.0) as u8;
+                if halo_a > 2 {
+                    p.add(Shape::line(
+                        arc_pts.clone(),
+                        Stroke::new(2.8_f32, palette::with_alpha(col, halo_a)),
+                    ));
+                }
+                p.add(Shape::line(
+                    arc_pts,
+                    Stroke::new(
+                        if touches_hover { 1.9_f32 } else { 1.25_f32 },
+                        palette::with_alpha(col, core_a),
+                    ),
+                ));
+
+                // 仅对悬停边或少量跨平台星桥点缀克制流光微星
+                if touches_hover || (edge.cross_platform && bridge_comet_budget < 20 && hovered_idx.is_none()) {
+                    bridge_comet_budget += 1;
+                    let speed = 0.22 + (edge_idx % 5) as f32 * 0.03;
+                    let flow_t = (elapsed * speed + edge_idx as f32 * 0.173).fract();
+                    paint_bezier_comet(&p, pa.screen, ctrl, pb.screen, flow_t, 4, col, 1.8);
+                }
+                if touches_hover && hover_edge_mid_tags.len() < 16 {
+                    let arc_mid = quad_bezier_eval(pa.screen, ctrl, pb.screen, 0.5);
+                    hover_edge_mid_tags.push((arc_mid, rk));
+                }
+            }
+            StarRelationKind::CoEntity => {
+                // 星云紫细实线 (1.1px)
+                let a = (if touches_hover { 210.0 } else { 96.0 }
+                    * depth_factor
+                    * rel_fade
+                    * spotlight)
+                    .clamp(4.0, 225.0) as u8;
+                p.line_segment(
+                    [pa.screen, pb.screen],
+                    Stroke::new(
+                        if touches_hover { 1.7_f32 } else { 1.1_f32 },
+                        palette::with_alpha(col, a),
+                    ),
+                );
+                if touches_hover && hover_edge_mid_tags.len() < 16 {
+                    hover_edge_mid_tags.push((pa.screen.lerp(pb.screen, 0.5), rk));
+                }
+            }
+            StarRelationKind::BlockChain => {
+                // 珊瑚橙带方向微箭头分段感连线 (1.25px)
+                let a = (if touches_hover { 220.0 } else { 114.0 }
+                    * depth_factor
+                    * rel_fade
+                    * spotlight)
+                    .clamp(5.0, 232.0) as u8;
+                let stroke_w = if touches_hover { 1.85_f32 } else { 1.25_f32 };
+                let line_col = palette::with_alpha(col, a);
+                paint_directional_chain_edge(&p, pa.screen, pb.screen, stroke_w, line_col);
+                if touches_hover && hover_edge_mid_tags.len() < 16 {
+                    hover_edge_mid_tags.push((pa.screen.lerp(pb.screen, 0.5), rk));
+                }
+            }
+            StarRelationKind::Adjacent => {
+                // 苍穹银蓝极细背景星轨 (0.65px, alpha <= 42；悬停时清晰浮现)
+                let base_a = if touches_hover { 155.0 } else { 40.0 };
+                let a = (base_a * depth_factor * rel_fade * spotlight)
+                    .clamp(2.0, if touches_hover { 175.0 } else { 42.0 }) as u8;
+                p.line_segment(
+                    [pa.screen, pb.screen],
+                    Stroke::new(
+                        if touches_hover { 0.95_f32 } else { 0.65_f32 },
+                        palette::with_alpha(col, a),
+                    ),
+                );
+                if touches_hover && hover_edge_mid_tags.len() < 16 {
+                    hover_edge_mid_tags.push((pa.screen.lerp(pb.screen, 0.5), rk));
+                }
+            }
         }
     }
 
-    // 7. Painter's Algorithm：按 depth_z 从远到近绘制所有星点
-    let mut draw_order: Vec<usize> = (0..projected.len()).collect();
+    // 7. Painter's Algorithm：按 depth_z 从远到近绘制克制三档星等 + 锐利星核
+    let mut draw_order: Vec<usize> = (0..n).collect();
     draw_order.sort_by(|&a, &b| projected[a].depth_z.total_cmp(&projected[b].depth_z));
 
+    let mut label_candidates: Vec<(i32, usize, Pos2, f32, String, Color32, f32, u8, bool)> =
+        Vec::with_capacity(48);
+
     for idx in draw_order {
+        let vis_fade = node_vis_fade[idx];
+        if vis_fade <= 0.03 {
+            continue;
+        }
         let st = projected[idx];
         let node = &topo.nodes[idx];
-        let class = classify_star_node(node);
-        let col = star_class_color(class);
+        let class = node_classes[idx];
+        let mag = magnitudes[idx];
+        let rel = state
+            .star_map
+            .node_primary_relations
+            .get(idx)
+            .copied()
+            .unwrap_or(StarRelationKind::Adjacent);
+        let col = match state.star_map.view_mode {
+            StarMapViewMode::RelationConstellation => rel.color(),
+            StarMapViewMode::PlatformTopology => star_class_color(class),
+        };
+
         let is_hovered = hovered_idx == Some(idx);
         let is_selected = state.star_map.selected_node_id.as_deref() == Some(node.id.as_str());
-        let depth_alpha = ((st.depth_z + 1.25) / 2.4).clamp(0.35, 1.0);
+        let is_neighbor = hover_neighbors.contains(&idx);
+        let is_search_hit = search_hits.contains(&idx);
+
+        // 悬停星座聚光灯：无关恒星平滑降至 16% 透明度
+        let spotlight = if hovered_idx.is_some() {
+            if is_hovered || is_neighbor || is_selected {
+                1.0
+            } else {
+                0.16
+            }
+        } else {
+            1.0
+        };
+        let depth_alpha = ((st.depth_z + 1.35) / 2.65).clamp(0.38, 1.0);
+        let eff_alpha = (depth_alpha * vis_fade * spotlight).clamp(0.0, 1.0);
+        if eff_alpha <= 0.02 {
+            continue;
+        }
+
         let r = if is_hovered {
-            st.radius * 1.28
-        } else if is_selected {
-            st.radius * 1.18
+            st.radius * 1.24
+        } else if is_selected || is_search_hit {
+            st.radius * 1.15
         } else {
             st.radius
         };
 
-        // HMM 活跃脉搏呼吸波纹环（active_pulse > 0.01）
-        if node.active_pulse > 0.01 {
+        // HMM 活跃脉搏呼吸波纹环（克制优雅）
+        if node.active_pulse > 0.01 && eff_alpha > 0.25 {
             let pulse_strength = (node.active_pulse as f32).clamp(0.2, 1.0);
-            for k in 0..2 {
-                let wave = (elapsed * 0.65 + idx as f32 * 0.23 + k as f32 * 0.5).fract();
-                let wr = r * (1.25 + wave * 2.4);
-                let wa = ((1.0 - wave).powf(1.8) * 145.0 * pulse_strength * depth_alpha) as u8;
-                if wa > 3 {
-                    p.circle_stroke(
-                        st.screen,
-                        wr,
-                        Stroke::new(1.3_f32, palette::with_alpha(crate::theme::active_palette().seal_red, wa)),
-                    );
-                }
-            }
-        }
-
-        // 星点本体绘制
-        match class {
-            StarNodeClass::MoAnchor => {
-                // 鎏金/琥珀星芒恒星锚点（发光星核 + 十字星芒）
-                paint_radial_glow(
-                    &p,
+            let wave = (elapsed * 0.62 + idx as f32 * 0.23).fract();
+            let wr = r * (1.35 + wave * 2.1);
+            let wa = ((1.0 - wave).powf(1.8) * 105.0 * pulse_strength * eff_alpha) as u8;
+            if wa > 3 {
+                p.circle_stroke(
                     st.screen,
-                    r * 3.1,
-                    crate::theme::active_palette().semantic_warn,
-                    (78.0 * depth_alpha) as u8,
-                );
-                let ray = r * 2.35;
-                let ray_col = palette::with_alpha(crate::theme::active_palette().semantic_warn, (195.0 * depth_alpha) as u8);
-                p.line_segment(
-                    [st.screen + vec2(-ray, 0.0), st.screen + vec2(ray, 0.0)],
-                    Stroke::new(1.35_f32, ray_col),
-                );
-                p.line_segment(
-                    [st.screen + vec2(0.0, -ray), st.screen + vec2(0.0, ray)],
-                    Stroke::new(1.35_f32, ray_col),
-                );
-                let diag = ray * 0.52;
-                let diag_col = palette::with_alpha(crate::theme::active_palette().specular_rim, (125.0 * depth_alpha) as u8);
-                p.line_segment(
-                    [st.screen + vec2(-diag, -diag), st.screen + vec2(diag, diag)],
-                    Stroke::new(0.85_f32, diag_col),
-                );
-                p.line_segment(
-                    [st.screen + vec2(diag, -diag), st.screen + vec2(-diag, diag)],
-                    Stroke::new(0.85_f32, diag_col),
-                );
-                p.circle_filled(
-                    st.screen,
-                    r,
-                    palette::with_alpha(crate::theme::active_palette().semantic_warn, (245.0 * depth_alpha) as u8),
-                );
-                p.circle_filled(
-                    st.screen,
-                    (r * 0.48).max(1.8),
-                    palette::with_alpha(crate::theme::active_palette().specular_rim, (250.0 * depth_alpha) as u8),
-                );
-            }
-            _ => {
-                p.circle_filled(
-                    st.screen,
-                    r * 2.1,
-                    palette::with_alpha(col, (42.0 * depth_alpha) as u8),
-                );
-                p.circle_filled(
-                    st.screen,
-                    r,
-                    palette::with_alpha(col, (235.0 * depth_alpha) as u8),
-                );
-                p.circle_filled(
-                    st.screen + vec2(-r * 0.22, -r * 0.22),
-                    (r * 0.36).max(1.0),
-                    palette::with_alpha(crate::theme::active_palette().specular_rim, (215.0 * depth_alpha) as u8),
+                    wr,
+                    Stroke::new(
+                        1.15_f32,
+                        palette::with_alpha(crate::theme::active_palette().seal_red, wa),
+                    ),
                 );
             }
         }
 
-        if is_hovered || is_selected {
+        // 搜索命中定位脉冲环
+        if is_search_hit {
+            let pulse = 0.55 + 0.45 * (elapsed * 3.4 + idx as f32).sin().abs();
             p.circle_stroke(
                 st.screen,
-                r + 4.0,
-                Stroke::new(1.4_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 215)),
+                r + 4.5 + pulse * 2.6,
+                Stroke::new(
+                    1.3_f32,
+                    palette::with_alpha(
+                        StarRelationKind::SemanticBridge.color(),
+                        (180.0 * pulse * eff_alpha) as u8,
+                    ),
+                ),
             );
         }
 
-        // 对核心恒星锚点、主链节点或高连接枢纽渲染轻量微标签（避免密密麻麻重叠）
-        if is_hovered
+        // 克制三档星等渲染（告别 45 个点叠加过曝毛球）
+        match mag {
+            StarMagnitude::First => {
+                let halo_a = (24.0 * eff_alpha).min(24.0) as u8;
+                if halo_a > 1 {
+                    p.circle_filled(st.screen, r * 1.9, palette::with_alpha(col, halo_a));
+                }
+                p.circle_filled(st.screen, r, palette::with_alpha(col, (242.0 * eff_alpha) as u8));
+                // 锐利微白星核 (1.25px)
+                p.circle_filled(
+                    st.screen,
+                    1.25_f32,
+                    palette::with_alpha(Color32::WHITE, (245.0 * eff_alpha) as u8),
+                );
+            }
+            StarMagnitude::Second => {
+                let halo_a = (18.0 * eff_alpha).min(18.0) as u8;
+                if halo_a > 1 {
+                    p.circle_filled(st.screen, r * 1.6, palette::with_alpha(col, halo_a));
+                }
+                p.circle_filled(st.screen, r, palette::with_alpha(col, (232.0 * eff_alpha) as u8));
+                // 锐利微白星核 (1.15px)
+                p.circle_filled(
+                    st.screen,
+                    1.15_f32,
+                    palette::with_alpha(Color32::WHITE, (235.0 * eff_alpha) as u8),
+                );
+            }
+            StarMagnitude::Third => {
+                // 三等伴星无厚重光晕，呈现高对比深空清冽质感
+                p.circle_filled(st.screen, r, palette::with_alpha(col, (218.0 * eff_alpha) as u8));
+                p.circle_filled(
+                    st.screen,
+                    0.95_f32,
+                    palette::with_alpha(Color32::WHITE, (210.0 * eff_alpha) as u8),
+                );
+            }
+        }
+
+        // 仅在选中 / 悬停 / 搜索命中时展开细腻十字星芒与聚焦环
+        if is_hovered || is_selected || is_search_hit {
+            let ray = r * 2.55;
+            let ray_a = ((if is_hovered { 215.0 } else { 175.0 }) * eff_alpha) as u8;
+            let ray_col = palette::with_alpha(col, ray_a);
+            p.line_segment(
+                [st.screen + vec2(-ray, 0.0), st.screen + vec2(ray, 0.0)],
+                Stroke::new(1.1_f32, ray_col),
+            );
+            p.line_segment(
+                [st.screen + vec2(0.0, -ray), st.screen + vec2(0.0, ray)],
+                Stroke::new(1.1_f32, ray_col),
+            );
+            let diag = ray * 0.48;
+            let diag_col = palette::with_alpha(Color32::WHITE, (130.0 * eff_alpha) as u8);
+            p.line_segment(
+                [st.screen + vec2(-diag, -diag), st.screen + vec2(diag, diag)],
+                Stroke::new(0.75_f32, diag_col),
+            );
+            p.line_segment(
+                [st.screen + vec2(diag, -diag), st.screen + vec2(-diag, diag)],
+                Stroke::new(0.75_f32, diag_col),
+            );
+            p.circle_stroke(
+                st.screen,
+                r + 3.8,
+                Stroke::new(
+                    1.25_f32,
+                    palette::with_alpha(
+                        if tp.is_light { col } else { Color32::WHITE },
+                        (200.0 * eff_alpha) as u8,
+                    ),
+                ),
+            );
+        }
+
+        // 收集候选标签（按优先级进入 2D 边界框碰撞避让队列）
+        let should_consider_label = is_hovered
             || is_selected
-            || (depth_alpha > 0.68 && (class == StarNodeClass::MoAnchor || node.is_primary_chain))
-        {
+            || is_search_hit
+            || is_neighbor
+            || (hovered_idx.is_none()
+                && depth_alpha > 0.56
+                && (mag == StarMagnitude::First || node.degree >= 3));
+        if should_consider_label {
+            let priority = if is_hovered {
+                100_000
+            } else if is_selected {
+                90_000
+            } else if is_search_hit {
+                80_000
+            } else if is_neighbor {
+                70_000 + (node.degree as i32) * 10
+            } else {
+                (node.degree as i32) * 25
+                    + (node.calls.min(50) as i32) * 6
+                    + (depth_alpha * 100.0) as i32
+                    + if class == StarNodeClass::MoAnchor { 120 } else { 0 }
+            };
             let lbl = if !node.label.trim().is_empty() {
                 truncate_chars(&node.label, 14)
             } else {
                 truncate_chars(&node.id, 14)
             };
-            p.text(
-                st.screen + vec2(0.0, r + 6.0),
-                Align2::CENTER_TOP,
+            let font_sz = if is_hovered || is_selected {
+                12.0
+            } else if is_neighbor || is_search_hit {
+                11.5
+            } else {
+                11.0
+            };
+            let lbl_alpha = if is_hovered || is_selected || is_search_hit {
+                245
+            } else if is_neighbor {
+                230
+            } else {
+                (195.0 * eff_alpha).clamp(70.0, 210.0) as u8
+            };
+            let pill_bg = is_hovered || is_selected || is_neighbor || is_search_hit;
+            label_candidates.push((
+                priority,
+                idx,
+                st.screen,
+                r,
                 lbl,
-                FontId::proportional(if is_hovered { 11.2 } else { 9.8 }),
-                palette::with_alpha(
-                    tp.text_primary,
-                    if is_hovered || is_selected { 245 } else { 185 },
-                ),
-            );
+                col,
+                font_sz,
+                lbl_alpha,
+                pill_bg,
+            ));
         }
     }
 
-    // 8. 悬停暗玻璃信息浮窗（展示 label, source, kind, calls, degree, ptr）
+    // 8. 2D 边界框碰撞避让：先登记底部操作提示占区，再绘制悬停边中点标签与 0 重叠星点标签
+    let mut occupied: Vec<Rect> = Vec::with_capacity(64);
+    occupied.push(Rect::from_min_max(
+        pos2(rect.left(), rect.bottom() - 26.0),
+        pos2(rect.right(), rect.bottom()),
+    ));
+
+    // 8a. 悬停聚光灯连线中点关系小胶囊（防重叠，最多 8 条）
+    if hovered_idx.is_some() && !hover_edge_mid_tags.is_empty() {
+        let mut drawn_edge_tags = 0usize;
+        for (mid_pt, rk) in hover_edge_mid_tags {
+            if drawn_edge_tags >= 8 {
+                break;
+            }
+            let col = rk.color();
+            let galley = p.layout_no_wrap(
+                rk.label_zh().to_string(),
+                FontId::proportional(11.0),
+                col,
+            );
+            let box_size = galley.size() + vec2(10.0, 4.0);
+            let tag_rect = Rect::from_center_size(mid_pt, box_size);
+            if !rect.shrink(6.0).contains_rect(tag_rect) {
+                continue;
+            }
+            if occupied.iter().any(|o| o.intersects(tag_rect.expand(2.0))) {
+                continue;
+            }
+            occupied.push(tag_rect.expand(2.0));
+            let cr = CornerRadius::same(7);
+            p.rect_filled(
+                tag_rect,
+                cr,
+                palette::mix_color(tp.bg_deep, col, 0.16, 224),
+            );
+            p.rect_stroke(
+                tag_rect,
+                cr,
+                Stroke::new(0.8_f32, palette::with_alpha(col, 150)),
+                StrokeKind::Inside,
+            );
+            p.galley(
+                pos2(
+                    tag_rect.center().x - galley.size().x * 0.5,
+                    tag_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                col,
+            );
+            drawn_edge_tags += 1;
+        }
+    }
+
+    // 8b. 恒星名称 2D 碰撞避让排版（严格保证 0 文字重叠）
+    label_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let inner_bounds = rect.shrink(6.0);
+    for (_, _, screen, r, text, accent, font_sz, alpha, pill_bg) in label_candidates {
+        let text_col = palette::with_alpha(tp.text_primary, alpha);
+        let galley = p.layout_no_wrap(text, FontId::proportional(font_sz), text_col);
+        let pad = if pill_bg { vec2(8.0, 4.0) } else { vec2(5.0, 2.0) };
+        let box_sz = galley.size() + pad;
+
+        // 优先放星点正下方，贴近画布底边时自动翻到星点上方
+        let below_top = screen.y + r + 5.0;
+        let cand_rect = if below_top + box_sz.y <= inner_bounds.bottom() {
+            Rect::from_min_size(pos2(screen.x - box_sz.x * 0.5, below_top), box_sz)
+        } else {
+            Rect::from_min_size(
+                pos2(screen.x - box_sz.x * 0.5, screen.y - r - 5.0 - box_sz.y),
+                box_sz,
+            )
+        };
+
+        if !inner_bounds.contains_rect(cand_rect) {
+            continue;
+        }
+        let guard_rect = cand_rect.expand(2.5);
+        if occupied.iter().any(|o| o.intersects(guard_rect)) {
+            continue;
+        }
+        occupied.push(guard_rect);
+
+        if pill_bg {
+            let cr = CornerRadius::same(6);
+            p.rect_filled(
+                cand_rect,
+                cr,
+                palette::mix_color(tp.bg_deep, accent, 0.14, 218),
+            );
+            p.rect_stroke(
+                cand_rect,
+                cr,
+                Stroke::new(0.8_f32, palette::with_alpha(accent, 125)),
+                StrokeKind::Inside,
+            );
+        } else {
+            p.rect_filled(
+                cand_rect,
+                CornerRadius::same(4),
+                palette::with_alpha(tp.bg_deep, if tp.is_light { 165 } else { 150 }),
+            );
+        }
+        p.galley(
+            pos2(
+                cand_rect.center().x - galley.size().x * 0.5,
+                cand_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+
+    // 9. 悬停暗玻璃信息浮窗（展示星区、平台、度数与 1-hop 关系构成）
     if let Some(hit_i) = hovered_idx {
         if let Some(node) = topo.nodes.get(hit_i) {
             let anchor = projected[hit_i].screen;
-            paint_starmap_hover_tooltip(&p, rect, anchor, node);
+            let rel = state
+                .star_map
+                .node_primary_relations
+                .get(hit_i)
+                .copied()
+                .unwrap_or(StarRelationKind::Adjacent);
+            paint_starmap_hover_tooltip(&p, rect, anchor, node, rel, hover_rel_counts);
         }
     }
 
-    // 9. 左下角轻量交互操作提示条
+    // 10. 左下角轻量交互操作提示条
+    let mode_hint = match state.star_map.view_mode {
+        StarMapViewMode::RelationConstellation => "关系星座分区",
+        StarMapViewMode::PlatformTopology => "平台拓扑分区",
+    };
     p.text(
-        pos2(rect.left() + 14.0, rect.bottom() - 12.0),
+        pos2(rect.left() + 14.0, rect.bottom() - 10.0),
         Align2::LEFT_BOTTOM,
         format!(
-            "左键拖拽 360° 轨道旋转 · 滚轮缩放 ({:.0}%) · 点击星点直达一手原文",
+            "{mode_hint} · 拖拽 360° 旋转 · 滚轮缩放 ({:.0}%) · 悬停进入星座聚光灯 · 点击选星看详情",
             state.star_map.zoom * 100.0
         ),
         FontId::proportional(11.0),
@@ -2050,7 +3131,9 @@ fn render_starmap_3d_canvas(
     let focused = ui.ctx().input(|i| i.focused);
     let active_60fps = resp.dragged_by(egui::PointerButton::Primary)
         || state.star_map.vel_yaw.abs() > 0.002
-        || state.star_map.vel_pitch.abs() > 0.002;
+        || state.star_map.vel_pitch.abs() > 0.002
+        || fade_animating
+        || focus_animating;
     let delay = if !focused {
         std::time::Duration::from_millis(500)
     } else if active_60fps {
@@ -2061,57 +3144,206 @@ fn render_starmap_3d_canvas(
     ui.ctx().request_repaint_after(delay);
 }
 
-fn paint_celestial_sphere_rings(
+/// 绘制带方向微箭头的推理链连线（纯矢量双翼箭头，零豆腐块风险）
+fn paint_directional_chain_edge(
+    painter: &Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke_w: f32,
+    color: Color32,
+) {
+    let delta = b - a;
+    let dist = delta.length();
+    if dist < 2.0 {
+        return;
+    }
+    let dir = delta / dist;
+    // 分段微感主线：画清朗实线并在 62% 处叠加方向微箭翼
+    if dist > 26.0 {
+        let gap_a = a + dir * (dist * 0.56);
+        let gap_b = a + dir * (dist * 0.61);
+        painter.line_segment([a, gap_a], Stroke::new(stroke_w, color));
+        painter.line_segment([gap_b, b], Stroke::new(stroke_w, color));
+    } else {
+        painter.line_segment([a, b], Stroke::new(stroke_w, color));
+    }
+
+    if dist >= 18.0 {
+        let tip = a + dir * (dist * 0.64);
+        let perp = vec2(-dir.y, dir.x);
+        let wing_len = 5.2_f32;
+        let wing_spread = 2.6_f32;
+        let left_wing = tip - dir * wing_len + perp * wing_spread;
+        let right_wing = tip - dir * wing_len - perp * wing_spread;
+        painter.line_segment([tip, left_wing], Stroke::new(stroke_w, color));
+        painter.line_segment([tip, right_wing], Stroke::new(stroke_w, color));
+    }
+}
+
+/// 绘出精细经纬星环、扇区边界微刻度与 5 大星座分区中文名（随 3D 球面自然透视投影）
+#[allow(clippy::too_many_arguments)]
+fn paint_celestial_sphere_and_sectors(
     painter: &Painter,
     rect: Rect,
     yaw: f32,
     pitch: f32,
     zoom: f32,
+    view_mode: StarMapViewMode,
+    relation_alpha: &[f32; 5],
     col_a: Color32,
     col_b: Color32,
 ) {
-    let segs = 48usize;
-    // 1. 赤道星轨 (y = 0)
+    let segs = 56usize;
+    let outer_r = 1.24_f32;
+    let inner_r = 0.56_f32;
+
+    // 1. 外天球赤道星环 (y = 0, r = 1.24, alpha 28)
     let mut eq_pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
         let th = (i as f32 / segs as f32) * TAU;
-        let (pt, _, _) = project_star_3d([th.cos() * 1.06, 0.0, th.sin() * 1.06], yaw, pitch, zoom, rect);
+        let (pt, _, _) =
+            project_star_3d([th.cos() * outer_r, 0.0, th.sin() * outer_r], yaw, pitch, zoom, rect);
         eq_pts.push(pt);
     }
     painter.add(Shape::line(
         eq_pts,
-        Stroke::new(0.85_f32, palette::with_alpha(col_a, 34)),
+        Stroke::new(0.85_f32, palette::with_alpha(col_a, 28)),
     ));
 
-    // 2. 子午星轨 (z = 0)
-    let mut mer_pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let th = (i as f32 / segs as f32) * TAU;
-        let (pt, _, _) = project_star_3d([th.cos() * 1.06, th.sin() * 1.06, 0.0], yaw, pitch, zoom, rect);
-        mer_pts.push(pt);
-    }
-    painter.add(Shape::line(
-        mer_pts,
-        Stroke::new(0.75_f32, palette::with_alpha(col_b, 26)),
-    ));
-
-    // 3. 倾斜黄道星轨
-    let mut ecl_pts = Vec::with_capacity(segs + 1);
+    // 2. 内核心星环 (y = 0.14, r = 0.56, alpha 30) 标志《墨》锚点拱极星环
+    let mut core_pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
         let th = (i as f32 / segs as f32) * TAU;
         let (pt, _, _) = project_star_3d(
-            [th.cos() * 0.78, th.sin() * 0.45, th.sin() * 0.64],
+            [th.cos() * inner_r, 0.14, th.sin() * inner_r],
             yaw,
             pitch,
             zoom,
             rect,
         );
-        ecl_pts.push(pt);
+        core_pts.push(pt);
     }
     painter.add(Shape::line(
-        ecl_pts,
-        Stroke::new(0.75_f32, palette::with_alpha(crate::theme::active_palette().semantic_warn, 24)),
+        core_pts,
+        Stroke::new(
+            0.8_f32,
+            palette::with_alpha(StarRelationKind::MoAnchor.color(), 30),
+        ),
     ));
+
+    // 3. 两条正交天球子午经线环 (alpha 22)
+    let mut mer_x = Vec::with_capacity(segs + 1);
+    let mut mer_z = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let th = (i as f32 / segs as f32) * TAU;
+        let (px, _, _) =
+            project_star_3d([th.cos() * outer_r, th.sin() * outer_r, 0.0], yaw, pitch, zoom, rect);
+        let (pz, _, _) =
+            project_star_3d([0.0, th.sin() * outer_r, th.cos() * outer_r], yaw, pitch, zoom, rect);
+        mer_x.push(px);
+        mer_z.push(pz);
+    }
+    painter.add(Shape::line(
+        mer_x,
+        Stroke::new(0.7_f32, palette::with_alpha(col_b, 22)),
+    ));
+    painter.add(Shape::line(
+        mer_z,
+        Stroke::new(0.7_f32, palette::with_alpha(col_a, 22)),
+    ));
+
+    // 4. 关系星座视图：4 条象限赤道星区界线 + 5 大星座中文名 3D 球面自然投影
+    match view_mode {
+        StarMapViewMode::RelationConstellation => {
+            for k in 0..4 {
+                let th = (k as f32) * PI * 0.5;
+                let (p_in, _, _) = project_star_3d(
+                    [th.cos() * inner_r, 0.0, th.sin() * inner_r],
+                    yaw,
+                    pitch,
+                    zoom,
+                    rect,
+                );
+                let (p_out, _, _) = project_star_3d(
+                    [th.cos() * outer_r, 0.0, th.sin() * outer_r],
+                    yaw,
+                    pitch,
+                    zoom,
+                    rect,
+                );
+                painter.line_segment(
+                    [p_in, p_out],
+                    Stroke::new(0.7_f32, palette::with_alpha(col_a, 24)),
+                );
+            }
+
+            let sectors: [(StarRelationKind, [f32; 3]); 5] = [
+                (StarRelationKind::MoAnchor, [0.0, 0.62, 0.0]),
+                (
+                    StarRelationKind::SemanticBridge,
+                    [(PI * 0.25).cos() * 1.32, 0.14, (PI * 0.25).sin() * 1.32],
+                ),
+                (
+                    StarRelationKind::CoEntity,
+                    [(PI * 0.75).cos() * 1.32, 0.14, (PI * 0.75).sin() * 1.32],
+                ),
+                (
+                    StarRelationKind::BlockChain,
+                    [(PI * 1.25).cos() * 1.32, 0.14, (PI * 1.25).sin() * 1.32],
+                ),
+                (
+                    StarRelationKind::Adjacent,
+                    [(PI * 1.75).cos() * 1.36, -0.14, (PI * 1.75).sin() * 1.36],
+                ),
+            ];
+            for (kind, anchor3) in sectors {
+                let fade = relation_alpha[kind.index()].clamp(0.18, 1.0);
+                let (pt, z, _) = project_star_3d(anchor3, yaw, pitch, zoom, rect);
+                if !rect.shrink(14.0).contains(pt) {
+                    continue;
+                }
+                let depth_k = ((z + 1.35) / 2.7).clamp(0.28, 1.0);
+                let a = (145.0 * depth_k * fade).clamp(24.0, 155.0) as u8;
+                let scol = kind.color();
+                let galley = painter.layout_no_wrap(
+                    kind.sector_title().to_string(),
+                    FontId::proportional(11.0),
+                    palette::with_alpha(scol, a),
+                );
+                let dot_x = pt.x - galley.size().x * 0.5 - 6.0;
+                painter.circle_filled(pos2(dot_x, pt.y), 2.3, palette::with_alpha(scol, a));
+                painter.galley(
+                    pos2(pt.x - galley.size().x * 0.5 + 2.0, pt.y - galley.size().y * 0.5),
+                    galley,
+                    palette::with_alpha(scol, a),
+                );
+            }
+        }
+        StarMapViewMode::PlatformTopology => {
+            let tp = active_palette();
+            let plat_labels: [(&str, Color32, [f32; 3]); 4] = [
+                ("《墨》核心星环", StarRelationKind::MoAnchor.color(), [0.0, 0.60, 0.0]),
+                ("DSH 东天星团", tp.semantic_info, [1.28, 0.14, 0.0]),
+                ("Antigravity 西天星团", StarRelationKind::CoEntity.color(), [-1.28, 0.14, 0.0]),
+                ("Native 外环星带", StarRelationKind::SemanticBridge.color(), [0.0, -0.18, 1.32]),
+            ];
+            for (title, scol, anchor3) in plat_labels {
+                let (pt, z, _) = project_star_3d(anchor3, yaw, pitch, zoom, rect);
+                if !rect.shrink(14.0).contains(pt) {
+                    continue;
+                }
+                let depth_k = ((z + 1.35) / 2.7).clamp(0.30, 1.0);
+                let a = (140.0 * depth_k).clamp(28.0, 150.0) as u8;
+                painter.text(
+                    pt,
+                    Align2::CENTER_CENTER,
+                    title,
+                    FontId::proportional(11.0),
+                    palette::with_alpha(scol, a),
+                );
+            }
+        }
+    }
 }
 
 fn paint_starmap_hover_tooltip(
@@ -2119,18 +3351,20 @@ fn paint_starmap_hover_tooltip(
     canvas: Rect,
     anchor: Pos2,
     node: &GraphTopologyNode,
+    primary_rel: StarRelationKind,
+    hover_rel_counts: [usize; 5],
 ) {
     let tp = active_palette();
-    let class = classify_star_node(node);
-    let accent = star_class_color(class);
+    let accent = primary_rel.color();
 
     let title = if !node.label.trim().is_empty() {
         truncate_chars(&node.label, 34)
     } else {
         truncate_chars(&node.id, 34)
     };
-    let line_meta = format!(
-        "source: {} · kind: {}",
+    let line_sector = format!(
+        "星区: {} · 来源: {} · {}",
+        primary_rel.sector_title(),
         if node.source.is_empty() { "—" } else { &node.source },
         if node.kind.is_empty() { "—" } else { &node.kind }
     );
@@ -2142,21 +3376,43 @@ fn paint_starmap_hover_tooltip(
     } else {
         format!("calls: {} · degree: {}", node.calls, node.degree)
     };
+    let rel_parts: Vec<String> = StarRelationKind::ALL
+        .iter()
+        .filter_map(|&rk| {
+            let c = hover_rel_counts[rk.index()];
+            if c > 0 {
+                Some(format!("{} {}", rk.label_zh(), c))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let line_rels = if rel_parts.is_empty() {
+        "直连脉络: (当前筛选无直连边)".to_string()
+    } else {
+        format!("直连: {}", rel_parts.join(" · "))
+    };
     let line_ptr = if node.ptr.trim().is_empty() {
         "ptr: (无门牌)".to_string()
     } else {
         format!("ptr: {}", truncate_chars(&node.ptr, 36))
     };
 
-    let box_w = 278.0_f32;
-    let box_h = if node.ptr.trim().is_empty() { 94.0 } else { 110.0 };
+    let box_w = 292.0_f32;
+    let box_h = if node.ptr.trim().is_empty() { 112.0 } else { 128.0 };
     let mut x = anchor.x + 16.0;
     let mut y = anchor.y - box_h * 0.5;
     if x + box_w > canvas.right() - 10.0 {
         x = anchor.x - box_w - 16.0;
     }
-    x = x.clamp(canvas.left() + 8.0, (canvas.right() - box_w - 8.0).max(canvas.left() + 8.0));
-    y = y.clamp(canvas.top() + 8.0, (canvas.bottom() - box_h - 8.0).max(canvas.top() + 8.0));
+    x = x.clamp(
+        canvas.left() + 8.0,
+        (canvas.right() - box_w - 8.0).max(canvas.left() + 8.0),
+    );
+    y = y.clamp(
+        canvas.top() + 8.0,
+        (canvas.bottom() - box_h - 8.0).max(canvas.top() + 8.0),
+    );
 
     let tip_rect = Rect::from_min_size(pos2(x, y), vec2(box_w, box_h));
     let tip_st = crate::soul_gfx::SdfSurfaceStyle::from_theme(
@@ -2179,21 +3435,28 @@ fn paint_starmap_hover_tooltip(
         tp.text_primary,
     );
     painter.text(
-        pos2(left_x, tip_rect.top() + 30.0),
+        pos2(left_x, tip_rect.top() + 29.0),
         Align2::LEFT_TOP,
-        line_meta,
+        line_sector,
         FontId::proportional(11.0),
         accent,
     );
     painter.text(
-        pos2(left_x, tip_rect.top() + 48.0),
+        pos2(left_x, tip_rect.top() + 47.0),
         Align2::LEFT_TOP,
         line_stats,
         FontId::proportional(11.0),
         tp.text_secondary,
     );
     painter.text(
-        pos2(left_x, tip_rect.top() + 66.0),
+        pos2(left_x, tip_rect.top() + 65.0),
+        Align2::LEFT_TOP,
+        truncate_chars(&line_rels, 40),
+        FontId::proportional(11.0),
+        tp.text_secondary,
+    );
+    painter.text(
+        pos2(left_x, tip_rect.top() + 83.0),
         Align2::LEFT_TOP,
         line_ptr,
         FontId::monospace(11.0),
@@ -2201,9 +3464,9 @@ fn paint_starmap_hover_tooltip(
     );
     if !node.ptr.trim().is_empty() {
         painter.text(
-            pos2(left_x, tip_rect.top() + 86.0),
+            pos2(left_x, tip_rect.top() + 103.0),
             Align2::LEFT_TOP,
-            "点击该星点立即展开一手原文抽屉",
+            "点击该恒星展开右侧档案与一手原文",
             FontId::proportional(11.0),
             tp.text_muted,
         );

@@ -396,7 +396,7 @@ pub fn render_local_slots(
     None
 }
 
-/// 组 6-1：实时日志与流水（All / Info / Warn / Error 筛选）。
+/// 组 6-1：实时日志与流水（结构化可溯源运行日志 + 级别/模块/关键词筛选 + 落盘路径 + 一键复制诊断报告 + 清空）。
 pub fn render_logs_transcript(
     ui: &mut Ui,
     state: &mut AurabotStudioState,
@@ -408,6 +408,123 @@ pub fn render_logs_transcript(
     section_banner(ui, &tp, AurabotSection::LogsTranscript, ctx_info.elapsed);
 
     studio_card(ui, &tp, Some(tp.semantic_ok), false, |ui| {
+        // 顶部统计与落盘溯源路径
+        let total_cnt = if !state.runtime_log_entries.is_empty() {
+            state.runtime_log_entries.len()
+        } else {
+            state.runtime_logs.len()
+        };
+        let err_cnt = state.error_log_count();
+        let warn_cnt = state.runtime_log_counts.warn;
+        let info_cnt = state.runtime_log_counts.info;
+
+        ui.horizontal_wrapped(|ui| {
+            semantic_chip(ui, &tp, &format!("全部 {total_cnt}"), tp.accent_primary, false);
+            semantic_chip(
+                ui,
+                &tp,
+                &format!("报错 {err_cnt}"),
+                tp.semantic_err,
+                err_cnt > 0,
+            );
+            semantic_chip(
+                ui,
+                &tp,
+                &format!("警告 {warn_cnt}"),
+                tp.semantic_warn,
+                warn_cnt > 0,
+            );
+            semantic_chip(ui, &tp, &format!("信息 {info_cnt}"), tp.semantic_info, false);
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::InkLedger),
+                "复制报错诊断摘要",
+                tp.accent_highlight,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                let mut report = String::from("=== AuraBot Runtime Diagnostic Report (Redacted) ===\n");
+                if let Some(ref lf) = state.runtime_log_file.as_ref().or(state.status.log_file.as_ref()) {
+                    report.push_str(&format!("LogFile: {lf}\n"));
+                }
+                report.push_str(&format!(
+                    "Engine: {} | Gateway: {} | Online: {} | Errors: {} | Warns: {}\n\n",
+                    state.status.engine, state.status.gateway, state.status.online, err_cnt, warn_cnt
+                ));
+                let mut written = 0usize;
+                for item in &state.runtime_log_entries {
+                    if item.level == "error" || item.level == "warn" || written < 12 {
+                        report.push_str(&format!(
+                            "[{}] [{}] [{}:{}] {}\n",
+                            item.ts,
+                            item.level.to_ascii_uppercase(),
+                            item.module,
+                            item.code,
+                            item.message
+                        ));
+                        if let Some(ref d) = item.detail {
+                            report.push_str(&format!("  detail: {d}\n"));
+                        }
+                        written += 1;
+                        if written >= 30 {
+                            break;
+                        }
+                    }
+                }
+                if written == 0 {
+                    for line in state.runtime_logs.iter().rev().take(25) {
+                        report.push_str(line);
+                        report.push('\n');
+                    }
+                }
+                ui.ctx().copy_text(report);
+                state.set_notice("已复制脱敏后的 AuraBot 运行报错诊断摘要到剪贴板", false);
+            }
+
+            if action_pill_button(
+                ui,
+                Some(IconKind::Close),
+                "清空日志",
+                tp.semantic_warn,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::ClearRuntimeLogs);
+            }
+        });
+
+        if let Some(log_path) = state
+            .runtime_log_file
+            .clone()
+            .or_else(|| state.status.log_file.clone())
+        {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold_text("持久化日志文件:", type_scale::MICRO, tp.text_muted));
+                ui.label(mono_meta(&log_path, type_scale::MICRO, tp.text_secondary));
+                if action_pill_button(
+                    ui,
+                    None,
+                    "复制路径",
+                    tp.accent_secondary,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    ui.ctx().copy_text(log_path);
+                    state.set_notice("已复制 AuraBot 运行日志路径", false);
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        // 级别筛选 + 搜索 + 刷新
         ui.horizontal_wrapped(|ui| {
             for lvl in LogLevelFilter::ALL {
                 let sel = state.log_level == lvl;
@@ -425,8 +542,8 @@ pub fn render_logs_transcript(
             }
             ui.add(
                 egui::TextEdit::singleline(&mut state.log_query)
-                    .desired_width(200.0)
-                    .hint_text("过滤关键词..."),
+                    .desired_width(210.0)
+                    .hint_text("搜索错误码 / 模块 / 关键词..."),
             );
             if action_pill_button(
                 ui,
@@ -442,16 +559,30 @@ pub fn render_logs_transcript(
             }
         });
 
+        // 模块筛选行
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("模块:", type_scale::MICRO, tp.text_muted));
+            for (mid, mlbl) in [
+                ("all", "全部模块"),
+                ("boot", "启动"),
+                ("gateway", "网关"),
+                ("ws", "WS连接"),
+                ("config", "配置"),
+                ("chat", "对话"),
+                ("onebot", "OneBot"),
+            ] {
+                let sel = state.log_module_filter == mid;
+                if action_pill_button(ui, None, mlbl, tp.accent_secondary, sel, ctx_info.elapsed)
+                    .clicked()
+                {
+                    state.log_module_filter = mid.to_string();
+                }
+            }
+        });
+
         ui.add_space(10.0);
         let q = state.log_query.trim().to_ascii_lowercase();
-        let filtered: Vec<&String> = state
-            .runtime_logs
-            .iter()
-            .filter(|line| {
-                state.log_level.matches(line)
-                    && (q.is_empty() || line.to_ascii_lowercase().contains(&q))
-            })
-            .collect();
 
         Frame::NONE
             .fill(tp.code_bg)
@@ -461,25 +592,165 @@ pub fn render_logs_transcript(
             .show(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("ab_runtime_logs_scroll")
-                    .max_height(240.0)
+                    .max_height(310.0)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        if filtered.is_empty() {
-                            ui.label(mono_meta(
-                                "暂无符合筛选条件的脱敏运行日志",
-                                type_scale::CAPTION,
-                                tp.text_muted,
-                            ));
-                        } else {
-                            for line in filtered {
-                                let col = if LogLevelFilter::Error.matches(line) {
-                                    tp.semantic_err
-                                } else if LogLevelFilter::Warn.matches(line) {
-                                    tp.semantic_warn
-                                } else {
-                                    tp.code_text
+                        if !state.runtime_log_entries.is_empty() {
+                            let mut shown = 0usize;
+                            let mut toggle_expand: Option<u64> = None;
+                            for entry in &state.runtime_log_entries {
+                                let lvl_ok = match state.log_level {
+                                    LogLevelFilter::All => true,
+                                    LogLevelFilter::Error => entry.level == "error",
+                                    LogLevelFilter::Warn => entry.level == "warn",
+                                    LogLevelFilter::Info => {
+                                        entry.level == "info" || entry.level == "debug"
+                                    }
                                 };
-                                ui.label(mono_meta(line, type_scale::MICRO, col));
+                                if !lvl_ok {
+                                    continue;
+                                }
+                                if state.log_module_filter != "all"
+                                    && entry.module != state.log_module_filter
+                                {
+                                    continue;
+                                }
+                                if !q.is_empty() {
+                                    let hit = entry.message.to_ascii_lowercase().contains(&q)
+                                        || entry.code.to_ascii_lowercase().contains(&q)
+                                        || entry.module.to_ascii_lowercase().contains(&q)
+                                        || entry
+                                            .detail
+                                            .as_deref()
+                                            .map(|d| d.to_ascii_lowercase().contains(&q))
+                                            .unwrap_or(false);
+                                    if !hit {
+                                        continue;
+                                    }
+                                }
+                                shown += 1;
+                                let lvl_col = match entry.level.as_str() {
+                                    "error" => tp.semantic_err,
+                                    "warn" => tp.semantic_warn,
+                                    _ => tp.semantic_info,
+                                };
+                                let expanded = state.expanded_log_id == Some(entry.id);
+                                Frame::NONE
+                                    .fill(palette::mix_color(
+                                        tp.surface_2,
+                                        lvl_col,
+                                        if entry.level == "error" { 0.11 } else { 0.04 },
+                                        200,
+                                    ))
+                                    .stroke(Stroke::new(
+                                        0.7_f32,
+                                        palette::with_alpha(lvl_col, 95),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(mono_meta(
+                                                &entry.ts,
+                                                type_scale::MICRO,
+                                                tp.text_muted,
+                                            ));
+                                            semantic_chip(
+                                                ui,
+                                                &tp,
+                                                &entry.level.to_ascii_uppercase(),
+                                                lvl_col,
+                                                entry.level == "error",
+                                            );
+                                            semantic_chip(
+                                                ui,
+                                                &tp,
+                                                &entry.module,
+                                                tp.accent_secondary,
+                                                false,
+                                            );
+                                            if !entry.code.is_empty() {
+                                                semantic_chip(
+                                                    ui,
+                                                    &tp,
+                                                    &entry.code,
+                                                    tp.accent_primary,
+                                                    false,
+                                                );
+                                            }
+                                            if entry.detail.is_some()
+                                                && action_pill_button(
+                                                    ui,
+                                                    None,
+                                                    if expanded { "收起详情" } else { "溯源详情" },
+                                                    lvl_col,
+                                                    expanded,
+                                                    ctx_info.elapsed,
+                                                )
+                                                .clicked()
+                                            {
+                                                toggle_expand = Some(entry.id);
+                                            }
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new(&entry.message)
+                                                .size(scaled_px(type_scale::CAPTION))
+                                                .color(tp.text_primary),
+                                        );
+                                        if expanded {
+                                            if let Some(ref detail) = entry.detail {
+                                                ui.add_space(4.0);
+                                                ui.label(mono_meta(
+                                                    detail,
+                                                    type_scale::MICRO,
+                                                    tp.code_text,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                ui.add_space(5.0);
+                            }
+                            if let Some(tid) = toggle_expand {
+                                state.expanded_log_id = if state.expanded_log_id == Some(tid) {
+                                    None
+                                } else {
+                                    Some(tid)
+                                };
+                            }
+                            if shown == 0 {
+                                ui.label(mono_meta(
+                                    "暂无符合当前级别/模块/关键词条件的运行日志",
+                                    type_scale::CAPTION,
+                                    tp.text_muted,
+                                ));
+                            }
+                        } else {
+                            let filtered: Vec<&String> = state
+                                .runtime_logs
+                                .iter()
+                                .filter(|line| {
+                                    state.log_level.matches(line)
+                                        && (q.is_empty() || line.to_ascii_lowercase().contains(&q))
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                ui.label(mono_meta(
+                                    "暂无符合筛选条件的脱敏运行日志",
+                                    type_scale::CAPTION,
+                                    tp.text_muted,
+                                ));
+                            } else {
+                                for line in filtered {
+                                    let col = if LogLevelFilter::Error.matches(line) {
+                                        tp.semantic_err
+                                    } else if LogLevelFilter::Warn.matches(line) {
+                                        tp.semantic_warn
+                                    } else {
+                                        tp.code_text
+                                    };
+                                    ui.label(mono_meta(line, type_scale::MICRO, col));
+                                }
                             }
                         }
                     });

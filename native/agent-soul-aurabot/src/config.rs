@@ -1505,6 +1505,12 @@ impl AurabotConfig {
 
     /// 返回当前生效的 OneBot HTTP URL（优先 `onebot.http_url`，回退 `snowluma.http_url`）。
     pub fn effective_http_url(&self) -> &str {
+        if self.gateway.eq_ignore_ascii_case("snowluma") {
+            if !self.snowluma.http_url.trim().is_empty() {
+                return self.snowluma.http_url.trim();
+            }
+            return self.onebot.http_url.trim();
+        }
         if !self.onebot.http_url.trim().is_empty() {
             self.onebot.http_url.trim()
         } else {
@@ -1512,8 +1518,14 @@ impl AurabotConfig {
         }
     }
 
-    /// 返回当前生效的 OneBot WS URL。
+    /// 返回当前生效的 OneBot WS URL（按 gateway 优先，另一侧非空时自动平滑回退）。
     pub fn effective_ws_url(&self) -> &str {
+        if self.gateway.eq_ignore_ascii_case("snowluma") {
+            if !self.snowluma.ws_url.trim().is_empty() {
+                return self.snowluma.ws_url.trim();
+            }
+            return self.onebot.ws_url.trim();
+        }
         if !self.onebot.ws_url.trim().is_empty() {
             self.onebot.ws_url.trim()
         } else {
@@ -1523,6 +1535,12 @@ impl AurabotConfig {
 
     /// 返回当前生效的 HTTP Token（仅供内存内部调用，严禁回显）。
     pub fn effective_http_token(&self) -> &str {
+        if self.gateway.eq_ignore_ascii_case("snowluma") {
+            if !self.snowluma.http_token.trim().is_empty() {
+                return self.snowluma.http_token.trim();
+            }
+            return self.onebot.access_token.trim();
+        }
         if !self.onebot.access_token.trim().is_empty() {
             self.onebot.access_token.trim()
         } else {
@@ -1532,6 +1550,15 @@ impl AurabotConfig {
 
     /// 返回当前生效的 WS Token（仅供内存内部调用，严禁回显）。
     pub fn effective_ws_token(&self) -> &str {
+        if self.gateway.eq_ignore_ascii_case("snowluma") {
+            if !self.snowluma.ws_token.trim().is_empty() {
+                return self.snowluma.ws_token.trim();
+            }
+            if !self.snowluma.http_token.trim().is_empty() {
+                return self.snowluma.http_token.trim();
+            }
+            return self.onebot.access_token.trim();
+        }
         if !self.onebot.access_token.trim().is_empty() {
             self.onebot.access_token.trim()
         } else if !self.snowluma.ws_token.trim().is_empty() {

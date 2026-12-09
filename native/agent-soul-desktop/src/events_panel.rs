@@ -702,6 +702,25 @@ impl EventsPanelState {
                             .map(ToString::to_string)
                             .collect();
                     }
+                    if let Some(entries) = val.get("entries") {
+                        if let Ok(parsed) = serde_json::from_value::<
+                            Vec<crate::aurabot_ui::state::AurabotRuntimeLogItem>,
+                        >(entries.clone())
+                        {
+                            self.aurabot_studio.runtime_log_entries = parsed;
+                        }
+                    }
+                    if let Some(counts) = val.get("counts") {
+                        if let Ok(parsed) = serde_json::from_value::<
+                            crate::aurabot_ui::state::AurabotLogCounts,
+                        >(counts.clone())
+                        {
+                            self.aurabot_studio.runtime_log_counts = parsed;
+                        }
+                    }
+                    if let Some(lf) = val.get("logFile").and_then(Value::as_str) {
+                        self.aurabot_studio.runtime_log_file = Some(lf.to_string());
+                    }
                     if let Some(chats) = val.get("chatLogs") {
                         if let Ok(rows) =
                             serde_json::from_value::<Vec<AurabotLogEntry>>(chats.clone())
@@ -1449,6 +1468,10 @@ fn render_aurabot_studio_tab(
             AurabotStudioAction::JumpToWaker => {
                 state.sub_tab = EventsSubTab::Waker;
                 api.fetch_waker();
+            }
+            AurabotStudioAction::ClearRuntimeLogs => {
+                api.clear_aurabot_rust_logs();
+                state.aurabot_studio.set_notice("已清空 AuraBot 运行日志并重新拉取", false);
             }
         }
     }
@@ -3145,7 +3168,7 @@ mod events_p0_tests {
 
         // 在 1024px 窄窗下四主题渲染 5 大子页（含内置 Aurabot 完整控制面板，均应非空无 panic）
         let panel_sample: AurabotPanelStateResponse = serde_json::from_str(
-            r#"{"ok":true,"version":"1.2.0","config":{"enabled":true,"dryRun":false,"gateway":"snowluma","safeMode":false,"persona":{"current":"whale"},"allow":{"groups":["10001"]}},"onebot":{"owner":"core-events-ingress","state":"stopped"},"snowluma":{"installed":true,"running":true},"mood":{"value":86,"label":"元气满满"},"stickers":{"count":42},"voice":{"edgeInstalled":true},"sessions":[{"chatId":"group:10001","name":"测试群","turns":3,"busy":false}],"personas":[{"id":"whale","name":"大肥鱼"},{"id":"scholar","name":"书房助手"}],"modules":[{"id":"stickers","name":"表情包库","enabled":true,"builtin":true,"description":"自动收发表情"}]}"#,
+            r#"{"ok":true,"version":"1.2.0","config":{"enabled":true,"dryRun":false,"gateway":"snowluma","safeMode":false,"persona":{"current":"whale"},"allow":{"groups":["10001"]}},"onebot":{"owner":"core-events-ingress","state":"stopped"},"snowluma":{"installed":true,"running":true},"mood":{"value":86,"label":"元气满满"},"stickers":{"count":42},"voice":{"edgeInstalled":true},"sessions":{"group:10001":{"sessionId":"s_group_10001","preset":"aurabot-social","level":"social","createdAt":1733600000000,"title":"测试群"}},"personas":[{"id":"whale","name":"大肥鱼"},{"id":"scholar","name":"书房助手"}],"modules":[{"id":"stickers","name":"表情包库","enabled":true,"builtin":true,"description":"自动收发表情"}]}"#,
         )
         .unwrap();
         st.apply_ext_event(&ApiExtEvent::AurabotPanelState(Ok(panel_sample)));

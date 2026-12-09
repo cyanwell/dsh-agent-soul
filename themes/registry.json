@@ -1,7 +1,7 @@
 {
   "schema": "agentsoul.theme-registry/v1",
   "maxGitThemeBytes": 2097152,
-  "count": 8,
+  "count": 11,
   "themes": [
     {
       "id": "obsidian-prism",
@@ -155,6 +155,69 @@
       "sizeBytes": 279531,
       "wcagPass": true,
       "path": "themes/gemini-starcat/manifest.json"
+    },
+    {
+      "id": "p3r-reload",
+      "codeNum": "C1",
+      "name": "午夜电青 · P3R Reload",
+      "shortLabel": "P3R电青",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "chamfer",
+        "cobalt",
+        "cyan"
+      ],
+      "sizeBytes": 120854,
+      "wcagPass": true,
+      "path": "themes/p3r-reload/manifest.json"
+    },
+    {
+      "id": "horizon-porcelain",
+      "codeNum": "C2",
+      "name": "视界瓷白 · Horizon Porcelain",
+      "shortLabel": "视界瓷白",
+      "author": "HORIZON Contributors",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": false,
+      "tags": [
+        "light",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "porcelain",
+        "cobalt"
+      ],
+      "sizeBytes": 3259,
+      "wcagPass": true,
+      "path": "themes/horizon-porcelain/manifest.json"
+    },
+    {
+      "id": "horizon-void",
+      "codeNum": "C3",
+      "name": "事件视界 · Horizon Void",
+      "shortLabel": "事件视界",
+      "author": "HORIZON Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "space",
+        "blackhole"
+      ],
+      "sizeBytes": 3356,
+      "wcagPass": true,
+      "path": "themes/horizon-void/manifest.json"
     }
   ]
 }

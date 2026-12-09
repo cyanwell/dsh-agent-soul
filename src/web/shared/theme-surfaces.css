@@ -1,7 +1,8 @@
 /* ============================================================================
    AgentSoul v4 Declarative Surface Craft & Motion Discipline System
-   5 Bespoke Surface Crafts: glass | double-rim | chamfer | paper | bookmark
+   6 Bespoke Surface Crafts: glass | liquid-glass | double-rim | chamfer | paper | bookmark
    + gemini-starcat Holographic Iridescent Sweep
+   + p3r-reload Persona 3 Reload Tactical Cyan & Crimson Rim
    + data-motion="reduced" | "zen" Tranquil Degradation
    ============================================================================ */
 
@@ -13,6 +14,32 @@
   backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
   -webkit-backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
   border-width: var(--surface-border-width, 1px);
+}
+
+/* ── 1b. LIQUID-GLASS — 光学液态折射玻璃（Horizon 瓷白/深空双极性内棱镜高光） ─ */
+[data-surface-style="liquid-glass"] .as-card,
+[data-surface-style="liquid-glass"] .as-drawer,
+[data-surface-style="liquid-glass"] .as-modal,
+[data-surface-style="liquid-glass"] .as-theme-popover {
+  backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
+  -webkit-backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  box-shadow:
+    inset 0 1px 0 rgba(196, 236, 255, 0.42),
+    inset 1px 0 0 rgba(148, 212, 255, 0.20),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.22),
+    0 20px 54px rgba(0, 4, 18, 0.56);
+}
+
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-card,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-drawer,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-modal,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-theme-popover {
+  border-color: rgba(255, 255, 255, 0.84);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(29, 91, 255, 0.14),
+    0 18px 48px rgba(8, 28, 84, 0.14);
 }
 
 /* ── 2. DOUBLE-RIM — 典藏双檐镶边（器物级内外双框 + 四角精刻星铆） ─────────── */
@@ -201,6 +228,22 @@
   box-shadow:
     inset 0 0 0 1px rgba(192, 168, 255, 0.44),
     0 2px 14px rgba(244, 143, 212, 0.20);
+}
+
+/* ── 6b. P3R-RELOAD 专属午夜电青切角高能边（静息零空转） ──────────────────── */
+[data-theme="p3r-reload"] .as-topbar {
+  border-bottom: 2px solid var(--accent-ice, #49E6FF);
+  box-shadow: 0 6px 24px rgba(2, 6, 20, 0.68);
+}
+
+[data-theme="p3r-reload"] .as-card::after {
+  background: linear-gradient(90deg, #49E6FF 0%, #38A8FF 62%, #E11D48 100%);
+  opacity: 0.95;
+}
+
+[data-theme="p3r-reload"] .as-nav-item.active {
+  background: rgba(73, 230, 255, 0.16);
+  box-shadow: inset 3px 0 0 #E11D48, 0 0 16px rgba(73, 230, 255, 0.18);
 }
 
 /* ── 7. MOTION MODES: REDUCED & ZEN 静谧降级规则 ───────────────────────────── */

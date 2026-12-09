@@ -2695,6 +2695,60 @@ pub struct AurabotStatusResponse {
     pub chats: Option<Value>,
 }
 
+/// 兼容 `/aurabot/api/state` 与 `/aurabot/api/save` 的 `sessions` 字段：
+/// 真实后端 `hub.sessions()` 返回按 `chatId` 索引的对象 `{ "private:10001": { ... } }`，
+/// 同时向后兼容数组 `[ { ... } ]` 与 `null`。
+fn de_aurabot_sessions<'de, D>(d: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => Ok(arr),
+        Some(Value::Object(map)) => {
+            let mut items: Vec<(u64, String, Value)> = Vec::with_capacity(map.len());
+            for (chat_id, val) in map {
+                let normalized = match val {
+                    Value::Object(mut obj) => {
+                        let has_chat_id = obj
+                            .get("chatId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if !has_chat_id {
+                            obj.insert("chatId".to_string(), Value::String(chat_id.clone()));
+                        }
+                        Value::Object(obj)
+                    }
+                    other => serde_json::json!({
+                        "chatId": chat_id,
+                        "value": other,
+                    }),
+                };
+                let ts = normalized
+                    .get("updatedAt")
+                    .or_else(|| normalized.get("createdAt"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                items.push((ts, chat_id, normalized));
+            }
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            Ok(items.into_iter().map(|(_, _, v)| v).collect())
+        }
+        Some(other) => {
+            let kind = match other {
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                _ => "unexpected value",
+            };
+            Err(serde::de::Error::custom(format!(
+                "invalid type: {kind}, expected a map, sequence, or null"
+            )))
+        }
+    }
+}
+
 /// 内置 Aurabot Native 控制面板完整运行态（`GET /aurabot/api/state` / `POST /aurabot/api/save`）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -2702,7 +2756,7 @@ pub struct AurabotStatusResponse {
 pub struct AurabotPanelStateResponse {
     #[serde(default)]
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub version: String,
     #[serde(default)]
     pub api_version: Option<Value>,
@@ -2730,11 +2784,11 @@ pub struct AurabotPanelStateResponse {
     pub speak_up: Value,
     #[serde(default)]
     pub voice: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_aurabot_sessions")]
     pub sessions: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub personas: Vec<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub modules: Vec<Value>,
     #[serde(default)]
     pub workspace_dir: Option<String>,
@@ -5473,6 +5527,16 @@ pub struct GraphTopologyNode {
     pub active_pulse: f64,
     #[serde(default)]
     pub is_primary_chain: bool,
+    /// 可选主关系类别（后端均衡采样返回；旧后端缺省时前端自动由 edges 推算）
+    #[serde(default, alias = "primary_relation")]
+    pub primary_relation: Option<String>,
+    /// 可选按关系类别计数的明细表（后端缺省或为 null 时默认空表）
+    #[serde(
+        default,
+        alias = "relation_counts",
+        deserialize_with = "de_null_default"
+    )]
+    pub relation_counts: HashMap<String, usize>,
 }
 
 /// 17.14 图记忆 3D 星图拓扑边（无悬空边，标明跨会话/跨平台属性）。
@@ -9751,5 +9815,105 @@ mod v200_model_tests {
         )
         .unwrap();
         assert!(cog_fb.ok && cog_fb.persisted_dejavu_event && cog_fb.feedback_stats.adopted == 6);
+    }
+
+    #[test]
+    fn aurabot_panel_state_deserializes_sessions_map_and_array() {
+        // 真实 /aurabot/api/state 契约：hub.sessions() 返回按 chatId 索引的 map
+        let map_payload = r#"{
+            "ok": true,
+            "version": "1.2.0",
+            "sessions": {
+                "private:10001": {
+                    "sessionId": "s_private_10001",
+                    "preset": "aurabot",
+                    "level": "full",
+                    "createdAt": 1733600001000,
+                    "title": "私聊测试"
+                },
+                "group:20002": {
+                    "sessionId": "s_group_20002",
+                    "preset": "aurabot-social",
+                    "level": "social",
+                    "createdAt": 1733600005000,
+                    "title": "测试群"
+                }
+            },
+            "personas": [{"id": "whale", "name": "大肥鱼"}],
+            "modules": [{"id": "stickers", "name": "表情包库", "enabled": true}]
+        }"#;
+        let from_map: AurabotPanelStateResponse = serde_json::from_str(map_payload).unwrap();
+        assert!(from_map.ok);
+        assert_eq!(from_map.sessions.len(), 2);
+        // 按 createdAt 降序排列，最新会话排最前，并保留原始字段与注入的 chatId
+        assert_eq!(
+            from_map.sessions[0].get("chatId").and_then(|v| v.as_str()),
+            Some("group:20002")
+        );
+        assert_eq!(
+            from_map.sessions[0].get("title").and_then(|v| v.as_str()),
+            Some("测试群")
+        );
+        assert_eq!(
+            from_map.sessions[1].get("chatId").and_then(|v| v.as_str()),
+            Some("private:10001")
+        );
+        assert_eq!(
+            from_map.sessions[1]
+                .get("sessionId")
+                .and_then(|v| v.as_str()),
+            Some("s_private_10001")
+        );
+
+        // 空 map（刚初始化或重置会话后）
+        let empty_map: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":{},"personas":[],"modules":[]}"#)
+                .unwrap();
+        assert!(empty_map.ok);
+        assert!(empty_map.sessions.is_empty());
+
+        // null 防御
+        let null_fields: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":null,"personas":null,"modules":null}"#)
+                .unwrap();
+        assert!(null_fields.ok);
+        assert!(null_fields.sessions.is_empty());
+        assert!(null_fields.personas.is_empty());
+        assert!(null_fields.modules.is_empty());
+
+        // 向后兼容数组形态
+        let arr_payload = r#"{
+            "ok": true,
+            "sessions": [{"chatId": "group:10001", "name": "兼容群", "turns": 3, "busy": false}]
+        }"#;
+        let from_arr: AurabotPanelStateResponse = serde_json::from_str(arr_payload).unwrap();
+        assert_eq!(from_arr.sessions.len(), 1);
+        assert_eq!(
+            from_arr.sessions[0].get("chatId").and_then(|v| v.as_str()),
+            Some("group:10001")
+        );
+
+        // map 中含非对象值时的降级包装
+        let scalar_entry: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":{"private:10003":"legacy-sid"}}"#)
+                .unwrap();
+        assert_eq!(scalar_entry.sessions.len(), 1);
+        assert_eq!(
+            scalar_entry.sessions[0]
+                .get("chatId")
+                .and_then(|v| v.as_str()),
+            Some("private:10003")
+        );
+        assert_eq!(
+            scalar_entry.sessions[0]
+                .get("value")
+                .and_then(|v| v.as_str()),
+            Some("legacy-sid")
+        );
+
+        // 非 map / array / null 的非法标量应报错，不静默吞错
+        let invalid: Result<AurabotPanelStateResponse, _> =
+            serde_json::from_str(r#"{"ok":true,"sessions":123}"#);
+        assert!(invalid.is_err());
     }
 }

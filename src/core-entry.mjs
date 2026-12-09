@@ -61,7 +61,7 @@ import { Autonomy } from './organs/autonomy.mjs';
 import { createHostAutonomy, pickHostActivity } from './organs/autonomy-host.mjs';
 // ★ 2026-11-11：目标「留空 = 跟随《墨》当前 lead」。解析**不做在这里** ——
 //   它复用 DSH 心跳的判定结果（/heartbeat/auto 的 primarySessionId），本文件只负责把它挂上。
-import { createLeadTargetResolver } from './organs/lead-target.mjs';
+import { createLeadTargetResolver, scanSessionsDirForLead } from './organs/lead-target.mjs';
 import { openMetaStore } from './db/index.mjs';
 import { openExternalReadonly } from './db/engine.mjs';
 import { indexDbPath } from './db/meta-path.mjs';
@@ -792,11 +792,9 @@ const leadTarget = createLeadTargetResolver({
   //     说明中间那一层（store.list 的 id）和测试假设不一样。
   sessionsProvider: () => {
     try {
-      // ★ 用文件顶部已经 import 的 fs / path —— **ESM 里没有 require**
-      //   （今天在 db-sync.mjs 上刚踩过一模一样的一脚）
-      const root = path.join(config.dataDir || 'data', 'sessions')
-      return fs.readdirSync(root).map((name) => ({ id: name }))
-    } catch { return [] }
+      const root = path.join(config.dataDir || 'data', 'sessions');
+      return scanSessionsDirForLead(root);
+    } catch { return []; }
   },
   // ★★★ 2026-11-13 修：这里是**唯一**没走 devFileOr 的硬编码（别处 2026-11-10 都改过了）。
   //   后果：分发版装到新用户机上，ledgerFile 指向 '<SoulWorkspace>/02-墨.jsonl' ——

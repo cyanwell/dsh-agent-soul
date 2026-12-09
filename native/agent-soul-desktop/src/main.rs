@@ -1114,6 +1114,12 @@ impl AgentSoulApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        // ★ FIX(force-show-main)：隐藏态下 egui 的 Visible(true) 在实机上不生效，
+        //   补一发 Win32 ShowWindow 兜底（按标题 `AgentSoul v` 精确命中主窗）。
+        #[cfg(windows)]
+        {
+            let _ = lifecycle::force_show_main_window();
+        }
         self.sync_tray_tooltip();
         if was_hidden {
             self.sync_realtime_now();
@@ -3156,6 +3162,7 @@ impl AgentSoulApp {
                     .expand2(vec2(12.0, if is_astral_island { 6.0 } else { 3.0 }));
                 let screen_rect = ctx.screen_rect();
 
+
                 // 02 星穹液璃：顶栏不画任何暗色通栏背景，无缝透出与工作区同源对齐的 2K 星夜背景
                 if is_astral_island {
                     let p = ui.painter().with_clip_rect(bar_rect);
@@ -3227,7 +3234,7 @@ impl AgentSoulApp {
                         + if ultra_compact { 78.0 } else { 112.0 })
                     .min(avail_w - 190.0)
                     .max(420.0);
-                    let est_right_w = if ultra_compact { 168.0 } else { 236.0 };
+                    let est_right_w = if ultra_compact { 204.0 } else { 272.0 };
                     let ideal_left = ((avail_w - est_island_w) * 0.5).max(0.0);
                     let max_left = (avail_w - est_island_w - est_right_w).max(0.0);
                     let left_pad = ideal_left.min(max_left);
@@ -3440,6 +3447,85 @@ impl AgentSoulApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.5;
 
+                            // 与其余 6 套主题一致：补齐「···」关闭偏好菜单，避免星穹默认主题漏入口
+                            {
+                                let cur_b = self.close_behavior;
+                                let mut new_b: Option<CloseWindowBehavior> = None;
+
+                                let more_btn = action_pill_button(
+                                    ui,
+                                    None,
+                                    "···",
+                                    tp.accent_secondary,
+                                    false,
+                                    self.elapsed,
+                                )
+                                .on_hover_text("点关闭按钮（X）时的行为");
+
+                                let popup_id = ui.make_persistent_id("close_behavior_popup");
+                                if more_btn.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                    ctx.request_repaint();
+                                }
+
+                                egui::popup::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &more_btn,
+                                    egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(180.0);
+                                        ui.label(
+                                            RichText::new("点关闭按钮（X）时")
+                                                .size(11.0)
+                                                .color(tp.text_muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::HideToTray,
+                                                "隐藏到托盘（最小化）",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::HideToTray);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::Exit,
+                                                "直接关闭（退出）",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::Exit);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::Ask,
+                                                "每次都询问",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::Ask);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    },
+                                );
+
+                                if let Some(b) = new_b {
+                                    self.close_behavior = b;
+                                    let _ = save_close_window_behavior(&self.prefs_dir, b);
+                                    let label = match b {
+                                        CloseWindowBehavior::HideToTray => "已记住：隐藏到托盘",
+                                        CloseWindowBehavior::Exit => "已记住：直接关闭",
+                                        CloseWindowBehavior::Ask => "已改为：每次都询问",
+                                    };
+                                    self.show_toast(label, true);
+                                }
+                            }
+
                             if render_astral_micro_icon_btn(
                                 ui,
                                 IconKind::RefreshSync,
@@ -3553,20 +3639,20 @@ impl AgentSoulApp {
                     let est_nav_w = (tab_cnt as f32) * per_tab_w + 24.0;
                     let est_right_w = if ultra_compact {
                         if self.lifecycle.is_spawned_by_self() {
-                            246.0_f32
+                            282.0_f32
                         } else {
-                            198.0_f32
+                            234.0_f32
                         }
                     } else if compact {
                         if self.lifecycle.is_spawned_by_self() {
-                            384.0_f32
+                            420.0_f32
                         } else {
-                            304.0_f32
+                            340.0_f32
                         }
                     } else if self.lifecycle.is_spawned_by_self() {
-                        616.0_f32
+                        652.0_f32
                     } else {
-                        528.0_f32
+                        564.0_f32
                     };
                     let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(0.0);
                     let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(0.0);
@@ -3923,6 +4009,89 @@ impl AgentSoulApp {
                             } else {
                                 6.5
                             };
+
+                            // ★ FIX(close-behavior-menu)：给「记住此选择」加一个可视入口。
+                            //   原来这个偏好只能靠关窗弹窗里勾一次，勾完就再无界面可改。
+                            //   外观与「仪表盘 / 刷新」保持同款胶囊（action_pill_button），
+                            //   菜单用 egui 原生 popup_below_widget + CloseOnClickOutside，
+                            //   自带「点外面关闭」，不会像手写 Area 那样出现闪退。
+                            {
+                                let cur_b = self.close_behavior;
+                                let mut new_b: Option<CloseWindowBehavior> = None;
+
+                                let more_btn = action_pill_button(
+                                    ui,
+                                    None,
+                                    "···",
+                                    tp.accent_secondary,
+                                    false,
+                                    self.elapsed,
+                                )
+                                .on_hover_text("点关闭按钮（X）时的行为");
+
+                                let popup_id = ui.make_persistent_id("close_behavior_popup");
+                                if more_btn.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                    ctx.request_repaint();
+                                }
+
+                                egui::popup::popup_below_widget(
+                                    ui,
+                                    popup_id,
+                                    &more_btn,
+                                    egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(180.0);
+                                        ui.label(
+                                            RichText::new("点关闭按钮（X）时")
+                                                .size(11.0)
+                                                .color(tp.text_muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::HideToTray,
+                                                "隐藏到托盘（最小化）",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::HideToTray);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::Exit,
+                                                "直接关闭（退出）",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::Exit);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if ui
+                                            .radio(
+                                                cur_b == CloseWindowBehavior::Ask,
+                                                "每次都询问",
+                                            )
+                                            .clicked()
+                                        {
+                                            new_b = Some(CloseWindowBehavior::Ask);
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    },
+                                );
+
+                                if let Some(b) = new_b {
+                                    self.close_behavior = b;
+                                    let _ = save_close_window_behavior(&self.prefs_dir, b);
+                                    let label = match b {
+                                        CloseWindowBehavior::HideToTray => "已记住：隐藏到托盘",
+                                        CloseWindowBehavior::Exit => "已记住：直接关闭",
+                                        CloseWindowBehavior::Ask => "已改为：每次都询问",
+                                    };
+                                    self.show_toast(label, true);
+                                }
+                            }
 
                             if action_pill_button(
                                 ui,
@@ -4434,6 +4603,7 @@ impl AgentSoulApp {
                         {
                             update_pill_clicked = Some(click);
                         }
+
 
                         if let Some(toast) = &self.toast {
                             let col = if toast.ok {
@@ -7041,11 +7211,15 @@ impl eframe::App for AgentSoulApp {
         for tray_action in self.tray_icon.drain_actions() {
             match tray_action {
                 TrayAction::ToggleMainWindow => {
-                    if self.hidden_to_tray || minimized_now || !main_focused_now {
-                        self.restore_from_tray(ctx);
-                    } else {
-                        self.hide_to_tray(ctx, true);
-                    }
+                    // ★ FIX(tray-click-always-show)：托盘左键点击的语义就是「我要看到窗口」，
+                    //   原实现是 toggle —— 依赖 hidden_to_tray / minimized / focused 三个状态，
+                    //   但窗口被 ViewportCommand::Visible(false) 隐藏后，egui 侧拿到的
+                    //   focused / minimized 会滞后，很容易被判成「已经在前台」，
+                    //   于是点一下反而走了 hide_to_tray，表现就是点击没反应。
+                    //   这里改成无条件唤起：点托盘 = 显示并置顶主窗。
+                    //   （要收进托盘仍可用 X 按钮、右上角 ··· 菜单或托盘右键菜单，能力不丢。）
+                    let _ = (minimized_now, main_focused_now);
+                    self.restore_from_tray(ctx);
                 }
                 TrayAction::FocusMainWindow => {
                     self.restore_from_tray(ctx);

@@ -20,7 +20,10 @@ themes/
 ├── sunlit-conservatory/       # 原生主题 08 · 白昼温室手账
 ├── astrolabe-lattice/         # 原生主题 09 · 星盘仪轨
 ├── golden-dusk-study/         # 原生主题 10 · 暖暮书房
-└── gemini-starcat/            # 原生主题 11 · 星猫双子
+├── gemini-starcat/            # 原生主题 11 · 星猫双子
+├── p3r-reload/                # 社区精选 C1 · 午夜电青（MIT · AgentSoul P3R Reload Contributors）
+├── horizon-porcelain/         # 社区精选 C2 · 视界瓷白（MIT · HORIZON Contributors）
+└── horizon-void/              # 社区精选 C3 · 事件视界（MIT · HORIZON Contributors）
 ```
 
 ---

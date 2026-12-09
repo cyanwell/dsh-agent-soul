@@ -261,6 +261,25 @@ fn render_hero_bar(
                 false,
             );
 
+            // 若存在近期错误日志，展示直跳报错溯源日志页的柔和红/琥珀角标
+            let err_cnt = state.error_log_count();
+            if err_cnt > 0 {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Warn),
+                    &format!("报错 {err_cnt} 条 · 查看日志"),
+                    tp.semantic_err,
+                    true,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    state.active_section = AurabotSection::LogsTranscript;
+                    state.log_level = state::LogLevelFilter::Error;
+                    action = Some(AurabotStudioAction::RefreshAll);
+                }
+            }
+
             ui.separator();
 
             // 总开关、试运行与调试模式开关（走乐观写锁 + 双引擎热落盘，杜绝旧轮询弹回）

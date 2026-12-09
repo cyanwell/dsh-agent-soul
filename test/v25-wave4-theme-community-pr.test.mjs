@@ -21,19 +21,28 @@ function startThemeServer(dataDir) {
   });
 }
 
-test('Wave4: top-level themes/ loads all 8 official themes and registry.json is valid', () => {
+test('Wave4: top-level themes/ loads all 8 official + 3 community themes and registry.json is valid', () => {
   const regPath = path.resolve('themes', 'registry.json');
   assert.ok(fs.existsSync(regPath), 'themes/registry.json should exist');
   const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-  assert.equal(reg.count, 8);
+  assert.equal(reg.count, 11);
+  assert.equal(reg.themes.filter((t) => t.official).length, 8);
+  assert.equal(reg.themes.filter((t) => !t.official).length, 3);
   assert.equal(reg.maxGitThemeBytes, 2 * 1024 * 1024);
+  for (const t of reg.themes) {
+    assert.ok(t.sizeBytes <= reg.maxGitThemeBytes, `${t.id} exceeds 2MB limit`);
+    assert.equal(t.wcagPass, true, `${t.id} must pass WCAG AA+`);
+  }
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'as-w4-themes-'));
   try {
     const listing = listThemes({ dataDir: tmp });
-    assert.equal(listing.themes.length, 8);
+    assert.equal(listing.themes.length, 11);
     assert.ok(listing.themes.some((t) => t.id === 'abyssal-biolume'));
     assert.ok(listing.themes.some((t) => t.id === 'gemini-starcat'));
+    assert.ok(listing.themes.some((t) => t.id === 'p3r-reload'));
+    assert.ok(listing.themes.some((t) => t.id === 'horizon-porcelain'));
+    assert.ok(listing.themes.some((t) => t.id === 'horizon-void'));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

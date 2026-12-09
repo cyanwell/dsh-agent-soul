@@ -147,13 +147,13 @@ function sampleCustomManifest(id = 'midnight-orchid', overrides = {}) {
   };
 }
 
-test('1. 首批 8 套内置主题全部加载且 100% 通过 WCAG 2.1 AA+ (>= 4.5:1) 门禁', () => {
+test('1. 首批 8 套官方主题 + 社区精选主题全部加载且 100% 通过 WCAG 2.1 AA+ (>= 4.5:1) 门禁', () => {
   const dataDir = makeTmpDir('as-themes-builtin-');
   try {
     const res = listThemes({ dataDir });
     assert.equal(res.ok, true);
     assert.equal(res.state.activeThemeId, DEFAULT_THEME_ID);
-    assert.equal(res.themes.length, 8, '必须正好包含首批 8 套内置主题');
+    assert.ok(res.themes.length >= 11, `必须包含首批 8 套官方主题与 3 套社区精选主题，当前=${res.themes.length}`);
 
     const expectedIds = [
       'abyssal-biolume',
@@ -165,8 +165,13 @@ test('1. 首批 8 套内置主题全部加载且 100% 通过 WCAG 2.1 AA+ (>= 4.
       'golden-dusk-study',
       'gemini-starcat',
     ];
+    const communityIds = [
+      'p3r-reload',
+      'horizon-porcelain',
+      'horizon-void',
+    ];
     const byId = new Map(res.themes.map((t) => [t.id, t]));
-    for (const id of expectedIds) {
+    for (const id of [...expectedIds, ...communityIds]) {
       const t = byId.get(id);
       assert.ok(t, '缺少内置主题：' + id);
       assert.equal(t.builtin, true);
@@ -224,6 +229,26 @@ test('1. 首批 8 套内置主题全部加载且 100% 通过 WCAG 2.1 AA+ (>= 4.
       starcat.assets.resolvedBackdropUrl,
       starcatBackdropExists ? '/api/themes/asset/gemini-starcat/backdrop.webp' : '/assets/bg-nebula-ink.jpg',
     );
+
+    // 社区精选主题专项抽验（MIT 署名 + externalAssets + 表面工艺）
+    const p3r = byId.get('p3r-reload');
+    assert.equal(p3r.codeNum, 'C1');
+    assert.equal(p3r.license, 'MIT');
+    assert.equal(p3r.surface.style, 'chamfer');
+    assert.equal(p3r.backdrop.image, 'backdrop.webp');
+    assert.ok(p3r.externalAssets && p3r.externalAssets.wallpapers4k && p3r.externalAssets.wallpapers4k.sha256);
+
+    const hzLight = byId.get('horizon-porcelain');
+    assert.equal(hzLight.codeNum, 'C2');
+    assert.equal(hzLight.colorScheme, 'light');
+    assert.equal(hzLight.license, 'MIT');
+    assert.equal(hzLight.surface.style, 'liquid-glass');
+
+    const hzVoid = byId.get('horizon-void');
+    assert.equal(hzVoid.codeNum, 'C3');
+    assert.equal(hzVoid.colorScheme, 'dark');
+    assert.equal(hzVoid.license, 'MIT');
+    assert.equal(hzVoid.surface.style, 'liquid-glass');
   } finally {
     rmDir(dataDir);
   }
@@ -541,7 +566,13 @@ test('5. 鉴权 + write-manifest + 真实 HTTP Server 端到端与 AGENT_SOUL_RE
     const rList = await httpReq(port, 'GET', '/api/themes');
     assert.equal(rList.status, 200);
     assert.equal(rList.json.ok, true);
-    assert.equal(rList.json.themes.length, 8);
+    assert.ok(rList.json.themes.length >= 11);
+
+    // 社区精选主题轻量 WebP 资产可公开只读访问且带 nosniff
+    const rP3rAsset = await httpReq(port, 'GET', '/api/themes/asset/p3r-reload/backdrop.webp');
+    assert.equal(rP3rAsset.status, 200);
+    assert.equal(rP3rAsset.headers['content-type'], 'image/webp');
+    assert.equal(rP3rAsset.headers['x-content-type-options'], 'nosniff');
 
     // 写接口无 token -> 401
     for (const [m, ep, b] of [

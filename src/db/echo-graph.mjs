@@ -1156,22 +1156,68 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
     for (const r of moRows) addTargetKey(String(r.sid), String(r.node_id));
   } catch {}
 
-  // 4c. 跨平台/异构桥边（mo_anchor / semantic_bridge / co_entity）两端节点优先入图
+  // 4c. 五类关系均衡种子边采样（mo_anchor / semantic_bridge / co_entity / block_chain / adjacent）
+  //     彻底解决原先 ORDER BY CASE WHEN 'mo_anchor' THEN 0 LIMIT ? 导致 mo_anchor 独占 100% 配额的问题
+  const TOPOLOGY_EDGE_QUOTA_WEIGHTS = [
+    ['mo_anchor', 0.28],
+    ['semantic_bridge', 0.26],
+    ['co_entity', 0.22],
+    ['block_chain', 0.14],
+    ['adjacent', 0.10],
+  ];
   const bridgeEdgeQuota = Math.max(limitEdges, limitNodes * 2);
-  let seedBridgeEdges = [];
-  try {
-    seedBridgeEdges = graphDb.prepare(
-      "SELECT sid, src, dst, kind, weight FROM ge WHERE kind IN ('mo_anchor', 'semantic_bridge', 'co_entity')" +
-      ' ORDER BY CASE kind WHEN \'mo_anchor\' THEN 0 WHEN \'semantic_bridge\' THEN 1 ELSE 2 END, weight DESC LIMIT ?'
-    ).all(bridgeEdgeQuota);
-  } catch {}
-  for (const e of seedBridgeEdges) {
-    if (selectedKeys.size >= limitNodes) break;
-    const srcSid = String(e.sid);
-    const srcNid = String(e.src);
-    const dst = decodeEdgeTarget(srcSid, e.dst);
-    addTargetKey(srcSid, srcNid);
-    addTargetKey(dst.sid, dst.nodeId);
+  const seedEdgesByKind = new Map();
+  let remainingSeedBudget = bridgeEdgeQuota;
+  for (let i = 0; i < TOPOLOGY_EDGE_QUOTA_WEIGHTS.length; i++) {
+    const [kind, ratio] = TOPOLOGY_EDGE_QUOTA_WEIGHTS[i];
+    const target = Math.max(6, Math.round(bridgeEdgeQuota * ratio));
+    let rows = [];
+    try {
+      rows = graphDb.prepare(
+        'SELECT sid, src, dst, kind, weight FROM ge WHERE kind = ? ORDER BY weight DESC LIMIT ?'
+      ).all(kind, target);
+    } catch {}
+    seedEdgesByKind.set(kind, rows);
+    remainingSeedBudget -= rows.length;
+  }
+  // 某类不足时，把富余名额按优先顺序补给高语义桥边
+  if (remainingSeedBudget > 0) {
+    for (const kind of ['semantic_bridge', 'co_entity', 'mo_anchor', 'block_chain']) {
+      if (remainingSeedBudget <= 0) break;
+      const cur = seedEdgesByKind.get(kind) || [];
+      const totalOfKind = (edgesByKind[kind] && edgesByKind[kind].count) || 0;
+      if (totalOfKind <= cur.length) continue;
+      const extraLimit = Math.min(remainingSeedBudget, totalOfKind - cur.length);
+      try {
+        const more = graphDb.prepare(
+          'SELECT sid, src, dst, kind, weight FROM ge WHERE kind = ? ORDER BY weight DESC LIMIT ? OFFSET ?'
+        ).all(kind, extraLimit, cur.length);
+        if (more.length > 0) {
+          seedEdgesByKind.set(kind, cur.concat(more));
+          remainingSeedBudget -= more.length;
+        }
+      } catch {}
+    }
+  }
+  // 轮询交错写入各关系类别的端点节点，保证 5 类星群都有代表节点入选 limitNodes
+  const seedCursors = new Map(TOPOLOGY_EDGE_QUOTA_WEIGHTS.map(([k]) => [k, 0]));
+  let progressed = true;
+  while (selectedKeys.size < limitNodes && progressed) {
+    progressed = false;
+    for (const [kind] of TOPOLOGY_EDGE_QUOTA_WEIGHTS) {
+      if (selectedKeys.size >= limitNodes) break;
+      const list = seedEdgesByKind.get(kind) || [];
+      const idx = seedCursors.get(kind) || 0;
+      if (idx >= list.length) continue;
+      seedCursors.set(kind, idx + 1);
+      progressed = true;
+      const e = list[idx];
+      const srcSid = String(e.sid);
+      const srcNid = String(e.src);
+      const dst = decodeEdgeTarget(srcSid, e.dst);
+      addTargetKey(srcSid, srcNid);
+      addTargetKey(dst.sid, dst.nodeId);
+    }
   }
 
   // 4d. 高采纳 calls > 0 与 summary 节点
@@ -1278,17 +1324,38 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
   }
 
   candidateEdges.sort((a, b) => b._rank - a._rank);
-  let sampledCrossPlatformEdges = 0;
+  const relationCountsMap = new Map(); // sid\0nodeId -> { [kind]: { count, weightSum } }
+  const recRelation = (k, kind, weight) => {
+    let rec = relationCountsMap.get(k);
+    if (!rec) { rec = Object.create(null); relationCountsMap.set(k, rec); }
+    if (!rec[kind]) rec[kind] = { count: 0, weightSum: 0 };
+    rec[kind].count += 1;
+    rec[kind].weightSum += Number(weight) || 0;
+  };
+  // 去重后的候选边按 5 类分组，先按配额均衡采样，再把空余名额按 _rank 回填
+  const dedupedByKind = new Map();
+  const dedupedRest = [];
   for (const e of candidateEdges) {
-    if (sampledEdges.length >= limitEdges) break;
-    // 对称无向桥边去重（保留最强一条用于 3D 渲染，减少重叠线条）
     const pairKey = e.srcKey < e.dstKey
       ? e.srcKey + '||' + e.dstKey + '||' + e.kind
       : e.dstKey + '||' + e.srcKey + '||' + e.kind;
     if (edgeDedup.has(pairKey)) continue;
     edgeDedup.add(pairKey);
+    if (!dedupedByKind.has(e.kind)) dedupedByKind.set(e.kind, []);
+    dedupedByKind.get(e.kind).push(e);
+  }
+  let sampledCrossPlatformEdges = 0;
+  const sampledEdgesByKind = Object.create(null);
+  const pickedSet = new Set();
+  const pushEdge = (e) => {
+    if (sampledEdges.length >= limitEdges) return false;
+    if (pickedSet.has(e)) return false;
+    pickedSet.add(e);
     incDeg(e.srcKey);
     incDeg(e.dstKey);
+    recRelation(e.srcKey, e.kind, e.weight);
+    recRelation(e.dstKey, e.kind, e.weight);
+    sampledEdgesByKind[e.kind] = (sampledEdgesByKind[e.kind] || 0) + 1;
     if (e.crossPlatform) sampledCrossPlatformEdges += 1;
     sampledEdges.push({
       src: e.srcSid + '::' + e.srcNodeId,
@@ -1302,6 +1369,32 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
       crossSession: e.crossSession,
       crossPlatform: e.crossPlatform,
     });
+    return true;
+  };
+  // 第一轮：五类关系各自保障基础配额
+  for (const [kind, ratio] of TOPOLOGY_EDGE_QUOTA_WEIGHTS) {
+    const quota = Math.max(4, Math.floor(limitEdges * ratio));
+    const list = dedupedByKind.get(kind) || [];
+    for (let i = 0; i < list.length && i < quota; i++) {
+      pushEdge(list[i]);
+    }
+    for (let i = quota; i < list.length; i++) dedupedRest.push(list[i]);
+  }
+  // 其它未知边类型也纳入补足候选
+  for (const [kind, list] of dedupedByKind) {
+    if (TOPOLOGY_EDGE_QUOTA_WEIGHTS.some(([k]) => k === kind)) continue;
+    for (const e of list) dedupedRest.push(e);
+  }
+  // 第二轮：若有空余配额，按 _rank 补满（优先非 adjacent，最后补 adjacent）
+  dedupedRest.sort((a, b) => {
+    const aAdj = a.kind === 'adjacent' ? 1 : 0;
+    const bAdj = b.kind === 'adjacent' ? 1 : 0;
+    if (aAdj !== bAdj) return aAdj - bAdj;
+    return b._rank - a._rank;
+  });
+  for (const e of dedupedRest) {
+    if (sampledEdges.length >= limitEdges) break;
+    pushEdge(e);
   }
 
   // 7. 批量水合阻尼与可读标签
@@ -1332,12 +1425,37 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
       Math.round((kindBase + callScore(calls) * 0.45 + Math.min(0.45, deg * 0.08) + Math.min(0.6, pulse * 0.5)) * damping * 10000) / 10000
     );
     const rawLabel = labelMap.get(k) || ptr;
+    const relRec = relationCountsMap.get(k) || null;
+    const relationCounts = {};
+    if (relRec) {
+      for (const rk of Object.keys(relRec)) relationCounts[rk] = relRec[rk].count;
+    }
+    let primaryRelation = 'isolated';
+    if (String(r.kind) === 'mo' || (relRec && relRec.mo_anchor && relRec.mo_anchor.count > 0)) {
+      primaryRelation = 'mo_anchor';
+    } else if (relRec) {
+      let bestKind = null;
+      let bestCount = -1;
+      let bestWeight = -1;
+      for (const rk of ['semantic_bridge', 'co_entity', 'block_chain']) {
+        if (!relRec[rk] || relRec[rk].count <= 0) continue;
+        if (relRec[rk].count > bestCount || (relRec[rk].count === bestCount && relRec[rk].weightSum > bestWeight)) {
+          bestKind = rk;
+          bestCount = relRec[rk].count;
+          bestWeight = relRec[rk].weightSum;
+        }
+      }
+      if (bestKind) primaryRelation = bestKind;
+      else if (relRec.adjacent && relRec.adjacent.count > 0) primaryRelation = 'adjacent';
+    }
     return {
       id: sid + '::' + nodeId,
       sid,
       nodeId,
       kind: String(r.kind),
       source: inferPlatformLabel(sid, srcInfo),
+      primaryRelation,
+      relationCounts,
       session: String(r.session || ''),
       seq: Number(r.seq || 0),
       tMs: Number(r.t_ms || 0),
@@ -1367,6 +1485,7 @@ export function getGraphTopologySample(graphDb, metaDb = null, opts = {}) {
       nodesByKind,
       nodesBySource,
       edgesByKind,
+      sampledEdgesByKind,
       crossPlatformEdges,
       sampledCrossPlatformEdges,
       activeSessionId,
