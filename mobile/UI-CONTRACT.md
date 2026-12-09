@@ -2,15 +2,16 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 12`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 13`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
   - 11 新增：§1.12 换气设置、过程熔断、工具结果折叠、VITAL（核心层期 D）。
   - 12 新增：`NotifyStatus.apiKeyNeedsReentry` / `breezeblueKeyNeedsReentry`（§1.7a，主会话，交叉审查 L6）。
+  - 13 新增：§1.13 连接电脑（局域网配对，预留远程）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 77 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 83 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -360,6 +361,79 @@
 - `autoPatrolMinutes`：在手机上由心跳承担。
 - `echoLive.*`、`index.*`、`hmm.*`、`ledger.enabled`、`aurabot.engine`：依赖桌面常驻进程或 QQ 通道。
 - 理由见《功能差距》§8。
+
+### 1.13 连接电脑：局域网配对与「电脑上的灵魂」（FFI 13）
+
+App 作为电脑端「手机通道」的客户端。电脑端在 2.5.0 的 `src/chat/mobile.mjs`、`pairing.mjs`、`README.md` 里定义了这条通道，dev 分支上的同名文件和它逐字节相同。
+
+- 电脑上打开「设置 → 手机配对」生成 6 位配对码。
+- 手机填上电脑的局域网地址和配对码，换到一个设备凭证。
+- 之后就能读电脑上当前会话的最近消息，也能往里发消息；发出的消息会叫醒电脑上的灵魂。
+
+传输层抽象成 `LinkKind`：这一期只实现 `Lan`。`Remote`（中继或隧道）先占位，调用时报明确的错误码。以后接上 `Remote`，界面不用改。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `linkStatus(): LinkStatus` | 同步 | | 本地记录的配对状态，不联网 |
+| `linkPair(LinkTarget, code): LinkStatus` | suspend | 抛 | 配对。成功后凭证进 Keystore，地址和设备信息记在 `config/link.json`（不含凭证）。已经配过的会被替换掉 |
+| `linkCheck(): LinkCheck` | suspend | 抛 | 访问一次电脑端的 `/api/status`，看连不连得上、配对还有没有效。没配对时报 `NotConfigured(LINK_NOT_PAIRED)` |
+| `linkRecent(after?, before?, limit): LinkRecent` | suspend | 抛 | 读电脑上当前会话的最近消息。`after` 用于增量取新的，`before` 用于往上翻；`limit` 取 1..=200 |
+| `linkSend(text): LinkSendResult` | suspend | 抛 | 往电脑上的当前会话发一条消息。`text` 去掉首尾空白后不能为空，最多 8000 字 |
+| `linkUnpair()` | 同步 | 抛 | 取消配对：删掉 Keystore 里的凭证和 `config/link.json`。**电脑端那台设备的记录不会自动撤销**，界面要提示「也可以在电脑上 设置 → 手机配对 里撤销这台手机」。整体只读时报 `ReadOnly` |
+
+**记录**
+
+- `LinkKind`：`Lan` / `Remote`。
+- `LinkTarget { kind: LinkKind, address: String }`
+  - `address` 写成 `IP:端口`，IPv6 写成 `[地址]:端口`，例如 `192.168.1.20:8898`。
+  - 只收 IP，不收主机名：不做 DNS，也就没有 DNS 重绑定。
+- `LinkStatus`
+
+  | 字段 | 说明 |
+  |---|---|
+  | `paired: Boolean` | |
+  | `kind: LinkKind?` | |
+  | `address: String?` | |
+  | `deviceId: String?`、`deviceLabel: String?` | 电脑端给这台手机记的 id 和名字 |
+  | `pairedAt: String?` | |
+  | `needsRepair: Boolean` | 电脑端撤销了这台设备，或者凭证失效、Keystore 解不开。这时要重新配对 |
+  | `plaintext: Boolean` | 局域网通道是明文 http，`Lan` 时恒为 `true`。界面必须提示「局域网明文传输，只在自己信得过的网络里用」 |
+  | `lastOkAt: String?`、`lastError: String?` | 本进程里最近一次成功的时间、最近一次失败的原因 |
+
+- `LinkCheck { reachable, service: String?, paired: Boolean }`：`paired` 是电脑端当下认不认这个凭证。
+- `LinkRecent { session: String?, items: List<LinkItem>, hasMore: Boolean, truncatedHead: Boolean, hint: String? }`
+  - `session` 为 `null` 表示电脑上还没有会话，`hint` 里写了原因。
+- `LinkItem { seq: ULong, t: ULong, kind: String, text: String, truncated: Boolean, mine: Boolean }`
+  - `kind` 是 `user` / `assistant` / `error`。
+  - `mine = true` 表示 user 帧。注意：电脑上本人打的字也算 user 帧。
+- `LinkSendResult { stored: Boolean, turned: Boolean, turn: String?, seq: ULong?, session: String?, pending: UInt?, hint: String? }`
+  - `stored` 表示消息真的写进了电脑上的会话。
+  - `turned = false` 表示只存了、没有人会回答，`hint` 里写了原因。
+  - `turn` 是 `started` 或 `queued`；`queued` 表示电脑上一轮还在跑，排在后面。
+
+**错误码**（都通过 `SoulException` 报出来）
+
+| 情况 | 异常 | `code` |
+|---|---|---|
+| 地址写错 | `Invalid(field = address)` | `LINK_ADDRESS_INVALID` |
+| 地址不是局域网私有地址（release 构建只收 10/8、172.16/12、192.168/16、IPv6 ULA fc00::/7） | `Invalid(field = address)` | `LINK_ADDRESS_NOT_LAN` |
+| 配对码不是 6 位数字 | `Invalid(field = code)` | `INVALID_INPUT` |
+| 选了 `Remote` | `Invalid(field = kind)` | `LINK_REMOTE_NOT_IMPLEMENTED` |
+| 还没配对 | `NotConfigured` | `LINK_NOT_PAIRED` |
+| 电脑端回 `PAIRING_FAILED`（码不对、过期、已用过、试太多次。电脑端故意不分这几种） | `Gate` | `PAIRING_FAILED` |
+| 电脑端回 401 `PAIRING_REQUIRED`（这台设备被撤销了）；`linkStatus().needsRepair` 随之变成 `true` | `Gate` | `LINK_UNPAIRED` |
+| 电脑端回 421：Host 不在白名单里（地址不是这台电脑本机的网卡地址） | `Gate` | `LINK_HOST_REJECTED` |
+| 电脑上没有会话 | `Gate` | `LINK_NO_SESSION` |
+| 电脑上排队满了，这条没存 | `Gate` | `LINK_QUEUE_FULL` |
+| 电脑端设备文件写不进去 | `Gate` | `LINK_PERSIST_FAILED` |
+| 其他非 2xx | `Http(status)` | |
+| 连不上或超时 | `Network(phase)` | `AfterSend` 时结果不明。`linkSend` 遇到它**不要自动重发**，同 §3.1 第 3 条 |
+
+**安全约束**（Rust 决定，界面只展示）
+- 凭证只在 Keystore 里，不落明文，不进日志、错误文本、导出包，也绝不返回给界面。
+- 请求时用 `X-Chat-Token` 头携带凭证，不带 `Origin`，这和电脑端 README 里写的「脚本调用」方式一致。
+- debug 构建额外允许回环地址（`127.0.0.0/8`、`::1`），给模拟器转发和测试用；release 构建不收。安卓模拟器访问宿主机的 `10.0.2.2` 本身就是私有地址。
+- 只读：`linkPair` 和 `linkUnpair` 要写本地文件，整体只读时报 `ReadOnly`；`linkRecent`、`linkSend`、`linkCheck` 不写本地，照常可用。
 
 ### 1.8 调试接口
 
