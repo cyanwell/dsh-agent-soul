@@ -111,12 +111,17 @@ class UiChatModelTest {
                 f(12, "summary", "检查点正文", sub = "native-checkpoint"),
                 f(13, "event", "整理了 40 帧", sub = "huanqi-native-compact"),
                 f(14, "summary", "旧式摘要", sub = "other"),
+                // 过程熔断（§1.12）
+                f(15, "event", "思考复读，已掐断", sub = "huanqi-break"),
             ),
         )
-        assertEquals(listOf("f2", "t3", "f8", "t9", "f10", "f12", "f13"), items.map { it.key })
+        assertEquals(listOf("f2", "t3", "f8", "t9", "f10", "f12", "f13", "f15"), items.map { it.key })
         val g = items[1] as ChatItem.Tools
         assertEquals(listOf("echo_search", "tool_log_read"), g.calls.map { it.name })
         assertEquals(listOf("找到 3 条", "日志"), g.calls.map { it.result })
+        // 帧号留着，给「展开全文」按帧回读原文
+        assertEquals(listOf(3uL, 4uL), g.calls.map { it.callSeq })
+        assertEquals(listOf(5uL, 6uL), g.calls.map { it.resultSeq })
         // 历史里只有调用没有结果：不显示成「运行中」
         assertEquals(ToolStatus.Done, (items[3] as ChatItem.Tools).calls.single().status)
     }

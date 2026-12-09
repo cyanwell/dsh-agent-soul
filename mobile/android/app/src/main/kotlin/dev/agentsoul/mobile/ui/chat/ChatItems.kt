@@ -85,6 +85,9 @@ data class ToolCallView(
     val status: ToolStatus,
     val durationMs: Long?,
     val level: String? = null,
+    /** 历史帧里这次调用和结果所在的帧号（「展开全文」按帧号回读原文用）；进行中的回合没有。 */
+    val callSeq: ULong? = null,
+    val resultSeq: ULong? = null,
 )
 
 sealed interface ChatItem {
@@ -106,7 +109,7 @@ fun shownFrame(f: FrameView): Boolean = when (f.kind) {
     "assistant" -> f.text.isNotBlank()
     // 换气（UI-CONTRACT §1.11）：压缩后写一个检查点 summary 帧和一行 event
     "summary" -> f.subKind == "native-checkpoint"
-    "event" -> f.subKind == "step-limit" || f.subKind == "loop-repeat-break" || f.subKind == "huanqi-native-compact"
+    "event" -> f.subKind == "step-limit" || f.subKind == "loop-repeat-break" || f.subKind == "huanqi-native-compact" || f.subKind == "huanqi-break"
     else -> false
 }
 
@@ -164,11 +167,11 @@ fun groupFrames(frames: List<FrameView>): List<ChatItem> {
         val list = calls ?: mutableListOf<ToolCallView>().also { calls = it; first = f.seq }
         val name = f.toolName ?: "?"
         if (f.kind == "tool_call") {
-            list += ToolCallView(name, f.text, null, ToolStatus.Running, null)
+            list += ToolCallView(name, f.text, null, ToolStatus.Running, null, callSeq = f.seq)
         } else {
             val idx = list.indexOfLast { it.name == name && it.result == null }
-            if (idx >= 0) list[idx] = list[idx].copy(result = f.text, status = ToolStatus.Done)
-            else list += ToolCallView(name, "", f.text, ToolStatus.Done, null)
+            if (idx >= 0) list[idx] = list[idx].copy(result = f.text, status = ToolStatus.Done, resultSeq = f.seq)
+            else list += ToolCallView(name, "", f.text, ToolStatus.Done, null, resultSeq = f.seq)
         }
     }
     close()
