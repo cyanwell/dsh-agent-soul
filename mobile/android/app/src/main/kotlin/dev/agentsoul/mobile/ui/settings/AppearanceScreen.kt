@@ -104,12 +104,22 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { store.setTheme(target) },
+                            onClick = {
+                                store.setTheme(target)
+                                dev.agentsoul.mobile.ui.components.Toasts.show("已应用「" + (target?.displayName ?: "跟随系统明暗") + "」")
+                            },
                             enabled = dirty,
                             modifier = Modifier.testTag("appearance_apply"),
                         ) { Text("应用") }
                         OutlinedButton(onClick = { previewSlug = prefs.themeId?.slug ?: FOLLOW }, enabled = dirty) { Text("还原") }
                     }
+                }
+
+                SoulCard {
+                    CardTitle("主题背景图") {
+                        androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
+                    }
+                    Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
                 }
 
                 SoulCard {

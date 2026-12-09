@@ -15,6 +15,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.agentsoul.mobile.core.ModelSelection
@@ -339,11 +341,10 @@ class UiFlowTest {
         waitTag("open_providers")
         rule.onNodeWithTag("open_providers").performScrollTo().performClick()
 
-        // 内置供应商：下拉选，不再手输 id
-        waitTag("providers_builtin")
-        rule.onNodeWithTag("providers_builtin").performClick()
+        // 内置供应商：卡片网格里点一张（电脑端「快速选型」），不再手输 id
+        waitTag("providers_grid")
         waitTag("builtin_item_siliconflow")
-        rule.onNodeWithTag("builtin_item_siliconflow").performClick()
+        rule.onNodeWithTag("builtin_item_siliconflow").performScrollTo().performClick()
         rule.waitUntil(15_000) { textOf("provider_base_url")?.contains("api.siliconflow.cn") == true }
 
         // 自定义供应商表单
@@ -393,8 +394,15 @@ class UiFlowTest {
             assertTrue("预览不应直接保存", prefs.state.value.themeId == null)
             rule.onNodeWithTag("appearance_apply").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
+            // 统一的短提示（Snackbar）
+            waitTag("toast")
+            waitText("已应用「Gemini 星语猫娘")
             rule.onNodeWithTag("motion_Off").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off }
+            // 背景图默认开，关掉就只剩纯色底
+            waitTag("theme_backdrop")
+            rule.onNodeWithTag("appearance_backdrop").performScrollTo().performClick()
+            rule.waitUntil(5_000) { !prefs.state.value.backdrop && !exists("theme_backdrop") }
             rule.onNodeWithTag("sub_back").performClick()
             // 设置首页的外观摘要条跟着变
             waitText("Gemini 星语猫娘")
@@ -402,6 +410,7 @@ class UiFlowTest {
             prefs.setTheme(null)
             prefs.setMotion(null)
             prefs.setFontScale(1f)
+            prefs.setBackdrop(true)
         }
     }
 
@@ -515,6 +524,39 @@ class UiFlowTest {
         waitTag("inspector")
         rule.onNodeWithTag("inspector_telemetry").performClick()
         waitText("前缀缓存遥测")
+    }
+
+    /** 会话抽屉：长按置顶、加星标、重命名（只存本地），顶栏标题跟着变；用完清掉本地记录。 */
+    @Test
+    fun q_sessionPinStarRename() {
+        ensureOnboarded()
+        val store = dev.agentsoul.mobile.ui.chat.SessionPrefs.get(app)
+        rule.onNodeWithTag("chat_new_session").performClick()
+        rule.onNodeWithTag("chat_drawer").performClick()
+        waitTag("session_drawer")
+        val row = SemanticsMatcher("session_row_*") { it.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("session_row_") == true }
+        rule.waitUntilAtLeastOneExists(row, 15_000)
+        val sid = rule.onAllNodes(row).fetchSemanticsNodes().first().config[SemanticsProperties.TestTag].removePrefix("session_row_")
+        try {
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_pin")
+            rule.onNodeWithTag("session_pin").performClick()
+            waitText("置顶会话")
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_star")
+            rule.onNodeWithTag("session_star").performClick()
+            waitTag("session_star_$sid")
+            rule.onNodeWithTag("session_row_$sid").performTouchInput { longClick() }
+            waitTag("session_rename")
+            rule.onNodeWithTag("session_rename").performClick()
+            waitTag("rename_field")
+            rule.onNodeWithTag("rename_field").performTextReplacement("手机上的新名字")
+            rule.onNodeWithTag("rename_save").performClick()
+            waitText("手机上的新名字")
+            assertTrue("置顶、星标、改名只存本地", store.state.value.let { sid in it.pinned && sid in it.starred && it.titles[sid] == "手机上的新名字" })
+        } finally {
+            store.forget(sid)
+        }
     }
 
     /** 提示与语音：能进页面、改开关保存、再改回来。 */

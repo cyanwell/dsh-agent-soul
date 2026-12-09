@@ -1,5 +1,7 @@
 package dev.agentsoul.mobile.ui
 
+import dev.agentsoul.mobile.ui.theme.SoulSpacing
+
 import android.app.Application
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -67,7 +69,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ErrorLine(text: String?, onDismiss: () -> Unit) {
     if (text == null) return
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter), verticalAlignment = Alignment.CenterVertically) {
         Text(text, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f).testTag("error_text"), style = MaterialTheme.typography.bodySmall)
         TextButton(onClick = onDismiss) { Text("知道了") }
     }
@@ -169,12 +171,12 @@ fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
     LaunchedEffect(step) { if (step == 2) vm.refreshLlm() }
     val p = dev.agentsoul.mobile.ui.theme.Soul.palette
     val t = dev.agentsoul.mobile.ui.theme.Soul.type
-    Column(Modifier.fillMaxSize().padding(top = 16.dp)) {
-        Text("AgentSoul 首启 3 步引导", style = t.title, modifier = Modifier.padding(horizontal = 24.dp))
+    Column(Modifier.fillMaxSize().padding(top = SoulSpacing.l)) {
+        Text("AgentSoul 首启 3 步引导", style = t.title, modifier = Modifier.padding(horizontal = SoulSpacing.xl))
         Stepper(step, listOf("1 认识", "2 配置模型", "3 启程"))
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when (step) {
-                0 -> Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                0 -> Column(Modifier.fillMaxSize().padding(horizontal = SoulSpacing.xl).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.gutter)) {
                     Text("第一次见面", style = MaterialTheme.typography.headlineSmall)
                     Text("给这个住在手机里的灵魂起个名字，再告诉它怎么称呼你。以后都可以在书房里改（hub/SELF.src.md）。", style = MaterialTheme.typography.bodyMedium)
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("它叫什么") }, modifier = Modifier.fillMaxWidth().testTag("onboarding_name"))
@@ -190,7 +192,7 @@ fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
                     )
                 }
                 1 -> dev.agentsoul.mobile.ui.providers.ProvidersScreen()
-                else -> Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                else -> Column(Modifier.fillMaxSize().padding(horizontal = SoulSpacing.xl).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemX)) {
                     Text("一切准备就绪，即将启程", style = t.title)
                     dev.agentsoul.mobile.ui.components.SoulCard {
                         Text("它叫：$name", style = t.body)
@@ -211,7 +213,7 @@ fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
             }
         }
         ErrorLine(err) { vm.dismissError() }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.xl, vertical = SoulSpacing.gutter), horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             if (step > 0) OutlinedButton(onClick = { step-- }, modifier = Modifier.testTag("onboarding_back")) { Text("上一步") }
             Spacer(Modifier.weight(1f))
             when (step) {
@@ -227,12 +229,12 @@ fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
 @Composable
 private fun Stepper(step: Int, labels: List<String>) {
     val p = dev.agentsoul.mobile.ui.theme.Soul.palette
-    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.xl, vertical = SoulSpacing.gutter), verticalAlignment = Alignment.CenterVertically) {
         labels.forEachIndexed { i, l ->
             val c = if (i <= step) p.accentPrimary else p.textMuted
             dev.agentsoul.mobile.ui.components.Dot(c, size = 10.dp)
             Text(" $l", style = dev.agentsoul.mobile.ui.theme.Soul.type.caption.copy(color = c))
-            if (i < labels.lastIndex) Box(Modifier.weight(1f).padding(horizontal = 6.dp).height(1.dp).background(if (i < step) p.accentPrimary else p.hairline))
+            if (i < labels.lastIndex) Box(Modifier.weight(1f).padding(horizontal = SoulSpacing.s).height(1.dp).background(if (i < step) p.accentPrimary else p.hairline))
         }
     }
 }
@@ -269,16 +271,16 @@ fun InboxScreen(vm: InboxVm = viewModel()) {
     LaunchedEffect(Unit) { vm.refresh() }
     Column(Modifier.fillMaxSize()) {
         dev.agentsoul.mobile.ui.components.PageHeader("事件", "收件箱：分身的上报经心跳读进来、过宪章闸后放在这里")
-        Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(SoulSpacing.m), horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             OutlinedButton(onClick = { vm.refresh() }) { Text("刷新") }
             OutlinedButton(onClick = { vm.heartbeat() }) { Text("立即心跳（读上报）") }
         }
         ErrorLine(err) { vm.dismissError() }
-        if (items.isEmpty()) Text("收件箱是空的。分身的上报经心跳读进来、过宪章闸后放在这里。", modifier = Modifier.padding(16.dp))
+        if (items.isEmpty()) Text("收件箱是空的。分身的上报经心跳读进来、过宪章闸后放在这里。", modifier = Modifier.padding(SoulSpacing.l))
         LazyColumn(Modifier.fillMaxSize().testTag("inbox_list")) {
             items(items, key = { it.id }) { item ->
-                Card(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-                    Column(Modifier.padding(12.dp)) {
+                dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.m, vertical = SoulSpacing.xs), padding = 0.dp) {
+                    Column(Modifier.padding(SoulSpacing.gutter)) {
                         val badge = when (item.status) {
                             InboxStatus.PENDING -> "未读"
                             InboxStatus.SEEN -> "已读"
@@ -291,7 +293,7 @@ fun InboxScreen(vm: InboxVm = viewModel()) {
                         if (item.overdue) Text("审计超时，等你看", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
                         item.charter?.let { Text("宪章：$it", style = MaterialTheme.typography.labelSmall) }
                         if (item.status != InboxStatus.BLOCKED) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                                 if (item.status == InboxStatus.PENDING) TextButton(onClick = { vm.ack(item.id) }) { Text("已读") }
                                 TextButton(onClick = { replyTo = item }) { Text("回复") }
                             }
@@ -364,12 +366,12 @@ fun LedgerScreen(vm: LedgerVm = viewModel()) {
             Text(
                 "$ledgerName · 共 $total 行 · 只追加、不能改",
                 style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp).testTag("ledger_title"),
+                modifier = Modifier.padding(start = SoulSpacing.gutter, end = SoulSpacing.gutter, top = SoulSpacing.m).testTag("ledger_title"),
             )
         }
         item(key = "form") {
-            Card(Modifier.fillMaxWidth().padding(8.dp)) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth().padding(SoulSpacing.m), padding = 0.dp) {
+                Column(Modifier.padding(SoulSpacing.gutter), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("写一条：", style = MaterialTheme.typography.titleSmall)
                         OutlinedButton(onClick = { menu = true }, modifier = Modifier.testTag("ledger_type")) { Text("${ledgerTypeLabel(type)}（$type）") }
@@ -412,7 +414,7 @@ fun LedgerScreen(vm: LedgerVm = viewModel()) {
             }
         }
         items(rows, key = { it.rowId.toLong() }) { e ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).testTag("ledger_row_${e.rowId}")) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.s).testTag("ledger_row_${e.rowId}")) {
                 Text(
                     "#${e.rowId} · ${ledgerTypeLabel(e.entryType)} · ${e.t}" + (if (e.imported) " · 导入" else "") + (if (e.byUser) " · 人签" else ""),
                     style = MaterialTheme.typography.labelSmall,
@@ -469,7 +471,7 @@ fun DoctorScreen(vm: DoctorVm = viewModel()) {
     val err by vm.error.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.run(DoctorMode.FAST) }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(SoulSpacing.m), horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Button(onClick = { vm.run(DoctorMode.FAST) }, modifier = Modifier.testTag("doctor_fast")) { Text("快检") }
             OutlinedButton(onClick = { vm.run(DoctorMode.DEEP) }) { Text("深检") }
             OutlinedButton(onClick = { vm.heartbeat() }, modifier = Modifier.testTag("heartbeat_now")) { Text("立即心跳") }
@@ -479,23 +481,23 @@ fun DoctorScreen(vm: DoctorVm = viewModel()) {
             Text(
                 if (b.ran) "心跳：" + b.steps.joinToString("，") { "${it.step} ${it.status.name.lowercase()}" } else "心跳跳过：${b.skipped}",
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(horizontal = 12.dp),
+                modifier = Modifier.padding(horizontal = SoulSpacing.gutter),
             )
         }
         r?.let { rep ->
             Text(
                 "整体 ${rep.overall.name.lowercase()} · ok ${rep.counts.ok} / warn ${rep.counts.warn} / error ${rep.counts.error} / 跳过 ${rep.counts.pending}（跳过不等于通过）",
                 style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(horizontal = 12.dp).testTag("doctor_overall"),
+                modifier = Modifier.padding(horizontal = SoulSpacing.gutter).testTag("doctor_overall"),
             )
             LazyColumn(Modifier.fillMaxSize()) {
                 items(rep.checks, key = { it.id }) { c: CheckItem ->
                     Row(
-                        Modifier.fillMaxWidth().clickable(enabled = c.status == CheckStatus.WARN || c.status == CheckStatus.ERROR) { vm.diagnose(c.id) }.padding(horizontal = 12.dp, vertical = 6.dp),
+                        Modifier.fillMaxWidth().clickable(enabled = c.status == CheckStatus.WARN || c.status == CheckStatus.ERROR) { vm.diagnose(c.id) }.padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.s),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("●", color = color(c.status))
-                        Column(Modifier.padding(start = 8.dp)) {
+                        Column(Modifier.padding(start = SoulSpacing.m)) {
                             Text("${c.label}（${c.id}）", style = MaterialTheme.typography.bodyMedium)
                             Text(c.detail, style = MaterialTheme.typography.bodySmall)
                         }
@@ -509,7 +511,7 @@ fun DoctorScreen(vm: DoctorVm = viewModel()) {
             onDismissRequest = { vm.closeDiag() },
             title = { Text("诊断：${x.checkId}") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
                     Text("说了什么：${x.says}")
                     Text("意味着什么：${x.means}")
                     if (x.locations.isNotEmpty()) Text("在哪里：\n" + x.locations.joinToString("\n"))

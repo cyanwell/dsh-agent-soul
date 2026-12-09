@@ -113,6 +113,14 @@ data class SoulType(
 // —— 间距（电脑端 theme.rs:2009-2017、2178；ui_kit.rs:660）——
 
 object SoulSpacing {
+    // 间距阶梯（页面和列表统一用这几档，不再写零散的 dp）
+    val xs = 4.dp
+    val s = 6.dp
+    val m = 8.dp
+    /** 列表、卡片离屏幕左右边的距离。 */
+    val gutter = 12.dp
+    val l = 16.dp
+    val xl = 24.dp
     val itemX = 10.dp
     val itemY = 8.dp
     val cardPadding = 15.dp

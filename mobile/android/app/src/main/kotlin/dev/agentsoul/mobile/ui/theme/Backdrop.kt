@@ -1,0 +1,71 @@
+package dev.agentsoul.mobile.ui.theme
+
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import dev.agentsoul.mobile.R
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+// 主题背景图：取自原生桌面 native/agent-soul-desktop/assets/v22/themes/<slug>/backdrop-2k.webp（2048×1152），
+// 原样放在 res/drawable-nodpi/backdrop_<slug>.webp。电脑端 ThemeId::backdrop_filename（theme.rs:573-585）。
+
+fun SoulThemeId.backdropRes(): Int = when (this) {
+    SoulThemeId.Abyssal -> R.drawable.backdrop_abyssal_biolume
+    SoulThemeId.Prism -> R.drawable.backdrop_obsidian_prism
+    SoulThemeId.Astral -> R.drawable.backdrop_spatial_astral_study
+    SoulThemeId.Celadon -> R.drawable.backdrop_neo_celadon_editorial
+    SoulThemeId.Sunlit -> R.drawable.backdrop_sunlit_conservatory
+    SoulThemeId.Astrolabe -> R.drawable.backdrop_astrolabe_lattice
+    SoulThemeId.Dusk -> R.drawable.backdrop_golden_dusk_study
+    SoulThemeId.Starcat -> R.drawable.backdrop_gemini_starcat
+}
+
+/**
+ * 整页背景：主题背景图（按屏幕采样解码，不整张 2048 宽进内存）＋ 一层从上到下渐深的遮罩，
+ * 保证上面的文字对比度（同 manifest 的 scrim 思路：深色主题 0.55→0.85，浅色主题 0.62→0.88）。
+ * 用户在「外观」里关掉背景图时只铺纯色 surface_0。
+ */
+@Composable
+fun ThemeBackdrop(enabled: Boolean, modifier: Modifier = Modifier) {
+    val p = Soul.palette
+    if (!enabled) {
+        Box(modifier.fillMaxSize().background(p.surface0))
+        return
+    }
+    val ctx = LocalContext.current
+    val widthPx = with(androidx.compose.ui.platform.LocalDensity.current) { LocalConfiguration.current.screenWidthDp * density }.toInt()
+    var bmp by remember(p.id) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(p.id, widthPx) {
+        bmp = withContext(Dispatchers.IO) {
+            val res = p.id.backdropRes()
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeResource(ctx.resources, res, o)
+            var s = 1
+            // 屏幕是竖的：按高度裁切，宽度留到屏宽的 2 倍就够
+            while (o.outWidth / (s * 2) >= maxOf(widthPx * 2 / 3, 720)) s *= 2
+            BitmapFactory.decodeResource(ctx.resources, res, BitmapFactory.Options().apply { inSampleSize = s })?.asImageBitmap()
+        }
+    }
+    Box(modifier.fillMaxSize().background(p.surface0).testTag("theme_backdrop")) {
+        bmp?.let { Image(bitmap = it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        val (top, bottom) = if (p.isLight) 0.62f to 0.88f else 0.55f to 0.85f
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(p.surface0.copy(alpha = top), p.surface0.copy(alpha = bottom)))))
+    }
+}

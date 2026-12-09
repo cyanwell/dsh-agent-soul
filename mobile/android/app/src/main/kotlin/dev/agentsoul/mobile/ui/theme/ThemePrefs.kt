@@ -15,6 +15,8 @@ data class AppearancePrefs(
     val themeId: SoulThemeId? = null,
     val motion: MotionMode? = null,
     val fontScale: Float = 1f,
+    /** 主题背景图（默认开；电脑端 BackdropMode::Image 是默认）。 */
+    val backdrop: Boolean = true,
 )
 
 class ThemePrefs private constructor(context: Context) {
@@ -26,7 +28,13 @@ class ThemePrefs private constructor(context: Context) {
         themeId = SoulThemeId.fromSlug(sp.getString(K_THEME, null)),
         motion = sp.getString(K_MOTION, null)?.let { v -> MotionMode.entries.firstOrNull { it.name == v } },
         fontScale = sp.getFloat(K_FONT, 1f).takeIf { it.isFinite() }?.coerceIn(FONT_SCALE_MIN, FONT_SCALE_MAX) ?: 1f,
+        backdrop = sp.getBoolean(K_BACKDROP, true),
     )
+
+    fun setBackdrop(on: Boolean) {
+        sp.edit().putBoolean(K_BACKDROP, on).apply()
+        _state.value = _state.value.copy(backdrop = on)
+    }
 
     fun setTheme(id: SoulThemeId?) {
         sp.edit().apply { if (id == null) remove(K_THEME) else putString(K_THEME, id.slug) }.apply()
@@ -49,6 +57,7 @@ class ThemePrefs private constructor(context: Context) {
         private const val K_THEME = "theme"
         private const val K_MOTION = "motion"
         private const val K_FONT = "font_scale"
+        private const val K_BACKDROP = "backdrop"
 
         @Volatile
         private var instance: ThemePrefs? = null

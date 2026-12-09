@@ -256,11 +256,13 @@ private fun MessageMenu(open: Boolean, onDismiss: () -> Unit, text: String, onQu
     DropdownMenu(expanded = open, onDismissRequest = onDismiss) {
         DropdownMenuItem(text = { Text("复制") }, onClick = {
             clipboard.setText(AnnotatedString(text))
+            dev.agentsoul.mobile.ui.components.Toasts.show("已复制全文")
             onDismiss()
         }, modifier = Modifier.testTag("msg_copy"))
         if (onQuote != null) {
             DropdownMenuItem(text = { Text("引用") }, onClick = {
                 onQuote(text)
+                dev.agentsoul.mobile.ui.components.Toasts.show("已引用到输入框")
                 onDismiss()
             }, modifier = Modifier.testTag("msg_quote"))
         }

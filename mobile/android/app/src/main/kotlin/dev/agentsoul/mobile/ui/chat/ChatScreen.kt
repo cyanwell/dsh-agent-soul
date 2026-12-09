@@ -108,6 +108,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     var confirmDelete by remember { mutableStateOf<String?>(null) }
     var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
     var inspector by remember { mutableStateOf(false) }
+    val sessionStore = SessionPrefs.get(androidx.compose.ui.platform.LocalContext.current)
+    val sessionMeta by sessionStore.state.collectAsStateWithLifecycle()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -138,8 +140,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
         },
     ) {
-        Column(modifier.fillMaxSize().background(p.surface0).imePadding()) {
-            val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.title ?: "新对话空间"
+        Column(modifier.fillMaxSize().imePadding()) {
+            val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.let { sessionMeta.title(it) } ?: "新对话空间"
             val isArchived = ui.archived.any { it.sessionId == ui.current }
             ChatTopBar(
                 title = title,
@@ -259,7 +261,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     }
 
     confirmDelete?.let { sid ->
-        val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == sid }?.title ?: sid.takeLast(6)
+        val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == sid }?.let { sessionMeta.title(it) } ?: sid.takeLast(6)
         var typed by remember(sid) { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
@@ -271,7 +273,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 }
             },
             confirmButton = {
-                Button(onClick = { confirmDelete = null; vm.delete(sid) }, enabled = typed.trim() == title, modifier = Modifier.testTag("delete_confirm")) { Text("删除") }
+                Button(onClick = {
+                    confirmDelete = null
+                    vm.delete(sid)
+                    sessionStore.forget(sid)
+                }, enabled = typed.trim() == title, modifier = Modifier.testTag("delete_confirm")) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("算了") } },
         )
@@ -521,8 +527,9 @@ private fun Composer(
 }
 
 /**
- * 会话抽屉（电脑端左栏 left_rail.rs）：新会话、搜索、活跃 / 归档切换、会话行（标题、帧数、生成中脉冲点），
- * 长按行：归档 / 删除（归档区里是 恢复 / 删除）。置顶、星标、重命名在电脑端只存本地，手机端以后再加。
+ * 会话抽屉（电脑端左栏 left_rail.rs）：新会话、搜索、活跃 / 归档切换；置顶在前、其次星标、其余按最近更新；
+ * 有置顶时分「置顶会话 / 最近会话」两段。长按行：置顶、星标、重命名、归档 / 恢复、删除。
+ * 置顶、星标、重命名只存本地（[SessionPrefs]），和电脑端一样。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -537,11 +544,19 @@ private fun SessionDrawer(
     onDelete: (String) -> Unit,
 ) {
     val p = Soul.palette
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val store = remember { SessionPrefs.get(ctx) }
+    val meta by store.state.collectAsStateWithLifecycle()
     var q by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
-    val list = (if (showArchived) archived else sessions).filter { s ->
-        q.isBlank() || (s.title ?: "").contains(q.trim(), ignoreCase = true) || s.sessionId.contains(q.trim(), ignoreCase = true)
-    }
+    var renaming by remember { mutableStateOf<SessionSummary?>(null) }
+    val list = SessionPrefs.order(
+        (if (showArchived) archived else sessions).filter { s ->
+            q.isBlank() || meta.title(s).contains(q.trim(), ignoreCase = true) || s.sessionId.contains(q.trim(), ignoreCase = true)
+        },
+        meta,
+    )
+    val hasPinned = !showArchived && list.any { it.sessionId in meta.pinned }
     Column(Modifier.fillMaxHeight().padding(12.dp).testTag("session_drawer"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("会话", style = Soul.type.title, modifier = Modifier.weight(1f))
@@ -562,59 +577,111 @@ private fun SessionDrawer(
             Text(if (showArchived) "归档箱暂无匹配会话" else "暂无匹配会话，点「+ 新会话」开启对话", style = Soul.type.caption)
         }
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            items(list, key = { it.sessionId }) { s ->
-                var menu by remember { mutableStateOf(false) }
-                val selected = s.sessionId == current
-                val title = s.title ?: "会话 ${s.sessionId.takeLast(10)}"
-                Box {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 52.dp)
-                            .height(IntrinsicSize.Min)
-                            .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
-                            .background(if (selected) mix(p.surface2, p.accentPrimary, 0.14f) else Color.Transparent)
-                            .combinedClickable(onClick = { onSelect(s.sessionId) }, onLongClick = { menu = true })
-                            .testTag("session_row_${s.sessionId}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.width(3.dp).fillMaxHeight().background(if (selected) p.accentPrimary else Color.Transparent))
-                        Column(Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 6.dp)) {
-                            Text(
-                                title,
-                                style = Soul.type.body.copy(
-                                    color = if (selected) p.textPrimary else p.textSecondary,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                "${s.frames} 帧 · " + when {
-                                    s.activeTurn != null -> "生成中"
-                                    s.archived -> "只读归档"
-                                    else -> s.sessionId.takeLast(10)
-                                },
-                                style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace),
-                            )
-                        }
-                        if (s.activeTurn != null) {
-                            val a by motionPulse(3f)
-                            Dot(p.ok.copy(alpha = 0.4f + 0.6f * a), modifier = Modifier.padding(end = 10.dp))
-                        }
+            list.forEachIndexed { i, s ->
+                val pinned = s.sessionId in meta.pinned
+                if (hasPinned && (i == 0 || (!pinned && list[i - 1].sessionId in meta.pinned))) {
+                    item(key = "hdr-$i") {
+                        Text(if (pinned) "置顶会话" else "最近会话", style = Soul.type.micro.copy(color = p.accentPrimary), modifier = Modifier.padding(start = 6.dp, top = 6.dp))
                     }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (s.archived) {
-                            DropdownMenuItem(text = { Text("恢复会话") }, onClick = { menu = false; onRestore(s.sessionId) })
-                        } else {
-                            DropdownMenuItem(text = { Text("归档会话") }, onClick = { menu = false; onArchive(s.sessionId) })
-                        }
-                        DropdownMenuItem(text = { Text("删除会话…", color = p.err) }, onClick = { menu = false; onDelete(s.sessionId) })
-                    }
+                }
+                item(key = s.sessionId) {
+                    SessionRow(s, meta, selected = s.sessionId == current, onSelect, onArchive, onRestore, onDelete, store, onRename = { renaming = s })
                 }
             }
         }
-        Text(if (showArchived) "长按会话行：恢复 / 删除" else "长按会话行：归档 / 删除", style = Soul.type.micro)
+        Text(if (showArchived) "长按会话行：恢复 / 删除" else "长按会话行：置顶 / 星标 / 重命名 / 归档 / 删除", style = Soul.type.micro)
+    }
+
+    renaming?.let { s ->
+        var name by remember(s.sessionId) { mutableStateOf(meta.titles[s.sessionId] ?: s.title ?: "") }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("重命名会话") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("rename_field"))
+                    Text("只改这台手机上的显示名（最多 40 字），不改会话本身；清空就恢复原标题。", style = Soul.type.caption)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.rename(s.sessionId, name)
+                    renaming = null
+                }, modifier = Modifier.testTag("rename_save")) { Text("保存") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("取消") } },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionRow(
+    s: SessionSummary,
+    meta: SessionMeta,
+    selected: Boolean,
+    onSelect: (String) -> Unit,
+    onArchive: (String) -> Unit,
+    onRestore: (String) -> Unit,
+    onDelete: (String) -> Unit,
+    store: SessionPrefs,
+    onRename: () -> Unit,
+) {
+    val p = Soul.palette
+    var menu by remember { mutableStateOf(false) }
+    val pinned = s.sessionId in meta.pinned
+    val starred = s.sessionId in meta.starred
+    val title = meta.title(s)
+    Box {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .height(IntrinsicSize.Min)
+                .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
+                .background(if (selected) mix(p.surface2, p.accentPrimary, 0.14f) else Color.Transparent)
+                .combinedClickable(onClick = { onSelect(s.sessionId) }, onLongClick = { menu = true })
+                .testTag("session_row_${s.sessionId}"),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.width(3.dp).fillMaxHeight().background(if (selected) p.accentPrimary else Color.Transparent))
+            Column(Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 6.dp)) {
+                Text(
+                    if (title.length > 18) title.take(18) + "…" else title,
+                    style = Soul.type.body.copy(
+                        color = if (selected) p.textPrimary else p.textSecondary,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "${s.frames} 帧 · " + when {
+                        s.activeTurn != null -> "生成中"
+                        pinned -> "已置顶"
+                        s.archived -> "只读归档"
+                        else -> s.sessionId.takeLast(10)
+                    },
+                    style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace),
+                )
+            }
+            if (starred) Dot(p.accentHighlight, size = 7.dp, modifier = Modifier.padding(end = 8.dp).testTag("session_star_${s.sessionId}"))
+            if (s.activeTurn != null) {
+                val a by motionPulse(3f)
+                Dot(p.ok.copy(alpha = 0.4f + 0.6f * a), modifier = Modifier.padding(end = 10.dp))
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (!s.archived) {
+                DropdownMenuItem(text = { Text(if (pinned) "取消置顶" else "置顶") }, onClick = { menu = false; store.togglePin(s.sessionId) }, modifier = Modifier.testTag("session_pin"))
+                DropdownMenuItem(text = { Text(if (starred) "取消星标" else "加入星标") }, onClick = { menu = false; store.toggleStar(s.sessionId) }, modifier = Modifier.testTag("session_star"))
+                DropdownMenuItem(text = { Text("重命名…") }, onClick = { menu = false; onRename() }, modifier = Modifier.testTag("session_rename"))
+                DropdownMenuItem(text = { Text("归档会话") }, onClick = { menu = false; onArchive(s.sessionId) })
+            } else {
+                DropdownMenuItem(text = { Text("恢复会话") }, onClick = { menu = false; onRestore(s.sessionId) })
+            }
+            DropdownMenuItem(text = { Text("删除会话…", color = p.err) }, onClick = { menu = false; onDelete(s.sessionId) })
+        }
     }
 }
 

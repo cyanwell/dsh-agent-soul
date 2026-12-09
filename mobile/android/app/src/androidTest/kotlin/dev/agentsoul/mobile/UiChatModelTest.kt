@@ -121,6 +121,19 @@ class UiChatModelTest {
         assertEquals(ToolStatus.Done, (items[3] as ChatItem.Tools).calls.single().status)
     }
 
+    private fun s(id: String, updated: Long, title: String? = null) =
+        dev.agentsoul.mobile.core.SessionSummary(id, "00000000-0000-0000-0000-000000000000", title, 0u, updated.toULong(), 1u, false, false, null)
+
+    @Test
+    fun sessionOrderPinnedThenStarredThenRecent() {
+        val list = listOf(s("a", 10), s("b", 30), s("c", 20), s("d", 40))
+        val meta = dev.agentsoul.mobile.ui.chat.SessionMeta(pinned = setOf("c"), starred = setOf("a"), titles = mapOf("b" to "改过的名字"))
+        assertEquals(listOf("c", "a", "d", "b"), dev.agentsoul.mobile.ui.chat.SessionPrefs.order(list, meta).map { it.sessionId })
+        assertEquals("改过的名字", meta.title(s("b", 0, "原名")))
+        assertEquals("原名", meta.title(s("x", 0, "原名")))
+        assertEquals("会话 x", meta.title(s("x", 0)))
+    }
+
     @Test
     fun groupSummary() {
         val ok = ToolCallView("a", "", "r", ToolStatus.Ok, 400)

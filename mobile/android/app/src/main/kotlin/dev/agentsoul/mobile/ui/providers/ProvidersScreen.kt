@@ -1,7 +1,14 @@
 package dev.agentsoul.mobile.ui.providers
 
+import dev.agentsoul.mobile.ui.theme.SoulSpacing
+
 import android.app.Application
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.clip
+import dev.agentsoul.mobile.ui.theme.widgetShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -213,8 +220,8 @@ private fun keyLabel(p: ProviderView): String = when (p.keyState) {
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth(), padding = 0.dp) {
+        Column(Modifier.padding(SoulSpacing.gutter), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             content()
         }
@@ -233,38 +240,34 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
     val current = ui.providers.firstOrNull { it.id == ui.selected }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.m),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemX),
     ) {
         Text("供应商与密钥", style = MaterialTheme.typography.titleLarge)
         ReadinessLine(ui)
         if (draft == null) ErrorLine(err) { vm.dismissError() }
         ui.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("providers_notice")) }
 
-        SectionCard("内置供应商") {
-            BuiltinPicker(builtins, selected = current?.takeIf { it.preset }, onPick = vm::choose)
+        // 供应商快速选型网格（电脑端 settings_panel.rs:3326-3375）：预设在前、自定义在后，手机上 2 列（宽屏 3 列）
+        SectionCard("模型供应商快速选型") {
             Text(
-                "Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用。中转站、自建服务请用下面的「自定义供应商」。",
+                "点一张卡片看详情、存 key、探测模型。Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用；" +
+                    "中转站、自建服务请加「自定义供应商」（openai 兼容）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-
-        SectionCard("自定义供应商（中转站 / 自建服务，openai 兼容）") {
+            ProviderGrid(
+                list = builtins + customs,
+                selected = ui.selected,
+                onPick = vm::choose,
+                onEdit = { p ->
+                    vm.dismissError()
+                    draft = CustomDraft.of(p)
+                },
+                onDelete = { confirmDelete = it },
+            )
             if (customs.isEmpty()) {
-                Text("还没有。中转站或自建服务的 Base URL 一般形如 https://relay.example.com/v1。", style = MaterialTheme.typography.bodySmall)
-            }
-            customs.forEach { p ->
-                CustomRow(
-                    p = p,
-                    selected = p.id == ui.selected,
-                    onClick = { vm.choose(p.id) },
-                    onEdit = {
-                        vm.dismissError()
-                        draft = CustomDraft.of(p)
-                    },
-                    onDelete = { confirmDelete = p },
-                )
+                Text("还没有自定义供应商。中转站或自建服务的 Base URL 一般形如 https://relay.example.com/v1。", style = MaterialTheme.typography.bodySmall)
             }
             OutlinedButton(
                 onClick = {
@@ -320,59 +323,81 @@ private fun ReadinessLine(ui: ProvidersUi) {
     )
 }
 
+/** 供应商卡片网格：每张卡显示名称、标识、key 状态或「协议还没做」，正在用的带标记；自定义的卡片右下有编辑、删除。 */
 @Composable
-private fun BuiltinPicker(list: List<ProviderView>, selected: ProviderView?, onPick: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().testTag("providers_builtin")) {
-            Text(
-                selected?.let { "${it.name}（${it.id}）" } ?: "选一个内置供应商",
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(" ▾")
-        }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            list.forEach { p ->
-                val state = when {
-                    !p.protocolSupported -> "协议还没做"
-                    else -> keyLabel(p)
+private fun ProviderGrid(
+    list: List<ProviderView>,
+    selected: String?,
+    onPick: (String) -> Unit,
+    onEdit: (ProviderView) -> Unit,
+    onDelete: (ProviderView) -> Unit,
+) {
+    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth().testTag("providers_grid")) {
+        val cols = if (maxWidth >= 560.dp) 3 else 2
+        Column(verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+            list.chunked(cols).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+                    row.forEach { p ->
+                        ProviderCard(p, selected = p.id == selected, onPick = onPick, onEdit = onEdit, onDelete = onDelete, modifier = Modifier.weight(1f))
+                    }
+                    repeat(cols - row.size) { Box(Modifier.weight(1f)) }
                 }
-                DropdownMenuItem(
-                    text = {
-                        Column {
-                            Text(p.name + if (p.active) " · 使用中" else "")
-                            Text("${p.id} · $state", style = MaterialTheme.typography.labelSmall)
-                        }
-                    },
-                    onClick = {
-                        open = false
-                        onPick(p.id)
-                    },
-                    enabled = p.protocolSupported,
-                    modifier = Modifier.testTag("builtin_item_${p.id}"),
-                )
             }
         }
     }
 }
 
 @Composable
-private fun CustomRow(p: ProviderView, selected: Boolean, onClick: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).testTag("custom_item_${p.id}"),
-        verticalAlignment = Alignment.CenterVertically,
+private fun ProviderCard(
+    p: ProviderView,
+    selected: Boolean,
+    onPick: (String) -> Unit,
+    onEdit: (ProviderView) -> Unit,
+    onDelete: (ProviderView) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val pal = dev.agentsoul.mobile.ui.theme.Soul.palette
+    val t = dev.agentsoul.mobile.ui.theme.Soul.type
+    val shape = pal.widgetShape()
+    val enabled = p.protocolSupported
+    val accent = if (p.active) pal.ok else pal.accentPrimary
+    Column(
+        modifier
+            .heightIn(min = 76.dp)
+            .clip(shape)
+            .background(if (selected) dev.agentsoul.mobile.ui.theme.mix(pal.surface2, accent, 0.16f) else pal.surface2)
+            .border(if (selected) 1.5.dp else pal.borderWidth.dp, if (selected) accent else pal.hairline, shape)
+            .clickable(enabled = enabled) { onPick(p.id) }
+            .padding(SoulSpacing.itemX)
+            .testTag(if (p.preset) "builtin_item_${p.id}" else "custom_item_${p.id}"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
-            Text((if (selected) "▶ " else "") + p.name + if (p.active) " · 使用中" else "", style = MaterialTheme.typography.bodyMedium)
-            Text("${p.baseUrl} · ${keyLabel(p)}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(p.name, style = t.body.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, color = if (enabled) pal.textPrimary else pal.textMuted), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(p.id, style = t.micro.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val state = when {
+            !p.protocolSupported -> "协议还没做"
+            p.active -> "使用中 · " + keyLabel(p)
+            else -> keyLabel(p)
         }
-        TextButton(onClick = onEdit) { Text("编辑") }
-        TextButton(onClick = onDelete, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除") }
+        Text(
+            state,
+            style = t.micro.copy(
+                color = when {
+                    !enabled -> pal.textMuted
+                    p.active -> pal.ok
+                    p.keyState == KeyState.NEEDS_REENTRY -> pal.err
+                    else -> pal.textSecondary
+                },
+            ),
+        )
+        if (p.custom) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
+                TextButton(onClick = { onEdit(p) }) { Text("编辑", style = t.caption) }
+                TextButton(onClick = { onDelete(p) }, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除", style = t.caption.copy(color = pal.err)) }
+            }
+        }
     }
 }
-
 @Composable
 private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
     // 明文 key 只在这个输入框里待到点「保存 key」为止，提交后立刻清空；用 remember，不进可保存的界面状态
@@ -392,7 +417,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 label = { Text(if (p.keyState == KeyState.STORED) "API Key（已保存；重新填会覆盖）" else "API Key（只存加密后的密文）") },
                 modifier = Modifier.fillMaxWidth().testTag("provider_key"),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                 Button(
                     onClick = {
                         vm.saveKey(p.id, key.text.toString())
@@ -406,7 +431,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Button(onClick = { vm.test(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_test")) { Text("测试连接") }
             OutlinedButton(onClick = { vm.probe(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_probe")) { Text("探测模型") }
         }
@@ -427,7 +452,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
         shown.forEach { m ->
             val using = ui.readiness?.let { it.provider == p.id && it.model == m } == true
             Row(
-                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = 6.dp).testTag("provider_model_$m"),
+                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = SoulSpacing.s).testTag("provider_model_$m"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -460,7 +485,7 @@ private fun CustomDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (d.editing) "编辑自定义供应商" else "添加自定义供应商") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                 Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = d.name,

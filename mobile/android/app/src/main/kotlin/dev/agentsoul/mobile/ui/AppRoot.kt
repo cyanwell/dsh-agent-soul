@@ -120,15 +120,22 @@ fun AppRoot(vm: RootVm = viewModel()) {
     val pushedRo by vm.pushedReadOnly.collectAsStateWithLifecycle()
     val statusRo by vm.statusReadOnly.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
-    Column(Modifier.fillMaxSize()) {
-        ReadOnlyBanner(pushedRo ?: statusRo)
-        Box(Modifier.weight(1f)) {
-            when (onboarded) {
-                null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                false -> OnboardingScreen(onDone = { vm.refresh() })
-                true -> MainScaffold(vm)
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val appearance by dev.agentsoul.mobile.ui.theme.ThemePrefs.get(ctx).state.collectAsStateWithLifecycle()
+    Box(Modifier.fillMaxSize()) {
+        // 主题背景图垫在最底下；各页面背景透明（电脑端 BackdropMode::Image）
+        dev.agentsoul.mobile.ui.theme.ThemeBackdrop(enabled = appearance.backdrop)
+        Column(Modifier.fillMaxSize()) {
+            ReadOnlyBanner(pushedRo ?: statusRo)
+            Box(Modifier.weight(1f)) {
+                when (onboarded) {
+                    null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    false -> OnboardingScreen(onDone = { vm.refresh() })
+                    true -> MainScaffold(vm)
+                }
             }
         }
+        dev.agentsoul.mobile.ui.components.ToastHost()
     }
 }
 
@@ -143,6 +150,7 @@ private fun MainScaffold(vm: RootVm) {
     val isTop = TABS.any { it.route == route } || route == null
     val motion = Soul.motion
     Scaffold(
+        containerColor = androidx.compose.ui.graphics.Color.Transparent,
         topBar = {
             SUB_TITLES[route]?.let { title ->
                 TopAppBar(
