@@ -446,10 +446,15 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
                 "step-limit" -> "步数到了本轮上限"
                 "loop-repeat-break" -> "检测到重复调用，已熔断"
                 "huanqi-native-compact" -> "上下文换气整理"
+                "huanqi-break" -> "已触发换气熔断"
                 else -> f.subKind ?: "事件"
             },
             f.text,
-            if (f.subKind == "huanqi-native-compact") NoticeKind.Info else NoticeKind.Warn,
+            when (f.subKind) {
+                "huanqi-native-compact" -> NoticeKind.Info
+                "huanqi-break" -> NoticeKind.Error
+                else -> NoticeKind.Warn
+            },
         )
         else -> Text(f.text, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 12.dp))
     }
