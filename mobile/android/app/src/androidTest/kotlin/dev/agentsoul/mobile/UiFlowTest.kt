@@ -479,6 +479,8 @@ class UiFlowTest {
         waitTag("chat_queue_strip")
         waitText("队列里的那条收到了", 60_000)
         rule.waitUntil(15_000) { !exists("chat_queue_strip") }
+        // 自动发出的那一轮看到回复文字时可能还在收尾：等它真正结束再发下一句，否则下一句按设计是插话
+        waitTurnEnded()
 
         // 用户自己停下 → 不自动发，扣住
         llm.text("又一个很长的回答".repeat(30), chunks = 40, delayMs = 150)
@@ -677,10 +679,15 @@ class UiFlowTest {
         send("看看肺活量")
         waitText("水位来了")
         waitTag("lung_bar")
+        // 回合收尾期间「换气」按设计是置灰的：等回合真正结束再点
+        waitTurnEnded()
         // 换气（§1.11）：帧还少时不压缩，给「内容还少，不用换气」的短提示，不算错误
         rule.onNodeWithTag("lung_compact").performClick()
         waitText("内容还少，不用换气")
     }
+
+    /** 等当前回合真正结束（「停止」按钮消失）。看到回复文字时回合可能还在收尾。 */
+    private fun waitTurnEnded(ms: Long = 30_000) = rule.waitUntil(ms) { !exists("chat_stop") }
 
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
 
