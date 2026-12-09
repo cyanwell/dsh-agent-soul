@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Paint
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -15,7 +16,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -45,7 +45,7 @@ import kotlin.math.sqrt
  *   `ui_assets.rs` 的 `resolve_theme_stage_mascot` 落到的结果一致（其余主题的专属立绘不在公开仓库里）。
  * - **动起来的方式**：12×16 网格（`Canvas.drawBitmapMesh`）。照电脑端的公式做非对称胸廓呼吸（周期 3.8 秒，
  *   峰值在 v = 0.34）、头部轻随、底边 v ∈ [0.86, 1] 平滑钉死不漂移、四周边缘衰减；电脑端的鼠标视差在手机上换成
- *   **手指按住拖动**（松手回正），底部 8.5% 羽化淡出。
+ *   **手指长按后拖动**（松手回正；一开始就滑动的当作翻页面，不转向），底部 8.5% 羽化淡出。
  * - **动效档**：[motionScale] 1 = Full，0.35 = Reduced，0 = Off（电脑端同样乘这个系数；Off 时不再逐帧重画）。
  * - **省电**：最多 30 帧/秒；Compose 不在前台时不会出帧，自然停下。
  */
@@ -67,7 +67,8 @@ fun SoulStage(modifier: Modifier = Modifier, themeId: String, motionScale: Float
         LaunchedEffect(scale) {
             var last = 0L
             while (true) {
-                withFrameNanos { now ->
+                // 无限动画专用的取帧：Compose 测试框架会按 InfiniteAnimationPolicy 把它停掉，不会让界面测试一直「不空闲」
+                withInfiniteAnimationFrameNanos { now ->
                     if (last == 0L) last = now
                     val dt = ((now - last) / 1e9f).coerceIn(0f, 0.1f)
                     if (dt >= FRAME_MIN_DT) {
@@ -99,12 +100,28 @@ fun SoulStage(modifier: Modifier = Modifier, themeId: String, motionScale: Float
                             -((p.y / size.height) * 2f - 1f).coerceIn(-1f, 1f),
                         )
                     }
-                    aim(down.position)
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!ch.pressed) break
-                        aim(ch.position)
+                    // 按住才转向：手指先在原地停一会儿（超过长按判定前不动），
+                    // 一旦像是在滑动页面（移动超过触摸阈值，或被上层的滚动消费掉）就放弃，并回正——
+                    // 否则滑页面时画布在手指下移动，人物会跟着来回扭（使用者反馈的「抽搐」之一）
+                    val slop = viewConfiguration.touchSlop
+                    // 长按判定期内：松手或滑出阈值 → 不是在跟手（返回 true 表示放弃）
+                    val gaveUp = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        var quit = false
+                        while (!quit) {
+                            val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id }
+                            quit = ch == null || !ch.pressed || ch.isConsumed || (ch.position - down.position).getDistance() > slop
+                        }
+                        true
+                    }
+                    if (gaveUp == null) {
+                        // 按住不动过了长按时间：开始跟手，直到松手
+                        aim(down.position)
+                        while (true) {
+                            val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) break
+                            aim(ch.position)
+                            ch.consume()
+                        }
                     }
                     gazeTarget = Offset.Zero
                 }
@@ -193,4 +210,5 @@ private const val PARALLAX_PX_X = 13.5f
 private const val PARALLAX_PX_Y = 8.5f
 private const val FEATHER_UV = 0.085f
 private const val MAX_DECODE_HEIGHT = 1024
-private const val FRAME_MIN_DT = 1f / 30f
+/** 两次推进之间至少隔多久（约 30 帧/秒）。故意比 1/30 秒略小：60Hz 屏上两帧间隔约 33.3ms，卡在门槛上会时而 2 帧、时而 3 帧才推进一次，呼吸一顿一顿的。 */
+private const val FRAME_MIN_DT = 0.030f
