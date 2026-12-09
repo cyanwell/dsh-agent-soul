@@ -687,10 +687,15 @@ class UiFlowTest {
             rule.onNodeWithTag("tab_settings").performClick()
             waitTag("open_desktop")
             rule.onNodeWithTag("open_desktop").performScrollTo().performClick()
+            // 确认真的进了「连接电脑」页（入口可能被短提示挡住，没进去就再点一次）
+            if (runCatching { waitTag("desktop_link_page", 5_000) }.isFailure) {
+                rule.onNodeWithTag("open_desktop").performScrollTo().performClick()
+                waitTag("desktop_link_page")
+            }
             try {
                 rule.waitUntil(15_000) { textOf("desktop_link_status")?.contains("凭证失效") == true }
             } catch (e: Throwable) {
-                throw AssertionError("设置页状态没变成凭证失效，现在是「${textOf("desktop_link_status")}」，错误「${textOf("desktop_error")}」", e)
+                throw AssertionError("设置页状态没变成凭证失效，现在是「${textOf("desktop_link_status")}」，错误「${textOf("desktop_error")}」，页面在不在：${exists("desktop_link_page")}", e)
             }
         } finally {
             runCatching { runBlocking { app.engineHolder.engine().linkUnpair() } }
