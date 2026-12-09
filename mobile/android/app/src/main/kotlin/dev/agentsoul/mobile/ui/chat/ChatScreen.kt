@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -287,7 +288,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
         var bmp by remember(f.seq, i) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
         LaunchedEffect(f.seq, i) {
             val img = ui.current?.let { vm.image(it, f.seq, i.toUInt()) }
-            bmp = img?.let { android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap() }
+            // 原图解码放到后台线程
+            bmp = img?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap() } }
         }
         AlertDialog(
             onDismissRequest = { lightbox = null },
@@ -374,7 +376,7 @@ private fun MessageList(
         if (listState.isScrollInProgress) stick = atBottom else if (atBottom) stick = true
     }
     LaunchedEffect(total, live?.text?.length, live?.tools?.size, live?.reasoning?.length, ui.current) {
-        if (stick && total > 0) listState.scrollToItem(total - 1, Int.MAX_VALUE / 2)
+        if (stick && total > 0) listState.scrollToEnd(total)
     }
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
@@ -412,7 +414,7 @@ private fun MessageList(
                 selected = true,
                 onClick = {
                     stick = true
-                    scope.launch { listState.scrollToItem(total - 1, Int.MAX_VALUE / 2) }
+                    scope.launch { listState.scrollToEnd(total) }
                 },
                 modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).testTag("chat_to_bottom"),
             )
@@ -689,17 +691,22 @@ private fun SessionRow(
 @Composable
 private fun Thumb(img: PendingImage, onRemove: () -> Unit) {
     val p = Soul.palette
-    val bmp = remember(img) {
-        val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, o)
-        var s = 1
-        while (o.outWidth / (s * 2) >= 116 && o.outHeight / (s * 2) >= 116) s *= 2
-        android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })?.asImageBitmap()
+    // 解码放到后台线程：6 张、每张最多 4MB，在主线程上解会卡
+    var bmp by remember(img) { mutableStateOf<androidx.compose.ui.graphics.ImageBitmap?>(null) }
+    LaunchedEffect(img) {
+        bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, o)
+            var s = 1
+            while (o.outWidth / (s * 2) >= 116 && o.outHeight / (s * 2) >= 116) s *= 2
+            android.graphics.BitmapFactory.decodeByteArray(img.bytes, 0, img.bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })?.asImageBitmap()
+        }
     }
     Box(Modifier.size(58.dp)) {
         Box(Modifier.size(58.dp).clip(RoundedCornerShape(8.dp)).background(p.surface3).border(p.borderWidth.dp, p.hairline, RoundedCornerShape(8.dp))) {
-            if (bmp != null) {
-                Image(bitmap = bmp, contentDescription = img.name, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.size(58.dp))
+            val b = bmp
+            if (b != null) {
+                Image(bitmap = b, contentDescription = img.name, contentScale = androidx.compose.ui.layout.ContentScale.Crop, modifier = Modifier.size(58.dp))
             } else {
                 Text("图片", style = Soul.type.micro, modifier = Modifier.align(Alignment.Center))
             }
@@ -768,4 +775,11 @@ private fun QueueStrip(queue: List<Queued>, held: String?, running: Boolean, onR
             TextButton(onClick = onClear, modifier = Modifier.testTag("chat_queue_clear")) { Text("清空队列") }
         }
     }
+}
+
+/** 滚到最底：先跳到最后一项，再往下滚到头（scrollBy 会自己在末尾停住，长消息也能看到结尾）。 */
+private suspend fun androidx.compose.foundation.lazy.LazyListState.scrollToEnd(total: Int) {
+    if (total <= 0) return
+    scrollToItem(total - 1)
+    scrollBy(100_000f)
 }

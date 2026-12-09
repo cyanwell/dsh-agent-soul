@@ -442,6 +442,11 @@ class UiFlowTest {
         rule.onAllNodes(hasTestTag("tool_group_toggle")).onFirst().performClick()
         waitTag("tool_row")
         waitText("ask_user")
+        // 助手消息的「⋯」菜单：复制全文后出现短提示
+        rule.onAllNodes(hasTestTag("msg_more")).onFirst().performScrollTo().performClick()
+        waitTag("msg_copy")
+        rule.onNodeWithTag("msg_copy").performClick()
+        waitText("已复制全文")
     }
 
     /**

@@ -300,6 +300,14 @@ fun AssistantBlock(
             if (streaming) SemanticBadge("流式生成中", p.ok)
             Spacer(Modifier.weight(1f))
             time?.let { Text(it, style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace)) }
+            // 正文可以长按选字，所以复制、引用另给一个入口（电脑端是悬停操作条）
+            if (!streaming) {
+                Text(
+                    "⋯",
+                    style = Soul.type.subtitle.copy(color = p.textMuted),
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable { menu = true }.padding(horizontal = 10.dp, vertical = 2.dp).testTag("msg_more"),
+                )
+            }
         }
         if (reasoning.isNotBlank()) ReasoningBlock(reasoning, streaming = streaming && text.isEmpty())
         when {
