@@ -38,6 +38,9 @@ class EngineEventsBridge : EngineEvents {
     interface Hooks {
         fun turnStarted(brief: TurnBrief)
 
+        /** 回合结束（提示音据此判断要不要响）。 */
+        fun turnFinished(turnId: String, outcome: TurnOutcome) = Unit
+
         fun attention(item: AttentionItem)
     }
 
@@ -70,6 +73,7 @@ class EngineEventsBridge : EngineEvents {
     override fun onTurnFinished(turnId: String, outcome: TurnOutcome) = guard {
         _activeTurns.update { it - turnId }
         _events.tryEmit(EngineEvent.TurnFinished(turnId, outcome))
+        hooks?.turnFinished(turnId, outcome)
     }
 
     override fun onDoctorReport(report: DoctorReport) = guard {

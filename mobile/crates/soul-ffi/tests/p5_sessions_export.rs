@@ -88,10 +88,27 @@ fn archive_restore_delete_with_busy_and_images() {
     assert!(matches!(engine.delete_session(sid.clone(), DeleteConfirm { session_id: sid.clone() }), Err(SoulError::Busy { .. })));
     h.cancel();
     wait_idle(&engine);
+    // 图片门禁（FFI 8）：模型 m 不认识，不猜它收图片，先被拦；在模型设置里打开图片识别后放行
+    let good = UserInput { text: "看这张".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: png() }] };
+    match engine.start_turn(sid.clone(), good.clone(), Arc::new(Quiet)) {
+        Err(SoulError::Invalid { code, field, .. }) => assert_eq!((code.as_str(), field.as_str()), ("MODEL_NO_VISION", "images")),
+        other => panic!("应当被图片门禁拦下：{:?}", other.map(|_| ())),
+    }
+    let vision_on = ModelOverride {
+        provider: "mock-local".into(),
+        model: "m".into(),
+        context_window: None,
+        max_output_tokens: None,
+        supports_vision: Some(true),
+        supports_reasoning: None,
+        reasoning_efforts: None,
+        default_reasoning_effort: None,
+        disable_thinking_compat: None,
+    };
+    assert!(engine.set_model_override(vision_on).unwrap().supports_vision);
     // 图片：坏的拒绝，好的进帧，按需取回原图
     let bad = UserInput { text: "看".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: b"not png".to_vec() }] };
-    assert!(matches!(engine.start_turn(sid.clone(), bad, Arc::new(Quiet)), Err(SoulError::Invalid { .. })));
-    let good = UserInput { text: "看这张".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: png() }] };
+    assert!(matches!(engine.start_turn(sid.clone(), bad, Arc::new(Quiet)), Err(SoulError::Invalid { code, .. }) if code == "INVALID_IMAGE"));
     engine.start_turn(sid.clone(), good, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
     let page = engine.frames(sid.clone(), None, 50).unwrap();

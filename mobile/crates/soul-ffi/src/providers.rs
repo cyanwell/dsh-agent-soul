@@ -13,12 +13,14 @@ use std::time::Instant;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
-use soul_core::config::{self, LlmSettings, ProviderSpec};
+use soul_core::agent::StepProfile;
+use soul_core::config::{self, LlmSettings, ModelOverrideSpec, ProviderSpec};
 use soul_core::doctor::{LlmSummary, SecretsHealth};
 use soul_core::paths::Paths;
 use soul_llm::body::ChatRequest;
 use soul_llm::custom::{CustomProviderInput, MAX_MODEL_ID_LEN, validate_api_key, validate_custom_provider};
 use soul_llm::http::{Http, Resolver, SystemLookup, Timeouts};
+use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, effective_model, validate_override};
 use soul_llm::presets::{normalize_reasoning_effort, presets, resolve_provider_preset};
 use soul_llm::probe::{ProbeOutcome, ProbeRequest, SavedKey, probe_guard, probe_models};
 use soul_llm::profile::{Profile, ProviderConfig};
@@ -178,7 +180,50 @@ fn client_settings(s: &LlmSettings) -> ClientSettings {
             })
             .collect(),
         stream: true,
+        model_overrides: s
+            .model_overrides
+            .iter()
+            .map(|(pid, models)| {
+                let models = models
+                    .iter()
+                    .filter_map(|(m, spec)| match validate_override(&override_from_spec(spec)) {
+                        Ok(ov) => Some((m.clone(), ov)),
+                        Err(e) => {
+                            // 落盘文件被手改坏了：这一项不生效，其余照常（不让整个客户端起不来）
+                            log::warn!("{pid}/{m} 的模型覆写不合法，忽略：{} {}", e.field, e.message);
+                            None
+                        }
+                    })
+                    .collect();
+                (pid.clone(), models)
+            })
+            .collect(),
         ..Default::default()
+    }
+}
+
+/// 落盘形状 → 客户端用的覆写。
+pub(crate) fn override_from_spec(s: &ModelOverrideSpec) -> LlmModelOverride {
+    LlmModelOverride {
+        context_window: s.context_window,
+        max_output_tokens: s.max_tokens,
+        supports_vision: s.supports_vision,
+        supports_reasoning: s.supports_reasoning,
+        reasoning_efforts: s.reasoning_efforts.clone(),
+        default_reasoning_effort: s.default_reasoning_effort.clone(),
+        disable_thinking_compat: s.disable_thinking_compat,
+    }
+}
+
+fn spec_from_override(o: &LlmModelOverride) -> ModelOverrideSpec {
+    ModelOverrideSpec {
+        context_window: o.context_window,
+        max_tokens: o.max_output_tokens,
+        supports_vision: o.supports_vision,
+        supports_reasoning: o.supports_reasoning,
+        reasoning_efforts: o.reasoning_efforts.clone(),
+        default_reasoning_effort: o.default_reasoning_effort.clone(),
+        disable_thinking_compat: o.disable_thinking_compat,
     }
 }
 
@@ -388,8 +433,9 @@ impl Llm {
         if s.providers.remove(id).is_none() {
             return Err(SoulError::NotFound { what: format!("自定义供应商 {id}") });
         }
-        // 连同它的密钥一起删
+        // 连同它的密钥、逐模型覆写一起删
         self.vault.remove(id)?;
+        s.model_overrides.remove(id);
         if s.provider.as_deref() == Some(id) {
             s.provider = None;
             s.model = None;
@@ -488,6 +534,59 @@ impl Llm {
             reasoning_chars,
             usage: usage_view(r.usage),
         })
+    }
+
+    // —— 逐模型配置（FFI 8）——
+
+    /// 规范化 (供应商, 模型)：供应商要认识（预设别名换成正式 id），模型名要合规。
+    pub fn model_key(&self, provider: &str, model: &str) -> Result<(String, String), SoulError> {
+        Ok((self.known_id(provider)?, validate_model_id(model)?.to_string()))
+    }
+
+    /// 某个模型合成后的样子（覆写 > 预设 > 保守默认）。
+    pub fn effective(&self, provider: &str, model: &str) -> Result<(EffectiveModel, Option<LlmModelOverride>), SoulError> {
+        let (pid, mid) = self.model_key(provider, model)?;
+        let ov = lock(&self.settings).model_overrides.get(&pid).and_then(|m| m.get(&mid)).map(override_from_spec);
+        Ok((effective_model(&pid, &mid, ov.as_ref()), ov))
+    }
+
+    /// 写入覆写（已由调用方校验）；全空等于清除。
+    pub fn put_model_override(&self, provider: &str, model: &str, ov: Option<LlmModelOverride>) -> Result<(), SoulError> {
+        let (pid, mid) = self.model_key(provider, model)?;
+        let mut s = lock(&self.settings);
+        match ov.filter(|o| !o.is_empty()) {
+            Some(o) => {
+                s.model_overrides.entry(pid).or_default().insert(mid, spec_from_override(&o));
+            }
+            None => {
+                if let Some(m) = s.model_overrides.get_mut(&pid) {
+                    m.remove(&mid);
+                    if m.is_empty() {
+                        s.model_overrides.remove(&pid);
+                    }
+                }
+            }
+        }
+        self.commit(&s)
+    }
+
+    /// 当前选中的供应商和模型。
+    pub fn current_model(&self) -> (String, String) {
+        let p = self.active_profile();
+        (p.id, p.model)
+    }
+
+    /// 回合循环每一步要的当前模型：窗口、请求里的 max_tokens、协议，以及「换没换模型 / 挡位」的键。
+    pub fn step_profile(&self) -> StepProfile {
+        let p = self.active_profile();
+        let ov = lock(&self.settings).model_overrides.get(&p.id).and_then(|m| m.get(&p.model)).map(override_from_spec);
+        let eff = effective_model(&p.id, &p.model, ov.as_ref());
+        StepProfile {
+            key: format!("{}\n{}\n{}", p.id, p.model, p.reasoning_effort),
+            protocol: p.protocol.as_str().to_string(),
+            context_window: eff.context_window,
+            max_output: u64::from(p.max_tokens),
+        }
     }
 
     /// 体检要用的两样：每个密钥能不能解开、当前供应商能不能用。

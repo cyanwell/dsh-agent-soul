@@ -74,6 +74,18 @@ impl LlmFailure {
     }
 }
 
+/// 下一次请求会用哪个模型、多大窗口（FFI 8：每一步按当前模型重算预算）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepProfile {
+    /// 供应商 + 模型 + 思考挡位。变了就清空轮内思考回传（同电脑端 `currentProfileKey`）。
+    pub key: String,
+    /// `openai` / `anthropic` / `gemini`。
+    pub protocol: String,
+    pub context_window: u64,
+    /// 请求里的 `max_tokens`，算输出预留用。
+    pub max_output: u64,
+}
+
 pub trait LlmBackend: Send + Sync {
     fn chat<'a>(
         &'a self,
@@ -81,6 +93,11 @@ pub trait LlmBackend: Send + Sync {
         on_delta: &'a mut (dyn FnMut(LlmDelta) + Send),
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<LlmReply, LlmFailure>>;
+
+    /// 当前模型。不知道就返回 None：预算退回 `LoopConfig.max_tokens`，也不做轮内思考回传。
+    fn step_profile(&self) -> Option<StepProfile> {
+        None
+    }
 }
 
 /// 脚本里的一步。
@@ -111,11 +128,17 @@ pub struct ScriptedLlm {
     queue: Mutex<VecDeque<Script>>,
     fallback: Option<Script>,
     requests: Mutex<Vec<LlmRequest>>,
+    profile: Mutex<Option<StepProfile>>,
 }
 
 impl ScriptedLlm {
     pub fn new(steps: impl IntoIterator<Item = Script>) -> Self {
-        Self { queue: Mutex::new(steps.into_iter().collect()), fallback: None, requests: Mutex::new(Vec::new()) }
+        Self { queue: Mutex::new(steps.into_iter().collect()), fallback: None, requests: Mutex::new(Vec::new()), profile: Mutex::new(None) }
+    }
+
+    /// 模拟「当前模型」：之后每一步都按它算预算、决定轮内思考回传。
+    pub fn set_profile(&self, p: Option<StepProfile>) {
+        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = p;
     }
 
     pub fn with_fallback(mut self, s: Script) -> Self {
@@ -138,6 +161,10 @@ impl ScriptedLlm {
 }
 
 impl LlmBackend for ScriptedLlm {
+    fn step_profile(&self) -> Option<StepProfile> {
+        self.profile.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     fn chat<'a>(
         &'a self,
         req: &'a LlmRequest,

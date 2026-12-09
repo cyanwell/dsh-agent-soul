@@ -14,10 +14,12 @@ pub mod client;
 pub mod custom;
 pub mod error;
 pub mod http;
+pub mod model_profile;
 pub mod presets;
 pub mod probe;
 pub mod profile;
 pub mod sse;
+pub mod tts;
 pub mod usage;
 pub mod weburl;
 

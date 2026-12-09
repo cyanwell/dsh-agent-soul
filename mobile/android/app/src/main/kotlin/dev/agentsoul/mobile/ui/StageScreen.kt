@@ -32,6 +32,9 @@ import dev.agentsoul.mobile.core.SessionFilter
 import dev.agentsoul.mobile.ui.components.CardTitle
 import dev.agentsoul.mobile.ui.components.Dot
 import dev.agentsoul.mobile.ui.components.SoulCard
+import dev.agentsoul.mobile.ui.stage.SoulStage
+import dev.agentsoul.mobile.ui.theme.LocalMotionMode
+import dev.agentsoul.mobile.ui.theme.MotionMode
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.SoulPalette
 import dev.agentsoul.mobile.ui.theme.SoulSpacing
@@ -85,7 +88,7 @@ fun StageScreen(vm: StageVm = viewModel()) {
     }
 }
 
-/** 舞台的位置。主会话合并时把这里换成 `SoulStage(modifier, palette)`。 */
+/** 舞台：单图微动立绘（`ui/stage/SoulStage.kt`），动效档换算成电脑端的 motion_scale（1 / 0.35 / 0）。 */
 @Composable
 fun StageSlot(modifier: Modifier, palette: SoulPalette) {
     Box(
@@ -95,7 +98,12 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
             .testTag("stage_slot"),
         contentAlignment = Alignment.Center,
     ) {
-        Text("灵境舞台", style = Soul.type.caption.copy(color = palette.textMuted))
+        val scale = when (LocalMotionMode.current) {
+            MotionMode.Full -> 1f
+            MotionMode.Reduced -> 0.35f
+            MotionMode.Off -> 0f
+        }
+        SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale)
     }
 }
 

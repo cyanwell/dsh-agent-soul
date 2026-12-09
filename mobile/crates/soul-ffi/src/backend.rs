@@ -43,6 +43,11 @@ fn usage(u: soul_llm::usage::Usage) -> LlmUsage {
 }
 
 impl LlmBackend for SoulLlm {
+    /// 每一步按当前选中的模型算预算（FFI 8）。
+    fn step_profile(&self) -> Option<soul_core::agent::StepProfile> {
+        Some(self.llm.step_profile())
+    }
+
     fn chat<'a>(
         &'a self,
         req: &'a LlmRequest,

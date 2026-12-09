@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
-use super::context::{Fingerprint, canonical_json, cap_giant_tool_result, frames_to_dialog, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
+use super::context::{Fingerprint, canonical_json, cap_giant_tool_result, frames_to_dialog_with, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
+use super::window::effective_budget;
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
@@ -40,6 +41,8 @@ pub struct LoopConfig {
     /// 0 关闭死循环守卫。
     pub repeat_limit: u32,
     pub parallel_readonly: bool,
+    /// 上下文上限（电脑端 `context.maxTokens`）。后端报得出当前模型时，每一步的预算是
+    /// `min(这个上限, 按模型窗口算的预算)`，见 [`effective_budget`]；报不出就直接用它。
     pub max_tokens: u64,
     /// 回合开始时消费既视感续接装填。
     pub continuity: bool,
@@ -114,6 +117,8 @@ pub struct ContextSample {
     pub prefix_ratio: Option<f64>,
     /// 服务端报的缓存命中（cached / prompt）；没报用量就没有。
     pub cache_hit_ratio: Option<f64>,
+    /// 这一步实际用的预算（按当前模型窗口算过）。
+    pub budget_tokens: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -313,6 +318,9 @@ impl AgentLoop {
         let mut repeat_streak = 0u32;
         let mut repeat_warned_for: Option<String> = None;
         let mut pending_repeat_hint: Option<String> = None;
+        // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
+        let mut turn_thinking: HashMap<String, String> = HashMap::new();
+        let mut thinking_key = String::new();
 
         while acc.steps < step_cap {
             if cancel.is_cancelled() {
@@ -347,8 +355,20 @@ impl AgentLoop {
                 alerts.push(format!("===== 执行策略提醒 =====\n{h}"));
             }
 
+            // 当前模型：每一步重取（回合中途换了模型，下一步就按新窗口算）
+            let profile = self.llm.step_profile();
+            let budget = match &profile {
+                Some(p) => effective_budget(p.context_window, p.max_output, self.config.max_tokens),
+                None => self.config.max_tokens,
+            }
+            .max(MIN_BUDGET);
+            let profile_key = profile.as_ref().map(|p| p.key.clone()).unwrap_or_default();
+            if !thinking_key.is_empty() && profile_key != thinking_key {
+                turn_thinking.clear();
+                thinking_key.clear();
+            }
             let window: Vec<Frame> = select_active_window(&frames).iter().map(|f| cap_giant_tool_result(f, sid)).collect();
-            let (history, _) = frames_to_dialog(&window, anchor);
+            let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
             let fixed = StepSections {
                 hmm_chain: None,
                 questions: None,
@@ -365,7 +385,7 @@ impl AgentLoop {
                 runtime_state: runtime_state.clone(),
                 alerts: alerts.join("\n\n"),
                 fixed_sections: fixed.into_sections(),
-                max_tokens: self.config.max_tokens.max(MIN_BUDGET),
+                max_tokens: budget,
                 min_history_turns: 1,
                 ..Default::default()
             });
@@ -383,6 +403,7 @@ impl AgentLoop {
                 trimmed_rounds: assembled.dropped_turns as u32,
                 prefix_ratio,
                 cache_hit_ratio: None,
+                budget_tokens: budget,
             });
 
             if cancel.is_cancelled() {
@@ -490,6 +511,14 @@ impl AgentLoop {
                         args: if c.args.is_null() { json!({}) } else { c.args.clone() },
                     })
                     .collect();
+                // 登记这一步的思考，后续各步随这些工具调用一起回传（同电脑端 loop.mjs:2145-2156）。
+                // 目前只有 openai 协议（`reasoning_content`）；anthropic / gemini 的签名块在期 C 接上。
+                if !reasoning.is_empty() && profile.as_ref().is_some_and(|p| p.protocol == "openai") {
+                    thinking_key = profile_key.clone();
+                    for c in &calls {
+                        turn_thinking.insert(c.id.clone(), reasoning.clone());
+                    }
+                }
                 let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel).await {
                     Ok(o) => o,
                     Err(stage) => return self.aborted_with(sid, acc, stage, abandon),

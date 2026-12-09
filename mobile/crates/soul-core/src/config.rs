@@ -87,6 +87,30 @@ pub struct LlmSettings {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderSpec>,
+    /// 逐模型覆写（FFI 8）：供应商 id → 模型名 → 覆写。嵌套两层而不是拼成 `provider/model`，
+    /// 因为模型名里本来就可能带斜杠（如 openrouter 的 `anthropic/claude-…`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, BTreeMap<String, ModelOverrideSpec>>,
+}
+
+/// 一个模型的覆写，落盘形状（键名对齐电脑端 `normalizeModelOverrideEntry`）。`None` = 不覆写。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverrideSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_thinking_compat: Option<bool>,
 }
 
 /// `secrets.bin` 的全部内容：槽位 → base64 密文。
@@ -194,6 +218,22 @@ mod tests {
         save_llm_settings(&p, &loaded).unwrap();
         let text = std::fs::read_to_string(providers_file(&p)).unwrap();
         assert!(!text.contains("sk-should-vanish-test") && text.contains("keystore:x"), "{text}");
+    }
+
+    /// 逐模型覆写：嵌套两层落盘，模型名带斜杠也不会混；旧文件没有这个键照样能读。
+    #[test]
+    fn model_overrides_roundtrip() {
+        let (_d, p) = paths();
+        std::fs::create_dir_all(p.config()).unwrap();
+        std::fs::write(providers_file(&p), r#"{"provider":"x","providers":{}}"#).unwrap();
+        let mut s = load_llm_settings(&p, true).unwrap().value;
+        assert!(s.model_overrides.is_empty(), "旧文件没有 modelOverrides");
+        let spec = ModelOverrideSpec { context_window: Some(32_768), supports_vision: Some(true), ..Default::default() };
+        s.model_overrides.entry("openrouter".into()).or_default().insert("anthropic/claude-x".into(), spec.clone());
+        save_llm_settings(&p, &s).unwrap();
+        let text = std::fs::read_to_string(providers_file(&p)).unwrap();
+        assert!(text.contains("\"modelOverrides\"") && text.contains("\"contextWindow\": 32768") && !text.contains("maxTokens"), "{text}");
+        assert_eq!(load_llm_settings(&p, true).unwrap().value.model_overrides["openrouter"]["anthropic/claude-x"], spec);
     }
 
     #[test]

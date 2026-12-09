@@ -9,8 +9,10 @@ import dev.agentsoul.mobile.core.AttentionItem
 import dev.agentsoul.mobile.core.HeartbeatTrigger
 import dev.agentsoul.mobile.core.TurnBrief
 import dev.agentsoul.mobile.core.TurnOrigin
+import dev.agentsoul.mobile.core.TurnOutcome
 import dev.agentsoul.mobile.engine.EngineEventsBridge
 import dev.agentsoul.mobile.engine.EngineHolder
+import dev.agentsoul.mobile.engine.Notifier
 import dev.agentsoul.mobile.engine.TurnService
 import dev.agentsoul.mobile.engine.WorkScheduler
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -28,6 +30,10 @@ class AgentSoulApp : Application() {
     lateinit var engineHolder: EngineHolder
         private set
 
+    /** 提示音与语音播报（设置页的「测试」「试听」也用它）。 */
+    lateinit var notifier: Notifier
+        private set
+
     /** App 是否在前台（ProcessLifecycleOwner 的 ON_START / ON_STOP）。只在前台才启动回合的前台服务（§6.3）。 */
     @Volatile
     var appVisible: Boolean = false
@@ -42,6 +48,8 @@ class AgentSoulApp : Application() {
         super.onCreate()
         engineHolder = EngineHolder(this)
         TurnService.ensureChannels(this)
+        Notifier.ensureChannel(this)
+        notifier = Notifier(this, appScope, { engineHolder.engine() }, { appVisible })
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
@@ -68,12 +76,18 @@ class AgentSoulApp : Application() {
         }
         engineHolder.events.hooks = object : EngineEventsBridge.Hooks {
             override fun turnStarted(brief: TurnBrief) {
+                notifier.onTurnStarted(brief.turnId, brief.origin, brief.sessionId)
                 // 后台发起的回合（自主）不启动：Android 12 起不允许从后台启动前台服务
                 if (appVisible && brief.origin != TurnOrigin.AUTONOMY) TurnService.start(this@AgentSoulApp)
             }
 
+            override fun turnFinished(turnId: String, outcome: TurnOutcome) {
+                notifier.onTurnFinished(turnId, outcome)
+            }
+
             override fun attention(item: AttentionItem) {
                 if (!appVisible) TurnService.notifyAttention(this@AgentSoulApp, item)
+                notifier.onAttention(item)
             }
         }
         if (BuildConfig.DEBUG) {

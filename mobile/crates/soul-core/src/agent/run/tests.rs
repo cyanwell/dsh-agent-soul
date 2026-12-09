@@ -452,3 +452,61 @@ async fn ask_user_roundtrip() {
     let res = frames(&h).into_iter().find(|f| f.kind == "tool_result").unwrap();
     assert_eq!(res.str_field("content"), Some("用户选择了：茶"));
 }
+
+fn openai_profile(key: &str, window: u64, max_output: u64) -> Option<crate::agent::StepProfile> {
+    Some(crate::agent::StepProfile { key: key.into(), protocol: "openai".into(), context_window: window, max_output })
+}
+
+fn think_then_call(reasoning: &str, id: &str) -> Script {
+    Script::Reply {
+        reply: LlmReply { reasoning: reasoning.into(), tool_calls: vec![call(id, "list_dir", json!({"path": "."}))], ..Default::default() },
+        delay_ms: 0,
+    }
+}
+
+fn reasoning_contents(req: &crate::agent::LlmRequest) -> Vec<String> {
+    req.messages.iter().filter_map(|m| m.get("reasoning_content").and_then(Value::as_str).map(str::to_string)).collect()
+}
+
+/// FFI 8：轮内思考回传。带工具调用那一步的思考随后续步骤发回（openai 写作 reasoning_content），
+/// 只在本回合内存里：下一个回合不带，帧里也不多写字段。
+#[tokio::test]
+async fn in_turn_reasoning_is_passed_back_only_within_the_turn() {
+    let h = harness(ScriptedLlm::new([think_then_call("先看看目录", "c1"), think_then_call("再看一次", "c2"), Script::text("好了"), Script::text("新回合")]));
+    h.llm.set_profile(openai_profile("deepseek-official/deepseek-flash/high", 1_048_576, 4096));
+    h.lp.run(TurnInput::user(&h.sid, "看目录"), &io(&h), &CancellationToken::new()).await;
+    let reqs = h.llm.requests();
+    assert!(reasoning_contents(&reqs[0]).is_empty(), "第 1 步还没有可回传的");
+    assert_eq!(reasoning_contents(&reqs[1]), ["先看看目录"]);
+    assert_eq!(reasoning_contents(&reqs[2]), ["先看看目录", "再看一次"], "每一步的思考跟着各自的工具调用");
+    let tc_msg = reqs[2].messages.iter().find(|m| m.get("tool_calls").is_some()).unwrap();
+    assert_eq!(tc_msg["tool_calls"][0]["id"], "c1", "挂在带这个工具调用的 assistant 消息上");
+    h.lp.run(TurnInput::user(&h.sid, "再来"), &io(&h), &CancellationToken::new()).await;
+    assert!(reasoning_contents(&h.llm.requests()[3]).is_empty(), "新回合不带上一回合的思考");
+    assert!(frames(&h).iter().all(|f| !f.fields.contains_key("reasoning_content")), "不落盘");
+}
+
+/// 不是 openai 协议（期 C 之前）或者后端报不出当前模型：不回传。
+#[tokio::test]
+async fn reasoning_not_passed_back_without_openai_profile() {
+    for profile in [None, Some(crate::agent::StepProfile { key: "anthropic/x/high".into(), protocol: "anthropic".into(), context_window: 200_000, max_output: 4096 })] {
+        let h = harness(ScriptedLlm::new([think_then_call("想一想", "c1"), Script::text("好")]));
+        h.llm.set_profile(profile);
+        h.lp.run(TurnInput::user(&h.sid, "看"), &io(&h), &CancellationToken::new()).await;
+        assert!(reasoning_contents(&h.llm.requests()[1]).is_empty());
+    }
+}
+
+/// FFI 8：预算按当前模型窗口算，再和上下文上限取小；报不出模型时用上限。
+#[tokio::test]
+async fn budget_follows_model_window() {
+    let h = harness(ScriptedLlm::new([Script::text("一"), Script::text("二"), Script::text("三")]));
+    let r = h.lp.run(TurnInput::user(&h.sid, "a"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().budget_tokens, 40_000, "没有模型信息：用上限");
+    h.llm.set_profile(openai_profile("local/small", 8192, 8192));
+    let r = h.lp.run(TurnInput::user(&h.sid, "b"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().budget_tokens, 4096, "8K 小窗口");
+    h.llm.set_profile(openai_profile("deepseek-official/deepseek-flash/", 1_048_576, 4096));
+    let r = h.lp.run(TurnInput::user(&h.sid, "c"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().budget_tokens, 40_000, "大窗口被上限封住");
+}
