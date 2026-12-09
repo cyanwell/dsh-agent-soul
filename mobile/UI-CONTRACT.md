@@ -2,9 +2,9 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 7`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 8`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 58 个、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 68 个（含 FFI 8 新增的提示音 10 个）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -136,6 +136,26 @@
 | `autonomySettings(): AutonomySettings` | 同步 | | 默认关闭 |
 | `setAutonomy(AutonomySettings)` | 同步 | 抛 | 改完要调 `WorkScheduler.schedule` |
 | `exportBundle(): ExportReport` | suspend | 抛 | 扫到密钥时 `blocked` 非空、`path` 为空；否则由界面经 SAF 复制出去，再删掉缓存里那份 |
+
+### 1.7a 提示音与语音播报（FFI 8，主会话）
+
+对应电脑端「提示音与语音播报」面板（`src/notify/`）。该不该响由 Rust 判；播放由 `AgentSoulApp.notifier`（`engine/Notifier.kt`）做，界面不直接放声音。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `notifySettings(): NotifySettings` | 同步 | | 没配过就是默认值（同电脑端：音量 70、冷却 3 秒、需要操作 ≥3 秒、完成 ≥5 秒、默认提示音、引擎 `LOCAL`） |
+| `setNotifySettings(NotifySettings): NotifySettings` | 同步 | 抛 | 整份保存；有一项不合规报 `Invalid`，`field` 是点分字段名（如 `tts.api.baseUrl`、`done.text`），一项都不改。返回规整后的值（去空白、BreezeBlue 地址空了补默认、0..1 的数保留两位） |
+| `notifyStatus(): NotifyStatus` | 同步 | | `apiHasKey`、`breezeblueHasKey`，以及 `presets`（五种在线协议的一键模板） |
+| `setTtsKey(TtsEngine, key)` / `clearTtsKey(TtsEngine)` | 同步 | 抛 | 密钥进密钥柜（槽位 `tts:api`、`tts:breezeblue`），不进设置文件；`LOCAL` 报 `Invalid`。规则同 API Key：**不回显明文** |
+| `notifyTest(NotifyKind): NotifyCue` | 同步 | | 设置页「测试」。界面拿到后调 `notifier.test(kind)` 更省事（它自己会调这个再播放） |
+| `notifyChimeWav(NotifyKind): ByteArray` | 同步 | | 默认提示音（Rust 现算的 WAV） |
+| `notifySynthesize(text): ByteArray` | suspend | 抛 | 用当前的在线引擎合成一句（WAV / MP3 / OGG / FLAC）。`LOCAL` 报 `NotConfigured(TTS_LOCAL)`。设置页「立即试听」请用 `notifier.preview(text)`，它会按引擎分流并返回失败原因 |
+| `notifyTurnEnded(...)` / `notifyAttention(item)` | 同步 | | **只由 `Notifier` 调**，界面不要调 |
+
+- 枚举：`NotifyKind { ATTENTION, DONE }`、`SoundMode { CHIME, TTS }`、`TtsEngine { LOCAL, BREEZEBLUE, API }`、`TtsApiProvider { OPENAI, FISH, COSYVOICE, GPTSOVITS, DOUBAO }`、`TtsAudioFormat { WAV, MP3, AUTO }`。
+- `NotifySettings`：`enabled`、`volume`(0..100)、`cooldownSec`(0..3600)、`attention` / `done`（`NotifyEventSettings`：`enabled`、`minTurnSec`(0..86400)、`mode`、`text`(≤500 字；`mode = TTS` 时不能空)）、`includeAutonomy`（自主回合做完也响，默认关）、`tts`（`engine`、`local{voice, rate -10..10, volume 0..100}`、`breezeblue{baseUrl, voiceId, voiceIdEn, voiceIdJa, stability 0..1, similarityBoost 0..1, cleanMarkdown}`、`api{provider, baseUrl, model, voice, format}`）。
+- `notifier.localVoices(): List<Pair<名字, 语言标签>>`（suspend）给「本机语音」下拉用；空名字 = 系统默认。
+- **和电脑端有意不同**：没有 Edge 引擎（走非官方 WebSocket，先跳过）、没有常用语音库（phrase）、没有播放端选择（只有本机）、没有磁盘缓存；勿扰模式下不出声；ask_user / 审批的系统通知本身静音，声音只由 `Notifier` 放，免得响两声。
 
 ### 1.8 调试接口
 

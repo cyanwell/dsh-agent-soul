@@ -18,6 +18,7 @@ pub mod presets;
 pub mod probe;
 pub mod profile;
 pub mod sse;
+pub mod tts;
 pub mod usage;
 pub mod weburl;
 
