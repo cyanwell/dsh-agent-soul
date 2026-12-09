@@ -91,6 +91,8 @@ object Routes {
     const val ARK = "settings/ark"
     const val ABOUT = "settings/about"
     const val NOTIFY = "settings/notify"
+    const val DESKTOP_LINK = "settings/desktop"
+    const val DESKTOP_CHAT = "chat/desktop"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -111,6 +113,8 @@ private val SUB_TITLES = mapOf(
     Routes.ARK to "灵魂方舟",
     Routes.ABOUT to "关于与诊断",
     Routes.NOTIFY to "提示与语音",
+    Routes.DESKTOP_LINK to "连接电脑",
+    Routes.DESKTOP_CHAT to "电脑上的灵魂",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -211,7 +215,7 @@ private fun MainScaffold(vm: RootVm) {
             enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, 160)) },
             exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, 120)) },
         ) {
-            composable(Routes.CHAT) { ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }) }
+            composable(Routes.CHAT) { ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) }) }
             composable(Routes.STAGE) { StageScreen() }
             composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
             composable(Routes.EVENTS) { InboxScreen() }
@@ -221,6 +225,7 @@ private fun MainScaffold(vm: RootVm) {
                     onOpenAppearance = { nav.open(Routes.APPEARANCE) },
                     onOpenSoul = { nav.open(Routes.SOUL) },
                     onOpenNotify = { nav.open(Routes.NOTIFY) },
+                    onOpenDesktop = { nav.open(Routes.DESKTOP_LINK) },
                     onOpenArk = { nav.open(Routes.ARK) },
                     onOpenAbout = { nav.open(Routes.ABOUT) },
                     onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
@@ -234,6 +239,8 @@ private fun MainScaffold(vm: RootVm) {
             composable(Routes.ARK) { ArkScreen() }
             composable(Routes.ABOUT) { AboutScreen() }
             composable(Routes.NOTIFY) { dev.agentsoul.mobile.ui.settings.NotifyScreen() }
+            composable(Routes.DESKTOP_LINK) { dev.agentsoul.mobile.ui.desktop.DesktopLinkScreen() }
+            composable(Routes.DESKTOP_CHAT) { dev.agentsoul.mobile.ui.desktop.DesktopChatScreen() }
         }
     }
 }

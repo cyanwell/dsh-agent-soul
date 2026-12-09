@@ -99,7 +99,7 @@ import kotlinx.coroutines.launch
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), onOpenModels: () -> Unit = {}) {
+fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), onOpenModels: () -> Unit = {}, onOpenDesktop: () -> Unit = {}) {
     val ui by vm.ui.collectAsStateWithLifecycle()
     val turn by vm.turn.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
@@ -145,6 +145,10 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     onArchive = { vm.archive(it) },
                     onRestore = { vm.restore(it) },
                     onDelete = { confirmDelete = it },
+                    onOpenDesktop = {
+                        scope.launch { drawer.close() }
+                        onOpenDesktop()
+                    },
                 )
             }
         },
@@ -583,10 +587,12 @@ private fun SessionDrawer(
     onArchive: (String) -> Unit,
     onRestore: (String) -> Unit,
     onDelete: (String) -> Unit,
+    onOpenDesktop: () -> Unit = {},
 ) {
     val p = Soul.palette
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val store = remember { SessionPrefs.get(ctx) }
+    val desktop by dev.agentsoul.mobile.ui.desktop.DesktopLinkState.status.collectAsStateWithLifecycle()
     val meta by store.state.collectAsStateWithLifecycle()
     var q by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
@@ -602,6 +608,27 @@ private fun SessionDrawer(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("会话", style = Soul.type.title, modifier = Modifier.weight(1f))
             Button(onClick = onNew, modifier = Modifier.testTag("drawer_new_session")) { Text("+ 新会话") }
+        }
+        // 配对了电脑才出现：电脑上的会话，和手机本地的会话分开、标清楚
+        (desktop as? dev.agentsoul.mobile.ui.desktop.LinkStatus.Paired)?.let { d ->
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
+                    .background(mix(p.surface2, p.accentWarm, 0.16f))
+                    .clickable(onClick = onOpenDesktop)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("drawer_desktop"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SemanticBadge("电脑", p.accentWarm)
+                Column(Modifier.weight(1f)) {
+                    Text("电脑上的灵魂", style = Soul.type.body.copy(fontWeight = FontWeight.Bold))
+                    Text("电脑当前会话 · ${d.address}", style = Soul.type.micro)
+                }
+            }
         }
         OutlinedTextField(
             value = q,
