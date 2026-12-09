@@ -5,7 +5,8 @@
 //! cargo test -p soul-llm --test live_deepseek -- --ignored --nocapture
 //! ```
 //!
-//! 可选 `SOUL_TEST_DEEPSEEK_MODEL`（默认 deepseek-chat）。key 不打印、不落盘。
+//! 可选 `SOUL_TEST_DEEPSEEK_MODEL`（默认 deepseek-chat）、`SOUL_TEST_DEEPSEEK_BASE`（默认官方 https://api.deepseek.com；
+//! 走 OpenAI 兼容中转站时填到 `/v1` 为止，比如 `https://relay.example.com/v1`）。key 不打印、不落盘。
 //! 会把这次的原始流录到 `target/tmp/live/deepseek-stream.sse`（流里没有 key），以后可以做成解析测试的样本。
 
 mod mock;
@@ -29,12 +30,14 @@ use zeroize::Zeroizing;
 async fn live_deepseek() {
     let key = Zeroizing::new(std::env::var("SOUL_TEST_DEEPSEEK_KEY").expect("先在当前终端设置环境变量 SOUL_TEST_DEEPSEEK_KEY"));
     let model = std::env::var("SOUL_TEST_DEEPSEEK_MODEL").unwrap_or_else(|_| "deepseek-chat".into());
+    let base = std::env::var("SOUL_TEST_DEEPSEEK_BASE").ok().map(|s| s.trim().trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "https://api.deepseek.com".into());
+    println!("endpoint：{base}");
     let cancel = CancellationToken::new();
 
     // 1. 探测模型清单
     let resolver = Resolver::new(std::sync::Arc::new(soul_llm::http::SystemLookup), Some(probe_guard));
     let probe_http = Http::new(soul_llm::tls_client_config().unwrap(), resolver.clone(), Timeouts::default());
-    let req = ProbeRequest { protocol: "openai".into(), base_url: "https://api.deepseek.com".into(), api_key: Some(key.clone()), provider: None };
+    let req = ProbeRequest { protocol: "openai".into(), base_url: base.clone(), api_key: Some(key.clone()), provider: None };
     let mut never = |_: &str| -> Result<Option<SavedKey>, LlmError> { Ok(None) };
     let out = probe_models(&probe_http, &resolver, &req, &mut never, &cancel).await.unwrap();
     match &out {
@@ -44,7 +47,7 @@ async fn live_deepseek() {
 
     // 2. 流式对话（思考关闭），文字不为空、用量记到了
     let keys = MapKeys::with(&[("keystore:deepseek-official", key.as_str())]);
-    let cli = client("https://api.deepseek.com", "deepseek-official", &model, true, keys, Timeouts::default());
+    let cli = client(&base, "deepseek-official", &model, true, keys, Timeouts::default());
     let chat = ChatRequest { messages: vec![json!({"role": "user", "content": "用一句话打个招呼。"})], ..Default::default() };
     let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(64), ..Default::default() };
     let t0 = Instant::now();
@@ -63,7 +66,7 @@ async fn live_deepseek() {
     auth.set_sensitive(true);
     let headers = vec![(CONTENT_TYPE, HeaderValue::from_static("application/json")), (AUTHORIZATION, auth)];
     let mut sent = mock::http(Timeouts::default())
-        .send(Method::POST, "https://api.deepseek.com/chat/completions", headers, Bytes::from(body.to_string()), &cancel)
+        .send(Method::POST, &format!("{base}/chat/completions"), headers, Bytes::from(body.to_string()), &cancel)
         .await
         .unwrap();
     assert!(sent.ok(), "HTTP {}", sent.status);
