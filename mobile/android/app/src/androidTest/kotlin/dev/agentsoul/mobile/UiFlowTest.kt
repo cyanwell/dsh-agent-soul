@@ -406,6 +406,26 @@ class UiFlowTest {
         waitText("mock-ui / m")
     }
 
+    /** 对话区：助手回复按 Markdown 渲染（代码块带「复制代码」、表格），工具调用折成一组、点开能看到每一行。 */
+    @Test
+    fun k_markdownAndToolGroup() {
+        ensureOnboarded()
+        llm.tool("k1", "ask_user", JSONObject().put("question", "选哪个？").put("options", JSONArray().put("左").put("右")))
+        llm.text("看代码：\n```kotlin\nval x = 1\n```\n\n| 名 | 数 |\n|---|---|\n| a | 1 |\n\n**完成**")
+        send("给我看看渲染")
+        waitTag("ask_option_1")
+        rule.onNodeWithTag("ask_option_1").performClick()
+        waitTag("md_code_block")
+        waitText("复制代码")
+        waitTag("md_table")
+        waitText("完成")
+        // 工具调用折成一组：默认折叠，点开出现逐行
+        waitTag("tool_group")
+        rule.onAllNodes(hasTestTag("tool_group_toggle")).onFirst().performClick()
+        waitTag("tool_row")
+        waitText("ask_user")
+    }
+
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
 
     /** 输入框里现在的内容（不是标签文字）。 */

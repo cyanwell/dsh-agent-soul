@@ -29,6 +29,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+/** 一页帧数和最多保留的帧数（电脑端分页上限 300 → 2000）。 */
+private const val PAGE = 100
+private const val MAX_FRAMES = 2000
+
 /** 选好、还没发出去的一张图。 */
 data class PendingImage(val mediaType: String, val bytes: ByteArray, val name: String)
 
@@ -94,7 +98,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun open(engine: SoulEngine, sid: String) {
         val sessions = engine.listSessions(SessionFilter(archived = false))
         _ui.update { it.copy(archived = engine.listSessions(SessionFilter(archived = true))) }
-        val page = engine.frames(sid, null, 100u)
+        // 同一个会话刷新时，保留已经往前翻过的历史（最多 2000 帧）；换会话从最近 100 帧开始
+        val limit = if (_ui.value.current == sid) maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES) else PAGE
+        val page = engine.frames(sid, null, limit.toUInt())
         val pending = engine.pendingResolutions().firstOrNull { it.sessionId == sid }
         _ui.update {
             it.copy(
@@ -142,6 +148,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() = io { engine -> _ui.value.current?.let { open(engine, it) } }
 
+    /** 往前翻一页（电脑端「加载更早历史」，workspace/mod.rs:3845-3880）。 */
+    fun loadEarlier() = io { engine ->
+        val u = _ui.value
+        val sid = u.current ?: return@io
+        val first = u.frames.firstOrNull()?.seq ?: return@io
+        if (!u.hasMore || u.frames.size >= MAX_FRAMES) return@io
+        val page = engine.frames(sid, first, PAGE.toUInt())
+        _ui.update { cur ->
+            if (cur.current != sid) cur else cur.copy(frames = page.frames + cur.frames.filter { f -> page.frames.none { it.seq == f.seq } }, hasMore = page.hasMore)
+        }
+    }
+
     fun select(sid: String) = io { engine -> open(engine, sid) }
 
     fun newSession() = io { engine -> open(engine, engine.createSession(null).sessionId) }
@@ -163,8 +181,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val h = engine.startTurn(sid, UserInput(t, imgs), s)
             _ui.update { it.copy(pending = null, error = null, images = emptyList()) }
             follow(s, h)
-            // 用户消息已经落盘：先刷出来
-            val page = engine.frames(sid, null, 100u)
+            // 用户消息已经落盘：先刷出来（保留往前翻过的历史）
+            val limit = maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES)
+            val page = engine.frames(sid, null, limit.toUInt())
             _ui.update { it.copy(frames = page.frames, hasMore = page.hasMore) }
         }
     }
