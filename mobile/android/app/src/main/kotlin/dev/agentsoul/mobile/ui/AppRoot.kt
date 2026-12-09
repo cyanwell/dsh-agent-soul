@@ -106,6 +106,7 @@ object Routes {
     const val DESKTOP_LINK = "settings/desktop"
     const val DESKTOP_CHAT = "chat/desktop"
     const val FEEDBACK = "settings/feedback"
+    const val MEMSYNC = "settings/memsync"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -129,6 +130,7 @@ private val SUB_TITLES = mapOf(
     Routes.DESKTOP_LINK to "连接电脑",
     Routes.DESKTOP_CHAT to "电脑上的灵魂",
     Routes.FEEDBACK to "反馈 / 提 Issue",
+    Routes.MEMSYNC to "记忆同步",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -247,6 +249,7 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
                     onOpenNotify = { nav.open(Routes.NOTIFY) },
                     onOpenDesktop = { nav.open(Routes.DESKTOP_LINK) },
                     onOpenFeedback = { nav.open(Routes.FEEDBACK) },
+                    onOpenMemSync = { nav.open(Routes.MEMSYNC) },
                     onOpenArk = { nav.open(Routes.ARK) },
                     onOpenAbout = { nav.open(Routes.ABOUT) },
                     onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
@@ -263,6 +266,7 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
             composable(Routes.DESKTOP_LINK) { dev.agentsoul.mobile.ui.desktop.DesktopLinkScreen() }
             composable(Routes.DESKTOP_CHAT) { dev.agentsoul.mobile.ui.desktop.DesktopChatScreen() }
             composable(Routes.FEEDBACK) { dev.agentsoul.mobile.ui.feedback.FeedbackScreen() }
+            composable(Routes.MEMSYNC) { dev.agentsoul.mobile.ui.memsync.MemorySyncScreen(onOpenLink = { nav.open(Routes.DESKTOP_LINK) }) }
         }
     }
 }

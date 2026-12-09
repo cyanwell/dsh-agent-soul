@@ -233,6 +233,7 @@ fun SettingsScreen(
     onOpenNotify: () -> Unit = {},
     onOpenDesktop: () -> Unit = {},
     onOpenFeedback: () -> Unit = {},
+    onOpenMemSync: () -> Unit = {},
     onOpenArk: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
@@ -285,6 +286,7 @@ fun SettingsScreen(
         GroupLabel("连接")
         Section("") {
             EntryRow("连接电脑", "局域网配对电脑端，在手机上看电脑当前会话、给它发消息", "open_desktop", onOpenDesktop)
+            EntryRow("记忆同步", "和电脑交换账本里的事实、得、失、搁置；两边各是一个灵魂", "open_memsync", onOpenMemSync)
         }
 
         GroupLabel("数据")
