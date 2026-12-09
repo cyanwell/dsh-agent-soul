@@ -123,6 +123,8 @@ export function createSessionBridge({
         triggerKind: outreach.triggerKind || '',
         appCategory: outreach.appCategory || '',
         matchedRuleId: outreach.matchedRuleId || null,
+        selectedEmotion: outreach.selectedEmotion || null,
+        selectedCluster: outreach.selectedCluster || null,
         runId: outreach.runId || null,
         invitationId: outreach.invitationId || null,
       });

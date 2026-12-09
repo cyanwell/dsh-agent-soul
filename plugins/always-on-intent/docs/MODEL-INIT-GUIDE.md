@@ -1,4 +1,4 @@
-# 常驻主动意图状态机 v2.4 · 模型协作与开放探针手册
+# 常驻主动意图状态机 v2.5 · 模型协作、情绪联动与开放探针手册
 
 > 适用对象：负责 `JUDGING`（快速判断）、`EXPANDING`（展开帮忙）和 `SM-C 12h AUDIT`（规则与触发点审计）的大模型。
 
@@ -36,3 +36,27 @@
    - `ruleOps`（`add`/`update`）必须填写清晰中文 `title`、`domain`、`rationale`、`evidenceRunIds`。
    - 通用场景优先用 `triggerKind` + `appCategory` + `signalTags`，避免过拟合单一 `targetApps`。
    - 单次偶发 `reject`/`timeout` 不必立刻删规则；仅在持续负反馈（`harmful >= 2` 且 `harmful > helpful`）时先调大 `cooldownMultiplier` 或柔化层级。
+
+---
+
+## 三、情绪引擎协同纪律（v2.5 新增）
+
+当情绪引擎处于开启状态时，状态机会在 `JUDGING` 与 `SM-C AUDIT` 中注入校准后的情绪参数与反馈遥测：
+
+1. **5 组正交语用情绪簇（防同义簇扎堆）**：
+   - `C_WARM`（温和陈述）：`warm`、`neutral`
+   - `C_TEASE`（调侃吐槽）：`tease`、`pout`
+   - `C_CURIOUS`（明快轻问）：`curious`、`happy`
+   - `C_ANALYTIC`（冷静排障）：`think`、`shock`
+   - `C_SOFT_QUIET`（轻柔留白）：`shy`、`sleepy`
+2. **`SM-C AUDIT` 逐规则情绪池分配规则（顶层字段 `"ruleEmotionPools"`）**：
+   - 为每条未锁定的活跃非静默规则输出 1~3 个情绪及权重（`{ "emotion": "...", "weight": 0.1..1.0 }`），**严禁同簇重复配对**。
+   - **严格尊重用户情绪档案权重**：若用户档案抬高了 `tease / pout / happy / shy / shock` 等高灵敏度情绪并收敛了 `warm / sleepy`，生活陪伴规则的主权重应主动向高灵敏度情绪倾斜，而非一律回落到 `warm`。
+   - **严禁覆盖锁定池**：`lockedRuleEmotionPoolIds` 内的规则为用户手工锁定，不得修改。
+   - **工程与紧急告警护栏**：
+     - 紧急告警（`sensor:gpu_vram_high`、`error_dialog` 等）**只允许** `think` / `shock` / `neutral`（严禁 `curious` 及闲聊情绪）。
+     - 探索型任务（`github_long`、`stuck_bounce`）在严格工程门槛下仅允许 `think` / `shock` / `curious` / `neutral`。
+   - 结合 `byRuleEmotionFeedback`（按规则×情绪统计的 `hits / helpful / harmful`）保留正反馈情绪、淘汰负反馈情绪。
+3. **`JUDGING` 单情绪执行纪律**：
+   - 状态机已通过双轴 `antiRepeatDecay`（全局最近 2 次 + 同规则上次情绪）为本次事件挑好唯一一个 `selectedEmotion`、`expressionIntensity` 与 `pragmaticPosture`。
+   - 决定非静默发言时，用 15~28 字自然短句鲜明体现该姿态与表达张力，**绝不在正文自报情绪标签名**，且绝不违反用户画像底线（如严禁催睡）。

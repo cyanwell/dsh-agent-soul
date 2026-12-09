@@ -1,8 +1,8 @@
 {
   "id": "always-on-intent",
-  "name": "常驻主动意图状态机（v2.4 · 开放探针与多模型策略）",
-  "version": "2.4.0",
-  "description": "面向常驻型 Agent 的确定性事件触发状态机插件：全量接入 Soul 已配置模型并按环节分设模型/思考/maxTokens策略、首次触发自动在 Soul 新建真会话作为默认交互出口、开放 data/sensors 外挂探针目录、支持 AI 加速迭代与手动直配可选冷启动，以及无上限显性失败 SM-C 审计。",
+  "name": "常驻主动意图状态机（v2.5 · 情绪引擎联动与多模型策略）",
+  "version": "2.5.0",
+  "description": "面向常驻型 Agent 的确定性事件触发状态机插件：内置可随时维护的情绪引擎（历史语料校准倾向系数、最终情绪参数与逐规则情绪池联动 SM-C 审计及双轴防复读）、全量接入 Soul 已配置模型按环节分设策略、首次触发自动在 Soul 新建真会话，以及开放 data/sensors 外挂探针目录。",
   "category": "companion",
   "main": "index.mjs",
   "spc": "1.0",

@@ -1,18 +1,23 @@
-# 审包说明：`always-on-intent` v2.4.0（常驻主动意图状态机一等原生插件）
+# 审包说明：`always-on-intent` v2.5.0（常驻主动意图状态机一等原生插件）
 
-> 面向代码评审与合入 `v4main` 审包人员的结构化核查说明。
+> 面向代码评审与合入 `v4main` 审包人员的结构化核查说明。本次 v2.5.0 增量提交在 v2.4.0 基础上完整并入**可随时维护的情绪引擎联动闭环**，依然保持零核心仓侵入。
 
 ---
 
-## 一、本次提交改动范围（零核心侵入）
+## 一、改动范围（零核心侵入）
 
-本次提交严格遵循一等原生插件子系统边界，核心仓仅改动 1 行注册白名单，其余全部收敛在独立插件目录与单测文件内：
+本次 v2.5.0 增量**未新增任何核心仓改动**（仅沿用 v2.4.0 已在 `src/plugins/index.mjs` 登记的 1 行白名单），全部改动收敛在独立插件目录与单测文件内：
 
 | 路径 | 改动性质 | 说明 |
 | --- | --- | --- |
-| `src/plugins/index.mjs` | 1 行增量 | 在 `FIRST_CLASS_REPO_PLUGIN_IDS` 追加 `'always-on-intent'` |
-| `plugins/always-on-intent/` | 新增插件 | 完整的一等原生插件目录（清单、入口、编排器、模型策略、真会话桥接、开放探针、纯 Node 兼容引擎、Rust 引擎源码、Web 工作台、文档） |
-| `test/always-on-intent.test.mjs` | 新增测试 | 端到端自动化验证（HPA v1.2 契约、PluginHost 挂载、模型全量同步与 DeepSeek 官 Key 默认、首次触发自动建真会话、显性报错、开放外挂探针、安全鉴权） |
+| `src/plugins/index.mjs` | 保持（v2.4.0 已加 1 行） | `FIRST_CLASS_REPO_PLUGIN_IDS` 已包含 `'always-on-intent'` |
+| `plugins/always-on-intent/lib/emotion-engine.mjs` | **v2.5.0 新增** | 零外部依赖的情绪引擎：历史会话语料校准（初始倾向预设 + 分情绪锁定覆盖）、最终参数安全钳位与 `emotion-profile.json` 互通、5 正交语用簇去重、双轴防复读采样、紧急告警护栏、逐规则情绪池维护与锁定保护 |
+| `plugins/always-on-intent/lib/orchestrator.mjs` | v2.5.0 联动 | `JUDGING` 静态性格锚点 + 单情绪执行指令注入；`FEEDBACK` 按 `(ruleId, emotion)` 记账；`SM-C AUDIT` 输出 `ruleEmotionPools` 并在提交 Rust/JS 严格校验前剥离，提交成功后自动过护栏落盘 |
+| `plugins/always-on-intent/lib/session-bridge.mjs` | v2.5.0 增量 | 真会话 `assistant` 帧元数据补充 `selectedEmotion` / `selectedCluster` |
+| `plugins/always-on-intent/index.mjs` & `plugin.json` | v2.5.0 增量 | 升版至 `2.5.0`，新增 8 条 `/emotion*` 双形态（PluginHost + HPA DTO）路由与 1 个带 Harness `digest` 的 Agent 工具 `always_on_emotion_config` |
+| `plugins/always-on-intent/ui/panel.html` | v2.5.0 增量 | 新增独立「情绪引擎（可维护）」标签页（初始化倾向校准 + 最终参数微调 + 逐规则情绪池编辑/锁定）及规则卡内联情绪标签与快捷「配情绪」入口 |
+| `plugins/always-on-intent/docs/*` | v2.5.0 同步 | 同步更新用户指南、模型手册、AI 冷启动手册与本审包说明 |
+| `test/always-on-intent.test.mjs` | v2.5.0 扩充 | 新增情绪引擎校准、参数钳位导入导出、5 簇护栏与紧急告警拦截、双轴防复读、锁定防审计覆盖、端到端 `JUDGING + AUDIT` 联动与 HPA 工具/路由测试 |
 
 **二进制与隐私洁净承诺**：
 - 仓库内 **不包含任何 `.exe` / `target/` / 用户 `data/` / `config.json` / 个人密钥或本机私密路径**。
@@ -40,16 +45,28 @@
 - 后续主动搭话复用同一绑定会话；`<runtime_tail>` 与 60s PostWatch 自动挂载在该绑定会话上（零 KV 缓存破坏）。
 - 工作台支持随时「立即开启新会话（保留规则书与画像）」、「清空绑定（下次触发自动新建）」及「绑定已有会话 ID」。
 
-### 3. HPA v1.2 插件规范与 `v4main` 双宿主兼容
+### 3. 可随时维护的情绪引擎与状态机闭环（v2.5.0 新增）
+- **源码**：`plugins/always-on-intent/lib/emotion-engine.mjs`、`lib/orchestrator.mjs`、`ui/panel.html`
+- **全链路透明可维护**：
+  1. **初始化倾向系数**：支持 5 档倾向预设（`balanced / lively / gentle / tsundere / calm`）+ 9 类情绪独立锁定覆盖（`0.30~2.00`）+ 采样上限与单情绪过热阻尼开关，只读尾部采样本机 `data/sessions/*/index.jsonl`（不整文件读入内存），输出透明 Before/After 校准报告。
+  2. **最终情绪参数**：100% 兼容桌宠原生 `EmotionTuningProfile`（`emotion-profile.json`），全部 9 项灵敏度与 8 项门槛/张力/衰减参数实时可调且自动边界钳位，支持导入/导出 JSON 与桌宠互通。
+  3. **逐规则情绪策略**：每条非静默规则的情绪池由 SM-C 12h 审计结合用户参数与分情绪反馈演化，支持用户在工作台手工编辑并加锁（`locked: true` 永不被审计覆盖）。
+- **四道运行与审计护栏**：
+  - 5 正交语用簇去重（单规则最多 3 项且严格跨簇，杜绝同义情绪扎堆）；
+  - 双轴 `antiRepeatDecay`（同时对全局最近 2 次与单规则上次情绪降权，大幅抑制同场景复读）；
+  - 紧急工程告警硬隔离（`sensor:gpu_vram_high` / `error_dialog` 等仅允许 `think / shock / neutral`，拦截 `curious` 及闲聊情绪）；
+  - 提交 `commit_audit` 前剥离 `ruleEmotionPools`，确保 Rust/JS 确定性引擎严格 Schema 零破坏、向后完全兼容。
+
+### 4. HPA v1.2 插件规范与 `v4main` 双宿主兼容
 - **清单**：`plugins/always-on-intent/plugin.json`
   - 完整声明 `spc: "1.0"`、`ns: "standard"`、`isolation: "inline"`、`optional: ["service:llm", "service:store"]`、`capabilities: ["tool", "mcp", "route", "service", "timer"]`（全部使用单数标准名）。
   - 声明与实际注册 100% 一致，`verifyDeclarations` 0 警告，状态稳定进入 `active`（不降级）。
-- **激活性能**：`activate()` 耗时 `< 50ms`（远低于 HPA 5s `PLUGIN_ACTIVATE_TIMEOUT`），环境探针与画像冷启动同步均在激活后异步后台执行。
+- **激活性能**：`activate()` 耗时 `< 50ms`（远低于 HPA 5s `PLUGIN_ACTIVATE_TIMEOUT`），情绪状态仅同步读 1 个轻量 JSON，重计算校准仅按需触发。
 - **双路防冲突**：`dev` 分支 `core-entry.mjs` 会在同进程先后以 `PluginHost` 与 HPA 影子运行时激活一等原生插件；`index.mjs` 内置按 `pluginDataDir` 键控的单例运行池与引用计数，避免双进程争抢 `engine.lock` 或在仓库内写临时文件。
 - **路由双形态**：同一 `httpHandler` 同时兼容 `PluginHost` 的 `(req, res, routeCtx)`（含 HTML 面板、SSE、回环校验与 `token.txt` 写鉴权）和 HPA `http.mjs` 的纯 DTO `(payload)` 模式。
-- **工具摘要协议与去重**：全部 5 个 Agent 工具携带 Harness `digest` 元数据；只读 MCP 探针采用独立名 `always_on_intent_snapshot`，避免 HPA `legacyBridge` 报 `TOOL_ALREADY_EXISTS`。
+- **工具摘要协议与去重**：全部 6 个 Agent 工具（含新增 `always_on_emotion_config`）均携带 Harness `digest` 元数据；只读 MCP 探针采用独立名 `always_on_intent_snapshot`，避免 HPA `legacyBridge` 报 `TOOL_ALREADY_EXISTS`。
 
-### 4. 安全与容错硬底线
+### 5. 安全与容错硬底线
 - **安全与隐私**：
   - 仅监听本机回环（非回环返回 `403`）；磁盘存在 `token.txt` 时全部写路由强制 `timingSafeEqual` 校验 `x-soul-token`，`/ui` 仿 `dejavu/lib/http.mjs` 仅在本机回环注入 `window.__SOUL_TOKEN`。
   - 零截屏、零键录、零敏感内容落盘；未受信窗口标题经随机 Nonce 隔离包装与正则脱敏；错误日志自动擦除 `sk-...` / `Bearer ...`。
@@ -101,6 +118,7 @@ plugins/always-on-intent/
 │   ├── model-policy.mjs         # Soul 全量模型枚举、DeepSeek 官 Key 默认、分环节调用（含无上限 OpenAI 路径）
 │   ├── session-bridge.mjs       # 首次触发自动在 Soul 新建真会话与轮换/绑定桥接
 │   ├── orchestrator.mjs         # 状态机编排、无状态 JUDGING、EXPANDING、SM-C 审计与 <runtime_tail>
+│   ├── emotion-engine.mjs       # v2.5 情绪引擎：历史语料校准、参数管理、5 簇护栏、双轴防复读与逐规则情绪池
 │   ├── rust-client.mjs          # Rust 原生引擎管理 + 自动降级 JS 兼容引擎
 │   ├── js-engine-fallback.mjs   # 零依赖纯 Node 协议兼容引擎（支持未编译环境与 CI）
 │   ├── env-probe.mjs            # 跨平台环境探针 + data/sensors/ 开放外挂扫描与首次示例引导

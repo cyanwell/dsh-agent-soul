@@ -1,4 +1,4 @@
-# 常驻主动意图状态机 · AI 引导冷启动操作手册（v2.4）
+# 常驻主动意图状态机 · AI 引导冷启动操作手册（v2.5）
 
 > **适用对象**：用户的个人 AI 助手（运行在 AgentSoul、Antigravity、Claude Code 或任意兼容 MCP/HTTP 的宿主）。  
 > **目标**：引导用户以**完全可选**的方式完成常驻型 Agent 的冷启动——支持**「AI 加速迭代」**、**「手动直接编写规则」**和**「48 小时静默观察」**三条路径，全流程用户可审、可改、可随时叫停。
@@ -67,6 +67,20 @@
 
 ---
 
+## 三之二、阶段二附（可选）：情绪引擎同步初始化与校准
+
+若用户希望主动搭话拥有鲜明、贴合个人偏好的情绪色彩，可在规则冷启动前先和用户确认情绪引擎配置（若用户想保持最简无情绪模式，调 `POST /emotion/toggle` 传 `{"enabled":false}` 即可）：
+
+1. **选择初始性格倾向与锁定倍率**：
+   - 询问用户偏好的基础基调（`balanced` 均衡自然 / `lively` 活泼外向 / `gentle` 温柔治愈 / `tsundere` 灵动傲娇 / `calm` 沉静克制），以及是否想单独拉高或压低某些情绪（如调高 `tease`/`happy`/`shy`、压低 `warm`）。
+   - 调用 `POST /api/p/always-on-intent/emotion/calibrate`（传入 `biasPreset`、`sensitivityOverrides`、`sampleLimit`），基于本机 Soul 历史会话自动完成语料诊断与校准，并把 Before/After 诊断结果讲给用户确认。
+   - 若用户已有桌宠原生校准导出的 `emotion-profile.json`，也可直接调 `POST /api/p/always-on-intent/emotion/profile` 传 `{"importProfile": {...}}` 导入。
+2. **与加速迭代或手动规则协同**：
+   - 走**路径 A（加速迭代）**时，开启情绪引擎联合跑 3~4 轮，SM-C 审计会自动把校准后的情绪参数转化为每条规则的跨簇情绪池；验收后随规则一并交付用户审定。
+   - 走**路径 B（手动直配）**时，用户可直接用默认派生池，或在工作台「情绪引擎」页 / `POST /emotion/rule-pool/upsert` 为单条规则指定 1~3 个情绪并加锁（`locked: true`）。
+
+---
+
 ## 四、阶段三（路径 A 专属）：设计并执行加速迭代实验产出初始化规则
 
 ### 4.1 必须遵循的「Level 1 中随机性」实证配方
@@ -127,6 +141,13 @@
 | 启停单个外挂探针 | `POST /sensor-registry/toggle` | `{"sensorKey":"...","enabled":true}` |
 | 新增或启用自定义触发点 | `POST /trigger/upsert` | `{"id":"trg_...","source":"model_watch","kind":"sensor:...","target":"...","cooldownSec":900,"status":"ACTIVE","label":"...","domain":"task|life|mixed","sensorKey":"..."}` |
 | 新增或编辑规则 | `POST /rule/upsert` | `{"rule":{"id":"rb_...","title":"...","domain":"...","rationale":"...","priority":60,"pinned":false,"when":{...},"then":{...}}}` |
+| 读取情绪引擎状态（倾向/参数/逐规则池） | `GET /emotion` | — |
+| 启停情绪引擎 | `POST /emotion/toggle` | `{"enabled":true}` |
+| 保存初始化倾向系数配置 | `POST /emotion/calibration-config` | `{"biasPreset":"tsundere","sensitivityOverrides":{"tease":1.8},"sampleLimit":120,"autoDampDominant":true}` |
+| 按本机 Soul 历史语料一键校准情绪参数 | `POST /emotion/calibrate` | `{"biasPreset":"...","sensitivityOverrides":{...},"sampleLimit":120}` |
+| 手动微调最终情绪参数 / 套用预设 / 导入 JSON | `POST /emotion/profile` | `{"emotionSensitivities":{...},"baseTriggerThreshold":0.35,...}` 或 `{"applyPreset":"lively"}` 或 `{"importProfile":{...}}` |
+| 编辑或锁定单条规则的情绪策略 | `POST /emotion/rule-pool/upsert` | `{"ruleId":"rb_...","items":[{"emotion":"tease","weight":0.5},{"emotion":"happy","weight":0.3}],"locked":true}` |
+| 锁定 / 解锁 / 重置单条规则情绪池 | `POST /emotion/rule-pool/toggle-lock` · `/reset` | `{"ruleId":"rb_...","locked":true}` / `{"ruleId":"rb_..."}` |
 | 发送单条沙盒信号测试 | `POST /signal` | `{"triggerKind":"...","appName":"...","appCategory":"...","domain":"...","signalTags":[...],"rhythm":"...","dwellSec":300,"timeBucket":"evening","untrustedTitle":"..."}` |
 | 立即触发一次 SM-C 审计 | `POST /audit` | `{"force":true}` |
 | 启停实时桌面感知或切换交互出口 | `POST /sensor` | `{"enabled":false,"deliveryMode":"soul_session|workbench_only"}` |

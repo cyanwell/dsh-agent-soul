@@ -305,6 +305,13 @@ export function createJsEngineFallback({ dataDir, intervalHours = 12 }) {
               when: { triggerKind: ['leisure_steady'], appCategory: ['video', 'music'], targetApps: [], signalTags: [], rhythm: ['steady', 'scrolling_review'], minDwellSec: 300, timeBucket: [] },
               then: { outreach: 'OUT_AMBIENT', tonePreset: 'playful_brief', cooldownMultiplier: 1.0 },
             });
+            rules.push({
+              id: 'rb_init_wrap_ambient_l1', owner: 'model', pinned: false, enabled: true, priority: 40,
+              title: '长任务收尾时发温和简短问候', domain: 'mixed', rationale: '长工作段告一段落时发 L1 轻气泡，不催休息也不强行总结',
+              createdAtMs: nowMs, hitCount: 0, helpfulCount: 0, harmfulCount: 0, evidenceRunIds: ['init_balanced'],
+              when: { triggerKind: ['session_wrap'], appCategory: [], targetApps: [], signalTags: [], rhythm: [], minDwellSec: null, timeBucket: [] },
+              then: { outreach: 'OUT_AMBIENT', tonePreset: 'gentle_short', cooldownMultiplier: 1.0 },
+            });
           }
         }
         rulebook.version += 1;

@@ -27,6 +27,7 @@ import { createProfileSync } from './lib/profile-sync.mjs';
 import { createEnvProbe } from './lib/env-probe.mjs';
 import { createDesktopSensor } from './lib/desktop-sensor.mjs';
 import { createDropInSensorRunner } from './lib/sensor-runner.mjs';
+import { createEmotionEngine } from './lib/emotion-engine.mjs';
 import { createAlwaysOnOrchestrator } from './lib/orchestrator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -36,9 +37,9 @@ const runtimePool = globalThis[RUNTIME_POOL_SYM] || (globalThis[RUNTIME_POOL_SYM
 
 export const meta = {
   id: 'always-on-intent',
-  name: '常驻主动意图状态机（v2.4 · 开放探针与多模型策略）',
-  version: '2.4.0',
-  description: '确定性事件触发状态机插件：全量接入 Soul 模型按环节分设策略、首次触发自动新建 Soul 真会话、开放外挂探针与无上限显性失败审计',
+  name: '常驻主动意图状态机（v2.5 · 情绪引擎联动与多模型策略）',
+  version: '2.5.0',
+  description: '确定性事件触发状态机插件：内置可随时维护的情绪引擎（历史校准/参数微调/逐规则情绪池与审计联动）、全量接入 Soul 模型按环节分设策略、首次触发自动新建 Soul 真会话、开放外挂探针与无上限显性失败审计',
   license: 'MIT',
   ui: {
     webUrl: '/api/p/always-on-intent/ui',
@@ -194,6 +195,7 @@ function acquireRuntime(ctx, log) {
   });
 
   const envProbe = createEnvProbe({ dataDir, pluginDataDir, builtinSensorsDir, log });
+  const emotionEngine = createEmotionEngine({ pluginDataDir, dataDir, log });
 
   let orchestrator = null;
   let dropInRunner = null;
@@ -223,6 +225,7 @@ function acquireRuntime(ctx, log) {
     rust,
     profileSync,
     envProbe,
+    emotionEngine,
     sensor,
     pluginDataDir,
     getLlm: () => (typeof ctx.getService === 'function' ? ctx.getService('llm') : null),
@@ -268,6 +271,7 @@ function acquireRuntime(ctx, log) {
     rust,
     profileSync,
     envProbe,
+    emotionEngine,
     sensor,
     dropInRunner,
     orchestrator,
@@ -301,7 +305,7 @@ export async function activate(ctx) {
   };
   const isHpaLegacy = Boolean(ctx.meta && ctx.meta.legacy);
   const { poolKey, runtime, reused } = acquireRuntime(ctx, log);
-  const { dataDir, rust, profileSync, envProbe, sensor, dropInRunner, orchestrator } = runtime;
+  const { dataDir, rust, profileSync, envProbe, emotionEngine, sensor, dropInRunner, orchestrator } = runtime;
 
   const uiPath = path.join(HERE, 'ui', 'panel.html');
   const userDocPath = path.join(HERE, 'docs', 'USER-INIT-GUIDE.md');
@@ -314,6 +318,7 @@ export async function activate(ctx) {
     orchestrator,
     profileSync,
     envProbe,
+    emotionEngine,
     rust,
     sensor,
   });
@@ -478,8 +483,65 @@ export async function activate(ctx) {
       return { status: 200, data: { ok: true, ...r } };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/rule/delete') {
-      const r = await rust.rpc({ cmd: 'delete_user_rule', id: String(body.id || ''), nowMs: Date.now() });
+      const rid = String(body.id || '');
+      const r = await rust.rpc({ cmd: 'delete_user_rule', id: rid, nowMs: Date.now() });
+      emotionEngine.resetRulePool(rid);
       return { status: 200, data: { ok: true, ...r } };
+    }
+    if (method === 'GET' && p === '/api/p/always-on-intent/emotion') {
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return { status: 200, data: { ok: true, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) } };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/toggle') {
+      const res = emotionEngine.setEnabled(Boolean(body.enabled));
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return { status: 200, data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) } };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/calibration-config') {
+      const res = emotionEngine.updateCalibrationConfig(body || {});
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return { status: 200, data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) } };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/calibrate') {
+      const res = emotionEngine.calibrate(body || {});
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return { status: 200, data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) } };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/profile') {
+      const res = emotionEngine.updateProfile(body || {});
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return { status: 200, data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) } };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/rule-pool/upsert') {
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      const ruleId = String(body.ruleId || '');
+      const matchedRule = (rb?.rules || []).find((r) => r.id === ruleId) || null;
+      const res = emotionEngine.upsertRulePool({
+        ruleId,
+        items: Array.isArray(body.items) ? body.items : [],
+        locked: typeof body.locked === 'boolean' ? body.locked : null,
+        rule: matchedRule,
+      });
+      return {
+        status: res.ok ? 200 : 400,
+        data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) },
+      };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/rule-pool/toggle-lock') {
+      const res = emotionEngine.toggleRulePoolLock(String(body.ruleId || ''), Boolean(body.locked));
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return {
+        status: res.ok ? 200 : 400,
+        data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) },
+      };
+    }
+    if (method === 'POST' && p === '/api/p/always-on-intent/emotion/rule-pool/reset') {
+      const res = emotionEngine.resetRulePool(String(body.ruleId || ''));
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      return {
+        status: res.ok ? 200 : 400,
+        data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) },
+      };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/trigger/upsert') {
       const r = await rust.rpc({
@@ -749,6 +811,72 @@ export async function activate(ctx) {
     },
   });
 
+  ctx.registerTool({
+    name: 'always_on_emotion_config',
+    description: '查看或维护常驻状态机情绪引擎：支持开关、设置初始化倾向系数并按本机历史语料校准、直接微调情绪参数（灵敏度/门槛/张力/防复读）以及编辑或锁定单条规则的情绪池。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'toggle', 'calibrate', 'update_profile', 'upsert_rule_pool', 'toggle_rule_lock', 'reset_rule_pool'],
+          description: '操作类型（默认 status 只读查看）',
+        },
+        enabled: { type: 'boolean', description: 'action=toggle 时启停情绪引擎' },
+        biasPreset: { type: 'string', enum: ['balanced', 'lively', 'gentle', 'tsundere', 'calm'] },
+        sensitivityOverrides: { type: 'object', description: '校准初始化时按情绪锁定的倾向系数（0.30~2.00）' },
+        sampleLimit: { type: 'number', description: '历史语料采样上限（20~500）' },
+        autoDampDominant: { type: 'boolean', description: '是否自动阻尼占比超 48% 的单一未锁定情绪' },
+        profilePatch: { type: 'object', description: 'action=update_profile 时要更新的参数（含 emotionSensitivities / applyPreset / importProfile）' },
+        ruleId: { type: 'string', description: '目标规则 ID' },
+        items: { type: 'array', description: '逐规则情绪池项数组 [{ emotion, weight }]（1~3 项不同情绪簇）' },
+        locked: { type: 'boolean', description: '是否锁定该规则的情绪池，防止 12h 审计覆盖' },
+      },
+    },
+    digest: { kind: 'json', targetArgs: ['action', 'biasPreset', 'ruleId'], foldPolicy: 'turn-end' },
+    handler: async (args = {}) => {
+      const act = String(args.action || 'status').toLowerCase();
+      const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      const rules = rb?.rules || [];
+      if (act === 'toggle') {
+        const r = emotionEngine.setEnabled(Boolean(args.enabled));
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      if (act === 'calibrate') {
+        const r = emotionEngine.calibrate({
+          biasPreset: args.biasPreset,
+          sensitivityOverrides: args.sensitivityOverrides,
+          sampleLimit: args.sampleLimit,
+          autoDampDominant: args.autoDampDominant,
+        });
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      if (act === 'update_profile') {
+        const r = emotionEngine.updateProfile(args.profilePatch || {});
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      if (act === 'upsert_rule_pool') {
+        const matchedRule = rules.find((r) => r.id === String(args.ruleId || '')) || null;
+        const r = emotionEngine.upsertRulePool({
+          ruleId: args.ruleId,
+          items: Array.isArray(args.items) ? args.items : [],
+          locked: typeof args.locked === 'boolean' ? args.locked : null,
+          rule: matchedRule,
+        });
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      if (act === 'toggle_rule_lock') {
+        const r = emotionEngine.toggleRulePoolLock(args.ruleId, Boolean(args.locked));
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      if (act === 'reset_rule_pool') {
+        const r = emotionEngine.resetRulePool(args.ruleId);
+        return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
+      }
+      return { ok: true, emotion: emotionEngine.getStatusSnapshot(rules) };
+    },
+  });
+
   ctx.onDispose(async () => {
     clearManagedTimer(ctx, tickTimer);
     clearManagedTimer(ctx, auditTimer);
@@ -759,7 +887,7 @@ export async function activate(ctx) {
   const info = rust.info();
   const curSettings = orchestrator.getSettings();
   log(
-    `always-on-intent v2.4.0 已激活（引擎=${info.backend}${info.pid ? ` PID=${info.pid}` : ''}，复用=${reused}，实时感知=${curSettings.sensorEnabled ? '开启' : '暂停'}，默认出口=Soul真会话）`
+    `always-on-intent v2.5.0 已激活（引擎=${info.backend}${info.pid ? ` PID=${info.pid}` : ''}，复用=${reused}，情绪引擎=${emotionEngine.isEnabled() ? '开启' : '停用'}，实时感知=${curSettings.sensorEnabled ? '开启' : '暂停'}，默认出口=Soul真会话）`
   );
 }
 

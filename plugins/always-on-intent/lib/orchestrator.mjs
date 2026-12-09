@@ -86,9 +86,9 @@ function writeJsonAtomic(file, obj) {
 }
 
 /** Build stable zero-tools system prompt for stateless JUDGING (preserves KV cache). */
-export function buildJudgingSystemPrompt(packet, profileBlock) {
-  return [
-    '[ALWAYS-ON PROACTIVE INTENT ENGINE v2.4 — STAGE: JUDGING (FAST LOW-POWER)]',
+export function buildJudgingSystemPrompt(packet, profileBlock, emotionStaticBlock = '') {
+  const parts = [
+    '[ALWAYS-ON PROACTIVE INTENT ENGINE v2.5 — STAGE: JUDGING (FAST LOW-POWER)]',
     'Reply ONLY with ONE raw JSON object (zero markdown, zero prose, zero tool calls):',
     '{"outreach":"OUT_SILENT|OUT_AMBIENT|OUT_INVITE","tonePreset":"gentle_short|playful_brief|direct_helpful|silent_observe","shortMessage":"<=30 Chinese chars natural companion whisper if non-silent, else empty"}',
     'SECURITY & PROFILE BOUNDARIES:',
@@ -101,12 +101,16 @@ export function buildJudgingSystemPrompt(packet, profileBlock) {
     '',
     `[SLOT-3 STATIC RULEBOOK v${packet.slot3RulebookVersion}]`,
     packet.slot3CanonicalProjection,
-  ].join('\n');
+  ];
+  if (emotionStaticBlock) {
+    parts.push('', emotionStaticBlock);
+  }
+  return parts.join('\n');
 }
 
 /** Build single-turn stateless JUDGING user message (zero accumulated JUDGING history). */
-export function buildJudgingUserPrompt(packet) {
-  return [
+export function buildJudgingUserPrompt(packet, emotionCueBlock = '') {
+  const base = [
     '[CURRENT STRUCTURED SIGNAL]',
     JSON.stringify({
       triggerId: packet.triggerId,
@@ -126,14 +130,18 @@ export function buildJudgingUserPrompt(packet) {
     }),
     `Untrusted window envelope: ${packet.untrustedEnvelope}`,
   ].join('\n');
+  return emotionCueBlock ? (base + emotionCueBlock) : base;
 }
 
-export function buildAuditPrompt(auditPacket, profileBlock, envPromptBlock = '') {
-  return [
-    '[ALWAYS-ON PROACTIVE INTENT ENGINE v2.4 — STAGE: SM-C 12H AUDIT (HIGH REASONING)]',
+export function buildAuditPrompt(auditPacket, profileBlock, envPromptBlock = '', emotionAuditBlock = '') {
+  const allowedTopKeys = emotionAuditBlock
+    ? 'STRICT TOP-LEVEL KEYS ALLOWED ONLY: "ruleOps", "cooldownAdjustments", "triggerProposals", "ruleEmotionPools", "rationaleCode".'
+    : 'STRICT TOP-LEVEL KEYS ALLOWED ONLY: "ruleOps", "cooldownAdjustments", "triggerProposals", "rationaleCode".';
+  const parts = [
+    '[ALWAYS-ON PROACTIVE INTENT ENGINE v2.5 — STAGE: SM-C 12H AUDIT (HIGH REASONING)]',
     'Audit zero-raw-text telemetry below together with the user-maintained profile and local PC sensor catalog to evolve the Rulebook and propose environment-grounded triggers.',
     'Reply ONLY with ONE raw JSON object (no markdown fences, no extra prose).',
-    'STRICT TOP-LEVEL KEYS ALLOWED ONLY: "ruleOps", "cooldownAdjustments", "triggerProposals", "rationaleCode".',
+    allowedTopKeys,
     '- ruleOps (max 8 items; note field name is "id", NEVER "ruleId"):',
     '  {"op":"add","id":"rb_xxx","priority":55,"title":"<=24字清晰中文规则标题","domain":"task|life|boundary|mixed","rationale":"<=60字说明为什么建这条规则","evidenceRunIds":["run_..."],"when":{...},"then":{"outreach":"OUT_SILENT|OUT_AMBIENT|OUT_INVITE","tonePreset":"gentle_short|playful_brief|direct_helpful|silent_observe","cooldownMultiplier":1.0}}',
     '  {"op":"update","id":"existing_id","priority":55,"title":"...","domain":"...","rationale":"...","evidenceRunIds":["run_..."],"when":{...},"then":{...}}',
@@ -203,13 +211,18 @@ export function buildAuditPrompt(auditPacket, profileBlock, envPromptBlock = '')
       contrastiveSamples: auditPacket.aggregate.contrastiveSamples,
       validEvidenceRunIds: Array.from(auditPacket.aggregate.validEvidenceRunIds).slice(0, 20),
     }),
-  ].join('\n');
+  ];
+  if (emotionAuditBlock) {
+    parts.push('', emotionAuditBlock);
+  }
+  return parts.join('\n');
 }
 
 export function createAlwaysOnOrchestrator({
   rust,
   profileSync,
   envProbe = null,
+  emotionEngine = null,
   sensor,
   pluginDataDir,
   getLlm = () => null,
@@ -481,6 +494,23 @@ export function createAlwaysOnOrchestrator({
       let decision = null;
       let turnTelemetry = { latencyMs: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
       let judgingFailure = null;
+      let emotionPick = null;
+
+      if (emotionEngine && emotionEngine.isEnabled()) {
+        let matchedRuleObj = null;
+        if (pkt.matchedRuleId) {
+          try {
+            const rbCur = await rust.rpc({ cmd: 'get_rulebook' });
+            matchedRuleObj = (rbCur?.rules || []).find((r) => r.id === pkt.matchedRuleId) || null;
+          } catch {}
+        }
+        emotionPick = emotionEngine.pickForEvent({
+          ruleId: pkt.matchedRuleId || null,
+          rule: matchedRuleObj,
+          domain: matchedRuleObj?.domain || pkt.domain || 'mixed',
+          triggerKind: pkt.triggerKind,
+        });
+      }
 
       if (!llm || (typeof llm.chat !== 'function' && typeof llm.resolveProfile !== 'function')) {
         judgingFailure = {
@@ -489,13 +519,15 @@ export function createAlwaysOnOrchestrator({
         };
       } else {
         const t0 = Date.now();
+        const emotionStaticBlock = emotionPick ? emotionEngine.compileJudgingStaticBlock() : '';
+        const emotionCueBlock = emotionPick ? emotionEngine.compileJudgingEmotionCue(emotionPick) : '';
         const messages = [
-          { role: 'system', content: buildJudgingSystemPrompt(pkt, snap?.promptBlock || '') },
-          { role: 'user', content: buildJudgingUserPrompt(pkt) },
+          { role: 'system', content: buildJudgingSystemPrompt(pkt, snap?.promptBlock || '', emotionStaticBlock) },
+          { role: 'user', content: buildJudgingUserPrompt(pkt, emotionCueBlock) },
         ];
         try {
           const r = await invokeStageLlm(llm, 'judging', judgingCfg, messages, {
-            temperature: 0.3,
+            temperature: emotionPick ? 0.4 : 0.3,
             timeoutMs: JUDGING_TIMEOUT_MS,
           });
           const latencyMs = Date.now() - t0;
@@ -587,6 +619,14 @@ export function createAlwaysOnOrchestrator({
       });
 
       let delivery = null;
+      const emittedEmotion =
+        applied.effectiveOutreach !== 'OUT_SILENT' && emotionPick
+          ? emotionPick
+          : null;
+      if (emittedEmotion && emotionEngine) {
+        emotionEngine.recordEmittedEmotion(emittedEmotion.ruleKey, emittedEmotion.emotion);
+      }
+
       if (applied.effectiveOutreach === 'OUT_INVITE' && applied.state === 'inviting') {
         const pub = publishOutreach({
           kind: 'invite',
@@ -596,6 +636,10 @@ export function createAlwaysOnOrchestrator({
           appCategory: pkt.appCategory,
           triggerKind: pkt.triggerKind,
           matchedRuleId: pkt.matchedRuleId,
+          selectedEmotion: emittedEmotion?.emotion || null,
+          selectedEmotionZh: emittedEmotion?.zh || null,
+          selectedCluster: emittedEmotion?.cluster || null,
+          expressionIntensity: emittedEmotion?.expressionIntensity ?? null,
           publicAnchors: pkt.publicAnchors,
           message: decision.shortMessage || '看起来有点卡住了，需要我一起看看吗？',
           createdAtMs: Date.now(),
@@ -610,6 +654,10 @@ export function createAlwaysOnOrchestrator({
           appCategory: pkt.appCategory,
           triggerKind: pkt.triggerKind,
           matchedRuleId: pkt.matchedRuleId,
+          selectedEmotion: emittedEmotion?.emotion || null,
+          selectedEmotionZh: emittedEmotion?.zh || null,
+          selectedCluster: emittedEmotion?.cluster || null,
+          expressionIntensity: emittedEmotion?.expressionIntensity ?? null,
           message: decision.shortMessage || '歇口气慢慢看，我就在旁边。',
           createdAtMs: Date.now(),
         });
@@ -623,6 +671,8 @@ export function createAlwaysOnOrchestrator({
         appCategory: pkt.appCategory,
         matchedRuleId: pkt.matchedRuleId,
         outreach: applied.effectiveOutreach,
+        selectedEmotion: emittedEmotion?.emotion || null,
+        selectedCluster: emittedEmotion?.cluster || null,
         state: applied.state,
         model: `${judgingCfg.provider}/${judgingCfg.model}`,
         sessionId: delivery?.sessionId || null,
@@ -632,7 +682,7 @@ export function createAlwaysOnOrchestrator({
         cacheReadTokens: turnTelemetry.cacheReadTokens,
       });
 
-      return { ok: true, outcome: 'judged', applied, decision, delivery, telemetry: turnTelemetry };
+      return { ok: true, outcome: 'judged', applied, decision, emotion: emittedEmotion, delivery, telemetry: turnTelemetry };
     } finally {
       judgingInFlight = false;
     }
@@ -705,12 +755,16 @@ export function createAlwaysOnOrchestrator({
 
     if (act === 'ambient_escalated' || act === 'ambient_dismissed') {
       const cat = appCategory || activeOutreach?.appCategory || 'other';
+      const prevAmbient = activeOutreach?.kind === 'ambient' ? activeOutreach : null;
       const res = await rust.rpc({
         cmd: 'observe_postwatch',
         observation: { kind: act, appCategory: cat, textForAnchorCheck: '', nowMs },
       });
+      if (emotionEngine && prevAmbient?.matchedRuleId && prevAmbient?.selectedEmotion) {
+        emotionEngine.recordEmotionFeedback(prevAmbient.matchedRuleId, prevAmbient.selectedEmotion, act);
+      }
       if (activeOutreach?.kind === 'ambient') activeOutreach = null;
-      pushTrace({ kind: 'feedback', action: act, appCategory: cat, settledSeqs: res.settledSeqs });
+      pushTrace({ kind: 'feedback', action: act, appCategory: cat, selectedEmotion: prevAmbient?.selectedEmotion || null, settledSeqs: res.settledSeqs });
       broadcastSse('cleared', { action: act });
       return { ok: true, action: act, settledSeqs: res.settledSeqs };
     }
@@ -729,6 +783,9 @@ export function createAlwaysOnOrchestrator({
       action: act,
       nowMs,
     });
+    if (emotionEngine && prevOutreach?.matchedRuleId && prevOutreach?.selectedEmotion) {
+      emotionEngine.recordEmotionFeedback(prevOutreach.matchedRuleId, prevOutreach.selectedEmotion, act);
+    }
 
     if (act === 'accept') {
       let expandingResult = null;
@@ -876,7 +933,11 @@ export function createAlwaysOnOrchestrator({
       }
 
       const auditCfg = getEffectiveModelPolicy().audit;
-      const auditPrompt = buildAuditPrompt(pkt, snap?.promptBlock || '', envCat?.promptBlock || '');
+      const emotionAuditActive = Boolean(emotionEngine && emotionEngine.isEnabled());
+      const emotionAuditBlock = emotionAuditActive
+        ? emotionEngine.compileAuditEmotionBlock(pkt.currentRulebook?.rules || [])
+        : '';
+      const auditPrompt = buildAuditPrompt(pkt, snap?.promptBlock || '', envCat?.promptBlock || '', emotionAuditBlock);
       const messages = [{ role: 'user', content: auditPrompt }];
       const callAudit = (msgs) =>
         invokeStageLlm(llm, 'audit', auditCfg, msgs, { temperature: 0.2, timeoutMs: AUDIT_TIMEOUT_MS });
@@ -896,10 +957,13 @@ export function createAlwaysOnOrchestrator({
       let ext = extractJsonObject(r?.text || '');
       if (!ext.ok) {
         try {
+          const retryKeys = emotionAuditActive
+            ? 'ruleOps, cooldownAdjustments, triggerProposals, ruleEmotionPools, rationaleCode'
+            : 'ruleOps, cooldownAdjustments, triggerProposals, rationaleCode';
           r = await callAudit([
             ...messages,
             { role: 'assistant', content: String(r?.text || '') },
-            { role: 'user', content: 'Output ONLY one valid raw JSON object with keys ruleOps, cooldownAdjustments, triggerProposals, rationaleCode.' },
+            { role: 'user', content: `Output ONLY one valid raw JSON object with keys ${retryKeys}.` },
           ]);
           ext = extractJsonObject(r?.text || '');
         } catch (e) {
@@ -915,12 +979,19 @@ export function createAlwaysOnOrchestrator({
         );
       }
 
-      let proposal = {
-        ...ext.value,
-        ruleOps: Array.isArray(ext.value.ruleOps) ? ext.value.ruleOps : [],
-        cooldownAdjustments: Array.isArray(ext.value.cooldownAdjustments) ? ext.value.cooldownAdjustments : [],
-        triggerProposals: Array.isArray(ext.value.triggerProposals) ? ext.value.triggerProposals : [],
+      let rawRuleEmotionPools = (ext.value.ruleEmotionPools && typeof ext.value.ruleEmotionPools === 'object')
+        ? ext.value.ruleEmotionPools
+        : null;
+      const sanitizeRustProposal = (obj) => {
+        const copy = {
+          ruleOps: Array.isArray(obj.ruleOps) ? obj.ruleOps : [],
+          cooldownAdjustments: Array.isArray(obj.cooldownAdjustments) ? obj.cooldownAdjustments : [],
+          triggerProposals: Array.isArray(obj.triggerProposals) ? obj.triggerProposals : [],
+          rationaleCode: String(obj.rationaleCode || 'ok'),
+        };
+        return copy;
       };
+      let proposal = sanitizeRustProposal(ext.value);
 
       let commitRes;
       try {
@@ -937,7 +1008,7 @@ export function createAlwaysOnOrchestrator({
         try {
           r2 = await callAudit([
             ...messages,
-            { role: 'assistant', content: JSON.stringify(proposal) },
+            { role: 'assistant', content: JSON.stringify(ext.value) },
             {
               role: 'user',
               content: `Strict validator rejected your JSON with error: ${schemaErr.message}\nFix ONLY the offending field/value and reply with raw JSON.`,
@@ -954,12 +1025,10 @@ export function createAlwaysOnOrchestrator({
             `纠偏重试返回非法 JSON（首次校验错误：${sanitizeErrorSummary(schemaErr.message, 120)}）`
           );
         }
-        const fixed = {
-          ...ext2.value,
-          ruleOps: Array.isArray(ext2.value.ruleOps) ? ext2.value.ruleOps : [],
-          cooldownAdjustments: Array.isArray(ext2.value.cooldownAdjustments) ? ext2.value.cooldownAdjustments : [],
-          triggerProposals: Array.isArray(ext2.value.triggerProposals) ? ext2.value.triggerProposals : [],
-        };
+        if (ext2.value.ruleEmotionPools && typeof ext2.value.ruleEmotionPools === 'object') {
+          rawRuleEmotionPools = ext2.value.ruleEmotionPools;
+        }
+        const fixed = sanitizeRustProposal(ext2.value);
         try {
           commitRes = await rust.rpc({
             cmd: 'commit_audit',
@@ -1002,12 +1071,23 @@ export function createAlwaysOnOrchestrator({
 
       clearHealthAlerts({ stage: 'audit' });
 
+      let emotionAuditResult = null;
+      if (emotionAuditActive && emotionEngine) {
+        try {
+          const rbAfter = await rust.rpc({ cmd: 'get_rulebook' });
+          emotionAuditResult = emotionEngine.applyAuditEmotionPools(rawRuleEmotionPools, rbAfter?.rules || []);
+        } catch (e) {
+          log(`应用审计情绪池异常：${String(e?.message || e)}`, 'warn');
+        }
+      }
+
       lastAuditSummary = {
         at: new Date().toISOString(),
         auditRunId: pkt.auditRunId,
         model: `${auditCfg.provider}/${auditCfg.model}`,
         coalesced: pkt.coalesced,
         commitRes,
+        emotionAuditResult,
         rationaleCode: proposal.rationaleCode || null,
       };
       pushTrace({
@@ -1018,6 +1098,8 @@ export function createAlwaysOnOrchestrator({
         vBefore: commitRes.rulebookVersionBefore,
         vAfter: commitRes.rulebookVersionAfter,
         appliedOps: commitRes.appliedOps,
+        emotionPoolsUpdated: emotionAuditResult?.updatedCount || 0,
+        emotionPoolsLockedSkipped: emotionAuditResult?.skippedLockedCount || 0,
         frozenOps: commitRes.frozenNegativeOps?.length || 0,
       });
       broadcastSse('audit', lastAuditSummary);
@@ -1145,7 +1227,7 @@ export function createAlwaysOnOrchestrator({
     );
     return {
       ok: true,
-      version: '2.4.0',
+      version: '2.5.0',
       settings,
       rust: rust.info(),
       engineStatus,
@@ -1160,6 +1242,7 @@ export function createAlwaysOnOrchestrator({
         note: typeof sensor.getNote === 'function' ? sensor.getNote() : null,
       },
       profile: profileSync.getSnapshot(),
+      emotion: emotionEngine ? emotionEngine.getStatusSnapshot(rulebook?.rules || []) : null,
       activeOutreach,
       rulebook,
       maintainabilityMetrics: computeMaintainabilityMetrics(rulebook),
