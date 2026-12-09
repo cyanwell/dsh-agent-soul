@@ -49,6 +49,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -91,6 +94,7 @@ import kotlinx.coroutines.launch
  * 对话页（电脑端 workspace/：左栏会话 → 手机上的左侧抽屉；中栏消息流和输入框）。
  * 回合语义不变：一个会话同时只有一个回合，回合进行中再发就是插话（UI-CONTRACT §3.1 第 8 条）。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), onOpenModels: () -> Unit = {}) {
     val ui by vm.ui.collectAsStateWithLifecycle()
@@ -103,6 +107,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     var manage by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<String?>(null) }
     var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
+    var inspector by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -134,7 +139,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
         },
     ) {
         Column(modifier.fillMaxSize().background(p.surface0).imePadding()) {
-            val title = ui.sessions.firstOrNull { it.sessionId == ui.current }?.title ?: "新对话空间"
+            val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.title ?: "新对话空间"
+            val isArchived = ui.archived.any { it.sessionId == ui.current }
             ChatTopBar(
                 title = title,
                 turn = turn,
@@ -142,7 +148,9 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 onNew = { vm.newSession() },
                 onManage = { manage = true },
                 manageEnabled = ui.current != null,
+                onInspector = { inspector = true },
             )
+            if (isArchived) ArchivedBanner(onRestore = { ui.current?.let { vm.restore(it) } })
             ui.readiness?.let { r ->
                 if (!r.ready) {
                     NoticeCard(
@@ -167,7 +175,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote)
+                MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) })
             }
 
             ui.error?.let { e ->
@@ -176,8 +184,18 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     TextButton(onClick = { vm.dismissError() }) { Text("知道了") }
                 }
             }
+            // 焦点胶囊：回合进行中显示在输入框上方（电脑端 workspace/mod.rs:4068-4091）
+            turn?.takeIf { it.finished == null }?.let { FocusCapsule(it) }
             // ask_user：内联「待你拍板」卡，钉在输入框上方（电脑端 tool_group.rs:541-662）
             turn?.pendingAsk?.let { ask -> AskCard(ask, onAnswer = { vm.answer(ask.askId, it) }) }
+            if (isArchived) {
+                // 归档会话只读：输入框换成只读提示（电脑端 composer.rs:533-538）
+                Text(
+                    "只读归档会话：恢复后才能发消息。",
+                    style = Soul.type.caption,
+                    modifier = Modifier.fillMaxWidth().padding(16.dp).testTag("archived_readonly"),
+                )
+            } else {
             QueueStrip(
                 queue = ui.queue.filter { it.sessionId == ui.current },
                 held = ui.queueHeld,
@@ -211,6 +229,17 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 },
                 canSend = input.isNotBlank() || (ui.images.isNotEmpty() && !running),
             )
+            }
+        }
+    }
+
+    // 检查器（电脑端右侧检查器 right_inspector.rs → 手机上是底部弹层）：媒体、遥测
+    if (inspector) {
+        val sheet = rememberModalBottomSheetState()
+        var stats by remember { mutableStateOf<dev.agentsoul.mobile.core.ContextStats?>(null) }
+        LaunchedEffect(ui.current) { stats = ui.current?.let { vm.stats(it) } }
+        ModalBottomSheet(onDismissRequest = { inspector = false }, sheetState = sheet, containerColor = p.surface1) {
+            InspectorContent(ui.frames, stats, turn?.usage ?: ui.lastUsage, onImage = { f, i -> lightbox = f to i })
         }
     }
 
@@ -293,7 +322,7 @@ private fun stateLabel(s: TurnState?): String = when (s) {
 
 /** 顶栏：菜单（会话抽屉）、标题和回合步数徽章、新会话、管理（电脑端 workspace/mod.rs:3664-3742）。 */
 @Composable
-private fun ChatTopBar(title: String, turn: TurnUiState?, onMenu: () -> Unit, onNew: () -> Unit, onManage: () -> Unit, manageEnabled: Boolean) {
+private fun ChatTopBar(title: String, turn: TurnUiState?, onMenu: () -> Unit, onNew: () -> Unit, onManage: () -> Unit, manageEnabled: Boolean, onInspector: () -> Unit) {
     val p = Soul.palette
     Column {
         Row(Modifier.fillMaxWidth().background(p.surface1).padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -304,6 +333,7 @@ private fun ChatTopBar(title: String, turn: TurnUiState?, onMenu: () -> Unit, on
                     Text(stateLabel(turn.state), style = Soul.type.micro.copy(color = p.ok, fontFamily = FontFamily.Monospace))
                 }
             }
+            IconButton(onClick = onInspector, modifier = Modifier.testTag("chat_inspector")) { Icon(SoulIcons.Inspector, contentDescription = "检查器", tint = p.textSecondary) }
             IconButton(onClick = onNew, modifier = Modifier.testTag("chat_new_session")) { Icon(SoulIcons.Plus, contentDescription = "新会话", tint = p.accentPrimary) }
             TextButton(onClick = onManage, enabled = manageEnabled, modifier = Modifier.testTag("chat_manage")) { Text("管理") }
         }
@@ -318,6 +348,7 @@ private fun MessageList(
     onImage: (FrameView, Int) -> Unit,
     onLoadEarlier: () -> Unit,
     onQuote: (String) -> Unit,
+    onQuick: (String) -> Unit,
 ) {
     val p = Soul.palette
     val listState = rememberLazyListState()
@@ -365,10 +396,7 @@ private fun MessageList(
             }
             if (items.isEmpty() && live == null && !ui.hasMore) {
                 item(key = "empty") {
-                    Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("随时展开一段深度对话", style = Soul.type.title)
-                        Text("在下面说点什么，或者从左上角打开其他会话。", style = Soul.type.caption)
-                    }
+                    EmptyHero(p.id.displayName, ready = ui.readiness?.ready == true && ui.archived.none { it.sessionId == ui.current }, onQuick = onQuick)
                 }
             }
         }
@@ -544,7 +572,7 @@ private fun SessionDrawer(
                             .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
                             .background(if (selected) mix(p.surface2, p.accentPrimary, 0.14f) else Color.Transparent)
-                            .combinedClickable(onClick = { if (!showArchived) onSelect(s.sessionId) }, onLongClick = { menu = true })
+                            .combinedClickable(onClick = { onSelect(s.sessionId) }, onLongClick = { menu = true })
                             .testTag("session_row_${s.sessionId}"),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

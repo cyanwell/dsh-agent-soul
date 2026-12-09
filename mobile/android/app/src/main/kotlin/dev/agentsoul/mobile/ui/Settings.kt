@@ -187,6 +187,7 @@ fun SettingsScreen(
     onOpenProviders: () -> Unit,
     onOpenAppearance: () -> Unit = {},
     onOpenSoul: () -> Unit = {},
+    onOpenNotify: () -> Unit = {},
     onOpenArk: () -> Unit = {},
     onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
@@ -217,6 +218,7 @@ fun SettingsScreen(
                 "open_soul",
                 onOpenSoul,
             )
+            EntryRow("提示与语音", "需要你操作、任务完成时的提示音和语音播报", "open_notify", onOpenNotify)
         }
         Section("账本名称") {
             var name by rememberSaveable(ledgerName) { mutableStateOf(ledgerName) }

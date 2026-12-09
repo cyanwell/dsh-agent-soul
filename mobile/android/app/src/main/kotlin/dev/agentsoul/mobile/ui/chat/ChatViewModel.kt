@@ -53,6 +53,8 @@ data class ChatUi(
     val queue: List<Queued> = emptyList(),
     /** 上一轮没有正常结束时队列被扣住的原因；为 null 表示没扣住。 */
     val queueHeld: String? = null,
+    /** 最近一轮结束时的用量（检查器「遥测」用）。 */
+    val lastUsage: dev.agentsoul.mobile.core.UsageView? = null,
 )
 
 /** 排队的一条消息（只有文字；带图请等本轮结束后直接发）。 */
@@ -157,6 +159,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 _turn.value = st
                 val fin = st.finished
                 if (fin != null) {
+                    _ui.update { it.copy(lastUsage = fin.usage) }
                     io { engine ->
                         open(engine, _ui.value.current ?: return@io)
                         drainQueue(engine, sid, fin.outcome)
@@ -326,6 +329,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val next = engine.listSessions(SessionFilter(archived = false)).firstOrNull()?.sessionId ?: engine.createSession(null).sessionId
         open(engine, next)
     }
+
+    /** 检查器「遥测」：上下文统计（含前缀复用率）。 */
+    suspend fun stats(sid: String): dev.agentsoul.mobile.core.ContextStats? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) { holder.engine().contextStats(sid) }
 
     /** 灯箱：按需取原图（翻页时不碰图片）。 */
     suspend fun image(sid: String, seq: ULong, index: UInt): FrameImage? =

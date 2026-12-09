@@ -2,6 +2,10 @@ package dev.agentsoul.mobile.ui
 
 import android.app.Application
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -127,10 +131,14 @@ fun ledgerTypeLabel(type: String): String = when (type) {
 class OnboardingVm(app: Application) : EngineVm(app) {
     private val _defaults = MutableStateFlow<OnboardingAnswers?>(null)
     val defaults: StateFlow<OnboardingAnswers?> = _defaults.asStateFlow()
+    private val _llm = MutableStateFlow<dev.agentsoul.mobile.core.LlmReadiness?>(null)
+    val llm: StateFlow<dev.agentsoul.mobile.core.LlmReadiness?> = _llm.asStateFlow()
 
     init {
         io { _defaults.value = it.onboardingDefaults() }
     }
+
+    fun refreshLlm() = io { e -> _llm.value = e.status().llm }
 
     fun finish(name: String, call: String, ledger: String, done: () -> Unit) = io { e ->
         e.completeOnboarding(OnboardingAnswers(name, call, ledger.trim().ifEmpty { null }))
@@ -138,10 +146,17 @@ class OnboardingVm(app: Application) : EngineVm(app) {
     }
 }
 
+/**
+ * 首启三步（电脑端「首启 3 步引导」settings_panel.rs:6221-6792）：① 认识 → ② 配置模型 → ③ 启程。
+ * 电脑端第 2 步是「宿主一键接入」，手机上不适用，换成手机原有的「认识」一步放在最前。
+ * 模型那一步可以跳过（以后在设置里配）。
+ */
 @Composable
 fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
     val d by vm.defaults.collectAsStateWithLifecycle()
+    val llm by vm.llm.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
+    var step by rememberSaveable { mutableStateOf(0) }
     var name by rememberSaveable { mutableStateOf("") }
     var call by rememberSaveable { mutableStateOf("") }
     var ledger by rememberSaveable { mutableStateOf("") }
@@ -151,22 +166,74 @@ fun OnboardingScreen(onDone: () -> Unit, vm: OnboardingVm = viewModel()) {
             if (call.isEmpty()) call = it.userCall
         }
     }
-    Column(Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("第一次见面", style = MaterialTheme.typography.headlineSmall)
-        Text("给这个住在手机里的灵魂起个名字，再告诉它怎么称呼你。以后都可以在书房里改（hub/SELF.src.md）。", style = MaterialTheme.typography.bodyMedium)
-        OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("它叫什么") }, modifier = Modifier.fillMaxWidth().testTag("onboarding_name"))
-        OutlinedTextField(value = call, onValueChange = { call = it }, label = { Text("它怎么称呼你") }, modifier = Modifier.fillMaxWidth().testTag("onboarding_call"))
-        OutlinedTextField(
-            value = ledger,
-            onValueChange = { ledger = it },
-            label = { Text("它的账本叫什么（可不填）") },
-            placeholder = { Text("不填就叫「$DEFAULT_LEDGER_NAME」") },
-            supportingText = { Text("账本只追加、不能改，记着承诺、事实、得失。名字随时能在设置里改。") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth().testTag("onboarding_ledger"),
-        )
+    LaunchedEffect(step) { if (step == 2) vm.refreshLlm() }
+    val p = dev.agentsoul.mobile.ui.theme.Soul.palette
+    val t = dev.agentsoul.mobile.ui.theme.Soul.type
+    Column(Modifier.fillMaxSize().padding(top = 16.dp)) {
+        Text("AgentSoul 首启 3 步引导", style = t.title, modifier = Modifier.padding(horizontal = 24.dp))
+        Stepper(step, listOf("1 认识", "2 配置模型", "3 启程"))
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            when (step) {
+                0 -> Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("第一次见面", style = MaterialTheme.typography.headlineSmall)
+                    Text("给这个住在手机里的灵魂起个名字，再告诉它怎么称呼你。以后都可以在书房里改（hub/SELF.src.md）。", style = MaterialTheme.typography.bodyMedium)
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("它叫什么") }, modifier = Modifier.fillMaxWidth().testTag("onboarding_name"))
+                    OutlinedTextField(value = call, onValueChange = { call = it }, label = { Text("它怎么称呼你") }, modifier = Modifier.fillMaxWidth().testTag("onboarding_call"))
+                    OutlinedTextField(
+                        value = ledger,
+                        onValueChange = { ledger = it },
+                        label = { Text("它的账本叫什么（可不填）") },
+                        placeholder = { Text("不填就叫「$DEFAULT_LEDGER_NAME」") },
+                        supportingText = { Text("账本只追加、不能改，记着承诺、事实、得失。名字随时能在设置里改。") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("onboarding_ledger"),
+                    )
+                }
+                1 -> dev.agentsoul.mobile.ui.providers.ProvidersScreen()
+                else -> Column(Modifier.fillMaxSize().padding(horizontal = 24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("一切准备就绪，即将启程", style = t.title)
+                    dev.agentsoul.mobile.ui.components.SoulCard {
+                        Text("它叫：$name", style = t.body)
+                        Text("它称呼你：$call", style = t.body)
+                        Text("账本：" + ledger.trim().ifEmpty { DEFAULT_LEDGER_NAME }, style = t.body)
+                        val r = llm
+                        Text(
+                            when {
+                                r == null -> "对话模型：读取中…"
+                                r.ready -> "对话模型：${r.provider} / ${r.model} · 可以对话"
+                                else -> "对话模型：还不能用（${r.reason ?: "没配好"}），以后在「设置 → 模型与供应商」配"
+                            },
+                            style = t.body.copy(color = if (r?.ready == true) p.ok else p.warn),
+                            modifier = Modifier.testTag("onboarding_llm"),
+                        )
+                    }
+                }
+            }
+        }
         ErrorLine(err) { vm.dismissError() }
-        Button(onClick = { vm.finish(name, call, ledger, onDone) }, enabled = name.isNotBlank() && call.isNotBlank(), modifier = Modifier.testTag("onboarding_done")) { Text("开始") }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (step > 0) OutlinedButton(onClick = { step-- }, modifier = Modifier.testTag("onboarding_back")) { Text("上一步") }
+            Spacer(Modifier.weight(1f))
+            when (step) {
+                0 -> Button(onClick = { step = 1 }, enabled = name.isNotBlank() && call.isNotBlank(), modifier = Modifier.testTag("onboarding_next")) { Text("下一步") }
+                1 -> Button(onClick = { step = 2 }, modifier = Modifier.testTag("onboarding_next_model")) { Text("下一步") }
+                else -> Button(onClick = { vm.finish(name, call, ledger, onDone) }, enabled = name.isNotBlank() && call.isNotBlank(), modifier = Modifier.testTag("onboarding_done")) { Text("完成并启程") }
+            }
+        }
+    }
+}
+
+/** 三节点进度条（电脑端 render_wizard_stepper）。 */
+@Composable
+private fun Stepper(step: Int, labels: List<String>) {
+    val p = dev.agentsoul.mobile.ui.theme.Soul.palette
+    Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        labels.forEachIndexed { i, l ->
+            val c = if (i <= step) p.accentPrimary else p.textMuted
+            dev.agentsoul.mobile.ui.components.Dot(c, size = 10.dp)
+            Text(" $l", style = dev.agentsoul.mobile.ui.theme.Soul.type.caption.copy(color = c))
+            if (i < labels.lastIndex) Box(Modifier.weight(1f).padding(horizontal = 6.dp).height(1.dp).background(if (i < step) p.accentPrimary else p.hairline))
+        }
     }
 }
 
