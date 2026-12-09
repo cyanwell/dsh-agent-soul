@@ -72,9 +72,17 @@ pub(crate) struct TurnCore {
     emit: Mutex<Emit>,
     pending_ask: Mutex<Option<PendingAsk>>,
     pending_approval: Mutex<Option<PendingApproval>>,
-    steers: Mutex<Vec<String>>,
+    /// 排队的插话，以及「收尾关门」标记：两样在同一把锁里，取走和关门是原子的。
+    steers: Mutex<Steers>,
     usage: Mutex<UsageView>,
     tickets: Option<Arc<Mutex<TicketGate>>>,
+}
+
+/// 排队的插话。`closed` 之后再来的插话一律拒绝（回合在收尾，不会再有人取）。
+#[derive(Default)]
+struct Steers {
+    list: Vec<String>,
+    closed: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -115,7 +123,7 @@ impl TurnCore {
             emit: Mutex::new(Emit::default()),
             pending_ask: Mutex::new(None),
             pending_approval: Mutex::new(None),
-            steers: Mutex::new(Vec::new()),
+            steers: Mutex::new(Steers::default()),
             usage: Mutex::new(UsageView::default()),
             tickets,
         })
@@ -324,6 +332,15 @@ impl TurnCore {
         }
         self.flush_locked(&mut emit);
         emit.finished = true;
+        {
+            // 别的结束方式（取消、失败、步数上限）也关门；万一有没被取走的插话，记一笔（它们不会进任何回合）
+            let mut s = lock(&self.steers);
+            s.closed = true;
+            if !s.list.is_empty() {
+                log::warn!("回合 {} 结束时还有 {} 条插话没被取走", self.turn_id, s.list.len());
+                s.list.clear();
+            }
+        }
         self.finished_flag.store(true, Ordering::SeqCst);
 
         let summary = TurnSummary { turn_id: self.turn_id.clone(), outcome, steps, usage: lock(&self.usage).clone(), error, last_ptr: None };
@@ -421,7 +438,15 @@ impl TurnIo for FfiIo {
     }
 
     fn take_steers(&self) -> Vec<String> {
-        std::mem::take(&mut *lock(&self.core.steers))
+        std::mem::take(&mut lock(&self.core.steers).list)
+    }
+
+    fn close_steers(&self) -> Vec<String> {
+        let mut s = lock(&self.core.steers);
+        if s.list.is_empty() {
+            s.closed = true;
+        }
+        std::mem::take(&mut s.list)
     }
 }
 
@@ -499,7 +524,12 @@ impl TurnHandle {
         if self.core.is_finished() || self.core.cancel.is_cancelled() {
             return Err(SoulError::NotFound { what: format!("回合 {} 已经结束", self.core.turn_id) });
         }
-        lock(&self.core.steers).push(t.to_string());
+        let mut s = lock(&self.core.steers);
+        // 回合已经在收尾（最后一次取插话时一条都没有，已经关门）：明确拒绝，界面把原文还回输入框或开新回合
+        if s.closed {
+            return Err(SoulError::busy("TURN_FINISHING", "这一轮正在收尾，插话没有进去；等它结束后再发一条新消息"));
+        }
+        s.list.push(t.to_string());
         Ok(())
     }
 
@@ -543,5 +573,68 @@ impl TurnHandle {
         };
         let _ = p.tx.send(reply);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent::TurnIo;
+
+    struct NoEvents;
+    impl EngineEvents for NoEvents {
+        fn on_turn_started(&self, _: TurnBrief) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_turn_finished(&self, _: String, _: TurnOutcome) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_doctor_report(&self, _: DoctorReport) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_heartbeat(&self, _: HeartbeatOutcome) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_inbox_changed(&self, _: u32) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_read_only(&self, _: Option<ReadOnlyState>) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+        fn on_attention(&self, _: AttentionItem) -> Result<(), crate::error::UiCallbackError> {
+            Ok(())
+        }
+    }
+
+    /// 收尾窗口里的插话：要么被最后一次「取走或关门」吸收（回合再走一步），要么明确报 TURN_FINISHING——绝不 Ok 了又丢掉。
+    #[test]
+    fn steer_in_finishing_window_is_absorbed_or_rejected() {
+        let core = TurnCore::new(
+            "t_test".into(),
+            "s_test".into(),
+            TurnOrigin::User,
+            "2026-12-09T00:00:00+08:00".into(),
+            Arc::new(NoopObserver),
+            Arc::new(NoEvents),
+            crate::dispatch::Dispatcher::start().unwrap(),
+            None,
+        );
+        let h = TurnHandle::new(core.clone());
+        let io = FfiIo { core: core.clone() };
+        // 收尾前到的插话：被吸收（回合据此再走一步），门不关
+        h.steer("先看这个".into()).unwrap();
+        assert_eq!(io.close_steers(), ["先看这个"]);
+        h.steer("还有一句".into()).unwrap();
+        assert_eq!(io.close_steers(), ["还有一句"]);
+        // 一条都没有：关门；之后的插话明确报错
+        assert!(io.close_steers().is_empty());
+        match h.steer("晚了一步".into()) {
+            Err(SoulError::Busy { code, .. }) => assert_eq!(code, "TURN_FINISHING"),
+            other => panic!("应当明确拒绝：{other:?}"),
+        }
+        assert!(io.take_steers().is_empty(), "被拒的插话没有偷偷进队列");
+        // 结束后：照旧报回合已结束
+        core.finish(TurnOutcome::Completed, 1, None);
+        assert!(matches!(h.steer("结束了".into()), Err(SoulError::NotFound { .. })));
     }
 }
