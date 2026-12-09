@@ -256,6 +256,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 },
                 // 换气期间对同一会话开回合会报 Busy：发送置忙
                 canSend = !ui.compacting && (input.isNotBlank() || (ui.images.isNotEmpty() && !running)),
+                finishing = turn?.let { it.finished == null && it.state == dev.agentsoul.mobile.core.TurnState.Finishing } == true,
             )
             }
         }
@@ -511,6 +512,8 @@ private fun Composer(
     onQueue: () -> Unit,
     onSend: () -> Unit,
     canSend: Boolean,
+    /** 回合在收尾：这时发送按「排队」处理（插话会被引擎丢掉）。 */
+    finishing: Boolean = false,
 ) {
     val p = Soul.palette
     val shape = p.blockShape(15f)
@@ -566,7 +569,7 @@ private fun Composer(
                 enabled = canSend,
                 modifier = Modifier.testTag("chat_send"),
                 colors = if (running) ButtonDefaults.buttonColors(containerColor = p.warn, contentColor = dev.agentsoul.mobile.ui.theme.contrastOn(p.warn)) else ButtonDefaults.buttonColors(),
-            ) { Text(if (running) "插话" else "发送") }
+            ) { Text(if (finishing) "排队" else if (running) "插话" else "发送") }
         }
     }
 }
