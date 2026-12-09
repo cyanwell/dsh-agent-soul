@@ -74,7 +74,12 @@ class UiMockDesktop(
     @Volatile var memInstanceId = instanceId
         private set
 
-    /** 电脑账本里本机写的一行。[secret]：这一行带密钥，导出时只报 SECRET。 */
+    /**
+     * 电脑账本里本机写的一行。
+     * - [secret]：这一行带密钥，导出时只报 SECRET。
+     * - [seed]：首装种子（写入者是种子会话、正文以「《墨》账本 SQLite（mo_ledger）初始化完成」开头的那条 fact）。
+     *   导出时不出站，计入 filtered（协议第 3 节，12-10 补）；首行指纹照样按它算。
+     */
     data class MemRow(
         val row: Long,
         val t: String,
@@ -86,6 +91,7 @@ class UiMockDesktop(
         val feel: String? = null,
         val by: String? = "d1e2f3a4",
         val secret: Boolean = false,
+        val seed: Boolean = false,
     )
 
     @Volatile var memRows: List<MemRow> = listOf(
@@ -213,7 +219,7 @@ class UiMockDesktop(
         var next = after
         var rowsBytes = 0
         for (r in scanned) {
-            if (r.type !in SYNC_TYPES || r.audience !in SYNC_AUDIENCES || r.scene !in SYNC_SCENES) {
+            if (r.seed || r.type !in SYNC_TYPES || r.audience !in SYNC_AUDIENCES || r.scene !in SYNC_SCENES) {
                 filtered++
                 next = r.row
                 continue
