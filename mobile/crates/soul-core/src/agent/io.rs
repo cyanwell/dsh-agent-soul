@@ -83,6 +83,12 @@ pub trait TurnIo: Send + Sync {
     fn request_approval<'a>(&'a self, req: ApprovalAsk) -> BoxFuture<'a, ApprovalReply>;
     /// 取走排队的插话纠偏（每步开头调用）。
     fn take_steers(&self) -> Vec<String>;
+
+    /// 回合收尾时调用：**原子地**取走排队的插话；一条都没有就「关门」，之后的插话要明确报错。
+    /// 默认实现只是取走（测试用的 IO 不关心关门）；界面那一侧（soul-ffi）要实现成真正原子的。
+    fn close_steers(&self) -> Vec<String> {
+        self.take_steers()
+    }
 }
 
 /// 什么都不做的实现：问题一律当作关掉弹窗，审批一律拒绝。

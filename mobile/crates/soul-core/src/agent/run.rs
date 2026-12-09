@@ -386,10 +386,17 @@ impl AgentLoop {
 
     /// 把排队的插话纠偏落成一条 user 帧（`steer: true`），返回条数。回合已取消就不取。
     fn apply_steers(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken) -> usize {
+        self.apply_steers_with(sid, io, cancel, false)
+    }
+
+    /// `closing`：回合要收尾了——用 [`TurnIo::close_steers`] 原子地「取走或关门」：
+    /// 取到了就照常落帧、再走一步；没取到，之后的 `steer` 会被明确拒绝（不会 Ok 了又丢掉）。
+    fn apply_steers_with(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken, closing: bool) -> usize {
         if cancel.is_cancelled() {
             return 0;
         }
-        let texts: Vec<String> = io.take_steers().into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        let taken = if closing { io.close_steers() } else { io.take_steers() };
+        let texts: Vec<String> = taken.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
         if texts.is_empty() {
             return 0;
         }
@@ -817,8 +824,9 @@ impl AgentLoop {
                 continue;
             }
 
-            // 回合本该结束，但最后一次调用期间又到了纠偏：落盘后再走一步
-            let late = self.apply_steers(sid, io, cancel);
+            // 回合本该结束，但最后一次调用期间又到了纠偏：落盘后再走一步。
+            // 这里用「取走或关门」：没有迟到的插话就关门，之后的 steer 明确报错，不会被悄悄丢掉
+            let late = self.apply_steers_with(sid, io, cancel, true);
             if late > 0 {
                 late_steers = late;
                 continue;

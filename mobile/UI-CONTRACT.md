@@ -110,7 +110,7 @@
 
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
-| `steer(text)` | 同步 | 抛 | 回合中插话纠偏 |
+| `steer(text)` | 同步 | 抛 | 回合中插话纠偏。回合已经在收尾（最后一次取插话时一条都没有）时报 `Busy(TURN_FINISHING)`：这条插话**没有进去**，界面要把原文还回输入框，或者等回合结束后作为新消息发。回合已经结束报 `NotFound`。返回 Ok 的插话一定会进回合，不会被悄悄丢掉 |
 | `answer(askId, AskAnswer)` | 同步 | 抛 | `Choice` / `Text` / `Dismissed` |
 | `approve(requestId, ApprovalDecision)` | 同步 | 抛 | `Approve` 时由引擎签一次性票据；也可以 `Deny` |
 | `cancel()` | 同步 | | 幂等 |
