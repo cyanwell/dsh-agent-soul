@@ -294,7 +294,16 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
         LaunchedEffect(f.seq, i) {
             val img = ui.current?.let { vm.image(it, f.seq, i.toUInt()) }
             // 原图解码放到后台线程
-            bmp = img?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size)?.asImageBitmap() } }
+            bmp = img?.let {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    // 按屏幕尺寸采样解码（长边不超过约 2048），大图不按原分辨率进内存
+                    val o = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size, o)
+                    var s = 1
+                    while (maxOf(o.outWidth, o.outHeight) / (s * 2) >= 2048) s *= 2
+                    android.graphics.BitmapFactory.decodeByteArray(it.bytes, 0, it.bytes.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })?.asImageBitmap()
+                }
+            }
         }
         AlertDialog(
             onDismissRequest = { lightbox = null },
@@ -781,7 +790,8 @@ private fun QueueStrip(queue: List<Queued>, held: String?, running: Boolean, onR
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (held != null && !running) Button(onClick = onSendHead, modifier = Modifier.testTag("chat_queue_send_head")) { Text("发送队首") }
+            // 没有回合在跑就给「发送队首」（不只在被扣住时）：免得回合刚结束才入队的条目卡住没人发
+            if (!running) Button(onClick = onSendHead, modifier = Modifier.testTag("chat_queue_send_head")) { Text("发送队首") }
             TextButton(onClick = onClear, modifier = Modifier.testTag("chat_queue_clear")) { Text("清空队列") }
         }
     }

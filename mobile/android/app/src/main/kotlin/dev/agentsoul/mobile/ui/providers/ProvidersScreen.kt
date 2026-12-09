@@ -533,7 +533,11 @@ private fun CustomDialog(
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(d.copy(id = id), key.text.toString()) }, enabled = canSave, modifier = Modifier.testTag("custom_save")) { Text("保存") }
+            Button(onClick = {
+                onSave(d.copy(id = id), key.text.toString())
+                // key 明文只待到提交为止：保存失败也清掉（UI-CONTRACT §3.1 第 4 条），失败时请重新填
+                key.clearText()
+            }, enabled = canSave, modifier = Modifier.testTag("custom_save")) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )

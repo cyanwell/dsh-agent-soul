@@ -29,10 +29,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 
 /** 一页帧数和最多保留的帧数（电脑端分页上限 300 → 2000）。 */
 private const val PAGE = 100
 private const val MAX_FRAMES = 2000
+private const val MAX_IMAGE_BYTES = 4 * 1024 * 1024
 
 /** 选好、还没发出去的一张图。 */
 data class PendingImage(val mediaType: String, val bytes: ByteArray, val name: String)
@@ -88,8 +90,25 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 正在跑（或刚跑完、还没刷新帧）的回合。 */
     val turn: StateFlow<TurnUiState?> = _turn.asStateFlow()
 
-    private var handle: TurnHandle? = null
-    private var collectJob: Job? = null
+    /**
+     * 正在跟的回合：属于哪个会话、回合 id、句柄、收集任务，放在一起原子地换。
+     * 切到别的会话时整个换掉（旧句柄只 close、不取消回合）；发送、停止、回答、批准都先核对会话。
+     */
+    private class Follow(val sid: String, val turnId: String?, val handle: TurnHandle?, val job: Job)
+
+    private val following = java.util.concurrent.atomic.AtomicReference<Follow?>(null)
+
+    /** 这个会话当前跟着的回合（没有或者是别的会话的就返回 null）。 */
+    private fun followFor(sid: String): Follow? = following.get()?.takeIf { it.sid == sid }
+
+    /** 放掉当前跟着的回合：取消收集、close 句柄，回合本身照常跑（ForegroundService 保活）。 */
+    private fun detach() {
+        following.getAndSet(null)?.let { old ->
+            old.job.cancel()
+            runCatching { old.handle?.close() }
+        }
+        _turn.value = null
+    }
 
     init {
         io {
@@ -104,8 +123,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 block(holder.engine())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: SoulException) {
                 _ui.update { it.copy(error = describe(e)) }
+            } catch (e: Exception) {
+                // 引擎内部错误、用已 close 的句柄、读图失败之类：显示出来，不让 App 崩
+                _ui.update { it.copy(error = "出错了：${e.message ?: e.javaClass.simpleName}") }
             }
         }
     }
@@ -136,41 +160,70 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 error = null,
             )
         }
+        // 换了会话：先放掉原来那个会话的回合（只 close 句柄，回合照常跑）
+        following.get()?.let { if (it.sid != sid) detach() }
         val active = engine.activeTurns().firstOrNull { it.sessionId == sid }
-        if (active != null && _turn.value?.turnId != active.turnId) {
-            // 页面重建：拿回句柄，再挂 observer（引擎先补发当前状态和挂起的弹窗）
+        val cur = followFor(sid)
+        if (active != null && cur?.turnId != active.turnId) {
+            // 页面重建或切回来：拿回句柄，再挂 observer（引擎先补发当前状态和挂起的弹窗）
             val s = TurnSession()
             val h = engine.turnHandle(active.turnId)
             try {
                 engine.attachObserver(active.turnId, s)
-                follow(s, h, sid)
+                follow(s, h, sid, active.turnId)
             } catch (e: SoulException.NotFound) {
                 // 刚好跑完了：帧已经刷过
-                h?.close()
+                runCatching { h?.close() }
             }
-        } else if (active == null) {
+        } else if (active == null && cur == null) {
             _turn.value = null
         }
     }
 
-    private fun follow(s: TurnSession, h: TurnHandle?, sid: String) {
-        handle = h
-        collectJob?.cancel()
-        collectJob = viewModelScope.launch {
-            s.ui.collect { st ->
-                _turn.value = st
-                val fin = st.finished
-                if (fin != null) {
-                    _ui.update { it.copy(lastUsage = fin.usage) }
-                    io { engine ->
-                        open(engine, _ui.value.current ?: return@io)
-                        drainQueue(engine, sid, fin.outcome)
-                    }
-                    h?.close()
-                    if (handle === h) handle = null
-                    collectJob?.cancel()
+    /**
+     * 跟一个回合。收集到回合结束就自己停（不在收集里取消自己）；只有它还是「当前跟着的回合」时才更新界面。
+     * 换下来的旧句柄在这里 close。
+     */
+    private fun follow(s: TurnSession, h: TurnHandle?, sid: String, turnId: String?) {
+        var meRef: Follow? = null
+        val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val me = meRef
+            val last = s.ui.first { st ->
+                if (following.get() === me) _turn.value = st
+                st.finished != null
+            }
+            val fin = last.finished ?: return@launch
+            // 还是当前跟着的回合才收尾；已经被换掉的（切了会话）什么都不做
+            if (following.compareAndSet(me, null)) {
+                runCatching { h?.close() }
+                _ui.update { it.copy(lastUsage = fin.usage) }
+                io { engine ->
+                    open(engine, _ui.value.current ?: return@io)
+                    drainQueue(engine, sid, fin.outcome)
                 }
             }
+        }
+        val mine = Follow(sid, turnId, h, job)
+        meRef = mine
+        val old = following.getAndSet(mine)
+        if (old != null) {
+            old.job.cancel()
+            if (old.handle !== h) runCatching { old.handle?.close() }
+        }
+        job.start()
+    }
+
+    /**
+     * 用这个会话当前回合的句柄做一件事。句柄可能刚被回合结束时 close 掉（另一个线程），
+     * 这时当作「回合已经结束」，返回 false，不抛。
+     */
+    private fun withHandle(sid: String, block: (TurnHandle) -> Unit): Boolean {
+        val h = followFor(sid)?.handle ?: return false
+        return try {
+            block(h)
+            true
+        } catch (e: IllegalStateException) {
+            false
         }
     }
 
@@ -214,10 +267,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 队列被扣住时，用户点「发送队首」。 */
     fun sendQueuedHead() {
-        val running = _turn.value?.let { it.finished == null } == true
-        if (running) return
         io { engine ->
             val sid = _ui.value.current ?: return@io
+            if (followFor(sid) != null) return@io
             val head = _ui.value.queue.firstOrNull { it.sessionId == sid } ?: return@io
             sendHead(engine, sid, head)
         }
@@ -228,7 +280,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val s = TurnSession()
         val h = engine.startTurn(sid, UserInput(text, imgs), s)
         _ui.update { it.copy(pending = null, error = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
-        follow(s, h, sid)
+        // 记下回合 id：随后的 refresh/open 看到同一个回合就不会再挂一次 observer
+        follow(s, h, sid, runCatching { h.turnId() }.getOrNull())
         // 回合已经开起来了：后面刷新失败也不能往外抛（否则调用方会以为没发出去而重发）
         try {
             // 保留往前翻过的历史
@@ -262,16 +315,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun send(text: String) {
         val t = text.trim()
         if (t.isEmpty() && _ui.value.images.isEmpty()) return
-        val running = _turn.value?.let { it.finished == null } == true
         io { engine ->
             val sid = _ui.value.current ?: return@io
-            if (running) {
-                val h = handle ?: engine.activeTurns().firstOrNull { it.sessionId == sid }?.let { engine.turnHandle(it.turnId) }
-                try {
-                    h?.steer(t)
+            // 只有「这个会话」有回合在跟着才算插话；别的会话的回合不算（切会话后不能插进原来那个会话）
+            if (followFor(sid) != null) {
+                val ok = try {
+                    withHandle(sid) { it.steer(t) }
                 } catch (e: SoulException) {
                     _ui.update { it.copy(error = describe(e), restoreInput = t) }
+                    return@io
                 }
+                // 回合刚好结束、句柄已经放掉：这句没插进去，还给输入框，由用户决定要不要作为新消息发
+                if (!ok) _ui.update { it.copy(error = "回合刚结束，这句没插进去，已放回输入框", restoreInput = t) }
                 return@io
             }
             val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
@@ -286,22 +341,24 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 停止：只停当前会话的回合。 */
     fun stop() = io { engine ->
-        val h = handle
-        if (h != null) {
-            h.cancel()
-        } else {
-            val sid = _ui.value.current ?: return@io
+        val sid = _ui.value.current ?: return@io
+        if (!withHandle(sid) { it.cancel() }) {
             engine.activeTurns().filter { it.sessionId == sid }.forEach { engine.cancelTurn(it.turnId) }
         }
     }
 
+    /** 回答 ask_user：只发给当前会话的回合。 */
     fun answer(askId: String, answer: AskAnswer) = io { _ ->
-        handle?.answer(askId, answer)
+        val sid = _ui.value.current ?: return@io
+        withHandle(sid) { it.answer(askId, answer) }
     }
 
+    /** 批准 / 拒绝：只发给当前会话的回合。 */
     fun approve(requestId: String, approve: Boolean) = io { _ ->
-        handle?.approve(requestId, if (approve) ApprovalDecision.APPROVE else ApprovalDecision.DENY)
+        val sid = _ui.value.current ?: return@io
+        withHandle(sid) { it.approve(requestId, if (approve) ApprovalDecision.APPROVE else ApprovalDecision.DENY) }
     }
 
     fun resolve(action: InterruptAction) = io { engine ->
@@ -310,12 +367,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(pending = null) }
         if (h != null) {
             val s = TurnSession()
+            val tid = h.turnId()
             try {
-                engine.attachObserver(h.turnId(), s)
+                engine.attachObserver(tid, s)
+                follow(s, h, sid, tid)
             } catch (e: SoulException.NotFound) {
-                // 续跑的回合已经跑完了：下面 open() 会刷出结果
+                // 续跑的回合已经跑完了：不跟了，下面 open() 会刷出结果
+                runCatching { h.close() }
             }
-            follow(s, h, sid)
         }
         open(engine, sid)
     }
@@ -327,12 +386,29 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** PickVisualMedia 选回来的图：读出字节交给 Rust 校验（最多 6 张、单张 4MB、合计 12MB、看文件头）。 */
     fun attach(uris: List<android.net.Uri>) = io { _ ->
         val cr = getApplication<android.app.Application>().contentResolver
+        var tooBig = 0
         val picked = uris.take(6).mapNotNull { uri ->
             val type = cr.getType(uri) ?: "image/jpeg"
-            val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@mapNotNull null
+            // 单张最多 4MB（UI-CONTRACT §1.5）：最多读 4MB + 1 字节，超了就不要，不把大文件整个读进内存
+            val bytes = cr.openInputStream(uri)?.use { input ->
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n < 0) break
+                    total += n
+                    if (total > MAX_IMAGE_BYTES) return@use null
+                    buf.write(chunk, 0, n)
+                }
+                buf.toByteArray()
+            } ?: run {
+                tooBig++
+                return@mapNotNull null
+            }
             PendingImage(type, bytes, uri.lastPathSegment ?: "图片")
         }
-        _ui.update { it.copy(images = (it.images + picked).take(6)) }
+        _ui.update { it.copy(images = (it.images + picked).take(6), error = if (tooBig > 0) "有 $tooBig 张图超过 4MB 或读不出来，没有加上" else it.error) }
     }
 
     fun clearImages() = _ui.update { it.copy(images = emptyList()) }
@@ -359,22 +435,31 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 检查器「遥测」：上下文统计（含前缀复用率）。 */
     suspend fun stats(sid: String): dev.agentsoul.mobile.core.ContextStats? =
-        kotlinx.coroutines.withContext(Dispatchers.IO) { holder.engine().contextStats(sid) }
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                holder.engine().contextStats(sid)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+        }
 
     /** 灯箱：按需取原图（翻页时不碰图片）。 */
     suspend fun image(sid: String, seq: ULong, index: UInt): FrameImage? =
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             try {
                 holder.engine().frameImage(sid, seq, index)
-            } catch (e: SoulException) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 null
             }
         }
 
     override fun onCleared() {
         // 回合不随页面取消（ForegroundService 负责保活）；只放掉句柄
-        handle?.close()
-        handle = null
+        following.getAndSet(null)?.let { runCatching { it.handle?.close() } }
         super.onCleared()
     }
 }

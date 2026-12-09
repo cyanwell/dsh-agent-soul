@@ -45,8 +45,13 @@ open class EngineVm(app: Application) : AndroidViewModel(app) {
             _busy.value = true
             try {
                 block(holder.engine())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: SoulException) {
                 _error.value = describe(e)
+            } catch (e: Exception) {
+                // 引擎内部错误、IO / 权限错误等：显示出来，不让 App 崩
+                _error.value = "出错了：${e.message ?: e.javaClass.simpleName}"
             } finally {
                 _busy.value = false
             }
