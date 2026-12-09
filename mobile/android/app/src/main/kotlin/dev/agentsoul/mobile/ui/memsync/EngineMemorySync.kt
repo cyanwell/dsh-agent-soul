@@ -74,6 +74,10 @@ class EngineMemorySync(private val holder: EngineHolder) : MemorySyncApi {
             MemorySyncMode.BOTH -> SyncMode.BOTH
         }
 
+        /** 电脑端不带记忆同步（老版本，比如官方 2.6.0）时给人看的话。 */
+        const val DESKTOP_UNSUPPORTED =
+            "这台电脑上的 AgentSoul 还不支持记忆同步（官方 2.6.0 没有这个功能，要等带记忆同步的电脑端版本）。连接电脑聊天不受影响。"
+
         /** 错误码 → 给人看的话（契约 §1.15 的错误码表；其余同 §1.13）。 */
         fun translate(e: SoulException): MemorySyncException = when {
             e is SoulException.Gate && e.code == "MEMSYNC_DISABLED" -> MemorySyncException("记忆同步是关着的：先选一个同步方向")
@@ -95,6 +99,9 @@ class EngineMemorySync(private val holder: EngineHolder) : MemorySyncApi {
             e is SoulException.Invalid && e.code == "BODY_TOO_LARGE" -> MemorySyncException("这一页太大，电脑端没收（正常不会出现）：这次没有写入")
             e is SoulException.NotConfigured && e.code == "LINK_NOT_PAIRED" -> MemorySyncException("还没连接电脑", needsLink = true)
             e is SoulException.Gate && e.code == "LINK_UNPAIRED" -> MemorySyncException("电脑那边已经取消了这台手机的配对，请重新配对", needsLink = true)
+            // 电脑端没有 /api/memory/* 路由：官方 2.6.0 的手机通道一律回 404 NO_ROUTE（src/chat/mobile.mjs），核心层报 Http(404)。
+            // 这里只有记忆同步的调用会走到，404 就是电脑端版本不带这个功能；不是开关没开，不引导去电脑上开。
+            e is SoulException.Http && e.status.toInt() == 404 -> MemorySyncException(DESKTOP_UNSUPPORTED)
             else -> MemorySyncException(dev.agentsoul.mobile.ui.desktop.EngineDesktopLink.translate(e).message ?: (e.message ?: e.javaClass.simpleName))
         }
     }
