@@ -77,7 +77,8 @@ fn model_override_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     {
         let (engine, _e) = open(dir.path(), true);
-        assert_eq!(engine.info().ffi_api_version, 8);
+        // 这一组接口在 FFI 9 加入（并行分支合并后顺延过一次）；具体号以 FFI_API_VERSION 为准，p0 已核对两者一致
+        assert!(engine.info().ffi_api_version >= 9);
         // 预设命中：别名换成正式 id；默认 4096 输出；大窗口的预算被上限 40000 封住
         let p = engine.model_profile("deepseek".into(), "deepseek-chat".into()).unwrap();
         assert_eq!((p.provider.as_str(), p.window_source, p.max_output_tokens, p.budget_tokens), ("deepseek-official", WindowSource::Preset, 4096, 40_000));
