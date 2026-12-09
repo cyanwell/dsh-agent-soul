@@ -787,7 +787,24 @@ export class LlmClient {
       for (const [id, spec] of entries) {
         if (!spec || typeof spec !== 'object') continue;
         try {
-          const prof = normalizeProviderProfile(id, spec, nextExplicitAuthStyle);
+          // ★ 若 o.providers[id] 正是当前激活的顶层供应商，缺失的端点/协议/密钥必须继承 defaultProfile，
+          //   严禁空字段回退到 DEFAULT_BASE（否则中转站点保存一次模型清单就会被洗回 api.deepseek.com 报 401！）
+          const isSameAsActive = String(id || spec.provider || '').trim() === defaultProfile.id;
+          const mergedSpec = isSameAsActive
+            ? {
+                ...spec,
+                protocol: spec.protocol || defaultProfile.protocol,
+                baseUrl: (typeof spec.baseUrl === 'string' && spec.baseUrl.trim()) ? spec.baseUrl : defaultProfile.baseUrl,
+                apiKey: (typeof spec.apiKey === 'string' && spec.apiKey.trim()) ? spec.apiKey : defaultProfile.apiKey,
+                apiKeySource: spec.apiKeySource || (spec.apiKey ? 'config' : defaultProfile.apiKeySource),
+                apiKeyRef: (typeof spec.apiKeyRef === 'string' && spec.apiKeyRef.trim()) ? spec.apiKeyRef : defaultProfile.apiKeyRef,
+                model: (typeof spec.model === 'string' && spec.model.trim()) ? spec.model : defaultProfile.model,
+                maxTokens: spec.maxTokens != null ? spec.maxTokens : defaultProfile.maxTokens,
+                temperature: spec.temperature != null ? spec.temperature : defaultProfile.temperature,
+                authStyle: (typeof spec.authStyle === 'string' && spec.authStyle.trim()) ? spec.authStyle : defaultProfile.authStyle,
+              }
+            : spec;
+          const prof = normalizeProviderProfile(id, mergedSpec, nextExplicitAuthStyle);
           nextProviders.set(prof.id, prof);
         } catch { /* 坏 provider 项跳过，不炸启动或热重载 */ }
       }

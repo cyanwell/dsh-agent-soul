@@ -1168,7 +1168,8 @@ export function syncFromSessionTail(options) {
     summaryOrder.push(s.cmpId);
     addedSummaryIds.add(s.cmpId);
   }
-  if (wordLines.size === 0) fail('the declared sources produced no user/assistant rows at all; refusing to emit an empty generation');
+  const effectiveWordsCount = deltaOnly ? (Number(prior.wordsCount || 0) + wordLines.size) : wordLines.size;
+  if (effectiveWordsCount === 0) fail('the declared sources produced no user/assistant rows at all; refusing to emit an empty generation');
 
   // ★★ 2026-11-17（阶段 3 · 追加模式）：把「本代**新增**的行」单独落一份。
   //
@@ -1208,7 +1209,12 @@ export function syncFromSessionTail(options) {
     }
   }
 
-  const maxSeq = maxOf(wordRows.map((r) => Number(r.key[1])));
+  const priorCursorSeq = deltaOnly && prior && prior.cursor && Number.isSafeInteger(prior.cursor.seq)
+    ? prior.cursor.seq
+    : 0;
+  const maxSeq = wordRows.length > 0
+    ? Math.max(priorCursorSeq, maxOf(wordRows.map((r) => Number(r.key[1])), 0))
+    : priorCursorSeq;
   const tailState = { version: SESSION_TAIL_VERSION, files: stateFiles };
   const snapshot = Object.keys(stateFiles).sort().map((f) => ({ file: f, key: stateFiles[f].key, nextByte: stateFiles[f].nextByte }));
   const snapshotSha = sha256(Buffer.from(JSON.stringify(snapshot), 'utf8'));

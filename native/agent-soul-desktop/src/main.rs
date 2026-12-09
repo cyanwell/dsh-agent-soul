@@ -4187,21 +4187,6 @@ impl AgentSoulApp {
                                     switch_theme_to = Some(next_theme);
                                 }
                             }
-
-                            if self.lifecycle.is_spawned_by_self() {
-                                let stop_lbl = if ultra_compact {
-                                    ""
-                                } else {
-                                    "关窗停 Core"
-                                };
-                                toggle_pill_switch(
-                                    ui,
-                                    &mut self.lifecycle.stop_on_exit,
-                                    stop_lbl,
-                                    tp.semantic_ok,
-                                )
-                                .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
-                            }
                         });
                     });
                 }
@@ -4342,6 +4327,16 @@ impl AgentSoulApp {
                             tp.text_secondary,
                             self.elapsed,
                         );
+                        if self.lifecycle.is_spawned_by_self() {
+                            render_micro_dot(ui);
+                            toggle_pill_switch(
+                                ui,
+                                &mut self.lifecycle.stop_on_exit,
+                                "关窗停 Core",
+                                tp.semantic_ok,
+                            )
+                            .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
+                        }
                         render_micro_dot(ui);
                         let token_ok = self.cfg.token.is_some();
                         render_micro_badge(

@@ -37,12 +37,25 @@ pub struct AurabotRuntimeState {
 }
 
 impl AurabotRuntimeState {
+    /// 解析 AuraBot 唯一真相数据目录：
+    /// 1. 优先读取由 Core 透传或用户显式设置的 `AURABOT_DATA_DIR`（与 Node AuraBot `src/aurabot/src/core/store.js` 完全统一）；
+    /// 2. 否则回退到 `<dataDir>/aurabot`。
+    pub fn resolve_aurabot_base_dir(data_dir: &Path) -> PathBuf {
+        if let Ok(raw) = std::env::var("AURABOT_DATA_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        data_dir.join("aurabot")
+    }
+
     /// 基于微内核 `data_dir` 初始化 AuraBot 状态：
-    /// - 配置文件：`<dataDir>/aurabot/config.json`
-    /// - SQLite 账本：`<dataDir>/aurabot/aurabot.db`
-    /// - 人设目录：`<dataDir>/aurabot/personas`
+    /// - 配置文件：`<aurabotDir>/config.json`
+    /// - SQLite 账本：`<aurabotDir>/aurabot.db`
+    /// - 人设目录：`<aurabotDir>/personas`
     pub fn init(data_dir: &Path) -> Self {
-        let base = data_dir.join("aurabot");
+        let base = Self::resolve_aurabot_base_dir(data_dir);
         let config_path = base.join("config.json");
         let db_path = base.join("aurabot.db");
         let personas_dir = base.join("personas");

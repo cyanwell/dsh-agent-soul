@@ -9,9 +9,29 @@
 //      without crashing the host Node process.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+
+/**
+ * 解析 AuraBot 唯一真相源目录，对齐 Node AuraBot (`src/aurabot/src/core/store.js`)：
+ *   1. 显式环境变量 `AURABOT_DATA_DIR`
+ *   2. 已有配置的 `DSH_HOME/plugins-data/aurabot`（或 `~/.dsh/plugins-data/aurabot`）
+ *   3. 回退到当前 AgentSoul 的 `<dataDir>/aurabot`（便携版/纯净安装）
+ */
+export function resolveAurabotDataDir(dataDir) {
+  const explicit = String(process.env.AURABOT_DATA_DIR || '').trim();
+  if (explicit) return explicit;
+  const dshHome = String(process.env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh');
+  const dshAurabotDir = path.join(dshHome, 'plugins-data', 'aurabot');
+  try {
+    if (fs.existsSync(path.join(dshAurabotDir, 'config.json'))) {
+      return dshAurabotDir;
+    }
+  } catch { /* ignore */ }
+  return path.join(String(dataDir), 'aurabot');
+}
 
 let activeKernelClient = null;
 
@@ -286,12 +306,17 @@ export function createKernelClient(opts = {}) {
 
       const args = ['--data-dir', String(dataDir), '--port', '0', '--watch-stdin'];
       if (soulRoot) args.push('--soul-root', String(soulRoot));
+      const aurabotDataDir = resolveAurabotDataDir(dataDir);
 
       let spawned;
       try {
         spawned = spawnFn(binPath, args, {
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            AURABOT_DATA_DIR: aurabotDataDir,
+          },
         });
       } catch (e) {
         lastError = String((e && e.message) || e);

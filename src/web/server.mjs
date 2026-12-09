@@ -3333,9 +3333,14 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const prev = Object.prototype.hasOwnProperty.call(dict, providerId) && dict[providerId] && typeof dict[providerId] === 'object'
           ? dict[providerId]
           : {};
+        const isCurrentActive = String(next.llm.provider || '').trim() === providerId;
         dict[providerId] = {
           ...prev,
           provider: providerId,
+          ...(isCurrentActive && !prev.protocol && next.llm.protocol ? { protocol: next.llm.protocol } : {}),
+          ...(isCurrentActive && !prev.baseUrl && next.llm.baseUrl ? { baseUrl: next.llm.baseUrl } : {}),
+          ...(isCurrentActive && !prev.apiKeyRef && next.llm.apiKeyRef ? { apiKeyRef: next.llm.apiKeyRef } : {}),
+          ...(isCurrentActive && !prev.defaultModel && next.llm.model ? { defaultModel: next.llm.model } : {}),
           models: entries,
           modelOverrides: mergedOverrides,
           ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
