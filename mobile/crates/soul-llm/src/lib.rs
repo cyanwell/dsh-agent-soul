@@ -3,13 +3,17 @@
 //! - P0：TLS 自检，证明 rustls + ring + webpki-roots 这条链能在目标设备上编译、链接、运行。
 //! - P2：openai 兼容的流式协议（[`client`]），预设表（[`presets`]），请求体与思考参数（[`body`]），
 //!   流式解析（[`sse`]），发出前 / 发出后两种失败（[`error`]、[`http`]），免 key 规则（[`profile`]），
-//!   自定义供应商校验（[`custom`]），模型探测（[`probe`]）。anthropic、gemini 两种协议排在 P6 之前补齐。
+//!   自定义供应商校验（[`custom`]），模型探测（[`probe`]）。
+//! - anthropic（[`body_anthropic`]、[`sse_anthropic`]）、gemini（[`body_gemini`]、[`sse_gemini`]）两种协议
+//!   逐语义移植电脑端 2.5.0，含轮内思考回传（`ChatResult::thinking` / 请求侧 `__thinking`）和关思考兼容。
 //!
 //! 本 crate 不碰文件：密钥由调用方通过 [`client::KeySource`] 按引用提供，配置由调用方整体传入。
 
 use std::sync::Arc;
 
 pub mod body;
+pub mod body_anthropic;
+pub mod body_gemini;
 pub mod client;
 pub mod custom;
 pub mod error;
@@ -19,6 +23,8 @@ pub mod presets;
 pub mod probe;
 pub mod profile;
 pub mod sse;
+pub mod sse_anthropic;
+pub mod sse_gemini;
 pub mod tts;
 pub mod usage;
 pub mod weburl;

@@ -24,9 +24,9 @@ impl Protocol {
         }
     }
 
-    /// 手机端已经实现的协议。P2 只有 openai 兼容协议，anthropic、gemini 排在 P6 之前补齐（DESIGN.md §2.11）。
+    /// 手机端已经实现的协议：openai 兼容、anthropic Messages、gemini generateContent 三种都已移植（电脑端 2.5.0）。
     pub fn implemented(&self) -> bool {
-        matches!(self, Protocol::OpenAi)
+        matches!(self, Protocol::OpenAi | Protocol::Anthropic | Protocol::Gemini)
     }
 }
 
@@ -165,6 +165,8 @@ pub struct Profile {
     pub temperature: f64,
     /// 已归一化：空串表示不发任何思考参数。
     pub reasoning_effort: &'static str,
+    /// 关思考兼容（逐模型覆写 `disable_thinking_compat`，电脑端 `strictNoThinking`）。
+    pub strict_no_thinking: bool,
     pub prompt_cache: bool,
     pub prompt_cache_key: String,
     pub force_prompt_cache_key: bool,
@@ -224,6 +226,7 @@ pub fn normalize_provider_profile(raw: &ProviderConfig) -> Result<Profile, LlmEr
         max_tokens: 4096,
         temperature: 0.7,
         reasoning_effort: "",
+        strict_no_thinking: false,
         prompt_cache: true,
         prompt_cache_key: String::new(),
         force_prompt_cache_key: false,
@@ -288,6 +291,9 @@ mod tests {
         assert_eq!(normalize_protocol("Claude").unwrap(), Protocol::Anthropic);
         assert_eq!(normalize_protocol("google").unwrap(), Protocol::Gemini);
         assert!(matches!(normalize_protocol("grpc"), Err(LlmError::UnknownProtocol(_))));
+        for p in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Gemini] {
+            assert!(p.implemented(), "{} 协议应已实现", p.as_str());
+        }
     }
 
     #[test]
@@ -299,6 +305,11 @@ mod tests {
         assert_eq!(normalize_base_url("", Protocol::OpenAi, Some("openai")), "https://api.openai.com/v1");
         assert_eq!(normalize_base_url("", Protocol::OpenAi, Some("anthropic")), "https://api.deepseek.com", "预设协议不对时用协议默认值");
         assert_eq!(normalize_base_url("  ", Protocol::OpenAi, None), "https://api.deepseek.com");
+        // 同电脑端：anthropic 去掉 /v1，gemini 留空时默认带 /v1beta
+        assert_eq!(normalize_base_url("https://x.example/v1/", Protocol::Anthropic, None), "https://x.example");
+        assert_eq!(normalize_base_url("", Protocol::Anthropic, Some("claude")), "https://api.anthropic.com");
+        assert_eq!(normalize_base_url("", Protocol::Gemini, None), "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(normalize_base_url("https://g.example/v1beta/models", Protocol::Gemini, None), "https://g.example/v1beta");
     }
 
     /// 对照仓库 `llm-anthropic-keyless.test.mjs` 的 PR #37 M7A。

@@ -72,7 +72,7 @@
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
 | `providers(): List<ProviderView>` | 同步 | | 预设在前，自定义按创建时间排在后面；绝不含 key 原文 |
-| `saveProvider(ProviderInput): ProviderView` | 同步 | 抛 | 保存自定义供应商（目前只支持 openai 兼容协议）。`apiKey` 为空表示不改 key |
+| `saveProvider(ProviderInput): ProviderView` | 同步 | 抛 | 保存自定义供应商，协议可以是 openai / anthropic / gemini（期 C 起；不认识的协议报 `Invalid(PROTOCOL_NOT_IMPLEMENTED 或 INVALID_INPUT, protocol)`）。`apiKey` 为空表示不改 key |
 | `removeProvider(id)` | 同步 | 抛 | 只能删自定义的，连同它的 key |
 | `setApiKey(provider, apiKey)` / `clearApiKey(provider)` | 同步 | 抛 | key 明文只经过这一次调用，进 Keystore 加密后就丢掉 |
 | `selectModel(ModelSelection): LlmReadiness` | 同步 | 抛 | 供应商没配好就报 `NotConfigured`，不做空切换 |
@@ -183,7 +183,7 @@
 | `supportsReasoning` | Boolean? | 不填时：给了 `reasoningEfforts` 就按「非空即支持」算 |
 | `reasoningEfforts` | List<String>? | 只能是 `low` / `medium` / `high` / `max`，去重后保留原顺序 |
 | `defaultReasoningEffort` | String? | `off` / `low` / `medium` / `high` / `max` |
-| `disableThinkingCompat` | Boolean? | 关思考兼容。**期 A 只保存不生效**，期 C 起生效 |
+| `disableThinkingCompat` | Boolean? | 关思考兼容（期 C 起生效）：思考挡位为 off 时，在几种「关思考」写法之间试探，并按「地址 + 模型」记住实测可用的那种 |
 
 **`ModelProfileView`**
 
@@ -228,7 +228,7 @@
   - `startTurn` 带了图片而当前模型不支持时，报 `Invalid(code = MODEL_NO_VISION, field = images)`，回合不会开始。
   - 界面要提前用 `modelProfile(当前供应商, 当前模型).supportsVision` 把附件入口置灰，并给出「到模型设置里打开图片识别」的入口。不能只靠捕获异常。
 - **轮内思考回传**：
-  - 同一回合里，带工具调用的那一步的思考内容，会随后续每一步一起发回给模型（openai 协议写作 `reasoning_content`）。
+  - 同一回合里，带工具调用的那一步的思考内容，会随后续每一步一起发回给模型：openai 协议写作 `reasoning_content`；anthropic 回传带签名的思考块，gemini 回传 thoughtSignature（期 C 起），没有签名的不回传、不伪造。
   - 换了供应商、模型或思考挡位就清空；新回合不带。
   - 只存在内存里，不落盘，不进导出。界面不用处理。
 - **水位口径**（同电脑端 `GET /api/context/vitals`）：从会话里最后一个 summary 帧起，到最后一帧，累加各帧 `text`、`args`、`content`、`message` 的估算 token。估算规则是 UTF-16 长度 ÷ 2.2，向上取整；期 B 换成分段估算加 usage 校准。

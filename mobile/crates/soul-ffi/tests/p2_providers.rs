@@ -83,7 +83,7 @@ fn api_key_never_lands_in_plaintext_and_readiness_follows() {
     let ollama = provider(&list, "ollama");
     assert_eq!((ollama.key_state, ollama.configured, ollama.keyless), (KeyState::NotNeeded, true, true), "本机 Ollama 免 key");
     let anthropic = provider(&list, "anthropic");
-    assert!(!anthropic.protocol_supported && !anthropic.configured, "anthropic 协议手机端还没实现");
+    assert!(anthropic.protocol_supported && !anthropic.configured, "期 C 起 anthropic 协议已实现；没填 key 所以还不能用");
     assert_eq!(list.len(), 13, "13 个预设");
     assert!(!format!("{list:?}").contains(KEY), "供应商列表里绝不能有 key");
 
@@ -145,7 +145,13 @@ fn custom_providers_validation_selection_and_removal() {
     assert_eq!(invalid_field(engine.save_provider(relay("deepseek", None))).1, "id", "不能占用预设（含别名）");
     let mut anth = relay("my-claude", None);
     anth.protocol = "anthropic".into();
-    assert_eq!(invalid_field(engine.save_provider(anth)), ("PROTOCOL_NOT_IMPLEMENTED".to_string(), "protocol".to_string()));
+    // 期 C 起自定义供应商也可以用 anthropic / gemini 协议（以前这里断言 PROTOCOL_NOT_IMPLEMENTED）
+    let v = engine.save_provider(anth).unwrap();
+    assert_eq!((v.protocol.as_str(), v.protocol_supported), ("anthropic", true));
+    engine.remove_provider("my-claude".into()).unwrap();
+    let mut unknown = relay("my-grpc", None);
+    unknown.protocol = "grpc".into();
+    assert_eq!(invalid_field(engine.save_provider(unknown)).1, "protocol", "不认识的协议照样拒绝");
     let mut bad_url = relay("r2", None);
     bad_url.base_url = "https://relay.example/v1?x=1".into();
     assert_eq!(invalid_field(engine.save_provider(bad_url)).1, "baseUrl");

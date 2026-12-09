@@ -264,12 +264,15 @@ pub fn frames_to_dialog(frames: &[Frame], anchor_user_seq: Option<u64>) -> (Vec<
 }
 
 /// 同 [`frames_to_dialog`]，外加轮内思考回传（电脑端 2.5.0 `framesToDialogWithMeta` 的 `turnThinkingMap`）：
-/// `thinking` 是「工具调用 id → 那一步的思考原文」，只来自本回合内存；
-/// 带这些工具调用的 assistant 消息补上 `reasoning_content`（openai 协议的写法），已经有的不覆盖。
+/// `thinking` 是「工具调用 id → 那一步的思考载荷」，只来自本回合内存。载荷形如 `{"protocol": …}`：
+/// - openai：`{"protocol":"openai","reasoningContent":…}`，补成 assistant 消息的 `reasoning_content`；
+/// - anthropic / gemini（期 C）：原样挂在 assistant 消息的 `__thinking` 上，由 soul-llm 按协议回填签名块，绝不外发这个键。
+///
+/// 已经有的不覆盖。
 pub fn frames_to_dialog_with(
     frames: &[Frame],
     anchor_user_seq: Option<u64>,
-    thinking: Option<&std::collections::HashMap<String, String>>,
+    thinking: Option<&std::collections::HashMap<String, Value>>,
 ) -> (Vec<Value>, Option<usize>) {
     let mut msgs: Vec<Value> = Vec::new();
     let mut anchor = None;
@@ -326,11 +329,22 @@ pub fn frames_to_dialog_with(
                     _ => msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [tc]})),
                 }
                 if let (Some(map), Some(id)) = (thinking, f.str_field("callId"))
-                    && let Some(r) = map.get(id).filter(|r| !r.is_empty())
+                    && let Some(p) = map.get(id)
                     && let Some(last) = msgs.last_mut().and_then(Value::as_object_mut)
-                    && !last.contains_key("reasoning_content")
                 {
-                    last.insert("reasoning_content".into(), Value::String(r.clone()));
+                    match p.get("protocol").and_then(Value::as_str) {
+                        Some("openai") => {
+                            if let Some(r) = p.get("reasoningContent").and_then(Value::as_str).filter(|r| !r.is_empty())
+                                && !last.contains_key("reasoning_content")
+                            {
+                                last.insert("reasoning_content".into(), Value::String(r.to_string()));
+                            }
+                        }
+                        Some(_) if !last.contains_key("__thinking") => {
+                            last.insert("__thinking".into(), p.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
             "tool_result" => msgs.push(json!({

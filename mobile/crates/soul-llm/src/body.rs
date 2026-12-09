@@ -54,8 +54,17 @@ fn split_data_url(url: &str) -> Option<(String, String)> {
     RE.captures(url).map(|c| (c[1].to_string(), c[2].to_string()))
 }
 
-/// 图片块 → 线上的 url（data URL 或原样的 http 地址）。
-fn image_url_of(b: &Map<String, Value>) -> Option<String> {
+/// 归一化后的图片（仓库 `normalizeImageBlock`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Image {
+    /// base64 数据和媒体类型。
+    Data { media: String, data: String },
+    /// 原样的 http 地址。
+    Url(String),
+}
+
+/// 图片块（`image` / `image_url`）→ 归一化的图片；空的、认不出的返回 None。
+pub(crate) fn normalize_image(b: &Map<String, Value>) -> Option<Image> {
     let str_of = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
     match b.get("type").and_then(Value::as_str) {
         Some("image") => {
@@ -74,7 +83,7 @@ fn image_url_of(b: &Map<String, Value>) -> Option<String> {
                 .find(|s| !s.is_empty())
                 .unwrap_or("image/png")
                 .to_string();
-            Some(format!("data:{media};base64,{data}"))
+            Some(Image::Data { media, data })
         }
         Some("image_url") => {
             let u = match b.get("image_url") {
@@ -83,21 +92,47 @@ fn image_url_of(b: &Map<String, Value>) -> Option<String> {
                 _ => String::new(),
             };
             if let Some((media, data)) = split_data_url(&u) {
-                return Some(format!("data:{media};base64,{data}"));
+                return Some(Image::Data { media, data });
             }
-            (!u.is_empty()).then_some(u)
+            (!u.is_empty()).then_some(Image::Url(u))
         }
         _ => None,
     }
 }
 
+/// 图片块 → 线上的 url（data URL 或原样的 http 地址）。
+fn image_url_of(b: &Map<String, Value>) -> Option<String> {
+    match normalize_image(b)? {
+        Image::Data { media, data } => Some(format!("data:{media};base64,{data}")),
+        Image::Url(u) => Some(u),
+    }
+}
+
 /// 通用内容块 → OpenAI chat.completions 的消息（只有一个文字块时退回字符串）。
+///
+/// 轮内思考回传：assistant 消息自带非空的 `reasoning_content` 就原样透传；没有时，`__thinking` 是 openai 载荷
+/// 就把其中的 `reasoningContent` 写成 `reasoning_content`（电脑端 `toOpenAIMessages`）。`__thinking` 一律不外发。
 pub fn to_openai_messages(messages: &[Value]) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         let Some(obj) = m.as_object() else { continue };
+        let obj = if obj.contains_key("__thinking") {
+            let mut clean = obj.clone();
+            let thinking = clean.remove("__thinking");
+            let has_rc = clean.get("reasoning_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if !has_rc
+                && clean.get("role").and_then(Value::as_str) == Some("assistant")
+                && let Some(t) = thinking.as_ref().filter(|t| t.get("protocol").and_then(Value::as_str) == Some("openai"))
+                && let Some(rc) = t.get("reasoningContent").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                clean.insert("reasoning_content".into(), Value::String(rc.to_string()));
+            }
+            std::borrow::Cow::Owned(clean)
+        } else {
+            std::borrow::Cow::Borrowed(obj)
+        };
         let Some(Value::Array(blocks)) = obj.get("content") else {
-            out.push(m.clone());
+            out.push(Value::Object(obj.into_owned()));
             continue;
         };
         let mut parts: Vec<Value> = Vec::new();
@@ -118,7 +153,7 @@ pub fn to_openai_messages(messages: &[Value]) -> Vec<Value> {
                 _ => {}
             }
         }
-        let mut next = obj.clone();
+        let mut next: Map<String, Value> = (*obj).clone();
         let content = if parts.len() == 1 && parts[0]["type"] == "text" { parts[0]["text"].clone() } else { Value::Array(parts) };
         next.insert("content".into(), content);
         out.push(Value::Object(next));
@@ -126,7 +161,7 @@ pub fn to_openai_messages(messages: &[Value]) -> Vec<Value> {
     out
 }
 
-fn content_as_text(v: Option<&Value>) -> String {
+pub(crate) fn content_as_text(v: Option<&Value>) -> String {
     match v {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -227,10 +262,42 @@ pub fn canonicalize_tools(tools: &[Value]) -> Vec<Value> {
     named.into_iter().map(|(_, v)| v).collect()
 }
 
+/// 关思考兼容（`disable_thinking_compat`，电脑端 `strictNoThinking`）下，这个「地址 + 模型」实测可用的关思考写法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OffThinkingMode {
+    /// `reasoning_effort: "none"`。
+    ReasoningEffortNone,
+    /// `thinking: {type: "disabled"}`。
+    ThinkingDisabled,
+    /// 什么都不发（端点拒收全部关思考字段）。
+    Omit,
+}
+
+impl OffThinkingMode {
+    /// 从请求体里看出这次实际用的是哪种写法。
+    pub(crate) fn of_body(body: &Value) -> OffThinkingMode {
+        if body.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+            OffThinkingMode::ReasoningEffortNone
+        } else if body.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled") {
+            OffThinkingMode::ThinkingDisabled
+        } else {
+            OffThinkingMode::Omit
+        }
+    }
+}
+
 /// 组装 OpenAI / DeepSeek 请求体：消息、stream_options、思考参数、prompt_cache_key、工具，以及包尾。
 ///
 /// `strict_merge`：这个「地址 + 模型」之前明确拒收过「工具结果 → user」，包尾直接并进最后一条工具结果。
 pub fn build_openai_body(req: &ChatRequest, prof: &Profile, stream: bool, strict_merge: bool) -> WireBody {
+    build_openai_body_with(req, prof, stream, strict_merge, None)
+}
+
+/// 同 [`build_openai_body`]，外加关思考兼容记住的写法 `off_mode`（只在 `prof.strict_no_thinking` 时用到）。
+///
+/// 关思考兼容（电脑端 `buildOpenAIBody` 的 `strictNoThinking` 分支）：DeepSeek、挡位 off、不是固定推理模型时，
+/// 记住了写法就照记住的发；没记住时，V4 / Flash 走中转站发 `reasoning_effort: "none"`，其余发 `thinking: disabled`。
+pub fn build_openai_body_with(req: &ChatRequest, prof: &Profile, stream: bool, strict_merge: bool, off_mode: Option<OffThinkingMode>) -> WireBody {
     static FIXED_REASONER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reasoner|(?-u:\b)r1(?-u:\b)").expect("合法正则"));
     let mut messages = to_openai_messages(&req.messages);
     let tail = req.tail.as_deref().map(|t| append_tail(&mut messages, t));
@@ -252,7 +319,24 @@ pub fn build_openai_body(req: &ChatRequest, prof: &Profile, stream: bool, strict
             let fixed_reasoner = FIXED_REASONER.is_match(&prof.model);
             if eff == "off" {
                 if !fixed_reasoner {
-                    body.insert("thinking".into(), json!({"type": "disabled"}));
+                    let mode = if prof.strict_no_thinking {
+                        off_mode.unwrap_or(if is_deepseek_v4_or_flash(&prof.model) && !is_official_deepseek_endpoint(prof) {
+                            OffThinkingMode::ReasoningEffortNone
+                        } else {
+                            OffThinkingMode::ThinkingDisabled
+                        })
+                    } else {
+                        OffThinkingMode::ThinkingDisabled
+                    };
+                    match mode {
+                        OffThinkingMode::ReasoningEffortNone => {
+                            body.insert("reasoning_effort".into(), json!("none"));
+                        }
+                        OffThinkingMode::ThinkingDisabled => {
+                            body.insert("thinking".into(), json!({"type": "disabled"}));
+                        }
+                        OffThinkingMode::Omit => {}
+                    }
                 }
             } else if is_deepseek_v4_or_flash(&prof.model) {
                 // V4 / Flash：发细粒度 reasoning_effort；官方地址同时发 thinking（报 400 时由降级逻辑处理）

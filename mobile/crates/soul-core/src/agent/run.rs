@@ -356,7 +356,7 @@ impl AgentLoop {
         let mut repeat_warned_for: Option<String> = None;
         let mut pending_repeat_hint: Option<String> = None;
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
-        let mut turn_thinking: HashMap<String, String> = HashMap::new();
+        let mut turn_thinking: HashMap<String, Value> = HashMap::new();
         let mut thinking_key = String::new();
         // 上一步的预算：本步变小（中途换了窗口更小的模型）且估算已经超过它，就算「换模型缩窗」，强制压缩
         let mut prev_step_budget: Option<u64> = None;
@@ -624,12 +624,17 @@ impl AgentLoop {
                         args: if c.args.is_null() { json!({}) } else { c.args.clone() },
                     })
                     .collect();
-                // 登记这一步的思考，后续各步随这些工具调用一起回传（同电脑端 loop.mjs:2145-2156）。
-                // 目前只有 openai 协议（`reasoning_content`）；anthropic / gemini 的签名块在期 C 接上。
-                if !reasoning.is_empty() && profile.as_ref().is_some_and(|p| p.protocol == "openai") {
+                // 登记这一步的思考，后续各步随这些工具调用一起回传（同电脑端 loop.mjs:2145-2156）：
+                // 后端给了协议原样载荷就用它（anthropic 的签名块、gemini 的 thoughtSignature）；
+                // 没给、而协议是 openai 时，用思考原文拼成 reasoning_content 载荷。
+                let payload = reply.thinking.clone().or_else(|| {
+                    (!reasoning.is_empty() && profile.as_ref().is_some_and(|p| p.protocol == "openai"))
+                        .then(|| json!({"protocol": "openai", "reasoningContent": reasoning}))
+                });
+                if let Some(p) = payload.filter(|_| profile.is_some()) {
                     thinking_key = profile_key.clone();
                     for c in &calls {
-                        turn_thinking.insert(c.id.clone(), reasoning.clone());
+                        turn_thinking.insert(c.id.clone(), p.clone());
                     }
                 }
                 let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel).await {
