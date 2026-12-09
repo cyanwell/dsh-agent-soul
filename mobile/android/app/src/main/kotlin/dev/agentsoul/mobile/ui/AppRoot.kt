@@ -74,6 +74,8 @@ class RootVm(app: Application) : EngineVm(app) {
     init {
         // 「连接电脑」接上核心层（UI-CONTRACT §1.13）
         dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api = dev.agentsoul.mobile.ui.desktop.EngineDesktopLink(holder)
+        // 「反馈」接上核心层（UI-CONTRACT §1.14）
+        dev.agentsoul.mobile.ui.feedback.FeedbackState.api = dev.agentsoul.mobile.ui.feedback.EngineFeedback(holder)
     }
 
     fun refresh() = io { e ->

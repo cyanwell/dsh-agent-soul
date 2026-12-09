@@ -715,6 +715,31 @@ class UiFlowTest {
         }
     }
 
+    /**
+     * 反馈（UI-CONTRACT §1.14）：正文里混进一个假 key（带 test/FAKE/EXAMPLE 字样），生成预览后：
+     * 预览里看不到它、拦下凭据 ≥ 1、隐私门禁已核验、能打开提交页。不真的打开浏览器。
+     */
+    @Test
+    fun u_feedbackRedactedPreview() {
+        ensureOnboarded()
+        val fakeKey = "sk-test-FAKE-" + "0123456789abcdef" + "EXAMPLE"
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_feedback")
+        rule.onNodeWithTag("open_feedback").performScrollTo().performClick()
+        waitTag("feedback_page")
+        rule.onNodeWithTag("feedback_kind_BUG").performClick()
+        rule.onNodeWithTag("feedback_title").performTextInput("对话页偶尔卡住")
+        rule.onNodeWithTag("feedback_body").performTextInput("复现：发一句话就卡。我的配置里有 $fakeKey 这一行。")
+        rule.onNodeWithTag("feedback_preview").performClick()
+        waitTag("feedback_preview_card")
+        rule.waitUntil(15_000) { textOf("feedback_preview_title")?.startsWith("[Bug]") == true }
+        assertTrue("预览里不能出现假 key", textOf("feedback_preview_body")?.contains(fakeKey) == false)
+        val counts = rule.onAllNodes(hasText("拦下凭据", substring = true), useUnmergedTree = true).fetchSemanticsNodes()
+            .firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }
+        assertTrue("应该拦下至少 1 处凭据：$counts", counts != null && !counts.contains("拦下凭据 0 处"))
+        waitText("隐私门禁已核验")
+        waitTag("feedback_open")
+    }
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
     @Test
     fun p_notifySettingsSave() {
