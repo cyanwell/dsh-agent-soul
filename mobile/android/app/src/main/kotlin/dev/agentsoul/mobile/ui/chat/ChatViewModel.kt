@@ -171,7 +171,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 hasMore = page.hasMore,
                 pending = pending,
                 readiness = engine.status().llm,
-                error = null,
+                // 只在换会话时清错误：同一会话刷新（比如回合收尾）不能把刚写入的错误冲掉
+                error = if (it.current == sid) it.error else null,
             )
         }
         // 换了会话：先放掉原来那个会话的回合（只 close 句柄，回合照常跑）
@@ -357,24 +358,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 return@io
             }
             val sid = _ui.value.current ?: return@io
-            // 只有「这个会话」有回合在跟着才算插话；别的会话的回合不算（切会话后不能插进原来那个会话）
-            if (followFor(sid) != null) {
-                // 收尾阶段（Finishing）引擎已经排空过插话，再插会被丢：当作「排队」，沿用队列语义
+            // 只有「这个会话」有回合在跟着、而且还没结束才算插话（别的会话的回合不算，切会话后不能插进原来那个会话）。回合的 finished 到了、但 following 还没来得及清掉的那一小段
+            // （收尾的 compareAndSet 在 first{} 返回之后才做），按「没有回合在跑」处理，直接开新回合。
+            val live = followFor(sid) != null && _turn.value?.finished == null
+            if (live) {
+                // 收尾阶段（Finishing）引擎已经排空过插话，再插会被拒：当作「排队」，沿用队列语义
                 // （本轮 Completed 自动发；其他结束状态扣住并提示「上一轮没有正常结束」）
-                if (_turn.value?.state == dev.agentsoul.mobile.core.TurnState.Finishing && _turn.value?.finished == null) {
+                if (_turn.value?.state == dev.agentsoul.mobile.core.TurnState.Finishing) {
                     enqueue(t)
                     return@io
                 }
-                // 插话失败（NotFound、收尾时关闭插话通道的新错误等 SoulException）都把原文还回输入框
-                val ok = try {
+                val steered = try {
                     withHandle(sid) { it.steer(t) }
+                } catch (e: SoulException.NotFound) {
+                    // 回合刚好结束：这是用户主动发的新消息，下面直接开新回合（不是「结果不明自动重发」）
+                    false
                 } catch (e: SoulException) {
-                    _ui.update { it.copy(error = describe(e), restoreInput = t) }
+                    if (e is SoulException.Busy && e.code == "TURN_FINISHING") {
+                        // 收尾时插话被拒：当作排队，本轮 Completed 后自动发
+                        enqueue(t)
+                    } else {
+                        _ui.update { it.copy(error = describe(e), restoreInput = t) }
+                    }
                     return@io
                 }
-                // 回合刚好结束、句柄已经放掉：这句没插进去，还给输入框，由用户决定要不要作为新消息发
-                if (!ok) _ui.update { it.copy(error = "回合刚结束，这句没插进去，已放回输入框", restoreInput = t) }
-                return@io
+                if (steered) return@io
+                // 没插进去（回合刚结束、句柄已经放掉）：往下走，开新回合
+            }
+            // 上一轮已经结束但收尾（刷新帧、处理队列）还没跑完：等它跑完再开新回合，最多 2 秒，免得把收尾挤掉
+            kotlinx.coroutines.withTimeoutOrNull(2_000) {
+                while (followFor(sid)?.let { _turn.value?.finished != null } == true) kotlinx.coroutines.delay(20)
             }
             val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
             // 用户自己发了新消息：扣住的队列提示就不再显示（队列本身保留，由用户决定）

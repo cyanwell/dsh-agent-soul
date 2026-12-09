@@ -184,7 +184,9 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
         verticalArrangement = Arrangement.spacedBy(SoulSpacing.gutter),
     ) {
         SoulCard(Modifier.fillMaxWidth(), accentBar = statusColor(status)) {
-            CardTitle("状态") { SemanticBadge(statusLabel(status), statusColor(status), Modifier.testTag("desktop_link_status")) }
+            CardTitle("状态") { SemanticBadge(statusLabel(status), statusColor(status)) }
+            // 状态单独一行文字（所有分支都有），测试和读屏都从这里读
+            Text("状态：${statusLabel(status)}", style = Soul.type.body.copy(color = statusColor(status)), modifier = Modifier.testTag("desktop_link_status"))
             when (val s = status) {
                 is LinkStatus.Paired -> {
                     Text("已连到 ${s.address}" + (s.deviceName?.let { " · 电脑上记作「$it」" } ?: ""), style = Soul.type.body)
