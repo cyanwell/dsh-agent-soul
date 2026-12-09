@@ -18,6 +18,7 @@ import dev.agentsoul.mobile.core.SessionSummary
 import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnHandle
+import dev.agentsoul.mobile.core.TurnOutcome
 import dev.agentsoul.mobile.core.UserInput
 import dev.agentsoul.mobile.engine.TurnSession
 import dev.agentsoul.mobile.engine.TurnUiState
@@ -48,7 +49,25 @@ data class ChatUi(
     val pending: InterruptedTurn? = null,
     val readiness: LlmReadiness? = null,
     val error: String? = null,
+    /** 待发送队列：只在用户生成中明确点了「排队」才进来；只存在内存里，进程被杀就丢。 */
+    val queue: List<Queued> = emptyList(),
+    /** 上一轮没有正常结束时队列被扣住的原因；为 null 表示没扣住。 */
+    val queueHeld: String? = null,
 )
+
+/** 排队的一条消息（只有文字；带图请等本轮结束后直接发）。 */
+data class Queued(val sessionId: String, val text: String)
+
+/** 结束状态的中文说法。 */
+private fun outcomeLabel(o: TurnOutcome): String = when (o) {
+    TurnOutcome.COMPLETED -> "正常结束"
+    TurnOutcome.CANCELLED -> "你停下了"
+    TurnOutcome.FAILED -> "出错了"
+    TurnOutcome.INTERRUPTED -> "被中断"
+    TurnOutcome.UNCONFIRMED -> "结果不明"
+    TurnOutcome.STEP_LIMIT -> "步数到了上限"
+    TurnOutcome.LOOP_FUSED -> "重复熔断"
+}
 
 /**
  * 对话页（DESIGN.md v0.2 §8 P3：流式输出、工具卡片、ask_user 和审批弹窗、「续跑 / 放弃」横幅）。
@@ -120,7 +139,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val h = engine.turnHandle(active.turnId)
             try {
                 engine.attachObserver(active.turnId, s)
-                follow(s, h)
+                follow(s, h, sid)
             } catch (e: SoulException.NotFound) {
                 // 刚好跑完了：帧已经刷过
                 h?.close()
@@ -130,20 +149,76 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun follow(s: TurnSession, h: TurnHandle?) {
+    private fun follow(s: TurnSession, h: TurnHandle?, sid: String) {
         handle = h
         collectJob?.cancel()
         collectJob = viewModelScope.launch {
             s.ui.collect { st ->
                 _turn.value = st
-                if (st.finished != null) {
-                    io { engine -> open(engine, _ui.value.current ?: return@io) }
+                val fin = st.finished
+                if (fin != null) {
+                    io { engine ->
+                        open(engine, _ui.value.current ?: return@io)
+                        drainQueue(engine, sid, fin.outcome)
+                    }
                     h?.close()
                     if (handle === h) handle = null
                     collectJob?.cancel()
                 }
             }
         }
+    }
+
+    /**
+     * 回合结束后处理队列（PARITY-PLAN 拍板 2）：只有上一轮 `Completed` 才自动发队首；
+     * 其他结束状态（含用户自己停的 `Cancelled`）都不自动发，保留队列并提示「点发送继续」。
+     */
+    private fun drainQueue(engine: SoulEngine, sid: String, outcome: TurnOutcome) {
+        val mine = _ui.value.queue.filter { it.sessionId == sid }
+        if (mine.isEmpty()) return
+        if (outcome != TurnOutcome.COMPLETED || _ui.value.current != sid) {
+            _ui.update { it.copy(queueHeld = "上一轮没有正常结束（${outcomeLabel(outcome)}），队列先不发。点「发送队首」继续，或者清空。") }
+            return
+        }
+        val head = mine.first()
+        _ui.update { u -> u.copy(queue = u.queue - head, queueHeld = null) }
+        start(engine, sid, head.text, emptyList())
+    }
+
+    /** 生成中点「排队」：进队列，本轮正常结束后自动发。 */
+    fun enqueue(text: String) {
+        val t = text.trim()
+        val sid = _ui.value.current ?: return
+        if (t.isEmpty()) return
+        _ui.update { it.copy(queue = it.queue + Queued(sid, t)) }
+    }
+
+    fun removeQueued(item: Queued) = _ui.update { u -> u.copy(queue = u.queue - item, queueHeld = if (u.queue.size <= 1) null else u.queueHeld) }
+
+    fun clearQueue() = _ui.update { u -> u.copy(queue = u.queue.filter { it.sessionId != u.current }, queueHeld = null) }
+
+    /** 队列被扣住时，用户点「发送队首」。 */
+    fun sendQueuedHead() {
+        val running = _turn.value?.let { it.finished == null } == true
+        if (running) return
+        io { engine ->
+            val sid = _ui.value.current ?: return@io
+            val head = _ui.value.queue.firstOrNull { it.sessionId == sid } ?: return@io
+            _ui.update { u -> u.copy(queue = u.queue - head, queueHeld = null) }
+            start(engine, sid, head.text, emptyList())
+        }
+    }
+
+    /** 开一个新回合，并把刚落盘的用户消息刷出来。 */
+    private fun start(engine: SoulEngine, sid: String, text: String, imgs: List<ImageInput>) {
+        val s = TurnSession()
+        val h = engine.startTurn(sid, UserInput(text, imgs), s)
+        _ui.update { it.copy(pending = null, error = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
+        follow(s, h, sid)
+        // 保留往前翻过的历史
+        val limit = maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES)
+        val page = engine.frames(sid, null, limit.toUInt())
+        _ui.update { it.copy(frames = page.frames, hasMore = page.hasMore) }
     }
 
     fun refresh() = io { engine -> _ui.value.current?.let { open(engine, it) } }
@@ -176,15 +251,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 h?.steer(t)
                 return@io
             }
-            val s = TurnSession()
             val imgs = _ui.value.images.map { ImageInput(it.mediaType, it.bytes) }
-            val h = engine.startTurn(sid, UserInput(t, imgs), s)
-            _ui.update { it.copy(pending = null, error = null, images = emptyList()) }
-            follow(s, h)
-            // 用户消息已经落盘：先刷出来（保留往前翻过的历史）
-            val limit = maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES)
-            val page = engine.frames(sid, null, limit.toUInt())
-            _ui.update { it.copy(frames = page.frames, hasMore = page.hasMore) }
+            // 用户自己发了新消息：扣住的队列提示就不再显示（队列本身保留，由用户决定）
+            _ui.update { it.copy(queueHeld = null) }
+            start(engine, sid, t, imgs)
         }
     }
 
@@ -217,7 +287,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: SoulException.NotFound) {
                 // 续跑的回合已经跑完了：下面 open() 会刷出结果
             }
-            follow(s, h)
+            follow(s, h, sid)
         }
         open(engine, sid)
     }
@@ -236,6 +306,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearImages() = _ui.update { it.copy(images = emptyList()) }
+
+    fun removeImage(index: Int) = _ui.update { u -> u.copy(images = u.images.filterIndexed { i, _ -> i != index }) }
 
     fun archive(sid: String) = io { engine ->
         engine.archiveSession(sid)
