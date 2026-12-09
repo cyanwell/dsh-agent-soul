@@ -2,13 +2,14 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 10`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 11`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
+  - 11 新增：§1.12 换气设置、过程熔断、工具结果折叠、VITAL（核心层期 D）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 73 个（58 + 提示音 10 + 期 A 4 + 期 B 1）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 77 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -284,6 +285,66 @@
 - 字段不变。期 B 起 `calibrated` 可能为 `true`：本进程里这个模型已经用真实 usage 校准过估算。
 - `canCompact` 的含义不变，表示到了 `Alert` 档，「换气」按钮从这一期开始可以显示。
 - 低于 `Alert` 时也允许手动换气；只是电脑端的按钮在这个时候是灰的，建议照做。
+
+### 1.12 换气设置、过程熔断、工具结果折叠、VITAL（FFI 11）
+
+对齐电脑端 2.5.0「灵魂机制 · 换气与自治」设置窗里手机上适用的部分，以及 Harness 的工具摘要和过往回合折叠。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `huanqiSettings(): HuanqiSettings` | 同步 | | 当前设置；没改过时是默认值 |
+| `setHuanqiSettings(HuanqiSettings): HuanqiSettings` | 同步 | 抛 | 整包写入，下一步生效，不用重启。任一项越界就整包拒绝，报 `Invalid`，`field` 点名是哪一项；整体只读报 `ReadOnly` |
+| `vitals(sessionId?): VitalsView` | 同步 | | VITAL 聚合页。给了会话就带上它的 `ContextVitals`；会话不存在时 `context` 为 `null`，不抛 |
+| `toolLogSlice(sessionId, seq, offset, maxChars): ToolLogSlice` | 同步 | 抛 | 按页读一条 `tool_call` / `tool_result` 帧的完整原文，给工具卡片的「展开全文」用。`maxChars` 夹在 1..=16000；会话或帧不存在报 `NotFound`；帧不是工具帧报 `Invalid` |
+
+**`HuanqiSettings`**（括号里是默认值和合法范围；默认值取电脑端 Core `src/config.mjs`，不取桌面设置窗里写的那套，见《功能差距》§4.1）
+
+| 字段 | 说明 |
+|---|---|
+| `autoCompact` | 回合中水位到了自动压缩、上下文超长时自愈（true） |
+| `watermarkWarn` / `watermarkAlert` / `watermarkEmergency` | 肺活量三档水位线（0.45 / 0.60 / 0.80）。每档在 0.10..=1.50 之间，后一档比前一档至少大 0.05 |
+| `compactWatermark` | 自动压缩的触发线，按「估算 ÷ 本步预算」算（0.72，0.30..=0.98） |
+| `compactRatio` | 每次压掉活跃窗口的比例（0.50，0.20..=0.85）。自动压缩和手动换气都用这个值 |
+| `keepTailFrames` | 压缩时原样保留的热尾帧数（12，2..=60） |
+| `contextMaxTokens` | 上下文上限，每一步的预算是 `min(它, 按模型窗口算的预算)`（40000，2000..=1000000） |
+| `turnFold` | 过往回合的工具结果只留摘要和门牌，当前回合给原文（true） |
+| `processGuard` | 过程熔断：思考流里出现大段复读时当场掐断这一步（true） |
+
+**过程熔断**（同电脑端 `process-guard.mjs`）
+- 回合流式输出思考时，每多 200 字检查一次最近 800 字的复读程度，超过阈值就当场停止这次请求。
+- 停止后落一个 `kind = event`、`subKind = huanqi-break` 的帧。
+- 如果开着 `autoCompact`，再用规则版做一次压缩，隔离被污染的这一段。
+- 回合以 `TurnOutcome.LoopFused` 结束，不新增枚举值。
+- 界面可以把 `LoopFused`、加上最近一帧是 `huanqi-break` 的情况，显示成「已触发换气熔断」。
+
+**工具结果折叠**（`turnFold`）
+- 只影响发给模型的内容。帧和 `frames()` 一个字节都不变。
+- 过往回合里的工具结果，在报文里换成一行摘要加门牌 `v4log:<会话>#seq=<n>`。模型需要原文时，可以调新工具 `tool_log_read` 取回。
+- 当前回合的工具结果照旧给原文；超过 32000 字时照旧保留头尾、中间换成门牌。
+
+**新增给模型用的工具**（界面不用调，会出现在工具卡片里）
+- `patch_file`：按「旧片段 → 新片段」改文件，要审批，等级同 `edit_file`。
+- `tool_log_read`：按门牌回读工具原文，支持 slice、grep、args 三种方式；单次最多 200 行或 16KB。只读。
+- `soul_echo_search`：在手机端的 ECHO 2-gram 索引里搜过往对话。只读。
+
+**`VitalsView`**
+
+| 字段 | 说明 |
+|---|---|
+| `uptimeSecs` | 引擎打开了多久 |
+| `sessions`、`archivedSessions`、`activeTurns` | |
+| `context` | ContextVitals?：只有传了 `sessionId`、而且这个会话存在时才有 |
+| `huanqi` | HuanqiSettings：当前设置 |
+| `compactions`、`guardBreaks` | 本进程里自动压缩、手动换气、过程熔断各发生了几次；进程重启从 0 开始 |
+| `autonomyEnabled` | |
+| `lastDoctorAt` | String?：最近一次体检的时间（ISO 8601） |
+| `doctorFailed`、`doctorWarned`、`doctorPending` | 最近一次体检的计数；没体检过都是 0 |
+
+**设置窗里不适用、没有放出来的项**
+- `stallThreshold`、`containmentMin`、退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主。
+- `autoPatrolMinutes`：在手机上由心跳承担。
+- `echoLive.*`、`index.*`、`hmm.*`、`ledger.enabled`、`aurabot.engine`：依赖桌面常驻进程或 QQ 通道。
+- 理由见《功能差距》§8。
 
 ### 1.8 调试接口
 
