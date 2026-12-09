@@ -195,7 +195,7 @@ private fun MainScaffold(vm: RootVm) {
             enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, 160)) },
             exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, 120)) },
         ) {
-            composable(Routes.CHAT) { ChatScreen() }
+            composable(Routes.CHAT) { ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }) }
             composable(Routes.STAGE) { StageScreen() }
             composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
             composable(Routes.EVENTS) { InboxScreen() }
