@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -109,6 +110,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     var confirmDelete by remember { mutableStateOf<String?>(null) }
     var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
     var inspector by remember { mutableStateOf(false) }
+    var fullText by remember { mutableStateOf<ULong?>(null) }
     val sessionStore = SessionPrefs.get(androidx.compose.ui.platform.LocalContext.current)
     val sessionMeta by sessionStore.state.collectAsStateWithLifecycle()
     val drawer = rememberDrawerState(DrawerValue.Closed)
@@ -183,7 +185,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
 
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) })
+                MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) }, onFullText = { fullText = it })
             }
 
             ui.error?.let { e ->
@@ -253,6 +255,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
         }
     }
+
+    fullText?.let { seq -> ui.current?.let { sid -> ToolFullTextDialog(sid, seq, vm, onClose = { fullText = null }) } }
 
     // 检查器（电脑端右侧检查器 right_inspector.rs → 手机上是底部弹层）：媒体、遥测
     if (inspector) {
@@ -384,6 +388,7 @@ private fun MessageList(
     onLoadEarlier: () -> Unit,
     onQuote: (String) -> Unit,
     onQuick: (String) -> Unit,
+    onFullText: (ULong) -> Unit,
 ) {
     val p = Soul.palette
     val listState = rememberLazyListState()
@@ -417,7 +422,7 @@ private fun MessageList(
             }
             items(items, key = { it.key }) { item ->
                 when (item) {
-                    is ChatItem.Tools -> ToolGroup(item.key, item.calls)
+                    is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText)
                     is ChatItem.Single -> FrameRow(item.frame, onImage, onQuote)
                 }
             }
@@ -816,4 +821,51 @@ private suspend fun androidx.compose.foundation.lazy.LazyListState.scrollToEnd(t
     if (total <= 0) return
     scrollToItem(total - 1)
     scrollBy(100_000f)
+}
+
+/** 工具完整原文：一页 16000 字，「继续读」往后翻，「复制已读部分」（电脑端「拉取完整输出 / 复制输出」，tool_group.rs:288-502）。 */
+@Composable
+private fun ToolFullTextDialog(sid: String, seq: ULong, vm: ChatViewModel, onClose: () -> Unit) {
+    var text by remember(seq) { mutableStateOf("") }
+    var next by remember(seq) { mutableStateOf<ULong?>(0uL) }
+    var total by remember(seq) { mutableStateOf<ULong?>(null) }
+    var title by remember(seq) { mutableStateOf("工具原文") }
+    var loading by remember(seq) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    fun more() {
+        val off = next ?: return
+        loading = true
+        scope.launch {
+            vm.toolLog(sid, seq, off)?.let { s ->
+                text += s.text
+                next = s.nextOffset
+                total = s.totalChars
+                title = (if (s.kind == "tool_call") "入参" else "输出") + (s.toolName?.let { " · $it" } ?: "")
+            } ?: run { next = null }
+            loading = false
+        }
+    }
+    LaunchedEffect(seq) { more() }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("$title（${total?.let { "共 $it 字" } ?: "读取中"}）") },
+        text = {
+            Text(
+                text.ifEmpty { "读取中……" },
+                style = Soul.type.mono,
+                modifier = Modifier.heightIn(max = 420.dp).verticalScroll(androidx.compose.foundation.rememberScrollState()).testTag("tool_full_text_body"),
+            )
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (next != null && text.isNotEmpty()) TextButton(onClick = { more() }, enabled = !loading, modifier = Modifier.testTag("tool_full_text_more")) { Text("继续读") }
+                TextButton(onClick = {
+                    clipboard.setText(androidx.compose.ui.text.AnnotatedString(text))
+                    dev.agentsoul.mobile.ui.components.Toasts.show("已复制 ${text.length} 字")
+                }, enabled = text.isNotEmpty()) { Text("复制已读部分") }
+                TextButton(onClick = onClose) { Text("关闭") }
+            }
+        },
+    )
 }

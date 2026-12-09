@@ -492,6 +492,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         open(engine, next)
     }
 
+    /** 工具原文分页回读（UI-CONTRACT §1.12）：一次最多 16000 字，按字符计。读不到返回 null，原因进 error。 */
+    suspend fun toolLog(sid: String, seq: ULong, offset: ULong): dev.agentsoul.mobile.core.ToolLogSlice? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                holder.engine().toolLogSlice(sid, seq, offset, 16_000u)
+            } catch (e: SoulException) {
+                _ui.update { it.copy(error = describe(e)) }
+                null
+            }
+        }
+
     /** 检查器「遥测」：上下文统计（含前缀复用率）。 */
     suspend fun stats(sid: String): dev.agentsoul.mobile.core.ContextStats? =
         kotlinx.coroutines.withContext(Dispatchers.IO) {

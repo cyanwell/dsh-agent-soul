@@ -84,6 +84,26 @@ private fun AppearanceSummary(onOpen: () -> Unit) {
 }
 
 class SettingsVm(app: Application) : EngineVm(app) {
+    // —— 换气设置（UI-CONTRACT §1.12）——
+    private val _huanqi = MutableStateFlow<dev.agentsoul.mobile.core.HuanqiSettings?>(null)
+    val huanqi: StateFlow<dev.agentsoul.mobile.core.HuanqiSettings?> = _huanqi.asStateFlow()
+    private val _huanqiError = MutableStateFlow<Pair<String, String>?>(null)
+    /** 保存被拒时 Rust 点名的字段和原因。 */
+    val huanqiError: StateFlow<Pair<String, String>?> = _huanqiError.asStateFlow()
+
+    fun loadHuanqi() = io { e -> _huanqi.value = e.huanqiSettings() }
+
+    /** 整包写入，下一步生效；越界整包拒绝。 */
+    fun saveHuanqi(s: dev.agentsoul.mobile.core.HuanqiSettings) = io { e ->
+        _huanqiError.value = null
+        try {
+            _huanqi.value = e.setHuanqiSettings(s)
+            dev.agentsoul.mobile.ui.components.Toasts.show("换气设置已保存，下一步生效")
+        } catch (x: dev.agentsoul.mobile.core.SoulException.Invalid) {
+            _huanqiError.value = x.field to x.detail
+            throw x
+        }
+    }
     private val _auto = MutableStateFlow<AutonomySettings?>(null)
     val auto: StateFlow<AutonomySettings?> = _auto.asStateFlow()
     private val _cont = MutableStateFlow<ContinuityStatus?>(null)
@@ -281,7 +301,12 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
     val policy by vm.policy.collectAsStateWithLifecycle()
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { vm.refresh() }
+    val huanqi by vm.huanqi.collectAsStateWithLifecycle()
+    val huanqiError by vm.huanqiError.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) {
+        vm.refresh()
+        vm.loadHuanqi()
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = SoulSpacing.m).testTag("soul_page")) {
         ErrorLine(err) { vm.dismissError() }
         notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.s)) }
@@ -311,6 +336,7 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
                 Text("定时心跳每 ${p.periodicMinutes} 分钟（弹性 ${p.flexMinutes} 分钟），回到前台时距上次超过 10 分钟会补做一次；没有「错过」这回事，不追补。", style = Soul.type.caption)
             }
         }
+        huanqi?.let { h -> dev.agentsoul.mobile.ui.settings.HuanqiCard(h, huanqiError) { vm.saveHuanqi(it) } }
         Section("既视感续接") {
             val c = cont
             if (c != null && c.armed) {

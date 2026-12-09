@@ -18,7 +18,7 @@ import dev.agentsoul.mobile.ui.theme.Soul
 
 /**
  * 记忆：对应电脑端「ECHO · 《墨》 · HMM 记忆中枢」（panels/mod.rs:220-249）。
- * 手机端现在有的两块：账本（页签用用户起的名字）和体检。ECHO 检索等任务2 的接口。
+ * 手机端现在有：账本（页签用用户起的名字）、体检、体征（VitalsView）。ECHO 检索等任务2 的接口。
  */
 @Composable
 fun MemoryScreen(ledgerName: String) {
@@ -46,11 +46,20 @@ fun MemoryScreen(ledgerName: String) {
                 unselectedContentColor = p.textSecondary,
                 modifier = Modifier.testTag("tab_doctor"),
             )
+            Tab(
+                selected = tab == 2,
+                onClick = { tab = 2 },
+                text = { Text("体征") },
+                selectedContentColor = p.accentPrimary,
+                unselectedContentColor = p.textSecondary,
+                modifier = Modifier.testTag("tab_vital"),
+            )
         }
         Box(Modifier.weight(1f)) {
             when (tab) {
                 0 -> LedgerScreen()
-                else -> DoctorScreen()
+                1 -> DoctorScreen()
+                else -> VitalsScreen()
             }
         }
     }

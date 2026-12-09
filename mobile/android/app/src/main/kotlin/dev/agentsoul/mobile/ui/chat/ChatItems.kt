@@ -416,7 +416,7 @@ private fun statusColor(s: ToolStatus, p: SoulPalette): Color = when (s) {
 
 /** 工具组：默认折叠，标题「执行耗时 · N 次工具调用」，展开后逐行；每行可再展开看入参和摘要（电脑端 tool_group.rs）。 */
 @Composable
-fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modifier) {
+fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modifier, onFullText: ((ULong) -> Unit)? = null) {
     val p = Soul.palette
     var open by rememberSaveable(key) { mutableStateOf(false) }
     val running = calls.any { it.status == ToolStatus.Running }
@@ -461,7 +461,7 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
                 exit = shrinkVertically(motionTween(motion, 160)) + fadeOut(motionTween(motion, 120)),
             ) {
                 Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    calls.forEachIndexed { i, c -> ToolRow("$key-$i", c) }
+                    calls.forEachIndexed { i, c -> ToolRow("$key-$i", c, onFullText) }
                 }
             }
         }
@@ -469,7 +469,7 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
 }
 
 @Composable
-private fun ToolRow(key: String, c: ToolCallView) {
+private fun ToolRow(key: String, c: ToolCallView, onFullText: ((ULong) -> Unit)? = null) {
     val p = Soul.palette
     var open by rememberSaveable(key) { mutableStateOf(false) }
     val color = statusColor(c.status, p)
@@ -502,6 +502,13 @@ private fun ToolRow(key: String, c: ToolCallView) {
                 if (c.args.isNotBlank()) Text("入参：" + c.args, style = Soul.type.mono.copy(color = p.textSecondary))
                 c.result?.takeIf { it.isNotBlank() }?.let { Text("摘要：" + it.take(1200), style = Soul.type.mono.copy(color = p.textSecondary)) }
                 c.level?.let { Text("能力等级 $it", style = Soul.type.micro) }
+                // 「完整输出」：按帧号分页回读原文（UI-CONTRACT §1.12 toolLogSlice）
+                val seq = c.resultSeq ?: c.callSeq
+                if (onFullText != null && seq != null) {
+                    androidx.compose.material3.TextButton(onClick = { onFullText(seq) }, modifier = Modifier.testTag("tool_full_text")) {
+                        Text(if (c.resultSeq != null) "完整输出" else "完整入参", style = Soul.type.caption.copy(color = p.accentPrimary))
+                    }
+                }
             } else {
                 val preview = (c.result ?: c.args).replace('\n', ' ')
                 if (preview.isNotBlank()) Text(preview, style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)

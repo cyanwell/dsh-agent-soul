@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -442,6 +443,13 @@ class UiFlowTest {
         rule.onAllNodes(hasTestTag("tool_group_toggle")).onFirst().performClick()
         waitTag("tool_row")
         waitText("ask_user")
+        // 「完整输出」：按帧号分页回读原文（§1.12 toolLogSlice）
+        rule.onAllNodes(hasTestTag("tool_row")).onFirst().performClick()
+        waitTag("tool_full_text")
+        rule.onAllNodes(hasTestTag("tool_full_text")).onFirst().performClick()
+        waitTag("tool_full_text_body")
+        rule.waitUntil(15_000) { rule.onAllNodes(hasText("共 ", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("关闭").performClick()
         // 助手消息的「⋯」菜单：复制全文后出现短提示
         rule.onAllNodes(hasTestTag("msg_more")).onFirst().performScrollTo().performClick()
         waitTag("msg_copy")
@@ -589,6 +597,31 @@ class UiFlowTest {
         assertTrue("B 里的消息不该是插话", rule.onAllNodes(hasText("实时插话", substring = true)).fetchSemanticsNodes().isEmpty())
     }
 
+    /** 记忆 → 体征（VitalsView）；灵魂机制里的换气设置能保存（§1.12）。用完恢复默认。 */
+    @Test
+    fun r_vitalsAndHuanqiSettings() {
+        ensureOnboarded()
+        openMemory("tab_vital")
+        waitTag("vitals_page")
+        waitTag("vitals_huanqi")
+        waitText("过程熔断")
+        try {
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_soul")
+            rule.onNodeWithTag("open_soul").performScrollTo().performClick()
+            waitTag("huanqi_card")
+            rule.onNodeWithTag("huanqi_guard").performScrollTo().performClick()
+            rule.onNodeWithTag("huanqi_save").performScrollTo().performClick()
+            waitText("换气设置已保存")
+            assertTrue("过程熔断应已关闭", runBlocking { !app.engineHolder.engine().huanqiSettings().processGuard })
+            // 越界：上下文上限 100 < 2000，整包拒绝并点名字段
+            rule.onNodeWithTag("huanqi_max").performScrollTo().performTextReplacement("100")
+            rule.onNodeWithTag("huanqi_save").performScrollTo().performClick()
+            waitTag("huanqi_field_error")
+        } finally {
+            runBlocking { app.engineHolder.engine().setHuanqiSettings(dev.agentsoul.mobile.ui.settings.HUANQI_DEFAULTS) }
+        }
+    }
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
     @Test
     fun p_notifySettingsSave() {
