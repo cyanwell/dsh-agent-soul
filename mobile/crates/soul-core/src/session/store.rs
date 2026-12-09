@@ -124,18 +124,25 @@ pub struct SessionStore {
     root: PathBuf,
     /// 会话 id → 下一个 seq（第一次追加时从索引或帧文件里算出来）。
     next_seq: Mutex<HashMap<String, u64>>,
+    /// 整体只读：索引对不上时只在内存里重建，不落盘（一个字节都不写）。
+    read_only: std::sync::atomic::AtomicBool,
 }
 
 impl SessionStore {
     pub fn new(paths: Paths) -> Self {
         let root = paths.sessions();
-        Self { paths, root, next_seq: Mutex::new(HashMap::new()) }
+        Self { paths, root, next_seq: Mutex::new(HashMap::new()), read_only: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// 归档区（`sessions-archive/`）上的同一套读写。
     pub fn archive(paths: Paths) -> Self {
         let root = paths.root().join("sessions-archive");
-        Self { paths, root, next_seq: Mutex::new(HashMap::new()) }
+        Self { paths, root, next_seq: Mutex::new(HashMap::new()), read_only: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// 标成整体只读：之后读路径不再落盘（索引对不上时只在内存里重建）。写帧本来就由上层拦着。
+    pub fn set_read_only(&self, ro: bool) {
+        self.read_only.store(ro, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn root(&self) -> &Path {
@@ -306,6 +313,11 @@ impl SessionStore {
         let _io = hold(&lock);
         if let Some(lines) = read_index_if_consistent(&dir)? {
             return Ok(lines);
+        }
+        if self.read_only.load(std::sync::atomic::Ordering::SeqCst) {
+            // 整体只读：在内存里算一份，不写 index.jsonl
+            let text = build_index_text(&dir)?;
+            return text.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).map_err(io::Error::other)).collect();
         }
         rebuild_index_unlocked(&dir)?;
         let text = fs::read_to_string(dir.join(INDEX_FILE))?;
@@ -543,6 +555,11 @@ pub fn rebuild_index_at(dir: &Path) -> io::Result<()> {
 
 /// 重建索引本身；调用方已经拿着这个目录的锁（[`dir_lock`]）。
 fn rebuild_index_unlocked(dir: &Path) -> io::Result<()> {
+    crate::fsx::atomic_write(&dir.join(INDEX_FILE), build_index_text(dir)?.as_bytes())
+}
+
+/// 按帧文件算出索引全文（不落盘）。
+fn build_index_text(dir: &Path) -> io::Result<String> {
     let bytes = fs::read(dir.join(FRAMES_FILE))?;
     let mut out = String::new();
     let mut off = 0u64;
@@ -556,7 +573,7 @@ fn rebuild_index_unlocked(dir: &Path) -> io::Result<()> {
         }
         off += len + 1;
     }
-    crate::fsx::atomic_write(&dir.join(INDEX_FILE), out.as_bytes())
+    Ok(out)
 }
 
 /// `authority::REBUILDERS` 用：重建 `sessions/<sid>/index.jsonl`。

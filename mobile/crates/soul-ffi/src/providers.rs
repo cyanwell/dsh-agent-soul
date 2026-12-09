@@ -215,6 +215,11 @@ pub(crate) fn override_from_spec(s: &ModelOverrideSpec) -> LlmModelOverride {
     }
 }
 
+/// 落盘的覆写过一遍校验再用：文件被手改坏（比如窗口写成天文数字）时这一项不生效，不让后面的算式溢出。
+fn checked_override(s: &ModelOverrideSpec) -> Option<LlmModelOverride> {
+    validate_override(&override_from_spec(s)).ok()
+}
+
 fn spec_from_override(o: &LlmModelOverride) -> ModelOverrideSpec {
     ModelOverrideSpec {
         context_window: o.context_window,
@@ -543,7 +548,7 @@ impl Llm {
     /// 某个模型合成后的样子（覆写 > 预设 > 保守默认）。
     pub fn effective(&self, provider: &str, model: &str) -> Result<(EffectiveModel, Option<LlmModelOverride>), SoulError> {
         let (pid, mid) = self.model_key(provider, model)?;
-        let ov = lock(&self.settings).model_overrides.get(&pid).and_then(|m| m.get(&mid)).map(override_from_spec);
+        let ov = lock(&self.settings).model_overrides.get(&pid).and_then(|m| m.get(&mid)).and_then(checked_override);
         Ok((effective_model(&pid, &mid, ov.as_ref()), ov))
     }
 
@@ -576,7 +581,7 @@ impl Llm {
     /// 回合循环每一步要的当前模型：窗口、请求里的 max_tokens、协议，以及「换没换模型 / 挡位」的键。
     pub fn step_profile(&self) -> StepProfile {
         let p = self.active_profile();
-        let ov = lock(&self.settings).model_overrides.get(&p.id).and_then(|m| m.get(&p.model)).map(override_from_spec);
+        let ov = lock(&self.settings).model_overrides.get(&p.id).and_then(|m| m.get(&p.model)).and_then(checked_override);
         let eff = effective_model(&p.id, &p.model, ov.as_ref());
         StepProfile {
             key: format!("{}\n{}\n{}", p.id, p.model, p.reasoning_effort),

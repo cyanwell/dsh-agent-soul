@@ -164,3 +164,25 @@ fn vitals_and_tool_log_slice() {
     assert!(rt.block_on(engine.compact_session(sid.clone(), false)).unwrap().compacted);
     assert_eq!(engine.vitals(None).manual_compactions, 1);
 }
+
+/// 自审修复：整体只读时，索引对不上（这里直接删掉）也只在内存里重建，数据根一个字节都不写。
+#[test]
+fn read_only_does_not_rebuild_index_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let sid = {
+        let (engine, _e) = open(dir.path(), true);
+        engine.create_session(Some("只读".into())).unwrap().session_id
+    };
+    let root = data_root(dir.path());
+    let index = root.join("sessions").join(&sid).join("index.jsonl");
+    std::fs::remove_file(&index).unwrap();
+    let _other = soul_core::fsx::SingleWriterLock::acquire(&root.join(".lock"), "另一个进程", "t").unwrap();
+    let before = snapshot(&root);
+    let (ro, _e) = open(dir.path(), true);
+    assert!(ro.list_sessions(SessionFilter::default()).iter().any(|s| s.session_id == sid));
+    assert!(!ro.frames(sid.clone(), None, 10).unwrap().frames.is_empty(), "照样能翻页");
+    let _ = ro.status();
+    let _ = ro.pending_resolutions();
+    assert!(!index.exists(), "没有把索引写回去");
+    assert_eq!(snapshot(&root), before, "一个字节都没写");
+}

@@ -24,14 +24,28 @@ fn io_err(e: impl std::fmt::Display) -> SoulError {
     SoulError::Io { detail: e.to_string() }
 }
 
-pub(crate) fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
-    if lock(&inner.turns).values().any(|t| t.session_id == sid) || lock(&inner.s8_busy).contains_key(sid) {
+fn busy_in(turns: &std::collections::HashMap<String, Arc<crate::turn::TurnCore>>, inner: &Inner, sid: &str) -> Result<(), SoulError> {
+    if turns.values().any(|t| t.session_id == sid) || lock(&inner.s8_busy).contains_key(sid) {
         return Err(SoulError::busy("TURN_ACTIVE", "这个会话有回合在跑，等它结束再操作"));
     }
     if lock(&inner.compacting).contains(sid) {
         return Err(SoulError::busy("TURN_ACTIVE", "这个会话正在换气，等它结束再操作"));
     }
     Ok(())
+}
+
+/// 这个会话忙不忙（回合、S8、手动换气）。只是查一下；要「查完马上动手」用 [`while_idle`]。
+pub(crate) fn busy(inner: &Inner, sid: &str) -> Result<(), SoulError> {
+    busy_in(&lock(&inner.turns), inner, sid)
+}
+
+/// 持 turns 锁查忙并动手（归档、删除）：开回合、S8、换气都在 turns 锁里登记，动手期间它们放不进来。
+pub(crate) fn while_idle<T>(inner: &Inner, sid: &str, f: impl FnOnce() -> Result<T, SoulError>) -> Result<T, SoulError> {
+    let turns = lock(&inner.turns);
+    busy_in(&turns, inner, sid)?;
+    let r = f();
+    drop(turns);
+    r
 }
 
 /// 首启做完了没有：记过 `onboardingDone`，或者自我层里已经没有占位符了（比如从桌面迁过来的）。
@@ -80,10 +94,11 @@ impl SoulEngine {
 impl SoulEngine {
     pub fn archive_session(&self, session_id: String) -> Result<(), SoulError> {
         self.inner.writable()?;
-        busy(&self.inner, &session_id)?;
-        move_session(&self.inner.sessions, &self.inner.archive, &session_id).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => SoulError::NotFound { what: format!("会话 {session_id}") },
-            _ => io_err(e),
+        while_idle(&self.inner, &session_id, || {
+            move_session(&self.inner.sessions, &self.inner.archive, &session_id).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => SoulError::NotFound { what: format!("会话 {session_id}") },
+                _ => io_err(e),
+            })
         })?;
         lock(&self.inner.pending_cache).take();
         Ok(())
@@ -105,11 +120,12 @@ impl SoulEngine {
         if confirm.session_id.trim() != session_id {
             return Err(SoulError::invalid("CONFIRM_MISMATCH", "confirm", "确认的会话 id 对不上，没有删除"));
         }
-        busy(&self.inner, &session_id)?;
-        let Some((store, _)) = store_for(&self.inner, &session_id) else {
-            return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
-        };
-        delete_session(store, &session_id).map_err(io_err)?;
+        while_idle(&self.inner, &session_id, || {
+            let Some((store, _)) = store_for(&self.inner, &session_id) else {
+                return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
+            };
+            delete_session(store, &session_id).map_err(io_err)
+        })?;
         lock(&self.inner.samples).remove(&session_id);
         lock(&self.inner.pending_cache).take();
         Ok(())

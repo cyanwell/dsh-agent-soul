@@ -176,11 +176,11 @@ impl SoulEngine {
                 detail: ready.reason.unwrap_or_else(|| "当前供应商还没配好".into()),
             });
         }
+        let mut turns = lock(&inner.turns);
+        // 先拿 turns 锁再查 S8 和换气：S8、compact_session 也都是在 turns 锁里登记的，几方不会同时放行
         if lock(&inner.s8_busy).contains_key(sid) {
             return Err(SoulError::busy("TURN_ACTIVE", "灵魂正在这个会话里自主做事，等它结束再发"));
         }
-        let mut turns = lock(&inner.turns);
-        // 先拿 turns 锁再查换气：compact_session 也是在 turns 锁里登记的，两边不会同时放行
         if lock(&inner.compacting).contains(sid) {
             return Err(SoulError::busy("TURN_ACTIVE", "这个会话正在换气，等它结束再发"));
         }
@@ -388,9 +388,8 @@ impl SoulEngine {
         if !inner.sessions.exists(&session_id) {
             return Err(not_found(&session_id));
         }
-        if lock(&inner.turns).values().any(|t| t.session_id == session_id) || lock(&inner.s8_busy).contains_key(&session_id) {
-            return Err(SoulError::busy("TURN_ACTIVE", "这个会话已经有一个回合在跑"));
-        }
+        // 回合、S8、手动换气都算忙（换气期间记了「续跑」也跑不起来）
+        crate::p5::busy(inner, &session_id)?;
         let r = match action {
             InterruptAction::Resume => {
                 // 先确认能发，再记处理，免得记了「续跑」却跑不起来
