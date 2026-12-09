@@ -375,11 +375,13 @@ impl LlmClient {
         } else {
             key
         };
-        match prof.protocol {
+        let r = match prof.protocol {
             Protocol::OpenAi => self.chat_openai(req, &prof, &key, on_delta, cancel).await,
             Protocol::Anthropic => self.chat_anthropic(req, &prof, &key, on_delta, cancel).await,
             Protocol::Gemini => self.chat_gemini(req, &prof, &key, on_delta, cancel).await,
-        }
+        };
+        // 上游报错正文可能原样回显 key（有的网关 401 会这样）：按字面值抹掉，不靠格式猜
+        r.map_err(|e| redact_key_in_error(e, &key))
     }
 
     /// 请求头（电脑端 `headers()`），key 一律标成敏感值（不进 Debug 输出）：
@@ -744,6 +746,21 @@ async fn read_json_body(sent: Sent, cancel: &CancellationToken) -> Result<String
     match sent.read_limited(MAX_JSON_BODY, cancel).await? {
         Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
         Err(_) => Err(LlmError::Decode("响应体超过 16MB".into())),
+    }
+}
+
+/// 把错误文本里出现的 key 原文换成 `***`（key 太短时不做，免得误伤普通文字）。
+fn redact_key_in_error(e: LlmError, key: &str) -> LlmError {
+    if key.chars().count() < 8 {
+        return e;
+    }
+    let r = |s: String| s.replace(key, "***");
+    match e {
+        LlmError::Http { status, excerpt } => LlmError::Http { status, excerpt: r(excerpt) },
+        LlmError::Network { phase, detail } => LlmError::Network { phase, detail: r(detail) },
+        LlmError::Decode(d) => LlmError::Decode(r(d)),
+        LlmError::Tls(d) => LlmError::Tls(r(d)),
+        other => other,
     }
 }
 

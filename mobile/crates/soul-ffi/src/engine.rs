@@ -346,6 +346,8 @@ impl SoulEngine {
         // P3：会话、工具、票据、回合循环（代数在每次打开时随机生成，进程被杀后旧票自然作废）
         let ledger = Arc::new(Mutex::new(ledger));
         let sessions = Arc::new(SessionStore::new(paths.clone()));
+        // 整体只读：会话的读路径也不许落盘（索引对不上时只在内存里重建）
+        sessions.set_read_only(whole_read_only.is_some());
         let tickets = Arc::new(Mutex::new(TicketGate::new()));
         let env = Arc::new(ToolEnv {
             paths: paths.clone(),
@@ -367,6 +369,7 @@ impl SoulEngine {
         ));
 
         let archive = Arc::new(SessionStore::archive(paths.clone()));
+        archive.set_read_only(whole_read_only.is_some());
         let inner = Inner {
             config,
             paths,

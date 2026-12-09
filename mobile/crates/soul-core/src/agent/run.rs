@@ -271,9 +271,15 @@ impl AgentLoop {
     }
 
     /// 回合里的自动压缩（水位 / 换模型 / 超长 400）：两段式，模型填写失败就退回规则版。压缩不了就当没发生。
-    async fn auto_compact(&self, sid: &str, opts: &CompactOptions) -> bool {
+    async fn auto_compact(&self, sid: &str, opts: &CompactOptions, cancel: &CancellationToken) -> bool {
         let filler = BackendFiller(self.llm.as_ref());
-        match compact_session(&self.sessions, sid, opts, Some(&filler), now_ms()).await {
+        // 用户停止回合时放弃这次压缩（只会停在等模型填写的地方；落盘是同步的一段，不会写到一半）
+        let work = compact_session(&self.sessions, sid, opts, Some(&filler), now_ms());
+        let r = tokio::select! {
+            r = work => r,
+            _ = cancel.cancelled() => return false,
+        };
+        match r {
             Ok(o) => {
                 if o.compacted {
                     self.auto_compactions.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +560,7 @@ impl AgentLoop {
                             model_fill: true,
                             ..Default::default()
                         };
-                        if self.auto_compact(sid, &opts).await {
+                        if self.auto_compact(sid, &opts, cancel).await {
                             turn_thinking.clear();
                             thinking_key.clear();
                             frames = match self.sessions.load(sid) {
@@ -665,7 +671,7 @@ impl AgentLoop {
                                 model_fill: true,
                                 ..Default::default()
                             };
-                            if self.auto_compact(sid, &opts).await {
+                            if self.auto_compact(sid, &opts, cancel).await {
                                 turn_thinking.clear();
                                 thinking_key.clear();
                                 frames = match self.sessions.load(sid) {

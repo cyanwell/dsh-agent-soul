@@ -19,8 +19,8 @@ pub const MAX_USAGE_RATIO: f64 = 1.5;
 /// 某个模型这一步可用的上下文预算。`cap` 为 0 表示不设上限（只按窗口算）。
 pub fn effective_budget(window: u64, max_output: u64, cap: u64) -> u64 {
     let win = window.max(1);
-    let out_reserve = if max_output > 0 { max_output.min(win * 35 / 100) } else { 4096 };
-    let margin = SAFETY_MARGIN.min(win * 20 / 100);
+    let out_reserve = if max_output > 0 { max_output.min(win / 100 * 35 + win % 100 * 35 / 100) } else { 4096 };
+    let margin = SAFETY_MARGIN.min(win / 100 * 20 + win % 100 * 20 / 100);
     let raw = ((win as f64 * BUDGET_RATIO).floor() as u64).saturating_sub(out_reserve).saturating_sub(margin);
     let floor = (win / 2).min(4096);
     let window_budget = raw.max(floor);

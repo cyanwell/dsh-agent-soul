@@ -169,6 +169,18 @@ fn push_inbox(inner: &Inner) {
     });
 }
 
+/// S8 占住目标会话；离开作用域（含 panic 展开）时放开，免得会话一直报 TURN_ACTIVE。
+struct S8BusyGuard {
+    inner: Arc<Inner>,
+    sid: String,
+}
+
+impl Drop for S8BusyGuard {
+    fn drop(&mut self) {
+        lock(&self.inner.s8_busy).remove(&self.sid);
+    }
+}
+
 async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms: Option<u64>) -> HeartbeatOutcome {
     let skipped = |why: String| HeartbeatOutcome { run_id: None, ran: false, skipped: Some(why), resumed: false, steps: vec![], autonomy: None };
     if let Some(w) = &inner.whole_read_only {
@@ -188,19 +200,25 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
             let l = lock(&inner.ledger);
             autonomy::resolve_target(&settings, &inner.sessions, &l)
         };
-        // 同一会话里回合不能重叠：用户回合正在跑就不动
-        if let Some(sid) = &target.session_id
-            && lock(&inner.turns).values().any(|t| &t.session_id == sid)
-        {
-            return HeartbeatOutcome {
-                autonomy: Some(AutonomyOutcome { acted: false, reason: "目标会话正有回合在跑".into(), phase: "idle".into(), delivered: false }),
-                ..skipped("目标会话正忙".into())
-            };
-        }
+        // 同一会话里回合不能重叠：用户回合正在跑、或者正在手动换气，就不动。
+        // 查忙和登记都在 turns 锁里做（spawn_turn、compact_session 也是），三方不会同时放行。
         let cancel = CancellationToken::new();
-        if let Some(sid) = &target.session_id {
-            lock(&inner.s8_busy).insert(sid.clone(), cancel.clone());
-        }
+        let _busy = match &target.session_id {
+            Some(sid) => {
+                let turns = lock(&inner.turns);
+                let busy = turns.values().any(|t| &t.session_id == sid) || lock(&inner.compacting).contains(sid);
+                if busy {
+                    return HeartbeatOutcome {
+                        autonomy: Some(AutonomyOutcome { acted: false, reason: "目标会话正有回合在跑或正在换气".into(), phase: "idle".into(), delivered: false }),
+                        ..skipped("目标会话正忙".into())
+                    };
+                }
+                lock(&inner.s8_busy).insert(sid.clone(), cancel.clone());
+                drop(turns);
+                Some(S8BusyGuard { inner: inner.clone(), sid: sid.clone() })
+            }
+            None => None,
+        };
         let activity = lock(&inner.activity).clone();
         let now = soul_core::session::frame::now_ms();
         let local_hour = {
@@ -221,9 +239,8 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
             cancel,
         )
         .await;
-        if let Some(sid) = &target.session_id {
-            lock(&inner.s8_busy).remove(sid);
-        }
+        // 占用由 _busy 在离开作用域时放开（含 panic 展开），这里不再手动移除
+        drop(_busy);
         lock(&inner.pending_cache).take();
         let out = match r {
             Ok(o) => HeartbeatOutcome {
