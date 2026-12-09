@@ -98,6 +98,22 @@ pub trait LlmBackend: Send + Sync {
     fn step_profile(&self) -> Option<StepProfile> {
         None
     }
+
+    /// 检查点压缩的模型填写（FFI 10）：用当前模型发一次 messages，温度 0.1、关思考、不带工具、
+    /// 输出上限 `max_tokens`，返回模型原文。不支持就报 `llm-unavailable`，压缩会退回规则版。
+    fn checkpoint_fill<'a>(&'a self, messages: Vec<Value>, max_tokens: u32) -> BoxFuture<'a, Result<String, String>> {
+        let _ = (messages, max_tokens);
+        Box::pin(async { Err("llm-unavailable".to_string()) })
+    }
+}
+
+/// 把回合用的 LLM 后端当作检查点填写器（压缩模块只认 [`crate::compact::CheckpointFiller`]）。
+pub struct BackendFiller<'a>(pub &'a dyn LlmBackend);
+
+impl crate::compact::CheckpointFiller for BackendFiller<'_> {
+    fn fill<'b>(&'b self, messages: Vec<Value>, max_tokens: u32) -> BoxFuture<'b, Result<String, String>> {
+        self.0.checkpoint_fill(messages, max_tokens)
+    }
 }
 
 /// 脚本里的一步。
@@ -129,11 +145,31 @@ pub struct ScriptedLlm {
     fallback: Option<Script>,
     requests: Mutex<Vec<LlmRequest>>,
     profile: Mutex<Option<StepProfile>>,
+    /// 检查点填写的回答（按顺序用，用完就报 llm-unavailable），以及收到过的填写请求。
+    fills: Mutex<VecDeque<Result<String, String>>>,
+    fill_requests: Mutex<Vec<Vec<Value>>>,
 }
 
 impl ScriptedLlm {
     pub fn new(steps: impl IntoIterator<Item = Script>) -> Self {
-        Self { queue: Mutex::new(steps.into_iter().collect()), fallback: None, requests: Mutex::new(Vec::new()), profile: Mutex::new(None) }
+        Self {
+            queue: Mutex::new(steps.into_iter().collect()),
+            fallback: None,
+            requests: Mutex::new(Vec::new()),
+            profile: Mutex::new(None),
+            fills: Mutex::new(VecDeque::new()),
+            fill_requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 排一条检查点填写的回答。
+    pub fn push_fill(&self, r: Result<String, String>) {
+        self.fills.lock().unwrap_or_else(|p| p.into_inner()).push_back(r);
+    }
+
+    /// 收到过的检查点填写请求（messages）。
+    pub fn fill_requests(&self) -> Vec<Vec<Value>> {
+        self.fill_requests.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// 模拟「当前模型」：之后每一步都按它算预算、决定轮内思考回传。
@@ -163,6 +199,12 @@ impl ScriptedLlm {
 impl LlmBackend for ScriptedLlm {
     fn step_profile(&self) -> Option<StepProfile> {
         self.profile.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn checkpoint_fill<'a>(&'a self, messages: Vec<Value>, _max_tokens: u32) -> BoxFuture<'a, Result<String, String>> {
+        self.fill_requests.lock().unwrap_or_else(|p| p.into_inner()).push(messages);
+        let r = self.fills.lock().unwrap_or_else(|p| p.into_inner()).pop_front().unwrap_or_else(|| Err("llm-unavailable".to_string()));
+        Box::pin(async move { r })
     }
 
     fn chat<'a>(

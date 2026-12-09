@@ -19,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
 use super::context::{Fingerprint, canonical_json, cap_giant_tool_result, frames_to_dialog_with, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
+use super::backend::BackendFiller;
 use super::window::effective_budget;
+use crate::compact::{CompactOptions, TokenCalibrator, compact_session, is_context_overflow};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
@@ -46,6 +48,12 @@ pub struct LoopConfig {
     pub max_tokens: u64,
     /// 回合开始时消费既视感续接装填。
     pub continuity: bool,
+    /// 水位到了自动压缩、上下文超长 400 自愈（FFI 10）。
+    pub auto_compact: bool,
+    /// 压缩时原样保留的热尾帧数（电脑端 `context.keepTailFrames`）。
+    pub keep_tail_frames: usize,
+    /// 自动压缩的水位线（电脑端 `context.compactWatermarkRatio`，不做 clamp）。
+    pub compact_watermark: f64,
 }
 
 impl Default for LoopConfig {
@@ -57,6 +65,9 @@ impl Default for LoopConfig {
             parallel_readonly: true,
             max_tokens: super::budget::DEFAULT_MAX_TOKENS,
             continuity: true,
+            auto_compact: true,
+            keep_tail_frames: 12,
+            compact_watermark: 0.72,
         }
     }
 }
@@ -143,6 +154,8 @@ pub struct AgentLoop {
     pub config: LoopConfig,
     /// 每个会话上一次请求的前缀指纹（只在内存里）。
     fingerprints: Mutex<HashMap<String, Fingerprint>>,
+    /// 估算的 EMA 校准器（只在内存里，同电脑端每个 loop 一份）。
+    calibrator: Mutex<TokenCalibrator>,
 }
 
 /// 仓库的基础行为协议（② manual）。
@@ -194,6 +207,30 @@ impl AgentLoop {
             prompt: std::sync::RwLock::new(prompt),
             config,
             fingerprints: Mutex::new(HashMap::new()),
+            calibrator: Mutex::new(TokenCalibrator::new()),
+        }
+    }
+
+    fn calibrator(&self) -> std::sync::MutexGuard<'_, TokenCalibrator> {
+        self.calibrator.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 这个模型（`StepProfile.key`）在本进程里有没有用真实 usage 校准过；校准过就给出当前因子。
+    pub fn calibration(&self, profile_key: &str) -> Option<f64> {
+        let key = if profile_key.is_empty() { "default" } else { profile_key };
+        let c = self.calibrator();
+        (c.samples(key) > 0).then(|| c.factor(key))
+    }
+
+    /// 回合里的自动压缩（水位 / 换模型 / 超长 400）：两段式，模型填写失败就退回规则版。压缩不了就当没发生。
+    async fn auto_compact(&self, sid: &str, opts: &CompactOptions) -> bool {
+        let filler = BackendFiller(self.llm.as_ref());
+        match compact_session(&self.sessions, sid, opts, Some(&filler), now_ms()).await {
+            Ok(o) => o.compacted,
+            Err(e) => {
+                tracing::warn!("自动压缩失败（回合继续）：{e}");
+                false
+            }
         }
     }
 
@@ -321,6 +358,8 @@ impl AgentLoop {
         // 轮内思考回传：工具调用 id → 那一步的思考原文。只在本回合内存里；换了模型或挡位就清空。
         let mut turn_thinking: HashMap<String, String> = HashMap::new();
         let mut thinking_key = String::new();
+        // 上一步的预算：本步变小（中途换了窗口更小的模型）且估算已经超过它，就算「换模型缩窗」，强制压缩
+        let mut prev_step_budget: Option<u64> = None;
 
         while acc.steps < step_cap {
             if cancel.is_cancelled() {
@@ -367,99 +406,173 @@ impl AgentLoop {
                 turn_thinking.clear();
                 thinking_key.clear();
             }
-            let window: Vec<Frame> = select_active_window(&frames).iter().map(|f| cap_giant_tool_result(f, sid)).collect();
-            let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
-            let fixed = StepSections {
+            // 校准器按「供应商 + 模型 + 挡位」分开记（电脑端按模型名；挡位不同输入 token 一样，多分一层不影响结果）
+            let calib_key = if profile_key.is_empty() { "default".to_string() } else { profile_key.clone() };
+            let protocol = profile.as_ref().map(|p| p.protocol.clone()).unwrap_or_else(|| "openai".into());
+            let window_tokens = profile.as_ref().map(|p| p.context_window).unwrap_or(1_048_576);
+            let fixed_sections = StepSections {
                 hmm_chain: None,
                 questions: None,
                 providers,
                 runtime_context: input.runtime_context.clone(),
                 notes: notes.take(),
                 steer_count,
-            };
-            let assembled = assemble(SlotInputs {
-                persona: prompt.persona.clone(),
-                manual: manual.clone(),
-                index: prompt.index.clone(),
-                history,
-                runtime_state: runtime_state.clone(),
-                alerts: alerts.join("\n\n"),
-                fixed_sections: fixed.into_sections(),
-                max_tokens: budget,
-                min_history_turns: 1,
-                ..Default::default()
-            });
-            let fp = prefix_fingerprint(&assembled.messages, &specs);
-            let prefix_ratio = {
-                let mut fps = self.fingerprints.lock().unwrap_or_else(|p| p.into_inner());
-                let r = fps.get(sid).map(|prev| prefix_match(prev, &fp).1);
-                fps.insert(sid.to_string(), fp);
-                r
-            };
-            acc.sample = Some(ContextSample {
-                body_tokens: assembled.body_tokens,
-                tail_tokens: assembled.tail_tokens,
-                trimmed_material: assembled.dropped_materials.len() as u32,
-                trimmed_rounds: assembled.dropped_turns as u32,
-                prefix_ratio,
-                cache_hit_ratio: None,
-                budget_tokens: budget,
-            });
-
-            if cancel.is_cancelled() {
-                return self.aborted_with(sid, acc, "before-llm", abandon);
             }
-            io.phase(Phase::Requesting { step });
-            let req = LlmRequest { messages: assembled.messages, tools: specs.clone(), tail: assembled.tail.map(|t| t.text) };
-            let mut partial_text = String::new();
-            let mut partial_reasoning = String::new();
-            let result = {
-                let mut streaming = false;
-                let mut on_delta = |d: LlmDelta| {
-                    if !streaming {
-                        streaming = true;
-                        io.phase(Phase::Streaming { step });
+            .into_sections();
+            let alerts_text = alerts.join("\n\n");
+            let can_auto_compact = self.config.auto_compact && !self.env.whole_read_only;
+            let mut frames = frames;
+            let mut watermark_tried = false;
+            let mut overflow_retried = false;
+
+            // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
+            let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
+                let window: Vec<Frame> = select_active_window(&frames).iter().map(|f| cap_giant_tool_result(f, sid)).collect();
+                let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
+                let assembled = assemble(SlotInputs {
+                    persona: prompt.persona.clone(),
+                    manual: manual.clone(),
+                    index: prompt.index.clone(),
+                    history,
+                    runtime_state: runtime_state.clone(),
+                    alerts: alerts_text.clone(),
+                    fixed_sections: fixed_sections.clone(),
+                    max_tokens: budget,
+                    min_history_turns: 1,
+                    ..Default::default()
+                });
+                // 水位口径同电脑端：装配后的「/2.2」估算（正文 + 包尾），经真实 usage 校准后除以本步预算
+                let raw_estimate = assembled.body_tokens + assembled.tail_tokens;
+
+                // —— 水位自动压缩（电脑端 loop.mjs:1595-1625）——
+                if can_auto_compact && !watermark_tried {
+                    watermark_tried = true;
+                    let calibrated = self.calibrator().refine_estimate(&calib_key, sid, raw_estimate, now_ms());
+                    let shrunk = prev_step_budget.is_some_and(|p| budget < p) && calibrated >= budget;
+                    if (calibrated as f64 / budget as f64 >= self.config.compact_watermark || shrunk) && window.len() > self.config.keep_tail_frames {
+                        let opts = CompactOptions {
+                            reason: if shrunk { "model-switch" } else { "watermark" }.into(),
+                            keep_tail_frames: self.config.keep_tail_frames,
+                            ratio: 0.5,
+                            max_frames: 400,
+                            force: shrunk,
+                            timeline_token_budget: timeline_budget(window_tokens),
+                            model_fill: true,
+                            ..Default::default()
+                        };
+                        if self.auto_compact(sid, &opts).await {
+                            turn_thinking.clear();
+                            thinking_key.clear();
+                            frames = match self.sessions.load(sid) {
+                                Ok(f) => f,
+                                Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
+                            };
+                            continue 'attempt;
+                        }
                     }
-                    match d {
-                        LlmDelta::Text(t) => {
-                            partial_text.push_str(&t);
-                            io.text(&t);
+                }
+
+                let fp = prefix_fingerprint(&assembled.messages, &specs);
+                let prefix_ratio = {
+                    let mut fps = self.fingerprints.lock().unwrap_or_else(|p| p.into_inner());
+                    let r = fps.get(sid).map(|prev| prefix_match(prev, &fp).1);
+                    fps.insert(sid.to_string(), fp);
+                    r
+                };
+                acc.sample = Some(ContextSample {
+                    body_tokens: assembled.body_tokens,
+                    tail_tokens: assembled.tail_tokens,
+                    trimmed_material: assembled.dropped_materials.len() as u32,
+                    trimmed_rounds: assembled.dropped_turns as u32,
+                    prefix_ratio,
+                    cache_hit_ratio: None,
+                    budget_tokens: budget,
+                });
+
+                if cancel.is_cancelled() {
+                    return self.aborted_with(sid, acc, "before-llm", abandon);
+                }
+                io.phase(Phase::Requesting { step });
+                let req = LlmRequest { messages: assembled.messages, tools: specs.clone(), tail: assembled.tail.map(|t| t.text) };
+                let mut partial_text = String::new();
+                let mut partial_reasoning = String::new();
+                let result = {
+                    let mut streaming = false;
+                    let mut on_delta = |d: LlmDelta| {
+                        if !streaming {
+                            streaming = true;
+                            io.phase(Phase::Streaming { step });
                         }
-                        LlmDelta::Reasoning(r) => {
-                            partial_reasoning.push_str(&r);
-                            io.reasoning(&r);
+                        match d {
+                            LlmDelta::Text(t) => {
+                                partial_text.push_str(&t);
+                                io.text(&t);
+                            }
+                            LlmDelta::Reasoning(r) => {
+                                partial_reasoning.push_str(&r);
+                                io.reasoning(&r);
+                            }
                         }
+                    };
+                    tokio::select! {
+                        r = self.llm.chat(&req, &mut on_delta, cancel) => r,
+                        _ = cancel.cancelled() => Err(LlmFailure::Cancelled),
                     }
                 };
-                tokio::select! {
-                    r = self.llm.chat(&req, &mut on_delta, cancel) => r,
-                    _ = cancel.cancelled() => Err(LlmFailure::Cancelled),
-                }
-            };
 
-            let reply = match result {
-                Err(_) if cancel.is_cancelled() => {
-                    if !partial_text.is_empty() || !partial_reasoning.is_empty() {
-                        let mut f = json!({"text": partial_text});
-                        if !partial_reasoning.is_empty() {
-                            f["reasoning"] = json!(partial_reasoning);
+                match result {
+                    Err(_) if cancel.is_cancelled() => {
+                        if !partial_text.is_empty() || !partial_reasoning.is_empty() {
+                            let mut f = json!({"text": partial_text});
+                            if !partial_reasoning.is_empty() {
+                                f["reasoning"] = json!(partial_reasoning);
+                            }
+                            let _ = self.append(sid, FrameType::Assistant, f);
                         }
-                        let _ = self.append(sid, FrameType::Assistant, f);
+                        return self.aborted_with(sid, acc, "during-llm", abandon);
                     }
-                    return self.aborted_with(sid, acc, "during-llm", abandon);
+                    Err(LlmFailure::Cancelled) => return self.aborted_with(sid, acc, "during-llm", abandon),
+                    Err(LlmFailure::Unconfirmed { detail }) => {
+                        let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": turn::UNCONFIRMED_CODE, "phase": "after-send"}));
+                        return self.finish(acc, Outcome::Unconfirmed { detail });
+                    }
+                    Err(LlmFailure::Failed { code, detail }) => {
+                        // —— 上下文超长 400 自愈（电脑端 loop.mjs:1720-1780）：强制压缩一次，只重发一次 ——
+                        if can_auto_compact && !overflow_retried && is_overflow_failure(&code, &detail, &protocol) {
+                            overflow_retried = true;
+                            let opts = CompactOptions {
+                                reason: "overflow-400".into(),
+                                keep_tail_frames: self.config.keep_tail_frames.clamp(2, 6),
+                                ratio: 0.65,
+                                max_frames: 400,
+                                force: true,
+                                timeline_token_budget: timeline_budget(window_tokens),
+                                model_fill: true,
+                                ..Default::default()
+                            };
+                            if self.auto_compact(sid, &opts).await {
+                                turn_thinking.clear();
+                                thinking_key.clear();
+                                frames = match self.sessions.load(sid) {
+                                    Ok(f) => f,
+                                    Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
+                                };
+                                continue 'attempt;
+                            }
+                        }
+                        let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": code}));
+                        return self.finish(acc, Outcome::Failed { code, detail });
+                    }
+                    Ok(r) => break 'attempt (r, partial_reasoning, raw_estimate),
                 }
-                Err(LlmFailure::Cancelled) => return self.aborted_with(sid, acc, "during-llm", abandon),
-                Err(LlmFailure::Unconfirmed { detail }) => {
-                    let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": turn::UNCONFIRMED_CODE, "phase": "after-send"}));
-                    return self.finish(acc, Outcome::Unconfirmed { detail });
-                }
-                Err(LlmFailure::Failed { code, detail }) => {
-                    let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": code}));
-                    return self.finish(acc, Outcome::Failed { code, detail });
-                }
-                Ok(r) => r,
             };
-            acc.calls += 1;
+            prev_step_budget = Some(budget);            acc.calls += 1;
+            if let Some(u) = reply.usage
+                && u.prompt_tokens > 0
+            {
+                // 用真实 usage 校准估算（电脑端 loop.mjs:1891-1900）
+                self.calibrator().observe(&calib_key, sid, raw_estimate, u.prompt_tokens, now_ms());
+            }
             if let Some(u) = reply.usage {
                 acc.usage.prompt_tokens += u.prompt_tokens;
                 acc.usage.completion_tokens += u.completion_tokens;
@@ -767,6 +880,18 @@ impl AgentLoop {
         self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, r, by)).map_err(|e| e.to_string())?;
         Ok(Some(p))
     }
+}
+
+/// 检查点时间轴的 token 预算按窗口放大：`min(4000, round(2000 × clamp(窗口 / 128000, 1, 2)))`（电脑端 loop.mjs:1549-1552）。
+fn timeline_budget(window: u64) -> u64 {
+    let scale = (window as f64 / 128_000.0).clamp(1.0, 2.0);
+    ((2000.0 * scale).round() as u64).min(4000)
+}
+
+/// 回合失败是不是「上下文超长」：后端把 HTTP 状态写在 `code`（`HTTP_400`）里，正文摘录在 `detail` 里。
+fn is_overflow_failure(code: &str, detail: &str, protocol: &str) -> bool {
+    let status = code.strip_prefix("HTTP_").and_then(|s| s.parse::<u16>().ok());
+    is_context_overflow(status, &format!("{code} {detail}"), protocol)
 }
 
 /// 有 tool_call、没有对应 tool_result 的调用（按出现顺序）。

@@ -48,6 +48,20 @@ impl LlmBackend for SoulLlm {
         Some(self.llm.step_profile())
     }
 
+    /// 检查点模型填写（FFI 10）：同电脑端 fillTimelineWithModel 的调用参数——温度 0.1、关思考、不带工具，
+    /// 只发一次（不重试：失败就退回规则版）。用户取消回合不会打断它，只有压缩那边的硬超时会。
+    fn checkpoint_fill<'a>(&'a self, messages: Vec<serde_json::Value>, max_tokens: u32) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let req = ChatRequest { messages, tools: vec![], tail: None };
+            let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(max_tokens), temperature: Some(0.1), ..Default::default() };
+            let cancel = CancellationToken::new();
+            match self.llm.client.chat(&req, &opts, &mut |_| {}, &cancel).await {
+                Ok(r) => Ok(r.text.trim().to_string()),
+                Err(e) => Err(safe_error_text(&e.to_string()).chars().take(120).collect()),
+            }
+        })
+    }
+
     fn chat<'a>(
         &'a self,
         req: &'a LlmRequest,

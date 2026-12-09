@@ -510,3 +510,78 @@ async fn budget_follows_model_window() {
     let r = h.lp.run(TurnInput::user(&h.sid, "c"), &io(&h), &CancellationToken::new()).await;
     assert_eq!(r.sample.unwrap().budget_tokens, 40_000, "大窗口被上限封住");
 }
+/// 先用几个长回合把会话撑大（每回合一问一答）。
+async fn fill_history(h: &H, turns: usize, chars: usize) {
+    for i in 0..turns {
+        h.llm.push(Script::text(&format!("第 {i} 段回答：{}", "答".repeat(chars))));
+        h.lp.run(TurnInput::user(&h.sid, &format!("第 {i} 段问题：{}", "问".repeat(chars))), &io(h), &CancellationToken::new()).await;
+    }
+}
+
+fn checkpoints(h: &H) -> Vec<Frame> {
+    frames(h).into_iter().filter(|f| f.kind == "summary" && f.sub_kind() == Some("native-checkpoint")).collect()
+}
+
+/// FFI 10：水位到了（估算 / 本步预算 ≥ 0.72）先压缩再发请求；模型填写不可用时退回规则版。
+#[tokio::test]
+async fn watermark_triggers_compaction_before_request() {
+    let cfg = LoopConfig { max_tokens: 2000, keep_tail_frames: 2, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 2, 400).await;
+    assert!(checkpoints(&h).is_empty(), "还没到水位");
+    fill_history(&h, 2, 900).await;
+    let cps = checkpoints(&h);
+    assert!(!cps.is_empty(), "到水位后应当压缩过");
+    assert_eq!(cps[0].str_field("reason"), Some("watermark"));
+    assert!(frames(&h).iter().any(|f| f.kind == "event" && f.sub_kind() == Some("huanqi-native-compact")));
+    // 压缩之后的请求里带着检查点（summary 渲染成 system 消息）
+    let last = h.llm.requests().last().cloned().unwrap();
+    assert!(last.messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("会话检查点")), "{:?}", last.messages);
+    assert!(!h.llm.fill_requests().is_empty(), "先尝试了模型填写（失败后退回规则版）");
+}
+
+/// FFI 10：服务商回「上下文超长」400：强制压缩一次后只重发一次；别的 400 不压缩。
+#[tokio::test]
+async fn overflow_400_compacts_and_retries_once() {
+    let cfg = LoopConfig { keep_tail_frames: 2, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 3, 50).await;
+    let overflow = || Script::Fail(LlmFailure::Failed { code: "HTTP_400".into(), detail: "This model's maximum context length is 8192 tokens".into() });
+    h.llm.push(overflow());
+    h.llm.push(Script::text("压缩后好了"));
+    let before = h.llm.calls();
+    let r = h.lp.run(TurnInput::user(&h.sid, "继续"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::Completed);
+    assert_eq!(h.llm.calls() - before, 2, "原请求 + 压缩后重发一次");
+    assert_eq!(checkpoints(&h).last().unwrap().str_field("reason"), Some("overflow-400"));
+    // 重发还超长：不再压第二次，按普通失败结束
+    h.llm.push(overflow());
+    h.llm.push(overflow());
+    let r = h.lp.run(TurnInput::user(&h.sid, "再来"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(r.outcome, Outcome::Failed { ref code, .. } if code == "HTTP_400"), "{:?}", r.outcome);
+    // 别的 400：不压缩
+    let n = checkpoints(&h).len();
+    h.llm.push(Script::Fail(LlmFailure::Failed { code: "HTTP_400".into(), detail: "invalid api key".into() }));
+    let r = h.lp.run(TurnInput::user(&h.sid, "三"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(r.outcome, Outcome::Failed { .. }));
+    assert_eq!(checkpoints(&h).len(), n, "非超长的 400 不触发压缩");
+}
+
+/// FFI 10：真实 usage 回来后校准器记下这个模型；关掉自动压缩时水位再高也不压。
+#[tokio::test]
+async fn usage_calibrates_and_auto_compact_can_be_off() {
+    let h = harness(ScriptedLlm::new([Script::Reply {
+        reply: LlmReply { text: "好".into(), usage: Some(LlmUsage { prompt_tokens: 900, ..Default::default() }), ..Default::default() },
+        delay_ms: 0,
+    }]));
+    h.llm.set_profile(openai_profile("p\nm\n", 1_048_576, 4096));
+    assert_eq!(h.lp.calibration("p\nm\n"), None);
+    h.lp.run(TurnInput::user(&h.sid, &"长".repeat(800)), &io(&h), &CancellationToken::new()).await;
+    let f = h.lp.calibration("p\nm\n").expect("记下了校准");
+    assert!((0.72..=1.45).contains(&f), "{f}");
+
+    let cfg = LoopConfig { max_tokens: 2000, keep_tail_frames: 2, auto_compact: false, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 4, 900).await;
+    assert!(checkpoints(&h).is_empty(), "关掉自动压缩就不压");
+}
