@@ -2,12 +2,13 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 9`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 10`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
+  - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 72 个（58 + 提示音 10 + 期 A 4）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 73 个（58 + 提示音 10 + 期 A 4 + 期 B 1）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -235,6 +236,54 @@
   - 以下几个时间点各取一次：回合的 `onFinished` 之后、`selectModel` 之后、`setModelOverride` 和 `clearModelOverride` 之后、切换会话时。
   - 回合进行中可以在 `onUsage` 时取。它是同步方法，要在 IO 线程上调。
   - 不要轮询。
+
+### 1.11 换气：检查点压缩（FFI 10）
+
+对齐电脑端 2.5.0 的「线索 × 时间」两段式检查点压缩：
+- 第一段由代码按线索和时间切出骨架；
+- 第二段可选，由当前模型填写语义，经严格校验后才采用，失败就退回规则版；
+- 落盘是 append-only：只追加一个 summary 帧和一个 event 帧，原帧一个字节都不改，可以凭门牌 `v4log:` 回取原文。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `compactSession(sessionId, useModel): CompactReport` | suspend | 抛 | 手动换气，即肺活量微条上的按钮。会话不存在报 `NotFound`；这个会话有回合或 S8 在跑报 `Busy(TURN_ACTIVE)`；整体只读报 `ReadOnly`；调用方协程被取消报 `Cancelled`，什么都不写。帧太少、没有安全切点不算错误，`compacted = false` 并写明原因 |
+
+- `useModel = false`：对应电脑端 `POST /api/context/huanqi` 的纯规则版，原因记为 `manual-lung-huanqi`。不联网，毫秒级。
+- `useModel = true`：对应电脑端 `POST /api/harness/compact` 的两段式，原因记为 `manual-compact`。
+  - 用当前模型填写，硬超时 25 秒。
+  - 超时、失败、输出不合格都退回规则版，并在 `degradeReason` 里写明原因；压缩本身照样完成。
+- 两种都是强制压缩：帧不多时也会尽量切。热尾默认保留 12 帧，被压掉的比例按 0.5。
+
+**`CompactReport`**
+
+| 字段 | 说明 |
+|---|---|
+| `compacted` | 是否真的写了检查点 |
+| `reason` | 写了：触发原因（`manual-lung-huanqi` / `manual-compact` / `watermark` / `model-switch` / `overflow-400`）。没写：跳过原因（`below-min-frames` / `no-safe-cut-point`） |
+| `summarySeq` | ULong?：检查点（summary 帧）的 seq |
+| `coveredFromSeq`、`coveredToSeq` | ULong?：被压缩的范围 |
+| `tailStartSeq` | ULong?：原样保留的热尾从哪一帧开始 |
+| `compactedFrames`、`keptTailFrames` | UInt |
+| `beforeTokens`、`afterTokens`、`savedTokens` | ULong，分段估算口径 |
+| `usedModel` | 模型填写有没有被采用 |
+| `degradeReason` | String?：想用模型但退回了规则版的原因，如 `timeout`、`invalid-json`、`llm-unavailable` |
+
+**引擎自己会压缩的时候（界面不用调）**
+- 回合进行中每一步都会检查水位：校准后的估算 token ÷ 本步预算 ≥ 0.72，或者回合中途换了窗口更小的模型，都会先用两段式压缩，再发请求。原因记为 `watermark` / `model-switch`。
+- 服务商回「上下文超长」的 400/413/422 时，强制压缩一次后只重发一次。原因记为 `overflow-400`。重发还失败，就按普通失败结束回合。
+- 压缩成功后，轮内思考回传会清空（同 §1.10）。
+
+**界面怎么看到压缩结果**
+- 不新增回调。压缩写出的两个帧会出现在 `frames()` 里：
+  - `kind = summary`、`subKind = native-checkpoint`：检查点正文，Markdown 风格的纯文本，几百到几千字。建议渲染成可折叠的「检查点」卡片。
+  - `kind = event`、`subKind = huanqi-native-compact`：一行说明，例如「[换气检查点压缩] reason=… 压缩 N 帧 …，节省约 M tokens，检查点 seq=K」。
+- 压缩之后 `contextVitals` 的 `lastCheckpointSeq` 会变，`estimatedTokens` 会下降。
+- 回合 `onFinished` 之后照 §1.10 的时机取一次即可。
+
+**`ContextVitals` 的变化**
+- 字段不变。期 B 起 `calibrated` 可能为 `true`：本进程里这个模型已经用真实 usage 校准过估算。
+- `canCompact` 的含义不变，表示到了 `Alert` 档，「换气」按钮从这一期开始可以显示。
+- 低于 `Alert` 时也允许手动换气；只是电脑端的按钮在这个时候是灰的，建议照做。
 
 ### 1.8 调试接口
 
