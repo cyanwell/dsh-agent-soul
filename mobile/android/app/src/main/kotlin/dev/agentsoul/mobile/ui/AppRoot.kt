@@ -76,6 +76,8 @@ class RootVm(app: Application) : EngineVm(app) {
         dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api = dev.agentsoul.mobile.ui.desktop.EngineDesktopLink(holder)
         // 「反馈」接上核心层（UI-CONTRACT §1.14）
         dev.agentsoul.mobile.ui.feedback.FeedbackState.api = dev.agentsoul.mobile.ui.feedback.EngineFeedback(holder)
+        // 「记忆同步」接上核心层（UI-CONTRACT §1.15）
+        dev.agentsoul.mobile.ui.memsync.MemorySyncState.api = dev.agentsoul.mobile.ui.memsync.EngineMemorySync(holder)
     }
 
     fun refresh() = io { e ->
