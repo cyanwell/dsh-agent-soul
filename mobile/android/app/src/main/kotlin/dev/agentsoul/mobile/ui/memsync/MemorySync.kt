@@ -92,5 +92,7 @@ fun skipReasonLabel(r: String): String = when (r) {
     "HASH_MISMATCH" -> "校验对不上"
     "TYPE" -> "这一类不同步"
     "AUDIENCE" -> "受众不对外，不同步"
+    "EMPTY" -> "正文是空的"
+    "TOO_LARGE" -> "单条太长（超过 48KB），没有发出"
     else -> r
 }
