@@ -152,6 +152,8 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 - **只交换**账本《墨》里**本机写的** `fact` / `gain` / `loss` / `shelved`，且受众 ∈ `self/owner/public`、场景 ∈ `direct/system`
   （没有 visibility 记录的行按 `self/direct`）。
 - **不同步**：SELF、人格、宪章、设置、密钥、配对文件、会话原文 / ECHO、`lead` / `promise` / `persona` / `container` 条目，
+  首装种子那条「《墨》账本 SQLite（mo_ledger）初始化完成…」fact（本机安装记录，推到对端只是噪音；
+  只认「写入者是 `SYSTEM_SEED_SESSION_ID` **且**正文是种子开头」，因为这个写入者也是没有会话时的默认写入者），
   以及**任何导入行**（防回声：A 推给 B 的行，B 永远不会再导出）。
 - 导出前每行过写前脱敏（`redactBeforePersist`），再跑 `scanArkContentForCredentials`；命中的行不发，列进 `skipped`（`SECRET`）。
   `ref` 只保留 `墨:<k>`，其余前缀置空。
@@ -162,8 +164,9 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
   按 `type + text` 与**任意** `sync:*` 来源去重（`DUP_CONTENT`），`墨:<k>` 改写成本机门牌或置空。整页按原始字节 sha256 幂等。
 - 导入行不参与 lead / promise 判定（库层触发器与 `currentLead` 都只认本机行）。
 - **召回带来源**：`ledger-service` 的 `list / all / getByRowId / findByRef / traceRef` 对 `sync:*` 导入行附上
-  `origin`（「来自 <手机名>」）、`originRef`（`墨@<手机名>:<row>`）、`originInstance`。手机名取 `memsync-state.json` 记下的
-  `origin.label`，取不到用 `sync:<实例 ID 前 8 位>`。
+  `origin`（「来自 <手机名>」）、`originRef`（`墨@<手机名>:<row>`）、`originInstance`。手机名先取 `memsync-state.json` 记下的
+  最新 `origin.label`（本进程注册了解析器时），再取导入时写进 `legacy_raw` 的 `originLabel`（MCP 子进程、Worker、另起进程读库也能标），
+  都没有才用 `sync:<实例 ID 前 8 位>`。
 - **实例 ID**：`<dataDir>/instance-id.json`，首次用到时生成（原子写）。**不进方舟**：方舟只打包 mo_ledger / 宪章索引 /
   图桥边 / 脱敏配置四样载荷，从不拷 dataDir 下的文件（`src/organs/soul-ark.mjs` 的 `exportSoulArk`）。
 

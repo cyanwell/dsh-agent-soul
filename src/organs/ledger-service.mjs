@@ -39,6 +39,12 @@ export { TYPES, LABEL, normId };
 /** 首装种子默认系统初始化 UUID（RFC 4122 v4 规范形状，不冒充任意真实会话）。 */
 export const SYSTEM_SEED_SESSION_ID = '00000000-0000-4000-8000-000000000001';
 
+/**
+ * 首装种子那条 fact 的正文开头（ensureFirstInstallSeed 写的）。记忆同步导出时据此排除种子：
+ * ★ 不能只看写入者 —— SYSTEM_SEED_SESSION_ID 同时是 defaultSessionId，MCP 工具、hmm 调度器没有会话时也用它写正常记忆。
+ */
+export const FIRST_INSTALL_SEED_FACT_PREFIX = '《墨》账本 SQLite（mo_ledger）初始化完成';
+
 /** 默认放行的非特权记忆类型。 */
 export const STANDARD_WRITE_TYPES = Object.freeze(['fact', 'gain', 'loss', 'shelved', 'persona', 'container']);
 
@@ -224,8 +230,12 @@ export function setSyncOriginLabelResolver(fn) {
 // sync:<instanceId>#<纪元 12 位>（12-10 协议修订带纪元）；不带纪元的老写法也认
 const SYNC_SOURCE_RE = /^sync:([0-9a-f]{32})(?:#[0-9a-f]{12})?$/;
 
-/** 按导入批次的 source_path 算来源标签；不是 sync:* 来源返回 null。 */
-export function syncOriginFor(sourcePath, legacyLine) {
+/**
+ * 按导入批次的 source_path 算来源标签；不是 sync:* 来源返回 null。
+ * label 优先级：本进程注册的解析器（状态文件里最新的名字）→ 导入时写进 legacy_raw 的 originLabel → sync:<前 8 位>。
+ * ★ 第二档是给没注册解析器的进程用的（MCP 子进程、Worker、另起进程读库），它们读不到 memsync-state.json 也能标出名字。
+ */
+export function syncOriginFor(sourcePath, legacyLine, storedLabel = '') {
   const m = SYNC_SOURCE_RE.exec(String(sourcePath || ''));
   if (!m) return null;
   const id = m[1];
@@ -233,6 +243,7 @@ export function syncOriginFor(sourcePath, legacyLine) {
   if (syncOriginLabelResolver) {
     try { label = String(syncOriginLabelResolver(id) || '').trim(); } catch { label = ''; }
   }
+  if (!label || label === 'sync:' + id.slice(0, 8)) label = String(storedLabel || '').trim() || label;
   if (!label) label = 'sync:' + id.slice(0, 8);
   return {
     origin: '来自 ' + label,
@@ -414,8 +425,17 @@ export function createLedgerService({
     return await fn(null);
   }
 
-  // 批次 → source_path 的缓存（批次表只追加，缓存不会过期）
+  // 批次 → { source_path, 导入时记下的来源名 } 的缓存（批次表只追加，一个批次的行一起写入，缓存不会过期）
   const batchSourceCache = new Map();
+
+  /** 同步批次的来源名：取这一批任意一行 legacy_raw 里的 originLabel（同一页同一个来源名）。 */
+  function storedSyncLabel(db, batchId) {
+    try {
+      const r = db.prepare('SELECT legacy_raw FROM mo_ledger WHERE import_batch_id = ? LIMIT 1').get(batchId);
+      const j = r && r.legacy_raw ? JSON.parse(String(r.legacy_raw)) : null;
+      return j && typeof j.originLabel === 'string' ? j.originLabel : '';
+    } catch { return ''; }
+  }
 
   /** 给导入行附上记忆同步来源标签（就地改并返回同一个数组 / 对象）。 */
   function decorateOrigins(db, rowsOrRow) {
@@ -430,13 +450,18 @@ export function createLedgerService({
         for (let i = 0; i < uniq.length; i += 500) {
           const chunk = uniq.slice(i, i + 500);
           const got = db.prepare('SELECT batch_id, source_path FROM mo_import_batches WHERE batch_id IN (' + chunk.map(() => '?').join(',') + ')').all(...chunk);
-          for (const g of got) batchSourceCache.set(Number(g.batch_id), String(g.source_path || ''));
+          for (const g of got) {
+            const id = Number(g.batch_id);
+            const sp = String(g.source_path || '');
+            batchSourceCache.set(id, { sourcePath: sp, label: SYNC_SOURCE_RE.test(sp) ? storedSyncLabel(db, id) : '' });
+          }
         }
       } catch { /* 老库没有批次表：没有来源可标 */ }
     }
     for (const r of list) {
       if (!r || r.importBatchId == null) continue;
-      const o = syncOriginFor(batchSourceCache.get(r.importBatchId), r.legacyLine);
+      const b = batchSourceCache.get(r.importBatchId);
+      const o = b ? syncOriginFor(b.sourcePath, r.legacyLine, b.label) : null;
       if (o) Object.assign(r, o);
     }
     return rowsOrRow;
@@ -1240,7 +1265,7 @@ export function createLedgerService({
           const fRes = s.appendLedger(
             {
               type: 'fact',
-              text: '《墨》账本 SQLite（mo_ledger）初始化完成，ECHO 与《墨》双轨记忆体系已就绪（AgentSoul ' + safeVer + '）',
+              text: FIRST_INSTALL_SEED_FACT_PREFIX + '，ECHO 与《墨》双轨记忆体系已就绪（AgentSoul ' + safeVer + '）',
               t: nowIso,
               ref: '墨:' + cRes.rowId,
               byUser: false,

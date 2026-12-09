@@ -16,6 +16,7 @@ import path from 'node:path';
 import { redactBeforePersist, isValidAudience, isValidScene } from '../security/audience-policy.mjs';
 import { scanArkContentForCredentials } from '../organs/soul-ark.mjs';
 import { INSTANCE_ID_RE } from '../util/instance-id.mjs';
+import { SYSTEM_SEED_SESSION_ID, FIRST_INSTALL_SEED_FACT_PREFIX } from '../organs/ledger-service.mjs';
 
 export const MEMSYNC_FORMAT = 'agent-soul-memsync/v1';
 export const MEMSYNC_IMPORTER = 'memsync/1';
@@ -220,6 +221,16 @@ function hasColumn(db, table, col) {
   catch { return false; }
 }
 
+/**
+ * 首装种子 fact：写入者是 SYSTEM_SEED_SESSION_ID、正文以种子开头。
+ * ★ 两个条件都要：SYSTEM_SEED_SESSION_ID 也是 defaultSessionId，没有会话时写的正常记忆同样带着它。
+ */
+export function isFirstInstallSeedFact(r) {
+  return r && r.type === 'fact'
+    && String(r.actor_session == null ? '' : r.actor_session) === SYSTEM_SEED_SESSION_ID
+    && String(r.text || '').startsWith(FIRST_INSTALL_SEED_FACT_PREFIX);
+}
+
 export function clampLimit(v) {
   const n = v === undefined || v === null || String(v).trim() === '' ? NaN : Number(v);
   if (!Number.isFinite(n)) return LIMIT_DEFAULT;
@@ -236,7 +247,7 @@ export function buildExportPage(db, { after = 0, limit = LIMIT_DEFAULT, origin, 
   const cap = clampLimit(limit);
   const vis = hasTable(db, 'mo_ledger_visibility');
   const batchCol = hasColumn(db, 'mo_ledger', 'import_batch_id');
-  const sql = 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.legacy_line'
+  const sql = 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.legacy_line, m.actor_session'
     + (batchCol ? ', m.import_batch_id' : ', NULL AS import_batch_id')
     + (vis ? ', v.audience AS audience, v.scene AS scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id'
       : ', NULL AS audience, NULL AS scene FROM mo_ledger m')
@@ -262,6 +273,8 @@ export function buildExportPage(db, { after = 0, limit = LIMIT_DEFAULT, origin, 
     if (r.import_batch_id != null || r.legacy_line != null) { filtered++; next = rowId; continue; }
     // ② 四类 type
     if (!SYNC_TYPES.includes(r.type)) { filtered++; next = rowId; continue; }
+    // ②' 首装种子那条 fact（「账本初始化完成…」）是本机的安装记录，推到对端只是噪音（12-10 协议补）
+    if (isFirstInstallSeedFact(r)) { filtered++; next = rowId; continue; }
     // ③ 受众 / 场景白名单（没有 visibility 记录 = self / direct）
     const audience = r.audience != null && String(r.audience).trim() !== '' ? String(r.audience) : 'self';
     const scene = r.scene != null && String(r.scene).trim() !== '' ? String(r.scene) : 'direct';
@@ -445,7 +458,14 @@ export function importPageRows(db, { page, origin, rawBytes }) {
         if (hit !== null) localRef = '墨:' + hit;
       }
       const by = cleanLabel(a.src.by || '').slice(0, 32) || 'memsync';
-      const legacyRaw = canonicalJson({ ...a.canon, by: a.src.by == null ? null : String(a.src.by), hash: String(a.src.hash).toLowerCase() });
+      // legacy_raw = canonical + by + hash（协议第 4 节）；电脑端另加 originLabel：没注册状态文件解析器的进程
+      // （MCP 子进程、Worker、另起进程读库）召回时也能标出「来自 <手机名>」，见 ledger-service syncOriginFor
+      const legacyRaw = canonicalJson({
+        ...a.canon,
+        by: a.src.by == null ? null : String(a.src.by),
+        hash: String(a.src.hash).toLowerCase(),
+        originLabel: origin.label || null,
+      });
       const ins = insertRow.run(a.src.t, a.src.type, a.src.text, by, localRef, a.feel, a.src.row, legacyRaw, batchId);
       insertVis.run(Number(ins.lastInsertRowid), a.audience, a.scene);
     }

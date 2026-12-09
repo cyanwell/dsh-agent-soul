@@ -139,6 +139,18 @@ test('export: only local fact/gain/loss/shelved within audience/scene whitelist;
   assert.equal(gain.scene, 'system');
 });
 
+test('export: first-install seed fact is filtered, but ordinary rows written under the same default session still go out', async () => {
+  const { svc, ms } = fresh();
+  const seeded = await svc.ensureFirstInstallSeed({ version: '9.9.9-test', hostName: 'test-host' });
+  assert.equal(seeded.seeded, true);
+  // SID 就是 SYSTEM_SEED_SESSION_ID（也是 defaultSessionId）：用它写的普通 fact 照常同步
+  const normal = await add(svc, 'fact', '没有会话时写的正常记忆');
+  const page = ms.exportPage({ after: 0 }).body;
+  assert.deepEqual(page.rows.map((x) => x.row), [normal]);
+  assert.ok(!page.rows.some((x) => /初始化完成/.test(x.text)), '种子 fact 不出站');
+  assert.equal(page.filtered, 2, '种子 container（类型）+ 种子 fact 只计数');
+});
+
 test('export: hash is sha256 of sorted canonical JSON and recomputable; ref 墨:k kept, other prefixes nulled', async () => {
   const { svc, ms } = fresh();
   const a = await add(svc, 'fact', '有门牌', { t: '2026-12-10T10:00:00+08:00', feel: '平静' });
@@ -466,8 +478,17 @@ test('recall: imported sync rows carry origin 「来自 <label>」 and 墨@<labe
   assert.equal(svc.all().find((x) => x.legacyLine === 21).origin, '来自 小手机');
   assert.equal(svc.list({ q: '同步来的回忆', viewer: { role: 'owner', scene: 'direct' } })[0].origin, '来自 小手机');
 
+  // 没注册解析器的进程（MCP 子进程、Worker、另起进程读库）：用导入时写进 legacy_raw 的 originLabel
   setSyncOriginLabelResolver(null);
   try {
-    assert.equal(svc.list({ q: '同步来的回忆' })[0].origin, '来自 sync:' + PHONE_A.slice(0, 8));
+    const other = createLedgerService({ dbPath: path.join(dir, 'meta.sqlite'), readonly: true });
+    try {
+      const hit = other.list({ q: '同步来的回忆' })[0];
+      assert.equal(hit.origin, '来自 小手机');
+      assert.equal(hit.originRef, '墨@小手机:21');
+    } finally { other.close(); }
+    // 页里没带 label 的来源：最后退回 sync:<前 8 位>
+    await push(ms, mkPage(PHONE_B, [mkRow(5, 'fact', '没有名字的来源')], { label: '' }), 'dev-b');
+    assert.equal(svc.list({ q: '没有名字的来源' })[0].origin, '来自 sync:' + PHONE_B.slice(0, 8));
   } finally { registerSyncOriginLabels(dir); }
 });
