@@ -49,7 +49,8 @@ pub use types::*;
 /// 对齐电脑端 2.5.0 期 A（`model_profile`、`set_model_override`、`clear_model_override`、`context_vitals`，
 /// `start_turn` 的图片门禁 `MODEL_NO_VISION`）为 9；
 /// 期 B 换气检查点压缩（`compact_session`）为 10；
-/// 期 D 换气设置、VITAL、工具原文分页（`huanqi_settings`、`set_huanqi_settings`、`vitals`、`tool_log_slice`）为 11。
-pub const FFI_API_VERSION: u32 = 11;
+/// 期 D 换气设置、VITAL、工具原文分页（`huanqi_settings`、`set_huanqi_settings`、`vitals`、`tool_log_slice`）为 11；
+/// `NotifyStatus` 加 `api_key_needs_reentry`、`breezeblue_key_needs_reentry`（密钥解不开时提示重新输入）为 12。
+pub const FFI_API_VERSION: u32 = 12;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

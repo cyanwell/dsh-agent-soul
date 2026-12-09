@@ -2,11 +2,12 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 11`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 12`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
   - 11 新增：§1.12 换气设置、过程熔断、工具结果折叠、VITAL（核心层期 D）。
+  - 12 新增：`NotifyStatus.apiKeyNeedsReentry` / `breezeblueKeyNeedsReentry`（§1.7a，主会话，交叉审查 L6）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 77 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4）、`TurnHandle` 8 个。
@@ -150,7 +151,7 @@
 |---|---|---|---|
 | `notifySettings(): NotifySettings` | 同步 | | 没配过就是默认值（同电脑端：音量 70、冷却 3 秒、需要操作 ≥3 秒、完成 ≥5 秒、默认提示音、引擎 `LOCAL`） |
 | `setNotifySettings(NotifySettings): NotifySettings` | 同步 | 抛 | 整份保存；有一项不合规报 `Invalid`，`field` 是点分字段名（如 `tts.api.baseUrl`、`done.text`），一项都不改。返回规整后的值（去空白、BreezeBlue 地址空了补默认、0..1 的数保留两位） |
-| `notifyStatus(): NotifyStatus` | 同步 | | `apiHasKey`、`breezeblueHasKey`，以及 `presets`（五种在线协议的一键模板） |
+| `notifyStatus(): NotifyStatus` | 同步 | | `apiHasKey`、`breezeblueHasKey`；`apiKeyNeedsReentry`、`breezeblueKeyNeedsReentry`（FFI 12：存过但解不开，界面要显示「需要重新输入」而不是「没有密钥」），以及 `presets`（五种在线协议的一键模板） |
 | `setTtsKey(TtsEngine, key)` / `clearTtsKey(TtsEngine)` | 同步 | 抛 | 密钥进密钥柜（槽位 `tts:api`、`tts:breezeblue`），不进设置文件；`LOCAL` 报 `Invalid`。规则同 API Key：**不回显明文** |
 | `notifyTest(NotifyKind): NotifyCue` | 同步 | | 设置页「测试」。界面拿到后调 `notifier.test(kind)` 更省事（它自己会调这个再播放） |
 | `notifyChimeWav(NotifyKind): ByteArray` | 同步 | | 默认提示音（Rust 现算的 WAV） |

@@ -674,6 +674,9 @@ pub struct TtsApiPreset {
 pub struct NotifyStatus {
     pub api_has_key: bool,
     pub breezeblue_has_key: bool,
+    /// 存过密钥但解不开（换机、恢复出厂、Keystore 被清）：要提示「需要重新输入」，不是「没有密钥」。
+    pub api_key_needs_reentry: bool,
+    pub breezeblue_key_needs_reentry: bool,
     pub presets: Vec<TtsApiPreset>,
 }
 
@@ -745,10 +748,18 @@ impl SoulEngine {
 
     /// 密钥有没有、预设表。
     pub fn notify_status(&self) -> NotifyStatus {
-        let has = |slot| self.inner.llm.vault.reveal_slot(slot).ok().flatten().is_some_and(|k| !k.is_empty());
+        // 解一遍看状态，明文立刻丢掉（Zeroizing 清零）：Ok(有) = 有密钥；Err = 存过但解不开
+        let state = |slot| match self.inner.llm.vault.reveal_slot(slot) {
+            Ok(k) => (k.is_some_and(|k| !k.is_empty()), false),
+            Err(_) => (false, true),
+        };
+        let (api_has_key, api_key_needs_reentry) = state(SLOT_API);
+        let (breezeblue_has_key, breezeblue_key_needs_reentry) = state(SLOT_BREEZEBLUE);
         NotifyStatus {
-            api_has_key: has(SLOT_API),
-            breezeblue_has_key: has(SLOT_BREEZEBLUE),
+            api_has_key,
+            breezeblue_has_key,
+            api_key_needs_reentry,
+            breezeblue_key_needs_reentry,
             presets: tts::API_PRESETS
                 .iter()
                 .map(|p| TtsApiPreset {

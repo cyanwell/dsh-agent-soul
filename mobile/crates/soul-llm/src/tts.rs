@@ -201,7 +201,8 @@ fn split_base(base: &str) -> Result<(String, String), TtsError> {
 }
 
 fn ends_with_ci(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    // 按字节比：路径里有中文时，按 str 切片可能切在字符中间而 panic
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// 百分号编码（application/x-www-form-urlencoded 与查询串共用：空格编成 %20，字母数字和 `-._~` 原样）。
@@ -251,7 +252,7 @@ pub fn build_api_request(
 ) -> Result<RequestSpec, TtsError> {
     let (origin, mut path) = split_base(base_url)?;
     let bearer = |k: &str| -> Result<Vec<(HeaderName, HeaderValue)>, TtsError> {
-        if k.is_empty() { Ok(vec![]) } else { Ok(vec![(http::header::AUTHORIZATION, secret_hv(&format!("Bearer {k}"))?)]) }
+        if k.is_empty() { Ok(vec![]) } else { Ok(vec![(http::header::AUTHORIZATION, secret_hv(&Zeroizing::new(format!("Bearer {k}")))?)]) }
     };
     let ct_json = (http::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     match provider {
@@ -313,12 +314,12 @@ pub fn build_api_request(
             }
             // 官方接口：key 写成「appid:token」，否则 appid 取模型栏
             let (appid, token) = match key.find(':') {
-                Some(i) if i > 0 => (key[..i].to_string(), key[i + 1..].to_string()),
-                _ => (if model.is_empty() { "volcano_tts".to_string() } else { model.to_string() }, key.to_string()),
+                Some(i) if i > 0 => (key[..i].to_string(), Zeroizing::new(key[i + 1..].to_string())),
+                _ => (if model.is_empty() { "volcano_tts".to_string() } else { model.to_string() }, Zeroizing::new(key.to_string())),
             };
             let mut headers = vec![ct_json, (http::header::ACCEPT, HeaderValue::from_static("application/json, audio/*;q=0.9"))];
             if !token.is_empty() {
-                headers.push((http::header::AUTHORIZATION, secret_hv(&format!("Bearer;{token}"))?));
+                headers.push((http::header::AUTHORIZATION, secret_hv(&Zeroizing::new(format!("Bearer;{}", token.as_str())))?));
             }
             let voice_type = if voice.is_empty() { "zh_female_cancan_mars_bigtts" } else { voice };
             let body = json_body(serde_json::json!({
@@ -437,7 +438,7 @@ pub fn build_breezeblue_request(
         (http::header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
         (http::header::ACCEPT, HeaderValue::from_static("audio/mpeg, audio/*;q=0.9")),
         (HeaderName::from_static("xi-api-key"), secret_hv(key)?),
-        (http::header::AUTHORIZATION, secret_hv(&format!("Bearer {key}"))?),
+        (http::header::AUTHORIZATION, secret_hv(&Zeroizing::new(format!("Bearer {key}")))?),
     ];
     let body = json_body(serde_json::json!({
         "text": spoken,
@@ -744,6 +745,13 @@ mod tests {
         let gb: serde_json::Value = serde_json::from_slice(&gw.body).unwrap();
         assert_eq!(gb["model"], "volcano_tts");
         assert_eq!(gb["response_format"], "wav");
+    }
+
+    #[test]
+    fn ends_with_ci_is_safe_on_multibyte_paths() {
+        assert!(!ends_with_ci("/语音/接口", "/v1"));
+        assert!(!ends_with_ci("/接口", "/tts"));
+        assert!(ends_with_ci("/中文/TTS", "/tts"));
     }
 
     #[test]

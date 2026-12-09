@@ -50,9 +50,12 @@ class Notifier(
     private data class Started(val at: Long, val origin: TurnOrigin, val sessionId: String)
 
     private val started = ConcurrentHashMap<String, Started>()
+    /** 同一时刻只放一条（提示、测试、试听都拿它）：TextToSpeech 的进度监听是全局的，并发会互相抢。 */
     private val playLock = Mutex()
-    private var tts: TextToSpeech? = null
-    private var ttsReady: Boolean? = null
+    /** TextToSpeech 只初始化一次（播放和设置页可能同时触发）。 */
+    private val ttsInitLock = Mutex()
+    @Volatile private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady: Boolean? = null
 
     fun onTurnStarted(turnId: String, origin: TurnOrigin, sessionId: String) {
         started[turnId] = Started(SystemClock.elapsedRealtime(), origin, sessionId)
@@ -82,19 +85,30 @@ class Notifier(
         scope.launch(Dispatchers.IO) { guard("test") { play(engine().notifyTest(kind)) } }
     }
 
-    /** 设置页的「立即试听」：用当前引擎念一句。返回 null 表示成功，否则是给人看的失败原因。 */
+    /**
+     * 设置页的「立即试听」：用当前引擎念一句。返回 null 表示成功，否则是给人看的失败原因。
+     * 和提示音共用 [playLock]（串行）；整体最多 [PREVIEW_TIMEOUT_MS]；任何异常都变成失败原因，不往外抛。
+     */
     suspend fun preview(text: String): String? = withContext(Dispatchers.IO) {
-        val e = engine()
-        val s = e.notifySettings()
         try {
-            if (s.tts.engine == TtsEngine.LOCAL) {
-                if (speakLocal(text, s.tts.local.voice, s.tts.local.rate, s.tts.local.volume.toInt())) null else "系统语音不可用（没有装语音引擎，或者不支持这种语言）"
-            } else {
-                playBytes(e.notifySynthesize(text), s.volume.toInt())
-                null
-            }
+            withTimeoutOrNull(PREVIEW_TIMEOUT_MS) {
+                playLock.withLock {
+                    val e = engine()
+                    val s = e.notifySettings()
+                    if (s.tts.engine == TtsEngine.LOCAL) {
+                        if (speakLocal(text, s.tts.local.voice, s.tts.local.rate, s.tts.local.volume.toInt())) null else "系统语音不可用（没有装语音引擎，或者不支持这种语言）"
+                    } else {
+                        if (playBytes(e.notifySynthesize(text), s.volume.toInt())) null else "音频放不出来（格式不认得或播放器出错）"
+                    }
+                }
+            } ?: "试听超时（${PREVIEW_TIMEOUT_MS / 1000} 秒内没有完成）"
+        } catch (x: kotlinx.coroutines.CancellationException) {
+            throw x
         } catch (x: SoulException) {
             x.message ?: x.javaClass.simpleName
+        } catch (x: Exception) {
+            Log.w(TAG, "试听出错：${x.javaClass.simpleName}")
+            "试听出错（${x.javaClass.simpleName}）"
         }
     }
 
@@ -136,9 +150,10 @@ class Notifier(
             try {
                 // 合成最多等 20 秒（同电脑端），超了就放默认提示音
                 val bytes = withTimeoutOrNull(20_000) { e.notifySynthesize(text) }
-                if (bytes != null) playBytes(bytes, volume)
-                bytes != null
-            } catch (x: SoulException) {
+                bytes != null && playBytes(bytes, volume)
+            } catch (x: kotlinx.coroutines.CancellationException) {
+                throw x
+            } catch (x: Exception) {
                 Log.w(TAG, "语音合成失败，改用默认提示音：${x.javaClass.simpleName}")
                 false
             }
@@ -146,16 +161,24 @@ class Notifier(
         if (!spoken) playBytes(e.notifyChimeWav(cue.kind), volume)
     }
 
-    /** 放一段音频（WAV / MP3 / OGG / FLAC 字节），放完才返回。 */
-    private suspend fun playBytes(bytes: ByteArray, volume: Int) {
-        if (bytes.isEmpty()) return
+    /**
+     * 放一段音频（WAV / MP3 / OGG / FLAC 字节），放完才返回。放成了返回 true。
+     * 最多等 [PLAY_TIMEOUT_MS]：播放器万一一直不回调，也不能把 [playLock] 永远占住。
+     */
+    private suspend fun playBytes(bytes: ByteArray, volume: Int): Boolean {
+        if (bytes.isEmpty()) return false
         val v = (volume.coerceIn(0, 100) / 100f)
-        withContext(Dispatchers.Main) {
+        return withContext(Dispatchers.Main) {
+            withTimeoutOrNull(PLAY_TIMEOUT_MS) { playOnMain(bytes, v) } ?: false
+        }
+    }
+
+    private suspend fun playOnMain(bytes: ByteArray, v: Float): Boolean =
             suspendCancellableCoroutine { cont ->
                 val mp = MediaPlayer()
-                fun done() {
+                fun done(ok: Boolean) {
                     runCatching { mp.release() }
-                    if (cont.isActive) cont.resume(Unit)
+                    if (cont.isActive) cont.resume(ok)
                 }
                 try {
                     mp.setAudioAttributes(
@@ -166,18 +189,16 @@ class Notifier(
                     )
                     mp.setDataSource(ByteSource(bytes))
                     mp.setVolume(v, v)
-                    mp.setOnCompletionListener { done() }
-                    mp.setOnErrorListener { _, _, _ -> done(); true }
+                    mp.setOnCompletionListener { done(true) }
+                    mp.setOnErrorListener { _, _, _ -> done(false); true }
                     mp.setOnPreparedListener { it.start() }
                     mp.prepareAsync()
                 } catch (t: Throwable) {
                     Log.w(TAG, "提示音放不了：${t.javaClass.simpleName}")
-                    done()
+                    done(false)
                 }
                 cont.invokeOnCancellation { runCatching { mp.release() } }
             }
-        }
-    }
 
     /** 系统 TextToSpeech 念一句，念完才返回。起不来或不支持返回 false。rate：-10..10，volume：0..100。 */
     private suspend fun speakLocal(text: String, voice: String, rate: Int, volume: Int): Boolean {
@@ -220,10 +241,10 @@ class Notifier(
         return finished == true
     }
 
-    /** 第一次用时初始化 TextToSpeech（最多等 5 秒）；起不来记住，进程内不再试。 */
-    private suspend fun ensureTts(): TextToSpeech? {
-        if (ttsReady == false) return null
-        tts?.let { if (ttsReady == true) return it }
+    /** 第一次用时初始化 TextToSpeech（最多等 5 秒）；起不来记住，进程内不再试。加锁：只建一个实例。 */
+    private suspend fun ensureTts(): TextToSpeech? = ttsInitLock.withLock {
+        if (ttsReady == false) return@withLock null
+        tts?.let { if (ttsReady == true) return@withLock it }
         val ok = withContext(Dispatchers.Main) {
             withTimeoutOrNull(5_000) {
                 suspendCancellableCoroutine { cont ->
@@ -238,7 +259,7 @@ class Notifier(
             runCatching { tts?.shutdown() }
             tts = null
         }
-        return tts
+        tts
     }
 
     /** 本机有哪些语音（设置页的下拉用）：名字 → 语言标签。 */
@@ -271,6 +292,10 @@ class Notifier(
 
     companion object {
         private const val TAG = "AgentSoul"
+        /** 一段提示音 / 合成音频最长放多久（防播放器不回调把串行锁占死）。 */
+        private const val PLAY_TIMEOUT_MS = 90_000L
+        /** 试听整体超时（合成 + 播放）。 */
+        private const val PREVIEW_TIMEOUT_MS = 45_000L
 
         /** 后台时「任务完成」的系统通知走这个渠道（声音由我们自己放，渠道本身静音）。 */
         const val CHANNEL_DONE = "done"
