@@ -393,6 +393,9 @@ class UiFlowTest {
             assertTrue("预览不应直接保存", prefs.state.value.themeId == null)
             rule.onNodeWithTag("appearance_apply").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
+            // 统一的短提示（Snackbar）
+            waitTag("toast")
+            waitText("已应用「Gemini 星语猫娘")
             rule.onNodeWithTag("motion_Off").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off }
             // 背景图默认开，关掉就只剩纯色底

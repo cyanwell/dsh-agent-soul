@@ -110,6 +110,7 @@ class SettingsVm(app: Application) : EngineVm(app) {
         val now = e.setLedgerName(name)
         _ledgerName.value = now
         _notice.value = "账本现在叫「$now」"
+        dev.agentsoul.mobile.ui.components.Toasts.show("账本现在叫「$now」")
         done()
     }
 
@@ -117,6 +118,7 @@ class SettingsVm(app: Application) : EngineVm(app) {
         e.setAutonomy(s)
         WorkScheduler.schedule(getApplication(), e)
         _notice.value = if (s.enabled) "自主已打开：后台每 30 分钟看一次，人离开 20 分钟以上才动" else "自主已关闭"
+        dev.agentsoul.mobile.ui.components.Toasts.show(if (s.enabled) "自主已打开" else "自主已关闭")
         refresh()
     }
 
@@ -139,6 +141,7 @@ class SettingsVm(app: Application) : EngineVm(app) {
         getApplication<Application>().contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
         src.delete()
         _notice.value = "已导出 ${_export.value?.files} 个文件"
+        dev.agentsoul.mobile.ui.components.Toasts.show("已导出 ${_export.value?.files} 个文件")
         _export.value = null
     }
 }

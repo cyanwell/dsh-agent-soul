@@ -135,6 +135,7 @@ fun AppRoot(vm: RootVm = viewModel()) {
                 }
             }
         }
+        dev.agentsoul.mobile.ui.components.ToastHost()
     }
 }
 

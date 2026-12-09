@@ -104,7 +104,10 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { store.setTheme(target) },
+                            onClick = {
+                                store.setTheme(target)
+                                dev.agentsoul.mobile.ui.components.Toasts.show("已应用「" + (target?.displayName ?: "跟随系统明暗") + "」")
+                            },
                             enabled = dirty,
                             modifier = Modifier.testTag("appearance_apply"),
                         ) { Text("应用") }

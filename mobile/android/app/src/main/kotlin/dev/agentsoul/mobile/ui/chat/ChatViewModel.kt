@@ -194,6 +194,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val sid = _ui.value.current ?: return
         if (t.isEmpty()) return
         _ui.update { it.copy(queue = it.queue + Queued(sid, t)) }
+        dev.agentsoul.mobile.ui.components.Toasts.show("已加入待发队列，本轮正常结束后自动发送")
     }
 
     fun removeQueued(item: Queued) = _ui.update { u -> u.copy(queue = u.queue - item, queueHeld = if (u.queue.size <= 1) null else u.queueHeld) }
