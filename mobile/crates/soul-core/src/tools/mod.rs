@@ -5,15 +5,19 @@
 //! - 整体只读时按「工具 × 动作」判定（[`Tool::read_only_ok`]），表外一律当写操作拒绝；
 //! - 工具结果的落盘形式同仓库：成功是正文，失败是 `[失败] 原因`。
 //!
-//! 这一版（P3）带的工具：沙盒文件工具 `read_file`、`read_file_range`、`write_file`、`edit_file`、`list_dir`、`glob`、`grep`，
-//! `todo_write`、`todo_read`，`ask_user`，`soul_ledger`、`soul_ledger_append`、`soul_health`。
-//! `patch_file`、`soul_echo_*`、`soul_recall`、`soul_frame`、`soul_sessions`、`soul_self`、`soul_context`、`soul_ledger_trace`、
+//! 这一版（P3）带的工具：沙盒文件工具 `read_file`、`read_file_range`、`write_file`、`edit_file`、`patch_file`、`list_dir`、`glob`、`grep`，
+//! `todo_write`、`todo_read`，`ask_user`，`soul_ledger`、`soul_ledger_append`、`soul_health`，
+//! 回查与检索 `tool_log_read`（按 v4log 门牌读帧原文）、`soul_echo_search`（2-gram 索引检索）。
+//! 其余 `soul_echo_*`、`soul_recall`、`soul_frame`、`soul_sessions`、`soul_self`、`soul_context`、`soul_ledger_trace`、
 //! `soul_diagnose`、`report_to_lead`、`web_fetch` 随对应的子系统在后续阶段补上。
 
 pub mod ask;
+pub mod echo;
 pub mod files;
+pub mod patch;
 pub mod soul;
 pub mod todo;
+pub mod tool_log;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -137,6 +141,9 @@ impl ToolRegistry {
         r.register(Arc::new(soul::SoulLedger));
         r.register(Arc::new(soul::SoulLedgerAppend));
         r.register(Arc::new(soul::SoulHealth));
+        r.register(Arc::new(patch::PatchFile));
+        r.register(Arc::new(tool_log::ToolLogRead));
+        r.register(Arc::new(echo::SoulEchoSearch));
         r
     }
 

@@ -2,7 +2,7 @@
 //!
 //! 只做类型映射；合成规则在 `soul_llm::model_profile`，预算与水位在 `soul_core::agent::window`。
 
-use soul_core::agent::window::{DEFAULT_CONTEXT_CAP, Level, Watermarks, effective_budget, usage_ratio, window_usage};
+use soul_core::agent::window::{Level, effective_budget, usage_ratio, window_usage};
 use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, WindowSource as LlmWindowSource, validate_override};
 
 use crate::engine::SoulEngine;
@@ -129,13 +129,13 @@ fn from_llm(provider: &str, model: &str, o: &LlmModelOverride) -> ModelOverride 
     }
 }
 
-/// 这个模型每一步的预算（上下文上限期 D 才开放设置，现在是默认值）。
-fn budget_of(e: &EffectiveModel) -> u64 {
-    effective_budget(e.context_window, u64::from(e.max_output_tokens), DEFAULT_CONTEXT_CAP)
+/// 这个模型每一步的预算：按窗口算，再和换气设置里的上下文上限取小。
+fn budget_of(e: &EffectiveModel, cap: u64) -> u64 {
+    effective_budget(e.context_window, u64::from(e.max_output_tokens), cap)
 }
 
-fn view(e: EffectiveModel, ov: Option<LlmModelOverride>) -> ModelProfileView {
-    let budget_tokens = budget_of(&e);
+fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64) -> ModelProfileView {
+    let budget_tokens = budget_of(&e, cap);
     ModelProfileView {
         user_override: ov.as_ref().map(|o| from_llm(&e.provider, &e.model, o)),
         provider: e.provider,
@@ -167,7 +167,7 @@ impl SoulEngine {
     /// 某个模型生效后的能力和预算（覆写 > 预设 > 保守默认）。
     pub fn model_profile(&self, provider: String, model: String) -> Result<ModelProfileView, SoulError> {
         let (e, ov) = self.inner.llm.effective(&provider, &model)?;
-        Ok(view(e, ov))
+        Ok(view(e, ov, self.inner.agent.config().max_tokens))
     }
 
     /// 写入一个模型的覆写；任一项越界整包拒绝。全部字段都为空等于清除。
@@ -199,12 +199,13 @@ impl SoulEngine {
         if let Some(f) = factor {
             usage.estimated_tokens = (usage.estimated_tokens as f64 * f).ceil() as u64;
         }
-        let wm = Watermarks::default();
+        let cfg = self.inner.agent.config();
+        let wm = cfg.watermarks;
         let ratio = usage_ratio(usage.estimated_tokens, e.context_window);
         let level = wm.level(ratio);
         Ok(ContextVitals {
             session_id,
-            budget_tokens: budget_of(&e),
+            budget_tokens: budget_of(&e, cfg.max_tokens),
             provider: e.provider,
             model: e.model,
             estimated_tokens: usage.estimated_tokens,
@@ -305,8 +306,12 @@ impl SoulEngine {
         self.inner
             .run_cancellable(move |cancel| async move {
                 let _guard = guard;
+                // 压缩比例和热尾帧数取换气设置（FFI 11）；电脑端手动入口实际固定 0.5（键名传错了），手机端统一用设置值
+                let cfg = inner.agent.config();
                 let opts = soul_core::compact::CompactOptions {
                     reason: if use_model { "manual-compact" } else { "manual-lung-huanqi" }.into(),
+                    ratio: cfg.compact_ratio,
+                    keep_tail_frames: cfg.keep_tail_frames,
                     force: true,
                     model_fill: use_model,
                     ..Default::default()
@@ -315,10 +320,227 @@ impl SoulEngine {
                 let filler = soul_core::agent::backend::BackendFiller(llm.as_ref());
                 let work = soul_core::compact::compact_session(&inner.sessions, &session_id, &opts, use_model.then_some(&filler as &dyn soul_core::compact::CheckpointFiller), now_ms());
                 tokio::select! {
-                    r = work => r.map(CompactReport::from).map_err(|e| SoulError::Io { detail: e.to_string() }),
+                    r = work => {
+                        let r = r.map(CompactReport::from).map_err(|e| SoulError::Io { detail: e.to_string() })?;
+                        if r.compacted {
+                            inner.manual_compactions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(r)
+                    }
                     _ = cancel.cancelled() => Err(SoulError::Cancelled),
                 }
             })
             .await
+    }
+}
+// —— 期 D：换气设置、VITAL、工具原文分页（FFI 11）——
+
+/// 换气设置。契约见 `UI-CONTRACT.md` §1.12；默认值取电脑端 Core `src/config.mjs`。
+#[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HuanqiSettings {
+    pub auto_compact: bool,
+    pub watermark_warn: f64,
+    pub watermark_alert: f64,
+    pub watermark_emergency: f64,
+    pub compact_watermark: f64,
+    pub compact_ratio: f64,
+    pub keep_tail_frames: u32,
+    pub context_max_tokens: u64,
+    pub turn_fold: bool,
+    pub process_guard: bool,
+}
+
+impl Default for HuanqiSettings {
+    fn default() -> Self {
+        from_loop(&soul_core::agent::LoopConfig::default())
+    }
+}
+
+fn from_loop(c: &soul_core::agent::LoopConfig) -> HuanqiSettings {
+    HuanqiSettings {
+        auto_compact: c.auto_compact,
+        watermark_warn: c.watermarks.warn,
+        watermark_alert: c.watermarks.alert,
+        watermark_emergency: c.watermarks.emergency,
+        compact_watermark: c.compact_watermark,
+        compact_ratio: c.compact_ratio,
+        keep_tail_frames: c.keep_tail_frames as u32,
+        context_max_tokens: c.max_tokens,
+        turn_fold: c.turn_fold,
+        process_guard: c.process_guard,
+    }
+}
+
+fn apply_to(mut c: soul_core::agent::LoopConfig, s: &HuanqiSettings) -> soul_core::agent::LoopConfig {
+    c.auto_compact = s.auto_compact;
+    c.watermarks = soul_core::agent::window::Watermarks { warn: s.watermark_warn, alert: s.watermark_alert, emergency: s.watermark_emergency };
+    c.compact_watermark = s.compact_watermark;
+    c.compact_ratio = s.compact_ratio;
+    c.keep_tail_frames = s.keep_tail_frames as usize;
+    c.max_tokens = s.context_max_tokens;
+    c.turn_fold = s.turn_fold;
+    c.process_guard = s.process_guard;
+    c
+}
+
+/// 逐项校验；不合法就点名字段，整包拒绝。
+fn validate_settings(s: &HuanqiSettings) -> Result<(), SoulError> {
+    let bad = |field: &str, msg: String| Err(SoulError::invalid("INVALID_INPUT", field, msg));
+    let range = |field: &str, v: f64, lo: f64, hi: f64| -> Result<(), SoulError> {
+        if v.is_finite() && (lo..=hi).contains(&v) { Ok(()) } else { bad(field, format!("要在 {lo} 到 {hi} 之间（收到 {v}）")) }
+    };
+    range("watermarkWarn", s.watermark_warn, 0.10, 1.50)?;
+    range("watermarkAlert", s.watermark_alert, 0.10, 1.50)?;
+    range("watermarkEmergency", s.watermark_emergency, 0.10, 1.50)?;
+    if s.watermark_alert < s.watermark_warn + 0.05 - 1e-9 {
+        return bad("watermarkAlert", "要比 warn 至少大 0.05".into());
+    }
+    if s.watermark_emergency < s.watermark_alert + 0.05 - 1e-9 {
+        return bad("watermarkEmergency", "要比 alert 至少大 0.05".into());
+    }
+    range("compactWatermark", s.compact_watermark, 0.30, 0.98)?;
+    range("compactRatio", s.compact_ratio, 0.20, 0.85)?;
+    if !(2..=60).contains(&s.keep_tail_frames) {
+        return bad("keepTailFrames", format!("要在 2 到 60 之间（收到 {}）", s.keep_tail_frames));
+    }
+    if !(2000..=1_000_000).contains(&s.context_max_tokens) {
+        return bad("contextMaxTokens", format!("要在 2000 到 1000000 之间（收到 {}）", s.context_max_tokens));
+    }
+    Ok(())
+}
+
+fn settings_file(paths: &soul_core::paths::Paths) -> std::path::PathBuf {
+    paths.config().join("harness.json")
+}
+
+/// 引擎打开时用：读 `config/harness.json` 合成回合配置。没有、坏了、不合法都用默认值（只记日志，不让引擎打不开）。
+pub(crate) fn loop_config_from_disk(paths: &soul_core::paths::Paths) -> soul_core::agent::LoopConfig {
+    let base = soul_core::agent::LoopConfig::default();
+    let Ok(bytes) = std::fs::read(settings_file(paths)) else { return base };
+    match serde_json::from_slice::<HuanqiSettings>(&bytes) {
+        Ok(s) if validate_settings(&s).is_ok() => apply_to(base, &s),
+        Ok(_) => {
+            log::warn!("harness.json 里有不合法的换气设置，按默认值");
+            base
+        }
+        Err(e) => {
+            log::warn!("harness.json 解析不了（{e}），按默认值");
+            base
+        }
+    }
+}
+
+/// 工具帧原文的一页。偏移和长度都按字符（Unicode 标量）计。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ToolLogSlice {
+    pub session_id: String,
+    pub seq: u64,
+    /// `tool_call` 或 `tool_result`。
+    pub kind: String,
+    pub tool_name: Option<String>,
+    pub offset: u64,
+    pub text: String,
+    pub total_chars: u64,
+    /// 下一页从哪里开始；读完了是 None。
+    pub next_offset: Option<u64>,
+}
+
+/// VITAL 聚合页。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct VitalsView {
+    pub uptime_secs: u64,
+    pub sessions: u32,
+    pub archived_sessions: u32,
+    pub active_turns: u32,
+    pub context: Option<ContextVitals>,
+    pub huanqi: HuanqiSettings,
+    /// 本进程里回合中自动压缩成功的次数（水位 / 换模型 / 超长 400）。
+    pub auto_compactions: u64,
+    /// 本进程里手动换气成功的次数。
+    pub manual_compactions: u64,
+    /// 本进程里过程熔断的次数。
+    pub guard_breaks: u64,
+    pub autonomy_enabled: bool,
+    pub last_doctor_at: Option<String>,
+    pub doctor_failed: u32,
+    pub doctor_warned: u32,
+    pub doctor_pending: u32,
+}
+
+#[uniffi::export]
+impl SoulEngine {
+    /// 当前换气设置。
+    pub fn huanqi_settings(&self) -> HuanqiSettings {
+        from_loop(&self.inner.agent.config())
+    }
+
+    /// 整包写入换气设置：先校验，再落 `config/harness.json`（原子写），再换掉回合配置（下一个回合生效）。
+    pub fn set_huanqi_settings(&self, settings: HuanqiSettings) -> Result<HuanqiSettings, SoulError> {
+        self.inner.writable()?;
+        validate_settings(&settings)?;
+        let mut bytes = serde_json::to_vec_pretty(&settings).map_err(|e| SoulError::internal(e.to_string()))?;
+        bytes.push(b'\n');
+        let path = settings_file(&self.inner.paths);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        soul_core::fsx::atomic_write(&path, &bytes)?;
+        self.inner.agent.set_config(apply_to(self.inner.agent.config(), &settings));
+        Ok(self.huanqi_settings())
+    }
+
+    /// VITAL 聚合：引擎、会话、换气、自主、体检。给了会话就带上它的水位；会话不存在时 `context` 为 None。
+    pub fn vitals(&self, session_id: Option<String>) -> VitalsView {
+        let inner = &self.inner;
+        let stats = inner.agent.stats();
+        let doctor = inner.last_doctor.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        VitalsView {
+            uptime_secs: inner.opened_at.elapsed().as_secs(),
+            sessions: inner.sessions.list().map(|l| l.len() as u32).unwrap_or(0),
+            archived_sessions: inner.archive.list().map(|l| l.len() as u32).unwrap_or(0),
+            active_turns: inner.turns.lock().map(|t| t.len() as u32).unwrap_or(0),
+            context: session_id.and_then(|sid| self.context_vitals(sid).ok()),
+            huanqi: self.huanqi_settings(),
+            auto_compactions: stats.auto_compactions,
+            manual_compactions: inner.manual_compactions.load(std::sync::atomic::Ordering::Relaxed),
+            guard_breaks: stats.guard_breaks,
+            autonomy_enabled: crate::p4::autonomy_settings_of(inner).enabled,
+            last_doctor_at: doctor.as_ref().map(|d| d.0.clone()),
+            doctor_failed: doctor.as_ref().map(|d| d.1.error).unwrap_or(0),
+            doctor_warned: doctor.as_ref().map(|d| d.1.warn).unwrap_or(0),
+            doctor_pending: doctor.as_ref().map(|d| d.1.pending).unwrap_or(0),
+        }
+    }
+
+    /// 按页读一条工具帧的完整原文（工具卡片的「展开全文」）。`max_chars` 夹在 1..=16000。
+    pub fn tool_log_slice(&self, session_id: String, seq: u64, offset: u64, max_chars: u32) -> Result<ToolLogSlice, SoulError> {
+        let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
+            return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
+        };
+        let frames = store.load(&session_id).map_err(|e| SoulError::Io { detail: e.to_string() })?;
+        let Some(f) = frames.into_iter().find(|f| f.seq == seq) else {
+            return Err(SoulError::NotFound { what: format!("{session_id}#{seq}") });
+        };
+        let full = match f.kind.as_str() {
+            "tool_result" => soul_core::agent::context::content_string(f.fields.get("content")),
+            "tool_call" => f.fields.get("args").map(soul_core::agent::context::canonical_json).unwrap_or_default(),
+            other => return Err(SoulError::invalid("NOT_TOOL_FRAME", "seq", format!("seq={seq} 是 {other} 帧，不是工具帧"))),
+        };
+        let total = full.chars().count() as u64;
+        let take = u64::from(max_chars.clamp(1, 16_000));
+        let start = offset.min(total);
+        let text: String = full.chars().skip(start as usize).take(take as usize).collect();
+        let end = start + text.chars().count() as u64;
+        Ok(ToolLogSlice {
+            session_id,
+            seq,
+            kind: f.kind.clone(),
+            tool_name: f.fields.get("name").and_then(|v| v.as_str()).map(str::to_string),
+            offset: start,
+            text,
+            total_chars: total,
+            next_offset: (end < total).then_some(end),
+        })
     }
 }

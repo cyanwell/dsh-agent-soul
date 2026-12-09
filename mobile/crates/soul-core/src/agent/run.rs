@@ -7,9 +7,14 @@
 //! 与仓库一致：默认 120 步（0 表示不限，安全上限 500）；同参重复 4 次提醒、6 次熔断；只读工具同批并发；
 //! 中止时有半截输出就先落 assistant 帧，再落 `turn-aborted` 事件。
 //! 手机端：请求发出后结果不明（[`LlmFailure::Unconfirmed`]）落 `code = UNCONFIRMED` 的 error 帧，回合结束，**不重试**。
+//!
+//! 2.5.0 起：装配前把过往回合的工具结果折成「摘要 + 门牌」（[`super::fold`]）；流式推理过换气过程熔断
+//! （[`super::guard`]），判到复读就掐断请求、落 `huanqi-break` 事件、按设置压缩一次，回合以 `LoopFused` 结束。
+//! 回合配置可热更新（[`AgentLoop::set_config`]），每个回合开头取一次快照。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use futures_util::FutureExt;
@@ -18,10 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
-use super::context::{Fingerprint, canonical_json, cap_giant_tool_result, frames_to_dialog_with, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
+use super::context::{Fingerprint, canonical_json, frames_to_dialog_with, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
 use super::backend::BackendFiller;
-use super::window::effective_budget;
-use crate::compact::{CompactOptions, TokenCalibrator, compact_session, is_context_overflow};
+use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
+use super::guard::{GuardVerdict, ProcessGuard};
+use super::window::{Watermarks, effective_budget};
+use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
@@ -54,6 +61,14 @@ pub struct LoopConfig {
     pub keep_tail_frames: usize,
     /// 自动压缩的水位线（电脑端 `context.compactWatermarkRatio`，不做 clamp）。
     pub compact_watermark: f64,
+    /// 水位自动压缩与过程熔断后压缩的比例（电脑端 `context.compactRatio`）。超长 400 自愈固定 0.65，不用它。
+    pub compact_ratio: f64,
+    /// 过往回合的工具结果折成「摘要 + 门牌」（电脑端 `prefixCacheMode: 'turn-fold'`）。
+    pub turn_fold: bool,
+    /// 换气过程熔断：流式推理复读时掐断请求（电脑端 `huanqi.processGuard`）。
+    pub process_guard: bool,
+    /// 三档水位线（回合本身不用，给 FFI 的水位与设置读写）。
+    pub watermarks: Watermarks,
 }
 
 impl Default for LoopConfig {
@@ -68,8 +83,21 @@ impl Default for LoopConfig {
             auto_compact: true,
             keep_tail_frames: 12,
             compact_watermark: 0.72,
+            compact_ratio: 0.5,
+            turn_fold: true,
+            process_guard: true,
+            watermarks: Watermarks::default(),
         }
     }
+}
+
+/// 本进程里的回合统计（原子计数，只在内存里）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoopStats {
+    /// 回合中自动压缩成功的次数（水位 / 换模型 / 超长 400）。
+    pub auto_compactions: u64,
+    /// 换气过程熔断的次数。
+    pub guard_breaks: u64,
 }
 
 /// 系统提示里稳定的部分（① persona、③ index）。② manual 由工具表生成。
@@ -150,12 +178,15 @@ pub struct AgentLoop {
     pub providers: Vec<Arc<dyn TailProvider>>,
     pub tickets: Arc<Mutex<TicketGate>>,
     /// 首启做完、SELF 重装配之后要换掉 persona，所以可以改；每个回合开头取一次快照，回合中途不变。
-    prompt: std::sync::RwLock<SystemPrompt>,
-    pub config: LoopConfig,
+    prompt: RwLock<SystemPrompt>,
+    /// 回合配置，可热更新（[`AgentLoop::set_config`]）；每个回合开头取一次快照，回合中途不变。
+    config: RwLock<LoopConfig>,
     /// 每个会话上一次请求的前缀指纹（只在内存里）。
     fingerprints: Mutex<HashMap<String, Fingerprint>>,
     /// 估算的 EMA 校准器（只在内存里，同电脑端每个 loop 一份）。
     calibrator: Mutex<TokenCalibrator>,
+    auto_compactions: AtomicU64,
+    guard_breaks: AtomicU64,
 }
 
 /// 仓库的基础行为协议（② manual）。
@@ -204,11 +235,28 @@ impl AgentLoop {
             env,
             providers,
             tickets,
-            prompt: std::sync::RwLock::new(prompt),
-            config,
+            prompt: RwLock::new(prompt),
+            config: RwLock::new(config),
             fingerprints: Mutex::new(HashMap::new()),
             calibrator: Mutex::new(TokenCalibrator::new()),
+            auto_compactions: AtomicU64::new(0),
+            guard_breaks: AtomicU64::new(0),
         }
+    }
+
+    /// 当前回合配置的快照。
+    pub fn config(&self) -> LoopConfig {
+        self.config.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// 换掉回合配置：下一个回合生效，正在跑的回合不受影响（它在开头取过快照）。
+    pub fn set_config(&self, c: LoopConfig) {
+        *self.config.write().unwrap_or_else(|p| p.into_inner()) = c;
+    }
+
+    /// 本进程里的回合统计。
+    pub fn stats(&self) -> LoopStats {
+        LoopStats { auto_compactions: self.auto_compactions.load(Ordering::Relaxed), guard_breaks: self.guard_breaks.load(Ordering::Relaxed) }
     }
 
     fn calibrator(&self) -> std::sync::MutexGuard<'_, TokenCalibrator> {
@@ -226,7 +274,12 @@ impl AgentLoop {
     async fn auto_compact(&self, sid: &str, opts: &CompactOptions) -> bool {
         let filler = BackendFiller(self.llm.as_ref());
         match compact_session(&self.sessions, sid, opts, Some(&filler), now_ms()).await {
-            Ok(o) => o.compacted,
+            Ok(o) => {
+                if o.compacted {
+                    self.auto_compactions.fetch_add(1, Ordering::Relaxed);
+                }
+                o.compacted
+            }
             Err(e) => {
                 tracing::warn!("自动压缩失败（回合继续）：{e}");
                 false
@@ -244,10 +297,49 @@ impl AgentLoop {
         self.prompt.write().unwrap_or_else(|p| p.into_inner()).persona = persona;
     }
 
-    /// ② manual：基础协议 + 字典序工具清单（随工具集慢变）。
+    /// ② manual：基础协议 + 字典序工具清单（随工具集慢变）；注册了 `tool_log_read` 时再附折叠回查协议
+    /// （同电脑端 loop.mjs:615-618）。
     pub fn manual(&self) -> String {
         let names = self.tools.names();
-        if names.is_empty() { format!("{MANUAL_BASE}\n\n当前没有注册任何工具。") } else { format!("{MANUAL_BASE}\n\n可用工具：{}", names.join("、")) }
+        let base = if names.is_empty() { format!("{MANUAL_BASE}\n\n当前没有注册任何工具。") } else { format!("{MANUAL_BASE}\n\n可用工具：{}", names.join("、")) };
+        if self.tools.get(TOOL_LOG_READ).is_some() { format!("{base}\n\n{TOOL_LOG_READ_MANUAL_NOTE}") } else { base }
+    }
+
+    /// 换气过程熔断（电脑端 loop.mjs:1793-1863）：有半截输出先落 assistant 帧，再落 `huanqi-break` 事件；
+    /// 开着自动压缩（且不是整体只读）就用规则版原地压一次，隔离复读段；回合以 `LoopFused` 结束。
+    #[allow(clippy::too_many_arguments)]
+    fn huanqi_break(&self, sid: &str, acc: Acc, step: u32, v: &GuardVerdict, text: &str, reasoning: &str, cfg: &LoopConfig) -> TurnResult {
+        self.guard_breaks.fetch_add(1, Ordering::Relaxed);
+        if !text.is_empty() || !reasoning.is_empty() {
+            let mut f = json!({"text": text});
+            if !reasoning.is_empty() {
+                f["reasoning"] = json!(reasoning);
+            }
+            let _ = self.append(sid, FrameType::Assistant, f);
+        }
+        // 电脑端这里读的是 `d.tailSpan` / `d.repeatRatio`，判定里却叫 winChars / windowRepeat，落盘恒为 0；手机端写真实值
+        let _ = self.append(
+            sid,
+            FrameType::Event,
+            json!({"kind": "huanqi-break", "step": step, "reason": v.reason, "chars": v.chars, "tailSpan": v.win_chars, "repeatRatio": v.window_repeat}),
+        );
+        let mut compacted = false;
+        if cfg.auto_compact && !self.env.whole_read_only {
+            let opts = CompactOptions {
+                reason: "huanqi-break".into(),
+                keep_tail_frames: cfg.keep_tail_frames.min(8),
+                ratio: cfg.compact_ratio,
+                force: true,
+                ..Default::default()
+            };
+            // 自愈压缩失败绝不掩盖熔断本身
+            match compact_session_rules(&self.sessions, sid, &opts, now_ms()) {
+                Ok(o) => compacted = o.compacted,
+                Err(e) => tracing::warn!("过程熔断后的压缩失败：{e}"),
+            }
+        }
+        let tail = if compacted { "，并已压缩上下文隔离复读段" } else { "" };
+        self.finish(acc, Outcome::LoopFused { reason: format!("换气过程熔断：推理在原地复读（{}），已掐断本次请求{tail}。", v.reason) })
     }
 
     /// 本轮时空与运行态：回合开始时算一次，整轮冻结。
@@ -312,8 +404,9 @@ impl AgentLoop {
     pub async fn run(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
         let sid = input.session_id.as_str();
         let abandon = input.cancel_is_abandon;
-        // 系统提示在回合开头取一次：回合中途换 persona 不会让同一回合的前缀变来变去
+        // 系统提示与回合配置在回合开头取一次：回合中途换 persona / 改设置不会让同一回合变来变去
         let prompt = self.prompt();
+        let cfg = self.config();
         let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
         if !self.sessions.exists(sid) {
             return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });
@@ -332,7 +425,7 @@ impl AgentLoop {
             }
         }
         // 既视感续接：进入步循环之前消费装填（先写帧并刷盘，再清装填）；整体只读时跳过
-        if self.config.continuity
+        if cfg.continuity
             && !self.env.whole_read_only
             && let Err(e) = crate::continuity::consume(&self.env.paths, &self.sessions, sid, chrono::Local::now())
         {
@@ -344,8 +437,8 @@ impl AgentLoop {
         };
         let (anchor, _) = Self::latest_user(&frames);
         let runtime_state = self.runtime_state(sid, input.origin);
-        let unlimited = self.config.max_steps == 0;
-        let step_cap = if unlimited { self.config.hard_safety_cap.max(1) } else { self.config.max_steps };
+        let unlimited = cfg.max_steps == 0;
+        let step_cap = if unlimited { cfg.hard_safety_cap.max(1) } else { cfg.max_steps };
         let notes = NoteSink::default();
         let manual = self.manual();
         let specs = self.tools.specs();
@@ -397,8 +490,8 @@ impl AgentLoop {
             // 当前模型：每一步重取（回合中途换了模型，下一步就按新窗口算）
             let profile = self.llm.step_profile();
             let budget = match &profile {
-                Some(p) => effective_budget(p.context_window, p.max_output, self.config.max_tokens),
-                None => self.config.max_tokens,
+                Some(p) => effective_budget(p.context_window, p.max_output, cfg.max_tokens),
+                None => cfg.max_tokens,
             }
             .max(MIN_BUDGET);
             let profile_key = profile.as_ref().map(|p| p.key.clone()).unwrap_or_default();
@@ -420,14 +513,15 @@ impl AgentLoop {
             }
             .into_sections();
             let alerts_text = alerts.join("\n\n");
-            let can_auto_compact = self.config.auto_compact && !self.env.whole_read_only;
+            let can_auto_compact = cfg.auto_compact && !self.env.whole_read_only;
             let mut frames = frames;
             let mut watermark_tried = false;
             let mut overflow_retried = false;
 
             // 一步之内最多两次重来：水位到了先压缩再装配；服务商回「上下文超长」时压缩后只重发一次
             let (reply, partial_reasoning, raw_estimate) = 'attempt: loop {
-                let window: Vec<Frame> = select_active_window(&frames).iter().map(|f| cap_giant_tool_result(f, sid)).collect();
+                // turn-fold：过往回合的工具结果折成「摘要 + 门牌」，当前回合原文（超巨型照样截断）；纯内存投影
+                let window: Vec<Frame> = project_turn_fold(&select_active_window(&frames), sid, anchor, cfg.turn_fold);
                 let (history, _) = frames_to_dialog_with(&window, anchor, (!turn_thinking.is_empty()).then_some(&turn_thinking));
                 let assembled = assemble(SlotInputs {
                     persona: prompt.persona.clone(),
@@ -449,11 +543,11 @@ impl AgentLoop {
                     watermark_tried = true;
                     let calibrated = self.calibrator().refine_estimate(&calib_key, sid, raw_estimate, now_ms());
                     let shrunk = prev_step_budget.is_some_and(|p| budget < p) && calibrated >= budget;
-                    if (calibrated as f64 / budget as f64 >= self.config.compact_watermark || shrunk) && window.len() > self.config.keep_tail_frames {
+                    if (calibrated as f64 / budget as f64 >= cfg.compact_watermark || shrunk) && window.len() > cfg.keep_tail_frames {
                         let opts = CompactOptions {
                             reason: if shrunk { "model-switch" } else { "watermark" }.into(),
-                            keep_tail_frames: self.config.keep_tail_frames,
-                            ratio: 0.5,
+                            keep_tail_frames: cfg.keep_tail_frames,
+                            ratio: cfg.compact_ratio,
                             max_frames: 400,
                             force: shrunk,
                             timeline_token_budget: timeline_budget(window_tokens),
@@ -496,9 +590,16 @@ impl AgentLoop {
                 let req = LlmRequest { messages: assembled.messages, tools: specs.clone(), tail: assembled.tail.map(|t| t.text) };
                 let mut partial_text = String::new();
                 let mut partial_reasoning = String::new();
+                // 换气过程熔断（电脑端 loop.mjs:1692-1718）：每次请求一个；判到复读就取消这次请求（子令牌，不影响整个回合的取消）
+                let mut guard = cfg.process_guard.then(ProcessGuard::default);
+                let mut broke: Option<GuardVerdict> = None;
+                let req_cancel = cancel.child_token();
                 let result = {
                     let mut streaming = false;
                     let mut on_delta = |d: LlmDelta| {
+                        if broke.is_some() {
+                            return;
+                        }
                         if !streaming {
                             streaming = true;
                             io.phase(Phase::Streaming { step });
@@ -511,14 +612,28 @@ impl AgentLoop {
                             LlmDelta::Reasoning(r) => {
                                 partial_reasoning.push_str(&r);
                                 io.reasoning(&r);
+                                if let Some(v) = guard.as_mut().and_then(|g| g.push(&r)).filter(|v| v.should_break) {
+                                    broke = Some(v);
+                                    req_cancel.cancel();
+                                }
                             }
                         }
                     };
                     tokio::select! {
-                        r = self.llm.chat(&req, &mut on_delta, cancel) => r,
-                        _ = cancel.cancelled() => Err(LlmFailure::Cancelled),
+                        r = self.llm.chat(&req, &mut on_delta, &req_cancel) => r,
+                        _ = req_cancel.cancelled() => Err(LlmFailure::Cancelled),
                     }
                 };
+                // 流正常结束：对推理尾巴补判一次（push 只在满 200 字符时判）
+                if broke.is_none()
+                    && result.is_ok()
+                    && let Some(v) = guard.as_mut().and_then(ProcessGuard::finalize).filter(|v| v.should_break)
+                {
+                    broke = Some(v);
+                }
+                if let Some(v) = broke.filter(|_| !cancel.is_cancelled()) {
+                    return self.huanqi_break(sid, acc, step, &v, &partial_text, &partial_reasoning, &cfg);
+                }
 
                 match result {
                     Err(_) if cancel.is_cancelled() => {
@@ -542,7 +657,7 @@ impl AgentLoop {
                             overflow_retried = true;
                             let opts = CompactOptions {
                                 reason: "overflow-400".into(),
-                                keep_tail_frames: self.config.keep_tail_frames.clamp(2, 6),
+                                keep_tail_frames: cfg.keep_tail_frames.clamp(2, 6),
                                 ratio: 0.65,
                                 max_frames: 400,
                                 force: true,
@@ -637,7 +752,7 @@ impl AgentLoop {
                         turn_thinking.insert(c.id.clone(), p.clone());
                     }
                 }
-                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel).await {
+                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel, cfg.parallel_readonly).await {
                     Ok(o) => o,
                     Err(stage) => return self.aborted_with(sid, acc, stage, abandon),
                 };
@@ -646,8 +761,8 @@ impl AgentLoop {
                 }
 
                 // 死循环守卫：同参数调用且没有新进展
-                if self.config.repeat_limit > 0 {
-                    let limit = self.config.repeat_limit;
+                if cfg.repeat_limit > 0 {
+                    let limit = cfg.repeat_limit;
                     let call_sig = call_signature(&calls);
                     let res_sig = result_signature(&outs);
                     let all_failed = !outs.is_empty() && outs.iter().all(|o| !o.ok);
@@ -709,12 +824,12 @@ impl AgentLoop {
         let message = if unlimited {
             format!("无限续航模式已触及单回合防失控安全上限（{} / {step_cap} 步），阶段成果已保存，可一键继续续航。", acc.steps)
         } else {
-            format!("当前回合已达到步数上限（{} / {} 步），阶段成果已保存，可一键继续执行。", acc.steps, self.config.max_steps)
+            format!("当前回合已达到步数上限（{} / {} 步），阶段成果已保存，可一键继续执行。", acc.steps, cfg.max_steps)
         };
         let _ = self.append(
             sid,
             FrameType::Event,
-            json!({"kind": "step-limit", "step": acc.steps, "maxSteps": self.config.max_steps, "canContinue": true, "message": message}),
+            json!({"kind": "step-limit", "step": acc.steps, "maxSteps": cfg.max_steps, "canContinue": true, "message": message}),
         );
         io.phase(Phase::Finishing);
         self.finish(acc, Outcome::StepLimit)
@@ -732,8 +847,9 @@ impl AgentLoop {
         io: &dyn TurnIo,
         notes: &NoteSink,
         cancel: &CancellationToken,
+        parallel_readonly: bool,
     ) -> Result<Vec<ToolOutput>, &'static str> {
-        let parallel = self.config.parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
+        let parallel = parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
         let note = |c: &ToolCallReq, phase: ToolPhase, out: Option<&ToolOutput>, ms: Option<u64>| ToolNote {
             call_id: c.id.clone(),
             name: c.name.clone(),
@@ -806,6 +922,10 @@ impl AgentLoop {
         let Some(tool) = self.tools.get(&c.name) else {
             return (ToolOutput::fail(format!("未知工具：{}", c.name)), ToolPhase::Failed, ms(t0));
         };
+        // 折叠占位符守卫（电脑端 createFoldedArgSentinelGuard）：模型照抄了过往回合的 [FOLDED_ARG:…] 就拒绝
+        if let Some(msg) = folded_arg_guard(&c.name, &c.args) {
+            return (ToolOutput::fail(msg), ToolPhase::Denied, ms(t0));
+        }
         if self.env.whole_read_only && !tool.read_only_ok(&c.args) {
             return (ToolOutput::fail("UNAVAILABLE（SOUL_READONLY：整体只读，拒绝写操作）"), ToolPhase::Denied, ms(t0));
         }

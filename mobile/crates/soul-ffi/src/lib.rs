@@ -36,7 +36,7 @@ pub mod types;
 pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
 pub use engine::SoulEngine;
 pub use error::{CipherError, SendPhase, SoulError, UiCallbackError};
-pub use harness::{CompactReport, ContextLevel, ContextVitals, ModelOverride, ModelProfileView, WindowSource};
+pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
 pub use turn::TurnHandle;
 pub use types::*;
 
@@ -48,7 +48,8 @@ pub use types::*;
 /// 提示音与语音播报（`notify_*`、`set_tts_key`、`clear_tts_key`）为 8；
 /// 对齐电脑端 2.5.0 期 A（`model_profile`、`set_model_override`、`clear_model_override`、`context_vitals`，
 /// `start_turn` 的图片门禁 `MODEL_NO_VISION`）为 9；
-/// 期 B 换气检查点压缩（`compact_session`）为 10。
-pub const FFI_API_VERSION: u32 = 10;
+/// 期 B 换气检查点压缩（`compact_session`）为 10；
+/// 期 D 换气设置、VITAL、工具原文分页（`huanqi_settings`、`set_huanqi_settings`、`vitals`、`tool_log_slice`）为 11。
+pub const FFI_API_VERSION: u32 = 11;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";
