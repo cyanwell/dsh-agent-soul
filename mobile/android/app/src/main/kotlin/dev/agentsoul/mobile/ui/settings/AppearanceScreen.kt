@@ -113,6 +113,13 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                 }
 
                 SoulCard {
+                    CardTitle("主题背景图") {
+                        androidx.compose.material3.Switch(checked = prefs.backdrop, onCheckedChange = { store.setBackdrop(it) }, modifier = Modifier.testTag("appearance_backdrop"))
+                    }
+                    Text("每套主题一张背景图（和电脑端同一组），上面盖一层渐深的遮罩保证字看得清。关掉就是纯色底。", style = Soul.type.caption)
+                }
+
+                SoulCard {
                     CardTitle("动效节奏")
                     Text(
                         "全动效：弹簧过渡；减弱：位置直接到位、只留 0.09 秒淡入淡出；关闭：全部瞬时。" +

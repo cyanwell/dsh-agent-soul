@@ -138,7 +138,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             }
         },
     ) {
-        Column(modifier.fillMaxSize().background(p.surface0).imePadding()) {
+        Column(modifier.fillMaxSize().imePadding()) {
             val title = (ui.sessions + ui.archived).firstOrNull { it.sessionId == ui.current }?.title ?: "新对话空间"
             val isArchived = ui.archived.any { it.sessionId == ui.current }
             ChatTopBar(

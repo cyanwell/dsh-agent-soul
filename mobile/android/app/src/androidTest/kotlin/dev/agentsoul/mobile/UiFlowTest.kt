@@ -395,6 +395,10 @@ class UiFlowTest {
             rule.waitUntil(5_000) { prefs.state.value.themeId == dev.agentsoul.mobile.ui.theme.SoulThemeId.Starcat }
             rule.onNodeWithTag("motion_Off").performScrollTo().performClick()
             rule.waitUntil(5_000) { prefs.state.value.motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off }
+            // 背景图默认开，关掉就只剩纯色底
+            waitTag("theme_backdrop")
+            rule.onNodeWithTag("appearance_backdrop").performScrollTo().performClick()
+            rule.waitUntil(5_000) { !prefs.state.value.backdrop && !exists("theme_backdrop") }
             rule.onNodeWithTag("sub_back").performClick()
             // 设置首页的外观摘要条跟着变
             waitText("Gemini 星语猫娘")
@@ -402,6 +406,7 @@ class UiFlowTest {
             prefs.setTheme(null)
             prefs.setMotion(null)
             prefs.setFontScale(1f)
+            prefs.setBackdrop(true)
         }
     }
 
