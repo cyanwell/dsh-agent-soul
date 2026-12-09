@@ -2,9 +2,12 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 8`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 9`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+  - 8 新增：§1.7a 提示音与语音播报（主会话）。
+  - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
+  - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 68 个（含 FFI 8 新增的提示音 10 个）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 72 个（58 + 提示音 10 + 期 A 4）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -29,7 +32,7 @@
 | `Busy` | code, detail | `TURN_ACTIVE`：会话里已有回合或 S8 在跑 |
 | `Gate` | code, detail | 账本闸门，如 `MO_NO_LEAD`、`MO_NOT_CURRENT_LEAD`、`PROMISE_HUMAN_REQUIRED` |
 | `NotConfigured` | code, detail | `PROVIDER_UNCONFIGURED`：没有 key，或者协议还没实现 |
-| `Invalid` | code, field, detail | 参数不合规，如 `INVALID_INPUT`、`PROTOCOL_NOT_IMPLEMENTED`、`DEBUG_TOOLS_DISABLED`；图片超限、账本名超长也报这个 |
+| `Invalid` | code, field, detail | 参数不合规，如 `INVALID_INPUT`、`PROTOCOL_NOT_IMPLEMENTED`、`DEBUG_TOOLS_DISABLED`；图片超限、账本名超长也报这个；当前模型不收图片时报 `MODEL_NO_VISION`（见 §1.10） |
 | `NotFound` | what | 会话、回合或供应商不存在 |
 | `Io` | detail | 磁盘读写失败 |
 | `Network` | phase（`BeforeSend` / `AfterSend`）, detail | 发出前失败可以重试；发出后失败 = 结果不明 |
@@ -91,7 +94,7 @@
 
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
-| `startTurn(sessionId, UserInput, TurnObserver): TurnHandle` | 同步 | 抛 | 每个会话同时只能有一个回合（否则 `Busy`）。图片最多 6 张，单张 4MB，合计 12MB |
+| `startTurn(sessionId, UserInput, TurnObserver): TurnHandle` | 同步 | 抛 | 每个会话同时只能有一个回合（否则 `Busy`）。图片最多 6 张，单张 4MB，合计 12MB；当前模型不收图片时报 `Invalid(MODEL_NO_VISION, images)`，见 §1.10 |
 | `activeTurns(): List<TurnBrief>` | 同步 | | |
 | `turnHandle(turnId): TurnHandle?` | 同步 | | 界面重建后拿回句柄 |
 | `attachObserver(turnId, TurnObserver)` | 同步 | 抛 | 先补发当前状态和挂起的 ask、审批；回合已结束时报 `NotFound` |
@@ -156,6 +159,82 @@
 - `NotifySettings`：`enabled`、`volume`(0..100)、`cooldownSec`(0..3600)、`attention` / `done`（`NotifyEventSettings`：`enabled`、`minTurnSec`(0..86400)、`mode`、`text`(≤500 字；`mode = TTS` 时不能空)）、`includeAutonomy`（自主回合做完也响，默认关）、`tts`（`engine`、`local{voice, rate -10..10, volume 0..100}`、`breezeblue{baseUrl, voiceId, voiceIdEn, voiceIdJa, stability 0..1, similarityBoost 0..1, cleanMarkdown}`、`api{provider, baseUrl, model, voice, format}`）。
 - `notifier.localVoices(): List<Pair<名字, 语言标签>>`（suspend）给「本机语音」下拉用；空名字 = 系统默认。
 - **和电脑端有意不同**：没有 Edge 引擎（走非官方 WebSocket，先跳过）、没有常用语音库（phrase）、没有播放端选择（只有本机）、没有磁盘缓存；勿扰模式下不出声；ask_user / 审批的系统通知本身静音，声音只由 `Notifier` 放，免得响两声。
+
+### 1.10 模型能力与上下文水位（FFI 9）
+
+对齐电脑端 2.5.0 的「逐模型自定义」和对话区的「肺活量」微条。这一节是正式界面接口，所以放在 §1.8 调试接口前面；编号按新增顺序取 1.10。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `modelProfile(provider, model): ModelProfileView` | 同步 | 抛 | 某个模型生效后的能力和预算。供应商不存在报 `NotFound`；模型名为空、超过 160 字或含换行报 `Invalid` |
+| `setModelOverride(ModelOverride): ModelProfileView` | 同步 | 抛 | 写入这个模型的覆写，返回生效后的视图。字段为 `null` 表示这一项不覆写。任一项越界就整包拒绝，报 `Invalid`，`field` 点名是哪一项；整体只读时报 `ReadOnly` |
+| `clearModelOverride(provider, model): ModelProfileView` | 同步 | 抛 | 删掉这个模型的全部覆写，返回恢复后的视图；本来就没有覆写也不报错 |
+| `contextVitals(sessionId): ContextVitals` | 同步 | 抛 | 会话的上下文水位，按当前选中的模型算。只有会话不存在时报 `NotFound`；归档会话也能查 |
+
+**`ModelOverride`**（可空字段 = 不覆写）
+
+| 字段 | 类型 | 取值 |
+|---|---|---|
+| `provider` / `model` | String | 必填 |
+| `contextWindow` | ULong? | 2048..=10_000_000 |
+| `maxOutputTokens` | UInt? | 256..=1_048_576，就是请求里的 `max_tokens` |
+| `supportsVision` | Boolean? | 图片识别 |
+| `supportsReasoning` | Boolean? | 不填时：给了 `reasoningEfforts` 就按「非空即支持」算 |
+| `reasoningEfforts` | List<String>? | 只能是 `low` / `medium` / `high` / `max`，去重后保留原顺序 |
+| `defaultReasoningEffort` | String? | `off` / `low` / `medium` / `high` / `max` |
+| `disableThinkingCompat` | Boolean? | 关思考兼容。**期 A 只保存不生效**，期 C 起生效 |
+
+**`ModelProfileView`**
+
+| 字段 | 说明 |
+|---|---|
+| `provider`、`model`、`name` | `name` 是显示名，取自预设，没有就用模型名 |
+| `contextWindow`、`windowSource` | 窗口和来源（`WindowSource`：`User` / `Upstream` / `Preset` / `Default`），见下面「窗口解析」。`Upstream` 要等上游元数据探测做完才会出现，期 A 不会出现 |
+| `maxOutputTokens` | 实际发出的 `max_tokens`：有覆写用覆写，否则 4096 |
+| `maxOutputLimit` | UInt?：预设或推断给出的模型输出上限，给滑块定上界用；不知道就是 `null` |
+| `supportsVision` | 能不能收图片 |
+| `supportsReasoning`、`reasoningEfforts`、`defaultReasoningEffort` | 不支持思考时：挡位列表为空，默认挡是 `off` |
+| `disableThinkingCompat` | |
+| `budgetTokens` | 这个模型每一步实际可用的上下文预算，见下面「有效预算」 |
+| `userOverride` | ModelOverride?：用户写过的覆写，编辑器回显用；没写过是 `null` |
+
+**`ContextVitals`**
+
+| 字段 | 说明 |
+|---|---|
+| `sessionId`、`provider`、`model` | 按哪个模型算的 |
+| `estimatedTokens` | 估算出的 token 数，口径见下面「水位口径」 |
+| `windowTokens`、`windowSource` | |
+| `budgetTokens` | 同 `ModelProfileView.budgetTokens` |
+| `usageRatio` | Double：`estimatedTokens / windowTokens`，上限 1.5 |
+| `level` | `ContextLevel`：`Ok` / `Warn` / `Alert` / `Emergency` |
+| `watermarkWarn`、`watermarkAlert`、`watermarkEmergency` | 默认 0.45 / 0.60 / 0.80，期 D 起可以在设置里改 |
+| `frameCount` | 参与估算的帧数 |
+| `lastCheckpointSeq` | ULong?：最近一个压缩检查点的 seq，没有就是 `null` |
+| `calibrated` | 估算有没有用真实 usage 校准过。期 A 恒为 `false`，期 B 起才有 |
+| `canCompact` | `level` 到了 `Alert` 及以上。一键「换气」（`compactSession`）期 B 才提供：期 A 只画微条，按钮不显示或置灰 |
+
+**语义（Rust 决定，界面只展示）**
+
+- **窗口解析**：先看用户覆写，再看上游探测到的值（预留），再看内置预设，都没有就按默认 1,048,576。合法范围 2048..=10,000,000。和电脑端 `resolveEffectiveContextWindow` 相同。
+- **有效预算**：每一步按当前模型重算。
+  - 先算窗口预算：`窗口 × 0.80 − 输出预留 − 安全余量`。输出预留取 `min(窗口 × 35%, maxOutputTokens)`，安全余量取 `min(窗口 × 20%, 4096)`。结果不低于 `min(窗口 × 50%, 4096)`。
+  - 再和上下文上限 40,000 取较小值，得到 `budgetTokens`。这个上限对齐电脑端 `context.maxTokens` 的默认值，期 D 起可以在设置里改。
+  - 所以窗口不小于 64K 的模型，`budgetTokens` 都是 40,000；只有小窗口的本地模型才会更低。
+- **思考强度**：请求时依次取覆写的 `defaultReasoningEffort`、`selectModel` 选的挡位，和电脑端一致。
+- **图片门禁**：由 Rust 判定。
+  - `supportsVision` 的来源依次是：覆写；预设声明收 image；按模型名推断（gpt-4o / 4.1 / 5、claude-3 / 4、gemini、qwen-vl、glm-4v）。都不满足就是否。
+  - `startTurn` 带了图片而当前模型不支持时，报 `Invalid(code = MODEL_NO_VISION, field = images)`，回合不会开始。
+  - 界面要提前用 `modelProfile(当前供应商, 当前模型).supportsVision` 把附件入口置灰，并给出「到模型设置里打开图片识别」的入口。不能只靠捕获异常。
+- **轮内思考回传**：
+  - 同一回合里，带工具调用的那一步的思考内容，会随后续每一步一起发回给模型（openai 协议写作 `reasoning_content`）。
+  - 换了供应商、模型或思考挡位就清空；新回合不带。
+  - 只存在内存里，不落盘，不进导出。界面不用处理。
+- **水位口径**（同电脑端 `GET /api/context/vitals`）：从会话里最后一个 summary 帧起，到最后一帧，累加各帧 `text`、`args`、`content`、`message` 的估算 token。估算规则是 UTF-16 长度 ÷ 2.2，向上取整；期 B 换成分段估算加 usage 校准。
+- **刷新时机**：
+  - 以下几个时间点各取一次：回合的 `onFinished` 之后、`selectModel` 之后、`setModelOverride` 和 `clearModelOverride` 之后、切换会话时。
+  - 回合进行中可以在 `onUsage` 时取。它是同步方法，要在 IO 线程上调。
+  - 不要轮询。
 
 ### 1.8 调试接口
 

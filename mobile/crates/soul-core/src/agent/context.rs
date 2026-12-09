@@ -41,6 +41,8 @@ pub fn estimate_message_tokens(msg: &Value) -> u64 {
             chars += f.and_then(|f| f.get("arguments")).and_then(Value::as_str).map(utf16_len).unwrap_or(0);
         }
     }
+    // 轮内回传的思考也要发出去，一样占预算
+    chars += msg.get("reasoning_content").and_then(Value::as_str).map(utf16_len).unwrap_or(0);
     (chars as f64 / 2.2).ceil() as u64 + 4
 }
 
@@ -258,6 +260,17 @@ fn restore_images(images: &[Value]) -> Vec<Value> {
 /// 帧序列 → 正文消息，并定位锚点 user 的下标（仓库 `framesToDialogWithMeta`）。
 /// 只重放最新一条带图的 user 帧里的图。
 pub fn frames_to_dialog(frames: &[Frame], anchor_user_seq: Option<u64>) -> (Vec<Value>, Option<usize>) {
+    frames_to_dialog_with(frames, anchor_user_seq, None)
+}
+
+/// 同 [`frames_to_dialog`]，外加轮内思考回传（电脑端 2.5.0 `framesToDialogWithMeta` 的 `turnThinkingMap`）：
+/// `thinking` 是「工具调用 id → 那一步的思考原文」，只来自本回合内存；
+/// 带这些工具调用的 assistant 消息补上 `reasoning_content`（openai 协议的写法），已经有的不覆盖。
+pub fn frames_to_dialog_with(
+    frames: &[Frame],
+    anchor_user_seq: Option<u64>,
+    thinking: Option<&std::collections::HashMap<String, String>>,
+) -> (Vec<Value>, Option<usize>) {
     let mut msgs: Vec<Value> = Vec::new();
     let mut anchor = None;
     let last_img = frames.iter().rposition(|f| {
@@ -311,6 +324,13 @@ pub fn frames_to_dialog(frames: &[Frame], anchor_user_seq: Option<u64>) -> (Vec<
                         prev["tool_calls"].as_array_mut().expect("刚检查过是数组").push(tc);
                     }
                     _ => msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [tc]})),
+                }
+                if let (Some(map), Some(id)) = (thinking, f.str_field("callId"))
+                    && let Some(r) = map.get(id).filter(|r| !r.is_empty())
+                    && let Some(last) = msgs.last_mut().and_then(Value::as_object_mut)
+                    && !last.contains_key("reasoning_content")
+                {
+                    last.insert("reasoning_content".into(), Value::String(r.clone()));
                 }
             }
             "tool_result" => msgs.push(json!({

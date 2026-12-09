@@ -24,9 +24,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::body::{ChatRequest, WireBody, build_openai_body, has_extensions, merge_tail_into_tool_result};
+use crate::body::{ChatRequest, WireBody, build_openai_body, has_extensions, merge_tail_into_tool_result, strip_reasoning_content};
 use crate::error::{LlmError, provider_error_excerpt, safe_error_text};
 use crate::http::{Http, Resolver, Sent, Timeouts};
+use crate::model_profile::ModelOverride;
 use crate::presets::resolve_provider_preset;
 use crate::profile::{Profile, ProviderConfig, effort, is_deepseek, normalize_provider_profile, preset_profile};
 use crate::sse::{Delta, OpenAiStream, SseDecoder, ToolCall, parse_non_stream};
@@ -52,6 +53,15 @@ pub struct ClientSettings {
     pub temperature: Option<f64>,
     pub prompt_cache: bool,
     pub prompt_cache_key: Option<String>,
+    /// 逐模型覆写：供应商 id → 模型名 → 覆写（已校验）。只影响请求里的思考挡位和 `max_tokens`。
+    pub model_overrides: BTreeMap<String, BTreeMap<String, ModelOverride>>,
+}
+
+impl ClientSettings {
+    /// 这个模型的覆写。
+    pub fn model_override(&self, provider: &str, model: &str) -> Option<&ModelOverride> {
+        self.model_overrides.get(provider).and_then(|m| m.get(model))
+    }
 }
 
 impl Default for ClientSettings {
@@ -66,6 +76,7 @@ impl Default for ClientSettings {
             temperature: None,
             prompt_cache: true,
             prompt_cache_key: None,
+            model_overrides: BTreeMap::new(),
         }
     }
 }
@@ -222,8 +233,11 @@ impl LlmClient {
         } else if is_default && let Some(m) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             p.model = m.to_string();
         }
-        p.reasoning_effort = effort(opts.reasoning_effort.as_deref().or(s.reasoning_effort.as_deref()));
-        p.max_tokens = opts.max_tokens.or(s.max_tokens).unwrap_or(4096);
+        // 逐模型覆写（电脑端 client.mjs:921-928）：调用方显式给的 > 这个模型的覆写 > 全局设置
+        let ov = s.model_override(&p.id, &p.model);
+        let ov_effort = ov.and_then(|o| o.default_reasoning_effort.as_deref()).filter(|e| !e.is_empty());
+        p.reasoning_effort = effort(opts.reasoning_effort.as_deref().or(ov_effort).or(s.reasoning_effort.as_deref()));
+        p.max_tokens = opts.max_tokens.or(ov.and_then(|o| o.max_output_tokens)).or(s.max_tokens).unwrap_or(4096);
         p.temperature = opts.temperature.or(s.temperature).unwrap_or(0.7);
         p.prompt_cache = s.prompt_cache;
         p.prompt_cache_key = opts.prompt_cache_key.clone().or_else(|| s.prompt_cache_key.clone()).unwrap_or_default().trim().to_string();
@@ -356,6 +370,9 @@ impl LlmClient {
         static MENTIONS_THINKING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)thinking").expect("合法正则"));
         static MENTIONS_EFFORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reasoning_effort|reasoning\s+effort").expect("合法正则"));
         static MENTIONS_CACHE_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)prompt_cache_key").expect("合法正则"));
+        static MENTIONS_RC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)reasoning_content").expect("合法正则"));
+        // 「缺了 reasoning_content」类的报错：要的正是它，不能去掉
+        static RC_REQUIRED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)missing|required|must\s+(?:be\s+)?(?:include|provide|pass)").expect("合法正则"));
         let mut fallback_to_thinking_tried = false;
         for _ in 0..2 {
             if resp.ok() || resp.status() != 400 || !has_extensions(&wire.body) {
@@ -370,7 +387,8 @@ impl LlmClient {
             let mentions_thinking = MENTIONS_THINKING.is_match(&err_text);
             let mentions_effort = MENTIONS_EFFORT.is_match(&err_text);
             let mentions_cache_key = MENTIONS_CACHE_KEY.is_match(&err_text);
-            let mentions_specific = mentions_stream_options || mentions_thinking || mentions_effort || mentions_cache_key;
+            let mentions_rc = MENTIONS_RC.is_match(&err_text);
+            let mentions_specific = mentions_stream_options || mentions_thinking || mentions_effort || mentions_cache_key || mentions_rc;
             let wildcard = !mentions_specific && GENERIC_UNKNOWN.is_match(&err_text);
 
             if obj.contains_key("stream_options") && (mentions_stream_options || wildcard) {
@@ -402,12 +420,18 @@ impl LlmClient {
                 obj.remove("prompt_cache_key");
                 stripped = true;
             }
-            if !stripped && has_extensions(&retry) {
+            // 轮内回传的思考：网关不认这个字段才去掉；报「缺了它」时留着（去掉只会更糟）
+            let rc_unwanted = (mentions_rc && !RC_REQUIRED.is_match(&err_text)) || wildcard;
+            if rc_unwanted && strip_reasoning_content(&mut retry) {
+                stripped = true;
+            }
+            if !stripped && has_extensions(&retry) && !(mentions_rc && RC_REQUIRED.is_match(&err_text)) {
                 // 简陋网关只回 bad request、不点名字段：去掉全部扩展字段再试一次
                 let obj = retry.as_object_mut().expect("请求体是对象");
                 for k in ["stream_options", "reasoning_effort", "thinking", "prompt_cache_key"] {
                     obj.remove(k);
                 }
+                strip_reasoning_content(&mut retry);
                 stripped = true;
             }
             if !stripped {
