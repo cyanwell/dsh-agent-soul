@@ -62,6 +62,8 @@ data class ChatUi(
     val restoreInput: String? = null,
     /** 最近一轮结束时的用量（检查器「遥测」用）。 */
     val lastUsage: dev.agentsoul.mobile.core.UsageView? = null,
+    /** 正在换气（compactSession 进行中）：这时对同一会话发消息会报 Busy，发送要置忙。 */
+    val compacting: Boolean = false,
     /** 当前会话的上下文水位（肺活量微条，UI-CONTRACT §1.10）。 */
     val vitals: ContextVitals? = null,
     /** 当前选中模型的能力（视觉门禁用 supportsVision）。 */
@@ -408,6 +410,35 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissError() = _ui.update { it.copy(error = null) }
+
+    /**
+     * 换气（UI-CONTRACT §1.11）。useModel = false 是纯规则版（默认，点按钮）；true 是用模型提炼检查点（长按，最长约 25 秒）。
+     * 结束后刷新帧和水位；结果用短提示说明。
+     */
+    fun compact(useModel: Boolean) {
+        val sid = _ui.value.current ?: return
+        if (_ui.value.compacting) return
+        _ui.update { it.copy(compacting = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val engine = holder.engine()
+                val r = engine.compactSession(sid, useModel)
+                val msg = when {
+                    !r.compacted && r.reason == "below-min-frames" -> "内容还少，不用换气"
+                    !r.compacted && r.reason == "no-safe-cut-point" -> "现在找不到安全的切分点，稍后再试"
+                    !r.compacted -> "没有换气：${r.reason}"
+                    else -> "换气完成：整理了 ${r.compactedFrames} 帧，省下约 ${r.savedTokens} token" +
+                        (if (useModel && !r.usedModel) "（模型提炼没成功：${r.degradeReason ?: "原因不明"}，用了规则版）" else "")
+                }
+                dev.agentsoul.mobile.ui.components.Toasts.show(msg, ok = r.compacted || r.reason == "below-min-frames")
+                open(engine, sid)
+            } catch (e: SoulException) {
+                _ui.update { it.copy(error = describe(e)) }
+            } finally {
+                _ui.update { it.copy(compacting = false) }
+            }
+        }
+    }
 
     fun consumeRestoreInput() = _ui.update { it.copy(restoreInput = null) }
 

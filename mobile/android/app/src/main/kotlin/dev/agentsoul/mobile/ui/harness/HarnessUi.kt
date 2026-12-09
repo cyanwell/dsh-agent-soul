@@ -5,6 +5,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -83,10 +84,12 @@ fun compactTokens(n: ULong): String {
 /**
  * 肺活量：输入框正上方一条 3.5dp 的细条，填充 = usageRatio（夹到 0..1），在预警水位处画刻度；
  * 右侧「肺活量 N%」。点一下展开明细（估算 / 窗口、来源、帧数、水位线、每步预算）。
- * 期 A 没有一键换气（compactSession 期 B 才有），按钮不显示。
+ * 右侧「换气」（期 B，UI-CONTRACT §1.11）：点一下是纯规则版（不联网、毫秒级）；长按是「用模型提炼检查点」
+ * （要联网，最长约 25 秒）。到了预警水位（canCompact）按钮高亮。换气中按钮显示「换气中…」。
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun LungBar(v: ContextVitals, modifier: Modifier = Modifier) {
+fun LungBar(v: ContextVitals, compacting: Boolean, busy: Boolean, onCompact: (useModel: Boolean) -> Unit, modifier: Modifier = Modifier) {
     val p = Soul.palette
     val (color, speed, label) = levelLook(v.level, p)
     val pulse by motionPulse(speed)
@@ -118,6 +121,19 @@ fun LungBar(v: ContextVitals, modifier: Modifier = Modifier) {
                 style = Soul.type.micro.copy(color = color, fontFamily = FontFamily.Monospace),
                 modifier = Modifier.testTag("lung_pct"),
             )
+            val hot = v.canCompact && !compacting
+            val enabled = !compacting && !busy
+            Text(
+                if (compacting) "换气中…" else "换气",
+                style = Soul.type.micro.copy(color = if (!enabled) p.textMuted else if (hot) contrastPill(color) else p.textSecondary),
+                modifier = Modifier
+                    .padding(start = 8.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (hot && enabled) color else p.surface3)
+                    .combinedClickable(enabled = enabled, onClick = { onCompact(false) }, onLongClick = { onCompact(true) })
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                    .testTag("lung_compact"),
+            )
         }
         val motion = Soul.motion
         AnimatedVisibility(open, enter = expandVertically(motionTween(motion, 160)), exit = shrinkVertically(motionTween(motion, 160))) {
@@ -127,7 +143,8 @@ fun LungBar(v: ContextVitals, modifier: Modifier = Modifier) {
                     SemanticBadge(label, color)
                     Text("${v.provider} / ${v.model}", style = t)
                 }
-                Text("估算 ${compactTokens(v.estimatedTokens)} / 窗口 ${compactTokens(v.windowTokens)}（${windowSourceLabel(v.windowSource)}）· ${v.frameCount} 帧" + if (!v.calibrated) " · 未校准" else "", style = t)
+                Text("估算 ${compactTokens(v.estimatedTokens)} / 窗口 ${compactTokens(v.windowTokens)}（${windowSourceLabel(v.windowSource)}）· ${v.frameCount} 帧" + if (v.calibrated) " · 已按真实用量校准" else " · 未校准", style = t)
+                Text("点「换气」按规则整理（不联网）；长按「换气」用模型提炼检查点（要联网，最长约 25 秒）。", style = t)
                 Text(
                     "水位线：温和 ${(v.watermarkWarn * 100).roundToInt()}% · 预警 ${(v.watermarkAlert * 100).roundToInt()}% · 紧急 ${(v.watermarkEmergency * 100).roundToInt()}% · 每步预算 ${compactTokens(v.budgetTokens)}",
                     style = t,
@@ -310,3 +327,5 @@ fun ModelHarnessEditor(
 private fun ErrText(s: String) {
     Text(s, style = Soul.type.caption.copy(color = Soul.palette.err), modifier = Modifier.testTag("harness_field_error"))
 }
+
+private fun contrastPill(c: Color): Color = dev.agentsoul.mobile.ui.theme.contrastOn(c)

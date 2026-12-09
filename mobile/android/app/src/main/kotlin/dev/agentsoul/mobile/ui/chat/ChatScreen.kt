@@ -219,7 +219,7 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 dev.agentsoul.mobile.ui.harness.VisionGateStrip(ui.profile?.name ?: "当前模型", onOpenSettings = onOpenModels)
             }
             // 肺活量：输入框正上方（电脑端 composer.rs:350-356：有窗口才显示）
-            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v) }
+            ui.vitals?.let { v -> if (v.windowTokens > 0uL) dev.agentsoul.mobile.ui.harness.LungBar(v, compacting = ui.compacting, busy = running, onCompact = { vm.compact(it) }) }
             Composer(
                 input = input,
                 onInput = { input = it },
@@ -247,7 +247,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     vm.send(input)
                     input = ""
                 },
-                canSend = input.isNotBlank() || (ui.images.isNotEmpty() && !running),
+                // 换气期间对同一会话开回合会报 Busy：发送置忙
+                canSend = !ui.compacting && (input.isNotBlank() || (ui.images.isNotEmpty() && !running)),
             )
             }
         }

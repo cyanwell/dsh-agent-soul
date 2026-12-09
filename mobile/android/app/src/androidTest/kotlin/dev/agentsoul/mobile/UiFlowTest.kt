@@ -639,6 +639,9 @@ class UiFlowTest {
         send("看看肺活量")
         waitText("水位来了")
         waitTag("lung_bar")
+        // 换气（§1.11）：帧还少时不压缩，给「内容还少，不用换气」的短提示，不算错误
+        rule.onNodeWithTag("lung_compact").performClick()
+        waitText("内容还少，不用换气")
     }
 
     private fun exists(tag: String) = rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty()
