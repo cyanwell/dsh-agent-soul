@@ -43,6 +43,12 @@ pub struct LeftRailUiState {
     pub rename_draft: String,
     pub menu_id: Option<String>,
     pub menu_pos: Option<Pos2>,
+    /// ★ FIX2(sess-menu-close)：菜单打开的那一帧不要判「点在外面」。
+    /// 因为打开菜单的点击事件就发生在这一帧，pointer.any_click() 必然为 true，
+    /// 而菜单是这一帧才创建的、指针又在三点按钮上（不在菜单矩形内），
+    /// 两个条件合起来会把菜单当帧关掉 —— 表现就是「闪一下就消失」。
+    /// 这里用一次性标记跳过那一帧的关闭判定。
+    pub menu_skip_close_frame: bool,
 }
 
 impl LeftRailUiState {
@@ -543,10 +549,15 @@ pub fn render_left_rail(
                 // - 悬停时显现三点操作菜单；
                 // - 03/08 选中非悬停态绘制精致矢量青瓷小书签；
                 // - 01 选中非悬停态绘制细锐翡翠右尖角 `>`。
+                // ★ FIX(sess-menu)：原先这里是 Sense::click()，与上面对整行的
+                //   allocate_exact_size(..., Sense::click()) 形成两个重叠的点击区，
+                //   egui 的 hit-test 互相吃掉，点三点既不开菜单也不选中会话。
+                //   改成 Sense::hover() 只用于探悬停（画三点 / 换指针），
+                //   真正的点击判定交给整行 resp + 坐标（见 FIX(sess-menu-click)）。
                 let menu_resp = ui.interact(
                     menu_btn_rect,
                     Id::new("sess_menu_btn").with(&meta.id),
-                    Sense::click(),
+                    Sense::hover(),
                 );
                 if resp.hovered() || menu_resp.hovered() {
                     let dot_col = if menu_resp.hovered() {
@@ -591,12 +602,21 @@ pub fn render_left_rail(
                         Stroke::new(1.5_f32, accent),
                     ));
                 }
-                if menu_resp.clicked() {
-                    rail_state.menu_id = Some(meta.id.clone());
-                    rail_state.menu_pos = Some(pos2(menu_btn_rect.right() + 4.0, menu_btn_rect.top()));
-                } else if resp.secondary_clicked() {
+                // ★ FIX(sess-menu-click)：用整行 resp 的指针坐标判断点在哪，
+                //   取代依赖 menu_resp.clicked() 的写法（那个响应拿不到点击）。
+                let menu_hit = resp
+                    .interact_pointer_pos()
+                    .map(|p| menu_btn_rect.contains(p))
+                    .unwrap_or(false);
+
+                if resp.secondary_clicked() {
                     rail_state.menu_id = Some(meta.id.clone());
                     rail_state.menu_pos = resp.interact_pointer_pos();
+                    rail_state.menu_skip_close_frame = true;
+                } else if resp.clicked() && menu_hit {
+                    rail_state.menu_id = Some(meta.id.clone());
+                    rail_state.menu_pos = Some(pos2(menu_btn_rect.right() + 4.0, menu_btn_rect.top()));
+                    rail_state.menu_skip_close_frame = true;
                 } else if resp.clicked() {
                     if show_archived {
                         actions.push(LeftRailAction::SelectArchivedSession(meta.clone()));
@@ -729,12 +749,23 @@ pub fn render_left_rail(
                 );
             });
 
-        let clicked_outside = ui.ctx().input(|i| i.pointer.any_click())
-            && !area_resp.response.hovered()
-            && !area_resp.response.clicked();
+        // ★ FIX2(sess-menu-close)：打开菜单的那一帧跳过关闭判定（见 struct 里的说明）。
+        let skip_this_frame = rail_state.menu_skip_close_frame;
+        if skip_this_frame {
+            rail_state.menu_skip_close_frame = false;
+        }
+        // 真正「点在外面」= 有按下 + 指针不在菜单矩形内。
+        // 不用 clicked_elsewhere()：它对本帧新建的 area 语义不够稳
+        // （菜单在三点右侧 4px，指针在三点上时 contains_pointer() 为 false，
+        //  打开那一帧仍会被判成点在外面）。
+        let clicked_outside = !skip_this_frame
+            && ui.ctx().input(|i| i.pointer.any_click())
+            && !area_resp.response.contains_pointer();
+
         if close_menu || clicked_outside || ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
             rail_state.menu_id = None;
             rail_state.menu_pos = None;
+            rail_state.menu_skip_close_frame = false;
         }
     }
 
