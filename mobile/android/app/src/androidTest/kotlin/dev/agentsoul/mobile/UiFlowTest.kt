@@ -773,7 +773,13 @@ class UiFlowTest {
         try {
             waitTag(tag, ms)
         } catch (e: Throwable) {
-            throw AssertionError("等不到 $tag；对话页错误「${textOf("chat_error")}」，队列条「${textOf("chat_queue_strip")}」，输入框「${inputOf("chat_input")}」", e)
+            val sendDisabled = rule.onAllNodes(hasTestTag("chat_send"), useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()
+                ?.config?.contains(SemanticsProperties.Disabled)
+            throw AssertionError(
+                "等不到 $tag；对话页错误「${textOf("chat_error")}」，队列条「${textOf("chat_queue_strip")}」，输入框「${inputOf("chat_input")}」，" +
+                    "发送按钮禁用=$sendDisabled，短提示在不在=${exists("toast")}「${textOf("toast")}」",
+                e,
+            )
         }
     }
 
