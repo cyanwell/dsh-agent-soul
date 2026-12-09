@@ -129,6 +129,23 @@ fn export_filters_rows() {
     assert!(!serde_json::to_string(&p).unwrap().contains(CONFIGURED), "密钥行一个字都不发");
 }
 
+/// 首装种子（container + 「账本初始化完成」fact）不出站：手机端只有首装种子用 SYSTEM_SEED_SESSION_ID 写。
+#[test]
+fn export_skips_first_install_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (me, _, _) = ids();
+    let mut l = open(dir.path());
+    let info = crate::ledger::SeedInfo { device_model: "test".into(), platform: "android/x86_64".into(), android_api: 35, app_version: "0.1.0".into() };
+    assert!(l.ensure_first_install_seed(&info).unwrap().seeded);
+    let fact = add(&mut l, "fact", "装好以后写的第一条", |_| {});
+    let p = l.export_sync_page(0, 200, 0, &[], &origin(&me));
+    assert_eq!(p.rows.iter().map(|r| r.row).collect::<Vec<_>>(), [fact]);
+    assert!(!p.rows.iter().any(|r| r.text.contains("初始化完成")), "种子 fact 不出站");
+    assert_eq!(p.filtered, 2, "种子 container（类型）+ 种子 fact（写入者）");
+    // 首行指纹仍按种子行算（种子不出站，但账本换没换照样看得出来）
+    assert_eq!(p.origin.first_row_hash, l.first_row_hash());
+}
+
 /// next / hasMore：next 是扫描到的最后一行（被过滤的也算）；limit 截断时 hasMore；没有行时 next = after。
 #[test]
 fn export_next_and_has_more() {
