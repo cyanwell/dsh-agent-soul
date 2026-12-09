@@ -79,7 +79,11 @@ class MemorySyncVm(app: Application) : AndroidViewModel(app) {
         _error.value = null
     }
 
-    fun refresh() = run { api -> _status.value = api.status() }
+    /** 进页面时连带刷新「连接电脑」的状态：别处（或测试）直接改了配对，这里不能拿旧状态判断能不能预览。 */
+    fun refresh() = run { api ->
+        runCatching { DesktopLinkState.publish(DesktopLinkState.api.status()) }
+        _status.value = api.status()
+    }
 
     fun setMode(m: SyncMode) = run { api ->
         _status.value = api.setMode(m)
@@ -189,7 +193,8 @@ fun MemorySyncScreen(onOpenLink: () -> Unit = {}, vm: MemorySyncVm = viewModel()
                 ) { Text(if (busy && preview == null) "预览中…" else "先预览") }
                 Button(
                     onClick = { vm.confirmRun() },
-                    enabled = !busy && preview != null,
+                    // 预览里一个要走的方向都没有（比如电脑端没允许）时，确认也没有意义
+                    enabled = !busy && preview.let { it != null && (it.pull != null || it.push != null) },
                     modifier = Modifier.testTag("memsync_run"),
                 ) { Text("确认同步") }
             }

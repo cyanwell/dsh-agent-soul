@@ -19,6 +19,8 @@ import kotlin.concurrent.thread
  * - GET /api/status：带对的 X-Chat-Token 回 paired=true，否则 false。
  * - GET /api/recent：没凭证或被撤销回 401 PAIRING_REQUIRED；否则回 [items]。
  * - POST /api/send：存进 [items]；[queued] 为真时回 turn=queued；[queueFull] 为真时回 429。
+ * - 记忆同步 GET /api/memory/status、GET /api/memory/export、POST /api/memory/import：报文照
+ *   `android-port/parity/记忆同步协议.md`（agent-soul-memsync/v1）和电脑端 src/chat/memsync*.mjs，见下面「记忆同步」一段。
  * [revoke] 之后一律 401（模拟电脑端撤销了这台手机）。
  */
 class UiMockDesktop(val code: String = "123456") : Closeable {
@@ -39,6 +41,71 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
     val sent = ConcurrentLinkedQueue<String>()
     private var nextSeq = 41L
 
+    @Synchronized
+    fun addItem(type: String, text: String, mine: Boolean = false): Long {
+        val seq = nextSeq++
+        val o = JSONObject().put("seq", seq).put("t", 1796700000000L + seq * 1000).put("type", type).put("text", text).put("truncated", false)
+        if (mine) o.put("mine", true)
+        items.add(o)
+        return seq
+    }
+
+    // —— 记忆同步（agent-soul-memsync/v1）——
+    // 电脑端的账本在 [memRows]；手机推来的行收在 [memReceived]（导入行，不再出站）。
+    // 导出照协议第 3 节过滤：只出 fact / gain / loss / shelved，受众 self / owner / public 且场景 direct / system；
+    // 带密钥的行（[MemRow.secret]）只在 skipped 里报 SECRET，不发原文。导入照第 4 节逐行校验 hash、按 (来源, row) 和
+    // (type, text) 去重；纪元（首行指纹）对不上回 409 MEMSYNC_ORIGIN_CHANGED。
+
+    /** 电脑端 memorySync.accept：off / pull / push / both，默认 off（同电脑端）。pull = 手机从电脑拉，push = 手机推给电脑。 */
+    @Volatile var memAccept = "off"
+
+    /** 电脑名（origin.label）：手机上显示成「来自 测试电脑」。 */
+    val memLabel = "测试电脑"
+
+    /** 电脑的实例 ID（32 位小写十六进制）。[reinstall] 会换掉。 */
+    @Volatile var memInstanceId = "0123456789abcdef0123456789abcdef"
+        private set
+
+    /** 电脑账本里本机写的一行。[secret]：这一行带密钥，导出时只报 SECRET。 */
+    data class MemRow(
+        val row: Long,
+        val t: String,
+        val type: String,
+        val text: String,
+        val audience: String = "self",
+        val scene: String = "direct",
+        val ref: String? = null,
+        val feel: String? = null,
+        val by: String? = "d1e2f3a4",
+        val secret: Boolean = false,
+    )
+
+    @Volatile var memRows: List<MemRow> = listOf(
+        MemRow(1, "2026-12-09T09:00:00+08:00", "fact", "电脑上记下的事实：周三之前交周报"),
+        MemRow(2, "2026-12-09T09:05:00+08:00", "lead", "电脑上的主导：先把报告写完"), // 类型不在同步范围
+        MemRow(3, "2026-12-09T09:10:00+08:00", "gain", "电脑上的得：报告提前一天写完了", ref = "墨:1", feel = "踏实"),
+        MemRow(4, "2026-12-09T09:15:00+08:00", "fact", "电脑上一条带密钥的记录", secret = true), // 只报 SECRET
+        MemRow(5, "2026-12-09T09:20:00+08:00", "fact", "群里说过的一句", scene = "group"), // 场景不在白名单
+    )
+        private set
+
+    /** 电脑收下的、手机推来的一行。 */
+    data class Received(val instanceId: String, val row: Long, val type: String, val text: String, val kind: String, val label: String?)
+
+    val memReceived = ConcurrentLinkedQueue<Received>()
+
+    /** 推来的行里 hash 对不上的 row（两端 canonical 不一致时这里会有东西）。 */
+    val memHashMismatch = ConcurrentLinkedQueue<Long>()
+
+    /** 记忆同步各路由按到达顺序记下「方法 路径」（测试用来确认预览没有发出 import）。 */
+    val memCalls = ConcurrentLinkedQueue<String>()
+
+    private val memPagesSeen = HashSet<String>()
+    private val memEpochs = HashMap<String, String>() // 手机实例 → 第一次见到的 firstRowHash
+    private val memLastRow = HashMap<String, Long>()
+    private var memBound: String? = null // 这台配对设备第一次推送用的手机实例
+
+    // 放在所有字段之后：监听线程启动前，上面的字段都已经初始化好
     init {
         addItem("user", "电脑上的我：今天先把报告写完", mine = true)
         addItem("assistant", "好，我在电脑上陪你写。")
@@ -54,16 +121,153 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
         }
     }
 
+    /** 模拟电脑重装：实例 ID 换了，账本也换了（第一行不同，第 3 行内容和以前一样），收到过的记录都没了。 */
     @Synchronized
-    fun addItem(type: String, text: String, mine: Boolean = false): Long {
-        val seq = nextSeq++
-        val o = JSONObject().put("seq", seq).put("t", 1796700000000L + seq * 1000).put("type", type).put("text", text).put("truncated", false)
-        if (mine) o.put("mine", true)
-        items.add(o)
-        return seq
+    fun reinstall(firstText: String = "重装后电脑上的第一条事实：周四上午开会") {
+        memInstanceId = "fedcba9876543210fedcba9876543210"
+        memRows = memRows.map { if (it.row == 1L) it.copy(t = "2026-12-09T11:00:00+08:00", text = firstText) else it }
+        memReceived.clear()
+        memPagesSeen.clear()
+        memEpochs.clear()
+        memLastRow.clear()
+        memBound = null
     }
 
-    private class Req(val method: String, val path: String, val query: Map<String, String>, val headers: Map<String, String>, val body: String)
+    private fun accepts(dir: String) = memAccept == "both" || memAccept == dir
+
+    private fun memFail(code: Int, error: String, hint: String) = code to JSONObject().put("ok", false).put("error", error).put("hint", hint)
+
+    private fun firstRowHash(): String = memRows.minByOrNull { it.row }?.let { sha256Hex("${it.t}\n${it.type}\n${it.text}".toByteArray(Charsets.UTF_8)) } ?: ""
+
+    private fun originJson() = JSONObject().put("instanceId", memInstanceId).put("kind", "desktop").put("label", memLabel).put("firstRowHash", firstRowHash())
+
+    @Synchronized
+    private fun memStatus(instance: String?): Pair<Int, JSONObject> {
+        val id = instance.orEmpty()
+        val got = memReceived.filter { it.instanceId == id }
+        val received: Any = if (got.isEmpty() && !memEpochs.containsKey(id)) {
+            JSONObject.NULL
+        } else {
+            JSONObject().put("lastRow", maxOf(memLastRow[id] ?: 0L, got.maxOfOrNull { it.row } ?: 0L)).put("rows", got.size)
+                .put("firstRowHash", memEpochs[id] ?: JSONObject.NULL)
+        }
+        return 200 to JSONObject().put("ok", true).put("format", MEMSYNC_FORMAT).put("instanceId", memInstanceId).put("label", memLabel)
+            .put("accept", memAccept).put("firstRowHash", firstRowHash()).put("received", received)
+    }
+
+    @Synchronized
+    private fun memExport(q: Map<String, String>): Pair<Int, JSONObject> {
+        if (!accepts("pull")) return memFail(403, "MEMSYNC_DISABLED", "电脑端没开「手机从电脑拉」。在电脑上打开 AgentSoul → 设置 → 手机配对 → 记忆同步，选 pull 或 both。")
+        val after = q["after"]?.takeIf { it.isNotBlank() }?.let { it.toLongOrNull() ?: -1L } ?: 0L
+        if (after < 0) return memFail(400, "MEMSYNC_BAD_REQUEST", "after 必须是非负整数")
+        val limit = (q["limit"]?.toIntOrNull() ?: 200).coerceIn(1, 500)
+        val scanned = memRows.filter { it.row > after }.sortedBy { it.row }.take(limit)
+        val rows = JSONArray()
+        val skipped = JSONArray()
+        var filtered = 0
+        var next = after
+        for (r in scanned) {
+            next = r.row
+            if (r.type !in SYNC_TYPES || r.audience !in SYNC_AUDIENCES || r.scene !in SYNC_SCENES) {
+                filtered++
+                continue
+            }
+            if (r.secret) {
+                skipped.put(JSONObject().put("row", r.row).put("reason", "SECRET"))
+                continue
+            }
+            val ref = r.ref?.takeIf { MO_REF.matches(it) }
+            rows.put(
+                JSONObject().put("row", r.row).put("t", r.t).put("type", r.type).put("text", r.text)
+                    .put("ref", ref ?: JSONObject.NULL).put("feel", r.feel ?: JSONObject.NULL).put("by", r.by ?: JSONObject.NULL)
+                    .put("audience", r.audience).put("scene", r.scene).put("hash", rowHash(r.audience, r.feel, ref, r.scene, r.t, r.text, r.type)),
+            )
+        }
+        return 200 to JSONObject().put("format", MEMSYNC_FORMAT).put("origin", originJson()).put("after", after).put("next", next)
+            .put("hasMore", memRows.any { it.row > next }).put("rows", rows).put("skipped", skipped).put("filtered", filtered)
+    }
+
+    @Synchronized
+    private fun memImport(raw: ByteArray): Pair<Int, JSONObject> {
+        if (!accepts("push")) return memFail(403, "MEMSYNC_DISABLED", "电脑端没开「手机推给电脑」。在电脑上打开 AgentSoul → 设置 → 手机配对 → 记忆同步，选 push 或 both。")
+        if (raw.size > 64 * 1024) return memFail(413, "BODY_TOO_LARGE", "一页最多 65536 字节")
+        val bad = { hint: String -> memFail(400, "MEMSYNC_BAD_PAGE", hint) }
+        val page = runCatching { JSONObject(String(raw, Charsets.UTF_8)) }.getOrNull() ?: return bad("请求体不是合法 JSON")
+        if (page.optString("format") != MEMSYNC_FORMAT) return bad("format 必须是 $MEMSYNC_FORMAT")
+        val origin = page.optJSONObject("origin") ?: return bad("缺 origin")
+        val id = origin.optString("instanceId")
+        if (!INSTANCE_ID.matches(id)) return bad("origin.instanceId 必须是 32 位小写十六进制")
+        val rows = page.optJSONArray("rows") ?: return bad("rows 必须是数组")
+        if (id == memInstanceId) return memFail(409, "MEMSYNC_SELF_LOOP", "这一页来自本机自己，拒收。")
+        val bound = memBound
+        if (bound != null && bound != id) return memFail(403, "MEMSYNC_INSTANCE_MISMATCH", "这台已配对设备之前推送用的是另一个实例 ID。")
+        val frh = strOrNull(origin, "firstRowHash").orEmpty()
+        val prev = memEpochs[id]
+        if (prev != null && prev != frh) {
+            return memFail(409, "MEMSYNC_ORIGIN_CHANGED", "手机的账本像是被替换过（首行指纹变了），没有写入任何东西。")
+        }
+        memBound = id
+        val list = (0 until rows.length()).map { rows.getJSONObject(it) }.sortedBy { it.optLong("row") }
+        val maxRow = list.maxOfOrNull { it.optLong("row") } ?: 0L
+        val lastRow = if (maxRow > 0) maxRow else page.optLong("next")
+        if (!memPagesSeen.add(sha256Hex(raw))) {
+            return 200 to JSONObject().put("ok", true).put("imported", 0).put("skipped", JSONArray()).put("lastRow", lastRow).put("replayed", true)
+        }
+        val skipped = JSONArray()
+        var imported = 0
+        for (r in list) {
+            val row = r.optLong("row")
+            val type = r.optString("type")
+            val text = r.optString("text")
+            val audience = strOrNull(r, "audience") ?: "self"
+            val scene = strOrNull(r, "scene") ?: "direct"
+            val reason = when {
+                type !in SYNC_TYPES -> "TYPE"
+                audience !in SYNC_AUDIENCES || scene !in SYNC_SCENES -> "AUDIENCE"
+                rowHash(audience, strOrNull(r, "feel"), strOrNull(r, "ref"), scene, r.optString("t"), text, type) != r.optString("hash").lowercase() -> {
+                    memHashMismatch.add(row)
+                    "HASH_MISMATCH"
+                }
+                memReceived.any { it.instanceId == id && it.row == row } -> "DUP"
+                memReceived.any { it.type == type && it.text == text } -> "DUP_CONTENT"
+                else -> null
+            }
+            if (reason != null) {
+                skipped.put(JSONObject().put("row", row).put("reason", reason))
+            } else {
+                memReceived.add(Received(id, row, type, text, strOrNull(origin, "kind") ?: "mobile", strOrNull(origin, "label")))
+                imported++
+            }
+        }
+        memEpochs.putIfAbsent(id, frh)
+        memLastRow[id] = maxOf(memLastRow[id] ?: 0L, lastRow, page.optLong("next"))
+        return 200 to JSONObject().put("ok", true).put("imported", imported).put("skipped", skipped).put("lastRow", lastRow).put("replayed", false)
+    }
+
+    private class Req(val method: String, val path: String, val query: Map<String, String>, val headers: Map<String, String>, val raw: ByteArray) {
+        val body: String get() = String(raw, Charsets.UTF_8)
+    }
+
+    private fun readExactly(input: InputStream, len: Int): ByteArray {
+        val buf = ByteArray(len)
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) break
+            off += n
+        }
+        return if (off == len) buf else buf.copyOf(off)
+    }
+
+    private fun readLine(input: InputStream): String {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b < 0 || b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
 
     private fun read(input: InputStream): Req? {
         val head = StringBuilder()
@@ -78,17 +282,23 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
         val lines = head.toString().split("\r\n")
         val (method, target) = lines.first().split(" ").let { it[0] to it.getOrElse(1) { "/" } }
         val headers = lines.drop(1).filter { it.contains(':') }.associate { it.substringBefore(':').trim().lowercase() to it.substringAfter(':').trim() }
-        val len = headers["content-length"]?.toIntOrNull() ?: 0
-        val buf = ByteArray(len)
-        var off = 0
-        while (off < len) {
-            val n = input.read(buf, off, len - off)
-            if (n < 0) break
-            off += n
+        val raw = if (headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true) {
+            // 分块传输：逐块读到 0 长度块为止
+            val out = java.io.ByteArrayOutputStream()
+            while (true) {
+                val size = readLine(input).substringBefore(';').trim().toIntOrNull(16) ?: 0
+                if (size <= 0) break
+                out.write(readExactly(input, size))
+                readLine(input)
+            }
+            out.toByteArray()
+        } else {
+            readExactly(input, headers["content-length"]?.toIntOrNull() ?: 0)
         }
         val path = target.substringBefore('?')
-        val query = target.substringAfter('?', "").split('&').filter { it.contains('=') }.associate { it.substringBefore('=') to it.substringAfter('=') }
-        return Req(method, path, query, headers, String(buf, 0, off, Charsets.UTF_8))
+        val query = target.substringAfter('?', "").split('&').filter { it.contains('=') }
+            .associate { java.net.URLDecoder.decode(it.substringBefore('='), "UTF-8") to java.net.URLDecoder.decode(it.substringAfter('='), "UTF-8") }
+        return Req(method, path, query, headers, raw)
     }
 
     private fun authed(r: Req) = !revoked && r.headers["x-chat-token"] == token
@@ -120,7 +330,22 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
                         }
                     }
                     r.method == "GET" && r.path == "/api/status" ->
-                        reply(200, JSONObject().put("ok", true).put("service", "agent-soul mobile chat").put("auth", JSONObject().put("mode", "pairing").put("paired", authed(r))))
+                        reply(
+                            200,
+                            JSONObject().put("ok", true).put("service", "agent-soul mobile chat").put("auth", JSONObject().put("mode", "pairing").put("paired", authed(r)))
+                                .put("routes", JSONArray(ROUTES)).put("memorySync", JSONObject().put("accept", memAccept).put("ledgerAttached", true)),
+                        )
+                    r.path.startsWith("/api/memory/") -> {
+                        memCalls.add("${r.method} ${r.path}")
+                        val (code, body) = when {
+                            !authed(r) -> 401 to unpaired
+                            r.method == "GET" && r.path == "/api/memory/status" -> memStatus(r.query["instance"])
+                            r.method == "GET" && r.path == "/api/memory/export" -> memExport(r.query)
+                            r.method == "POST" && r.path == "/api/memory/import" -> memImport(r.raw)
+                            else -> 404 to JSONObject().put("ok", false).put("error", "NOT_FOUND")
+                        }
+                        reply(code, body)
+                    }
                     r.path == "/api/recent" || r.path == "/api/send" -> if (!authed(r)) {
                         reply(401, unpaired)
                     } else if (r.path == "/api/recent") {
@@ -164,5 +389,51 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
 
     override fun close() {
         server.close()
+    }
+
+    companion object {
+        const val MEMSYNC_FORMAT = "agent-soul-memsync/v1"
+        val SYNC_TYPES = setOf("fact", "gain", "loss", "shelved")
+        val SYNC_AUDIENCES = setOf("self", "owner", "public")
+        val SYNC_SCENES = setOf("direct", "system")
+        val INSTANCE_ID = Regex("^[0-9a-f]{32}$")
+        val MO_REF = Regex("^墨:\\d+$")
+        val ROUTES = listOf(
+            "GET /", "POST /api/pair", "GET /api/recent", "POST /api/send", "GET /api/status",
+            "GET /api/memory/status", "GET /api/memory/export", "POST /api/memory/import",
+        )
+
+        fun sha256Hex(b: ByteArray): String =
+            java.security.MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+        /** JSON 字符串，转义规则与 serde_json / JSON.stringify 逐字节一致（非 ASCII 原样，控制字符写 \u00xx 小写）。 */
+        fun jsonStr(s: String?): String {
+            if (s == null) return "null"
+            val sb = StringBuilder("\"")
+            for (c in s) {
+                when (c) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    '\b' -> sb.append("\\b")
+                    '\u000c' -> sb.append("\\f")
+                    else -> if (c < ' ') sb.append("\\u%04x".format(c.code)) else sb.append(c)
+                }
+            }
+            return sb.append('"').toString()
+        }
+
+        /** 协议第 2 节的 canonical：键按字母序、不带空格，只含这七个键；feel / ref 为空写 null。 */
+        fun canonical(audience: String, feel: String?, ref: String?, scene: String, t: String, text: String, type: String): String =
+            "{\"audience\":${jsonStr(audience)},\"feel\":${jsonStr(feel?.ifEmpty { null })},\"ref\":${jsonStr(ref?.ifEmpty { null })}," +
+                "\"scene\":${jsonStr(scene)},\"t\":${jsonStr(t)},\"text\":${jsonStr(text)},\"type\":${jsonStr(type)}}"
+
+        fun rowHash(audience: String, feel: String?, ref: String?, scene: String, t: String, text: String, type: String): String =
+            sha256Hex(canonical(audience, feel, ref, scene, t, text, type).toByteArray(Charsets.UTF_8))
+
+        /** org.json 的 optString 遇到 null 会返回字符串 "null"：这里把 null / 缺省 / 空串都当 null。 */
+        fun strOrNull(o: JSONObject, k: String): String? = if (!o.has(k) || o.isNull(k)) null else o.optString(k).ifEmpty { null }
     }
 }
