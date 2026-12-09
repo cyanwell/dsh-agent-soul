@@ -416,7 +416,10 @@ fun LedgerScreen(vm: LedgerVm = viewModel()) {
         items(rows, key = { it.rowId.toLong() }) { e ->
             Column(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.s).testTag("ledger_row_${e.rowId}")) {
                 Text(
-                    "#${e.rowId} · ${ledgerTypeLabel(e.entryType)} · ${e.t}" + (if (e.imported) " · 导入" else "") + (if (e.byUser) " · 人签" else ""),
+                    "#${e.rowId} · ${ledgerTypeLabel(e.entryType)} · ${e.t}" +
+                        // 来源标记（UI-CONTRACT §1.15）：从电脑同步进来的写「来自 <电脑名>」和电脑端原始行号，不当成本机自己写的
+                        (if (e.imported) " · " + (e.origin ?: "导入") + (e.legacyLine?.let { "（电脑端第 $it 行）" } ?: "") else "") +
+                        (if (e.byUser) " · 人签" else ""),
                     style = MaterialTheme.typography.labelSmall,
                 )
                 ExpandableText(e.text)
