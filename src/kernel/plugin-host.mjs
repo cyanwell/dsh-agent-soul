@@ -1211,6 +1211,11 @@ export class PluginHost {
 
       getService(name) {
         if (isWasmSandbox) return undefined;
+        // ★ 上下文卸载后不再交出宿主服务（llm / store / bus …）：插件留在别处的闭包
+        //   （如 always-on-intent 的 getLlm）否则会在停用后继续调模型、写会话。
+        //   这里按「服务不存在」返回 undefined 而不是抛错 —— 这类调用多在后台异步路径里，
+        //   抛错会变成 unhandledRejection 把 Core 打崩。
+        if (disposed) return undefined;
         const key = String(name || '').trim();
         if (!key) return undefined;
         const fromPlugin = host._pluginServices.get(key);

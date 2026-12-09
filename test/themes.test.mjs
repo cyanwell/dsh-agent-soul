@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 
 import { DEFAULTS } from '../src/config.mjs';
@@ -223,7 +224,8 @@ test('1. 首批 8 套官方主题 + 社区精选主题全部加载且 100% 通�
     assert.equal(starcat.backdrop.image, 'backdrop.webp');
     assert.equal(starcat.backdrop.fallbackAsset, '/assets/bg-nebula-ink.jpg');
     assert.equal(starcat.companion.avatarId, 'gemini-starcat');
-    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+    // 用 fileURLToPath：仓库路径里有非 ASCII 字符（比如中文目录）时，URL.pathname 是百分号编码的，existsSync 会判错
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const starcatBackdropExists = fs.existsSync(path.join(repoRoot, 'src', 'web', 'themes', 'gemini-starcat', 'backdrop.webp'));
     assert.equal(
       starcat.assets.resolvedBackdropUrl,

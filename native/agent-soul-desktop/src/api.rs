@@ -2408,17 +2408,25 @@ impl ApiHub {
     // ── 2b. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
 
     /// 探测本机 GitHub CLI (`gh`) 安装状态与登录态（`GET /api/github/status`，零凭据回显）。
-    pub fn fetch_github_status(&self) {
+    ///
+    /// 服务端把探测结果缓存 60 秒；`fresh = true`（用户点刷新、登录流程之后）带 `?fresh=1` 跳过缓存，
+    /// 服务端只对带有效 token 的请求认这个参数。
+    pub fn fetch_github_status(&self, fresh: bool) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let path = if fresh {
+            "/api/github/status?fresh=1"
+        } else {
+            "/api/github/status"
+        };
         self.rt.spawn(async move {
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::GET,
-                "/api/github/status",
+                path,
                 None,
-                Duration::from_secs(10),
+                Duration::from_secs(15),
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::GithubStatus(res));
@@ -2481,6 +2489,10 @@ impl ApiHub {
     }
 
     /// 提交脱敏社区反馈 Issue（`POST /api/github/issue`，支持 gh CLI 或 Web 降级）。
+    ///
+    /// 预览（`dryRun`）和确认提交（带 `contentHash`）都走这里。服务端最坏要：重新探测 gh（约 9 秒）
+    /// + `gh issue create`（20 秒）+ 缺 label 时无 label 重试（20 秒），所以超时给 90 秒，
+    /// 免得客户端先放弃、服务端却已经建好 Issue。
     pub fn create_github_issue(&self, payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -2492,7 +2504,7 @@ impl ApiHub {
                 Method::POST,
                 "/api/github/issue",
                 Some(body),
-                Duration::from_secs(30),
+                Duration::from_secs(90),
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));
@@ -2500,6 +2512,9 @@ impl ApiHub {
     }
 
     /// 校验并通过 GitHub CLI 一键提交主题 PR 到 v4main（`POST /api/github/theme-pr`）。
+    ///
+    /// 服务端依次 fork（30 秒）、clone（60 秒）、checkout / add / commit（各 15 秒）、push（60 秒）、
+    /// `gh pr create`（30 秒），最坏接近 4 分钟；超时给 300 秒，避免客户端先超时、用户重试又开一个 PR。
     pub fn submit_github_theme_pr(&self, payload: Value) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -2511,7 +2526,7 @@ impl ApiHub {
                 Method::POST,
                 "/api/github/theme-pr",
                 Some(body),
-                Duration::from_secs(45),
+                Duration::from_secs(300),
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::GithubThemePrCreated(res));

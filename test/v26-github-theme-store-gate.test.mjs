@@ -88,7 +88,8 @@ async function callHandler(handler, opts, deps = {}) {
   const req = makeMockReq(opts);
   const res = makeMockRes();
   const url = new URL(opts.url || '/', 'http://127.0.0.1:7310');
-  const handled = await handler(req, res, url, deps);
+  // 写接口没有鉴权依赖时默认拒绝；这里模拟「server 已经验过 token」，要测拒绝的用例显式传 auth 覆盖
+  const handled = await handler(req, res, url, { auth: { ok: () => true }, ...deps });
   return { handled, status: res.statusCode, body: res.json(), res };
 }
 

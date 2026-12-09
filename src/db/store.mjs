@@ -779,20 +779,28 @@ function echoStatsFastIn(db) {
     };
   });
 
-  let aligned = sources.every((x) => x.aligned);
+  // ★ 快速模式只有「来源声明」和 FTS _docsize 总行数，**不做**孤儿行扫描、也不逐源实测。
+  //   echo-integrity.mjs 2026-12-02 P0 已经移除过「拿 _docsize 总数下结论」的口径：
+  //   孤儿 FTS 行会让总数虚高（误报不可检索），孤儿行数恰好等于缺失行数时又会让总数「对上」（掩盖缺行）。
+  //   所以这里：总数不一致只记成「待深查」的问题，不据此判 searchable；总数一致也只算「未发现漂移」，
+  //   不宣称「检索可用已核验」。searchable 只看来源状态（与深度模式同一个闸：echoAssertIndex）。
+  const aligned = sources.every((x) => x.aligned);
+  let totalsMismatch = false;
   if (ftsWordsDocsize !== null && ftsWordsDocsize !== declaredWordsTotal) {
-    aligned = false;
-    problems.push({ kind: 'words-fts-total-mismatch', declaredWords: declaredWordsTotal, ftsDocsizeRows: ftsWordsDocsize });
+    totalsMismatch = true;
+    problems.push({ kind: 'words-fts-total-mismatch', declaredWords: declaredWordsTotal, ftsDocsizeRows: ftsWordsDocsize, needsDeep: true });
   }
   if (ftsSummariesDocsize !== null && ftsSummariesDocsize !== declaredSummariesTotal) {
-    aligned = false;
-    problems.push({ kind: 'summaries-fts-total-mismatch', declaredSummaries: declaredSummariesTotal, ftsDocsizeRows: ftsSummariesDocsize });
+    totalsMismatch = true;
+    problems.push({ kind: 'summaries-fts-total-mismatch', declaredSummaries: declaredSummariesTotal, ftsDocsizeRows: ftsSummariesDocsize, needsDeep: true });
   }
 
   return {
     available: true,
     mode: 'fast',
     deepChecked: false,
+    // 快速模式的结论一律是「未核验」：要确认请传 deep: true
+    verified: false,
     sources,
     words: declaredWordsTotal,
     summaries: declaredSummariesTotal,
@@ -803,10 +811,12 @@ function echoStatsFastIn(db) {
     problems,
     ok: aligned && problems.length === 0,
     searchable: aligned,
-    hint: '已走毫秒级快速统计（汇总 echo_index_sources + FTS _docsize B-tree，跳过全表 FTS 与孤儿行扫描）；如需逐源逐行完整核验请传 deep: true。',
-    note: aligned
-      ? '检索可用（快速核验通过：来源声明与 FTS 文档总量一致，状态与构建审计无异常）。'
-      : '快速核验发现来源状态或 FTS 总量漂移，请传 deep: true 做逐源完整排查。',
+    hint: '已走毫秒级快速统计（汇总 echo_index_sources + FTS _docsize B-tree，跳过全表 FTS 与孤儿行扫描）；结论未经逐行核验，如需确认请传 deep: true。',
+    note: !aligned
+      ? '快速统计发现来源状态或构建审计异常，请传 deep: true 做逐源完整排查。'
+      : totalsMismatch
+        ? '来源状态正常，但 FTS 文档总数和来源声明对不上（可能是缺行，也可能只是孤儿行），请传 deep: true 判定。'
+        : '快速统计未发现漂移（未做孤儿行与逐行核验，不能据此断言完整；需要确认请传 deep: true）。',
   };
 }
 

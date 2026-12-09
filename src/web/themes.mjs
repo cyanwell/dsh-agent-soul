@@ -392,6 +392,27 @@ function coerceLegacyMetaPaletteManifest(raw) {
   return next;
 }
 
+/**
+ * 主题里「原样拼进 CSS」的值（accent.gradient、backdrop.scrim / ambient、decor.*）的白名单校验。
+ *
+ * ★ 这些值会被 theme-engine 直接拼进 `:root { --x: <值>; }` 再写进 <style>，只查长度的话，
+ *   社区主题可以写 `red;} body{background:url(https://…)} :root{` 跳出声明、发外部请求或伪造界面。
+ *   所以只认「颜色 / 渐变 / 数值」用得到的字符：字母数字、空白、# ( ) , . % + - / _；
+ *   分号、花括号、引号、反斜杠、@、< > 、* 一律不收（* 不收也就没有 CSS 注释），
+ *   再禁掉能发请求或执行的函数（url / image / image-set / src / attr / expression / element / paint）。
+ */
+const SAFE_CSS_VALUE_RE = /^[A-Za-z0-9#(),.%\s+\-/_]*$/;
+const UNSAFE_CSS_FUNC_RE = /\b(?:url|image|image-set|-webkit-image-set|src|attr|expression|element|paint|cross-fade)\s*\(/i;
+export function isSafeCssValue(value, maxLen = 500) {
+  if (typeof value !== 'string') return false;
+  if (value.length > maxLen) return false;
+  if (!SAFE_CSS_VALUE_RE.test(value)) return false;
+  if (UNSAFE_CSS_FUNC_RE.test(value)) return false;
+  return true;
+}
+const DECOR_KEY_RE = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+const DECOR_MAX_KEYS = 24;
+
 export function validateThemeManifest(rawInput) {
   const errors = [];
   if (!isPlainObject(rawInput)) {
@@ -455,6 +476,22 @@ export function validateThemeManifest(rawInput) {
       }
       if (accent.gradient != null && (typeof accent.gradient !== 'string' || accent.gradient.length > 320)) {
         errors.push('tokens.accent.gradient 必须是长度不超过 320 的字符串');
+      } else if (accent.gradient != null && !isSafeCssValue(accent.gradient, 320)) {
+        errors.push('tokens.accent.gradient 只能是颜色 / 渐变（不能含 ; { } 引号 反斜杠 @ * 或 url() 等）');
+      }
+    }
+    if (tokens.decor != null) {
+      if (!isPlainObject(tokens.decor)) {
+        errors.push('tokens.decor 必须是对象');
+      } else {
+        const keys = Object.keys(tokens.decor);
+        if (keys.length > DECOR_MAX_KEYS) errors.push('tokens.decor 最多 ' + DECOR_MAX_KEYS + ' 项');
+        for (const k of keys) {
+          const v = tokens.decor[k];
+          if (!DECOR_KEY_RE.test(k)) { errors.push('tokens.decor 的键名非法：' + k.slice(0, 40)); break; }
+          // null = 这一项不设（官方主题里常见），放行
+          if (v !== null && !isSafeCssValue(v, 400)) { errors.push('tokens.decor.' + k + ' 只能是颜色 / 渐变 / 数值字符串（或 null）'); break; }
+        }
       }
     }
     if (tokens.semantic != null) {
@@ -506,6 +543,12 @@ export function validateThemeManifest(rawInput) {
         const op = Number(raw.backdrop.opacity);
         if (!Number.isFinite(op) || op < 0 || op > 1) {
           errors.push('backdrop.opacity 必须在 0 到 1 之间');
+        }
+      }
+      for (const k of ['scrim', 'ambient']) {
+        const v = raw.backdrop[k];
+        if (v != null && !isSafeCssValue(v, k === 'scrim' ? 400 : 500)) {
+          errors.push('backdrop.' + k + ' 只能是颜色 / 渐变（不能含 ; { } 引号 反斜杠 @ * 或 url() 等，且不超过 ' + (k === 'scrim' ? 400 : 500) + ' 字符）');
         }
       }
     }

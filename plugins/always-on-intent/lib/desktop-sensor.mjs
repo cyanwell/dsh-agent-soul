@@ -127,6 +127,8 @@ export function createDesktopSensor({
   let stopped = false;
   let paused = !enabled;
   let buf = '';
+  let degraded = false;
+  let lastError = '';
 
   let currentKey = '';
   let currentCategory = 'other';
@@ -261,13 +263,29 @@ export function createDesktopSensor({
     try {
       const script = buildWindowsProbeScript(pollMs);
       const encoded = Buffer.from(script, 'utf16le').toString('base64');
-      child = spawn(
+      const proc = spawn(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
         { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
       );
+      child = proc;
+      // ★ 必须挂 'error'：powershell.exe 拉不起来（ENOENT / EACCES）或管道出错都以 'error' 事件抛出，
+      //   没人接就是未捕获异常，直接把 Core 打崩。这里只记日志并标记降级（可继续手工注入样本）。
+      const onProbeError = (where) => (e) => {
+        degraded = true;
+        lastError = `${where}: ${String((e && (e.code || e.message)) || e)}`.slice(0, 240);
+        log(`桌面感知探针异常（${lastError}），已降级，可手工注入信号`, 'warn');
+        try { proc.kill(); } catch {}
+        if (child === proc) {
+          child = null;
+          buf = '';
+        }
+      };
+      proc.on('error', onProbeError('process'));
+      if (proc.stdout) proc.stdout.on('error', onProbeError('stdout'));
+      if (proc.stderr) proc.stderr.on('error', onProbeError('stderr'));
       let errLogged = false;
-      child.stderr.on('data', (chunk) => {
+      proc.stderr.on('data', (chunk) => {
         if (errLogged) return;
         const msg = chunk.toString('utf8').replace(/^#<\s*CLIXML\s*/i, '').trim();
         if (msg && !msg.startsWith('<Objs')) {
@@ -275,7 +293,7 @@ export function createDesktopSensor({
           log(`桌面探针 stderr：${msg.slice(0, 220)}`, 'warn');
         }
       });
-      child.stdout.on('data', (chunk) => {
+      proc.stdout.on('data', (chunk) => {
         buf += chunk.toString('utf8');
         let nl;
         while ((nl = buf.indexOf('\n')) >= 0) {
@@ -285,8 +303,11 @@ export function createDesktopSensor({
           try { handleSample(JSON.parse(line)); } catch {}
         }
       });
-      child.on('exit', () => { child = null; });
+      proc.on('exit', () => { if (child === proc) child = null; });
     } catch (e) {
+      degraded = true;
+      lastError = `spawn: ${String(e?.message || e)}`.slice(0, 240);
+      child = null;
       log(`桌面感知探针启动失败（已优雅降级，可手工注入信号）：${String(e?.message || e)}`, 'warn');
     }
   }
@@ -315,10 +336,15 @@ export function createDesktopSensor({
     setPaused,
     isPaused: () => paused,
     getSnapshot: () => lastSnapshot,
-    getNote: () =>
-      !lastSnapshot && emptyHwndSamples >= 2
+    getNote: () => {
+      if (degraded && !child) {
+        return `桌面感知探针已降级（${lastError}）；可通过 /api/p/always-on-intent/desktop-sample 推送样本，重新开启实时感知会再次尝试拉起。`;
+      }
+      return !lastSnapshot && emptyHwndSamples >= 2
         ? '当前 Core 运行在非交互后台窗口站，无法读取桌面句柄；从本机桌面启动 AgentSoulNative.exe 或 start-core-headless.cmd 后自动恢复前台感知，也可通过 /api/p/always-on-intent/desktop-sample 推送样本。'
-        : null,
+        : null;
+    },
+    getHealth: () => ({ degraded, lastError: lastError || null, running: Boolean(child) }),
     injectSample: handleSample,
     dispose,
   };

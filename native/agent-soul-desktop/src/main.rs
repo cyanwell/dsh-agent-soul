@@ -1179,6 +1179,11 @@ impl AgentSoulApp {
 
     /// 隐藏主窗口至系统托盘并进入零能耗休眠态。
     fn hide_to_tray(&mut self, ctx: &egui::Context, silent: bool) {
+        // ★ 挂在桌面壁纸层时先卸下来：winit 处理 Visible 变化会按它记的标志重写 GWL_STYLE / GWL_EXSTYLE，
+        //   把 WS_CHILD 和 TOOLWINDOW/NOACTIVATE/TRANSPARENT 抹掉，而父窗口仍是 Progman/WorkerW，窗口进入未定义状态。
+        if self.wallpaper_mount.is_some() {
+            self.toggle_wallpaper_mount(false);
+        }
         self.hidden_to_tray = true;
         self.allow_close = false;
         self.close_prompt_open = false;
@@ -1192,6 +1197,11 @@ impl AgentSoulApp {
 
     /// 从系统托盘或最小化态唤回并置顶聚焦主窗口，若此前处于休眠则立刻恢复正常心跳并刷新当前页。
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        // ★ 挂载成壁纸后主窗口在桌面图标层下面、又是 TRANSPARENT/NOACTIVATE，界面里的「恢复普通窗口」开关点不到，
+        //   force_show_main_window 的 EnumWindows 也找不到已变成子窗口的主窗。托盘「显示主窗口」就是用户唯一的回路：先卸下壁纸。
+        if self.wallpaper_mount.is_some() {
+            self.toggle_wallpaper_mount(false);
+        }
         let was_hidden = self.hidden_to_tray || self.was_sleeping_in_tray;
         self.hidden_to_tray = false;
         self.was_sleeping_in_tray = false;
@@ -1473,13 +1483,13 @@ impl AgentSoulApp {
     fn open_trusted_external_url(&mut self, url: &str) {
         let clean = url.trim();
         if clean.starts_with("https://") && !clean.contains(['\r', '\n', '"']) {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", clean])
-                    .spawn();
+            // ★ 不能走 `cmd /C start "" <url>`：Rust 只给带空格的参数加引号，URL 里的 `&` 会被 cmd 当成命令分隔符，
+            //   预填 Issue 链接 `?title=..&body=..&labels=..` 打开后只剩标题，后半段还会被当成命令去找 body.exe 之类。
+            //   改用和 launch_browser_url 同一条不经 shell 的路径（rundll32 url.dll,FileProtocolHandler）。
+            match launch_browser_url(clean) {
+                Ok(()) => self.show_toast("已在浏览器打开外部页面".to_string(), true),
+                Err(e) => self.show_toast(format!("打不开浏览器：{e}"), false),
             }
-            self.show_toast("已在浏览器打开外部页面".to_string(), true);
         }
     }
 
@@ -1536,7 +1546,8 @@ impl AgentSoulApp {
         match action {
             GithubFeedbackAction::RefreshStatus => {
                 self.github_feedback.busy = true;
-                self.api.fetch_github_status();
+                // 用户主动刷新：绕过服务端 60 秒缓存（例如刚在浏览器里完成 gh 登录）
+                self.api.fetch_github_status(true);
             }
             GithubFeedbackAction::LaunchAuthLogin => {
                 self.github_feedback.busy = true;
@@ -1547,19 +1558,39 @@ impl AgentSoulApp {
                 self.github_feedback.busy = true;
                 self.api.collect_github_diagnostics();
             }
-            GithubFeedbackAction::SubmitIssue {
+            GithubFeedbackAction::PreviewIssue {
                 title,
                 body,
                 category,
                 include_diagnostics,
             } => {
-                self.github_feedback.submitting = true;
+                self.github_feedback.previewing = true;
                 self.api.create_github_issue(serde_json::json!({
                     "title": title,
                     "body": body,
                     "category": category.api_key(),
                     "includeDiagnostics": include_diagnostics,
+                    "dryRun": true,
                 }));
+            }
+            GithubFeedbackAction::SubmitIssue {
+                title,
+                body,
+                category,
+                include_diagnostics,
+                content_hash,
+            } => {
+                self.github_feedback.submitting = true;
+                let mut payload = serde_json::json!({
+                    "title": title,
+                    "body": body,
+                    "category": category.api_key(),
+                    "includeDiagnostics": include_diagnostics,
+                });
+                if let Some(hash) = content_hash {
+                    payload["contentHash"] = serde_json::Value::String(hash);
+                }
+                self.api.create_github_issue(payload);
             }
             GithubFeedbackAction::CopyDiagnostics => {
                 self.show_toast("已复制脱敏后的系统诊断快照到剪贴板", true);
@@ -3345,7 +3376,7 @@ impl AgentSoulApp {
                     match res {
                         Ok(val) => {
                             self.github_feedback.apply_auth_login_json(&val);
-                            self.api.fetch_github_status();
+                            self.api.fetch_github_status(true);
                         }
                         Err(e) => {
                             self.github_feedback.notice = Some((format!("唤起 OAuth 登录失败: {e}"), false));
@@ -3362,16 +3393,33 @@ impl AgentSoulApp {
                     }
                 }
                 ApiExtEvent::GithubIssueCreated(res) => {
+                    let was_preview = self.github_feedback.previewing;
                     self.github_feedback.submitting = false;
+                    self.github_feedback.previewing = false;
                     match res {
                         Ok(val) => {
+                            let is_preview = val
+                                .get("dryRun")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                             self.github_feedback.apply_issue_submit_json(&val);
-                            if let Some(url) = self.github_feedback.last_issue_url.clone() {
-                                self.show_toast(format!("Issue 已提交成功: {url}"), true);
+                            let created = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if created && !is_preview {
+                                if let Some(url) = self.github_feedback.last_issue_url.clone() {
+                                    self.show_toast(format!("Issue 已提交成功: {url}"), true);
+                                }
                             }
                         }
+                        Err(e) if was_preview => {
+                            self.github_feedback.preview_request_fp = None;
+                            self.github_feedback.notice = Some((format!("生成预览失败: {e}"), false));
+                        }
                         Err(e) => {
-                            self.github_feedback.notice = Some((format!("提交 Issue 失败: {e}"), false));
+                            // 预览保留：同一份内容 10 分钟内再点确认，服务端按幂等返回上次结果，不会重复建 Issue
+                            self.github_feedback.notice = Some((
+                                format!("提交 Issue 失败: {e}。可直接再点一次确认，同一份内容不会重复创建。"),
+                                false,
+                            ));
                         }
                     }
                 }
@@ -5250,7 +5298,7 @@ impl AgentSoulApp {
             }
             self.github_feedback.open_modal();
             self.github_feedback.busy = true;
-            self.api.fetch_github_status();
+            self.api.fetch_github_status(false);
         }
         if let Some(click) = update_pill_clicked {
             match click {
@@ -7964,6 +8012,11 @@ impl eframe::App for AgentSoulApp {
         if let Some(ref wp_st) = self.wallpaper_mount {
             if wallpaper::is_desktop_occluded_for(wp_st.hwnd) {
                 self.poll_periodic(true);
+                // ★ 和上面托盘休眠分支一样，悬浮桌宠的子视口每帧都要「用到」一次：
+                //   egui 会在帧末删掉本帧没被调用的视口，直接 return 会把桌宠窗口销毁，遮挡结束后位置复位、GL 资源重建。
+                if self.floating_companion_open {
+                    self.render_floating_companion_viewport(ctx, dt, false);
+                }
                 ctx.request_repaint_after(Duration::from_millis(500));
                 return;
             }

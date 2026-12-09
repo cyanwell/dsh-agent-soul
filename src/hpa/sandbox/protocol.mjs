@@ -37,8 +37,13 @@ export const MSG = Object.freeze({
 /**
  * 沙箱错误码：真相在契约层（HPA §9.3 第二层的 SANDBOX_*），这里只做转出，
  * 免得沙箱自己维护一份会和契约漂移的副本。
+ *
+ * ★ 必须先 import 成本地绑定再导出：`export { X } from` 只转发、不在本模块建绑定，
+ *   下面 ackErr / toErrorPayload 用到它时会 ReferenceError，
+ *   错误路径就发不出 ack，宿主只能等到 SANDBOX_TIMEOUT，真实错误被吞掉。
  */
-export { SANDBOX_ERROR_CODES as SANDBOX_CODES } from '../contract.mjs';
+import { SANDBOX_ERROR_CODES as SANDBOX_CODES } from '../contract.mjs';
+export { SANDBOX_CODES };
 
 export function opMessage(id, op, payload) {
   return { t: MSG.OP, id, op, payload };
