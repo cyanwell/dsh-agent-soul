@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 14`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 15`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -10,9 +10,10 @@
   - 12 新增：`NotifyStatus.apiKeyNeedsReentry` / `breezeblueKeyNeedsReentry`（§1.7a，主会话，交叉审查 L6）。
   - 13 新增：§1.13 连接电脑（局域网配对，预留远程）。
   - 14 新增：§1.14 反馈 / 提 Issue（脱敏后的预填链接）。
+  - 15 新增：§1.15 记忆同步与独立，`LedgerEntryView.origin`。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 84 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 88 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 4）、`TurnHandle` 8 个。
 
 ## 0. 通用约定
 
@@ -485,6 +486,67 @@ App 作为电脑端「手机通道」的客户端。电脑端在 2.5.0 的 `src/
   - 各组件的实现名。
   - **不含任何会话原文、账本内容、自我层。**
 - 长度：整条链接最多 7000 个字符（GitHub 新建 Issue 的链接长度有上限）。超了先截诊断，还不够再截用户正文，截过的都在末尾注明。
+
+### 1.15 记忆同步与独立（FFI 15）
+
+手机和电脑**各是一个灵魂**，只交换账本里本机写的 `fact` / `gain` / `loss` / `shelved` 条目。范围是受众为 `self` / `owner` / `public`、场景为 `direct` / `system` 的条目。
+
+SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` / `container` 类条目都不同步；导入进来的条目也不再外传，防止回声。
+
+协议见 `android-port/parity/记忆同步协议.md`（`agent-soul-memsync/v1`）。传输走 §1.13 的配对通道，所以要先连上电脑。
+
+| 方法 | 方式 | 抛 | 说明 |
+|---|---|---|---|
+| `memorySyncStatus(): MemorySyncStatus` | 同步 | | 本地记录，不联网 |
+| `setMemorySyncMode(MemorySyncMode): MemorySyncStatus` | 同步 | 抛 | 默认 `Off`。整体只读时报 `ReadOnly` |
+| `memorySyncPreview(): MemorySyncPreview` | suspend | 抛 | 预演一次，**不写入任何东西**。拉取方向只取电脑端的第一页、不落库；推送方向只生成本机的第一页、不发送 |
+| `memorySyncRun(maxPages): MemorySyncReport` | suspend | 抛 | 真正执行。每个方向最多走 `maxPages` 页（1..=50）；每拉一页先落库，再推进游标，所以可以断点续传。账本只能追加，同步进来的条目撤不掉，**界面要先展示预览，用户确认后再调用** |
+
+**记录与枚举**
+
+- `MemorySyncMode`：`Off` / `Pull` / `Push` / `Both`。
+- `MemorySyncStatus`
+
+  | 字段 | 说明 |
+  |---|---|
+  | `mode` | |
+  | `instanceId` | 本机实例 ID：32 位十六进制，只读 |
+  | `peerInstanceId`、`peerLabel` | String?：拉取过的那台电脑 |
+  | `pullAfter` | ULong?：拉取游标，即电脑端的 row |
+  | `pulledTotal`、`pushedTotal` | ULong：本机累计 |
+  | `lastRunAt`、`lastError` | String? |
+
+- `MemorySyncPreview`
+  - `desktopAccept: MemorySyncMode`：电脑端允许的方向。
+  - `pull: SyncSide?`、`push: SyncSide?`：本次会走的方向才有。
+- `SyncSide`
+  - `rows: UInt`：这一页能导入或能发出的条数。
+  - `samples: List<SyncSample>`：最多 5 条样例。`SyncSample` 有 `row: ULong`、`entryType: String`、`text: String`（截到 200 字）、`t: String`。
+  - `skipped: List<SyncSkip>`：`SyncSkip` 有 `row: ULong`、`reason: String`。
+  - `filtered: UInt`、`hasMore: Boolean`。
+- `MemorySyncReport`
+  - `pulled: UInt`、`pushed: UInt`。
+  - `skipped: List<SyncSkip>`：`reason` 的取值有 `SECRET`、`DUP`、`DUP_CONTENT`、`HASH_MISMATCH`、`TYPE`、`AUDIENCE`。
+  - `pullDone: Boolean`、`pushDone: Boolean`：这个方向是否已经追平。没追平就再调一次。
+  - `desktopAccept: MemorySyncMode`。
+
+**错误码**
+
+| 情况 | 异常 | `code` |
+|---|---|---|
+| 本机模式是 `Off` | `Gate` | `MEMSYNC_DISABLED` |
+| 电脑端没开、或者不允许这个方向（`memorySync.accept`，默认关，在电脑端「手机配对」页里打开） | `Gate` | `MEMSYNC_DESKTOP_DISABLED` |
+| 还没连接电脑 | `NotConfigured` | `LINK_NOT_PAIRED` |
+| 电脑的实例 ID 或账本首行变了（重装、还原）。不写入任何东西，要用户确认 | `Gate` | `MEMSYNC_ORIGIN_CHANGED` |
+| 收到的是自己发出的页 | `Gate` | `MEMSYNC_SELF_LOOP` |
+| 电脑端发现这台手机换了实例 ID | `Gate` | `MEMSYNC_INSTANCE_MISMATCH` |
+| 电脑端的页格式不对 | `Gate` | `MEMSYNC_BAD_PAGE` |
+| 其余 | 同 §1.13 | `LINK_UNPAIRED`、`Network` 等 |
+
+**来源标记**（界面必须展示）
+
+- 同步进来的条目在 `LedgerEntryView` 里 `imported = true`。新增字段 `origin: String?`，值为「来自 <电脑名>」，`legacyLine` 是电脑端的原始行号。
+- 灵魂检索过往记忆（`soul_echo_search`）命中这类条目时，结果里也带「来自 <电脑名>」和原始门牌 `墨@<电脑名>:<row>`，不会被当成本机自己写的。
 
 ### 1.8 调试接口
 
