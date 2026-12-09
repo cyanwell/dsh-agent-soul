@@ -538,7 +538,8 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | 本机模式是 `Off` | `Gate` | `MEMSYNC_DISABLED` |
 | 电脑端没开、或者不允许这个方向（`memorySync.accept`，默认关，在电脑端「手机配对」页里打开） | `Gate` | `MEMSYNC_DESKTOP_DISABLED` |
 | 还没连接电脑 | `NotConfigured` | `LINK_NOT_PAIRED` |
-| 电脑的实例 ID 或账本首行变了（重装、还原）。不写入任何东西；用户确认后调 `memorySyncResetPeer()`。如果是推送时电脑端报的，就提示用户到电脑的「手机配对」页处理 | `Gate` | `MEMSYNC_ORIGIN_CHANGED` |
+| **拉取时**手机发现电脑的实例 ID 或账本首行变了（重装、还原）。不写入任何东西；用户确认后调 `memorySyncResetPeer()`（界面上的「从头对一遍」只对这一种情况有效） | `Gate` | `MEMSYNC_ORIGIN_CHANGED` |
+| **推送时**电脑端认为这台手机的账本换了（电脑端回 409 `MEMSYNC_ORIGIN_CHANGED`，手机端改报这个 code 以示区分）。手机上调 `memorySyncResetPeer()` 没用，要提示用户到电脑的「手机配对 → 记忆同步」里点「重置这台手机的同步纪元」 | `Gate` | `MEMSYNC_DESKTOP_EPOCH` |
 | 收到的是自己发出的页 | `Gate` | `MEMSYNC_SELF_LOOP` |
 | 电脑端发现这台手机换了实例 ID | `Gate` | `MEMSYNC_INSTANCE_MISMATCH` |
 | 电脑端的页格式不对 | `Gate` | `MEMSYNC_BAD_PAGE` |
