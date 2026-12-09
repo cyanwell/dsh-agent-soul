@@ -155,9 +155,22 @@ fn is_single_instance_bypass_enabled(val: Option<&str>) -> bool {
 }
 
 /// 窗口标题匹配优先级：优先命中 `AgentSoul Native`，次选 `AgentSoul`（排除安装器/卸载窗）。
+///
+/// ★ FIX(tray-host-excluded)：必须排除托盘宿主窗口。
+///   托盘线程用 `CreateWindowExW(style = 0)` 建了一个标题为 `AgentSoulTrayHost` 的
+///   隐藏消息窗口（类名 `AgentSoulTrayHostClass`），它的标题同样含 "AgentSoul"，
+///   于是会命中下面第二档。而主窗口被 `hide_to_tray` 用 `ViewportCommand::Visible(false)`
+///   隐藏后 `IsWindowVisible == false`，两者并列在最低档（1），
+///   `EnumWindows` 谁先枚举到谁就胜出 —— 一旦托盘宿主胜出，
+///   `focus_current_process_native_window` 就会对它执行 `ShowWindow(SW_SHOW)`，
+///   屏幕上便弹出一个标题为 `AgentSoulTrayHost` 的空白窗口，主窗口依旧不出现。
 fn window_title_match_priority(title: &str, visible: bool) -> Option<u8> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
+        return None;
+    }
+    // ★ FIX(tray-host-excluded)：排除托盘宿主（隐藏消息窗，绝不能当主窗唤起）
+    if trimmed.contains("AgentSoulTrayHost") {
         return None;
     }
     if trimmed.contains("安装向导") || trimmed.contains("安装器") || trimmed.contains("卸载") {
@@ -316,6 +329,74 @@ pub fn focus_current_process_native_window() -> bool {
 
 #[cfg(not(windows))]
 pub fn focus_current_process_native_window() -> bool {
+    false
+}
+
+// ★ FIX(force-show-main)：直接按窗口标题精确命中主窗并 Win32 强制显示。
+//
+// 为什么需要它：`hide_to_tray` 用 `ViewportCommand::Visible(false)` 把主窗隐藏后，
+// 再发 `ViewportCommand::Visible(true)` 在实机上并不能把窗口唤回来（用户实测托盘
+// 左键单击 / 双击都无反应），说明隐藏态下 egui 的 viewport 命令链路没有真正执行到
+// winit 的 `set_visible(true)`。而 Win32 的 `ShowWindow` 不受此影响。
+//
+// 这里用标题前缀 `AgentSoul v` 精确匹配（主窗标题是 `AgentSoul v{APP_VERSION}`），
+// 天然排除 `AgentSoulTrayHost` —— 后者不含 " v"。
+#[cfg(windows)]
+pub fn force_show_main_window() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    struct FindMain {
+        self_pid: u32,
+        hit: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = &mut *(lparam as *mut FindMain);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != s.self_pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        if title.trim().starts_with("AgentSoul v") {
+            s.hit = hwnd;
+            return 0; // 找到主窗即停止枚举
+        }
+        1
+    }
+
+    let mut s = FindMain {
+        self_pid: std::process::id(),
+        hit: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), (&mut s as *mut FindMain) as LPARAM);
+        if s.hit.is_null() {
+            return false;
+        }
+        let _ = AllowSetForegroundWindow(s.self_pid);
+        let _ = ShowWindow(s.hit, SW_SHOW);
+        let _ = ShowWindow(s.hit, SW_RESTORE);
+        SetForegroundWindow(s.hit) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn force_show_main_window() -> bool {
     false
 }
 
@@ -905,6 +986,30 @@ fn enqueue_tray_action(action: TrayAction) {
     if let Ok(mut queue) = lock.lock() {
         queue.push_back(action);
     }
+
+    // ★ FIX(tray-direct-show)：主窗被 `ViewportCommand::Visible(false)` 隐藏后，
+    //   winit 不再投递窗口事件，eframe 的主循环停在 Wait —— 排队的 tray action
+    //   因此永远没人消费，点托盘自然毫无反应（实测 hwnd 一直 visible=false，
+    //   而手工 ShowWindow 立刻能把它变可见）。
+    //
+    //   所以在**托盘线程里**直接把主窗 ShowWindow 出来，不等主循环：
+    //   窗口一变可见，Windows 会补发 WM_SHOWWINDOW，winit 收到后主循环即被唤醒，
+    //   随后正常 drain 队列、把 hidden_to_tray 置回 false，UI 照常绘制。
+    if matches!(
+        action,
+        TrayAction::ToggleMainWindow
+            | TrayAction::FocusMainWindow
+            | TrayAction::OpenChat
+            | TrayAction::OpenStage
+            | TrayAction::OpenAurabot
+            | TrayAction::OpenThemeCenter
+            | TrayAction::CheckUpdate
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = force_show_main_window();
+        }
+    }
     if matches!(
         action,
         TrayAction::FocusMainWindow
@@ -998,7 +1103,11 @@ unsafe extern "system" fn tray_host_wnd_proc(
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+            // ★ FIX(tray-toggle-dedup)：只认 WM_LBUTTONUP，不再叠加 WM_LBUTTONDBLCLK。
+            //   原来两个事件都会 enqueue 一次 ToggleMainWindow —— 用户点快一点（被 Windows
+            //   判定成双击）就会连续收到两条：第一条 restore_from_tray 把窗口显出来，
+            //   第二条紧接着又 hide_to_tray 收回去，净效果就是「点了没反应」。
+            if ev == WM_LBUTTONUP {
                 enqueue_tray_action(TrayAction::ToggleMainWindow);
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_tray_context_menu(hwnd);

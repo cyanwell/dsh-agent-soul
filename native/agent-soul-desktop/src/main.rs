@@ -1114,6 +1114,12 @@ impl AgentSoulApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        // ★ FIX(force-show-main)：隐藏态下 egui 的 Visible(true) 在实机上不生效，
+        //   补一发 Win32 ShowWindow 兜底（按标题 `AgentSoul v` 精确命中主窗）。
+        #[cfg(windows)]
+        {
+            let _ = lifecycle::force_show_main_window();
+        }
         self.sync_tray_tooltip();
         if was_hidden {
             self.sync_realtime_now();
@@ -7131,11 +7137,15 @@ impl eframe::App for AgentSoulApp {
         for tray_action in self.tray_icon.drain_actions() {
             match tray_action {
                 TrayAction::ToggleMainWindow => {
-                    if self.hidden_to_tray || minimized_now || !main_focused_now {
-                        self.restore_from_tray(ctx);
-                    } else {
-                        self.hide_to_tray(ctx, true);
-                    }
+                    // ★ FIX(tray-click-always-show)：托盘左键点击的语义就是「我要看到窗口」，
+                    //   原实现是 toggle —— 依赖 hidden_to_tray / minimized / focused 三个状态，
+                    //   但窗口被 ViewportCommand::Visible(false) 隐藏后，egui 侧拿到的
+                    //   focused / minimized 会滞后，很容易被判成「已经在前台」，
+                    //   于是点一下反而走了 hide_to_tray，表现就是点击没反应。
+                    //   这里改成无条件唤起：点托盘 = 显示并置顶主窗。
+                    //   （要收进托盘仍可用 X 按钮、右上角 ··· 菜单或托盘右键菜单，能力不丢。）
+                    let _ = (minimized_now, main_focused_now);
+                    self.restore_from_tray(ctx);
                 }
                 TrayAction::FocusMainWindow => {
                     self.restore_from_tray(ctx);
