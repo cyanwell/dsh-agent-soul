@@ -154,6 +154,15 @@ class UiMockDesktop(
         memLastRow.remove(sourceOf(phoneInstanceId, ""))
     }
 
+    /**
+     * 模拟电脑记下的这台手机的纪元和手机现在的对不上（比如手机从备份还原过）：之后这台手机推来的页回 409
+     * MEMSYNC_ORIGIN_CHANGED（手机端报 MEMSYNC_DESKTOP_EPOCH），直到 [resetEpoch]。
+     */
+    @Synchronized
+    fun forgePhoneEpoch(phoneInstanceId: String, firstRowHash: String = "e".repeat(64)) {
+        memEpochs[phoneInstanceId] = firstRowHash
+    }
+
     /** 模拟电脑重装：实例 ID 换了，账本也换了（第一行不同，第 3 行内容和以前一样），收到过的记录都没了。 */
     @Synchronized
     fun reinstall(firstText: String = "重装后电脑上的第一条事实：周四上午开会（$tag）") {

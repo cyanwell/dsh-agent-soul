@@ -42,14 +42,20 @@ data class SyncReportView(
 )
 
 /**
- * 给人看的失败原因。[originChanged]：电脑重装过或账本被换了，这次什么都没写，要用户确认后才能继续，**不自动重试**。
- * [needsDesktopSetting]：电脑端没开记忆同步或不允许这个方向。[needsLink]：还没连接电脑。
+ * 给人看的失败原因。
+ * - [originChanged]：拉取时手机发现电脑重装过或账本被换了（MEMSYNC_ORIGIN_CHANGED）。这次什么都没写，**不自动重试**；
+ *   用户确认后在手机上「从头对一遍」。
+ * - [desktopEpoch]：推送时电脑认为这台手机的账本换了（MEMSYNC_DESKTOP_EPOCH）。手机上没法替电脑确认，
+ *   要用户到电脑「手机配对 → 记忆同步」里重置这台手机的同步纪元；手机上的「从头对一遍」对它没用。
+ * - [needsDesktopSetting]：电脑端没开记忆同步或不允许这个方向。
+ * - [needsLink]：还没连接电脑。
  */
 class MemorySyncException(
     message: String,
     val originChanged: Boolean = false,
     val needsDesktopSetting: Boolean = false,
     val needsLink: Boolean = false,
+    val desktopEpoch: Boolean = false,
 ) : Exception(message)
 
 interface MemorySyncApi {

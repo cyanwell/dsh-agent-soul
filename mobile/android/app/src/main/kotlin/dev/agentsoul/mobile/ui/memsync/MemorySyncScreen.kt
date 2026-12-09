@@ -207,16 +207,33 @@ fun MemorySyncScreen(onOpenLink: () -> Unit = {}, vm: MemorySyncVm = viewModel()
     err?.let { e ->
         AlertDialog(
             onDismissRequest = { vm.dismissError() },
-            title = { Text(if (e.originChanged) "电脑那边变了" else "没能同步") },
+            title = {
+                Text(
+                    when {
+                        e.originChanged -> "电脑那边变了"
+                        e.desktopEpoch -> "电脑认为这台手机变了"
+                        else -> "没能同步"
+                    },
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
                     Text(e.message ?: "", modifier = Modifier.testTag("memsync_error"))
                     if (e.originChanged) {
                         Text("这次什么都没写，不会自动重试。", style = Soul.type.caption)
                         Text(
-                            "如果确实是电脑重装过、或者换了账本，可以「从头对一遍」：清掉手机记下的旧电脑记录，下次从头拉，" +
-                                "已经有的内容会自动跳过，不会重复。如果提示来自电脑那边（推送时），请到电脑的「设置 → 手机配对」页处理。",
+                            "如果确实是电脑重装过、或者从备份还原过，可以「从头对一遍」：清掉手机记下的旧电脑记录，下次从头拉，" +
+                                "已经有的内容会自动跳过，不会重复。",
                             style = Soul.type.caption,
+                        )
+                    }
+                    if (e.desktopEpoch) {
+                        // 推送时电脑端拦下的：只能在电脑上确认，手机上的「从头对一遍」管不到
+                        Text("这次没有推送任何东西，不会自动重试。", style = Soul.type.caption)
+                        Text(
+                            "请在电脑上打开「设置 → 手机配对 → 记忆同步」，点「重置这台手机的同步纪元」，再回来同步。",
+                            style = Soul.type.caption,
+                            modifier = Modifier.testTag("memsync_desktop_epoch_hint"),
                         )
                     }
                 }
