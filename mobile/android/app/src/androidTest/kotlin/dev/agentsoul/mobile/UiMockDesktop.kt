@@ -23,7 +23,13 @@ import kotlin.concurrent.thread
  *   `android-port/parity/记忆同步协议.md`（agent-soul-memsync/v1）和电脑端 src/chat/memsync*.mjs，见下面「记忆同步」一段。
  * [revoke] 之后一律 401（模拟电脑端撤销了这台手机）。
  */
-class UiMockDesktop(val code: String = "123456") : Closeable {
+class UiMockDesktop(
+    val code: String = "123456",
+    /** 电脑的实例 ID（32 位小写十六进制）。 */
+    instanceId: String = "0123456789abcdef0123456789abcdef",
+    /** 这一台模拟电脑的记号（6 个小写字母）：账本内容都带上它，同一台手机上反复跑也不会被当成已有的内容。 */
+    val tag: String = (1..6).map { ('a'..'z').random() }.joinToString(""),
+) : Closeable {
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
     val port: Int = server.localPort
     val address: String get() = "127.0.0.1:$port"
@@ -53,8 +59,10 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
     // —— 记忆同步（agent-soul-memsync/v1）——
     // 电脑端的账本在 [memRows]；手机推来的行收在 [memReceived]（导入行，不再出站）。
     // 导出照协议第 3 节过滤：只出 fact / gain / loss / shelved，受众 self / owner / public 且场景 direct / system；
-    // 带密钥的行（[MemRow.secret]）只在 skipped 里报 SECRET，不发原文。导入照第 4 节逐行校验 hash、按 (来源, row) 和
-    // (type, text) 去重；纪元（首行指纹）对不上回 409 MEMSYNC_ORIGIN_CHANGED。
+    // 带密钥的行（[MemRow.secret]）只在 skipped 里报 SECRET，不发原文。导入照第 4 节逐行校验 hash，
+    // 按 (来源, row) 和 (type, text) 去重；纪元（首行指纹）对不上回 409 MEMSYNC_ORIGIN_CHANGED。
+    // 来源带纪元（协议修订）：sync:<实例 ID>#<首行指纹前 12 位>。同一实例换了账本就是另一个来源，
+    // 行号相同不再算重复；跨纪元的真重复交给 DUP_CONTENT。
 
     /** 电脑端 memorySync.accept：off / pull / push / both，默认 off（同电脑端）。pull = 手机从电脑拉，push = 手机推给电脑。 */
     @Volatile var memAccept = "off"
@@ -62,8 +70,8 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
     /** 电脑名（origin.label）：手机上显示成「来自 测试电脑」。 */
     val memLabel = "测试电脑"
 
-    /** 电脑的实例 ID（32 位小写十六进制）。[reinstall] 会换掉。 */
-    @Volatile var memInstanceId = "0123456789abcdef0123456789abcdef"
+    /** 电脑的实例 ID（32 位小写十六进制）。[reinstall] 会换掉，[replaceLedger] 不换。 */
+    @Volatile var memInstanceId = instanceId
         private set
 
     /** 电脑账本里本机写的一行。[secret]：这一行带密钥，导出时只报 SECRET。 */
@@ -81,16 +89,16 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
     )
 
     @Volatile var memRows: List<MemRow> = listOf(
-        MemRow(1, "2026-12-09T09:00:00+08:00", "fact", "电脑上记下的事实：周三之前交周报"),
-        MemRow(2, "2026-12-09T09:05:00+08:00", "lead", "电脑上的主导：先把报告写完"), // 类型不在同步范围
-        MemRow(3, "2026-12-09T09:10:00+08:00", "gain", "电脑上的得：报告提前一天写完了", ref = "墨:1", feel = "踏实"),
-        MemRow(4, "2026-12-09T09:15:00+08:00", "fact", "电脑上一条带密钥的记录", secret = true), // 只报 SECRET
-        MemRow(5, "2026-12-09T09:20:00+08:00", "fact", "群里说过的一句", scene = "group"), // 场景不在白名单
+        MemRow(1, "2026-12-09T09:00:00+08:00", "fact", "电脑上记下的事实：周三之前交周报（$tag）"),
+        MemRow(2, "2026-12-09T09:05:00+08:00", "lead", "电脑上的主导：先把报告写完（$tag）"), // 类型不在同步范围
+        MemRow(3, "2026-12-09T09:10:00+08:00", "gain", "电脑上的得：报告提前一天写完了（$tag）", ref = "墨:1", feel = "踏实"),
+        MemRow(4, "2026-12-09T09:15:00+08:00", "fact", "电脑上一条带密钥的记录（$tag）", secret = true), // 只报 SECRET
+        MemRow(5, "2026-12-09T09:20:00+08:00", "fact", "群里说过的一句（$tag）", scene = "group"), // 场景不在白名单
     )
         private set
 
-    /** 电脑收下的、手机推来的一行。 */
-    data class Received(val instanceId: String, val row: Long, val type: String, val text: String, val kind: String, val label: String?)
+    /** 电脑收下的、手机推来的一行。[source]：`<实例 ID>#<首行指纹前 12 位>`（带纪元的来源）。 */
+    data class Received(val instanceId: String, val source: String, val row: Long, val type: String, val text: String, val kind: String, val label: String?)
 
     val memReceived = ConcurrentLinkedQueue<Received>()
 
@@ -102,7 +110,7 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
 
     private val memPagesSeen = HashSet<String>()
     private val memEpochs = HashMap<String, String>() // 手机实例 → 第一次见到的 firstRowHash
-    private val memLastRow = HashMap<String, Long>()
+    private val memLastRow = HashMap<String, Long>() // 带纪元的来源 → 收到的最大行号
     private var memBound: String? = null // 这台配对设备第一次推送用的手机实例
 
     // 放在所有字段之后：监听线程启动前，上面的字段都已经初始化好
@@ -121,9 +129,18 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
         }
     }
 
+    /**
+     * 模拟电脑从备份还原：实例 ID 不变（实例 ID 不进方舟），账本换成 [rows]，首行指纹跟着变。
+     * 电脑端收到过的推送记录保留。
+     */
+    @Synchronized
+    fun replaceLedger(rows: List<MemRow>) {
+        memRows = rows
+    }
+
     /** 模拟电脑重装：实例 ID 换了，账本也换了（第一行不同，第 3 行内容和以前一样），收到过的记录都没了。 */
     @Synchronized
-    fun reinstall(firstText: String = "重装后电脑上的第一条事实：周四上午开会") {
+    fun reinstall(firstText: String = "重装后电脑上的第一条事实：周四上午开会（$tag）") {
         memInstanceId = "fedcba9876543210fedcba9876543210"
         memRows = memRows.map { if (it.row == 1L) it.copy(t = "2026-12-09T11:00:00+08:00", text = firstText) else it }
         memReceived.clear()
@@ -141,15 +158,21 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
 
     private fun originJson() = JSONObject().put("instanceId", memInstanceId).put("kind", "desktop").put("label", memLabel).put("firstRowHash", firstRowHash())
 
+    /** 带纪元的来源：`<实例 ID>#<首行指纹前 12 位>`。 */
+    private fun sourceOf(instanceId: String, firstRowHash: String) = "$instanceId#${firstRowHash.take(12)}"
+
     @Synchronized
     private fun memStatus(instance: String?): Pair<Int, JSONObject> {
         val id = instance.orEmpty()
-        val got = memReceived.filter { it.instanceId == id }
-        val received: Any = if (got.isEmpty() && !memEpochs.containsKey(id)) {
+        val epoch = memEpochs[id]
+        // 推送游标按纪元：只算当前纪元收到的
+        val source = epoch?.let { sourceOf(id, it) }
+        val got = memReceived.filter { it.source == source }
+        val received: Any = if (epoch == null) {
             JSONObject.NULL
         } else {
-            JSONObject().put("lastRow", maxOf(memLastRow[id] ?: 0L, got.maxOfOrNull { it.row } ?: 0L)).put("rows", got.size)
-                .put("firstRowHash", memEpochs[id] ?: JSONObject.NULL)
+            JSONObject().put("lastRow", maxOf(memLastRow[source] ?: 0L, got.maxOfOrNull { it.row } ?: 0L)).put("rows", got.size)
+                .put("firstRowHash", epoch)
         }
         return 200 to JSONObject().put("ok", true).put("format", MEMSYNC_FORMAT).put("instanceId", memInstanceId).put("label", memLabel)
             .put("accept", memAccept).put("firstRowHash", firstRowHash()).put("received", received)
@@ -207,6 +230,7 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
             return memFail(409, "MEMSYNC_ORIGIN_CHANGED", "手机的账本像是被替换过（首行指纹变了），没有写入任何东西。")
         }
         memBound = id
+        val source = sourceOf(id, frh)
         val list = (0 until rows.length()).map { rows.getJSONObject(it) }.sortedBy { it.optLong("row") }
         val maxRow = list.maxOfOrNull { it.optLong("row") } ?: 0L
         val lastRow = if (maxRow > 0) maxRow else page.optLong("next")
@@ -228,19 +252,19 @@ class UiMockDesktop(val code: String = "123456") : Closeable {
                     memHashMismatch.add(row)
                     "HASH_MISMATCH"
                 }
-                memReceived.any { it.instanceId == id && it.row == row } -> "DUP"
+                memReceived.any { it.source == source && it.row == row } -> "DUP"
                 memReceived.any { it.type == type && it.text == text } -> "DUP_CONTENT"
                 else -> null
             }
             if (reason != null) {
                 skipped.put(JSONObject().put("row", row).put("reason", reason))
             } else {
-                memReceived.add(Received(id, row, type, text, strOrNull(origin, "kind") ?: "mobile", strOrNull(origin, "label")))
+                memReceived.add(Received(id, source, row, type, text, strOrNull(origin, "kind") ?: "mobile", strOrNull(origin, "label")))
                 imported++
             }
         }
         memEpochs.putIfAbsent(id, frh)
-        memLastRow[id] = maxOf(memLastRow[id] ?: 0L, lastRow, page.optLong("next"))
+        memLastRow[source] = maxOf(memLastRow[source] ?: 0L, lastRow, page.optLong("next"))
         return 200 to JSONObject().put("ok", true).put("imported", imported).put("skipped", skipped).put("lastRow", lastRow).put("replayed", false)
     }
 
