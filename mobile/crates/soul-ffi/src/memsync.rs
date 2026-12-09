@@ -146,6 +146,18 @@ fn link_err(e: soul_llm::link::LinkError) -> SoulError {
     }
 }
 
+/// 推送时电脑端回的 409 `MEMSYNC_ORIGIN_CHANGED`（电脑认为这台手机的账本换了）改报 `MEMSYNC_DESKTOP_EPOCH`：
+/// 处理方式和拉取时手机自己发现的相反——要到电脑的「手机配对」页重置纪元，手机上 `memorySyncResetPeer` 没用。
+fn push_err(e: soul_llm::link::LinkError) -> SoulError {
+    match link_err(e) {
+        SoulError::Gate { code, detail } if code == "MEMSYNC_ORIGIN_CHANGED" => gate(
+            "MEMSYNC_DESKTOP_EPOCH",
+            format!("电脑端认为这台手机的账本换了（{detail}）。到电脑的「手机配对 → 记忆同步」里点「重置这台手机的同步纪元」，手机上「从头对一遍」没用"),
+        ),
+        other => other,
+    }
+}
+
 fn now_iso() -> String {
     soul_core::clock::now_local_iso()
 }
@@ -400,7 +412,7 @@ impl Job {
                 report.skipped.extend(skips(&page.skipped));
                 if !page.rows.is_empty() {
                     let body = serde_json::to_vec(&page).map_err(|e| SoulError::internal(e.to_string()))?;
-                    let v = self.link.memory_import(&self.token, body, &cancel).await.map_err(link_err)?;
+                    let v = self.link.memory_import(&self.token, body, &cancel).await.map_err(push_err)?;
                     let imported = v.get("imported").and_then(Value::as_u64).unwrap_or(0);
                     if let Some(sk) = v.get("skipped").and_then(|x| serde_json::from_value::<Vec<ms::SyncSkip>>(x.clone()).ok()) {
                         report.skipped.extend(skips(&sk));
