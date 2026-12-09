@@ -80,7 +80,7 @@ fun StageScreen(vm: StageVm = viewModel()) {
     val p = Soul.palette
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(SoulSpacing.pageMargin),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.gutter),
     ) {
         StageSlot(Modifier.fillMaxWidth().aspectRatio(3f / 4f).heightIn(max = 520.dp), p)
         ErrorLine(err) { vm.dismissError() }
@@ -141,7 +141,7 @@ private fun Telemetry(t: StageTelemetry, doctor: DoctorReport?) {
 
 @Composable
 private fun Reading(label: String, value: String, color: Color) {
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
         Dot(color)
         Text(label, style = Soul.type.caption, modifier = Modifier.weight(0.38f))
         Text(value, style = Soul.type.body, modifier = Modifier.weight(0.62f))

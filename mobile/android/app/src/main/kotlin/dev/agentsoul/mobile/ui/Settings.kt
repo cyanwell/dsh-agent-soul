@@ -1,5 +1,7 @@
 package dev.agentsoul.mobile.ui
 
+import dev.agentsoul.mobile.ui.theme.SoulSpacing
+
 import android.app.Application
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -64,7 +66,7 @@ private fun AppearanceSummary(onOpen: () -> Unit) {
     val prefs by ThemePrefs.get(ctx).state.collectAsStateWithLifecycle()
     val p = Soul.palette
     SoulCard(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp).testTag("open_appearance"),
+        Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter, vertical = 5.dp).testTag("open_appearance"),
         accentBar = p.accentPrimary,
         onClick = onOpen,
     ) {
@@ -149,7 +151,7 @@ class SettingsVm(app: Application) : EngineVm(app) {
 
 @Composable
 private fun Section(title: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    SoulCard(modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), padding = if (title.isBlank()) 6.dp else dev.agentsoul.mobile.ui.theme.SoulSpacing.cardPadding) {
+    SoulCard(modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter, vertical = 5.dp), padding = if (title.isBlank()) 6.dp else dev.agentsoul.mobile.ui.theme.SoulSpacing.cardPadding) {
         if (title.isNotBlank()) CardTitle(title)
         content()
     }
@@ -164,7 +166,7 @@ private fun EntryRow(title: String, subtitle: String, tag: String, onClick: () -
             .fillMaxWidth()
             .heightIn(min = 56.dp)
             .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 8.dp)
+            .padding(horizontal = SoulSpacing.xs, vertical = SoulSpacing.m)
             .testTag(tag),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -178,7 +180,7 @@ private fun EntryRow(title: String, subtitle: String, tag: String, onClick: () -
 
 @Composable
 private fun GroupLabel(text: String) {
-    Text(text, style = Soul.type.micro.copy(color = Soul.palette.accentPrimary, fontWeight = FontWeight.Bold), modifier = Modifier.padding(start = 20.dp, top = 12.dp, bottom = 2.dp))
+    Text(text, style = Soul.type.micro.copy(color = Soul.palette.accentPrimary, fontWeight = FontWeight.Bold), modifier = Modifier.padding(start = 20.dp, top = SoulSpacing.gutter, bottom = 2.dp))
 }
 
 /**
@@ -202,11 +204,11 @@ fun SettingsScreen(
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp)) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = SoulSpacing.l)) {
         PageHeader("设置", "模型、外观、灵魂机制与导出")
         AppearanceSummary(onOpenAppearance)
         ErrorLine(err) { vm.dismissError() }
-        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.s)) }
 
         GroupLabel("模型")
         Section("") {
@@ -262,9 +264,9 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("soul_page")) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = SoulSpacing.m).testTag("soul_page")) {
         ErrorLine(err) { vm.dismissError() }
-        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.s)) }
         auto?.let { a ->
             Section("自主思考（后台定时，默认关闭）") {
                 var enabled by rememberSaveable(a.enabled) { mutableStateOf(a.enabled) }
@@ -318,9 +320,9 @@ fun ArkScreen(vm: SettingsVm = viewModel()) {
         val r = export
         if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("ark_page")) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = SoulSpacing.m).testTag("ark_page")) {
         ErrorLine(err) { vm.dismissError() }
-        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) }
+        notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.s)) }
         Section("导出（经系统文件选择器保存）") {
             Text("只打包书房、账本、会话、hub、事件层；config/（密钥）永不出包。扫到任何密钥会整个拦下。", style = Soul.type.caption)
             Button(onClick = { vm.export() }, modifier = Modifier.testTag("export_button")) { Text("导出") }
@@ -344,7 +346,7 @@ fun AboutScreen(vm: SettingsVm = viewModel()) {
     val caps by vm.caps.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.refresh() }
     val p = Soul.palette
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 8.dp).testTag("about_page")) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = SoulSpacing.m).testTag("about_page")) {
         Section("版本") {
             Text("AgentSoul 手机端 ${dev.agentsoul.mobile.BuildConfig.VERSION_NAME}" + if (dev.agentsoul.mobile.BuildConfig.DEBUG) "（调试版）" else "", style = Soul.type.body)
         }

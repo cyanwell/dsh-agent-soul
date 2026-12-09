@@ -1,5 +1,7 @@
 package dev.agentsoul.mobile.ui.providers
 
+import dev.agentsoul.mobile.ui.theme.SoulSpacing
+
 import android.app.Application
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
@@ -218,8 +220,8 @@ private fun keyLabel(p: ProviderView): String = when (p.keyState) {
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth(), padding = 0.dp) {
+        Column(Modifier.padding(SoulSpacing.gutter), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             content()
         }
@@ -238,8 +240,8 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
     val current = ui.providers.firstOrNull { it.id == ui.selected }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.m),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemX),
     ) {
         Text("供应商与密钥", style = MaterialTheme.typography.titleLarge)
         ReadinessLine(ui)
@@ -332,9 +334,9 @@ private fun ProviderGrid(
 ) {
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth().testTag("providers_grid")) {
         val cols = if (maxWidth >= 560.dp) 3 else 2
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             list.chunked(cols).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                     row.forEach { p ->
                         ProviderCard(p, selected = p.id == selected, onPick = onPick, onEdit = onEdit, onDelete = onDelete, modifier = Modifier.weight(1f))
                     }
@@ -366,7 +368,7 @@ private fun ProviderCard(
             .background(if (selected) dev.agentsoul.mobile.ui.theme.mix(pal.surface2, accent, 0.16f) else pal.surface2)
             .border(if (selected) 1.5.dp else pal.borderWidth.dp, if (selected) accent else pal.hairline, shape)
             .clickable(enabled = enabled) { onPick(p.id) }
-            .padding(10.dp)
+            .padding(SoulSpacing.itemX)
             .testTag(if (p.preset) "builtin_item_${p.id}" else "custom_item_${p.id}"),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -389,7 +391,7 @@ private fun ProviderCard(
             ),
         )
         if (p.custom) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
                 TextButton(onClick = { onEdit(p) }) { Text("编辑", style = t.caption) }
                 TextButton(onClick = { onDelete(p) }, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除", style = t.caption.copy(color = pal.err)) }
             }
@@ -415,7 +417,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 label = { Text(if (p.keyState == KeyState.STORED) "API Key（已保存；重新填会覆盖）" else "API Key（只存加密后的密文）") },
                 modifier = Modifier.fillMaxWidth().testTag("provider_key"),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                 Button(
                     onClick = {
                         vm.saveKey(p.id, key.text.toString())
@@ -429,7 +431,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Button(onClick = { vm.test(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_test")) { Text("测试连接") }
             OutlinedButton(onClick = { vm.probe(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_probe")) { Text("探测模型") }
         }
@@ -450,7 +452,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
         shown.forEach { m ->
             val using = ui.readiness?.let { it.provider == p.id && it.model == m } == true
             Row(
-                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = 6.dp).testTag("provider_model_$m"),
+                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = SoulSpacing.s).testTag("provider_model_$m"),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -483,7 +485,7 @@ private fun CustomDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (d.editing) "编辑自定义供应商" else "添加自定义供应商") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
                 Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = d.name,
