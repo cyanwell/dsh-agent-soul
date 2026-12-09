@@ -104,8 +104,44 @@ sealed interface ChatItem {
 fun shownFrame(f: FrameView): Boolean = when (f.kind) {
     "user", "tool_call", "tool_result", "error" -> true
     "assistant" -> f.text.isNotBlank()
-    "event" -> f.subKind == "step-limit" || f.subKind == "loop-repeat-break"
+    // 换气（UI-CONTRACT §1.11）：压缩后写一个检查点 summary 帧和一行 event
+    "summary" -> f.subKind == "native-checkpoint"
+    "event" -> f.subKind == "step-limit" || f.subKind == "loop-repeat-break" || f.subKind == "huanqi-native-compact"
     else -> false
+}
+
+/** 换气检查点卡：默认折叠，标题「检查点 · 上下文换气整理（N 字）」，展开看正文。 */
+@Composable
+fun CheckpointCard(f: FrameView) {
+    val p = Soul.palette
+    var open by rememberSaveable("cp${f.seq}") { mutableStateOf(false) }
+    val rot by animateFloatAsState(if (open) 90f else 0f, soulSpec(SoulSpring.SnappyTab), label = "chev")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .height(IntrinsicSize.Min)
+            .clip(RoundedCornerShape(if (p.chamfer != null) 2.dp else 10.dp))
+            .background(mix(p.surface1, p.accentHighlight, if (p.isLight) 0.05f else 0.08f))
+            .testTag("checkpoint_card"),
+    ) {
+        Box(Modifier.width(3.dp).fillMaxHeight().background(p.accentHighlight))
+        Column(Modifier.weight(1f)) {
+            Row(
+                Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(SoulIcons.ChevronRight, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(16.dp).rotate(rot))
+                Text("检查点 · 上下文换气整理（${f.text.length} 字）", style = Soul.type.caption.copy(color = p.textPrimary), modifier = Modifier.weight(1f))
+                Text(hm(f.t), style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace))
+            }
+            val motion = Soul.motion
+            AnimatedVisibility(open, enter = expandVertically(motionTween(motion, 160)), exit = shrinkVertically(motionTween(motion, 160))) {
+                Text(f.text, style = Soul.type.caption.copy(color = p.textSecondary), modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp))
+            }
+        }
+    }
 }
 
 /** 把帧序列分成「单条」和「工具组」：一串连续的 tool_call / tool_result 合成一组，结果按工具名配给最近一个还没结果的调用。 */

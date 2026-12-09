@@ -107,9 +107,13 @@ class UiChatModelTest {
                 f(9, "tool_call", "{x}", "ask_user"),
                 f(10, "event", "到上限", sub = "step-limit"),
                 f(11, "event", "别的", sub = "other"),
+                // 换气（§1.11）：检查点 summary 帧和一行 event 要显示；别的 summary 不显示
+                f(12, "summary", "检查点正文", sub = "native-checkpoint"),
+                f(13, "event", "整理了 40 帧", sub = "huanqi-native-compact"),
+                f(14, "summary", "旧式摘要", sub = "other"),
             ),
         )
-        assertEquals(listOf("f2", "t3", "f8", "t9", "f10"), items.map { it.key })
+        assertEquals(listOf("f2", "t3", "f8", "t9", "f10", "f12", "f13"), items.map { it.key })
         val g = items[1] as ChatItem.Tools
         assertEquals(listOf("echo_search", "tool_log_read"), g.calls.map { it.name })
         assertEquals(listOf("找到 3 条", "日志"), g.calls.map { it.result })

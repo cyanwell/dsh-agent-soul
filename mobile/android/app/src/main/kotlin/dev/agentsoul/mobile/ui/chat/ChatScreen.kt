@@ -427,14 +427,16 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
         }
         "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, onQuote = onQuote)
         "error" -> NoticeCard("出错了", f.text, NoticeKind.Error)
+        "summary" -> CheckpointCard(f)
         "event" -> NoticeCard(
             when (f.subKind) {
                 "step-limit" -> "步数到了本轮上限"
                 "loop-repeat-break" -> "检测到重复调用，已熔断"
+                "huanqi-native-compact" -> "上下文换气整理"
                 else -> f.subKind ?: "事件"
             },
             f.text,
-            NoticeKind.Warn,
+            if (f.subKind == "huanqi-native-compact") NoticeKind.Info else NoticeKind.Warn,
         )
         else -> Text(f.text, style = Soul.type.caption, modifier = Modifier.padding(horizontal = 12.dp))
     }
