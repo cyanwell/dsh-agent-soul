@@ -19,6 +19,7 @@
 //! 每行带 crc 和上一行的哈希（仓库靠 SQLite 触发器保证只追加）。
 
 mod store;
+mod sync;
 
 use std::fs;
 use std::io;
@@ -36,6 +37,7 @@ use crate::redact::redact_before_persist;
 
 pub use store::{SEGMENT_SEAL_BYTES, ZERO_HASH, sha256_hex};
 use store::{Manifest, SegmentStore};
+pub use sync::{SyncPlan, parse_sync_page};
 
 /// 八种类型（与 SQLite 的 CHECK 约束一致）。
 pub const TYPES: [&str; 8] = ["lead", "promise", "fact", "shelved", "gain", "loss", "persona", "container"];
@@ -214,6 +216,9 @@ impl Ledger {
                 ledger.recovered.push("活动段超过 64KB 但未封存，已补封存".into());
             }
             ledger.load_batches()?;
+        } else if !writable && ledger.read_only.is_none() {
+            // 整体只读：批次凭据只读进内存（导入行的来源标签、同步预演的去重要用），不补终态、不写盘
+            ledger.batches = ledger.read_batches_lenient();
         }
         Ok(ledger)
     }
@@ -273,6 +278,13 @@ impl Ledger {
 
     pub fn batches(&self) -> &[ImportBatch] {
         &self.batches
+    }
+
+    /// 导入行如果来自记忆同步，返回来源的实例 ID（批次 `source_path = sync:<实例 ID>#<纪元>`，取 `#` 之前）；
+    /// 本机行和其他导入行返回 `None`。
+    pub fn sync_source(&self, e: &LedgerEntry) -> Option<&str> {
+        let id = e.import_batch_id?;
+        crate::memsync::source_instance(&self.batches.iter().find(|b| b.batch_id == id)?.source_path)
     }
 
     // —— 写 ——
@@ -554,6 +566,25 @@ impl Ledger {
         Ok(())
     }
 
+    /// 只读打开时用：能解析的批次凭据都读进来，坏行跳过（不改只读原因，也不补终态）。
+    fn read_batches_lenient(&self) -> Vec<ImportBatch> {
+        let text = fs::read_to_string(&self.batches_path).unwrap_or_default();
+        text.lines().filter_map(|l| serde_json::from_str::<ImportBatch>(l).ok()).collect()
+    }
+
+    /// 两阶段落一个导入批次：先记 pending，再原子写行，最后记 done。`rows` 已经过触发器校验。
+    fn commit_batch(&mut self, batch: ImportBatch, rows: Vec<LedgerEntry>) -> Result<Vec<LedgerEntry>, LedgerError> {
+        let mut records = self.batches.clone();
+        records.push(batch.clone());
+        self.write_batches(&records).map_err(|e| err("STORE_WRITE_FAILED", e.to_string()))?;
+        self.batches = records.clone();
+        let written = self.write_entries(rows)?;
+        records.push(ImportBatch { state: "done".into(), ..batch });
+        self.write_batches(&records).map_err(|e| err("STORE_WRITE_FAILED", e.to_string()))?;
+        self.batches = records;
+        Ok(written)
+    }
+
     fn write_batches(&self, records: &[ImportBatch]) -> io::Result<()> {
         let mut out = String::new();
         for r in records {
@@ -666,14 +697,7 @@ impl Ledger {
             importer: importer.trim().into(),
         };
         // 两阶段：pending → 行 → done
-        let mut records = self.batches.clone();
-        records.push(batch.clone());
-        self.write_batches(&records).map_err(|e| err("STORE_WRITE_FAILED", e.to_string()))?;
-        self.batches = records.clone();
-        let written = self.write_entries(rows)?;
-        records.push(ImportBatch { state: "done".into(), ..batch.clone() });
-        self.write_batches(&records).map_err(|e| err("STORE_WRITE_FAILED", e.to_string()))?;
-        self.batches = records;
+        let written = self.commit_batch(batch, rows)?;
         Ok(ImportReport {
             batch_id,
             already_migrated: false,

@@ -30,7 +30,7 @@ fn feedback_draft_scrubs_and_builds_prefill_url() {
     assert!(d.blocked_secrets >= 1 && d.redacted_privacy >= 2, "{d:?}");
     assert!(d.verified_clean && !d.truncated);
     let diag = d.diagnostics_markdown.clone().unwrap();
-    assert!(diag.contains("FFI 14") && diag.contains("host-test") && diag.contains("deepseek-official"), "{diag}");
+    assert!(diag.contains(&format!("FFI {FFI_API_VERSION}")) && diag.contains("host-test") && diag.contains("deepseek-official"), "{diag}");
     assert!(!diag.contains("api.deepseek.com"), "诊断里不放供应商地址：{diag}");
     assert!(d.body.contains("诊断信息"), "勾选诊断时接在正文后面");
     let url = d.prefill_url.unwrap();

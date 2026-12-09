@@ -30,6 +30,7 @@ pub mod install_marker;
 pub mod layers;
 pub mod ledger;
 pub mod manifest;
+pub mod memsync;
 pub mod ops;
 pub mod paths;
 pub mod placeholder;

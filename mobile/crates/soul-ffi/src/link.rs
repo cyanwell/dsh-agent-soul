@@ -138,7 +138,7 @@ fn now_iso() -> String {
     soul_core::clock::now_local_iso()
 }
 
-fn map_err(e: LinkError) -> SoulError {
+pub(crate) fn map_err(e: LinkError) -> SoulError {
     match e {
         LinkError::Invalid { code, field, detail } => SoulError::invalid(code, field, detail),
         LinkError::Gate { code, detail } => SoulError::Gate { code: code.into(), detail },
@@ -180,8 +180,15 @@ fn token(inner: &Inner) -> Result<Zeroizing<String>, SoulError> {
     }
 }
 
+/// 已配对的传输和凭证（记忆同步复用）：没配对报 `LINK_NOT_PAIRED`，凭证没有或解不开报 `LINK_UNPAIRED`。
+pub(crate) fn connect(inner: &Inner) -> Result<(Box<dyn DesktopLink>, Zeroizing<String>), SoulError> {
+    let f = load(inner);
+    let link = transport(inner, &f)?;
+    Ok((link, token(inner)?))
+}
+
 /// 记一次结果：成功记时间；失败记原因；被电脑端撤销就标「要重配」（能写盘就顺手落盘）。
-fn note<T>(inner: &Inner, r: &Result<T, SoulError>) {
+pub(crate) fn note<T>(inner: &Inner, r: &Result<T, SoulError>) {
     let mut s = rt(inner);
     match r {
         Ok(_) => {

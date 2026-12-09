@@ -47,6 +47,9 @@ pub const RULES: &[Rule] = &[
     r("config/app.json", Authority, Some(Ops)),
     r("config/providers.json", Authority, Some(Ops)),
     r("config/secrets.bin", Authority, Some(Ops)),
+    // 记忆同步（FFI 15）：本机实例 ID（只写一次）与同步状态；都在 config/ 下，不进导出包
+    r("config/instance.json", Authority, Some(Ops)),
+    r("config/memsync.json", Authority, Some(Ops)),
     // Ⅰ ECHO：账本、会话、热记忆、续接
     r("ledger/02-墨/seg-*.jsonl", Authority, Some(Echo)),
     r("ledger/02-墨/MANIFEST.json", Authority, Some(Echo)),
