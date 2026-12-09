@@ -114,6 +114,13 @@ export const DEFAULTS = {
       alert: 0.60,
       emergency: 0.80,
     },
+    checkpoint: {
+      format: 'thread-timeline-v1',
+      modelFill: true,             // 同步调用模型填写时间轴语义，超时自动退回规则版
+      timeoutMs: 25000,
+      keepRelational: true,        // 保留互动/情绪类陪伴事件（用户可在设置页开关）
+      gapMs: 7200000,              // 2 小时时间轴空档分隔线
+    },
   },
 
   // 人格层：指向书房或任意 markdown

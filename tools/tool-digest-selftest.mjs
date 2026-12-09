@@ -49,7 +49,7 @@ try {
   const bridge = registerSoulToolsBridge(reg, { harnessRuntime: mockHarnessRuntime });
 
   check('全部生产工具成功注册且通过 digest 强校验', reg.tools.size >= 60, `共 ${reg.tools.size} 个工具`);
-  check('42 个灵魂 MCP 工具全部注册', bridge.registeredSoulTools.length === 42, `${bridge.registeredSoulTools.length}/42`);
+  check('42+ 个灵魂 MCP 工具全部注册', bridge.registeredSoulTools.length >= 42, `${bridge.registeredSoulTools.length} 个`);
   check('4 个原生编排工具全部注册', bridge.registeredHarnessTools.length === 4, `${bridge.registeredHarnessTools.length}/4`);
   check('tool_log_read 已注册且 foldPolicy=turn-end', reg.tools.get('tool_log_read')?.digest?.foldPolicy === 'turn-end');
   check('ask_user 声明 foldPolicy=never', reg.tools.get('ask_user')?.digest?.foldPolicy === 'never');

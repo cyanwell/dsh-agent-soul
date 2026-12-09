@@ -498,6 +498,26 @@
           <select class="as-select" id="modelQuickSelect" style="min-width:260px;flex:1;max-width:420px"></select>
           <span style="font-size:11.5px;color:var(--text-muted,#8693ad)">也可直接在下方「模型接入」手填任意自定义模型名</span>
         </div>
+
+        <div id="ctxWindowBar" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(168,198,255,.05);border:1px solid var(--border-subtle,rgba(168,198,255,.12));display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span style="font-size:12.5px;color:var(--text-secondary,#b2bfd6)">当前生效上下文窗口：</span>
+              <strong id="ctxWindowVal" style="font-family:var(--font-mono,monospace);font-size:13px">—</strong>
+              <span class="as-pill info" id="ctxWindowSrcPill">解析中…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <input class="as-input" id="ctxWindowQuickInput" type="number" min="2048" max="10000000" step="1024" placeholder="留空=自动识别" style="width:140px;padding:4px 8px;font-size:12px" />
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="32768" style="padding:3px 8px;font-size:11px">32K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="65536" style="padding:3px 8px;font-size:11px">64K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="131072" style="padding:3px 8px;font-size:11px">128K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="200000" style="padding:3px 8px;font-size:11px">200K</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="1048576" style="padding:3px 8px;font-size:11px">1M</button>
+              <button type="button" class="as-btn as-btn-ghost ctx-win-preset" data-win="" style="padding:3px 8px;font-size:11px">自动</button>
+            </div>
+          </div>
+          <div id="ctxWindowWarn" style="display:none;font-size:11.5px;color:#fbbf24"></div>
+        </div>
       </section>
 
       <!-- 2. 五平台宿主一键接入中心 -->
@@ -1139,7 +1159,59 @@ function renderConfigForm(d) {
   S.selectedProvider = (provRow && provRow.input && provRow.input.value) || '';
   $('activeModelPill').textContent = (S.selectedProvider || 'default') + ' · ' + ((modRow && modRow.input && modRow.input.value) || '未设模型');
   renderProviders();
+  refreshContextWindowBanner();
   updateSaveDock();
+}
+
+function refreshContextWindowBanner() {
+  const winRow = S.rowMap.get('llm.contextWindow');
+  const quickInput = $('ctxWindowQuickInput');
+  const valEl = $('ctxWindowVal');
+  const pillEl = $('ctxWindowSrcPill');
+  const warnEl = $('ctxWindowWarn');
+  if (!valEl || !pillEl) return;
+
+  const manualRaw = winRow && winRow.input ? String(winRow.input.value || '').trim() : '';
+  const manualNum = manualRaw ? Number(manualRaw) : null;
+  if (quickInput && document.activeElement !== quickInput) {
+    quickInput.value = manualRaw;
+  }
+
+  let effWin = Number(S.activeContextWindow) || 1048576;
+  let effSrc = String(S.activeContextWindowSource || 'default');
+  let warnText = S.activeContextWindowWarning || '';
+
+  if (Number.isFinite(manualNum) && manualNum >= 2048) {
+    effWin = Math.floor(manualNum);
+    effSrc = 'user';
+    warnText = '';
+  }
+
+  valEl.textContent = effWin.toLocaleString('en-US') + ' tokens';
+  if (effSrc === 'user') {
+    pillEl.className = 'as-pill ok';
+    pillEl.textContent = '用户手动指定';
+  } else if (effSrc === 'upstream') {
+    pillEl.className = 'as-pill ok';
+    pillEl.textContent = '上游自动拉取';
+  } else if (effSrc === 'preset') {
+    pillEl.className = 'as-pill info';
+    pillEl.textContent = '内置预设';
+  } else {
+    pillEl.className = 'as-pill warn';
+    pillEl.textContent = '默认 1M';
+    if (!warnText) warnText = '未能从上游获取该模型窗口，已默认按 1M 处理；如实际窗口更小可在右侧手动填写覆盖';
+  }
+
+  if (warnEl) {
+    if (warnText) {
+      warnEl.style.display = 'block';
+      warnEl.textContent = '⚠ ' + warnText;
+    } else {
+      warnEl.style.display = 'none';
+      warnEl.textContent = '';
+    }
+  }
 }
 
 /* ── 原子保存与核对回执 ── */
@@ -1187,6 +1259,14 @@ async function saveConfig() {
       }).join('');
 
     renderConfigForm(r);
+    apiGet('/api/llm/providers').then((provs) => {
+      if (!provs || typeof provs !== 'object') return;
+      if (Array.isArray(provs.providers)) S.providers = provs.providers;
+      S.activeContextWindow = provs.activeContextWindow ? Number(provs.activeContextWindow) : null;
+      S.activeContextWindowSource = provs.activeContextWindowSource ? String(provs.activeContextWindowSource) : 'default';
+      S.activeContextWindowWarning = provs.activeContextWindowWarning ? String(provs.activeContextWindowWarning) : '';
+      refreshContextWindowBanner();
+    }).catch(() => {});
     toast('配置已原子保存并完成读回校验', 'ok');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (e) {
@@ -1204,6 +1284,9 @@ async function loadAll() {
     apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
   ]);
   S.providers = Array.isArray(provs && provs.providers) ? provs.providers : [];
+  S.activeContextWindow = provs && provs.activeContextWindow ? Number(provs.activeContextWindow) : null;
+  S.activeContextWindowSource = provs && provs.activeContextWindowSource ? String(provs.activeContextWindowSource) : 'guess';
+  S.activeContextWindowWarning = provs && provs.activeContextWindowWarning ? String(provs.activeContextWindowWarning) : '';
   if (cfg && cfg.groups) {
     renderConfigForm(cfg);
   } else {
@@ -1212,6 +1295,28 @@ async function loadAll() {
   loadHarnesses();
   loadPersonaViz();
 }
+
+function syncContextWindowField(valStr) {
+  const row = S.rowMap.get('llm.contextWindow');
+  if (row && row.input) {
+    row.input.value = valStr;
+    if (row.clear) row.clear.checked = !valStr;
+  }
+  if ($('ctxWindowQuickInput') && document.activeElement !== $('ctxWindowQuickInput')) {
+    $('ctxWindowQuickInput').value = valStr;
+  }
+  refreshContextWindowBanner();
+  updateSaveDock();
+}
+
+$('ctxWindowQuickInput').addEventListener('input', (e) => {
+  syncContextWindowField(String(e.target.value || '').trim());
+});
+document.querySelectorAll('.ctx-win-preset').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    syncContextWindowField(String(btn.dataset.win || ''));
+  });
+});
 
 $('modelQuickSelect').addEventListener('change', (e) => {
   if (!e.target.value) return;

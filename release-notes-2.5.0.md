@@ -35,9 +35,16 @@
 
 ### 6. AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊
 - 新建独立零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，手写 RFC6455 WS 客户端、OneBot v11 双通道与断线补发、上游 `v1.3.2+` `leak-guard` 防泄露清洗、鱼头衔双冷却、群生图分权冷却与 `>1MB file:///` 管线、`rusqlite` 四表账本与 `axum` 路由）并挂载进常驻 Rust 微内核 `agent-soul-kernel`（桌面端关闭/最小化时 QQ 通道不断线）。
+- **配置单一真相源统一**：Rust 微内核与 Node AuraBot 统一经由 `AURABOT_DATA_DIR` 自动对齐同一份 `config.json` / `personas/` / `aurabot.db`（老用户零迁移无缝承接已有配置，纯净便携版自动落盘 `<dataDir>/aurabot`）。
 - 桌面端 **事件层** 落地 6 组 16 视图 Soul 原生 **「AuraBot 原生工坊」**（全量吸收网关/人设/群防/10 语音引擎/生图/表情/空间/主动搭话/B站与抖音/翻唱/模块/安全门禁/离线模拟，双引擎乐观写锁防开关弹回），彻底消灭跳往外部浏览器的旧控制台入口。
 
-### 7. 多引擎 TTS 全栈接通（BreezeBlue 一等公民）& 系统托盘化与渲染节能优化 & 既视感校准
+### 7. 合入 `dev` 新一代 Harness 上下文工程引擎 & 关键实测修复
+- **纯 Rust Domain 5 滚动分卷工具库 & `tool:` 门牌协议**：在 `agent-soul-kernel` 内落地 `tool_store` 滚动分卷压缩存储与 `/kernel/tool-logs/*` 全链路接口（put/get/slice/grep/children/search/quota/stats），工具大输出自动落卷、主对话帧轻量无负担。
+- **统一工具摘要协议、单调哨兵守卫与 `tool_log_read`**：全量 69+ 工具强校验 `digest` 契约，支持 `turn-fold` 默认过往回合折叠、老会话运行期零改盘虚拟折叠（挂 `v4log:`）、Swarm/Committee/Job 生命周期锁与同源轮询 `supersedeKey` 压单行，并提供可选离线瘦身 CLI（`tools/migrate-legacy-tool-logs.mjs`）。
+- **「线索 × 时间」两段式检查点压缩引擎 & 动态有效窗口**：按 `用户手动 > 上游自动拉取 > 内置预设 > 默认 1M` 四级解析窗口，结合分段 Token 估算 + EMA 真实 usage 校准 + 跨协议超长 400 单次自动重压自愈 + 会话内增量线索归类与时间轴检查点。
+- **核心运维与实测问题根治**：修复中转供应商因 `llm.providers[active]` 缺失 `baseUrl` 被静默覆盖为官方地址导致对话 401；修复 `echo-live` 在 `deltaOnly` 增量无新增对话行时误报 `E_UNEXPECTED`；修复托管模式顶栏「关窗停 Core」开关与导航重叠（平滑迁入底栏状态条）；合入 `core-guard` 开机时间陈旧锁防 PID 复用、`echo-live` `ab-` 会话同步前缀与 `peer-watchdog` 404/405 容错。
+
+### 8. 多引擎 TTS 全栈接通（BreezeBlue 一等公民）& 系统托盘化与渲染节能优化 & 既视感校准
 - **四引擎 TTS 全栈打通**：新增 **BreezeBlue（ElevenLabs 兼容协议，支持中/英/日多语 voiceId 自动分流与独立 DPAPI 密钥槽）**、**Edge 神经语音（纯 Node 零 Python 依赖 + 8 中文神经音色）**、**本机 Windows SAPI（音色/语速/音量）** 与 **在线 API（OpenAI / Fish Audio / CosyVoice / GPT-SoVITS / 火山豆包一键模板，魔数探测自动兼容 WAV/MP3/OGG，彻底解除 WAV 硬限制）**；桌面端内置试听输入与一键 **「立即试听」** 真实播报。
 - **生产级 Windows 系统托盘管理 & 渲染节能优化**：12 项纯中文右键菜单（显隐主窗、悬浮桌宠、直达核心空间/主题中心/检查更新、重启 Core/重启实例/彻底退出）、托盘左键一键显隐、动态状态 Tooltip；托盘隐藏/最小化自动进入 **零渲染休眠 + 15s 低功耗心跳**，全局分级动态帧率阶梯（`Idle Repaint Gate`）彻底消除静态页与失焦空烧 GPU。
 - **既视感 3.0 存量孵化校准 & 团队总控强健性**：校准中文跨会话种子余弦初筛至 `0.56`（由内置 LLM 二审把关）、支持超长主力会话跨时段（≥ 4h）与存量种子补偿孵化；修复 `/api/team/overview` 整数 `tier` 反序列化兼容。
