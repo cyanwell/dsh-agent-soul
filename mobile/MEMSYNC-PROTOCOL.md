@@ -74,6 +74,10 @@
 
 1. 跳过导入行：电脑端是 `import_batch_id IS NOT NULL`，手机端是 `!is_local()`。
 2. 类型不在 `fact` / `gain` / `loss` / `shelved` 里的，跳过。
+   - 首装种子（「账本初始化完成…」那条 fact）也跳过，计入 `filtered`（12-10 补）。它是本机的安装记录，推到对端只是噪音。
+     - 手机端：`actor_session == SYSTEM_SEED_SESSION_ID`。手机端只有首装种子用这个写入者。
+     - 电脑端：写入者是 `SYSTEM_SEED_SESSION_ID`，**且**正文以 `《墨》账本 SQLite（mo_ledger）初始化完成` 开头。电脑端不能只看写入者：这个 ID 同时是 `defaultSessionId`，MCP 工具和 hmm 调度器没有会话时也用它写正常记忆。
+     - 首行指纹照样按种子行算：种子不出站，但对端账本换没换照样看得出来。
 3. 受众或场景不在白名单里的，跳过。
 4. 写前脱敏：`text` 和 `feel` 过一遍 `redactBeforePersist` / `redact_before_persist`。
 5. 密钥扫描：电脑端用 `scanArkContentForCredentials`；手机端用 `export.rs` 的规则，并比对密钥柜里的明文。命中的行进 `skipped`（`SECRET`），不发出。
@@ -106,6 +110,7 @@
    - 解析 `source_path` 取实例 ID 时，取 `#` 之前的部分；
    - `importer = "memsync/1"`；
    - 每行 `legacy_line = row`，`legacy_raw = canonical JSON`（再加上 `by` 和 `hash`）；
+     - 电脑端另加 `originLabel`（12-10 补）。没注册状态文件解析器的进程（MCP 子进程、Worker、另起进程读库）召回时，也能据此标出「来自 <手机名>」；
    - audience / scene 原样保存：电脑端写进 visibility 旁表，手机端写在行里。
    - 一页一个事务。
    - 页里某一行结构不对（`row` 不是正整数，`t` / `type` / `text` / `hash` 不是字符串）时，整页报 `MEMSYNC_BAD_PAGE`，不逐行给原因：这是发送方实现的问题，不是内容问题。

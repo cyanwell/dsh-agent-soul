@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{ImportBatch, Ledger, LedgerEntry, LedgerError, err, sha256_hex};
+use super::{ImportBatch, Ledger, LedgerEntry, LedgerError, SYSTEM_SEED_SESSION_ID, err, sha256_hex};
 use crate::clock::local_iso_seconds;
 use crate::export::secret_hit;
 use crate::memsync::{
@@ -61,6 +61,9 @@ enum Outgoing {
 
 fn outgoing(e: &LedgerEntry, secrets: &[&str]) -> Outgoing {
     if !e.is_local()
+        // 首装种子（「账本初始化完成…」）是本机的安装记录，推到对端只是噪音（协议第 3 节，12-10 补）。
+        // 手机端只有首装种子用这个写入者，按写入者排除即可（电脑端不行：那边它也是没有会话时的默认写入者）
+        || e.actor_session.as_deref() == Some(SYSTEM_SEED_SESSION_ID)
         || !SYNC_TYPES.contains(&e.entry_type.as_str())
         || !SYNC_AUDIENCES.contains(&e.audience.as_str())
         || !SYNC_SCENES.contains(&e.scene.as_str())

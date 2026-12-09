@@ -230,9 +230,10 @@ fn memsync_pull_push_resume_origin_and_labels() {
     assert_eq!(pull.samples.iter().map(|s| (s.row, s.entry_type.as_str())).collect::<Vec<_>>(), [(1, "fact"), (2, "gain")]);
     assert_eq!(pull.skipped.iter().map(|s| (s.row, s.reason.as_str())).collect::<Vec<_>>(), [(4, "SECRET")], "手机按密钥柜里的明文再扫一遍");
     let push = p.push.unwrap();
-    assert_eq!(push.rows, 2, "seed 的 fact 加手机记下的一条：{push:?}");
+    assert_eq!(push.rows, 1, "只有手机记下的一条，首装种子的 fact 不出站：{push:?}");
     assert!(push.samples.iter().any(|s| s.text == "手机记下：明天带伞"));
-    assert_eq!(push.filtered, 2, "container 和群里的");
+    assert!(!push.samples.iter().any(|s| s.text.contains("初始化完成")));
+    assert_eq!(push.filtered, 3, "种子 container、种子 fact 和群里的");
 
     // —— 拉：maxPages=1 分两次，断点续传 ——
     engine.set_memory_sync_mode(MemorySyncMode::Pull).unwrap();
@@ -282,20 +283,21 @@ fn memsync_pull_push_resume_origin_and_labels() {
     // —— 推：游标以电脑端的 received.lastRow 为准；导入行（从电脑拉来的）不回传 ——
     engine.set_memory_sync_mode(MemorySyncMode::Push).unwrap();
     let r = rt.block_on(engine.memory_sync_run(1)).unwrap();
-    assert_eq!((r.pushed, r.push_done, r.pull_done), (2, true, true));
+    assert_eq!((r.pushed, r.push_done, r.pull_done), (1, true, true));
     let sent = imports(&srv);
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0]["format"].as_str(), sent[0]["after"].as_u64(), sent[0]["origin"]["instanceId"].as_str(), sent[0]["origin"]["kind"].as_str()), (Some(FORMAT), Some(0), Some(me.as_str()), Some("mobile")));
     let texts: Vec<&str> = sent[0]["rows"].as_array().unwrap().iter().map(|r| r["text"].as_str().unwrap()).collect();
     assert!(texts.contains(&"手机记下：明天带伞") && !texts.iter().any(|t| t.starts_with("电脑")), "防回声：{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("初始化完成")), "首装种子不出站：{texts:?}");
     let last_row = d.received.lock().unwrap().as_ref().unwrap().1;
     {
         let l = d.ledger.lock().unwrap();
         let got: Vec<&str> = l.entries().iter().filter(|e| !e.is_local()).map(|e| e.text.as_str()).collect();
-        assert_eq!(got.len(), 2);
+        assert_eq!(got, ["手机记下：明天带伞"]);
         assert!(l.entries().iter().filter(|e| !e.is_local()).all(|e| l.sync_source(e) == Some(me.as_str())));
     }
-    assert_eq!(engine.memory_sync_status().pushed_total, 2);
+    assert_eq!(engine.memory_sync_status().pushed_total, 1);
     engine.ledger_append(draft("手机又记下：周五交报告", None)).unwrap();
     let r = rt.block_on(engine.memory_sync_run(5)).unwrap();
     assert_eq!((r.pushed, r.push_done), (1, true));
