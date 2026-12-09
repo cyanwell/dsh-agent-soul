@@ -233,7 +233,7 @@ test('import: rows land as an import batch (sync:<id>, memsync/1), no actor, vis
   svc.syncRead((db) => {
     const b = db.prepare('SELECT * FROM mo_import_batches').all();
     assert.equal(b.length, 1);
-    assert.equal(b[0].source_path, 'sync:' + PHONE_A);
+    assert.equal(b[0].source_path, 'sync:' + PHONE_A + '#' + 'f'.repeat(12), 'source_path 带纪元（对端首行指纹前 12 位）');
     assert.equal(b[0].importer, 'memsync/1');
     assert.equal(b[0].source_sha256, sha256Hex(Buffer.from(JSON.stringify(page))));
     const rows = db.prepare('SELECT * FROM mo_ledger WHERE import_batch_id IS NOT NULL ORDER BY row_id').all();
@@ -277,6 +277,7 @@ test('import: per-row reasons TYPE / AUDIENCE / HASH_MISMATCH / SECRET / DUP / D
     mkRow(8, 'loss', '别的手机也说过'),                  // DUP_CONTENT（跨来源）
     mkRow(10, 'fact', '新的一条'),
     mkRow(11, 'fact', '新的一条'),                       // DUP_CONTENT（同页）
+    mkRow(12, 'fact', '  \n '),                          // EMPTY
   ]);
   const r = await push(ms, page, 'dev-a');
   assert.equal(r.status, 200);
@@ -291,8 +292,9 @@ test('import: per-row reasons TYPE / AUDIENCE / HASH_MISMATCH / SECRET / DUP / D
     { row: 7, reason: 'HASH_MISMATCH' },
     { row: 8, reason: 'DUP_CONTENT' },
     { row: 11, reason: 'DUP_CONTENT' },
+    { row: 12, reason: 'EMPTY' },
   ]);
-  assert.equal(r.body.lastRow, 11);
+  assert.equal(r.body.lastRow, 12);
   assert.ok(!JSON.stringify(svc.all()).includes(FAKE_JWT));
 });
 
@@ -374,6 +376,46 @@ test('import: BAD_PAGE / SELF_LOOP / ORIGIN_CHANGED (nothing written) / instance
   assert.equal(st.bindings['dev-a'], PHONE_A);
   assert.equal(st.origins[PHONE_A].firstRowHash, '2'.repeat(64));
   assert.equal(st.origins[PHONE_A].label, '测试手机');
+});
+
+test('epoch in source_path: same instance id, replaced ledger → after reset, same row number with new content imports; same content is DUP_CONTENT; 墨:<k> rewrite stays in epoch', async () => {
+  const { svc, ms, dir } = fresh();
+  const E1 = '1'.repeat(64);
+  const E2 = '3'.repeat(64);
+  // 坏的首行指纹 / 有行却是空指纹：整页 BAD_PAGE
+  assert.equal((await push(ms, mkPage(PHONE_A, [mkRow(1, 'fact', 'x')], { firstRowHash: 'xyz' }), 'dev-a')).body.error, 'MEMSYNC_BAD_PAGE');
+  assert.equal((await push(ms, mkPage(PHONE_A, [mkRow(1, 'fact', 'x')], { firstRowHash: '' }), 'dev-a')).body.error, 'MEMSYNC_BAD_PAGE');
+
+  // 纪元一：行 1「甲」、行 2「乙」
+  const first = await push(ms, mkPage(PHONE_A, [mkRow(1, 'fact', '甲'), mkRow(2, 'fact', '乙')], { firstRowHash: E1 }), 'dev-a');
+  assert.equal(first.body.imported, 2);
+  assert.deepEqual(ms.status({ instance: PHONE_A }).body.received, { lastRow: 2, rows: 2, firstRowHash: E1 });
+
+  // 手机从备份还原：实例 ID 不变，首行指纹变了 → ORIGIN_CHANGED，什么都不写
+  const replaced = [mkRow(1, 'fact', '丙'), mkRow(2, 'fact', '乙'), mkRow(3, 'gain', '丁', { ref: '墨:1' })];
+  const refused = await push(ms, mkPage(PHONE_A, replaced, { firstRowHash: E2 }), 'dev-a');
+  assert.equal(refused.body.error, 'MEMSYNC_ORIGIN_CHANGED');
+
+  // 重置纪元：旧纪元的游标作废，从 0 推
+  assert.equal(ms.resetEpoch(PHONE_A).status, 200);
+  assert.deepEqual(ms.status({ instance: PHONE_A }).body.received, { lastRow: 0, rows: 0, firstRowHash: null });
+  const again = await push(ms, mkPage(PHONE_A, replaced, { firstRowHash: E2 }), 'dev-a');
+  assert.equal(again.status, 200);
+  assert.equal(again.body.imported, 2, '行号相同内容不同的「丙」要能进来：' + JSON.stringify(again.body));
+  assert.deepEqual(again.body.skipped, [{ row: 2, reason: 'DUP_CONTENT' }]);
+  assert.deepEqual(ms.status({ instance: PHONE_A }).body.received, { lastRow: 3, rows: 2, firstRowHash: E2 });
+
+  svc.syncRead((db) => {
+    const paths = db.prepare('SELECT source_path FROM mo_import_batches ORDER BY batch_id').all().map((b) => b.source_path);
+    assert.deepEqual(paths, ['sync:' + PHONE_A + '#' + E1.slice(0, 12), 'sync:' + PHONE_A + '#' + E2.slice(0, 12)]);
+    const bing = db.prepare("SELECT row_id FROM mo_ledger WHERE text = '丙'").get();
+    const ding = db.prepare("SELECT ref FROM mo_ledger WHERE text = '丁'").get();
+    assert.equal(ding.ref, '墨:' + bing.row_id, '墨:1 只在新纪元里找，改写成「丙」的本机门牌，不是旧纪元的「甲」');
+  });
+  // 两个纪元的导入行都标同一台手机
+  registerSyncOriginLabels(dir);
+  assert.equal(svc.list({ q: '甲' })[0].origin, '来自 测试手机');
+  assert.equal(svc.list({ q: '丙' })[0].originInstance, PHONE_A);
 });
 
 test('import refused when accept lacks push or ledger is readonly; status reports received progress', async () => {

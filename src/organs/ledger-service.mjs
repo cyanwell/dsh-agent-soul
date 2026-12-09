@@ -221,7 +221,8 @@ export function setSyncOriginLabelResolver(fn) {
   syncOriginLabelResolver = typeof fn === 'function' ? fn : null;
 }
 
-const SYNC_SOURCE_RE = /^sync:([0-9a-f]{32})$/;
+// sync:<instanceId>#<纪元 12 位>（12-10 协议修订带纪元）；不带纪元的老写法也认
+const SYNC_SOURCE_RE = /^sync:([0-9a-f]{32})(?:#[0-9a-f]{12})?$/;
 
 /** 按导入批次的 source_path 算来源标签；不是 sync:* 来源返回 null。 */
 export function syncOriginFor(sourcePath, legacyLine) {

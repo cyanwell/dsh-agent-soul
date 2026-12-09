@@ -140,8 +140,9 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 - **纪元**：每个来源第一次见到的**非空** `firstRowHash` 记在 `origins.<id>.firstRowHash`（空账本的空串不算纪元，
   否则手机写下第一条后指纹必然变，会被误判成换了账本；记下的非空、之后变成空串仍算变了）；之后对不上回 409
   `MEMSYNC_ORIGIN_CHANGED`，什么都不写。确认是有意替换（重装 / 还原）后，在配对页「记忆同步」一栏点
-  **「重置这台手机的同步纪元」**（`POST /api/chat/memsync/reset-epoch?instance=<id>`）：只清纪元记录，实例绑定不动。
-  没有页面时的手工办法：停掉 AgentSoul，在 `memsync-state.json` 里删掉 `origins.<手机实例 ID>.firstRowHash` 一行，再启动。
+  **「重置这台手机的同步纪元」**（`POST /api/chat/memsync/reset-epoch?instance=<id>`）：清掉纪元记录和这个来源的推送进度
+  （`lastRow` 归 0，手机下次从头推，重复内容由 `DUP_CONTENT` 挡住），实例绑定不动。
+  没有页面时的手工办法：停掉 AgentSoul，在 `memsync-state.json` 里删掉 `origins.<手机实例 ID>.firstRowHash`、把 `lastRow` 改成 0，再启动。
 - **只读部署**（`AGENT_SOUL_READONLY`）：`POST /api/memory/import` 登记在写面清单里，被拒；status / export 照常。
   只读部署不生成 `instance-id.json`：已经有这个文件就照常导出，没有就 export 回 503 `MEMSYNC_NO_INSTANCE`。
 - **CSRF**：和 `/api/send` 一样，import 带了别的来源的 `Origin` 就 403。
@@ -154,9 +155,10 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
   以及**任何导入行**（防回声：A 推给 B 的行，B 永远不会再导出）。
 - 导出前每行过写前脱敏（`redactBeforePersist`），再跑 `scanArkContentForCredentials`；命中的行不发，列进 `skipped`（`SECRET`）。
   `ref` 只保留 `墨:<k>`，其余前缀置空。
-- 收到的行一律作为**导入行**落库：一页 = 一个导入批次（`source_path = sync:<手机实例 ID>`，`importer = memsync/1`），
+- 收到的行一律作为**导入行**落库：一页 = 一个导入批次（`source_path = sync:<手机实例 ID>#<手机首行指纹前 12 位>`，`importer = memsync/1`），
+  带纪元是因为手机从备份还原时实例 ID 不变、首行指纹会变：`(来源, row)` 去重和 `墨:<k>` 改写都只在同一纪元内查，跨纪元的真重复交给 `DUP_CONTENT`。
   `actor_session` 为空，`legacy_line` = 手机的 row，`legacy_raw` = canonical JSON + `by` + `hash`；受众 / 场景写进 visibility 旁表。
-  接收端再按白名单校验、重算 hash、再脱敏 + 扫描（脱敏会改动任何字也算 `SECRET`），按 `(来源, row)` 去重（`DUP`），
+  接收端再按白名单校验、重算 hash、再脱敏 + 扫描（脱敏会改动任何字也算 `SECRET`；正文为空记 `EMPTY`），按 `(带纪元的来源, row)` 去重（`DUP`），
   按 `type + text` 与**任意** `sync:*` 来源去重（`DUP_CONTENT`），`墨:<k>` 改写成本机门牌或置空。整页按原始字节 sha256 幂等。
 - 导入行不参与 lead / promise 判定（库层触发器与 `currentLead` 都只认本机行）。
 - **召回带来源**：`ledger-service` 的 `list / all / getByRowId / findByRef / traceRef` 对 `sync:*` 导入行附上
@@ -175,7 +177,8 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 
 - **明文 HTTP**：8898 是局域网明文，同步内容和设备凭证都可能被同网段的人嗅探。只在信任的网络里打开；不用时关成 `off`。
 - **账本只追加**：同步进来的行撤不掉（撤销配对只是停止同步，已导入的不删）。
-- 手机账本被替换但实例 ID 没变时，重置纪元后，新账本里行号 ≤ 旧进度的行会被当成 `DUP` 跳过（去重键是 `(来源, row)`）。
+- 手机账本被替换但实例 ID 没变、而新旧账本的首行恰好完全相同（时间、类型、正文一字不差）时，纪元区分不出来，
+  新账本里行号重叠的行会被当成 `DUP` 跳过。
 - `GET /api/memory/status` / `export` 在非只读部署下第一次调用会生成 `instance-id.json`（GET 带一次落盘）。
 
 ### /api/send 的返回要读清楚

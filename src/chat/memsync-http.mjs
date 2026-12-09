@@ -220,8 +220,10 @@ export function createMemsync({ config, ledgerService = null, hostname = os.host
         const o = s.origins[id];
         if (!o) return false;
         found = true;
+        // 游标按纪元：旧纪元的进度作废，手机下次从 0 推，重复的由 DUP_CONTENT 挡住
         delete o.firstRowHash;
         delete o.epochSetAt;
+        o.lastRow = 0;
         o.epochResetAt = new Date().toISOString();
       });
       if (!found) return fail(404, 'NO_SUCH_ORIGIN', '没有从这个实例收到过记忆。');

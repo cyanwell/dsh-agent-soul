@@ -31,6 +31,17 @@ export const LIMIT_MAX = 500;
 export const STATE_FILE = 'memsync-state.json';
 
 const MO_REF_RE = /^墨:([1-9]\d{0,11})$/;
+const ROW_HASH_RE = /^[0-9a-f]{64}$/;
+export const EPOCH_HEX_LEN = 12;
+
+/**
+ * 导入批次的 source_path：sync:<对端 instanceId>#<对端 firstRowHash 前 12 位>（12-10 协议修订）。
+ * ★ 带纪元：对端从备份还原账本时实例 ID 不变（不进方舟）但首行指纹会变，
+ *   去重键 (source_path, 行号) 和 墨:<k> 改写都只在同一纪元内生效；跨纪元的真重复交给 DUP_CONTENT。
+ */
+export function syncSourcePath(instanceId, firstRowHash) {
+  return SYNC_SOURCE_PREFIX + String(instanceId) + '#' + String(firstRowHash || '').slice(0, EPOCH_HEX_LEN);
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 指纹
@@ -327,7 +338,11 @@ export function validatePage(page) {
   if (!o || typeof o !== 'object') bad('缺 origin');
   if (typeof o.instanceId !== 'string' || !INSTANCE_ID_RE.test(o.instanceId)) bad('origin.instanceId 必须是 32 位小写十六进制');
   if (!isStrOrNull(o.firstRowHash) || !isStrOrNull(o.label) || !isStrOrNull(o.kind)) bad('origin 字段类型不对');
+  const frh = typeof o.firstRowHash === 'string' ? o.firstRowHash : '';
+  if (frh !== '' && !ROW_HASH_RE.test(frh)) bad('origin.firstRowHash 必须是空串或 64 位小写十六进制');
   if (!Array.isArray(page.rows)) bad('rows 必须是数组');
+  // 有行就一定有首行：空指纹配非空 rows 说明发送方算错了，纪元也无从标起
+  if (page.rows.length > 0 && frh === '') bad('rows 非空时 origin.firstRowHash 不能是空串');
   if (page.rows.length > LIMIT_MAX) bad('一页最多 ' + LIMIT_MAX + ' 行');
   for (const r of page.rows) {
     if (!r || typeof r !== 'object') bad('rows 里有非对象');
@@ -337,7 +352,7 @@ export function validatePage(page) {
   }
   return {
     instanceId: o.instanceId,
-    firstRowHash: typeof o.firstRowHash === 'string' ? o.firstRowHash : '',
+    firstRowHash: frh,
     label: cleanLabel(o.label || ''),
     kind: cleanLabel(o.kind || 'mobile') || 'mobile',
   };
@@ -364,7 +379,8 @@ function hasSyncedContent(db, type, text) {
  * @returns {{ ok:true, imported, skipped, lastRow, replayed, batchId? }}
  */
 export function importPageRows(db, { page, origin, rawBytes }) {
-  const sourcePath = SYNC_SOURCE_PREFIX + origin.instanceId;
+  // 带纪元：DUP（来源, row）与 墨:<k> 改写都只在这一纪元内查
+  const sourcePath = syncSourcePath(origin.instanceId, origin.firstRowHash);
   const sourceSha = sha256Hex(rawBytes);
   const maxRow = page.rows.reduce((m, r) => Math.max(m, r.row), 0);
   const lastRow = maxRow || (Number.isSafeInteger(page.next) ? page.next : null);
@@ -388,9 +404,9 @@ export function importPageRows(db, { page, origin, rawBytes }) {
     const ref = nullIfEmpty(r.ref);
     const canon = { audience, feel, ref, scene, t: r.t, text: r.text, type: r.type };
     if (rowHash(canon) !== String(r.hash).toLowerCase()) { skip('HASH_MISMATCH'); continue; }
+    if (!String(r.text).trim()) { skip('EMPTY'); continue; }
     // 接收方再做一遍写前脱敏 + 扫描：脱敏会改动任何一个字，或扫描命中，都说明带着密钥 —— 整行不收
-    if (!String(r.text).trim()
-      || redactBeforePersist(r.text) !== r.text
+    if (redactBeforePersist(r.text) !== r.text
       || (feel !== null && redactBeforePersist(feel) !== feel)
       || !scanArkContentForCredentials(r.text + '\n' + (feel || ''), 'sync').ok) { skip('SECRET'); continue; }
     if (seenRows.has(r.row) || lookupImported(db, sourcePath, r.row) !== null) { skip('DUP'); continue; }
@@ -447,25 +463,29 @@ export function importPageRows(db, { page, origin, rawBytes }) {
   return { ok: true, imported: accepted.length, skipped, lastRow, replayed: false, batchId };
 }
 
-/** 某来源已经收到的进度（status 用）：游标以电脑端为准。 */
+/**
+ * 某来源已经收到的进度（status 用）：游标以电脑端为准。
+ * ★ 游标按纪元：只算当前记下的纪元（origins.<id>.firstRowHash）那个 source_path 的行。
+ *   没记下纪元（从没收到过有内容的页，或刚重置过纪元）→ lastRow = 0，手机从头推，重复的由 DUP / DUP_CONTENT 挡住。
+ */
 export function receivedFrom(db, state, instanceId) {
   if (!INSTANCE_ID_RE.test(String(instanceId || ''))) return null;
-  const sourcePath = SYNC_SOURCE_PREFIX + instanceId;
+  const o = state && state.origins ? state.origins[instanceId] : null;
+  if (!o) return null;
+  const epoch = typeof o.firstRowHash === 'string' && o.firstRowHash !== '' ? o.firstRowHash : null;
   let rows = 0;
   let maxLine = 0;
-  if (hasTable(db, 'mo_import_batches')) {
+  if (epoch && hasTable(db, 'mo_import_batches')) {
     const r = db.prepare(
       'SELECT COUNT(*) AS n, MAX(m.legacy_line) AS mx FROM mo_ledger m JOIN mo_import_batches b ON m.import_batch_id = b.batch_id WHERE b.source_path = ?',
-    ).get(sourcePath);
+    ).get(syncSourcePath(instanceId, epoch));
     rows = Number((r && r.n) || 0);
     maxLine = Number((r && r.mx) || 0);
   }
-  const o = state && state.origins ? state.origins[instanceId] : null;
-  if (!o && rows === 0) return null;
-  const stateLast = o && Number.isSafeInteger(o.lastRow) ? o.lastRow : 0;
+  const stateLast = Number.isSafeInteger(o.lastRow) ? o.lastRow : 0;
   return {
     lastRow: Math.max(stateLast, maxLine),
     rows,
-    firstRowHash: o && typeof o.firstRowHash === 'string' ? o.firstRowHash : null,
+    firstRowHash: epoch,
   };
 }
