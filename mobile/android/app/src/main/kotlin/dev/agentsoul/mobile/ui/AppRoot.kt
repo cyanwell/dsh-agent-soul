@@ -68,7 +68,14 @@ class RootVm(app: Application) : EngineVm(app) {
     val pushedReadOnly: StateFlow<ReadOnlyState?> = holder.events.readOnly
     val statusReadOnly: StateFlow<ReadOnlyState?> = _statusReadOnly.asStateFlow()
 
+    init {
+        // 「连接电脑」接上核心层（UI-CONTRACT §1.13）
+        dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api = dev.agentsoul.mobile.ui.desktop.EngineDesktopLink(holder)
+    }
+
     fun refresh() = io { e ->
+        // 配对状态（本地记录，不联网）：配对了会话抽屉里才出现「电脑上的灵魂」
+        runCatching { dev.agentsoul.mobile.ui.desktop.DesktopLinkState.publish(dev.agentsoul.mobile.ui.desktop.DesktopLinkState.api.status()) }
         val s = e.status()
         _onboarded.value = s.onboardingDone
         _unread.value = s.unreadInbox.toInt()

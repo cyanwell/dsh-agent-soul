@@ -59,6 +59,8 @@ interface DesktopLinkApi {
     /** [after] 增量取新的，[before] 往上翻；limit 1..=200。 */
     suspend fun recent(after: ULong?, before: ULong?, limit: Int): DesktopPage
     suspend fun send(text: String): DesktopSendOutcome
+    /** 访问一次电脑端，看连不连得上、配对还有没有效；返回给人看的一句话。 */
+    suspend fun check(): String
 }
 
 /** 核心层接口到之前的占位：状态是「没配对」，其余操作报「还没做好」。 */
@@ -69,6 +71,7 @@ object DesktopLinkNotReady : DesktopLinkApi {
     override suspend fun unpair() = Unit
     override suspend fun recent(after: ULong?, before: ULong?, limit: Int): DesktopPage = throw DesktopLinkException(WHY)
     override suspend fun send(text: String): DesktopSendOutcome = throw DesktopLinkException(WHY)
+    override suspend fun check(): String = throw DesktopLinkException(WHY)
 }
 
 /** 全局的连接状态（设置页和会话抽屉共用：配对后抽屉里才出现「电脑上的灵魂」）。 */

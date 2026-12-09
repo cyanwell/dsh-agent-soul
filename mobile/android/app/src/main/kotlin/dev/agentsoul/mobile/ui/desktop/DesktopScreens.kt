@@ -108,6 +108,13 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
         Toasts.show("已取消配对。也可以在电脑上 设置 → 手机配对 里撤销这台手机")
     }
 
+    /** 测试连接（访问一次电脑端 /api/status）。 */
+    fun check() = run { api ->
+        val msg = api.check()
+        Toasts.show(msg, ok = msg.startsWith("连接正常"))
+        DesktopLinkState.publish(api.status())
+    }
+
     /** 读最近一页（进页面、点刷新时；不轮询）。 */
     fun loadRecent() = run { api ->
         val page = api.recent(null, null, 50)
@@ -187,7 +194,10 @@ fun DesktopLinkScreen(vm: DesktopLinkVm = viewModel()) {
                     if (s.plaintext) {
                         Text("局域网明文传输，只在自己信得过的网络里用。", style = Soul.type.caption.copy(color = p.warn), modifier = Modifier.testTag("desktop_plaintext"))
                     }
-                    OutlinedButton(onClick = { vm.unpair() }, enabled = !busy, modifier = Modifier.testTag("desktop_unpair")) { Text("取消配对") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+                        Button(onClick = { vm.check() }, enabled = !busy, modifier = Modifier.testTag("desktop_check")) { Text("测试连接") }
+                        OutlinedButton(onClick = { vm.unpair() }, enabled = !busy, modifier = Modifier.testTag("desktop_unpair")) { Text("取消配对") }
+                    }
                 }
                 is LinkStatus.NeedsRepair -> {
                     Text("和 ${s.address} 的配对失效了：${s.reason}。请在电脑上重新生成配对码，再配一次。", style = Soul.type.body.copy(color = p.err))

@@ -629,6 +629,66 @@ class UiFlowTest {
             runBlocking { app.engineHolder.engine().setHuanqiSettings(dev.agentsoul.mobile.ui.settings.HUANQI_DEFAULTS) }
         }
     }
+    /**
+     * 连接电脑（UI-CONTRACT §1.13）：模拟电脑端跑在 127.0.0.1（debug 构建收回环地址）。
+     * 码错 → 配对成功（已配对、明文提示）→ 抽屉里出现「电脑上的灵魂」→ 读最近消息 → 发一条 →
+     * 电脑端撤销这台手机 → 再发报「取消了配对」→ 设置页显示凭证失效 → 取消配对。
+     */
+    @Test
+    fun t_desktopLinkPairReadSendRevoke() {
+        ensureOnboarded()
+        val desk = UiMockDesktop()
+        try {
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_desktop")
+            rule.onNodeWithTag("open_desktop").performScrollTo().performClick()
+            waitTag("desktop_link_page")
+            rule.onNodeWithTag("desktop_address").performTextReplacement(desk.address)
+            // 码不对
+            rule.onNodeWithTag("desktop_code").performTextReplacement("000000")
+            rule.onNodeWithTag("desktop_pair").performClick()
+            waitTag("desktop_error")
+            waitText("配对失败")
+            // 码对了
+            rule.onNodeWithTag("desktop_code").performTextReplacement(desk.code)
+            rule.onNodeWithTag("desktop_pair").performClick()
+            rule.waitUntil(15_000) { textOf("desktop_link_status")?.contains("已配对") == true }
+            waitTag("desktop_plaintext")
+            assertTrue("凭证不能出现在界面上", rule.onAllNodes(hasText(desk.token, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+
+            // 对话页 → 抽屉 → 电脑上的灵魂
+            rule.onNodeWithTag("sub_back").performClick()
+            rule.onNodeWithTag("tab_chat").performClick()
+            rule.onNodeWithTag("chat_drawer").performClick()
+            waitTag("drawer_desktop")
+            rule.onNodeWithTag("drawer_desktop").performClick()
+            waitTag("desktop_chat_banner")
+            waitText("好，我在电脑上陪你写。")
+            rule.onNodeWithTag("desktop_chat_input").performTextInput("手机发来的一句")
+            rule.onNodeWithTag("desktop_chat_send").performClick()
+            waitText("电脑上的灵魂收到了：手机发来的一句")
+            assertTrue("电脑端收到了这条", desk.sent.contains("手机发来的一句"))
+
+            // 电脑端撤销了这台手机：再发报「取消了配对」，原文还回输入框
+            desk.revoked = true
+            rule.onNodeWithTag("desktop_chat_input").performTextInput("撤销后再发")
+            rule.onNodeWithTag("desktop_chat_send").performClick()
+            waitTag("desktop_chat_error")
+            waitText("取消了这台手机的配对")
+            rule.waitUntil(15_000) { inputOf("desktop_chat_input") == "撤销后再发" }
+
+            // 设置页：凭证失效，取消配对
+            rule.onNodeWithTag("sub_back").performClick()
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_desktop")
+            rule.onNodeWithTag("open_desktop").performScrollTo().performClick()
+            rule.waitUntil(15_000) { textOf("desktop_link_status")?.contains("凭证失效") == true }
+        } finally {
+            runCatching { runBlocking { app.engineHolder.engine().linkUnpair() } }
+            desk.close()
+        }
+    }
+
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
     @Test
     fun p_notifySettingsSave() {
