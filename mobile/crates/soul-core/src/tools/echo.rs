@@ -10,7 +10,9 @@
 //! - 另加 `sessionId`：只搜某一个会话；
 //! - 打分同 `ngram::search`（整串命中 1 分，否则命中词比例，低于 0.34 不要；分数降序、时间升序）；
 //! - 索引不存在或为空时回 ok + 明确提示（心跳还没建索引），不当错误；
-//! - 读不到会话原文就只给索引里存的正文片段：命中的原文用 `tool_log_read` 按门牌读。
+//! - 读不到会话原文就只给索引里存的正文片段：命中的原文用 `tool_log_read` 按门牌读；
+//! - 账本命中的是导入行时带 `imported: true`；是记忆同步进来的（FFI 15），再带 `origin`（「来自 <电脑名>」）
+//!   和原始门牌 `originPtr`（`墨@<电脑名>:<对端行号>`），不会被当成本机自己写的。
 
 use std::collections::BTreeMap;
 
@@ -87,7 +89,7 @@ impl Tool for SoulEchoSearch {
         "soul_echo_search"
     }
     fn description(&self) -> &'static str {
-        "回声检索（只读）：按关键词搜过往对话，也可搜账本、书房。连续汉字按 2 字切词、英文数字按词；整串命中记 1 分，否则按命中词比例，低于 0.34 不要。结果带门牌（会话帧 v4log:<会话id>#seq=<n>、账本 墨:<行>、书房 file:<路径>:<行>）和摘要片段；要看会话帧原文用 tool_log_read 读门牌。索引由心跳增量更新，最新几句可能还没进索引。"
+        "回声检索（只读）：按关键词搜过往对话，也可搜账本、书房。连续汉字按 2 字切词、英文数字按词；整串命中记 1 分，否则按命中词比例，低于 0.34 不要。结果带门牌（会话帧 v4log:<会话id>#seq=<n>、账本 墨:<行>、书房 file:<路径>:<行>）和摘要片段；要看会话帧原文用 tool_log_read 读门牌。账本命中如果是从电脑同步来的，带 origin（来自 <电脑名>）和原始门牌 originPtr（墨@<电脑名>:<行>）：那是电脑上的灵魂记下的，不是你自己写的。索引由心跳增量更新，最新几句可能还没进索引。"
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -177,6 +179,7 @@ impl Tool for SoulEchoSearch {
             let total = filtered.len();
             let needle = query.to_lowercase();
             let mut titles: BTreeMap<String, Option<String>> = BTreeMap::new();
+            let sync_state = crate::memsync::load_state(paths);
             let results: Vec<Value> = filtered
                 .into_iter()
                 .take(limit)
@@ -197,6 +200,17 @@ impl Tool for SoulEchoSearch {
                         let title = titles.entry(sid.to_string()).or_insert_with(|| ctx.env.sessions.meta(sid).ok().and_then(|m| m.title)).clone();
                         if let Some(t) = title {
                             r["sessionTitle"] = json!(t);
+                        }
+                    }
+                    if let Some(n) = h.ptr.strip_prefix("墨:").and_then(|n| n.parse::<u64>().ok()) {
+                        let ledger = ctx.env.ledger();
+                        if let Some(e) = ledger.get(n).filter(|e| !e.is_local()) {
+                            r["imported"] = json!(true);
+                            if let (Some(src), Some(line)) = (ledger.sync_source(e), e.legacy_line) {
+                                let name = sync_state.peer_name(src);
+                                r["origin"] = json!(crate::memsync::origin_text(&name));
+                                r["originPtr"] = json!(crate::memsync::origin_ptr(&name, line));
+                            }
                         }
                     }
                     r
@@ -303,6 +317,43 @@ mod tests {
         assert!(!call(&env, json!({"query": "x", "surface": "words"})).await.ok);
         assert!(!call(&env, json!({"query": "x", "since": "昨天"})).await.ok);
         assert!(!call(&env, json!({"query": "x", "sessionId": "../x"})).await.ok);
+    }
+
+    /// 记忆同步进来的账本行：命中时带「来自 <电脑名>」和原始门牌 `墨@<电脑名>:<对端行号>`；
+    /// 电脑名没记下时退回 `sync:<前 8 位>`；本机行不带这些字段。
+    #[tokio::test]
+    async fn synced_ledger_hits_carry_origin() {
+        use crate::memsync::{FORMAT, MemsyncState, PeerState, SyncOrigin, SyncPage, SyncRow, save_state};
+        let (_d, env) = env();
+        let req = AppendRequest { entry_type: "fact".into(), text: "本机记下：番茄炒蛋要先炒蛋".into(), session_id: Some("11111111-1111-4111-8111-111111111111".into()), ..Default::default() };
+        env.ledger().append(req).unwrap();
+        let (me, pc, other) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+        let page = |from: &str, row: u64, text: &str| {
+            let mut r = SyncRow { row, t: "2026-12-10T10:00:00+08:00".into(), entry_type: "fact".into(), text: text.into(), reference: None, feel: None, by: None, audience: "self".into(), scene: "direct".into(), hash: String::new() };
+            r.hash = r.computed_hash();
+            let p = SyncPage { format: FORMAT.into(), origin: SyncOrigin { instance_id: from.into(), kind: "desktop".into(), label: None, first_row_hash: "e".repeat(64) }, after: row - 1, next: row, has_more: false, rows: vec![r], skipped: vec![], filtered: 0 };
+            (serde_json::to_vec(&p).unwrap(), p)
+        };
+        let (raw, p) = page(&pc, 42, "电脑记下：番茄炒蛋要少放糖");
+        env.ledger().import_sync_page(&raw, &p, &me, &[]).unwrap();
+        let (raw, p) = page(&other, 7, "另一台：番茄炒蛋配米饭");
+        env.ledger().import_sync_page(&raw, &p, &me, &[]).unwrap();
+        let mut st = MemsyncState::default();
+        st.peers.insert(pc.clone(), PeerState { label: Some("书房电脑".into()), ..Default::default() });
+        save_state(&env.paths, &st).unwrap();
+        ngram::update(&env.paths, &env.sessions).unwrap();
+
+        let v = parse(&call(&env, json!({"query": "番茄炒蛋", "surface": "ledger"})).await);
+        let res = v["results"].as_array().unwrap();
+        assert_eq!(res.len(), 3, "{v}");
+        let by_text = |needle: &str| res.iter().find(|r| r["snippet"].as_str().unwrap().contains(needle)).unwrap().clone();
+        let local = by_text("先炒蛋");
+        assert!(local.get("origin").is_none() && local.get("originPtr").is_none() && local.get("imported").is_none(), "{local}");
+        let synced = by_text("少放糖");
+        assert_eq!((synced["origin"].as_str(), synced["originPtr"].as_str(), synced["imported"].as_bool()), (Some("来自 书房电脑"), Some("墨@书房电脑:42"), Some(true)));
+        assert!(synced["ptr"].as_str().unwrap().starts_with("墨:"), "本机门牌照旧");
+        let unnamed = by_text("配米饭");
+        assert_eq!((unnamed["origin"].as_str(), unnamed["originPtr"].as_str()), (Some("来自 sync:cccccccc"), Some("墨@sync:cccccccc:7")));
     }
 
     #[tokio::test]

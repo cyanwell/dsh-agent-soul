@@ -478,6 +478,8 @@ pub struct LedgerEntryView {
     pub scene: String,
     pub imported: bool,
     pub legacy_line: Option<u64>,
+    /// 记忆同步进来的行：「来自 <电脑名>」（取不到电脑名时是「来自 sync:<实例 ID 前 8 位>」）；其余为 `None`（FFI 15）。
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

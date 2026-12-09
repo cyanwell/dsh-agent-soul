@@ -64,6 +64,12 @@ pub mod zeroize_free {
     }
 }
 
+/// 一段文字里有没有密钥：常见 key 格式，或逐字出现已配置 key 的原文（长度 ≥ 8）。
+/// 记忆同步逐行用它（`MEMSYNC-PROTOCOL.md` 第 3、4 节）。
+pub fn secret_hit(text: &str, secrets: &[&str]) -> bool {
+    PATTERNS.iter().any(|(_, re)| re.is_match(text)) || secrets.iter().filter(|s| s.len() >= 8).any(|s| text.contains(*s))
+}
+
 fn list(root: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
     let mut files = Vec::new();
     let mut excluded = Vec::new();
@@ -277,6 +283,28 @@ mod tests {
         assert!(!format!("{:?}", r.blocked).contains("0123456789abcdef"), "命中报告里不带 key 内容");
         assert_eq!(crate::authority::list_files(p.root()).unwrap(), before, "不自动改写权威源");
         assert!(fs::read_dir(p.exports()).map(|d| d.count()).unwrap_or(0) == 0, "被拦下时一个字节都不写");
+    }
+
+    /// 实例 ID（`config/instance.json`）和同步状态（`config/memsync.json`）永不进导出包：
+    /// 否则还原到另一台机器上，就会冒充原来的实例（MEMSYNC-PROTOCOL.md 第 1 节）。
+    #[test]
+    fn instance_id_never_in_export() {
+        let (_d, p, _ledger, _s) = world();
+        let id = crate::memsync::ensure_instance_id(&p, "t").unwrap();
+        crate::memsync::save_state(&p, &crate::memsync::MemsyncState { mode: "both".into(), ..Default::default() }).unwrap();
+        let (files, excluded, _) = scan(&p, &[]).unwrap();
+        assert!(!files.iter().any(|f| f.starts_with("config/")), "{files:?}");
+        assert!(excluded.contains(&"config/".to_string()));
+        let r = export(&p, &[], chrono::Local::now()).unwrap();
+        let tar = fs::read(r.path.as_ref().unwrap()).unwrap();
+        assert!(!tar.windows(id.len()).any(|w| w == id.as_bytes()), "包里不能有实例 ID");
+        assert!(!tar.windows(13).any(|w| w == b"instance.json"));
+        assert!(!tar.windows(12).any(|w| w == b"memsync.json"));
+        // 两个文件都在权威源登记表里（不会被体检当成「未登记的落盘」）
+        assert!(crate::authority::classify("config/instance.json").is_some());
+        assert!(crate::authority::classify("config/memsync.json").is_some());
+        assert!(secret_hit("fake-configured-key-EXAMPLE-42 在这", &[CONFIGURED]));
+        assert!(!secret_hit("短的不比", &["short"]));
     }
 
     fn checksum_ok(h: &[u8]) -> bool {

@@ -8,6 +8,13 @@
 //! - `GET /api/status` → 未配对 `{service, auth:{paired:false}}`，已配对多带统计；
 //! - Host 不在白名单（防 DNS 重绑定）→ 421。
 //!
+//! 记忆同步（FFI 15，`MEMSYNC-PROTOCOL.md` 第 5 节）挂在同一条通道上，同样要配对凭证：
+//! - `GET /api/memory/status?instance=<手机实例 ID>` → `{ok, format, instanceId, label, accept, firstRowHash, received}`；
+//! - `GET /api/memory/export?after=&limit=` → 一页（原始字节原样交给调用方：接收方按它算整页幂等的 sha256）；
+//! - `POST /api/memory/import` body 一页 → `{ok, imported, skipped, lastRow, replayed}`；
+//! - 403 `MEMSYNC_DISABLED`（电脑端 `memorySync.accept` 不含这个方向）、403 `MEMSYNC_INSTANCE_MISMATCH`、
+//!   409 `MEMSYNC_SELF_LOOP` / `MEMSYNC_ORIGIN_CHANGED`、400 `MEMSYNC_BAD_PAGE`、413 超过 64 KB。
+//!
 //! 客户端照 README 的「脚本调用」：凭证放 `X-Chat-Token` 头、不带 `Origin`（CSRF 检查只拦带 Origin 的跨站请求）。
 //! 地址只收 IP 字面量（不做 DNS，没有重绑定可言），Host 头就是这个 `IP:端口`。
 //!
@@ -129,6 +136,12 @@ pub trait DesktopLink: Send + Sync {
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<Value, LinkError>>;
     fn send<'a>(&'a self, token: &'a str, text: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>>;
+    /// 记忆同步：电脑端的实例 ID、允许的方向、首行指纹，以及它从这台手机（`self_instance`）收到的进度。
+    fn memory_status<'a>(&'a self, token: &'a str, self_instance: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>>;
+    /// 记忆同步：拉电脑端的一页。返回响应体的原始字节。
+    fn memory_export<'a>(&'a self, token: &'a str, after: u64, limit: u32, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Vec<u8>, LinkError>>;
+    /// 记忆同步：把本机的一页（序列化好的字节）推给电脑端。
+    fn memory_import<'a>(&'a self, token: &'a str, body: Vec<u8>, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>>;
 }
 
 /// 局域网明文 http 通道。
@@ -166,22 +179,26 @@ impl LanLink {
 
     /// 发一次请求，读回 JSON。非 2xx 按电脑端的错误码映射；错误文本脱敏，并抹掉凭证原文。
     async fn call(&self, method: Method, path: &str, token: Option<&str>, body: Option<Value>, cancel: &CancellationToken) -> Result<(Value, http::HeaderMap), LinkError> {
-        let bytes = match &body {
-            Some(v) => Bytes::from(serde_json::to_vec(v).map_err(|e| LlmError::Decode(e.to_string()))?),
-            None => Bytes::new(),
-        };
+        let bytes = body.as_ref().map(serde_json::to_vec).transpose().map_err(|e| LlmError::Decode(e.to_string()))?.map(Bytes::from);
+        let (raw, headers) = self.call_raw(method, path, token, bytes, cancel).await?;
+        Ok((serde_json::from_slice(&raw).unwrap_or(Value::Null), headers))
+    }
+
+    /// 同 [`Self::call`]，但请求体和 2xx 的响应体都是原始字节。
+    async fn call_raw(&self, method: Method, path: &str, token: Option<&str>, body: Option<Bytes>, cancel: &CancellationToken) -> Result<(Vec<u8>, http::HeaderMap), LinkError> {
         let url = format!("{}{path}", self.base);
-        let sent = self.http.send(method, &url, Self::headers(token, body.is_some())?, bytes, cancel).await.map_err(|e| redact(e.into(), token))?;
+        let json_body = body.is_some();
+        let sent = self.http.send(method, &url, Self::headers(token, json_body)?, body.unwrap_or_default(), cancel).await.map_err(|e| redact(e.into(), token))?;
         let status = sent.status;
         let headers = sent.headers.clone();
         let raw = match sent.read_limited(MAX_BODY, cancel).await.map_err(|e| redact(e.into(), token))? {
             Ok(b) => b,
             Err(_) => return Err(LinkError::Transport(LlmError::Decode("电脑端的响应超过 4MB".into()))),
         };
-        let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         if (200..300).contains(&status) {
-            return Ok((v, headers));
+            return Ok((raw, headers));
         }
+        let v: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
         Err(redact(map_status(status, &v), token))
     }
 }
@@ -192,6 +209,21 @@ fn map_status(status: u16, v: &Value) -> LinkError {
     let hint = v.get("hint").and_then(Value::as_str).unwrap_or("");
     let detail = |fallback: &str| safe_error_text(if hint.is_empty() { fallback } else { hint });
     match (status, code) {
+        // 记忆同步（MEMSYNC-PROTOCOL.md 第 5 节）
+        (403, "MEMSYNC_DISABLED") => LinkError::Gate {
+            code: "MEMSYNC_DESKTOP_DISABLED",
+            detail: detail("电脑端没有打开记忆同步，或不允许这个方向：在电脑的「手机配对」页里打开"),
+        },
+        (403, "MEMSYNC_INSTANCE_MISMATCH") => LinkError::Gate { code: "MEMSYNC_INSTANCE_MISMATCH", detail: detail("电脑端发现这台手机换了实例 ID，拒绝同步") },
+        (409, "MEMSYNC_SELF_LOOP") => LinkError::Gate { code: "MEMSYNC_SELF_LOOP", detail: detail("电脑端收到的是它自己发出的页") },
+        (409, "MEMSYNC_ORIGIN_CHANGED") => LinkError::Gate {
+            code: "MEMSYNC_ORIGIN_CHANGED",
+            detail: detail("电脑端认为这台手机的账本换了：请到电脑的「手机配对」页处理"),
+        },
+        (400, "MEMSYNC_BAD_PAGE") => LinkError::Gate { code: "MEMSYNC_BAD_PAGE", detail: detail("电脑端说这一页的格式不对") },
+        (403, "MEMSYNC_READONLY") => LinkError::Gate { code: "MEMSYNC_READONLY", detail: detail("电脑端是只读部署，不收推送") },
+        (503, "MEMSYNC_NO_INSTANCE") => LinkError::Gate { code: "MEMSYNC_NO_INSTANCE", detail: detail("电脑端还没有实例 ID（数据目录写不进去？）") },
+        (503, "MEMSYNC_BUSY") => LinkError::Gate { code: "MEMSYNC_BUSY", detail: detail("电脑端正忙，稍后再试") },
         (403, "PAIRING_FAILED") => LinkError::Gate { code: "PAIRING_FAILED", detail: detail("配对失败：配对码不对、已过期或已用过。请在电脑上重新生成后再试") },
         (401, _) => LinkError::Gate { code: "LINK_UNPAIRED", detail: detail("电脑端不认这台设备了（可能被撤销），请重新配对") },
         (421, _) => LinkError::Gate { code: "LINK_HOST_REJECTED", detail: "电脑端拒绝了这个地址：要用电脑本机网卡上的局域网 IP".into() },
@@ -314,6 +346,30 @@ impl DesktopLink for LanLink {
             Ok(self.call(Method::POST, "/api/send", Some(token), Some(json!({"text": t})), cancel).await?.0)
         })
     }
+
+    fn memory_status<'a>(&'a self, token: &'a str, self_instance: &'a str, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>> {
+        Box::pin(async move {
+            // 实例 ID 只有十六进制字符，拼进查询串不用转义；不合法的在发出前就挡住
+            if self_instance.is_empty() || !self_instance.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid("INVALID_INPUT", "instance", "本机实例 ID 不合法"));
+            }
+            Ok(self.call(Method::GET, &format!("/api/memory/status?instance={self_instance}"), Some(token), None, cancel).await?.0)
+        })
+    }
+
+    fn memory_export<'a>(&'a self, token: &'a str, after: u64, limit: u32, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Vec<u8>, LinkError>> {
+        Box::pin(async move {
+            let q = format!("/api/memory/export?after={after}&limit={}", limit.clamp(1, 500));
+            Ok(self.call_raw(Method::GET, &q, Some(token), None, cancel).await?.0)
+        })
+    }
+
+    fn memory_import<'a>(&'a self, token: &'a str, body: Vec<u8>, cancel: &'a CancellationToken) -> BoxFuture<'a, Result<Value, LinkError>> {
+        Box::pin(async move {
+            let (raw, _) = self.call_raw(Method::POST, "/api/memory/import", Some(token), Some(Bytes::from(body)), cancel).await?;
+            Ok(serde_json::from_slice(&raw).unwrap_or(Value::Null))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +422,17 @@ mod tests {
         assert_eq!(g(429, json!({"error": "QUEUE_FULL"})), "LINK_QUEUE_FULL");
         assert_eq!(g(500, json!({"error": "PERSIST_FAILED"})), "LINK_PERSIST_FAILED");
         assert!(matches!(map_status(418, &json!({"error": "TEAPOT"})), LinkError::Http { status: 418, .. }));
+        // 记忆同步的错误码（MEMSYNC-PROTOCOL.md 第 5 节）
+        assert_eq!(g(403, json!({"error": "MEMSYNC_DISABLED"})), "MEMSYNC_DESKTOP_DISABLED");
+        assert_eq!(g(403, json!({"error": "MEMSYNC_INSTANCE_MISMATCH"})), "MEMSYNC_INSTANCE_MISMATCH");
+        assert_eq!(g(409, json!({"error": "MEMSYNC_SELF_LOOP"})), "MEMSYNC_SELF_LOOP");
+        assert_eq!(g(409, json!({"error": "MEMSYNC_ORIGIN_CHANGED"})), "MEMSYNC_ORIGIN_CHANGED");
+        assert_eq!(g(400, json!({"error": "MEMSYNC_BAD_PAGE"})), "MEMSYNC_BAD_PAGE");
+        assert_eq!(g(403, json!({"error": "MEMSYNC_READONLY"})), "MEMSYNC_READONLY");
+        assert_eq!(g(503, json!({"error": "MEMSYNC_NO_INSTANCE"})), "MEMSYNC_NO_INSTANCE");
+        assert_eq!(g(503, json!({"error": "MEMSYNC_BUSY"})), "MEMSYNC_BUSY");
+        assert!(matches!(map_status(413, &json!({"error": "BODY_TOO_LARGE"})), LinkError::Invalid { code: "BODY_TOO_LARGE", .. }));
+        assert!(matches!(map_status(403, &json!({"error": "FORBIDDEN"})), LinkError::Http { status: 403, .. }), "别的 403 不冒充同步错误");
         let tok = "FAKE-test-token-123456";
         let e = redact(LinkError::Http { status: 500, detail: format!("echo {tok}") }, Some(tok));
         assert!(matches!(e, LinkError::Http { status: 500, ref detail } if detail == "echo ***"), "{e:?}");
