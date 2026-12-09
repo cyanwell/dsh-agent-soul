@@ -216,6 +216,34 @@
       <div id="deviceList"><div class="as-empty">加载已配对设备中…</div></div>
     </section>
   </div>
+
+  <!-- 记忆同步（agent-soul-memsync/v1）：默认关，两端都允许才会执行 -->
+  <section class="as-card" id="memsyncCard" style="margin-top:18px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+      <div>
+        <strong style="font-size:14.5px">记忆同步</strong>
+        <span class="as-pill info" id="memsyncPill" style="margin-left:6px">读取中…</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+          <input type="checkbox" id="memsyncOn"> 允许与已配对手机同步记忆
+        </label>
+        <select id="memsyncMode" style="padding:5px 8px;border-radius:8px">
+          <option value="pull">pull · 手机可从电脑拉</option>
+          <option value="push">push · 手机可推给电脑</option>
+          <option value="both">both · 双向</option>
+        </select>
+        <button class="as-btn as-btn-primary" id="btnMemsyncSave" type="button" style="padding:5px 14px;font-size:12.5px">保存</button>
+      </div>
+    </div>
+    <div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.7">
+      • 只交换账本《墨》里本机写的 fact / gain / loss / shelved 条目，且受众为 self / owner / public、场景为 direct / system。<br>
+      • 不同步：SELF、人格、宪章、设置、密钥、配对文件、会话原文、lead / promise / persona / container 条目，以及任何导入进来的行。<br>
+      • 手机推来的条目一律作为「导入行」入账，召回时标「来自 &lt;手机名&gt;」，账本只追加，导入后撤不掉。<br>
+      • 手机通道是局域网明文 HTTP，同一网络里能被嗅探；只在信任的网络里打开。
+    </div>
+    <div id="memsyncOrigins" style="margin-top:10px"></div>
+  </section>
 </div>
 
 <script type="module">
@@ -384,10 +412,87 @@ function renderStatus() {
   }
 }
 
+// —— 记忆同步 ——
+const MEMSYNC_SOURCE = { 'pairing-page': '本页设置', config: 'config.json', default: '默认' };
+let memsyncDirty = false;
+
+function renderMemsync(ms) {
+  const pill = $('memsyncPill');
+  if (!ms) {
+    pill.className = 'as-pill warn';
+    pill.textContent = '状态不可用';
+    return;
+  }
+  const on = ms.accept && ms.accept !== 'off';
+  pill.className = 'as-pill ' + (on ? 'ok' : 'info');
+  pill.textContent = (on ? '已开 · ' + ms.accept : '已关') + '（来源：' + (MEMSYNC_SOURCE[ms.source] || ms.source) + '）';
+  if (!memsyncDirty) {
+    $('memsyncOn').checked = on;
+    $('memsyncMode').value = on ? ms.accept : 'both';
+    $('memsyncMode').disabled = !on;
+  }
+  const origins = Array.isArray(ms.origins) ? ms.origins : [];
+  if (!origins.length) {
+    $('memsyncOrigins').innerHTML = '<div class="as-empty" style="padding:8px 0">还没有从任何手机收到过记忆。</div>';
+    return;
+  }
+  $('memsyncOrigins').innerHTML = origins.map((o) => {
+    const seen = o.lastSeenAt ? new Date(o.lastSeenAt).toLocaleString('zh-CN', { hour12: false }) : '—';
+    return '<div class="dev-row">' +
+      '<div style="min-width:0;flex:1">' +
+        '<div style="font-size:13px;font-weight:500">' + escapeHtml(o.label || ('sync:' + o.instanceId.slice(0, 8))) + '</div>' +
+        '<div style="font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace);margin-top:3px">' +
+          '实例 ' + escapeHtml(o.instanceId.slice(0, 8)) + '… · 已收 ' + escapeHtml(o.rows == null ? '?' : o.rows) + ' 条 · 进度 墨:' + escapeHtml(o.lastRow || 0) +
+          ' · 最近 ' + escapeHtml(seen) + (o.epochRecorded ? '' : ' · 纪元未记录') +
+        '</div>' +
+      '</div>' +
+      '<button type="button" class="as-btn as-btn-ghost" data-reset-epoch="' + escapeHtml(o.instanceId) + '" style="padding:4px 10px;font-size:11.5px">重置这台手机的同步纪元</button>' +
+    '</div>';
+  }).join('');
+  $('memsyncOrigins').querySelectorAll('button[data-reset-epoch]').forEach((b) => {
+    b.addEventListener('click', () => resetEpoch(b.dataset.resetEpoch, b));
+  });
+}
+
+async function saveMemsync() {
+  const accept = $('memsyncOn').checked ? $('memsyncMode').value : 'off';
+  $('btnMemsyncSave').disabled = true;
+  try {
+    const r = await apiPost('/api/chat/memsync', { accept });
+    if (!r || !r.ok) throw new Error((r && (r.hint || r.error)) || '保存失败');
+    memsyncDirty = false;
+    renderMemsync(r);
+    toast('记忆同步已设为 ' + r.accept, 'ok');
+  } catch (e) {
+    toast('保存失败：' + e.message, 'bad');
+  } finally {
+    $('btnMemsyncSave').disabled = false;
+  }
+}
+
+async function resetEpoch(id, btn) {
+  if (!window.confirm('确认重置这台手机的同步纪元？\n只在你确认手机账本是有意替换（重装 / 还原）时这样做。已导入的条目不会删除，实例绑定不变。')) return;
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/chat/memsync/reset-epoch?instance=' + encodeURIComponent(id), {});
+    if (!r || !r.ok) throw new Error((r && (r.hint || r.error)) || '重置失败');
+    toast('已重置同步纪元，下次推送会重新记录', 'ok');
+    await loadStatus();
+  } catch (e) {
+    btn.disabled = false;
+    toast('重置失败：' + e.message, 'bad');
+  }
+}
+
+$('memsyncOn').addEventListener('change', () => { memsyncDirty = true; $('memsyncMode').disabled = !$('memsyncOn').checked; });
+$('memsyncMode').addEventListener('change', () => { memsyncDirty = true; });
+$('btnMemsyncSave').addEventListener('click', saveMemsync);
+
 async function loadStatus() {
   try {
     S.status = await apiGet('/api/chat/status');
     renderStatus();
+    renderMemsync(S.status && S.status.memorySync);
   } catch (e) {
     $('chatStatePill').className = 'as-pill bad';
     $('chatStatePill').textContent = '状态读取失败';
