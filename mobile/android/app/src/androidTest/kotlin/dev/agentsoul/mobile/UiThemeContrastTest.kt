@@ -1,0 +1,94 @@
+package dev.agentsoul.mobile
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.agentsoul.mobile.ui.theme.AppearancePrefs
+import dev.agentsoul.mobile.ui.theme.MotionMode
+import dev.agentsoul.mobile.ui.theme.SoulPalettes
+import dev.agentsoul.mobile.ui.theme.SoulThemeId
+import dev.agentsoul.mobile.ui.theme.ThemePrefs
+import dev.agentsoul.mobile.ui.theme.toColorScheme
+import dev.agentsoul.mobile.ui.theme.wcagContrast
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * 8 套主题的对比度门禁：照搬电脑端 theme.rs 的 verify_all_themes_wcag_compliance（同一组前景、背景、阈值），
+ * 再加上手机端映射给 Material3 的 on* 色必须够用。纯计算，不碰引擎。
+ */
+@RunWith(AndroidJUnit4::class)
+class UiThemeContrastTest {
+
+    @Test
+    fun eightThemesInDesktopOrder() {
+        assertEquals(
+            listOf("abyssal-biolume", "obsidian-prism", "spatial-astral-study", "neo-celadon-editorial", "sunlit-conservatory", "astrolabe-lattice", "golden-dusk-study", "gemini-starcat"),
+            SoulThemeId.entries.map { it.slug },
+        )
+        assertEquals(listOf(SoulThemeId.Celadon, SoulThemeId.Sunlit), SoulPalettes.all.filter { it.isLight }.map { it.id })
+    }
+
+    @Test
+    fun wcagSameRulesAsDesktop() {
+        val bad = mutableListOf<String>()
+        for (p in SoulPalettes.all) {
+            val surfaces = listOf("surface_0" to p.surface0, "surface_1" to p.surface1, "surface_2" to p.surface2, "surface_3" to p.surface3, "surface_4" to p.surface4)
+            val fgs = listOf(
+                Triple("text_primary", p.textPrimary, 7.0),
+                Triple("text_secondary", p.textSecondary, 4.5),
+                Triple("text_muted", p.textMuted, 4.5),
+                Triple("accent_primary", p.accentPrimary, 4.5),
+                Triple("accent_secondary", p.accentSecondary, 4.5),
+                Triple("semantic_ok", p.ok, 4.5),
+                Triple("semantic_warn", p.warn, 4.5),
+                Triple("semantic_err", p.err, 4.5),
+                Triple("semantic_info", p.info, 4.5),
+                Triple("seal_red", p.sealRed, 4.5),
+            )
+            for ((sn, bg) in surfaces) for ((fn, fg, min) in fgs) {
+                val r = wcagContrast(fg, bg)
+                if (r < min) bad += "${p.id} $fn on $sn: %.2f < %.1f".format(r, min)
+            }
+            val code = wcagContrast(p.codeText, p.codeBg)
+            if (code < 7.0) bad += "${p.id} code_text on code_bg: %.2f".format(code)
+            val hair = wcagContrast(p.hairline, p.surface1)
+            if (hair < 1.65) bad += "${p.id} hairline on surface_1: %.2f".format(hair)
+        }
+        assertTrue(bad.joinToString("\n"), bad.isEmpty())
+    }
+
+    @Test
+    fun materialOnColorsReadable() {
+        val bad = mutableListOf<String>()
+        for (p in SoulPalettes.all) {
+            val cs = p.toColorScheme()
+            listOf(
+                Triple("onPrimary/primary", cs.onPrimary, cs.primary),
+                Triple("onSecondary/secondary", cs.onSecondary, cs.secondary),
+                Triple("onError/error", cs.onError, cs.error),
+                Triple("onPrimaryContainer/primaryContainer", cs.onPrimaryContainer, cs.primaryContainer),
+                Triple("onSurface/surfaceContainerHigh", cs.onSurface, cs.surfaceContainerHigh),
+                Triple("onErrorContainer/errorContainer", cs.onErrorContainer, cs.errorContainer),
+            ).forEach { (name, fg, bg) ->
+                val r = wcagContrast(fg, bg)
+                if (r < 4.5) bad += "${p.id} $name: %.2f".format(r)
+            }
+        }
+        assertTrue(bad.joinToString("\n"), bad.isEmpty())
+    }
+
+    @Test
+    fun motionAndThemeDefaults() {
+        val none = AppearancePrefs()
+        // 没选过：动效跟随系统「移除动画」，主题跟随系统明暗
+        assertEquals(MotionMode.Off, ThemePrefs.effectiveMotion(none, systemOff = true))
+        assertEquals(MotionMode.Full, ThemePrefs.effectiveMotion(none, systemOff = false))
+        assertEquals(SoulThemeId.Abyssal, ThemePrefs.effectiveTheme(none, systemDark = true))
+        assertEquals(SoulThemeId.Celadon, ThemePrefs.effectiveTheme(none, systemDark = false))
+        // 用户明确选过的优先
+        val chosen = AppearancePrefs(themeId = SoulThemeId.Starcat, motion = MotionMode.Reduced)
+        assertEquals(MotionMode.Reduced, ThemePrefs.effectiveMotion(chosen, systemOff = true))
+        assertEquals(SoulThemeId.Starcat, ThemePrefs.effectiveTheme(chosen, systemDark = false))
+    }
+}

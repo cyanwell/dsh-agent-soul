@@ -40,10 +40,43 @@ import dev.agentsoul.mobile.core.ExportReport
 import dev.agentsoul.mobile.core.HeartbeatPolicy
 import dev.agentsoul.mobile.core.QuietHours
 import dev.agentsoul.mobile.engine.WorkScheduler
+import androidx.compose.material3.Icon
+import androidx.compose.ui.platform.LocalContext
+import dev.agentsoul.mobile.ui.components.CardTitle
+import dev.agentsoul.mobile.ui.components.PageHeader
+import dev.agentsoul.mobile.ui.components.SoulCard
+import dev.agentsoul.mobile.ui.components.SoulIcons
+import dev.agentsoul.mobile.ui.theme.Soul
+import dev.agentsoul.mobile.ui.theme.ThemePrefs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+
+/** 设置首页顶部的外观摘要条（电脑端 settings_panel.rs:7003-7026「当前外观 · 主题 · 字号 · 动效」）。 */
+@Composable
+private fun AppearanceSummary(onOpen: () -> Unit) {
+    val ctx = LocalContext.current
+    val prefs by ThemePrefs.get(ctx).state.collectAsStateWithLifecycle()
+    val p = Soul.palette
+    SoulCard(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp).testTag("open_appearance"),
+        accentBar = p.accentPrimary,
+        onClick = onOpen,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("当前外观 · ${p.id.displayName}", style = Soul.type.subtitle)
+                Text(
+                    "字号 ${(prefs.fontScale * 100).roundToInt()}% · ${Soul.motion.label}" + (if (prefs.themeId == null) " · 跟随系统明暗" else ""),
+                    style = Soul.type.caption,
+                )
+            }
+            Icon(SoulIcons.ChevronRight, contentDescription = "打开外观", tint = p.textMuted)
+        }
+    }
+}
 
 class SettingsVm(app: Application) : EngineVm(app) {
     private val _auto = MutableStateFlow<AutonomySettings?>(null)
@@ -109,17 +142,16 @@ class SettingsVm(app: Application) : EngineVm(app) {
 
 @Composable
 private fun Section(title: String, content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall)
-            content()
-        }
+    SoulCard(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp)) {
+        CardTitle(title)
+        content()
     }
 }
 
 @Composable
 fun SettingsScreen(
     onOpenProviders: () -> Unit,
+    onOpenAppearance: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
     onLedgerRenamed: () -> Unit = {},
     vm: SettingsVm = viewModel(),
@@ -139,6 +171,8 @@ fun SettingsScreen(
         if (r != null && r.blocked.isEmpty() && r.path.isNotEmpty()) saf.launch(File(r.path).name)
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        PageHeader("设置", "模型、外观、灵魂机制与导出")
+        AppearanceSummary(onOpenAppearance)
         ErrorLine(err) { vm.dismissError() }
         notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp)) }
         Section("供应商与密钥") {
