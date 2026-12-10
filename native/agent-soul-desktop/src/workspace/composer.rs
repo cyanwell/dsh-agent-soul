@@ -73,13 +73,27 @@ pub enum ComposerAction {
     },
 }
 
-/// 输入舱附加状态（提及胶囊、排队队列、弹窗标记）。
+/// 输入舱附加状态（提及胶囊、排队队列、弹窗标记、IME 与剪贴板贴图防抖）。
 #[derive(Debug, Default, Clone)]
 pub struct ComposerUiState {
     pub mentions: Vec<MentionChip>,
     pub queued_messages: Vec<String>,
     pub drag_hover_active: bool,
     pub vision_gate_warning: Option<String>,
+    pub ime_composing: bool,
+    pub ime_suppress_enter_until: Option<std::time::Instant>,
+    pub ctrl_v_was_down: bool,
+    pub last_text_paste_at: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+fn is_vk_v_pressed() -> bool {
+    extern "system" {
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+    }
+    // 0x56 = 'V'
+    unsafe { (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0 }
 }
 
 impl ComposerUiState {
@@ -537,10 +551,99 @@ pub fn render_composer(
                         .color(tp.text_muted),
                 );
             } else {
-                // 先在 TextEdit 消费前检测无 Shift 的 Enter 提交（仅当输入框有焦点）
+                // 先在 TextEdit 消费前检测 IME 状态、无 Shift 的 Enter 提交、以及 Ctrl+V 图片粘贴
                 let te_id = Id::new("workspace_composer_input");
                 let has_focus = ui.memory(|m| m.has_focus(te_id));
+                let now = std::time::Instant::now();
+
+                // 跟踪本帧 IME 事件与文本粘贴事件，避免中文输入法按 Enter 上屏英文时误发送
+                let (has_ime_event, has_text_paste, mod_cmd_only, key_v_release) = ui.ctx().input(|i| {
+                    let mut ime_ev = false;
+                    let mut text_paste = false;
+                    let mut v_rel = false;
+                    for ev in &i.events {
+                        match ev {
+                            egui::Event::Ime(ime) => {
+                                ime_ev = true;
+                                match ime {
+                                    egui::ImeEvent::Preedit(s) => {
+                                        composer_state.ime_composing = !s.is_empty();
+                                        composer_state.ime_suppress_enter_until =
+                                            Some(now + std::time::Duration::from_millis(120));
+                                    }
+                                    egui::ImeEvent::Commit(_) => {
+                                        composer_state.ime_composing = false;
+                                        composer_state.ime_suppress_enter_until =
+                                            Some(now + std::time::Duration::from_millis(120));
+                                    }
+                                    egui::ImeEvent::Enabled | egui::ImeEvent::Disabled => {
+                                        composer_state.ime_composing = false;
+                                    }
+                                }
+                            }
+                            egui::Event::Paste(s) if !s.is_empty() => {
+                                text_paste = true;
+                            }
+                            egui::Event::Key {
+                                key: Key::V,
+                                pressed: false,
+                                modifiers,
+                                ..
+                            } if modifiers.command && !modifiers.alt && !modifiers.shift => {
+                                v_rel = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let cmd_only = i.modifiers.command && !i.modifiers.alt && !i.modifiers.shift;
+                    (ime_ev, text_paste, cmd_only, v_rel)
+                });
+                if has_text_paste {
+                    composer_state.last_text_paste_at = Some(now);
+                }
+
+                // 绕过 egui-winit 0.31 在剪贴板为图片时吞掉 Ctrl+V KeyDown 的问题
+                let paste_image_triggered = if has_focus || !ui.ctx().wants_keyboard_input() {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let v_down = mod_cmd_only && is_vk_v_pressed();
+                        let rising = v_down && !composer_state.ctrl_v_was_down;
+                        composer_state.ctrl_v_was_down = v_down;
+                        let recent_text_paste = has_text_paste
+                            || composer_state
+                                .last_text_paste_at
+                                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(80));
+                        rising && !recent_text_paste
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let recent_text_paste = has_text_paste
+                            || composer_state
+                                .last_text_paste_at
+                                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(400));
+                        key_v_release && !recent_text_paste
+                    }
+                } else {
+                    composer_state.ctrl_v_was_down = false;
+                    let _ = (mod_cmd_only, key_v_release);
+                    false
+                };
+                if paste_image_triggered {
+                    if model_supports_vision == Some(false) {
+                        composer_state.vision_gate_warning = Some(format!(
+                            "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
+                        ));
+                    } else {
+                        actions.push(ComposerAction::TriggerPasteImage);
+                    }
+                }
+
                 if has_focus {
+                    let ime_guard_active = composer_state.ime_composing
+                        || has_ime_event
+                        || composer_state
+                            .ime_suppress_enter_until
+                            .is_some_and(|until| now < until);
                     let hit = ui.ctx().input_mut(|i| {
                         if !i.modifiers.shift && !i.modifiers.ctrl && !i.modifiers.alt {
                             i.consume_key(Modifiers::NONE, Key::Enter)
@@ -548,7 +651,7 @@ pub fn render_composer(
                             false
                         }
                     });
-                    if hit {
+                    if hit && !ime_guard_active {
                         enter_submit = true;
                     }
                 }
