@@ -1,8 +1,16 @@
 // 底栏「对话」：当前会话、历史帧（「加载更早」往前翻）、进行中的回合（流式、停止、插话；打开会话时接回在跑的回合）、
 // 思考和工具折叠、助手回复按 Markdown 渲染、ask_user、审批、续跑 / 放弃横幅、肺活量条和换气、贴图、会话列表。
 // 红线（同安卓）：结果不明永不自动重发（只有用户点了「续跑」才动）；一个会话同时只有一个回合，回合进行中再发是插话。
-// 回合怎么跟：开新回合（startTurn）、续跑（resolveInterrupted）、接回（attachTurn）都走同一条显示路径：
+// 回合怎么跟：开新回合（startTurn）、续跑（resolveInterrupted）、继续执行（continueTurn）、接回（attachTurn）都走同一条显示路径：
 // beginLive 拿一个跟随号 → sinkFor(号) 收更新 → adopt 记下控制；切会话、页面销毁时 detachLive 只放掉更新，回合照常跑。
+// FFI 17（照安卓 ui/chat/*）：
+// - 主动想起的线索卡（UpdateKind.MemoryRecall）：不落帧，按「会话 + turnId」留在 common/chat/Recalls.ets，
+//   挂在这一轮的用户消息下面、回复上面；还没对上号时先放在进行中回合的最上面。点卡打开门牌原文抽屉（view/echo/EchoOpenSheet）。
+// - 步数到顶（StepLimit）横幅和「继续执行（+80 步）」；输入区选本轮步数（跟随设置 / 120 / 300 / 不封顶）。
+// - 会话级模型：右上「⋯」菜单或标题下面那行打开，可以跟随全局或单独选供应商、模型、思考强度。
+// - 会话列表的检索：标题、ID 当场筛，2 个字起再查正文（searchSessions），点命中打开那个会话并滚到那一帧。
+// - 历史 assistant 帧的思考（reasoning）默认折叠显示。
+// - 引擎重启（AppStorage engineGeneration 变了）整页重载，原来的会话还在就留在它上面；线索一起清空。
 import image from '@ohos.multimedia.image';
 import promptAction from '@ohos.promptAction';
 import {
@@ -18,6 +26,8 @@ import {
   FrameItem,
   ImageBytes,
   MAX_IMAGES,
+  MemoryRecallInfo,
+  ModelChoice,
   PendingTurn,
   PendingTurnKind,
   PhaseKind,
@@ -27,12 +37,15 @@ import {
   TurnControl,
   TurnEnd,
   TurnEndedEvent,
+  TurnOriginKind,
   TurnPhase,
   TurnSink,
   TurnUpdate,
+  UNLIMITED_STEPS,
   UpdateKind,
   askReply,
   checkImages,
+  checkMaxSteps,
   describeError,
   endOf,
   phaseOf
@@ -40,7 +53,7 @@ import {
 import { onTurnEnded, onTurnStarted } from '../engine/EngineBus';
 import { getEngine } from '../engine/EngineHolder';
 import { beginTurnBackground, settleTurnBackground, watchTurnsForBackground } from '../common/BackgroundTurn';
-import { ChatItem, eventLabel, groupFrames, mergeTool, phaseLabel, shortTime } from '../common/Logic';
+import { ChatItem, DEFAULT_LEDGER_NAME, eventLabel, groupFrames, mergeTool, phaseLabel, shortTime } from '../common/Logic';
 import { forgetSession, renameSession, sessionTitle } from '../common/SessionTitles';
 import { Palette, paletteFor } from '../common/Theme';
 import {
@@ -52,10 +65,42 @@ import {
   pendingTitle
 } from '../common/chat/ChatText';
 import { PendingPic, decodeImage, pickImageUris, readPickedImage } from '../common/chat/Images';
+import { ChatOpenRequest, parseChatOpen } from '../common/chat/ChatJump';
+import {
+  RecallMark,
+  anchorLooseRecalls,
+  anchorTurnRecalls,
+  bindRecallTurn,
+  clearRecalls,
+  forgetSessionRecalls,
+  lastUserSeq,
+  nextFollowToken,
+  noteRecall,
+  placeRecalls,
+  recallMeta,
+  recallScore,
+  recallSheetTitle,
+  recallSnippet
+} from '../common/chat/Recalls';
+import {
+  StepCap,
+  effortSuffix,
+  itemIndexOfSeq,
+  loadStepCap,
+  saveStepCap,
+  stepCapOf,
+  stepCapToast,
+  withReasoning
+} from '../common/chat/TurnControls';
 import { Collapsible, ErrorLine, ToolGroup } from './Widgets';
 import { FrameThumb, ImageViewer, PicThumb } from './chat/ChatImages';
 import { LungBar } from './chat/LungBar';
 import { MarkdownView } from './chat/MarkdownView';
+import { RecallCard } from './chat/RecallCard';
+import { SessionModelPanel } from './chat/SessionModelPanel';
+import { BODY_MIN_CHARS, SessionBodySearch } from './chat/SessionSearch';
+import { StepCapChip, StepLimitBanner } from './chat/TurnControls';
+import { EchoOpenSheet } from './echo/EchoOpenSheet';
 
 @Extend(Button)
 function primaryButton(p: Palette) {
@@ -79,6 +124,10 @@ const EMPTY_ASK: AskPrompt = { id: '', question: '', options: [], allowFreeText:
 const FIRST_PAGE: number = 100;
 const EARLIER_PAGE: number = 50;
 const MAX_FRAMES: number = 2000;
+/** 检索点进来、命中的那一帧不在已加载的页里时，最多往前翻几页（每页 FIRST_PAGE 帧，同安卓 JUMP_PAGES）。 */
+const JUMP_PAGES: number = 5;
+/** 主动想起推来后查这一轮用户消息时取最近几帧。 */
+const RECALL_PROBE_FRAMES: number = 50;
 /** 附件缩略图解码时的长边（px）。 */
 const PIC_THUMB_EDGE: number = 116;
 
@@ -174,6 +223,32 @@ export struct ChatView {
   @State picKeys: string[] = [];
   @State picking: boolean = false;
   @State viewerOn: boolean = false;
+  /** 引擎代数（EngineHolder.ENGINE_GENERATION_KEY）：重启成功 +1，变了就整页重载。 */
+  @StorageProp('engineGeneration') @Watch('onGeneration') engineGen: number = 0;
+  /** 别的页面让这里打开某个会话（common/chat/ChatJump.ets 的 CHAT_OPEN_REQUEST_KEY，装饰器里写字面值）。 */
+  @StorageProp('chatOpenRequest') @Watch('onOpenRequest') openRequest: string = '';
+  /** 账本的显示名：线索卡把 `墨:12` 说成「<账本名> 第 12 行」。 */
+  @State ledgerName: string = DEFAULT_LEDGER_NAME;
+  // —— 主动想起（FFI 17）：当前会话已经对上号、用户帧在已加载页里的线索；进行中回合还没对上号的线索 ——
+  @State recallView: RecallMark[] = [];
+  @State recallLive: RecallMark[] = [];
+  // —— 门牌原文抽屉（点线索卡打开） ——
+  @State echoPtr: string = '';
+  @State echoTitle: string = '';
+  // —— 步数到顶（A33）：上一轮以 StepLimit 结束，对话末尾给「继续执行」 ——
+  @State limitOn: boolean = false;
+  @State limitSteps: number = 0;
+  // —— 本轮步数上限（A32）：STEP_CAPS 的 key，记在本机 ——
+  @State stepCapKey: string = 'follow';
+  // —— 会话级模型（A31）：smProvider 为空 = 这个会话跟随全局；g* 是全局选的 ——
+  @State smProvider: string = '';
+  @State smModel: string = '';
+  @State smEffort: string = '';
+  @State gModel: string = '';
+  @State gEffort: string = '';
+  @State modelPanelOn: boolean = false;
+  // —— 会话列表的检索（F02） ——
+  @State sessionQuery: string = '';
 
   private engine: EngineApi = getEngine();
   private scroller: Scroller = new Scroller();
@@ -196,6 +271,10 @@ export struct ChatView {
   private viewerTotal: number = 1;
   private vitalsBusy: boolean = false;
   private vitalsAgain: boolean = false;
+  /** 步数到顶横幅属于哪个会话（换了会话就不显示）。 */
+  private limitSid: string = '';
+  /** 页面还没起来时收到的「打开会话」请求（start 里第一次打开会话时照办）。 */
+  private pendingOpen: ChatOpenRequest | null = null;
   private offStarted: () => void = () => {};
   private offEnded: () => void = () => {};
 
@@ -212,6 +291,7 @@ export struct ChatView {
     this.offEnded = onTurnEnded((e: TurnEndedEvent) => {
       this.onBusTurnEnded(e);
     });
+    this.stepCapKey = loadStepCap();
     this.start();
   }
 
@@ -231,6 +311,12 @@ export struct ChatView {
     }
     this.started = true;
     await this.reloadSessions();
+    const req = this.pendingOpen;
+    this.pendingOpen = null;
+    if (req !== null) {
+      await this.openAt(req.sessionId, req.seq);
+      return;
+    }
     if (this.currentId.length === 0) {
       if (this.sessions.length > 0) {
         await this.open(this.sessions[0].id);
@@ -246,14 +332,30 @@ export struct ChatView {
       this.ready = s.llm.ready;
       this.notReadyReason = s.llm.reason ?? '模型没配好';
       this.readinessLoaded = true;
+      this.noteGlobal(s.ledgerName, s.llm.model, s.llm.reasoningEffort ?? '');
     } catch (e) {
       this.error = describeError(e as Error);
     }
   }
 
+  /** 记下账本名和全局选的模型（标题下面那行「全局：…」用）。 */
+  noteGlobal(ledgerName: string, model: string, effort: string): void {
+    this.ledgerName = ledgerName.length > 0 ? ledgerName : DEFAULT_LEDGER_NAME;
+    this.gModel = model;
+    this.gEffort = effort;
+  }
+
+  /** 这个会话单独用的模型（null = 跟随全局）记进界面状态。 */
+  setSessionModelState(c: ModelChoice | null): void {
+    this.smProvider = c !== null ? c.provider : '';
+    this.smModel = c !== null ? c.model : '';
+    this.smEffort = c !== null ? (c.reasoningEffort ?? '') : '';
+  }
+
   /**
    * 取一次就绪状态、当前模型能力（视觉门禁）和水位。时机按契约 §1.10：切会话、回合结束后、换气后、
    * 选模型后（切回对话页时）；不轮询。模型能力查不到（比如模型名为空）就当不知道：不置灰贴图，由引擎在发送时把关。
+   * 会话单独选了模型（FFI 17）时，看图门禁按会话的模型算。
    */
   async refreshHarness(): Promise<void> {
     const sid = this.currentId;
@@ -262,10 +364,24 @@ export struct ChatView {
       this.ready = s.llm.ready;
       this.notReadyReason = s.llm.reason ?? '模型没配好';
       this.readinessLoaded = true;
-      let off = false;
-      if (s.llm.provider.length > 0 && s.llm.model.length > 0) {
+      this.noteGlobal(s.ledgerName, s.llm.model, s.llm.reasoningEffort ?? '');
+      let sm: ModelChoice | null = null;
+      if (sid.length > 0) {
         try {
-          const prof = await this.engine.modelProfile(s.llm.provider, s.llm.model);
+          sm = await this.engine.sessionModel(sid);
+        } catch (e) {
+          sm = null;
+        }
+        if (sid === this.currentId) {
+          this.setSessionModelState(sm);
+        }
+      }
+      const provider = sm !== null ? sm.provider : s.llm.provider;
+      const model = sm !== null ? sm.model : s.llm.model;
+      let off = false;
+      if (provider.length > 0 && model.length > 0) {
+        try {
+          const prof = await this.engine.modelProfile(provider, model);
           off = !prof.supportsVision;
         } catch (e) {
           off = false;
@@ -370,6 +486,9 @@ export struct ChatView {
       this.error = '';
       this.pendingOn = false;
       this.vitalsOn = false;
+      // 到顶横幅、会话模型都跟着会话走：换了会话先收起（会话模型随后由 refreshHarness 重读）
+      this.limitOn = false;
+      this.setSessionModelState(null);
     }
     await this.loadFrames(false);
     await this.refreshPending();
@@ -381,7 +500,9 @@ export struct ChatView {
     this.frames = list;
     this.frameCount = list.length;
     this.hasMore = hasMore;
-    this.items = groupFrames(list);
+    // 历史 assistant 帧的思考（FFI 17）：同一轮各步的思考攒到这一轮显示出来的回复上
+    this.items = withReasoning(groupFrames(list), list);
+    this.refreshRecalls();
   }
 
   /** 刷新帧。keep：保留已经往前翻过的历史（回合结束、换气后用），并且只在原来就停在底部时才滚到底。 */
@@ -397,6 +518,7 @@ export struct ChatView {
         return;
       }
       this.setFrames(b.frames, b.hasMore);
+      this.anchorFallback(sid);
       this.scrollToBottom(!keep);
     } catch (e) {
       this.error = describeError(e as Error);
@@ -410,10 +532,15 @@ export struct ChatView {
 
   /** 会话里一条能显示的都没有时的占位。 */
   showEmpty(): boolean {
-    return this.items.length === 0 && !this.liveOn && !this.showEarlier();
+    return this.items.length === 0 && !this.liveOn && !this.showEarlier() && !this.showLimit();
   }
 
-  /** List 里的条目数（顺序同 build：加载更早、空白占位、条目、进行中的回合）。 */
+  /** 步数到顶横幅（A33）：只认当前会话的；有回合在跑时不显示。 */
+  showLimit(): boolean {
+    return this.limitOn && !this.liveOn && this.limitSid === this.currentId;
+  }
+
+  /** List 里的条目数（顺序同 build：加载更早、空白占位、条目、进行中的回合、到顶横幅）。 */
   listCount(): number {
     let n = this.items.length;
     if (this.showEarlier()) {
@@ -423,6 +550,9 @@ export struct ChatView {
       n += 1;
     }
     if (this.liveOn) {
+      n += 1;
+    }
+    if (this.showLimit()) {
       n += 1;
     }
     return n;
@@ -481,6 +611,8 @@ export struct ChatView {
     try {
       await this.engine.deleteSession(s.id);
       forgetSession(s.id);
+      // 会话删了，它的线索也不留（门牌已经打不开了）
+      forgetSessionRecalls(s.id);
       this.titlesVersion += 1;
       await this.reloadSessions();
       if (this.currentId === s.id) {
@@ -507,8 +639,56 @@ export struct ChatView {
     return sessionTitle(s);
   }
 
+  /** 会话列表一行下面的小字：帧数 · 生成中 / 更新时间 · 会话单独用的模型。 */
+  sessionMetaLine(s: SessionItem): string {
+    const m = s.model;
+    const own = m !== undefined ? ` · 会话模型 ${m.model}` : '';
+    return `${s.frames} 帧 · ${s.activeTurn !== undefined ? '生成中' : shortTime(s.updatedAt)}${own}`;
+  }
+
+  sessionKey(s: SessionItem): string {
+    const m = s.model;
+    return `${s.id}|${this.titlesVersion}|${s.updatedAt}|${s.frames}|${m !== undefined ? m.model : ''}`;
+  }
+
+  /** 会话列表按检索词筛标题（本机改过的名字）和 ID，不分大小写。 */
+  filteredSessions(): SessionItem[] {
+    const q = this.sessionQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return this.sessions;
+    }
+    return this.sessions.filter((s: SessionItem) =>
+      sessionTitle(s).toLowerCase().includes(q) || s.id.toLowerCase().includes(q));
+  }
+
+  /** 检索词够长了：会话列表下面再查正文。 */
+  bodySearchOn(): boolean {
+    return this.sessionQuery.trim().length >= BODY_MIN_CHARS;
+  }
+
+  /** 能不能对话：全局模型配好了，或者这个会话单独选了模型（A31：全局没配好不影响它）。 */
+  canTalk(): boolean {
+    return this.ready || this.smProvider.length > 0;
+  }
+
+  /** 标题下面那行：这个会话用的是哪个模型（「会话：…」单独选的，「全局：…」跟随全局）。 */
+  modelLine(): string {
+    if (this.smProvider.length > 0) {
+      return `会话：${this.smModel}${effortSuffix(this.smEffort)}`;
+    }
+    if (this.ready && this.gModel.length > 0) {
+      return `全局：${this.gModel}${effortSuffix(this.gEffort)}`;
+    }
+    return '模型没配好';
+  }
+
+  /** 「跟随全局」后面括号里写的全局模型。 */
+  globalModelLabel(): string {
+    return this.gModel.length > 0 ? `${this.gModel}${effortSuffix(this.gEffort)}` : '';
+  }
+
   placeholder(): string {
-    if (!this.ready) {
+    if (!this.canTalk()) {
       return '模型没配好';
     }
     if (this.liveOn) {
@@ -519,7 +699,7 @@ export struct ChatView {
 
   /** 发送键能不能点：换气途中不能发（同一会话会报忙）；回合在跑时只能插文字。 */
   canSend(): boolean {
-    if (!this.ready || this.compacting || this.currentId.length === 0) {
+    if (!this.canTalk() || this.compacting || this.currentId.length === 0) {
       return false;
     }
     if (this.input.trim().length > 0) {
@@ -580,21 +760,35 @@ export struct ChatView {
         return;
       }
     }
+    // 本轮步数上限（A32）：输入区选的；「跟随设置」不传，用设置里的 maxSteps
+    const cap = stepCapOf(this.stepCapKey);
+    if (cap.steps >= 0) {
+      const bad = checkMaxSteps(cap.steps);
+      if (bad.length > 0) {
+        this.error = bad;
+        return;
+      }
+    }
     this.input = '';
     this.error = '';
     const token = this.beginLive(text, images.length, '');
-    this.runTurn(token, sid, text, images);
+    this.runTurn(token, sid, text, images, cap.steps);
   }
 
-  async runTurn(token: number, sessionId: string, text: string, images: ImageBytes[]): Promise<void> {
+  /** maxSteps：本轮步数上限，-1 = 跟随设置（不传）。 */
+  async runTurn(token: number, sessionId: string, text: string, images: ImageBytes[], maxSteps: number): Promise<void> {
     try {
-      const c = await this.engine.startTurn(sessionId, text, this.sinkFor(token), images.length > 0 ? images : undefined);
-      // 开起来了：图已经交出去；用户直接发新消息 = 放弃待处理的中断（引擎处理），横幅收起
+      const c = await this.engine.startTurn(sessionId, text, this.sinkFor(token), images.length > 0 ? images : undefined,
+        maxSteps >= 0 ? maxSteps : undefined);
+      // 开起来了：图已经交出去；用户直接发新消息 = 放弃待处理的中断（引擎处理），横幅收起；到顶横幅也不再显示
       if (images.length > 0) {
         this.clearPics();
       }
       this.pendingOn = false;
       this.visionGate = false;
+      if (this.limitSid === sessionId) {
+        this.limitOn = false;
+      }
       this.adopt(token, c);
     } catch (e) {
       const err = e as Error;
@@ -603,6 +797,10 @@ export struct ChatView {
         // 引擎说当前模型不收图：入口置灰，给去设置的提示（图留着，用户自己删）
         this.visionOff = true;
         this.visionGate = true;
+      }
+      if (err instanceof EngineError && err.code === 'PROVIDER_UNCONFIGURED' && this.smProvider.length > 0) {
+        // 会话单独选的供应商后来没了 key（FFI 17）：给改回跟随全局的路
+        this.error = `这个会话单独选的供应商现在没有可用的 key：${err.message}。到供应商页填 key，或者点右上「⋯」→「这个会话用哪个模型」改回「跟随全局」。`;
       }
       // 没开起来：原文还回输入框（不自动重发）
       if (this.input.length === 0) {
@@ -617,7 +815,8 @@ export struct ChatView {
    * 同时申请短时任务（已经有了不重复申请；回合结束时由 EngineBus 的 turnEnded 归还）。
    */
   beginLive(user: string, images: number, note: string): number {
-    this.followToken += 1;
+    // 跟随号全局递增（主动想起的线索按它认是不是这一轮，对话页组件重建了也不会撞号）
+    this.followToken = nextFollowToken();
     this.followTurnId = '';
     this.liveUser = user;
     this.liveImages = images;
@@ -628,6 +827,7 @@ export struct ChatView {
     this.livePhase = phaseOf(PhaseKind.Queued, 0, '');
     this.askOn = false;
     this.liveOn = true;
+    this.refreshRecalls();
     // 回合进行中切到后台：申请短时任务把这一轮跑完
     beginTurnBackground();
     this.scrollToBottom(true);
@@ -646,12 +846,15 @@ export struct ChatView {
 
   /** 拿到了回合的控制：还在跟就记下；已经切走（或者回合已经收尾）就马上 detach，回合照常跑。 */
   adopt(token: number, c: TurnControl): void {
+    // 开回合时引擎可能在 startTurn 返回之前就推来了主动想起：那时还不知道回合 id，这里补上
+    bindRecallTurn(token, c.turnId);
     if (token !== this.followToken || !this.liveOn) {
       c.detach();
       return;
     }
     this.control = c;
     this.followTurnId = c.turnId;
+    this.refreshRecalls();
   }
 
   apply(u: TurnUpdate, token: number): void {
@@ -676,9 +879,282 @@ export struct ChatView {
     } else if (u.kind === UpdateKind.Usage) {
       // 用量变了：借这个时机重取一次水位（契约 §1.10「刷新时机」）
       this.refreshVitals();
+    } else if (u.kind === UpdateKind.MemoryRecall && u.recall !== undefined) {
+      this.onRecall(u.recall as MemoryRecallInfo, token);
     } else if (u.kind === UpdateKind.Finished) {
-      this.error = endMessage(u.end);
+      const end = u.end;
+      if (end !== undefined && end.kind === EndKind.StepLimit) {
+        // 步数到顶（A33）：不当错误报，对话末尾给「继续执行」横幅
+        this.error = '';
+        this.showStepLimit(this.currentId, end.steps ?? 0);
+      } else {
+        this.error = endMessage(end);
+      }
       this.finishLive(token);
+    }
+  }
+
+  // —— 主动想起（FFI 17，契约 §1.17 C） ——
+
+  /**
+   * 回合推来一条线索：按「会话 + turnId」记下（接回时补发的同一条不重复记），先显示在进行中回合的最上面，
+   * 再去查这一轮的用户消息是哪一帧，挂上去（回合结束重读历史后就显示在那条用户消息下面）。
+   */
+  onRecall(r: MemoryRecallInfo, token: number): void {
+    const sid = this.currentId;
+    const turnId = this.followTurnId;
+    if (!noteRecall(sid, turnId, token, r)) {
+      return;
+    }
+    this.refreshRecalls();
+    this.scrollToBottom(false);
+    this.anchorRecalls(sid, token, turnId);
+  }
+
+  /**
+   * 想起只在用户回合第 1 步推，这时这一轮的用户消息已经落盘，而且是会话里最后一条用户发的消息（插话不算）。
+   * 开回合时不能先算：用户帧可能还没落盘。查不到也不报错：回合结束重读历史时再挂到最后一条用户消息下面（anchorFallback）。
+   */
+  async anchorRecalls(sid: string, token: number, turnId: string): Promise<void> {
+    try {
+      const b = await this.engine.frames(sid, RECALL_PROBE_FRAMES);
+      if (anchorTurnRecalls(sid, token, turnId, lastUserSeq(b.frames)) && sid === this.currentId) {
+        this.refreshRecalls();
+      }
+    } catch (e) {
+      // 查不到先不管：线索还显示在进行中的回合里
+    }
+  }
+
+  /** 推来时没查到用户帧的线索（很少见）：回合已经不在跟了，就挂到这一页最后一条用户消息下面（同安卓 open 里的兜底）。 */
+  anchorFallback(sid: string): void {
+    if (!this.liveOn && anchorLooseRecalls(sid, lastUserSeq(this.frames))) {
+      this.refreshRecalls();
+    }
+  }
+
+  /**
+   * 重新摆线索（common/chat/Recalls.placeRecalls）：用户帧在已加载页里的挂在那条消息下面（recallView）；
+   * 进行中回合还没对上号的摆到进行中回合的最上面（recallLive）。挂的那条用户消息在更早的历史里就先不显示，往前翻到了自然出来。
+   */
+  refreshRecalls(): void {
+    const pl = placeRecalls(this.currentId, this.frames, this.liveOn, this.followToken, this.followTurnId);
+    if (pl.under.length > 0 || this.recallView.length > 0) {
+      this.recallView = pl.under;
+    }
+    if (pl.live.length > 0 || this.recallLive.length > 0) {
+      this.recallLive = pl.live;
+    }
+  }
+
+  /** 挂在帧号 seq 那条用户消息下面的线索。 */
+  recallsUnder(seq: number): RecallMark[] {
+    return this.recallView.filter((m: RecallMark) => m.anchor === seq);
+  }
+
+  /** 会话 id → 显示的标题（本机改过名的用本机的）；不在列表里给空串。 */
+  sessionTitleOf(sid: string): string {
+    const v = this.titlesVersion;
+    const s = this.sessions.find((x: SessionItem) => x.id === sid);
+    return s !== undefined && v >= 0 ? sessionTitle(s) : '';
+  }
+
+  recallMetaOf(m: RecallMark): string {
+    return recallMeta(m.recall, this.ledgerName, this.sessionTitleOf(m.recall.sessionId ?? ''));
+  }
+
+  /** 点了线索卡：打开门牌原文抽屉。 */
+  openRecall(m: RecallMark): void {
+    this.echoTitle = recallSheetTitle(m.recall, this.sessionTitleOf(m.recall.sessionId ?? ''));
+    this.echoPtr = m.recall.ptr;
+  }
+
+  /**
+   * 门牌抽屉「到对话里看」、会话检索点进来：打开那个会话，命中的帧不在已加载的页里就往前翻，最多 JUMP_PAGES 页；
+   * 翻到了滚过去，翻不到就提示在更早的地方，列表滚到最上面「加载更早的历史」那里。seq < 0 只打开会话。
+   */
+  async openAt(sid: string, seq: number): Promise<void> {
+    this.showSessions = false;
+    await this.open(sid);
+    if (seq < 0 || sid !== this.currentId) {
+      return;
+    }
+    let pages = 0;
+    while (pages < JUMP_PAGES && sid === this.currentId && this.frames.length > 0 && this.frames[0].seq > seq &&
+      this.hasMore && this.frames.length < MAX_FRAMES) {
+      try {
+        const b = await this.engine.framesBefore(sid, this.frames[0].seq, FIRST_PAGE);
+        if (sid !== this.currentId) {
+          return;
+        }
+        const seen = new Set<number>(this.frames.map((f: FrameItem) => f.seq));
+        const older = b.frames.filter((f: FrameItem) => !seen.has(f.seq));
+        this.setFrames(older.concat(this.frames), b.hasMore && older.length > 0);
+        if (older.length === 0) {
+          break;
+        }
+      } catch (e) {
+        this.error = describeError(e as Error);
+        break;
+      }
+      pages += 1;
+    }
+    if (sid !== this.currentId) {
+      return;
+    }
+    if (this.frames.length > 0 && this.frames[0].seq > seq && this.hasMore) {
+      promptAction.showToast({ message: `第 ${seq} 帧在更早的位置，往上点「加载更早的历史」能翻到`, duration: 3000 });
+      this.keepPosition(0);
+      return;
+    }
+    const idx = itemIndexOfSeq(this.items, seq);
+    if (idx >= 0) {
+      this.keepPosition(idx + (this.showEarlier() ? 1 : 0));
+    }
+  }
+
+  /** 别的页面（记忆、检索、体检的门牌抽屉）让这里打开某个会话：页面已经起来就马上跳，没起来就等 start。 */
+  onOpenRequest(): void {
+    const req = parseChatOpen(this.openRequest);
+    if (req === null) {
+      return;
+    }
+    if (!this.started) {
+      this.pendingOpen = req;
+      return;
+    }
+    this.echoPtr = '';
+    this.modelPanelOn = false;
+    this.openAt(req.sessionId, req.seq);
+  }
+
+  // —— 步数到顶（A33，FFI 17 continueTurn） ——
+
+  showStepLimit(sid: string, steps: number): void {
+    this.limitSid = sid;
+    this.limitSteps = steps;
+    this.limitOn = true;
+    this.scrollToBottom(false);
+  }
+
+  /**
+   * 「继续执行」：引擎在会话末尾落一条用户帧「请继续完成上一轮没做完的工作。」再开回合，这里不另加消息；
+   * 开起来后和续跑一样跟。返回 null 表示回合在接上之前已经跑完了：刷新帧就能看到结果。
+   * 先收起横幅再继续：连点两下也只继续一次。会话里已经有回合在跑（TURN_ACTIVE）就不用再给横幅了；别的错误把横幅留着好再点。
+   */
+  async continueAfterLimit(maxSteps: number): Promise<void> {
+    const sid = this.currentId;
+    if (!this.showLimit() || this.compacting || sid.length === 0) {
+      return;
+    }
+    this.limitOn = false;
+    this.error = '';
+    const token = this.beginLive('', 0, maxSteps === UNLIMITED_STEPS ? '正在继续执行（不封顶）' : '正在继续执行（+80 步）');
+    try {
+      const c = await this.engine.continueTurn(sid, this.sinkFor(token), maxSteps);
+      if (c === null) {
+        // 已经跑完：帧里有结果
+        promptAction.showToast({ message: '这一轮已经跑完了', duration: 2000 });
+        await this.finishLive(token);
+      } else {
+        this.adopt(token, c);
+      }
+    } catch (e) {
+      const err = e as Error;
+      this.error = describeError(err);
+      await this.finishLive(token);
+      const busy = err instanceof EngineError && err.code === 'TURN_ACTIVE';
+      if (!busy && sid === this.currentId) {
+        this.limitSid = sid;
+        this.limitOn = true;
+      }
+    }
+  }
+
+  // —— 本轮步数上限（A32） ——
+
+  pickStepCap(c: StepCap): void {
+    if (c.key === this.stepCapKey) {
+      return;
+    }
+    this.stepCapKey = c.key;
+    saveStepCap(c.key);
+    promptAction.showToast({ message: stepCapToast(c), duration: 2000 });
+  }
+
+  // —— 会话级模型（A31） ——
+
+  /** 右上「⋯」菜单。 */
+  chatMenu(): MenuElement[] {
+    const out: MenuElement[] = [];
+    out.push({
+      value: '这个会话用哪个模型…',
+      action: () => {
+        this.openModelPanel();
+      }
+    });
+    out.push({
+      value: '会话列表与检索…',
+      action: () => {
+        this.showSessions = true;
+      }
+    });
+    return out;
+  }
+
+  openModelPanel(): void {
+    if (this.currentId.length === 0) {
+      this.goSettings();
+      return;
+    }
+    this.modelPanelOn = true;
+  }
+
+  /** 会话模型存好了：标题下面那行、会话列表里的小字、看图门禁和水位都跟上。 */
+  async applySessionModel(c: ModelChoice | null): Promise<void> {
+    this.setSessionModelState(c);
+    await this.reloadSessions();
+    await this.refreshHarness();
+  }
+
+  // —— 引擎重启（FFI 17） ——
+
+  /**
+   * 引擎重启成功（engineGeneration 变了）：旧引擎上正在跟的回合、线索、横幅全部作废，整页重载。
+   * 原来的会话在新数据根里还在就留在它上面，否则回到第一个会话（没有就新建一个）。
+   */
+  onGeneration(): void {
+    this.detachLive();
+    clearRecalls();
+    this.engine = getEngine();
+    this.limitOn = false;
+    this.echoPtr = '';
+    this.modelPanelOn = false;
+    this.askOn = false;
+    this.renamingId = '';
+    this.deletingId = '';
+    this.error = '';
+    if (this.started) {
+      this.reloadAll();
+    }
+  }
+
+  async reloadAll(): Promise<void> {
+    const keep = this.currentId;
+    await this.refreshReadiness();
+    await this.reloadSessions();
+    this.currentId = '';
+    this.setFrames([], false);
+    this.pendingOn = false;
+    this.vitalsOn = false;
+    this.setSessionModelState(null);
+    const hit = this.sessions.find((x: SessionItem) => x.id === keep);
+    if (hit !== undefined) {
+      await this.open(keep);
+    } else if (this.sessions.length > 0) {
+      await this.open(this.sessions[0].id);
+    } else {
+      await this.newSession();
     }
   }
 
@@ -687,7 +1163,7 @@ export struct ChatView {
     if (token !== this.followToken || !this.liveOn) {
       return;
     }
-    this.followToken += 1;
+    this.followToken = nextFollowToken();
     this.settledTurnId = this.followTurnId;
     this.followTurnId = '';
     this.control = null;
@@ -712,7 +1188,7 @@ export struct ChatView {
       return;
     }
     const c = this.control;
-    this.followToken += 1;
+    this.followToken = nextFollowToken();
     this.followTurnId = '';
     this.control = null;
     this.liveOn = false;
@@ -743,6 +1219,8 @@ export struct ChatView {
     }
     const token = this.beginLive('', 0, '已接上正在跑的这一轮，后面的输出接着显示');
     this.followTurnId = t.turnId;
+    // 这一轮之前推过的线索（切走前记下的）：用户帧已经在刚刷的帧里就挂在它下面，否则放在进行中回合的最上面
+    this.refreshRecalls();
     try {
       const c = await this.engine.attachTurn(t.turnId, this.sinkFor(token));
       if (c === null) {
@@ -818,12 +1296,21 @@ export struct ChatView {
     if (this.liveOn) {
       if (e.turnId.length > 0 && e.turnId === this.followTurnId) {
         // 回合流没送来 Finished（比如在别处又接回了一次）：按结束处理
-        this.error = endMessage(endOf(e.outcome, e.detail));
+        if (e.outcome === EndKind.StepLimit) {
+          this.error = '';
+          this.showStepLimit(e.sessionId, e.steps);
+        } else {
+          this.error = endMessage(endOf(e.outcome, e.detail));
+        }
         this.finishLive(this.followToken);
       }
       return;
     }
     this.settledTurnId = e.turnId;
+    // 没在跟的用户回合步数到顶了（比如接回没成功）：也给「继续执行」；自主回合不给
+    if (e.outcome === EndKind.StepLimit && e.origin !== TurnOriginKind.Autonomy) {
+      this.showStepLimit(e.sessionId, e.steps);
+    }
     this.afterTurn();
   }
 
@@ -1024,15 +1511,40 @@ export struct ChatView {
 
   /** 历史里的助手回复（按 Markdown 渲染）。文字不会再变，按值传参没问题。 */
   @Builder
-  assistantText(text: string) {
-    Column() {
-      MarkdownView({ text: text })
+  assistantText(text: string, reasoning: string) {
+    Column({ space: 6 }) {
+      // 历史帧的思考（FFI 17）：和进行中回合一样默认折叠；同一轮各步的思考已经由 withReasoning 攒到这条回复上
+      if (reasoning.length > 0) {
+        Column() {
+          Collapsible({ title: `深度思考 · 推理过程（${reasoning.length} 字）`, body: reasoning })
+        }
+        .width('100%')
+        .id('assistant_reasoning')
+      }
+      Column() {
+        MarkdownView({ text: text })
+      }
+      .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+      .backgroundColor(this.p.surface1)
+      .borderRadius(14)
+      .width('100%')
+      .id('assistant_text')
     }
-    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-    .backgroundColor(this.p.surface1)
-    .borderRadius(14)
     .width('100%')
-    .id('assistant_text')
+  }
+
+  /** 一张主动想起的线索卡（文字现算：会话改了名、账本名取到了都跟着变）。 */
+  @Builder
+  recallCardView(m: RecallMark) {
+    RecallCard({
+      ptr: m.recall.ptr,
+      score: recallScore(m.recall.score),
+      meta: this.recallMetaOf(m),
+      snippet: recallSnippet(m.recall.snippet),
+      onOpen: () => {
+        this.openRecall(m);
+      }
+    })
   }
 
   @Builder
@@ -1063,7 +1575,7 @@ export struct ChatView {
     if (f.kind === 'user') {
       this.userBubble(f.text, f.steer, f.images, f.seq)
     } else if (f.kind === 'assistant') {
-      this.assistantText(f.text)
+      this.assistantText(f.text, f.reasoning ?? '')
     } else if (f.kind === 'error') {
       this.notice('出错了', f.text, this.p.err)
     } else if (f.kind === 'summary') {
@@ -1077,6 +1589,15 @@ export struct ChatView {
   itemView(it: ChatItem) {
     if (it.tools !== undefined) {
       ToolGroup({ calls: it.tools as ToolRun[] })
+    } else if (it.frame !== undefined && (it.frame as FrameItem).kind === 'user') {
+      // 用户消息和挂在它下面的主动想起线索放在同一项里：列表项数不变，检索跳转、滚到底的下标都不受影响
+      Column({ space: 6 }) {
+        this.frameView(it.frame as FrameItem)
+        ForEach(this.recallsUnder((it.frame as FrameItem).seq), (m: RecallMark) => {
+          this.recallCardView(m)
+        }, (m: RecallMark) => m.key)
+      }
+      .width('100%')
     } else if (it.frame !== undefined) {
       this.frameView(it.frame as FrameItem)
     }
@@ -1089,6 +1610,10 @@ export struct ChatView {
       if (this.liveUser.length > 0 || this.liveImages > 0) {
         this.userBubble(this.liveUser, false, this.liveImages, -1)
       }
+      // 主动想起：这一轮的用户帧还没对上号（或者还没刷出来）时，线索放在进行中回合的最上面——用户消息下面、回复上面
+      ForEach(this.recallLive, (m: RecallMark) => {
+        this.recallCardView(m)
+      }, (m: RecallMark) => m.key)
       if (this.liveReasoning.length > 0) {
         Collapsible({ title: `深度思考 · 推理中（${this.liveReasoning.length} 字）`, body: this.liveReasoning })
       }
@@ -1221,9 +1746,11 @@ export struct ChatView {
             .fontColor(s.id === this.currentId ? this.p.accentPrimary : this.p.textPrimary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`${s.frames} 帧 · ${s.activeTurn !== undefined ? '生成中' : shortTime(s.updatedAt)}`)
+          Text(this.sessionMetaLine(s))
             .fontSize(12)
             .fontColor(this.p.textMuted)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1335,19 +1862,36 @@ export struct ChatView {
           this.newSession();
         })
         .id('sessions_new')
+      // 检索（F02）：标题、ID 当场筛；2 个字起，标题匹配下面再列「正文里提到的」（searchSessions，停 400ms 再查）
+      TextInput({ text: this.sessionQuery, placeholder: '检索会话标题、ID 或正文…' })
+        .onChange((v: string) => {
+          this.sessionQuery = v;
+        })
+        .id('drawer_search')
       List({ space: 6 }) {
-        if (this.sessions.length === 0) {
+        if (this.filteredSessions().length === 0) {
           ListItem() {
-            Text('暂无匹配会话，点「+ 新会话」开启对话')
+            Text(this.bodySearchOn() ? '标题和 ID 里没有匹配的会话' : '暂无匹配会话，点「+ 新会话」开启对话')
               .fontSize(13)
               .fontColor(this.p.textMuted)
           }
         }
-        ForEach(this.sessions, (s: SessionItem) => {
+        ForEach(this.filteredSessions(), (s: SessionItem) => {
           ListItem() {
             this.sessionRow(s)
           }
-        }, (s: SessionItem) => `${s.id}|${this.titlesVersion}|${s.updatedAt}|${s.frames}`)
+        }, (s: SessionItem) => this.sessionKey(s))
+        if (this.bodySearchOn()) {
+          ListItem() {
+            SessionBodySearch({
+              query: this.sessionQuery.trim(),
+              titleOf: (sid: string): string => this.sessionTitleOf(sid),
+              onOpenHit: (sid: string, seq: number) => {
+                this.openAt(sid, seq);
+              }
+            })
+          }
+        }
       }
       .layoutWeight(1)
       .width('100%')
@@ -1415,20 +1959,39 @@ export struct ChatView {
               this.showSessions = true;
             })
             .id('chat_sessions')
-          Text(this.currentTitle())
-            .fontSize(17)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.p.textPrimary)
-            .textAlign(TextAlign.Center)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+          Column({ space: 1 }) {
+            Text(this.currentTitle())
+              .fontSize(17)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.p.textPrimary)
+              .textAlign(TextAlign.Center)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+            // 会话级模型（A31）：这个会话用的是哪个；点一下打开选择面板
+            Text(this.modelLine())
+              .fontSize(11)
+              .fontColor(this.smProvider.length > 0 ? this.p.accentPrimary : (this.canTalk() ? this.p.textMuted : this.p.warn))
+              .textAlign(TextAlign.Center)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .onClick(() => {
+                this.openModelPanel();
+              })
+              .id('chat_model_line')
+          }
+          .layoutWeight(1)
           Button('新会话')
             .plainButton(this.p)
             .onClick(() => {
               this.newSession();
             })
             .id('chat_new_session')
+          Button('⋯')
+            .plainButton(this.p)
+            .bindMenu(this.chatMenu())
+            .id('chat_menu')
         }
         .width('100%')
         .padding({ left: 12, right: 12, top: 8, bottom: 8 })
@@ -1445,7 +2008,8 @@ export struct ChatView {
           })
         }
 
-        if (this.readinessLoaded && !this.ready) {
+        // 这个会话单独选了模型（A31）时，全局没配好不影响它
+        if (this.readinessLoaded && !this.canTalk()) {
           Row({ space: 8 }) {
             Column({ space: 2 }) {
               Text('还不能对话')
@@ -1513,6 +2077,22 @@ export struct ChatView {
               this.liveView()
             }
           }
+          // 步数到顶（A33）：放在对话末尾
+          if (this.showLimit()) {
+            ListItem() {
+              StepLimitBanner({
+                steps: this.limitSteps,
+                canPress: !this.compacting && !this.liveOn,
+                compacting: this.compacting,
+                onContinue: (maxSteps: number) => {
+                  this.continueAfterLimit(maxSteps);
+                },
+                onDismiss: () => {
+                  this.limitOn = false;
+                }
+              })
+            }
+          }
         }
         .layoutWeight(1)
         .width('100%')
@@ -1547,12 +2127,25 @@ export struct ChatView {
           if (this.visionOff && (this.visionGate || this.picKeys.length > 0)) {
             this.visionGateStrip()
           }
+          // 本轮步数上限（A32）：发新消息时填 maxSteps。回合在跑时发的是插话，用不上，收起来
+          if (!this.liveOn) {
+            Row() {
+              StepCapChip({
+                capKey: this.stepCapKey,
+                onPick: (c: StepCap) => {
+                  this.pickStepCap(c);
+                }
+              })
+            }
+            .width('100%')
+            .padding({ left: 12, right: 12, top: 6 })
+          }
           Row({ space: 8 }) {
             // 贴图（G06）：模型不收图时置灰，点了只给提示；回合在跑时不能加图（插话只能是文字）
             Button(this.picking ? '读取中' : '贴图')
               .plainButton(this.p)
               .fontColor(this.visionOff || this.liveOn || this.picKeys.length >= MAX_IMAGES ? this.p.textMuted : this.p.textPrimary)
-              .enabled(this.ready && !this.liveOn && !this.picking)
+              .enabled(this.canTalk() && !this.liveOn && !this.picking)
               .onClick(() => {
                 this.pickImages();
               })
@@ -1560,7 +2153,7 @@ export struct ChatView {
             TextArea({ placeholder: this.placeholder(), text: this.input })
               .layoutWeight(1)
               .constraintSize({ maxHeight: 120 })
-              .enabled(this.ready)
+              .enabled(this.canTalk())
               .onChange((v: string) => {
                 this.input = v;
               })
@@ -1606,6 +2199,41 @@ export struct ChatView {
           total: this.viewerTotal,
           onClose: () => {
             this.viewerOn = false;
+          }
+        })
+      }
+      // 会话级模型（A31）
+      if (this.modelPanelOn) {
+        SessionModelPanel({
+          sessionId: this.currentId,
+          curProvider: this.smProvider,
+          curModel: this.smModel,
+          curEffort: this.smEffort,
+          globalLabel: this.globalModelLabel(),
+          globalEffort: this.gEffort,
+          running: this.liveOn,
+          onClose: () => {
+            this.modelPanelOn = false;
+          },
+          onSaved: (c: ModelChoice | null) => {
+            this.applySessionModel(c);
+          },
+          onManage: () => {
+            this.goSettings();
+          }
+        })
+      }
+      // 门牌原文抽屉（点主动想起的线索卡打开）。「到对话里看」就在对话页里跳过去；对话页跳不到账本页，不给「到账本看」
+      if (this.echoPtr.length > 0) {
+        EchoOpenSheet({
+          pointer: this.echoPtr,
+          title: this.echoTitle,
+          onClose: () => {
+            this.echoPtr = '';
+            this.echoTitle = '';
+          },
+          onOpenSession: (sid: string, seq: number) => {
+            this.openAt(sid, seq);
           }
         })
       }

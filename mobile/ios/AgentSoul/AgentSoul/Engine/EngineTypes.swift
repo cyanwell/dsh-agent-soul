@@ -339,6 +339,8 @@ struct ExportResult: Equatable {
     var bytes: UInt64
     var excluded: [String]
     var blocked: [SecretHit]
+    /// 包里 manifest.json 的 sha256（小写十六进制，FFI 17）；被拦下时为空串。界面可以显示前 12 位方便对照。
+    var manifestSha256: String = ""
 
     var isBlocked: Bool { !blocked.isEmpty }
     var fileURL: URL? { path.map { URL(fileURLWithPath: $0) } }
@@ -617,4 +619,594 @@ struct DoctorDigest: Equatable {
     var pending: UInt32
     var info: UInt32
     var ms: UInt64
+}
+
+// ============================================================================
+// FFI 17（UI-CONTRACT §1.17）：检索与门牌、回合控制、主动想起、用量与价格、导出与还原、
+// 账本统计、体检与六层、自主。命名照样避开 SoulCore 生成的类型名（EchoQuery、HuanqiSettings、UsageOverview……）。
+// ============================================================================
+
+extension EngineErrorCode {
+    /// 旧引擎已经关掉（重启引擎之后还拿着旧对象在调）：整页按 EngineBus.generation 重载即可。
+    static let engineClosed = "ENGINE_CLOSED"
+    /// 门牌格式不对，或者 file: 指向书房以外（echoOpen，field = ptr）。
+    static let ptrInvalid = "PTR_INVALID"
+    /// 引擎正在重启，又点了一次重启（适配层自己的码）。
+    static let restarting = "ENGINE_RESTARTING"
+}
+
+/// 回合步数（§1.17 B）。
+enum StepLimits {
+    /// 0 = 不封顶（内核仍有 500 步的安全上限），同电脑端「∞ 无限」。
+    static let unlimited: UInt32 = 0
+    /// 安全上限：本回合步数、continueTurn、换气设置的 maxSteps 都不能超过它（超了报 Invalid，field = maxSteps）。
+    static let safetyCap: UInt32 = 500
+    /// 「继续执行（+80 步）」不填步数时的默认值。
+    static let continueDefault: UInt32 = 80
+}
+
+/// 会话单独用的模型（对应 ModelSelection；setSessionModel / sessionModel / SessionItem.model）。
+struct ModelChoice: Equatable {
+    var provider: String
+    var model: String
+    /// off / low / medium / high / max；nil = 不发思考参数。
+    var reasoningEffort: String? = nil
+}
+
+// —— A. 检索与门牌（对应 EchoQuery / EchoResult / EchoHit / EchoOpened / EchoSegment）——
+
+/// 检索面（对应 EchoSurface）。
+enum EchoScope: Equatable, CaseIterable {
+    /// 会话帧，门牌 v4log:<会话>#seq=<n>。
+    case sessions
+    /// 账本，门牌 墨:<行>。
+    case ledger
+    /// 书房（soul/ 下的 .md），门牌 file:soul/<路径>:<行>。
+    case docs
+}
+
+/// 多个词怎么算命中（对应 SearchMode）。
+enum EchoMatch: Equatable {
+    /// 整串命中，或者每个词都命中（契约默认）。
+    case allTerms
+    /// 部分命中也算（命中词的比例 ≥ 0.34）。
+    case anyTerm
+}
+
+/// 检索条件（对应 EchoQuery）。默认值同契约；mode 在绑定里没有默认值，适配层总会显式传。
+struct EchoSearchRequest: Equatable {
+    /// 查询串（大小写不敏感）。去掉首尾空白后为空报 Invalid(field = query)。
+    var query: String
+    /// 只搜这些面；空 = 全部。给了 sessionId 时只搜那一个会话，这一项不起作用。
+    var surfaces: [EchoScope] = []
+    /// 只搜这个会话（活动区、归档区都行）；不存在报 NotFound。
+    var sessionId: String? = nil
+    var mode: EchoMatch = .allTerms
+    /// RFC 3339（带偏移或 Z），或纯日期 YYYY-MM-DD（since 取当天本地 0 点、until 取当天本地 24 点不含）。
+    /// 解析不了报 Invalid，field 是 since / until。书房没有时间，不受过滤。
+    var since: String? = nil
+    var until: String? = nil
+    /// 按帧类型或账本类型过滤（user、assistant、fact……）；空 = 全部。
+    var kinds: [String] = []
+    /// 1–200，超出按边界算。
+    var limit: UInt32 = 50
+    /// 也查还没进索引的最新几帧。
+    var fresh: Bool = true
+}
+
+/// 一条命中（对应 EchoHit）。
+struct EchoSearchHit: Identifiable, Equatable {
+    /// 门牌原文，点开用 echoOpen(pointer:context:)。
+    var ptr: String
+    var surface: EchoScope
+    /// 会话帧命中才有。
+    var sessionId: String? = nil
+    var sessionTitle: String? = nil
+    var seq: UInt64? = nil
+    /// 账本命中才有（行号）。
+    var row: UInt64? = nil
+    /// 帧类型、账本类型；书房是 doc。
+    var kind: String
+    /// 本地时区 ISO 8601（毫秒、带偏移）；书房为 nil。
+    var t: String? = nil
+    /// 命中处前后截出来，不超过 300 字，换行已压成空格。
+    var snippet: String
+    var score: Double
+    /// 会话在归档区。
+    var archived: Bool
+    /// 记忆同步进来的账本行：「来自 <电脑名>」。
+    var origin: String? = nil
+    var id: String { ptr }
+}
+
+/// 检索结果（对应 EchoResult）。hits 按分数降序、时间升序。
+struct EchoSearchResult: Equatable {
+    var hits: [EchoSearchHit]
+    /// 索引里的检索单元总数。
+    var indexedUnits: UInt64
+    /// 索引最后一次提交的时间；还没建过索引为 nil。
+    var indexUpdatedAt: String? = nil
+}
+
+/// 门牌打开的是哪一类原文（对应 EchoOpenKind）。
+enum EchoPassageKind: Equatable {
+    case frames, ledger, file
+}
+
+/// 原文里的一段：一帧、一行账本或一行文件（对应 EchoSegment）。
+struct EchoPassageSegment: Identifiable, Equatable {
+    /// 这一段自己的门牌。
+    var ptr: String
+    /// 给人看的标签，如「#12 · user」「墨:34 · fact · <时间>」「第 34 行」。
+    var label: String
+    var text: String
+    /// 是门牌本身指的那一段（不是前后文），界面高亮。
+    var focus: Bool
+    var id: String { ptr }
+}
+
+/// 打开一个门牌得到的原文和前后文（对应 EchoOpened）。
+struct EchoPassage: Equatable {
+    /// 规范化后的门牌。
+    var ptr: String
+    var kind: EchoPassageKind
+    /// 会话 id、账本行号或文件相对路径。
+    var source: String
+    /// 会话在归档区。
+    var archived: Bool
+    var segments: [EchoPassageSegment]
+    /// 有段落被截断（单段 12000 字、前后文 1500 字、合计 40000 字），或者范围超过 50 帧被截短。
+    var truncated: Bool
+}
+
+// —— C. 主动想起（对应 TurnObserver.onMemoryRecall 的 MemoryRecall）——
+
+/// 主动想起放进这一轮包尾的一条旧记忆（每个用户回合至多一条，只在第 1 步；自主回合不推）。
+/// 线索不落帧：回合结束重读历史后引擎里就没有了，所以 EngineBus.recalls 按会话留着，界面自己决定显示到什么时候。
+struct RecallHint: Identifiable, Equatable {
+    /// 推这条线索的回合。
+    var turnId: String
+    /// 这个回合所在的会话（线索显示在这个会话的对话页里）。
+    var turnSessionId: String
+    /// 门牌原文（墨:3、v4log:<会话>#seq=<n>、file:soul/<路径>:<行>），点开用 echoOpen(pointer:context:)。
+    var ptr: String
+    /// 命中处前后截出来，不超过 200 字。
+    var snippet: String
+    var score: Double
+    var surface: EchoScope
+    /// 记忆同步进来的账本行：「来自 <电脑名>」。
+    var origin: String? = nil
+    /// 命中会话帧时：那条旧记忆所在的会话 id 和标题（可能是别的会话）。
+    var sessionId: String? = nil
+    var sessionTitle: String? = nil
+    /// 那一条的时间（本地时区 RFC 3339）；书房条目为 nil。
+    var t: String? = nil
+    var id: String { "\(turnId)|\(ptr)" }
+}
+
+// —— B. 换气设置（对应 HuanqiSettings，§1.12、§1.17 B）——
+
+/// 换气设置。整包读、整包存；有一项越界引擎报 Invalid（field 是字段名，如 maxSteps、recallMinScore），一项都不改。
+struct HuanqiPrefs: Equatable {
+    /// 回合内水位到了就自动压缩。
+    var autoCompact: Bool
+    /// 水位线（0.10–1.50；alert 比 warn、emergency 比 alert 至少大 0.05）。
+    var watermarkWarn: Double
+    var watermarkAlert: Double
+    var watermarkEmergency: Double
+    /// 回合内自动压缩的水位（0.30–0.98）。
+    var compactWatermark: Double
+    /// 压缩比例（0.20–0.85）。
+    var compactRatio: Double
+    /// 压缩时保留的尾部帧数（2–60）。
+    var keepTailFrames: UInt32
+    /// 每步上下文预算上限：0 = 只按模型窗口算，否则 2000–1000000。
+    var contextMaxTokens: UInt64
+    /// 回合折叠。
+    var turnFold: Bool
+    /// 过程熔断（推理原地复读时中断）。
+    var processGuard: Bool
+    /// 单回合步数上限（120；0–500，0 = 不封顶，安全上限 500）。
+    var maxSteps: UInt32 = 120
+    /// 同参重复几次提醒（4；2–50），再多 2 次熔断。
+    var loopRepeatLimit: UInt32 = 4
+    /// 只读工具同批并发。
+    var parallelReadOnly: Bool = true
+    /// 每步预算占窗口的比例（0.80；0.40–0.95）。
+    var budgetRatio: Double = 0.8
+    /// 回合内自动压缩时让模型提炼检查点。
+    var checkpointModelFill: Bool = true
+    /// 检查点保留陪伴 / 情绪事件（这些事件会随对话发给模型服务，界面要写明）。
+    var checkpointKeepRelational: Bool = true
+    /// 换气停滞检测：一步只有推理没有正文、或推理在复述上一步，算一次停滞。
+    var stallDetect: Bool = true
+    /// 连续停滞几次中断回合（3；1–50）。
+    var stallThreshold: UInt32 = 3
+    /// 推理复述上一步的包含度阈值（0.85；0.50–0.99）。
+    var containmentMin: Double = 0.85
+    /// 主动想起（默认开）。
+    var recallEnabled: Bool = true
+    /// 最好的一条分数够这个才放进包尾（0.60；0.34–1.0）。
+    var recallMinScore: Double = 0.6
+    /// 话题连续停留几轮才放（2；1–10）。
+    var recallDwellTurns: UInt32 = 2
+    /// 同一条放过以后几轮内不再放（4；0–50）。
+    var recallCooldownTurns: UInt32 = 4
+
+    /// 默认值（同内核 LoopConfig::default 和电脑端 config.mjs）。
+    static let defaults = HuanqiPrefs(
+        autoCompact: true,
+        watermarkWarn: 0.45,
+        watermarkAlert: 0.60,
+        watermarkEmergency: 0.80,
+        compactWatermark: 0.72,
+        compactRatio: 0.5,
+        keepTailFrames: 12,
+        contextMaxTokens: 40_000,
+        turnFold: true,
+        processGuard: true
+    )
+}
+
+// —— D. 用量与价格（对应 UsageRange / UsageOverview / RequestQuery / RequestEvent / ModelPrice / SpendSummary）——
+
+/// 汇总按什么分组（对应 UsageGroup）。
+enum UsageGrouping: Equatable, CaseIterable {
+    /// key、label 都是 YYYY-MM-DD，行按日期从早到晚。
+    case day
+    /// key 是「<供应商 id>/<模型>」（按第一个 / 拆），label 是模型名。
+    case model
+    /// key 是供应商 id，label 是显示名。
+    case provider
+    /// key 是会话 id，label 是标题（没有标题用 id 前 8 位）。
+    case session
+    /// key 是 user / resume / autonomy，label 是「对话 / 续跑 / 自主」。
+    case origin
+}
+
+/// 汇总范围（对应 UsageRange）。since / until 是本地日期 YYYY-MM-DD，闭区间，nil 表示不限；
+/// 格式不对、until 早于 since 报 Invalid（field 是 since / until）。
+struct UsageWindow: Equatable {
+    var since: String? = nil
+    var until: String? = nil
+    var groupBy: UsageGrouping = .day
+}
+
+/// 一组请求的合计（对应 UsageTotals）。
+struct UsageSum: Equatable {
+    var requests: UInt64
+    /// 失败的请求数（含半路取消）。
+    var failures: UInt64
+    /// 含缓存的有效输入。
+    var promptTokens: UInt64
+    var completionTokens: UInt64
+    /// 缓存命中。
+    var cachedTokens: UInt64
+    var cacheWriteTokens: UInt64
+    var reasoningTokens: UInt64
+    /// 有价目的请求的花费合计；混了币种、或者有用量的请求全都没有价目时为 nil；一条有用量的都没有为 0。
+    var cost: Double? = nil
+
+    static let zero = UsageSum(requests: 0, failures: 0, promptTokens: 0, completionTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, cost: 0)
+}
+
+/// 汇总里的一行（对应 UsageRow）。key / label 的写法见 UsageGrouping。
+struct UsageLine: Identifiable, Equatable {
+    var key: String
+    var label: String
+    var totals: UsageSum
+    var id: String { key }
+}
+
+/// 用量汇总（对应 UsageOverview）。
+struct UsageReport: Equatable {
+    var totals: UsageSum
+    /// 按天的从早到晚；其余按请求数从多到少。
+    var rows: [UsageLine]
+    /// 有价请求都是同一币种时给出（CNY / USD）；混了币种或没有价目时为 nil。
+    var currency: String? = nil
+    /// 有用量但没有价目的请求数（界面引导用户去「模型价格」从用过的模型添加）。
+    var unpricedRequests: UInt64
+}
+
+/// 最近请求明细的查询条件（对应 RequestQuery）。
+struct RequestFilter: Equatable {
+    /// 1–500。
+    var limit: UInt32 = 100
+    var sessionId: String? = nil
+    var failedOnly: Bool = false
+    /// 严格早于这个时刻（RFC 3339 带偏移）：翻页时传上一页最后一条的 t。格式不对报 Invalid(field = before)。
+    var before: String? = nil
+}
+
+/// 一次模型请求（对应 RequestEvent）。不含提示词和回复正文。
+struct RequestLog: Identifiable, Equatable {
+    /// 请求发出的时刻，本地 RFC 3339，精确到毫秒。
+    var t: String
+    var sessionId: String
+    /// 不属于任何回合的请求（手动换气的模型填写）为空串。
+    var turnId: String
+    var origin: TurnSource
+    var provider: String
+    var model: String
+    var promptTokens: UInt64
+    var completionTokens: UInt64
+    var cachedTokens: UInt64
+    var cacheWriteTokens: UInt64
+    var reasoningTokens: UInt64
+    var latencyMs: UInt64
+    var ok: Bool
+    /// 失败时的错误码：HTTP_429、UNCONFIRMED、CANCELLED……
+    var errorCode: String? = nil
+    /// 按当前价目算的花费（这条价目的币种）；没有价目或没有用量时为 nil。
+    var cost: Double? = nil
+    var id: String { "\(t)|\(sessionId)|\(turnId)|\(provider)/\(model)|\(latencyMs)" }
+}
+
+/// 价目来源（对应 PriceSource）。
+enum PriceOrigin: Equatable {
+    /// 内置价目（目前是空表，同电脑端 pricing.mjs，不编造价格）。
+    case preset
+    /// 用户自定义的。
+    case user
+}
+
+/// 一条价目，单价都是每百万 token（对应 ModelPrice）。
+struct PriceEntry: Identifiable, Equatable {
+    var provider: String
+    /// 末尾可以带 * 表示前缀匹配。
+    var model: String
+    /// CNY / USD。
+    var currency: String
+    var inputPerM: Double
+    var outputPerM: Double
+    /// 缓存命中的单价；nil 按 inputPerM。
+    var cachedInputPerM: Double? = nil
+    /// 缓存写入的单价；nil 按 inputPerM。
+    var cacheWritePerM: Double? = nil
+    /// setPricing 时忽略。
+    var source: PriceOrigin = .user
+    var id: String { "\(provider)/\(model)" }
+}
+
+/// 今天、本月的用量和花费（对应 SpendSummary）。
+struct SpendReport: Equatable {
+    var today: UsageSum
+    /// 本月 1 号到今天。
+    var month: UsageSum
+    /// 本月有价请求都是同一币种时给出；否则 nil。
+    var currency: String? = nil
+}
+
+// —— E. 导出与还原（对应 BundleKind / ArkVerifyReport / ArkRestoreReport）——
+
+/// 待还原文件的种类（只按内容认，不看扩展名）。
+enum ArkFileKind: Equatable {
+    /// 本 App 导出的包（.tar）。还原要重启引擎。
+    case mobileExport
+    /// 电脑端方舟里的 mo-ledger.jsonl。当场并进账本，不用重启。
+    case desktopLedgerJsonl
+    /// 认不出来。
+    case unknown
+}
+
+/// 只读检查一个待还原文件的结果（对应 ArkVerifyReport）。一个字节都不写。
+struct ArkCheck: Equatable {
+    var kind: ArkFileKind
+    /// 能不能还原：认得出、没有问题、没扫到密钥、清单（有的话）对得上。
+    var ok: Bool
+    /// 导出包清单里的标签。
+    var label: String? = nil
+    /// 导出包清单里的导出时间（RFC 3339）。
+    var createdAt: String? = nil
+    /// 导出包：数据文件数（不含清单）；方舟 jsonl：1。
+    var files: UInt32
+    var bytes: UInt64
+    /// 导出包：账本行数；方舟 jsonl：能导入的行数。
+    var ledgerRows: UInt64
+    /// 导出包里的会话数（含归档）。
+    var sessions: UInt32
+    /// 清单逐个文件核对的结果；没有清单（老包、方舟 jsonl）为 nil。
+    var manifestOk: Bool? = nil
+    var problems: [String]
+    /// 扫到的疑似密钥（只有位置和种类）；非空就不准还原。
+    var blocked: [SecretHit]
+
+    /// 认得出来、校验也过了，才给还原按钮（同安卓 ArkRestore.restorable）。
+    var restorable: Bool { kind != .unknown && ok }
+}
+
+/// 还原的结果（对应 ArkRestoreReport）。problems 非空表示什么都没写。
+struct ArkRestoreResult: Equatable {
+    var kind: ArkFileKind
+    var dryRun: Bool
+    /// 方舟 jsonl：并进账本的行数（预演时是「会导入多少」；同一个文件第二次为 0）。导出包恒为 0（账本整个换掉），看 restoredFiles。
+    var importedRows: UInt64
+    /// 方舟 jsonl：导入器跳过的行。
+    var skippedRows: UInt64
+    /// 导出包：解到暂存区的文件数（预演时是「会还原多少」）。
+    var restoredFiles: UInt32
+    /// 导出包暂存好了：要调 AppModel.restartEngine() 关掉引擎再打开才换上。
+    var restartRequired: Bool
+    /// 换上时原来的数据挪去的目录；只有暂存好了才有。不会自动清理，界面可以提示用户确认没问题后删掉。
+    var backupPath: String? = nil
+    var problems: [String]
+}
+
+// —— F. 账本统计（对应 LedgerStats / TypeCount）——
+
+struct LedgerTypeCount: Identifiable, Equatable {
+    var entryType: String
+    var count: UInt64
+    var id: String { entryType }
+}
+
+/// 账本统计和未结事项（对应 LedgerStats）。「未结」照电脑端砚台：每一条 promise、shelved 都算。
+struct LedgerSummary: Equatable {
+    var total: UInt64
+    var local: UInt64
+    var imported: UInt64
+    /// 八种类型都列出，没有的记 0。
+    var byType: [LedgerTypeCount]
+    var firstT: String? = nil
+    var lastT: String? = nil
+    var openPromises: UInt32
+    var openShelved: UInt32
+    /// 放了 7 天以上还没结的 promise 和 shelved。
+    var staleOpen: UInt32
+    var currentLeadRow: UInt64? = nil
+}
+
+// —— G09. 体检、诊断、六层（对应 DoctorMode / DoctorReport / CheckItem / Diagnosis / DiagKind / DiagFinding / LayerStatus）——
+
+/// 体检深度（对应 DoctorMode）。
+enum DoctorDepth: Equatable {
+    /// 快检。
+    case fast
+    /// 深检（多几项抽样回取，慢一些）。
+    case deep
+}
+
+/// 体检的一项（对应 CheckItem）。
+struct DoctorCheck: Identifiable, Equatable {
+    /// 体检项 id（如 mo、index、heartbeat），诊断和六层都用它。
+    var id: String
+    var label: String
+    /// ok / warn / error / pending / info（pending 是跳过，不等于通过）。
+    var status: String
+    var detail: String
+    var evidence: [String]
+    /// 只在深检里跑的项。
+    var deep: Bool
+}
+
+/// 一次完整的体检报告（对应 DoctorReport）。EngineBus.lastDoctor 只是它的摘要。
+struct DoctorSheet: Equatable {
+    var at: String
+    var mode: DoctorDepth
+    /// ok / warn / error / pending / info。
+    var overall: String
+    var ok: UInt32
+    var warn: UInt32
+    var error: UInt32
+    var pending: UInt32
+    var info: UInt32
+    var ms: UInt64
+    var checks: [DoctorCheck]
+
+    var digest: DoctorDigest {
+        DoctorDigest(at: at, overall: overall, ok: ok, warn: warn, error: error, pending: pending, info: info, ms: ms)
+    }
+}
+
+/// 一项体检的诊断说明（对应 Diagnosis）：点 warn / error 的项时给人看。
+struct CheckDiagnosis: Identifiable, Equatable {
+    var checkId: String
+    /// 说了什么。
+    var says: String
+    /// 意味着什么。
+    var means: String
+    /// 在哪里（数据根下的相对位置）。
+    var locations: [String]
+    /// 怎么修。
+    var fix: String
+    /// 去看哪里。
+    var lookAt: String
+    var id: String { checkId }
+}
+
+/// 会话诊断的候选类型（对应 DiagKind）。
+enum DiagnoseKind: Equatable, CaseIterable {
+    /// 绕圈：同一个工具调用连续失败 ≥ 3 次，中间没换办法。
+    case spin
+    /// 空转：连续 ≥ 4 条几乎没有内容的助手输出。
+    case empty
+    /// 重复：同一大段文字（≥ 400 字）出现 ≥ 3 次（绑定里叫 repeat）。
+    case repeated
+    /// 重影：同一个 seq 被写了多次（存储层的疤）。
+    case dup
+
+    var label: String {
+        switch self {
+        case .spin: return "绕圈"
+        case .empty: return "空转"
+        case .repeated: return "重复"
+        case .dup: return "重影"
+        }
+    }
+}
+
+/// 一条会话诊断候选（对应 DiagFinding）：「值得看一眼的段落」，不是判决。
+struct SessionFinding: Identifiable, Equatable {
+    var sessionId: String
+    var kind: DiagnoseKind
+    var fromSeq: UInt64
+    var toSeq: UInt64
+    /// 范围门牌 v4log:<会话>#seq=<起>-<止>，用 echoOpen 打开。
+    var ptr: String
+    /// 为什么可疑（中文一句话）。
+    var summary: String
+    /// 影响大小，排序用。
+    var score: Double
+    /// 涉及几次：绕圈 / 空转 / 重复的条数，重影多写的帧数。
+    var count: UInt32
+    /// 样本：绕圈是调用指纹，重复是文本指纹（截短）；别的类型为 nil。
+    var sample: String? = nil
+    /// 只有重影有：最近 30 分钟内还在发生。别的类型为 nil。
+    var alive: Bool? = nil
+    var id: String { "\(sessionId)|\(ptr)|\(kind.label)" }
+}
+
+/// 六层的一层（对应 LayerStatus）。
+struct LayerHealth: Identifiable, Equatable {
+    /// echo / vital / capability / archive / ops / event。
+    var id: String
+    /// 如「Ⅰ ECHO · 生命核心」。
+    var name: String
+    /// ok / warn / error / pending / info：取自最近一次体检；没体检过是 pending。
+    var health: String
+    /// 这一层管的稀缺资源，加上最近一次体检的各状态计数。
+    var summary: String
+    /// 对应的体检项 id。
+    var checks: [String]
+    /// 唯一权威源（数据根下的路径模式）；能力层为空。
+    var authority: [String]
+}
+
+// —— G11. 自主（对应 AutonomySettings / QuietHours / AutonomyStatus）——
+
+/// 安静时段（对应 QuietHours）：小时 0–23，可以跨午夜（如 23 → 7）。
+struct QuietWindow: Equatable {
+    var start: UInt8
+    var end: UInt8
+}
+
+/// 自主设置（对应 AutonomySettings）。改完后要重排系统周期任务（HeartbeatScheduler.shared.schedule()）。
+struct AutonomyPrefs: Equatable {
+    var enabled: Bool
+    /// 你静默多久之后才会主动找你（1–1440 分钟，引擎会夹到范围内）。
+    var idleThresholdMinutes: UInt32
+    /// 打开后先等多久（0–1440 分钟）。
+    var warmupMinutes: UInt32
+    /// 每天最多几次（1–96）。
+    var maxRunsPerDay: UInt32
+    /// 安静时段；nil = 不设。小时超出 0–23 报 Invalid(field = quietHours)。
+    var quietHours: QuietWindow? = nil
+    /// 目标会话；nil = 最近活动的会话。会话不存在报 NotFound。
+    var targetSession: String? = nil
+}
+
+/// 现在会不会主动找你、为什么（对应 AutonomyStatus）。
+struct AutonomyState: Equatable {
+    var enabled: Bool
+    /// 判定码：READY、DISABLED、NO_CHANNEL、NO_TARGET、NO_ACTIVITY、USER_PRESENT、WARMUP、BUDGET_EXHAUSTED、
+    /// QUIET_HOURS、BACKOFF、READ_ONLY、TARGET_BUSY。认不出的码照原样显示 reason。
+    var decision: String
+    /// 给人看的一句话。
+    var reason: String
+    var runsToday: UInt32
+    var dailyBudget: UInt32
+    var lastAttemptAt: String? = nil
+    var lastSuccessAt: String? = nil
+    var targetSession: String? = nil
 }

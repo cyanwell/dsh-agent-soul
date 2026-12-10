@@ -102,6 +102,8 @@ struct SessionItem: Identifiable, Equatable {
     var frames: UInt64
     var archived: Bool
     var activeTurn: String?
+    /// 会话单独用的模型（FFI 17 setSessionModel）；nil = 跟随全局。
+    var model: ModelChoice? = nil
 }
 
 /// 会话里的一帧（对应 FrameView）。
@@ -115,6 +117,8 @@ struct FrameItem: Identifiable, Equatable {
     var steer: Bool
     /// 这一帧带了几张图（用户帧）；原图按需用 frameImage(sessionId:seq:index:) 取，index 从 0 开始。
     var images: UInt32 = 0
+    /// assistant 帧里存的思考内容（FFI 17）；没有是 nil。最多 16000 字，超出截断并以「…」结尾。历史帧的思考默认折叠。
+    var reasoning: String? = nil
     var id: UInt64 { seq }
 }
 
@@ -141,8 +145,11 @@ struct LedgerRow: Identifiable, Equatable {
 
 struct LedgerBatch: Equatable {
     var rows: [LedgerRow]
+    /// 整本账本的行数（不受筛选影响）。
     var total: UInt64
     var name: String
+    /// 最后一条之后还有没有（符合筛选条件的）行。翻下一页时把 afterRow 设成这一页最后一行的 rowId。
+    var hasMore: Bool = false
 }
 
 struct AboutInfo: Equatable {
@@ -210,6 +217,8 @@ enum TurnEnd: Equatable {
 }
 
 /// 进行中回合推给界面的一条更新。
+/// 主动想起（FFI 17 onMemoryRecall）不在这里推，走 EngineBus.recalls / EngineBus.memoryRecall（RecallHint 带 turnId）：
+/// 线索要按会话留到回合结束以后，界面重建、接回时也要拿得到。
 enum TurnUpdate: Equatable {
     case phase(TurnPhase)
     case text(String)
@@ -285,7 +294,17 @@ protocol EngineApi: AnyObject {
     func frameImage(sessionId: String, seq: UInt64, index: UInt32) async throws -> StoredImage
     /// 发消息开回合，可以带图（最多 6 张、单张 4MB、合计 12MB，超限在适配层就报 INVALID_IMAGE）。
     /// 当前模型不收图片时报 EngineError(code: MODEL_NO_VISION)，界面要提前用 modelProfile 的 supportsVision 置灰附件入口。
-    func startTurn(sessionId: String, text: String, images: [ImageAttachment]) async throws -> LiveTurn
+    /// maxSteps（FFI 17）：本回合的步数上限；nil = 用换气设置里的 maxSteps，0 = 不封顶（安全上限 500），大于 500 报 Invalid(field = maxSteps)。
+    func startTurn(sessionId: String, text: String, images: [ImageAttachment], maxSteps: UInt32?) async throws -> LiveTurn
+    /// 步数到顶（回合以 stepLimit 结束）后「继续执行」（FFI 17）：引擎在会话末尾落一条用户帧「请继续完成上一轮没做完的工作。」再开一个用户回合，
+    /// 返回和 startTurn 同样形态的回合。maxSteps 为 nil 是 80 步（StepLimits.continueDefault），0 = 不封顶；
+    /// 会话里有回合在跑报 Busy(TURN_ACTIVE)。末尾有待续跑的中断时一并记成「续跑」。
+    func continueTurn(sessionId: String, maxSteps: UInt32?) async throws -> LiveTurn
+    /// 这个会话单独用的供应商、模型、思考强度（FFI 17）；nil = 恢复跟随全局。下一步生效（回合中途换也行）。
+    /// 供应商没 key（又不是免 key 的）报 NotConfigured(PROVIDER_UNCONFIGURED)；思考强度不合法报 Invalid。
+    func setSessionModel(sessionId: String, choice: ModelChoice?) async throws
+    /// 这个会话单独设的模型；nil = 跟随全局。会话不存在报 NotFound。
+    func sessionModel(sessionId: String) async throws -> ModelChoice?
     /// 待处理的中断回合（G01）。永不自动重发。
     func pendingResolutions() async -> [PendingTurn]
     /// 用户选「续跑」或「放弃」：resume 返回续跑的回合（同 startTurn 的形态），abandon 返回 nil。
@@ -307,12 +326,45 @@ protocol EngineApi: AnyObject {
     func contextVitals(sessionId: String) async throws -> ContextUsage
     /// 手动换气。useModel = false 是纯规则版（毫秒级、不联网），true 是两段式（用当前模型，最多 25 秒）。
     func compactSession(sessionId: String, useModel: Bool) async throws -> CompactResult
+    /// 换气设置（FFI 17 起含步数上限、停滞检测、主动想起），整包读。
+    func huanqiSettings() async -> HuanqiPrefs
+    /// 整包写入换气设置，返回规整后的值（下一个回合生效）。有一项越界报 Invalid，EngineError.field 是字段名（如 maxSteps），一项都不改。
+    func setHuanqiSettings(_ prefs: HuanqiPrefs) async throws -> HuanqiPrefs
 
-    // —— 账本（§1.6）——
+    // —— 账本（§1.6、§1.17 F）——
 
-    func ledgerPage(afterRow: UInt64, limit: UInt32) async throws -> LedgerBatch
+    /// 按 afterRow 往后翻。entryType / keyword（FFI 17）为 nil 或空串不筛；筛选时 afterRow 仍是账本行号，
+    /// limit 按符合条件的行数算，hasMore 是最后一条之后还有没有符合条件的；total 照旧是整本账本的行数。
+    /// keyword 不分大小写，匹配正文、感受、引用和写入者。
+    func ledgerPage(afterRow: UInt64, limit: UInt32, entryType: String?, keyword: String?) async throws -> LedgerBatch
     /// 界面上写一条账本（算本人操作，promise 的人签由引擎置位）。
     func ledgerAppend(_ note: LedgerNote) async throws -> LedgerRow
+    /// 账本统计和未结事项（FFI 17）。
+    func ledgerStats() async -> LedgerSummary
+
+    // —— 检索与门牌（FFI 17，§1.17 A）——
+
+    /// 查会话、账本、书房三个面。参数不对报 Invalid（field 是 query / since / until）；给了 sessionId 但会话不存在报 NotFound。删除的会话搜不到。
+    func echoSearch(_ request: EchoSearchRequest) async throws -> EchoSearchResult
+    /// 会话正文全文检索：等于 echoSearch(surfaces = [.sessions], mode = .allTerms, fresh = true)。
+    func searchSessions(query: String, limit: UInt32) async throws -> EchoSearchResult
+    /// 打开一个门牌，取回原文和前后各 context 帧 / 行（最多 20）。门牌原文照传（如「墨:3」），不要自己改写。
+    /// 门牌格式不对或指向书房以外报 Invalid(code = PTR_INVALID, field = ptr)；不存在报 NotFound。
+    func echoOpen(pointer: String, context: UInt32) async throws -> EchoPassage
+
+    // —— 用量与价格（FFI 17，§1.17 D）——
+
+    /// 按天 / 模型 / 供应商 / 会话 / 发起方汇总。
+    func usageOverview(_ range: UsageWindow) async throws -> UsageReport
+    /// 最近的请求明细，按时间倒序。
+    func requestEvents(_ filter: RequestFilter) async throws -> [RequestLog]
+    /// 内置价目加用户自定义的（用户的在前）。内置价目目前是空表：界面引导用户从用过的模型添加。
+    func pricing() async -> [PriceEntry]
+    /// 整表替换用户自定义的价目（传空表就是清空；内置的删不掉，只能覆盖）。
+    /// 校验没过报 Invalid，field 是 prices[<下标>].<字段>（如 prices[2].inputPerM），条数超限是 prices。整体只读报 ReadOnly。
+    func setPricing(_ prices: [PriceEntry]) async throws
+    /// 今天、本月的用量和花费。
+    func spendSummary() async -> SpendReport
 
     // —— 收件箱（§1.7）——
 
@@ -322,10 +374,48 @@ protocol EngineApi: AnyObject {
     /// id 为 nil 是给灵魂留一句话（不针对某一条）。
     func inboxReply(id: String?, text: String) async throws
 
-    // —— 导出（§1.7）——
+    // —— 导出与还原（§1.7、§1.17 E）——
 
     /// 扫到密钥时 blocked 非空、path 为 nil；否则 path 是缓存里那份 .tar，界面导出后删掉它。
-    func exportBundle() async throws -> ExportResult
+    /// label（FFI 17）：写进包里 manifest.json 的标签，最多 80 字、不能有换行，超了报 Invalid(field = label)；nil 或空串不带。
+    func exportBundle(label: String?) async throws -> ExportResult
+    /// 方舟导回前，把用户选的文件复制到这个目录下再交给 arkVerify / arkRestore（契约约定 <缓存根>/ark-import/，保留原扩展名）。
+    /// 目录不一定存在，界面自己建；内核不删这个文件，用完由界面删。
+    func arkImportDirectory() -> URL
+    /// 只读检查一个待还原文件（导出包，或电脑端方舟的 mo-ledger.jsonl）。文件不存在报 NotFound。
+    func arkVerify(path: String) async throws -> ArkCheck
+    /// 还原（先照 arkVerify 校验，没过在 problems 里说明、什么都不写）。dryRun = true 只校验、只统计，一个字节都不写。
+    /// 导出包返回 restartRequired = true：接着调 AppModel.restartEngine()（不要直接调 restartEngine）。整体只读时（非预演）报 ReadOnly。
+    func arkRestore(path: String, dryRun: Bool) async throws -> ArkRestoreResult
+    /// 关掉引擎再用原来的配置打开（§1.17 H；方舟导回导出包之后用），返回新引擎打开时的换根说明（BootstrapReport.restoreNote，可能为 nil）。
+    /// 在跑的回合一律被取消（回合流照常收到 finished(cancelled)）；旧引擎上的调用报 Busy(ENGINE_CLOSED)。
+    /// 失败时旧引擎已经关了：可以再调一次重试。界面一律经 AppModel.restartEngine() 调，它会把 EngineBus.generation +1 并补做冷启动的事。
+    func restartEngine() async throws -> String?
+    /// 最近一次打开引擎（冷启动或重启）时的换根说明；没有待换的还原时为 nil。
+    func lastRestoreNote() async -> String?
+
+    // —— 体检、诊断、六层（G09，§1.7、§1.17 F）——
+
+    /// 跑一次体检，结果同时经 EngineBus.lastDoctor（摘要）推出来。从不抛。
+    func runDoctor(_ mode: DoctorDepth) async -> DoctorSheet
+    /// 这个引擎最近一次体检的完整报告（runDoctor 或心跳里的体检）；还没体检过（或刚重启过）是 nil。
+    func lastDoctorReport() async -> DoctorSheet?
+    /// 某几项体检的诊断说明（点 warn / error 的项时用）。
+    func diagnose(checkIds: [String]) async -> [CheckDiagnosis]
+    /// 回看会话，找绕圈、空转、重复、重影（只读）。sessionId 为 nil 取最近更新的会话；给了先按完整 id 找、再按唯一片段找，
+    /// 找不到报 NotFound。kind 为 nil 是全部类型；limit 夹在 1–100；结果按影响大小排。
+    func sessionDiagnose(sessionId: String?, kind: DiagnoseKind?, limit: UInt32) async throws -> [SessionFinding]
+    /// 六层的健康状况，取自最近一次体检。
+    func layersStatus() async -> [LayerHealth]
+
+    // —— 自主（G11，§1.7、§1.17 F）——
+
+    func autonomySettings() async -> AutonomyPrefs
+    /// 保存自主设置。安静时段的小时超出 0–23 报 Invalid(field = quietHours)；目标会话不存在报 NotFound。
+    /// 存完要重排系统周期任务：await HeartbeatScheduler.shared.schedule()。
+    func setAutonomy(_ prefs: AutonomyPrefs) async throws
+    /// 现在会不会主动找你、为什么（不看 App 在不在前台）。
+    func autonomyStatus() async -> AutonomyState
 
     // —— 心跳与平台（§1.1、§1.7）——
 
@@ -376,5 +466,25 @@ extension EngineApi {
     /// 只发文字。
     func startTurn(sessionId: String, text: String) async throws -> LiveTurn {
         try await startTurn(sessionId: sessionId, text: text, images: [])
+    }
+
+    /// 不指定本回合步数（用换气设置里的 maxSteps）。
+    func startTurn(sessionId: String, text: String, images: [ImageAttachment]) async throws -> LiveTurn {
+        try await startTurn(sessionId: sessionId, text: text, images: images, maxSteps: nil)
+    }
+
+    /// 「继续执行（+80 步）」。
+    func continueTurn(sessionId: String) async throws -> LiveTurn {
+        try await continueTurn(sessionId: sessionId, maxSteps: nil)
+    }
+
+    /// 不筛选地翻账本。
+    func ledgerPage(afterRow: UInt64, limit: UInt32) async throws -> LedgerBatch {
+        try await ledgerPage(afterRow: afterRow, limit: limit, entryType: nil, keyword: nil)
+    }
+
+    /// 不带标签导出。
+    func exportBundle() async throws -> ExportResult {
+        try await exportBundle(label: nil)
     }
 }

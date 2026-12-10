@@ -1,11 +1,16 @@
-// 真引擎：把 @agentsoul/soulcore（UniFFI 生成的 ArkTS 绑定，FFI 16）转成界面用的 EngineApi。
+// 真引擎：把 @agentsoul/soulcore（UniFFI 生成的 ArkTS 绑定，FFI 17）转成界面用的 EngineApi。
 // ArkTS 只有一个 JS 线程，Rust 不能在别的线程上同步调 JS，所以照 UI-CONTRACT §1.16：
 // - 加密器用 Rust 实现的 memoryKeyCipher(数据密钥)，数据密钥由 KeyVault 用 HUKS 保管；
 // - 引擎事件用 EngineEventQueue().events()，不自己实现 EngineEvents；startEvents() 起一个循环
-//   nextBatch(64, 1000)，把事件分发进 EngineBus（只读、未读、待续跑、attention、回合开始 / 结束），stopEvents() 停；
+//   nextBatch(64, 1000)，把事件分发进 EngineBus（只读、未读、待续跑、attention、回合开始 / 结束、体检报告），stopEvents() 停；
 // - 回合用 TurnEventQueue：observer() 交给 startTurn / attachObserver，循环 nextBatch(64, 1000) 直到拿到 Finished，
-//   再推给界面；接回（attachTurn）、续跑（resolveInterrupted）都新建一个队列再 attachObserver。
+//   再推给界面；接回（attachTurn）、续跑（resolveInterrupted）、继续执行（continueTurn）都新建一个队列再 attachObserver。
+// - 重启（FFI 17 §1.17 H）：reopen() 先 shutdown 旧引擎再用同一套配置、同一个加密器、新的事件队列 open，
+//   两步之间不让出 JS 线程；LiveEngine 对象本身不换，界面手里的 getEngine() 结果照样能用。
 // 错误翻成一句人话（同安卓 EngineVm.describe）。u64 在绑定里是 bigint，这里转成 number（行号、帧号、时间戳都远小于 2^53）。
+// 绑定不生成默认实参：带默认值的参数（exportBundle 的 label、continueTurn 的 maxSteps、shutdown 的 timeoutMs）
+// 和带默认值的非可空记录字段（EchoQuery.surfaces / kinds / limit / fresh、RequestQuery.limit / failedOnly、
+// HuanqiSettings 的 FFI 17 新字段）这里一律显式给值。
 import common from '@ohos.app.ability.common';
 import bundleManager from '@ohos.bundle.bundleManager';
 import deviceInfo from '@ohos.deviceInfo';
@@ -14,17 +19,35 @@ import i18n from '@ohos.i18n';
 import {
   ApiTtsSettings,
   ApprovalDecision,
+  ArkRestoreReport,
+  ArkVerifyReport,
   AskAnswer,
   AttentionItem,
   AttentionKind,
+  AutonomySettings,
+  AutonomyStatus,
   BreezeBlueSettings,
+  BundleKind,
   CapabilityLevel,
+  CheckItem,
   CheckStatus,
   CipherError,
   CompactReport,
   ContextLevel,
   ContextVitals,
   DeleteConfirm,
+  DiagFinding,
+  DiagKind,
+  Diagnosis,
+  DoctorMode,
+  DoctorReport,
+  EchoHit,
+  EchoOpenKind,
+  EchoOpened,
+  EchoQuery,
+  EchoResult,
+  EchoSegment,
+  EchoSurface,
   EngineConfig,
   EngineEvent,
   EngineEventQueue,
@@ -32,6 +55,7 @@ import {
   FrameView,
   HeartbeatOutcome,
   HeartbeatTrigger,
+  HuanqiSettings,
   ImageInput,
   InboxFilter,
   InboxItem,
@@ -40,11 +64,15 @@ import {
   InterruptKind,
   InterruptedTurn,
   KeyState,
+  LayerStatus,
   LedgerDraft,
   LedgerEntryView,
   LedgerQuery,
+  LedgerStats,
   LlmReadiness,
   LocalTtsSettings,
+  MemoryRecall,
+  ModelPrice,
   ModelProfileView,
   ModelSelection,
   NotifyCue,
@@ -53,15 +81,22 @@ import {
   NotifySettings,
   OnboardingAnswers,
   PlatformStatus,
+  PriceSource,
   ProbeInput,
   ProviderInput,
   ProviderView,
+  QuietHours,
   ReadOnlyLevel,
   ReadOnlyState,
+  RequestEvent,
+  RequestQuery,
+  SearchMode,
+  SecretCipher,
   SecretFinding,
   SendPhase,
   SessionFilter,
   SessionSummary,
+  ShutdownReport,
   SoulEngine,
   SoulError,
   SoulErrorBusyPayload,
@@ -78,6 +113,7 @@ import {
   SoulErrorReadOnlyPayload,
   SoulErrorTlsPayload,
   SoundMode,
+  SpendSummary,
   StepResult,
   ToolEvent,
   ToolPhase,
@@ -94,6 +130,12 @@ import {
   TurnOutcome,
   TurnState,
   TurnSummary,
+  TypeCount,
+  UsageGroup,
+  UsageOverview,
+  UsageRange,
+  UsageRow,
+  UsageTotals,
   UsageView,
   UserInput,
   WindowSource,
@@ -105,16 +147,35 @@ import {
   ActiveTurn,
   ApiTtsConfig,
   AppStatus,
+  ArkRestoreInfo,
+  ArkVerifyInfo,
   AskReply,
   AskReplyKind,
   AttentionEvent,
   AttentionType,
   AudioFormatKind,
+  AutonomyConfig,
   AutonomyResult,
+  AutonomyStatusInfo,
   BreezeBlueConfig,
+  BundleType,
+  CheckItemInfo,
   CompactResult,
   ContextLevelKind,
   ContextVitalsInfo,
+  DiagFindingInfo,
+  DiagType,
+  DiagnosisInfo,
+  DoctorModeKind,
+  DoctorReportInfo,
+  ECHO_DEFAULT_LIMIT,
+  EchoHitItem,
+  EchoOpenedInfo,
+  EchoQueryInput,
+  EchoResultInfo,
+  EchoSegmentItem,
+  EchoSurfaceKind,
+  EchoTargetKind,
   EndKind,
   EngineApi,
   EngineError,
@@ -125,15 +186,22 @@ import {
   HeartbeatResult,
   HeartbeatSchedule,
   HeartbeatStep,
+  HuanqiConfig,
   ImageBytes,
   InboxEntry,
   InboxState,
   KeyStatus,
+  LayerStatusInfo,
   LedgerBatch,
   LedgerDraftInput,
+  LedgerFilter,
   LedgerRow,
+  LedgerStatsInfo,
   LocalTtsConfig,
   MODEL_NO_VISION_TEXT,
+  MemoryRecallInfo,
+  ModelChoice,
+  ModelPriceInfo,
   ModelProfileInfo,
   NoticeKind,
   NotifyConfig,
@@ -145,17 +213,24 @@ import {
   PendingTurnKind,
   PhaseKind,
   PlatformReport,
+  PriceSourceKind,
   ProbeOutcome,
   ProviderCheckResult,
   ProviderDraft,
   ProviderItem,
+  QuietHoursInfo,
   ReadOnlyInfo,
   ReadOnlyKind,
   Readiness,
+  ReopenInfo,
+  RequestEventInfo,
+  RequestQueryInput,
   ResolveAction,
+  SearchModeKind,
   SecretHit,
   SessionItem,
   SoundModeKind,
+  SpendSummaryInfo,
   StepLevel,
   ToolRun,
   ToolRunStatus,
@@ -170,17 +245,26 @@ import {
   TurnPhase,
   TurnSink,
   TurnUpdate,
+  TypeCountInfo,
   UpdateKind,
+  UsageGroupKind,
   UsageInfo,
+  UsageOverviewInfo,
+  UsageRangeInput,
+  UsageRowInfo,
+  UsageTotalsInfo,
   WindowSourceKind,
   checkImages,
+  checkMaxSteps,
   endOf,
   imageMediaType,
-  phaseOf
+  phaseOf,
+  validateAutonomyConfig
 } from './EngineApi';
 import {
   noteTurnStarted,
   publishAttention,
+  publishDoctor,
   publishInboxUnread,
   publishPending,
   publishReadOnly,
@@ -325,14 +409,21 @@ function provider(p: ProviderView): ProviderItem {
   return x;
 }
 
+function modelChoice(m: ModelSelection): ModelChoice {
+  const x: ModelChoice = { provider: m.provider, model: m.model, reasoningEffort: m.reasoningEffort };
+  return x;
+}
+
 function session(s: SessionSummary): SessionItem {
+  const m = s.model;
   const x: SessionItem = {
     id: s.sessionId,
     title: s.title,
     updatedAt: Number(s.updatedAt),
     frames: Number(s.frames),
     archived: s.archived,
-    activeTurn: s.activeTurn
+    activeTurn: s.activeTurn,
+    model: m !== undefined ? modelChoice(m) : undefined
   };
   return x;
 }
@@ -346,7 +437,8 @@ function frame(f: FrameView): FrameItem {
     text: f.text,
     toolName: f.toolName,
     steer: f.steer,
-    images: f.images
+    images: f.images,
+    reasoning: f.reasoning
   };
   return x;
 }
@@ -394,7 +486,8 @@ function tool(e: ToolEvent): ToolRun {
     result: e.resultPreview,
     status: status,
     durationMs: e.durationMs !== undefined ? Number(e.durationMs) : undefined,
-    level: levelText(e.level)
+    level: levelText(e.level),
+    batch: e.batch
   };
   return x;
 }
@@ -468,7 +561,9 @@ function usageInfo(u: UsageView): UsageInfo {
     completionTokens: Number(u.completionTokens),
     cachedTokens: Number(u.cachedTokens),
     reasoningTokens: Number(u.reasoningTokens),
-    calls: u.calls
+    calls: u.calls,
+    cacheWriteTokens: Number(u.cacheWriteTokens),
+    cacheMissTokens: Number(u.cacheMissTokens)
   };
   return x;
 }
@@ -533,12 +628,17 @@ function toUpdate(ev: TurnEvent): TurnUpdate | null {
       const u: TurnUpdate = { kind: UpdateKind.Usage, usage: usageInfo(ev.usage) };
       return u;
     }
+    case 'MemoryRecall': {
+      // FFI 17 主动想起：转成一条回合更新，界面在对话页显示线索（线索不落帧，界面自己留着）
+      const u: TurnUpdate = { kind: UpdateKind.MemoryRecall, recall: memoryRecallInfo(ev.recall) };
+      return u;
+    }
     case 'Finished': {
       const u: TurnUpdate = { kind: UpdateKind.Finished, end: turnEnd(ev.summary) };
       return u;
     }
     default:
-      // 不认识的变体安全跳过。FFI 17 的 MemoryRecall 在这里接。
+      // 不认识的变体（更新的内核加的）安全跳过，不抛、不打断拉取循环
       return null;
   }
 }
@@ -758,16 +858,21 @@ function inboxEntry(i: InboxItem): InboxEntry {
   return x;
 }
 
+function secretHits(list: SecretFinding[]): SecretHit[] {
+  return list.map((f: SecretFinding) => {
+    const h: SecretHit = { location: f.location, kind: f.kind };
+    return h;
+  });
+}
+
 function exportResult(r: ExportReport): ExportResult {
   const x: ExportResult = {
     path: r.blocked.length > 0 ? '' : r.path,
     files: r.files,
     bytes: Number(r.bytes),
     excluded: r.excluded.slice(),
-    blocked: r.blocked.map((f: SecretFinding) => {
-      const h: SecretHit = { location: f.location, kind: f.kind };
-      return h;
-    })
+    blocked: secretHits(r.blocked),
+    manifestSha256: r.manifestSha256
   };
   return x;
 }
@@ -1024,6 +1129,514 @@ function effortOrUndefined(e: string | null | undefined): string | undefined {
   return t.length > 0 ? t : undefined;
 }
 
+// —— FFI 17 的转换 ——
+
+/** 去掉首尾空白；空串、不填都当没有（引擎那边 null 和空串同义的字段用）。 */
+function optText(s: string | null | undefined): string | undefined {
+  if (s === undefined || s === null) {
+    return undefined;
+  }
+  const t = s.trim();
+  return t.length > 0 ? t : undefined;
+}
+
+/** u32 参数：小数向下取整，负数、NaN 当 0，超了按上限（绑定直接把 number 交给原生层，不替我们夹）。 */
+function u32(n: number): number {
+  if (!Number.isFinite(n) || n <= 0) {
+    return 0;
+  }
+  return Math.min(4294967295, Math.floor(n));
+}
+
+/** 整数字段在绑定里是 u32 / u64：负数、小数到了原生层会被悄悄截断，先挡在这里（范围由引擎判）。 */
+function checkWhole(field: string, v: number): void {
+  if (!Number.isInteger(v) || v < 0) {
+    throw new EngineError(`${field} 要是非负整数（收到 ${v}）`, 'INVALID_INPUT', field);
+  }
+}
+
+function modelSelectionOf(c: ModelChoice): ModelSelection {
+  const x: ModelSelection = { provider: c.provider, model: c.model, reasoningEffort: effortOrUndefined(c.reasoningEffort) };
+  return x;
+}
+
+function echoSurfaceKind(s: EchoSurface): EchoSurfaceKind {
+  if (s === EchoSurface.Ledger) {
+    return EchoSurfaceKind.Ledger;
+  }
+  if (s === EchoSurface.Docs) {
+    return EchoSurfaceKind.Docs;
+  }
+  return EchoSurfaceKind.Sessions;
+}
+
+function echoSurfaceOf(k: EchoSurfaceKind): EchoSurface {
+  if (k === EchoSurfaceKind.Ledger) {
+    return EchoSurface.Ledger;
+  }
+  if (k === EchoSurfaceKind.Docs) {
+    return EchoSurface.Docs;
+  }
+  return EchoSurface.Sessions;
+}
+
+/** 界面的检索条件 → EchoQuery。枚举字段和带默认值的字段绑定里都要显式给（契约 §1.17「兼容规则」）。 */
+function echoQueryOf(q: EchoQueryInput): EchoQuery {
+  const surfaces: EchoSurfaceKind[] = q.surfaces !== undefined ? q.surfaces : [];
+  const kinds: string[] = q.kinds !== undefined ? q.kinds : [];
+  const x: EchoQuery = {
+    query: q.query,
+    surfaces: surfaces.map((s: EchoSurfaceKind) => echoSurfaceOf(s)),
+    sessionId: optText(q.sessionId),
+    mode: q.mode === SearchModeKind.Any ? SearchMode.Any : SearchMode.All,
+    since: optText(q.since),
+    until: optText(q.until),
+    kinds: kinds.map((k: string) => k.trim()).filter((k: string) => k.length > 0),
+    limit: q.limit !== undefined ? u32(q.limit) : ECHO_DEFAULT_LIMIT,
+    fresh: q.fresh !== undefined ? q.fresh : true
+  };
+  return x;
+}
+
+function echoHitItem(h: EchoHit): EchoHitItem {
+  const x: EchoHitItem = {
+    ptr: h.ptr,
+    surface: echoSurfaceKind(h.surface),
+    sessionId: h.sessionId,
+    sessionTitle: h.sessionTitle,
+    seq: optNum(h.seq),
+    row: optNum(h.row),
+    kind: h.kind,
+    t: h.t,
+    snippet: h.snippet,
+    score: h.score,
+    archived: h.archived,
+    origin: h.origin
+  };
+  return x;
+}
+
+function echoResultInfo(r: EchoResult): EchoResultInfo {
+  const x: EchoResultInfo = {
+    hits: r.hits.map((h: EchoHit) => echoHitItem(h)),
+    indexedUnits: Number(r.indexedUnits),
+    indexUpdatedAt: r.indexUpdatedAt
+  };
+  return x;
+}
+
+function echoTargetKind(k: EchoOpenKind): EchoTargetKind {
+  if (k === EchoOpenKind.Ledger) {
+    return EchoTargetKind.Ledger;
+  }
+  if (k === EchoOpenKind.File) {
+    return EchoTargetKind.File;
+  }
+  return EchoTargetKind.Frames;
+}
+
+function echoOpenedInfo(o: EchoOpened): EchoOpenedInfo {
+  const x: EchoOpenedInfo = {
+    ptr: o.ptr,
+    kind: echoTargetKind(o.kind),
+    source: o.source,
+    archived: o.archived,
+    segments: o.segments.map((s: EchoSegment) => {
+      const seg: EchoSegmentItem = { ptr: s.ptr, label: s.label, text: s.text, focus: s.focus };
+      return seg;
+    }),
+    truncated: o.truncated
+  };
+  return x;
+}
+
+function memoryRecallInfo(r: MemoryRecall): MemoryRecallInfo {
+  const x: MemoryRecallInfo = {
+    ptr: r.ptr,
+    snippet: r.snippet,
+    score: r.score,
+    surface: echoSurfaceKind(r.surface),
+    origin: r.origin,
+    sessionId: r.sessionId,
+    sessionTitle: r.sessionTitle,
+    t: r.t
+  };
+  return x;
+}
+
+function huanqiConfig(s: HuanqiSettings): HuanqiConfig {
+  const x: HuanqiConfig = {
+    autoCompact: s.autoCompact,
+    watermarkWarn: s.watermarkWarn,
+    watermarkAlert: s.watermarkAlert,
+    watermarkEmergency: s.watermarkEmergency,
+    compactWatermark: s.compactWatermark,
+    compactRatio: s.compactRatio,
+    keepTailFrames: s.keepTailFrames,
+    contextMaxTokens: Number(s.contextMaxTokens),
+    turnFold: s.turnFold,
+    processGuard: s.processGuard,
+    maxSteps: s.maxSteps,
+    loopRepeatLimit: s.loopRepeatLimit,
+    parallelReadOnly: s.parallelReadOnly,
+    budgetRatio: s.budgetRatio,
+    checkpointModelFill: s.checkpointModelFill,
+    checkpointKeepRelational: s.checkpointKeepRelational,
+    stallDetect: s.stallDetect,
+    stallThreshold: s.stallThreshold,
+    containmentMin: s.containmentMin,
+    recallEnabled: s.recallEnabled,
+    recallMinScore: s.recallMinScore,
+    recallDwellTurns: s.recallDwellTurns,
+    recallCooldownTurns: s.recallCooldownTurns
+  };
+  return x;
+}
+
+/** 界面的换气设置 → HuanqiSettings（FFI 17 新字段在绑定里都是必填，整份给）。整数字段先查是不是非负整数。 */
+function huanqiSettingsOf(c: HuanqiConfig): HuanqiSettings {
+  checkWhole('keepTailFrames', c.keepTailFrames);
+  checkWhole('contextMaxTokens', c.contextMaxTokens);
+  checkWhole('maxSteps', c.maxSteps);
+  checkWhole('loopRepeatLimit', c.loopRepeatLimit);
+  checkWhole('stallThreshold', c.stallThreshold);
+  checkWhole('recallDwellTurns', c.recallDwellTurns);
+  checkWhole('recallCooldownTurns', c.recallCooldownTurns);
+  const x: HuanqiSettings = {
+    autoCompact: c.autoCompact,
+    watermarkWarn: c.watermarkWarn,
+    watermarkAlert: c.watermarkAlert,
+    watermarkEmergency: c.watermarkEmergency,
+    compactWatermark: c.compactWatermark,
+    compactRatio: c.compactRatio,
+    keepTailFrames: c.keepTailFrames,
+    contextMaxTokens: BigInt(c.contextMaxTokens),
+    turnFold: c.turnFold,
+    processGuard: c.processGuard,
+    maxSteps: c.maxSteps,
+    loopRepeatLimit: c.loopRepeatLimit,
+    parallelReadOnly: c.parallelReadOnly,
+    budgetRatio: c.budgetRatio,
+    checkpointModelFill: c.checkpointModelFill,
+    checkpointKeepRelational: c.checkpointKeepRelational,
+    stallDetect: c.stallDetect,
+    stallThreshold: c.stallThreshold,
+    containmentMin: c.containmentMin,
+    recallEnabled: c.recallEnabled,
+    recallMinScore: c.recallMinScore,
+    recallDwellTurns: c.recallDwellTurns,
+    recallCooldownTurns: c.recallCooldownTurns
+  };
+  return x;
+}
+
+function usageGroupOf(k: UsageGroupKind): UsageGroup {
+  if (k === UsageGroupKind.Model) {
+    return UsageGroup.Model;
+  }
+  if (k === UsageGroupKind.Provider) {
+    return UsageGroup.Provider;
+  }
+  if (k === UsageGroupKind.Session) {
+    return UsageGroup.Session;
+  }
+  if (k === UsageGroupKind.Origin) {
+    return UsageGroup.Origin;
+  }
+  return UsageGroup.Day;
+}
+
+function usageTotalsInfo(t: UsageTotals): UsageTotalsInfo {
+  const x: UsageTotalsInfo = {
+    requests: Number(t.requests),
+    failures: Number(t.failures),
+    promptTokens: Number(t.promptTokens),
+    completionTokens: Number(t.completionTokens),
+    cachedTokens: Number(t.cachedTokens),
+    cacheWriteTokens: Number(t.cacheWriteTokens),
+    reasoningTokens: Number(t.reasoningTokens),
+    cost: t.cost
+  };
+  return x;
+}
+
+function usageOverviewInfo(o: UsageOverview): UsageOverviewInfo {
+  const x: UsageOverviewInfo = {
+    totals: usageTotalsInfo(o.totals),
+    rows: o.rows.map((r: UsageRow) => {
+      const row: UsageRowInfo = { key: r.key, label: r.label, totals: usageTotalsInfo(r.totals) };
+      return row;
+    }),
+    currency: o.currency,
+    unpricedRequests: Number(o.unpricedRequests)
+  };
+  return x;
+}
+
+function requestEventInfo(e: RequestEvent): RequestEventInfo {
+  const x: RequestEventInfo = {
+    t: e.t,
+    sessionId: e.sessionId,
+    turnId: e.turnId,
+    origin: turnOrigin(e.origin),
+    provider: e.provider,
+    model: e.model,
+    promptTokens: Number(e.promptTokens),
+    completionTokens: Number(e.completionTokens),
+    cachedTokens: Number(e.cachedTokens),
+    cacheWriteTokens: Number(e.cacheWriteTokens),
+    reasoningTokens: Number(e.reasoningTokens),
+    latencyMs: Number(e.latencyMs),
+    ok: e.ok,
+    errorCode: e.errorCode,
+    cost: e.cost
+  };
+  return x;
+}
+
+function modelPriceInfo(p: ModelPrice): ModelPriceInfo {
+  const x: ModelPriceInfo = {
+    provider: p.provider,
+    model: p.model,
+    currency: p.currency,
+    inputPerM: p.inputPerM,
+    outputPerM: p.outputPerM,
+    cachedInputPerM: p.cachedInputPerM,
+    cacheWritePerM: p.cacheWritePerM,
+    source: p.source === PriceSource.Preset ? PriceSourceKind.Preset : PriceSourceKind.User
+  };
+  return x;
+}
+
+/** setPricing 时 source 被引擎忽略，一律给 User。 */
+function modelPriceOf(p: ModelPriceInfo): ModelPrice {
+  const x: ModelPrice = {
+    provider: p.provider,
+    model: p.model,
+    currency: p.currency,
+    inputPerM: p.inputPerM,
+    outputPerM: p.outputPerM,
+    cachedInputPerM: p.cachedInputPerM,
+    cacheWritePerM: p.cacheWritePerM,
+    source: PriceSource.User
+  };
+  return x;
+}
+
+function spendSummaryInfo(s: SpendSummary): SpendSummaryInfo {
+  const x: SpendSummaryInfo = { today: usageTotalsInfo(s.today), month: usageTotalsInfo(s.month), currency: s.currency };
+  return x;
+}
+
+function bundleType(k: BundleKind): BundleType {
+  if (k === BundleKind.MobileExport) {
+    return BundleType.MobileExport;
+  }
+  if (k === BundleKind.DesktopLedgerJsonl) {
+    return BundleType.DesktopLedgerJsonl;
+  }
+  return BundleType.Unknown;
+}
+
+function arkVerifyInfo(r: ArkVerifyReport): ArkVerifyInfo {
+  const x: ArkVerifyInfo = {
+    kind: bundleType(r.kind),
+    ok: r.ok,
+    label: r.label,
+    createdAt: r.createdAt,
+    files: r.files,
+    bytes: Number(r.bytes),
+    ledgerRows: Number(r.ledgerRows),
+    sessions: r.sessions,
+    manifestOk: r.manifestOk,
+    problems: r.problems.slice(),
+    blocked: secretHits(r.blocked)
+  };
+  return x;
+}
+
+function arkRestoreInfo(r: ArkRestoreReport): ArkRestoreInfo {
+  const x: ArkRestoreInfo = {
+    kind: bundleType(r.kind),
+    dryRun: r.dryRun,
+    importedRows: Number(r.importedRows),
+    skippedRows: Number(r.skippedRows),
+    restoredFiles: r.restoredFiles,
+    restartRequired: r.restartRequired,
+    backupPath: r.backupPath,
+    problems: r.problems.slice()
+  };
+  return x;
+}
+
+function ledgerStatsInfo(s: LedgerStats): LedgerStatsInfo {
+  const x: LedgerStatsInfo = {
+    total: Number(s.total),
+    local: Number(s.local),
+    imported: Number(s.imported),
+    byType: s.byType.map((t: TypeCount) => {
+      const c: TypeCountInfo = { entryType: t.entryType, count: Number(t.count) };
+      return c;
+    }),
+    firstT: s.firstT,
+    lastT: s.lastT,
+    openPromises: s.openPromises,
+    openShelved: s.openShelved,
+    staleOpen: s.staleOpen,
+    currentLeadRow: optNum(s.currentLeadRow)
+  };
+  return x;
+}
+
+function doctorModeOf(k: DoctorModeKind): DoctorMode {
+  return k === DoctorModeKind.Deep ? DoctorMode.Deep : DoctorMode.Fast;
+}
+
+function doctorReportInfo(r: DoctorReport): DoctorReportInfo {
+  const x: DoctorReportInfo = {
+    at: r.at,
+    mode: r.mode === DoctorMode.Deep ? DoctorModeKind.Deep : DoctorModeKind.Fast,
+    overall: stepLevel(r.overall),
+    counts: { ok: r.counts.ok, warn: r.counts.warn, error: r.counts.error, pending: r.counts.pending, info: r.counts.info },
+    ms: Number(r.ms),
+    checks: r.checks.map((c: CheckItem) => {
+      const item: CheckItemInfo = {
+        id: c.id,
+        label: c.label,
+        status: stepLevel(c.status),
+        detail: c.detail,
+        evidence: c.evidence.slice(),
+        deep: c.deep
+      };
+      return item;
+    })
+  };
+  return x;
+}
+
+function diagnosisInfo(d: Diagnosis): DiagnosisInfo {
+  const x: DiagnosisInfo = {
+    checkId: d.checkId,
+    says: d.says,
+    means: d.means,
+    locations: d.locations.slice(),
+    fix: d.fix,
+    lookAt: d.lookAt
+  };
+  return x;
+}
+
+function diagKindOf(k: DiagType): DiagKind {
+  if (k === DiagType.Empty) {
+    return DiagKind.Empty;
+  }
+  if (k === DiagType.Repeat) {
+    return DiagKind.Repeat;
+  }
+  if (k === DiagType.Dup) {
+    return DiagKind.Dup;
+  }
+  return DiagKind.Spin;
+}
+
+function diagType(k: DiagKind): DiagType {
+  if (k === DiagKind.Empty) {
+    return DiagType.Empty;
+  }
+  if (k === DiagKind.Repeat) {
+    return DiagType.Repeat;
+  }
+  if (k === DiagKind.Dup) {
+    return DiagType.Dup;
+  }
+  return DiagType.Spin;
+}
+
+function diagFindingInfo(f: DiagFinding): DiagFindingInfo {
+  const x: DiagFindingInfo = {
+    sessionId: f.sessionId,
+    kind: diagType(f.kind),
+    fromSeq: Number(f.fromSeq),
+    toSeq: Number(f.toSeq),
+    ptr: f.ptr,
+    summary: f.summary,
+    score: f.score,
+    count: f.count,
+    sample: f.sample,
+    alive: f.alive
+  };
+  return x;
+}
+
+function layerStatusInfo(l: LayerStatus): LayerStatusInfo {
+  const x: LayerStatusInfo = {
+    id: l.id,
+    name: l.name,
+    health: stepLevel(l.health),
+    summary: l.summary,
+    checks: l.checks.slice(),
+    authority: l.authority.slice()
+  };
+  return x;
+}
+
+function autonomyConfig(s: AutonomySettings): AutonomyConfig {
+  const x: AutonomyConfig = {
+    enabled: s.enabled,
+    idleThresholdMinutes: s.idleThresholdMinutes,
+    warmupMinutes: s.warmupMinutes,
+    maxRunsPerDay: s.maxRunsPerDay,
+    targetSession: s.targetSession
+  };
+  const q = s.quietHours;
+  if (q !== undefined) {
+    const h: QuietHoursInfo = { start: q.start, end: q.end };
+    x.quietHours = h;
+  }
+  return x;
+}
+
+function autonomySettingsOf(c: AutonomyConfig): AutonomySettings {
+  const x: AutonomySettings = {
+    enabled: c.enabled,
+    idleThresholdMinutes: c.idleThresholdMinutes,
+    warmupMinutes: c.warmupMinutes,
+    maxRunsPerDay: c.maxRunsPerDay,
+    targetSession: optText(c.targetSession)
+  };
+  const q = c.quietHours;
+  if (q !== undefined) {
+    const h: QuietHours = { start: q.start, end: q.end };
+    x.quietHours = h;
+  }
+  return x;
+}
+
+function autonomyStatusInfo(s: AutonomyStatus): AutonomyStatusInfo {
+  const x: AutonomyStatusInfo = {
+    enabled: s.enabled,
+    decision: s.decision,
+    reason: s.reason,
+    runsToday: s.runsToday,
+    dailyBudget: s.dailyBudget,
+    lastAttemptAt: s.lastAttemptAt,
+    lastSuccessAt: s.lastSuccessAt,
+    targetSession: s.targetSession
+  };
+  return x;
+}
+
+/** 打开引擎时的换根说明（BootstrapReport.restoreNote）；读不到当没有。 */
+function restoreNoteOf(e: SoulEngine): string | null {
+  try {
+    const n = e.bootstrapReport().restoreNote;
+    return n !== undefined && n.length > 0 ? n : null;
+  } catch (err) {
+    console.warn(`AgentSoul 读首装报告出错：${(err as Error).message}`);
+    return null;
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(() => {
@@ -1130,6 +1743,11 @@ function ensureDir(path: string): void {
   }
 }
 
+/** 重启时旧事件队列最多取几轮（每轮 256 条；队列容量本来就是 256）。 */
+const DRAIN_ROUNDS: number = 4;
+/** 重启后过多久释放旧事件队列：旧的事件循环手里那次 nextBatch 最多等 1 秒。 */
+const RETIRE_QUEUE_MS: number = 3000;
+
 export class LiveEngine implements EngineApi {
   kind: string = 'live';
   private engine: SoulEngine;
@@ -1142,10 +1760,18 @@ export class LiveEngine implements EngineApi {
   private lastDropped: number = 0;
   /** 每个回合当前那个拉取循环的开关（接回时停掉旧的）。 */
   private pumps: Map<string, PumpState> = new Map<string, PumpState>();
+  /** 打开引擎用的配置和加密器：reopen() 原样再用一次（加密器是 Rust 对象，交给 open 时绑定会复制句柄，这里的引用一直有效）。 */
+  private config: EngineConfig;
+  private cipher: SecretCipher;
+  /** 最近一次打开时的换根说明。 */
+  private restoreNote: string | null;
 
-  constructor(engine: SoulEngine, events: EngineEventQueue) {
+  constructor(engine: SoulEngine, events: EngineEventQueue, config: EngineConfig, cipher: SecretCipher) {
     this.engine = engine;
     this.events = events;
+    this.config = config;
+    this.cipher = cipher;
+    this.restoreNote = restoreNoteOf(engine);
   }
 
   private wrap<T>(f: () => T): T {
@@ -1302,14 +1928,22 @@ export class LiveEngine implements EngineApi {
 
   // —— 回合 ——
 
-  async startTurn(sessionId: string, text: string, sink: TurnSink, images?: ImageBytes[]): Promise<TurnControl> {
+  async startTurn(sessionId: string, text: string, sink: TurnSink, images?: ImageBytes[],
+    maxSteps?: number): Promise<TurnControl> {
     const imgs: ImageBytes[] = images !== undefined ? images : [];
     // 图片上限先在适配层查（说得清楚是哪一张、超了多少）；收不收图由引擎判（MODEL_NO_VISION）
     const bad = checkImages(imgs);
     if (bad.length > 0) {
       throw new EngineError(bad, 'INVALID_IMAGE', 'images');
     }
-    const input: UserInput = { text: text, images: imgs.map((i: ImageBytes) => imageInput(i)) };
+    // 本轮步数（FFI 17）：u32 到了原生层会被截断，先查是不是 0..500 的整数
+    if (maxSteps !== undefined) {
+      const badSteps = checkMaxSteps(maxSteps);
+      if (badSteps.length > 0) {
+        throw new EngineError(badSteps, 'INVALID_INPUT', 'maxSteps');
+      }
+    }
+    const input: UserInput = { text: text, images: imgs.map((i: ImageBytes) => imageInput(i)), maxSteps: maxSteps };
     const startedMs = Date.now();
     const queue = new TurnEventQueue();
     let handle: TurnHandle;
@@ -1370,6 +2004,42 @@ export class LiveEngine implements EngineApi {
     }
     // 引擎先给续跑回合挂了一个空的 observer：这里马上 attachObserver 换成新队列（同安卓 ChatViewModel.resolve）
     return this.follow(h, sink, TurnOriginKind.Resume, startedMs, '');
+  }
+
+  async continueTurn(sessionId: string, sink: TurnSink, maxSteps?: number): Promise<TurnControl | null> {
+    if (maxSteps !== undefined) {
+      const badSteps = checkMaxSteps(maxSteps);
+      if (badSteps.length > 0) {
+        throw new EngineError(badSteps, 'INVALID_INPUT', 'maxSteps');
+      }
+    }
+    const startedMs = Date.now();
+    let h: TurnHandle;
+    try {
+      h = this.engine.continueTurn(sessionId, maxSteps);
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+    // 继续执行会先把末尾待处理的中断记成「续跑」：待续跑数可能变了
+    this.publishPendingNow();
+    // 同续跑：引擎先挂了空 observer，这里马上 attachObserver 换成新队列（同安卓 ChatViewModel.continueNow → adopt）
+    return this.follow(h, sink, TurnOriginKind.User, startedMs, '');
+  }
+
+  // —— 会话级模型（FFI 17） ——
+
+  async setSessionModel(sessionId: string, choice: ModelChoice | null): Promise<void> {
+    const sel: ModelSelection | undefined = choice !== null ? modelSelectionOf(choice) : undefined;
+    this.wrap<void>(() => {
+      this.engine.setSessionModel(sessionId, sel);
+    });
+  }
+
+  async sessionModel(sessionId: string): Promise<ModelChoice | null> {
+    return this.wrap<ModelChoice | null>(() => {
+      const m = this.engine.sessionModel(sessionId);
+      return m !== undefined ? modelChoice(m) : null;
+    });
   }
 
   /**
@@ -1470,19 +2140,62 @@ export class LiveEngine implements EngineApi {
     }
   }
 
+  async huanqiSettings(): Promise<HuanqiConfig> {
+    return this.wrap<HuanqiConfig>(() => huanqiConfig(this.engine.huanqiSettings()));
+  }
+
+  async setHuanqiSettings(settings: HuanqiConfig): Promise<HuanqiConfig> {
+    // 范围由引擎判（Invalid 的 field 是字段名）；这里只挡负数、小数，免得到了原生层被截断
+    const s = huanqiSettingsOf(settings);
+    return this.wrap<HuanqiConfig>(() => huanqiConfig(this.engine.setHuanqiSettings(s)));
+  }
+
+  // —— 检索与门牌（FFI 17） ——
+
+  async echoSearch(query: EchoQueryInput): Promise<EchoResultInfo> {
+    const q = echoQueryOf(query);
+    try {
+      return echoResultInfo(await this.engine.echoSearch(q));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async searchSessions(query: string, limit: number): Promise<EchoResultInfo> {
+    try {
+      return echoResultInfo(await this.engine.searchSessions(query, u32(limit)));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async echoOpen(pointer: string, context: number): Promise<EchoOpenedInfo> {
+    return this.wrap<EchoOpenedInfo>(() => echoOpenedInfo(this.engine.echoOpen(pointer, u32(context))));
+  }
+
   // —— 账本 ——
 
-  async ledgerPage(afterRow: number, limit: number): Promise<LedgerBatch> {
-    const query: LedgerQuery = { afterRow: BigInt(afterRow), limit: limit };
+  async ledgerPage(afterRow: number, limit: number, filter?: LedgerFilter): Promise<LedgerBatch> {
+    const query: LedgerQuery = {
+      afterRow: BigInt(Math.max(0, Math.floor(afterRow))),
+      limit: u32(limit),
+      entryType: filter !== undefined ? optText(filter.entryType) : undefined,
+      keyword: filter !== undefined ? optText(filter.keyword) : undefined
+    };
     return this.wrap<LedgerBatch>(() => {
       const p = this.engine.ledgerPage(query);
       const x: LedgerBatch = {
         rows: p.entries.map((e: LedgerEntryView) => ledgerRow(e)),
         total: Number(p.total),
-        name: this.engine.ledgerName()
+        name: this.engine.ledgerName(),
+        hasMore: p.hasMore
       };
       return x;
     });
+  }
+
+  async ledgerStats(): Promise<LedgerStatsInfo> {
+    return this.wrap<LedgerStatsInfo>(() => ledgerStatsInfo(this.engine.ledgerStats()));
   }
 
   async ledgerAppend(d: LedgerDraftInput): Promise<LedgerRow> {
@@ -1518,16 +2231,130 @@ export class LiveEngine implements EngineApi {
     });
   }
 
-  // —— 导出 ——
+  // —— 导出与还原 ——
 
-  async exportBundle(): Promise<ExportResult> {
+  async exportBundle(label?: string): Promise<ExportResult> {
     try {
-      // FFI 17 给 exportBundle 加了可选的导出备注 label（C21）。ArkTS 生成的绑定不带默认实参，要显式传 undefined
-      const r = await this.engine.exportBundle(undefined);
+      // FFI 17 起带可选标签；绑定不生成默认实参，不带标签也要显式传 undefined
+      const r = await this.engine.exportBundle(optText(label));
       return exportResult(r);
     } catch (e) {
       throw mapError(e as Error);
     }
+  }
+
+  async arkVerify(path: string): Promise<ArkVerifyInfo> {
+    try {
+      return arkVerifyInfo(await this.engine.arkVerify(path));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async arkRestore(path: string, dryRun: boolean): Promise<ArkRestoreInfo> {
+    try {
+      return arkRestoreInfo(await this.engine.arkRestore(path, dryRun));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  // —— 用量与价格（FFI 17） ——
+
+  async usageOverview(range: UsageRangeInput): Promise<UsageOverviewInfo> {
+    const r: UsageRange = { since: optText(range.since), until: optText(range.until), groupBy: usageGroupOf(range.groupBy) };
+    try {
+      return usageOverviewInfo(await this.engine.usageOverview(r));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async requestEvents(query: RequestQueryInput): Promise<RequestEventInfo[]> {
+    // limit、failedOnly 在绑定里是必填（Rust 侧的默认值 100 / false 不会自动带上）
+    const q: RequestQuery = {
+      limit: query.limit !== undefined ? u32(query.limit) : 100,
+      sessionId: optText(query.sessionId),
+      failedOnly: query.failedOnly !== undefined ? query.failedOnly : false,
+      before: optText(query.before)
+    };
+    try {
+      const list = await this.engine.requestEvents(q);
+      return list.map((e: RequestEvent) => requestEventInfo(e));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async pricing(): Promise<ModelPriceInfo[]> {
+    return this.wrap<ModelPriceInfo[]>(() => this.engine.pricing().map((p: ModelPrice) => modelPriceInfo(p)));
+  }
+
+  async setPricing(prices: ModelPriceInfo[]): Promise<void> {
+    // 校验由引擎做（field 是 prices[<下标>].<字段>）
+    const list: ModelPrice[] = prices.map((p: ModelPriceInfo) => modelPriceOf(p));
+    this.wrap<void>(() => {
+      this.engine.setPricing(list);
+    });
+  }
+
+  async spendSummary(): Promise<SpendSummaryInfo> {
+    try {
+      return spendSummaryInfo(await this.engine.spendSummary());
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  // —— 体检（G09） ——
+
+  async runDoctor(mode: DoctorModeKind): Promise<DoctorReportInfo> {
+    try {
+      const r = doctorReportInfo(await this.engine.runDoctor(doctorModeOf(mode)));
+      // 引擎事件 Doctor 也会再报同一份，EngineBus 按时间去重
+      publishDoctor(r);
+      return r;
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async diagnose(checkIds: string[]): Promise<DiagnosisInfo[]> {
+    return this.wrap<DiagnosisInfo[]>(() => this.engine.diagnose(checkIds.slice()).map((d: Diagnosis) => diagnosisInfo(d)));
+  }
+
+  async sessionDiagnose(sessionId: string | null, kind: DiagType | null, limit: number): Promise<DiagFindingInfo[]> {
+    const sid: string | undefined = sessionId !== null ? optText(sessionId) : undefined;
+    const k: DiagKind | undefined = kind !== null ? diagKindOf(kind) : undefined;
+    try {
+      const list = await this.engine.sessionDiagnose(sid, k, u32(limit));
+      return list.map((f: DiagFinding) => diagFindingInfo(f));
+    } catch (e) {
+      throw mapError(e as Error);
+    }
+  }
+
+  async layersStatus(): Promise<LayerStatusInfo[]> {
+    return this.wrap<LayerStatusInfo[]>(() => this.engine.layersStatus().map((l: LayerStatus) => layerStatusInfo(l)));
+  }
+
+  // —— 自主（G11） ——
+
+  async autonomySettings(): Promise<AutonomyConfig> {
+    return this.wrap<AutonomyConfig>(() => autonomyConfig(this.engine.autonomySettings()));
+  }
+
+  async setAutonomy(settings: AutonomyConfig): Promise<void> {
+    // 安静时段的小时在绑定里是 u8、其余是 u32：负数、小数先挡在这里，范围和会话存不存在由引擎判
+    validateAutonomyConfig(settings);
+    const s = autonomySettingsOf(settings);
+    this.wrap<void>(() => {
+      this.engine.setAutonomy(s);
+    });
+  }
+
+  async autonomyStatus(): Promise<AutonomyStatusInfo> {
+    return this.wrap<AutonomyStatusInfo>(() => autonomyStatusInfo(this.engine.autonomyStatus()));
   }
 
   // —— 心跳与平台 ——
@@ -1731,10 +2558,102 @@ export class LiveEngine implements EngineApi {
         publishAttention(attentionEvent(ev.item));
         return false;
       }
+      case 'Doctor': {
+        // 体检报告（runDoctor 的结果、心跳里的体检）：记成最近一次，体检页 / 六层状态用
+        publishDoctor(doctorReportInfo(ev.report));
+        return false;
+      }
       default:
-        // Doctor（体检报告）总线暂不转发；不认识的变体安全跳过，不抛、不打断循环。FFI 17 的 MemoryRecall 在这里接（若引擎事件也加）。
+        // 不认识的变体安全跳过，不抛、不打断循环（FFI 17 的引擎事件没有新变体；MemoryRecall 是回合事件，在 toUpdate 里接）
         return false;
     }
+  }
+
+  /** 把一个（已经不会再进新事件的）旧队列里剩下的事件取完、照常分发。 */
+  private async drainEvents(q: EngineEventQueue): Promise<void> {
+    for (let round = 0; round < DRAIN_ROUNDS; round++) {
+      let batch: EngineEvent[] = [];
+      try {
+        batch = await q.nextBatch(256, BigInt(0));
+      } catch (e) {
+        console.warn(`AgentSoul 取旧引擎剩下的事件出错：${(e as Error).message}`);
+        return;
+      }
+      if (batch.length === 0) {
+        return;
+      }
+      for (const ev of batch) {
+        try {
+          this.dispatchEvent(ev);
+        } catch (e) {
+          console.warn(`AgentSoul 分发旧引擎事件出错：${(e as Error).message}`);
+        }
+      }
+    }
+  }
+
+  // —— 引擎生命周期（FFI 17 §1.17 H） ——
+
+  /**
+   * 关掉再打开（EngineHolder.restartEngine 调；调之前 EngineHolder 已经 stopEvents()，成功后由它 startEvents()）。
+   * 1. shutdown（同步，最多 timeoutMs）：在跑的回合一律取消，各自的 TurnEventQueue 收到 Finished(Cancelled)，
+   *    拉取循环随之把 Finished 推给界面、释放句柄（这些都在本函数让出 JS 线程之后发生）；放掉单写锁、撤掉已打开表；
+   * 2. 紧接着用同一套配置、同一个加密器、新的事件队列 open（换根在这一步）。两步之间不让出 JS 线程，
+   *    所以不会有调用落到已经关掉的引擎上；
+   * 3. 换上新引擎、释放旧的原生引擎对象；旧事件队列里剩下的事件（被取消回合的 TurnFinished 等）照常分发后再释放。
+   * 打不开时抛 EngineError：this.engine 留着已关闭的旧引擎（调用报 ENGINE_CLOSED），再调一次就是重试（shutdown 幂等）。
+   */
+  async reopen(timeoutMs: number): Promise<ReopenInfo> {
+    this.stopEvents();
+    const old = this.engine;
+    const oldEvents = this.events;
+    let cancelled = 0;
+    let forced = false;
+    try {
+      const r: ShutdownReport = old.shutdown(u32(timeoutMs));
+      cancelled = r.cancelledTurns;
+      forced = r.forced;
+    } catch (e) {
+      // shutdown 不抛错；万一原生层出了意外，照样试着打开（打不开会在下面报出来）
+      console.warn(`AgentSoul 关引擎出错：${mapError(e as Error).message}`);
+    }
+    const freshEvents = new EngineEventQueue();
+    let failure: EngineError | null = null;
+    try {
+      const fresh = SoulEngine.open(this.config, this.cipher, freshEvents.events());
+      this.engine = fresh;
+      this.events = freshEvents;
+      this.lastDropped = 0;
+      this.restoreNote = restoreNoteOf(fresh);
+      // 旧引擎对象只有这里拿着：释放 JS 侧的引用（还在路上的异步调用各自持有一份克隆，不受影响）
+      old.destroy();
+    } catch (e) {
+      freshEvents.destroy();
+      const m = mapError(e as Error);
+      failure = new EngineError(`引擎没能重新打开：${m.message}`, m.code.length > 0 ? m.code : 'ENGINE_REOPEN', m.field);
+    }
+    await this.drainEvents(oldEvents);
+    if (failure !== null) {
+      throw failure;
+    }
+    // 旧的事件循环可能还在等旧队列的 nextBatch（最多 1 秒）：过一会儿再释放
+    setTimeout(() => {
+      try {
+        oldEvents.destroy();
+      } catch (e) {
+        console.warn(`AgentSoul 释放旧事件队列出错：${(e as Error).message}`);
+      }
+    }, RETIRE_QUEUE_MS);
+    const x: ReopenInfo = {
+      restoreNote: this.restoreNote !== null ? this.restoreNote : undefined,
+      cancelledTurns: cancelled,
+      forced: forced
+    };
+    return x;
+  }
+
+  lastRestoreNote(): string | null {
+    return this.restoreNote;
   }
 
   private publishPendingNow(): void {
@@ -1814,7 +2733,8 @@ export async function openLiveEngine(ctx: common.UIAbilityContext): Promise<Live
     dataKey.key.fill(0);
     const events = new EngineEventQueue();
     const engine = SoulEngine.open(config, cipher, events.events());
-    return new LiveEngine(engine, events);
+    // 配置和加密器留给 reopen()：重启时不用再走一遍 HUKS（加密器里的数据密钥本来就由引擎一直持有）
+    return new LiveEngine(engine, events, config, cipher);
   } catch (e) {
     dataKey.key.fill(0);
     throw mapError(e as Error);

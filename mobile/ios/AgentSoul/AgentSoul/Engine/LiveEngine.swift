@@ -8,10 +8,33 @@ import SoulCore
 /// - 引擎事件经 SoulCore 的 EngineEventsHub 转成 EngineSignal，由 EngineBus 订阅；
 /// - 错误翻成一句人话（同安卓 EngineVm.describe）。
 /// 数据目录：Application Support/AgentSoul 和 Caches/AgentSoul（大小写和 SoulCore 的 SoulPaths 一致）。
+/// FFI 17：引擎可以重启（restartEngine，方舟导回导出包之后），所以持有的 SoulEngine 是可替换的（加锁）；
+/// 每次调用时取一次当前引擎，旧引擎上还没返回的调用会报 Busy(ENGINE_CLOSED)。
 final class LiveEngine: EngineApi, @unchecked Sendable {
     let kind = "live"
 
-    private let engine: SoulEngine
+    /// 当前的引擎（restartEngine 之后换成新的）。用 engine 读，不要直接碰。
+    private var current: SoulEngine
+    private let engineLock = NSLock()
+    /// 正在重启（同一时刻只许一次）。
+    private var restarting = false
+    /// 打开引擎用的配置和加密器：重启时原样再用一次（同 SoulCore 的 SoulHost.restart）。
+    private let config: EngineConfig
+    private let cipher: SecretCipher
+    /// 缓存根（Caches/AgentSoul）：方舟导回的文件复制到它下面的 ark-import/。
+    private let cacheDir: URL
+    /// 最近一次打开引擎时的换根说明（BootstrapReport.restoreNote）。
+    private let restoreNote: LockedValue<String?>
+    /// 这个引擎最近一次的完整体检报告（runDoctor 的返回值，或者心跳里体检推过来的）。重启后清空。
+    private let lastDoctor = LockedValue<DoctorReport?>(nil)
+
+    /// 当前的引擎。
+    private var engine: SoulEngine {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        return current
+    }
+
     private let queue = DispatchQueue(label: "dev.agentsoul.engine", qos: .userInitiated, attributes: .concurrent)
     /// 引擎事件中心：回合开始 / 结束和 attention 走它的钩子（派发线程上同步记时），其余走订阅。
     private let hub: EngineEventsHub
@@ -24,11 +47,18 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     private let pipesLock = NSLock()
     private var pipes: [String: TurnPipe] = [:]
 
-    private init(engine: SoulEngine, hub: EngineEventsHub, signals: SignalHub, tracker: TurnTracker) {
-        self.engine = engine
+    private init(
+        engine: SoulEngine, hub: EngineEventsHub, signals: SignalHub, tracker: TurnTracker,
+        config: EngineConfig, cipher: SecretCipher, cacheDir: URL, restoreNote: String?
+    ) {
+        self.current = engine
         self.hub = hub
         self.signals = signals
         self.tracker = tracker
+        self.config = config
+        self.cipher = cipher
+        self.cacheDir = cacheDir
+        self.restoreNote = LockedValue(restoreNote)
     }
 
     deinit {
@@ -80,8 +110,14 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
                     signals.send(.attention(LiveEngine.attention(item)))
                 }
             )
-            let e = try SoulEngine.open(config: config, cipher: KeychainCipher(), events: hub)
-            let live = LiveEngine(engine: e, hub: hub, signals: signals, tracker: tracker)
+            let cipher = KeychainCipher()
+            let e = try SoulEngine.open(config: config, cipher: cipher, events: hub)
+            // 冷启动时如果有没换完的还原（上次换到一半进程被杀），打开时会接着换完，这里有一句说明
+            let note = e.bootstrapReport().restoreNote
+            let live = LiveEngine(
+                engine: e, hub: hub, signals: signals, tracker: tracker,
+                config: config, cipher: cipher, cacheDir: cacheDir, restoreNote: note
+            )
             live.startPump()
             return live
         } catch {
@@ -93,6 +129,7 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     private func startPump() {
         let stream = hub.subscribe()
         let signals = self.signals
+        let doctorBox = self.lastDoctor
         pump = Task.detached {
             for await event in stream {
                 switch event {
@@ -101,6 +138,7 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
                 case let .readOnly(state):
                     signals.send(.readOnly(state.map(LiveEngine.readOnlyInfo)))
                 case let .doctor(report):
+                    doctorBox.set(report)
                     signals.send(.doctor(LiveEngine.doctor(report)))
                 case let .heartbeat(outcome):
                     signals.send(.heartbeat(LiveEngine.heartbeatResult(outcome)))
@@ -237,11 +275,17 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
     }
 
     private static func session(_ s: SessionSummary) -> SessionItem {
-        SessionItem(id: s.sessionId, title: s.title, updatedAt: s.updatedAt, frames: s.frames, archived: s.archived, activeTurn: s.activeTurn)
+        SessionItem(
+            id: s.sessionId, title: s.title, updatedAt: s.updatedAt, frames: s.frames, archived: s.archived, activeTurn: s.activeTurn,
+            model: s.model.map(LiveEngine.choice)
+        )
     }
 
     private static func frame(_ f: FrameView) -> FrameItem {
-        FrameItem(seq: f.seq, kind: f.kind, subKind: f.subKind, t: f.t, text: f.text, toolName: f.toolName, steer: f.steer, images: f.images)
+        FrameItem(
+            seq: f.seq, kind: f.kind, subKind: f.subKind, t: f.t, text: f.text, toolName: f.toolName, steer: f.steer, images: f.images,
+            reasoning: f.reasoning
+        )
     }
 
     private static func ledgerRow(_ e: LedgerEntryView) -> LedgerRow {
@@ -478,7 +522,339 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
             files: r.files,
             bytes: r.bytes,
             excluded: r.excluded,
+            blocked: r.blocked.map { SecretHit(location: $0.location, kind: $0.kind) },
+            manifestSha256: r.manifestSha256
+        )
+    }
+
+    // —— FFI 17 的转换（§1.17）——
+    // 绑定里的枚举在这里一律穷尽地 switch、不写 default：内核以后加了值，这里编不过，正好提醒来补。
+
+    static func choice(_ s: ModelSelection) -> ModelChoice {
+        ModelChoice(provider: s.provider, model: s.model, reasoningEffort: s.reasoningEffort)
+    }
+
+    static func selection(_ c: ModelChoice) -> ModelSelection {
+        ModelSelection(provider: c.provider, model: c.model, reasoningEffort: c.reasoningEffort)
+    }
+
+    static func scope(_ s: EchoSurface) -> EchoScope {
+        switch s {
+        case .sessions: return .sessions
+        case .ledger: return .ledger
+        case .docs: return .docs
+        }
+    }
+
+    static func surface(_ s: EchoScope) -> EchoSurface {
+        switch s {
+        case .sessions: return .sessions
+        case .ledger: return .ledger
+        case .docs: return .docs
+        }
+    }
+
+    static func searchMode(_ m: EchoMatch) -> SearchMode {
+        switch m {
+        case .allTerms: return SearchMode.all
+        case .anyTerm: return SearchMode.any
+        }
+    }
+
+    /// 枚举字段 mode 在绑定里没有默认值，这里所有字段都显式传。
+    static func echoQuery(_ r: EchoSearchRequest) -> EchoQuery {
+        EchoQuery(
+            query: r.query,
+            surfaces: r.surfaces.map(LiveEngine.surface),
+            sessionId: r.sessionId,
+            mode: LiveEngine.searchMode(r.mode),
+            since: r.since,
+            until: r.until,
+            kinds: r.kinds,
+            limit: r.limit,
+            fresh: r.fresh
+        )
+    }
+
+    static func echoHit(_ h: EchoHit) -> EchoSearchHit {
+        EchoSearchHit(
+            ptr: h.ptr, surface: LiveEngine.scope(h.surface),
+            sessionId: h.sessionId, sessionTitle: h.sessionTitle, seq: h.seq, row: h.row,
+            kind: h.kind, t: h.t, snippet: h.snippet, score: h.score, archived: h.archived, origin: h.origin
+        )
+    }
+
+    static func echoResult(_ r: EchoResult) -> EchoSearchResult {
+        EchoSearchResult(hits: r.hits.map(LiveEngine.echoHit), indexedUnits: r.indexedUnits, indexUpdatedAt: r.indexUpdatedAt)
+    }
+
+    static func passage(_ o: EchoOpened) -> EchoPassage {
+        let kind: EchoPassageKind
+        switch o.kind {
+        case .frames: kind = .frames
+        case .ledger: kind = .ledger
+        case .file: kind = .file
+        }
+        return EchoPassage(
+            ptr: o.ptr, kind: kind, source: o.source, archived: o.archived,
+            segments: o.segments.map { EchoPassageSegment(ptr: $0.ptr, label: $0.label, text: $0.text, focus: $0.focus) },
+            truncated: o.truncated
+        )
+    }
+
+    static func recallHint(_ r: MemoryRecall, turnId: String, turnSessionId: String) -> RecallHint {
+        RecallHint(
+            turnId: turnId, turnSessionId: turnSessionId,
+            ptr: r.ptr, snippet: r.snippet, score: r.score, surface: LiveEngine.scope(r.surface),
+            origin: r.origin, sessionId: r.sessionId, sessionTitle: r.sessionTitle, t: r.t
+        )
+    }
+
+    static func huanqiPrefs(_ s: HuanqiSettings) -> HuanqiPrefs {
+        HuanqiPrefs(
+            autoCompact: s.autoCompact,
+            watermarkWarn: s.watermarkWarn,
+            watermarkAlert: s.watermarkAlert,
+            watermarkEmergency: s.watermarkEmergency,
+            compactWatermark: s.compactWatermark,
+            compactRatio: s.compactRatio,
+            keepTailFrames: s.keepTailFrames,
+            contextMaxTokens: s.contextMaxTokens,
+            turnFold: s.turnFold,
+            processGuard: s.processGuard,
+            maxSteps: s.maxSteps,
+            loopRepeatLimit: s.loopRepeatLimit,
+            parallelReadOnly: s.parallelReadOnly,
+            budgetRatio: s.budgetRatio,
+            checkpointModelFill: s.checkpointModelFill,
+            checkpointKeepRelational: s.checkpointKeepRelational,
+            stallDetect: s.stallDetect,
+            stallThreshold: s.stallThreshold,
+            containmentMin: s.containmentMin,
+            recallEnabled: s.recallEnabled,
+            recallMinScore: s.recallMinScore,
+            recallDwellTurns: s.recallDwellTurns,
+            recallCooldownTurns: s.recallCooldownTurns
+        )
+    }
+
+    static func huanqiInput(_ p: HuanqiPrefs) -> HuanqiSettings {
+        HuanqiSettings(
+            autoCompact: p.autoCompact,
+            watermarkWarn: p.watermarkWarn,
+            watermarkAlert: p.watermarkAlert,
+            watermarkEmergency: p.watermarkEmergency,
+            compactWatermark: p.compactWatermark,
+            compactRatio: p.compactRatio,
+            keepTailFrames: p.keepTailFrames,
+            contextMaxTokens: p.contextMaxTokens,
+            turnFold: p.turnFold,
+            processGuard: p.processGuard,
+            maxSteps: p.maxSteps,
+            loopRepeatLimit: p.loopRepeatLimit,
+            parallelReadOnly: p.parallelReadOnly,
+            budgetRatio: p.budgetRatio,
+            checkpointModelFill: p.checkpointModelFill,
+            checkpointKeepRelational: p.checkpointKeepRelational,
+            stallDetect: p.stallDetect,
+            stallThreshold: p.stallThreshold,
+            containmentMin: p.containmentMin,
+            recallEnabled: p.recallEnabled,
+            recallMinScore: p.recallMinScore,
+            recallDwellTurns: p.recallDwellTurns,
+            recallCooldownTurns: p.recallCooldownTurns
+        )
+    }
+
+    static func grouping(_ g: UsageGrouping) -> UsageGroup {
+        switch g {
+        case .day: return .day
+        case .model: return .model
+        case .provider: return .provider
+        case .session: return .session
+        case .origin: return .origin
+        }
+    }
+
+    static func usageSum(_ t: UsageTotals) -> UsageSum {
+        UsageSum(
+            requests: t.requests, failures: t.failures,
+            promptTokens: t.promptTokens, completionTokens: t.completionTokens, cachedTokens: t.cachedTokens,
+            cacheWriteTokens: t.cacheWriteTokens, reasoningTokens: t.reasoningTokens, cost: t.cost
+        )
+    }
+
+    static func usageReport(_ o: UsageOverview) -> UsageReport {
+        UsageReport(
+            totals: LiveEngine.usageSum(o.totals),
+            rows: o.rows.map { UsageLine(key: $0.key, label: $0.label, totals: LiveEngine.usageSum($0.totals)) },
+            currency: o.currency,
+            unpricedRequests: o.unpricedRequests
+        )
+    }
+
+    static func requestLog(_ e: RequestEvent) -> RequestLog {
+        RequestLog(
+            t: e.t, sessionId: e.sessionId, turnId: e.turnId, origin: LiveEngine.source(e.origin),
+            provider: e.provider, model: e.model,
+            promptTokens: e.promptTokens, completionTokens: e.completionTokens, cachedTokens: e.cachedTokens,
+            cacheWriteTokens: e.cacheWriteTokens, reasoningTokens: e.reasoningTokens,
+            latencyMs: e.latencyMs, ok: e.ok, errorCode: e.errorCode, cost: e.cost
+        )
+    }
+
+    static func priceEntry(_ p: ModelPrice) -> PriceEntry {
+        let source: PriceOrigin
+        switch p.source {
+        case .preset: source = .preset
+        case .user: source = .user
+        }
+        return PriceEntry(
+            provider: p.provider, model: p.model, currency: p.currency,
+            inputPerM: p.inputPerM, outputPerM: p.outputPerM,
+            cachedInputPerM: p.cachedInputPerM, cacheWritePerM: p.cacheWritePerM,
+            source: source
+        )
+    }
+
+    /// source 在 setPricing 时被引擎忽略，照传。
+    static func modelPrice(_ p: PriceEntry) -> ModelPrice {
+        let source: PriceSource
+        switch p.source {
+        case .preset: source = .preset
+        case .user: source = .user
+        }
+        return ModelPrice(
+            provider: p.provider, model: p.model, currency: p.currency,
+            inputPerM: p.inputPerM, outputPerM: p.outputPerM,
+            cachedInputPerM: p.cachedInputPerM, cacheWritePerM: p.cacheWritePerM,
+            source: source
+        )
+    }
+
+    static func spendReport(_ s: SpendSummary) -> SpendReport {
+        SpendReport(today: LiveEngine.usageSum(s.today), month: LiveEngine.usageSum(s.month), currency: s.currency)
+    }
+
+    static func arkKind(_ k: BundleKind) -> ArkFileKind {
+        switch k {
+        case .mobileExport: return .mobileExport
+        case .desktopLedgerJsonl: return .desktopLedgerJsonl
+        case .unknown: return .unknown
+        }
+    }
+
+    static func arkCheck(_ r: ArkVerifyReport) -> ArkCheck {
+        ArkCheck(
+            kind: LiveEngine.arkKind(r.kind), ok: r.ok, label: r.label, createdAt: r.createdAt,
+            files: r.files, bytes: r.bytes, ledgerRows: r.ledgerRows, sessions: r.sessions,
+            manifestOk: r.manifestOk, problems: r.problems,
             blocked: r.blocked.map { SecretHit(location: $0.location, kind: $0.kind) }
+        )
+    }
+
+    static func arkRestoreResult(_ r: ArkRestoreReport) -> ArkRestoreResult {
+        ArkRestoreResult(
+            kind: LiveEngine.arkKind(r.kind), dryRun: r.dryRun,
+            importedRows: r.importedRows, skippedRows: r.skippedRows, restoredFiles: r.restoredFiles,
+            restartRequired: r.restartRequired, backupPath: r.backupPath, problems: r.problems
+        )
+    }
+
+    static func ledgerSummary(_ s: LedgerStats) -> LedgerSummary {
+        LedgerSummary(
+            total: s.total, local: s.local, imported: s.imported,
+            byType: s.byType.map { LedgerTypeCount(entryType: $0.entryType, count: $0.count) },
+            firstT: s.firstT, lastT: s.lastT,
+            openPromises: s.openPromises, openShelved: s.openShelved, staleOpen: s.staleOpen,
+            currentLeadRow: s.currentLeadRow
+        )
+    }
+
+    static func doctorMode(_ d: DoctorDepth) -> DoctorMode {
+        switch d {
+        case .fast: return .fast
+        case .deep: return .deep
+        }
+    }
+
+    static func doctorSheet(_ r: DoctorReport) -> DoctorSheet {
+        let mode: DoctorDepth
+        switch r.mode {
+        case .fast: mode = .fast
+        case .deep: mode = .deep
+        }
+        return DoctorSheet(
+            at: r.at, mode: mode, overall: LiveEngine.checkStatus(r.overall),
+            ok: r.counts.ok, warn: r.counts.warn, error: r.counts.error, pending: r.counts.pending, info: r.counts.info,
+            ms: r.ms,
+            checks: r.checks.map {
+                DoctorCheck(id: $0.id, label: $0.label, status: LiveEngine.checkStatus($0.status), detail: $0.detail, evidence: $0.evidence, deep: $0.deep)
+            }
+        )
+    }
+
+    static func checkDiagnosis(_ d: Diagnosis) -> CheckDiagnosis {
+        CheckDiagnosis(checkId: d.checkId, says: d.says, means: d.means, locations: d.locations, fix: d.fix, lookAt: d.lookAt)
+    }
+
+    /// 绑定里 DiagKind 的 Repeat 是 Swift 关键字，生成成 `repeat`（带反引号），这里也带上反引号引用。
+    static func diagnoseKind(_ k: DiagKind) -> DiagnoseKind {
+        switch k {
+        case .spin: return .spin
+        case .empty: return .empty
+        case .`repeat`: return .repeated
+        case .dup: return .dup
+        }
+    }
+
+    static func diagKind(_ k: DiagnoseKind) -> DiagKind {
+        switch k {
+        case .spin: return .spin
+        case .empty: return .empty
+        case .repeated: return .`repeat`
+        case .dup: return .dup
+        }
+    }
+
+    static func sessionFinding(_ f: DiagFinding) -> SessionFinding {
+        SessionFinding(
+            sessionId: f.sessionId, kind: LiveEngine.diagnoseKind(f.kind), fromSeq: f.fromSeq, toSeq: f.toSeq,
+            ptr: f.ptr, summary: f.summary, score: f.score, count: f.count, sample: f.sample, alive: f.alive
+        )
+    }
+
+    static func layerHealth(_ l: LayerStatus) -> LayerHealth {
+        LayerHealth(id: l.id, name: l.name, health: LiveEngine.checkStatus(l.health), summary: l.summary, checks: l.checks, authority: l.authority)
+    }
+
+    static func autonomyPrefs(_ s: AutonomySettings) -> AutonomyPrefs {
+        AutonomyPrefs(
+            enabled: s.enabled,
+            idleThresholdMinutes: s.idleThresholdMinutes,
+            warmupMinutes: s.warmupMinutes,
+            maxRunsPerDay: s.maxRunsPerDay,
+            quietHours: s.quietHours.map { QuietWindow(start: $0.start, end: $0.end) },
+            targetSession: s.targetSession
+        )
+    }
+
+    static func autonomyInput(_ p: AutonomyPrefs) -> AutonomySettings {
+        AutonomySettings(
+            enabled: p.enabled,
+            idleThresholdMinutes: p.idleThresholdMinutes,
+            warmupMinutes: p.warmupMinutes,
+            maxRunsPerDay: p.maxRunsPerDay,
+            quietHours: p.quietHours.map { QuietHours(start: $0.start, end: $0.end) },
+            targetSession: p.targetSession
+        )
+    }
+
+    static func autonomyState(_ s: AutonomyStatus) -> AutonomyState {
+        AutonomyState(
+            enabled: s.enabled, decision: s.decision, reason: s.reason,
+            runsToday: s.runsToday, dailyBudget: s.dailyBudget,
+            lastAttemptAt: s.lastAttemptAt, lastSuccessAt: s.lastSuccessAt, targetSession: s.targetSession
         )
     }
 
@@ -818,11 +1194,12 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         }
     }
 
-    func startTurn(sessionId: String, text: String, images: [ImageAttachment]) async throws -> LiveTurn {
+    func startTurn(sessionId: String, text: String, images: [ImageAttachment], maxSteps: UInt32?) async throws -> LiveTurn {
         try ImageLimits.check(images)
         let input = UserInput(
             text: text,
-            images: images.map { ImageInput(mediaType: ImageLimits.normalizedMime($0.mime), bytes: $0.data) }
+            images: images.map { ImageInput(mediaType: ImageLimits.normalizedMime($0.mime), bytes: $0.data) },
+            maxSteps: maxSteps
         )
         let pipe = makePipe(sessionId: sessionId)
         do {
@@ -838,6 +1215,31 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         } catch {
             pipe.detach()
             throw error
+        }
+    }
+
+    func continueTurn(sessionId: String, maxSteps: UInt32?) async throws -> LiveTurn {
+        let handle = try await io { [engine] () throws -> TurnHandle in
+            try engine.continueTurn(sessionId: sessionId, maxSteps: maxSteps)
+        }
+        tracker.began(turnId: handle.turnId(), sessionId: sessionId, origin: .user)
+        // 末尾有待续跑的中断时，引擎把它一并记成了「续跑」：让总线重读待处理中断
+        signals.send(.pendingChanged)
+        // 引擎先挂了一个空的 observer，这里换成我们的流（同续跑）
+        return await attach(handle: handle, sessionId: sessionId)
+    }
+
+    func setSessionModel(sessionId: String, choice: ModelChoice?) async throws {
+        let selection = choice.map(LiveEngine.selection)
+        try await io { [engine] () throws -> Void in
+            try engine.setSessionModel(sessionId: sessionId, selection: selection)
+        }
+    }
+
+    func sessionModel(sessionId: String) async throws -> ModelChoice? {
+        try await io { [engine] () throws -> ModelChoice? in
+            let s = try engine.sessionModel(sessionId: sessionId)
+            return s.map(LiveEngine.choice)
         }
     }
 
@@ -950,13 +1352,30 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         return LiveEngine.compactResult(r)
     }
 
+    func huanqiSettings() async -> HuanqiPrefs {
+        await ioValue { [engine] () -> HuanqiPrefs in LiveEngine.huanqiPrefs(engine.huanqiSettings()) }
+    }
+
+    func setHuanqiSettings(_ prefs: HuanqiPrefs) async throws -> HuanqiPrefs {
+        let s = LiveEngine.huanqiInput(prefs)
+        return try await io { [engine] () throws -> HuanqiPrefs in
+            let v = try engine.setHuanqiSettings(settings: s)
+            return LiveEngine.huanqiPrefs(v)
+        }
+    }
+
     // —— 账本 ——
 
-    func ledgerPage(afterRow: UInt64, limit: UInt32) async throws -> LedgerBatch {
-        try await io { [engine] () throws -> LedgerBatch in
-            let p = try engine.ledgerPage(query: LedgerQuery(afterRow: afterRow, limit: limit))
-            return LedgerBatch(rows: p.entries.map(LiveEngine.ledgerRow), total: p.total, name: engine.ledgerName())
+    func ledgerPage(afterRow: UInt64, limit: UInt32, entryType: String?, keyword: String?) async throws -> LedgerBatch {
+        let query = LedgerQuery(afterRow: afterRow, limit: limit, entryType: entryType, keyword: keyword)
+        return try await io { [engine] () throws -> LedgerBatch in
+            let p = try engine.ledgerPage(query: query)
+            return LedgerBatch(rows: p.entries.map(LiveEngine.ledgerRow), total: p.total, name: engine.ledgerName(), hasMore: p.hasMore)
         }
+    }
+
+    func ledgerStats() async -> LedgerSummary {
+        await ioValue { [engine] () -> LedgerSummary in LiveEngine.ledgerSummary(engine.ledgerStats()) }
     }
 
     func ledgerAppend(_ note: LedgerNote) async throws -> LedgerRow {
@@ -991,22 +1410,174 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
         try await io { [engine] () throws -> Void in try engine.inboxReply(itemId: id, text: text) }
     }
 
-    // —— 导出 ——
+    // —— 检索与门牌（FFI 17）——
 
-    func exportBundle() async throws -> ExportResult {
-        let r = try await call { try await engine.exportBundle() }
+    func echoSearch(_ request: EchoSearchRequest) async throws -> EchoSearchResult {
+        let q = LiveEngine.echoQuery(request)
+        let r = try await call { try await engine.echoSearch(query: q) }
+        return LiveEngine.echoResult(r)
+    }
+
+    func searchSessions(query: String, limit: UInt32) async throws -> EchoSearchResult {
+        let r = try await call { try await engine.searchSessions(query: query, limit: limit) }
+        return LiveEngine.echoResult(r)
+    }
+
+    func echoOpen(pointer: String, context: UInt32) async throws -> EchoPassage {
+        try await io { [engine] () throws -> EchoPassage in
+            let o = try engine.echoOpen(pointer: pointer, context: context)
+            return LiveEngine.passage(o)
+        }
+    }
+
+    // —— 用量与价格（FFI 17）——
+
+    func usageOverview(_ range: UsageWindow) async throws -> UsageReport {
+        let r = UsageRange(since: range.since, until: range.until, groupBy: LiveEngine.grouping(range.groupBy))
+        let o = try await call { try await engine.usageOverview(range: r) }
+        return LiveEngine.usageReport(o)
+    }
+
+    func requestEvents(_ filter: RequestFilter) async throws -> [RequestLog] {
+        let q = RequestQuery(limit: filter.limit, sessionId: filter.sessionId, failedOnly: filter.failedOnly, before: filter.before)
+        let list = try await call { try await engine.requestEvents(query: q) }
+        return list.map(LiveEngine.requestLog)
+    }
+
+    func pricing() async -> [PriceEntry] {
+        await ioValue { [engine] () -> [PriceEntry] in engine.pricing().map(LiveEngine.priceEntry) }
+    }
+
+    func setPricing(_ prices: [PriceEntry]) async throws {
+        let list = prices.map(LiveEngine.modelPrice)
+        try await io { [engine] () throws -> Void in try engine.setPricing(prices: list) }
+    }
+
+    func spendSummary() async -> SpendReport {
+        let s = await engine.spendSummary()
+        return LiveEngine.spendReport(s)
+    }
+
+    // —— 导出与还原 ——
+
+    func exportBundle(label: String?) async throws -> ExportResult {
+        let r = try await call { try await engine.exportBundle(label: label) }
         return LiveEngine.exportResult(r)
+    }
+
+    func arkImportDirectory() -> URL {
+        cacheDir.appendingPathComponent("ark-import", isDirectory: true)
+    }
+
+    func arkVerify(path: String) async throws -> ArkCheck {
+        let r = try await call { try await engine.arkVerify(path: path) }
+        return LiveEngine.arkCheck(r)
+    }
+
+    func arkRestore(path: String, dryRun: Bool) async throws -> ArkRestoreResult {
+        let r = try await call { try await engine.arkRestore(path: path, dryRun: dryRun) }
+        return LiveEngine.arkRestoreResult(r)
+    }
+
+    /// 关掉引擎再用原来的配置、加密器和事件中心打开（同 SoulCore 的 SoulHost.restart）。
+    /// - shutdown 在跑的回合一律取消，回合流照常收到 finished(cancelled)；返回前放掉单写锁，所以紧接着能在同一个数据根上 open；
+    /// - 事件中心沿用：引擎事件的订阅（startPump）和 EngineBus 都不用重接；
+    /// - open 失败时旧引擎已经关了（调用报 ENGINE_CLOSED），可以再调一次：shutdown 是幂等的。
+    /// 都在后台队列上做，最多阻塞 3 秒再加打开引擎的时间。
+    func restartEngine() async throws -> String? {
+        try beginRestart()
+        defer { endRestart() }
+        let old = engine
+        let config = self.config
+        let cipher = self.cipher
+        let hub = self.hub
+        let fresh = try await io { () throws -> (SoulEngine, String?) in
+            _ = old.shutdown(timeoutMs: 3000)
+            let e = try SoulEngine.open(config: config, cipher: cipher, events: hub)
+            return (e, e.bootstrapReport().restoreNote)
+        }
+        swapEngine(fresh.0)
+        restoreNote.set(fresh.1)
+        lastDoctor.set(nil)
+        return fresh.1
+    }
+
+    func lastRestoreNote() async -> String? {
+        restoreNote.get()
+    }
+
+    /// 同步加锁（不在 async 函数里直接碰锁）。
+    private func beginRestart() throws {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        if restarting {
+            throw EngineError(message: "引擎正在重启，稍等一下", code: EngineErrorCode.restarting)
+        }
+        restarting = true
+    }
+
+    private func endRestart() {
+        engineLock.lock()
+        restarting = false
+        engineLock.unlock()
+    }
+
+    private func swapEngine(_ fresh: SoulEngine) {
+        engineLock.lock()
+        current = fresh
+        engineLock.unlock()
+    }
+
+    // —— 体检、诊断、六层（G09）——
+
+    func runDoctor(_ mode: DoctorDepth) async -> DoctorSheet {
+        let r = await engine.runDoctor(mode: LiveEngine.doctorMode(mode))
+        lastDoctor.set(r)
+        return LiveEngine.doctorSheet(r)
+    }
+
+    func lastDoctorReport() async -> DoctorSheet? {
+        lastDoctor.get().map(LiveEngine.doctorSheet)
+    }
+
+    func diagnose(checkIds: [String]) async -> [CheckDiagnosis] {
+        await ioValue { [engine] () -> [CheckDiagnosis] in
+            engine.diagnose(checkIds: checkIds).map(LiveEngine.checkDiagnosis)
+        }
+    }
+
+    func sessionDiagnose(sessionId: String?, kind: DiagnoseKind?, limit: UInt32) async throws -> [SessionFinding] {
+        let k = kind.map(LiveEngine.diagKind)
+        let list = try await call { try await engine.sessionDiagnose(sessionId: sessionId, kind: k, limit: limit) }
+        return list.map(LiveEngine.sessionFinding)
+    }
+
+    func layersStatus() async -> [LayerHealth] {
+        await ioValue { [engine] () -> [LayerHealth] in engine.layersStatus().map(LiveEngine.layerHealth) }
+    }
+
+    // —— 自主（G11）——
+
+    func autonomySettings() async -> AutonomyPrefs {
+        await ioValue { [engine] () -> AutonomyPrefs in LiveEngine.autonomyPrefs(engine.autonomySettings()) }
+    }
+
+    func setAutonomy(_ prefs: AutonomyPrefs) async throws {
+        let s = LiveEngine.autonomyInput(prefs)
+        try await io { [engine] () throws -> Void in try engine.setAutonomy(settings: s) }
+    }
+
+    func autonomyStatus() async -> AutonomyState {
+        await ioValue { [engine] () -> AutonomyState in LiveEngine.autonomyState(engine.autonomyStatus()) }
     }
 
     // —— 心跳与平台 ——
 
     func heartbeat(_ reason: HeartbeatReason, deadlineMs: UInt64?) async -> HeartbeatResult {
         let t = LiveEngine.trigger(reason)
-        // 绑定里 heartbeat 不抛；写成 try? 是为了万一生成成 throws 也能编过
-        if let o = try? await engine.heartbeat(trigger: t, deadlineMs: deadlineMs) {
-            return LiveEngine.heartbeatResult(o)
-        }
-        return HeartbeatResult(runId: nil, ran: false, skipped: "心跳没能跑起来", resumed: false, steps: [], autonomy: nil)
+        // 绑定里 heartbeat 是 async、不抛（已按 FFI 17 生成物核对），不写 try
+        let o = await engine.heartbeat(trigger: t, deadlineMs: deadlineMs)
+        return LiveEngine.heartbeatResult(o)
     }
 
     func heartbeatPolicy() async -> HeartbeatPlan {
@@ -1125,18 +1696,22 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
 
 /// 一个回合在 App 这边的一条流。
 /// - 回调由 SoulCore 的 TurnStream 收（它实现 TurnObserver，任务2 维护）。
-///   FFI 17：TurnObserver 新增 onMemoryRecall(turnId:recall:)，由 TurnStream 补上（主动想起，onFinished 之前推一次）；
-///   到了这里是 TurnEvent 的新 case，先落在 forward 的 default 分支，不推给界面。
 /// - 这里把 TurnEvent 转成 TurnUpdate；回合结束时在派发线程上同步登记 turnEnded（带步数），比引擎事件 onTurnFinished 先到。
+/// - FFI 17 的主动想起（.memoryRecall，onFinished 之前至多一次）不进 TurnUpdate，转成 EngineSignal.memoryRecall 交给 EngineBus。
 private final class TurnPipe: @unchecked Sendable {
     /// 交给 startTurn / attachObserver 的观察者。
     let observer: TurnStream
     let updates: AsyncStream<TurnUpdate>
+    /// 回合所在的会话（主动想起的线索挂在它下面）。
+    private let sessionId: String
+    private let signals: SignalHub
     private let lock = NSLock()
     private var continuation: AsyncStream<TurnUpdate>.Continuation? = nil
     private var task: Task<Void, Never>? = nil
 
     init(sessionId: String, tracker: TurnTracker, signals: SignalHub) {
+        self.sessionId = sessionId
+        self.signals = signals
         var captured: AsyncStream<TurnUpdate>.Continuation?
         updates = AsyncStream<TurnUpdate>(bufferingPolicy: .unbounded) { captured = $0 }
         continuation = captured
@@ -1230,11 +1805,11 @@ private final class TurnPipe: @unchecked Sendable {
             )))
         case let .usage(_, usage):
             yield(.usage(LiveEngine.usage(usage)))
+        case let .memoryRecall(turnId, recall):
+            // 主动想起：交给总线按会话留着（见 TurnUpdate 的说明），不进回合更新
+            signals.send(.memoryRecall(LiveEngine.recallHint(recall, turnId: turnId, turnSessionId: sessionId)))
         case let .finished(_, summary):
             finish(LiveEngine.end(summary))
-        default:
-            // FFI 17 的 memoryRecall 走这里（以后新加的回合事件也是），先不推给界面
-            break
         }
     }
 }
@@ -1280,6 +1855,28 @@ private final class LiveTurnControl: TurnControl {
         } catch {
             throw LiveEngine.map(error)
         }
+    }
+}
+
+/// 加锁的一格：后台队列、派发线程、事件泵都会读写。
+private final class LockedValue<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ v: Value) {
+        lock.lock()
+        value = v
+        lock.unlock()
     }
 }
 #endif

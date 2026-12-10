@@ -21,9 +21,57 @@ struct ChatContent: View {
     @State private var showSessions = false
     @State private var picked: [PhotosPickerItem] = []
     @State private var viewing: ViewedImage? = nil
+    /// 会话级模型弹层（A32 / F05）。
+    @State private var showModelSheet = false
+    /// 点了线索卡：门牌原文抽屉。
+    @State private var echoTarget: ChatEchoTarget? = nil
+    /// 已经处理过的跨页面跳转（ChatSessionJump）序号。
+    @State private var jumpSerial = 0
 
     init(engine: EngineApi) {
         _model = StateObject(wrappedValue: ChatModel(engine: engine))
+    }
+
+    /// 标题下面一行：这个会话现在用哪个模型（会话单独选的，还是跟随全局）。
+    private var modelLine: String {
+        if let m = model.sessionModel {
+            return "会话：\(m.provider) / \(m.model)" + ChatModelText.think(m.reasoningEffort)
+        }
+        if let r = model.readiness, r.ready {
+            return "跟随全局：\(r.provider) / \(r.model)" + ChatModelText.think(r.reasoningEffort)
+        }
+        return "模型没配好"
+    }
+
+    /// 输入框下面模型胶囊上的字；nil = 模型没配好。
+    private var modelChip: String? {
+        if let m = model.sessionModel { return "会话：" + m.model }
+        if let r = model.readiness, r.ready { return "全局：" + r.model }
+        return nil
+    }
+
+    /// 当前会话的主动想起线索摆在哪（FFI 17，不落帧）：挂在那一轮用户消息下面；还没对上号的放进行中回合的最上面。
+    private var recallPlacement: ChatRecallPlacement {
+        guard let sid = model.currentId, let hints = bus.recalls[sid], !hints.isEmpty else { return ChatRecallPlacement() }
+        return ChatRecall.place(hints, anchors: model.recallAnchors, items: model.items, liveTurnId: model.liveTurnId)
+    }
+
+    /// 某个会话在本机看到的标题（改过名的用本机的）；不在列表里是 nil。
+    private func sessionTitle(_ sid: String) -> String? {
+        model.sessions.first(where: { $0.id == sid }).map { titles.title($0) }
+    }
+
+    private func recallCard(_ h: RecallHint) -> ChatRecallCard {
+        let title = h.sessionId.flatMap { sessionTitle($0) }
+        return ChatRecallCard(hint: h, meta: ChatRecall.meta(h, ledgerName: model.ledgerName, sessionTitle: title)) {
+            echoTarget = ChatEchoTarget(ptr: h.ptr)
+        }
+    }
+
+    /// 挂在这一条（用户消息）下面的线索。
+    private func recalls(under item: ChatItem, _ placed: ChatRecallPlacement) -> [RecallHint] {
+        guard case let .single(f) = item, f.kind == "user" else { return [] }
+        return placed.under[f.seq] ?? []
     }
 
     private var approvalShown: Binding<Bool> {
@@ -72,7 +120,42 @@ struct ChatContent: View {
                     .accessibilityLabel("会话列表")
                     .accessibilityIdentifier("chat_sessions")
                 }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                // 标题区：会话名，下面一行是这个会话现在用的模型（A32）
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) {
+                        Text(model.currentTitle)
+                            .font(.headline)
+                            .foregroundStyle(p.textPrimary)
+                            .lineLimit(1)
+                            .accessibilityIdentifier("chat_title")
+                        Text(modelLine)
+                            .font(.caption2)
+                            .foregroundStyle(model.sessionModel != nil ? p.accentSecondary : p.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityIdentifier("chat_model_line")
+                    }
+                }
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            showModelSheet = true
+                        } label: {
+                            Label("这个会话用哪个模型…", systemImage: "cpu")
+                        }
+                        .disabled(model.currentId == nil)
+                        .accessibilityIdentifier("chat_menu_model")
+                        Button {
+                            showSessions = true
+                        } label: {
+                            Label("检索会话…", systemImage: "magnifyingglass")
+                        }
+                        .accessibilityIdentifier("chat_menu_search")
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("对话菜单")
+                    .accessibilityIdentifier("chat_menu")
                     // 回合在跑时也能开新会话：原来那个回合照常跑，只是不再跟着显示（G05）
                     Button {
                         Task { await model.newSession() }
@@ -86,6 +169,21 @@ struct ChatContent: View {
             .sheet(isPresented: $showSessions) {
                 SessionListView(model: model)
                     .soulThemed()
+            }
+            // 会话级模型（A32 / F05）：菜单「这个会话用哪个模型」或输入框下面的模型胶囊打开
+            .sheet(isPresented: $showModelSheet) {
+                if let sid = model.currentId {
+                    ChatSessionModelSheet(model: model, sessionId: sid) { app.tab = .settings }
+                        .soulThemed()
+                }
+            }
+            // 主动想起的线索卡点开：门牌原文抽屉。「到对话里看」就在对话页里切过去，能跳就跳到那一帧
+            .sheet(item: $echoTarget) { target in
+                EchoOpenSheet(pointer: target.ptr) { sid, seq in
+                    Task { await model.openAt(sid, seq: seq) }
+                }
+                .environmentObject(app)
+                .soulThemed()
             }
             .sheet(item: $model.ask) { a in
                 AskSheet(prompt: a) { reply in model.answer(a, reply) }
@@ -115,13 +213,30 @@ struct ChatContent: View {
                 app.chatSessionRequest = nil
                 Task { await model.open(id) }
             }
+            // 别的页面（比如记忆页检索结果的门牌抽屉）点了「到对话里看」：打开那个会话，跳到那一帧
+            .onReceive(ChatSessionJump.shared.$request) { req in
+                // 同一个请求可能被重新订阅时再送一次：按序号只处理一次
+                guard let r = req, r.serial > jumpSerial else { return }
+                jumpSerial = r.serial
+                Task {
+                    ChatSessionJump.shared.consume(r)
+                    await model.openAt(r.sessionId, seq: r.seq)
+                }
+            }
+            // 引擎重启过（方舟导回之后）：整页重载；正在看的会话还在就留在它上面
+            .onChange(of: bus.generation) { _ in
+                showModelSheet = false
+                echoTarget = nil
+                Task { await model.engineRestarted() }
+            }
         }
     }
 
     /// 顶部：模型没配好、续跑 / 放弃（G01）、肺活量条（G07）。
     @ViewBuilder
     private var topBanners: some View {
-        if let r = model.readiness, !r.ready {
+        // 这个会话单独选了模型（A32）时，全局没配好不影响它
+        if let r = model.readiness, !r.ready, model.sessionModel == nil {
             NotReadyBanner(reason: r.reason) { app.tab = .settings }
         }
         if let pend = pending {
@@ -139,9 +254,18 @@ struct ChatContent: View {
         }
     }
 
-    /// 列表和输入框之间：回合状态、短提示、错误、视觉门禁、附件条。
+    /// 列表和输入框之间：步数到顶横幅、回合状态、短提示、错误、视觉门禁、附件条。
     @ViewBuilder
     private var bottomStrips: some View {
+        // 步数到顶（A31）：回合跑完才给「继续执行」，放在输入框正上方，不会被列表滚走
+        if model.live == nil, let hit = model.stepLimit, hit.sessionId == model.currentId {
+            ChatStepLimitBanner(
+                hit: hit,
+                enabled: !model.compacting,
+                onContinue: { steps in model.continueAfterLimit(maxSteps: steps) },
+                onDismiss: { model.dismissStepLimit() }
+            )
+        }
         if let l = model.live {
             Text(phaseLabel(l.phase))
                 .font(.caption)
@@ -171,7 +295,8 @@ struct ChatContent: View {
     }
 
     private var messages: some View {
-        ScrollViewReader { proxy in
+        let placed = recallPlacement
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
                     if model.hasMore && model.frameCount < ChatModel.maxFrames {
@@ -186,16 +311,29 @@ struct ChatContent: View {
                             .padding(.top, 40)
                     }
                     ForEach(model.items) { item in
-                        ChatItemView(item: item, images: imageSource) { seq, index in
-                            if let sid = model.currentId {
-                                viewing = ViewedImage(sessionId: sid, seq: seq, index: index)
+                        // 主动想起的线索卡和这条用户消息放在同一项里：列表项数不变，跳转、滚到底的目标都不受影响
+                        VStack(alignment: .leading, spacing: 6) {
+                            ChatItemView(item: item, images: imageSource) { seq, index in
+                                if let sid = model.currentId {
+                                    viewing = ViewedImage(sessionId: sid, seq: seq, index: index)
+                                }
+                            }
+                            ForEach(recalls(under: item, placed)) { h in
+                                recallCard(h)
                             }
                         }
+                        // 检索、门牌抽屉跳过来的那一项淡淡地标一下
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(model.flashItemId == item.id ? p.accentPrimary.opacity(0.12) : Color.clear)
+                        )
                         .id(item.id)
                     }
                     if let l = model.live {
-                        LiveTurnView(live: l, blocks: model.liveBlocks)
-                            .id("live")
+                        LiveTurnView(live: l, blocks: model.liveBlocks, recalls: placed.live) { h in
+                            recallCard(h)
+                        }
+                        .id("live")
                     }
                     Color.clear
                         .frame(height: 1)
@@ -252,30 +390,56 @@ struct ChatContent: View {
     }
 
     private var composer: some View {
-        let ready = model.readiness?.ready ?? false
+        // 这个会话单独选了模型（A32）也算能对话
+        let ready = model.canChat
         let isLive = model.live != nil
         let placeholder = !ready ? "模型没配好" : (isLive ? "插话纠偏……" : "说点什么")
         let empty = model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // 只有图也能发（回合在跑时插话只收文字）；换气期间对同一会话开回合会报正忙，发送置灰
         let hasContent = !empty || (!isLive && !model.attachments.isEmpty)
         let canSend = ready && !model.compacting && hasContent
-        return HStack(alignment: .bottom, spacing: 8) {
-            attachButton(ready: ready, isLive: isLive)
-            TextField(placeholder, text: $model.input, axis: .vertical)
-                .lineLimit(1...5)
-                .textFieldStyle(.roundedBorder)
-                .disabled(!ready)
-                .accessibilityIdentifier("chat_input")
-            if isLive {
-                Button("停止") { model.stop() }
-                    .buttonStyle(.bordered)
-                    .tint(p.err)
-                    .accessibilityIdentifier("chat_stop")
+        let chip = modelChip
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
+                attachButton(ready: ready, isLive: isLive)
+                TextField(placeholder, text: $model.input, axis: .vertical)
+                    .lineLimit(1...5)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!ready)
+                    .accessibilityIdentifier("chat_input")
+                if isLive {
+                    Button("停止") { model.stop() }
+                        .buttonStyle(.bordered)
+                        .tint(p.err)
+                        .accessibilityIdentifier("chat_stop")
+                }
+                Button(isLive ? "插话" : "发送") { model.send() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canSend)
+                    .accessibilityIdentifier("chat_send")
             }
-            Button(isLive ? "插话" : "发送") { model.send() }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canSend)
-                .accessibilityIdentifier("chat_send")
+            // 底下一排：模型胶囊（点开会话级模型）、本轮步数（回合在跑时发的是插话，用不上，收起来）
+            HStack(spacing: 8) {
+                Button {
+                    if model.currentId != nil {
+                        showModelSheet = true
+                    } else {
+                        app.tab = .settings
+                    }
+                } label: {
+                    ChatChipLabel(
+                        text: chip ?? "模型没配好",
+                        color: chip == nil ? p.warn : (model.sessionModel != nil ? p.accentSecondary : p.accentPrimary)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("这个会话用的模型：\(chip ?? "模型没配好")")
+                .accessibilityIdentifier("chat_model_chip")
+                if !isLive {
+                    ChatStepCapMenu(cap: model.stepCap) { model.setStepCap($0) }
+                }
+                Spacer(minLength: 0)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -377,7 +541,15 @@ struct FrameRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         case "assistant":
-            AssistantText(text: frame.text)
+            // 历史帧的思考（FFI 17）：默认折叠的「思考过程」；同一轮各步的思考已由 chatAttachReasoning 攒到这条回复上
+            if let r = frame.reasoning, !r.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ReasoningBlock(text: r, live: false)
+                    AssistantText(text: frame.text)
+                }
+            } else {
+                AssistantText(text: frame.text)
+            }
         case "error":
             NoticeCard(title: "出错了", text: frame.text, color: p.err)
         case "summary":
@@ -558,7 +730,7 @@ struct ToolRow: View {
     }
 }
 
-/// 思考过程：默认折叠（同安卓 ReasoningBlock）。
+/// 思考块：默认折叠（同安卓 ReasoningBlock）。进行中的回合写「推理中」，历史帧写「推理过程」，和安卓、电脑端同一个说法。
 struct ReasoningBlock: View {
     @Environment(\.palette) private var p
     let text: String
@@ -588,12 +760,15 @@ struct ReasoningBlock: View {
     }
 }
 
-/// 进行中的回合：用户这句（续跑、接回时那一句已经在历史里，不再显示）、思考、工具、流式回复。
+/// 进行中的回合：用户这句（续跑、接回时那一句已经在历史里，不再显示）、主动想起的线索卡、思考、工具、流式回复。
 struct LiveTurnView: View {
     @Environment(\.palette) private var p
     let live: LiveState
     /// 后台解析好的 Markdown 块；还没解析出来时按原文显示。
     var blocks: [MdBlock] = []
+    /// 这一轮还没对上用户帧的主动想起线索：摆在用户消息下面、回复上面。
+    var recalls: [RecallHint] = []
+    let recallCard: (RecallHint) -> ChatRecallCard
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -605,6 +780,9 @@ struct LiveTurnView: View {
                     .font(.caption)
                     .foregroundStyle(p.textMuted)
                     .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            ForEach(recalls) { h in
+                recallCard(h)
             }
             if !live.reasoning.isEmpty {
                 ReasoningBlock(text: live.reasoning, live: true)

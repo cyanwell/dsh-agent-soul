@@ -118,7 +118,7 @@ struct HeartbeatScreen: View {
                     Text("定时心跳每 \(pl.periodicMinutes) 分钟（弹性 \(pl.flexMinutes) 分钟），回到前台时距上次超过 10 分钟会补做一次；没有「错过」这回事，不追补。")
                         .font(.footnote)
                         .foregroundStyle(p.textSecondary)
-                    Text(pl.autonomyEnabled ? "自主已打开：后台约每 \(pl.autonomyPeriodicMinutes) 分钟看一次（只跑 S8）。" : "自主关着（默认关闭），后台只跑定时心跳。")
+                    Text(pl.autonomyEnabled ? "自主已打开：后台约每 \(pl.autonomyPeriodicMinutes) 分钟看一次（只跑 S8）。" : "自主关着（默认关闭），后台只跑定时心跳；在「设置 → 灵魂机制」里打开。")
                         .font(.footnote)
                         .foregroundStyle(p.textSecondary)
                 }
@@ -156,6 +156,10 @@ struct HeartbeatScreen: View {
         .background(p.surface0)
         .navigationTitle("心跳")
         .navigationBarTitleDisplayMode(.inline)
-        .task { plan = await engine.heartbeatPolicy() }
+        // 进页读一次排期；引擎重启（代数变了）重读，旧引擎上那次手动心跳的结果作废
+        .task(id: bus.generation) {
+            plan = await engine.heartbeatPolicy()
+        }
+        .onChange(of: bus.generation) { _ in result = nil }
     }
 }
