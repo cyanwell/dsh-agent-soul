@@ -11,7 +11,7 @@
 //! ohos-host-test（不需要鸿蒙 SDK）：
 //!   - 在主机上编 soul-ffi 动态库，从它生成 ArkTS 包；
 //!   - 把适配层编成 Node 插件（.node），ArkTS 用 tsc 转成 JS；
-//!   - 在 Node 里跑 harmony/host-test/roundtrip.js，也就是 FfiRoundTripTest 的同一套用例。
+//!   - 在 Node 里跑 harmony/host-test/roundtrip.cjs，也就是 FfiRoundTripTest 的同一套用例。
 //!     Node 实现了同一套 N-API，所以验证的是绑定层本身。
 //!   - napi-derive-ohos 的模块初始化在静态构造里直接调 napi_module_register。鸿蒙上这样没问题，
 //!     但 Windows 的 Node 上这时 N-API 符号还没载入，一调就崩。所以主机验证时从 cargo 缓存解出这个 crate，
@@ -175,7 +175,9 @@ pub(crate) fn ohos(args: &[String]) -> R {
         let mut cmd = cargo();
         ohos_env(&mut cmd, &native, t);
         cmd.env("UNIFFI_ARKTS_LINK_SEARCH_DIR", out_dir(t))
-            .args(["build", "--manifest-path"])
+            .args(["build", "--target-dir"])
+            .arg(cargo_target_dir())
+            .arg("--manifest-path")
             .arg(pkg.join("native").join("Cargo.toml"))
             .args(["--target", t.rust]);
         add_profile(&mut cmd, &profile);
@@ -303,7 +305,9 @@ fn transpile_arkts(pkg: &Path, work: &Path, node_module: &Path) -> R<PathBuf> {
     if !entry.is_file() {
         return Err(format!("tsc 没有产出 {}", entry.display()));
     }
-    let util_shim = harmony_dir().join("host-test").join("shims").join("ohos-util.js");
+    // 仓库根目录的 package.json 是 "type": "module"（电脑端），tsc 产出的 CommonJS 要单独声明
+    fs::write(js.join("package.json"), "{\"type\":\"commonjs\"}\n").map_err(|e| e.to_string())?;
+    let util_shim = harmony_dir().join("host-test").join("shims").join("ohos-util.cjs");
     let esc = |p: &Path| p.display().to_string().replace('\\', "\\\\");
     let mut outputs = Vec::new();
     collect_files(&js, "js", &mut outputs);
@@ -356,7 +360,9 @@ pub(crate) fn ohos_host_test() -> R {
     // 5. 适配层编成主机动态库
     run(cargo()
         .env("UNIFFI_ARKTS_LINK_SEARCH_DIR", &link)
-        .args(["build", "--manifest-path"])
+        .args(["build", "--target-dir"])
+            .arg(cargo_target_dir())
+            .arg("--manifest-path")
         .arg(&native_manifest))?;
     let (adapter, _) = host_lib_names(MODULE_NAME);
 
@@ -374,7 +380,7 @@ pub(crate) fn ohos_host_test() -> R {
     )
     .map_err(|e| e.to_string())?;
     run(Command::new("node")
-        .arg(harmony_dir().join("host-test").join("roundtrip.js"))
+        .arg(harmony_dir().join("host-test").join("roundtrip.cjs"))
         .env("SOUL_OHOS_HOST_JS", &js)
         .env("PATH", path))
 }

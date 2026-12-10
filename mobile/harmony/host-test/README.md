@@ -7,9 +7,11 @@
 1. 在主机上编 soul-ffi 的动态库，从它生成 ArkTS 包（元数据和鸿蒙版一样）。
 2. 把生成的适配层编成 Node 插件（`.node`）。Node 和 ArkTS 运行时实现的是同一套 Node-API。
 3. ArkTS 源码先改成 `.ts`，再用 tsc 转成 JS。两个 ArkTS 专有导入要换掉：
-   - `@ohos.util` 换成 `shims/ohos-util.js`，只模拟 TextEncoder / TextDecoder 这两处；
+   - `@ohos.util` 换成 `shims/ohos-util.cjs`，只模拟 TextEncoder / TextDecoder 这两处；
    - `libsoul_ffi_napi.so` 换成刚编好的 `.node`。
-4. 跑 `roundtrip.js`，用例逐条对照安卓的 FfiRoundTripTest。
+4. 跑 `roundtrip.cjs`，用例逐条对照安卓的 FfiRoundTripTest。
+
+文件用 `.cjs` 后缀：仓库根目录的 package.json 是 `"type": "module"`（电脑端用），`.js` 会被当成 ES 模块。tsc 的输出目录里，xtask 会另写一个 `{"type":"commonjs"}`。
 
 覆盖不到的地方：ArkTS 运行时自己的行为，比如线程模型、ArkTS 的严格类型检查。这些要在鸿蒙模拟器或真机上测。
 
