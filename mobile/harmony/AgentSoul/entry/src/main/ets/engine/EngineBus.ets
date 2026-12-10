@@ -1,8 +1,9 @@
 // 引擎事件总线（G02 / G13，照 UI-CONTRACT §1.16 和安卓 EngineEventsBridge 的语义）。把引擎事件变成界面能直接用的两样东西：
 // 1. 状态：只读告警、收件箱未读数、待处理的「续跑 / 放弃」数、正在跑的回合数，写进 AppStorage，界面用 @StorageProp 绑；
 //    同步读法：readOnlyState()、inboxUnread()、pendingCount()、activeTurnCount()、activeTurnList()。
-// 2. 监听器：onAttention（要用户处理的提问 / 审批 / 收件箱超时）、onTurnStarted、onTurnEnded（任何回合结束，恰好一次）。
-//    注册函数返回注销函数；页面在 aboutToDisappear 里调它。
+// 2. 监听器：onAttention（要用户处理的提问 / 审批 / 收件箱超时）、onTurnStarted、onTurnEnded（任何回合结束，恰好一次）、
+//    onDoctorReport（体检报告，FFI 17 起鸿蒙也转发）。注册函数返回注销函数；页面在 aboutToDisappear 里调它。
+// 3. 最近一次体检报告（同安卓 EngineEventsBridge.lastDoctor）：lastDoctorReport()，AppStorage 里有时间和总判定。
 // 谁往里写：LiveEngine（消费 EngineEventQueue + 每个回合的回合流）、FakeEngine（模拟）。
 // 界面只订阅、只读，不要调 publish* / noteTurnStarted / reportTurnEnded / syncActiveTurns / resetBus。
 // ArkTS 只有一个 JS 线程：这里的函数都在主线程上同步执行，监听器按注册顺序调，一个出错不影响别的。
@@ -10,6 +11,7 @@
 import {
   ActiveTurn,
   AttentionEvent,
+  DoctorReportInfo,
   ReadOnlyInfo,
   ReadOnlyKind,
   TurnEnd,
@@ -31,10 +33,15 @@ export const BUS_PENDING_KEY: string = 'busPendingResolutions';
 export const BUS_ACTIVE_TURNS_KEY: string = 'busActiveTurns';
 /** App 在不在前台（boolean）。EntryAbility 在 onForeground / onBackground 里写；后台时 attention 要发系统通知（G13）。 */
 export const BUS_APP_VISIBLE_KEY: string = 'busAppVisible';
+/** 最近一次体检的时间（string，ISO；空串 = 这个引擎还没体检过）。体检页 / 六层状态可以绑它决定要不要重取。 */
+export const BUS_DOCTOR_AT_KEY: string = 'busDoctorAt';
+/** 最近一次体检的总判定（number，同 StepLevel：1 Ok / 2 Warn / 3 Error / 4 Pending / 5 Info；0 = 还没体检过）。 */
+export const BUS_DOCTOR_OVERALL_KEY: string = 'busDoctorOverall';
 
 export type AttentionListener = (e: AttentionEvent) => void;
 export type TurnStartedListener = (t: ActiveTurn) => void;
 export type TurnEndedListener = (e: TurnEndedEvent) => void;
+export type DoctorListener = (r: DoctorReportInfo) => void;
 
 /** 总线记着的一个在跑的回合：开始时刻用 App 自己的钟（算耗时用）。 */
 class TurnTrack {
@@ -68,6 +75,8 @@ let pending: number = 0;
 let attentionListeners: AttentionListener[] = [];
 let startedListeners: TurnStartedListener[] = [];
 let endedListeners: TurnEndedListener[] = [];
+let doctorListeners: DoctorListener[] = [];
+let lastDoctor: DoctorReportInfo | null = null;
 const tracks: Map<string, TurnTrack> = new Map<string, TurnTrack>();
 let recentlyEnded: string[] = [];
 
@@ -109,6 +118,18 @@ export function offTurnEnded(l: TurnEndedListener): void {
   endedListeners = endedListeners.filter((x: TurnEndedListener) => x !== l);
 }
 
+/** 有新的体检报告（runDoctor 的结果、心跳或别处触发的体检；同一份只发一次）。返回注销函数。 */
+export function onDoctorReport(l: DoctorListener): () => void {
+  doctorListeners.push(l);
+  return () => {
+    offDoctorReport(l);
+  };
+}
+
+export function offDoctorReport(l: DoctorListener): void {
+  doctorListeners = doctorListeners.filter((x: DoctorListener) => x !== l);
+}
+
 // —— 同步读（界面用） ——
 
 /** 当前的只读告警；没有是 null。 */
@@ -140,6 +161,11 @@ export function activeTurnCount(): number {
 /** App 在不在前台（G13：attention 来时在后台就发系统通知）。 */
 export function appVisible(): boolean {
   return visible;
+}
+
+/** 这个引擎最近一次体检报告（同安卓 lastDoctor）；还没体检过（或刚换了引擎）是 null。只读，不要改它。 */
+export function lastDoctorReport(): DoctorReportInfo | null {
+  return lastDoctor;
 }
 
 /** 总线知道的在跑的回合（按开始先后）。要以引擎为准时用 EngineApi.activeTurns()。 */
@@ -199,6 +225,28 @@ export function publishAppVisible(v: boolean): void {
 
 function publishActive(): void {
   AppStorage.setOrCreate<number>(BUS_ACTIVE_TURNS_KEY, tracks.size);
+}
+
+/**
+ * 记下一份体检报告。runDoctor 的返回值和引擎事件 Doctor 是同一份，会各报一次：时间、深浅、耗时都一样的只通知一次监听器。
+ */
+export function publishDoctor(r: DoctorReportInfo): void {
+  const prev = lastDoctor;
+  const same = prev !== null && prev.at === r.at && prev.mode === r.mode && prev.ms === r.ms;
+  lastDoctor = r;
+  AppStorage.setOrCreate<string>(BUS_DOCTOR_AT_KEY, r.at);
+  AppStorage.setOrCreate<number>(BUS_DOCTOR_OVERALL_KEY, r.overall);
+  if (same) {
+    return;
+  }
+  const list = doctorListeners.slice();
+  for (const l of list) {
+    try {
+      l(r);
+    } catch (err) {
+      console.warn(`AgentSoul 体检报告监听器出错：${(err as Error).message}`);
+    }
+  }
 }
 
 export function publishAttention(e: AttentionEvent): void {
@@ -304,10 +352,13 @@ export function syncActiveTurns(list: ActiveTurn[]): void {
   publishActive();
 }
 
-/** 换引擎时清掉状态（监听器保留：页面注册的不用重新注册）。由 EngineHolder 调。 */
+/** 换引擎（或重启引擎）时清掉状态（监听器保留：页面注册的不用重新注册）。由 EngineHolder 调。 */
 export function resetBus(): void {
   tracks.clear();
   recentlyEnded = [];
+  lastDoctor = null;
+  AppStorage.setOrCreate<string>(BUS_DOCTOR_AT_KEY, '');
+  AppStorage.setOrCreate<number>(BUS_DOCTOR_OVERALL_KEY, 0);
   publishReadOnly(null);
   publishInboxUnread(0);
   publishPending(0);

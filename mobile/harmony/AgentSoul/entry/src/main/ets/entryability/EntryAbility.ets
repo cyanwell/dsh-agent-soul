@@ -6,18 +6,21 @@ import window from '@ohos.window';
 import common from '@ohos.app.ability.common';
 import { Configuration } from '@ohos.app.ability.Configuration';
 import { HeartbeatKind } from '../engine/EngineApi';
-import { publishAppVisible } from '../engine/EngineBus';
+import { appVisible, publishAppVisible } from '../engine/EngineBus';
 import {
   getEngine,
   installEngine,
   peekEngine,
   setEngineOpenError,
+  setOnReopened,
   setOpenRetry,
   shutdownEngine
 } from '../engine/EngineHolder';
 import { FAKE_SCENARIO_KEY, FAKE_SCENARIO_STATIC, FakeEngine, parseFakeScenario } from '../engine/FakeEngine';
 import { mapError, openLiveEngine } from '../engine/LiveEngine';
+import { startHeartbeatTimer } from '../common/platform/HeartbeatTimer';
 import { platformForeground, startPlatform, stopPlatform } from '../common/platform/Platform';
+import { reportFacts } from '../common/platform/PlatformFacts';
 
 /// 系统明暗写进 AppStorage('isDark')，界面按它选默认主题（深色 Abyssal / 浅色 Celadon）。
 function isDarkMode(mode: ConfigurationConstant.ColorMode | undefined): boolean {
@@ -49,6 +52,17 @@ async function beat(kind: HeartbeatKind): Promise<void> {
 function coldStartBeat(): void {
   getEngine().setAppVisible(true);
   beat(HeartbeatKind.ColdStart);
+}
+
+/// 引擎重开（方舟导回手机导出包之后 EngineHolder.restartEngine）：新引擎上补做冷启动做过的事（同安卓 AgentSoulApp 的
+/// onReopened）——告诉它人在不在场、冷启动心跳、按新引擎的策略重排定时心跳（同安卓重排 WorkScheduler）、
+/// 把平台事实（通知权限、后台回合、周期任务）整份再报一次（新引擎里是默认值）。
+/// 由 EngineHolder 在重启成功后同步调用，这里不阻塞（心跳不等它跑完）。
+function onEngineReopened(): void {
+  getEngine().setAppVisible(appVisible());
+  beat(HeartbeatKind.ColdStart);
+  startHeartbeatTimer();
+  reportFacts();
 }
 
 /// 打开真引擎并装进 EngineHolder。打不开就记下原因，页面会显示出来，不悄悄换成假数据。
@@ -99,6 +113,7 @@ export default class EntryAbility extends UIAbility {
     const ctx = this.context;
     const spec = this.fakeSpec;
     setOpenRetry(() => bootEngine(ctx, spec));
+    setOnReopened(onEngineReopened);
     bootEngine(ctx, spec).then(() => {
       this.booted = true;
       // 提示音、系统通知、定时心跳、平台事实（common/platform/Platform.ets）
@@ -139,6 +154,7 @@ export default class EntryAbility extends UIAbility {
 
   /// 退出：停掉引擎事件循环。
   onDestroy(): void {
+    setOnReopened(null);
     stopPlatform();
     shutdownEngine();
   }
