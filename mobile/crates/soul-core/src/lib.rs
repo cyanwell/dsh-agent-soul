@@ -20,6 +20,7 @@ pub mod compact;
 pub mod components;
 pub mod config;
 pub mod continuity;
+pub mod diagnose;
 pub mod doctor;
 pub mod echo;
 pub mod events;

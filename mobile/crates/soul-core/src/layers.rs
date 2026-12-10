@@ -84,7 +84,20 @@ pub const LAYERS: &[LayerSpec] = &[
             FailureMode { looks_like: "账本被改动、断链或写坏", check_id: "mo" },
         ],
         interface: Interface {
-            tools: &["soul_echo_search", "soul_echo_open", "soul_recall", "soul_self", "soul_ledger", "soul_ledger_append"],
+            tools: &[
+                "soul_echo_search",
+                "soul_echo_open",
+                "soul_echo_stats",
+                "soul_recall",
+                "soul_frame",
+                "soul_query",
+                "soul_file",
+                "soul_self",
+                "soul_persona",
+                "soul_ledger",
+                "soul_ledger_append",
+                "soul_ledger_trace",
+            ],
             events: &[],
             ui: &["账本页", "对话页"],
         },
@@ -100,7 +113,7 @@ pub const LAYERS: &[LayerSpec] = &[
             FailureMode { looks_like: "心跳长期没跑", check_id: "heartbeat" },
             FailureMode { looks_like: "时钟回拨或跳变", check_id: "clock" },
         ],
-        interface: Interface { tools: &["todo_write", "todo_read", "goal"], events: &["heartbeat"], ui: &["设置页·心跳"] },
+        interface: Interface { tools: &["todo_write", "todo_read", "goal", "soul_context", "soul_autonomy"], events: &["heartbeat"], ui: &["设置页·心跳"] },
     },
     LayerSpec {
         id: LayerId::Capability,
@@ -111,7 +124,7 @@ pub const LAYERS: &[LayerSpec] = &[
             FailureMode { looks_like: "工具超时、被守卫否决", check_id: "tools" },
             FailureMode { looks_like: "工具越出沙盒", check_id: "sandbox" },
         ],
-        interface: Interface { tools: &["read_file", "write_file", "web_fetch", "ask_user"], events: &[], ui: &["审批弹窗"] },
+        interface: Interface { tools: &["read_file", "write_file", "web_fetch", "ask_user", "soul_skill"], events: &[], ui: &["审批弹窗"] },
     },
     LayerSpec {
         id: LayerId::Archive,
@@ -130,7 +143,7 @@ pub const LAYERS: &[LayerSpec] = &[
             FailureMode { looks_like: "骨架缺件、模板被删", check_id: "assets" },
             FailureMode { looks_like: "升级后的迁移没做", check_id: "migrate" },
         ],
-        interface: Interface { tools: &["soul_health", "soul_diagnose"], events: &[], ui: &["首启向导", "体检页"] },
+        interface: Interface { tools: &["soul_health", "soul_diagnose", "soul_sessions"], events: &[], ui: &["首启向导", "体检页"] },
     },
     LayerSpec {
         id: LayerId::Event,
@@ -143,7 +156,7 @@ pub const LAYERS: &[LayerSpec] = &[
             "soul/30-状态/回执.jsonl",
         ]),
         failure_modes: &[FailureMode { looks_like: "上报丢失、重复投递、审计超时没人看、宪章拦截没留痕", check_id: "events" }],
-        interface: Interface { tools: &["report_to_lead"], events: &["lead-relay"], ui: &["收件箱"] },
+        interface: Interface { tools: &["report_to_lead", "soul_guard", "soul_waker"], events: &["lead-relay"], ui: &["收件箱"] },
     },
 ];
 
