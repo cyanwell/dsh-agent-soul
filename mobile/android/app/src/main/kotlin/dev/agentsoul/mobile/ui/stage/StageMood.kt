@@ -99,6 +99,8 @@ data class StageCue(
  *   逐条发出去，舞台自己决定怎么演。
  * - [feed] 的翻译规则见 [applyView]：新回合 → on_turn_start，思考 / 正文变长 → 增量，新工具或转为运行中 → on_tool_working，
  *   待回答 / 待批准 出现 → on_needs_approval、消失 → on_approval_resolved，结束 → on_turn_success。
+ * - 回合正常完成（不静谧）时，在收尾指令之后另发一条回复轻语（电脑端 sync_reply_emotion_and_whisper），形状和显示时长见
+ *   [REPLY_WHISPER_MS]；朗读状态见 [ttsSpeaking]。
  */
 object StageMood {
     private val _state = MutableStateFlow(AffectiveState.Idle)
@@ -106,6 +108,25 @@ object StageMood {
 
     private val _cues = MutableSharedFlow<StageCue>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val cues: SharedFlow<StageCue> = _cues.asSharedFlow()
+
+    private val _tts = MutableStateFlow(false)
+
+    /**
+     * 本机正在朗读（由 [setTtsSpeaking] 驱动，静谧时也照实反映）。
+     * 电脑端朗读时不冒轻语气泡：导演轻语（main.rs:8218-8221）、回复轻语（main.rs:8251-8255）都只在 !voice_playing 时显示，
+     * 朗读期间来的那句直接丢掉，不排队。
+     */
+    val ttsSpeaking: StateFlow<Boolean> = _tts.asStateFlow()
+
+    /**
+     * 回复轻语显示多久（毫秒）：电脑端 show_bubble_silent(whisper, 5.2)（main.rs:8251-8255）。
+     *
+     * 回复轻语是单独一条 [StageCue]：回合正常完成（不静谧）时，紧跟在这一轮的收尾指令后面发；
+     * whisper 是清洗过的最新回复（最多 96 字，超出加 "..."），motion 为 null，state 是导演当前状态，
+     * action 沿用上一条指令的姿态（不换姿态，不会是 Alert）。
+     * 导演自己带 whisper 的指令只有待拍板一种（action = Alert），电脑端显示 4.4 秒（main.rs:8220）。
+     */
+    const val REPLY_WHISPER_MS = 5200L
 
     /**
      * 当前连续调制（舞台每帧读）。字段对应电脑端 current_modulation：gaze_bias[0] → gazeX、gaze_bias[1] → gazeY、
@@ -143,6 +164,7 @@ object StageMood {
         synchronized(lock) {
             catchUp()
             act { onTtsSpeaking(active) }
+            _tts.value = active
             publishState()
         }
     }
@@ -159,6 +181,9 @@ object StageMood {
     private var lastNanos = NO_TIME
     private var seq = 0L
 
+    /** 上一条发出的指令的姿态：回复轻语沿用它，不换姿态。 */
+    private var lastAction = StageAction.Idle
+
     /** 正在跟的回合；null 表示没在跟。 */
     private var track: Track? = null
 
@@ -174,6 +199,11 @@ object StageMood {
         var askId: String? = null
         var approvalId: String? = null
         var finished = false
+        /**
+         * 正文分段点：每出现一个新工具时的正文长度。电脑端每调一次工具就把助手消息切成新的一条
+         * （workspace/mod.rs:2437 finish_streaming_assistant_if_nonempty），回复轻语取最后一条；手机的 text 是整轮连在一起的。
+         */
+        val segmentStarts = ArrayList<Int>()
     }
 
     /** [feed] 的本体：映射之后的一层（单元测试也可以直接喂这一层）。 */
@@ -227,12 +257,15 @@ object StageMood {
         if (v.text.length > t.textLen) {
             val delta = v.text.substring(t.textLen)
             act { onSpeakingDelta(delta) }
+        } else if (v.text.length < t.textLen) {
+            t.segmentStarts.clear() // 重新挂了 observer、正文从头累加：旧分段点作废
         }
         t.textLen = v.text.length
 
-        // 4. 新工具，或某个工具变成运行中 → 专注（ask_user 由导演自己转成待拍板）
+        // 4. 新工具，或某个工具变成运行中 → 专注（ask_user 由导演自己转成待拍板）；新工具同时记一个正文分段点
         for (tool in v.tools) {
             val before = t.tools.put(tool.callId, tool.running)
+            if (before == null && t.segmentStarts.lastOrNull() != v.text.length) t.segmentStarts.add(v.text.length)
             if (before == null || (tool.running && !before)) act { onToolWorking(tool.name) }
         }
 
@@ -254,6 +287,9 @@ object StageMood {
             t.finished = true
             lastFinishedId = id
             endTurn(v.failed)
+            // 7. 回复轻语：电脑端 End / Aborted 收尾后 sync_reply_emotion_and_whisper（workspace/mod.rs:2746、2790），
+            //    主循环里先处理导演指令、再显示回复轻语（main.rs:8213-8223 → 8251-8255）。手机只在正常完成、且不静谧时发（见 [emitReplyWhisper]）
+            if (!v.failed && !director.isZenMode()) replyWhisperOf(v.text, t.segmentStarts)?.let { emitReplyWhisper(it) }
         }
     }
 
@@ -285,7 +321,23 @@ object StageMood {
         director.call()
         val d = director.takeDirective() ?: return
         seq += 1
+        lastAction = d.action
         _cues.tryEmit(StageCue(seq, d.state, d.action, d.motionId, d.whisper))
+    }
+
+    /**
+     * 回复轻语单独发一条 [StageCue]（形状见 [REPLY_WHISPER_MS]）。
+     *
+     * 和成功动作的取舍照电脑端：欣喜指令本身不带轻语（affective.rs:463-468），回复轻语紧跟在它后面另发；电脑端同一帧里
+     * 先显示指令轻语、再显示回复轻语，后显示的盖掉前一句（main.rs:8218-8221 → 8251-8255，show_bubble_silent 直接替换），
+     * 手机这边发的顺序一样，舞台按「后来的盖掉先来的」处理即可。导演没发收尾指令（比如温情还在演）也照发，同电脑端。
+     *
+     * 和电脑端有意不同：电脑端回合被中止（Aborted）、出错（Error 后跟 End）也会发，静谧时也照样冒气泡；
+     * 手机按主会话的约定，只在正常完成（COMPLETED 且无错误）且不静谧时发。
+     */
+    private fun emitReplyWhisper(whisper: String) {
+        seq += 1
+        _cues.tryEmit(StageCue(seq, director.currentState(), lastAction, null, whisper))
     }
 
     private fun publishState() {
@@ -323,9 +375,11 @@ object StageMood {
             director = AffectiveDirector()
             lastNanos = NO_TIME
             seq = 0L
+            lastAction = StageAction.Idle
             track = null
             lastFinishedId = null
             _state.value = AffectiveState.Idle
+            _tts.value = false
         }
     }
 
@@ -372,4 +426,66 @@ internal fun turnViewOf(s: TurnUiState): TurnView {
         finished = fin != null,
         failed = fin != null && (fin.outcome != TurnOutcome.COMPLETED || fin.error != null),
     )
+}
+
+/**
+ * 回复轻语的正文：电脑端 latest_assistant_reply_text（workspace/mod.rs:1135-1147）+ sync_reply_emotion_and_whisper（2875-2882）。
+ * 从最后一条助手消息往前找第一条「按 240 字清洗后不为空」的，再把它按 96 字清洗一遍作为轻语（两道清洗都照搬，
+ * 第二道按第一道的结果判断要不要加 "..."）。
+ *
+ * 电脑端每次调工具都会把助手消息切成新的一条；手机的 TurnUiState.text 是整轮连在一起的，所以按 [segmentStarts]
+ * （新工具出现时的正文长度）切段，等价于电脑端的一条条消息。整轮都没有正文就返回 null（电脑端会接着往前找到上一轮的回复，
+ * 手机这边只看这一轮）。
+ */
+internal fun replyWhisperOf(text: String, segmentStarts: List<Int>): String? {
+    var end = text.length
+    for (k in segmentStarts.size downTo 0) {
+        val start = (if (k == 0) 0 else segmentStarts[k - 1]).coerceIn(0, end)
+        val latest = cleanReplyForSpeechOrWhisper(text.substring(start, end), 240)
+        end = start
+        if (latest.isNotEmpty()) return cleanReplyForSpeechOrWhisper(latest, 96).ifEmpty { null }
+    }
+    return null
+}
+
+/**
+ * 电脑端 clean_reply_for_speech_or_whisper（workspace/mod.rs:225-252）逐字移植：
+ * - 去掉 `` ` * # > [ ] `` 六个符号；
+ * - 空白（Rust 的 Unicode 空白，含换行、全角空格）折成一个空格，开头的空白不留；
+ * - 攒够 [maxChars] 个字（按码点，同 Rust chars）就停，两头去空格；
+ * - 原文（含被去掉的符号和空白）超过 [maxChars] 个字就在末尾加 "..."。
+ * 电脑端只做这些：代码块里的代码、链接地址、列表的「-」等都原样留着，这里也一样。
+ */
+internal fun cleanReplyForSpeechOrWhisper(raw: String, maxChars: Int): String {
+    val out = StringBuilder()
+    var count = 0
+    var prevSpace = false
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        i += Character.charCount(cp)
+        if (cp == '`'.code || cp == '*'.code || cp == '#'.code || cp == '>'.code || cp == '['.code || cp == ']'.code) continue
+        if (isRustWhitespace(cp)) {
+            if (!prevSpace && count > 0) {
+                out.append(' ')
+                count++
+            }
+            prevSpace = true
+        } else {
+            out.appendCodePoint(cp)
+            count++
+            prevSpace = false
+        }
+        if (count >= maxChars) break
+    }
+    // 所有空白都已换成 ' '，Rust 的 trim() 在这里就等于只去两头的 ' '
+    val trimmed = out.trim { it == ' ' }.toString()
+    return if (raw.codePointCount(0, raw.length) > maxChars && trimmed.isNotEmpty()) "$trimmed..." else trimmed
+}
+
+/** Rust `char::is_whitespace`（Unicode White_Space）。和 Kotlin 的 isWhitespace 不同：含 U+0085，不含 U+001C–U+001F。 */
+private fun isRustWhitespace(cp: Int): Boolean = when (cp) {
+    0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 -> true
+    in 0x2000..0x200A -> true
+    else -> false
 }
