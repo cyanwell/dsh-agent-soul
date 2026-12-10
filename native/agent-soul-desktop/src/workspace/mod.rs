@@ -2873,10 +2873,20 @@ impl ChatPanelState {
                 summary,
                 ..
             } => {
+                // v3.0 去噪护栏：零收益换气（before == after 或 saved == 0 且无显式摘要）静默刷新水位，不再刷屏插横幅
+                let zero_gain = *saved_chars == Some(0)
+                    || matches!((*before_chars, *after_chars), (Some(b), Some(a)) if a >= b);
+                if zero_gain && summary.as_deref().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    self.pending_vitals_refresh = true;
+                    self.pending_engine_refresh = true;
+                    self.last_cache_telemetry = None;
+                    return None;
+                }
                 let reason_zh = reason.as_deref().map(|r| match r.trim() {
                     "watermark" => "上下文水位达到阈值，已自动完成换气整理",
                     "manual" => "已按手动指令完成换气整理",
                     "overflow" | "context_length" => "上下文接近上限，已自动压缩整理",
+                    "step_mask" => "单回合旧工具输出已转为无损指针",
                     other if !other.is_empty() => other,
                     _ => "已完成上下文换气整理",
                 });
@@ -2894,11 +2904,36 @@ impl ChatPanelState {
                             .to_string(),
                     }
                 });
-                self.messages.push(ChatEntry::SystemNotice {
-                    kind: NoticeKind::Info,
-                    title: "上下文换气整理".to_string(),
-                    detail,
-                });
+                // 合并本回合工具波次内连续的「上下文换气整理」横幅，避免长链任务出现 3+ 条重复提示
+                let mut merged_into_existing = false;
+                for entry in self.messages.iter_mut().rev().take(8) {
+                    match entry {
+                        ChatEntry::User { .. } | ChatEntry::Assistant { .. } => break,
+                        ChatEntry::SystemNotice {
+                            title,
+                            detail: existing_detail,
+                            ..
+                        } if title.starts_with("上下文换气整理") => {
+                            let prev_count = title
+                                .strip_prefix("上下文换气整理 (x")
+                                .and_then(|s| s.strip_suffix(')'))
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            *title = format!("上下文换气整理 (x{})", prev_count + 1);
+                            *existing_detail = detail.clone();
+                            merged_into_existing = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !merged_into_existing {
+                    self.messages.push(ChatEntry::SystemNotice {
+                        kind: NoticeKind::Info,
+                        title: "上下文换气整理".to_string(),
+                        detail,
+                    });
+                }
                 self.pending_vitals_refresh = true;
                 self.pending_engine_refresh = true;
                 self.last_cache_telemetry = None;

@@ -828,9 +828,9 @@ impl SetupWizardState {
         }
     }
 
-    /// 摘要当前是否已有可用模型（供步骤 5 自检清单与发首句对话判定）。
+    /// 摘要当前是否已有可用模型（供步骤 5 自检清单与发首句对话判定；严禁仅选预设未保存/未连通就假绿）。
     pub fn is_model_ready(&self) -> bool {
-        self.model_configured || self.has_saved_key || self.keyless || self.probe_ok == Some(true)
+        self.probe_ok == Some(true) || self.model_configured || self.has_saved_key
     }
 
     /// 摘要当前记忆索引是否已就绪。
@@ -2826,26 +2826,39 @@ fn render_step_ready_chat(
         ui.label(bold_text("配置自检清单", type_scale::BODY, tp.text_primary));
         ui.add_space(8.0);
 
-        let rerank_detail = if state.is_reranker_downloading() {
+        let (rerank_detail, rerank_ok) = if state.is_reranker_downloading() {
             let pct = state
                 .reranker_status
                 .as_ref()
                 .and_then(|s| s.download.as_ref())
                 .map(|d| d.pct.min(100))
                 .unwrap_or(0);
-            format!("精排模型后台按需下载中 ({pct}%)，不会阻塞对话")
-        } else if let Some(active) = state
-            .reranker_status
-            .as_ref()
-            .and_then(|s| s.active_installed_tier.as_deref())
-            .filter(|t| !t.trim().is_empty() && *t != "off")
-        {
-            format!("本机 Cross-Encoder 精排已就绪 ({active})")
+            (
+                format!("精排模型后台按需下载中 ({pct}%)，不会阻塞对话"),
+                false,
+            )
+        } else if let Some(st) = state.reranker_status.as_ref().filter(|s| s.ok) {
+            if let Some(active) = st
+                .active_installed_tier
+                .as_deref()
+                .filter(|t| !t.trim().is_empty() && *t != "off")
+            {
+                (format!("本机 Cross-Encoder 精排已就绪 ({active})"), true)
+            } else {
+                (
+                    "已启用内置 ECHO v3.0 四路检索（无需额外下载，随时可回第 3 步加装精排）"
+                        .to_string(),
+                    true,
+                )
+            }
         } else {
-            "当前使用内置 P0 混合检索（按需零下载，随时可回第 3 步安装精排模型）".to_string()
+            (
+                "尚未完成本机硬件与精排探测（可回第 3 步刷新，不阻塞核心对话）".to_string(),
+                false,
+            )
         };
 
-        let rows: [(&str, String, bool); 4] = [
+        let rows: [(&str, String, bool); 5] = [
             (
                 "视觉主题",
                 format!("已选定 {}", state.selected_theme.display_name()),
@@ -2856,7 +2869,7 @@ fn render_step_ready_chat(
                 if model_ok {
                     if state.keyless {
                         format!(
-                            "本地免 Key 已就绪 ({})",
+                            "本地免 Key 已配置 ({})",
                             if state.model.trim().is_empty() {
                                 "Ollama"
                             } else {
@@ -2873,15 +2886,18 @@ fn render_step_ready_chat(
                         };
                         format!("已接通 ({m})")
                     }
+                } else if state.keyless {
+                    "已选本地免 Key 预设但尚未测试保存（请回第 2 步点测试并保存）".to_string()
                 } else {
-                    "尚未填写 API Key（可返回第 2 步配置，或稍后在「设置」中补填）".to_string()
+                    "尚未填写并保存 API Key（可返回第 2 步配置，或稍后在「设置」中补填）"
+                        .to_string()
                 },
                 model_ok,
             ),
             (
                 "记忆索引",
                 if index_running {
-                    "后台同步建索引进行中，完成后立即可搜".to_string()
+                    "后台同步建索引进行中，完成后将自动转绿".to_string()
                 } else if index_ok {
                     if let Some(st) = &state.index_status {
                         if st.db_exists {
@@ -2893,11 +2909,17 @@ fn render_step_ready_chat(
                         format!("已入库 {} 条会话", state.v4_sessions)
                     }
                 } else {
-                    "暂未建立（随时可在「ECHO」页或重新打开新手向导一键同步）".to_string()
+                    "暂未建立（随时可在「记忆」页或重新打开新手向导一键同步）".to_string()
                 },
-                index_ok || index_running,
+                index_ok,
             ),
-            ("记忆精排", rerank_detail, true),
+            ("记忆精排", rerank_detail, rerank_ok),
+            (
+                "v3.0 引擎",
+                "ECHO 反射弧记忆总线 + 换气 3 步无损指针就绪（Darwin 判官默认手动触发）"
+                    .to_string(),
+                true,
+            ),
         ];
 
         for (label, detail, ok) in rows {
@@ -3059,9 +3081,13 @@ mod tests {
             assert_eq!(st.step, expected);
         }
 
-        // 2. 切换供应商预设自动填充 Base URL / 协议 / 推荐模型
+        // 2. 切换供应商预设自动填充 Base URL / 协议 / 推荐模型（仅切预设未保存/未连通绝不假绿）
         st.select_provider_preset("ollama");
         assert!(st.keyless);
+        assert!(
+            !st.is_model_ready(),
+            "仅切换本地免 Key 预设未保存或未连通测试前绝不能标绿"
+        );
         assert_eq!(st.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(st.protocol, "openai");
 

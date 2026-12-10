@@ -24,6 +24,9 @@ export const DEFAULT_STEP_MASK_CONFIG = Object.freeze({
   enabled: true,
   keepRecentSteps: 3,
   minMaskChars: 1200,
+  // Cache-Aware 压力门槛：单回合内工具观察总字符未超过该阈值（默认 96KB ≈ 43K tokens）前，
+  // 保持 100% 逐字节 append-only，严防低水位短工具链提前改写历史帧击穿 95%-99% Prompt Prefix KV Cache。
+  pressureChars: 96000,
 });
 
 const WRITE_OR_MUTATE_TOOL_RE = /(?:write|edit|patch|delete|remove|create|mkdir|rename|move|commit|push|apply|save|set_|update_|put_|post_)/i;

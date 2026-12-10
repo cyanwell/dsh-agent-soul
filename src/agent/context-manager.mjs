@@ -294,13 +294,29 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   const foldedPtrs = [];
   const activeLockKeysSeen = new Set();
 
-  // ★ 换气 v3.0 Stage 1：为当前回合的 TOOL_RESULT 标定步波次，仅保留最近 N 步（默认 3 步）完整原文
+  // ★ 换气 v3.0 Stage 1：Cache-Aware 步级无损观察遮蔽
+  // 仅当当前回合累计工具观察字符数超过 pressureChars（默认 96KB ≈ 43K tokens）压力线时，才对超过最近 3 步的旧只读大观察
+  // 启用步级无损指针遮蔽；低水位下严格保持 100% 逐字节 append-only，保护 95%-99% Prompt Prefix KV Cache 零击穿。
   const { waveByIdx: currentTurnWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
   const stepMaskCfg = {
     enabled: opts.stepMaskEnabled !== false,
     keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
     minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
+    pressureChars: opts.stepMaskPressureChars ?? DEFAULT_STEP_MASK_CONFIG.pressureChars,
   };
+  let currentTurnToolChars = 0;
+  if (stepMaskCfg.enabled && currentTurnWaves.size > 0) {
+    for (const waveIdx of currentTurnWaves.keys()) {
+      const wf = list[waveIdx];
+      if (!wf) continue;
+      const memRaw = getActiveRawOutput && wf.callId ? getActiveRawOutput(wf.callId) : null;
+      const rawText = memRaw !== null && memRaw !== undefined
+        ? String(memRaw)
+        : (typeof wf.inlineContent === 'string' ? wf.inlineContent : String(wf.content ?? wf.pointerText ?? ''));
+      currentTurnToolChars += rawText.length;
+    }
+  }
+  const stepMaskPressureActive = stepMaskCfg.enabled && currentTurnToolChars >= Math.max(0, Number(stepMaskCfg.pressureChars) || 0);
 
   const out = list.map((f, idx) => {
     if (!f) return f;
@@ -366,7 +382,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
         : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
 
       const waveInfo = currentTurnWaves.get(idx);
-      if (waveInfo && stepMaskCfg.enabled) {
+      if (waveInfo && stepMaskPressureActive) {
         const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
         const maskRes = tryStepMaskToolResult({
           frame: f,
