@@ -261,6 +261,10 @@ impl SoulEngine {
         let req_ctx = crate::usage::RequestCtx::new(inner, sid, &turn_id, origin_view);
         // 回合结束后的增量索引（R-18）：整体只读时不写
         let index_after = (inner.whole_read_only.is_none()).then(|| (inner.paths.clone(), inner.sessions.clone()));
+        // T-36：soul_compact 登记的回合后动作。回合任务里只拿登记队列和 Inner 的弱引用：绝大多数回合没有登记，
+        // 就不该让回合任务（它在 finish 之后还要做增量索引）拖住 Inner，否则关引擎后单写锁、数据根占用放不掉
+        let post_queue = inner.agent.env.post_turn.clone();
+        let post_inner = Arc::downgrade(inner);
         let task = core.clone();
         let sid = sid.to_string();
         inner.rt().spawn(async move {
@@ -294,6 +298,13 @@ impl SoulEngine {
             lock(&cache).take();
             task.finish(outcome, steps, error);
             flusher.abort();
+            // T-36：工具登记的回合后动作（soul_compact 的规则压缩）。放在增量索引之前，索引能收进新的检查点帧
+            let post = post_queue.take(&sid);
+            if !post.is_empty()
+                && let Some(inner) = post_inner.upgrade()
+            {
+                run_post_turn_actions(&inner, &sid, post).await;
+            }
             // R-18：刚说过的话（连同这一轮写的账本、书房）马上进 2-gram 索引，不等心跳 S2。
             // 放在 on_finished 之后，不拖慢界面；和心跳共用索引写锁，失败只记日志（下一次心跳会补上）。
             if let Some((paths, sessions)) = index_after {
@@ -308,6 +319,57 @@ impl SoulEngine {
             }
         });
         Ok(TurnHandle::new(core))
+    }
+}
+
+/// 回合结束后执行工具登记的事（`soul_core::tools::post_turn`）。普通回合在收尾时、自主回合（S8，`p4.rs`）结束后各调一次。
+/// - 取完即清；整体只读时只清不做；
+/// - 规则压缩照手动换气（`harness.rs` 的 `compact_session`）：在 turns 锁里查这个会话忙不忙（别的回合、S8、正在换气），
+///   忙就跳过；不忙就登记换气占用（`CompactingGuard`），按换气设置用规则压，不调模型；
+/// - 失败只记日志，不影响回合结果。
+pub(crate) async fn run_post_turn(inner: &Arc<Inner>, sid: &str) {
+    let actions = inner.agent.env.post_turn.take(sid);
+    if !actions.is_empty() {
+        run_post_turn_actions(inner, sid, actions).await;
+    }
+}
+
+/// 执行已经取出来的回合后动作（见 [`run_post_turn`]）。整体只读时什么都不做。
+pub(crate) async fn run_post_turn_actions(inner: &Arc<Inner>, sid: &str, actions: Vec<soul_core::tools::post_turn::PostTurn>) {
+    use soul_core::tools::post_turn::{PostTurn, compact_options};
+    // 整体只读、或者引擎已经 shutdown（同一个数据根可能已经被新引擎打开）：只清不做
+    if inner.whole_read_only.is_some() || inner.is_closed() {
+        return;
+    }
+    for action in actions {
+        match action {
+            PostTurn::CompactRules => {
+                {
+                    let turns = lock(&inner.turns);
+                    let busy = turns.values().any(|t| t.session_id == sid) || lock(&inner.s8_busy).contains_key(sid) || lock(&inner.compacting).contains(sid);
+                    if busy {
+                        log::info!("soul_compact 登记的压缩跳过：会话 {sid} 正忙");
+                        continue;
+                    }
+                    lock(&inner.compacting).insert(sid.to_string());
+                }
+                let guard = crate::harness::CompactingGuard { inner: inner.clone(), sid: sid.to_string() };
+                let cfg = inner.agent.config();
+                let opts = compact_options(cfg.compact_ratio, cfg.keep_tail_frames);
+                let (sessions, sid_c) = (inner.sessions.clone(), sid.to_string());
+                let r = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    soul_core::compact::compact_session_rules(&sessions, &sid_c, &opts, soul_core::session::frame::now_ms())
+                })
+                .await;
+                match r {
+                    Ok(Ok(o)) if o.compacted => log::info!("soul_compact：会话 {sid} 已压 seq {:?}–{:?}，省 {} tokens", o.covered_from_seq, o.covered_to_seq, o.saved_tokens),
+                    Ok(Ok(o)) => log::info!("soul_compact：会话 {sid} 没压（{}）", o.reason),
+                    Ok(Err(e)) => log::warn!("soul_compact：会话 {sid} 压缩失败：{e}"),
+                    Err(e) => log::warn!("soul_compact：压缩任务异常结束：{e}"),
+                }
+            }
+        }
     }
 }
 

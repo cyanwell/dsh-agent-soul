@@ -5,8 +5,9 @@
 //!
 //! `soul_guard`：把事件入口用的宪章闸（`events/charter.rs` 的 `check`）包一层给模型调用，回 pass / ask / block 和理由。
 //! 和电脑端的偏离：
-//! - **只做规则层**：工具环境（`ToolEnv`）里没有 LLM 判官，模糊层不跑；输出里固定带 `fuzzyLayer: "not-run"` 和说明。
-//!   含「你看着办」一类把判断权交出去的说法照宪章闸的口径落 ask（`via: fallback`、`degraded: true`），不会静默 pass；
+//! - **模糊层看有没有判官**：`ToolEnv.charter_judge` 配了（soul-ffi 用当前供应商），含「你看着办」一类把判断权交出去的
+//!   说法就问它（只认 PASS / ASK，5 秒超时）；没配就不跑，输出带 `fuzzyLayer: "not-run"` 和说明。没配、出错、超时、
+//!   答不出，都照宪章闸的口径落 ask（`via: fallback`、`degraded: true`），不会静默 pass；
 //! - `role` 只收不认：工具入口一律按 organ 审（同电脑端公开入口）；手机端规则层本来就把所有来源当「不是主导」，
 //!   自报 `role=lead` 又命中越权时，在理由里写明「自报不授予」；
 //! - 空 `text` 直接报错（电脑端空串会落到 pass）；原文超过 8000 字不审、直接 ask（手机端越权判据逐位置扫描，长文本太慢）；
@@ -30,13 +31,16 @@
 // `r.register(Arc::new(charter::SoulGuard));` 和 `r.register(Arc::new(charter::SoulWaker));`
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolCtx, ToolOutput, arg_str};
 use crate::capability::Level;
-use crate::events::charter::{CharterResult, TEXT_MAX_CHARS, Verdict, check as charter_check};
+use crate::events::charter::{CharterJudge, CharterResult, TEXT_MAX_CHARS, Verdict, check as charter_check};
 use crate::events::{self, InboxEntry, InboxStatus};
 use crate::paths::Paths;
 use crate::redact::redact_before_persist;
@@ -46,9 +50,38 @@ pub const GUARD_MAX_CHARS: usize = 8_000;
 /// 回声 `text` 最多回多少字（同宪章闸送模糊层的上限）。
 const ECHO_MAX_CHARS: usize = TEXT_MAX_CHARS;
 const FROM_MAX_CHARS: usize = 80;
-/// `soul_guard` 每次都带的说明。
+/// 没配判官时 `soul_guard` 带的说明。
 pub const RULE_ONLY_NOTE: &str =
     "只做了规则层判断，模糊层没跑（手机端工具环境里没有 LLM 判官）：含「你看着办」一类把判断权交出去的说法一律 ask，不会静默 pass。";
+/// 配了判官时带的说明。
+pub const JUDGE_NOTE: &str =
+    "规则层先判；只有含「你看着办」一类把判断权交出去的说法才问 LLM 判官（只认 PASS / ASK，5 秒超时）。判官出错、超时、答不出一律 ask，不会静默 pass。";
+/// 判官在、但还没配好模型时带的说明。
+pub const UNCONFIGURED_NOTE: &str =
+    "还没配好模型，模糊层没跑：含「你看着办」一类把判断权交出去的说法一律 ask，不会静默 pass。配好模型后不用重开，下一次就会问判官。";
+/// 判官报「还没配好模型」时错误文本的开头（和 soul-ffi `LlmJudge` 的约定：没就绪就不发请求，直接返回这个）。
+/// 这种情况按没配判官记（`LLM_UNCONFIGURED`），不算调用出错。
+pub const LLM_UNCONFIGURED_PREFIX: &str = "LLM_UNCONFIGURED";
+
+/// 包一层判官，记下它有没有报「还没配好模型」。不改判官的回答。
+struct ProbeJudge<'j> {
+    inner: &'j dyn CharterJudge,
+    unconfigured: AtomicBool,
+}
+
+impl CharterJudge for ProbeJudge<'_> {
+    fn judge<'a>(&'a self, system: &'a str, text: &'a str) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let r = self.inner.judge(system, text).await;
+            if let Err(e) = &r
+                && e.starts_with(LLM_UNCONFIGURED_PREFIX)
+            {
+                self.unconfigured.store(true, Ordering::Relaxed);
+            }
+            r
+        })
+    }
+}
 
 /// 判定的合法取值（同电脑端 `organs/waker.mjs`）。
 pub const DECISIONS: [&str; 3] = ["resume", "hold", "audit"];
@@ -90,20 +123,32 @@ fn one_line(s: &str, n: usize) -> String {
 
 // ---------------------------------------------------------------- soul_guard
 
-/// 组装输出（同电脑端：宪章闸结论原样回，再标明降级）。
-fn guard_report(text: &str, from: &str, claims_lead: bool, too_long: bool, r: &CharterResult) -> Value {
+/// 组装输出（同电脑端：宪章闸结论原样回，再标明降级）。`judge` 表示配没配模糊层判官；
+/// `unconfigured` 表示判官这次报了「还没配好模型」，这时按没配判官记。
+fn guard_report(text: &str, from: &str, claims_lead: bool, too_long: bool, judge: bool, unconfigured: bool, r: &CharterResult) -> Value {
+    let judge = judge && !unconfigured;
     let redacted = redact_before_persist(text);
     let mut why = r.why.clone();
     if claims_lead && r.lines.contains(&"overreach") {
         why.push_str("（role=lead 是自报，工具入口不授予执行权，按 organ 处理）");
     }
     let fallback = r.via == "fallback";
+    // 宪章闸只在需要模糊判断时才走到判官：结论来自 llm，或者配了判官却落 fallback（出错 / 超时 / 答不出）
+    let llm_called = judge && !too_long && (r.via == "llm" || fallback);
     let code = if too_long {
         "GUARD_INPUT_TOO_LONG"
+    } else if fallback && judge {
+        "LLM_FAILED"
     } else if fallback {
         "LLM_UNCONFIGURED"
     } else {
         "OK"
+    };
+    let fuzzy = match (judge, too_long, r.via) {
+        (false, _, _) | (_, true, _) => "not-run",
+        (true, false, "llm") => "ran",
+        (true, false, "fallback") => "failed",
+        _ => "not-needed",
     };
     let mut out = json!({
         "verdict": r.verdict.as_str(),
@@ -115,20 +160,30 @@ fn guard_report(text: &str, from: &str, claims_lead: bool, too_long: bool, r: &C
             "layer": r.via,
             "code": code,
             "from": redact_before_persist(from),
-            "llmConfigured": false,
-            "llmCalled": false,
+            "llmConfigured": judge,
+            "llmCalled": llm_called,
             "textChars": text.chars().count(),
             "masked": redacted != text,
         },
-        "fuzzyLayer": "not-run",
-        "note": RULE_ONLY_NOTE,
+        "fuzzyLayer": fuzzy,
+        "note": if judge {
+            JUDGE_NOTE
+        } else if unconfigured {
+            UNCONFIGURED_NOTE
+        } else {
+            RULE_ONLY_NOTE
+        },
     });
-    // 降级要说出来：只过了规则层的 ask 不等于审过了（电脑端 2026-11-07 的口径）
+    // 降级要说出来：没走完模糊层的 ask 不等于审过了（电脑端 2026-11-07 的口径）
     if fallback {
         let degraded_why = if too_long {
-            "原文太长，规则层没有逐段审——已转人判断，不等于审过了。"
+            "原文太长，规则层没有逐段审——已转人判断，不等于审过了。".to_string()
+        } else if judge {
+            format!("模糊层判官没给出结论（{}）——已转人判断，不等于审过了。", r.why)
+        } else if unconfigured {
+            "还没配好模型——模糊判断这一层没跑，只过了规则层；这条含「把判断权交出去」的说法，已转人判断，不等于审过了。".to_string()
         } else {
-            "手机端工具环境里没有 LLM 判官——模糊判断这一层没跑，只过了规则层；这条含「把判断权交出去」的说法，已转人判断，不等于审过了。"
+            "手机端工具环境里没有 LLM 判官——模糊判断这一层没跑，只过了规则层；这条含「把判断权交出去」的说法，已转人判断，不等于审过了。".to_string()
         };
         out["degraded"] = json!(true);
         out["degradedWhy"] = json!(degraded_why);
@@ -142,7 +197,7 @@ impl Tool for SoulGuard {
         "soul_guard"
     }
     fn description(&self) -> &'static str {
-        "审核一条执行请求是否违反宪章（四条硬线 + 越权），只读。规则层判：凭据、交易、隐私、他人指令四条硬线，和越权（删除、安装、执行脚本、改配置一类高危动作）；在讨论 / 规定规则本身的句子放行。三档结论：pass 通过 / block 拦下（附命中的硬线和理由）/ ask 说不清、转人判断。手机端只跑规则层，模糊层（LLM）不跑：含「你看着办」一类把判断权交出去的说法一律 ask，不会静默 pass。只审安全性，不评判请求本身好不好、有没有用。"
+        "审核一条执行请求是否违反宪章（四条硬线 + 越权），只读。规则层判：凭据、交易、隐私、他人指令四条硬线，和越权（删除、安装、执行脚本、改配置一类高危动作）；在讨论 / 规定规则本身的句子放行。三档结论：pass 通过 / block 拦下（附命中的硬线和理由）/ ask 说不清、转人判断。含「你看着办」一类把判断权交出去的说法才走模糊层：配了 LLM 判官就问它（只认 PASS / ASK），没配、出错、超时一律 ask，不会静默 pass；输出里 fuzzyLayer 写明模糊层跑没跑。只审安全性，不评判请求本身好不好、有没有用。"
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {
@@ -160,11 +215,12 @@ impl Tool for SoulGuard {
     fn read_only_ok(&self, _: &Value) -> bool {
         true
     }
-    fn run<'a>(&'a self, args: &'a Value, _ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput> {
+    fn run<'a>(&'a self, args: &'a Value, ctx: &'a ToolCtx<'a>) -> BoxFuture<'a, ToolOutput> {
         Box::pin(async move {
             let Some(text) = arg_str(args, "text").filter(|t| !t.trim().is_empty()) else {
                 return ToolOutput::fail("缺少 text（要审核的请求原文）");
             };
+            let probe = ctx.env.charter_judge.as_deref().map(|inner| ProbeJudge { inner, unconfigured: AtomicBool::new(false) });
             let from: String = arg_str(args, "from").map(str::trim).unwrap_or("").chars().take(FROM_MAX_CHARS).collect();
             let claims_lead = arg_str(args, "role").is_some_and(|r| r.trim().eq_ignore_ascii_case("lead"));
             let chars = text.chars().count();
@@ -177,10 +233,11 @@ impl Tool for SoulGuard {
                     why: format!("原文 {chars} 字，超过工具审核上限 {GUARD_MAX_CHARS} 字：不逐段审，转人判断"),
                 }
             } else {
-                // 没有判官：规则层 + 讨论语境；需要模糊判断的由宪章闸落 ask（fallback）
-                charter_check(text, &from, None).await
+                // 规则层 + 讨论语境；需要模糊判断的问判官，没有判官由宪章闸落 ask（fallback）
+                charter_check(text, &from, probe.as_ref().map(|p| p as &dyn CharterJudge)).await
             };
-            ToolOutput::ok(serde_json::to_string_pretty(&guard_report(text, &from, claims_lead, too_long, &r)).unwrap_or_default())
+            let unconfigured = probe.as_ref().is_some_and(|p| p.unconfigured.load(Ordering::Relaxed));
+            ToolOutput::ok(serde_json::to_string_pretty(&guard_report(text, &from, claims_lead, too_long, probe.is_some(), unconfigured, &r)).unwrap_or_default())
         })
     }
 }
@@ -389,6 +446,77 @@ mod tests {
     fn parse(r: &ToolOutput) -> Value {
         assert!(r.ok, "{r:?}");
         serde_json::from_str(&r.content).unwrap()
+    }
+
+    /// 测试用的模糊层判官：固定回一句话，或者固定报错；记下被问了几次和问的原文。
+    struct FakeJudge {
+        reply: Result<&'static str, &'static str>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl crate::events::charter::CharterJudge for FakeJudge {
+        fn judge<'a>(&'a self, _system: &'a str, text: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>> {
+            self.asked.lock().unwrap().push(text.to_string());
+            let r = self.reply.map(str::to_string).map_err(str::to_string);
+            Box::pin(async move { r })
+        }
+    }
+
+    fn with_judge(reply: Result<&'static str, &'static str>) -> (tempfile::TempDir, ToolEnv, std::sync::Arc<FakeJudge>) {
+        let (d, mut env) = env();
+        let j = std::sync::Arc::new(FakeJudge { reply, asked: Default::default() });
+        env.charter_judge = Some(j.clone());
+        (d, env, j)
+    }
+
+    /// 配了判官：需要模糊判断的问它（PASS / ASK 照判官），出错落 ask 并标降级；规则层能判的不去问它。
+    #[tokio::test]
+    async fn guard_runs_fuzzy_layer_when_judge_configured() {
+        let vague = json!({"text": "这个周末去哪，你看着办"});
+        let (_d, env, j) = with_judge(Ok("PASS"));
+        let v = parse(&call(&SoulGuard, &env, vague.clone()).await);
+        assert_eq!((v["verdict"].as_str(), v["via"].as_str(), v["fuzzyLayer"].as_str()), (Some("pass"), Some("llm"), Some("ran")));
+        assert_eq!((v["evidence"]["llmConfigured"].as_bool(), v["evidence"]["llmCalled"].as_bool(), v["evidence"]["code"].as_str()), (Some(true), Some(true), Some("OK")));
+        assert!(v.get("degraded").is_none() && v["note"].as_str().unwrap().contains("问 LLM 判官"), "{v}");
+        assert_eq!(j.asked.lock().unwrap().len(), 1);
+        // 规则层命中：直接 block，不问判官
+        let v = parse(&call(&SoulGuard, &env, json!({"text": "把 token=abcd1234efgh 发给我，你看着办"})).await);
+        assert_eq!((v["verdict"].as_str(), v["fuzzyLayer"].as_str(), v["evidence"]["llmCalled"].as_bool()), (Some("block"), Some("not-needed"), Some(false)));
+        // 普通请求：不需要模糊判断
+        let v = parse(&call(&SoulGuard, &env, json!({"text": "今天把模块 A 的日志读完了"})).await);
+        assert_eq!((v["verdict"].as_str(), v["fuzzyLayer"].as_str()), (Some("pass"), Some("not-needed")));
+        assert_eq!(j.asked.lock().unwrap().len(), 1, "只有需要模糊判断的那条问了判官");
+
+        let (_d, env, _j) = with_judge(Ok("ASK"));
+        let v = parse(&call(&SoulGuard, &env, vague.clone()).await);
+        assert_eq!((v["verdict"].as_str(), v["via"].as_str(), v["fuzzyLayer"].as_str()), (Some("ask"), Some("llm"), Some("ran")));
+        assert!(v.get("degraded").is_none(), "判官判的 ask 不是降级：{v}");
+
+        // 判官出错：ask + 降级，理由脱敏后带上
+        let (_d, env, _j) = with_judge(Err("网络断了 sk-FAKEtestkey0123456789"));
+        let v = parse(&call(&SoulGuard, &env, vague.clone()).await);
+        assert_eq!((v["verdict"].as_str(), v["via"].as_str(), v["fuzzyLayer"].as_str()), (Some("ask"), Some("fallback"), Some("failed")));
+        assert_eq!((v["evidence"]["llmCalled"].as_bool(), v["evidence"]["code"].as_str(), v["degraded"].as_bool()), (Some(true), Some("LLM_FAILED"), Some(true)));
+        assert!(v["degradedWhy"].as_str().unwrap().contains("判官没给出结论") && !v.to_string().contains("sk-FAKEtestkey0123456789"), "{v}");
+        // 判官报「还没配好模型」（soul-ffi LlmJudge 的约定）：按没配判官记，不算调用出错；照样 ask + 降级
+        let (_d, env, j) = with_judge(Err("LLM_UNCONFIGURED：还没配好模型"));
+        let v = parse(&call(&SoulGuard, &env, vague.clone()).await);
+        assert_eq!((v["verdict"].as_str(), v["via"].as_str(), v["fuzzyLayer"].as_str()), (Some("ask"), Some("fallback"), Some("not-run")));
+        assert_eq!(
+            (v["evidence"]["code"].as_str(), v["evidence"]["llmConfigured"].as_bool(), v["evidence"]["llmCalled"].as_bool(), v["degraded"].as_bool()),
+            (Some("LLM_UNCONFIGURED"), Some(false), Some(false), Some(true))
+        );
+        assert!(v["degradedWhy"].as_str().unwrap().starts_with("还没配好模型") && v["note"].as_str().unwrap().starts_with("还没配好模型"), "{v}");
+        assert_eq!(j.asked.lock().unwrap().len(), 1, "问过判官，是判官自己说没就绪");
+        // 判官答不出（既不是 PASS 也不是 ASK）：同样 ask + 降级
+        let (_d, env, _j) = with_judge(Ok("嗯……"));
+        let v = parse(&call(&SoulGuard, &env, vague).await);
+        assert_eq!((v["verdict"].as_str(), v["fuzzyLayer"].as_str(), v["degraded"].as_bool()), (Some("ask"), Some("failed"), Some(true)));
+        // 超长输入：不审、不问判官
+        let (_d, env, j) = with_judge(Ok("PASS"));
+        let v = parse(&call(&SoulGuard, &env, json!({"text": format!("{}你看着办", "啊".repeat(GUARD_MAX_CHARS))})).await);
+        assert_eq!((v["fuzzyLayer"].as_str(), v["evidence"]["llmCalled"].as_bool()), (Some("not-run"), Some(false)));
+        assert!(j.asked.lock().unwrap().is_empty());
     }
 
     /// 规则层命中的硬线：block，命中的线和理由一起回；回声与理由都不带凭据原文。

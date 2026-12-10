@@ -749,7 +749,10 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
         }
     }
     if opts.fresh && (only_source.is_some() || surface_on(Surface::Sessions)) {
+        // 检索是纯读路径：会话索引和帧对不上（上次写到一半被杀）时只在内存里重建，不写 index.jsonl。
+        // 否则整体只读的引擎检索一次就会落盘（FFI 17 W1 报的问题）；可写时的自愈留给会话自己的读写路径
         let sessions = SessionStore::new(paths.clone());
+        sessions.set_read_only(true);
         let sids: Vec<String> = match opts.session {
             Some(s) => vec![s.to_string()],
             None => sessions.list()?.into_iter().map(|m| m.id).collect(),
@@ -1002,6 +1005,19 @@ mod tests {
         rebuild_all(&w.paths, &w.sessions).unwrap();
         assert_eq!(snapshot(&w.paths), after);
         assert!(forget_session(&w.paths, "../x").is_err(), "会话 id 要校验");
+    }
+
+    /// 检索是纯读路径：会话索引坏了或丢了，fresh 扫尾帧照样搜得到，但不在盘上重建 index.jsonl（整体只读时不能落盘）。
+    #[test]
+    fn fresh_search_never_writes_session_index() {
+        let w = w();
+        let sid = w.sessions.create(None).unwrap().id;
+        say(&w, &sid, FrameType::User, "没进索引的话：山茶花");
+        let idx = w.sessions.dir(&sid).unwrap().join(crate::session::store::INDEX_FILE);
+        fs::remove_file(&idx).unwrap();
+        let hits = search_opts(&w.paths, "山茶花", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(!idx.exists(), "检索不该在盘上重建会话索引");
     }
 
     /// R-18：回合结束只补这一个会话（加账本、书房）；别的会话留给心跳；幂等；之后的全量更新结果和一次性全量一样。

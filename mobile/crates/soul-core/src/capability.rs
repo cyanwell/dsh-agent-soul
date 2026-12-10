@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "ask_user", "edit_file", "glob", "grep", "list_dir", "patch_file", "read_file", "read_file_range", "soul_autonomy",
+                "ask_user", "edit_file", "glob", "grep", "list_dir", "patch_file", "read_file", "read_file_range", "soul_autonomy", "soul_compact",
                 "soul_context", "soul_diagnose", "soul_echo_open", "soul_echo_search", "soul_echo_stats", "soul_file", "soul_frame",
                 "soul_guard", "soul_health", "soul_ledger", "soul_ledger_append", "soul_ledger_trace", "soul_persona", "soul_query",
                 "soul_recall", "soul_self", "soul_sessions", "soul_skill", "soul_waker", "todo_read", "todo_write", "tool_log_read",

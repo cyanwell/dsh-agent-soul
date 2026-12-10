@@ -113,7 +113,7 @@ pub const LAYERS: &[LayerSpec] = &[
             FailureMode { looks_like: "心跳长期没跑", check_id: "heartbeat" },
             FailureMode { looks_like: "时钟回拨或跳变", check_id: "clock" },
         ],
-        interface: Interface { tools: &["todo_write", "todo_read", "goal", "soul_context", "soul_autonomy"], events: &["heartbeat"], ui: &["设置页·心跳"] },
+        interface: Interface { tools: &["todo_write", "todo_read", "goal", "soul_context", "soul_autonomy", "soul_compact"], events: &["heartbeat"], ui: &["设置页·心跳"] },
     },
     LayerSpec {
         id: LayerId::Capability,

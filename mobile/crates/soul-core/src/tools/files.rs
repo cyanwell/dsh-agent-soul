@@ -457,6 +457,8 @@ pub(crate) mod tests {
             paths,
             ledger: Arc::new(std::sync::Mutex::new(ledger)),
             whole_read_only: false,
+            charter_judge: None,
+            post_turn: Default::default(),
         };
         (dir, env)
     }

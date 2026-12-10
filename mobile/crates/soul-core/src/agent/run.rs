@@ -68,6 +68,34 @@ pub const CONTEXT_TAIL_ALIGN: u64 = 40;
 /// 废轮（要自然结束时这一步仍停滞）每回合最多自动补走几次，防止死循环。
 pub const STALL_RETRY_MAX: u32 = 1;
 
+/// 水位压缩的防空压门槛（电脑端 v2.6.1 `context-manager.mjs` / `loop.mjs`，数值照抄）。
+/// 只管回合里的水位压缩；换模型缩窗、超长自愈、手动换气都不受它约束。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AntiEmptyCompaction {
+    /// ① 要压掉的那一段至少这么多 token（`DEFAULT_MIN_COMPACT_TOKENS` 2000；预算 < 16000 时取预算的 30% 和 2000 的较小值）。
+    pub min_compact: u64,
+    /// ② 提交前算出的净省至少这么多 token（`DEFAULT_MIN_SAVED_TOKENS` 1000；预算 < 16000 时取预算的 15% 和 1000 的较小值）。
+    pub min_net_saving: u64,
+    /// ③ 历史至少这么多 token 才触发：min(预算×45%, max(4000, 预算×15%))。
+    pub min_history: u64,
+}
+
+impl AntiEmptyCompaction {
+    /// ④ 同一回合两次水位压缩至少隔几步……
+    pub const MIN_STEP_GAP: u32 = 3;
+    /// ……或者这期间历史至少又涨了这么多 token。
+    pub const REGROW_TOKENS: u64 = 8000;
+
+    pub fn for_budget(budget: u64) -> Self {
+        let tiny = budget > 0 && budget < 16_000;
+        Self {
+            min_compact: if tiny { 2000.min(budget * 30 / 100) } else { 2000 },
+            min_net_saving: if tiny { 1000.min(budget * 15 / 100) } else { 1000 },
+            min_history: (budget * 45 / 100).min(4000.max(budget * 15 / 100)),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
     /// 0 表示不限（只受安全上限约束）。
@@ -157,7 +185,8 @@ impl Default for LoopConfig {
             turn_fold: true,
             process_guard: true,
             watermarks: Watermarks::default(),
-            budget_ratio: 0.80,
+            // 电脑端 v2.6.1 起 0.90（以前 0.80）；老配置的迁移在 soul-ffi harness.rs
+            budget_ratio: crate::agent::window::BUDGET_RATIO,
             checkpoint_model_fill: true,
             checkpoint_keep_relational: true,
             stall: StallConfig::default(),
@@ -755,6 +784,8 @@ impl AgentLoop {
         let mut thinking_key = String::new();
         // 上一步的预算：本步变小（中途换了窗口更小的模型）且估算已经超过它，就算「换模型缩窗」，强制压缩
         let mut prev_step_budget: Option<u64> = None;
+        // 防空压④：本回合上一次水位压缩在第几步、当时历史有多少 token
+        let mut last_watermark_compact: Option<(u32, u64)> = None;
 
         while acc.steps < step_cap {
             if cancel.is_cancelled() {
@@ -868,7 +899,18 @@ impl AgentLoop {
                     watermark_tried = true;
                     let calibrated = self.calibrator().refine_estimate(&calib_key, sid, raw_estimate, now_ms());
                     let shrunk = prev_step_budget.is_some_and(|p| budget < p) && calibrated >= budget;
-                    if (calibrated as f64 / budget as f64 >= cfg.compact_watermark || shrunk) && window.len() > cfg.keep_tail_frames {
+                    // 防空压（电脑端 v2.6.1，只管水位压缩；换模型缩窗照旧强压）：
+                    // ③ 历史本身太少不压——水位多半是固定前缀或热尾里的工具原文撑起来的，压了也省不下；
+                    // ④ 同一回合两次水位压缩至少隔 3 步，除非这期间历史又涨了 8000 以上
+                    let history_tokens: u64 = window.iter().map(crate::compact::frame_tokens).sum();
+                    let guard = AntiEmptyCompaction::for_budget(budget);
+                    let watermark_ok = calibrated as f64 / budget as f64 >= cfg.compact_watermark
+                        && history_tokens >= guard.min_history
+                        && last_watermark_compact.is_none_or(|(at_step, at_history)| {
+                            step.saturating_sub(at_step) >= AntiEmptyCompaction::MIN_STEP_GAP
+                                || history_tokens.saturating_sub(at_history) >= AntiEmptyCompaction::REGROW_TOKENS
+                        });
+                    if (watermark_ok || shrunk) && window.len() > cfg.keep_tail_frames {
                         let opts = CompactOptions {
                             reason: if shrunk { "model-switch" } else { "watermark" }.into(),
                             keep_tail_frames: cfg.keep_tail_frames,
@@ -878,6 +920,9 @@ impl AgentLoop {
                             timeline_token_budget: timeline_budget(window_tokens),
                             keep_relational: cfg.checkpoint_keep_relational,
                             model_fill: cfg.checkpoint_model_fill,
+                            // ①② 只给水位压缩
+                            min_compact_tokens: if shrunk { 0 } else { guard.min_compact },
+                            min_net_saving: if shrunk { 0 } else { guard.min_net_saving },
                             ..Default::default()
                         };
                         if self.auto_compact(sid, &opts, cancel).await {
@@ -887,6 +932,11 @@ impl AgentLoop {
                                 Ok(f) => f,
                                 Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
                             };
+                            // 冷却从压完这一刻算，历史的基数是压完以后的（同电脑端 lastAutoCompactStep / lastAutoCompactHistoryTokens）
+                            if !shrunk {
+                                let post: u64 = select_active_window(&frames).iter().map(crate::compact::frame_tokens).sum();
+                                last_watermark_compact = Some((step, post));
+                            }
                             continue 'attempt;
                         }
                     }

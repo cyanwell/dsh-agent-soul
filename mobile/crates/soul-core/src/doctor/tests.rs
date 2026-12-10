@@ -100,13 +100,60 @@ fn break_for(id: &str, f: &mut Fixture) {
             fs::write(root.join("events/errors.jsonl"), "{\"source\":\"lead-relay\",\"queueLine\":3,\"why\":\"解析不了\"}\n").unwrap();
         }
         "vital" => fs::remove_file(root.join("soul/30-状态/VITAL.md")).unwrap(),
+        // —— 记忆类（R-25）——
+        "compaction" => {
+            // 检查点缺 format、缺覆盖范围
+            let (s, sid) = session_with_frames(f, 4);
+            s.append(&sid, crate::session::FrameType::Summary, obj(serde_json::json!({"kind": "native-checkpoint", "text": "坏检查点"}))).unwrap();
+        }
+        "doorsign" => {
+            // 门牌和覆盖范围对不上，覆盖终点的原文不存在
+            let (s, sid) = session_with_frames(f, 4);
+            let cp = serde_json::json!({"kind": "native-checkpoint", "text": "检查点", "format": "native-checkpoint-v2", "coveredFromSeq": 1, "coveredToSeq": 99,
+                "ptr": format!("v4log:{sid}#seq=1-3"), "timelineState": {}});
+            s.append(&sid, crate::session::FrameType::Summary, obj(cp)).unwrap();
+        }
+        "anchor" => {
+            let req = crate::ledger::AppendRequest { entry_type: "fact".into(), text: "引用一行不存在的账本".into(), session_id: Some(ACTOR.into()), reference: Some("墨:999".into()), ..Default::default() };
+            f.ledger.append(req).unwrap();
+        }
+        "hot" => fs::write(root.join("hub/MEMORY.md"), "记".repeat(SELF_BUDGET_BYTES * 92 / 100 / 3)).unwrap(),
+        "identity" => {
+            // 世代号倒退：先第 2 代，再第 1 代
+            for g in ["第 2 代主导", "第 1 代主导"] {
+                let req = crate::ledger::AppendRequest { entry_type: "lead".into(), text: g.into(), session_id: Some(ACTOR.into()), reference: Some("墨:1".into()), by_user: true, ..Default::default() };
+                f.ledger.append(req).unwrap();
+            }
+        }
         other => panic!("检查项 {other} 没有坏样本"),
     }
 }
 
+const ACTOR: &str = "11111111-1111-4111-8111-111111111111";
+use crate::echo::self_asm::SELF_BUDGET_BYTES;
+
+fn obj(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    v.as_object().cloned().unwrap()
+}
+
+/// 建一个会话，写 n 帧普通对话（seq 1..=n）。
+fn session_with_frames(f: &Fixture, n: usize) -> (crate::session::SessionStore, String) {
+    let s = crate::session::SessionStore::new(f.paths.clone());
+    let sid = s.create(None).unwrap().id;
+    for i in 0..n {
+        s.append(&sid, crate::session::FrameType::User, obj(serde_json::json!({"text": format!("第 {i} 句")}))).unwrap();
+    }
+    (s, sid)
+}
+
+/// 深检项只在深检时跑（快检报 pending），坏样本要按它自己的模式判。
+fn mode_of(id: &str) -> Mode {
+    if REGISTRY.iter().any(|c| c.id == id && c.deep) { Mode::Deep } else { Mode::Fast }
+}
+
 const WITH_FIXTURES: &[&str] = &[
     "paths", "atomic", "install", "assets", "mo", "authority", "storage", "secrets", "net", "sessions", "sandbox", "loop", "clock", "index", "self", "heartbeat",
-    "events", "vital",
+    "events", "vital", "compaction", "doorsign", "anchor", "hot", "identity",
 ];
 
 /// SANDBOX 判据⑤「负结论也要写下来」：每个 error / warn 都带 evidence，并且有诊断（说了什么、意味着什么、在哪、怎么修）。
@@ -115,7 +162,7 @@ fn failures_carry_evidence() {
     for id in WITH_FIXTURES.iter().filter(|id| **id != "storage") {
         let mut f = good();
         break_for(id, &mut f);
-        let item = status_of(&f, id, Mode::Fast, None);
+        let item = status_of(&f, id, mode_of(id), None);
         assert_bad(&item);
         assert!(!item.evidence.is_empty(), "{id} 的 {:?} 没带证据：{}", item.status, item.detail);
         let d = diagnose(&item).unwrap_or_else(|| panic!("{id} 没有诊断"));
@@ -152,7 +199,7 @@ fn bad_fixtures_are_caught_with_evidence() {
     for id in WITH_FIXTURES.iter().filter(|id| **id != "storage") {
         let mut f = good();
         break_for(id, &mut f);
-        let item = status_of(&f, id, Mode::Fast, None);
+        let item = status_of(&f, id, mode_of(id), None);
         assert_bad(&item);
         if matches!(*id, "paths" | "assets" | "authority" | "atomic" | "install" | "mo" | "secrets" | "net") {
             assert!(!item.evidence.is_empty(), "{id} 的坏样本要带证据（负结论也要写下来）");
@@ -207,8 +254,9 @@ fn deep_check_rereads_ledger_from_disk() {
 fn unimplemented_checks_are_pending_not_ok() {
     let f = good();
     let report = run(&Context::new(&f.paths, Some(&f.ledger)), Mode::Fast);
-    let todo = REGISTRY.iter().filter(|c| c.run.is_none()).count() as u32;
-    assert_eq!(report.counts.pending, todo, "跳过不等于通过：未实现的都是 pending");
+    // 快检时：没实现的，加上已实现但只在深检跑的（doorsign、compaction），都是 pending
+    let todo = REGISTRY.iter().filter(|c| c.run.is_none() || c.deep).count() as u32;
+    assert_eq!(report.counts.pending, todo, "跳过不等于通过：未实现的、待深检的都是 pending");
     for c in report.checks.iter().filter(|c| c.status == Status::Pending) {
         assert!(!c.detail.is_empty());
     }

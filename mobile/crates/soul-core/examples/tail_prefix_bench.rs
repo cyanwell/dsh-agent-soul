@@ -201,7 +201,7 @@ async fn main() {
     let expected = script.len();
     let llm = Arc::new(ScriptedLlm::new(script));
     let turn = Arc::new(Mutex::new(1u32));
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default() });
     let lp = AgentLoop::new(
         sessions,
         llm.clone(),

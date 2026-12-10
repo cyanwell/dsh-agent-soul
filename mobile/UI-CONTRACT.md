@@ -62,7 +62,7 @@
 | `status(): EngineStatus` | 同步 | | 包含：只读状态、账本行数、当前主导、`onboardingDone`、`ledgerName`、`llm: LlmReadiness`、回合数、待处理中断数、收件箱未读数 |
 | `readOnlyState(): ReadOnlyState?` | 同步 | | 整体只读（`Whole`）优先，其次账本只读（`LedgerOnly`） |
 | `bootstrapReport(): BootstrapReport` | 同步 | | 首装报告 |
-| `capabilities(): CapabilityReport` | 同步 | | 能力清单，全部由探测推出，不可用时带原因 |
+| `capabilities(): CapabilityReport` | 同步 | | 能力清单，全部由探测推出，不可用时带原因。18 项：电脑端的 12 个 id，加手机端 6 项（keystore、notifications、background-turns、periodic-heartbeat、desktop-link、memory-sync，后两项按配对状态和同步模式推出）。界面按 id 取，遇到不认识的 id 照样显示名字和原因 |
 | `setAppVisible(visible)` | 同步 | | 前后台切换，由 `AgentSoulApp` 调 |
 | `noteUserActivity(sessionId)` | 同步 | | 用户在场信号（发消息时引擎自己会记） |
 | `reportPlatform(PlatformStatus)` | 同步 | | 通知权限、前台服务、周期任务是否排上，由 `WorkScheduler` 调 |
@@ -92,7 +92,7 @@
 
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
-| `listSessions(SessionFilter): List<SessionSummary>` | 同步 | | 按 `archived` 区分活动区和归档区 |
+| `listSessions(SessionFilter): List<SessionSummary>` | 同步 | | 按 `archived` 区分活动区和归档区。`SessionSummary.title`：建会话时给了标题就用它；没给的话，取第一条推得出标题的用户消息做自动标题（照电脑端 dev b5117e1：去掉代码、链接、开头的礼貌话，最多 22 字加「…」），读的时候推导，不写盘，老会话也有。用户发出第一句后刷新一次列表，就能看到标题；界面本地改的名字仍然优先 |
 | `createSession(title?): SessionSummary` | 同步 | 抛 | |
 | `frames(sessionId, beforeSeq?, limit): FramePage` | 同步 | 抛 | 翻页只读索引，不解码图片 |
 | `frameImage(sessionId, seq, index): FrameImage` | 同步 | 抛 | 按需取一张原图 |
@@ -216,7 +216,7 @@
 | `estimatedTokens` | 估算出的 token 数，口径见下面「水位口径」 |
 | `windowTokens`、`windowSource` | |
 | `budgetTokens` | 同 `ModelProfileView.budgetTokens` |
-| `usageRatio` | Double：`estimatedTokens / windowTokens`，上限 1.5 |
+| `usageRatio` | Double：`estimatedTokens / budgetTokens`，上限 1.5。分母是这一步的预算，不是窗口，和回合里触发压缩的水位同一把尺子（FFI 17 起，内核#A-03）；`level`、`canCompact` 都按它判 |
 | `level` | `ContextLevel`：`Ok` / `Warn` / `Alert` / `Emergency` |
 | `watermarkWarn`、`watermarkAlert`、`watermarkEmergency` | 默认 0.45 / 0.60 / 0.80，期 D 起可以在设置里改 |
 | `frameCount` | 参与估算的帧数 |
@@ -228,9 +228,14 @@
 
 - **窗口解析**：先看用户覆写，再看上游探测到的值（预留），再看内置预设，都没有就按默认 1,048,576。合法范围 2048..=10,000,000。和电脑端 `resolveEffectiveContextWindow` 相同。
 - **有效预算**：每一步按当前模型重算。
-  - 先算窗口预算：`窗口 × 0.80 − 输出预留 − 安全余量`。输出预留取 `min(窗口 × 35%, maxOutputTokens)`，安全余量取 `min(窗口 × 20%, 4096)`。结果不低于 `min(窗口 × 50%, 4096)`。
-  - 再和上下文上限 40,000 取较小值，得到 `budgetTokens`。这个上限对齐电脑端 `context.maxTokens` 的默认值，期 D 起可以在设置里改。
-  - 所以窗口不小于 64K 的模型，`budgetTokens` 都是 40,000；只有小窗口的本地模型才会更低。
+  - 先算窗口预算：`窗口 × 比例 − 输出预留 − 安全余量`，结果不低于 `min(窗口 × 50%, 4096)`。各项：
+    - 比例：默认 0.90，设置里的 `budgetRatio` 可改；
+    - 输出预留：`min(窗口 × 15%, maxOutputTokens, 16384)`，窗口 ≥ 512000 时把 16384 换成 32768；报不出 maxOutputTokens 时取 `min(窗口 × 15%, 4096)`；
+    - 安全余量：`min(窗口 × 20%, 4096)`。
+  - 再和上下文上限取较小值，得到 `budgetTokens`。上限默认 40,000；设置里的 `contextMaxTokens` 可以调高，填 0 就取消上限，只按窗口算。
+  - 所以默认配置下，窗口不小于 64K 的模型，`budgetTokens` 都是 40,000；只有小窗口的本地模型才会更低。
+  - FFI 17 后对齐电脑端 v2.6.1（使用者 12-10 拍板折中）：比例从 0.80 改成 0.90，输出预留从「窗口 35%」改成上面的封顶规则，这两项和电脑端一致；40,000 的默认上限手机端**保留**，电脑端已经改成默认不封顶。手机用户按 token 付费，默认不封顶风险太大。
+  - 老用户的 `config/harness.json`：比例和上限都还是旧默认（0.80 / 40000）时，按没改过处理，比例迁到 0.90，上限不动；和旧默认不一样的，照原样保留。新版本保存设置时会写上 `budgetRev: 2`，之后不再迁移。
 - **思考强度**：请求时依次取覆写的 `defaultReasoningEffort`、`selectModel` 选的挡位，和电脑端一致。
 - **图片门禁**：由 Rust 判定。
   - `supportsVision` 的来源依次是：覆写；预设声明收 image；按模型名推断（gpt-4o / 4.1 / 5、claude-3 / 4、gemini、qwen-vl、glm-4v）。都不满足就是否。
@@ -241,6 +246,10 @@
   - 换了供应商、模型或思考挡位就清空；新回合不带。
   - 只存在内存里，不落盘，不进导出。界面不用处理。
 - **水位口径**（同电脑端 `GET /api/context/vitals`）：从会话里最后一个 summary 帧起，到最后一帧，累加各帧 `text`、`args`、`content`、`message` 的估算 token。估算规则是 UTF-16 长度 ÷ 2.2，向上取整；期 B 换成分段估算加 usage 校准。
+  - FFI 17 起（对齐电脑端 v2.6.1 的修复）：分子再加上系统前缀，即人格、手册、索引三块，估算方法同回合的六槽位；分母从窗口改成 `budgetTokens`。
+  - 改之前除以窗口：1M 模型在回合里已经压缩了，肺活量只显示约 3%，「换气」按钮基本点不了。改了以后，肺活量和回合用同一把尺子：回合在 `compactWatermark`（默认 0.72）压缩，`Alert` 档（默认 0.60）就能手动换气。
+  - 每次现算，手动换气或改设置以后马上反映出来。
+  - 电脑端另外多给的 `source`、`historyTokens`、`systemPrefixTokens` 要加字段，列为 FFI 18 候选。
 - **刷新时机**：
   - 以下几个时间点各取一次：回合的 `onFinished` 之后、`selectModel` 之后、`setModelOverride` 和 `clearModelOverride` 之后、切换会话时。
   - 回合进行中可以在 `onUsage` 时取。它是同步方法，要在 IO 线程上调。
@@ -314,7 +323,7 @@
 | `compactWatermark` | 自动压缩的触发线，按「估算 ÷ 本步预算」算（0.72，0.30..=0.98） |
 | `compactRatio` | 每次压掉活跃窗口的比例（0.50，0.20..=0.85）。自动压缩和手动换气都用这个值 |
 | `keepTailFrames` | 压缩时原样保留的热尾帧数（12，2..=60） |
-| `contextMaxTokens` | 上下文上限，每一步的预算是 `min(它, 按模型窗口算的预算)`（40000，2000..=1000000） |
+| `contextMaxTokens` | 上下文上限，每一步的预算是 `min(它, 按模型窗口算的预算)`（40000，2000..=1000000；FFI 17 起填 0 表示取消上限、只按窗口算）。设置页取消上限或调高时，文案要写清楚：每次请求发出的上下文会变多，流量和费用会跟着上去，回复也可能变慢 |
 | `turnFold` | 过往回合的工具结果只留摘要和门牌，当前回合给原文（true） |
 | `processGuard` | 过程熔断：思考流里出现大段复读时当场掐断这一步（true） |
 
@@ -686,7 +695,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `SessionSummary` 加 `model: ModelSelection? = null`。
 - `HuanqiSettings` 新增字段（括号里是默认值和取值范围，超出范围报 `Invalid`，`field` 是字段名）：
   - `maxSteps`（120；0..=500，0 表示不封顶，但安全上限 500）、`loopRepeatLimit`（4，同现在内核的默认值；2..=50）、`parallelReadOnly`（true）；
-  - `budgetRatio`（0.80；0.40..=0.95）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
+  - `budgetRatio`（0.90；0.40..=0.95。对齐电脑端 v2.6.1，以前是 0.80，老配置的迁移见 §1.10「有效预算」）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
   - `checkpointModelFill`（true）、`checkpointKeepRelational`（true）：检查点让模型提炼；检查点保留陪伴 / 情绪事件，这些事件会随对话发给模型服务；
   - `stallDetect`（true）、`stallThreshold`（3；1..=50）、`containmentMin`（0.85；0.50..=0.99）：换气停滞检测。一步只有推理没有正文，或者推理在复述上一步，算一次停滞；连续到阈值就中断回合。回合要自然结束时这一步还停滞，判「废轮」，自动再走一步，不留空回复；
   - `recallEnabled`（true）、`recallMinScore`（0.60；0.34..=1.0）、`recallDwellTurns`（2；1..=10）、`recallCooldownTurns`（4；0..=50）：主动想起。每个用户回合的第 1 步，拿用户这句话查索引；话题连续停留够 `recallDwellTurns` 轮、最好的一条分数够 `recallMinScore`，就把这一条带门牌放进包尾。同一条在冷却轮数内不重复放。

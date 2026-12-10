@@ -269,7 +269,7 @@ fn memsync_pull_push_resume_origin_and_labels() {
         let sessions = Arc::new(soul_core::session::SessionStore::new(paths.clone()));
         soul_core::echo::ngram::update(&paths, &sessions).unwrap();
         let ro = Ledger::open_read_only(&paths.ledger_dir(), &paths.import_batches(), "测试只读副本").unwrap();
-        let env = ToolEnv { paths, sessions, ledger: Arc::new(Mutex::new(ro)), whole_read_only: true };
+        let env = ToolEnv { paths, sessions, ledger: Arc::new(Mutex::new(ro)), whole_read_only: true, charter_judge: None, post_turn: Default::default() };
         let (io, notes, cancel) = (soul_core::agent::io::NullIo, soul_core::agent::tail::NoteSink::default(), tokio_util::sync::CancellationToken::new());
         let ctx = ToolCtx { session_id: "s_0123456789abcdef", call_id: "c", env: &env, io: &io, notes: &notes, cancel: &cancel, approved: false };
         let reg = ToolRegistry::standard();

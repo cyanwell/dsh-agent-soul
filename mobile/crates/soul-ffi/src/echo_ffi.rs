@@ -325,7 +325,8 @@ fn parse_frame_ptr(ptr: &str) -> Option<(&str, u64)> {
 /// 会话标题和是否归档（一次检索里按会话缓存）。
 fn session_info(inner: &Inner, sid: &str) -> (Option<String>, bool) {
     match crate::p5::store_for(inner, sid) {
-        Some((store, archived)) => (store.header(sid).ok().and_then(|h| h.str_field("title").map(str::to_string)), archived),
+        // 标题和会话列表同一个规则：显式标题优先，没有就用自动标题
+        Some((store, archived)) => (store.title(sid).ok().flatten(), archived),
         None => (None, false),
     }
 }

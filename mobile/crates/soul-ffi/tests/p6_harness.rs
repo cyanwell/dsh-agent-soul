@@ -98,7 +98,7 @@ fn model_override_roundtrip() {
             "reasoningEfforts"
         );
         assert!(engine.model_profile("deepseek".into(), "deepseek-chat".into()).unwrap().user_override.is_none(), "整包拒绝：一项都没写进去");
-        // 写入：32K 小窗口 → 预算按窗口算（26214 − 2048 − 4096 = 20070）
+        // 写入：32K 小窗口 → 预算按窗口算（比例 0.90，电脑端 v2.6.1 起：29491 − 2048 − 4096 = 23347）
         let v = engine
             .set_model_override(ModelOverride {
                 context_window: Some(32_768),
@@ -108,7 +108,7 @@ fn model_override_roundtrip() {
                 ..blank("deepseek", "deepseek-chat")
             })
             .unwrap();
-        assert_eq!((v.context_window, v.window_source, v.max_output_tokens, v.budget_tokens), (32_768, WindowSource::User, 2048, 20_070));
+        assert_eq!((v.context_window, v.window_source, v.max_output_tokens, v.budget_tokens), (32_768, WindowSource::User, 2048, 23_347));
         assert!(v.supports_vision && v.supports_reasoning);
         assert_eq!(v.reasoning_efforts, ["high", "low"]);
         assert_eq!(v.user_override.as_ref().map(|o| o.provider.as_str()), Some("deepseek-official"));
@@ -171,9 +171,11 @@ fn reasoning_passback_and_context_vitals() {
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
     let sid = engine.create_session(Some("期 A".into())).unwrap().session_id;
 
-    // 还没说话：水位为 0、Ok
+    // 还没说话：只有系统前缀（人格、手册、索引，FFI 17 起算进分子，同回合的六槽位），水位很低、Ok
     let v = engine.context_vitals(sid.clone()).unwrap();
-    assert_eq!((v.estimated_tokens, v.level, v.can_compact, v.calibrated), (0, ContextLevel::Ok, false, false));
+    assert!(v.estimated_tokens > 0 && v.estimated_tokens < 4_000, "{v:?}");
+    assert_eq!((v.level, v.can_compact, v.calibrated), (ContextLevel::Ok, false, false));
+    let prefix = v.estimated_tokens;
     assert_eq!((v.window_tokens, v.window_source, v.budget_tokens), (1_048_576, WindowSource::Default, 40_000));
 
     engine.start_turn(sid.clone(), UserInput { text: "看目录".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
@@ -187,14 +189,16 @@ fn reasoning_passback_and_context_vitals() {
     assert_eq!((tc["reasoning_content"].as_str(), tc["tool_calls"][0]["id"].as_str()), (Some("先看看目录"), Some("c1")), "同一回合的下一步带回思考");
     assert_eq!(rc_count(&b[2]), 0, "新回合不带");
 
-    // 水位：有内容了；把窗口改小，占比按新窗口算，级别跟着水位线走
+    // 水位：有内容了；把窗口改小，预算跟着变小，占比按预算算（不是窗口，FFI 17 起和回合同一把尺子），级别跟着水位线走
     let v = engine.context_vitals(sid.clone()).unwrap();
-    assert!(v.estimated_tokens > 0 && v.frame_count >= 6, "{v:?}");
+    assert!(v.estimated_tokens > prefix && v.frame_count >= 6, "{v:?}");
+    assert!((v.usage_ratio - (v.estimated_tokens as f64 / v.budget_tokens as f64).min(1.5)).abs() < 1e-9, "{v:?}");
     let est = v.estimated_tokens;
     engine.set_model_override(ModelOverride { context_window: Some(2048), ..blank("mock-local", "mock-model") }).unwrap();
     let v = engine.context_vitals(sid.clone()).unwrap();
     assert_eq!((v.window_tokens, v.window_source, v.estimated_tokens), (2048, WindowSource::User, est));
-    assert!((v.usage_ratio - (est as f64 / 2048.0).min(1.5)).abs() < 1e-9);
+    assert!(v.budget_tokens < 2048, "预算按小窗口重算：{v:?}");
+    assert!((v.usage_ratio - (est as f64 / v.budget_tokens as f64).min(1.5)).abs() < 1e-9);
     let want = if v.usage_ratio >= 0.8 { ContextLevel::Emergency } else if v.usage_ratio >= 0.6 { ContextLevel::Alert } else if v.usage_ratio >= 0.45 { ContextLevel::Warn } else { ContextLevel::Ok };
     assert_eq!(v.level, want);
     assert_eq!(v.can_compact, matches!(want, ContextLevel::Alert | ContextLevel::Emergency));

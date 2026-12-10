@@ -94,7 +94,7 @@ pub(crate) fn harness_with(llm: ScriptedLlm, tools: ToolRegistry, providers: Vec
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None, post_turn: Default::default() });
     let llm = Arc::new(llm);
     let lp = AgentLoop::new(
         sessions,
@@ -512,7 +512,8 @@ async fn budget_follows_model_window() {
     assert_eq!(r.sample.unwrap().budget_tokens, 40_000, "没有模型信息：用上限");
     h.llm.set_profile(openai_profile("local/small", 8192, 8192));
     let r = h.lp.run(TurnInput::user(&h.sid, "b"), &io(&h), &CancellationToken::new()).await;
-    assert_eq!(r.sample.unwrap().budget_tokens, 4096, "8K 小窗口");
+    // 电脑端 v2.6.1 的算式：floor(8192 × 0.9) − 输出预留 min(15%, 8192, 16K) − 余量 min(20%, 4096) = 7372 − 1228 − 1638
+    assert_eq!(r.sample.unwrap().budget_tokens, 4506, "8K 小窗口");
     h.llm.set_profile(openai_profile("deepseek-official/deepseek-flash/", 1_048_576, 4096));
     let r = h.lp.run(TurnInput::user(&h.sid, "c"), &io(&h), &CancellationToken::new()).await;
     assert_eq!(r.sample.unwrap().budget_tokens, 40_000, "大窗口被上限封住");
@@ -831,7 +832,7 @@ fn loop_with(llm: Arc<dyn LlmBackend>, cfg: LoopConfig) -> (tempfile::TempDir, A
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default() });
     let lp = AgentLoop::new(
         sessions,
         llm,
@@ -1233,7 +1234,7 @@ async fn budget_ratio_and_checkpoint_switches() {
     assert_eq!(r.sample.unwrap().budget_tokens, 8192, "floor(32768 × 0.5) − 4096 − 4096");
     let h = harness_with(ScriptedLlm::new([Script::text("一")]), ToolRegistry::standard(), vec![], LoopConfig { max_tokens: 0, ..Default::default() }, false);
     let r = h.lp.run(TurnInput::user(&h.sid, "a"), &io(&h), &CancellationToken::new()).await;
-    assert_eq!(r.sample.unwrap().budget_tokens, effective_budget_with(DEFAULT_WINDOW, DEFAULT_MAX_OUTPUT, 0, 0.8));
+    assert_eq!(r.sample.unwrap().budget_tokens, effective_budget_with(DEFAULT_WINDOW, DEFAULT_MAX_OUTPUT, 0, crate::agent::window::BUDGET_RATIO));
     let cfg = LoopConfig { max_tokens: 2000, keep_tail_frames: 2, checkpoint_model_fill: false, ..Default::default() };
     let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
     fill_history(&h, 4, 900).await;

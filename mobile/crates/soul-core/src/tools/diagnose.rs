@@ -108,7 +108,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::new(d.path().join("data"), d.path().join("cache")).unwrap();
         let ledger = Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
-        let env = ToolEnv { sessions: Arc::new(SessionStore::new(paths.clone())), paths, ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false };
+        let env = ToolEnv { sessions: Arc::new(SessionStore::new(paths.clone())), paths, ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None, post_turn: Default::default() };
         (d, env)
     }
 

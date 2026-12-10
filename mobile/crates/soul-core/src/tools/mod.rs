@@ -12,9 +12,10 @@
 //! - 回取与检索：`tool_log_read`（工具原文分页 / grep）、`soul_frame`（帧与范围门牌）、`soul_echo_open`、`soul_echo_search`、
 //!   `soul_recall`（带前后帧、含尾帧）、`soul_query`（账本 + 会话 + 书房，多词 AND）、`soul_file`（书房）、`soul_echo_stats`；
 //! - 自省：`soul_health`、`soul_self`、`soul_persona`、`soul_context`、`soul_sessions`、`soul_autonomy`、`soul_diagnose`、`soul_skill`；
-//! - 事件层：`soul_guard`（宪章闸，只跑规则层）、`soul_waker`（收件箱四视图；写判定还没有底层接口）。
+//! - 事件层：`soul_guard`（宪章闸；配了判官才跑模糊层）、`soul_waker`（收件箱四视图；写判定还没有底层接口）；
+//! - 上下文：`soul_compact`（规则版压缩当前会话，登记在 [`post_turn`]，回合结束后由运行时执行）。
 //!
-//! 不做或暂缓的（理由见 `android-port/parity/完整性-内核.md` 的 T 块）：`soul_compact`（要在回合循环里加延后执行的钩子）、
+//! 不做或暂缓的（理由见 `android-port/parity/完整性-内核.md` 的 T 块）：
 //! `soul_echo_graph` / `soul_echo_pulse`（要先建结构图）、`report_to_lead`、`web_fetch`、`run_shell`。
 
 pub mod ask;
@@ -25,11 +26,13 @@ pub mod files;
 pub mod frame;
 pub mod introspect;
 pub mod patch;
+pub mod post_turn;
 pub mod query;
 pub mod recall;
 pub mod sessions;
 pub mod skills;
 pub mod soul;
+pub mod soul_compact;
 pub mod soul_self;
 pub mod todo;
 pub mod tool_log;
@@ -82,6 +85,11 @@ pub struct ToolEnv {
     pub ledger: Arc<Mutex<Ledger>>,
     /// 整体只读（拿不到单写锁）。
     pub whole_read_only: bool,
+    /// 宪章闸模糊层的 LLM 判官（`soul_guard` 用）。`None` 表示没配：模糊层不跑，需要判断的一律 ask，不静默 pass。
+    /// soul-ffi 用当前供应商实现（`p4.rs` 的 `LlmJudge`）。
+    pub charter_judge: Option<Arc<dyn crate::events::charter::CharterJudge>>,
+    /// 回合结束后要做的事（`soul_compact` 登记的压缩）。运行时（soul-ffi）在回合收尾时按会话取走执行，见 [`post_turn`]。
+    pub post_turn: post_turn::PostTurnQueue,
 }
 
 impl ToolEnv {
@@ -163,6 +171,7 @@ impl ToolRegistry {
         r.register(Arc::new(workspace::WorkspaceStatus));
         r.register(Arc::new(diagnose::SoulDiagnose));
         r.register(Arc::new(soul_self::SoulSelf));
+        r.register(Arc::new(soul_compact::SoulCompact));
         r.register(Arc::new(skills::SoulSkill));
         r.register(Arc::new(frame::SoulFrame));
         r.register(Arc::new(frame::SoulEchoOpen));

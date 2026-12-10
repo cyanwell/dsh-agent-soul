@@ -392,6 +392,43 @@ fn plan_skips_and_not_found() {
     assert_eq!((o.covered_from_seq, o.covered_to_seq, o.tail_start_seq, o.kept_tail_frames), (Some(2), Some(3), Some(4), 3));
 }
 
+/// 防空压①②（电脑端 v2.6.1）：要压的段太小报 low-savings，净省太少报 low-net-saving；两种都一个字节不写
+/// （不追加 summary / event，不写 sidecar）。门槛为 0 时照常压。
+#[test]
+fn anti_empty_compaction_skips_without_writing() {
+    let (_d, paths) = store();
+    let s = SessionStore::new(paths.clone());
+    write_frames(&paths, SID, &frames_a());
+    let before = s.load(SID).unwrap().len();
+    let sidecar = s.dir(SID).unwrap().join(threads::SIDECAR_FILE);
+    let base = opts("watermark", 4, 0.8);
+
+    let o = compact_session_rules(&s, SID, &CompactOptions { min_compact_tokens: u64::MAX, ..base.clone() }, NOW_A).unwrap();
+    assert_eq!((o.compacted, o.reason.as_str()), (false, "low-savings"));
+    let o = compact_session_rules(&s, SID, &CompactOptions { min_net_saving: u64::MAX, ..base.clone() }, NOW_A).unwrap();
+    assert_eq!((o.compacted, o.reason.as_str()), (false, "low-net-saving"));
+    assert!(o.after_tokens > 0 && o.before_tokens > 0, "{o:?}");
+    assert_eq!(s.load(SID).unwrap().len(), before, "没追加任何帧");
+    assert!(!sidecar.exists(), "没写 sidecar");
+
+    // 门槛为 0：照常压
+    assert!(compact_session_rules(&s, SID, &base, NOW_A).unwrap().compacted);
+}
+
+/// 防空压门槛的数值同电脑端：预算 < 16000 时按比例收小。
+#[test]
+fn anti_empty_thresholds_follow_budget() {
+    use crate::agent::run::AntiEmptyCompaction as G;
+    let g = |b: u64| {
+        let x = G::for_budget(b);
+        (x.min_compact, x.min_net_saving, x.min_history)
+    };
+    assert_eq!(g(40_000), (2000, 1000, 6000));
+    assert_eq!(g(200_000), (2000, 1000, 30_000));
+    assert_eq!(g(10_000), (2000, 1000, 4000));
+    assert_eq!(g(5_000), (1500, 750, 2250));
+}
+
 /// 手机端旧的 summary 帧（没有 format）：折成一条 L2「历史承接」事件。
 #[test]
 fn legacy_checkpoint_becomes_l2_row() {

@@ -21,6 +21,7 @@ use crate::ledger::Ledger;
 use crate::paths::Paths;
 use crate::skeleton::{DIRS, EMPTY_FILES, TEMPLATES};
 
+pub mod memory;
 pub mod p4;
 pub use p4::{Diagnosis, diagnose};
 
@@ -165,14 +166,15 @@ pub const REGISTRY: &[CheckDef] = &[
     CheckDef { id: "sandbox", label: "工具沙盒", deep: false, phase: "P3", run: Some(p4::check_sandbox) },
     CheckDef { id: "loop", label: "绕圈与空转（换气）", deep: false, phase: "P3", run: Some(p4::check_loop) },
     CheckDef { id: "clock", label: "时钟", deep: false, phase: "P4", run: Some(p4::check_clock) },
-    todo("doorsign", "门牌：压缩后的回取链", true, "P6"),
-    todo("compaction", "压缩产物结构", true, "P6"),
+    // 记忆类（内核#R-25，FFI 17 之后）：见 memory.rs
+    CheckDef { id: "doorsign", label: "门牌：压缩后的回取链", deep: true, phase: "P5", run: Some(memory::check_doorsign) },
+    CheckDef { id: "compaction", label: "压缩产物结构", deep: true, phase: "P5", run: Some(memory::check_compaction) },
     CheckDef { id: "index", label: "检索索引", deep: false, phase: "P4", run: Some(p4::check_index) },
     CheckDef { id: "self", label: "SELF 推送层", deep: false, phase: "P4", run: Some(p4::check_self) },
     CheckDef { id: "heartbeat", label: "心跳", deep: false, phase: "P4", run: Some(p4::check_heartbeat) },
-    todo("hot", "热记忆上限", false, "P5"),
-    todo("identity", "身份判据（lead 代次）", false, "P5"),
-    todo("anchor", "门牌可回取", false, "P5"),
+    CheckDef { id: "hot", label: "热记忆上限", deep: false, phase: "P5", run: Some(memory::check_hot) },
+    CheckDef { id: "identity", label: "身份判据（lead 代次）", deep: false, phase: "P5", run: Some(memory::check_identity) },
+    CheckDef { id: "anchor", label: "门牌可回取", deep: false, phase: "P5", run: Some(memory::check_anchor) },
     CheckDef { id: "events", label: "事件层", deep: false, phase: "P4", run: Some(p4::check_events) },
     CheckDef { id: "vital", label: "预算与水位", deep: false, phase: "P4", run: Some(p4::check_vital) },
     todo("archive", "档案门面", false, "P5"),

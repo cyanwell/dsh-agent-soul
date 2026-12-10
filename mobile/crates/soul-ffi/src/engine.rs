@@ -492,6 +492,10 @@ impl SoulEngine {
             sessions: sessions.clone(),
             ledger: ledger.clone(),
             whole_read_only: whole_read_only.is_some(),
+            // soul_guard 的模糊层：一律接上。没配好模型时判官自己报 LLM_UNCONFIGURED（不发请求），
+            // 用户之后配好模型不用重开引擎
+            charter_judge: Some(Arc::new(crate::p4::LlmJudge { llm: llm.clone() })),
+            post_turn: Default::default(),
         });
         let agent = Arc::new(AgentLoop::new(
             sessions.clone(),

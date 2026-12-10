@@ -100,6 +100,7 @@ pub struct ContextVitals {
     /// 本进程里这个模型用真实 usage 校准过（期 B 起）；校准过时 `estimated_tokens` 已乘上校准因子。
     pub calibrated: bool,
     /// level ≥ Alert：肺活量微条上的「换气」按钮可点（`compact_session`）。
+    /// `estimated_tokens` 含历史和系统前缀；`usage_ratio` = 估算 / `budget_tokens`（不是 / 窗口），和回合的水位同一把尺子。
     pub can_compact: bool,
 }
 
@@ -190,7 +191,13 @@ impl SoulEngine {
         self.model_profile(provider, model)
     }
 
-    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17；口径同电脑端 `GET /api/context/vitals`）。
+    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17）。
+    ///
+    /// 和回合用同一把尺子（电脑端 v2.6.1 `/api/context/vitals` 的修复，内核#A-03）：
+    /// - 分子 = 最后一个检查点起的历史 + 系统前缀（① persona ② manual ③ index，估算同回合的六槽位），乘本进程的校准因子；
+    /// - 分母 = 这一步的预算（`budgetRatio`、上下文上限都算进去），不再是模型窗口；水位档、`canCompact` 都按这个比例判。
+    /// 以前除以窗口：1M 模型在回合里已经压缩了，肺活量却只显示约 3%，「换气」按钮基本点不了。
+    /// 每次现算（读当前的帧和当前的系统提示），手动换气、改设置后马上反映出来。
     pub fn context_vitals(&self, session_id: String) -> Result<ContextVitals, SoulError> {
         self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
@@ -200,6 +207,12 @@ impl SoulEngine {
         let (p, m) = self.inner.llm.model_for(Some(&session_id));
         let (e, _) = self.inner.llm.effective(&p, &m)?;
         let mut usage = window_usage(&frames);
+        // 系统前缀：和回合里六槽位的 ①②③ 同一个估算
+        let prompt = self.inner.agent.prompt();
+        let manual = self.inner.agent.manual();
+        let est = |s: &str| soul_core::agent::context::estimate_tokens(soul_core::agent::runtime_tail::js_trim(s));
+        let prefix_tokens = est(&prompt.persona) + est(&manual) + est(&prompt.index);
+        usage.estimated_tokens += prefix_tokens;
         // 期 B：这个模型在本进程里用真实 usage 校准过，就把估算乘上校准因子
         let factor = self.inner.agent.calibration(&self.inner.llm.step_profile_for(Some(&session_id)).key);
         if let Some(f) = factor {
@@ -207,11 +220,12 @@ impl SoulEngine {
         }
         let cfg = self.inner.agent.config();
         let wm = cfg.watermarks;
-        let ratio = usage_ratio(usage.estimated_tokens, e.context_window);
+        let budget_tokens = budget_of(&e, cfg.max_tokens, cfg.budget_ratio);
+        let ratio = usage_ratio(usage.estimated_tokens, budget_tokens);
         let level = wm.level(ratio);
         Ok(ContextVitals {
             session_id,
-            budget_tokens: budget_of(&e, cfg.max_tokens, cfg.budget_ratio),
+            budget_tokens,
             provider: e.provider,
             model: e.model,
             estimated_tokens: usage.estimated_tokens,
@@ -273,9 +287,10 @@ impl From<soul_core::compact::CompactOutcome> for CompactReport {
 }
 
 /// 换气期间占住这个会话（不开新回合、不归档删除），结束时（含被取消）放开。
-struct CompactingGuard {
-    inner: std::sync::Arc<crate::engine::Inner>,
-    sid: String,
+/// 回合后的规则压缩（`turns::run_post_turn`，soul_compact 登记的）也用它。
+pub(crate) struct CompactingGuard {
+    pub(crate) inner: std::sync::Arc<crate::engine::Inner>,
+    pub(crate) sid: String,
 }
 
 impl Drop for CompactingGuard {
@@ -371,8 +386,8 @@ pub struct HuanqiSettings {
     /// 只读工具同批并发（true）。
     #[uniffi(default = true)]
     pub parallel_read_only: bool,
-    /// 每步预算的窗口比例（0.80；0.40..=0.95）。
-    #[uniffi(default = 0.8)]
+    /// 每步预算的窗口比例（0.90，电脑端 v2.6.1 起；以前 0.80；0.40..=0.95）。
+    #[uniffi(default = 0.9)]
     pub budget_ratio: f64,
     /// 回合内自动压缩时让模型提炼检查点（true）。
     #[uniffi(default = true)]
@@ -504,23 +519,45 @@ fn settings_file(paths: &soul_core::paths::Paths) -> std::path::PathBuf {
     paths.config().join("harness.json")
 }
 
+/// `harness.json` 里的预算口径版本键（不进 `HuanqiSettings`，只在文件里）。
+/// 2 = 比例默认 0.90 的口径（电脑端 v2.6.1，12-10）。保存设置时写上；没有这个键的是旧文件。
+const BUDGET_REV_KEY: &str = "budgetRev";
+const BUDGET_REV: u64 = 2;
+
+/// 旧文件迁移（使用者 12-10 拍板）：没有 `budgetRev` 的文件里，`budgetRatio` 正好是旧默认 0.80、
+/// 上下文上限也还是旧默认 40000（或没写），说明用户没动过这两项，比例迁到新默认 0.90，上限保持 40000。
+/// 和旧默认不一样的，说明用户手动改过，照原样保留。迁移只在读时做，下次保存设置时写上 `budgetRev`，之后不再迁移。
+fn migrate_budget(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    if obj.contains_key(BUDGET_REV_KEY) {
+        return;
+    }
+    let ratio_is_old_default = obj.get("budgetRatio").and_then(serde_json::Value::as_f64).is_some_and(|r| (r - soul_core::agent::window::LEGACY_BUDGET_RATIO).abs() < 1e-9);
+    let cap_is_old_default = obj.get("contextMaxTokens").is_none_or(|v| v.as_u64() == Some(soul_core::agent::window::DEFAULT_CONTEXT_CAP));
+    if ratio_is_old_default && cap_is_old_default {
+        obj.insert("budgetRatio".into(), serde_json::json!(soul_core::agent::window::BUDGET_RATIO));
+        log::info!("harness.json：预算比例是旧默认 0.80、上限没改过，按新默认 0.90 算（下次保存设置时写定）");
+    }
+}
+
 /// 把 `harness.json` 的内容宽松地读成设置：
 /// - 老文件没有的键用默认值；
 /// - 整份合法就整份用；
 /// - 不然逐个键试：类型不对、越界、和已收下的键冲突（如水位线顺序）的键回落默认值，其余照用；
 /// - 不是 JSON 对象就整份用默认值。
 fn settings_from_json(bytes: &[u8]) -> HuanqiSettings {
-    let value: serde_json::Value = match serde_json::from_slice(bytes) {
+    let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("harness.json 解析不了（{e}），按默认值");
             return HuanqiSettings::default();
         }
     };
-    let Some(obj) = value.as_object() else {
+    let Some(obj) = value.as_object_mut() else {
         log::warn!("harness.json 不是对象，按默认值");
         return HuanqiSettings::default();
     };
+    migrate_budget(obj);
+    let obj = obj.clone();
     if let Ok(s) = serde_json::from_value::<HuanqiSettings>(value.clone())
         && validate_settings(&s).is_ok()
     {
@@ -620,7 +657,12 @@ impl SoulEngine {
         self.inner.alive()?;
         self.inner.writable()?;
         validate_settings(&settings)?;
-        let mut bytes = serde_json::to_vec_pretty(&settings).map_err(|e| SoulError::internal(e.to_string()))?;
+        // 写上预算口径版本：之后读这个文件不再做旧默认迁移（用户这次显式存的 0.80 就是 0.80）
+        let mut doc = serde_json::to_value(&settings).map_err(|e| SoulError::internal(e.to_string()))?;
+        if let Some(o) = doc.as_object_mut() {
+            o.insert(BUDGET_REV_KEY.into(), serde_json::json!(BUDGET_REV));
+        }
+        let mut bytes = serde_json::to_vec_pretty(&doc).map_err(|e| SoulError::internal(e.to_string()))?;
         bytes.push(b'\n');
         let path = settings_file(&self.inner.paths);
         if let Some(dir) = path.parent() {
@@ -689,5 +731,30 @@ impl SoulEngine {
             total_chars: total,
             next_offset: (end < total).then_some(end),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ratio_cap(json: &str) -> (f64, u64) {
+        let s = settings_from_json(json.as_bytes());
+        (s.budget_ratio, s.context_max_tokens)
+    }
+
+    /// 预算口径迁移（使用者 12-10 拍板的折中方案）：旧文件里比例和上限都还是旧默认（0.80 / 40000）才迁到 0.90，上限不动；
+    /// 用户改过的照原样；保存过新口径（带 budgetRev）的不再迁移；没写比例的老文件直接用新默认。
+    #[test]
+    fn budget_migration_only_touches_untouched_defaults() {
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.8,"contextMaxTokens":40000}"#), (0.9, 40_000), "两项都是旧默认：迁移");
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.8}"#), (0.9, 40_000), "上限没写：也算没改过");
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.8,"contextMaxTokens":60000}"#), (0.8, 60_000), "上限改过：照原样");
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.8,"contextMaxTokens":0}"#), (0.8, 0), "取消了上限：照原样");
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.85,"contextMaxTokens":40000}"#), (0.85, 40_000), "比例改过：照原样");
+        assert_eq!(ratio_cap(r#"{"budgetRatio":0.8,"contextMaxTokens":40000,"budgetRev":2}"#), (0.8, 40_000), "新口径下显式存的 0.80");
+        assert_eq!(ratio_cap(r#"{"keepTailFrames":6}"#), (0.9, 40_000), "FFI 17 之前的老文件没有比例：新默认");
+        assert_eq!(HuanqiSettings::default().budget_ratio, 0.9);
+        assert_eq!(HuanqiSettings::default().context_max_tokens, 40_000, "手机端默认仍封顶 40000");
     }
 }

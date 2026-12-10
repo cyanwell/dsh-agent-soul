@@ -51,6 +51,12 @@ pub struct CompactOptions {
     pub model_fill: bool,
     /// 模型填写的硬超时（0 按 25000，最少 1000）。
     pub timeout_ms: u64,
+    /// 防空压①（电脑端 v2.6.1 `planNativeCompaction`）：要压掉的那一段不到这么多 token 就不压（`low-savings`），
+    /// 也不调模型填写。0 表示不限。只有回合里的水位压缩才给（手动换气、换模型、超长自愈都是 0）。
+    pub min_compact_tokens: u64,
+    /// 防空压②（电脑端 v2.6.1 `commitNativeCompaction`）：算出检查点以后净省不到这么多 token 就不提交（`low-net-saving`），
+    /// sidecar、summary、event 一个都不写。0 表示不限。
+    pub min_net_saving: u64,
 }
 
 impl Default for CompactOptions {
@@ -65,6 +71,8 @@ impl Default for CompactOptions {
             keep_relational: true,
             model_fill: true,
             timeout_ms: 25_000,
+            min_compact_tokens: 0,
+            min_net_saving: 0,
         }
     }
 }
@@ -74,7 +82,8 @@ pub trait CheckpointFiller: Send + Sync {
     fn fill<'a>(&'a self, messages: Vec<serde_json::Value>, max_tokens: u32) -> BoxFuture<'a, Result<String, String>>;
 }
 
-/// 压缩结果。没压时 `compacted = false`，`reason` 是跳过原因（`below-min-frames` / `no-safe-cut-point`）。
+/// 压缩结果。没压时 `compacted = false`，`reason` 是跳过原因（`below-min-frames` / `no-safe-cut-point`，
+/// 以及防空压的 `low-savings` / `low-net-saving`）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompactOutcome {
     pub compacted: bool,
@@ -129,7 +138,33 @@ fn skeleton_for(store: &SessionStore, plan: &commit::Plan<'_>, raw: &[&Frame], o
 fn finish(store: &SessionStore, plan: &commit::Plan<'_>, sk: &timeline::Skeleton, opts: &CompactOptions, now_ms: i64) -> io::Result<CompactOutcome> {
     let ts = timeline::finalize(sk, opts.timeline_token_budget);
     let text = timeline::render(&ts);
+    // 防空压②：净省太少就不提交，一个字节都不写
+    if opts.min_net_saving > 0 {
+        let after_tokens = estimate_segmented_tokens(&text) + plan.tail_tokens;
+        let saved = plan.before_tokens.saturating_sub(after_tokens);
+        if saved < opts.min_net_saving {
+            return Ok(CompactOutcome {
+                reason: "low-net-saving".into(),
+                kept_tail_frames: plan.tail_kept().len() as u32,
+                before_tokens: plan.before_tokens,
+                after_tokens,
+                ..CompactOutcome::default()
+            });
+        }
+    }
     commit::commit(store, plan, &text, &ts, &sk.working_thread_state, now_ms)
+}
+
+/// 防空压①：要压掉的那一段太小就不压（在骨架和模型填写之前判，省一次模型调用）。
+fn low_savings(plan: &commit::Plan<'_>, opts: &CompactOptions) -> Option<CompactOutcome> {
+    let compact_tokens = plan.before_tokens.saturating_sub(plan.tail_tokens);
+    (opts.min_compact_tokens > 0 && compact_tokens < opts.min_compact_tokens).then(|| CompactOutcome {
+        reason: "low-savings".into(),
+        kept_tail_frames: plan.tail_kept().len() as u32,
+        before_tokens: plan.before_tokens,
+        after_tokens: plan.before_tokens,
+        ..CompactOutcome::default()
+    })
 }
 
 /// 同步纯规则版（不调模型）。`now_ms` 是「现在」（测试注入，保证确定性）。
@@ -141,6 +176,9 @@ pub fn compact_session_rules(store: &SessionStore, sid: &str, opts: &CompactOpti
         commit::Planned::Skip(o) => return Ok(o),
         commit::Planned::Ready(p) => p,
     };
+    if let Some(o) = low_savings(&plan, opts) {
+        return Ok(o);
+    }
     let now = now_ms as i64;
     let sk = skeleton_for(store, &plan, &raw, opts, now)?;
     finish(store, &plan, &sk, opts, now)
@@ -155,6 +193,9 @@ pub async fn compact_session(store: &SessionStore, sid: &str, opts: &CompactOpti
         commit::Planned::Skip(o) => return Ok(o),
         commit::Planned::Ready(p) => p,
     };
+    if let Some(o) = low_savings(&plan, opts) {
+        return Ok(o);
+    }
     let now = now_ms as i64;
     let mut sk = skeleton_for(store, &plan, &raw, opts, now)?;
     if opts.model_fill
