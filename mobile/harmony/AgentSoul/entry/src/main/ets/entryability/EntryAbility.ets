@@ -17,6 +17,7 @@ import {
 } from '../engine/EngineHolder';
 import { FAKE_SCENARIO_KEY, FAKE_SCENARIO_STATIC, FakeEngine, parseFakeScenario } from '../engine/FakeEngine';
 import { mapError, openLiveEngine } from '../engine/LiveEngine';
+import { platformForeground, startPlatform, stopPlatform } from '../common/platform/Platform';
 
 /// 系统明暗写进 AppStorage('isDark')，界面按它选默认主题（深色 Abyssal / 浅色 Celadon）。
 function isDarkMode(mode: ConfigurationConstant.ColorMode | undefined): boolean {
@@ -100,6 +101,8 @@ export default class EntryAbility extends UIAbility {
     setOpenRetry(() => bootEngine(ctx, spec));
     bootEngine(ctx, spec).then(() => {
       this.booted = true;
+      // 提示音、系统通知、定时心跳、平台事实（common/platform/Platform.ets）
+      startPlatform(ctx);
       windowStage.loadContent('pages/Index', (err) => {
         if (err.code) {
           console.error(`AgentSoul 页面没加载出来：${err.code} ${err.message}`);
@@ -122,6 +125,7 @@ export default class EntryAbility extends UIAbility {
     e.setAppVisible(true);
     beat(HeartbeatKind.Foreground);
     e.refreshEvents();
+    platformForeground();
   }
 
   /// 退到后台：告诉引擎人不在（自主判定用）。
@@ -135,6 +139,7 @@ export default class EntryAbility extends UIAbility {
 
   /// 退出：停掉引擎事件循环。
   onDestroy(): void {
+    stopPlatform();
     shutdownEngine();
   }
 }

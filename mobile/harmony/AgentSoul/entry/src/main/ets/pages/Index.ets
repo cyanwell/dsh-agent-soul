@@ -1,13 +1,19 @@
-// 唯一的页面：首启没做 → 向导；做了 → 底栏三页。引擎打不开 → 说明原因，不悄悄用假数据。
+// 唯一的页面：首启没做 → 向导；做了 → 底栏四页（MainTabs）。引擎打不开 → 说明原因，不悄悄用假数据。
+// 只读告警横幅常驻顶部（G02）：主界面的在 MainTabs 里（带「去心跳体检」），首启向导时在这里。
 import { describeError } from '../engine/EngineApi';
 import { engineOpenError, getEngine, retryOpen } from '../engine/EngineHolder';
 import { TITLES_KEY } from '../common/SessionTitles';
 import { Palette, paletteFor } from '../common/Theme';
+import { reportFacts } from '../common/platform/PlatformFacts';
+import { NOTIFY_ASKED_KEY } from '../common/platform/SystemNotice';
 import { MainTabs } from '../view/MainTabs';
 import { OnboardingView } from '../view/OnboardingView';
+import { ReadOnlyBanner } from '../view/Widgets';
 
 // 会话的本地改名落盘（同安卓 SessionPrefs）
 PersistentStorage.persistProp(TITLES_KEY, '{}');
+// 自动申请过通知权限没有：只自动申请一次，用户拒了不反复弹（设置页还能手动申请）
+PersistentStorage.persistProp(NOTIFY_ASKED_KEY, false);
 
 @Entry
 @Component
@@ -47,6 +53,8 @@ struct Index {
     this.retrying = false;
     this.startupError = err;
     if (err.length === 0) {
+      // 新装上的引擎还没收到平台事实（通知权限、周期任务……）：补报一次
+      reportFacts();
       await this.refresh();
     }
   }
@@ -85,11 +93,16 @@ struct Index {
           .height(48)
           .margin({ top: 160 })
       } else if (!this.onboardingDone) {
-        OnboardingView({
-          onDone: () => {
-            this.refresh();
-          }
-        })
+        ReadOnlyBanner()
+        Column() {
+          OnboardingView({
+            onDone: () => {
+              this.refresh();
+            }
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
       } else {
         MainTabs()
       }
