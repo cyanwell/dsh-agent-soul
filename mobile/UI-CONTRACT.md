@@ -641,7 +641,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `surfaces: List<EchoSurface> = []`，取值 `Sessions` / `Ledger` / `Docs`，空表示全部；
   - `sessionId: String? = null`，给了就只查这个会话；
   - `mode: SearchMode = All`。`All` 要求每个词都命中，`Any` 是部分命中（≥ 0.34）也算；
-  - `since: String? = null`、`until: String? = null`，ISO 8601；书房没有时间，不受过滤；
+  - `since: String? = null`、`until: String? = null`：RFC 3339，可以带时区偏移或写 `Z`，例如 `2026-12-02T10:22:33+08:00`，比较前统一换算成 UTC；也认纯日期 `YYYY-MM-DD`，`since` 取当天本地 0 点，`until` 取当天本地 24 点，不含 24 点本身。解析不了报 `Invalid`，`field` 是 `since` 或 `until`。书房没有时间，不受过滤；
   - `kinds: List<String> = []`，按帧类型或账本类型过滤，如 `user`、`assistant`、`fact`；
   - `limit: UInt = 50`，取值 1..=200；
   - `fresh: Boolean = true`，也查还没进索引的最新几帧。
@@ -673,9 +673,10 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `huanqiHistory(limit: UInt): List<HuanqiRecord>` | 挂起 | — | 最近的换气 / 压缩 / 熔断记录，跨会话按时间倒序 |
 
 - `UserInput` 加 `maxSteps: UInt? = null`：本回合的步数上限，不填就用设置里的 `maxSteps`。
+  - 取值 0..=500。0 表示不封顶，安全上限 500，和设置里的 0 一样，也就是电脑端的「∞ 无限」；大于 500 报 `Invalid(field = maxSteps)`。
 - `continueTurn`：
   - 在会话末尾落一条用户帧「请继续完成上一轮没做完的工作。」，带 `continue: true`，再开一个用户回合；
-  - 步数上限默认 80，同电脑端的「继续执行（+80 步）」；
+  - 步数上限不传时是 80，同电脑端的「继续执行（+80 步）」；传值时取值规则同 `UserInput.maxSteps`，0 表示不封顶；
   - 会话里有回合在跑报 `Busy(TURN_ACTIVE)`。
 - 会话级模型：
   - 存在会话目录里，跟着会话归档、删除；
