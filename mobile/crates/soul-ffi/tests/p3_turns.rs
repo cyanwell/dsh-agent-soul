@@ -356,6 +356,37 @@ fn memory_recall_pushed_over_ffi() {
     assert!(frames.iter().all(|f| !f.text.contains("主动想起")), "包尾不落盘");
 }
 
+/// R-18：回合结束后马上做一次增量索引，不扫尾帧（fresh = false）也能搜到这一轮说的话；不等心跳。
+#[test]
+fn turn_end_indexes_the_session() {
+    let w = world(|_, _| mock::sse_text(&["记下了"]));
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("检索暗号 翡翠钟楼"), o).unwrap();
+    rec.finished();
+    let q = || soul_ffi::echo_ffi::EchoQuery {
+        query: "翡翠钟楼".into(),
+        surfaces: vec![],
+        session_id: None,
+        mode: soul_ffi::echo_ffi::SearchMode::All,
+        since: None,
+        until: None,
+        kinds: vec![],
+        limit: 10,
+        fresh: false,
+    };
+    // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = w._rt.block_on(w.engine.echo_search(q())).unwrap();
+        if r.hits.iter().any(|h| h.session_id.as_deref() == Some(w.sid.as_str()) && h.kind == "user") {
+            assert!(r.indexed_units > 0 && r.index_updated_at.is_some(), "{r:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "回合结束 5 秒后索引里还没有这一轮的话：{r:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// 翻页、按需取图、账本用会话身份写。
 #[test]
 fn sessions_paging_and_ledger_actor() {

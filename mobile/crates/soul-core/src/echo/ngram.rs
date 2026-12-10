@@ -535,27 +535,64 @@ fn update_locked(paths: &Paths, sessions: &SessionStore) -> io::Result<UpdateRep
     loop {
         let mut wrote = false;
         for sid in &sids {
-            let key = format!("session-{sid}");
-            let cur = meta.sources.get(&key).cloned().unwrap_or_default();
-            if let Some(w) = plan_session(paths, sessions, sid, &cur)? {
-                report.units_added += w.shard.units.saturating_sub(cur.shards.iter().find(|s| s.name == w.shard.name).map(|s| s.units).unwrap_or(0));
-                commit(paths, &mut meta, w)?;
-                report.shards_written += 1;
-                wrote = true;
-            }
+            wrote |= step_session(paths, sessions, sid, &mut meta, &mut report)?;
         }
-        let cur = meta.sources.get(LEDGER_SOURCE).cloned().unwrap_or_default();
-        if let Some(w) = plan_ledger(paths, &cur)? {
-            commit(paths, &mut meta, w)?;
-            report.shards_written += 1;
-            wrote = true;
+        wrote |= step_shared(paths, &mut meta, &mut report)?;
+        if !wrote {
+            break;
         }
-        let cur = meta.sources.get(DOCS_SOURCE).cloned().unwrap_or_default();
-        if let Some(w) = plan_docs(paths, &cur) {
-            commit(paths, &mut meta, w)?;
-            report.shards_written += 1;
-            wrote = true;
+    }
+    if !index_root(paths).join(META_FILE).exists() {
+        save_meta(paths, &meta)?;
+    }
+    Ok(report)
+}
+
+/// 一个会话来源往前推一个分片；有写就返回 true。
+fn step_session(paths: &Paths, sessions: &SessionStore, sid: &str, meta: &mut Meta, report: &mut UpdateReport) -> io::Result<bool> {
+    let key = format!("session-{sid}");
+    let cur = meta.sources.get(&key).cloned().unwrap_or_default();
+    let Some(w) = plan_session(paths, sessions, sid, &cur)? else { return Ok(false) };
+    report.units_added += w.shard.units.saturating_sub(cur.shards.iter().find(|s| s.name == w.shard.name).map(|s| s.units).unwrap_or(0));
+    commit(paths, meta, w)?;
+    report.shards_written += 1;
+    Ok(true)
+}
+
+/// 账本和书房两个来源各往前推一步；有写就返回 true。
+fn step_shared(paths: &Paths, meta: &mut Meta, report: &mut UpdateReport) -> io::Result<bool> {
+    let mut wrote = false;
+    let cur = meta.sources.get(LEDGER_SOURCE).cloned().unwrap_or_default();
+    if let Some(w) = plan_ledger(paths, &cur)? {
+        commit(paths, meta, w)?;
+        report.shards_written += 1;
+        wrote = true;
+    }
+    let cur = meta.sources.get(DOCS_SOURCE).cloned().unwrap_or_default();
+    if let Some(w) = plan_docs(paths, &cur) {
+        commit(paths, meta, w)?;
+        report.shards_written += 1;
+        wrote = true;
+    }
+    Ok(wrote)
+}
+
+/// 回合结束时的增量（R-18）：只补这一个会话，加上账本和书房，刚说过的话下一轮就在索引里，
+/// 不用等心跳。已删来源的清理和分片核对仍留给心跳 S2 的 [`update`]。
+/// 和 [`update`] 共用同一把写锁；幂等，没有新东西就什么都不写。会话已经不在活动区（删了或归档了）就只补账本和书房。
+pub fn update_session(paths: &Paths, sessions: &SessionStore, sid: &str) -> io::Result<UpdateReport> {
+    let lock = write_lock(paths);
+    let _g = hold(&lock);
+    let mut report = UpdateReport::default();
+    let mut meta = load_meta(paths);
+    settle_receipts(paths, &meta, &mut report)?;
+    let live = crate::session::frame::is_session_id(sid) && sessions.exists(sid);
+    loop {
+        let mut wrote = false;
+        if live {
+            wrote |= step_session(paths, sessions, sid, &mut meta, &mut report)?;
         }
+        wrote |= step_shared(paths, &mut meta, &mut report)?;
         if !wrote {
             break;
         }
@@ -965,6 +1002,30 @@ mod tests {
         rebuild_all(&w.paths, &w.sessions).unwrap();
         assert_eq!(snapshot(&w.paths), after);
         assert!(forget_session(&w.paths, "../x").is_err(), "会话 id 要校验");
+    }
+
+    /// R-18：回合结束只补这一个会话（加账本、书房）；别的会话留给心跳；幂等；之后的全量更新结果和一次性全量一样。
+    #[test]
+    fn update_session_indexes_only_that_session() {
+        let mut w = w();
+        let a = w.sessions.create(None).unwrap().id;
+        let b = w.sessions.create(None).unwrap().id;
+        say(&w, &a, FrameType::User, "回合里刚说的：琥珀色的灯");
+        say(&w, &b, FrameType::User, "另一个会话：琥珀色的窗");
+        fact(&mut w, "账本也记了琥珀");
+        let r = update_session(&w.paths, &w.sessions, &a).unwrap();
+        assert!(r.shards_written >= 2, "{r:?}");
+        let ptrs = search(&w.paths, "琥珀", 50).unwrap().into_iter().map(|h| h.ptr).collect::<Vec<_>>();
+        assert!(ptrs.contains(&format!("v4log:{a}#seq=1")) && ptrs.iter().any(|p| p.starts_with("墨:")), "{ptrs:?}");
+        assert!(!ptrs.iter().any(|p| p.contains(&b)), "别的会话不在这次增量里：{ptrs:?}");
+        assert_eq!(update_session(&w.paths, &w.sessions, &a).unwrap().shards_written, 0, "幂等");
+        // 会话不在了：只补账本和书房，不报错
+        assert_eq!(update_session(&w.paths, &w.sessions, "s_0123456789abcdef").unwrap().shards_written, 0);
+        // 再跑全量：补上 b，结果和从头重建一样
+        update(&w.paths, &w.sessions).unwrap();
+        let inc = fs::read(index_root(&w.paths).join(META_FILE)).unwrap();
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        assert_eq!(inc, fs::read(index_root(&w.paths).join(META_FILE)).unwrap());
     }
 
     #[test]

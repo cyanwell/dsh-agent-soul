@@ -259,6 +259,8 @@ impl SoulEngine {
         let (agent, turns, samples, cache) = (inner.agent.clone(), inner.turns.clone(), inner.samples.clone(), inner.pending_cache.clone());
         // 用量记账（FFI 17）：这个回合里发出的模型请求都记在这个会话、回合、发起方名下
         let req_ctx = crate::usage::RequestCtx::new(inner, sid, &turn_id, origin_view);
+        // 回合结束后的增量索引（R-18）：整体只读时不写
+        let index_after = (inner.whole_read_only.is_none()).then(|| (inner.paths.clone(), inner.sessions.clone()));
         let task = core.clone();
         let sid = sid.to_string();
         inner.rt().spawn(async move {
@@ -292,6 +294,18 @@ impl SoulEngine {
             lock(&cache).take();
             task.finish(outcome, steps, error);
             flusher.abort();
+            // R-18：刚说过的话（连同这一轮写的账本、书房）马上进 2-gram 索引，不等心跳 S2。
+            // 放在 on_finished 之后，不拖慢界面；和心跳共用索引写锁，失败只记日志（下一次心跳会补上）。
+            if let Some((paths, sessions)) = index_after {
+                let sid_ix = sid.clone();
+                let r = tokio::task::spawn_blocking(move || soul_core::echo::ngram::update_session(&paths, &sessions, &sid_ix)).await;
+                match r {
+                    Ok(Ok(rep)) if rep.shards_written > 0 => log::debug!("回合结束增量索引：写 {} 个分片，新增 {} 个单元", rep.shards_written, rep.units_added),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => log::warn!("回合结束增量索引失败（下一次心跳会补上）：{e}"),
+                    Err(e) => log::warn!("回合结束增量索引任务异常结束：{e}"),
+                }
+            }
         });
         Ok(TurnHandle::new(core))
     }
