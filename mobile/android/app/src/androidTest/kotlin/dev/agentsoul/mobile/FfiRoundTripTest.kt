@@ -66,7 +66,7 @@ class FfiRoundTripTest {
     fun syncCallInfoAndInstallMarker() {
         assertTrue(engine.debugPing().startsWith("pong"))
         val info = engine.info()
-        assertEquals(15u, info.ffiApiVersion)
+        assertEquals(16u, info.ffiApiVersion)
         assertEquals("0.33.0", info.uniffiVersion)
         assertTrue(info.components.any { it.slot == "atomic-write" && it.implementation.endsWith("atomic_write") })
         assertTrue(info.components.any { it.slot == "tls" && it.implementation.endsWith("tls_selftest") })

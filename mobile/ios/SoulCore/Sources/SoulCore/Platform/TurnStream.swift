@@ -1,17 +1,7 @@
 import Foundation
 
-/// 回合里的一个事件：`TurnObserver` 回调的 Swift 表示。
-public enum TurnEvent {
-    case state(TurnState)
-    case text(TextChunk)
-    case reasoning(TextChunk)
-    case tool(ToolEvent)
-    case askUser(AskUserRequest)
-    case approval(ApprovalRequest)
-    case usage(UsageView)
-    /// 恰好一次，而且是最后一个。
-    case finished(TurnSummary)
-}
+// 事件类型直接用生成的 `TurnEvent`（FFI 16，UI-CONTRACT §1.16）：和鸿蒙的拉取队列同一套枚举，
+// 每个 case 带 turnId，例如 `.text(turnId:chunk:)`、`.finished(turnId:summary:)`。
 
 /// 一个回合在界面上的状态，全部由回调归约得到（对应安卓的 `TurnUiState`）。
 public struct TurnSnapshot {
@@ -47,7 +37,7 @@ public enum TurnStreamError: Error, Equatable {
 /// let stream = TurnStream()
 /// let handle = try engine.startTurn(sessionId: id, input: input, observer: stream)
 /// for await event in stream.events {
-///     if case .text(let chunk) = event { append(chunk.text) }
+///     if case .text(_, let chunk) = event { append(chunk.text) }
 /// }
 /// // 或者只等结果：let summary = try await stream.finished(timeout: 120)
 /// ```
@@ -132,7 +122,7 @@ public final class TurnStream: TurnObserver, @unchecked Sendable {
     // MARK: - TurnObserver
 
     public func onState(turnId: String, state: TurnState) throws {
-        reduce(.state(state)) { s in
+        reduce(.state(turnId: turnId, state: state)) { s in
             s.turnId = turnId
             s.state = state
             // 离开等待态说明已经回答 / 批准过了：弹窗收起
@@ -142,7 +132,7 @@ public final class TurnStream: TurnObserver, @unchecked Sendable {
     }
 
     public func onText(turnId: String, chunk: TextChunk) throws {
-        reduce(.text(chunk)) { s in
+        reduce(.text(turnId: turnId, chunk: chunk)) { s in
             let seq = Int64(clamping: chunk.seq)
             s.turnId = turnId
             s.text += chunk.text
@@ -153,11 +143,11 @@ public final class TurnStream: TurnObserver, @unchecked Sendable {
     }
 
     public func onReasoning(turnId: String, chunk: TextChunk) throws {
-        reduce(.reasoning(chunk)) { s in s.reasoning += chunk.text }
+        reduce(.reasoning(turnId: turnId, chunk: chunk)) { s in s.reasoning += chunk.text }
     }
 
     public func onTool(turnId: String, event: ToolEvent) throws {
-        reduce(.tool(event)) { s in
+        reduce(.tool(turnId: turnId, event: event)) { s in
             if let i = s.tools.firstIndex(where: { $0.callId == event.callId }) {
                 s.tools[i] = event
             } else {
@@ -167,19 +157,19 @@ public final class TurnStream: TurnObserver, @unchecked Sendable {
     }
 
     public func onAskUser(turnId: String, request: AskUserRequest) throws {
-        reduce(.askUser(request)) { s in s.pendingAsk = request }
+        reduce(.askUser(turnId: turnId, request: request)) { s in s.pendingAsk = request }
     }
 
     public func onApproval(turnId: String, request: ApprovalRequest) throws {
-        reduce(.approval(request)) { s in s.pendingApproval = request }
+        reduce(.approval(turnId: turnId, request: request)) { s in s.pendingApproval = request }
     }
 
     public func onUsage(turnId: String, usage: UsageView) throws {
-        reduce(.usage(usage)) { s in s.usage = usage }
+        reduce(.usage(turnId: turnId, usage: usage)) { s in s.usage = usage }
     }
 
     public func onFinished(turnId: String, summary: TurnSummary) throws {
-        reduce(.finished(summary)) { s in
+        reduce(.finished(turnId: turnId, summary: summary)) { s in
             s.turnId = turnId
             s.finished = summary
             s.pendingAsk = nil

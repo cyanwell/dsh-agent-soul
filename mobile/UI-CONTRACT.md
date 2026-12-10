@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 15`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 16`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -11,9 +11,11 @@
   - 13 新增：§1.13 连接电脑（局域网配对，预留远程）。
   - 14 新增：§1.14 反馈 / 提 Issue（脱敏后的预填链接）。
   - 15 新增：§1.15 记忆同步与独立，`LedgerEntryView.origin`。
+  - 16 新增：§1.16 拉取式事件队列（`TurnEventQueue`、`EngineEventQueue`）与内存密钥加密器 `memoryKeyCipher`，给鸿蒙 NEXT 用。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
-- 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个。
+- 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
+  FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -554,6 +556,66 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - 同步进来的条目在 `LedgerEntryView` 里 `imported = true`。新增字段 `origin: String?`，值为「来自 <电脑名>」，`legacyLine` 是电脑端的原始行号。
 - 灵魂检索过往记忆（`soul_echo_search`）命中这类条目时，结果里也带「来自 <电脑名>」和原始门牌 `墨@<电脑名>:<row>`，不会被当成本机自己写的。
 
+### 1.16 拉取式事件队列与内存密钥加密器（FFI 16）
+
+**为什么要有**：鸿蒙 NEXT 的 ArkTS 只有一个 JS 线程。Rust 在 tokio 线程上同步调 JS 实现的回调（`TurnObserver`、`EngineEvents`，回合里读 key 时的 `SecretCipher`）会直接失败。这一节的三样东西都是 **Rust 实现的**，交给引擎时不经过 JS，App 改成主动拉取。它们和平台无关，iOS、安卓也能用；那两端照旧用回调也可以。
+
+**内存密钥加密器**
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `memoryKeyCipher(dataKey: ByteArray): SecretCipher`（顶层函数） | 同步 | 抛 | 返回一个 Rust 实现的 `SecretCipher`，直接交给 `SoulEngine.open`。`dataKey` 必须正好 32 字节，否则报 `Invalid(code = CIPHER_KEY_LENGTH, field = dataKey)` |
+
+- 算法是 AES-256-GCM（ring）。密文格式和安卓、iOS 的加密器一样：`0x01 | nonce(12 字节) | 密文 | 认证标签(16 字节)`。
+- `alias` 作为附加认证数据：用一个别名加密的密文，换个别名解不开。
+- 解不开（数据密钥换过、密文被改动、格式不对）报 `CipherError.Failed`。引擎据此把 key 标成「需要重新输入」，和别的平台一致。
+- 密钥只在内存里，释放时清零。App 负责保管：首次运行随机生成 32 字节，用 HUKS 包好存起来，每次启动解开后传进来。
+
+**回合事件队列 `TurnEventQueue`**：一个回合一个队列。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `TurnEventQueue()` | 同步 | — | 新建一个空队列 |
+| `observer(): TurnObserver` | 同步 | — | 交给 `startTurn` / `attachObserver` / `resolveInterrupted` / `debugDemoTurn`。返回的观察者把每个回调按到达顺序放进这个队列 |
+| `nextBatch(maxItems: UInt, waitMs: ULong): List<TurnEvent>` | 挂起 | — | 队列里有事件就立即取走最多 `maxItems` 条（取值 1..=256，传 0 按 1）；没有就等，直到有事件或 `waitMs` 到了（上限 60000），超时返回空列表。回合已经结束而且全部取完时，立即返回空列表 |
+| `isFinished(): Boolean` | 同步 | — | 已经收到 `Finished`（不管取没取走） |
+| `droppedAfterFinish(): ULong` | 同步 | — | `Finished` 之后又来、被丢掉的事件数。合同要求恒为 0，用来自检 |
+
+- `TurnEvent` 的 8 个变体和 `TurnObserver` 的 8 个方法一一对应，字段就是方法参数：
+  - `State(turnId, state: TurnState)`
+  - `Text(turnId, chunk: TextChunk)`
+  - `Reasoning(turnId, chunk: TextChunk)`
+  - `Tool(turnId, event: ToolEvent)`
+  - `AskUser(turnId, request: AskUserRequest)`
+  - `Approval(turnId, request: ApprovalRequest)`
+  - `Usage(turnId, usage: UsageView)`
+  - `Finished(turnId, summary: TurnSummary)`
+- 保证：
+  - 事件按到达顺序排队，不丢，不限容量（一个回合是有限的）；
+  - `Finished` 一定是最后一条，之后再来的事件直接丢掉并计数；
+  - 几个调用方同时 `nextBatch` 时，各自拿到的事件不重复。
+- 用法：循环调 `nextBatch(64, 1000)`，处理完拿到的事件，直到某一批里出现 `Finished`。`waitMs` 用来让拉取循环定期醒来检查「用户离开了页面」这类条件，不是回合的超时。
+
+**引擎事件队列 `EngineEventQueue`**：一个引擎一个队列。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `EngineEventQueue()` | 同步 | — | 新建一个空队列 |
+| `events(): EngineEvents` | 同步 | — | 传给 `SoulEngine.open(config, cipher, events)` |
+| `nextBatch(maxItems: UInt, waitMs: ULong): List<EngineEvent>` | 挂起 | — | 同上。引擎事件没有结束，空列表只表示这段时间里没有事件 |
+| `dropped(): ULong` | 同步 | — | 因为队列满而丢掉的事件数 |
+
+- `EngineEvent` 的 7 个变体和 `EngineEvents` 的 7 个方法一一对应：
+  - `TurnStarted(brief: TurnBrief)`
+  - `TurnFinished(turnId, outcome: TurnOutcome)`
+  - `Doctor(report: DoctorReport)`
+  - `Heartbeat(outcome: HeartbeatOutcome)`
+  - `InboxChanged(unread: UInt)`
+  - `ReadOnly(state: ReadOnlyState?)`
+  - `Attention(item: AttentionItem)`
+  - 变体名用 `Doctor` 而不是 `DoctorReport`：Kotlin 的 sealed class 里，同名的嵌套类会遮住同名的记录类型。
+- 容量 256，满了丢最旧的，和安卓 `EngineEventsBridge` 的 `DROP_OLDEST` 同一个思路。界面要的「当前状态」（只读、在跑的回合）以对应的同步方法为准：`readOnlyState()`、`activeTurns()`。
+
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。
@@ -565,6 +627,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `EngineEvents`（7 个）：`onTurnStarted`、`onTurnFinished`、`onDoctorReport`、`onHeartbeat`、`onInboxChanged`、`onReadOnly`、`onAttention`
 - `TurnObserver`（8 个）：`onState`、`onText`、`onReasoning`、`onTool`、`onAskUser`、`onApproval`、`onUsage`、`onFinished`
 - `SecretCipher`（2 个）：`encrypt`、`decrypt`（由 `KeystoreCipher` 实现）
+- FFI 16 起，这三个接口也有 Rust 实现：`memoryKeyCipher`、`TurnEventQueue.observer()`、`EngineEventQueue.events()`，见 §1.16。
 
 回调约定：
 - 回调都在引擎专用的分发线程 `soul-ui-dispatch` 上按先后顺序执行。

@@ -32,6 +32,7 @@ pub mod notify;
 pub mod p4;
 pub mod p5;
 pub mod providers;
+pub mod pull;
 pub mod turn;
 pub mod turns;
 pub mod types;
@@ -43,6 +44,7 @@ pub use feedback::{FeedbackCategory, FeedbackDraft, FeedbackInput};
 pub use link::{LinkCheck, LinkItem, LinkKind, LinkRecent, LinkSendResult, LinkStatus, LinkTarget};
 pub use memsync::{MemorySyncMode, MemorySyncPreview, MemorySyncReport, MemorySyncStatus, SyncSample, SyncSide, SyncSkip};
 pub use harness::{CompactReport, ContextLevel, ContextVitals, HuanqiSettings, ModelOverride, ModelProfileView, ToolLogSlice, VitalsView, WindowSource};
+pub use pull::{EngineEvent, EngineEventQueue, TurnEvent, TurnEventQueue, memory_key_cipher};
 pub use turn::TurnHandle;
 pub use types::*;
 
@@ -60,7 +62,8 @@ pub use types::*;
 /// 连接电脑：局域网配对（`link_status`、`link_pair`、`link_check`、`link_recent`、`link_send`、`link_unpair`）为 13；
 /// 反馈 / 提 Issue（`feedback_draft`）为 14；
 /// 记忆同步与独立（`memory_sync_status`、`set_memory_sync_mode`、`memory_sync_reset_peer`、`memory_sync_preview`、
-/// `memory_sync_run`，`LedgerEntryView.origin`）为 15。
-pub const FFI_API_VERSION: u32 = 15;
+/// `memory_sync_run`，`LedgerEntryView.origin`）为 15；
+/// 拉取式事件队列与内存密钥加密器（`memory_key_cipher`、`TurnEventQueue`、`EngineEventQueue`，给鸿蒙 NEXT 用）为 16。
+pub const FFI_API_VERSION: u32 = 16;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";
