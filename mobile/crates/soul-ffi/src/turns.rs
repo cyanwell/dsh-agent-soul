@@ -337,7 +337,8 @@ pub(crate) async fn run_post_turn(inner: &Arc<Inner>, sid: &str) {
 /// 执行已经取出来的回合后动作（见 [`run_post_turn`]）。整体只读时什么都不做。
 pub(crate) async fn run_post_turn_actions(inner: &Arc<Inner>, sid: &str, actions: Vec<soul_core::tools::post_turn::PostTurn>) {
     use soul_core::tools::post_turn::{PostTurn, compact_options};
-    if inner.whole_read_only.is_some() {
+    // 整体只读、或者引擎已经 shutdown（同一个数据根可能已经被新引擎打开）：只清不做
+    if inner.whole_read_only.is_some() || inner.is_closed() {
         return;
     }
     for action in actions {
