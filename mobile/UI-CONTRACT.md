@@ -363,7 +363,8 @@
 **类型补充**：`HuanqiSettings` 的 `keepTailFrames` 是 UInt，`contextMaxTokens` 是 ULong，其余比例和水位都是 Double，开关是 Boolean。`VitalsView` 里的 `sessions`、`archivedSessions`、`activeTurns` 和三个体检计数是 UInt，`uptimeSecs` 是 ULong。
 
 **设置窗里不适用、没有放出来的项**
-- `stallThreshold`、`containmentMin`、退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主。
+- 退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主（内核#H-30，K5）。
+- 更正：`stallThreshold`、`containmentMin` 原来也列在这一条里，判错了。电脑端的换气停滞检测挂在原生回合循环上，不是只看外部宿主（内核#H-14）。FFI 17 起放进设置，见 §1.17 B。
 - `autoPatrolMinutes`：在手机上由心跳承担。
 - `echoLive.*`、`index.*`、`hmm.*`、`ledger.enabled`、`aurabot.engine`：依赖桌面常驻进程或 QQ 通道。
 - 理由见《功能差距》§8。
