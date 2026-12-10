@@ -627,6 +627,14 @@ pub struct ToolTraceEntry {
 }
 
 /// 原生流式对话 & 完全体 Harness 工作台状态
+/// 通用对话输入框右侧“插件快捷开关槽”条目（由宿主根据已装表现/交互类插件同步填入）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickTogglePlugin {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+
 pub struct ChatPanelState {
     pub initialized: bool,
 
@@ -735,6 +743,7 @@ pub struct ChatPanelState {
     // 图片对话（异步非阻塞剪贴板读图 + 有界 LRU 纹理缓存 + 统一点击关闭灯箱）
     pub pending_images: Vec<PendingImage>,
     pub preview_lightbox: Option<ImageLightbox>,
+    pub quick_toggle_plugins: Vec<QuickTogglePlugin>,
     clip_watch_armed: bool,
     clip_busy: bool,
     clip_tx: mpsc::Sender<ClipboardJobResult>,
@@ -841,6 +850,7 @@ impl Default for ChatPanelState {
             last_emotion_analyzed_len: 0,
             pending_images: Vec::new(),
             preview_lightbox: None,
+            quick_toggle_plugins: Vec::new(),
             clip_watch_armed: false,
             clip_busy: false,
             clip_tx,
@@ -6822,6 +6832,23 @@ fn render_chat_input_dock(
                 .clicked()
                 {
                     state.request_clipboard_image_async(ui.ctx(), false);
+                }
+
+                // 通用“插件快捷开关槽”：已装可快捷切换的插件直接在此一键开关
+                for plugin in &mut state.quick_toggle_plugins {
+                    let tip = if plugin.active {
+                        format!("点击停用插件「{}」", plugin.label)
+                    } else {
+                        format!("点击启用插件「{}」", plugin.label)
+                    };
+                    if mini_chip_button(ui, &plugin.label, plugin.active, tp.accent_primary)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        plugin.active = !plugin.active;
+                        let action = if plugin.active { "enable" } else { "disable" };
+                        api.plugin_action(plugin.id.clone(), action.to_string());
+                    }
                 }
             });
         });
