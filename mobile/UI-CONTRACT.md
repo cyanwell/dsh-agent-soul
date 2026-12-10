@@ -953,6 +953,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `RemoteLoadResult { reset: Boolean, items: UInt }`：`reset` 表示这次发过 `onReset`，`items` 是这次回放触到的时间线项数。
   - 对方没声明 `loadSession`、但声明了 `resume`：改发 `session/resume`，只接回会话、不回放历史，返回 `items = 0`。两个都没声明时报 `Gate(ACP_UNSUPPORTED)`：这样的 agent 只能看本次连接里开的会话。
   - 会话不存在报 `NotFound`。同一个会话已经有一次载入在进行，报 `Busy(REMOTE_BUSY)`。
+  - 规范要求载入时带 `cwd`：引擎用这次连接里 `remoteSessions`、`remoteNewSession` 见过的这个会话的 `cwd`，没见过就用 `defaultCwd`，都没有报 `Invalid(REMOTE_CWD_REQUIRED, sessionId)`，界面先调一次 `remoteSessions` 再载入。
 
 #### C. 回合
 
