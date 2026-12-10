@@ -368,7 +368,8 @@ test('v1.5.0 [3]: migration v11 accepts verified legacy pre-sanitization digest 
 
     const res = migrate(db);
     assert.equal(res.current, SCHEMA_VERSION);
-    assert.deepEqual(res.applied.map((a) => a.version), [12, 13, 14]);
+    const expectedFrom12 = MIGRATIONS.filter((m) => m.version >= 12).map((m) => m.version);
+    assert.deepEqual(res.applied.map((a) => a.version), expectedFrom12);
 
     // Subsequent migrate() is a clean no-op
     const res2 = migrate(db);

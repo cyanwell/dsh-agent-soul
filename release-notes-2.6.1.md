@@ -68,17 +68,44 @@
   - `src/tools/registry.mjs` 补齐 `DEFAULT_DIGEST` 安全兜底、入库 `test/fixtures/npm-plugin/`、根治 `hpa-sandbox` worker 句柄泄漏挂死、修复 `server.mjs` `/tool-outputs` 凭据脱敏透传回退、`core-entry.mjs` 补齐 `--help`/`--version` 秒退、`migrate-tiered-storage.mjs` 封堵空样本门禁；
   - `tools/ui-design-gate.mjs` 零蚂蚁字红线扩展至 Web 与插件 UI 全站并彻底清零 258 处 `< 11px`。
 
+### 7. 整体信息架构（IA）重塑、热加载插件一键开面板、P3R 战术双栏舞台与图脉冲止噪
+- **7 大正交主域（桌面端 ↔ Web 端 100% 同名同构）**：
+  - 顶栏统一收拢为 **`对话` · `灵境` · `记忆` · `团队` · `AuraBot` · `插件` · `设置`**；
+  - 彻底废除对话左栏底部杂乱的 6 键「扩展工作台 Hub」（释放垂直空间还给会话列表），正式将 `AuraBot` 从「事件」扶正、将 `插件` 晋升一级主域（同步消灭 Web 端 `/plugins` 零入口孤岛），收拢原 `认知`/`体征`/`委员会` 重影；
+  - 桌面端顶栏右侧彻底瘦身：移除 11 主题圆点托盘与重复「主题中心」按钮，合为一颗「当前主题胶囊」（左键直达主题中心、右键快切主题）。
+- **热加载插件卡片全量打通「一键打开面板」**：
+  - 后端支持顶层 `ui`/`panelUrl`、路由自动探测 `/api/p/<id>/ui`、`aurabot` 适配插件自动映射，并为本机同源插件 HTML 面板自动幂等注入鉴权 Token（不再写操作 401）；
+  - 桌面端与 Web 端插件卡片均提供主按钮「打开面板」（原生视图 / 社区 Web 面板），纯无 UI 后台插件提供「查看路由/工具」行内详情抽屉。
+- **P3R 18×4K 壁纸速切 · 主机级黄金双栏舞台（桌面端 + Web 双端）**：
+  - 合并去重原重复 3 遍的 P3R 壁纸画廊为唯一单屏双栏舞台：左 28% 九角色紧凑战术列表 + 顶栏 `16:9 总攻击风 | 2:3 负空间立绘` 双风切换 + 右 72% `LIVE STAGE PREVIEW` 高清实时预览（负空间竖图原生纯色无缝铺底、绝不切头）+ `↑↓ 选人 · Tab 切风 · Enter 应用` 快捷键。
+- **ECHO 图脉冲线索（Graph Pulse / HMM）4 层止噪根治**：
+  - 修复切词垃圾碎片与高频开发泛词黑名单，接入 `content_class='dialogue'` + 生产大库动态 DF 截断与 IDF 加权 + 克隆去重 + 逆度惩罚，斩断 2-hop 回声自激，增设独立有效词数 $\ge 2$ / 当前会话排除 / 原文重叠终审门禁，并修复话题切换阈值（`subgraphOverlap < 0.08`）与阻尼自动卸载，彻底杜绝推送风马牛不相及会话。
+
+### 8. ECHO 下一代混合记忆检索（P0 + P1 硬件感知精排按需安装 + 80 题 Golden Benchmark）
+- **P0 零新模型落地（增量延迟 ~5ms）**：
+  - 新增三路动态权重 RRF 引擎（`echo-hybrid-search.mjs`：FTS5 精确词面 + 句窗语义向量 + 《墨》结构化账本，跨通道权威归一化）、零 LLM 成本 `Contextual Window Header`（编码带上下文头、`char_start/char_end` 严守零偏移）、CRAG 三态自纠偏门控（`high / ambiguous / abstain` 宁缺毋滥）、以及 Schema v15 只追加旁路表 `mo_ledger_supersede`（死守 `MO_APPEND_ONLY` 红线并防旧事实诈尸）；
+  - 接入 `GET /api/echo/hybrid-search` 与 `soul_echo_search(mode="hybrid")`（保持 42 个 MCP 工具零增殖）。
+- **P1 硬件感知精排推荐与按需下载（安装包 0 体积增量）**：
+  - 新增 `echo-reranker.mjs` 与 `/api/echo/reranker/{status,install,cancel,uninstall}`：非阻塞探测本机 CPU/RAM/GPU 并智能分档推荐（高配独显/大内存主推 `BAAI/bge-reranker-v2-m3` ONNX DirectML GPU 优先自动回落 CPU；中配推 `bge-reranker-base`；低配纯 P0 零下载），白名单防 SSRF + 国内镜像流式进度；
+  - 桌面端 `setup_wizard.rs` 与 Web 端 `setup.html` 第 3 步双端同步接入硬件推荐与一键按需安装卡片。
+- **80 题 Golden Benchmark 自动评测集（`tools/echo-golden-benchmark.mjs`）**：
+  - 覆盖精确符号 / 旧事实覆写 / 否定约束 / 2-hop 多跳 / 负样本弃权 5 大类各 16 题；实测对比 Legacy 纯向量基线：`Recall@5` `51.6% → 82.8% (+31.3pp)`、`MRR@10` `35.0% → 70.4% (+35.4pp)`、`旧事实压制率` `18.8% → 62.5% (+43.8pp)`、`否定 Top-1` `37.5% → 100.0% (+62.5pp)`、`负样本弃权精度` `0.0% → 81.3% (+81.3pp)`，`P95Latency = 8.6ms`。
+- **Darwin-ECHO 三级神经反射弧、微观适应度自然选择与 LLM 判官权重竞争进化**：
+  - 新增 `echo-reflex.mjs`（L0 脊髓反射弧实测 `P95 = 0.312ms` / L1 杏仁核直觉 `~4.1ms` / L2 海马体按需深潜）与 `echo-fitness.mjs`（严守「全忆永不删」红线：立功自动晋升 L0，连续无视/废止自动沉降回冷全忆库闭嘴）；
+  - 新增 `echo-evolution.mjs` 与 `tools/darwin-echo-evolve.mjs`：80 题客观硬分 + LLM 判官正反双序盲评（100% 防位置偏置、强脱敏、默认零偷偷烧钱）双闸门晋级 + 20 代原子回滚；8 代竞争进化实测把 `Recall@5` 进一步推升至 **`90.6% (+39.0pp vs Legacy)`**、`FalseAbstainRate` 降至 `6.25%`；
+  - 新增开源架构全景文档 [`docs/ECHO-Architecture-Overview.md`](docs/ECHO-Architecture-Overview.md)。
+
 ---
 
 ## 分发附件与 SHA-256 校验清单
 
 | 文件名 | 用途 | 字节数 | SHA-256 |
 |---|---|---|---|
-| `AgentSoul-2.6.1-portable.zip` | 绿色便携完整版（含原生 Rust 桌面端 + Rust 内核 + 模型 + 20 主题） | `167,657,058` (159.9 MB) | `59747b6945264308a89a4e30d4dec524496c69a2960b24f81b003a68a416ec5e` |
-| `AgentSoul-Setup-2.6.1.exe` | Windows 图形安装/原地升级程序（保留既有配置与数据） | `167,840,376` (160.1 MB) | `b6e7ad26308c06a4efccea08fcb4722c78851c274a6bd4347fe7381085f30be1` |
-| `AgentSoul-2.6.1-htmlpatch.zip` | 轻量前端界面热补丁包（含 `shared/` 与 `themes/`） | `823,362` (804 KB) | `df3d1287c0960d8aaba1172e9142534f3e86ceeb064d542034431654e08a140f` |
+| `AgentSoul-2.6.1-portable.zip` | 绿色便携完整版（含原生 Rust 桌面端 + Rust 内核 + 模型 + 20 主题） | `167,805,118` (160.0 MB) | `4b17ca117258c6328f937a5fc698287c2df8921e25eba952501dfb005cb48509` |
+| `AgentSoul-Setup-2.6.1.exe` | Windows 图形安装/原地升级程序（保留既有配置与数据） | `167,988,436` (160.2 MB) | `e7234ef20d0063ab4053b6cd2f346467802b396e900a7f96a7fb524dc2e57af8` |
+| `AgentSoul-2.6.1-htmlpatch.zip` | 轻量前端界面热补丁包（含 `shared/` 与 `themes/`） | `837,138` (818 KB) | `753184bb140e15797696934b6fbd8e8619cee678a22f17c07c0a435d5e11a4f3` |
 | `AgentSoul-P3R-18-4K-Wallpapers.zip` | P3R 9 角色 18 张 4K 超清扩展壁纸包（主题中心可按需一键下载） | `79,457,721` (75.8 MB) | `77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763` |
-| `SHA256SUMS.txt` / `SHA256SUMS-2.6.1.txt` | 校验和清单（注：未配置 Authenticode 代码签名证书） | `453` | `4867fc402b7359d4d315804c2e46f618266598838cc9ffe0401ac9eff441ee21` |
+| `SHA256SUMS.txt` / `SHA256SUMS-2.6.1.txt` | 校验和清单（注：未配置 Authenticode 代码签名证书） | `453` | `6b925e7797aa2bfd4427543bec0100a7e8b3800203aa9d48864fbe789fd45160` |
 
 ---
 

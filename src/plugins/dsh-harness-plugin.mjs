@@ -935,6 +935,11 @@ export function createDshHarnessPlugin({
     meta: {
       /** 供测试与主机快速读取当前插件状态快照 */
       statusView: buildStatusView,
+      ui: {
+        nativePanel: 'dualcore',
+        webUrl: null,
+        navLabel: '双核联动',
+      },
     },
     activate,
     deactivate,

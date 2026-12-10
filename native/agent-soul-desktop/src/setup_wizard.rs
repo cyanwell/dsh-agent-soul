@@ -12,7 +12,9 @@
 //! - 全部字号 `>= 11.0px`（通过 `tools/ui-design-gate.mjs` 视觉门禁）；
 //! - 零打扰防重复弹窗：已配好 API Key（或本地免 Key）的老用户绝不自动弹窗，仅全新未配 Key 且 Core 在线时首次温和弹出。
 
-use crate::api::ApiExtEvent;
+use crate::api::{
+    ApiEvent, ApiExtEvent, RerankerDownloadProgress, RerankerStatusResponse, RerankerTierInfo,
+};
 use crate::models::{HarnessesResponse, HostLinkState, IndexSyncStatusResponse, SetupStatusResponse};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, palette, scaled_px, type_scale, ThemeId, ThemePalette};
@@ -84,6 +86,22 @@ pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
     "记忆索引",
     "选一句直接开始体验",
     "完成引导，直接进入对话",
+    "记忆精排增强 · 按你的硬件智能推荐",
+    "重新检测硬件",
+    "正在检测硬件...",
+    "检测暂不可用",
+    "按需可选 · 安装包 0 体积",
+    "正在非阻塞检测 CPU / 内存 / 独立显卡配置...",
+    "本机精排模型为按需安装（安装包零额外体积），支持 GPU 加速并在显存忙时自动无缝回落 CPU。",
+    "为你推荐",
+    "已安装",
+    "国内镜像加速 (hf-mirror)",
+    "一键按需安装",
+    "取消下载",
+    "卸载已装模型",
+    "当前选择仅用 P0 混合检索（免下载）",
+    "下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点下一步跳过，不会阻塞使用。",
+    "记忆精排",
 ];
 
 /// 5 步向导步骤枚举。
@@ -300,6 +318,14 @@ pub enum SetupWizardAction {
     RefreshHostsAndIndex,
     /// 第 3 步触发真实后端同步与建记忆索引 (`POST /api/index/sync`)。
     TriggerIndexSync,
+    /// 第 3 步拉取/强制重测本机硬件与精排三档推荐状态 (`GET /api/echo/reranker/status`)。
+    RefreshRerankerStatus { force_refresh: bool },
+    /// 第 3 步按需下载并安装指定精排模型 (`POST /api/echo/reranker/install`)。
+    InstallReranker { tier: String, use_mirror: bool },
+    /// 第 3 步取消正在进行的精排模型下载 (`POST /api/echo/reranker/cancel`)。
+    CancelRerankerDownload,
+    /// 第 3 步卸载指定档位已安装精排模型 (`POST /api/echo/reranker/uninstall`)。
+    UninstallReranker { tier: String },
     /// 第 4 步切换自主思考开关并热保存配置。
     ToggleAutonomy(bool),
     /// 第 4 步一键直达 AuraBot 4 步 QQ 向导。
@@ -454,6 +480,17 @@ pub struct SetupWizardState {
     pub index_sync_notice: Option<(String, bool)>,
     pub last_index_poll: Instant,
 
+    // 步骤 3：硬件感知记忆精排推荐与按需安装状态
+    pub reranker_status: Option<RerankerStatusResponse>,
+    pub reranker_loading: bool,
+    pub reranker_action_busy: bool,
+    pub reranker_selected_tier: String,
+    pub reranker_use_mirror: bool,
+    pub reranker_mirror_touched: bool,
+    pub reranker_notice: Option<(String, bool)>,
+    pub last_reranker_poll: Instant,
+    pub reranker_prev_dl_state: String,
+
     // 步骤 4：常用能力
     pub autonomy_enabled: bool,
     pub notify_sound_hint: String,
@@ -491,6 +528,15 @@ impl SetupWizardState {
             index_sync_requesting: false,
             index_sync_notice: None,
             last_index_poll: Instant::now() - Duration::from_secs(10),
+            reranker_status: None,
+            reranker_loading: false,
+            reranker_action_busy: false,
+            reranker_selected_tier: String::new(),
+            reranker_use_mirror: true,
+            reranker_mirror_touched: false,
+            reranker_notice: None,
+            last_reranker_poll: Instant::now() - Duration::from_secs(10),
+            reranker_prev_dl_state: "idle".to_string(),
             autonomy_enabled: false,
             notify_sound_hint: "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
                 .to_string(),
@@ -550,6 +596,236 @@ impl SetupWizardState {
             return true;
         }
         false
+    }
+
+    /// 判断本机精排模型是否正在按需下载中。
+    pub fn is_reranker_downloading(&self) -> bool {
+        self.reranker_status
+            .as_ref()
+            .and_then(|st| st.download.as_ref())
+            .is_some_and(|dl| dl.state == "downloading")
+    }
+
+    /// 判断当前是否需要每 1.5 秒轮询一次 `/api/echo/reranker/status` 刷新下载进度。
+    pub fn should_poll_reranker_status(&mut self) -> bool {
+        if !self.open || !self.is_reranker_downloading() {
+            return false;
+        }
+        if self.last_reranker_poll.elapsed() >= Duration::from_millis(1500) {
+            self.last_reranker_poll = Instant::now();
+            return true;
+        }
+        false
+    }
+
+    /// 消费来自 `ApiHub::try_recv()` 的硬件精排事件，并按需返回 toast 提示 `(message, ok)`。
+    pub fn apply_api_event(&mut self, ev: &ApiEvent) -> Option<(String, bool)> {
+        match ev {
+            ApiEvent::RerankerStatus {
+                force_refresh,
+                result,
+            } => {
+                self.reranker_loading = false;
+                match result {
+                    Ok(st) => {
+                        if !self.reranker_mirror_touched {
+                            if let Some(def_mirror) = st.mirror_default {
+                                self.reranker_use_mirror = def_mirror;
+                            }
+                        }
+                        if self.reranker_selected_tier.trim().is_empty() {
+                            let active = st
+                                .active_installed_tier
+                                .as_deref()
+                                .filter(|t| !t.trim().is_empty() && *t != "off");
+                            let rec = st
+                                .recommendation
+                                .as_ref()
+                                .map(|r| r.recommended_tier.as_str())
+                                .filter(|t| !t.trim().is_empty());
+                            self.reranker_selected_tier =
+                                active.or(rec).unwrap_or("base").to_string();
+                        }
+
+                        let next_dl_state = st
+                            .download
+                            .as_ref()
+                            .map(|d| d.state.as_str())
+                            .unwrap_or("idle")
+                            .to_string();
+                        let prev_dl_state =
+                            std::mem::replace(&mut self.reranker_prev_dl_state, next_dl_state.clone());
+
+                        let mut toast: Option<(String, bool)> = None;
+                        if prev_dl_state == "downloading" && next_dl_state == "ready" {
+                            let tier_name = st
+                                .download
+                                .as_ref()
+                                .and_then(|d| d.active_tier.as_deref())
+                                .unwrap_or("精排模型");
+                            let msg = format!("精排模型 {tier_name} 按需安装完成并已就绪");
+                            self.reranker_notice = Some((msg.clone(), true));
+                            toast = Some((msg, true));
+                        } else if prev_dl_state == "downloading" && next_dl_state == "error" {
+                            let err_txt = st
+                                .download
+                                .as_ref()
+                                .and_then(|d| d.error.as_deref())
+                                .unwrap_or("网络异常");
+                            let msg = format!("精排模型下载失败: {err_txt}");
+                            self.reranker_notice = Some((msg.clone(), false));
+                            toast = Some((msg, false));
+                        } else if *force_refresh && st.ok {
+                            let msg = "已重新检测本机硬件并更新精排推荐".to_string();
+                            self.reranker_notice = Some((msg.clone(), true));
+                            toast = Some((msg, true));
+                        } else if !st.ok {
+                            let err_txt = st
+                                .error
+                                .as_deref()
+                                .unwrap_or("未能读取本机硬件精排状态");
+                            self.reranker_notice = Some((err_txt.to_string(), false));
+                        }
+
+                        if next_dl_state == "downloading" {
+                            self.last_reranker_poll = Instant::now();
+                        }
+                        self.reranker_status = Some(st.clone());
+                        toast
+                    }
+                    Err(err) => {
+                        let msg = format!("读取硬件精排状态失败: {err}");
+                        self.reranker_notice = Some((msg.clone(), false));
+                        if *force_refresh {
+                            Some((msg, false))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            ApiEvent::RerankerInstall {
+                tier,
+                use_mirror,
+                result,
+            } => {
+                self.reranker_action_busy = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        if let (Some(st), Some(dl)) =
+                            (self.reranker_status.as_mut(), r.download.as_ref())
+                        {
+                            st.download = Some(dl.clone());
+                            self.reranker_prev_dl_state = dl.state.clone();
+                        }
+                        self.last_reranker_poll = Instant::now();
+                        let src_label = if *use_mirror {
+                            "hf-mirror 国内镜像"
+                        } else {
+                            "HuggingFace 官方源"
+                        };
+                        let msg = format!("已启动 {tier} 按需下载（{src_label}）");
+                        self.reranker_notice = Some((msg.clone(), true));
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        if let (Some(st), Some(dl)) =
+                            (self.reranker_status.as_mut(), r.download.as_ref())
+                        {
+                            st.download = Some(dl.clone());
+                        }
+                        let msg = r
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "无法启动精排模型下载".to_string());
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                    Err(err) => {
+                        let msg = format!("启动精排模型下载失败: {err}");
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                }
+            }
+            ApiEvent::RerankerCancel(result) => {
+                self.reranker_action_busy = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        if let (Some(st), Some(dl)) =
+                            (self.reranker_status.as_mut(), r.download.as_ref())
+                        {
+                            st.download = Some(dl.clone());
+                            self.reranker_prev_dl_state = dl.state.clone();
+                        }
+                        let msg = "已取消模型下载并清理临时文件".to_string();
+                        self.reranker_notice = Some((msg.clone(), true));
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        let msg = r
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "取消精排模型下载失败".to_string());
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                    Err(err) => {
+                        let msg = format!("取消精排模型下载失败: {err}");
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                }
+            }
+            ApiEvent::RerankerUninstall { tier, result } => {
+                self.reranker_action_busy = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        if let Some(st) = self.reranker_status.as_mut() {
+                            if let Some(dl) = r.download.as_ref() {
+                                st.download = Some(dl.clone());
+                                self.reranker_prev_dl_state = dl.state.clone();
+                            }
+                            if let Some(inst) = r.installed_tiers.as_ref() {
+                                st.installed_tiers = inst.clone();
+                                for item in &mut st.tiers {
+                                    if item.tier != "off" {
+                                        item.installed = inst.iter().any(|x| x == &item.tier);
+                                        if !item.installed {
+                                            item.installed_bytes = 0;
+                                        }
+                                    }
+                                }
+                                st.active_installed_tier = if inst.iter().any(|x| x == "v2-m3") {
+                                    Some("v2-m3".to_string())
+                                } else if inst.iter().any(|x| x == "base") {
+                                    Some("base".to_string())
+                                } else {
+                                    Some("off".to_string())
+                                };
+                            }
+                        }
+                        let msg = format!("已卸载精排模型 {tier}");
+                        self.reranker_notice = Some((msg.clone(), true));
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        let msg = r
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| format!("卸载精排模型 {tier} 失败"));
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                    Err(err) => {
+                        let msg = format!("卸载精排模型失败: {err}");
+                        self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                }
+            }
+            _ => None,
+        }
     }
 
     /// 摘要当前是否已有可用模型（供步骤 5 自检清单与发首句对话判定）。
@@ -902,7 +1178,14 @@ pub fn render_setup_wizard_modal(
                     ui.add_space(12.0);
 
                     // ── 5 步横向进度条 ──
+                    let prev_step_before_bar = state.step;
                     render_step_progress_bar(ui, &tp, state, elapsed);
+                    if prev_step_before_bar != SetupWizardStep::HostsIndex
+                        && state.step == SetupWizardStep::HostsIndex
+                        && action.is_none()
+                    {
+                        action = Some(SetupWizardAction::RefreshHostsAndIndex);
+                    }
 
                     ui.add_space(12.0);
 
@@ -923,7 +1206,14 @@ pub fn render_setup_wizard_modal(
                                     render_step_model(ui, &tp, state, content_w, elapsed)
                                 }
                                 SetupWizardStep::HostsIndex => {
-                                    render_step_hosts_index(ui, &tp, state, harnesses, elapsed)
+                                    render_step_hosts_index(
+                                        ui,
+                                        &tp,
+                                        state,
+                                        harnesses,
+                                        content_w,
+                                        elapsed,
+                                    )
                                 }
                                 SetupWizardStep::QuickPrefs => {
                                     render_step_quick_prefs(ui, &tp, state, elapsed)
@@ -1564,12 +1854,13 @@ fn render_step_model(
     act
 }
 
-/// 步骤 3：扫描本机 AI 宿主 & 一键建立 ECHO 记忆索引（彻底闭环 ①b 建索引）。
+/// 步骤 3：扫描本机 AI 宿主 & 一键建立 ECHO 记忆索引（彻底闭环 ①b 建索引）+ 硬件感知记忆精排按需安装。
 fn render_step_hosts_index(
     ui: &mut Ui,
     tp: &ThemePalette,
     state: &mut SetupWizardState,
     harnesses: Option<&HarnessesResponse>,
+    content_w: f32,
     elapsed: f32,
 ) -> Option<SetupWizardAction> {
     let mut act = None;
@@ -1794,6 +2085,572 @@ fn render_step_hosts_index(
         });
     });
 
+    ui.add_space(10.0);
+
+    // 区块 C：记忆精排增强 · 按你的硬件智能推荐与一键按需安装
+    if let Some(rerank_act) = render_reranker_card(ui, tp, state, content_w, elapsed) {
+        act = Some(rerank_act);
+    }
+
+    act
+}
+
+/// 第 3 步区块 C：硬件感知记忆精排推荐与按需安装卡片（对齐 Web setup.html 第 3 步）。
+fn render_reranker_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    content_w: f32,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+    let card_inner_w = (content_w - 32.0).max(240.0);
+
+    block_card(ui, tp, Some(tp.accent_secondary), |ui| {
+        ui.set_min_width(card_inner_w);
+
+        let status_opt = state.reranker_status.clone();
+        let status_ok = status_opt.as_ref().is_some_and(|s| s.ok);
+        let dl: Option<RerankerDownloadProgress> = status_opt
+            .as_ref()
+            .and_then(|s| s.download.clone());
+        let is_downloading = dl
+            .as_ref()
+            .is_some_and(|d| d.state == "downloading");
+        let active_installed_tier = status_opt
+            .as_ref()
+            .and_then(|s| s.active_installed_tier.as_deref())
+            .unwrap_or("off")
+            .to_string();
+
+        // 1. 顶部标题栏 + 状态徽章 + 「重新检测硬件」按钮
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "记忆精排增强 · 按你的硬件智能推荐",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+
+            if is_downloading {
+                let pct = dl.as_ref().map(|d| d.pct.min(100)).unwrap_or(0);
+                status_beacon(
+                    ui,
+                    &format!("下载中 {pct}%"),
+                    tp.semantic_warn,
+                    true,
+                    elapsed,
+                );
+            } else if status_ok && active_installed_tier != "off" {
+                semantic_badge(
+                    ui,
+                    tp,
+                    &format!("已安装 {active_installed_tier}"),
+                    tp.semantic_ok,
+                );
+            } else if status_ok {
+                semantic_badge(ui, tp, "按需可选 · 安装包 0 体积", tp.semantic_info);
+            } else if state.reranker_loading || status_opt.is_none() {
+                status_beacon(ui, "正在检测硬件...", tp.semantic_info, true, elapsed);
+            } else {
+                semantic_badge(ui, tp, "检测暂不可用", tp.semantic_warn);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "重新检测硬件",
+                    tp.accent_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.reranker_loading
+                {
+                    state.reranker_loading = true;
+                    act = Some(SetupWizardAction::RefreshRerankerStatus {
+                        force_refresh: true,
+                    });
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // 2. 硬件探测摘要条
+        let (hw_summary_txt, hw_reason_txt, rec_badge_txt) = if let Some(st) = status_opt
+            .as_ref()
+            .filter(|s| s.ok)
+        {
+            let hw_sum = st
+                .hardware
+                .as_ref()
+                .map(|h| h.summary.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("常规本机环境");
+            let rec_tier = st
+                .recommendation
+                .as_ref()
+                .map(|r| r.recommended_tier.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("base");
+            let rec_reason = st
+                .recommendation
+                .as_ref()
+                .map(|r| r.reason.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("按本机硬件为你匹配了最合适的精排档位。");
+            let rec_short = match rec_tier {
+                "v2-m3" => "推荐 v2-m3",
+                "base" => "推荐 base",
+                _ => "推荐零下载",
+            };
+            (
+                format!("已检测本机配置：{hw_sum}"),
+                rec_reason.to_string(),
+                Some(format!("为你推荐 · {rec_short}")),
+            )
+        } else if status_opt.is_some() {
+            let err_reason = status_opt
+                .as_ref()
+                .and_then(|s| s.error.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("你可以点击右上角「重新检测硬件」，或直接跳过继续下一步。");
+            (
+                "未能读取本机硬件精排状态".to_string(),
+                err_reason.to_string(),
+                None,
+            )
+        } else {
+            (
+                "正在非阻塞检测 CPU / 内存 / 独立显卡配置...".to_string(),
+                "本机精排模型为按需安装（安装包零额外体积），支持 GPU 加速并在显存忙时自动无缝回落 CPU。"
+                    .to_string(),
+                None,
+            )
+        };
+
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, tp.accent_secondary, 0.08, 224))
+            .stroke(Stroke::new(0.85_f32, palette::with_alpha(tp.border_glass, 145)))
+            .corner_radius(CornerRadius::same(tp.chip_radius().max(8)))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width((card_inner_w - 24.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text(&hw_summary_txt, type_scale::CAPTION, tp.text_primary));
+                    if let Some(badge) = rec_badge_txt.as_deref() {
+                        semantic_badge(ui, tp, badge, tp.semantic_ok);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&hw_reason_txt)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            });
+
+        // 3. 三档推荐卡片（v2-m3 / base / off）
+        let tiers: Vec<RerankerTierInfo> = status_opt
+            .as_ref()
+            .filter(|s| s.ok)
+            .map(|s| s.tiers.clone())
+            .unwrap_or_default();
+
+        if !tiers.is_empty() {
+            ui.add_space(10.0);
+            let three_cols = card_inner_w >= 560.0 && tiers.len() == 3;
+            let gap = 8.0;
+            let col_w = if three_cols {
+                ((card_inner_w - gap * 2.0) / 3.0).floor().max(160.0)
+            } else {
+                card_inner_w
+            };
+
+            let render_tier_tile = |ui: &mut Ui,
+                                    t: &RerankerTierInfo,
+                                    selected_tier: &mut String,
+                                    locked: bool| {
+                let is_sel = selected_tier.as_str() == t.tier.as_str();
+                let is_off = t.tier == "off";
+                let is_inst = t.installed && !is_off;
+                let border_col = if is_sel {
+                    tp.accent_primary
+                } else if t.recommended {
+                    palette::with_alpha(tp.semantic_ok, 165)
+                } else {
+                    palette::with_alpha(tp.border_glass, 140)
+                };
+                let fill_col = if is_sel {
+                    palette::mix_color(tp.surface_2, tp.accent_primary, 0.16, 238)
+                } else {
+                    palette::with_alpha(tp.surface_1, 214)
+                };
+
+                let frame_resp = Frame::NONE
+                    .fill(fill_col)
+                    .stroke(Stroke::new(
+                        if is_sel { 1.6_f32 } else { 1.0_f32 },
+                        border_col,
+                    ))
+                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 5 } else { 10 }))
+                    .inner_margin(Margin::symmetric(10, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width((col_w - 20.0).max(140.0));
+                        ui.set_max_width((col_w - 20.0).max(140.0));
+
+                        // 标题与徽章
+                        let title = if t.display_name.trim().is_empty() {
+                            t.tier.as_str()
+                        } else {
+                            t.display_name.as_str()
+                        };
+                        ui.label(bold_text(title, type_scale::CAPTION, tp.text_primary));
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            if t.recommended {
+                                semantic_badge(ui, tp, "为你推荐", tp.semantic_ok);
+                            }
+                            if is_inst {
+                                semantic_badge(ui, tp, "已安装", tp.semantic_info);
+                            }
+                            if is_sel {
+                                semantic_badge(ui, tp, "当前已选", tp.accent_primary);
+                            }
+                        });
+
+                        ui.add_space(5.0);
+                        let size_text = if is_off {
+                            "0 MB · 零下载即用".to_string()
+                        } else if is_inst && t.installed_bytes > 0 {
+                            format!(
+                                "约 {} MB（本地 {}）",
+                                t.approx_size_mb,
+                                format_bytes_human(t.installed_bytes)
+                            )
+                        } else {
+                            format!("约 {} MB", t.approx_size_mb)
+                        };
+                        let meta_line = if t.latency_hint.trim().is_empty() {
+                            size_text
+                        } else {
+                            format!("{size_text} · {}", t.latency_hint.trim())
+                        };
+                        ui.label(mono_meta(meta_line, type_scale::CAPTION, tp.accent_secondary));
+
+                        if !t.strengths.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(t.strengths.trim())
+                                    .size(scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_primary),
+                            );
+                        }
+                        if !t.recommended_for.trim().is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!("适用：{}", t.recommended_for.trim()))
+                                    .size(scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_muted),
+                            );
+                        }
+                    });
+
+                let click_resp = ui.interact(
+                    frame_resp.response.rect,
+                    ui.id().with(("rerank_tier_card", t.tier.as_str())),
+                    Sense::click(),
+                );
+                if click_resp.hovered() && !locked {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if click_resp.clicked() && !locked {
+                    *selected_tier = t.tier.clone();
+                }
+            };
+
+            if three_cols {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for t in &tiers {
+                        ui.vertical(|ui| {
+                            ui.set_min_width(col_w);
+                            ui.set_max_width(col_w);
+                            render_tier_tile(
+                                ui,
+                                t,
+                                &mut state.reranker_selected_tier,
+                                is_downloading,
+                            );
+                        });
+                    }
+                });
+            } else {
+                for t in &tiers {
+                    render_tier_tile(ui, t, &mut state.reranker_selected_tier, is_downloading);
+                    ui.add_space(6.0);
+                }
+            }
+        }
+
+        // 4. 实时下载进度条（下载中展开）
+        if is_downloading {
+            if let Some(d) = dl.as_ref() {
+                ui.add_space(10.0);
+                let pct = d.pct.min(100);
+                let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                let bytes_txt = if d.bytes_total > 0 {
+                    format!(
+                        "{} / {}",
+                        format_bytes_human(d.bytes_downloaded),
+                        format_bytes_human(d.bytes_total)
+                    )
+                } else {
+                    format_bytes_human(d.bytes_downloaded)
+                };
+                let file_suffix = d
+                    .current_file
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|f| format!(" · {f}"))
+                    .unwrap_or_default();
+                let dl_tier = d.active_tier.as_deref().unwrap_or("");
+                let label_txt = format!("正在下载 {dl_tier}（{bytes_txt}{file_suffix}）");
+
+                Frame::NONE
+                    .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.10, 224))
+                    .stroke(Stroke::new(
+                        0.9_f32,
+                        palette::with_alpha(tp.accent_primary, 155),
+                    ))
+                    .corner_radius(CornerRadius::same(tp.chip_radius().max(8)))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_min_width((card_inner_w - 24.0).max(200.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&label_txt)
+                                    .size(scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(mono_meta(
+                                    format!("{pct}%"),
+                                    type_scale::CAPTION,
+                                    tp.accent_primary,
+                                ));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let bar_w = (card_inner_w - 24.0).max(160.0);
+                        let (track_r, _) =
+                            ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+                        if ui.is_rect_visible(track_r) {
+                            let p = ui.painter();
+                            p.rect_filled(
+                                track_r,
+                                CornerRadius::same(4),
+                                palette::with_alpha(tp.surface_0, 210),
+                            );
+                            let fill_w = (track_r.width() * frac).max(if pct > 0 { 6.0 } else { 0.0 });
+                            if fill_w > 0.5 {
+                                let fill_r = egui::Rect::from_min_size(
+                                    track_r.min,
+                                    vec2(fill_w.min(track_r.width()), track_r.height()),
+                                );
+                                p.rect_filled(fill_r, CornerRadius::same(4), tp.accent_primary);
+                            }
+                            p.rect_stroke(
+                                track_r,
+                                CornerRadius::same(4),
+                                Stroke::new(0.75_f32, palette::with_alpha(tp.border_glass, 145)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                    });
+            }
+        }
+
+        // 5. 操作区：左侧「国内镜像加速 (hf-mirror)」勾选框 + 右侧安装/取消/卸载按钮
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let prev_mirror = state.reranker_use_mirror;
+            ui.add_enabled_ui(!is_downloading, |ui| {
+                ui.checkbox(
+                    &mut state.reranker_use_mirror,
+                    RichText::new("国内镜像加速 (hf-mirror)")
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_primary),
+                );
+            });
+            if state.reranker_use_mirror != prev_mirror {
+                state.reranker_mirror_touched = true;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let picked: Option<&RerankerTierInfo> = tiers
+                    .iter()
+                    .find(|t| t.tier == state.reranker_selected_tier);
+
+                if is_downloading {
+                    let dl_tier = dl
+                        .as_ref()
+                        .and_then(|d| d.active_tier.as_deref())
+                        .unwrap_or("");
+                    let _ = action_pill_button(
+                        ui,
+                        Some(IconKind::RefreshSync),
+                        &format!("正在下载 {dl_tier}..."),
+                        tp.text_muted,
+                        false,
+                        elapsed,
+                    );
+                    ui.add_space(6.0);
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Close),
+                        "取消下载",
+                        tp.semantic_warn,
+                        false,
+                        elapsed,
+                    )
+                    .clicked()
+                        && !state.reranker_action_busy
+                    {
+                        state.reranker_action_busy = true;
+                        act = Some(SetupWizardAction::CancelRerankerDownload);
+                    }
+                } else if !status_ok {
+                    let _ = action_pill_button(
+                        ui,
+                        None,
+                        "一键按需安装",
+                        tp.text_muted,
+                        false,
+                        elapsed,
+                    );
+                } else if let Some(p) = picked {
+                    if p.tier == "off" {
+                        let _ = action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            "当前选择仅用 P0 混合检索（免下载）",
+                            tp.text_secondary,
+                            false,
+                            elapsed,
+                        );
+                    } else if p.installed {
+                        let _ = action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            &format!("{} 已安装就绪", p.tier),
+                            tp.semantic_ok,
+                            false,
+                            elapsed,
+                        );
+                        ui.add_space(6.0);
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Close),
+                            &format!("卸载 {}", p.tier),
+                            tp.semantic_warn,
+                            false,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.reranker_action_busy
+                        {
+                            state.reranker_action_busy = true;
+                            act = Some(SetupWizardAction::UninstallReranker {
+                                tier: p.tier.clone(),
+                            });
+                        }
+                    } else {
+                        let btn_label = if state.reranker_action_busy {
+                            "正在启动按需下载...".to_string()
+                        } else {
+                            format!("一键按需安装 {}（约 {} MB）", p.tier, p.approx_size_mb)
+                        };
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Sparkles),
+                            &btn_label,
+                            tp.accent_primary,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !state.reranker_action_busy
+                        {
+                            state.reranker_action_busy = true;
+                            state.last_reranker_poll = Instant::now();
+                            act = Some(SetupWizardAction::InstallReranker {
+                                tier: p.tier.clone(),
+                                use_mirror: state.reranker_use_mirror,
+                            });
+                        }
+                    }
+                } else {
+                    let _ = action_pill_button(
+                        ui,
+                        None,
+                        "一键按需安装",
+                        tp.text_muted,
+                        false,
+                        elapsed,
+                    );
+                }
+            });
+        });
+
+        // 6. 底部状态提示行
+        ui.add_space(6.0);
+        if let Some((msg, ok)) = &state.reranker_notice {
+            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            ui.label(
+                RichText::new(msg)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(col),
+            );
+        } else if let Some(d) = dl.as_ref() {
+            if d.state == "error" {
+                let err_txt = d.error.as_deref().unwrap_or("网络异常");
+                ui.label(
+                    RichText::new(format!(
+                        "上次下载未完成：{err_txt}。建议勾选「国内镜像加速 (hf-mirror)」后重试，或先跳过。"
+                    ))
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.semantic_warn),
+                );
+            } else if d.state == "cancelled" {
+                ui.label(
+                    RichText::new("已取消上次下载并清理临时文件。需要时可重新点击「一键按需安装」。")
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点下一步跳过，不会阻塞使用。",
+                    )
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_muted),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new(
+                    "下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点下一步跳过，不会阻塞使用。",
+                )
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_muted),
+            );
+        }
+    });
+
     act
 }
 
@@ -1969,7 +2826,26 @@ fn render_step_ready_chat(
         ui.label(bold_text("配置自检清单", type_scale::BODY, tp.text_primary));
         ui.add_space(8.0);
 
-        let rows: [(&str, String, bool); 3] = [
+        let rerank_detail = if state.is_reranker_downloading() {
+            let pct = state
+                .reranker_status
+                .as_ref()
+                .and_then(|s| s.download.as_ref())
+                .map(|d| d.pct.min(100))
+                .unwrap_or(0);
+            format!("精排模型后台按需下载中 ({pct}%)，不会阻塞对话")
+        } else if let Some(active) = state
+            .reranker_status
+            .as_ref()
+            .and_then(|s| s.active_installed_tier.as_deref())
+            .filter(|t| !t.trim().is_empty() && *t != "off")
+        {
+            format!("本机 Cross-Encoder 精排已就绪 ({active})")
+        } else {
+            "当前使用内置 P0 混合检索（按需零下载，随时可回第 3 步安装精排模型）".to_string()
+        };
+
+        let rows: [(&str, String, bool); 4] = [
             (
                 "视觉主题",
                 format!("已选定 {}", state.selected_theme.display_name()),
@@ -2021,6 +2897,7 @@ fn render_step_ready_chat(
                 },
                 index_ok || index_running,
             ),
+            ("记忆精排", rerank_detail, true),
         ];
 
         for (label, detail, ok) in rows {
@@ -2401,5 +3278,173 @@ mod tests {
             }
         }
         set_active_theme(prev_theme);
+    }
+
+    #[test]
+    fn setup_wizard_reranker_state_polling_and_headless_render() {
+        use crate::api::{
+            RerankerActionResponse, RerankerDownloadProgress, RerankerHardwareProfile,
+            RerankerRecommendation, RerankerStatusResponse, RerankerTierInfo,
+        };
+
+        let mut st = SetupWizardState::new(ThemeId::AbyssalBiolume);
+        st.open_at(SetupWizardStep::HostsIndex, ThemeId::AbyssalBiolume);
+        assert!(!st.is_reranker_downloading());
+        assert!(!st.should_poll_reranker_status());
+
+        let mock_status = RerankerStatusResponse {
+            ok: true,
+            hardware: Some(RerankerHardwareProfile {
+                cpu_cores: 16,
+                total_ram_gb: 32.0,
+                has_discrete_gpu: true,
+                gpu_name: Some("RTX 4060".to_string()),
+                gpu_vram_mb: 8192,
+                summary: "16 核 CPU · 32 GB 内存 · 8 GB 独显".to_string(),
+                ..Default::default()
+            }),
+            recommendation: Some(RerankerRecommendation {
+                recommended_tier: "v2-m3".to_string(),
+                tier: "v2-m3".to_string(),
+                model_id: Some("BAAI/bge-reranker-v2-m3".to_string()),
+                execution_mode: "gpu-with-cpu-fallback".to_string(),
+                headline: "推荐安装最强精排档 · bge-reranker-v2-m3".to_string(),
+                reason: "检测到 8 GB 独立显卡，推荐使用 bge-reranker-v2-m3。".to_string(),
+                summary: "16 核 CPU · 32 GB 内存 · 8 GB 独显".to_string(),
+            }),
+            tiers: vec![
+                RerankerTierInfo {
+                    tier: "v2-m3".to_string(),
+                    model_id: Some("BAAI/bge-reranker-v2-m3".to_string()),
+                    display_name: "最强精排 · bge-reranker-v2-m3".to_string(),
+                    approx_size_mb: 550,
+                    latency_hint: "GPU 15-35 ms".to_string(),
+                    recommended_for: "4 GB+ 独显".to_string(),
+                    strengths: "中英多语与长文本精排最强".to_string(),
+                    recommended: true,
+                    installed: false,
+                    ..Default::default()
+                },
+                RerankerTierInfo {
+                    tier: "base".to_string(),
+                    model_id: Some("BAAI/bge-reranker-base".to_string()),
+                    display_name: "轻量省电 · bge-reranker-base".to_string(),
+                    approx_size_mb: 280,
+                    latency_hint: "纯 CPU 50-90 ms".to_string(),
+                    recommended_for: "8 GB+ 内存常规电脑".to_string(),
+                    strengths: "体积减半，纯 CPU 流畅".to_string(),
+                    recommended: false,
+                    installed: false,
+                    ..Default::default()
+                },
+                RerankerTierInfo {
+                    tier: "off".to_string(),
+                    model_id: None,
+                    display_name: "暂不安装 · 仅用 P0 混合检索".to_string(),
+                    approx_size_mb: 0,
+                    latency_hint: "< 30 ms".to_string(),
+                    recommended_for: "内存 < 8 GB 或零下载环境".to_string(),
+                    strengths: "零模型下载、零显存占用".to_string(),
+                    recommended: false,
+                    installed: true,
+                    ..Default::default()
+                },
+            ],
+            installed_tiers: vec![],
+            active_installed_tier: Some("off".to_string()),
+            download: Some(RerankerDownloadProgress {
+                state: "idle".to_string(),
+                use_mirror: true,
+                ..Default::default()
+            }),
+            mirror_default: Some(true),
+            ..Default::default()
+        };
+
+        let toast = st.apply_api_event(&ApiEvent::RerankerStatus {
+            force_refresh: true,
+            result: Ok(mock_status),
+        });
+        assert!(toast.is_some());
+        assert_eq!(st.reranker_selected_tier, "v2-m3");
+        assert!(st.reranker_use_mirror);
+
+        // 启动下载 -> 进入 downloading 且满足 1.5s 轮询判定
+        let dl_progress = RerankerDownloadProgress {
+            state: "downloading".to_string(),
+            active_tier: Some("v2-m3".to_string()),
+            use_mirror: true,
+            current_file: Some("model_quantized.onnx".to_string()),
+            files_completed: 0,
+            files_total: 3,
+            bytes_downloaded: 120 * 1024 * 1024,
+            bytes_total: 550 * 1024 * 1024,
+            pct: 22,
+            ..Default::default()
+        };
+        let _ = st.apply_api_event(&ApiEvent::RerankerInstall {
+            tier: "v2-m3".to_string(),
+            use_mirror: true,
+            result: Ok(RerankerActionResponse {
+                ok: true,
+                accepted: true,
+                tier: Some("v2-m3".to_string()),
+                use_mirror: Some(true),
+                download: Some(dl_progress),
+                ..Default::default()
+            }),
+        });
+        assert!(st.is_reranker_downloading());
+        assert!(!st.should_poll_reranker_status()); // 刚触发未满 1.5s
+        st.last_reranker_poll = Instant::now() - Duration::from_millis(1600);
+        assert!(st.should_poll_reranker_status()); // 超过 1.5s 触发一次轮询
+        assert!(!st.should_poll_reranker_status()); // 立刻再次判定应节流
+
+        // 无头渲染含三档卡片与实时下载进度条（宽屏 + 窄屏）
+        for (w, h) in [(1280.0_f32, 800.0_f32), (760.0_f32, 620.0_f32)] {
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, ThemeId::AbyssalBiolume);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let _ = render_setup_wizard_modal(ctx, &mut st, None, 2.0);
+            });
+            assert!(!out.shapes.is_empty());
+        }
+
+        // 取消 + 卸载事件闭环
+        let _ = st.apply_api_event(&ApiEvent::RerankerCancel(Ok(RerankerActionResponse {
+            ok: true,
+            cancelled: true,
+            download: Some(RerankerDownloadProgress {
+                state: "cancelled".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })));
+        assert!(!st.is_reranker_downloading());
+
+        let _ = st.apply_api_event(&ApiEvent::RerankerUninstall {
+            tier: "v2-m3".to_string(),
+            result: Ok(RerankerActionResponse {
+                ok: true,
+                removed: true,
+                tier: Some("v2-m3".to_string()),
+                installed_tiers: Some(vec![]),
+                download: Some(RerankerDownloadProgress {
+                    state: "idle".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        });
+        assert_eq!(
+            st.reranker_status
+                .as_ref()
+                .and_then(|s| s.active_installed_tier.as_deref()),
+            Some("off")
+        );
     }
 }

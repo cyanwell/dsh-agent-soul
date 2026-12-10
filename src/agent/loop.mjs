@@ -44,6 +44,7 @@ import {
   countLines,
 } from '../tools/digest-protocol.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
+import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
 
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
@@ -1425,7 +1426,7 @@ export class AgentLoop {
               break;
             }
           }
-          if (latestUserText.trim()) {
+          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
             const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
             if (pulse && pulse.pushed) {
               const p = pulse.pushed;

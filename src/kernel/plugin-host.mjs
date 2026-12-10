@@ -27,6 +27,293 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const ALLOWED_ENTRY_EXTS = new Set(['.mjs', '.js']);
 const ALLOWED_SANDBOX_MODES = new Set(['none', 'wasm']);
 const EMPTY_FROZEN_OBJECT = Object.freeze({});
+const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1', '::ffff:7f00:1']);
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const MAX_HTML_INJECT_BYTES = 4 * 1024 * 1024;
+const STATIC_ASSET_EXT_RE = /\.(?:js|mjs|cjs|css|json|png|jpe?g|gif|webp|svg|ico|woff2?|map|wasm)$/i;
+
+function sanitizeUiWebUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || !s.startsWith('/') || s.startsWith('//') || /[\r\n]/.test(s)) return null;
+  return s.slice(0, 160);
+}
+
+function normalizeDeclaredUi(metaObj, sourceObj = null) {
+  const mUi = (metaObj && metaObj.ui && typeof metaObj.ui === 'object') ? metaObj.ui : null;
+  const topUi = (sourceObj && sourceObj.ui && typeof sourceObj.ui === 'object') ? sourceObj.ui : null;
+  const fallbackWebUrl = (sourceObj && (sourceObj.panelUrl || sourceObj.webUrl))
+    || (metaObj && (metaObj.panelUrl || metaObj.webUrl))
+    || null;
+
+  const rawNative = (mUi && mUi.nativePanel) || (topUi && topUi.nativePanel) || null;
+  const rawWeb = (mUi && (mUi.webUrl || mUi.panelUrl))
+    || (topUi && (topUi.webUrl || topUi.panelUrl))
+    || fallbackWebUrl
+    || null;
+  const rawLabel = (mUi && mUi.navLabel) || (topUi && topUi.navLabel) || null;
+
+  const nativePanel = rawNative ? String(rawNative).trim().slice(0, 48) || null : null;
+  const webUrl = sanitizeUiWebUrl(rawWeb);
+  const navLabel = rawLabel ? String(rawLabel).trim().slice(0, 32) || null : null;
+
+  if (!nativePanel && !webUrl && !navLabel) return null;
+  return { nativePanel, webUrl, navLabel };
+}
+
+function mergeManifestMeta(rawMeta, manifestOrDesc) {
+  const base = (rawMeta && typeof rawMeta === 'object') ? { ...rawMeta } : {};
+  const ui = normalizeDeclaredUi(base, manifestOrDesc);
+  if (ui) base.ui = ui;
+  return base;
+}
+
+function inferUiWebUrlFromRoutes(pluginId, routeRecords) {
+  if (!pluginId || !Array.isArray(routeRecords) || routeRecords.length === 0) return null;
+  const exactTargets = [
+    `/api/p/${pluginId}/ui`,
+    `/${pluginId}/ui`,
+    `/api/p/${pluginId}/panel`,
+    `/${pluginId}/panel`,
+  ];
+
+  const candidates = [];
+  for (const r of routeRecords) {
+    if (!r || typeof r.pattern !== 'string') continue;
+    const methodList = String(r.method || 'GET').toUpperCase().split('|');
+    if (!methodList.includes('GET') && !methodList.includes('*')) continue;
+    if (r.kind === 'regex') continue;
+    let p = r.pattern.trim();
+    if (!p.startsWith('/') || p.includes('/:')) continue;
+    if (p.endsWith('/*')) {
+      p = p.slice(0, -2);
+      if (!p || p === '/') continue;
+    }
+    const clean = p.length > 1 ? p.replace(/\/+$/, '') : p;
+    if (STATIC_ASSET_EXT_RE.test(clean)) continue;
+    candidates.push(clean);
+  }
+
+  for (const target of exactTargets) {
+    if (candidates.includes(target)) return target;
+  }
+  for (const c of candidates) {
+    if (c.endsWith('/ui') || c.endsWith('/panel')) {
+      return sanitizeUiWebUrl(c);
+    }
+  }
+  return null;
+}
+
+function isSafeLoopbackHtmlReq(req) {
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '');
+  if (!LOOPBACK_REMOTE_ADDRS.has(remote)) return false;
+  const headers = (req && req.headers && typeof req.headers === 'object') ? req.headers : {};
+  const fetchSite = String(headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (fetchSite === 'cross-site') return false;
+  const origin = String(headers.origin || '').trim();
+  if (origin && origin !== 'null' && !LOOPBACK_ORIGIN_RE.test(origin)) return false;
+  return true;
+}
+
+function findHeaderCI(headersObj, nameLower) {
+  if (!headersObj || typeof headersObj !== 'object') return undefined;
+  for (const [k, v] of Object.entries(headersObj)) {
+    if (k.toLowerCase() === nameLower) return v;
+  }
+  return undefined;
+}
+
+function createHtmlInjectingResponseProxy(res, injectFn) {
+  let decided = false;
+  let buffering = false;
+  let passthrough = false;
+  let headCaptured = false;
+  let capturedStatus = 200;
+  let capturedMessage = undefined;
+  const capturedHeaders = new Map(); // lowerKey -> { key, value }
+  const chunks = [];
+  let bufferedBytes = 0;
+
+  const setLocalHeader = (k, v) => {
+    if (v === undefined) return;
+    capturedHeaders.set(String(k).toLowerCase(), { key: String(k), value: v });
+  };
+
+  const getLocalHeader = (k) => {
+    const rec = capturedHeaders.get(String(k).toLowerCase());
+    if (rec) return rec.value;
+    if (typeof res.getHeader === 'function') return res.getHeader(k);
+    return undefined;
+  };
+
+  const buildHeadersObj = () => {
+    const out = {};
+    if (typeof res.getHeaders === 'function') {
+      for (const [k, v] of Object.entries(res.getHeaders())) {
+        if (v !== undefined) out[k] = v;
+      }
+    }
+    for (const rec of capturedHeaders.values()) {
+      for (const existingKey of Object.keys(out)) {
+        if (existingKey.toLowerCase() === rec.key.toLowerCase()) delete out[existingKey];
+      }
+      out[rec.key] = rec.value;
+    }
+    return out;
+  };
+
+  const switchToPassthrough = () => {
+    if (passthrough) return;
+    passthrough = true;
+    buffering = false;
+    decided = true;
+    const hdrs = buildHeadersObj();
+    if (headCaptured || Object.keys(hdrs).length > 0 || capturedStatus !== 200) {
+      if (capturedMessage !== undefined) res.writeHead(capturedStatus, capturedMessage, hdrs);
+      else res.writeHead(capturedStatus, hdrs);
+    }
+    if (chunks.length > 0) {
+      for (const c of chunks.splice(0, chunks.length)) res.write(c);
+    }
+  };
+
+  const decideMode = () => {
+    if (decided) return;
+    decided = true;
+    const status = headCaptured ? capturedStatus : (Number(res.statusCode) || 200);
+    const ct = String(getLocalHeader('content-type') || '');
+    const ce = String(getLocalHeader('content-encoding') || '');
+    if (status === 200 && /^text\/html\b/i.test(ct) && !ce) {
+      buffering = true;
+      passthrough = false;
+    } else {
+      switchToPassthrough();
+    }
+  };
+
+  const toBuffer = (chunk, encoding) => {
+    if (chunk === undefined || chunk === null) return null;
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    return Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8');
+  };
+
+  const proxy = new Proxy(res, {
+    get(target, prop) {
+      if (prop === 'setHeader') {
+        return (k, v) => {
+          if (passthrough) return target.setHeader(k, v);
+          setLocalHeader(k, v);
+          return proxy;
+        };
+      }
+      if (prop === 'getHeader') {
+        return (k) => (passthrough ? target.getHeader(k) : getLocalHeader(k));
+      }
+      if (prop === 'removeHeader') {
+        return (k) => {
+          if (passthrough) return target.removeHeader(k);
+          capturedHeaders.delete(String(k).toLowerCase());
+          if (typeof target.removeHeader === 'function') target.removeHeader(k);
+          return undefined;
+        };
+      }
+      if (prop === 'writeHead') {
+        return (statusCode, statusMessageOrHeaders, headersMaybe) => {
+          if (passthrough) return target.writeHead(statusCode, statusMessageOrHeaders, headersMaybe);
+          headCaptured = true;
+          capturedStatus = Number(statusCode) || 200;
+          let hdrs = headersMaybe;
+          if (typeof statusMessageOrHeaders === 'string') {
+            capturedMessage = statusMessageOrHeaders;
+          } else {
+            capturedMessage = undefined;
+            hdrs = statusMessageOrHeaders;
+          }
+          if (hdrs && typeof hdrs === 'object') {
+            if (Array.isArray(hdrs)) {
+              for (let i = 0; i + 1 < hdrs.length; i += 2) setLocalHeader(hdrs[i], hdrs[i + 1]);
+            } else {
+              for (const [k, v] of Object.entries(hdrs)) setLocalHeader(k, v);
+            }
+          }
+          decideMode();
+          return proxy;
+        };
+      }
+      if (prop === 'write') {
+        return (chunk, encoding, cb) => {
+          if (!decided) decideMode();
+          if (passthrough) return target.write(chunk, encoding, cb);
+          const buf = toBuffer(chunk, encoding);
+          if (buf && buf.length > 0) {
+            if (bufferedBytes + buf.length > MAX_HTML_INJECT_BYTES) {
+              switchToPassthrough();
+              return target.write(buf, cb);
+            }
+            chunks.push(buf);
+            bufferedBytes += buf.length;
+          }
+          const fn = typeof encoding === 'function' ? encoding : cb;
+          if (typeof fn === 'function') fn();
+          return true;
+        };
+      }
+      if (prop === 'end') {
+        return (chunk, encoding, cb) => {
+          const finalCb = typeof chunk === 'function'
+            ? chunk
+            : (typeof encoding === 'function' ? encoding : cb);
+          const payload = typeof chunk === 'function' ? undefined : chunk;
+          const enc = typeof encoding === 'string' ? encoding : 'utf8';
+          if (!decided) decideMode();
+          if (passthrough) return target.end(chunk, encoding, cb);
+          const buf = toBuffer(payload, enc);
+          if (buf && buf.length > 0) {
+            if (bufferedBytes + buf.length > MAX_HTML_INJECT_BYTES) {
+              switchToPassthrough();
+              return target.end(buf, finalCb);
+            }
+            chunks.push(buf);
+            bufferedBytes += buf.length;
+          }
+          const rawHtml = Buffer.concat(chunks).toString('utf8');
+          let finalHtml = rawHtml;
+          try {
+            const out = injectFn(rawHtml);
+            if (typeof out === 'string') finalHtml = out;
+          } catch {}
+          const finalBuf = Buffer.from(finalHtml, 'utf8');
+          const hdrs = buildHeadersObj();
+          for (const k of Object.keys(hdrs)) {
+            if (k.toLowerCase() === 'content-length') delete hdrs[k];
+          }
+          hdrs['Content-Length'] = finalBuf.length;
+          if (capturedMessage !== undefined) target.writeHead(capturedStatus, capturedMessage, hdrs);
+          else target.writeHead(capturedStatus, hdrs);
+          return target.end(finalBuf, finalCb);
+        };
+      }
+      const val = target[prop];
+      return typeof val === 'function' ? val.bind(target) : val;
+    },
+    set(target, prop, value) {
+      if (prop === 'statusCode' && !passthrough) {
+        capturedStatus = Number(value) || 200;
+      }
+      target[prop] = value;
+      return true;
+    },
+  });
+
+  return {
+    proxy,
+    getContentType() {
+      return String(getLocalHeader('content-type') || findHeaderCI(buildHeadersObj(), 'content-type') || '');
+    },
+  };
+}
 
 function normalizeSandboxMode(raw) {
   const mode = String(raw == null ? 'none' : raw).trim().toLowerCase();
@@ -462,6 +749,7 @@ export class PluginHost {
     authVerifier = null,
     enforceWriteAuth = false,
     readOnlyPostVerifier = null,
+    htmlInjector = null,
     log = () => {},
   } = {}) {
     this.dataDir = dataDir ? path.resolve(dataDir) : null;
@@ -485,6 +773,7 @@ export class PluginHost {
     this._authVerifier = typeof authVerifier === 'function' ? authVerifier : null;
     this._enforceWriteAuth = Boolean(enforceWriteAuth);
     this._readOnlyPostVerifier = typeof readOnlyPostVerifier === 'function' ? readOnlyPostVerifier : null;
+    this._htmlInjector = typeof htmlInjector === 'function' ? htmlInjector : null;
     this._log = typeof log === 'function' ? log : () => {};
 
     // 宿主注入的共享服务（只读暴露给插件 ctx.services）
@@ -618,11 +907,12 @@ export class PluginHost {
       throw new Error('内置插件必须提供 activate 函数或 entryPath: ' + id);
     }
     const enabled = this.#initialEnabledFor(id, desc.enabled !== false);
+    const normalizedMeta = mergeManifestMeta(desc.meta, desc);
     const moduleRef = typeof desc.activate === 'function'
       ? {
           activate: desc.activate,
           deactivate: typeof desc.deactivate === 'function' ? desc.deactivate : null,
-          meta: (desc.meta && typeof desc.meta === 'object') ? { ...desc.meta } : {},
+          meta: { ...normalizedMeta },
         }
       : null;
 
@@ -637,7 +927,7 @@ export class PluginHost {
       existing.requires = Array.isArray(desc.requires) ? [...desc.requires] : [];
       existing.sandbox = normalizeSandboxMode(desc.sandbox);
       existing.wasm = normalizeWasmConfig(desc.wasm);
-      existing.meta = (desc.meta && typeof desc.meta === 'object') ? { ...desc.meta } : {};
+      existing.meta = { ...normalizedMeta };
       if (moduleRef) existing.moduleRef = moduleRef;
       return existing;
     }
@@ -653,7 +943,7 @@ export class PluginHost {
       wasm: normalizeWasmConfig(desc.wasm),
       capabilities: Array.isArray(desc.capabilities) ? [...desc.capabilities] : [],
       requires: Array.isArray(desc.requires) ? [...desc.requires] : [],
-      meta: (desc.meta && typeof desc.meta === 'object') ? { ...desc.meta } : {},
+      meta: { ...normalizedMeta },
       entryPath: hasEntryPath ? path.resolve(desc.entryPath) : null,
       dirPath: null,
       main: hasEntryPath ? path.basename(desc.entryPath) : null,
@@ -751,6 +1041,7 @@ export class PluginHost {
 
       const capabilities = Array.isArray(mf.capabilities) ? mf.capabilities.map(String) : [];
       const requires = Array.isArray(mf.requires) ? mf.requires.map(String) : [];
+      const manifestMeta = mergeManifestMeta(mf.meta, mf);
 
       if (existing) {
         existing.name = String(mf.name || id);
@@ -761,7 +1052,7 @@ export class PluginHost {
         existing.wasm = wasmConfig;
         existing.capabilities = capabilities;
         existing.requires = requires;
-        if (mf.meta && typeof mf.meta === 'object') existing.meta = { ...mf.meta };
+        existing.meta = manifestMeta;
         existing.dirPath = pluginDir;
         existing.main = mainRel;
         existing.entryPath = absEntry;
@@ -780,7 +1071,7 @@ export class PluginHost {
           wasm: wasmConfig,
           capabilities,
           requires,
-          meta: (mf.meta && typeof mf.meta === 'object') ? { ...mf.meta } : {},
+          meta: manifestMeta,
           entryPath: absEntry,
           dirPath: pluginDir,
           main: mainRel,
@@ -892,7 +1183,10 @@ export class PluginHost {
         if (mf && mf.category) record.category = String(mf.category);
         if (mf && Array.isArray(mf.capabilities)) record.capabilities = mf.capabilities.map(String);
         if (mf && Array.isArray(mf.requires)) record.requires = mf.requires.map(String);
-        if (mf && mf.meta && typeof mf.meta === 'object') record.meta = { ...mf.meta };
+        if (mf && typeof mf === 'object') {
+          const nextMeta = mergeManifestMeta(mf.meta, mf);
+          if (Object.keys(nextMeta).length > 0) record.meta = nextMeta;
+        }
       } else if (absEntry) {
         absEntry = resolveSafeEntry(record.dirPath, record.main || (record.sandbox === 'wasm' ? 'index.wasm' : 'index.mjs'), { requireWasm: record.sandbox === 'wasm' });
       }
@@ -1147,7 +1441,7 @@ export class PluginHost {
           readOnly,
         };
         host._routes.push(routeEntry);
-        owned.routes.set(seq, { method: routeEntry.methodLabel, pattern: routeEntry.pattern });
+        owned.routes.set(seq, { method: routeEntry.methodLabel, pattern: routeEntry.pattern, kind: compiled.kind });
         return addDisposer(() => {
           const idx = host._routes.indexOf(routeEntry);
           if (idx >= 0) host._routes.splice(idx, 1);
@@ -1890,6 +2184,11 @@ export class PluginHost {
     }
   }
 
+  /** 配置本机同源插件 HTML 面板自动鉴权注入器（仅对 GET /api/p/* 的 200 text/html 生效）。 */
+  setHtmlInjector(fn) {
+    this._htmlInjector = typeof fn === 'function' ? fn : null;
+  }
+
   /** 分发动态 HTTP 路由（含内核级非 GET/HEAD 写路由 fail-closed 鉴权；返回 true 表示命中并已处理；false 表示未命中） */
   async dispatchRoute(req, res, pathnameArg, dispatchOpts = {}) {
     const opts = dispatchOpts && typeof dispatchOpts === 'object' ? dispatchOpts : {};
@@ -2016,7 +2315,18 @@ export class PluginHost {
     }
 
     try {
-      const result = await route.handler(req, res, {
+      const htmlInjector = typeof opts.htmlInjector === 'function' ? opts.htmlInjector : this._htmlInjector;
+      const shouldWrapHtml = Boolean(
+        htmlInjector
+        && method === 'GET'
+        && pathname.startsWith('/api/p/')
+        && isSafeLoopbackHtmlReq(req)
+      );
+      const htmlProxy = shouldWrapHtml
+        ? createHtmlInjectingResponseProxy(res, (html) => htmlInjector(html, { req, pathname, pluginId: route.pluginId }))
+        : null;
+      const handlerRes = htmlProxy ? htmlProxy.proxy : res;
+      const result = await route.handler(req, handlerRes, {
         pathname,
         query,
         params: matched.params || {},
@@ -2027,12 +2337,27 @@ export class PluginHost {
           res.writeHead(204, { 'Cache-Control': 'no-store' });
           res.end();
         } else if (typeof result === 'string') {
-          res.writeHead(200, {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Content-Length': Buffer.byteLength(result),
-            'Cache-Control': 'no-store',
-          });
-          res.end(result);
+          const presetCt = htmlProxy ? htmlProxy.getContentType() : '';
+          if (htmlProxy && /^text\/html\b/i.test(presetCt)) {
+            let finalHtml = result;
+            try {
+              const injected = htmlInjector(result, { req, pathname, pluginId: route.pluginId });
+              if (typeof injected === 'string') finalHtml = injected;
+            } catch {}
+            res.writeHead(200, {
+              'Content-Type': presetCt,
+              'Content-Length': Buffer.byteLength(finalHtml),
+              'Cache-Control': 'no-store',
+            });
+            res.end(finalHtml);
+          } else {
+            res.writeHead(200, {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Content-Length': Buffer.byteLength(result),
+              'Cache-Control': 'no-store',
+            });
+            res.end(result);
+          }
         } else {
           sendJsonResponse(res, 200, result);
         }
@@ -2140,16 +2465,35 @@ export class PluginHost {
     const owned = rec.activeCtx ? rec.activeCtx.owned : null;
     const tools = owned ? [...owned.tools] : [];
     const mcpTools = owned ? [...owned.mcpTools] : [];
-    const routes = owned ? [...owned.routes.values()] : [];
+    const rawRoutes = owned ? [...owned.routes.values()] : [];
+    const routes = rawRoutes.map((r) => ({ method: r.method, pattern: r.pattern }));
     const services = owned ? [...owned.services] : [];
     const timers = rec.activeCtx ? rec.activeCtx.getTimerCount() : 0;
 
-    const rawUi = rec.meta && rec.meta.ui && typeof rec.meta.ui === 'object' ? rec.meta.ui : null;
-    const ui = rawUi
+    const declaredUi = normalizeDeclaredUi(rec.meta, rec.moduleRef && rec.moduleRef.meta ? rec.moduleRef.meta : null);
+    let nativePanel = declaredUi ? declaredUi.nativePanel : null;
+    let webUrl = declaredUi ? declaredUi.webUrl : null;
+    const navLabel = declaredUi ? declaredUi.navLabel : null;
+    let inferred = false;
+
+    if (!webUrl && rawRoutes.length > 0) {
+      const detected = inferUiWebUrlFromRoutes(rec.id, rawRoutes);
+      if (detected) {
+        webUrl = detected;
+        inferred = true;
+      }
+    }
+    if (!nativePanel && String(rec.id || '').toLowerCase().includes('aurabot')) {
+      nativePanel = 'aurabot';
+      if (!declaredUi) inferred = true;
+    }
+
+    const ui = (nativePanel || webUrl || navLabel)
       ? {
-          nativePanel: rawUi.nativePanel ? String(rawUi.nativePanel).slice(0, 48) : null,
-          webUrl: rawUi.webUrl && String(rawUi.webUrl).startsWith('/') ? String(rawUi.webUrl).slice(0, 160) : null,
-          navLabel: rawUi.navLabel ? String(rawUi.navLabel).slice(0, 32) : null,
+          nativePanel: nativePanel || null,
+          webUrl: webUrl || null,
+          navLabel: navLabel || null,
+          inferred,
         }
       : null;
 

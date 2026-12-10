@@ -521,25 +521,71 @@ impl CommandPaletteState {
             }
         }
 
-        // 4. 全部工作台页面（含顶栏 6 大核心空间 + Hub 扩展页，保证零功能丢失）
+        // 4. 全部工作台页面（顶栏 7 大正交主域 Ctrl+1..7 + 子域直达，零死链自动路由）
         let pages: &[(WorkspaceTab, &str, &str)] = &[
-            (WorkspaceTab::Chat, "对话工作台 · 真 SSE 流式与三栏工作台", "Ctrl+1 chat"),
-            (WorkspaceTab::Stage, "灵境活体舞台 · 八曜看板与六层星轨遥测", "Ctrl+2 stage live2d 灵境"),
-            (WorkspaceTab::Team, "原生智能体团队指挥台 · Swarm x Committee", "Ctrl+3 team swarm committee"),
-            (WorkspaceTab::Cognitive, "原生认知哨兵 · DejaVu 既视感 x HMM 状态解码", "Ctrl+4 cognitive dejavu hmm"),
-            (WorkspaceTab::Echo, "ECHO 记忆中枢 · FTS5 / 3D 星图 / 墨 / 体检 / 日记", "Ctrl+5 echo memory"),
-            (WorkspaceTab::Settings, "全局设置 · LLM 供应商 / 主题 / 手机配对 / 方舟", "Ctrl+6 settings"),
-            (WorkspaceTab::Vital, "体征与 5 大宿主监测 / 换气自愈", "Hub vital health"),
-            (WorkspaceTab::Events, "事件总线 / 唤醒台账 / Aurabot QQ / ask_user", "Hub events qq"),
-            (WorkspaceTab::PluginsHub, "微内核插件工坊 / 双核自愈 / 联邦星图", "Hub plugins dualcore federation"),
+            (
+                WorkspaceTab::Chat,
+                "对话工作台 · 真 SSE 流式与三栏工作台",
+                "Ctrl+1 chat 对话",
+            ),
+            (
+                WorkspaceTab::Stage,
+                "灵境主域 · 灵境活体舞台 / 系统体征与 5 大宿主",
+                "Ctrl+2 stage live2d 灵境 vital 体征",
+            ),
+            (
+                WorkspaceTab::Echo,
+                "记忆主域 · ECHO 检索 / 3D 星图 / 墨 / 认知与情绪 / 既视感 / 日记",
+                "Ctrl+3 echo memory 记忆 cognitive hmm dejavu",
+            ),
+            (
+                WorkspaceTab::Team,
+                "团队主域 · Swarm 编队 + Committee 委员会统一指挥台",
+                "Ctrl+4 team swarm committee 团队 委员会",
+            ),
+            (
+                WorkspaceTab::Events,
+                "AuraBot 主域 · AuraBot 4 步向导与工坊 / QQ 打通 / 唤醒台账 / 向你提问 / 事件出站",
+                "Ctrl+5 aurabot qq events waker 事件 唤醒",
+            ),
+            (
+                WorkspaceTab::PluginsHub,
+                "插件主域 · 微内核插件工坊 / 双核自愈 & MCP Hub / 跨平台联邦星图",
+                "Ctrl+6 plugins dualcore mcp federation 插件 双核 联邦",
+            ),
+            (
+                WorkspaceTab::Settings,
+                "全局设置 · LLM 供应商 / 主题中心 / 手机配对 / 灵魂方舟",
+                "Ctrl+7 settings 设置 主题",
+            ),
+            (
+                WorkspaceTab::Vital,
+                "灵境子域 · 系统体征 / 5 大宿主监测 / 换气自愈 / 自主运行",
+                "vital health huanqi 体征 换气 宿主",
+            ),
+            (
+                WorkspaceTab::Cognitive,
+                "记忆子域 · 认知哨兵 (DejaVu x HMM) 与主动意图情绪池",
+                "cognitive dejavu hmm always-on-intent 认知 情绪池",
+            ),
+            (
+                WorkspaceTab::DejaVu,
+                "记忆子域 · 既视感 3.0 认识卡与新会话初始化",
+                "dejavu cards continuity 既视感 认识卡",
+            ),
+            (
+                WorkspaceTab::Committee,
+                "团队子域 · 委员会 14 态状态机审议与任务 DAG 锁",
+                "committee dag audit 委员会 审议",
+            ),
         ];
         for (idx, &(tab, desc, keys)) in pages.iter().enumerate() {
             let blob = format!("工作台 页面 page tab {} {desc} {keys}", tab.label_zh());
             if let Some(score) = Self::fuzzy_score(q_trimmed, &blob) {
-                let badge = if idx < 6 {
+                let badge = if idx < 7 {
                     format!("Ctrl+{}", idx + 1)
                 } else {
-                    "Hub".to_string()
+                    "子域".to_string()
                 };
                 items.push(PaletteItem {
                     category: PaletteCategory::Pages,

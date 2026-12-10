@@ -46,6 +46,109 @@ function withWindowVectorDb(metaDb, options, fn, { readOnly = false } = {}) {
 /** 换行符。用常量而不是字面反斜杠 —— 见下面切句那一处的说明。 */
 const NL = String.fromCharCode(10);
 
+const SENSITIVE_PATH_SEGMENTS = new Set([
+  'users',
+  'home',
+  'desktop',
+  'documents',
+  'downloads',
+  'appdata',
+  'local',
+  'roaming',
+  'temp',
+  'tmp',
+  'root',
+]);
+
+function cleanHeaderToken(raw, maxLen = 40) {
+  if (raw === null || raw === undefined) return '';
+  return String(raw)
+    .replace(/[\r\n\t\0[\]|]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function extractIsoDate(ts) {
+  if (ts === null || ts === undefined || ts === '') return '';
+  if (ts instanceof Date) {
+    return Number.isNaN(ts.getTime()) ? '' : ts.toISOString().slice(0, 10);
+  }
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+  }
+  const str = String(ts).trim();
+  if (!str) return '';
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(str);
+  if (m) return m[1];
+  const ms = Date.parse(str);
+  if (!Number.isNaN(ms)) return new Date(ms).toISOString().slice(0, 10);
+  return '';
+}
+
+/**
+ * 清洗工作区路径：绝不将盘符、用户目录或完整本机路径塞进上下文头，仅提取安全的项目/目录名。
+ */
+export function sanitizeWorkspaceLabel(workspace) {
+  if (workspace === null || workspace === undefined) return '';
+  const raw = String(workspace).trim();
+  if (!raw) return '';
+  const parts = raw
+    .split(/[\\/]+/)
+    .map((p) => p.trim())
+    .filter((p) => p && !/^[A-Za-z]:$/.test(p) && p !== '.' && p !== '..');
+  if (parts.length === 0) return '';
+  // 拦截 C:\Users\<username> 或 /home/<username> 这类纯用户主目录，绝不泄露本机用户名
+  if (parts.length === 2 && (parts[0].toLowerCase() === 'users' || parts[0].toLowerCase() === 'home')) {
+    return '';
+  }
+  const base = parts[parts.length - 1];
+  if (SENSITIVE_PATH_SEGMENTS.has(base.toLowerCase())) return '';
+  return cleanHeaderToken(base, 40);
+}
+
+/**
+ * 零 LLM 成本 Contextual Window Header（ECHO P0）：
+ * 在句窗编码送入 Embedding 模型前自动拼装简洁结构化上下文头，如：
+ *   [2026-12-10 | role=user | ws=agent-soul | session=sess-abc]
+ *
+ * 严格隐私铁律：workspace 仅取安全目录基名，绝不暴露盘符、用户名或全路径。
+ * 严格坐标铁律：此头仅用于生成 encodeText，绝不改写原文 text 与 char_start / char_end。
+ */
+export function buildContextualWindowHeader({ session, role, ts, t, workspace, ws, title } = {}) {
+  const parts = [];
+  const datePart = extractIsoDate(ts !== undefined ? ts : t);
+  if (datePart) parts.push(datePart);
+
+  const rolePart = cleanHeaderToken(role, 24).toLowerCase();
+  if (rolePart) parts.push('role=' + rolePart);
+
+  const wsPart = sanitizeWorkspaceLabel(workspace !== undefined ? workspace : ws);
+  if (wsPart) parts.push('ws=' + wsPart);
+
+  const sessionPart = cleanHeaderToken(session, 36);
+  if (sessionPart) parts.push('session=' + sessionPart);
+
+  const titlePart = cleanHeaderToken(title, 48);
+  if (titlePart) parts.push('title=' + titlePart);
+
+  return parts.length > 0 ? '[' + parts.join(' | ') + ']' : '';
+}
+
+/**
+ * 将上下文头（对象或已拼好的字符串）与原始窗口文本拼成供向量编码使用的 encodeText。
+ * 原文 text 与 char_start/char_end 保持零偏移。
+ */
+export function buildWindowEncodeText(windowText, contextOrHeader = null) {
+  const body = String(windowText || '');
+  if (!contextOrHeader) return body;
+  const header = typeof contextOrHeader === 'string'
+    ? contextOrHeader.trim()
+    : buildContextualWindowHeader(contextOrHeader);
+  return header ? header + NL + body : body;
+}
+
 /**
  * 注入块前缀 —— **唯一真源**。
  *
@@ -135,18 +238,34 @@ export function splitSentences(text) {
 /**
  * 把一段文本切成窗口。
  * @param {string} text
- * @param {{targetChars?:number, maxChars?:number}} opts
+ * @param {{targetChars?:number, maxChars?:number, context?:object, header?:string, includeEncodeText?:boolean}} opts
  *   targetChars：凑够这么多字就切一刀（默认 192）
  *   maxChars：单窗口硬上限（默认 512）；超长单句会被硬切，因为模型那边也会截断它
- * @returns {{index:number, start:number, end:number, text:string}[]}
+ *   context / header：可选 Contextual Window Header 元数据；提供时在每个窗口附带 encodeText，
+ *     但 start / end / text 严格保持指向原文零偏移，旧调用方完全向后兼容。
+ * @returns {{index:number, start:number, end:number, text:string, header?:string, encodeText?:string}[]}
  */
 export function windowsOf(text, opts = {}) {
   const target = Math.max(32, Number(opts.targetChars) || 192);
   const maxChars = Math.max(target, Number(opts.maxChars) || 512);
   const raw = String(text || '');
+  const wantEncodeText = Boolean(
+    opts && (opts.includeEncodeText === true || opts.context || (typeof opts.header === 'string' && opts.header.trim())),
+  );
+  const header = wantEncodeText
+    ? (typeof opts.header === 'string' ? opts.header.trim() : buildContextualWindowHeader(opts.context || {}))
+    : '';
+  const makeWin = (index, start, end, winText) => {
+    const win = { index, start, end, text: winText };
+    if (wantEncodeText) {
+      if (header) win.header = header;
+      win.encodeText = header ? header + NL + winText : winText;
+    }
+    return win;
+  };
   const out = [];
   let buf = null;
-  const flush = () => { if (buf) { out.push({ index: out.length, start: buf.start, end: buf.end, text: buf.text }); buf = null; } };
+  const flush = () => { if (buf) { out.push(makeWin(out.length, buf.start, buf.end, buf.text)); buf = null; } };
 
   for (const s of splitSentences(raw)) {
     // 超长单句：先 flush 缓冲区，再硬切成若干块（每块 maxChars）
@@ -161,7 +280,7 @@ export function windowsOf(text, opts = {}) {
         //   前半可能是纯缩进/换行，硬切的第一块就全是空白。
         //   ★ 空白窗口没有任何检索价值，也从不可能被查询命中，源头丢掉。
         if (!piece.trim()) continue;
-        out.push({ index: out.length, start: s.start + i, end: s.start + i + piece.length, text: piece });
+        out.push(makeWin(out.length, s.start + i, s.start + i + piece.length, piece));
       }
       continue;
     }

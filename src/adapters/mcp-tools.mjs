@@ -469,6 +469,45 @@ async function runEchoTool(name, args) {
     }
 
 if (name === 'soul_echo_search') {
+      const mode = String((args && args.mode) || 'fts').trim().toLowerCase();
+      if (mode === 'hybrid') {
+        const { echoHybridSearch } = await import('../db/echo-hybrid-search.mjs');
+        const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10;
+        let embedder = null;
+        if (args.enableVector !== false) {
+          try {
+            const hasWindowModel = st.db
+              .prepare("SELECT 1 FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' LIMIT 1")
+              .get();
+            if (hasWindowModel) {
+              const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
+              embedder = await echoEmbedderFor(modelDir);
+            }
+          } catch {
+            embedder = null;
+          }
+        }
+        const hr = await echoHybridSearch(st.db, String(args.query == null ? '' : args.query), {
+          limit,
+          since: args.since,
+          until: args.until,
+          echoSourceId: args.echoSourceId,
+          includeNonDialogue: args.includeNonDialogue === true,
+          excludeSuperseded: args.excludeSuperseded === true,
+          enableVector: args.enableVector !== false,
+          embedder,
+        });
+        return JSON.stringify(Object.assign({ db: dbPath, readonly: true, mode: 'hybrid' }, hr), null, 2);
+      }
+      if (mode !== 'fts') {
+        return JSON.stringify({
+          ok: false,
+          code: 'INVALID_INPUT',
+          db: dbPath,
+          readonly: true,
+          why: 'mode 仅支持 fts | hybrid',
+        }, null, 2);
+      }
       const r = st.echoSearch(String(args.query == null ? '' : args.query), {
         surface: args.surface,
         limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(50, Number(args.limit))) : 10,
@@ -751,20 +790,23 @@ export const TOOLS = [
     //   ★ 不合并的理由：帧是「说过的话」，派生索引是「别人建的一份索引」——两份来源不同的数据，
     //     合并查询会让「这条是谁说的、来自哪份索引」变得不可回答。
     description: 'ECHO 派生索引检索（meta.sqlite 的 echo_words / echo_summaries）——只读。'
-      + '语义与 v9 原型同一条：ECHO 同款归一 + AND + 原文子串核实，FTS 只是候选超集。'
-      + '结果是带门牌的命中：log:/v4log:<sid>#seq=<n> 与 idx:<cmp-id>。'
-      + '★ exhausted=false 只表示「没有证明完整」，不等于「后面还有」。'
-      + '★ 索引与 FTS 计数不一致时显式报 ECHO_INDEX_STALE，绝不回一份少命中的结果。',
+      + '默认 mode=fts：语义与 v9 原型同一条（ECHO 同款归一 + AND + 原文子串核实，FTS 只是候选超集）；'
+      + '可选 mode=hybrid：启用 ECHO P0 三路动态权重 RRF（FTS5 + 句窗语义向量 + 《墨》双时态账本）与 CRAG 三态门控（high/ambiguous/abstain），'
+      + '自动标注并压制已被废止的旧《墨》（superseded/supersededBy/validUntil）。'
+      + '结果带门牌：log:/v4log:<sid>#seq=<n>、idx:<cmp-id> 与 墨:<rowId>。'
+      + '★ 索引与 FTS 计数不一致时 fts 模式显式报 ECHO_INDEX_STALE，绝不回一份少命中的结果。',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '查询串（整串子串语义，大小写不敏感）' },
-        surface: { type: 'string', enum: ['all', 'words', 'summaries'], description: '搜哪一面（默认 all）' },
-        limit: { type: 'integer', description: '每个面最多几条（默认 10，上限 50）' },
+        query: { type: 'string', description: '查询串（fts 模式为整串子串语义；hybrid 模式支持自然语言+精确符号+否定/时态混合查询）' },
+        mode: { type: 'string', enum: ['fts', 'hybrid'], description: '检索模式：默认 fts；hybrid 启用 P0 三路动态 RRF + CRAG 门控 + 《墨》双时态废止链' },
+        surface: { type: 'string', enum: ['all', 'words', 'summaries'], description: '搜哪一面（仅 mode=fts，默认 all）' },
+        limit: { type: 'integer', description: '最多返回几条（默认 10，上限 50）' },
         since: { type: 'string', description: '起始时间 ISO-8601（含）' },
         until: { type: 'string', description: '截止时间 ISO-8601（含）' },
         echoSourceId: { type: 'string', description: '只搜这一个 ECHO 来源（id 见 soul_echo_stats）' },
         includeNonDialogue: { type: 'boolean', description: '可选：true 时包括 injection / other 词行；默认仅搜 dialogue 词行。摘要面不受此开关影响。' },
+        excludeSuperseded: { type: 'boolean', description: '仅 mode=hybrid：true 时彻底隐藏已被废止的旧《墨》；默认 false（保留标注 superseded/supersededBy 但大幅降权下沉）。' },
       },
       required: ['query'],
     },

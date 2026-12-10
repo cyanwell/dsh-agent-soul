@@ -550,6 +550,11 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .map(|ic| (ic.width, ic.height))
         .unwrap_or((0, 0));
     let tabs_parity_ok = WorkspaceTab::ALL.len() == 7
+        && WorkspaceTab::ALL
+            .iter()
+            .map(|t| t.label_zh())
+            .collect::<Vec<_>>()
+            == vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
         && PluginsHubSubTab::ALL.len() == 3
         && SettingsSubTab::ALL.len() == 6;
     let ext_panels_clean = WorkspaceTab::ALL
@@ -689,7 +694,7 @@ pub fn verify_all_api_models_deserialize() -> bool {
     let status_json = r#"{"at":"2026-12-02T00:00:00Z","tookMs":45,"core":{"pid":1234,"uptimeSec":300,"rssMB":88},"watermarks":{"lead":{"ok":true,"pct":42.5},"active":{"ok":true,"count":2},"mirror":{"ok":true,"pct":12.1}},"layers":{"echo":{"key":"echo","name":"ECHO","level":"ok","items":[{"label":"会话容器","value":42,"unit":"个"}]}}}"#;
     let harnesses_json = r#"{"ok":true,"total":5,"installedCount":2,"connectedCount":1,"harnesses":[{"id":"dsh","name":"DeepSeek Harness","installed":true,"connected":true},{"id":"antigravity","name":"Antigravity","installed":true,"connected":false}]}"#;
     let search_json = r#"{"ok":true,"query":"soul","engine":"rust","tookMs":4,"hits":[{"sessionId":"s1","seq":7,"snippet":"hello soul world"}]}"#;
-    let plugins_json = r#"{"ok":true,"total":3,"active":3,"disabled":0,"faulted":0,"dynamicTools":5,"dynamicRoutes":3,"plugins":[{"id":"peer-watchdog","name":"双核互备自愈看护","version":"1.0.0","enabled":true,"status":"active","rev":2,"counts":{"tools":3,"routes":3}}],"snapshots":[{"id":"snap-1","reason":"manual"}]}"#;
+    let plugins_json = r#"{"ok":true,"total":3,"active":3,"disabled":0,"faulted":0,"dynamicTools":5,"dynamicMcpTools":1,"dynamicRoutes":3,"plugins":[{"id":"peer-watchdog","name":"双核互备自愈看护","version":"1.0.0","enabled":true,"status":"active","rev":2,"counts":{"tools":3,"mcpTools":1,"routes":3},"tools":["peer_probe"],"mcpTools":["soul_peer_status"],"routes":[{"method":"GET","pattern":"/api/p/peer-watchdog/ui"}]}],"snapshots":[{"id":"snap-1","reason":"manual"}]}"#;
     let dualcore_json = r#"{"ok":true,"plugin":"peer-watchdog","hostMutationPolicy":"read-only-proposal","peers":{"dsh":{"id":"dsh","name":"DSH","state":"healthy","failThreshold":3,"consecutiveFailures":0,"lastLatencyMs":12}}}"#;
     let fed_json = r#"{"ok":true,"total":2,"peers":[{"id":"dsh","platform":"dsh","label":"DSH","status":"online","transport":"ws-push","unreadCount":1},{"id":"antigravity","platform":"antigravity","label":"Antigravity","status":"standby","transport":"mcp-inbox","unreadCount":0}]}"#;
 
@@ -710,6 +715,10 @@ pub fn verify_all_api_models_deserialize() -> bool {
                 && hr.installed_count == 2
                 && sr.hits.len() == 1
                 && pl.plugins.len() == 1
+                && pl.plugins[0].routes.len() == 1
+                && pl.plugins[0].routes[0].pattern == "/api/p/peer-watchdog/ui"
+                && pl.plugins[0].tools.len() == 1
+                && pl.plugins[0].mcp_tools.len() == 1
                 && dc.peer_list().len() == 1
                 && fd.peers.len() == 2
     )
@@ -1330,8 +1339,15 @@ mod tests {
             SETTINGS_PANEL_UI_LABELS,
         };
 
-        // 1. 校验 7 大核心主导航（含事件与 Aurabot 控制面板）、扩展空间、PluginsHub 3 子页与全站新面板静态文案 100% 零豆腐块
+        // 1. 校验 7 大正交主域（对话 / 灵境 / 记忆 / 团队 / AuraBot / 插件 / 设置）、子域路由、PluginsHub 3 子页与全站静态文案 100% 零豆腐块
         assert_eq!(WorkspaceTab::ALL.len(), 7);
+        assert_eq!(
+            WorkspaceTab::ALL
+                .iter()
+                .map(|t| t.label_zh())
+                .collect::<Vec<_>>(),
+            vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
+        );
         assert_eq!(PluginsHubSubTab::ALL.len(), 3);
         for tab in WorkspaceTab::ALL
             .iter()

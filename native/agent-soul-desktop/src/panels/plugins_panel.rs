@@ -6,7 +6,9 @@ use super::{
     render_section_title, themed_glass_card, truncate_chars, PanelsState,
 };
 use crate::api::ApiHub;
-use crate::models::{DshTurboStatusResponse, DualCoreStatusResponse, HarnessStatusResponse};
+use crate::models::{
+    DshTurboStatusResponse, DualCoreStatusResponse, HarnessStatusResponse, PluginItem,
+};
 use crate::theme::{active_palette, palette};
 use crate::ui_kit::{
     action_pill_button, paint_glass_panel, paint_icon, paint_metric_ring, status_beacon, IconKind,
@@ -19,6 +21,79 @@ use egui::{
 // ════════════════════════════════════════════════════════════════════════════
 // ③ 微内核插件工坊 (`Plugins`)
 // ════════════════════════════════════════════════════════════════════════════
+
+fn resolve_plugin_native_panel(p: &PluginItem) -> Option<&str> {
+    if let Some(np) = p
+        .ui
+        .as_ref()
+        .and_then(|u| u.native_panel.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(np);
+    }
+    let id_lower = p.id.trim().to_ascii_lowercase();
+    match id_lower.as_str() {
+        "dejavu" => Some("dejavu"),
+        "agent-committee" | "committee" => Some("committee"),
+        "always-on-intent" | "always_on_intent" => Some("always-on-intent"),
+        "peer-watchdog" | "dualcore" => Some("dualcore"),
+        "cognitive" => Some("cognitive"),
+        "team" => Some("team"),
+        "federation" => Some("federation"),
+        "echo" => Some("echo"),
+        "vital" => Some("vital"),
+        _ if id_lower.contains("aurabot") => Some("aurabot"),
+        _ => None,
+    }
+}
+
+fn resolve_plugin_web_url(p: &PluginItem) -> Option<String> {
+    if let Some(url) = p
+        .ui
+        .as_ref()
+        .and_then(|u| u.web_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(url.to_string());
+    }
+    let expected_ui = format!("/api/p/{}/ui", p.id.trim());
+    let is_get_route = |method: &str| {
+        let m = method.trim().to_ascii_uppercase();
+        m.is_empty() || m == "GET" || m == "*" || m == "ALL" || m.split(',').any(|x| x.trim() == "GET")
+    };
+    if let Some(r) = p.routes.iter().find(|r| {
+        is_get_route(&r.method)
+            && (r.pattern.trim() == expected_ui
+                || r.pattern.trim().trim_end_matches('/') == expected_ui)
+    }) {
+        return Some(r.pattern.trim().to_string());
+    }
+    p.routes
+        .iter()
+        .find(|r| {
+            let pat = r.pattern.trim();
+            is_get_route(&r.method)
+                && pat.starts_with("/api/p/")
+                && (pat.ends_with("/ui") || pat.ends_with("/ui/"))
+        })
+        .map(|r| r.pattern.trim().to_string())
+}
+
+fn native_panel_icon(target: &str) -> IconKind {
+    match target.trim().to_ascii_lowercase().as_str() {
+        "dejavu" | "cognitive" => IconKind::EyeDejaVu,
+        "always-on-intent" | "always_on_intent" => IconKind::Sparkles,
+        "committee" | "team" => IconKind::CommitteeGroup,
+        "aurabot" | "events" => IconKind::VoiceWave,
+        "dualcore" => IconKind::DualCoreShield,
+        "federation" => IconKind::FederationMesh,
+        "echo" => IconKind::SearchEcho,
+        "vital" => IconKind::VitalPulse,
+        _ => IconKind::PluginCube,
+    }
+}
 
 pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     let tp = active_palette();
@@ -290,26 +365,21 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                         }
 
                                         ui.add_space(8.0);
+                                        let native_panel = resolve_plugin_native_panel(p);
+                                        let web_url = resolve_plugin_web_url(p);
+                                        let has_ui_panel =
+                                            native_panel.is_some() || web_url.is_some();
+                                        let details_open =
+                                            state.expanded_plugin_details.contains(&p.id);
+                                        let mut toggle_details = false;
+
                                         ui.horizontal_wrapped(|ui| {
-                                            let native_panel = p
-                                                .ui
-                                                .as_ref()
-                                                .and_then(|u| u.native_panel.as_deref())
-                                                .or(match p.id.as_str() {
-                                                    "dejavu" => Some("dejavu"),
-                                                    "agent-committee" => Some("committee"),
-                                                    _ => None,
-                                                });
                                             if p.status == "active" {
                                                 if let Some(np) = native_panel {
                                                     if action_pill_button(
                                                         ui,
-                                                        Some(if np == "dejavu" {
-                                                            IconKind::EyeDejaVu
-                                                        } else {
-                                                            IconKind::CommitteeGroup
-                                                        }),
-                                                        "打开工作台",
+                                                        Some(native_panel_icon(np)),
+                                                        "打开面板",
                                                         crate::theme::active_palette().semantic_ok,
                                                         true,
                                                         elapsed,
@@ -319,25 +389,53 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                         state.pending_open_tab =
                                                             Some(np.to_string());
                                                     }
-                                                }
-                                                if let Some(web_url) = p
-                                                    .ui
-                                                    .as_ref()
-                                                    .and_then(|u| u.web_url.as_deref())
-                                                {
+                                                    if let Some(ref wurl) = web_url {
+                                                        if action_pill_button(
+                                                            ui,
+                                                            Some(IconKind::Galaxy),
+                                                            "Web 面板",
+                                                            tp.accent_primary,
+                                                            false,
+                                                            elapsed,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            state.pending_open_url =
+                                                                Some(wurl.clone());
+                                                        }
+                                                    }
+                                                } else if let Some(ref wurl) = web_url {
                                                     if action_pill_button(
                                                         ui,
                                                         Some(IconKind::Galaxy),
-                                                        "Web 面板",
-                                                        tp.accent_primary,
-                                                        false,
+                                                        "打开面板",
+                                                        crate::theme::active_palette().semantic_ok,
+                                                        true,
                                                         elapsed,
                                                     )
                                                     .clicked()
                                                     {
                                                         state.pending_open_url =
-                                                            Some(web_url.to_string());
+                                                            Some(wurl.clone());
                                                     }
+                                                }
+                                            }
+                                            if !has_ui_panel || p.status != "active" {
+                                                if action_pill_button(
+                                                    ui,
+                                                    Some(IconKind::Layers),
+                                                    if details_open {
+                                                        "收起详情"
+                                                    } else {
+                                                        "查看路由/工具"
+                                                    },
+                                                    tp.accent_primary,
+                                                    details_open,
+                                                    elapsed,
+                                                )
+                                                .clicked()
+                                                {
+                                                    toggle_details = true;
                                                 }
                                             }
                                             if action_pill_button(
@@ -393,6 +491,115 @@ pub fn render_plugins_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, 
                                                 );
                                             }
                                         });
+
+                                        if toggle_details {
+                                            if details_open {
+                                                state.expanded_plugin_details.remove(&p.id);
+                                            } else {
+                                                state.expanded_plugin_details.insert(p.id.clone());
+                                            }
+                                        }
+
+                                        if state.expanded_plugin_details.contains(&p.id) {
+                                            ui.add_space(6.0);
+                                            Frame::NONE
+                                                .fill(palette::with_alpha(
+                                                    tp.bg_input,
+                                                    if tp.is_light { 220 } else { 168 },
+                                                ))
+                                                .stroke(Stroke::new(
+                                                    0.8_f32,
+                                                    palette::with_alpha(tp.border_glass, 145),
+                                                ))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 8))
+                                                .show(ui, |ui| {
+                                                    let has_any = !p.tools.is_empty()
+                                                        || !p.mcp_tools.is_empty()
+                                                        || !p.routes.is_empty();
+                                                    if !has_any {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "当前为后台服务插件，未注册工具、MCP 工具或 HTTP 路由。",
+                                                            )
+                                                            .size(11.0)
+                                                            .color(tp.text_muted),
+                                                        );
+                                                        return;
+                                                    }
+                                                    if !p.tools.is_empty() {
+                                                        ui.label(
+                                                            crate::ui_kit::bold_text(
+                                                                format!("动态工具 ({})", p.tools.len()),
+                                                                11.0,
+                                                                tp.accent_secondary,
+                                                            ),
+                                                        );
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            for tool in &p.tools {
+                                                                render_chip_badge(
+                                                                    ui,
+                                                                    tool,
+                                                                    tp.accent_secondary,
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    if !p.mcp_tools.is_empty() {
+                                                        ui.label(
+                                                            crate::ui_kit::bold_text(
+                                                                format!(
+                                                                    "MCP 工具 ({})",
+                                                                    p.mcp_tools.len()
+                                                                ),
+                                                                11.0,
+                                                                tp.accent_primary,
+                                                            ),
+                                                        );
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            for mtool in &p.mcp_tools {
+                                                                render_chip_badge(
+                                                                    ui,
+                                                                    mtool,
+                                                                    tp.accent_primary,
+                                                                );
+                                                            }
+                                                        });
+                                                        ui.add_space(4.0);
+                                                    }
+                                                    if !p.routes.is_empty() {
+                                                        ui.label(
+                                                            crate::ui_kit::bold_text(
+                                                                format!(
+                                                                    "HTTP 路由 ({})",
+                                                                    p.routes.len()
+                                                                ),
+                                                                11.0,
+                                                                tp.accent_highlight,
+                                                            ),
+                                                        );
+                                                        for r in &p.routes {
+                                                            let method = if r.method.trim().is_empty() {
+                                                                "GET"
+                                                            } else {
+                                                                r.method.trim()
+                                                            };
+                                                            ui.label(
+                                                                crate::ui_kit::mono_meta(
+                                                                    format!(
+                                                                        "{}  {}",
+                                                                        method,
+                                                                        r.pattern.trim()
+                                                                    ),
+                                                                    11.0,
+                                                                    tp.text_secondary,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                        }
                                     });
                                 }
                             });

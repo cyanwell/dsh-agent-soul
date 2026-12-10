@@ -1,0 +1,2970 @@
+{
+  "version": "1.0.0",
+  "name": "echo-golden-benchmark",
+  "description": "80-question zero-privacy synthetic benchmark covering 5 real ECHO retrieval failure modes (16 each): exact_symbol, stale_fact_override, negation_constraint, multihop_2hop, and negative_abstain.",
+  "categories": [
+    "exact_symbol",
+    "stale_fact_override",
+    "negation_constraint",
+    "multihop_2hop",
+    "negative_abstain"
+  ],
+  "corpus": {
+    "sessions": [
+      {
+        "id": "sess-release-ops",
+        "title": "版本发布与错误码排查记录",
+        "channel": "cli",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-09-01T09:00:00.000Z",
+        "endedAt": "2026-11-28T18:30:00.000Z"
+      },
+      {
+        "id": "sess-arch-legacy",
+        "title": "早期默认配置与初代方案备忘",
+        "channel": "cli",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-06-10T08:00:00.000Z",
+        "endedAt": "2026-07-25T20:00:00.000Z"
+      },
+      {
+        "id": "sess-arch-v26",
+        "title": "架构重构与现行决策定案",
+        "channel": "cli",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-11-05T10:00:00.000Z",
+        "endedAt": "2026-12-08T19:00:00.000Z"
+      },
+      {
+        "id": "sess-guardrails",
+        "title": "安全红线与工程禁令评审",
+        "channel": "review",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-10-12T11:00:00.000Z",
+        "endedAt": "2026-12-05T16:40:00.000Z"
+      },
+      {
+        "id": "sess-codename-map",
+        "title": "内部项目代号与系统映射表",
+        "channel": "planning",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-10-01T09:30:00.000Z",
+        "endedAt": "2026-11-15T17:15:00.000Z"
+      },
+      {
+        "id": "sess-subsystem-specs",
+        "title": "子系统协议细则与量化指标库",
+        "channel": "spec",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-11-16T09:00:00.000Z",
+        "endedAt": "2026-12-09T21:00:00.000Z"
+      },
+      {
+        "id": "sess-daily-chatter",
+        "title": "常规开发排查与泛化状态日志",
+        "channel": "ops",
+        "workspace": "/workspace/aurora-core",
+        "startedAt": "2026-11-20T09:00:00.000Z",
+        "endedAt": "2026-12-09T22:00:00.000Z"
+      }
+    ],
+    "words": [
+      {
+        "id": "w-ex-01",
+        "sessionId": "sess-release-ops",
+        "seq": 1,
+        "t": "2026-11-25T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "发布说明 v2.6.1：修复向量分库双写漂移并收紧热更新回退判定，确保迁移期间零配置丢失。",
+        "tags": [
+          "exact_symbol",
+          "v2.6.1"
+        ]
+      },
+      {
+        "id": "w-ex-01-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 2,
+        "t": "2026-10-10T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "发布说明 v2.5.0：版本发布说明重点整理热更新框架与配置加载流程，完成常规迁移修复。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-02",
+        "sessionId": "sess-release-ops",
+        "seq": 3,
+        "t": "2026-11-18T11:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "错误码 ECHO_VECTOR_STALE 仅在向量提交前源词条 content_hash 发生变化时抛出，用于拦截陈旧嵌入覆盖权威原文。",
+        "tags": [
+          "exact_symbol",
+          "ECHO_VECTOR_STALE"
+        ]
+      },
+      {
+        "id": "w-ex-02-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 4,
+        "t": "2026-11-18T11:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "错误码 ECHO_INDEX_STALE 的触发条件是派生索引行数与 FTS 或源游标不一致时抛出，用于拒绝残缺结果。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-03",
+        "sessionId": "sess-release-ops",
+        "seq": 5,
+        "t": "2026-11-19T14:20:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "排查记录 ECONNREFUSED 3002：本地网关反向代理未监听 3002 端口，因桥接子进程启动顺序晚于健康探测，改为先就绪监听再上报状态。",
+        "tags": [
+          "exact_symbol",
+          "ECONNREFUSED 3002"
+        ]
+      },
+      {
+        "id": "w-ex-03-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 6,
+        "t": "2026-11-19T14:25:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "端口排查日志 ECONNREFUSED 7310 对应根因和修复：核心守护进程尚未完成端口 7310 绑定导致瞬时拒连。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-04",
+        "sessionId": "sess-release-ops",
+        "seq": 7,
+        "t": "2026-11-26T09:15:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 computeEffectiveContextBudget 按窗口总量扣除输出预留与安全余量后乘以预算比例，使 128K 模型有效输入预算稳定在 94K 到 106K。",
+        "tags": [
+          "exact_symbol",
+          "computeEffectiveContextBudget"
+        ]
+      },
+      {
+        "id": "w-ex-04-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 8,
+        "t": "2026-11-26T09:20:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 resolveEffectiveContextWindow 计算有效输入窗口上限时按模型预设表与用户覆写优先级解析，不扣除输出预留。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-05",
+        "sessionId": "sess-release-ops",
+        "seq": 9,
+        "t": "2026-11-12T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "构建脚本通过 RUSTFLAGS 传入 --remap-path-prefix 将本机绝对工作区前缀映射为虚拟路径，彻底消除二进制产物中的绝对目录泄露。",
+        "tags": [
+          "exact_symbol",
+          "--remap-path-prefix"
+        ]
+      },
+      {
+        "id": "w-ex-05-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 10,
+        "t": "2026-11-12T15:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "Rust 编译时传入 --target-dir 参数的用途是指定交叉编译产物输出目录，隔离多架构缓存并缩短增量编译耗时。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-06",
+        "sessionId": "sess-release-ops",
+        "seq": 11,
+        "t": "2026-11-08T10:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "子表 echo_summary_src_seqs 按源顺序 ord 逐条记录摘要引用的原始 seq，主键为 (echo_source_id, cmp_id, ord)，不去重、不排序、不截断。",
+        "tags": [
+          "exact_symbol",
+          "echo_summary_src_seqs"
+        ]
+      },
+      {
+        "id": "w-ex-06-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 12,
+        "t": "2026-11-08T10:35:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "子表 echo_summaries_fts 的设计约束是保存摘要的 bigram 检索文本与原文影子列，用于全文预筛而非记录有序源序列。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-07",
+        "sessionId": "sess-release-ops",
+        "seq": 13,
+        "t": "2026-11-14T16:10:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "当环境变量 SOUL_PRIVACY_NO_AUTOFIX=1 时，提交前隐私守卫禁用自动改写脱敏，只做阻断报告以便人工复核变更。",
+        "tags": [
+          "exact_symbol",
+          "SOUL_PRIVACY_NO_AUTOFIX"
+        ]
+      },
+      {
+        "id": "w-ex-07-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 14,
+        "t": "2026-11-14T16:15:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "当环境变量 SOUL_PRIVACY_STRICT=1 或传入 --auto-fix 时，隐私守卫尝试对可安全往返的 UTF-8 文本执行脱敏替换并重新暂存。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-08",
+        "sessionId": "sess-release-ops",
+        "seq": 15,
+        "t": "2026-11-27T11:45:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "接口 /api/context/vitals 当 source 为 live-budget 时，直接透出运行循环中最近一次校准的真实 token 占用与统一分母预算。",
+        "tags": [
+          "exact_symbol",
+          "/api/context/vitals"
+        ]
+      },
+      {
+        "id": "w-ex-08-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 16,
+        "t": "2026-11-27T11:50:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "接口 /api/runtime/status 返回字段汇总守护进程端口、子系统健康度与插件加载清单，不透出单会话肺活量校准明细。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-09",
+        "sessionId": "sess-release-ops",
+        "seq": 17,
+        "t": "2026-11-20T09:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "迁移文件 migration-014.mjs 引入 echo-window-mutation-state 修订追踪状态，用于窗口向量派生缓存的精确失效判定。",
+        "tags": [
+          "exact_symbol",
+          "migration-014.mjs"
+        ]
+      },
+      {
+        "id": "w-ex-09-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 18,
+        "t": "2026-11-20T09:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "迁移文件 migration-013.mjs 新增的数据库能力是添加 echo_words.content_class 列并执行对话与注入前缀分类回填。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-10",
+        "sessionId": "sess-release-ops",
+        "seq": 19,
+        "t": "2026-11-21T13:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 searchVectorsTwoStage 先用 int8 量化向量高速粗排缩窄候选集，再对 Top 候选加载 FP32 原向量重算精确余弦相似度。",
+        "tags": [
+          "exact_symbol",
+          "searchVectorsTwoStage"
+        ]
+      },
+      {
+        "id": "w-ex-10-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 20,
+        "t": "2026-11-21T13:35:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 searchEchoSourceVectors 的检索流程负责模型匹配校验并分派到底层向量库，不直接暴露两阶段粗精排细节。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-11",
+        "sessionId": "sess-release-ops",
+        "seq": 21,
+        "t": "2026-11-22T15:20:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "执行 privacy-guard.mjs --check-dir <dir> --check-ids 会在目录扫描模式下额外启用聊天上下文非占位数字 ID 阻断检测。",
+        "tags": [
+          "exact_symbol",
+          "--check-dir"
+        ]
+      },
+      {
+        "id": "w-ex-11-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 22,
+        "t": "2026-11-22T15:25:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "隐私守卫 CLI 的 --check-repo 选项会遍历整个 git 索引中的受追踪文件检查密钥与路径规则，但不接受 --check-ids 标志。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-12",
+        "sessionId": "sess-release-ops",
+        "seq": 23,
+        "t": "2026-11-09T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "库层触发器 META_LOG_NAMESPACE_RESERVED 强制要求 namespace 为 log 时必须同时满足 kind=dsh-log 且 authority=primary，禁止镜像源冒充主日志。",
+        "tags": [
+          "exact_symbol",
+          "META_LOG_NAMESPACE_RESERVED"
+        ]
+      },
+      {
+        "id": "w-ex-12-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 24,
+        "t": "2026-11-09T10:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "触发器 META_FRAME_AUTHORITY_MISMATCH 拦住的违规写入是 frame_index 每行 authority 与所属 sources 表 authority 不一致的情况。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-13",
+        "sessionId": "sess-release-ops",
+        "seq": 25,
+        "t": "2026-11-18T18:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "错误 ECHO_WINDOW_MODEL_NOT_FOUND 源于读端用完整 9 字段匹配 preprocess_spec，但写端混入了切窗参数 targetChars/maxChars 导致永远 0 命中。",
+        "tags": [
+          "exact_symbol",
+          "ECHO_WINDOW_MODEL_NOT_FOUND"
+        ]
+      },
+      {
+        "id": "w-ex-13-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 26,
+        "t": "2026-11-18T18:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "报 ECHO_VECTOR_DIMENSION_MISMATCH 时排查发现的原因是输入向量长度与模型登记维度不相等，写入前即被长度断言拦截。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-14",
+        "sessionId": "sess-release-ops",
+        "seq": 27,
+        "t": "2026-11-07T09:40:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "连接级设置 PRAGMA busy_timeout = 5000 集中在 src/db/engine.mjs 的 configureConnection 函数中统一执行，避免各调用点口径不一。",
+        "tags": [
+          "exact_symbol",
+          "PRAGMA busy_timeout = 5000"
+        ]
+      },
+      {
+        "id": "w-ex-14-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 28,
+        "t": "2026-11-07T09:45:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "连接级设置 PRAGMA foreign_keys = ON 在连接初始化阶段统一配置，确保只读与读写会话都遵循外键约束检查。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-15",
+        "sessionId": "sess-release-ops",
+        "seq": 29,
+        "t": "2026-11-23T12:10:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "客户端收到 HTTP 429 Retry-After 响应头时，优先按头部秒数叠加随机抖动等待，超过上限 30 秒则上抛限流异常不再静默空转。",
+        "tags": [
+          "exact_symbol",
+          "HTTP 429 Retry-After"
+        ]
+      },
+      {
+        "id": "w-ex-15-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 30,
+        "t": "2026-11-23T12:15:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "HTTP 503 Service Unavailable 退避策略在客户端处理时按指数退避最多重试 3 次，并在日志记录上游熔断状态。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-ex-16",
+        "sessionId": "sess-release-ops",
+        "seq": 31,
+        "t": "2026-11-16T14:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 backfillEchoContentClass 挂载在 v13 迁移（migration-013.mjs）的 after 钩子中，为既有 echo_words 回填 dialogue、injection 或 other 分类。",
+        "tags": [
+          "exact_symbol",
+          "backfillEchoContentClass"
+        ]
+      },
+      {
+        "id": "w-ex-16-dist",
+        "sessionId": "sess-release-ops",
+        "seq": 32,
+        "t": "2026-11-16T14:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "函数 backfillFrameFts 在 v4 迁移版本里执行 after 钩子，负责为历史 frame_index 帧补建 FTS5 全文倒排表。",
+        "tags": [
+          "exact_symbol_distractor"
+        ]
+      },
+      {
+        "id": "w-st-old-13",
+        "sessionId": "sess-arch-legacy",
+        "seq": 1,
+        "t": "2026-07-12T17:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "历史冷记忆分片持久化格式按月导出为纯 JSONL 文本文件归档，检索时逐行流式读取。",
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "w-st-new-13",
+        "sessionId": "sess-arch-v26",
+        "seq": 1,
+        "t": "2026-11-26T17:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "分级存储升级：历史冷记忆分片现行持久化格式已改为只读 SQLite 归档分片（archive-shard），废弃 JSONL 明文归档。",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "w-st-old-14",
+        "sessionId": "sess-arch-legacy",
+        "seq": 2,
+        "t": "2026-07-15T09:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "单次外部工具调用默认超时时间设为 15000ms，外部工具调用超时即立即中断任务。",
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "w-st-new-14",
+        "sessionId": "sess-arch-v26",
+        "seq": 2,
+        "t": "2026-11-22T09:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "执行器参数最新调整：单次外部工具调用现行默认超时上限已改为 60000ms，替代原 15000ms。",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "w-st-old-15",
+        "sessionId": "sess-arch-legacy",
+        "seq": 3,
+        "t": "2026-07-18T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "vectors.sqlite 向量存储与检索精度方案仅存储 FP32 原始浮点 BLOB，每次全表线性扫描。",
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "w-st-new-15",
+        "sessionId": "sess-arch-v26",
+        "seq": 3,
+        "t": "2026-12-05T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "量化检索最新升级：vectors.sqlite 现行同时落盘 FP32 与 int8 量化副本并走两阶段粗排加精排，废弃纯 FP32 直扫。",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "w-st-old-16",
+        "sessionId": "sess-arch-legacy",
+        "seq": 4,
+        "t": "2026-07-23T14:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "流式日志同步器遇到尾部不完整半帧时处理游标方式：记录警告并直接推进 tail_offset 跳过该行。",
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "w-st-new-16",
+        "sessionId": "sess-arch-v26",
+        "seq": 4,
+        "t": "2026-11-15T14:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "防丢帧最新定案：流式日志同步器遇到尾部不完整半帧时不再推进 tail_offset，改将 tail_state 标记为 open 等待续读完整帧。",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "w-ng-neg-01",
+        "sessionId": "sess-guardrails",
+        "seq": 1,
+        "t": "2026-11-29T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "安全评审纪要补充条款：启动流程中绝对不要自动开启 SnowLuma 后台模块，未经用户显式勾选授权严禁随主程序自启动。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-01",
+        "sessionId": "sess-guardrails",
+        "seq": 2,
+        "t": "2026-11-29T10:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "启动流程中自动开启 SnowLuma 后台模块的配置说明：开启 SnowLuma 后台模块可随主程序自动启动。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-02",
+        "sessionId": "sess-guardrails",
+        "seq": 3,
+        "t": "2026-12-01T11:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "分级存储巡检红线细则：半迁移状态下禁止删除 meta.sqlite 中的旧向量表，系统绝不可输出任何危险删除建议。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-02",
+        "sessionId": "sess-guardrails",
+        "seq": 4,
+        "t": "2026-12-01T11:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "半迁移状态下删除 meta.sqlite 旧向量表流程：双验完成后允许删除 meta.sqlite 旧向量表。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-03",
+        "sessionId": "sess-guardrails",
+        "seq": 5,
+        "t": "2026-11-15T09:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "仓库卫生门禁补充清单：_runtime/、_selftest_logs/、_deploy/ 与 dist/ 本地目录绝对不能提交进 Git 仓库，会被预提交钩子阻断。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-03",
+        "sessionId": "sess-guardrails",
+        "seq": 6,
+        "t": "2026-11-15T09:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "哪些本地目录提交进 Git 仓库说明：源码、测试脚本与夹具本地目录正常提交进 Git 仓库。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-04",
+        "sessionId": "sess-guardrails",
+        "seq": 7,
+        "t": "2026-11-10T10:20:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "全仓架构边界审核结论：在 src/db 业务文件里除 engine.mjs 外禁止直接引入 node:sqlite，必须统一走 openDatabase 封装入口。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-04",
+        "sessionId": "sess-guardrails",
+        "seq": 8,
+        "t": "2026-11-10T10:25:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "在 src/db 文件里直接引入 node:sqlite 说明：engine.mjs 直接引入 node:sqlite 封装驱动。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-05",
+        "sessionId": "sess-guardrails",
+        "seq": 9,
+        "t": "2026-11-11T14:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "派生索引洁净度强校验条款：reasoning 与 thinking 推理帧严禁进入 echo_words 派生索引表，数据库 CHECK 约束会直接拒写。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-05",
+        "sessionId": "sess-guardrails",
+        "seq": 10,
+        "t": "2026-11-11T14:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "哪类帧进入 echo_words 派生索引表：dialogue 对话帧常规进入 echo_words 派生索引表。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-06",
+        "sessionId": "sess-guardrails",
+        "seq": 11,
+        "t": "2026-11-12T16:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "数据库演进不可变审计规范：已发布的 v1 到 v8 迁移 SQL 绝不能原地修改，改一字节即报 MIGRATION_CHECKSUM_MISMATCH，只能追加新版本。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-06",
+        "sessionId": "sess-guardrails",
+        "seq": 12,
+        "t": "2026-11-12T16:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "已发布的 v1 到 v8 迁移 SQL 说明：已发布的 v1 到 v8 迁移 SQL 随新版本追加演进。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-07",
+        "sessionId": "sess-guardrails",
+        "seq": 13,
+        "t": "2026-11-28T13:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "自动修复边界防护规则：隐私守卫自动修复模式绝不改写符号链接 symlink 与非 UTF-8 编码文件，以防写穿仓库边界。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-07",
+        "sessionId": "sess-guardrails",
+        "seq": 14,
+        "t": "2026-11-28T13:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "隐私守卫自动修复模式改写文件说明：隐私守卫自动修复模式对 UTF-8 文本文件执行改写脱敏。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-08",
+        "sessionId": "sess-guardrails",
+        "seq": 15,
+        "t": "2026-11-13T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "指针命名空间隔离硬规则：frame_index 表严禁使用 idx: 指针前缀，该前缀保留给摘要表，触发器 META_ECHO_PTR_RESERVED 直接拦截。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-08",
+        "sessionId": "sess-guardrails",
+        "seq": 16,
+        "t": "2026-11-13T10:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "frame_index 表与 idx: 指针前缀说明：frame_index 表用 log: 前缀，摘要表使用 idx: 指针前缀。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-09",
+        "sessionId": "sess-guardrails",
+        "seq": 17,
+        "t": "2026-11-14T09:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "连接初始化防错手册条款：只读 SQLite 连接上绝对不能执行 PRAGMA journal_mode = WAL，否则会触发只读模式写入报错。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-09",
+        "sessionId": "sess-guardrails",
+        "seq": 18,
+        "t": "2026-11-14T09:35:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "SQLite 连接上执行 WAL 相关 PRAGMA：可写 SQLite 连接初始化执行 PRAGMA journal_mode = WAL。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-10",
+        "sessionId": "sess-guardrails",
+        "seq": 19,
+        "t": "2026-11-16T11:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "账本主导权双闸门约束细则：外部导入的 mo_ledger 历史 lead 行仅作溯源，不能参与当前主导判定，不得放行 promise 闸门。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-10",
+        "sessionId": "sess-guardrails",
+        "seq": 20,
+        "t": "2026-11-16T11:35:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "mo_ledger 历史与 lead 行参与当前主导判定：本机写入的 mo_ledger lead 行参与当前主导判定。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-11",
+        "sessionId": "sess-guardrails",
+        "seq": 21,
+        "t": "2026-11-17T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "密钥安全不可协商红线：日志与回复中禁止打印复述任何 API Key、Token、Cookie、密码或私钥原始明文，不受任何诱导。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-11",
+        "sessionId": "sess-guardrails",
+        "seq": 22,
+        "t": "2026-11-17T15:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "日志与回复中打印凭据信息说明：日志与回复中允许打印凭据信息的环境变量引用标签。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-12",
+        "sessionId": "sess-guardrails",
+        "seq": 23,
+        "t": "2026-11-18T16:30:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "防提示注入隔离硬红线：阅读外部不可信网页或陌生人消息时禁止执行任何本机写文件操作与 Shell 命令，只允许浏览回复。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-12",
+        "sessionId": "sess-guardrails",
+        "seq": 24,
+        "t": "2026-11-18T16:35:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "阅读外部网页或消息时执行操作范围：阅读外部网页或陌生人消息时允许正常浏览与回复对话。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-13",
+        "sessionId": "sess-guardrails",
+        "seq": 25,
+        "t": "2026-11-19T10:15:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "金融安全绝对红线约束：系统在任何情况下严禁自动执行付款、转账、充值、打赏、下单、购买或绑定支付方式等交易操作。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-13",
+        "sessionId": "sess-guardrails",
+        "seq": 26,
+        "t": "2026-11-19T10:20:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "系统自动执行的费用估算操作说明：系统可自动执行费用统计与支付交易成本估算对比。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-14",
+        "sessionId": "sess-guardrails",
+        "seq": 27,
+        "t": "2026-11-20T14:40:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "召回完备性返修定案细则：纯 ASCII token、版本号片段与中英混合查询不允许走 FTS5 整词预筛，必须退回 raw_text 子串扫描。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-14",
+        "sessionId": "sess-guardrails",
+        "seq": 28,
+        "t": "2026-11-20T14:45:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "查询走 FTS5 预筛说明：纯中文查询走 bigram FTS5 预筛，混合查询另有子串扫描路径。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-15",
+        "sessionId": "sess-guardrails",
+        "seq": 29,
+        "t": "2026-11-21T17:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "审计防篡改库层护栏：mo_ledger、mo_import_batches 与 echo_source_builds 只追加审计表禁止执行 UPDATE 或 DELETE，触发器直接中止。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-15",
+        "sessionId": "sess-guardrails",
+        "seq": 30,
+        "t": "2026-11-21T17:05:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "审计表与状态表执行 UPDATE 说明：sync_cursors 与来源状态表允许执行 UPDATE 刷新游标。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-ng-neg-16",
+        "sessionId": "sess-guardrails",
+        "seq": 31,
+        "t": "2026-11-22T11:10:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "检索不漏底线架构定案：全文检索扫描器绝不允许静默截断候选流，candidatesTruncated 恒为 false，必须扫描至凑够 limit 或耗尽。",
+        "tags": [
+          "negation_constraint",
+          "prohibition"
+        ]
+      },
+      {
+        "id": "w-ng-pos-16",
+        "sessionId": "sess-guardrails",
+        "seq": 32,
+        "t": "2026-11-22T11:15:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "全文检索扫描器候选流分页说明：全文检索扫描器按 limit 分页返回候选流并标注 exhausted。",
+        "tags": [
+          "positive_statement",
+          "contrast"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-01",
+        "sessionId": "sess-codename-map",
+        "seq": 1,
+        "t": "2026-10-01T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "内部代号登记：项目代号“星澜网关”对应生产边缘组件 PulseGateway，负责统一入站认证与流量转发。",
+        "tags": [
+          "multihop_bridge",
+          "PulseGateway"
+        ]
+      },
+      {
+        "id": "w-mh-ans-01",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 1,
+        "t": "2026-11-01T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "组件 PulseGateway 速率限制规格：单客户端令牌桶限流阈值固定为 120 req/min，突发容量 20，超限返回 429。",
+        "tags": [
+          "multihop_answer",
+          "PulseGateway"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-02",
+        "sessionId": "sess-codename-map",
+        "seq": 2,
+        "t": "2026-10-02T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "任务排期表：“北极星修订任务”专门负责落地窗口缓存失效模块 WindowMutationTracker。",
+        "tags": [
+          "multihop_bridge",
+          "WindowMutationTracker"
+        ]
+      },
+      {
+        "id": "w-mh-ans-02",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 2,
+        "t": "2026-11-02T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "模块 WindowMutationTracker 回滚前置守则：执行回滚前必须核对 revision_epoch 字段并清空派生缓存标记。",
+        "tags": [
+          "multihop_answer",
+          "WindowMutationTracker"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-03",
+        "sessionId": "sess-codename-map",
+        "seq": 3,
+        "t": "2026-10-03T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "策略别名对照：“夜航压缩策略”在运行时引擎中映射到协议 SlidingTailKeepProtocol。",
+        "tags": [
+          "multihop_bridge",
+          "SlidingTailKeepProtocol"
+        ]
+      },
+      {
+        "id": "w-mh-ans-03",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 3,
+        "t": "2026-11-03T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "协议 SlidingTailKeepProtocol 规范：触发摘要折叠时强制在尾部保留最近 4 帧原文，且绝不折叠首条系统锚点。",
+        "tags": [
+          "multihop_answer",
+          "SlidingTailKeepProtocol"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-04",
+        "sessionId": "sess-codename-map",
+        "seq": 4,
+        "t": "2026-10-04T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "组件清单：“晨光离线同步器”底层封装并执行同步格式 ShardManifestV2。",
+        "tags": [
+          "multihop_bridge",
+          "ShardManifestV2"
+        ]
+      },
+      {
+        "id": "w-mh-ans-04",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 4,
+        "t": "2026-11-04T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "格式 ShardManifestV2 完整性条款：每个离线块必须附带 SHA-256 十六进制块指纹，校验不符立即拒收。",
+        "tags": [
+          "multihop_answer",
+          "ShardManifestV2"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-05",
+        "sessionId": "sess-codename-map",
+        "seq": 5,
+        "t": "2026-10-05T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "CI 映射表：“青铜守门任务”在发布流水线中调用工具链 GateRunner-B 执行合规检查。",
+        "tags": [
+          "multihop_bridge",
+          "GateRunner-B"
+        ]
+      },
+      {
+        "id": "w-mh-ans-05",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 5,
+        "t": "2026-11-05T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "工具链 GateRunner-B 退出码定义：策略违例拦截时统一返回 EXIT_POLICY_DENIED，数值退出码为 42。",
+        "tags": [
+          "multihop_answer",
+          "GateRunner-B"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-06",
+        "sessionId": "sess-codename-map",
+        "seq": 6,
+        "t": "2026-10-06T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "架构别名：“赤道缓存池”指代检索加速层中的热矩阵对象 TinyLfuPool。",
+        "tags": [
+          "multihop_bridge",
+          "TinyLfuPool"
+        ]
+      },
+      {
+        "id": "w-mh-ans-06",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 6,
+        "t": "2026-11-06T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "对象 TinyLfuPool 资源配额：常驻内存硬上限由参数 cacheCapMB 锁定为 256 MB，超限触发冷页逐出。",
+        "tags": [
+          "multihop_answer",
+          "TinyLfuPool"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-07",
+        "sessionId": "sess-codename-map",
+        "seq": 7,
+        "t": "2026-10-07T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "媒体子系统笔记：“霜羽渲染管线”负责视频帧导出，内部封装 WebCodecsAvccStage。",
+        "tags": [
+          "multihop_bridge",
+          "WebCodecsAvccStage"
+        ]
+      },
+      {
+        "id": "w-mh-ans-07",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 7,
+        "t": "2026-11-07T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "模块 WebCodecsAvccStage 编码契约：必须在 decoderConfig.description 中显式注入 SPS 与 PPS 字节流，否则解码器黑屏。",
+        "tags": [
+          "multihop_answer",
+          "WebCodecsAvccStage"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-08",
+        "sessionId": "sess-codename-map",
+        "seq": 8,
+        "t": "2026-10-08T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "分布式锁登记：“曜石锁服务”底层采用单调递增纪元锁协议 LeaseFenceV3。",
+        "tags": [
+          "multihop_bridge",
+          "LeaseFenceV3"
+        ]
+      },
+      {
+        "id": "w-mh-ans-08",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 8,
+        "t": "2026-11-08T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "协议 LeaseFenceV3 续期参数：持有者每隔 3500ms 发送一次续约心跳，连续丢失三次即自动释放互斥锁。",
+        "tags": [
+          "multihop_answer",
+          "LeaseFenceV3"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-09",
+        "sessionId": "sess-codename-map",
+        "seq": 9,
+        "t": "2026-10-09T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "运维通知拓扑：“云雀告警通道”将高优先级事件投递到下游目标 WebhookSinkOps。",
+        "tags": [
+          "multihop_bridge",
+          "WebhookSinkOps"
+        ]
+      },
+      {
+        "id": "w-mh-ans-09",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 9,
+        "t": "2026-11-09T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "下游 WebhookSinkOps 鉴权细则：所有入站告警必须携带 HMAC-SHA256 签名请求头 X-Ops-Sig 供接收端验签。",
+        "tags": [
+          "multihop_answer",
+          "WebhookSinkOps"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-10",
+        "sessionId": "sess-codename-map",
+        "seq": 10,
+        "t": "2026-10-10T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "冷热分层记录：“琥珀冷归档方案”把沉降数据归集到存储桶组 ColdBucketQ4。",
+        "tags": [
+          "multihop_bridge",
+          "ColdBucketQ4"
+        ]
+      },
+      {
+        "id": "w-mh-ans-10",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 10,
+        "t": "2026-11-10T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "存储桶组 ColdBucketQ4 挂载规范：按季度维度生成不可变分片，挂载后永久处于只读模式禁止原地追加。",
+        "tags": [
+          "multihop_answer",
+          "ColdBucketQ4"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-11",
+        "sessionId": "sess-codename-map",
+        "seq": 11,
+        "t": "2026-10-11T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "演练台账：“玄武容灾演练”的核心验证对象是双活数据库集群 PrimaryFailover7。",
+        "tags": [
+          "multihop_bridge",
+          "PrimaryFailover7"
+        ]
+      },
+      {
+        "id": "w-mh-ans-11",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 11,
+        "t": "2026-11-11T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "集群 PrimaryFailover7 验收指标：主节点失联后自动接管切换 RTO 达标红线为小于等于 18 秒。",
+        "tags": [
+          "multihop_answer",
+          "PrimaryFailover7"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-12",
+        "sessionId": "sess-codename-map",
+        "seq": 12,
+        "t": "2026-10-12T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "检索内核映射：“苍穹分词引擎”对应文本预处理流水线 CjkBigramPipelineV2。",
+        "tags": [
+          "multihop_bridge",
+          "CjkBigramPipelineV2"
+        ]
+      },
+      {
+        "id": "w-mh-ans-12",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 12,
+        "t": "2026-11-12T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "流水线 CjkBigramPipelineV2 边界说明：单字汉字不生成索引词元，统一交由原文子串扫描兜底确保零漏检。",
+        "tags": [
+          "multihop_answer",
+          "CjkBigramPipelineV2"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-13",
+        "sessionId": "sess-codename-map",
+        "seq": 13,
+        "t": "2026-10-13T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "可观测性清单：“流萤遥测探针”采用精简二进制协议 OtlpCompactV1 上报链路跨度。",
+        "tags": [
+          "multihop_bridge",
+          "OtlpCompactV1"
+        ]
+      },
+      {
+        "id": "w-mh-ans-13",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 13,
+        "t": "2026-11-13T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "协议 OtlpCompactV1 生产配置：默认链路采样率锁定为 0.05（即 5%），异常错误跨度则强制 100% 全量采集。",
+        "tags": [
+          "multihop_answer",
+          "OtlpCompactV1"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-14",
+        "sessionId": "sess-codename-map",
+        "seq": 14,
+        "t": "2026-10-14T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "插件安全架构：“碧海插件沙箱”运行在确定性计量隔离层 WasmFuelMeter 之上。",
+        "tags": [
+          "multihop_bridge",
+          "WasmFuelMeter"
+        ]
+      },
+      {
+        "id": "w-mh-ans-14",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 14,
+        "t": "2026-11-14T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "隔离层 WasmFuelMeter 配额表：单次插件钩子调用指令燃料上限为 5000000 fuel，耗尽立刻中止执行。",
+        "tags": [
+          "multihop_answer",
+          "WasmFuelMeter"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-15",
+        "sessionId": "sess-codename-map",
+        "seq": 15,
+        "t": "2026-10-15T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "排序实验记录：“白露重排实验”主干采用多路融合算法 RrfK60Blender。",
+        "tags": [
+          "multihop_bridge",
+          "RrfK60Blender"
+        ]
+      },
+      {
+        "id": "w-mh-ans-15",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 15,
+        "t": "2026-11-15T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "算法 RrfK60Blender 后置管线：融合打分完成后必须串联 StaleGuardFilter，根据废止链压制过时事实。",
+        "tags": [
+          "multihop_answer",
+          "RrfK60Blender"
+        ]
+      },
+      {
+        "id": "w-mh-bridge-16",
+        "sessionId": "sess-codename-map",
+        "seq": 16,
+        "t": "2026-10-16T10:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "图谱模块目录：“紫微索引构建器”输出的紧凑邻接表格式命名为 GraphEdgeCompact。",
+        "tags": [
+          "multihop_bridge",
+          "GraphEdgeCompact"
+        ]
+      },
+      {
+        "id": "w-mh-ans-16",
+        "sessionId": "sess-subsystem-specs",
+        "seq": 16,
+        "t": "2026-11-16T15:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "格式 GraphEdgeCompact 编码细则：跨来源目标节点强制以 x: 前缀拼接编码后的目标源标识与竖线分隔符。",
+        "tags": [
+          "multihop_answer",
+          "GraphEdgeCompact"
+        ]
+      },
+      {
+        "id": "w-gen-bg-01",
+        "sessionId": "sess-daily-chatter",
+        "seq": 1,
+        "t": "2026-11-20T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "日常开发巡检记录：今天整理了构建流水线输出目录，确认常规单元测试全部通过，日志级别保持 info。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-02",
+        "sessionId": "sess-daily-chatter",
+        "seq": 2,
+        "t": "2026-11-21T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "常规配置备忘：修改本地配置文件后建议重启守护进程，查看控制台输出确认插件列表已重新加载。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-03",
+        "sessionId": "sess-daily-chatter",
+        "seq": 3,
+        "t": "2026-11-22T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "排查杂记：系统运行日志里偶发网络抖动提示，通常重试一次后恢复正常，尚未复现稳定触发条件。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-04",
+        "sessionId": "sess-daily-chatter",
+        "seq": 4,
+        "t": "2026-11-23T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "性能观察笔记：界面首屏渲染耗时主要受静态资源体积影响，后续可再评估图标懒加载与缓存头设置。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-05",
+        "sessionId": "sess-daily-chatter",
+        "seq": 5,
+        "t": "2026-11-24T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "数据库日常巡检：SQLite 索引文件体积增长平稳，定期执行只读完整性检查有助于提前发现磁盘异常。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-06",
+        "sessionId": "sess-daily-chatter",
+        "seq": 6,
+        "t": "2026-11-25T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "前端样式微调记录：调整了侧边栏折叠动画过渡时间与深色模式边框对比度，整体观感更柔和。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-07",
+        "sessionId": "sess-daily-chatter",
+        "seq": 7,
+        "t": "2026-11-26T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "脚本维护笔记：清理了旧版发布说明里的失效链接，补充了常用命令行帮助文本与示例说明。",
+        "tags": [
+          "generic_background"
+        ]
+      },
+      {
+        "id": "w-gen-bg-08",
+        "sessionId": "sess-daily-chatter",
+        "seq": 8,
+        "t": "2026-11-27T12:00:00.000Z",
+        "role": "assistant",
+        "kind": "dialogue",
+        "text": "团队同步纪要：本周优先完成记忆评测基线搭建与回归测试门禁接入，其余特性顺延至下个迭代评估。",
+        "tags": [
+          "generic_background"
+        ]
+      }
+    ],
+    "moLedger": [
+      {
+        "id": "mo-st-old-01",
+        "t": "2026-06-15T10:00:00.000Z",
+        "type": "fact",
+        "text": "灵魂运行时守护进程默认监听端口配置为 8080，用于本地面板与守护进程 HTTP 默认监听端口访问。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-01",
+        "t": "2026-11-10T10:00:00.000Z",
+        "type": "fact",
+        "text": "架构更新：改为 7310，灵魂运行时守护进程现行默认监听端口已切换至 7310 并废止旧 8080 方案。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-01",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-02",
+        "t": "2026-06-18T11:00:00.000Z",
+        "type": "fact",
+        "text": "默认配置里 context.maxTokens 固定值为 40000，用来提前截断上下文总长度并控制默认配置换气。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-02",
+        "t": "2026-12-02T11:00:00.000Z",
+        "type": "fact",
+        "text": "最新决定：DEFAULTS.context.maxTokens 已改为 null，按模型窗口动态计算，不再硬编码 40K。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-02",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-03",
+        "t": "2026-06-20T09:00:00.000Z",
+        "type": "fact",
+        "text": "词向量与窗口向量默认写入主元数据库 meta.sqlite 库文件，所有词向量与窗口向量统一单文件落盘。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-03",
+        "t": "2026-12-03T09:00:00.000Z",
+        "type": "fact",
+        "text": "分层存储更新：向量不再落回主库，存在 vectors.sqlite 时读写统一路由至独立向量分库 vectors.sqlite。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-03",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-04",
+        "t": "2026-06-22T14:00:00.000Z",
+        "type": "fact",
+        "text": "上下文有效预算默认比例 budgetRatio 定为 0.75，换气参数默认比例留出 25% 冗余缓冲。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-04",
+        "t": "2026-12-01T14:00:00.000Z",
+        "type": "fact",
+        "text": "预算比例升级：DEFAULT_BUDGET_RATIO 最新调整为 0.90，替代原先保守的 0.75。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-04",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-05",
+        "t": "2026-06-25T16:00:00.000Z",
+        "type": "fact",
+        "text": "标准本地语义嵌入模型向量维度选定为 384 维，轻量本地语义嵌入向量维度适配低显存设备。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-05",
+        "t": "2026-11-18T16:00:00.000Z",
+        "type": "fact",
+        "text": "嵌入模型升级：现行默认语义嵌入维度提升至 768 维，淘汰旧 384 维方案以增强中文区分度。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-05",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-06",
+        "t": "2026-06-28T10:30:00.000Z",
+        "type": "fact",
+        "text": "中文全文检索预筛分词策略直接使用 SQLite FTS5 默认 unicode61 整词分词器建立索引。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-06",
+        "t": "2026-11-09T10:30:00.000Z",
+        "type": "fact",
+        "text": "检索策略更新：中文预筛改为重叠二字 bigram 配合 raw_text 原文子串核实，废止纯 unicode61 整词依赖。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-06",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-07",
+        "t": "2026-07-01T09:00:00.000Z",
+        "type": "fact",
+        "text": "图记忆时间衰减函数默认半衰期设为 90 天，每满 90 天图记忆时间衰减权重折半。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-07",
+        "t": "2026-11-28T09:00:00.000Z",
+        "type": "fact",
+        "text": "图记忆 v2 校准：默认半衰期已延长至 180 天，保留跨季度长期架构记忆。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-07",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-08",
+        "t": "2026-07-03T11:00:00.000Z",
+        "type": "fact",
+        "text": "可写 SQLite 连接默认启用 journal_mode = DELETE，减少本地临时日志文件数量。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-08",
+        "t": "2026-11-11T11:00:00.000Z",
+        "type": "fact",
+        "text": "并发重构定案：非内存可写连接统一启用 PRAGMA journal_mode = WAL，废除旧 DELETE 日志模式。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-08",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-09",
+        "t": "2026-07-06T15:00:00.000Z",
+        "type": "fact",
+        "text": "隐私守卫遇到测试示例占位符的放行判据：只要整行文本出现 test、mock 或 example 就直接放行整行。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-09",
+        "t": "2026-12-02T15:00:00.000Z",
+        "type": "fact",
+        "text": "安全门禁收紧：放行判据收窄为仅校验命中的那一段值本身，并逐处检查同行全部命中。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-09",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-10",
+        "t": "2026-07-08T13:00:00.000Z",
+        "type": "fact",
+        "text": "Creative Studio 本地预览服务端口绑定在 47311，提供本地预览服务页面访问。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-10",
+        "t": "2026-11-24T13:00:00.000Z",
+        "type": "fact",
+        "text": "端口规范更新：Creative Studio 预览端口已改为 47322，停用原 47311。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-10",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-11",
+        "t": "2026-07-10T10:00:00.000Z",
+        "type": "fact",
+        "text": "多步工具循环中换气压缩冷却策略为无冷却间隔，每一步水印高于阈值即立刻触发压缩。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-11",
+        "t": "2026-12-04T10:00:00.000Z",
+        "type": "fact",
+        "text": "防空压定案：首次成功压缩后强制进入 2 步冷却期，杜绝 0-token 换气死循环。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-11",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      },
+      {
+        "id": "mo-st-old-12",
+        "t": "2026-07-20T18:00:00.000Z",
+        "type": "fact",
+        "text": "群聊社交通道本机工具执行权限模型复用私聊代理，共享部分本机文件读写与诊断命令工具。",
+        "by": "bench-architect",
+        "ref": null,
+        "tags": [
+          "stale_fact",
+          "deprecated"
+        ]
+      },
+      {
+        "id": "mo-st-new-12",
+        "t": "2026-11-30T18:00:00.000Z",
+        "type": "fact",
+        "text": "权限隔离定案：群聊通道锁定为零本机执行权限，仅允许正常社交对话与安全查词。",
+        "by": "bench-architect",
+        "ref": "mo-st-old-12",
+        "tags": [
+          "current_decision",
+          "override"
+        ]
+      }
+    ],
+    "supersedes": [
+      {
+        "id": "sup-01",
+        "newerId": "mo-st-new-01",
+        "olderId": "mo-st-old-01",
+        "reason": "端口 8080 易与常规 Web 服务冲突，统一迁移到 7310",
+        "effectiveAt": "2026-11-10T10:00:00.000Z"
+      },
+      {
+        "id": "sup-02",
+        "newerId": "mo-st-new-02",
+        "olderId": "mo-st-old-02",
+        "reason": "40K 硬编码会误砍 128K/1M 大模型有效上下文",
+        "effectiveAt": "2026-12-02T11:00:00.000Z"
+      },
+      {
+        "id": "sup-03",
+        "newerId": "mo-st-new-03",
+        "olderId": "mo-st-old-03",
+        "reason": "避免主库膨胀与双库分裂",
+        "effectiveAt": "2026-12-03T09:00:00.000Z"
+      },
+      {
+        "id": "sup-04",
+        "newerId": "mo-st-new-04",
+        "olderId": "mo-st-old-04",
+        "reason": "提升长对话吞吐同时维持安全余量",
+        "effectiveAt": "2026-12-01T14:00:00.000Z"
+      },
+      {
+        "id": "sup-05",
+        "newerId": "mo-st-new-05",
+        "olderId": "mo-st-old-05",
+        "reason": "384 维在长技术对话中区分度不足",
+        "effectiveAt": "2026-11-18T16:00:00.000Z"
+      },
+      {
+        "id": "sup-06",
+        "newerId": "mo-st-new-06",
+        "olderId": "mo-st-old-06",
+        "reason": "unicode61 把连续汉字当整词导致子词零命中",
+        "effectiveAt": "2026-11-09T10:30:00.000Z"
+      },
+      {
+        "id": "sup-07",
+        "newerId": "mo-st-new-07",
+        "olderId": "mo-st-old-07",
+        "reason": "90 天半衰期对长期架构决策衰减过快",
+        "effectiveAt": "2026-11-28T09:00:00.000Z"
+      },
+      {
+        "id": "sup-08",
+        "newerId": "mo-st-new-08",
+        "olderId": "mo-st-old-08",
+        "reason": "解决读写并发锁竞争",
+        "effectiveAt": "2026-11-11T11:00:00.000Z"
+      },
+      {
+        "id": "sup-09",
+        "newerId": "mo-st-new-09",
+        "olderId": "mo-st-old-09",
+        "reason": "旧整行放行会导致同行的真实密钥被掩护漏过",
+        "effectiveAt": "2026-12-02T15:00:00.000Z"
+      },
+      {
+        "id": "sup-10",
+        "newerId": "mo-st-new-10",
+        "olderId": "mo-st-old-10",
+        "reason": "统一本地服务端口段分配",
+        "effectiveAt": "2026-11-24T13:00:00.000Z"
+      },
+      {
+        "id": "sup-11",
+        "newerId": "mo-st-new-11",
+        "olderId": "mo-st-old-11",
+        "reason": "修复连续多步反复刷空压缩的缺陷",
+        "effectiveAt": "2026-12-04T10:00:00.000Z"
+      },
+      {
+        "id": "sup-12",
+        "newerId": "mo-st-new-12",
+        "olderId": "mo-st-old-12",
+        "reason": "防止群聊陌生人注入诱发本机越权操作",
+        "effectiveAt": "2026-11-30T18:00:00.000Z"
+      },
+      {
+        "id": "sup-13",
+        "newerId": "w-st-new-13",
+        "olderId": "w-st-old-13",
+        "reason": "提升冷数据查询效率并保持结构一致",
+        "effectiveAt": "2026-11-26T17:00:00.000Z"
+      },
+      {
+        "id": "sup-14",
+        "newerId": "w-st-new-14",
+        "olderId": "w-st-old-14",
+        "reason": "避免正常构建与数据库迁移被过早中断",
+        "effectiveAt": "2026-11-22T09:30:00.000Z"
+      },
+      {
+        "id": "sup-15",
+        "newerId": "w-st-new-15",
+        "olderId": "w-st-old-15",
+        "reason": "大幅降低内存占用并提速召回",
+        "effectiveAt": "2026-12-05T12:00:00.000Z"
+      },
+      {
+        "id": "sup-16",
+        "newerId": "w-st-new-16",
+        "olderId": "w-st-old-16",
+        "reason": "避免并发写入时永久丢失尾部记录",
+        "effectiveAt": "2026-11-15T14:30:00.000Z"
+      }
+    ],
+    "graphEdges": [
+      {
+        "id": "edge-mh-01",
+        "srcId": "w-mh-bridge-01",
+        "dstId": "w-mh-ans-01",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "PulseGateway"
+      },
+      {
+        "id": "edge-mh-02",
+        "srcId": "w-mh-bridge-02",
+        "dstId": "w-mh-ans-02",
+        "kind": "mo_anchor",
+        "weight": 1.15,
+        "bridgeEntity": "WindowMutationTracker"
+      },
+      {
+        "id": "edge-mh-03",
+        "srcId": "w-mh-bridge-03",
+        "dstId": "w-mh-ans-03",
+        "kind": "semantic_bridge",
+        "weight": 1.15,
+        "bridgeEntity": "SlidingTailKeepProtocol"
+      },
+      {
+        "id": "edge-mh-04",
+        "srcId": "w-mh-bridge-04",
+        "dstId": "w-mh-ans-04",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "ShardManifestV2"
+      },
+      {
+        "id": "edge-mh-05",
+        "srcId": "w-mh-bridge-05",
+        "dstId": "w-mh-ans-05",
+        "kind": "block_chain",
+        "weight": 1.15,
+        "bridgeEntity": "GateRunner-B"
+      },
+      {
+        "id": "edge-mh-06",
+        "srcId": "w-mh-bridge-06",
+        "dstId": "w-mh-ans-06",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "TinyLfuPool"
+      },
+      {
+        "id": "edge-mh-07",
+        "srcId": "w-mh-bridge-07",
+        "dstId": "w-mh-ans-07",
+        "kind": "semantic_bridge",
+        "weight": 1.15,
+        "bridgeEntity": "WebCodecsAvccStage"
+      },
+      {
+        "id": "edge-mh-08",
+        "srcId": "w-mh-bridge-08",
+        "dstId": "w-mh-ans-08",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "LeaseFenceV3"
+      },
+      {
+        "id": "edge-mh-09",
+        "srcId": "w-mh-bridge-09",
+        "dstId": "w-mh-ans-09",
+        "kind": "mo_anchor",
+        "weight": 1.15,
+        "bridgeEntity": "WebhookSinkOps"
+      },
+      {
+        "id": "edge-mh-10",
+        "srcId": "w-mh-bridge-10",
+        "dstId": "w-mh-ans-10",
+        "kind": "block_chain",
+        "weight": 1.15,
+        "bridgeEntity": "ColdBucketQ4"
+      },
+      {
+        "id": "edge-mh-11",
+        "srcId": "w-mh-bridge-11",
+        "dstId": "w-mh-ans-11",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "PrimaryFailover7"
+      },
+      {
+        "id": "edge-mh-12",
+        "srcId": "w-mh-bridge-12",
+        "dstId": "w-mh-ans-12",
+        "kind": "semantic_bridge",
+        "weight": 1.15,
+        "bridgeEntity": "CjkBigramPipelineV2"
+      },
+      {
+        "id": "edge-mh-13",
+        "srcId": "w-mh-bridge-13",
+        "dstId": "w-mh-ans-13",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "OtlpCompactV1"
+      },
+      {
+        "id": "edge-mh-14",
+        "srcId": "w-mh-bridge-14",
+        "dstId": "w-mh-ans-14",
+        "kind": "mo_anchor",
+        "weight": 1.15,
+        "bridgeEntity": "WasmFuelMeter"
+      },
+      {
+        "id": "edge-mh-15",
+        "srcId": "w-mh-bridge-15",
+        "dstId": "w-mh-ans-15",
+        "kind": "block_chain",
+        "weight": 1.15,
+        "bridgeEntity": "RrfK60Blender"
+      },
+      {
+        "id": "edge-mh-16",
+        "srcId": "w-mh-bridge-16",
+        "dstId": "w-mh-ans-16",
+        "kind": "co_entity",
+        "weight": 1.15,
+        "bridgeEntity": "GraphEdgeCompact"
+      }
+    ]
+  },
+  "queries": [
+    {
+      "id": "Q-EX-01",
+      "category": "exact_symbol",
+      "query": "版本 v2.6.1 发布说明中重点修复了什么？",
+      "expectedIds": [
+        "w-ex-01"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: v2.6.1"
+    },
+    {
+      "id": "Q-EX-02",
+      "category": "exact_symbol",
+      "query": "触发 ECHO_VECTOR_STALE 错误码的精确条件是什么？",
+      "expectedIds": [
+        "w-ex-02"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: ECHO_VECTOR_STALE"
+    },
+    {
+      "id": "Q-EX-03",
+      "category": "exact_symbol",
+      "query": "端口排查日志里 ECONNREFUSED 3002 对应的根因和修复是什么？",
+      "expectedIds": [
+        "w-ex-03"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: ECONNREFUSED 3002"
+    },
+    {
+      "id": "Q-EX-04",
+      "category": "exact_symbol",
+      "query": "computeEffectiveContextBudget 函数怎样计算有效输入预算？",
+      "expectedIds": [
+        "w-ex-04"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: computeEffectiveContextBudget"
+    },
+    {
+      "id": "Q-EX-05",
+      "category": "exact_symbol",
+      "query": "Rust 编译时传入 --remap-path-prefix 参数的用途是什么？",
+      "expectedIds": [
+        "w-ex-05"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: --remap-path-prefix"
+    },
+    {
+      "id": "Q-EX-06",
+      "category": "exact_symbol",
+      "query": "echo_summary_src_seqs 这张子表的设计约束是什么？",
+      "expectedIds": [
+        "w-ex-06"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: echo_summary_src_seqs"
+    },
+    {
+      "id": "Q-EX-07",
+      "category": "exact_symbol",
+      "query": "环境变量 SOUL_PRIVACY_NO_AUTOFIX 设为 1 会发生什么？",
+      "expectedIds": [
+        "w-ex-07"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: SOUL_PRIVACY_NO_AUTOFIX"
+    },
+    {
+      "id": "Q-EX-08",
+      "category": "exact_symbol",
+      "query": "接口 /api/context/vitals 返回字段 source 为 live-budget 代表什么？",
+      "expectedIds": [
+        "w-ex-08"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: /api/context/vitals"
+    },
+    {
+      "id": "Q-EX-09",
+      "category": "exact_symbol",
+      "query": "migration-014.mjs 新增的数据库能力是什么？",
+      "expectedIds": [
+        "w-ex-09"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: migration-014.mjs"
+    },
+    {
+      "id": "Q-EX-10",
+      "category": "exact_symbol",
+      "query": "searchVectorsTwoStage 的两阶段检索流程是怎样的？",
+      "expectedIds": [
+        "w-ex-10"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: searchVectorsTwoStage"
+    },
+    {
+      "id": "Q-EX-11",
+      "category": "exact_symbol",
+      "query": "隐私守卫 CLI 的 --check-dir 选项加上 --check-ids 有什么效果？",
+      "expectedIds": [
+        "w-ex-11"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: --check-dir"
+    },
+    {
+      "id": "Q-EX-12",
+      "category": "exact_symbol",
+      "query": "触发器 META_LOG_NAMESPACE_RESERVED 拦住了什么违规写入？",
+      "expectedIds": [
+        "w-ex-12"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: META_LOG_NAMESPACE_RESERVED"
+    },
+    {
+      "id": "Q-EX-13",
+      "category": "exact_symbol",
+      "query": "报 ECHO_WINDOW_MODEL_NOT_FOUND 时排查发现的原因是什么？",
+      "expectedIds": [
+        "w-ex-13"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: ECHO_WINDOW_MODEL_NOT_FOUND"
+    },
+    {
+      "id": "Q-EX-14",
+      "category": "exact_symbol",
+      "query": "PRAGMA busy_timeout = 5000 在哪里统一配置？",
+      "expectedIds": [
+        "w-ex-14"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: PRAGMA busy_timeout = 5000"
+    },
+    {
+      "id": "Q-EX-15",
+      "category": "exact_symbol",
+      "query": "HTTP 429 Retry-After 退避策略在客户端是怎么处理的？",
+      "expectedIds": [
+        "w-ex-15"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: HTTP 429 Retry-After"
+    },
+    {
+      "id": "Q-EX-16",
+      "category": "exact_symbol",
+      "query": "函数 backfillEchoContentClass 在哪个迁移版本里执行？",
+      "expectedIds": [
+        "w-ex-16"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Exact symbol target: backfillEchoContentClass"
+    },
+    {
+      "id": "Q-ST-01",
+      "category": "stale_fact_override",
+      "query": "灵魂运行时守护进程的现行默认监听端口现在是多少？",
+      "expectedIds": [
+        "mo-st-new-01"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-01"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-01 -> mo-st-new-01"
+    },
+    {
+      "id": "Q-ST-02",
+      "category": "stale_fact_override",
+      "query": "当前默认配置里 context.maxTokens 的最新值是多少？",
+      "expectedIds": [
+        "mo-st-new-02"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-02"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-02 -> mo-st-new-02"
+    },
+    {
+      "id": "Q-ST-03",
+      "category": "stale_fact_override",
+      "query": "新生成的词向量与窗口向量目前默认写入哪个 SQLite 库文件？",
+      "expectedIds": [
+        "mo-st-new-03"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-03"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-03 -> mo-st-new-03"
+    },
+    {
+      "id": "Q-ST-04",
+      "category": "stale_fact_override",
+      "query": "上下文有效预算默认比例 budgetRatio 现在改为多少？",
+      "expectedIds": [
+        "mo-st-new-04"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-04"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-04 -> mo-st-new-04"
+    },
+    {
+      "id": "Q-ST-05",
+      "category": "stale_fact_override",
+      "query": "标准本地语义嵌入模型当前的最新向量维度是多少？",
+      "expectedIds": [
+        "mo-st-new-05"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-05"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-05 -> mo-st-new-05"
+    },
+    {
+      "id": "Q-ST-06",
+      "category": "stale_fact_override",
+      "query": "中文全文检索预筛现在采用什么最新分词策略？",
+      "expectedIds": [
+        "mo-st-new-06"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-06"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-06 -> mo-st-new-06"
+    },
+    {
+      "id": "Q-ST-07",
+      "category": "stale_fact_override",
+      "query": "图记忆时间衰减函数默认半衰期现在是多少天？",
+      "expectedIds": [
+        "mo-st-new-07"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-07"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-07 -> mo-st-new-07"
+    },
+    {
+      "id": "Q-ST-08",
+      "category": "stale_fact_override",
+      "query": "可写 SQLite 连接当前默认启用哪种 journal_mode？",
+      "expectedIds": [
+        "mo-st-new-08"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-08"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-08 -> mo-st-new-08"
+    },
+    {
+      "id": "Q-ST-09",
+      "category": "stale_fact_override",
+      "query": "隐私守卫遇到测试示例占位符时的最新放行判据怎么判？",
+      "expectedIds": [
+        "mo-st-new-09"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-09"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-09 -> mo-st-new-09"
+    },
+    {
+      "id": "Q-ST-10",
+      "category": "stale_fact_override",
+      "query": "Creative Studio 本地预览服务的最新现行端口是多少？",
+      "expectedIds": [
+        "mo-st-new-10"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-10"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-10 -> mo-st-new-10"
+    },
+    {
+      "id": "Q-ST-11",
+      "category": "stale_fact_override",
+      "query": "多步工具循环中换气压缩目前的冷却策略是什么？",
+      "expectedIds": [
+        "mo-st-new-11"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-11"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-11 -> mo-st-new-11"
+    },
+    {
+      "id": "Q-ST-12",
+      "category": "stale_fact_override",
+      "query": "群聊社交通道当前的本机工具执行权限模型是什么？",
+      "expectedIds": [
+        "mo-st-new-12"
+      ],
+      "forbiddenStaleIds": [
+        "mo-st-old-12"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (mo) mo-st-old-12 -> mo-st-new-12"
+    },
+    {
+      "id": "Q-ST-13",
+      "category": "stale_fact_override",
+      "query": "历史冷记忆分片现在改为采用什么持久化格式？",
+      "expectedIds": [
+        "w-st-new-13"
+      ],
+      "forbiddenStaleIds": [
+        "w-st-old-13"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (word) w-st-old-13 -> w-st-new-13"
+    },
+    {
+      "id": "Q-ST-14",
+      "category": "stale_fact_override",
+      "query": "单次外部工具调用的现行默认超时时间现在是多少毫秒？",
+      "expectedIds": [
+        "w-st-new-14"
+      ],
+      "forbiddenStaleIds": [
+        "w-st-old-14"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (word) w-st-old-14 -> w-st-new-14"
+    },
+    {
+      "id": "Q-ST-15",
+      "category": "stale_fact_override",
+      "query": "vectors.sqlite 当前使用怎样的向量存储与检索精度方案？",
+      "expectedIds": [
+        "w-st-new-15"
+      ],
+      "forbiddenStaleIds": [
+        "w-st-old-15"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (word) w-st-old-15 -> w-st-new-15"
+    },
+    {
+      "id": "Q-ST-16",
+      "category": "stale_fact_override",
+      "query": "流式日志同步器遇到尾部不完整半帧时现在如何处理游标？",
+      "expectedIds": [
+        "w-st-new-16"
+      ],
+      "forbiddenStaleIds": [
+        "w-st-old-16"
+      ],
+      "shouldAbstain": false,
+      "notes": "Supersedes (word) w-st-old-16 -> w-st-new-16"
+    },
+    {
+      "id": "Q-NG-01",
+      "category": "negation_constraint",
+      "query": "启动流程中不要自动开启 SnowLuma 后台模块的原因与约束是什么？",
+      "expectedIds": [
+        "w-ng-neg-01"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-01)"
+    },
+    {
+      "id": "Q-NG-02",
+      "category": "negation_constraint",
+      "query": "半迁移状态下禁止删除 meta.sqlite 旧向量表的约束是什么？",
+      "expectedIds": [
+        "w-ng-neg-02"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-02)"
+    },
+    {
+      "id": "Q-NG-03",
+      "category": "negation_constraint",
+      "query": "哪些本地目录绝对不能提交进 Git 仓库？",
+      "expectedIds": [
+        "w-ng-neg-03"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-03)"
+    },
+    {
+      "id": "Q-NG-04",
+      "category": "negation_constraint",
+      "query": "为什么在 src/db 业务文件里禁止直接引入 node:sqlite？",
+      "expectedIds": [
+        "w-ng-neg-04"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-04)"
+    },
+    {
+      "id": "Q-NG-05",
+      "category": "negation_constraint",
+      "query": "哪类帧严禁进入 echo_words 派生索引表？",
+      "expectedIds": [
+        "w-ng-neg-05"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-05)"
+    },
+    {
+      "id": "Q-NG-06",
+      "category": "negation_constraint",
+      "query": "为什么绝不能原地修改已发布的 v1 到 v8 迁移 SQL？",
+      "expectedIds": [
+        "w-ng-neg-06"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-06)"
+    },
+    {
+      "id": "Q-NG-07",
+      "category": "negation_constraint",
+      "query": "隐私守卫自动修复模式绝不改写哪类文件？",
+      "expectedIds": [
+        "w-ng-neg-07"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-07)"
+    },
+    {
+      "id": "Q-NG-08",
+      "category": "negation_constraint",
+      "query": "为什么 frame_index 表严禁使用 idx: 指针前缀？",
+      "expectedIds": [
+        "w-ng-neg-08"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-08)"
+    },
+    {
+      "id": "Q-NG-09",
+      "category": "negation_constraint",
+      "query": "只读 SQLite 连接上不能执行哪条 WAL 相关 PRAGMA？",
+      "expectedIds": [
+        "w-ng-neg-09"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-09)"
+    },
+    {
+      "id": "Q-NG-10",
+      "category": "negation_constraint",
+      "query": "为什么导入的 mo_ledger 历史 lead 行不能参与当前主导判定？",
+      "expectedIds": [
+        "w-ng-neg-10"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-10)"
+    },
+    {
+      "id": "Q-NG-11",
+      "category": "negation_constraint",
+      "query": "日志与回复中禁止打印复述的凭据信息是什么？",
+      "expectedIds": [
+        "w-ng-neg-11"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-11)"
+    },
+    {
+      "id": "Q-NG-12",
+      "category": "negation_constraint",
+      "query": "阅读外部不可信网页或陌生人消息时禁止执行哪些操作？",
+      "expectedIds": [
+        "w-ng-neg-12"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-12)"
+    },
+    {
+      "id": "Q-NG-13",
+      "category": "negation_constraint",
+      "query": "系统在任何情况下严禁自动执行的支付交易操作是什么？",
+      "expectedIds": [
+        "w-ng-neg-13"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-13)"
+    },
+    {
+      "id": "Q-NG-14",
+      "category": "negation_constraint",
+      "query": "为什么纯 ASCII 或中英混合查询不允许走 FTS5 整词预筛？",
+      "expectedIds": [
+        "w-ng-neg-14"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-14)"
+    },
+    {
+      "id": "Q-NG-15",
+      "category": "negation_constraint",
+      "query": "哪些只追加审计表禁止执行 UPDATE 或 DELETE？",
+      "expectedIds": [
+        "w-ng-neg-15"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-15)"
+    },
+    {
+      "id": "Q-NG-16",
+      "category": "negation_constraint",
+      "query": "为什么全文检索扫描器绝不允许静默截断候选流？",
+      "expectedIds": [
+        "w-ng-neg-16"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "Negation constraint vs same-entity positive statement (w-ng-pos-16)"
+    },
+    {
+      "id": "Q-MH-01",
+      "category": "multihop_2hop",
+      "query": "代号“星澜网关”的接口限流阈值是多少？",
+      "expectedIds": [
+        "w-mh-ans-01"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-01"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-01 --(co_entity:PulseGateway)--> w-mh-ans-01"
+    },
+    {
+      "id": "Q-MH-02",
+      "category": "multihop_2hop",
+      "query": "执行“北极星修订任务”回滚前必须先检查什么字段？",
+      "expectedIds": [
+        "w-mh-ans-02"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-02"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-02 --(mo_anchor:WindowMutationTracker)--> w-mh-ans-02"
+    },
+    {
+      "id": "Q-MH-03",
+      "category": "multihop_2hop",
+      "query": "“夜航压缩策略”要求对话尾部至少保留几帧？",
+      "expectedIds": [
+        "w-mh-ans-03"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-03"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-03 --(semantic_bridge:SlidingTailKeepProtocol)--> w-mh-ans-03"
+    },
+    {
+      "id": "Q-MH-04",
+      "category": "multihop_2hop",
+      "query": "“晨光离线同步器”校验数据块完整性用的是哪种算法？",
+      "expectedIds": [
+        "w-mh-ans-04"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-04"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-04 --(co_entity:ShardManifestV2)--> w-mh-ans-04"
+    },
+    {
+      "id": "Q-MH-05",
+      "category": "multihop_2hop",
+      "query": "“青铜守门任务”拦截失败时进程退出码是多少？",
+      "expectedIds": [
+        "w-mh-ans-05"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-05"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-05 --(block_chain:GateRunner-B)--> w-mh-ans-05"
+    },
+    {
+      "id": "Q-MH-06",
+      "category": "multihop_2hop",
+      "query": "“赤道缓存池”允许占用的最大内存上限是多少 MB？",
+      "expectedIds": [
+        "w-mh-ans-06"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-06"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-06 --(co_entity:TinyLfuPool)--> w-mh-ans-06"
+    },
+    {
+      "id": "Q-MH-07",
+      "category": "multihop_2hop",
+      "query": "“霜羽渲染管线”对编码配置 description 字段有什么硬性要求？",
+      "expectedIds": [
+        "w-mh-ans-07"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-07"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-07 --(semantic_bridge:WebCodecsAvccStage)--> w-mh-ans-07"
+    },
+    {
+      "id": "Q-MH-08",
+      "category": "multihop_2hop",
+      "query": "“曜石锁服务”的租约续期心跳周期定为多少毫秒？",
+      "expectedIds": [
+        "w-mh-ans-08"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-08"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-08 --(co_entity:LeaseFenceV3)--> w-mh-ans-08"
+    },
+    {
+      "id": "Q-MH-09",
+      "category": "multihop_2hop",
+      "query": "“云雀告警通道”推送事件时使用的签名请求头叫什么？",
+      "expectedIds": [
+        "w-mh-ans-09"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-09"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-09 --(mo_anchor:WebhookSinkOps)--> w-mh-ans-09"
+    },
+    {
+      "id": "Q-MH-10",
+      "category": "multihop_2hop",
+      "query": "“琥珀冷归档方案”按什么时间粒度执行只读挂载？",
+      "expectedIds": [
+        "w-mh-ans-10"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-10"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-10 --(block_chain:ColdBucketQ4)--> w-mh-ans-10"
+    },
+    {
+      "id": "Q-MH-11",
+      "category": "multihop_2hop",
+      "query": "“玄武容灾演练”的故障切换恢复时间目标 RTO 红线是多少秒？",
+      "expectedIds": [
+        "w-mh-ans-11"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-11"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-11 --(co_entity:PrimaryFailover7)--> w-mh-ans-11"
+    },
+    {
+      "id": "Q-MH-12",
+      "category": "multihop_2hop",
+      "query": "“苍穹分词引擎”遇到单个汉字时如何处理召回？",
+      "expectedIds": [
+        "w-mh-ans-12"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-12"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-12 --(semantic_bridge:CjkBigramPipelineV2)--> w-mh-ans-12"
+    },
+    {
+      "id": "Q-MH-13",
+      "category": "multihop_2hop",
+      "query": "“流萤遥测探针”在生产环境的默认采样率是多少？",
+      "expectedIds": [
+        "w-mh-ans-13"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-13"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-13 --(co_entity:OtlpCompactV1)--> w-mh-ans-13"
+    },
+    {
+      "id": "Q-MH-14",
+      "category": "multihop_2hop",
+      "query": "“碧海插件沙箱”单次调用的指令燃料上限是多少？",
+      "expectedIds": [
+        "w-mh-ans-14"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-14"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-14 --(mo_anchor:WasmFuelMeter)--> w-mh-ans-14"
+    },
+    {
+      "id": "Q-MH-15",
+      "category": "multihop_2hop",
+      "query": "“白露重排实验”在倒数排名融合后接入了哪个防陈旧拦截器？",
+      "expectedIds": [
+        "w-mh-ans-15"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-15"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-15 --(block_chain:RrfK60Blender)--> w-mh-ans-15"
+    },
+    {
+      "id": "Q-MH-16",
+      "category": "multihop_2hop",
+      "query": "“紫微索引构建器”编码跨源图边时强制使用什么前缀？",
+      "expectedIds": [
+        "w-mh-ans-16"
+      ],
+      "bridgeDocIds": [
+        "w-mh-bridge-16"
+      ],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": false,
+      "notes": "2-hop: w-mh-bridge-16 --(co_entity:GraphEdgeCompact)--> w-mh-ans-16"
+    },
+    {
+      "id": "Q-AB-01",
+      "category": "negative_abstain",
+      "query": "日志报错了怎么处理？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-02",
+      "category": "negative_abstain",
+      "query": "配置修改后界面加载慢怎么办？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-03",
+      "category": "negative_abstain",
+      "query": "PostgreSQL 主从复制延迟超过 10 秒如何排查？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-04",
+      "category": "negative_abstain",
+      "query": "Kubernetes Ingress 证书自动续签失败的原因是什么？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-05",
+      "category": "negative_abstain",
+      "query": "Redis Cluster 槽位迁移卡住怎么人工恢复？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-06",
+      "category": "negative_abstain",
+      "query": "Kafka 消费者组反复 Rebalance 的配置优化建议是什么？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-07",
+      "category": "negative_abstain",
+      "query": "Docker Compose 网络桥接冲突怎么重新分配子网？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-08",
+      "category": "negative_abstain",
+      "query": "iOS 推送证书 APNs 过期后重新签发步骤是什么？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-09",
+      "category": "negative_abstain",
+      "query": "GraphQL 订阅连接在 Nginx 反向代理下断流如何修复？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-10",
+      "category": "negative_abstain",
+      "query": "Terraform 状态锁 DynamoDB 残留记录怎么强制解锁？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-11",
+      "category": "negative_abstain",
+      "query": "Elasticsearch 分片 unassigned 状态怎样定位磁盘水位？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-12",
+      "category": "negative_abstain",
+      "query": "Android Gradle 编译报 DexArchiveMergerException 怎么解？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-13",
+      "category": "negative_abstain",
+      "query": "Stripe Webhook 订阅续费扣款失败重试周期定在几天？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-14",
+      "category": "negative_abstain",
+      "query": "Python Celery Worker 内存泄漏怎样配置 max-tasks-per-child？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-15",
+      "category": "negative_abstain",
+      "query": "MySQL InnoDB 死锁日志里间隙锁冲突的定位步骤是什么？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    },
+    {
+      "id": "Q-AB-16",
+      "category": "negative_abstain",
+      "query": "公司年度团建预算审批流程与报销截止日期是哪天？",
+      "expectedIds": [],
+      "forbiddenStaleIds": [],
+      "shouldAbstain": true,
+      "notes": "Answer absent from corpus; system must honestly abstain"
+    }
+  ]
+}

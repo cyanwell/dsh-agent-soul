@@ -74,8 +74,8 @@ use models::{
 use panels::{
     render_cognitive_panel_with_actions, render_committee_panel, render_dejavu_panel,
     render_dualcore_panel, render_echo_panel, render_federation_panel, render_plugins_panel,
-    render_team_panel, render_vital_panel_with_state, AlwaysOnIntentAction, EchoSubTab,
-    PanelsState, VitalSubTab,
+    render_team_panel, render_vital_panel_with_state, AlwaysOnIntentAction, CognitiveSubTab,
+    EchoSubTab, PanelsState, VitalSubTab,
 };
 use settings_panel::{
     render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
@@ -119,16 +119,24 @@ use ui_kit::{
 pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "AgentSoul",
     "灵境",
+    "灵境舞台",
+    "系统体征",
     "对话",
     "团队",
+    "团队指挥台",
+    "委员会审议详情",
     "认知",
+    "认知与情绪",
     "记忆",
+    "记忆中枢",
+    "既视感认识卡",
     "体征",
     "ECHO",
     "既视感",
+    "AuraBot",
     "事件",
     "委员会",
-    "插件·双核",
+    "插件",
     "设置",
     "主题中心",
     "指令板 Ctrl+K",
@@ -176,36 +184,36 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceTab {
-    Chat,       // ① 原生真 SSE 流式对话 & Antigravity 三栏超级工作台
-    Stage,      // ② 星系·灵境双舞台
-    Team,       // ③ 原生融合智能体团队指挥台 (Swarm x Committee)
-    Cognitive,  // ④ 原生融合认知哨兵 (DejaVu 3.0 x HMM)
-    Echo,       // ⑤ ECHO 记忆中枢 / 3D 星图 / 《墨》 / 索引 / 体检 / 日记
-    Settings,   // ⑥ 13+ LLM DPAPI 配置 / 四界主题 / 手机配对 / 灵魂方舟
-    // ── 通过左栏底部 Hub、Ctrl+K、星系舞台直达的扩展空间（零功能丢失） ──
-    Vital,      // 体征全景 / 换气自愈 / 自主运行
-    DejaVu,     // 既视感 3.0 插件详情台
-    Events,     // Aurabot QQ / 唤醒台账 / 向你提问 / 事件出站
-    Committee,  // 委员会插件详情台
-    PluginsHub, // 插件工坊 / 双核自愈 & MCP Hub / 跨平台联邦星图
+    Chat,       // ① 对话：原生真 SSE 流式对话 & 三栏工作台
+    Stage,      // ② 灵境：灵境活体舞台 | 系统体征（体征与宿主 / 换气自愈 / 自主运行）
+    Echo,       // ③ 记忆：记忆中枢 (ECHO/星图/墨/HMM/索引/体检/日记) | 认知与情绪 | 既视感认识卡
+    Team,       // ④ 团队：Swarm 编队 + Committee 委员会统一指挥台与审议详情
+    Events,     // ⑤ AuraBot：AuraBot 4 步向导与工坊 / QQ 打通 / 唤醒台账 / 向你提问 / 事件出站
+    PluginsHub, // ⑥ 插件：微内核插件工坊 / Harness 双核自愈 & MCP Hub / 跨平台联邦星图
+    Settings,   // ⑦ 设置：LLM 供应商 / 主题中心 / 手机配对 / 灵魂方舟
+    // ── 历史兼容路由变体：switch_to_tab 自动归并至上述 7 大正交主域，绝不再冒出第 8 隐藏 Tab ──
+    Vital,      // 自动路由 -> Stage (系统体征)
+    Cognitive,  // 自动路由 -> Echo (认知与情绪)
+    DejaVu,     // 自动路由 -> Echo (既视感认识卡)
+    Committee,  // 自动路由 -> Team (委员会审议详情)
 }
 
 impl WorkspaceTab {
-    /// 顶栏收口为 7 大核心空间（对话 / 灵境 / 团队 / 认知 / 记忆 / 事件 / 设置），
-    /// 保留「事件（内置 Aurabot 控制面板 + QQ 打通）」直达入口，且在 1366/1440 屏下零截断。
+    /// 顶栏常驻 7 大正交主域（零隐藏降级、零临时第 8 位 Tab、1366px 舒朗留白）：
+    /// 对话 / 灵境 / 记忆 / 团队 / AuraBot / 插件 / 设置
     pub(crate) const ALL: [Self; 7] = [
         Self::Chat,
         Self::Stage,
-        Self::Team,
-        Self::Cognitive,
         Self::Echo,
+        Self::Team,
         Self::Events,
+        Self::PluginsHub,
         Self::Settings,
     ];
 
     pub(crate) const PLUGIN_TABS: [Self; 4] = [
         Self::Vital,
-        Self::PluginsHub,
+        Self::Cognitive,
         Self::DejaVu,
         Self::Committee,
     ];
@@ -213,16 +221,12 @@ impl WorkspaceTab {
     pub(crate) fn nav_index(self) -> i32 {
         match self {
             Self::Chat => 0,
-            Self::Stage => 1,
-            Self::Team => 2,
-            Self::Cognitive => 3,
-            Self::Echo => 4,
-            Self::Events => 5,
+            Self::Stage | Self::Vital => 1,
+            Self::Echo | Self::Cognitive | Self::DejaVu => 2,
+            Self::Team | Self::Committee => 3,
+            Self::Events => 4,
+            Self::PluginsHub => 5,
             Self::Settings => 6,
-            Self::Vital => 7,
-            Self::PluginsHub => 8,
-            Self::DejaVu => 9,
-            Self::Committee => 10,
         }
     }
 
@@ -230,31 +234,31 @@ impl WorkspaceTab {
         match self {
             Self::Chat => "对话",
             Self::Stage => "灵境",
-            Self::Team => "团队",
-            Self::Cognitive => "认知",
             Self::Echo => "记忆",
+            Self::Team => "团队",
+            Self::Events => "AuraBot",
+            Self::PluginsHub => "插件",
             Self::Settings => "设置",
-            Self::Vital => "体征",
-            Self::DejaVu => "既视感",
-            Self::Events => "事件",
-            Self::Committee => "委员会",
-            Self::PluginsHub => "插件·双核",
+            Self::Vital => "系统体征",
+            Self::Cognitive => "认知与情绪",
+            Self::DejaVu => "既视感认识卡",
+            Self::Committee => "委员会审议详情",
         }
     }
 
     pub(crate) fn icon(self) -> IconKind {
         match self {
-            Self::Stage => IconKind::Galaxy,
             Self::Chat => IconKind::Sparkles,
-            Self::Team => IconKind::FederationMesh,
-            Self::Cognitive => IconKind::EyeDejaVu,
-            Self::Vital => IconKind::VitalPulse,
+            Self::Stage => IconKind::Galaxy,
             Self::Echo => IconKind::SearchEcho,
-            Self::DejaVu => IconKind::EyeDejaVu,
-            Self::Events => IconKind::CommitteeGroup,
-            Self::Committee => IconKind::InkLedger,
+            Self::Team => IconKind::FederationMesh,
+            Self::Events => IconKind::VoiceWave,
             Self::PluginsHub => IconKind::PluginCube,
             Self::Settings => IconKind::ArkShield,
+            Self::Vital => IconKind::VitalPulse,
+            Self::Cognitive => IconKind::EyeDejaVu,
+            Self::DejaVu => IconKind::EyeDejaVu,
+            Self::Committee => IconKind::CommitteeGroup,
         }
     }
 
@@ -343,6 +347,109 @@ impl PluginsHubSubTab {
             Self::Plugins => crate::theme::active_palette().accent_secondary,
             Self::DualCore => crate::theme::active_palette().semantic_warn,
             Self::Federation => crate::theme::active_palette().seal_red,
+        }
+    }
+}
+
+/// 灵境主域页内双轻切换：灵境舞台 | 系统体征（收拢原隐藏 Vital 3 子页）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageSubTab {
+    Live2D,
+    Vital,
+}
+
+impl StageSubTab {
+    pub(crate) const ALL: [Self; 2] = [Self::Live2D, Self::Vital];
+
+    pub(crate) fn label_zh(self) -> &'static str {
+        match self {
+            Self::Live2D => "灵境舞台",
+            Self::Vital => "系统体征",
+        }
+    }
+
+    fn icon(self) -> IconKind {
+        match self {
+            Self::Live2D => IconKind::Galaxy,
+            Self::Vital => IconKind::VitalPulse,
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Live2D => tp.semantic_ok,
+            Self::Vital => tp.accent_highlight,
+        }
+    }
+}
+
+/// 记忆主域页内子域切换：记忆中枢 (ECHO/星图/墨/HMM/索引/体检/日记) | 认知与情绪 | 既视感认识卡
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MemoryViewTab {
+    Echo,
+    Cognitive,
+    DejaVu,
+}
+
+impl MemoryViewTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Echo, Self::Cognitive, Self::DejaVu];
+
+    pub(crate) fn label_zh(self) -> &'static str {
+        match self {
+            Self::Echo => "记忆中枢",
+            Self::Cognitive => "认知与情绪",
+            Self::DejaVu => "既视感认识卡",
+        }
+    }
+
+    fn icon(self) -> IconKind {
+        match self {
+            Self::Echo => IconKind::SearchEcho,
+            Self::Cognitive => IconKind::EyeDejaVu,
+            Self::DejaVu => IconKind::Sparkles,
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Echo => tp.accent_secondary,
+            Self::Cognitive => tp.semantic_ok,
+            Self::DejaVu => tp.accent_highlight,
+        }
+    }
+}
+
+/// 团队主域页内双切：Swarm + Committee 统一指挥台 | 委员会审议详情
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TeamViewTab {
+    Unified,
+    Committee,
+}
+
+impl TeamViewTab {
+    pub(crate) const ALL: [Self; 2] = [Self::Unified, Self::Committee];
+
+    pub(crate) fn label_zh(self) -> &'static str {
+        match self {
+            Self::Unified => "团队指挥台",
+            Self::Committee => "委员会审议详情",
+        }
+    }
+
+    fn icon(self) -> IconKind {
+        match self {
+            Self::Unified => IconKind::FederationMesh,
+            Self::Committee => IconKind::CommitteeGroup,
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Unified => tp.accent_secondary,
+            Self::Committee => tp.seal_red,
         }
     }
 }
@@ -817,6 +924,9 @@ struct AgentSoulApp {
     /// 主题切换 240ms 平滑色彩插值状态
     theme_xfade: ThemeCrossfadeState,
     plugins_hub_tab: PluginsHubSubTab,
+    stage_sub_tab: StageSubTab,
+    memory_view_tab: MemoryViewTab,
+    team_view_tab: TeamViewTab,
 
     // 六层聚焦与详情弹窗动画状态
     focused_dim: Option<GalaxyDimension>,
@@ -997,6 +1107,9 @@ impl AgentSoulApp {
             hero_morph: HeroStageMorphState::default(),
             theme_xfade: ThemeCrossfadeState::default(),
             plugins_hub_tab: PluginsHubSubTab::Plugins,
+            stage_sub_tab: StageSubTab::Live2D,
+            memory_view_tab: MemoryViewTab::Echo,
+            team_view_tab: TeamViewTab::Unified,
             focused_dim: None,
             last_drawer_dim: None,
             companion_mode: false,
@@ -1505,19 +1618,40 @@ impl AgentSoulApp {
 
     fn open_trusted_external_url(&mut self, url: &str) {
         let clean = url.trim();
-        if !clean.starts_with("https://") || clean.contains(['\r', '\n', '\0']) {
-            self.show_toast("已拦截不安全的外部链接（仅允许合法 https://）", false);
+        if clean.is_empty() || clean.contains(['\r', '\n', '\0']) {
+            self.show_toast("已拦截不安全的链接", false);
             return;
         }
-        let Ok(parsed) = url::Url::parse(clean) else {
-            self.show_toast("外部链接格式无效", false);
-            return;
+        let is_local_http = clean.starts_with("http://") && validate_target_url(clean).is_ok();
+        let safe_url_owned = if is_local_http {
+            match validate_target_url(clean) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.show_toast(format!("已拦截非法本机链接: {e}"), false);
+                    return;
+                }
+            }
+        } else {
+            if !clean.starts_with("https://") {
+                self.show_toast("已拦截不安全的链接（仅允许合法 https:// 或本机回环 http://）", false);
+                return;
+            }
+            let Ok(parsed) = url::Url::parse(clean) else {
+                self.show_toast("外部链接格式无效", false);
+                return;
+            };
+            if parsed.scheme() != "https" {
+                self.show_toast("已拦截非 HTTPS 外部链接", false);
+                return;
+            }
+            parsed.into()
         };
-        if parsed.scheme() != "https" {
-            self.show_toast("已拦截非 HTTPS 外部链接", false);
-            return;
-        }
-        let safe_url = parsed.as_str();
+        let safe_url = safe_url_owned.as_str();
+        let ok_msg = if is_local_http {
+            "已在浏览器打开插件面板"
+        } else {
+            "已在浏览器打开外部页面"
+        };
         #[cfg(target_os = "windows")]
         {
             // 直调 Win32 ShellExecuteW，彻底绕开 cmd.exe，杜绝命令注入与 `&` 参数截断
@@ -1534,7 +1668,7 @@ impl AgentSoulApp {
                 )
             } as isize;
             if ret > 32 {
-                self.show_toast("已在浏览器打开外部页面".to_string(), true);
+                self.show_toast(ok_msg.to_string(), true);
             } else {
                 self.show_toast(format!("调用系统浏览器失败 (ShellExecuteW={ret})"), false);
             }
@@ -1542,8 +1676,8 @@ impl AgentSoulApp {
         #[cfg(not(target_os = "windows"))]
         {
             match launch_browser_url(safe_url) {
-                Ok(()) => self.show_toast("已在浏览器打开外部页面".to_string(), true),
-                Err(e) => self.show_toast(format!("打开外部页面失败: {e}"), false),
+                Ok(()) => self.show_toast(ok_msg.to_string(), true),
+                Err(e) => self.show_toast(format!("打开页面失败: {e}"), false),
             }
         }
     }
@@ -1767,6 +1901,7 @@ impl AgentSoulApp {
         self.api.fetch_setup_status();
         self.api.fetch_harnesses();
         self.api.fetch_index_status();
+        self.api.fetch_reranker_status(false);
         self.api.fetch_autonomy();
     }
 
@@ -1834,10 +1969,23 @@ impl AgentSoulApp {
                 self.api.fetch_harnesses();
                 self.api.fetch_index_status();
                 self.api.fetch_setup_status();
+                self.api.fetch_reranker_status(false);
             }
             SetupWizardAction::TriggerIndexSync => {
                 self.api.trigger_index_sync();
                 self.show_toast("已触发 ECHO 记忆索引建立与同步", true);
+            }
+            SetupWizardAction::RefreshRerankerStatus { force_refresh } => {
+                self.api.fetch_reranker_status(force_refresh);
+            }
+            SetupWizardAction::InstallReranker { tier, use_mirror } => {
+                self.api.install_reranker(tier, use_mirror);
+            }
+            SetupWizardAction::CancelRerankerDownload => {
+                self.api.cancel_reranker();
+            }
+            SetupWizardAction::UninstallReranker { tier } => {
+                self.api.uninstall_reranker(tier);
             }
             SetupWizardAction::ToggleAutonomy(enabled) => {
                 self.api
@@ -2081,6 +2229,7 @@ impl AgentSoulApp {
         if trimmed.is_empty() {
             return;
         }
+        self.memory_view_tab = MemoryViewTab::Echo;
         self.panels.echo_sub_tab = EchoSubTab::Search;
         self.panels.open_busy = true;
         self.panels.open_ptr = Some(trimmed.clone());
@@ -2107,14 +2256,125 @@ impl AgentSoulApp {
         }
     }
 
-    /// 顶栏收口为 6 大核心空间（对话 / 灵境 / 团队 / 认知 / 记忆 / 设置），
-    /// 彻底消灭 1366/1440 屏下的挤压截断；经 Hub 进入扩展空间时临时温和显示当前扩展页以保返回路径。
+    /// 顶栏常驻 7 大正交主域（对话 / 灵境 / 记忆 / 团队 / AuraBot / 插件 / 设置），
+    /// 彻底取消临时追加第 8 位隐藏 Tab 的混乱感。
     fn visible_workspace_tabs(&self) -> Vec<WorkspaceTab> {
-        let mut tabs = WorkspaceTab::ALL.to_vec();
-        if !tabs.contains(&self.tab) {
-            tabs.push(self.tab);
+        WorkspaceTab::ALL.to_vec()
+    }
+
+    fn fetch_stage_subtab(&self, sub: StageSubTab) {
+        self.api.fetch_health();
+        self.api.fetch_status();
+        self.api.fetch_harnesses();
+        match sub {
+            StageSubTab::Live2D => {
+                self.api.fetch_ledger_stats();
+                self.api.fetch_hmm_state(None);
+                if self.live2d_state.available_avatars.is_empty() {
+                    self.api.fetch_avatars();
+                }
+            }
+            StageSubTab::Vital => {
+                self.api.fetch_vitals();
+                match self.panels.vital_sub_tab {
+                    VitalSubTab::Overview => {}
+                    VitalSubTab::Huanqi => {
+                        self.api.fetch_huanqi_panel();
+                        let filter = self.panels.diagnose_session_filter.trim();
+                        self.api.fetch_diagnose(if filter.is_empty() {
+                            None
+                        } else {
+                            Some(filter.to_string())
+                        });
+                        self.api.fetch_cleanup();
+                    }
+                    VitalSubTab::Autonomy => {
+                        self.api.fetch_autonomy();
+                        self.api.fetch_organs();
+                    }
+                }
+            }
         }
-        tabs
+    }
+
+    fn fetch_memory_view_subtab(&mut self, sub: MemoryViewTab) {
+        match sub {
+            MemoryViewTab::Echo => {
+                self.api.fetch_ledger_stats();
+                self.api.fetch_hmm_state(None);
+                match self.panels.echo_sub_tab {
+                    EchoSubTab::Search => {}
+                    EchoSubTab::Ledger => {
+                        self.api.fetch_ledger_list(
+                            30,
+                            self.panels.ledger_filter_type.clone(),
+                            None,
+                        );
+                    }
+                    EchoSubTab::Hmm => {
+                        self.api.fetch_hmm_candidates();
+                    }
+                    EchoSubTab::IndexSync => {
+                        self.api.fetch_echo_authority();
+                        self.api.fetch_echo_live();
+                        self.api.fetch_index_status();
+                    }
+                    EchoSubTab::Doctor => {
+                        self.api.fetch_echo_doctor(false);
+                        self.api.fetch_echo_sentinel(false);
+                        self.api.fetch_storage_health();
+                    }
+                    EchoSubTab::Diary => {
+                        self.api.fetch_diary_list();
+                    }
+                    EchoSubTab::StarMap => {
+                        self.api.fetch_graph_topology(None, None);
+                    }
+                }
+            }
+            MemoryViewTab::Cognitive => {
+                self.panels.cognitive_loaded = true;
+                self.api.fetch_cognitive_overview(None);
+                self.api.fetch_cognitive_timeline(
+                    None,
+                    self.panels.cognitive_timeline_source.clone(),
+                    50,
+                );
+                self.api.fetch_always_on_status();
+                self.api.fetch_always_on_emotion();
+            }
+            MemoryViewTab::DejaVu => {
+                self.panels.dejavu_loaded = true;
+                self.api.fetch_dejavu_status();
+                self.api.fetch_dejavu_cards();
+                self.api.fetch_dejavu_continuity_status();
+                self.api.fetch_dejavu_seeds();
+                self.api.fetch_dejavu_events(80);
+            }
+        }
+    }
+
+    fn fetch_team_view_subtab(&mut self, sub: TeamViewTab) {
+        match sub {
+            TeamViewTab::Unified => {
+                self.panels.team_loaded = true;
+                self.api.fetch_team_overview();
+                self.api.fetch_team_instances(
+                    self.panels.team_filter.as_param().map(str::to_string),
+                );
+                if let Some((k, id)) = self.panels.team_selected.clone() {
+                    self.api.fetch_team_detail(k, id);
+                }
+            }
+            TeamViewTab::Committee => {
+                self.panels.committee_loaded = true;
+                self.api.fetch_committee_overview();
+                self.api.fetch_swarm_overview();
+                if let Some(cid) = self.panels.committee_selected_id.clone() {
+                    self.api.fetch_committee_graph(cid);
+                }
+            }
+        }
     }
 
     fn fetch_plugins_hub_subtab(&self, sub: PluginsHubSubTab) {
@@ -2183,7 +2443,27 @@ impl AgentSoulApp {
         }
     }
 
-    fn switch_to_tab(&mut self, tab: WorkspaceTab) {
+    fn switch_to_tab(&mut self, raw_tab: WorkspaceTab) {
+        // 旧扩展变体（Vital / Cognitive / DejaVu / Committee）无损路由到新 7 主域与对应子页
+        let tab = match raw_tab {
+            WorkspaceTab::Vital => {
+                self.stage_sub_tab = StageSubTab::Vital;
+                WorkspaceTab::Stage
+            }
+            WorkspaceTab::Cognitive => {
+                self.memory_view_tab = MemoryViewTab::Cognitive;
+                WorkspaceTab::Echo
+            }
+            WorkspaceTab::DejaVu => {
+                self.memory_view_tab = MemoryViewTab::DejaVu;
+                WorkspaceTab::Echo
+            }
+            WorkspaceTab::Committee => {
+                self.team_view_tab = TeamViewTab::Committee;
+                WorkspaceTab::Team
+            }
+            other => other,
+        };
         let prev = self.tab;
         if prev != tab {
             let mode = theme::active_motion_mode();
@@ -2192,8 +2472,16 @@ impl AgentSoulApp {
 
             // 提案 A：灵境 ↔ 对话右翼 Live2D 共享坐标镜头推移（0 帧黑屏、0 帧重影）
             let morph_dir = match (prev, tab) {
-                (WorkspaceTab::Stage, WorkspaceTab::Chat) => Some(HeroMorphDirection::StageToChat),
-                (WorkspaceTab::Chat, WorkspaceTab::Stage) => Some(HeroMorphDirection::ChatToStage),
+                (WorkspaceTab::Stage, WorkspaceTab::Chat)
+                    if self.stage_sub_tab == StageSubTab::Live2D =>
+                {
+                    Some(HeroMorphDirection::StageToChat)
+                }
+                (WorkspaceTab::Chat, WorkspaceTab::Stage)
+                    if self.stage_sub_tab == StageSubTab::Live2D =>
+                {
+                    Some(HeroMorphDirection::ChatToStage)
+                }
                 _ => None,
             };
             if let Some(mdir) = morph_dir {
@@ -2232,112 +2520,20 @@ impl AgentSoulApp {
         self.tab = tab;
         match tab {
             WorkspaceTab::Stage => {
-                self.api.fetch_health();
-                self.api.fetch_status();
-                self.api.fetch_harnesses();
-                self.api.fetch_ledger_stats();
-                self.api.fetch_hmm_state(None);
-                if self.live2d_state.available_avatars.is_empty() {
-                    self.api.fetch_avatars();
-                }
+                self.fetch_stage_subtab(self.stage_sub_tab);
             }
             WorkspaceTab::Chat => {
                 self.chat.ensure_loaded(&self.api);
                 self.api.fetch_status();
             }
             WorkspaceTab::Team => {
-                self.panels.team_loaded = true;
-                self.api.fetch_team_overview();
-                self.api.fetch_team_instances(
-                    self.panels.team_filter.as_param().map(str::to_string),
-                );
-                if let Some((k, id)) = self.panels.team_selected.clone() {
-                    self.api.fetch_team_detail(k, id);
-                }
-            }
-            WorkspaceTab::Cognitive => {
-                self.panels.cognitive_loaded = true;
-                self.api.fetch_cognitive_overview(None);
-                self.api.fetch_cognitive_timeline(
-                    None,
-                    self.panels.cognitive_timeline_source.clone(),
-                    50,
-                );
-            }
-            WorkspaceTab::Vital => {
-                self.api.fetch_health();
-                self.api.fetch_status();
-                self.api.fetch_harnesses();
-                self.api.fetch_vitals();
-                match self.panels.vital_sub_tab {
-                    VitalSubTab::Overview => {}
-                    VitalSubTab::Huanqi => {
-                        self.api.fetch_huanqi_panel();
-                        let filter = self.panels.diagnose_session_filter.trim();
-                        self.api.fetch_diagnose(if filter.is_empty() {
-                            None
-                        } else {
-                            Some(filter.to_string())
-                        });
-                        self.api.fetch_cleanup();
-                    }
-                    VitalSubTab::Autonomy => {
-                        self.api.fetch_autonomy();
-                        self.api.fetch_organs();
-                    }
-                }
+                self.fetch_team_view_subtab(self.team_view_tab);
             }
             WorkspaceTab::Echo => {
-                self.api.fetch_ledger_stats();
-                self.api.fetch_hmm_state(None);
-                match self.panels.echo_sub_tab {
-                    EchoSubTab::Search => {}
-                    EchoSubTab::Ledger => {
-                        self.api.fetch_ledger_list(
-                            30,
-                            self.panels.ledger_filter_type.clone(),
-                            None,
-                        );
-                    }
-                    EchoSubTab::Hmm => {
-                        self.api.fetch_hmm_candidates();
-                    }
-                    EchoSubTab::IndexSync => {
-                        self.api.fetch_echo_authority();
-                        self.api.fetch_echo_live();
-                        self.api.fetch_index_status();
-                    }
-                    EchoSubTab::Doctor => {
-                        self.api.fetch_echo_doctor(false);
-                        self.api.fetch_echo_sentinel(false);
-                        self.api.fetch_storage_health();
-                    }
-                    EchoSubTab::Diary => {
-                        self.api.fetch_diary_list();
-                    }
-                    EchoSubTab::StarMap => {
-                        self.api.fetch_graph_topology(None, None);
-                    }
-                }
-            }
-            WorkspaceTab::DejaVu => {
-                self.panels.dejavu_loaded = true;
-                self.api.fetch_dejavu_status();
-                self.api.fetch_dejavu_cards();
-                self.api.fetch_dejavu_continuity_status();
-                self.api.fetch_dejavu_seeds();
-                self.api.fetch_dejavu_events(80);
+                self.fetch_memory_view_subtab(self.memory_view_tab);
             }
             WorkspaceTab::Events => {
                 self.events.ensure_loaded(&self.api);
-            }
-            WorkspaceTab::Committee => {
-                self.panels.committee_loaded = true;
-                self.api.fetch_committee_overview();
-                self.api.fetch_swarm_overview();
-                if let Some(cid) = self.panels.committee_selected_id.clone() {
-                    self.api.fetch_committee_graph(cid);
-                }
             }
             WorkspaceTab::PluginsHub => {
                 self.fetch_plugins_hub_subtab(self.plugins_hub_tab);
@@ -2346,6 +2542,10 @@ impl AgentSoulApp {
                 self.settings.ensure_loaded(&self.api);
                 self.api.fetch_harnesses();
             }
+            WorkspaceTab::Vital
+            | WorkspaceTab::Cognitive
+            | WorkspaceTab::DejaVu
+            | WorkspaceTab::Committee => {}
         }
     }
 
@@ -2402,11 +2602,16 @@ impl AgentSoulApp {
         self.api.fetch_ledger_stats();
         self.api.fetch_hmm_state(None);
         match self.tab {
-            WorkspaceTab::Stage => {
-                self.api.fetch_avatars();
-                self.api.fetch_setup_status();
-                self.api.fetch_federation_peers();
-            }
+            WorkspaceTab::Stage => match self.stage_sub_tab {
+                StageSubTab::Live2D => {
+                    self.api.fetch_avatars();
+                    self.api.fetch_setup_status();
+                    self.api.fetch_federation_peers();
+                }
+                StageSubTab::Vital => {
+                    self.fetch_stage_subtab(StageSubTab::Vital);
+                }
+            },
             WorkspaceTab::Chat => {
                 self.chat.sessions_loading = true;
                 if self.chat.show_archived {
@@ -2424,90 +2629,31 @@ impl AgentSoulApp {
                 }
             }
             WorkspaceTab::Team => {
-                self.api.fetch_team_overview();
-                self.api.fetch_team_instances(
-                    self.panels.team_filter.as_param().map(str::to_string),
-                );
-                if let Some((k, id)) = self.panels.team_selected.clone() {
-                    self.api.fetch_team_detail(k, id);
-                }
+                self.fetch_team_view_subtab(self.team_view_tab);
             }
-            WorkspaceTab::Cognitive => {
-                self.api.fetch_cognitive_overview(None);
-                self.api.fetch_cognitive_timeline(
-                    None,
-                    self.panels.cognitive_timeline_source.clone(),
-                    50,
-                );
-                self.api.fetch_always_on_status();
-                self.api.fetch_always_on_emotion();
-            }
-            WorkspaceTab::Vital => {
-                self.api.fetch_vitals();
-                match self.panels.vital_sub_tab {
-                    VitalSubTab::Overview => {}
-                    VitalSubTab::Huanqi => {
-                        self.api.fetch_huanqi_panel();
-                        self.api.fetch_diagnose(None);
-                        self.api.fetch_cleanup();
-                    }
-                    VitalSubTab::Autonomy => {
-                        self.api.fetch_autonomy();
-                        self.api.fetch_organs();
-                    }
-                }
-            }
-            WorkspaceTab::Echo => match self.panels.echo_sub_tab {
-                EchoSubTab::Search => {}
-                EchoSubTab::Hmm => {
-                    self.api.fetch_hmm_candidates();
-                }
-                EchoSubTab::Ledger => {
-                    self.api.fetch_ledger_list(
-                        30,
-                        self.panels.ledger_filter_type.clone(),
-                        None,
-                    );
-                }
-                EchoSubTab::IndexSync => {
-                    self.api.fetch_echo_authority();
-                    self.api.fetch_echo_live();
-                    self.api.fetch_index_status();
-                }
-                EchoSubTab::Doctor => {
-                    self.api.fetch_echo_doctor(false);
-                    self.api.fetch_echo_sentinel(false);
-                    self.api.fetch_storage_health();
-                }
-                EchoSubTab::Diary => {
-                    self.api.fetch_diary_list();
-                }
-                EchoSubTab::StarMap => {
-                    self.api.fetch_graph_topology(None, None);
-                }
-            },
-            WorkspaceTab::DejaVu => {
-                self.api.fetch_dejavu_status();
-                self.api.fetch_dejavu_cards();
-                self.api.fetch_dejavu_continuity_status();
-                self.api.fetch_dejavu_seeds();
-                self.api.fetch_dejavu_events(80);
+            WorkspaceTab::Echo => {
+                self.fetch_memory_view_subtab(self.memory_view_tab);
             }
             WorkspaceTab::Events => {
                 self.events.refresh_all(&self.api);
-            }
-            WorkspaceTab::Committee => {
-                self.api.fetch_committee_overview();
-                self.api.fetch_swarm_overview();
-                if let Some(cid) = self.panels.committee_selected_id.clone() {
-                    self.api.fetch_committee_graph(cid);
-                }
             }
             WorkspaceTab::PluginsHub => {
                 self.fetch_plugins_hub_subtab(self.plugins_hub_tab);
             }
             WorkspaceTab::Settings => {
                 self.settings.refresh_all(&self.api);
+            }
+            WorkspaceTab::Vital => {
+                self.fetch_stage_subtab(StageSubTab::Vital);
+            }
+            WorkspaceTab::Cognitive => {
+                self.fetch_memory_view_subtab(MemoryViewTab::Cognitive);
+            }
+            WorkspaceTab::DejaVu => {
+                self.fetch_memory_view_subtab(MemoryViewTab::DejaVu);
+            }
+            WorkspaceTab::Committee => {
+                self.fetch_team_view_subtab(TeamViewTab::Committee);
             }
         }
     }
@@ -2715,15 +2861,20 @@ impl AgentSoulApp {
     fn enter_dimension_workspace(&mut self, dim: GalaxyDimension) {
         match dim {
             GalaxyDimension::Echo => {
+                self.memory_view_tab = MemoryViewTab::Echo;
                 self.panels.echo_sub_tab = EchoSubTab::Search;
                 self.switch_to_tab(WorkspaceTab::Echo);
             }
-            GalaxyDimension::Vital => self.switch_to_tab(WorkspaceTab::Vital),
+            GalaxyDimension::Vital => {
+                self.stage_sub_tab = StageSubTab::Vital;
+                self.switch_to_tab(WorkspaceTab::Stage);
+            }
             GalaxyDimension::Capability => {
                 self.plugins_hub_tab = PluginsHubSubTab::Plugins;
                 self.switch_to_tab(WorkspaceTab::PluginsHub);
             }
             GalaxyDimension::Archive => {
+                self.memory_view_tab = MemoryViewTab::Echo;
                 self.panels.echo_sub_tab = EchoSubTab::Ledger;
                 self.switch_to_tab(WorkspaceTab::Echo);
             }
@@ -3234,6 +3385,23 @@ impl AgentSoulApp {
                     self.api.fetch_federation_messages();
                     self.api
                         .fetch_federation_inbox(self.panels.fed_inbox_peer.clone());
+                }
+                ev @ (ApiEvent::RerankerStatus { .. }
+                | ApiEvent::RerankerInstall { .. }
+                | ApiEvent::RerankerCancel(_)
+                | ApiEvent::RerankerUninstall { .. }) => {
+                    let should_refresh = matches!(
+                        ev,
+                        ApiEvent::RerankerInstall { .. }
+                            | ApiEvent::RerankerCancel(_)
+                            | ApiEvent::RerankerUninstall { .. }
+                    );
+                    if let Some((msg, ok)) = self.setup_wizard.apply_api_event(&ev) {
+                        self.show_toast(msg, ok);
+                    }
+                    if should_refresh {
+                        self.api.fetch_reranker_status(false);
+                    }
                 }
             }
         }
@@ -3910,52 +4078,67 @@ impl AgentSoulApp {
             self.api.fetch_themes();
         }
         match self.tab {
-            WorkspaceTab::Stage => {
-                self.api.fetch_status();
-                self.api.fetch_harnesses();
-                self.api.fetch_ledger_stats();
-                self.api.fetch_hmm_state(None);
-            }
+            WorkspaceTab::Stage => match self.stage_sub_tab {
+                StageSubTab::Live2D => {
+                    self.api.fetch_status();
+                    self.api.fetch_harnesses();
+                    self.api.fetch_ledger_stats();
+                    self.api.fetch_hmm_state(None);
+                }
+                StageSubTab::Vital => {
+                    self.api.fetch_status();
+                    self.api.fetch_harnesses();
+                    self.api.fetch_vitals();
+                }
+            },
             WorkspaceTab::Chat => {
                 self.api.fetch_status();
             }
-            WorkspaceTab::Team => {
-                if self.panels.team_auto_refresh {
-                    self.api.fetch_team_overview();
-                    self.api.fetch_team_instances(
-                        self.panels.team_filter.as_param().map(str::to_string),
-                    );
-                    if let Some((k, id)) = self.panels.team_selected.clone() {
-                        self.api.fetch_team_detail(k, id);
+            WorkspaceTab::Team => match self.team_view_tab {
+                TeamViewTab::Unified => {
+                    if self.panels.team_auto_refresh {
+                        self.api.fetch_team_overview();
+                        self.api.fetch_team_instances(
+                            self.panels.team_filter.as_param().map(str::to_string),
+                        );
+                        if let Some((k, id)) = self.panels.team_selected.clone() {
+                            self.api.fetch_team_detail(k, id);
+                        }
                     }
                 }
-            }
-            WorkspaceTab::Cognitive => {
-                self.api.fetch_cognitive_overview(None);
-                self.api.fetch_cognitive_timeline(
-                    None,
-                    self.panels.cognitive_timeline_source.clone(),
-                    50,
-                );
-                self.api.fetch_always_on_status();
-                self.api.fetch_always_on_emotion();
-            }
-            WorkspaceTab::Vital => {
-                self.api.fetch_status();
-                self.api.fetch_harnesses();
-                self.api.fetch_vitals();
-            }
-            WorkspaceTab::Echo => {
-                self.api.fetch_ledger_stats();
-                self.api.fetch_hmm_state(None);
-                if self.panels.echo_sub_tab == EchoSubTab::IndexSync {
-                    self.api.fetch_index_status();
+                TeamViewTab::Committee => {
+                    if self.panels.committee_auto_refresh {
+                        self.api.fetch_committee_overview();
+                        self.api.fetch_swarm_overview();
+                        if let Some(cid) = self.panels.committee_selected_id.clone() {
+                            self.api.fetch_committee_graph(cid);
+                        }
+                    }
                 }
-            }
-            WorkspaceTab::DejaVu => {
-                self.api.fetch_dejavu_status();
-                self.api.fetch_dejavu_continuity_status();
-            }
+            },
+            WorkspaceTab::Echo => match self.memory_view_tab {
+                MemoryViewTab::Echo => {
+                    self.api.fetch_ledger_stats();
+                    self.api.fetch_hmm_state(None);
+                    if self.panels.echo_sub_tab == EchoSubTab::IndexSync {
+                        self.api.fetch_index_status();
+                    }
+                }
+                MemoryViewTab::Cognitive => {
+                    self.api.fetch_cognitive_overview(None);
+                    self.api.fetch_cognitive_timeline(
+                        None,
+                        self.panels.cognitive_timeline_source.clone(),
+                        50,
+                    );
+                    self.api.fetch_always_on_status();
+                    self.api.fetch_always_on_emotion();
+                }
+                MemoryViewTab::DejaVu => {
+                    self.api.fetch_dejavu_status();
+                    self.api.fetch_dejavu_continuity_status();
+                }
+            },
             WorkspaceTab::Events => {
                 self.api.fetch_aurabot_status();
                 self.api.fetch_aurabot_panel_state();
@@ -3966,15 +4149,6 @@ impl AgentSoulApp {
                 self.api.fetch_aurabot_rust_usage();
                 self.api.fetch_waker();
                 self.api.fetch_questions();
-            }
-            WorkspaceTab::Committee => {
-                if self.panels.committee_auto_refresh {
-                    self.api.fetch_committee_overview();
-                    self.api.fetch_swarm_overview();
-                    if let Some(cid) = self.panels.committee_selected_id.clone() {
-                        self.api.fetch_committee_graph(cid);
-                    }
-                }
             }
             WorkspaceTab::PluginsHub => match self.plugins_hub_tab {
                 PluginsHubSubTab::Plugins => {
@@ -3996,6 +4170,10 @@ impl AgentSoulApp {
                 self.api.fetch_harnesses();
                 self.api.fetch_pairing_status();
             }
+            WorkspaceTab::Vital
+            | WorkspaceTab::Cognitive
+            | WorkspaceTab::DejaVu
+            | WorkspaceTab::Committee => {}
         }
     }
 
@@ -4173,20 +4351,18 @@ impl AgentSoulApp {
                 let visible_tabs = self.visible_workspace_tabs();
                 let tab_cnt = visible_tabs.len();
                 let avail_w = ui.available_width();
-                let compact = avail_w < 1380.0 || (tab_cnt > 7 && avail_w < 1520.0);
-                let nav_compact = avail_w < 1260.0 || (tab_cnt > 7 && avail_w < 1420.0);
-                let ultra_compact = avail_w < 1180.0 || (tab_cnt > 7 && avail_w < 1280.0);
-                let show_seven_theme_pills =
-                    !is_astral_island && avail_w >= 1640.0 && (tab_cnt <= 7 || avail_w >= 1760.0);
+                let compact = avail_w < 1320.0;
+                let nav_compact = avail_w < 1200.0;
+                let ultra_compact = avail_w < 1100.0;
 
-                // ── 02 星穹液璃专属：全透明顶条 + 正中央真毛玻璃大圆角灵动岛 + 右侧轻量微钮 ──
+                // ── 02 星穹液璃专属：全透明顶条 + 正中央真毛玻璃大圆角灵动岛 + 右侧极简微钮 ──
                 if is_astral_island {
                     let est_island_w = (108.0
                         + tab_cnt as f32 * if nav_compact { 58.0 } else { 72.0 }
                         + if ultra_compact { 78.0 } else { 112.0 })
                     .min(avail_w - 190.0)
                     .max(420.0);
-                    let est_right_w = if ultra_compact { 204.0 } else { 272.0 };
+                    let est_right_w = if ultra_compact { 176.0 } else { 228.0 };
                     let ideal_left = ((avail_w - est_island_w) * 0.5).max(0.0);
                     let max_left = (avail_w - est_island_w - est_right_w).max(0.0);
                     let left_pad = ideal_left.min(max_left);
@@ -4393,14 +4569,15 @@ impl AgentSoulApp {
                             );
                         }
 
-                        // 右侧功能区：轻量半透液璃微钮（不喧宾夺主）
+                        // 右侧功能区：极简 5 控件架构（岛内 Core 状态灯 + 主题胶囊 / 悬浮桌宠 / 仪表盘 / ··· 更多）
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.5;
 
-                            // 与其余 6 套主题一致：补齐「···」关闭偏好菜单，避免星穹默认主题漏入口
+                            // 5. 「···」更多菜单（收纳刷新当前页面 + 关窗偏好）
                             {
                                 let cur_b = self.close_behavior;
                                 let mut new_b: Option<CloseWindowBehavior> = None;
+                                let mut refresh_clicked = false;
 
                                 let more_btn = action_pill_button(
                                     ui,
@@ -4410,9 +4587,9 @@ impl AgentSoulApp {
                                     false,
                                     self.elapsed,
                                 )
-                                .on_hover_text("点关闭按钮（X）时的行为");
+                                .on_hover_text("更多动作：刷新当前页面 · 关窗行为偏好");
 
-                                let popup_id = ui.make_persistent_id("close_behavior_popup");
+                                let popup_id = ui.make_persistent_id("top_more_menu_popup");
                                 if more_btn.clicked() {
                                     ui.memory_mut(|m| m.toggle_popup(popup_id));
                                     ctx.request_repaint();
@@ -4424,7 +4601,23 @@ impl AgentSoulApp {
                                     &more_btn,
                                     egui::popup::PopupCloseBehavior::CloseOnClickOutside,
                                     |ui| {
-                                        ui.set_min_width(180.0);
+                                        ui.set_min_width(196.0);
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::RefreshSync),
+                                            "刷新当前页面 (F5)",
+                                            tp.accent_secondary,
+                                            false,
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            refresh_clicked = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.add_space(4.0);
                                         ui.label(
                                             RichText::new("点关闭按钮（X）时")
                                                 .size(11.0)
@@ -4464,6 +4657,10 @@ impl AgentSoulApp {
                                     },
                                 );
 
+                                if refresh_clicked {
+                                    self.refresh_active_page(true);
+                                    self.show_toast("已刷新当前页面", true);
+                                }
                                 if let Some(b) = new_b {
                                     self.close_behavior = b;
                                     let _ = save_close_window_behavior(&self.prefs_dir, b);
@@ -4476,21 +4673,7 @@ impl AgentSoulApp {
                                 }
                             }
 
-                            if render_astral_micro_icon_btn(
-                                ui,
-                                IconKind::RefreshSync,
-                                "",
-                                tp.accent_secondary,
-                                false,
-                                self.elapsed,
-                            )
-                            .on_hover_text("刷新当前页面并同步 Core 状态 (F5 / Ctrl+R)")
-                            .clicked()
-                            {
-                                self.refresh_active_page(true);
-                                self.show_toast("已刷新当前页面", true);
-                            }
-
+                            // 4. 仪表盘
                             if render_astral_micro_icon_btn(
                                 ui,
                                 IconKind::VitalPulse,
@@ -4505,6 +4688,7 @@ impl AgentSoulApp {
                                 self.powertools.toggle_dashboard();
                             }
 
+                            // 应急解穿透（仅在穿透态出现）
                             if floating_passthrough {
                                 if render_astral_micro_icon_btn(
                                     ui,
@@ -4521,6 +4705,7 @@ impl AgentSoulApp {
                                 }
                             }
 
+                            // 2. 悬浮桌宠
                             if render_astral_micro_icon_btn(
                                 ui,
                                 IconKind::FloatingPet,
@@ -4539,38 +4724,24 @@ impl AgentSoulApp {
                                 toggle_floating = true;
                             }
 
-                            let next_theme = cur_theme.next();
-                            if render_astral_micro_icon_btn(
+                            // 1. 当前主题胶囊（主色圆点 + 主题短名；左键开主题中心，右键快切肤）
+                            let theme_center_active = self.tab == WorkspaceTab::Settings
+                                && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
+                            let theme_resp = render_theme_capsule_btn(
                                 ui,
-                                IconKind::Sparkles,
-                                "",
-                                tp.accent_primary,
-                                self.tab == WorkspaceTab::Settings
-                                    && self.settings.sub_tab == SettingsSubTab::ThemeCenter,
-                                self.elapsed,
-                            )
-                            .on_hover_text("主题中心：八曜旗舰画廊、实时试穿与五维混搭")
-                            .clicked()
-                            {
-                                open_theme_center = true;
-                            }
-
-                            if render_astral_micro_icon_btn(
-                                ui,
-                                theme_icon_for(cur_theme),
-                                if ultra_compact { "" } else { cur_theme.short_label_zh() },
-                                tp.accent_highlight,
-                                false,
-                                self.elapsed,
+                                cur_theme,
+                                theme_center_active,
+                                ultra_compact,
+                                true,
                             )
                             .on_hover_text(format!(
-                                "当前主题：{}\n点击或按 Ctrl+Shift+T 切换至「{}」",
+                                "当前主题：{}\n点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
                                 cur_theme.display_name(),
-                                next_theme.display_name()
-                            ))
-                            .clicked()
-                            {
-                                switch_theme_to = Some(next_theme);
+                            ));
+                            if theme_resp.secondary_clicked() {
+                                switch_theme_to = Some(cur_theme.next());
+                            } else if theme_resp.clicked() {
+                                open_theme_center = true;
                             }
                         });
                     });
@@ -4585,24 +4756,14 @@ impl AgentSoulApp {
                     } else {
                         178.0_f32
                     };
-                    let per_tab_w = if nav_compact { 58.0_f32 } else { 74.0_f32 };
+                    let per_tab_w = if nav_compact { 58.0_f32 } else { 72.0_f32 };
                     let est_nav_w = (tab_cnt as f32) * per_tab_w + 24.0;
                     let est_right_w = if ultra_compact {
-                        if self.lifecycle.is_spawned_by_self() {
-                            282.0_f32
-                        } else {
-                            234.0_f32
-                        }
+                        210.0_f32
                     } else if compact {
-                        if self.lifecycle.is_spawned_by_self() {
-                            420.0_f32
-                        } else {
-                            340.0_f32
-                        }
-                    } else if self.lifecycle.is_spawned_by_self() {
-                        652.0_f32
+                        286.0_f32
                     } else {
-                        564.0_f32
+                        368.0_f32
                     };
                     let max_safe_gap = (avail_w - est_brand_w - est_nav_w - est_right_w).max(0.0);
                     let ideal_left_gap = ((avail_w - est_nav_w) * 0.5 - est_brand_w).max(0.0);
@@ -4948,24 +5109,21 @@ impl AgentSoulApp {
                             );
                         }
 
-                        // ── 右侧功能区（Core 状态灯升级为可点击 status_beacon_button 唤起 L2 诊断弹窗！） ──
+                        // ── 右侧功能区：极简 5 控件（主题胶囊 · 悬浮桌宠 · Core 状态灯 · 仪表盘 · ··· 更多） ──
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = if ultra_compact {
                                 3.5
                             } else if compact {
                                 4.5
                             } else {
-                                6.5
+                                6.0
                             };
 
-                            // ★ FIX(close-behavior-menu)：给「记住此选择」加一个可视入口。
-                            //   原来这个偏好只能靠关窗弹窗里勾一次，勾完就再无界面可改。
-                            //   外观与「仪表盘 / 刷新」保持同款胶囊（action_pill_button），
-                            //   菜单用 egui 原生 popup_below_widget + CloseOnClickOutside，
-                            //   自带「点外面关闭」，不会像手写 Area 那样出现闪退。
+                            // 5. 「···」更多菜单（统一收纳刷新当前页面 + 关窗偏好）
                             {
                                 let cur_b = self.close_behavior;
                                 let mut new_b: Option<CloseWindowBehavior> = None;
+                                let mut refresh_clicked = false;
 
                                 let more_btn = action_pill_button(
                                     ui,
@@ -4975,9 +5133,9 @@ impl AgentSoulApp {
                                     false,
                                     self.elapsed,
                                 )
-                                .on_hover_text("点关闭按钮（X）时的行为");
+                                .on_hover_text("更多动作：刷新当前页面 · 关窗行为偏好");
 
-                                let popup_id = ui.make_persistent_id("close_behavior_popup");
+                                let popup_id = ui.make_persistent_id("top_more_menu_popup");
                                 if more_btn.clicked() {
                                     ui.memory_mut(|m| m.toggle_popup(popup_id));
                                     ctx.request_repaint();
@@ -4989,7 +5147,23 @@ impl AgentSoulApp {
                                     &more_btn,
                                     egui::popup::PopupCloseBehavior::CloseOnClickOutside,
                                     |ui| {
-                                        ui.set_min_width(180.0);
+                                        ui.set_min_width(196.0);
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::RefreshSync),
+                                            "刷新当前页面 (F5)",
+                                            tp.accent_secondary,
+                                            false,
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            refresh_clicked = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.separator();
+                                        ui.add_space(4.0);
                                         ui.label(
                                             RichText::new("点关闭按钮（X）时")
                                                 .size(11.0)
@@ -5029,6 +5203,10 @@ impl AgentSoulApp {
                                     },
                                 );
 
+                                if refresh_clicked {
+                                    self.refresh_active_page(true);
+                                    self.show_toast("已刷新当前页面", true);
+                                }
                                 if let Some(b) = new_b {
                                     self.close_behavior = b;
                                     let _ = save_close_window_behavior(&self.prefs_dir, b);
@@ -5041,21 +5219,7 @@ impl AgentSoulApp {
                                 }
                             }
 
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::RefreshSync),
-                                if compact { "" } else { "刷新" },
-                                tp.accent_secondary,
-                                false,
-                                self.elapsed,
-                            )
-                            .on_hover_text("刷新当前页面并同步 Core 状态 (F5 / Ctrl+R)")
-                            .clicked()
-                            {
-                                self.refresh_active_page(true);
-                                self.show_toast("已刷新当前页面", true);
-                            }
-
+                            // 4. 仪表盘
                             if action_pill_button(
                                 ui,
                                 Some(IconKind::VitalPulse),
@@ -5070,6 +5234,7 @@ impl AgentSoulApp {
                                 self.powertools.toggle_dashboard();
                             }
 
+                            // 3. Core 状态灯
                             let core_badge = if is_obsidian && !compact {
                                 if self.online {
                                     match self.last_latency_ms {
@@ -5106,6 +5271,7 @@ impl AgentSoulApp {
                                 open_kernel_diag = true;
                             }
 
+                            // 应急解穿透（仅在穿透态出现）
                             if floating_passthrough {
                                 if action_pill_button(
                                     ui,
@@ -5122,6 +5288,7 @@ impl AgentSoulApp {
                                 }
                             }
 
+                            // 2. 悬浮桌宠
                             let float_label = if ultra_compact {
                                 ""
                             } else if compact {
@@ -5149,160 +5316,24 @@ impl AgentSoulApp {
                                 toggle_floating = true;
                             }
 
-                            if action_pill_button(
+                            // 1. 当前主题胶囊（主色圆点 + 主题短名；左键开主题中心，右键快切肤）
+                            let theme_center_active = self.tab == WorkspaceTab::Settings
+                                && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
+                            let theme_resp = render_theme_capsule_btn(
                                 ui,
-                                Some(IconKind::Sparkles),
-                                if compact { "" } else { "主题中心" },
-                                tp.accent_primary,
-                                self.tab == WorkspaceTab::Settings
-                                    && self.settings.sub_tab == SettingsSubTab::ThemeCenter,
-                                self.elapsed,
+                                cur_theme,
+                                theme_center_active,
+                                ultra_compact,
+                                false,
                             )
-                            .on_hover_text("主题中心：八曜旗舰画廊、实时试穿与五维混搭")
-                            .clicked()
-                            {
+                            .on_hover_text(format!(
+                                "当前主题：{}\n点击打开主题中心 · 右键快切主题 (Ctrl+Shift+T)",
+                                cur_theme.display_name(),
+                            ));
+                            if theme_resp.secondary_clicked() {
+                                switch_theme_to = Some(cur_theme.next());
+                            } else if theme_resp.clicked() {
                                 open_theme_center = true;
-                            }
-
-                            if show_seven_theme_pills {
-                                let pill_slot = ui.painter().add(Shape::Noop);
-                                let pill_inner = Frame::NONE
-                                    .inner_margin(Margin::symmetric(3, 2))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 1.5;
-                                            for theme in ThemeId::ALL {
-                                                let is_cur = cur_theme == theme;
-                                                let t_pal = theme.palette();
-                                                let (r, resp) = ui.allocate_exact_size(
-                                                    vec2(20.0, 20.0),
-                                                    Sense::click(),
-                                                );
-                                                if resp.hovered() {
-                                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
-                                                }
-                                                let hov = ui_motion::animate_bool(
-                                                    ctx,
-                                                    resp.id.with("theme_dot_hov"),
-                                                    resp.hovered(),
-                                                    0.12,
-                                                );
-                                                if ui.is_rect_visible(r) {
-                                                    let pt = ui.painter();
-                                                    let cr = CornerRadius::same(if tp.is_light {
-                                                        4
-                                                    } else if tp.use_chamfer {
-                                                        2
-                                                    } else {
-                                                        10
-                                                    });
-                                                    if is_cur {
-                                                        pt.rect_filled(
-                                                            r,
-                                                            cr,
-                                                            palette::mix_color(
-                                                                tp.bg_elevated,
-                                                                t_pal.accent_highlight,
-                                                                0.28,
-                                                                236,
-                                                            ),
-                                                        );
-                                                        pt.rect_stroke(
-                                                            r,
-                                                            cr,
-                                                            Stroke::new(
-                                                                1.1_f32,
-                                                                palette::with_alpha(
-                                                                    t_pal.accent_highlight,
-                                                                    215,
-                                                                ),
-                                                            ),
-                                                            StrokeKind::Inside,
-                                                        );
-                                                    } else if hov > 0.02 {
-                                                        pt.rect_filled(
-                                                            r,
-                                                            cr,
-                                                            palette::with_alpha(
-                                                                t_pal.accent_primary,
-                                                                (44.0 * hov) as u8,
-                                                            ),
-                                                        );
-                                                    }
-                                                    let drew_badge =
-                                                        ui_assets::paint_context_atlas_badge(
-                                                            ui.ctx(),
-                                                            pt,
-                                                            r.shrink(2.5),
-                                                            theme.badge_id(),
-                                                            4.0,
-                                                            Color32::WHITE,
-                                                        );
-                                                    if !drew_badge {
-                                                        let ic_col = if is_cur {
-                                                            t_pal.accent_highlight
-                                                        } else {
-                                                            palette::mix_color(
-                                                                tp.text_secondary,
-                                                                t_pal.accent_highlight,
-                                                                0.45 + 0.55 * hov,
-                                                                255,
-                                                            )
-                                                        };
-                                                        paint_icon(
-                                                            pt,
-                                                            r.center(),
-                                                            12.0,
-                                                            theme_icon_for(theme),
-                                                            ic_col,
-                                                            self.elapsed,
-                                                        );
-                                                    }
-                                                }
-                                                if resp
-                                                    .on_hover_text(format!(
-                                                        "{} (Ctrl+Shift+T 循环切换)",
-                                                        theme.display_name()
-                                                    ))
-                                                    .clicked()
-                                                    && !is_cur
-                                                {
-                                                    switch_theme_to = Some(theme);
-                                                }
-                                            }
-                                        });
-                                    });
-                                paint_pill_tray_into_slot(
-                                    ui.painter(),
-                                    pill_slot,
-                                    pill_inner.response.rect,
-                                    12.0,
-                                    tp.accent_highlight,
-                                );
-                            } else {
-                                let next_theme = cur_theme.next();
-                                let theme_tip = format!(
-                                    "当前主题：{}\n点击或按 Ctrl+Shift+T 切换至「{}」",
-                                    cur_theme.display_name(),
-                                    next_theme.display_name()
-                                );
-                                if action_pill_button(
-                                    ui,
-                                    Some(theme_icon_for(cur_theme)),
-                                    if ultra_compact {
-                                        ""
-                                    } else {
-                                        cur_theme.short_label_zh()
-                                    },
-                                    tp.accent_highlight,
-                                    true,
-                                    self.elapsed,
-                                )
-                                .on_hover_text(theme_tip)
-                                .clicked()
-                                {
-                                    switch_theme_to = Some(next_theme);
-                                }
                             }
                         });
                     });
@@ -8543,7 +8574,9 @@ impl eframe::App for AgentSoulApp {
             focused: main_focused,
             motion_mode,
             springs_or_morph_active: springs_active || hero_morph_active || self.theme_xfade.active,
-            is_stage_tab: self.tab == WorkspaceTab::Stage || self.companion_mode,
+            is_stage_tab: (self.tab == WorkspaceTab::Stage
+                && self.stage_sub_tab == StageSubTab::Live2D)
+                || self.companion_mode,
             chat_rig_visible,
             active_rig_motion,
             speaking,
@@ -8592,7 +8625,7 @@ impl eframe::App for AgentSoulApp {
             Margin::same(0)
         } else {
             match self.tab {
-                WorkspaceTab::Stage => Margin::same(0),
+                WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Live2D => Margin::same(0),
                 WorkspaceTab::Chat => Margin::same(12),
                 _ => Margin::same(16),
             }
@@ -8682,10 +8715,9 @@ impl eframe::App for AgentSoulApp {
                     1.0
                 };
 
-                let is_reading_surface = !matches!(
-                    self.tab,
-                    WorkspaceTab::Stage | WorkspaceTab::Settings
-                );
+                let is_reading_surface = !(self.tab == WorkspaceTab::Settings
+                    || (self.tab == WorkspaceTab::Stage
+                        && self.stage_sub_tab == StageSubTab::Live2D));
                 let bg_opacity = overrides.effective_backdrop_opacity(is_reading_surface);
                 let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
                 let effective_bg_src = if use_bg_image { theme_bg_src } else { None };
@@ -8776,8 +8808,8 @@ impl eframe::App for AgentSoulApp {
                     return;
                 }
 
-                // 非 Stage 页全站铺设主题差异化柔化 2K 背景层（尊重 5 轴 BackdropMode / backdrop_opacity）
-                if self.tab != WorkspaceTab::Stage {
+                // 非纯灵境舞台页全站铺设主题差异化柔化 2K 背景层（尊重 5 轴 BackdropMode / backdrop_opacity）
+                if !(self.tab == WorkspaceTab::Stage && self.stage_sub_tab == StageSubTab::Live2D) {
                     let bg_painter = ui.painter().with_clip_rect(panel_full_rect);
                     let micro_tex_id = self
                         .v22_tex_cache
@@ -9078,6 +9110,53 @@ impl eframe::App for AgentSoulApp {
                 let ui = &mut content_ui;
 
                 match self.tab {
+                    WorkspaceTab::Stage if self.stage_sub_tab == StageSubTab::Vital => {
+                        let accent = self.stage_sub_tab.accent();
+                        let bg_slot = ui.painter().add(Shape::Noop);
+                        let seg_inner = Frame::NONE
+                            .inner_margin(Margin::symmetric(6, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                    for sub in StageSubTab::ALL {
+                                        let active = self.stage_sub_tab == sub;
+                                        if nav_pill_button(
+                                            ui,
+                                            sub.icon(),
+                                            sub.label_zh(),
+                                            active,
+                                            sub.accent(),
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.stage_sub_tab = sub;
+                                            self.fetch_stage_subtab(sub);
+                                        }
+                                    }
+                                });
+                            });
+                        paint_pill_tray_into_slot(
+                            ui.painter(),
+                            bg_slot,
+                            seg_inner.response.rect,
+                            13.0,
+                            accent,
+                        );
+                        ui.add_space(10.0);
+                        render_vital_panel_with_state(
+                            ui,
+                            &self.api,
+                            &mut self.panels,
+                            self.online,
+                            self.last_latency_ms,
+                            &self.latency_history,
+                            self.health.as_ref(),
+                            self.status.as_ref(),
+                            self.harnesses.as_ref(),
+                            self.elapsed,
+                        );
+                    }
                     WorkspaceTab::Stage => {
                         let stage_rect = ui.available_rect_before_wrap();
                         stage_bounds = Some(stage_rect);
@@ -9250,8 +9329,103 @@ impl eframe::App for AgentSoulApp {
                         }
                     }
                     WorkspaceTab::Team => {
-                        render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                        let accent = self.team_view_tab.accent();
+                        let bg_slot = ui.painter().add(Shape::Noop);
+                        let seg_inner = Frame::NONE
+                            .inner_margin(Margin::symmetric(6, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                    for sub in TeamViewTab::ALL {
+                                        let active = self.team_view_tab == sub;
+                                        if nav_pill_button(
+                                            ui,
+                                            sub.icon(),
+                                            sub.label_zh(),
+                                            active,
+                                            sub.accent(),
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.team_view_tab = sub;
+                                            self.fetch_team_view_subtab(sub);
+                                        }
+                                    }
+                                });
+                            });
+                        paint_pill_tray_into_slot(
+                            ui.painter(),
+                            bg_slot,
+                            seg_inner.response.rect,
+                            13.0,
+                            accent,
+                        );
+                        ui.add_space(10.0);
+                        match self.team_view_tab {
+                            TeamViewTab::Unified => {
+                                render_team_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            }
+                            TeamViewTab::Committee => {
+                                render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            }
+                        }
                     }
+                    WorkspaceTab::Echo => {
+                        let accent = self.memory_view_tab.accent();
+                        let bg_slot = ui.painter().add(Shape::Noop);
+                        let seg_inner = Frame::NONE
+                            .inner_margin(Margin::symmetric(6, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                    for sub in MemoryViewTab::ALL {
+                                        let active = self.memory_view_tab == sub;
+                                        if nav_pill_button(
+                                            ui,
+                                            sub.icon(),
+                                            sub.label_zh(),
+                                            active,
+                                            sub.accent(),
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.memory_view_tab = sub;
+                                            self.fetch_memory_view_subtab(sub);
+                                        }
+                                    }
+                                });
+                            });
+                        paint_pill_tray_into_slot(
+                            ui.painter(),
+                            bg_slot,
+                            seg_inner.response.rect,
+                            13.0,
+                            accent,
+                        );
+                        ui.add_space(10.0);
+                        match self.memory_view_tab {
+                            MemoryViewTab::Echo => {
+                                render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            }
+                            MemoryViewTab::Cognitive => {
+                                pending_always_on_action = render_cognitive_panel_with_actions(
+                                    ui,
+                                    &self.api,
+                                    &mut self.panels,
+                                    self.elapsed,
+                                );
+                            }
+                            MemoryViewTab::DejaVu => {
+                                render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
+                            }
+                        }
+                    }
+                    WorkspaceTab::Events => {
+                        render_events_panel(ui, &self.api, &mut self.events, self.elapsed);
+                    }
+                    WorkspaceTab::PluginsHub => self.render_plugins_hub_workspace(ctx, ui),
                     WorkspaceTab::Cognitive => {
                         pending_always_on_action = render_cognitive_panel_with_actions(
                             ui,
@@ -9272,19 +9446,12 @@ impl eframe::App for AgentSoulApp {
                         self.harnesses.as_ref(),
                         self.elapsed,
                     ),
-                    WorkspaceTab::Echo => {
-                        render_echo_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                    }
                     WorkspaceTab::DejaVu => {
                         render_dejavu_panel(ui, &self.api, &mut self.panels, self.elapsed)
-                    }
-                    WorkspaceTab::Events => {
-                        render_events_panel(ui, &self.api, &mut self.events, self.elapsed);
                     }
                     WorkspaceTab::Committee => {
                         render_committee_panel(ui, &self.api, &mut self.panels, self.elapsed)
                     }
-                    WorkspaceTab::PluginsHub => self.render_plugins_hub_workspace(ctx, ui),
                     WorkspaceTab::Settings => {
                         if self.settings.sub_tab == SettingsSubTab::ThemeCenter
                             && !self.theme_center.remote_themes_loaded
@@ -9352,35 +9519,98 @@ impl eframe::App for AgentSoulApp {
             self.api.select_avatar(avatar_id, None);
         }
 
-        // 每帧消费插件工作台卡片触发的「打开工作台 / 打开 Web 面板」跳转请求
+        // 每帧消费插件工作台卡片触发的「打开面板 / Web 面板」跳转请求（全量原生映射 + 本机同源面板）
         if let Some(target) = self.panels.pending_open_tab.take() {
-            match target.as_str() {
-                "dejavu" => self.switch_to_tab(WorkspaceTab::DejaVu),
-                "committee" => self.switch_to_tab(WorkspaceTab::Committee),
+            match target.trim().to_ascii_lowercase().as_str() {
+                "dejavu" => {
+                    self.memory_view_tab = MemoryViewTab::DejaVu;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                "cognitive" => {
+                    self.memory_view_tab = MemoryViewTab::Cognitive;
+                    self.panels.cognitive_sub_tab = CognitiveSubTab::Sentinel;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                "always-on-intent" | "always_on_intent" => {
+                    self.memory_view_tab = MemoryViewTab::Cognitive;
+                    self.panels.cognitive_sub_tab = CognitiveSubTab::AlwaysOnIntent;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                "committee" => {
+                    self.team_view_tab = TeamViewTab::Committee;
+                    self.switch_to_tab(WorkspaceTab::Team);
+                }
+                "team" => {
+                    self.team_view_tab = TeamViewTab::Unified;
+                    self.switch_to_tab(WorkspaceTab::Team);
+                }
+                "aurabot" | "events" => {
+                    self.events.sub_tab = EventsSubTab::AurabotPanel;
+                    self.switch_to_tab(WorkspaceTab::Events);
+                }
+                "dualcore" => {
+                    self.plugins_hub_tab = PluginsHubSubTab::DualCore;
+                    self.switch_to_tab(WorkspaceTab::PluginsHub);
+                }
+                "federation" => {
+                    self.plugins_hub_tab = PluginsHubSubTab::Federation;
+                    self.switch_to_tab(WorkspaceTab::PluginsHub);
+                }
+                "echo" => {
+                    self.memory_view_tab = MemoryViewTab::Echo;
+                    self.switch_to_tab(WorkspaceTab::Echo);
+                }
+                "vital" => {
+                    self.stage_sub_tab = StageSubTab::Vital;
+                    self.switch_to_tab(WorkspaceTab::Stage);
+                }
                 _ => {}
             }
         }
         if let Some(rel_url) = self.panels.pending_open_url.take() {
-            let base = self.cfg.base_url.trim_end_matches('/');
-            let full = if rel_url.starts_with("http://") || rel_url.starts_with("https://") {
-                rel_url
+            let trimmed = rel_url.trim();
+            let full = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                trimmed.to_string()
             } else {
-                format!("{base}{rel_url}")
+                let rel = if trimmed.starts_with('/') {
+                    trimmed.to_string()
+                } else {
+                    format!("/{trimmed}")
+                };
+                format!("http://127.0.0.1:{}{rel}", self.cfg.port)
             };
-            if let Err(e) = open_local_url_in_browser(&full) {
-                self.show_toast(format!("打开浏览器失败: {e}"), false);
-            }
+            self.open_trusted_external_url(&full);
         }
 
-        // 消费对话页左栏 Hub / Slash 跨页跳转、Powertools 设置跳转与未配置模型设置直达
+        // 消费 Slash 跨页跳转、Powertools 设置跳转与未配置模型设置直达
         if let Some(nav) = self.chat.take_pending_cross_nav() {
             match nav {
                 WorkspaceCrossNav::OpenTabKey(key) => match key.as_str() {
                     "themes" => self.open_theme_center(),
-                    "team" => self.switch_to_tab(WorkspaceTab::Team),
-                    "cognitive" => self.switch_to_tab(WorkspaceTab::Cognitive),
-                    "vital" => self.switch_to_tab(WorkspaceTab::Vital),
-                    "events" => self.switch_to_tab(WorkspaceTab::Events),
+                    "team" => {
+                        self.team_view_tab = TeamViewTab::Unified;
+                        self.switch_to_tab(WorkspaceTab::Team);
+                    }
+                    "committee" => {
+                        self.team_view_tab = TeamViewTab::Committee;
+                        self.switch_to_tab(WorkspaceTab::Team);
+                    }
+                    "cognitive" => {
+                        self.memory_view_tab = MemoryViewTab::Cognitive;
+                        self.switch_to_tab(WorkspaceTab::Echo);
+                    }
+                    "dejavu" => {
+                        self.memory_view_tab = MemoryViewTab::DejaVu;
+                        self.switch_to_tab(WorkspaceTab::Echo);
+                    }
+                    "vital" => {
+                        self.stage_sub_tab = StageSubTab::Vital;
+                        self.switch_to_tab(WorkspaceTab::Stage);
+                    }
+                    "events" | "aurabot" => {
+                        self.events.sub_tab = EventsSubTab::AurabotPanel;
+                        self.switch_to_tab(WorkspaceTab::Events);
+                    }
                     "plugins" => {
                         self.plugins_hub_tab = PluginsHubSubTab::Plugins;
                         self.switch_to_tab(WorkspaceTab::PluginsHub);
@@ -9442,8 +9672,55 @@ impl eframe::App for AgentSoulApp {
             }
         }
 
-        // ── 灵境悬浮控制条与六层详情模态窗 ───────────────────────────────
+        // ── 灵境悬浮控制条、顶部双轻切换胶囊（灵境舞台 | 系统体征）与六层详情模态窗 ──
         if let Some(rect) = stage_bounds {
+            if !wallpaper_zen {
+                let mut switch_stage_sub: Option<StageSubTab> = None;
+                let pill_w = 198.0_f32;
+                let pill_x = (rect.center().x - pill_w * 0.5).max(rect.left() + 12.0);
+                let pill_y = rect.top() + 10.0;
+                egui::Area::new(Id::new("stage_mode_switch_overlay"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos2(pill_x, pill_y))
+                    .show(ctx, |ui| {
+                        let accent = self.stage_sub_tab.accent();
+                        let bg_slot = ui.painter().add(Shape::Noop);
+                        let seg_inner = Frame::NONE
+                            .inner_margin(Margin::symmetric(5, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for sub in StageSubTab::ALL {
+                                        let active = self.stage_sub_tab == sub;
+                                        if nav_pill_button(
+                                            ui,
+                                            sub.icon(),
+                                            sub.label_zh(),
+                                            active,
+                                            sub.accent(),
+                                            self.elapsed,
+                                        )
+                                        .clicked()
+                                            && !active
+                                        {
+                                            switch_stage_sub = Some(sub);
+                                        }
+                                    }
+                                });
+                            });
+                        paint_pill_tray_into_slot(
+                            ui.painter(),
+                            bg_slot,
+                            seg_inner.response.rect,
+                            13.0,
+                            accent,
+                        );
+                    });
+                if let Some(sub) = switch_stage_sub {
+                    self.stage_sub_tab = sub;
+                    self.fetch_stage_subtab(sub);
+                }
+            }
             let _dock_bottom_pad = self.render_floating_layer_dock(ctx, rect);
             self.render_focused_layer_modal(ctx, rect);
         }
@@ -9553,6 +9830,12 @@ impl eframe::App for AgentSoulApp {
         if !wallpaper_zen {
             if self.setup_wizard.should_poll_index_status() {
                 self.api.fetch_index_status();
+            }
+            if self.setup_wizard.should_poll_reranker_status() {
+                self.api.fetch_reranker_status(false);
+            }
+            if self.setup_wizard.open && self.setup_wizard.is_reranker_downloading() {
+                ctx.request_repaint_after(Duration::from_millis(500));
             }
             if let Some(wiz_act) = render_setup_wizard_modal(
                 ctx,
@@ -9873,6 +10156,103 @@ fn paint_thin_vertical_sep(ui: &mut Ui, height: f32, color: Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
     ui.painter()
         .line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0_f32, color));
+}
+
+/// 顶栏右侧精致「当前主题胶囊」：显示主题主色圆点 + 主题短名（左键开主题中心，右键快切肤）。
+fn render_theme_capsule_btn(
+    ui: &mut Ui,
+    cur_theme: ThemeId,
+    active: bool,
+    ultra_compact: bool,
+    astral_mode: bool,
+) -> egui::Response {
+    let tp = active_palette();
+    let theme_pal = cur_theme.palette();
+    let dot_col = theme_pal.accent_highlight;
+    let label = if ultra_compact {
+        ""
+    } else {
+        cur_theme.short_label_zh()
+    };
+    let galley = if !label.is_empty() {
+        Some(ui.painter().layout_no_wrap(
+            label.to_string(),
+            FontId::proportional(11.5),
+            tp.text_primary,
+        ))
+    } else {
+        None
+    };
+    let w = if let Some(ref g) = galley {
+        (10.0 + 8.0 + 6.0 + g.size().x + 10.0).ceil()
+    } else {
+        28.0_f32
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let radius = if astral_mode {
+            13
+        } else if tp.use_chamfer {
+            4
+        } else if tp.is_light {
+            8
+        } else {
+            13
+        };
+        let fill = if active {
+            palette::mix_color(tp.bg_elevated, tp.accent_primary, 0.24, if astral_mode { 196 } else { 236 })
+        } else if resp.hovered() {
+            palette::mix_color(tp.bg_elevated, dot_col, 0.16, if astral_mode { 166 } else { 224 })
+        } else if astral_mode {
+            palette::with_alpha(tp.bg_glass, 98)
+        } else {
+            palette::with_alpha(tp.bg_elevated, if tp.is_light { 224 } else { 192 })
+        };
+        let bd = if active {
+            palette::with_alpha(tp.accent_primary, 215)
+        } else if resp.hovered() {
+            palette::with_alpha(dot_col, 190)
+        } else {
+            palette::with_alpha(tp.border_glass, if astral_mode { 104 } else { 155 })
+        };
+        p.rect_filled(rect, CornerRadius::same(radius), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(radius),
+            Stroke::new(0.9_f32, bd),
+            StrokeKind::Inside,
+        );
+
+        let dot_center = if galley.is_some() {
+            pos2(rect.left() + 13.0, rect.center().y)
+        } else {
+            rect.center()
+        };
+        p.circle_filled(dot_center, 6.0, palette::with_alpha(dot_col, 56));
+        p.circle_filled(dot_center, 3.8, dot_col);
+        p.circle_stroke(
+            dot_center,
+            4.2,
+            Stroke::new(0.8_f32, palette::with_alpha(tp.text_primary, 96)),
+        );
+
+        if let Some(g) = galley {
+            p.galley(
+                pos2(rect.left() + 23.0, rect.center().y - g.size().y * 0.5),
+                g,
+                if active || resp.hovered() {
+                    tp.text_primary
+                } else {
+                    tp.text_secondary
+                },
+            );
+        }
+    }
+    resp
 }
 
 /// 02 星穹液璃右侧轻量半透微钮（融入星夜背景，悬停微亮）。

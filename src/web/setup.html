@@ -498,6 +498,145 @@
     to { transform: translateX(95%); }
   }
 
+  /* Step 3 · 硬件感知记忆精排推荐与按需安装卡 */
+  .rerank-panel {
+    margin-top: 14px;
+    padding: 16px 18px;
+    border-radius: 15px;
+    background: var(--bg-elevated);
+    border: 1.5px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .rerank-hw-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+  .rerank-hw-summary {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .rerank-hw-reason {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.55;
+    margin-top: 4px;
+  }
+  .rerank-tier-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .rerank-tier-card {
+    padding: 12px 13px;
+    border-radius: 13px;
+    border: 1.5px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: border-color .16s ease, background .16s ease, transform .15s ease;
+  }
+  .rerank-tier-card:hover {
+    border-color: var(--border-glow);
+    transform: translateY(-1px);
+  }
+  .rerank-tier-card.active {
+    border-color: var(--accent-ice);
+    background: var(--bg-active);
+    box-shadow: 0 0 0 1px var(--border-glow);
+  }
+  .rerank-tier-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .rerank-tier-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.4;
+  }
+  .rerank-tier-meta {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11.5px;
+    color: var(--accent-ice);
+  }
+  .rerank-tier-desc {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+  .rerank-tier-fit {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+  .rerank-action-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .rerank-mirror-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+  .rerank-progress-wrap {
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-glow);
+  }
+  .rerank-progress-wrap.show { display: flex; }
+  .rerank-progress-track {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .rerank-progress-bar {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent-ice), var(--accent-violet), var(--status-ok));
+    transition: width .28s ease;
+  }
+  .rerank-progress-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
   /* Step 4 · 可选能力速配 */
   .cap-stack {
     display: flex;
@@ -677,7 +816,7 @@
 
   @media (max-width: 780px) {
     .wiz-card { padding: 20px 18px; }
-    .theme-grid, .provider-grid, .form-grid, .host-list, .checklist-grid, .starter-grid {
+    .theme-grid, .provider-grid, .form-grid, .host-list, .checklist-grid, .starter-grid, .rerank-tier-grid {
       grid-template-columns: 1fr;
     }
     .index-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -907,6 +1046,57 @@
         </div>
         <div id="idxStatusLine" style="font-size:12px;color:var(--text-secondary);line-height:1.55">
           点击「立即同步并建立记忆索引」将安全在后台构建 <code>meta.sqlite</code> 全文检索库；如果会话较多，也可随时先点下一步，后台会继续自动完成。
+        </div>
+      </div>
+
+      <!-- 核心：硬件感知 · 记忆精排模型推荐与按需安装（安装包 0 体积增量） -->
+      <div class="rerank-panel" id="rerankPanel">
+        <div class="sec-subhead" style="margin-bottom:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>记忆精排增强 · 按你的硬件智能推荐</strong>
+            <span class="as-pill info" id="rerankStatePill">正在检测硬件…</span>
+          </div>
+          <button type="button" class="as-btn as-btn-ghost" id="btnRefreshReranker" style="padding:4px 10px;font-size:12px">重新检测硬件</button>
+        </div>
+
+        <div class="rerank-hw-bar">
+          <div style="min-width:0;flex:1">
+            <div class="rerank-hw-summary" id="rerankHwSummary">正在非阻塞检测 CPU / 内存 / 独立显卡配置…</div>
+            <div class="rerank-hw-reason" id="rerankHwReason">本机精排模型为按需安装（安装包零额外体积），支持 GPU 加速并在显存忙时自动无缝回落 CPU。</div>
+          </div>
+          <span class="as-pill ok" id="rerankRecBadge" style="display:none">为你推荐</span>
+        </div>
+
+        <div class="rerank-tier-grid" id="rerankTierGrid">
+          <div class="as-skeleton" style="height:126px;border-radius:13px"></div>
+          <div class="as-skeleton" style="height:126px;border-radius:13px"></div>
+          <div class="as-skeleton" style="height:126px;border-radius:13px"></div>
+        </div>
+
+        <div class="rerank-progress-wrap" id="rerankProgressWrap">
+          <div class="rerank-progress-meta">
+            <span id="rerankProgressLabel">正在准备下载…</span>
+            <span id="rerankProgressPct" style="font-family:var(--font-mono,monospace);font-weight:700;color:var(--text-primary)">0%</span>
+          </div>
+          <div class="rerank-progress-track">
+            <div class="rerank-progress-bar" id="rerankProgressBar"></div>
+          </div>
+        </div>
+
+        <div class="rerank-action-row">
+          <label class="rerank-mirror-opt">
+            <input type="checkbox" id="chkRerankMirror" checked>
+            <span>国内镜像加速（hf-mirror）</span>
+          </label>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost" id="btnCancelReranker" style="display:none;font-size:12px">取消下载</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnUninstallReranker" style="display:none;font-size:12px">卸载已装模型</button>
+            <button type="button" class="as-btn as-btn-primary" id="btnInstallReranker">一键按需安装</button>
+          </div>
+        </div>
+
+        <div id="rerankHintLine" style="font-size:12px;color:var(--text-muted);line-height:1.55">
+          下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点「下一步」跳过，不会阻塞使用。
         </div>
       </div>
 
@@ -1168,6 +1358,9 @@ const S = {
   indexStatus: null,
   authorityView: null,
   indexPollTimer: null,
+  rerankerStatus: null,
+  selectedRerankerTier: null,
+  rerankerPollTimer: null,
   notifyEnabled: true,
   autonomyEnabled: false,
   aurabotStatus: null,
@@ -1198,6 +1391,7 @@ function goStep(n) {
   }
   if (S.step === 3 && prev !== 3) {
     refreshIndexStatus();
+    refreshRerankerStatus();
   }
   if (S.step === 5) {
     renderSummaryChecklist();
@@ -1205,6 +1399,10 @@ function goStep(n) {
   if (S.step !== 3 && S.indexPollTimer) {
     clearInterval(S.indexPollTimer);
     S.indexPollTimer = null;
+  }
+  if (S.step !== 3 && S.rerankerPollTimer) {
+    clearInterval(S.rerankerPollTimer);
+    S.rerankerPollTimer = null;
   }
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -1694,6 +1892,246 @@ async function triggerIndexSync() {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
+   Step 3 · 硬件感知记忆精排模型推荐与按需安装
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderRerankerCard() {
+  const st = S.rerankerStatus;
+  const pill = $('rerankStatePill');
+  const hwSum = $('rerankHwSummary');
+  const hwReason = $('rerankHwReason');
+  const recBadge = $('rerankRecBadge');
+  const grid = $('rerankTierGrid');
+  const progWrap = $('rerankProgressWrap');
+  const progBar = $('rerankProgressBar');
+  const progLabel = $('rerankProgressLabel');
+  const progPct = $('rerankProgressPct');
+  const btnInstall = $('btnInstallReranker');
+  const btnCancel = $('btnCancelReranker');
+  const btnUninstall = $('btnUninstallReranker');
+  const hintLine = $('rerankHintLine');
+
+  if (!st || st.ok === false) {
+    pill.className = 'as-pill warn';
+    pill.textContent = '检测暂不可用';
+    hwSum.textContent = '未能读取本机硬件精排状态';
+    hwReason.textContent = (st && st.error) ? st.error : '你可以点击右上角「重新检测硬件」，或直接跳过继续下一步。';
+    recBadge.style.display = 'none';
+    grid.innerHTML = '';
+    progWrap.classList.remove('show');
+    btnInstall.disabled = true;
+    btnCancel.style.display = 'none';
+    btnUninstall.style.display = 'none';
+    return;
+  }
+
+  const hw = st.hardware || {};
+  const rec = st.recommendation || {};
+  const dl = st.download || { state: 'idle' };
+  const tiers = Array.isArray(st.tiers) ? st.tiers : [];
+  const recTier = rec.recommendedTier || 'base';
+
+  if (!S.selectedRerankerTier) {
+    S.selectedRerankerTier = (st.activeInstalledTier && st.activeInstalledTier !== 'off')
+      ? st.activeInstalledTier
+      : recTier;
+  }
+
+  hwSum.textContent = `已检测本机配置：${hw.summary || '常规本机环境'}`;
+  hwReason.textContent = rec.reason || '按本机硬件为你匹配了最合适的精排档位。';
+  recBadge.style.display = '';
+  const recShort = recTier === 'v2-m3' ? '推荐 v2-m3' : (recTier === 'base' ? '推荐 base' : '推荐零下载');
+  recBadge.textContent = `✦ 为你推荐 · ${recShort}`;
+
+  const isDownloading = dl.state === 'downloading';
+  const activeTier = st.activeInstalledTier || 'off';
+
+  if (isDownloading) {
+    pill.className = 'as-pill warn';
+    pill.innerHTML = `<span class="as-dot warn pulse"></span>下载中 ${dl.pct || 0}%`;
+  } else if (activeTier !== 'off') {
+    pill.className = 'as-pill ok';
+    pill.textContent = `✓ 已安装 ${activeTier}`;
+  } else {
+    pill.className = 'as-pill info';
+    pill.textContent = '按需可选 · 安装包 0 体积';
+  }
+
+  grid.innerHTML = tiers.map((t) => {
+    const isSel = S.selectedRerankerTier === t.tier;
+    const isRec = Boolean(t.recommended);
+    const isOff = t.tier === 'off';
+    const isInst = Boolean(t.installed && !isOff);
+    const sizeText = isOff
+      ? '0 MB · 零下载即用'
+      : `约 ${t.approxSizeMb} MB${isInst && t.installedBytes ? `（本地 ${formatBytes(t.installedBytes)}）` : ''}`;
+    const badges = [];
+    if (isRec) badges.push('<span class="as-pill ok" style="padding:1px 7px;font-size:11px">为你推荐</span>');
+    if (isInst) badges.push('<span class="as-pill info" style="padding:1px 7px;font-size:11px">✓ 已安装</span>');
+    return `
+      <button type="button" class="rerank-tier-card${isSel ? ' active' : ''}" data-rerank-tier="${escapeHtml(t.tier)}">
+        <div class="rerank-tier-head">
+          <div class="rerank-tier-title">${escapeHtml(t.displayName || t.tier)}</div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">${badges.join('')}</div>
+        </div>
+        <div class="rerank-tier-meta">${escapeHtml(sizeText)} · ${escapeHtml(t.latencyHint || '')}</div>
+        <div class="rerank-tier-desc">${escapeHtml(t.strengths || '')}</div>
+        <div class="rerank-tier-fit">适用：${escapeHtml(t.recommendedFor || '')}</div>
+      </button>
+    `;
+  }).join('');
+
+  grid.querySelectorAll('button[data-rerank-tier]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (isDownloading) return;
+      S.selectedRerankerTier = btn.dataset.rerankTier;
+      renderRerankerCard();
+    });
+  });
+
+  if (isDownloading) {
+    progWrap.classList.add('show');
+    const pct = Math.max(0, Math.min(100, Number(dl.pct || 0)));
+    progBar.style.width = `${pct}%`;
+    progPct.textContent = `${pct}%`;
+    const fileInfo = dl.currentFile ? ` · ${dl.currentFile}` : '';
+    const bytesTxt = dl.bytesTotal > 0
+      ? `${formatBytes(dl.bytesDownloaded || 0)} / ${formatBytes(dl.bytesTotal)}`
+      : formatBytes(dl.bytesDownloaded || 0);
+    progLabel.textContent = `正在下载 ${dl.activeTier || ''}（${bytesTxt}${fileInfo}）`;
+    btnInstall.disabled = true;
+    btnInstall.textContent = `正在下载 ${dl.activeTier || ''}…`;
+    btnCancel.style.display = '';
+    btnCancel.disabled = false;
+    btnUninstall.style.display = 'none';
+    hintLine.textContent = '模型正通过受控白名单源流式落盘；随时可点「取消下载」或直接点「下一步」先配其他项。';
+  } else {
+    if (dl.state === 'error' && dl.error) {
+      progWrap.classList.remove('show');
+      hintLine.textContent = `上次下载未完成：${dl.error}。建议勾选「国内镜像加速 (hf-mirror)」后重试，或先跳过。`;
+    } else if (dl.state === 'cancelled') {
+      progWrap.classList.remove('show');
+      hintLine.textContent = '已取消上次下载并清理临时文件。需要时可重新点击「一键按需安装」。';
+    } else {
+      progWrap.classList.remove('show');
+      hintLine.textContent = '下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点「下一步」跳过，不会阻塞使用。';
+    }
+    btnCancel.style.display = 'none';
+
+    const picked = tiers.find((x) => x.tier === S.selectedRerankerTier) || null;
+    if (!picked || picked.tier === 'off') {
+      btnInstall.disabled = true;
+      btnInstall.textContent = '当前选择仅用 P0 混合检索（免下载）';
+      btnUninstall.style.display = 'none';
+    } else if (picked.installed) {
+      btnInstall.disabled = true;
+      btnInstall.textContent = `✓ ${picked.tier} 已安装就绪`;
+      btnUninstall.style.display = '';
+      btnUninstall.disabled = false;
+      btnUninstall.textContent = `卸载 ${picked.tier}`;
+    } else {
+      btnInstall.disabled = false;
+      btnInstall.textContent = `一键按需安装 ${picked.tier}（约 ${picked.approxSizeMb} MB）`;
+      btnUninstall.style.display = 'none';
+    }
+  }
+}
+
+function startRerankerPolling() {
+  if (S.rerankerPollTimer) clearInterval(S.rerankerPollTimer);
+  let ticks = 0;
+  S.rerankerPollTimer = setInterval(async () => {
+    ticks += 1;
+    const latest = await refreshRerankerStatus({ silent: true });
+    const st = latest && latest.download ? latest.download.state : 'idle';
+    if (st !== 'downloading' || ticks >= 900) {
+      clearInterval(S.rerankerPollTimer);
+      S.rerankerPollTimer = null;
+      if (st === 'ready') {
+        toast(`精排模型 ${latest.download.activeTier || ''} 安装完成！`, 'ok');
+      } else if (st === 'error') {
+        toast(`精排模型下载失败：${latest.download.error || '网络异常'}`, 'bad');
+      }
+    }
+  }, 1000);
+}
+
+async function refreshRerankerStatus({ forceRefresh = false, silent = false } = {}) {
+  const query = forceRefresh ? '?refresh=1' : '';
+  const r = await apiGet('/api/echo/reranker/status' + query, { timeoutMs: 8000 }).catch((e) => ({ ok: false, error: e.message }));
+  if (r) S.rerankerStatus = r;
+  renderRerankerCard();
+  if (r && r.download && r.download.state === 'downloading' && !S.rerankerPollTimer && S.step === 3) {
+    startRerankerPolling();
+  }
+  if (!silent && forceRefresh && r && r.ok) {
+    toast('已重新检测本机硬件并更新精排推荐', 'ok');
+  }
+  return r;
+}
+
+async function installSelectedReranker() {
+  const tier = S.selectedRerankerTier;
+  if (!tier || tier === 'off') {
+    toast('当前为 P0 混合检索零下载模式，无需安装额外模型', 'ok');
+    return;
+  }
+  const useMirror = Boolean($('chkRerankMirror') && $('chkRerankMirror').checked);
+  const btn = $('btnInstallReranker');
+  btn.disabled = true;
+  btn.textContent = '正在启动按需下载…';
+  try {
+    const r = await apiPost('/api/echo/reranker/install', { tier, useMirror }, { timeoutMs: 12000 });
+    if (!r || r.ok === false) {
+      toast((r && r.error) || '无法启动模型下载', 'bad');
+      await refreshRerankerStatus({ silent: true });
+      return;
+    }
+    toast(`已启动 ${tier} 按需下载（${useMirror ? 'hf-mirror 国内镜像' : 'HuggingFace 官方源'}）`, 'ok');
+    await refreshRerankerStatus({ silent: true });
+    startRerankerPolling();
+  } catch (e) {
+    toast('启动精排模型下载失败：' + e.message, 'bad');
+    await refreshRerankerStatus({ silent: true });
+  }
+}
+
+async function cancelRerankerDownload() {
+  const btn = $('btnCancelReranker');
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/echo/reranker/cancel', {}, { timeoutMs: 8000 });
+    if (r && r.ok !== false) {
+      toast('已取消模型下载并清理临时文件', 'warn');
+    } else {
+      toast((r && r.error) || '取消下载失败', 'bad');
+    }
+  } finally {
+    if (S.rerankerPollTimer) {
+      clearInterval(S.rerankerPollTimer);
+      S.rerankerPollTimer = null;
+    }
+    await refreshRerankerStatus({ silent: true });
+  }
+}
+
+async function uninstallSelectedReranker() {
+  const tier = S.selectedRerankerTier;
+  if (!tier || tier === 'off') return;
+  const btn = $('btnUninstallReranker');
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/echo/reranker/uninstall', { tier }, { timeoutMs: 10000 });
+    if (r && r.ok !== false) {
+      toast(`已卸载精排模型 ${tier}`, 'ok');
+    } else {
+      toast((r && r.error) || '卸载模型失败', 'bad');
+    }
+  } finally {
+    await refreshRerankerStatus({ silent: true });
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
    Step 4 · 可选能力速配（提醒 / 自主思考 / AuraBot QQ 向导直达）
    ═══════════════════════════════════════════════════════════════════════════ */
 function renderStep4State() {
@@ -1749,11 +2187,13 @@ function renderSummaryChecklist() {
   const rows = (S.authorityView && S.authorityView.sources && Array.isArray(S.authorityView.sources.rows)) ? S.authorityView.sources.rows : [];
   let words = 0;
   for (const r of rows) if (r && r.counts) words += Number(r.counts.words || 0);
-  const idxDesc = idxRunning
+  const rerankTier = S.rerankerStatus && S.rerankerStatus.activeInstalledTier;
+  const rerankNote = rerankTier && rerankTier !== 'off' ? ` · 精排 ${rerankTier} 已就绪` : '';
+  const idxDesc = (idxRunning
     ? '正在后台同步建立索引中…'
     : (idxReady
       ? `已就绪 · 库体积 ${formatBytes(S.indexStatus.dbBytes || 0)}${words > 0 ? ` · ${formatNum(words)} 词条` : ''}`
-      : '尚未建立，随时可回第 3 步或记忆页一键构建');
+      : '尚未建立，随时可回第 3 步或记忆页一键构建')) + rerankNote;
 
   const hostCount = S.selectedHosts.size;
   const capDesc = `已选 ${hostCount} 个宿主 · 提醒${S.notifyEnabled ? '开' : '关'} · 自主${S.autonomyEnabled ? '开' : '关'}`;
@@ -1847,6 +2287,10 @@ $('btnRefreshIndex').addEventListener('click', async () => {
   await refreshIndexStatus();
   toast('索引进度已刷新', 'ok');
 });
+$('btnRefreshReranker').addEventListener('click', () => refreshRerankerStatus({ forceRefresh: true }));
+$('btnInstallReranker').addEventListener('click', installSelectedReranker);
+$('btnCancelReranker').addEventListener('click', cancelRerankerDownload);
+$('btnUninstallReranker').addEventListener('click', uninstallSelectedReranker);
 $('btnPrev3').addEventListener('click', () => goStep(2));
 $('btnSkipIndex').addEventListener('click', async () => {
   await saveStep3Sources();

@@ -47,7 +47,7 @@ use egui::{
     Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
 /// 供自检审计的五大业务工作台固定文案清单（严禁出现任何易乱码 Unicode / Emoji / 箭头符号）
@@ -158,6 +158,10 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "微内核插件工坊与时光机",
     "拍摄时光机快照",
     "刷新插件",
+    "打开面板",
+    "Web 面板",
+    "查看路由/工具",
+    "收起详情",
     "热重载",
     "启用",
     "停用",
@@ -1409,6 +1413,7 @@ pub struct PanelsState {
     pub snapshots: Vec<PluginSnapshot>,
     pub plugins_error: Option<String>,
     pub plugin_busy: bool,
+    pub expanded_plugin_details: HashSet<String>,
 
     // ── Harness & 双核自愈 & MCP Client Hub 状态 ───────────────────────────
     pub harness_status: Option<HarnessStatusResponse>,
@@ -1654,6 +1659,7 @@ impl Default for PanelsState {
             snapshots: Vec::new(),
             plugins_error: None,
             plugin_busy: false,
+            expanded_plugin_details: HashSet::new(),
 
             harness_status: None,
             dsh_turbo: None,

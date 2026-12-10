@@ -335,6 +335,392 @@
     gap: 16px;
   }
 
+  /* ── 3.5 P3R 九角色 18×4K 黄金双栏速切舞台（28% 列表 + 72% LIVE STAGE PREVIEW） ── */
+  .p3r-showcase {
+    position: relative;
+    margin-bottom: 20px;
+    padding: 16px 18px 18px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(520px 220px at 8% 0%, rgba(73, 230, 255, 0.12), transparent 68%),
+      radial-gradient(460px 220px at 94% 100%, rgba(154, 133, 255, 0.10), transparent 68%),
+      var(--bg-surface-strong);
+    border: 1px solid var(--border-glow);
+    box-shadow: var(--shadow-elevated);
+    overflow: hidden;
+  }
+  .p3r-showcase:focus-within {
+    box-shadow: 0 0 0 1px var(--accent-ice), var(--shadow-elevated);
+  }
+  .p3r-showcase-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .p3r-showcase-title-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .p3r-showcase-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 680;
+    letter-spacing: 0.015em;
+    color: var(--text-primary);
+  }
+  .p3r-kbd-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-style-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-style-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 550;
+    padding: 5px 12px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 160ms var(--ease-out), color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
+  }
+  .p3r-style-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .p3r-style-btn.active {
+    color: var(--text-primary);
+    background: linear-gradient(135deg, rgba(73, 230, 255, 0.24), rgba(154, 133, 255, 0.24));
+    box-shadow: inset 0 0 0 1px var(--border-glow);
+  }
+  [data-color-scheme="light"] .p3r-style-btn.active,
+  [data-theme="paper"] .p3r-style-btn.active,
+  [data-theme="light"] .p3r-style-btn.active {
+    background: #FFFFFF;
+    color: var(--accent-ice);
+    box-shadow: 0 2px 8px rgba(22, 32, 51, 0.10), inset 0 0 0 1px rgba(37, 99, 235, 0.28);
+  }
+
+  .p3r-golden-split {
+    display: grid;
+    grid-template-columns: minmax(236px, 28%) minmax(0, 72%);
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  /* 左 28%：九角色紧凑列表 */
+  .p3r-roster-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+  .p3r-roster-item {
+    position: relative;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 10px 7px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), transform 150ms var(--ease-spring), color 150ms var(--ease-out);
+  }
+  .p3r-roster-item::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 4px;
+    bottom: 4px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--p3r-accent, var(--accent-ice));
+    opacity: 0.55;
+    transition: opacity 150ms var(--ease-out), top 150ms var(--ease-out), bottom 150ms var(--ease-out);
+  }
+  .p3r-roster-item:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: var(--border-glow);
+  }
+  .p3r-roster-item.selected {
+    color: var(--text-primary);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--p3r-accent, #49E6FF) 18%, var(--bg-surface-strong)), var(--bg-surface-strong));
+    border-color: var(--p3r-accent, var(--accent-ice));
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--p3r-accent, #49E6FF) 20%, transparent);
+  }
+  .p3r-roster-item.selected::before {
+    opacity: 1;
+    top: 0;
+    bottom: 0;
+  }
+  .p3r-roster-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--p3r-accent, var(--accent-ice));
+    min-width: 20px;
+  }
+  .p3r-roster-meta {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .p3r-roster-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .p3r-roster-en {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .p3r-roster-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+  .p3r-roster-scheme {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .p3r-roster-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    flex: none;
+  }
+  .p3r-roster-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: none;
+  }
+
+  /* 右 72%：LIVE STAGE PREVIEW 实时大舞台 */
+  .p3r-live-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-width: 0;
+    padding: 13px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+  .p3r-live-hud {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .p3r-live-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 650;
+    letter-spacing: 0.1em;
+    color: var(--accent-ice);
+  }
+  .p3r-live-viewport {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    min-height: 300px;
+    max-height: 440px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border-glow);
+    background-color: var(--bg-void);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 240ms var(--ease-out), border-color 220ms var(--ease-out);
+  }
+  .p3r-live-viewport::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 28px;
+    height: 28px;
+    background: linear-gradient(225deg, var(--p3r-accent, #49E6FF) 0%, var(--p3r-accent, #49E6FF) 42%, transparent 45%);
+    opacity: 0.85;
+    pointer-events: none;
+    z-index: 4;
+  }
+  .p3r-live-img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    position: relative;
+    z-index: 2;
+    animation: p3rWipeIn 240ms var(--ease-out) both;
+  }
+  .p3r-live-img.mode-allout {
+    object-fit: cover;
+    object-position: center center;
+  }
+  .p3r-live-img.mode-portrait {
+    object-fit: contain;
+    object-position: center bottom;
+    padding: 8px 16px 0;
+    filter: drop-shadow(0 12px 28px rgba(0, 0, 0, 0.28));
+  }
+  @keyframes p3rWipeIn {
+    from { opacity: 0.35; transform: scale(1.018); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .p3r-portrait-backdrop-art {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 18px 22px;
+    overflow: hidden;
+  }
+  .p3r-portrait-watermark {
+    font-family: var(--font-mono);
+    font-size: 64px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.04em;
+    opacity: 0.14;
+    user-select: none;
+  }
+  .p3r-live-overlay-top {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    right: 36px;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .p3r-live-chip {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(6, 10, 22, 0.72);
+    color: #F4F8FF;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .p3r-live-overlay-bot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    padding: 24px 14px 11px;
+    background: linear-gradient(180deg, transparent 0%, rgba(5, 8, 18, 0.80) 100%);
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .p3r-live-overlay-bot > * {
+    pointer-events: auto;
+  }
+  .p3r-live-char-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    color: #FFFFFF;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+  }
+  .p3r-live-char-arcana {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: rgba(238, 243, 255, 0.86);
+    margin-top: 2px;
+  }
+  .p3r-live-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .p3r-live-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .p3r-live-actions {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .tc-section-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 6px 0 12px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
   .tc-card {
     padding: 0;
     display: flex;
@@ -858,8 +1244,13 @@
   }
 
   @media (max-width: 980px) {
-    .tc-hero, .tc-studio-layout, .tc-iopr-layout {
+    .tc-hero, .tc-studio-layout, .tc-iopr-layout, .p3r-golden-split {
       grid-template-columns: 1fr;
+    }
+    .p3r-roster-list {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
     }
   }
 
@@ -867,6 +1258,8 @@
     .tc-grid { grid-template-columns: 1fr; }
     .tc-craft-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .tc-search { width: 100%; }
+    .p3r-roster-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .p3r-live-viewport { min-height: 220px; }
   }
 </style>
 </head>
@@ -961,6 +1354,11 @@
         <input type="search" class="as-input tc-search" id="tcSearch" placeholder="搜索名称、编号、标签、角色…" autocomplete="off">
       </div>
     </div>
+
+    <!-- P3R 九角色 18×4K 黄金双栏速切舞台（消除重复铺排） -->
+    <section class="p3r-showcase" id="p3rDualShowcase" tabindex="0" aria-label="P3R 九角色 18×4K 双画风黄金双栏速切"></section>
+
+    <div class="tc-section-label" id="tcGridSectionLabel" style="display:none"></div>
 
     <div class="tc-grid" id="tcGrid">
       <div class="as-card"><div class="as-skeleton" style="height:260px"></div></div>
@@ -1204,7 +1602,7 @@
 
 <script type="module">
 import { initShell, toast, themeEngine } from '/shared/shell.js';
-import { classifyThemeGroup } from '/shared/theme-engine.js';
+import { classifyThemeGroup, P3R_NEGATIVE_SPACE_BG_MAP, isNegativeSpacePortraitBackdrop } from '/shared/theme-engine.js';
 import { apiGet, apiPost, escapeHtml, copyText, formatBytes } from '/shared/api.js';
 
 initShell({
@@ -1238,11 +1636,27 @@ const PRESET_ACCENTS = [
 
 const MAIN_TABS = new Set(['gallery', 'store', 'studio', 'iopr']);
 
+// P3R 九姐妹官方序列表（与桌面端 100% 同序同色同构）
+const P3R_ROSTER_SPECS = Object.freeze([
+  { id: 'p3r-gemini',   cast: 'gemini',   num: '01', name: '哈基米',   en: 'GEMINI',   arcana: 'ARCANA XVII · THE STAR',      accent: '#FF6BB5', negBg: '#27126B', scheme: 'dark' },
+  { id: 'p3r-deepseek', cast: 'deepseek', num: '02', name: '鲸禾',     en: 'DEEPSEEK', arcana: 'ARCANA IX · THE HERMIT',      accent: '#38DCFF', negBg: '#0A3EB8', scheme: 'dark' },
+  { id: 'p3r-gpt',      cast: 'gpt',      num: '03', name: '白龙前辈', en: 'GPT',      arcana: 'ARCANA XI · JUSTICE',         accent: '#384AD4', negBg: '#C2D1ED', scheme: 'light' },
+  { id: 'p3r-claude',   cast: 'claude',   num: '04', name: '小C',      en: 'CLAUDE',   arcana: 'ARCANA I · THE MAGICIAN',     accent: '#FF9B42', negBg: '#D94D17', scheme: 'dark' },
+  { id: 'p3r-kimi',     cast: 'kimi',     num: '05', name: '月之暗面', en: 'KIMI',     arcana: 'ARCANA XVIII · THE MOON',     accent: '#A8C4FF', negBg: '#17192B', scheme: 'dark' },
+  { id: 'p3r-qwen',     cast: 'qwen',     num: '06', name: '千问',     en: 'QWEN',     arcana: 'ARCANA II · THE PRIESTESS',   accent: '#2B45C7', negBg: '#E5EAFB', scheme: 'light' },
+  { id: 'p3r-minimax',  cast: 'minimax',  num: '07', name: '海螺娘',   en: 'MINIMAX',  arcana: 'ARCANA III · THE EMPRESS',    accent: '#FF8F7D', negBg: '#F66D60', scheme: 'dark' },
+  { id: 'p3r-grok',     cast: 'grok',     num: '08', name: 'Ani',      en: 'GROK',     arcana: 'ARCANA 0 · THE FOOL',         accent: '#FF5C82', negBg: '#A10B2A', scheme: 'dark' },
+  { id: 'p3r-glm',      cast: 'glm',      num: '09', name: 'Z狐娘',    en: 'GLM',      arcana: 'ARCANA VII · THE CHARIOT',    accent: '#49E6FF', negBg: '#262C34', scheme: 'dark' },
+]);
+
 const UI = {
   mainTab: 'gallery',
   category: 'all',
   surfaceFilter: 'all',
   search: '',
+  p3rSelectedId: 'p3r-deepseek',
+  p3rStyle: 'allout', // 'allout' (16:9 总攻击风) | 'portrait' (2:3 负空间立绘)
+  p3rCollapsed: false,
   avatars: [],
   remixBaseId: null,
   remixDraft: {},
@@ -1530,13 +1944,225 @@ function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCra
   `;
 }
 
-function renderGrid() {
-  const list = getFilteredThemes();
+function getVisibleP3rRoster() {
+  const all = themeEngine.list();
+  const byId = new Map(all.map((t) => [t.id, t]));
+  const filteredSet = new Set(getFilteredThemes().map((t) => t.id));
+  const out = [];
+  for (const spec of P3R_ROSTER_SPECS) {
+    const theme = byId.get(spec.id);
+    if (!theme) continue;
+    if (!filteredSet.has(spec.id)) continue;
+    out.push({ spec, theme });
+  }
+  return out;
+}
+
+function buildP3rOverrides(spec, styleMode) {
+  const suffix = styleMode === 'portrait' ? 's1' : 's2';
+  return {
+    p3rCastId: spec.cast,
+    p3rWallpaperSlug: `${spec.cast}_${suffix}`,
+  };
+}
+
+function renderP3rDualShowcase() {
+  const host = $('p3rDualShowcase');
+  if (!host) return;
+
+  const allowPanel = UI.category !== 'flagship' && UI.category !== 'community';
+  const roster = allowPanel ? getVisibleP3rRoster() : [];
+  if (!roster.length) {
+    host.style.display = 'none';
+    host.innerHTML = '';
+    return;
+  }
+
+  host.style.display = 'block';
+  if (!roster.some((r) => r.spec.id === UI.p3rSelectedId)) {
+    const actId = themeEngine.getActive().activeThemeId;
+    const matchedAct = roster.find((r) => r.spec.id === actId);
+    UI.p3rSelectedId = matchedAct ? matchedAct.spec.id : roster[0].spec.id;
+  }
+
+  const current = roster.find((r) => r.spec.id === UI.p3rSelectedId) || roster[0];
+  const { spec, theme } = current;
   const act = themeEngine.getActive();
   const savedId = act.savedState.activeThemeId;
+  const isSavedActive = theme.id === savedId;
+  const isPreviewingThis = act.previewing && theme.id === act.activeThemeId;
+  const isPortrait = UI.p3rStyle === 'portrait';
+
+  const pa = (theme.palette && theme.palette.accent) || {};
+  const ps = (theme.palette && theme.palette.surface) || {};
+  const psem = (theme.palette && theme.palette.semantic) || {};
+  const accent = pa.primary || spec.accent || '#49E6FF';
+  const negBg = P3R_NEGATIVE_SPACE_BG_MAP[theme.id] || spec.negBg || ps.void || '#0A3EB8';
+  const wcag = themeEngine.getWcag(theme);
+  const swatchColors = [
+    isPortrait ? negBg : (ps.void || '#070A12'),
+    accent,
+    pa.secondary || '#9A85FF',
+    psem.ok || '#3BE8B0',
+    psem.warn || '#FFBE55',
+  ];
+
+  // 负空间立绘优先检查主题是否自带 portraitUrl，否则以原生纯色铺底 + contain 绝不切头呈现角色原画
+  const rawPortraitUrl = (theme.assets && theme.assets.portraitUrl)
+    || (theme.backdrop && theme.backdrop.portraitUrl)
+    || '';
+  const alloutUrl = themeEngine.resolveAssetUrl(theme);
+  const stageImgUrl = isPortrait ? (rawPortraitUrl || alloutUrl) : alloutUrl;
+  const isLightNegBg = spec.scheme === 'light';
+  const watermarkCol = isLightNegBg ? 'rgba(16, 25, 53, 0.22)' : 'rgba(255, 255, 255, 0.22)';
+  const statusPill = isPreviewingThis
+    ? '<span class="as-pill warn">✦ 试穿中</span>'
+    : isSavedActive
+      ? '<span class="as-pill ok">● 当前生效</span>'
+      : '<span class="as-pill">待应用</span>';
+  const ovSlug = `${spec.cast}_${isPortrait ? 's1' : 's2'}`;
+
+  const rosterHtml = roster.map(({ spec: sp, theme: th }) => {
+    const sel = sp.id === spec.id;
+    const isActItem = th.id === savedId;
+    const isPrevItem = act.previewing && th.id === act.activeThemeId;
+    const itemAcc = (th.palette && th.palette.accent && th.palette.accent.primary) || sp.accent;
+    const dotHtml = isPrevItem
+      ? '<span class="p3r-roster-dot" style="background:var(--status-warn)" title="试穿中"></span>'
+      : isActItem
+        ? '<span class="p3r-roster-dot" style="background:var(--status-ok)" title="当前生效"></span>'
+        : '';
+    return `
+      <button type="button" class="p3r-roster-item${sel ? ' selected' : ''}" data-p3r-select="${escapeHtml(sp.id)}" style="--p3r-accent:${escapeHtml(itemAcc)}" aria-selected="${sel ? 'true' : 'false'}">
+        <span class="p3r-roster-num">${escapeHtml(sp.num)}</span>
+        <span class="p3r-roster-meta">
+          <span class="p3r-roster-name">${escapeHtml(sp.name)}</span>
+          <span class="p3r-roster-en">${escapeHtml(sp.en)}</span>
+        </span>
+        <span class="p3r-roster-right">
+          ${dotHtml}
+          <span class="p3r-roster-scheme" title="${sp.scheme === 'light' ? '高调浅色' : '暗夜战术'}">${sp.scheme === 'light' ? '☀' : '☾'}</span>
+          <span class="p3r-roster-swatch" style="background:${escapeHtml(isPortrait ? (P3R_NEGATIVE_SPACE_BG_MAP[sp.id] || sp.negBg) : itemAcc)}"></span>
+        </span>
+      </button>
+    `;
+  }).join('');
+
+  const collapseBtn = UI.category === 'all'
+    ? `<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-p3r-action="toggle-collapse">${UI.p3rCollapsed ? '展开双栏舞台' : '收起'}</button>`
+    : '';
+
+  host.innerHTML = `
+    <div class="p3r-showcase-head">
+      <div class="p3r-showcase-title-group">
+        <h2 class="p3r-showcase-title">✦ P3R 九角色 · 18×4K 黄金双栏速切</h2>
+        <span class="as-pill violet">9 位 AI 娘 × 2 画风</span>
+        <span class="p3r-kbd-hint">↑↓ 切角色 · Tab 切画风 · Enter 试穿</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div class="p3r-style-switch" role="tablist" aria-label="P3R 双画风切换">
+          <button type="button" class="p3r-style-btn${!isPortrait ? ' active' : ''}" data-p3r-style="allout" role="tab" aria-selected="${!isPortrait}">16:9 总攻击风</button>
+          <button type="button" class="p3r-style-btn${isPortrait ? ' active' : ''}" data-p3r-style="portrait" role="tab" aria-selected="${isPortrait}">2:3 负空间立绘</button>
+        </div>
+        ${collapseBtn}
+      </div>
+    </div>
+
+    ${UI.p3rCollapsed && UI.category === 'all' ? '' : `
+      <div class="p3r-golden-split">
+        <div class="p3r-roster-list" role="listbox" aria-label="P3R 九角色列表">${rosterHtml}</div>
+        <div class="p3r-live-pane" style="--p3r-accent:${escapeHtml(accent)}">
+          <div class="p3r-live-hud">
+            <div class="p3r-live-kicker">
+              <span class="as-dot ok pulse"></span>
+              <span>LIVE STAGE PREVIEW</span>
+              <span class="as-pill info" style="font-size:11px">${isPortrait ? '2:3 负空间纯色铺底 · CONTAIN' : '16:9 ALL-OUT ATTACK'}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${statusPill}
+              <span class="as-pill" style="font-family:var(--font-mono);font-size:11px">${escapeHtml(ovSlug)}</span>
+            </div>
+          </div>
+
+          <div class="p3r-live-viewport" style="background-color:${escapeHtml(isPortrait ? negBg : (ps.void || '#050C1F'))};border-color:${escapeHtml(accent)}88">
+            ${isPortrait ? `
+              <div class="p3r-portrait-backdrop-art" style="background:radial-gradient(circle at 14% 50%, ${escapeHtml(accent)}33, transparent 48%), radial-gradient(circle at 86% 50%, ${escapeHtml(accent)}29, transparent 48%)">
+                <span class="p3r-portrait-watermark" style="color:${watermarkCol}">${escapeHtml(spec.num)}</span>
+                <span class="p3r-portrait-watermark" style="color:${watermarkCol}">${escapeHtml(spec.en)}</span>
+              </div>
+            ` : ''}
+            ${stageImgUrl ? `<img class="p3r-live-img ${isPortrait ? 'mode-portrait' : 'mode-allout'}" src="${escapeHtml(stageImgUrl)}" alt="${escapeHtml((theme.meta && theme.meta.name) || spec.name)}" decoding="async">` : ''}
+            <div class="p3r-live-overlay-top">
+              <span class="p3r-live-chip">№ ${escapeHtml(spec.num)} · ${escapeHtml(spec.en)} · ${spec.scheme === 'light' ? '☀ 高调浅色' : '☾ 暗夜战术'}</span>
+              ${isPortrait
+                ? `<button type="button" class="p3r-live-chip" data-p3r-copy="${escapeHtml(negBg)}" title="点击复制原生负空间纯色 ${escapeHtml(negBg)}" style="cursor:pointer"><span style="width:10px;height:10px;border-radius:50%;background:${escapeHtml(negBg)};border:1px solid rgba(255,255,255,0.45)"></span>原生纯色 ${escapeHtml(negBg)}</button>`
+                : `<span class="p3r-live-chip">3840×2160 · 16:9</span>`}
+            </div>
+            <div class="p3r-live-overlay-bot">
+              <div>
+                <h3 class="p3r-live-char-title">${escapeHtml((theme.meta && theme.meta.name) || `P3R ${spec.name}`)}</h3>
+                <div class="p3r-live-char-arcana">${escapeHtml(spec.arcana)}</div>
+              </div>
+              <div class="tc-palette-dots" title="角色核心色板">
+                ${swatchColors.map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="p3r-live-foot">
+            <div class="p3r-live-meta">
+              <span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(wcag.grade)} · ${wcag.ratio}:1</span>
+              <span style="font-size:12px;color:var(--text-secondary)">${escapeHtml((theme.meta && theme.meta.subtitle) || spec.arcana)}</span>
+            </div>
+            <div class="p3r-live-actions">
+              <button type="button" class="as-btn as-btn-sm ${isPreviewingThis ? 'as-btn-ghost' : ''}" data-p3r-action="preview" data-id="${escapeHtml(theme.id)}">${isPreviewingThis ? '退出试穿' : '实时试穿'}</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-p3r-action="apply" data-id="${escapeHtml(theme.id)}">立即应用并同步</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-p3r-action="remix" data-id="${escapeHtml(theme.id)}">五维调色</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `}
+  `;
+}
+
+function renderGrid() {
+  renderP3rDualShowcase();
+
+  const allFiltered = getFilteredThemes();
   const grid = $('tcGrid');
+  const secLabel = $('tcGridSectionLabel');
+
+  // 彻底消除 P3R 卡片在网格中的重复铺排：P3R 角色统一由上方黄金双栏舞台承载
+  const list = allFiltered.filter((t) => classifyThemeGroup(t) !== 'p3r-character');
+
+  if (UI.category === 'p3r-character') {
+    if (secLabel) secLabel.style.display = 'none';
+    grid.style.display = 'none';
+    grid.innerHTML = '';
+    return;
+  }
+
+  grid.style.display = 'grid';
+  if (secLabel) {
+    const p3rShown = getVisibleP3rRoster().length > 0 && UI.category !== 'flagship' && UI.category !== 'community';
+    if (p3rShown && list.length) {
+      secLabel.style.display = 'flex';
+      secLabel.innerHTML = `<span>旗舰与社区主题墙 (${list.length})</span><span style="font-size:11.5px;color:var(--text-muted);font-weight:400">P3R 九角色已聚合至上方黄金双栏速切，无重复铺排</span>`;
+    } else {
+      secLabel.style.display = 'none';
+    }
+  }
+
+  const act = themeEngine.getActive();
+  const savedId = act.savedState.activeThemeId;
 
   if (!list.length) {
+    if (getVisibleP3rRoster().length > 0) {
+      grid.style.display = 'none';
+      grid.innerHTML = '';
+      return;
+    }
     grid.innerHTML = `<div class="as-card" style="grid-column:1/-1"><div class="as-empty">
       <strong>没有匹配的主题</strong>
       <div style="font-size:12px">试试清空搜索词或切换分组 / 表面工艺筛选</div>
@@ -2000,6 +2626,123 @@ $('heroSpectrum').addEventListener('click', async (e) => {
   toast(ok ? `已复制色值 ${chip.dataset.copyColor}` : '复制失败', ok ? 'ok' : 'warn', 1800);
 });
 
+// P3R 黄金双栏交互 + ↑↓ / Tab 键盘快切
+$('p3rDualShowcase').addEventListener('click', async (e) => {
+  const copyBtn = e.target.closest('button[data-p3r-copy]');
+  if (copyBtn) {
+    const ok = await copyText(copyBtn.dataset.p3rCopy);
+    toast(ok ? `已复制原生负空间底色 ${copyBtn.dataset.p3rCopy}` : '复制失败', ok ? 'ok' : 'warn', 1800);
+    return;
+  }
+  const styleBtn = e.target.closest('button[data-p3r-style]');
+  if (styleBtn) {
+    const nextStyle = styleBtn.dataset.p3rStyle === 'portrait' ? 'portrait' : 'allout';
+    if (UI.p3rStyle !== nextStyle) {
+      UI.p3rStyle = nextStyle;
+      renderP3rDualShowcase();
+    }
+    return;
+  }
+  const selectBtn = e.target.closest('button[data-p3r-select]');
+  if (selectBtn) {
+    UI.p3rSelectedId = selectBtn.dataset.p3rSelect;
+    renderP3rDualShowcase();
+    return;
+  }
+  const actBtn = e.target.closest('button[data-p3r-action]');
+  if (!actBtn) return;
+  const action = actBtn.dataset.p3rAction;
+  if (action === 'toggle-collapse') {
+    UI.p3rCollapsed = !UI.p3rCollapsed;
+    renderP3rDualShowcase();
+    return;
+  }
+  const id = actBtn.dataset.id;
+  const spec = P3R_ROSTER_SPECS.find((s) => s.id === id) || P3R_ROSTER_SPECS[0];
+  const target = themeEngine.findTheme(id);
+  const ov = buildP3rOverrides(spec, UI.p3rStyle);
+  if (action === 'preview') {
+    const cur = themeEngine.getActive();
+    if (cur.previewing && cur.activeThemeId === id) {
+      themeEngine.cancelPreview();
+      toast('已还原为生效主题', 'info', 1800);
+    } else {
+      themeEngine.previewTheme(id, ov);
+      toast(`正在试穿「${(target.meta && target.meta.name) || id}」(${UI.p3rStyle === 'portrait' ? '2:3 负空间立绘' : '16:9 总攻击风'})，按 Esc 还原`, 'info', 2400);
+    }
+  } else if (action === 'apply') {
+    const res = await themeEngine.applyTheme(id, ov, { persist: true });
+    toast(
+      res.persisted
+        ? `已应用并双端同步「${(target.meta && target.meta.name) || id}」(${ov.p3rWallpaperSlug})`
+        : `已在本地应用「${(target.meta && target.meta.name) || id}」`,
+      res.persisted ? 'ok' : 'warn',
+      2600
+    );
+  } else if (action === 'remix') {
+    UI.remixBaseId = id;
+    UI.remixDraft = { ...ov };
+    themeEngine.previewTheme(id, UI.remixDraft);
+    switchMainTab('studio', true);
+  }
+});
+
+$('p3rDualShowcase').addEventListener('dblclick', (e) => {
+  const selectBtn = e.target.closest('button[data-p3r-select]');
+  if (!selectBtn) return;
+  const id = selectBtn.dataset.p3rSelect;
+  const spec = P3R_ROSTER_SPECS.find((s) => s.id === id);
+  if (!spec) return;
+  const ov = buildP3rOverrides(spec, UI.p3rStyle);
+  themeEngine.previewTheme(id, ov);
+  toast(`已进入实时试穿「P3R ${spec.name}」`, 'info', 2000);
+});
+
+window.addEventListener('keydown', (ev) => {
+  if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (UI.mainTab !== 'gallery') return;
+  const openModal = document.querySelector('.as-modal-backdrop.open');
+  if (openModal) return;
+  const activeTag = document.activeElement && document.activeElement.tagName;
+  if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || (document.activeElement && document.activeElement.isContentEditable)) {
+    return;
+  }
+  const host = $('p3rDualShowcase');
+  if (!host || host.style.display === 'none' || UI.p3rCollapsed) return;
+  const roster = getVisibleP3rRoster();
+  if (!roster.length) return;
+
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    const curIdx = Math.max(0, roster.findIndex((r) => r.spec.id === UI.p3rSelectedId));
+    const delta = ev.key === 'ArrowDown' ? 1 : -1;
+    const nextIdx = (curIdx + delta + roster.length) % roster.length;
+    UI.p3rSelectedId = roster[nextIdx].spec.id;
+    renderP3rDualShowcase();
+    const nextBtn = host.querySelector(`button[data-p3r-select="${CSS.escape(UI.p3rSelectedId)}"]`);
+    if (nextBtn) nextBtn.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+
+  if (ev.key === 'Tab') {
+    const inShowcase = host.contains(document.activeElement) || UI.category === 'p3r-character';
+    if (!inShowcase) return;
+    ev.preventDefault();
+    UI.p3rStyle = UI.p3rStyle === 'allout' ? 'portrait' : 'allout';
+    renderP3rDualShowcase();
+    toast(UI.p3rStyle === 'portrait' ? '已切至 2:3 负空间立绘画风' : '已切至 16:9 总攻击画风', 'info', 1400);
+    return;
+  }
+
+  if (ev.key === 'Enter' && host.contains(document.activeElement) && document.activeElement.tagName !== 'BUTTON') {
+    const spec = P3R_ROSTER_SPECS.find((s) => s.id === UI.p3rSelectedId);
+    if (!spec) return;
+    ev.preventDefault();
+    themeEngine.previewTheme(spec.id, buildP3rOverrides(spec, UI.p3rStyle));
+    toast(`正在实时试穿「P3R ${spec.name}」`, 'info', 2000);
+  }
+});
+
 $('tcGrid').addEventListener('click', async (e) => {
   const btn = e.target.closest('button[data-act]');
   if (btn) {
@@ -2235,7 +2978,16 @@ const initHash = location.hash.replace(/^#/, '');
 if (MAIN_TABS.has(initHash)) switchMainTab(initHash, false);
 
 renderAll();
-themeEngine.init().then(renderAll).catch(renderAll);
+themeEngine.init().then(() => {
+  const act = themeEngine.getActive();
+  if (act && act.activeThemeId && act.activeThemeId.startsWith('p3r-') && act.activeThemeId !== 'p3r-reload') {
+    UI.p3rSelectedId = act.activeThemeId;
+  }
+  if (act && isNegativeSpacePortraitBackdrop(act.theme, themeEngine.resolveAssetUrl(act.theme), act.overrides)) {
+    UI.p3rStyle = 'portrait';
+  }
+  renderAll();
+}).catch(renderAll);
 loadAvatars();
 </script>
 <script src="/notify-client.js" defer></script>

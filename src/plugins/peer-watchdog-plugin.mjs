@@ -1155,6 +1155,11 @@ export function createPeerWatchdogPlugin({
       hostMutationPolicy: HOST_MUTATION_POLICY,
       routes: ['/api/p/watchdog/status', '/api/p/watchdog/probe', '/api/p/watchdog/heal'],
       tools: ['dualcore_status', 'dualcore_heal_now', 'dualcore_rollback'],
+      ui: {
+        nativePanel: 'dualcore',
+        webUrl: null,
+        navLabel: '双核看护',
+      },
     },
     activate,
     deactivate,

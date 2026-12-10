@@ -434,6 +434,15 @@ pub struct PluginsViewResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginRouteItem {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginItem {
     #[serde(default)]
     pub id: String,
@@ -463,6 +472,12 @@ pub struct PluginItem {
     pub counts: PluginCounts,
     #[serde(default)]
     pub ui: Option<PluginUiMeta>,
+    #[serde(default)]
+    pub routes: Vec<PluginRouteItem>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub mcp_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

@@ -175,8 +175,63 @@
     color: var(--text-secondary);
     line-height: 1.5;
   }
-  [data-theme="paper"] .plugin-logs {
+  [data-theme="paper"] .plugin-logs,
+  [data-color-scheme="light"] .plugin-logs {
     background: rgba(15, 23, 42, 0.05);
+  }
+  .plugin-inspect {
+    margin-top: 4px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .plugin-inspect-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .plugin-inspect-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+  }
+  .plugin-inspect-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .plugin-inspect-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+    text-decoration: none;
+    max-width: 100%;
+    word-break: break-all;
+  }
+  a.plugin-inspect-item:hover {
+    border-color: var(--border-glow);
+    color: var(--accent-ice);
+  }
+  .plugin-route-method {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-ice);
+  }
+  .plugin-panel-btn {
+    text-decoration: none;
   }
 
   .form-grid {
@@ -783,6 +838,7 @@
       pluginsView: null,
       snapshots: [],
       openLogs: new Set(),
+      openInspect: new Set(),
       pluginLogsMap: new Map(),
       harnessView: null,
       dshPluginStatus: null,
@@ -827,6 +883,173 @@
       return `<span class="as-pill">${escapeHtml(s)}</span>`;
     }
 
+    // ── 插件面板路由解析与路由/工具明细渲染 ──────────────────────────────────
+    function isSafeSameOriginUrl(url) {
+      if (typeof url !== 'string') return false;
+      const u = url.trim();
+      return u.startsWith('/') && !u.startsWith('//');
+    }
+
+    function resolvePluginPanelAction(p) {
+      if (!p || typeof p !== 'object') return null;
+      const ui = p.ui && typeof p.ui === 'object' ? p.ui : null;
+      const customLabel = ui && ui.navLabel ? `打开 ${String(ui.navLabel).trim()}` : '打开面板';
+
+      // 1) 优先使用插件显式声明的 ui.webUrl
+      if (ui && isSafeSameOriginUrl(ui.webUrl)) {
+        const href = String(ui.webUrl).trim();
+        return {
+          kind: 'link',
+          href,
+          newTab: href.startsWith('/api/p/'),
+          label: customLabel,
+          hint: `直达插件面板 ${href}`,
+        };
+      }
+
+      // 2) 兼容推断 ui.nativePanel -> 内置 Web 页或本页分区 Tab
+      const panel = ui && ui.nativePanel ? String(ui.nativePanel).trim().toLowerCase() : '';
+      if (panel) {
+        if (['aurabot', 'qq', 'events', 'waker'].includes(panel)) {
+          return { kind: 'link', href: '/events#aurabot', newTab: false, label: customLabel, hint: '前往 AuraBot 面板 (/events#aurabot)' };
+        }
+        if (['dejavu', 'always-on-intent', 'cognitive'].includes(panel)) {
+          return { kind: 'link', href: '/dejavu', newTab: false, label: customLabel, hint: '前往既视感 & 主动意图工作台 (/dejavu)' };
+        }
+        if (['committee', 'team'].includes(panel)) {
+          return { kind: 'link', href: '/committee', newTab: false, label: customLabel, hint: '前往多专家协作团队 (/committee)' };
+        }
+        if (['dualcore', 'watchdog', 'peer-watchdog'].includes(panel)) {
+          return { kind: 'tab', tab: 'dualcore', label: customLabel, hint: '切换到双核自愈与 Rust 极速代理面板' };
+        }
+        if (['federation', 'mesh'].includes(panel)) {
+          return { kind: 'tab', tab: 'federation', label: customLabel, hint: '切换到跨平台联邦星图面板' };
+        }
+        if (['harness', 'mcp', 'dsh'].includes(panel)) {
+          return { kind: 'tab', tab: 'harness', label: customLabel, hint: '切换到原生 Harness & DSH 桥接面板' };
+        }
+        if (['echo', 'memory'].includes(panel)) {
+          return { kind: 'link', href: '/echo', newTab: false, label: customLabel, hint: '前往 ECHO 记忆中枢 (/echo)' };
+        }
+        if (['lumen', 'vital', 'stage'].includes(panel)) {
+          return { kind: 'link', href: '/lumen', newTab: false, label: customLabel, hint: '前往灵境舞台 (/lumen)' };
+        }
+        if (['settings', 'themes', 'chat'].includes(panel)) {
+          return { kind: 'link', href: `/${panel}`, newTab: false, label: customLabel, hint: `前往 /${panel}` };
+        }
+      }
+
+      // 3) 兼容按插件 ID 推断内置对应面板
+      const pid = String(p.id || '').toLowerCase();
+      if (pid.includes('aurabot')) {
+        return { kind: 'link', href: '/events#aurabot', newTab: false, label: '打开面板', hint: '前往 AuraBot 面板 (/events#aurabot)' };
+      }
+      if (pid.includes('dejavu') || pid.includes('always-on-intent')) {
+        return { kind: 'link', href: '/dejavu', newTab: false, label: '打开面板', hint: '前往既视感 & 主动意图工作台 (/dejavu)' };
+      }
+      if (pid.includes('committee')) {
+        return { kind: 'link', href: '/committee', newTab: false, label: '打开面板', hint: '前往多专家协作团队 (/committee)' };
+      }
+      if (pid.includes('watchdog') || pid.includes('dualcore')) {
+        return { kind: 'tab', tab: 'dualcore', label: '打开面板', hint: '切换到双核自愈面板' };
+      }
+      if (pid.includes('federation')) {
+        return { kind: 'tab', tab: 'federation', label: '打开面板', hint: '切换到跨平台联邦星图面板' };
+      }
+      if (pid === 'dsh' || pid === 'dsh-harness') {
+        return { kind: 'tab', tab: 'harness', label: '打开面板', hint: '切换到原生 Harness & DSH 桥接面板' };
+      }
+      if (pid.includes('echo')) {
+        return { kind: 'link', href: '/echo', newTab: false, label: '打开面板', hint: '前往 ECHO 记忆中枢 (/echo)' };
+      }
+
+      // 4) 路由兜底匹配 GET /api/p/<id>/ui
+      const routes = Array.isArray(p.routes) ? p.routes : [];
+      const expectedPrefix = `/api/p/${p.id}/ui`;
+      for (const rt of routes) {
+        const methodStr = String((rt && (rt.method || rt.methodLabel)) || 'GET').toUpperCase();
+        const patternStr = String((rt && (rt.pattern || rt.path)) || '').trim();
+        const supportsGet = methodStr === '*' || methodStr === 'ALL' || methodStr.split(/[,\s/|]+/).includes('GET');
+        if (!supportsGet || !isSafeSameOriginUrl(patternStr)) continue;
+        const cleanPath = patternStr.replace(/\/\*$/, '');
+        if (cleanPath === expectedPrefix || cleanPath.endsWith('/ui')) {
+          return {
+            kind: 'link',
+            href: cleanPath,
+            newTab: true,
+            label: '打开面板',
+            hint: `打开插件独立 Web 面板 (${cleanPath})`,
+          };
+        }
+      }
+
+      return null;
+    }
+
+    function renderPluginInspectHtml(p) {
+      const tools = Array.isArray(p.tools) ? p.tools : [];
+      const mcpTools = Array.isArray(p.mcpTools) ? p.mcpTools : [];
+      const routes = Array.isArray(p.routes) ? p.routes : [];
+      const services = Array.isArray(p.services) ? p.services : [];
+      const caps = Array.isArray(p.capabilities) ? p.capabilities : [];
+      const sections = [];
+
+      if (tools.length) {
+        sections.push(`
+          <div class="plugin-inspect-sec">
+            <div class="plugin-inspect-title">Agent 工具 (${tools.length})</div>
+            <div class="plugin-inspect-chips">${tools.map((t) => `<span class="plugin-inspect-item">${escapeHtml(typeof t === 'string' ? t : (t && t.name) || '')}</span>`).join('')}</div>
+          </div>
+        `);
+      }
+      if (mcpTools.length) {
+        sections.push(`
+          <div class="plugin-inspect-sec">
+            <div class="plugin-inspect-title">MCP 工具 (${mcpTools.length})</div>
+            <div class="plugin-inspect-chips">${mcpTools.map((t) => `<span class="plugin-inspect-item">${escapeHtml(typeof t === 'string' ? t : (t && t.name) || '')}</span>`).join('')}</div>
+          </div>
+        `);
+      }
+      if (routes.length) {
+        sections.push(`
+          <div class="plugin-inspect-sec">
+            <div class="plugin-inspect-title">HTTP 路由 (${routes.length})</div>
+            <div class="plugin-inspect-chips">${routes.map((rt) => {
+              const m = String((rt && (rt.method || rt.methodLabel)) || 'GET').toUpperCase();
+              const pat = String((rt && (rt.pattern || rt.path)) || '').trim();
+              const isStaticGet = (m === 'GET' || m === '*') && isSafeSameOriginUrl(pat) && !pat.includes(':') && !pat.includes('*');
+              if (isStaticGet) {
+                return `<a class="plugin-inspect-item" href="${escapeHtml(pat)}" target="_blank" rel="noopener" title="在新标签查看该只读接口"><span class="plugin-route-method">${escapeHtml(m)}</span><span>${escapeHtml(pat)} ↗</span></a>`;
+              }
+              return `<span class="plugin-inspect-item"><span class="plugin-route-method">${escapeHtml(m)}</span><span>${escapeHtml(pat)}</span></span>`;
+            }).join('')}</div>
+          </div>
+        `);
+      }
+      if (services.length) {
+        sections.push(`
+          <div class="plugin-inspect-sec">
+            <div class="plugin-inspect-title">后台服务 (${services.length})</div>
+            <div class="plugin-inspect-chips">${services.map((s) => `<span class="plugin-inspect-item">${escapeHtml(typeof s === 'string' ? s : (s && s.name) || '')}</span>`).join('')}</div>
+          </div>
+        `);
+      }
+      if (!sections.length && caps.length) {
+        sections.push(`
+          <div class="plugin-inspect-sec">
+            <div class="plugin-inspect-title">声明能力 (${caps.length})</div>
+            <div class="plugin-inspect-chips">${caps.map((c) => `<span class="plugin-inspect-item">${escapeHtml(c)}</span>`).join('')}</div>
+          </div>
+        `);
+      }
+
+      return `<div class="plugin-inspect">${
+        sections.length
+          ? sections.join('')
+          : '<div class="as-muted">此纯后台插件当前未注册对外工具或路由（可能处于停用态或仅监听内部事件总线）。</div>'
+      }</div>`;
+    }
+
     // ── 渲染 Tab 1: 插件工坊 ──────────────────────────────────────────────────
     function renderPlugins() {
       const v = state.pluginsView;
@@ -839,16 +1062,17 @@
 
       const plugins = Array.isArray(v.plugins) ? v.plugins : [];
       const sum = v.summary || {};
-      const activeN = sum.active ?? plugins.filter((p) => p.status === 'active').length;
-      const totalN = sum.total ?? plugins.length;
-      const toolsN = sum.tools ?? 0;
-      const routesN = sum.routes ?? 0;
-      const mcpN = sum.mcpTools ?? 0;
+      const activeN = sum.active ?? v.active ?? plugins.filter((p) => p.status === 'active').length;
+      const totalN = sum.total ?? v.total ?? plugins.length;
+      const faultedN = sum.faulted ?? v.faulted ?? plugins.filter((p) => p.status === 'faulted').length;
+      const toolsN = sum.tools ?? v.dynamicTools ?? plugins.reduce((acc, p) => acc + Number((p.counts || p.resources || {}).tools || 0), 0);
+      const routesN = sum.routes ?? v.dynamicRoutes ?? plugins.reduce((acc, p) => acc + Number((p.counts || p.resources || {}).routes || 0), 0);
+      const mcpN = sum.mcpTools ?? v.dynamicMcpTools ?? plugins.reduce((acc, p) => acc + Number((p.counts || p.resources || {}).mcpTools || 0), 0);
 
       document.getElementById('kpi-plugins-active').textContent = `${activeN} / ${totalN}`;
       document.getElementById('kpi-dynamic-caps').textContent = `${toolsN} / ${routesN} / ${mcpN}`;
       document.getElementById('badge-workshop').textContent = String(totalN);
-      hintEl.textContent = `用户热加载目录：${v.userPluginsDir || '<dataDir>/plugins'} · 故障隔离 ${sum.faulted || 0} 个`;
+      hintEl.textContent = `用户热加载目录：${v.userPluginsDir || '<dataDir>/plugins'} · 故障隔离 ${faultedN} 个`;
 
       if (!plugins.length) {
         listEl.innerHTML = '<div class="as-card plugin-card"><div class="as-muted">尚未注册任何插件，可在右侧一键生成热加载插件。</div></div>';
@@ -856,8 +1080,15 @@
       }
 
       const pluginSig = JSON.stringify({
-        p: plugins.map((p) => [p.id, p.name, p.version, p.status, p.enabled, p.rev, p.reloadCount, p.lastError, p.resources]),
-        open: [...state.openLogs].sort(),
+        p: plugins.map((p) => [
+          p.id, p.name, p.version, p.status, p.enabled, p.rev, p.reloadCount, p.lastError,
+          p.counts || p.resources || null, p.ui || null,
+          Array.isArray(p.routes) ? p.routes.length : 0,
+          Array.isArray(p.tools) ? p.tools.length : 0,
+          Array.isArray(p.mcpTools) ? p.mcpTools.length : 0,
+        ]),
+        openLogs: [...state.openLogs].sort(),
+        openInspect: [...state.openInspect].sort(),
         logs: [...state.openLogs].sort().map((id) => (state.pluginLogsMap.get(id) || []).length),
       });
       if (listEl.dataset.renderSig === pluginSig && listEl.children.length > 0) {
@@ -866,16 +1097,39 @@
       listEl.dataset.renderSig = pluginSig;
 
       listEl.innerHTML = plugins.map((p) => {
-        const res = p.resources || {};
-        const isOpen = state.openLogs.has(p.id);
+        const res = p.counts || p.resources || {};
+        const isActive = p.status === 'active';
+        const panelAction = isActive ? resolvePluginPanelAction(p) : null;
+        const isOpenLogs = state.openLogs.has(p.id);
+        const isOpenInspect = state.openInspect.has(p.id);
         const logsArr = state.pluginLogsMap.get(p.id) || [];
-        const logsHtml = isOpen
+        const detailTotal = Number(res.tools || 0) + Number(res.mcpTools || 0) + Number(res.routes || 0) + Number(res.services || 0);
+
+        let primaryEntryHtml = '';
+        if (panelAction) {
+          if (panelAction.kind === 'link') {
+            const targetAttr = panelAction.newTab ? ' target="_blank" rel="noopener"' : '';
+            primaryEntryHtml = `<a class="as-btn as-btn-primary as-btn-sm plugin-panel-btn" href="${escapeHtml(panelAction.href)}"${targetAttr} title="${escapeHtml(panelAction.hint)}">🧭 ${escapeHtml(panelAction.label)}</a>`;
+          } else {
+            primaryEntryHtml = `<button type="button" class="as-btn as-btn-primary as-btn-sm" data-open-tab="${escapeHtml(panelAction.tab)}" title="${escapeHtml(panelAction.hint)}">🧭 ${escapeHtml(panelAction.label)}</button>`;
+          }
+        } else {
+          primaryEntryHtml = `<button type="button" class="as-btn ${isActive ? 'as-btn-primary' : ''} as-btn-sm" data-act="inspect" data-id="${escapeHtml(p.id)}" title="纯后台插件，点击展开注册的路由与工具明细">${isOpenInspect ? '▾ 收起路由与工具' : `📋 路由与工具明细${detailTotal ? ` (${detailTotal})` : ''}`}</button>`;
+        }
+
+        const inspectToggleHtml = panelAction
+          ? `<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-act="inspect" data-id="${escapeHtml(p.id)}">${isOpenInspect ? '▾ 收起明细' : '📋 路由与工具'}</button>`
+          : '';
+
+        const logsHtml = isOpenLogs
           ? `<div class="plugin-logs">${
               logsArr.length
                 ? logsArr.map((l) => `<div>[${escapeHtml(String(l.at || '').slice(11, 19))}] [${escapeHtml(l.level || 'info')}] ${escapeHtml(l.message || '')}</div>`).join('')
                 : '<div class="as-muted">暂无隔离日志</div>'
             }</div>`
           : '';
+        const inspectHtml = isOpenInspect ? renderPluginInspectHtml(p) : '';
+
         return `
           <article class="as-card plugin-card" data-plugin-id="${escapeHtml(p.id)}">
             <div class="plugin-top">
@@ -892,15 +1146,19 @@
               <span class="plugin-tag">路由 ${res.routes || 0}</span>
               <span class="plugin-tag">服务 ${res.services || 0}</span>
               <span class="plugin-tag">重载 ${Number(p.reloadCount || 0)} 次</span>
+              ${!panelAction ? '<span class="plugin-tag">后台服务</span>' : ''}
             </div>
             ${p.lastError ? `<div class="plugin-err">故障隔离：${escapeHtml(p.lastError)}</div>` : ''}
             <div class="plugin-actions">
-              <button type="button" class="as-btn as-btn-primary as-btn-sm" data-act="reload" data-id="${escapeHtml(p.id)}">♻️ 热重载</button>
+              ${primaryEntryHtml}
+              <button type="button" class="as-btn as-btn-sm" data-act="reload" data-id="${escapeHtml(p.id)}">♻️ 热重载</button>
               ${p.enabled
                 ? `<button type="button" class="as-btn as-btn-sm" data-act="disable" data-id="${escapeHtml(p.id)}">⏸ 停用</button>`
                 : `<button type="button" class="as-btn as-btn-sm" data-act="enable" data-id="${escapeHtml(p.id)}">▶ 启用</button>`}
-              <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-act="logs" data-id="${escapeHtml(p.id)}">${isOpen ? '▾ 收起日志' : '▸ 隔离日志'}</button>
+              ${inspectToggleHtml}
+              <button type="button" class="as-btn as-btn-ghost as-btn-sm" data-act="logs" data-id="${escapeHtml(p.id)}">${isOpenLogs ? '▾ 收起日志' : '▸ 隔离日志'}</button>
             </div>
+            ${inspectHtml}
             ${logsHtml}
           </article>
         `;
@@ -1296,10 +1554,25 @@
 
     // 插件列表委托事件
     document.getElementById('plugins-list').addEventListener('click', async (e) => {
+      const openTabBtn = e.target.closest('button[data-open-tab]');
+      if (openTabBtn) {
+        const targetTab = openTabBtn.dataset.openTab;
+        if (['workshop', 'harness', 'dualcore', 'federation'].includes(targetTab)) {
+          switchTab(targetTab);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        return;
+      }
       const btn = e.target.closest('button[data-act]');
       if (!btn) return;
       const act = btn.dataset.act;
       const id = btn.dataset.id;
+      if (act === 'inspect') {
+        if (state.openInspect.has(id)) state.openInspect.delete(id);
+        else state.openInspect.add(id);
+        renderPlugins();
+        return;
+      }
       if (act === 'logs') {
         if (state.openLogs.has(id)) {
           state.openLogs.delete(id);

@@ -1062,7 +1062,7 @@ export function createHmmActiveDispatcher({
       return { ok: false, code: 'IMPLICIT_ADOPTION_UNSUPPORTED', evaluated: false, adopted: false, damped: false };
     }
     const ts = Number.isFinite(Number(explicitNowMs)) ? Number(explicitNowMs) : nowMs();
-    return tracker.evaluateImplicitAdoption({
+    const res = tracker.evaluateImplicitAdoption({
       sessionId,
       assistantText,
       graphDb,
@@ -1071,6 +1071,21 @@ export function createHmmActiveDispatcher({
       ignoreThreshold,
       nowMs: ts,
     });
+    if (res && (res.damped === true || res.unloaded === true)) {
+      const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
+      const win = windows.get(sid);
+      if (win) {
+        win.loadedChainBlock = '';
+        win.loadedChainSig = null;
+        win.loadedChainPolicy = null;
+        win.lastDeliveredSig = null;
+        win.pendingMcpDelta = null;
+        win.pendingMcpPolicy = null;
+        win.lastConsumedMcpSig = null;
+        win.lastChainAction = 'unloaded';
+      }
+    }
+    return res;
   }
 
   /**

@@ -43,6 +43,7 @@ import {
 } from '../db/echo-graph.mjs';
 import { buildEchoGraphBridges } from '../db/echo-graph-builder.mjs';
 import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
+import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -101,6 +102,7 @@ function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
 
 export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/search',
+  '/api/echo/hybrid-search',
   '/api/echo/graph',
   '/api/echo/graph/topology',
   '/api/echo/open',
@@ -118,6 +120,7 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
   'GET /api/echo/search',
+  'GET /api/echo/hybrid-search',
   'GET /api/echo/graph',
   'GET /api/echo/graph/topology',
   'POST /api/echo/graph/enrich',
@@ -132,6 +135,7 @@ export const ECHO_QUERY_ROUTES = Object.freeze([
 
 const ECHO_QUERY_PATH_SET = new Set([
   '/api/echo/search',
+  '/api/echo/hybrid-search',
   '/api/echo/graph',
   '/api/echo/graph/topology',
   '/api/echo/graph/enrich',
@@ -625,6 +629,91 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         hint,
         results: [],
         counts: { total: 0, words: 0, summaries: 0, candidates: 0, scanned: 0 },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  // ── 1b. GET /api/echo/hybrid-search（ECHO P0 三路动态 RRF + CRAG 三态门控 + 双时态《墨》）
+  if (p === '/api/echo/hybrid-search') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+
+    const q = String(url.searchParams.get('q') || url.searchParams.get('query') || '').trim();
+    if (!q) {
+      sendJson(res, 400, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        code: 'INVALID_INPUT',
+        error: '缺少检索关键词参数 q',
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const limit = clampInt(url.searchParams.get('limit'), 10, 1, 50);
+    const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || undefined;
+    const since = String(url.searchParams.get('since') || '').trim() || undefined;
+    const until = String(url.searchParams.get('until') || '').trim() || undefined;
+    const includeNonDialogue = parseBoolParam(url.searchParams.get('includeNonDialogue'));
+    const excludeSuperseded = parseBoolParam(url.searchParams.get('excludeSuperseded'));
+    const rawEnableVec = url.searchParams.get('enableVector');
+    const enableVector = rawEnableVec === null ? true : !['0', 'false', 'no', 'off'].includes(String(rawEnableVec).trim().toLowerCase());
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    try {
+      const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
+      const hybridRes = await echoHybridSearch(opened.store.db, q, {
+        limit,
+        echoSourceId,
+        since,
+        until,
+        includeNonDialogue,
+        excludeSuperseded,
+        enableVector,
+        vectorSearchFn: deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined,
+        embedder: deps && deps.embedder ? deps.embedder : undefined,
+        rerankerFn: deps && typeof deps.rerankerFn === 'function' ? deps.rerankerFn : undefined,
+        ...(hasExplicitViewer ? { viewer: deps.viewer } : {}),
+      });
+      sendJson(res, 200, Object.assign({}, hybridRes, { ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_HYBRID_SEARCH_FAILED';
+      const status = code === 'INVALID_INPUT' ? 400 : 503;
+      sendJson(res, status, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        degraded: status === 503,
+        code,
+        error: sanitizeErrorText(e),
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
         ms: Date.now() - t0,
       }, isHead);
       return true;

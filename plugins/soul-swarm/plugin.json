@@ -7,6 +7,11 @@
   "main": "index.mjs",
   "capabilities": ["mcp", "routes", "services", "events"],
   "meta": {
-    "license": "MIT"
+    "license": "MIT",
+    "ui": {
+      "nativePanel": "team",
+      "webUrl": "/committee",
+      "navLabel": "智能体编队"
+    }
   }
 }

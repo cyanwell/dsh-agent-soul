@@ -14,6 +14,7 @@
   "meta": {
     "license": "MIT",
     "ui": {
+      "nativePanel": "always-on-intent",
       "webUrl": "/api/p/always-on-intent/ui",
       "navLabel": "常驻意图"
     }

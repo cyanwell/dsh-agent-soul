@@ -2,10 +2,10 @@
 //!
 //! 工业级旗舰原生 `egui` 主题工作台，顶部清晰 4 分页导航：
 //! 1. **旗舰十一曜 (`Flagship11`)**：展示全部 11 套原生旗舰主题（原有 8 曜 + P3R Reload + Horizon Porcelain + Horizon Void）、
-//!    高定标本卡、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
+//!    高定标本卡、P3R 18x4K 壁纸速切黄金双栏舞台、WCAG 2.1 对比度徽章、6 色票复制、JSON 导出导入、微缩桌面仿真预览与实时试穿；
 //! 2. **在线社区商店 (`OnlineStore`)**：对接 Core `GET /api/themes/store` 拉取 `v4main/themes/registry.json`，
 //!    支持拉取刷新、10 秒实时试穿（可 `Esc` 提前还原）、一键安装/卸载、按需下载 4K 扩展包（`externalAssetUrl`）及本地社区库管理；
-//! 3. **五维深度工坊 (`FiveAxisWorkshop`)**：独立大视野五维混搭微调 + P3R 九角色 18x4K 超清壁纸速切面板（对角线斜切转场）+
+//! 3. **五维深度工坊 (`FiveAxisWorkshop`)**：独立大视野五维混搭微调 + 前往 P3R 18x4K 速切舞台快捷入口 +
 //!    阅读降暗背景开关 (`reading_dim_backdrop`) + 实时情绪流光边框开关 (`mood_border_beam`) + Win32 桌面动态壁纸层挂载开关；
 //! 4. **打包投稿与 PR 发布 (`PackageAndPr`)**：自定义 6 色调色工坊 + 实时 WCAG 2.1 AA 校验 + `.soultheme` 打包导入 +
 //!    `.microrig` 活体校验台 + GitHub CLI (`gh`) 一键提 PR (`POST /api/github/theme-pr`) 与本地投稿包生成。
@@ -20,9 +20,9 @@ use crate::theme::{
     SurfaceStyleOverride, ThemeId, ThemeOverrides, ThemePalette, P3R_CAST_THEMES,
 };
 use crate::ui_assets::{
-    compute_contain_rect, compute_cover_uv, paint_context_atlas_badge, paint_rounded_image,
-    P3rWallpaperCatalog, P3rWallpaperEntry, P3rWallpaperStyle, TextureLruCache, V22AssetLocator,
-    P3R_CHARACTER_SPECS,
+    compute_contain_rect, compute_cover_uv, paint_context_atlas_badge,
+    paint_negative_space_wallpaper, paint_rounded_image, NegativeSpaceScene, P3rWallpaperCatalog,
+    P3rWallpaperEntry, P3rWallpaperStyle, TextureLruCache, V22AssetLocator,
 };
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, mono_meta, paint_fading_hairline, paint_icon,
@@ -117,20 +117,22 @@ pub(crate) const THEME_CENTER_UI_LABELS: &[&str] = &[
     "阅读场景自动降暗背景",
     "实时情绪流光边框",
     "Win32 桌面动态壁纸层挂载",
-    "P3R 九角色 18x4K 超清壁纸速切",
+    "P3R 18x4K 壁纸速切",
     "16:9 总攻击风",
-    "负空间立绘风",
-    "前往商店按需下载 4K 壁纸包",
-    "展开 P3R 壁纸速切面板",
-    "收起 P3R 壁纸速切面板",
-    "恢复默认背景",
-    "P3R Reload 九姐妹独立主题 (9 套全量实装)",
-    "一键换装",
+    "2:3 负空间立绘",
+    "切换同角色双风",
+    "随机",
+    "还原默认",
+    "设为当前壁纸",
+    "已设为当前壁纸",
+    "当前预览生效中",
+    "本地尚未安装 4K 壁纸扩展包",
+    "前往在线商店一键下载",
+    "前往 P3R 18x4K 速切舞台",
     "深色战术",
     "浅色高调",
-    "还原默认 P3R",
-    "Style 2 总攻击 16:9",
-    "Style 1 负空间立绘",
+    "生效中",
+    "选人 · Tab 切风 · Enter 应用",
 ];
 
 /// 主题中心顶部 4 分页导航枚举。
@@ -162,9 +164,9 @@ impl ThemeCenterTab {
 
     pub fn subtitle_zh(self) -> &'static str {
         match self {
-            Self::Flagship11 => "11 套原生旗舰 · 标本卡 · 实时试穿",
+            Self::Flagship11 => "11 套原生旗舰 · P3R 黄金双栏舞台 · 实时试穿",
             Self::OnlineStore => "v4main 商店清单 · 一键安装卸载 · 4K 扩展包",
-            Self::FiveAxisWorkshop => "五维混搭 · P3R 4K 壁纸 · 流光边框 · 动态桌面",
+            Self::FiveAxisWorkshop => "五维混搭 · 阅读降暗 · 流光边框 · 动态桌面",
             Self::PackageAndPr => "调色工坊 · .soultheme · .microrig · gh 一键提 PR",
         }
     }
@@ -475,9 +477,12 @@ pub struct ThemeCenterState {
     pub gh_pr_notes: String,
     /// 10 秒在线商店实时试穿倒计时截止时间戳（`elapsed` 秒）；到期自动无痕还原。
     pub store_preview_until: Option<f32>,
+    /// 当前 P3R 18x4K 黄金双栏舞台选中的角色下标（`0..9`，自动与 `p3r_cast_id` 对齐）。
+    pub p3r_selected_idx: usize,
     /// 当前 P3R 4K 壁纸面板筛选画风（总攻击 16:9 / 负空间立绘）。
     pub p3r_style_filter: P3rWallpaperStyle,
-    /// 当非 P3R 主题时允许用户主动展开 P3R 4K 壁纸面板。
+    /// 向后兼容保留字段（旧展开态标记，已由 Flagship11 唯一黄金双栏舞台取代）。
+    #[allow(dead_code)]
     pub p3r_panel_force_open: bool,
     /// 切换 P3R 4K 壁纸时触发的对角线战术斜切转场截止时间戳（供本面板与外部舞台读取）。
     pub p3r_slash_wipe_until: Option<f32>,
@@ -573,6 +578,8 @@ struct ExportedThemeCenterConfig {
 impl ThemeCenterState {
     pub fn new(theme: ThemeId, overrides: ThemeOverrides) -> Self {
         let clean = overrides.sanitized();
+        let initial_p3r_idx = p3r_cast_index_from_overrides(&clean).unwrap_or(0);
+        let initial_p3r_style = p3r_style_from_overrides(&clean).unwrap_or(P3rWallpaperStyle::AllOut);
         Self {
             active_tab: ThemeCenterTab::Flagship11,
             filter: ThemeFilterTab::All,
@@ -615,9 +622,39 @@ impl ThemeCenterState {
             gh_pr_title: String::new(),
             gh_pr_notes: String::new(),
             store_preview_until: None,
-            p3r_style_filter: P3rWallpaperStyle::AllOut,
+            p3r_selected_idx: initial_p3r_idx,
+            p3r_style_filter: initial_p3r_style,
             p3r_panel_force_open: false,
             p3r_slash_wipe_until: None,
+        }
+    }
+
+    /// 在 P3R 九角色间循环移动选中下标（`delta = -1` 上一位，`+1` 下一位）。
+    pub fn step_p3r_selected(&mut self, delta: isize) -> usize {
+        let len = P3R_CAST_THEMES.len() as isize;
+        let cur = self.p3r_selected_idx.min(P3R_CAST_THEMES.len() - 1) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.p3r_selected_idx = next;
+        next
+    }
+
+    /// 在 P3R 双画风（`16:9 总攻击风` / `2:3 负空间立绘`）间切换并返回新画风。
+    pub fn toggle_p3r_style_filter(&mut self) -> P3rWallpaperStyle {
+        self.p3r_style_filter = match self.p3r_style_filter {
+            P3rWallpaperStyle::AllOut => P3rWallpaperStyle::Portrait,
+            P3rWallpaperStyle::Portrait => P3rWallpaperStyle::AllOut,
+        };
+        self.p3r_style_filter
+    }
+
+    fn sync_p3r_stage_from_overrides(&mut self, sync_style: bool) {
+        if let Some(idx) = p3r_cast_index_from_overrides(&self.draft_overrides) {
+            self.p3r_selected_idx = idx;
+        }
+        if sync_style {
+            if let Some(style) = p3r_style_from_overrides(&self.draft_overrides) {
+                self.p3r_style_filter = style;
+            }
         }
     }
 
@@ -753,6 +790,7 @@ impl ThemeCenterState {
         self.draft_overrides = clean;
         self.preview_snapshot = None;
         self.store_preview_until = None;
+        self.sync_p3r_stage_from_overrides(true);
     }
 
     /// 当前是否处于未保存的实时试穿或五维微调预览态。
@@ -770,6 +808,7 @@ impl ThemeCenterState {
         }
         self.draft_theme = next_theme;
         self.draft_overrides = clean;
+        self.sync_p3r_stage_from_overrides(false);
         if self.draft_theme == self.persisted_theme
             && self.draft_overrides == self.persisted_overrides
         {
@@ -785,6 +824,7 @@ impl ThemeCenterState {
         self.persisted_overrides = self.draft_overrides.clone();
         self.preview_snapshot = None;
         self.store_preview_until = None;
+        self.sync_p3r_stage_from_overrides(false);
         (self.persisted_theme, self.persisted_overrides.clone())
     }
 
@@ -803,6 +843,7 @@ impl ThemeCenterState {
         self.persisted_overrides = clean.clone();
         self.draft_theme = orig_theme;
         self.draft_overrides = clean.clone();
+        self.sync_p3r_stage_from_overrides(true);
         Some((orig_theme, clean))
     }
 
@@ -1520,6 +1561,71 @@ pub fn render_theme_center(
         }
     }
 
+    // 0c. P3R 黄金双栏舞台键盘极速交互（在顶栏按钮响应 egui Tab 焦点遍历之前优先拦截：↑↓ 选人 / Tab 切风 / Enter 应用）
+    let mut p3r_consumed_nav_key = false;
+    if state.active_tab == ThemeCenterTab::Flagship11 && !ui.ctx().wants_keyboard_input() {
+        let mut kb_up = false;
+        let mut kb_down = false;
+        let mut kb_tab = false;
+        let mut kb_enter = false;
+        ui.ctx().input_mut(|i| {
+            if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                kb_up = true;
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                kb_down = true;
+            } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+                kb_tab = true;
+            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                kb_enter = true;
+            }
+        });
+        let catalog_ref = assets.as_ref().and_then(|a| a.p3r_catalog);
+        if kb_up {
+            p3r_consumed_nav_key = true;
+            let next_idx = state.step_p3r_selected(-1);
+            trigger_p3r_stage_preview(
+                state,
+                catalog_ref,
+                next_idx,
+                state.p3r_style_filter,
+                elapsed,
+                &mut out,
+            );
+        } else if kb_down {
+            p3r_consumed_nav_key = true;
+            let next_idx = state.step_p3r_selected(1);
+            trigger_p3r_stage_preview(
+                state,
+                catalog_ref,
+                next_idx,
+                state.p3r_style_filter,
+                elapsed,
+                &mut out,
+            );
+        } else if kb_tab {
+            p3r_consumed_nav_key = true;
+            let next_style = state.toggle_p3r_style_filter();
+            trigger_p3r_stage_preview(
+                state,
+                catalog_ref,
+                state.p3r_selected_idx,
+                next_style,
+                elapsed,
+                &mut out,
+            );
+        } else if kb_enter {
+            p3r_consumed_nav_key = true;
+            trigger_p3r_stage_apply(
+                state,
+                catalog_ref,
+                state.p3r_selected_idx,
+                state.p3r_style_filter,
+                elapsed,
+                &mut out,
+            );
+        }
+    }
+
     // 1. 顶部清晰 4 分页导航栏
     render_top_four_tab_nav(ui, state, &tp, &eff_pal, elapsed, &mut out);
     ui.add_space(10.0);
@@ -1590,18 +1696,20 @@ pub fn render_theme_center(
                 ui.add_space(12.0);
             }
 
+            // 唯一的 P3R 18x4K 壁纸速切 · 主机级黄金双栏舞台（置于旗舰页核心焦点位，杜绝重复铺排）
+            render_p3r_gold_stage_section(ui, state, &tp, &mut assets, elapsed, &mut out);
+            ui.add_space(14.0);
+
             render_filter_and_search_bar(ui, state, &tp, elapsed);
             ui.add_space(12.0);
 
             render_flagship_gallery_grid(ui, state, &tp, &mut assets, elapsed, &mut out);
-            ui.add_space(14.0);
-            render_p3r_nine_sisters_gallery_section(ui, state, &tp, &mut assets, elapsed, &mut out);
         }
         ThemeCenterTab::OnlineStore => {
             render_online_store_tab(ui, state, &tp, &eff_pal, elapsed, &mut out);
         }
         ThemeCenterTab::FiveAxisWorkshop => {
-            render_five_axis_workshop_tab(ui, state, &tp, &eff_pal, &mut assets, elapsed, &mut out);
+            render_five_axis_workshop_tab(ui, state, &tp, &eff_pal, elapsed, &mut out);
         }
         ThemeCenterTab::PackageAndPr => {
             render_package_and_pr_tab(ui, state, &tp, &eff_pal, elapsed, &mut out);
@@ -1650,6 +1758,15 @@ pub fn render_theme_center(
         ui.scope(|ui| {
             ui.multiply_opacity(dock_t);
             render_live_preview_dock(ui, state, &tp, elapsed, &mut out);
+        });
+    }
+
+    // 防止 egui 内置 Tab/Arrow 焦点遍历在 P3R 快捷键被消费后顺手把焦点挂给按钮，保证连续按键（↑↓ -> Tab -> Enter）永不断链
+    if p3r_consumed_nav_key {
+        ui.ctx().memory_mut(|m| {
+            if let Some(fid) = m.focused() {
+                m.surrender_focus(fid);
+            }
         });
     }
 
@@ -2872,16 +2989,14 @@ fn render_store_theme_card(
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Tab 3: 五维深度工坊 (FiveAxisWorkshop) + v2.6.0 专属高定开关 & P3R 4K 壁纸速切
+// Tab 3: 五维深度工坊 (FiveAxisWorkshop) + v2.6.0 专属高定开关 & P3R 舞台直达
 // ═════════════════════════════════════════════════════════════════════════════
 
-#[allow(clippy::too_many_arguments)]
 fn render_five_axis_workshop_tab(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
     tp: &ThemePalette,
     eff_pal: &ThemePalette,
-    assets: &mut Option<ThemeCenterAssets<'_>>,
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
@@ -2893,61 +3008,47 @@ fn render_five_axis_workshop_tab(
     render_v26_exclusive_switches_card(ui, state, tp, eff_pal, elapsed, out);
     ui.add_space(12.0);
 
-    // 3. P3R 九姐妹独立主题（9 套全量实装 + 18x4K 双画风秒切）
-    render_p3r_nine_sisters_gallery_section(ui, state, tp, assets, elapsed, out);
-    ui.add_space(12.0);
-
-    // 4. P3R 九角色 18x4K 超清壁纸明细速切面板（P3R 主题自动展开，其他主题可主动点击展开）
-    let show_p3r = state.draft_theme == ThemeId::P3rReload || state.p3r_panel_force_open;
-    if show_p3r {
-        render_p3r_wallpaper_switcher_panel(ui, state, tp, assets, elapsed, out);
-    } else {
-        themed_sdf_section(
-            ui,
-            tp,
-            ThemeId::P3rReload.palette().accent_primary,
-            13,
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
-                let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
-                let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    ir.center(),
-                    14.5,
-                    IconKind::Sparkles,
+    // 3. P3R 18x4K 黄金双栏舞台单入口跳转条（唯一舞台收拢于「旗舰十一曜」，绝不重复铺排）
+    let p3r_accent = ThemeId::P3rReload.palette().accent_primary;
+    themed_sdf_section(ui, tp, p3r_accent, 13, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                15.0,
+                IconKind::Sparkles,
+                p3r_accent,
+                elapsed,
+            );
+            ui.label(bold_text(
+                "P3R 18x4K 壁纸速切",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "黄金双栏舞台 · 9 角色 x 双画风", p3r_accent);
+            ui.label(
+                RichText::new("已在「旗舰十一曜」顶部就位，支持上下键选人、Tab 切风与实时高清大舞台。")
+                    .size(scaled_px(type_scale::MICRO))
+                    .color(tp.text_secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::ChevronRight),
+                    "前往 P3R 18x4K 速切舞台",
                     p3r_accent,
+                    true,
                     elapsed,
-                );
-                ui.label(bold_text(
-                    "P3R 九角色 18x4K 超清壁纸速切",
-                    type_scale::BODY,
-                    tp.text_primary,
-                ));
-                ui.label(
-                    RichText::new("切换至「午夜电青 · P3R Reload」时自动展开，也可现在主动展开浏览与预选。")
-                        .size(scaled_px(type_scale::MICRO))
-                        .color(tp.text_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::Layers),
-                        "展开 P3R 壁纸速切面板",
-                        p3r_accent,
-                        false,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.p3r_panel_force_open = true;
-                    }
-                });
+                )
+                .clicked()
+                {
+                    state.active_tab = ThemeCenterTab::Flagship11;
+                }
             });
-            },
-        );
-    }
+        });
+    });
 }
 
 fn render_v26_exclusive_switches_card(
@@ -3147,434 +3248,6 @@ fn render_v26_exclusive_switches_card(
             overrides: clean,
         });
     }
-}
-
-fn render_p3r_wallpaper_switcher_panel(
-    ui: &mut Ui,
-    state: &mut ThemeCenterState,
-    tp: &ThemePalette,
-    assets: &mut Option<ThemeCenterAssets<'_>>,
-    elapsed: f32,
-    out: &mut ThemeCenterOutput,
-) {
-    let p3r_pal = ThemeId::P3rReload.palette();
-    let p3r_cyan = p3r_pal.accent_primary;
-    let p3r_crimson = p3r_pal.decor_seal;
-
-    themed_sdf_section(ui, tp, p3r_cyan, 15, |ui| {
-        // 顶栏：标题 + 画风切换 + 恢复默认
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
-            let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-            paint_icon(
-                ui.painter(),
-                ir.center(),
-                15.0,
-                IconKind::Sparkles,
-                p3r_cyan,
-                elapsed,
-            );
-            ui.label(bold_text(
-                "P3R 九角色 18x4K 超清壁纸速切",
-                type_scale::SUBTITLE,
-                tp.text_primary,
-            ));
-            semantic_badge(ui, tp, "斜切转场 · 按需懒加载", p3r_cyan);
-            if let Some(ref slug) = state.draft_overrides.p3r_wallpaper_slug {
-                semantic_badge(ui, tp, &format!("当前: {slug}"), p3r_crimson);
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if state.draft_theme != ThemeId::P3rReload
-                    && interactive_chip(ui, tp, "收起 P3R 壁纸速切面板", false, tp.text_secondary)
-                        .clicked()
-                {
-                    state.p3r_panel_force_open = false;
-                }
-                if state.draft_overrides.p3r_wallpaper_slug.is_some()
-                    && interactive_chip(ui, tp, "恢复默认背景", false, tp.semantic_warn).clicked()
-                {
-                    let mut next_ov = state.draft_overrides.clone();
-                    next_ov.p3r_wallpaper_slug = None;
-                    let clean = next_ov.sanitized();
-                    state.enter_preview(state.draft_theme, clean.clone());
-                    out.action = Some(ThemeCenterAction::Preview {
-                        theme: state.draft_theme,
-                        overrides: clean,
-                    });
-                }
-            });
-        });
-
-        ui.add_space(8.0);
-
-        // 画风切换胶囊
-        let catalog_entries: Vec<P3rWallpaperEntry> = assets
-            .as_ref()
-            .and_then(|a| a.p3r_catalog)
-            .map(|c| c.entries().to_vec())
-            .unwrap_or_default();
-        let allout_count = catalog_entries
-            .iter()
-            .filter(|e| e.style == P3rWallpaperStyle::AllOut)
-            .count();
-        let portrait_count = catalog_entries
-            .iter()
-            .filter(|e| e.style == P3rWallpaperStyle::Portrait)
-            .count();
-
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(7.0, 5.0);
-            let s2_lbl = if allout_count > 0 {
-                format!("16:9 总攻击风 ({allout_count})")
-            } else {
-                "16:9 总攻击风".to_string()
-            };
-            let s1_lbl = if portrait_count > 0 {
-                format!("负空间立绘风 ({portrait_count})")
-            } else {
-                "负空间立绘风".to_string()
-            };
-            if interactive_chip(
-                ui,
-                tp,
-                &s2_lbl,
-                state.p3r_style_filter == P3rWallpaperStyle::AllOut,
-                p3r_cyan,
-            )
-            .clicked()
-            {
-                state.p3r_style_filter = P3rWallpaperStyle::AllOut;
-            }
-            if interactive_chip(
-                ui,
-                tp,
-                &s1_lbl,
-                state.p3r_style_filter == P3rWallpaperStyle::Portrait,
-                p3r_crimson,
-            )
-            .clicked()
-            {
-                state.p3r_style_filter = P3rWallpaperStyle::Portrait;
-            }
-            if state.draft_theme != ThemeId::P3rReload {
-                if interactive_chip(ui, tp, "切换到 P3R Reload 主题试穿", false, p3r_cyan).clicked()
-                {
-                    let ov = state.draft_overrides.clone();
-                    state.enter_preview(ThemeId::P3rReload, ov.clone());
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                    out.action = Some(ThemeCenterAction::Preview {
-                        theme: ThemeId::P3rReload,
-                        overrides: ov,
-                    });
-                }
-            }
-        });
-
-        ui.add_space(10.0);
-
-        // 若本机尚未发现 4K 壁纸包：展示友好引导提示 + 一键前往商店按需下载，绝不报错
-        if catalog_entries.is_empty() {
-            Frame::NONE
-                .fill(palette::mix_color(tp.surface_2, p3r_cyan, 0.07, 224))
-                .stroke(Stroke::new(1.0_f32, palette::with_alpha(p3r_cyan, 155)))
-                .corner_radius(tp.chip_radius())
-                .inner_margin(Margin::same(12))
-                .show(ui, |ui| {
-                    ui.label(bold_text(
-                        "本机尚未安装 P3R 九角色 18 张 4K 超清壁纸包",
-                        type_scale::BODY,
-                        tp.text_primary,
-                    ));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("壁纸包体积约 76 MB，采用按需外置分发以保持主仓库轻量。下载解压至 %USERPROFILE%\\AgentSoulData\\wallpapers\\p3r-4k 后即可在此秒切 9 位 AI 角色双画风 4K 壁纸。")
-                            .size(scaled_px(type_scale::MICRO))
-                            .color(tp.text_secondary),
-                    );
-                    ui.add_space(7.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                        for spec in &P3R_CHARACTER_SPECS {
-                            let c = Color32::from_rgb(
-                                spec.accent_rgb[0],
-                                spec.accent_rgb[1],
-                                spec.accent_rgb[2],
-                            );
-                            semantic_badge(
-                                ui,
-                                tp,
-                                &format!("0{} {}", spec.order, spec.short_name_zh),
-                                c,
-                            );
-                        }
-                    });
-                    ui.add_space(9.0);
-                    if action_pill_button(
-                        ui,
-                        Some(IconKind::FederationMesh),
-                        "前往商店按需下载 4K 壁纸包",
-                        p3r_cyan,
-                        true,
-                        elapsed,
-                    )
-                    .clicked()
-                    {
-                        state.active_tab = ThemeCenterTab::OnlineStore;
-                        if !state.store_loaded && !state.store_busy {
-                            state.store_busy = true;
-                            out.action = Some(ThemeCenterAction::FetchThemeStore {
-                                force_refresh: false,
-                            });
-                        }
-                    }
-                });
-            return;
-        }
-
-        // 已发现本机壁纸：按选中画风展示 9 位角色卡片网格
-        let filtered: Vec<P3rWallpaperEntry> = catalog_entries
-            .into_iter()
-            .filter(|e| e.style == state.p3r_style_filter)
-            .collect();
-
-        if filtered.is_empty() {
-            ui.label(
-                RichText::new(format!(
-                    "当前画风「{}」下暂未扫描到壁纸文件，请切换另一画风查看。",
-                    state.p3r_style_filter.label_zh()
-                ))
-                .size(scaled_px(type_scale::CAPTION))
-                .color(tp.text_secondary),
-            );
-            return;
-        }
-
-        let avail_w = ui.available_width().max(300.0);
-        let cols = if avail_w >= 860.0 {
-            3usize
-        } else if avail_w >= 540.0 {
-            2usize
-        } else {
-            1usize
-        };
-        let gap = 10.0_f32;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(210.0);
-
-        for row in filtered.chunks(cols) {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for entry in row {
-                    ui.allocate_ui_with_layout(
-                        vec2(card_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            render_p3r_character_wallpaper_card(
-                                ui, state, entry, tp, card_w, assets, elapsed, out,
-                            );
-                        },
-                    );
-                }
-            });
-            ui.add_space(10.0);
-        }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_p3r_character_wallpaper_card(
-    ui: &mut Ui,
-    state: &mut ThemeCenterState,
-    entry: &P3rWallpaperEntry,
-    tp: &ThemePalette,
-    card_w: f32,
-    assets: &mut Option<ThemeCenterAssets<'_>>,
-    elapsed: f32,
-    out: &mut ThemeCenterOutput,
-) {
-    let char_accent = Color32::from_rgb(
-        entry.accent_rgb[0],
-        entry.accent_rgb[1],
-        entry.accent_rgb[2],
-    );
-    let selected = state
-        .draft_overrides
-        .p3r_wallpaper_slug
-        .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case(&entry.slug));
-
-    let slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE.inner_margin(Margin::same(9)).show(ui, |ui| {
-        let inner_w = (card_w - 18.0).max(180.0);
-        ui.set_width(inner_w);
-
-        let thumb_h = if entry.style == P3rWallpaperStyle::AllOut {
-            94.0_f32
-        } else {
-            156.0_f32
-        };
-        let (rect, resp) = ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::click());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        if ui.is_rect_visible(rect) {
-            let p = ui.painter();
-            let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 8 });
-            let card_bg = normalize_p3r_cast_id(entry.character_id)
-                .and_then(p3r_cast_palette)
-                .unwrap_or_else(|| ThemeId::P3rReload.palette())
-                .surface_0;
-            p.rect_filled(rect, cr, card_bg);
-
-            let thumb = assets.as_mut().and_then(|a| {
-                a.tex_cache
-                    .load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 360)
-            });
-            if let Some((tex_id, sz)) = thumb {
-                let rounding = if tp.use_chamfer { 2.0 } else { 8.0 };
-                if entry.style == P3rWallpaperStyle::Portrait {
-                    // 负空间立绘（2:3 竖图）：完整 contain 居中呈现，100% 保留人物头冠与发丝绝不裁头，
-                    // 两侧自然融入角色专属原画底色与轻量角色辉光
-                    let clipped = p.with_clip_rect(rect);
-                    paint_radial_glow(
-                        &clipped,
-                        pos2(rect.left() + rect.width() * 0.16, rect.center().y),
-                        62.0,
-                        char_accent,
-                        34,
-                    );
-                    paint_radial_glow(
-                        &clipped,
-                        pos2(rect.right() - rect.width() * 0.16, rect.center().y),
-                        62.0,
-                        char_accent,
-                        34,
-                    );
-                    let fit_rect = compute_contain_rect(rect, sz);
-                    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                    paint_rounded_image(&clipped, fit_rect, tex_id, full_uv, 0.0, Color32::WHITE);
-                } else {
-                    let uv = compute_cover_uv(rect, sz, 0.5, 0.42);
-                    paint_rounded_image(p, rect, tex_id, uv, rounding, Color32::WHITE);
-                }
-            } else {
-                let clipped = p.with_clip_rect(rect);
-                paint_radial_glow(
-                    &clipped,
-                    pos2(rect.left() + rect.width() * 0.3, rect.center().y),
-                    64.0,
-                    char_accent,
-                    70,
-                );
-                paint_icon(
-                    &clipped,
-                    rect.center(),
-                    28.0,
-                    IconKind::Sparkles,
-                    char_accent,
-                    elapsed,
-                );
-            }
-
-            // 战术斜切高光线 + 选中角标
-            let cut = 10.0_f32;
-            p.line_segment(
-                [
-                    pos2(rect.right() - cut, rect.top()),
-                    pos2(rect.right(), rect.top() + cut),
-                ],
-                Stroke::new(2.0_f32, char_accent),
-            );
-            p.rect_stroke(
-                rect,
-                cr,
-                Stroke::new(
-                    if selected { 1.8_f32 } else { 0.9_f32 },
-                    if selected {
-                        char_accent
-                    } else {
-                        palette::with_alpha(char_accent, 118)
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-        }
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(mono_meta(
-                format!("0{}", entry.character_order),
-                type_scale::MICRO,
-                char_accent,
-            ));
-            ui.label(bold_text(
-                entry.character_name_zh,
-                type_scale::CAPTION,
-                tp.text_primary,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if selected {
-                    semantic_badge(ui, tp, "已选中", char_accent);
-                } else if entry.file_size_bytes > 0 {
-                    ui.label(mono_meta(
-                        format!("{:.1} MB", entry.file_size_bytes as f64 / (1024.0 * 1024.0)),
-                        type_scale::MICRO,
-                        tp.text_muted,
-                    ));
-                }
-            });
-        });
-
-        if resp
-            .on_hover_text(format!(
-                "点击切换 4K 壁纸: {} ({})",
-                entry.character_name_zh, entry.slug
-            ))
-            .clicked()
-        {
-            let mut next_ov = state.draft_overrides.clone();
-            next_ov.p3r_wallpaper_slug = Some(entry.slug.clone());
-            if let Some(cast_id) = normalize_p3r_cast_id(entry.character_id) {
-                next_ov.p3r_cast_id = Some(cast_id.to_string());
-            }
-            next_ov.backdrop_mode = BackdropMode::Image;
-            let clean = next_ov.sanitized();
-            let target_theme = ThemeId::P3rReload;
-            state.enter_preview(target_theme, clean.clone());
-            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-            state.set_feedback(
-                format!(
-                    "已切换 P3R 4K 壁纸: {} ({})",
-                    entry.character_name_zh, entry.slug
-                ),
-                true,
-                elapsed,
-            );
-            out.action = Some(ThemeCenterAction::Preview {
-                theme: target_theme,
-                overrides: clean,
-            });
-        }
-    });
-
-    let card_rect = inner.response.rect;
-    let st = SdfSurfaceStyle::from_theme(
-        tp,
-        None,
-        Some(palette::mix_color(
-            tp.bg_card,
-            char_accent,
-            if selected { 0.11 } else { 0.03 },
-            238,
-        )),
-        Some(char_accent),
-        if selected { Some(char_accent) } else { None },
-        selected,
-        None,
-    );
-    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, card_rect, &st);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -4131,8 +3804,260 @@ fn find_p3r_wallpaper_for_cast<'a>(
         .or_else(|| cat.entries().iter().find(|e| matches_char(e)))
 }
 
-/// P3R Reload 九姐妹独立主题专属 3 列画廊（9 套完整原生色板，含白龙前辈 & 千问高调浅色模式自动切换 + 双画风 4K 壁纸联动）。
-fn render_p3r_nine_sisters_gallery_section(
+/// 严格按 P3R 角色 ID 与指定画风匹配本机 4K 壁纸条目（不做跨画风回退）。
+fn find_p3r_wallpaper_exact_style<'a>(
+    catalog: Option<&'a P3rWallpaperCatalog>,
+    cast_id: &str,
+    style: P3rWallpaperStyle,
+) -> Option<&'a P3rWallpaperEntry> {
+    let cat = catalog?;
+    cat.entries().iter().find(|e| {
+        e.style == style
+            && (e.character_id.eq_ignore_ascii_case(cast_id)
+                || (cast_id == "gpt" && e.character_id.eq_ignore_ascii_case("chatgpt"))
+                || normalize_p3r_cast_id(e.character_id) == Some(cast_id))
+    })
+}
+
+/// 将任意 P3R 角色标识解析为 `P3R_CAST_THEMES` 中的 `0..9` 下标。
+fn p3r_cast_index(cast_id: &str) -> Option<usize> {
+    let norm = normalize_p3r_cast_id(cast_id)?;
+    P3R_CAST_THEMES.iter().position(|s| s.id == norm)
+}
+
+/// 从 `ThemeOverrides`（优先 `p3r_cast_id`，其次 `p3r_wallpaper_slug` 前缀）推断 `0..9` 下标。
+fn p3r_cast_index_from_overrides(ov: &ThemeOverrides) -> Option<usize> {
+    if let Some(ref cid) = ov.p3r_cast_id {
+        if let Some(idx) = p3r_cast_index(cid) {
+            return Some(idx);
+        }
+    }
+    if let Some(ref slug) = ov.p3r_wallpaper_slug {
+        let prefix = slug.split('_').next().unwrap_or(slug.as_str());
+        if let Some(idx) = p3r_cast_index(prefix) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// 从 `p3r_wallpaper_slug` 后缀（`_s1` / `_s2`）推断画风。
+fn p3r_style_from_overrides(ov: &ThemeOverrides) -> Option<P3rWallpaperStyle> {
+    let slug = ov.p3r_wallpaper_slug.as_deref()?.trim().to_ascii_lowercase();
+    if slug.ends_with("_s1") {
+        Some(P3rWallpaperStyle::Portrait)
+    } else if slug.ends_with("_s2") {
+        Some(P3rWallpaperStyle::AllOut)
+    } else {
+        None
+    }
+}
+
+/// 返回九位 P3R 角色的主机级展示名与英文战术副标（零 Emoji、零易乱码符号）。
+fn p3r_cast_display_meta(spec: &P3rCastThemeSpec) -> (&'static str, &'static str) {
+    match spec.id {
+        "gemini" => ("Gemini 哈基米", "GEMINI // STAR"),
+        "deepseek" => ("DeepSeek 鲸禾", "DEEPSEEK // WHALE"),
+        "gpt" => ("ChatGPT 白龙前辈", "CHATGPT // JUSTICE"),
+        "claude" => ("Claude 小C", "CLAUDE // MAGICIAN"),
+        "kimi" => ("Kimi 月之暗面", "KIMI // MOONSHOT"),
+        "qwen" => ("Qwen 千问", "QWEN // PRIESTESS"),
+        "minimax" => ("MiniMax 海螺娘", "MINIMAX // EMPRESS"),
+        "grok" => ("Grok Ani", "GROK // FOOL"),
+        "glm" => ("GLM Z狐娘", "GLM // CHARIOT"),
+        _ => (spec.name_zh, spec.en),
+    }
+}
+
+/// 格式化单张壁纸文件体积为紧凑微标（如 `4.2M` 或 `4.2 MB`）。
+fn format_wallpaper_size(bytes: u64, compact: bool) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    if compact {
+        format!("{mb:.1}M")
+    } else {
+        format!("{mb:.1} MB")
+    }
+}
+
+/// 统一构造切换某位 P3R 角色 + 指定画风后的 `ThemeOverrides`。
+fn build_p3r_stage_overrides(
+    base: &ThemeOverrides,
+    spec: &P3rCastThemeSpec,
+    catalog: Option<&P3rWallpaperCatalog>,
+    style: P3rWallpaperStyle,
+) -> ThemeOverrides {
+    let mut next_ov = base.clone();
+    next_ov.p3r_cast_id = Some(spec.id.to_string());
+    next_ov.palette_theme_id = None;
+    if let Some(entry) = find_p3r_wallpaper_for_cast(catalog, spec.id, style) {
+        next_ov.p3r_wallpaper_slug = Some(entry.slug.clone());
+        next_ov.backdrop_mode = BackdropMode::Image;
+    } else {
+        next_ov.p3r_wallpaper_slug = None;
+    }
+    next_ov.sanitized()
+}
+
+/// 触发 P3R 黄金双栏舞台的实时试穿 + 280ms 对角线斜切转场。
+fn trigger_p3r_stage_preview(
+    state: &mut ThemeCenterState,
+    catalog: Option<&P3rWallpaperCatalog>,
+    idx: usize,
+    style: P3rWallpaperStyle,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let clamped = idx.min(P3R_CAST_THEMES.len() - 1);
+    state.p3r_selected_idx = clamped;
+    state.p3r_style_filter = style;
+    let spec = &P3R_CAST_THEMES[clamped];
+    let clean = build_p3r_stage_overrides(&state.draft_overrides, spec, catalog, style);
+    state.enter_preview(ThemeId::P3rReload, clean.clone());
+    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+    out.action = Some(ThemeCenterAction::Preview {
+        theme: ThemeId::P3rReload,
+        overrides: clean,
+    });
+}
+
+/// 触发 P3R 黄金双栏舞台的一键应用并持久化保存 + 280ms 斜切转场。
+fn trigger_p3r_stage_apply(
+    state: &mut ThemeCenterState,
+    catalog: Option<&P3rWallpaperCatalog>,
+    idx: usize,
+    style: P3rWallpaperStyle,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let clamped = idx.min(P3R_CAST_THEMES.len() - 1);
+    state.p3r_selected_idx = clamped;
+    state.p3r_style_filter = style;
+    let spec = &P3R_CAST_THEMES[clamped];
+    let (display_zh, _) = p3r_cast_display_meta(spec);
+    let clean = build_p3r_stage_overrides(&state.draft_overrides, spec, catalog, style);
+    state.draft_theme = ThemeId::P3rReload;
+    state.draft_overrides = clean;
+    let (saved_t, saved_ov) = state.commit_current();
+    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+    let style_zh = match style {
+        P3rWallpaperStyle::AllOut => "16:9 总攻击风",
+        P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
+    };
+    state.set_feedback(
+        format!("已设为当前壁纸：{} {} · {}", spec.num, display_zh, style_zh),
+        true,
+        elapsed,
+    );
+    out.action = Some(ThemeCenterAction::ApplyAndSave {
+        theme: saved_t,
+        overrides: saved_ov,
+    });
+}
+
+/// 在快捷键胶囊内用纯矢量绘出迷你上下方向小三角（视觉直观且 100% 规避 Unicode 箭头豆腐块）。
+fn paint_p3r_up_down_keycap(painter: &Painter, rect: Rect, color: Color32) {
+    let cx_up = rect.left() + rect.width() * 0.30;
+    let cx_dn = rect.left() + rect.width() * 0.72;
+    let cy = rect.center().y;
+    let half_w = 3.2_f32;
+    let half_h = 3.4_f32;
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx_up, cy - half_h),
+            pos2(cx_up - half_w, cy + half_h),
+            pos2(cx_up + half_w, cy + half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+    painter.add(Shape::convex_polygon(
+        vec![
+            pos2(cx_dn, cy + half_h),
+            pos2(cx_dn - half_w, cy - half_h),
+            pos2(cx_dn + half_w, cy - half_h),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// 绘出角色专属 P3R 丝网斜切海报渐变底（用于无本地 4K 包或解码首帧占位）。
+fn paint_p3r_stage_fallback_poster(
+    painter: &Painter,
+    rect: Rect,
+    spec: &P3rCastThemeSpec,
+    cast_pal: &ThemePalette,
+    ctx: &egui::Context,
+) {
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, cast_pal.surface_0);
+
+    let w = rect.width();
+    let h = rect.height();
+    let slant = h * 0.38;
+
+    // 右侧大斜切角色主题色域
+    clipped.add(Shape::convex_polygon(
+        vec![
+            pos2(rect.left() + w * 0.54, rect.top()),
+            pos2(rect.right(), rect.top()),
+            pos2(rect.right(), rect.bottom()),
+            pos2(rect.left() + w * 0.54 - slant, rect.bottom()),
+        ],
+        palette::with_alpha(
+            spec.accent_primary,
+            if cast_pal.is_light { 36 } else { 44 },
+        ),
+        Stroke::NONE,
+    ));
+
+    // 中锋绯红/印章斜切刃光带
+    clipped.add(Shape::convex_polygon(
+        vec![
+            pos2(rect.left() + w * 0.48, rect.top()),
+            pos2(rect.left() + w * 0.515, rect.top()),
+            pos2(rect.left() + w * 0.515 - slant, rect.bottom()),
+            pos2(rect.left() + w * 0.48 - slant, rect.bottom()),
+        ],
+        palette::with_alpha(spec.seal, 165),
+        Stroke::NONE,
+    ));
+
+    // 柔焦角色辉光
+    paint_radial_glow(
+        &clipped,
+        pos2(rect.left() + w * 0.24, rect.center().y),
+        (h * 0.42).max(80.0),
+        spec.accent_secondary,
+        if cast_pal.is_light { 42 } else { 58 },
+    );
+    paint_radial_glow(
+        &clipped,
+        pos2(rect.right() - w * 0.22, rect.top() + h * 0.34),
+        (h * 0.38).max(72.0),
+        spec.accent_primary,
+        if cast_pal.is_light { 36 } else { 50 },
+    );
+
+    // 左上角超大主机级编号水印
+    clipped.text(
+        pos2(rect.left() + 24.0, rect.top() + 18.0),
+        egui::Align2::LEFT_TOP,
+        spec.num,
+        FontId::new(64.0, bold_family_for(ctx)),
+        palette::with_alpha(spec.accent_primary, if cast_pal.is_light { 58 } else { 68 }),
+    );
+    clipped.text(
+        pos2(rect.left() + 28.0, rect.top() + 86.0),
+        egui::Align2::LEFT_TOP,
+        spec.arcana,
+        FontId::monospace(12.0),
+        palette::with_alpha(cast_pal.text_secondary, 185),
+    );
+}
+
+/// 方案 A · 主机级黄金双栏舞台：唯一的 P3R 18x4K 壁纸速切总控区（放置于 `Flagship11` 核心焦点位）。
+fn render_p3r_gold_stage_section(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
     tp: &ThemePalette,
@@ -4140,595 +4065,1212 @@ fn render_p3r_nine_sisters_gallery_section(
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
-    let p3r_pal = ThemeId::P3rReload.palette();
-    let p3r_cyan = p3r_pal.accent_primary;
-    let p3r_crimson = p3r_pal.decor_seal;
+    state.p3r_selected_idx = state.p3r_selected_idx.min(P3R_CAST_THEMES.len() - 1);
 
-    let catalog_owned: Option<Vec<P3rWallpaperEntry>> = assets
-        .as_ref()
-        .and_then(|a| a.p3r_catalog)
-        .map(|c| c.entries().to_vec());
-    let has_4k = catalog_owned.as_ref().is_some_and(|v| !v.is_empty());
+    let catalog_ref: Option<&P3rWallpaperCatalog> = assets.as_ref().and_then(|a| a.p3r_catalog);
+    let allout_count = catalog_ref
+        .map(|c| {
+            c.entries()
+                .iter()
+                .filter(|e| e.style == P3rWallpaperStyle::AllOut)
+                .count()
+        })
+        .unwrap_or(0);
+    let portrait_count = catalog_ref
+        .map(|c| {
+            c.entries()
+                .iter()
+                .filter(|e| e.style == P3rWallpaperStyle::Portrait)
+                .count()
+        })
+        .unwrap_or(0);
 
-    themed_sdf_section(ui, tp, p3r_cyan, 16, |ui| {
-        // 顶栏：标题 + 双画风秒切胶囊 + 还原默认 P3R
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-            paint_icon(
-                ui.painter(),
-                ir.center(),
-                16.0,
-                IconKind::Sparkles,
-                p3r_cyan,
-                elapsed,
-            );
-            ui.label(bold_text(
-                "P3R Reload 九姐妹独立主题 (9 套全量实装)",
-                type_scale::SUBTITLE,
-                tp.text_primary,
-            ));
-            semantic_badge(ui, tp, "7 深色 + 2 高调浅色", p3r_cyan);
-            semantic_badge(ui, tp, "WCAG AA/AAA", tp.semantic_ok);
-            if let Some(ref active_cast) = state.draft_overrides.p3r_cast_id {
-                if state.draft_theme == ThemeId::P3rReload {
-                    if let Some(spec) = p3r_cast_spec(active_cast) {
-                        semantic_badge(
-                            ui,
-                            tp,
-                            &format!("当前角色: {} {}", spec.num, spec.name_zh),
-                            spec.accent_primary,
-                        );
-                    }
-                }
-            }
+    let active_spec = &P3R_CAST_THEMES[state.p3r_selected_idx];
+    let p3r_base_pal = ThemeId::P3rReload.palette();
+    let stage_accent = if state.draft_theme == ThemeId::P3rReload {
+        active_spec.accent_primary
+    } else {
+        p3r_base_pal.accent_primary
+    };
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if state.draft_theme == ThemeId::P3rReload
-                    && state.draft_overrides.p3r_cast_id.is_some()
-                    && interactive_chip(ui, tp, "还原默认 P3R", false, tp.semantic_warn).clicked()
-                {
-                    let mut next_ov = state.draft_overrides.clone();
-                    next_ov.p3r_cast_id = None;
-                    next_ov.p3r_wallpaper_slug = None;
-                    let clean = next_ov.sanitized();
-                    state.enter_preview(ThemeId::P3rReload, clean.clone());
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                    out.action = Some(ThemeCenterAction::Preview {
-                        theme: ThemeId::P3rReload,
-                        overrides: clean,
-                    });
-                }
-                if !has_4k {
-                    if interactive_chip(
-                        ui,
-                        tp,
-                        "前往商店按需下载 4K 壁纸包",
-                        false,
-                        p3r_cyan,
-                    )
-                    .clicked()
-                    {
-                        state.active_tab = ThemeCenterTab::OnlineStore;
-                        if !state.store_loaded && !state.store_busy {
-                            state.store_busy = true;
-                            out.action = Some(ThemeCenterAction::FetchThemeStore {
-                                force_refresh: false,
-                            });
-                        }
-                    }
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(7.0, 5.0);
-            ui.label(
-                RichText::new("点选任意一位 AI 娘立刻全站变身专属色板（白龙前辈 / 千问自动切高调浅色模式）并联动匹配 4K 超清壁纸与对角线斜切转场。")
-                    .size(scaled_px(type_scale::MICRO))
-                    .color(tp.text_secondary),
-            );
-        });
-
-        ui.add_space(8.0);
-        // Style 2 总攻击 16:9 / Style 1 负空间立绘双画风秒切胶囊
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(7.0, 5.0);
-            if interactive_chip(
-                ui,
-                tp,
-                "Style 2 总攻击 16:9",
-                state.p3r_style_filter == P3rWallpaperStyle::AllOut,
-                p3r_cyan,
-            )
-            .on_hover_text("优先匹配 16:9 总攻击终结技画风 4K 壁纸")
-            .clicked()
-            {
-                state.p3r_style_filter = P3rWallpaperStyle::AllOut;
-                // 若当前已选中某位 P3R 角色，立即同步切换该角色的 Style 2 4K 壁纸
-                if state.draft_theme == ThemeId::P3rReload {
-                    if let Some(ref cid) = state.draft_overrides.p3r_cast_id.clone() {
-                        let cat = assets.as_ref().and_then(|a| a.p3r_catalog);
-                        if let Some(entry) =
-                            find_p3r_wallpaper_for_cast(cat, cid, P3rWallpaperStyle::AllOut)
-                        {
-                            let mut next_ov = state.draft_overrides.clone();
-                            next_ov.p3r_wallpaper_slug = Some(entry.slug.clone());
-                            next_ov.backdrop_mode = BackdropMode::Image;
-                            let clean = next_ov.sanitized();
-                            state.enter_preview(ThemeId::P3rReload, clean.clone());
-                            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                            out.action = Some(ThemeCenterAction::Preview {
-                                theme: ThemeId::P3rReload,
-                                overrides: clean,
-                            });
-                        }
-                    }
-                }
-            }
-            if interactive_chip(
-                ui,
-                tp,
-                "Style 1 负空间立绘",
-                state.p3r_style_filter == P3rWallpaperStyle::Portrait,
-                p3r_crimson,
-            )
-            .on_hover_text("优先匹配负空间立绘丝网海报画风 4K 壁纸")
-            .clicked()
-            {
-                state.p3r_style_filter = P3rWallpaperStyle::Portrait;
-                if state.draft_theme == ThemeId::P3rReload {
-                    if let Some(ref cid) = state.draft_overrides.p3r_cast_id.clone() {
-                        let cat = assets.as_ref().and_then(|a| a.p3r_catalog);
-                        if let Some(entry) =
-                            find_p3r_wallpaper_for_cast(cat, cid, P3rWallpaperStyle::Portrait)
-                        {
-                            let mut next_ov = state.draft_overrides.clone();
-                            next_ov.p3r_wallpaper_slug = Some(entry.slug.clone());
-                            next_ov.backdrop_mode = BackdropMode::Image;
-                            let clean = next_ov.sanitized();
-                            state.enter_preview(ThemeId::P3rReload, clean.clone());
-                            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                            out.action = Some(ThemeCenterAction::Preview {
-                                theme: ThemeId::P3rReload,
-                                overrides: clean,
-                            });
-                        }
-                    }
-                }
-            }
-        });
+    themed_sdf_section(ui, tp, stage_accent, 14, |ui| {
+        // 2. 顶部战术控制条（标题 + 当前生效胶囊 + 双风分段胶囊 + 轻操作钮）
+        render_p3r_stage_top_bar(
+            ui,
+            state,
+            tp,
+            catalog_ref,
+            allout_count,
+            portrait_count,
+            elapsed,
+            out,
+        );
 
         ui.add_space(10.0);
 
-        // 3 列九姐妹独立主题画廊网格
-        let avail_w = ui.available_width().max(300.0);
-        let cols = if avail_w >= 920.0 {
-            3usize
-        } else if avail_w >= 560.0 {
-            2usize
-        } else {
-            1usize
-        };
-        let gap = 12.0_f32;
-        let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(230.0);
+        // 3. 主体黄金双栏舞台（宽屏 >= 820px：左 28% 紧凑九人列 + 右 72% 实时高清大舞台，定高 504px 零滚屏；窄屏自动退让堆叠）
+        let avail_w = ui.available_width().max(320.0);
+        let side_by_side = avail_w >= 820.0;
+        const STAGE_H: f32 = 504.0;
 
-        for row in P3R_CAST_THEMES.chunks(cols) {
+        if side_by_side {
+            let gap = 12.0_f32;
+            let left_w = (avail_w * 0.28).clamp(240.0, 280.0);
+            let right_w = (avail_w - left_w - gap).max(360.0);
+
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for spec in row {
-                    ui.allocate_ui_with_layout(
-                        vec2(card_w, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            render_p3r_cast_theme_card(
-                                ui, state, spec, card_w, assets, elapsed, out,
-                            );
-                        },
-                    );
-                }
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, STAGE_H),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_p3r_cast_list_column(
+                            ui, state, tp, assets, left_w, STAGE_H, elapsed, out,
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, STAGE_H),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        render_p3r_live_stage_preview(
+                            ui, state, tp, assets, right_w, STAGE_H, elapsed, out,
+                        );
+                    },
+                );
             });
-            ui.add_space(12.0);
+        } else {
+            // 窄屏响应式自动退让：上方实时大舞台 + 下方 3 列九角色紧凑选择栏，零横向裁切
+            let narrow_stage_h = 440.0_f32;
+            render_p3r_live_stage_preview(
+                ui,
+                state,
+                tp,
+                assets,
+                avail_w,
+                narrow_stage_h,
+                elapsed,
+                out,
+            );
+            ui.add_space(10.0);
+            render_p3r_cast_grid_compact(ui, state, tp, assets, avail_w, elapsed, out);
         }
     });
 }
 
+/// 顶部战术控制条：标题、生效状态胶囊、一体化双风分段胶囊与快捷轻钮。
 #[allow(clippy::too_many_arguments)]
-fn render_p3r_cast_theme_card(
+fn render_p3r_stage_top_bar(
     ui: &mut Ui,
     state: &mut ThemeCenterState,
-    spec: &P3rCastThemeSpec,
-    card_w: f32,
-    assets: &mut Option<ThemeCenterAssets<'_>>,
+    tp: &ThemePalette,
+    catalog: Option<&P3rWallpaperCatalog>,
+    allout_count: usize,
+    portrait_count: usize,
     elapsed: f32,
     out: &mut ThemeCenterOutput,
 ) {
-    let cast_pal = p3r_cast_palette(spec.id).unwrap_or_else(|| ThemeId::P3rReload.palette());
-    let is_persisted_cast = state.persisted_theme == ThemeId::P3rReload
-        && state
-            .persisted_overrides
-            .p3r_cast_id
-            .as_deref()
-            .is_some_and(|c| c == spec.id);
-    let is_draft_cast = state.draft_theme == ThemeId::P3rReload
-        && state
-            .draft_overrides
-            .p3r_cast_id
-            .as_deref()
-            .is_some_and(|c| c == spec.id);
-    let is_preview_target = state.is_previewing() && is_draft_cast;
-    let is_active_now = !state.is_previewing() && is_persisted_cast;
-    let is_highlighted = is_preview_target || is_active_now;
+    let p3r_pal = ThemeId::P3rReload.palette();
+    let p3r_cyan = p3r_pal.accent_primary;
+    let p3r_crimson = p3r_pal.decor_seal;
 
-    let matched_wp: Option<P3rWallpaperEntry> = assets
-        .as_ref()
-        .and_then(|a| a.p3r_catalog)
-        .and_then(|cat| find_p3r_wallpaper_for_cast(Some(cat), spec.id, state.p3r_style_filter))
-        .cloned();
-    let ratio = wcag_contrast_ratio(cast_pal.text_primary, cast_pal.surface_1);
+    let selected_spec = &P3R_CAST_THEMES[state.p3r_selected_idx];
+    let (sel_name_zh, _) = p3r_cast_display_meta(selected_spec);
+    let active_style_short = match state.p3r_style_filter {
+        P3rWallpaperStyle::AllOut => "16:9 总攻击风",
+        P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
+    };
 
-    let card_slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE.inner_margin(Margin::same(11)).show(ui, |ui| {
-        let inner_w = (card_w - 22.0).max(200.0);
-        ui.set_width(inner_w);
-
-        // 1. 4K 专属缩略图（自动匹配当前 Style 2 总攻击 / Style 1 负空间立绘，缺图时绘制高定 P3R 斜切海报封面）
-        let is_portrait_style = matched_wp
-            .as_ref()
-            .map(|e| e.style == P3rWallpaperStyle::Portrait)
-            .unwrap_or(state.p3r_style_filter == P3rWallpaperStyle::Portrait);
-        let thumb_h = if is_portrait_style {
-            156.0_f32
-        } else {
-            98.0_f32
-        };
-        let (thumb_rect, thumb_resp) =
-            ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::click());
-        if thumb_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if ui.is_rect_visible(thumb_rect) {
-            let p = ui.painter();
-            let clipped = p.with_clip_rect(thumb_rect);
-            let cr = CornerRadius::same(2);
-            clipped.rect_filled(thumb_rect, cr, cast_pal.surface_0);
-
-            let tex = matched_wp.as_ref().and_then(|entry| {
-                assets
-                    .as_mut()
-                    .and_then(|a| a.tex_cache.load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 360))
-            });
-            if let Some((tex_id, sz)) = tex {
-                if is_portrait_style {
-                    // 负空间立绘（2:3 竖图）：完整 contain 居中绘制，绝不裁头，两侧融入角色专属底色与轻辉光
-                    paint_radial_glow(
-                        &clipped,
-                        pos2(thumb_rect.left() + thumb_rect.width() * 0.16, thumb_rect.center().y),
-                        58.0,
-                        spec.accent_primary,
-                        if cast_pal.is_light { 26 } else { 38 },
-                    );
-                    paint_radial_glow(
-                        &clipped,
-                        pos2(thumb_rect.right() - thumb_rect.width() * 0.16, thumb_rect.center().y),
-                        58.0,
-                        spec.accent_secondary,
-                        if cast_pal.is_light { 22 } else { 32 },
-                    );
-                    let fit_rect = compute_contain_rect(thumb_rect, sz);
-                    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                    paint_rounded_image(&clipped, fit_rect, tex_id, full_uv, 0.0, Color32::WHITE);
-                } else {
-                    let uv = compute_cover_uv(thumb_rect, sz, 0.5, 0.42);
-                    paint_rounded_image(&clipped, thumb_rect, tex_id, uv, 2.0, Color32::WHITE);
-                }
-                // 左下轻量梯度遮罩确保序号与英文可读
-                let strip = Rect::from_min_max(
-                    pos2(thumb_rect.left(), thumb_rect.bottom() - 24.0),
-                    thumb_rect.right_bottom(),
-                );
-                clipped.rect_filled(
-                    strip,
-                    CornerRadius::ZERO,
-                    palette::with_alpha(cast_pal.surface_0, if cast_pal.is_light { 190 } else { 175 }),
-                );
+    let (status_label, status_col) = if state.draft_theme == ThemeId::P3rReload {
+        if let Some(ref cid) = state.draft_overrides.p3r_cast_id {
+            if let Some(spec) = p3r_cast_spec(cid) {
+                let (nm, _) = p3r_cast_display_meta(spec);
+                let style_txt = p3r_style_from_overrides(&state.draft_overrides)
+                    .map(|st| match st {
+                        P3rWallpaperStyle::AllOut => "16:9 总攻击风",
+                        P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
+                    })
+                    .unwrap_or(active_style_short);
+                (
+                    format!("当前生效：{} {} · {}", spec.num, nm, style_txt),
+                    spec.accent_primary,
+                )
             } else {
-                // 高定 P3R 丝网斜切矢量海报封面（未下载 4K 扩展包时依然惊艳）
-                let slant = thumb_rect.height() * 0.42;
-                let slash_poly = vec![
-                    pos2(thumb_rect.left() + thumb_rect.width() * 0.56, thumb_rect.top()),
-                    pos2(thumb_rect.right(), thumb_rect.top()),
-                    pos2(thumb_rect.right(), thumb_rect.bottom()),
-                    pos2(
-                        thumb_rect.left() + thumb_rect.width() * 0.56 - slant,
-                        thumb_rect.bottom(),
-                    ),
-                ];
-                clipped.add(Shape::convex_polygon(
-                    slash_poly,
-                    palette::with_alpha(
-                        spec.accent_primary,
-                        if cast_pal.is_light { 42 } else { 58 },
-                    ),
-                    Stroke::NONE,
-                ));
-                let seal_band = vec![
-                    pos2(thumb_rect.left() + thumb_rect.width() * 0.50, thumb_rect.top()),
-                    pos2(thumb_rect.left() + thumb_rect.width() * 0.54, thumb_rect.top()),
-                    pos2(
-                        thumb_rect.left() + thumb_rect.width() * 0.54 - slant,
-                        thumb_rect.bottom(),
-                    ),
-                    pos2(
-                        thumb_rect.left() + thumb_rect.width() * 0.50 - slant,
-                        thumb_rect.bottom(),
-                    ),
-                ];
-                clipped.add(Shape::convex_polygon(
-                    seal_band,
-                    palette::with_alpha(spec.seal, 185),
-                    Stroke::NONE,
-                ));
-                paint_radial_glow(
-                    &clipped,
-                    pos2(thumb_rect.left() + 42.0, thumb_rect.center().y),
-                    56.0,
-                    spec.accent_secondary,
-                    if cast_pal.is_light { 44 } else { 62 },
-                );
-                clipped.text(
-                    pos2(thumb_rect.left() + 14.0, thumb_rect.top() + 14.0),
-                    egui::Align2::LEFT_TOP,
-                    spec.num,
-                    FontId::new(26.0, bold_family_for(ui.ctx())),
-                    palette::with_alpha(cast_pal.accent_primary, 220),
-                );
-                clipped.text(
-                    pos2(thumb_rect.left() + 14.0, thumb_rect.top() + 46.0),
-                    egui::Align2::LEFT_TOP,
-                    spec.en,
-                    FontId::monospace(12.5),
-                    cast_pal.text_secondary,
-                );
+                (
+                    format!("当前生效：P3R 默认 · {active_style_short}"),
+                    p3r_cyan,
+                )
             }
-
-            // 右上斜切战术边线 + 左下编号角标
-            clipped.line_segment(
-                [
-                    pos2(thumb_rect.right() - 12.0, thumb_rect.top()),
-                    pos2(thumb_rect.right(), thumb_rect.top() + 12.0),
-                ],
-                Stroke::new(2.2_f32, spec.seal),
-            );
-            clipped.text(
-                pos2(thumb_rect.left() + 8.0, thumb_rect.bottom() - 18.0),
-                egui::Align2::LEFT_TOP,
-                spec.arcana,
-                FontId::monospace(11.0),
-                cast_pal.text_primary,
-            );
-            clipped.rect_stroke(
-                thumb_rect,
-                cr,
-                Stroke::new(
-                    if is_highlighted { 1.8_f32 } else { 1.0_f32 },
-                    if is_highlighted {
-                        cast_pal.accent_primary
-                    } else {
-                        palette::with_alpha(cast_pal.accent_primary, 130)
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-        }
-
-        // 点击缩略图快捷触发实时试穿 + 斜切转场
-        if thumb_resp
-            .on_hover_text(format!(
-                "点击实时试穿 {} {} · {}",
-                spec.num, spec.name_zh, spec.title_zh
-            ))
-            .clicked()
-        {
-            let mut next_ov = state.draft_overrides.clone();
-            next_ov.p3r_cast_id = Some(spec.id.to_string());
-            next_ov.palette_theme_id = None;
-            if let Some(ref wp) = matched_wp {
-                next_ov.p3r_wallpaper_slug = Some(wp.slug.clone());
-                next_ov.backdrop_mode = BackdropMode::Image;
-            }
-            let clean = next_ov.sanitized();
-            state.enter_preview(ThemeId::P3rReload, clean.clone());
-            state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-            out.action = Some(ThemeCenterAction::Preview {
-                theme: ThemeId::P3rReload,
-                overrides: clean,
-            });
-        }
-
-        ui.add_space(8.0);
-
-        // 2. 角色编号 + 中文名 + 深色/浅色标签
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-            ui.label(mono_meta(spec.num, type_scale::MICRO, cast_pal.accent_primary));
-            ui.label(
-                RichText::new(format!("{} · {}", spec.name_zh, spec.title_zh))
-                    .font(FontId::new(
-                        type_scale::CAPTION + 0.5,
-                        bold_family_for(ui.ctx()),
-                    ))
-                    .color(cast_pal.text_primary),
-            );
-            semantic_badge(
-                ui,
-                &cast_pal,
-                if spec.is_light { "浅色高调" } else { "深色战术" },
-                if spec.is_light {
-                    cast_pal.accent_primary
-                } else {
-                    cast_pal.accent_secondary
-                },
-            );
-        });
-
-        ui.add_space(3.0);
-        ui.label(
-            RichText::new(spec.tagline)
-                .size(type_scale::MICRO)
-                .color(cast_pal.text_secondary),
-        );
-
-        ui.add_space(7.0);
-
-        // 3. 5 色专属色带 + 对比度读数
-        ui.horizontal(|ui| {
-            let swatches = [
-                spec.surface_0,
-                spec.surface_1,
-                spec.accent_primary,
-                spec.accent_secondary,
-                spec.seal,
-            ];
-            for col in swatches {
-                let (sr, _) = ui.allocate_exact_size(vec2(18.0, 10.0), Sense::hover());
-                ui.painter().rect_filled(sr, CornerRadius::same(1), col);
-                ui.painter().rect_stroke(
-                    sr,
-                    CornerRadius::same(1),
-                    Stroke::new(0.75_f32, palette::with_alpha(cast_pal.text_primary, 84)),
-                    StrokeKind::Inside,
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(mono_meta(
-                    format!("{ratio:.1}:1"),
-                    type_scale::MICRO,
-                    cast_pal.semantic_ok,
-                ));
-            });
-        });
-
-        ui.add_space(8.0);
-        let sep_y = ui.cursor().top();
-        paint_fading_hairline(
-            ui.painter(),
-            ui.max_rect().left(),
-            ui.max_rect().right(),
-            sep_y,
-            0.8,
-            palette::with_alpha(cast_pal.hairline, 175),
-        );
-        ui.add_space(7.0);
-
-        // 4. 操作按钮：实时试穿 + 一键换装 / 立即应用
-        ui.horizontal(|ui| {
-            if action_pill_button(
-                ui,
-                Some(IconKind::EyeDejaVu),
-                if is_preview_target { "试穿中" } else { "实时试穿" },
-                cast_pal.accent_secondary,
-                is_preview_target,
-                elapsed,
+        } else {
+            (
+                format!("当前生效：P3R 默认 · {active_style_short}"),
+                p3r_cyan,
             )
-            .clicked()
+        }
+    } else {
+        (
+            format!(
+                "舞台聚焦：{} {} · {}",
+                selected_spec.num, sel_name_zh, active_style_short
+            ),
+            selected_spec.accent_primary,
+        )
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
+        paint_icon(
+            ui.painter(),
+            ir.center(),
+            15.5,
+            IconKind::Sparkles,
+            selected_spec.accent_primary,
+            elapsed,
+        );
+        ui.label(bold_text(
+            "P3R 18x4K 壁纸速切",
+            type_scale::SUBTITLE,
+            tp.text_primary,
+        ));
+        semantic_badge(ui, tp, &status_label, status_col);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+
+            // 轻钮 3：还原默认
+            if interactive_chip(ui, tp, "还原默认", false, tp.semantic_warn)
+                .on_hover_text("清除 P3R 角色定制色板与壁纸，恢复默认 P3R Reload 配置")
+                .clicked()
             {
                 let mut next_ov = state.draft_overrides.clone();
-                next_ov.p3r_cast_id = Some(spec.id.to_string());
-                next_ov.palette_theme_id = None;
-                if let Some(ref wp) = matched_wp {
-                    next_ov.p3r_wallpaper_slug = Some(wp.slug.clone());
-                    next_ov.backdrop_mode = BackdropMode::Image;
-                }
+                next_ov.p3r_cast_id = None;
+                next_ov.p3r_wallpaper_slug = None;
                 let clean = next_ov.sanitized();
                 state.enter_preview(ThemeId::P3rReload, clean.clone());
                 state.p3r_slash_wipe_until = Some(elapsed + 0.28);
+                state.set_feedback("已还原 P3R 默认配色与默认背景", true, elapsed);
                 out.action = Some(ThemeCenterAction::Preview {
                     theme: ThemeId::P3rReload,
                     overrides: clean,
                 });
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let apply_lbl = if is_active_now {
-                    "当前生效"
-                } else {
-                    "一键换装"
-                };
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::Check),
-                    apply_lbl,
-                    cast_pal.accent_primary,
-                    !is_active_now,
-                    elapsed,
-                )
-                .on_hover_text(format!(
-                    "立即换装 {} {}（完整色板 + 匹配 4K 壁纸 + 斜切转场并保存）",
-                    spec.num, spec.name_zh
-                ))
+            // 轻钮 2：随机
+            if interactive_chip(ui, tp, "随机", false, selected_spec.accent_secondary)
+                .on_hover_text("随机抽取另一位 P3R 角色并秒切主题色板与 4K 壁纸")
                 .clicked()
-                {
-                    let mut next_ov = state.draft_overrides.clone();
-                    next_ov.p3r_cast_id = Some(spec.id.to_string());
-                    next_ov.palette_theme_id = None;
-                    if let Some(ref wp) = matched_wp {
-                        next_ov.p3r_wallpaper_slug = Some(wp.slug.clone());
-                        next_ov.backdrop_mode = BackdropMode::Image;
-                    }
-                    state.draft_theme = ThemeId::P3rReload;
-                    state.draft_overrides = next_ov.sanitized();
-                    let (saved_t, saved_ov) = state.commit_current();
-                    state.p3r_slash_wipe_until = Some(elapsed + 0.28);
-                    state.set_feedback(
-                        format!(
-                            "已一键换装 {} {} · {}",
-                            spec.num, spec.name_zh, spec.title_zh
-                        ),
-                        true,
-                        elapsed,
-                    );
-                    out.action = Some(ThemeCenterAction::ApplyAndSave {
-                        theme: saved_t,
-                        overrides: saved_ov,
-                    });
+            {
+                let seed = ((elapsed * 1000.0) as usize)
+                    .wrapping_mul(2654435761)
+                    ^ (state.p3r_selected_idx.wrapping_mul(17) + 5);
+                let mut next_idx = seed % P3R_CAST_THEMES.len();
+                if next_idx == state.p3r_selected_idx {
+                    next_idx = (next_idx + 1) % P3R_CAST_THEMES.len();
                 }
-            });
+                trigger_p3r_stage_preview(
+                    state,
+                    catalog,
+                    next_idx,
+                    state.p3r_style_filter,
+                    elapsed,
+                    out,
+                );
+            }
+
+            // 轻钮 1：切换同角色双风
+            if interactive_chip(ui, tp, "切换同角色双风", false, p3r_cyan)
+                .on_hover_text("保持当前角色不变，在 16:9 总攻击风与 2:3 负空间立绘间秒切 (Tab)")
+                .clicked()
+            {
+                let next_style = state.toggle_p3r_style_filter();
+                trigger_p3r_stage_preview(
+                    state,
+                    catalog,
+                    state.p3r_selected_idx,
+                    next_style,
+                    elapsed,
+                    out,
+                );
+            }
+
+            // 一体化双风分段胶囊：`16:9 总攻击风 (N)` | `2:3 负空间立绘 (N)`
+            Frame::NONE
+                .fill(palette::with_alpha(tp.surface_0, if tp.is_light { 235 } else { 220 }))
+                .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 210)))
+                .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }))
+                .inner_margin(Margin::symmetric(3, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let portrait_lbl = format!("2:3 负空间立绘 ({portrait_count})");
+                        let allout_lbl = format!("16:9 总攻击风 ({allout_count})");
+                        // 注：外层为 right_to_left，内部显式 left_to_right 保证左 16:9 | 右 2:3 固定顺序
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if interactive_chip(
+                                ui,
+                                tp,
+                                &allout_lbl,
+                                state.p3r_style_filter == P3rWallpaperStyle::AllOut,
+                                p3r_cyan,
+                            )
+                            .on_hover_text("切换至 16:9 总攻击终结技画风 4K 壁纸")
+                            .clicked()
+                            {
+                                trigger_p3r_stage_preview(
+                                    state,
+                                    catalog,
+                                    state.p3r_selected_idx,
+                                    P3rWallpaperStyle::AllOut,
+                                    elapsed,
+                                    out,
+                                );
+                            }
+                            if interactive_chip(
+                                ui,
+                                tp,
+                                &portrait_lbl,
+                                state.p3r_style_filter == P3rWallpaperStyle::Portrait,
+                                p3r_crimson,
+                            )
+                            .on_hover_text("切换至 2:3 负空间全身立绘 4K 壁纸")
+                            .clicked()
+                            {
+                                trigger_p3r_stage_preview(
+                                    state,
+                                    catalog,
+                                    state.p3r_selected_idx,
+                                    P3rWallpaperStyle::Portrait,
+                                    elapsed,
+                                    out,
+                                );
+                            }
+                        });
+                    });
+                });
         });
     });
+}
 
-    let card_rect = inner.response.rect;
-    let hover_pos = ui
-        .ctx()
-        .input(|i| i.pointer.hover_pos())
-        .filter(|&m| card_rect.expand(36.0).contains(m));
-    let mut card_st = SdfSurfaceStyle::from_theme(
-        &cast_pal,
-        None,
-        Some(palette::mix_color(
-            cast_pal.bg_card,
-            cast_pal.accent_primary,
-            if is_highlighted { 0.09 } else { 0.03 },
-            246,
-        )),
-        Some(cast_pal.accent_primary),
-        if is_highlighted {
-            Some(cast_pal.accent_primary)
-        } else {
-            None
-        },
-        is_highlighted || hover_pos.is_some(),
-        hover_pos,
-    );
-    if is_highlighted {
-        card_st.border_width = card_st.border_width.max(1.5);
-        card_st.border_color = palette::with_alpha(cast_pal.accent_primary, 232);
+/// 左侧 28%（240..280px）九角色紧凑战术列表：9 行一屏完整展示，零垂直滚屏。
+#[allow(clippy::too_many_arguments)]
+fn render_p3r_cast_list_column(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    assets: &mut Option<ThemeCenterAssets<'_>>,
+    col_w: f32,
+    total_h: f32,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let inner_pad = 6.0_f32;
+    let list_w = (col_w - inner_pad * 2.0).max(200.0);
+    // 9 行 + 8 处 5.5px 间距 + 上下 6px 内边距 = 9 * 49.7 + 44 + 12 ≈ 503.3px，精准齐平 504px 大舞台
+    let row_gap = 5.5_f32;
+    let row_h = ((total_h - inner_pad * 2.0 - row_gap * 8.0) / 9.0).clamp(46.0, 50.0);
+
+    Frame::NONE
+        .fill(palette::with_alpha(
+            tp.surface_1,
+            if tp.is_light { 232 } else { 205 },
+        ))
+        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 195)))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 10 }))
+        .inner_margin(Margin::same(inner_pad as i8))
+        .show(ui, |ui| {
+            ui.set_width(list_w);
+            ui.set_min_height((total_h - inner_pad * 2.0).max(400.0));
+            ui.spacing_mut().item_spacing.y = row_gap;
+
+            for (idx, spec) in P3R_CAST_THEMES.iter().enumerate() {
+                render_p3r_cast_list_row(
+                    ui, state, tp, assets, idx, spec, list_w, row_h, elapsed, out,
+                );
+            }
+        });
+}
+
+/// 窄屏退让时底部 3 列紧凑角色网格（保证 9 角色依然紧凑易点、无横向裁切）。
+#[allow(clippy::too_many_arguments)]
+fn render_p3r_cast_grid_compact(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    assets: &mut Option<ThemeCenterAssets<'_>>,
+    avail_w: f32,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let cols = if avail_w >= 640.0 {
+        3usize
+    } else if avail_w >= 430.0 {
+        2usize
+    } else {
+        1usize
+    };
+    let gap = 8.0_f32;
+    let cell_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(180.0);
+    let row_h = 48.0_f32;
+
+    for (row_idx, chunk) in P3R_CAST_THEMES.chunks(cols).enumerate() {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (c, spec) in chunk.iter().enumerate() {
+                let idx = row_idx * cols + c;
+                render_p3r_cast_list_row(
+                    ui, state, tp, assets, idx, spec, cell_w, row_h, elapsed, out,
+                );
+            }
+        });
+        ui.add_space(6.0);
     }
-    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), card_slot, card_rect, &card_st);
-    let clipped = ui.painter().with_clip_rect(card_rect);
-    crate::soul_gfx::stage_widgets::paint_card_theme_ornament(&clipped, card_rect, &cast_pal, elapsed);
+}
+
+/// 单条紧凑战术角色行（46..50px 定高）：左侧 3.5px 竖色标 + 序号 + 迷你方角缩略图 + 中英双行 + 右侧大小/生效中/浅色极性点。
+#[allow(clippy::too_many_arguments)]
+fn render_p3r_cast_list_row(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    assets: &mut Option<ThemeCenterAssets<'_>>,
+    idx: usize,
+    spec: &P3rCastThemeSpec,
+    row_w: f32,
+    row_h: f32,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let is_selected = idx == state.p3r_selected_idx;
+    let is_applied = state.draft_theme == ThemeId::P3rReload
+        && state
+            .draft_overrides
+            .p3r_cast_id
+            .as_deref()
+            .is_some_and(|c| c == spec.id);
+
+    let matched_wp: Option<P3rWallpaperEntry> = assets
+        .as_ref()
+        .and_then(|a| a.p3r_catalog)
+        .and_then(|cat| find_p3r_wallpaper_for_cast(Some(cat), spec.id, state.p3r_style_filter))
+        .cloned();
+
+    let (row_rect, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(row_rect) {
+        let p = ui.painter();
+        let clipped = p.with_clip_rect(row_rect);
+        let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 7 });
+
+        // 行底色与选中辉光
+        let bg = if is_selected {
+            palette::mix_color(
+                tp.surface_2,
+                spec.accent_primary,
+                if tp.is_light { 0.14 } else { 0.21 },
+                244,
+            )
+        } else if resp.hovered() {
+            palette::mix_color(
+                tp.surface_2,
+                spec.accent_primary,
+                if tp.is_light { 0.08 } else { 0.11 },
+                232,
+            )
+        } else {
+            palette::with_alpha(tp.surface_2, if tp.is_light { 168 } else { 132 })
+        };
+        clipped.rect_filled(row_rect, cr, bg);
+
+        if is_selected {
+            paint_radial_glow(
+                &clipped,
+                pos2(row_rect.left() + 26.0, row_rect.center().y),
+                44.0,
+                spec.accent_primary,
+                if tp.is_light { 26 } else { 42 },
+            );
+        }
+
+        let border_col = if is_selected {
+            spec.accent_primary
+        } else if resp.hovered() {
+            palette::with_alpha(spec.accent_primary, 145)
+        } else {
+            palette::with_alpha(tp.hairline, 140)
+        };
+        clipped.rect_stroke(
+            row_rect,
+            cr,
+            Stroke::new(if is_selected { 1.4_f32 } else { 0.8_f32 }, border_col),
+            StrokeKind::Inside,
+        );
+
+        // 1. 左侧 3.5px 角色 accent_primary 竖色标
+        let bar_rect = Rect::from_min_max(
+            pos2(row_rect.left(), row_rect.top() + 3.0),
+            pos2(row_rect.left() + 3.5, row_rect.bottom() - 3.0),
+        );
+        clipped.rect_filled(
+            bar_rect,
+            CornerRadius::same(1),
+            palette::with_alpha(spec.accent_primary, if is_selected { 255 } else { 185 }),
+        );
+
+        // 2. 等宽序号 01..09
+        let num_x = row_rect.left() + 10.0;
+        clipped.text(
+            pos2(num_x, row_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            spec.num,
+            FontId::monospace(11.5),
+            if is_selected {
+                spec.accent_primary
+            } else {
+                tp.text_muted
+            },
+        );
+
+        // 3. 迷你方角头像 / 色块缩略图（30x30px）
+        let thumb_sz = 30.0_f32;
+        let thumb_rect = Rect::from_center_size(
+            pos2(row_rect.left() + 46.0, row_rect.center().y),
+            vec2(thumb_sz, thumb_sz),
+        );
+        let thumb_cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 5 });
+        clipped.rect_filled(thumb_rect, thumb_cr, spec.surface_0);
+
+        let thumb_tex = matched_wp.as_ref().and_then(|entry| {
+            assets
+                .as_mut()
+                .and_then(|a| a.tex_cache.load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 128))
+        });
+        if let Some((tex_id, sz)) = thumb_tex {
+            let uv = compute_cover_uv(thumb_rect, sz, 0.5, 0.25);
+            paint_rounded_image(
+                &clipped,
+                thumb_rect,
+                tex_id,
+                uv,
+                if tp.use_chamfer { 2.0 } else { 5.0 },
+                Color32::WHITE,
+            );
+        } else {
+            // 无图时绘制精致双色斜切色板徽章
+            let thumb_clip = clipped.with_clip_rect(thumb_rect);
+            thumb_clip.add(Shape::convex_polygon(
+                vec![
+                    pos2(thumb_rect.left() + thumb_sz * 0.45, thumb_rect.top()),
+                    thumb_rect.right_top(),
+                    thumb_rect.right_bottom(),
+                    pos2(thumb_rect.left() + thumb_sz * 0.15, thumb_rect.bottom()),
+                ],
+                spec.accent_primary,
+                Stroke::NONE,
+            ));
+            thumb_clip.line_segment(
+                [
+                    pos2(thumb_rect.left() + thumb_sz * 0.42, thumb_rect.top()),
+                    pos2(thumb_rect.left() + thumb_sz * 0.12, thumb_rect.bottom()),
+                ],
+                Stroke::new(2.0_f32, spec.seal),
+            );
+        }
+        clipped.rect_stroke(
+            thumb_rect,
+            thumb_cr,
+            Stroke::new(
+                0.9_f32,
+                if is_selected {
+                    spec.accent_primary
+                } else {
+                    palette::with_alpha(spec.accent_primary, 130)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+
+        // 4. 右侧指示区（生效中青绿微标 / 文件体积 + 浅色极性光点）
+        let right_reserve = if is_applied { 54.0 } else { 44.0 };
+        let right_anchor_x = row_rect.right() - 8.0;
+
+        if is_applied {
+            let badge_rect = Rect::from_center_size(
+                pos2(right_anchor_x - 22.0, row_rect.center().y),
+                vec2(44.0, 18.0),
+            );
+            clipped.rect_filled(
+                badge_rect,
+                CornerRadius::same(4),
+                palette::with_alpha(tp.semantic_ok, if tp.is_light { 34 } else { 44 }),
+            );
+            clipped.rect_stroke(
+                badge_rect,
+                CornerRadius::same(4),
+                Stroke::new(0.9_f32, palette::with_alpha(tp.semantic_ok, 185)),
+                StrokeKind::Inside,
+            );
+            clipped.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "生效中",
+                FontId::new(11.0, bold_family_for(ui.ctx())),
+                tp.semantic_ok,
+            );
+        } else if let Some(ref wp) = matched_wp {
+            if wp.file_size_bytes > 0 {
+                clipped.text(
+                    pos2(right_anchor_x, row_rect.center().y + if spec.is_light { 6.0 } else { 0.0 }),
+                    egui::Align2::RIGHT_CENTER,
+                    format_wallpaper_size(wp.file_size_bytes, true),
+                    FontId::monospace(11.0),
+                    tp.text_muted,
+                );
+            }
+        }
+
+        // 浅色高调极性微光点（白龙前辈 / 千问）
+        if spec.is_light {
+            let dot_pos = pos2(
+                right_anchor_x - 4.0,
+                if is_applied {
+                    row_rect.top() + 8.0
+                } else {
+                    row_rect.center().y - 7.0
+                },
+            );
+            clipped.circle_filled(dot_pos, 3.2, Color32::from_rgb(0xF5, 0xF8, 0xFF));
+            clipped.circle_stroke(
+                dot_pos,
+                3.2,
+                Stroke::new(1.0_f32, spec.accent_primary),
+            );
+        }
+
+        // 5. 中间角色中文名 + 英文副标（严格裁切于左右留白之间，绝不重叠）
+        let (display_zh, sub_en) = p3r_cast_display_meta(spec);
+        let text_left = thumb_rect.right() + 9.0;
+        let text_right = (row_rect.right() - right_reserve - 6.0).max(text_left + 40.0);
+        let text_clip = clipped.with_clip_rect(Rect::from_min_max(
+            pos2(text_left, row_rect.top()),
+            pos2(text_right, row_rect.bottom()),
+        ));
+
+        text_clip.text(
+            pos2(text_left, row_rect.center().y - 8.5),
+            egui::Align2::LEFT_CENTER,
+            display_zh,
+            FontId::new(12.5, bold_family_for(ui.ctx())),
+            if is_selected {
+                tp.text_primary
+            } else {
+                palette::with_alpha(tp.text_primary, 235)
+            },
+        );
+        text_clip.text(
+            pos2(text_left, row_rect.center().y + 8.5),
+            egui::Align2::LEFT_CENTER,
+            sub_en,
+            FontId::monospace(11.0),
+            if is_selected {
+                palette::mix_color(tp.text_secondary, spec.accent_primary, 0.35, 230)
+            } else {
+                tp.text_muted
+            },
+        );
+    }
+
+    let (display_zh, _) = p3r_cast_display_meta(spec);
+    if resp
+        .on_hover_text(format!(
+            "点击秒切 {} {} 主题色板与 4K 壁纸 · {}",
+            spec.num, display_zh, spec.title_zh
+        ))
+        .clicked()
+    {
+        let catalog_ref = assets.as_ref().and_then(|a| a.p3r_catalog);
+        trigger_p3r_stage_preview(
+            state,
+            catalog_ref,
+            idx,
+            state.p3r_style_filter,
+            elapsed,
+            out,
+        );
+    }
+}
+
+/// 右侧 72% `LIVE STAGE PREVIEW` 实时高清大舞台（顶部战术细条 + 全异步高清画布 + 底部悬浮元数据与快捷键条）。
+#[allow(clippy::too_many_arguments)]
+fn render_p3r_live_stage_preview(
+    ui: &mut Ui,
+    state: &mut ThemeCenterState,
+    tp: &ThemePalette,
+    assets: &mut Option<ThemeCenterAssets<'_>>,
+    stage_w: f32,
+    total_h: f32,
+    elapsed: f32,
+    out: &mut ThemeCenterOutput,
+) {
+    let idx = state.p3r_selected_idx.min(P3R_CAST_THEMES.len() - 1);
+    let spec = &P3R_CAST_THEMES[idx];
+    let cast_pal = p3r_cast_palette(spec.id).unwrap_or_else(|| ThemeId::P3rReload.palette());
+    let (display_zh, sub_en) = p3r_cast_display_meta(spec);
+
+    let catalog_owned_has_any = assets
+        .as_ref()
+        .and_then(|a| a.p3r_catalog)
+        .is_some_and(|c| !c.entries().is_empty());
+    let exact_entry: Option<P3rWallpaperEntry> = assets
+        .as_ref()
+        .and_then(|a| a.p3r_catalog)
+        .and_then(|c| find_p3r_wallpaper_exact_style(Some(c), spec.id, state.p3r_style_filter))
+        .cloned();
+
+    let is_persisted_exact = state.persisted_theme == ThemeId::P3rReload
+        && !state.is_previewing()
+        && state
+            .persisted_overrides
+            .p3r_cast_id
+            .as_deref()
+            .is_some_and(|c| c == spec.id)
+        && exact_entry.as_ref().is_none_or(|e| {
+            state
+                .persisted_overrides
+                .p3r_wallpaper_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&e.slug))
+        });
+
+    let is_draft_live = state.draft_theme == ThemeId::P3rReload
+        && state
+            .draft_overrides
+            .p3r_cast_id
+            .as_deref()
+            .is_some_and(|c| c == spec.id);
+
+    let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 10 });
+    let header_h = 34.0_f32;
+    let footer_h = 94.0_f32;
+    let canvas_h = (total_h - header_h - footer_h - 4.0).max(220.0);
+
+    Frame::NONE
+        .fill(cast_pal.surface_0)
+        .stroke(Stroke::new(
+            1.2_f32,
+            palette::with_alpha(spec.accent_primary, 175),
+        ))
+        .corner_radius(cr)
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(stage_w);
+            ui.set_min_height(total_h);
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // ── A. 顶部战术细条（34px）──────────────────────────────────────
+            let (hdr_rect, _) = ui.allocate_exact_size(vec2(stage_w, header_h), Sense::hover());
+            if ui.is_rect_visible(hdr_rect) {
+                let p = ui.painter();
+                let clipped = p.with_clip_rect(hdr_rect);
+                clipped.rect_filled(
+                    hdr_rect,
+                    CornerRadius {
+                        nw: cr.nw,
+                        ne: cr.ne,
+                        sw: 0,
+                        se: 0,
+                    },
+                    palette::with_alpha(cast_pal.surface_1, 240),
+                );
+                paint_fading_hairline(
+                    &clipped,
+                    hdr_rect.left(),
+                    hdr_rect.right(),
+                    hdr_rect.bottom() - 0.5,
+                    1.0,
+                    palette::with_alpha(spec.accent_primary, 115),
+                );
+
+                // 左侧脉动指示点 + LIVE STAGE PREVIEW + 当前预览生效中徽章
+                let pulse = 0.5 + 0.5 * (elapsed * 3.2).sin();
+                let dot_c = pos2(hdr_rect.left() + 14.0, hdr_rect.center().y);
+                clipped.circle_filled(
+                    dot_c,
+                    4.0 + pulse * 1.4,
+                    palette::with_alpha(spec.accent_primary, 65),
+                );
+                clipped.circle_filled(dot_c, 3.2, spec.accent_primary);
+
+                clipped.text(
+                    pos2(hdr_rect.left() + 26.0, hdr_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "LIVE STAGE PREVIEW",
+                    FontId::monospace(11.5),
+                    spec.accent_primary,
+                );
+
+                let live_badge_txt = if is_persisted_exact {
+                    "已设为当前壁纸"
+                } else if is_draft_live {
+                    "当前预览生效中"
+                } else {
+                    "点击角色或按 Enter 应用"
+                };
+                let live_badge_col = if is_persisted_exact {
+                    cast_pal.semantic_ok
+                } else if is_draft_live {
+                    spec.accent_primary
+                } else {
+                    cast_pal.text_secondary
+                };
+                let badge_galley = clipped.layout_no_wrap(
+                    live_badge_txt.to_string(),
+                    FontId::new(11.0, bold_family_for(ui.ctx())),
+                    live_badge_col,
+                );
+                let badge_rect = Rect::from_min_size(
+                    pos2(hdr_rect.left() + 178.0, hdr_rect.center().y - 9.5),
+                    vec2(badge_galley.size().x + 14.0, 19.0),
+                );
+                if badge_rect.right() < hdr_rect.right() - 180.0 {
+                    clipped.rect_filled(
+                        badge_rect,
+                        CornerRadius::same(4),
+                        palette::with_alpha(live_badge_col, if cast_pal.is_light { 30 } else { 40 }),
+                    );
+                    clipped.rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(0.8_f32, palette::with_alpha(live_badge_col, 150)),
+                        StrokeKind::Inside,
+                    );
+                    clipped.galley(
+                        pos2(
+                            badge_rect.left() + 7.0,
+                            badge_rect.center().y - badge_galley.size().y * 0.5,
+                        ),
+                        badge_galley,
+                        live_badge_col,
+                    );
+                }
+
+                // 右侧塔罗代号 + 极性标签
+                let polarity_tag = if spec.is_light {
+                    "浅色高调"
+                } else {
+                    "深色战术"
+                };
+                clipped.text(
+                    pos2(hdr_rect.right() - 14.0, hdr_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{} · {}", spec.arcana, polarity_tag),
+                    FontId::monospace(11.0),
+                    cast_pal.text_secondary,
+                );
+            }
+
+            // ── B. 中间高清主预览画布（零卡顿异步解码 + 无缝托底 + 斜切转场）──
+            let (canvas_rect, canvas_resp) =
+                ui.allocate_exact_size(vec2(stage_w, canvas_h), Sense::click());
+            if canvas_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if canvas_resp.clicked() {
+                let catalog_ref = assets.as_ref().and_then(|a| a.p3r_catalog);
+                trigger_p3r_stage_preview(
+                    state,
+                    catalog_ref,
+                    idx,
+                    state.p3r_style_filter,
+                    elapsed,
+                    out,
+                );
+            }
+            if canvas_resp.double_clicked() {
+                let catalog_ref = assets.as_ref().and_then(|a| a.p3r_catalog);
+                trigger_p3r_stage_apply(
+                    state,
+                    catalog_ref,
+                    idx,
+                    state.p3r_style_filter,
+                    elapsed,
+                    out,
+                );
+            }
+
+            let mut loaded_dims: Option<[usize; 2]> = None;
+
+            if ui.is_rect_visible(canvas_rect) {
+                let p = ui.painter();
+                let clipped = p.with_clip_rect(canvas_rect);
+
+                if let Some(ref entry) = exact_entry {
+                    let full_vis = assets
+                        .as_mut()
+                        .and_then(|a| a.tex_cache.load_p3r_wallpaper_full_with_meta(ui.ctx(), entry));
+
+                    if let Some(vis) = full_vis {
+                        loaded_dims = Some(vis.size);
+                        if vis.is_portrait || entry.style == P3rWallpaperStyle::Portrait {
+                            let edge_col = vis.edge_bg_color.unwrap_or(cast_pal.surface_0);
+                            paint_negative_space_wallpaper(
+                                &clipped,
+                                canvas_rect,
+                                vis.tex_id,
+                                vis.size,
+                                edge_col,
+                                NegativeSpaceScene::ZenWallpaper,
+                                1.0,
+                            );
+                        } else {
+                            let uv = compute_cover_uv(canvas_rect, vis.size, 0.5, 0.45);
+                            paint_rounded_image(
+                                &clipped,
+                                canvas_rect,
+                                vis.tex_id,
+                                uv,
+                                0.0,
+                                Color32::WHITE,
+                            );
+                        }
+                    } else if let Some((thumb_id, thumb_sz)) = assets.as_mut().and_then(|a| {
+                        a.tex_cache
+                            .load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 360)
+                    }) {
+                        // 全图异步解码首帧，用缩略图无缝托底杜绝黑闪
+                        clipped.rect_filled(canvas_rect, CornerRadius::ZERO, cast_pal.surface_0);
+                        if entry.style == P3rWallpaperStyle::Portrait {
+                            let fit_rect = compute_contain_rect(canvas_rect, thumb_sz);
+                            paint_rounded_image(
+                                &clipped,
+                                fit_rect,
+                                thumb_id,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                0.0,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            let uv = compute_cover_uv(canvas_rect, thumb_sz, 0.5, 0.45);
+                            paint_rounded_image(
+                                &clipped,
+                                canvas_rect,
+                                thumb_id,
+                                uv,
+                                0.0,
+                                Color32::WHITE,
+                            );
+                        }
+                        let tag_rect = Rect::from_min_size(
+                            pos2(canvas_rect.left() + 12.0, canvas_rect.top() + 12.0),
+                            vec2(108.0, 22.0),
+                        );
+                        clipped.rect_filled(
+                            tag_rect,
+                            CornerRadius::same(4),
+                            palette::with_alpha(cast_pal.surface_0, 210),
+                        );
+                        clipped.text(
+                            tag_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "4K 异步解码中...",
+                            FontId::monospace(11.0),
+                            spec.accent_primary,
+                        );
+                    } else {
+                        paint_p3r_stage_fallback_poster(
+                            p,
+                            canvas_rect,
+                            spec,
+                            &cast_pal,
+                            ui.ctx(),
+                        );
+                    }
+                } else {
+                    // 本机尚未下载 4K 扩展包（或当前画风缺失）：渲染角色高定渐变斜切底
+                    paint_p3r_stage_fallback_poster(p, canvas_rect, spec, &cast_pal, ui.ctx());
+                }
+
+                // 舞台内 280ms P3R 对角线斜切转场叠加
+                if let Some(wipe_until) = state.p3r_slash_wipe_until {
+                    const WIPE_DUR: f32 = 0.28;
+                    let remaining = wipe_until - elapsed;
+                    if remaining > 0.0 && crate::theme::active_motion_mode() != MotionMode::Off {
+                        let progress = (1.0 - remaining / WIPE_DUR).clamp(0.0, 1.0);
+                        soul_gfx::paint_p3r_diagonal_wipe(
+                            &clipped,
+                            canvas_rect,
+                            progress,
+                            spec.accent_primary,
+                            spec.seal,
+                        );
+                    }
+                }
+
+                // 画布四角克制战术准星与斜切短刃
+                let corner_len = 14.0_f32;
+                let corner_col = palette::with_alpha(spec.accent_primary, 175);
+                clipped.line_segment(
+                    [
+                        pos2(canvas_rect.left() + 10.0, canvas_rect.top() + 10.0),
+                        pos2(
+                            canvas_rect.left() + 10.0 + corner_len,
+                            canvas_rect.top() + 10.0,
+                        ),
+                    ],
+                    Stroke::new(1.5_f32, corner_col),
+                );
+                clipped.line_segment(
+                    [
+                        pos2(canvas_rect.left() + 10.0, canvas_rect.top() + 10.0),
+                        pos2(
+                            canvas_rect.left() + 10.0,
+                            canvas_rect.top() + 10.0 + corner_len,
+                        ),
+                    ],
+                    Stroke::new(1.5_f32, corner_col),
+                );
+                clipped.line_segment(
+                    [
+                        pos2(canvas_rect.right() - 18.0, canvas_rect.top() + 2.0),
+                        pos2(canvas_rect.right() - 2.0, canvas_rect.top() + 18.0),
+                    ],
+                    Stroke::new(2.2_f32, spec.seal),
+                );
+            }
+
+            // 未安装本地 4K 壁纸扩展包时，在舞台中央叠放精致引导浮卡与「前往在线商店一键下载」主按钮
+            if exact_entry.is_none() {
+                let card_w = (stage_w - 48.0).clamp(260.0, 420.0);
+                let card_h = 146.0_f32;
+                let overlay_rect = Rect::from_center_size(canvas_rect.center(), vec2(card_w, card_h));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                Frame::NONE
+                    .fill(palette::with_alpha(
+                        cast_pal.surface_1,
+                        if cast_pal.is_light { 244 } else { 232 },
+                    ))
+                    .stroke(Stroke::new(
+                        1.2_f32,
+                        palette::with_alpha(spec.accent_primary, 195),
+                    ))
+                    .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 10 }))
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(&mut child, |ui| {
+                        ui.set_width((card_w - 32.0).max(200.0));
+                        ui.vertical_centered(|ui| {
+                            ui.label(bold_text(
+                                if catalog_owned_has_any {
+                                    "当前画风下暂未找到该角色 4K 壁纸"
+                                } else {
+                                    "本地尚未安装 4K 壁纸扩展包"
+                                },
+                                type_scale::BODY,
+                                cast_pal.text_primary,
+                            ));
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new(if catalog_owned_has_any {
+                                    "可按 Tab 切换另一画风预览，或前往在线商店补齐完整 18 张 4K 壁纸扩展包。"
+                                } else {
+                                    "包含 9 位角色 x 双画风共 18 张 4K 原画（约 76 MB），下载后即可零延迟全屏速切。"
+                                })
+                                .size(scaled_px(type_scale::MICRO))
+                                .color(cast_pal.text_secondary),
+                            );
+                            ui.add_space(10.0);
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::FederationMesh),
+                                "前往在线商店一键下载",
+                                spec.accent_primary,
+                                true,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                state.active_tab = ThemeCenterTab::OnlineStore;
+                                if !state.store_loaded && !state.store_busy {
+                                    state.store_busy = true;
+                                    out.action = Some(ThemeCenterAction::FetchThemeStore {
+                                        force_refresh: false,
+                                    });
+                                }
+                            }
+                        });
+                    });
+            }
+
+            // ── C. 底部悬浮元数据与快捷键操作栏（94px）──────────────────────
+            Frame::NONE
+                .fill(palette::with_alpha(
+                    cast_pal.surface_1,
+                    if cast_pal.is_light { 246 } else { 238 },
+                ))
+                .stroke(Stroke::new(
+                    0.8_f32,
+                    palette::with_alpha(spec.accent_primary, 85),
+                ))
+                .corner_radius(CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: cr.sw,
+                    se: cr.se,
+                })
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width((stage_w - 28.0).max(240.0));
+                    ui.set_min_height((footer_h - 20.0).max(68.0));
+
+                    let style_tag = match state.p3r_style_filter {
+                        P3rWallpaperStyle::AllOut => "16:9 总攻击风",
+                        P3rWallpaperStyle::Portrait => "2:3 负空间立绘",
+                    };
+                    let res_meta = if let Some(ref entry) = exact_entry {
+                        let dim_txt = if let Some([w, h]) = loaded_dims {
+                            format!("{w}x{h}")
+                        } else if entry.style == P3rWallpaperStyle::AllOut {
+                            "3840x2160".to_string()
+                        } else {
+                            "2160x3240".to_string()
+                        };
+                        if entry.file_size_bytes > 0 {
+                            format!(
+                                "{dim_txt} · {}",
+                                format_wallpaper_size(entry.file_size_bytes, false)
+                            )
+                        } else {
+                            dim_txt
+                        }
+                    } else {
+                        "色板预览模式 · 4K 包待下载".to_string()
+                    };
+
+                    // 上半行：左（大号序号 + 中英文角色名 + 画风胶囊） / 右（分辨率体积微标 + 快捷键胶囊）
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        ui.label(
+                            RichText::new(spec.num)
+                                .font(FontId::new(22.0, bold_family_for(ui.ctx())))
+                                .color(spec.accent_primary),
+                        );
+                        ui.label(bold_text(
+                            display_zh,
+                            type_scale::SUBTITLE,
+                            cast_pal.text_primary,
+                        ));
+                        ui.label(mono_meta(sub_en, type_scale::MICRO, cast_pal.text_muted));
+                        semantic_badge(ui, &cast_pal, style_tag, spec.accent_primary);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            // 快捷键提示胶囊（矢量上下箭头 + 选人 · Tab 切风 · Enter 应用）
+                            Frame::NONE
+                                .fill(palette::with_alpha(cast_pal.surface_0, 215))
+                                .stroke(Stroke::new(
+                                    0.9_f32,
+                                    palette::with_alpha(cast_pal.hairline, 195),
+                                ))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (kr, _) =
+                                            ui.allocate_exact_size(vec2(18.0, 12.0), Sense::hover());
+                                        paint_p3r_up_down_keycap(
+                                            ui.painter(),
+                                            kr,
+                                            spec.accent_primary,
+                                        );
+                                        ui.label(mono_meta(
+                                            "选人 · Tab 切风 · Enter 应用",
+                                            type_scale::MICRO,
+                                            cast_pal.text_secondary,
+                                        ));
+                                    });
+                                });
+
+                            ui.label(mono_meta(res_meta, type_scale::MICRO, cast_pal.text_muted));
+                        });
+                    });
+
+                    ui.add_space(5.0);
+
+                    // 下半行：左（角色 tagline + 5 色票） / 右（设为当前壁纸主按钮）
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        for col in [
+                            spec.surface_0,
+                            spec.surface_1,
+                            spec.accent_primary,
+                            spec.accent_secondary,
+                            spec.seal,
+                        ] {
+                            let (sr, _) = ui.allocate_exact_size(vec2(14.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(sr, CornerRadius::same(2), col);
+                            ui.painter().rect_stroke(
+                                sr,
+                                CornerRadius::same(2),
+                                Stroke::new(
+                                    0.75_f32,
+                                    palette::with_alpha(cast_pal.text_primary, 92),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        ui.label(
+                            RichText::new(spec.tagline)
+                                .size(scaled_px(type_scale::MICRO))
+                                .color(cast_pal.text_secondary),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let btn_lbl = if is_persisted_exact {
+                                "已设为当前壁纸"
+                            } else {
+                                "设为当前壁纸"
+                            };
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Check),
+                                btn_lbl,
+                                if is_persisted_exact {
+                                    cast_pal.semantic_ok
+                                } else {
+                                    spec.accent_primary
+                                },
+                                !is_persisted_exact,
+                                elapsed,
+                            )
+                            .on_hover_text(format!(
+                                "将 {} {}（{}）设为当前桌面壁纸与主题色板并持久化保存 (Enter)",
+                                spec.num, display_zh, style_tag
+                            ))
+                            .clicked()
+                            {
+                                let catalog_ref = assets.as_ref().and_then(|a| a.p3r_catalog);
+                                trigger_p3r_stage_apply(
+                                    state,
+                                    catalog_ref,
+                                    idx,
+                                    state.p3r_style_filter,
+                                    elapsed,
+                                    out,
+                                );
+                            }
+                        });
+                    });
+                });
+        });
 }
 
 fn render_theme_gallery_card(
@@ -6521,6 +7063,7 @@ mod tests {
 
     #[test]
     fn theme_center_headless_renders_all_eleven_themes_and_four_tabs_without_panic() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let ctx = egui::Context::default();
@@ -6554,6 +7097,7 @@ mod tests {
 
     #[test]
     fn theme_center_preview_and_esc_revert_restores_exact_snapshot() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
 
@@ -6714,6 +7258,7 @@ mod tests {
 
     #[test]
     fn theme_center_store_catalog_parsing_and_10s_preview_auto_revert() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
         let mut st = ThemeCenterState::new(ThemeId::AbyssalBiolume, ThemeOverrides::default());
@@ -6833,6 +7378,7 @@ mod tests {
 
     #[test]
     fn onyx_tokens_reflect_palette_theme_override_live() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_theme = active_theme();
         let prev_ov = active_theme_overrides();
 
@@ -6851,6 +7397,187 @@ mod tests {
             crate::onyx::onyx().primary,
             ThemeId::GeminiStarcat.palette().accent_primary
         );
+
+        set_active_theme(prev_theme);
+        set_active_theme_overrides(prev_ov);
+    }
+
+    #[test]
+    fn p3r_stage_nine_cast_index_cycling_and_style_toggle() {
+        let mut st = ThemeCenterState::new(
+            ThemeId::P3rReload,
+            ThemeOverrides {
+                p3r_cast_id: Some("deepseek".to_string()),
+                p3r_wallpaper_slug: Some("deepseek_s1".to_string()),
+                ..ThemeOverrides::default()
+            },
+        );
+        assert_eq!(st.p3r_selected_idx, 1);
+        assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::Portrait);
+
+        // 外部切换 P3R 角色自动对齐 p3r_selected_idx 与画风
+        st.sync_external_committed(
+            ThemeId::P3rReload,
+            ThemeOverrides {
+                p3r_cast_id: Some("qwen".to_string()),
+                p3r_wallpaper_slug: Some("qwen_s2".to_string()),
+                ..ThemeOverrides::default()
+            },
+        );
+        assert_eq!(st.p3r_selected_idx, 5);
+        assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::AllOut);
+
+        // 正向 9 步完整循环回到原位
+        let start = st.p3r_selected_idx;
+        for step in 1..=P3R_CAST_THEMES.len() {
+            let next = st.step_p3r_selected(1);
+            assert_eq!(next, (start + step) % P3R_CAST_THEMES.len());
+        }
+        assert_eq!(st.p3r_selected_idx, start);
+
+        // 反向环绕：0 -> 8 -> 7
+        st.p3r_selected_idx = 0;
+        assert_eq!(st.step_p3r_selected(-1), 8);
+        assert_eq!(st.step_p3r_selected(-1), 7);
+
+        // 双画风切换往返
+        assert_eq!(st.toggle_p3r_style_filter(), P3rWallpaperStyle::Portrait);
+        assert_eq!(st.toggle_p3r_style_filter(), P3rWallpaperStyle::AllOut);
+
+        // 9 位角色展示名与英文副标全部零豆腐块
+        for spec in &P3R_CAST_THEMES {
+            let (zh, en) = p3r_cast_display_meta(spec);
+            assert!(check_text_no_tofu_symbols(zh), "展示名含非法符号: {zh}");
+            assert!(check_text_no_tofu_symbols(en), "英文副标含非法符号: {en}");
+            assert!(check_text_no_tofu_symbols(spec.tagline));
+            assert!(check_text_no_tofu_symbols(spec.arcana));
+        }
+    }
+
+    #[test]
+    fn p3r_stage_keyboard_arrows_tab_enter_headless() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+        let ctx = egui::Context::default();
+        let mut st = ThemeCenterState::new(ThemeId::P3rReload, ThemeOverrides::default());
+        st.active_tab = ThemeCenterTab::Flagship11;
+        apply_theme_with_overrides(&ctx, st.draft_theme, &st.draft_overrides);
+
+        let send_key = |st: &mut ThemeCenterState, key: Key, t: f32| -> Option<ThemeCenterAction> {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1440.0, 900.0))),
+                ..RawInput::default()
+            };
+            raw.events.push(Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            let mut act = None;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    act = render_theme_center(ui, st, None, t).action;
+                });
+            });
+            act
+        };
+
+        // ArrowDown: 0 (gemini) -> 1 (deepseek)
+        let a1 = send_key(&mut st, Key::ArrowDown, 1.0);
+        assert_eq!(st.p3r_selected_idx, 1);
+        assert!(st.p3r_slash_wipe_until.is_some());
+        match a1 {
+            Some(ThemeCenterAction::Preview { theme, overrides }) => {
+                assert_eq!(theme, ThemeId::P3rReload);
+                assert_eq!(overrides.p3r_cast_id.as_deref(), Some("deepseek"));
+            }
+            other => panic!("ArrowDown 应触发 Preview，实得: {other:?}"),
+        }
+
+        // ArrowUp x2: 1 -> 0 -> 8 (glm)
+        let _ = send_key(&mut st, Key::ArrowUp, 1.2);
+        assert_eq!(st.p3r_selected_idx, 0);
+        let _ = send_key(&mut st, Key::ArrowUp, 1.4);
+        assert_eq!(st.p3r_selected_idx, 8);
+        assert_eq!(st.draft_overrides.p3r_cast_id.as_deref(), Some("glm"));
+
+        // Tab: AllOut -> Portrait 并触发斜切转场与 Preview
+        assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::AllOut);
+        let a_tab = send_key(&mut st, Key::Tab, 1.8);
+        assert_eq!(st.p3r_style_filter, P3rWallpaperStyle::Portrait);
+        assert!(matches!(a_tab, Some(ThemeCenterAction::Preview { .. })));
+
+        // Enter: 应用并保存当前角色 (glm)
+        let a_enter = send_key(&mut st, Key::Enter, 2.2);
+        match a_enter {
+            Some(ThemeCenterAction::ApplyAndSave { theme, overrides }) => {
+                assert_eq!(theme, ThemeId::P3rReload);
+                assert_eq!(overrides.p3r_cast_id.as_deref(), Some("glm"));
+            }
+            other => panic!("Enter 应触发 ApplyAndSave，实得: {other:?}"),
+        }
+        assert!(!st.is_previewing());
+        assert_eq!(st.persisted_theme, ThemeId::P3rReload);
+        assert_eq!(st.persisted_overrides.p3r_cast_id.as_deref(), Some("glm"));
+
+        set_active_theme(prev_theme);
+        set_active_theme_overrides(prev_ov);
+    }
+
+    #[test]
+    fn p3r_stage_headless_renders_wide_1440_and_narrow_1024_without_panic() {
+        let _guard = crate::theme::TEST_GLOBAL_THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_theme = active_theme();
+        let prev_ov = active_theme_overrides();
+        let ctx = egui::Context::default();
+
+        // 覆盖宽屏 1440px（黄金双栏）、常规 1024px（黄金双栏）、极窄 760px（上下退让堆叠）
+        let viewports = [
+            vec2(1440.0, 900.0),
+            vec2(1024.0, 768.0),
+            vec2(760.0, 768.0),
+        ];
+
+        for &vp in &viewports {
+            for (cast_idx, style) in [
+                (1usize, P3rWallpaperStyle::AllOut),  // 深色：DeepSeek 鲸禾
+                (2usize, P3rWallpaperStyle::Portrait), // 高调浅色：ChatGPT 白龙前辈
+                (5usize, P3rWallpaperStyle::AllOut),  // 高调浅色：Qwen 千问
+            ] {
+                let ov = ThemeOverrides {
+                    p3r_cast_id: Some(P3R_CAST_THEMES[cast_idx].id.to_string()),
+                    ..ThemeOverrides::default()
+                };
+                apply_theme_with_overrides(&ctx, ThemeId::P3rReload, &ov);
+                let mut st = ThemeCenterState::new(ThemeId::P3rReload, ov);
+                st.p3r_style_filter = style;
+                st.p3r_slash_wipe_until = Some(2.15);
+
+                for tab in [ThemeCenterTab::Flagship11, ThemeCenterTab::FiveAxisWorkshop] {
+                    st.active_tab = tab;
+                    let raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vp)),
+                        ..RawInput::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let res = render_theme_center(ui, &mut st, None, 2.0);
+                            assert!(res.action.is_none());
+                        });
+                    });
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "视口 {:?} / 角色 {} / {:?} 下应产出有效图元",
+                        vp,
+                        cast_idx,
+                        tab
+                    );
+                }
+            }
+        }
 
         set_active_theme(prev_theme);
         set_active_theme_overrides(prev_ov);

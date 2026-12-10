@@ -64,6 +64,7 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
+import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
 import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
@@ -1425,6 +1426,13 @@ const PAGE_INJECT = (() => {
     + ';window.__SOUL_VERSION=' + JSON.stringify(ver) + ';</script>';
 })();
 
+if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
+  pluginHost.setHtmlInjector((html, ctx) => {
+    if (!ctx || !ctx.req || !isLoopbackReq(ctx.req)) return html;
+    return injectPage(html, PAGE_INJECT);
+  });
+}
+
 
   const server = http.createServer(async (req, res) => {
     const isHead = req.method === 'HEAD';
@@ -2104,6 +2112,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
         if (handled) return;
       }
+      if (p.startsWith('/api/echo/reranker/') && await handleRerankerHttp(req, res, { config, dataDir: config.dataDir, auth, isLoopbackReq, readonly: readonlyEnabled() })) return;
 
       // —— v2.0.0：极简应急健康页 /health-ui（纯原生桌面端为主，保留 <4KB 应急诊断口） ——
       if (p === '/health-ui' && (req.method === 'GET' || req.method === 'HEAD')) {

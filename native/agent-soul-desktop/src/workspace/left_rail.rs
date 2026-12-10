@@ -1,11 +1,11 @@
-//! `workspace/left_rail.rs` —— 极简精致左栏会话树与底部 Hub 快捷入口。
+//! `workspace/left_rail.rs` —— 极简精致左栏会话树。
 //!
 //! 核心能力：
 //! - 置顶 / 星标分组置顶展示 + 右键 / 三点菜单支持「置顶 / 星标 / 重命名 / 归档 / 恢复 / 彻底删除」；
 //! - 内联重命名输入框（Enter 提交，Esc 取消），本地覆盖展示标题并保留服务端原 ID；
 //! - 后台运行中会话点亮绿色呼吸脉冲灯（配合多会话 SSE 隔离状态，切走会话后台仍在安全推进）；
 //! - 归档会话列表支持点击后**完整只读浏览**（不清空消息，顶部展示轻量只读横幅 + 一键恢复按钮）；
-//! - 底部集成扩展工作台 Hub 入口（体征 / 事件 / 插件工坊 / 双核 / 联邦），让顶栏优雅收口为 6 空间的同时零功能丢失。
+//! - 整个左栏纯净还给会话列表与检索，工作台导航统一归口顶栏 7 主域。
 
 use crate::api::ApiHub;
 use crate::chat_panel::{SessionRowAction, SessionSortMode};
@@ -13,8 +13,8 @@ use crate::models::SessionMeta;
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
-    action_pill_button, interactive_chip, mono_meta, paint_fading_hairline,
-    paint_themed_control_surface, semantic_badge, ControlRole, IconKind,
+    action_pill_button, interactive_chip, mono_meta, paint_themed_control_surface, semantic_badge,
+    ControlRole, IconKind,
 };
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout,
@@ -30,6 +30,7 @@ pub enum LeftRailAction {
     SelectArchivedSession(SessionMeta),
     SwitchArchiveMode(bool),
     SessionRowCmd { id: String, action: SessionRowAction },
+    #[allow(dead_code)]
     OpenHubTarget(String),
 }
 
@@ -81,7 +82,7 @@ pub fn short_session_id(id: &str) -> String {
     id.chars().take(10).collect()
 }
 
-/// 渲染左栏会话树与底部 Hub 入口。
+/// 渲染左栏会话树。
 #[allow(clippy::too_many_arguments)]
 pub fn render_left_rail(
     ui: &mut Ui,
@@ -249,8 +250,8 @@ pub fn render_left_rail(
         ui.add_space(4.0);
     }
 
-    // 4. 会话列表（预留底部 Hub 高度 96px）
-    let list_h = (ui.available_height() - 102.0).max(120.0);
+    // 4. 会话列表（全高释放给会话浏览）
+    let list_h = ui.available_height().max(120.0);
     let source_list: &[SessionMeta] = if show_archived {
         archived_sessions
     } else {
@@ -628,39 +629,7 @@ pub fn render_left_rail(
             }
         });
 
-    // 5. 底部 Hub 快捷入口（将原顶栏精简掉的扩展工作台聚合于此，零功能丢失）
-    ui.add_space(6.0);
-    let sep_y = ui.cursor().top();
-    paint_fading_hairline(
-        ui.painter(),
-        ui.max_rect().left() + 4.0,
-        ui.max_rect().right() - 4.0,
-        sep_y,
-        1.0,
-        palette::with_alpha(tp.hairline, 160),
-    );
-    ui.add_space(6.0);
-    ui.label(mono_meta("扩展工作台 Hub", type_scale::MICRO, tp.text_muted));
-    ui.add_space(4.0);
-
-    let hubs: &[(&str, &str, Color32)] = &[
-        ("themes", "主题", tp.accent_primary),
-        ("vital", "体征", tp.accent_highlight),
-        ("events", "事件", tp.semantic_warn),
-        ("plugins", "插件工坊", tp.accent_secondary),
-        ("dualcore", "双核", tp.semantic_ok),
-        ("federation", "联邦", tp.seal_red),
-    ];
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-        for &(key, lbl, col) in hubs {
-            if interactive_chip(ui, &tp, lbl, false, col).clicked() {
-                actions.push(LeftRailAction::OpenHubTarget(key.to_string()));
-            }
-        }
-    });
-
-    // 6. 会话行上下文弹出菜单（置顶 / 星标 / 重命名 / 归档 / 恢复 / 彻底删除）
+    // 5. 会话行上下文弹出菜单（置顶 / 星标 / 重命名 / 归档 / 恢复 / 彻底删除）
     if let (Some(mid), Some(mpos)) = (rail_state.menu_id.clone(), rail_state.menu_pos) {
         let mut close_menu = false;
         let screen = ui.ctx().screen_rect();

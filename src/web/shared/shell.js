@@ -1,6 +1,6 @@
 /**
  * AgentSoul v4 Global Unified AppShell (48px Floating Obsidian Glass Topbar)
- * Dual-client aligned with Rust Native Desktop (7 core workspaces + 20-theme switcher + Update + GitHub Feedback).
+ * Dual-client aligned with Rust Native Desktop (7 orthogonal domains + 20-theme switcher + Update + GitHub Feedback).
  */
 
 import { apiGet, apiPost, createPoller, escapeHtml, copyText } from './api.js';
@@ -22,28 +22,28 @@ const NAV_ITEMS = [
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.4 5.4L20 10.5l-4.2 3.8 1 5.7L12 17.2 7.2 20l1-5.7L4 10.5l5.6-2.1L12 3Z"/></svg>',
   },
   {
-    id: 'committee',
-    href: '/committee',
-    label: '团队',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="9" cy="7" r="3.2"/><path d="M17 21v-2a4 4 0 0 0-3-3.87"/><path d="M14.5 4.2a3.2 3.2 0 0 1 0 6.1"/></svg>',
-  },
-  {
-    id: 'dejavu',
-    href: '/dejavu',
-    label: '认知',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>',
-  },
-  {
     id: 'echo',
     href: '/echo',
     label: '记忆',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><path d="M11 8v6M8 11h6"/></svg>',
   },
   {
+    id: 'committee',
+    href: '/committee',
+    label: '团队',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="9" cy="7" r="3.2"/><path d="M17 21v-2a4 4 0 0 0-3-3.87"/><path d="M14.5 4.2a3.2 3.2 0 0 1 0 6.1"/></svg>',
+  },
+  {
     id: 'events',
     href: '/events',
-    label: '事件',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    label: 'AuraBot',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="9.2" cy="12.8" r="1.2" fill="currentColor" stroke="none"/><circle cx="14.8" cy="12.8" r="1.2" fill="currentColor" stroke="none"/><path d="M9.5 16h5"/></svg>',
+  },
+  {
+    id: 'plugins',
+    href: '/plugins',
+    label: '插件',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 4.3a2.3 2.3 0 0 1 3.3 3.3l-1.1 1.1 2.2 2.2a2 2 0 0 1 0 2.8l-5.4 5.4a2 2 0 0 1-2.8 0l-2.2-2.2-1.1 1.1a2.3 2.3 0 0 1-3.3-3.3l1.1-1.1-2.2-2.2a2 2 0 0 1 0-2.8l5.4-5.4a2 2 0 0 1 2.8 0l2.2 2.2 1.1-1.1Z"/></svg>',
   },
   {
     id: 'settings',
@@ -55,11 +55,16 @@ const NAV_ITEMS = [
 
 const ACTIVE_ALIAS_MAP = {
   vital: 'lumen',
+  dejavu: 'echo',
+  cognitive: 'echo',
+  diary: 'echo',
+  team: 'committee',
   aurabot: 'events',
   waker: 'events',
   ask: 'events',
-  cognitive: 'dejavu',
-  team: 'committee',
+  workshop: 'plugins',
+  themes: 'settings',
+  setup: 'settings',
 };
 
 const BRAND_SVG = `
@@ -231,7 +236,7 @@ export function initShell({
     <nav class="as-nav" aria-label="主工作台导航">${navHtml}</nav>
     <div class="as-topbar-right">
       ${extraRightHtml ? `<div class="as-topbar-extra" id="as-topbar-extra">${extraRightHtml}</div>` : ''}
-      <a id="as-chip-hosts" class="as-chip as-chip-hide-md" href="/vital" title="正在检测宿主连接…">
+      <a id="as-chip-hosts" class="as-chip as-chip-hide-md" href="/lumen" title="正在检测宿主连接…">
         <span class="as-dot"></span><span>宿主…</span>
       </a>
       <a id="as-chip-questions" class="as-chip warn as-chip-pulse" href="/events#ask" style="display:none" title="有待回答的人工提问">
@@ -241,13 +246,12 @@ export function initShell({
         <span class="as-pill-ico">${ICON_PALETTE}</span>
         <span id="as-theme-pill-label" class="as-chip-label-hide-sm">主题</span>
       </button>
-      <a id="as-guide-btn" class="as-chip as-guide-pill${active === 'setup' ? ' info' : ''}" href="/setup" title="打开 AgentSoul 5 步新手向导（选主题 · 配模型 · 建索引 · 能力速配）" aria-label="新手向导">
-        <span class="as-pill-ico">${ICON_GUIDE}</span>
-        <span class="as-chip-label-hide-sm">新手向导</span>
+      <a id="as-guide-btn" class="as-icon-btn as-guide-pill${active === 'setup' ? ' info' : ''}" href="/setup" title="新手向导（选主题 · 配模型 · 建索引 · 能力速配）" aria-label="新手向导">
+        ${ICON_GUIDE}
       </a>
       <button type="button" id="as-update-btn" class="as-chip as-update-pill" title="检测版本更新" aria-label="版本更新检测">
         <span class="as-pill-ico">${ICON_UPDATE}</span>
-        <span id="as-update-pill-label" class="as-chip-label-hide-sm">检测更新</span>
+        <span id="as-update-pill-label" class="as-chip-label-hide-sm">更新</span>
       </button>
       <button type="button" id="as-feedback-btn" class="as-icon-btn" title="GitHub 反馈 / 提 Issue（自动脱敏）" aria-label="GitHub 反馈">
         ${ICON_FEEDBACK}

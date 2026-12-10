@@ -48,6 +48,14 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
 
   if (typeof activate !== 'function' && !entryPath) return null;
 
+  const mergedMeta = { ...meta, ...(defaults.meta || {}) };
+  if (!mergedMeta.ui) {
+    const fallbackUi = (mod.ui && typeof mod.ui === 'object')
+      ? { ...mod.ui }
+      : ((mod.panelUrl || mod.webUrl) ? { webUrl: mod.panelUrl || mod.webUrl } : null);
+    if (fallbackUi) mergedMeta.ui = fallbackUi;
+  }
+
   return {
     id,
     name: String(mod.name || meta.name || defaults.name || id),
@@ -70,7 +78,7 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
     ...(entryPath ? { entryPath } : {}),
     ...(typeof activate === 'function' ? { activate } : {}),
     ...(typeof mod.deactivate === 'function' ? { deactivate: mod.deactivate } : {}),
-    meta: { ...meta, ...(defaults.meta || {}) },
+    meta: mergedMeta,
   };
 }
 
@@ -101,6 +109,11 @@ export function createSoulEchoTelemetryPlugin() {
       builtinDemo: true,
       readOnly: true,
       route: '/api/p/soul-echo-telemetry/status',
+      ui: {
+        nativePanel: 'echo',
+        webUrl: '/echo',
+        navLabel: 'ECHO 遥测',
+      },
     },
 
     activate(ctx) {
@@ -337,6 +350,9 @@ export function createFirstClassRepoPluginDescriptors({
       capabilities: Array.isArray(mf.capabilities) ? mf.capabilities.map(String) : ['service', 'route', 'mcp'],
       requires,
       entryPath,
+      ...(mf.ui && typeof mf.ui === 'object' ? { ui: mf.ui } : {}),
+      ...(mf.panelUrl ? { panelUrl: mf.panelUrl } : {}),
+      ...(mf.webUrl ? { webUrl: mf.webUrl } : {}),
       meta: {
         ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}),
         firstClassNative: true,

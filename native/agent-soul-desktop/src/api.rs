@@ -38,6 +38,7 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -106,6 +107,115 @@ impl EchoSurface {
             Self::Summaries => "压缩摘要",
         }
     }
+}
+
+/// 本机 Cross-Encoder 精排硬件画像（脱敏，对齐 `GET /api/echo/reranker/status` 的 `hardware` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerHardwareProfile {
+    pub platform: String,
+    pub arch: String,
+    pub cpu_cores: u32,
+    pub total_ram_gb: f64,
+    pub has_discrete_gpu: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_mb: u64,
+    pub gpu_vendor: Option<String>,
+    pub probe_source: Option<String>,
+    pub summary: String,
+    pub detected_at: Option<String>,
+}
+
+/// 硬件感知精排推荐结论（对齐 `recommendation` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerRecommendation {
+    pub recommended_tier: String,
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub execution_mode: String,
+    pub headline: String,
+    pub reason: String,
+    pub summary: String,
+}
+
+/// 三档精排模型规格与本机安装态（对齐 `tiers[]` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerTierInfo {
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub display_name: String,
+    pub short_name: String,
+    pub approx_size_mb: u64,
+    pub latency_hint: String,
+    pub recommended_for: String,
+    pub strengths: String,
+    pub recommended: bool,
+    pub installed: bool,
+    pub installed_bytes: u64,
+    pub missing_files: Vec<String>,
+    pub installed_at: Option<String>,
+}
+
+/// 受控按需下载实时进度快照（对齐 `download` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerDownloadProgress {
+    pub state: String,
+    pub active_tier: Option<String>,
+    pub use_mirror: bool,
+    pub current_file: Option<String>,
+    pub files_completed: u32,
+    pub files_total: u32,
+    pub bytes_downloaded: u64,
+    pub bytes_total: u64,
+    pub pct: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `GET /api/echo/reranker/status` 响应体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerStatusResponse {
+    pub ok: bool,
+    pub hardware: Option<RerankerHardwareProfile>,
+    pub recommendation: Option<RerankerRecommendation>,
+    pub tiers: Vec<RerankerTierInfo>,
+    pub installed_tiers: Vec<String>,
+    pub active_installed_tier: Option<String>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub mirror_default: Option<bool>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub ms: Option<u64>,
+}
+
+/// `POST /api/echo/reranker/{install,cancel,uninstall}` 通用业务回执。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerActionResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub busy: bool,
+    pub cancelled: bool,
+    pub removed: bool,
+    pub tier: Option<String>,
+    pub use_mirror: Option<bool>,
+    pub reason: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub installed_tiers: Option<Vec<String>>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +287,20 @@ pub enum ApiEvent {
     AvatarAsset {
         key: &'static str,
         bytes: Vec<u8>,
+    },
+    RerankerStatus {
+        force_refresh: bool,
+        result: Result<RerankerStatusResponse, String>,
+    },
+    RerankerInstall {
+        tier: String,
+        use_mirror: bool,
+        result: Result<RerankerActionResponse, String>,
+    },
+    RerankerCancel(Result<RerankerActionResponse, String>),
+    RerankerUninstall {
+        tier: String,
+        result: Result<RerankerActionResponse, String>,
     },
 }
 
@@ -5086,6 +5210,103 @@ impl ApiHub {
             send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeDeleted { id, result: res });
         });
     }
+
+    // ── 15. P1 硬件感知记忆精排推荐与按需安装 (/api/echo/reranker/*) ──
+
+    /// 拉取本机硬件画像、精排三档推荐、已安装态与下载进度（`GET /api/echo/reranker/status`）。
+    pub fn fetch_reranker_status(&self, force_refresh: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = if force_refresh {
+            "/api/echo/reranker/status?refresh=1"
+        } else {
+            "/api/echo/reranker/status"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<RerankerStatusResponse>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerStatus {
+                force_refresh,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发受控白名单按需下载指定精排档位（`POST /api/echo/reranker/install`）。
+    pub fn install_reranker(&self, tier: String, use_mirror: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "tier": tier,
+                "useMirror": use_mirror,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/install",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerInstall {
+                tier,
+                use_mirror,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 取消进行中的精排模型按需下载并清理临时文件（`POST /api/echo/reranker/cancel`）。
+    pub fn cancel_reranker(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/cancel",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerCancel(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 安全卸载指定档位的本机精排模型目录（`POST /api/echo/reranker/uninstall`）。
+    pub fn uninstall_reranker(&self, tier: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "tier": tier }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/uninstall",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerUninstall { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
 }
 
 /// 构造 `POST /api/themes/store/install` 请求体，并透传商店目录项附带的 `manifestUrl`（兼容 `manifest_url`）。
@@ -6576,5 +6797,122 @@ mod v160_api_tests {
 
         let p_none = build_store_install_payload("aurora", Some(json!({ "id": "aurora" })));
         assert!(p_none.get("manifestUrl").is_none());
+    }
+
+    #[test]
+    fn test_reranker_four_routes_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = read_http_request_blocking(&mut sock);
+                let (status_line, body) = if req.starts_with("GET /api/echo/reranker/status?refresh=1 ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"hardware":{"platform":"win32","arch":"x64","cpuCores":16,"totalRamGb":32,"hasDiscreteGpu":true,"gpuName":"RTX 4060","gpuVramMb":8192,"gpuVendor":"nvidia","probeSource":"nvidia-smi","summary":"16 核 CPU · 32 GB 内存 · 8 GB 独显","detectedAt":"2026-12-10T00:00:00Z"},"recommendation":{"recommendedTier":"v2-m3","tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","executionMode":"gpu-with-cpu-fallback","headline":"推荐安装最强精排档","reason":"配有 8 GB 独显，推荐 v2-m3","summary":"16 核 CPU"},"tiers":[{"tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","displayName":"最强精排 · bge-reranker-v2-m3","shortName":"bge-reranker-v2-m3 (ONNX INT8)","approxSizeMb":550,"latencyHint":"GPU 15-35 ms","recommendedFor":"4 GB+ 独显","strengths":"多语长文本最强","recommended":true,"installed":false,"installedBytes":0,"missingFiles":["model_quantized.onnx"],"installedAt":null},{"tier":"off","modelId":null,"displayName":"暂不安装","shortName":"纯 P0","approxSizeMb":0,"latencyHint":"< 30 ms","recommendedFor":"内存 < 8 GB","strengths":"零下载","recommended":false,"installed":true,"installedBytes":0,"missingFiles":[],"installedAt":null}],"installedTiers":[],"activeInstalledTier":"off","download":{"state":"idle","activeTier":null,"useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":0,"bytesDownloaded":0,"bytesTotal":0,"pct":0,"startedAt":null,"finishedAt":null,"error":null},"mirrorDefault":true,"ms":9}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/reranker/install ") {
+                    assert!(req.contains("\"tier\":\"v2-m3\""), "req={req}");
+                    assert!(req.contains("\"useMirror\":true"), "req={req}");
+                    assert!(!req.contains("\"url\""), "must not send url override: {req}");
+                    (
+                        "HTTP/1.1 202 Accepted",
+                        r#"{"ok":true,"accepted":true,"tier":"v2-m3","useMirror":true,"download":{"state":"downloading","activeTier":"v2-m3","useMirror":true,"currentFile":"model_quantized.onnx","filesCompleted":0,"filesTotal":3,"bytesDownloaded":1048576,"bytesTotal":576716800,"pct":1,"startedAt":"2026-12-10T00:00:01Z","finishedAt":null,"error":null},"ms":4}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/reranker/cancel ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"cancelled":true,"tier":"v2-m3","download":{"state":"cancelled","activeTier":"v2-m3","useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":3,"bytesDownloaded":1048576,"bytesTotal":576716800,"pct":1,"startedAt":"2026-12-10T00:00:01Z","finishedAt":"2026-12-10T00:00:02Z","error":null},"ms":2}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/reranker/uninstall ") {
+                    assert!(req.contains("\"tier\":\"v2-m3\""), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"tier":"v2-m3","removed":true,"installedTiers":[],"download":{"state":"idle","activeTier":null,"useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":0,"bytesDownloaded":0,"bytesTotal":0,"pct":0,"startedAt":null,"finishedAt":null,"error":null},"ms":3}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"ok":false,"error":"unexpected route"}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-rerank".into())).unwrap();
+        let wait_ev = || -> ApiEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(ev) = client.try_recv() {
+                    return ev;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("timed out waiting for ApiEvent");
+        };
+
+        client.fetch_reranker_status(true);
+        match wait_ev() {
+            ApiEvent::RerankerStatus {
+                force_refresh,
+                result: Ok(st),
+            } => {
+                assert!(force_refresh && st.ok);
+                assert_eq!(
+                    st.recommendation.as_ref().unwrap().recommended_tier,
+                    "v2-m3"
+                );
+                assert_eq!(st.tiers.len(), 2);
+                assert_eq!(st.tiers[1].model_id, None);
+                assert_eq!(st.hardware.as_ref().unwrap().gpu_vram_mb, 8192);
+            }
+            other => panic!("unexpected event #1: {other:?}"),
+        }
+
+        client.install_reranker("v2-m3".into(), true);
+        match wait_ev() {
+            ApiEvent::RerankerInstall {
+                tier,
+                use_mirror,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "v2-m3");
+                assert!(use_mirror && r.ok && r.accepted);
+                assert_eq!(r.download.as_ref().unwrap().state, "downloading");
+            }
+            other => panic!("unexpected event #2: {other:?}"),
+        }
+
+        client.cancel_reranker();
+        match wait_ev() {
+            ApiEvent::RerankerCancel(Ok(r)) => {
+                assert!(r.ok && r.cancelled);
+                assert_eq!(r.download.as_ref().unwrap().state, "cancelled");
+            }
+            other => panic!("unexpected event #3: {other:?}"),
+        }
+
+        client.uninstall_reranker("v2-m3".into());
+        match wait_ev() {
+            ApiEvent::RerankerUninstall {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "v2-m3");
+                assert!(r.ok && r.removed);
+                assert_eq!(r.installed_tiers.unwrap_or_default().len(), 0);
+            }
+            other => panic!("unexpected event #4: {other:?}"),
+        }
+
+        server_handle.join().unwrap();
     }
 }
