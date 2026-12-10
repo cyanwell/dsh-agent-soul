@@ -9,6 +9,8 @@ import { SettingsView } from './SettingsView';
 @Component
 export struct MainTabs {
   @StorageProp('isDark') isDark: boolean = false;
+  /** 密钥柜重建过的提示（EngineHolder.VAULT_NOTICE_KEY）。 */
+  @StorageLink('vaultNotice') vaultNotice: string = '';
   @State current: number = 0;
   private tabs: TabsController = new TabsController();
   private engine: EngineApi = getEngine();
@@ -28,6 +30,26 @@ export struct MainTabs {
           .padding(4)
           .backgroundColor(this.p.surface2)
           .id('demo_banner')
+      }
+      if (this.vaultNotice.length > 0) {
+        Row({ space: 8 }) {
+          Text(this.vaultNotice)
+            .fontSize(12)
+            .fontColor(this.p.warn)
+            .layoutWeight(1)
+          Button('知道了')
+            .fontSize(12)
+            .height(28)
+            .backgroundColor(this.p.surface1)
+            .fontColor(this.p.textPrimary)
+            .onClick(() => {
+              this.vaultNotice = '';
+            })
+        }
+        .width('100%')
+        .padding(8)
+        .backgroundColor(this.p.surface2)
+        .id('vault_notice')
       }
       Tabs({ barPosition: BarPosition.End, controller: this.tabs, index: this.current }) {
         TabContent() {
