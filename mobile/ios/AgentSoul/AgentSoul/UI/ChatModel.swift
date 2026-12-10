@@ -219,6 +219,8 @@ final class ChatModel: ObservableObject {
             ask = a
         case let .approval(a):
             approval = a
+        case .usage:
+            break
         case let .finished(end):
             error = endMessage(end)
         }
