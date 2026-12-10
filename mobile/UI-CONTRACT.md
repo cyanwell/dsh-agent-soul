@@ -635,7 +635,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 |---|---|---|---|
 | `echoSearch(query: EchoQuery): EchoResult` | 挂起 | 抛 | 查会话、账本、书房三个面 |
 | `searchSessions(query: String, limit: UInt): EchoResult` | 挂起 | 抛 | 会话正文全文检索。等于 `echoSearch(surfaces = [Sessions], mode = All, fresh = true)` |
-| `echoOpen(ptr: String, context: UInt): EchoOpened` | 同步 | 抛 | 打开一个门牌，取回原文和前后文。模型工具 `soul_frame` / `soul_echo_open` 用的是同一套 |
+| `echoOpen(pointer: String, context: UInt): EchoOpened` | 同步 | 抛 | 打开一个门牌，取回原文和前后文。模型工具 `soul_frame` / `soul_echo_open` 用的是同一套。参数不能叫 `ptr`：UniFFI 生成的底层声明里对象句柄就叫 `ptr`，同名会编译失败（`p17_ffi_names` 守卫测试） |
 
 - `EchoQuery`：
   - `query: String`；

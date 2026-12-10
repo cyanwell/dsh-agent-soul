@@ -440,7 +440,11 @@ impl SoulEngine {
 
     /// 打开一个门牌，取回原文和前后各 `context` 帧 / 行（最多 20）。和模型工具 `soul_frame`、`soul_echo_open` 同一套。
     /// 门牌格式不对或指向书房以外报 `Invalid(code = PTR_INVALID, field = ptr)`，不存在报 `NotFound`。
-    pub fn echo_open(&self, ptr: String, context: u32) -> Result<EchoOpened, SoulError> {
+    ///
+    /// 参数不能叫 `ptr`：UniFFI 生成的底层声明里，对象句柄参数就叫 `ptr`，同名会让 Kotlin 报 REDECLARATION、
+    /// C 头文件重复定义参数（p0_contract 的守卫测试会拦）。报错里的 `field` 仍写 `ptr`，那是「门牌」这个字段的名字。
+    pub fn echo_open(&self, pointer: String, context: u32) -> Result<EchoOpened, SoulError> {
+        let ptr = pointer;
         let inner = &self.inner;
         // 归档区的会话：直接把引擎自己的归档区交给 open_ptr（它先查传进去的这一区），
         // 这样读路径带着引擎的整体只读标记，索引对不上时也只在内存里重建
