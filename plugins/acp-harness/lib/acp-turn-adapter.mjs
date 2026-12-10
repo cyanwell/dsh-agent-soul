@@ -16,11 +16,12 @@ import { createAcpRpcClient, makeTypedError, normalizeConfigOptions } from './ac
 import { redactUserHome } from './acp-profiles.mjs';
 import {
   atomicWriteJson,
+  buildApprovalFeedbackPrompt,
   buildFallbackModels,
+  classifyPermissionReply,
   emitAcpSessionUpdate,
   extractModelsFromConfigOptions,
   formatPermissionDetail,
-  matchPermissionOption,
   safeReadJson,
   syncExternalLogIfApplicable,
 } from './acp-translator.mjs';
@@ -119,16 +120,30 @@ export function createAcpTurnAdapter({
       const tc = params?.toolCall || {};
       const opts = Array.isArray(params?.options) ? params.options : [];
       const labels = opts.length ? opts.map((o) => String(o.name || o.optionId || 'Allow')) : ['Allow', 'Deny'];
+      const toolTitle = String(tc.title || tc.name || '工具操作');
       const res = await run.requestApproval({
-        title: `[${profile.name}] 权限审批：${tc.title || tc.name || '工具操作'}`,
+        title: `[${profile.name}] 权限审批：${toolTitle}`,
         detail: formatPermissionDetail(tc),
         options: labels,
       });
       if (!res || !res.ok) return { outcome: { outcome: 'cancelled' } };
-      const chosen = matchPermissionOption(opts, res.answer);
-      return chosen && chosen.optionId
-        ? { outcome: { outcome: 'selected', optionId: String(chosen.optionId) } }
-        : { outcome: { outcome: 'cancelled' } };
+      const classified = classifyPermissionReply(opts, res.answer);
+      if (classified.kind === 'selected' && classified.option?.optionId) {
+        return { outcome: { outcome: 'selected', optionId: String(classified.option.optionId) } };
+      }
+      if (classified.kind === 'feedback') {
+        run.pendingFeedbacks.push({ toolTitle, feedback: classified.feedback });
+        run.onEvent({
+          kind: 'steer_applied',
+          sessionId: run.soulSessionId,
+          count: 1,
+          texts: [`已拦截原操作，将补充说明转交代理调整：${classified.feedback}`],
+        });
+        return classified.rejectOption?.optionId
+          ? { outcome: { outcome: 'selected', optionId: String(classified.rejectOption.optionId) } }
+          : { outcome: { outcome: 'cancelled' } };
+      }
+      return { outcome: { outcome: 'cancelled' } };
     }
 
     if (method === 'elicitation/create') {
@@ -317,6 +332,7 @@ export function createAcpTurnAdapter({
         accReasoning: '',
         emittedTools: new Set(),
         completedTools: new Set(),
+        pendingFeedbacks: [],
       };
       activeRunByAcp.set(binding.acpSessionId, run);
       run.onEvent({ kind: 'step', step: 1, maxSteps: 0, sessionId });
@@ -325,8 +341,19 @@ export function createAcpTurnAdapter({
       if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
       try {
-        const res = await cli.prompt({ sessionId: binding.acpSessionId, prompt: blocks });
-        if (res?.stopReason === 'cancelled' || signal?.aborted) {
+        let res = await cli.prompt({ sessionId: binding.acpSessionId, prompt: blocks });
+        let followups = 0;
+        while (!signal?.aborted && run.pendingFeedbacks.length && followups < 2) {
+          followups += 1;
+          const fbItems = run.pendingFeedbacks.splice(0, run.pendingFeedbacks.length);
+          if (run.accText && !run.accText.endsWith('\n')) {
+            run.accText += '\n\n';
+            run.onEvent({ kind: 'delta', type: 'text', delta: '\n\n', sessionId });
+          }
+          const fbPrompt = buildApprovalFeedbackPrompt(fbItems);
+          res = await cli.prompt({ sessionId: binding.acpSessionId, prompt: [{ type: 'text', text: fbPrompt }] });
+        }
+        if (signal?.aborted || res?.stopReason === 'cancelled') {
           return { ok: false, aborted: true, reason: 'cancelled', text: run.accText, reasoning: run.accReasoning, externalSessionId: binding.acpSessionId };
         }
         syncExternalLogIfApplicable({ autoSyncExternalLogs, profile, dataDir, acpSessionId: binding.acpSessionId }).catch(() => {});

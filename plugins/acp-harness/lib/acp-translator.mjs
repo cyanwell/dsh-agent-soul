@@ -107,19 +107,31 @@ export function formatPermissionDetail(toolCall = {}) {
   return parts.join('\n').slice(0, 1100);
 }
 
-export function matchPermissionOption(options, answerText) {
+const PURE_ALWAYS_DENY_RE = /^(总是拒绝|始终拒绝|永久拒绝|本会话拒绝|always[\s_-]*(?:deny|reject)|(?:deny|reject)[\s_-]*always)$/;
+const PURE_ONCE_DENY_RE = /^(否|不|不行|不要|不用|别|算了|拒绝|取消|不同意|不许|不可|no|n|nope|deny|reject|cancel|reject[\s_-]*once|deny[\s_-]*once)$/;
+const PURE_ALWAYS_ALLOW_RE = /^(总是允许|始终允许|永久允许|本会话允许|本会话允许同类|全部允许|总是同意|always[\s_-]*(?:allow|approve)|(?:allow|approve)[\s_-]*always)$/;
+const PURE_ONCE_ALLOW_RE = /^(是|是的|允许|允许一次|同意|放行|批准|可以|行|好|好的|准了|确定|yes|y|ok|okay|allow|approve|allow[\s_-]*once|approve[\s_-]*once)$/;
+
+/**
+ * 将用户在审批卡中的点选或手打文本分类为明确动作或「驳回并附补充说明」：
+ * - kind: 'selected'        → 精确按钮或纯短肯定/否定词，安全映射到具体 optionId
+ * - kind: 'unmatched_allow' → 纯短允许词，但后端只给 allow_always（无一次性允许项），返回取消绝不放大
+ * - kind: 'feedback'        → 带条件/补充说明的长句（如「可以，但先备份再改」），先安全拒绝原操作再转交代理调整
+ * - kind: 'cancelled'       → 空回复或无法继续
+ */
+export function classifyPermissionReply(options, answerText) {
   const list = Array.isArray(options) ? options : [];
-  if (!list.length) return null;
+  if (!list.length) return { kind: 'cancelled', option: null };
   const raw = String(answerText || '').trim();
   const low = raw.toLowerCase();
-  if (!low) return null;
+  if (!low) return { kind: 'cancelled', option: null };
 
-  // 1) 精确匹配按钮标签或 optionId（用户显式点击按钮，含显式选择「总是允许」）
+  // 1) 精确匹配按钮标签或 optionId（显式点击按钮，含主动点选「总是允许」）
   const exact = list.find((o) =>
     String(o?.name || '').trim().toLowerCase() === low
     || String(o?.optionId || '').trim().toLowerCase() === low
   );
-  if (exact) return exact;
+  if (exact) return { kind: 'selected', option: exact };
 
   const optTag = (o) => String(o?.kind || o?.optionId || '').trim().toLowerCase();
   const optName = (o) => String(o?.name || '').trim().toLowerCase();
@@ -130,46 +142,67 @@ export function matchPermissionOption(options, answerText) {
   const isAllowOpt = (o) => /allow/.test(optTag(o)) && !isRejectOpt(o);
   const isOnceOpt = (o) => /(?:^|[_-])once(?:$|[_-])|allow_once|reject_once/.test(optTag(o));
 
-  const wantsAlways = /always|始终|总是|本会话|永久/.test(low);
-  const wantsDeny = /^(否|拒绝|取消|不同意|不许|no|n|deny|reject|cancel)\b/i.test(low)
-    || /^(否|拒绝|取消|不同意|不许)/.test(low)
-    || /(拒绝|否决|不批准|不放行|不同意|deny|reject)/.test(low);
-  const wantsAllow = !wantsDeny
-    && (/^(是|允许|同意|放行|批准|好|yes|y|ok|allow|approve)\b/i.test(low)
-      || /^(是|允许|同意|放行|批准)/.test(low)
-      || (wantsAlways && /(允许|同意|放行|allow|approve)/.test(low)));
+  const core = low.replace(/[。！!？?.,，~～\s]+$/g, '').trim();
 
-  // 2) 拒绝优先于允许：防止「总是拒绝 / always deny」误命中 allow_always
-  if (wantsDeny) {
-    if (wantsAlways) {
-      return list.find((o) => isRejectOpt(o) && isAlwaysOpt(o))
-        || list.find((o) => isRejectOpt(o))
-        || null;
-    }
-    return list.find((o) => isRejectOpt(o) && isOnceOpt(o))
+  // 2) 纯短拒绝（含「不」「不行」「否」「拒绝」「总是拒绝」等）：拒绝优先于允许
+  if (PURE_ALWAYS_DENY_RE.test(core)) {
+    const picked = list.find((o) => isRejectOpt(o) && isAlwaysOpt(o))
+      || list.find((o) => isRejectOpt(o))
+      || null;
+    return picked ? { kind: 'selected', option: picked } : { kind: 'cancelled', option: null };
+  }
+  if (PURE_ONCE_DENY_RE.test(core)) {
+    const picked = list.find((o) => isRejectOpt(o) && isOnceOpt(o))
       || list.find((o) => isRejectOpt(o) && !isAlwaysOpt(o))
       || list.find((o) => isRejectOpt(o))
       || null;
+    return picked ? { kind: 'selected', option: picked } : { kind: 'cancelled', option: null };
   }
 
-  // 3) 仅在明确表达「总是 / 始终 / 本会话 / always」时允许命中 allow_always；
-  //    否则可安全降级到 allow_once（只收缩，不放大）
-  if (wantsAllow && wantsAlways) {
-    return list.find((o) => isAllowOpt(o) && isAlwaysOpt(o))
+  // 3) 纯短总是允许：显式授权 allow_always，找不到时可安全降级到 allow_once
+  if (PURE_ALWAYS_ALLOW_RE.test(core)) {
+    const picked = list.find((o) => isAllowOpt(o) && isAlwaysOpt(o))
       || list.find((o) => isAllowOpt(o) && isOnceOpt(o))
       || list.find((o) => isAllowOpt(o) && !isAlwaysOpt(o))
       || null;
+    return picked ? { kind: 'selected', option: picked } : { kind: 'unmatched_allow', option: null };
   }
 
-  // 4) 普通「是 / 允许 / yes / ok / allow」严守最小权限：
-  //    优先 allow_once，其次不含 always 的普通 allow，绝不回落到 allow_always
-  if (wantsAllow) {
-    return list.find((o) => isAllowOpt(o) && isOnceOpt(o))
+  // 4) 纯短单次允许（含「是」「允许」「可以」「行」「好」「yes」「ok」）：
+  //    严守最小权限，仅匹配 allow_once 或不含 always 的普通 allow，绝不回落到 allow_always
+  if (PURE_ONCE_ALLOW_RE.test(core)) {
+    const picked = list.find((o) => isAllowOpt(o) && isOnceOpt(o))
       || list.find((o) => isAllowOpt(o) && !isAlwaysOpt(o))
       || null;
+    return picked ? { kind: 'selected', option: picked } : { kind: 'unmatched_allow', option: null };
   }
 
-  return null;
+  // 5) 非纯短指令视为用户的补充说明/条件修改（例如「可以，但先备份再改」「别改这个文件」）：
+  //    仅返回一次性拒绝选项（绝不选 reject_always 以免永久拉黑工具），并携带原话转发给代理调整方案
+  const safeRejectOnce = list.find((o) => isRejectOpt(o) && isOnceOpt(o))
+    || list.find((o) => isRejectOpt(o) && !isAlwaysOpt(o))
+    || null;
+  return { kind: 'feedback', option: null, rejectOption: safeRejectOnce, feedback: raw };
+}
+
+export function matchPermissionOption(options, answerText) {
+  const res = classifyPermissionReply(options, answerText);
+  return res.kind === 'selected' ? res.option : null;
+}
+
+export function buildApprovalFeedbackPrompt(items = []) {
+  const lines = [
+    '[系统转达·用户审批补充说明]',
+    '刚才待审批的操作已被拦截，未按原参数执行。用户在审批框中给出的补充要求如下：',
+  ];
+  for (const it of Array.isArray(items) ? items : []) {
+    const tool = String(it?.toolTitle || '待审批操作').slice(0, 120);
+    const fb = String(it?.feedback || '').slice(0, 1200);
+    lines.push(`- 对应操作：${tool}`);
+    lines.push(`- 用户要求：${fb}`);
+  }
+  lines.push('请严格按用户的补充要求调整方案后再继续执行或回复；如调整后仍需敏感操作，请重新发起审批。');
+  return lines.join('\n');
 }
 
 export function emitAcpSessionUpdate(run, update) {
