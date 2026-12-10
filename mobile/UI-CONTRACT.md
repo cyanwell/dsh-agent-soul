@@ -703,9 +703,9 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `ContextStats` 新加字段，都是可空，默认 null：
   - 六槽位里另外四个：`personaTokens`、`manualTokens`、`indexTokens`、`toolsTokens`（正文、包尾原来就有）；
   - `cacheReadTokens`、`cacheWriteTokens`；
-  - `breakReason: String?`：前缀缓存断开的原因，如 `model-switch`、`compact`、`persona-changed`。
+  - `breakReason: String?`：前缀缓存断开的原因，取 `model-switch`、`tools-changed`、`compact`、`persona-changed`、`manual-changed`、`index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了时为 null。
 - `UsageView` 加 `cacheWriteTokens: ULong = 0`、`cacheMissTokens: ULong = 0`。
-- `FrameView` 加 `reasoning: String? = null`：历史 assistant 帧里存了思考内容就给出来。
+- `FrameView` 加 `reasoning: String? = null`：历史 assistant 帧里存了思考内容就给出来，最多 16000 字。
 
 #### D. 用量与价格
 
@@ -749,7 +749,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `arkRestore(path: String, dryRun: Boolean): ArkRestoreReport` | 挂起 | 抛 | 还原，见下 |
 
 - `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。约定放在 `<cacheDir>/agentsoul/ark-import/`，保留原扩展名；内核不限定目录，也不删这个文件，由 App 清理。
-- `BundleKind` 只按内容判断，不看扩展名。
+- `BundleKind` 只按内容判断，不看扩展名。本 App 的导出包是 tar，按 ustar 头认；方舟文件按「每行都能解析成账本条目的 JSONL」认。
 - `ExportReport` 加 `manifestSha256: String = ""`。
 - 认得两种文件（`BundleKind`）：
   - `MobileExport`：本 App 导出的包；
@@ -762,6 +762,10 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - **`MobileExport`**：先校验（清单、路径、密钥扫描），再解到暂存区，返回 `restartRequired = true`。App 关掉引擎再打开，打开时先把现有数据根整个挪到备份目录（`backupPath`），再换上暂存区。
     - 本机的 `config/` 整个保留：供应商、密钥、实例 ID、连接电脑都跟设备走，不跟包走。
     - 换机还原后，API Key 要重新输入。
+    - 账本是整个换掉，不是逐行导入，所以 `importedRows` 恒为 0，看 `restoredFiles`。
+    - 暂存区在数据根旁边的 `<数据根>.restore-pending/`，解包时逐个文件核对 sha256，写完才放完成标记。换根中途出错会退回旧根；进程被杀，下次打开会接着换完。
+    - 打开引擎时换根的结果写在 `BootstrapReport.restoreNote: String? = null`（FFI 17 新字段）。换了根，或者暂缓、失败，这里都有一句给人看的话；没有待换的就是 null。
+    - 旧数据挪进备份目录（`backupPath`）后不会自动清理，界面可以提示用户确认没问题后删掉。
   - `dryRun = true` 只校验、只统计，一个字节都不写。
   - 整体只读时报 `ReadOnly`。
 
@@ -808,7 +812,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 
 - `ProviderInput` 加：
   - `temperature: Double? = null`，取值 0..=2，不填用 0.7；
-  - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。
+  - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。gemini 协议下选 `bearer` / `x-api-key` / `both` 时，仍按 gemini 的规矩发 `x-goog-api-key`。`query` 方式出错时，报错文本里不带 key。
 - `ProviderView` 加 `temperature: Double?`、`authStyle: String`。
 
 #### H. 引擎生命周期

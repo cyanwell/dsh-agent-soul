@@ -254,8 +254,8 @@ fn open_three_kinds_and_rejects() {
     // —— 一段帧 ——
     let r = w.engine.echo_open(format!("v4log:{sid}#seq={}-{}", seqs[1], seqs[3]), 0).unwrap();
     assert!(r.segments.len() == 3 && r.segments.iter().all(|s| s.focus), "{r:#?}");
-    // context 超过 20 按 20 算（这里一共 7 帧：会话头加 6 句）
-    assert_eq!(w.engine.echo_open(format!("v4log:{sid}#seq={}", seqs[2]), 1000).unwrap().segments.len(), 7);
+    // context 超过 20 按 20 算（这里一共 7 帧：会话头加 6 句；会话头没有正文，当前后文时跳过，所以是 6 段）
+    assert_eq!(w.engine.echo_open(format!("v4log:{sid}#seq={}", seqs[2]), 1000).unwrap().segments.len(), 6);
 
     // —— 账本行 ——
     let rows: Vec<u64> = ["一", "二", "三"].iter().map(|t| w.fact(&format!("事实{t}")).row_id).collect();

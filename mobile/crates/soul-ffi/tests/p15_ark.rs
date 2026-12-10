@@ -151,7 +151,7 @@ fn titles(engine: &SoulEngine) -> Vec<String> {
 }
 
 fn ledger_texts(engine: &SoulEngine) -> Vec<String> {
-    engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap().entries.into_iter().map(|e| e.text).collect()
+    engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap().entries.into_iter().map(|e| e.text).collect()
 }
 
 /// 一个目录下全部文件的 (相对路径, 内容)。
@@ -389,14 +389,14 @@ fn desktop_jsonl_imports_once_and_never_leads() {
     let rt = rt();
     let dir = tempfile::tempdir().unwrap();
     let (engine, _e) = open(dir.path(), true);
-    let total0 = engine.ledger_page(LedgerQuery { after_row: 0, limit: 1 }).unwrap().total;
+    let total0 = engine.ledger_page(LedgerQuery { after_row: 0, limit: 1, entry_type: None, keyword: None }).unwrap().total;
     let ark = inbox(dir.path()).join("mo-ledger.jsonl");
     std::fs::write(&ark, desktop_jsonl()).unwrap();
 
     let r = rt.block_on(engine.ark_restore(path_str(&ark), false)).unwrap();
     assert_eq!((r.kind, r.dry_run, r.imported_rows, r.skipped_rows, r.restart_required), (BundleKind::DesktopLedgerJsonl, false, 4, 0, false));
     assert!(r.problems.is_empty() && r.backup_path.is_none());
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     assert_eq!(page.total, total0 + 4);
     let imported: Vec<&LedgerEntryView> = page.entries.iter().filter(|e| e.imported).collect();
     assert_eq!(imported.len(), 4);
