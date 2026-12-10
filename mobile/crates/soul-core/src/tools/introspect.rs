@@ -8,12 +8,12 @@
 //!
 //! ## soul_persona（电脑端 `persona/layer.mjs` 的 `PersonaLayer`：按配置装一组文件，分 core / work / context 三档，超 80000B 从最可换的裁）
 //! - 手机端的人格层就是自我层：`hub/SELF.md` 由 `SELF.src.md` + `USER.md` + `MEMORY.md` 装配（`echo/self_asm.rs`），
-//!   引擎每个回合开头读一次，拼进 system 的 ① persona。这里回 SELF.md 全文（带和引擎一样的标题行）、各层字节数、
+//!   引擎每个回合开头读一次，拼进 system 的 ① persona。这里先回引擎拼进去的原文，再回各层字节数、
 //!   SELF.md 和源文件是否一致、预算 12288B。
+//! - 原文和引擎是同一个函数算的：`persona::persona_text(paths, &persona::ledger_name(paths))`（soul-ffi 的
+//!   `turns::persona` 就是转调它）。SELF.md 为空时是内置默认人格，末尾那句账本展示名提示也在里面。
 //! - 没有分档，也不按层裁：超预算整份判 error、不截断，旧的 SELF.md 照用；拼上下文时 persona 也不参与预算裁剪。
 //!   所以「裁剪记录」写的是这两件事，不会出现「裁掉了某一层」。
-//! - 引擎拼 persona 时还会做两件事：SELF.md 为空就换成内置默认人格；末尾加一句账本展示名提示。这两样在 soul-ffi
-//!   （`turns::persona`、`appcfg::ledger_name`），soul-core 里没有公开接口，这里读不到原文，只在输出里说明。
 //! - 输出先过一遍写前脱敏（`redact_before_persist`）：工具结果会落进会话帧，自我层里万一有密钥，不跟着落盘，并提示去删。
 //!
 //! ## soul_context（电脑端 `organs/context.mjs`）
@@ -56,6 +56,7 @@ use crate::compact::estimate_segmented_tokens;
 use crate::echo::ngram;
 use crate::echo::self_asm::{self, SELF_BUDGET_BYTES};
 use crate::paths::Paths;
+use crate::persona;
 use crate::redact::redact_before_persist;
 use crate::session::SessionStore;
 use crate::session::frame::{is_session_id, now_ms};
@@ -74,9 +75,6 @@ fn ro_stores(paths: &Paths) -> (SessionStore, SessionStore) {
 /// 自我层的源文件，顺序同 `self_asm::render`。
 const SELF_LAYERS: [(&str, &str); 3] = [("SELF.src.md", "自我源"), ("USER.md", "关于他"), ("MEMORY.md", "热记忆")];
 
-/// 引擎拼 ① persona 时 SELF.md 前面的标题行（soul-ffi `turns::persona`）。
-const SELF_TITLE: &str = "===== 自我层（SELF） =====";
-
 /// 与 `self_asm` 去 HTML 注释的规则相同（那边是私有的）；这里只用来判断一层有没有被拼进去。
 static HTML_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").expect("合法正则"));
 
@@ -86,20 +84,16 @@ fn persona_report(paths: &Paths) -> String {
     let rendered = self_asm::render(paths);
     let in_use = current.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let mut out = Vec::new();
-    let mut redacted = false;
-    match in_use {
-        Some(s) => {
-            let body = format!("{SELF_TITLE}\n{s}");
-            let shown = redact_before_persist(&body);
-            redacted = shown != body;
-            out.push(shown);
-        }
-        None => out.push(
-            "（hub/SELF.md 还没装配或是空的：这一轮用的是引擎内置的默认人格。默认人格写在程序里、不在数据目录，这个工具读不到原文。）".to_string(),
-        ),
-    }
+    // 引擎这一轮拼进 system 的原文（同一个函数），落进会话帧前先脱敏
+    let body = persona::persona_text(paths, &persona::ledger_name(paths));
+    let shown = redact_before_persist(&body);
+    let redacted = shown != body;
+    out.push(shown);
     out.push(String::new());
     out.push("---".into());
+    if in_use.is_none() {
+        out.push("hub/SELF.md 还没装配或是空的，上面是引擎内置的默认人格（写在程序里，不在数据目录）。".into());
+    }
     out.push("分层（hub/SELF.md 由下面几层按顺序装配；HTML 注释去掉，空层不拼）：".into());
     let mut layers = 0;
     for (file, label) in SELF_LAYERS {
@@ -138,7 +132,7 @@ fn persona_report(paths: &Paths) -> String {
     if redacted {
         out.push("⚠ 自我层里有疑似密钥（上面已遮成 ***）：它们会随人格进每一轮的上下文，请从 SELF.src.md / USER.md / MEMORY.md 里删掉。".into());
     }
-    out.push("（引擎拼 system 时，人格层后面还接一句账本展示名的提示，这里看不到；人格在每个回合开头读一次，回合中途重装配要到下一轮才生效。）".into());
+    out.push("（上面的原文和引擎拼 system 时用的是同一个函数，末尾那句是账本展示名的提示；人格在每个回合开头读一次，回合中途重装配或改账本名要到下一轮才生效。）".into());
     out.join("\n")
 }
 
@@ -148,7 +142,7 @@ impl Tool for SoulPersona {
         "soul_persona"
     }
     fn description(&self) -> &'static str {
-        "取当前人格层全文（分层 + 裁剪记录），只读。手机端的人格层就是自我层：hub/SELF.md 由 SELF.src.md（自我源）、USER.md（关于他）、MEMORY.md（热记忆）装配，每个回合开头拼进 system。回全文、各层字节数、和源文件是否一致、12288 字节预算；超预算时整份不换（不按层裁），会写明。"
+        "取当前人格层全文（分层 + 裁剪记录），只读。手机端的人格层就是自我层：hub/SELF.md 由 SELF.src.md（自我源）、USER.md（关于他）、MEMORY.md（热记忆）装配，每个回合开头拼进 system。先回引擎拼进去的原文（没装配时是默认人格，末尾含账本展示名提示），再回各层字节数、和源文件是否一致、12288 字节预算；超预算时整份不换（不按层裁），会写明。"
     }
     fn parameters(&self) -> Value {
         json!({"type": "object", "properties": {}})
@@ -718,7 +712,10 @@ mod tests {
         let r = call(&env, &SoulPersona, json!({})).await;
         assert!(r.ok, "{r:?}");
         let c = &r.content;
-        assert!(c.contains("默认人格"), "{c}");
+        // 没装配时回的就是引擎用的默认人格原文，末尾带默认账本名
+        assert!(c.starts_with(persona::DEFAULT_PERSONA), "{c}");
+        assert!(c.contains(&format!("界面上叫「{}」", persona::DEFAULT_LEDGER_NAME)), "{c}");
+        assert!(c.contains("引擎内置的默认人格"), "{c}");
         assert_eq!(c.matches("没有这个文件").count(), 3, "{c}");
         assert!(c.contains("已装 0 层，SELF.md 0B / 预算 12288B"), "{c}");
         assert!(c.contains("SELF.md 还没装配"), "{c}");
@@ -735,7 +732,9 @@ mod tests {
         fs::write(h.join("MEMORY.md"), "<!-- 模板说明 -->\n").unwrap();
         self_asm::assemble(&env.paths).unwrap();
         let c = call(&env, &SoulPersona, json!({})).await.content;
-        assert!(c.starts_with("===== 自我层（SELF） =====\n# 我\n\n我叫小墨。\n\n## 关于他（USER.md）\n他喜欢喝茶。\n\n---\n"), "{c}");
+        assert!(c.starts_with("===== 自我层（SELF） =====\n# 我\n\n我叫小墨。\n\n## 关于他（USER.md）\n他喜欢喝茶。\n\n（你的账本在界面上叫「"), "{c}");
+        assert!(c.contains("固定写法。）\n\n---\n"), "{c}");
+        assert!(!c.contains("引擎内置的默认人格"), "{c}");
         assert!(c.contains("已装 2 层"), "{c}");
         assert!(c.contains("MEMORY.md（热记忆）：") && c.contains("去掉注释后是空的"), "{c}");
         assert!(c.contains("SELF.md 和源文件一致"), "{c}");
@@ -753,6 +752,26 @@ mod tests {
         assert!(c.contains("超过预算") && c.contains("这一轮用的就是它") && c.contains("我叫小墨"), "{c}");
         assert!(c.contains("整份没装进来"), "{c}");
         assert_eq!(fs::read(h.join("SELF.md")).unwrap(), before, "只读：SELF.md 一个字节都没动");
+    }
+
+    #[tokio::test]
+    async fn persona_text_matches_engine_with_ledger_name() {
+        let (_d, env) = env();
+        fs::create_dir_all(env.paths.config()).unwrap();
+        fs::write(env.paths.config().join("app.json"), r#"{"ledgerName":"小本子"}"#).unwrap();
+        // 没装配：默认人格 + 用户起的账本名
+        let c = call(&env, &SoulPersona, json!({})).await.content;
+        let engine = persona::persona_text(&env.paths, &persona::ledger_name(&env.paths));
+        assert!(c.starts_with(&format!("{engine}\n\n---\n")), "和引擎拼进 system 的原文一字不差：{c}");
+        assert!(engine.contains("「小本子」"));
+        // 装配之后：换成 SELF.md，仍然和引擎同一份
+        let h = hub(&env);
+        fs::write(h.join("SELF.src.md"), "我叫小墨。").unwrap();
+        self_asm::assemble(&env.paths).unwrap();
+        let c = call(&env, &SoulPersona, json!({})).await.content;
+        let engine = persona::persona_text(&env.paths, "小本子");
+        assert!(c.starts_with(&format!("{engine}\n\n---\n")), "{c}");
+        assert!(!c.starts_with(persona::DEFAULT_PERSONA), "{c}");
     }
 
     #[tokio::test]
