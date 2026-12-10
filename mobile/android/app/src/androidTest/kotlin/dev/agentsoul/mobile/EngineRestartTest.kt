@@ -1,24 +1,33 @@
 package dev.agentsoul.mobile
 
+import android.os.Build
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.agentsoul.mobile.core.EngineConfig
 import dev.agentsoul.mobile.core.ModelSelection
 import dev.agentsoul.mobile.core.ProviderInput
 import dev.agentsoul.mobile.core.SessionFilter
+import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnOutcome
 import dev.agentsoul.mobile.core.UserInput
+import dev.agentsoul.mobile.engine.EngineEventsBridge
+import dev.agentsoul.mobile.engine.KeystoreCipher
 import dev.agentsoul.mobile.engine.TurnSession
+import dev.agentsoul.mobile.ui.ark.deleteRestoreBackup
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 /**
  * [dev.agentsoul.mobile.engine.EngineHolder.restartEngine]（UI-CONTRACT §1.17 H；方舟导回手机导出包后换根用）：
@@ -83,4 +92,75 @@ class EngineRestartTest {
         val err = runCatching { old.createSession("旧对象不该能写") }.exceptionOrNull()
         assertTrue("旧对象应报 Busy(ENGINE_CLOSED)：$err", err is SoulException.Busy && err.code == "ENGINE_CLOSED")
     }
+
+    /**
+     * 方舟还原手机导出包 → 关掉再打开（换根）→ 数据根旁边留下 `<数据根>.before-restore-<时间>` → 方舟页的
+     * [deleteRestoreBackup] 删得掉它，别的目录一律拒绝。
+     *
+     * 换根会把整个数据根挪走，所以不碰 App 自己的数据：在 cacheDir 下的独立临时根上开一个引擎，
+     * 关闭和重开照 restartEngine 的做法（shutdown → 同一配置 open），用完整个删掉。
+     */
+    @Test
+    fun restoreLeavesBackupThatOnlyTheBackupRuleCanDelete() = runBlocking {
+        val home = File(ctx.cacheDir, "restore-backup-test-${System.nanoTime()}").apply { mkdirs() }
+        val config = EngineConfig(
+            dataRoot = File(home, "data").absolutePath,
+            cacheDir = File(home, "cache").absolutePath,
+            appVersion = "restore-backup-test",
+            deviceModel = Build.MODEL ?: "unknown",
+            androidApi = Build.VERSION.SDK_INT.toUInt(),
+            locale = "zh-CN",
+            debugTools = true,
+        )
+        var engine: SoulEngine? = null
+        try {
+            val first = SoulEngine.open(config, KeystoreCipher(), EngineEventsBridge())
+            engine = first
+            val sid = first.createSession("删备份用例").sessionId
+            val export = first.exportBundle("EngineRestartTest")
+            assertTrue("导出不该被密钥扫描拦下：${export.blocked}", export.blocked.isEmpty())
+            val staged = File(home, "ark-import/test-export.tar").apply { parentFile?.mkdirs() }
+            File(export.path).copyTo(staged, overwrite = true)
+
+            val dry = first.arkRestore(staged.absolutePath, true)
+            assertTrue("演练应认出手机导出包、要求重启：$dry", dry.restartRequired)
+            assertEquals("还没还原，不该有备份", emptyList<File>(), backups(home))
+            val r = first.arkRestore(staged.absolutePath, false)
+            assertTrue("还原应要求重启：$r", r.restartRequired)
+
+            // 关掉再打开：打开时把现在的数据根挪去备份，再换上暂存区
+            first.shutdown(3000u)
+            val second = SoulEngine.open(config, KeystoreCipher(), EngineEventsBridge())
+            engine = second
+            assertNotNull("换了根就有换根说明", second.bootstrapReport().restoreNote)
+            assertTrue("包里的会话还在", second.listSessions(SessionFilter(archived = false)).any { it.sessionId == sid })
+            val made = backups(home)
+            assertEquals("数据根旁边多了一个 .before-restore- 目录：$made", 1, made.size)
+            val backup = made.single()
+
+            // 名字不带标记的同级目录：拒绝
+            val decoy = File(home, "data-decoy").apply { mkdirs() }
+            File(decoy, "keep.txt").writeText("留着")
+            assertFalse("不带 .before-restore- 的同级目录不该删", deleteRestoreBackup(decoy.absolutePath, home))
+            assertTrue("拒绝后它还在", File(decoy, "keep.txt").isFile)
+            // 名字带标记、但不在数据根旁边（多了一层）：拒绝
+            val nested = File(decoy, "data.before-restore-nested").apply { mkdirs() }
+            assertFalse("不在数据根旁边的不该删", deleteRestoreBackup(nested.absolutePath, home))
+            assertTrue("拒绝后它还在", nested.isDirectory)
+            // 正在用的数据根：名字不带标记，拒绝
+            assertFalse("正在用的数据根不该删", deleteRestoreBackup(config.dataRoot, home))
+            assertTrue(File(config.dataRoot).isDirectory)
+
+            assertTrue("备份目录应删得掉", deleteRestoreBackup(backup.absolutePath, home))
+            assertFalse("备份目录没了", backup.exists())
+            assertTrue("删完新引擎照常能写", second.createSession("删备份以后").sessionId.isNotEmpty())
+        } finally {
+            engine?.shutdown(3000u)
+            home.deleteRecursively()
+        }
+    }
+
+    /** [home] 下一层、名字带 `.before-restore-` 的目录。 */
+    private fun backups(home: File): List<File> =
+        home.listFiles { f -> f.isDirectory && f.name.contains(".before-restore-") }?.toList() ?: emptyList()
 }
