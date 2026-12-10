@@ -1,26 +1,91 @@
-// 首启做完以后的主界面：底栏三页（对话 / 记忆 / 设置）。没接上真引擎时顶部常驻「演示模式」。
+// 首启做完以后的主界面：底栏四页（对话 / 记忆 / 事件 / 设置；同安卓底栏，灵境以后再搬）。
+// 顶部常驻：只读告警横幅（G02）、没接上真引擎时的「演示模式」、密钥柜重建过的提示。
+// 「事件」页是收件箱（G10），底栏上带未读角标（绑 EngineBus 的 BUS_INBOX_UNREAD_KEY = 'busInboxUnread'）。
 import { EngineApi } from '../engine/EngineApi';
 import { getEngine } from '../engine/EngineHolder';
 import { Palette, paletteFor } from '../common/Theme';
 import { ChatView } from './ChatView';
+import { InboxView } from './InboxView';
 import { LedgerView } from './LedgerView';
 import { SettingsView } from './SettingsView';
+import { ReadOnlyBanner } from './Widgets';
+
+const TAB_CHAT: number = 0;
+const TAB_MEMORY: number = 1;
+const TAB_EVENTS: number = 2;
+const TAB_SETTINGS: number = 3;
 
 @Component
 export struct MainTabs {
   @StorageProp('isDark') isDark: boolean = false;
   /** 密钥柜重建过的提示（EngineHolder.VAULT_NOTICE_KEY）。 */
   @StorageLink('vaultNotice') vaultNotice: string = '';
-  @State current: number = 0;
+  /** 收件箱未读数（EngineBus.BUS_INBOX_UNREAD_KEY，装饰器里写字面值）。 */
+  @StorageProp('busInboxUnread') unread: number = 0;
+  @State current: number = TAB_CHAT;
   private tabs: TabsController = new TabsController();
   private engine: EngineApi = getEngine();
+  /** 设置页的导航栈：只读横幅的「去心跳体检」要从这里直接推到「灵魂机制」。 */
+  private settingsStack: NavPathStack = new NavPathStack();
 
   get p(): Palette {
     return paletteFor(this.isDark);
   }
 
+  goTab(i: number): void {
+    this.current = i;
+    this.tabs.changeIndex(i);
+  }
+
+  /** 只读横幅的「去心跳体检」：切到设置页，推「灵魂机制」（已经在那一页就不重复推）。 */
+  goCheck(): void {
+    this.goTab(TAB_SETTINGS);
+    const names = this.settingsStack.getAllPathName();
+    if (names.length === 0 || names[names.length - 1] !== 'soul') {
+      this.settingsStack.pushPathByName('soul', '');
+    }
+  }
+
+  /** 底栏一项。未读角标直接读 this.unread（@Builder 参数按值传，会变的东西不走参数）。 */
+  @Builder
+  tabItem(index: number, label: string) {
+    Column() {
+      if (index === TAB_EVENTS) {
+        Badge({
+          count: this.unread,
+          maxCount: 99,
+          position: BadgePosition.RightTop,
+          style: { badgeSize: 16, fontSize: 10, badgeColor: this.p.err, color: '#FFFFFFFF' }
+        }) {
+          Text(label)
+            .fontSize(15)
+            .fontColor(this.current === index ? this.p.accentPrimary : this.p.textMuted)
+            .fontWeight(this.current === index ? FontWeight.Medium : FontWeight.Normal)
+            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+        }
+        .id('events_unread')
+      } else {
+        Text(label)
+          .fontSize(15)
+          .fontColor(this.current === index ? this.p.accentPrimary : this.p.textMuted)
+          .fontWeight(this.current === index ? FontWeight.Medium : FontWeight.Normal)
+          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .id(`tab_${index}`)
+  }
+
   build() {
     Column() {
+      ReadOnlyBanner({
+        canCheck: true,
+        onCheck: () => {
+          this.goCheck();
+        }
+      })
       if (this.engine.kind === 'fake') {
         Text('演示模式：没接上引擎，下面的数据都是假的')
           .fontSize(12)
@@ -55,28 +120,33 @@ export struct MainTabs {
         TabContent() {
           ChatView({
             goSettings: () => {
-              this.current = 2;
-              this.tabs.changeIndex(2);
+              this.goTab(TAB_SETTINGS);
             }
           })
         }
-        .tabBar('对话')
+        .tabBar(this.tabItem(TAB_CHAT, '对话'))
 
         TabContent() {
           LedgerView()
         }
-        .tabBar('记忆')
+        .tabBar(this.tabItem(TAB_MEMORY, '记忆'))
 
         TabContent() {
-          SettingsView()
+          InboxView()
         }
-        .tabBar('设置')
+        .tabBar(this.tabItem(TAB_EVENTS, '事件'))
+
+        TabContent() {
+          SettingsView({ stack: this.settingsStack })
+        }
+        .tabBar(this.tabItem(TAB_SETTINGS, '设置'))
       }
       .layoutWeight(1)
       .barBackgroundColor(this.p.surface1)
       .onChange((i: number) => {
         this.current = i;
       })
+      .id('main_tabs')
     }
     .width('100%')
     .height('100%')
