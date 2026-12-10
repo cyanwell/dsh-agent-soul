@@ -2,7 +2,7 @@
 //! - 消息按 `messageId` 归并：同 id 的片接到同一条消息上；没有 id（v1 的老 agent）时，连续的同类片并成一条；
 //! - 工具调用按 `toolCallId` upsert：`tool_call` 新建或整条替换，`tool_call_update` 只改给了的字段
 //!   （`content`、`locations` 给了就整组替换）；先来 update、后来 tool_call 也能对上；
-//! - 计划每次全量替换；用量取最后一次；其余种类只计数。
+//! - 计划每次全量替换；用量取最后一次；配置项、模式和其余种类只计数（配置状态由连接按会话保存）。
 //!
 //! 以后切到 v2（`session/resume` + 回放、按 id 的增量），上层只认这份时间线，不用跟着改。
 
@@ -92,8 +92,9 @@ impl Transcript {
                 self.usage = Some(u.clone());
                 Applied::Usage
             }
-            SessionUpdate::Other { kind, .. } => {
-                *self.ignored.entry(kind.clone()).or_default() += 1;
+            // 配置项、模式是会话状态，不进时间线（连接上另有一份，见 `AcpConnection::session_config`）
+            other @ (SessionUpdate::ConfigOptionUpdate(_) | SessionUpdate::CurrentModeUpdate(_) | SessionUpdate::Other { .. }) => {
+                *self.ignored.entry(other.kind().to_string()).or_default() += 1;
                 Applied::Ignored
             }
         }

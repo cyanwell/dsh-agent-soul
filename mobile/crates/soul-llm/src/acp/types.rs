@@ -8,8 +8,9 @@ use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use super::config::{ConfigOption, SessionModeState};
 use super::content::{ContentBlock, SessionUpdate, ToolCallUpdate};
-use super::de::{Meta, lenient, lenient_vec, str_enum, tag_of, tagged};
+use super::de::{Meta, lenient, lenient_opt_vec, lenient_vec, str_enum, tag_of, tagged};
 use super::rpc::RequestId;
 
 /// ACP 稳定版的协议版本。只在破坏性变化时加 1。
@@ -23,6 +24,12 @@ pub mod method {
     pub const SESSION_LOAD: &str = "session/load";
     pub const SESSION_LIST: &str = "session/list";
     pub const SESSION_PROMPT: &str = "session/prompt";
+    /// 恢复会话：不回放历史（agent 要声明 `sessionCapabilities.resume`）。
+    pub const SESSION_RESUME: &str = "session/resume";
+    /// 关会话（agent 要声明 `sessionCapabilities.close`）。
+    pub const SESSION_CLOSE: &str = "session/close";
+    pub const SESSION_SET_MODE: &str = "session/set_mode";
+    pub const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
     /// 通知。
     pub const SESSION_CANCEL: &str = "session/cancel";
     // agent → 客户端
@@ -79,6 +86,26 @@ pub struct ElicitationCapabilities {
     pub meta: Option<Meta>,
 }
 
+/// 配置项能力：`select` 默认支持，`boolean` 要声明。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigOptionsCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub boolean: Option<EmptyCapability>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
+/// 客户端的会话能力。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSessionCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub config_options: Option<ConfigOptionsCapabilities>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
 /// 客户端能力。手机端不开文件系统和终端（只开会话面，见调研报告 §6 的审批规则）。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +114,8 @@ pub struct ClientCapabilities {
     pub fs: FileSystemCapabilities,
     #[serde(default, deserialize_with = "lenient")]
     pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub session: Option<ClientSessionCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub elicitation: Option<ElicitationCapabilities>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
@@ -106,11 +135,15 @@ pub struct InitializeRequest {
 }
 
 impl InitializeRequest {
-    /// 手机端的标准握手：v1，不开 fs / terminal，支持表单式提问。
+    /// 手机端的标准握手：v1，不开 fs / terminal，支持表单式提问，配置项单选和开关都支持。
     pub fn agentsoul(client_version: &str) -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION,
             client_capabilities: ClientCapabilities {
+                session: Some(ClientSessionCapabilities {
+                    config_options: Some(ConfigOptionsCapabilities { boolean: Some(EmptyCapability::default()), meta: None }),
+                    meta: None,
+                }),
                 elicitation: Some(ElicitationCapabilities { form: Some(EmptyCapability::default()), ..Default::default() }),
                 ..Default::default()
             },
@@ -207,11 +240,12 @@ pub struct NewSessionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct NewSessionResponse {
     pub session_id: String,
-    /// 模式和配置项（模型、思考强度）这一期原样保留，第 1 期再解析。
+    /// 会话模式（旧接口）。
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub modes: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub config_options: Option<Vec<Value>>,
+    pub modes: Option<SessionModeState>,
+    /// 配置项（模型、思考档位……）。连接会按会话记下，见 `AcpConnection::session_config`。
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_opt_vec")]
+    pub config_options: Option<Vec<ConfigOption>>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub meta: Option<Meta>,
 }
@@ -233,9 +267,50 @@ pub struct LoadSessionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct LoadSessionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub modes: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
-    pub config_options: Option<Vec<Value>>,
+    pub modes: Option<SessionModeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_opt_vec")]
+    pub config_options: Option<Vec<ConfigOption>>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
+/// 恢复会话：和载入不同，**不回放历史**（v2 的做法；断线补拉配合 `_meta["dev.agentsoul/afterSeq"]` 用 load）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSessionRequest {
+    pub session_id: String,
+    pub cwd: String,
+    /// 可选字段；照新建会话的写法给空数组，兼容把它当必填的 agent。
+    #[serde(default)]
+    pub mcp_servers: Vec<Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
+/// 恢复会话的结果，形状同 [`LoadSessionResponse`]。
+pub type ResumeSessionResponse = LoadSessionResponse;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSessionRequest {
+    pub session_id: String,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
+/// 只带 `_meta` 的空结果（close、set_mode）。
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct EmptyResponse {
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub meta: Option<Meta>,
+}
+
+/// 切会话模式。`modeId` 必须是 `availableModes` 里的。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSessionModeRequest {
+    pub session_id: String,
+    pub mode_id: String,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub meta: Option<Meta>,
 }
@@ -299,12 +374,21 @@ str_enum!(
     }
 );
 
+/// 回合结果。`stopReason` 是必填字段，但有的后端不回（电脑端插件也照这样容忍），缺了用 [`Self::stop`] 按正常结束处理。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptResponse {
-    pub stop_reason: StopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub stop_reason: Option<StopReason>,
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub meta: Option<Meta>,
+}
+
+impl PromptResponse {
+    /// 为什么停；对方没给就当正常结束（`end_turn`）。
+    pub fn stop(&self) -> StopReason {
+        self.stop_reason.clone().unwrap_or(StopReason::EndTurn)
+    }
 }
 
 /// `session/cancel`（通知）。
@@ -563,7 +647,10 @@ mod tests {
             v,
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "elicitation": {"form": {}}},
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false,
+                    "session": {"configOptions": {"boolean": {}}}, "elicitation": {"form": {}}
+                },
                 "clientInfo": {"name": "agentsoul-mobile", "title": "AgentSoul 手机端", "version": "0.3.0"}
             })
         );
@@ -598,7 +685,35 @@ mod tests {
         let p = PromptRequest { session_id: "s1".into(), prompt: vec![ContentBlock::text("你好")], meta: None };
         assert_eq!(serde_json::to_value(&p).unwrap(), json!({"sessionId": "s1", "prompt": [{"type": "text", "text": "你好"}]}));
         let r: PromptResponse = serde_json::from_value(json!({"stopReason": "paused_for_review"})).unwrap();
-        assert_eq!(r.stop_reason, StopReason::Unknown("paused_for_review".into()));
+        assert_eq!(r.stop(), StopReason::Unknown("paused_for_review".into()));
+        // 有的后端不回 stopReason：按正常结束处理，不让整条结果失败
+        for v in [json!({}), json!({"stopReason": null}), json!({"stopReason": 3})] {
+            let r: PromptResponse = serde_json::from_value(v.clone()).unwrap();
+            assert_eq!((r.stop_reason.clone(), r.stop()), (None, StopReason::EndTurn), "{v}");
+        }
+        // 新建会话的结果：模式和配置项都解析出来，坏的配置项跳过
+        let n: NewSessionResponse = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "先问"}, {"id": "code", "name": "直接改"}]},
+            "configOptions": [{"id": "effort", "name": "思考", "category": "thought_level", "type": "select", "currentValue": "high",
+                               "options": [{"value": "low", "name": "低"}, {"value": "high", "name": "高"}]}, {"oops": 1}]
+        }))
+        .unwrap();
+        assert_eq!(n.modes.unwrap().available_modes.len(), 2);
+        assert_eq!(n.config_options.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resume_close_and_mode_requests() {
+        let r = ResumeSessionRequest { session_id: "s".into(), cwd: "/soul".into(), mcp_servers: vec![], meta: None };
+        assert_eq!(serde_json::to_value(&r).unwrap(), json!({"sessionId": "s", "cwd": "/soul", "mcpServers": []}));
+        assert_eq!(serde_json::to_value(CloseSessionRequest { session_id: "s".into(), meta: None }).unwrap(), json!({"sessionId": "s"}));
+        let m = SetSessionModeRequest { session_id: "s".into(), mode_id: "ask".into(), meta: None };
+        assert_eq!(serde_json::to_value(&m).unwrap(), json!({"sessionId": "s", "modeId": "ask"}));
+        let e: EmptyResponse = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(e, EmptyResponse::default());
+        let r: ResumeSessionResponse = serde_json::from_value(json!({"configOptions": null})).unwrap();
+        assert_eq!(r.config_options, None);
     }
 
     #[test]

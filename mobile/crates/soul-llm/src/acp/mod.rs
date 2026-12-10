@@ -5,7 +5,9 @@
 //! - [`rpc`]：JSON-RPC 2.0 信封，按行编解码；
 //! - [`types`] / [`content`]：v1 子集的手写 serde 类型（握手、会话新建 / 列表 / 载入、回合、取消、
 //!   `session/update` 的消息 / 思考 / 工具 / 计划 / 用量、审批、提问），`_meta` 一律保留；
-//! - [`client`]：一条连接上的对等端（请求 id、超时、`$/cancel_request`、审批和提问的答复句柄、回合取消）；
+//! - [`client`]：一条连接上的对等端（请求 id、超时、`$/cancel_request`、审批和提问的答复句柄、回合取消；
+//!   会话的新建 / 列表 / 载入 / 恢复 / 关闭，模式和配置项，按握手声明的能力拦掉对方不支持的方法）；
+//! - [`config`]：配置项（模型、思考档位……）和模式；设值绝不发列表外的值，按会话记最新一份；
 //! - [`fold`]：把流式更新归并成时间线，形状照 v2（消息按 id、工具调用按 id upsert）；
 //! - [`transport`]：流式会话的传输抽象 [`transport::AcpLink`]（和 `link::DesktopLink` 并列），内存、stdio、录像、回放；
 //! - [`ext`]：自家扩展的命名草案（`dev.agentsoul` 前缀）。
@@ -18,6 +20,7 @@
 //! `_ref/`，测试默认忽略，见该文件说明）。端到端：`tools/acp-fake-agent.mjs`（只在测试里用的假 agent）。
 
 pub mod client;
+pub mod config;
 pub mod content;
 mod de;
 pub mod ext;
@@ -26,7 +29,8 @@ pub mod rpc;
 pub mod transport;
 pub mod types;
 
-pub use client::{AcpConnection, AcpError, AcpEvent, ClientOptions, ElicitationRequest, ExtRequest, PermissionRequest};
+pub use client::{AcpConnection, AcpError, AcpEvent, ClientOptions, ElicitationRequest, ExtRequest, PermissionRequest, SessionConfigState};
+pub use config::{ConfigCategory, ConfigKind, ConfigOption, ConfigValue, SelectOptions, SessionModeState};
 pub use content::{ContentBlock, ContentChunk, Plan, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate};
 pub use de::Meta;
 pub use fold::{Applied, Role, TimelineItem, Transcript};
