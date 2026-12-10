@@ -23,6 +23,12 @@ export const VECTORS_DB_FILENAME = 'vectors.sqlite';
 export const VECTORS_STORE_SCHEMA_VERSION = 1;
 
 const SHA256_RE = /^[a-f0-9]{64}$/i;
+const VECTOR_QUERY_CACHE = new WeakMap();
+const VECTOR_QUERY_CACHE_MAX = 64;
+
+export function invalidateVectorQueryCache(vecDb) {
+  if (vecDb && typeof vecDb === 'object') VECTOR_QUERY_CACHE.delete(vecDb);
+}
 
 function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex');
@@ -480,6 +486,7 @@ export function identifyActiveModels(db, options = {}) {
  * 在独立向量分库中写入废弃模型淘汰审计并清理废弃 model_key 的向量行。
  */
 export function gcDeprecatedModels(vecDb, options = {}) {
+  invalidateVectorQueryCache(vecDb);
   ensureVectorsSchema(vecDb);
   const info = identifyActiveModels(vecDb, { activeModelKeys: options.keepModelKeys });
   const keepSet = new Set(info.activeModelKeys);
@@ -581,6 +588,7 @@ export function recordVectorGcAudit(vecDb, entries, keptModelKeys, now = new Dat
  * 批量写入句窗向量（同时落盘 Float32 vector_blob 与 512B int8 vec_q8 + q8_scale + vec_norm）。
  */
 export function upsertWindowVectors(vecDb, rows, options = {}) {
+  invalidateVectorQueryCache(vecDb);
   ensureVectorsSchema(vecDb);
   const withQ8 = options.withQ8 !== false;
   const now = options.now || new Date().toISOString();
@@ -653,6 +661,7 @@ export function upsertWindowVectors(vecDb, rows, options = {}) {
  * 批量写入词级向量（同样支持并行 int8 标量量化）。
  */
 export function upsertWordVectors(vecDb, rows, options = {}) {
+  invalidateVectorQueryCache(vecDb);
   ensureVectorsSchema(vecDb);
   const withQ8 = options.withQ8 !== false;
   const now = options.now || new Date().toISOString();
@@ -954,6 +963,7 @@ export function searchVectorsTwoStage(vecDb, queryFloat32, options = {}) {
   const coarseK = Number.isSafeInteger(o.coarseK) ? Math.max(topK, Math.min(10000, o.coarseK))
     : Math.max(topK * 8, 128);
   const echoSourceId = o.echoSourceId || null;
+  const useCache = o.useCache !== false;
 
   // 决定查 echo_word_windows 还是 echo_word_vectors
   let targetTable = o.table || 'auto';
@@ -970,6 +980,20 @@ export function searchVectorsTwoStage(vecDb, queryFloat32, options = {}) {
   }
   if (targetTable !== 'echo_word_windows' && targetTable !== 'echo_word_vectors') {
     failVec('INVALID_INPUT', 'unsupported vector table: ' + targetTable, { table: targetTable });
+  }
+
+  if (useCache && vecDb && typeof vecDb === 'object') {
+    const lru = VECTOR_QUERY_CACHE.get(vecDb);
+    if (lru) {
+      const qKey = Buffer.from(qv.buffer, qv.byteOffset, qv.byteLength).toString('base64');
+      const cacheKey = `${modelKey}|${targetTable}|${topK}|${coarseK}|${echoSourceId || ''}|${qKey}`;
+      if (lru.has(cacheKey)) {
+        const hit = lru.get(cacheKey);
+        lru.delete(cacheKey);
+        lru.set(cacheKey, hit);
+        return { ...hit, cacheHit: true };
+      }
+    }
   }
 
   const isWindow = targetTable === 'echo_word_windows';
@@ -1098,7 +1122,7 @@ export function searchVectorsTwoStage(vecDb, queryFloat32, options = {}) {
   const refineMs = Number(process.hrtime.bigint() - tRefine0) / 1e6;
   const totalMs = Number(process.hrtime.bigint() - tStart) / 1e6;
 
-  return {
+  const out = {
     ok: true,
     mode: hasQ8Col && usedInt8Rows > 0 ? 'two-stage-int8-float32' : 'float32-fallback',
     table: targetTable,
@@ -1117,4 +1141,19 @@ export function searchVectorsTwoStage(vecDb, queryFloat32, options = {}) {
       totalMs: Number(totalMs.toFixed(3)),
     },
   };
+  if (useCache && vecDb && typeof vecDb === 'object') {
+    let lru = VECTOR_QUERY_CACHE.get(vecDb);
+    if (!lru) {
+      lru = new Map();
+      VECTOR_QUERY_CACHE.set(vecDb, lru);
+    }
+    const qKey = Buffer.from(qv.buffer, qv.byteOffset, qv.byteLength).toString('base64');
+    const cacheKey = `${modelKey}|${targetTable}|${topK}|${coarseK}|${echoSourceId || ''}|${qKey}`;
+    if (lru.size >= VECTOR_QUERY_CACHE_MAX) {
+      const oldest = lru.keys().next().value;
+      if (oldest !== undefined) lru.delete(oldest);
+    }
+    lru.set(cacheKey, out);
+  }
+  return out;
 }

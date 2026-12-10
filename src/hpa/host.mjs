@@ -194,11 +194,21 @@ const neg = negotiate(
     return this._settle(id, rec, neg.degraded, warnings);
   }
 
-  /** 按注册顺序激活全部 */
+  /** 激活全部：无依赖插件并行激活，有依赖插件按注册顺序激活 */
   async activateAll() {
-    const results = [];
-    for (const rec of this.registry.all()) {
-      if (rec.state !== STATE.REGISTERED) continue;
+    const pending = this.registry.all().filter((rec) => rec.state === STATE.REGISTERED);
+    const independent = [];
+    const dependent = [];
+    for (const rec of pending) {
+      const hasDeps = (rec.requires && rec.requires.length > 0) || (rec.optional && rec.optional.length > 0);
+      if (hasDeps) dependent.push(rec);
+      else independent.push(rec);
+    }
+
+    const results = independent.length > 0
+      ? await Promise.all(independent.map((rec) => this.activate(rec.id)))
+      : [];
+    for (const rec of dependent) {
       results.push(await this.activate(rec.id));
     }
     const audit = this.registry.auditDeclarations();
