@@ -118,7 +118,7 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
         }
         // 静谧：动效关闭时情绪导演不发动作、调制全 0（电脑端 affective.rs set_zen_mode）
         LaunchedEffect(scale) { StageMood.setZen(scale == 0f) }
-        SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale, onWhisper = { whisper.show(it) })
+        SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale, onWhisper = { text, holdMs -> whisper.show(text, holdMs) })
         StageWhisperBubble(whisper, Modifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 16.dp, end = 16.dp))
     }
 }

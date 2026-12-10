@@ -339,7 +339,8 @@ class StageMotionPlayer {
         clock += d
         tapBlush.tick(d)
         cueBlush.tick(d)
-        mod = smoothToward(mod, target, d)
+        // 导演给的是目标值，切态时会跳：用导演提供的 approach 平滑（电脑端 soulrig_stage.rs:3647-3658，7.5/秒）
+        mod = mod.approach(target, d)
         // 情绪点头（micro_motion.rs:2415-2417：nod_phase 每秒 3.5 弧度）
         if (mod.nod > 0.01f) nodPhase = (nodPhase + NOD_RAD_PER_SEC * d) % TAU
         var ov = StageMeshOverlay.ZERO
@@ -374,22 +375,3 @@ class StageMotionPlayer {
         const val TAU = (2.0 * PI).toFloat()
     }
 }
-
-/**
- * 情绪调制朝目标指数平滑：StageMood.modulation() 给的是目标值，切态时会跳。
- * 时间常数约 0.29 秒（电脑端 soulrig_stage.rs:3647-3658 用 7.5/秒，约 0.13 秒；手机按主会话要求放慢到 0.25–0.4 秒之间）。
- * 合并时主会话会换成情绪导演提供的 approach()。
- */
-private fun smoothToward(cur: AffectiveModulation, target: AffectiveModulation, dt: Float): AffectiveModulation {
-    val k = 1f - exp(-MOD_SMOOTH_PER_SEC * dt)
-    fun f(c: Float, t: Float) = if (t.isFinite()) c + (t - c) * k else c
-    return AffectiveModulation(
-        gazeX = f(cur.gazeX, target.gazeX),
-        gazeY = f(cur.gazeY, target.gazeY),
-        nod = f(cur.nod, target.nod),
-        blush = f(cur.blush, target.blush),
-        smile = f(cur.smile, target.smile),
-    )
-}
-
-private const val MOD_SMOOTH_PER_SEC = 3.5f

@@ -1,6 +1,8 @@
 package dev.agentsoul.mobile.ui.stage
 
 import androidx.compose.ui.geometry.Offset
+import dev.agentsoul.mobile.ui.stage.microrig.MicroHitOutcome
+import dev.agentsoul.mobile.ui.stage.microrig.MicroHitRegion
 import dev.agentsoul.mobile.ui.theme.SoulThemeId
 import kotlin.math.max
 import kotlin.math.min
@@ -195,6 +197,12 @@ object StageTaps {
         return Offset((r.x0 + r.x1) / 2f, (r.y0 + r.y1) / 2f)
     }
 
+    /** 同上，鲸歌 MicroRig 在台上时用演员自己的热点表（actor.hitRegions）；没有 head_pat 返回 null。 */
+    fun headCenter(regions: List<MicroHitRegion>): Offset? {
+        val r = regions.firstOrNull { it.id == "head_pat" } ?: return null
+        return Offset((r.x0 + r.x1) / 2f, (r.y0 + r.y1) / 2f)
+    }
+
     /** 把画布（srcW×srcH）上的矩形换到立绘（dstW×dstH）上：像素坐标锚点对齐后按 [k] 缩放，再归一化、夹到 [0, 1]。 */
     private fun StageHitRegion.remap(
         srcW: Float,
@@ -232,6 +240,31 @@ class StageTapState {
     fun tap(nx: Float, ny: Float, theme: SoulThemeId): StageTapReaction? {
         if (!nx.isFinite() || !ny.isFinite()) return null
         StageTaps.hitRegion(StageTaps.regionsFor(theme), nx, ny)?.let { return onRegion(it) }
+        return tapLegacy(nx, ny, theme)
+    }
+
+    /**
+     * 鲸歌 MicroRig 在台上时的单击：第 2 级交给演员自己的热点（[interact] 就是 actor.interact：.microrig 清单的 4 块，
+     * 它当场演了动作、记了红晕、轮换了轻语），没点中再退到旧热点，和电脑端 live2d.rs:3010-3034 的分级一致。
+     * 返回的反应里演员热点那一种不带动作和红晕（演员已经演了），只带轻语；旧热点照常带动作，舞台交给演员去演。
+     */
+    fun tapWithActor(
+        nx: Float,
+        ny: Float,
+        theme: SoulThemeId,
+        interact: (Float, Float) -> MicroHitOutcome?,
+    ): StageTapReaction? {
+        if (!nx.isFinite() || !ny.isFinite()) return null
+        interact(nx, ny)?.let { hit ->
+            patCount += 1 // live2d.rs:3011：演员热点也算一次摸头计数
+            val line = hit.whisper?.takeIf { it.isNotBlank() }?.let { StageTapLine(0f, it) }
+            return StageTapReaction(hit.regionId, emptyList(), 1f, 0f, listOfNotNull(line))
+        }
+        return tapLegacy(nx, ny, theme)
+    }
+
+    /** 第 3 级：旧热点（live2d.rs:1079-1175）。 */
+    private fun tapLegacy(nx: Float, ny: Float, theme: SoulThemeId): StageTapReaction? {
         return when (StageTaps.hitLegacy(nx, ny)) {
             StageHotspot.HeadPat -> onHeadPat(theme)
             StageHotspot.HairpinButterfly -> {
@@ -282,8 +315,37 @@ class StageTapState {
     }
 }
 
+/**
+ * 舞台要说的一句：[text]、停留 [holdMs] 毫秒，[voiced] 表示嘴要跟着动
+ * （电脑端 speak() 会推高 talk_until，show_bubble_silent 不会，live2d.rs:1053-1065）。
+ */
+data class StageSay(val text: String, val holdMs: Long, val voiced: Boolean)
+
 /** 台词表，逐字照抄电脑端 live2d.rs。 */
 object StageLines {
+    /** 导演自己带的轻语停多久（电脑端 show_bubble_silent(w, 4.4)，main.rs:8218-8221；目前只有待拍板会带）。 */
+    const val DIRECTIVE_WHISPER_MS = 4_400L
+
+    /**
+     * 一条导演指令在舞台气泡里说什么（电脑端 main.rs:8213-8223、8251-8255）：
+     * - 正在朗读：不冒（电脑端导演轻语、回复轻语只在 !voice_playing 时显示）。有意和电脑端不同：电脑端 set_action 说的
+     *   7 态台词朗读时照样冒，手机按主会话要求朗读时整条都不冒，免得字幕和语音抢；
+     * - 回复轻语（whisper 非空、motion 为 null、action 不是 Alert，D16 在回合正常完成后单独发的那条）：停
+     *   [StageMood.REPLY_WHISPER_MS]，不张嘴（show_bubble_silent）；
+     * - 其余带轻语的（待拍板，action = Alert）：停 [DIRECTIVE_WHISPER_MS]；电脑端同一帧里 set_action 先说了 7 态台词，
+     *   嘴已经动起来，所以算张嘴；
+     * - 不带轻语：说这个姿态的 7 态台词（set_action → speak），按字数停留、张嘴。
+     */
+    fun forCue(cue: StageCue, theme: SoulThemeId, ttsSpeaking: Boolean): StageSay? {
+        if (ttsSpeaking) return null
+        val w = cue.whisper?.trim().orEmpty()
+        return when {
+            w.isEmpty() -> action(cue.action, theme).let { StageSay(it, stageWhisperHoldMs(it), voiced = true) }
+            cue.motion == null && cue.action != StageAction.Alert -> StageSay(w, StageMood.REPLY_WHISPER_MS, voiced = false)
+            else -> StageSay(w, DIRECTIVE_WHISPER_MS, voiced = true)
+        }
+    }
+
     /** 7 态台词（live2d.rs:134-240 Live2DAction::speech_for_theme）：舞台换姿态时说的那句。 */
     fun action(action: StageAction, theme: SoulThemeId): String {
         val i = when (action) {

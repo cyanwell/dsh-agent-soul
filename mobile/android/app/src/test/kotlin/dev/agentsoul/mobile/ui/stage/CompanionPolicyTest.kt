@@ -147,6 +147,30 @@ class CompanionPolicyTest {
         assertEquals(0, CompanionPolicy.avatarCrop("stage/abyssal-biolume.png", 100, -1).size)
     }
 
+    @Test
+    fun p3rPortraitHasItsOwnFace() {
+        // deepseek-whale 896×1200（P3R 的立绘，也是鲸歌 MicroRig 主立绘那张画）：中心 (401, 206)、边长 287，不走通用位置
+        assertEquals(CompanionAvatarCrop(258, 63, 287), CompanionPolicy.avatarCrop("stage/p3r-deepseek-whale.png", 896, 1200))
+        val c = CompanionPolicy.avatarCrop("stage/p3r-deepseek-whale.png", 896, 1200)
+        // 双眼 (361, 212)、(430, 194) 和嘴 (405, 242) 都在框里
+        for ((x, y) in listOf(361 to 212, 430 to 194, 405 to 242)) {
+            assertTrue("($x, $y) 在 $c 里", x in c.x..(c.x + c.size) && y in c.y..(c.y + c.size))
+        }
+        // 鲸歌主题台上是 MicroRig 的主立绘，头像跟着从这张画里裁；其余主题和台上的单图一致
+        assertEquals("stage/p3r-deepseek-whale.png", stageAvatarAssetFor("abyssal-biolume"))
+        assertEquals("stage/p3r-deepseek-whale.png", stageAvatarAssetFor("p3r-reload"))
+        assertEquals("stage/gemini-starcat.png", stageAvatarAssetFor("gemini-starcat"))
+        assertEquals("stage/abyssal-biolume.png", stageAvatarAssetFor("obsidian-prism"))
+    }
+
+    @Test
+    fun tapWhisperIsCleanedAndNumberedApartFromCues() {
+        assertEquals(CompanionWhisper(-1, "呜哇，呆毛翘起来啦！"), CompanionPolicy.tapWhisper(-1, "  **呜哇，呆毛翘起来啦！**\n"))
+        assertNull(CompanionPolicy.tapWhisper(-2, "  #  "))
+        // 字一样、seq 不同：伴随条会重新计时
+        assertTrue(CompanionPolicy.tapWhisper(-3, "嗨") != CompanionPolicy.tapWhisper(-4, "嗨"))
+    }
+
     private fun cue(seq: Long, whisper: String?) = StageCue(seq, AffectiveState.Reasoning, StageAction.Think, null, whisper)
 
     private companion object {

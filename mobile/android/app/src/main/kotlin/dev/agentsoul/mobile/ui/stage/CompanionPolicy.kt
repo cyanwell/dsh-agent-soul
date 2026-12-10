@@ -31,6 +31,8 @@ object CompanionPolicy {
      * 推镜到上半身：舞台画布按小舞台高的 2.2 倍画、顶端对齐，只露出立绘上面约 45%（头、肩、胸），腿脚被裁掉。
      * 电脑端右翼是整高落地舞台，画全身（right_inspector.rs:1102-1104、1219-1235）；手机上只有 200dp，
      * 全身立绘缩进去只有一指高、脸都看不清，所以有意改成半身。
+     * 鲸歌主题接入 MicroRig 后台上是 .microrig 画布（896×1200，宽高比 0.747，原 PNG 768×1024 是 0.75），比例几乎一样；
+     * 那张画人物更大、脚被裁掉，露出的上面 45% 是头到围裙上沿（原 PNG 是头到胸前），半身构图照样成立，核对过不用改。
      */
     const val BUST_ZOOM = 2.2f
 
@@ -126,6 +128,12 @@ object CompanionPolicy {
         cleanWhisper(cue.whisper)?.let { CompanionWhisper(cue.seq, it) } ?: current
 
     /**
+     * 展开的小舞台上点按出的一句（电脑端 right_inspector.rs:1412-1449 点立绘：说演员热点的轻语），同样清洗后进伴随条。
+     * [seq] 由调用方给负数，和导演指令的 seq（从 1 起）错开，免得撞号不重新计时。
+     */
+    fun tapWhisper(seq: Long, raw: String): CompanionWhisper? = cleanWhisper(raw)?.let { CompanionWhisper(seq, it) }
+
+    /**
      * 头像裁切框：立绘里头脸那一块（正方形），按资源名查表，查不到用通用位置；保证落在图内。
      * [width]、[height] 是实际解出来的位图尺寸（[loadStageBitmap] 可能按 2 的幂缩小过，所以表里存比例）。
      */
@@ -141,10 +149,15 @@ object CompanionPolicy {
     /** 头脸位置：中心 x / 宽、中心 y / 高、边长 / 宽。 */
     private class Face(val cx: Float, val cy: Float, val side: Float)
 
-    /** 照 assets/stage 下两张立绘量的（深海鲸歌 768×1024、星语猫娘 583×1280）：头发顶到下巴都在圆里，脸居中。 */
+    /**
+     * 照 assets/stage 下的立绘量的（深海鲸歌 768×1024、星语猫娘 583×1280、P3R 用的 deepseek-whale 896×1200）：
+     * 头发顶到下巴都在圆里，脸居中。deepseek-whale 那张也是鲸歌主题走 MicroRig 时的头像（[stageAvatarAssetFor]）：
+     * 双眼 (361, 212)、(430, 194)，嘴 (405, 242)；框成和鲸歌那张一样带头饰、到领结（中心 (401, 206)，边长 287）。
+     */
     private val FACES = mapOf(
         "stage/abyssal-biolume.png" to Face(0.484f, 0.150f, 0.330f),
         "stage/gemini-starcat.png" to Face(0.487f, 0.140f, 0.400f),
+        "stage/p3r-deepseek-whale.png" to Face(0.448f, 0.172f, 0.320f),
     )
 
     /** 以后换了别的全身立绘：头一般在上面 15% 左右。 */

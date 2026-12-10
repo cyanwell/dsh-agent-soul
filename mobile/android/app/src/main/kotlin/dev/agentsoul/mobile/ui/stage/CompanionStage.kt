@@ -103,6 +103,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -135,8 +136,10 @@ import kotlin.math.roundToInt
  *   和灵境页 StageSlot 一样只用淡淡的强调色底。
  * - 控件：电脑端悬停才出现的底部微控条（试声 / 悬浮 / 摸头）手机上没有悬停，改成常驻的「展开 / 收起」「全屏」两个按钮；
  *   「全屏」对应电脑端的「悬浮」。摸头和点立绘互动在 StageSlot 里（D08），全屏弹层里能用；试声属于「提示与语音」，这里不放。
- * - 口型：电脑端按 TTS / 流式正文能量驱动口型（`main.rs:8206-8209`）；手机立绘是单图、没有嘴部图层，
- *   改用播报光丝（照 right_inspector.rs:1248-1264）和头像描边呼吸来表示「正在说」。
+ * - 口型：电脑端按 TTS / 流式正文能量驱动口型（`main.rs:8206-8209`）。手机上鲸歌主题走 MicroRig，有口型（StageRig.kt 的
+ *   StageLipSync）；其余主题是单图、没有嘴部图层，都另外用播报光丝（照 right_inspector.rs:1248-1264）和头像描边呼吸来表示「正在说」。
+ * - 轻语：朗读时、全屏弹层开着时这一行不冒导演的轻语（后者由弹层里 StageSlot 的气泡说，免得同一句出现两次）；
+ *   展开的小舞台上点按出的轻语也进这一行。
  * - 视线：电脑端打字时眼睛也追着鼠标（right_inspector.rs:1111-1119）；手机没有悬停，沿用 SoulStage 的长按跟手。
  * - 键盘：电脑端没有软键盘。手机上键盘弹出时展开态临时收成一行（偏好不改，收起键盘后恢复）；
  *   剩下的高度不够时整条先藏起来（[CompanionPolicy.form]），保证输入框不被挤没。收起态点「展开」会先收键盘。
@@ -154,6 +157,8 @@ fun CompanionStage(modifier: Modifier = Modifier) {
 
     val p = Soul.palette
     val motion = Soul.motion
+    // 静谧跟着动效档走（同灵境页 StageSlot）：对话页是导演最忙的地方，不能等进了灵境页才同步
+    LaunchedEffect(motion) { StageMood.setZen(motion == MotionMode.Off) }
     val mood by StageMood.state.collectAsStateWithLifecycle()
     val screenH = LocalConfiguration.current.screenHeightDp
     val density = LocalDensity.current
@@ -179,11 +184,18 @@ fun CompanionStage(modifier: Modifier = Modifier) {
         }
     }
 
+    var full by rememberSaveable { mutableStateOf(false) }
+
     // 轻语：只收导演指令里非空的那句；每句单独计时，新的一句顶掉旧的（同 ToastHost 的写法）
     var whisper by remember { mutableStateOf<CompanionWhisper?>(null) }
     var whisperOn by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        StageMood.cues.collect { cue -> whisper = CompanionPolicy.nextWhisper(whisper, cue) }
+        StageMood.cues.collect { cue ->
+            // 朗读时不冒（电脑端导演轻语、回复轻语只在没有语音播放时显示，main.rs:8218-8221、8251-8255）；
+            // 全屏弹层开着时由弹层里 StageSlot 的气泡说，这一行不重复同一句
+            if (StageMood.ttsSpeaking.value || full) return@collect
+            whisper = CompanionPolicy.nextWhisper(whisper, cue)
+        }
     }
     LaunchedEffect(whisper?.seq) {
         val w = whisper ?: return@LaunchedEffect
@@ -191,8 +203,14 @@ fun CompanionStage(modifier: Modifier = Modifier) {
         delay(CompanionPolicy.whisperHoldMs(w.text))
         whisperOn = false
     }
+    // 打开全屏时把这一行正在显示的收掉，关上以后也不再冒出旧的那句
+    LaunchedEffect(full) { if (full) whisperOn = false }
+    // 展开的小舞台上点按出的轻语：seq 用负数，和导演指令的 seq 错开
+    val tapSeq = remember { AtomicLong(-1L) }
+    val onTapWhisper: (String) -> Unit = { text ->
+        CompanionPolicy.tapWhisper(tapSeq.getAndDecrement(), text)?.let { whisper = it }
+    }
 
-    var full by rememberSaveable { mutableStateOf(false) }
     val themeId = p.id.slug
     val shape = p.cardShape()
     val geo = motionSpec<IntSize>(motion, SoulSpring.HeroMorph, MotionChannel.Spatial)
@@ -221,19 +239,21 @@ fun CompanionStage(modifier: Modifier = Modifier) {
                 CompanionExpanded(
                     themeId = themeId,
                     heightDp = CompanionPolicy.expandedHeightDp(screenH),
-                    motionScale = CompanionPolicy.motionScale(motion),
+                    // 全屏弹层盖着时，后面这个小舞台停在静止姿态（看不见，不必和弹层里的舞台一起逐帧画）
+                    motionScale = if (full) 0f else CompanionPolicy.motionScale(motion),
                     mood = mood,
                     whisper = whisper,
-                    whisperOn = whisperOn,
+                    whisperOn = whisperOn && !full,
                     onToggle = onToggle,
                     onFullscreen = { full = true },
+                    onTapWhisper = onTapWhisper,
                 )
             } else {
                 CompanionCollapsed(
                     themeId = themeId,
                     mood = mood,
                     whisper = whisper,
-                    whisperOn = whisperOn,
+                    whisperOn = whisperOn && !full,
                     canExpand = CompanionPolicy.canExpand(screenH),
                     onToggle = onToggle,
                     onFullscreen = { full = true },
@@ -285,9 +305,17 @@ private fun CompanionExpanded(
     whisperOn: Boolean,
     onToggle: () -> Unit,
     onFullscreen: () -> Unit,
+    onTapWhisper: (String) -> Unit,
 ) {
     Box(Modifier.fillMaxWidth().height(heightDp.dp).testTag("companion_expanded")) {
-        SoulStage(Modifier.fillMaxSize().bustFraming(CompanionPolicy.BUST_ZOOM), themeId = themeId, motionScale = motionScale)
+        // 点按出的轻语进底部那条（导演指令的轻语伴随条自己收，舞台这里不再往外交，免得重复）
+        SoulStage(
+            Modifier.fillMaxSize().bustFraming(CompanionPolicy.BUST_ZOOM),
+            themeId = themeId,
+            motionScale = motionScale,
+            onWhisper = { text, _ -> onTapWhisper(text) },
+            cueWhispers = false,
+        )
         if (mood == AffectiveState.Speaking) CompanionSpeakingStrip(Modifier.align(Alignment.TopCenter))
         CompanionMoodBadge(mood, Modifier.align(Alignment.TopStart).padding(SoulSpacing.m), glass = true)
         Row(Modifier.align(Alignment.TopEnd)) {
@@ -364,7 +392,8 @@ fun CompanionSettingCard(modifier: Modifier = Modifier) {
 private fun CompanionAvatar(themeId: String, mood: AffectiveState, modifier: Modifier = Modifier) {
     val p = Soul.palette
     val ctx = LocalContext.current
-    val asset = stageAssetFor(themeId)
+    // 鲸歌主题台上是 MicroRig 的主立绘，头像从同一张画里裁（见 stageAvatarAssetFor）
+    val asset = stageAvatarAssetFor(themeId)
     // 换主题时 asset 变了要重读；读之前先看缓存，切页回来不闪
     val img by produceState(initialValue = AVATARS[asset], asset) {
         value = AVATARS[asset] ?: withContext(Dispatchers.IO) { loadAvatar(ctx, asset) }
