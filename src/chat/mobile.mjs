@@ -718,7 +718,7 @@ export function createMobileServer({ store, loop, config, log = () => {}, pairin
           res.setHeader('Connection', 'close');
           return json(res, 403, {
             ok: false, error: 'MEMSYNC_DISABLED',
-            hint: '电脑端没开「手机推给电脑」。在电脑上打开 AgentSoul → 设置 → 手机配对 → 记忆同步，选 push 或 both。',
+            hint: '电脑端没开「手机推给电脑」。用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开，选 push 或 both（桌面版的设置里没有这个开关）。',
           });
         }
         const body = await readRawBody(req, IMPORT_MAX_BODY_BYTES);

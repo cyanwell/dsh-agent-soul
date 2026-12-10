@@ -18,9 +18,11 @@ import {
 
 const fail = (status, error, hint) => ({ status, body: { ok: false, error, hint: hint || '' } });
 
+// 记忆同步的开关只在网页面板的 /pairing 页，桌面版「设置 → 手机配对」只管配对码，没有这个开关。
+// 手机端优先显示这里的 hint，措辞和手机端兜底文案保持同一句。
 const DISABLED_HINT = {
-  pull: '电脑端没开「手机从电脑拉」。在电脑上打开 AgentSoul → 设置 → 手机配对 → 记忆同步，选 pull 或 both。',
-  push: '电脑端没开「手机推给电脑」。在电脑上打开 AgentSoul → 设置 → 手机配对 → 记忆同步，选 push 或 both。',
+  pull: '电脑端没开「手机从电脑拉」。用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开，选 pull 或 both（桌面版的设置里没有这个开关）。',
+  push: '电脑端没开「手机推给电脑」。用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开，选 push 或 both（桌面版的设置里没有这个开关）。',
 };
 
 /** 让本进程里所有 ledger 服务召回导入行时都能标出「来自 <手机名>」。 */
@@ -125,7 +127,7 @@ export function createMemsync({ config, ledgerService = null, hostname = os.host
         //   反过来（记下的非空、现在是空串）照样算变了：对端账本被清空了。
         const prev = st.origins[origin.instanceId];
         if (prev && typeof prev.firstRowHash === 'string' && prev.firstRowHash !== '' && prev.firstRowHash !== origin.firstRowHash) {
-          return fail(409, 'MEMSYNC_ORIGIN_CHANGED', '手机的账本像是被替换过（首行指纹变了），没有写入任何东西。确认无误后，在电脑「手机配对 → 记忆同步」里点「重置这台手机的同步纪元」。');
+          return fail(409, 'MEMSYNC_ORIGIN_CHANGED', '手机的账本像是被替换过（首行指纹变了），没有写入任何东西。确认无误后，用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里点「重置这台手机的同步纪元」。');
         }
         if (!bound) {
           updateMemsyncState(dataDir, (s) => { s.bindings[deviceId] = origin.instanceId; });
