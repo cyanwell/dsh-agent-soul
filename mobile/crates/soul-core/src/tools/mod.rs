@@ -5,17 +5,32 @@
 //! - 整体只读时按「工具 × 动作」判定（[`Tool::read_only_ok`]），表外一律当写操作拒绝；
 //! - 工具结果的落盘形式同仓库：成功是正文，失败是 `[失败] 原因`。
 //!
-//! 这一版（P3）带的工具：沙盒文件工具 `read_file`、`read_file_range`、`write_file`、`edit_file`、`patch_file`、`list_dir`、`glob`、`grep`，
-//! `todo_write`、`todo_read`，`ask_user`，`soul_ledger`、`soul_ledger_append`、`soul_health`，
-//! 回查与检索 `tool_log_read`（按 v4log 门牌读帧原文）、`soul_echo_search`（2-gram 索引检索）。
-//! 其余 `soul_echo_*`、`soul_recall`、`soul_frame`、`soul_sessions`、`soul_self`、`soul_context`、`soul_ledger_trace`、
-//! `soul_diagnose`、`report_to_lead`、`web_fetch` 随对应的子系统在后续阶段补上。
+//! 这一版带的工具：
+//! - 沙盒文件工具 `read_file`、`read_file_range`、`write_file`、`edit_file`、`patch_file`、`list_dir`、`glob`、`grep`、`workspace_status`；
+//! - `todo_write`、`todo_read`，`ask_user`；
+//! - 账本：`soul_ledger`（只读，含 stats）、`soul_ledger_append`（唯一能写账本的）、`soul_ledger_trace`（按 ref 溯源）；
+//! - 回取与检索：`tool_log_read`（工具原文分页 / grep）、`soul_frame`（帧与范围门牌）、`soul_echo_open`、`soul_echo_search`、
+//!   `soul_recall`（带前后帧、含尾帧）、`soul_query`（账本 + 会话 + 书房，多词 AND）、`soul_file`（书房）、`soul_echo_stats`；
+//! - 自省：`soul_health`、`soul_self`、`soul_persona`、`soul_context`、`soul_sessions`、`soul_autonomy`、`soul_diagnose`、`soul_skill`；
+//! - 事件层：`soul_guard`（宪章闸，只跑规则层）、`soul_waker`（收件箱四视图；写判定还没有底层接口）。
+//!
+//! 不做或暂缓的（理由见 `android-port/parity/完整性-内核.md` 的 T 块）：`soul_compact`（要在回合循环里加延后执行的钩子）、
+//! `soul_echo_graph` / `soul_echo_pulse`（要先建结构图）、`report_to_lead`、`web_fetch`、`run_shell`。
 
 pub mod ask;
+pub mod charter;
+pub mod diagnose;
 pub mod echo;
 pub mod files;
+pub mod frame;
+pub mod introspect;
 pub mod patch;
+pub mod query;
+pub mod recall;
+pub mod sessions;
+pub mod skills;
 pub mod soul;
+pub mod soul_self;
 pub mod todo;
 pub mod tool_log;
 pub mod workspace;
@@ -146,6 +161,22 @@ impl ToolRegistry {
         r.register(Arc::new(tool_log::ToolLogRead));
         r.register(Arc::new(echo::SoulEchoSearch));
         r.register(Arc::new(workspace::WorkspaceStatus));
+        r.register(Arc::new(diagnose::SoulDiagnose));
+        r.register(Arc::new(soul_self::SoulSelf));
+        r.register(Arc::new(skills::SoulSkill));
+        r.register(Arc::new(frame::SoulFrame));
+        r.register(Arc::new(frame::SoulEchoOpen));
+        r.register(Arc::new(frame::SoulLedgerTrace));
+        r.register(Arc::new(query::SoulQuery));
+        r.register(Arc::new(query::SoulFile));
+        r.register(Arc::new(recall::SoulRecall));
+        r.register(Arc::new(sessions::SoulSessions));
+        r.register(Arc::new(sessions::SoulAutonomy));
+        r.register(Arc::new(introspect::SoulPersona));
+        r.register(Arc::new(introspect::SoulContext));
+        r.register(Arc::new(introspect::SoulEchoStats));
+        r.register(Arc::new(charter::SoulGuard));
+        r.register(Arc::new(charter::SoulWaker));
         r
     }
 
