@@ -289,6 +289,10 @@ impl SoulEngine {
             OpenGuard { root, armed: true }
         };
 
+        // FFI 17：有暂存好的还原（arkRestore）就在这里换根——登记进 OPEN_ROOTS 之后、本引擎拿单写锁之前，
+        // 时机的论证见 ark.rs。换到一半出错又退不回去时这次打开失败（数据都在，下次接着处理）
+        let restore_note = crate::ark::apply_pending_restore(&paths)?;
+
         let now = clock::now_local_iso();
         let (lock, whole_read_only) = match fsx::SingleWriterLock::acquire(&paths.lock_file(), "soul-ffi", &now) {
             Ok(lock) => (Some(lock), None),
@@ -305,7 +309,7 @@ impl SoulEngine {
 
         let (ledger, bootstrap) = if whole_read_only.is_some() {
             let ledger = Ledger::open_read_only(&paths.ledger_dir(), &paths.import_batches(), "整体只读")?;
-            (ledger, BootstrapReport { created: vec![], skipped: vec![], seeded_rows: vec![], seed_error: Some("整体只读，未初始化骨架".into()) })
+            (ledger, BootstrapReport { created: vec![], skipped: vec![], seeded_rows: vec![], seed_error: Some("整体只读，未初始化骨架".into()), restore_note })
         } else {
             let removed = fsx::cleanup_orphans(paths.root())?;
             let mut ledger = Ledger::open(&paths.ledger_dir(), &paths.import_batches())?;
@@ -323,6 +327,7 @@ impl SoulEngine {
                     skipped: r.skipped,
                     seeded_rows: r.seed.map(|s| s.rows).unwrap_or_default(),
                     seed_error: r.seed_error,
+                    restore_note,
                 },
                 Err(e) => {
                     log::error!("首装没做完：{e}");
@@ -334,6 +339,7 @@ impl SoulEngine {
                         skipped: vec![],
                         seeded_rows: vec![],
                         seed_error: Some(format!("首装没做完：{e}")),
+                        restore_note,
                     }
                 }
             };

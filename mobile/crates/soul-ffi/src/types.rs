@@ -223,6 +223,9 @@ pub struct ExportReport {
     pub excluded: Vec<String>,
     /// 命中的密钥位置；非空表示导出被中止，一个字节都没写。
     pub blocked: Vec<SecretFinding>,
+    /// 包里 `manifest.json` 的 sha256（小写十六进制，FFI 17）；被拦下时为空。
+    #[uniffi(default = "")]
+    pub manifest_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -499,6 +502,10 @@ pub struct BootstrapReport {
     pub skipped: Vec<String>,
     pub seeded_rows: Vec<u64>,
     pub seed_error: Option<String>,
+    /// 这次打开时换上暂存还原（`arkRestore`）的结果，一句给人看的话：换好了、接着换完了、暂缓、失败已退回（FFI 17）。
+    /// 没有待换的还原时为空。
+    #[uniffi(default = None)]
+    pub restore_note: Option<String>,
 }
 
 // —— 账本 ——

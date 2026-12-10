@@ -903,6 +903,50 @@ pub fn mentions_generation(text: &str) -> bool {
     text.find('第').is_some_and(|i| text[i + '第'.len_utf8()..].contains('代'))
 }
 
+/// 电脑端方舟的 `mo-ledger.jsonl`（`soul-ark.mjs` 里 `SELECT * FROM mo_ledger` 逐行 `JSON.stringify`）转成
+/// [`Ledger::import_legacy_jsonl`] 认得的样子（FFI 17 `arkRestore`，完整性审计 R-08 / R-38）。导入器本身不改。
+///
+/// 两边只差一处：电脑端的人签是 SQLite 整数列 `by_user`（0 / 1），导入器读的是布尔 `byUser`。所以只做一件事：
+/// `by_user` 为 1（或 true）、又没有 `byUser` 的行，在开头的 `{` 后面插入 `"byUser":true,`。别的字节一个不动：
+/// `row_id`、`actor_session`、`legacy_line`、`import_batch_id` 这些列导入器本来就不读（导入行一律不带写入者），
+/// 整行进 `legacy_raw`，电脑端的行号还查得到；受众旁表不进方舟，导入后按默认记为 `self`。
+/// 开头的 UTF-8 BOM 去掉；空行、坏行原样留着，交给导入器按原来的规则跳过。
+/// 结果逐字节确定：同一个文件转几次都一样，导入批次按 sha256 去重照样成立。
+pub fn desktop_ark_to_legacy(bytes: &[u8]) -> Vec<u8> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        let brace = if desktop_human_signed(line) { line.iter().position(|b| *b == b'{') } else { None };
+        match brace {
+            Some(at) => {
+                out.extend_from_slice(&line[..=at]);
+                out.extend_from_slice(br#""byUser":true,"#);
+                out.extend_from_slice(&line[at + 1..]);
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
+/// 电脑端的人签行：JSON 对象，`by_user` 为 1 或 true，而且还没有 `byUser`。
+fn desktop_human_signed(line: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(o)) => {
+            !o.contains_key("byUser")
+                && match o.get("by_user") {
+                    Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 fn non_empty<'a>(s: &'a str, fallback: &'a str) -> &'a str {
     let t = s.trim();
     if t.is_empty() { fallback } else { t }

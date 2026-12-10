@@ -69,15 +69,35 @@ pub(crate) fn store_for<'a>(inner: &'a Inner, sid: &str) -> Option<(&'a SessionS
     }
 }
 
+/// 导出包标签的上限（字数）。
+pub const EXPORT_LABEL_MAX_CHARS: usize = 80;
+
 #[uniffi::export(async_runtime = "tokio")]
 impl SoulEngine {
     /// 导出到缓存目录（App 经 SAF 复制到用户选的位置后删掉）。命中密钥就中止，`blocked` 列出位置。
-    pub async fn export_bundle(&self) -> Result<ExportReport, SoulError> {
+    ///
+    /// FFI 17：可以带一个标签，和每个文件的 sha256 一起写进包里最后的 `manifest.json`。
+    /// 外面看到的是 `exportBundle(label: String? = null)`，Kotlin / Swift 原来不带参数的调用照样能编；
+    /// Rust 里方法另起名字、用 `name` 改回 `export_bundle`，好让 Rust 侧原来的 `export_bundle()` 也不用改（见下面）。
+    #[uniffi::method(name = "export_bundle", default(label = None))]
+    pub async fn export_bundle_labeled(&self, label: Option<String>) -> Result<ExportReport, SoulError> {
+        let label = match label.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(l) if l.chars().count() > EXPORT_LABEL_MAX_CHARS || l.chars().any(char::is_control) => {
+                return Err(SoulError::invalid(
+                    "INVALID_INPUT",
+                    "label",
+                    format!("标签不超过 {EXPORT_LABEL_MAX_CHARS} 个字，不能有换行等控制字符"),
+                ));
+            }
+            Some(l) => Some(l.to_string()),
+        };
+        let meta = soul_core::export::ExportMeta { label, app_version: self.inner.config.app_version.clone() };
         let inner: Arc<Inner> = self.inner.clone();
         let task = self.inner.rt().spawn_blocking(move || {
             let keys = inner.llm.vault.reveal_all(); // Zeroizing：出了这个作用域就清零
             let secrets: Vec<Secret<'_>> = keys.iter().map(|k| Secret(k.as_str())).collect();
-            soul_core::export::export(&inner.paths, &secrets, chrono::Local::now())
+            soul_core::export::export_with(&inner.paths, &secrets, chrono::Local::now(), &meta)
         });
         let r = task.await.map_err(|e| SoulError::internal(format!("导出任务异常结束：{e}")))?.map_err(io_err)?;
         Ok(ExportReport {
@@ -86,7 +106,15 @@ impl SoulEngine {
             bytes: r.bytes,
             excluded: r.excluded,
             blocked: r.blocked.into_iter().map(|b| SecretFinding { location: b.location, kind: b.kind }).collect(),
+            manifest_sha256: r.manifest_sha256,
         })
+    }
+}
+
+impl SoulEngine {
+    /// 不带标签导出：Rust 侧的写法，等于 `export_bundle_labeled(None)`（对外只有一个 `exportBundle`）。
+    pub async fn export_bundle(&self) -> Result<ExportReport, SoulError> {
+        self.export_bundle_labeled(None).await
     }
 }
 

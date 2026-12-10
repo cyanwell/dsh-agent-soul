@@ -40,6 +40,8 @@ pub const RULES: &[Rule] = &[
     // 体检的写探针：写完立刻删，只有在两步之间被杀才会留下
     r(".write-probe", Runtime, None),
     r(".atomic-probe", Runtime, None),
+    // 还原（FFI 17）的完成标记：跟着暂存区换进数据根，打开引擎时拷完本机设置就删；只有换到一半被杀才会留下
+    r(".restore-ready", Runtime, None),
     // Ⅴ 运维
     r("install.json", Authority, Some(Ops)),
     r("install.json.corrupt-*", Runtime, None),
