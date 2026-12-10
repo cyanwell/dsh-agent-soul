@@ -8,7 +8,8 @@
 //! - [`memory_pair`] / [`MemoryLink`]：进程内的一对通道，测试用；
 //! - [`StdioLink`]：拉起子进程，按行读写 stdin / stdout（ACP v1 唯一的标准传输）。只给主机测试和桌面调试用，
 //!   手机上不会拉进程；
-//! - [`record`]：给任意一条流录像（双向逐帧）；[`ReplayLink`]：按录像回放，客户端发出的每一帧都要和录像对上。
+//! - [`record`]：给任意一条流录像（双向逐帧）；[`ReplayLink`]：按录像回放，客户端发出的每一帧都要和录像对上；
+//! - WebSocket（局域网 `ws://`、隧道 `wss://`）在 [`super::ws::WsLink`]。以后的 Streamable HTTP 也是这里的又一个实现。
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,18 +28,23 @@ use crate::link::BoxFuture;
 /// 单帧上限：带图片的 prompt（base64）也够用。
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// 每个方向的帧缓冲。
-const CHANNEL: usize = 256;
+pub(super) const CHANNEL: usize = 256;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransportError {
-    /// 连不上 / 拉不起来。
+    /// 连不上 / 拉不起来（解析、TCP、超时、握手应答不对）。
     Connect(String),
-    /// 读写出错。
+    /// 读写出错（含心跳超时、对端异常关闭）。
     Io(String),
     /// 对端发来的一帧超过上限。
     FrameTooLarge(usize),
     /// 回放时客户端发的和录像对不上。
     Replay(String),
+    /// WebSocket 升级被对方拒绝（应答不是 101）。`code` 是应答 JSON 里的 `code`（只留 `[A-Z0-9_]`，最多 64 字），
+    /// 例如电脑端的 `PAIRING_REQUIRED`。
+    Http { status: u16, code: Option<String> },
+    /// TLS 握手失败：证书不认（没钉时按 webpki-roots 和主机名校验）、证书钉对不上。
+    Tls(String),
 }
 
 impl fmt::Display for TransportError {
@@ -48,6 +54,16 @@ impl fmt::Display for TransportError {
             TransportError::Io(d) => write!(f, "读写出错：{d}"),
             TransportError::FrameTooLarge(n) => write!(f, "对端发来的一条消息有 {n} 字节，超过上限 {MAX_FRAME_BYTES}"),
             TransportError::Replay(d) => write!(f, "回放对不上：{d}"),
+            TransportError::Http { status, code } => {
+                let c = code.as_deref().map(|c| format!("，{c}")).unwrap_or_default();
+                match status {
+                    401 | 403 => write!(f, "对方拒绝了连接（HTTP {status}{c}）：凭证不对或已失效，请重新配对"),
+                    404 => write!(f, "对方没有这个 ACP 端点（HTTP 404{c}）：地址的路径一般是 /acp，或者电脑端没开 ACP"),
+                    421 => write!(f, "对方不认这个地址（HTTP 421{c}）：请用电脑端显示的地址连接"),
+                    _ => write!(f, "对方拒绝了 WebSocket 升级（HTTP {status}{c}）"),
+                }
+            }
+            TransportError::Tls(d) => write!(f, "TLS：{d}"),
         }
     }
 }

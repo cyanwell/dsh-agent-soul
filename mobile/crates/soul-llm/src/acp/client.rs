@@ -31,7 +31,7 @@ use super::config::{self, ConfigCategory, ConfigKind, ConfigOption, ConfigValue,
 use super::content::SessionUpdate;
 use super::ext;
 use super::rpc::{Message, RequestId, RpcError, code};
-use super::transport::{AcpStream, StreamStatus};
+use super::transport::{AcpStream, StreamStatus, TransportError};
 use super::types::{
     AgentCapabilities, CloseSessionRequest, EmptyResponse, ResumeSessionRequest, ResumeSessionResponse, SetSessionModeRequest,
     CancelRequestNotification, CompleteElicitationNotification, CreateElicitationRequest, InitializeRequest, InitializeResponse, ListSessionsRequest,
@@ -74,12 +74,15 @@ pub enum AcpError {
     Unsupported { method: String },
     /// 调用参数不对（扩展方法名不带 `_`、配置值不在列表里之类），没发出去。
     Invalid(String),
+    /// 建连接时传输层出错（连不上、升级被拒、证书不对）。只有 [`super::remote::RemoteClient`] 连接 / 重连时会报。
+    Transport(TransportError),
 }
 
 impl AcpError {
-    /// 给上层映射错误码用。
+    /// 给上层映射错误码用。`Transport` 统一是 `ACP_CONNECT`，细分（401、404、421、TLS……）看里面的 [`TransportError`]。
     pub fn code(&self) -> &'static str {
         match self {
+            AcpError::Transport(_) => "ACP_CONNECT",
             AcpError::Rpc { .. } => "ACP_RPC",
             AcpError::Timeout { .. } => "ACP_TIMEOUT",
             AcpError::Cancelled { .. } => "ACP_CANCELLED",
@@ -130,6 +133,7 @@ impl fmt::Display for AcpError {
             AcpError::Version { agent } => write!(f, "对方只支持 ACP 协议版本 {agent}，手机端是 {PROTOCOL_VERSION}"),
             AcpError::Unsupported { method } => write!(f, "对方没声明支持 {method}"),
             AcpError::Invalid(d) => write!(f, "参数不对：{d}"),
+            AcpError::Transport(e) => write!(f, "{e}"),
         }
     }
 }

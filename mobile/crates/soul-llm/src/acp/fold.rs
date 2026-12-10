@@ -3,10 +3,14 @@
 //! - 工具调用按 `toolCallId` upsert：`tool_call` 新建或整条替换，`tool_call_update` 只改给了的字段
 //!   （`content`、`locations` 给了就整组替换）；先来 update、后来 tool_call 也能对上；
 //! - 计划每次全量替换；用量取最后一次；配置项、模式和其余种类只计数（配置状态由连接按会话保存）。
+//! - 回放窗口（[`Transcript::begin_replay`] / [`Transcript::end_replay`]）：断线重连后 `session/load(afterSeq)` 会把
+//!   一条已经实时拼过的消息整条再放一遍。窗口里，某条**已有**消息（同角色 + 同 `messageId`）第一次收到片时先清空再拼，
+//!   之后的片照常接上（电脑端可能把一条消息拆成几片回放）；窗口外照旧追加。没有 id 的消息对不上，
+//!   第三方 agent 全量回放前请先 [`Transcript::reset`]。
 //!
 //! 以后切到 v2（`session/resume` + 回放、按 id 的增量），上层只认这份时间线，不用跟着改。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::content::{ContentBlock, ContentChunk, Plan, SessionUpdate, ToolCall, ToolCallUpdate, UsageUpdate};
 
@@ -56,6 +60,10 @@ pub struct Transcript {
     pub ignored: HashMap<String, usize>,
     by_message: HashMap<(RoleKey, String), usize>,
     by_tool: HashMap<String, usize>,
+    /// 在回放窗口里。
+    replaying: bool,
+    /// 这个回放窗口里已经清空过（或新建）的消息，之后的片接着拼。
+    replayed: HashSet<usize>,
 }
 
 /// `Role` 当哈希键用。
@@ -75,6 +83,27 @@ impl From<Role> for RoleKey {
 impl Transcript {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 清空整份时间线（全量重新载入前用）。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 进入回放窗口：之后已有消息第一次收到片时先清空再拼（见模块说明）。在 `session/load` 之前调。
+    pub fn begin_replay(&mut self) {
+        self.replaying = true;
+        self.replayed.clear();
+    }
+
+    /// 离开回放窗口（`session/load` 返回之后，成功失败都要调）。
+    pub fn end_replay(&mut self) {
+        self.replaying = false;
+        self.replayed.clear();
+    }
+
+    pub fn is_replaying(&self) -> bool {
+        self.replaying
     }
 
     pub fn apply(&mut self, update: &SessionUpdate) -> Applied {
@@ -137,6 +166,11 @@ impl Transcript {
             }
         };
         let TimelineItem::Message(m) = &mut self.items[idx] else { unreachable!("by_message 只指向消息") };
+        // 回放窗口：这条消息在窗口里第一次出现。已有的（实时拼过）先清空，新建的记下，之后的片都接着拼
+        if self.replaying && self.replayed.insert(idx) && target.is_some() && c.message_id.is_some() {
+            m.text.clear();
+            m.blocks.clear();
+        }
         match &c.content {
             ContentBlock::Text(t) => m.text.push_str(&t.text),
             other => m.blocks.push(other.clone()),
@@ -248,6 +282,48 @@ mod tests {
         assert_eq!(t.apply(&up(json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "搜", "kind": "search", "status": "completed"}))), Applied::Changed(1));
         assert_eq!(t.tool("c2").unwrap().title, "搜");
         assert_eq!(t.items.len(), 2);
+    }
+
+    fn msg(kind: &str, id: Option<&str>, text: &str) -> SessionUpdate {
+        let mut v = json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        if let Some(id) = id {
+            v["messageId"] = json!(id);
+        }
+        up(v)
+    }
+
+    #[test]
+    fn replay_window_replaces_known_messages_once() {
+        let mut t = Transcript::new();
+        // 实时：用户一条，agent 分两片
+        t.apply(&msg("user_message_chunk", Some("u1"), "你好"));
+        t.apply(&msg("agent_message_chunk", Some("a1"), "收到："));
+        t.apply(&msg("agent_message_chunk", Some("a1"), "你好"));
+        // 断线重连后 load(afterSeq) 把 a1 整条（拆成两片）再放一遍，又带出一条新的 a2
+        t.begin_replay();
+        assert!(t.is_replaying());
+        assert_eq!(t.apply(&msg("agent_message_chunk", Some("a1"), "收到：你")), Applied::Changed(1));
+        assert_eq!(t.apply(&msg("agent_message_chunk", Some("a1"), "好")), Applied::Changed(1));
+        assert_eq!(t.apply(&msg("agent_message_chunk", Some("a2"), "后来")), Applied::Inserted(2));
+        assert_eq!(t.apply(&msg("agent_message_chunk", Some("a2"), "的话")), Applied::Changed(2), "窗口里新建的消息，后面的片接着拼");
+        // 没有 id 的片对不上，只能追加
+        t.apply(&msg("agent_message_chunk", None, "无名"));
+        t.end_replay();
+        assert!(!t.is_replaying());
+        // 窗口外照旧追加
+        t.apply(&msg("agent_message_chunk", Some("a1"), "！"));
+        let texts: Vec<_> = t.messages().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["你好", "收到：你好！", "后来的话", "无名"]);
+
+        // 第二个窗口重新计：a1 又被清空一次
+        t.begin_replay();
+        t.apply(&msg("agent_message_chunk", Some("a1"), "收到：你好！"));
+        t.end_replay();
+        assert_eq!(t.messages().nth(1).unwrap().text, "收到：你好！");
+
+        t.reset();
+        assert!(t.items.is_empty() && t.plan.is_none() && !t.is_replaying());
+        assert_eq!(t.apply(&msg("agent_message_chunk", Some("a1"), "新")), Applied::Inserted(0), "reset 后 id 索引也清了");
     }
 
     #[test]

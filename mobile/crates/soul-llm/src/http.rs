@@ -135,7 +135,7 @@ pub struct Sent {
 #[derive(Debug)]
 pub struct TooLarge;
 
-fn error_chain(e: &(dyn StdError + 'static)) -> String {
+pub(crate) fn error_chain(e: &(dyn StdError + 'static)) -> String {
     let mut parts = vec![e.to_string()];
     let mut cur = e.source();
     while let Some(s) = cur {
