@@ -789,15 +789,16 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `staleOpen` 是放了 7 天以上还没结的承诺和搁置。
 - `DiaryEntry { name, title, modifiedAt: String, bytes: ULong }`。
 - `ContinuityPreview { mode, sessionId: String?, text: String, chars: UInt }`。
-- `ContinuityRecord { at, action, mode: String?, sessionId: String?, chars: UInt }`。`action` 取 `armed` / `consumed` / `disarmed` / `expired`。
+- `ContinuityRecord { at, action, mode: String?, sessionId: String?, chars: UInt }`。`action` 取 `armed` / `consumed` / `disarmed` / `expired`。装填（`armed`）时还不知道会被哪个会话消费，`sessionId` 为 null。
 - `AutonomyStatus { enabled, decision: String, reason: String, runsToday: UInt, dailyBudget: UInt, lastAttemptAt: String?, lastSuccessAt: String?, targetSession: String? }`：
-  - `decision` 是判定码，如 `READY`、`QUIET_HOURS`、`BUDGET_EXHAUSTED`、`WARMUP`、`BACKOFF`、`NO_TARGET`、`DISABLED`；
+  - `decision` 是判定码，取 `READY`、`DISABLED`、`NO_CHANNEL`（供应商没配好）、`NO_TARGET`、`NO_ACTIVITY`（拿不到目标会话的活动时间）、`USER_PRESENT`（人还在，静默不到阈值）、`WARMUP`、`BUDGET_EXHAUSTED`、`QUIET_HOURS`、`BACKOFF`、`READ_ONLY`、`TARGET_BUSY`（目标会话有回合在跑）。界面遇到不认识的码，就照原样显示 `reason`；
+  - 不看 App 在不在前台：前台时心跳本来就不触发自主，界面自己知道在不在前台；
   - `reason` 是给人看的一句话。
 - `TodoItem { content, status, activeForm: String? }`。
-- `LayerStatus { id, name, health: CheckStatus, summary: String, checks: List<String>, authority: List<String> }`。`health` 取自最近一次体检，没体检过是 `Pending`。
+- `LayerStatus { id, name, health: CheckStatus, summary: String, checks: List<String>, authority: List<String> }`。`health` 取自最近一次体检，没体检过是 `Pending`；一层里取最差的那项，`Pending` 和 `Info` 不往下拉。
 - `SelfBudget { limitBytes: ULong, totalBytes: ULong, over: Boolean, parts: List<BudgetPart> }`，`BudgetPart { name, bytes }`。
 - `StorageUsage { totalBytes, freeBytes: ULong?, parts: List<StoragePart> }`：
-  - `StoragePart { name, bytes, files, complete }`；
+  - `StoragePart { name, bytes, files, complete }`。除了数据目录的各个子目录，还有 `workspace`（工作区）和 `other`（没归类的）两部分；
   - 每部分最多数 20 万个文件，超了 `complete = false`。
 - `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。`DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score }`，`ptr` 是范围门牌。
 - `VitalsView` 加 `indexUnits: ULong = 0`、`indexUpdatedAt: String? = null`、`stallBreaks: ULong = 0`、`recallPushes: ULong = 0`。
