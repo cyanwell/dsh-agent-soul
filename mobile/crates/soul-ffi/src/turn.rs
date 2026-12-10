@@ -76,6 +76,8 @@ pub(crate) struct TurnCore {
     steers: Mutex<Steers>,
     usage: Mutex<UsageView>,
     tickets: Option<Arc<Mutex<TicketGate>>>,
+    /// 这一轮已经推过的主动想起（至多一条）：`attach_observer` 换上新的 observer 时补发，界面切走再切回来不丢线索。
+    recalls: Mutex<Vec<MemoryRecall>>,
 }
 
 /// 排队的插话。`closed` 之后再来的插话一律拒绝（回合在收尾，不会再有人取）。
@@ -126,6 +128,7 @@ impl TurnCore {
             steers: Mutex::new(Steers::default()),
             usage: Mutex::new(UsageView::default()),
             tickets,
+            recalls: Mutex::new(Vec::new()),
         })
     }
 
@@ -269,6 +272,7 @@ impl TurnCore {
 
     /// 主动想起（FFI 17）：经派发线程推一次。和别的回调一样在 emit 锁里投递，所以一定在 `on_finished` 之前。
     pub(crate) fn post_memory_recall(&self, r: MemoryRecall) {
+        lock(&self.recalls).push(r.clone());
         self.post("on_memory_recall", move |o, id| o.on_memory_recall(id, r));
     }
 
@@ -296,7 +300,8 @@ impl TurnCore {
         self.post_attention(AttentionKind::Approval, "有一个操作需要你批准".into(), body);
     }
 
-    /// 换上新的 observer：先补发当前状态，再补发挂起的 ask_user / 审批（§5.2）。已经结束的回合返回 NotFound。
+    /// 换上新的 observer：先补发当前状态，再补发这一轮推过的主动想起（FFI 17），最后补发挂起的 ask_user / 审批（§5.2）。
+    /// 已经结束的回合返回 NotFound。界面按回合 id 和门牌去重，重复收到没关系。
     pub(crate) fn attach(&self, observer: Arc<dyn TurnObserver>) -> Result<(), SoulError> {
         let mut emit = lock(&self.emit);
         if emit.finished {
@@ -306,11 +311,17 @@ impl TurnCore {
         *lock(&self.observer) = observer.clone();
         let id = self.turn_id.clone();
         let state = self.state();
+        let recalls = lock(&self.recalls).clone();
         let ask = lock(&self.pending_ask).as_ref().map(|p| p.req.clone());
         let approval = lock(&self.pending_approval).as_ref().map(|p| p.req.clone());
         self.dispatcher.post(move || {
             if let Err(e) = observer.on_state(id.clone(), state) {
                 log::warn!("补发 on_state 失败：{e}");
+            }
+            for r in recalls {
+                if let Err(e) = observer.on_memory_recall(id.clone(), r) {
+                    log::warn!("补发 on_memory_recall 失败：{e}");
+                }
             }
             if let Some(a) = ask
                 && let Err(e) = observer.on_ask_user(id.clone(), a)
@@ -779,5 +790,66 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(*lock(&rec.0), ["tool:c1:2", "recall:t_test:墨:7:Ledger:来自 书房电脑:2026-12-01T09:30:00+08:00", "finished"], "结束之后的不再推");
+    }
+
+    /// 界面切走再切回来（attach_observer）：新的观察者先收到当前状态，再收到这一轮推过的主动想起，线索不丢。
+    #[test]
+    fn attach_replays_memory_recall_after_state() {
+        struct Rec(Mutex<Vec<String>>);
+        impl TurnObserver for Rec {
+            fn on_state(&self, _: String, _: TurnState) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push("state".into());
+                Ok(())
+            }
+            fn on_text(&self, _: String, _: TextChunk) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_reasoning(&self, _: String, _: TextChunk) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_tool(&self, _: String, _: ToolEvent) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_ask_user(&self, _: String, _: AskUserRequest) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_approval(&self, _: String, _: ApprovalRequest) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_usage(&self, _: String, _: UsageView) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_memory_recall(&self, id: String, r: MemoryRecall) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push(format!("recall:{id}:{}", r.ptr));
+                Ok(())
+            }
+            fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push("finished".into());
+                Ok(())
+            }
+        }
+        let core = core_with(Arc::new(NoopObserver));
+        let io = FfiIo { core: core.clone() };
+        io.memory_recall(RecallNote {
+            ptr: "墨:3".into(),
+            snippet: "片段".into(),
+            score: 0.7,
+            surface: "ledger".into(),
+            origin: None,
+            session_id: None,
+            session_title: None,
+            t: None,
+        });
+        let rec = Arc::new(Rec(Mutex::new(Vec::new())));
+        core.attach(rec.clone()).unwrap();
+        core.finish(TurnOutcome::Completed, 1, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&rec.0).iter().any(|e| e == "finished") {
+            assert!(Instant::now() < deadline, "5 秒内没收到 on_finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*lock(&rec.0), ["state", "recall:t_test:墨:3", "finished"]);
+        // 结束之后不能再接回
+        assert!(matches!(core.attach(rec.clone()), Err(SoulError::NotFound { .. })));
     }
 }
