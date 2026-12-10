@@ -85,11 +85,104 @@ set AGENT_SOUL_CHAT_PORT=8899      # 只换端口
 | GET | `/api/recent` | 要配对。`?limit=20` / `?after=<seq>` 增量 / `?before=<seq>` 往上翻 / `?session=<id>` / `?raw=1` 全类型 |
 | POST | `/api/send` | 要配对。body `{ "text": "..." }` → 存 USER 帧 + 叫醒 agent 循环 |
 | GET | `/api/status` | 未配对只回服务名与「需要配对」；已配对回绑定地址、入口、能做什么/不做什么、怎么关、统计 |
+| GET | `/api/memory/status` | 要配对。记忆同步状态，见下文「记忆同步」 |
+| GET | `/api/memory/export` | 要配对 + accept 含 pull。导出一页 |
+| POST | `/api/memory/import` | 要配对 + accept 含 push。导入一页 |
 
 脚本调用：把设备凭证放在 `X-Chat-Token` 头里（不带 Origin）。
 
-电脑端（7310，主 token）另有三个管理口：`GET /api/chat/status`、`POST /api/chat/pair-code`、
-`POST /api/chat/revoke[?id=<设备 id>]`（`src/chat/admin-http.mjs`）。
+电脑端（7310，主 token）另有管理口：`GET /api/chat/status`、`POST /api/chat/pair-code`、
+`POST /api/chat/revoke[?id=<设备 id>]`，以及记忆同步的 `GET|POST /api/chat/memsync`、
+`POST /api/chat/memsync/reset-epoch?instance=<手机实例 ID>`（`src/chat/admin-http.mjs`）。
+
+## 记忆同步（2.6，agent-soul-memsync/v1）
+
+协议定稿在手机端仓库 `mobile/MEMSYNC-PROTOCOL.md`。电脑端实现：`src/chat/memsync.mjs`（导出 / 导入 / 状态文件）、
+`src/chat/memsync-http.mjs`（三条路由的业务层）、`src/util/instance-id.mjs`（本机实例 ID）。
+
+**默认关。** 两端都允许才会执行；手机永远是发起方。
+
+| 电脑端 accept | 含义 |
+|---|---|
+| `off`（默认） | 三条路由里只有 status 能用；export / import 回 403 `MEMSYNC_DISABLED` |
+| `pull` | 手机可以从电脑**拉**（电脑导出） |
+| `push` | 手机可以**推**给电脑（电脑导入） |
+| `both` | 两个方向都允许 |
+
+### 怎么打开
+
+- **推荐**：电脑上 AgentSoul → 设置 → 手机配对（`/pairing`），「记忆同步」一栏勾选并选模式，点保存。
+  写进 `<dataDir>/memsync-state.json` 的 `accept`，**立即生效、不用重启**。
+- 或者在 `config.json` 里写初始默认值（页面上保存过一次之后，以页面的值为准）：
+
+```json
+{ "chat": { "memorySync": { "accept": "pull", "label": "书房电脑" } } }
+```
+
+★ 为什么页面不写回 config.json：config.json 的写入口在 `server.mjs`（`POST /api/config`），这一版不改它。
+所以开关放在 `memsync-state.json`（和 `chat-devices.json` 同目录），config.json 只当初始默认。写错的值一律按 `off`。
+
+### 三条路由
+
+三条都要配对凭证（未配对 401 `PAIRING_REQUIRED`）。错误体统一 `{ ok:false, error, hint }`。
+
+| 方法 | 路径 | 返回 |
+|---|---|---|
+| GET | `/api/memory/status?instance=<手机实例 ID>` | `{ok, format, instanceId, label, accept, firstRowHash, received}`；`received` = `{lastRow, rows, firstRowHash}` 或 `null`。**推送游标以这里为准** |
+| GET | `/api/memory/export?after=<row>&limit=<n>` | 一页（协议第 2 节）。`limit` 1..500，默认 200；整页 ≤ 48KB |
+| POST | `/api/memory/import` | 请求体是一页，≤ 64KB（超了 413）。返回 `{ok, imported, skipped:[{row,reason}], lastRow, replayed}` |
+
+错误码：`MEMSYNC_DISABLED` 403、`MEMSYNC_INSTANCE_MISMATCH` 403、`MEMSYNC_READONLY` 403（账本只读）、
+`MEMSYNC_BAD_PAGE` 400、`MEMSYNC_SELF_LOOP` 409、`MEMSYNC_ORIGIN_CHANGED` 409、`MEMSYNC_NO_INSTANCE` 503、`MEMSYNC_UNAVAILABLE` 503。
+
+- **实例绑定**：某台配对设备第一次推来的 `origin.instanceId` 记在 `memsync-state.json` 的 `bindings` 里；
+  之后同一台设备换别的实例 ID 一律 403。手机重装（实例 ID 变了）→ 在配对页撤销这台设备，重新配对。
+- **纪元**：每个来源第一次见到的**非空** `firstRowHash` 记在 `origins.<id>.firstRowHash`（空账本的空串不算纪元，
+  否则手机写下第一条后指纹必然变，会被误判成换了账本；记下的非空、之后变成空串仍算变了）；之后对不上回 409
+  `MEMSYNC_ORIGIN_CHANGED`，什么都不写。确认是有意替换（重装 / 还原）后，在配对页「记忆同步」一栏点
+  **「重置这台手机的同步纪元」**（`POST /api/chat/memsync/reset-epoch?instance=<id>`）：清掉纪元记录和这个来源的推送进度
+  （`lastRow` 归 0，手机下次从头推，重复内容由 `DUP_CONTENT` 挡住），实例绑定不动。
+  没有页面时的手工办法：停掉 AgentSoul，在 `memsync-state.json` 里删掉 `origins.<手机实例 ID>.firstRowHash`、把 `lastRow` 改成 0，再启动。
+- **只读部署**（`AGENT_SOUL_READONLY`）：`POST /api/memory/import` 登记在写面清单里，被拒；status / export 照常。
+  只读部署不生成 `instance-id.json`：已经有这个文件就照常导出，没有就 export 回 503 `MEMSYNC_NO_INSTANCE`。
+- **CSRF**：和 `/api/send` 一样，import 带了别的来源的 `Origin` 就 403。
+
+### 同步什么 / 不同步什么
+
+- **只交换**账本《墨》里**本机写的** `fact` / `gain` / `loss` / `shelved`，且受众 ∈ `self/owner/public`、场景 ∈ `direct/system`
+  （没有 visibility 记录的行按 `self/direct`）。
+- **不同步**：SELF、人格、宪章、设置、密钥、配对文件、会话原文 / ECHO、`lead` / `promise` / `persona` / `container` 条目，
+  首装种子那条「《墨》账本 SQLite（mo_ledger）初始化完成…」fact（本机安装记录，推到对端只是噪音；
+  只认「写入者是 `SYSTEM_SEED_SESSION_ID` **且**正文是种子开头」，因为这个写入者也是没有会话时的默认写入者），
+  以及**任何导入行**（防回声：A 推给 B 的行，B 永远不会再导出）。
+- 导出前每行过写前脱敏（`redactBeforePersist`），再跑 `scanArkContentForCredentials`；命中的行不发，列进 `skipped`（`SECRET`）。
+  `ref` 只保留 `墨:<k>`，其余前缀置空。
+- 收到的行一律作为**导入行**落库：一页 = 一个导入批次（`source_path = sync:<手机实例 ID>#<手机首行指纹前 12 位>`，`importer = memsync/1`），
+  带纪元是因为手机从备份还原时实例 ID 不变、首行指纹会变：`(来源, row)` 去重和 `墨:<k>` 改写都只在同一纪元内查，跨纪元的真重复交给 `DUP_CONTENT`。
+  `actor_session` 为空，`legacy_line` = 手机的 row，`legacy_raw` = canonical JSON + `by` + `hash`；受众 / 场景写进 visibility 旁表。
+  接收端再按白名单校验、重算 hash、再脱敏 + 扫描（脱敏会改动任何字也算 `SECRET`；正文为空记 `EMPTY`），按 `(带纪元的来源, row)` 去重（`DUP`），
+  按 `type + text` 与**任意** `sync:*` 来源去重（`DUP_CONTENT`），`墨:<k>` 改写成本机门牌或置空。整页按原始字节 sha256 幂等。
+- 导入行不参与 lead / promise 判定（库层触发器与 `currentLead` 都只认本机行）。
+- **召回带来源**：`ledger-service` 的 `list / all / getByRowId / findByRef / traceRef` 对 `sync:*` 导入行附上
+  `origin`（「来自 <手机名>」）、`originRef`（`墨@<手机名>:<row>`）、`originInstance`。手机名先取 `memsync-state.json` 记下的
+  最新 `origin.label`（本进程注册了解析器时），再取导入时写进 `legacy_raw` 的 `originLabel`（MCP 子进程、Worker、另起进程读库也能标），
+  都没有才用 `sync:<实例 ID 前 8 位>`。
+- **实例 ID**：`<dataDir>/instance-id.json`，首次用到时生成（原子写）。**不进方舟**：方舟只打包 mo_ledger / 宪章索引 /
+  图桥边 / 脱敏配置四样载荷，从不拷 dataDir 下的文件（`src/organs/soul-ark.mjs` 的 `exportSoulArk`）。
+
+### 与协议的偏离
+
+- 一行自己就超过 48KB（页里一行都放不下）时，列进 `skipped`，原因 `TOO_LARGE`；否则这一页永远推进不了。协议只定义了 `SECRET`。
+- 页里某一行结构坏了（`row` 不是正整数、`t/type/text/hash` 不是字符串）按整页 `MEMSYNC_BAD_PAGE`，不逐行给原因。
+- `received.lastRow` 取「库里该来源最大的 `legacy_line`」与「推送页声明的 `next`」中较大的那个，这样手机端尾部被过滤的行不会被反复推送。
+
+### 残余风险
+
+- **明文 HTTP**：8898 是局域网明文，同步内容和设备凭证都可能被同网段的人嗅探。只在信任的网络里打开；不用时关成 `off`。
+- **账本只追加**：同步进来的行撤不掉（撤销配对只是停止同步，已导入的不删）。
+- 手机账本被替换但实例 ID 没变、而新旧账本的首行恰好完全相同（时间、类型、正文一字不差）时，纪元区分不出来，
+  新账本里行号重叠的行会被当成 `DUP` 跳过。
+- `GET /api/memory/status` / `export` 在非只读部署下第一次调用会生成 `instance-id.json`（GET 带一次落盘）。
 
 ### /api/send 的返回要读清楚
 
@@ -140,6 +233,10 @@ AGENT_SOUL_CHAT=off node src/chat/mobile.mjs    # 不起
 | `chat.maxTextChars` | `8000` | 单条进页面的上限（超出标 truncated） |
 | `chat.maxBodyBytes` | `65536` | 请求体上限，超了 413 |
 | `chat.tailBytes` | `524288` | 只读 frames.jsonl 的尾部这么多字节 |
+| `chat.memorySync.accept` | `"off"` | 记忆同步：`off` / `pull` / `push` / `both`。只是初始默认；配对页保存后以 `<dataDir>/memsync-state.json` 为准 |
+| `chat.memorySync.label` | `"电脑 <主机名>"` | 记忆同步页里给手机看的电脑显示名 |
+
+`/api/memory/import` 的请求体上限固定 64KB，不受 `chat.maxBodyBytes` 影响。
 
 ## ★ Windows 上的一个真坑：两个进程能绑同一个端口号
 

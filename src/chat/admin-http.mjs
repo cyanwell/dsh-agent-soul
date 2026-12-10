@@ -4,10 +4,65 @@
 //   POST /api/chat/pair-code  生成一次性 6 位配对码（旧码立即作废）
 //   POST /api/chat/revoke     撤销全部已配对设备；带 ?id=<设备 id> 只撤销那一台
 //
-// ★ 只读模式（AGENT_SOUL_READONLY=1）下两个 POST 由 core-entry 外层按 write-manifest 拒绝。
+//   ★ 2.6 记忆同步（agent-soul-memsync/v1）的本机开关：
+//   GET  /api/chat/memsync              当前 accept、来源（配对页 / config / 默认）、已收到的手机实例
+//   POST /api/chat/memsync              body {accept: off|pull|push|both}，写 <dataDir>/memsync-state.json
+//   POST /api/chat/memsync/reset-epoch?instance=<手机实例 ID>
+//                                       清掉这个来源记下的 firstRowHash 纪元（手机账本被替换后报 ORIGIN_CHANGED 时用；实例绑定不动）
+//
+// ★ 只读模式（AGENT_SOUL_READONLY=1）下这些 POST 由 core-entry 外层按 write-manifest 拒绝。
 import { chatSettings } from './mobile.mjs';
+import { createMemsync } from './memsync-http.mjs';
 
-const PATHS = new Set(['/api/chat/status', '/api/chat/pair-code', '/api/chat/revoke']);
+const PATHS = new Set(['/api/chat/status', '/api/chat/pair-code', '/api/chat/revoke', '/api/chat/memsync', '/api/chat/memsync/reset-epoch']);
+
+/** 管理口自己的小请求体读取（只装一个 {accept}）。 */
+function readSmallJson(req, max = 4096) {
+  return new Promise((resolve) => {
+    let size = 0;
+    let settled = false;
+    const chunks = [];
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    req.on('data', (c) => {
+      if (settled) return;
+      size += c.length;
+      if (size > max) { done({ error: 'BODY_TOO_LARGE' }); try { req.pause(); } catch {} return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw.trim()) return done({ value: {} });
+      try { done({ value: JSON.parse(raw) }); } catch { done({ error: 'BAD_JSON' }); }
+    });
+    req.on('error', () => done({ error: 'READ_ERROR' }));
+  });
+}
+
+/** 手机通道起着就用它那份（带账本，能给条数）；没起就临时建一份只管开关和状态文件的。 */
+function memsyncOf(mobileChat, config) {
+  const fromServer = mobileChat && mobileChat.server && mobileChat.server.memsync;
+  return fromServer || createMemsync({ config });
+}
+
+async function handleMemsyncAdmin(req, res, p, { mobileChat, config }) {
+  const ms = memsyncOf(mobileChat, config);
+  if (p === '/api/chat/memsync' && req.method === 'GET') return send(res, 200, { ok: true, ...ms.view() });
+  if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED' });
+  try {
+    if (p === '/api/chat/memsync') {
+      const b = await readSmallJson(req);
+      if (b.error) return send(res, 400, { ok: false, error: b.error });
+      const r = ms.setAccept(b.value && b.value.accept);
+      return send(res, r.status, r.status === 200 ? { ...r.body, ...ms.view() } : r.body);
+    }
+    let params = null;
+    try { params = new URL(req.url || '/', 'http://localhost').searchParams; } catch {}
+    const r = ms.resetEpoch(params ? params.get('instance') : '');
+    return send(res, r.status, r.body);
+  } catch (e) {
+    return send(res, 500, { ok: false, error: (e && e.code) || 'PERSIST_FAILED', hint: 'memsync-state.json 写不进去：' + String((e && e.message) || e).slice(0, 160) });
+  }
+}
 
 export function isChatAdminPath(p) { return PATHS.has(String(p || '')); }
 
@@ -26,6 +81,11 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
   const pairing = started ? mobileChat.pairing : null;
   const urls = started ? (mobileChat.urls || []) : [];
 
+  if (p === '/api/chat/memsync' || p === '/api/chat/memsync/reset-epoch') {
+    return handleMemsyncAdmin(req, res, p, { mobileChat, config })
+      .catch(() => { try { if (!res.headersSent) send(res, 500, { ok: false, error: 'INTERNAL' }); else res.end(); } catch {} });
+  }
+
   if (p === '/api/chat/status' && req.method === 'GET') {
     const v = pairing ? pairing.view() : { devices: [], pendingCode: null };
     return send(res, 200, {
@@ -41,6 +101,7 @@ export function handleChatAdmin(req, res, p, { mobileChat, config } = {}) {
       pendingCode: v.pendingCode,
       lastBurnedAt: v.lastBurnedAt || null,
       ...(v.loadError ? { loadError: v.loadError } : {}),
+      memorySync: (() => { try { return memsyncOf(mobileChat, config).view(); } catch { return null; } })(),
     });
   }
 

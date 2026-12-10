@@ -349,6 +349,10 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/chat/pair-code': '生成手机配对码（只在内存里，但它授权一台新设备）',
   'POST /api/chat/revoke': '撤销已配对的手机：改写 <dataDir>/chat-devices.json',
   'POST /api/pair': '手机通道兑换配对码：写 <dataDir>/chat-devices.json',
+  // ★ 2.6 记忆同步（agent-soul-memsync/v1）：手机通道的导入口与 7310 的本机开关
+  'POST /api/memory/import': '手机通道记忆同步导入一页：写 SQLite mo_ledger 导入批次 + mo_ledger_visibility，并改写 <dataDir>/memsync-state.json',
+  'POST /api/chat/memsync': '设置记忆同步 accept（off/pull/push/both）：写 <dataDir>/memsync-state.json',
+  'POST /api/chat/memsync/reset-epoch': '清掉某个手机来源的同步纪元（firstRowHash）：写 <dataDir>/memsync-state.json',
   'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
   'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
   'DELETE /api/avatars': '删除用户导入的角色立绘目录',
@@ -527,6 +531,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/setup', '/pairing', '/vital', '/events', '/plugins',
   '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
   '/api/harnesses', '/api/sessions/search', '/api/avatars',
+  // ★ 2.6：记忆同步开关的只读视图（不生成 instance-id.json，只读状态文件）
+  '/api/chat/memsync',
   '/api/plugins', '/api/plugins/snapshots', '/api/harness/status',
   '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox', '/api/federation/workspaces',
   '/api/p/dsh/status', '/api/p/watchdog/status', '/api/p/soul-echo-telemetry/status',
