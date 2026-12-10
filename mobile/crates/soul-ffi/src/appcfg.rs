@@ -74,6 +74,7 @@ impl SoulEngine {
     /// 改账本的展示名；传空串回到默认。返回生效的名字。
     /// 只改界面上的叫法：底层目录 `ledger/02-墨/`、门牌 `墨:<行号>`、体检项 id `mo` 都不变（与电脑端 2.1.0 互通）。
     pub fn set_ledger_name(&self, name: String) -> Result<String, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let clean = clean_ledger_name(&name)?;
         update(&self.inner, |v| put_ledger_name(v, clean.as_deref()))?;

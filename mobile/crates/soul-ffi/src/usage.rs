@@ -567,6 +567,7 @@ fn spend(inner: &Inner, today: NaiveDate) -> SpendSummary {
 impl SoulEngine {
     /// 按天 / 模型 / 供应商 / 会话 / 发起方汇总。日期格式不对、`until` 早于 `since` 报 `Invalid`。
     pub async fn usage_overview(&self, range: UsageRange) -> Result<UsageOverview, SoulError> {
+        self.inner.alive()?;
         let since = parse_day(range.since.as_deref(), "since")?;
         let until = parse_day(range.until.as_deref(), "until")?;
         if let (Some(a), Some(b)) = (since, until)
@@ -582,6 +583,7 @@ impl SoulEngine {
 
     /// 最近的请求明细，按时间倒序。`before` 格式不对报 `Invalid(field = before)`。
     pub async fn request_events(&self, query: RequestQuery) -> Result<Vec<RequestEvent>, SoulError> {
+        self.inner.alive()?;
         let before = match query.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => None,
             Some(s) => Some(DateTime::parse_from_rfc3339(s).map_err(|_| {
@@ -632,6 +634,7 @@ impl SoulEngine {
     /// 校验没过报 `Invalid(code = INVALID_INPUT)`，`field` 是 `prices[<下标>].<字段名>`（下标从 0 开始），
     /// 例如 `prices[2].inputPerM`；条数超过上限时是 `prices`。
     pub fn set_pricing(&self, prices: Vec<ModelPrice>) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let clean = pricing::validate(prices.into_iter().map(price_of).collect()).map_err(|e| {
             let field = if e.field == "prices" { "prices".to_string() } else { format!("prices[{}].{}", e.index, e.field) };

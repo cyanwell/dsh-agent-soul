@@ -82,6 +82,19 @@ public final class SoulHost: @unchecked Sendable {
         return SoulHost(engine: engine, events: events, cipher: cipher, paths: p, config: config)
     }
 
+    /// 关掉引擎再用原来的配置、加密器和事件中心重新打开（FFI 17 `shutdown`，UI-CONTRACT §1.17 H），返回新的 `SoulHost`。
+    ///
+    /// - 方舟还原（`arkRestore`）返回 `restartRequired = true` 之后调它：新引擎打开时会换上暂存的还原，
+    ///   结果写在新引擎的 `bootstrapReport().restoreNote`。
+    /// - 在跑的回合会被取消，观察者照常收到 `onFinished`；事件中心沿用，订阅者不用重新订阅。
+    /// - 之后不要再用旧的 `SoulHost`：它的引擎调用会报 `SoulError.Busy(code: "ENGINE_CLOSED")`。
+    /// - 同步，最多阻塞 `timeoutMs` 再加打开引擎的时间，不要在主线程上调（放进后台 Task）。
+    public func restart(timeoutMs: UInt32 = 3000) throws -> SoulHost {
+        _ = engine.shutdown(timeoutMs: timeoutMs)
+        let next = try SoulEngine.open(config: config, cipher: cipher, events: events)
+        return SoulHost(engine: next, events: events, cipher: cipher, paths: paths, config: config)
+    }
+
     /// 组 `EngineConfig`。`androidApi` 在 iOS 上填 0；内核据此在展示用的文字里改写成 iOS 的平台名。
     public static func engineConfig(paths: SoulPaths, appVersion: String = SoulHost.bundleVersion, debugTools: Bool = false, locale: String = SoulHost.currentLocaleTag) -> EngineConfig {
         EngineConfig(

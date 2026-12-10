@@ -368,6 +368,7 @@ impl SoulEngine {
 
     /// 读一篇日记的全文。名字不合规报 `Invalid(BAD_NAME, field = name)`，不存在报 `NotFound`。
     pub fn diary_read(&self, name: String) -> Result<String, SoulError> {
+        self.inner.alive()?;
         let bad = || SoulError::invalid("BAD_NAME", "name", "文件名不合法：只收「纯文件名 + .md」，不许带路径分隔符或 ..");
         let clean = safe_diary_name(&name).ok_or_else(bad)?;
         // 纵深防御：再走一遍沙盒解析（拒绝途经符号链接）
@@ -385,6 +386,7 @@ impl SoulEngine {
 
     /// 装填前先看看会续上什么：和 `continuityArm` 同一套取材与校验，一个字节都不写。
     pub fn continuity_preview(&self, arm: ContinuityArm) -> Result<ContinuityPreview, SoulError> {
+        self.inner.alive()?;
         let mode = match arm.mode {
             ContinuityMode::RecentTail => continuity::Mode::RecentTail,
             ContinuityMode::Session { session_id } => continuity::Mode::Session(session_id),
@@ -415,6 +417,7 @@ impl SoulEngine {
     /// 这个会话的待办（模型用 `todo_write` 写的 `sessions/<会话>/todo.json`）。活动区、归档区都找；
     /// 会话不存在报 `NotFound`；还没写过待办是空表；文件坏了报 `Io`。
     pub fn todos(&self, session_id: String) -> Result<Vec<TodoItem>, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
         };

@@ -239,6 +239,7 @@ impl SoulEngine {
 
     /// 取消配对：删掉密钥柜里的凭证和 `config/link.json`。电脑端那台设备的记录不会自动撤销。
     pub fn link_unpair(&self) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.vault.remove(SLOT)?;
         match std::fs::remove_file(file(&self.inner)) {
@@ -255,6 +256,7 @@ impl SoulEngine {
 impl SoulEngine {
     /// 配对：用电脑上显示的 6 位码换设备凭证。成功后凭证进密钥柜，地址等记进 `config/link.json`；已有的配对被替换。
     pub async fn link_pair(&self, target: LinkTarget, code: String) -> Result<LinkStatus, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if target.kind == LinkKind::Remote {
             return Err(remote_not_implemented());
@@ -290,6 +292,7 @@ impl SoulEngine {
 
     /// 访问一次电脑端 `/api/status`。连不上不抛，`reachable = false`。
     pub async fn link_check(&self) -> Result<LinkCheck, SoulError> {
+        self.inner.alive()?;
         let f = load(&self.inner);
         let link = transport(&self.inner, &f)?;
         let tok = token(&self.inner).ok();
@@ -318,6 +321,7 @@ impl SoulEngine {
 
     /// 读电脑上当前会话的最近消息。
     pub async fn link_recent(&self, after: Option<u64>, before: Option<u64>, limit: u32) -> Result<LinkRecent, SoulError> {
+        self.inner.alive()?;
         let f = load(&self.inner);
         let link = transport(&self.inner, &f)?;
         let tok = token(&self.inner)?;
@@ -357,6 +361,7 @@ impl SoulEngine {
 
     /// 往电脑上的当前会话发一条消息（会叫醒电脑上的灵魂）。发出后结果不明（`Network(AfterSend)`）不要自动重发。
     pub async fn link_send(&self, text: String) -> Result<LinkSendResult, SoulError> {
+        self.inner.alive()?;
         let f = load(&self.inner);
         let link = transport(&self.inner, &f)?;
         let tok = token(&self.inner)?;

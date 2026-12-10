@@ -308,6 +308,9 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
 impl SoulEngine {
     /// 跑一次心跳。周期任务只跑 S1–S7；`AutonomyPeriodic` 只跑 S8。到 `deadline_ms` 就停在步骤边界上。
     pub async fn heartbeat(&self, trigger: HeartbeatTrigger, deadline_ms: Option<u64>) -> HeartbeatOutcome {
+        if self.inner.is_closed() {
+            return HeartbeatOutcome { run_id: None, ran: false, skipped: Some("引擎已经关闭，不跑心跳".into()), resumed: false, steps: vec![], autonomy: None };
+        }
         let inner = self.inner.clone();
         match self.inner.rt().spawn(run_heartbeat(inner, trigger, deadline_ms)).await {
             Ok(o) => o,
@@ -360,7 +363,8 @@ impl SoulEngine {
 
     /// 用户在这个会话里有动作（自主判定「用户在不在」的唯一依据）。
     pub fn note_user_activity(&self, session_id: String) {
-        if self.inner.sessions.exists(&session_id) {
+        // 引擎关了不再落活动时间（同一个数据根可能已经被新引擎打开）
+        if !self.inner.is_closed() && self.inner.sessions.exists(&session_id) {
             touch_activity(&self.inner, &session_id);
         }
     }
@@ -368,6 +372,7 @@ impl SoulEngine {
     // —— 续接 ——
 
     pub fn continuity_arm(&self, arm: ContinuityArm) -> Result<ContinuityStatus, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let mode = match arm.mode {
             ContinuityMode::RecentTail => continuity::Mode::RecentTail,
@@ -393,6 +398,7 @@ impl SoulEngine {
     }
 
     pub fn continuity_disarm(&self) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         continuity::disarm(&self.inner.paths).map(|_| ()).map_err(io_err)
     }
@@ -408,6 +414,7 @@ impl SoulEngine {
     }
 
     pub fn inbox_ack(&self, item_id: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if !events::ack(&self.inner.paths, &item_id).map_err(io_err)? {
             return Err(SoulError::NotFound { what: format!("收件箱 {item_id}") });
@@ -417,6 +424,7 @@ impl SoulEngine {
     }
 
     pub fn inbox_reply(&self, item_id: Option<String>, text: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if text.trim().is_empty() {
             return Err(SoulError::invalid("EMPTY", "text", "回复不能为空"));
@@ -481,6 +489,7 @@ impl SoulEngine {
     }
 
     pub fn set_autonomy(&self, settings: AutonomySettings) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if let Some(q) = settings.quiet_hours
             && (q.start > 23 || q.end > 23)

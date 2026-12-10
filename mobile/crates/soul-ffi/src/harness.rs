@@ -167,6 +167,7 @@ impl SoulEngine {
 impl SoulEngine {
     /// 某个模型生效后的能力和预算（覆写 > 预设 > 保守默认）。
     pub fn model_profile(&self, provider: String, model: String) -> Result<ModelProfileView, SoulError> {
+        self.inner.alive()?;
         let (e, ov) = self.inner.llm.effective(&provider, &model)?;
         let cfg = self.inner.agent.config();
         Ok(view(e, ov, cfg.max_tokens, cfg.budget_ratio))
@@ -174,6 +175,7 @@ impl SoulEngine {
 
     /// 写入一个模型的覆写；任一项越界整包拒绝。全部字段都为空等于清除。
     pub fn set_model_override(&self, input: ModelOverride) -> Result<ModelProfileView, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let clean = validate_override(&to_llm(&input)).map_err(|e| SoulError::invalid("INVALID_INPUT", e.field, e.message))?;
         self.inner.llm.put_model_override(&input.provider, &input.model, Some(clean))?;
@@ -182,6 +184,7 @@ impl SoulEngine {
 
     /// 删掉一个模型的全部覆写；本来就没有也不报错。
     pub fn clear_model_override(&self, provider: String, model: String) -> Result<ModelProfileView, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.put_model_override(&provider, &model, None)?;
         self.model_profile(provider, model)
@@ -189,6 +192,7 @@ impl SoulEngine {
 
     /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17；口径同电脑端 `GET /api/context/vitals`）。
     pub fn context_vitals(&self, session_id: String) -> Result<ContextVitals, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
         };
@@ -289,6 +293,7 @@ impl SoulEngine {
     /// 手动换气（肺活量微条上的按钮）。`use_model = false` 是纯规则版（电脑端 `POST /api/context/huanqi`），
     /// `true` 是两段式（`POST /api/harness/compact`），模型填写失败就退回规则版。
     pub async fn compact_session(&self, session_id: String, use_model: bool) -> Result<CompactReport, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if !self.inner.sessions.exists(&session_id) {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
@@ -612,6 +617,7 @@ impl SoulEngine {
 
     /// 整包写入换气设置：先校验，再落 `config/harness.json`（原子写），再换掉回合配置（下一个回合生效）。
     pub fn set_huanqi_settings(&self, settings: HuanqiSettings) -> Result<HuanqiSettings, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         validate_settings(&settings)?;
         let mut bytes = serde_json::to_vec_pretty(&settings).map_err(|e| SoulError::internal(e.to_string()))?;
@@ -655,6 +661,7 @@ impl SoulEngine {
 
     /// 按页读一条工具帧的完整原文（工具卡片的「展开全文」）。`max_chars` 夹在 1..=16000。
     pub fn tool_log_slice(&self, session_id: String, seq: u64, offset: u64, max_chars: u32) -> Result<ToolLogSlice, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
         };

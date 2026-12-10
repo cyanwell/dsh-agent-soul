@@ -496,6 +496,15 @@ pub struct ProviderCheck {
     pub usage: UsageView,
 }
 
+/// `shutdown` 的结果（FFI 17）。第二次及以后调用全是零值。
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct ShutdownReport {
+    /// 关的时候在跑、被取消的回合数（用户回合和自主回合都算）。
+    pub cancelled_turns: u32,
+    /// 有任务在时限内没收尾、被强行放下：没写完的那一步按「中断」处理，下次打开会出现在待续跑里。
+    pub forced: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct BootstrapReport {
     pub created: Vec<String>,
