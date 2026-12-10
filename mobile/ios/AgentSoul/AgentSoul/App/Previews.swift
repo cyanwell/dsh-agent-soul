@@ -21,4 +21,21 @@ import SwiftUI
     }
     .soulThemed()
 }
+
+#Preview("收件箱") {
+    InboxContent(engine: FakeEngine(onboarded: true, options: FakeOptions(inbox: true)))
+        .soulThemed()
+}
+
+#Preview("灵魂方舟（被拦）") {
+    NavigationStack {
+        ArkScreen(engine: FakeEngine(onboarded: true, options: FakeOptions(exportBlocked: true)))
+    }
+    .soulThemed()
+}
+
+#Preview("只读横幅") {
+    AppReadOnlyBanner(info: ReadOnlyInfo(scope: .ledgerOnly, code: "READONLY", reason: "演示：存储空间不足"))
+        .soulThemed()
+}
 #endif

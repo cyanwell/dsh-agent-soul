@@ -52,6 +52,8 @@ struct FakeScript: Equatable {
     var unconfirmed = false
     /// 续跑的回合（回复换成「接着上次没做完的继续」）。
     var resume = false
+    /// 回复末尾带一段固定的 Markdown（标题、代码块、表格），给 UI 测试用，不用在输入框里打多行。
+    var md = false
 
     static func from(text: String) -> FakeScript {
         FakeScript(
@@ -59,7 +61,8 @@ struct FakeScript: Equatable {
             approve: text.contains("#approve"),
             slow: text.contains("#slow"),
             fail: text.contains("#fail"),
-            unconfirmed: text.contains("#unconfirmed")
+            unconfirmed: text.contains("#unconfirmed"),
+            md: text.contains("#md")
         )
     }
 }
@@ -72,7 +75,8 @@ struct FakeScript: Equatable {
 /// - 「#approve」：回合中途要求批准一次 soul_ledger_write（L2），批准 / 拒绝后接着说；
 /// - 「#slow」：慢速吐字（约 15 秒），测切后台、接回；
 /// - 「#fail」：回合以失败结束；
-/// - 「#unconfirmed」：回合以「结果不明」结束，并留下一个待处理的中断。
+/// - 「#unconfirmed」：回合以「结果不明」结束，并留下一个待处理的中断；
+/// - 「#md」：回复末尾带一段固定的 Markdown（标题、代码块、表格）。
 /// 没有记号时和以前完全一样：请求 → 想一想 → 检索工具 → 吐字「收到：<原话>。……」→ 完成。
 /// 每个回合开始 / 结束、提问 / 审批都会经 events() 发 EngineSignal（turnStarted / turnEnded / attention）。
 final class FakeEngine: EngineApi {
@@ -766,6 +770,9 @@ final class FakeEngine: EngineApi {
             ? "接着上次没做完的继续：\(text)。这是演示引擎的续跑回复。"
             : "收到：\(text)。这是演示引擎的回复，接上真引擎以后，就是灵魂自己在说话了。"
         reply += note
+        if script.md {
+            reply += "\n\n## 演示\n\n```swift\nlet greeting = \"你好\"\nprint(greeting)\n```\n\n| 项 | 值 |\n|---|---|\n| 步数 | 1 |\n"
+        }
         if script.slow {
             reply += String(repeating: "（慢速演示：每一小段停一会儿，方便测试切后台和接回）", count: 2)
         }

@@ -1,21 +1,29 @@
 import SwiftUI
-import UserNotifications
 
+/// 底栏四页：对话 / 记忆 / 事件（收件箱）/ 设置（同安卓底栏的对话、记忆、事件、设置；灵境以后再做）。
 enum AppTab: Hashable {
-    case chat, memory, settings
+    case chat, memory, inbox, settings
 }
 
 /// App 级状态：用哪个引擎、首启做没做、当前底栏页；冷启动 / 前后台切换时告诉引擎（O-02 心跳）。
 @MainActor
 final class AppModel: ObservableObject {
+    /// 进程里唯一的一份：App 的 @StateObject、AppDelegate（登记后台任务）、点通知回来都用它。
+    /// 预览可以另建（AppModel(engine:uiTesting:)），不影响这一份。
+    static let shared = AppModel.boot()
+
     let engine: EngineApi
     /// UI 测试（启动参数 -ui-testing）用假引擎，界面不标「演示模式」。
     let uiTesting: Bool
     @Published var status: AppStatus?
     @Published var startupError: String?
     @Published var tab: AppTab = .chat
+    /// 点通知要打开的会话 id。对话页看到后切过去，再把它清成 nil（接线在对话页）。
+    @Published var chatSessionRequest: String? = nil
     /// 引擎事件总线（只读告警、收件箱未读、待处理中断、提问 / 审批、回合结束）。
     let bus: EngineBus
+    /// 提示音与语音播报、后台提醒（同安卓 AgentSoulApp.notifier）。设置页的「测试」「试听」也用它。
+    let notifier: Notifier
 
     private var coldStarted = false
     private var becameActiveOnce = false
@@ -24,7 +32,13 @@ final class AppModel: ObservableObject {
         self.engine = engine
         self.uiTesting = uiTesting
         bus = EngineBus.shared
+        // UI 测试里不弹通知权限：系统弹窗会挡住测试
+        notifier = Notifier(engine: engine, allowPermissionPrompt: !uiTesting)
         bus.connect(engine)
+        notifier.onAuthorizationChange = { [weak self] in
+            Task { await self?.reportPlatform() }
+        }
+        notifier.start()
     }
 
     /// 选引擎：
@@ -68,10 +82,12 @@ final class AppModel: ObservableObject {
 
     // —— 生命周期（同安卓 AgentSoulApp：冷启动 heartbeat(ColdStart)，回前台 setAppVisible(true) + heartbeat(Foreground)）——
 
-    /// 冷启动：报一次平台事实，再续跑上次断掉的心跳（只跑一次）。去抖、预算都由引擎判。
+    /// 冷启动：排系统周期心跳、报一次平台事实，再续跑上次断掉的心跳（只跑一次）。去抖、预算都由引擎判。
+    /// 回前台的心跳在 sceneBecameActive 里，冷启动那一次 active 不补，两边不重复。
     func coldStart() async {
         guard !coldStarted else { return }
         coldStarted = true
+        await HeartbeatScheduler.shared.schedule()
         await reportPlatform()
         _ = await engine.heartbeat(.coldStart, deadlineMs: nil)
     }
@@ -87,22 +103,31 @@ final class AppModel: ObservableObject {
         _ = await engine.heartbeat(.foreground, deadlineMs: nil)
     }
 
-    /// 切到后台。
+    /// 切到后台：告诉引擎，再看系统周期任务还排着没有（没有就补排，排着就不动）。
     func sceneEnteredBackground() async {
         await engine.setAppVisible(false)
+        let before = HeartbeatScheduler.shared.heartbeatScheduled
+        await HeartbeatScheduler.shared.ensureScheduled()
+        if HeartbeatScheduler.shared.heartbeatScheduled != before {
+            await reportPlatform()
+        }
     }
 
-    /// 把通知权限等平台事实报给引擎（能力清单用）。拿到通知权限后再调一次。
-    /// iOS 没有前台服务，foregroundServiceOk 恒为 false；周期心跳（BGTaskScheduler）还没排，periodicScheduled 为 false。
+    /// 把通知权限、周期任务排上没有报给引擎（能力清单用）。问过通知权限后、排期变了以后再调一次。
+    /// iOS 没有前台服务，foregroundServiceOk 恒为 false。
     func reportPlatform() async {
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
-        let granted: Bool
-        switch settings.authorizationStatus {
-        case .authorized, .provisional, .ephemeral:
-            granted = true
-        default:
-            granted = false
+        await engine.reportPlatform(await HeartbeatScheduler.platformFacts())
+    }
+
+    /// 点了通知：对话类切到对话页并请对话页打开那个会话；收件箱类切到「事件」页。做不到的（会话已删）就停在对话页。
+    func openFromNotification(kind: String?, sessionId: String?) {
+        if kind == LocalAlerts.kindInbox {
+            tab = .inbox
+            return
         }
-        await engine.reportPlatform(PlatformFacts(notificationsGranted: granted, foregroundServiceOk: false, periodicScheduled: false))
+        tab = .chat
+        if let s = sessionId, !s.isEmpty {
+            chatSessionRequest = s
+        }
     }
 }

@@ -34,7 +34,7 @@ struct SessionListView: View {
                         Task { await model.newSession() }
                         dismiss()
                     }
-                    .disabled(model.live != nil)
+                    // 回合在跑也能新开：只停止跟随，回合照常跑，回来能接回（G05）
                     .accessibilityIdentifier("sessions_new")
                 }
                 Section {
@@ -50,7 +50,7 @@ struct SessionListView: View {
                         } label: {
                             SessionRow(session: s, title: titles.title(s), current: s.id == model.currentId)
                         }
-                        .disabled(model.live != nil && s.id != model.currentId)
+                        // 回合在跑也能切走：只停止跟随，回合照常跑，切回来接回（G05）
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button("删除…", role: .destructive) { beginDelete(s) }
                             Button("重命名…") { beginRename(s) }

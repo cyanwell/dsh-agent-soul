@@ -1,26 +1,35 @@
 import SwiftUI
 
-/// 首启没做 → 向导；做了 → 底栏三页（对话 / 记忆 / 设置）。引擎打不开 → 说明原因。
+/// 首启没做 → 向导；做了 → 底栏四页（对话 / 记忆 / 事件 / 设置）。引擎打不开 → 说明原因。
+/// 只读告警横幅常驻最顶上（G02，同安卓 AppRoot）。只看 EngineBus.readOnly：它接上引擎时就读一遍 readOnlyState()，
+/// 之后跟着推送变；不再拿 status() 里的兜底，免得恢复可写后还挂着旧横幅。
 @MainActor
 struct RootView: View {
     @EnvironmentObject private var app: AppModel
+    @ObservedObject private var bus = EngineBus.shared
     @Environment(\.palette) private var p
 
     var body: some View {
-        Group {
-            if let err = app.startupError {
-                StartupErrorView(message: err)
-            } else if let s = app.status {
-                if s.onboardingDone {
-                    MainTabs()
-                } else {
-                    OnboardingView()
-                }
-            } else {
-                ProgressView("启动中…")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(p.surface0.ignoresSafeArea())
+        VStack(spacing: 0) {
+            if app.startupError == nil {
+                AppReadOnlyBanner(info: bus.readOnly)
             }
+            Group {
+                if let err = app.startupError {
+                    StartupErrorView(message: err)
+                } else if let s = app.status {
+                    if s.onboardingDone {
+                        MainTabs()
+                    } else {
+                        OnboardingView()
+                    }
+                } else {
+                    ProgressView("启动中…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(p.surface0.ignoresSafeArea())
+                }
+            }
+            .frame(maxHeight: .infinity)
         }
         .task { await app.refresh() }
     }
@@ -29,6 +38,7 @@ struct RootView: View {
 @MainActor
 struct MainTabs: View {
     @EnvironmentObject private var app: AppModel
+    @ObservedObject private var bus = EngineBus.shared
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,6 +52,11 @@ struct MainTabs: View {
                 MemoryScreen()
                     .tabItem { Label("记忆", systemImage: "book.closed") }
                     .tag(AppTab.memory)
+                InboxScreen()
+                    .tabItem { Label("事件", systemImage: "tray") }
+                    // 收件箱未读角标（0 不显示）
+                    .badge(Int(bus.unreadInbox))
+                    .tag(AppTab.inbox)
                 SettingsScreen()
                     .tabItem { Label("设置", systemImage: "gearshape") }
                     .tag(AppTab.settings)
