@@ -82,16 +82,37 @@ fn re(s: &str) -> Regex {
 static SECRET_RULES: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
     vec![
         (re(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)-----END [A-Z0-9 ]*PRIVATE KEY-----"), false),
+        // JWT、智谱形态的 key（32 位十六进制 + "." + 16 位）：电脑端 2026-12-09 补的两类
+        (re(r"(?-u:\b)eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?"), false),
+        (re(r"(?i)(?-u:\b)[0-9a-f]{32}\.[A-Za-z0-9]{16}(?-u:\b)"), false),
         (re(r"(?-u:\b)(?:sk-ant-|sk-|rk-)[A-Za-z0-9._-]{8,}"), false),
         (re(r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat[-_][A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})"), false),
         (re(r"(?i)(?-u:\b)(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), true),
     ]
 });
 
-/// 键值字面量（`api_key=…`、`"password": "…"`）：只换值。
-static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?i)(["']?(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|x-soul-token|x-chat-token)["']?\s*[:=]\s*["']?)([^"'\s,;)\r\n]{8,})(["']?)"#)
+/// 整段抹掉值的请求头（电脑端 SECRET_HEADER_NAMES）：`Cookie: as_chat=…`、`Authorization: Basic …`、
+/// JSON 里的 `"authorization": "…"`。值抹到行尾；值带引号时抹到配对的引号为止。
+static HEADER_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)((?-u:\b)(?:set-cookie|cookie|proxy-authorization|authorization|x-chat-token|x-soul-token|x-api-key)(?-u:\b)["']?[ \t]*[:=][ \t]*)(["']?)([^\r\n]*)"#)
 });
+
+/// 链接里的凭据参数（电脑端 SECRET_QUERY_NAMES）：`?token=…`、`&api_key=…`。
+static QUERY_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)([?&#](?:token|access_token|refresh_token|id_token|auth_token|session|as_chat|api_key|apikey|key|password|sig|signature)=)([^&#\s"'<>`]+)"#)
+});
+
+/// 键值字面量（`api_key=…`、`"password": "…"`）：只换值。键名同电脑端 SECRET_KEY_NAMES。
+static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)(["']?(?:api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|x-soul-token|x-chat-token|x-api-key|as_chat|session|token)["']?\s*[:=]\s*["']?)([^"'\s,;)\r\n]{8,})(["']?)"#)
+});
+
+/// IPv4 字面量；回环、0.0.0.0、版本号（`v1.2.3.4`、`1.2.3.4.5`）在替换时排除（Rust regex 没有前后瞻）。
+static IPV4: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"));
+
+/// 行文里的 QQ / 群号：`QQ 123456789`、`群123456789`、`QQ群：123456789`（12 位以上不动）。
+static QQ_PROSE: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)(QQ|群)([ \t\u{3000}]*[:：]?[ \t\u{3000}]*)(\d{5,11})"));
 
 /// 隐私类：(正则, 替换模板)；模板里的 `$1` 是要保留的前缀。第 2 组是被抹掉的值（用来跳过已抹过的）。
 static PRIVACY_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
@@ -150,6 +171,31 @@ impl Scrubber {
                 s = s.replace(lit.as_str(), "[REDACTED_SECRET]");
             }
         }
+        // 整段请求头值先抹（`Authorization: Bearer …` 也在这里整段抹掉，同电脑端的顺序）
+        s = HEADER_VALUE
+            .replace_all(&s, |c: &Captures| {
+                let (head, quote, rest) = (&c[1], &c[2], &c[3]);
+                let (value, tail) = match (!quote.is_empty()).then(|| rest.find(quote)).flatten() {
+                    Some(end) => (&rest[..end], &rest[end..]),
+                    None => (rest, ""),
+                };
+                let v = value.trim();
+                if v.is_empty() || v == "[REDACTED_SECRET]" {
+                    return c[0].to_string();
+                }
+                hits.secrets += 1;
+                format!("{head}{quote}[REDACTED_SECRET]{tail}")
+            })
+            .into_owned();
+        s = QUERY_PARAM
+            .replace_all(&s, |c: &Captures| {
+                if c[2].starts_with("[REDACTED") {
+                    return c[0].to_string();
+                }
+                hits.secrets += 1;
+                format!("{}[REDACTED_SECRET]", &c[1])
+            })
+            .into_owned();
         for (rule, keep_prefix) in SECRET_RULES.iter() {
             s = rule
                 .replace_all(&s, |c: &Captures| {
@@ -192,6 +238,38 @@ impl Scrubber {
                 })
                 .into_owned();
         }
+        // 非回环 IPv4（前面不能紧贴字母数字或点，后面不能紧贴字母数字或「.数字」：排除版本号）
+        let hay = s.clone();
+        s = IPV4
+            .replace_all(&hay, |c: &Captures| {
+                let m = c.get(0).expect("整段一定有");
+                let before = hay[..m.start()].chars().next_back();
+                let mut after = hay[m.end()..].chars();
+                let (a1, a2) = (after.next(), after.next());
+                let glued_before = before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+                let glued_after = a1.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') || (a1 == Some('.') && a2.is_some_and(|ch| ch.is_ascii_digit()));
+                let ip = m.as_str();
+                if glued_before || glued_after || ip.starts_with("127.") || ip == "0.0.0.0" {
+                    return ip.to_string();
+                }
+                hits.privacy += 1;
+                "[REDACTED_IP]".to_string()
+            })
+            .into_owned();
+        // 行文里的 QQ / 群号（QQ 前面紧贴英文字母的不算，号码后面还接数字的不算）
+        let hay = s.clone();
+        s = QQ_PROSE
+            .replace_all(&hay, |c: &Captures| {
+                let m = c.get(0).expect("整段一定有");
+                let label = &c[1];
+                let glued = label.eq_ignore_ascii_case("qq") && hay[..m.start()].chars().next_back().is_some_and(|ch| ch.is_ascii_alphabetic());
+                if glued || followed_by_digit(&hay, m.end()) {
+                    return c[0].to_string();
+                }
+                hits.privacy += 1;
+                format!("{label}{}[REDACTED_QQ]", &c[2])
+            })
+            .into_owned();
         (s, hits)
     }
 }
@@ -374,7 +452,8 @@ mod tests {
         for leaked in ["vault-FAKE", "sk-FAKE", "FAKEtesttoken", "FAKE-test-value", win_user.as_str(), nix_user.as_str(), "emulated/0", "media/x", n9.as_str(), n7.as_str(), g7.as_str(), "me@example.com", "dev.agentsoul.mobile"] {
             assert!(!s.contains(leaked), "{leaked} 没抹掉：{s}");
         }
-        assert!(s.contains("Bearer [REDACTED_SECRET]") && s.contains("<DATA_ROOT>") && s.contains("<USER>") && s.contains("[REDACTED_QQ]"));
+        // 请求头整段抹掉（P-06 对齐电脑端：`Authorization: Bearer …` 不再只抹令牌，连方案名一起抹）
+        assert!(s.contains("Authorization: [REDACTED_SECRET]") && s.contains("<DATA_ROOT>") && s.contains("<USER>") && s.contains("[REDACTED_QQ]"));
         assert!(s.ends_with("short"), "太短的字面值不抹：{s}");
         assert_eq!(h.secrets, 4, "{s}");
         assert!(h.privacy >= 10, "{h:?} {s}");
@@ -383,6 +462,38 @@ mod tests {
         // 号码只抹完整的（后面还接数字就不是 6–11 位的号）
         let long = format!("group:{}{}", "1234567890", "12345");
         assert_eq!(sc().scrub(&long).0, long);
+    }
+
+    /// P-06：电脑端 2026-12-09 补的几类——整段请求头值、链接里的凭据参数、JWT、智谱 key、非回环 IPv4、行文里的 QQ / 群号。
+    #[test]
+    fn desktop_extra_rules_are_scrubbed() {
+        let jwt = format!("eyJ{}.eyJ{}.{}", "FAKEtestAA", "FAKEtestBB", "FAKEsigCC");
+        let zhipu = format!("{}.{}", "0123456789abcdef".repeat(2), "FAKEtestEXAMPLE1");
+        let lan = format!("{}.{}.{}.{}", 192, 168, 1, 23);
+        let pub_ip = format!("{}.{}.{}.{}", 8, 8, 4, 4);
+        let (q9, g8) = (format!("{}{}", "8765", "43210"), format!("{}{}", "1122", "3344"));
+        let raw = format!(
+            "Cookie: as_chat=FAKEtestcookievalue; theme=dark\n\
+             \"authorization\": \"Basic FAKEtestbasic==\", \"x\": 1\n\
+             X-Api-Key: FAKEtestEXAMPLEkey\n\
+             打开 http://{lan}:8898/?token=FAKEtesttoken123&lang=zh 看看\n\
+             jwt {jwt} zhipu {zhipu}\n\
+             session=FAKEtestsession99 refresh_token: FAKEtestrefresh99\n\
+             连 {pub_ip}，本机 127.0.0.1 和 0.0.0.0 不动，版本 v1.2.3.4 和 1.2.3.4.5 不动\n\
+             我的 QQ {q9}，群{g8}，AQQ{q9} 不算"
+        );
+        let (s, h) = sc().scrub(&raw);
+        for leaked in ["FAKEtestcookie", "FAKEtestbasic", "FAKEtestEXAMPLEkey", "FAKEtesttoken", jwt.as_str(), zhipu.as_str(), "FAKEtestsession", "FAKEtestrefresh", lan.as_str(), pub_ip.as_str()] {
+            assert!(!s.contains(leaked), "{leaked} 没抹掉：{s}");
+        }
+        assert!(s.contains("Cookie: [REDACTED_SECRET]") && s.contains("\"authorization\": \"[REDACTED_SECRET]\", \"x\": 1"), "{s}");
+        assert!(s.contains("?token=[REDACTED_SECRET]&lang=zh"), "{s}");
+        assert!(s.contains("127.0.0.1") && s.contains("0.0.0.0") && s.contains("v1.2.3.4") && s.contains("1.2.3.4.5"), "{s}");
+        assert!(s.contains("QQ [REDACTED_QQ]") && s.contains("群[REDACTED_QQ]"), "{s}");
+        assert!(s.contains(&format!("AQQ{q9}")), "紧贴字母的 QQ 不算：{s}");
+        assert!(h.secrets >= 8 && h.privacy >= 4, "{h:?} {s}");
+        // 复检零命中
+        assert_eq!(sc().scrub(&s).1, Hits::default(), "{s}");
     }
 
     #[test]

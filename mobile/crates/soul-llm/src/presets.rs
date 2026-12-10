@@ -47,6 +47,9 @@ pub struct Preset {
 pub struct PresetTable {
     pub source: String,
     pub source_sha256: String,
+    /// 抽出来的预设数据逐字节相同的其他源文件版本（例如 dev 与 v4main 两条线），防漂移测试也认（见 gen-presets.mjs）。
+    #[serde(default)]
+    pub equivalent_source_sha256: Vec<String>,
     pub generator: String,
     pub protocols: Vec<String>,
     pub reasoning_effort_levels: Vec<String>,
@@ -232,10 +235,10 @@ mod tests {
         let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("读不到仓库的 {}：{e}", src.display()));
         let normalized = text.replace("\r\n", "\n");
         let sha: String = Sha256::digest(normalized.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            sha,
-            table().source_sha256,
-            "仓库的 providers.mjs 变了：运行 node mobile/tools/gen-presets.mjs 重新生成 assets/presets.json，再复核差异"
+        let t = table();
+        assert!(
+            sha == t.source_sha256 || t.equivalent_source_sha256.contains(&sha),
+            "仓库的 providers.mjs 变了（sha256={sha}）：运行 node mobile/tools/gen-presets.mjs 重新生成 assets/presets.json，再复核差异"
         );
     }
 

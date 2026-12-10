@@ -69,6 +69,50 @@ pub struct LoopConfig {
     pub process_guard: bool,
     /// 三档水位线（回合本身不用，给 FFI 的水位与设置读写）。
     pub watermarks: Watermarks,
+    /// 每一步预算的窗口比例：窗口 × 它 − 输出预留 − 安全余量（电脑端 `context.budgetRatio`，FFI 17）。
+    pub budget_ratio: f64,
+    /// 回合内自动压缩时让模型提炼检查点（电脑端 `context.checkpointModelFill`，FFI 17）。
+    pub checkpoint_model_fill: bool,
+    /// 检查点保留陪伴 / 情绪事件（电脑端 `context.checkpointKeepRelational`，FFI 17）。
+    pub checkpoint_keep_relational: bool,
+    /// 换气停滞检测（电脑端 HuanqiDetector，FFI 17）。
+    pub stall: StallConfig,
+    /// 主动想起（电脑端 HMM 主动联想的 2-gram 降级版，FFI 17）。
+    pub recall: RecallConfig,
+}
+
+/// 换气停滞检测的参数（UI-CONTRACT §1.17 B）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StallConfig {
+    pub enabled: bool,
+    /// 连续停滞几次就中断回合。
+    pub threshold: u32,
+    /// 推理复述上一步材料的 4-gram 包含度阈值。
+    pub containment_min: f64,
+}
+
+impl Default for StallConfig {
+    fn default() -> Self {
+        Self { enabled: true, threshold: 3, containment_min: 0.85 }
+    }
+}
+
+/// 主动想起的参数（UI-CONTRACT §1.17 B）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallConfig {
+    pub enabled: bool,
+    /// 最好的一条分数够这个才放进包尾。
+    pub min_score: f64,
+    /// 话题连续停留几轮才放。
+    pub dwell_turns: u32,
+    /// 同一条记忆放过以后，几轮之内不再放。
+    pub cooldown_turns: u32,
+}
+
+impl Default for RecallConfig {
+    fn default() -> Self {
+        Self { enabled: true, min_score: 0.60, dwell_turns: 2, cooldown_turns: 4 }
+    }
 }
 
 impl Default for LoopConfig {
@@ -87,6 +131,11 @@ impl Default for LoopConfig {
             turn_fold: true,
             process_guard: true,
             watermarks: Watermarks::default(),
+            budget_ratio: 0.80,
+            checkpoint_model_fill: true,
+            checkpoint_keep_relational: true,
+            stall: StallConfig::default(),
+            recall: RecallConfig::default(),
         }
     }
 }
