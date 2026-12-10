@@ -639,11 +639,12 @@ pub struct SearchOpts<'a> {
     pub until_ms: Option<u64>,
     /// 最多返回几条（至少 1）。
     pub limit: usize,
-    /// 也扫每个活动会话游标之后、还没进索引的帧（只读，不写索引）。刚说过的话也能搜到。
+    /// 也扫每个活动会话游标之后、还没进索引的帧，以及账本游标之后的行（只读，不写索引）。
+    /// 刚说过的话、刚写的账本也能搜到。
     pub fresh: bool,
 }
 
-/// `fresh` 时每个会话最多扫多少条游标之后的帧（取最新的）。
+/// `fresh` 时每个会话、以及账本，最多扫多少条游标之后的帧 / 行（取最新的）。
 pub const FRESH_TAIL_MAX: usize = 2000;
 
 fn score_unit(u: &Unit, needle: &str, terms: &[String], mode: SearchMode) -> Option<f64> {
@@ -734,6 +735,28 @@ pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<
                 if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
+            }
+        }
+    }
+    // 账本游标之后、还没进索引的行（刚写的账本也能搜到）：从最新的段往回读，读到游标所在的段为止
+    if opts.fresh && surface_on(Surface::Ledger) {
+        let cursor = meta.sources.get(LEDGER_SOURCE).map(|m| m.cursor).unwrap_or(0);
+        let mut tail: Vec<Unit> = Vec::new();
+        for seg in ledger_segments(paths)?.iter().rev() {
+            let rows = ledger_segment_units(seg)?;
+            let reached = rows.iter().any(|(r, _)| *r < cursor);
+            tail.extend(rows.into_iter().rev().filter(|(r, _)| *r >= cursor).filter_map(|(_, u)| u));
+            if reached || tail.len() >= FRESH_TAIL_MAX {
+                break;
+            }
+        }
+        tail.truncate(FRESH_TAIL_MAX);
+        for u in tail {
+            if !unit_wanted(&u, opts) {
+                continue;
+            }
+            if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: LEDGER_SOURCE.into() });
             }
         }
     }
@@ -982,6 +1005,17 @@ mod tests {
         // 进了索引以后不重复
         update(&w.paths, &w.sessions).unwrap();
         assert_eq!(search_opts(&w.paths, "雏菊", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap().len(), 1);
+
+        // 刚写的账本：fresh 也看得到；只搜会话面时不扫账本尾；进了索引以后不重复
+        fact(&mut w, "测试暗号 青瓷灯塔");
+        let row = w.ledger.len();
+        assert!(search_opts(&w.paths, "青瓷灯塔", &SearchOpts { limit: 5, ..Default::default() }).unwrap().is_empty());
+        let fresh_l = search_opts(&w.paths, "青瓷灯塔", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap();
+        assert_eq!(fresh_l.iter().map(|h| (h.ptr.as_str(), h.source.as_str())).collect::<Vec<_>>(), [(format!("墨:{row}").as_str(), LEDGER_SOURCE)]);
+        let sessions_only = SearchOpts { surfaces: &[Surface::Sessions], limit: 5, fresh: true, ..Default::default() };
+        assert!(search_opts(&w.paths, "青瓷灯塔", &sessions_only).unwrap().is_empty());
+        update(&w.paths, &w.sessions).unwrap();
+        assert_eq!(search_opts(&w.paths, "青瓷灯塔", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap().len(), 1);
     }
 
     /// 两阶段回执：在每一步被杀，重启后都恢复到和没被杀一样的结果（§6.1）。
