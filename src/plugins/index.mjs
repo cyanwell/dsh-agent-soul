@@ -266,6 +266,7 @@ export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
   'agent-committee',
   'dejavu',
   'always-on-intent',
+  'acp-harness',
 ]);
 
 /**
@@ -339,6 +340,40 @@ export function createFirstClassRepoPluginDescriptors({
       meta: { ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}), firstClassNative: true },
     });
   }
+
+  // 自动扫描同目录下的第三方 HPA 插件（支持 plugin.json 或 manifest.json）
+  const seen = new Set(out.map((p) => p.id));
+  try {
+    for (const ent of fs.readdirSync(repoPluginsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name === 'test' || ent.name.startsWith('.')) continue;
+      const pluginDir = path.join(repoPluginsDir, ent.name);
+      const mfPath = fs.existsSync(path.join(pluginDir, 'plugin.json'))
+        ? path.join(pluginDir, 'plugin.json')
+        : path.join(pluginDir, 'manifest.json');
+      if (!fs.existsSync(mfPath)) continue;
+      let mf = null;
+      try { mf = JSON.parse(fs.readFileSync(mfPath, 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+      if (!mf || typeof mf !== 'object') continue;
+      const cleanId = String(mf.id || ent.name).trim();
+      if (!PLUGIN_ID_RE.test(cleanId) || seen.has(cleanId)) continue;
+      const entryPath = path.join(pluginDir, String(mf.main || 'index.mjs'));
+      if (!fs.existsSync(entryPath)) continue;
+      seen.add(cleanId);
+      out.push({
+        id: cleanId,
+        name: String(mf.name || cleanId),
+        version: String(mf.version || '1.0.0'),
+        description: String(mf.description || ''),
+        category: String(mf.category || 'plugin'),
+        enabled: mf.enabled !== false,
+        capabilities: Array.isArray(mf.capabilities) ? [...mf.capabilities] : ['tool'],
+        requires: Array.isArray(mf.requires) ? [...mf.requires] : [],
+        entryPath,
+        meta: { ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}), externalHpa: true },
+      });
+    }
+  } catch { /* 扫描失败不影响内置核心 */ }
+
   return out;
 }
 

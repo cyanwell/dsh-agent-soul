@@ -5658,6 +5658,7 @@ mod v160_api_tests {
             provider: Some("anthropic".into()),
             model: Some("claude-sonnet-4-5".into()),
             reasoning_effort: Some("max".into()),
+            permission_mode: None,
         });
         match wait_ext() {
             ApiExtEvent::SessionModelSet { session_id, result } => {

@@ -745,6 +745,85 @@
     word-break: break-word;
   }
 
+  .chat-ctl-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chat-mini-sel {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm, 8px);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.18));
+    background: rgba(12, 16, 28, 0.72);
+    color: var(--text-primary, #eef3ff);
+    font-size: 11.5px;
+    font-family: inherit;
+    max-width: 210px;
+    cursor: pointer;
+    outline: none;
+  }
+  .chat-mini-sel:focus { border-color: var(--border-glow, rgba(138, 196, 255, 0.45)); }
+  .chat-mini-sel option, .chat-mini-sel optgroup { background: #0f1628; color: #eef3ff; }
+  .approval-card {
+    margin: 6px 0;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(245, 184, 65, 0.09);
+    border: 1px solid rgba(245, 184, 65, 0.42);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .approval-card.resolved {
+    background: rgba(61, 217, 179, 0.08);
+    border-color: rgba(61, 217, 179, 0.34);
+  }
+  .approval-card-title { font-size: 13px; font-weight: 600; color: #fde68a; }
+  .approval-card.resolved .approval-card-title { color: var(--status-ok, #3dd9b3); }
+  .approval-card-detail {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(7, 10, 18, 0.78);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    font-family: var(--font-mono, Consolas, monospace);
+    font-size: 11.5px;
+    color: var(--text-secondary, #b2bfd6);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  .approval-card-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chat-attach-strip {
+    display: none;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .chat-attach-strip.visible { display: flex; }
+  .chat-attach-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 8px;
+    background: rgba(118, 169, 250, 0.12);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
+    font-size: 11.5px;
+    color: var(--text-primary, #eef3ff);
+  }
+  .chat-attach-chip button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted, #8693ad);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 12px;
+  }
+
   .mobile-sess-toggle { display: none; }
   @media (max-width: 1140px) {
     .chat-root { grid-template-columns: 268px minmax(0, 1fr); }
@@ -808,8 +887,12 @@
         </div>
       </div>
       <div class="stage-actions">
+        <div class="chat-ctl-bar">
+          <select class="chat-mini-sel" id="chatModelSel" title="选择本会话使用的模型（含原生 LLM 与标准 ACP 后端）"></select>
+          <select class="chat-mini-sel" id="chatEffortSel" title="本会话思考深度" style="max-width:105px"></select>
+          <select class="chat-mini-sel" id="chatPermSel" title="本会话统一执行权限档位（默认跟随核心设置）" style="max-width:128px"></select>
+        </div>
         <button class="as-btn as-btn-ghost" id="btnPrompt" type="button" title="查看本轮发给模型的完整 System Prompt">Prompt 预览</button>
-        <a class="as-btn as-btn-ghost" href="/settings" style="text-decoration:none">切换模型</a>
       </div>
     </div>
 
@@ -819,8 +902,11 @@
 
     <div class="composer">
       <div class="composer-box">
+        <div class="chat-attach-strip" id="chatAttachStrip"></div>
         <div class="composer-row">
-          <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行，Ctrl+V 可粘贴图片）"></textarea>
+          <input type="file" id="chatImgInput" accept="image/*" multiple style="display:none">
+          <button class="as-btn as-btn-ghost" id="btnChatImg" type="button" title="附加图片" style="height:46px;padding:0 10px">📎</button>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
           <button class="as-btn as-btn-danger" id="btnAbort" type="button" style="height:46px;display:none;min-width:86px">⏹ 停止</button>
         </div>
@@ -968,6 +1054,14 @@ const S = {
   traces: [],
   modalCopyText: '',
   windowTokens: 131072,
+  modelsCatalog: [],
+  permissionModes: [],
+  defaultPermissionMode: 'default',
+  selectedProvider: '',
+  selectedModel: '',
+  selectedEffort: 'off',
+  selectedPermissionMode: 'default',
+  pendingImages: [],
 };
 
 function renderStepCapSelection() {
@@ -1457,6 +1551,7 @@ async function openSession(id) {
   S.traces = [];
   renderTraces();
   renderSidebar();
+  syncSessionControlState(id);
   const sessMeta = S.allSessions.find((x) => x.id === id);
   $('stageTitle').textContent = sessMeta ? sessionLabel(sessMeta) : id;
   $('stageSid').textContent = 'ID ' + id;
@@ -1555,10 +1650,11 @@ async function stopActiveTurn() {
   }, 2500);
 }
 
-async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps = null } = {}) {
+async function runTurnStream({ text = '', images = [], continueTurn = false, overrideMaxSteps = null } = {}) {
   if (S.busy) return;
   const cleanText = String(text || '').trim();
-  if (!continueTurn && !cleanText) return;
+  const validImgs = Array.isArray(images) ? images : [];
+  if (!continueTurn && !cleanText && !validImgs.length) return;
 
   if (!S.sid) {
     const created = await createNewSession();
@@ -1576,8 +1672,9 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
   if (empty) empty.remove();
 
   const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  if (cleanText) {
-    appendUserMsg(cleanText, nowStr);
+  if (cleanText || validImgs.length) {
+    const imgNote = validImgs.length ? (' [附图 ' + validImgs.length + ' 张]') : '';
+    appendUserMsg((cleanText || '') + imgNote, nowStr);
   } else if (continueTurn) {
     appendNoticeCard('▶ 正在无缝续跑当前任务（预算 ' + (effectiveMaxSteps === 0 ? '∞ 无限' : (effectiveMaxSteps + ' 步')) + '）…', 'steer');
   }
@@ -1591,7 +1688,12 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
     const payload = {
       sessionId: S.sid,
       maxSteps: effectiveMaxSteps,
+      ...(S.selectedProvider ? { provider: S.selectedProvider } : {}),
+      ...(S.selectedModel ? { model: S.selectedModel } : {}),
+      ...(S.selectedEffort ? { reasoningEffort: S.selectedEffort } : {}),
+      ...(S.selectedPermissionMode ? { permissionMode: S.selectedPermissionMode } : {}),
       ...(cleanText ? { text: cleanText } : {}),
+      ...(validImgs.length ? { images: validImgs.map((im) => ({ mediaType: im.mediaType, data: im.data })) } : {}),
       ...(continueTurn ? { continueTurn: true } : {}),
     };
     const resp = await fetch('/api/turn', {
@@ -1643,6 +1745,13 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             const label = (o.name || '返回') + (o.parallel ? ' · 并行' : '');
             appendToolCard('tool_result', label, o.content || '');
             pushTrace('res', label, String(o.content || '').slice(0, 180));
+          } else if (o.kind === 'approval_request') {
+            appendInlineApprovalCard(o);
+            pushTrace('tool', '权限审批', o.question || '等待确认');
+            loadQuestions();
+          } else if (o.kind === 'approval_resolved') {
+            markInlineApprovalResolved(o.questionId, o.answer || o.decision || '已处理');
+            loadQuestions();
           } else if (o.kind === 'step_limit') {
             appendContinueCard(o);
             pushTrace('tool', 'step_limit', o.message || '到达步数上限，可一键续跑');
@@ -1684,14 +1793,216 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 
 async function sendMessage() {
   const text = $('inp').value.trim();
-  if (!text) return;
+  const images = S.pendingImages.slice();
+  if (!text && !images.length) return;
   if (S.busy) {
-    await sendSteer(text);
+    if (text) await sendSteer(text);
     return;
   }
   $('inp').value = '';
+  S.pendingImages = [];
+  renderPendingImages();
   growInput();
-  await runTurnStream({ text, continueTurn: false });
+  await runTurnStream({ text, images, continueTurn: false });
+}
+
+/* ── 统一模型 / 思考深度 / 权限档位选择 + 流内审批卡 + 图片附加 ── */
+function appendInlineApprovalCard(ev) {
+  const qid = String(ev.questionId || '');
+  if (!qid) return;
+  const exist = $('msgsView').querySelector('.approval-card[data-qid="' + CSS.escape(qid) + '"]');
+  if (exist) return;
+  const opts = Array.isArray(ev.options) && ev.options.length ? ev.options : ['允许', '拒绝'];
+  const card = document.createElement('div');
+  card.className = 'approval-card';
+  card.dataset.qid = qid;
+  card.innerHTML =
+    '<div class="approval-card-title">🔐 ' + escapeHtml(ev.question || '请求权限审批') + '</div>' +
+    (ev.detail ? '<pre class="approval-card-detail">' + escapeHtml(ev.detail) + '</pre>' : '') +
+    '<div class="approval-card-acts">' +
+      opts.map((opt) =>
+        '<button type="button" class="as-btn as-btn-ghost" data-ans="' + escapeHtml(opt) + '" style="padding:4px 10px;font-size:12px">' + escapeHtml(opt) + '</button>'
+      ).join('') +
+    '</div>';
+  card.querySelectorAll('button[data-ans]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      try {
+        const r = await apiPost('/api/answer', { questionId: qid, text: btn.dataset.ans, by: 'chat-inline' });
+        if (!r || !r.ok) throw new Error((r && r.error) || '提交审批失败');
+        markInlineApprovalResolved(qid, btn.dataset.ans);
+        loadQuestions();
+        toast('已确认：' + btn.dataset.ans, 'ok');
+      } catch (e) {
+        card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+        toast('提交审批失败：' + e.message, 'bad');
+      }
+    });
+  });
+  $('msgsView').appendChild(card);
+  scrollMsgsBottom();
+}
+
+function markInlineApprovalResolved(qid, label) {
+  if (!qid) return;
+  const card = $('msgsView').querySelector('.approval-card[data-qid="' + CSS.escape(String(qid)) + '"]');
+  if (!card) return;
+  card.classList.add('resolved');
+  const acts = card.querySelector('.approval-card-acts');
+  if (acts) acts.innerHTML = '<span style="font-size:12px;color:var(--status-ok,#3dd9b3)">✓ 已处理：' + escapeHtml(String(label || '完成')) + '</span>';
+}
+
+function renderPendingImages() {
+  const strip = $('chatAttachStrip');
+  if (!strip) return;
+  if (!S.pendingImages.length) {
+    strip.classList.remove('visible');
+    strip.innerHTML = '';
+    return;
+  }
+  strip.classList.add('visible');
+  strip.innerHTML = S.pendingImages.map((im, i) =>
+    '<span class="chat-attach-chip">🖼 ' + escapeHtml(im.name || 'image') + '<button type="button" data-rm-img="' + i + '">×</button></span>'
+  ).join('');
+  strip.querySelectorAll('button[data-rm-img]').forEach((b) => {
+    b.addEventListener('click', () => {
+      S.pendingImages.splice(Number(b.dataset.rmImg), 1);
+      renderPendingImages();
+    });
+  });
+}
+
+function addChatImageFiles(files) {
+  for (const f of Array.from(files || [])) {
+    if (!f || !f.type || !f.type.startsWith('image/')) continue;
+    if (S.pendingImages.length >= 6) { toast('单次最多附加 6 张图片', 'warn'); break; }
+    if (f.size > 6 * 1024 * 1024) { toast('单张图片不能超过 6MB', 'warn'); continue; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const s = String(reader.result || '');
+      const c = s.indexOf(',');
+      if (c < 0) return;
+      S.pendingImages.push({ name: f.name || 'pasted.png', mediaType: f.type, data: s.slice(c + 1) });
+      renderPendingImages();
+    };
+    reader.readAsDataURL(f);
+  }
+}
+
+function renderModelAndControlSelectors() {
+  const mSel = $('chatModelSel');
+  const eSel = $('chatEffortSel');
+  const pSel = $('chatPermSel');
+  if (!mSel || !eSel || !pSel) return;
+
+  const grouped = new Map();
+  for (const m of S.modelsCatalog) {
+    if (!m || !m.configured) continue;
+    const gKey = m.providerName || m.provider || '默认';
+    if (!grouped.has(gKey)) grouped.set(gKey, []);
+    grouped.get(gKey).push(m);
+  }
+  mSel.innerHTML = '';
+  if (!grouped.size) {
+    mSel.innerHTML = '<option value="">未配置模型</option>';
+  } else {
+    for (const [gName, list] of grouped.entries()) {
+      const og = document.createElement('optgroup');
+      og.label = gName;
+      for (const m of list) {
+        const opt = document.createElement('option');
+        opt.value = m.provider + '::' + m.model;
+        opt.textContent = m.label || m.model;
+        if (m.provider === S.selectedProvider && m.model === S.selectedModel) opt.selected = true;
+        og.appendChild(opt);
+      }
+      mSel.appendChild(og);
+    }
+  }
+
+  const curEntry = S.modelsCatalog.find((m) => m.provider === S.selectedProvider && m.model === S.selectedModel);
+  const efforts = (curEntry && Array.isArray(curEntry.reasoningEfforts) && curEntry.reasoningEfforts.length)
+    ? ['off', ...curEntry.reasoningEfforts.filter((x) => x !== 'off')]
+    : ['off', 'low', 'medium', 'high', 'max'];
+  const EFF_ZH = { off: '思考: 关', minimal: '思考: 极低', low: '思考: 低', medium: '思考: 中', high: '思考: 高', max: '思考: 最高', xhigh: '思考: 极深' };
+  eSel.innerHTML = efforts.map((lv) =>
+    '<option value="' + escapeHtml(lv) + '"' + (lv === S.selectedEffort ? ' selected' : '') + '>' + escapeHtml(EFF_ZH[lv] || lv) + '</option>'
+  ).join('');
+  eSel.disabled = Boolean(curEntry && !curEntry.supportsReasoning);
+
+  const perms = S.permissionModes.length ? S.permissionModes : [
+    { id: 'default', shortLabel: '默认审批' },
+    { id: 'accept-edits', shortLabel: '自动编辑' },
+    { id: 'auto', shortLabel: '全自动' },
+    { id: 'plan', shortLabel: '只读规划' },
+  ];
+  pSel.innerHTML = perms.map((pm) =>
+    '<option value="' + escapeHtml(pm.id) + '"' + (pm.id === S.selectedPermissionMode ? ' selected' : '') + '>🛡 ' + escapeHtml(pm.shortLabel || pm.label || pm.id) + '</option>'
+  ).join('');
+
+  // Sync right-panel active model card & footer hint with current session selection
+  if (curEntry) {
+    if ($('mModel')) $('mModel').textContent = curEntry.label || curEntry.model;
+    if ($('mProto')) $('mProto').textContent = [curEntry.protocol || '—', curEntry.providerName || curEntry.provider || ''].filter(Boolean).join(' · ');
+    if ($('mReady')) $('mReady').innerHTML = '<span class="as-pill ok" style="padding:1px 7px;font-size:10.5px">可用</span>';
+    if ($('composerHint')) {
+      $('composerHint').textContent = '模型 ' + (curEntry.label || curEntry.model) + ' · 已就绪 · Enter 发送 / Shift+Enter 换行';
+    }
+  }
+}
+
+async function loadModelsCatalog() {
+  try {
+    const j = await apiGet('/api/models');
+    if (!j || !j.ok) return;
+    S.modelsCatalog = Array.isArray(j.models) ? j.models : [];
+    S.permissionModes = Array.isArray(j.permissionModes) ? j.permissionModes : [];
+    S.defaultPermissionMode = j.defaultPermissionMode || 'default';
+    if (!S.selectedModel && j.active) {
+      S.selectedProvider = j.active.provider || '';
+      S.selectedModel = j.active.model || '';
+      S.selectedEffort = j.active.reasoningEffort || 'off';
+    }
+    if (!S.selectedPermissionMode) S.selectedPermissionMode = S.defaultPermissionMode;
+    renderModelAndControlSelectors();
+  } catch {}
+}
+
+async function syncSessionControlState(sid) {
+  if (!sid) return;
+  try {
+    const snap = await apiGet('/api/harness/engine?sessionId=' + encodeURIComponent(sid));
+    const mc = snap && snap.modelConfig;
+    if (mc) {
+      if (mc.provider) S.selectedProvider = mc.provider;
+      if (mc.model) S.selectedModel = mc.model;
+      if (mc.reasoningEffort) S.selectedEffort = mc.reasoningEffort;
+      S.selectedPermissionMode = mc.permissionMode || S.defaultPermissionMode || 'default';
+      renderModelAndControlSelectors();
+    }
+  } catch {}
+}
+
+async function pushSessionModelPatch(patch, okMsg) {
+  if (!S.sid) {
+    renderModelAndControlSelectors();
+    if (okMsg) toast(okMsg, 'ok');
+    return;
+  }
+  try {
+    const r = await apiPost('/api/harness/model', { sessionId: S.sid, ...patch });
+    if (!r || r.ok === false) throw new Error((r && r.error) || '更新失败');
+    if (r.modelConfig) {
+      S.selectedProvider = r.modelConfig.provider || S.selectedProvider;
+      S.selectedModel = r.modelConfig.model || S.selectedModel;
+      S.selectedEffort = r.modelConfig.reasoningEffort || S.selectedEffort;
+      S.selectedPermissionMode = r.modelConfig.permissionMode || S.selectedPermissionMode;
+    }
+    renderModelAndControlSelectors();
+    if (okMsg) toast(okMsg, 'ok');
+  } catch (e) {
+    toast('切换失败：' + e.message, 'bad');
+  }
 }
 
 /* ── 右栏：健康 / 体征（修正 % 单位 bug + 分口径标注）/ 待答 ── */
@@ -1769,15 +2080,19 @@ async function loadQuestions() {
       box.innerHTML = '<div class="as-empty" style="padding:8px 0;font-size:11.5px">暂无待答问题</div>';
       return;
     }
-    box.innerHTML = open.slice(0, 4).map((q) => (
-      '<div class="q-mini' + (q.urgency === 'block' ? ' block' : '') + '">' +
-        '<div class="q-mini-txt">' + escapeHtml(q.question || '') + '</div>' +
-        '<div class="q-mini-acts">' +
-          '<button class="as-btn as-btn-ghost" type="button" data-qid="' + escapeHtml(q.id) + '" data-ans="是" style="flex:1;padding:4px 0;font-size:11.5px">是</button>' +
-          '<button class="as-btn as-btn-ghost" type="button" data-qid="' + escapeHtml(q.id) + '" data-ans="否" style="flex:1;padding:4px 0;font-size:11.5px">否</button>' +
-        '</div>' +
-      '</div>'
-    )).join('');
+    box.innerHTML = open.slice(0, 4).map((q) => {
+      const opts = Array.isArray(q.options) && q.options.length ? q.options : ['是', '否'];
+      return (
+        '<div class="q-mini' + (q.urgency === 'block' ? ' block' : '') + '">' +
+          '<div class="q-mini-txt">' + escapeHtml(q.question || '') + '</div>' +
+          '<div class="q-mini-acts" style="flex-wrap:wrap">' +
+            opts.map((opt) =>
+              '<button class="as-btn as-btn-ghost" type="button" data-qid="' + escapeHtml(q.id) + '" data-ans="' + escapeHtml(opt) + '" style="flex:1;min-width:60px;padding:4px 6px;font-size:11.5px">' + escapeHtml(opt) + '</button>'
+            ).join('') +
+          '</div>' +
+        '</div>'
+      );
+    }).join('');
     box.querySelectorAll('button[data-qid]').forEach((b) => {
       b.addEventListener('click', async () => {
         b.disabled = true;
@@ -1867,6 +2182,53 @@ $('inp').addEventListener('keydown', (e) => {
 });
 $('btnSend').addEventListener('click', sendMessage);
 $('btnAbort').addEventListener('click', stopActiveTurn);
+if ($('btnChatImg') && $('chatImgInput')) {
+  $('btnChatImg').addEventListener('click', () => $('chatImgInput').click());
+  $('chatImgInput').addEventListener('change', (e) => {
+    addChatImageFiles(e.target.files);
+    e.target.value = '';
+  });
+}
+$('inp').addEventListener('paste', (e) => {
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const imgs = [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      const f = it.getAsFile();
+      if (f) imgs.push(f);
+    }
+  }
+  if (imgs.length) addChatImageFiles(imgs);
+});
+if ($('chatModelSel')) {
+  $('chatModelSel').addEventListener('change', (e) => {
+    const raw = String(e.target.value || '');
+    const sep = raw.indexOf('::');
+    if (sep < 0) return;
+    const provider = raw.slice(0, sep);
+    const model = raw.slice(sep + 2);
+    S.selectedProvider = provider;
+    S.selectedModel = model;
+    const entry = S.modelsCatalog.find((m) => m.provider === provider && m.model === model);
+    if (entry && entry.supportsReasoning && entry.defaultReasoningEffort && S.selectedEffort === 'off') {
+      S.selectedEffort = entry.defaultReasoningEffort;
+    }
+    pushSessionModelPatch({ provider, model, reasoningEffort: S.selectedEffort }, '已切换模型：' + (entry?.label || model));
+  });
+}
+if ($('chatEffortSel')) {
+  $('chatEffortSel').addEventListener('change', (e) => {
+    S.selectedEffort = e.target.value;
+    pushSessionModelPatch({ reasoningEffort: S.selectedEffort }, '思考深度已切换');
+  });
+}
+if ($('chatPermSel')) {
+  $('chatPermSel').addEventListener('change', (e) => {
+    S.selectedPermissionMode = e.target.value;
+    pushSessionModelPatch({ permissionMode: S.selectedPermissionMode }, '会话权限档位已更新');
+  });
+}
 if ($('stepCapGroup')) {
   $('stepCapGroup').querySelectorAll('button[data-max-steps]').forEach((btn) => {
     btn.addEventListener('click', () => setMaxStepsPreference(Number(btn.dataset.maxSteps)));
@@ -1934,7 +2296,7 @@ async function boot() {
       }
     }
   } catch {}
-  await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions()]);
+  await Promise.all([loadHealth(), loadModelsCatalog(), loadSessions(), loadVitals(), loadQuestions()]);
   const v4First = S.allSessions.find((x) => String(x.id || '').startsWith('s_')) || S.allSessions[0];
   if (v4First && !S.sid) openSession(v4First.id);
 

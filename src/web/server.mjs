@@ -65,6 +65,11 @@ import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
 import { listSelectableModels, normalizeReasoningEffort, resolveProviderPreset } from '../llm/providers.mjs';
+import {
+  PERMISSION_MODE_META,
+  DEFAULT_PERMISSION_MODE,
+  normalizePermissionMode,
+} from '../harness/permission-policy.mjs';
 import { resolveEffectiveContextWindow, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
 import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
@@ -853,6 +858,11 @@ const CFG_GROUPS = [
     fields: [
       { key: 'harness.maxSteps', label: '单回合步数上限', type: 'int', min: 0, max: 500, unit: 'steps', restart: true,
         note: '默认 120 步；填 0 进入无限续航模式（内置 500 步防失控兜底）。对话页支持单回合实时切换。' },
+      { key: 'harness.defaultPermissionMode', label: '新会话默认权限档位', type: 'string', restart: false,
+        pattern: /^(default|accept-edits|auto|plan)$/i,
+        patternMessage: '只能是 default / accept-edits / auto / plan',
+        options: PERMISSION_MODE_META.map((m) => ({ value: m.id, label: `${m.label}（${m.id}）` })),
+        note: '统一控制原生对话与所有外部标准协议后端（如 ACP）的新建会话默认执行权限档位，支持热生效；对话窗内仍可随时按会话单独覆盖。' },
       { key: 'harness.loopRepeatLimit', label: '死循环提醒阈值', type: 'int', min: 0, max: 50, unit: 'times', restart: true,
         note: '连续多次以完全相同的工具与参数调用且无新进展时先提醒换策略，再持续 2 次安全熔断；0 表示关闭。' },
       { key: 'harness.parallelReadOnlyTools', label: '只读工具并发批处理', type: 'bool', restart: true,
@@ -1004,6 +1014,7 @@ function describeField(fd, fileData, eff) {
     unit: fd.unit || null,
     allowNull: fd.allowNull === true,
     pathKind: fd.pathKind || null,
+    ...(Array.isArray(fd.options) ? { options: fd.options } : {}),
   };
 
   // ★ 凭据：只给布尔值。value / fileValue / source / changed 一律不写进响应。
@@ -2127,11 +2138,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return res.end(req.method === 'HEAD' ? undefined : buf);
       }
 
-      // —— v2.0.0：可选模型目录与 5 档思考强度 (/api/models) ——
+      // —— v2.0.0：可选模型目录、思考强度与统一权限档位 (/api/models) ——
       if (p === '/api/models' && (req.method === 'GET' || req.method === 'HEAD')) {
-        const models = listSelectableModels(config, { includeUnconfigured: true });
+        const baseModels = listSelectableModels(config, { includeUnconfigured: true });
+        const extModels = (harnessRuntime && typeof harnessRuntime.listExternalModels === 'function')
+          ? harnessRuntime.listExternalModels()
+          : [];
+        const models = [...baseModels, ...extModels];
         const activeEntry = models.find((m) => m && m.active) || models[0] || null;
         const providers = [...new Set(models.map((m) => m && m.provider).filter(Boolean))];
+        const defaultPermissionMode = (harnessRuntime && typeof harnessRuntime.getDefaultPermissionMode === 'function')
+          ? harnessRuntime.getDefaultPermissionMode()
+          : normalizePermissionMode(config && config.harness && config.harness.defaultPermissionMode, DEFAULT_PERMISSION_MODE);
         const body = JSON.stringify({
           ok: true,
           active: activeEntry
@@ -2140,9 +2158,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 model: activeEntry.model,
                 protocol: activeEntry.protocol,
                 reasoningEffort: normalizeReasoningEffort(config && config.llm && config.llm.reasoningEffort) || 'off',
+                permissionMode: defaultPermissionMode,
               }
             : null,
-          reasoningLevels: ['off', 'low', 'medium', 'high', 'max'],
+          reasoningLevels: ['off', 'low', 'medium', 'high', 'max', 'xhigh'],
+          defaultPermissionMode,
+          permissionModes: PERMISSION_MODE_META,
+          externalBackends: (harnessRuntime && typeof harnessRuntime.listTurnBackends === 'function')
+            ? harnessRuntime.listTurnBackends()
+            : [],
           providers,
           models,
         });
@@ -2173,8 +2197,24 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (body.reasoningEffort !== undefined) {
           patch.reasoningEffort = body.reasoningEffort;
         }
+        if (body.permissionMode !== undefined) {
+          patch.permissionMode = body.permissionMode;
+        }
         if (harnessRuntime && typeof harnessRuntime.setSessionModelConfig === 'function') {
           const updated = harnessRuntime.setSessionModelConfig(sid, patch);
+          return json(res, updated && updated.ok === false ? 400 : 200, updated);
+        }
+        return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
+      }
+      if (p === '/api/harness/permission' && req.method === 'POST') {
+        if (readonlyEnabled()) {
+          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改会话权限档位' });
+        }
+        const body = await readBody(req);
+        const sid = String((body && body.sessionId) || '').trim();
+        if (!sid) return json(res, 400, { ok: false, error: '缺 sessionId' });
+        if (harnessRuntime && typeof harnessRuntime.setSessionModelConfig === 'function') {
+          const updated = harnessRuntime.setSessionModelConfig(sid, { permissionMode: body.permissionMode });
           return json(res, updated && updated.ok === false ? 400 : 200, updated);
         }
         return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
@@ -3213,7 +3253,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
         // ★ 写成功但读回对不上 —— 必须报出来，不能报成功。
         if (!matchAll) {
-          const restartRequired = changed.filter((c) => c.restart);
+          const hotRuntimeKeys = Object.keys(clean).filter((k) => {
+          const fd = CFG_FIELD_INDEX.get(k);
+          return fd && fd.restart === false && !k.startsWith('llm.');
+        });
+        if (hotRuntimeKeys.length > 0 && config && typeof config === 'object') {
+          for (const k of hotRuntimeKeys) setIn(config, k, clean[k]);
+          for (const item of changed) {
+            if (item.key && hotRuntimeKeys.includes(item.key)) { item.restart = false; item.hotReloaded = true; }
+          }
+        }
+
+        const restartRequired = changed.filter((c) => c.restart);
           return json(res, 500, {
             ok: false, written: true, tookMs: Date.now() - t0,
             errors: [{ field: 'config.json', message: '写盘后读回的值与提交的不一致（可能被别的程序改过）' }],
@@ -3244,6 +3295,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           } catch {
             // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
+          }
+        }
+
+        const hotRuntimeKeys = Object.keys(clean).filter((k) => {
+          const fd = CFG_FIELD_INDEX.get(k);
+          return fd && fd.restart === false && !k.startsWith('llm.');
+        });
+        if (hotRuntimeKeys.length > 0 && config && typeof config === 'object') {
+          for (const k of hotRuntimeKeys) setIn(config, k, clean[k]);
+          for (const item of changed) {
+            if (item.key && hotRuntimeKeys.includes(item.key)) { item.restart = false; item.hotReloaded = true; }
           }
         }
 
@@ -3326,25 +3388,35 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           }
         } catch { /* ignore */ }
-        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item) => {
+        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item, idx) => {
           if (!item || typeof item !== 'object' || !item.id) return item;
           const sid = String(item.id);
-          const hasTitle = typeof item.title === 'string' && item.title.trim().length > 0;
+          let resolvedTitle = typeof item.title === 'string' && item.title.trim().length > 0 ? item.title.trim() : '';
+          if (!resolvedTitle && store && typeof store.getTitle === 'function') {
+            const ov = store.metaOverrides && store.metaOverrides.get(sid);
+            if (ov && typeof ov.title === 'string') {
+              resolvedTitle = ov.title;
+            } else if (idx < 60) {
+              resolvedTitle = store.getTitle(sid) || '';
+            }
+          }
+          const hasTitle = resolvedTitle.length > 0;
+          const baseItem = hasTitle && resolvedTitle !== item.title ? { ...item, title: resolvedTitle } : item;
           if (activeWorkerSid && sid === activeWorkerSid) {
             return {
-              ...item,
+              ...baseItem,
               role: 'companion_worker',
-              title: hasTitle ? item.title : '桌宠后台委派（满血会话）',
+              title: hasTitle ? resolvedTitle : '桌宠后台委派（满血会话）',
             };
           }
           if (companionFgSids.has(sid)) {
             return {
-              ...item,
+              ...baseItem,
               role: 'companion_foreground',
-              title: hasTitle ? item.title : '桌宠陪伴会话',
+              title: hasTitle ? resolvedTitle : '桌宠陪伴会话',
             };
           }
-          return item;
+          return baseItem;
         });
         return json(res, 200, { sessions: enriched });
       }
@@ -4302,6 +4374,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ...(stagedRefs.length ? { attachments: stagedRefs } : {}),
         };
 
+        const reqPermissionMode = body && body.permissionMode !== undefined && body.permissionMode !== null && String(body.permissionMode).trim() !== ''
+          ? normalizePermissionMode(body.permissionMode)
+          : undefined;
+        const turnUserText = text || (continueTurn ? '请继续执行上一步未完成的任务，沿当前进度无缝推进。' : '');
+
         let turnOutcome = null;
         if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
           // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
@@ -4320,6 +4397,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               ...(reqProvider ? { provider: reqProvider } : {}),
               ...(reqModel ? { model: reqModel } : {}),
               ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+              ...(reqPermissionMode ? { permissionMode: reqPermissionMode } : {}),
+              ...(turnUserText ? { userText: turnUserText } : {}),
               ...(hasNestedTurnOpts ? { turnOpts: nestedTurnOpts } : {}),
               onEvent: (e) => send(e),
             });

@@ -16,6 +16,7 @@ import { ERROR_CODES, makeError, validateConfig } from './contract.mjs';
 
 export function createContextFactory({ registry, quota, logger, hostDescriptor, getSandbox, bus = null }) {
   const tools = new Map();       // 工具名 → { pluginId, name, handler, description, inputSchema }
+  const blocks = new Map();      // UI 块类型 → { pluginId, kind, handler }
   const routes = new Map();      // 路由 key → { pluginId, handler }
   const scopes = new Map();      // pluginId → 清理函数数组
   const pendingRegs = new Map(); // pluginId → Set<Promise>
@@ -249,6 +250,19 @@ export function createContextFactory({ registry, quota, logger, hostDescriptor, 
       ctx.unregisterRoute = (path) => unregisterRoute(id, path);
     }
     if (caps.has('service')) ctx.registerService = (def) => track(id, registerService(id, def));
+    if (caps.has('ui_block')) {
+      ctx.registerBlock = (kindOrDef, handler) => track(id, Promise.resolve().then(() => {
+        const def = typeof kindOrDef === 'string' ? { kind: kindOrDef, handler } : (kindOrDef || {});
+        const kind = typeof def.kind === 'string' ? def.kind.trim() : '';
+        if (!kind || typeof def.handler !== 'function') {
+          return makeError(ERROR_CODES.PLUGIN_ACTIVATE_FAILED, 'registerBlock 缺少 kind 或 handler', id);
+        }
+        blocks.set(kind, { pluginId: id, kind, handler: def.handler });
+        const disposers = scopes.get(id);
+        if (disposers) disposers.push(() => { if (blocks.get(kind)?.pluginId === id) blocks.delete(kind); });
+        return { ok: true, kind };
+      }));
+    }
 
     // 事件：订阅属于 activation scope，deactivate 时自动摘掉（不变量 ③）
     if (caps.has('event') && bus) {
@@ -295,6 +309,14 @@ export function createContextFactory({ registry, quota, logger, hostDescriptor, 
     return tools.get(String(name)) || null;
   }
 
+  function getBlock(kind) {
+    return blocks.get(String(kind)) || null;
+  }
+
+  function listBlocks() {
+    return [...blocks.values()].map((b) => ({ kind: b.kind, pluginId: b.pluginId }));
+  }
+
   function getRoute(key) {
     const entry = routes.get(String(key));
     if (!entry) return null;
@@ -335,6 +357,8 @@ export function createContextFactory({ registry, quota, logger, hostDescriptor, 
     dispose,
     dropResources,
     getTool,
+    getBlock,
+    listBlocks,
     getRoute,
     listTools,
     listRoutes,

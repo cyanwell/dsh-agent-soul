@@ -34,13 +34,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-/// 5 档思考强度配置（对应后端 `off / low / medium / high / max`）
+/// 5 档思考强度配置（对应后端 `off / low / medium / high / max(xhigh)`）
 const REASONING_EFFORT_OPTIONS: [(&str, &str); 5] = [
     ("off", "关闭"),
     ("low", "轻"),
     ("medium", "均"),
     ("high", "深"),
     ("max", "极"),
+];
+
+/// 4 档统一会话权限策略（与内核 `permission-policy.mjs` 及标准 ACP 后端严格一致）
+const PERMISSION_MODE_OPTIONS: [(&str, &str); 4] = [
+    ("default", "默认审批"),
+    ("accept-edits", "自动编辑"),
+    ("auto", "全自动"),
+    ("plan", "只读规划"),
 ];
 
 /// 供零豆腐块自检审计的对话工作台固定中文标签（严禁任何易乱码 Unicode / Emoji 符号）
@@ -76,6 +84,11 @@ pub(crate) const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "均",
     "深",
     "极",
+    "权限",
+    "默认审批",
+    "自动编辑",
+    "全自动",
+    "只读规划",
     "选择模型",
     "99% 前缀缓存",
     "前缀已锁定",
@@ -614,6 +627,14 @@ pub struct ToolTraceEntry {
 }
 
 /// 原生流式对话 & 完全体 Harness 工作台状态
+/// 通用对话输入框右侧“插件快捷开关槽”条目（由宿主根据已装表现/交互类插件同步填入）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickTogglePlugin {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+
 pub struct ChatPanelState {
     pub initialized: bool,
 
@@ -673,6 +694,9 @@ pub struct ChatPanelState {
     pub selected_provider: Option<String>,
     pub selected_model: Option<String>,
     pub reasoning_effort: String,
+    pub permission_mode: String,
+    pub default_permission_mode: String,
+    pub pending_questions_refresh: bool,
     pub model_picker_open: bool,
     pub model_switching: bool,
     pub last_cache_telemetry: Option<CacheTelemetrySnapshot>,
@@ -719,6 +743,7 @@ pub struct ChatPanelState {
     // 图片对话（异步非阻塞剪贴板读图 + 有界 LRU 纹理缓存 + 统一点击关闭灯箱）
     pub pending_images: Vec<PendingImage>,
     pub preview_lightbox: Option<ImageLightbox>,
+    pub quick_toggle_plugins: Vec<QuickTogglePlugin>,
     clip_watch_armed: bool,
     clip_busy: bool,
     clip_tx: mpsc::Sender<ClipboardJobResult>,
@@ -790,6 +815,9 @@ impl Default for ChatPanelState {
             selected_provider: None,
             selected_model: None,
             reasoning_effort: "medium".to_string(),
+            permission_mode: "default".to_string(),
+            default_permission_mode: "default".to_string(),
+            pending_questions_refresh: false,
             model_picker_open: false,
             model_switching: false,
             last_cache_telemetry: None,
@@ -822,6 +850,7 @@ impl Default for ChatPanelState {
             last_emotion_analyzed_len: 0,
             pending_images: Vec::new(),
             preview_lightbox: None,
+            quick_toggle_plugins: Vec::new(),
             clip_watch_armed: false,
             clip_busy: false,
             clip_tx,
@@ -1045,7 +1074,7 @@ impl ChatPanelState {
         }
     }
 
-    /// 便捷入口：触发对当前选中会话的模型/思考强度动态切换。
+    /// 便捷入口：触发对当前选中会话的模型/思考强度/权限档位动态切换。
     fn commit_session_model_change(&mut self, api: &ApiHub) {
         self.enforce_reasoning_capability();
         if let Some(sid) = self.selected_session_id.clone() {
@@ -1056,8 +1085,57 @@ impl ChatPanelState {
                 provider: self.selected_provider.clone(),
                 model: self.selected_model.clone(),
                 reasoning_effort: Some(eff),
+                permission_mode: Some(self.permission_mode.clone()),
             });
         }
+    }
+
+    /// 当模型仅声明 `xhigh` 而非 `max` 时（如部分标准 ACP 后端），最高档位优先发送 `xhigh`。
+    fn current_model_highest_effort_code(&self) -> &'static str {
+        if let Some(catalog) = self.selectable_models.as_ref() {
+            if let Some(sel_model) = self
+                .selected_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let sel_prov = self
+                    .selected_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                for m in catalog
+                    .providers
+                    .iter()
+                    .flat_map(|g| g.models.iter())
+                    .chain(catalog.models.iter())
+                {
+                    let matched = m.model.eq_ignore_ascii_case(sel_model)
+                        || m.id.eq_ignore_ascii_case(sel_model);
+                    if !matched {
+                        continue;
+                    }
+                    if let Some(p) = sel_prov {
+                        if !m.provider.eq_ignore_ascii_case(p) {
+                            continue;
+                        }
+                    }
+                    let has_xhigh = m
+                        .reasoning_efforts
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case("xhigh"));
+                    let has_max = m
+                        .reasoning_efforts
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case("max"));
+                    if has_xhigh && !has_max {
+                        return "xhigh";
+                    }
+                    return "max";
+                }
+            }
+        }
+        "max"
     }
 
     /// 取出点击未配置模型触发的设置页直达请求，供 `main.rs` 消费并切换工作台。
@@ -1773,6 +1851,13 @@ impl ChatPanelState {
                 match res {
                     Ok(resp) => {
                         self.models_error = resp.error.clone();
+                        if !resp.default_permission_mode.is_empty() {
+                            let was_default = self.permission_mode == self.default_permission_mode;
+                            self.default_permission_mode = resp.default_permission_mode.clone();
+                            if was_default {
+                                self.permission_mode = resp.default_permission_mode.clone();
+                            }
+                        }
                         if let Some(act) = &resp.active {
                             if self.selected_provider.is_none() && !act.provider.is_empty() {
                                 self.selected_provider = Some(act.provider.clone());
@@ -1782,6 +1867,9 @@ impl ChatPanelState {
                             }
                             if !act.reasoning_effort.is_empty() {
                                 self.reasoning_effort = act.reasoning_effort.clone();
+                            }
+                            if !act.permission_mode.is_empty() {
+                                self.permission_mode = act.permission_mode.clone();
                             }
                         }
                         self.selectable_models = Some(resp.clone());
@@ -1807,6 +1895,9 @@ impl ChatPanelState {
                             }
                             if !mc.reasoning_effort.is_empty() {
                                 self.reasoning_effort = mc.reasoning_effort.clone();
+                            }
+                            if !mc.permission_mode.is_empty() {
+                                self.permission_mode = mc.permission_mode.clone();
                             }
                         }
                         let unsupported_reasoning =
@@ -1862,6 +1953,9 @@ impl ChatPanelState {
                                 }
                                 if !mc.reasoning_effort.is_empty() {
                                     self.reasoning_effort = mc.reasoning_effort.clone();
+                                }
+                                if !mc.permission_mode.is_empty() {
+                                    self.permission_mode = mc.permission_mode.clone();
                                 }
                                 self.enforce_reasoning_capability();
                             }
@@ -2319,6 +2413,61 @@ impl ChatPanelState {
                 }
                 None
             }
+            TurnStreamEvent::ApprovalRequest {
+                question_id,
+                question,
+                detail: _,
+                options: _,
+            } => {
+                self.pending_questions_refresh = true;
+                self.telemetry_drawer_open = true;
+                self.push_tool_trace(ToolTraceEntry {
+                    call_id: if question_id.is_empty() {
+                        None
+                    } else {
+                        Some(question_id.clone())
+                    },
+                    name: "权限审批".to_string(),
+                    summary: truncate_chars(question, 72),
+                    ok: None,
+                    parallel: false,
+                });
+                Some((format!("等待审批确认: {}", truncate_chars(question, 42)), true))
+            }
+            TurnStreamEvent::ApprovalResolved {
+                question_id,
+                decision,
+                answer,
+            } => {
+                self.pending_questions_refresh = true;
+                let summary = if answer.is_empty() { decision } else { answer };
+                let allowed = !matches!(decision.as_str(), "deny" | "reject" | "cancelled");
+                let mut updated = false;
+                for tr in self.tool_trace.iter_mut().rev() {
+                    let id_match = !question_id.is_empty()
+                        && tr.call_id.as_deref() == Some(question_id.as_str());
+                    if id_match || (tr.name == "权限审批" && tr.ok.is_none()) {
+                        tr.ok = Some(allowed);
+                        tr.summary = truncate_chars(summary, 72);
+                        updated = true;
+                        break;
+                    }
+                }
+                if !updated {
+                    self.push_tool_trace(ToolTraceEntry {
+                        call_id: if question_id.is_empty() {
+                            None
+                        } else {
+                            Some(question_id.clone())
+                        },
+                        name: "审批已处理".to_string(),
+                        summary: truncate_chars(summary, 72),
+                        ok: Some(allowed),
+                        parallel: false,
+                    });
+                }
+                None
+            }
             TurnStreamEvent::CompanionAction { .. } => None,
             TurnStreamEvent::DelegatedTaskOpened { .. } => None,
         }
@@ -2514,11 +2663,13 @@ impl ChatPanelState {
         } else {
             Some(text)
         };
-        let mut req = TurnRequest::new(sid, opt_text, ms, false).with_model_override(
-            self.selected_provider.clone(),
-            self.selected_model.clone(),
-            Some(self.effective_reasoning_effort()),
-        );
+        let mut req = TurnRequest::new(sid, opt_text, ms, false)
+            .with_model_override(
+                self.selected_provider.clone(),
+                self.selected_model.clone(),
+                Some(self.effective_reasoning_effort()),
+            )
+            .with_permission_mode(Some(self.permission_mode.clone()));
         req.images = req_images;
         api.start_turn_stream_with_request(req);
     }
@@ -2539,11 +2690,13 @@ impl ChatPanelState {
         self.ensure_streaming_assistant();
         self.auto_scroll_bottom = true;
         self.enforce_reasoning_capability();
-        let req = TurnRequest::new(sid, None, max_steps, true).with_model_override(
-            self.selected_provider.clone(),
-            self.selected_model.clone(),
-            Some(self.effective_reasoning_effort()),
-        );
+        let req = TurnRequest::new(sid, None, max_steps, true)
+            .with_model_override(
+                self.selected_provider.clone(),
+                self.selected_model.clone(),
+                Some(self.effective_reasoning_effort()),
+            )
+            .with_permission_mode(Some(self.permission_mode.clone()));
         api.start_turn_stream_with_request(req);
     }
 }
@@ -2672,6 +2825,11 @@ fn render_chat_panel_inner(
             state.engine_loading = true;
             api.fetch_harness_engine(sid);
         }
+    }
+    if state.pending_questions_refresh {
+        state.pending_questions_refresh = false;
+        state.questions_loading = true;
+        api.fetch_questions();
     }
 
     // 推进纯 Rust 四层情绪导演引擎（60fps 连续阻尼曲线）并把待消费的情绪动作同步到 Live2D / SoulRig 状态
@@ -6215,11 +6373,16 @@ fn render_chat_input_dock(
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    let highest_code = state.current_model_highest_effort_code();
                     for (code, label) in REASONING_EFFORT_OPTIONS {
                         let is_off = code == "off";
+                        let is_highest = code == "max";
                         let slot_enabled = supports_reasoning || is_off;
                         let active = if !supports_reasoning {
                             is_off
+                        } else if is_highest {
+                            state.reasoning_effort.eq_ignore_ascii_case("max")
+                                || state.reasoning_effort.eq_ignore_ascii_case("xhigh")
                         } else {
                             state.reasoning_effort.eq_ignore_ascii_case(code)
                         };
@@ -6241,7 +6404,11 @@ fn render_chat_input_dock(
                             )
                             .on_disabled_hover_text("当前模型不支持思考强度调节");
                         if slot_enabled && resp.clicked() && !active {
-                            state.reasoning_effort = code.to_string();
+                            state.reasoning_effort = if is_highest {
+                                highest_code.to_string()
+                            } else {
+                                code.to_string()
+                            };
                             effort_changed = true;
                         }
                     }
@@ -6318,6 +6485,46 @@ fn render_chat_input_dock(
             11.0,
             dock_accent,
         );
+
+        // 统一 4 档会话权限策略药丸托盘（默认审批 / 自动编辑 / 全自动 / 只读规划）
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("权限")
+                .size(11.0)
+                .color(tp.text_muted),
+        );
+        let perm_slot = ui.painter().add(Shape::Noop);
+        let mut perm_changed = false;
+        let perm_inner = Frame::NONE
+            .inner_margin(Margin::symmetric(3, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (code, label) in PERMISSION_MODE_OPTIONS {
+                        let active = state.permission_mode.eq_ignore_ascii_case(code);
+                        let acc = match code {
+                            "default" => palette::AMBER,
+                            "accept-edits" => palette::NEON_CYAN,
+                            "auto" => palette::SOFT_RED,
+                            _ => tp.accent_secondary,
+                        };
+                        if mini_chip_button(ui, label, active, acc).clicked() && !active {
+                            state.permission_mode = code.to_string();
+                            perm_changed = true;
+                        }
+                    }
+                });
+            });
+        paint_pill_tray_into_slot(
+            ui.painter(),
+            perm_slot,
+            perm_inner.response.rect,
+            10.0,
+            palette::AMBER,
+        );
+        if perm_changed {
+            state.commit_session_model_change(api);
+        }
 
         let mut render_row2_tail = |ui: &mut Ui| {
             if state.streaming {
@@ -6625,6 +6832,23 @@ fn render_chat_input_dock(
                 .clicked()
                 {
                     state.request_clipboard_image_async(ui.ctx(), false);
+                }
+
+                // 通用“插件快捷开关槽”：已装可快捷切换的插件直接在此一键开关
+                for plugin in &mut state.quick_toggle_plugins {
+                    let tip = if plugin.active {
+                        format!("点击停用插件「{}」", plugin.label)
+                    } else {
+                        format!("点击启用插件「{}」", plugin.label)
+                    };
+                    if mini_chip_button(ui, &plugin.label, plugin.active, tp.accent_primary)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        plugin.active = !plugin.active;
+                        let action = if plugin.active { "enable" } else { "disable" };
+                        api.plugin_action(plugin.id.clone(), action.to_string());
+                    }
                 }
             });
         });
@@ -7591,6 +7815,8 @@ fn render_right_telemetry_column(
                                 );
                             }
 
+                            let busy = state.answering_question_id.as_deref() == Some(q.id.as_str());
+                            let is_approval = q.stage.as_deref() == Some("approval-pending");
                             let draft = state.question_drafts.entry(q.id.clone()).or_default();
                             if !q.options.is_empty() {
                                 ui.add_space(5.0);
@@ -7605,6 +7831,9 @@ fn render_right_telemetry_column(
                                         .clicked()
                                         {
                                             *draft = opt.clone();
+                                            if is_approval && !busy {
+                                                submit_answer = Some((q.id.clone(), opt.clone()));
+                                            }
                                         }
                                     }
                                 });
@@ -7625,7 +7854,6 @@ fn render_right_telemetry_column(
                                     );
                                 });
                             ui.add_space(5.0);
-                            let busy = state.answering_question_id.as_deref() == Some(q.id.as_str());
                             let can_reply = !draft.trim().is_empty() && !busy;
                             if action_pill_button(
                                 ui,
@@ -8380,7 +8608,7 @@ fn reasoning_effort_label(code: &str) -> &'static str {
         "low" => "轻",
         "medium" => "均",
         "high" => "深",
-        "max" => "极",
+        "max" | "xhigh" => "极",
         _ => "均",
     }
 }
@@ -9935,5 +10163,62 @@ mod tests {
         ];
         let (entries, _) = build_entries_from_frames(&frames);
         assert_eq!(entries.len(), 4);
+    }
+
+    #[test]
+    fn acp_reasoning_xhigh_permission_mode_and_approval_stream_events() {
+        use crate::models::{SelectableModelItem, SelectableModelsResponse, TurnStreamEvent};
+
+        let mut state = ChatPanelState::default();
+        let resp = SelectableModelsResponse {
+            ok: true,
+            default_permission_mode: "accept-edits".to_string(),
+            models: vec![SelectableModelItem {
+                id: "acp-claude".to_string(),
+                provider: "acp:antigravity".to_string(),
+                provider_name: "ACP · Antigravity".to_string(),
+                protocol: "acp".to_string(),
+                model: "acp-claude".to_string(),
+                name: "ACP Claude".to_string(),
+                configured: true,
+                active: false,
+                supports_reasoning: true,
+                reasoning_efforts: vec![
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                    "xhigh".to_string(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let _ = state.apply_ext_event(&ApiExtEvent::SelectableModels(Ok(resp)));
+        assert_eq!(state.permission_mode, "accept-edits");
+
+        state.selected_provider = Some("acp:antigravity".to_string());
+        state.selected_model = Some("acp-claude".to_string());
+        assert_eq!(state.current_model_highest_effort_code(), "xhigh");
+
+        let toast = state.apply_turn_stream_event(&TurnStreamEvent::ApprovalRequest {
+            question_id: "q_app_1".to_string(),
+            question: "允许执行 echo ok？".to_string(),
+            detail: "cmd: echo ok".to_string(),
+            options: vec!["允许一次".to_string(), "拒绝".to_string()],
+        });
+        assert!(toast.is_some_and(|(m, ok)| ok && m.contains("等待审批确认")));
+        assert!(state.pending_questions_refresh);
+        assert!(state.telemetry_drawer_open);
+        assert_eq!(state.tool_trace.len(), 1);
+        assert_eq!(state.tool_trace[0].ok, None);
+
+        let _ = state.apply_turn_stream_event(&TurnStreamEvent::ApprovalResolved {
+            question_id: "q_app_1".to_string(),
+            decision: "answered".to_string(),
+            answer: "允许一次".to_string(),
+        });
+        assert_eq!(state.tool_trace.len(), 1);
+        assert_eq!(state.tool_trace[0].ok, Some(true));
+        assert!(state.tool_trace[0].summary.contains("允许一次"));
     }
 }

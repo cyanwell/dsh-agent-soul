@@ -120,7 +120,32 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
       if (body.provider !== undefined) patch.provider = String(body.provider || '').trim();
       if (body.model !== undefined) patch.model = String(body.model || '').trim();
       if (body.reasoningEffort !== undefined) patch.reasoningEffort = body.reasoningEffort;
+      if (body.permissionMode !== undefined) patch.permissionMode = body.permissionMode;
       const updated = harnessRuntime.setSessionModelConfig(sid, patch);
+      sendJson(res, updated && updated.ok === false ? 400 : 200, updated);
+      return true;
+    }
+
+    if (p === '/api/harness/permission') {
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (readonlyEnabled()) {
+        sendJson(res, 403, { ok: false, status: 'rejected', reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改会话权限档位' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.setSessionModelConfig !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const sid = String(body.sessionId || '').trim();
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺 sessionId' });
+        return true;
+      }
+      const updated = harnessRuntime.setSessionModelConfig(sid, { permissionMode: body.permissionMode });
       sendJson(res, updated && updated.ok === false ? 400 : 200, updated);
       return true;
     }

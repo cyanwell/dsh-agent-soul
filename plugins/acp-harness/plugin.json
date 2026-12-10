@@ -1,0 +1,24 @@
+{
+  "id": "acp-harness",
+  "name": "通用标准 ACP v1 多后端接入层",
+  "version": "1.0.0",
+  "description": "将任意遵循标准 ACP v1 (Agent Client Protocol) 的外部 CLI/Agent 后端（Antigravity CLI、Claude Code ACP、Codex ACP、Gemini CLI、OpenCode 及自定义 ACP 后端）统一接入 AgentSoul 默认会话，共享 Soul 统一权限档位、人工审批卡片、多模型选择、流式思考/工具轨迹与 ECHO 记忆体系。",
+  "category": "harness",
+  "main": "index.mjs",
+  "spc": "1.0",
+  "ns": "standard",
+  "isolation": "inline",
+  "requires": [],
+  "optional": ["service:harnessRuntime"],
+  "capabilities": ["tool", "mcp", "service"],
+  "config": {
+    "type": "object",
+    "properties": {
+      "defaultCwd": { "type": "string", "description": "新建外部 ACP 会话默认工作区目录（留空使用 Soul 工作区）" },
+      "autoSyncExternalLogs": { "type": "boolean", "default": true, "description": "有专用同步适配器时，回合后增量同步原始 CLI 日志" }
+    }
+  },
+  "meta": {
+    "license": "MIT"
+  }
+}

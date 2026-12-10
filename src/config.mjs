@@ -432,9 +432,10 @@ export const DEFAULTS = {
     upstreamPort: 3080,
   },
 
-  // 原生完全体 Harness 引擎配置（步数续航 / 智能死循环守卫 / 只读并发 / 灵魂全工具桥接）
+  // 原生完全体 Harness 引擎配置（步数续航 / 统一权限档位 / 智能死循环守卫 / 只读并发 / 灵魂全工具桥接）
   harness: {
     maxSteps: 120,
+    defaultPermissionMode: 'default',
     softWrapMargin: 4,
     loopRepeatLimit: 4,
     parallelReadOnlyTools: true,

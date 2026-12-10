@@ -35,6 +35,24 @@ function tlOf(row) {
   return row.tl;
 }
 
+export function deriveAutoTitle(text, maxLen = 22) {
+  if (typeof text !== 'string') return '';
+  let s = text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*_~\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // 连续去掉常见礼貌/口头前缀，让标题更聚焦主题
+  const prefixRe = /^(你好[，,！!\s]*|请问[，,：\s]*|帮我(?:看看|查一下|写一下|做一下)?[，,：\s]*|麻烦(?:你|帮我)?[，,：\s]*)/;
+  while (prefixRe.test(s)) s = s.replace(prefixRe, '').trim();
+  if (!s) return '';
+  const chars = [...s];
+  return chars.length > maxLen ? chars.slice(0, maxLen).join('') + '…' : s;
+}
+
 export function tokenize(text) {
   const src = String(text || '').toLowerCase();
   const out = new Set();
@@ -264,9 +282,10 @@ export class SessionStore {
       if (!ov) return m;
       const nextMtime = Math.max(Number(m.mtime) || 0, ov.mtime || 0);
       const nextBytes = Math.max(Number(m.bytes) || 0, ov.bytes || 0);
-      if (nextMtime !== m.mtime || nextBytes !== m.bytes) {
+      const nextTitle = ov.title || m.title;
+      if (nextMtime !== m.mtime || nextBytes !== m.bytes || nextTitle !== m.title) {
         touched = true;
-        return { ...m, mtime: nextMtime, bytes: nextBytes };
+        return { ...m, mtime: nextMtime, bytes: nextBytes, ...(nextTitle ? { title: nextTitle } : {}) };
       }
       return m;
     });
@@ -1217,6 +1236,58 @@ export class SessionStore {
   }
 
   /** 追加一帧 + 立刻写索引（同一次调用） */
+  /** 安全更新会话首行 header 的 title（供首句自动取名与重命名复用） */
+  setTitle(id, rawTitle) {
+    const cleanTitle = typeof rawTitle === 'string'
+      ? rawTitle.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 120)
+      : '';
+    if (!cleanTitle) return false;
+    const f = path.join(this.dir(id), 'frames.jsonl');
+    if (!fs.existsSync(f)) return false;
+    try {
+      const content = fs.readFileSync(f, 'utf8');
+      const nl = content.indexOf('\n');
+      if (nl < 0) return false;
+      const header = JSON.parse(content.slice(0, nl));
+      if (!header || header.type !== FRAME.SESSION) return false;
+      header.title = cleanTitle;
+      const updated = JSON.stringify(header) + content.slice(nl);
+      fs.writeFileSync(f, updated, 'utf8');
+      const e = this.cache.get(id);
+      if (e) {
+        if (e.header) e.header.title = cleanTitle;
+        if (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION) e.frames[0].title = cleanTitle;
+        e.stamp = this.#stamp(id);
+      }
+      const prevOv = this.metaOverrides.get(id) || {};
+      this.metaOverrides.set(id, { ...prevOv, title: cleanTitle });
+      this.listCache = null;
+      this.metaRev += 1;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 快速获取会话标题（先查内存覆写/缓存，再只读首行 4KB） */
+  getTitle(id) {
+    const ov = this.metaOverrides && this.metaOverrides.get(id);
+    if (ov && typeof ov.title === 'string') return ov.title || null;
+    const cached = this.cache.get(id);
+    if (cached && cached.header && cached.header.title) return cached.header.title;
+    const got = readFirstLineWithStat(path.join(this.dir(id), 'frames.jsonl'));
+    if (!got || !got.line) return null;
+    try {
+      const h = JSON.parse(got.line);
+      const t = h && typeof h.title === 'string' && h.title.trim() ? h.title.trim() : '';
+      const prevOv = this.metaOverrides.get(id) || {};
+      this.metaOverrides.set(id, { ...prevOv, title: t });
+      return t || null;
+    } catch {
+      return null;
+    }
+  }
+
   append(id, type, payload) {
     // ★ 2026-11-07：list() 的 TTL 从 5 秒提到 30 秒（1006 个会话重读首行要 1.26 秒，
     //   5 秒等于「几乎每次都重算」）。但那是缓存的代价必须在这里付 ——
@@ -1271,7 +1342,16 @@ export class SessionStore {
     this.metaRev += 1;
     if (!useTailSeq) {
       const e = this.cache.get(id);
-      if (e) { e.frames.push(frame); e.nextSeq = seq + 1; e.stamp = this.#stamp(id); }
+      if (e) {
+        e.frames.push(frame);
+        e.nextSeq = seq + 1;
+        e.stamp = this.#stamp(id);
+        const hdr = e.header || (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION ? e.frames[0] : null);
+        if (type === FRAME.USER && typeof clean.text === 'string' && hdr && !hdr.title) {
+          const autoTitle = deriveAutoTitle(clean.text);
+          if (autoTitle) this.setTitle(id, autoTitle);
+        }
+      }
     }
 
     // ★★★ 2026-11-18 04:10 修「写入即索引」在检索层不成立。

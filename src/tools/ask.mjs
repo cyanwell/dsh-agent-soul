@@ -27,6 +27,33 @@ const ANSWER_MAX = 2000;
 
 export function createQuestionStore({ file, log = () => {} } = {}) {
   let cache = null;
+  const answerListeners = new Set();
+
+  function onAnswer(fn) {
+    if (typeof fn !== 'function') return () => {};
+    answerListeners.add(fn);
+    return () => answerListeners.delete(fn);
+  }
+
+  function withdraw(questionId, reason = 'withdrawn') {
+    const all = load();
+    const id = String(questionId || '');
+    for (const sid of Object.keys(all)) {
+      const list = all[sid];
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((q) => q && q.id === id);
+      if (!hit) continue;
+      if (hit.status === 'open') {
+        hit.status = 'withdrawn';
+        hit.stage = String(reason || 'withdrawn').slice(0, 40);
+        cache = all;
+        save();
+        return { ok: true, questionId: id, sessionId: sid };
+      }
+      return { ok: false, questionId: id, status: hit.status };
+    }
+    return { ok: false, error: '没有这个问题：' + id };
+  }
 
   function load() {
     if (cache) return cache;
@@ -114,6 +141,10 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
       cache = all;
       save();
       watchAskAnswered({ sessionId: sid, questionId: id });
+      const ev = { questionId: id, sessionId: sid, text: val, by: hit.by, answeredAt: hit.answeredAt };
+      for (const fn of [...answerListeners]) {
+        try { fn(ev); } catch { /* 单个订阅者异常不阻塞写回 */ }
+      }
       return { ok: true, questionId: id, sessionId: sid, recordedAt: hit.answeredAt };
     }
     return { ok: false, error: '没有这个问题：' + id };
@@ -146,7 +177,7 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
     return { open, answered: answered.slice(0, answeredLimit) };
   }
 
-  return { list, add, answer, digest, digestAll };
+  return { list, add, answer, withdraw, onAnswer, digest, digestAll };
 }
 
 export function registerAskTools(registry, { dataDir, notify = null, guardFn = null, log = () => {} } = {}) {
