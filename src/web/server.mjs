@@ -64,6 +64,7 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
+import { computeWorkingSetBreakdown } from '../memory/huanqi/working-set.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
@@ -4063,6 +4064,17 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const level = usageRatio >= emergencyTh ? 'emergency'
           : (usageRatio >= alertTh ? 'alert'
             : (usageRatio >= warnTh ? 'warn' : 'ok'));
+        const engineSnap = (loop && loop.__sessionEngineSnapshots && targetSid)
+          ? loop.__sessionEngineSnapshots.get(targetSid)
+          : null;
+        const workingSet = (engineSnap && engineSnap.workingSet) || computeWorkingSetBreakdown({
+          slotTokens: { persona: systemPrefixTokens, history: historyTokens, input: 0, material: 0 },
+          totalTokens: estimatedTokens,
+          budgetTokens,
+          foldedTools: engineSnap ? engineSnap.foldedTools : {},
+          stepMasked: engineSnap ? engineSnap.stepMasked : {},
+          cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
+        });
         return json(res, 200, {
           ok: true,
           sessionId: targetSid || null,
@@ -4079,6 +4091,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           usageRatio,
           watermark: { warn: warnTh, alert: alertTh, emergency: emergencyTh, compact: compactTh },
           level,
+          workingSet,
+          stepMasked: (engineSnap && engineSnap.stepMasked) || { count: 0, savedChars: 0, savedTokens: 0, items: [] },
+          cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
         });
       }
 

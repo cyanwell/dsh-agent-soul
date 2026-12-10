@@ -38,6 +38,12 @@ import {
   CHECKPOINT_TIMELINE_FORMAT,
 } from './checkpoint-timeline.mjs';
 import { syncSessionThreadsSync, saveThreadSidecar } from './session-threads.mjs';
+import {
+  DEFAULT_STEP_MASK_CONFIG,
+  mapCurrentTurnToolWaves,
+  tryStepMaskToolResult,
+} from '../memory/huanqi/step-masker.mjs';
+import { computeWorkingSetBreakdown } from '../memory/huanqi/working-set.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -64,6 +70,9 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   compactWatermarkRatio: 0.72,
   maxTokens: 40000,
   minHistoryTurns: 1,
+  stepMaskEnabled: DEFAULT_STEP_MASK_CONFIG.enabled,
+  stepMaskKeepSteps: DEFAULT_STEP_MASK_CONFIG.keepRecentSteps,
+  stepMaskMinChars: DEFAULT_STEP_MASK_CONFIG.minMaskChars,
 });
 
 const INJECT_NOISE_RE = /^(?:Current runtime context|Current DeepSeek Harness|Image-gen workbench canvas|【此刻】|【本轮背景素材】|=====|>\s*⛬)/i;
@@ -279,8 +288,19 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   let savedChars = 0;
   let activeLifecycleLocks = 0;
   let supersededCount = 0;
+  let stepMaskedCount = 0;
+  let stepMaskedSavedChars = 0;
+  const stepMaskedItems = [];
   const foldedPtrs = [];
   const activeLockKeysSeen = new Set();
+
+  // ★ 换气 v3.0 Stage 1：为当前回合的 TOOL_RESULT 标定步波次，仅保留最近 N 步（默认 3 步）完整原文
+  const { waveByIdx: currentTurnWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
+  const stepMaskCfg = {
+    enabled: opts.stepMaskEnabled !== false,
+    keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
+    minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
+  };
 
   const out = list.map((f, idx) => {
     if (!f) return f;
@@ -336,12 +356,57 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     if (f.type !== FRAME.TOOL_RESULT) return f;
 
-    // 1. 当前回合（除显式 immediate 外）：展开完整原文（超 32KB 做确定性封顶）
+    // 1. 当前回合（除显式 immediate 外）：
+    //    - 最近 stepMaskKeepSteps 步（默认 3 步）及报错/写操作/活跃锁：保留完整原文（超 32KB 做确定性封顶）；
+    //    - 超过 3 步的旧只读大观察：触发换气 v3.0 Stage 1 步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
     if (isCurrentTurn && f.foldPolicy !== 'immediate') {
       const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
       const rawText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
+
+      const waveInfo = currentTurnWaves.get(idx);
+      if (waveInfo && stepMaskCfg.enabled) {
+        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        const maskRes = tryStepMaskToolResult({
+          frame: f,
+          rawText,
+          wavesFromLatest: waveInfo.wavesFromLatest,
+          sessionId,
+          pairedArgs,
+          isFailed: isToolFrameFailed(f),
+          isLifecycleActive: lcActive,
+          config: stepMaskCfg,
+        });
+        if (maskRes.masked) {
+          foldedCount += 1;
+          stepMaskedCount += 1;
+          savedChars += maskRes.savedChars;
+          stepMaskedSavedChars += maskRes.savedChars;
+          if (maskRes.ptr) foldedPtrs.push(maskRes.ptr);
+          stepMaskedItems.push({
+            callId: f.callId || null,
+            seq: f.seq ?? null,
+            toolName: f.name || 'tool',
+            ptr: maskRes.ptr,
+            origChars: maskRes.origChars,
+            foldedChars: maskRes.foldedChars,
+            savedTokens: maskRes.savedTokens,
+            wavesFromLatest: maskRes.wavesFromLatest,
+            summary: maskRes.summary,
+          });
+          return {
+            ...f,
+            content: maskRes.pointerText,
+            __projectedContent: maskRes.pointerText,
+            __folded: true,
+            __stepMasked: true,
+            __origChars: maskRes.origChars,
+            __ptr: maskRes.ptr,
+          };
+        }
+      }
+
       if (rawText.length > maxChars) {
         const r = capGiantToolResultFrame({ ...f, content: rawText }, opts);
         if (r.capped) {
@@ -496,6 +561,10 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     foldedPtrs,
     activeLifecycleLocks,
     supersededCount,
+    stepMaskedCount,
+    stepMaskedSavedChars,
+    stepMaskedSavedTokens: Math.ceil(stepMaskedSavedChars / 2.2),
+    stepMaskedItems,
   };
 }
 
@@ -2135,6 +2204,30 @@ export function prepareHarnessContext({
     ? computePrefixFingerprint(pass.assembled.messages, tools)
     : null;
 
+  const stepMaskedObj = {
+    count: pass.folded.stepMaskedCount || 0,
+    savedChars: pass.folded.stepMaskedSavedChars || 0,
+    savedTokens: pass.folded.stepMaskedSavedTokens || 0,
+    items: Array.isArray(pass.folded.stepMaskedItems) ? pass.folded.stepMaskedItems : [],
+  };
+  const foldedToolsObj = {
+    count: pass.folded.foldedCount,
+    virtualFoldedCount: pass.folded.virtualFoldedCount || 0,
+    savedChars: pass.folded.savedChars,
+    savedTokens: pass.folded.savedTokens,
+    ptrs: pass.folded.foldedPtrs,
+    activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
+    supersededCount: pass.folded.supersededCount || 0,
+    stepMaskedCount: stepMaskedObj.count,
+  };
+  const workingSet = computeWorkingSetBreakdown({
+    slotTokens: pass.assembled.slotTokens,
+    totalTokens: pass.assembled.totalTokens,
+    budgetTokens: budget,
+    foldedTools: foldedToolsObj,
+    stepMasked: stepMaskedObj,
+  });
+
   return {
     messages: pass.assembled.messages,
     frames: pass.folded.frames,
@@ -2143,15 +2236,9 @@ export function prepareHarnessContext({
     skippedBeforeCheckpoint: pass.win.skippedBeforeCheckpoint,
     prefixCacheMode: effectiveCacheMode,
     anchorUserIndex: pass.dialogMeta.anchorUserIndex,
-    foldedTools: {
-      count: pass.folded.foldedCount,
-      virtualFoldedCount: pass.folded.virtualFoldedCount || 0,
-      savedChars: pass.folded.savedChars,
-      savedTokens: pass.folded.savedTokens,
-      ptrs: pass.folded.foldedPtrs,
-      activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
-      supersededCount: pass.folded.supersededCount || 0,
-    },
+    foldedTools: foldedToolsObj,
+    stepMasked: stepMaskedObj,
+    workingSet,
     compacted,
     keptTokens: pass.assembled.slotTokens.history + pass.assembled.slotTokens.input,
     totalTokens: pass.assembled.totalTokens,
