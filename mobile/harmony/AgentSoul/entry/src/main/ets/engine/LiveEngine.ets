@@ -1522,7 +1522,8 @@ export class LiveEngine implements EngineApi {
 
   async exportBundle(): Promise<ExportResult> {
     try {
-      const r = await this.engine.exportBundle();
+      // FFI 17 给 exportBundle 加了可选的导出备注 label（C21）。ArkTS 生成的绑定不带默认实参，要显式传 undefined
+      const r = await this.engine.exportBundle(undefined);
       return exportResult(r);
     } catch (e) {
       throw mapError(e as Error);
