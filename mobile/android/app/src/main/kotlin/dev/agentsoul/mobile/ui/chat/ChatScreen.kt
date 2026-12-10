@@ -189,6 +189,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 }
             }
 
+            // 伴随灵境（D17，ui/stage/CompanionStage.kt）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
+            dev.agentsoul.mobile.ui.stage.CompanionStage()
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) }, onFullText = { fullText = it })
             }

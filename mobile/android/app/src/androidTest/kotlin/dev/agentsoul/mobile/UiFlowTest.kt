@@ -624,6 +624,56 @@ class UiFlowTest {
         assertTrue("B 里的消息不该是插话", rule.onAllNodes(hasText("实时插话", substring = true)).fetchSemanticsNodes().isEmpty())
     }
 
+    /**
+     * 对话页伴随灵境（D17）：默认收起的一条在；展开 / 收起会记住；点「全屏」弹出完整舞台（stage_slot），
+     * 关掉弹层后伴随条还在；「外观」里关掉开关，对话页就不显示。用完把偏好还原。
+     */
+    @Test
+    fun z_chatCompanionStageExpandFullscreen() {
+        ensureOnboarded()
+        val prefs = dev.agentsoul.mobile.ui.stage.StagePrefs.get(app)
+        val wasExpanded = prefs.state.value.companionExpanded
+        try {
+            prefs.setCompanionInChat(true)
+            prefs.setCompanionExpanded(false)
+            rule.onNodeWithTag("tab_chat").performClick()
+            waitTag("companion_stage")
+            waitTag("companion_mood")
+            assertTrue("默认是收起的一行", !exists("companion_expanded"))
+
+            // 展开成小舞台，偏好记住；再点收起
+            rule.onNodeWithTag("companion_toggle").performClick()
+            waitTag("companion_expanded")
+            rule.waitUntil(5_000) { prefs.state.value.companionExpanded }
+            rule.onNodeWithTag("companion_toggle").performClick()
+            rule.waitUntil(5_000) { !exists("companion_expanded") && !prefs.state.value.companionExpanded }
+
+            // 全屏：底部弹层里是完整的灵境舞台；关掉弹层后伴随条还在
+            rule.onNodeWithTag("companion_fullscreen").performClick()
+            waitTag("companion_sheet")
+            waitTag("stage_slot")
+            rule.onNodeWithTag("companion_sheet_close").performClick()
+            rule.waitUntil(15_000) { !exists("stage_slot") && !exists("companion_sheet") }
+            waitTag("companion_stage")
+            assertTrue("关掉全屏后伴随条的按钮还在", exists("companion_fullscreen"))
+
+            // 外观里关掉「对话页显示伴随灵境」：回到对话页就没有这一条
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_appearance")
+            rule.onNodeWithTag("open_appearance").performScrollTo().performClick()
+            waitTag("appearance_companion")
+            rule.onNodeWithTag("appearance_companion").performScrollTo().performClick()
+            rule.waitUntil(5_000) { !prefs.state.value.companionInChat }
+            rule.onNodeWithTag("sub_back").performClick()
+            rule.onNodeWithTag("tab_chat").performClick()
+            waitTag("chat_title")
+            assertTrue("开关关掉后对话页不显示伴随条", !exists("companion_stage"))
+        } finally {
+            prefs.setCompanionInChat(true)
+            prefs.setCompanionExpanded(wasExpanded)
+        }
+    }
+
     /** 记忆 → 体征（VitalsView）；灵魂机制里的换气设置能保存（§1.12）。用完恢复默认。 */
     @Test
     fun r_vitalsAndHuanqiSettings() {
