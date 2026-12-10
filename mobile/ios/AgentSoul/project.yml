@@ -1,0 +1,102 @@
+# XcodeGen 工程描述（不提交 .xcodeproj）。生成：在本目录运行 `xcodegen generate`。
+# 界面只依赖 AgentSoul/Engine/EngineApi.swift 里的协议；真引擎在 LiveEngine.swift（#if canImport(SoulCore)），
+# SoulCore 是同仓库的本地 SwiftPM 包 ../SoulCore（任务2 维护，含 UniFFI 生成的绑定和 XCFramework）。
+name: AgentSoul
+options:
+  bundleIdPrefix: dev.agentsoul
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+
+packages:
+  SoulCore:
+    path: ../SoulCore
+
+targets:
+  AgentSoul:
+    type: application
+    platform: iOS
+    sources:
+      - path: AgentSoul
+    dependencies:
+      - package: SoulCore
+        product: SoulCore
+    # 钥匙串权限：KeychainCipher 要用。模拟器上用 ad-hoc 签名（"-"）就能带上，不需要开发者账号。
+    # 出 ipa 那一步 CI 用 CODE_SIGNING_ALLOWED=NO，不受这里影响；真机安装时由使用者用自己的 Apple ID 重签。
+    entitlements:
+      path: AgentSoul/AgentSoul.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)dev.agentsoul.mobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile
+        PRODUCT_NAME: AgentSoul
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: AgentSoul
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        ENABLE_PREVIEWS: YES
+
+  # SoulCore 的 XCTest 托管在 App 里跑：SwiftPM 测试包在模拟器上没有宿主 App，拿不到钥匙串权限
+  # （errSecMissingEntitlement -34018）。源码直接用 ../SoulCore/Tests/SoulCoreTests，不复制；用例原样跑。
+  SoulCoreHostedTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ../SoulCore/Tests/SoulCoreTests
+    dependencies:
+      - target: AgentSoul
+      - package: SoulCore
+        product: SoulCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.soulcoretests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AgentSoul.app/AgentSoul"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+
+  AgentSoulUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: AgentSoulUITests
+    dependencies:
+      - target: AgentSoul
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: AgentSoul
+
+schemes:
+  AgentSoul:
+    build:
+      targets:
+        AgentSoul: all
+        SoulCoreHostedTests: [test]
+        AgentSoulUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - SoulCoreHostedTests
+        - AgentSoulUITests

@@ -1,9 +1,14 @@
 //! P3/P4 落地的检查项，以及 `diagnose`（把问题翻译成「说了什么 / 意味着什么 / 在哪里 / 怎么修 / 去看哪」）。
 
 use std::fs;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::Serialize;
 
 use super::{Context, Mode, Outcome, Status, out};
 use crate::echo::{ngram, self_asm};
+use crate::paths::Paths;
 use crate::session::SessionStore;
 
 pub fn check_sessions(ctx: &Context<'_>, _: Mode) -> Outcome {
@@ -89,6 +94,127 @@ pub fn check_index(ctx: &Context<'_>, _: Mode) -> Outcome {
     }
 }
 
+// —— SELF 体检的三条判据（照电脑端 `src/tools/self.mjs` 的 checkSelf；`soul_self` 工具与体检项 `self` 共用）——
+
+/// 活体段标记：它之前是手写不变量，之后应当是自动生成的。
+pub const SELF_LIVE_MARK: &str = "## 活体";
+
+/// 判据①的正则，与电脑端一字不差（改一个字就是换判据）。
+static SELF_LINK_LIKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(详见|参见|见\s*`?[^`\s]+\.(md|json|txt)|参考\s*`?[^`\s]+\.(md|json))").expect("合法正则"));
+static SELF_LIVE_AUTO: LazyLock<Regex> = LazyLock::new(|| Regex::new("自动生成|自动装配").expect("合法正则"));
+
+const WHY_EXISTS: &str = "读不到这一页，三条判据一条都验不了：而「没验」和「没问题」看起来一模一样。";
+const WHY_LINKS: &str = "指向一个可能会静默消失的地方，等于没有指向。";
+const WHY_BUDGET: &str = "超了会被截，而截了是无声的：你不会知道少了哪一段。";
+const WHY_LIVE: &str = "时钟、未结这类每轮在变的东西必须自动生成；手写的那一段迟早会和事实不一致，而且不一致时你不会知道。";
+
+/// 一条判据的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelfCheck {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub ok: bool,
+    pub why: &'static str,
+    pub detail: Vec<String>,
+}
+
+/// SELF 体检报告。`code`：`OK` / `MISSING`（三份源文件装配出来是空的）/ `ISSUES`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelfAudit {
+    pub ok: bool,
+    pub code: &'static str,
+    pub bytes: usize,
+    pub budget: usize,
+    pub pct: u64,
+    pub checks: Vec<SelfCheck>,
+    pub failed: Vec<&'static str>,
+    /// 没检查的判据（没检查不等于通过）。
+    pub skipped: Vec<&'static str>,
+    pub hint: String,
+}
+
+/// 按第一个活体标记切成「骨架 / 活体」两段；没有标记时活体为空、`cut` 为 `None`。
+pub fn split_live(text: &str) -> (&str, &str, Option<usize>) {
+    match text.find(SELF_LIVE_MARK) {
+        Some(i) => (&text[..i], &text[i..], Some(i)),
+        None => (text, "", None),
+    }
+}
+
+/// 对装配出来的 SELF 正文跑三条判据（纯函数）。`budget` 只能往严里调：超过装配上限 12288 时按 12288 算。
+///
+/// 与电脑端的偏离：手机端的 SELF 里本来没有活体段，时间、未结等每轮在变的信息由回合包尾自动生成
+/// （`agent/tail.rs` 的运行时上下文）。所以判据③改成：**有手写的「## 活体」段而且没标自动生成 / 自动装配**才算不过；
+/// 没有活体段算过（电脑端没有活体段就判不过）。
+pub fn audit_self_text(text: &str, budget: usize) -> SelfAudit {
+    let budget = if budget == 0 { self_asm::SELF_BUDGET_BYTES } else { budget.min(self_asm::SELF_BUDGET_BYTES) };
+    let bytes = text.len();
+    let pct = ((bytes as f64 / budget as f64) * 100.0).round() as u64;
+    let mut checks = Vec::new();
+    if text.trim().is_empty() {
+        checks.push(SelfCheck {
+            id: "exists",
+            title: "⓪ 这一页在哪",
+            ok: false,
+            why: WHY_EXISTS,
+            detail: vec!["hub/SELF.src.md、USER.md、MEMORY.md 装配出来是空的".into()],
+        });
+        return SelfAudit {
+            ok: false,
+            code: "MISSING",
+            bytes,
+            budget,
+            pct,
+            checks,
+            failed: vec!["exists"],
+            skipped: vec!["links", "budget", "live"],
+            hint: "先写一页「不变量」：我是谁 / 不能做什么 / 约束分几级 / 要查东西时去哪。这个检查不会替你写它：那一页只能是你的。".into(),
+        };
+    }
+    checks.push(SelfCheck { id: "exists", title: "⓪ 这一页在哪", ok: true, why: WHY_EXISTS, detail: vec!["hub/SELF.md（由 SELF.src.md + USER.md + MEMORY.md 装配）".into()] });
+    let (bone, live, cut) = split_live(text);
+    let links: Vec<String> = bone
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| SELF_LINK_LIKE.is_match(l))
+        .map(|(i, l)| format!("{}: {}", i + 1, l.trim().chars().take(76).collect::<String>()))
+        .collect();
+    checks.push(SelfCheck { id: "links", title: "① 没有「详见某某」的指向", ok: links.is_empty(), why: WHY_LINKS, detail: links });
+    checks.push(SelfCheck {
+        id: "budget",
+        title: "② 没超预算",
+        ok: bytes <= budget,
+        why: WHY_BUDGET,
+        detail: vec![format!("{bytes} / {budget} 字节（{pct}%）")],
+    });
+    let (live_ok, live_detail) = match cut {
+        None => (true, "没有手写的「## 活体」段：时间、未结等每轮在变的信息由回合包尾自动生成".to_string()),
+        Some(i) => {
+            // 同电脑端 `text.slice(0, cut).split('\n').length`
+            let line_no = text[..i].split('\n').count();
+            if SELF_LIVE_AUTO.is_match(live) {
+                (true, format!("标记在，第 {line_no} 行起"))
+            } else {
+                (false, format!("「{SELF_LIVE_MARK}」段（第 {line_no} 行起）既没写「自动生成」也没写「自动装配」"))
+            }
+        }
+    };
+    checks.push(SelfCheck { id: "live", title: "③ 活体段是自动生成的", ok: live_ok, why: WHY_LIVE, detail: vec![live_detail] });
+    let failed: Vec<&'static str> = checks.iter().filter(|c| !c.ok).map(|c| c.id).collect();
+    let hint = if failed.is_empty() {
+        "三条全过。这一页守住了它该守的东西。".to_string()
+    } else {
+        format!("逐条修：{}。这三条不是风格要求：它们各自对应一种「无声的坏」。", failed.join(" / "))
+    };
+    SelfAudit { ok: failed.is_empty(), code: if failed.is_empty() { "OK" } else { "ISSUES" }, bytes, budget, pct, checks, failed, skipped: vec![], hint }
+}
+
+/// 装配当前的 SELF 并跑三条判据（只读，不写 SELF.md）。
+pub fn audit_self(paths: &Paths, budget: usize) -> SelfAudit {
+    audit_self_text(&self_asm::render(paths), budget)
+}
+
 pub fn check_self(ctx: &Context<'_>, _: Mode) -> Outcome {
     let text = self_asm::render(ctx.paths);
     if text.len() > self_asm::SELF_BUDGET_BYTES {
@@ -97,6 +223,13 @@ pub fn check_self(ctx: &Context<'_>, _: Mode) -> Outcome {
             format!("SELF 装配后 {} 字节，超过上限 {}：判 error，不截断", text.len(), self_asm::SELF_BUDGET_BYTES),
             vec!["hub/SELF.src.md".into(), "hub/USER.md".into(), "hub/MEMORY.md".into()],
         );
+    }
+    // 判据①③：有「详见某某」的指向、或手写的活体段，报 warn（判据②就是上面的超预算）
+    let audit = audit_self_text(&text, self_asm::SELF_BUDGET_BYTES);
+    let soft: Vec<&SelfCheck> = audit.checks.iter().filter(|c| !c.ok && (c.id == "links" || c.id == "live")).collect();
+    if !soft.is_empty() {
+        let evidence = soft.iter().flat_map(|c| c.detail.iter().map(move |d| format!("{}：{d}", c.title))).collect();
+        return out(Status::Warn, format!("SELF 有 {} 条判据没过（{}）", soft.len(), soft.iter().map(|c| c.title).collect::<Vec<_>>().join("、")), evidence);
     }
     match fs::read(ctx.paths.hub().join("SELF.md")) {
         Err(_) => out(Status::Info, format!("还没装配（心跳 S3 会装配），预计 {} 字节", text.len()), vec![]),
@@ -203,4 +336,63 @@ pub fn diagnose(item: &super::CheckItem) -> Option<Diagnosis> {
         fix: fix.into(),
         look_at: format!("体检页「{}」一项的证据", item.label),
     })
+}
+
+#[cfg(test)]
+mod self_audit_tests {
+    use super::*;
+
+    #[test]
+    fn clean_self_passes_all_three() {
+        let a = audit_self_text("# 我\n我叫小墨，住在手机里。\n", 0);
+        assert!(a.ok, "{a:?}");
+        assert_eq!(a.code, "OK");
+        assert_eq!(a.budget, self_asm::SELF_BUDGET_BYTES);
+        assert!(a.checks.iter().all(|c| c.ok));
+        assert!(a.checks.iter().find(|c| c.id == "live").unwrap().detail[0].contains("回合包尾自动生成"));
+    }
+
+    #[test]
+    fn links_in_bone_fail_but_not_in_auto_live() {
+        let text = "# 我\n规矩详见 rules.md\n\n## 活体（自动生成）\n未结的事参见 todo.md\n";
+        let a = audit_self_text(text, 0);
+        assert_eq!(a.failed, vec!["links"]);
+        let links = a.checks.iter().find(|c| c.id == "links").unwrap();
+        assert_eq!(links.detail, vec!["2: 规矩详见 rules.md".to_string()], "活体段里的「参见」不算手写指向");
+        assert_eq!(a.code, "ISSUES");
+        assert!(a.hint.contains("links"));
+    }
+
+    #[test]
+    fn handwritten_live_section_fails() {
+        let a = audit_self_text("# 我\n\n## 活体\n现在是早上八点。\n", 0);
+        assert_eq!(a.failed, vec!["live"]);
+        assert!(a.checks.iter().find(|c| c.id == "live").unwrap().detail[0].contains("第 3 行起"));
+        let ok = audit_self_text("# 我\n\n## 活体（自动装配）\n", 0);
+        assert!(ok.ok, "认「自动装配」");
+    }
+
+    #[test]
+    fn budget_only_tightens_and_empty_is_missing() {
+        let text = "字".repeat(100);
+        assert!(audit_self_text(&text, 100).failed.contains(&"budget"));
+        assert_eq!(audit_self_text(&text, 999_999).budget, self_asm::SELF_BUDGET_BYTES, "只能往严里调");
+        let m = audit_self_text("  \n", 0);
+        assert_eq!((m.code, m.ok), ("MISSING", false));
+        assert_eq!(m.skipped, vec!["links", "budget", "live"]);
+    }
+
+    #[test]
+    fn doctor_self_check_warns_on_links() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::new(d.path().join("data"), d.path().join("cache")).unwrap();
+        fs::create_dir_all(p.hub()).unwrap();
+        fs::write(p.hub().join("SELF.src.md"), "# 我\n怎么做事详见 handbook.md\n").unwrap();
+        let ctx = Context::new(&p, None);
+        let o = check_self(&ctx, Mode::Fast);
+        assert_eq!(o.status, Status::Warn, "{} {:?}", o.detail, o.evidence);
+        assert!(o.evidence[0].contains("handbook.md"), "{:?}", o.evidence);
+        fs::write(p.hub().join("SELF.src.md"), "# 我\n干干净净。\n").unwrap();
+        assert_eq!(check_self(&ctx, Mode::Fast).status, Status::Info, "没装配过：维持原来的 info");
+    }
 }

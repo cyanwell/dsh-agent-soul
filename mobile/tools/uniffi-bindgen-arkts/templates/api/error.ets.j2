@@ -1,0 +1,27 @@
+{{ doc }}export class {{ name }}Payload {
+  readonly tag: string;
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+}
+{% for variant in variants %}
+export class {{ variant.payload_class }} extends {{ name }}Payload {
+{% for argument in variant.factory_arguments %}  readonly {{ argument.name }}: {{ argument.type_name }};
+{% endfor %}  constructor({% for argument in variant.factory_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}) {
+    super('{{ variant.variant }}');
+{% for argument in variant.factory_arguments %}    this.{{ argument.name }} = {{ argument.name }};
+{% endfor %}  }
+}
+{% endfor %}
+
+export class {{ name }} extends Error {
+  readonly variant: string;
+  readonly payload: {{ name }}Payload;
+  constructor(variant: string, payload: {{ name }}Payload) {
+    super(variant);
+    this.name = '{{ name }}';
+    this.variant = variant;
+    this.payload = payload;
+  }
+{% for variant in variants %}  static {{ variant.name }}({% for argument in variant.factory_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ name }} { return new {{ name }}('{{ variant.variant }}', {{ variant.payload_expr }}); }
+{% endfor %}}

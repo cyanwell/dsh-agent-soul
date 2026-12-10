@@ -1,0 +1,17 @@
+{{ doc }}export declare class {{ name }}Payload {
+  readonly tag: string;
+  constructor(tag: string);
+}
+{% for variant in variants %}
+export declare class {{ variant.payload_class }} extends {{ name }}Payload {
+{% for argument in variant.factory_arguments %}  readonly {{ argument.name }}: {{ argument.type_name }};
+{% endfor %}  constructor({% for argument in variant.factory_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %});
+}
+{% endfor %}
+
+export declare class {{ name }} extends Error {
+  readonly variant: string;
+  readonly payload: {{ name }}Payload;
+  constructor(variant: string, payload: {{ name }}Payload);
+{% for variant in variants %}  static {{ variant.name }}({% for argument in variant.factory_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ name }};
+{% endfor %}}

@@ -1,0 +1,8 @@
+extern "C" fn {{ free_fn }}(uniffi_handle: u64) {
+    {{ handles_fn }}().lock().expect("UniFFI callback handle map poisoned").free(uniffi_handle);
+}
+
+extern "C" fn {{ clone_fn }}(uniffi_handle: u64) -> u64 {
+    {{ handles_fn }}().lock().expect("UniFFI callback handle map poisoned").clone_handle(uniffi_handle)
+}
+

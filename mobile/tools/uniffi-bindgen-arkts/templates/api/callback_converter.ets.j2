@@ -1,0 +1,59 @@
+export function __arktsLower{{ type_name }}(value: {{ type_name }}): bigint {
+{% if has_handle_hooks %}  const uniffiHandle = (value as object as { uniffiHandle?: () => bigint }).uniffiHandle;
+  if (typeof uniffiHandle === 'function') {
+    return native.{{ clone_symbol }}(uniffiHandle.call(value));
+  }
+{% endif %}  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) {
+    throw new TypeError('{{ type_name }} implementations must be objects with callable methods.');
+  }
+{% for method in methods %}  if (typeof (value as object as { {{ method.name }}?: unknown }).{{ method.name }} !== 'function') {
+    throw new TypeError('{{ type_name }} is missing required method {{ method.name }}().');
+  }
+{% endfor %}
+{% for method in methods %}{% if method.can_snapshot_return %}  const __arktsSnapshot{{ loop.index0 }} = (() => {
+    const uniffiResult = {{ method.call_expr }};
+    return {{ method.lowered_return }};
+  })();
+  return native.{{ method.snapshot_register_function }}(__arktsSnapshot{{ loop.index0 }});
+{% else if method.can_snapshot_container_type %}  const __arktsContainerTypeSnapshotInputs{{ loop.index0 }}: Uint8Array[] = [];
+  const __arktsContainerTypeSnapshotOutputs{{ loop.index0 }}: Uint8Array[] = [];
+  for (const __arktsContainerTypeValue of [
+    { tag: 'Text' } as ContainerType,
+    { tag: 'Map' } as ContainerType,
+    { tag: 'List' } as ContainerType,
+    { tag: 'MovableList' } as ContainerType,
+    { tag: 'Tree' } as ContainerType,
+    { tag: 'Counter' } as ContainerType,
+  ]) {
+    const uniffiResult = (value as object as { {{ method.name }}: (value: ContainerType) => ContainerId }).{{ method.name }}(__arktsContainerTypeValue);
+    const __arktsLoweredContainerId{{ loop.index0 }} = {{ method.lowered_return }};
+    __arktsContainerTypeSnapshotInputs{{ loop.index0 }}.push(__arktsLowerContainerType(__arktsContainerTypeValue));
+    __arktsContainerTypeSnapshotOutputs{{ loop.index0 }}.push(__arktsLoweredContainerId{{ loop.index0 }});
+  }
+  return native.{{ method.snapshot_register_function }}(__arktsContainerTypeSnapshotInputs{{ loop.index0 }}, __arktsContainerTypeSnapshotOutputs{{ loop.index0 }});
+{% endif %}{% endfor %}
+  return native.uniffiRegisterCallback{{ type_name }}({
+{% for method in methods %}    {{ method.name }}: ({% for argument in method.ffi_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.ffi_return_type }} => {
+{% if method.can_snapshot_return %}      return __arktsSnapshot{{ loop.index0 }}.slice();
+{% else if method.can_snapshot_container_type %}{% for argument in method.ffi_arguments %}      const __arktsContainerTypeValue = __arktsLiftContainerType({{ argument.name }});
+{% endfor %}      if (__arktsContainerTypeValue.tag !== 'Unknown') {
+        const __arktsSnapshot = __arktsContainerTypeSnapshots{{ loop.index0 }}.get(__arktsContainerTypeValue.tag);
+        if (__arktsSnapshot !== undefined) {
+          return __arktsSnapshot.slice();
+        }
+      }
+      const uniffiResult = {{ method.call_expr }};
+      return {{ method.lowered_return }};
+{% else if method.has_return %}{% if method.is_async %}      return {{ method.call_expr }}.then((uniffiResult) => {{ method.lowered_return }});
+{% else %}      const uniffiResult = {{ method.call_expr }};
+      return {{ method.lowered_return }};
+{% endif %}{% else %}{% if method.is_async %}      return {{ method.call_expr }}.then(() => undefined);
+{% else %}      {{ method.call_expr }};
+{% endif %}{% endif %}    },
+{% endfor %}  });
+}
+
+{% if has_handle_hooks %}export function __arktsLift{{ type_name }}(handle: bigint): {{ type_name }} {
+  return {{ proxy_class_name }}.fromHandle(handle) as {{ type_name }};
+}
+{% endif %}

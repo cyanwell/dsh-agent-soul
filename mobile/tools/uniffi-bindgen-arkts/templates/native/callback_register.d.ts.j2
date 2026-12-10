@@ -1,0 +1,8 @@
+export declare function uniffiRegisterCallback{{ callback_type_name }}(callback: { {% for method in methods %}{{ method.name }}({% for argument in method.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.return_type }}{% if !loop.last %}; {% endif %}{% endfor %} }): bigint;
+{% for register in snapshot_registers %}
+{% if register.is_arg_map %}
+export declare function {{ register.function_name }}(inputs: Uint8Array[], outputs: Uint8Array[]): bigint;
+{% else %}
+export declare function {{ register.function_name }}(output: Uint8Array): bigint;
+{% endif %}
+{% endfor %}

@@ -6,9 +6,17 @@
 //!   cargo xtask check-16k [--apk]          检查 .so 的 LOAD 段对齐 ≥ 0x4000（--apk 查打包后的全部 .so）
 //!   cargo xtask sandbox                    主机上的 SANDBOX 判据测试全套（§7.2），并逐条核对设计点名的必过测试
 //!   cargo xtask kill-test [--rounds N]     真机：压力写账本时 am force-stop 杀进程，重启后体检 mo 必须是 ok（要先装 debug 包）
+//!   cargo xtask ios [--profile P]          只在 macOS：gate → 编 3 个 iOS 目标的静态库 → 模拟器两片 lipo 合并 →
+//!                                          生成 Swift 绑定 → XCFramework 放进 ios/SoulCore/Artifacts，soul_ffi.swift 放进 Generated/
+//!   cargo xtask ohos [--profile P]         鸿蒙 NEXT：要 OHOS_NDK_HOME。两个 ABI 编内核和 N-API 适配层 → 生成 ArkTS 包
+//!                                          → .so 剥离后放进 harmony/SoulCore/libs/<abi>/（见 ohos.rs）
+//!   cargo xtask ohos-host-test             不要鸿蒙 SDK：适配层编成 Node 插件，在 Node 里跑 ArkTS 绑定的往返用例
+//!   cargo xtask ohos-hap [--release]       要 OHOS_NDK_HOME 与 HVIGOR_HOME：hvigor 编未签名 HAP（先跑 ohos）
 //!
 //! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
 //! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
+
+mod ohos;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,9 +51,13 @@ fn main() -> ExitCode {
         Some("check-16k") => check_16k(args.iter().any(|a| a == "--apk")),
         Some("sandbox") => sandbox(),
         Some("kill-test") => kill_test(&args[1..]),
+        Some("ios") => ios(&args[1..]),
+        Some("ohos") => ohos::ohos(&args[1..]),
+        Some("ohos-host-test") => ohos::ohos_host_test(),
+        Some("ohos-hap") => ohos::ohos_hap(&args[1..]),
         _ => {
             eprintln!(
-                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N]>"
+                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N] | ios [--profile release|debug] | ohos [--profile release|debug] | ohos-host-test | ohos-hap [--release]>"
             );
             return ExitCode::from(2);
         }
@@ -260,6 +272,122 @@ fn android(args: &[String]) -> R {
     check_local_paths()?;
     bindings()?;
     check_16k(false)
+}
+
+// —— ios ——
+
+/// 真机 arm64、模拟器 arm64（Apple 芯片的 Mac）、模拟器 x86_64（Intel 的 Mac）。
+const IOS_DEVICE: &str = "aarch64-apple-ios";
+const IOS_SIMS: &[&str] = &["aarch64-apple-ios-sim", "x86_64-apple-ios"];
+
+fn ios_soulcore_dir() -> PathBuf {
+    mobile_root().join("ios").join("SoulCore")
+}
+
+fn cargo_target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| mobile_root().join("target"))
+}
+
+/// 只在 macOS 上跑：要 Xcode 的 lipo 和 xcodebuild。Windows 上的 iOS 构建与测试交给 CI（GitHub Actions macOS 运行器）。
+fn ios(args: &[String]) -> R {
+    if !cfg!(target_os = "macos") {
+        return Err("xtask ios 只能在 macOS 上跑（要 Xcode 的 lipo 和 xcodebuild）；Windows 上请走 CI".into());
+    }
+    let profile = args
+        .iter()
+        .position(|a| a == "--profile")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_else(|| "release".into());
+    gate()?;
+    let rev = git_rev();
+    // 和安卓一样把本机路径映射成中性路径；iOS 不需要 16KB 对齐参数
+    let remaps: Vec<String> = target_rustflags().into_iter().skip(2).collect();
+    let cflags = target_cflags();
+    for t in std::iter::once(IOS_DEVICE).chain(IOS_SIMS.iter().copied()) {
+        let mut cmd = cargo();
+        cmd.env("SOUL_GIT_REV", &rev)
+            .env("CARGO_ENCODED_RUSTFLAGS", remaps.join("\u{1f}"))
+            .env(format!("CFLAGS_{}", t.replace('-', "_")), &cflags)
+            .args(["build", "-p", "soul-ffi", "--lib", "--target", t]);
+        match profile.as_str() {
+            "release" => {
+                cmd.arg("--release");
+            }
+            "debug" => {}
+            other => {
+                cmd.args(["--profile", other]);
+            }
+        }
+        run(&mut cmd)?;
+    }
+    // cargo 的产物目录名就是 profile 名（release / debug / 自定义）
+    let prof_dir = profile.as_str();
+    let lib = |t: &str| cargo_target_dir().join(t).join(prof_dir).join("libsoul_ffi.a");
+    for t in std::iter::once(IOS_DEVICE).chain(IOS_SIMS.iter().copied()) {
+        if !lib(t).is_file() {
+            return Err(format!("没有产出 {}", lib(t).display()));
+        }
+    }
+
+    let work = cargo_target_dir().join("ios-xcframework-work");
+    if work.exists() {
+        fs::remove_dir_all(&work).map_err(|e| format!("清理 {} 失败：{e}", work.display()))?;
+    }
+    fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+
+    // 模拟器两片合成一个通用静态库（XCFramework 每个平台只能有一个库）
+    let sim = work.join("libsoul_ffi_sim.a");
+    let mut lipo = Command::new("lipo");
+    lipo.arg("-create");
+    for t in IOS_SIMS {
+        lipo.arg(lib(t));
+    }
+    run(lipo.arg("-output").arg(&sim))?;
+
+    // Swift 绑定：从这次构建的真机静态库里读元数据，保证 .a 和 .swift 出自同一次构建（checksum 才对得上）
+    let swift_out = work.join("swift");
+    run(cargo()
+        .args(["run", "--quiet", "-p", "uniffi-bindgen", "--", "generate", "--library"])
+        .arg(lib(IOS_DEVICE))
+        .args(["--language", "swift", "--no-format", "--out-dir"])
+        .arg(&swift_out))?;
+    let headers = work.join("Headers");
+    fs::create_dir_all(&headers).map_err(|e| e.to_string())?;
+    copy_file(&swift_out.join("soul_ffiFFI.h"), &headers.join("soul_ffiFFI.h"))?;
+    // Clang 模块名必须是 soul_ffiFFI（soul_ffi.swift 里 `import soul_ffiFFI`），XCFramework 里要叫 module.modulemap
+    copy_file(&swift_out.join("soul_ffiFFI.modulemap"), &headers.join("module.modulemap"))?;
+
+    let xcf = ios_soulcore_dir().join("Artifacts").join("SoulFFI.xcframework");
+    if xcf.exists() {
+        fs::remove_dir_all(&xcf).map_err(|e| format!("清理旧 XCFramework 失败：{e}"))?;
+    }
+    fs::create_dir_all(xcf.parent().expect("Artifacts 目录")).map_err(|e| e.to_string())?;
+    run(Command::new("xcodebuild")
+        .args(["-create-xcframework", "-library"])
+        .arg(lib(IOS_DEVICE))
+        .arg("-headers")
+        .arg(&headers)
+        .arg("-library")
+        .arg(&sim)
+        .arg("-headers")
+        .arg(&headers)
+        .arg("-output")
+        .arg(&xcf))?;
+
+    let gen_dir = ios_soulcore_dir().join("Sources").join("SoulCore").join("Generated");
+    if gen_dir.exists() {
+        fs::remove_dir_all(&gen_dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&gen_dir).map_err(|e| e.to_string())?;
+    copy_file(&swift_out.join("soul_ffi.swift"), &gen_dir.join("soul_ffi.swift"))?;
+    println!("已生成：{}", xcf.strip_prefix(mobile_root()).unwrap_or(&xcf).display());
+    println!("已生成：{}", gen_dir.join("soul_ffi.swift").strip_prefix(mobile_root()).unwrap_or(&gen_dir).display());
+    Ok(())
+}
+
+fn copy_file(from: &Path, to: &Path) -> R {
+    fs::copy(from, to).map(|_| ()).map_err(|e| format!("复制 {} → {} 失败：{e}", from.display(), to.display()))
 }
 
 fn cargo_home() -> Option<PathBuf> {

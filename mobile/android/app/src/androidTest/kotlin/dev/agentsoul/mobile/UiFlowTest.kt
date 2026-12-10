@@ -5,6 +5,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -22,10 +24,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.agentsoul.mobile.core.ModelSelection
 import dev.agentsoul.mobile.core.ProviderInput
+import dev.agentsoul.mobile.ui.desktop.DesktopLinkState
+import dev.agentsoul.mobile.ui.desktop.LinkMode
+import dev.agentsoul.mobile.ui.desktop.LinkStatus
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.FixMethodOrder
@@ -618,6 +624,56 @@ class UiFlowTest {
         assertTrue("B 里的消息不该是插话", rule.onAllNodes(hasText("实时插话", substring = true)).fetchSemanticsNodes().isEmpty())
     }
 
+    /**
+     * 对话页伴随灵境（D17）：默认收起的一条在；展开 / 收起会记住；点「全屏」弹出完整舞台（stage_slot），
+     * 关掉弹层后伴随条还在；「外观」里关掉开关，对话页就不显示。用完把偏好还原。
+     */
+    @Test
+    fun z_chatCompanionStageExpandFullscreen() {
+        ensureOnboarded()
+        val prefs = dev.agentsoul.mobile.ui.stage.StagePrefs.get(app)
+        val wasExpanded = prefs.state.value.companionExpanded
+        try {
+            prefs.setCompanionInChat(true)
+            prefs.setCompanionExpanded(false)
+            rule.onNodeWithTag("tab_chat").performClick()
+            waitTag("companion_stage")
+            waitTag("companion_mood")
+            assertTrue("默认是收起的一行", !exists("companion_expanded"))
+
+            // 展开成小舞台，偏好记住；再点收起
+            rule.onNodeWithTag("companion_toggle").performClick()
+            waitTag("companion_expanded")
+            rule.waitUntil(5_000) { prefs.state.value.companionExpanded }
+            rule.onNodeWithTag("companion_toggle").performClick()
+            rule.waitUntil(5_000) { !exists("companion_expanded") && !prefs.state.value.companionExpanded }
+
+            // 全屏：底部弹层里是完整的灵境舞台；关掉弹层后伴随条还在
+            rule.onNodeWithTag("companion_fullscreen").performClick()
+            waitTag("companion_sheet")
+            waitTag("stage_slot")
+            rule.onNodeWithTag("companion_sheet_close").performClick()
+            rule.waitUntil(15_000) { !exists("stage_slot") && !exists("companion_sheet") }
+            waitTag("companion_stage")
+            assertTrue("关掉全屏后伴随条的按钮还在", exists("companion_fullscreen"))
+
+            // 外观里关掉「对话页显示伴随灵境」：回到对话页就没有这一条
+            rule.onNodeWithTag("tab_settings").performClick()
+            waitTag("open_appearance")
+            rule.onNodeWithTag("open_appearance").performScrollTo().performClick()
+            waitTag("appearance_companion")
+            rule.onNodeWithTag("appearance_companion").performScrollTo().performClick()
+            rule.waitUntil(5_000) { !prefs.state.value.companionInChat }
+            rule.onNodeWithTag("sub_back").performClick()
+            rule.onNodeWithTag("tab_chat").performClick()
+            waitTag("chat_title")
+            assertTrue("开关关掉后对话页不显示伴随条", !exists("companion_stage"))
+        } finally {
+            prefs.setCompanionInChat(true)
+            prefs.setCompanionExpanded(wasExpanded)
+        }
+    }
+
     /** 记忆 → 体征（VitalsView）；灵魂机制里的换气设置能保存（§1.12）。用完恢复默认。 */
     @Test
     fun r_vitalsAndHuanqiSettings() {
@@ -714,6 +770,356 @@ class UiFlowTest {
             desk.close()
         }
     }
+
+    /**
+     * 反馈（UI-CONTRACT §1.14）：正文里混进一个假 key（带 test/FAKE/EXAMPLE 字样），生成预览后：
+     * 预览里看不到它、拦下凭据 ≥ 1、隐私门禁已核验、能打开提交页。不真的打开浏览器。
+     */
+    @Test
+    fun u_feedbackRedactedPreview() {
+        ensureOnboarded()
+        val fakeKey = "sk-test-FAKE-" + "0123456789abcdef" + "EXAMPLE"
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_feedback")
+        rule.onNodeWithTag("open_feedback").performScrollTo().performClick()
+        waitTag("feedback_page")
+        rule.onNodeWithTag("feedback_kind_BUG").performClick()
+        rule.onNodeWithTag("feedback_title").performTextInput("对话页偶尔卡住")
+        rule.onNodeWithTag("feedback_body").performTextInput("复现：发一句话就卡。我的配置里有 $fakeKey 这一行。")
+        rule.onNodeWithTag("feedback_preview").performClick()
+        waitTag("feedback_preview_card")
+        rule.waitUntil(15_000) { textOf("feedback_preview_title")?.startsWith("[Bug]") == true }
+        assertTrue("预览里不能出现假 key", textOf("feedback_preview_body")?.contains(fakeKey) == false)
+        val counts = rule.onAllNodes(hasText("拦下凭据", substring = true), useUnmergedTree = true).fetchSemanticsNodes()
+            .firstOrNull()?.config?.getOrNull(SemanticsProperties.Text)?.joinToString { it.text }
+        assertTrue("应该拦下至少 1 处凭据：$counts", counts != null && !counts.contains("拦下凭据 0 处"))
+        waitText("隐私门禁已核验")
+        waitTag("feedback_open")
+    }
+    /**
+     * 记忆同步（UI-CONTRACT §1.15）：页首写清「两边各是一个灵魂」；默认关闭；没连电脑时「先预览」是灰的、
+     * 给「去连接电脑」；没有预览时「确认同步」永远是灰的（账本只追加，必须先看预览再确认）。
+     */
+    @Test
+    fun v_memorySyncRequiresPreviewAndLink() {
+        ensureOnboarded()
+        runBlocking { runCatching { app.engineHolder.engine().linkUnpair() } }
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_memsync")
+        rule.onNodeWithTag("open_memsync").performScrollTo().performClick()
+        waitTag("memsync_page")
+        waitText("两边各是一个灵魂")
+        rule.waitUntil(15_000) { rule.onAllNodes(hasTestTag("memsync_mode_OFF")).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue("默认关闭", runBlocking { app.engineHolder.engine().memorySyncStatus().mode == dev.agentsoul.mobile.core.MemorySyncMode.OFF })
+        waitTag("memsync_open_link")
+        rule.onNodeWithTag("memsync_preview").assertIsNotEnabled()
+        rule.onNodeWithTag("memsync_run").assertIsNotEnabled()
+        try {
+            // 选了方向，没连电脑也照样不能预览、不能同步
+            rule.onNodeWithTag("memsync_mode_PULL").performClick()
+            rule.waitUntil(15_000) { runBlocking { app.engineHolder.engine().memorySyncStatus().mode == dev.agentsoul.mobile.core.MemorySyncMode.PULL } }
+            rule.onNodeWithTag("memsync_preview").assertIsNotEnabled()
+            rule.onNodeWithTag("memsync_run").assertIsNotEnabled()
+        } finally {
+            runBlocking { runCatching { app.engineHolder.engine().setMemorySyncMode(dev.agentsoul.mobile.core.MemorySyncMode.OFF) } }
+        }
+    }
+
+    /**
+     * 记忆同步端到端（UI-CONTRACT §1.15，协议 agent-soul-memsync/v1）。模拟电脑端照协议出页、收页、重算 hash：
+     * ① 两端默认都关：手机是 OFF；电脑端 accept=off 时预览报「电脑端没开」或没有要走的方向，什么都没写。
+     * ② 电脑端打开双向：先预览（条数、样例、跳过原因），这时手机账本和电脑都没写；确认后，电脑的事实、得进了手机账本，
+     *    标「来自 测试电脑（电脑端第 N 行）」；主导、带密钥、场景不在白名单的没进；手机自己写的事实推到了电脑，两端 hash 一致；
+     *    从电脑拉进来的不回传。
+     * ③ 电脑重装（实例 ID 和账本首行都变了）：报「电脑那边变了」，什么都没写 → 从头对一遍 → 只拉进新的那条，同样内容不重复。
+     */
+    @Test
+    fun w_memorySyncEndToEndWithMockDesktop() {
+        ensureOnboarded()
+        val desk = UiMockDesktop()
+        val mine = "手机上记下的事实：周五要去体检（${desk.tag}）"
+        val engine = { runBlocking { app.engineHolder.engine() } }
+        fun mode() = runBlocking { engine().memorySyncStatus().mode }
+        try {
+            runBlocking { assertEquals("手机端默认关闭", dev.agentsoul.mobile.core.MemorySyncMode.OFF, engine().memorySyncStatus().mode) }
+            pairMemSyncMock(desk)
+            // 手机本机写一条事实（要推给电脑的）
+            appendLocalFact(mine)
+
+            openMemSync()
+            assertTrue("模式是关时不能预览", !enabled("memsync_preview"))
+            assertTrue("没预览不能确认", !enabled("memsync_run"))
+
+            // ① 电脑端默认 off
+            rule.onNodeWithTag("memsync_mode_BOTH").performScrollTo().performClick()
+            rule.waitUntil(15_000) { mode() == dev.agentsoul.mobile.core.MemorySyncMode.BOTH }
+            rule.waitUntil(15_000) { enabled("memsync_preview") }
+            rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
+            rule.waitUntil(30_000) { exists("memsync_error") || exists("memsync_preview_card") }
+            if (exists("memsync_error")) {
+                assertTrue("应提示电脑端没开：${textOf("memsync_error")}", textOf("memsync_error")?.contains("电脑端没开") == true)
+                rule.onNodeWithText("知道了").performClick()
+                rule.waitUntil(15_000) { !exists("memsync_error") }
+            } else {
+                waitText("电脑端允许：关闭")
+                assertTrue("电脑端一个方向都没允许时不能确认", !enabled("memsync_run"))
+            }
+            assertTrue("电脑端关着时不能发出任何东西：${desk.memCalls}", desk.memCalls.none { it.startsWith("POST") })
+            assertTrue("电脑端关着时手机账本不能有同步进来的行", importedFrom(desk).isEmpty())
+
+            // ② 电脑端打开双向：先预览，什么都不写
+            desk.memAccept = "both"
+            rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
+            waitTag("memsync_preview_card", 30_000)
+            waitText("电脑端允许：双向")
+            waitText("电脑 → 手机：能拉进 2 条")
+            waitText("不在同步范围的 2 条")
+            waitText("里面像有密钥") // 电脑那边带密钥的第 4 行：只报跳过，不发原文
+            waitText("手机 → 电脑：能发出")
+            assertTrue("预览不能发出任何东西：${desk.memCalls}", desk.memCalls.none { it.startsWith("POST") })
+            assertTrue("预览不能写手机账本", importedFrom(desk).isEmpty())
+
+            // 确认同步
+            rule.onNodeWithTag("memsync_run").performScrollTo().assertIsEnabled().performClick()
+            waitTag("memsync_report", 30_000)
+            waitText("这次拉进 2 条")
+            val got = importedFrom(desk)
+            assertEquals("拉进来的应是电脑的第 1、3 行", setOf(desk.memRows[0].text, desk.memRows[2].text), got.map { it.text }.toSet())
+            assertEquals("电脑端原始行号", setOf("1", "3"), got.mapNotNull { it.legacyLine?.toString() }.toSet())
+            got.forEach { assertEquals("来源标记", "来自 ${desk.memLabel}", it.origin) }
+            val phoneId = runBlocking { engine().memorySyncStatus().instanceId }
+            assertTrue("手机自己写的事实应推到电脑：${desk.memReceived}", desk.memReceived.any { it.text == mine && it.type == "fact" && it.kind == "mobile" })
+            assertTrue("推来的都是这台手机的实例", desk.memReceived.all { it.instanceId == phoneId })
+            assertTrue("两端 canonical / hash 应一致，对不上的行：${desk.memHashMismatch}", desk.memHashMismatch.isEmpty())
+            assertTrue("从电脑拉进来的不能再推回去", desk.memReceived.none { r -> desk.memRows.any { it.text == r.text } })
+
+            // ③ 只拉；电脑重装了
+            rule.onNodeWithTag("memsync_mode_PULL").performScrollTo().performClick()
+            rule.waitUntil(15_000) { mode() == dev.agentsoul.mobile.core.MemorySyncMode.PULL }
+            val before = importedFrom(desk).size
+            desk.reinstall()
+            expectOriginChangedThenReset { assertEquals("电脑变了时什么都不能写", before, importedFrom(desk).size) }
+            previewAndConfirm()
+            waitText("这次拉进 1 条")
+            waitText("内容和已有的一样")
+            val after = importedFrom(desk)
+            assertEquals("从头对一遍只多出新的那一条", before + 1, after.size)
+            assertEquals("同样内容只留一条", 1, after.count { it.text == desk.memRows[2].text })
+            assertTrue("重装后电脑的新第一条应拉进来", after.any { it.text == desk.memRows[0].text && it.origin == "来自 ${desk.memLabel}" })
+
+            // 账本页上看得到来源标记
+            rule.onNodeWithTag("sub_back").performClick()
+            openMemory("tab_ledger")
+            waitText("来自 ${desk.memLabel}（电脑端第 1 行）")
+            waitText(desk.memRows[0].text)
+        } finally {
+            closeMemSyncMock(desk)
+        }
+    }
+
+    /**
+     * 记忆同步：电脑从备份还原（实例 ID 不变、账本换了）。按协议修订，导入来源带纪元
+     * （sync:<实例 ID>#<首行指纹前 12 位>），去重按 (来源, 行号)，跨纪元的真重复交给 DUP_CONTENT，
+     * 墨:<k> 只在同一纪元内改写。预期：报「电脑那边变了」，什么都没写；点「从头对一遍」之后——
+     * 行号相同、内容不同的行能拉进来；内容完全一样的走 DUP_CONTENT；新纪元里的 墨:1 不会指到旧纪元的行。
+     */
+    @Test
+    fun x_memorySyncSameInstanceReplacedLedger() {
+        ensureOnboarded()
+        // 实例 ID 和用例 w 的不同（全字母的十六进制），两个用例的来源互不相干
+        val desk = UiMockDesktop(instanceId = "abcd".repeat(8))
+        val tag = desk.tag
+        val oldRows = listOf(
+            UiMockDesktop.MemRow(1, "2026-12-08T09:00:00+08:00", "fact", "旧账本：每周一上午开晨会（$tag）"),
+            UiMockDesktop.MemRow(2, "2026-12-08T09:05:00+08:00", "fact", "旧账本：周报发到群里（$tag）"),
+            UiMockDesktop.MemRow(3, "2026-12-08T09:10:00+08:00", "gain", "旧账本的得：晨会缩短到十五分钟（$tag）", ref = "墨:1"),
+        )
+        val newRows = listOf(
+            // 行号相同、内容不同
+            UiMockDesktop.MemRow(1, "2026-12-09T09:00:00+08:00", "fact", "新账本：每周二下午开例会（$tag）"),
+            // 内容和旧账本第 2 行完全一样
+            oldRows[1],
+            // 行号相同、内容不同，引用新账本的第 1 行
+            UiMockDesktop.MemRow(3, "2026-12-09T09:10:00+08:00", "gain", "新账本的得：例会挪到了下午（$tag）", ref = "墨:1"),
+        )
+        desk.replaceLedger(oldRows)
+        desk.memAccept = "pull"
+        val engine = { runBlocking { app.engineHolder.engine() } }
+        try {
+            pairMemSyncMock(desk)
+            runBlocking { engine().setMemorySyncMode(dev.agentsoul.mobile.core.MemorySyncMode.PULL) }
+            openMemSync()
+
+            // 旧账本先同步一遍
+            previewAndConfirm()
+            waitText("这次拉进 3 条")
+            val a = importedFrom(desk)
+            assertEquals("旧账本三行都该拉进来：${a.map { it.text }}", oldRows.map { it.text }.toSet(), a.map { it.text }.toSet())
+            val oldRow1Local = a.first { it.text == oldRows[0].text }.rowId
+
+            // 电脑从备份还原：实例 ID 不变，账本换了
+            desk.replaceLedger(newRows)
+            expectOriginChangedThenReset { assertEquals("电脑变了时什么都不能写", 3, importedFrom(desk).size) }
+            previewAndConfirm()
+            waitText("这次拉进 2 条")
+            waitText("内容和已有的一样")
+            val b = importedFrom(desk)
+            assertEquals("行号相同、内容不同的两行应拉进来：${b.map { it.text }}", 5, b.size)
+            assertEquals(1, b.count { it.text == newRows[0].text })
+            assertEquals(1, b.count { it.text == newRows[2].text })
+            assertEquals("内容完全一样的只留一条（DUP_CONTENT）", 1, b.count { it.text == oldRows[1].text })
+            assertEquals("新纪元的原始行号", setOf("1", "3"), b.filter { it.text == newRows[0].text || it.text == newRows[2].text }.mapNotNull { it.legacyLine?.toString() }.toSet())
+            val newRow1Local = b.first { it.text == newRows[0].text }.rowId
+            val ref = b.first { it.text == newRows[2].text }.ledgerRef
+            assertTrue("新纪元的 墨:1 不能指到旧纪元的行（墨:$oldRow1Local）：$ref", ref != "墨:$oldRow1Local")
+            assertTrue("新纪元的 墨:1 要么改写成新纪元第 1 行（墨:$newRow1Local），要么为空：$ref", ref == null || ref == "墨:$newRow1Local")
+        } finally {
+            closeMemSyncMock(desk)
+        }
+    }
+
+    /**
+     * 记忆同步：推送时电脑认为这台手机的账本换了（契约 0ad51ce：手机端报 MEMSYNC_DESKTOP_EPOCH）。
+     * 弹「电脑认为这台手机变了」，提示到电脑上重置这台手机的同步纪元，**不给**「从头对一遍」；电脑没收到新内容。
+     * 电脑上重置纪元之后再同步，新内容推过去了，推过的旧内容不重复。
+     */
+    @Test
+    fun y_memorySyncDesktopEpochNeedsDesktopReset() {
+        ensureOnboarded()
+        val desk = UiMockDesktop(instanceId = "bcde".repeat(8))
+        val first = "手机上的第一条：周六去爬山（${desk.tag}）"
+        val second = "手机上的第二条：爬山带上雨衣（${desk.tag}）"
+        desk.memAccept = "push"
+        try {
+            pairMemSyncMock(desk)
+            runBlocking { app.engineHolder.engine().setMemorySyncMode(dev.agentsoul.mobile.core.MemorySyncMode.PUSH) }
+            appendLocalFact(first)
+            openMemSync()
+            previewAndConfirm()
+            rule.waitUntil(15_000) { desk.memReceived.any { it.text == first } }
+            val phoneId = runBlocking { app.engineHolder.engine().memorySyncStatus().instanceId }
+            assertTrue("推送过以后手机应有实例 ID：$phoneId", phoneId.length == 32)
+
+            // 电脑记下的这台手机的纪元对不上了；手机又写了一条
+            desk.forgePhoneEpoch(phoneId)
+            rule.onNodeWithTag("sub_back").performClick()
+            appendLocalFact(second)
+            openMemSync()
+            rule.waitUntil(15_000) { enabled("memsync_preview") }
+            rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
+            waitTag("memsync_preview_card", 30_000) // 预览不发送，电脑那边的纪元要到真推时才知道
+            rule.onNodeWithTag("memsync_run").performScrollTo().performClick()
+            waitTag("memsync_error", 30_000)
+            waitText("电脑认为这台手机变了")
+            waitTag("memsync_desktop_epoch_hint")
+            assertTrue("推送时电脑端拦下的，手机上的「从头对一遍」没用，不能给", !exists("memsync_reset_peer"))
+            assertTrue("电脑不能收到第二条", desk.memReceived.none { it.text == second })
+            rule.onNodeWithText("知道了").performClick()
+            rule.waitUntil(15_000) { !exists("memsync_error") }
+
+            // 用户在电脑上重置了这台手机的同步纪元
+            desk.resetEpoch(phoneId)
+            previewAndConfirm()
+            waitText("发出 1 条")
+            assertEquals("第二条推过去了", 1, desk.memReceived.count { it.text == second })
+            assertEquals("第一条不重复", 1, desk.memReceived.count { it.text == first })
+        } finally {
+            closeMemSyncMock(desk)
+        }
+    }
+
+    /** 记忆 → 账本，手机本机写一条事实，等写进去（输入框清空）。 */
+    private fun appendLocalFact(text: String) {
+        openMemory("tab_ledger")
+        waitTag("ledger_type")
+        rule.onNodeWithTag("ledger_type").performClick()
+        waitTag("ledger_type_fact")
+        rule.onNodeWithTag("ledger_type_fact").performClick()
+        rule.onNodeWithTag("ledger_text").performTextInput(text)
+        rule.onNodeWithTag("ledger_append").performClick()
+        rule.waitUntil(15_000) { inputOf("ledger_text").isNullOrEmpty() }
+    }
+
+    /**
+     * 配上模拟电脑，并让手机清掉记下的电脑记录（memorySyncResetPeer）。用例之间、同一台手机不清数据反复跑时，
+     * 都不会因为上一次留下的电脑记录报「电脑那边变了」。
+     */
+    private fun pairMemSyncMock(desk: UiMockDesktop) = runBlocking {
+        val e = app.engineHolder.engine()
+        runCatching { e.linkUnpair() }
+        e.memorySyncResetPeer()
+        val s = DesktopLinkState.api.pair(LinkMode.LAN, desk.address, desk.code)
+        DesktopLinkState.publish(s)
+        assertTrue("没配上：$s", s is LinkStatus.Paired)
+    }
+
+    /** 收尾：模式改回关、取消配对、关掉模拟电脑。 */
+    private fun closeMemSyncMock(desk: UiMockDesktop) {
+        runBlocking {
+            val e = app.engineHolder.engine()
+            runCatching { e.setMemorySyncMode(dev.agentsoul.mobile.core.MemorySyncMode.OFF) }
+            runCatching { e.linkUnpair() }
+        }
+        DesktopLinkState.publish(LinkStatus.Unpaired)
+        desk.close()
+    }
+
+    /** 在同步页上：先预览，等预览出来，再确认同步，等结果出来。 */
+    private fun previewAndConfirm() {
+        rule.waitUntil(15_000) { enabled("memsync_preview") }
+        rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
+        waitTag("memsync_preview_card", 30_000)
+        rule.onNodeWithTag("memsync_run").performScrollTo().assertIsEnabled().performClick()
+        waitTag("memsync_report", 30_000)
+    }
+
+    /**
+     * 电脑那边变了：预览（预览没发现的话，确认同步时也必须拦下）→ 弹「电脑那边变了」→ [checkNothingWritten] →
+     * 点「从头对一遍」→ 等手机清掉电脑实例和拉取游标。
+     */
+    private fun expectOriginChangedThenReset(checkNothingWritten: () -> Unit) {
+        rule.waitUntil(15_000) { enabled("memsync_preview") }
+        rule.onNodeWithTag("memsync_preview").performScrollTo().performClick()
+        rule.waitUntil(30_000) { exists("memsync_error") || exists("memsync_preview_card") }
+        if (!exists("memsync_error")) {
+            rule.onNodeWithTag("memsync_run").performScrollTo().performClick()
+            waitTag("memsync_error", 30_000)
+        }
+        waitText("电脑那边变了")
+        checkNothingWritten()
+        rule.onNodeWithTag("memsync_reset_peer").performClick()
+        rule.waitUntil(15_000) { !exists("memsync_error") }
+        rule.waitUntil(15_000) {
+            runBlocking { app.engineHolder.engine().memorySyncStatus().let { it.peerInstanceId == null && it.pullAfter == null } }
+        }
+    }
+
+    /** 设置 → 记忆同步，等状态读出来（方向按钮可点）。 */
+    private fun openMemSync() {
+        rule.onNodeWithTag("tab_settings").performClick()
+        waitTag("open_memsync")
+        rule.onNodeWithTag("open_memsync").performScrollTo().performClick()
+        waitTag("memsync_page")
+        rule.waitUntil(15_000) { enabled("memsync_mode_OFF") }
+    }
+
+    /** 手机账本里从这台模拟电脑同步进来的行（引擎直接查，翻完整本；按电脑名和这台的记号筛，不混进以前跑的）。 */
+    private fun importedFrom(desk: UiMockDesktop): List<dev.agentsoul.mobile.core.LedgerEntryView> = runBlocking {
+        val e = app.engineHolder.engine()
+        val out = ArrayList<dev.agentsoul.mobile.core.LedgerEntryView>()
+        var after = 0uL
+        while (true) {
+            val page = e.ledgerPage(dev.agentsoul.mobile.core.LedgerQuery(after, 500u)).entries
+            out += page.filter { it.imported && it.origin?.contains(desk.memLabel) == true && it.text.contains(desk.tag) }
+            if (page.size < 500) break
+            after = page.last().rowId
+        }
+        out
+    }
+
+    /** 有这个 tag、而且没被置灰。 */
+    private fun enabled(tag: String): Boolean =
+        rule.onAllNodes(hasTestTag(tag), useUnmergedTree = true).fetchSemanticsNodes().firstOrNull()?.config?.contains(SemanticsProperties.Disabled) == false
 
     /** 提示与语音：能进页面、改开关保存、再改回来。 */
     @Test

@@ -1,0 +1,21 @@
+[package]
+name = "{{ package_name }}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+# 适配层永远是独立 crate；生成在别的 cargo 工作区目录树里时也不能被当成它的成员
+[workspace]
+
+[lib]
+name = "{{ lib_name }}"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+napi-ohos = {{ napi_ohos_dependency }}
+napi-derive-ohos = "1"
+uniffi = "=0.33.0"

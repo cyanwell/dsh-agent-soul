@@ -1,0 +1,7 @@
+{{ doc }}export declare class {{ class_name }} {
+{% if has_primary_constructor %}  constructor({% for argument in primary_constructor_arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %});
+{% endif %}{% for constructor in alternate_constructors %}  static {{ constructor.name }}({% for argument in constructor.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ constructor.return_type }};
+{% endfor %}{% for method in methods %}  {{ method.name }}({% for argument in method.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.return_type }};
+{% endfor %}  destroy(): void;
+}
+export declare function __arktsClone{{ class_name }}(value: {{ class_name }}): bigint;
