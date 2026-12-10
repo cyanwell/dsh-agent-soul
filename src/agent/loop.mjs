@@ -43,6 +43,13 @@ import {
   getActiveToolLogClient,
   countLines,
 } from '../tools/digest-protocol.mjs';
+import { formatReflexTailSection } from '../memory/echo-kernel.mjs';
+import {
+  computeWorkingSetBreakdown,
+  shouldTriggerEpochCompaction,
+  extractPagedOutContract,
+  createPagedOutRegistry,
+} from '../memory/huanqi/working-set.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
 import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
 
@@ -1384,6 +1391,9 @@ export class AgentLoop {
     // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
     let cachedToolsKey = '';
     let cachedCanonicalSpecs = [];
+    // ★ v3.0 ECHO 统一神经记忆总线本回合追踪态（步骤 1 唤起并冻结整轮，回合结束回传微观适应度）
+    let frozenEchoKernelSection = null;
+    let turnEchoTraceId = null;
 
     try {
     while (steps < stepCap) {
@@ -1414,6 +1424,50 @@ export class AgentLoop {
       // ★ 实时 Steer 纠偏消费：每步开始前消费（见 applySteers）；上一步末尾才到的纠偏已落盘，这里一并提示
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
+
+      // ★ v3.0：ECHO 统一神经记忆总线（L0 脊髓反射 <5ms -> L1 四路 RRF+CRAG -> 避让热工作集，整轮冻结不破缓存）
+      if (steps === 1 && this.__echoKernel && typeof this.__echoKernel.recall === 'function') {
+        try {
+          const tailForEcho = this.store.recent(sessionId, 24);
+          let latestUserText = '';
+          const activePtrs = [];
+          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+            const f = tailForEcho[i];
+            if (!f) continue;
+            if (!latestUserText && f.type === FRAME.USER && f.text) {
+              latestUserText = String(f.text);
+            }
+            if (f.toolPtr) activePtrs.push(String(f.toolPtr));
+            if (f.seq != null) activePtrs.push(`v4log:${sessionId}#seq=${f.seq}`);
+          }
+          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
+            if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
+            const pagedOutPtrs = this.__pagedOutRegistry.list(sessionId);
+            const kRes = await Promise.resolve(this.__echoKernel.recall({
+              sessionId,
+              query: latestUserText,
+              stage: 'auto',
+              limit: 4,
+              activePtrs,
+              pagedOutPtrs,
+            })).catch(() => null);
+            if (kRes && kRes.ok) {
+              turnEchoTraceId = kRes.traceId || null;
+              if (kRes.trace) {
+                emit({
+                  kind: 'echo_trace',
+                  type: 'echo_trace',
+                  sessionId,
+                  step: steps,
+                  trace: kRes.trace,
+                });
+              }
+              const sec = formatReflexTailSection(kRes);
+              if (sec) frozenEchoKernelSection = sec;
+            }
+          }
+        } catch { /* ECHO 神经反射异常绝不阻断主对话 */ }
+      }
 
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
@@ -1595,6 +1649,7 @@ export class AgentLoop {
       //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        frozenEchoKernelSection,
         ...(Array.isArray(pluginTailSections) ? pluginTailSections : []),
         runtimeCtxSection,
         ...pendingTailNotes,
@@ -1694,23 +1749,28 @@ export class AgentLoop {
         && stepBudgetTokens < prevStepBudget
         && calibratedTotalTokens >= stepBudgetTokens;
 
-      // 双重防空压护栏：
-      //   1) 仅当历史帧本身有足够体量（>= max(4000, 15% 预算)）才触发水印压缩，绝不因系统前缀占高比例反复空压历史；
-      //   2) 同回合内自动水印压缩至少间隔 3 步或新增历史 >= 8000 tokens，杜绝连续每步狂刷换气；
+      // ★ 换气 v3.0 Stage 2 Cache-Aware 守门（仅在 Stage 1 步级无损遮蔽后仍超水位且预计净省值得击穿 KV Cache 时触发）
       const historySlotTokens = Number(prepared?.slotTokens?.history || 0) + Number(prepared?.slotTokens?.input || 0);
-      const minHistoryForAutoCompact = Math.min(Math.floor(stepBudgetTokens * 0.45), Math.max(4000, Math.floor(stepBudgetTokens * 0.15)));
-      const hasSubstantialHistory = historySlotTokens >= minHistoryForAutoCompact;
       const stepsSinceLastCompact = steps - lastAutoCompactStep;
       const historyGrowthSinceCompact = historySlotTokens - lastAutoCompactHistoryTokens;
-      const cooldownPassed = stepsSinceLastCompact >= 3 || historyGrowthSinceCompact >= 8000;
-      const allowWatermarkCompact = calibratedWatermark >= watermarkRatioCfg && hasSubstantialHistory && cooldownPassed;
+      const epochGate = shouldTriggerEpochCompaction({
+        calibratedWatermark,
+        watermarkThreshold: watermarkRatioCfg,
+        shrunkByModelSwitch,
+        historySlotTokens,
+        budgetTokens: stepBudgetTokens,
+        stepsSinceLastCompact,
+        historyGrowthSinceCompact,
+        compactRatio: compactRatioCfg,
+      });
 
       if (
         turnOpts?.autoCompact !== false
         && !readonlyEnabled()
-        && (allowWatermarkCompact || shrunkByModelSwitch)
+        && epochGate.allow
         && prepared.frames.length > keepTailCfg
       ) {
+        const preCompactFrames = Array.isArray(prepared.frames) ? prepared.frames.slice(0, Math.max(0, prepared.frames.length - keepTailCfg)) : [];
         const cRes = await compactNativeSessionAsync({
           store: this.store,
           sessionId,
@@ -1727,6 +1787,10 @@ export class AgentLoop {
         });
         if (cRes && cRes.ok && cRes.compacted) {
           asyncCompacted = cRes;
+          // 换气 × ECHO 双向契约：把本次换出到冷库的门牌记入 pagedOutRegistry，供后续 ECHO 精准冷库回页
+          if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
+          const pagedContract = extractPagedOutContract(preCompactFrames, sessionId);
+          this.__pagedOutRegistry.record(sessionId, pagedContract.pagedOutPtrs);
           if (!shrunkByModelSwitch) {
             lastAutoCompactStep = steps;
           }
@@ -2051,6 +2115,15 @@ export class AgentLoop {
         cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
+        stepMasked: prepared.stepMasked,
+        workingSet: computeWorkingSetBreakdown({
+          slotTokens: prepared.slotTokens,
+          totalTokens: prepared.totalTokens,
+          budgetTokens: prepared.budgetTokens,
+          foldedTools: prepared.foldedTools,
+          stepMasked: prepared.stepMasked,
+          cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
+        }),
         at: new Date().toISOString(),
       };
       this.__sessionEngineSnapshots.set(sessionId, {
@@ -2072,6 +2145,8 @@ export class AgentLoop {
         usage: usageTelemetry,
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
+        stepMasked: prepared.stepMasked,
+        workingSet: telemetryEvent.workingSet,
         updatedAt: telemetryEvent.at,
       });
       emit(telemetryEvent);
@@ -2475,6 +2550,24 @@ export class AgentLoop {
       }
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
+      // ★ v3.0：把本回合最终回复喂回 ECHO 神经总线，驱动微观适应度真实闭环（采纳晋升 L0 / 无视沉降 L2_dormant）
+      if (turnEchoTraceId && this.__echoKernel && typeof this.__echoKernel.observeOutcome === 'function') {
+        try {
+          const outcome = this.__echoKernel.observeOutcome({
+            traceId: turnEchoTraceId,
+            sessionId,
+            replyText: lastText || '',
+          });
+          if (outcome && Array.isArray(outcome.shifts) && outcome.shifts.length > 0) {
+            emit({
+              kind: 'echo_fitness_shift',
+              type: 'echo_fitness_shift',
+              sessionId,
+              shifts: outcome.shifts,
+            });
+          }
+        } catch { /* 反馈闭环异常绝不影响主回复返回 */ }
+      }
       turnSteps.push({
         title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
         status: 'done',

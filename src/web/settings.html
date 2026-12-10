@@ -11,7 +11,7 @@
 <style>
   .set-shell {
     display: grid;
-    grid-template-columns: 224px minmax(0, 1fr);
+    grid-template-columns: 242px minmax(0, 1fr);
     gap: 18px;
     align-items: start;
     padding-bottom: 92px;
@@ -39,6 +39,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 8px 11px;
     border-radius: 9px;
     color: var(--text-secondary, #b2bfd6);
@@ -46,6 +47,15 @@
     font-size: 12.5px;
     border: 1px solid transparent;
     transition: all .15s ease;
+  }
+  .set-nav a > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .set-nav a > span:last-child {
+    flex: none;
   }
   .set-nav a:hover, .set-nav a.active {
     color: var(--text-primary, #ffffff);
@@ -401,7 +411,10 @@
 
   @media (max-width: 920px) {
     .set-shell { grid-template-columns: 1fr; }
-    .set-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+    .set-nav { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
+    .set-nav .set-nav-title,
+    .set-nav .set-nav-sep { flex: 0 0 100%; }
+    .set-nav #groupNavLinks { display: contents; }
     .field-row { grid-template-columns: 1fr; gap: 6px; }
   }
 </style>
@@ -824,7 +837,9 @@ function normValue(f, v) {
       path: String(it.path || ''),
     })) : [];
   }
-  return v === null || v === undefined ? null : String(v);
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  return s === '' ? null : s;
 }
 
 function initText(f) {
@@ -1335,6 +1350,9 @@ function renderConfigForm(d) {
       card.appendChild(rowEl);
 
       const rec = { f, input: ctl.input, clear: ctl.clear || null, rowEl, errEl };
+      if (f.type !== 'secret' && f.key !== 'autonomy.hostMutationPolicy') {
+        f._base = normValue(f, readControlValue(rec));
+      }
       S.rows.push(rec);
       S.rowMap.set(f.key, rec);
 

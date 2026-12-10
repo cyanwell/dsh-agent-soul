@@ -2173,11 +2173,17 @@ function renderSummaryChecklist() {
   if (S.llmMode === 'later') {
     llmDesc = '已选稍后配置（本地离线记忆随时可用）';
   } else if (S.llmMode === 'local') {
-    llmOk = true;
-    llmDesc = `本地免 Key (${S.selectedProvider}) · ${modelName || '默认本地模型'}`;
-  } else if (S.llmSavedOk || S.llmHasExistingKey || $('fApiKey').value.trim() || $('fApiKeyRef').value.trim()) {
+    if (S.llmSavedOk) {
+      llmOk = true;
+      llmDesc = `本地免 Key 已保存 (${S.selectedProvider}) · ${modelName || '默认本地模型'}`;
+    } else {
+      llmDesc = `已选本地免 Key (${S.selectedProvider})，尚未保存或连通测试（请回第 2 步点“测试连通并保存”）`;
+    }
+  } else if (S.llmSavedOk || S.llmHasExistingKey) {
     llmOk = true;
     llmDesc = `${S.selectedProvider} · ${modelName || '已配置端点'}（凭据安全保管）`;
+  } else if ($('fApiKey').value.trim() || $('fApiKeyRef').value.trim()) {
+    llmDesc = '已填写凭据但尚未保存生效，请回第 2 步点「保存模型配置」';
   } else {
     llmDesc = '尚未填入 API Key，可回第 2 步补全或先体验离线功能';
   }
@@ -2190,10 +2196,15 @@ function renderSummaryChecklist() {
   const rerankTier = S.rerankerStatus && S.rerankerStatus.activeInstalledTier;
   const rerankNote = rerankTier && rerankTier !== 'off' ? ` · 精排 ${rerankTier} 已就绪` : '';
   const idxDesc = (idxRunning
-    ? '正在后台同步建立索引中…'
+    ? '正在后台同步建立索引中（完成后自动转绿）…'
     : (idxReady
       ? `已就绪 · 库体积 ${formatBytes(S.indexStatus.dbBytes || 0)}${words > 0 ? ` · ${formatNum(words)} 词条` : ''}`
       : '尚未建立，随时可回第 3 步或记忆页一键构建')) + rerankNote;
+
+  const archOk = Boolean(S.v3ArchStatus && S.v3ArchStatus.ok);
+  const archDesc = archOk
+    ? 'ECHO 反射弧四路检索 + 换气 3 步无损指针在线（Darwin 判官默认手动触发）'
+    : '未能连上 Core v3 引擎状态接口，请确认本地 Core 正在运行';
 
   const hostCount = S.selectedHosts.size;
   const capDesc = `已选 ${hostCount} 个宿主 · 提醒${S.notifyEnabled ? '开' : '关'} · 自主${S.autonomyEnabled ? '开' : '关'}`;
@@ -2202,6 +2213,7 @@ function renderSummaryChecklist() {
     { ok: true, title: '视觉主题', desc: `${themeName}（${themeScheme}模式）`, goto: 1, btn: '更换' },
     { ok: llmOk, title: 'AI 大模型', desc: llmDesc, goto: 2, btn: '配置' },
     { ok: idxReady, title: 'ECHO 记忆索引', desc: idxDesc, goto: 3, btn: idxReady ? '查看' : '去建库' },
+    { ok: archOk, title: 'v3.0 记忆与换气引擎', desc: archDesc, goto: 3, btn: '检查' },
     { ok: true, title: '宿主与扩展能力', desc: capDesc, goto: 4, btn: '调整' },
   ];
 
@@ -2353,7 +2365,7 @@ async function boot() {
   await themeEngine.init().catch(() => {});
   renderFeaturedThemes();
 
-  const [st, provRes, harRes, idxRes, authRes, notifyRes, cfgRes, abRes] = await Promise.all([
+  const [st, provRes, harRes, idxRes, authRes, notifyRes, cfgRes, abRes, archRes] = await Promise.all([
     apiGet('/api/setup/status').catch(() => null),
     apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
     apiGet('/api/harnesses').catch(() => ({ harnesses: [] })),
@@ -2362,6 +2374,7 @@ async function boot() {
     apiGet('/api/notify/config').catch(() => null),
     apiGet('/api/config').catch(() => null),
     apiGet('/api/aurabot/status').catch(() => null),
+    apiGet('/api/v3/architecture/status').catch(() => null),
   ]);
 
   S.setupStatus = st;
@@ -2370,6 +2383,7 @@ async function boot() {
   S.indexStatus = idxRes;
   if (authRes && authRes.ok !== false) S.authorityView = authRes;
   S.aurabotStatus = abRes;
+  S.v3ArchStatus = archRes;
 
   // Step 2 回填已有模型配置（不含密钥明文）
   if (st && st.llm && st.llm.configured) {

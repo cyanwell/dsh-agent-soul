@@ -2324,6 +2324,11 @@ impl AgentSoulApp {
                         self.api.fetch_echo_sentinel(false);
                         self.api.fetch_storage_health();
                     }
+                    EchoSubTab::Observatory => {
+                        self.panels.echo_v3.loaded = true;
+                        self.panels.echo_v3.loading = true;
+                        self.api.fetch_echo_v3_observatory();
+                    }
                     EchoSubTab::Diary => {
                         self.api.fetch_diary_list();
                     }
@@ -3401,6 +3406,54 @@ impl AgentSoulApp {
                     }
                     if should_refresh {
                         self.api.fetch_reranker_status(false);
+                    }
+                }
+                ApiEvent::EchoV3ObservatorySnapshot(res) => {
+                    self.panels.echo_v3.loading = false;
+                    match res {
+                        Ok(v) => {
+                            self.panels.echo_v3.snapshot = Some(v);
+                            self.panels.echo_v3.last_error = None;
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.last_error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::EchoV3Recall(res) => {
+                    self.panels.echo_v3.recall_busy = false;
+                    match res {
+                        Ok(v) => {
+                            self.panels.echo_v3.recall_result = Some(v);
+                            self.panels.echo_v3.last_error = None;
+                            self.api.fetch_echo_v3_observatory();
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.last_error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::EchoV3Action(res) => {
+                    self.panels.echo_v3.action_busy = false;
+                    match res {
+                        Ok(v) => {
+                            let ok = v.get("ok").and_then(|b| b.as_bool()).unwrap_or(true);
+                            let msg = if let Some(err) = v.get("error").and_then(|s| s.as_str()) {
+                                err.to_string()
+                            } else if v.get("promoted").and_then(|b| b.as_bool()) == Some(true) {
+                                let delta = v.get("objectiveDelta").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                                format!("Darwin-ECHO 进化晋级成功！Objective Δ=+{delta:.2}")
+                            } else {
+                                "ECHO v3 操作已生效".to_string()
+                            };
+                            self.panels.echo_v3.action_message = Some(msg.clone());
+                            self.show_toast(msg, ok);
+                            self.api.fetch_echo_v3_observatory();
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.last_error = Some(e.clone());
+                            self.show_toast(format!("ECHO v3 操作失败：{e}"), false);
+                        }
                     }
                 }
             }

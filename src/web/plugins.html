@@ -93,10 +93,12 @@
     justify-content: center;
     min-width: 18px;
     height: 18px;
-    padding: 0 5px;
+    padding: 0 7px;
     border-radius: 999px;
     font-family: var(--font-mono);
     font-size: 11px;
+    white-space: nowrap;
+    flex-shrink: 0;
     background: rgba(118, 169, 250, 0.16);
     color: var(--accent-ice);
   }
@@ -1290,9 +1292,17 @@
         const broken = rawSt === 'circuit-open' || rawSt === 'unhealthy' || rawSt === 'down';
         const stLabel = neverProbed ? '待探测' : (healthy ? '双核健康' : (broken ? '熔断/离线' : rawSt));
 
+        const stBadgeMap = {
+          degraded: '降级',
+          'circuit-open': '熔断',
+          unhealthy: '异常',
+          down: '离线',
+          standby: '待命',
+          unknown: '未知',
+        };
         kpiDc.textContent = stLabel;
         kpiDc.className = 'kpi-num ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? 'ice' : 'warn')));
-        badgeDc.textContent = healthy ? 'OK' : (neverProbed ? '待测' : rawSt.slice(0, 6));
+        badgeDc.textContent = healthy ? 'OK' : (neverProbed ? '待测' : (stBadgeMap[rawSt] || rawSt));
 
         dshNode.className = 'core-node ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? '' : 'warn')));
         dshPill.className = 'as-pill ' + (healthy ? 'ok' : (broken ? 'bad' : (neverProbed ? 'installed' : 'warn')));

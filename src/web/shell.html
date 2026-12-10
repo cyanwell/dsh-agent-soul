@@ -325,6 +325,13 @@
     background: color-mix(in srgb, var(--accent-violet, #A78BFA) 10%, var(--bg-surface-strong));
     color: var(--text-primary, #ddd6fe);
   }
+  .notice-card.huanqi {
+    border-color: var(--border-glow, rgba(110, 231, 183, 0.34));
+    background: color-mix(in srgb, var(--accent-mint, #6ee7b7) 8%, var(--bg-surface-strong));
+    color: var(--text-primary, #e2fdf4);
+    padding: 8px 13px;
+    font-size: 12px;
+  }
   .notice-card-body {
     flex: 1;
     min-width: 200px;
@@ -519,6 +526,41 @@
     word-break: break-all;
     max-height: 260px;
   }
+  .tool-ptr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    border: 1px solid rgba(138, 196, 255, 0.34);
+    background: rgba(138, 196, 255, 0.12);
+    color: var(--accent-cyan, #93c5fd);
+    white-space: nowrap;
+  }
+  .tool-ptr-btn {
+    margin-left: auto;
+    padding: 2px 9px;
+    border-radius: 6px;
+    border: 1px solid rgba(110, 231, 183, 0.36);
+    background: rgba(110, 231, 183, 0.12);
+    color: var(--accent-mint, #6ee7b7);
+    font-size: 11px;
+    cursor: pointer;
+    flex: none;
+  }
+  .tool-ptr-btn:hover { background: rgba(110, 231, 183, 0.22); }
+  .tool-ptr-btn:disabled { opacity: 0.55; cursor: default; }
+  .tool-ptr-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    border-top: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.14));
+    font-size: 11px;
+    color: var(--text-muted, #8c9bb8);
+  }
 
   /* Markdown 排版 */
   .md-body p { margin: 0 0 8px; }
@@ -670,11 +712,13 @@
   .lung-nums strong { color: var(--text-primary); font-weight: 600; }
   .lung-track {
     position: relative;
-    height: 7px;
+    height: 8px;
     border-radius: 999px;
     background: var(--bg-input, rgba(148, 179, 255, 0.12));
     border: 1px solid var(--border-subtle);
     overflow: visible;
+    display: flex;
+    align-items: stretch;
   }
   .lung-fill {
     height: 100%;
@@ -683,6 +727,40 @@
     transition: width .35s var(--ease-out, cubic-bezier(.16,1,.3,1)), background .25s ease;
     background: linear-gradient(90deg, #3DD9B3, #60A5FA);
   }
+  .lung-seg {
+    height: 100%;
+    transition: width .32s var(--ease-out, cubic-bezier(.16,1,.3,1));
+  }
+  .lung-seg-prefix {
+    background: linear-gradient(90deg, #38BDF8, #60A5FA);
+    border-radius: 999px 0 0 999px;
+  }
+  .lung-seg-hot {
+    background: linear-gradient(90deg, var(--status-ok, #3DD9B3), #34D399);
+  }
+  .lung-strip.lv-warn .lung-seg-hot { background: linear-gradient(90deg, #F5B841, #FBBF24); }
+  .lung-strip.lv-alert .lung-seg-hot { background: linear-gradient(90deg, #F59E0B, #F97316); }
+  .lung-strip.lv-emergency .lung-seg-hot { background: linear-gradient(90deg, #F97316, var(--status-bad, #EF4444)); }
+  .lung-seg-warm {
+    background: linear-gradient(90deg, #A78BFA, #C084FC);
+    border-radius: 0 999px 999px 0;
+  }
+  .lung-vm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+    color: var(--text-secondary);
+  }
+  .lung-vm-pill.shield-strong { color: var(--status-ok, #3DD9B3); border-color: color-mix(in srgb, var(--status-ok, #3DD9B3) 42%, transparent); }
+  .lung-vm-pill.shield-fair { color: var(--status-warn, #F5B841); border-color: color-mix(in srgb, var(--status-warn, #F5B841) 42%, transparent); }
+  .lung-vm-pill.shield-broken { color: var(--status-bad, #F87171); border-color: color-mix(in srgb, var(--status-bad, #F87171) 42%, transparent); }
+  .lung-vm-pill.ptr-saved { color: var(--accent-violet, #A78BFA); border-color: color-mix(in srgb, var(--accent-violet, #A78BFA) 38%, transparent); }
   .lung-strip.lv-ok .lung-fill { background: linear-gradient(90deg, var(--status-ok, #3DD9B3), var(--accent-ice, #60A5FA)); }
   .lung-strip.lv-warn .lung-fill { background: linear-gradient(90deg, #F5B841, #FBBF24); }
   .lung-strip.lv-alert .lung-fill { background: linear-gradient(90deg, #F59E0B, #F97316); }
@@ -791,7 +869,8 @@
     color: var(--text-primary, #eef3ff);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     text-align: right;
-    word-break: break-all;
+    overflow-wrap: anywhere;
+    word-break: keep-all;
   }
   .unit-tag {
     display: inline-block;
@@ -1027,6 +1106,8 @@
                 <span class="lung-dot" id="lungDot"></span>
                 <span>肺活量 · 上下文水位</span>
                 <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
+                <span class="lung-vm-pill" id="lungCacheShield" style="display:none" title="Prompt KV Cache 前缀命中护盾">⚡ Cache —</span>
+                <span class="lung-vm-pill ptr-saved" id="lungPtrSaved" style="display:none" title="换气 v3 步级/回合无损指针遮蔽已节省上下文">🔖 省 0 tok</span>
               </span>
               <span class="lung-nums">
                 <strong id="lungTokens">— / — tok</strong>
@@ -1035,7 +1116,10 @@
               </span>
             </div>
             <div class="lung-track" id="lungTrack">
-              <div class="lung-fill" id="lungFill" style="width:0%"></div>
+              <div class="lung-seg lung-seg-prefix" id="lungSegPrefix" style="width:0%" title="静态前缀 · KV Cache 锁定底座"></div>
+              <div class="lung-seg lung-seg-hot" id="lungSegHot" style="width:0%" title="热工作集 · 最近 3 步完整上下文"></div>
+              <div class="lung-seg lung-seg-warm" id="lungSegWarm" style="width:0%" title="温指针骨架 · 步级/回合无损折卷胶囊"></div>
+              <div class="lung-fill" id="lungFill" style="width:0%;display:none"></div>
               <span class="lung-tick tk-warn" id="lungTickWarn" style="left:45%" title="温和预警线 warn (45%)"></span>
               <span class="lung-tick tk-alert" id="lungTickAlert" style="left:60%" title="警示水位线 alert (60%)"></span>
               <span class="lung-tick tk-compact" id="lungTickCompact" style="left:72%" title="自动压缩线 compact (72%)"></span>
@@ -1059,7 +1143,7 @@
             </div>
             <span id="composerHint">模型状态检测中…</span>
           </div>
-          <span id="composerState">SSE /api/turn · 实时流式</span>
+          <span id="composerState" style="white-space:nowrap;flex:none">SSE /api/turn · 实时流式</span>
         </div>
       </div>
     </div>
@@ -1286,6 +1370,54 @@ function renderContextVitals(v) {
   $('lungPct').textContent = pct.toFixed(1) + '%';
   $('lungFrames').textContent = formatNum(v.frameCount || 0) + ' 帧';
   $('lungFill').style.width = barPct.toFixed(2) + '%';
+
+  // ★ 换气 v3.0 三段色虚拟内存分解（静态前缀 Cache 锁定 / 热工作集 / 温指针骨架）+ 护盾与省流胶囊
+  const ws = v.workingSet && v.workingSet.layers ? v.workingSet : null;
+  const segPrefix = $('lungSegPrefix');
+  const segHot = $('lungSegHot');
+  const segWarm = $('lungSegWarm');
+  if (segPrefix && segHot && segWarm) {
+    if (ws) {
+      const pPct = Math.max(0, Math.min(100, Number(ws.layers.prefixRatio || 0) * 100));
+      const hPct = Math.max(0, Math.min(100 - pPct, Number(ws.layers.hotRatio || 0) * 100));
+      const wPct = Math.max(0, Math.min(100 - pPct - hPct, Number(ws.layers.warmRatio || 0) * 100));
+      segPrefix.style.width = pPct.toFixed(2) + '%';
+      segHot.style.width = hPct.toFixed(2) + '%';
+      segWarm.style.width = wPct.toFixed(2) + '%';
+      segPrefix.title = '静态前缀 (Cache 锁定): ' + fmtCompactTokens(ws.layers.prefixLockedTokens || 0) + ' tok';
+      segHot.title = '热工作集 (近 3 步原文): ' + fmtCompactTokens(ws.layers.hotWorkingTokens || 0) + ' tok';
+      segWarm.title = '温指针骨架 (无损门牌): ' + fmtCompactTokens(ws.layers.warmPointerTokens || 0) + ' tok';
+    } else {
+      const pPct = budget > 0 ? Math.min(100, Math.max(0, ((v.systemPrefixTokens || 0) / budget) * 100)) : 0;
+      const hPct = Math.max(0, Math.min(100 - pPct, barPct - pPct));
+      segPrefix.style.width = pPct.toFixed(2) + '%';
+      segHot.style.width = hPct.toFixed(2) + '%';
+      segWarm.style.width = '0%';
+    }
+  }
+  const shieldEl = $('lungCacheShield');
+  if (shieldEl) {
+    const hit = ws && ws.cacheShield && ws.cacheShield.hitRatio !== null ? Number(ws.cacheShield.hitRatio) : (v.cacheHitRatio != null ? Number(v.cacheHitRatio) : null);
+    if (hit !== null && Number.isFinite(hit)) {
+      const st = hit >= 0.80 ? 'shield-strong' : (hit >= 0.55 ? 'shield-fair' : 'shield-broken');
+      shieldEl.className = 'lung-vm-pill ' + st;
+      shieldEl.textContent = '⚡ Cache ' + Math.round(hit * 100) + '%';
+      shieldEl.style.display = 'inline-flex';
+    } else {
+      shieldEl.style.display = 'none';
+    }
+  }
+  const ptrEl = $('lungPtrSaved');
+  if (ptrEl) {
+    const savedTok = Number((ws && ws.pointers && ws.pointers.savedTokens) || (v.stepMasked && v.stepMasked.savedTokens) || 0);
+    const stepCnt = Number((ws && ws.pointers && ws.pointers.stepMaskedCount) || (v.stepMasked && v.stepMasked.count) || 0);
+    if (savedTok > 0 || stepCnt > 0) {
+      ptrEl.textContent = '🔖 指针省 ' + fmtCompactTokens(savedTok) + (stepCnt > 0 ? (' · ' + stepCnt + ' 步') : '');
+      ptrEl.style.display = 'inline-flex';
+    } else {
+      ptrEl.style.display = 'none';
+    }
+  }
 
   const tipParts = [
     '当前上下文 ' + formatNum(used) + ' tok / 有效预算 ' + formatNum(budget) + ' tok (' + pct.toFixed(1) + '%)',
@@ -1859,7 +1991,27 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
   };
 }
 
-function appendToolCard(kind, title, payload) {
+function detectLosslessPointer(payload, meta = {}) {
+  const text = String(payload || '');
+  const v4m = text.match(/v4log:[^\s\]"'`]+#seq=\d+/);
+  const seqm = text.match(/#seq=(\d+)/);
+  const ptr = (meta && meta.toolPtr) || (v4m ? v4m[0] : '') || '';
+  const callId = (meta && (meta.callId || meta.outputRef)) || '';
+  const isPointer = Boolean(
+    (meta && meta.folded)
+    || ptr
+    || /\[(?:TOOL_REF|STEP_MASK|TOOL_SUPERSEDED)\b/.test(text)
+    || (meta && Number(meta.fullLength) > text.length + 120)
+  );
+  return {
+    isPointer,
+    ptr,
+    callId,
+    seq: seqm ? seqm[1] : (meta && meta.seq ? String(meta.seq) : ''),
+  };
+}
+
+function appendToolCard(kind, title, payload, meta = {}) {
   const row = document.createElement('div');
   row.className = 'msg-row tool';
   const det = document.createElement('details');
@@ -1873,13 +2025,136 @@ function appendToolCard(kind, title, payload) {
   label.textContent = title || 'tool';
   sum.appendChild(pill);
   sum.appendChild(label);
+
+  const rawPreview = String(payload || '');
+  const ptrInfo = kind === 'tool_result' ? detectLosslessPointer(rawPreview, meta) : { isPointer: false };
   const pre = document.createElement('pre');
-  pre.textContent = String(payload || '').slice(0, 3000);
+  pre.textContent = rawPreview.slice(0, 3000);
+
+  if (kind === 'tool_result' && (ptrInfo.isPointer || ptrInfo.callId)) {
+    if (ptrInfo.isPointer) {
+      const badge = document.createElement('span');
+      badge.className = 'tool-ptr-pill';
+      badge.textContent = ptrInfo.seq ? ('无损指针 #seq=' + ptrInfo.seq) : '无损指针';
+      sum.appendChild(badge);
+    }
+    if (ptrInfo.callId || ptrInfo.ptr) {
+      let loadedFull = null;
+      let showingFull = false;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tool-ptr-btn';
+      btn.textContent = ptrInfo.isPointer ? '无损回页' : '完整输出';
+      const metaBar = document.createElement('div');
+      metaBar.className = 'tool-ptr-meta';
+      metaBar.style.display = 'none';
+
+      btn.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (loadedFull !== null) {
+          showingFull = !showingFull;
+          det.open = true;
+          pre.textContent = showingFull ? loadedFull.text : rawPreview.slice(0, 3000);
+          btn.textContent = showingFull ? '恢复折叠' : (ptrInfo.isPointer ? '无损回页' : '完整输出');
+          metaBar.style.display = showingFull ? 'flex' : 'none';
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = '回页中…';
+        try {
+          let fullText = '';
+          let sourceLabel = '';
+          let fullChars = 0;
+          if (S.sid && ptrInfo.callId) {
+            const j = await apiGet('/api/sessions/' + encodeURIComponent(S.sid) + '/tool-outputs/' + encodeURIComponent(ptrInfo.callId));
+            if (j && j.ok) {
+              fullText = String(j.output ?? j.content ?? '');
+              sourceLabel = String(j.source || 'tool-store');
+              fullChars = Number(j.fullLength || fullText.length);
+            }
+          }
+          if (!fullText && ptrInfo.ptr) {
+            const eo = await apiGet('/api/echo/open?ptr=' + encodeURIComponent(ptrInfo.ptr));
+            if (eo && eo.ok) {
+              fullText = String(eo.text || eo.content || (eo.frame && eo.frame.content) || JSON.stringify(eo, null, 2));
+              sourceLabel = 'echo-open';
+              fullChars = fullText.length;
+            }
+          }
+          if (!fullText) throw new Error('未能取回无损原文（分卷可能已归档或清理）');
+          loadedFull = { text: fullText, sourceLabel, fullChars };
+          showingFull = true;
+          det.open = true;
+          pre.textContent = fullText;
+          btn.textContent = '恢复折叠';
+          metaBar.innerHTML = '';
+          const info = document.createElement('span');
+          info.textContent = '已无损回页 · ' + fullChars + ' 字符 · 来源 ' + sourceLabel;
+          const cpBtn = document.createElement('button');
+          cpBtn.type = 'button';
+          cpBtn.className = 'tool-ptr-btn';
+          cpBtn.style.marginLeft = '0';
+          cpBtn.textContent = '复制全文';
+          cpBtn.addEventListener('click', () => {
+            navigator.clipboard?.writeText(fullText).then(() => toast('已复制完整工具输出', 'ok')).catch(() => {});
+          });
+          metaBar.appendChild(info);
+          metaBar.appendChild(cpBtn);
+          metaBar.style.display = 'flex';
+        } catch (err) {
+          toast('无损回页失败：' + ((err && err.message) || err), 'warn');
+          btn.textContent = ptrInfo.isPointer ? '无损回页' : '完整输出';
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      sum.appendChild(btn);
+      det.appendChild(sum);
+      det.appendChild(metaBar);
+      det.appendChild(pre);
+      row.appendChild(det);
+      $('msgsView').appendChild(row);
+      scrollMsgsBottom();
+      return;
+    }
+  }
+
   det.appendChild(sum);
   det.appendChild(pre);
   row.appendChild(det);
   $('msgsView').appendChild(row);
   scrollMsgsBottom();
+}
+
+function upsertHuanqiNotice(detailText, savedTokens = 0) {
+  const view = $('msgsView');
+  if (!view) return;
+  const text = String(detailText || '上下文已完成自动换气整理').trim();
+  // 在当前回合尾部（最近 6 个节点、未跨过用户消息）合并连续换气提示，彻底杜绝刷屏
+  const children = Array.from(view.children);
+  for (let i = children.length - 1; i >= Math.max(0, children.length - 6); i -= 1) {
+    const el = children[i];
+    if (el.classList.contains('user')) break;
+    if (el.dataset && el.dataset.huanqiNotice === '1') {
+      const nextCount = (Number(el.dataset.huanqiCount || 1) || 1) + 1;
+      const totalSaved = (Number(el.dataset.huanqiSaved || 0) || 0) + Math.max(0, Number(savedTokens) || 0);
+      el.dataset.huanqiCount = String(nextCount);
+      el.dataset.huanqiSaved = String(totalSaved);
+      const body = el.querySelector('.notice-card-body');
+      if (body) {
+        const savedNote = totalSaved > 0 ? (' · 累计省约 ' + totalSaved + ' tok') : '';
+        body.textContent = '🫧 上下文换气整理 (×' + nextCount + ')：' + text + savedNote;
+      }
+      return;
+    }
+  }
+  const savedNum = Math.max(0, Number(savedTokens) || 0);
+  const savedNote = savedNum > 0 ? (' · 省约 ' + savedNum + ' tok') : '';
+  const row = appendNoticeCard('🫧 上下文换气整理：' + text + savedNote, 'huanqi');
+  row.dataset.huanqiNotice = '1';
+  row.dataset.huanqiCount = '1';
+  row.dataset.huanqiSaved = String(savedNum);
 }
 
 function appendErrMsg(msg) {
@@ -1974,7 +2249,13 @@ async function openSession(id) {
         S.traces.push({ kind: 'tool', name: f.name || 'tool', text: JSON.stringify(f.args || {}), when: stamp(f) });
       } else if (f.type === 'tool_result') {
         const c = String(f.content || '').slice(0, 2000);
-        appendToolCard('tool_result', f.name || '返回', c);
+        appendToolCard('tool_result', f.name || '返回', c, {
+          callId: f.callId || '',
+          toolPtr: f.toolPtr || '',
+          folded: Boolean(f.folded),
+          fullLength: f.fullLength || 0,
+          seq: f.seq || '',
+        });
         S.traces.push({ kind: 'res', name: f.name || '返回', text: c.slice(0, 180), when: stamp(f) });
       } else if (f.type === 'error') {
         appendErrMsg(f.message || '回合错误');
@@ -2127,7 +2408,13 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             pushTrace('tool', label, JSON.stringify(o.args || {}));
           } else if (o.kind === 'tool_result') {
             const label = (o.name || '返回') + (o.parallel ? ' · 并行' : '');
-            appendToolCard('tool_result', label, o.content || '');
+            appendToolCard('tool_result', label, o.content || '', {
+              callId: o.callId || o.outputRef || '',
+              toolPtr: o.toolPtr || '',
+              folded: Boolean(o.folded || o.truncated),
+              fullLength: o.fullLength || 0,
+              seq: o.seq || '',
+            });
             pushTrace('res', label, String(o.content || '').slice(0, 180));
           } else if (o.kind === 'step_limit') {
             appendContinueCard(o);
@@ -2142,7 +2429,12 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
             updateDejavuPill(merged.count, merged.preview);
             pushTrace('res', '既视感命中 ×' + merged.count, previewText || 'DejaVu 已召回关联记忆');
           } else if (o.kind === 'compact' || o.kind === 'huanqi' || o.kind === 'checkpoint') {
-            pushTrace('res', '换气压缩', o.message || o.reason || '上下文已自动换气折叠');
+            const savedTok = Number(o.savedTokens || o.saved_tokens || (o.savedChars ? Math.round(o.savedChars / 2.2) : 0)) || 0;
+            const detail = o.message || o.summary || o.reason || '上下文已自动换气折叠';
+            pushTrace('res', '换气压缩', detail);
+            if (savedTok > 0 || (o.summary && String(o.summary).trim())) {
+              upsertHuanqiNotice(detail, savedTok);
+            }
             scheduleContextVitals(120);
           } else if (o.kind === 'budget' && (o.budgetTokens || o.effectiveBudget || o.estimatedTokens || o.promptTokens)) {
             S.contextVitals = Object.assign({}, S.contextVitals || {}, { ok: true }, o);

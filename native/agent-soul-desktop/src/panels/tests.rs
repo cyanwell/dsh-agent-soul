@@ -486,7 +486,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
             "PANEL_UI_LABELS 包含高风险易乱码字符: {lbl}"
         );
     }
-    assert_eq!(EchoSubTab::ALL.len(), 7);
+    assert_eq!(EchoSubTab::ALL.len(), 8);
     for sub in EchoSubTab::ALL {
         assert!(check_text_no_tofu_symbols(sub.label_zh()));
     }
@@ -496,6 +496,7 @@ fn test_04_dual_theme_headless_all_panels_and_no_tofu_labels() {
     // 预先标记已加载，避免无头测试期间发网络懒加载请求
     state.graph_topology_loaded = true;
     state.hmm_candidates_loaded = true;
+    state.echo_v3.loaded = true;
     state.storage_health_loaded = true;
 
     // 注入核心数据

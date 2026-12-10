@@ -4,7 +4,29 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-2.6.0.md`](release-notes-2.6.0.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-3.0.0.md`](release-notes-3.0.0.md)。
+
+---
+
+### 3.0.0 ECHO v3.0 神经记忆进化内核、换气 v3.0 虚拟内存、双端神经观测台与全页真机零假绿稳定版（2026-12-11）
+
+- **ECHO v3.0 神经记忆总线 & 四路融合检索（详见 [`release-notes-3.0.0.md`](release-notes-3.0.0.md)）**：
+  - 四路动态融合强化精确符号/命名等价、Entity-Bridge 2-Hop 多跳、泛词 IDF + CRAG 弃权门控与跨表级联废止链（80 题 Golden Benchmark：Recall@5 `51.6% → 92.2%`、2-Hop `25.0% → 100.0%`、负样本弃权 `100.0%`）；
+  - 新建统一记忆总线 `EchoMemoryKernel`（L0/L1/L2 反射弧分层唤起、回合反馈适应度演化、Darwin-ECHO 默认关闭/手动或显式开启/单轮上限 20 题）与 10 条 `/api/echo/kernel/*` & `/api/echo/darwin/*` 路由。
+- **换气（HuanQi）v3.0 虚拟内存上下文引擎**：
+  - 新建 `src/memory/huanqi/step-masker.mjs`（Cache-Aware 96 KB 压力门控 + 保留最近 3 步完整原文 + 报错/写操作/活跃锁五重硬免疫 + 不可变门牌 `v4log:<sid>#seq=<N>`）与 `working-set.mjs`（三层虚拟内存水位分解 + ECHO 双向分页契约 + 防 0-token 空压守门）。
+- **模块化架构解耦、双端 UI 精修与全页真机 Debug 清零**：
+  - 新建 `src/memory/index.mjs`、抽离 `huanqi-routes.mjs` 与 `system-v3-routes.mjs`（`/api/v3/architecture/status`）；双端上线三段式肺活量条、工具卡片一键「无损回页」胶囊、连续换气横幅合并与「🧬 神经观测台 v3」第 8 记忆子页；
+  - 清零双端新手向导 3 处假绿隐患、`/settings` 首屏假脏浮条与窄屏导航错位、索引摘要 SQLite 警告噪音及 `/chat`/`/plugins` 折行截断问题；实测 153 套 Node 测试文件、325 项 Desktop Rust 单测、`--self-check` 与隔离沙盒真机逐页巡检全通过。
+
+---
+
+### 2.6.1 AuraBot 单一真相源零回档、Web ↔ Rust 双端对齐互通、黑洞视界/P3R/壁纸/动效深修、既视感死锁根治与手机双向记忆同步（2026-12-10）
+
+- **AuraBot 单一真相源零回档 & Web ↔ Rust 双端齐平（详见 [`release-notes-2.6.1.md`](release-notes-2.6.1.md)）**：
+  - 锁定唯一 `AURABOT_DATA_DIR` 并确立 Rust Kernel 为单一写盘权威；Web 顶栏与 4 大核心页面对齐桌面端，打通 Desktop ↔ Web 主题双向热同步；
+  - 合入社区 PR #50 / #51 / #52（安全加固、手机端双向脱敏《墨》记忆同步 `agent-soul-memsync/v1`、更新弹窗 SHA256 误报根治）；
+  - 根治换气 36K/50K 截断与肺活量脱节、修补向量分层半迁移、P3R 负空间立绘防裁头与异步解码、DejaVu 3.1.0 打破小样本死锁，并上线双端 5 步新手向导与 AuraBot 4 步 QQ 向导。
 
 ---
 

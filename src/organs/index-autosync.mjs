@@ -45,7 +45,12 @@ export function indexAutoSyncSettings(config) {
 export { redactHome };
 
 function summarize(out, failed) {
-  const lines = String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const lines = String(out || '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((l) => l
+      && !/^\(node:\d+\)\s*ExperimentalWarning:/i.test(l)
+      && !/^\(Use `node --trace-warnings/i.test(l));
   if (!lines.length) return null;
   if (failed) {
     const errs = lines.filter((l) => /error|失败|错误|Error|ERR_|SQLITE_|STORE_BUSY|META_LOCK_BUSY/i.test(l));

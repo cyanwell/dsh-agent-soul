@@ -97,6 +97,7 @@ import { readEchoSourceStatusNonBlocking, disposeEchoAuthorityWorkers } from './
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from './organs/ledger-service.mjs';
 import { isJsonlRetired } from './db/ledger-migration.mjs';
 import { createEchoGraphHmmTracker } from './db/echo-graph-hmm.mjs';
+import { createEchoMemoryKernel } from './memory/echo-kernel.mjs';
 import { bootstrapDataRoot } from './portable.mjs';
 // ★ 2026-11-10 E/F 切片：定点清理（只能走宿主 pruner）· 回声哨兵（真只读探测）
 import { createTargetedCleanup } from './organs/cleanup.mjs';
@@ -1473,6 +1474,15 @@ const hmmDispatcher = createHmmActiveDispatcher({
 globalThis.__hmmActiveDispatcher = hmmDispatcher;
 loop.__hmmDispatcher = hmmDispatcher;
 try { setMcpToolDeps({ hmmDispatcher }); } catch { /* ignore */ }
+
+// ★ v3.0：统一 ECHO 神经记忆总线（L0 脊髓反射 + L1 四路 RRF/CRAG + L2 ONNX 精排 + 微观适应度闭环 + Darwin-ECHO）
+const echoKernel = createEchoMemoryKernel({
+  dataDir: config.dataDir,
+  config,
+  resolveMetaPath: () => metaDbFile,
+});
+globalThis.__echoKernel = echoKernel;
+loop.__echoKernel = echoKernel;
 loop.__hmmObserver = async ({ sessionId, text, milestone = false }) => {
   if (!metaDbFile || !fs.existsSync(metaDbFile)) return null;
   const graphPath = process.env.SOUL_ECHO_GRAPH || path.join(path.dirname(metaDbFile), 'echo-graph.db');
@@ -1639,7 +1649,7 @@ const server = createServer({
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
-  ledgerService, hmmTracker, hmmDispatcher, teamHub, cognitiveHub,
+  ledgerService, hmmTracker, hmmDispatcher, echoKernel, teamHub, cognitiveHub,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
   onAurabotDiskChanged: (routeName) => reloadNodeAurabotConfigFromDisk(routeName),
   qqConnectDeps: {

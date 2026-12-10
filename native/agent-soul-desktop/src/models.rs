@@ -8391,6 +8391,62 @@ pub struct ContextWatermarkSpec {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkingSetLayers {
+    #[serde(default)]
+    pub prefix_locked_tokens: u64,
+    #[serde(default)]
+    pub hot_working_tokens: u64,
+    #[serde(default)]
+    pub warm_pointer_tokens: u64,
+    #[serde(default)]
+    pub prefix_ratio: f64,
+    #[serde(default)]
+    pub hot_ratio: f64,
+    #[serde(default)]
+    pub warm_ratio: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetPointers {
+    #[serde(default)]
+    pub total_folded_count: usize,
+    #[serde(default)]
+    pub step_masked_count: usize,
+    #[serde(default)]
+    pub saved_tokens: u64,
+    #[serde(default)]
+    pub step_masked_saved_tokens: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetCacheShield {
+    #[serde(default)]
+    pub hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetBreakdown {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub layers: WorkingSetLayers,
+    #[serde(default)]
+    pub pointers: WorkingSetPointers,
+    #[serde(default)]
+    pub cache_shield: WorkingSetCacheShield,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContextVitalsResponse {
     #[serde(default)]
     pub ok: bool,
@@ -8414,6 +8470,12 @@ pub struct ContextVitalsResponse {
     pub watermark: ContextWatermarkSpec,
     #[serde(default)]
     pub level: String,
+    #[serde(default)]
+    pub working_set: Option<WorkingSetBreakdown>,
+    #[serde(default)]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub paged_out_count: usize,
     #[serde(default, alias = "message")]
     pub error: Option<String>,
 }

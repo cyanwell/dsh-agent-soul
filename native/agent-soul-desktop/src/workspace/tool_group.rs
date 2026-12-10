@@ -148,6 +148,29 @@ impl ToolGroupUiState {
     }
 }
 
+/// 从工具摘要/输出文本中识别 HuanQi v3.0 无损指针标签（[TOOL_REF ...] / [STEP_MASK ...] / v4log:...#seq=N）。
+fn extract_lossless_pointer_badge(text: Option<&str>) -> Option<String> {
+    let raw = text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let has_marker = raw.contains("[TOOL_REF")
+        || raw.contains("[STEP_MASK")
+        || raw.contains("[TOOL_SUPERSEDED")
+        || raw.contains("v4log:");
+    if !has_marker {
+        return None;
+    }
+    if let Some(pos) = raw.find("#seq=") {
+        let rest = &raw[pos + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(format!("无损指针 #seq={digits}"));
+        }
+    }
+    Some("无损指针".to_string())
+}
+
 /// 渲染单个聚合工具调用折叠条及展开详情。
 pub fn render_tool_group_card(
     ui: &mut Ui,
@@ -330,6 +353,8 @@ pub fn render_tool_group_card(
                 let is_loading = lookup_key
                     .as_deref()
                     .is_some_and(|k| group_state.loading_refs.contains(k));
+                let pointer_badge = extract_lossless_pointer_badge(result_summary.as_deref());
+                let is_lossless_folded = pointer_badge.is_some() || is_trunc;
 
                 let row_slot = ui.painter().add(Shape::Noop);
                 let row_inner = Frame::NONE
@@ -361,6 +386,14 @@ pub fn render_tool_group_card(
                                 None => "运行中",
                             };
                             semantic_badge(ui, &tp, st_txt, row_col);
+                            if let Some(ptr_lbl) = pointer_badge.as_deref() {
+                                semantic_badge(ui, &tp, ptr_lbl, tp.accent_secondary);
+                            } else if is_trunc {
+                                let kb_lbl = full_len
+                                    .map(|fl| format!("已折叠 {:.1}KB", fl as f64 / 1024.0))
+                                    .unwrap_or_else(|| "已折叠".to_string());
+                                semantic_badge(ui, &tp, &kb_lbl, tp.accent_secondary);
+                            }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let toggle_lbl = if *expanded { "收起详情" } else { "查看详情" };
@@ -379,17 +412,13 @@ pub fn render_tool_group_card(
                                     *expanded = !*expanded;
                                 }
 
-                                // 按需拉取完整输出按钮（优先使用 callId / outputRef）
+                                // 按需拉取完整输出按钮（优先使用 callId / outputRef，无损指针态显示「无损回页」）
                                 if let (Some(sid), Some(oref)) = (session_id, lookup_key.clone()) {
-                                    if cached_full.is_none() && (is_trunc || result_summary.is_some()) {
+                                    if cached_full.is_none() && (is_lossless_folded || result_summary.is_some()) {
                                         let lbl = if is_loading {
-                                            "拉取中..."
-                                        } else if let Some(fl) = full_len {
-                                            if fl > 1024 {
-                                                "拉取完整输出"
-                                            } else {
-                                                "完整输出"
-                                            }
+                                            "回页中..."
+                                        } else if is_lossless_folded {
+                                            "无损回页"
                                         } else {
                                             "完整输出"
                                         };

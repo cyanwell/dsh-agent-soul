@@ -1,5 +1,6 @@
 use super::echo_doctor_panel::{render_echo_diary_subtab, render_echo_doctor_subtab};
 use super::echo_hmm_panel::{render_echo_hmm_subtab, render_echo_index_sync_subtab};
+use super::echo_v3_observatory::render_echo_v3_observatory_subtab;
 use super::{
     build_highlighted_job, filter_chip, ledger_type_color, ledger_type_label, ledger_types,
     non_empty_opt, paint_bezier_comet, paint_canvas_tech_grid, paint_starfield_dots,
@@ -102,6 +103,10 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                         api.fetch_echo_sentinel(false);
                         api.fetch_storage_health();
                     }
+                    EchoSubTab::Observatory => {
+                        state.echo_v3.loading = true;
+                        api.fetch_echo_v3_observatory();
+                    }
                     EchoSubTab::Diary => {
                         state.diary_loading = true;
                         api.fetch_diary_list();
@@ -157,6 +162,11 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                         state.storage_health_loaded = true;
                         api.fetch_storage_health();
                     }
+                    EchoSubTab::Observatory => {
+                        state.echo_v3.loaded = true;
+                        state.echo_v3.loading = true;
+                        api.fetch_echo_v3_observatory();
+                    }
                     EchoSubTab::Diary => {
                         api.fetch_diary_list();
                     }
@@ -174,6 +184,7 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
         EchoSubTab::Hmm => render_echo_hmm_subtab(ui, api, state, elapsed),
         EchoSubTab::IndexSync => render_echo_index_sync_subtab(ui, api, state, elapsed),
         EchoSubTab::Doctor => render_echo_doctor_subtab(ui, api, state, elapsed),
+        EchoSubTab::Observatory => render_echo_v3_observatory_subtab(ui, api, state, elapsed),
         EchoSubTab::Diary => render_echo_diary_subtab(ui, api, state, elapsed),
     }
 }
