@@ -312,7 +312,13 @@ final class AppFlowTests: XCTestCase {
         app.launchArguments = ["-ui-testing", "-onboarded"]
         app.launch()
         openSetting(app, "open_doctor")
-        tapWhenReady(app, app.buttons["doctor_fast"], "「快检」按钮")
+        // 「快检」在体检页最上面，进页就在屏幕上，不用滑。reveal 只会往上滑，把它推到导航栏底下；
+        // 小屏机型（导航栏下沿 64 点）上它离顶边又不到 clearOfBars 要的 90 点，所以不走 tapWhenReady。
+        let fast = app.buttons["doctor_fast"]
+        XCTAssertTrue(fast.waitForExistence(timeout: 15), "没有「快检」按钮")
+        let hittable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isHittable == true"), object: fast)
+        XCTAssertTrue(XCTWaiter().wait(for: [hittable], timeout: 10) == .completed, "「快检」按钮点不到")
+        fast.tap()
         let overall = element(app, "doctor_overall")
         XCTAssertTrue(overall.waitForExistence(timeout: 15), "快检后没出总判定")
         XCTAssertTrue(waitLabel(overall, contains: "整体"), "总判定不对：\(overall.label)")
