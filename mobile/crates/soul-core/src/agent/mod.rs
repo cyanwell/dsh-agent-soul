@@ -18,13 +18,15 @@ pub mod context;
 pub mod fold;
 pub mod guard;
 pub mod io;
+pub mod recall;
 pub mod run;
 pub mod runtime_tail;
+pub mod stall;
 pub mod tail;
 pub mod turn;
 pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
 pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, ToolNote, ToolPhase, TurnIo};
-pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, SystemPrompt, TurnInput, TurnResult};
+pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, RecallConfig, StallConfig, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};

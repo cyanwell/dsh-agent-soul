@@ -682,7 +682,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - 供应商没有 key（而且不是免 key 的）报 `NotConfigured(PROVIDER_UNCONFIGURED)`；
   - `SessionSummary` 加 `model: ModelSelection? = null`。
 - `HuanqiSettings` 新增字段（括号里是默认值和取值范围，超出范围报 `Invalid`，`field` 是字段名）：
-  - `maxSteps`（120；0..=500，0 表示不封顶，但安全上限 500）、`loopRepeatLimit`（6；2..=50）、`parallelReadOnly`（true）；
+  - `maxSteps`（120；0..=500，0 表示不封顶，但安全上限 500）、`loopRepeatLimit`（4，同现在内核的默认值；2..=50）、`parallelReadOnly`（true）；
   - `budgetRatio`（0.80；0.40..=0.95）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
   - `checkpointModelFill`（true）、`checkpointKeepRelational`（true）：检查点让模型提炼；检查点保留陪伴 / 情绪事件，这些事件会随对话发给模型服务；
   - `stallDetect`（true）、`stallThreshold`（3；1..=50）、`containmentMin`（0.85；0.50..=0.99）：换气停滞检测。一步只有推理没有正文，或者推理在复述上一步，算一次停滞；连续到阈值就中断回合。回合要自然结束时这一步还停滞，判「废轮」，自动再走一步，不留空回复；
