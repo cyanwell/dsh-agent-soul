@@ -121,8 +121,11 @@ fn generate_arkts(lib: &Path, out: &Path) -> R {
         fs::remove_dir_all(out).map_err(|e| format!("清理 {} 失败：{e}", out.display()))?;
     }
     let generator = mobile_root().join("tools").join("uniffi-bindgen-arkts").join("Cargo.toml");
+    // 生成器是独立工作区：不给 --target-dir 的话会在 tools/ 下面另建 target/（那里不许进 git）
     run(cargo()
-        .args(["run", "--quiet", "--release", "--manifest-path"])
+        .args(["run", "--quiet", "--release", "--target-dir"])
+        .arg(cargo_target_dir())
+        .arg("--manifest-path")
         .arg(&generator)
         .args(["--", "generate"])
         .arg(lib)
