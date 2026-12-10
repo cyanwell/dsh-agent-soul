@@ -33,6 +33,11 @@
           ]
         }
       ]
+    },
+    {
+      // 绑定 HAR：cargo xtask ohos 生成到 ../SoulCore（不提交）。模块名要和 HAR 里 module.json5 的 name 一致
+      "name": "soul_ffi_napi",
+      "srcPath": "../SoulCore"
     }
   ]
 }
