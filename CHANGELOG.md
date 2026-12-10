@@ -4,7 +4,13 @@
 >
 > **实测口径收口说明**：早期版本记录中曾包含若干偏高的描述措辞（如“100% 向下兼容”“31 层工业级”“95–99% 缓存”“100% 全功能对齐”“100% 独立自治”“5 大工业级”等）。整理至本文件时已在对应条目处按实测边界收口并加注说明；项目当前的准确能力边界与实测基线请以 [README.md](README.md) 为准。
 >
-> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-3.0.0.md`](release-notes-3.0.0.md)。
+> 历史单版发布说明已归档至 [`docs/releases/`](docs/releases/)，当前最新版本发布说明保留在根目录 [`release-notes-3.0.1.md`](release-notes-3.0.1.md)。
+
+---
+
+### 3.0.1 Darwin-ECHO 离线进化自包含评测器热修（2026-12-11）
+
+- **修复神经观测台「离线 6 代进化」报错 `runEvolutionCycle requires evaluateGenomeFn`（详见 [`release-notes-3.0.1.md`](release-notes-3.0.1.md)）**：新增纯 `src/db/` 自包含双源默认评测器 `src/memory/darwin-evaluator.mjs`（80 题 Golden Benchmark 优先，便携版自动切换内置 5 类精选语料）并接入 `echo-kernel.mjs#evolveNow()`，实测生产端 `POST /api/echo/darwin/evolve` `200 OK` 正常进化。
 
 ---
 

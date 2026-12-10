@@ -29,6 +29,7 @@ import {
   getGenomeFilePath,
 } from '../db/echo-evolution.mjs';
 import { getDefaultRerankerManager, createOnnxReranker } from '../db/echo-reranker.mjs';
+import { createDefaultDarwinEvaluator } from './darwin-evaluator.mjs';
 
 const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
@@ -625,17 +626,30 @@ export function createEchoMemoryKernel(options = {}) {
     maxJudgeCases = darwinPolicy.maxJudgeCases,
     llmJudgeFn = null,
     llmEndpoint = null,
+    evaluateGenomeFn = null,
+    selectJudgeCasesFn = null,
     dryRun = false,
   } = {}) {
     if (darwinPolicy.running) {
       return { ok: false, code: 'EVOLUTION_BUSY', error: 'Darwin-ECHO 进化任务正在运行中，请稍候' };
     }
     darwinPolicy.running = true;
+    let defaultEvaluator = null;
     try {
       const cappedCases = Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Number(maxJudgeCases) || HARD_LLM_JUDGE_MAX_CASES));
       let judgeFn = llmJudgeFn;
       if (withLlmJudge && !judgeFn && llmEndpoint && llmEndpoint.baseUrl && llmEndpoint.apiKey && llmEndpoint.model) {
         judgeFn = createOpenAiCompatibleLlmJudge(llmEndpoint);
+      }
+
+      let evalFn = evaluateGenomeFn;
+      let pickJudgeCases = selectJudgeCasesFn;
+      if (typeof evalFn !== 'function') {
+        defaultEvaluator = await createDefaultDarwinEvaluator();
+        evalFn = defaultEvaluator.evaluateGenome;
+        if (typeof pickJudgeCases !== 'function') {
+          pickJudgeCases = defaultEvaluator.selectJudgeCases;
+        }
       }
 
       const res = await runEvolutionCycle({
@@ -647,6 +661,8 @@ export function createEchoMemoryKernel(options = {}) {
         withLlmJudge: Boolean(withLlmJudge && judgeFn),
         llmJudgeFn: judgeFn || null,
         maxJudgeCases: cappedCases,
+        evaluateGenomeFn: evalFn,
+        selectJudgeCasesFn: pickJudgeCases || null,
         baseGenome: activeGenomeState.genome || DEFAULT_ECHO_GENOME,
       });
 
@@ -667,8 +683,16 @@ export function createEchoMemoryKernel(options = {}) {
         setDefaultEchoGenome(activeGenomeState.genome);
       }
 
-      return { ok: true, ...res };
+      return {
+        ok: true,
+        ...res,
+        evaluatorSource: defaultEvaluator ? defaultEvaluator.source : 'custom',
+        queryCount: defaultEvaluator ? defaultEvaluator.queryCount : null,
+      };
     } finally {
+      if (defaultEvaluator) {
+        try { defaultEvaluator.cleanup(); } catch {}
+      }
       darwinPolicy.running = false;
     }
   }

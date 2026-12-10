@@ -143,6 +143,10 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 3.0.1 Darwin-ECHO 离线进化自包含评测器热修（2026-12-11）
+
+- **彻底修复点击「离线 6 代进化」报错 `runEvolutionCycle requires evaluateGenomeFn`**：新增 100% 纯 `src/db/` 自包含双源评测器 `src/memory/darwin-evaluator.mjs`（仓库环境自动跑 80 题 Golden Benchmark，便携生产端自动启用内置 5 类精选语料，零 `tools/` 依赖、零外网、零残留），接入 `src/memory/echo-kernel.mjs` 实测 `POST /api/echo/darwin/evolve` 返回 `200 OK` 并正常晋升进化基因。
+
 ### 3.0.0 ECHO v3.0 神经记忆进化内核、换气 v3.0 虚拟内存、双端神经观测台与全页真机零假绿稳定版（2026-12-11）
 
 - **ECHO v3.0 神经记忆内核与四路融合检索**：新增 POSIX/端口/命名等价精确符号识别、Entity-Bridge 2-Hop 第 4 路多跳通道、泛词 IDF + CRAG 三态弃权门控与跨表级联废止链（80 题 Golden Benchmark：Recall@5 `51.6% → 92.2%`、2-Hop 多跳 `25% → 100%`、负样本弃权 `100%`）；统一记忆总线 `EchoMemoryKernel` 落地 L0/L1/L2 反射弧分级唤起（L0 `P95=0.286ms`）、回合反馈自然选择与默认关闭不烧额度的 Darwin-ECHO 权重进化（手动或显式开启、单轮上限 20 题）。
@@ -170,7 +174,7 @@ agent-soul/
 - **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
 - **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-3.0.0.md`](release-notes-3.0.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-3.0.1.md`](release-notes-3.0.1.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -180,7 +184,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-3.0.0.md`](release-notes-3.0.0.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-3.0.1.md`](release-notes-3.0.1.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |
