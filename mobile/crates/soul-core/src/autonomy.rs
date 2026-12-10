@@ -225,6 +225,52 @@ pub fn decide(
     d(PhaseKind::Autonomous, format!("他已经 {} 分钟没在该会话说话（阈值 {} 分钟）", minutes.round(), s.idle_threshold_minutes), Some(sid), Some(minutes), used)
 }
 
+/// 判定码（FFI 17 `autonomyStatus.decision`）：从 [`decide`] 的结果和同一份设置推出来，不另做判定。
+///
+/// | 码 | `decide` 停在哪一步 |
+/// |---|---|
+/// | `DISABLED` | ① 总开关关闭 |
+/// | `NO_CHANNEL` | ①-b 没有执行通道（供应商没配好） |
+/// | `NO_TARGET` | ② 解析不出目标会话 |
+/// | `NO_ACTIVITY` | ③ 拿不到该会话上报的活动时间（UNKNOWN） |
+/// | `USER_PRESENT` | ④ 人还在（静默不到阈值） |
+/// | `WARMUP` | ④ 过了阈值、还在预热 |
+/// | `BUDGET_EXHAUSTED` | ⑤ 今日预算用尽 |
+/// | `QUIET_HOURS` | ⑥ 安静时段 |
+/// | `BACKOFF` | 上次投递失败，退避中 |
+/// | `READY` | 全部满足，下一次 S8 会动 |
+pub fn decision_code(d: &Decision, s: &Settings, local_hour: u32) -> &'static str {
+    match d.phase {
+        PhaseKind::Disabled => "DISABLED",
+        PhaseKind::Autonomous => "READY",
+        PhaseKind::Unknown if d.target.is_none() => "NO_TARGET",
+        PhaseKind::Unknown => "NO_ACTIVITY",
+        PhaseKind::Idle => {
+            // 只有「没有执行通道」这一种 Idle 不带静默分钟数
+            let Some(minutes) = d.idle_minutes else { return "NO_CHANNEL" };
+            if minutes < s.idle_threshold_minutes as f64 {
+                "USER_PRESENT"
+            } else if minutes < (s.idle_threshold_minutes + s.warmup_minutes) as f64 {
+                "WARMUP"
+            } else if d.runs_today >= s.max_runs_per_day {
+                "BUDGET_EXHAUSTED"
+            } else if in_quiet_hours(s.quiet_hours, local_hour) {
+                "QUIET_HOURS"
+            } else {
+                "BACKOFF"
+            }
+        }
+    }
+}
+
+/// 和 [`decide`] ⑥ 同一个判法：`[起, 止)`，起 ≥ 止表示跨午夜。
+fn in_quiet_hours(q: Option<(u8, u8)>, h: u32) -> bool {
+    q.is_some_and(|(a, b)| {
+        let (a, b) = (a as u32, b as u32);
+        if a < b { h >= a && h < b } else { h >= a || h < b }
+    })
+}
+
 /// 进入自主时间时给目标会话的那段话（仓库 `autonomousPrompt` 原文）。
 pub fn prompt(idle_minutes: f64, threshold: u32) -> String {
     let m = idle_minutes.round();
@@ -366,6 +412,38 @@ mod tests {
         assert!(decide(NOW + 800_000, 3, &st, &on, Ok(()), &t("s"), Some(30.0)).reason.contains("退避 900 秒"));
         record_attempt(&mut st, NOW, "delivered", "turn", "", None, None);
         assert_eq!(st.fail_streak, 0);
+    }
+
+    /// 判定码和 decide 停下的那一步一一对应。
+    #[test]
+    fn decision_codes_follow_decide() {
+        let on = Settings { enabled: true, ..Default::default() };
+        let none = Target { session_id: None, source: "none", why: "没有 lead".into() };
+        let st = State::default();
+        let code = |now: u64, h: u32, st: &State, s: &Settings, ch: Result<(), String>, tg: &Target, act: Option<f64>| {
+            decision_code(&decide(now, h, st, s, ch, tg, act), s, h)
+        };
+        assert_eq!(code(NOW, 3, &st, &Settings::default(), Ok(()), &t("s"), Some(30.0)), "DISABLED");
+        assert_eq!(code(NOW, 3, &st, &on, Err("没配模型".into()), &t("s"), Some(30.0)), "NO_CHANNEL");
+        assert_eq!(code(NOW, 3, &st, &on, Ok(()), &none, Some(30.0)), "NO_TARGET");
+        assert_eq!(code(NOW, 3, &st, &on, Ok(()), &t("s"), None), "NO_ACTIVITY");
+        assert_eq!(code(NOW, 3, &st, &on, Ok(()), &t("s"), Some(14.9)), "USER_PRESENT");
+        assert_eq!(code(NOW, 3, &st, &on, Ok(()), &t("s"), Some(15.0)), "WARMUP");
+        assert_eq!(code(NOW, 3, &st, &on, Ok(()), &t("s"), Some(19.9)), "WARMUP");
+        let full = State { runs_today: 8, runs_today_date: Some(utc_date(NOW)), ..Default::default() };
+        assert_eq!(code(NOW, 3, &full, &on, Ok(()), &t("s"), Some(20.0)), "BUDGET_EXHAUSTED");
+        let stale_day = State { runs_today: 8, runs_today_date: Some("2000-01-01".into()), ..Default::default() };
+        assert_eq!(code(NOW, 3, &stale_day, &on, Ok(()), &t("s"), Some(20.0)), "READY", "换日后预算重置");
+        let quiet = Settings { quiet_hours: Some((22, 7)), ..on.clone() };
+        assert_eq!(code(NOW, 23, &st, &quiet, Ok(()), &t("s"), Some(30.0)), "QUIET_HOURS");
+        assert_eq!(code(NOW, 12, &st, &quiet, Ok(()), &t("s"), Some(30.0)), "READY");
+        let mut failed = State::default();
+        record_attempt(&mut failed, NOW, "failed", "turn", "网络断了", Some("s"), Some("config"));
+        assert_eq!(code(NOW + 60_000, 3, &failed, &on, Ok(()), &t("s"), Some(30.0)), "BACKOFF");
+        assert_eq!(code(NOW + 121_000, 3, &failed, &on, Ok(()), &t("s"), Some(30.0)), "READY");
+        // 预算为 0（手改了配置）：decide 判预算用尽，码也一样
+        let zero = Settings { max_runs_per_day: 0, ..on.clone() };
+        assert_eq!(code(NOW, 3, &st, &zero, Ok(()), &t("s"), Some(30.0)), "BUDGET_EXHAUSTED");
     }
 
     /// 目标：固定的优先；跟随 lead 时必须恰好匹配一个会话，否则拒绝。

@@ -40,6 +40,8 @@ pub const RULES: &[Rule] = &[
     // 体检的写探针：写完立刻删，只有在两步之间被杀才会留下
     r(".write-probe", Runtime, None),
     r(".atomic-probe", Runtime, None),
+    // 还原（FFI 17）的完成标记：跟着暂存区换进数据根，打开引擎时拷完本机设置就删；只有换到一半被杀才会留下
+    r(".restore-ready", Runtime, None),
     // Ⅴ 运维
     r("install.json", Authority, Some(Ops)),
     r("install.json.corrupt-*", Runtime, None),
@@ -50,6 +52,9 @@ pub const RULES: &[Rule] = &[
     // 记忆同步（FFI 15）：本机实例 ID（只写一次）与同步状态；都在 config/ 下，不进导出包
     r("config/instance.json", Authority, Some(Ops)),
     r("config/memsync.json", Authority, Some(Ops)),
+    // 用量与价格（FFI 17）：用户自定义价目（整表替换）；每次模型请求一行的用量记录（只追加，不含正文）
+    r("config/pricing.json", Authority, Some(Ops)),
+    r("hub/usage/requests-*.jsonl", Chronicle, Some(Vital)),
     // Ⅰ ECHO：账本、会话、热记忆、续接
     r("ledger/02-墨/seg-*.jsonl", Authority, Some(Echo)),
     r("ledger/02-墨/MANIFEST.json", Authority, Some(Echo)),
@@ -60,6 +65,9 @@ pub const RULES: &[Rule] = &[
     // 每个会话自己的待办（todo_write 写，唯一一份）
     r("sessions/*/todo.json", Authority, Some(Echo)),
     r("sessions-archive/*/todo.json", Authority, Some(Echo)),
+    // 会话级模型（FFI 17 `setSessionModel`）：跟着会话目录归档、删除
+    r("sessions/*/model.json", Authority, Some(Echo)),
+    r("sessions-archive/*/model.json", Authority, Some(Echo)),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),

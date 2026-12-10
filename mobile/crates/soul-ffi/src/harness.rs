@@ -2,7 +2,7 @@
 //!
 //! 只做类型映射；合成规则在 `soul_llm::model_profile`，预算与水位在 `soul_core::agent::window`。
 
-use soul_core::agent::window::{Level, effective_budget, usage_ratio, window_usage};
+use soul_core::agent::window::{Level, effective_budget_with, usage_ratio, window_usage};
 use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, WindowSource as LlmWindowSource, validate_override};
 
 use crate::engine::SoulEngine;
@@ -130,12 +130,13 @@ fn from_llm(provider: &str, model: &str, o: &LlmModelOverride) -> ModelOverride 
 }
 
 /// 这个模型每一步的预算：按窗口算，再和换气设置里的上下文上限取小。
-fn budget_of(e: &EffectiveModel, cap: u64) -> u64 {
-    effective_budget(e.context_window, u64::from(e.max_output_tokens), cap)
+/// 和回合循环同一个算法，比例取换气设置里的 `budgetRatio`（FFI 17）。
+fn budget_of(e: &EffectiveModel, cap: u64, ratio: f64) -> u64 {
+    effective_budget_with(e.context_window, u64::from(e.max_output_tokens), cap, ratio)
 }
 
-fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64) -> ModelProfileView {
-    let budget_tokens = budget_of(&e, cap);
+fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64, ratio: f64) -> ModelProfileView {
+    let budget_tokens = budget_of(&e, cap, ratio);
     ModelProfileView {
         user_override: ov.as_ref().map(|o| from_llm(&e.provider, &e.model, o)),
         provider: e.provider,
@@ -155,9 +156,9 @@ fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64) -> ModelProfi
 }
 
 impl SoulEngine {
-    /// 当前选中的模型收不收图片（`start_turn` 的门禁）。
-    pub(crate) fn current_supports_vision(&self) -> bool {
-        let (p, m) = self.inner.llm.current_model();
+    /// 这个会话用的模型（会话级模型 > 全局，FFI 17）收不收图片（`start_turn` 的门禁）。
+    pub(crate) fn session_supports_vision(&self, sid: &str) -> bool {
+        let (p, m) = self.inner.llm.model_for(Some(sid));
         self.inner.llm.effective(&p, &m).map(|(e, _)| e.supports_vision).unwrap_or(false)
     }
 }
@@ -167,7 +168,8 @@ impl SoulEngine {
     /// 某个模型生效后的能力和预算（覆写 > 预设 > 保守默认）。
     pub fn model_profile(&self, provider: String, model: String) -> Result<ModelProfileView, SoulError> {
         let (e, ov) = self.inner.llm.effective(&provider, &model)?;
-        Ok(view(e, ov, self.inner.agent.config().max_tokens))
+        let cfg = self.inner.agent.config();
+        Ok(view(e, ov, cfg.max_tokens, cfg.budget_ratio))
     }
 
     /// 写入一个模型的覆写；任一项越界整包拒绝。全部字段都为空等于清除。
@@ -185,17 +187,17 @@ impl SoulEngine {
         self.model_profile(provider, model)
     }
 
-    /// 会话的上下文水位，按当前选中的模型算（口径同电脑端 `GET /api/context/vitals`）。
+    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17；口径同电脑端 `GET /api/context/vitals`）。
     pub fn context_vitals(&self, session_id: String) -> Result<ContextVitals, SoulError> {
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
         };
         let frames = store.load(&session_id).map_err(|e| SoulError::Io { detail: e.to_string() })?;
-        let (p, m) = self.inner.llm.current_model();
+        let (p, m) = self.inner.llm.model_for(Some(&session_id));
         let (e, _) = self.inner.llm.effective(&p, &m)?;
         let mut usage = window_usage(&frames);
         // 期 B：这个模型在本进程里用真实 usage 校准过，就把估算乘上校准因子
-        let factor = self.inner.agent.calibration(&self.inner.llm.step_profile().key);
+        let factor = self.inner.agent.calibration(&self.inner.llm.step_profile_for(Some(&session_id)).key);
         if let Some(f) = factor {
             usage.estimated_tokens = (usage.estimated_tokens as f64 * f).ceil() as u64;
         }
@@ -205,7 +207,7 @@ impl SoulEngine {
         let level = wm.level(ratio);
         Ok(ContextVitals {
             session_id,
-            budget_tokens: budget_of(&e, cfg.max_tokens),
+            budget_tokens: budget_of(&e, cfg.max_tokens, cfg.budget_ratio),
             provider: e.provider,
             model: e.model,
             estimated_tokens: usage.estimated_tokens,
@@ -319,6 +321,10 @@ impl SoulEngine {
                 let llm = inner.agent.llm.clone();
                 let filler = soul_core::agent::backend::BackendFiller(llm.as_ref());
                 let work = soul_core::compact::compact_session(&inner.sessions, &session_id, &opts, use_model.then_some(&filler as &dyn soul_core::compact::CheckpointFiller), now_ms());
+                // 模型填写也按这个会话用的模型（FFI 17）
+                let work = crate::backend::in_session(session_id.clone(), work);
+                // 用量记账（FFI 17）：手动换气的模型填写不属于任何回合，回合 id 记空
+                let work = crate::usage::scope(crate::usage::RequestCtx::new(&inner, &session_id, "", crate::types::TurnOrigin::User), work);
                 tokio::select! {
                     r = work => {
                         let r = r.map(CompactReport::from).map_err(|e| SoulError::Io { detail: e.to_string() })?;
@@ -335,7 +341,8 @@ impl SoulEngine {
 }
 // —— 期 D：换气设置、VITAL、工具原文分页（FFI 11）——
 
-/// 换气设置。契约见 `UI-CONTRACT.md` §1.12；默认值取电脑端 Core `src/config.mjs`。
+/// 换气设置。契约见 `UI-CONTRACT.md` §1.12、§1.17 B；默认值取电脑端 Core `src/config.mjs`。
+/// FFI 17 新加的字段都带默认值：Kotlin / Swift 原来的构造不用改，老的 `config/harness.json` 没有这些键也照样读。
 #[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HuanqiSettings {
@@ -346,9 +353,49 @@ pub struct HuanqiSettings {
     pub compact_watermark: f64,
     pub compact_ratio: f64,
     pub keep_tail_frames: u32,
+    /// 0 表示不封顶，只按模型窗口算（FFI 17）。
     pub context_max_tokens: u64,
     pub turn_fold: bool,
     pub process_guard: bool,
+    /// 单回合步数上限（120；0..=500，0 = 不封顶但安全上限 500）。
+    #[uniffi(default = 120)]
+    pub max_steps: u32,
+    /// 同参重复几次提醒（4；2..=50），再多 2 次熔断。
+    #[uniffi(default = 4)]
+    pub loop_repeat_limit: u32,
+    /// 只读工具同批并发（true）。
+    #[uniffi(default = true)]
+    pub parallel_read_only: bool,
+    /// 每步预算的窗口比例（0.80；0.40..=0.95）。
+    #[uniffi(default = 0.8)]
+    pub budget_ratio: f64,
+    /// 回合内自动压缩时让模型提炼检查点（true）。
+    #[uniffi(default = true)]
+    pub checkpoint_model_fill: bool,
+    /// 检查点保留陪伴 / 情绪事件（true；这些事件会随对话发给模型服务）。
+    #[uniffi(default = true)]
+    pub checkpoint_keep_relational: bool,
+    /// 换气停滞检测（true）。
+    #[uniffi(default = true)]
+    pub stall_detect: bool,
+    /// 连续停滞几次中断回合（3；1..=50）。
+    #[uniffi(default = 3)]
+    pub stall_threshold: u32,
+    /// 推理复述上一步的包含度阈值（0.85；0.50..=0.99）。
+    #[uniffi(default = 0.85)]
+    pub containment_min: f64,
+    /// 主动想起（true）。
+    #[uniffi(default = true)]
+    pub recall_enabled: bool,
+    /// 最好的一条分数够这个才放进包尾（0.60；0.34..=1.0）。
+    #[uniffi(default = 0.6)]
+    pub recall_min_score: f64,
+    /// 话题连续停留几轮才放（2；1..=10）。
+    #[uniffi(default = 2)]
+    pub recall_dwell_turns: u32,
+    /// 同一条放过以后几轮内不再放（4；0..=50）。
+    #[uniffi(default = 4)]
+    pub recall_cooldown_turns: u32,
 }
 
 impl Default for HuanqiSettings {
@@ -369,6 +416,19 @@ fn from_loop(c: &soul_core::agent::LoopConfig) -> HuanqiSettings {
         context_max_tokens: c.max_tokens,
         turn_fold: c.turn_fold,
         process_guard: c.process_guard,
+        max_steps: c.max_steps,
+        loop_repeat_limit: c.repeat_limit,
+        parallel_read_only: c.parallel_readonly,
+        budget_ratio: c.budget_ratio,
+        checkpoint_model_fill: c.checkpoint_model_fill,
+        checkpoint_keep_relational: c.checkpoint_keep_relational,
+        stall_detect: c.stall.enabled,
+        stall_threshold: c.stall.threshold,
+        containment_min: c.stall.containment_min,
+        recall_enabled: c.recall.enabled,
+        recall_min_score: c.recall.min_score,
+        recall_dwell_turns: c.recall.dwell_turns,
+        recall_cooldown_turns: c.recall.cooldown_turns,
     }
 }
 
@@ -381,6 +441,20 @@ fn apply_to(mut c: soul_core::agent::LoopConfig, s: &HuanqiSettings) -> soul_cor
     c.max_tokens = s.context_max_tokens;
     c.turn_fold = s.turn_fold;
     c.process_guard = s.process_guard;
+    // FFI 17：0 步 = 不封顶，安全上限仍是 hard_safety_cap（500），这里不动它
+    c.max_steps = s.max_steps;
+    c.repeat_limit = s.loop_repeat_limit;
+    c.parallel_readonly = s.parallel_read_only;
+    c.budget_ratio = s.budget_ratio;
+    c.checkpoint_model_fill = s.checkpoint_model_fill;
+    c.checkpoint_keep_relational = s.checkpoint_keep_relational;
+    c.stall = soul_core::agent::StallConfig { enabled: s.stall_detect, threshold: s.stall_threshold, containment_min: s.containment_min };
+    c.recall = soul_core::agent::RecallConfig {
+        enabled: s.recall_enabled,
+        min_score: s.recall_min_score,
+        dwell_turns: s.recall_dwell_turns,
+        cooldown_turns: s.recall_cooldown_turns,
+    };
     c
 }
 
@@ -401,12 +475,23 @@ fn validate_settings(s: &HuanqiSettings) -> Result<(), SoulError> {
     }
     range("compactWatermark", s.compact_watermark, 0.30, 0.98)?;
     range("compactRatio", s.compact_ratio, 0.20, 0.85)?;
-    if !(2..=60).contains(&s.keep_tail_frames) {
-        return bad("keepTailFrames", format!("要在 2 到 60 之间（收到 {}）", s.keep_tail_frames));
+    let int = |field: &str, v: u64, lo: u64, hi: u64| -> Result<(), SoulError> {
+        if (lo..=hi).contains(&v) { Ok(()) } else { bad(field, format!("要在 {lo} 到 {hi} 之间（收到 {v}）")) }
+    };
+    int("keepTailFrames", u64::from(s.keep_tail_frames), 2, 60)?;
+    // FFI 17：0 表示不封顶（只按模型窗口算，`effective_budget` 的 cap = 0）
+    if s.context_max_tokens != 0 && !(2000..=1_000_000).contains(&s.context_max_tokens) {
+        return bad("contextMaxTokens", format!("要么是 0（只按模型窗口算），要么在 2000 到 1000000 之间（收到 {}）", s.context_max_tokens));
     }
-    if !(2000..=1_000_000).contains(&s.context_max_tokens) {
-        return bad("contextMaxTokens", format!("要在 2000 到 1000000 之间（收到 {}）", s.context_max_tokens));
-    }
+    // —— FFI 17 新字段 ——
+    int("maxSteps", u64::from(s.max_steps), 0, u64::from(crate::turns::MAX_STEPS_CAP))?;
+    int("loopRepeatLimit", u64::from(s.loop_repeat_limit), 2, 50)?;
+    range("budgetRatio", s.budget_ratio, 0.40, 0.95)?;
+    int("stallThreshold", u64::from(s.stall_threshold), 1, 50)?;
+    range("containmentMin", s.containment_min, 0.50, 0.99)?;
+    range("recallMinScore", s.recall_min_score, 0.34, 1.0)?;
+    int("recallDwellTurns", u64::from(s.recall_dwell_turns), 1, 10)?;
+    int("recallCooldownTurns", u64::from(s.recall_cooldown_turns), 0, 50)?;
     Ok(())
 }
 
@@ -414,21 +499,48 @@ fn settings_file(paths: &soul_core::paths::Paths) -> std::path::PathBuf {
     paths.config().join("harness.json")
 }
 
-/// 引擎打开时用：读 `config/harness.json` 合成回合配置。没有、坏了、不合法都用默认值（只记日志，不让引擎打不开）。
+/// 把 `harness.json` 的内容宽松地读成设置：
+/// - 老文件没有的键用默认值；
+/// - 整份合法就整份用；
+/// - 不然逐个键试：类型不对、越界、和已收下的键冲突（如水位线顺序）的键回落默认值，其余照用；
+/// - 不是 JSON 对象就整份用默认值。
+fn settings_from_json(bytes: &[u8]) -> HuanqiSettings {
+    let value: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("harness.json 解析不了（{e}），按默认值");
+            return HuanqiSettings::default();
+        }
+    };
+    let Some(obj) = value.as_object() else {
+        log::warn!("harness.json 不是对象，按默认值");
+        return HuanqiSettings::default();
+    };
+    if let Ok(s) = serde_json::from_value::<HuanqiSettings>(value.clone())
+        && validate_settings(&s).is_ok()
+    {
+        return s;
+    }
+    // 按默认值序列化出来的键序逐个收（顺序固定，结果确定）；不认识的键忽略
+    let known = serde_json::to_value(HuanqiSettings::default()).ok().and_then(|v| v.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>())).unwrap_or_default();
+    let mut accepted = serde_json::Map::new();
+    for key in known {
+        let Some(v) = obj.get(&key) else { continue };
+        let mut trial = accepted.clone();
+        trial.insert(key.clone(), v.clone());
+        match serde_json::from_value::<HuanqiSettings>(serde_json::Value::Object(trial.clone())) {
+            Ok(s) if validate_settings(&s).is_ok() => accepted = trial,
+            _ => log::warn!("harness.json 里的 {key} 不合法，这一项按默认值"),
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(accepted)).unwrap_or_default()
+}
+
+/// 引擎打开时用：读 `config/harness.json` 合成回合配置。没有就用默认值；坏了宽松回落（只记日志，不让引擎打不开）。
 pub(crate) fn loop_config_from_disk(paths: &soul_core::paths::Paths) -> soul_core::agent::LoopConfig {
     let base = soul_core::agent::LoopConfig::default();
     let Ok(bytes) = std::fs::read(settings_file(paths)) else { return base };
-    match serde_json::from_slice::<HuanqiSettings>(&bytes) {
-        Ok(s) if validate_settings(&s).is_ok() => apply_to(base, &s),
-        Ok(_) => {
-            log::warn!("harness.json 里有不合法的换气设置，按默认值");
-            base
-        }
-        Err(e) => {
-            log::warn!("harness.json 解析不了（{e}），按默认值");
-            base
-        }
-    }
+    apply_to(base, &settings_from_json(&bytes))
 }
 
 /// 工具帧原文的一页。偏移和长度都按字符（Unicode 标量）计。
@@ -466,6 +578,29 @@ pub struct VitalsView {
     pub doctor_failed: u32,
     pub doctor_warned: u32,
     pub doctor_pending: u32,
+    /// ECHO 2-gram 索引里的检索单元总数（FFI 17）。
+    #[uniffi(default = 0)]
+    pub index_units: u64,
+    /// 索引最近一次提交的时间（`hub/index/meta.json` 的修改时间，本地 ISO 8601）；没建过索引是 None。
+    #[uniffi(default = None)]
+    pub index_updated_at: Option<String>,
+    /// 本进程里换气停滞检测中断回合的次数（FFI 17）。
+    #[uniffi(default = 0)]
+    pub stall_breaks: u64,
+    /// 本进程里主动想起把记忆放进包尾的次数（FFI 17）。
+    #[uniffi(default = 0)]
+    pub recall_pushes: u64,
+}
+
+/// 索引规模与最近提交时间：各来源各分片的单元数求和；时间取 `meta.json` 的修改时间（它是提交点，原子替换）。
+fn index_vitals(paths: &soul_core::paths::Paths) -> (u64, Option<String>) {
+    let meta = soul_core::echo::ngram::load_meta(paths);
+    let units = meta.sources.values().flat_map(|s| s.shards.iter()).map(|s| s.units).sum();
+    let at = std::fs::metadata(paths.hub().join("index").join(soul_core::echo::ngram::META_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Millis, false));
+    (units, at)
 }
 
 #[uniffi::export]
@@ -495,7 +630,12 @@ impl SoulEngine {
         let inner = &self.inner;
         let stats = inner.agent.stats();
         let doctor = inner.last_doctor.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (index_units, index_updated_at) = index_vitals(&inner.paths);
         VitalsView {
+            index_units,
+            index_updated_at,
+            stall_breaks: stats.stall_breaks,
+            recall_pushes: stats.recall_pushes,
             uptime_secs: inner.opened_at.elapsed().as_secs(),
             sessions: inner.sessions.list().map(|l| l.len() as u32).unwrap_or(0),
             archived_sessions: inner.archive.list().map(|l| l.len() as u32).unwrap_or(0),

@@ -223,6 +223,9 @@ pub struct ExportReport {
     pub excluded: Vec<String>,
     /// 命中的密钥位置；非空表示导出被中止，一个字节都没写。
     pub blocked: Vec<SecretFinding>,
+    /// 包里 `manifest.json` 的 sha256（小写十六进制，FFI 17）；被拦下时为空。
+    #[uniffi(default = "")]
+    pub manifest_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -260,6 +263,9 @@ pub struct SessionSummary {
     pub is_lead: bool,
     /// 正在跑的回合 id。
     pub active_turn: Option<String>,
+    /// 会话级模型（FFI 17 `setSessionModel`）；None 表示跟随全局。
+    #[uniffi(default = None)]
+    pub model: Option<ModelSelection>,
 }
 
 /// 一帧的轻量视图：翻页只读索引和需要的帧，绝不碰图片原文（§5.2）。
@@ -281,6 +287,9 @@ pub struct FrameView {
     pub tool_name: Option<String>,
     /// 用户帧是插话纠偏。
     pub steer: bool,
+    /// assistant 帧里存的思考内容（FFI 17）；没有就是 None。最多 16000 字，超出截断并以「…」结尾。
+    #[uniffi(default = None)]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -302,6 +311,10 @@ pub struct UserInput {
     pub text: String,
     /// P5 之前必须为空。
     pub images: Vec<ImageInput>,
+    /// 本回合的步数上限（FFI 17）：0 = 不封顶（安全上限 500），1..=500 照用，大于 500 报 `Invalid(field = maxSteps)`；
+    /// None 用换气设置里的 `maxSteps`。
+    #[uniffi(default = None)]
+    pub max_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -320,6 +333,24 @@ pub struct ContextStats {
     pub cache_hit_ratio: Option<f64>,
     /// 和上一次请求的公共前缀占比（本地指纹）。
     pub prefix_ratio: Option<f64>,
+    /// 六槽位里另外四项的估算（FFI 17）：① persona ② manual ③ index，以及工具表。
+    #[uniffi(default = None)]
+    pub persona_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub manual_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub index_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub tools_tokens: Option<u64>,
+    /// 服务端报的缓存读 / 写 token（最近一步；FFI 17）。没报用量就是 `None`。
+    #[uniffi(default = None)]
+    pub cache_read_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub cache_write_tokens: Option<u64>,
+    /// 前缀缓存断开的原因（FFI 17）：`model-switch`、`tools-changed`、`compact`、`persona-changed`、`manual-changed`、
+    /// `index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了都是 `None`。
+    #[uniffi(default = None)]
+    pub break_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -380,7 +411,7 @@ pub struct LlmReadiness {
 }
 
 /// 供应商列表里的一项（绝不含密钥原文）。
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ProviderView {
     pub id: String,
     pub name: String,
@@ -397,10 +428,16 @@ pub struct ProviderView {
     pub preset: bool,
     pub custom: bool,
     pub created_at: u64,
+    /// 这个供应商配的温度（FFI 17）；None 表示没配，请求里用 0.7。
+    #[uniffi(default = None)]
+    pub temperature: Option<f64>,
+    /// 配的鉴权写法（FFI 17）：`auto`（按协议默认）/ `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`。
+    #[uniffi(default = "auto")]
+    pub auth_style: String,
 }
 
 /// 保存自定义供应商（预设不能用它改；给预设存 key 用 `set_api_key`）。
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ProviderInput {
     pub id: String,
     pub name: String,
@@ -410,6 +447,12 @@ pub struct ProviderInput {
     pub models: Option<Vec<String>>,
     /// 明文只在这一次调用里经过，进 Keystore 加密后就丢掉。不填表示不改 key。
     pub api_key: Option<String>,
+    /// 温度 0..=2（FFI 17）；不填用 0.7。
+    #[uniffi(default = None)]
+    pub temperature: Option<f64>,
+    /// 鉴权写法（FFI 17）：`auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；不填按协议默认。
+    #[uniffi(default = None)]
+    pub auth_style: Option<String>,
 }
 
 /// 选定默认供应商和模型（P2 新增，§5.3 里没有的接口）。
@@ -459,6 +502,10 @@ pub struct BootstrapReport {
     pub skipped: Vec<String>,
     pub seeded_rows: Vec<u64>,
     pub seed_error: Option<String>,
+    /// 这次打开时换上暂存还原（`arkRestore`）的结果，一句给人看的话：换好了、接着换完了、暂缓、失败已退回（FFI 17）。
+    /// 没有待换的还原时为空。
+    #[uniffi(default = None)]
+    pub restore_note: Option<String>,
 }
 
 // —— 账本 ——
@@ -488,6 +535,13 @@ pub struct LedgerQuery {
     pub after_row: u64,
     /// 最多 500。
     pub limit: u32,
+    /// 只要这一种类型（FFI 17）。空串或 null 不筛。
+    /// 筛选时 `after_row` 仍是账本行号、`limit` 按符合条件的行数算；`LedgerPage.total` 照旧是整本账的行数。
+    #[uniffi(default = None)]
+    pub entry_type: Option<String>,
+    /// 关键字（FFI 17）：不分大小写，匹配正文、感受、引用和写入者。空串或 null 不筛。
+    #[uniffi(default = None)]
+    pub keyword: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -580,6 +634,28 @@ pub struct ToolEvent {
     pub args_preview: String,
     pub result_preview: Option<String>,
     pub duration_ms: Option<u64>,
+    /// 并发批次号（FFI 17）：同一批并发执行的只读工具共用一个非零批次号（每回合内递增）；0 表示单独执行。
+    #[uniffi(default = 0)]
+    pub batch: u32,
+}
+
+/// 主动想起放进包尾的一条旧记忆（FFI 17，`TurnObserver.on_memory_recall`）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MemoryRecall {
+    /// 门牌：`v4log:<会话>#seq=<n>`、`墨:<行>`、`file:soul/<路径>:<行>`。
+    pub ptr: String,
+    /// 命中处前后截出来，不超过 200 字。
+    pub snippet: String,
+    pub score: f64,
+    /// 检索面，和 `echoSearch` 的命中用同一个枚举。
+    pub surface: crate::echo_ffi::EchoSurface,
+    /// 记忆同步进来的账本行：「来自 <电脑名>」；别的为 `None`。
+    pub origin: Option<String>,
+    /// 命中会话帧时：那个会话的 id 和标题（对话页显示线索用）；别的为 `None`。
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    /// 那一条的时间（本地时区 RFC 3339）；书房条目为 `None`。
+    pub t: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -621,6 +697,12 @@ pub struct UsageView {
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
     pub calls: u32,
+    /// 缓存写入（FFI 17）。
+    #[uniffi(default = 0)]
+    pub cache_write_tokens: u64,
+    /// 缓存未命中（FFI 17）：openai / gemini 口径是输入 − 命中（DeepSeek 用它自己报的数），anthropic 口径是未缓存 + 写入。
+    #[uniffi(default = 0)]
+    pub cache_miss_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

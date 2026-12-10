@@ -174,9 +174,19 @@ pub fn preview(p: &Paths, sessions: &SessionStore, spec: &ArmSpec, exclude: Opti
     Err(ContinuityError::Invalid("未找到可用的历史主会话".into()))
 }
 
-/// 装填（覆盖旧的）。
-pub fn arm(p: &Paths, sessions: &SessionStore, spec: &ArmSpec, now: chrono::DateTime<chrono::Local>) -> Result<Arm, ContinuityError> {
-    let (rounds, max_chars, ttl) = clamp_spec(spec.rounds, spec.max_chars, spec.ttl_minutes);
+/// 装填会续上什么（[`arm`] 和装填前预览共用：同一套取材和校验，本身不写盘）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Planned {
+    /// `latest_tail` / `session`，同 `arm.json` 的 `mode`。
+    pub mode: String,
+    /// 指定会话模式就是那个会话；热尾模式是取材的会话；热尾加自定义文本时没有。
+    pub session_id: Option<String>,
+    pub text: String,
+    pub source_summary: String,
+}
+
+/// 算出装填正文：有自定义文本就用它，否则按模式取材；太短（不到 [`MIN_PAYLOAD_CHARS`] 字）拒绝。
+pub fn plan(p: &Paths, sessions: &SessionStore, spec: &ArmSpec) -> Result<Planned, ContinuityError> {
     let (payload, summary, sid) = match spec.custom_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => (t.to_string(), "自定义文本".to_string(), String::new()),
         None => preview(p, sessions, spec, None)?,
@@ -184,18 +194,31 @@ pub fn arm(p: &Paths, sessions: &SessionStore, spec: &ArmSpec, now: chrono::Date
     if payload.chars().count() < MIN_PAYLOAD_CHARS {
         return Err(ContinuityError::Invalid("初始化文本过短，拒绝装填".into()));
     }
+    let (mode, session_id) = match &spec.mode {
+        Mode::RecentTail => ("latest_tail", sid),
+        Mode::Session(s) => ("session", s.clone()),
+    };
+    Ok(Planned {
+        mode: mode.into(),
+        session_id: (!session_id.is_empty()).then_some(session_id),
+        text: payload,
+        source_summary: summary,
+    })
+}
+
+/// 装填（覆盖旧的）。
+pub fn arm(p: &Paths, sessions: &SessionStore, spec: &ArmSpec, now: chrono::DateTime<chrono::Local>) -> Result<Arm, ContinuityError> {
+    let (rounds, max_chars, ttl) = clamp_spec(spec.rounds, spec.max_chars, spec.ttl_minutes);
+    let planned = plan(p, sessions, spec)?;
     let a = Arm {
-        mode: match spec.mode {
-            Mode::RecentTail => "latest_tail".into(),
-            Mode::Session(_) => "session".into(),
-        },
-        session_id: if let Mode::Session(s) = &spec.mode { s.clone() } else { sid },
+        mode: planned.mode,
+        session_id: planned.session_id.unwrap_or_default(),
         turns: rounds,
         max_chars,
         ttl_minutes: ttl,
         target_host: "soul".into(),
-        source_summary: summary,
-        payload_text: payload,
+        source_summary: planned.source_summary,
+        payload_text: planned.text,
         armed_at: now.to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
         expires_at: (ttl > 0).then(|| (now + chrono::Duration::minutes(ttl as i64)).to_rfc3339_opts(chrono::SecondsFormat::Millis, false)),
     };
@@ -267,6 +290,69 @@ pub fn reconcile(p: &Paths, sessions: &SessionStore) -> io::Result<bool> {
     Ok(false)
 }
 
+/// 续接沿革里的一条（FFI 17 `continuityHistory`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogRecord {
+    pub at: String,
+    /// `armed` / `consumed` / `disarmed` / `expired`。
+    pub action: &'static str,
+    pub mode: Option<String>,
+    pub session_id: Option<String>,
+    pub chars: u32,
+}
+
+/// 读 `continuity.log.jsonl`，新的在前，最多 `limit` 条；没有日志就是空表，坏行跳过。
+///
+/// - 事件名照仓库写的是 arm / consume / disarm / expired，另有启动对账补记的 reconcile。映射：arm → `armed`；
+///   consume、reconcile → `consumed`（reconcile 是「帧写了、装填没来得及清」的那次消费）；disarm → `disarmed`；
+///   expired → `expired`。
+/// - 日志里只有装填那一行记了模式和字数：消费、过期按 `armedAt` 对回那次装填补上；撤销不带 `armedAt`，取它之前还挂着的那次装填。
+/// - 会话：消费记的是注入进去的那个会话；装填那一行没记会话，为空。
+pub fn history(p: &Paths, limit: usize) -> io::Result<Vec<LogRecord>> {
+    let text = match fs::read_to_string(log_path(p)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    // armedAt → (模式, 字数)
+    let mut arms: std::collections::HashMap<String, (Option<String>, u32)> = std::collections::HashMap::new();
+    // 还挂着的那次装填：(armedAt, 模式, 字数)
+    let mut live: Option<(String, Option<String>, u32)> = None;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        let at = s("t").unwrap_or_default();
+        let chars = v.get("chars").and_then(Value::as_u64).map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let rec = match v.get("event").and_then(Value::as_str).unwrap_or("") {
+            "arm" => {
+                let (mode, c) = (s("mode"), chars.unwrap_or(0));
+                arms.insert(at.clone(), (mode.clone(), c));
+                live = Some((at.clone(), mode.clone(), c));
+                LogRecord { at, action: "armed", mode, session_id: None, chars: c }
+            }
+            ev @ ("consume" | "reconcile" | "expired") => {
+                let armed_at = s("armedAt");
+                let (mode, c) = armed_at.as_ref().and_then(|a| arms.get(a).cloned()).unwrap_or((None, 0));
+                if live.as_ref().is_some_and(|l| Some(&l.0) == armed_at.as_ref()) {
+                    live = None;
+                }
+                let action = if ev == "expired" { "expired" } else { "consumed" };
+                LogRecord { at, action, mode, session_id: s("sessionId"), chars: chars.unwrap_or(c) }
+            }
+            "disarm" => {
+                let (mode, c) = live.take().map(|l| (l.1, l.2)).unwrap_or((None, 0));
+                LogRecord { at, action: "disarmed", mode, session_id: None, chars: c }
+            }
+            _ => continue,
+        };
+        out.push(rec);
+    }
+    out.reverse();
+    out.truncate(limit);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +419,63 @@ mod tests {
         let fresh = s.create(None).unwrap().id;
         say(&s, &fresh, FrameType::User, "你好");
         assert!(consume(&p, &s, &fresh, later).unwrap().is_none());
+    }
+
+    /// 预览和装填同一套取材与校验，预览一个字节都不写；沿革按动作映射，消费 / 过期 / 撤销补上那次装填的模式和字数。
+    #[test]
+    fn plan_matches_arm_and_history_maps_actions() {
+        let (_d, p, s) = world();
+        let old = s.create(Some("昨天")).unwrap().id;
+        say(&s, &old, FrameType::User, "昨天聊到哪里了，足够长足够长足够长足够长");
+        say(&s, &old, FrameType::Assistant, "聊到周末去爬山，足够长足够长足够长足够长");
+        assert!(history(&p, 10).unwrap().is_empty(), "还没有日志");
+        let planned = plan(&p, &s, &spec()).unwrap();
+        assert_eq!((planned.mode.as_str(), planned.session_id.as_deref()), ("latest_tail", Some(old.as_str())));
+        assert!(!dir(&p).exists(), "预览不写盘");
+        let pinned = plan(&p, &s, &ArmSpec { mode: Mode::Session(old.clone()), ..spec() }).unwrap();
+        assert_eq!((pinned.mode.as_str(), pinned.session_id.as_deref()), ("session", Some(old.as_str())));
+        let custom = plan(&p, &s, &ArmSpec { custom_text: Some("自定义的续接正文，".repeat(4)), ..spec() }).unwrap();
+        assert_eq!((custom.session_id, custom.source_summary.as_str()), (None, "自定义文本"));
+        assert!(matches!(plan(&p, &s, &ArmSpec { custom_text: Some("太短".into()), ..spec() }), Err(ContinuityError::Invalid(_))));
+        assert!(matches!(plan(&p, &s, &ArmSpec { mode: Mode::Session("s_00000000000000ff".into()), ..spec() }), Err(ContinuityError::Invalid(_))));
+
+        let now = chrono::Local::now();
+        // ① 装填 → 消费
+        let a1 = arm(&p, &s, &spec(), now).unwrap();
+        assert_eq!(a1.payload_text, planned.text, "装填的正文就是预览的正文");
+        let new = s.create(None).unwrap().id;
+        say(&s, &new, FrameType::User, "接着说");
+        consume(&p, &s, &new, now).unwrap().expect("应注入");
+        // ② 装填（指定会话）→ 过期
+        let a2 = arm(&p, &s, &ArmSpec { mode: Mode::Session(old.clone()), ..spec() }, now + chrono::Duration::seconds(1)).unwrap();
+        assert!(status(&p, now + chrono::Duration::minutes(40)).unwrap().is_none());
+        // ③ 装填 → 撤销
+        arm(&p, &s, &spec(), now + chrono::Duration::seconds(2)).unwrap();
+        assert!(disarm(&p).unwrap());
+        // 启动对账补记的那种（只有 armedAt 和会话）
+        log(&p, json!({"t": "x", "event": "reconcile", "sessionId": new, "armedAt": a1.armed_at})).unwrap();
+        // 坏行跳过
+        fs::OpenOptions::new().append(true).open(log_path(&p)).unwrap().write_all(b"not json\n").unwrap();
+
+        let h = history(&p, 100).unwrap();
+        let brief: Vec<(&str, Option<&str>, Option<&str>)> = h.iter().map(|r| (r.action, r.mode.as_deref(), r.session_id.as_deref())).collect();
+        assert_eq!(
+            brief,
+            vec![
+                ("consumed", Some("latest_tail"), Some(new.as_str())),
+                ("disarmed", Some("latest_tail"), None),
+                ("armed", Some("latest_tail"), None),
+                ("expired", Some("session"), None),
+                ("armed", Some("session"), None),
+                ("consumed", Some("latest_tail"), Some(new.as_str())),
+                ("armed", Some("latest_tail"), None),
+            ]
+        );
+        let n1 = a1.payload_text.chars().count() as u32;
+        assert!(h[0].chars == n1 && h[5].chars == n1 && h[6].chars == n1, "消费和对账补上装填的字数");
+        assert_eq!(h[3].chars, a2.payload_text.chars().count() as u32, "过期补上那次装填的字数");
+        assert_eq!(h[6].at, a1.armed_at, "装填那一行的时间就是 armedAt");
+        assert_eq!(history(&p, 2).unwrap(), h[..2].to_vec(), "新的在前，取前 limit 条");
     }
 
     /// 续接时被杀：写帧之前被杀，装填还在、下次照样注入；写帧之后、清装填之前被杀，启动对账补清，不会注入两次。

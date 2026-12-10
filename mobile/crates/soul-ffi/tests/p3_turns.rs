@@ -21,6 +21,7 @@ enum Ev {
     Tool(ToolEvent),
     Ask(AskUserRequest),
     Approval(ApprovalRequest),
+    Recall(MemoryRecall),
     Finished(TurnSummary),
 }
 
@@ -91,6 +92,10 @@ impl TurnObserver for Obs {
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _: String, r: MemoryRecall) -> Result<(), UiCallbackError> {
+        self.0.push(Ev::Recall(r));
+        Ok(())
+    }
     fn on_finished(&self, _: String, s: TurnSummary) -> Result<(), UiCallbackError> {
         self.0.push(Ev::Finished(s));
         Ok(())
@@ -131,6 +136,8 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -140,7 +147,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
 }
 
 fn input(text: &str) -> UserInput {
-    UserInput { text: text.into(), images: vec![] }
+    UserInput { text: text.into(), images: vec![], max_steps: None }
 }
 
 fn tool_results(w: &World) -> Vec<String> {
@@ -313,6 +320,71 @@ fn busy_not_configured_and_cancel() {
     // 取消后同一个会话可以马上再开
     std::thread::sleep(Duration::from_millis(50));
     assert!(w.engine.active_turns().is_empty());
+}
+
+/// FFI 17 主动想起：话题连续停留两轮（默认 dwellTurns = 2），第二轮把别的会话里说过的那句带门牌放进包尾，
+/// 经 on_memory_recall 推一次，在 on_finished 之前；当前会话最近的帧不算；包尾不落盘。
+#[test]
+fn memory_recall_pushed_over_ffi() {
+    let w = world(|_, _| mock::sse_text(&["好"]));
+    let other = w.engine.create_session(Some("以前聊过".into())).unwrap().session_id;
+    let (rec, o) = obs();
+    w.engine.start_turn(other.clone(), input("番茄炒蛋怎么做才好吃：先炒蛋再炒番茄"), o).unwrap();
+    rec.finished();
+    // 第一轮：话题才停留 1 轮，不放
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("番茄炒蛋怎么做好吃"), o).unwrap();
+    rec.finished();
+    assert!(rec.all().iter().all(|e| !matches!(e, Ev::Recall(_))));
+    // 第二轮：还在这个话题上，放分数最高的那条（自己这个会话里刚说的不算）
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("番茄炒蛋怎么做才好吃呢"), o).unwrap();
+    rec.finished();
+    let evs = rec.all();
+    let recalls: Vec<(usize, MemoryRecall)> = evs.iter().enumerate().filter_map(|(i, e)| if let Ev::Recall(r) = e { Some((i, r.clone())) } else { None }).collect();
+    assert_eq!(recalls.len(), 1, "{evs:?}");
+    let (at, r) = &recalls[0];
+    assert!(*at < evs.len() - 1 && matches!(evs.last(), Some(Ev::Finished(_))), "在 on_finished 之前");
+    assert_eq!((r.ptr.clone(), r.surface, r.origin.clone()), (format!("v4log:{other}#seq=1"), soul_ffi::echo_ffi::EchoSurface::Sessions, None));
+    assert_eq!((r.session_id.as_deref(), r.session_title.as_deref()), (Some(other.as_str()), Some("以前聊过")));
+    assert!(r.t.as_deref().is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok()), "{r:?}");
+    assert!(r.score >= 0.6 && r.snippet.contains("先炒蛋再炒番茄") && r.snippet.chars().count() <= 200, "{r:?}");
+    let body = w.mock.bodies().last().cloned().unwrap();
+    let tail = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(tail.contains("主动想起") && tail.contains(&r.ptr) && tail.contains("不一定相关"), "{tail}");
+    let frames = w.engine.frames(w.sid.clone(), None, 50).unwrap().frames;
+    assert!(frames.iter().all(|f| !f.text.contains("主动想起")), "包尾不落盘");
+}
+
+/// R-18：回合结束后马上做一次增量索引，不扫尾帧（fresh = false）也能搜到这一轮说的话；不等心跳。
+#[test]
+fn turn_end_indexes_the_session() {
+    let w = world(|_, _| mock::sse_text(&["记下了"]));
+    let (rec, o) = obs();
+    w.engine.start_turn(w.sid.clone(), input("检索暗号 翡翠钟楼"), o).unwrap();
+    rec.finished();
+    let q = || soul_ffi::echo_ffi::EchoQuery {
+        query: "翡翠钟楼".into(),
+        surfaces: vec![],
+        session_id: None,
+        mode: soul_ffi::echo_ffi::SearchMode::All,
+        since: None,
+        until: None,
+        kinds: vec![],
+        limit: 10,
+        fresh: false,
+    };
+    // 索引在 on_finished 之后的后台任务里写，最多等 5 秒
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let r = w._rt.block_on(w.engine.echo_search(q())).unwrap();
+        if r.hits.iter().any(|h| h.session_id.as_deref() == Some(w.sid.as_str()) && h.kind == "user") {
+            assert!(r.indexed_units > 0 && r.index_updated_at.is_some(), "{r:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "回合结束 5 秒后索引里还没有这一轮的话：{r:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// 翻页、按需取图、账本用会话身份写。

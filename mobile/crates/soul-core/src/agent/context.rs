@@ -120,6 +120,22 @@ pub fn select_active_window(frames: &[Frame]) -> Vec<Frame> {
     out
 }
 
+/// 尾读截断以后（S-03），开头可能留下「调用在尾读范围外」的工具结果：去掉没有对应 tool_call 的 tool_result
+/// （协议要求工具结果前面有调用）。没有 `callId` 的照旧留着。
+pub fn drop_orphan_tool_results(frames: &mut Vec<Frame>) {
+    let mut calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    frames.retain(|f| match f.kind.as_str() {
+        "tool_call" => {
+            if let Some(id) = f.str_field("callId") {
+                calls.insert(id.to_string());
+            }
+            true
+        }
+        "tool_result" => f.str_field("callId").is_none_or(|id| calls.contains(id)),
+        _ => true,
+    });
+}
+
 fn utf16_slice(s: &str, from: usize, to: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().collect();
     String::from_utf16_lossy(&units[from.min(units.len())..to.min(units.len())])
@@ -231,7 +247,8 @@ pub fn prepend_to_last_or_push_user(msgs: &mut Vec<Value>, text: &str) {
     push_merged_user(msgs, txt, None);
 }
 
-fn has_image_payload(im: &Value) -> bool {
+/// 这张图能不能重放（有 `data` / `url` / `image_url`）。尾读的占位图没有这些，所以不算（见 `SessionStore::read_frames`）。
+pub fn has_image_payload(im: &Value) -> bool {
     ["data", "url", "image_url"].iter().any(|k| match im.get(*k) {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Null) | None => false,
@@ -438,6 +455,23 @@ pub fn prefix_match(prev: &Fingerprint, curr: &Fingerprint) -> (u64, f64) {
     (matched, ratio)
 }
 
+/// 前缀从哪儿断开（仓库 `analyzePrefixCacheStability` 的 `breakAtIndex`）：上一次的每一条都原样出现在这一次的开头，
+/// 就算没断，返回 None；否则返回断点下标和那条消息的角色（这一次的；这一次更短时取上一次的）。工具表变了算断在 0。
+pub fn prefix_break_at(prev: &Fingerprint, curr: &Fingerprint) -> Option<(usize, String)> {
+    if prev.tools_hash != curr.tools_hash {
+        let role = curr.entries.first().or(prev.entries.first()).map(|e| e.role.clone()).unwrap_or_default();
+        return Some((0, role));
+    }
+    for (i, p) in prev.entries.iter().enumerate() {
+        match curr.entries.get(i) {
+            Some(c) if c.msg_hash == p.msg_hash && c.cumulative_hash == p.cumulative_hash => {}
+            Some(c) => return Some((i, c.role.clone())),
+            None => return Some((i, p.role.clone())),
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +541,36 @@ mod tests {
         assert_eq!(a, b);
         let c = a.fields["content"].as_str().unwrap();
         assert!(c.contains("v4log:s_0123456789abcdef#seq=7") && utf16_len(c) < 25_000);
+    }
+
+    /// 尾读截断后：调用在范围外的工具结果去掉，同批里调用在范围内的留着。
+    #[test]
+    fn orphan_tool_results_dropped() {
+        let mut frames = vec![
+            fr(10, "tool_result", json!({"callId": "a", "content": "孤立"})),
+            fr(11, "tool_call", json!({"callId": "b", "name": "x"})),
+            fr(12, "tool_result", json!({"callId": "c0", "content": "同批但调用在范围外"})),
+            fr(13, "tool_result", json!({"callId": "b", "content": "有调用"})),
+            fr(14, "tool_result", json!({"content": "没有 callId 的照旧"})),
+            fr(15, "user", json!({"text": "嗯"})),
+        ];
+        drop_orphan_tool_results(&mut frames);
+        assert_eq!(frames.iter().map(|f| f.seq).collect::<Vec<_>>(), [11, 13, 14, 15]);
+    }
+
+    /// 前缀断点：完整保留时 None；改了某一条断在那一条；变短了断在上一次多出来的那条；工具表变了断在 0。
+    #[test]
+    fn prefix_break_points() {
+        let m = |r: &str, c: &str| json!({"role": r, "content": c});
+        let a = prefix_fingerprint(&[m("system", "s"), m("user", "u"), m("tool", "t")], &[]);
+        let longer = prefix_fingerprint(&[m("system", "s"), m("user", "u"), m("tool", "t"), m("user", "再来")], &[]);
+        assert_eq!(prefix_break_at(&a, &longer), None);
+        let folded = prefix_fingerprint(&[m("system", "s"), m("user", "u"), m("tool", "折叠了")], &[]);
+        assert_eq!(prefix_break_at(&a, &folded), Some((2, "tool".to_string())));
+        let shorter = prefix_fingerprint(&[m("system", "s"), m("user", "u")], &[]);
+        assert_eq!(prefix_break_at(&a, &shorter), Some((2, "tool".to_string())));
+        let tools = prefix_fingerprint(&[m("system", "s")], &[json!({"name": "t"})]);
+        assert_eq!(prefix_break_at(&a, &tools), Some((0, "system".to_string())));
     }
 
     #[test]

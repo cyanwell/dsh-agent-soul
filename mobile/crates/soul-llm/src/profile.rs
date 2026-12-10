@@ -118,13 +118,25 @@ pub fn is_keyless(provider_id: &str, base_url: &str, protocol: &str) -> bool {
     KEYLESS_PROVIDER_IDS.contains(&id.as_str()) && proto == "openai" && is_private_host(&host)
 }
 
-/// 鉴权头的写法。
+/// 鉴权的写法（电脑端 setup 的 `authStyle`：auto / bearer / x-api-key / both / api-key / query / none）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthStyle {
+    /// `Authorization: Bearer <key>`。
     Bearer,
+    /// `x-api-key: <key>`。
     XApiKey,
+    /// 两个头都带。
     Both,
+    /// `api-key: <key>`（Azure 风格的网关）。
+    ApiKey,
+    /// 地址查询参数 `key=<key>`；不带鉴权头。带 key 的地址绝不进日志和报错。
+    Query,
+    /// 不发任何鉴权（自建网关、内网服务），也不要求填 key。
+    None,
 }
+
+/// 合法的鉴权写法（含表示「按协议默认」的 `auto`）。
+pub const AUTH_STYLES: [&str; 7] = ["auto", "bearer", "x-api-key", "both", "api-key", "query", "none"];
 
 impl AuthStyle {
     pub fn default_for(protocol: Protocol) -> AuthStyle {
@@ -133,6 +145,39 @@ impl AuthStyle {
             _ => AuthStyle::Bearer,
         }
     }
+
+    /// 解析用户填的写法：空串和 `auto` 是 `Ok(None)`（按协议默认）；不认识的写法报错。
+    pub fn parse(s: &str) -> Result<Option<AuthStyle>, String> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "auto" => Ok(None),
+            "bearer" => Ok(Some(AuthStyle::Bearer)),
+            "x-api-key" => Ok(Some(AuthStyle::XApiKey)),
+            "both" => Ok(Some(AuthStyle::Both)),
+            "api-key" => Ok(Some(AuthStyle::ApiKey)),
+            "query" => Ok(Some(AuthStyle::Query)),
+            "none" => Ok(Some(AuthStyle::None)),
+            other => Err(format!("不认识的鉴权写法：{other}（只能是 {}）", AUTH_STYLES.join(" / "))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthStyle::Bearer => "bearer",
+            AuthStyle::XApiKey => "x-api-key",
+            AuthStyle::Both => "both",
+            AuthStyle::ApiKey => "api-key",
+            AuthStyle::Query => "query",
+            AuthStyle::None => "none",
+        }
+    }
+}
+
+/// 默认温度（电脑端 `temperature == null ? 0.7`）。
+pub const DEFAULT_TEMPERATURE: f64 = 0.7;
+
+/// 合法的温度（0..=2，有限值）；不合法返回 None。
+pub fn valid_temperature(t: Option<f64>) -> Option<f64> {
+    t.filter(|v| v.is_finite() && (0.0..=2.0).contains(v))
 }
 
 /// 一个供应商的配置，不含任何密钥原文（密钥按 `key_ref` 在组装请求时才取）。
@@ -149,6 +194,10 @@ pub struct ProviderConfig {
     pub enabled: bool,
     pub custom: bool,
     pub created_at: u64,
+    /// 温度（0..=2）；None 用默认 0.7。
+    pub temperature: Option<f64>,
+    /// 鉴权写法（见 [`AuthStyle::parse`]）；None 或 `auto` 按协议默认。
+    pub auth_style: Option<String>,
 }
 
 /// 单次调用最终生效的档案。
@@ -177,8 +226,9 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// 不需要 key：本机 / 局域网免 key 端点，或者鉴权写法是 `none`（不发鉴权）。
     pub fn keyless(&self) -> bool {
-        is_keyless(&self.id, &self.base_url, self.protocol.as_str())
+        self.auth_style == AuthStyle::None || is_keyless(&self.id, &self.base_url, self.protocol.as_str())
     }
 
     /// 配好了：启用、有地址、有 key 或免 key（仓库 `ready(providerId)`）。
@@ -224,13 +274,14 @@ pub fn normalize_provider_profile(raw: &ProviderConfig) -> Result<Profile, LlmEr
         models,
         key_ref: raw.key_ref.clone().filter(|r| !r.trim().is_empty()),
         max_tokens: 4096,
-        temperature: 0.7,
+        temperature: valid_temperature(raw.temperature).unwrap_or(DEFAULT_TEMPERATURE),
         reasoning_effort: "",
         strict_no_thinking: false,
         prompt_cache: true,
         prompt_cache_key: String::new(),
         force_prompt_cache_key: false,
-        auth_style: AuthStyle::default_for(protocol),
+        // 写法不认识（文件被手改坏）时按协议默认，不让整个供应商不可用
+        auth_style: raw.auth_style.as_deref().and_then(|s| AuthStyle::parse(s).ok().flatten()).unwrap_or(AuthStyle::default_for(protocol)),
         enabled: raw.enabled,
         custom: raw.custom && preset.is_none(),
         created_at: raw.created_at,
@@ -349,5 +400,41 @@ mod tests {
         assert_eq!((custom.base_url.as_str(), custom.models.clone()), ("https://relay.example/v1", vec!["deepseek-v4.1-flash".to_string()]));
         assert!(custom.configured() && custom.custom);
         assert!(is_deepseek(&custom) && !is_official_deepseek_endpoint(&custom) && is_deepseek_v4_or_flash(&custom.model));
+    }
+
+    /// 鉴权写法与温度（FFI 17，UI-CONTRACT §1.17 G）：auto 按协议默认；坏值宽松回落；none 不要 key。
+    #[test]
+    fn auth_style_and_temperature() {
+        assert_eq!(AuthStyle::parse(" Auto "), Ok(None));
+        assert_eq!(AuthStyle::parse(""), Ok(None));
+        for s in &AUTH_STYLES[1..] {
+            let st = AuthStyle::parse(s).unwrap().unwrap();
+            assert_eq!(st.as_str(), *s, "往返一致");
+        }
+        assert!(AuthStyle::parse("cookie").is_err());
+        let base = |style: Option<&str>, temp: Option<f64>, proto: &str| {
+            normalize_provider_profile(&ProviderConfig {
+                id: "my-relay".into(),
+                protocol: Some(proto.into()),
+                base_url: Some("https://relay.example/v1".into()),
+                enabled: true,
+                custom: true,
+                temperature: temp,
+                auth_style: style.map(str::to_string),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(base(None, None, "anthropic").auth_style, AuthStyle::XApiKey);
+        assert_eq!(base(Some("auto"), None, "openai").auth_style, AuthStyle::Bearer);
+        assert_eq!(base(Some("query"), None, "gemini").auth_style, AuthStyle::Query);
+        assert_eq!(base(Some("乱写"), None, "anthropic").auth_style, AuthStyle::XApiKey, "坏值按协议默认");
+        assert_eq!(base(None, Some(1.3), "openai").temperature, 1.3);
+        assert_eq!(base(None, None, "openai").temperature, DEFAULT_TEMPERATURE);
+        assert_eq!(base(None, Some(9.0), "openai").temperature, DEFAULT_TEMPERATURE, "越界的温度回落默认");
+        assert_eq!(base(None, Some(f64::NAN), "openai").temperature, DEFAULT_TEMPERATURE);
+        let none = base(Some("none"), None, "openai");
+        assert!(none.keyless() && none.configured(), "不发鉴权的供应商不要 key");
+        assert!(!base(Some("query"), None, "openai").keyless());
     }
 }

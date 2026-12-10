@@ -37,6 +37,9 @@ impl TurnObserver for Quiet {
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _: String, _: MemoryRecall) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
     fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), UiCallbackError> {
         Ok(())
     }
@@ -161,6 +164,8 @@ fn reasoning_passback_and_context_vitals() {
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -171,9 +176,9 @@ fn reasoning_passback_and_context_vitals() {
     assert_eq!((v.estimated_tokens, v.level, v.can_compact, v.calibrated), (0, ContextLevel::Ok, false, false));
     assert_eq!((v.window_tokens, v.window_source, v.budget_tokens), (1_048_576, WindowSource::Default, 40_000));
 
-    engine.start_turn(sid.clone(), UserInput { text: "看目录".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "看目录".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
-    engine.start_turn(sid.clone(), UserInput { text: "再来".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "再来".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
     let b = srv.bodies();
     assert_eq!(b.len(), 3);
@@ -218,18 +223,20 @@ fn compact_session_manual() {
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
     let sid = engine.create_session(Some("换气".into())).unwrap().session_id;
     assert!(matches!(rt.block_on(engine.compact_session("s_nope".into(), false)), Err(SoulError::NotFound { .. })));
     // 只有一问一答：帧太少，不压，也不报错
-    engine.start_turn(sid.clone(), UserInput { text: "第一句".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "第一句".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
     let r = rt.block_on(engine.compact_session(sid.clone(), false)).unwrap();
     assert_eq!((r.compacted, r.reason.as_str()), (false, "below-min-frames"));
     for i in 0..8 {
-        engine.start_turn(sid.clone(), UserInput { text: format!("第 {i} 件事：决定先把渲染管线修好"), images: vec![] }, Arc::new(Quiet)).unwrap();
+        engine.start_turn(sid.clone(), UserInput { text: format!("第 {i} 件事：决定先把渲染管线修好"), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
         wait_idle(&engine);
     }
     // 规则版
@@ -245,7 +252,7 @@ fn compact_session_manual() {
     assert_eq!(engine.context_vitals(sid.clone()).unwrap().last_checkpoint_seq, Some(seq));
     // 用模型：回的不是 JSON → 退回规则版，照样压缩
     for i in 0..6 {
-        engine.start_turn(sid.clone(), UserInput { text: format!("后来又聊了第 {i} 件"), images: vec![] }, Arc::new(Quiet)).unwrap();
+        engine.start_turn(sid.clone(), UserInput { text: format!("后来又聊了第 {i} 件"), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
         wait_idle(&engine);
     }
     let r = rt.block_on(engine.compact_session(sid.clone(), true)).unwrap();
@@ -253,6 +260,6 @@ fn compact_session_manual() {
     assert_eq!((r.reason.as_str(), r.degrade_reason.as_deref()), ("manual-compact", Some("invalid-json")));
     assert!(srv.bodies().iter().any(|b| b.to_string().contains("会话检查点语义提炼")), "确实问过模型");
     // 换气期间登记的占用已经放开：可以接着发消息
-    engine.start_turn(sid.clone(), UserInput { text: "接着聊".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "接着聊".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
 }

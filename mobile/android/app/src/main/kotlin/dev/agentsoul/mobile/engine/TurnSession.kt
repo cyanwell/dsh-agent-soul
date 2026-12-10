@@ -3,6 +3,7 @@ package dev.agentsoul.mobile.engine
 import android.util.Log
 import dev.agentsoul.mobile.core.ApprovalRequest
 import dev.agentsoul.mobile.core.AskUserRequest
+import dev.agentsoul.mobile.core.MemoryRecall
 import dev.agentsoul.mobile.core.TextChunk
 import dev.agentsoul.mobile.core.ToolEvent
 import dev.agentsoul.mobile.core.TurnObserver
@@ -32,6 +33,8 @@ data class TurnUiState(
     val callbacksAfterFinish: Int = 0,
     val pendingAsk: AskUserRequest? = null,
     val pendingApproval: ApprovalRequest? = null,
+    /** 主动想起放进这一轮包尾的旧记忆（FFI 17，每个回合至多一条）。 */
+    val recalls: List<MemoryRecall> = emptyList(),
 )
 
 /**
@@ -76,6 +79,8 @@ class TurnSession : TurnObserver {
     override fun onApproval(turnId: String, request: ApprovalRequest) = reduce { it.copy(pendingApproval = request) }
 
     override fun onUsage(turnId: String, usage: UsageView) = reduce { it.copy(usage = usage) }
+
+    override fun onMemoryRecall(turnId: String, recall: MemoryRecall) = reduce { it.copy(recalls = it.recalls + recall) }
 
     override fun onFinished(turnId: String, summary: TurnSummary) = reduce {
         it.copy(turnId = turnId, finished = summary, pendingAsk = null, pendingApproval = null)

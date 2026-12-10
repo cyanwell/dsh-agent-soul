@@ -11,8 +11,20 @@
 //! 2.5.0 起：装配前把过往回合的工具结果折成「摘要 + 门牌」（[`super::fold`]）；流式推理过换气过程熔断
 //! （[`super::guard`]），判到复读就掐断请求、落 `huanqi-break` 事件、按设置压缩一次，回合以 `LoopFused` 结束。
 //! 回合配置可热更新（[`AgentLoop::set_config`]），每个回合开头取一次快照。
+//!
+//! FFI 17：
+//! - 插话不丢（H-04）：回合以步数上限、熔断、失败、结果不明结束时，剩下的插话落成 `steer:true` 的 user 帧留在会话里
+//!   （[`TurnIo::drain_steers`] 原子地取走并关门），下一回合自然进上下文；取消照旧丢弃；
+//! - 换气停滞检测（H-14，[`super::stall`]）：连续停滞到阈值以 `LoopFused` 中断，落 `huanqi-stall` 事件；
+//!   要自然结束时这一步仍停滞判「废轮」，提示经包尾进下一步、自动再走一步（每回合最多 1 次），落 `huanqi-stall-retry` 事件；
+//! - 主动想起（R-27，[`super::recall`]）：用户回合第 1 步按这句话查 2-gram 索引，够格就把一条旧记忆带门牌放进包尾的
+//!   hmm-chain 段，整轮冻结（同电脑端 `frozenProactiveMemoryBlock`），并经 [`TurnIo::memory_recall`] 告诉界面；
+//! - 长会话尾读（S-03）：每一步只按索引偏移读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧，图片只原样读最新一条带图的 user 帧；
+//! - 六槽位与缓存遥测：[`ContextSample`] 多了 persona / manual / index / tools 的估算、服务端缓存读写和前缀断开的原因；
+//! - 设置里的 `budgetRatio`、`checkpointModelFill`、`checkpointKeepRelational` 接进预算与回合内压缩。
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -21,19 +33,26 @@ use futures_util::FutureExt;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::backend::BackendFiller;
 use super::backend::{LlmBackend, LlmDelta, LlmFailure, LlmRequest, LlmUsage, ToolCallReq};
 use super::budget::{MIN_BUDGET, SlotInputs, assemble};
-use super::context::{Fingerprint, canonical_json, frames_to_dialog_with, prefix_fingerprint, prefix_match, select_active_window, sha256_hex};
-use super::backend::BackendFiller;
+use super::context::{
+    Fingerprint, canonical_json, drop_orphan_tool_results, estimate_tokens, frames_to_dialog_with, prefix_break_at, prefix_fingerprint, prefix_match,
+    select_active_window, sha256_hex,
+};
 use super::fold::{TOOL_LOG_READ, TOOL_LOG_READ_MANUAL_NOTE, folded_arg_guard, project_turn_fold};
 use super::guard::{GuardVerdict, ProcessGuard};
-use super::window::{Watermarks, effective_budget};
-use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
 use super::io::{ApprovalAsk, ApprovalReply, Phase, ToolNote, ToolPhase, TurnIo};
+use super::recall::{self, Recaller};
+use super::runtime_tail::{TailSection, js_trim};
+use super::stall::{StallDetector, StallVerdict};
 use super::tail::{NoteSink, StepSections, TailProvider, TailQuery, collect_sections};
 use super::turn::{self, Resolution};
+use super::window::{DEFAULT_MAX_OUTPUT, DEFAULT_WINDOW, Watermarks, effective_budget_with};
 use crate::capability::{Level, Origin, TicketGate, Verdict, evaluate, scope_hash};
-use crate::session::{Frame, FrameType, SessionStore, frame::now_ms};
+use crate::compact::{CompactOptions, TokenCalibrator, compact_session, compact_session_rules, is_context_overflow};
+use crate::session::store::ImagePolicy;
+use crate::session::{Frame, FrameType, IndexLine, SessionStore, frame::now_ms};
 use crate::tools::{ToolCtx, ToolEnv, ToolOutput, ToolRegistry, args_preview};
 
 pub const DEFAULT_MAX_STEPS: u32 = 120;
@@ -41,6 +60,13 @@ pub const HARD_SAFETY_CAP: u32 = 500;
 pub const DEFAULT_REPEAT_LIMIT: u32 = 4;
 /// 审批弹窗的有效期（同票据默认 60 秒）。
 pub const APPROVAL_EXPIRES_SEC: u32 = 60;
+/// 每一步组上下文最多读多少帧（S-03，同电脑端 context-manager 的 `fetchLimit` 默认 160）。
+pub const CONTEXT_TAIL_FRAMES: usize = 160;
+/// 尾读的起点按多少帧对齐：会话超出 [`CONTEXT_TAIL_FRAMES`] 以后，起点每长这么多帧才往后挪一次
+/// （读 120–160 帧），中间各步的正文前缀不变，前缀缓存不至于每一步都断。
+pub const CONTEXT_TAIL_ALIGN: u64 = 40;
+/// 废轮（要自然结束时这一步仍停滞）每回合最多自动补走几次，防止死循环。
+pub const STALL_RETRY_MAX: u32 = 1;
 
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
@@ -51,7 +77,7 @@ pub struct LoopConfig {
     pub repeat_limit: u32,
     pub parallel_readonly: bool,
     /// 上下文上限（电脑端 `context.maxTokens`）。后端报得出当前模型时，每一步的预算是
-    /// `min(这个上限, 按模型窗口算的预算)`，见 [`effective_budget`]；报不出就直接用它。
+    /// `min(这个上限, 按模型窗口算的预算)`，见 [`effective_budget_with`]；报不出就直接用它（为 0 时按默认窗口算）。
     pub max_tokens: u64,
     /// 回合开始时消费既视感续接装填。
     pub continuity: bool,
@@ -147,6 +173,10 @@ pub struct LoopStats {
     pub auto_compactions: u64,
     /// 换气过程熔断的次数。
     pub guard_breaks: u64,
+    /// 换气停滞检测中断回合的次数（FFI 17，给 `VitalsView.stallBreaks`）。
+    pub stall_breaks: u64,
+    /// 主动想起放进包尾的次数（FFI 17，给 `VitalsView.recallPushes`）。
+    pub recall_pushes: u64,
 }
 
 /// 系统提示里稳定的部分（① persona、③ index）。② manual 由工具表生成。
@@ -168,6 +198,8 @@ pub struct TurnInput {
     pub runtime_context: Option<String>,
     /// 取消算不算「放弃」：用户主动取消算（不再弹续跑）；自主回合到截止时间被停下不算，记为中断。
     pub cancel_is_abandon: bool,
+    /// 本回合的步数上限，覆盖设置里的 `max_steps`（0 = 不封顶，安全上限照旧）；None 用设置值（FFI 17）。
+    pub max_steps: Option<u32>,
 }
 
 impl TurnInput {
@@ -179,6 +211,7 @@ impl TurnInput {
             origin: Origin::User,
             runtime_context: None,
             cancel_is_abandon: true,
+            max_steps: None,
         }
     }
 }
@@ -207,6 +240,87 @@ pub struct ContextSample {
     pub cache_hit_ratio: Option<f64>,
     /// 这一步实际用的预算（按当前模型窗口算过）。
     pub budget_tokens: u64,
+    /// 六槽位里正文、包尾以外的几项（FFI 17）：① persona ② manual ③ index 的估算（同电脑端 `sixSlotBreakdown`，
+    /// UTF-16 长度 / 2.2），以及工具表（规范化 JSON）的估算。
+    pub persona_tokens: u64,
+    pub manual_tokens: u64,
+    pub index_tokens: u64,
+    pub tools_tokens: u64,
+    /// 服务端报的缓存读 / 写 token（这一步）；没报用量就没有。
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// 和上一次请求相比，正文前缀断开的原因（能可靠判断的才给）：`model-switch`（换了供应商 / 模型 / 思考挡位）、
+    /// `tools-changed`、`compact`（换了压缩检查点）、`persona-changed` / `manual-changed` / `index-changed`、
+    /// `window-slide`（长会话尾读的起点往后挪了）、`trimmed`（预算裁掉的老轮数变了）、`turn-fold`（新回合把上一回合的工具结果折叠了）。
+    /// 没断开、第一次请求、判断不了都是 `None`。
+    pub break_reason: Option<String>,
+}
+
+/// 某个会话上一次请求的前缀记录（只在内存里）：指纹，加上判断前缀为什么断开要用的几样。
+#[derive(Debug, Clone)]
+struct PrefixMemo {
+    fp: Fingerprint,
+    profile_key: String,
+    persona: String,
+    manual: String,
+    index: String,
+    /// 活跃窗口开头的压缩检查点。
+    checkpoint_seq: Option<u64>,
+    /// 尾读的起点（没截断时为 None）。
+    tail_start: Option<u64>,
+    /// 本回合的锚点 user 帧。
+    anchor: Option<u64>,
+    dropped_turns: usize,
+}
+
+/// 前缀断开的原因，见 [`ContextSample::break_reason`]。换了模型一律算断（服务端的前缀缓存按模型分开，
+/// 正文一字不差也用不上）；别的情况前缀完整保留时为 None。
+fn prefix_break_reason(prev: &PrefixMemo, cur: &PrefixMemo, turn_fold: bool) -> Option<&'static str> {
+    if prev.profile_key != cur.profile_key {
+        return Some("model-switch");
+    }
+    let (_, role) = prefix_break_at(&prev.fp, &cur.fp)?;
+    if prev.fp.tools_hash != cur.fp.tools_hash {
+        Some("tools-changed")
+    } else if prev.checkpoint_seq != cur.checkpoint_seq {
+        Some("compact")
+    } else if prev.persona != cur.persona {
+        Some("persona-changed")
+    } else if prev.manual != cur.manual {
+        Some("manual-changed")
+    } else if prev.index != cur.index {
+        Some("index-changed")
+    } else if prev.tail_start != cur.tail_start {
+        Some("window-slide")
+    } else if prev.dropped_turns != cur.dropped_turns {
+        Some("trimmed")
+    } else if turn_fold && prev.anchor != cur.anchor && role == "tool" {
+        // 新回合开头，上一回合的工具结果被折成「摘要 + 门牌」：唯一会改写过往工具结果的投影
+        Some("turn-fold")
+    } else {
+        None
+    }
+}
+
+/// 从索引末尾挑出这一步要读的帧（S-03）。`tail` 是索引的最后至多 `n` 行。返回挑中的行和尾读起点（没截断时为 None）。
+/// - 整个会话都在 `n` 帧以内：全要；
+/// - 超出时起点按 `align` 帧对齐（向后取整），读 (n − align, n] 帧：起点每长 `align` 帧才挪一次，中间各步的正文前缀不变；
+/// - 本回合的锚点 user 帧落在范围外（一个回合就超过了尾读范围）时钉在最前，占掉一个名额，总数仍不超过 `n`：
+///   模型不会看不到这一轮要做什么。电脑端没有这一条（它直接丢）。
+fn pick_context_lines(tail: Vec<IndexLine>, anchor: Option<&IndexLine>, n: usize, align: u64) -> (Vec<IndexLine>, Option<u64>) {
+    let n = n.max(2);
+    let truncated = tail.len() >= n && tail.first().is_some_and(|l| l.seq > 0);
+    let Some(last) = tail.last().map(|l| l.seq).filter(|_| truncated) else { return (tail, None) };
+    let align = align.max(1);
+    let start_for = |room: usize| (last + 1).saturating_sub(room as u64).div_ceil(align) * align;
+    let mut start = start_for(n);
+    let pin = anchor.filter(|a| a.seq < start).cloned();
+    if pin.is_some() {
+        start = start_for(n - 1);
+    }
+    let mut out: Vec<IndexLine> = pin.into_iter().collect();
+    out.extend(tail.into_iter().filter(|l| l.seq >= start));
+    (out, Some(start))
 }
 
 #[derive(Debug, Clone)]
@@ -230,12 +344,27 @@ pub struct AgentLoop {
     prompt: RwLock<SystemPrompt>,
     /// 回合配置，可热更新（[`AgentLoop::set_config`]）；每个回合开头取一次快照，回合中途不变。
     config: RwLock<LoopConfig>,
-    /// 每个会话上一次请求的前缀指纹（只在内存里）。
-    fingerprints: Mutex<HashMap<String, Fingerprint>>,
+    /// 每个会话上一次请求的前缀记录（只在内存里）。
+    prefixes: Mutex<HashMap<String, PrefixMemo>>,
     /// 估算的 EMA 校准器（只在内存里，同电脑端每个 loop 一份）。
     calibrator: Mutex<TokenCalibrator>,
+    /// 主动想起的话题驻留与冷却（只在内存里，按会话）。
+    recaller: Recaller,
     auto_compactions: AtomicU64,
     guard_breaks: AtomicU64,
+    stall_breaks: AtomicU64,
+    recall_pushes: AtomicU64,
+}
+
+/// 怎么取排队的插话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerTake {
+    /// 每步开头：取走。
+    Take,
+    /// 回合要自然收尾：取走，一条都没有就关门（[`TurnIo::close_steers`]）。
+    Close,
+    /// 回合以非取消的方式结束：取走全部并关门（[`TurnIo::drain_steers`]，H-04）。
+    Drain,
 }
 
 /// 仓库的基础行为协议（② manual）。
@@ -286,10 +415,13 @@ impl AgentLoop {
             tickets,
             prompt: RwLock::new(prompt),
             config: RwLock::new(config),
-            fingerprints: Mutex::new(HashMap::new()),
+            prefixes: Mutex::new(HashMap::new()),
             calibrator: Mutex::new(TokenCalibrator::new()),
+            recaller: Recaller::new(),
             auto_compactions: AtomicU64::new(0),
             guard_breaks: AtomicU64::new(0),
+            stall_breaks: AtomicU64::new(0),
+            recall_pushes: AtomicU64::new(0),
         }
     }
 
@@ -305,7 +437,12 @@ impl AgentLoop {
 
     /// 本进程里的回合统计。
     pub fn stats(&self) -> LoopStats {
-        LoopStats { auto_compactions: self.auto_compactions.load(Ordering::Relaxed), guard_breaks: self.guard_breaks.load(Ordering::Relaxed) }
+        LoopStats {
+            auto_compactions: self.auto_compactions.load(Ordering::Relaxed),
+            guard_breaks: self.guard_breaks.load(Ordering::Relaxed),
+            stall_breaks: self.stall_breaks.load(Ordering::Relaxed),
+            recall_pushes: self.recall_pushes.load(Ordering::Relaxed),
+        }
     }
 
     fn calibrator(&self) -> std::sync::MutexGuard<'_, TokenCalibrator> {
@@ -362,8 +499,20 @@ impl AgentLoop {
 
     /// 换气过程熔断（电脑端 loop.mjs:1793-1863）：有半截输出先落 assistant 帧，再落 `huanqi-break` 事件；
     /// 开着自动压缩（且不是整体只读）就用规则版原地压一次，隔离复读段；回合以 `LoopFused` 结束。
+    /// 这一步里到的插话落在事件之前（H-04）。
     #[allow(clippy::too_many_arguments)]
-    fn huanqi_break(&self, sid: &str, acc: Acc, step: u32, v: &GuardVerdict, text: &str, reasoning: &str, cfg: &LoopConfig) -> TurnResult {
+    fn huanqi_break(
+        &self,
+        sid: &str,
+        acc: Acc,
+        step: u32,
+        v: &GuardVerdict,
+        text: &str,
+        reasoning: &str,
+        cfg: &LoopConfig,
+        io: &dyn TurnIo,
+        cancel: &CancellationToken,
+    ) -> TurnResult {
         self.guard_breaks.fetch_add(1, Ordering::Relaxed);
         if !text.is_empty() || !reasoning.is_empty() {
             let mut f = json!({"text": text});
@@ -372,6 +521,7 @@ impl AgentLoop {
             }
             let _ = self.append(sid, FrameType::Assistant, f);
         }
+        self.keep_leftover_steers(sid, io, cancel);
         // 电脑端这里读的是 `d.tailSpan` / `d.repeatRatio`，判定里却叫 winChars / windowRepeat，落盘恒为 0；手机端写真实值
         let _ = self.append(
             sid,
@@ -385,6 +535,7 @@ impl AgentLoop {
                 keep_tail_frames: cfg.keep_tail_frames.min(8),
                 ratio: cfg.compact_ratio,
                 force: true,
+                keep_relational: cfg.checkpoint_keep_relational,
                 ..Default::default()
             };
             // 自愈压缩失败绝不掩盖熔断本身
@@ -397,8 +548,24 @@ impl AgentLoop {
         self.finish(acc, Outcome::LoopFused { reason: format!("换气过程熔断：推理在原地复读（{}），已掐断本次请求{tail}。", v.reason) })
     }
 
-    /// 本轮时空与运行态：回合开始时算一次，整轮冻结。
-    fn runtime_state(&self, sid: &str, origin: Origin) -> String {
+    /// 换气停滞中断（电脑端 loop.mjs:2146-2159 的 `breakTurn`）：连续停滞到阈值，这一步的工具调用不再执行，
+    /// 落 `huanqi-stall` 事件，回合以 `LoopFused` 结束。电脑端落的是 error 帧；手机端用事件帧，和过程熔断一致。
+    #[allow(clippy::too_many_arguments)]
+    fn stall_break(&self, sid: &str, acc: Acc, step: u32, v: &StallVerdict, threshold: u32, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
+        self.stall_breaks.fetch_add(1, Ordering::Relaxed);
+        self.keep_leftover_steers(sid, io, cancel);
+        let (code, label) = v.reason.map(|r| (r.as_str(), r.label())).unwrap_or(("no-output", "没有产出"));
+        let reason = format!("换气停滞：连续 {} 次没有产出（{label}），已中断回合。", v.consecutive);
+        let _ = self.append(
+            sid,
+            FrameType::Event,
+            json!({"kind": "huanqi-stall", "step": step, "reason": code, "consecutive": v.consecutive, "threshold": threshold, "message": reason}),
+        );
+        self.finish(acc, Outcome::LoopFused { reason })
+    }
+
+    /// 本轮时空与运行态：回合开始时算一次，整轮冻结。也给系统提示预览用（FFI 17 `systemPromptPreview`）。
+    pub fn runtime_state(&self, sid: &str, origin: Origin) -> String {
         use chrono::Datelike;
         let now = chrono::Local::now();
         let wd = ["一", "二", "三", "四", "五", "六", "日"][now.weekday().num_days_from_monday() as usize];
@@ -425,7 +592,7 @@ impl AgentLoop {
         let reason = if abandon { "cancelled" } else { "deadline" };
         let _ = self.append(sid, FrameType::Event, json!({"kind": "turn-aborted", "step": acc.steps, "stage": stage, "reason": reason}));
         if abandon
-            && let Ok(frames) = self.sessions.load(sid)
+            && let Ok(frames) = self.recent_frames(sid)
             && let Some(p) = turn::detect(&frames)
         {
             let _ = self.sessions.append(sid, FrameType::System, turn::resolution_fields(&p, Resolution::Abandon, "cancel"));
@@ -435,16 +602,21 @@ impl AgentLoop {
 
     /// 把排队的插话纠偏落成一条 user 帧（`steer: true`），返回条数。回合已取消就不取。
     fn apply_steers(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken) -> usize {
-        self.apply_steers_with(sid, io, cancel, false)
+        self.apply_steers_with(sid, io, cancel, SteerTake::Take)
     }
 
-    /// `closing`：回合要收尾了——用 [`TurnIo::close_steers`] 原子地「取走或关门」：
+    /// `Close`：回合要收尾了——用 [`TurnIo::close_steers`] 原子地「取走或关门」：
     /// 取到了就照常落帧、再走一步；没取到，之后的 `steer` 会被明确拒绝（不会 Ok 了又丢掉）。
-    fn apply_steers_with(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken, closing: bool) -> usize {
+    /// `Drain`：回合以非取消的方式结束，见 [`Self::keep_leftover_steers`]。
+    fn apply_steers_with(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken, how: SteerTake) -> usize {
         if cancel.is_cancelled() {
             return 0;
         }
-        let taken = if closing { io.close_steers() } else { io.take_steers() };
+        let taken = match how {
+            SteerTake::Take => io.take_steers(),
+            SteerTake::Close => io.close_steers(),
+            SteerTake::Drain => io.drain_steers(),
+        };
         let texts: Vec<String> = taken.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
         if texts.is_empty() {
             return 0;
@@ -458,17 +630,73 @@ impl AgentLoop {
         }
     }
 
+    /// H-04 插话不丢：回合以步数上限、熔断、失败、结果不明结束时，把剩下的插话（`steer()` 当时已经返回 Ok）
+    /// 落成和正常插话一样的 `steer:true` user 帧，留在会话里，下一回合自然进上下文；同时关门，之后的插话明确报错。
+    /// 取消的回合照旧丢弃（同电脑端）。在落结束标记（事件帧、error 帧）之前调用，结束标记仍是最后一帧；
+    /// 回合循环外层再兜底调一次（幂等）。
+    fn keep_leftover_steers(&self, sid: &str, io: &dyn TurnIo, cancel: &CancellationToken) {
+        let n = self.apply_steers_with(sid, io, cancel, SteerTake::Drain);
+        if n > 0 {
+            tracing::info!("回合结束时还有 {n} 条插话没进回合：已落成插话帧，留给下一回合");
+        }
+    }
+
     fn latest_user(frames: &[Frame]) -> (Option<u64>, String) {
         frames.iter().rev().find(|f| f.is(FrameType::User)).map(|f| (Some(f.seq), f.text().to_string())).unwrap_or((None, String::new()))
     }
 
+    /// 判中断用的末尾几帧（S-03：只读尾部，图片只留占位）。
+    fn recent_frames(&self, sid: &str) -> io::Result<Vec<Frame>> {
+        self.sessions.load_tail(sid, CONTEXT_TAIL_FRAMES, ImagePolicy::Stub)
+    }
+
+    /// 回合开头定锚：最新一条 user 帧的索引行。先在尾读范围里找；找不到而且会话比尾读范围长（续跑时上一回合特别长）
+    /// 再翻整份索引——只读索引，不读帧文件。
+    fn anchor_line(&self, sid: &str) -> io::Result<Option<IndexLine>> {
+        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        if let Some(l) = tail.iter().rev().find(|l| l.kind == "user") {
+            return Ok(Some(l.clone()));
+        }
+        if tail.len() < CONTEXT_TAIL_FRAMES || tail.first().is_some_and(|l| l.seq == 0) {
+            return Ok(None);
+        }
+        Ok(self.sessions.index(sid)?.into_iter().rev().find(|l| l.kind == "user"))
+    }
+
+    /// 这一步的上下文帧（S-03）：按索引偏移只读最后至多 [`CONTEXT_TAIL_FRAMES`] 帧（起点对齐、锚点钉住，见
+    /// [`pick_context_lines`]），图片只原样读最新一条带图的 user 帧。截断了就去掉调用在范围外的工具结果。
+    /// 活跃窗口照旧从最后一个压缩检查点算起；检查点早于尾读范围时按尾读范围算（同电脑端）。返回帧和尾读起点。
+    fn context_frames(&self, sid: &str, anchor: Option<&IndexLine>) -> io::Result<(Vec<Frame>, Option<u64>)> {
+        let tail = self.sessions.index_tail(sid, CONTEXT_TAIL_FRAMES)?;
+        let (lines, tail_start) = pick_context_lines(tail, anchor, CONTEXT_TAIL_FRAMES, CONTEXT_TAIL_ALIGN);
+        let mut frames = self.sessions.read_frames(sid, &lines, ImagePolicy::LatestUser)?;
+        if tail_start.is_some() {
+            drop_orphan_tool_results(&mut frames);
+        }
+        Ok((frames, tail_start))
+    }
+
     /// 跑一个回合。永不 panic 到调用方：工具里的 panic 被拦下记为失败。
     pub async fn run(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
+        let sid = input.session_id.clone();
+        let r = self.run_inner(input, io, cancel).await;
+        // H-04 兜底：各结束路径在落结束标记之前已经取过；这里再取一次（比如读写会话失败那几条路），幂等
+        if !matches!(r.outcome, Outcome::Completed | Outcome::Cancelled) {
+            self.keep_leftover_steers(&sid, io, cancel);
+        }
+        r
+    }
+
+    async fn run_inner(&self, input: TurnInput, io: &dyn TurnIo, cancel: &CancellationToken) -> TurnResult {
         let sid = input.session_id.as_str();
         let abandon = input.cancel_is_abandon;
         // 系统提示与回合配置在回合开头取一次：回合中途换 persona / 改设置不会让同一回合变来变去
         let prompt = self.prompt();
-        let cfg = self.config();
+        let mut cfg = self.config();
+        if let Some(n) = input.max_steps {
+            // 本回合的步数上限（「继续执行 +80 步」、对话页切 ∞）只影响这一个回合
+            cfg.max_steps = n;
+        }
         let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
         if !self.sessions.exists(sid) {
             return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });
@@ -493,17 +721,29 @@ impl AgentLoop {
         {
             tracing::warn!("续接注入失败（不影响回合）：{e}");
         }
-        let frames = match self.sessions.load(sid) {
-            Ok(f) => f,
+        // 锚点：本回合开头那条 user 帧（续跑时是最新的一条 user）。只看索引，不整读帧文件（S-03）
+        let anchor_line = match self.anchor_line(sid) {
+            Ok(a) => a,
             Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
         };
-        let (anchor, _) = Self::latest_user(&frames);
+        let anchor = anchor_line.as_ref().map(|l| l.seq);
         let runtime_state = self.runtime_state(sid, input.origin);
         let unlimited = cfg.max_steps == 0;
         let step_cap = if unlimited { cfg.hard_safety_cap.max(1) } else { cfg.max_steps };
         let notes = NoteSink::default();
         let manual = self.manual();
         let specs = self.tools.specs();
+        // 六槽位里 ①②③ 的估算（回合内不变）与前缀记录用的摘要
+        let (persona_tokens, manual_tokens, index_tokens) =
+            (estimate_tokens(js_trim(&prompt.persona)), estimate_tokens(js_trim(&manual)), estimate_tokens(js_trim(&prompt.index)));
+        let (persona_hash, manual_hash, index_hash) = (short_hash(&prompt.persona), short_hash(&manual), short_hash(&prompt.index));
+        // 换气停滞检测：每个回合一个判定器（关掉就完全不起作用）
+        let mut stall = cfg.stall.enabled.then(|| StallDetector::new(&cfg.stall));
+        let mut stall_retries = 0u32;
+        // 主动想起：第 1 步定下，整轮冻结在包尾的 hmm-chain 段
+        let mut recall_block: Option<String> = None;
+        // 并发工具的批次号（每回合内从 1 递增）
+        let mut tool_batches = 0u32;
         let mut near_limit_notified = false;
         let mut late_steers = 0usize;
         let (mut last_call_sig, mut last_res_sig): (Option<String>, Option<String>) = (None, None);
@@ -525,7 +765,7 @@ impl AgentLoop {
             let steer_count = late_steers + self.apply_steers(sid, io, cancel);
             late_steers = 0;
 
-            let frames = match self.sessions.load(sid) {
+            let (frames, tail_start) = match self.context_frames(sid, anchor_line.as_ref()) {
                 Ok(f) => f,
                 Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
             };
@@ -539,6 +779,27 @@ impl AgentLoop {
             } else {
                 Vec::new()
             };
+            // 主动想起（R-27）：只在用户回合的第 1 步观察；放进包尾的那一段整轮冻结（同电脑端 frozenProactiveMemoryBlock）
+            if step == 1
+                && input.origin == Origin::User
+                && cfg.recall.enabled
+                && let Some(text) = input.user_text.as_deref()
+            {
+                // 把自己排除掉：用户这句话刚写进帧，检索会把它自己查出来。当前会话里 seq 不小于下面三者最小值的帧都不算——
+                // 本回合的锚点（本回合的帧）、活跃窗口的起点（还在模型上下文里的帧）、最近 40 帧
+                let next_seq = frames.last().map(|f| f.seq + 1).unwrap_or(0);
+                let window_start = select_active_window(&frames).first().map(|f| f.seq);
+                let exclude_from =
+                    [anchor, window_start, Some(next_seq.saturating_sub(recall::EXCLUDE_RECENT_FRAMES))].into_iter().flatten().min().unwrap_or(0);
+                if let Some(pick) = self.recaller.observe(&cfg.recall, &self.env, sid, text, exclude_from) {
+                    self.recall_pushes.fetch_add(1, Ordering::Relaxed);
+                    io.memory_recall(pick.note());
+                    recall_block = Some(pick.tail_text());
+                }
+                if cancel.is_cancelled() {
+                    return self.aborted_with(sid, acc, "before-llm", abandon);
+                }
+            }
 
             let mut alerts = Vec::new();
             if !unlimited && step_cap > 3 && !near_limit_notified && step_cap - step == 3 {
@@ -552,8 +813,10 @@ impl AgentLoop {
             // 当前模型：每一步重取（回合中途换了模型，下一步就按新窗口算）
             let profile = self.llm.step_profile();
             let budget = match &profile {
-                Some(p) => effective_budget(p.context_window, p.max_output, cfg.max_tokens),
-                None => cfg.max_tokens,
+                Some(p) => effective_budget_with(p.context_window, p.max_output, cfg.max_tokens, cfg.budget_ratio),
+                // 报不出当前模型：有上限就用上限；上限填 0（只按窗口算）时按默认窗口算
+                None if cfg.max_tokens > 0 => cfg.max_tokens,
+                None => effective_budget_with(DEFAULT_WINDOW, DEFAULT_MAX_OUTPUT, 0, cfg.budget_ratio),
             }
             .max(MIN_BUDGET);
             let profile_key = profile.as_ref().map(|p| p.key.clone()).unwrap_or_default();
@@ -564,9 +827,9 @@ impl AgentLoop {
             // 校准器按「供应商 + 模型 + 挡位」分开记（电脑端按模型名；挡位不同输入 token 一样，多分一层不影响结果）
             let calib_key = if profile_key.is_empty() { "default".to_string() } else { profile_key.clone() };
             let protocol = profile.as_ref().map(|p| p.protocol.clone()).unwrap_or_else(|| "openai".into());
-            let window_tokens = profile.as_ref().map(|p| p.context_window).unwrap_or(1_048_576);
+            let window_tokens = profile.as_ref().map(|p| p.context_window).unwrap_or(DEFAULT_WINDOW);
             let fixed_sections = StepSections {
-                hmm_chain: None,
+                hmm_chain: recall_block.clone(),
                 questions: None,
                 providers,
                 runtime_context: input.runtime_context.clone(),
@@ -576,7 +839,7 @@ impl AgentLoop {
             .into_sections();
             let alerts_text = alerts.join("\n\n");
             let can_auto_compact = cfg.auto_compact && !self.env.whole_read_only;
-            let mut frames = frames;
+            let (mut frames, mut tail_start) = (frames, tail_start);
             let mut watermark_tried = false;
             let mut overflow_retried = false;
 
@@ -613,13 +876,14 @@ impl AgentLoop {
                             max_frames: 400,
                             force: shrunk,
                             timeline_token_budget: timeline_budget(window_tokens),
-                            model_fill: true,
+                            keep_relational: cfg.checkpoint_keep_relational,
+                            model_fill: cfg.checkpoint_model_fill,
                             ..Default::default()
                         };
                         if self.auto_compact(sid, &opts, cancel).await {
                             turn_thinking.clear();
                             thinking_key.clear();
-                            frames = match self.sessions.load(sid) {
+                            (frames, tail_start) = match self.context_frames(sid, anchor_line.as_ref()) {
                                 Ok(f) => f,
                                 Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
                             };
@@ -628,12 +892,24 @@ impl AgentLoop {
                     }
                 }
 
-                let fp = prefix_fingerprint(&assembled.messages, &specs);
-                let prefix_ratio = {
-                    let mut fps = self.fingerprints.lock().unwrap_or_else(|p| p.into_inner());
-                    let r = fps.get(sid).map(|prev| prefix_match(prev, &fp).1);
-                    fps.insert(sid.to_string(), fp);
-                    r
+                // 前缀指纹（只算正文 + 工具表）与断开的原因
+                let memo = PrefixMemo {
+                    fp: prefix_fingerprint(&assembled.messages, &specs),
+                    profile_key: profile_key.clone(),
+                    persona: persona_hash.clone(),
+                    manual: manual_hash.clone(),
+                    index: index_hash.clone(),
+                    checkpoint_seq: window.first().filter(|f| f.kind == "summary" && f.sub_kind() != Some("dejavu-continuity")).map(|f| f.seq),
+                    tail_start,
+                    anchor,
+                    dropped_turns: assembled.dropped_turns,
+                };
+                let tools_tokens = memo.fp.tools_tokens;
+                let (prefix_ratio, break_reason) = {
+                    let mut memos = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+                    let r = memos.get(sid).map(|prev| (prefix_match(&prev.fp, &memo.fp).1, prefix_break_reason(prev, &memo, cfg.turn_fold)));
+                    memos.insert(sid.to_string(), memo);
+                    (r.map(|x| x.0), r.and_then(|x| x.1).map(str::to_string))
                 };
                 acc.sample = Some(ContextSample {
                     body_tokens: assembled.body_tokens,
@@ -643,6 +919,13 @@ impl AgentLoop {
                     prefix_ratio,
                     cache_hit_ratio: None,
                     budget_tokens: budget,
+                    persona_tokens,
+                    manual_tokens,
+                    index_tokens,
+                    tools_tokens,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    break_reason,
                 });
 
                 if cancel.is_cancelled() {
@@ -694,7 +977,7 @@ impl AgentLoop {
                     broke = Some(v);
                 }
                 if let Some(v) = broke.filter(|_| !cancel.is_cancelled()) {
-                    return self.huanqi_break(sid, acc, step, &v, &partial_text, &partial_reasoning, &cfg);
+                    return self.huanqi_break(sid, acc, step, &v, &partial_text, &partial_reasoning, &cfg, io, cancel);
                 }
 
                 match result {
@@ -710,6 +993,8 @@ impl AgentLoop {
                     }
                     Err(LlmFailure::Cancelled) => return self.aborted_with(sid, acc, "during-llm", abandon),
                     Err(LlmFailure::Unconfirmed { detail }) => {
+                        // 插话落在 error 帧之前：会话末尾仍是「发出后结果不明」，续跑 / 放弃的提示照旧
+                        self.keep_leftover_steers(sid, io, cancel);
                         let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": turn::UNCONFIRMED_CODE, "phase": "after-send"}));
                         return self.finish(acc, Outcome::Unconfirmed { detail });
                     }
@@ -724,26 +1009,30 @@ impl AgentLoop {
                                 max_frames: 400,
                                 force: true,
                                 timeline_token_budget: timeline_budget(window_tokens),
-                                model_fill: true,
+                                keep_relational: cfg.checkpoint_keep_relational,
+                                model_fill: cfg.checkpoint_model_fill,
                                 ..Default::default()
                             };
                             if self.auto_compact(sid, &opts, cancel).await {
                                 turn_thinking.clear();
                                 thinking_key.clear();
-                                frames = match self.sessions.load(sid) {
+                                (frames, tail_start) = match self.context_frames(sid, anchor_line.as_ref()) {
                                     Ok(f) => f,
                                     Err(e) => return self.finish(acc, Outcome::Failed { code: "STORE_READ_FAILED".into(), detail: e.to_string() }),
                                 };
                                 continue 'attempt;
                             }
                         }
+                        // 插话落在 error 帧之前：普通失败不会因为多了一条插话就变成「待续跑」
+                        self.keep_leftover_steers(sid, io, cancel);
                         let _ = self.append(sid, FrameType::Error, json!({"message": detail, "code": code}));
                         return self.finish(acc, Outcome::Failed { code, detail });
                     }
                     Ok(r) => break 'attempt (r, partial_reasoning, raw_estimate),
                 }
             };
-            prev_step_budget = Some(budget);            acc.calls += 1;
+            prev_step_budget = Some(budget);
+            acc.calls += 1;
             if let Some(u) = reply.usage
                 && u.prompt_tokens > 0
             {
@@ -755,10 +1044,14 @@ impl AgentLoop {
                 acc.usage.completion_tokens += u.completion_tokens;
                 acc.usage.cached_tokens += u.cached_tokens;
                 acc.usage.reasoning_tokens += u.reasoning_tokens;
-                if let Some(s) = acc.sample.as_mut()
-                    && u.prompt_tokens > 0
-                {
-                    s.cache_hit_ratio = Some(u.cached_tokens as f64 / u.prompt_tokens as f64);
+                acc.usage.cache_write_tokens += u.cache_write_tokens;
+                acc.usage.cache_miss_tokens += u.cache_miss_tokens;
+                if let Some(s) = acc.sample.as_mut() {
+                    s.cache_read_tokens = Some(u.cached_tokens);
+                    s.cache_write_tokens = Some(u.cache_write_tokens);
+                    if u.prompt_tokens > 0 {
+                        s.cache_hit_ratio = Some(u.cached_tokens as f64 / u.prompt_tokens as f64);
+                    }
                 }
             }
             io.usage(acc.usage, acc.calls);
@@ -785,6 +1078,16 @@ impl AgentLoop {
                 if !reply.text.is_empty() {
                     acc.last_text = reply.text.clone();
                 }
+            }
+
+            // —— 换气停滞检测（电脑端 core-entry.mjs 的换气器官 afterCall，loop.mjs:2146-2159）——
+            // 这一步有没有产出（正文或工具调用）、推理是不是在复述上一步；连续到阈值就中断，这一步的工具调用不再执行
+            let has_output = !reply.text.is_empty() || !reply.tool_calls.is_empty();
+            let stall_v = stall.as_mut().map(|d| d.observe(has_output, &reasoning));
+            if let (Some(d), Some(v)) = (stall.as_ref(), stall_v.as_ref())
+                && d.should_break()
+            {
+                return self.stall_break(sid, acc, step, v, d.threshold(), io, cancel);
             }
 
             if !reply.tool_calls.is_empty() {
@@ -814,7 +1117,7 @@ impl AgentLoop {
                         turn_thinking.insert(c.id.clone(), p.clone());
                     }
                 }
-                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel, cfg.parallel_readonly).await {
+                let outs = match self.run_tools(sid, step, &calls, input.origin, io, &notes, cancel, cfg.parallel_readonly, &mut tool_batches).await {
                     Ok(o) => o,
                     Err(stage) => return self.aborted_with(sid, acc, stage, abandon),
                 };
@@ -851,6 +1154,7 @@ impl AgentLoop {
                     let names = names.join("、");
                     if repeat_streak >= limit + 2 {
                         let reason = format!("智能死循环守卫已安全熔断：连续 {repeat_streak} 次以完全相同的参数调用工具（{names}）且无新进展，已停止以防空转。");
+                        self.keep_leftover_steers(sid, io, cancel);
                         let _ = self.append(
                             sid,
                             FrameType::Event,
@@ -873,9 +1177,27 @@ impl AgentLoop {
                 continue;
             }
 
+            // —— 换气废轮（电脑端 endTurn 闸门，loop.mjs:2358-2373）：没有工具调用不等于做完了 ——
+            // 这一步仍停滞（只有推理，或者在复述上一步）就不收尾：提示经包尾进下一步，自动再走一步，不留空回复。
+            // 每回合最多补走 STALL_RETRY_MAX 次；补走那一步再停滞，照样会累计到阈值中断。
+            if let Some(v) = stall_v.filter(|v| v.stalled)
+                && stall_retries < STALL_RETRY_MAX
+            {
+                stall_retries += 1;
+                let code = v.reason.map(|r| r.as_str()).unwrap_or("no-output");
+                let label = v.reason.map(|r| r.label()).unwrap_or("没有产出");
+                let _ = self.append(sid, FrameType::Event, json!({"kind": "huanqi-stall-retry", "step": step, "reason": code, "retry": stall_retries}));
+                notes.push(TailSection::new(
+                    "huanqi-void",
+                    "换气提醒",
+                    format!("[换气] 上一步没有产出（{label}），这一轮重开：请直接给出正文回答，或者调用工具推进，不要重复上一步已经想过的内容。"),
+                ));
+                continue;
+            }
+
             // 回合本该结束，但最后一次调用期间又到了纠偏：落盘后再走一步。
             // 这里用「取走或关门」：没有迟到的插话就关门，之后的 steer 明确报错，不会被悄悄丢掉
-            let late = self.apply_steers_with(sid, io, cancel, true);
+            let late = self.apply_steers_with(sid, io, cancel, SteerTake::Close);
             if late > 0 {
                 late_steers = late;
                 continue;
@@ -889,6 +1211,8 @@ impl AgentLoop {
         } else {
             format!("当前回合已达到步数上限（{} / {} 步），阶段成果已保存，可一键继续执行。", acc.steps, cfg.max_steps)
         };
+        // 最后一步里到的插话没机会进回合了：落在步数上限事件之前，下一回合（或「继续执行」）就看得到（H-04）
+        self.keep_leftover_steers(sid, io, cancel);
         let _ = self.append(
             sid,
             FrameType::Event,
@@ -899,6 +1223,7 @@ impl AgentLoop {
     }
 
     /// 执行一批工具调用：只读全批并发，含写的严格串行；tool_call / tool_result 帧都按调用顺序落。
+    /// 并发的这一批共用一个新的批次号（`batches` 是本回合的计数，从 1 递增），串行执行的批次号为 0。
     /// 返回 `Err(stage)` 表示中途被取消。
     #[allow(clippy::too_many_arguments)]
     async fn run_tools(
@@ -911,8 +1236,15 @@ impl AgentLoop {
         notes: &NoteSink,
         cancel: &CancellationToken,
         parallel_readonly: bool,
+        batches: &mut u32,
     ) -> Result<Vec<ToolOutput>, &'static str> {
         let parallel = parallel_readonly && calls.len() > 1 && calls.iter().all(|c| self.tools.parallel_safe(&c.name, &c.args));
+        let batch = if parallel {
+            *batches += 1;
+            *batches
+        } else {
+            0
+        };
         let note = |c: &ToolCallReq, phase: ToolPhase, out: Option<&ToolOutput>, ms: Option<u64>| ToolNote {
             call_id: c.id.clone(),
             name: c.name.clone(),
@@ -921,6 +1253,7 @@ impl AgentLoop {
             args_preview: args_preview(&c.args),
             result_preview: out.map(|o| o.frame_content().chars().take(400).collect()),
             duration_ms: ms,
+            batch,
         };
         let write_call = |c: &ToolCallReq| self.append(sid, FrameType::ToolCall, json!({"callId": c.id, "name": c.name, "args": c.args}));
         let write_result = |c: &ToolCallReq, o: &ToolOutput| {
@@ -1044,9 +1377,9 @@ impl AgentLoop {
         }
     }
 
-    /// 会话末尾待处理的中断（不会自动重发任何东西）。
+    /// 会话末尾待处理的中断（不会自动重发任何东西）。只读末尾几帧（S-03）。
     pub fn pending(&self, sid: &str) -> Option<turn::Pending> {
-        self.sessions.load(sid).ok().and_then(|f| turn::detect(&f))
+        self.recent_frames(sid).ok().and_then(|f| turn::detect(&f))
     }
 
     /// 记下用户的处理（续跑 / 放弃）。续跑由调用方随后用 `Origin::Resume`、不带新消息再跑一个回合。
@@ -1056,8 +1389,12 @@ impl AgentLoop {
     }
 
     fn resolve_as(&self, sid: &str, r: Resolution, by: &str) -> Result<Option<turn::Pending>, String> {
-        let frames = self.sessions.load(sid).map_err(|e| e.to_string())?;
-        let Some(p) = turn::detect(&frames) else { return Ok(None) };
+        // 每个用户回合开头都会走到这里：先只读末尾几帧判有没有待处理的（S-03），绝大多数时候到此为止
+        let recent = self.recent_frames(sid).map_err(|e| e.to_string())?;
+        let Some(p) = turn::detect(&recent) else { return Ok(None) };
+        // 真有待处理的才读整个会话找悬空的工具调用（图片只留占位，不读原文）
+        let idx = self.sessions.index(sid).map_err(|e| e.to_string())?;
+        let frames = self.sessions.read_frames(sid, &idx, ImagePolicy::Stub).map_err(|e| e.to_string())?;
         for (call_id, name) in dangling_tool_calls(&frames) {
             self.append(
                 sid,

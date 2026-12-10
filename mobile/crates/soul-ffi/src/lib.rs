@@ -68,7 +68,9 @@ pub use types::*;
 /// 反馈 / 提 Issue（`feedback_draft`）为 14；
 /// 记忆同步与独立（`memory_sync_status`、`set_memory_sync_mode`、`memory_sync_reset_peer`、`memory_sync_preview`、
 /// `memory_sync_run`，`LedgerEntryView.origin`）为 15；
-/// 拉取式事件队列与内存密钥加密器（`memory_key_cipher`、`TurnEventQueue`、`EngineEventQueue`，给鸿蒙 NEXT 用）为 16。
-pub const FFI_API_VERSION: u32 = 16;
+/// 拉取式事件队列与内存密钥加密器（`memory_key_cipher`、`TurnEventQueue`、`EngineEventQueue`，给鸿蒙 NEXT 用）为 16；
+/// 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察、引擎关闭，
+/// 以及 `TurnObserver.on_memory_recall`（破坏性）为 17（UI-CONTRACT §1.17）。
+pub const FFI_API_VERSION: u32 = 17;
 /// 锁死的 UniFFI 版本，和 Cargo.toml 的 `=0.33.0` 保持一致。
 pub const UNIFFI_VERSION: &str = "0.33.0";

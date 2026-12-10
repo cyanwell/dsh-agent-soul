@@ -36,8 +36,13 @@ pub struct ToolCallReq {
 pub struct LlmUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// 服务端报的缓存命中（读）。
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
+    /// 服务端报的缓存写入（anthropic 的 `cache_creation_input_tokens` 之类；FFI 17 给 `ContextStats` 和 `UsageView`）。没报为 0。
+    pub cache_write_tokens: u64,
+    /// 缓存未命中（FFI 17，soul-llm 已按协议算好）。
+    pub cache_miss_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

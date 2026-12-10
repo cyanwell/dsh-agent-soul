@@ -10,7 +10,9 @@
 //! - [`run`]：回合循环本身；
 //! - [`window`]：按模型窗口算预算与水位（FFI 8）；
 //! - [`fold`]：过往回合工具结果折叠（turn-fold + digest，移植 `digest-protocol.mjs` / `projectTurnFoldFrames`）；
-//! - [`guard`]：换气过程熔断（移植 `process-guard.mjs`）。
+//! - [`guard`]：换气过程熔断（移植 `process-guard.mjs`）；
+//! - [`stall`]：换气停滞检测（FFI 17，移植 `organs/huanqi.mjs` 的 `HuanqiDetector`）；
+//! - [`recall`]：主动想起（FFI 17，电脑端 HMM 主动联想的 2-gram 降级版）。
 
 pub mod backend;
 pub mod budget;
@@ -27,6 +29,6 @@ pub mod turn;
 pub mod window;
 
 pub use backend::{LlmBackend, LlmDelta, LlmFailure, LlmReply, LlmRequest, LlmUsage, Script, ScriptedLlm, StepProfile, ToolCallReq};
-pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, ToolNote, ToolPhase, TurnIo};
+pub use io::{ApprovalAsk, ApprovalReply, AskReply, AskRequest, NullIo, Phase, RecallNote, ToolNote, ToolPhase, TurnIo};
 pub use run::{AgentLoop, ContextSample, LoopConfig, LoopStats, Outcome, RecallConfig, StallConfig, SystemPrompt, TurnInput, TurnResult};
 pub use turn::{Pending, PendingKind, Resolution};

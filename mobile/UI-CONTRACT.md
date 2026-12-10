@@ -17,7 +17,7 @@
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
-  FFI 17 起 `SoulEngine` 共 115 个（再加 §1.17 的 26 个，`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
+  FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
 
 ## 0. 通用约定
 
@@ -363,7 +363,8 @@
 **类型补充**：`HuanqiSettings` 的 `keepTailFrames` 是 UInt，`contextMaxTokens` 是 ULong，其余比例和水位都是 Double，开关是 Boolean。`VitalsView` 里的 `sessions`、`archivedSessions`、`activeTurns` 和三个体检计数是 UInt，`uptimeSecs` 是 ULong。
 
 **设置窗里不适用、没有放出来的项**
-- `stallThreshold`、`containmentMin`、退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主。
+- 退化守门的五项：电脑端用它们监视外部的 DSH 宿主，手机端没有外部宿主（内核#H-30，K5）。
+- 更正：`stallThreshold`、`containmentMin` 原来也列在这一条里，判错了。电脑端的换气停滞检测挂在原生回合循环上，不是只看外部宿主（内核#H-14）。FFI 17 起放进设置，见 §1.17 B。
 - `autoPatrolMinutes`：在手机上由心跳承担。
 - `echoLive.*`、`index.*`、`hmm.*`、`ledger.enabled`、`aurabot.engine`：依赖桌面常驻进程或 QQ 通道。
 - 理由见《功能差距》§8。
@@ -624,6 +625,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 
 **兼容规则（三端都要遵守）**
 - 已有记录新加的字段一律带默认值（`#[uniffi(default)]`），Kotlin / Swift 里原来构造这些记录的代码不用改。
+- 例外：**枚举类型的字段写不了默认值**。UniFFI 0.33 只支持数字、字符串、布尔、空列表、`null` 作默认值；枚举字段要写默认值，Kotlin 绑定会生成 `SearchMode()` 这种不合法的代码。所以本节里写成「`= All`」「`= Day`」的枚举字段，构造时都要显式传，等号后面的只是建议值。目前涉及 `EchoQuery.mode`、`UsageRange.groupBy`。
 - 已有方法加参数也带默认值。
 - 唯一的破坏性变化：`TurnObserver` 新增 `onMemoryRecall`。三端自己实现的观察者都要补上这个方法，用拉取队列的（鸿蒙）多一个 `TurnEvent` 变体。
 
@@ -640,7 +642,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `surfaces: List<EchoSurface> = []`，取值 `Sessions` / `Ledger` / `Docs`，空表示全部；
   - `sessionId: String? = null`，给了就只查这个会话；
   - `mode: SearchMode = All`。`All` 要求每个词都命中，`Any` 是部分命中（≥ 0.34）也算；
-  - `since: String? = null`、`until: String? = null`，ISO 8601；书房没有时间，不受过滤；
+  - `since: String? = null`、`until: String? = null`：RFC 3339，可以带时区偏移或写 `Z`，例如 `2026-12-02T10:22:33+08:00`，比较前统一换算成 UTC；也认纯日期 `YYYY-MM-DD`，`since` 取当天本地 0 点，`until` 取当天本地 24 点，不含 24 点本身。解析不了报 `Invalid`，`field` 是 `since` 或 `until`。书房没有时间，不受过滤；
   - `kinds: List<String> = []`，按帧类型或账本类型过滤，如 `user`、`assistant`、`fact`；
   - `limit: UInt = 50`，取值 1..=200；
   - `fresh: Boolean = true`，也查还没进索引的最新几帧。
@@ -672,9 +674,10 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `huanqiHistory(limit: UInt): List<HuanqiRecord>` | 挂起 | — | 最近的换气 / 压缩 / 熔断记录，跨会话按时间倒序 |
 
 - `UserInput` 加 `maxSteps: UInt? = null`：本回合的步数上限，不填就用设置里的 `maxSteps`。
+  - 取值 0..=500。0 表示不封顶，安全上限 500，和设置里的 0 一样，也就是电脑端的「∞ 无限」；大于 500 报 `Invalid(field = maxSteps)`。
 - `continueTurn`：
   - 在会话末尾落一条用户帧「请继续完成上一轮没做完的工作。」，带 `continue: true`，再开一个用户回合；
-  - 步数上限默认 80，同电脑端的「继续执行（+80 步）」；
+  - 步数上限不传时是 80，同电脑端的「继续执行（+80 步）」；传值时取值规则同 `UserInput.maxSteps`，0 表示不封顶；
   - 会话里有回合在跑报 `Busy(TURN_ACTIVE)`。
 - 会话级模型：
   - 存在会话目录里，跟着会话归档、删除；
@@ -693,15 +696,16 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 #### C. 回合事件
 
 - `TurnObserver` 新增 `onMemoryRecall(turnId: String, recall: MemoryRecall)`：主动想起把一条记忆放进包尾时推一次，在 `onFinished` 之前。
-  - `MemoryRecall { ptr, snippet（≤200 字）, score: Double, surface: EchoSurface, origin: String? }`。
+  - `MemoryRecall { ptr, snippet（≤200 字）, score: Double, surface: EchoSurface, origin: String?, sessionId: String?, sessionTitle: String?, t: String? }`：`sessionId`、`sessionTitle` 在命中会话帧时给；`t` 是本地时区 RFC 3339，书房条目为空。界面靠这些在对话页直接显示一条线索，点 `ptr` 用 `echoOpen` 打开。
+  - 「主动想起」是 P0（内核#R-27，作者确认电脑端默认会推），默认开启。每个用户回合最多推 1 次，只在第 1 步；自主回合不推。
   - `TurnEvent` 加变体 `MemoryRecall(turnId, recall)`。
 - `ToolEvent` 加 `batch: UInt = 0`：同一批并发执行的只读工具共用一个非零批次号；0 表示单独执行。
 - `ContextStats` 新加字段，都是可空，默认 null：
   - 六槽位里另外四个：`personaTokens`、`manualTokens`、`indexTokens`、`toolsTokens`（正文、包尾原来就有）；
   - `cacheReadTokens`、`cacheWriteTokens`；
-  - `breakReason: String?`：前缀缓存断开的原因，如 `model-switch`、`compact`、`persona-changed`。
+  - `breakReason: String?`：前缀缓存断开的原因，取 `model-switch`、`tools-changed`、`compact`、`persona-changed`、`manual-changed`、`index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了时为 null。
 - `UsageView` 加 `cacheWriteTokens: ULong = 0`、`cacheMissTokens: ULong = 0`。
-- `FrameView` 加 `reasoning: String? = null`：历史 assistant 帧里存了思考内容就给出来。
+- `FrameView` 加 `reasoning: String? = null`：历史 assistant 帧里存了思考内容就给出来，最多 16000 字。
 
 #### D. 用量与价格
 
@@ -711,7 +715,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 |---|---|---|---|
 | `usageOverview(range: UsageRange): UsageOverview` | 挂起 | 抛 | 按天 / 模型 / 供应商 / 会话 / 发起方汇总 |
 | `requestEvents(query: RequestQuery): List<RequestEvent>` | 挂起 | 抛 | 最近的请求明细，按时间倒序 |
-| `pricing(): List<ModelPrice>` | 同步 | — | 内置价目加用户自定义，用户的优先 |
+| `pricing(): List<ModelPrice>` | 同步 | — | 内置价目加用户自定义，用户的优先。内置价目目前是空表，和电脑端 `pricing.mjs` 一样，不编造价格；界面要引导用户从用过的模型添加 |
 | `setPricing(prices: List<ModelPrice>)` | 同步 | 抛 | 整表替换用户自定义的价目（内置的删不掉，只能覆盖） |
 | `spendSummary(): SpendSummary` | 挂起 | — | 今天、本月 |
 
@@ -720,10 +724,16 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `UsageGroup` 取 `Day` / `Model` / `Provider` / `Session` / `Origin`。
 - `UsageOverview { totals: UsageTotals, rows: List<UsageRow>, currency: String?, unpricedRequests: ULong }`：
   - `currency` 混了币种或没有价目时为 null；
-  - `UsageRow { key, label, totals }`；
+  - `UsageRow { key, label, totals }`。`key` 和 `label` 按分组：
+    - `Day`：都是 `YYYY-MM-DD`；
+    - `Model`：`key` 是 `<供应商 id>/<模型>`，按第一个 `/` 拆（供应商 id 里没有 `/`，模型名里可能有）；`label` 是模型名；
+    - `Provider`：`key` 是供应商 id，`label` 是显示名；
+    - `Session`：`key` 是会话 id，`label` 是标题，没有标题时用 id 前 8 位；
+    - `Origin`：`key` 是发起方代码，`label` 是中文；
   - `UsageTotals { requests, failures, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens, cost: Double? }`。
-- `RequestQuery { limit: UInt = 100（≤500）, sessionId: String? = null, failedOnly: Boolean = false, before: String? = null }`。
-- `RequestEvent`：`t, sessionId, turnId, origin: TurnOrigin, provider, model`，各项 token，`latencyMs: ULong, ok: Boolean, errorCode: String?, cost: Double?`。
+- `RequestQuery { limit: UInt = 100（≤500）, sessionId: String? = null, failedOnly: Boolean = false, before: String? = null }`。`before` 表示严格早于（`t < before`），翻页时传上一页最后一条的 `t`。
+- `RequestEvent`：`t, sessionId, turnId, origin: TurnOrigin, provider, model, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens, latencyMs: ULong, ok: Boolean, errorCode: String?, cost: Double?`。`t` 是 RFC 3339，精确到毫秒。
+- `setPricing` 报 `Invalid` 时，`field` 写成 `prices[<下标>].<字段>`，下标从 0 开始，例如 `prices[2].inputPerM`。
 - `ModelPrice`：
   - `provider`、`model`（末尾可以带 `*` 表示前缀匹配）、`currency`（`CNY` / `USD`）；
   - `inputPerM`、`outputPerM`、`cachedInputPerM: Double? = null`、`cacheWritePerM: Double? = null`：都是每百万 token 的价格；
@@ -738,7 +748,8 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `arkVerify(path: String): ArkVerifyReport` | 挂起 | 抛 | 只读检查一个待还原的文件 |
 | `arkRestore(path: String, dryRun: Boolean): ArkRestoreReport` | 挂起 | 抛 | 还原，见下 |
 
-- `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。
+- `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。约定放在 `<cacheDir>/agentsoul/ark-import/`，保留原扩展名；内核不限定目录，也不删这个文件，由 App 清理。
+- `BundleKind` 只按内容判断，不看扩展名。本 App 的导出包是 tar，按 ustar 头认；方舟文件按「每行都能解析成账本条目的 JSONL」认。
 - `ExportReport` 加 `manifestSha256: String = ""`。
 - 认得两种文件（`BundleKind`）：
   - `MobileExport`：本 App 导出的包；
@@ -751,6 +762,10 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - **`MobileExport`**：先校验（清单、路径、密钥扫描），再解到暂存区，返回 `restartRequired = true`。App 关掉引擎再打开，打开时先把现有数据根整个挪到备份目录（`backupPath`），再换上暂存区。
     - 本机的 `config/` 整个保留：供应商、密钥、实例 ID、连接电脑都跟设备走，不跟包走。
     - 换机还原后，API Key 要重新输入。
+    - 账本是整个换掉，不是逐行导入，所以 `importedRows` 恒为 0，看 `restoredFiles`。
+    - 暂存区在数据根旁边的 `<数据根>.restore-pending/`，解包时逐个文件核对 sha256，写完才放完成标记。换根中途出错会退回旧根；进程被杀，下次打开会接着换完。
+    - 打开引擎时换根的结果写在 `BootstrapReport.restoreNote: String? = null`（FFI 17 新字段）。换了根，或者暂缓、失败，这里都有一句给人看的话；没有待换的就是 null。
+    - 旧数据挪进备份目录（`backupPath`）后不会自动清理，界面可以提示用户确认没问题后删掉。
   - `dryRun = true` 只校验、只统计，一个字节都不写。
   - 整体只读时报 `ReadOnly`。
 
@@ -771,20 +786,24 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `sessionDiagnose(sessionId: String?, kind: DiagKind?, limit: UInt): List<DiagFinding>` | 挂起 | 抛 | 回看会话，找绕圈、空转、重复、重影 |
 
 - `LedgerQuery` 加 `entryType: String? = null`、`keyword: String? = null`。关键字不分大小写，匹配正文、感受、引用和写入者。
+  - 过滤时 `afterRow` 仍然是账本行号，不是过滤结果里的偏移量：只返回行号大于 `afterRow` 的匹配行，按行号升序；
+  - `limit` 按匹配行算；
+  - `LedgerPage.total` 仍是整本账本的行数，不受过滤影响；`hasMore` 表示最后一条之后还有没有匹配行。
 - `LedgerStats { total, local, imported, byType: List<TypeCount>, firstT: String?, lastT: String?, openPromises: UInt, openShelved: UInt, staleOpen: UInt, currentLeadRow: ULong? }`：
   - `TypeCount { entryType, count }`；
   - `staleOpen` 是放了 7 天以上还没结的承诺和搁置。
 - `DiaryEntry { name, title, modifiedAt: String, bytes: ULong }`。
 - `ContinuityPreview { mode, sessionId: String?, text: String, chars: UInt }`。
-- `ContinuityRecord { at, action, mode: String?, sessionId: String?, chars: UInt }`。`action` 取 `armed` / `consumed` / `disarmed` / `expired`。
+- `ContinuityRecord { at, action, mode: String?, sessionId: String?, chars: UInt }`。`action` 取 `armed` / `consumed` / `disarmed` / `expired`。装填（`armed`）时还不知道会被哪个会话消费，`sessionId` 为 null。
 - `AutonomyStatus { enabled, decision: String, reason: String, runsToday: UInt, dailyBudget: UInt, lastAttemptAt: String?, lastSuccessAt: String?, targetSession: String? }`：
-  - `decision` 是判定码，如 `READY`、`QUIET_HOURS`、`BUDGET_EXHAUSTED`、`WARMUP`、`BACKOFF`、`NO_TARGET`、`DISABLED`；
+  - `decision` 是判定码，取 `READY`、`DISABLED`、`NO_CHANNEL`（供应商没配好）、`NO_TARGET`、`NO_ACTIVITY`（拿不到目标会话的活动时间）、`USER_PRESENT`（人还在，静默不到阈值）、`WARMUP`、`BUDGET_EXHAUSTED`、`QUIET_HOURS`、`BACKOFF`、`READ_ONLY`、`TARGET_BUSY`（目标会话有回合在跑）。界面遇到不认识的码，就照原样显示 `reason`；
+  - 不看 App 在不在前台：前台时心跳本来就不触发自主，界面自己知道在不在前台；
   - `reason` 是给人看的一句话。
 - `TodoItem { content, status, activeForm: String? }`。
-- `LayerStatus { id, name, health: CheckStatus, summary: String, checks: List<String>, authority: List<String> }`。`health` 取自最近一次体检，没体检过是 `Pending`。
+- `LayerStatus { id, name, health: CheckStatus, summary: String, checks: List<String>, authority: List<String> }`。`health` 取自最近一次体检，没体检过是 `Pending`；一层里取最差的那项，`Pending` 和 `Info` 不往下拉。
 - `SelfBudget { limitBytes: ULong, totalBytes: ULong, over: Boolean, parts: List<BudgetPart> }`，`BudgetPart { name, bytes }`。
 - `StorageUsage { totalBytes, freeBytes: ULong?, parts: List<StoragePart> }`：
-  - `StoragePart { name, bytes, files, complete }`；
+  - `StoragePart { name, bytes, files, complete }`。除了数据目录的各个子目录，还有 `workspace`（工作区）和 `other`（没归类的）两部分；
   - 每部分最多数 20 万个文件，超了 `complete = false`。
 - `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。`DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score }`，`ptr` 是范围门牌。
 - `VitalsView` 加 `indexUnits: ULong = 0`、`indexUpdatedAt: String? = null`、`stallBreaks: ULong = 0`、`recallPushes: ULong = 0`。
@@ -793,8 +812,27 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 
 - `ProviderInput` 加：
   - `temperature: Double? = null`，取值 0..=2，不填用 0.7；
-  - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。
+  - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。gemini 协议下选 `bearer` / `x-api-key` / `both` 时，仍按 gemini 的规矩发 `x-goog-api-key`。`query` 方式出错时，报错文本里不带 key。
 - `ProviderView` 加 `temperature: Double?`、`authStyle: String`。
+
+#### H. 引擎生命周期
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `shutdown(timeoutMs: UInt = 3000): ShutdownReport` | 同步，最多阻塞 `timeoutMs` 再加一点 | — | 可靠地关掉引擎。方舟还原以后 `restartRequired = true`，App 就是靠它关掉引擎再重新打开 |
+
+- 用途：只调 `close()`（或者丢掉引用）的话，心跳、回合、记忆同步、连接电脑、压缩守卫这些后台任务各自还持有引擎，要等它们都结束，数据根才会放开。在那之前再 `open` 同一个数据根，会报 `Busy(ENGINE_OPEN)`，什么时候能打开说不准。
+- 语义：
+  - **幂等**：第二次及以后直接返回，`ShutdownReport` 全是零值。
+  - **调用后旧对象作废**：旧对象上除 `shutdown` 以外的方法，会抛错的一律报 `Busy(code = ENGINE_CLOSED)`，不抛的返回空列表、null 或默认值。旧的 `TurnHandle`、`TurnEventQueue`、`EngineEventQueue` 也一样。
+  - **在跑的回合一律取消**，用户回合和自主回合都算。observer 照常收到 `onFinished`，`outcome` 为取消，回合帧照常收尾。心跳、记忆同步、连接电脑、手动换气一并取消。
+  - **派发线程**先把已经排队的回调发完（含上面那些 `onFinished`），再停下。之后 `EngineEvents` 不再回调。
+  - 在 `timeoutMs` 内等后台任务收尾。超时就强行放下，`forced = true`，没写完的那一步按「中断」处理，下次打开会出现在待续跑里。
+  - **返回前同步做完**：放掉单写锁，把数据根从本进程的已打开表里撤掉。`shutdown` 一返回，同一个数据根就能立刻 `open` 成功。
+  - 方舟暂存区换根照原设计，留在下一次 `open` 里做。
+- `ShutdownReport { cancelledTurns: UInt, forced: Boolean }`。
+- 不要在主线程上调用。Kotlin 放在 `Dispatchers.IO`，Swift 放在后台 Task。鸿蒙只有一个 JS 线程，会阻塞最多 `timeoutMs`，重启流程里先显示等待界面。
+- 包装层：SoulCore 的 `SoulHost.restart()` 先 `shutdown`，再用原来的配置 `open`；安卓的 `EngineHolder.restartEngine()` 由主会话写。
 
 #### 这一版不做的（来自界面 §5）
 

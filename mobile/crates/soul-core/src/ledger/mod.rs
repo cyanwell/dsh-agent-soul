@@ -748,9 +748,203 @@ impl Ledger {
     }
 }
 
+// —— 查询与统计（FFI 17：`LedgerQuery.entryType` / `keyword`、`ledgerStats`）——
+
+/// 多少天算陈账：和电脑端砚台 `yantai/panel.mjs` 的 `STALE_DAYS` 同一个数。
+pub const STALE_DAYS: i64 = 7;
+
+/// 账本筛选条件（照电脑端 `organs/ledger-service.mjs` 的 `list`）。
+///
+/// - 类型按原样比（去掉首尾空白）；
+/// - 关键字去掉首尾空白，不分大小写，命中正文、feel、ref、by 任意一处就算；
+/// - 空串等于不筛。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerFilter {
+    entry_type: Option<String>,
+    /// 已转成小写。
+    keyword: Option<String>,
+}
+
+impl LedgerFilter {
+    pub fn new(entry_type: Option<&str>, keyword: Option<&str>) -> Self {
+        let clean = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        Self { entry_type: clean(entry_type), keyword: clean(keyword).map(|k| k.to_lowercase()) }
+    }
+
+    pub fn matches(&self, e: &LedgerEntry) -> bool {
+        if let Some(t) = &self.entry_type
+            && e.entry_type != *t
+        {
+            return false;
+        }
+        match &self.keyword {
+            None => true,
+            Some(k) => [Some(e.text.as_str()), e.feel.as_deref(), e.reference.as_deref(), Some(e.by.as_str())]
+                .into_iter()
+                .flatten()
+                .any(|field| field.to_lowercase().contains(k.as_str())),
+        }
+    }
+}
+
+/// 筛选后的一页。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryPage<'a> {
+    /// 行号大于游标的、符合条件的前若干条（按行号升序）。
+    pub entries: Vec<&'a LedgerEntry>,
+    /// 整本账里符合条件的条数（不只是游标之后）。FFI 的 `LedgerPage.total` 不用它，照旧给整本账的行数。
+    pub matched: u64,
+    /// 这一页最后一条之后还有没有符合条件的。
+    pub has_more: bool,
+}
+
+/// 账本统计（照电脑端 `ledger-service.mjs` 的 `stats()`，加上砚台 `readOpen` 的未结与陈账）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerStats {
+    pub total: u64,
+    /// 本机写的（没有导入批次）。
+    pub local: u64,
+    /// 导入的（桌面 JSONL、记忆同步）。
+    pub imported: u64,
+    /// 八种类型都列出（没有的记 0，同电脑端 `byType`），顺序同 [`TYPES`]。
+    pub by_type: Vec<(String, u64)>,
+    /// 第一行、最后一行（按行号）的 `t`；空串记为没有。
+    pub first_t: Option<String>,
+    pub last_t: Option<String>,
+    pub open_promises: u64,
+    pub open_shelved: u64,
+    /// 放了 [`STALE_DAYS`] 天以上的未结（promise + shelved）。
+    pub stale_open: u64,
+    /// 当前主导（最后一条本机 lead）的行号。
+    pub current_lead_row: Option<u64>,
+}
+
+impl Ledger {
+    /// 按条件筛选后，取行号大于 `after_row` 的最多 `limit` 条（`after_row` 是账本行号，不是筛选结果里的偏移）。
+    /// 不带条件时和 [`Ledger::page`] 给出同样的行。
+    pub fn query(&self, filter: &LedgerFilter, after_row: u64, limit: usize) -> QueryPage<'_> {
+        let mut entries = Vec::new();
+        let mut matched = 0u64;
+        let mut has_more = false;
+        for e in self.entries.iter().filter(|e| filter.matches(e)) {
+            matched += 1;
+            if e.row_id <= after_row {
+                continue;
+            }
+            if entries.len() < limit {
+                entries.push(e);
+            } else {
+                has_more = true;
+            }
+        }
+        QueryPage { entries, matched, has_more }
+    }
+
+    /// 统计。`now_ms` 是现在的毫秒时间戳（陈账按它算）。
+    ///
+    /// 「未结」的口径照电脑端砚台 `readOpen`：《墨》只追加，没有「已结」标记，砚台也不去找后面有没有哪条
+    /// gain / loss / fact 引用它，**每一条 promise 和 shelved 都算未结**；导入行也算（电脑端 `L.list({ type })`
+    /// 不分本机和导入）。陈账：`t` 能解析、并且距现在**超过** 7×24 小时（严格大于，同 `ageMs > STALE_DAYS * DAY`）；
+    /// `t` 解析不了的不算陈账，写在未来的按 0 天算。
+    pub fn stats(&self, now_ms: i64) -> LedgerStats {
+        let stale_ms = STALE_DAYS * 24 * 3600 * 1000;
+        let mut s = LedgerStats { by_type: TYPES.iter().map(|t| (t.to_string(), 0)).collect(), ..Default::default() };
+        for e in &self.entries {
+            s.total += 1;
+            if e.is_local() {
+                s.local += 1;
+            } else {
+                s.imported += 1;
+            }
+            match s.by_type.iter_mut().find(|(t, _)| *t == e.entry_type) {
+                Some((_, n)) => *n += 1,
+                None => s.by_type.push((e.entry_type.clone(), 1)),
+            }
+            let open = match e.entry_type.as_str() {
+                "promise" => {
+                    s.open_promises += 1;
+                    true
+                }
+                "shelved" => {
+                    s.open_shelved += 1;
+                    true
+                }
+                _ => false,
+            };
+            if open && parse_t_ms(&e.t).is_some_and(|t| now_ms.saturating_sub(t).max(0) > stale_ms) {
+                s.stale_open += 1;
+            }
+        }
+        let non_empty_t = |e: &LedgerEntry| (!e.t.trim().is_empty()).then(|| e.t.clone());
+        s.first_t = self.entries.first().and_then(non_empty_t);
+        s.last_t = self.entries.last().and_then(non_empty_t);
+        s.current_lead_row = self.current_lead().map(|e| e.row_id);
+        s
+    }
+}
+
+/// 把账本的 `t` 换成毫秒时间戳，尽量贴近电脑端 `Date.parse` 的认法：
+/// 带偏移的 RFC 3339 照原样；不带偏移的日期时间按本地时间；只有日期的按 UTC 零点。都不是就返回 `None`。
+pub fn parse_t_ms(t: &str) -> Option<i64> {
+    let t = t.trim();
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(d.timestamp_millis());
+    }
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(n) = chrono::NaiveDateTime::parse_from_str(t, f) {
+            return n.and_local_timezone(chrono::Local).earliest().map(|d| d.timestamp_millis());
+        }
+    }
+    chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0)).map(|n| n.and_utc().timestamp_millis())
+}
+
 /// 仓库的判定是 `text LIKE '%第%代%'`：出现「第」，并且在它后面出现「代」。
 pub fn mentions_generation(text: &str) -> bool {
     text.find('第').is_some_and(|i| text[i + '第'.len_utf8()..].contains('代'))
+}
+
+/// 电脑端方舟的 `mo-ledger.jsonl`（`soul-ark.mjs` 里 `SELECT * FROM mo_ledger` 逐行 `JSON.stringify`）转成
+/// [`Ledger::import_legacy_jsonl`] 认得的样子（FFI 17 `arkRestore`，完整性审计 R-08 / R-38）。导入器本身不改。
+///
+/// 两边只差一处：电脑端的人签是 SQLite 整数列 `by_user`（0 / 1），导入器读的是布尔 `byUser`。所以只做一件事：
+/// `by_user` 为 1（或 true）、又没有 `byUser` 的行，在开头的 `{` 后面插入 `"byUser":true,`。别的字节一个不动：
+/// `row_id`、`actor_session`、`legacy_line`、`import_batch_id` 这些列导入器本来就不读（导入行一律不带写入者），
+/// 整行进 `legacy_raw`，电脑端的行号还查得到；受众旁表不进方舟，导入后按默认记为 `self`。
+/// 开头的 UTF-8 BOM 去掉；空行、坏行原样留着，交给导入器按原来的规则跳过。
+/// 结果逐字节确定：同一个文件转几次都一样，导入批次按 sha256 去重照样成立。
+pub fn desktop_ark_to_legacy(bytes: &[u8]) -> Vec<u8> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if i > 0 {
+            out.push(b'\n');
+        }
+        let brace = if desktop_human_signed(line) { line.iter().position(|b| *b == b'{') } else { None };
+        match brace {
+            Some(at) => {
+                out.extend_from_slice(&line[..=at]);
+                out.extend_from_slice(br#""byUser":true,"#);
+                out.extend_from_slice(&line[at + 1..]);
+            }
+            None => out.extend_from_slice(line),
+        }
+    }
+    out
+}
+
+/// 电脑端的人签行：JSON 对象，`by_user` 为 1 或 true，而且还没有 `byUser`。
+fn desktop_human_signed(line: &[u8]) -> bool {
+    match serde_json::from_slice::<serde_json::Value>(line) {
+        Ok(serde_json::Value::Object(o)) => {
+            !o.contains_key("byUser")
+                && match o.get("by_user") {
+                    Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
 }
 
 fn non_empty<'a>(s: &'a str, fallback: &'a str) -> &'a str {
@@ -760,3 +954,125 @@ fn non_empty<'a>(s: &'a str, fallback: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    const A: &str = "11111111-1111-4111-8111-111111111111";
+    const B: &str = "abcdef12-3456-4789-8abc-def012345678";
+
+    fn open(dir: &Path) -> Ledger {
+        Ledger::open(&dir.join("02-墨"), &dir.join("import-batches.jsonl")).unwrap()
+    }
+
+    fn add(l: &mut Ledger, entry_type: &str, text: &str, actor: &str, t: Option<String>) -> LedgerEntry {
+        let req = AppendRequest {
+            entry_type: entry_type.into(),
+            text: text.into(),
+            session_id: Some(actor.into()),
+            reference: (entry_type == "lead").then(|| "墨:1".to_string()),
+            by_user: true,
+            allow_promise: true,
+            t,
+            ..Default::default()
+        };
+        l.append(req).unwrap()
+    }
+
+    fn rows(p: &QueryPage<'_>) -> Vec<u64> {
+        p.entries.iter().map(|e| e.row_id).collect()
+    }
+
+    /// 不带条件时和 page 一样；按类型、关键字筛（不分大小写，正文 / feel / ref / by 都算）；游标是行号，
+    /// has_more 和 matched 按筛后的算。
+    #[test]
+    fn query_filters_and_counts_after_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = open(dir.path());
+        add(&mut l, "fact", "今天下雨", A, None); // 1
+        add(&mut l, "fact", "买了 Coffee 豆", A, None); // 2
+        l.append(AppendRequest { feel: Some("有点 COFFEE 的味道".into()), ..AppendRequest { entry_type: "gain".into(), text: "写完了".into(), session_id: Some(A.into()), ..Default::default() } }).unwrap(); // 3
+        l.append(AppendRequest { entry_type: "fact".into(), text: "引用一下".into(), session_id: Some(A.into()), reference: Some("墨:2".into()), ..Default::default() }).unwrap(); // 4
+        add(&mut l, "loss", "丢了伞", B, None); // 5
+        add(&mut l, "fact", "傍晚放晴", A, None); // 6
+
+        let all = LedgerFilter::default();
+        let p = l.query(&all, 0, 4);
+        assert_eq!((rows(&p), p.matched, p.has_more), (vec![1, 2, 3, 4], 6, true));
+        assert_eq!(rows(&p), l.page(0, 4).iter().map(|e| e.row_id).collect::<Vec<_>>(), "不带条件时和 page 一样");
+        let p = l.query(&all, 4, 4);
+        assert_eq!((rows(&p), p.has_more), (vec![5, 6], false));
+
+        let facts = LedgerFilter::new(Some(" fact "), Some("  "));
+        let p = l.query(&facts, 0, 2);
+        assert_eq!((rows(&p), p.matched, p.has_more), (vec![1, 2], 4, true), "空关键字等于不筛");
+        let p = l.query(&facts, 2, 2);
+        assert_eq!((rows(&p), p.matched, p.has_more), (vec![4, 6], 4, false));
+        let p = l.query(&facts, 6, 2);
+        assert_eq!((rows(&p), p.matched, p.has_more), (vec![], 4, false));
+
+        // 关键字：正文、feel 不分大小写
+        let p = l.query(&LedgerFilter::new(None, Some("coffee")), 0, 10);
+        assert_eq!((rows(&p), p.matched), (vec![2, 3], 2));
+        // ref
+        let p = l.query(&LedgerFilter::new(None, Some("墨:2")), 0, 10);
+        assert_eq!(rows(&p), vec![4]);
+        // by（写入者前 8 位）
+        let p = l.query(&LedgerFilter::new(None, Some("ABCDEF")), 0, 10);
+        assert_eq!(rows(&p), vec![5]);
+        // 类型和关键字同时给
+        let p = l.query(&LedgerFilter::new(Some("gain"), Some("coffee")), 0, 10);
+        assert_eq!((rows(&p), p.matched, p.has_more), (vec![3], 1, false));
+        let p = l.query(&LedgerFilter::new(Some("nope"), None), 0, 10);
+        assert_eq!((p.matched, p.has_more), (0, false));
+    }
+
+    /// 统计：本机 / 导入、按类型、首末时间、当前主导；未结 = 全部 promise + shelved；陈账的 7 天边界是严格大于。
+    #[test]
+    fn stats_open_items_and_stale_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut l = open(dir.path());
+        let empty = l.stats(0);
+        assert_eq!((empty.total, empty.first_t.clone(), empty.current_lead_row), (0, None, None));
+        assert_eq!(empty.by_type.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), TYPES, "八种类型都列出");
+
+        let now_ms: i64 = 1_765_000_000_000; // 整秒
+        let day = 24 * 3600 * 1000;
+        let iso = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap()).to_rfc3339();
+        add(&mut l, "fact", "垫一行", A, Some(iso(now_ms - 30 * day))); // 1
+        add(&mut l, "lead", "第 1 代主导", A, Some(iso(now_ms - 20 * day))); // 2
+        add(&mut l, "promise", "整整 7 天", A, Some(iso(now_ms - 7 * day))); // 3：正好 7 天，不算陈账
+        add(&mut l, "promise", "7 天多一秒", A, Some(iso(now_ms - 7 * day - 1000))); // 4：陈账
+        add(&mut l, "shelved", "放了 10 天", B, Some(iso(now_ms - 10 * day))); // 5：陈账
+        add(&mut l, "shelved", "写在未来", B, Some(iso(now_ms + day))); // 6
+        add(&mut l, "shelved", "时间写坏了", B, Some("昨天".into())); // 7：解析不了，不算陈账
+        // 导入行：不参与主导判定，但算未结、也算陈账
+        let jsonl = "{\"type\":\"promise\",\"text\":\"桌面上的旧承诺\",\"t\":\"2025-01-01\"}\n{\"type\":\"lead\",\"text\":\"第 9 代\",\"t\":\"2025-01-02 08:00:00\"}\n";
+        l.import_legacy_jsonl("desktop.jsonl", jsonl.as_bytes(), "test").unwrap(); // 8、9
+
+        let s = l.stats(now_ms);
+        assert_eq!((s.total, s.local, s.imported), (9, 7, 2));
+        let count = |t: &str| s.by_type.iter().find(|(x, _)| x == t).unwrap().1;
+        assert_eq!((count("fact"), count("lead"), count("promise"), count("shelved"), count("gain")), (1, 2, 3, 3, 0));
+        assert_eq!((s.open_promises, s.open_shelved), (3, 3));
+        assert_eq!(s.stale_open, 3, "第 4、5 行和导入的旧承诺");
+        assert_eq!(s.current_lead_row, Some(2), "导入的 lead 不算当前主导");
+        assert_eq!(s.first_t, Some(iso(now_ms - 30 * day)));
+        assert_eq!(s.last_t.as_deref(), Some("2025-01-02 08:00:00"));
+
+        // 边界再确认一次：把「现在」往后挪 1 秒，正好 7 天的那条也成了陈账
+        assert_eq!(l.stats(now_ms + 1000).stale_open, 4);
+    }
+
+    #[test]
+    fn parse_t_like_date_parse() {
+        assert_eq!(parse_t_ms("2025-12-06T13:46:40+08:00"), Some(1_765_000_000_000));
+        assert_eq!(parse_t_ms("2025-12-06T05:46:40Z"), Some(1_765_000_000_000));
+        assert_eq!(parse_t_ms("2025-12-06T05:46:40.000Z"), Some(1_765_000_000_000));
+        assert_eq!(parse_t_ms("2025-12-06"), Some(1_764_979_200_000), "只有日期按 UTC 零点");
+        assert!(parse_t_ms("2025-12-06 05:46:40").is_some() && parse_t_ms("2025-12-06T05:46").is_some());
+        assert_eq!(parse_t_ms("昨天"), None);
+        assert_eq!(parse_t_ms(""), None);
+    }
+}

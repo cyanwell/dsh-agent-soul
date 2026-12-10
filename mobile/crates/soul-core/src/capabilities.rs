@@ -47,9 +47,68 @@ fn f(id: &'static str, name: &'static str, needs: &'static str, available: bool,
     Capability { id, name, needs, available, why: if available { None } else { Some(why()) } }
 }
 
+/// 内核跑在哪个系统上：手机端追加的几项（密钥保管、后台回合、定时心跳）的名字和原因按系统写。
+/// 编译目标决定，不靠界面上报：鸿蒙的目标三元组是 `*-linux-ohos`（`target_os = "linux"`、`target_env = "ohos"`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Android,
+    Ios,
+    Ohos,
+    /// 主机（开发机上跑测试）：文字按安卓。
+    Other,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(target_os = "android") {
+            Self::Android
+        } else if cfg!(target_os = "ios") {
+            Self::Ios
+        } else if cfg!(target_env = "ohos") {
+            Self::Ohos
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// 按内核实际跑的系统出清单。
 pub fn report(p: &Probe) -> Report {
+    report_for(p, Platform::current())
+}
+
+/// 手机端追加的 4 项：名字和不可用的原因按系统写（`periodic_scheduled` 等探测值由各端平台层上报）。
+fn device_items(p: &Probe, platform: Platform) -> [Capability; 4] {
+    let (keystore, keystore_why) = match platform {
+        Platform::Ios => ("iOS 钥匙串密钥保管", "有密钥解不开：需要重新输入（换机、从备份恢复到别的设备或钥匙串被清空）"),
+        Platform::Ohos => ("系统密钥保管", "有密钥解不开：需要重新输入（换机、恢复出厂或系统密钥被清空）"),
+        Platform::Android | Platform::Other => ("Android Keystore 密钥保管", "有密钥解不开：需要重新输入（换机、恢复出厂或 Keystore 被清空）"),
+    };
+    let (bg, bg_why) = match platform {
+        Platform::Ios => ("回合在后台继续（系统给的后台时间）", "系统没给后台时间：切到后台后回合可能被暂停，回到前台会接着处理"),
+        Platform::Ohos => ("回合在后台继续", "系统没给后台运行的许可：切到后台后回合可能被暂停，回到前台会接着处理"),
+        Platform::Android | Platform::Other => ("回合在后台继续（前台服务保活）", "系统不让挂前台服务（例如 Android 15 的 dataSync 时长用完）"),
+    };
+    let (beat, beat_why) = match platform {
+        Platform::Ios => ("定时心跳（BGTaskScheduler）", "后台刷新还没排上：打开 App 一次会向系统申请，什么时候跑由系统决定；系统设置里关了「后台 App 刷新」就不会跑"),
+        Platform::Ohos => (
+            "定时心跳（App 活着时）",
+            "鸿蒙的后台周期任务暂时排不上：后台任务跑在单独的进程里，拿不到 App 的引擎。现在只在 App 活着时按策略定时做",
+        ),
+        Platform::Android | Platform::Other => ("定时心跳（WorkManager）", "周期任务还没排期（打开 App 一次就会排上）"),
+    };
+    [
+        f("keystore", keystore, "device", p.keystore_ok, || keystore_why.into()),
+        f("notifications", "通知（回合进行中、等你回答）", "permission", p.notifications_granted, || "没有通知权限：回合照常跑，只是通知栏看不到".into()),
+        f("background-turns", bg, "device", p.foreground_service_ok, || bg_why.into()),
+        f("periodic-heartbeat", beat, "device", p.periodic_scheduled, || beat_why.into()),
+    ]
+}
+
+/// 指定系统出清单（测试各系统的文字用）。
+pub fn report_for(p: &Probe, platform: Platform) -> Report {
     let no_llm = || p.llm_reason.clone().unwrap_or_else(|| "还没配好模型（到设置里填 Key，或选本机免 key 的服务）".into());
-    let items = vec![
+    let mut items = vec![
         f("echo", "ECHO 记忆检索（词面 / 原文回取）", "index", p.index_built, || "索引还没建（心跳 S2 会自动建）".into()),
         f("memory-graph", "ECHO 记忆图谱（联想检索）", "graph", false, || "P7：手机端还没做".into()),
         f("semantic-search", "本地语义向量检索", "local-model", false, || "P7：手机端还没做".into()),
@@ -64,12 +123,9 @@ pub fn report(p: &Probe) -> Report {
         f("autonomy", "自主唤醒（后台定时，默认关闭）", "llm", p.autonomy_enabled && p.llm_ready, || {
             if !p.autonomy_enabled { "默认关闭：在 设置 → 自主 中打开".into() } else { format!("开关已开，但{}", no_llm()) }
         }),
-        // 手机端追加
-        f("keystore", "Android Keystore 密钥保管", "device", p.keystore_ok, || "有密钥解不开：需要重新输入（换机、恢复出厂或 Keystore 被清空）".into()),
-        f("notifications", "通知（回合进行中、等你回答）", "permission", p.notifications_granted, || "没有通知权限：回合照常跑，只是通知栏看不到".into()),
-        f("background-turns", "回合在后台继续（前台服务保活）", "device", p.foreground_service_ok, || "系统不让挂前台服务（例如 Android 15 的 dataSync 时长用完）".into()),
-        f("periodic-heartbeat", "定时心跳（WorkManager）", "device", p.periodic_scheduled, || "周期任务还没排期（打开 App 一次就会排上）".into()),
     ];
+    // 手机端追加
+    items.extend(device_items(p, platform));
     Report { items, llm_ready: p.llm_ready, keyless: p.keyless, key_source: p.key_source.clone(), provider: p.provider.clone(), model: p.model.clone() }
 }
 
@@ -79,6 +135,25 @@ mod tests {
 
     fn get<'a>(r: &'a Report, id: &str) -> &'a Capability {
         r.items.iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// 手机端追加的几项按系统写：鸿蒙的定时心跳不说「打开 App 就会排上」；三个系统的 id 和顺序一样。
+    #[test]
+    fn device_items_follow_platform() {
+        let p = Probe::default();
+        let beat = |pl| get(&report_for(&p, pl), "periodic-heartbeat").clone();
+        let (a, i, o) = (beat(Platform::Android), beat(Platform::Ios), beat(Platform::Ohos));
+        assert!(a.name.contains("WorkManager") && a.why.as_deref().unwrap().contains("打开 App 一次就会排上"));
+        assert!(i.name.contains("BGTaskScheduler") && i.why.as_deref().unwrap().contains("由系统决定"));
+        assert!(o.why.as_deref().unwrap().contains("暂时排不上") && !o.why.as_deref().unwrap().contains("打开 App 一次就会排上"));
+        assert!(get(&report_for(&p, Platform::Ios), "keystore").name.contains("钥匙串"));
+        assert_eq!(report_for(&p, Platform::Other), report_for(&p, Platform::Android), "主机上的文字按安卓");
+        let ids = |pl| report_for(&p, pl).items.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(Platform::Ios), ids(Platform::Android));
+        assert_eq!(ids(Platform::Ohos), ids(Platform::Android));
+        // 排上了就不给原因
+        let ok = Probe { periodic_scheduled: true, ..Default::default() };
+        assert!(get(&report_for(&ok, Platform::Ohos), "periodic-heartbeat").why.is_none());
     }
 
     /// 工具不许编造：探测结果变了，可用与否和原因跟着变；可用时 why 为空。

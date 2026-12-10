@@ -1,1 +1,392 @@
-//! 主动想起（FFI 17，UI-CONTRACT §1.17 B / C，完整性审计 R-27）：电脑端 HMM 主动联想的 2-gram 降级版，作为包尾提供者把一条记忆放进包尾；LoopConfig::recall。
+//! 主动想起（FFI 17，UI-CONTRACT §1.17 B / C，完整性审计 R-27）：电脑端 HMM 主动联想
+//! （`src/organs/hmm-active-dispatcher.mjs`、`src/agent/loop.mjs` 的 `frozenProactiveMemoryBlock`）的 2-gram 降级版。
+//!
+//! 电脑端在图记忆上做激活扩散；手机端没有图，用词面检索代替：
+//! - 只在**用户回合**的**第 1 步**观察，每个用户回合至多放 1 条：拿这一轮的用户消息查 2-gram 索引
+//!   （[`ngram::search_opts`]，Any 模式，面取会话和账本，也扫还没进索引的新帧）；
+//! - 话题驻留：本轮和上一轮用户消息的词集合（[`ngram::tokenize`]）Jaccard ≥ 0.2 算「还在这个话题上」，连续驻留轮数
+//!   （第一轮算 1，所以 `dwell_turns = 1` 时第一轮就能放）够 `dwell_turns` 才放；换了话题从 1 重新数；
+//! - 把自己排除掉：用户这句话刚写进帧，检索会把它自己查出来。当前会话里本回合的帧、还在模型上下文里的帧
+//!   （活跃窗口），以及最近 40 帧，一律不算（由回合循环算好起点传进来）；
+//! - 同一个门牌放过以后，`cooldown_turns` 个用户回合之内不再放；
+//! - 只放分数最高的一条（同电脑端「Top-1 专注单推」），分数要够 `min_score`；
+//! - 由回合循环放进包尾的 hmm-chain 段，带门牌，写明「自动想起的旧记忆，不一定相关」，不超过 400 字，整轮冻结；
+//! - 状态按会话放在内存里，进程重启清零。
+//!
+//! 只读：只检索，不写任何东西。整体只读时不扫尾帧（扫尾帧要读各会话的索引，索引对不上时会重建、要写盘），只查已经建好的索引。
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard};
+
+use super::io::RecallNote;
+use super::run::RecallConfig;
+use crate::echo::ngram::{self, Hit, SearchMode, SearchOpts, Surface};
+use crate::tools::ToolEnv;
+
+/// 当前会话最近多少帧里的命中不算（另外本回合的帧、活跃窗口里的帧也不算，见回合循环）。
+pub const EXCLUDE_RECENT_FRAMES: u64 = 40;
+/// 想起查哪几个面：会话和账本（书房是灵魂自己的设定文档，不当「旧记忆」推）。
+pub const SURFACES: &[Surface] = &[Surface::Sessions, Surface::Ledger];
+/// 一次检索最多取多少条（要能越过当前会话最近那些帧的命中）。
+pub const SEARCH_LIMIT: usize = 64;
+/// 两轮用户消息的词集合 Jaccard 够这个就算话题驻留。
+pub const DWELL_JACCARD: f64 = 0.2;
+/// 放进包尾的那一段最多多少字。
+pub const BLOCK_MAX_CHARS: usize = 400;
+/// 给界面的片段最多多少字。
+pub const SNIPPET_MAX_CHARS: usize = 200;
+
+const HEADER: &str = "===== 主动想起：自动想起的旧记忆，不一定相关 =====";
+const FOOTER: &str = "这是按你这句话的词面自动想起的一条旧记忆，不一定相关：用得上就按门牌回取原文，用不上就当没看见。";
+
+/// 检索面在 FFI 上的名字（契约里的 `EchoSurface`；合并前先用字符串）。
+pub fn surface_name(s: Surface) -> &'static str {
+    match s {
+        Surface::Sessions => "sessions",
+        Surface::Ledger => "ledger",
+        Surface::Docs => "docs",
+    }
+}
+
+fn surface_label(s: Surface) -> &'static str {
+    match s {
+        Surface::Sessions => "过往对话",
+        Surface::Ledger => "账本",
+        Surface::Docs => "书房",
+    }
+}
+
+/// 想起来的一条。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallPick {
+    pub ptr: String,
+    /// 命中处前后截出来，不超过 200 字。
+    pub snippet: String,
+    pub score: f64,
+    pub surface: Surface,
+    /// 记忆同步进来的账本行：「来自 <电脑名>」。
+    pub origin: Option<String>,
+    /// 命中会话帧时：那个会话的 id 和标题（界面在对话页显示线索用）。
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    /// 那一条的时间（本地时区 RFC 3339，精确到秒）；书房条目没有时间。
+    pub t: Option<String>,
+    /// 话题连续驻留了几轮。
+    pub dwell: u32,
+}
+
+impl RecallPick {
+    /// 给界面的事件。
+    pub fn note(&self) -> RecallNote {
+        RecallNote {
+            ptr: self.ptr.clone(),
+            snippet: self.snippet.clone(),
+            score: self.score,
+            surface: surface_name(self.surface).to_string(),
+            origin: self.origin.clone(),
+            session_id: self.session_id.clone(),
+            session_title: self.session_title.clone(),
+            t: self.t.clone(),
+        }
+    }
+
+    /// 放进包尾的文字：标题写明是自动想起、不一定相关，带门牌、出处和片段，合计不超过 400 字。
+    pub fn tail_text(&self) -> String {
+        let mut meta = format!("门牌：{}（{}", self.ptr, surface_label(self.surface));
+        if let Some(title) = self.session_title.as_deref().filter(|s| !s.trim().is_empty()) {
+            meta.push_str(&format!("「{}」", cap_chars(title.trim(), 20)));
+        }
+        if let Some(day) = self.t.as_deref().and_then(|t| t.get(..10)) {
+            meta.push('，');
+            meta.push_str(day);
+        }
+        meta.push_str(&format!("，相关度 {:.2}", self.score));
+        if let Some(o) = &self.origin {
+            meta.push('，');
+            meta.push_str(o);
+        }
+        meta.push('）');
+        let meta = cap_chars(&meta, 120);
+        let fixed = [HEADER, meta.as_str(), FOOTER, "片段："].iter().map(|s| s.chars().count()).sum::<usize>() + 3;
+        let room = BLOCK_MAX_CHARS.saturating_sub(fixed).min(SNIPPET_MAX_CHARS);
+        let text = format!("{HEADER}\n{meta}\n片段：{}\n{FOOTER}", cap_chars(&self.snippet, room));
+        cap_chars(&text, BLOCK_MAX_CHARS)
+    }
+}
+
+/// 截到最多 `max` 个字；截了的话最后一个字换成「…」。
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// 命中处前后截出一段（不超过 `max` 字）：空白压成一个空格；从第一个命中的词往前留四分之一，截了的两头加「…」。
+pub fn snippet(text: &str, terms: &[String], max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= max {
+        return flat;
+    }
+    if max < 3 {
+        return chars[..max].iter().collect();
+    }
+    let low = flat.to_lowercase();
+    let hit = terms.iter().filter_map(|t| low.find(t.as_str()).map(|b| low[..b].chars().count())).min().unwrap_or(0);
+    let body = max - 2;
+    let start = hit.saturating_sub(max / 4).min(chars.len() - body);
+    let end = (start + body).min(chars.len());
+    let mut out = String::with_capacity(max * 3);
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// 两个词集合的 Jaccard；都为空时为 0。
+pub fn jaccard(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 { 0.0 } else { inter as f64 / union as f64 }
+}
+
+/// 一个会话的话题状态（只在内存里）。
+#[derive(Debug, Default)]
+struct SessionState {
+    /// 上一轮用户消息的词集合。
+    prev_terms: Option<BTreeSet<String>>,
+    /// 话题连续驻留的轮数（第一轮算 1）。
+    dwell: u32,
+    /// 观察过的用户回合数（冷却按它算）。
+    turn: u64,
+    /// 放过的门牌 → 在第几个用户回合放的。
+    pushed: HashMap<String, u64>,
+}
+
+/// 主动想起：每个 `AgentLoop` 一份，按会话记话题驻留和冷却。
+#[derive(Debug, Default)]
+pub struct Recaller {
+    states: Mutex<HashMap<String, SessionState>>,
+}
+
+/// 会话帧门牌 `v4log:<会话>#seq=<n>` 拆成（会话，seq）。
+fn session_ptr(ptr: &str) -> Option<(&str, u64)> {
+    let (sid, seq) = ptr.strip_prefix("v4log:")?.split_once("#seq=")?;
+    Some((sid, seq.parse().ok()?))
+}
+
+/// 门牌是不是当前会话里 seq ≥ `from` 的帧。
+fn is_recent_here(ptr: &str, sid: &str, from: u64) -> bool {
+    session_ptr(ptr).is_some_and(|(s, seq)| s == sid && seq >= from)
+}
+
+/// 毫秒时间戳 → 本地时区 RFC 3339（精确到秒）；0（书房条目）没有时间。
+fn local_time(ms: u64) -> Option<String> {
+    if ms == 0 {
+        return None;
+    }
+    chrono::DateTime::from_timestamp_millis(ms as i64).map(|d| d.with_timezone(&chrono::Local).to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
+}
+
+/// 会话标题：活动区找不到再看归档区（检索也搜归档的会话）。整体只读时归档区也只读（索引对不上只在内存里重建）。
+fn session_title(env: &ToolEnv, sid: &str) -> Option<String> {
+    env.sessions
+        .meta(sid)
+        .or_else(|_| {
+            let archive = crate::session::SessionStore::archive(env.paths.clone());
+            archive.set_read_only(env.whole_read_only);
+            archive.meta(sid)
+        })
+        .ok()
+        .and_then(|m| m.title)
+}
+
+/// 账本命中是记忆同步进来的行：「来自 <电脑名>」（同 `soul_echo_search`）；别的一律没有。
+fn origin_of(env: &ToolEnv, ptr: &str) -> Option<String> {
+    let n: u64 = ptr.strip_prefix("墨:")?.parse().ok()?;
+    let ledger = env.ledger();
+    let e = ledger.get(n).filter(|e| !e.is_local())?;
+    let src = ledger.sync_source(e)?;
+    Some(crate::memsync::origin_text(&crate::memsync::load_state(&env.paths).peer_name(src)))
+}
+
+impl Recaller {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn states(&self) -> MutexGuard<'_, HashMap<String, SessionState>> {
+        self.states.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 一个用户回合的第 1 步调一次。够格就返回要放进包尾的那一条（同时记下冷却）；检索出错只记日志、当没有。
+    /// `exclude_from_seq`：当前会话里 seq 不小于它的帧不算（本回合的帧、还在模型上下文里的帧、最近 40 帧）。
+    pub fn observe(&self, cfg: &RecallConfig, env: &ToolEnv, sid: &str, user_text: &str, exclude_from_seq: u64) -> Option<RecallPick> {
+        let terms = ngram::tokenize(user_text);
+        let (turn, dwell) = self.advance(cfg, sid, &terms)?;
+        let opts = SearchOpts { mode: SearchMode::Any, surfaces: SURFACES, fresh: !env.whole_read_only, limit: SEARCH_LIMIT, ..Default::default() };
+        let hits = match ngram::search_opts(&env.paths, user_text, &opts) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("主动想起检索失败（不影响回合）：{e}");
+                return None;
+            }
+        };
+        let pick = self.pick(cfg, sid, turn, dwell, &hits, exclude_from_seq, &terms)?;
+        let origin = origin_of(env, &pick.ptr);
+        let session_title = pick.session_id.as_deref().and_then(|s| session_title(env, s));
+        Some(RecallPick { origin, session_title, ..pick })
+    }
+
+    /// 记一个用户回合、更新话题驻留、清掉过了冷却的门牌；驻留够了返回（第几个用户回合，驻留轮数）。
+    fn advance(&self, cfg: &RecallConfig, sid: &str, terms: &[String]) -> Option<(u64, u32)> {
+        let mut states = self.states();
+        let st = states.entry(sid.to_string()).or_default();
+        st.turn += 1;
+        let cur: BTreeSet<String> = terms.iter().cloned().collect();
+        st.dwell = match &st.prev_terms {
+            Some(prev) if jaccard(prev, &cur) >= DWELL_JACCARD => st.dwell.saturating_add(1),
+            _ => 1,
+        };
+        st.prev_terms = Some(cur);
+        let turn = st.turn;
+        let cooldown = u64::from(cfg.cooldown_turns);
+        st.pushed.retain(|_, at| turn - *at <= cooldown);
+        (!terms.is_empty() && st.dwell >= cfg.dwell_turns.max(1)).then_some((turn, st.dwell))
+    }
+
+    /// 从检索结果（分数降序）里挑一条：跳过当前会话最近的帧和冷却中的门牌，取剩下分数最高的；不够 `min_score` 就不放。
+    #[allow(clippy::too_many_arguments)]
+    fn pick(&self, cfg: &RecallConfig, sid: &str, turn: u64, dwell: u32, hits: &[Hit], exclude_from_seq: u64, terms: &[String]) -> Option<RecallPick> {
+        let mut states = self.states();
+        let st = states.entry(sid.to_string()).or_default();
+        let h = hits.iter().find(|h| !is_recent_here(&h.ptr, sid, exclude_from_seq) && !st.pushed.contains_key(&h.ptr))?;
+        if h.score < cfg.min_score {
+            return None;
+        }
+        st.pushed.insert(h.ptr.clone(), turn);
+        Some(RecallPick {
+            ptr: h.ptr.clone(),
+            snippet: snippet(&h.text, terms, SNIPPET_MAX_CHARS),
+            score: h.score,
+            surface: Surface::of_source(&h.source).unwrap_or(Surface::Sessions),
+            origin: None,
+            session_id: session_ptr(&h.ptr).map(|(s, _)| s.to_string()),
+            session_title: None,
+            t: local_time(h.t),
+            dwell,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(dwell: u32, cooldown: u32) -> RecallConfig {
+        RecallConfig { enabled: true, min_score: 0.6, dwell_turns: dwell, cooldown_turns: cooldown }
+    }
+
+    fn hit(ptr: &str, score: f64, source: &str) -> Hit {
+        let t = if source == ngram::DOCS_SOURCE { 0 } else { 1_796_705_110_000 };
+        Hit { ptr: ptr.into(), t, kind: "user".into(), text: format!("{ptr} 的正文：番茄炒蛋要先炒蛋"), score, source: source.into() }
+    }
+
+    fn set(words: &[&str]) -> BTreeSet<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn jaccard_basics() {
+        assert_eq!(jaccard(&set(&[]), &set(&[])), 0.0);
+        assert_eq!(jaccard(&set(&["番茄", "炒蛋"]), &set(&["番茄", "炒蛋"])), 1.0);
+        assert_eq!(jaccard(&set(&["番茄", "炒蛋"]), &set(&["番茄", "米饭", "汤"])), 0.25);
+    }
+
+    /// 片段不超过上限、围着命中的词截、空白压平；包尾那段不超过 400 字、带门牌和「不一定相关」。
+    #[test]
+    fn snippet_and_tail_text_limits() {
+        let text = format!("{}\n\n番茄炒蛋要先炒蛋{}", "前面很长的铺垫。".repeat(60), "后面也很长。".repeat(60));
+        let terms = ngram::tokenize("番茄炒蛋");
+        let s = snippet(&text, &terms, SNIPPET_MAX_CHARS);
+        assert!(s.chars().count() <= SNIPPET_MAX_CHARS, "{}", s.chars().count());
+        assert!(s.contains("番茄炒蛋要先炒蛋") && s.starts_with('…') && s.ends_with('…') && !s.contains('\n'), "{s}");
+        assert_eq!(snippet("  短的\n一段  ", &terms, 200), "短的 一段");
+        let pick = RecallPick {
+            ptr: "墨:12".into(),
+            snippet: "长".repeat(500),
+            score: 0.875,
+            surface: Surface::Ledger,
+            origin: Some("来自 书房电脑".into()),
+            session_id: None,
+            session_title: None,
+            t: Some("2026-12-01T09:30:00+08:00".into()),
+            dwell: 2,
+        };
+        let t = pick.tail_text();
+        assert!(t.chars().count() <= BLOCK_MAX_CHARS, "{}", t.chars().count());
+        assert!(t.starts_with(HEADER) && t.contains("不一定相关") && t.contains("门牌：墨:12（账本，2026-12-01，相关度 0.88，来自 书房电脑）"), "{t}");
+        assert!(t.ends_with(FOOTER), "片段截短，结尾的提示保留：{t}");
+        let n = pick.note();
+        assert_eq!((n.surface.as_str(), n.origin.as_deref(), n.score, n.t.as_deref()), ("ledger", Some("来自 书房电脑"), 0.875, Some("2026-12-01T09:30:00+08:00")));
+        // 会话帧：带会话标题
+        let s = RecallPick { ptr: "v4log:s_0123456789abcdef#seq=3".into(), surface: Surface::Sessions, session_title: Some("周末做饭".into()), origin: None, ..pick };
+        assert!(s.tail_text().contains("门牌：v4log:s_0123456789abcdef#seq=3（过往对话「周末做饭」，2026-12-01，相关度 0.88）"), "{}", s.tail_text());
+        assert_eq!(local_time(0), None, "书房条目没有时间");
+        let lt = local_time(1_796_705_110_000).unwrap();
+        assert!(chrono::DateTime::parse_from_rfc3339(&lt).is_ok() && !lt.ends_with('Z'), "本地时区 RFC 3339：{lt}");
+    }
+
+    /// 话题驻留：第一轮算 1；本轮和上一轮的词集合 Jaccard ≥ 0.2 才累加，换话题从 1 重新数。
+    #[test]
+    fn dwell_counts_consecutive_topic_turns() {
+        let r = Recaller::new();
+        let c = cfg(2, 4);
+        let t = |s: &str| ngram::tokenize(s);
+        assert_eq!(r.advance(&c, "s1", &t("番茄炒蛋怎么做")), None, "第一轮只驻留 1 轮");
+        assert_eq!(r.advance(&c, "s1", &t("番茄炒蛋要放糖吗")), Some((2, 2)));
+        assert_eq!(r.advance(&c, "s1", &t("番茄炒蛋放多少盐")), Some((3, 3)));
+        assert_eq!(r.advance(&c, "s1", &t("明天天气怎么样")), None, "换话题");
+        assert_eq!(r.advance(&c, "s2", &t("番茄炒蛋")), None, "按会话分开记");
+        assert_eq!(r.advance(&cfg(1, 4), "s3", &t("番茄炒蛋")), Some((1, 1)), "dwell_turns = 1：第一轮就可以放");
+        assert_eq!(r.advance(&cfg(1, 4), "s3", &t("   ")), None, "没有可检索的词");
+    }
+
+    /// 挑选：跳过当前会话最近的帧和冷却中的门牌；只看剩下最高的那条够不够 min_score；冷却过了可以再放。
+    #[test]
+    fn pick_skips_recent_and_cooling() {
+        let r = Recaller::new();
+        let c = cfg(1, 2);
+        let sid = "s_0123456789abcdef";
+        let hits = vec![
+            hit(&format!("v4log:{sid}#seq=95"), 1.0, &format!("session-{sid}")),
+            hit("墨:7", 0.8, "ledger"),
+            hit(&format!("v4log:{sid}#seq=3"), 0.7, &format!("session-{sid}")),
+            hit("file:soul/10-宪章/01-我是谁.md:2", 0.5, "soul-docs"),
+        ];
+        let terms = ngram::tokenize("番茄炒蛋");
+        let first = r.pick(&c, "s_other00000000000", 0, 1, &hits[2..3], 60, &terms).unwrap();
+        assert_eq!((first.session_id.as_deref(), first.t.is_some()), (Some(sid), true), "会话帧带会话 id 和时间");
+        let turn = |n: u64| r.pick(&c, sid, n, 1, &hits, 60, &terms).map(|p| (p.ptr, p.surface));
+        assert_eq!(turn(1), Some(("墨:7".to_string(), Surface::Ledger)), "当前会话 seq ≥ 60 的命中不算");
+        assert_eq!(turn(2), Some((format!("v4log:{sid}#seq=3"), Surface::Sessions)), "墨:7 在冷却：取下一条");
+        assert_eq!(turn(3), None, "剩下最高的只有 0.5，不够 0.6");
+        // 过了冷却（advance 负责清）：第 4 轮墨:7 又能放
+        let mut states = r.states();
+        let st = states.get_mut(sid).unwrap();
+        st.pushed.retain(|_, at| 4 - *at <= 2);
+        drop(states);
+        assert_eq!(turn(4).map(|p| p.0), Some("墨:7".to_string()));
+        assert!(is_recent_here(&format!("v4log:{sid}#seq=60"), sid, 60) && !is_recent_here("v4log:s_ffffffffffffffff#seq=99", sid, 60));
+    }
+}

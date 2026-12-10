@@ -3,7 +3,8 @@
 //! - 一个会话同时只跑一个回合，再开返回 `Busy{TURN_ACTIVE}`；整体只读时不开回合（写帧也是写）；
 //! - 回合在引擎自己的运行时上跑；回合结束时**先从活动表移出，再推 on_finished**，
 //!   所以 Kotlin 收到 `on_turn_finished` 时 `active_turns()` 已经不含它（TurnService 据此决定停不停）；
-//! - 中断与「发出后结果不明」永不自动重发：`pending_resolutions` 列出来，用户选了才动。
+//! - 中断与「发出后结果不明」永不自动重发：`pending_resolutions` 列出来，用户选了才动；
+//! - FFI 17：回合在会话作用域里跑（会话级模型），可带本回合步数上限；`continueTurn` 经 [`TurnSpec::prelude`] 先落帧再开跑。
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, MutexGuard};
@@ -29,19 +30,39 @@ pub const FRAMES_PAGE_MAX: u32 = 200;
 pub const PREVIEW_MAX_CHARS: usize = 4000;
 /// 判定中断时往回看多少帧。
 pub const PENDING_LOOKBACK: usize = 64;
+/// `FrameView.reasoning` 最多多少字（FFI 17）。
+pub const REASONING_MAX_CHARS: usize = 16_000;
+/// 单回合步数上限的合法上界（同 `HARD_SAFETY_CAP`）；0 表示不封顶（只受安全上限约束）。
+pub const MAX_STEPS_CAP: u32 = soul_core::agent::run::HARD_SAFETY_CAP;
 
-/// 默认人格（P4 起由 SELF 装配替代）。`hub/SELF.md` 存在就用它。
-pub const DEFAULT_PERSONA: &str = "你是 Agent Soul：住在这台手机里、长期存在的一个灵魂。你有自己的账本（只追加、不能改），\
-记着你做过的事、得到的和失去的。说话直接，先核对证据再下结论；不确定就明说不确定，不编造。";
+/// 校验本回合的步数上限：0 = 不封顶（安全上限 500），1..=500 照用，大于 500 报 `Invalid(field = maxSteps)`。
+pub(crate) fn check_max_steps(n: u32) -> Result<u32, SoulError> {
+    if n > MAX_STEPS_CAP {
+        return Err(SoulError::invalid("INVALID_INPUT", "maxSteps", format!("步数上限要在 0 到 {MAX_STEPS_CAP} 之间（0 表示不封顶，收到 {n}）")));
+    }
+    Ok(n)
+}
 
-/// ① persona：`hub/SELF.md`（没有就用默认人格），末尾告诉模型账本在界面上叫什么。
-/// 门牌照旧写 `墨:<行号>`：那是和电脑端通用的协议，不随展示名变。
+/// 占住会话之后、开跑之前要做的事（`continueTurn` 用它先处理中断、再落「请继续」的 user 帧）。
+pub(crate) type Prelude = Box<dyn FnOnce(&Inner) -> Result<(), SoulError> + Send>;
+
+/// 开一个回合要的全部参数。
+pub(crate) struct TurnSpec {
+    pub text: Option<String>,
+    pub images: Vec<serde_json::Value>,
+    pub origin: Origin,
+    pub observer: Arc<dyn TurnObserver>,
+    /// 本回合步数上限；None 用设置值。
+    pub max_steps: Option<u32>,
+    pub prelude: Option<Prelude>,
+}
+
+/// 默认人格。挪到 soul-core 了（`soul_persona` 工具要和引擎一字不差），这里留个别名。
+pub use soul_core::persona::DEFAULT_PERSONA;
+
+/// ① persona：实现在 `soul_core::persona::persona_text`，引擎和工具共用。
 pub(crate) fn persona(paths: &Paths, ledger_name: &str) -> String {
-    let base = match std::fs::read_to_string(paths.hub().join("SELF.md")) {
-        Ok(s) if !s.trim().is_empty() => format!("===== 自我层（SELF） =====\n{}", s.trim()),
-        _ => DEFAULT_PERSONA.to_string(),
-    };
-    format!("{base}\n\n（你的账本在界面上叫「{ledger_name}」。引用账本某一行时写门牌 墨:<行号>，这是和电脑端通用的固定写法。）")
+    soul_core::persona::persona_text(paths, ledger_name)
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,6 +81,7 @@ fn summary(inner: &Inner, m: SessionMeta) -> SessionSummary {
     let lead_actor = inner.ledger().current_lead().and_then(|e| e.actor_session.clone());
     let active_turn = lock(&inner.turns).values().find(|t| t.session_id == m.id).map(|t| t.turn_id.clone());
     SessionSummary {
+        model: crate::control::session_model_of(inner, &m.id),
         is_lead: lead_actor.as_deref() == Some(m.actor_uuid.as_str()),
         session_id: m.id,
         actor_uuid: m.actor_uuid,
@@ -103,7 +125,22 @@ fn frame_view(line: &IndexLine, f: FrameLite) -> FrameView {
         transient: f.transient.unwrap_or(false),
         tool_name: f.name,
         steer: f.steer.unwrap_or(false),
+        reasoning: None,
     }
+}
+
+/// assistant 帧的思考内容（FFI 17）：轻量视图里没有这个字段，按索引偏移单独读这一帧（assistant 帧不带图片，很小）。
+fn frame_reasoning(store: &soul_core::session::SessionStore, sid: &str, line: &IndexLine) -> Option<String> {
+    if line.kind != "assistant" {
+        return None;
+    }
+    let f = store.read_frame_at(sid, line).ok()?;
+    let r = f.str_field("reasoning").filter(|r| !r.is_empty())?;
+    let mut out: String = r.chars().take(REASONING_MAX_CHARS).collect();
+    if out.len() < r.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 /// 待处理的「续跑 / 放弃」（有缓存）。正在跑回合的会话不算。
@@ -152,24 +189,19 @@ fn outcome_view(o: Outcome) -> (TurnOutcome, Option<ErrorView>) {
 
 impl SoulEngine {
     fn spawn_turn(&self, sid: &str, text: Option<String>, origin: Origin, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
-        self.spawn_turn_with(sid, text, vec![], origin, observer)
+        self.spawn_turn_spec(sid, TurnSpec { text, images: vec![], origin, observer, max_steps: None, prelude: None })
     }
 
-    /// 开一个回合（用户发消息或续跑）。
-    fn spawn_turn_with(
-        &self,
-        sid: &str,
-        text: Option<String>,
-        images: Vec<serde_json::Value>,
-        origin: Origin,
-        observer: Arc<dyn TurnObserver>,
-    ) -> Result<Arc<TurnHandle>, SoulError> {
+    /// 开一个回合（用户发消息、续跑、继续执行）。
+    pub(crate) fn spawn_turn_spec(&self, sid: &str, spec: TurnSpec) -> Result<Arc<TurnHandle>, SoulError> {
+        let TurnSpec { text, images, origin, observer, max_steps, prelude } = spec;
         let inner = &self.inner;
         inner.writable()?;
         if !inner.sessions.exists(sid) {
             return Err(not_found(sid));
         }
-        let ready = inner.llm.readiness();
+        // 会话设了自己的模型就看它配没配好（FFI 17）
+        let ready = inner.llm.readiness_for(Some(sid));
         if !ready.ready {
             return Err(SoulError::NotConfigured {
                 code: "PROVIDER_UNCONFIGURED".into(),
@@ -206,6 +238,14 @@ impl SoulEngine {
         );
         turns.insert(turn_id.clone(), core.clone());
         drop(turns);
+        // 会话已经占住了：先做开跑前的事（落帧之类）；失败就放开，不开回合
+        if let Some(pre) = prelude
+            && let Err(e) = pre(inner)
+        {
+            lock(&inner.turns).remove(&turn_id);
+            invalidate_pending(inner);
+            return Err(e);
+        }
         invalidate_pending(inner);
         if origin != Origin::Autonomy {
             // 用户发起的回合（含续跑）就是用户在场的真实依据
@@ -217,6 +257,10 @@ impl SoulEngine {
         inner.refresh_persona();
 
         let (agent, turns, samples, cache) = (inner.agent.clone(), inner.turns.clone(), inner.samples.clone(), inner.pending_cache.clone());
+        // 用量记账（FFI 17）：这个回合里发出的模型请求都记在这个会话、回合、发起方名下
+        let req_ctx = crate::usage::RequestCtx::new(inner, sid, &turn_id, origin_view);
+        // 回合结束后的增量索引（R-18）：整体只读时不写
+        let index_after = (inner.whole_read_only.is_none()).then(|| (inner.paths.clone(), inner.sessions.clone()));
         let task = core.clone();
         let sid = sid.to_string();
         inner.rt().spawn(async move {
@@ -229,8 +273,10 @@ impl SoulEngine {
                 }
             });
             let io = FfiIo { core: task.clone() };
-            let input = TurnInput { session_id: sid.clone(), user_text: text, images, origin, runtime_context: None, cancel_is_abandon: true };
-            let result = AssertUnwindSafe(agent.run(input, &io, &task.cancel)).catch_unwind().await;
+            let input = TurnInput { session_id: sid.clone(), user_text: text, images, origin, runtime_context: None, cancel_is_abandon: true, max_steps };
+            // 在这个会话的作用域里跑：每一步都按会话级模型发（FFI 17），发出的请求记在这个会话、回合、发起方名下（FFI 17 用量）
+            let run = crate::usage::scope(req_ctx, crate::backend::in_session(sid.clone(), agent.run(input, &io, &task.cancel)));
+            let result = AssertUnwindSafe(run).catch_unwind().await;
             let (outcome, error, steps) = match result {
                 Ok(r) => {
                     if let Some(s) = r.sample {
@@ -248,6 +294,18 @@ impl SoulEngine {
             lock(&cache).take();
             task.finish(outcome, steps, error);
             flusher.abort();
+            // R-18：刚说过的话（连同这一轮写的账本、书房）马上进 2-gram 索引，不等心跳 S2。
+            // 放在 on_finished 之后，不拖慢界面；和心跳共用索引写锁，失败只记日志（下一次心跳会补上）。
+            if let Some((paths, sessions)) = index_after {
+                let sid_ix = sid.clone();
+                let r = tokio::task::spawn_blocking(move || soul_core::echo::ngram::update_session(&paths, &sessions, &sid_ix)).await;
+                match r {
+                    Ok(Ok(rep)) if rep.shards_written > 0 => log::debug!("回合结束增量索引：写 {} 个分片，新增 {} 个单元", rep.shards_written, rep.units_added),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => log::warn!("回合结束增量索引失败（下一次心跳会补上）：{e}"),
+                    Err(e) => log::warn!("回合结束增量索引任务异常结束：{e}"),
+                }
+            }
         });
         Ok(TurnHandle::new(core))
     }
@@ -290,7 +348,12 @@ impl SoulEngine {
             return Err(not_found(&session_id));
         };
         let page = store.page(&session_id, before_seq, limit.clamp(1, FRAMES_PAGE_MAX) as usize).map_err(io_err)?;
-        Ok(FramePage { frames: page.items.into_iter().map(|(l, f)| frame_view(&l, f)).collect(), has_more: page.has_more })
+        let frames = page
+            .items
+            .into_iter()
+            .map(|(l, f)| FrameView { reasoning: frame_reasoning(store, &session_id, &l), ..frame_view(&l, f) })
+            .collect();
+        Ok(FramePage { frames, has_more: page.has_more })
     }
 
     /// 上下文统计：没采样到的字段一律 `None`。
@@ -304,6 +367,13 @@ impl SoulEngine {
                 trimmed_rounds: Some(s.trimmed_rounds),
                 cache_hit_ratio: s.cache_hit_ratio,
                 prefix_ratio: s.prefix_ratio,
+                persona_tokens: Some(s.persona_tokens),
+                manual_tokens: Some(s.manual_tokens),
+                index_tokens: Some(s.index_tokens),
+                tools_tokens: Some(s.tools_tokens),
+                cache_read_tokens: s.cache_read_tokens,
+                cache_write_tokens: s.cache_write_tokens,
+                break_reason: s.break_reason.clone(),
             },
         }
     }
@@ -328,10 +398,12 @@ impl SoulEngine {
         if text.is_empty() && input.images.is_empty() {
             return Err(SoulError::invalid("EMPTY", "text", "消息不能为空"));
         }
+        // 本回合步数上限（FFI 17）：0 不封顶，大于 500 报错
+        let max_steps = input.max_steps.map(check_max_steps).transpose()?;
         // 图片：最多 6 张、单张 4MB、合计 12MB，只收 png / jpeg / gif / webp（看文件头），照仓库 base64 内联进帧
-        // 图片门禁（FFI 8）：当前模型不收图片就不开回合，由 Rust 判定，不靠界面
-        if !input.images.is_empty() && !self.current_supports_vision() {
-            let (p, m) = self.inner.llm.current_model();
+        // 图片门禁（FFI 8）：这个会话用的模型（会话级模型 > 全局，FFI 17）不收图片就不开回合，由 Rust 判定，不靠界面
+        if !input.images.is_empty() && !self.session_supports_vision(&session_id) {
+            let (p, m) = self.inner.llm.model_for(Some(&session_id));
             return Err(SoulError::invalid(
                 "MODEL_NO_VISION",
                 "images",
@@ -341,7 +413,7 @@ impl SoulEngine {
         let raw: Vec<(String, Vec<u8>)> = input.images.into_iter().map(|i| (i.media_type, i.bytes)).collect();
         let images = soul_core::session::images::to_frame_images(&raw, |b| BASE64.encode(b))
             .map_err(|e| SoulError::invalid("INVALID_IMAGE", "images", e.0))?;
-        self.spawn_turn_with(&session_id, Some(text), images, Origin::User, observer)
+        self.spawn_turn_spec(&session_id, TurnSpec { text: Some(text), images, origin: Origin::User, observer, max_steps, prelude: None })
     }
 
     /// 正在跑的回合。
@@ -392,8 +464,8 @@ impl SoulEngine {
         crate::p5::busy(inner, &session_id)?;
         let r = match action {
             InterruptAction::Resume => {
-                // 先确认能发，再记处理，免得记了「续跑」却跑不起来
-                let ready = inner.llm.readiness();
+                // 先确认能发，再记处理，免得记了「续跑」却跑不起来（按这个会话用的模型看）
+                let ready = inner.llm.readiness_for(Some(&session_id));
                 if !ready.ready {
                     return Err(SoulError::NotConfigured {
                         code: "PROVIDER_UNCONFIGURED".into(),

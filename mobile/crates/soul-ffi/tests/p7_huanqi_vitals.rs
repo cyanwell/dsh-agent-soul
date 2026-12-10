@@ -35,6 +35,9 @@ impl TurnObserver for Quiet {
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _: String, _: MemoryRecall) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
     fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), UiCallbackError> {
         Ok(())
     }
@@ -119,11 +122,13 @@ fn vitals_and_tool_log_slice() {
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
     let sid = engine.create_session(Some("期 D".into())).unwrap().session_id;
-    engine.start_turn(sid.clone(), UserInput { text: "看看目录".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "看看目录".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
 
     let v = engine.vitals(Some(sid.clone()));
@@ -158,7 +163,7 @@ fn vitals_and_tool_log_slice() {
 
     // 手动换气计数
     for i in 0..6 {
-        engine.start_turn(sid.clone(), UserInput { text: format!("第 {i} 句"), images: vec![] }, Arc::new(Quiet)).unwrap();
+        engine.start_turn(sid.clone(), UserInput { text: format!("第 {i} 句"), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
         wait_idle(&engine);
     }
     assert!(rt.block_on(engine.compact_session(sid.clone(), false)).unwrap().compacted);

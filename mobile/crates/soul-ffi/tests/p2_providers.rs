@@ -123,6 +123,8 @@ fn relay(id: &str, key: Option<&str>) -> ProviderInput {
         model: Some("deepseek-v4.1-flash".into()),
         models: Some(vec!["deepseek-v4.1-flash".into(), "deepseek-v4.1-pro".into()]),
         api_key: key.map(str::to_string),
+        temperature: None,
+        auth_style: None,
     }
 }
 
