@@ -529,6 +529,30 @@ private fun MessageList(
             flash = null
         }
     }
+    // 工具组的展开状态提到列表外面：回合进行中工具组在「live」那一项里（key 是 live-<turnId>），收尾后换成落盘的
+    // ChatItem.Tools（key 是帧号），两处不是同一个组合位置。用户在回合中展开过的那一组，收尾后落盘的那一组接着展开，
+    // 不会自己收回去。
+    val toolOpen = remember { androidx.compose.runtime.mutableStateMapOf<String, Boolean>() }
+    val toolKeys = items.filterIsInstance<ChatItem.Tools>().map { it.key }
+    val liveToolKey = live?.takeIf { it.tools.isNotEmpty() }?.let { "live-${it.turnId}" }
+    // 活回合开始时已经有的落盘工具组；收尾后新出现的那一组，就是这一轮的
+    var toolKeysBeforeLive by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 活回合那一组展开着、回合已经收尾：等落盘的那一组出现再展开
+    var carryToolOpen by remember { mutableStateOf(false) }
+    var lastLiveToolKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(liveToolKey) {
+        val prev = lastLiveToolKey
+        if (liveToolKey != null && prev == null) toolKeysBeforeLive = toolKeys.toSet()
+        if (prev != null && prev != liveToolKey && toolOpen[prev] == true) carryToolOpen = true
+        lastLiveToolKey = liveToolKey
+    }
+    LaunchedEffect(carryToolOpen, toolKeys) {
+        if (!carryToolOpen) return@LaunchedEffect
+        toolKeys.lastOrNull { it !in toolKeysBeforeLive }?.let { k ->
+            toolOpen[k] = true
+            carryToolOpen = false
+        }
+    }
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().testTag("chat_list"), state = listState) {
@@ -542,7 +566,7 @@ private fun MessageList(
             items(items, key = { it.key }) { item ->
                 Box(if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier) {
                     when (item) {
-                        is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText)
+                        is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText, open = toolOpen[item.key] ?: false, onOpenChange = { toolOpen[item.key] = it })
                         is ChatItem.Single -> {
                             val recalls = placed.under[item.frame.seq]
                             if (recalls == null) {
@@ -562,7 +586,10 @@ private fun MessageList(
                 item(key = "live") {
                     Column(Modifier.fillMaxWidth().testTag("live_turn")) {
                         placed.live.forEach { recallCard(it) }
-                        if (t.tools.isNotEmpty()) ToolGroup("live-${t.turnId}", liveCalls(t.tools))
+                        if (t.tools.isNotEmpty()) {
+                            val k = "live-${t.turnId}"
+                            ToolGroup(k, liveCalls(t.tools), open = toolOpen[k] ?: false, onOpenChange = { toolOpen[k] = it })
+                        }
                         AssistantBlock(text = t.text, streaming = true, time = null, reasoning = t.reasoning)
                     }
                 }

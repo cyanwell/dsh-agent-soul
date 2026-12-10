@@ -467,6 +467,8 @@ class UiFlowTest {
         waitText("复制代码")
         waitTag("md_table")
         waitText("完成")
+        // 「完成」是活回合流式出来的字：先等回合真正收尾（live_turn 消失），工具组换成落盘的那一组再点，免得点在要被替换掉的那一组上
+        rule.waitUntil(30_000) { rule.onAllNodes(hasTestTag("live_turn")).fetchSemanticsNodes().isEmpty() }
         // 工具调用折成一组：默认折叠，点开出现逐行
         waitTag("tool_group")
         rule.onAllNodes(hasTestTag("tool_group_toggle")).onFirst().performClick()
