@@ -492,14 +492,15 @@ impl Ledger {
             legacy_line: None,
             legacy_raw: None,
         };
+        // android_api 为 0 表示不是安卓（iOS、鸿蒙 NEXT）：不写「android=0」，平台名已经在 platform 里。安卓上文字不变
+        let android = if info.android_api > 0 { format!(" · android={}", info.android_api) } else { String::new() };
         let container = base(
             1,
             "container",
             format!(
-                "首装容器登记：host={} · platform={} · android={} · AgentSoul={}",
+                "首装容器登记：host={} · platform={}{android} · AgentSoul={}",
                 non_empty(&info.device_model, "unknown-device"),
                 non_empty(&info.platform, "android"),
-                info.android_api,
                 non_empty(&info.app_version, "unknown"),
             ),
             None,
