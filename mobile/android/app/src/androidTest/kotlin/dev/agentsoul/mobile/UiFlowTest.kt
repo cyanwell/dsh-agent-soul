@@ -318,6 +318,16 @@ class UiFlowTest {
     @Test
     fun g_ledgerNameRenameAndLongTextExpands() {
         ensureOnboarded()
+        // 账本名存在 App 数据里，跨轮保留：先回到默认名。不然第二次跑时「小本本」已经是现名，保存按钮是灰的，等不到提示（int-17 设备测试碰到）
+        runBlocking { app.engineHolder.engine().setLedgerName("") }
+        try {
+            ledgerRenameFlow()
+        } finally {
+            runCatching { runBlocking { app.engineHolder.engine().setLedgerName("") } }
+        }
+    }
+
+    private fun ledgerRenameFlow() {
         rule.onNodeWithTag("tab_settings").performClick()
         waitTag("ledger_name_field")
         rule.onNodeWithTag("ledger_name_field").performScrollTo().performTextReplacement("小本本")

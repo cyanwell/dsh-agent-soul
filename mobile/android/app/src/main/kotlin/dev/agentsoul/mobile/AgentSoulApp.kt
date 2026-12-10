@@ -74,6 +74,14 @@ class AgentSoulApp : Application() {
             e.heartbeat(HeartbeatTrigger.COLD_START, null)
             WorkScheduler.schedule(this@AgentSoulApp, e)
         }
+        // 引擎重开（方舟导回之后，EngineHolder.restartEngine）：新引擎上同样补一次冷启动心跳、重排周期任务，并告诉它人在不在场
+        engineHolder.onReopened = { e ->
+            appScope.launch {
+                e.setAppVisible(appVisible)
+                e.heartbeat(HeartbeatTrigger.COLD_START, null)
+                WorkScheduler.schedule(this@AgentSoulApp, e)
+            }
+        }
         engineHolder.events.hooks = object : EngineEventsBridge.Hooks {
             override fun turnStarted(brief: TurnBrief) {
                 notifier.onTurnStarted(brief.turnId, brief.origin, brief.sessionId)
