@@ -282,9 +282,10 @@ export class SessionStore {
       if (!ov) return m;
       const nextMtime = Math.max(Number(m.mtime) || 0, ov.mtime || 0);
       const nextBytes = Math.max(Number(m.bytes) || 0, ov.bytes || 0);
-      if (nextMtime !== m.mtime || nextBytes !== m.bytes) {
+      const nextTitle = ov.title || m.title;
+      if (nextMtime !== m.mtime || nextBytes !== m.bytes || nextTitle !== m.title) {
         touched = true;
-        return { ...m, mtime: nextMtime, bytes: nextBytes };
+        return { ...m, mtime: nextMtime, bytes: nextBytes, ...(nextTitle ? { title: nextTitle } : {}) };
       }
       return m;
     });
@@ -1258,11 +1259,32 @@ export class SessionStore {
         if (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION) e.frames[0].title = cleanTitle;
         e.stamp = this.#stamp(id);
       }
+      const prevOv = this.metaOverrides.get(id) || {};
+      this.metaOverrides.set(id, { ...prevOv, title: cleanTitle });
       this.listCache = null;
       this.metaRev += 1;
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** 快速获取会话标题（先查内存覆写/缓存，再只读首行 4KB） */
+  getTitle(id) {
+    const ov = this.metaOverrides && this.metaOverrides.get(id);
+    if (ov && typeof ov.title === 'string') return ov.title || null;
+    const cached = this.cache.get(id);
+    if (cached && cached.header && cached.header.title) return cached.header.title;
+    const got = readFirstLineWithStat(path.join(this.dir(id), 'frames.jsonl'));
+    if (!got || !got.line) return null;
+    try {
+      const h = JSON.parse(got.line);
+      const t = h && typeof h.title === 'string' && h.title.trim() ? h.title.trim() : '';
+      const prevOv = this.metaOverrides.get(id) || {};
+      this.metaOverrides.set(id, { ...prevOv, title: t });
+      return t || null;
+    } catch {
+      return null;
     }
   }
 

@@ -3388,25 +3388,35 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           }
         } catch { /* ignore */ }
-        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item) => {
+        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item, idx) => {
           if (!item || typeof item !== 'object' || !item.id) return item;
           const sid = String(item.id);
-          const hasTitle = typeof item.title === 'string' && item.title.trim().length > 0;
+          let resolvedTitle = typeof item.title === 'string' && item.title.trim().length > 0 ? item.title.trim() : '';
+          if (!resolvedTitle && store && typeof store.getTitle === 'function') {
+            const ov = store.metaOverrides && store.metaOverrides.get(sid);
+            if (ov && typeof ov.title === 'string') {
+              resolvedTitle = ov.title;
+            } else if (idx < 60) {
+              resolvedTitle = store.getTitle(sid) || '';
+            }
+          }
+          const hasTitle = resolvedTitle.length > 0;
+          const baseItem = hasTitle && resolvedTitle !== item.title ? { ...item, title: resolvedTitle } : item;
           if (activeWorkerSid && sid === activeWorkerSid) {
             return {
-              ...item,
+              ...baseItem,
               role: 'companion_worker',
-              title: hasTitle ? item.title : '桌宠后台委派（满血会话）',
+              title: hasTitle ? resolvedTitle : '桌宠后台委派（满血会话）',
             };
           }
           if (companionFgSids.has(sid)) {
             return {
-              ...item,
+              ...baseItem,
               role: 'companion_foreground',
-              title: hasTitle ? item.title : '桌宠陪伴会话',
+              title: hasTitle ? resolvedTitle : '桌宠陪伴会话',
             };
           }
-          return item;
+          return baseItem;
         });
         return json(res, 200, { sessions: enriched });
       }
