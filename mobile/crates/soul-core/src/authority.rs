@@ -63,6 +63,9 @@ pub const RULES: &[Rule] = &[
     // 每个会话自己的待办（todo_write 写，唯一一份）
     r("sessions/*/todo.json", Authority, Some(Echo)),
     r("sessions-archive/*/todo.json", Authority, Some(Echo)),
+    // 会话级模型（FFI 17 `setSessionModel`）：跟着会话目录归档、删除
+    r("sessions/*/model.json", Authority, Some(Echo)),
+    r("sessions-archive/*/model.json", Authority, Some(Echo)),
     r("sessions-archive/*/index.jsonl", Derived, Some(Echo)),
     r("sessions/_meta.jsonl", Derived, Some(Echo)),
     r("sessions-trash/**", Runtime, None),

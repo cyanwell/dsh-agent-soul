@@ -84,6 +84,8 @@ fn autonomy_acts_only_when_user_really_away() {
                 model: Some("m".into()),
                 models: None,
                 api_key: None,
+                temperature: None,
+                auth_style: None,
             })
             .unwrap();
         engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();

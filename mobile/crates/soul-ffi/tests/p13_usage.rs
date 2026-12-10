@@ -46,6 +46,8 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             model: Some(MODEL.into()),
             models: None,
             api_key: Some(KEY.into()),
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: PROVIDER.into(), model: MODEL.into(), reasoning_effort: None }).unwrap();
@@ -55,7 +57,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
 }
 
 fn input(text: &str) -> UserInput {
-    UserInput { text: text.into(), images: vec![] }
+    UserInput { text: text.into(), images: vec![], max_steps: None }
 }
 
 fn wait_finished(rt: &tokio::runtime::Runtime, q: &TurnEventQueue) -> TurnSummary {

@@ -147,6 +147,10 @@ pub struct LoopStats {
     pub auto_compactions: u64,
     /// 换气过程熔断的次数。
     pub guard_breaks: u64,
+    /// 换气停滞检测中断回合的次数（FFI 17，VITAL 的 `stallBreaks`）。
+    pub stall_breaks: u64,
+    /// 主动想起把记忆放进包尾的次数（FFI 17，VITAL 的 `recallPushes`）。
+    pub recall_pushes: u64,
 }
 
 /// 系统提示里稳定的部分（① persona、③ index）。② manual 由工具表生成。
@@ -168,6 +172,8 @@ pub struct TurnInput {
     pub runtime_context: Option<String>,
     /// 取消算不算「放弃」：用户主动取消算（不再弹续跑）；自主回合到截止时间被停下不算，记为中断。
     pub cancel_is_abandon: bool,
+    /// 本回合的步数上限，覆盖设置里的 `max_steps`（0 = 不封顶，安全上限照旧）；None 用设置值（FFI 17）。
+    pub max_steps: Option<u32>,
 }
 
 impl TurnInput {
@@ -179,6 +185,7 @@ impl TurnInput {
             origin: Origin::User,
             runtime_context: None,
             cancel_is_abandon: true,
+            max_steps: None,
         }
     }
 }
@@ -305,7 +312,11 @@ impl AgentLoop {
 
     /// 本进程里的回合统计。
     pub fn stats(&self) -> LoopStats {
-        LoopStats { auto_compactions: self.auto_compactions.load(Ordering::Relaxed), guard_breaks: self.guard_breaks.load(Ordering::Relaxed) }
+        LoopStats {
+            auto_compactions: self.auto_compactions.load(Ordering::Relaxed),
+            guard_breaks: self.guard_breaks.load(Ordering::Relaxed),
+            ..LoopStats::default()
+        }
     }
 
     fn calibrator(&self) -> std::sync::MutexGuard<'_, TokenCalibrator> {
@@ -397,8 +408,8 @@ impl AgentLoop {
         self.finish(acc, Outcome::LoopFused { reason: format!("换气过程熔断：推理在原地复读（{}），已掐断本次请求{tail}。", v.reason) })
     }
 
-    /// 本轮时空与运行态：回合开始时算一次，整轮冻结。
-    fn runtime_state(&self, sid: &str, origin: Origin) -> String {
+    /// 本轮时空与运行态：回合开始时算一次，整轮冻结。也给系统提示预览用（FFI 17 `systemPromptPreview`）。
+    pub fn runtime_state(&self, sid: &str, origin: Origin) -> String {
         use chrono::Datelike;
         let now = chrono::Local::now();
         let wd = ["一", "二", "三", "四", "五", "六", "日"][now.weekday().num_days_from_monday() as usize];
@@ -468,7 +479,11 @@ impl AgentLoop {
         let abandon = input.cancel_is_abandon;
         // 系统提示与回合配置在回合开头取一次：回合中途换 persona / 改设置不会让同一回合变来变去
         let prompt = self.prompt();
-        let cfg = self.config();
+        let mut cfg = self.config();
+        if let Some(n) = input.max_steps {
+            // 本回合的步数上限（「继续执行 +80 步」、对话页切 ∞）只影响这一个回合
+            cfg.max_steps = n;
+        }
         let mut acc = Acc { steps: 0, usage: LlmUsage::default(), calls: 0, last_text: String::new(), sample: None };
         if !self.sessions.exists(sid) {
             return self.finish(acc, Outcome::Failed { code: "NOT_FOUND".into(), detail: format!("没有这个会话：{sid}") });

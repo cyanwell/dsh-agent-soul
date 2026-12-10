@@ -425,7 +425,7 @@ fn synced_ledger_hits_carry_origin() {
     assert_eq!(synced.origin.as_deref(), Some("来自 书房电脑"));
     assert!(synced.ptr.starts_with("墨:") && synced.row.is_some(), "本机门牌照旧");
     assert_eq!(r.hits.iter().find(|h| h.snippet.contains("先炒蛋")).unwrap().origin, None);
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     let view = page.entries.iter().find(|e| Some(e.row_id) == synced.row).unwrap();
     assert_eq!(view.origin, synced.origin, "和账本页同一套");
 }

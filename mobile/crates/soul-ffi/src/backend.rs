@@ -19,6 +19,22 @@ use crate::providers::Llm;
 
 pub const CHAT_TRIES: u32 = 3;
 
+tokio::task_local! {
+    /// 当前这次回合（或手动换气）属于哪个会话：会话级模型按它取（FFI 17）。
+    /// `LlmBackend` 的接口不带会话 id，所以由开回合的地方用 [`in_session`] 圈出作用域。
+    static TURN_SESSION: String;
+}
+
+/// 在某个会话的作用域里跑 `f`：期间每一步的请求、窗口和检查点填写都按这个会话的模型（会话级模型 > 全局）。
+pub(crate) async fn in_session<F: Future>(sid: String, f: F) -> F::Output {
+    TURN_SESSION.scope(sid, f).await
+}
+
+/// 作用域里的会话；不在任何会话作用域里（如体检、心跳裁判）是 None，跟随全局模型。
+fn turn_session() -> Option<String> {
+    TURN_SESSION.try_with(Clone::clone).ok()
+}
+
 pub struct SoulLlm {
     pub llm: Arc<Llm>,
 }
@@ -45,9 +61,9 @@ fn usage(u: soul_llm::usage::Usage) -> LlmUsage {
 }
 
 impl LlmBackend for SoulLlm {
-    /// 每一步按当前选中的模型算预算（FFI 8）。
+    /// 每一步按当前选中的模型算预算（FFI 8）；会话设了自己的模型就按它（FFI 17）。
     fn step_profile(&self) -> Option<soul_core::agent::StepProfile> {
-        Some(self.llm.step_profile())
+        Some(self.llm.step_profile_for(turn_session().as_deref()))
     }
 
     /// 检查点模型填写（FFI 10）：同电脑端 fillTimelineWithModel 的调用参数——温度 0.1、关思考、不带工具，
@@ -55,7 +71,8 @@ impl LlmBackend for SoulLlm {
     fn checkpoint_fill<'a>(&'a self, messages: Vec<serde_json::Value>, max_tokens: u32) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
             let req = ChatRequest { messages, tools: vec![], tail: None };
-            let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(max_tokens), temperature: Some(0.1), ..Default::default() };
+            let base = self.llm.session_call_opts(turn_session().as_deref());
+            let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(max_tokens), temperature: Some(0.1), ..base };
             let cancel = CancellationToken::new();
             // 用量记账（FFI 17）：发一次记一行
             match crate::usage::chat_logged(&self.llm, &req, &opts, &mut |_| {}, &cancel).await {
@@ -77,8 +94,10 @@ impl LlmBackend for SoulLlm {
                 Delta::Text(t) => on_delta(LlmDelta::Text(t)),
                 Delta::Reasoning(r) => on_delta(LlmDelta::Reasoning(r)),
             };
-            // 用量记账（FFI 17）：重试策略同 chat_retry，每一次实际发出的请求各记一行
-            match crate::usage::chat_retry_logged(&self.llm, &creq, &CallOpts::default(), &mut cb, cancel, CHAT_TRIES).await {
+            // 会话级模型（FFI 17）：按作用域里的会话取；用量记账（FFI 17）：重试策略同 chat_retry，
+            // 每一次实际发出的请求各记一行，供应商和模型按这份 opts 解析，会话级模型也记对
+            let opts = self.llm.session_call_opts(turn_session().as_deref());
+            match crate::usage::chat_retry_logged(&self.llm, &creq, &opts, &mut cb, cancel, CHAT_TRIES).await {
                 Ok(r) => Ok(LlmReply {
                     text: r.text,
                     reasoning: r.reasoning,

@@ -761,7 +761,7 @@ async fn process_guard_breaks_repeating_reasoning() {
     assert!(fs.iter().all(|f| f.kind != "tool_call"));
     let cps = checkpoints(&h);
     assert_eq!(cps.last().and_then(|c| c.str_field("reason")), Some("huanqi-break"), "规则版压缩一次");
-    assert_eq!(h.lp.stats(), crate::agent::LoopStats { auto_compactions: 0, guard_breaks: 1 });
+    assert_eq!(h.lp.stats(), crate::agent::LoopStats { auto_compactions: 0, guard_breaks: 1, ..Default::default() });
 }
 
 /// 关掉自动压缩：照样熔断，但不压；关掉过程熔断：回合照常走完。

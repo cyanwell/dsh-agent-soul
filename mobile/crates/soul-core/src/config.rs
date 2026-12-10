@@ -16,7 +16,8 @@ use crate::fsx::atomic_write;
 use crate::paths::Paths;
 
 /// 一个供应商的配置（自定义供应商，或给预设存了 key / 改过的预设）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// FFI 17 加了 `temperature`、`authStyle`：老文件里没有就是 None（按默认），写回时也不出现。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSpec {
     pub provider: String,
@@ -39,6 +40,12 @@ pub struct ProviderSpec {
     pub custom: bool,
     #[serde(default)]
     pub created_at: u64,
+    /// 温度（0..=2）；None 用默认 0.7。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// 鉴权写法：`bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；None 按协议默认（auto）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_style: Option<String>,
 }
 
 fn enabled_default() -> bool {
@@ -58,6 +65,8 @@ impl ProviderSpec {
             enabled: true,
             custom: false,
             created_at: 0,
+            temperature: None,
+            auth_style: None,
         }
     }
 
@@ -71,11 +80,13 @@ impl ProviderSpec {
             && self.models.is_empty()
             && self.api_key_ref.is_none()
             && self.enabled
+            && self.temperature.is_none()
+            && self.auth_style.is_none()
     }
 }
 
 /// `providers.json` 的全部内容。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmSettings {
     /// 默认供应商；None 表示用内置默认（DeepSeek 官方）。
@@ -234,6 +245,30 @@ mod tests {
         let text = std::fs::read_to_string(providers_file(&p)).unwrap();
         assert!(text.contains("\"modelOverrides\"") && text.contains("\"contextWindow\": 32768") && !text.contains("maxTokens"), "{text}");
         assert_eq!(load_llm_settings(&p, true).unwrap().value.model_overrides["openrouter"]["anthropic/claude-x"], spec);
+    }
+
+    /// FFI 17：温度和鉴权写法。老文件没有这两个键照样能读（None）；没设时写回也不出现；设了能往返。
+    #[test]
+    fn temperature_and_auth_style_roundtrip() {
+        let (_d, p) = paths();
+        std::fs::create_dir_all(p.config()).unwrap();
+        std::fs::write(providers_file(&p), r#"{"providers":{"r":{"provider":"r","custom":true,"baseUrl":"https://r.example/v1"}}}"#).unwrap();
+        let mut s = load_llm_settings(&p, true).unwrap().value;
+        assert_eq!((s.providers["r"].temperature, s.providers["r"].auth_style.as_deref()), (None, None));
+        save_llm_settings(&p, &s).unwrap();
+        let text = std::fs::read_to_string(providers_file(&p)).unwrap();
+        assert!(!text.contains("temperature") && !text.contains("authStyle"), "{text}");
+        let spec = s.providers.get_mut("r").unwrap();
+        spec.temperature = Some(1.2);
+        spec.auth_style = Some("query".into());
+        save_llm_settings(&p, &s).unwrap();
+        let text = std::fs::read_to_string(providers_file(&p)).unwrap();
+        assert!(text.contains("\"temperature\": 1.2") && text.contains("\"authStyle\": \"query\""), "{text}");
+        assert_eq!(load_llm_settings(&p, true).unwrap().value, s);
+        let mut bare = ProviderSpec::new("deepseek-official");
+        assert!(bare.is_bare());
+        bare.temperature = Some(0.3);
+        assert!(!bare.is_bare(), "配了温度就不是光秃秃的预设项");
     }
 
     #[test]

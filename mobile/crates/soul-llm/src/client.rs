@@ -37,8 +37,8 @@ use crate::http::{Http, Resolver, Sent, Timeouts};
 use crate::model_profile::ModelOverride;
 use crate::presets::resolve_provider_preset;
 use crate::profile::{
-    AuthStyle, Profile, Protocol, ProviderConfig, effort, is_deepseek, is_deepseek_v4_or_flash, is_official_deepseek_endpoint,
-    normalize_provider_profile, preset_profile,
+    AuthStyle, DEFAULT_TEMPERATURE, Profile, Protocol, ProviderConfig, effort, is_deepseek, is_deepseek_v4_or_flash, is_official_deepseek_endpoint,
+    normalize_provider_profile, preset_profile, valid_temperature,
 };
 use crate::sse::{Delta, OpenAiStream, Parsed, SseDecoder, ToolCall, parse_non_stream};
 use crate::sse_anthropic::{AnthropicStream, parse_anthropic_message};
@@ -277,7 +277,9 @@ impl LlmClient {
         p.reasoning_effort = effort(opts.reasoning_effort.as_deref().or(ov_effort).or(s.reasoning_effort.as_deref()));
         p.strict_no_thinking = ov.and_then(|o| o.disable_thinking_compat).unwrap_or(false);
         p.max_tokens = opts.max_tokens.or(ov.and_then(|o| o.max_output_tokens)).or(s.max_tokens).unwrap_or(4096);
-        p.temperature = opts.temperature.or(s.temperature).unwrap_or(0.7);
+        // 温度：调用方显式给的 > 这个供应商自己配的 > 全局设置 > 0.7（电脑端 `c.temperature ?? baseProf.temperature`）
+        let own = s.providers.iter().find(|c| c.id.trim() == p.id).and_then(|c| valid_temperature(c.temperature));
+        p.temperature = opts.temperature.or(own).or(s.temperature).unwrap_or(DEFAULT_TEMPERATURE);
         p.prompt_cache = s.prompt_cache;
         p.prompt_cache_key = opts.prompt_cache_key.clone().or_else(|| s.prompt_cache_key.clone()).unwrap_or_default().trim().to_string();
         Ok(p)
@@ -381,13 +383,21 @@ impl LlmClient {
             Protocol::Gemini => self.chat_gemini(req, &prof, &key, on_delta, cancel).await,
         };
         // 上游报错正文可能原样回显 key（有的网关 401 会这样）：按字面值抹掉，不靠格式猜
-        r.map_err(|e| redact_key_in_error(e, &key))
+        let r = r.map_err(|e| redact_key_in_error(e, &key));
+        if prof.auth_style == AuthStyle::Query {
+            // key 在地址里：报错回显的地址里可能是转义过的 key，也可能是很短的 key；连同 `key=` 参数一起抹掉
+            return r.map_err(|e| redact_query_key(redact_key_in_error(e, &encode_path_segment(&key))));
+        }
+        r
     }
 
-    /// 请求头（电脑端 `headers()`），key 一律标成敏感值（不进 Debug 输出）：
-    /// - openai：`Authorization: Bearer <key>`；
-    /// - anthropic：`anthropic-version: 2023-06-01`，按鉴权写法带 `x-api-key`（Bearer 以外）和 / 或 `Authorization: Bearer`（Bearer、Both）；
-    /// - gemini：`x-goog-api-key`（绝不拼进查询串）。
+    /// 请求头（电脑端 `headers()`），key 一律标成敏感值（不进 Debug 输出）。按鉴权写法：
+    /// - `none` / `query`：不带鉴权头（`query` 的 key 在地址里，见 [`Self::request_url`]）；
+    /// - `api-key`：`api-key: <key>`（三种协议都一样）；
+    /// - 其余按协议：
+    ///   - openai：`bearer` 发 `Authorization: Bearer`，`x-api-key` 发 `x-api-key`，`both` 两个都发；
+    ///   - anthropic：`anthropic-version: 2023-06-01`，按写法带 `x-api-key`（Bearer 以外）和 / 或 `Authorization: Bearer`（Bearer、Both）；
+    ///   - gemini：`x-goog-api-key`（同电脑端，gemini 不看这三种写法）。
     fn headers(prof: &Profile, key: &str) -> Result<Vec<(HeaderName, HeaderValue)>, LlmError> {
         let secret = |s: String| -> Result<HeaderValue, LlmError> {
             let mut v = HeaderValue::from_str(&s).map_err(|_| LlmError::NotConfigured("API Key 里有不能放进请求头的字符".into()))?;
@@ -395,20 +405,35 @@ impl LlmClient {
             Ok(v)
         };
         let mut h = vec![(CONTENT_TYPE, HeaderValue::from_static("application/json"))];
-        match prof.protocol {
-            Protocol::OpenAi => h.push((AUTHORIZATION, secret(format!("Bearer {key}"))?)),
-            Protocol::Anthropic => {
-                h.push((HeaderName::from_static("anthropic-version"), HeaderValue::from_static(ANTHROPIC_VERSION)));
-                if prof.auth_style != AuthStyle::Bearer {
+        if prof.protocol == Protocol::Anthropic {
+            h.push((HeaderName::from_static("anthropic-version"), HeaderValue::from_static(ANTHROPIC_VERSION)));
+        }
+        let style = prof.auth_style;
+        match (prof.protocol, style) {
+            (_, AuthStyle::None | AuthStyle::Query) => {}
+            (_, AuthStyle::ApiKey) => h.push((HeaderName::from_static("api-key"), secret(key.to_string())?)),
+            (Protocol::Gemini, _) => h.push((HeaderName::from_static("x-goog-api-key"), secret(key.to_string())?)),
+            (Protocol::OpenAi | Protocol::Anthropic, _) => {
+                if style != AuthStyle::Bearer {
                     h.push((HeaderName::from_static("x-api-key"), secret(key.to_string())?));
                 }
-                if matches!(prof.auth_style, AuthStyle::Bearer | AuthStyle::Both) {
+                if matches!(style, AuthStyle::Bearer | AuthStyle::Both) {
                     h.push((AUTHORIZATION, secret(format!("Bearer {key}"))?));
                 }
             }
-            Protocol::Gemini => h.push((HeaderName::from_static("x-goog-api-key"), secret(key.to_string())?)),
         }
         Ok(h)
+    }
+
+    /// 实际发请求的地址：鉴权写法是 `query` 时在端点后面加 `key=<key>`（转义过）。
+    /// 这个地址只交给 HTTP 层，不进日志、不进报错、不进 [`ClientStats`]；用完清零。
+    fn request_url(&self, prof: &Profile, key: &str) -> Zeroizing<String> {
+        let url = self.endpoint(prof);
+        if prof.auth_style != AuthStyle::Query {
+            return Zeroizing::new(url);
+        }
+        let sep = if url.contains('?') { '&' } else { '?' };
+        Zeroizing::new(format!("{url}{sep}key={}", encode_path_segment(key)))
     }
 
     /// 这次调用的端点（电脑端 `endpoint()`）。
@@ -449,7 +474,7 @@ impl LlmClient {
     ) -> Result<ChatResult, LlmError> {
         let stream = self.current().settings.stream;
         let mut wire = self.build_body(req, prof);
-        let url = self.endpoint(prof);
+        let url = self.request_url(prof, key);
         let headers = Self::headers(prof, key)?;
         let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
         // 关思考兼容：这次是否按「关思考」发了 reasoning_effort: none 或 thinking: disabled，以及最初用的写法
@@ -613,7 +638,7 @@ impl LlmClient {
     ) -> Result<ChatResult, LlmError> {
         static MENTIONS_CACHE_CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)cache_control").expect("合法正则"));
         let stream = self.current().settings.stream;
-        let url = self.endpoint(prof);
+        let url = self.request_url(prof, key);
         let headers = Self::headers(prof, key)?;
         let wire = self.build_body(req, prof);
         let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
@@ -656,7 +681,7 @@ impl LlmClient {
         static MENTIONS_THINKING: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)thinking|budget|unknown|unrecognized|unsupported|invalid").expect("合法正则"));
         let stream = self.current().settings.stream;
-        let url = self.endpoint(prof);
+        let url = self.request_url(prof, key);
         let headers = Self::headers(prof, key)?;
         let wire = self.build_body(req, prof);
         let mut resp = self.post(&url, &headers, &wire.body, cancel).await?;
@@ -764,6 +789,20 @@ fn redact_key_in_error(e: LlmError, key: &str) -> LlmError {
     }
 }
 
+/// 鉴权写法是 `query` 时：错误文本里一切 `key=<值>` 查询参数（含转义成 `key%3D` 的）都换成 `key=***`，不管 key 多长。
+fn redact_query_key(e: LlmError) -> LlmError {
+    static QUERY_KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)(key(?:=|%3D))[^&\s"'<>\\]*"#).expect("合法正则"));
+    let r = |s: String| QUERY_KEY.replace_all(&s, "${1}***").into_owned();
+    match e {
+        LlmError::Http { status, excerpt } => LlmError::Http { status, excerpt: r(excerpt) },
+        LlmError::Network { phase, detail } => LlmError::Network { phase, detail: r(detail) },
+        LlmError::Decode(d) => LlmError::Decode(r(d)),
+        LlmError::Tls(d) => LlmError::Tls(r(d)),
+        LlmError::NotConfigured(d) => LlmError::NotConfigured(r(d)),
+        other => other,
+    }
+}
+
 /// 严格模板记忆的键：地址 + 模型。
 fn strict_key(prof: &Profile) -> String {
     format!("{}\n{}", prof.base_url, prof.model)
@@ -813,6 +852,45 @@ mod tests {
                 }
             }
             assert!(!format!("{h:?}").contains(KEY), "Debug 输出不含 key");
+        }
+    }
+
+    /// FFI 17 新增的三种写法：api-key 头、查询参数、不发鉴权；openai 也认 x-api-key / both。
+    #[test]
+    fn extra_auth_styles() {
+        const KEY: &str = "fake-EXAMPLE-key/+=1";
+        for proto in ["openai", "anthropic", "gemini"] {
+            let api = LlmClient::headers(&prof(proto, AuthStyle::ApiKey), KEY).unwrap();
+            assert_eq!(api.last().map(|(k, _)| k.as_str()), Some("api-key"), "{proto}");
+            assert!(api.last().unwrap().1.is_sensitive());
+            for style in [AuthStyle::Query, AuthStyle::None] {
+                let h = LlmClient::headers(&prof(proto, style), KEY).unwrap();
+                assert!(names(&h).iter().all(|n| n != "authorization" && n != "x-api-key" && n != "x-goog-api-key" && n != "api-key"), "{proto} {style:?}: {h:?}");
+            }
+        }
+        assert_eq!(names(&LlmClient::headers(&prof("openai", AuthStyle::XApiKey), KEY).unwrap()), ["content-type", "x-api-key"]);
+        assert_eq!(names(&LlmClient::headers(&prof("openai", AuthStyle::Both), KEY).unwrap()), ["content-type", "x-api-key", "authorization"]);
+        assert!(names(&LlmClient::headers(&prof("anthropic", AuthStyle::None), KEY).unwrap()).contains(&"anthropic-version".to_string()), "版本头照发");
+
+        // 查询参数：key 转义后接在端点后面（gemini 流式端点已经有 ?alt=sse）
+        let cli = LlmClient::with_http(ClientSettings::default(), Arc::new(NoKeys), Http::new(crate::tls_client_config().unwrap(), Resolver::system(), Timeouts::default()));
+        let q = cli.request_url(&prof("gemini", AuthStyle::Query), KEY);
+        assert!(q.ends_with(":streamGenerateContent?alt=sse&key=fake-EXAMPLE-key%2F%2B%3D1"), "{}", q.as_str());
+        let o = cli.request_url(&prof("openai", AuthStyle::Query), KEY);
+        assert!(o.ends_with("/chat/completions?key=fake-EXAMPLE-key%2F%2B%3D1"), "{}", o.as_str());
+        assert!(!cli.request_url(&prof("openai", AuthStyle::Bearer), KEY).contains("key="), "别的写法不进地址");
+        assert!(!cli.endpoint(&prof("openai", AuthStyle::Query)).contains("key="), "对外报的端点不含 key");
+
+        // 报错脱敏：转义前后的 key、短 key 都抹掉
+        let e = redact_query_key(LlmError::Http { status: 401, excerpt: "bad url https://x.example/v1?alt=sse&key=abc&x=1 key%3Dzz".into() });
+        let s = e.to_string();
+        assert!(!s.contains("abc") && !s.contains("zz") && s.contains("key=***"), "{s}");
+    }
+
+    struct NoKeys;
+    impl KeySource for NoKeys {
+        fn reveal(&self, _: &str) -> Result<Option<Zeroizing<String>>, LlmError> {
+            Ok(None)
         }
     }
 }
