@@ -219,20 +219,26 @@ class Notifier(
         val finished = withTimeoutOrNull(60_000) {
             suspendCancellableCoroutine { cont ->
                 t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) = Unit
+                    override fun onStart(utteranceId: String?) = dev.agentsoul.mobile.ui.stage.StageMood.setTtsSpeaking(true)
 
                     override fun onDone(utteranceId: String?) {
+                        dev.agentsoul.mobile.ui.stage.StageMood.setTtsSpeaking(false)
                         if (utteranceId == id && cont.isActive) cont.resume(true)
                     }
 
                     @Deprecated("API 21 起由带错误码的重载代替；两个都要实现")
                     override fun onError(utteranceId: String?) {
+                        dev.agentsoul.mobile.ui.stage.StageMood.setTtsSpeaking(false)
                         if (utteranceId == id && cont.isActive) cont.resume(false)
                     }
 
                     override fun onError(utteranceId: String?, errorCode: Int) {
+                        dev.agentsoul.mobile.ui.stage.StageMood.setTtsSpeaking(false)
                         if (utteranceId == id && cont.isActive) cont.resume(false)
                     }
+
+                    // 超时 / 取消时走 t.stop()，系统只回 onStop、不回 onDone / onError：这里也要收口，不然舞台一直以为在念
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) = dev.agentsoul.mobile.ui.stage.StageMood.setTtsSpeaking(false)
                 })
                 if (t.speak(text, TextToSpeech.QUEUE_ADD, params, id) != TextToSpeech.SUCCESS && cont.isActive) cont.resume(false)
                 cont.invokeOnCancellation { runCatching { t.stop() } }

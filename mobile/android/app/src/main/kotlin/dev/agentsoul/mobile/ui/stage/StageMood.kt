@@ -1,5 +1,7 @@
 package dev.agentsoul.mobile.ui.stage
 
+import dev.agentsoul.mobile.core.ToolPhase
+import dev.agentsoul.mobile.core.TurnOutcome
 import dev.agentsoul.mobile.engine.TurnUiState
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -88,6 +90,15 @@ data class StageCue(
  *   - [modulation]：当前连续调制，舞台每帧读一次。
  * - 时间：内部按单调时钟推进。舞台在画时每帧调 [tick]；没有舞台在画时，[feed] 会先推进到当前时刻。
  * - 线程：任何入口都可能在主线程或 IO 线程被调用，内部要加锁。
+ *
+ * 实现（D16）：
+ * - 内部持有一个 [AffectiveDirector]（affective.rs 逐条移植），所有入口共用一把锁；每个入口先按单调时钟
+ *   把导演推进到当前时刻（见 [catchUp]），再做本入口的事，最后把 [state] 同步成导演的当前状态。
+ * - 导演每产生一条指令（每次调用导演后都 takeDirective 一次）就发一条 [StageCue]，seq 从 1 起单调递增。
+ *   电脑端是每帧只取一次（main.rs:8213），同一帧里先后几条只剩最后一条；手机这边一次 [feed] 可能合并了好几件事，
+ *   逐条发出去，舞台自己决定怎么演。
+ * - [feed] 的翻译规则见 [applyView]：新回合 → on_turn_start，思考 / 正文变长 → 增量，新工具或转为运行中 → on_tool_working，
+ *   待回答 / 待批准 出现 → on_needs_approval、消失 → on_approval_resolved，结束 → on_turn_success。
  */
 object StageMood {
     private val _state = MutableStateFlow(AffectiveState.Idle)
@@ -96,16 +107,269 @@ object StageMood {
     private val _cues = MutableSharedFlow<StageCue>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     val cues: SharedFlow<StageCue> = _cues.asSharedFlow()
 
-    /** 当前连续调制（舞台每帧读）。 */
-    fun modulation(): AffectiveModulation = AffectiveModulation.ZERO
+    /**
+     * 当前连续调制（舞台每帧读）。字段对应电脑端 current_modulation：gaze_bias[0] → gazeX、gaze_bias[1] → gazeY、
+     * nod_intensity → nod、blush_boost → blush、smile_boost → smile。
+     * 给的是目标值，切态时会跳变；电脑端在舞台端每帧平滑（soulrig_stage.rs:3647-3658），手机舞台可用 [approach] 做同样的平滑。
+     */
+    fun modulation(): AffectiveModulation = synchronized(lock) {
+        catchUp()
+        publishState()
+        director.currentModulation()
+    }
 
     /** 推进到当前时刻（舞台每帧调）。 */
-    fun tick() {}
+    fun tick() {
+        synchronized(lock) {
+            catchUp()
+            publishState()
+        }
+    }
 
     /** 喂入对话页正在跟的回合状态；null 表示不再跟。 */
-    fun feed(turn: TurnUiState?) {}
+    fun feed(turn: TurnUiState?) {
+        feedView(turn?.let(::turnViewOf))
+    }
 
-    fun setZen(zen: Boolean) {}
+    fun setZen(zen: Boolean) {
+        synchronized(lock) {
+            catchUp()
+            act { setZenMode(zen) }
+            publishState()
+        }
+    }
 
-    fun setTtsSpeaking(active: Boolean) {}
+    fun setTtsSpeaking(active: Boolean) {
+        synchronized(lock) {
+            catchUp()
+            act { onTtsSpeaking(active) }
+            publishState()
+        }
+    }
+
+    // ———————————————————————— 以下是实现 ————————————————————————
+
+    private val lock = Any()
+
+    /** 单调时钟（纳秒）。默认 System.nanoTime()；单元测试换成假时钟（见 [resetForTest]）。 */
+    @Volatile
+    internal var clock: () -> Long = { System.nanoTime() }
+
+    private var director = AffectiveDirector()
+    private var lastNanos = NO_TIME
+    private var seq = 0L
+
+    /** 正在跟的回合；null 表示没在跟。 */
+    private var track: Track? = null
+
+    /** 最近一个已经演完结束的回合：它的状态再被喂进来（哪怕中间 feed(null) 过）也不重演。 */
+    private var lastFinishedId: String? = null
+
+    /** 跟着的回合里，已经交给导演的部分。 */
+    private class Track(val turnId: String) {
+        var reasoningLen = 0
+        var textLen = 0
+        /** callId → 上次看到时是否在运行（只增不删：重新挂 observer 后工具列表从空开始，旧的不算新的）。 */
+        val tools = HashMap<String, Boolean>()
+        var askId: String? = null
+        var approvalId: String? = null
+        var finished = false
+    }
+
+    /** [feed] 的本体：映射之后的一层（单元测试也可以直接喂这一层）。 */
+    internal fun feedView(view: TurnView?) {
+        synchronized(lock) {
+            catchUp()
+            applyView(view)
+            publishState()
+        }
+    }
+
+    /**
+     * 把这次的回合状态和上次的比，差异翻译成导演调用。电脑端是事件流（workspace/mod.rs：Start 2348、Delta 2391 / 2404、
+     * Tool 2461、Questions 1979、QuestionAnswered 1994、Aborted 2745、Error 2765、End 2789），手机这边是累加的状态快照，
+     * 所以按「变长的部分 / 新出现的 id」还原事件；同一个状态重复喂进来没有差异，什么都不发。
+     *
+     * 一次里有好几处变化时（状态流合并了几次回调）按这个顺序：
+     * 新回合 → 待拍板解除（回答在前、继续输出在后）→ 思考 → 正文 → 工具（一步里模型先吐字、再调工具）
+     * → 待拍板出现（ask_user / 审批总在内容之后）→ 结束。
+     */
+    private fun applyView(v: TurnView?) {
+        if (v == null) {
+            detachQuietly()
+            return
+        }
+        // TurnSession 刚建好、第一个回调（on_state(Queued)）还没到：没有 turnId，也没有内容。
+        // 状态是累加的，等 turnId 到了，这段内容会一起出现在下一次的状态里，不会丢。
+        val id = v.turnId ?: return
+        if (id == lastFinishedId) return
+        var t = track
+        if (t == null || t.turnId != id) {
+            // 新回合：turnId 变了，或者从没在跟变成在跟
+            t = Track(id)
+            track = t
+            act { onTurnStart() }
+        }
+        if (t.finished) return
+
+        // 1. 待回答 / 待批准 全部消失 → 解除警觉（电脑端 QuestionAnswered：open_questions 清空才解除，mod.rs:1993-1995）
+        val hadPending = t.askId != null || t.approvalId != null
+        if (hadPending && v.askId == null && v.approvalId == null) act { onApprovalResolved() }
+
+        // 2. 思考变长 → 新增的部分（变短说明重新挂了 observer、从头累加，只记长度不补发）
+        if (v.reasoning.length > t.reasoningLen) {
+            val delta = v.reasoning.substring(t.reasoningLen)
+            act { onReasoningDelta(delta) }
+        }
+        t.reasoningLen = v.reasoning.length
+
+        // 3. 正文变长 → 新增的部分（导演自己只看最新 48 字的短句）
+        if (v.text.length > t.textLen) {
+            val delta = v.text.substring(t.textLen)
+            act { onSpeakingDelta(delta) }
+        }
+        t.textLen = v.text.length
+
+        // 4. 新工具，或某个工具变成运行中 → 专注（ask_user 由导演自己转成待拍板）
+        for (tool in v.tools) {
+            val before = t.tools.put(tool.callId, tool.running)
+            if (before == null || (tool.running && !before)) act { onToolWorking(tool.name) }
+        }
+
+        // 5. 待回答 / 待批准 出现（换了一个新的也算）→ 待拍板，台词照电脑端
+        val newAsk = v.askId != null && v.askId != t.askId
+        val newApproval = v.approvalId != null && v.approvalId != t.approvalId
+        t.askId = v.askId
+        t.approvalId = v.approvalId
+        if (newAsk) {
+            // 电脑端收到新的待拍板问题时的原话（workspace/mod.rs:1979）
+            act { onNeedsApproval(ASK_REASON) }
+        } else if (newApproval) {
+            // 电脑端没有工具审批这回事；传空串用导演自己的默认台词「有待拍板的事项，等待你的确认。」（affective.rs:487）
+            act { onNeedsApproval("") }
+        }
+
+        // 6. 结束：只有 Completed 且没有错误才算成功，其余（取消、出错、中断、结果不明、步数上限、重复熔断）都算出错或中止
+        if (v.finished) {
+            t.finished = true
+            lastFinishedId = id
+            endTurn(v.failed)
+        }
+    }
+
+    /**
+     * 回合收尾：on_turn_success，然后如果导演还停在待拍板就解除。
+     * 电脑端结束时保留待拍板（affective.rs:442），因为它的待回答问题、待审阅产物可以比回合活得久，之后靠 QuestionAnswered /
+     * 审阅提交来解除；手机上回合一结束，Rust 的 finish() 就把挂起的 ask / 审批作废了（soul-ffi turn.rs:326-328），
+     * 不会再有「已解决」，所以这里一并解除（比如 ask_user 工具名触发了待拍板、却没走到弹窗就结束的回合）。有意和电脑端不同。
+     */
+    private fun endTurn(failed: Boolean) {
+        act { onTurnSuccess(failed) }
+        if (director.currentState() == AffectiveState.NeedsApproval) act { onApprovalResolved() }
+    }
+
+    /**
+     * feed(null)：不再跟这个回合（换会话、页面销毁）。回合还在后台跑，只是不归这个舞台管了：
+     * 按「中止」收尾——安静回到待机，绝不演成功动作；挂着的待拍板属于这个回合，以后收不到「已解决」，一并解除。
+     * 回合已经结束过（成功动作已经在演）就什么都不做，不打断。
+     */
+    private fun detachQuietly() {
+        val t = track ?: return
+        track = null
+        if (t.finished) return
+        endTurn(failed = true)
+    }
+
+    /** 调导演的一个方法；它产生了指令就编号发出去。 */
+    private inline fun act(call: AffectiveDirector.() -> Unit) {
+        director.call()
+        val d = director.takeDirective() ?: return
+        seq += 1
+        _cues.tryEmit(StageCue(seq, d.state, d.action, d.motionId, d.whisper))
+    }
+
+    private fun publishState() {
+        _state.value = director.currentState()
+    }
+
+    /**
+     * 按单调时钟把导演推进到当前时刻。
+     *
+     * 分段推进，不一次推进：电脑端 advance(dt) 把每次的 dt 夹到 0.25 秒（affective.rs:200），这是「单帧安全夹紧」——
+     * 它由渲染主循环每帧调用（main.rs:8212），夹紧只为了不让卡住的那一帧把时钟猛推一大截；冷却（4.5 / 18 / 6 秒）和
+     * 回落（1.4 / 4.2 / 4.5 秒）都按导演时钟算，本意是跟着真实时间走（电脑端测试 advance_secs 也是按 50ms 一帧连续推进，
+     * affective.rs:593-599）。手机上没有舞台在画时，两次入口之间可能隔几十秒，这段是空闲而不是卡顿：要是一次 advance(大 dt)，
+     * 只会前进 0.25 秒，18 秒的温情冷却得喂 72 次才过得去。所以按每段 ≤ 0.25 秒连续推进到当前时刻，
+     * 等价于电脑端这段时间里一直在出帧（这段时间里没有别的事件，结果只取决于总时长）。
+     * 间隔超过 30 秒按 30 秒算：导演里最长的时间门槛是 18 秒，再往前推结果都一样，只是白转循环。
+     */
+    private fun catchUp() {
+        val now = clock()
+        val last = lastNanos
+        lastNanos = now
+        if (last == NO_TIME || now <= last) return
+        var left = minOf((now - last) / 1e9, MAX_CATCH_UP_SEC)
+        while (left > 0.0) {
+            val step = minOf(left, STEP_SEC)
+            director.advance(step.toFloat())
+            left -= step
+        }
+    }
+
+    /** 单元测试用：换时钟、清空导演和回合跟踪（流本身不换，已有的订阅照样收得到）。 */
+    internal fun resetForTest(clock: () -> Long = { System.nanoTime() }) {
+        synchronized(lock) {
+            this.clock = clock
+            director = AffectiveDirector()
+            lastNanos = NO_TIME
+            seq = 0L
+            track = null
+            lastFinishedId = null
+            _state.value = AffectiveState.Idle
+        }
+    }
+
+    private const val NO_TIME = Long.MIN_VALUE
+    private const val STEP_SEC = 0.25
+    private const val MAX_CATCH_UP_SEC = 30.0
+    private const val ASK_REASON = "收到待拍板的确认问题，请查看并决定"
+}
+
+/** [TurnUiState] 里导演关心的部分（纯 Kotlin，不碰绑定类型），由 [turnViewOf] 映射。 */
+internal data class TurnView(
+    val turnId: String?,
+    val reasoning: String = "",
+    val text: String = "",
+    val tools: List<ToolView> = emptyList(),
+    /** 待回答的 askId。 */
+    val askId: String? = null,
+    /** 待批准的 requestId。 */
+    val approvalId: String? = null,
+    val finished: Boolean = false,
+    /** 结束了且不是正常完成（取消、出错、中断、结果不明、步数上限、重复熔断）。 */
+    val failed: Boolean = false,
+)
+
+internal data class ToolView(val callId: String, val name: String, val running: Boolean)
+
+/**
+ * TurnUiState → [TurnView]，尽量薄。
+ *
+ * 结束判定和电脑端有意不同：电脑端 End 事件一律 on_turn_success(false)（workspace/mod.rs:2789），不看
+ * max_steps_reached / aborted / loop_guard_triggered，出错时还是先 Error（true）再 End（false），会补演一次庆祝；
+ * 手机这边按 [TurnOutcome] 判，只有 COMPLETED 且没有 error 才算成功，步数上限、重复熔断这类没做完的也不庆祝
+ * （和 ChatViewModel 的排队规则一致：只有 COMPLETED 算正常结束）。
+ */
+internal fun turnViewOf(s: TurnUiState): TurnView {
+    val fin = s.finished
+    return TurnView(
+        turnId = s.turnId,
+        reasoning = s.reasoning,
+        text = s.text,
+        tools = s.tools.map { ToolView(it.callId, it.name, it.phase == ToolPhase.STARTED) },
+        askId = s.pendingAsk?.askId,
+        approvalId = s.pendingApproval?.requestId,
+        finished = fin != null,
+        failed = fin != null && (fin.outcome != TurnOutcome.COMPLETED || fin.error != null),
+    )
 }
