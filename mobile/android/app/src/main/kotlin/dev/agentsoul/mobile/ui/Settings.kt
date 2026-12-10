@@ -94,12 +94,12 @@ class SettingsVm(app: Application) : EngineVm(app) {
 
     fun loadHuanqi() = io { e -> _huanqi.value = e.huanqiSettings() }
 
-    /** 整包写入，下一步生效；越界整包拒绝。 */
-    fun saveHuanqi(s: dev.agentsoul.mobile.core.HuanqiSettings) = io { e ->
+    /** 整包写入，下一步生效；越界整包拒绝。[toast] 是保存成功后的提示（主动想起的开关用自己的说法）。 */
+    fun saveHuanqi(s: dev.agentsoul.mobile.core.HuanqiSettings, toast: String = "换气设置已保存，下一步生效") = io { e ->
         _huanqiError.value = null
         try {
             _huanqi.value = e.setHuanqiSettings(s)
-            dev.agentsoul.mobile.ui.components.Toasts.show("换气设置已保存，下一步生效")
+            dev.agentsoul.mobile.ui.components.Toasts.show(toast)
         } catch (x: dev.agentsoul.mobile.core.SoulException.Invalid) {
             _huanqiError.value = x.field to x.detail
             throw x
@@ -306,7 +306,7 @@ fun SettingsScreen(
         Section("") {
             EntryRow(
                 "灵魂机制",
-                "自主思考" + (auto?.let { if (it.enabled) "（已打开）" else "（关闭）" } ?: "") + "、心跳、既视感续接",
+                "自主思考" + (auto?.let { if (it.enabled) "（已打开）" else "（关闭）" } ?: "") + "、换气、主动想起、心跳、既视感续接",
                 "open_soul",
                 onOpenSoul,
             )
@@ -350,7 +350,7 @@ fun SettingsScreen(
     }
 }
 
-/** 灵魂机制（电脑端「灵魂机制 · 换气与自治」四张卡，settings_panel.rs:4611-5186）。手机端现在有：自主、心跳、既视感续接。换气参数等任务2 的接口。 */
+/** 灵魂机制（电脑端「灵魂机制 · 换气与自治」四张卡，settings_panel.rs:4611-5186）。手机端现在有：自主、心跳、换气与上下文压缩、主动想起（FFI 17 recallEnabled）、既视感续接。 */
 @Composable
 fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
     val auto by vm.auto.collectAsStateWithLifecycle()
@@ -394,6 +394,27 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
             }
         }
         huanqi?.let { h -> dev.agentsoul.mobile.ui.settings.HuanqiCard(h, huanqiError) { vm.saveHuanqi(it) } }
+        huanqi?.let { h ->
+            Section("主动想起") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("聊着聊着想起旧事", style = Soul.type.body)
+                        Text(
+                            "你每说一句，先拿这句话查一遍记忆。同一个话题聊满 ${h.recallDwellTurns} 轮、又找到足够贴近的一条，" +
+                                "就把它带进这一轮的上下文；对话页上会出现一条线索，点开能看原文。" +
+                                "每轮最多想起一条，同一条 ${h.recallCooldownTurns} 轮内不再提。",
+                            style = Soul.type.caption,
+                        )
+                    }
+                    Switch(
+                        checked = h.recallEnabled,
+                        onCheckedChange = { on -> vm.saveHuanqi(h.copy(recallEnabled = on), if (on) "主动想起已打开，下一轮生效" else "主动想起已关闭") },
+                        modifier = Modifier.testTag("recall_switch"),
+                    )
+                }
+                Text("想起的那条会随这一轮一起发给模型服务。", style = Soul.type.micro)
+            }
+        }
         Section("既视感续接") {
             val c = cont
             if (c != null && c.armed) {
