@@ -5,6 +5,7 @@
 //!   和用户回合按会话互斥；App 在前台时人在场，不动。
 //! - 用户在不在只看运行时上报的活动时间（`note_user_activity`、用户发起的回合），持久化在 `hub/heartbeat/activity.json`。
 //! - 宪章闸的模糊层用当前供应商（关掉思考、最多 16 个输出）；没配好就不传判官（需要判断的一律 ask）。
+//!   模型工具 `soul_guard` 那一路一律接上判官，没配好时判官自己报 `LLM_UNCONFIGURED`（见 [`LlmJudge`]）。
 
 use std::collections::HashMap;
 use std::fs;
@@ -39,7 +40,7 @@ fn io_err(e: impl std::fmt::Display) -> SoulError {
     SoulError::Io { detail: e.to_string() }
 }
 
-/// 宪章闸的模糊层：用当前供应商问一句。
+/// 宪章闸的模糊层：用当前供应商问一句。心跳的收件箱闸门和模型工具 `soul_guard`（经 `ToolEnv.charter_judge`）共用。
 pub(crate) struct LlmJudge {
     pub llm: Arc<Llm>,
 }
@@ -47,19 +48,31 @@ pub(crate) struct LlmJudge {
 impl CharterJudge for LlmJudge {
     fn judge<'a>(&'a self, system: &'a str, text: &'a str) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(async move {
+            // 没配好模型：不发请求，错误以 LLM_UNCONFIGURED 开头，soul_guard 据此按「没配判官」记（不算调用出错）。
+            // 每次调用时现查，用户之后配好模型不用重开引擎
+            let r = self.llm.readiness();
+            if !r.ready {
+                let why = r.reason.unwrap_or_else(|| "还没配好模型".into());
+                return Err(format!("{}：{why}", soul_core::tools::charter::LLM_UNCONFIGURED_PREFIX));
+            }
             let req = ChatRequest {
                 messages: vec![json!({"role": "system", "content": system}), json!({"role": "user", "content": text})],
                 ..Default::default()
             };
             let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(16), ..Default::default() };
             let cancel = CancellationToken::new();
-            self.llm.client.chat(&req, &opts, &mut |_| {}, &cancel).await.map(|r| r.text).map_err(|e| soul_llm::error::safe_error_text(&e.to_string()))
+            // 在回合里（soul_guard）发出的判官请求也记进用量；回合外（心跳）没有用量上下文，不记
+            crate::usage::chat_logged(&self.llm, &req, &opts, &mut |_| {}, &cancel)
+                .await
+                .map(|r| r.text)
+                .map_err(|e| soul_llm::error::safe_error_text(&e.to_string()))
         })
     }
 }
 
+/// 自主设置：读 `config/app.json` 的 `autonomy`（没有或坏了按默认），和模型工具 `soul_autonomy` 用同一个读法。
 pub(crate) fn autonomy_settings_of(inner: &Inner) -> autonomy::Settings {
-    serde_json::from_value(crate::appcfg::read(inner)["autonomy"].clone()).unwrap_or_default()
+    autonomy::load_settings(&inner.paths)
 }
 
 fn activity_path(inner: &Inner) -> std::path::PathBuf {
@@ -512,5 +525,24 @@ impl SoulEngine {
         };
         let value = serde_json::to_value(&s).map_err(io_err)?;
         crate::appcfg::update(&self.inner, |app| app["autonomy"] = value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 没配好模型时判官不发请求，直接报 LLM_UNCONFIGURED（soul_guard 据此按「没配判官」记，不算调用出错）。
+    #[test]
+    fn judge_reports_unconfigured_without_request() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = soul_core::paths::Paths::new(d.path().join("data"), d.path().join("cache")).unwrap();
+        let cipher = crate::pull::memory_key_cipher(vec![7; 32]).unwrap();
+        let llm = Arc::new(Llm::open(&paths, cipher, true).unwrap());
+        assert!(!llm.readiness().ready, "默认供应商没填 key，不该就绪");
+        let judge = LlmJudge { llm };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let e = rt.block_on(judge.judge("系统", "正文")).unwrap_err();
+        assert!(e.starts_with(soul_core::tools::charter::LLM_UNCONFIGURED_PREFIX), "{e}");
     }
 }
