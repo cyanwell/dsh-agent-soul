@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chat::group_policy::GroupPolicy;
+use crate::chat::group_policy::{GroupPolicy, GroupPolicyOverride};
 
 /// 剥离字符串中的零宽字符并 trim。
 pub fn strip_zero_width_trim(s: &str) -> String {
@@ -445,6 +445,9 @@ pub struct VoiceConfig {
     pub breeze_mode: String,
     pub breeze_url: String,
     pub breeze_voice_id: String,
+    pub breeze_voice_id_en: String,
+    pub breeze_voice_id_ja: String,
+    pub breeze_key_file: String,
     pub minimax_voice_id: String,
     pub minimax_model: String,
     pub fish_reference_id: String,
@@ -475,6 +478,9 @@ impl Default for VoiceConfig {
             breeze_mode: "cloud".to_string(),
             breeze_url: "https://api.breeze.blue".to_string(),
             breeze_voice_id: String::new(),
+            breeze_voice_id_en: String::new(),
+            breeze_voice_id_ja: String::new(),
+            breeze_key_file: String::new(),
             minimax_voice_id: "Chinese (Mandarin)_Soft_Girl".to_string(),
             minimax_model: "speech-2.8-turbo".to_string(),
             fish_reference_id: String::new(),
@@ -560,6 +566,7 @@ pub struct LocalSlotConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct FilesConfig {
     pub enabled: bool,
+    #[serde(alias = "maxMB")]
     pub max_mb: u32,
     pub image_by_path: bool,
 }
@@ -752,7 +759,7 @@ impl Default for ModuleToggleConfig {
 pub struct GroupConfig {
     #[serde(flatten)]
     pub policy: GroupPolicy,
-    pub overrides: BTreeMap<String, GroupPolicy>,
+    pub overrides: BTreeMap<String, GroupPolicyOverride>,
 }
 
 impl Default for GroupConfig {
@@ -1040,9 +1047,11 @@ impl Default for AurabotConfig {
 }
 
 impl AurabotConfig {
-    /// 从 JSON 字符串解析并立刻执行 `normalize()`。
+    /// 从 JSON 字符串解析：先运行 JSON 预规范化（别名去重、宽容旧 JS 类型强转、旧嵌套 voice 迁移），再执行 `normalize()`。
     pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
-        let mut cfg: Self = serde_json::from_str(raw)?;
+        let mut val: Value = serde_json::from_str(raw)?;
+        pre_normalize_config_json(&mut val);
+        let mut cfg: Self = serde_json::from_value(val)?;
         cfg.normalize();
         Ok(cfg)
     }
@@ -1056,7 +1065,10 @@ impl AurabotConfig {
         }
         let raw = fs::read_to_string(path)?;
         let raw = raw.trim_start_matches('\u{FEFF}');
-        let mut cfg: Self = serde_json::from_str(raw)
+        let mut val: Value = serde_json::from_str(raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        pre_normalize_config_json(&mut val);
+        let mut cfg: Self = serde_json::from_value(val)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if !cfg.setup_done && !cfg.bot_qq.is_empty() && !cfg.owner_qq.is_empty() {
             cfg.setup_done = true;
@@ -1264,6 +1276,10 @@ impl AurabotConfig {
         self.image_gen.custom.params.truncate(30);
 
         // Voice
+        self.voice.engine = self.voice.engine.trim().to_ascii_lowercase();
+        if self.voice.engine == "breezeblue" {
+            self.voice.engine = "breeze".to_string();
+        }
         if !matches!(
             self.voice.engine.as_str(),
             "auto"
@@ -1279,6 +1295,10 @@ impl AurabotConfig {
         ) {
             self.voice.engine = "auto".to_string();
         }
+        self.voice.breeze_voice_id = self.voice.breeze_voice_id.trim().to_string();
+        self.voice.breeze_voice_id_en = self.voice.breeze_voice_id_en.trim().to_string();
+        self.voice.breeze_voice_id_ja = self.voice.breeze_voice_id_ja.trim().to_string();
+        self.voice.breeze_key_file = self.voice.breeze_key_file.trim().to_string();
         self.voice.auto_chance = clamp_f64(self.voice.auto_chance, 0.15, 0.0, 1.0);
         self.voice.auto_max_chars = self.voice.auto_max_chars.clamp(1, 500);
         self.voice.rate = normalize_signed_unit(&self.voice.rate, "%", -50, 50);
@@ -1449,7 +1469,36 @@ impl AurabotConfig {
                 custom: self.image_gen.custom.clone(),
                 codex: self.image_gen.codex.clone(),
             },
-            voice: self.voice.clone(),
+            voice: PublicVoiceConfig {
+                enabled: self.voice.enabled,
+                engine: self.voice.engine.clone(),
+                voice: self.voice.voice.clone(),
+                rate: self.voice.rate.clone(),
+                pitch: self.voice.pitch.clone(),
+                auto_chance: self.voice.auto_chance,
+                auto_max_chars: self.voice.auto_max_chars,
+                asr: self.voice.asr,
+                emoji_separate: self.voice.emoji_separate,
+                cosyvoice_url: self.voice.cosyvoice_url.clone(),
+                cosyvoice_spk_id: self.voice.cosyvoice_spk_id.clone(),
+                cosyvoice_mode: self.voice.cosyvoice_mode.clone(),
+                gptsovits_url: self.voice.gptsovits_url.clone(),
+                http_url_template: redact_secrets(&self.voice.http_url_template, &[]),
+                volcano_voice_type: self.voice.volcano_voice_type.clone(),
+                breeze_mode: self.voice.breeze_mode.clone(),
+                breeze_url: self.voice.breeze_url.clone(),
+                breeze_voice_id: self.voice.breeze_voice_id.clone(),
+                breeze_voice_id_en: self.voice.breeze_voice_id_en.clone(),
+                breeze_voice_id_ja: self.voice.breeze_voice_id_ja.clone(),
+                breeze_key_file_set: !self.voice.breeze_key_file.trim().is_empty(),
+                minimax_voice_id: self.voice.minimax_voice_id.clone(),
+                minimax_model: self.voice.minimax_model.clone(),
+                fish_reference_id: self.voice.fish_reference_id.clone(),
+                cloud_asr_provider: self.voice.cloud_asr_provider.clone(),
+                cloud_asr_base_url: self.voice.cloud_asr_base_url.clone(),
+                cloud_asr_model: self.voice.cloud_asr_model.clone(),
+                cloud_asr_prefer: self.voice.cloud_asr_prefer.clone(),
+            },
             stickers: self.stickers.clone(),
             persona: self.persona.clone(),
             local: self.local.clone(),
@@ -1507,31 +1556,48 @@ impl AurabotConfig {
             modules: self.modules.clone(),
             profile_perms: self.profile_perms.clone(),
             safe_mode: self.safe_mode,
+            chat_models: self
+                .extra
+                .get("chatModels")
+                .or_else(|| self.extra.get("chat_models"))
+                .map(sanitize_public_extra_value),
         }
     }
 
     /// 面板局部保存合并：未填写（空字符串）的敏感字段保留原值；显式传 `null` 则清空。
+    /// - 预规范化别名键与旧类型，防止 serde duplicate field 崩溃；
+    /// - 修复 `allow.groups` 与 `allowedGroups` 单侧更新导致删除群复活；
+    /// - `group.overrides` 显式传入时整图替换，确保删掉的单群覆盖不会复活。
     pub fn merge_from_panel(current: &Self, incoming: &Value) -> Result<Self, serde_json::Error> {
         let mut base = serde_json::to_value(current)?;
         let mut normalized_incoming = incoming.clone();
-        if let Some(obj) = normalized_incoming.as_object_mut() {
-            // 统一 Node `botQQ` / `ownerQQ` / `approvalViaQQ` 别名，防止与 `botQq` 并存触发 serde duplicate field
-            if let Some(v) = obj.remove("botQQ") {
-                obj.entry("botQq".to_string()).or_insert(v);
+        pre_normalize_config_json(&mut normalized_incoming);
+
+        // 记录删除防复活与整图替换意图
+        let has_allow_groups = get_json_path(&normalized_incoming, &["allow", "groups"]).is_some();
+        let has_allowed_groups = get_json_path(&normalized_incoming, &["allowedGroups"]).is_some();
+        let explicit_overrides = get_json_path(&normalized_incoming, &["group", "overrides"]).cloned();
+
+        deep_merge_json(&mut base, &normalized_incoming);
+
+        if has_allow_groups && !has_allowed_groups {
+            if let Some(g) = get_json_path(&normalized_incoming, &["allow", "groups"]).cloned() {
+                set_json_path(&mut base, &["allowedGroups"], g);
             }
-            if let Some(v) = obj.remove("ownerQQ") {
-                obj.entry("ownerQq".to_string()).or_insert(v);
-            }
-            if let Some(v) = obj.remove("approvalViaQQ") {
-                obj.entry("approvalViaQq".to_string()).or_insert(v);
-            }
-            if let Some(diary) = obj.get_mut("diary").and_then(Value::as_object_mut) {
-                if let Some(v) = diary.remove("audienceQQs") {
-                    diary.entry("audienceQqs".to_string()).or_insert(v);
-                }
+        } else if has_allowed_groups && !has_allow_groups {
+            if let Some(g) = get_json_path(&normalized_incoming, &["allowedGroups"]).cloned() {
+                set_json_path(&mut base, &["allow", "groups"], g);
             }
         }
-        deep_merge_json(&mut base, &normalized_incoming);
+
+        if let Some(ov_val) = explicit_overrides {
+            let replacement = if ov_val.is_object() {
+                ov_val
+            } else {
+                Value::Object(serde_json::Map::new())
+            };
+            set_json_path(&mut base, &["group", "overrides"], replacement);
+        }
 
         // 敏感字段路径：空字符串保留 current，null 清空
         let secret_paths: &[&[&str]] = &[
@@ -1540,6 +1606,7 @@ impl AurabotConfig {
             &["snowluma", "httpToken"],
             &["snowluma", "wsToken"],
             &["imageGen", "apiKey"],
+            &["voice", "breezeKeyFile"],
             &["bili", "sessdata"],
             &["bili", "biliJct"],
             &["bili", "cookie"],
@@ -1548,7 +1615,7 @@ impl AurabotConfig {
 
         let cur_val = serde_json::to_value(current)?;
         for path in secret_paths {
-            let inc_v = get_json_path(incoming, path);
+            let inc_v = get_json_path(&normalized_incoming, path);
             match inc_v {
                 Some(Value::Null) => set_json_path(&mut base, path, Value::String(String::new())),
                 None | Some(Value::String(_))
@@ -1569,6 +1636,7 @@ impl AurabotConfig {
             set_json_path(&mut base, &["bridge", "token"], old_tok);
         }
 
+        pre_normalize_config_json(&mut base);
         let mut next: Self = serde_json::from_value(base)?;
         next.normalize();
         Ok(next)
@@ -1734,6 +1802,39 @@ pub struct PublicSongConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PublicVoiceConfig {
+    pub enabled: bool,
+    pub engine: String,
+    pub voice: String,
+    pub rate: String,
+    pub pitch: String,
+    pub auto_chance: f64,
+    pub auto_max_chars: usize,
+    pub asr: bool,
+    pub emoji_separate: bool,
+    pub cosyvoice_url: String,
+    pub cosyvoice_spk_id: String,
+    pub cosyvoice_mode: String,
+    pub gptsovits_url: String,
+    pub http_url_template: String,
+    pub volcano_voice_type: String,
+    pub breeze_mode: String,
+    pub breeze_url: String,
+    pub breeze_voice_id: String,
+    pub breeze_voice_id_en: String,
+    pub breeze_voice_id_ja: String,
+    pub breeze_key_file_set: bool,
+    pub minimax_voice_id: String,
+    pub minimax_model: String,
+    pub fish_reference_id: String,
+    pub cloud_asr_provider: String,
+    pub cloud_asr_base_url: String,
+    pub cloud_asr_model: String,
+    pub cloud_asr_prefer: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublicBridgeConfig {
     pub dsh_tools: bool,
     pub http: bool,
@@ -1775,7 +1876,7 @@ pub struct PublicAurabotConfig {
     pub group: GroupConfig,
     pub title_filter: TitleFilterConfig,
     pub image_gen: PublicImageGenConfig,
-    pub voice: VoiceConfig,
+    pub voice: PublicVoiceConfig,
     pub stickers: StickersConfig,
     pub persona: PersonaConfig,
     pub local: LocalSlotConfig,
@@ -1792,6 +1893,8 @@ pub struct PublicAurabotConfig {
     pub modules: BTreeMap<String, ModuleToggleConfig>,
     pub profile_perms: BTreeMap<String, String>,
     pub safe_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_models: Option<Value>,
 }
 
 fn is_valid_size(s: &str) -> bool {
@@ -1863,5 +1966,287 @@ fn set_json_path(root: &mut Value, path: &[&str], value: Value) {
     }
     if let Some(map) = cur.as_object_mut() {
         map.insert(path[path.len() - 1].to_string(), value);
+    }
+}
+
+/// JSON 预规范化管线：在 `serde_json::from_value::<AurabotConfig>` 之前执行：
+/// 1. 别名键去重（杜绝 `duplicate field` 崩溃）；
+/// 2. 宽容旧 JS 类型强转（字符串/数字数组 -> `Vec<String>`、数组 -> `diary.audienceQqs`、`visionModel: ""` -> `null`、`quietHours` 长度修复）；
+/// 3. 旧嵌套 `voice.{http, cosyvoice, gptsovits}` 迁移至扁平字段。
+pub fn pre_normalize_config_json(val: &mut Value) {
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+
+    // 1. 顶层别名去重
+    dedup_alias_key(root, "botQQ", "botQq");
+    dedup_alias_key(root, "ownerQQ", "ownerQq");
+    dedup_alias_key(root, "approvalViaQQ", "approvalViaQq");
+
+    // 兼容数字型 QQ 号
+    coerce_scalar_to_string_in_obj(root, "botQq");
+    coerce_scalar_to_string_in_obj(root, "ownerQq");
+
+    // 顶层 allowedGroups
+    coerce_string_vec_field(root, "allowedGroups");
+
+    // visionModel: "" 或非对象 -> null
+    if let Some(vm) = root.get_mut("visionModel") {
+        match vm {
+            Value::Null => {}
+            Value::Object(_) => {}
+            Value::String(s) if s.trim().is_empty() => *vm = Value::Null,
+            _ => *vm = Value::Null,
+        }
+    }
+
+    // allow.{private, groups}
+    if let Some(allow) = root.get_mut("allow").and_then(Value::as_object_mut) {
+        coerce_string_vec_field(allow, "private");
+        coerce_string_vec_field(allow, "groups");
+    }
+
+    // onebot.token -> onebot.accessToken
+    if let Some(ob) = root.get_mut("onebot").and_then(Value::as_object_mut) {
+        dedup_alias_key(ob, "token", "accessToken");
+    }
+
+    // files.maxMB -> files.maxMb
+    if let Some(files) = root.get_mut("files").and_then(Value::as_object_mut) {
+        dedup_alias_key(files, "maxMB", "maxMb");
+    }
+
+    // diary.audienceQQs -> diary.audienceQqs（兼容数组/数字）
+    if let Some(diary) = root.get_mut("diary").and_then(Value::as_object_mut) {
+        dedup_alias_key(diary, "audienceQQs", "audienceQqs");
+        if let Some(v) = diary.get_mut("audienceQqs") {
+            *v = coerce_to_csv_string(v);
+        }
+    }
+
+    // titleFilter.groups
+    if let Some(tf) = root.get_mut("titleFilter").and_then(Value::as_object_mut) {
+        coerce_string_vec_field(tf, "groups");
+    }
+
+    // memory.consolidateTimes
+    if let Some(mem) = root.get_mut("memory").and_then(Value::as_object_mut) {
+        coerce_string_vec_field(mem, "consolidateTimes");
+    }
+
+    // group.{wakeWords, interests, quietHours} 与 group.overrides.*
+    if let Some(grp) = root.get_mut("group").and_then(Value::as_object_mut) {
+        coerce_string_vec_field(grp, "wakeWords");
+        coerce_string_vec_field(grp, "interests");
+        if let Some(qh) = grp.get_mut("quietHours") {
+            *qh = coerce_quiet_hours(qh);
+        }
+        if let Some(ovs) = grp.get_mut("overrides").and_then(Value::as_object_mut) {
+            for ov_val in ovs.values_mut() {
+                if let Some(ov_obj) = ov_val.as_object_mut() {
+                    coerce_string_vec_field(ov_obj, "wakeWords");
+                    coerce_string_vec_field(ov_obj, "interests");
+                    if let Some(qh) = ov_obj.get("quietHours") {
+                        if qh.is_null() {
+                            ov_obj.remove("quietHours");
+                        } else {
+                            let fixed = coerce_quiet_hours(qh);
+                            ov_obj.insert("quietHours".to_string(), fixed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy nested voice.{http.urlTemplate, cosyvoice.{url,mode,spkId}, gptsovits.url} 迁移
+    if let Some(voice) = root.get_mut("voice").and_then(Value::as_object_mut) {
+        if let Some(http_obj) = voice.remove("http").and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }) {
+            if let Some(tpl) = http_obj.get("urlTemplate").and_then(Value::as_str) {
+                set_if_missing_or_empty(voice, "httpUrlTemplate", tpl);
+            }
+        }
+        if let Some(cosy_obj) = voice.remove("cosyvoice").and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }) {
+            if let Some(u) = cosy_obj.get("url").and_then(Value::as_str) {
+                set_if_missing_or_empty(voice, "cosyvoiceUrl", u);
+            }
+            if let Some(m) = cosy_obj.get("mode").and_then(Value::as_str) {
+                set_if_missing_or_empty(voice, "cosyvoiceMode", m);
+            }
+            if let Some(spk) = cosy_obj.get("spkId").and_then(Value::as_str) {
+                set_if_missing_or_empty(voice, "cosyvoiceSpkId", spk);
+            }
+        }
+        if let Some(gsv_obj) = voice.remove("gptsovits").and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        }) {
+            if let Some(u) = gsv_obj.get("url").and_then(Value::as_str) {
+                set_if_missing_or_empty(voice, "gptsovitsUrl", u);
+            }
+        }
+    }
+}
+
+fn is_empty_json_value(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn dedup_alias_key(map: &mut serde_json::Map<String, Value>, alias: &str, canonical: &str) {
+    if let Some(alias_val) = map.remove(alias) {
+        match map.get(canonical) {
+            None => {
+                map.insert(canonical.to_string(), alias_val);
+            }
+            Some(existing) if is_empty_json_value(existing) && !is_empty_json_value(&alias_val) => {
+                map.insert(canonical.to_string(), alias_val);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn set_if_missing_or_empty(map: &mut serde_json::Map<String, Value>, key: &str, val: &str) {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let needs_set = match map.get(key) {
+        None => true,
+        Some(v) => is_empty_json_value(v),
+    };
+    if needs_set {
+        map.insert(key.to_string(), Value::String(trimmed.to_string()));
+    }
+}
+
+fn coerce_scalar_to_string_in_obj(map: &mut serde_json::Map<String, Value>, key: &str) {
+    if let Some(v) = map.get_mut(key) {
+        match v {
+            Value::Number(n) => *v = Value::String(n.to_string()),
+            Value::Null => *v = Value::String(String::new()),
+            _ => {}
+        }
+    }
+}
+
+fn coerce_string_vec_field(map: &mut serde_json::Map<String, Value>, key: &str) {
+    if let Some(v) = map.get_mut(key) {
+        *v = coerce_to_string_vec(v);
+    }
+}
+
+fn coerce_to_string_vec(v: &Value) -> Value {
+    match v {
+        Value::Array(arr) => {
+            let items: Vec<Value> = arr
+                .iter()
+                .filter_map(|it| match it {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| Value::String(t.to_string()))
+                    }
+                    Value::Number(n) => Some(Value::String(n.to_string())),
+                    _ => None,
+                })
+                .collect();
+            Value::Array(items)
+        }
+        Value::String(s) => {
+            let items: Vec<Value> = s
+                .split(|c: char| matches!(c, ',' | '，' | ';' | '；' | '\r' | '\n'))
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| Value::String(p.to_string()))
+                .collect();
+            Value::Array(items)
+        }
+        Value::Number(n) => Value::Array(vec![Value::String(n.to_string())]),
+        Value::Null => Value::Array(Vec::new()),
+        other => other.clone(),
+    }
+}
+
+fn coerce_to_csv_string(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.clone()),
+        Value::Number(n) => Value::String(n.to_string()),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|it| match it {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect();
+            Value::String(parts.join(","))
+        }
+        _ => Value::String(String::new()),
+    }
+}
+
+fn value_to_hour_u8(v: &Value) -> Option<u8> {
+    match v {
+        Value::Number(n) => n.as_u64().and_then(|u| u8::try_from(u).ok()).map(|h| h.min(23)),
+        Value::String(s) => s.trim().parse::<u8>().ok().map(|h| h.min(23)),
+        _ => None,
+    }
+}
+
+fn coerce_quiet_hours(v: &Value) -> Value {
+    if let Value::Array(arr) = v {
+        if arr.len() == 2 {
+            if let (Some(a), Some(b)) = (value_to_hour_u8(&arr[0]), value_to_hour_u8(&arr[1])) {
+                return Value::Array(vec![Value::from(a), Value::from(b)]);
+            }
+        }
+    }
+    Value::Array(vec![Value::from(1u8), Value::from(8u8)])
+}
+
+/// 递归脱敏 `extra.chatModels` 中的潜在凭据字段，严禁密钥泄露到 `PublicAurabotConfig`。
+fn sanitize_public_extra_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("apikey")
+                    || kl.contains("api_key")
+                    || kl.contains("secret")
+                    || kl.contains("password")
+                    || kl.contains("token")
+                    || kl.contains("cookie")
+                {
+                    let is_set = match val {
+                        Value::String(s) => !s.trim().is_empty(),
+                        Value::Bool(b) => *b,
+                        Value::Null => false,
+                        _ => true,
+                    };
+                    out.insert(format!("{k}Set"), Value::Bool(is_set));
+                } else {
+                    out.insert(k.clone(), sanitize_public_extra_value(val));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_public_extra_value).collect()),
+        Value::String(s) => Value::String(redact_secrets(s, &[])),
+        other => other.clone(),
     }
 }

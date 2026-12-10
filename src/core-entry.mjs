@@ -129,10 +129,8 @@ import { handleSearchEndpoint, searchView, dropStore as dropSearchStore } from '
 import { handleHuanqiAnalyze, huanqiView } from './adapters/huanqi-http.mjs';
 // ★ 2026-11-12：aurabot 的状态口（③ 面板的数据源）。只读 + 白名单脱敏。
 import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
-// ★★ 2026-11-12：aurabot 整个插件搬进 v4。
-//   src/aurabot/ 是它的完整源码副本（85 文件 / 1363KB），一行没改；
-//   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
-import { mountAurabot, handleAurabotApi, handleAurabotStatic, formatAurabotStatus } from './aurabot/adapter/mount.mjs';
+// ★★ Pure-Rust AuraBot 协调器（旧版 JS host.js 已彻底退役；引擎由 agent-soul-kernel 内置 Rust 模块驱动）
+import { createRustAurabotCoordinator } from './aurabot/adapter/mount.mjs';
 import { createKernelClient, resolveAurabotDataDir } from './native/kernel-client.mjs';
 import { createDshTurboController } from './native/dsh-turbo.mjs';
 import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
@@ -692,12 +690,16 @@ if (!eventsOutbox) {
  * ★ 只投 pass / ask / unchecked —— block 走 onBlocked（写回执给她），不叫醒 lead。
  * ★ 失败不抛：上报链不能因为 lead 不在就把事件层搞崩，但**必须留痕**。
  */
-let aurabotIngressReceiver = null;
 const aurabotEnabled = !(config.aurabot && config.aurabot.enabled === false);
-const aurabotWillMount = !managedPreflight && !readonlyEnabled() && aurabotEnabled;
-let aurabotState = managedPreflight ? 'managed' : (readonlyEnabled() ? 'readonly' : (!aurabotEnabled ? 'disabled' : 'loading'));
-let aurabotError = '';
-let aurabotMode = null;
+const aurabotCoordinator = createRustAurabotCoordinator({
+  config,
+  kernel,
+  getOutbox: () => outbox,
+  getEgressMode: () => (config.events && config.events.egress && config.events.egress.mode) || 'off',
+  managedPreflight,
+  readonly: () => readonlyEnabled(),
+});
+const getAurabotStatusSnapshot = () => aurabotCoordinator.getStatus();
 
 async function deliverToLead ({ rec, verdict, why }) {
   const tag = '  [上报] '
@@ -738,12 +740,10 @@ function buildEventsIngress() {
   control,
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
   transport: makeWsTransport({ log: (m) => { if (!config.quiet) console.log('  ' + m); } }),
-  onAurabotEvent: aurabotWillMount
-    ? (event, meta) => (aurabotIngressReceiver ? aurabotIngressReceiver(event, meta) : false)
-    : null,
-  // QQ social replies belong to Aurabot when mounted; if explicitly disabled or mount failed, unblock delivery dynamically.
+  onAurabotEvent: null,
+  // QQ social replies belong to Pure-Rust AuraBot when ready; if explicitly disabled or kernel unavailable, unblock delivery dynamically.
   wakeDeliveryBlockedReason: () => (
-    aurabotWillMount && aurabotState !== 'failed'
+    aurabotCoordinator.isReady()
       ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行'
       : ''
   ),
@@ -1246,8 +1246,8 @@ const federationMesh = createFederationMesh({
       out.push({
         id: 'aurabot',
         platform: 'aurabot',
-        label: 'Aurabot (QQ)',
-        status: aurabotState === 'mounted' ? 'online' : 'standby',
+        label: 'Aurabot (QQ · Rust)',
+        status: aurabotCoordinator.isReady() ? 'online' : 'standby',
         transport: 'local',
         capabilities: ['qq', 'qqSend', 'events', 'federation'],
         installed: true,
@@ -1269,6 +1269,9 @@ const sessionRouter = createSessionRouter({
   store,
   harnessRuntime,
   loop,
+  kernel,
+  outboxProvider: () => aurabotCoordinator.getOutbox(),
+  aurabotProvider: () => aurabotCoordinator.getService(),
   readonly: () => readonlyEnabled(),
   log: (m) => { if (!config.quiet) console.log('  ' + m); },
 });
@@ -1551,17 +1554,11 @@ const cognitiveHub = createCognitiveHub({
 globalThis.__teamHub = teamHub;
 globalThis.__cognitiveHub = cognitiveHub;
 
-let aurabotReloadConfigFromDisk = null;
-
 function reloadNodeAurabotConfigFromDisk(cleanRoute = '') {
-  if (typeof aurabotReloadConfigFromDisk === 'function') {
-    try { aurabotReloadConfigFromDisk(); } catch { /* ignore */ }
-  }
   const routeKey = String(cleanRoute || '').trim().toLowerCase();
   if (!routeKey || routeKey === 'config' || routeKey === 'save' || routeKey === 'reload') {
     try {
       syncCoreTransportFromAurabotConfig({
-        aurabot,
         aurabotDataDir: canonicalAurabotDir,
         config,
         env: process.env,
@@ -1650,14 +1647,14 @@ const server = createServer({
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
   ledgerService, hmmTracker, hmmDispatcher, echoKernel, teamHub, cognitiveHub,
-  aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
+  aurabotStatus: () => getAurabotStatusSnapshot(),
   onAurabotDiskChanged: (routeName) => reloadNodeAurabotConfigFromDisk(routeName),
   qqConnectDeps: {
     configPath: path.join(appRoot(), 'config.json'),
     aurabotDataDir: canonicalAurabotDir,
+    kernel,
     getEventsIngress: () => eventsIngress,
     getOutbox: () => outbox,
-    getAurabot: () => aurabot,
     onReloadOutbox: reloadOutboxForQqConnect,
     onReloadIngress: reloadEventsIngressForQqConnect,
     onSyncAurabotConfig: syncAurabotConfigForQqConnect,
@@ -1732,41 +1729,17 @@ function handleShutdownEndpoint(req, res) {
 // 包一层：先看是不是 /api/shutdown，不是就交给原监听器（server.mjs 的路由）。
 // ★ 不 removeAllListeners 之后再 listen —— 顺序必须是「先取出来、再重挂」，
 //   取下和重挂之间不许有 await（这里是同步段，不会有请求插进来）。
-// ★★ 2026-11-12：把 aurabot 插件挂起来。
-//   顺序：必须在路由包装之前 —— handleAurabotApi 要在包装层里被调用。
-//   用 try 包死：aurabot 起不来不该让 v4 起不来（它是新增能力，不是命脉）。
-let aurabot = null;
-let aurabotParts = null;   // 内置 Aurabot 运行时与桥接部件 —— 面板与退出流程要能看到/收尾
+// Pure-Rust AuraBot 协调器就绪日志（零旧版 JS 宿主加载）
 if (managedPreflight) {
-  console.log('  managed TEMP: optional Aurabot host skipped (no QQ/SnowLuma/bridge/modules side effects)');
+  console.log('  managed TEMP: Pure-Rust Aurabot skipped (no QQ/SnowLuma side effects)');
 } else if (readonlyEnabled()) {
-  console.log('  只读模式（AGENT_SOUL_READONLY=1）：跳过 Aurabot 挂载（无 QQ/SnowLuma/磁盘日志副作用）');
+  console.log('  只读模式（AGENT_SOUL_READONLY=1）：跳过 Aurabot 副作用挂载');
 } else if (!aurabotEnabled) {
   console.log('  aurabot 已在配置中关闭（config.aurabot.enabled = false）—— 核心服务照常运行');
+} else if (aurabotCoordinator.isReady()) {
+  console.log('  aurabot 已就绪(rust)：由 agent-soul-kernel 内置 Pure-Rust 引擎驱动');
 } else {
-  try {
-    const mounted = await mountAurabot({
-      config, control, llm,
-      outbox, getOutbox: () => outbox,
-      egressMode: _egress.mode, getEgressMode: () => (config.events && config.events.egress && config.events.egress.mode) || 'off',
-      store, loop, tools,
-    });
-    aurabot = mounted.aurabot;
-    aurabotParts = mounted.parts;
-    aurabotMode = mounted.parts && mounted.parts.mode;
-    aurabotIngressReceiver = mounted.ingressReceiver;
-    aurabotReloadConfigFromDisk = mounted.reloadConfigFromDisk || null;
-    setAurabotGlobalTools(mounted.globalTools || null);
-    if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') {
-      sessionRouter.setAurabotProvider(mounted.getService || null);
-    }
-    globalThis.__bridgeV2 = aurabotParts;
-    aurabotState = 'mounted';
-  } catch (e) {
-    aurabotState = 'failed';
-    aurabotError = String((e && e.message) || e).slice(0, 200);
-    console.log('  aurabot 挂载失败（不影响 v4，已清理半挂载资源并解除事件投递拦截）：' + aurabotError);
-  }
+  console.log('  aurabot 待命(rust)：Rust 微内核暂未就绪，核心服务照常运行');
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -1852,9 +1825,10 @@ server.on('request', (req, res) => {
     }
     if (req.method === 'GET' && p0 === '/api/capabilities') {
       try {
+        const abSnap = getAurabotStatusSnapshot();
         const body = JSON.stringify(capabilityView({
           llm, config, root: ROOT, index: indexAutoSync, kernel, control,
-          aurabotLoaded: Boolean(aurabot), aurabotState,
+          aurabotLoaded: Boolean(abSnap.ready), aurabotState: abSnap.state,
           chatStarted: mobileChat ? Boolean(mobileChat.started) : null,
           dbPath: indexDbPath(config),
         }));
@@ -1925,9 +1899,9 @@ server.on('request', (req, res) => {
         config,
         configPath: path.join(appRoot(), 'config.json'),
         aurabotDataDir: canonicalAurabotDir,
+        kernel,
         getEventsIngress: () => eventsIngress,
         getOutbox: () => outbox,
-        getAurabot: () => aurabot,
         onReloadOutbox: reloadOutboxForQqConnect,
         onReloadIngress: reloadEventsIngressForQqConnect,
         onSyncAurabotConfig: syncAurabotConfigForQqConnect,
@@ -1984,19 +1958,25 @@ server.on('request', (req, res) => {
         .catch((e) => { try { res.destroy() } catch (e2) {} });
       return;
     }
-    if (handleAurabotStatic(req, res, {
-      webDir: path.join(HERE, 'web'),
-      aurabotDir: path.join(HERE, 'aurabot'),
-    })) return;
-    // ★ 单一真相源桥接：若 Rust Kernel 就绪，/aurabot/api/config 与 /aurabot/api/reload 直接走 Rust 唯一权威路由；
-    //   写盘成功后同步刷新 Node 内存态（绝不反写磁盘）。
-    if (
-      kernel && typeof kernel.isReady === 'function' && kernel.isReady()
-      && typeof kernel.aurabotApiWithStatus === 'function'
-      && (p0 === '/aurabot/api/config' || p0 === '/aurabot/api/reload')
-    ) {
-      const sub = p0.slice('/aurabot/api/'.length) + (u0 && u0.search ? u0.search : '');
-      const m = String(req.method || 'GET').toUpperCase();
+    // ★ 向后兼容透传：任何遗留对 /aurabot/api/* 的调用统一转发到 Rust Kernel /kernel/aurabot/api/*；
+    //   写盘成功后同步刷新 Core 传输层（eventsIngress / outbox / qqRuntime）。
+    if (p0.startsWith('/aurabot/api/')) {
+      const subPathRaw = p0.slice('/aurabot/api/'.length);
+      if (subPathRaw === 'qq-probe' || subPathRaw === 'qq-connect') {
+        const mapped = '/api/aurabot/' + subPathRaw;
+        Promise.resolve(handleAurabotQqConnectApi(req, res, mapped, {
+          config,
+          configPath: path.join(appRoot(), 'config.json'),
+          aurabotDataDir: canonicalAurabotDir,
+          kernel,
+          getEventsIngress: () => eventsIngress,
+          getOutbox: () => outbox,
+          onReloadOutbox: reloadOutboxForQqConnect,
+          onReloadIngress: reloadEventsIngressForQqConnect,
+          onSyncAurabotConfig: syncAurabotConfigForQqConnect,
+        })).catch(() => { try { res.destroy(); } catch {} });
+        return;
+      }
       const sendOut = (code, obj) => {
         if (res.writableEnded || res.headersSent) return;
         const rawOut = JSON.stringify(obj);
@@ -2009,6 +1989,12 @@ server.on('request', (req, res) => {
           res.end(rawOut);
         } catch {}
       };
+      if (!kernel || typeof kernel.isReady !== 'function' || !kernel.isReady() || typeof kernel.aurabotApiWithStatus !== 'function') {
+        sendOut(503, { ok: false, available: false, error: 'Rust 微内核尚未就绪' });
+        return;
+      }
+      const sub = subPathRaw + (u0 && u0.search ? u0.search : '');
+      const m = String(req.method || 'GET').toUpperCase();
       const chunks = [];
       let total = 0;
       req.on('data', (c) => {
@@ -2025,46 +2011,19 @@ server.on('request', (req, res) => {
             parsedBody = {};
           }
         }
-        kernel.aurabotApiWithStatus(m, sub, parsedBody, 5000)
+        kernel.aurabotApiWithStatus(m, sub, parsedBody, 8000)
           .then((r) => {
             if (!r || !r.statusCode) {
               return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
             }
             if ((m === 'POST' || m === 'PUT' || m === 'PATCH') && r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.ok !== false) {
-              reloadNodeAurabotConfigFromDisk(p0.slice('/aurabot/api/'.length));
+              reloadNodeAurabotConfigFromDisk(subPathRaw);
             }
             sendOut(r.statusCode, r.body != null ? r.body : { ok: r.statusCode < 400 });
           })
           .catch((e) => sendOut(502, { ok: false, error: String((e && e.message) || e) }));
       });
       return;
-    }
-    if (aurabot && p0.startsWith('/aurabot/api')) {
-      // ★ 双向一致：若 Web 面板通过 Node /aurabot/api/*（如 /save、/persona/use、/persona/save、/setup/finish）写了盘，
-      //   响应完成后立刻通知 Rust Kernel 从磁盘 POST /reload 重载最新真相，彻底杜绝 Web 与 Rust 互相覆盖！
-      const isWriteReq = req.method !== 'GET' && req.method !== 'HEAD';
-      if (isWriteReq && kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApi === 'function') {
-        res.once('finish', () => {
-          if (res.statusCode >= 200 && res.statusCode < 400) {
-            kernel.aurabotApi('POST', 'reload', {}, 3000).catch(() => {});
-          }
-        });
-      }
-      if (handleAurabotApi(req, res, {
-        routes: aurabot.routes,
-        log: (m) => { if (!config.quiet) console.log(m) },
-        qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
-          config,
-          configPath: path.join(appRoot(), 'config.json'),
-          aurabotDataDir: canonicalAurabotDir,
-          getEventsIngress: () => eventsIngress,
-          getOutbox: () => outbox,
-          getAurabot: () => aurabot,
-          onReloadOutbox: reloadOutboxForQqConnect,
-          onReloadIngress: reloadEventsIngressForQqConnect,
-          onSyncAurabotConfig: syncAurabotConfigForQqConnect,
-        }),
-      })) return;
     }
     if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir })) return;
   } catch {
@@ -2559,7 +2518,7 @@ async function shutdown(reason, opts = {}) {
   try { if (indexAutoSync) indexAutoSync.stop(); } catch {}
   try { setAurabotGlobalTools(null); } catch {}
   try { if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') sessionRouter.setAurabotProvider(null); } catch {}
-  try { if (aurabot && typeof aurabot.dispose === 'function') aurabot.dispose(); } catch {}
+  try { if (aurabotCoordinator && typeof aurabotCoordinator.dispose === 'function') aurabotCoordinator.dispose(); } catch {}
   try { disposeTeamSse(); } catch {}
   try { if (teamHub && typeof teamHub.dispose === 'function') await teamHub.dispose(); } catch {}
   try { if (cognitiveHub && typeof cognitiveHub.dispose === 'function') cognitiveHub.dispose(); } catch {}

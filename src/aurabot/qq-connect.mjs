@@ -575,20 +575,7 @@ function readAurabotConfigSafe({ aurabot = null, aurabotConfig = null, aurabotDa
   return null;
 }
 
-function detectSnowlumaInstallSafe({ aurabot = null, aurabotCfg = null } = {}) {
-  if (aurabot && aurabot.snowluma && typeof aurabot.snowluma.detect === 'function') {
-    try {
-      const det = aurabot.snowluma.detect();
-      if (det && typeof det === 'object') {
-        return {
-          installed: Boolean(det.installed),
-          hasDir: Boolean(det.dir || (aurabotCfg && aurabotCfg.snowluma && String(aurabotCfg.snowluma.dir || '').trim())),
-          version: det.version || null,
-          reason: det.installed ? '' : redactLogSnippet(det.reason || '未检测到 SnowLuma 安装'),
-        };
-      }
-    } catch { /* ignore */ }
-  }
+function detectSnowlumaInstallSafe({ aurabotCfg = null } = {}) {
   const sl = (aurabotCfg && aurabotCfg.snowluma && typeof aurabotCfg.snowluma === 'object') ? aurabotCfg.snowluma : null;
   const dir = sl ? String(sl.dir || '').trim() : '';
   if (!dir) return { installed: false, hasDir: false, version: null, reason: '未配置 SnowLuma 目录' };
@@ -604,36 +591,60 @@ function detectSnowlumaInstallSafe({ aurabot = null, aurabotCfg = null } = {}) {
   return { installed: false, hasDir: true, version: null, reason: '配置目录中未找到 SnowLuma 入口文件 (index.mjs)' };
 }
 
-async function resolveSnowlumaStatus({ aurabot = null, aurabotCfg = null, snowlumaAux = null, status = 'gateway_offline' } = {}) {
-  const inst = detectSnowlumaInstallSafe({ aurabot, aurabotCfg });
-  let running = Boolean(snowlumaAux && snowlumaAux.webUi && snowlumaAux.webUi.reachable);
-  if (!running && aurabot && aurabot.snowluma && typeof aurabot.snowluma.running === 'function') {
-    try {
-      running = Boolean(await aurabot.snowluma.running());
-    } catch { /* ignore */ }
+async function queryKernelSnowlumaStatus(kernel) {
+  if (!kernel || typeof kernel.isReady !== 'function' || !kernel.isReady()) return null;
+  if (typeof kernel.aurabotApi !== 'function') return null;
+  try {
+    const res = await kernel.aurabotApi('GET', 'snowluma/status', null, 1500);
+    if (!res || typeof res !== 'object' || res.ok === false) return null;
+    const sl = (res.snowluma && typeof res.snowluma === 'object') ? res.snowluma : res;
+    return {
+      installed: Boolean(sl.installed),
+      running: Boolean(sl.running),
+      attached: Boolean(sl.attached),
+      hasDir: Boolean(sl.dir || sl.hasDir),
+      version: sl.version || null,
+      reason: sl.installed ? '' : redactLogSnippet(sl.reason || sl.error || ''),
+    };
+  } catch {
+    return null;
   }
+}
+
+async function resolveSnowlumaStatus({ kernel = null, aurabotCfg = null, snowlumaAux = null, status = 'gateway_offline' } = {}) {
+  const kernelSl = await queryKernelSnowlumaStatus(kernel);
+  const localInst = detectSnowlumaInstallSafe({ aurabotCfg });
+  const installed = kernelSl ? (kernelSl.installed || localInst.installed) : localInst.installed;
+  const hasDir = kernelSl ? (kernelSl.hasDir || localInst.hasDir) : localInst.hasDir;
+  const version = (kernelSl && kernelSl.version) || localInst.version;
+  const reason = installed ? '' : ((kernelSl && kernelSl.reason) || localInst.reason);
+  const running = Boolean(
+    (snowlumaAux && snowlumaAux.webUi && snowlumaAux.webUi.reachable)
+    || (kernelSl && kernelSl.running)
+  );
   let snowlumaStatus = 'not_installed';
   if (status === 'ready') {
     snowlumaStatus = 'ready';
   } else if (running) {
     snowlumaStatus = 'running_waiting_qq_login';
-  } else if (inst.installed) {
+  } else if (installed) {
     snowlumaStatus = 'installed_not_running';
   } else {
     snowlumaStatus = 'not_installed';
   }
   return {
     snowlumaStatus,
-    installed: inst.installed,
+    installed,
     running,
-    hasDir: inst.hasDir,
-    version: inst.version,
-    reason: inst.reason,
+    hasDir,
+    version,
+    reason,
   };
 }
 
 async function probeQqGatewayInternal({
   config = {},
+  kernel = null,
   aurabot = null,
   aurabotConfig = null,
   aurabotDataDir = '',
@@ -800,7 +811,7 @@ async function probeQqGatewayInternal({
     }
   }
 
-  const slRuntime = await resolveSnowlumaStatus({ aurabot, aurabotCfg, snowlumaAux: snowluma, status });
+  const slRuntime = await resolveSnowlumaStatus({ kernel, aurabotCfg, snowlumaAux: snowluma, status });
   if (status === 'gateway_offline' && slRuntime.snowlumaStatus === 'installed_not_running' && substatus !== 'snowluma_hook_pending') {
     nextAction = 'start_snowluma';
     hint = '检测到本机已安装 SnowLuma 网关但尚未运行（installed_not_running）。请启动 SnowLuma 或点击「一键连接」自动拉起网关。';
@@ -892,6 +903,7 @@ function writeJsonAtomic(filePath, data) {
 export async function connectQqOneClick({
   config = {},
   configPath = '',
+  kernel = null,
   eventsIngress = null,
   outbox = null,
   aurabot = null,
@@ -923,6 +935,7 @@ export async function connectQqOneClick({
 
   const runProbeOnce = () => probeQqGatewayInternal({
     config,
+    kernel,
     aurabot,
     aurabotConfig,
     aurabotDataDir,
@@ -949,12 +962,12 @@ export async function connectQqOneClick({
     detail: probe.hint,
   });
 
-  // Step 1b: 若端口离线且本机已安装 SnowLuma，支持 autoStartSnowluma 自动先拉起 SnowLuma 并等待网关就绪
+  // Step 1b: 若端口离线且本机已安装 SnowLuma，支持 autoStartSnowluma 经 Rust Kernel 自动拉起 SnowLuma 并等待网关就绪
   const wantAutoStartSnowluma = Boolean(opts.autoStartSnowluma);
   const startSnowlumaFn = typeof onStartSnowluma === 'function'
     ? onStartSnowluma
-    : (aurabot && aurabot.snowluma && typeof aurabot.snowluma.start === 'function'
-        ? () => aurabot.snowluma.start()
+    : (kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApi === 'function'
+        ? () => kernel.aurabotApi('POST', 'snowluma/start', {}, 15000)
         : null);
 
   if (
@@ -1104,7 +1117,8 @@ export async function connectQqOneClick({
   config.aurabot = {
     ...cfgAb,
     enabled: true,
-    runtime: 'native',
+    engine: 'rust',
+    runtime: 'rust',
   };
 
   if (configPath) {
@@ -1152,7 +1166,8 @@ export async function connectQqOneClick({
       aurabot: {
         ...diskAb,
         enabled: true,
-        runtime: 'native',
+        engine: 'rust',
+        runtime: 'rust',
       },
     };
 
@@ -1161,7 +1176,7 @@ export async function connectQqOneClick({
       steps.push({
         id: 'write_config',
         ok: true,
-        detail: '已原子更新 config.json（events.ingress=direct-ws、events.egress=onebot-http、aurabot.runtime=native）',
+        detail: '已原子更新 config.json（events.ingress=direct-ws、events.egress=onebot-http、aurabot.engine=rust）',
       });
     } catch (err) {
       const msg = redactSecret(String((err && err.message) || err), [secretToken]);
@@ -1308,7 +1323,7 @@ export async function connectQqOneClick({
       hasToken: Boolean(secretToken),
       selfId: probe.login.userId || '',
       aurabotEnabled: true,
-      aurabotRuntime: 'native',
+      aurabotRuntime: 'rust',
     },
     probe,
     nextAction: connected ? 'connected' : probe.nextAction,
@@ -1342,24 +1357,19 @@ export function syncCoreTransportFromAurabotConfig({
   const gw = String(abCfg.gateway || 'snowluma').trim().toLowerCase();
   const abOb = (abCfg.onebot && typeof abCfg.onebot === 'object') ? abCfg.onebot : {};
   const abSl = (abCfg.snowluma && typeof abCfg.snowluma === 'object') ? abCfg.snowluma : {};
-  let autoSlEp = null;
-  if (gw === 'snowluma' && aurabot && aurabot.snowluma && typeof aurabot.snowluma.endpoint === 'function') {
-    try { autoSlEp = aurabot.snowluma.endpoint() || null; } catch { autoSlEp = null; }
-  }
 
   const httpUrl = gw === 'onebot'
     ? (normalizeHttpUrl(abOb.httpUrl) || normalizeHttpUrl(abSl.httpUrl))
-    : (normalizeHttpUrl(abSl.httpUrl) || normalizeHttpUrl(abOb.httpUrl) || normalizeHttpUrl(autoSlEp && autoSlEp.httpUrl));
+    : (normalizeHttpUrl(abSl.httpUrl) || normalizeHttpUrl(abOb.httpUrl));
   const wsUrl = gw === 'onebot'
     ? (normalizeWsUrl(abOb.wsUrl) || normalizeWsUrl(abSl.wsUrl))
-    : (normalizeWsUrl(abSl.wsUrl) || normalizeWsUrl(abOb.wsUrl) || normalizeWsUrl(autoSlEp && autoSlEp.wsUrl));
+    : (normalizeWsUrl(abSl.wsUrl) || normalizeWsUrl(abOb.wsUrl));
   const memToken = String(
     (gw === 'onebot' ? (abOb.accessToken || abOb.token || abOb.httpToken || abOb.wsToken) : '')
     || abSl.wsToken
     || abSl.httpToken
     || abOb.wsToken
     || abOb.httpToken
-    || (autoSlEp && (autoSlEp.wsToken || autoSlEp.httpToken))
     || ''
   ).trim();
   const botQq = String(abCfg.botQQ || abCfg.botQq || '').replace(/\D+/g, '');
@@ -1523,6 +1533,7 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
     try {
       const probe = await probeQqGateway({
         config: deps.config || {},
+        kernel: deps.kernel || null,
         aurabot: typeof deps.getAurabot === 'function' ? deps.getAurabot() : (deps.aurabot || null),
         aurabotDataDir: deps.aurabotDataDir || '',
         onebotConfigPath: sp.get('onebotConfigPath') || '',
@@ -1572,6 +1583,7 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
     const result = await connectQqOneClick({
       config: deps.config || {},
       configPath: deps.configPath || '',
+      kernel: deps.kernel || null,
       eventsIngress: typeof deps.getEventsIngress === 'function' ? deps.getEventsIngress() : (deps.eventsIngress || null),
       outbox: typeof deps.getOutbox === 'function' ? deps.getOutbox() : (deps.outbox || null),
       aurabot: typeof deps.getAurabot === 'function' ? deps.getAurabot() : (deps.aurabot || null),

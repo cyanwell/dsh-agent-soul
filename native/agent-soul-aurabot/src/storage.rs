@@ -336,8 +336,13 @@ impl AurabotStorage {
         Ok(conn.last_insert_rowid())
     }
 
-    /// 聚合统计 `since_ms` 之后的 Token 用量。
+    /// 聚合统计 `since_ms` 之后的 Token 用量（`summarize_usage_since` 的兼容入口）。
     pub fn summarize_usage(&self, since_ms: u64) -> SqlResult<TokenUsageSummary> {
+        self.summarize_usage_since(since_ms)
+    }
+
+    /// 按起始时间戳聚合统计 `[since_ms, +∞)` 窗口内的 Token 用量与成本。
+    pub fn summarize_usage_since(&self, since_ms: u64) -> SqlResult<TokenUsageSummary> {
         let conn = self.conn.lock();
         conn.query_row(
             "SELECT

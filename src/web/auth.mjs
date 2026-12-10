@@ -86,6 +86,7 @@ export const GUARDED = [
   '/api/setup',
   // ★ v1.6：Aurabot QQ 一键打通连接（写 config.json + 热重连）与原生 Harness 手动换气压缩（写检查点帧）
   '/api/aurabot/qq-connect',
+  '/api/internal/aurabot/turn',
   '/api/harness/compact',
 ];
 

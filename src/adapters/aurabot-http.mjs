@@ -19,9 +19,9 @@ import path from 'node:path'
 //   ★ 判据与哨兵一致：**未配置就是未配置，不要假装健康，也不要报一条本机才有的路径。**
 export const AURABOT_DIR = process.env.AGENT_SOUL_AURABOT_DIR || process.env.AURABOT_DATA_DIR || null
 
-// 白名单：只有这些键会出现在 /api/aurabot 的返回里
+// 白名单：只有这些键会出现在 /api/aurabot 的返回里（同时兼容 camelCase botQq/ownerQq 与历史 botQQ/ownerQQ）
 const WHITELIST = [
-  'enabled', 'dryRun', 'setupDone', 'botQQ', 'ownerQQ', 'ownerName', 'ownerLevel',
+  'enabled', 'dryRun', 'setupDone', 'botQQ', 'botQq', 'ownerQQ', 'ownerQq', 'ownerName', 'ownerLevel',
   'longTasks', 'gateway', 'workspaceDir',
 ]
 
@@ -45,11 +45,21 @@ function countFiles (dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile()).length } catch { return 0 }
 }
 
-/** 只挑白名单里的键 */
+/** 只挑白名单里的键（并同步对齐 botQq/botQQ 与 ownerQq/ownerQQ） */
 function pickWhitelisted (cfg) {
   const out = {}
   for (const k of WHITELIST) {
     if (Object.prototype.hasOwnProperty.call(cfg, k)) out[k] = cfg[k]
+  }
+  const botVal = out.botQq !== undefined ? out.botQq : out.botQQ
+  if (botVal !== undefined) {
+    out.botQq = botVal
+    out.botQQ = botVal
+  }
+  const ownerVal = out.ownerQq !== undefined ? out.ownerQq : out.ownerQQ
+  if (ownerVal !== undefined) {
+    out.ownerQq = ownerVal
+    out.ownerQQ = ownerVal
   }
   return out
 }

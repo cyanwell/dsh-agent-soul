@@ -298,21 +298,36 @@ pub struct AurabotUsageView {
     pub today: AurabotUsageSummaryView,
     pub last_7d: AurabotUsageSummaryView,
     pub last_30d: AurabotUsageSummaryView,
-    /// 兼容 `/aurabot/api/usage` 顶层 `summary` 字段。
+    /// 兼容顶层 `summary` 汇总字段（仅当分段窗口缺失时兜底）。
     pub summary: AurabotUsageSummaryView,
+    /// 是否由后端明确返回了 `today / last7d / last30d` 分窗数据。
+    #[serde(skip)]
+    pub has_window_breakdown: bool,
 }
 
 impl AurabotUsageView {
     pub fn effective_today(&self) -> &AurabotUsageSummaryView {
-        if self.today.total_calls > 0 || self.summary.total_calls == 0 {
+        if self.has_window_breakdown || self.today.total_calls > 0 || self.summary.total_calls == 0
+        {
             &self.today
         } else {
             &self.summary
         }
     }
 
+    pub fn effective_7d(&self) -> &AurabotUsageSummaryView {
+        if self.has_window_breakdown
+            || self.last_7d.total_calls > 0
+            || self.summary.total_calls == 0
+        {
+            &self.last_7d
+        } else {
+            &self.summary
+        }
+    }
+
     pub fn effective_30d(&self) -> &AurabotUsageSummaryView {
-        if self.last_30d.total_calls > 0 {
+        if self.has_window_breakdown || self.last_30d.total_calls > 0 {
             &self.last_30d
         } else {
             &self.summary
@@ -857,6 +872,9 @@ pub struct VoiceConfigView {
     pub breeze_mode: String,
     pub breeze_url: String,
     pub breeze_voice_id: String,
+    pub breeze_voice_id_en: String,
+    pub breeze_voice_id_ja: String,
+    pub breeze_key_file: String,
     pub minimax_voice_id: String,
     pub minimax_model: String,
     pub fish_reference_id: String,
@@ -887,6 +905,9 @@ impl Default for VoiceConfigView {
             breeze_mode: "cloud".to_string(),
             breeze_url: "https://api.breeze.blue".to_string(),
             breeze_voice_id: String::new(),
+            breeze_voice_id_en: String::new(),
+            breeze_voice_id_ja: String::new(),
+            breeze_key_file: String::new(),
             minimax_voice_id: "Chinese (Mandarin)_Soft_Girl".to_string(),
             minimax_model: "speech-2.8-turbo".to_string(),
             fish_reference_id: String::new(),
@@ -1327,7 +1348,7 @@ impl AurabotPublicConfigView {
         })
     }
 
-    /// 序列化为提交给 Rust `/api/aurabot/rust/api/config` 与 Node `/aurabot/api/save` 的双兼容脱敏补丁 JSON。
+    /// 序列化为提交给纯 Rust 控制面 `/api/aurabot/rust/api/config` 的脱敏补丁 JSON。
     pub fn to_panel_patch_json(&self) -> Value {
         let bot = Self::clean_qq_digits(&self.bot_qq);
         let owner = Self::clean_qq_digits(&self.owner_qq);
@@ -1485,14 +1506,16 @@ pub struct AurabotPersonaView {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AurabotSimulateRequest {
+    pub scene: String,
     pub group_id: String,
+    pub user_id: String,
     pub text: String,
     pub mentioned: bool,
     pub replied_to_bot: bool,
     pub from_owner: bool,
     pub hour: u8,
     pub sample_reply: Option<String>,
-    /// 模拟发送者昵称与头衔（用于前端本地叠加鱼头衔预演提示）。
+    /// 模拟发送者昵称与头衔（交由后端与鱼头衔过滤器实测判定）。
     pub sender_name: String,
     pub sender_title: String,
     pub is_group: bool,
@@ -1595,7 +1618,10 @@ pub enum AurabotStudioAction {
     ConnectGateway,
     StartSnowLuma,
     StopSnowLuma,
+    AttachSnowLuma,
     ReloadModules,
+    TestTts(String),
+    TestSendOwner,
     JumpToWaker,
     ClearRuntimeLogs,
 }
@@ -1643,9 +1669,10 @@ pub struct AurabotStudioState {
     pub log_level: LogLevelFilter,
     pub log_query: String,
 
-    // 离线模拟聊天台状态
+    // 离线模拟聊天台与试听/自测状态
     pub sim_is_group: bool,
     pub sim_group_id: String,
+    pub sim_user_id: String,
     pub sim_sender_name: String,
     pub sim_sender_title: String,
     pub sim_text: String,
@@ -1656,6 +1683,11 @@ pub struct AurabotStudioState {
     pub sim_sample_reply: String,
     pub sim_busy: bool,
     pub sim_result: Option<AurabotSimulateResult>,
+    pub tts_test_text: String,
+    pub tts_test_busy: bool,
+    pub tts_test_result: Option<String>,
+    pub test_send_busy: bool,
+    pub test_send_result: Option<String>,
 
     // 单一真相源落盘路径与最近写盘遥测
     pub config_path: Option<String>,
@@ -1813,6 +1845,7 @@ impl Default for AurabotStudioState {
             log_query: String::new(),
             sim_is_group: true,
             sim_group_id: "100000001".to_string(),
+            sim_user_id: "200000001".to_string(),
             sim_sender_name: "小鱼AI".to_string(),
             sim_sender_title: "鱼".to_string(),
             sim_text: "小鲸你怎么看这件事".to_string(),
@@ -1823,6 +1856,11 @@ impl Default for AurabotStudioState {
             sim_sample_reply: "</p>\n挺有意思的呀<system-reminder>内部提示不可外泄</system-reminder>\n内部备忘\n【目的】维持简洁".to_string(),
             sim_busy: false,
             sim_result: None,
+            tts_test_text: "你好呀，这是 AuraBot 语音试听测试。".to_string(),
+            tts_test_busy: false,
+            tts_test_result: None,
+            test_send_busy: false,
+            test_send_result: None,
             config_path: None,
             data_dir: None,
             last_save_error: None,

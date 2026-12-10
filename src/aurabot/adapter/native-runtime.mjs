@@ -261,7 +261,7 @@ export function createGlobalAurabotToolsAdapter(baseTools, { log = () => {} } = 
 /**
  * QQ 群聊/非主人社交会话严禁暴露的本机执行/文件系统/内核控制工具黑名单（纵深防御第二道硬锁）。
  */
-const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
+export const LOCAL_EXEC_FORBIDDEN_TOOLS = new Set([
   'run_shell', 'write_file', 'edit_file', 'patch_file', 'delete_file',
   'read_file', 'read_file_range', 'list_dir', 'glob', 'glob_files', 'grep', 'grep_files',
   'workspace_status', 'job_start', 'job_output', 'job_kill', 'job_list',
@@ -793,4 +793,338 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       handles.clear();
     },
   };
+}
+
+/**
+ * 构造纯社交安全只读工具视图（纵深防御硬锁）：
+ *   - 永远拒绝 LOCAL_EXEC_FORBIDDEN_TOOLS 中的全部本机执行/文件系统/内核控制工具；
+ *   - 仅暴露 SOCIAL_SAFE_BASE_TOOLS 白名单内的只读 ECHO 记忆检索工具；
+ *   - soul_echo_graph 强制 track=false（零图库写入），所有返回正文经 redactBody 出口脱敏。
+ */
+export function createSocialSafeToolView(baseTools) {
+  const sanitizeOutput = (res) => {
+    if (typeof res === 'string') return redactBody(res);
+    if (res && typeof res === 'object') {
+      const next = { ...res };
+      if (typeof next.content === 'string') next.content = redactBody(next.content);
+      if (typeof next.output === 'string') next.output = redactBody(next.output);
+      return next;
+    }
+    return res;
+  };
+
+  const canExpose = (name) => {
+    const n = String(name || '').trim();
+    if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) return false;
+    return SOCIAL_SAFE_BASE_TOOLS.has(n);
+  };
+
+  return {
+    get tools() {
+      const m = new Map();
+      if (baseTools && baseTools.tools) {
+        for (const [k, v] of baseTools.tools) {
+          if (canExpose(k)) m.set(k, v);
+        }
+      }
+      return m;
+    },
+    specs() {
+      const out = [];
+      if (baseTools && typeof baseTools.specs === 'function') {
+        try {
+          for (const sp of baseTools.specs()) {
+            const name = sp && sp.function && sp.function.name;
+            if (name && canExpose(name)) out.push(sp);
+          }
+          return out;
+        } catch { /* fall through */ }
+      }
+      if (baseTools && baseTools.tools) {
+        for (const [k, t] of baseTools.tools) {
+          if (!canExpose(k)) continue;
+          out.push({
+            type: 'function',
+            function: {
+              name: t.name || k,
+              description: t.description || '',
+              parameters: t.parameters || { type: 'object', properties: {} },
+            },
+          });
+        }
+      }
+      return out;
+    },
+    execute(name, args, ctx) {
+      const n = String(name || '').trim();
+      if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n) || !SOCIAL_SAFE_BASE_TOOLS.has(n)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
+          error: `安全隔离：AuraBot 社交回合禁止调用本机工具 ${n || '(empty)'}`,
+        });
+      }
+      if (!baseTools || typeof baseTools.execute !== 'function') {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_UNAVAILABLE',
+          error: `只读记忆工具不可用：${n}`,
+        });
+      }
+      const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+      if (n === 'soul_echo_graph') safeArgs.track = false;
+      return Promise.resolve(baseTools.execute(n, safeArgs, ctx)).then(sanitizeOutput);
+    },
+  };
+}
+
+function normalizeTurnImages(images) {
+  if (!Array.isArray(images)) return [];
+  const out = [];
+  for (const item of images) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      const s = item.trim();
+      if (!s) continue;
+      if (/^data:([^;]+);base64,(.+)$/i.test(s)) {
+        const m = s.match(/^data:([^;]+);base64,(.+)$/i);
+        out.push({ type: 'image', mediaType: m[1], data: m[2] });
+      } else if (/^https?:\/\//i.test(s)) {
+        out.push({ type: 'image_url', image_url: { url: s } });
+      }
+      continue;
+    }
+    if (typeof item !== 'object') continue;
+    if (item.type === 'image' || item.data || item.base64) {
+      const data = String(item.data || item.base64 || '').trim();
+      if (data) {
+        out.push({
+          type: 'image',
+          data,
+          mediaType: String(item.mediaType || item.mimeType || 'image/png'),
+          ...(item.name ? { name: String(item.name) } : {}),
+        });
+      }
+    } else if (item.type === 'image_url' || item.url || item.image_url) {
+      const u = typeof item.image_url === 'string'
+        ? item.image_url
+        : ((item.image_url && item.image_url.url) || item.url || '');
+      const clean = String(u || '').trim();
+      if (clean) out.push({ type: 'image_url', image_url: { url: clean } });
+    }
+  }
+  return out;
+}
+
+function normalizeTurnUsage(raw) {
+  const u = (raw && typeof raw === 'object') ? raw : {};
+  const promptTokens = Number(u.promptTokens ?? u.inputTokens ?? u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  const completionTokens = Number(u.completionTokens ?? u.outputTokens ?? u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+  const totalTokens = Number(u.totalTokens ?? u.total_tokens ?? (promptTokens + completionTokens)) || (promptTokens + completionTokens);
+  return { promptTokens, completionTokens, totalTokens };
+}
+
+function resolveTurnCallOpts(llm, modelOverride) {
+  const ov = (modelOverride && typeof modelOverride === 'object') ? modelOverride : {};
+  const opts = {};
+  const reqProvider = String(ov.provider || '').trim();
+  const reqModel = String(ov.model || '').trim();
+  const reqEffort = String(ov.reasoningEffort || '').trim();
+
+  if (reqProvider && llm && typeof llm.ready === 'function' && llm.ready(reqProvider)) {
+    opts.provider = reqProvider;
+    if (reqModel) opts.model = reqModel;
+  } else if (reqModel && (!reqProvider || (llm && reqProvider === llm.provider))) {
+    opts.model = reqModel;
+  }
+  if (reqEffort) opts.reasoningEffort = reqEffort;
+  return opts;
+}
+
+function sanitizeChatSessionId(chatKey) {
+  const raw = String(chatKey || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return 'ab-rust-' + (raw || 'default').slice(0, 48);
+}
+
+/**
+ * Pure-Rust AuraBot 内部核心回合回调实现（POST /api/internal/aurabot/turn）：
+ *   1. 优先复用 AgentSoul Core 的 AgentLoop + ECHO v3.0 只读工具 + SocialToolGuard（严格封禁 LOCAL_EXEC_FORBIDDEN_TOOLS）；
+ *   2. 若 AgentLoop 不可用、异常或无文本返回，优雅降级直调 Core LlmClient.chat（自动复用 DPAPI 加密凭据，绝不落明文）；
+ *   3. 统一返回 { ok, reply, model, usage: { promptTokens, completionTokens, totalTokens }, ms }。
+ */
+export async function executeInternalAurabotTurn(payload = {}, {
+  llm = null,
+  loop = null,
+  store = null,
+  tools = null,
+  config = null,
+  log = () => {},
+} = {}) {
+  const t0 = Date.now();
+  const body = (payload && typeof payload === 'object') ? payload : {};
+  const userMessage = String(body.userMessage ?? '').trim();
+  const systemPrompt = String(body.systemPrompt ?? '').trim();
+  const images = normalizeTurnImages(body.images);
+  const history = Array.isArray(body.history) ? body.history : [];
+
+  if (!userMessage && images.length === 0) {
+    return { ok: false, httpStatus: 400, error: 'userMessage 不能为空', ms: Date.now() - t0 };
+  }
+
+  const effectiveLlm = llm || (loop && loop.llm) || null;
+  const callOpts = resolveTurnCallOpts(effectiveLlm, body.modelOverride);
+  const isLlmReady = (() => {
+    if (!effectiveLlm) return false;
+    if (typeof effectiveLlm.ready === 'function') {
+      if (callOpts.provider && effectiveLlm.ready(callOpts.provider)) return true;
+      return Boolean(effectiveLlm.ready());
+    }
+    return typeof effectiveLlm.chat === 'function' || typeof effectiveLlm.chatRetry === 'function';
+  })();
+
+  if (!isLlmReady) {
+    return {
+      ok: false,
+      httpStatus: 503,
+      error: 'Core LLM 未配置或未就绪',
+      ms: Date.now() - t0,
+    };
+  }
+
+  const resolveModelName = () => {
+    try {
+      if (effectiveLlm && typeof effectiveLlm.resolveProfile === 'function') {
+        const p = effectiveLlm.resolveProfile(Object.keys(callOpts).length ? callOpts : undefined);
+        if (p && p.model) return String(p.model);
+      }
+    } catch { /* ignore */ }
+    return String(callOpts.model || (effectiveLlm && effectiveLlm.model) || (config && config.llm && config.llm.model) || 'unknown');
+  };
+
+  const socialTools = createSocialSafeToolView(tools);
+  const chatKey = String(body.chatKey || (body.isGroup ? `group:${body.groupId || 'unknown'}` : `private:${body.userId || 'unknown'}`)).trim();
+  const senderLabel = String(body.senderName || body.userId || '').trim();
+  const formattedUserText = senderLabel && body.isGroup
+    ? `[${senderLabel}] ${userMessage}`
+    : userMessage;
+
+  // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具）
+  const canUseLoop = Boolean(
+    loop
+    && typeof loop.turn === 'function'
+    && store
+    && typeof store.load === 'function'
+    && typeof store.create === 'function'
+    && typeof store.append === 'function'
+  );
+  if (canUseLoop) {
+    try {
+      const sid = sanitizeChatSessionId(chatKey);
+      let loaded = null;
+      try { loaded = store.load(sid); } catch { loaded = null; }
+      if (!loaded) {
+        const cwd = (config && config.workspace) || process.cwd();
+        store.create(cwd, 'aurabot-social', { id: sid });
+      }
+      store.append(sid, FRAME.USER, {
+        text: formattedUserText || '[图片]',
+        source: {
+          kind: 'aurabot-rust',
+          chatKey,
+          isGroup: Boolean(body.isGroup),
+          isOwner: Boolean(body.isOwner),
+          personaId: String(body.personaId || 'default'),
+        },
+      });
+
+      const historySummary = history.length
+        ? '【最近对话历史】\n' + history.slice(-16).map((h) => {
+            if (!h || typeof h !== 'object') return '';
+            const role = h.role === 'assistant' ? '助手' : (h.role === 'system' ? '系统' : '用户');
+            const content = typeof h.content === 'string' ? h.content.trim() : '';
+            return content ? `${role}: ${content}` : '';
+          }).filter(Boolean).join('\n')
+        : '';
+
+      const res = await withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
+        tools: socialTools,
+        maxSteps: 4,
+        systemContext: systemPrompt ? () => systemPrompt : undefined,
+        runtimeContext: historySummary ? () => historySummary : undefined,
+        latestImages: images,
+        llmCall: Object.keys(callOpts).length ? callOpts : undefined,
+        autoCompact: true,
+      }));
+
+      const reply = String((res && res.text) || '').trim();
+      if (reply && !(res && res.error) && !(res && res.aborted)) {
+        return {
+          ok: true,
+          reply,
+          model: resolveModelName(),
+          usage: normalizeTurnUsage(res && res.usage),
+          ms: Date.now() - t0,
+        };
+      }
+    } catch (e) {
+      log('[aurabot-internal-turn] AgentLoop 回合异常，降级直调 Core LlmClient：' + String((e && e.message) || e).slice(0, 180));
+    }
+  }
+
+  // 2) 优雅降级：直接调用 Core LlmClient.chat(systemPrompt + history + userMessage)
+  if (typeof effectiveLlm.chat !== 'function') {
+    return {
+      ok: false,
+      httpStatus: 503,
+      error: 'Core LLM 不支持直接对话接口',
+      ms: Date.now() - t0,
+    };
+  }
+
+  const messages = [];
+  if (systemPrompt) {
+    messages.push({ role: 'system', content: systemPrompt });
+  }
+  for (const h of history.slice(-24)) {
+    if (!h || typeof h !== 'object') continue;
+    const role = (h.role === 'assistant' || h.role === 'system' || h.role === 'user') ? h.role : 'user';
+    const content = h.content;
+    if (typeof content === 'string') {
+      if (content.trim()) messages.push({ role, content });
+    } else if (Array.isArray(content) && content.length > 0) {
+      messages.push({ role, content });
+    }
+  }
+  if (images.length > 0) {
+    const contentBlocks = [];
+    if (formattedUserText) contentBlocks.push({ type: 'text', text: formattedUserText });
+    for (const img of images) contentBlocks.push(img);
+    messages.push({ role: 'user', content: contentBlocks });
+  } else {
+    messages.push({ role: 'user', content: formattedUserText });
+  }
+
+  try {
+    const directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
+      messages,
+      undefined,
+      undefined,
+      Object.keys(callOpts).length ? callOpts : undefined,
+    ));
+    const reply = String((directRes && directRes.text) || '').trim();
+    return {
+      ok: true,
+      reply,
+      model: resolveModelName(),
+      usage: normalizeTurnUsage(directRes && directRes.usage),
+      ms: Date.now() - t0,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      httpStatus: 502,
+      error: redactBody(String((e && e.message) || e)).slice(0, 240),
+      ms: Date.now() - t0,
+    };
+  }
 }

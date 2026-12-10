@@ -74,6 +74,7 @@ import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
 import { isCognitivePath, handleCognitiveHttp } from '../cognitive/cognitive-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
+import { executeInternalAurabotTurn } from '../aurabot/adapter/native-runtime.mjs';
 import {
   listSelectableModels,
   normalizeReasoningEffort,
@@ -740,11 +741,11 @@ const CFG_GROUPS = [
       { key: 'aurabot.enabled', label: '启用内置 Aurabot', type: 'bool', restart: true,
         note: '默认开启（true）；设为 false 可关闭内置 Aurabot，且自动解除事件层投递拦截。' },
       { key: 'aurabot.runtime', label: '运行模式', type: 'string', restart: true,
-        pattern: /^(native|bridge)$/i, patternMessage: '只能是 native 或 bridge',
-        note: 'native = v4 原生全权闭环（推荐）；bridge = 通过控制通道借用 DSH 桥接服务。' },
+        pattern: /^(rust|native|bridge)$/i, patternMessage: '只能是 rust、native 或 bridge',
+        note: 'rust = Pure-Rust 微内核内置引擎（唯一推荐运行时）。' },
       { key: 'aurabot.engine', label: 'AuraBot 引擎实现', type: 'string', restart: true,
-        pattern: /^(auto|rust|node)$/i, patternMessage: '只能是 auto、rust 或 node',
-        note: 'auto = 优先启用 Rust 微内核内置 AuraBot 引擎（rust-v2.5）；rust = 强制 Rust；node = 回退 JS 宿主。' },
+        pattern: /^(auto|rust)$/i, patternMessage: '只能是 auto 或 rust',
+        note: 'rust / auto = 统一使用 Rust 微内核内置 Pure-Rust AuraBot 引擎。' },
     ],
   },
   {
@@ -1607,10 +1608,8 @@ const PAGE_OF = {
   //   所以那一版不是「脚本永远 404」，是能跑的。开发者 23:30 报「自带界面丢了」指的就是这一行。
   //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
   //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
-  // ★ v2.6.1 双端统一：/aurabot 默认直达与 Rust 桌面端一致的统一 AuraBot 原生工坊（直连单一真相源 /api/aurabot/rust/*），
-  //   不再回退旧版 Node React 面板导致两套配置互打；旧版面板保留在 /aurabot-legacy 仅供排查兼容。
+  // ★ 纯 Rust AuraBot 统一控制面：/aurabot 直达统一工坊，/aurabot-legacy 已退役并 302 跳转至 /aurabot。
   '/aurabot': 'aurabot.html',
-  '/aurabot-legacy': 'aurabot-panel.html',
         '/echo': 'echo.html',
         '/waker': 'waker.html',
         '/vital': 'vital.html',
@@ -1631,6 +1630,10 @@ const PAGE_OF = {
       }
       if (isGetOrHead && (p === '/params' || p === '/params.html')) {
         res.writeHead(302, { Location: '/settings' });
+        return res.end();
+      }
+      if (isGetOrHead && (p === '/aurabot-legacy' || p === '/aurabot-legacy/')) {
+        res.writeHead(302, { Location: '/aurabot' });
         return res.end();
       }
       if (isGetOrHead && PAGE_OF[p]) {
@@ -2767,6 +2770,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleAurabotQqConnectApi(req, res, p, {
           config,
           configPath: (qqConnectDeps && qqConnectDeps.configPath) || path.join(appRoot(), 'config.json'),
+          kernel,
           eventsIngress: currentEventsIngress(),
           ...(qqConnectDeps || {}),
         });
@@ -3924,6 +3928,28 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             : '自定义供应商已落盘，重启后生效',
         });
         });
+      }
+
+      // —— Pure-Rust AuraBot 内部核心回合回调（POST /api/internal/aurabot/turn，仅回环 + x-soul-token）——
+      if (p === '/api/internal/aurabot/turn') {
+        if (req.method !== 'POST') {
+          return json(res, 405, { ok: false, error: '只支持 POST /api/internal/aurabot/turn' });
+        }
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, error: '只接受本机回环调用' });
+        }
+        const turnBody = await readBody(req);
+        const turnRes = await executeInternalAurabotTurn(turnBody, {
+          llm: llm || (loop && loop.llm) || null,
+          loop,
+          store,
+          tools,
+          config,
+          log: (m) => { if (!config || !config.quiet) console.log('  ' + m); },
+        });
+        const statusCode = Number(turnRes && turnRes.httpStatus) || (turnRes && turnRes.ok ? 200 : 500);
+        const { httpStatus: _ignoredStatus, ...outPayload } = turnRes || { ok: false, error: 'internal-turn-failed' };
+        return json(res, statusCode, outPayload);
       }
 
       // —— v2.5 Wave 5：Rust 微内核原生 AuraBot 引擎透传代理（/api/aurabot/rust/*）——

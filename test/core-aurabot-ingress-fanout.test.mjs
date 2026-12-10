@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createOneBotIngress } from '../src/events/ingress-onebot.mjs'
-import { createCoreIngressReceiver } from '../src/aurabot/adapter/core-ingress.mjs'
 
 test('one Core WebSocket fans an inbound event to Aurabot before the separate ledger allow-list', async () => {
   let socket
@@ -48,22 +47,4 @@ test('Aurabot module mutations do not alter the append-only Core event payload',
   assert.equal(appended[0].payload.message[0].data.text, 'fixture original')
   assert.equal(ingress.counters.aurabotForwarded, 1)
   ingress.stop()
-})
-
-test('Aurabot Core ingress receiver checks bot identity, forwards eventId metadata and deduplicates in memory', () => {
-  const accepted = []
-  const receive = createCoreIngressReceiver({ getSelfId: () => 'bot-test', onEvent: (ev, meta) => accepted.push({ ev, meta }) })
-  const event = { post_type: 'message', self_id: 'bot-test', user_id: 'sender-test', message_id: 42 }
-  assert.equal(receive(event, { eventId: 'ev_0123456789abcdef' }), true)
-  assert.equal(receive(event, { eventId: 'ev_0123456789abcdef' }), false)
-  assert.equal(receive({ ...event, self_id: 'other-bot' }, { eventId: 'ev_fedcba9876543210' }), false)
-  assert.equal(accepted.length, 1)
-  assert.equal(accepted[0].meta.eventId, 'ev_0123456789abcdef')
-})
-
-test('Aurabot receiver never processes self-sent message frames', () => {
-  const accepted = []
-  const receive = createCoreIngressReceiver({ getSelfId: () => 'bot-test', onEvent: (ev) => accepted.push(ev) })
-  assert.equal(receive({ post_type: 'message', self_id: 'bot-test', user_id: 'bot-test', message_id: 43 }, { eventId: 'ev_self' }), false)
-  assert.equal(accepted.length, 0)
 })

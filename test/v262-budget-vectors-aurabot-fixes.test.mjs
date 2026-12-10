@@ -38,8 +38,6 @@ import { putWindowVectors } from '../src/db/echo-windows.mjs';
 import { searchWindowVectors } from '../src/db/echo-window-search.mjs';
 import { inspectTieredStorageHealth } from '../src/db/tiered-storage.mjs';
 
-import { createAurabotCtx } from '../src/aurabot/adapter/ctx.mjs';
-import { canStartOneBot, canAutoStartSnowLuma } from '../src/aurabot/src/host.js';
 import {
   probeQqGateway,
   connectQqOneClick,
@@ -560,27 +558,10 @@ test('Task 2B & 2C: partially-tiered stale vectors.sqlite safely falls back to v
 });
 
 // ============================================================================
-// 任务 3：AuraBot SnowLuma 受控自启门禁 + qq-connect autoStartSnowluma + 热同步重连
+// 任务 3：Pure-Rust Kernel SnowLuma 探诊 + qq-connect autoStartSnowluma + 热同步重连
 // ============================================================================
 
-test('Task 3A: canAutoStartSnowLuma allows controlled startup even when onebotConnect=false, and blocks readonly/managedTemp/AURABOT_NO_CONNECT=1', () => {
-  const normalAdapter = createAurabotCtx({ onebotConnect: false, snowlumaAutoStart: true, managedTemp: false });
-  assert.equal(canStartOneBot(normalAdapter.ctx, {}), false, 'onebotConnect=false 时仍由 Core 独占 OneBot WS');
-  assert.equal(canAutoStartSnowLuma(normalAdapter.ctx, {}), true, '正常启动允许受控拉起 SnowLuma');
-  assert.equal(canAutoStartSnowLuma(normalAdapter.ctx, { AGENT_SOUL_READONLY: '1' }), false, '只读模式严禁拉起 SnowLuma');
-  assert.equal(canAutoStartSnowLuma(normalAdapter.ctx, { AURABOT_NO_CONNECT: '1' }), false, 'AURABOT_NO_CONNECT=1 严禁拉起 SnowLuma');
-  normalAdapter.ctx.dispose();
-
-  const tempAdapter = createAurabotCtx({ onebotConnect: false, snowlumaAutoStart: true, managedTemp: true });
-  assert.equal(canAutoStartSnowLuma(tempAdapter.ctx, {}), false, 'managedTemp 严禁拉起 SnowLuma');
-  tempAdapter.ctx.dispose();
-
-  const blockedAdapter = createAurabotCtx({ onebotConnect: false, snowlumaAutoStart: false });
-  assert.equal(canAutoStartSnowLuma(blockedAdapter.ctx, {}), false);
-  blockedAdapter.ctx.dispose();
-});
-
-test('Task 3B: probeQqGateway reports snowlumaStatus and connectQqOneClick({ autoStartSnowluma: true }) starts SnowLuma then connects', async () => {
+test('Task 3B: probeQqGateway queries Rust kernel snowluma/status and connectQqOneClick({ autoStartSnowluma: true }) triggers snowluma/start then connects', async () => {
   const dir = makeTmpDir('as-v262-qq-autostart-');
   const slDir = path.join(dir, 'snowluma-bin');
   fs.mkdirSync(slDir, { recursive: true });
@@ -608,24 +589,26 @@ test('Task 3B: probeQqGateway reports snowlumaStatus and connectQqOneClick({ aut
   };
   const tcpProbeImpl = async () => (gatewayStarted ? { reachable: true, latencyMs: 1, error: null } : { reachable: false, latencyMs: 1, error: 'ECONNREFUSED' });
 
-  const mockAurabot = {
-    getConfig: () => ({ enabled: true, gateway: 'snowluma', snowluma: { dir: slDir, autoStart: true } }),
-    snowluma: {
-      detect: () => ({ installed: true, dir: slDir, version: '1.15.0' }),
-      running: async () => gatewayStarted,
-      start: async () => {
+  const mockKernel = {
+    isReady: () => true,
+    aurabotApi: async (method, subPath) => {
+      if (method === 'GET' && subPath === 'snowluma/status') {
+        return { ok: true, installed: true, dir: slDir, version: '1.15.0', running: gatewayStarted };
+      }
+      if (method === 'POST' && subPath === 'snowluma/start') {
         startCalled++;
         setTimeout(() => { gatewayStarted = true; }, 40);
-        return { ok: true, message: 'SnowLuma started' };
-      },
+        return { ok: true, message: 'SnowLuma started via Rust kernel' };
+      }
+      return { ok: false };
     },
   };
 
   try {
-    // 1. 启动前探诊：精准返回 installed_not_running + start_snowluma
+    // 1. 启动前探诊：通过 Rust Kernel snowluma/status 精准返回 installed_not_running + start_snowluma
     const preProbe = await probeQqGateway({
       config: {},
-      aurabot: mockAurabot,
+      kernel: mockKernel,
       httpUrl: mockHttp.url,
       wsUrl: mockWs.wsUrl,
       probeSnowLuma: false,
@@ -636,7 +619,7 @@ test('Task 3B: probeQqGateway reports snowlumaStatus and connectQqOneClick({ aut
     assert.equal(preProbe.snowlumaStatus, 'installed_not_running');
     assert.equal(preProbe.nextAction, 'start_snowluma');
 
-    // 2. 未安装场景：精准返回 not_installed
+    // 2. 未安装场景（无 kernel 回退本地 dir 检查）：精准返回 not_installed
     const notInstProbe = await probeQqGateway({
       config: {},
       aurabotConfig: { gateway: 'snowluma', snowluma: { dir: path.join(dir, 'missing-dir') } },
@@ -648,14 +631,14 @@ test('Task 3B: probeQqGateway reports snowlumaStatus and connectQqOneClick({ aut
     });
     assert.equal(notInstProbe.snowlumaStatus, 'not_installed');
 
-    // 3. 一键打通 + autoStartSnowluma: true → 自动先调 snowluma.start()，等网关就绪后完成 4 步打通
+    // 3. 一键打通 + autoStartSnowluma: true → 自动经 Rust Kernel 调 POST snowluma/start，等网关就绪后完成打通
     let reloadedOutbox = 0;
     let reloadedIngress = 0;
     const liveCfg = { events: {}, aurabot: { enabled: true } };
     const conn = await connectQqOneClick({
       config: liveCfg,
       configPath: cfgPath,
-      aurabot: mockAurabot,
+      kernel: mockKernel,
       options: {
         httpUrl: mockHttp.url,
         wsUrl: mockWs.wsUrl,
@@ -669,7 +652,7 @@ test('Task 3B: probeQqGateway reports snowlumaStatus and connectQqOneClick({ aut
       fetchImpl,
       tcpProbeImpl,
     });
-    assert.equal(startCalled, 1, '应自动调用一次 aurabot.snowluma.start()');
+    assert.equal(startCalled, 1, '应自动通过 Rust Kernel 调用一次 snowluma/start');
     assert.equal(conn.ok, true);
     assert.equal(conn.connected, true);
     assert.equal(conn.snowlumaStatus, 'ready');

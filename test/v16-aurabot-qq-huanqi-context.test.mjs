@@ -286,7 +286,8 @@ test('2. QQ 一键打通连接：原子更新 config.json + 热重连 + 只读�
     assert.equal(saved.events.egress.onebot.httpUrl, httpMock.url);
     assert.equal(saved.events.egress.onebot.tokenEnv, 'TEST_ONEBOT_TOKEN_ENV');
     assert.equal(saved.aurabot.enabled, true);
-    assert.equal(saved.aurabot.runtime, 'native');
+    assert.equal(saved.aurabot.runtime, 'rust');
+    assert.equal(saved.aurabot.engine, 'rust');
 
     assert.equal(outboxReloaded.httpUrl, httpMock.url);
     assert.equal(ingressReloaded.wsUrl, wsMock.wsUrl);

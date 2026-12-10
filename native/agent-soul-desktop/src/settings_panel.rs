@@ -419,7 +419,7 @@ impl Default for SoulMechanismsDraft {
             hmm_enabled: true,
             hmm_milestone_delta_threshold: 0.35,
             ledger_enabled: true,
-            aurabot_engine: "native".to_string(),
+            aurabot_engine: "rust".to_string(),
             show_adv_huanqi: false,
             show_adv_degradation: false,
             show_adv_autonomy: false,
@@ -662,7 +662,10 @@ impl SoulMechanismsDraft {
                     }
                     "aurabot.engine" => {
                         if let Some(s) = f.value.as_str() {
-                            self.aurabot_engine = s.to_string();
+                            self.aurabot_engine = match s.trim().to_ascii_lowercase().as_str() {
+                                "auto" => "auto".to_string(),
+                                _ => "rust".to_string(),
+                            };
                         }
                     }
                     _ => {}
@@ -736,9 +739,11 @@ impl SoulMechanismsDraft {
             json!(r2(self.hmm_milestone_delta_threshold)),
         );
         all.insert("ledger.enabled".into(), json!(self.ledger_enabled));
-        if !self.aurabot_engine.trim().is_empty() {
-            all.insert("aurabot.engine".into(), json!(self.aurabot_engine.trim()));
-        }
+        let normalized_engine = match self.aurabot_engine.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto",
+            _ => "rust",
+        };
+        all.insert("aurabot.engine".into(), json!(normalized_engine));
 
         if self.baseline.is_empty() {
             return all;
@@ -5313,7 +5318,10 @@ fn render_soul_mechanisms_tab(
                     .size(crate::theme::scaled_px(type_scale::CAPTION))
                     .color(tp.text_secondary),
             );
-            for (eng, lbl) in [("native", "原生 Rust 引擎 (native)"), ("legacy", "兼容脚本引擎 (legacy)")] {
+            for (eng, lbl) in [
+                ("rust", "纯 Rust 原生引擎 (推荐)"),
+                ("auto", "自动 (Rust 优先)"),
+            ] {
                 if mini_chip(
                     ui,
                     lbl,

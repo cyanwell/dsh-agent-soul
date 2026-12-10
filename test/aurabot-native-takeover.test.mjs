@@ -14,7 +14,6 @@ import {
   createNativeSessionController,
   createNativeAttachments,
 } from '../src/aurabot/adapter/native-runtime.mjs';
-import { createBridgeSessionController } from '../src/aurabot/adapter/bridge-session-controller.mjs';
 
 test('native WorkspaceRegistry persists workspaces, sessions and archiveSession without DSH', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-native-ws-'));
@@ -167,45 +166,6 @@ test('native SessionController executes Aurabot tools, context and per-chat mode
   }
 });
 
-test('Aurabot 记忆模块：记忆召回作为 ephemeral 块放在交给她的内容最前面', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-memory-hint-'));
-  const prevDataDir = process.env.AURABOT_DATA_DIR;
-  process.env.AURABOT_DATA_DIR = dir;
-  try {
-    const { default: memoryModule } = await import('../src/aurabot/src/modules/memory/index.js');
-    const hooks = {};
-    const noop = () => {};
-    const memory = memoryModule.setup({
-      core: { hub: null, http: { query: () => ({}), body: async () => ({}) } },
-      dsh: {},
-      config: () => ({ memory: { enabled: true, recallCount: 6 } }),
-      log: { info: noop, warn: noop, error: noop, debug: noop },
-      context: noop,
-      on: (name, fn) => { hooks[name] = fn; },
-      every: noop,
-      tool: noop,
-      route: noop,
-    });
-    assert.ok(memory.add({ text: '小明喜欢吃辣', about: '10001', importance: 0.8 }).id);
-    memory.add({ text: '小红上周说过想去海边', importance: 0.5 });
-    const chat = { kind: 'private', userId: '10001', chatId: 'qq:10001' };
-    const out = hooks.prompt([{ type: 'text', text: '小明喜欢吃辣吗' }], { chat, queryText: '小明喜欢吃辣吗' });
-    assert.equal(out.length, 2);
-    assert.equal(out[0].type, 'text');
-    assert.equal(out[0].ephemeral, true, '记忆召回标成 ephemeral（原生接管会把它分流进包尾）');
-    assert.match(out[0].text, /你记得这些事/);
-    assert.match(out[0].text, /小明喜欢吃辣/);
-    assert.deepEqual(out[1], { type: 'text', text: '小明喜欢吃辣吗' }, '人说的话原样，不带标记');
-    // 没想起什么 / 后台会话：内容原样返回
-    const none = [{ type: 'text', text: '今天天气' }];
-    assert.equal(hooks.prompt(none, { chat: { kind: 'system', chatId: 'system:x' }, queryText: '小明' }), none);
-  } finally {
-    if (prevDataDir === undefined) delete process.env.AURABOT_DATA_DIR;
-    else process.env.AURABOT_DATA_DIR = prevDataDir;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test('native SessionController：ephemeral 记忆召回进包尾（每步都带），不并进用户消息、不落盘；插话自带的召回进之后各步的包尾；下一回合不残留', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ab-native-ephemeral-'));
   try {
@@ -277,26 +237,4 @@ test('native SessionController：ephemeral 记忆召回进包尾（每步都带�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('bridge 模式：ephemeral 标记不跨进程交给 DSH，块照旧是一块普通文字', async () => {
-  const execCalls = [];
-  const control = {
-    whoHas: () => [{ id: 'host-1', host: 'fake-host' }],
-    exec: async (_hostId, cap, action, args) => {
-      execCalls.push({ cap, action, args });
-      if (action === 'attach') return { handleId: 'h-' + args.sessionId, session: { id: args.sessionId } };
-      return { delivered: true, sessionId: args.sessionId };
-    },
-    subscribe: () => () => {},
-  };
-  const ctrl = createBridgeSessionController(control, { revalidateMs: 60000 });
-  const { agent } = await ctrl.attach('s1');
-  await agent.followup({ content: [{ type: 'text', text: '（你记得这些事：x）', ephemeral: true }, { type: 'text', text: '在吗' }] });
-  await agent.steer({ content: [{ type: 'text', text: '（你记得这些事：y）', ephemeral: true }, { type: 'text', text: '还有' }] });
-  const sent = execCalls.filter((c) => c.action === 'followup' || c.action === 'steer').map((c) => c.args.content);
-  assert.deepEqual(sent, [
-    [{ type: 'text', text: '（你记得这些事：x）' }, { type: 'text', text: '在吗' }],
-    [{ type: 'text', text: '（你记得这些事：y）' }, { type: 'text', text: '还有' }],
-  ]);
 });

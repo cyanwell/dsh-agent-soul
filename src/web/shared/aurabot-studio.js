@@ -321,7 +321,12 @@ function normalizeConfigView(raw) {
       model: String((c.model && c.model.model) || ''),
       baseUrl: String((c.model && c.model.baseUrl) || ''),
       reasoningEffort: String((c.model && c.model.reasoningEffort) || 'low'),
-      vision: String((c.model && c.model.vision) || 'auto'),
+      vision: (() => {
+        const rawV = String((c.model && c.model.vision) || 'auto').toLowerCase();
+        if (rawV === 'off') return 'off';
+        if (rawV === 'on' || rawV === 'native' || rawV === 'slot') return 'on';
+        return 'auto';
+      })(),
     },
     visionModel: {
       provider: String((c.visionModel && c.visionModel.provider) || ''),
@@ -329,15 +334,25 @@ function normalizeConfigView(raw) {
       baseUrl: String((c.visionModel && c.visionModel.baseUrl) || ''),
     },
     compactionThreshold: Number(c.compactionThreshold ?? 0.8),
-    deepseekOffpeakSaver: Boolean(c.deepseekOffpeakSaver),
+    cost: {
+      offPeak: Boolean((c.cost && c.cost.offPeak !== undefined) ? c.cost.offPeak : c.deepseekOffpeakSaver),
+    },
     voice: {
       enabled: c.voice ? c.voice.enabled !== false : true,
-      engine: String((c.voice && c.voice.engine) || 'auto'),
+      engine: (() => {
+        const rawE = String((c.voice && c.voice.engine) || 'auto').toLowerCase();
+        return rawE === 'breezeblue' ? 'breeze' : rawE;
+      })(),
       voice: String((c.voice && c.voice.voice) || 'zh-CN-XiaoyiNeural'),
       rate: String((c.voice && c.voice.rate) || '+0%'),
       pitch: String((c.voice && c.voice.pitch) || '+0Hz'),
       asr: c.voice ? c.voice.asr !== false : true,
       autoChance: Number((c.voice && c.voice.autoChance) ?? 0.15),
+      breezeMode: String((c.voice && c.voice.breezeMode) || ''),
+      breezeUrl: String((c.voice && c.voice.breezeUrl) || ''),
+      breezeVoiceId: String((c.voice && c.voice.breezeVoiceId) || ''),
+      breezeVoiceIdEn: String((c.voice && c.voice.breezeVoiceIdEn) || ''),
+      breezeVoiceIdJa: String((c.voice && c.voice.breezeVoiceIdJa) || ''),
     },
     imageGen: {
       enabled: Boolean(c.imageGen && c.imageGen.enabled),
@@ -361,7 +376,11 @@ function normalizeConfigView(raw) {
       windowStart: String((c.diary && c.diary.windowStart) || '10:00'),
       windowEnd: String((c.diary && c.diary.windowEnd) || '23:30'),
       attachImage: c.diary ? c.diary.attachImage !== false : true,
-      qzoneSocialEnabled: c.diary ? c.diary.qzoneSocialEnabled !== false : true,
+    },
+    qzoneSocial: {
+      enabled: (c.qzoneSocial && c.qzoneSocial.enabled !== undefined)
+        ? Boolean(c.qzoneSocial.enabled)
+        : (c.diary && c.diary.qzoneSocialEnabled !== undefined ? Boolean(c.diary.qzoneSocialEnabled) : true),
     },
     speakUp: {
       enabled: c.speakUp ? c.speakUp.enabled !== false : true,
@@ -375,7 +394,10 @@ function normalizeConfigView(raw) {
       halfLifeHours: Number((c.mood && c.mood.halfLifeHours) ?? 3.0),
     },
     outboundPolicy: {
-      tier: String((c.outboundPolicy && c.outboundPolicy.tier) || 'pass'),
+      tier: (() => {
+        const t = String((c.outboundPolicy && c.outboundPolicy.tier) || 'pass').toLowerCase();
+        return (t === 'gate' || t === 'broker' || t === 'pass') ? t : 'pass';
+      })(),
       activePolicy: String((c.outboundPolicy && c.outboundPolicy.activePolicy) || 'auto'),
     },
     bili: {
@@ -429,8 +451,11 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     baseConfig: normalizeConfigView({}),
     draft: normalizeConfigView({}),
     personas: [],
+    selectedPersonaId: '',
     selectedPersona: '',
     personaContent: '',
+    ttsTesting: false,
+    ttsTestResult: null,
     usage: null,
     logs: [],
     logFilter: 'all',
@@ -579,18 +604,22 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       const list = Array.isArray(perRes.personas) ? perRes.personas : (Array.isArray(perRes.items) ? perRes.items : []);
       state.personas = list;
       if (!state.selectedPersona && list.length) {
-        const first = list[0];
+        const curId = state.draft && state.draft.persona && state.draft.persona.current;
+        const first = (curId && list.find((p) => String(p.id || '') === curId || String(p.name || '') === curId)) || list[0];
+        state.selectedPersonaId = String(first.id || first.name || 'default');
         state.selectedPersona = String(first.name || first.id || 'default');
-        state.personaContent = String(first.content || first.prompt || first.text || '');
+        state.personaContent = String(first.body ?? first.content ?? first.prompt ?? first.text ?? '');
       }
     }
     if (usageRes && usageRes.ok !== false) {
       state.usage = usageRes;
     }
     if (logsRes && logsRes.ok !== false) {
-      const items = Array.isArray(logsRes.runtimeLogs)
-        ? logsRes.runtimeLogs
-        : (Array.isArray(logsRes.logs) ? logsRes.logs : (Array.isArray(logsRes.items) ? logsRes.items : []));
+      const items = Array.isArray(logsRes.entries)
+        ? logsRes.entries
+        : (Array.isArray(logsRes.runtimeLogs)
+          ? logsRes.runtimeLogs
+          : (Array.isArray(logsRes.logs) ? logsRes.logs : (Array.isArray(logsRes.items) ? logsRes.items : [])));
       state.logs = items;
     }
 
@@ -693,8 +722,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       detected = cleanQqDigits((p2 && (p2.uin || p2.userId || p2.user_id)) || '');
     }
     if (!detected) {
-      const panelSt = await apiGet('/aurabot/api/state', { timeoutMs: 4000 }).catch(() => null);
-      detected = cleanQqDigits(panelSt && panelSt.onebot && panelSt.onebot.login && panelSt.onebot.login.uin);
+      const rustSt = await apiGet('/api/aurabot/rust/status', { timeoutMs: 4000 }).catch(() => null);
+      detected = cleanQqDigits((rustSt && (rustSt.botQq || rustSt.botQQ || (rustSt.onebot && rustSt.onebot.login && rustSt.onebot.login.uin))) || '');
     }
     if (detected.length >= 5 && detected.length <= 11) {
       state.draft.botQQ = detected;
@@ -710,9 +739,9 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
   async function restartSnowluma() {
     setNotice('正在重启 SnowLuma 网关，请稍候…', 'warn');
-    await apiPost('/aurabot/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
+    await apiPost('/api/aurabot/rust/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
     await new Promise((r) => setTimeout(r, 900));
-    await triggerSnowlumaAction(true);
+    await triggerSnowlumaAction('start');
     setTimeout(() => runProbe(true), 1800);
   }
 
@@ -778,7 +807,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   }
 
   async function saveGroupPolicy() {
-    const res = await apiPost('/api/aurabot/rust/api/groups/policy', state.draft.group, { timeoutMs: 10000 });
+    const res = await apiPost('/api/aurabot/rust/api/groups/policy', { policy: state.draft.group }, { timeoutMs: 10000 });
     if (!res || res.ok === false) {
       const errMsg = (res && res.error) || '群聊策略保存失败';
       setNotice(`群聊策略保存失败（草稿已保留）：${errMsg}`, 'bad');
@@ -805,15 +834,32 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     toast('头衔防护规则已保存', 'ok');
   }
 
+  function derivePersonaId(name, selectedId) {
+    const foundByName = state.personas.find((p) => String(p.name || p.id || '') === name || String(p.id || '') === name);
+    if (foundByName && foundByName.id) return String(foundByName.id);
+    if (selectedId && state.personas.some((p) => String(p.id || '') === selectedId && String(p.name || p.id || '') === name)) {
+      return selectedId;
+    }
+    const slug = String(name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return slug || 'custom-persona';
+  }
+
   async function savePersona() {
     const name = String(state.selectedPersona || '').trim();
     if (!name) {
       toast('请先输入或选择人格名称', 'warn');
       return;
     }
+    const id = derivePersonaId(name, state.selectedPersonaId);
     const res = await apiPost('/api/aurabot/rust/api/personas', {
+      id,
       name,
-      content: state.personaContent,
+      tags: [],
+      body: state.personaContent,
       activate: true,
     }, { timeoutMs: 10000 });
     if (!res || res.ok === false) {
@@ -822,10 +868,51 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       toast(errMsg, 'bad');
       return;
     }
-    state.draft.persona.current = name;
-    setNotice(`✓ 人格卡「${name}」已保存并激活`, 'ok');
+    state.selectedPersonaId = id;
+    state.draft.persona.current = id;
+    setNotice(`✓ 人格卡「${name}」(${id}) 已保存并激活`, 'ok');
     toast(`人格卡「${name}」已保存`, 'ok');
     await loadAll(true);
+  }
+
+  async function testVoiceTts() {
+    if (state.ttsTesting) return;
+    state.ttsTesting = true;
+    state.ttsTestResult = null;
+    render();
+    try {
+      const v = state.draft.voice || {};
+      const res = await apiPost('/api/aurabot/rust/api/tts/test', {
+        text: '你好，我是 AuraBot 语音试听测试。',
+        engine: v.engine || 'auto',
+        voice: v.voice || '',
+        rate: v.rate || '+0%',
+        pitch: v.pitch || '+0Hz',
+        breezeMode: v.breezeMode || '',
+        breezeUrl: v.breezeUrl || '',
+        breezeVoiceId: v.breezeVoiceId || '',
+        breezeVoiceIdEn: v.breezeVoiceIdEn || '',
+        breezeVoiceIdJa: v.breezeVoiceIdJa || '',
+      }, { timeoutMs: 20000 });
+      state.ttsTestResult = res;
+      if (!res || res.ok === false) {
+        const msg = (res && (res.error || res.message)) || 'TTS 试听测试失败';
+        setNotice(`语音试听失败：${msg}`, 'bad');
+        toast(msg, 'bad', 3600);
+      } else {
+        const msg = res.message || `TTS 试听成功（引擎：${res.engine || v.engine || 'auto'}）`;
+        setNotice(`✓ ${msg}`, 'ok');
+        toast('语音试听测试通过', 'ok');
+      }
+    } catch (err) {
+      const msg = err.message || String(err);
+      state.ttsTestResult = { ok: false, error: msg };
+      setNotice(`语音试听请求异常：${msg}`, 'bad');
+      toast(msg, 'bad');
+    } finally {
+      state.ttsTesting = false;
+      render();
+    }
   }
 
   async function runSimulate() {
@@ -857,18 +944,25 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     await loadAll(true);
   }
 
-  async function triggerSnowlumaAction(start) {
-    const actionPath = start ? '/aurabot/api/snowluma/start' : '/aurabot/api/snowluma/stop';
-    setNotice(start ? '正在启动 SnowLuma 网关…' : '正在停止 SnowLuma 网关…', 'info');
+  async function triggerSnowlumaAction(actionOrStart) {
+    const action = actionOrStart === true ? 'start' : (actionOrStart === false ? 'stop' : String(actionOrStart || 'start'));
+    const actionPath = `/api/aurabot/rust/api/snowluma/${action}`;
+    const labelMap = {
+      start: ['正在启动 SnowLuma 网关…', '启动 SnowLuma 失败', 'SnowLuma 网关已触发启动'],
+      stop: ['正在停止 SnowLuma 网关…', '停止 SnowLuma 失败', 'SnowLuma 网关已停止'],
+      attach: ['正在附着本机 SnowLuma / QQ 进程…', '附着 SnowLuma 失败', '已触发 SnowLuma 附着检测'],
+    };
+    const [pendingMsg, failFallback, okFallback] = labelMap[action] || labelMap.start;
+    setNotice(pendingMsg, 'info');
     try {
       const res = await apiPost(actionPath, {}, { timeoutMs: 18000 });
       if (!res || res.ok === false) {
-        const errMsg = (res && (res.error || res.message)) || (start ? '启动 SnowLuma 失败' : '停止 SnowLuma 失败');
+        const errMsg = (res && (res.error || res.message)) || failFallback;
         setNotice(errMsg, 'bad');
         toast(errMsg, 'bad', 3800);
         return;
       }
-      const okMsg = res.message || (start ? 'SnowLuma 网关已触发启动' : 'SnowLuma 网关已停止');
+      const okMsg = res.message || okFallback;
       setNotice(`✓ ${okMsg}`, 'ok');
       toast(okMsg, 'ok', 3000);
       await loadAll(true);
@@ -896,7 +990,10 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     if (state.status && Number.isFinite(Number(state.status.recentErrorCount))) {
       return Number(state.status.recentErrorCount);
     }
-    return state.logs.filter((l) => String(l.level || '').toLowerCase() === 'error').length;
+    return state.logs.filter((l) => {
+      if (typeof l === 'string') return /\bERROR\b|\[ERR/i.test(l);
+      return String((l && l.level) || '').toLowerCase().includes('err');
+    }).length;
   }
 
   function renderSnowlumaGuideBanner() {
@@ -1224,6 +1321,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               ${!slRunning
                 ? '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-start" style="border-color:var(--status-warn-border);color:var(--status-warn)">▶ 启动 SnowLuma 网关</button>'
                 : '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-stop">停止 SnowLuma</button>'}
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-attach">附着已有 SnowLuma</button>
               <a class="as-btn as-btn-sm as-btn-ghost" href="${escapeHtml(webui)}" target="_blank" rel="noopener noreferrer">打开 SnowLuma WebUI (127.0.0.1:${port}) ↗</a>
               <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '一键重新探诊'}</button>
               ${onNavigateQqConnect ? '<button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="goto-qq">前往 QQ 一键打通 →</button>' : '<a class="as-btn as-btn-sm as-btn-primary" href="/events#qq-connect">前往 QQ 一键打通 →</a>'}
@@ -1406,7 +1504,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             <div class="as-field">
               <label class="as-label">识图模式 (model.vision)</label>
               <select class="as-select" data-bind="model.vision">
-                ${['auto', 'native', 'slot', 'off'].map((v) => `<option value="${v}"${d.model.vision === v ? ' selected' : ''}>${v}</option>`).join('')}
+                ${['auto', 'on', 'off'].map((v) => `<option value="${v}"${d.model.vision === v ? ' selected' : ''}>${v}</option>`).join('')}
               </select>
             </div>
             <div class="as-field">
@@ -1419,12 +1517,15 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             </div>
           </div>
           <div class="ab-chk-grid" style="margin-top:8px">
-            <label class="ab-chk"><input type="checkbox" data-bind="deepseekOffpeakSaver" data-type="bool"${d.deepseekOffpeakSaver ? ' checked' : ''}> DeepSeek 谷时省钱策略</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="cost.offPeak" data-type="bool"${d.cost.offPeak ? ' checked' : ''}> DeepSeek 谷时省钱策略 (cost.offPeak)</label>
           </div>
         </div>
 
         <div class="as-card">
-          <div class="as-card-header"><h3 class="as-card-title">语音合成 (TTS) 与 ASR</h3></div>
+          <div class="as-card-header">
+            <h3 class="as-card-title">语音合成 (TTS) 与 ASR</h3>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="tts-test"${state.ttsTesting ? ' disabled' : ''}>${state.ttsTesting ? '试听合成中…' : '试听测试'}</button>
+          </div>
           <div class="ab-chk-grid">
             <label class="ab-chk"><input type="checkbox" data-bind="voice.enabled" data-type="bool"${d.voice.enabled ? ' checked' : ''}> 启用语音表达</label>
             <label class="ab-chk"><input type="checkbox" data-bind="voice.asr" data-type="bool"${d.voice.asr ? ' checked' : ''}> 启用收到语音自动转文字 (ASR)</label>
@@ -1433,7 +1534,18 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             <div class="as-field">
               <label class="as-label">TTS 引擎</label>
               <select class="as-select" data-bind="voice.engine">
-                ${['auto', 'edge', 'breezeblue', 'cosyvoice', 'gptsovits', 'minimax', 'fish', 'volcano'].map((eg) => `<option value="${eg}"${d.voice.engine === eg ? ' selected' : ''}>${eg}</option>`).join('')}
+                ${[
+                  ['auto', 'auto'],
+                  ['edge', 'edge'],
+                  ['breeze', 'Breeze (BreezeBlue)'],
+                  ['windows', 'windows'],
+                  ['http', 'http'],
+                  ['cosyvoice', 'cosyvoice'],
+                  ['gptsovits', 'gptsovits'],
+                  ['minimax', 'minimax'],
+                  ['fish', 'fish'],
+                  ['volcano', 'volcano'],
+                ].map(([val, lbl]) => `<option value="${val}"${d.voice.engine === val ? ' selected' : ''}>${escapeHtml(lbl)}</option>`).join('')}
               </select>
             </div>
             <div class="as-field">
@@ -1447,7 +1559,28 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
                 <input class="as-input as-mono" data-bind="voice.pitch" value="${escapeHtml(d.voice.pitch)}" placeholder="+0Hz">
               </div>
             </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 模式 (voice.breezeMode)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeMode" value="${escapeHtml(d.voice.breezeMode)}" placeholder="cloud / local">
+            </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 地址 (voice.breezeUrl)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeUrl" value="${escapeHtml(d.voice.breezeUrl)}" placeholder="可选自定义 Breeze 接口 URL">
+            </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 主音色 ID (voice.breezeVoiceId)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeVoiceId" value="${escapeHtml(d.voice.breezeVoiceId)}" placeholder="中文默认音色 ID">
+            </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 英文音色 ID (voice.breezeVoiceIdEn)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeVoiceIdEn" value="${escapeHtml(d.voice.breezeVoiceIdEn)}" placeholder="可选英文音色 ID">
+            </div>
+            <div class="as-field">
+              <label class="as-label">Breeze 日文音色 ID (voice.breezeVoiceIdJa)</label>
+              <input class="as-input as-mono" data-bind="voice.breezeVoiceIdJa" value="${escapeHtml(d.voice.breezeVoiceIdJa)}" placeholder="可选日文音色 ID">
+            </div>
           </div>
+          ${state.ttsTestResult ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)">${escapeHtml(JSON.stringify(state.ttsTestResult, null, 2))}</pre>` : ''}
         </div>
 
         <div class="as-card">
@@ -1475,7 +1608,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           <div class="ab-chk-grid">
             <label class="ab-chk"><input type="checkbox" data-bind="diary.enabled" data-type="bool"${d.diary.enabled ? ' checked' : ''}> 启用空间日记</label>
             <label class="ab-chk"><input type="checkbox" data-bind="diary.attachImage" data-type="bool"${d.diary.attachImage ? ' checked' : ''}> 自动配图</label>
-            <label class="ab-chk"><input type="checkbox" data-bind="diary.qzoneSocialEnabled" data-type="bool"${d.diary.qzoneSocialEnabled ? ' checked' : ''}> 启用空间好友动态互动</label>
+            <label class="ab-chk"><input type="checkbox" data-bind="qzoneSocial.enabled" data-type="bool"${d.qzoneSocial.enabled ? ' checked' : ''}> 启用空间好友动态互动 (qzoneSocial.enabled)</label>
           </div>
           <div class="ab-form-grid" style="margin-top:8px">
             <div class="as-field"><label class="as-label">每日发帖次数</label><input class="as-input" type="number" data-bind="diary.timesPerDay" data-type="int" value="${d.diary.timesPerDay}"></div>
@@ -1497,7 +1630,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             <div class="as-field">
               <label class="as-label">出站宪章档位 (outboundPolicy.tier)</label>
               <select class="as-select" data-bind="outboundPolicy.tier">
-                ${['pass', 'audit', 'hold', 'block'].map((t) => `<option value="${t}"${d.outboundPolicy.tier === t ? ' selected' : ''}>${t}</option>`).join('')}
+                ${['pass', 'gate', 'broker'].map((t) => `<option value="${t}"${d.outboundPolicy.tier === t ? ' selected' : ''}>${t}</option>`).join('')}
               </select>
             </div>
           </div>
@@ -1566,7 +1699,9 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     // group === 'ops'
     const filteredLogs = state.logs.filter((item) => {
       if (state.logFilter === 'all') return true;
-      const lv = String(item.level || '').toLowerCase();
+      const lv = typeof item === 'string'
+        ? (/\bERROR\b|\[ERR/i.test(item) ? 'error' : (/\bWARN\b|\[WARN/i.test(item) ? 'warn' : 'info'))
+        : String((item && item.level) || '').toLowerCase();
       if (state.logFilter === 'error') return lv.includes('err');
       if (state.logFilter === 'warn') return lv.includes('warn');
       return !lv.includes('err') && !lv.includes('warn');
@@ -1589,10 +1724,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
         <div class="ab-log-box">
           ${filteredLogs.length
             ? filteredLogs.map((l) => {
-                const lv = String(l.level || 'info').toLowerCase();
+                if (typeof l === 'string') {
+                  const cls = /\bERROR\b|\[ERR/i.test(l) ? 'error' : (/\bWARN\b|\[WARN/i.test(l) ? 'warn' : 'info');
+                  return `<div class="ab-log-row ${cls}">${escapeHtml(l)}</div>`;
+                }
+                const lv = String((l && l.level) || 'info').toLowerCase();
                 const cls = lv.includes('err') ? 'error' : (lv.includes('warn') ? 'warn' : 'info');
-                const ts = l.ts ? String(l.ts).replace('T', ' ').slice(0, 19) : '';
-                return `<div class="ab-log-row ${cls}">[${escapeHtml(ts)}][${escapeHtml(String(l.level || 'INFO').toUpperCase())}]${l.module ? `[${escapeHtml(l.module)}]` : ''} ${escapeHtml(l.message || JSON.stringify(l))}</div>`;
+                const ts = l && l.ts ? String(l.ts).replace('T', ' ').slice(0, 19) : '';
+                return `<div class="ab-log-row ${cls}">[${escapeHtml(ts)}][${escapeHtml(String((l && l.level) || 'INFO').toUpperCase())}]${l && l.module ? `[${escapeHtml(l.module)}]` : ''} ${escapeHtml((l && l.message) || JSON.stringify(l))}</div>`;
               }).join('')
             : '<div class="as-empty" style="padding:18px">当前筛选级别下暂无运行日志。</div>'}
         </div>
@@ -1623,7 +1762,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     const st = state.status || {};
     const d = state.draft;
     const isRust = String(st.engine || '').toLowerCase().startsWith('rust');
-    const online = Boolean(st.online);
+    const online = isGatewayConnected();
     const errCount = countErrors();
 
     container.innerHTML = `
@@ -1845,9 +1984,13 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     } else if (act === 'clear-logs') {
       clearLogs();
     } else if (act === 'snowluma-start') {
-      triggerSnowlumaAction(true);
+      triggerSnowlumaAction('start');
     } else if (act === 'snowluma-stop') {
-      triggerSnowlumaAction(false);
+      triggerSnowlumaAction('stop');
+    } else if (act === 'snowluma-attach') {
+      triggerSnowlumaAction('attach');
+    } else if (act === 'tts-test') {
+      testVoiceTts();
     } else if (act === 'backup') {
       triggerBackup();
     }
@@ -1868,7 +2011,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       const selName = target.value;
       state.selectedPersona = selName;
       const found = state.personas.find((p) => String(p.name || p.id) === selName);
-      state.personaContent = found ? String(found.content || found.prompt || found.text || '') : '';
+      state.selectedPersonaId = found ? String(found.id || found.name || selName) : '';
+      state.personaContent = found ? String(found.body ?? found.content ?? found.prompt ?? found.text ?? '') : '';
       render();
       return;
     }

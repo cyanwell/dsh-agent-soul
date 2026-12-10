@@ -1,7 +1,7 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    AnswerQuestionResponse, AurabotActionResponse, AurabotLogsResponse,
-    AurabotPanelStateResponse, AurabotStatusResponse, AutonomyResponse, AvatarsListResponse,
+    AnswerQuestionResponse, AurabotActionResponse, AurabotStatusResponse, AutonomyResponse,
+    AvatarsListResponse,
     CleanupResponse, ConfigSaveResponse, ConfigViewResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
@@ -360,9 +360,6 @@ pub enum ApiExtEvent {
         result: Result<WakerDecideResponse, String>,
     },
     AurabotStatus(Result<AurabotStatusResponse, String>),
-    AurabotPanelState(Result<AurabotPanelStateResponse, String>),
-    AurabotSaved(Result<AurabotPanelStateResponse, String>),
-    AurabotLogs(Result<AurabotLogsResponse, String>),
     AurabotAction {
         action: String,
         result: Result<AurabotActionResponse, String>,
@@ -548,6 +545,9 @@ pub enum ApiExtEvent {
     AurabotRustLogs(Result<Value, String>),
     AurabotRustUsage(Result<Value, String>),
     AurabotRustBackup(Result<Value, String>),
+    AurabotRustStickers(Result<Value, String>),
+    AurabotRustModules(Result<Value, String>),
+    AurabotRustTtsTest(Result<Value, String>),
 
     // ── 14. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
     GithubStatus(Result<Value, String>),
@@ -2098,96 +2098,7 @@ impl ApiHub {
         });
     }
 
-    /// 读取完整 Aurabot Native 控制面板状态（`GET /aurabot/api/state`）。
-    #[allow(dead_code)]
-    pub fn fetch_aurabot_panel_state(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<AurabotPanelStateResponse>(
-                &cfg,
-                Method::GET,
-                "/aurabot/api/state",
-                None,
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotPanelState(res));
-        });
-    }
-
-    /// 保存 Aurabot Native 面板热配置补丁（`POST /aurabot/api/save`）。
-    #[allow(dead_code)]
-    pub fn save_aurabot_config(&self, patch: Value) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body_bytes = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<AurabotPanelStateResponse>(
-                &cfg,
-                Method::POST,
-                "/aurabot/api/save",
-                Some(body_bytes),
-                Duration::from_secs(10),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotSaved(res));
-        });
-    }
-
-    /// 拉取 Aurabot Native 最近运行日志（`GET /aurabot/api/logs?limit=N`）。
-    #[allow(dead_code)]
-    pub fn fetch_aurabot_logs(&self, limit: usize) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let lim = limit.clamp(10, 200);
-        self.rt.spawn(async move {
-            let path = format!("/aurabot/api/logs?limit={lim}");
-            let res = request_json_lenient::<AurabotLogsResponse>(
-                &cfg,
-                Method::GET,
-                &path,
-                None,
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotLogs(res));
-        });
-    }
-
-    /// 切换 Aurabot 当前活跃人格（`POST /aurabot/api/persona/use`）。
-    #[allow(dead_code)]
-    pub fn use_aurabot_persona(&self, persona_id: String) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body_bytes = serde_json::to_vec(&serde_json::json!({ "id": persona_id }))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<AurabotActionResponse>(
-                &cfg,
-                Method::POST,
-                "/aurabot/api/persona/use",
-                Some(body_bytes),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::AurabotAction {
-                    action: "persona_use".to_string(),
-                    result: res,
-                },
-            );
-        });
-    }
-
-    /// 热重载全部或指定 Aurabot 扩展模块（`POST /aurabot/api/modules/reload`）。
-    #[allow(dead_code)]
+    /// 热重载全部或指定 AuraBot 模块（纯 Rust 控制面：`POST /api/aurabot/rust/api/modules/reload`）。
     pub fn reload_aurabot_module(&self, module_id: Option<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -2199,7 +2110,7 @@ impl ApiHub {
             let res = request_json_lenient::<AurabotActionResponse>(
                 &cfg,
                 Method::POST,
-                "/aurabot/api/modules/reload",
+                "/api/aurabot/rust/api/modules/reload",
                 Some(body_bytes),
                 Duration::from_secs(12),
             )
@@ -2215,22 +2126,23 @@ impl ApiHub {
         });
     }
 
-    /// 启动或停止 SnowLuma 网关（`POST /aurabot/api/snowluma/start|stop`）。
-    #[allow(dead_code)]
-    pub fn aurabot_snowluma_action(&self, start: bool) {
+    /// 启动、停止或附着注入 SnowLuma 网关（纯 Rust 控制面：`POST /api/aurabot/rust/api/snowluma/{start|stop|attach}`）。
+    pub fn aurabot_snowluma_action(&self, action: &str) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let normalized = match action.trim().to_ascii_lowercase().as_str() {
+            "stop" => "stop",
+            "attach" => "attach",
+            _ => "start",
+        };
+        let path = format!("/api/aurabot/rust/api/snowluma/{normalized}");
+        let action_tag = format!("snowluma_{normalized}");
         self.rt.spawn(async move {
-            let path = if start {
-                "/aurabot/api/snowluma/start"
-            } else {
-                "/aurabot/api/snowluma/stop"
-            };
             let res = request_json_lenient::<AurabotActionResponse>(
                 &cfg,
                 Method::POST,
-                path,
+                &path,
                 Some(b"{}".to_vec()),
                 Duration::from_secs(12),
             )
@@ -2239,25 +2151,34 @@ impl ApiHub {
                 &tx_ext,
                 &repaint,
                 ApiExtEvent::AurabotAction {
-                    action: if start { "snowluma_start" } else { "snowluma_stop" }.to_string(),
+                    action: action_tag,
                     result: res,
                 },
             );
         });
     }
 
-    /// 触发 Aurabot 自测发送（`POST /aurabot/api/test-send`）。
-    #[allow(dead_code)]
-    pub fn aurabot_test_send(&self) {
+    /// 触发 AuraBot 自测发送（纯 Rust 控制面：`POST /api/aurabot/rust/api/test-send`）。
+    pub fn aurabot_test_send(&self, target_qq: Option<String>, text: Option<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
+        let mut obj = serde_json::Map::new();
+        if let Some(qq) = target_qq.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            obj.insert("targetQq".to_string(), Value::String(qq.clone()));
+            obj.insert("userId".to_string(), Value::String(qq));
+        }
+        if let Some(msg) = text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            obj.insert("text".to_string(), Value::String(msg.clone()));
+            obj.insert("message".to_string(), Value::String(msg));
+        }
+        let body_bytes = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
             let res = request_json_lenient::<AurabotActionResponse>(
                 &cfg,
                 Method::POST,
-                "/aurabot/api/test-send",
-                Some(b"{}".to_vec()),
+                "/api/aurabot/rust/api/test-send",
+                Some(body_bytes),
                 Duration::from_secs(10),
             )
             .await;
@@ -2310,8 +2231,8 @@ impl ApiHub {
         });
     }
 
-    /// 保存脱敏 AuraBot 配置补丁（单一权威写盘通道：`POST /api/aurabot/rust/api/config`）。
-    /// 严禁在 Rust 返回 4xx/5xx 写盘或校验失败时静默回退去覆盖 Node；仅当服务端明确返回 `available == false` 时才兼容回退。
+    /// 保存脱敏 AuraBot 配置补丁（唯一纯 Rust 权威写盘通道：`POST /api/aurabot/rust/api/config`）。
+    /// 任何 4xx/5xx 校验或写盘失败原样透传，绝不静默吞错或回退遗留节点。
     /// 安全铁律：绝不在日志或错误消息中打印 patch 原文。
     pub fn save_aurabot_rust_config(&self, patch: Value) {
         let cfg = Arc::clone(&self.cfg);
@@ -2319,40 +2240,14 @@ impl ApiHub {
         let repaint = Arc::clone(&self.repaint_ctx);
         let body = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
         self.rt.spawn(async move {
-            let primary = request_json_lenient::<Value>(
+            let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
                 "/api/aurabot/rust/api/config",
-                Some(body.clone()),
+                Some(body),
                 Duration::from_secs(8),
             )
             .await;
-
-            // 仅当 Rust 微内核明确尚未就绪（available == false）时才允许回退到 Node；
-            // 任何 400 校验失败或 500 写盘失败必须原样透传，绝不静默吞错或触发二次写入。
-            let engine_unavailable = matches!(
-                &primary,
-                Ok(v) if v.get("available").and_then(Value::as_bool) == Some(false)
-            );
-
-            let res = if engine_unavailable {
-                let fb = request_json_lenient::<Value>(
-                    &cfg,
-                    Method::POST,
-                    "/aurabot/api/save",
-                    Some(body),
-                    Duration::from_secs(8),
-                )
-                .await;
-                if fb.is_ok() {
-                    fb
-                } else {
-                    primary
-                }
-            } else {
-                primary
-            };
-
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
         });
     }
@@ -2529,6 +2424,62 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustBackup(res));
+        });
+    }
+
+    /// 拉取纯 Rust 表情包索引列表（`GET /api/aurabot/rust/api/stickers`）。
+    pub fn fetch_aurabot_stickers(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/stickers",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustStickers(res));
+        });
+    }
+
+    /// 拉取纯 Rust 模块清单与启停状态（`GET /api/aurabot/rust/api/modules`）。
+    pub fn fetch_aurabot_modules(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/modules",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustModules(res));
+        });
+    }
+
+    /// 触发纯 Rust TTS 语音合成试听测试（`POST /api/aurabot/rust/api/tts/test`）。
+    pub fn test_aurabot_tts(&self, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/tts/test",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustTtsTest(res));
         });
     }
 

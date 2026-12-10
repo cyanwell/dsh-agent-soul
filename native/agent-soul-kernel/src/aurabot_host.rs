@@ -1,44 +1,263 @@
-//! AgentSoul v2.5 Wave 5 Phase 1.5 —— AuraBot 纯 Rust 核心库在微内核中的宿主挂载层。
+//! AgentSoul v2.5 Wave 2 —— Pure-Rust AuraBot 在微内核中的活体运行宿主层。
 //!
 //! 职责：
-//! - 从 `<dataDir>/aurabot/config.json` 加载并归一化 `AurabotConfig`；
-//! - 在 `<dataDir>/aurabot/aurabot.db` 初始化 `rusqlite` 轻量持久化账本；
-//! - 组装 `AurabotApiState` 供 `/aurabot/api/*` 与 `/kernel/aurabot/api/*` 共享；
-//! - 严格落实默认安全启动：仅当 `enabled == true`、显式开启 Rust 直连模式且未设置 `AURABOT_NO_CONNECT=1` 时，
-//!   才拉起后台 RFC 6455 WS 维护协程，绝不抢占 Core 既有 OneBot 连接。
+//! - 从 `<aurabotDir>/config.json` 加载并归一化 `AurabotConfig`，初始化 SQLite 账本与全部持久化 Store；
+//! - 默认当 `cfg.enabled == true` 且存在合法 WS URL（未显式禁用 `rustDirectWs=false` / `AURABOT_RUST_DIRECT_WS=0` / `AURABOT_NO_CONNECT=1`）时，
+//!   自动拉起 Pure-Rust RFC 6455 WebSocket 维护协程并支持配置热重载无缝重连；
+//! - 动态刷新 `OneBotClient`（供 `TitleFilter`、命令回复与出站网关共享，杜绝启动快照陈旧）；
+//! - 承接全链路入站管线：60s `message_id` 去重 → SQLite 留痕 → 忽略自发 → 斜杠命令（主人关机直通）→
+//!   白名单/静音门禁 → 群头衔双冷却过滤 → 群策略状态机 → `ChatHub` 防抖合桶；
+//! - 驱动后台 400ms Turn Flush + Core `/api/internal/aurabot/turn` 推理 + 富媒体出站 + 10s Outbox 补发；
+//! - 为 Desktop 与 Web UI 提供完整字段对齐的 `/kernel/aurabot/status` 与 `/kernel/health` 状态面。
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_soul_aurabot::chat::hub::ChatHub;
-use agent_soul_aurabot::chat::title_filter::TitleFilter;
+use agent_soul_aurabot::chat::access::{check_allowed, is_owner};
+use agent_soul_aurabot::chat::commands::{
+    execute_command, parse_command, CommandAction, CommandExecContext, MuteStore,
+};
+use agent_soul_aurabot::chat::group_policy::{
+    decide_group_reply, policy_for, topic_relevance, GroupReplyInput, GroupReplyMode,
+};
+use agent_soul_aurabot::chat::hub::{BufferedMessage, ChatHub, ChatKind, ChatTarget, OutboxGateway};
+use agent_soul_aurabot::chat::inbound::{
+    parse_onebot_event, to_onebot_event, InboundEvent, ParsedMessage, PokeEvent,
+};
+use agent_soul_aurabot::chat::outbound_guard::{
+    OutboundCause, OutboundPolicyGovernor, OutboundTier,
+};
+use agent_soul_aurabot::chat::title_filter::{TitleFilter, TitleLookup};
+use agent_soul_aurabot::companion::{ImageGenClient, MemoryFileEntry, MoodStore};
 use agent_soul_aurabot::config::AurabotConfig;
 use agent_soul_aurabot::http_api::AurabotApiState;
-use agent_soul_aurabot::onebot::OneBotClient;
+use agent_soul_aurabot::media::GroupDrawCooldownGuard;
+use agent_soul_aurabot::onebot::{
+    now_millis, GroupMemberInfo, LocalOutboxQueue, OneBotClient, OneBotSegment,
+    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ITEMS,
+};
 use agent_soul_aurabot::persona::PersonaStore;
+use agent_soul_aurabot::snowluma::{check_webui, detect_install};
 use agent_soul_aurabot::storage::AurabotStorage;
 use agent_soul_aurabot::ws_rfc6455::{
     ReconnectPolicy, WsAuthMode, WsClient, WsClientOptions, WsMessage,
 };
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+
+use crate::aurabot_turn::{
+    flush_outbox, run_draw_command_job, spawn_background_loops, OneBotOutboxGateway,
+};
+use crate::turbo_proxy::DEFAULT_SOUL_URL;
 
 pub const AURABOT_RUST_ENGINE_VERSION: &str = "rust-v2.5";
+const DEDUP_WINDOW_MS: u64 = 60_000;
+const DEDUP_MAX_ENTRIES: usize = 4096;
+const MAX_CONCURRENT_TURNS: usize = 8;
+
+/// 支持热重载动态刷新的 `OneBotClient` 包装器，同时实现 `TitleLookup` 供 `TitleFilter` 实时复用最新端点。
+pub struct DynamicOneBotClient {
+    inner: RwLock<OneBotClient>,
+}
+
+impl DynamicOneBotClient {
+    pub fn from_config(cfg: &AurabotConfig) -> Self {
+        Self {
+            inner: RwLock::new(build_onebot_client(cfg)),
+        }
+    }
+
+    pub fn current(&self) -> OneBotClient {
+        self.inner.read().clone()
+    }
+
+    pub fn refresh(&self, cfg: &AurabotConfig) {
+        *self.inner.write() = build_onebot_client(cfg);
+    }
+}
+
+fn build_onebot_client(cfg: &AurabotConfig) -> OneBotClient {
+    OneBotClient::new(
+        cfg.effective_http_url(),
+        cfg.effective_ws_url(),
+        cfg.effective_http_token(),
+        cfg.effective_ws_token(),
+    )
+    .with_timeout(Duration::from_millis(cfg.onebot.timeout_ms.clamp(1_000, 120_000)))
+}
+
+impl TitleLookup for DynamicOneBotClient {
+    fn fetch_title<'a>(
+        &'a self,
+        group_id: u64,
+        user_id: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        let client = self.current();
+        Box::pin(async move {
+            let info = client
+                .get_group_member_info(group_id, user_id, true)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(info.title)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LoginState {
+    pub logged_in: bool,
+    pub user_id: String,
+    pub nickname: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsState {
+    Standby,
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
+impl WsState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Standby => "standby",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+/// 60 秒窗口的 `message_id` 去重器。
+#[derive(Default)]
+pub struct MessageDeduplicator {
+    seen: HashMap<i64, u64>,
+}
+
+impl MessageDeduplicator {
+    /// 若 `message_id` 在 60 秒窗口内已见过返回 `true`（重复应丢弃），否则登记并返回 `false`。
+    pub fn check_and_insert(&mut self, msg_id: i64, now_ms: u64) -> bool {
+        if msg_id == 0 {
+            return false;
+        }
+        if self.seen.len() >= DEDUP_MAX_ENTRIES {
+            self.seen
+                .retain(|_, &mut ts| now_ms.saturating_sub(ts) < DEDUP_WINDOW_MS);
+            if self.seen.len() >= DEDUP_MAX_ENTRIES {
+                self.seen.clear();
+            }
+        }
+        if let Some(&prev_ts) = self.seen.get(&msg_id) {
+            if now_ms.saturating_sub(prev_ts) < DEDUP_WINDOW_MS {
+                return true;
+            }
+        }
+        self.seen.insert(msg_id, now_ms);
+        false
+    }
+}
+
+/// 每群活跃时间戳追踪器（服务 `GroupReplyInput` 的突发防刷屏、冷却与活跃门槛）。
+#[derive(Default)]
+pub struct GroupActivityTracker {
+    recent_by_group: SyncMutex<HashMap<String, VecDeque<u64>>>,
+    interject_by_group: SyncMutex<HashMap<String, VecDeque<u64>>>,
+    bot_reply_by_group: SyncMutex<HashMap<String, VecDeque<u64>>>,
+}
+
+impl GroupActivityTracker {
+    fn push_ts(map: &SyncMutex<HashMap<String, VecDeque<u64>>>, gid: &str, ts: u64, cap: usize) {
+        let mut guard = map.lock();
+        let q = guard.entry(gid.to_string()).or_default();
+        q.push_back(ts);
+        while q.len() > cap {
+            q.pop_front();
+        }
+    }
+
+    fn snapshot_vec(map: &SyncMutex<HashMap<String, VecDeque<u64>>>, gid: &str) -> Vec<u64> {
+        map.lock()
+            .get(gid)
+            .map(|q| q.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn record_group_msg(&self, gid: &str, ts: u64) {
+        Self::push_ts(&self.recent_by_group, gid, ts, 200);
+    }
+
+    pub fn record_interject(&self, gid: &str, ts: u64) {
+        Self::push_ts(&self.interject_by_group, gid, ts, 100);
+    }
+
+    pub fn record_bot_reply(&self, gid: &str, ts: u64) {
+        Self::push_ts(&self.bot_reply_by_group, gid, ts, 100);
+    }
+
+    pub fn recent_times(&self, gid: &str) -> Vec<u64> {
+        Self::snapshot_vec(&self.recent_by_group, gid)
+    }
+
+    pub fn interject_times(&self, gid: &str) -> Vec<u64> {
+        Self::snapshot_vec(&self.interject_by_group, gid)
+    }
+
+    pub fn bot_reply_times(&self, gid: &str) -> Vec<u64> {
+        Self::snapshot_vec(&self.bot_reply_by_group, gid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WsConnectSpec {
+    should_connect: bool,
+    ws_url: String,
+    http_url: String,
+    ws_token: String,
+    http_token: String,
+}
 
 #[derive(Clone)]
 pub struct AurabotRuntimeState {
     pub api_state: Arc<AurabotApiState>,
     pub config_path: PathBuf,
     pub db_path: PathBuf,
+    pub kernel_data_dir: PathBuf,
+    pub aurabot_dir: PathBuf,
+    pub core_url: Arc<RwLock<String>>,
+    pub onebot: Arc<DynamicOneBotClient>,
+    pub outbox: Arc<AsyncMutex<LocalOutboxQueue>>,
+    pub outbound_policy: Arc<SyncMutex<OutboundPolicyGovernor>>,
+    pub mutes: Arc<MuteStore>,
+    pub draw_cooldown: Arc<GroupDrawCooldownGuard>,
+    pub image_gen: Arc<ImageGenClient>,
+    pub dedup: Arc<SyncMutex<MessageDeduplicator>>,
+    pub group_activity: Arc<GroupActivityTracker>,
+    pub group_members_cache: Arc<SyncMutex<HashMap<String, (u64, Vec<GroupMemberInfo>)>>>,
+    pub chat_locks: Arc<SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    pub turn_semaphore: Arc<Semaphore>,
+    pub active_sessions: Arc<SyncMutex<HashSet<String>>>,
     pub ws_online: Arc<AtomicBool>,
     pub ws_worker_active: Arc<AtomicBool>,
+    pub ws_state: Arc<RwLock<WsState>>,
+    pub login_info: Arc<RwLock<LoginState>>,
+    pub snowluma_webui_reachable: Arc<AtomicBool>,
+    pub received_today: Arc<AtomicU64>,
+    pub sent_today: Arc<AtomicU64>,
+    reload_tx: watch::Sender<u64>,
+    rand_counter: Arc<AtomicU64>,
 }
 
 impl AurabotRuntimeState {
     /// 解析 AuraBot 唯一真相数据目录：
-    /// 1. 优先读取由 Core 透传或用户显式设置的 `AURABOT_DATA_DIR`（与 Node AuraBot `src/aurabot/src/core/store.js` 完全统一）；
+    /// 1. 优先读取 `AURABOT_DATA_DIR`；
     /// 2. 否则回退到 `<dataDir>/aurabot`。
     pub fn resolve_aurabot_base_dir(data_dir: &Path) -> PathBuf {
         if let Ok(raw) = std::env::var("AURABOT_DATA_DIR") {
@@ -50,15 +269,32 @@ impl AurabotRuntimeState {
         data_dir.join("aurabot")
     }
 
-    /// 基于微内核 `data_dir` 初始化 AuraBot 状态：
-    /// - 配置文件：`<aurabotDir>/config.json`
-    /// - SQLite 账本：`<aurabotDir>/aurabot.db`
-    /// - 人设目录：`<aurabotDir>/personas`
+    pub fn resolve_core_url(explicit: Option<&str>) -> String {
+        if let Some(u) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return u.trim_end_matches('/').to_string();
+        }
+        for key in ["AGENT_SOUL_CORE_URL", "SOUL_URL"] {
+            if let Ok(v) = std::env::var(key) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return t.trim_end_matches('/').to_string();
+                }
+            }
+        }
+        DEFAULT_SOUL_URL.to_string()
+    }
+
     pub fn init(data_dir: &Path) -> Self {
+        Self::init_with_core_url(data_dir, None)
+    }
+
+    pub fn init_with_core_url(data_dir: &Path, core_url: Option<&str>) -> Self {
         let base = Self::resolve_aurabot_base_dir(data_dir);
         let config_path = base.join("config.json");
         let db_path = base.join("aurabot.db");
         let personas_dir = base.join("personas");
+        let outbox_file = base.join("outbox.json");
+        let mutes_file = base.join("mutes.json");
 
         let mut boot_warnings: Vec<(&'static str, &'static str, &'static str, String, Option<String>)> =
             Vec::new();
@@ -112,15 +348,21 @@ impl AurabotRuntimeState {
             ));
         }
 
-        let onebot = Arc::new(OneBotClient::new(
-            eff_http.clone(),
-            eff_ws.clone(),
-            cfg.effective_http_token(),
-            cfg.effective_ws_token(),
-        ));
-        let title_filter = Arc::new(TitleFilter::new(onebot));
+        let onebot = Arc::new(DynamicOneBotClient::from_config(&cfg));
+        let title_filter = Arc::new(TitleFilter::new(onebot.clone()));
         let hub = Arc::new(ChatHub::new(200));
         let personas = Arc::new(PersonaStore::new(personas_dir));
+        let outbox_queue = LocalOutboxQueue::persistent(
+            outbox_file,
+            DEFAULT_OUTBOX_MAX_ITEMS,
+            DEFAULT_OUTBOX_MAX_BYTES,
+        );
+        let initial_tier = match cfg.outbound_policy.tier.trim().to_ascii_lowercase().as_str() {
+            "gate" => OutboundTier::Gate,
+            "broker" => OutboundTier::Broker,
+            _ => OutboundTier::Pass,
+        };
+        let outbound_policy = OutboundPolicyGovernor::new(initial_tier, &cfg.owner_qq, 50);
 
         let boot_summary = format!(
             "AuraBot 原生宿主已初始化（gateway={}, enabled={}, dryRun={}, http={}, ws={}）",
@@ -139,21 +381,88 @@ impl AurabotRuntimeState {
             api_state.log_event(lvl, module, code, &msg, detail.as_deref());
         }
 
+        let (reload_tx, _reload_rx) = watch::channel(0u64);
+
         Self {
             api_state,
             config_path,
             db_path,
+            kernel_data_dir: data_dir.to_path_buf(),
+            aurabot_dir: base,
+            core_url: Arc::new(RwLock::new(Self::resolve_core_url(core_url))),
+            onebot,
+            outbox: Arc::new(AsyncMutex::new(outbox_queue)),
+            outbound_policy: Arc::new(SyncMutex::new(outbound_policy)),
+            mutes: Arc::new(MuteStore::open(mutes_file)),
+            draw_cooldown: Arc::new(GroupDrawCooldownGuard::new()),
+            image_gen: Arc::new(ImageGenClient::new()),
+            dedup: Arc::new(SyncMutex::new(MessageDeduplicator::default())),
+            group_activity: Arc::new(GroupActivityTracker::default()),
+            group_members_cache: Arc::new(SyncMutex::new(HashMap::new())),
+            chat_locks: Arc::new(SyncMutex::new(HashMap::new())),
+            turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
+            active_sessions: Arc::new(SyncMutex::new(HashSet::new())),
             ws_online: Arc::new(AtomicBool::new(false)),
             ws_worker_active: Arc::new(AtomicBool::new(false)),
+            ws_state: Arc::new(RwLock::new(WsState::Standby)),
+            login_info: Arc::new(RwLock::new(LoginState::default())),
+            snowluma_webui_reachable: Arc::new(AtomicBool::new(false)),
+            received_today: Arc::new(AtomicU64::new(0)),
+            sent_today: Arc::new(AtomicU64::new(0)),
+            reload_tx,
+            rand_counter: Arc::new(AtomicU64::new(1)),
         }
     }
 
-    /// 安全直连门禁（纯函数便于测试）：
-    /// 1. 环境变量 `AURABOT_NO_CONNECT=1/true/yes` 时一律禁止直连；
-    /// 2. 必须 `cfg.enabled == true`；
-    /// 3. 必须显式启用 Rust 直连模式（`rust_direct_ws_env == true` 或 `cfg.extra["rustDirectWs"] == true`），
-    ///    默认不抢占 Core 既有 OneBot WS；
-    /// 4. 必须存在非空有效 WS URL。
+    #[allow(dead_code)]
+    pub fn set_core_url(&self, url: impl Into<String>) {
+        let u = url.into().trim().trim_end_matches('/').to_string();
+        if !u.is_empty() {
+            *self.core_url.write() = u;
+        }
+    }
+
+    pub fn chat_lock_for(&self, chat_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.chat_locks.lock();
+        map.entry(chat_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    pub fn touch_active_session(&self, chat_id: &str) {
+        if !chat_id.trim().is_empty() {
+            self.active_sessions.lock().insert(chat_id.to_string());
+        }
+    }
+
+    pub fn clear_active_session(&self, chat_id: &str) {
+        self.active_sessions.lock().remove(chat_id);
+    }
+
+    pub fn effective_bot_qq(&self, cfg: &AurabotConfig) -> String {
+        if !cfg.bot_qq.trim().is_empty() {
+            return cfg.bot_qq.trim().to_string();
+        }
+        let login = self.login_info.read();
+        if !login.user_id.trim().is_empty() {
+            return login.user_id.trim().to_string();
+        }
+        String::new()
+    }
+
+    /// 配置变更或重载后立刻调用：动态刷新 `OneBotClient` 并唤醒 WS 监督协程做热重连/切待命。
+    pub fn notify_config_changed(&self) {
+        let cfg = self.api_state.config.read().clone();
+        self.onebot.refresh(&cfg);
+        let next_gen = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next_gen);
+    }
+
+    /// 自动连接门禁（纯函数便于测试）：
+    /// 1. `AURABOT_NO_CONNECT=1/true/yes/on` 时一律禁止直连；
+    /// 2. `cfg.enabled == false` 时进入待命不连；
+    /// 3. 默认直连！仅当显式关闭 `cfg.extra["rustDirectWs"] == false` 或 `AURABOT_RUST_DIRECT_WS=0/false/no/off` 时禁止；
+    /// 4. 必须存在非空有效 `ws://` 或 `wss://` URL。
     pub fn should_auto_connect_ws(
         cfg: &AurabotConfig,
         no_connect_env: Option<&str>,
@@ -165,57 +474,75 @@ impl AurabotRuntimeState {
         if !cfg.enabled {
             return false;
         }
-        let cfg_direct = cfg
+        if cfg
             .extra
             .get("rustDirectWs")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let direct_enabled = cfg_direct || is_truthy_flag(rust_direct_ws_env);
-        if !direct_enabled {
+            == Some(false)
+        {
+            return false;
+        }
+        if is_falsy_flag(rust_direct_ws_env) {
             return false;
         }
         let ws_url = cfg.effective_ws_url();
         ws_url.starts_with("ws://") || ws_url.starts_with("wss://")
     }
 
-    /// 仅当通过安全直连门禁时，才拉起后台 RFC 6455 WS 维护协程；否则零副作用待命。
-    pub fn spawn_ws_worker_if_enabled(&self, mut shutdown_rx: watch::Receiver<bool>) -> bool {
+    fn current_ws_spec(&self) -> WsConnectSpec {
         let cfg = self.api_state.config.read().clone();
         let no_connect = std::env::var("AURABOT_NO_CONNECT").ok();
         let direct_env = std::env::var("AURABOT_RUST_DIRECT_WS").ok();
-        if !Self::should_auto_connect_ws(&cfg, no_connect.as_deref(), direct_env.as_deref()) {
-            let reason = if is_truthy_flag(no_connect.as_deref()) {
-                "AURABOT_NO_CONNECT=1"
-            } else if !cfg.enabled {
-                "config.enabled=false"
-            } else if cfg.effective_ws_url().is_empty() {
-                "effective_ws_url 为空"
-            } else {
-                "未显式开启 rustDirectWs（默认交由 Core 维护 OneBot WS）"
-            };
-            self.api_state.log_event(
-                "info",
-                "gateway",
-                "WS_STANDBY",
-                &format!("控制面已就绪，WS 处于 standby 待命模式（{reason}）"),
-                None,
-            );
-            return false;
+        let should_connect =
+            Self::should_auto_connect_ws(&cfg, no_connect.as_deref(), direct_env.as_deref());
+        WsConnectSpec {
+            should_connect,
+            ws_url: cfg.effective_ws_url().to_string(),
+            http_url: cfg.effective_http_url().to_string(),
+            ws_token: cfg.effective_ws_token().to_string(),
+            http_token: cfg.effective_http_token().to_string(),
         }
+    }
 
-        let ws_url = cfg.effective_ws_url().to_string();
-        let ws_token = cfg.effective_ws_token().to_string();
-        let online = Arc::clone(&self.ws_online);
-        let worker_active = Arc::clone(&self.ws_worker_active);
-        let api_state = Arc::clone(&self.api_state);
-        worker_active.store(true, Ordering::Release);
-        api_state.log_event(
-            "info",
-            "ws",
-            "WS_WORKER_START",
-            &format!("Rust 直连模式已开启，正在连接 {ws_url}"),
-            None,
-        );
+    /// 后台轻探活 SnowLuma WebUI（仅在 gateway=snowluma 且非 AURABOT_NO_CONNECT 时执行）。
+    pub async fn refresh_snowluma_probe_bg(&self) {
+        let no_connect = std::env::var("AURABOT_NO_CONNECT").ok();
+        if is_truthy_flag(no_connect.as_deref()) {
+            return;
+        }
+        let (is_sl, port) = {
+            let cfg = self.api_state.config.read();
+            let port = if cfg.snowluma.webui_port == 0 {
+                5099
+            } else {
+                cfg.snowluma.webui_port
+            };
+            (cfg.gateway.eq_ignore_ascii_case("snowluma"), port)
+        };
+        if !is_sl {
+            self.snowluma_webui_reachable.store(false, Ordering::Release);
+            return;
+        }
+        let probe = check_webui(port).await;
+        self.snowluma_webui_reachable
+            .store(probe.running, Ordering::Release);
+    }
+
+    /// 拉起 Pure-Rust AuraBot 常驻运行循环：
+    /// - 热重载感知 WS 监督协程（即使启动时 `enabled=false`，后续配置打开 `enabled=true` 也能即时自动连上）；
+    /// - 400ms Turn Flush + Core 推理回调循环 & 10s Outbox 补发循环；
+    /// 返回启动瞬间是否已立即进入直连模式（便于调用方诊断）。
+    pub fn spawn_ws_worker_if_enabled(&self, shutdown_rx: watch::Receiver<bool>) -> bool {
+        let initial_spec = self.current_ws_spec();
+        let initial_direct = initial_spec.should_connect;
+
+        // 总是拉起 400ms Turn Flush & 10s Outbox 补发循环（受 enabled 门控，零空转开销）
+        spawn_background_loops(self.clone(), shutdown_rx.clone());
+
+        // 拉起常驻热重载感知 WS 监督协程
+        let rt = self.clone();
+        let mut reload_rx = self.reload_tx.subscribe();
+        let mut sd_rx = shutdown_rx;
 
         tokio::spawn(async move {
             let policy = ReconnectPolicy {
@@ -225,42 +552,167 @@ impl AurabotRuntimeState {
                 max_consecutive_failures: None,
             };
             let mut failures: u32 = 0;
+            let mut logged_standby = false;
 
             loop {
-                if *shutdown_rx.borrow() {
+                if *sd_rx.borrow() {
                     break;
                 }
+
+                let spec = rt.current_ws_spec();
+                {
+                    let cfg = rt.api_state.config.read().clone();
+                    rt.onebot.refresh(&cfg);
+                }
+
+                if !spec.should_connect {
+                    rt.ws_online.store(false, Ordering::Release);
+                    rt.ws_worker_active.store(false, Ordering::Release);
+                    *rt.ws_state.write() = WsState::Standby;
+                    *rt.login_info.write() = LoginState::default();
+                    failures = 0;
+
+                    if !logged_standby {
+                        let cfg = rt.api_state.config.read().clone();
+                        let no_connect = std::env::var("AURABOT_NO_CONNECT").ok();
+                        let direct_env = std::env::var("AURABOT_RUST_DIRECT_WS").ok();
+                        let reason = if is_truthy_flag(no_connect.as_deref()) {
+                            "AURABOT_NO_CONNECT=1"
+                        } else if !cfg.enabled {
+                            "config.enabled=false"
+                        } else if cfg.extra.get("rustDirectWs").and_then(Value::as_bool) == Some(false)
+                            || is_falsy_flag(direct_env.as_deref())
+                        {
+                            "rustDirectWs=false"
+                        } else {
+                            "effective_ws_url 为空或非法"
+                        };
+                        rt.api_state.log_event(
+                            "info",
+                            "gateway",
+                            "WS_STANDBY",
+                            &format!("控制面已就绪，WS 处于 standby 待命模式（{reason}）"),
+                            None,
+                        );
+                        logged_standby = true;
+                    }
+
+                    tokio::select! {
+                        changed = sd_rx.changed() => {
+                            if changed.is_err() || *sd_rx.borrow() {
+                                break;
+                            }
+                        }
+                        changed = reload_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                logged_standby = false;
+                rt.ws_worker_active.store(true, Ordering::Release);
+                *rt.ws_state.write() = WsState::Connecting;
+
                 let mut opts = WsClientOptions::default();
-                if !ws_token.is_empty() {
-                    opts.access_token = Some(ws_token.clone());
+                if !spec.ws_token.is_empty() {
+                    opts.access_token = Some(spec.ws_token.clone());
                     opts.auth_mode = WsAuthMode::BearerHeader;
                 }
 
-                match WsClient::connect(&ws_url, opts).await {
+                let mut reload_triggered = false;
+
+                match WsClient::connect(&spec.ws_url, opts).await {
                     Ok(mut client) => {
                         failures = 0;
-                        online.store(true, Ordering::Release);
-                        api_state.log_event(
-                            "info",
-                            "ws",
-                            "WS_CONNECTED",
-                            &format!("OneBot WS 已连通 ({ws_url})"),
-                            None,
-                        );
+                        *rt.ws_state.write() = WsState::Connected;
+
+                        // 连接后立刻通过 OneBot HTTP get_login_info 核验身份
+                        let ob_client = rt.onebot.current();
+                        match ob_client.get_login_info().await {
+                            Ok(info) => {
+                                let verified = info.user_id > 0;
+                                *rt.login_info.write() = LoginState {
+                                    logged_in: verified,
+                                    user_id: if verified {
+                                        info.user_id.to_string()
+                                    } else {
+                                        String::new()
+                                    },
+                                    nickname: info.nickname.clone(),
+                                };
+                                rt.ws_online.store(verified, Ordering::Release);
+                                rt.api_state.log_event(
+                                    "info",
+                                    "ws",
+                                    "WS_CONNECTED",
+                                    &format!(
+                                        "OneBot WS 已连通 ({})，登录身份: {}({})",
+                                        spec.ws_url, info.nickname, info.user_id
+                                    ),
+                                    None,
+                                );
+                            }
+                            Err(err) => {
+                                *rt.login_info.write() = LoginState::default();
+                                rt.ws_online.store(false, Ordering::Release);
+                                rt.api_state.log_event(
+                                    "warn",
+                                    "ws",
+                                    "WS_CONNECTED",
+                                    &format!(
+                                        "OneBot WS 已连通 ({})，但 get_login_info 暂未核验通过: {err}",
+                                        spec.ws_url
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+
+                        // 连接恢复后立即触发一次断线补发冲刷
+                        let rt_flush = rt.clone();
+                        tokio::spawn(async move {
+                            let _ = flush_outbox(&rt_flush).await;
+                        });
+
                         loop {
                             tokio::select! {
-                                changed = shutdown_rx.changed() => {
-                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                changed = sd_rx.changed() => {
+                                    if changed.is_err() || *sd_rx.borrow() {
                                         let _ = client.close(1000, "kernel-shutdown").await;
-                                        online.store(false, Ordering::Release);
-                                        worker_active.store(false, Ordering::Release);
+                                        rt.ws_online.store(false, Ordering::Release);
+                                        rt.ws_worker_active.store(false, Ordering::Release);
+                                        *rt.ws_state.write() = WsState::Disconnected;
                                         return;
+                                    }
+                                }
+                                changed = reload_rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    let next_spec = rt.current_ws_spec();
+                                    if next_spec != spec {
+                                        rt.api_state.log_event(
+                                            "info",
+                                            "ws",
+                                            "WS_CONFIG_RELOAD",
+                                            "检测到 AuraBot 网关/启用配置热更新，正在平滑断开旧 WS 连接并重连",
+                                            None,
+                                        );
+                                        let _ = client.close(1000, "config-reload").await;
+                                        reload_triggered = true;
+                                        break;
                                     }
                                 }
                                 msg = client.recv_message() => {
                                     match msg {
+                                        Ok(Some(WsMessage::Text(raw_text))) => {
+                                            rt.handle_ws_text_frame(&raw_text).await;
+                                        }
                                         Ok(Some(WsMessage::Close(frame))) => {
-                                            api_state.log_event(
+                                            rt.api_state.log_event(
                                                 "warn",
                                                 "ws",
                                                 "WS_CLOSED",
@@ -270,7 +722,7 @@ impl AurabotRuntimeState {
                                             break;
                                         }
                                         Ok(None) => {
-                                            api_state.log_event(
+                                            rt.api_state.log_event(
                                                 "warn",
                                                 "ws",
                                                 "WS_EOF",
@@ -280,7 +732,7 @@ impl AurabotRuntimeState {
                                             break;
                                         }
                                         Err(err) => {
-                                            api_state.log_event(
+                                            rt.api_state.log_event(
                                                 "error",
                                                 "ws",
                                                 "WS_RECV_ERR",
@@ -289,54 +741,502 @@ impl AurabotRuntimeState {
                                             );
                                             break;
                                         }
-                                        Ok(Some(WsMessage::Text(_))) | Ok(Some(_)) => {}
+                                        Ok(Some(_)) => {}
                                     }
                                 }
                             }
                         }
-                        online.store(false, Ordering::Release);
+
+                        rt.ws_online.store(false, Ordering::Release);
+                        *rt.login_info.write() = LoginState::default();
+                        *rt.ws_state.write() = WsState::Disconnected;
                     }
                     Err(err) => {
-                        online.store(false, Ordering::Release);
+                        rt.ws_online.store(false, Ordering::Release);
+                        *rt.login_info.write() = LoginState::default();
+                        *rt.ws_state.write() = WsState::Disconnected;
                         failures = failures.saturating_add(1);
                         let wait_sec = policy.backoff_for(failures.max(1)).as_secs();
-                        api_state.log_event(
+                        rt.api_state.log_event(
                             "error",
                             "ws",
                             "WS_CONNECT_ERR",
                             &format!("OneBot WS 连接失败（第 {failures} 次，{wait_sec}s 后重试）"),
-                            Some(&format!("url={ws_url} err={err}")),
+                            Some(&format!("url={} err={err}", spec.ws_url)),
                         );
                     }
+                }
+
+                if reload_triggered {
+                    failures = 0;
+                    continue;
                 }
 
                 let wait = policy.backoff_for(failures.max(1));
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
+                    changed = reload_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        failures = 0;
+                    }
+                    changed = sd_rx.changed() => {
+                        if changed.is_err() || *sd_rx.borrow() {
                             break;
                         }
                     }
                 }
             }
 
-            online.store(false, Ordering::Release);
-            worker_active.store(false, Ordering::Release);
+            rt.ws_online.store(false, Ordering::Release);
+            rt.ws_worker_active.store(false, Ordering::Release);
+            *rt.ws_state.write() = WsState::Disconnected;
         });
 
-        true
+        initial_direct
     }
 
-    /// 返回给 `/kernel/aurabot/status` 的完整脱敏状态汇总。
+    /// 完整端到端 OneBot WS 文本帧入站管线：
+    /// parse → 60s 去重 → SQLite 留痕 → 忽略自发 → 斜杠命令（主人离线直通）→
+    /// 权限/静音校验 → 群头衔双冷却过滤 → 群策略状态机 → `ChatHub::ingest_message`。
+    pub async fn handle_ws_text_frame(&self, raw_text: &str) {
+        let Ok(raw_val) = serde_json::from_str::<Value>(raw_text) else {
+            return;
+        };
+        let cfg = self.api_state.config.read().clone();
+        let bot_qq = self.effective_bot_qq(&cfg);
+
+        match parse_onebot_event(&raw_val, &bot_qq) {
+            InboundEvent::Meta { .. } | InboundEvent::Notice { .. } | InboundEvent::Unknown(_) => {}
+            InboundEvent::Poke(poke) => {
+                self.handle_inbound_poke(&cfg, &bot_qq, poke).await;
+            }
+            InboundEvent::Message(msg) => {
+                self.handle_inbound_message(&cfg, &bot_qq, &raw_val, msg)
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_inbound_poke(&self, cfg: &AurabotConfig, bot_qq: &str, poke: PokeEvent) {
+        if !cfg.enabled || !poke.is_target_self {
+            return;
+        }
+        if !bot_qq.is_empty() && poke.user_id == bot_qq {
+            return;
+        }
+        let now = now_millis();
+        if self.mutes.is_muted(&poke.chat_id, now) {
+            return;
+        }
+        let owner = is_owner(cfg, &poke.user_id);
+        let allowed = match poke.kind {
+            ChatKind::Private => {
+                owner
+                    || cfg
+                        .allow
+                        .private
+                        .iter()
+                        .any(|u| u.trim() == poke.user_id.trim())
+            }
+            ChatKind::Group => {
+                let gid = poke.group_id.as_deref().unwrap_or("").trim();
+                !gid.is_empty()
+                    && (cfg.allow.groups.iter().any(|g| g.trim() == gid)
+                        || cfg.allowed_groups.iter().any(|g| g.trim() == gid))
+            }
+            ChatKind::System => false,
+        };
+        if !allowed {
+            return;
+        }
+
+        // 受控头衔成员的合成戳一戳直接拦截（与 title_filter 策略一致）
+        if poke.kind == ChatKind::Group {
+            if let Some(ref gid) = poke.group_id {
+                if self.api_state.title_filter.is_cached_title_hit(cfg, gid, &poke.user_id) {
+                    return;
+                }
+            }
+        }
+
+        let target = match poke.kind {
+            ChatKind::Group => {
+                let gid = poke.group_id.clone().unwrap_or_default();
+                ChatTarget::group(gid.clone(), gid)
+            }
+            ChatKind::Private | ChatKind::System => {
+                ChatTarget::private(poke.user_id.clone(), poke.user_id.clone())
+            }
+        };
+        let buffered = BufferedMessage {
+            message_id: None,
+            sender_id: poke.user_id.clone(),
+            sender_name: poke.user_id.clone(),
+            text: "[戳了戳你]".to_string(),
+            timestamp_ms: poke.timestamp_ms,
+            is_self: false,
+            from_owner: owner,
+            filtered_title: None,
+        };
+        if self.api_state.hub.ingest_message(cfg, target, buffered) {
+            self.touch_active_session(&poke.chat_id);
+        }
+    }
+
+    async fn handle_inbound_message(
+        &self,
+        cfg: &AurabotConfig,
+        bot_qq: &str,
+        raw_val: &Value,
+        msg: ParsedMessage,
+    ) {
+        let now = now_millis();
+
+        // 1. 60 秒 message_id 去重
+        if let Some(mid) = msg.message_id {
+            if self.dedup.lock().check_and_insert(mid, now) {
+                return;
+            }
+        }
+
+        // 2. 持久化入站消息到 SQLite chat_logs
+        let _ = self.api_state.storage.append_chat_log(
+            &msg.chat_id,
+            &msg.user_id,
+            msg.display_name(),
+            "user",
+            &msg.text,
+            msg.message_id,
+            Some(msg.timestamp_ms),
+        );
+        self.received_today.fetch_add(1, Ordering::Relaxed);
+
+        // 3. 忽略本号自发消息 / 回声
+        if (!bot_qq.is_empty() && msg.user_id == bot_qq)
+            || self
+                .api_state
+                .hub
+                .is_self_echo(&msg.user_id, bot_qq, msg.message_id)
+        {
+            return;
+        }
+
+        // 4. 优先检查斜杠命令（主人即使在 cfg.enabled == false 时仍可执行）
+        if let Some(cmd) = parse_command(&msg.text) {
+            let owner = is_owner(cfg, &msg.user_id);
+            let access = check_allowed(cfg, &msg);
+            if owner || access.allowed {
+                self.handle_slash_command(cfg, &msg, &cmd, owner, now).await;
+                return;
+            }
+        }
+
+        // 5. 非命令消息仅在 cfg.enabled == true 时进入对话管线
+        if !cfg.enabled {
+            return;
+        }
+
+        let access = check_allowed(cfg, &msg);
+        if !access.allowed {
+            return;
+        }
+        if self.mutes.is_muted(&msg.chat_id, now) {
+            return;
+        }
+
+        // 6. 群聊前置门禁：头衔过滤 + 群聊策略状态机
+        let mut filtered_title: Option<String> = None;
+        if msg.kind == ChatKind::Group {
+            if let Some(mut ob_ev) = to_onebot_event(raw_val) {
+                let ignored = self
+                    .api_state
+                    .title_filter
+                    .should_ignore(cfg, &mut ob_ev, Some(bot_qq))
+                    .await;
+                if ignored {
+                    self.api_state.log_event(
+                        "info",
+                        "title_filter",
+                        "TITLE_FILTER_BLOCKED",
+                        &format!(
+                            "受控头衔过滤拦截群消息 (group={}, user={})",
+                            msg.group_id, msg.user_id
+                        ),
+                        None,
+                    );
+                    return;
+                }
+                filtered_title = ob_ev.from_filtered_title;
+            }
+
+            self.group_activity.record_group_msg(&msg.group_id, now);
+            let pol = policy_for(&cfg.group.policy, &cfg.group.overrides, &msg.group_id);
+
+            let replied_to_bot = msg
+                .reply_id
+                .as_deref()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|rid| self.api_state.hub.is_self_echo("", "", Some(rid)))
+                .unwrap_or(false);
+
+            let mut recent_texts: Vec<String> = self
+                .api_state
+                .hub
+                .recent_history(&msg.chat_id)
+                .into_iter()
+                .rev()
+                .take(5)
+                .map(|m| m.text)
+                .collect();
+            recent_texts.push(msg.text.clone());
+            let rel = topic_relevance(&recent_texts, &pol.interests, 0.0);
+
+            let recent_times = self.group_activity.recent_times(&msg.group_id);
+            let interject_times = self.group_activity.interject_times(&msg.group_id);
+            let bot_reply_times = self.group_activity.bot_reply_times(&msg.group_id);
+            let decision = decide_group_reply(&GroupReplyInput {
+                policy: &pol,
+                mentioned: msg.at_self,
+                replied_to_bot,
+                from_owner: access.is_owner,
+                text: &msg.text,
+                now_ms: now,
+                hour: current_local_hour(),
+                relevance: Some(rel),
+                engaged_until_ms: self.api_state.hub.engaged_until(&msg.group_id),
+                recent_times_ms: &recent_times,
+                interject_times_ms: &interject_times,
+                bot_reply_times_ms: &bot_reply_times,
+                rand_val: self.next_unit_rand(now),
+            });
+
+            if !decision.reply {
+                return;
+            }
+            if decision.mode == GroupReplyMode::Interject {
+                self.group_activity.record_interject(&msg.group_id, now);
+            }
+        }
+
+        // 7. 推入 ChatHub 防抖合桶
+        let target = match msg.kind {
+            ChatKind::Group => ChatTarget::group(msg.group_id.clone(), msg.group_id.clone()),
+            ChatKind::Private | ChatKind::System => {
+                ChatTarget::private(msg.user_id.clone(), msg.display_name().to_string())
+            }
+        };
+        let buffered = BufferedMessage {
+            message_id: msg.message_id,
+            sender_id: msg.user_id.clone(),
+            sender_name: msg.display_name().to_string(),
+            text: msg.text.clone(),
+            timestamp_ms: msg.timestamp_ms,
+            is_self: false,
+            from_owner: access.is_owner,
+            filtered_title,
+        };
+        if self.api_state.hub.ingest_message(cfg, target, buffered) {
+            self.touch_active_session(&msg.chat_id);
+        }
+    }
+
+    async fn handle_slash_command(
+        &self,
+        cfg: &AurabotConfig,
+        msg: &ParsedMessage,
+        cmd: &agent_soul_aurabot::chat::commands::ParsedCommand,
+        is_owner_sender: bool,
+        now_ms: u64,
+    ) {
+        let available_personas: Vec<String> = self
+            .api_state
+            .personas
+            .list()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let mood_label_opt = if cfg.mood.enabled {
+            let mood_store = MoodStore::new(self.aurabot_dir.join("mood.json"));
+            Some(mood_store.snapshot(cfg, now_ms).label)
+        } else {
+            None
+        };
+
+        let ctx = CommandExecContext {
+            cfg,
+            mutes: &self.mutes,
+            available_personas: &available_personas,
+            mood_label: mood_label_opt.as_deref(),
+            received_today: self.received_today.load(Ordering::Relaxed),
+            sent_today: self.sent_today.load(Ordering::Relaxed),
+            now_ms,
+        };
+
+        let outcome = execute_command(cmd, msg, &ctx);
+        if !outcome.reply.trim().is_empty() {
+            let gateway = OneBotOutboxGateway::new(self.clone(), OutboundCause::Reply);
+            let segs = [OneBotSegment::text(outcome.reply.clone())];
+            let _ = gateway
+                .send_segments(&msg.chat_id, &segs, &outcome.reply)
+                .await;
+        }
+
+        if !outcome.allowed {
+            return;
+        }
+
+        match outcome.action {
+            CommandAction::None => {}
+            CommandAction::ResetSession { chat_id } => {
+                self.clear_active_session(&chat_id);
+                if let Some(gid) = chat_id.strip_prefix("group:") {
+                    self.api_state.hub.clear_engaged(gid);
+                }
+                self.api_state.log_event(
+                    "info",
+                    "commands",
+                    "CMD_RESET_SESSION",
+                    &format!("已按命令重置会话: {chat_id}"),
+                    None,
+                );
+            }
+            CommandAction::SwitchPersona { persona_id } => {
+                let mut next = self.api_state.load_disk_base_or_mem();
+                next.persona.current = persona_id.clone();
+                if let Some(ref p) = self.api_state.config_path {
+                    let _ = next.save_to_path(p);
+                }
+                *self.api_state.config.write() = next;
+                self.notify_config_changed();
+                self.api_state.log_event(
+                    "info",
+                    "commands",
+                    "CMD_SWITCH_PERSONA",
+                    &format!("已按命令切换人设至 {persona_id}"),
+                    None,
+                );
+            }
+            CommandAction::ToggleEnabled { enabled } => {
+                let mut next = self.api_state.load_disk_base_or_mem();
+                next.enabled = enabled;
+                if let Some(ref p) = self.api_state.config_path {
+                    let _ = next.save_to_path(p);
+                }
+                *self.api_state.config.write() = next;
+                self.notify_config_changed();
+                self.api_state.log_event(
+                    "info",
+                    "commands",
+                    "CMD_TOGGLE_ENABLED",
+                    &format!("已按主人命令设置总开关 enabled={enabled}"),
+                    None,
+                );
+            }
+            CommandAction::SetGroupOverride {
+                group_id,
+                override_policy,
+            } => {
+                let mut next = self.api_state.load_disk_base_or_mem();
+                match override_policy {
+                    Some(ov) => {
+                        next.group.overrides.insert(group_id.clone(), ov);
+                    }
+                    None => {
+                        next.group.overrides.remove(&group_id);
+                    }
+                }
+                if let Some(ref p) = self.api_state.config_path {
+                    let _ = next.save_to_path(p);
+                }
+                *self.api_state.config.write() = next;
+                self.notify_config_changed();
+            }
+            CommandAction::Remember { text } => {
+                self.append_memory_note(&msg.chat_id, &msg.user_id, msg.display_name(), &text, now_ms);
+            }
+            CommandAction::DrawImage { prompt, as_gif } => {
+                let chat = match msg.kind {
+                    ChatKind::Group => ChatTarget::group(msg.group_id.clone(), msg.group_id.clone()),
+                    ChatKind::Private | ChatKind::System => {
+                        ChatTarget::private(msg.user_id.clone(), msg.display_name().to_string())
+                    }
+                };
+                let rt = self.clone();
+                tokio::spawn(async move {
+                    run_draw_command_job(rt, chat, is_owner_sender, prompt, as_gif).await;
+                });
+            }
+        }
+    }
+
+    fn append_memory_note(
+        &self,
+        chat_id: &str,
+        user_id: &str,
+        sender_name: &str,
+        text: &str,
+        now_ms: u64,
+    ) {
+        let mem_path = self.aurabot_dir.join("memories.json");
+        let mut items: Vec<MemoryFileEntry> = fs::read_to_string(&mem_path)
+            .ok()
+            .and_then(|raw| {
+                let clean = raw.trim_start_matches('\u{FEFF}');
+                serde_json::from_str::<Vec<MemoryFileEntry>>(clean).ok()
+            })
+            .unwrap_or_default();
+        items.push(MemoryFileEntry {
+            id: format!("mem_{now_ms}"),
+            text: text.trim().to_string(),
+            tags: vec!["remember".to_string()],
+            about: user_id.to_string(),
+            about_name: sender_name.to_string(),
+            chat_id: chat_id.to_string(),
+            importance: 0.9,
+            at: now_ms,
+            invalid_at: None,
+            extra: Default::default(),
+        });
+        if let Some(parent) = mem_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(body) = serde_json::to_string_pretty(&items) {
+            let tmp = mem_path.with_extension("json.tmp");
+            if fs::write(&tmp, format!("{body}\n")).is_ok() {
+                let _ = fs::rename(&tmp, &mem_path);
+            }
+        }
+    }
+
+    fn next_unit_rand(&self, now_ms: u64) -> f64 {
+        let seq = self.rand_counter.fetch_add(1, Ordering::Relaxed);
+        let mut x = now_ms ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        ((x >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    /// 返回给 `/kernel/aurabot/status` 的完整脱敏状态汇总（Desktop + Web UI 双端字段 100% 对齐）。
     pub fn status_summary(&self) -> Value {
-        let pub_cfg = self.api_state.config.read().to_public();
-        let outbox_depth = self
+        let cfg = self.api_state.config.read().clone();
+        let pub_cfg = cfg.to_public();
+        let outbox_storage_depth = self
             .api_state
             .storage
             .list_outbox()
             .map(|v| v.len())
             .unwrap_or(0);
+        let outbox_mem_depth = self
+            .outbox
+            .try_lock()
+            .map(|q| q.len())
+            .unwrap_or(0);
+        let outbox_depth = outbox_storage_depth.max(outbox_mem_depth);
         let usage = self
             .api_state
             .storage
@@ -345,6 +1245,20 @@ impl AurabotRuntimeState {
         let tf_stats = self.api_state.title_filter.stats();
         let online = self.ws_online.load(Ordering::Acquire);
         let worker_active = self.ws_worker_active.load(Ordering::Acquire);
+        let ws_state = *self.ws_state.read();
+        let login = self.login_info.read().clone();
+        let active_sessions = self.active_sessions.lock().len();
+
+        let sl_install = detect_install(&cfg.snowluma.dir);
+        let sl_port = if cfg.snowluma.webui_port == 0 {
+            5099
+        } else {
+            cfg.snowluma.webui_port
+        };
+        let sl_webui_reachable = self.snowluma_webui_reachable.load(Ordering::Acquire);
+        let sl_managed = self.api_state.snowluma.managed_pid().is_some();
+        let sl_running = sl_managed || sl_webui_reachable;
+        let sl_attached = sl_running && online;
 
         let log_counts = self.api_state.runtime_log.counts();
         let last_err = self.api_state.runtime_log.last_error();
@@ -360,22 +1274,54 @@ impl AurabotRuntimeState {
             .map(|p| p.display().to_string());
         let config_path_str = self.config_path.display().to_string();
 
+        let effective_bot_qq = if !pub_cfg.bot_qq.is_empty() {
+            pub_cfg.bot_qq.clone()
+        } else {
+            login.user_id.clone()
+        };
+
         json!({
             "ok": true,
-            "engine": AURABOT_RUST_ENGINE_VERSION,
+            "available": true,
+            "engine": "rust",
+            "version": AURABOT_RUST_ENGINE_VERSION,
             "crateVersion": agent_soul_aurabot::VERSION,
+            "enabled": pub_cfg.enabled,
+            "dryRun": pub_cfg.dry_run,
+            "gateway": pub_cfg.gateway,
+            "botQq": effective_bot_qq,
+            "ownerQq": pub_cfg.owner_qq,
+            "ownerName": pub_cfg.owner_name,
+            "persona": pub_cfg.persona.current,
+            "allowedGroupsCount": pub_cfg.allow.groups.len(),
+            "activeSessions": active_sessions,
+            "outboxDepth": outbox_depth,
+            "wsState": ws_state.as_str(),
+            "wsWorkerActive": worker_active,
+            "mode": if worker_active { "direct-ws" } else { "standby" },
             "online": online,
+            "login": {
+                "loggedIn": login.logged_in,
+                "userId": login.user_id,
+                "nickname": login.nickname,
+            },
+            "snowluma": {
+                "installed": sl_install.installed,
+                "running": sl_running,
+                "attached": sl_attached,
+                "webuiPort": sl_port,
+                "webuiReachable": sl_webui_reachable,
+            },
+            "snowlumaRunning": sl_running,
+            "snowlumaAttached": sl_attached,
+            "titleFilterStats": tf_stats,
+            "usage": usage,
             "recentErrorCount": log_counts.error,
             "lastError": last_err,
             "logFile": log_file,
-            "wsWorkerActive": worker_active,
-            "mode": if worker_active { "direct-ws" } else { "standby" },
-            "outboxDepth": outbox_depth,
-            "config": pub_cfg,
-            "titleFilterStats": tf_stats,
-            "usage": usage,
             "configPath": config_path_str,
             "dataDir": data_dir_str,
+            "config": pub_cfg,
             "paths": {
                 "config": self.config_path.to_string_lossy(),
                 "db": self.db_path.to_string_lossy(),
@@ -394,13 +1340,16 @@ impl AurabotRuntimeState {
             .unwrap_or(0);
         let online = self.ws_online.load(Ordering::Acquire);
         let worker_active = self.ws_worker_active.load(Ordering::Acquire);
+        let ws_state = *self.ws_state.read();
 
         json!({
-            "engine": AURABOT_RUST_ENGINE_VERSION,
+            "engine": "rust",
+            "version": AURABOT_RUST_ENGINE_VERSION,
             "crateVersion": agent_soul_aurabot::VERSION,
             "enabled": pub_cfg.enabled,
             "dryRun": pub_cfg.dry_run,
             "online": online,
+            "wsState": ws_state.as_str(),
             "mode": if worker_active { "direct-ws" } else { "standby" },
             "outboxDepth": outbox_depth,
             "allowedGroupsCount": pub_cfg.allow.groups.len(),
@@ -414,4 +1363,47 @@ fn is_truthy_flag(v: Option<&str>) -> bool {
         v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+fn is_falsy_flag(v: Option<&str>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "no" | "off")
+    )
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinSystemTime {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+}
+
+fn current_local_hour() -> u8 {
+    #[cfg(windows)]
+    unsafe {
+        let mut st = std::mem::zeroed::<WinSystemTime>();
+        GetLocalTime(&mut st);
+        return (st.hour as u8).min(23);
+    }
+    #[cfg(not(windows))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (((secs / 3600) + 8) % 24) as u8
+    }
 }

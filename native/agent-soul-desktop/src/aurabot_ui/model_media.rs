@@ -255,6 +255,7 @@ pub fn render_voice_asr(
     ctx_info: &AurabotContextInfo<'_>,
 ) -> Option<AurabotStudioAction> {
     let tp = active_palette();
+    let mut action = None;
 
     section_banner(ui, &tp, AurabotSection::VoiceAsr, ctx_info.elapsed);
 
@@ -428,7 +429,7 @@ pub fn render_voice_asr(
                         ui.end_row();
                     }
                     "breeze" => {
-                        ui.label(bold_text("Breeze 模式 / 地址", type_scale::CAPTION, tp.text_secondary));
+                        ui.label(bold_text("BreezeBlue 模式 / 地址", type_scale::CAPTION, tp.text_secondary));
                         ui.horizontal_wrapped(|ui| {
                             for (m, l) in [("cloud", "云端"), ("local", "本地推理")] {
                                 let sel = state.draft_config.voice.breeze_mode == m;
@@ -446,9 +447,52 @@ pub fn render_voice_asr(
                         });
                         ui.end_row();
 
-                        ui.label(bold_text("Breeze Voice ID", type_scale::CAPTION, tp.text_secondary));
+                        ui.label(bold_text("Breeze 中文音色 ID", type_scale::CAPTION, tp.text_secondary));
                         if ui
-                            .add(egui::TextEdit::singleline(&mut state.draft_config.voice.breeze_voice_id).desired_width(v_w))
+                            .add(
+                                egui::TextEdit::singleline(&mut state.draft_config.voice.breeze_voice_id)
+                                    .desired_width(v_w)
+                                    .hint_text("默认中文 BreezeBlue Voice ID"),
+                            )
+                            .changed()
+                        {
+                            state.mark_dirty();
+                        }
+                        ui.end_row();
+
+                        ui.label(bold_text("Breeze 英文音色 ID", type_scale::CAPTION, tp.text_secondary));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut state.draft_config.voice.breeze_voice_id_en)
+                                    .desired_width(v_w)
+                                    .hint_text("可选：英文段落专属 Voice ID (breezeVoiceIdEn)"),
+                            )
+                            .changed()
+                        {
+                            state.mark_dirty();
+                        }
+                        ui.end_row();
+
+                        ui.label(bold_text("Breeze 日文音色 ID", type_scale::CAPTION, tp.text_secondary));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut state.draft_config.voice.breeze_voice_id_ja)
+                                    .desired_width(v_w)
+                                    .hint_text("可选：日文段落专属 Voice ID (breezeVoiceIdJa)"),
+                            )
+                            .changed()
+                        {
+                            state.mark_dirty();
+                        }
+                        ui.end_row();
+
+                        ui.label(bold_text("Breeze 密钥文件路径", type_scale::CAPTION, tp.text_secondary));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut state.draft_config.voice.breeze_key_file)
+                                    .desired_width(v_w)
+                                    .hint_text("可选：本地 Key 文件路径 (breezeKeyFile，界面绝不回显密钥内容)"),
+                            )
                             .changed()
                         {
                             state.mark_dirty();
@@ -538,9 +582,51 @@ pub fn render_voice_asr(
                 });
                 ui.end_row();
             });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text("TTS 试听文案", type_scale::CAPTION, tp.text_secondary));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.tts_test_text)
+                    .desired_width(ui.available_width().clamp(160.0, 280.0))
+                    .hint_text("输入试听测试句子..."),
+            );
+            if action_pill_button(
+                ui,
+                Some(IconKind::VoiceWave),
+                if state.tts_test_busy {
+                    "语音合成测试中..."
+                } else {
+                    "试听测试 (BreezeBlue / HTTP)"
+                },
+                tp.accent_secondary,
+                true,
+                ctx_info.elapsed,
+            )
+            .clicked()
+                && !state.tts_test_busy
+            {
+                let text = if state.tts_test_text.trim().is_empty() {
+                    "你好呀，这是 AuraBot 语音试听测试。".to_string()
+                } else {
+                    state.tts_test_text.trim().to_string()
+                };
+                action = Some(AurabotStudioAction::TestTts(text));
+            }
+        });
+        if let Some(ref res_txt) = state.tts_test_result {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(res_txt)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+        }
     });
 
-    None
+    action
 }
 
 /// 组 3-3：表情包网格检索 + 群生图分权冷却 + 高清大图 `>1MB file:///` 发图管线。

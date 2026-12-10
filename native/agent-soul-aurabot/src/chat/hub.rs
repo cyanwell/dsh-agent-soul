@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::chat::group_policy::policy_for;
 use crate::chat::outbound_guard::{
     clean_outbound_text, sanitize_outbound_segments_for_filtered_title,
 };
@@ -259,7 +260,13 @@ pub struct TurnSnapshot {
     pub chat: ChatTarget,
     pub senders: HashSet<String>,
     pub turn_has_owner: bool,
+    /// 仅当本回合内全部直接触发消息均来自受控头衔成员时才为 `Some(title)`；
+    /// 混合回合（受控成员 + 普通成员同窗）为 `None`，以免压制对普通成员的引用回复。
     pub from_filtered_title: Option<String>,
+    /// 本回合内带受控头衔的发送者 UID 集合（混合回合里仍用于精准剥离指向他们的 `@`）。
+    pub filtered_senders: HashSet<String>,
+    /// 本回合内带受控头衔的消息 ID 集合（混合回合里用于精准剥离指向受控消息的 `Reply`）。
+    pub filtered_message_ids: HashSet<String>,
     pub started_at_ms: u64,
     pub prompt_text: String,
 }
@@ -386,10 +393,19 @@ impl ChatHub {
         if msg.from_owner || (!cfg.owner_qq.is_empty() && msg.sender_id == cfg.owner_qq) {
             bucket.has_owner = true;
         }
-        if let Some(ref ft) = msg.filtered_title {
-            bucket.from_filtered_title = Some(ft.clone());
-        }
         bucket.messages.push(msg);
+        // 仅当桶内全部消息均为受控头衔触发时，回合级 from_filtered_title 才置 Some；
+        // 混合回合（含普通群友）置 None，由 filtered_senders / filtered_message_ids 做精准逐人隔离。
+        if !bucket.messages.is_empty()
+            && bucket.messages.iter().all(|m| m.filtered_title.is_some())
+        {
+            bucket.from_filtered_title = bucket
+                .messages
+                .iter()
+                .find_map(|m| m.filtered_title.clone());
+        } else {
+            bucket.from_filtered_title = None;
+        }
         true
     }
 
@@ -413,12 +429,26 @@ impl ChatHub {
             if let Some(bucket) = guard.pending.remove(&key) {
                 let session_id = session_id_for(&bucket.chat);
                 let prompt_text = build_turn_prompt(&bucket);
+                let filtered_senders: HashSet<String> = bucket
+                    .messages
+                    .iter()
+                    .filter(|m| m.filtered_title.is_some())
+                    .map(|m| m.sender_id.clone())
+                    .collect();
+                let filtered_message_ids: HashSet<String> = bucket
+                    .messages
+                    .iter()
+                    .filter(|m| m.filtered_title.is_some())
+                    .filter_map(|m| m.message_id.map(|id| id.to_string()))
+                    .collect();
                 let snap = TurnSnapshot {
                     session_id: session_id.clone(),
                     chat: bucket.chat,
                     senders: bucket.senders,
                     turn_has_owner: bucket.has_owner,
                     from_filtered_title: bucket.from_filtered_title,
+                    filtered_senders,
+                    filtered_message_ids,
                     started_at_ms: now_ms,
                     prompt_text,
                 };
@@ -444,16 +474,18 @@ impl ChatHub {
         self.inner.lock().active_turns.get(session_id).cloned()
     }
 
-    /// 结束回合；若为普通群回复且 `engage_sec > 0` 且非受控头衔，则刷新追聊窗口。
+    /// 结束回合；若为普通群回复且单群生效策略 `engage_sec > 0` 且非纯受控头衔回合，则刷新追聊窗口。
     pub fn finish_turn(&self, cfg: &AurabotConfig, session_id: &str, replied: bool, now_ms: u64) {
         let mut guard = self.inner.lock();
         if let Some(turn) = guard.active_turns.remove(session_id) {
             if replied && turn.chat.kind == ChatKind::Group {
                 if let Some(gid) = &turn.chat.group_id {
-                    if turn.from_filtered_title.is_some() || cfg.group.policy.engage_sec == 0 {
+                    let eff_engage_sec =
+                        policy_for(&cfg.group.policy, &cfg.group.overrides, gid).engage_sec;
+                    if turn.from_filtered_title.is_some() || eff_engage_sec == 0 {
                         guard.engaged_until.remove(gid);
                     } else {
-                        let until = now_ms.saturating_add(cfg.group.policy.engage_sec * 1000);
+                        let until = now_ms.saturating_add(eff_engage_sec * 1000);
                         guard.engaged_until.insert(gid.clone(), until);
                     }
                 }
@@ -512,6 +544,9 @@ impl ChatHub {
 
         let gid = turn.chat.group_id.as_deref().unwrap_or("");
         let is_filtered = |uid: &str| -> bool {
+            if turn.filtered_senders.contains(uid) {
+                return true;
+            }
             if gid.is_empty() {
                 return false;
             }
@@ -519,8 +554,17 @@ impl ChatHub {
                 .map(|tf| tf.is_cached_title_hit(cfg, gid, uid))
                 .unwrap_or(false)
         };
+        // 混合回合下：仅剥除指向受控头衔消息的 Reply，保留对普通群友的 Reply；
+        // 纯受控回合（turn.from_filtered_title.is_some()）剥除全部 Reply。
+        let pre_filtered: Vec<OneBotSegment> = segs
+            .into_iter()
+            .filter(|seg| match seg {
+                OneBotSegment::Reply { id } => !turn.filtered_message_ids.contains(id.trim()),
+                _ => true,
+            })
+            .collect();
         let sanitized = sanitize_outbound_segments_for_filtered_title(
-            segs,
+            pre_filtered,
             turn.from_filtered_title.is_some(),
             is_filtered,
         );
@@ -568,9 +612,18 @@ pub fn build_turn_prompt(bucket: &DebounceBucket) -> String {
         ));
     }
 
+    let any_filtered = bucket
+        .messages
+        .iter()
+        .find_map(|m| m.filtered_title.as_deref().filter(|t| !t.is_empty()));
+
     let filtered_hint = if let Some(ref ft) = bucket.from_filtered_title {
         format!(
             "\n（注意：刚才 @ 你的是带「{ft}」头衔的其他机器人/受控成员，简短自然接一句就好，不要反问、不要追问、也不要 @ 或引用对方）"
+        )
+    } else if let Some(ft) = any_filtered {
+        format!(
+            "\n（注意：本轮消息中带有「[头衔:{ft}]」的是受控成员，请不要 @ 或引用该受控成员，对普通群友正常回复即可）"
         )
     } else {
         String::new()

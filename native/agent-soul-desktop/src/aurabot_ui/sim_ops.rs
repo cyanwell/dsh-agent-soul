@@ -168,16 +168,21 @@ pub fn render_offline_simulator(
                     ui.end_row();
                 }
 
-                ui.label(bold_text("模拟发送者 / 专属头衔", type_scale::CAPTION, tp.text_secondary));
+                ui.label(bold_text("模拟发送者 QQ / 昵称 / 头衔", type_scale::CAPTION, tp.text_secondary));
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
+                        egui::TextEdit::singleline(&mut state.sim_user_id)
+                            .desired_width(120.0)
+                            .hint_text("userId 如 200000001"),
+                    );
+                    ui.add(
                         egui::TextEdit::singleline(&mut state.sim_sender_name)
-                            .desired_width(140.0)
+                            .desired_width(130.0)
                             .hint_text("昵称"),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.sim_sender_title)
-                            .desired_width(120.0)
+                            .desired_width(110.0)
                             .hint_text("头衔如：鱼 / 摸鱼"),
                     );
                 });
@@ -220,32 +225,65 @@ pub fn render_offline_simulator(
         );
 
         ui.add_space(10.0);
-        if action_pill_button(
-            ui,
-            Some(IconKind::Play),
-            if state.sim_busy { "推演中..." } else { "运行离线推演 (/simulate)" },
-            tp.semantic_info,
-            true,
-            ctx_info.elapsed,
-        )
-        .clicked()
-        {
-            action = Some(AurabotStudioAction::RunSimulate(AurabotSimulateRequest {
-                group_id: state.sim_group_id.trim().to_string(),
-                text: state.sim_text.clone(),
-                mentioned: state.sim_mentioned,
-                replied_to_bot: state.sim_replied,
-                from_owner: state.sim_from_owner,
-                hour: state.sim_hour,
-                sample_reply: if state.sim_sample_reply.trim().is_empty() {
-                    None
+        ui.horizontal_wrapped(|ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::Play),
+                if state.sim_busy { "推演中..." } else { "运行离线推演 (/simulate)" },
+                tp.semantic_info,
+                true,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::RunSimulate(AurabotSimulateRequest {
+                    scene: if state.sim_is_group {
+                        "group".to_string()
+                    } else {
+                        "private".to_string()
+                    },
+                    group_id: state.sim_group_id.trim().to_string(),
+                    user_id: state.sim_user_id.trim().to_string(),
+                    text: state.sim_text.clone(),
+                    mentioned: state.sim_mentioned,
+                    replied_to_bot: state.sim_replied,
+                    from_owner: state.sim_from_owner,
+                    hour: state.sim_hour,
+                    sample_reply: if state.sim_sample_reply.trim().is_empty() {
+                        None
+                    } else {
+                        Some(state.sim_sample_reply.clone())
+                    },
+                    sender_name: state.sim_sender_name.clone(),
+                    sender_title: state.sim_sender_title.clone(),
+                    is_group: state.sim_is_group,
+                }));
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::FederationMesh),
+                if state.test_send_busy {
+                    "发送测试消息中..."
                 } else {
-                    Some(state.sim_sample_reply.clone())
+                    "发送测试消息给主人"
                 },
-                sender_name: state.sim_sender_name.clone(),
-                sender_title: state.sim_sender_title.clone(),
-                is_group: state.sim_is_group,
-            }));
+                tp.semantic_ok,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+                && !state.test_send_busy
+            {
+                action = Some(AurabotStudioAction::TestSendOwner);
+            }
+        });
+        if let Some(ref send_res) = state.test_send_result {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(send_res)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
         }
     });
 

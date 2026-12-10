@@ -385,6 +385,7 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
   // ★ v1.6.0：Aurabot QQ 一键打通连接与内嵌 Harness 换气检查点压缩写面
   'POST /api/aurabot/qq-connect': '一键打通 Aurabot QQ / OneBot 连接：原子写 config.json 并热重连入出站通道',
+  'POST /api/internal/aurabot/turn': 'Pure-Rust AuraBot 内部回环回合回调：经 SocialToolGuard + Core AgentLoop/LlmClient 生成社交安全回复',
   'POST /api/harness/compact': '对指定原生 Harness 会话执行换气检查点压缩：只追加写入 summary 与审计事件帧',
   // ★ v2.0.0：图记忆跨平台织网 / 候选《墨》审核 / 会话模型与思考强度 / 四域库维护 / 灵魂方舟 Soul Ark
   'POST /api/echo/graph/enrich': '增量构建 echo-graph.db 三类跨平台拓扑桥边（mo_anchor / semantic_bridge / co_entity）',

@@ -107,6 +107,8 @@ export function createSessionRouter({
   store = null,
   harnessRuntime = null,
   loop = null,
+  kernel = null,
+  outboxProvider = null,
   aurabotProvider = null,
   readonly = false,
   log = () => {},
@@ -115,6 +117,7 @@ export function createSessionRouter({
 } = {}) {
   let meshRef = federationMesh || null;
   let aurabotProviderRef = typeof aurabotProvider === 'function' ? aurabotProvider : null;
+  let outboxProviderRef = typeof outboxProvider === 'function' ? outboxProvider : null;
   const routesFile = dataDir ? path.join(path.resolve(dataDir), 'federation', 'session-routes.json') : null;
   const execTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
     ? Math.floor(Number(timeoutMs))
@@ -1183,8 +1186,22 @@ export function createSessionRouter({
   }
 
   function resolveAurabotService() {
-    if (!aurabotProviderRef) return null;
-    try { return aurabotProviderRef() || null; } catch { return null; }
+    if (aurabotProviderRef) {
+      try {
+        const s = aurabotProviderRef();
+        if (s) return s;
+      } catch { /* ignore */ }
+    }
+    return null;
+  }
+
+  function isKernelAurabotReady() {
+    return Boolean(kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApiWithStatus === 'function');
+  }
+
+  function resolveOutboxService() {
+    if (!outboxProviderRef) return null;
+    try { return outboxProviderRef() || null; } catch { return null; }
   }
 
   function resolveAurabotTarget(route, metadata) {
@@ -1199,7 +1216,11 @@ export function createSessionRouter({
   async function deliverAurabot({ route, cleanMessage, cleanTitle, fromPeer, kind, metadata, correlationId, redacted, skipInboxFallback }) {
     const svc = resolveAurabotService();
     const target = resolveAurabotTarget(route, metadata);
-    if (!svc || typeof svc.send !== 'function') {
+    const hasRustKernel = isKernelAurabotReady();
+    const outboxSvc = resolveOutboxService();
+    const canSend = Boolean((svc && typeof svc.send === 'function') || hasRustKernel || (outboxSvc && typeof outboxSvc.send === 'function' && target));
+
+    if (!canSend) {
       stats.queuedOffline += 1;
       const queued = skipInboxFallback
         ? { queued: false, messageId: null }
@@ -1227,16 +1248,36 @@ export function createSessionRouter({
         requestedSessionId: target || route.sessionId || null,
         resolvedSessionId: null,
         redacted,
-        error: '内置 Aurabot 服务未挂载或不可用，消息已入队联邦信箱',
+        error: 'Pure-Rust AuraBot 引擎或出站通道未就绪，消息已入队联邦信箱',
       };
       recordDeliverySummary({ host: 'aurabot', ok: false, code: 'AURABOT_UNAVAILABLE', queuedToInbox: out.queuedToInbox });
       return out;
     }
 
     try {
-      // 100% 复用 bridge.js ops.send（白名单 / 总开关 / dryRun / Core outbox 零旁路）
+      let res = null;
+      let channel = 'aurabot-rust-send';
       const sendArgs = target ? { target, text: cleanMessage } : { text: cleanMessage };
-      const res = await svc.send(sendArgs);
+
+      if (svc && typeof svc.send === 'function') {
+        channel = 'aurabot-send';
+        res = await svc.send(sendArgs);
+      } else if (hasRustKernel) {
+        channel = 'aurabot-rust-send';
+        const kr = await kernel.aurabotApiWithStatus('POST', 'test-send', sendArgs, execTimeoutMs);
+        if (kr && kr.ok && kr.body && kr.body.ok !== false) {
+          res = { ok: true, ...(kr.body || {}) };
+        } else {
+          res = {
+            ok: false,
+            error: (kr && kr.body && (kr.body.error || kr.body.message)) || (kr && kr.error) || 'Rust AuraBot 发送失败',
+          };
+        }
+      } else if (outboxSvc && typeof outboxSvc.send === 'function' && target) {
+        channel = 'aurabot-outbox';
+        res = await outboxSvc.send(target, cleanMessage);
+      }
+
       if (res && res.ok === true) {
         const resolved = target || 'private:owner';
         stats.succeeded += 1;
@@ -1245,7 +1286,7 @@ export function createSessionRouter({
           delivered: true,
           healed: false,
           host: 'aurabot',
-          channel: 'aurabot-send',
+          channel,
           workspace: route.workspace || null,
           originalSessionId: target || route.sessionId || null,
           requestedSessionId: target || route.sessionId || null,
@@ -1253,7 +1294,7 @@ export function createSessionRouter({
           redacted,
           receipt: res,
         };
-        recordDeliverySummary({ host: 'aurabot', ok: true, channel: 'aurabot-send', resolvedSessionId: resolved });
+        recordDeliverySummary({ host: 'aurabot', ok: true, channel, resolvedSessionId: resolved });
         return out;
       }
       stats.failed += 1;
@@ -1479,7 +1520,7 @@ export function createSessionRouter({
         ...v,
         online: k === 'native'
           ? Boolean(store)
-          : (k === 'aurabot' ? Boolean(resolveAurabotService()) : Boolean(online)),
+          : (k === 'aurabot' ? Boolean(resolveAurabotService() || isKernelAurabotReady() || resolveOutboxService()) : Boolean(online)),
         liveHostId: online ? online.id : null,
         liveSessionId: online && online.state ? (online.state.sessionId || null) : null,
       };
@@ -1504,6 +1545,9 @@ export function createSessionRouter({
     },
     setAurabotProvider(fn) {
       aurabotProviderRef = typeof fn === 'function' ? fn : null;
+    },
+    setOutboxProvider(fn) {
+      outboxProviderRef = typeof fn === 'function' ? fn : null;
     },
     files: Object.freeze({ routesFile }),
   };

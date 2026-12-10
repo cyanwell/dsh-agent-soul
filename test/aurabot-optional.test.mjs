@@ -6,106 +6,104 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  createRustAurabotCoordinator,
   mountAurabot,
   disposeHalfMounted,
   formatAurabotStatus,
   AURABOT_STATUS_MESSAGES,
-  handleAurabotApi,
-  handleAurabotStatic,
   AURABOT_API_PREFIX,
 } from '../src/aurabot/adapter/mount.mjs'
-import { createAurabotCtx } from '../src/aurabot/adapter/ctx.mjs'
 import { createWakeDeliverer } from '../src/events/deliver.mjs'
 import { createEventsIngress } from '../src/events/index.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const mountSrc = () => fs.readFileSync(path.join(ROOT, 'src/aurabot/adapter/mount.mjs'), 'utf8')
 
-test('mount.mjs keeps Aurabot as a full built-in capability without addon split or memory-mode hints', () => {
+test('mount.mjs is a pure-Rust coordinator with zero legacy JS host.js imports', () => {
   const src = mountSrc()
+  assert.equal(typeof createRustAurabotCoordinator, 'function')
   assert.equal(typeof mountAurabot, 'function')
   assert.equal(typeof disposeHalfMounted, 'function')
-  assert.equal(typeof handleAurabotApi, 'function')
-  assert.equal(typeof handleAurabotStatic, 'function')
-  assert.equal(typeof AURABOT_API_PREFIX, 'string')
-  assert.doesNotMatch(src, /扩展包|not-installed|memory-mode|mode\s*===\s*'memory'|\baddon\b/i)
+  assert.equal(AURABOT_API_PREFIX, '/api/aurabot/rust/api')
+  assert.doesNotMatch(src, /import\s*\(\s*['"]\.\.\/src\/host\.js['"]\s*\)/)
+  assert.doesNotMatch(src, /from\s+['"]\.\/(ctx|http|static|bridge-)/)
 
-  for (const state of ['mounted', 'loading', 'disabled', 'managed', 'failed']) {
-    const info = formatAurabotStatus({ state, error: state === 'failed' ? 'boom' : '' })
+  for (const state of ['mounted', 'loading', 'disabled', 'managed', 'readonly', 'unavailable', 'failed']) {
+    const info = formatAurabotStatus({ state, mode: 'rust', error: state === 'failed' ? 'boom' : '' })
     assert.equal(info.builtin, true)
     assert.equal(info.state, state)
+    assert.equal(info.mode, 'rust')
     assert.equal(info.ready, state === 'mounted')
     assert.equal(info.reason, AURABOT_STATUS_MESSAGES[state])
-    assert.doesNotMatch(info.reason, /扩展包|精简模式|memory/)
   }
-  const failed = formatAurabotStatus({ state: 'failed', error: 'host apply crashed' })
-  assert.equal(failed.error, 'host apply crashed')
+  const failed = formatAurabotStatus({ state: 'failed', error: 'init crashed' })
+  assert.equal(failed.error, 'init crashed')
 })
 
-test('mount.mjs passes outbox only through selectAurabotOutbox (never raw outbox)', () => {
-  const m = mountSrc()
-  assert.match(m, /const resolveOutbox = \(\) => selectAurabotOutbox\(resolveEgressMode\(\), typeof getOutbox === 'function' \? getOutbox\(\) : outbox\);/)
-  const getters = m.match(/get outbox\(\) \{ return resolveOutbox\(\); \}/g) || []
-  assert.equal(getters.length, 2, 'bridge 与 native 两种 runtime 均必须经 resolveOutbox 动态获取受控出站口')
-  assert.doesNotMatch(m, /^\s*outbox,\s*$/m, 'mount.mjs services 不允许直接暴露裸 outbox')
-})
-
-test('disposeHalfMounted really disposes timers, effects, events and sessionController on failure', async () => {
-  const ab = createAurabotCtx({ onebotConnect: false, log: () => {}, logLevel: 'error', services: {} })
-  let ticks = 0
-  let cleaned = 0
-  ab.ctx.interval(() => { ticks++ }, 5)
-  ab.ctx.effect(() => () => { cleaned++ }, 'test-effect')
-  assert.equal(ab.view().intervals, 1)
-
-  let controllerDisposed = 0
-  disposeHalfMounted({ ab, sessionController: { dispose () { controllerDisposed++ } } })
-  assert.equal(ab.view().intervals, 0)
-  assert.equal(cleaned, 1)
-  assert.equal(controllerDisposed, 1)
-
-  const before = ticks
-  await new Promise((r) => setTimeout(r, 30))
-  assert.equal(ticks, before, 'timer must stop firing after disposeHalfMounted')
-})
-
-test('mountAurabot cleans up half-mounted resources when host.apply throws', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-ab-half-mount-'))
-  let ticks = 0
-  let effectCleaned = 0
-  try {
-    await assert.rejects(
-      () => mountAurabot({
-        config: { quiet: true, dataDir: tmpDir, aurabot: { runtime: 'native' } },
-        control: null,
-        llm: { provider: 'mock', model: 'mock', ready: () => false },
-        outbox: null,
-        egressMode: 'off',
-        store: { load: () => null, create: () => {}, append: () => {} },
-        loop: { turn: async () => ({ text: '' }) },
-        tools: { tools: new Map(), guards: [] },
-        importHost: async () => ({
-          apply: async (ctx) => {
-            ctx.interval(() => { ticks++ }, 5)
-            ctx.effect(() => () => { effectCleaned++ }, 'partial-init')
-            throw new Error('simulated half-mount crash')
-          },
-        }),
-      }),
-      /simulated half-mount crash/,
-    )
-    assert.equal(effectCleaned, 1, 'half-mounted effect disposer must execute')
-    const afterFail = ticks
-    await new Promise((r) => setTimeout(r, 30))
-    assert.equal(ticks, afterFail, 'half-mounted interval must not leak after mount failure')
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+test('createRustAurabotCoordinator reflects kernel readiness and routes send via Rust Kernel or controlled outbox', async () => {
+  let kernelReady = true
+  const kernelCalls = []
+  const mockKernel = {
+    isReady: () => kernelReady,
+    aurabotApiWithStatus: async (method, subPath, body) => {
+      kernelCalls.push({ method, subPath, body })
+      return { ok: true, statusCode: 200, body: { ok: true, sent: true } }
+    },
   }
+  const obSent = []
+  let egressMode = 'off'
+  const fakeOutbox = {
+    send: async (target, text) => {
+      obSent.push({ target, text })
+      return { ok: true, messageId: 'm-1' }
+    },
+  }
+
+  const coord = createRustAurabotCoordinator({
+    config: { aurabot: { enabled: true } },
+    kernel: mockKernel,
+    getOutbox: () => fakeOutbox,
+    getEgressMode: () => egressMode,
+    readonly: false,
+  })
+
+  assert.deepEqual(coord.getStatus().mode, 'rust')
+  assert.equal(coord.getStatus().state, 'mounted')
+  assert.equal(coord.getStatus().ready, true)
+  assert.equal(coord.getOutbox(), null, 'egressMode=off 时绝不交出裸 outbox')
+
+  const svc = coord.getService()
+  assert.ok(svc)
+  const r1 = await svc.send({ target: 'group:10001', text: 'hello rust' })
+  assert.equal(r1.ok, true)
+  assert.equal(r1.via, 'rust-kernel')
+  assert.equal(kernelCalls.length, 1)
+  assert.equal(kernelCalls[0].subPath, 'test-send')
+
+  // Kernel 离线时按 egressMode 走受控 outbox；off 时拒绝
+  kernelReady = false
+  assert.equal(coord.getStatus().state, 'unavailable')
+  assert.equal(coord.getStatus().ready, false)
+  assert.equal(coord.getService(), null)
+
+  egressMode = 'onebot-http'
+  assert.equal(coord.getOutbox(), fakeOutbox)
+  const r2 = await coord.getService().send({ target: 'private:20002', text: 'fallback outbox' })
+  assert.equal(r2.ok, true)
+  assert.equal(r2.via, 'core-outbox')
+  assert.equal(obSent.length, 1)
+
+  // mountAurabot 兼容包装也返回纯 Rust 状态
+  kernelReady = true
+  const mounted = await mountAurabot({ config: { aurabot: { enabled: true } }, kernel: mockKernel, readonly: false })
+  assert.equal(mounted.status.mode, 'rust')
+  assert.equal(mounted.status.state, 'mounted')
+  assert.equal(mounted.status.ready, true)
 })
 
 test('events/deliver.mjs and events/index.mjs evaluate wakeDeliveryBlockedReason dynamically', async () => {
   let state = 'mounted'
-  const reasonFn = () => (state === 'mounted' ? 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行' : '')
+  const reasonFn = () => (state === 'mounted' ? 'QQ社交回复由 Pure-Rust AuraBot 处理；leadRelay的跨会话宪章链独立运行' : '')
 
   const d = createWakeDeliverer({
     enabled: () => !reasonFn(),
@@ -116,17 +114,15 @@ test('events/deliver.mjs and events/index.mjs evaluate wakeDeliveryBlockedReason
     },
   })
   assert.equal(d.view().enabled, false)
-  assert.equal(d.view().disabledReason, 'QQ社交回复由Aurabot处理；leadRelay的跨会话宪章链独立运行')
+  assert.equal(d.view().disabledReason, 'QQ社交回复由 Pure-Rust AuraBot 处理；leadRelay的跨会话宪章链独立运行')
 
-  // Simulate Aurabot mount failure / disabled -> unblock dynamically
-  state = 'failed'
+  state = 'unavailable'
   assert.equal(d.view().enabled, true)
   assert.equal(d.view().disabledReason, '')
   const res = await d.deliver([{ chatId: 'group:90000001', text: 'fallback delivery', eventId: 'ev_dyn_1' }])
   assert.equal(res.ok, true)
   assert.equal(res.delivered, 1)
 
-  // Verify createEventsIngress also accepts dynamic wakeDeliveryBlockedReason function
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'as-ev-dyn-'))
   try {
     let blocked = true

@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readAllSessionViaBridge, readSessionViaBridge } from '../src/adapters/bridge-sessions.mjs';
-import { createBridgeWorkspaceRegistry } from '../src/aurabot/adapter/bridge-workspaces.mjs';
-import { createBridgeServices } from '../src/aurabot/adapter/bridge-services.mjs';
 
 test('readSessionViaBridge preserves host tail completeness metadata', async () => {
   let received;
@@ -40,46 +38,4 @@ test('readAllSessionViaBridge validates the complete host tail receipt before no
   ]) {
     await assert.rejects(readAllSessionViaBridge(makeControl({ ...valid, ...patch }), 'session-9', { tailFrames: 8000 }), /尾读回执字段不一致或缺失/, name);
   }
-});
-
-test('workspace bridge registry routes archiveSession through the host service allowlist', async () => {
-  const calls = [];
-  const control = {
-    whoHas: (cap) => [{ id: cap + '-host', host: 'dsh' }],
-    exec: async (...args) => {
-      calls.push(args);
-      const [, cap, action, payload] = args;
-      if (cap === 'workspaces' && ['list', 'ensure', 'get'].includes(action)) return { action, items: [] };
-      if (cap === 'service' && action === 'call' && payload?.name === 'workspaceRegistry' && payload?.method === 'archiveSession' && payload?.args?.length === 1) {
-        return payload.args[0] === 'failed-session' ? { ok: false, code: 'archive-failed' } : null;
-      }
-      throw Object.assign(new Error('bridge bad-request: operation not allowlisted'), { code: 'bad-request' });
-    },
-  };
-  const registry = createBridgeWorkspaceRegistry(control);
-  const receipt = await registry.archiveSession(' session-1 ');
-  assert.equal(receipt, null);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], 'service-host');
-  assert.equal(calls[0][1], 'service');
-  assert.equal(calls[0][2], 'call');
-  assert.deepEqual(calls[0][3], { name: 'workspaceRegistry', method: 'archiveSession', args: ['session-1'] });
-  await assert.rejects(registry.archiveSession('failed-session'), /archive-failed/);
-  await assert.rejects(registry.archiveSession('  '), /需要 sessionId/);
-});
-
-test('workspaceRegistry service bridge exposes the same allowlisted archive action', async () => {
-  const calls = [];
-  const control = {
-    whoHas: () => [{ id: 'host-1', host: 'dsh' }],
-    exec: async (...args) => { calls.push(args); return { archived: true }; },
-  };
-  const services = createBridgeServices(control);
-  const receipt = await services.workspaceRegistry.archiveSession('session-2');
-  assert.deepEqual(receipt, { archived: true });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][1], 'service');
-  assert.equal(calls[0][2], 'call');
-  assert.deepEqual(calls[0][3], { name: 'workspaceRegistry', method: 'archiveSession', args: ['session-2'] });
-  await assert.rejects(services.workspaceRegistry.archiveSession(''), /需要 sessionId/);
 });

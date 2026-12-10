@@ -233,6 +233,7 @@
           <button class="as-btn as-btn-ghost" id="btnGoQqWizard" type="button" title="打开 4 步新手引导填写机器人 QQ 与主人 QQ">4 步新手引导 / 填 QQ 号</button>
           <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">1 · 探测网关状态</button>
           <button class="as-btn as-btn-ghost" id="btnStartSnowluma" type="button" style="display:none;border-color:var(--status-warn-border);color:var(--status-warn)" title="检测到本地 OneBot 网关离线，一键拉起 SnowLuma 并在启动后自动复探">▶ 启动 SnowLuma 网关</button>
+          <button class="as-btn as-btn-ghost" id="btnAttachSnowluma" type="button" style="display:none" title="附着本机已运行的 SnowLuma / QQ 进程">附着 SnowLuma</button>
           <a class="as-btn as-btn-ghost" id="btnOpenSnowlumaWebui" href="http://127.0.0.1:5099" target="_blank" rel="noopener noreferrer" style="display:none;border-color:var(--status-warn-border);color:var(--status-warn);text-decoration:none" title="在浏览器打开本机 SnowLuma 控制台检查 QQ 挂载与注入状态">打开 SnowLuma WebUI (127.0.0.1:5099) ↗</a>
           <button class="as-btn as-btn-ghost" id="btnRestartSnowluma" type="button" style="display:none" title="重启 SnowLuma 进程并在启动后重新探诊">重启 SnowLuma</button>
           <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">2 · 一键打通连接</button>
@@ -331,6 +332,7 @@ const S = {
   wakerView: 'all',
   wakerData: null,
   liveData: null,
+  qqProbe: null,
 };
 
 function switchTab(t, updateHash = true) {
@@ -368,14 +370,19 @@ function fmtAgo(iso) {
 
 /* ── 1. AuraBot 徽章状态 ── */
 async function refreshAbBadge() {
-  const st = await apiGet('/api/aurabot/rust/status', { timeoutMs: 4000 }).catch(() => null);
+  const [st, probe] = await Promise.all([
+    apiGet('/api/aurabot/rust/status', { timeoutMs: 4000 }).catch(() => null),
+    S.qqProbe ? Promise.resolve(S.qqProbe) : apiGet('/api/aurabot/qq-probe', { timeoutMs: 4000 }).catch(() => null),
+  ]);
+  if (probe && probe.status) S.qqProbe = probe;
   const el = $('badgeAb');
   if (!el) return;
+  const qqReady = Boolean(S.qqProbe && S.qqProbe.status === 'ready');
   if (st && st.ok !== false) {
-    el.textContent = st.online ? '在线' : (st.enabled ? '待命' : '关闭');
+    el.textContent = (st.online || qqReady) ? '在线' : (st.enabled ? '待命' : '关闭');
     el.classList.toggle('hot', Boolean(st.recentErrorCount > 0));
   } else {
-    el.textContent = '离线';
+    el.textContent = qqReady ? '在线' : '离线';
   }
 }
 
@@ -408,6 +415,7 @@ function renderQqProbeResult(probe) {
   const detailEl = $('qqProbeDetail');
   const badge = $('badgeQq');
   const startBtn = $('btnStartSnowluma');
+  const attachBtn = $('btnAttachSnowluma');
   const openWebuiBtn = $('btnOpenSnowlumaWebui');
   const restartBtn = $('btnRestartSnowluma');
 
@@ -418,6 +426,7 @@ function renderQqProbeResult(probe) {
     detailEl.style.display = 'none';
     if (badge) badge.textContent = '异常';
     if (startBtn) startBtn.style.display = 'none';
+    if (attachBtn) attachBtn.style.display = 'none';
     if (openWebuiBtn) openWebuiBtn.style.display = 'none';
     if (restartBtn) restartBtn.style.display = 'none';
     setRailStep(1, 'bad', '无法连接探诊接口');
@@ -459,6 +468,9 @@ function renderQqProbeResult(probe) {
     openWebuiBtn.href = safeWebuiUrl;
     openWebuiBtn.textContent = '打开 SnowLuma WebUI (' + safeWebuiUrl.replace(/^https?:\/\//i, '') + ') ↗';
     openWebuiBtn.style.display = (isHookPending || webuiReachable || probe.status === 'not_logged_in') ? '' : 'none';
+  }
+  if (attachBtn) {
+    attachBtn.style.display = (isHookPending || probe.status === 'gateway_offline') ? '' : 'none';
   }
   if (restartBtn) {
     restartBtn.style.display = isHookPending ? '' : 'none';
@@ -565,7 +577,9 @@ async function runQqProbe(silent = false) {
     if (cfgP) qs.set('onebotConfigPath', cfgP);
     const url = '/api/aurabot/qq-probe' + (qs.toString() ? '?' + qs.toString() : '');
     const res = await apiGet(url, { timeoutMs: 10000 });
+    if (res && res.status) S.qqProbe = res;
     renderQqProbeResult(res);
+    refreshAbBadge();
     if (!silent) {
       toast(res && res.status === 'ready' ? 'QQ / OneBot 网关已就绪' : ((res && res.hint) || '探测完成'), res && res.status === 'ready' ? 'ok' : 'warn');
     }
@@ -584,7 +598,7 @@ async function startSnowlumaGateway() {
     btn.textContent = '正在启动 SnowLuma…';
   }
   try {
-    const res = await apiPost('/aurabot/api/snowluma/start', {}, { timeoutMs: 18000 });
+    const res = await apiPost('/api/aurabot/rust/api/snowluma/start', {}, { timeoutMs: 18000 });
     if (res && res.ok !== false) {
       toast((res && res.message) || '已触发 SnowLuma 网关启动，正在复探端口状态…', 'ok', 3600);
       studio.refresh();
@@ -603,6 +617,32 @@ async function startSnowlumaGateway() {
   }
 }
 
+async function attachSnowlumaGateway() {
+  const btn = $('btnAttachSnowluma');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '正在附着 SnowLuma…';
+  }
+  try {
+    const res = await apiPost('/api/aurabot/rust/api/snowluma/attach', {}, { timeoutMs: 18000 });
+    if (res && res.ok !== false) {
+      toast((res && res.message) || '已触发 SnowLuma 附着检测，正在复探端口状态…', 'ok', 3600);
+      studio.refresh();
+      refreshAbBadge();
+      setTimeout(() => { runQqProbe(true); }, 1500);
+    } else {
+      toast((res && (res.error || res.message)) || '附着 SnowLuma 失败', 'bad', 4200);
+    }
+  } catch (err) {
+    toast('附着 SnowLuma 异常：' + err.message, 'bad');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '附着 SnowLuma';
+    }
+  }
+}
+
 async function restartSnowlumaGateway() {
   const btn = $('btnRestartSnowluma');
   if (btn) {
@@ -610,7 +650,7 @@ async function restartSnowlumaGateway() {
     btn.textContent = '正在重启 SnowLuma…';
   }
   try {
-    await apiPost('/aurabot/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
+    await apiPost('/api/aurabot/rust/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
     await new Promise((r) => setTimeout(r, 900));
     await startSnowlumaGateway();
   } finally {
@@ -967,6 +1007,7 @@ $('btnGoQqWizard').addEventListener('click', () => {
 });
 $('btnQqProbe').addEventListener('click', () => runQqProbe(false));
 $('btnStartSnowluma').addEventListener('click', () => startSnowlumaGateway());
+$('btnAttachSnowluma').addEventListener('click', () => attachSnowlumaGateway());
 $('btnRestartSnowluma').addEventListener('click', () => restartSnowlumaGateway());
 $('btnQqConnect').addEventListener('click', () => runQqConnect());
 

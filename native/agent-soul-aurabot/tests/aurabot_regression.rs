@@ -1439,3 +1439,1016 @@ async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 用例 14：配置 Schema 加固（别名去重、宽容旧 JS 类型、旧嵌套 voice 迁移、BreezeBlue 三语、Public 脱敏）
+#[test]
+fn test_14_config_hardening_dedup_coercion_voice_migration_and_public_view() {
+    let raw = json!({
+        "botQQ": "10000001",
+        "botQq": "",
+        "ownerQQ": 10000002u64,
+        "ownerQq": "10000002",
+        "approvalViaQQ": false,
+        "approvalViaQq": true,
+        "allow": {
+            "private": "20001, 20002\n20003",
+            "groups": [80001u64, "80002"]
+        },
+        "allowedGroups": "80003;80002",
+        "titleFilter": {
+            "groups": "80001\n80002"
+        },
+        "files": {
+            "maxMB": 128,
+            "maxMb": 64
+        },
+        "onebot": {
+            "token": "OB_TOK_ALIAS_999",
+            "accessToken": ""
+        },
+        "diary": {
+            "audienceQQs": [30001u64, "30002"],
+            "audienceQqs": ""
+        },
+        "visionModel": "",
+        "memory": {
+            "consolidateTimes": "03:00, 15:30"
+        },
+        "group": {
+            "wakeWords": "星语，小鲸",
+            "interests": "米饭\n游戏",
+            "quietHours": [2],
+            "overrides": {
+                "80001": {
+                    "engageSec": 0,
+                    "wakeWords": "大鲸鱼,小鲸"
+                }
+            }
+        },
+        "voice": {
+            "engine": "breezeblue",
+            "breezeVoiceId": "zh-voice-01",
+            "breezeVoiceIdEn": "en-voice-02",
+            "breezeVoiceIdJa": "ja-voice-03",
+            "breezeKeyFile": r"C:\private\breeze.key",
+            "http": { "urlTemplate": "http://127.0.0.1:8899/say?text={text}" },
+            "cosyvoice": { "url": "http://127.0.0.1:50001", "mode": "zero_shot", "spkId": "少女" },
+            "gptsovits": { "url": "http://127.0.0.1:9881" }
+        },
+        "chatModels": [
+            { "id": "m1", "model": "deepseek-chat", "apiKey": "demo_model_key_placeholder_001" }
+        ]
+    });
+
+    let cfg = AurabotConfig::from_json_str(&raw.to_string()).expect("pre-normalized config load");
+    assert_eq!(cfg.bot_qq, "10000001");
+    assert_eq!(cfg.owner_qq, "10000002");
+    assert!(cfg.approval_via_qq);
+    assert_eq!(cfg.allow.private, vec!["20001", "20002", "20003"]);
+    assert_eq!(cfg.allow.groups, vec!["80001", "80002", "80003"]);
+    assert_eq!(cfg.title_filter.groups, vec!["80001", "80002"]);
+    assert_eq!(cfg.onebot.access_token, "OB_TOK_ALIAS_999");
+    assert_eq!(cfg.files.max_mb, 64);
+    assert_eq!(cfg.diary.audience_qqs, "30001,30002");
+    assert!(cfg.vision_model.is_none());
+    assert_eq!(cfg.memory.consolidate_times, vec!["03:00", "15:30"]);
+    assert_eq!(cfg.group.policy.quiet_hours, [1, 8]);
+    assert_eq!(cfg.group.policy.wake_words, vec!["星语", "小鲸"]);
+    assert_eq!(cfg.group.policy.interests, vec!["米饭", "游戏"]);
+    assert_eq!(cfg.voice.engine, "breeze");
+    assert_eq!(cfg.voice.http_url_template, "http://127.0.0.1:8899/say?text={text}");
+    assert_eq!(cfg.voice.cosyvoice_url, "http://127.0.0.1:50001");
+    assert_eq!(cfg.voice.cosyvoice_mode, "zero_shot");
+    assert_eq!(cfg.voice.cosyvoice_spk_id, "少女");
+    assert_eq!(cfg.voice.gptsovits_url, "http://127.0.0.1:9881");
+    assert_eq!(cfg.voice.breeze_voice_id_en, "en-voice-02");
+    assert_eq!(cfg.voice.breeze_voice_id_ja, "ja-voice-03");
+
+    // PublicAurabotConfig：暴露 chatModels（脱敏）和 voice（不含 breezeKeyFile 路径）
+    let pub_cfg = cfg.to_public();
+    let pub_str = serde_json::to_string(&pub_cfg).unwrap();
+    assert!(!pub_str.contains(r"C:\private\breeze.key"));
+    assert!(!pub_str.contains("demo_model_key_placeholder_001"));
+    assert!(!pub_str.contains("OB_TOK_ALIAS_999"));
+    assert!(pub_cfg.voice.breeze_key_file_set);
+    assert!(pub_cfg.chat_models.is_some());
+}
+
+/// 用例 15：群删除防复活 + 部分 group.overrides 合并 + whole-map 替换 + ChatHub 单群 engageSec 与混合回合隔离
+#[tokio::test]
+async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_turn() {
+    use agent_soul_aurabot::chat::group_policy::policy_for;
+
+    let base = AurabotConfig::from_json_str(&json!({
+        "enabled": true,
+        "dryRun": false,
+        "botQq": "10000001",
+        "ownerQq": "10000002",
+        "allow": { "groups": ["8001", "8002", "8003"] },
+        "group": {
+            "cooldownSec": 120,
+            "engageSec": 180,
+            "overrides": {
+                "8001": { "engageSec": 0 },
+                "8002": { "cooldownSec": 45 }
+            }
+        }
+    }).to_string())
+    .unwrap();
+
+    // 1) 面板仅传 allow.groups 删除 8002：绝不从旧 allowedGroups 复活 8002
+    let after_del = AurabotConfig::merge_from_panel(
+        &base,
+        &json!({ "allow": { "groups": ["8001", "8003"] } }),
+    )
+    .unwrap();
+    assert_eq!(after_del.allow.groups, vec!["8001", "8003"]);
+    assert_eq!(after_del.allowed_groups, vec!["8001", "8003"]);
+
+    // 反之仅传 allowedGroups 删除 8003：绝不从旧 allow.groups 复活 8003
+    let after_del2 = AurabotConfig::merge_from_panel(
+        &after_del,
+        &json!({ "allowedGroups": ["8001"] }),
+    )
+    .unwrap();
+    assert_eq!(after_del2.allow.groups, vec!["8001"]);
+    assert_eq!(after_del2.allowed_groups, vec!["8001"]);
+
+    // 2) 部分 group.overrides 继承全局未设置字段
+    let p8001 = policy_for(&base.group.policy, &base.group.overrides, "8001");
+    assert_eq!(p8001.engage_sec, 0);
+    assert_eq!(p8001.cooldown_sec, 120); // 继承自全局
+
+    let p8002 = policy_for(&base.group.policy, &base.group.overrides, "8002");
+    assert_eq!(p8002.engage_sec, 180); // 继承自全局
+    assert_eq!(p8002.cooldown_sec, 45);
+
+    // 3) merge_from_panel 传入 group.overrides 时整图替换（删除 8002 的 override 不复活）
+    let after_ov_replace = AurabotConfig::merge_from_panel(
+        &base,
+        &json!({ "group": { "overrides": { "8001": { "engageSec": 0 } } } }),
+    )
+    .unwrap();
+    assert!(after_ov_replace.group.overrides.contains_key("8001"));
+    assert!(!after_ov_replace.group.overrides.contains_key("8002"));
+
+    // 4) ChatHub::finish_turn 使用单群覆盖 engageSec（8001 为 0 -> 不设追聊窗；8002 为 180 -> 设追聊窗）
+    let hub = ChatHub::new(50);
+    let g8001 = ChatTarget::group("8001", "群8001");
+    let g8002 = ChatTarget::group("8002", "群8002");
+    hub.ingest_message(
+        &base,
+        g8001.clone(),
+        BufferedMessage {
+            message_id: Some(1),
+            sender_id: "2001".into(),
+            sender_name: "路人甲".into(),
+            text: "你好".into(),
+            timestamp_ms: 1000,
+            is_self: false,
+            from_owner: false,
+            filtered_title: None,
+        },
+    );
+    hub.ingest_message(
+        &base,
+        g8002.clone(),
+        BufferedMessage {
+            message_id: Some(2),
+            sender_id: "2001".into(),
+            sender_name: "路人甲".into(),
+            text: "你好".into(),
+            timestamp_ms: 1000,
+            is_self: false,
+            from_owner: false,
+            filtered_title: None,
+        },
+    );
+    let turns = hub.flush_ready_turns(&base, |c| format!("s-{}", c.chat_id), 20_000);
+    assert_eq!(turns.len(), 2);
+    hub.finish_turn(&base, "s-group:8001", true, 25_000);
+    hub.finish_turn(&base, "s-group:8002", true, 25_000);
+    assert_eq!(hub.engaged_until("8001"), 0);
+    assert_eq!(hub.engaged_until("8002"), 25_000 + 180_000);
+
+    // 5) 混合回合（鱼头衔成员 + 普通群友同窗）：
+    //    turn.from_filtered_title 必须为 None，只剥受控成员的 At/Reply，保留对普通群友的 Reply
+    let hub2 = ChatHub::new(50);
+    let gmix = ChatTarget::group("8002", "混合群");
+    hub2.ingest_message(
+        &base,
+        gmix.clone(),
+        BufferedMessage {
+            message_id: Some(101),
+            sender_id: "1001".into(),
+            sender_name: "小鱼AI".into(),
+            text: "问个问题".into(),
+            timestamp_ms: 1000,
+            is_self: false,
+            from_owner: false,
+            filtered_title: Some("鱼".into()),
+        },
+    );
+    hub2.ingest_message(
+        &base,
+        gmix.clone(),
+        BufferedMessage {
+            message_id: Some(102),
+            sender_id: "2001".into(),
+            sender_name: "真人朋友".into(),
+            text: "我也想问".into(),
+            timestamp_ms: 1500,
+            is_self: false,
+            from_owner: false,
+            filtered_title: None,
+        },
+    );
+    let mix_turns = hub2.flush_ready_turns(&base, |c| format!("mix-{}", c.chat_id), 20_000);
+    assert_eq!(mix_turns.len(), 1);
+    assert!(mix_turns[0].from_filtered_title.is_none());
+    assert!(mix_turns[0].filtered_senders.contains("1001"));
+    assert!(mix_turns[0].filtered_message_ids.contains("101"));
+
+    // 捕获发出的消息段：对普通成员 102 的 Reply 必须保留，对受控成员 1001 的 At 和 101 的 Reply 必须剥除
+    struct CaptureGateway(parking_lot::Mutex<Vec<OneBotSegment>>);
+    impl OutboxGateway for CaptureGateway {
+        fn egress_mode(&self) -> EgressMode {
+            EgressMode::OnebotHttp
+        }
+        fn send_segments<'a>(
+            &'a self,
+            _chat_id: &'a str,
+            segments: &'a [OneBotSegment],
+            _note: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<i64>, OutboxGatewayError>> + Send + 'a>> {
+            *self.0.lock() = segments.to_vec();
+            Box::pin(async { Ok(Some(999)) })
+        }
+        fn send_poke<'a>(
+            &'a self,
+            _chat_id: &'a str,
+            _user_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), OutboxGatewayError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn act<'a>(
+            &'a self,
+            _action: &'a str,
+            _params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, OutboxGatewayError>> + Send + 'a>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+    }
+
+    let cap = CaptureGateway(parking_lot::Mutex::new(Vec::new()));
+    hub2.deliver_turn_reply(
+        &base,
+        &mix_turns[0],
+        "<at:1001> 收到啦",
+        vec![
+            OneBotSegment::reply("102"), // 普通成员消息 -> 保留！
+            OneBotSegment::reply("101"), // 受控成员消息 -> 剥除！
+            OneBotSegment::at("1001"),   // 受控成员 -> 剥除！
+            OneBotSegment::at("2001"),   // 普通成员 -> 保留！
+        ],
+        None,
+        &cap,
+    )
+    .await
+    .unwrap();
+    let sent = cap.0.lock().clone();
+    assert!(sent.contains(&OneBotSegment::reply("102")));
+    assert!(!sent.contains(&OneBotSegment::reply("101")));
+    assert!(sent.contains(&OneBotSegment::at("2001")));
+    assert!(!sent.contains(&OneBotSegment::at("1001")));
+}
+
+/// 用例 16：`inbound.rs` + `access.rs` + `commands.rs` + `reply_parser.rs` 完整管线测试
+#[test]
+fn test_16_inbound_access_commands_and_reply_parser() {
+    use agent_soul_aurabot::chat::access::{check_allowed, PermissionLevel};
+    use agent_soul_aurabot::chat::commands::{
+        execute_command, parse_command, CommandAction, CommandExecContext, CommandKind, MuteStore,
+    };
+    use agent_soul_aurabot::chat::hub::ChatKind;
+    use agent_soul_aurabot::chat::inbound::{
+        is_sticker_segment, parse_onebot_event, InboundEvent,
+    };
+    use agent_soul_aurabot::chat::reply_parser::{
+        parse_reply, ReplyAction, ReplyParseOptions, MAX_GROUP_BUBBLES, MAX_OUTBOUND_CHARS,
+        MAX_PRIVATE_BUBBLES,
+    };
+    use agent_soul_aurabot::onebot::GroupMemberInfo;
+
+    let bot_qq = "10000001";
+    let owner_qq = "10000002";
+
+    // 1) inbound.rs：群消息（含 at_self / at_all / at_others / reply / face / sticker / photo / record / json 卡片）
+    let raw_group = json!({
+        "post_type": "message",
+        "message_type": "group",
+        "self_id": 10000001u64,
+        "group_id": 80001u64,
+        "user_id": 10000002u64,
+        "message_id": 5001,
+        "time": 1700000000u64,
+        "sender": { "user_id": 10000002u64, "nickname": "测试主人", "card": "群名片", "title": "主人", "role": "owner" },
+        "message": [
+            { "type": "reply", "data": { "id": "4999" } },
+            { "type": "at", "data": { "qq": "10000001" } },
+            { "type": "at", "data": { "qq": "all" } },
+            { "type": "at", "data": { "qq": "20005", "name": "小明" } },
+            { "type": "text", "data": { "text": "看看这个" } },
+            { "type": "face", "data": { "id": "264" } },
+            { "type": "image", "data": { "file": "photo.jpg", "sub_type": 0 } },
+            { "type": "image", "data": { "file": "st.gif", "sub_type": 1, "summary": "[贴贴]" } },
+            { "type": "record", "data": { "file": "voice.amr" } },
+            { "type": "json", "data": { "data": "{\"meta\":{\"detail_1\":{\"title\":\"哔哩哔哩\",\"desc\":\"超导视频\",\"qqdocurl\":\"https://b23.tv/abc?x=1\"}}}" } }
+        ]
+    });
+
+    assert!(!is_sticker_segment(&json!({ "type": "image", "data": { "file": "a.jpg", "sub_type": 0 } })));
+    assert!(is_sticker_segment(&json!({ "type": "image", "data": { "file": "b.gif", "sub_type": 1 } })));
+    assert!(is_sticker_segment(&json!({ "type": "mface", "data": { "emoji_id": "e1" } })));
+
+    let parsed = match parse_onebot_event(&raw_group, bot_qq) {
+        InboundEvent::Message(m) => m,
+        other => panic!("expected Message, got {other:?}"),
+    };
+    assert_eq!(parsed.kind, ChatKind::Group);
+    assert!(parsed.at_self);
+    assert!(parsed.at_all);
+    assert_eq!(parsed.at_others, vec!["20005"]);
+    assert_eq!(parsed.reply_id.as_deref(), Some("4999"));
+    assert_eq!(parsed.images.len(), 1);
+    assert_eq!(parsed.stickers.len(), 1);
+    assert_eq!(parsed.records.len(), 1);
+    assert!(parsed.text.contains("<face:捂脸>"));
+    assert!(parsed.text.contains("哔哩哔哩"));
+    assert!(parsed.text.contains("https://b23.tv/abc"));
+
+    // Poke & Meta 事件
+    let poke_ev = parse_onebot_event(
+        &json!({
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "group_id": 80001u64,
+            "user_id": 20005u64,
+            "target_id": 10000001u64
+        }),
+        bot_qq,
+    );
+    match poke_ev {
+        InboundEvent::Poke(p) => {
+            assert!(p.is_target_self);
+            assert_eq!(p.chat_id, "group:80001");
+        }
+        other => panic!("expected Poke, got {other:?}"),
+    }
+
+    let meta_ev = parse_onebot_event(
+        &json!({ "post_type": "meta_event", "meta_event_type": "heartbeat", "interval": 5000 }),
+        bot_qq,
+    );
+    assert!(matches!(meta_ev, InboundEvent::Meta { ref meta_event_type, .. } if meta_event_type == "heartbeat"));
+
+    // 2) access.rs 四档权限判定
+    let cfg = AurabotConfig::from_json_str(&json!({
+        "enabled": false,
+        "botQq": bot_qq,
+        "ownerQq": owner_qq,
+        "ownerLevel": "full",
+        "allow": { "private": ["30001"], "groups": ["80001"] }
+    }).to_string())
+    .unwrap();
+
+    let dec_group_owner = check_allowed(&cfg, &parsed);
+    assert!(dec_group_owner.allowed);
+    assert!(dec_group_owner.is_owner);
+    assert_eq!(dec_group_owner.level, PermissionLevel::GroupFull);
+    assert!(!dec_group_owner.level.allows_local_tools());
+
+    let priv_owner_msg = match parse_onebot_event(
+        &json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 10000002u64,
+            "message": [{ "type": "text", "data": { "text": "/on" } }]
+        }),
+        bot_qq,
+    ) {
+        InboundEvent::Message(m) => m,
+        _ => unreachable!(),
+    };
+    let dec_priv_owner = check_allowed(&cfg, &priv_owner_msg);
+    assert!(dec_priv_owner.allowed);
+    assert_eq!(dec_priv_owner.level, PermissionLevel::Full);
+    assert!(dec_priv_owner.level.allows_local_tools());
+
+    let stranger_msg = match parse_onebot_event(
+        &json!({
+            "post_type": "message",
+            "message_type": "private",
+            "user_id": 999999u64,
+            "message": [{ "type": "text", "data": { "text": "/ping" } }]
+        }),
+        bot_qq,
+    ) {
+        InboundEvent::Message(m) => m,
+        _ => unreachable!(),
+    };
+    assert!(!check_allowed(&cfg, &stranger_msg).allowed);
+
+    // 3) commands.rs：中英文别名、全角 ／、enabled==false 时主人命令依然可执行
+    assert_eq!(parse_command("／静音 30").unwrap().kind, CommandKind::Mute);
+    assert_eq!(parse_command("／静音 30").unwrap().arg, "30");
+    assert_eq!(parse_command("/new").unwrap().kind, CommandKind::Reset);
+    assert_eq!(parse_command("/画一只蓝色蝴蝶").unwrap().kind, CommandKind::Draw);
+    assert_eq!(parse_command("/画一只蓝色蝴蝶").unwrap().arg, "一只蓝色蝴蝶");
+    assert_eq!(parse_command("/动图 眨眼").unwrap().kind, CommandKind::Gif);
+    assert_eq!(parse_command("/人设 yanqing").unwrap().kind, CommandKind::Persona);
+
+    let mutes = MuteStore::in_memory();
+    let ctx = CommandExecContext {
+        cfg: &cfg, // enabled == false!
+        mutes: &mutes,
+        available_personas: &["yanqing".into(), "dafeiyu".into()],
+        mood_label: Some("心情不错"),
+        received_today: 12,
+        sent_today: 8,
+        now_ms: 1_000_000,
+    };
+    let on_cmd = parse_command("/on").unwrap();
+    let on_out = execute_command(&on_cmd, &priv_owner_msg, &ctx);
+    assert!(on_out.allowed);
+    assert_eq!(on_out.action, CommandAction::ToggleEnabled { enabled: true });
+
+    // 非主人在 enabled==false 时连 /ping 都不应触发
+    let ping_cmd = parse_command("/ping").unwrap();
+    assert!(!execute_command(&ping_cmd, &stranger_msg, &ctx).allowed);
+
+    // 主人 /mute 10 与 /unmute
+    let mute_cmd = parse_command("/mute 10").unwrap();
+    assert!(execute_command(&mute_cmd, &priv_owner_msg, &ctx).allowed);
+    assert!(mutes.is_muted(&priv_owner_msg.chat_id, 1_000_000 + 60_000));
+    let unmute_cmd = parse_command("/unmute").unwrap();
+    assert!(execute_command(&unmute_cmd, &priv_owner_msg, &ctx).allowed);
+    assert!(!mutes.is_muted(&priv_owner_msg.chat_id, 1_000_000 + 60_000));
+
+    // 4) reply_parser.rs：thinking 剥离、多动作解析、群聊 3 气泡/私聊 5 气泡上限、1500 字截断、群提及与 <face:微笑>
+    let members = vec![
+        GroupMemberInfo {
+            group_id: 80001,
+            user_id: 20005,
+            nickname: "小明".into(),
+            card: "小明".into(),
+            title: "".into(),
+            role: "member".into(),
+        },
+        GroupMemberInfo {
+            group_id: 80001,
+            user_id: 1001,
+            nickname: "小鱼AI".into(),
+            card: "小鱼AI".into(),
+            title: "鱼".into(),
+            role: "member".into(),
+        },
+    ];
+    let is_fish = |uid: &str| uid == "1001";
+    let raw_reply = "<thinking>内部推理不准发出去</thinking>\
+        <reply:4999> **第一条** @小明 <face:微笑> ||| <voice>你好呀语音</voice> ||| <sticker:开心> ||| <poke> ||| ![图](https://example.com/a.png) ||| 第二条 ||| 第三条 ||| 第四条";
+    let group_res = parse_reply(
+        raw_reply,
+        &ReplyParseOptions {
+            kind: ChatKind::Group,
+            allow_faces: true,
+            from_filtered_title: false,
+            group_members: &members,
+            is_filtered_uid: &is_fish,
+        },
+    );
+    assert!(!group_res.silent);
+    assert!(group_res
+        .actions
+        .iter()
+        .any(|a| matches!(a, ReplyAction::ReplyRef { id } if id == "4999")));
+    assert!(group_res
+        .actions
+        .iter()
+        .any(|a| matches!(a, ReplyAction::Voice { text } if text == "你好呀语音")));
+    assert!(group_res
+        .actions
+        .iter()
+        .any(|a| matches!(a, ReplyAction::Sticker { tag } if tag == "开心")));
+    assert!(group_res.actions.iter().any(|a| matches!(a, ReplyAction::Poke)));
+    assert!(group_res
+        .actions
+        .iter()
+        .any(|a| matches!(a, ReplyAction::Image { source } if source == "https://example.com/a.png")));
+
+    let group_text_bubbles: Vec<_> = group_res
+        .actions
+        .iter()
+        .filter(|a| matches!(a, ReplyAction::Text { .. }))
+        .collect();
+    assert_eq!(group_text_bubbles.len(), MAX_GROUP_BUBBLES);
+    if let ReplyAction::Text { text, segments } = group_text_bubbles[0] {
+        assert!(!text.contains("**"));
+        assert!(!text.contains("内部推理"));
+        assert!(segments.contains(&OneBotSegment::at("20005")));
+        assert!(segments.contains(&OneBotSegment::face("14"))); // 微笑 = 14
+    }
+
+    // 私聊上限 5 气泡 + 1500 字截断
+    let many_priv = "a1 ||| a2 ||| a3 ||| a4 ||| a5 ||| a6 ||| a7";
+    let priv_res = parse_reply(many_priv, &ReplyParseOptions::default());
+    let priv_texts = priv_res
+        .actions
+        .iter()
+        .filter(|a| matches!(a, ReplyAction::Text { .. }))
+        .count();
+    assert_eq!(priv_texts, MAX_PRIVATE_BUBBLES);
+
+    let huge = "字".repeat(2000);
+    let huge_res = parse_reply(&huge, &ReplyParseOptions::default());
+    if let ReplyAction::Text { text, .. } = &huge_res.actions[0] {
+        assert_eq!(text.chars().count(), MAX_OUTBOUND_CHARS);
+    } else {
+        panic!("expected text action");
+    }
+}
+
+/// 用例 17：`voice.rs` 口语净化、三语路由、BreezeBlue 回退本地 HTTP TTS 原子落盘、SenseVoice ASR 回环
+#[tokio::test]
+async fn test_17_voice_sanitize_trilingual_breeze_fallback_and_asr() {
+    use agent_soul_aurabot::config::VoiceConfig;
+    use agent_soul_aurabot::voice::{
+        pick_breeze_voice, sanitize_spoken, synthesize_speech, transcribe_audio_http,
+    };
+    use axum::http::HeaderMap;
+    use axum::routing::post;
+    use axum::Router as AxRouter;
+
+    // 1) sanitize_spoken
+    let dirty_spoken = "看看 ```rust\nfn main(){}\n``` 代码 `foo()` 链接 https://example.com/test 路径 C:\\Windows\\System32\\cmd.exe @小明 联系 alice@example.com <face:微笑> **你好呀**，今天开心吗！";
+    let clean = sanitize_spoken(dirty_spoken);
+    assert!(!clean.contains("fn main"));
+    assert!(!clean.contains("foo()"));
+    assert!(!clean.contains("https://"));
+    assert!(!clean.contains("System32"));
+    assert!(!clean.contains("<face:"));
+    assert!(!clean.contains("**"));
+    assert!(clean.contains("alice@example.com"));
+    assert!(clean.contains("你好呀，今天开心吗！"));
+
+    // 2) pick_breeze_voice 三语检测
+    let vcfg = VoiceConfig {
+        breeze_voice_id: "zh_id".into(),
+        breeze_voice_id_en: "en_id".into(),
+        breeze_voice_id_ja: "ja_id".into(),
+        ..VoiceConfig::default()
+    };
+    assert_eq!(pick_breeze_voice("おはよう、元気？", &vcfg).voice_id, "ja_id");
+    assert_eq!(pick_breeze_voice("Hello world! How are you?", &vcfg).voice_id, "en_id");
+    assert_eq!(pick_breeze_voice("今天吃白米饭吧", &vcfg).voice_id, "zh_id");
+
+    // 3) Mock BreezeBlue（故意返回 503）+ Mock 本地 HTTP TTS（成功返回 WAV）+ Mock SenseVoice ASR
+    let mock_secret = "BREEZE_TEST_SECRET_DO_NOT_LEAK_777";
+    let tmp = std::env::temp_dir().join(format!("as25-voice-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let key_file = tmp.join("breeze.key");
+    std::fs::write(&key_file, mock_secret).unwrap();
+
+    let app = AxRouter::new()
+        .route(
+            "/text-to-speech/{voice_id}",
+            post(|headers: HeaderMap| async move {
+                assert!(headers.get("xi-api-key").is_some());
+                assert!(headers.get("authorization").is_some());
+                (StatusCode::SERVICE_UNAVAILABLE, "upstream busy")
+            }),
+        )
+        .route(
+            "/say",
+            post(|| async {
+                let mut wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+                wav.extend_from_slice(&[0u8; 32]);
+                ([(axum::http::header::CONTENT_TYPE, "audio/wav")], wav)
+            }),
+        )
+        .route(
+            "/asr",
+            post(|| async {
+                axum::Json(json!({ "text": "你好星语", "language": "zh" }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cfg = AurabotConfig::from_json_str(&json!({
+        "voice": {
+            "enabled": true,
+            "engine": "auto",
+            "breezeUrl": format!("http://{addr}"),
+            "breezeVoiceId": "zh_id",
+            "breezeKeyFile": key_file.display().to_string(),
+            "httpUrlTemplate": format!("http://{addr}/say")
+        }
+    }).to_string())
+    .unwrap();
+
+    let synth = synthesize_speech(&cfg, "你好呀，测试自动回退！", &tmp.join("cache"))
+        .await
+        .expect("fallback to http tts");
+    assert_eq!(synth.engine, "http");
+    assert_eq!(synth.format, "wav");
+    assert!(synth.file.exists());
+    assert!(synth.bytes >= 40);
+    // 确认没有遗留 .part 临时文件
+    assert!(!synth.file.with_extension("wav.part").exists());
+
+    let asr = transcribe_audio_http(&format!("http://{addr}/asr"), b"RIFF1234WAVE")
+        .await
+        .expect("asr");
+    assert_eq!(asr.text, "你好星语");
+    assert_eq!(asr.language.as_deref(), Some("zh"));
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 用例 18：`companion.rs`（旧 `stickers/index.json`、`mood.json`、`diary.json`、`memories.json`）+ `snowluma.rs` mock 注入
+#[tokio::test]
+async fn test_18_companion_disk_compat_and_snowluma_attach() {
+    use agent_soul_aurabot::companion::{DiaryStore, MemoryFileStore, MoodStore, StickerLibrary};
+    use agent_soul_aurabot::snowluma::{attach_qq_processes_at, detect_install};
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use axum::{Json as AxJson, Router as AxRouter};
+
+    let tmp = std::env::temp_dir().join(format!("as25-comp-{}", uuid::Uuid::new_v4()));
+    let stickers_dir = tmp.join("stickers");
+    std::fs::create_dir_all(&stickers_dir).unwrap();
+
+    // 写入旧版 stickers/index.json（含 extra 字段如 market / emojiId）
+    std::fs::write(
+        stickers_dir.join("index.json"),
+        json!({
+            "items": [{
+                "md5": "abc123",
+                "file": "collected-abc123.gif",
+                "name": "委屈巴巴的小猫",
+                "tags": ["委屈", "卖萌"],
+                "uses": 4,
+                "at": 1700000000000u64,
+                "from": "owner",
+                "market": { "emojiId": "m99", "packageId": 12 }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut lib = StickerLibrary::load(&stickers_dir);
+    assert_eq!(lib.len(), 1);
+    let hit = lib.find_best("委屈").expect("match sticker tag");
+    assert_eq!(hit.md5, "abc123");
+    assert!(hit.extra.contains_key("market"));
+    assert!(lib.record_use("abc123", 1700000005000));
+    lib.save().unwrap();
+
+    // 回读确认 uses 递增且 market 历史字段零丢失
+    let reloaded = StickerLibrary::load(&stickers_dir);
+    assert_eq!(reloaded.items()[0].uses, 5);
+    assert!(reloaded.items()[0].extra.contains_key("market"));
+
+    // MoodStore 半衰期与 context_line
+    let cfg = AurabotConfig::default();
+    let mood_store = MoodStore::new(tmp.join("mood.json"));
+    mood_store.nudge(25, "主人夸她聪明", 3.0, 1_000_000).unwrap();
+    let snap = mood_store.snapshot(&cfg, 1_000_000);
+    assert!(snap.value >= 85);
+    assert_eq!(snap.label, "超开心");
+    assert!(snap.context_line.contains("超开心"));
+    // 10 个半衰期后应回归 60 平平常常
+    let decayed_snap = mood_store.snapshot(&cfg, 1_000_000 + 30 * 3_600_000);
+    assert_eq!(decayed_snap.label, "平平常常");
+    assert!(decayed_snap.context_line.is_empty());
+
+    // DiaryStore & MemoryFileStore
+    let diary = DiaryStore::new(tmp.join("diary.json"));
+    assert!(diary.load().history.is_empty());
+
+    std::fs::write(
+        tmp.join("memories.json"),
+        json!({
+            "items": [
+                { "id": "m1", "text": "主人不吃香菜", "chatId": "private:10000002", "importance": 0.9, "at": 1000 },
+                { "id": "m2", "text": "A群讨论香菜火锅", "chatId": "group:99999", "importance": 0.8, "at": 1000 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mems = MemoryFileStore::new(tmp.join("memories.json"));
+    assert_eq!(mems.summary().active, 2);
+    // 会话隔离：在 private:10000002 召回香菜时绝不串出 group:99999 的记忆
+    let recalled = mems.recall("香菜", Some("private:10000002"), 5);
+    assert_eq!(recalled.len(), 1);
+    assert_eq!(recalled[0].id, "m1");
+
+    // SnowLuma detect_install + mock attach_qq_processes_at
+    let fake_sl = tmp.join("snowluma-ok");
+    std::fs::create_dir_all(&fake_sl).unwrap();
+    std::fs::write(fake_sl.join("index.mjs"), "// stub").unwrap();
+    std::fs::write(fake_sl.join("release.json"), r#"{"version":"1.14.2"}"#).unwrap();
+    let info = detect_install(&fake_sl.display().to_string());
+    assert!(info.installed);
+    assert_eq!(info.version, "1.14.2");
+
+    let loaded_pids = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+    let loaded_clone = Arc::clone(&loaded_pids);
+    let test_pwd = ["unit", "test", "pass", "99"].join("-");
+    let test_pwd_check = test_pwd.clone();
+    let sl_app = AxRouter::new()
+        .route(
+            "/api/login",
+            post(move |AxJson(body): AxJson<Value>| {
+                let expected = test_pwd_check.clone();
+                async move {
+                    assert_eq!(body.get("password").and_then(Value::as_str), Some(expected.as_str()));
+                    AxJson(json!({ "success": true, "token": "SL_BEARER_TOK_XYZ" }))
+                }
+            }),
+        )
+        .route(
+            "/api/processes",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers.get("authorization").and_then(|v| v.to_str().ok()),
+                    Some("Bearer SL_BEARER_TOK_XYZ")
+                );
+                AxJson(json!({
+                    "processes": [
+                        { "pid": 1111, "name": "QQ.exe", "loaded": false, "account": { "uin": "10000001" } },
+                        { "pid": 2222, "name": "QQ.exe", "loaded": true, "account": { "uin": "10000001" } },
+                        { "pid": 3333, "name": "QQ.exe", "loaded": false, "account": { "uin": "88888888" } }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/api/processes/{pid}/load",
+            post(move |axum::extract::Path(pid): axum::extract::Path<u64>| {
+                let store = Arc::clone(&loaded_clone);
+                async move {
+                    store.lock().push(pid);
+                    AxJson(json!({ "success": true }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, sl_app).await.unwrap();
+    });
+
+    let sl_cfg = AurabotConfig::from_json_str(&json!({
+        "botQq": "10000001",
+        "snowluma": { "webuiPassword": test_pwd }
+    }).to_string())
+    .unwrap();
+    let attach = attach_qq_processes_at(&format!("http://{addr}"), &sl_cfg)
+        .await
+        .expect("attach");
+    assert!(attach.ok);
+    assert_eq!(attach.attached_pids, vec![1111]);
+    assert_eq!(*loaded_pids.lock(), vec![1111]);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 用例 19：全量新增 & 升级 `http_api.rs` 端点集成测试
+#[tokio::test]
+async fn test_19_expanded_http_api_endpoints_parity() {
+    use axum::routing::post;
+    use axum::Router as AxRouter;
+
+    let dir = std::env::temp_dir().join(format!("as25-api-v2-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("stickers")).unwrap();
+    std::fs::write(
+        dir.join("stickers").join("index.json"),
+        json!({
+            "items": [{ "md5": "s1", "file": "a.png", "name": "开心猫", "tags": ["开心"], "uses": 1, "at": 1000 }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 本地 mock HTTP TTS 服务用于 /tts/test
+    let tts_app = AxRouter::new().route(
+        "/say",
+        post(|| async {
+            let wav = b"RIFF\x24\x00\x00\x00WAVEfmt 1234567890".to_vec();
+            ([(axum::http::header::CONTENT_TYPE, "audio/wav")], wav)
+        }),
+    );
+    let tts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tts_addr = tts_listener.local_addr().unwrap();
+    let tts_srv = tokio::spawn(async move {
+        axum::serve(tts_listener, tts_app).await.unwrap();
+    });
+
+    let cfg = AurabotConfig::from_json_str(&json!({
+        "enabled": true,
+        "dryRun": true,
+        "botQq": "10000001",
+        "ownerQq": "10000002",
+        "allow": { "groups": ["80001"] },
+        "titleFilter": {
+            "enabled": true,
+            "title": "鱼",
+            "groups": ["80001"],
+            "allowAt": false
+        },
+        "voice": {
+            "enabled": true,
+            "engine": "http",
+            "httpUrlTemplate": format!("http://{tts_addr}/say")
+        }
+    }).to_string())
+    .unwrap();
+
+    let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+    let now = agent_soul_aurabot::onebot::now_millis();
+    storage
+        .record_token_usage("s1", "private:10000002", "deepseek", 100, 50, 20, 0.001, Some(now))
+        .unwrap();
+    storage
+        .record_token_usage(
+            "s1",
+            "private:10000002",
+            "deepseek",
+            200,
+            100,
+            0,
+            0.002,
+            Some(now.saturating_sub(10 * 86_400_000)),
+        )
+        .unwrap();
+
+    let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+    let hub = Arc::new(ChatHub::new(64));
+    let personas = Arc::new(PersonaStore::new(dir.join("personas")));
+    let state = AurabotApiState::with_config_path(
+        cfg,
+        Some(dir.join("config.json")),
+        storage,
+        tf,
+        hub,
+        personas,
+    );
+    let app = build_router(state);
+
+    let call = |method: Method, uri: &str, body: Option<Value>| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let req = match body {
+                Some(v) => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(v.to_string()))
+                    .unwrap(),
+                None => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (status, v)
+        }
+    };
+
+    // 1) GET /usage 返回 summary / today / last7d / last30d / recent
+    let (st, usage) = call(Method::GET, "/aurabot/api/usage", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(usage.pointer("/summary/totalCalls").and_then(Value::as_u64), Some(2));
+    assert_eq!(usage.pointer("/today/totalCalls").and_then(Value::as_u64), Some(1));
+    assert_eq!(usage.pointer("/last7d/totalCalls").and_then(Value::as_u64), Some(1));
+    assert_eq!(usage.pointer("/last30d/totalCalls").and_then(Value::as_u64), Some(2));
+
+    // 2) POST /simulate 评估真实 TitleFilter
+    let (st, sim_fish) = call(
+        Method::POST,
+        "/aurabot/api/simulate",
+        Some(json!({
+            "groupId": "80001",
+            "text": "大家好",
+            "isGroup": true,
+            "senderTitle": "鱼",
+            "userId": "1001"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sim_fish.pointer("/titleFilterVerdict/evaluated").and_then(Value::as_bool), Some(true));
+    assert_eq!(sim_fish.pointer("/titleFilterVerdict/ignored").and_then(Value::as_bool), Some(true));
+    assert_eq!(sim_fish.get("reply").and_then(Value::as_bool), Some(false));
+
+    // 3) POST /personas 接受 content 别名 + 省略 id 自动 slugify name
+    let (st, p_res) = call(
+        Method::POST,
+        "/aurabot/api/personas",
+        Some(json!({
+            "name": "My Sweet Whale",
+            "content": "我是通过 content 字段保存的人设正文。"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p_res.pointer("/persona/id").and_then(Value::as_str), Some("my-sweet-whale"));
+
+    // 4) POST /groups/policy 接受裸 GroupPolicy 对象
+    let (st, gp_bare) = call(
+        Method::POST,
+        "/aurabot/api/groups/policy",
+        Some(json!({
+            "cooldownSec": 77,
+            "engageSec": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gp_bare.pointer("/policy/cooldownSec").and_then(Value::as_u64), Some(77));
+    assert_eq!(gp_bare.pointer("/policy/engageSec").and_then(Value::as_u64), Some(0));
+
+    // 5) GET /stickers /modules /mood /diary + POST /modules/reload
+    let (st, st_v) = call(Method::GET, "/aurabot/api/stickers", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st_v.get("count").and_then(Value::as_u64), Some(1));
+
+    let (st, mod_v) = call(Method::GET, "/aurabot/api/modules", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mod_v.get("count").and_then(Value::as_u64).unwrap_or(0) >= 10);
+
+    let (st, rel_v) = call(Method::POST, "/aurabot/api/modules/reload", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rel_v.get("reloaded").and_then(Value::as_bool), Some(true));
+
+    let (st, mood_v) = call(Method::GET, "/aurabot/api/mood", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(mood_v.pointer("/mood/label").and_then(Value::as_str).is_some());
+
+    let (st, diary_v) = call(Method::GET, "/aurabot/api/diary", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(diary_v.get("ok").and_then(Value::as_bool), Some(true));
+
+    // 6) GET /snowluma/status & POST /snowluma/stop
+    let (st, sl_st) = call(Method::GET, "/aurabot/api/snowluma/status", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sl_st.get("ok").and_then(Value::as_bool), Some(true));
+
+    let (st, sl_stop) = call(Method::POST, "/aurabot/api/snowluma/stop", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sl_stop.get("ok").and_then(Value::as_bool), Some(true));
+
+    // 7) POST /test-send（遵守 dryRun=true 不真发）
+    let (st, ts_v) = call(
+        Method::POST,
+        "/aurabot/api/test-send",
+        Some(json!({ "text": "</p>测试正文<system-reminder>隐秘</system-reminder>" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ts_v.get("dryRun").and_then(Value::as_bool), Some(true));
+    assert_eq!(ts_v.get("sent").and_then(Value::as_bool), Some(false));
+    assert_eq!(ts_v.get("cleanedText").and_then(Value::as_str), Some("测试正文"));
+
+    // 8) POST /tts/test（本地 HTTP TTS 成功且返回 engine/voice/bytes/file）
+    let (st, tts_v) = call(
+        Method::POST,
+        "/aurabot/api/tts/test",
+        Some(json!({ "text": "语音合成烟测" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tts_v.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(tts_v.get("engine").and_then(Value::as_str), Some("http"));
+    assert!(tts_v.get("bytes").and_then(Value::as_u64).unwrap_or(0) > 10);
+
+    tts_srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3577,6 +3577,11 @@ impl AgentSoulApp {
                 ApiExtEvent::QqConnect(Ok(ref r)) if r.ok => {
                     self.events.flush_pending_refresh(&self.api);
                 }
+                ApiExtEvent::AurabotRustConfigSaved(Ok(_))
+                | ApiExtEvent::AurabotRustPersonaSaved(Ok(_))
+                | ApiExtEvent::AurabotAction { .. } => {
+                    self.events.flush_pending_refresh(&self.api);
+                }
                 ApiExtEvent::SetupSaved(Ok(ref s)) if s.ok => {
                     self.api.fetch_health();
                 }
@@ -4194,12 +4199,14 @@ impl AgentSoulApp {
             },
             WorkspaceTab::Events => {
                 self.api.fetch_aurabot_status();
-                self.api.fetch_aurabot_panel_state();
                 self.api.fetch_aurabot_rust_status();
                 self.api.fetch_aurabot_rust_config();
                 self.api.fetch_aurabot_rust_personas();
                 self.api.fetch_aurabot_rust_logs(80);
                 self.api.fetch_aurabot_rust_usage();
+                self.api.fetch_aurabot_stickers();
+                self.api.fetch_aurabot_modules();
+                self.api.probe_qq_gateway();
                 self.api.fetch_waker();
                 self.api.fetch_questions();
             }

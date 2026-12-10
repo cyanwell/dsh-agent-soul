@@ -275,14 +275,15 @@ pub fn render_overview(
     let avail = ui.available_width();
     let cols = if avail >= 760.0 { 4 } else { 2 };
     let today = state.usage.effective_today();
-    let u7 = &state.usage.last_7d;
+    let u7 = state.usage.effective_7d();
     let u30 = state.usage.effective_30d();
 
     let today_tokens = format_tokens(today.total_tokens);
     let today_cost = format!("今日约 ${:.4} / {} 次调用", today.total_cost_usd, today.total_calls);
     let week_tokens = format_tokens(u7.total_tokens);
     let month_note = format!(
-        "30日累计 {} · ${:.3}",
+        "7日 {} 次 · 30日 {} · ${:.3}",
+        u7.total_calls,
         format_tokens(u30.total_tokens),
         u30.total_cost_usd
     );
@@ -856,6 +857,18 @@ pub fn render_gateway(
             .clicked()
             {
                 action = Some(AurabotStudioAction::StopSnowLuma);
+            }
+            if action_pill_button(
+                ui,
+                Some(IconKind::FederationMesh),
+                "附着注入 QQ",
+                tp.accent_primary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                action = Some(AurabotStudioAction::AttachSnowLuma);
             }
         });
     });

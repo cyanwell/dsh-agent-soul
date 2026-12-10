@@ -15,7 +15,7 @@ import {
 import { handleHarnessApi } from '../src/harness/http.mjs';
 import { createHarnessRuntime } from '../src/harness/session-runtime.mjs';
 import { exportSoulArk, verifySoulArk } from '../src/organs/soul-ark.mjs';
-import { createAurabotCtx } from '../src/aurabot/adapter/ctx.mjs';
+import { createRustAurabotCoordinator } from '../src/aurabot/adapter/mount.mjs';
 import { selectAurabotOutbox } from '../src/aurabot/adapter/outbox-gateway.mjs';
 
 function makeTmpDir(prefix) {
@@ -168,32 +168,31 @@ test('3. P1-1 防回归：verifySoulArk 返回体顶层包含 manifestSha256', (
   }
 });
 
-test('4. P1-A 防回归：createAurabotCtx 保留 services.outbox 动态 getter，支持 off <-> onebot-http 双向热切换不漏旧引用', () => {
+test('4. P1-A 防回归：Pure-Rust AuraBot 协调器动态读取受控 outbox，支持 off <-> onebot-http 双向热切换不漏旧引用', () => {
   let mode = 'onebot-http';
   const ob1 = { tag: 'ob1', send: async () => ({ ok: true }) };
   const ob2 = { tag: 'ob2', send: async () => ({ ok: true }) };
   let curOutbox = ob1;
-  const ab = createAurabotCtx({
-    onebotConnect: false,
-    bridgeEvents: false,
-    log: () => {},
-    services: {
-      get outbox() { return selectAurabotOutbox(mode, curOutbox); },
-    },
+  const coord = createRustAurabotCoordinator({
+    config: { aurabot: { enabled: true } },
+    kernel: { isReady: () => false },
+    getOutbox: () => curOutbox,
+    getEgressMode: () => mode,
+    readonly: false,
   });
   try {
-    assert.equal(ab.ctx.get('outbox'), ob1);
-    assert.equal(ab.ctx.outbox, ob1);
-    // 反向热切 on -> off：两者都必须立即变为 null，绝不残留旧 ob1
+    assert.equal(coord.getOutbox(), ob1);
+    assert.equal(selectAurabotOutbox(mode, curOutbox), ob1);
+    // 反向热切 on -> off：必须立即变为 null，绝不残留旧 ob1
     mode = 'off';
-    assert.equal(ab.ctx.get('outbox'), null);
-    assert.equal(ab.ctx.outbox, null);
-    // 正向热切 off -> onebot-http 且切换实例 ob2：两者立刻指向 ob2
+    assert.equal(coord.getOutbox(), null);
+    assert.equal(selectAurabotOutbox(mode, curOutbox), null);
+    // 正向热切 off -> onebot-http 且切换实例 ob2：立刻指向 ob2
     curOutbox = ob2;
     mode = 'onebot-http';
-    assert.equal(ab.ctx.get('outbox'), ob2);
-    assert.equal(ab.ctx.outbox, ob2);
+    assert.equal(coord.getOutbox(), ob2);
+    assert.equal(selectAurabotOutbox(mode, curOutbox), ob2);
   } finally {
-    ab.ctx.dispose();
+    coord.dispose();
   }
 });

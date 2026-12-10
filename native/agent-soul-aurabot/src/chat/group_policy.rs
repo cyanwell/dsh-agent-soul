@@ -105,13 +105,176 @@ pub fn topic_relevance(recent_texts: &[String], interests: &[String], memory_sco
     ((hits as f64) * 0.3 + mem * 0.5).min(1.0)
 }
 
-/// 获取指定群的最终策略（单群覆盖优先）。
+/// 单群部分覆盖策略（仅覆盖显式设置的字段，未设置字段继承全局 `GroupPolicy`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupPolicyOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_words: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interject_chance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_per_hour: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quiet_hours: Option<[u8; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_recent_messages: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_window_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interests: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_relevance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_max: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burst_window_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engage_sec: Option<u64>,
+}
+
+impl GroupPolicyOverride {
+    pub fn normalize(&mut self) {
+        if let Some(words) = &mut self.wake_words {
+            *words = words
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(ch) = &mut self.interject_chance {
+            *ch = if ch.is_finite() { ch.clamp(0.0, 1.0) } else { 0.15 };
+        }
+        if let Some(v) = &mut self.cooldown_sec {
+            *v = (*v).clamp(0, 86_400);
+        }
+        if let Some(v) = &mut self.max_per_hour {
+            *v = (*v).clamp(0, 120);
+        }
+        if let Some(q) = &mut self.quiet_hours {
+            *q = [q[0].min(23), q[1].min(23)];
+        }
+        if let Some(v) = &mut self.min_recent_messages {
+            *v = (*v).clamp(0, 100);
+        }
+        if let Some(v) = &mut self.active_window_sec {
+            *v = (*v).clamp(30, 86_400);
+        }
+        if let Some(items) = &mut self.interests {
+            *items = items
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = &mut self.min_relevance {
+            *v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.25 };
+        }
+        if let Some(v) = &mut self.burst_max {
+            *v = (*v).clamp(1, 50);
+        }
+        if let Some(v) = &mut self.burst_window_sec {
+            *v = (*v).clamp(10, 3_600);
+        }
+        if let Some(v) = &mut self.engage_sec {
+            *v = (*v).clamp(0, 3_600);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.wake_words.is_none()
+            && self.interject_chance.is_none()
+            && self.cooldown_sec.is_none()
+            && self.max_per_hour.is_none()
+            && self.quiet_hours.is_none()
+            && self.min_recent_messages.is_none()
+            && self.active_window_sec.is_none()
+            && self.interests.is_none()
+            && self.min_relevance.is_none()
+            && self.burst_max.is_none()
+            && self.burst_window_sec.is_none()
+            && self.engage_sec.is_none()
+    }
+
+    /// 将当前部分覆盖叠加到全局 `GroupPolicy` 之上并归一化。
+    pub fn apply_to(&self, base: &GroupPolicy) -> GroupPolicy {
+        let mut out = base.clone();
+        if let Some(ref v) = self.wake_words {
+            out.wake_words = v.clone();
+        }
+        if let Some(v) = self.interject_chance {
+            out.interject_chance = v;
+        }
+        if let Some(v) = self.cooldown_sec {
+            out.cooldown_sec = v;
+        }
+        if let Some(v) = self.max_per_hour {
+            out.max_per_hour = v;
+        }
+        if let Some(v) = self.quiet_hours {
+            out.quiet_hours = v;
+        }
+        if let Some(v) = self.min_recent_messages {
+            out.min_recent_messages = v;
+        }
+        if let Some(v) = self.active_window_sec {
+            out.active_window_sec = v;
+        }
+        if let Some(ref v) = self.interests {
+            out.interests = v.clone();
+        }
+        if let Some(v) = self.min_relevance {
+            out.min_relevance = v;
+        }
+        if let Some(v) = self.burst_max {
+            out.burst_max = v;
+        }
+        if let Some(v) = self.burst_window_sec {
+            out.burst_window_sec = v;
+        }
+        if let Some(v) = self.engage_sec {
+            out.engage_sec = v;
+        }
+        out.normalize();
+        out
+    }
+}
+
+impl From<GroupPolicy> for GroupPolicyOverride {
+    fn from(p: GroupPolicy) -> Self {
+        Self {
+            wake_words: Some(p.wake_words),
+            interject_chance: Some(p.interject_chance),
+            cooldown_sec: Some(p.cooldown_sec),
+            max_per_hour: Some(p.max_per_hour),
+            quiet_hours: Some(p.quiet_hours),
+            min_recent_messages: Some(p.min_recent_messages),
+            active_window_sec: Some(p.active_window_sec),
+            interests: Some(p.interests),
+            min_relevance: Some(p.min_relevance),
+            burst_max: Some(p.burst_max),
+            burst_window_sec: Some(p.burst_window_sec),
+            engage_sec: Some(p.engage_sec),
+        }
+    }
+}
+
+/// 获取指定群的最终策略（单群部分覆盖叠在全局策略之上）。
 pub fn policy_for(
     global: &GroupPolicy,
-    overrides: &BTreeMap<String, GroupPolicy>,
+    overrides: &BTreeMap<String, GroupPolicyOverride>,
     group_id: &str,
 ) -> GroupPolicy {
-    overrides.get(group_id).cloned().unwrap_or_else(|| global.clone())
+    match overrides.get(group_id) {
+        Some(ov) => ov.apply_to(global),
+        None => {
+            let mut g = global.clone();
+            g.normalize();
+            g
+        }
+    }
 }
 
 /// 判断给定小时（0..=23）是否落入静默窗口 `[start, end)`，支持跨天如 `[23, 7]`。

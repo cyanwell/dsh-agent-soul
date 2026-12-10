@@ -657,7 +657,7 @@ fn api_contract_gate_aurabot_rust_v25_routes() {
         AurabotSimulateResult, AurabotUsageSummaryView,
     };
 
-    // 1. /api/aurabot/rust/status & /aurabot/api/status
+    // 1. /api/aurabot/rust/status（纯 Rust 控制面，含顶层字段与嵌套 config/snowluma 回落）
     let status_json = r#"{
         "ok": true,
         "engine": "rust-v2.5",
@@ -745,4 +745,155 @@ fn api_contract_gate_aurabot_rust_v25_routes() {
     )
     .expect("AurabotUsageSummaryView contract");
     assert_eq!(usage.total_tokens, 2500);
+
+    // 5. 纯 Rust 路由守门：严禁 src/api.rs 残留任何遗留 "/aurabot/api/" URL
+    let api_src = include_str!("api.rs");
+    assert!(
+        !api_src.contains("\"/aurabot/api/"),
+        "src/api.rs must contain ZERO legacy /aurabot/api/* URLs"
+    );
+    for required_route in [
+        "/api/aurabot/rust/status",
+        "/api/aurabot/rust/api/config",
+        "/api/aurabot/rust/api/personas",
+        "/api/aurabot/rust/api/groups/policy",
+        "/api/aurabot/rust/api/title-filter",
+        "/api/aurabot/rust/api/simulate",
+        "/api/aurabot/rust/api/logs",
+        "/api/aurabot/rust/api/usage",
+        "/api/aurabot/rust/api/backup",
+        "/api/aurabot/rust/api/stickers",
+        "/api/aurabot/rust/api/modules",
+        "/api/aurabot/rust/api/modules/reload",
+        "/api/aurabot/rust/api/snowluma/",
+        "/api/aurabot/rust/api/test-send",
+        "/api/aurabot/rust/api/tts/test",
+    ] {
+        assert!(
+            api_src.contains(required_route),
+            "src/api.rs missing required pure-Rust route: {required_route}"
+        );
+    }
+
+    // 6. Status 嵌套 config/snowluma 回落解析、Usage 分窗解析、Stickers/Modules 解析
+    let nested_status_val: serde_json::Value = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "available": true,
+            "status": {
+                "version": "0.2.0",
+                "online": true,
+                "outboxQueued": 3,
+                "snowluma": { "running": true, "attached": true },
+                "titleFilter": { "stats": { "blocked": 9, "allowedAt": 1, "cachedEntries": 4 } },
+                "config": {
+                    "enabled": true,
+                    "dryRun": false,
+                    "gateway": "snowluma",
+                    "botQq": "1000000099",
+                    "allow": { "groups": ["8001", "8002", "8003"] }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let parsed_nested = crate::events_panel::parse_aurabot_rust_status_value(&nested_status_val)
+        .expect("parse nested status");
+    assert_eq!(parsed_nested.bot_qq, "1000000099");
+    assert_eq!(parsed_nested.gateway, "snowluma");
+    assert_eq!(parsed_nested.allowed_groups_count, 3);
+    assert!(parsed_nested.enabled);
+    assert!(!parsed_nested.dry_run);
+    assert_eq!(parsed_nested.outbox_depth, 3);
+    assert_eq!(parsed_nested.title_filter_stats.blocked, 9);
+    assert!(parsed_nested.snowluma_running && parsed_nested.snowluma_attached);
+
+    let usage_windowed_val: serde_json::Value = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "today": { "totalCalls": 2, "totalTokens": 900, "totalCostUsd": 0.001 },
+            "last7d": { "totalCalls": 14, "totalTokens": 12800, "totalCostUsd": 0.021 },
+            "last30d": { "totalCalls": 33, "totalTokens": 31000, "totalCostUsd": 0.052 }
+        }"#,
+    )
+    .unwrap();
+    let u_win = crate::events_panel::parse_aurabot_rust_usage_value(&usage_windowed_val)
+        .expect("parse windowed usage");
+    assert_eq!(u_win.effective_today().total_tokens, 900);
+    assert_eq!(u_win.effective_7d().total_tokens, 12800);
+    assert_eq!(u_win.effective_30d().total_tokens, 31000);
+
+    let usage_summary_only_val: serde_json::Value = serde_json::from_str(
+        r#"{"ok": true, "summary": { "totalCalls": 7, "totalTokens": 4200, "totalCostUsd": 0.006 }}"#,
+    )
+    .unwrap();
+    let u_fb = crate::events_panel::parse_aurabot_rust_usage_value(&usage_summary_only_val)
+        .expect("parse summary fallback usage");
+    assert_eq!(u_fb.effective_today().total_tokens, 4200);
+    assert_eq!(u_fb.effective_7d().total_tokens, 4200);
+    assert_eq!(u_fb.effective_30d().total_tokens, 4200);
+
+    let stickers_val: serde_json::Value = serde_json::from_str(
+        r#"{"ok":true,"stickers":[{"id":"s1","name":"猫猫点赞","tags":["开心","点赞"],"useCount":11}]}"#,
+    )
+    .unwrap();
+    let stickers = crate::events_panel::parse_aurabot_stickers_value(&stickers_val);
+    assert_eq!(stickers.len(), 1);
+    assert_eq!(stickers[0].name, "猫猫点赞");
+    assert_eq!(stickers[0].use_count, 11);
+
+    let modules_val: serde_json::Value = serde_json::from_str(
+        r#"{"ok":true,"modules":[{"id":"voice","name":"语音合成","description":"BreezeBlue/HTTP","enabled":true,"builtin":true}]}"#,
+    )
+    .unwrap();
+    let modules = crate::events_panel::parse_aurabot_modules_value(&modules_val);
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0].id, "voice");
+    assert!(modules[0].enabled);
+
+    // 7. BreezeBlue 三语配置 + Simulate 请求/响应 + aurabot.engine 严格对齐 rust|auto
+    let voice_cfg: AurabotPublicConfigView = serde_json::from_str(
+        r#"{
+            "voice": {
+                "engine": "breeze",
+                "breezeVoiceId": "zh-v1",
+                "breezeVoiceIdEn": "en-v1",
+                "breezeVoiceIdJa": "ja-v1",
+                "breezeKeyFile": "C:\\keys\\breeze.key"
+            }
+        }"#,
+    )
+    .expect("BreezeBlue trilingual voice config contract");
+    assert_eq!(voice_cfg.voice.breeze_voice_id_en, "en-v1");
+    assert_eq!(voice_cfg.voice.breeze_voice_id_ja, "ja-v1");
+    assert_eq!(voice_cfg.voice.breeze_key_file, r"C:\keys\breeze.key");
+    let voice_patch = voice_cfg.to_panel_patch_json();
+    assert_eq!(voice_patch["voice"]["breezeVoiceIdEn"], "en-v1");
+    assert_eq!(voice_patch["voice"]["breezeVoiceIdJa"], "ja-v1");
+    assert_eq!(voice_patch["voice"]["breezeKeyFile"], r"C:\keys\breeze.key");
+
+    let sim_req = crate::aurabot_ui::AurabotSimulateRequest {
+        scene: "group".to_string(),
+        group_id: "800000001".to_string(),
+        user_id: "200000001".to_string(),
+        text: "你好".to_string(),
+        mentioned: true,
+        replied_to_bot: false,
+        from_owner: false,
+        hour: 15,
+        sample_reply: Some("回复测试".to_string()),
+        sender_name: "测试员".to_string(),
+        sender_title: "鱼".to_string(),
+        is_group: true,
+    };
+    let sim_req_val = serde_json::to_value(&sim_req).unwrap();
+    assert_eq!(sim_req_val["scene"], "group");
+    assert_eq!(sim_req_val["isGroup"], true);
+    assert_eq!(sim_req_val["senderTitle"], "鱼");
+    assert_eq!(sim_req_val["userId"], "200000001");
+
+    let mech_default = crate::settings_panel::SoulMechanismsDraft::default();
+    assert_eq!(mech_default.aurabot_engine, "rust");
+    let mech_patch = mech_default.build_patch();
+    assert_eq!(mech_patch["aurabot.engine"], "rust");
 }

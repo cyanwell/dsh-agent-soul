@@ -80,3 +80,8 @@ _forensics/
 # _ref/ 放的是 v4 解耦前的旧版快照（git archive 0a9e48d^），只读参考。
 # 它是历史，不是源码；进仓库就成了第二份「旧版本体」。mobile/ 的 cargo xtask gate 也会核对。
 _ref/
+
+# Rust 构建中间产物不进仓库
+native/*/target/
+target/
+

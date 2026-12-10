@@ -15,8 +15,10 @@ pub mod wizard;
 
 pub use state::{
     resolve_aurabot_channel_status, AurabotContextInfo, AurabotGroup, AurabotLogEntry,
-    AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus, AurabotSection,
-    AurabotSimulateResult, AurabotStudioAction, AurabotStudioState, AurabotUsageSummaryView,
+    AurabotModuleView, AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus,
+    AurabotSection, AurabotSimulateRequest, AurabotSimulateResult, AurabotStickerView,
+    AurabotStudioAction, AurabotStudioState, AurabotUsageSummaryView, AurabotUsageView,
+    TitleFilterStatsView,
 };
 
 use crate::aurabot_ui::overview::{semantic_chip, studio_card};
@@ -78,6 +80,9 @@ pub const AURABOT_STUDIO_UI_LABELS: &[&str] = &[
     "保存生效",
     "权威配置",
     "写盘状态",
+    "附着注入 QQ",
+    "试听测试 (BreezeBlue / HTTP)",
+    "发送测试消息给主人",
 ];
 
 /// AuraBot 原生工坊主入口视图。
@@ -1192,6 +1197,56 @@ mod tests {
             });
         });
         assert!(!out.shapes.is_empty());
+
+        set_active_theme(prev_theme);
+    }
+
+    #[test]
+    fn test_aurabot_breeze_trilingual_voice_and_simulator_pure_rust_ui() {
+        let prev_theme = active_theme();
+        let ctx = egui::Context::default();
+        crate::theme::ensure_custom_font_families(&ctx);
+        crate::theme::apply_theme_for(&ctx, ThemeId::ObsidianPrism);
+        set_active_theme(ThemeId::ObsidianPrism);
+
+        let mut state = AurabotStudioState::default();
+        state.draft_config.voice.engine = "breeze".to_string();
+        state.draft_config.voice.breeze_voice_id = "zh-yanqing".to_string();
+        state.draft_config.voice.breeze_voice_id_en = "en-yanqing".to_string();
+        state.draft_config.voice.breeze_voice_id_ja = "ja-yanqing".to_string();
+        state.draft_config.voice.breeze_key_file = "breeze.key".to_string();
+        state.tts_test_result = Some("TTS 试听合成成功（引擎: breeze）".to_string());
+        state.test_send_result = Some("已触发 AuraBot 测试消息发送给主人".to_string());
+        state.usage.last_7d = AurabotUsageSummaryView {
+            total_calls: 12,
+            total_tokens: 8800,
+            total_cost_usd: 0.012,
+            ..Default::default()
+        };
+        state.usage.has_window_breakdown = true;
+        assert_eq!(state.usage.effective_7d().total_tokens, 8800);
+
+        let info = AurabotContextInfo::default();
+        for sec in [
+            AurabotSection::Overview,
+            AurabotSection::VoiceAsr,
+            AurabotSection::OfflineSimulator,
+        ] {
+            state.active_section = sec;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1180.0, 780.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_aurabot_studio(ui, &mut state, &info);
+                });
+            });
+            assert!(!out.shapes.is_empty(), "section {sec:?} must render cleanly");
+        }
 
         set_active_theme(prev_theme);
     }
