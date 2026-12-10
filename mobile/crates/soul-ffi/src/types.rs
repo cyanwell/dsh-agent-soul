@@ -488,6 +488,13 @@ pub struct LedgerQuery {
     pub after_row: u64,
     /// 最多 500。
     pub limit: u32,
+    /// 只要这一种类型（FFI 17）。空串或 null 不筛。
+    /// 筛选时 `after_row` 仍是账本行号、`limit` 按符合条件的行数算；`LedgerPage.total` 照旧是整本账的行数。
+    #[uniffi(default = None)]
+    pub entry_type: Option<String>,
+    /// 关键字（FFI 17）：不分大小写，匹配正文、感受、引用和写入者。空串或 null 不筛。
+    #[uniffi(default = None)]
+    pub keyword: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

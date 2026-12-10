@@ -216,6 +216,10 @@ fn open_frames(paths: &Paths, sessions: &SessionStore, rest: &str, context: usiz
     for line in &idx[from..=to] {
         let f = store.read_lite_at(sid, line).map_err(io_err)?;
         let focus = line.seq >= a && line.seq <= b_cap;
+        // 会话头（seq 0）没有正文：被点名时照给，当前后文时跳过，免得多出一段空文本
+        if !focus && f.kind == "session" {
+            continue;
+        }
         out.push(format!("v4log:{sid}#seq={}", f.seq), frame_label(&f), frame_text(&f), focus);
     }
     let norm = if a == b { format!("v4log:{sid}#seq={a}") } else { format!("v4log:{sid}#seq={a}-{b}") };
@@ -321,7 +325,10 @@ mod tests {
         assert_eq!(o.kind, OpenedKind::Frames);
         assert_eq!(o.segments.iter().map(|s| (s.text.as_str(), s.focus)).collect::<Vec<_>>(), [("第 1 句", false), ("第 2 句", true), ("第 3 句", false)]);
         assert!(o.segments[1].label.starts_with(&format!("#{} · user", seqs[2])));
-        let r = open_ptr(&w.paths, &w.sessions, &w.ledger, &format!("v4log:{sid}#seq={}-{}", seqs[1], seqs[3]), 0).unwrap();
+        // 第一句的前文是会话头，没有正文，不给空段
+        let h = open_ptr(&w.paths, &w.sessions, &w.ledger, &format!("v4log:{sid}#seq={}", seqs[0]), 1).unwrap();
+        assert_eq!(h.segments.iter().map(|s| (s.text.as_str(), s.focus)).collect::<Vec<_>>(), [("第 0 句", true), ("第 1 句", false)]);
+        let r =open_ptr(&w.paths, &w.sessions, &w.ledger, &format!("v4log:{sid}#seq={}-{}", seqs[1], seqs[3]), 0).unwrap();
         assert_eq!(r.segments.len(), 3);
         assert!(r.segments.iter().all(|s| s.focus) && !r.truncated && !r.archived);
         assert!(matches!(open_ptr(&w.paths, &w.sessions, &w.ledger, &format!("v4log:{sid}#seq=999"), 0), Err(OpenError::NotFound(_))));

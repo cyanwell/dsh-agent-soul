@@ -59,6 +59,25 @@ pub fn render(paths: &Paths) -> String {
     s
 }
 
+/// 各块在装配结果里各占多少字节（FFI 17 `selfBudget`），口径同 [`render`]：
+/// USER.md、MEMORY.md 连同它们的小标题算在各自的块里；块与块之间的空行和末尾换行记在「分隔」里；空块记 0。
+/// 各块加起来就是 `render` 的字节数。
+pub fn parts(paths: &Paths) -> Vec<(&'static str, usize)> {
+    let block = |file: &str, heading: &str| {
+        let s = section(paths, file);
+        if s.is_empty() { 0 } else { heading.len() + s.len() }
+    };
+    let blocks = [
+        ("SELF.src.md", block("SELF.src.md", "")),
+        ("USER.md", block("USER.md", "## 关于他（USER.md）\n")),
+        ("MEMORY.md", block("MEMORY.md", "## 热记忆（MEMORY.md）\n")),
+    ];
+    let n = blocks.iter().filter(|b| b.1 > 0).count();
+    let mut out = blocks.to_vec();
+    out.push(("分隔", if n == 0 { 0 } else { (n - 1) * 2 + 1 }));
+    out
+}
+
 /// 装配并写入 `hub/SELF.md`。超预算返回 error，不写。
 pub fn assemble(paths: &Paths) -> Result<SelfReport, SelfError> {
     let text = render(paths);
@@ -103,6 +122,24 @@ mod tests {
         fs::remove_file(p.hub().join("SELF.md")).unwrap();
         rebuild(&p, "hub/SELF.md").unwrap();
         assert_eq!(fs::read_to_string(p.hub().join("SELF.md")).unwrap(), text, "删掉可以逐字节重建");
+    }
+
+    /// 各块字节数加起来就是装配结果的字节数（三块都有、缺几块、全空都对得上）。
+    #[test]
+    fn parts_sum_to_render() {
+        let (_d, p) = paths();
+        let total = |p: &Paths| parts(p).iter().map(|x| x.1).sum::<usize>();
+        assert_eq!((total(&p), render(&p).len()), (0, 0), "全空");
+        fs::write(p.hub().join("USER.md"), "<!-- 说明 -->\n他喜欢喝茶。\n").unwrap();
+        assert_eq!(total(&p), render(&p).len());
+        fs::write(p.hub().join("SELF.src.md"), "# 我\n我叫小墨。\n").unwrap();
+        fs::write(p.hub().join("MEMORY.md"), "最近在学做饭。").unwrap();
+        let ps = parts(&p);
+        assert_eq!(total(&p), render(&p).len());
+        assert_eq!(ps.iter().map(|x| x.0).collect::<Vec<_>>(), ["SELF.src.md", "USER.md", "MEMORY.md", "分隔"]);
+        assert_eq!(ps[0].1, "# 我\n我叫小墨。".len());
+        assert_eq!(ps[1].1, "## 关于他（USER.md）\n他喜欢喝茶。".len(), "注释不算");
+        assert_eq!(ps[3].1, 5, "两处空行加末尾换行");
     }
 
     /// 超过 12288 字节判 error，不截断：旧的 SELF.md 原样留着。

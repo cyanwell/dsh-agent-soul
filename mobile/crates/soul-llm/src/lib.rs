@@ -21,6 +21,7 @@ pub mod http;
 pub mod link;
 pub mod model_profile;
 pub mod presets;
+pub mod pricing;
 pub mod probe;
 pub mod profile;
 pub mod sse;

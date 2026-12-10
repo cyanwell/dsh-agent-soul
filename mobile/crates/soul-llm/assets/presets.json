@@ -1,6 +1,9 @@
 {
   "source": "src/llm/providers.mjs",
   "sourceSha256": "7f95a0c0e1510af1d6768b94de32c365ff6e9caecd476271e0d8fb06ee90b830",
+  "equivalentSourceSha256": [
+    "e18e5734fae363a23085bab9377a5b19335a962d8f8cdb85295461263fd965e7"
+  ],
   "generator": "mobile/tools/gen-presets.mjs",
   "protocols": [
     "openai",

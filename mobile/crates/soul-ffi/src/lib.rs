@@ -17,14 +17,18 @@
 uniffi::setup_scaffolding!();
 
 pub mod appcfg;
+pub mod ark;
 pub mod backend;
 pub mod callbacks;
 pub mod components;
+pub mod control;
 pub mod dispatch;
+pub mod echo_ffi;
 pub mod engine;
 pub mod error;
 pub mod feedback;
 pub mod harness;
+pub mod insight;
 pub mod link;
 mod logging;
 pub mod memsync;
@@ -36,6 +40,7 @@ pub mod pull;
 pub mod turn;
 pub mod turns;
 pub mod types;
+pub mod usage;
 
 pub use callbacks::{EngineEvents, SecretCipher, TurnObserver};
 pub use engine::SoulEngine;
