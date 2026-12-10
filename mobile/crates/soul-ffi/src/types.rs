@@ -260,6 +260,9 @@ pub struct SessionSummary {
     pub is_lead: bool,
     /// 正在跑的回合 id。
     pub active_turn: Option<String>,
+    /// 会话级模型（FFI 17 `setSessionModel`）；None 表示跟随全局。
+    #[uniffi(default = None)]
+    pub model: Option<ModelSelection>,
 }
 
 /// 一帧的轻量视图：翻页只读索引和需要的帧，绝不碰图片原文（§5.2）。
@@ -281,6 +284,9 @@ pub struct FrameView {
     pub tool_name: Option<String>,
     /// 用户帧是插话纠偏。
     pub steer: bool,
+    /// assistant 帧里存的思考内容（FFI 17）；没有就是 None。最多 16000 字，超出截断并以「…」结尾。
+    #[uniffi(default = None)]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -302,6 +308,10 @@ pub struct UserInput {
     pub text: String,
     /// P5 之前必须为空。
     pub images: Vec<ImageInput>,
+    /// 本回合的步数上限（FFI 17）：0 = 不封顶（安全上限 500），1..=500 照用，大于 500 报 `Invalid(field = maxSteps)`；
+    /// None 用换气设置里的 `maxSteps`。
+    #[uniffi(default = None)]
+    pub max_steps: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -380,7 +390,7 @@ pub struct LlmReadiness {
 }
 
 /// 供应商列表里的一项（绝不含密钥原文）。
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ProviderView {
     pub id: String,
     pub name: String,
@@ -397,10 +407,16 @@ pub struct ProviderView {
     pub preset: bool,
     pub custom: bool,
     pub created_at: u64,
+    /// 这个供应商配的温度（FFI 17）；None 表示没配，请求里用 0.7。
+    #[uniffi(default = None)]
+    pub temperature: Option<f64>,
+    /// 配的鉴权写法（FFI 17）：`auto`（按协议默认）/ `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`。
+    #[uniffi(default = "auto")]
+    pub auth_style: String,
 }
 
 /// 保存自定义供应商（预设不能用它改；给预设存 key 用 `set_api_key`）。
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ProviderInput {
     pub id: String,
     pub name: String,
@@ -410,6 +426,12 @@ pub struct ProviderInput {
     pub models: Option<Vec<String>>,
     /// 明文只在这一次调用里经过，进 Keystore 加密后就丢掉。不填表示不改 key。
     pub api_key: Option<String>,
+    /// 温度 0..=2（FFI 17）；不填用 0.7。
+    #[uniffi(default = None)]
+    pub temperature: Option<f64>,
+    /// 鉴权写法（FFI 17）：`auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`；不填按协议默认。
+    #[uniffi(default = None)]
+    pub auth_style: Option<String>,
 }
 
 /// 选定默认供应商和模型（P2 新增，§5.3 里没有的接口）。

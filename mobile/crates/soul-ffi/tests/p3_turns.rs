@@ -131,6 +131,8 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
             model: Some("mock-model".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     let r = engine.select_model(ModelSelection { provider: "mock-local".into(), model: "mock-model".into(), reasoning_effort: None }).unwrap();
@@ -140,7 +142,7 @@ fn world(handler: impl Fn(&Captured, usize) -> Reply + Send + Sync + 'static) ->
 }
 
 fn input(text: &str) -> UserInput {
-    UserInput { text: text.into(), images: vec![] }
+    UserInput { text: text.into(), images: vec![], max_steps: None }
 }
 
 fn tool_results(w: &World) -> Vec<String> {

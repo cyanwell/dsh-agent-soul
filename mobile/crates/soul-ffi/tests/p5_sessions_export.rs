@@ -71,6 +71,8 @@ fn archive_restore_delete_with_busy_and_images() {
             model: Some("m".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();
@@ -83,13 +85,13 @@ fn archive_restore_delete_with_busy_and_images() {
     assert!(self_src.contains("小墨") && !self_src.contains("{助手名称}"));
     // 回合进行中：归档、删除都返回 Busy
     let sid = engine.create_session(Some("要归档的".into())).unwrap().session_id;
-    let h = engine.start_turn(sid.clone(), UserInput { text: "等一下".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    let h = engine.start_turn(sid.clone(), UserInput { text: "等一下".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     assert!(matches!(engine.archive_session(sid.clone()), Err(SoulError::Busy { .. })));
     assert!(matches!(engine.delete_session(sid.clone(), DeleteConfirm { session_id: sid.clone() }), Err(SoulError::Busy { .. })));
     h.cancel();
     wait_idle(&engine);
     // 图片门禁（FFI 8）：模型 m 不认识，不猜它收图片，先被拦；在模型设置里打开图片识别后放行
-    let good = UserInput { text: "看这张".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: png() }] };
+    let good = UserInput { text: "看这张".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: png() }], max_steps: None };
     match engine.start_turn(sid.clone(), good.clone(), Arc::new(Quiet)) {
         Err(SoulError::Invalid { code, field, .. }) => assert_eq!((code.as_str(), field.as_str()), ("MODEL_NO_VISION", "images")),
         other => panic!("应当被图片门禁拦下：{:?}", other.map(|_| ())),
@@ -107,7 +109,7 @@ fn archive_restore_delete_with_busy_and_images() {
     };
     assert!(engine.set_model_override(vision_on).unwrap().supports_vision);
     // 图片：坏的拒绝，好的进帧，按需取回原图
-    let bad = UserInput { text: "看".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: b"not png".to_vec() }] };
+    let bad = UserInput { text: "看".into(), images: vec![ImageInput { media_type: "image/png".into(), bytes: b"not png".to_vec() }], max_steps: None };
     assert!(matches!(engine.start_turn(sid.clone(), bad, Arc::new(Quiet)), Err(SoulError::Invalid { code, .. }) if code == "INVALID_IMAGE"));
     engine.start_turn(sid.clone(), good, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
@@ -149,6 +151,8 @@ fn ledger_display_name_is_presentation_only() {
             model: Some("m".into()),
             models: None,
             api_key: None,
+            temperature: None,
+            auth_style: None,
         })
         .unwrap();
     engine.select_model(ModelSelection { provider: "mock-local".into(), model: "m".into(), reasoning_effort: None }).unwrap();
@@ -181,10 +185,10 @@ fn ledger_display_name_is_presentation_only() {
 
     // 4. 不重启：下一个回合的系统提示里就有新的自我层（阿青）和账本名
     let sid = engine.create_session(None).unwrap().session_id;
-    engine.start_turn(sid.clone(), UserInput { text: "第一句".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "第一句".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
     engine.set_ledger_name("新账本".into()).unwrap();
-    engine.start_turn(sid.clone(), UserInput { text: "第二句".into(), images: vec![] }, Arc::new(Quiet)).unwrap();
+    engine.start_turn(sid.clone(), UserInput { text: "第二句".into(), images: vec![], max_steps: None }, Arc::new(Quiet)).unwrap();
     wait_idle(&engine);
     let bodies: Vec<String> = srv.bodies().into_iter().map(|b| b.to_string()).collect();
     let first = bodies.iter().find(|b| b.contains("第一句") && !b.contains("第二句")).expect("第一回合的请求");
