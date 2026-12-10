@@ -64,8 +64,9 @@ pub fn is_agentsoul_method(method: &str) -> bool {
     method.starts_with(METHOD_PREFIX)
 }
 
-/// agent 声明的自家扩展能力。
+/// agent 声明的自家扩展能力（`agentCapabilities._meta["dev.agentsoul/ext"]`）。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExtCapability {
     #[serde(default)]
     pub version: u32,
@@ -73,6 +74,9 @@ pub struct ExtCapability {
     pub methods: Vec<String>,
     #[serde(default, deserialize_with = "lenient_vec")]
     pub notifications: Vec<String>,
+    /// 新建会话用的 cwd（手机不知道电脑上的路径）。不是字符串就当没给。
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::de::lenient")]
+    pub default_cwd: Option<String>,
 }
 
 impl ExtCapability {
@@ -112,6 +116,13 @@ mod tests {
         let c = capability(&caps).unwrap();
         assert_eq!(c.version, 1);
         assert!(c.supports(method::LEDGER_STATS) && c.supports(notify::AFFECT) && !c.supports(method::ECHO_SEARCH));
+        assert_eq!(c.default_cwd, None);
         assert_eq!(capability(&AgentCapabilities::default()), None);
+        let with_cwd = |v: serde_json::Value| -> Option<String> {
+            let caps: AgentCapabilities = serde_json::from_value(json!({"_meta": {"dev.agentsoul/ext": {"version": 1, "defaultCwd": v}}})).unwrap();
+            capability(&caps).unwrap().default_cwd
+        };
+        assert_eq!(with_cwd(json!("/soul")).as_deref(), Some("/soul"));
+        assert_eq!(with_cwd(json!(3)), None, "不是字符串当没给，整份声明照样能读");
     }
 }
