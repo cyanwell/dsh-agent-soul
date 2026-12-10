@@ -14,7 +14,7 @@
 - **不冒充本地写的**：收到的行一律作为**导入行**落库，用的是导入批次结构，`actor_session` 为空。导入行不参与 lead / promise 判定。
 - **默认关闭。**
   - 手机端模式：`off` / `pull` / `push` / `both`。
-  - 电脑端 `memorySync.accept`：`off` / `pull` / `push` / `both`，默认 `off`。用户在电脑端「手机配对」页（`src/web/pairing.html`）里打开，也可以写在 `config.json` 里。
+  - 电脑端 `memorySync.accept`：`off` / `pull` / `push` / `both`，默认 `off`。用户用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（`/pairing`，即 `src/web/pairing.html`），在「记忆同步」里打开；也可以写在 `config.json` 里。原生桌面版的设置里没有这个开关（12-10 补）。
   - 两端都允许才会执行。`pull` 指手机从电脑拉，也就是电脑导出；`push` 指手机推给电脑，也就是电脑导入。
 - **手机永远是发起方。**
 - **鉴权**：复用手机通道的配对设备凭证（`X-Chat-Token`），和 `/api/recent`、`/api/send` 是同一套。
@@ -149,7 +149,7 @@
   - 每拉一页，先落库，再推进游标。
   - 电脑的 `instanceId` 或 `firstRowHash` 变了，就停下来报 `MEMSYNC_ORIGIN_CHANGED`。`firstRowHash` 的比较规则同第 4 节第 2 条：空串不算纪元。
   - 游标按纪元：`pullAfter` 只属于当前记下的纪元。`memorySyncResetPeer()` 把它连同纪元一起清掉，从 0 重新扫，重复的行由 `DUP_CONTENT` 挡住。用户在界面上确认后，调 `memorySyncResetPeer()`：清掉记下的电脑实例 ID、首行指纹和拉取游标，下次从头拉，重复的行由 `DUP_CONTENT` 跳过。
-  - 推送时电脑端报 `MEMSYNC_ORIGIN_CHANGED`，说明电脑认为这台手机的账本换了：手机端没法替电脑确认，界面提示用户到电脑的「手机配对」页处理。
+  - 推送时电脑端报 `MEMSYNC_ORIGIN_CHANGED`，说明电脑认为这台手机的账本换了：手机端没法替电脑确认，界面提示用户用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（`/pairing`），在「记忆同步」里点「重置这台手机的同步纪元」。
     - 手机端对界面改报 `MEMSYNC_DESKTOP_EPOCH`（12-10 补），和拉取时自己发现的 `MEMSYNC_ORIGIN_CHANGED` 区分开：两者的处理方式相反，前者在电脑上重置纪元，后者在手机上 `memorySyncResetPeer()`。实际上很少发生：手机重装后实例 ID 会变，配对也要重做，电脑会把它当成一个新来源。
 - **推**：先调 `/api/memory/status?instance=<本机>`，拿到 `received.lastRow` 作为 `after`。然后按 `export_sync_page(after)` 逐页 POST，直到 `hasMore = false`。
 - **预览（dry-run）**：

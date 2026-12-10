@@ -147,12 +147,14 @@ fn link_err(e: soul_llm::link::LinkError) -> SoulError {
 }
 
 /// 推送时电脑端回的 409 `MEMSYNC_ORIGIN_CHANGED`（电脑认为这台手机的账本换了）改报 `MEMSYNC_DESKTOP_EPOCH`：
-/// 处理方式和拉取时手机自己发现的相反——要到电脑的「手机配对」页重置纪元，手机上 `memorySyncResetPeer` 没用。
+/// 处理方式和拉取时手机自己发现的相反——要到电脑的网页面板「手机配对」页重置纪元，手机上 `memorySyncResetPeer` 没用。
+/// 措辞和三端界面统一（F36）：开关只在网页面板 `/pairing` 上，原生桌面版的设置里没有。
+/// 电脑端回来的 hint 不再拼进来：旧版电脑端的说法会把人指到桌面版设置里。
 fn push_err(e: soul_llm::link::LinkError) -> SoulError {
     match link_err(e) {
-        SoulError::Gate { code, detail } if code == "MEMSYNC_ORIGIN_CHANGED" => gate(
+        SoulError::Gate { code, .. } if code == "MEMSYNC_ORIGIN_CHANGED" => gate(
             "MEMSYNC_DESKTOP_EPOCH",
-            format!("电脑端认为这台手机的账本换了（{detail}）。到电脑的「手机配对 → 记忆同步」里点「重置这台手机的同步纪元」，手机上「从头对一遍」没用"),
+            "电脑端认为这台手机的账本换了：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里点「重置这台手机的同步纪元」，手机上「从头对一遍」没用",
         ),
         other => other,
     }
@@ -353,7 +355,10 @@ impl Job {
         if !do_pull && !do_push {
             return Err(gate(
                 "MEMSYNC_DESKTOP_DISABLED",
-                format!("电脑端没有打开记忆同步，或不允许这个方向（电脑端允许：{}）：在电脑的「手机配对」页里打开", desk.accept.as_str()),
+                format!(
+                    "电脑端没有打开记忆同步，或不允许这个方向（电脑端允许：{}）：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开（桌面版的设置里没有这个开关）",
+                    desk.accept.as_str()
+                ),
             ));
         }
         let keys = self.secrets();
