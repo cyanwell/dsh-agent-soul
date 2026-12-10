@@ -143,6 +143,13 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 2.6.1 AuraBot 单一真相源零回档、Web ↔ Rust 双端对齐互通、黑洞视界/P3R/壁纸/动效深修、既视感死锁根治与手机双向记忆同步（2026-12-10）
+
+- **彻底根治 AuraBot 配置回档与双套分裂**：锁定全进程唯一 `AURABOT_DATA_DIR`（防双目录漂移），确立 Rust Kernel 为单一写盘权威（取消桌面端并发双写与静默吞错），补齐人设激活/群防/鱼头衔过滤落盘与 Windows 重试原子重命名，新增 `POST /api/aurabot/rust/api/reload` 与 `configPath` 全链路透明展示，并打通 QQ/OneBot 一键连接端点同步。
+- **Web 端不再退役 · 与 Rust 桌面端双端对齐互通**：Web 顶栏重构为与桌面端一致的 7 大主导航 + 20 主题分组快切 + 更新胶囊 + GitHub 脱敏反馈弹窗；新建统一复用组件 `aurabot-studio.js`（`/aurabot` 与 `/events` 直连单一 Rust 真相接口）；升级 4-Tab 主题中心、对话壳「肺活量 + 一键换气」、认知双子分页（DejaVu × HMM + Always-On Intent 情绪池）、5 类关系分类天文星图与设置页，并实现 **Desktop ↔ Web 主题双向实时热同步**。
+- **黑洞视界 / P3R / 动态壁纸 / 一镜到底动效全盘精修**：修复黑洞视界顶栏贴旧照片断层、Stage 舞台缺真黑洞与 `Ambient` 短路问题，强化瓷白水墨奇点对比度；解锁壁纸挂载托盘退出与唤回自动解绑、提升壁纸至 30fps 纯壁纸禅意视图并防双屏误杀；补齐 P3R 舞台 4K 壁纸、6 款深色角色专属 `scrim` 与 Web/桌面切角对齐；修复全局 `SpringPool` 双倍速 double-tick Bug、桌面「灵魂机制」`autonomy.quietHours` 400 拒写、以及 DejaVu 既视感小样本 Samuelson 数学死锁。
+- **合入社区重磅 PR #50 & #51（安全加固 + 手机端记忆同步 `agent-soul-memsync/v1`）**：合入主题商店 CSS 注入/Windows 保留名/SHA256 强制门禁、GitHub 协作预览内容哈希一致/异步防冻结/stdin 正文、Always-On/HPA 停用泄漏修复、`ShellExecuteW` 防命令注入、`config.json` 并发写锁、便携更新 UTF-8 BOM、`gsv.cpp/` 与 `htmlpatch` 打包补全，以及手机通道双向脱敏《墨》记忆同步协议与配对页开关。
+
 ### 2.6.0 十一曜旗舰美学与四分页主题商店、HPA 插件架构、Always-On 主动意图情绪引擎、GitHub CLI 协作反馈与桌面动态壁纸挂载（2026-12-10）
 
 - **十一曜原生主题体系 + GPU 引力黑洞着色器 + P3R 9 角色 18×4K 动态切换**：在既有 8 套原生旗舰主题上正式实装社区大师美学三件套——`P3R Reload`（午夜电青斜切风 + 按需动态读取 9 角色 18×4K 壁纸与对角线斜切转场）、`Horizon Porcelain`（视界瓷白光学内棱镜玻璃）与 `Horizon Void`（GLSL 330 Core 事件视界引力黑洞 + 吸积盘涡流，含 CPU 高精回退）；全 11 主题 × 5 级表面 100% 通过 WCAG 2.1 AA/AAA 对比度门禁。
@@ -157,7 +164,7 @@ agent-soul/
 - **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
 - **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-2.6.0.md`](release-notes-2.6.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-2.6.1.md`](release-notes-2.6.1.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -167,7 +174,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-2.6.0.md`](release-notes-2.6.0.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-2.6.1.md`](release-notes-2.6.1.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

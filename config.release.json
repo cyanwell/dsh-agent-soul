@@ -48,6 +48,9 @@
     "autoMigrateJsonl": true,
     "readonly": false
   },
+  "autonomy": {
+    "enabled": false
+  },
   "chat": {
     "enabled": false,
     "port": 8898,
