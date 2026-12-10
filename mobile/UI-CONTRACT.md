@@ -625,6 +625,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 
 **兼容规则（三端都要遵守）**
 - 已有记录新加的字段一律带默认值（`#[uniffi(default)]`），Kotlin / Swift 里原来构造这些记录的代码不用改。
+- 例外：**枚举类型的字段写不了默认值**。UniFFI 0.33 只支持数字、字符串、布尔、空列表、`null` 作默认值；枚举字段要写默认值，Kotlin 绑定会生成 `SearchMode()` 这种不合法的代码。所以本节里写成「`= All`」「`= Day`」的枚举字段，构造时都要显式传，等号后面的只是建议值。目前涉及 `EchoQuery.mode`、`UsageRange.groupBy`。
 - 已有方法加参数也带默认值。
 - 唯一的破坏性变化：`TurnObserver` 新增 `onMemoryRecall`。三端自己实现的观察者都要补上这个方法，用拉取队列的（鸿蒙）多一个 `TurnEvent` 变体。
 
