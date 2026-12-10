@@ -706,13 +706,17 @@ pub fn render_update_modal(
                                         );
                                     }
 
-                                    let sha_txt = match dl.sha256_verified {
-                                        Some(true) => Some(("SHA256 校验通过", tp.semantic_ok)),
-                                        Some(false) => Some(("SHA256 校验未通过（已拦截）", tp.semantic_err)),
-                                        None if dl.state.eq_ignore_ascii_case("verifying") => {
-                                            Some(("SHA256 校验中…", tp.semantic_warn))
+                                    let sha_txt = if dl.state.eq_ignore_ascii_case("downloading") {
+                                        None
+                                    } else {
+                                        match dl.sha256_verified {
+                                            Some(true) => Some(("SHA256 校验通过", tp.semantic_ok)),
+                                            Some(false) => Some(("SHA256 校验未通过（已拦截）", tp.semantic_err)),
+                                            None if dl.state.eq_ignore_ascii_case("verifying") => {
+                                                Some(("SHA256 校验中…", tp.semantic_warn))
+                                            }
+                                            None => None,
                                         }
-                                        None => None,
                                     };
                                     if let Some((txt, col)) = sha_txt {
                                         ui.add_space(4.0);
