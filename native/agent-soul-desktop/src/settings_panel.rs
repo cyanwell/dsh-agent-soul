@@ -347,7 +347,7 @@ pub struct SoulMechanismsDraft {
     pub max_tokens: u64,
     pub window_tokens: u64,
     pub stall_threshold: u32,
-    pub containment_min: u32,
+    pub containment_min: f32,
     pub auto_patrol_minutes: u32,
 
     // ② 退化守门与工具约束
@@ -399,7 +399,7 @@ impl Default for SoulMechanismsDraft {
             max_tokens: 120_000,
             window_tokens: 131_072,
             stall_threshold: 4,
-            containment_min: 5,
+            containment_min: 0.85,
             auto_patrol_minutes: 10,
             deg_low_output_tokens: 64,
             deg_same_turn_growth_min: 1.5,
@@ -550,8 +550,8 @@ impl SoulMechanismsDraft {
                         }
                     }
                     "organs.huanqi.containmentMin" => {
-                        if let Some(v) = as_u32() {
-                            self.containment_min = v.clamp(1, 120);
+                        if let Some(v) = as_f32() {
+                            self.containment_min = v.clamp(0.50, 0.99);
                         }
                     }
                     "organs.huanqi.autoPatrolMinutes" => {
@@ -692,7 +692,7 @@ impl SoulMechanismsDraft {
         all.insert("context.maxTokens".into(), json!(self.max_tokens));
         all.insert("context.windowTokens".into(), json!(self.window_tokens));
         all.insert("organs.huanqi.stallThreshold".into(), json!(self.stall_threshold));
-        all.insert("organs.huanqi.containmentMin".into(), json!(self.containment_min));
+        all.insert("organs.huanqi.containmentMin".into(), json!(r2(self.containment_min)));
         all.insert(
             "organs.huanqi.autoPatrolMinutes".into(),
             json!(self.auto_patrol_minutes),
@@ -4995,14 +4995,14 @@ fn render_soul_mechanisms_tab(
                     "次",
                 );
                 ui.add_space(10.0);
-                render_mech_u32_control(
+                render_mech_ratio_slider(
                     ui,
                     &state.soul_mech.hot_reload_by_key,
                     "organs.huanqi.containmentMin",
-                    "冷却隔离时长",
+                    "复读包含度阈值 (containmentMin)",
                     &mut state.soul_mech.containment_min,
-                    1..=60,
-                    "分",
+                    0.50..=0.99,
+                    tp.accent_secondary,
                 );
                 ui.add_space(10.0);
                 render_mech_u32_control(
