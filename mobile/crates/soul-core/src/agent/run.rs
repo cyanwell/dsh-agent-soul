@@ -185,7 +185,8 @@ impl Default for LoopConfig {
             turn_fold: true,
             process_guard: true,
             watermarks: Watermarks::default(),
-            budget_ratio: 0.80,
+            // 电脑端 v2.6.1 起 0.90（以前 0.80）；老配置的迁移在 soul-ffi harness.rs
+            budget_ratio: crate::agent::window::BUDGET_RATIO,
             checkpoint_model_fill: true,
             checkpoint_keep_relational: true,
             stall: StallConfig::default(),

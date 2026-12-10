@@ -98,7 +98,7 @@ fn model_override_roundtrip() {
             "reasoningEfforts"
         );
         assert!(engine.model_profile("deepseek".into(), "deepseek-chat".into()).unwrap().user_override.is_none(), "整包拒绝：一项都没写进去");
-        // 写入：32K 小窗口 → 预算按窗口算（26214 − 2048 − 4096 = 20070）
+        // 写入：32K 小窗口 → 预算按窗口算（比例 0.90，电脑端 v2.6.1 起：29491 − 2048 − 4096 = 23347）
         let v = engine
             .set_model_override(ModelOverride {
                 context_window: Some(32_768),
@@ -108,7 +108,7 @@ fn model_override_roundtrip() {
                 ..blank("deepseek", "deepseek-chat")
             })
             .unwrap();
-        assert_eq!((v.context_window, v.window_source, v.max_output_tokens, v.budget_tokens), (32_768, WindowSource::User, 2048, 20_070));
+        assert_eq!((v.context_window, v.window_source, v.max_output_tokens, v.budget_tokens), (32_768, WindowSource::User, 2048, 23_347));
         assert!(v.supports_vision && v.supports_reasoning);
         assert_eq!(v.reasoning_efforts, ["high", "low"]);
         assert_eq!(v.user_override.as_ref().map(|o| o.provider.as_str()), Some("deepseek-official"));

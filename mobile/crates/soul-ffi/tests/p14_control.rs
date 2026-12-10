@@ -325,7 +325,9 @@ fn huanqi_settings_new_fields() {
     let w = world();
     let e = &w.engine;
     let d = e.huanqi_settings();
-    assert_eq!((d.max_steps, d.loop_repeat_limit, d.parallel_read_only, d.budget_ratio), (120, 4, true, 0.80));
+    // 预算比例默认 0.90（电脑端 v2.6.1 起；使用者 12-10 拍板跟进），上限仍是 40000
+    assert_eq!((d.max_steps, d.loop_repeat_limit, d.parallel_read_only, d.budget_ratio), (120, 4, true, 0.90));
+    assert_eq!(d.context_max_tokens, 40_000);
     assert!(d.checkpoint_model_fill && d.checkpoint_keep_relational && d.stall_detect && d.recall_enabled);
     assert_eq!((d.stall_threshold, d.containment_min), (3, 0.85));
     assert_eq!((d.recall_min_score, d.recall_dwell_turns, d.recall_cooldown_turns), (0.60, 2, 4));
@@ -379,12 +381,12 @@ fn huanqi_settings_new_fields() {
         "不封顶时只按窗口算，比例用设置里的 budgetRatio"
     );
     let text = std::fs::read_to_string(data_root(w.dir.path()).join("config/harness.json")).unwrap();
-    for k in ["\"maxSteps\": 0", "\"loopRepeatLimit\": 50", "\"parallelReadOnly\": false", "\"budgetRatio\": 0.95", "\"contextMaxTokens\": 0", "\"recallCooldownTurns\": 0"] {
+    for k in ["\"maxSteps\": 0", "\"loopRepeatLimit\": 50", "\"parallelReadOnly\": false", "\"budgetRatio\": 0.95", "\"contextMaxTokens\": 0", "\"recallCooldownTurns\": 0", "\"budgetRev\": 2"] {
         assert!(text.contains(k), "{k} 不在 {text}");
     }
 
-    // 设置里的步数上限管住回合
-    e.set_huanqi_settings(HuanqiSettings { max_steps: 2, ..d.clone() }).unwrap();
+    // 设置里的步数上限管住回合；同时显式存一个旧默认的比例 0.80，重开以后不能被迁移成 0.90（文件里有 budgetRev）
+    e.set_huanqi_settings(HuanqiSettings { max_steps: 2, budget_ratio: 0.80, ..d.clone() }).unwrap();
     w.mode.store(TOOLS, Ordering::SeqCst);
     let s = run_turn(&w, &w.sid, input("一直列", None));
     assert_eq!((s.outcome, s.steps), (TurnOutcome::StepLimit, 2));
@@ -397,7 +399,19 @@ fn huanqi_settings_new_fields() {
     let World { engine, rt, mock, .. } = w;
     drop(engine);
     let (e, _ev) = open(&dir, true);
-    assert_eq!(e.huanqi_settings().max_steps, 2);
+    assert_eq!((e.huanqi_settings().max_steps, e.huanqi_settings().budget_ratio), (2, 0.80), "新口径下显式存的 0.80 照原样");
+    drop(e);
+
+    // 旧口径的文件（没有 budgetRev）：比例和上限都是旧默认 → 比例迁到 0.90、上限不动；用户改过的照原样
+    let file = data_root(&dir).join("config/harness.json");
+    std::fs::write(&file, br#"{"budgetRatio": 0.8, "contextMaxTokens": 40000, "keepTailFrames": 8}"#).unwrap();
+    let (e, _ev) = open(&dir, true);
+    let s = e.huanqi_settings();
+    assert_eq!((s.budget_ratio, s.context_max_tokens, s.keep_tail_frames), (0.90, 40_000, 8));
+    drop(e);
+    std::fs::write(&file, br#"{"budgetRatio": 0.8, "contextMaxTokens": 60000}"#).unwrap();
+    let (e, _ev) = open(&dir, true);
+    assert_eq!((e.huanqi_settings().budget_ratio, e.huanqi_settings().context_max_tokens), (0.80, 60_000), "上限改过就不迁移");
     drop(e);
 
     // 老文件（没有新键）：新字段用默认值

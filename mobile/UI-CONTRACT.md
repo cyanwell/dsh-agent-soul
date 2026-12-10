@@ -228,9 +228,14 @@
 
 - **窗口解析**：先看用户覆写，再看上游探测到的值（预留），再看内置预设，都没有就按默认 1,048,576。合法范围 2048..=10,000,000。和电脑端 `resolveEffectiveContextWindow` 相同。
 - **有效预算**：每一步按当前模型重算。
-  - 先算窗口预算：`窗口 × 0.80 − 输出预留 − 安全余量`。输出预留取 `min(窗口 × 35%, maxOutputTokens)`，安全余量取 `min(窗口 × 20%, 4096)`。结果不低于 `min(窗口 × 50%, 4096)`。
-  - 再和上下文上限 40,000 取较小值，得到 `budgetTokens`。这个上限对齐电脑端 `context.maxTokens` 的默认值，期 D 起可以在设置里改。
-  - 所以窗口不小于 64K 的模型，`budgetTokens` 都是 40,000；只有小窗口的本地模型才会更低。
+  - 先算窗口预算：`窗口 × 比例 − 输出预留 − 安全余量`，结果不低于 `min(窗口 × 50%, 4096)`。各项：
+    - 比例：默认 0.90，设置里的 `budgetRatio` 可改；
+    - 输出预留：`min(窗口 × 15%, maxOutputTokens, 16384)`，窗口 ≥ 512000 时把 16384 换成 32768；报不出 maxOutputTokens 时取 `min(窗口 × 15%, 4096)`；
+    - 安全余量：`min(窗口 × 20%, 4096)`。
+  - 再和上下文上限取较小值，得到 `budgetTokens`。上限默认 40,000；设置里的 `contextMaxTokens` 可以调高，填 0 就取消上限，只按窗口算。
+  - 所以默认配置下，窗口不小于 64K 的模型，`budgetTokens` 都是 40,000；只有小窗口的本地模型才会更低。
+  - FFI 17 后对齐电脑端 v2.6.1（使用者 12-10 拍板折中）：比例从 0.80 改成 0.90，输出预留从「窗口 35%」改成上面的封顶规则，这两项和电脑端一致；40,000 的默认上限手机端**保留**，电脑端已经改成默认不封顶。手机用户按 token 付费，默认不封顶风险太大。
+  - 老用户的 `config/harness.json`：比例和上限都还是旧默认（0.80 / 40000）时，按没改过处理，比例迁到 0.90，上限不动；和旧默认不一样的，照原样保留。新版本保存设置时会写上 `budgetRev: 2`，之后不再迁移。
 - **思考强度**：请求时依次取覆写的 `defaultReasoningEffort`、`selectModel` 选的挡位，和电脑端一致。
 - **图片门禁**：由 Rust 判定。
   - `supportsVision` 的来源依次是：覆写；预设声明收 image；按模型名推断（gpt-4o / 4.1 / 5、claude-3 / 4、gemini、qwen-vl、glm-4v）。都不满足就是否。
@@ -318,7 +323,7 @@
 | `compactWatermark` | 自动压缩的触发线，按「估算 ÷ 本步预算」算（0.72，0.30..=0.98） |
 | `compactRatio` | 每次压掉活跃窗口的比例（0.50，0.20..=0.85）。自动压缩和手动换气都用这个值 |
 | `keepTailFrames` | 压缩时原样保留的热尾帧数（12，2..=60） |
-| `contextMaxTokens` | 上下文上限，每一步的预算是 `min(它, 按模型窗口算的预算)`（40000，2000..=1000000） |
+| `contextMaxTokens` | 上下文上限，每一步的预算是 `min(它, 按模型窗口算的预算)`（40000，2000..=1000000；FFI 17 起填 0 表示取消上限、只按窗口算）。设置页取消上限或调高时，文案要写清楚：每次请求发出的上下文会变多，流量和费用会跟着上去，回复也可能变慢 |
 | `turnFold` | 过往回合的工具结果只留摘要和门牌，当前回合给原文（true） |
 | `processGuard` | 过程熔断：思考流里出现大段复读时当场掐断这一步（true） |
 
@@ -690,7 +695,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `SessionSummary` 加 `model: ModelSelection? = null`。
 - `HuanqiSettings` 新增字段（括号里是默认值和取值范围，超出范围报 `Invalid`，`field` 是字段名）：
   - `maxSteps`（120；0..=500，0 表示不封顶，但安全上限 500）、`loopRepeatLimit`（4，同现在内核的默认值；2..=50）、`parallelReadOnly`（true）；
-  - `budgetRatio`（0.80；0.40..=0.95）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
+  - `budgetRatio`（0.90；0.40..=0.95。对齐电脑端 v2.6.1，以前是 0.80，老配置的迁移见 §1.10「有效预算」）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
   - `checkpointModelFill`（true）、`checkpointKeepRelational`（true）：检查点让模型提炼；检查点保留陪伴 / 情绪事件，这些事件会随对话发给模型服务；
   - `stallDetect`（true）、`stallThreshold`（3；1..=50）、`containmentMin`（0.85；0.50..=0.99）：换气停滞检测。一步只有推理没有正文，或者推理在复述上一步，算一次停滞；连续到阈值就中断回合。回合要自然结束时这一步还停滞，判「废轮」，自动再走一步，不留空回复；
   - `recallEnabled`（true）、`recallMinScore`（0.60；0.34..=1.0）、`recallDwellTurns`（2；1..=10）、`recallCooldownTurns`（4；0..=50）：主动想起。每个用户回合的第 1 步，拿用户这句话查索引；话题连续停留够 `recallDwellTurns` 轮、最好的一条分数够 `recallMinScore`，就把这一条带门牌放进包尾。同一条在冷却轮数内不重复放。
