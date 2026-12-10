@@ -1298,45 +1298,59 @@ pub fn render_message_hover_actions(
     allow_speak: bool,
     elapsed: f32,
 ) -> Option<MessageHoverAction> {
+    let bar_id = Id::new(id_salt).with("msg_hov_bar");
+    let prev_bar_hovered = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(bar_id.with("hovered")).unwrap_or(false));
+    let effective_visible = visible || prev_bar_hovered;
     let alpha_t = crate::ui_motion::animate_bool(
         ui.ctx(),
-        Id::new(id_salt).with("msg_hov_bar"),
-        visible,
+        bar_id,
+        effective_visible,
         0.12,
     );
-    if alpha_t <= 0.02 {
-        return None;
-    }
-    let tp = active_palette();
+    // 始终预留固定高度（24px），防止最底部消息 hover 显隐操作栏时触发布局高度跳变与 stick_to_bottom 抽搐
     let mut act = None;
-    ui.scope(|ui| {
-        ui.multiply_opacity(alpha_t);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let btn = |ui: &mut Ui, label: &str| {
-                ui.add(
-                    egui::Button::new(
-                        RichText::new(label)
-                            .size(type_scale::MICRO)
-                            .color(tp.text_secondary),
+    let bar_resp = ui.allocate_ui_with_layout(
+        vec2(ui.available_width().max(120.0), 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            if alpha_t <= 0.02 {
+                return;
+            }
+            let tp = active_palette();
+            ui.scope(|ui| {
+                ui.multiply_opacity(alpha_t);
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let btn = |ui: &mut Ui, label: &str| {
+                    ui.add(
+                        egui::Button::new(
+                            RichText::new(label)
+                                .size(type_scale::MICRO)
+                                .color(tp.text_secondary),
+                        )
+                        .fill(palette::with_alpha(tp.surface_2, 215))
+                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
+                        .corner_radius(CornerRadius::same(6)),
                     )
-                    .fill(palette::with_alpha(tp.surface_2, 215))
-                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
-                    .corner_radius(CornerRadius::same(6)),
-                )
-            };
-            if btn(ui, "复制").clicked() {
-                act = Some(MessageHoverAction::Copy);
-            }
-            if btn(ui, "引用").clicked() {
-                act = Some(MessageHoverAction::Quote);
-            }
-            if allow_speak && btn(ui, "朗读").clicked() {
-                act = Some(MessageHoverAction::Speak);
-            }
-            let _ = elapsed;
-        });
-    });
+                };
+                if btn(ui, "复制").clicked() {
+                    act = Some(MessageHoverAction::Copy);
+                }
+                if btn(ui, "引用").clicked() {
+                    act = Some(MessageHoverAction::Quote);
+                }
+                if allow_speak && btn(ui, "朗读").clicked() {
+                    act = Some(MessageHoverAction::Speak);
+                }
+                let _ = elapsed;
+            });
+        },
+    );
+    let now_bar_hovered = bar_resp.response.hovered()
+        || ui.rect_contains_pointer(bar_resp.response.rect);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(bar_id.with("hovered"), now_bar_hovered));
     act
 }
 
