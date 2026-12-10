@@ -270,12 +270,18 @@ impl SoulEngine {
         let ro = self.read_only_state().map(|r| r.code).unwrap_or_else(|| "none".into());
         let doctor = inner.last_doctor.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let link = self.link_status();
+        // android_api 为 0 表示不是安卓（iOS、鸿蒙 NEXT）：写系统和架构。安卓上文字不变
+        let system = if inner.config.android_api > 0 {
+            format!("Android API {}", inner.config.android_api)
+        } else {
+            format!("系统 {}/{}", std::env::consts::OS, std::env::consts::ARCH)
+        };
         let mut lines = vec![
             "### 诊断信息（手机端，已脱敏）".to_string(),
             String::new(),
             format!("- App：{}（{}）", inner.config.app_version, info.build_profile),
             format!("- 核心：{}，FFI {}，UniFFI {}，git {}", info.core_version, info.ffi_api_version, info.uniffi_version, info.git_rev),
-            format!("- 设备：{}，Android API {}，语言 {}", inner.config.device_model, inner.config.android_api, inner.config.locale),
+            format!("- 设备：{}，{system}，语言 {}", inner.config.device_model, inner.config.locale),
             format!("- 供应商：{}（{}），模型 {}，就绪 {}", ready.provider, protocol, ready.model, ready.ready),
             format!("- 只读状态：{ro}"),
         ];
