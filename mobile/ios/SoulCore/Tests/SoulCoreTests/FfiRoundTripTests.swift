@@ -259,4 +259,21 @@ final class FfiRoundTripTests: XCTestCase {
         XCTAssertEqual(standard.cacheDir.lastPathComponent, "AgentSoul")
         XCTAssertNotEqual(standard.dataRoot, standard.cacheDir)
     }
+
+    /// FFI 17：restart 先 shutdown 再用同一套配置打开；旧引擎的调用报 ENGINE_CLOSED，新引擎拿到单写锁、数据都在。
+    func testSoulHostRestartReopensSameRoot() throws {
+        engine = nil
+        let hostRoot = root.appendingPathComponent("restart", isDirectory: true)
+        let hostPaths = SoulPaths(dataRoot: hostRoot.appendingPathComponent("AgentSoul"), cacheDir: hostRoot.appendingPathComponent("Caches/AgentSoul"))
+        let host = try SoulHost.open(paths: hostPaths, cipher: cipher, appVersion: "ios-xctest", debugTools: true)
+        let sid = try host.engine.createSession(title: "重启前").sessionId
+        let next = try host.restart()
+        XCTAssertNil(next.engine.readOnlyState())
+        XCTAssertTrue(next.engine.listSessions(filter: SessionFilter(archived: false)).contains { $0.sessionId == sid })
+        XCTAssertThrowsError(try host.engine.createSession(title: nil)) { error in
+            guard case SoulError.Busy(let code, _) = error else { return XCTFail("应当是 Busy：\(error)") }
+            XCTAssertEqual(code, "ENGINE_CLOSED")
+        }
+        XCTAssertEqual(host.engine.shutdown(timeoutMs: 3000), ShutdownReport(cancelledTurns: 0, forced: false))
+    }
 }

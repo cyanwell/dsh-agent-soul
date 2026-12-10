@@ -805,7 +805,13 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `StorageUsage { totalBytes, freeBytes: ULong?, parts: List<StoragePart> }`：
   - `StoragePart { name, bytes, files, complete }`。除了数据目录的各个子目录，还有 `workspace`（工作区）和 `other`（没归类的）两部分；
   - 每部分最多数 20 万个文件，超了 `complete = false`。
-- `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。`DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score }`，`ptr` 是范围门牌。
+- `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。
+- `DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score, count: UInt, sample: String?, alive: Boolean? }`：
+  - `ptr` 是范围门牌，用 `echoOpen` 打开；
+  - `count` 是涉及几次（绕圈、空转、重复的条数，重影多写的帧数）；
+  - `sample` 是样本：绕圈给调用指纹，重复给文本指纹，其他类型为 null；
+  - `alive` 只有 `Dup` 有，表示最近 30 分钟内还在发生，其他类型一律为 null。
+- `sessionDiagnose` 的 `sessionId`：为空时取最近更新的会话；给了就先按完整 id 找（活动区、归档区都行），再按片段找，片段只认能唯一对上的一个。找不到报 `NotFound`。`limit` 夹在 1..=100。只读，不写任何东西。和模型工具 `soul_diagnose` 用同一套判据（dshgo 移植的 `soul_core::diagnose`）。
 - `VitalsView` 加 `indexUnits: ULong = 0`、`indexUpdatedAt: String? = null`、`stallBreaks: ULong = 0`、`recallPushes: ULong = 0`。
 
 #### G. 供应商
@@ -824,13 +830,18 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - 用途：只调 `close()`（或者丢掉引用）的话，心跳、回合、记忆同步、连接电脑、压缩守卫这些后台任务各自还持有引擎，要等它们都结束，数据根才会放开。在那之前再 `open` 同一个数据根，会报 `Busy(ENGINE_OPEN)`，什么时候能打开说不准。
 - 语义：
   - **幂等**：第二次及以后直接返回，`ShutdownReport` 全是零值。
-  - **调用后旧对象作废**：旧对象上除 `shutdown` 以外的方法，会抛错的一律报 `Busy(code = ENGINE_CLOSED)`，不抛的返回空列表、null 或默认值。旧的 `TurnHandle`、`TurnEventQueue`、`EngineEventQueue` 也一样。
+  - **调用后旧对象作废**：旧对象上除 `shutdown` 以外的方法，会抛错的一律报 `Busy(code = ENGINE_CLOSED)`。
+    - 不抛错的方法分两种。只读的（列表、设置、状态之类）照常返回关闭那一刻盘上的内容，不写任何东西。有副作用的不再动手：`heartbeat` 返回 `skipped`（「引擎已经关闭」），`noteUserActivity` 不再落盘。
+    - 旧的 `TurnHandle`：它的回合在关闭时已经结束，所以 `steer` / `answer` 之类报 `NotFound`（回合已结束）。
+    - `TurnEventQueue`、`EngineEventQueue`：里面剩下的事件还能取完，之后不会再有新事件。
   - **在跑的回合一律取消**，用户回合和自主回合都算。observer 照常收到 `onFinished`，`outcome` 为取消，回合帧照常收尾。心跳、记忆同步、连接电脑、手动换气一并取消。
   - **派发线程**先把已经排队的回调发完（含上面那些 `onFinished`），再停下。之后 `EngineEvents` 不再回调。
   - 在 `timeoutMs` 内等后台任务收尾。超时就强行放下，`forced = true`，没写完的那一步按「中断」处理，下次打开会出现在待续跑里。
   - **返回前同步做完**：放掉单写锁，把数据根从本进程的已打开表里撤掉。`shutdown` 一返回，同一个数据根就能立刻 `open` 成功。
   - 方舟暂存区换根照原设计，留在下一次 `open` 里做。
 - `ShutdownReport { cancelledTurns: UInt, forced: Boolean }`。
+  - 关的时候会冻结会话和账本的写入，之后漏网的后台写一律失败，不会和新打开的引擎抢着写。
+  - `forced` 是估计值：时限内回合没收尾、派发队列没发完，或者关运行时用满了剩余时间，都算 `true`。
 - 不要在主线程上调用。Kotlin 放在 `Dispatchers.IO`，Swift 放在后台 Task。鸿蒙只有一个 JS 线程，会阻塞最多 `timeoutMs`，重启流程里先显示等待界面。
 - 包装层：SoulCore 的 `SoulHost.restart()` 先 `shutdown`，再用原来的配置 `open`；安卓的 `EngineHolder.restartEngine()` 由主会话写。
 

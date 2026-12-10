@@ -2,15 +2,16 @@
 //!
 //! 薄桥：统计、续接、自主判定、SELF 分块、占用统计的语义都在 soul-core（`ledger`、`continuity`、`autonomy`、
 //! `echo::self_asm`、`storage`）；这里只做类型映射。日记只是按名字列目录、读文件，防穿越的规则照电脑端 `web/diary.mjs`。
-//! `sessionDiagnose` 不在这一块（会话扫描模块在别的分支上）。
+//! `sessionDiagnose` 包 `soul_core::diagnose::diagnose`（dshgo 移植的判据库，和模型工具 `soul_diagnose` 共用）。
 
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
+use soul_core::diagnose as diag;
 use soul_core::{autonomy, continuity, layers, storage};
 use soul_core::echo::self_asm;
 
@@ -27,6 +28,94 @@ fn io_err(e: impl std::fmt::Display) -> SoulError {
 }
 
 // —— 记录 ——
+
+/// 会话诊断的候选类型（FFI 17 `sessionDiagnose`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum DiagKind {
+    /// 绕圈：同一个工具调用连续失败 ≥ 3 次，中间没换办法。
+    Spin,
+    /// 空转：连续 ≥ 4 条几乎没有内容的助手输出。
+    Empty,
+    /// 重复：同一大段文字（≥ 400 字）出现 ≥ 3 次。
+    Repeat,
+    /// 重影：同一个 seq 被写了多次（存储层的疤）。
+    Dup,
+}
+
+impl From<DiagKind> for diag::DiagKind {
+    fn from(k: DiagKind) -> Self {
+        match k {
+            DiagKind::Spin => diag::DiagKind::Spin,
+            DiagKind::Empty => diag::DiagKind::Empty,
+            DiagKind::Repeat => diag::DiagKind::Repeat,
+            DiagKind::Dup => diag::DiagKind::Dup,
+        }
+    }
+}
+
+impl From<diag::DiagKind> for DiagKind {
+    fn from(k: diag::DiagKind) -> Self {
+        match k {
+            diag::DiagKind::Spin => DiagKind::Spin,
+            diag::DiagKind::Empty => DiagKind::Empty,
+            diag::DiagKind::Repeat => DiagKind::Repeat,
+            diag::DiagKind::Dup => DiagKind::Dup,
+        }
+    }
+}
+
+/// 一条诊断候选（「值得看一眼的段落」，不是判决）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DiagFinding {
+    pub session_id: String,
+    pub kind: DiagKind,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    /// 门牌：跨多帧是范围门牌 `v4log:<会话>#seq=<起>-<止>`，用 `echoOpen` 打开。
+    pub ptr: String,
+    /// 为什么可疑（中文一句话）。
+    pub summary: String,
+    /// 影响大小，排序用（等于 `count`）。
+    pub score: f64,
+    /// 涉及几次：绕圈 / 空转 / 重复的条数，重影多写的帧数。
+    pub count: u32,
+    /// 样本：绕圈是调用指纹，重复是文本指纹（截短）；别的类型为 null。
+    pub sample: Option<String>,
+    /// 只有 `Dup` 有：最近 30 分钟内还在发生。别的类型为 null。
+    pub alive: Option<bool>,
+}
+
+impl From<diag::Finding> for DiagFinding {
+    fn from(f: diag::Finding) -> Self {
+        Self {
+            session_id: f.session_id,
+            kind: f.kind.into(),
+            from_seq: f.from_seq,
+            to_seq: f.to_seq,
+            ptr: f.ptr,
+            summary: f.summary,
+            score: f.score,
+            count: f.count,
+            sample: f.sample,
+            alive: f.alive,
+        }
+    }
+}
+
+/// 读会话、跑判据（在阻塞线程上）。给了完整 id 而会话在归档区，就用归档区的存储（`diagnose` 只在传进去的那一区里挑会话）。
+fn run_diagnose(inner: &Inner, session_id: Option<String>, kind: Option<DiagKind>, limit: u32) -> Result<Vec<DiagFinding>, SoulError> {
+    let sid = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let store = match sid.as_deref() {
+        Some(s) if !inner.sessions.exists(s) && inner.archive.exists(s) => &inner.archive,
+        _ => &inner.sessions,
+    };
+    let found = diag::diagnose(store, sid.as_deref(), kind.map(Into::into), limit as usize).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => SoulError::NotFound { what: e.to_string() },
+        io::ErrorKind::InvalidInput => SoulError::invalid("INVALID_INPUT", "sessionId", e.to_string()),
+        _ => io_err(e),
+    })?;
+    Ok(found.into_iter().map(DiagFinding::from).collect())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TypeCount {
@@ -368,6 +457,7 @@ impl SoulEngine {
 
     /// 读一篇日记的全文。名字不合规报 `Invalid(BAD_NAME, field = name)`，不存在报 `NotFound`。
     pub fn diary_read(&self, name: String) -> Result<String, SoulError> {
+        self.inner.alive()?;
         let bad = || SoulError::invalid("BAD_NAME", "name", "文件名不合法：只收「纯文件名 + .md」，不许带路径分隔符或 ..");
         let clean = safe_diary_name(&name).ok_or_else(bad)?;
         // 纵深防御：再走一遍沙盒解析（拒绝途经符号链接）
@@ -385,6 +475,7 @@ impl SoulEngine {
 
     /// 装填前先看看会续上什么：和 `continuityArm` 同一套取材与校验，一个字节都不写。
     pub fn continuity_preview(&self, arm: ContinuityArm) -> Result<ContinuityPreview, SoulError> {
+        self.inner.alive()?;
         let mode = match arm.mode {
             ContinuityMode::RecentTail => continuity::Mode::RecentTail,
             ContinuityMode::Session { session_id } => continuity::Mode::Session(session_id),
@@ -415,6 +506,7 @@ impl SoulEngine {
     /// 这个会话的待办（模型用 `todo_write` 写的 `sessions/<会话>/todo.json`）。活动区、归档区都找；
     /// 会话不存在报 `NotFound`；还没写过待办是空表；文件坏了报 `Io`。
     pub fn todos(&self, session_id: String) -> Result<Vec<TodoItem>, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(SoulError::NotFound { what: format!("会话 {session_id}") });
         };
@@ -502,6 +594,17 @@ impl SoulEngine {
                 StorageUsage { total_bytes: 0, free_bytes: None, parts: vec![] }
             }
         }
+    }
+
+    /// 回看会话，找绕圈、空转、重复、重影（只读，不动任何东西）。和模型工具 `soul_diagnose` 同一套判据。
+    /// - `session_id` 为空：取最近更新的会话；给了：先按完整 id 找（活动区、归档区都行），再按片段找（只认唯一的一个）；
+    /// - `kind` 为空表示全部类型；`limit` 夹在 1..=100；结果按影响大小排。
+    /// 找不到会话报 `NotFound`（片段对上好几个时，错误信息里带候选）。
+    pub async fn session_diagnose(&self, session_id: Option<String>, kind: Option<DiagKind>, limit: u32) -> Result<Vec<DiagFinding>, SoulError> {
+        self.inner.alive()?;
+        let inner: Arc<Inner> = self.inner.clone();
+        let task = self.inner.rt().spawn_blocking(move || run_diagnose(&inner, session_id, kind, limit));
+        task.await.map_err(|e| SoulError::internal(format!("诊断任务异常结束：{e}")))?
     }
 }
 

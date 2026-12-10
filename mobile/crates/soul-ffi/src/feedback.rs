@@ -387,6 +387,7 @@ impl SoulEngine {
 impl SoulEngine {
     /// 生成脱敏后的反馈预览和预填 Issue 链接（不联网）。
     pub fn feedback_draft(&self, input: FeedbackInput) -> Result<FeedbackDraft, SoulError> {
+        self.inner.alive()?;
         let title = input.title.trim();
         if title.is_empty() {
             return Err(SoulError::invalid("INVALID_INPUT", "title", "标题不能为空"));

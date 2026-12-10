@@ -465,6 +465,7 @@ impl SoulEngine {
 
     /// 设模式（默认 `Off`）。整体只读时报 `ReadOnly`。
     pub fn set_memory_sync_mode(&self, mode: MemorySyncMode) -> Result<MemorySyncStatus, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         ms::ensure_instance_id(&self.inner.paths, &now_iso())?;
         update_state(&self.inner, |s| s.mode = mode.as_str().into())?;
@@ -474,6 +475,7 @@ impl SoulEngine {
     /// 遇到 `MEMSYNC_ORIGIN_CHANGED`、用户确认「从头对一遍」后调用：清掉记下的电脑实例 ID、首行指纹和拉取游标，
     /// 下次从头拉，重复的行由 `DUP_CONTENT`（跨来源比较）跳过。电脑名保留，老的导入行照样标得出来源。
     pub fn memory_sync_reset_peer(&self) -> Result<MemorySyncStatus, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         update_state(&self.inner, |s| {
             s.reset_peer();
@@ -487,6 +489,7 @@ impl SoulEngine {
 impl SoulEngine {
     /// 预演一次，不写入任何东西：拉取方向只取电脑端的第一页、不落库；推送方向只生成本机的第一页、不发送。
     pub async fn memory_sync_preview(&self) -> Result<MemorySyncPreview, SoulError> {
+        self.inner.alive()?;
         let job = self.memsync_job(false)?;
         let guard = self.inner.memsync_run.clone().try_lock_owned().map_err(|_| SoulError::busy("MEMSYNC_BUSY", "记忆同步正在进行"))?;
         self.inner
@@ -499,6 +502,7 @@ impl SoulEngine {
 
     /// 真正执行。每个方向最多走 `max_pages` 页（1..=50）。账本只能追加，同步进来的条目撤不掉：界面要先展示预览。
     pub async fn memory_sync_run(&self, max_pages: u32) -> Result<MemorySyncReport, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if !(1..=MAX_PAGES).contains(&max_pages) {
             return Err(SoulError::invalid("INVALID_INPUT", "maxPages", format!("maxPages 取 1..={MAX_PAGES}")));

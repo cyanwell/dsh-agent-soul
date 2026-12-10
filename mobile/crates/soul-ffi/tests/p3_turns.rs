@@ -387,6 +387,67 @@ fn turn_end_indexes_the_session() {
     }
 }
 
+/// FFI 17 shutdown（UI-CONTRACT §1.17 H）：有回合在跑时关掉引擎——回合被取消、observer 照常收到 on_finished；
+/// 返回后同一个数据根马上能再打开（不报 ENGINE_OPEN）；旧对象的调用报 ENGINE_CLOSED，旧句柄报回合已结束；连调两次不出错。
+#[test]
+fn shutdown_cancels_turns_and_frees_the_root() {
+    let w = world(|_, _| Reply::Hang);
+    let (rec, o) = obs();
+    let h = w.engine.start_turn(w.sid.clone(), input("等一下再关"), o).unwrap();
+    rec.wait("Requesting", |evs| evs.iter().any(|e| matches!(e, Ev::State(TurnState::Requesting { .. }))).then_some(()));
+
+    let started = Instant::now();
+    let r = w.engine.shutdown(3000);
+    assert_eq!(r.cancelled_turns, 1, "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "关引擎不能卡住：{:?}", started.elapsed());
+    // shutdown 返回时 on_finished 已经发到 observer（派发队列先发完再停）
+    assert!(rec.all().iter().any(|e| matches!(e, Ev::Finished(s) if s.outcome == TurnOutcome::Cancelled)), "{:#?}", rec.all());
+    assert!(matches!(rec.all().last(), Some(Ev::Finished(_))), "on_finished 是最后一条");
+
+    // 同一个数据根马上再打开：不报 Busy(ENGINE_OPEN)，而且拿得到单写锁（不是整体只读）
+    let (again, _e) = open(w._dir.path(), true);
+    assert!(again.read_only_state().is_none(), "{:?}", again.read_only_state());
+    assert!(again.frames(w.sid.clone(), None, 50).unwrap().frames.iter().any(|f| f.text.contains("等一下再关")), "回合帧都在");
+
+    // 旧对象：会报错的方法一律 Busy(ENGINE_CLOSED)；旧句柄：回合已结束
+    let closed = |e: SoulError| matches!(e, SoulError::Busy { ref code, .. } if code == "ENGINE_CLOSED");
+    assert!(closed(w.engine.create_session(None).unwrap_err()));
+    assert!(matches!(w.engine.start_turn(w.sid.clone(), input("还在吗"), obs().1), Err(SoulError::Busy { ref code, .. }) if code == "ENGINE_CLOSED"));
+    assert!(closed(w.engine.frames(w.sid.clone(), None, 10).unwrap_err()));
+    assert!(closed(w.engine.echo_open(format!("v4log:{}#seq=1", w.sid), 0).unwrap_err()));
+    assert!(closed(w._rt.block_on(w.engine.export_bundle()).unwrap_err()));
+    assert!(h.steer("太晚了".into()).is_err());
+    assert!(w._rt.block_on(w.engine.heartbeat(HeartbeatTrigger::ColdStart, None)).skipped.is_some_and(|s| s.contains("关闭")));
+
+    // 幂等：再关一次什么都不做
+    assert_eq!(w.engine.shutdown(3000), ShutdownReport::default());
+    // 旧对象被回收时不能把新引擎的登记撤掉：之后再开第三个，仍然报 ENGINE_OPEN；新引擎照常能写
+    let dir = w._dir.path().to_path_buf();
+    drop(h);
+    let World { engine: old, _rt, mock, _dir, .. } = w;
+    drop(old);
+    std::thread::sleep(Duration::from_millis(50));
+    match SoulEngine::open(config(&dir, true), Arc::new(XorCipher), Arc::new(Events::default())) {
+        Err(SoulError::Busy { code, .. }) => assert_eq!(code, "ENGINE_OPEN"),
+        Ok(_) => panic!("同一个数据根被打开了两次"),
+        Err(e) => panic!("应当报 ENGINE_OPEN：{e:?}"),
+    }
+    assert!(again.create_session(Some("重开以后".into())).is_ok());
+    drop((again, mock, _rt, _dir));
+}
+
+/// 没有回合在跑时关引擎：很快返回，不算强行放下。
+#[test]
+fn shutdown_idle_engine_is_quick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _e) = open(dir.path(), true);
+    let started = Instant::now();
+    assert_eq!(engine.shutdown(3000), ShutdownReport { cancelled_turns: 0, forced: false });
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    let (again, _e2) = open(dir.path(), true);
+    assert!(again.read_only_state().is_none());
+}
+
 /// 翻页、按需取图、账本用会话身份写。
 #[test]
 fn sessions_paging_and_ledger_actor() {
