@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 16`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 17`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -12,10 +12,12 @@
   - 14 新增：§1.14 反馈 / 提 Issue（脱敏后的预填链接）。
   - 15 新增：§1.15 记忆同步与独立，`LedgerEntryView.origin`。
   - 16 新增：§1.16 拉取式事件队列（`TurnEventQueue`、`EngineEventQueue`）与内存密钥加密器 `memoryKeyCipher`，给鸿蒙 NEXT 用。
+  - 17 新增：§1.17 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察；`TurnObserver.onMemoryRecall`（破坏性，三端观察者都要补）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
+  FFI 17 起 `SoulEngine` 共 115 个（再加 §1.17 的 26 个，`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
 
 ## 0. 通用约定
 
@@ -616,6 +618,192 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - 变体名用 `Doctor` 而不是 `DoctorReport`：Kotlin 的 sealed class 里，同名的嵌套类会遮住同名的记录类型。
 - 容量 256，满了丢最旧的，和安卓 `EngineEventsBridge` 的 `DROP_OLDEST` 同一个思路。界面要的「当前状态」（只读、在跑的回合）以对应的同步方法为准：`readOnlyState()`、`activeTurns()`。
 
+### 1.17 检索、回合控制、用量、还原与洞察（FFI 17）
+
+来源：`android-port/parity/完整性-内核.md` 的 P1 项，加上 `完整性-界面.md` §5 里界面要的接口。
+
+**兼容规则（三端都要遵守）**
+- 已有记录新加的字段一律带默认值（`#[uniffi(default)]`），Kotlin / Swift 里原来构造这些记录的代码不用改。
+- 已有方法加参数也带默认值。
+- 唯一的破坏性变化：`TurnObserver` 新增 `onMemoryRecall`。三端自己实现的观察者都要补上这个方法，用拉取队列的（鸿蒙）多一个 `TurnEvent` 变体。
+
+#### A. 检索与门牌
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `echoSearch(query: EchoQuery): EchoResult` | 挂起 | 抛 | 查会话、账本、书房三个面 |
+| `searchSessions(query: String, limit: UInt): EchoResult` | 挂起 | 抛 | 会话正文全文检索。等于 `echoSearch(surfaces = [Sessions], mode = All, fresh = true)` |
+| `echoOpen(ptr: String, context: UInt): EchoOpened` | 同步 | 抛 | 打开一个门牌，取回原文和前后文。模型工具 `soul_frame` / `soul_echo_open` 用的是同一套 |
+
+- `EchoQuery`：
+  - `query: String`；
+  - `surfaces: List<EchoSurface> = []`，取值 `Sessions` / `Ledger` / `Docs`，空表示全部；
+  - `sessionId: String? = null`，给了就只查这个会话；
+  - `mode: SearchMode = All`。`All` 要求每个词都命中，`Any` 是部分命中（≥ 0.34）也算；
+  - `since: String? = null`、`until: String? = null`，ISO 8601；书房没有时间，不受过滤；
+  - `kinds: List<String> = []`，按帧类型或账本类型过滤，如 `user`、`assistant`、`fact`；
+  - `limit: UInt = 50`，取值 1..=200；
+  - `fresh: Boolean = true`，也查还没进索引的最新几帧。
+- `EchoResult { hits: List<EchoHit>, indexedUnits: ULong, indexUpdatedAt: String? }`。
+- `EchoHit`：
+  - `ptr`、`surface`；
+  - `sessionId: String?`、`sessionTitle: String?`、`seq: ULong?`、`row: ULong?`；
+  - `kind`、`t: String?`（ISO；书房为空）；
+  - `snippet: String`：命中处前后截出来，不超过 300 字；
+  - `score: Double`、`archived: Boolean`；
+  - `origin: String?`：记忆同步来的条目写「来自 <电脑名>」。
+- `EchoOpened { ptr, kind: EchoOpenKind, source, archived, segments: List<EchoSegment>, truncated }`：
+  - `EchoOpenKind` 取 `Frames` / `Ledger` / `File`；
+  - `EchoSegment { ptr, label, text, focus }`，`focus` 为真的是门牌本身指的那一段。
+  - 门牌支持 `v4log:<会话>#seq=<n>`、`v4log:<会话>#seq=<a>-<b>`（最多 50 帧）、`墨:<行>`、`file:soul/<路径>:<行>`。
+  - `file:` 只能打开书房（`soul/` 下）。
+  - `context` 是前后各取几帧或几行，最多 20。截断上限：单段 12000 字、前后文 1500 字、合计 40000 字。
+- 错误：门牌格式不对或指向书房以外，报 `Invalid(code = PTR_INVALID, field = ptr)`；不存在报 `NotFound`。
+- 删除的会话一律搜不到、打不开。
+
+#### B. 回合控制与设置
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `continueTurn(sessionId: String, maxSteps: UInt? = null): TurnHandle` | 同步 | 抛 | 步数到顶后「继续执行」。见下 |
+| `setSessionModel(sessionId: String, selection: ModelSelection?)` | 同步 | 抛 | 这个会话单独用的供应商、模型、思考强度；传 null 恢复跟随全局 |
+| `sessionModel(sessionId: String): ModelSelection?` | 同步 | 抛 | |
+| `systemPromptPreview(sessionId: String): PromptPreview` | 同步 | 抛 | 现在开回合的话，系统提示会是什么样，不发请求 |
+| `huanqiHistory(limit: UInt): List<HuanqiRecord>` | 挂起 | — | 最近的换气 / 压缩 / 熔断记录，跨会话按时间倒序 |
+
+- `UserInput` 加 `maxSteps: UInt? = null`：本回合的步数上限，不填就用设置里的 `maxSteps`。
+- `continueTurn`：
+  - 在会话末尾落一条用户帧「请继续完成上一轮没做完的工作。」，带 `continue: true`，再开一个用户回合；
+  - 步数上限默认 80，同电脑端的「继续执行（+80 步）」；
+  - 会话里有回合在跑报 `Busy(TURN_ACTIVE)`。
+- 会话级模型：
+  - 存在会话目录里，跟着会话归档、删除；
+  - 这个会话的回合（包括自主回合）都用它，窗口和看图门禁也按它算；
+  - 供应商没有 key（而且不是免 key 的）报 `NotConfigured(PROVIDER_UNCONFIGURED)`；
+  - `SessionSummary` 加 `model: ModelSelection? = null`。
+- `HuanqiSettings` 新增字段（括号里是默认值和取值范围，超出范围报 `Invalid`，`field` 是字段名）：
+  - `maxSteps`（120；0..=500，0 表示不封顶，但安全上限 500）、`loopRepeatLimit`（6；2..=50）、`parallelReadOnly`（true）；
+  - `budgetRatio`（0.80；0.40..=0.95）；`contextMaxTokens` 允许填 0，表示只按模型窗口算；
+  - `checkpointModelFill`（true）、`checkpointKeepRelational`（true）：检查点让模型提炼；检查点保留陪伴 / 情绪事件，这些事件会随对话发给模型服务；
+  - `stallDetect`（true）、`stallThreshold`（3；1..=50）、`containmentMin`（0.85；0.50..=0.99）：换气停滞检测。一步只有推理没有正文，或者推理在复述上一步，算一次停滞；连续到阈值就中断回合。回合要自然结束时这一步还停滞，判「废轮」，自动再走一步，不留空回复；
+  - `recallEnabled`（true）、`recallMinScore`（0.60；0.34..=1.0）、`recallDwellTurns`（2；1..=10）、`recallCooldownTurns`（4；0..=50）：主动想起。每个用户回合的第 1 步，拿用户这句话查索引；话题连续停留够 `recallDwellTurns` 轮、最好的一条分数够 `recallMinScore`，就把这一条带门牌放进包尾。同一条在冷却轮数内不重复放。
+- `PromptPreview { persona: String, manual: String, index: String, tail: String, approxTokens: ULong }`。
+- `HuanqiRecord { sessionId, seq: ULong, t: String, kind: String, detail: String }`。`kind` 取 `auto` / `manual` / `overflow` / `model-switch` / `guard-break` / `stall` / `stall-retry` / `decl`。
+
+#### C. 回合事件
+
+- `TurnObserver` 新增 `onMemoryRecall(turnId: String, recall: MemoryRecall)`：主动想起把一条记忆放进包尾时推一次，在 `onFinished` 之前。
+  - `MemoryRecall { ptr, snippet（≤200 字）, score: Double, surface: EchoSurface, origin: String? }`。
+  - `TurnEvent` 加变体 `MemoryRecall(turnId, recall)`。
+- `ToolEvent` 加 `batch: UInt = 0`：同一批并发执行的只读工具共用一个非零批次号；0 表示单独执行。
+- `ContextStats` 新加字段，都是可空，默认 null：
+  - 六槽位里另外四个：`personaTokens`、`manualTokens`、`indexTokens`、`toolsTokens`（正文、包尾原来就有）；
+  - `cacheReadTokens`、`cacheWriteTokens`；
+  - `breakReason: String?`：前缀缓存断开的原因，如 `model-switch`、`compact`、`persona-changed`。
+- `UsageView` 加 `cacheWriteTokens: ULong = 0`、`cacheMissTokens: ULong = 0`。
+- `FrameView` 加 `reasoning: String? = null`：历史 assistant 帧里存了思考内容就给出来。
+
+#### D. 用量与价格
+
+内核把每一次模型请求记一行，存在 `hub/usage/requests-<年-月>.jsonl`。字段：时间、会话、回合、发起方、供应商、模型、各项 token、耗时、成败、错误码。不记提示词和回复正文。
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `usageOverview(range: UsageRange): UsageOverview` | 挂起 | 抛 | 按天 / 模型 / 供应商 / 会话 / 发起方汇总 |
+| `requestEvents(query: RequestQuery): List<RequestEvent>` | 挂起 | 抛 | 最近的请求明细，按时间倒序 |
+| `pricing(): List<ModelPrice>` | 同步 | — | 内置价目加用户自定义，用户的优先 |
+| `setPricing(prices: List<ModelPrice>)` | 同步 | 抛 | 整表替换用户自定义的价目（内置的删不掉，只能覆盖） |
+| `spendSummary(): SpendSummary` | 挂起 | — | 今天、本月 |
+
+- `UsageRange { since: String? = null, until: String? = null, groupBy: UsageGroup = Day }`：
+  - `since` / `until` 是本地日期 `YYYY-MM-DD`，闭区间；
+  - `UsageGroup` 取 `Day` / `Model` / `Provider` / `Session` / `Origin`。
+- `UsageOverview { totals: UsageTotals, rows: List<UsageRow>, currency: String?, unpricedRequests: ULong }`：
+  - `currency` 混了币种或没有价目时为 null；
+  - `UsageRow { key, label, totals }`；
+  - `UsageTotals { requests, failures, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens, cost: Double? }`。
+- `RequestQuery { limit: UInt = 100（≤500）, sessionId: String? = null, failedOnly: Boolean = false, before: String? = null }`。
+- `RequestEvent`：`t, sessionId, turnId, origin: TurnOrigin, provider, model`，各项 token，`latencyMs: ULong, ok: Boolean, errorCode: String?, cost: Double?`。
+- `ModelPrice`：
+  - `provider`、`model`（末尾可以带 `*` 表示前缀匹配）、`currency`（`CNY` / `USD`）；
+  - `inputPerM`、`outputPerM`、`cachedInputPerM: Double? = null`、`cacheWritePerM: Double? = null`：都是每百万 token 的价格；
+  - `source: PriceSource`，取 `Preset` / `User`，`setPricing` 时忽略。
+- `SpendSummary { today: UsageTotals, month: UsageTotals, currency: String? }`。
+
+#### E. 导出与还原
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `exportBundle(label: String? = null): ExportReport` | 挂起 | 抛 | 原有方法加参数。包里多一份 `manifest.json`，列出每个文件的 sha256 |
+| `arkVerify(path: String): ArkVerifyReport` | 挂起 | 抛 | 只读检查一个待还原的文件 |
+| `arkRestore(path: String, dryRun: Boolean): ArkRestoreReport` | 挂起 | 抛 | 还原，见下 |
+
+- `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。
+- `ExportReport` 加 `manifestSha256: String = ""`。
+- 认得两种文件（`BundleKind`）：
+  - `MobileExport`：本 App 导出的包；
+  - `DesktopLedgerJsonl`：电脑端方舟里的 `mo-ledger.jsonl`；
+  - 其余一律是 `Unknown`。
+- `ArkVerifyReport { kind, ok, label: String?, createdAt: String?, files: UInt, bytes: ULong, ledgerRows: ULong, sessions: UInt, manifestOk: Boolean?, problems: List<String>, blocked: List<SecretFinding> }`。
+- `ArkRestoreReport { kind, dryRun, importedRows: ULong, skippedRows: ULong, restoredFiles: UInt, restartRequired: Boolean, backupPath: String?, problems: List<String> }`。
+- 还原规则：
+  - **`DesktopLedgerJsonl`**：当场按导入批次并进账本，只追加，同一个文件导第二次什么都不写。导入行不参与主导和承诺的判定。不用重启。
+  - **`MobileExport`**：先校验（清单、路径、密钥扫描），再解到暂存区，返回 `restartRequired = true`。App 关掉引擎再打开，打开时先把现有数据根整个挪到备份目录（`backupPath`），再换上暂存区。
+    - 本机的 `config/` 整个保留：供应商、密钥、实例 ID、连接电脑都跟设备走，不跟包走。
+    - 换机还原后，API Key 要重新输入。
+  - `dryRun = true` 只校验、只统计，一个字节都不写。
+  - 整体只读时报 `ReadOnly`。
+
+#### F. 账本与洞察
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `ledgerStats(): LedgerStats` | 同步 | — | 账本统计和未结事项 |
+| `diaryList(): List<DiaryEntry>` | 同步 | — | 书房 `50-日记/` 下的日记 |
+| `diaryRead(name: String): String` | 同步 | 抛 | 只收纯文件名加 `.md`，别的报 `Invalid(field = name)` |
+| `continuityPreview(arm: ContinuityArm): ContinuityPreview` | 同步 | 抛 | 装填前先看看会续上什么，不装填 |
+| `continuityHistory(limit: UInt): List<ContinuityRecord>` | 同步 | — | 装填、消费、撤销的记录 |
+| `autonomyStatus(): AutonomyStatus` | 同步 | — | 现在会不会主动找你、为什么 |
+| `todos(sessionId: String): List<TodoItem>` | 同步 | 抛 | 这个会话的待办清单（模型用 `todo_write` 写的） |
+| `layersStatus(): List<LayerStatus>` | 同步 | — | 六层的健康状况 |
+| `selfBudget(): SelfBudget` | 同步 | — | SELF 各块用了多少字节 |
+| `storageUsage(): StorageUsage` | 挂起 | — | 数据目录各部分占用 |
+| `sessionDiagnose(sessionId: String?, kind: DiagKind?, limit: UInt): List<DiagFinding>` | 挂起 | 抛 | 回看会话，找绕圈、空转、重复、重影 |
+
+- `LedgerQuery` 加 `entryType: String? = null`、`keyword: String? = null`。关键字不分大小写，匹配正文、感受、引用和写入者。
+- `LedgerStats { total, local, imported, byType: List<TypeCount>, firstT: String?, lastT: String?, openPromises: UInt, openShelved: UInt, staleOpen: UInt, currentLeadRow: ULong? }`：
+  - `TypeCount { entryType, count }`；
+  - `staleOpen` 是放了 7 天以上还没结的承诺和搁置。
+- `DiaryEntry { name, title, modifiedAt: String, bytes: ULong }`。
+- `ContinuityPreview { mode, sessionId: String?, text: String, chars: UInt }`。
+- `ContinuityRecord { at, action, mode: String?, sessionId: String?, chars: UInt }`。`action` 取 `armed` / `consumed` / `disarmed` / `expired`。
+- `AutonomyStatus { enabled, decision: String, reason: String, runsToday: UInt, dailyBudget: UInt, lastAttemptAt: String?, lastSuccessAt: String?, targetSession: String? }`：
+  - `decision` 是判定码，如 `READY`、`QUIET_HOURS`、`BUDGET_EXHAUSTED`、`WARMUP`、`BACKOFF`、`NO_TARGET`、`DISABLED`；
+  - `reason` 是给人看的一句话。
+- `TodoItem { content, status, activeForm: String? }`。
+- `LayerStatus { id, name, health: CheckStatus, summary: String, checks: List<String>, authority: List<String> }`。`health` 取自最近一次体检，没体检过是 `Pending`。
+- `SelfBudget { limitBytes: ULong, totalBytes: ULong, over: Boolean, parts: List<BudgetPart> }`，`BudgetPart { name, bytes }`。
+- `StorageUsage { totalBytes, freeBytes: ULong?, parts: List<StoragePart> }`：
+  - `StoragePart { name, bytes, files, complete }`；
+  - 每部分最多数 20 万个文件，超了 `complete = false`。
+- `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。`DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score }`，`ptr` 是范围门牌。
+- `VitalsView` 加 `indexUnits: ULong = 0`、`indexUpdatedAt: String? = null`、`stallBreaks: ULong = 0`、`recallPushes: ULong = 0`。
+
+#### G. 供应商
+
+- `ProviderInput` 加：
+  - `temperature: Double? = null`，取值 0..=2，不填用 0.7；
+  - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。
+- `ProviderView` 加 `temperature: Double?`、`authStyle: String`。
+
+#### 这一版不做的（来自界面 §5）
+
+- 主题商店：社区主题做不做、大资源怎么分发，要使用者定（K9）。
+- `inboxDecide`：收件箱的判定语义要使用者先定。
+- 远程 MCP：等使用者定。
+- `onTodo` 回调：`todos(sessionId)` 够用，回合结束后拉一次即可。
+- `HuanqiSettings.maxFrames` / `windowTokens`：电脑端这两个只是砚台面板估算用的参数，手机按实际模型窗口算，不需要。
+
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。
@@ -625,7 +813,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 ### 1.9 回调接口（Kotlin 实现，Rust 调用）
 
 - `EngineEvents`（7 个）：`onTurnStarted`、`onTurnFinished`、`onDoctorReport`、`onHeartbeat`、`onInboxChanged`、`onReadOnly`、`onAttention`
-- `TurnObserver`（8 个）：`onState`、`onText`、`onReasoning`、`onTool`、`onAskUser`、`onApproval`、`onUsage`、`onFinished`
+- `TurnObserver`（9 个）：`onState`、`onText`、`onReasoning`、`onTool`、`onAskUser`、`onApproval`、`onUsage`、`onMemoryRecall`（FFI 17）、`onFinished`
 - `SecretCipher`（2 个）：`encrypt`、`decrypt`（由 `KeystoreCipher` 实现）
 - FFI 16 起，这三个接口也有 Rust 实现：`memoryKeyCipher`、`TurnEventQueue.observer()`、`EngineEventQueue.events()`，见 §1.16。
 
