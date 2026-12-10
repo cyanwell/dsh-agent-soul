@@ -216,7 +216,7 @@
 | `estimatedTokens` | 估算出的 token 数，口径见下面「水位口径」 |
 | `windowTokens`、`windowSource` | |
 | `budgetTokens` | 同 `ModelProfileView.budgetTokens` |
-| `usageRatio` | Double：`estimatedTokens / windowTokens`，上限 1.5 |
+| `usageRatio` | Double：`estimatedTokens / budgetTokens`，上限 1.5。分母是这一步的预算，不是窗口，和回合里触发压缩的水位同一把尺子（FFI 17 起，内核#A-03）；`level`、`canCompact` 都按它判 |
 | `level` | `ContextLevel`：`Ok` / `Warn` / `Alert` / `Emergency` |
 | `watermarkWarn`、`watermarkAlert`、`watermarkEmergency` | 默认 0.45 / 0.60 / 0.80，期 D 起可以在设置里改 |
 | `frameCount` | 参与估算的帧数 |
@@ -241,6 +241,10 @@
   - 换了供应商、模型或思考挡位就清空；新回合不带。
   - 只存在内存里，不落盘，不进导出。界面不用处理。
 - **水位口径**（同电脑端 `GET /api/context/vitals`）：从会话里最后一个 summary 帧起，到最后一帧，累加各帧 `text`、`args`、`content`、`message` 的估算 token。估算规则是 UTF-16 长度 ÷ 2.2，向上取整；期 B 换成分段估算加 usage 校准。
+  - FFI 17 起（对齐电脑端 v2.6.1 的修复）：分子再加上系统前缀，即人格、手册、索引三块，估算方法同回合的六槽位；分母从窗口改成 `budgetTokens`。
+  - 改之前除以窗口：1M 模型在回合里已经压缩了，肺活量只显示约 3%，「换气」按钮基本点不了。改了以后，肺活量和回合用同一把尺子：回合在 `compactWatermark`（默认 0.72）压缩，`Alert` 档（默认 0.60）就能手动换气。
+  - 每次现算，手动换气或改设置以后马上反映出来。
+  - 电脑端另外多给的 `source`、`historyTokens`、`systemPrefixTokens` 要加字段，列为 FFI 18 候选。
 - **刷新时机**：
   - 以下几个时间点各取一次：回合的 `onFinished` 之后、`selectModel` 之后、`setModelOverride` 和 `clearModelOverride` 之后、切换会话时。
   - 回合进行中可以在 `onUsage` 时取。它是同步方法，要在 IO 线程上调。

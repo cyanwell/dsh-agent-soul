@@ -100,6 +100,7 @@ pub struct ContextVitals {
     /// 本进程里这个模型用真实 usage 校准过（期 B 起）；校准过时 `estimated_tokens` 已乘上校准因子。
     pub calibrated: bool,
     /// level ≥ Alert：肺活量微条上的「换气」按钮可点（`compact_session`）。
+    /// `estimated_tokens` 含历史和系统前缀；`usage_ratio` = 估算 / `budget_tokens`（不是 / 窗口），和回合的水位同一把尺子。
     pub can_compact: bool,
 }
 
@@ -190,7 +191,13 @@ impl SoulEngine {
         self.model_profile(provider, model)
     }
 
-    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17；口径同电脑端 `GET /api/context/vitals`）。
+    /// 会话的上下文水位，按这个会话用的模型算（会话级模型 > 全局，FFI 17）。
+    ///
+    /// 和回合用同一把尺子（电脑端 v2.6.1 `/api/context/vitals` 的修复，内核#A-03）：
+    /// - 分子 = 最后一个检查点起的历史 + 系统前缀（① persona ② manual ③ index，估算同回合的六槽位），乘本进程的校准因子；
+    /// - 分母 = 这一步的预算（`budgetRatio`、上下文上限都算进去），不再是模型窗口；水位档、`canCompact` 都按这个比例判。
+    /// 以前除以窗口：1M 模型在回合里已经压缩了，肺活量却只显示约 3%，「换气」按钮基本点不了。
+    /// 每次现算（读当前的帧和当前的系统提示），手动换气、改设置后马上反映出来。
     pub fn context_vitals(&self, session_id: String) -> Result<ContextVitals, SoulError> {
         self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
@@ -200,6 +207,12 @@ impl SoulEngine {
         let (p, m) = self.inner.llm.model_for(Some(&session_id));
         let (e, _) = self.inner.llm.effective(&p, &m)?;
         let mut usage = window_usage(&frames);
+        // 系统前缀：和回合里六槽位的 ①②③ 同一个估算
+        let prompt = self.inner.agent.prompt();
+        let manual = self.inner.agent.manual();
+        let est = |s: &str| soul_core::agent::context::estimate_tokens(soul_core::agent::runtime_tail::js_trim(s));
+        let prefix_tokens = est(&prompt.persona) + est(&manual) + est(&prompt.index);
+        usage.estimated_tokens += prefix_tokens;
         // 期 B：这个模型在本进程里用真实 usage 校准过，就把估算乘上校准因子
         let factor = self.inner.agent.calibration(&self.inner.llm.step_profile_for(Some(&session_id)).key);
         if let Some(f) = factor {
@@ -207,11 +220,12 @@ impl SoulEngine {
         }
         let cfg = self.inner.agent.config();
         let wm = cfg.watermarks;
-        let ratio = usage_ratio(usage.estimated_tokens, e.context_window);
+        let budget_tokens = budget_of(&e, cfg.max_tokens, cfg.budget_ratio);
+        let ratio = usage_ratio(usage.estimated_tokens, budget_tokens);
         let level = wm.level(ratio);
         Ok(ContextVitals {
             session_id,
-            budget_tokens: budget_of(&e, cfg.max_tokens, cfg.budget_ratio),
+            budget_tokens,
             provider: e.provider,
             model: e.model,
             estimated_tokens: usage.estimated_tokens,
