@@ -281,7 +281,7 @@ export struct LedgerView {
         Text('还没有会话：先去对话页开一个')
           .fontSize(12)
           .fontColor(this.p.warn)
-          .id('ledger_writer')
+          .id('ledger_writer_none')
       } else {
         Row({ space: 8 }) {
           Text(`写入者：会话「${this.writerTitle()}」的身份`)
