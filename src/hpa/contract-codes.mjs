@@ -22,6 +22,7 @@ export const KNOWN_CAPABILITIES = Object.freeze([
   'ui.notification',
   'ui.status',
   'ui.settings-schema',
+  'ui_block',    // 注册声明式原生 UI 原语块
 ]);
 
 /** 组织命名空间前缀（宿主扩展能力，不保证跨宿主） */

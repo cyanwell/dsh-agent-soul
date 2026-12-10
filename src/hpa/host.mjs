@@ -367,6 +367,22 @@ const neg = negotiate(
     return this.ctx.listTools();
   }
 
+  listBlocks() {
+    return this.ctx.listBlocks();
+  }
+
+  /** 渲染声明式原生 UI 原语块 */
+  async renderBlock(kind, payload = {}) {
+    const entry = this.ctx.getBlock(kind);
+    if (!entry) return makeError(ERROR_CODES.NOT_FOUND, `UI 块类型未注册：${kind}`);
+    try {
+      const tree = await entry.handler(payload);
+      return { ok: true, kind, pluginId: entry.pluginId, tree };
+    } catch (e) {
+      return makeError(ERROR_CODES.TOOL_EXEC_FAILED, `UI 块 ${kind} 渲染失败：${(e && e.message) || e}`, entry.pluginId);
+    }
+  }
+
   listRoutes() {
     return this.ctx.listRoutes();
   }
