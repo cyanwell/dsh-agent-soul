@@ -329,12 +329,15 @@ function parseExports(root) {
         for (const f of fnsInBody(code, masked, open + 1, close)) {
           const mods = f.head.slice(f.head.lastIndexOf(']') + 1);
           const ctor = /#\s*\[\s*uniffi\s*::\s*constructor\b/.test(f.head);
-          const rename = /#\s*\[\s*uniffi\s*::\s*(?:method|constructor)\s*\(\s*name\s*=\s*"([^"]+)"/.exec(f.head);
+          // `name = "…"` 改的是对外的（Rust 风格）名字，绑定里照样再转驼峰
+          const rename = /#\s*\[\s*uniffi\s*::\s*(?:method|constructor)\s*\([^\]]*?\bname\s*=\s*"([^"]+)"/.exec(f.head);
+          const name = rename ? rename[1] : f.name;
           items.push({
             kind: ctor ? 'constructor' : 'method',
             object,
-            name: f.name,
-            foreign: rename ? rename[1] : lowerCamel(f.name),
+            name,
+            rustFn: f.name,
+            foreign: lowerCamel(name),
             async: /\basync\b/.test(mods),
             pub: /\bpub\b/.test(mods),
             file: rel(file),
@@ -342,12 +345,14 @@ function parseExports(root) {
           });
         }
       } else if ((mm = /^(?:pub(?:\s*\([^)]*\))?\s+)?(async\s+)?(?:unsafe\s+)?fn\s+(\w+)/.exec(rest))) {
-        const rename = /name\s*=\s*"([^"]+)"/.exec(attr);
+        const rename = /\bname\s*=\s*"([^"]+)"/.exec(attr);
+        const name = rename ? rename[1] : mm[2];
         items.push({
           kind: 'function',
           object: '',
-          name: mm[2],
-          foreign: rename ? rename[1] : lowerCamel(mm[2]),
+          name,
+          rustFn: mm[2],
+          foreign: lowerCamel(name),
           async: !!mm[1],
           pub: true,
           file: rel(file),
@@ -711,7 +716,10 @@ const cell = (it, p) => {
   return `✓ ${short(first)}${up}${n}`;
 };
 const brief = (it, p) => ({ ui: '有', adapter: '仅适配层', none: '—' })[st(it, p)];
-const label = (it) => (it.kind === 'function' ? `\`${it.name}\`（顶层）` : `\`${it.object}.${it.name}\`${it.kind === 'constructor' ? '（构造）' : ''}`);
+const label = (it) => {
+  const base = it.kind === 'function' ? `\`${it.name}\`（顶层）` : `\`${it.object}.${it.name}\`${it.kind === 'constructor' ? '（构造）' : ''}`;
+  return it.rustFn && it.rustFn !== it.name ? `${base}（Rust 函数 \`${it.rustFn}\`）` : base;
+};
 const gcol = (it) => mapOf(it).g || '';
 const note = (it) => (mapOf(it).note || '').replace(/\|/g, '\\|');
 const gsort = (a, b) => {
@@ -808,7 +816,7 @@ for (const t of [...new Set(callbacks.map((c) => c.object))]) {
 L.push('');
 L.push('## 6. 口径');
 L.push('');
-L.push('- 导出：读 `crates/soul-ffi/src` 下所有 `#[uniffi::export]`。导出的 `impl` 块里每个 `fn` 都算（`#[uniffi::constructor]` 记为构造），导出的顶层 `fn` 记为顶层函数，`with_foreign` 的 trait 记为回调接口。端上名按 UniFFI 规则转驼峰，有 `name = "…"` 的按改名。');
+L.push('- 导出：读 `crates/soul-ffi/src` 下所有 `#[uniffi::export]`。导出的 `impl` 块里每个 `fn` 都算（`#[uniffi::constructor]` 记为构造），导出的顶层 `fn` 记为顶层函数，`with_foreign` 的 trait 记为回调接口。端上名按 UniFFI 规则转驼峰；有 `#[uniffi::method(name = "…")]` 的，先换成改后的名字再转驼峰，表里写对外的名字并注明 Rust 函数名。');
 L.push('- 扫哪些文件：只在 App 源码里引用了绑定模块的文件里找 FFI 调用；生成的绑定、测试目录、构建目录不扫。');
 for (const pl of PLATFORMS) L.push(`  - ${pl.label}：${pl.rule}，共 ${scans[pl.key].files.length} 个文件。`);
 L.push('- 怎么算调用：先去掉注释，再找 `.端上名(`（Kotlin 的 `::端上名` 方法引用也算）；构造要写成 `对象.端上名(`（`new` 构造写成 `对象(`）；顶层函数找不带接收者的 `端上名(`。');
