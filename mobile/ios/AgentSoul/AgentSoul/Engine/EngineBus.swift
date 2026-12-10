@@ -25,6 +25,8 @@ enum EngineSignal: Equatable {
     case heartbeat(HeartbeatResult)
     /// 待处理中断可能变了（续跑 / 放弃、开了新回合）：总线去重读一遍。
     case pendingChanged
+    /// 主动想起（FFI 17 onMemoryRecall）：一个用户回合的第 1 步把一条旧记忆放进了包尾。
+    case memoryRecall(RecallHint)
 }
 
 /// 线程安全的一对多信号分发（Live / Fake 共用）。send 不阻塞；每个订阅者只留最新的 buffer 条。
@@ -148,12 +150,24 @@ private let readOnlyMirror = ReadOnlyMirror()
 
 /// 引擎事件总线：界面看这里，不直接订阅引擎事件。全部在主线程上更新。
 ///
-/// - 状态（@Published）：`readOnly`、`unreadInbox`、`pendingInterrupts`、`activeTurns`、`lastDoctor`、`lastHeartbeat`；
-/// - 事件（PassthroughSubject，主线程发）：`attention`、`turnEnded`、`turnStarted`、`heartbeat`；
-/// - 由 AppModel 在建好引擎后 `connect(engine)` 一次。
+/// - 状态（@Published）：`readOnly`、`unreadInbox`、`pendingInterrupts`、`activeTurns`、`lastDoctor`、`lastHeartbeat`，
+///   FFI 17 加 `generation`、`lastRestoreNote`、`recalls`；
+/// - 事件（PassthroughSubject，主线程发）：`attention`、`turnEnded`、`turnStarted`、`heartbeat`，FFI 17 加 `memoryRecall`；
+/// - 由 AppModel 在建好引擎后 `connect(engine)` 一次；引擎重启后由 AppModel 调 `noteRestarted(restoreNote:)`。
 @MainActor
 final class EngineBus: ObservableObject {
     static let shared = EngineBus()
+
+    /// 引擎代数：每次重启引擎（AppModel.restartEngine，方舟导回导出包之后）+1。
+    /// 页面收到变化要整页重载：旧引擎上拿到的回合、列表、正在跟的回合都作废（旧对象上的调用报 Busy(ENGINE_CLOSED)）。
+    @Published private(set) var generation: Int = 0
+    /// 最近一次打开引擎时的换根说明（冷启动或重启，BootstrapReport.restoreNote）；界面显示过、用户点掉后调 dismissRestoreNote()。
+    @Published private(set) var lastRestoreNote: String? = nil
+    /// 主动想起的线索，按回合所在的会话分开（键是 RecallHint.turnSessionId），先来的在前，每个会话最多留 20 条。
+    /// 线索不落帧，引擎里回合结束后就没有了，这里一直留到重启引擎或 clearRecalls(sessionId:)。
+    @Published private(set) var recalls: [String: [RecallHint]] = [:]
+    /// 每来一条主动想起发一次（同一条只发一次）。
+    let memoryRecall = PassthroughSubject<RecallHint, Never>()
 
     /// 只读告警；nil 表示可写。界面要常驻显示（whole：整体只读；ledgerOnly：只是账本不能写）。
     @Published private(set) var readOnly: ReadOnlyInfo? = nil
@@ -198,7 +212,31 @@ final class EngineBus: ObservableObject {
                 self.handle(signal)
             }
         }
+        Task {
+            await self.refresh()
+            // 冷启动时如果接着换完了上次的还原，这里会有一句说明（只在接上引擎时读一次，回前台不重读）
+            self.lastRestoreNote = await engine.lastRestoreNote()
+        }
+    }
+
+    /// 引擎重启了（AppModel.restartEngine 在新引擎换上之后调）：代数 +1，记下换根说明，
+    /// 清掉旧引擎上的线索和在跑的回合（它们都被取消了），再读一遍当前状态。
+    func noteRestarted(restoreNote: String?) {
+        generation += 1
+        lastRestoreNote = restoreNote
+        recalls = [:]
+        activeTurns = []
         Task { await self.refresh() }
+    }
+
+    /// 换根说明已经给用户看过了。
+    func dismissRestoreNote() {
+        lastRestoreNote = nil
+    }
+
+    /// 清掉一个会话的主动想起线索（会话删除、用户关掉线索时）。
+    func clearRecalls(sessionId: String) {
+        recalls[sessionId] = nil
     }
 
     /// 重读一遍当前状态（只读、未读数、待处理中断、在跑的回合）。回到前台时调一次。
@@ -259,8 +297,20 @@ final class EngineBus: ObservableObject {
             schedulePendingRefresh()
         case .pendingChanged:
             schedulePendingRefresh()
+        case let .memoryRecall(hint):
+            var list = recalls[hint.turnSessionId] ?? []
+            guard !list.contains(where: { $0.id == hint.id }) else { return }
+            list.append(hint)
+            if list.count > EngineBus.recallsPerSession {
+                list.removeFirst(list.count - EngineBus.recallsPerSession)
+            }
+            recalls[hint.turnSessionId] = list
+            memoryRecall.send(hint)
         }
     }
+
+    /// 每个会话最多留几条主动想起线索。
+    private static let recallsPerSession = 20
 
     private func setReadOnly(_ info: ReadOnlyInfo?) {
         readOnlyMirror.set(info)

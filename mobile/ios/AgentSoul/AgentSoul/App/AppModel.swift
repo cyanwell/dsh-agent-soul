@@ -27,6 +27,8 @@ final class AppModel: ObservableObject {
 
     private var coldStarted = false
     private var becameActiveOnce = false
+    /// App 现在在不在前台（重启引擎后要告诉新引擎）。
+    private var appVisible = false
 
     init(engine: EngineApi, uiTesting: Bool = false) {
         self.engine = engine
@@ -94,6 +96,7 @@ final class AppModel: ObservableObject {
 
     /// 回到前台。第一次（就是冷启动那次）不补心跳，冷启动已经跑了。
     func sceneBecameActive() async {
+        appVisible = true
         await engine.setAppVisible(true)
         let first = !becameActiveOnce
         becameActiveOnce = true
@@ -105,12 +108,37 @@ final class AppModel: ObservableObject {
 
     /// 切到后台：告诉引擎，再看系统周期任务还排着没有（没有就补排，排着就不动）。
     func sceneEnteredBackground() async {
+        appVisible = false
         await engine.setAppVisible(false)
         let before = HeartbeatScheduler.shared.heartbeatScheduled
         await HeartbeatScheduler.shared.ensureScheduled()
         if HeartbeatScheduler.shared.heartbeatScheduled != before {
             await reportPlatform()
         }
+    }
+
+    // —— 引擎重启（FFI 17 §1.17 H，方舟导回导出包之后；同安卓 EngineHolder.restartEngine + AgentSoulApp 的 onReopened）——
+
+    /// 关掉引擎再用原来的配置打开。界面一律调这个，不要直接调 engine.restartEngine()。
+    /// - 成功：EngineBus.generation +1（页面按它整页重载）、EngineBus.lastRestoreNote 换成这次的换根说明，返回同一句（可能为 nil）；
+    ///   再在后台补做冷启动的事：告诉新引擎人在不在场、刷新状态、重排系统周期任务、报平台事实、冷启动心跳。
+    /// - 失败：抛错，代数不变；旧引擎已经关了（旧对象上的调用报 ENGINE_CLOSED），可以再调一次重试。
+    /// - 在跑的回合会被取消，回合流照常收到 finished(cancelled)。
+    @discardableResult
+    func restartEngine() async throws -> String? {
+        let note = try await engine.restartEngine()
+        bus.noteRestarted(restoreNote: note)
+        Task { await self.afterReopen() }
+        return note
+    }
+
+    /// 新引擎换上以后补做冷启动的事（同安卓 onReopened：setAppVisible、冷启动心跳、重排周期任务）。
+    private func afterReopen() async {
+        await engine.setAppVisible(appVisible)
+        await refresh()
+        await HeartbeatScheduler.shared.schedule()
+        await reportPlatform()
+        _ = await engine.heartbeat(.coldStart, deadlineMs: nil)
     }
 
     /// 把通知权限、周期任务排上没有报给引擎（能力清单用）。问过通知权限后、排期变了以后再调一次。
