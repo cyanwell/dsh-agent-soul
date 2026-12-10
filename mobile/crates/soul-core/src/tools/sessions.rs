@@ -21,7 +21,7 @@
 //! 手机端偏离：
 //! - 不收电脑端已废弃的 `session`、`ignore` 参数；
 //! - 设置读 `config/app.json` 的 `autonomy`，与 soul-ffi `p4.rs` 的 `autonomy_settings_of` 同一口径（没有或坏了按默认）。
-//!   soul-core 里还没有这个读取函数，暂时在本文件里只读一份（[`read_settings`]），待挪进 `autonomy`；
+//!   读取函数是 [`crate::autonomy::load_settings_with_source`]（运行时以后也改调它）；
 //! - 执行通道（模型配好没有）工具侧看不到：本回合正在用模型，按可用往下判，输出里写明；
 //! - 运行时另有三道闸：整体只读不跑心跳（工具看得到，直接报）；App 在前台不动、目标会话正忙不动（工具看不到，写进提示）；
 //! - 多报安静时段（现在在不在时段内）、上次自主、上次投递尝试和连续失败次数（失败原因先脱敏）；
@@ -36,9 +36,8 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
 use super::{Tool, ToolCtx, ToolEnv, ToolOutput};
-use crate::autonomy::{self, PhaseKind, Settings, Target};
+use crate::autonomy::{self, PhaseKind, Target};
 use crate::capability::Level;
-use crate::paths::Paths;
 use crate::redact::redact_before_persist;
 use crate::session::frame::now_ms;
 use crate::session::{SessionMeta, SessionStore};
@@ -156,24 +155,6 @@ impl Tool for SoulSessions {
     }
 }
 
-/// 自主设置：与 soul-ffi `autonomy_settings_of` 同一口径 —— 读 `config/app.json` 的 `autonomy`，没有或坏了按默认。
-/// 返回设置和它的来源说明。soul-core 里还没有这个读取函数（见文件头）。
-fn read_settings(paths: &Paths) -> (Settings, &'static str) {
-    let Ok(bytes) = std::fs::read(paths.config().join("app.json")) else {
-        return (Settings::default(), "默认（还没设置过：没有 config/app.json）");
-    };
-    let Ok(app) = serde_json::from_slice::<Value>(&bytes) else {
-        return (Settings::default(), "默认（config/app.json 解析不了，运行时同样按默认）");
-    };
-    match app.get("autonomy") {
-        None | Some(Value::Null) => (Settings::default(), "默认（config/app.json 里还没有自主设置）"),
-        Some(v) => match serde_json::from_value::<Settings>(v.clone()) {
-            Ok(s) => (s, "config/app.json"),
-            Err(_) => (Settings::default(), "默认（config/app.json 里的自主设置读不了，运行时同样按默认）"),
-        },
-    }
-}
-
 fn phase_name(p: PhaseKind) -> &'static str {
     match p {
         PhaseKind::Disabled => "disabled",
@@ -199,7 +180,8 @@ fn target_line(t: &Target, me: &str) -> String {
 
 /// 拼出 `soul_autonomy` 的回执（`now` 毫秒、`hour` 本地小时由调用方给，测试可以固定）。只读。
 fn report(env: &ToolEnv, me: &str, now: u64, hour: u32) -> String {
-    let (settings, source) = read_settings(&env.paths);
+    let (settings, source) = autonomy::load_settings_with_source(&env.paths);
+    let source = source.describe();
     let state = autonomy::load(&env.paths);
     let target = {
         let ledger = env.ledger();
@@ -298,6 +280,7 @@ mod tests {
     use super::*;
     use crate::agent::io::NullIo;
     use crate::agent::tail::NoteSink;
+    use crate::autonomy::Settings;
     use crate::ledger::AppendRequest;
     use crate::session::FrameType;
     use crate::tools::files::tests::env;

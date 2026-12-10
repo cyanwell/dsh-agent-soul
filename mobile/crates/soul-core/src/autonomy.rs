@@ -118,6 +118,56 @@ pub fn save(p: &Paths, s: &State) -> io::Result<()> {
     atomic_write(&path(p), serde_json::to_string_pretty(s).map_err(io::Error::other)?.as_bytes())
 }
 
+/// 自主设置读自哪里（给工具和界面说明用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSource {
+    /// `config/app.json` 的 `autonomy`。
+    Saved,
+    /// 没有 `config/app.json`：还没设置过。
+    NoFile,
+    /// `config/app.json` 不是合法 JSON。
+    Unparsable,
+    /// 文件里没有 `autonomy` 这一项（或是 null）。
+    Missing,
+    /// 有 `autonomy`，但读不成设置（字段类型不对、缺字段）。
+    Invalid,
+}
+
+impl SettingsSource {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            SettingsSource::Saved => "config/app.json",
+            SettingsSource::NoFile => "默认（还没设置过：没有 config/app.json）",
+            SettingsSource::Unparsable => "默认（config/app.json 解析不了，运行时同样按默认）",
+            SettingsSource::Missing => "默认（config/app.json 里还没有自主设置）",
+            SettingsSource::Invalid => "默认（config/app.json 里的自主设置读不了，运行时同样按默认）",
+        }
+    }
+}
+
+/// 读自主设置：`config/app.json` 的 `autonomy`。文件没有、坏了、没这一项、这一项读不了，一律按默认。
+/// 和 soul-ffi `p4.rs` 的 `autonomy_settings_of` 同一口径（那边以后改调这里）。只读，不加锁：写由 soul-ffi 的 appcfg 串行做。
+pub fn load_settings(p: &Paths) -> Settings {
+    load_settings_with_source(p).0
+}
+
+/// 同 [`load_settings`]，另回读自哪里。
+pub fn load_settings_with_source(p: &Paths) -> (Settings, SettingsSource) {
+    let Ok(bytes) = fs::read(p.config().join("app.json")) else {
+        return (Settings::default(), SettingsSource::NoFile);
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return (Settings::default(), SettingsSource::Unparsable);
+    };
+    match v.get("autonomy") {
+        None | Some(serde_json::Value::Null) => (Settings::default(), SettingsSource::Missing),
+        Some(a) => match serde_json::from_value::<Settings>(a.clone()) {
+            Ok(s) => (s, SettingsSource::Saved),
+            Err(_) => (Settings::default(), SettingsSource::Invalid),
+        },
+    }
+}
+
 pub fn utc_date(now_ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(now_ms as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default()
 }
@@ -323,6 +373,31 @@ mod tests {
     }
 
     const NOW: u64 = 1_765_000_000_000; // 2025-12-06T05:46:40Z
+
+    /// 读设置：文件没有、坏了、没这一项、这一项读不了，都按默认，并说清读自哪里；读到的原样用。
+    #[test]
+    fn load_settings_falls_back_like_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::new(d.path().join("data"), d.path().join("cache")).unwrap();
+        assert_eq!(load_settings_with_source(&p), (Settings::default(), SettingsSource::NoFile));
+        fs::create_dir_all(p.config()).unwrap();
+        let app = p.config().join("app.json");
+        for (body, want) in [
+            ("{ not json".to_string(), SettingsSource::Unparsable),
+            (r#"{"ledgerName":"墨"}"#.to_string(), SettingsSource::Missing),
+            (r#"{"autonomy":null}"#.to_string(), SettingsSource::Missing),
+            (r#"{"autonomy":{"enabled":"yes"}}"#.to_string(), SettingsSource::Invalid),
+        ] {
+            fs::write(&app, body).unwrap();
+            assert_eq!(load_settings_with_source(&p), (Settings::default(), want));
+        }
+        let saved = Settings { enabled: true, quiet_hours: Some((22, 7)), target_session: Some("s_00000000000000aa".into()), ..Default::default() };
+        fs::write(&app, serde_json::json!({"autonomy": saved, "ledgerName": "墨"}).to_string()).unwrap();
+        assert_eq!(load_settings_with_source(&p), (saved.clone(), SettingsSource::Saved));
+        assert_eq!(load_settings(&p), saved);
+        assert_eq!(SettingsSource::Saved.describe(), "config/app.json");
+        assert!(SettingsSource::Invalid.describe().starts_with("默认（"));
+    }
 
     /// 默认值照仓库；判定顺序固定：同时不满足几条时，报的是顺序上最早的那一条。
     #[test]

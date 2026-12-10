@@ -82,6 +82,9 @@ pub struct ToolEnv {
     pub ledger: Arc<Mutex<Ledger>>,
     /// 整体只读（拿不到单写锁）。
     pub whole_read_only: bool,
+    /// 宪章闸模糊层的 LLM 判官（`soul_guard` 用）。`None` 表示没配：模糊层不跑，需要判断的一律 ask，不静默 pass。
+    /// soul-ffi 用当前供应商实现（`p4.rs` 的 `LlmJudge`）。
+    pub charter_judge: Option<Arc<dyn crate::events::charter::CharterJudge>>,
 }
 
 impl ToolEnv {

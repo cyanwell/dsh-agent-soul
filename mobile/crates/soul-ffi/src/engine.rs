@@ -492,6 +492,7 @@ impl SoulEngine {
             sessions: sessions.clone(),
             ledger: ledger.clone(),
             whole_read_only: whole_read_only.is_some(),
+            charter_judge: None,
         });
         let agent = Arc::new(AgentLoop::new(
             sessions.clone(),

@@ -94,7 +94,7 @@ pub(crate) fn harness_with(llm: ScriptedLlm, tools: ToolRegistry, providers: Vec
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: read_only, charter_judge: None });
     let llm = Arc::new(llm);
     let lp = AgentLoop::new(
         sessions,
@@ -831,7 +831,7 @@ fn loop_with(llm: Arc<dyn LlmBackend>, cfg: LoopConfig) -> (tempfile::TempDir, A
     let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
     let sessions = Arc::new(SessionStore::new(paths.clone()));
     let sid = sessions.create(Some("测试")).unwrap().id;
-    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false });
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false, charter_judge: None });
     let lp = AgentLoop::new(
         sessions,
         llm,
