@@ -469,7 +469,7 @@ const CTOR_NAMES = new Set(['init', 'constructor']);
 // 框架回调：由系统调，算用到。
 const LIFECYCLE_NAMES = new Set(['aboutToAppear', 'aboutToDisappear', 'onCreate', 'onDestroy', 'onWindowStageCreate', 'onForeground', 'onBackground', 'onPageShow', 'build', 'body']);
 
-function scanPlatform(pl, items) {
+function scanPlatform(pl, items, busDecl) {
   const files = [];
   for (const d of pl.dirs) walk(path.join(opt.root, d), pl.exts, files);
   const used = [];
@@ -610,15 +610,35 @@ function scanPlatform(pl, items) {
       while ((m = hdr.exec(u.code))) impls.get(t).push({ file: u.rel, line: u.lineOf(m.index) });
     }
   }
-  return { files: used.map((u) => u.rel), sites, impls };
+  // 经事件总线：适配层把 FFI 的结果发到 App 自己的总线上，界面读总线的字段（映射文件 `_bus` 声明「字段 → FFI 方法」）。
+  // 只在适配层以外、非 Fake / 预览的文件里找；iOS 认 `.字段` 和 `字段(`，鸿蒙认整词（AppStorage 键多半写成字符串字面量）。
+  const busUses = new Map();
+  const busMap = (busDecl || {})[pl.key] || {};
+  for (const [field, methods] of Object.entries(busMap)) {
+    const re = pl.lang === 'swift' ? new RegExp(`(?:\\.${esc(field)}\\b|(?<![\\w$.])${esc(field)}\\s*\\()`, 'g') : new RegExp(`(?<![\\w$])${esc(field)}(?![\\w$])`, 'g');
+    for (const o of all) {
+      if (isAdapter(o.rel)) continue;
+      re.lastIndex = 0;
+      const m = re.exec(o.code);
+      if (!m) continue;
+      for (const name of [].concat(methods)) {
+        if (!busUses.has(name)) busUses.set(name, []);
+        busUses.get(name).push({ file: o.rel, line: o.lineOf(m.index), field });
+      }
+    }
+  }
+  return { files: used.map((u) => u.rel), sites, impls, busUses };
 }
 
-// 某端对某接口的状态：'ui'（界面或服务层用到了）、'adapter'（只在适配层里调，适配层方法没人用）、'none'。
-function stateOf(pl, sites) {
+// 某端对某接口的状态：'ui'（界面或服务层直接用到了）、'bus'（适配层调了，界面经事件总线读它的结果）、
+// 'adapter'（只在适配层里调，界面没用）、'none'。
+function stateOf(pl, sites, bus = []) {
   if (sites.length === 0) return 'none';
   if (!pl.adapter) return 'ui';
-  return sites.some((s) => s.upper) ? 'ui' : 'adapter';
+  if (sites.some((s) => s.upper)) return 'ui';
+  return bus.length > 0 ? 'bus' : 'adapter';
 }
+const isUsed = (s) => s === 'ui' || s === 'bus';
 
 const key = (it) => (it.object ? `${it.object}.${it.name}` : it.name);
 
@@ -654,7 +674,7 @@ function ffiVersion(root) {
 const { items, warnings } = parseExports(opt.root);
 const mapping = opt.map ? JSON.parse(fs.readFileSync(opt.map, 'utf8').replace(/^\uFEFF/, '')) : {};
 const mapOf = (it) => mapping[key(it)] || mapping[it.name] || {};
-const scans = Object.fromEntries(PLATFORMS.map((pl) => [pl.key, scanPlatform(pl, items)]));
+const scans = Object.fromEntries(PLATFORMS.map((pl) => [pl.key, scanPlatform(pl, items, mapping._bus)]));
 const git = gitInfo(opt.root);
 const ver = ffiVersion(opt.root);
 
@@ -662,7 +682,8 @@ const callable = items.filter((it) => it.kind !== 'callback');
 const callbacks = items.filter((it) => it.kind === 'callback');
 const PL = Object.fromEntries(PLATFORMS.map((pl) => [pl.key, pl]));
 const sitesOf = (it, p) => scans[p].sites.get(key(it));
-const st = (it, p) => stateOf(PL[p], sitesOf(it, p));
+const busOf = (it, p) => (it.object === 'SoulEngine' && scans[p].busUses.get(it.name)) || [];
+const st = (it, p) => stateOf(PL[p], sitesOf(it, p), busOf(it, p));
 const short = (s) => `${path.posix.basename(s.file)}:${s.line}`;
 
 if (opt.json) {
@@ -677,6 +698,7 @@ if (opt.json) {
       ...mapOf(it),
       state: Object.fromEntries(PLATFORMS.map((pl) => [pl.key, st(it, pl.key)])),
       calls: Object.fromEntries(PLATFORMS.map((pl) => [pl.key, sitesOf(it, pl.key)])),
+      bus: Object.fromEntries(PLATFORMS.map((pl) => [pl.key, busOf(it, pl.key)])),
     })),
     callbacks: callbacks.map((it) => ({
       ...it,
@@ -697,6 +719,7 @@ if (opt.sites) {
         if (pl.adapter) extra += s.upper ? `  在 ${s.wrapper ?? '顶层'} 里 → ${s.upper.line ? short(s.upper) : s.upper.via}` : `  在 ${s.wrapper ?? '顶层'} 里，没人用`;
         console.log(`  ${pl.label}  ${s.file}:${s.line}${extra}`);
       }
+      for (const b of busOf(it, pl.key)) console.log(`  ${pl.label}  经总线 ${b.field}：${b.file}:${b.line}`);
     }
   }
   for (const w of warnings) console.log(`警告：${w}`);
@@ -710,12 +733,16 @@ const cell = (it, p) => {
   if (state === 'none') return '—';
   const n = s.length > 1 ? ` 等 ${s.length} 处` : '';
   if (state === 'adapter') return `仅适配层 ${short(s[0])}${n}`;
+  if (state === 'bus') {
+    const b = busOf(it, p)[0];
+    return `经总线 ${short(s[0])} ⇢ ${short(b)}（${b.field}）${n}`;
+  }
   if (!PL[p].adapter) return `✓ ${short(s[0])}${n}`;
   const first = s.find((x) => x.upper);
   const up = first.upper.line ? ` → ${short(first.upper)}` : '';
   return `✓ ${short(first)}${up}${n}`;
 };
-const brief = (it, p) => ({ ui: '有', adapter: '仅适配层', none: '—' })[st(it, p)];
+const brief = (it, p) => ({ ui: '有', bus: '经总线', adapter: '仅适配层', none: '—' })[st(it, p)];
 const label = (it) => {
   const base = it.kind === 'function' ? `\`${it.name}\`（顶层）` : `\`${it.object}.${it.name}\`${it.kind === 'constructor' ? '（构造）' : ''}`;
   return it.rustFn && it.rustFn !== it.name ? `${base}（Rust 函数 \`${it.rustFn}\`）` : base;
@@ -733,15 +760,16 @@ const all3 = PLATFORMS.map((pl) => pl.key);
 const countState = (p, s) => callable.filter((it) => st(it, p) === s).length;
 const objs = [...new Set(callable.map((it) => it.object))];
 const byObj = objs.map((o) => `${o ? `\`${o}\`` : '顶层函数'} ${callable.filter((it) => it.object === o).length} 个`).join('、');
-const gaps = callable.filter((it) => st(it, 'android') === 'ui' && (st(it, 'ios') !== 'ui' || st(it, 'harmony') !== 'ui')).sort(gsort);
-const gapBoth = gaps.filter((it) => st(it, 'ios') !== 'ui' && st(it, 'harmony') !== 'ui');
-const gapIos = gaps.filter((it) => st(it, 'ios') !== 'ui' && st(it, 'harmony') === 'ui');
-const gapHm = gaps.filter((it) => st(it, 'ios') === 'ui' && st(it, 'harmony') !== 'ui');
+const used = (it, p) => isUsed(st(it, p));
+const gaps = callable.filter((it) => used(it, 'android') && (!used(it, 'ios') || !used(it, 'harmony'))).sort(gsort);
+const gapBoth = gaps.filter((it) => !used(it, 'ios') && !used(it, 'harmony'));
+const gapIos = gaps.filter((it) => !used(it, 'ios') && used(it, 'harmony'));
+const gapHm = gaps.filter((it) => used(it, 'ios') && !used(it, 'harmony'));
 const gapAdapterHm = gaps.filter((it) => st(it, 'harmony') === 'adapter').length;
 const gapAdapterIos = gaps.filter((it) => st(it, 'ios') === 'adapter').length;
 const none = callable.filter((it) => all3.every((p) => st(it, p) === 'none')).sort(gsort);
 const notAndroid = callable.filter((it) => st(it, 'android') === 'none' && (st(it, 'ios') !== 'none' || st(it, 'harmony') !== 'none'));
-const allThree = callable.filter((it) => all3.every((p) => st(it, p) === 'ui'));
+const allThree = callable.filter((it) => all3.every((p) => used(it, p)));
 
 const L = [];
 L.push('# FFI 导出覆盖：三端 App 调了哪些引擎接口');
@@ -754,15 +782,16 @@ L.push('');
 L.push(`- 可调用的导出共 ${callable.length} 个：${byObj}。另有 ${new Set(callbacks.map((c) => c.object)).size} 个回调接口由端上实现，见 §5。`);
 for (const pl of PLATFORMS) {
   const ui = countState(pl.key, 'ui');
+  const bus = countState(pl.key, 'bus');
   const ad = countState(pl.key, 'adapter');
-  L.push(`- ${pl.label}：用到 ${ui} 个${ad > 0 ? `，另有 ${ad} 个只在适配层里接了、界面和服务层还没用` : ''}，没调 ${countState(pl.key, 'none')} 个。`);
+  L.push(`- ${pl.label}：用到 ${ui + bus} 个${bus > 0 ? `（其中 ${bus} 个经事件总线）` : ''}${ad > 0 ? `，另有 ${ad} 个只在适配层里接了、界面和服务层还没用` : ''}，没调 ${countState(pl.key, 'none')} 个。`);
 }
 L.push(`- 三端都用到的 ${allThree.length} 个。`);
 L.push(`- 安卓用到、iOS 或鸿蒙没用上的 ${gaps.length} 个（§2）：两端都没用上 ${gapBoth.length} 个，只缺 iOS ${gapIos.length} 个，只缺鸿蒙 ${gapHm.length} 个。${gapAdapterHm || gapAdapterIos ? `其中已在适配层接好、只等界面的：鸿蒙 ${gapAdapterHm} 个，iOS ${gapAdapterIos} 个。` : ''}`);
 L.push(`- 三端都没调：${none.length} 个（§3）。安卓没调、iOS 或鸿蒙调了：${notAndroid.length} 个（§4）。`);
 if (warnings.length) L.push(`- 解析警告 ${warnings.length} 条：${warnings.join('；')}`);
 L.push('');
-L.push('格子的意思：`✓ 文件:行` 是第一处调用（iOS / 鸿蒙写成「适配层调用处 → 上层用到处」）；`仅适配层` 是 FFI 在适配层（`LiveEngine` 等）里调了，但包着它的方法没有别的文件用；`—` 是没调。`等 N 处` 是总处数，全部调用处用 `--sites` 看。');
+L.push('格子的意思：`✓ 文件:行` 是第一处调用（iOS / 鸿蒙写成「适配层调用处 → 上层用到处」）；`经总线` 是适配层调了、把结果发到 App 自己的事件总线，界面读的是总线字段（「适配层调用处 ⇢ 界面读字段处」）；`仅适配层` 是 FFI 在适配层（`LiveEngine` 等）里调了，但包着它的方法没有别的文件用，界面也没读对应的总线字段；`—` 是没调。`等 N 处` 是总处数，全部调用处用 `--sites` 看。');
 L.push('');
 L.push('## 1. 总表');
 L.push('');
@@ -823,7 +852,7 @@ L.push('- 怎么算调用：先去掉注释，再找 `.端上名(`（Kotlin 的 
 L.push('- 排除：点号前没有接收者的不算（Swift / Kotlin 的隐式成员，如 `broadcast(.heartbeat(…))` 是枚举，不是调用）；日志、标准库这类接收者上的同名调用（`hilog.info(` 之类）不算；同一文件里能看出接收者是哪个 FFI 对象（`x: TurnEventQueue`、`x = new TurnEventQueue(`）时，只算到那个对象上。');
 for (const pl of PLATFORMS.filter((p) => p.adapter)) L.push(`- 适配层（${pl.label}）：${pl.adapterDirs.map((d) => `\`${d}\``).join('、')}。`);
 L.push('- 适配层怎么判：iOS、鸿蒙的界面走 `EngineApi` 协议，FFI 只在适配层里调。对每处 FFI 调用，找到包着它的方法，顺着「谁调了这个方法」往上追（同文件互调、别的文件 `.方法(`、顶层函数的裸调用、构造器追到 `new 类名(`），最多 8 层，直到碰到适配层以外的调用者（界面、EntryAbility、App 入口）就记 ✓，追不到就记「仅适配层」。Fake 引擎和预览文件不算调用者。安卓界面直接调引擎，不分这一层。');
-L.push('- 不判断的：结果经事件总线（鸿蒙 `EngineBus`、iOS `EngineEventsHub`）发给界面的，这里只看「有没有人触发调用」，不看界面有没有订阅；只读告警、待续跑、收件箱角标这类要另查。');
+L.push('- 经事件总线：iOS（`Engine/EngineBus.swift`）、鸿蒙（`engine/EngineBus.ets`）的界面不直接调适配层，读的是 App 自己总线上的字段。映射文件的 `_bus` 声明「总线字段 → FFI 方法」（由界面会话提供）；适配层调了这个方法、界面文件又引用了对应字段（iOS 认 `.字段` 和 `字段(`，鸿蒙认整词，含 AppStorage 键的字符串字面量），记「经总线」，算用到。没声明的字段不认。');
 L.push('- 局限：按名字认，只在单个文件里猜接收者类型。看不出类型时，两个对象的同名方法会一起算，不同对象上碰巧同名的普通方法也可能被算进来。通用名字（`info`、`status`、`open`、`state` 之类）和「仅适配层」的判断，要用 `--sites` 抽查。');
 L.push('- 重跑：在 `mobile/` 下 `node tools/ffi-coverage.mjs --map <映射.json> --out <输出.md>`；查别的检出加 `--root <那份检出的 mobile 目录>`，导出的目录不是仓库时加 `--rev <快照号>`。');
 L.push('');
@@ -831,7 +860,7 @@ L.push('');
 const md = L.join('\n');
 if (opt.out) {
   fs.writeFileSync(opt.out, md, 'utf8');
-  const sum = PLATFORMS.map((pl) => `${pl.label} ${countState(pl.key, 'ui')}${pl.adapter ? `+${countState(pl.key, 'adapter')}` : ''}`).join('、');
+  const sum = PLATFORMS.map((pl) => `${pl.label} ${countState(pl.key, 'ui') + countState(pl.key, 'bus')}${pl.adapter ? `+${countState(pl.key, 'adapter')}` : ''}`).join('、');
   console.error(`已写 ${opt.out}：接口 ${callable.length} 个，用到（+仅适配层）${sum}；三端都没调 ${none.length} 个。`);
 } else {
   process.stdout.write(md);
