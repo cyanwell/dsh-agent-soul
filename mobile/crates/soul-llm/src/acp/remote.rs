@@ -12,6 +12,8 @@
 //!   - 注意：v1 不重放断线期间的消息（RFD），`resume` 只是接上之后的；要补拉得 `load(afterSeq)`。
 //! - 「挂着的会话」：经这个客户端 new / load / resume 过、还没 close / detach 的。
 //! - 断线时还在等结果的请求（含 `session/prompt`）报 `Closed`：**结果不明，绝不自动重发**，上层靠 load 补拉看结果。
+//! - 屏障（[`RemoteClient::mark`]）：事件比响应多转了一手，请求返回时前面的更新可能还没进事件流。上层要「这次请求的
+//!   更新都到齐了再收尾」（load 回放完、回合的流式更新完）时，请求返回后 `mark(n)`，读到 `Mark { token: n }` 就是到齐了。
 //! - [`RemoteClient::shutdown`]（或丢掉最后一个句柄）：不再重连，关掉当前连接，事件通道随后结束。切后台时用它，
 //!   回前台重新 `connect`。
 
@@ -101,6 +103,8 @@ pub enum RemoteEvent {
     GaveUp { error: AcpError },
     /// 连接上的普通事件（更新、审批、提问……），带它来自哪一代连接。
     Acp { generation: u64, event: AcpEvent },
+    /// 屏障（[`RemoteClient::mark`]）：调 `mark` 那一刻连接已经收到的事件，都排在它前面。
+    Mark { token: u64 },
 }
 
 /// 重试也没用的错误：升级被拒（401 / 403 / 404 / 421）、TLS（证书不认、钉不符）、协议版本不符。
@@ -129,6 +133,8 @@ struct Shared {
     stop: CancellationToken,
     /// 连接换代、结束时通知等着的人。
     changed: Notify,
+    /// 屏障请求，由 supervise 按顺序插进事件流。
+    marks: mpsc::UnboundedSender<u64>,
 }
 
 impl Shared {
@@ -193,6 +199,7 @@ impl RemoteClient {
         let (conn, ev, info) = open(&*link, &opts, cancel).await?;
         let (tx, rx) = mpsc::channel(opts.client.event_capacity.max(1));
         let _ = tx.try_send(RemoteEvent::Connected { generation: 1, info: Box::new(info.clone()) });
+        let (marks, mark_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             link,
             opts,
@@ -202,8 +209,9 @@ impl RemoteClient {
             ended: Mutex::new(None),
             stop: CancellationToken::new(),
             changed: Notify::new(),
+            marks,
         });
-        tokio::spawn(supervise(shared.clone(), conn, ev, tx));
+        tokio::spawn(supervise(shared.clone(), conn, ev, tx, mark_rx));
         let guard = Arc::new(StopOnDrop(shared.clone()));
         Ok((Self { shared, _guard: guard }, rx, info))
     }
@@ -294,6 +302,13 @@ impl RemoteClient {
         Ok(())
     }
 
+    /// 在事件流里插一个屏障 [`RemoteEvent::Mark`]：此刻连接已经收到的事件（比如刚返回的 `session/load` 回放的那些更新、
+    /// 刚结束的 prompt 的流式更新）都排在它前面。用法：请求返回 → `mark(n)` → 事件流里读到 `Mark { token: n }` 再收尾。
+    /// 正在重连（没有连接在转发）时马上发出；已经结束时什么也不做（等的人请带超时）。
+    pub fn mark(&self, token: u64) {
+        let _ = self.shared.marks.send(token);
+    }
+
     /// 不再重连，关掉当前连接。事件通道随后发一个 `Disconnected` 并结束。
     pub fn shutdown(&self) {
         self.shared.end("已断开".into());
@@ -305,7 +320,16 @@ impl RemoteClient {
 }
 
 /// 把一代连接的事件转给上层，直到它断开。返回断开原因；`None` 表示是 shutdown。
-async fn forward(generation: u64, ev: &mut mpsc::Receiver<AcpEvent>, out: &mpsc::Sender<RemoteEvent>, stop: &CancellationToken) -> Option<Option<String>> {
+///
+/// 屏障：`biased` 下 `ev` 排在 `marks` 前面，轮到 `marks` 时 `ev` 一定是空的。连接的读线程在把响应交给等的人之前，
+/// 已经把前面的通知送进了 `ev`，所以请求返回后再 `mark`，`Mark` 一定排在这些通知之后。
+async fn forward(
+    generation: u64,
+    ev: &mut mpsc::Receiver<AcpEvent>,
+    marks: &mut mpsc::UnboundedReceiver<u64>,
+    out: &mpsc::Sender<RemoteEvent>,
+    stop: &CancellationToken,
+) -> Option<Option<String>> {
     loop {
         tokio::select! {
             biased;
@@ -316,14 +340,27 @@ async fn forward(generation: u64, ev: &mut mpsc::Receiver<AcpEvent>, out: &mpsc:
                 // 上层不收了也继续读：不读会把响应堵住；事件里的答复句柄丢掉时按默认值答
                 Some(event) => { let _ = out.send(RemoteEvent::Acp { generation, event }).await; }
             },
+            Some(token) = marks.recv() => { let _ = out.send(RemoteEvent::Mark { token }).await; }
         }
     }
 }
 
-async fn supervise(sh: Arc<Shared>, mut conn: AcpConnection, mut ev: mpsc::Receiver<AcpEvent>, out: mpsc::Sender<RemoteEvent>) {
+/// 没有连接在转发时（退避等待、重连握手中）等 `fut`，期间的屏障马上发出。
+async fn while_marking<T>(fut: impl std::future::Future<Output = T>, marks: &mut mpsc::UnboundedReceiver<u64>, out: &mpsc::Sender<RemoteEvent>) -> T {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut fut => return r,
+            Some(token) = marks.recv() => { let _ = out.send(RemoteEvent::Mark { token }).await; }
+        }
+    }
+}
+
+async fn supervise(sh: Arc<Shared>, mut conn: AcpConnection, mut ev: mpsc::Receiver<AcpEvent>, out: mpsc::Sender<RemoteEvent>, mut marks: mpsc::UnboundedReceiver<u64>) {
     let mut generation = 1u64;
     loop {
-        let reason = forward(generation, &mut ev, &out, &sh.stop).await;
+        let reason = forward(generation, &mut ev, &mut marks, &out, &sh.stop).await;
         conn.close();
         if lock(&sh.current).as_ref().is_some_and(|(g, _)| *g == generation) {
             sh.set_current(None);
@@ -352,11 +389,21 @@ async fn supervise(sh: Arc<Shared>, mut conn: AcpConnection, mut ev: mpsc::Recei
             }
             let delay = sh.opts.backoff.delay(attempt);
             let _ = out.send(RemoteEvent::Reconnecting { attempt, delay }).await;
-            tokio::select! {
-                _ = sh.stop.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
+            let stopped = while_marking(
+                async {
+                    tokio::select! {
+                        _ = sh.stop.cancelled() => true,
+                        _ = tokio::time::sleep(delay) => false,
+                    }
+                },
+                &mut marks,
+                &out,
+            )
+            .await;
+            if stopped {
+                return;
             }
-            match open(&*sh.link, &sh.opts, &sh.stop).await {
+            match while_marking(open(&*sh.link, &sh.opts, &sh.stop), &mut marks, &out).await {
                 Ok(x) => break x,
                 Err(_) if sh.stop.is_cancelled() => return,
                 Err(error) if is_fatal(&error) => {

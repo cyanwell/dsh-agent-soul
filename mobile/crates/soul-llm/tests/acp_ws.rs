@@ -16,7 +16,7 @@ use std::time::Duration;
 use rcgen::{CertificateParams, DnType, KeyPair, PublicKeyData};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
-use soul_llm::acp::types::{InitializeRequest, NewSessionRequest, PromptRequest, StopReason};
+use soul_llm::acp::types::{InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, StopReason};
 use soul_llm::acp::ws::{format_pin, pin_of_cert};
 use soul_llm::acp::{
     AcpConnection, AcpError, AcpLink, AcpStream, Backoff, ClientOptions, ContentBlock, MemoryLink, Reattach, RemoteClient, RemoteEvent, RemoteOptions, TransportError, WsLink,
@@ -72,7 +72,16 @@ async fn run_script(s: Arc<Script>, mut a: AcpStream) {
                 "authMethods": []
             }),
             "session/new" => json!({"sessionId": "sess_1"}),
-            "session/resume" | "session/load" => json!({}),
+            "session/resume" => json!({}),
+            "session/load" => {
+                // 回放 200 片，再回结果：测屏障
+                for i in 0..200 {
+                    let up = json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": params["sessionId"], "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("回放 {i}")}, "messageId": format!("r{i}")}}});
+                    let _ = a.tx.send(up.to_string()).await;
+                }
+                json!({})
+            }
             "session/prompt" => {
                 let text = params["prompt"][0]["text"].as_str().unwrap_or("").to_string();
                 if text == "hang" {
@@ -260,6 +269,7 @@ fn collect(mut rx: mpsc::Receiver<RemoteEvent>) -> (Arc<Mutex<Vec<String>>>, tok
                 RemoteEvent::Resumed { session_id } => format!("resumed {session_id}"),
                 RemoteEvent::ResumeFailed { session_id, error } => format!("resume-failed {session_id} {}", error.code()),
                 RemoteEvent::GaveUp { error } => format!("gave-up {error}"),
+                RemoteEvent::Mark { token } => format!("mark {token}"),
                 RemoteEvent::Acp { generation, event } => match event {
                     soul_llm::acp::AcpEvent::Update(n) => match &n.update {
                         soul_llm::acp::SessionUpdate::AgentMessageChunk(c) => format!("update {generation} {}", c.content.as_text().unwrap_or("")),
@@ -331,6 +341,38 @@ async fn reconnects_and_resumes_without_replay() {
     assert_eq!(log.lock().unwrap().iter().rev().nth(1).map(String::as_str), Some("disconnected 2 clean"));
     assert!(matches!(client.connection(), Err(AcpError::Closed { .. })));
     assert!(client.is_shut_down());
+}
+
+#[tokio::test]
+async fn mark_comes_after_everything_received_before_it() {
+    let script = Arc::new(Script::default());
+    // 第二条连接起拒绝 TCP：断网后一直停在退避等待里
+    let srv = ws_server::start(scripted(script.clone()), ServerOpts { refuse_from: Some(2), ..Default::default() }).await;
+    let link: Arc<dyn AcpLink> = Arc::new(WsLink::from_url(&srv.url(), None, None, LOOPBACK).unwrap());
+    let mut opts = remote_opts(Reattach::Manual);
+    opts.backoff = Backoff { initial: Duration::from_secs(30), max: Duration::from_secs(30) };
+    let cancel = CancellationToken::new();
+    let (client, rx, _) = RemoteClient::connect(link, opts, &cancel).await.unwrap();
+    let (log, _h) = collect(rx);
+    let sid = client.new_session(&NewSessionRequest { cwd: "/soul".into(), mcp_servers: vec![], meta: None }, &cancel).await.unwrap().session_id;
+    for round in 1..=3u64 {
+        let req = LoadSessionRequest { session_id: sid.clone(), cwd: "/soul".into(), mcp_servers: vec![], meta: None };
+        client.load_session(&req, &cancel).await.unwrap();
+        client.mark(round);
+        let want = format!("mark {round}");
+        wait_for(&log, &want).await;
+        let l = log.lock().unwrap().clone();
+        let pos = l.iter().position(|s| *s == want).unwrap();
+        let replayed = l[..pos].iter().filter(|s| s.starts_with("update 1 回放")).count();
+        assert_eq!(replayed, 200 * round as usize, "第 {round} 次：load 返回前收到的回放分片都排在 Mark 前面");
+    }
+    // 重连等待期间（没有连接在转发）也马上发出
+    srv.kill_connections();
+    wait_for(&log, "reconnecting 1").await;
+    client.mark(99);
+    tokio::time::timeout(Duration::from_secs(3), wait_for(&log, "mark 99")).await.expect("重连等待期间 Mark 也要马上发出");
+    client.shutdown();
+    client.mark(100); // 结束以后什么也不做，不 panic
 }
 
 #[tokio::test]
