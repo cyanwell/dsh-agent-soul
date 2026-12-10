@@ -230,6 +230,8 @@ impl SessionStore {
 
     /// 读出全部帧。解析不了的行跳过（写了一半的末行在下次追加时修复）。
     pub fn load(&self, sid: &str) -> io::Result<Vec<Frame>> {
+        #[cfg(test)]
+        probe::with(|p| p.full_loads += 1);
         let path = self.dir(sid)?.join(FRAMES_FILE);
         let file = fs::File::open(&path)?;
         let mut out = Vec::new();
@@ -368,6 +370,69 @@ impl SessionStore {
         Ok(Page { items, has_more: start > 0 })
     }
 
+    /// 索引的最后 `n` 行（S-03 尾读用）。只读 `index.jsonl` 末尾的一段，长会话不必整读索引：
+    /// 读到的这几行都能解析、偏移首尾相接、最后一行正好收在帧文件末尾，就直接用；
+    /// 否则（正赶上写方写到一半、索引坏了、帧文件里有解析不了的行）退回 [`Self::index`]，由它等写方、必要时重建。
+    pub fn index_tail(&self, sid: &str, n: usize) -> io::Result<Vec<IndexLine>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let dir = self.dir(sid)?;
+        if n <= INDEX_TAIL_FAST_MAX
+            && let Some(lines) = read_index_tail(&dir, n)?
+        {
+            return Ok(lines);
+        }
+        let mut idx = self.index(sid)?;
+        idx.drain(..idx.len().saturating_sub(n));
+        Ok(idx)
+    }
+
+    /// 按索引偏移读这几帧（S-03）：一个文件句柄逐帧 seek，不碰别的帧。解析不了的帧跳过（同 [`Self::load`]），读盘出错照实报。
+    ///
+    /// 图片按 `images` 处理：要原样读的帧整帧解析；其余带图的帧流式解析，`images` 里每张只留占位
+    /// （`{"mediaType", "omitted": true}`，张数不变），base64 原文跳过、不分配。
+    pub fn read_frames(&self, sid: &str, lines: &[IndexLine], images: ImagePolicy) -> io::Result<Vec<Frame>> {
+        let mut file = fs::File::open(self.dir(sid)?.join(FRAMES_FILE))?;
+        let mut out: Vec<Option<Frame>> = (0..lines.len()).map(|_| None).collect();
+        let mut done = vec![false; lines.len()];
+        if images == ImagePolicy::LatestUser {
+            // 回合只重放「最新一条带图、而且图里真有数据」的 user 帧（同 frames_to_dialog_with 的取法），只有它要原样读
+            for (i, l) in lines.iter().enumerate().rev() {
+                if l.kind != "user" || l.images == 0 {
+                    continue;
+                }
+                done[i] = true;
+                let Some(f) = parse_logged(sid, l, read_full(&mut file, l)?) else { continue };
+                let replayable = f.fields.get("images").and_then(Value::as_array).is_some_and(|a| a.iter().any(crate::agent::context::has_image_payload));
+                out[i] = Some(f);
+                #[cfg(test)]
+                probe::with(|p| p.full_image_frames += 1);
+                if replayable {
+                    break;
+                }
+            }
+        }
+        for (i, l) in lines.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            let parsed = if l.images > 0 { read_stub(&mut file, l)? } else { read_full(&mut file, l)? };
+            #[cfg(test)]
+            probe::with(|p| p.stubbed_image_frames += usize::from(l.images > 0));
+            out[i] = parse_logged(sid, l, parsed);
+        }
+        #[cfg(test)]
+        probe::with(|p| p.tail_reads.push(lines.len()));
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// 尾读：只按索引偏移读最后 `n` 帧（S-03，代替「整读帧文件再截尾」）。图片按 `images` 处理，见 [`Self::read_frames`]。
+    pub fn load_tail(&self, sid: &str, n: usize, images: ImagePolicy) -> io::Result<Vec<Frame>> {
+        let lines = self.index_tail(sid, n)?;
+        self.read_frames(sid, &lines, images)
+    }
+
     /// 按需取一帧里的第 `index` 张图：返回 (媒体类型, base64 原文)。只把这一张读进内存，其余的跳过。
     pub fn frame_image(&self, sid: &str, seq: u64, index: usize) -> io::Result<Option<(String, String)>> {
         let idx = self.index(sid)?;
@@ -449,6 +514,248 @@ pub struct Page {
     pub items: Vec<(IndexLine, FrameLite)>,
     /// 前面还有更早的帧。
     pub has_more: bool,
+}
+
+/// 尾读时图片怎么读（S-03）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePolicy {
+    /// 图片一律只留占位：张数不变（`image_count`、压缩里的「[附带 N 张图片]」照旧），原文不读进内存。
+    Stub,
+    /// 最新一条带图的 user 帧原样读（回合只重放它的图），其余带图的帧只留占位。
+    LatestUser,
+}
+
+/// [`SessionStore::index_tail`] 走快路径的上限：要的行数再多就直接整读索引。
+const INDEX_TAIL_FAST_MAX: usize = 4096;
+/// 估一行索引的字节数（预览 120 字加别的字段）：快路径第一次从末尾读「行数 × 它」这么多，不够再放大。
+const INDEX_LINE_GUESS: u64 = 512;
+
+/// 只读 index.jsonl 末尾，取最后 `n` 行；对不上（见 [`SessionStore::index_tail`]）就返回 None，调用方退回整读。
+fn read_index_tail(dir: &Path, n: usize) -> io::Result<Option<Vec<IndexLine>>> {
+    let frames_len = fs::metadata(dir.join(FRAMES_FILE))?.len();
+    let mut f = match fs::File::open(dir.join(INDEX_FILE)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut want = (n as u64 + 1) * INDEX_LINE_GUESS;
+    loop {
+        let from = len.saturating_sub(want);
+        f.seek(SeekFrom::Start(from))?;
+        let mut buf = Vec::new();
+        Read::take(&mut f, len - from).read_to_end(&mut buf)?;
+        if buf.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        let mut rows: Vec<&[u8]> = buf.split(|b| *b == b'\n').filter(|r| !r.iter().all(u8::is_ascii_whitespace)).collect();
+        if from > 0 && !rows.is_empty() {
+            // 起点多半落在某一行中间：第一段不完整，丢掉
+            rows.remove(0);
+        }
+        if rows.len() < n && from > 0 {
+            want = want.saturating_mul(4);
+            continue;
+        }
+        let mut lines = Vec::with_capacity(n.min(rows.len()));
+        for r in &rows[rows.len().saturating_sub(n)..] {
+            match serde_json::from_slice::<IndexLine>(r) {
+                Ok(l) => lines.push(l),
+                Err(_) => return Ok(None),
+            }
+        }
+        let contiguous = lines.windows(2).all(|w| w[1].off == w[0].off + w[0].len + 1);
+        let ends_at_eof = lines.last().is_some_and(|l| l.off + l.len + 1 == frames_len);
+        return Ok((contiguous && ends_at_eof).then_some(lines));
+    }
+}
+
+/// 按偏移整帧读出来解析（不带图的帧都很小）。外层是读盘错误，内层是解析错误。
+fn read_full(file: &mut fs::File, l: &IndexLine) -> io::Result<Result<Frame, serde_json::Error>> {
+    file.seek(SeekFrom::Start(l.off))?;
+    let mut buf = vec![0u8; l.len as usize];
+    file.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf))
+}
+
+/// 按偏移流式解析一帧，`images` 里每张图只留占位（见 [`image_stub`]），base64 原文跳过、不分配。
+fn read_stub(file: &mut fs::File, l: &IndexLine) -> io::Result<Result<Frame, serde_json::Error>> {
+    file.seek(SeekFrom::Start(l.off))?;
+    let mut de = serde_json::Deserializer::from_reader(BufReader::new(Read::take(&mut *file, l.len)));
+    let parsed = serde::Deserializer::deserialize_map(&mut de, image_stub::FrameStub).and_then(|m| serde_json::from_value::<Frame>(Value::Object(m)));
+    match parsed {
+        Err(e) if e.is_io() => Err(io::Error::other(e)),
+        r => Ok(r),
+    }
+}
+
+/// 解析不了的帧跳过并记一笔（同 [`SessionStore::load`]）。
+fn parse_logged(sid: &str, l: &IndexLine, r: Result<Frame, serde_json::Error>) -> Option<Frame> {
+    match r {
+        Ok(f) => Some(f),
+        Err(e) => {
+            tracing::warn!("会话 {sid} 第 {} 帧解析不了：{e}", l.seq);
+            None
+        }
+    }
+}
+
+/// 尾读用的反序列化器：整帧照常解析，只有 `images` 里每张图换成占位 `{"mediaType", "omitted": true}`
+/// （只留 `mediaType` / `media_type` / `type`），`data`、`url` 之类一律 `IgnoredAny` 跳过。
+/// 占位没有 `data` / `url` / `image_url`，所以不会被当成能重放的图；张数不变。
+mod image_stub {
+    use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde_json::{Map, Value};
+    use std::fmt;
+
+    pub struct FrameStub;
+
+    impl<'de> Visitor<'de> for FrameStub {
+        type Value = Map<String, Value>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("一帧（JSON 对象）")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let v = if key == "images" { map.next_value_seed(Images)? } else { map.next_value::<Value>()? };
+                out.insert(key, v);
+            }
+            Ok(out)
+        }
+    }
+
+    /// `images` 字段：数组里每一项换成占位；不是数组就当没有（同 `Frame::image_count` 的口径）。
+    struct Images;
+
+    impl<'de> DeserializeSeed<'de> for Images {
+        type Value = Value;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Images {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("图片数组")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            let mut v = Vec::new();
+            while let Some(stub) = seq.next_element_seed(Image)? {
+                v.push(stub);
+            }
+            Ok(Value::Array(v))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Value::Null)
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+    }
+
+    /// 一张图的占位。
+    struct Image;
+
+    impl<'de> DeserializeSeed<'de> for Image {
+        type Value = Value;
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Image {
+        type Value = Value;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("一张图")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+            let mut m = Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if matches!(key.as_str(), "mediaType" | "media_type" | "type") {
+                    let v = map.next_value::<Value>()?;
+                    m.insert(key, v);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            m.insert("omitted".into(), Value::Bool(true));
+            Ok(Value::Object(m))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(Value::Null)
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+    }
+}
+
+/// 测试用：记下本线程里读了哪些帧（S-03「每一步读的帧数不超过 N」）。只在测试里编进来。
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct ReadProbe {
+        /// 整读帧文件（[`super::SessionStore::load`]）的次数。
+        pub full_loads: usize,
+        /// 每一次 [`super::SessionStore::read_frames`] 读了几帧。
+        pub tail_reads: Vec<usize>,
+        /// 原样读了图片的帧数。
+        pub full_image_frames: usize,
+        /// 图片只留占位的带图帧数。
+        pub stubbed_image_frames: usize,
+    }
+
+    thread_local! {
+        static PROBE: RefCell<ReadProbe> = RefCell::new(ReadProbe::default());
+    }
+
+    pub(crate) fn with(f: impl FnOnce(&mut ReadProbe)) {
+        PROBE.with(|p| f(&mut p.borrow_mut()));
+    }
+
+    /// 取走本线程的记录并清零。
+    pub fn take() -> ReadProbe {
+        PROBE.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
 }
 
 /// 只挑出 `images[index]` 的反序列化器：别的字段、别的图一律 `IgnoredAny` 跳过。
@@ -794,6 +1101,78 @@ mod tests {
         assert_eq!(s.frame_image(&m.id, 26, 0).unwrap().unwrap().1.len(), junk.len());
         assert_eq!(s.frame_image(&m.id, 26, 2).unwrap(), None);
         assert_eq!(s.frame_image(&m.id, 25, 0).unwrap(), None, "这帧没图");
+    }
+
+    /// S-03 尾读：索引只读末尾一段，结果和整读索引取尾一致；没图的帧和整读帧文件逐字段一致；
+    /// 索引对不上（重复的末行）时退回整读、顺手修好。
+    #[test]
+    fn tail_read_matches_full_read() {
+        let (_d, s) = store();
+        let m = s.create(None).unwrap();
+        for i in 0..300 {
+            let mut f = text(&format!("第 {i} 帧：{}", "字".repeat(i % 7 * 30)));
+            f.insert("someFutureField".into(), json!({"i": i}));
+            s.append(&m.id, if i % 2 == 0 { FrameType::User } else { FrameType::Assistant }, f).unwrap();
+        }
+        let full = s.load(&m.id).unwrap();
+        let idx = s.index(&m.id).unwrap();
+        for n in [1, 7, 160, 301, 500] {
+            let tail = s.index_tail(&m.id, n).unwrap();
+            assert_eq!(tail, idx[idx.len().saturating_sub(n)..].to_vec(), "n = {n}");
+            let frames = s.load_tail(&m.id, n, ImagePolicy::LatestUser).unwrap();
+            assert_eq!(frames, full[full.len().saturating_sub(n)..].to_vec(), "n = {n}");
+        }
+        assert!(s.index_tail(&m.id, 0).unwrap().is_empty());
+        // 重复的末行：快路径发现偏移不首尾相接，退回整读，整读那边会重建
+        let path = s.dir(&m.id).unwrap().join(INDEX_FILE);
+        let good = fs::read_to_string(&path).unwrap();
+        let last = good.lines().last().unwrap().to_string();
+        fs::write(&path, format!("{good}{last}\n")).unwrap();
+        let s2 = SessionStore::new(s.paths().clone());
+        assert_eq!(s2.index_tail(&m.id, 3).unwrap().iter().map(|l| l.seq).collect::<Vec<_>>(), [298, 299, 300]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), good, "盘上的索引也修好了");
+    }
+
+    /// S-03 尾读不碰旧图：带图的旧帧只留占位（张数不变、没有 data），只有最新一条带图的 user 帧原样读；
+    /// 图片数据就算根本不是合法 base64、几 MB 大，也不会被解析成字符串。
+    #[test]
+    fn tail_read_stubs_old_images() {
+        let (_d, s) = store();
+        let m = s.create(None).unwrap();
+        let junk = "!".repeat(3 * 1024 * 1024);
+        for i in 0..40 {
+            let mut f = text(&format!("第 {i} 帧"));
+            if i % 10 == 5 {
+                let data = if i == 35 { "QUJD".to_string() } else { junk.clone() };
+                f.insert("images".into(), json!([{"mediaType": "image/png", "data": data}, {"type": "image_url", "image_url": {"url": "data:x"}}]));
+            }
+            s.append(&m.id, FrameType::User, f).unwrap();
+        }
+        probe::take();
+        let frames = s.load_tail(&m.id, 30, ImagePolicy::LatestUser).unwrap();
+        assert_eq!(frames.len(), 30);
+        let by_seq = |seq: u64| frames.iter().find(|f| f.seq == seq).unwrap().clone();
+        // seq 36 = 第 35 帧：最新带图的 user，原样
+        assert_eq!(by_seq(36).fields["images"][0]["data"], "QUJD");
+        assert_eq!(by_seq(36).fields["images"][1]["image_url"]["url"], "data:x");
+        // seq 26 / 16 = 第 25 / 15 帧：只留占位
+        for seq in [26, 16] {
+            let f = by_seq(seq);
+            assert_eq!(f.image_count(), 2);
+            assert_eq!(f.fields["images"], json!([{"mediaType": "image/png", "omitted": true}, {"type": "image_url", "omitted": true}]));
+            assert_eq!(f.text(), format!("第 {} 帧", seq - 1));
+        }
+        let p = probe::take();
+        assert_eq!((p.tail_reads, p.full_image_frames, p.stubbed_image_frames, p.full_loads), (vec![30], 1, 2, 0));
+        // 一律占位：最新的那条也只留占位
+        let stubbed = s.load_tail(&m.id, 30, ImagePolicy::Stub).unwrap();
+        assert_eq!(stubbed.iter().find(|f| f.seq == 36).unwrap().fields["images"][0], json!({"mediaType": "image/png", "omitted": true}));
+        // 最新那条带图帧的图没有数据（不会被重放）：再往前找一条有数据的原样读
+        let mut f = text("新图但没数据");
+        f.insert("images".into(), json!([{"mediaType": "image/png", "data": ""}]));
+        s.append(&m.id, FrameType::User, f).unwrap();
+        let frames = s.load_tail(&m.id, 30, ImagePolicy::LatestUser).unwrap();
+        assert_eq!(frames.iter().find(|f| f.seq == 36).unwrap().fields["images"][0]["data"], "QUJD");
     }
 
     #[test]

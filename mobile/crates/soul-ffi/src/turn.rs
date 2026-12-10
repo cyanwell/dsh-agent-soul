@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use soul_core::agent::{self, ApprovalAsk, AskReply, AskRequest, LlmUsage, Phase, ToolNote, TurnIo};
+use soul_core::agent::{self, ApprovalAsk, AskReply, AskRequest, LlmUsage, Phase, RecallNote, ToolNote, TurnIo};
 use soul_core::capability::{Level, TicketGate};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -267,6 +267,11 @@ impl TurnCore {
         self.post("on_usage", move |o, id| o.on_usage(id, u));
     }
 
+    /// 主动想起（FFI 17）：经派发线程推一次。和别的回调一样在 emit 锁里投递，所以一定在 `on_finished` 之前。
+    pub(crate) fn post_memory_recall(&self, r: MemoryRecall) {
+        self.post("on_memory_recall", move |o, id| o.on_memory_recall(id, r));
+    }
+
     fn set_pending_ask(&self, req: AskUserRequest, tx: oneshot::Sender<AskReply>) {
         *lock(&self.pending_ask) = Some(PendingAsk { req: req.clone(), tx });
         self.set_state(TurnState::WaitingUser { ask_id: req.ask_id.clone() });
@@ -333,11 +338,13 @@ impl TurnCore {
         self.flush_locked(&mut emit);
         emit.finished = true;
         {
-            // 别的结束方式（取消、失败、步数上限）也关门；万一有没被取走的插话，记一笔（它们不会进任何回合）
+            // 关门。非取消的结束路径（步数上限、熔断、失败、结果不明）在回合循环里已经用 drain_steers 把剩下的插话
+            // 落成了 steer 帧（H-04），走到这里队列是空的；还剩的只会是取消的回合（照旧丢弃，同电脑端）
+            // 或者回合循环没跑起来（内部错误），记一笔
             let mut s = lock(&self.steers);
             s.closed = true;
             if !s.list.is_empty() {
-                log::warn!("回合 {} 结束时还有 {} 条插话没被取走", self.turn_id, s.list.len());
+                log::warn!("回合 {}（{outcome:?}）结束时还有 {} 条插话没进回合，丢弃", self.turn_id, s.list.len());
                 s.list.clear();
             }
         }
@@ -409,6 +416,20 @@ impl TurnIo for FfiIo {
             args_preview: n.args_preview,
             result_preview: n.result_preview,
             duration_ms: n.duration_ms,
+            batch: n.batch,
+        });
+    }
+
+    fn memory_recall(&self, r: RecallNote) {
+        self.core.post_memory_recall(MemoryRecall {
+            ptr: r.ptr,
+            snippet: r.snippet,
+            score: r.score,
+            surface: r.surface,
+            origin: r.origin,
+            session_id: r.session_id,
+            session_title: r.session_title,
+            t: r.t,
         });
     }
 
@@ -448,6 +469,14 @@ impl TurnIo for FfiIo {
         }
         std::mem::take(&mut s.list)
     }
+
+    /// H-04：回合以非取消的方式结束。取走全部、同时关门（同一把锁里），之后的 `steer` 报 `TURN_FINISHING`，
+    /// 已经 Ok 的一条都不会丢——回合循环把取到的落成 steer 帧。
+    fn drain_steers(&self) -> Vec<String> {
+        let mut s = lock(&self.core.steers);
+        s.closed = true;
+        std::mem::take(&mut s.list)
+    }
 }
 
 /// 什么都不做的 observer（续跑的回合先用它，界面随后 `attach_observer`）。
@@ -473,6 +502,9 @@ impl TurnObserver for NoopObserver {
         Ok(())
     }
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), crate::error::UiCallbackError> {
+        Ok(())
+    }
+    fn on_memory_recall(&self, _: String, _: MemoryRecall) -> Result<(), crate::error::UiCallbackError> {
         Ok(())
     }
     fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), crate::error::UiCallbackError> {
@@ -636,5 +668,108 @@ mod tests {
         // 结束后：照旧报回合已结束
         core.finish(TurnOutcome::Completed, 1, None);
         assert!(matches!(h.steer("结束了".into()), Err(SoulError::NotFound { .. })));
+    }
+
+    fn core_with(observer: Arc<dyn TurnObserver>) -> Arc<TurnCore> {
+        TurnCore::new(
+            "t_test".into(),
+            "s_test".into(),
+            TurnOrigin::User,
+            "2026-12-09T00:00:00+08:00".into(),
+            observer,
+            Arc::new(NoEvents),
+            crate::dispatch::Dispatcher::start().unwrap(),
+            None,
+        )
+    }
+
+    /// H-04：非取消的结束路径用 drain_steers 一次取走全部并关门（同一把锁）；之后的插话明确报 TURN_FINISHING，
+    /// 已经 Ok 的一条都不会落在队列里被 finish 丢掉。
+    #[test]
+    fn drain_takes_all_and_closes_the_door() {
+        let core = core_with(Arc::new(NoopObserver));
+        let h = TurnHandle::new(core.clone());
+        let io = FfiIo { core: core.clone() };
+        h.steer("先看这个".into()).unwrap();
+        h.steer("  还有一句  ".into()).unwrap();
+        assert_eq!(io.drain_steers(), ["先看这个", "还有一句"]);
+        match h.steer("晚了一步".into()) {
+            Err(SoulError::Busy { code, .. }) => assert_eq!(code, "TURN_FINISHING"),
+            other => panic!("应当明确拒绝：{other:?}"),
+        }
+        assert!(io.drain_steers().is_empty() && io.take_steers().is_empty());
+        core.finish(TurnOutcome::StepLimit, 1, None);
+        assert!(lock(&core.steers).list.is_empty());
+    }
+
+    /// 主动想起：经派发线程推给观察者，在 on_finished 之前；工具事件带上批次号。
+    #[test]
+    fn memory_recall_and_tool_batch_reach_observer_before_finished() {
+        struct Rec(Mutex<Vec<String>>);
+        impl TurnObserver for Rec {
+            fn on_state(&self, _: String, _: TurnState) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_text(&self, _: String, _: TextChunk) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_reasoning(&self, _: String, _: TextChunk) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_tool(&self, _: String, e: ToolEvent) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push(format!("tool:{}:{}", e.call_id, e.batch));
+                Ok(())
+            }
+            fn on_ask_user(&self, _: String, _: AskUserRequest) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_approval(&self, _: String, _: ApprovalRequest) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_usage(&self, _: String, _: UsageView) -> Result<(), crate::error::UiCallbackError> {
+                Ok(())
+            }
+            fn on_memory_recall(&self, id: String, r: MemoryRecall) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push(format!("recall:{id}:{}:{}:{}:{}", r.ptr, r.surface, r.origin.unwrap_or_default(), r.t.unwrap_or_default()));
+                Ok(())
+            }
+            fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), crate::error::UiCallbackError> {
+                lock(&self.0).push("finished".into());
+                Ok(())
+            }
+        }
+        let rec = Arc::new(Rec(Mutex::new(Vec::new())));
+        let core = core_with(rec.clone());
+        let io = FfiIo { core: core.clone() };
+        io.tool(ToolNote {
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            level: Level::L1,
+            phase: agent::ToolPhase::Started,
+            args_preview: "{}".into(),
+            result_preview: None,
+            duration_ms: None,
+            batch: 2,
+        });
+        let note = |ptr: &str| RecallNote {
+            ptr: ptr.into(),
+            snippet: "片段".into(),
+            score: 0.8,
+            surface: "ledger".into(),
+            origin: Some("来自 书房电脑".into()),
+            session_id: None,
+            session_title: None,
+            t: Some("2026-12-01T09:30:00+08:00".into()),
+        };
+        io.memory_recall(note("墨:7"));
+        core.finish(TurnOutcome::Completed, 1, None);
+        io.memory_recall(note("墨:8"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&rec.0).iter().any(|e| e == "finished") {
+            assert!(Instant::now() < deadline, "5 秒内没收到 on_finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(*lock(&rec.0), ["tool:c1:2", "recall:t_test:墨:7:ledger:来自 书房电脑:2026-12-01T09:30:00+08:00", "finished"], "结束之后的不再推");
     }
 }

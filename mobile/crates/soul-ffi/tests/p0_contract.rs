@@ -126,6 +126,9 @@ impl TurnObserver for Recorder {
     fn on_usage(&self, _turn_id: String, _usage: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _turn_id: String, _recall: MemoryRecall) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
     fn on_finished(&self, _turn_id: String, summary: TurnSummary) -> Result<(), UiCallbackError> {
         self.push(Ev::Finished(summary.outcome))
     }

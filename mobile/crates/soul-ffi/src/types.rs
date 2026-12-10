@@ -320,6 +320,24 @@ pub struct ContextStats {
     pub cache_hit_ratio: Option<f64>,
     /// 和上一次请求的公共前缀占比（本地指纹）。
     pub prefix_ratio: Option<f64>,
+    /// 六槽位里另外四项的估算（FFI 17）：① persona ② manual ③ index，以及工具表。
+    #[uniffi(default = None)]
+    pub persona_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub manual_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub index_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub tools_tokens: Option<u64>,
+    /// 服务端报的缓存读 / 写 token（最近一步；FFI 17）。没报用量就是 `None`。
+    #[uniffi(default = None)]
+    pub cache_read_tokens: Option<u64>,
+    #[uniffi(default = None)]
+    pub cache_write_tokens: Option<u64>,
+    /// 前缀缓存断开的原因（FFI 17）：`model-switch`、`tools-changed`、`compact`、`persona-changed`、`manual-changed`、
+    /// `index-changed`、`window-slide`、`trimmed`、`turn-fold`。没断开、第一次请求或判断不了都是 `None`。
+    #[uniffi(default = None)]
+    pub break_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -580,6 +598,28 @@ pub struct ToolEvent {
     pub args_preview: String,
     pub result_preview: Option<String>,
     pub duration_ms: Option<u64>,
+    /// 并发批次号（FFI 17）：同一批并发执行的只读工具共用一个非零批次号（每回合内递增）；0 表示单独执行。
+    #[uniffi(default = 0)]
+    pub batch: u32,
+}
+
+/// 主动想起放进包尾的一条旧记忆（FFI 17，`TurnObserver.on_memory_recall`）。
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct MemoryRecall {
+    /// 门牌：`v4log:<会话>#seq=<n>`、`墨:<行>`、`file:soul/<路径>:<行>`。
+    pub ptr: String,
+    /// 命中处前后截出来，不超过 200 字。
+    pub snippet: String,
+    pub score: f64,
+    /// 检索面：`sessions` / `ledger` / `docs`。契约里是 `EchoSurface`（echo_ffi.rs）；两边合并前先用字符串。
+    pub surface: String,
+    /// 记忆同步进来的账本行：「来自 <电脑名>」；别的为 `None`。
+    pub origin: Option<String>,
+    /// 命中会话帧时：那个会话的 id 和标题（对话页显示线索用）；别的为 `None`。
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    /// 那一条的时间（本地时区 RFC 3339）；书房条目为 `None`。
+    pub t: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

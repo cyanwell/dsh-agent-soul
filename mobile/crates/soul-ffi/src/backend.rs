@@ -39,6 +39,7 @@ fn usage(u: soul_llm::usage::Usage) -> LlmUsage {
         completion_tokens: u.output_tokens.unwrap_or(0),
         cached_tokens: u.cache_read_tokens,
         reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
+        cache_write_tokens: u.cache_write_tokens,
     }
 }
 

@@ -22,6 +22,8 @@ public struct TurnSnapshot {
     public var callbacksAfterFinish = 0
     public var pendingAsk: AskUserRequest?
     public var pendingApproval: ApprovalRequest?
+    /// 主动想起放进这一轮包尾的旧记忆（FFI 17，每个回合至多一条）。
+    public var recalls: [MemoryRecall] = []
 
     public init() {}
 }
@@ -166,6 +168,10 @@ public final class TurnStream: TurnObserver, @unchecked Sendable {
 
     public func onUsage(turnId: String, usage: UsageView) throws {
         reduce(.usage(turnId: turnId, usage: usage)) { s in s.usage = usage }
+    }
+
+    public func onMemoryRecall(turnId: String, recall: MemoryRecall) throws {
+        reduce(.memoryRecall(turnId: turnId, recall: recall)) { s in s.recalls.append(recall) }
     }
 
     public func onFinished(turnId: String, summary: TurnSummary) throws {

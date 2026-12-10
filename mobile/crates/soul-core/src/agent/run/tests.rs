@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::agent::backend::{LlmReply, Script, ScriptedLlm};
-use crate::agent::io::{AskReply, AskRequest};
+use crate::agent::io::{AskReply, AskRequest, RecallNote};
 use crate::agent::runtime_tail;
 use crate::agent::tail::TailOutput;
 use crate::tools::Tool;
@@ -23,7 +23,10 @@ pub(crate) struct TestIo {
     pub approvals: StdMutex<Vec<ApprovalAsk>>,
     pub asks: StdMutex<Vec<AskRequest>>,
     pub answers: StdMutex<Vec<AskReply>>,
-    pub steers: StdMutex<Vec<String>>,
+    /// 插话队列（共享出去，测试里的模拟后端可以在请求进行中往里塞）。
+    pub steers: Arc<StdMutex<Vec<String>>>,
+    /// 收到的主动想起事件。
+    pub recalls: StdMutex<Vec<RecallNote>>,
 }
 
 impl TestIo {
@@ -38,6 +41,7 @@ impl TestIo {
             asks: Default::default(),
             answers: Default::default(),
             steers: Default::default(),
+            recalls: Default::default(),
         }
     }
 }
@@ -71,6 +75,9 @@ impl TurnIo for TestIo {
     }
     fn take_steers(&self) -> Vec<String> {
         std::mem::take(&mut *self.steers.lock().unwrap())
+    }
+    fn memory_recall(&self, r: RecallNote) {
+        self.recalls.lock().unwrap().push(r);
     }
 }
 
@@ -761,7 +768,7 @@ async fn process_guard_breaks_repeating_reasoning() {
     assert!(fs.iter().all(|f| f.kind != "tool_call"));
     let cps = checkpoints(&h);
     assert_eq!(cps.last().and_then(|c| c.str_field("reason")), Some("huanqi-break"), "规则版压缩一次");
-    assert_eq!(h.lp.stats(), crate::agent::LoopStats { auto_compactions: 0, guard_breaks: 1 });
+    assert_eq!(h.lp.stats(), crate::agent::LoopStats { auto_compactions: 0, guard_breaks: 1, ..Default::default() });
 }
 
 /// 关掉自动压缩：照样熔断，但不压；关掉过程熔断：回合照常走完。
@@ -791,4 +798,465 @@ async fn folded_arg_placeholder_is_rejected() {
     h.lp.run(TurnInput::user(&h.sid, "写"), &io(&h), &CancellationToken::new()).await;
     let res = frames(&h).into_iter().find(|f| f.kind == "tool_result").unwrap();
     assert!(res.str_field("content").unwrap().contains("检测到历史入参折叠占位符（args.content）"), "{res:?}");
+}
+
+// —— FFI 17 ——
+
+/// 在第 `at` 次请求进行中往插话队列里塞一条（模拟用户在模型说话时插话），然后照脚本回答。
+struct SteerDuringCall {
+    inner: ScriptedLlm,
+    queue: Arc<StdMutex<Vec<String>>>,
+    at: usize,
+    seen: std::sync::atomic::AtomicUsize,
+}
+
+impl LlmBackend for SteerDuringCall {
+    fn chat<'a>(
+        &'a self,
+        req: &'a LlmRequest,
+        on_delta: &'a mut (dyn FnMut(LlmDelta) + Send),
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::agent::LlmReply, LlmFailure>> {
+        if self.seen.fetch_add(1, Ordering::SeqCst) == self.at {
+            self.queue.lock().unwrap().push("改成看 b 目录".into());
+        }
+        self.inner.chat(req, on_delta, cancel)
+    }
+}
+
+/// 任意后端的回合循环（标准工具、默认人格）。
+fn loop_with(llm: Arc<dyn LlmBackend>, cfg: LoopConfig) -> (tempfile::TempDir, AgentLoop, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = crate::paths::Paths::new(dir.path().join("data"), dir.path().join("cache")).unwrap();
+    let ledger = crate::ledger::Ledger::open(&paths.ledger_dir(), &paths.import_batches()).unwrap();
+    let sessions = Arc::new(SessionStore::new(paths.clone()));
+    let sid = sessions.create(Some("测试")).unwrap().id;
+    let env = Arc::new(ToolEnv { paths, sessions: sessions.clone(), ledger: Arc::new(Mutex::new(ledger)), whole_read_only: false });
+    let lp = AgentLoop::new(
+        sessions,
+        llm,
+        Arc::new(ToolRegistry::standard()),
+        env,
+        vec![],
+        Arc::new(Mutex::new(TicketGate::new())),
+        SystemPrompt { persona: "我是测试用的灵魂。".into(), index: String::new() },
+        cfg,
+    );
+    (dir, lp, sid)
+}
+
+fn tail_kinds(fs: &[Frame], n: usize) -> Vec<String> {
+    fs[fs.len() - n..].iter().map(|f| f.sub_kind().filter(|_| f.kind == "event").map(str::to_string).unwrap_or_else(|| f.kind.clone())).collect()
+}
+
+/// H-04 插话不丢：最后一步里到的插话（`steer()` 当时已返回 Ok），回合以步数上限 / 失败 / 结果不明结束时
+/// 落成 `steer:true` 的 user 帧留在会话里，下一回合进上下文；落在结束标记之前，「续跑 / 放弃」的判定照旧。
+#[tokio::test]
+async fn leftover_steers_kept_when_turn_ends_early() {
+    let setup = |script: Vec<Script>, cfg: LoopConfig| {
+        let queue = Arc::new(StdMutex::new(Vec::new()));
+        let llm = Arc::new(SteerDuringCall { inner: ScriptedLlm::new(script), queue: queue.clone(), at: 0, seen: Default::default() });
+        let (dir, lp, sid) = loop_with(llm.clone(), cfg);
+        let mut io = TestIo::new(lp.tickets.clone(), true);
+        io.steers = queue;
+        (dir, lp, sid, llm, io)
+    };
+    let is_steer = |f: &Frame| f.kind == "user" && f.fields.get("steer") == Some(&json!(true)) && f.text() == "改成看 b 目录";
+
+    // 步数上限：唯一的一步在调用模型时到了插话，模型回了工具调用，回合到顶
+    let (_d, lp, sid, llm, io) = setup(vec![Script::tools(vec![call("c1", "list_dir", json!({"path": "."}))]), Script::text("看了 b 目录")], LoopConfig { max_steps: 1, ..Default::default() });
+    let r = lp.run(TurnInput::user(&sid, "列目录"), &io, &CancellationToken::new()).await;
+    assert_eq!(r.outcome, Outcome::StepLimit);
+    let fs = lp.sessions.load(&sid).unwrap();
+    assert_eq!(tail_kinds(&fs, 3), ["tool_result", "user", "step-limit"]);
+    assert!(is_steer(&fs[fs.len() - 2]), "{:?}", fs[fs.len() - 2]);
+    assert!(io.steers.lock().unwrap().is_empty());
+    assert_eq!(lp.pending(&sid).map(|p| p.kind), Some(turn::PendingKind::Interrupted), "步数到顶本来就是待续跑");
+    // 下一回合：插话进了上下文
+    lp.run(TurnInput::user(&sid, "好"), &io, &CancellationToken::new()).await;
+    assert_eq!(llm.inner.requests()[1].messages.last().unwrap()["content"], "改成看 b 目录\n\n好");
+
+    // 失败：插话落在 error 帧之前，普通失败照旧不弹续跑
+    let fail = Script::Fail(LlmFailure::Failed { code: "HTTP_500".into(), detail: "服务器开小差".into() });
+    let (_d, lp, sid, llm, io) = setup(vec![fail, Script::text("好的")], LoopConfig::default());
+    let r = lp.run(TurnInput::user(&sid, "列目录"), &io, &CancellationToken::new()).await;
+    assert!(matches!(r.outcome, Outcome::Failed { ref code, .. } if code == "HTTP_500"), "{:?}", r.outcome);
+    let fs = lp.sessions.load(&sid).unwrap();
+    assert_eq!(tail_kinds(&fs, 3), ["user", "user", "error"]);
+    assert!(is_steer(&fs[fs.len() - 2]));
+    assert_eq!(lp.pending(&sid), None);
+    lp.run(TurnInput::user(&sid, "再试一次"), &io, &CancellationToken::new()).await;
+    assert_eq!(llm.inner.requests()[1].messages.last().unwrap()["content"], "列目录\n\n改成看 b 目录\n\n再试一次");
+
+    // 结果不明：插话落在 UNCONFIRMED 之前，末尾仍判「发出后结果不明」
+    let (_d, lp, sid, _llm, io) = setup(vec![Script::Fail(LlmFailure::Unconfirmed { detail: "读到一半断了".into() })], LoopConfig::default());
+    let r = lp.run(TurnInput::user(&sid, "讲个故事"), &io, &CancellationToken::new()).await;
+    assert!(matches!(r.outcome, Outcome::Unconfirmed { .. }));
+    let fs = lp.sessions.load(&sid).unwrap();
+    assert_eq!(tail_kinds(&fs, 3), ["user", "user", "error"]);
+    assert!(is_steer(&fs[fs.len() - 2]));
+    assert_eq!(lp.pending(&sid).map(|p| p.kind), Some(turn::PendingKind::Unconfirmed));
+}
+
+/// H-04：取消的回合照旧丢弃剩下的插话（同电脑端），不落帧。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leftover_steers_dropped_on_cancel() {
+    let queue = Arc::new(StdMutex::new(Vec::new()));
+    let llm = Arc::new(SteerDuringCall { inner: ScriptedLlm::new([Script::Hang]), queue: queue.clone(), at: 0, seen: Default::default() });
+    let (_d, lp, sid) = loop_with(llm, LoopConfig::default());
+    let mut io = TestIo::new(lp.tickets.clone(), true);
+    io.steers = queue;
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c2.cancel();
+    });
+    assert_eq!(lp.run(TurnInput::user(&sid, "等等"), &io, &cancel).await.outcome, Outcome::Cancelled);
+    assert!(lp.sessions.load(&sid).unwrap().iter().all(|f| f.fields.get("steer").is_none()));
+}
+
+fn think_only(r: &str) -> Script {
+    Script::Reply { reply: LlmReply { reasoning: r.into(), ..Default::default() }, delay_ms: 0 }
+}
+
+/// H-14 废轮：只有推理、没有正文的一步不算完成——落 huanqi-stall-retry 事件，提示只经包尾进下一步，自动再走一步；
+/// 补走那一步有了正文就正常结束。
+#[tokio::test]
+async fn stall_void_turn_retries_once() {
+    let h = harness(ScriptedLlm::new([think_only("我想想这件事该怎么回答比较好"), Script::text("想好了：答案是 42。")]));
+    let r = h.lp.run(TurnInput::user(&h.sid, "问个事"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps, r.last_text.as_str()), (Outcome::Completed, 2, "想好了：答案是 42。"));
+    let reqs = h.llm.requests();
+    assert!(!reqs[0].tail.as_deref().unwrap().contains("换气提醒"));
+    let t = reqs[1].tail.as_deref().unwrap();
+    assert!(t.contains("===== 换气提醒 =====") && t.contains("只有推理"), "{t}");
+    let fs = frames(&h);
+    let ev = fs.iter().find(|f| f.sub_kind() == Some("huanqi-stall-retry")).expect("有废轮事件");
+    assert_eq!((ev.fields["step"].clone(), ev.str_field("reason")), (json!(1), Some("reasoning-only")));
+    assert!(fs.iter().all(|f| !f.text().contains("换气提醒")), "提示只走包尾，不落盘");
+    assert_eq!(fs.last().unwrap().text(), "想好了：答案是 42。");
+    assert_eq!(h.lp.stats().stall_breaks, 0);
+}
+
+/// H-14 中断：连续停滞到阈值就以 LoopFused 结束，落 huanqi-stall 事件、计数；废轮每回合只补走一次；
+/// 关掉停滞检测就完全不起作用。
+#[tokio::test]
+async fn stall_breaks_at_threshold_and_can_be_off() {
+    let cfg = LoopConfig { stall: StallConfig { threshold: 2, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]).with_fallback(think_only("我再想想")), ToolRegistry::standard(), vec![], cfg, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "问个事"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.starts_with("换气停滞") && reason.contains("连续 2 次")), "{:?}", r.outcome);
+    assert_eq!((r.steps, h.llm.calls()), (2, 2), "第 1 步废轮补走一次，第 2 步到阈值中断");
+    let fs = frames(&h);
+    let events: Vec<&str> = fs.iter().filter(|f| f.kind == "event").filter_map(|f| f.sub_kind()).collect();
+    assert_eq!(events, ["huanqi-stall-retry", "huanqi-stall"]);
+    let ev = fs.iter().find(|f| f.sub_kind() == Some("huanqi-stall")).unwrap();
+    assert_eq!((ev.fields["consecutive"].clone(), ev.fields["threshold"].clone(), ev.str_field("reason")), (json!(2), json!(2), Some("reasoning-only")));
+    assert_eq!(h.lp.stats().stall_breaks, 1);
+
+    // 默认阈值 3：补走的那一步还停滞，也不再补（防止死循环），照常结束
+    let h = harness(ScriptedLlm::new([]).with_fallback(think_only("我再想想")));
+    let r = h.lp.run(TurnInput::user(&h.sid, "问个事"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 2));
+    assert_eq!(h.lp.stats().stall_breaks, 0);
+
+    // 关掉：只有推理的一步就是结束，一个事件都没有
+    let off = LoopConfig { stall: StallConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([think_only("我再想想")]), ToolRegistry::standard(), vec![], off, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "问个事"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 1));
+    assert!(frames(&h).iter().all(|f| f.kind != "event"));
+}
+
+/// H-14 复述：每一步都在调工具（有产出），但推理在复述上一步的材料，照样累计；到阈值（3）中断，那一步的工具不再执行。
+#[tokio::test]
+async fn stall_counts_repeated_material_even_with_tool_calls() {
+    let thought = "先列出当前目录，看看有哪些文件，再决定下一步读哪一个文件比较合适。";
+    let step = |i: usize| Script::Reply {
+        reply: LlmReply { reasoning: thought.into(), tool_calls: vec![call(&format!("c{i}"), "list_dir", json!({"path": format!("d{i}")}))], ..Default::default() },
+        delay_ms: 0,
+    };
+    let h = harness(ScriptedLlm::new((0..6).map(step)));
+    let r = h.lp.run(TurnInput::user(&h.sid, "看看目录"), &io(&h), &CancellationToken::new()).await;
+    assert!(matches!(&r.outcome, Outcome::LoopFused { reason } if reason.contains("复述")), "{:?}", r.outcome);
+    // 第 1 步记下；第 2、3、4 步各算一次复述，第 4 步到阈值，它的工具调用不再执行
+    assert_eq!(r.steps, 4);
+    assert_eq!(frames(&h).iter().filter(|f| f.kind == "tool_call").count(), 3);
+    assert_eq!(h.lp.stats().stall_breaks, 1);
+}
+
+/// R-27 主动想起：用户回合第 1 步，把别的会话里的一条旧记忆带门牌放进包尾（整轮冻结、不落盘），告诉界面一次；
+/// 冷却中的不再放；自主回合不观察。
+#[tokio::test]
+async fn recall_pushes_one_memory_into_tail() {
+    let cfg = LoopConfig { recall: RecallConfig { dwell_turns: 1, ..Default::default() }, ..Default::default() };
+    let script = [Script::tools(vec![call("c1", "todo_read", json!({}))]), Script::text("好"), Script::text("二"), Script::text("三")];
+    let h = harness_with(ScriptedLlm::new(script), ToolRegistry::standard(), vec![], cfg, false);
+    let other = h.lp.sessions.create(Some("以前")).unwrap().id;
+    h.lp.sessions.append(&other, FrameType::User, obj(json!({"text": "番茄炒蛋怎么做才好吃：先炒蛋再炒番茄"}))).unwrap();
+    h.lp.sessions.append(&other, FrameType::Assistant, obj(json!({"text": "记下了。"}))).unwrap();
+    crate::echo::ngram::update(&h.lp.env.paths, &h.lp.sessions).unwrap();
+    let io = io(&h);
+    let r = h.lp.run(TurnInput::user(&h.sid, "番茄炒蛋怎么做才好吃呢"), &io, &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 2));
+    let ptr = format!("v4log:{other}#seq=1");
+    let recalls = io.recalls.lock().unwrap().clone();
+    assert_eq!(recalls.len(), 1, "两步的回合只推一次：{recalls:?}");
+    let r0 = &recalls[0];
+    assert_eq!((r0.ptr.as_str(), r0.surface.as_str(), r0.origin.as_deref()), (ptr.as_str(), "sessions", None));
+    assert_eq!((r0.session_id.as_deref(), r0.session_title.as_deref()), (Some(other.as_str()), Some("以前")));
+    let t = r0.t.clone().expect("会话帧带时间");
+    assert!(chrono::DateTime::parse_from_rfc3339(&t).is_ok() && !t.ends_with('Z'), "本地时区 RFC 3339：{t}");
+    assert!(r0.score >= 0.6 && r0.snippet.contains("先炒蛋再炒番茄"));
+    for req in &h.llm.requests()[..2] {
+        let t = req.tail.as_deref().unwrap();
+        assert!(t.contains("===== 主动想起") && t.contains(&ptr) && t.contains("不一定相关") && t.contains("「以前」"), "整轮冻结，第 2 步也在：{t}");
+    }
+    assert_eq!(h.lp.stats().recall_pushes, 1);
+    let raw = std::fs::read(h.lp.sessions.dir(&h.sid).unwrap().join(crate::session::store::FRAMES_FILE)).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("主动想起"), "包尾不落盘");
+    // 第二轮同一话题：那一条在冷却（同一条不重复推），当前会话最近的帧不算 → 不放
+    h.lp.run(TurnInput::user(&h.sid, "番茄炒蛋怎么做才好吃"), &io, &CancellationToken::new()).await;
+    assert!(!h.llm.requests()[2].tail.as_deref().unwrap().contains("主动想起"));
+    assert_eq!(io.recalls.lock().unwrap().len(), 1);
+    // 自主回合不观察
+    h.lp.run(TurnInput { origin: Origin::Autonomy, ..TurnInput::user(&h.sid, "番茄炒蛋怎么做才好吃呀") }, &io, &CancellationToken::new()).await;
+    assert_eq!((io.recalls.lock().unwrap().len(), h.lp.stats().recall_pushes), (1, 1));
+}
+
+/// R-27 设备用例同款：dwell = 1、minScore = 0.34、cooldown = 0；先记一条账本「测试暗号 青瓷灯塔 FAKE」，
+/// 再发一句含「青瓷灯塔」的话，第 1 步就推出这条 `墨:<行>`（用户这句自己刚写进帧，不算）；冷却 0 时下一轮可以再推。
+#[tokio::test]
+async fn recall_ledger_entry_on_first_turn() {
+    let cfg = LoopConfig { recall: RecallConfig { enabled: true, min_score: 0.34, dwell_turns: 1, cooldown_turns: 0 }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([Script::text("记得"), Script::text("还在")]), ToolRegistry::standard(), vec![], cfg, false);
+    let req = crate::ledger::AppendRequest {
+        entry_type: "fact".into(),
+        text: "测试暗号 青瓷灯塔 FAKE".into(),
+        session_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        ..Default::default()
+    };
+    let row = h.lp.env.ledger().append(req).unwrap().row_id;
+    // 这个分支的 fresh 还不扫账本游标之后的行（feat/mobile-core 的 0a0e582 才扫）：先建一次索引
+    crate::echo::ngram::update(&h.lp.env.paths, &h.lp.sessions).unwrap();
+    let io = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "你还记得青瓷灯塔吗"), &io, &CancellationToken::new()).await;
+    let recalls = io.recalls.lock().unwrap().clone();
+    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    let r0 = &recalls[0];
+    assert_eq!((r0.ptr.clone(), r0.surface.as_str(), r0.session_id.as_deref(), r0.origin.as_deref()), (format!("墨:{row}"), "ledger", None, None));
+    assert!(r0.snippet.contains("青瓷灯塔") && r0.score >= 0.34 && r0.t.is_some(), "{r0:?}");
+    let t = h.llm.requests()[0].tail.clone().unwrap();
+    assert!(t.contains(&format!("门牌：墨:{row}（账本")) && t.contains("青瓷灯塔 FAKE"), "{t}");
+    // 冷却 0：下一轮同一条可以再推
+    h.lp.run(TurnInput::user(&h.sid, "青瓷灯塔还在吗"), &io, &CancellationToken::new()).await;
+    assert_eq!(io.recalls.lock().unwrap().iter().map(|r| r.ptr.clone()).collect::<Vec<_>>(), [format!("墨:{row}"), format!("墨:{row}")]);
+}
+
+/// R-27：关掉就完全不起作用。
+#[tokio::test]
+async fn recall_off_does_nothing() {
+    let cfg = LoopConfig { recall: RecallConfig { enabled: false, dwell_turns: 1, ..Default::default() }, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([Script::text("好")]), ToolRegistry::standard(), vec![], cfg, false);
+    let other = h.lp.sessions.create(None).unwrap().id;
+    h.lp.sessions.append(&other, FrameType::User, obj(json!({"text": "番茄炒蛋怎么做才好吃：先炒蛋再炒番茄"}))).unwrap();
+    let io = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "番茄炒蛋怎么做才好吃呢"), &io, &CancellationToken::new()).await;
+    assert!(io.recalls.lock().unwrap().is_empty() && !h.llm.requests()[0].tail.as_deref().unwrap().contains("主动想起"));
+    assert_eq!(h.lp.stats().recall_pushes, 0);
+}
+
+/// S-03：几百帧、带大图的长会话，每一步只按索引尾读至多 160 帧，从不整读帧文件；旧图只留占位，
+/// 只有最新一条带图的 user 帧原样读、它的图照旧发给模型；起点按 40 帧对齐，同一回合各步的正文前缀不断；
+/// 起点往后挪了，前缀断开的原因是 window-slide。
+#[tokio::test]
+async fn long_session_reads_only_the_tail() {
+    let script = [
+        Script::tools(vec![call("c1", "todo_read", json!({}))]),
+        Script::tools(vec![call("c2", "todo_read", json!({}))]),
+        Script::text("好"),
+        Script::text("再好"),
+    ];
+    let h = harness(ScriptedLlm::new(script));
+    let junk = "!".repeat(512 * 1024); // 不是合法 base64：谁把它读成字符串发出去都会露馅
+    for i in 0..300 {
+        let mut f = obj(json!({"text": format!("第 {i} 句")}));
+        if i % 50 == 8 {
+            let data = if i == 258 { "QUJD".to_string() } else { junk.clone() };
+            f.insert("images".into(), json!([{"mediaType": "image/png", "data": data}]));
+        }
+        h.lp.sessions.append(&h.sid, if i % 2 == 0 { FrameType::User } else { FrameType::Assistant }, f).unwrap();
+    }
+    crate::session::store::probe::take();
+    let r = h.lp.run(TurnInput::user(&h.sid, "接着说"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!((r.outcome, r.steps), (Outcome::Completed, 3));
+    let p = crate::session::store::probe::take();
+    assert_eq!(p.full_loads, 0, "从不整读帧文件：{p:?}");
+    assert!(p.tail_reads.len() >= 3 && p.tail_reads.iter().all(|n| *n <= CONTEXT_TAIL_FRAMES), "{p:?}");
+    assert!(p.stubbed_image_frames > 0, "旧图只留占位：{p:?}");
+    let reqs = h.llm.requests();
+    for req in &reqs {
+        let body = serde_json::to_string(&req.messages).unwrap();
+        assert!(!body.contains("!!!!!!!!"), "旧图没有发出去");
+        assert!(body.contains("\"QUJD\"") && body.contains("接着说"), "最新的图和本回合的话都在");
+        // 300 句 + 头帧 + 本回合：起点对齐到 seq 160（第 159 句）
+        assert_eq!(req.messages[1], json!({"role": "assistant", "content": "第 159 句"}));
+    }
+    let s = r.sample.unwrap();
+    assert_eq!((s.prefix_ratio, s.break_reason), (Some(1.0), None), "同一回合各步只追加");
+    // 再长 40 帧：起点往后挪
+    for i in 300..340 {
+        h.lp.sessions.append(&h.sid, if i % 2 == 0 { FrameType::User } else { FrameType::Assistant }, obj(json!({"text": format!("第 {i} 句")}))).unwrap();
+    }
+    let r = h.lp.run(TurnInput::user(&h.sid, "还在吗"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().break_reason.as_deref(), Some("window-slide"));
+    assert_eq!(h.llm.requests()[3].messages[1], json!({"role": "assistant", "content": "第 199 句"}));
+}
+
+/// S-03：一个回合就超过尾读范围时，本回合那条 user 帧钉在最前（模型不会看不到要做什么）；调用在范围外的工具结果去掉。
+#[tokio::test]
+async fn long_turn_pins_anchor_and_drops_orphan_results() {
+    let h = harness(ScriptedLlm::new([Script::text("接着做完了")]));
+    let s = &h.lp.sessions;
+    s.append(&h.sid, FrameType::User, obj(json!({"text": "把这 100 个文件都读一遍"}))).unwrap();
+    s.append(&h.sid, FrameType::Assistant, obj(json!({"text": "好的，一个个读"}))).unwrap();
+    for i in 0..100 {
+        s.append(&h.sid, FrameType::ToolCall, obj(json!({"callId": format!("k{i}"), "name": "read_file", "args": {"path": format!("f{i}")}}))).unwrap();
+        s.append(&h.sid, FrameType::ToolResult, obj(json!({"callId": format!("k{i}"), "name": "read_file", "content": format!("文件 {i} 的内容")}))).unwrap();
+    }
+    let input = TurnInput { user_text: None, origin: Origin::Resume, ..TurnInput::user(&h.sid, "") };
+    assert_eq!(h.lp.run(input, &io(&h), &CancellationToken::new()).await.outcome, Outcome::Completed);
+    let req = &h.llm.requests()[0];
+    assert_eq!(req.messages[1], json!({"role": "user", "content": "把这 100 个文件都读一遍"}), "锚点钉在最前");
+    let mut called = std::collections::HashSet::new();
+    for m in &req.messages {
+        for tc in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            called.insert(tc["id"].as_str().unwrap().to_string());
+        }
+        if m["role"] == "tool" {
+            assert!(called.contains(m["tool_call_id"].as_str().unwrap()), "孤立的工具结果：{m}");
+        }
+    }
+    // 起点对齐到 seq 80（k38 的结果，调用在范围外，去掉）：剩 k39..k99 共 61 对
+    assert_eq!(req.messages.iter().filter(|m| m["role"] == "tool").count(), 61);
+}
+
+/// 六槽位与前缀断开的原因：①②③ 与工具表的估算；服务端缓存读写；同一回合只追加时没有原因；
+/// 新回合折叠上一回合的工具结果、换人格、换模型各给出原因。
+#[tokio::test]
+async fn context_sample_slots_and_break_reasons() {
+    let usage = LlmUsage { prompt_tokens: 1000, cached_tokens: 800, cache_write_tokens: 100, ..Default::default() };
+    let h = harness_with(
+        ScriptedLlm::new([
+            Script::tools(vec![call("c1", "read_file", json!({"path": "a.md"}))]),
+            Script::Reply { reply: LlmReply { text: "读完了".into(), usage: Some(usage), ..Default::default() }, delay_ms: 0 },
+            Script::text("二"),
+            Script::text("三"),
+            Script::text("四"),
+        ]),
+        fold_registry(),
+        vec![],
+        LoopConfig::default(),
+        false,
+    );
+    let s = h.lp.run(TurnInput::user(&h.sid, "读 a"), &io(&h), &CancellationToken::new()).await.sample.unwrap();
+    assert!(s.persona_tokens > 0 && s.manual_tokens > 0 && s.tools_tokens > 0 && s.index_tokens == 0, "{s:?}");
+    assert_eq!((s.cache_read_tokens, s.cache_write_tokens), (Some(800), Some(100)));
+    assert_eq!((s.prefix_ratio, s.break_reason.as_deref()), (Some(1.0), None), "同一回合第 2 步只追加");
+    let s = h.lp.run(TurnInput::user(&h.sid, "二"), &io(&h), &CancellationToken::new()).await.sample.unwrap();
+    assert_eq!(s.break_reason.as_deref(), Some("turn-fold"));
+    assert_eq!((s.cache_read_tokens, s.cache_write_tokens), (None, None), "这一步没报用量");
+    h.lp.set_persona("我换了个说法。".into());
+    let s = h.lp.run(TurnInput::user(&h.sid, "三"), &io(&h), &CancellationToken::new()).await.sample.unwrap();
+    assert_eq!(s.break_reason.as_deref(), Some("persona-changed"));
+    h.llm.set_profile(openai_profile("deepseek-official/deepseek-flash/high", 1_048_576, 4096));
+    let s = h.lp.run(TurnInput::user(&h.sid, "四"), &io(&h), &CancellationToken::new()).await.sample.unwrap();
+    assert_eq!(s.break_reason.as_deref(), Some("model-switch"), "换模型：服务端缓存按模型分开，正文一样也用不上");
+}
+
+/// ToolEvent.batch：同一批并发的只读工具共用一个非零批次号（每回合内从 1 递增），串行的为 0；新回合重新数。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_batches_number_parallel_runs() {
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(Slow { name: "slow_read", write: false }));
+    reg.register(Arc::new(Slow { name: "slow_write", write: true }));
+    let r = |id: &str| call(id, "slow_read", json!({"ms": 5}));
+    let h = harness_with(
+        ScriptedLlm::new([
+            Script::tools(vec![r("a"), r("b")]),
+            Script::tools(vec![r("c")]),
+            Script::tools(vec![r("d"), call("e", "slow_write", json!({"ms": 5}))]),
+            Script::tools(vec![r("f"), r("g")]),
+            Script::text("好了"),
+            Script::tools(vec![r("h"), r("i")]),
+            Script::text("又好了"),
+        ]),
+        reg,
+        vec![],
+        LoopConfig::default(),
+        false,
+    );
+    let io = io(&h);
+    h.lp.run(TurnInput::user(&h.sid, "读"), &io, &CancellationToken::new()).await;
+    h.lp.run(TurnInput::user(&h.sid, "再读"), &io, &CancellationToken::new()).await;
+    let notes = io.tools.lock().unwrap().clone();
+    let batch_of = |id: &str| notes.iter().filter(|n| n.call_id == id).map(|n| n.batch).collect::<Vec<_>>();
+    for (id, b) in [("a", 1), ("b", 1), ("c", 0), ("d", 0), ("e", 0), ("f", 2), ("g", 2), ("h", 1), ("i", 1)] {
+        assert_eq!(batch_of(id), [b, b], "{id}：开始和结束两条都带批次号");
+    }
+}
+
+/// 思考落盘：正常的 assistant 帧带 `reasoning`（电脑端 loop.mjs:1996-2005）；思考原文不进之后请求的正文。
+#[tokio::test]
+async fn reasoning_persisted_but_not_replayed() {
+    let h = harness(ScriptedLlm::new([
+        Script::Reply { reply: LlmReply { text: "答案是 42。".into(), reasoning: "这是一段不该再发回去的思考".into(), ..Default::default() }, delay_ms: 0 },
+        Script::text("好"),
+    ]));
+    h.lp.run(TurnInput::user(&h.sid, "问"), &io(&h), &CancellationToken::new()).await;
+    let a = frames(&h).into_iter().find(|f| f.kind == "assistant").unwrap();
+    assert_eq!((a.text(), a.str_field("reasoning")), ("答案是 42。", Some("这是一段不该再发回去的思考")));
+    h.lp.run(TurnInput::user(&h.sid, "再问"), &io(&h), &CancellationToken::new()).await;
+    let req = &h.llm.requests()[1];
+    assert!(!serde_json::to_string(&req.messages).unwrap().contains("不该再发回去"));
+    assert!(!req.tail.as_deref().unwrap_or("").contains("不该再发回去"));
+}
+
+/// 设置里的预算比例接进每一步的预算（上限填 0、报不出模型时按默认窗口算）；
+/// 关掉「检查点让模型提炼」后回合内压缩照样压，但不调模型。
+#[tokio::test]
+async fn budget_ratio_and_checkpoint_switches() {
+    let h = harness_with(ScriptedLlm::new([Script::text("一")]), ToolRegistry::standard(), vec![], LoopConfig { budget_ratio: 0.5, ..Default::default() }, false);
+    h.llm.set_profile(openai_profile("local/small", 32_768, 4096));
+    let r = h.lp.run(TurnInput::user(&h.sid, "a"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().budget_tokens, 8192, "floor(32768 × 0.5) − 4096 − 4096");
+    let h = harness_with(ScriptedLlm::new([Script::text("一")]), ToolRegistry::standard(), vec![], LoopConfig { max_tokens: 0, ..Default::default() }, false);
+    let r = h.lp.run(TurnInput::user(&h.sid, "a"), &io(&h), &CancellationToken::new()).await;
+    assert_eq!(r.sample.unwrap().budget_tokens, effective_budget_with(DEFAULT_WINDOW, DEFAULT_MAX_OUTPUT, 0, 0.8));
+    let cfg = LoopConfig { max_tokens: 2000, keep_tail_frames: 2, checkpoint_model_fill: false, ..Default::default() };
+    let h = harness_with(ScriptedLlm::new([]), ToolRegistry::standard(), vec![], cfg, false);
+    fill_history(&h, 4, 900).await;
+    assert!(!checkpoints(&h).is_empty(), "照样压缩");
+    assert!(h.llm.fill_requests().is_empty(), "不调模型提炼");
+}
+
+/// 选帧：会话没超出时全要；超出时起点按 40 帧对齐，读 (120, 160] 帧；锚点在范围外就钉在最前，总数仍不超过 160。
+#[test]
+fn pick_context_lines_aligns_and_pins() {
+    let line = |seq: u64| IndexLine { seq, off: seq * 10, len: 9, kind: if seq.is_multiple_of(7) { "user".into() } else { "assistant".into() }, preview: String::new(), images: 0 };
+    let tail = |last: u64| ((last + 1).saturating_sub(160)..=last).map(line).collect::<Vec<_>>();
+    // 没超出
+    let (got, start) = pick_context_lines(tail(100), None, 160, 40);
+    assert_eq!((got.len(), start), (101, None));
+    // 超出：最后 seq 300（共 301 帧）→ 起点 ceil(141 / 40) × 40 = 160
+    let (got, start) = pick_context_lines(tail(300), Some(&line(290)), 160, 40);
+    assert_eq!((got.first().map(|l| l.seq), got.len(), start), (Some(160), 141, Some(160)));
+    // 起点 160 一直用到最后 seq 319（读 160 帧），到 320 才挪到 200
+    assert_eq!(pick_context_lines(tail(319), None, 160, 40).1, Some(160));
+    assert_eq!(pick_context_lines(tail(320), None, 160, 40).1, Some(200));
+    // 锚点在范围外：钉在最前，按 159 个名额重新对齐
+    let (got, start) = pick_context_lines(tail(339), Some(&line(7)), 160, 40);
+    assert_eq!((got[0].seq, got[1].seq, got.len(), start), (7, 200, 141, Some(200)));
+    assert!(got.len() <= 160);
 }

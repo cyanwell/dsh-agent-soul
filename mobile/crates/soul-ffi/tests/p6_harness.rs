@@ -37,6 +37,9 @@ impl TurnObserver for Quiet {
     fn on_usage(&self, _: String, _: UsageView) -> Result<(), UiCallbackError> {
         Ok(())
     }
+    fn on_memory_recall(&self, _: String, _: MemoryRecall) -> Result<(), UiCallbackError> {
+        Ok(())
+    }
     fn on_finished(&self, _: String, _: TurnSummary) -> Result<(), UiCallbackError> {
         Ok(())
     }

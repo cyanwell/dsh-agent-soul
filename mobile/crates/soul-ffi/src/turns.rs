@@ -304,6 +304,13 @@ impl SoulEngine {
                 trimmed_rounds: Some(s.trimmed_rounds),
                 cache_hit_ratio: s.cache_hit_ratio,
                 prefix_ratio: s.prefix_ratio,
+                persona_tokens: Some(s.persona_tokens),
+                manual_tokens: Some(s.manual_tokens),
+                index_tokens: Some(s.index_tokens),
+                tools_tokens: Some(s.tools_tokens),
+                cache_read_tokens: s.cache_read_tokens,
+                cache_write_tokens: s.cache_write_tokens,
+                break_reason: s.break_reason.clone(),
             },
         }
     }
