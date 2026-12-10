@@ -19,6 +19,8 @@
    - `Set<T>` 和序列格式相同，对外类型给 `Array<T>`。
 4. `templates/native/Cargo.toml.j2`：生成的 N-API 适配层依赖改为 `uniffi = "=0.33.0"`，并加一个空的 `[workspace]`。适配层永远是独立 crate，生成在 `mobile/` 工作区的目录树里时，也不能被 cargo 当成工作区成员。
 
+5. `templates/package/module.json5.j2`：HAR 的 deviceTypes 去掉 `phone`。hvigor 5 会提示 phone 已不支持，建议改用 `default`（`default` 本来就覆盖手机）。
+
 已知限制（原版的设计，没有改）：同步回调如果从非 JS 线程调进来，适配层直接报错，不会阻塞 JS 线程。所以鸿蒙上的回合流、引擎事件、加密器不用 ArkTS 实现的回调，改用内核提供的拉取式队列（`TurnEventQueue` / `EngineEventQueue`）和 Rust 侧的 `memoryKeyCipher`，见 `mobile/UI-CONTRACT.md` §1.16。
 
 验证：主机上用 Node 的 N-API 加载生成的适配层（Windows 上是 `.node`），把 ArkTS 包转成 JS 后逐条跑 FfiRoundTripTest 的用例，见 `mobile/harmony/host-test/`。

@@ -11,6 +11,7 @@
 //!   cargo xtask ohos [--profile P]         鸿蒙 NEXT：要 OHOS_NDK_HOME。两个 ABI 编内核和 N-API 适配层 → 生成 ArkTS 包
 //!                                          → .so 剥离后放进 harmony/SoulCore/libs/<abi>/（见 ohos.rs）
 //!   cargo xtask ohos-host-test             不要鸿蒙 SDK：适配层编成 Node 插件，在 Node 里跑 ArkTS 绑定的往返用例
+//!   cargo xtask ohos-hap [--release]       要 OHOS_NDK_HOME 与 HVIGOR_HOME：hvigor 编未签名 HAP（先跑 ohos）
 //!
 //! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
 //! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
@@ -53,9 +54,10 @@ fn main() -> ExitCode {
         Some("ios") => ios(&args[1..]),
         Some("ohos") => ohos::ohos(&args[1..]),
         Some("ohos-host-test") => ohos::ohos_host_test(),
+        Some("ohos-hap") => ohos::ohos_hap(&args[1..]),
         _ => {
             eprintln!(
-                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N] | ios [--profile release|debug] | ohos [--profile release|debug] | ohos-host-test>"
+                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N] | ios [--profile release|debug] | ohos [--profile release|debug] | ohos-host-test | ohos-hap [--release]>"
             );
             return ExitCode::from(2);
         }

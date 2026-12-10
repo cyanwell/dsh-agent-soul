@@ -212,6 +212,97 @@ pub(crate) fn ohos(args: &[String]) -> R {
     Ok(())
 }
 
+// —— HAP ——
+
+/// 递归复制目录，跳过构建产物与依赖目录。
+fn copy_tree(from: &Path, to: &Path, skip: &[&str]) -> R {
+    fs::create_dir_all(to).map_err(|e| format!("建不了 {}：{e}", to.display()))?;
+    for e in fs::read_dir(from).map_err(|e| format!("读不到 {}：{e}", from.display()))?.flatten() {
+        let name = e.file_name();
+        if skip.iter().any(|s| name == *s) {
+            continue;
+        }
+        let (src, dst) = (e.path(), to.join(&name));
+        if src.is_dir() { copy_tree(&src, &dst, skip)? } else { copy_file(&src, &dst)? }
+    }
+    Ok(())
+}
+
+/// 目录链接：Windows 用目录联接（不要管理员权限），其余平台用符号链接。
+fn link_dir(link: &Path, target: &Path) -> R {
+    fs::create_dir_all(link.parent().expect("链接的上级目录")).map_err(|e| e.to_string())?;
+    if cfg!(windows) {
+        run(Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target))
+    } else {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).map_err(|e| format!("建符号链接失败：{e}"))
+        }
+        #[cfg(not(unix))]
+        {
+            Err("这个平台不支持目录链接".into())
+        }
+    }
+}
+
+/// cargo xtask ohos-hap [--release]：用 hvigor 编鸿蒙 App 的未签名 HAP。
+/// - 先跑过 cargo xtask ohos（生成 harmony/SoulCore）；
+/// - OHOS_NDK_HOME 同 ohos（用它找 SDK 根目录）；
+/// - HVIGOR_HOME 指向装了 @ohos/hvigor、@ohos/hvigor-ohos-plugin 的 node_modules 目录
+///   （华为公开源 https://repo.harmonyos.com/npm/ 用 npm 装，版本跟工程的 modelVersion 对上：5.x）。
+///
+/// 工程和 HAR 拷到纯 ASCII 的构建目录再编；本机没有 ohpm，oh_modules 用目录链接模拟 ohpm install。
+/// 签名要使用者的华为开发者账号（DevEco Studio 里生成 signingConfigs），这里不签。
+pub(crate) fn ohos_hap(args: &[String]) -> R {
+    let mode = if args.iter().any(|a| a == "--release") { "release" } else { "debug" };
+    let native = ohos_native_dir()?;
+    let sdk_dir = native
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("OHOS_NDK_HOME 下面的目录结构不对（要 <sdk>/<api>/native）")?
+        .to_path_buf();
+    require_ascii_target_dir()?;
+    let hvigor_home = std::env::var_os("HVIGOR_HOME")
+        .map(PathBuf::from)
+        .ok_or("没有设置 HVIGOR_HOME：要指向装了 @ohos/hvigor 和 @ohos/hvigor-ohos-plugin 的 node_modules 目录")?;
+    let hvigor_js = hvigor_home.join("@ohos").join("hvigor").join("bin").join("hvigor.js");
+    if !hvigor_js.is_file() {
+        return Err(format!("找不到 {}", hvigor_js.display()));
+    }
+    let soulcore = harmony_dir().join("SoulCore");
+    if !soulcore.join("libs").is_dir() {
+        return Err("还没有 harmony/SoulCore/libs：先跑 cargo xtask ohos".into());
+    }
+
+    let work = cargo_target_dir().join("ohos-hap");
+    if work.exists() {
+        fs::remove_dir_all(&work).map_err(|e| format!("清理 {} 失败：{e}", work.display()))?;
+    }
+    let app = work.join("AgentSoul");
+    let har = work.join("SoulCore");
+    copy_tree(&harmony_dir().join("AgentSoul"), &app, &["build", "oh_modules", ".hvigor", ".preview", "local.properties"])?;
+    copy_tree(&soulcore, &har, &["native", "build", "oh_modules", ".hvigor"])?;
+    fs::write(app.join("local.properties"), format!("sdk.dir={}\n", sdk_dir.display().to_string().replace('\\', "/")))
+        .map_err(|e| e.to_string())?;
+    // 模拟 ohpm install：entry 依赖 @agentsoul/soulcore（file:../../SoulCore），HAR 依赖它的原生模块类型声明
+    link_dir(&app.join("entry").join("oh_modules").join("@agentsoul").join("soulcore"), &har)?;
+    link_dir(&har.join("oh_modules").join("libsoul_ffi_napi.so"), &har.join("types").join("libsoul_ffi_napi"))?;
+
+    run(Command::new("node")
+        .arg(&hvigor_js)
+        .args(["--mode", "module", "-p", "product=default", "-p"])
+        .arg(format!("buildMode={mode}"))
+        .args(["assembleHap", "--no-daemon"])
+        .current_dir(&app)
+        .env("NODE_PATH", &hvigor_home))?;
+    let mut haps = Vec::new();
+    collect_files(&app.join("entry").join("build"), "hap", &mut haps);
+    let hap = haps.into_iter().next().ok_or("hvigor 说成功了，但没找到 .hap")?;
+    let size = fs::metadata(&hap).map(|m| m.len() / 1024).unwrap_or(0);
+    println!("已生成（未签名）：{}  {size} KB", hap.display());
+    Ok(())
+}
+
 // —— 主机验证 ——
 
 /// 主机上 cargo 产出的动态库文件名：(给 Node 加载的库, 链接时用的库)。
