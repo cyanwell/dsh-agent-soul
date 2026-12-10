@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 /** 把引擎错误翻成一句人话（界面统一用）。 */
@@ -38,6 +39,16 @@ open class EngineVm(app: Application) : AndroidViewModel(app) {
 
     fun dismissError() {
         _error.value = null
+    }
+
+    /**
+     * 引擎重开（[dev.agentsoul.mobile.engine.EngineHolder.restartEngine]，方舟导回手机导出包之后）时调 [block]：
+     * 旧引擎上取到的列表、句柄都作废，页面要整页重载。跳过订阅时的当前值。在 init 里调一次。
+     */
+    protected fun onEngineRestart(block: () -> Unit) {
+        viewModelScope.launch {
+            holder.generation.drop(1).collect { block() }
+        }
     }
 
     protected fun io(block: suspend (SoulEngine) -> Unit) {

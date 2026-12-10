@@ -134,6 +134,11 @@ class EchoSearchVm(app: Application) : EngineVm(app) {
 
     private var job: Job? = null
 
+    init {
+        // 引擎重开（换了数据根）：旧结果的门牌可能已经不在了，按原条件重查一遍
+        onEngineRestart { retry() }
+    }
+
     private fun sessionFor(form: EchoForm, currentSessionId: String?): String? = if (form.onlySession) currentSessionId else null
 
     /** 用输入框里的字查。 */
@@ -382,7 +387,7 @@ private fun StatsLine(ui: EchoSearchUi) {
             (echoTime(r.indexUpdatedAt)?.let { "（更新于 $it）" } ?: "")
     }
     Text(
-        "命中 $n 条" + (if (capped) "（只取了前 ${req?.limit} 条）" else "") +
+        "命中 $n 条" + (if (capped) "（只取了前 ${req.limit} 条）" else "") +
             (ui.elapsedMs?.let { " · 用时 $it 毫秒" } ?: "") + " · " + index,
         style = Soul.type.caption,
         modifier = Modifier.testTag("echo_stats"),

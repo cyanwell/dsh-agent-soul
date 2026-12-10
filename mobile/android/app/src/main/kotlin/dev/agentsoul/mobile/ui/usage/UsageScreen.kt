@@ -105,6 +105,14 @@ class UsageVm(app: Application) : EngineVm(app) {
     private val overviewSeq = AtomicInteger(0)
     private val eventsSeq = AtomicInteger(0)
 
+    init {
+        // 引擎重开（换了数据根）：用量记录跟着数据根走，汇总和明细都重取
+        onEngineRestart {
+            loadOverview()
+            reloadEvents()
+        }
+    }
+
     fun setPreset(p: UsagePreset) {
         _preset.value = p
         loadOverview()

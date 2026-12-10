@@ -120,6 +120,11 @@ class PricingVm(app: Application) : EngineVm(app) {
 
     private val nextId = AtomicLong(1)
 
+    init {
+        // 引擎重开（换了数据根）：价目表跟着数据根走，重读（没保存的改动作废，本来就写不进旧引擎了）
+        onEngineRestart { if (_loaded.value) load() }
+    }
+
     private fun ModelPrice.toDraft() = PriceDraft(
         id = nextId.getAndIncrement(),
         provider = provider,

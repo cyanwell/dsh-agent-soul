@@ -37,6 +37,7 @@ import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.ui.EngineVm
 import dev.agentsoul.mobile.ui.ErrorLine
+import dev.agentsoul.mobile.ui.describe
 import dev.agentsoul.mobile.ui.components.CardTitle
 import dev.agentsoul.mobile.ui.components.Hairline
 import dev.agentsoul.mobile.ui.components.SemanticBadge
@@ -72,13 +73,22 @@ internal fun bundleKindLabel(k: BundleKind): String = when (k) {
     BundleKind.MOBILE_EXPORT -> "手机导出包"
     BundleKind.DESKTOP_LEDGER_JSONL -> "电脑端账本文件（mo-ledger.jsonl）"
     BundleKind.UNKNOWN -> "认不出来"
-    else -> k.name
 }
 
 /** 认得出来、校验也过了，才给还原按钮。 */
 private fun restorable(r: ArkVerifyReport): Boolean = r.kind != BundleKind.UNKNOWN && r.ok
 
+/** 手机导出包还原后重启引擎（EngineHolder.restartEngine）的进度。 */
+sealed interface ArkRestart {
+    object Running : ArkRestart
+    /** [note] 是新引擎打开时的换根说明（BootstrapReport.restoreNote），可能为空。 */
+    data class Done(val note: String?) : ArkRestart
+    data class Failed(val message: String) : ArkRestart
+}
+
 class ArkRestoreVm(app: Application) : EngineVm(app) {
+    private val _restart = MutableStateFlow<ArkRestart?>(null)
+    val restart: StateFlow<ArkRestart?> = _restart.asStateFlow()
     private val _copying = MutableStateFlow<ArkCopying?>(null)
     val copying: StateFlow<ArkCopying?> = _copying.asStateFlow()
     private val _picked = MutableStateFlow<String?>(null)
@@ -112,6 +122,7 @@ class ArkRestoreVm(app: Application) : EngineVm(app) {
         _result.value = null
         _readOnly.value = null
         _picked.value = null
+        _restart.value = null
     }
 
     private fun checkReadOnly(e: SoulEngine) {
@@ -206,16 +217,35 @@ class ArkRestoreVm(app: Application) : EngineVm(app) {
             val r = e.arkRestore(f.absolutePath, false)
             _result.value = r
             dropStaged()
-            Toasts.show(
-                when {
-                    r.restartRequired -> "还原已备好，重启 App 后生效"
-                    else -> "已并进 ${r.importedRows} 行"
-                },
-            )
+            if (r.restartRequired) {
+                Toasts.show("还原已备好，正在重启引擎")
+                restartNow()
+            } else {
+                Toasts.show("已并进 ${r.importedRows} 行")
+            }
         } catch (x: SoulException.ReadOnly) {
             _readOnly.value = readOnlyText(x.code, x.detail)
         }
     }
+
+    /**
+     * 关掉引擎再打开（UI-CONTRACT §1.17 H）：新引擎打开时才把现在的数据挪去备份、换上包里的。
+     * 在跑的回合会被取消；别的页面收到引擎代数变化会自己整页重载。
+     */
+    private suspend fun restartNow() {
+        _restart.value = ArkRestart.Running
+        _restart.value = try {
+            holder.restartEngine()
+            ArkRestart.Done(holder.lastRestoreNote)
+        } catch (x: kotlinx.coroutines.CancellationException) {
+            throw x
+        } catch (x: Exception) {
+            ArkRestart.Failed(if (x is SoulException) describe(x) else x.message ?: x.javaClass.simpleName)
+        }
+    }
+
+    /** 重启没成功时再试一次。 */
+    fun retryRestart() = io { _ -> restartNow() }
 
     /** 不还原了：删掉复制的那份，清掉报告。 */
     fun clear() = io { _ ->
@@ -244,6 +274,7 @@ fun ArkRestoreSection(ledgerName: String, modifier: Modifier = Modifier, vm: Ark
     val verify by vm.verify.collectAsStateWithLifecycle()
     val dryRun by vm.dryRun.collectAsStateWithLifecycle()
     val result by vm.result.collectAsStateWithLifecycle()
+    val restart by vm.restart.collectAsStateWithLifecycle()
     val readOnly by vm.readOnly.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
@@ -299,7 +330,7 @@ fun ArkRestoreSection(ledgerName: String, modifier: Modifier = Modifier, vm: Ark
             if (dryRun == null) Text("先演练一遍，看过会写什么，才能确认还原。", style = Soul.type.micro)
         }
         dryRun?.let { d -> if (result == null) DryRunView(d) }
-        result?.let { r -> ResultView(r) }
+        result?.let { r -> ResultView(r, restart, onRetryRestart = vm::retryRestart) }
     }
 
     val v = verify
@@ -315,7 +346,7 @@ fun ArkRestoreSection(ledgerName: String, modifier: Modifier = Modifier, vm: Ark
                         Text("· 本机的供应商、密钥、连接电脑这些设置保留，不跟着包走。", style = Soul.type.body)
                         Text("· 包要是从别的手机导出的，里面不带 API Key：还原后要在这台手机上重新输入。", style = Soul.type.body)
                         Text(
-                            "· 要重启引擎才生效：确认后请把 App 彻底关掉再打开。在那之前新写的东西（新对话、自主回合）会跟着旧数据一起进备份，不会出现在还原后的数据里。",
+                            "· 确认后会自动重启引擎（几秒钟），正在跑的回合会被取消；重启时现在的数据整个进备份，再换上包里的。",
                             style = Soul.type.body.copy(color = p.warn),
                         )
                     } else {
@@ -413,19 +444,31 @@ private fun DryRunView(d: ArkRestoreReport) {
 
 /** 真还原之后的结果。要重启时写清楚怎么做、备份在哪。 */
 @Composable
-private fun ResultView(r: ArkRestoreReport) {
+private fun ResultView(r: ArkRestoreReport, restart: ArkRestart?, onRetryRestart: () -> Unit) {
     val p = Soul.palette
     val clipboard = LocalClipboardManager.current
     Column(Modifier.fillMaxWidth().testTag("ark_result"), verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
         Hairline()
         if (r.restartRequired) {
-            Text("还原已经备好，重启引擎后生效。", style = Soul.type.subtitle)
-            // 引擎层还没有「关掉再打开」的口子：只能请用户自己重启 App
-            Text(
-                "请把 App 彻底关掉再打开（从最近任务里划掉）。重新打开时，现在的数据会整个挪到备份目录，再换上包里的。",
-                style = Soul.type.body.copy(color = p.warn),
-                modifier = Modifier.testTag("ark_restart_hint"),
-            )
+            when (restart) {
+                null, ArkRestart.Running -> Text(
+                    "还原已经备好，正在重启引擎（几秒钟）……",
+                    style = Soul.type.subtitle,
+                    modifier = Modifier.testTag("ark_restarting"),
+                )
+                is ArkRestart.Done -> {
+                    Text("引擎已经重开，换上了包里的数据。", style = Soul.type.subtitle.copy(color = p.ok), modifier = Modifier.testTag("ark_restarted"))
+                    restart.note?.takeIf { it.isNotBlank() }?.let { Text(it, style = Soul.type.caption) }
+                }
+                is ArkRestart.Failed -> {
+                    Text(
+                        "引擎没能重开：${restart.message}。可以再试一次；还不行就把 App 彻底关掉再打开（从最近任务里划掉），打开时会换上包里的数据。",
+                        style = Soul.type.body.copy(color = p.warn),
+                        modifier = Modifier.testTag("ark_restart_hint"),
+                    )
+                    TextButton(onClick = onRetryRestart, modifier = Modifier.testTag("ark_restart_retry")) { Text("再试一次") }
+                }
+            }
             Text("换了手机还原的话，API Key 要在「模型与供应商」里重新输入。", style = Soul.type.caption)
         } else {
             Text("已并进 ${r.importedRows} 行，跳过 ${r.skippedRows} 行。不用重启。", style = Soul.type.subtitle.copy(color = p.ok))

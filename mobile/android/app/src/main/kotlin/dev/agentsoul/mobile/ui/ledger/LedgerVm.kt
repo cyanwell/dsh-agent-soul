@@ -77,6 +77,11 @@ class LedgerVm(app: Application) : EngineVm(app) {
     /** 下一次往前翻从这一行（含）往前翻。只在 [listLock] 里读写。 */
     private var cursor: ULong = 0u
 
+    init {
+        // 引擎重开（换了数据根）：账本、会话都换了，整页重取
+        onEngineRestart { refresh() }
+    }
+
     /** 进账本页时调：账本名、写入者候选、统计和列表一起重取。 */
     fun refresh() = io { e -> reloadAll(e) }
 
@@ -149,7 +154,7 @@ class LedgerVm(app: Application) : EngineVm(app) {
         try {
             val st = e.ledgerStats()
             _stats.value = st
-            val (rows, next) = scan(e, st.total.toULong())
+            val (rows, next) = scan(e, st.total)
             cursor = next
             _list.value = LedgerList(rows = rows, remaining = next)
         } catch (t: Throwable) {

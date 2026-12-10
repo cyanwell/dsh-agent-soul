@@ -170,6 +170,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             holder.generation.drop(1).collect {
                 detach()
+                // 主动想起的线索只在内存里，指向旧数据根的门牌换根后不一定还对得上：一起清掉
+                _ui.update { it.copy(recalls = emptyMap()) }
                 io { engine ->
                     val list = engine.listSessions(SessionFilter(archived = false))
                     val keep = _ui.value.current?.takeIf { cur -> list.any { s -> s.sessionId == cur } }

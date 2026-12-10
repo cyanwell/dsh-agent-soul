@@ -920,7 +920,12 @@ class UiFlowTest {
             // 账本页上看得到来源标记
             rule.onNodeWithTag("sub_back").performClick()
             openMemory("tab_ledger")
-            waitText("来自 ${desk.memLabel}（电脑端第 1 行）")
+            // 账本页在写入表单下面多了统计卡，横屏时那一行在屏幕外，懒加载列表不组合它：先滚过去（列表还没加载出来就重试）
+            val mark = "来自 ${desk.memLabel}（电脑端第 1 行）"
+            rule.waitUntil(15_000) {
+                runCatching { rule.onNodeWithTag("ledger_list").performScrollToNode(hasText(mark, substring = true)) }.isSuccess
+            }
+            waitText(mark)
             waitText(desk.memRows[0].text)
         } finally {
             closeMemSyncMock(desk)

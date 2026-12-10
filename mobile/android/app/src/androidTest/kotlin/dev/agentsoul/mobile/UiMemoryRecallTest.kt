@@ -131,13 +131,15 @@ class UiMemoryRecallTest {
 
         // 回合结束、重读历史（进行中那一项没了，回复从历史帧里出来）之后，线索卡还在
         rule.waitUntil(30_000) { !exists("chat_stop") }
-        rule.waitUntil(30_000) { !exists("live_turn") && exists(hasText(REPLY, substring = true)) }
+        // 只认消息列表里的：伴随灵境（列表上方那一条）的气泡里也会出现回复原文，不能拿它比位置
+        val inList = hasAnyAncestor(hasTestTag("chat_list"))
+        rule.waitUntil(30_000) { !exists("live_turn") && exists(hasText(REPLY, substring = true) and inList) }
         assertTrue("回合结束、重读历史后线索卡不见了", exists("recall_card"))
         assertEquals("重读后门牌变了", ptr, textOf("recall_card_ptr"))
         // 位置：这条用户消息下面、回复上面
-        val user = bounds(hasText(QUESTION))
+        val user = bounds(hasText(QUESTION) and inList)
         val card = bounds(hasTestTag("recall_card"))
-        val reply = bounds(hasText(REPLY, substring = true))
+        val reply = bounds(hasText(REPLY, substring = true) and inList)
         assertTrue("线索卡应在用户消息下面：消息 $user，卡 $card", card.top >= user.bottom - 1f)
         assertTrue("线索卡应在回复上面：卡 $card，回复 $reply", card.bottom <= reply.top + 1f)
 

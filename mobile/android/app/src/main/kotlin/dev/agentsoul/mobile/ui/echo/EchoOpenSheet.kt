@@ -112,6 +112,11 @@ class EchoOpenVm(app: Application) : EngineVm(app) {
 
     private var job: Job? = null
 
+    init {
+        // 引擎重开（换了数据根）：正开着的门牌重取一次，取不到就显示原因
+        onEngineRestart { retry() }
+    }
+
     /** 抽屉出现时调：还没打开过这个门牌才去取（转屏重建抽屉时不重取，也不丢「多看一些」）。 */
     fun ensure(ptr: String) {
         if (_ui.value.ptr != ptr) open(ptr, ECHO_CONTEXT_DEFAULT)

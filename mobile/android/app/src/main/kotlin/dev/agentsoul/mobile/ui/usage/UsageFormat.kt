@@ -79,7 +79,6 @@ internal fun originLabel(o: TurnOrigin): String = when (o) {
     TurnOrigin.USER -> "对话"
     TurnOrigin.RESUME -> "续跑"
     TurnOrigin.AUTONOMY -> "自主"
-    else -> o.name.lowercase(Locale.ROOT)
 }
 
 /** 按发起方分组时，行的 key 是协议里的英文代码，换成中文；认不出的照内核给的 label。 */

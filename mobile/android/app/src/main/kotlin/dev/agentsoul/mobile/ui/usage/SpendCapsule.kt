@@ -28,6 +28,8 @@ import dev.agentsoul.mobile.ui.theme.chipShape
 import dev.agentsoul.mobile.ui.theme.mix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** 胶囊上的一句话：有币种写钱，没有价目或混了币种写 token 数。 */
@@ -60,6 +62,8 @@ fun SpendCapsule(modifier: Modifier = Modifier, onClick: () -> Unit) {
             }
         }
         load()
+        // 引擎重开（换了数据根）：用量跟着数据根走，重读一次
+        launch { holder.generation.drop(1).collect { load() } }
         holder.events.events.collect { if (it is EngineEvent.TurnFinished) load() }
     }
     val p = Soul.palette
