@@ -424,9 +424,10 @@ pub struct SessionNotification {
 str_enum!(PermissionOptionKind { AllowOnce = "allow_once", AllowAlways = "allow_always", RejectOnce = "reject_once", RejectAlways = "reject_always" });
 
 impl PermissionOptionKind {
-    /// 手机上只给「允许一次 / 拒绝」：「总是允许」会改电脑端的策略，只能在电脑上点（调研报告 §6 规则 1）。
+    /// 手机上只给「允许一次 / 拒绝一次」：「总是允许」「总是拒绝」都会改电脑端的策略，只能在电脑上点，
+    /// 手机既不发送也不拿来代选（调研报告 §6 规则 1，UI-CONTRACT §1.18 E）。
     pub fn allowed_on_phone(&self) -> bool {
-        matches!(self, PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways)
+        matches!(self, PermissionOptionKind::AllowOnce | PermissionOptionKind::RejectOnce)
     }
 }
 
@@ -721,11 +722,12 @@ mod tests {
         let req: RequestPermissionRequest = serde_json::from_value(json!({
             "sessionId": "s1",
             "toolCall": {"toolCallId": "c1", "title": "读账本", "kind": "read", "status": "pending"},
-            "options": [{"optionId": "allow", "name": "允许一次", "kind": "allow_once"}, {"optionId": "always", "name": "总是允许", "kind": "allow_always"}],
+            "options": [{"optionId": "allow", "name": "允许一次", "kind": "allow_once"}, {"optionId": "always", "name": "总是允许", "kind": "allow_always"},
+                        {"optionId": "never", "name": "总是拒绝", "kind": "reject_always"}],
             "_meta": {"dev.agentsoul/level": "L1"}
         }))
         .unwrap();
-        assert_eq!(req.options.iter().filter(|o| o.kind.allowed_on_phone()).count(), 1, "总是允许只能在电脑上点");
+        assert_eq!(req.options.iter().filter(|o| o.kind.allowed_on_phone()).count(), 1, "总是允许、总是拒绝只能在电脑上点");
         let sel = RequestPermissionResponse { outcome: RequestPermissionOutcome::Selected { option_id: "allow".into(), meta: None }, meta: None };
         assert_eq!(serde_json::to_value(&sel).unwrap(), json!({"outcome": {"outcome": "selected", "optionId": "allow"}}));
         let can = RequestPermissionResponse { outcome: RequestPermissionOutcome::Cancelled, meta: None };

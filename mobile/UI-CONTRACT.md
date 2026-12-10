@@ -19,7 +19,7 @@
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
-  FFI 18 起 `SoulEngine` 共 129 个（再加 §1.18 的 13 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -888,6 +888,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | `remoteConnect(target: LinkTarget, observer: RemoteObserver, auth: RemoteAuth? = null): RemoteInfo` | 挂起 | 抛 | 连上并握手（`initialize`，协议 v1）。已连着或正在连的，先断开旧的，旧观察者之后不再收到回调。成功后引擎负责断线重连，见 F 节。`auth` 见下，不填用默认 |
 | `remoteDisconnect()` | 同步 | — | 断开，并停掉自动重连。幂等。电脑上在跑的回合照常跑完，下次连上后用 `remoteLoad` 看结果 |
 | `remoteStatus(): RemoteStatus` | 同步 | — | 当前连接状态，不联网 |
+| `remoteForget()` | 同步 | — | 忘掉记下的远程地址：`config/link.json` 里的地址、`pin`、`auth` 三项。连着的先断开。幂等，不抛错。不动配对、设备凭证，也不动 `remoteSetToken` 存的凭证；整体只读时只清内存里的，什么都不写。`linkUnpair` 照旧会连同清掉 |
 | `remoteSetToken(token: String?)` | 同步 | 抛 | 存一个 ACP 专用凭证，给 `auth.source = "acp-token"` 用；传 null 清掉。明文只经过这一次调用，同 `setApiKey`。整体只读时报 `ReadOnly` |
 
 - `LinkTarget` 加两个字段：
@@ -943,7 +944,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | 方法 | 同步/挂起 | 抛 | 说明 |
 |---|---|---|---|
 | `remoteSessions(cursor: String? = null): RemoteSessionPage` | 挂起 | 抛 | 电脑上的会话（`session/list`），一页多少由电脑端定。对方没声明 `list` 时报 `Gate(ACP_UNSUPPORTED)` |
-| `remoteNewSession(cwd: String? = null): RemoteSessionInfo` | 挂起 | 抛 | 开新会话（`session/new`），它也就成了「当前会话」（见 F 节）。`cwd` 不填时用对方握手时给的 `_meta["dev.agentsoul/defaultCwd"]`；对方也没给的话，报 `Invalid(REMOTE_CWD_REQUIRED, cwd)`，界面可以拿 `remoteSessions` 里某个会话的 `cwd` 来填 |
+| `remoteNewSession(cwd: String? = null): RemoteSessionInfo` | 挂起 | 抛 | 开新会话（`session/new`），它也就成了「当前会话」（见 F 节）。`cwd` 不填时用对方握手时在扩展声明里给的 `agentCapabilities._meta["dev.agentsoul/ext"].defaultCwd`；对方也没给的话，报 `Invalid(REMOTE_CWD_REQUIRED, cwd)`，界面可以拿 `remoteSessions` 里某个会话的 `cwd` 来填 |
 | `remoteLoad(sessionId: String, afterSeq: ULong? = null): RemoteLoadResult` | 挂起 | 抛 | 载入历史（`session/load`），它也就成了「当前会话」。回放的历史先经 `onItem` 到达，全部到齐后才返回。见下 |
 
 - `RemoteSessionPage { items: List<RemoteSessionInfo>, nextCursor: String? }`。
@@ -1124,6 +1125,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | 还没配对 / 凭证没有或解不开 | `NotConfigured` / `Gate` | `LINK_NOT_PAIRED` / `LINK_UNPAIRED`（同 §1.13） |
 | 升级请求被拒：401 | `Gate` | `LINK_UNPAIRED`，`linkStatus().needsRepair` 随之变成 `true` |
 | 升级请求被拒：404（电脑端没开 ACP 端点） | `NotConfigured` | `REMOTE_NOT_AVAILABLE` |
+| 升级请求被拒：403 | `Gate` | `LINK_FORBIDDEN` |
 | 升级请求被拒：421 | `Gate` | `LINK_HOST_REJECTED` |
 | 升级请求被拒：其他非 101 | `Http(status)` | |
 | 证书不对、钉子对不上 | `Tls` | |
@@ -1154,7 +1156,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 401 不带 JSON 的 `code`：照样按状态码报 `LINK_UNPAIRED`；
   - 不给审批等级：`RemotePermission.level` 为 null，照常显示。
 - **要电脑端 ACP 适配器配合的**（主会话转给适配器的开发者；假 agent 都照做了）：
-  1. 握手结果的 `_meta` 声明 `dev.agentsoul/ext`，并给出 `dev.agentsoul/defaultCwd`；
+  1. 握手结果的 `agentCapabilities._meta` 声明 `dev.agentsoul/ext`，并在里面给出 `defaultCwd`（`{"version": 1, "methods": [...], "notifications": [...], "defaultCwd": "..."}`）；
   2. 回放的每一片带 `_meta["dev.agentsoul/seq"]`，`session/load` 认 `_meta["dev.agentsoul/afterSeq"]`；
   3. 手机发起的回合，回放用户消息时，至少第一个分片的 `_meta` 带回 `dev.agentsoul/requestId`；
   4. **连接断了不等于用户答了 `cancelled`**：审批挂起，换新的 JSON-RPC id 发给重连上来的客户端，超时再按拒绝；回合和连接解耦，断线不清掉回合（传输 RFD 说断开时清理关联会话，照字面实现会把回合一起清掉）；

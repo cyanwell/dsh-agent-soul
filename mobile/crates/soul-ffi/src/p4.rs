@@ -381,6 +381,10 @@ impl SoulEngine {
     /// App 回到前台 / 退到后台（自主判定：前台时人在场）。
     pub fn set_app_visible(&self, visible: bool) {
         self.inner.visible.store(visible, std::sync::atomic::Ordering::SeqCst);
+        // 远程灵魂（FFI 18）：切后台一阵子就断开，回前台重连（K1）
+        if !self.inner.is_closed() {
+            self.inner.remote.set_visible(visible, self.inner.rt());
+        }
     }
 
     /// 用户在这个会话里有动作（自主判定「用户在不在」的唯一依据）。

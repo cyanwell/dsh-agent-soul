@@ -96,6 +96,8 @@ pub(crate) struct Inner {
     pub(crate) last_doctor: Mutex<Option<(String, CheckCounts)>>,
     /// 连接电脑的运行态（FFI 13，只在内存里）。
     pub(crate) link_rt: Mutex<crate::link::LinkRuntime>,
+    /// 远程灵魂（FFI 18，只在内存里）。
+    pub(crate) remote: Arc<crate::remote::RemoteRuntime>,
     /// 心跳串行：冷启动、回到前台、WorkManager 可能同时触发，state.json 只能有一个写者。
     pub(crate) heartbeat_lock: tokio::sync::Mutex<()>,
     /// 记忆同步（FFI 15）：同一时刻只跑一次预演或执行。
@@ -222,6 +224,8 @@ impl Inner {
         }
         let deadline = Instant::now() + timeout;
         log::info!("引擎关闭：时限 {} 毫秒", timeout.as_millis());
+        // 远程灵魂（FFI 18）：断开，之后不再回调；电脑上的回合照常跑完
+        self.remote.shutdown();
 
         // ② 取消
         let cores: Vec<Arc<TurnCore>> = lock(&self.turns).values().cloned().collect();
@@ -543,6 +547,7 @@ impl SoulEngine {
             manual_compactions: AtomicU64::new(0),
             last_doctor: Mutex::new(None),
             link_rt: Mutex::new(crate::link::LinkRuntime::default()),
+            remote: Arc::new(crate::remote::RemoteRuntime::default()),
             heartbeat_lock: tokio::sync::Mutex::new(()),
             memsync_run: Arc::new(tokio::sync::Mutex::new(())),
             memsync_file: Mutex::new(()),

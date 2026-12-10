@@ -190,7 +190,7 @@ fn memsync_pull_push_resume_origin_and_labels() {
     assert_eq!(srv.count(), 0);
 
     // —— 配对（同 p8），密钥柜里放一个 key ——
-    let lan = LinkTarget { kind: LinkKind::Lan, address: addr.clone() };
+    let lan = LinkTarget { kind: LinkKind::Lan, address: addr.clone(), url: None, pin: None };
     assert!(rt.block_on(engine.link_pair(lan, "123456".into())).unwrap().paired);
     engine.set_api_key("deepseek".into(), KEY.into()).unwrap();
     // 手机自己的几行：seed 的 container（过滤）和 fact，再加一条 fact、一条群里的（过滤）
@@ -352,7 +352,7 @@ fn memsync_empty_peer_is_not_an_epoch() {
     let dir = tempfile::tempdir().unwrap();
     let root = data_root(dir.path());
     let (engine, _e) = open(dir.path(), true);
-    let lan = LinkTarget { kind: LinkKind::Lan, address: format!("127.0.0.1:{}", srv.port) };
+    let lan = LinkTarget { kind: LinkKind::Lan, address: format!("127.0.0.1:{}", srv.port), url: None, pin: None };
     rt.block_on(engine.link_pair(lan, "123456".into())).unwrap();
     engine.set_memory_sync_mode(MemorySyncMode::Pull).unwrap();
     let id = "d".repeat(32);
@@ -393,7 +393,7 @@ fn memsync_restored_peer_same_instance() {
     let dir = tempfile::tempdir().unwrap();
     let root = data_root(dir.path());
     let (engine, _e) = open(dir.path(), true);
-    let lan = LinkTarget { kind: LinkKind::Lan, address: format!("127.0.0.1:{}", srv.port) };
+    let lan = LinkTarget { kind: LinkKind::Lan, address: format!("127.0.0.1:{}", srv.port), url: None, pin: None };
     rt.block_on(engine.link_pair(lan, "123456".into())).unwrap();
     engine.set_memory_sync_mode(MemorySyncMode::Pull).unwrap();
     let r = rt.block_on(engine.memory_sync_run(5)).unwrap();

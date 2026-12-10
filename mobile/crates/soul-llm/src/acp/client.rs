@@ -35,7 +35,7 @@ use super::transport::{AcpStream, StreamStatus, TransportError};
 use super::types::{
     AgentCapabilities, CloseSessionRequest, EmptyResponse, ResumeSessionRequest, ResumeSessionResponse, SetSessionModeRequest,
     CancelRequestNotification, CompleteElicitationNotification, CreateElicitationRequest, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION, PermissionOptionKind, PromptRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION, PromptRequest,
     PromptResponse, RequestPermissionRequest, SessionNotification, method,
 };
 
@@ -360,11 +360,12 @@ impl PermissionRequest {
     pub fn level(&self) -> Option<&str> {
         self.request.meta.as_ref()?.get(ext::meta::LEVEL)?.as_str()
     }
-    /// 选一个选项。返回 false 表示没送出去：选项不存在；是「总是允许」（会改电脑端的策略，只能在电脑上点）；
-    /// 或者这个请求已经答过了（回合取消、对方撤回）。没送出去的句柄照常在 Drop 时按 cancelled 答。
+    /// 选一个选项。返回 false 表示没送出去：选项不存在；是「总是允许」「总是拒绝」或不认识的种类（会改电脑端的策略，
+    /// 只能在电脑上点，见 [`PermissionOptionKind::allowed_on_phone`]）；或者这个请求已经答过了（回合取消、对方撤回）。
+    /// 没送出去的句柄照常在 Drop 时按 cancelled 答。
     pub fn select(mut self, option_id: &str) -> bool {
         let Some(opt) = self.request.options.iter().find(|o| o.option_id == option_id) else { return false };
-        if opt.kind == PermissionOptionKind::AllowAlways {
+        if !opt.kind.allowed_on_phone() {
             return false;
         }
         self.responder.answer(Ok(json!({"outcome": {"outcome": "selected", "optionId": option_id}})))

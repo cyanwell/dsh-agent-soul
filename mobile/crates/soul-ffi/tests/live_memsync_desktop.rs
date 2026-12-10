@@ -41,7 +41,7 @@ fn live_memsync_roundtrip_with_real_desktop() {
     println!("手机实例：{}", engine.memory_sync_status().instance_id);
 
     // 配对 + 手机自己的两条（一条群里说的，不该推）
-    let st = rt.block_on(engine.link_pair(LinkTarget { kind: LinkKind::Lan, address: addr }, code)).expect("配对");
+    let st = rt.block_on(engine.link_pair(LinkTarget { kind: LinkKind::Lan, address: addr, url: None, pin: None }, code)).expect("配对");
     assert!(st.paired);
     let tag = format!("{:x}", std::process::id());
     engine.ledger_append(draft(&format!("手机联调记下：明天带伞 #{tag}"), None)).unwrap();
