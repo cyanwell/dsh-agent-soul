@@ -1,0 +1,38 @@
+// 工程级构建配置。默认按 OpenHarmony SDK 5.0（API 12）编：runtimeOS 为 OpenHarmony，SDK 版本写整数 12。
+// 用 HarmonyOS SDK（DevEco Studio）编时，改成 "runtimeOS": "HarmonyOS"、"compatibleSdkVersion": "5.0.0(12)"，见 README.md。
+// 签名：真机 / 模拟器安装需要华为开发者账号签名，signingConfigs 由使用者在 DevEco Studio 里生成，不提交。
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "compileSdkVersion": 12,
+        "compatibleSdkVersion": 12,
+        "runtimeOS": "OpenHarmony"
+      }
+    ],
+    "buildModeSet": [
+      {
+        "name": "debug"
+      },
+      {
+        "name": "release"
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": [
+            "default"
+          ]
+        }
+      ]
+    }
+  ]
+}

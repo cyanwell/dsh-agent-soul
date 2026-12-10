@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "AgentSoul 主模块：界面只依赖 ets/engine/EngineApi.ets",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {}
+}
