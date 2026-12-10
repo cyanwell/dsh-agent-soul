@@ -437,9 +437,20 @@ private fun statusColor(s: ToolStatus, p: SoulPalette): Color = when (s) {
 
 /** 工具组：默认折叠，标题「执行耗时 · N 次工具调用」，展开后逐行；每行可再展开看入参和摘要（电脑端 tool_group.rs）。 */
 @Composable
-fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modifier, onFullText: ((ULong) -> Unit)? = null) {
+fun ToolGroup(
+    key: String,
+    calls: List<ToolCallView>,
+    modifier: Modifier = Modifier,
+    onFullText: ((ULong) -> Unit)? = null,
+    /** 外面管展开状态时传（对话页：回合收尾换 key 后接着展开）；不传就自己记。 */
+    open: Boolean? = null,
+    onOpenChange: ((Boolean) -> Unit)? = null,
+) {
     val p = Soul.palette
-    var open by rememberSaveable(key) { mutableStateOf(false) }
+    var ownOpen by rememberSaveable(key) { mutableStateOf(false) }
+    val cb = onOpenChange
+    val isOpen = if (open != null && cb != null) open else ownOpen
+    val setOpen: (Boolean) -> Unit = { v -> if (open != null && cb != null) cb(v) else ownOpen = v }
     val running = calls.any { it.status == ToolStatus.Running }
     val errs = calls.any { it.status == ToolStatus.Err || it.status == ToolStatus.Denied }
     val color = when {
@@ -448,7 +459,7 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
         running -> p.warn
         else -> p.ok
     }
-    val rot by animateFloatAsState(if (open) 90f else 0f, soulSpec(SoulSpring.SnappyTab), label = "chev")
+    val rot by animateFloatAsState(if (isOpen) 90f else 0f, soulSpec(SoulSpring.SnappyTab), label = "chev")
     val pulse by motionPulse(5f)
     Row(
         modifier
@@ -460,7 +471,7 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
     ) {
         Column(Modifier.weight(1f)) {
             Row(
-                Modifier.fillMaxWidth().clickable { open = !open }.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp).testTag("tool_group_toggle"),
+                Modifier.fillMaxWidth().clickable { setOpen(!isOpen) }.padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 8.dp).testTag("tool_group_toggle"),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -475,7 +486,7 @@ fun ToolGroup(key: String, calls: List<ToolCallView>, modifier: Modifier = Modif
             }
             val motion = Soul.motion
             AnimatedVisibility(
-                visible = open,
+                visible = isOpen,
                 enter = expandVertically(motionTween(motion, 160)) + fadeIn(motionTween(motion, 160)),
                 exit = shrinkVertically(motionTween(motion, 160)) + fadeOut(motionTween(motion, 120)),
             ) {
