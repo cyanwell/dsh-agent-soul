@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.agentsoul.mobile",
     "vendor": "agentsoul",
-    "versionCode": 2000,
-    "versionName": "0.2.0",
+    "versionCode": 3000,
+    "versionName": "0.3.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
