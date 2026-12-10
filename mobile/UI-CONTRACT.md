@@ -696,7 +696,8 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 #### C. 回合事件
 
 - `TurnObserver` 新增 `onMemoryRecall(turnId: String, recall: MemoryRecall)`：主动想起把一条记忆放进包尾时推一次，在 `onFinished` 之前。
-  - `MemoryRecall { ptr, snippet（≤200 字）, score: Double, surface: EchoSurface, origin: String? }`。
+  - `MemoryRecall { ptr, snippet（≤200 字）, score: Double, surface: EchoSurface, origin: String?, sessionId: String?, sessionTitle: String?, t: String? }`：`sessionId`、`sessionTitle` 在命中会话帧时给；`t` 是本地时区 RFC 3339，书房条目为空。界面靠这些在对话页直接显示一条线索，点 `ptr` 用 `echoOpen` 打开。
+  - 「主动想起」是 P0（内核#R-27，作者确认电脑端默认会推），默认开启。每个用户回合最多推 1 次，只在第 1 步；自主回合不推。
   - `TurnEvent` 加变体 `MemoryRecall(turnId, recall)`。
 - `ToolEvent` 加 `batch: UInt = 0`：同一批并发执行的只读工具共用一个非零批次号；0 表示单独执行。
 - `ContextStats` 新加字段，都是可空，默认 null：
