@@ -7,9 +7,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use soul_core::agent::{AgentLoop, ContextSample, SystemPrompt};
 use soul_core::capability::TicketGate;
@@ -50,11 +50,16 @@ static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 pub(crate) struct Inner {
     pub(crate) config: EngineConfig,
     pub(crate) paths: Paths,
-    runtime: Option<tokio::runtime::Runtime>,
+    /// 引擎自己的 tokio 运行时。`shutdown`（FFI 17）要在 `&self` 上关掉它，所以放在锁里；平时经 `handle` 用。
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    handle: tokio::runtime::Handle,
     cipher: Arc<dyn SecretCipher>,
     pub(crate) events: Arc<dyn EngineEvents>,
     pub(crate) dispatcher: Dispatcher,
-    _lock: Option<fsx::SingleWriterLock>,
+    /// 单写锁。`shutdown` 返回前放掉（同一个数据根要能马上再打开），所以也放在锁里。
+    writer_lock: Mutex<Option<fsx::SingleWriterLock>>,
+    /// 已经 `shutdown`（FFI 17）：之后除 `shutdown` 以外、会报错的调用一律报 `Busy(ENGINE_CLOSED)`。
+    closed: AtomicBool,
     /// 整体只读（拿不到单写锁）。
     pub(crate) whole_read_only: Option<ReadOnlyState>,
     pub(crate) ledger: Arc<Mutex<Ledger>>,
@@ -100,12 +105,27 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    pub(crate) fn rt(&self) -> &tokio::runtime::Runtime {
-        self.runtime.as_ref().expect("引擎运行时已关闭")
+    /// 引擎运行时的句柄。`shutdown` 之后还能用（往已关的运行时上派任务会立即得到取消），不会 panic。
+    pub(crate) fn rt(&self) -> &tokio::runtime::Handle {
+        &self.handle
     }
 
-    /// 写配置前先看是不是整体只读（账本只读不影响配置）。
+    /// 已经 `shutdown` 了吗（FFI 17）。
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// 导出方法的入口检查（FFI 17）：`shutdown` 之后报 `Busy(ENGINE_CLOSED)`。
+    pub(crate) fn alive(&self) -> Result<(), SoulError> {
+        if self.is_closed() {
+            return Err(SoulError::busy("ENGINE_CLOSED", "引擎已经关闭：请改用重新打开的引擎"));
+        }
+        Ok(())
+    }
+
+    /// 写配置前先看是不是整体只读（账本只读不影响配置）；引擎关了也不许写。
     pub(crate) fn writable(&self) -> Result<(), SoulError> {
+        self.alive()?;
         match &self.whole_read_only {
             Some(w) => Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() }),
             None => Ok(()),
@@ -120,6 +140,7 @@ impl Inner {
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = Result<T, SoulError>> + Send + 'static,
     {
+        self.alive()?;
         let token = CancellationToken::new();
         let _guard = token.clone().drop_guard();
         let handle = self.rt().spawn(f(token));
@@ -167,13 +188,110 @@ fn ledger_read_only_state(ledger: &Ledger) -> Option<ReadOnlyState> {
 impl Drop for Inner {
     fn drop(&mut self) {
         // 不阻塞：可能在任意线程上被回收
-        if let Some(rt) = self.runtime.take() {
+        let rt = match self.runtime.get_mut() {
+            Ok(r) => r.take(),
+            Err(p) => p.into_inner().take(),
+        };
+        if let Some(rt) = rt {
             rt.shutdown_background();
         }
+        // 已经 shutdown 过：数据根那时就撤了，这个数据根可能已经被新引擎打开，不能再撤一次
+        if !*self.closed.get_mut()
+            && let Ok(mut open) = OPEN_ROOTS.lock()
+        {
+            let root = self.paths.root().to_path_buf();
+            open.retain(|p| p != &root);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Inner {
+    /// 关掉引擎（FFI 17 `shutdown`，UI-CONTRACT §1.17 H）。幂等；返回前放掉单写锁、撤掉已打开表，
+    /// 同一个数据根马上就能再打开。步骤：
+    /// ① 标记关闭（之后的调用报 `ENGINE_CLOSED`）；② 取消在跑的回合、自主回合；
+    /// ③ 在时限内等它们收尾（落中止帧、推 `on_finished`）；④ 冻结会话和账本的写入；
+    /// ⑤ 关运行时（剩下的后台任务在剩余时间里收尾，超时放下）；⑥ 超时还没收尾的回合直接推 `on_finished`（取消）；
+    /// ⑦ 派发线程把排队的回调发完再停；⑧ 放锁、撤表。
+    pub(crate) fn shutdown(&self, timeout: Duration) -> ShutdownReport {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return ShutdownReport::default();
+        }
+        let deadline = Instant::now() + timeout;
+        log::info!("引擎关闭：时限 {} 毫秒", timeout.as_millis());
+
+        // ② 取消
+        let cores: Vec<Arc<TurnCore>> = lock(&self.turns).values().cloned().collect();
+        for c in &cores {
+            c.cancel();
+        }
+        let s8: Vec<CancellationToken> = lock(&self.s8_busy).values().cloned().collect();
+        for t in &s8 {
+            t.cancel();
+        }
+        let cancelled = (cores.len() + s8.len()) as u32;
+
+        // ③ 等收尾：回合会落中止帧、推 on_finished，再把自己从表里移走。
+        // 手动换气不等：它卡在模型请求上可能要几十秒，第 ⑤ 步关运行时会在下一个等待点把它放下（写盘都是原子替换）
+        let idle = || lock(&self.turns).is_empty() && lock(&self.s8_busy).is_empty();
+        while !idle() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut forced = !idle();
+
+        // ④ 冻结写入：之后漏网的后台写都会失败，不会和新打开的引擎抢着写
+        self.sessions.set_read_only(true);
+        self.archive.set_read_only(true);
+        {
+            let mut l = self.ledger();
+            if l.read_only().is_none() {
+                l.set_read_only("引擎已关闭");
+            }
+        }
+
+        // ⑤ 关运行时。在运行时自己的线程上不能阻塞等待，只能放到后台关
+        if let Some(rt) = lock(&self.runtime).take() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                let t0 = Instant::now();
+                rt.shutdown_timeout(left);
+                // shutdown_timeout 不告诉我们有没有超时：用满了剩余时间就当作强行放下
+                if !left.is_zero() && t0.elapsed() >= left {
+                    forced = true;
+                }
+            }
+        }
+
+        // ⑥ 兜底：超时还没收尾的回合，直接推 on_finished（取消），界面不会一直转圈
+        for c in &cores {
+            if !c.is_finished() {
+                c.finish(TurnOutcome::Cancelled, 0, Some(ErrorView { code: "ENGINE_CLOSED".into(), detail: "引擎关闭时回合还没收尾，已放下".into() }));
+                forced = true;
+            }
+        }
+        lock(&self.turns).clear();
+
+        // ⑦ 派发线程：排队的回调（含上面的 on_finished）发完再停。在派发线程自己上调用时不能等自己
+        let on_dispatch = std::thread::current().name() == Some(crate::dispatch::THREAD_NAME);
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+        if !on_dispatch && !self.dispatcher.flush(left) {
+            forced = true;
+        }
+        self.dispatcher.stop();
+
+        // ⑧ 放单写锁、撤已打开表
+        lock(&self.writer_lock).take();
         if let Ok(mut open) = OPEN_ROOTS.lock() {
             let root = self.paths.root().to_path_buf();
             open.retain(|p| p != &root);
         }
+        log::info!("引擎已关闭：取消回合 {cancelled} 个{}", if forced { "，有任务超时被放下" } else { "" });
+        ShutdownReport { cancelled_turns: cancelled, forced }
     }
 }
 
@@ -360,6 +478,7 @@ impl SoulEngine {
             .thread_name("soul-rt")
             .enable_all()
             .build()?;
+        let handle = runtime.handle().clone();
         let dispatcher = Dispatcher::start()?;
 
         // P3：会话、工具、票据、回合循环（代数在每次打开时随机生成，进程被杀后旧票自然作废）
@@ -392,11 +511,13 @@ impl SoulEngine {
         let inner = Inner {
             config,
             paths,
-            runtime: Some(runtime),
+            runtime: Mutex::new(Some(runtime)),
+            handle,
             cipher,
             events,
             dispatcher,
-            _lock: lock,
+            writer_lock: Mutex::new(lock),
+            closed: AtomicBool::new(false),
             whole_read_only,
             ledger,
             bootstrap,
@@ -437,6 +558,14 @@ impl SoulEngine {
 
         guard.armed = false;
         Ok(Arc::new(Self { inner: Arc::new(inner) }))
+    }
+
+    /// 可靠地关掉引擎（FFI 17，UI-CONTRACT §1.17 H）：方舟还原后 `restartRequired = true`，App 靠它关掉再重开。
+    /// 幂等；同步，最多阻塞 `timeout_ms` 再加一点；返回时单写锁已放、数据根已撤，同一个数据根可以马上再打开。
+    /// 不要在主线程、也不要在回调里调用。
+    #[uniffi::method(default(timeout_ms = 3000))]
+    pub fn shutdown(&self, timeout_ms: u32) -> ShutdownReport {
+        self.inner.shutdown(Duration::from_millis(u64::from(timeout_ms)))
     }
 
     /// 版本与「实际在用的实现」（SANDBOX 判据：验身份）。
@@ -487,42 +616,49 @@ impl SoulEngine {
 
     /// 保存自定义供应商（预设不能用它改）。带了 key 就加密存进 Keystore，明文随即丢掉。
     pub fn save_provider(&self, input: ProviderInput) -> Result<ProviderView, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.save_provider(input)
     }
 
     /// 删除自定义供应商，连同它的密钥。
     pub fn remove_provider(&self, provider: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.remove_provider(&provider)
     }
 
     /// 给供应商存 key（预设或自定义）。明文只在这次调用里经过。
     pub fn set_api_key(&self, provider: String, api_key: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         let api_key = Zeroizing::new(api_key);
         self.inner.writable()?;
         self.inner.llm.set_api_key(&provider, api_key)
     }
 
     pub fn clear_api_key(&self, provider: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.clear_api_key(&provider)
     }
 
     /// 选定默认供应商和模型（P2 新增）。没配好就返回 `PROVIDER_UNCONFIGURED`，不做空切换。
     pub fn select_model(&self, selection: ModelSelection) -> Result<LlmReadiness, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.select_model(selection)
     }
 
     /// 探测端点上有哪些模型（最多 500 个）。参数不对是错误，连不上之类在结果里报。
     pub async fn probe_models(&self, input: ProbeInput) -> Result<ProbeResult, SoulError> {
+        self.inner.alive()?;
         let llm = self.inner.llm.clone();
         self.inner.run_cancellable(move |cancel| async move { llm.probe(input, &cancel).await }).await
     }
 
     /// 测试连接：发一条很短的消息，不重试。失败按 `SoulError` 报，网络失败分发出前、发出后。
     pub async fn test_provider(&self, provider: String) -> Result<ProviderCheck, SoulError> {
+        self.inner.alive()?;
         let llm = self.inner.llm.clone();
         self.inner.run_cancellable(move |cancel| async move { llm.test(&provider, &cancel).await }).await
     }
@@ -534,6 +670,7 @@ impl SoulEngine {
     /// 按 `afterRow` 往后翻。带了 `entryType` / `keyword`（FFI 17）就只给符合条件的行：`afterRow` 仍是账本行号，
     /// `limit` 按符合条件的行数算，`hasMore` 是最后一条之后还有没有符合条件的；`total` 照旧是整本账的行数，不受筛选影响。
     pub fn ledger_page(&self, query: LedgerQuery) -> Result<LedgerPage, SoulError> {
+        self.inner.alive()?;
         let limit = query.limit.clamp(1, LEDGER_PAGE_MAX) as usize;
         let ledger = self.inner.ledger();
         let filter = soul_core::ledger::LedgerFilter::new(query.entry_type.as_deref(), query.keyword.as_deref());
@@ -549,6 +686,7 @@ impl SoulEngine {
 
     /// 界面上写一条账本：算用户本人的操作，promise 的人签由这里置位（§5.1）。
     pub fn ledger_append(&self, draft: LedgerDraft) -> Result<LedgerEntryView, SoulError> {
+        self.inner.alive()?;
         if let Some(w) = &self.inner.whole_read_only {
             return Err(SoulError::ReadOnly { code: w.code.clone(), detail: w.reason.clone() });
         }
@@ -638,12 +776,14 @@ impl SoulEngine {
     // —— 以下为调试接口：只有 debug_tools=true 才能用 ——
 
     pub fn debug_ping(&self) -> Result<String, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_ping")?;
         Ok(format!("pong：soul-ffi {}，数据根已就绪", soul_core::VERSION))
     }
 
     /// 在引擎自己的 tokio 运行时上睡一会儿再返回，验证 Kotlin 的 suspend 调用。
     pub async fn debug_ping_async(&self, delay_ms: u64) -> Result<String, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_ping_async")?;
         let handle = self.inner.rt().spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -655,6 +795,7 @@ impl SoulEngine {
 
     /// 演示回合：逐字推出 DEMO_TEXT，可取消。
     pub fn debug_demo_turn(&self, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_demo_turn")?;
         let n = self.inner.turn_counter.fetch_add(1, Ordering::Relaxed);
         let turn_id = format!("t_demo_{n}");
@@ -693,6 +834,7 @@ impl SoulEngine {
 
     /// Rust 调 Kotlin 的 SecretCipher 加密再解密，验证外部 trait 往返；同时确认密文里没有明文。
     pub fn debug_cipher_roundtrip(&self, text: String) -> Result<bool, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_cipher_roundtrip")?;
         let plain = text.as_bytes().to_vec();
         let sealed = self.inner.cipher.encrypt(CIPHER_ALIAS.into(), plain.clone())?;
@@ -705,12 +847,14 @@ impl SoulEngine {
 
     /// 不联网的 TLS 自检：ring 能用、webpki-roots 载得进、HTTPS 客户端建得起来。
     pub fn debug_tls_selftest(&self) -> Result<String, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_tls_selftest")?;
         soul_llm::tls_selftest().map(|r| r.summary()).map_err(|e| SoulError::Tls { detail: e.to_string() })
     }
 
     /// 按调试码返回对应的错误，验证 SoulError → Kotlin 异常的映射。
     pub fn debug_fail(&self, code: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_fail")?;
         Err(match code.as_str() {
             "READONLY" => SoulError::ReadOnly { code: "SOUL_READONLY".into(), detail: "调试：整体只读".into() },
@@ -735,12 +879,14 @@ impl SoulEngine {
 
     /// 故意 panic：验证 UniFFI 会把它变成 Kotlin 的 InternalException，进程不崩。
     pub fn debug_panic(&self) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_panic")?;
         panic!("debug_panic：故意触发，用来验证 panic 会变成 Kotlin 的 InternalException，进程不崩");
     }
 
     /// 压力写入：连续写 `count` 条 fact（kill-test 用）。返回实际写成的条数。
     pub fn debug_stress_ledger(&self, count: u32) -> Result<u32, SoulError> {
+        self.inner.alive()?;
         self.require_debug("debug_stress_ledger")?;
         let mut written = 0;
         for i in 0..count {

@@ -81,6 +81,7 @@ impl SoulEngine {
     /// Rust 里方法另起名字、用 `name` 改回 `export_bundle`，好让 Rust 侧原来的 `export_bundle()` 也不用改（见下面）。
     #[uniffi::method(name = "export_bundle", default(label = None))]
     pub async fn export_bundle_labeled(&self, label: Option<String>) -> Result<ExportReport, SoulError> {
+        self.inner.alive()?;
         let label = match label.as_deref().map(str::trim) {
             None | Some("") => None,
             Some(l) if l.chars().count() > EXPORT_LABEL_MAX_CHARS || l.chars().any(char::is_control) => {
@@ -121,6 +122,7 @@ impl SoulEngine {
 #[uniffi::export]
 impl SoulEngine {
     pub fn archive_session(&self, session_id: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         while_idle(&self.inner, &session_id, || {
             move_session(&self.inner.sessions, &self.inner.archive, &session_id).map_err(|e| match e.kind() {
@@ -133,6 +135,7 @@ impl SoulEngine {
     }
 
     pub fn restore_session(&self, session_id: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         move_session(&self.inner.archive, &self.inner.sessions, &session_id).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => SoulError::NotFound { what: format!("归档里的会话 {session_id}") },
@@ -144,6 +147,7 @@ impl SoulEngine {
 
     /// 删除（活动区或归档区都行）。必须把会话 id 再确认一遍；回合进行中返回 Busy。
     pub fn delete_session(&self, session_id: String, confirm: DeleteConfirm) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         if confirm.session_id.trim() != session_id {
             return Err(SoulError::invalid("CONFIRM_MISMATCH", "confirm", "确认的会话 id 对不上，没有删除"));
@@ -166,6 +170,7 @@ impl SoulEngine {
 
     /// 首启向导做完：填自我层的占位符，记 `onboardingDone`，有账本名就记下展示名。
     pub fn complete_onboarding(&self, answers: OnboardingAnswers) -> Result<BootstrapReport, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let name = answers.assistant_name.trim();
         let call = answers.user_call.trim();

@@ -337,6 +337,7 @@ impl SoulEngine {
 
     /// 新建会话：会话头带这个会话自己的写入者身份 `actorUuid`。
     pub fn create_session(&self, title: Option<String>) -> Result<SessionSummary, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let m = self.inner.sessions.create(title.as_deref()).map_err(io_err)?;
         Ok(summary(&self.inner, m))
@@ -344,6 +345,7 @@ impl SoulEngine {
 
     /// 翻页：`before_seq` 之前（不含）的最后 `limit` 帧，按 seq 升序。只读索引和需要的帧，不碰图片原文。
     pub fn frames(&self, session_id: String, before_seq: Option<u64>, limit: u32) -> Result<FramePage, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
         };
@@ -380,6 +382,7 @@ impl SoulEngine {
 
     /// 按需取原图（聊天页缩略图和灯箱用）。
     pub fn frame_image(&self, session_id: String, seq: u64, index: u32) -> Result<FrameImage, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
         };
@@ -394,6 +397,7 @@ impl SoulEngine {
 
     /// 发一条消息、开一个回合。事件经 `observer` 推回（§5.2 的顺序保证）。
     pub fn start_turn(&self, session_id: String, input: UserInput, observer: Arc<dyn TurnObserver>) -> Result<Arc<TurnHandle>, SoulError> {
+        self.inner.alive()?;
         let text = input.text.trim().to_string();
         if text.is_empty() && input.images.is_empty() {
             return Err(SoulError::invalid("EMPTY", "text", "消息不能为空"));
@@ -430,6 +434,7 @@ impl SoulEngine {
 
     /// 按回合 id 取消（通知上的「停止」用：界面可能已经不在，手里没有句柄）。幂等；没有这个回合返回 NotFound。
     pub fn cancel_turn(&self, turn_id: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         match lock(&self.inner.turns).get(&turn_id) {
             Some(c) => {
                 c.cancel();
@@ -441,6 +446,7 @@ impl SoulEngine {
 
     /// 换上新的 observer（转屏、从通知点回来）：先补发当前状态，再把挂起的 ask_user / 审批原样补发。
     pub fn attach_observer(&self, turn_id: String, observer: Arc<dyn TurnObserver>) -> Result<(), SoulError> {
+        self.inner.alive()?;
         let core = lock(&self.inner.turns).get(&turn_id).cloned();
         match core {
             Some(c) => c.attach(observer),
@@ -455,6 +461,7 @@ impl SoulEngine {
 
     /// 用户选「续跑」或「放弃」。选续跑返回新的回合句柄（先挂一个空 observer，界面随后 `attach_observer`）。
     pub fn resolve_interrupted(&self, session_id: String, action: InterruptAction) -> Result<Option<Arc<TurnHandle>>, SoulError> {
+        self.inner.alive()?;
         let inner = &self.inner;
         inner.writable()?;
         if !inner.sessions.exists(&session_id) {

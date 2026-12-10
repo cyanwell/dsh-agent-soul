@@ -178,6 +178,7 @@ fn restore_blocking(inner: &Inner, path: &str, dry_run: bool) -> Result<ArkResto
 impl SoulEngine {
     /// 只读检查一个待还原的文件（导出包，或电脑端方舟的 `mo-ledger.jsonl`），一个字节都不写。
     pub async fn ark_verify(&self, path: String) -> Result<ArkVerifyReport, SoulError> {
+        self.inner.alive()?;
         let inner = self.inner.clone();
         let task = self
             .inner
@@ -192,6 +193,7 @@ impl SoulEngine {
     /// - `dry_run`：只校验、只统计，一个字节都不写（整体只读时也能用）。
     /// - 整体只读时（非预演）报 `ReadOnly`。
     pub async fn ark_restore(&self, path: String, dry_run: bool) -> Result<ArkRestoreReport, SoulError> {
+        self.inner.alive()?;
         if !dry_run {
             self.inner.writable()?;
         }

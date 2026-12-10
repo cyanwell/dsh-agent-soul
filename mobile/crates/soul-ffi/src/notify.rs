@@ -740,6 +740,7 @@ impl SoulEngine {
 
     /// 整份保存。有一项不合规就报那一项（`Invalid.field` 是点分字段名，如 `tts.api.baseUrl`），一项都不改。返回规整后的设置。
     pub fn set_notify_settings(&self, settings: NotifySettings) -> Result<NotifySettings, SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let clean = validate(&settings)?;
         save(&self.inner, &clean)?;
@@ -777,6 +778,7 @@ impl SoulEngine {
 
     /// 存语音接口的密钥（进密钥柜，不进 notify.json）。校验同 API Key：不许空白和控制字符、最长 1024。
     pub fn set_tts_key(&self, engine: TtsEngine, key: String) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let slot = slot_for(engine)?;
         let key = Zeroizing::new(key);
@@ -794,6 +796,7 @@ impl SoulEngine {
     }
 
     pub fn clear_tts_key(&self, engine: TtsEngine) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         self.inner.llm.vault.remove(slot_for(engine)?)
     }
@@ -821,6 +824,7 @@ impl SoulEngine {
     /// 用当前设置的在线引擎（breezeblue / api）合成一句，返回能直接播放的音频（WAV / MP3 / OGG / FLAC）。
     /// `Local` 引擎报 `NotConfigured(TTS_LOCAL)`：本机语音由 Kotlin 自己合成。设置页的「立即试听」也用它。
     pub async fn notify_synthesize(&self, text: String) -> Result<Vec<u8>, SoulError> {
+        self.inner.alive()?;
         let text = need_text(&text)?;
         let s = load(&self.inner);
         let key = match s.tts.engine {

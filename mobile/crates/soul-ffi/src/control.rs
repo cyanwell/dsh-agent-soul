@@ -188,6 +188,7 @@ impl SoulEngine {
     /// 返回的句柄先挂着空 observer，界面随后 `attach_observer`。
     #[uniffi::method(default(max_steps = None))]
     pub fn continue_turn(&self, session_id: String, max_steps: Option<u32>) -> Result<Arc<TurnHandle>, SoulError> {
+        self.inner.alive()?;
         let steps = check_max_steps(max_steps.unwrap_or(CONTINUE_STEPS))?;
         let sid = session_id.clone();
         let prelude: Prelude = Box::new(move |inner: &Inner| {
@@ -206,6 +207,7 @@ impl SoulEngine {
     /// 这个会话单独用的供应商、模型、思考强度；传 None 恢复跟随全局。下一步生效（回合中途换也行）。
     /// 供应商没 key（而且不是免 key 的）报 `NotConfigured(PROVIDER_UNCONFIGURED)`；思考强度不合法报 `Invalid`。
     pub fn set_session_model(&self, session_id: String, selection: Option<ModelSelection>) -> Result<(), SoulError> {
+        self.inner.alive()?;
         self.inner.writable()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
@@ -225,6 +227,7 @@ impl SoulEngine {
 
     /// 这个会话单独设的模型；None 表示跟随全局。
     pub fn session_model(&self, session_id: String) -> Result<Option<ModelSelection>, SoulError> {
+        self.inner.alive()?;
         let Some((store, _)) = crate::p5::store_for(&self.inner, &session_id) else {
             return Err(not_found(&session_id));
         };
@@ -233,6 +236,7 @@ impl SoulEngine {
 
     /// 现在开回合的话，系统提示会是什么样：拼法和回合里一样（`assemble`），只是没有历史。不发请求、不写盘。
     pub fn system_prompt_preview(&self, session_id: String) -> Result<PromptPreview, SoulError> {
+        self.inner.alive()?;
         let inner = &self.inner;
         if crate::p5::store_for(inner, &session_id).is_none() {
             return Err(not_found(&session_id));
