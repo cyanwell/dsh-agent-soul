@@ -22,6 +22,7 @@ import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnHandle
 import dev.agentsoul.mobile.engine.TurnSession
 import dev.agentsoul.mobile.engine.TurnUiState
+import dev.agentsoul.mobile.ui.providers.pickEffort
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -207,10 +208,14 @@ class ProbeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 思考强度和供应商页同一规则（A31）：不支持思考就不发；支持时沿用当前挡位，或用模型的默认挡。 */
     fun selectModel(provider: String, model: String) = run("选用模型") { engine ->
-        val r = engine.selectModel(ModelSelection(provider = provider.trim(), model = model, reasoningEffort = null))
+        val id = provider.trim()
+        val prof = runCatching { engine.modelProfile(id, model) }.getOrNull()
+        val effort = pickEffort(prof, engine.status().llm.reasoningEffort)
+        val r = engine.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = effort))
         refreshProviders(engine)
-        "当前：${r.provider} / ${r.model}" + if (r.ready) "，可以用" else "，还不能用：${r.reason}"
+        "当前：${r.provider} / ${r.model}" + (r.reasoningEffort?.let { " · 思考 $it" } ?: "") + if (r.ready) "，可以用" else "，还不能用：${r.reason}"
     }
 
     /** 调试用：删掉 Keystore 里的密钥（模拟换机、恢复出厂），再跑一次快检让引擎发现，界面应显示「需要重新输入」。 */
