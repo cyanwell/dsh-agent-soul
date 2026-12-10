@@ -22,6 +22,7 @@ import {
   phaseOf
 } from '../engine/EngineApi';
 import { getEngine } from '../engine/EngineHolder';
+import { beginTurnBackground, endTurnBackground } from '../common/BackgroundTurn';
 import { ChatItem, eventLabel, groupFrames, mergeTool, phaseLabel, shortTime } from '../common/Logic';
 import { forgetSession, renameSession, sessionTitle } from '../common/SessionTitles';
 import { Palette, paletteFor } from '../common/Theme';
@@ -258,6 +259,8 @@ export struct ChatView {
     this.liveTools = [];
     this.livePhase = phaseOf(PhaseKind.Queued, 0, '');
     this.liveOn = true;
+    // 回合进行中切到后台：申请短时任务把这一轮跑完，回合结束时归还
+    beginTurnBackground();
     this.runTurn(this.currentId, text);
   }
 
@@ -305,6 +308,7 @@ export struct ChatView {
   }
 
   async finishLive(): Promise<void> {
+    endTurnBackground();
     this.control = null;
     this.liveOn = false;
     this.askOn = false;

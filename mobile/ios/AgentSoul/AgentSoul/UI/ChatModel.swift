@@ -69,6 +69,8 @@ final class ChatModel: ObservableObject {
 
     private var control: TurnControl?
     private var started = false
+    /// 回合进行中切到后台时争取把这一轮跑完。
+    private let background = BackgroundTurnGuard()
 
     init(engine: EngineApi) {
         self.engine = engine
@@ -177,6 +179,7 @@ final class ChatModel: ObservableObject {
         input = ""
         error = nil
         live = LiveState(userText: text)
+        background.begin()
         Task { await runTurn(sessionId: sid, text: text) }
     }
 
@@ -192,6 +195,7 @@ final class ChatModel: ObservableObject {
             // 没开起来：原文还回输入框（不自动重发）
             if input.isEmpty { input = text }
         }
+        background.end()
         control = nil
         live = nil
         ask = nil
