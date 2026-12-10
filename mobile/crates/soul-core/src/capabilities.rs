@@ -22,6 +22,12 @@ pub struct Probe {
     pub foreground_service_ok: bool,
     /// WorkManager 周期心跳是否已排期。
     pub periodic_scheduled: bool,
+    /// 已经和电脑配对（`config/link.json` 有地址和类型）。
+    pub desktop_paired: bool,
+    /// 配对失效、要重新配对。
+    pub desktop_needs_repair: bool,
+    /// 记忆同步的模式（`config/memsync.json`）：`off` / `pull` / `push` / `both`。空串按 `off`。
+    pub memsync_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +111,25 @@ fn device_items(p: &Probe, platform: Platform) -> [Capability; 4] {
     ]
 }
 
+/// 手机端追加的「连接电脑」两项（内核#C-10）：和电脑配对、记忆同步。可用与否由配对状态和同步模式推出。
+fn link_items(p: &Probe) -> [Capability; 2] {
+    let link_why = || {
+        if p.desktop_needs_repair {
+            "配对失效了：重新配对一次（电脑那边换了令牌或者撤销了这台手机）".into()
+        } else {
+            "还没配对：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），再在手机上配对".into()
+        }
+    };
+    let linked = p.desktop_paired && !p.desktop_needs_repair;
+    let mode = if p.memsync_mode.is_empty() { "off" } else { p.memsync_mode.as_str() };
+    [
+        f("desktop-link", "连接电脑（局域网配对：看电脑上的会话、发消息过去）", "pairing", linked, link_why),
+        f("memory-sync", "记忆同步与独立（和电脑互相拉取 / 推送账本）", "pairing", linked && mode != "off", || {
+            if !linked { format!("先连接电脑：{}", link_why()) } else { "默认关闭：在 设置 → 连接电脑 → 记忆同步 中打开".into() }
+        }),
+    ]
+}
+
 /// 指定系统出清单（测试各系统的文字用）。
 pub fn report_for(p: &Probe, platform: Platform) -> Report {
     let no_llm = || p.llm_reason.clone().unwrap_or_else(|| "还没配好模型（到设置里填 Key，或选本机免 key 的服务）".into());
@@ -112,10 +137,10 @@ pub fn report_for(p: &Probe, platform: Platform) -> Report {
         f("echo", "ECHO 记忆检索（词面 / 原文回取）", "index", p.index_built, || "索引还没建（心跳 S2 会自动建）".into()),
         f("memory-graph", "ECHO 记忆图谱（联想检索）", "graph", false, || "P7：手机端还没做".into()),
         f("semantic-search", "本地语义向量检索", "local-model", false, || "P7：手机端还没做".into()),
-        f("huanqi", "换气系统（由 LoopGuard 实现：步数上限与死循环熔断）", "none", true, String::new),
+        f("huanqi", "换气系统（步数上限与死循环熔断、水位自动压缩与检查点、停滞检测、手动换气）", "none", true, String::new),
         f("persona", "人格层与自我层（SELF.md / 书房 / 账本）", "none", true, String::new),
         f("local-chat", "本地对话与代理回合", "llm", p.llm_ready, no_llm),
-        f("mobile-chat", "手机通道（局域网配对）", "host", false, || "需要桌面宿主：这就是手机本身".into()),
+        f("mobile-chat", "手机通道（局域网配对）", "host", false, || "这是电脑端给手机开的通道，手机自己不提供；手机这一侧见「连接电脑」（desktop-link）".into()),
         f("aurabot-native", "Aurabot Native（QQ 社交闭环）", "host", false, || "需要桌面宿主".into()),
         f("rust-kernel", "Rust 原生内核（agent-soul-kernel）", "host", false, || "需要桌面宿主（手机端整个核心就是 Rust，不另挂内核）".into()),
         f("hosts", "多平台宿主接入（DSH / Antigravity / Claude Code / Codex / OpenClaw）", "host", false, || "需要桌面宿主（仓库里永远标为可用，手机端改为不可用）".into()),
@@ -126,6 +151,7 @@ pub fn report_for(p: &Probe, platform: Platform) -> Report {
     ];
     // 手机端追加
     items.extend(device_items(p, platform));
+    items.extend(link_items(p));
     Report { items, llm_ready: p.llm_ready, keyless: p.keyless, key_source: p.key_source.clone(), provider: p.provider.clone(), model: p.model.clone() }
 }
 
@@ -161,11 +187,11 @@ mod tests {
     fn why_from_probe() {
         let mut p = Probe { index_built: false, llm_ready: false, llm_reason: Some("还没有填 API Key".into()), ..Default::default() };
         let r = report(&p);
-        assert_eq!(r.items.len(), 16, "仓库 12 个 + 手机端 4 个");
+        assert_eq!(r.items.len(), 18, "仓库 12 个 + 手机端 6 个（设备 4 个、连接电脑 2 个）");
         let mut ids: Vec<&str> = r.items.iter().map(|c| c.id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 16);
+        assert_eq!(ids.len(), 18);
         assert_eq!(get(&r, "local-chat").why.as_deref(), Some("还没有填 API Key"), "原因来自探测，不是写死的");
         assert!(!get(&r, "echo").available && get(&r, "echo").why.is_some());
         assert!(get(&r, "persona").available && get(&r, "persona").why.is_none());
@@ -187,5 +213,28 @@ mod tests {
         for c in &r.items {
             assert_eq!(c.available, c.why.is_none(), "{}：可用时 why 为空，不可用时必须说原因", c.id);
         }
+    }
+
+    /// 连接电脑、记忆同步两项（内核#C-10）：没配对、配对失效、同步关着、同步开着，各自给对原因。
+    #[test]
+    fn link_items_follow_pairing_and_mode() {
+        let st = |paired: bool, repair: bool, mode: &str| {
+            let r = report(&Probe { desktop_paired: paired, desktop_needs_repair: repair, memsync_mode: mode.into(), ..Default::default() });
+            (get(&r, "desktop-link").clone(), get(&r, "memory-sync").clone())
+        };
+        let (l, m) = st(false, false, "");
+        assert!(!l.available && l.why.as_deref().unwrap().contains("/pairing"));
+        assert!(!m.available && m.why.as_deref().unwrap().starts_with("先连接电脑"));
+        let (l, m) = st(true, true, "both");
+        assert!(!l.available && l.why.as_deref().unwrap().contains("重新配对") && !m.available);
+        let (l, m) = st(true, false, "off");
+        assert!(l.available && l.why.is_none());
+        assert!(!m.available && m.why.as_deref().unwrap().contains("默认关闭"));
+        let (_, m) = st(true, false, "pull");
+        assert!(m.available && m.why.is_none());
+        // 说明不再是过时的那两句
+        let r = report(&Probe::default());
+        assert!(get(&r, "huanqi").name.contains("压缩") && !get(&r, "huanqi").name.contains("LoopGuard"));
+        assert!(get(&r, "mobile-chat").why.as_deref().unwrap().contains("desktop-link"));
     }
 }

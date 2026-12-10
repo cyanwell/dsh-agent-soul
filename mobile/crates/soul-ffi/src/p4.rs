@@ -338,12 +338,17 @@ impl SoulEngine {
 
 #[uniffi::export]
 impl SoulEngine {
-    /// 运行时能力清单（照仓库 12 个 id，手机端追加 4 个；可用与否全部由探测结果推出）。
+    /// 运行时能力清单（照仓库 12 个 id，手机端追加 6 个；可用与否全部由探测结果推出）。
     pub fn capabilities(&self) -> CapabilityReport {
         let inner = &self.inner;
         let r = inner.llm.readiness();
         let platform = *lock(&inner.platform);
+        // 连接电脑、记忆同步只读本地记录，不联网、不写盘
+        let link = self.link_status();
         let probe = capabilities::Probe {
+            desktop_paired: link.paired,
+            desktop_needs_repair: link.needs_repair,
+            memsync_mode: soul_core::memsync::load_state(&inner.paths).mode().to_string(),
             index_built: inner.paths.hub().join("index").join("meta.json").exists(),
             llm_ready: r.ready,
             llm_reason: r.reason.clone(),

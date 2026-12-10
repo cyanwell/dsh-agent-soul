@@ -62,7 +62,7 @@
 | `status(): EngineStatus` | 同步 | | 包含：只读状态、账本行数、当前主导、`onboardingDone`、`ledgerName`、`llm: LlmReadiness`、回合数、待处理中断数、收件箱未读数 |
 | `readOnlyState(): ReadOnlyState?` | 同步 | | 整体只读（`Whole`）优先，其次账本只读（`LedgerOnly`） |
 | `bootstrapReport(): BootstrapReport` | 同步 | | 首装报告 |
-| `capabilities(): CapabilityReport` | 同步 | | 能力清单，全部由探测推出，不可用时带原因 |
+| `capabilities(): CapabilityReport` | 同步 | | 能力清单，全部由探测推出，不可用时带原因。18 项：电脑端的 12 个 id，加手机端 6 项（keystore、notifications、background-turns、periodic-heartbeat、desktop-link、memory-sync，后两项按配对状态和同步模式推出）。界面按 id 取，遇到不认识的 id 照样显示名字和原因 |
 | `setAppVisible(visible)` | 同步 | | 前后台切换，由 `AgentSoulApp` 调 |
 | `noteUserActivity(sessionId)` | 同步 | | 用户在场信号（发消息时引擎自己会记） |
 | `reportPlatform(PlatformStatus)` | 同步 | | 通知权限、前台服务、周期任务是否排上，由 `WorkScheduler` 调 |
