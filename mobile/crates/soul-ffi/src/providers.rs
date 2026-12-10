@@ -248,6 +248,8 @@ fn usage_view(u: Option<soul_llm::usage::Usage>) -> UsageView {
         cached_tokens: u.cache_read_tokens,
         reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
         calls: 1,
+        cache_write_tokens: u.cache_write_tokens,
+        cache_miss_tokens: u.cache_miss_tokens.unwrap_or(0),
     }
 }
 

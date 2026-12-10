@@ -217,6 +217,8 @@ impl SoulEngine {
         inner.refresh_persona();
 
         let (agent, turns, samples, cache) = (inner.agent.clone(), inner.turns.clone(), inner.samples.clone(), inner.pending_cache.clone());
+        // 用量记账（FFI 17）：这个回合里发出的模型请求都记在这个会话、回合、发起方名下
+        let req_ctx = crate::usage::RequestCtx::new(inner, sid, &turn_id, origin_view);
         let task = core.clone();
         let sid = sid.to_string();
         inner.rt().spawn(async move {
@@ -230,7 +232,7 @@ impl SoulEngine {
             });
             let io = FfiIo { core: task.clone() };
             let input = TurnInput { session_id: sid.clone(), user_text: text, images, origin, runtime_context: None, cancel_is_abandon: true };
-            let result = AssertUnwindSafe(agent.run(input, &io, &task.cancel)).catch_unwind().await;
+            let result = AssertUnwindSafe(crate::usage::scope(req_ctx, agent.run(input, &io, &task.cancel))).catch_unwind().await;
             let (outcome, error, steps) = match result {
                 Ok(r) => {
                     if let Some(s) = r.sample {

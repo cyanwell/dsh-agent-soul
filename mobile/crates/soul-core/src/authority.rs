@@ -50,6 +50,9 @@ pub const RULES: &[Rule] = &[
     // 记忆同步（FFI 15）：本机实例 ID（只写一次）与同步状态；都在 config/ 下，不进导出包
     r("config/instance.json", Authority, Some(Ops)),
     r("config/memsync.json", Authority, Some(Ops)),
+    // 用量与价格（FFI 17）：用户自定义价目（整表替换）；每次模型请求一行的用量记录（只追加，不含正文）
+    r("config/pricing.json", Authority, Some(Ops)),
+    r("hub/usage/requests-*.jsonl", Chronicle, Some(Vital)),
     // Ⅰ ECHO：账本、会话、热记忆、续接
     r("ledger/02-墨/seg-*.jsonl", Authority, Some(Echo)),
     r("ledger/02-墨/MANIFEST.json", Authority, Some(Echo)),

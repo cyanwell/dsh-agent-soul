@@ -38,6 +38,10 @@ pub struct LlmUsage {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
+    /// 缓存写入（FFI 17）。
+    pub cache_write_tokens: u64,
+    /// 缓存未命中（FFI 17，soul-llm 已按协议算好）。
+    pub cache_miss_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

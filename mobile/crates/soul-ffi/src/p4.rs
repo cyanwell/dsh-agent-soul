@@ -227,7 +227,7 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
         };
         // S3 可能刚重装配过 SELF：自主回合也用最新的自我层和账本名
         inner.refresh_persona();
-        let r = heartbeat::run_s8(
+        let s8 = heartbeat::run_s8(
             &inner.agent,
             &inner.ledger,
             &settings,
@@ -237,8 +237,9 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
             local_hour,
             deadline,
             cancel,
-        )
-        .await;
+        );
+        // 用量记账（FFI 17）：自主回合发出的模型请求记在目标会话名下，发起方 Autonomy
+        let r = crate::usage::scope(crate::usage::RequestCtx::autonomy(&inner, target.session_id.as_deref().unwrap_or_default()), s8).await;
         // 占用由 _busy 在离开作用域时放开（含 panic 展开），这里不再手动移除
         drop(_busy);
         lock(&inner.pending_cache).take();

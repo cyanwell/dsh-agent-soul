@@ -319,6 +319,8 @@ impl SoulEngine {
                 let llm = inner.agent.llm.clone();
                 let filler = soul_core::agent::backend::BackendFiller(llm.as_ref());
                 let work = soul_core::compact::compact_session(&inner.sessions, &session_id, &opts, use_model.then_some(&filler as &dyn soul_core::compact::CheckpointFiller), now_ms());
+                // 用量记账（FFI 17）：手动换气的模型填写不属于任何回合，回合 id 记空
+                let work = crate::usage::scope(crate::usage::RequestCtx::new(&inner, &session_id, "", crate::types::TurnOrigin::User), work);
                 tokio::select! {
                     r = work => {
                         let r = r.map(CompactReport::from).map_err(|e| SoulError::Io { detail: e.to_string() })?;
