@@ -28,6 +28,10 @@ final class AppModel: ObservableObject {
         if args.contains("-ui-testing") {
             return AppModel(engine: FakeEngine(onboarded: args.contains("-onboarded")), uiTesting: true)
         }
+        // 当单元测试的宿主（SoulCoreHostedTests）时不开真引擎：测试自己在临时目录里开引擎，宿主别去碰真数据目录
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return AppModel(engine: FakeEngine(onboarded: true), uiTesting: true)
+        }
         #if canImport(SoulCore)
         do {
             return AppModel(engine: try LiveEngine.open())
