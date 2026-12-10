@@ -1,7 +1,7 @@
 import SwiftUI
 
-// 设置 → 模型与供应商（同安卓 ui/providers/ProvidersScreen.kt）：内置供应商、自定义供应商（openai 兼容）、
-// 存 / 清 key、测试连接、探测模型、点一个模型选用。key 只在输入框里待到提交，提交后立刻清空，不留存。
+// 设置 → 模型与供应商（同安卓 ui/providers/ProvidersScreen.kt）：内置供应商、自定义供应商（OpenAI 兼容 / Anthropic / Gemini）、
+// 存 / 清 key、测试连接、探测模型、点一个模型选用（能思考的模型再选思考挡位）。key 只在输入框里待到提交，提交后立刻清空，不留存。
 
 @MainActor
 final class ProvidersModel: ObservableObject {
@@ -13,6 +13,9 @@ final class ProvidersModel: ObservableObject {
     @Published var working = false
     @Published var probed: [String] = []
     @Published var probedFor: String?
+    /// 正在使用的模型的能力（详情页的思考挡位用）；和 profileKey（「供应商/模型」）配对。
+    @Published var profile: ModelProfile? = nil
+    @Published var profileKey: String? = nil
 
     init(engine: EngineApi) {
         self.engine = engine
@@ -87,14 +90,48 @@ final class ProvidersModel: ObservableObject {
         }
     }
 
+    /// 点一个模型选用：模型支持思考就带上挡位（还是这个模型就沿用当前挡位，否则用它的默认挡位），不支持传 nil。
     func select(_ id: String, _ model: String) {
         run(nil) {
-            let r = try await self.engine.selectModel(provider: id, model: model)
+            let prof = try? await self.engine.modelProfile(provider: id, model: model)
+            let effort = ProvidersModel.effort(for: prof, current: self.readiness, provider: id, model: model)
+            let r = try await self.engine.selectModel(provider: id, model: model, reasoningEffort: effort)
             try await self.load()
+            self.profile = prof
+            self.profileKey = "\(id)/\(model)"
             let name = self.providers.first(where: { $0.id == id })?.name ?? id
-            if r.ready { return "已选用：\(name) / \(r.model)" }
+            let thinking = effort.map { "（思考：\(reasoningEffortLabel($0))）" } ?? ""
+            if r.ready { return "已选用：\(name) / \(r.model)\(thinking)" }
             return "已选用，但还不能用：\(r.reason ?? "没配好")"
         }
+    }
+
+    /// 换思考挡位（还是同一个模型）。
+    func setEffort(_ id: String, _ model: String, _ effort: String) {
+        run(nil) {
+            _ = try await self.engine.selectModel(provider: id, model: model, reasoningEffort: effort)
+            try await self.load()
+            return "思考挡位：\(reasoningEffortLabel(effort))"
+        }
+    }
+
+    /// 详情页：正在使用这个供应商时，读一下当前模型的能力（决定显不显示思考挡位）。读不到就不显示。
+    func refreshProfile(for pv: ProviderItem) async {
+        guard pv.active, let r = readiness, r.provider == pv.id else { return }
+        let key = "\(pv.id)/\(r.model)"
+        if profileKey == key && profile != nil { return }
+        let prof = try? await engine.modelProfile(provider: pv.id, model: r.model)
+        profile = prof
+        profileKey = key
+    }
+
+    /// 要传给 selectModel 的挡位：不支持思考是 nil；还是当前这个模型且挡位在可选范围里就沿用，否则用默认挡位。
+    static func effort(for prof: ModelProfile?, current: Readiness?, provider: String, model: String) -> String? {
+        guard let p = prof, p.supportsReasoning else { return nil }
+        if let r = current, r.provider == provider, r.model == model, let e = r.reasoningEffort, p.effortChoices.contains(e) {
+            return e
+        }
+        return p.effortChoices.contains(p.defaultReasoningEffort) ? p.defaultReasoningEffort : p.effortChoices.first
     }
 
     func saveCustom(_ draft: ProviderDraft, onSaved: @escaping () -> Void) {
@@ -114,6 +151,37 @@ final class ProvidersModel: ObservableObject {
             try await self.load()
             return "已删除（它保存的 key 一起删了）"
         }
+    }
+}
+
+/// 协议的显示名：openai → OpenAI 兼容、anthropic → Anthropic、gemini → Gemini；别的原样。
+func protocolLabel(_ proto: String) -> String {
+    switch proto.lowercased() {
+    case "", "openai": return "OpenAI 兼容"
+    case "anthropic": return "Anthropic"
+    case "gemini": return "Gemini"
+    default: return proto
+    }
+}
+
+/// 自定义供应商表单里可选的协议（顺序即显示顺序）。
+let customProtocols = ["openai", "anthropic", "gemini"]
+
+/// 各协议的 Base URL 示例。
+func baseUrlExample(_ proto: String) -> String {
+    switch proto {
+    case "anthropic": return "如 https://api.anthropic.com"
+    case "gemini": return "如 https://generativelanguage.googleapis.com/v1beta"
+    default: return "如 https://relay.example.com/v1"
+    }
+}
+
+/// 各协议的默认模型示例。
+func modelExample(_ proto: String) -> String {
+    switch proto {
+    case "anthropic": return "如 claude-sonnet-4-5"
+    case "gemini": return "如 gemini-2.5-flash"
+    default: return "如 deepseek-v4.1-flash"
     }
 }
 
@@ -194,7 +262,7 @@ struct ProvidersScreen: View {
     var body: some View {
         List {
             Section {
-                Text("点一张卡片看详情、存 key、探测模型。Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用；中转站、自建服务请加「自定义供应商」（openai 兼容）。")
+                Text("点一张卡片看详情、存 key、探测模型。OpenAI 兼容、Anthropic、Gemini 三种协议都能用；中转站、自建服务请加「自定义供应商」，并选对它的协议。")
                     .font(.footnote)
                     .foregroundStyle(p.textSecondary)
                 ReadinessLine(readiness: model.readiness, providers: model.providers)
@@ -329,7 +397,38 @@ struct ProviderDetailView: View {
     }
 
     private func protocolLine(_ pv: ProviderItem) -> String {
-        "协议：" + (pv.protocolSupported ? "openai 兼容" : "\(pv.proto)（手机端还没实现）")
+        "协议：" + (pv.protocolSupported ? protocolLabel(pv.proto) : "\(pv.proto)（手机端还没实现）")
+    }
+
+    /// 思考挡位当前选中哪个：正在用的挡位在可选范围里就是它，否则是模型的默认挡位。
+    private func currentEffort(_ prof: ModelProfile) -> String {
+        if let e = model.readiness?.reasoningEffort, prof.effortChoices.contains(e) { return e }
+        return prof.effortChoices.contains(prof.defaultReasoningEffort) ? prof.defaultReasoningEffort : (prof.effortChoices.first ?? "off")
+    }
+
+    /// 正在使用的模型能思考时，给一排挡位（关 / 低 / 中 / 高 / 最高，按模型支持的来）。
+    @ViewBuilder
+    private func effortSection(_ pv: ProviderItem) -> some View {
+        if pv.active, let r = model.readiness, let prof = model.profile,
+           model.profileKey == "\(pv.id)/\(r.model)", prof.supportsReasoning, !prof.effortChoices.isEmpty {
+            Section {
+                Picker("思考挡位", selection: Binding(
+                    get: { currentEffort(prof) },
+                    set: { model.setEffort(pv.id, r.model, $0) }
+                )) {
+                    ForEach(prof.effortChoices, id: \.self) { e in
+                        Text(reasoningEffortLabel(e)).tag(e)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(model.working)
+                .accessibilityIdentifier("provider_effort")
+            } header: {
+                Text("思考挡位（\(r.model)）")
+            } footer: {
+                Text("挡位越高想得越久、越费 token；「关」就是不让它先想。")
+            }
+        }
     }
 
     private func models(_ pv: ProviderItem) -> [String] {
@@ -426,6 +525,7 @@ struct ProviderDetailView: View {
                     Text("点一个模型就选用：")
                 }
             }
+            effortSection(pv)
             if model.notice != nil || model.error != nil {
                 Section {
                     if let n = model.notice {
@@ -447,6 +547,9 @@ struct ProviderDetailView: View {
         }
         .scrollContentBackground(.hidden)
         .background(p.surface0)
+        .task(id: "\(pv.id)|\(pv.active)|\(model.readiness?.model ?? "")") {
+            await model.refreshProfile(for: pv)
+        }
         .sheet(isPresented: $showEdit) {
             CustomProviderForm(model: model, editing: pv)
                 .soulThemed()
@@ -463,7 +566,7 @@ struct ProviderDetailView: View {
     }
 }
 
-/// 添加 / 编辑自定义供应商（只有 openai 兼容协议）。
+/// 添加 / 编辑自定义供应商：协议可选 OpenAI 兼容（默认）/ Anthropic / Gemini。
 @MainActor
 struct CustomProviderForm: View {
     @ObservedObject var model: ProvidersModel
@@ -471,6 +574,7 @@ struct CustomProviderForm: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var p
     @State private var name = ""
+    @State private var proto = "openai"
     @State private var baseUrl = ""
     @State private var defaultModel = ""
     @State private var key = ""
@@ -502,18 +606,39 @@ struct CustomProviderForm: View {
         !name.trimmingCharacters(in: .whitespaces).isEmpty && urlOk && validProviderId(effectiveId) && !model.working
     }
 
+    /// 表单顶上的说明，随协议变；「局域网 Ollama 免 key」只在 OpenAI 兼容下出现。
+    private var protocolHint: String {
+        switch proto {
+        case "anthropic":
+            return "Anthropic Messages 协议：Claude 官方（https://api.anthropic.com），或者提供 Anthropic 接口的中转站。"
+        case "gemini":
+            return "Gemini 协议：Google 官方（https://generativelanguage.googleapis.com/v1beta），或者提供 Gemini 接口的中转站。"
+        default:
+            return "任何 OpenAI 兼容的地址都行：中转站、公司网关、局域网里的 Ollama（本机和局域网的 Ollama 免 key）。"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。")
+                    Picker("协议", selection: $proto) {
+                        ForEach(customProtocols, id: \.self) { pr in
+                            Text(protocolLabel(pr)).tag(pr)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("custom_protocol")
+                    Text(protocolHint)
                         .font(.footnote)
                         .foregroundStyle(p.textSecondary)
+                } header: {
+                    Text("协议")
                 }
                 Section {
                     TextField("名称", text: $name)
                         .accessibilityIdentifier("custom_name")
-                    TextField("Base URL", text: $baseUrl)
+                    TextField("Base URL", text: $baseUrl, prompt: Text(baseUrlExample(proto)))
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -523,14 +648,14 @@ struct CustomProviderForm: View {
                             .font(.caption)
                             .foregroundStyle(p.err)
                     }
-                    TextField("默认模型", text: $defaultModel, prompt: Text("如 deepseek-v4.1-flash"))
+                    TextField("默认模型", text: $defaultModel, prompt: Text(modelExample(proto)))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("custom_model")
                     Text("保存后也能探测模型再选")
                         .font(.caption)
                         .foregroundStyle(p.textMuted)
-                    SecureField(editing == nil ? "API Key（本机地址可以不填）" : "API Key（留空不改）", text: $key)
+                    SecureField(keyPrompt, text: $key)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("custom_key")
@@ -572,6 +697,7 @@ struct CustomProviderForm: View {
                 loaded = true
                 if let e = editing {
                     name = e.name
+                    proto = customProtocols.contains(e.proto) ? e.proto : "openai"
                     baseUrl = e.baseUrl
                     defaultModel = e.defaultModel
                     id = e.id
@@ -581,6 +707,12 @@ struct CustomProviderForm: View {
         }
     }
 
+    /// API Key 输入框的提示：编辑时留空不改；新建时 OpenAI 兼容的本机地址可以不填。
+    private var keyPrompt: String {
+        if editing != nil { return "API Key（留空不改）" }
+        return proto == "openai" ? "API Key（本机地址可以不填）" : "API Key"
+    }
+
     private func save() {
         // key 只在输入框里待到提交：交出去就清空
         let k = key
@@ -588,6 +720,7 @@ struct CustomProviderForm: View {
         let draft = ProviderDraft(
             id: effectiveId.trimmingCharacters(in: .whitespaces),
             name: name.trimmingCharacters(in: .whitespaces),
+            proto: proto,
             baseUrl: baseUrl.trimmingCharacters(in: .whitespaces),
             model: defaultModel.trimmingCharacters(in: .whitespaces),
             apiKey: k.isEmpty ? nil : k
