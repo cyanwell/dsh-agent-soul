@@ -22,6 +22,16 @@ import { isKeylessProfile } from '../llm/client.mjs';
 import { withTurnNotify } from '../notify/hooks.mjs';
 import { watchTurnStart, watchTurnEvent, watchTurnEnd } from '../companion/session-watcher.mjs';
 import { getGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } from '../security/granted-read-paths.mjs';
+import {
+  PERMISSION_MODES,
+  DEFAULT_PERMISSION_MODE,
+  PERMISSION_MODE_META,
+  normalizePermissionMode,
+  evaluateToolPermission,
+  requestApprovalViaQuestionStore,
+  interpretNativeApprovalAnswer,
+  summarizeArgsForApproval,
+} from './permission-policy.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -50,20 +60,53 @@ function safeAppendFrame(store, sessionId, type, payload) {
   }
 }
 
-function wrapToolsForTurn(baseTools, turnState) {
+function wrapToolsForTurn(baseTools, turnState, { questionStore = null, onEvent = null, sessionGrants = null } = {}) {
   if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
   return {
     get tools() { return baseTools.tools; },
     specs(scope) {
       return typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
     },
-    execute(name, args, ctx = {}) {
+    async execute(name, args, ctx = {}) {
       if (turnState.abortController.signal.aborted) {
-        return Promise.resolve({
+        return {
           ok: false,
           aborted: true,
           error: '回合已中止（' + (turnState.abortReason || 'aborted') + '），取消工具调用: ' + name,
+        };
+      }
+      const permMode = normalizePermissionMode(turnState.permissionMode, DEFAULT_PERMISSION_MODE);
+      const verdict = evaluateToolPermission(permMode, name, sessionGrants);
+      if (verdict.action === 'deny') {
+        return {
+          ok: false,
+          denied: true,
+          code: verdict.code || 'PERMISSION_DENIED',
+          error: verdict.reason,
+        };
+      }
+      if (verdict.action === 'ask' && questionStore) {
+        const argSummary = summarizeArgsForApproval(args);
+        const appRes = await requestApprovalViaQuestionStore({
+          questionStore,
+          sessionId: turnState.sessionId,
+          title: `权限审批：允许执行 ${name}？（当前档位：${permMode}）`,
+          detail: argSummary ? `调用参数：\n${argSummary}` : `工具 ${name} 请求执行（类别：${verdict.category}）`,
+          options: ['允许一次', '本会话允许同类', '拒绝'],
+          signal: turnState.abortController.signal,
+          onEvent,
         });
+        const judged = appRes.ok ? interpretNativeApprovalAnswer(appRes.answer) : 'deny';
+        if (judged === 'allow_session' && sessionGrants) {
+          sessionGrants.add(verdict.category);
+        } else if (judged !== 'allow_once') {
+          return {
+            ok: false,
+            denied: true,
+            code: appRes.decision === 'cancelled' ? 'APPROVAL_CANCELLED' : 'PERMISSION_REJECTED',
+            error: `用户未批准执行工具 ${name}（结果：${appRes.answer || appRes.decision || '已拒绝'}）`,
+          };
+        }
       }
       return baseTools.execute(name, args, {
         ...ctx,
@@ -92,6 +135,8 @@ export function createHarnessRuntime({
   tools = null,
   mcpHub = null,
   grantedReadPaths = null,
+  questionStore = null,
+  config = null,
   log = () => {},
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
@@ -112,14 +157,122 @@ export function createHarnessRuntime({
   const subtaskBySession = new Map();
   /** @type {Map<string, Set<string>>} parentSessionId -> Set<subtaskId> */
   const childrenByParent = new Map();
-  /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, updatedAt: string }>} */
+  /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, permissionMode: string, updatedAt: string }>} */
   const sessionModelConfigs = new Map();
+  /** @type {Map<string, Set<string>>} sessionId -> 已授予的同类权限集合（edit | execute） */
+  const sessionPermissionGrants = new Map();
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
   const sessionTelemetry = new Map();
+  /** @type {Map<string, object>} backendId -> 外部 TurnBackend 插件适配对象 */
+  const turnBackends = new Map();
+
+  function getDefaultPermissionMode() {
+    const raw = (config && config.harness && config.harness.defaultPermissionMode)
+      ?? (loop && loop.config && loop.config.harness && loop.config.harness.defaultPermissionMode);
+    return normalizePermissionMode(raw, DEFAULT_PERMISSION_MODE);
+  }
+
+  function registerTurnBackend(backend) {
+    if (!backend || typeof backend !== 'object') {
+      throw new Error('registerTurnBackend 需要对象描述符');
+    }
+    const id = String(backend.id || '').trim();
+    const providerId = String(backend.providerId || id).trim();
+    if (!id || !providerId) {
+      throw new Error('TurnBackend 必须提供非空 id 与 providerId');
+    }
+    if (typeof backend.runTurn !== 'function') {
+      throw new Error(`TurnBackend(${id}) 必须实现 runTurn(ctx)`);
+    }
+    const entry = {
+      ...backend,
+      id,
+      providerId,
+      name: String(backend.name || providerId),
+    };
+    turnBackends.set(id, entry);
+    logger(`[harness-runtime] 已注册外部执行后端: ${id} (provider=${providerId})`);
+    return () => {
+      if (turnBackends.get(id) === entry) {
+        turnBackends.delete(id);
+        logger(`[harness-runtime] 已卸载外部执行后端: ${id}`);
+      }
+    };
+  }
+
+  function findTurnBackend(providerId) {
+    const pid = String(providerId || '').trim();
+    if (!pid) return null;
+    for (const b of turnBackends.values()) {
+      if (b.providerId === pid || b.id === pid) return b;
+      if (typeof b.supportsProvider === 'function') {
+        try { if (b.supportsProvider(pid)) return b; } catch { /* ignore */ }
+      }
+    }
+    return null;
+  }
+
+  function listTurnBackends() {
+    const out = [];
+    for (const b of turnBackends.values()) {
+      let available = true;
+      try {
+        available = typeof b.isAvailable === 'function' ? Boolean(b.isAvailable()) : true;
+      } catch { available = false; }
+      out.push({
+        id: b.id,
+        providerId: b.providerId,
+        name: b.name,
+        protocol: String(b.protocol || 'external'),
+        available,
+      });
+    }
+    return out;
+  }
+
+  function listExternalModels() {
+    const out = [];
+    for (const b of turnBackends.values()) {
+      if (typeof b.listModels !== 'function') continue;
+      let items = [];
+      try { items = b.listModels() || []; } catch { items = []; }
+      if (!Array.isArray(items)) continue;
+      for (const m of items) {
+        if (!m || !m.model) continue;
+        out.push({
+          id: String(m.model),
+          provider: String(m.provider || b.providerId),
+          providerName: String(m.providerName || b.name),
+          protocol: String(m.protocol || b.protocol || 'external'),
+          model: String(m.model),
+          name: String(m.label || m.name || m.model),
+          label: String(m.label || m.name || m.model),
+          configured: m.configured !== false,
+          active: false,
+          externalBackend: b.id,
+          supportsReasoning: Boolean(m.supportsReasoning),
+          reasoningEfforts: Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts.slice() : [],
+          defaultReasoningEffort: String(m.defaultReasoningEffort || (m.supportsReasoning ? 'high' : 'off')),
+          supportsVision: Boolean(m.supportsVision),
+          inputModalities: Array.isArray(m.inputModalities) ? m.inputModalities.slice() : ['text'],
+          contextWindow: Number(m.contextWindow) || 1048576,
+        });
+      }
+    }
+    return out;
+  }
 
   function isTargetProviderConfigured(targetProvider) {
     const pid = String(targetProvider || '').trim();
     if (!pid) return true;
+    const extBackend = findTurnBackend(pid);
+    if (extBackend) {
+      try {
+        return typeof extBackend.isAvailable === 'function' ? Boolean(extBackend.isAvailable()) : true;
+      } catch {
+        return false;
+      }
+    }
     const llm = loop && loop.llm;
     const preset = resolveProviderPreset(pid);
 
@@ -159,7 +312,7 @@ export function createHarnessRuntime({
   function setSessionModelConfig(sessionId, patch = {}) {
     const sid = String(sessionId || '').trim();
     if (!sid) return { ok: false, error: 'setSessionModelConfig 需要非空 sessionId' };
-    const prev = sessionModelConfigs.get(sid) || { provider: '', model: '', reasoningEffort: '' };
+    const prev = sessionModelConfigs.get(sid) || { provider: '', model: '', reasoningEffort: '', permissionMode: '' };
     const next = { ...prev };
     if (patch.provider !== undefined) next.provider = String(patch.provider || '').trim();
     if (patch.model !== undefined) next.model = String(patch.model || '').trim();
@@ -175,6 +328,20 @@ export function createHarnessRuntime({
           };
         }
         next.reasoningEffort = eff;
+      }
+    }
+    if (patch.permissionMode !== undefined) {
+      if (patch.permissionMode === '' || patch.permissionMode === null) {
+        next.permissionMode = '';
+      } else {
+        const pm = normalizePermissionMode(patch.permissionMode);
+        if (!pm) {
+          return {
+            ok: false,
+            error: `无效的 permissionMode：${String(patch.permissionMode)}（仅支持 ${PERMISSION_MODES.join(' | ')}）`,
+          };
+        }
+        next.permissionMode = pm;
       }
     }
 
@@ -202,12 +369,31 @@ export function createHarnessRuntime({
     if (loop && typeof loop.setSessionModelConfig === 'function') {
       try { loop.setSessionModelConfig(sid, next); } catch { /* ignore */ }
     }
+    const ext = findTurnBackend(next.provider);
+    if (ext && typeof ext.onConfigChange === 'function') {
+      Promise.resolve(ext.onConfigChange(sid, getSessionModelConfig(sid))).catch(() => {});
+    }
     return { ok: true, sessionId: sid, modelConfig: getSessionModelConfig(sid) };
   }
 
   function getSessionModelConfig(sessionId) {
     const sid = String(sessionId || '').trim();
     const saved = sid ? sessionModelConfigs.get(sid) : null;
+    const defaultPerm = getDefaultPermissionMode();
+    const savedPerm = (saved && saved.permissionMode) ? normalizePermissionMode(saved.permissionMode, defaultPerm) : defaultPerm;
+    const ext = saved && saved.provider ? findTurnBackend(saved.provider) : null;
+    if (ext) {
+      return {
+        provider: saved.provider,
+        protocol: String(ext.protocol || 'external'),
+        model: saved.model || '',
+        reasoningEffort: saved.reasoningEffort || 'high',
+        permissionMode: savedPerm,
+        defaultPermissionMode: defaultPerm,
+        externalBackend: ext.id,
+        updatedAt: saved.updatedAt || null,
+      };
+    }
     if (loop && typeof loop.getSessionModelConfig === 'function') {
       const fromLoop = loop.getSessionModelConfig(sid);
       return {
@@ -215,6 +401,8 @@ export function createHarnessRuntime({
         protocol: fromLoop.protocol || 'openai',
         model: (saved && saved.model) || fromLoop.model || '',
         reasoningEffort: (saved && saved.reasoningEffort) || fromLoop.reasoningEffort || 'off',
+        permissionMode: savedPerm,
+        defaultPermissionMode: defaultPerm,
         updatedAt: (saved && saved.updatedAt) || fromLoop.updatedAt || null,
       };
     }
@@ -224,6 +412,8 @@ export function createHarnessRuntime({
       protocol: (llm && llm.protocol) || 'openai',
       model: (saved && saved.model) || (llm && llm.model) || '',
       reasoningEffort: (saved && saved.reasoningEffort) || (llm && llm.reasoningEffort) || 'off',
+      permissionMode: savedPerm,
+      defaultPermissionMode: defaultPerm,
       updatedAt: (saved && saved.updatedAt) || null,
     };
   }
@@ -332,6 +522,9 @@ export function createHarnessRuntime({
         mode: 'injected',
         at: item.at,
       });
+      if (active.externalBackend && typeof active.externalBackend.steer === 'function') {
+        Promise.resolve(active.externalBackend.steer(sid, content, { turnId: active.turnId, steerId: item.id })).catch(() => {});
+      }
       if (typeof active.onSteer === 'function') {
         try { active.onSteer(item); } catch { /* ignore */ }
       }
@@ -386,6 +579,9 @@ export function createHarnessRuntime({
       active.abortReason = why;
       active.updatedAt = Date.now();
       writeAbortFrameOnce(active, why);
+      if (active.externalBackend && typeof active.externalBackend.abort === 'function') {
+        Promise.resolve(active.externalBackend.abort(sid, why)).catch(() => {});
+      }
       try { active.abortController.abort(why); } catch { /* ignore */ }
     }
 
@@ -510,15 +706,17 @@ export function createHarnessRuntime({
     const rawTurnEffort = (opts && opts.reasoningEffort !== undefined)
       ? opts.reasoningEffort
       : ((opts && opts.llmCall && opts.llmCall.reasoningEffort !== undefined) ? opts.llmCall.reasoningEffort : undefined);
+    const rawTurnPerm = opts && opts.permissionMode !== undefined ? opts.permissionMode : undefined;
 
     if (
       opts?.persistModelConfig !== false
-      && (rawTurnProvider !== undefined || rawTurnModel !== undefined || rawTurnEffort !== undefined)
+      && (rawTurnProvider !== undefined || rawTurnModel !== undefined || rawTurnEffort !== undefined || rawTurnPerm !== undefined)
     ) {
       setSessionModelConfig(sid, {
         ...(rawTurnProvider !== undefined ? { provider: rawTurnProvider } : {}),
         ...(rawTurnModel !== undefined ? { model: rawTurnModel } : {}),
         ...(rawTurnEffort !== undefined ? { reasoningEffort: rawTurnEffort } : {}),
+        ...(rawTurnPerm !== undefined ? { permissionMode: rawTurnPerm } : {}),
       });
     }
     const savedPref = sessionModelConfigs.get(sid) || {};
@@ -527,6 +725,10 @@ export function createHarnessRuntime({
     const effectiveEffort = rawTurnEffort !== undefined
       ? normalizeReasoningEffort(rawTurnEffort)
       : (savedPref.reasoningEffort || '');
+    const effectivePermissionMode = rawTurnPerm !== undefined
+      ? normalizePermissionMode(rawTurnPerm, getDefaultPermissionMode())
+      : normalizePermissionMode(savedPref.permissionMode, getDefaultPermissionMode());
+    const matchedExternalBackend = findTurnBackend(effectiveProvider);
 
     const turnState = {
       turnId,
@@ -543,6 +745,8 @@ export function createHarnessRuntime({
       provider: effectiveProvider || null,
       model: effectiveModel || null,
       reasoningEffort: effectiveEffort || null,
+      permissionMode: effectivePermissionMode,
+      externalBackend: matchedExternalBackend || null,
       lastCacheTelemetry: null,
       stepFromEvent: false,
       abortedEmitted: false,
@@ -589,7 +793,16 @@ export function createHarnessRuntime({
       }
     };
 
-    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState);
+    let sessionGrants = sessionPermissionGrants.get(sid);
+    if (!sessionGrants) {
+      sessionGrants = new Set();
+      sessionPermissionGrants.set(sid, sessionGrants);
+    }
+    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState, {
+      questionStore,
+      onEvent: emitUserEvent,
+      sessionGrants,
+    });
     const baseSystemContext = opts ? opts.systemContext : null;
 
     const dynamicSystemContext = async (info) => {
@@ -702,7 +915,88 @@ export function createHarnessRuntime({
       abortController.signal.addEventListener('abort', done, { once: true });
     });
 
-    const loopPromise = Promise.resolve().then(() => loop.turn(sid, emitUserEvent, turnOpts));
+    const resolveLatestUserTurnInput = () => {
+      const explicitText = typeof opts?.userText === 'string'
+        ? opts.userText
+        : (typeof input === 'string' ? input : '');
+      const explicitImages = Array.isArray(opts?.turnOpts?.latestImages) ? opts.turnOpts.latestImages : [];
+      if (explicitText || explicitImages.length) {
+        return { text: explicitText, images: explicitImages };
+      }
+      if (store && typeof store.load === 'function') {
+        try {
+          const loaded = store.load(sid);
+          const frames = Array.isArray(loaded?.frames) ? loaded.frames : [];
+          for (let i = frames.length - 1; i >= 0; i--) {
+            if (frames[i] && frames[i].type === FRAME.USER) {
+              return {
+                text: String(frames[i].payload?.text || ''),
+                images: Array.isArray(frames[i].payload?.images) ? frames[i].payload.images : [],
+              };
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      return { text: '', images: [] };
+    };
+
+    const runExternalBackendTurn = async (backend) => {
+      const { text: userText, images: userImages } = resolveLatestUserTurnInput();
+      let accText = '';
+      let accReasoning = '';
+      const wrappedEmit = (ev) => {
+        if (ev && ev.kind === 'delta' && ev.type === 'text' && ev.delta) accText += String(ev.delta);
+        if (ev && ev.kind === 'delta' && ev.type === 'reasoning' && ev.delta) accReasoning += String(ev.delta);
+        emitUserEvent(ev);
+      };
+      const requestApproval = (req) => requestApprovalViaQuestionStore({
+        questionStore,
+        sessionId: sid,
+        title: req?.title || '外部执行器请求权限确认',
+        detail: req?.detail || '',
+        options: Array.isArray(req?.options) && req.options.length ? req.options : ['允许', '拒绝'],
+        signal: abortController.signal,
+        onEvent: wrappedEmit,
+        timeoutMs: Number(req?.timeoutMs) || 10 * 60 * 1000,
+      });
+
+      const res = await backend.runTurn({
+        sessionId: sid,
+        turnId,
+        text: userText,
+        images: userImages,
+        provider: effectiveProvider,
+        model: effectiveModel,
+        reasoningEffort: effectiveEffort,
+        permissionMode: effectivePermissionMode,
+        signal: abortController.signal,
+        onEvent: wrappedEmit,
+        requestApproval,
+        initialSteers: initialSteers.slice(),
+      });
+
+      const finalText = String((res && res.text) || accText || '').trim();
+      const finalReasoning = String((res && res.reasoning) || accReasoning || '').trim();
+      if (finalText) {
+        safeAppendFrame(store, sid, FRAME.ASSISTANT, {
+          text: finalText,
+          ...(finalReasoning ? { reasoning: finalReasoning } : {}),
+          provider: effectiveProvider,
+          model: (res && res.model) || effectiveModel || null,
+          externalBackend: backend.id,
+          ...(res && res.externalSessionId ? { externalSessionId: res.externalSessionId } : {}),
+        });
+      }
+      return {
+        ...(res && typeof res === 'object' ? res : {}),
+        text: finalText,
+        steps: Math.max(1, Number((res && res.steps) || turnState.steps || 1)),
+      };
+    };
+
+    const loopPromise = matchedExternalBackend
+      ? Promise.resolve().then(() => runExternalBackendTurn(matchedExternalBackend))
+      : Promise.resolve().then(() => loop.turn(sid, emitUserEvent, turnOpts));
     // 防止在 abort 抢先返回后底层迟到 reject 引发 UnhandledPromiseRejection
     loopPromise.catch(() => {});
 
@@ -1231,6 +1525,9 @@ export function createHarnessRuntime({
         recent: recentSubtasks,
       },
       mcp: mcpHub && typeof mcpHub.view === 'function' ? mcpHub.view() : null,
+      externalBackends: listTurnBackends(),
+      defaultPermissionMode: getDefaultPermissionMode(),
+      permissionModes: PERMISSION_MODE_META,
       toolCount: tools && tools.tools ? tools.tools.size : 0,
       stats: { ...stats },
     };
@@ -1257,6 +1554,12 @@ export function createHarnessRuntime({
     getSubtask,
     setSessionModelConfig,
     getSessionModelConfig,
+    getDefaultPermissionMode,
+    permissionModes: PERMISSION_MODE_META,
+    registerTurnBackend,
+    listTurnBackends,
+    listExternalModels,
+    findTurnBackend,
     getSessionEngineSnapshot,
     view,
     dispose,

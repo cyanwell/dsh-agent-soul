@@ -1581,6 +1581,19 @@ pub enum TurnStreamEvent {
         reply_to_user: String,
         queue_status: String,
     },
+    /// 统一权限审批请求事件（原生工具或外部 TurnBackend 经 QuestionStore 发起）
+    ApprovalRequest {
+        question_id: String,
+        question: String,
+        detail: String,
+        options: Vec<String>,
+    },
+    /// 统一权限审批处理完成事件
+    ApprovalResolved {
+        question_id: String,
+        decision: String,
+        answer: String,
+    },
     Error {
         message: String,
     },
@@ -1837,6 +1850,54 @@ impl TurnStreamEvent {
                         .map(|n| n as usize),
                 })
             }
+            "approval_request" => {
+                let options = obj
+                    .get("options")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(Self::ApprovalRequest {
+                    question_id: obj
+                        .get("questionId")
+                        .or_else(|| obj.get("question_id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    question: obj
+                        .get("question")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    detail: obj
+                        .get("detail")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    options,
+                })
+            }
+            "approval_resolved" => Some(Self::ApprovalResolved {
+                question_id: obj
+                    .get("questionId")
+                    .or_else(|| obj.get("question_id"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                decision: obj
+                    .get("decision")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                answer: obj
+                    .get("answer")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            }),
             "loop_guard" | "loop_repeat_warn" => {
                 let tools: Vec<String> = obj
                     .get("tools")
@@ -4550,6 +4611,8 @@ pub struct SessionModelConfig {
     #[serde(default)]
     pub reasoning_effort: String,
     #[serde(default)]
+    pub permission_mode: String,
+    #[serde(default)]
     pub updated_at: Option<String>,
 }
 
@@ -4561,6 +4624,7 @@ pub struct SelectableModelsResponse {
     pub ok: bool,
     pub active: Option<SessionModelConfig>,
     pub reasoning_levels: Vec<String>,
+    pub default_permission_mode: String,
     pub providers: Vec<SelectableProviderGroup>,
     pub models: Vec<SelectableModelItem>,
     pub error: Option<String>,
@@ -4623,6 +4687,7 @@ impl SelectableModelsResponse {
             } else {
                 "off".to_string()
             },
+            permission_mode: String::new(),
             updated_at: None,
         })
     }
@@ -4650,6 +4715,7 @@ impl SelectableModelsResponse {
                     protocol: hit.protocol.clone(),
                     model: hit.model.clone(),
                     reasoning_effort: "off".to_string(),
+                    permission_mode: String::new(),
                     updated_at: None,
                 });
             }
@@ -4676,6 +4742,12 @@ impl SelectableModelsResponse {
                         .iter()
                         .filter_map(|x| x.as_str().map(String::from))
                         .collect();
+                }
+
+                if let Some(dpm) =
+                    pick_nonempty_str(&map, &["defaultPermissionMode", "default_permission_mode"])
+                {
+                    resp.default_permission_mode = dpm;
                 }
 
                 if let Some(arr) = map.get("models").and_then(|x| x.as_array()) {
@@ -4760,6 +4832,8 @@ pub struct SetSessionModelRequest {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// 17.6 `POST /api/harness/model` 响应（兼容单层与嵌套 `modelConfig.modelConfig` 两种形态）。
@@ -5684,6 +5758,8 @@ pub struct TurnRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
     /// 随消息一并发送的图片（base64 内嵌，空数组时不序列化以兼容历史请求体）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageView>,
@@ -5728,6 +5804,7 @@ impl TurnRequest {
             provider: None,
             model: None,
             reasoning_effort: None,
+            permission_mode: None,
             images: Vec::new(),
             profile: None,
             max_output_tokens: None,
@@ -5747,6 +5824,11 @@ impl TurnRequest {
         self.provider = provider;
         self.model = model;
         self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    pub fn with_permission_mode(mut self, permission_mode: Option<String>) -> Self {
+        self.permission_mode = permission_mode;
         self
     }
 
@@ -8262,10 +8344,12 @@ mod v200_model_tests {
             provider: Some("anthropic".into()),
             model: Some("claude-sonnet-4-5".into()),
             reasoning_effort: Some("max".into()),
+            permission_mode: Some("accept-edits".into()),
         };
         let req_val = serde_json::to_value(&set_req).unwrap();
         assert_eq!(req_val["sessionId"], "s_v20");
         assert_eq!(req_val["reasoningEffort"], "max");
+        assert_eq!(req_val["permissionMode"], "accept-edits");
 
         let flat_res: SetSessionModelResponse = serde_json::from_str(
             r#"{"ok":true,"sessionId":"s_v20","modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"max"}}"#,

@@ -350,6 +350,8 @@ const harnessRuntime = createHarnessRuntime({
   tools,
   mcpHub: mcpClientHub,
   grantedReadPaths,
+  questionStore,
+  config,
   log: (m) => { if (!config.quiet) console.log('  [Harness] ' + m); },
 });
 globalThis.__mcpClientHub = mcpClientHub;

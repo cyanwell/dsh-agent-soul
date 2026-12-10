@@ -16,6 +16,8 @@ export function normalizeReasoningEffort(raw) {
   const s = String(raw == null ? '' : raw).trim().toLowerCase();
   if (!s) return '';
   if (s === 'none' || s === 'disabled' || s === 'false' || s === '0') return 'off';
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high') return 'max';
+  if (s === 'minimal' || s === 'min') return 'low';
   if (REASONING_EFFORT_LEVELS.includes(s)) return s;
   return '';
 }

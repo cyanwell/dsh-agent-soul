@@ -859,6 +859,22 @@ function buildFieldControl(f) {
     return { wrap, input: sel };
   }
 
+  if (Array.isArray(f.options) && f.options.length) {
+    const sel = document.createElement('select');
+    sel.className = 'as-select';
+    for (const item of f.options) {
+      const v = typeof item === 'object' ? String(item.value ?? '') : String(item);
+      const lbl = typeof item === 'object' ? String(item.label || item.value || '') : String(item);
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = lbl;
+      if (String(f.value || '').toLowerCase() === v.toLowerCase()) o.selected = true;
+      sel.appendChild(o);
+    }
+    wrap.appendChild(sel);
+    return { wrap, input: sel };
+  }
+
   // protocol / aurabot.runtime 专用下拉
   if (f.key === 'llm.protocol' || f.key === 'aurabot.runtime') {
     const sel = document.createElement('select');

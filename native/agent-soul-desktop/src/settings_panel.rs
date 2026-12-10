@@ -216,9 +216,11 @@ pub struct SettingsPanelState {
     pub sync_error: Option<String>,
 
     pub harness_max_steps: u32, // 120 | 300 | 0(无限)
+    pub harness_default_permission: String, // default | accept-edits | auto | plan
     pub harness_parallel_ro: bool,
     pub harness_bridge_soul: bool,
     pub harness_max_steps_baseline: Option<u32>,
+    pub harness_default_permission_baseline: Option<String>,
     pub harness_parallel_ro_baseline: Option<bool>,
     pub harness_bridge_soul_baseline: Option<bool>,
     pub echo_sync_enabled: bool,
@@ -324,9 +326,11 @@ impl Default for SettingsPanelState {
             sync_state: 0,
             sync_error: None,
             harness_max_steps: 120,
+            harness_default_permission: "default".to_string(),
             harness_parallel_ro: true,
             harness_bridge_soul: true,
             harness_max_steps_baseline: None,
+            harness_default_permission_baseline: None,
             harness_parallel_ro_baseline: None,
             harness_bridge_soul_baseline: None,
             echo_sync_enabled: true,
@@ -429,6 +433,8 @@ impl SettingsPanelState {
                         } else {
                             // 后端未附带最新 groups 时，将基线同步为刚刚落盘成功的表单值
                             self.harness_max_steps_baseline = Some(self.harness_max_steps);
+                            self.harness_default_permission_baseline =
+                                Some(self.harness_default_permission.clone());
                             self.harness_parallel_ro_baseline = Some(self.harness_parallel_ro);
                             self.harness_bridge_soul_baseline = Some(self.harness_bridge_soul);
                             if self.mo_ledger_config_key.is_some() {
@@ -1004,6 +1010,18 @@ impl SettingsPanelState {
                             self.harness_max_steps_baseline = Some(v);
                         }
                     }
+                    "harness.defaultPermissionMode" => {
+                        if let Some(s) = field.value.as_str() {
+                            let clean = s.trim().to_ascii_lowercase();
+                            if matches!(
+                                clean.as_str(),
+                                "default" | "accept-edits" | "auto" | "plan"
+                            ) {
+                                self.harness_default_permission = clean.clone();
+                                self.harness_default_permission_baseline = Some(clean);
+                            }
+                        }
+                    }
                     "harness.parallelReadOnlyTools" => {
                         if let Some(b) = field.value.as_bool() {
                             self.harness_parallel_ro = b;
@@ -1151,6 +1169,17 @@ impl SettingsPanelState {
         }
         if self.harness_max_steps_baseline.unwrap_or(120) != self.harness_max_steps {
             patch.insert("harness.maxSteps".into(), json!(self.harness_max_steps));
+        }
+        if self
+            .harness_default_permission_baseline
+            .as_deref()
+            .unwrap_or("default")
+            != self.harness_default_permission.as_str()
+        {
+            patch.insert(
+                "harness.defaultPermissionMode".into(),
+                json!(self.harness_default_permission),
+            );
         }
         if self.harness_parallel_ro_baseline.unwrap_or(true) != self.harness_parallel_ro {
             patch.insert(
@@ -2692,6 +2721,31 @@ fn render_model_core_tab(
                 };
                 if mini_chip(ui, label, state.harness_max_steps == val, acc).clicked() {
                     state.harness_max_steps = val;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("新会话默认权限档位:")
+                    .size(12.0)
+                    .color(tp.text_secondary),
+            );
+            for (val, label) in [
+                ("default", "默认审批"),
+                ("accept-edits", "自动编辑"),
+                ("auto", "全自动"),
+                ("plan", "只读规划"),
+            ] {
+                let acc = match val {
+                    "default" => palette::AMBER,
+                    "accept-edits" => palette::NEON_CYAN,
+                    "auto" => palette::SOFT_RED,
+                    _ => tp.accent_secondary,
+                };
+                if mini_chip(ui, label, state.harness_default_permission == val, acc).clicked() {
+                    state.harness_default_permission = val.to_string();
                 }
             }
         });
@@ -5904,5 +5958,31 @@ mod settings_p0_tests {
             assert!(!out.shapes.is_empty());
         }
         set_active_theme(ThemeId::YanqingObsidian);
+    }
+
+    #[test]
+    fn test_harness_default_permission_mode_patch_and_baseline_sync() {
+        let mut st = SettingsPanelState {
+            harness_default_permission: "default".to_string(),
+            harness_default_permission_baseline: Some("default".to_string()),
+            ..Default::default()
+        };
+
+        let patch_unchanged = st.build_core_config_patch();
+        assert!(!patch_unchanged.contains_key("harness.defaultPermissionMode"));
+
+        st.harness_default_permission = "accept-edits".to_string();
+        let patch_changed = st.build_core_config_patch();
+        assert_eq!(
+            patch_changed.get("harness.defaultPermissionMode"),
+            Some(&json!("accept-edits"))
+        );
+
+        st.apply_ext_event(&ApiExtEvent::ConfigSaved(Ok(ConfigSaveResponse {
+            ok: true,
+            ..Default::default()
+        })));
+        let patch_after_save = st.build_core_config_patch();
+        assert!(!patch_after_save.contains_key("harness.defaultPermissionMode"));
     }
 }
