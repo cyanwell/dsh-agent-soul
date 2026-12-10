@@ -13,6 +13,44 @@ enum ChatItem: Identifiable, Equatable {
         case let .tools(firstSeq, _): return "t\(firstSeq)"
         }
     }
+
+    /// 这一条从哪一帧开始（单条就是它自己，工具组是组里第一帧）。
+    var startSeq: UInt64 {
+        switch self {
+        case let .single(f): return f.seq
+        case let .tools(firstSeq, _): return firstSeq
+        }
+    }
+}
+
+/// 加载更早以后滚回原位用：原来最上面那条（从 seq 开始）现在落在哪个条目里。
+/// 条目按 seq 升序、互不重叠，所以是「最后一个起点不晚于 seq 的条目」；工具组可能和新翻出来的帧并成一组，起点会变早。
+func chatItemId(covering seq: UInt64, in items: [ChatItem]) -> String? {
+    var found: String? = nil
+    for item in items {
+        if item.startSeq <= seq {
+            found = item.id
+        } else {
+            break
+        }
+    }
+    return found
+}
+
+/// 换气结果的一句话（同安卓 ChatViewModel.compact）。
+func compactSummary(_ r: CompactResult, useModel: Bool) -> String {
+    if !r.compacted {
+        switch r.reason {
+        case "below-min-frames": return "内容还少，不用换气"
+        case "no-safe-cut-point": return "现在找不到安全的切分点，稍后再试"
+        default: return "没有换气：\(r.reason)"
+        }
+    }
+    var s = "换气完成：整理了 \(r.compactedFrames) 帧，省下约 \(r.savedTokens) token"
+    if useModel && !r.usedModel {
+        s += "（模型提炼没成功：\(r.degradeReason ?? "原因不明")，用了规则版）"
+    }
+    return s
 }
 
 private let shownEvents: Set<String> = ["step-limit", "loop-repeat-break", "huanqi-native-compact", "huanqi-break"]
