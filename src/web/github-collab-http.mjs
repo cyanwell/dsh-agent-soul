@@ -854,7 +854,8 @@ function checkWriteAuth(req, url, deps) {
   if (deps && deps.auth && typeof deps.auth.ok === 'function') {
     return Boolean(deps.auth.ok(req, url));
   }
-  return true;
+  // Fail-Closed：未提供鉴权器时默认拒绝写操作，杜绝无鉴权旁路
+  return false;
 }
 
 function isReadonlyMode(deps) {

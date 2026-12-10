@@ -4,6 +4,11 @@
 
 @import url('/shared/theme-surfaces.css');
 
+/* 渐进增强：现代 Chromium/Edge 原生跨页一镜到底柔和交叉淡入 */
+@view-transition {
+  navigation: auto;
+}
+
 *,
 *::before,
 *::after {

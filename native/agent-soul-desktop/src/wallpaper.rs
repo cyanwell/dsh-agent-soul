@@ -6,7 +6,7 @@
 //! 以及全屏/最大化窗口遮挡检测（供主渲染循环自动切入 0% GPU 休眠）。
 
 /// 挂载动态壁纸前保存的原始窗口状态快照，用于无损恢复普通桌面窗口。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct WallpaperMountState {
     pub hwnd: isize,
     pub orig_style: isize,
@@ -19,6 +19,8 @@ pub struct WallpaperMountState {
     pub mounted_size: (u32, u32),
     /// 是否命中 Windows 11 24H2+ `RaisedDesktop`（`SHELLDLL_DefView` 位于 `Progman` 内部）架构。
     pub is_raised_desktop: bool,
+    /// 标记是否已显式完成卸载或清理，防止 `Drop` 兜底重复隐藏已恢复窗口。
+    pub cleaned_up: bool,
 }
 
 impl WallpaperMountState {
@@ -30,6 +32,21 @@ impl WallpaperMountState {
     #[inline]
     pub fn orig_height(&self) -> i32 {
         self.orig_rect.3.saturating_sub(self.orig_rect.1)
+    }
+
+    /// 标记已完成卸载或退出清理，使 `Drop` 兜底不再重复解绑/隐藏窗口。
+    #[inline]
+    pub fn mark_cleaned_up(&mut self) {
+        self.cleaned_up = true;
+    }
+}
+
+impl Drop for WallpaperMountState {
+    fn drop(&mut self) {
+        if !self.cleaned_up && self.hwnd != 0 {
+            self.cleaned_up = true;
+            win_impl::cleanup_wallpaper_on_exit(self.hwnd);
+        }
     }
 }
 
@@ -400,6 +417,7 @@ mod win_impl {
                 was_maximized,
                 mounted_size: (phys_w as u32, phys_h as u32),
                 is_raised_desktop,
+                cleaned_up: false,
             })
         }
     }
@@ -512,10 +530,7 @@ mod win_impl {
                 return false;
             }
 
-            if IsZoomed(fg) != 0 {
-                return true;
-            }
-
+            // 统一按前台窗口与主显示器交集覆盖率判定，防止副屏最大化误杀主屏动态壁纸
             let mut fg_rect: RECT = std::mem::zeroed();
             if GetWindowRect(fg, &mut fg_rect) == 0 {
                 return false;
@@ -528,11 +543,12 @@ mod win_impl {
         }
     }
 
-    /// 退出前安全隐藏壁纸层窗口并异步刷新 Explorer 桌面（绝不阻塞主线程）。
+    /// 退出前安全解绑 WorkerW/Progman 父子关系、隐藏壁纸层窗口并异步刷新 Explorer 桌面（绝不阻塞主线程）。
     pub fn cleanup_wallpaper_on_exit(hwnd_raw: isize) {
         unsafe {
             let hwnd = hwnd_raw as HWND;
             if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                let _ = SetParent(hwnd, std::ptr::null_mut());
                 ShowWindowAsync(hwnd, SW_HIDE);
             }
             refresh_desktop_async();

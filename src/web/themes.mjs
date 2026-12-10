@@ -59,6 +59,21 @@ const ALLOWED_SURFACE_STYLES = new Set([
 ]);
 const ALLOWED_BACKDROP_MODES = new Set(['image', 'ambient', 'minimal', 'none']);
 const ALLOWED_MOTION_MODES = new Set(['full', 'reduced', 'off']);
+
+/**
+ * 统一 Web 端与桌面端 motionMode 枚举（消除跨端别名回弹）：
+ *   'rich' | 'normal' | 'full' -> 'full'
+ *   'reduced'                  -> 'reduced'
+ *   'zen' | 'off'              -> 'off'
+ */
+export function normalizeMotionMode(raw) {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'full' || v === 'rich' || v === 'normal') return 'full';
+  if (v === 'reduced') return 'reduced';
+  if (v === 'off' || v === 'zen') return 'off';
+  return null;
+}
 const ALLOWED_STAGE_MODES = new Set(['live2d', 'galaxy']);
 
 const BUILTIN_SORT_ORDER = [
@@ -789,7 +804,7 @@ function sanitizeOverrides(raw, prev = defaultOverrides()) {
   }
   if (Object.prototype.hasOwnProperty.call(raw, 'motionMode')) {
     const v = raw.motionMode;
-    base.motionMode = (typeof v === 'string' && ALLOWED_MOTION_MODES.has(v)) ? v : null;
+    base.motionMode = normalizeMotionMode(v);
   }
   if (Object.prototype.hasOwnProperty.call(raw, 'fontScale')) {
     const v = raw.fontScale;

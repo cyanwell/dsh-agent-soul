@@ -1271,8 +1271,14 @@ const resolvedUserPluginsDir = isSafeReadonlyOrManaged
     : (config.dataDir ? path.join(config.dataDir, 'plugins') : null));
 // ★ v2.2.5：将 soul-swarm / agent-committee / dejavu 纳入一等原生能力（免手工安装到 dataDir/plugins；
 //   若用户目录已有同 id 副本则自动避让，零双实例冲突，且保留全部 /api/p/* 兼容路由）
-const firstClassRepoPlugins = (!isSafeReadonlyOrManaged && !(config.plugins && config.plugins.firstClassNative === false))
-  ? createFirstClassRepoPluginDescriptors({ userPluginsDir: resolvedUserPluginsDir })
+// ★ v2.6：AGENT_SOUL_READONLY=1（非 managedPreflight）下允许一等仓库插件以 readonly:true 挂载其只读 UI 与只读 GET 接口，
+//   彻底避免 /committee 与 /dejavu 在只读模式下 404，同时严禁一切写操作与后台写库。
+const isReadonlyOnly = !managedPreflight && readonlyEnabled();
+const firstClassRepoPlugins = (!managedPreflight && !(config.plugins && config.plugins.firstClassNative === false))
+  ? createFirstClassRepoPluginDescriptors({
+      userPluginsDir: resolvedUserPluginsDir,
+      readonly: isReadonlyOnly,
+    })
   : [];
 const builtinPlugins = createBuiltinPluginDescriptors({
   includeTelemetry: true,
@@ -1281,7 +1287,8 @@ const builtinPlugins = createBuiltinPluginDescriptors({
   extraPlugins: firstClassRepoPlugins,
 });
 const pluginHost = createPluginHost({
-  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  dataDir: managedPreflight ? null : config.dataDir,
+  readonly: isSafeReadonlyOrManaged,
   userPluginsDir: isSafeReadonlyOrManaged
     ? null
     : ((config.plugins && config.plugins.userDir) ? resolvePath(config.plugins.userDir) : null),

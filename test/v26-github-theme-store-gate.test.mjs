@@ -88,7 +88,13 @@ async function callHandler(handler, opts, deps = {}) {
   const req = makeMockReq(opts);
   const res = makeMockRes();
   const url = new URL(opts.url || '/', 'http://127.0.0.1:7310');
-  const handled = await handler(req, res, url, deps);
+  const effDeps = { ...deps };
+  if (effDeps.omitAuth) {
+    delete effDeps.omitAuth;
+  } else if (effDeps.auth === undefined && effDeps.checkAuth === undefined) {
+    effDeps.checkAuth = () => true;
+  }
+  const handled = await handler(req, res, url, effDeps);
   return { handled, status: res.statusCode, body: res.json(), res };
 }
 
@@ -239,6 +245,23 @@ test('GitHub Collab: 路由导出、回环限制、鉴权与只读模式拦截',
   }, { auth: { ok: () => false } });
   assert.equal(noAuth.status, 401);
   assert.equal(noAuth.body.code, 'UNAUTHORIZED');
+
+  // Fail-Closed：未传 auth 与 checkAuth 时必须拒绝 401
+  const failClosedGithub = await callHandler(handleGithubCollabApi, {
+    method: 'POST',
+    url: '/api/github/issue',
+    body: { title: 'Test', body: 'Hello', dryRun: true },
+  }, { omitAuth: true });
+  assert.equal(failClosedGithub.status, 401);
+  assert.equal(failClosedGithub.body.code, 'UNAUTHORIZED');
+
+  const failClosedStore = await callHandler(handleThemeStoreApi, {
+    method: 'POST',
+    url: '/api/themes/store/install',
+    body: { themeId: 'demo' },
+  }, { omitAuth: true });
+  assert.equal(failClosedStore.status, 401);
+  assert.equal(failClosedStore.body.code, 'UNAUTHORIZED');
 
   // 只读模式拦截非 dryRun 提交与 auth-login
   const roIssue = await callHandler(handleGithubCollabApi, {

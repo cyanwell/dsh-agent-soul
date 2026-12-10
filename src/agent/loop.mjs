@@ -1511,7 +1511,29 @@ export class AgentLoop {
             sessionId,
             latestUserText,
           });
-        } catch { pluginTailSections = []; }
+        } catch (tailErr) {
+          pluginTailSections = [];
+          const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
+          const safeMsg = String((tailErr && tailErr.message) || tailErr || 'unknown')
+            .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+            .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+            .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+            .slice(0, 180);
+          this._pluginTailErrorCount = (this._pluginTailErrorCount || 0) + 1;
+          this._lastPluginTailError = {
+            at: new Date().toISOString(),
+            sessionId: String(sessionId || ''),
+            code: errCode,
+            message: safeMsg,
+          };
+          if (!this._pluginTailErrLogged) this._pluginTailErrLogged = new Set();
+          if (this._pluginTailErrLogged.size > 200) this._pluginTailErrLogged.clear();
+          const dedupKey = `${String(sessionId || '')}:${errCode}:${safeMsg.slice(0, 64)}`;
+          if (!this._pluginTailErrLogged.has(dedupKey)) {
+            this._pluginTailErrLogged.add(dedupKey);
+            console.warn(`[agent-loop] pluginTailSections 采集异常（已降级跳过）session=${String(sessionId || '').slice(0, 24)} code=${errCode} err=${safeMsg}`);
+          }
+        }
       }
 
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：

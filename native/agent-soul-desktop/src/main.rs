@@ -850,7 +850,7 @@ struct AgentSoulApp {
     // v2.5 无痛检测更新状态（启动仅提醒一次 + 底栏胶囊 + 双模式应用）
     update_ui: UpdateUiState,
 
-    // v2.6.0 GitHub 反馈提 Issue / P3R 4K 壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询
+    // v2.6.0 GitHub 反馈提 Issue / P3R 4K 壁纸目录 / WorkerW 壁纸挂载 / P3R 斜切转场 / 情绪流光轮询 / 双端主题热同步
     github_feedback: GithubFeedbackState,
     p3r_wallpapers: P3rWallpaperCatalog,
     wallpaper_mount: Option<WallpaperMountState>,
@@ -858,6 +858,8 @@ struct AgentSoulApp {
     last_p3r_slug: Option<String>,
     last_p3r_cast: Option<String>,
     last_always_on_poll: Instant,
+    last_remote_theme_updated_at: Option<String>,
+    last_theme_sync_poll: Instant,
 
     live2d_state: Live2DState,
     live2d_bank: Live2DTextureBank,
@@ -1029,6 +1031,8 @@ impl AgentSoulApp {
             last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
             last_p3r_cast: saved_overrides.p3r_cast_id.clone(),
             last_always_on_poll: Instant::now() - Duration::from_secs(20),
+            last_remote_theme_updated_at: None,
+            last_theme_sync_poll: Instant::now(),
             toast: None,
             powertools,
         }
@@ -1179,6 +1183,13 @@ impl AgentSoulApp {
 
     /// 隐藏主窗口至系统托盘并进入零能耗休眠态。
     fn hide_to_tray(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.wallpaper_mount.is_some() {
+            // 动态壁纸挂载态严禁发送 Visible(false) 藏没桌面壁纸，仅提示用户当前正处于壁纸模式
+            if !silent {
+                self.show_toast("当前正处于动态壁纸模式，可在托盘菜单点击「退出动态壁纸」恢复窗口", true);
+            }
+            return;
+        }
         self.hidden_to_tray = true;
         self.allow_close = false;
         self.close_prompt_open = false;
@@ -1190,8 +1201,11 @@ impl AgentSoulApp {
         ctx.request_repaint();
     }
 
-    /// 从系统托盘或最小化态唤回并置顶聚焦主窗口，若此前处于休眠则立刻恢复正常心跳并刷新当前页。
+    /// 从系统托盘或最小化态唤回并置顶聚焦主窗口，若此前处于壁纸挂载或休眠态则立刻解除并恢复正常心跳。
     fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        if self.wallpaper_mount.is_some() {
+            self.toggle_wallpaper_mount(false);
+        }
         let was_hidden = self.hidden_to_tray || self.was_sleeping_in_tray;
         self.hidden_to_tray = false;
         self.was_sleeping_in_tray = false;
@@ -1460,6 +1474,7 @@ impl AgentSoulApp {
                 self.theme_center.last_gh_pr_msg = Some("正在校验并调用 GitHub CLI 提交主题 PR…".to_string());
                 self.api.submit_github_theme_pr(serde_json::json!({
                     "themeId": theme_id,
+                    "manifest": manifest,
                     "title": title,
                     "description": notes,
                 }));
@@ -1472,14 +1487,46 @@ impl AgentSoulApp {
 
     fn open_trusted_external_url(&mut self, url: &str) {
         let clean = url.trim();
-        if clean.starts_with("https://") && !clean.contains(['\r', '\n', '"']) {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", clean])
-                    .spawn();
+        if !clean.starts_with("https://") || clean.contains(['\r', '\n', '\0']) {
+            self.show_toast("已拦截不安全的外部链接（仅允许合法 https://）", false);
+            return;
+        }
+        let Ok(parsed) = url::Url::parse(clean) else {
+            self.show_toast("外部链接格式无效", false);
+            return;
+        };
+        if parsed.scheme() != "https" {
+            self.show_toast("已拦截非 HTTPS 外部链接", false);
+            return;
+        }
+        let safe_url = parsed.as_str();
+        #[cfg(target_os = "windows")]
+        {
+            // 直调 Win32 ShellExecuteW，彻底绕开 cmd.exe，杜绝命令注入与 `&` 参数截断
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+            let ret = unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                )
+            } as isize;
+            if ret > 32 {
+                self.show_toast("已在浏览器打开外部页面".to_string(), true);
+            } else {
+                self.show_toast(format!("调用系统浏览器失败 (ShellExecuteW={ret})"), false);
             }
-            self.show_toast("已在浏览器打开外部页面".to_string(), true);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            match launch_browser_url(safe_url) {
+                Ok(()) => self.show_toast("已在浏览器打开外部页面".to_string(), true),
+                Err(e) => self.show_toast(format!("打开外部页面失败: {e}"), false),
+            }
         }
     }
 
@@ -1513,8 +1560,10 @@ impl AgentSoulApp {
                     self.show_toast(format!("动态壁纸挂载失败: {e}"), false);
                 }
             }
-        } else if let Some(st) = self.wallpaper_mount.take() {
-            match wallpaper::unmount_hwnd_from_wallpaper(st.hwnd, &st) {
+        } else if let Some(mut st) = self.wallpaper_mount.take() {
+            let res = wallpaper::unmount_hwnd_from_wallpaper(st.hwnd, &st);
+            st.mark_cleaned_up();
+            match res {
                 Ok(()) => {
                     self.theme_center.wallpaper_mounted = false;
                     self.theme_center.wallpaper_status_msg =
@@ -3175,6 +3224,61 @@ impl AgentSoulApp {
                                 .map(|s| s.active_theme_id.as_str());
                             self.theme_center
                                 .update_remote_themes_from_values(&cat.themes, active_id);
+
+                            // Desktop <-> Web 双向热同步：非试穿预览期且远端 updatedAt 变化时热应用远端主题与覆写（绝不反向 POST 防死循环）
+                            if !self.theme_center.is_previewing() {
+                                if let Some(ref remote_state) = cat.state {
+                                    let ts_opt = remote_state
+                                        .updated_at
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    if let Some(ts) = ts_opt {
+                                        if self.last_remote_theme_updated_at.as_deref() != Some(ts) {
+                                            self.last_remote_theme_updated_at =
+                                                Some(ts.to_string());
+                                            let remote_id = remote_state.active_theme_id.trim();
+                                            if !remote_id.is_empty() {
+                                                let remote_theme = ThemeId::from_str_id(remote_id);
+                                                let cur_ov = active_theme_overrides();
+                                                let merged_ov =
+                                                    remote_state.overrides.apply_to_local(&cur_ov);
+                                                if remote_theme != active_theme()
+                                                    || merged_ov != cur_ov
+                                                {
+                                                    self.begin_theme_crossfade(
+                                                        ctx,
+                                                        remote_theme,
+                                                        &merged_ov,
+                                                    );
+                                                    if merged_ov.sync_avatar_on_theme_change {
+                                                        self.avatar_custom_active = false;
+                                                        self.live2d_state.sync_theme(remote_theme);
+                                                        self.live2d_bank
+                                                            .sync_theme(ctx, remote_theme);
+                                                        self.sync_stage_actor(remote_theme);
+                                                    }
+                                                    self.theme_center.sync_external_committed(
+                                                        remote_theme,
+                                                        merged_ov.clone(),
+                                                    );
+                                                    let _ = save_desktop_theme_pref(
+                                                        &self.prefs_dir,
+                                                        remote_theme,
+                                                    );
+                                                    let _ = save_desktop_theme_overrides_in_dir(
+                                                        &self.prefs_dir,
+                                                        &merged_ov,
+                                                    );
+                                                    self.theme_center.remote_sync_status =
+                                                        Some(("已从 Core 热同步".to_string(), true));
+                                                    ctx.request_repaint();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3182,6 +3286,15 @@ impl AgentSoulApp {
                     Ok(r) if r.ok => {
                         self.theme_center.remote_sync_status =
                             Some(("已同步 Core".to_string(), true));
+                        if let Some(ts) = r
+                            .state
+                            .as_ref()
+                            .and_then(|s| s.updated_at.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            self.last_remote_theme_updated_at = Some(ts.to_string());
+                        }
                         if !r.themes.is_empty() {
                             let active_id =
                                 r.state.as_ref().map(|s| s.active_theme_id.as_str());
@@ -3573,6 +3686,13 @@ impl AgentSoulApp {
             // 离线冷启动阶段或主窗隐藏至托盘休眠时，仅发轻量 /api/health 心跳，零后台多路轮询风暴
             return;
         }
+        // Desktop <-> Web 双向热同步：在线且非试穿预览时每 ~6s 轻量拉取一次远端主题状态
+        if !self.theme_center.is_previewing()
+            && self.last_theme_sync_poll.elapsed() >= Duration::from_secs(6)
+        {
+            self.last_theme_sync_poll = Instant::now();
+            self.api.fetch_themes();
+        }
         match self.tab {
             WorkspaceTab::Stage => {
                 self.api.fetch_status();
@@ -3669,7 +3789,7 @@ impl AgentSoulApp {
     /// - `03 NeoCeladonEditorial` & `08 SunlitConservatory`：暖宣纸/奶油纸顶栏 + `0.65px` 乌丝栏细线 + 衬线品牌字；
     /// - `09 AstrolabeLattice`：皇家深靛天文台 + 页签间 3px 纯矢量香槟菱形 + 6px 对称菱形香槟描边；
     /// - 全主题 Core 状态灯均可点击唤起 L2 Cinema Rack Focus 双光轨内核诊断总览弹窗！
-    fn render_top_chrome(&mut self, ctx: &egui::Context, dt: f32) {
+    fn render_top_chrome(&mut self, ctx: &egui::Context, _dt: f32) {
         let tp = active_palette();
         let cur_theme = active_theme();
         let active_accent = self.tab.accent();
@@ -3681,6 +3801,8 @@ impl AgentSoulApp {
         let floating_open = self.floating_companion_open;
         let floating_passthrough = self.is_floating_passthrough();
 
+        let is_horizon = matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
+        let is_p3r = cur_theme == ThemeId::P3rReload;
         let is_astral_island = cur_theme == ThemeId::SpatialAstralStudy || tp.floating_island_chrome;
         let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
         let is_paper_editorial = matches!(
@@ -3719,9 +3841,11 @@ impl AgentSoulApp {
         };
 
         // 02 星穹液璃：尊重 5 轴 BackdropMode 与 backdrop_opacity，再取 2K 背景供透明顶条衔接
+        // HORIZON 双视界严禁贴旧照片底图（必须无缝衔接径向渐变主画布）
         let top_overrides = active_theme_overrides();
         let top_bg_opacity = top_overrides.backdrop_opacity.clamp(0.0, 1.0);
         let astral_bg_src = if is_astral_island
+            && !is_horizon
             && top_overrides.backdrop_mode == BackdropMode::Image
             && top_bg_opacity > 0.01
         {
@@ -3750,30 +3874,55 @@ impl AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
 
 
-                // 02 星穹液璃：顶栏不画任何暗色通栏背景，无缝透出与工作区同源对齐的 2K 星夜背景
+                // 02 星穹液璃 / HORIZON 悬浮灵动岛：顶栏无缝透出同源背景
                 if is_astral_island {
                     let p = ui.painter().with_clip_rect(bar_rect);
-                    p.rect_filled(bar_rect, CornerRadius::ZERO, tp.bg_void);
-                    if let Some((bg_id, bg_sz)) = astral_bg_src {
-                        let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
-                        let img_a = (255.0 * top_bg_opacity).round().clamp(0.0, 255.0) as u8;
-                        p.image(
-                            bg_id,
+                    if is_horizon {
+                        soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                            &p,
                             screen_rect,
-                            uv,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                            tp.is_light,
                         );
-                        let veil_a = if self.tab == WorkspaceTab::Stage { 22 } else { 128 };
-                        p.rect_filled(
-                            bar_rect,
-                            CornerRadius::ZERO,
-                            palette::with_alpha(tp.bg_void, veil_a),
-                        );
+                    } else {
+                        p.rect_filled(bar_rect, CornerRadius::ZERO, tp.bg_void);
+                        if let Some((bg_id, bg_sz)) = astral_bg_src {
+                            let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                            let img_a = (255.0 * top_bg_opacity).round().clamp(0.0, 255.0) as u8;
+                            p.image(
+                                bg_id,
+                                screen_rect,
+                                uv,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                            );
+                            let veil_a = if self.tab == WorkspaceTab::Stage { 22 } else { 128 };
+                            p.rect_filled(
+                                bar_rect,
+                                CornerRadius::ZERO,
+                                palette::with_alpha(tp.bg_void, veil_a),
+                            );
+                        }
                     }
                 } else {
                     let p = ui.painter();
                     let y_bot = bar_rect.bottom() - 0.5;
-                    if is_paper_editorial {
+                    if is_p3r {
+                        // P3R Reload：2.5px 冰电青/角色强调色锐利底切线 + 左侧绯红战术斜切段
+                        p.line_segment(
+                            [
+                                pos2(bar_rect.left(), bar_rect.bottom() - 1.25),
+                                pos2(bar_rect.right(), bar_rect.bottom() - 1.25),
+                            ],
+                            Stroke::new(2.5_f32, tp.accent_primary),
+                        );
+                        let slash_w = (bar_rect.width() * 0.14).clamp(96.0, 168.0);
+                        let slash_pts = vec![
+                            pos2(bar_rect.left(), bar_rect.bottom() - 3.5),
+                            pos2(bar_rect.left() + slash_w + 10.0, bar_rect.bottom() - 3.5),
+                            pos2(bar_rect.left() + slash_w, bar_rect.bottom()),
+                            pos2(bar_rect.left(), bar_rect.bottom()),
+                        ];
+                        p.add(Shape::convex_polygon(slash_pts, tp.decor_seal, Stroke::NONE));
+                    } else if is_paper_editorial {
                         // 03 / 08：纯净 0.65px 乌丝栏细墨线，零霓虹发光横条
                         p.line_segment(
                             [pos2(bar_rect.left(), y_bot), pos2(bar_rect.right(), y_bot)],
@@ -3812,7 +3961,7 @@ impl AgentSoulApp {
                 let nav_compact = avail_w < 1260.0 || (tab_cnt > 7 && avail_w < 1420.0);
                 let ultra_compact = avail_w < 1180.0 || (tab_cnt > 7 && avail_w < 1280.0);
                 let show_seven_theme_pills =
-                    !is_astral_island && avail_w >= 1420.0 && (tab_cnt <= 7 || avail_w >= 1560.0);
+                    !is_astral_island && avail_w >= 1640.0 && (tab_cnt <= 7 || avail_w >= 1760.0);
 
                 // ── 02 星穹液璃专属：全透明顶条 + 正中央真毛玻璃大圆角灵动岛 + 右侧轻量微钮 ──
                 if is_astral_island {
@@ -4016,8 +4165,6 @@ impl AgentSoulApp {
                                     ui_motion::SpringConfig::SNAPPY,
                                 )
                                 .max(28.0);
-                            self.spring_pool
-                                .tick_and_request_repaint(ctx, dt.clamp(0.001, 0.033));
                             let cap_rect = Rect::from_min_size(
                                 pos2(nav_x, target.top()),
                                 vec2(nav_w, target.height()),
@@ -4573,8 +4720,6 @@ impl AgentSoulApp {
                                     ui_motion::SpringConfig::SNAPPY,
                                 )
                                 .max(28.0);
-                            self.spring_pool
-                                .tick_and_request_repaint(ctx, dt.clamp(0.001, 0.033));
                             let cap_rect = Rect::from_min_size(
                                 pos2(nav_x, target.top()),
                                 vec2(nav_w, target.height()),
@@ -5023,8 +5168,9 @@ impl AgentSoulApp {
                     Stroke::new(top_line_w, top_line_col),
                 );
 
+                let narrow_bar = bar_rect.width() < 1160.0;
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = if narrow_bar { 6.0 } else { 8.0 };
 
                     if is_obsidian {
                         // 01 玄曜终末战术左下状态列
@@ -5040,24 +5186,26 @@ impl AgentSoulApp {
                                 .font(FontId::monospace(11.0))
                                 .color(tp.text_secondary),
                         );
-                        paint_thin_vertical_sep(ui, 12.0, palette::with_alpha(tp.hairline, 125));
-                        let uptime_txt = self
-                            .status
-                            .as_ref()
-                            .and_then(|s| s.core.as_ref())
-                            .and_then(|c| c.uptime_sec)
-                            .map(|sec| {
-                                let h = sec / 3600;
-                                let m = (sec % 3600) / 60;
-                                let s = sec % 60;
-                                format!("CORE UPTIME: {h:02}:{m:02}:{s:02}")
-                            })
-                            .unwrap_or_else(|| self.lifecycle.status_label());
-                        ui.label(
-                            RichText::new(uptime_txt)
-                                .font(FontId::monospace(11.0))
-                                .color(tp.text_muted),
-                        );
+                        if !narrow_bar {
+                            paint_thin_vertical_sep(ui, 12.0, palette::with_alpha(tp.hairline, 125));
+                            let uptime_txt = self
+                                .status
+                                .as_ref()
+                                .and_then(|s| s.core.as_ref())
+                                .and_then(|c| c.uptime_sec)
+                                .map(|sec| {
+                                    let h = sec / 3600;
+                                    let m = (sec % 3600) / 60;
+                                    let s = sec % 60;
+                                    format!("CORE UPTIME: {h:02}:{m:02}:{s:02}")
+                                })
+                                .unwrap_or_else(|| self.lifecycle.status_label());
+                            ui.label(
+                                RichText::new(uptime_txt)
+                                    .font(FontId::monospace(11.0))
+                                    .color(tp.text_muted),
+                            );
+                        }
                     } else {
                         if is_astrolabe {
                             let (dr, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
@@ -5076,37 +5224,39 @@ impl AgentSoulApp {
                             tp.accent_primary,
                             self.elapsed,
                         );
-                        render_micro_dot(ui);
-                        render_micro_badge(
-                            ui,
-                            Some(IconKind::Layers),
-                            &self.lifecycle.status_label(),
-                            tp.text_secondary,
-                            self.elapsed,
-                        );
-                        if self.lifecycle.is_spawned_by_self() {
+                        if !narrow_bar {
                             render_micro_dot(ui);
-                            toggle_pill_switch(
+                            render_micro_badge(
                                 ui,
-                                &mut self.lifecycle.stop_on_exit,
-                                "关窗停 Core",
-                                tp.semantic_ok,
-                            )
-                            .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
+                                Some(IconKind::Layers),
+                                &self.lifecycle.status_label(),
+                                tp.text_secondary,
+                                self.elapsed,
+                            );
+                            if self.lifecycle.is_spawned_by_self() {
+                                render_micro_dot(ui);
+                                toggle_pill_switch(
+                                    ui,
+                                    &mut self.lifecycle.stop_on_exit,
+                                    "关窗停 Core",
+                                    tp.semantic_ok,
+                                )
+                                .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
+                            }
+                            render_micro_dot(ui);
+                            let token_ok = self.cfg.token.is_some();
+                            render_micro_badge(
+                                ui,
+                                Some(IconKind::Lock),
+                                if token_ok { "鉴权就绪" } else { "访客只读" },
+                                if token_ok {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.semantic_warn
+                                },
+                                self.elapsed,
+                            );
                         }
-                        render_micro_dot(ui);
-                        let token_ok = self.cfg.token.is_some();
-                        render_micro_badge(
-                            ui,
-                            Some(IconKind::Lock),
-                            if token_ok { "鉴权就绪" } else { "访客只读" },
-                            if token_ok {
-                                tp.semantic_ok
-                            } else {
-                                tp.semantic_warn
-                            },
-                            self.elapsed,
-                        );
                     }
 
                     render_micro_dot(ui);
@@ -7863,6 +8013,13 @@ impl eframe::App for AgentSoulApp {
                 TrayAction::ToggleFloatingCompanion => {
                     self.toggle_floating_companion(ctx);
                 }
+                TrayAction::ToggleWallpaperMode => {
+                    let next_enable = self.wallpaper_mount.is_none();
+                    self.toggle_wallpaper_mount(next_enable);
+                    if !next_enable {
+                        self.restore_from_tray(ctx);
+                    }
+                }
                 TrayAction::OpenChat => {
                     self.restore_from_tray(ctx);
                     self.switch_to_tab(WorkspaceTab::Chat);
@@ -7935,6 +8092,7 @@ impl eframe::App for AgentSoulApp {
             };
             let interval_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
                 hidden_or_minimized: true,
+                wallpaper_mounted: false,
                 floating_companion_open: self.floating_companion_open,
                 floating_active_60fps,
                 focused: false,
@@ -8139,6 +8297,7 @@ impl eframe::App for AgentSoulApp {
             || self.stage_ctrl.needs_continuous_60fps();
         let repaint_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             hidden_or_minimized: false,
+            wallpaper_mounted: self.wallpaper_mount.is_some(),
             floating_companion_open: self.floating_companion_open,
             floating_active_60fps,
             focused: main_focused,
@@ -8176,9 +8335,10 @@ impl eframe::App for AgentSoulApp {
             return;
         }
 
-        // ── 顶部琉璃导航栏（6 核心空间 · Zen 模式下自动隐去）& 底部极简状态栏 ──
+        // ── 顶部琉璃导航栏（6 核心空间 · Zen 或纯壁纸禅意模式下自动隐去）& 底部极简状态栏 ──
+        let wallpaper_zen = self.wallpaper_mount.is_some();
         let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode;
-        if !zen_active {
+        if !zen_active && !wallpaper_zen {
             self.render_top_chrome(ctx, dt);
             self.render_core_version_mismatch_banner(ctx);
             self.render_bottom_chrome(ctx);
@@ -8188,10 +8348,14 @@ impl eframe::App for AgentSoulApp {
 
         // ── 主工作区 ────────────────────────────────────────────────────────
         let tp = active_palette();
-        let inner_margin = match self.tab {
-            WorkspaceTab::Stage => Margin::same(0),
-            WorkspaceTab::Chat => Margin::same(12),
-            _ => Margin::same(16),
+        let inner_margin = if wallpaper_zen {
+            Margin::same(0)
+        } else {
+            match self.tab {
+                WorkspaceTab::Stage => Margin::same(0),
+                WorkspaceTab::Chat => Margin::same(12),
+                _ => Margin::same(16),
+            }
         };
         let mut stage_bounds: Option<Rect> = None;
         let mut stage_evaluated_this_frame = false;
@@ -8298,6 +8462,55 @@ impl eframe::App for AgentSoulApp {
                     );
                 }
 
+                // 纯壁纸禅意视图：挂载至桌面壁纸层时全屏纯净渲染当前主题动态视界 / P3R 4K 壁纸 / 主题 2K 舞台光影，零面板遮挡
+                if wallpaper_zen {
+                    let wp_painter = ui.painter().with_clip_rect(panel_full_rect);
+                    match cur_theme {
+                        ThemeId::HorizonVoid | ThemeId::HorizonPorcelain => {
+                            soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                                &wp_painter,
+                                panel_full_rect,
+                                tp.is_light,
+                            );
+                            let mood_shift = if cur_theme == ThemeId::HorizonVoid {
+                                match self.panels.current_mood_label() {
+                                    "focused" => 0.08,
+                                    "curious" => 0.22,
+                                    "delighted" => -0.14,
+                                    "alert" => 0.42,
+                                    "fatigued" => -0.28,
+                                    _ => 0.0,
+                                }
+                            } else {
+                                0.0
+                            };
+                            soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop(
+                                &wp_painter,
+                                panel_full_rect,
+                                &tp,
+                                mood_shift,
+                                self.elapsed,
+                                motion_mode,
+                            );
+                        }
+                        _ => {
+                            wp_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                            if let Some((bg_id, bg_sz)) = theme_bg_src {
+                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                wp_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
+                            } else {
+                                crate::ui_kit::paint_ambient_panel_backdrop(
+                                    &wp_painter,
+                                    panel_full_rect,
+                                    tp.accent_primary,
+                                    self.elapsed,
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 // 非 Stage 页全站铺设主题差异化柔化 2K 背景层（尊重 5 轴 BackdropMode / backdrop_opacity）
                 if self.tab != WorkspaceTab::Stage {
                     let bg_painter = ui.painter().with_clip_rect(panel_full_rect);
@@ -8307,18 +8520,36 @@ impl eframe::App for AgentSoulApp {
                     let repeat_x = (panel_full_rect.width() / 512.0).max(1.0);
                     let repeat_y = (panel_full_rect.height() / 512.0).max(1.0);
                     let tile_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(repeat_x, repeat_y));
+                    let is_horizon =
+                        matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
 
                     if overrides.backdrop_mode == BackdropMode::None {
-                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        if is_horizon {
+                            soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                                &bg_painter,
+                                panel_full_rect,
+                                tp.is_light,
+                            );
+                        } else {
+                            bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        }
                     } else if overrides.backdrop_mode == BackdropMode::Minimal {
-                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        if is_horizon {
+                            soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+                                &bg_painter,
+                                panel_full_rect,
+                                tp.is_light,
+                            );
+                        } else {
+                            bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
+                        }
                         bg_painter.image(
                             micro_tex_id,
                             panel_full_rect,
                             tile_uv,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 4),
                         );
-                    } else if overrides.backdrop_mode == BackdropMode::Ambient {
+                    } else if overrides.backdrop_mode == BackdropMode::Ambient && !is_horizon {
                         bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                         crate::ui_kit::paint_ambient_panel_backdrop(
                             &bg_painter,
@@ -8335,8 +8566,7 @@ impl eframe::App for AgentSoulApp {
                     } else {
                         match cur_theme {
                             ThemeId::HorizonVoid => {
-                                // 事件视界 · HORIZON V8：深渊钴黑宇宙径向渐变 (#07122A -> #030816 -> #01030A)
-                                // + 通透 4 层黑洞引力奇点与 6 道超细微戴森环，严禁叠任何照片底图或糊黑纱
+                                // 事件视界 · HORIZON V8（同时覆盖 Image 与 Ambient 模式，严禁 Ambient 短路吞黑洞）
                                 soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
                                     &bg_painter,
                                     panel_full_rect,
@@ -8368,8 +8598,7 @@ impl eframe::App for AgentSoulApp {
                                 );
                             }
                             ThemeId::HorizonPorcelain => {
-                                // 视界瓷白 · HORIZON Porcelain：博物馆级瓷白晴空径向渐变 (#FBFDFF -> #F3F7FD -> #E6EFFA)
-                                // + 极淡深渊钴蓝水墨奇点与细微轨道弧，严禁叠任何古风纸灯笼回退图
+                                // 视界瓷白 · HORIZON Porcelain（同时覆盖 Image 与 Ambient 模式）
                                 soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
                                     &bg_painter,
                                     panel_full_rect,
@@ -8432,13 +8661,7 @@ impl eframe::App for AgentSoulApp {
                                     ThemeId::GeminiStarcat => 126.0_f32,
                                     ThemeId::GoldenDuskStudy => 136.0_f32,
                                     ThemeId::AbyssalBiolume => 142.0_f32,
-                                    ThemeId::P3rReload => {
-                                        if tp.is_light {
-                                            112.0_f32
-                                        } else {
-                                            122.0_f32
-                                        }
-                                    }
+                                    ThemeId::P3rReload => 68.0_f32,
                                     _ => 148.0_f32,
                                 };
                                 // 提案 A 共享背景暗纱平滑插值：Stage(22) <---> Chat(base_veil)
@@ -8669,6 +8892,11 @@ impl eframe::App for AgentSoulApp {
                             Some(&mut self.stage_ctrl),
                             frame_id,
                             &telem,
+                            if cur_theme == ThemeId::P3rReload {
+                                theme_bg_src
+                            } else {
+                                None
+                            },
                         );
                         if let Some(act) = act_opt {
                             if self.live2d_state.action != act {
@@ -8920,9 +9148,28 @@ impl eframe::App for AgentSoulApp {
         }
 
         // ── v2.6.0 实时情绪流光边框（MoodBorderBeam）& P3R 对角线斜切转场 ──
-        {
+        if !wallpaper_zen {
             let ov = active_theme_overrides();
-            if ov.mood_border_beam {
+            let cur_theme_fg = active_theme();
+            let any_modal_open = self.kernel_diag_open
+                || self.github_feedback.open
+                || self.close_prompt_open
+                || self.palette_state.open
+                || self.settings.wizard_open
+                || self.update_ui.modal_open
+                || self.focused_dim.is_some();
+            let is_paper_theme = matches!(
+                cur_theme_fg,
+                ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+            );
+            if ov.mood_border_beam && !any_modal_open && !is_paper_theme {
+                let mood_label = self.panels.current_mood_label();
+                let beam_state = soul_gfx::aesthetics::MoodBeamState::from_str_loose(mood_label);
+                let eff_beam_motion = if beam_state == soul_gfx::aesthetics::MoodBeamState::Calm {
+                    theme::MotionMode::Off
+                } else {
+                    motion_mode
+                };
                 let fg_painter = ctx.layer_painter(egui::LayerId::new(
                     Order::Foreground,
                     Id::new("mood_border_beam_layer"),
@@ -8932,9 +9179,9 @@ impl eframe::App for AgentSoulApp {
                     &fg_painter,
                     screen.shrink(1.0),
                     if tp.use_chamfer { 3.0 } else { 10.0 },
-                    self.panels.current_mood_label(),
+                    beam_state,
                     self.elapsed,
-                    motion_mode,
+                    eff_beam_motion,
                 );
             }
             if self.p3r_wipe_progress < 1.0 {
@@ -8955,31 +9202,15 @@ impl eframe::App for AgentSoulApp {
         }
 
         // ── v2.5 非侵入式更新提醒与双模式应用卡（内部 ModalPop 自控进退场） ──
-        {
+        if !wallpaper_zen {
             let upd_acts = render_update_modal(ctx, &mut self.update_ui, self.elapsed);
             if !upd_acts.is_empty() {
                 self.apply_update_ui_actions(ctx, upd_acts);
             }
         }
 
-        // ── v2.6.0 GitHub 反馈 / 一键脱敏提 Issue 模态窗（带 Rack-Focus 景深暗纱） ──
-        if self.github_feedback.open {
-            let scrim_t = ui_motion::animate_bool(
-                ctx,
-                Id::new("github_feedback_rack_focus"),
-                self.github_feedback.open,
-                0.20,
-            );
-            let scrim_painter = ctx.layer_painter(egui::LayerId::new(
-                Order::Middle,
-                Id::new("github_feedback_scrim"),
-            ));
-            liquid_glass::paint_rack_focus_scrim(
-                &scrim_painter,
-                ctx.screen_rect(),
-                scrim_t,
-                tp.is_light,
-            );
+        // ── v2.6.0 GitHub 反馈 / 一键脱敏提 Issue 模态窗（内部自带 ModalPop 进退场与单层 Rack-Focus 景深遮罩） ──
+        if !wallpaper_zen {
             if let Some(fb_act) =
                 render_github_feedback_modal(ctx, &mut self.github_feedback, self.elapsed)
             {
@@ -9017,8 +9248,9 @@ impl eframe::App for AgentSoulApp {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         // 若主窗口正挂载在桌面动态壁纸层，退出前安全清理 WorkerW 句柄避免桌面残影
-        if let Some(wp_st) = self.wallpaper_mount.take() {
+        if let Some(mut wp_st) = self.wallpaper_mount.take() {
             wallpaper::cleanup_wallpaper_on_exit(wp_st.hwnd);
+            wp_st.mark_cleaned_up();
         }
         // 提示音：断开事件流、停掉后台线程与正在放的声音（最多等 1.5 秒）
         notify::shutdown();
@@ -9740,13 +9972,45 @@ fn launch_browser_url(safe_url: &str) -> Result<(), String> {
 
 fn render_toast_pill(ui: &mut Ui, icon: IconKind, text: &str, color: Color32, elapsed: f32) {
     let tp = active_palette();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), tp.text_primary);
-    let w = (8.0 + 12.0 + 5.0 + galley.size().x + 10.0).ceil();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+    let max_pill_w = 240.0_f32;
+    let max_text_w = (max_pill_w - 35.0).max(80.0);
+    let mut display_text = text.to_string();
+    let mut truncated = false;
+    let mut galley = ui.painter().layout_no_wrap(
+        display_text.clone(),
+        FontId::proportional(11.0),
+        tp.text_primary,
+    );
+    if galley.size().x > max_text_w {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let cand: String = chars[..mid].iter().collect::<String>() + "…";
+            let g = ui
+                .painter()
+                .layout_no_wrap(cand, FontId::proportional(11.0), tp.text_primary);
+            if g.size().x <= max_text_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        display_text = chars[..lo].iter().collect::<String>() + "…";
+        truncated = true;
+        galley = ui.painter().layout_no_wrap(
+            display_text,
+            FontId::proportional(11.0),
+            tp.text_primary,
+        );
+    }
+    let w = (8.0 + 12.0 + 5.0 + galley.size().x + 10.0)
+        .ceil()
+        .min(max_pill_w);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(
             rect,
             CornerRadius::same(10),
@@ -9758,12 +10022,15 @@ fn render_toast_pill(ui: &mut Ui, icon: IconKind, text: &str, color: Color32, el
             Stroke::new(1.0_f32, palette::with_alpha(color, 130)),
             StrokeKind::Inside,
         );
-        paint_icon(p, pos2(rect.left() + 13.0, rect.center().y), 11.5, icon, color, elapsed);
+        paint_icon(&p, pos2(rect.left() + 13.0, rect.center().y), 11.5, icon, color, elapsed);
         p.galley(
             pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
             galley,
             tp.text_primary,
         );
+    }
+    if truncated {
+        resp.on_hover_text(text);
     }
 }
 
@@ -10346,7 +10613,39 @@ mod v25_modal_guard_tests {
         });
         assert!(off_stage.is_some_and(|ms| ms >= 1000));
 
-        // 7. 动态托盘 Tooltip 格式化验证
+        // 7. 动态壁纸挂载且未被遮挡时稳定按 Full=33ms(30fps) / Reduced=80ms / Off=1000ms 驱动
+        assert_eq!(
+            compute_idle_repaint_interval_ms(RepaintBudgetInput {
+                wallpaper_mounted: true,
+                focused: false,
+                motion_mode: theme::MotionMode::Full,
+                online: true,
+                ..Default::default()
+            }),
+            Some(33)
+        );
+        assert_eq!(
+            compute_idle_repaint_interval_ms(RepaintBudgetInput {
+                wallpaper_mounted: true,
+                focused: false,
+                motion_mode: theme::MotionMode::Reduced,
+                online: true,
+                ..Default::default()
+            }),
+            Some(80)
+        );
+        assert_eq!(
+            compute_idle_repaint_interval_ms(RepaintBudgetInput {
+                wallpaper_mounted: true,
+                focused: false,
+                motion_mode: theme::MotionMode::Off,
+                online: true,
+                ..Default::default()
+            }),
+            Some(1000)
+        );
+
+        // 8. 动态托盘 Tooltip 格式化验证
         assert!(format_tray_tooltip(true, Some(9), false, None).contains("在线 (延迟 9ms)"));
         assert!(format_tray_tooltip(true, Some(9), true, None).contains("后台待命"));
         assert!(format_tray_tooltip(true, Some(9), false, Some("2.6.0")).contains("发现新版本 v2.6.0"));
@@ -10384,6 +10683,7 @@ fn format_tray_tooltip(
 #[derive(Debug, Clone, Copy, Default)]
 struct RepaintBudgetInput {
     hidden_or_minimized: bool,
+    wallpaper_mounted: bool,
     floating_companion_open: bool,
     floating_active_60fps: bool,
     focused: bool,
@@ -10418,6 +10718,15 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
 
     if i.springs_or_morph_active {
         return Some(0);
+    }
+
+    // 动态壁纸挂载态（未遮挡进入主循环时）：稳定 30fps/12.5fps/1fps 丝滑驱动，杜绝失焦跌成 1~4fps 幻灯片
+    if i.wallpaper_mounted {
+        return match i.motion_mode {
+            theme::MotionMode::Full => Some(33),
+            theme::MotionMode::Reduced => Some(80),
+            theme::MotionMode::Off => Some(1000),
+        };
     }
 
     let rig_surface = i.is_stage_tab || i.chat_rig_visible;

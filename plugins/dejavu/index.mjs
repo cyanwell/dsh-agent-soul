@@ -40,6 +40,7 @@ export const meta = {
 };
 
 export async function activate(ctx) {
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
   const hostConfig = ctx.config || {};
   const dataDir = ctx.dataDir || hostConfig.dataDir || '';
   const pluginDataDir = ctx.pluginDataDir || (dataDir ? path.join(dataDir, 'plugins', 'dejavu', 'data') : '');
@@ -51,12 +52,14 @@ export async function activate(ctx) {
   const modelDir = resolveModelDir({ dataDir, hostConfig, pluginCfg });
   const uiHtmlPath = path.join(HERE, 'ui', 'dejavu.html');
 
-  // 初始化表结构（幂等，若复用既有 echo-graph.db 完整保留存量认识卡）
-  try {
-    const initDb = openSqlite(dbPath, { mode: 'readwrite' });
-    try { ensureDejaVuSchema(initDb); } finally { try { initDb.close(); } catch {} }
-  } catch (e) {
-    ctx.log('初始化既视感数据库异常：' + String(e?.message || e), 'warn');
+  // 初始化表结构（幂等，若复用既有 echo-graph.db 完整保留存量认识卡；只读模式绝不建库/写库）
+  if (!isReadonly) {
+    try {
+      const initDb = openSqlite(dbPath, { mode: 'readwrite' });
+      try { ensureDejaVuSchema(initDb); } finally { try { initDb.close(); } catch {} }
+    } catch (e) {
+      ctx.log('初始化既视感数据库异常：' + String(e?.message || e), 'warn');
+    }
   }
 
   const log = (msg, level = 'info') => {
@@ -69,6 +72,7 @@ export async function activate(ctx) {
     modelDir,
     extraNonHumanPrefixes: pluginCfg.extraNonHumanPrefixes,
     config: pluginCfg.engine,
+    readonly: isReadonly,
     log,
   });
 
@@ -144,6 +148,7 @@ export async function activate(ctx) {
     dbPath,
     dataDir,
     uiHtmlPath,
+    readonly: isReadonly,
     log,
   });
   ctx.registerRoute('*', '/api/p/dejavu', httpHandler);
@@ -244,13 +249,15 @@ export async function activate(ctx) {
     handler: async (args = {}) => continuity.preview(args || {}),
   });
 
-  // 4. 后台预热与受管异步工人
-  ctx.setTimeout(() => {
-    engine.warm().catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'));
-  }, 1500);
+  // 4. 后台预热与受管异步工人（只读模式绝不启动后台写库工人）
+  if (!isReadonly) {
+    ctx.setTimeout(() => {
+      engine.warm().catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'));
+    }, 1500);
 
-  if (pluginCfg.worker.enabled !== false) {
-    worker.start();
+    if (pluginCfg.worker.enabled !== false) {
+      worker.start();
+    }
   }
 
   ctx.onDispose(() => {

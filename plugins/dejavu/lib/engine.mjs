@@ -390,6 +390,7 @@ export function createDejaVuEngine(options = {}) {
     ? path.resolve(options.modelDir)
     : (process.env.ECHO_BGE_MODEL_DIR ? path.resolve(process.env.ECHO_BGE_MODEL_DIR) : '');
   const customEmbedder = typeof options.embedder === 'function' ? options.embedder : null;
+  const readonly = Boolean(options.readonly);
   const log = typeof options.log === 'function' ? options.log : () => {};
   const cfg = Object.assign({}, DEJAVU_DEFAULTS, options.config || {});
   if (Array.isArray(options.extraNonHumanPrefixes)) {
@@ -481,6 +482,22 @@ export function createDejaVuEngine(options = {}) {
     if (!force && stamp && stamp === lastDbStamp && cardsCache.length > 0) {
       return { loaded: cardsCache.length, cached: true };
     }
+    if (readonly) {
+      let db = null;
+      try {
+        db = openSqlite(dbPath, { mode: 'readonly' });
+        const list = listCards(db, { status: 'active', includeVec: true });
+        cardsCache = list.filter((c) => c.vec && c.vec.length === VEC_DIM);
+        lastDbStamp = readDbStamp(dbPath);
+        return { loaded: cardsCache.length, totalActive: list.length };
+      } catch {
+        cardsCache = [];
+        lastDbStamp = readDbStamp(dbPath);
+        return { loaded: 0, totalActive: 0 };
+      } finally {
+        if (db) { try { db.close(); } catch {} }
+      }
+    }
     const db = openSqlite(dbPath, { mode: 'readwrite' });
     try {
       ensureDejaVuSchema(db);
@@ -522,9 +539,9 @@ export function createDejaVuEngine(options = {}) {
     }
 
     reload(false);
-    if (cardsCache.length < 3) {
+    if (cardsCache.length === 0) {
       lastMs = Date.now() - t0;
-      return { ok: true, hit: false, reason: 'cards_insufficient', activeCards: cardsCache.length, ms: lastMs };
+      return { ok: true, hit: false, reason: 'cards_insufficient', activeCards: 0, ms: lastMs };
     }
 
     const [qv] = await embedCls([rawText], true);
@@ -549,10 +566,30 @@ export function createDejaVuEngine(options = {}) {
       varSum += d * d;
     }
     const std = Math.sqrt(varSum / N) || 1e-6;
-    const z = (bestS - mean) / std;
+    const z = N >= 2 ? (bestS - mean) / std : 0;
+    const gap12 = N >= 2 ? (bestS - secondS) : bestS;
     const topCard = cardsCache[bestIdx];
     const needS1 = flt.han < cfg.shortHanThresh ? cfg.shortS1Min : cfg.s1Min;
-    const pass = bestS >= needS1 && z >= cfg.zMin;
+
+    // 根治 Samuelson 不等式数学死锁（N <= 10 时 z_max <= sqrt(N-1) <= 3.0 < 3.1 恒假）：
+    //   - 1 <= N < 3：高绝对余弦门控 >= max(needS1, 0.72)
+    //   - 3 <= N < 15：自适应 z-score 上限 + 高余弦 (>= max(needS1, 0.64)) + Top1-Top2 间隔 (>= 0.05) 双门控
+    //   - N >= 15：保持原严格 z >= zMin (3.1) 门控
+    let pass = false;
+    let failReason = 'below_z';
+    if (N < 3) {
+      const smallNeedS1 = Math.max(needS1, 0.72);
+      pass = bestS >= smallNeedS1;
+      failReason = 'below_s1';
+    } else if (N < 15) {
+      const smallNeedS1 = Math.max(needS1, 0.64);
+      const effectiveZMin = Math.min(cfg.zMin, Math.max(1.15, 0.72 * Math.sqrt(N - 1)));
+      pass = bestS >= smallNeedS1 && z >= effectiveZMin && gap12 >= 0.05;
+      failReason = bestS < smallNeedS1 ? 'below_s1' : (gap12 < 0.05 ? 'below_gap' : 'below_z');
+    } else {
+      pass = bestS >= needS1 && z >= cfg.zMin;
+      failReason = bestS < needS1 ? 'below_s1' : 'below_z';
+    }
 
     if (!dryRun && turnKey) {
       pruneMaps();
@@ -564,8 +601,8 @@ export function createDejaVuEngine(options = {}) {
       return {
         ok: true,
         hit: false,
-        reason: bestS < needS1 ? 'below_s1' : 'below_z',
-        top: { cardId: topCard.cardId, topic: topCard.topic, s1: +bestS.toFixed(4), z: +z.toFixed(2), gap12: +(bestS - secondS).toFixed(4) },
+        reason: failReason,
+        top: { cardId: topCard.cardId, topic: topCard.topic, s1: +bestS.toFixed(4), z: +z.toFixed(2), gap12: +gap12.toFixed(4) },
         ms: lastMs,
       };
     }
@@ -590,7 +627,7 @@ export function createDejaVuEngine(options = {}) {
     totalHits += 1;
     const hint = formatDejaVuHint(topCard, bestS, cfg);
 
-    if (!dryRun && dbPath) {
+    if (!dryRun && !readonly && dbPath) {
       try {
         const db = openSqlite(dbPath, { mode: 'readwrite' });
         try { touchCardRecalled(db, topCard.cardId); } finally { try { db.close(); } catch {} }

@@ -233,13 +233,44 @@ if (fs.existsSync(V22_ASSETS_SRC)) {
   if (badAssets.length) die('assets/v22/ 包含禁用条目，拒绝打包：' + badAssets.slice(0, 10).join(', '));
 }
 
+// gsv.cpp/ 本地 TTS 工具链与脚本随便携/安装包进入根目录 gsv.cpp/（只收 git 跟踪文件、遵循隐私门禁）
+const GSV_SRC = path.join(DEV, 'gsv.cpp');
+if (fs.existsSync(GSV_SRC)) {
+  const dstGsv = path.join(STAGE, 'gsv.cpp');
+  const copyGsvTree = (from, to, rel = '') => {
+    let n = 0;
+    for (const e of fs.readdirSync(from, { withFileTypes: true })) {
+      const r = rel ? rel + '/' + e.name : e.name;
+      if (isDevelopmentResidualName(e.name) || isPayloadNote(r) || isTestArtifact(r)) continue;
+      const abs = path.join(from, e.name);
+      if (fs.lstatSync(abs).isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules' || e.name.startsWith('_')) continue;
+        n += copyGsvTree(abs, path.join(to, e.name), r);
+      } else if (e.isFile()) {
+        if (!TRACKED('gsv.cpp/' + r)) continue;
+        fs.mkdirSync(to, { recursive: true });
+        fs.copyFileSync(abs, path.join(to, e.name));
+        n += 1;
+      }
+    }
+    return n;
+  };
+  const gsvN = copyGsvTree(GSV_SRC, dstGsv);
+  log('  gsv.cpp/ ' + gsvN + ' 个文件（只收 git 跟踪的本地语音代理与安装脚本）');
+  if (fs.existsSync(dstGsv)) {
+    const badGsv = findForbiddenPayloadEntries(dstGsv);
+    if (badGsv.length) die('gsv.cpp/ 包含禁用条目，拒绝打包：' + badGsv.slice(0, 10).join(', '));
+  }
+}
+
 fs.mkdirSync(path.join(STAGE, 'workspace'), { recursive: true });
 const wsr = path.join(SHELL, 'workspace/README.txt');
 fs.writeFileSync(path.join(STAGE, 'workspace/README.txt'), fs.existsSync(wsr) ? fs.readFileSync(wsr) : '这里是工作区。\n', 'utf8');
 log('  workspace/README.txt');
 
-// ── ①c 整包隐私检查：app + plugins + assets + 根目录文档 ──
-for (const sub of ['app', 'plugins', 'assets']) {
+// ── ①c 整包隐私检查：app + plugins + assets + gsv.cpp + 根目录文档 ──
+for (const sub of ['app', 'plugins', 'assets', 'gsv.cpp']) {
   const dir = path.join(STAGE, sub);
   if (fs.existsSync(dir)) execFileSync(process.execPath, [GUARD, '--check-dir', dir, '--check-ids'], { stdio: 'inherit' });
 }
@@ -314,21 +345,47 @@ rmrf(ZIP);
 const zipRawNames = createPosixZip(STAGE, ZIP);
 log('  ' + (fs.statSync(ZIP).size / 1048576).toFixed(1) + ' MB（' + zipRawNames.length + ' 条，0 条反斜杠）');
 
-// ── ②b htmlpatch：只换界面 ──
+// ── ②b htmlpatch：只换界面（含 src/web 顶层 + 递归 src/web/shared/ 与 src/web/themes/）──
 log('[' + VER + '] 2b/5 htmlpatch（POSIX `/` 分隔符）');
 const WEB = path.join(STAGE, 'app', VER, 'src', 'web');
 const patchStage = path.join(DEV, 'dist/build/_htmlpatch');
 rmrf(patchStage);
-const patchFiles = fs.readdirSync(WEB, { withFileTypes: true })
-  .filter((e) => e.isFile() && /\.(html|css|js)$/i.test(e.name) && !e.name.includes('.bak-'));
+const patchFiles = [];
 let patchBytes = 0;
-for (const e of patchFiles) {
-  const dst = path.join(patchStage, 'app', VER, 'src', 'web');
-  fs.mkdirSync(dst, { recursive: true });
-  fs.copyFileSync(path.join(WEB, e.name), path.join(dst, e.name));
-  patchBytes += fs.statSync(path.join(WEB, e.name)).size;
+const copyPatchFile = (srcAbs, relWebPath) => {
+  const dstAbs = path.join(patchStage, 'app', VER, 'src', 'web', relWebPath);
+  fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+  fs.copyFileSync(srcAbs, dstAbs);
+  patchFiles.push(relWebPath);
+  patchBytes += fs.statSync(srcAbs).size;
+};
+const copyWebSubtree = (subName) => {
+  const subRoot = path.join(WEB, subName);
+  if (!fs.existsSync(subRoot)) return;
+  const visit = (dir, rel = subName) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (isDevelopmentResidualName(e.name) || e.name.includes('.bak-')) continue;
+      const abs = path.join(dir, e.name);
+      const r = rel + '/' + e.name;
+      if (isPayloadNote(r) || isTestArtifact(r)) continue;
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules') continue;
+        visit(abs, r);
+      } else if (e.isFile() && !/\.mjs$/i.test(e.name)) {
+        copyPatchFile(abs, r);
+      }
+    }
+  };
+  visit(subRoot, subName);
+};
+for (const e of fs.readdirSync(WEB, { withFileTypes: true })) {
+  if (e.isFile() && /\.(html|css|js)$/i.test(e.name) && !e.name.includes('.bak-') && !isDevelopmentResidualName(e.name)) {
+    copyPatchFile(path.join(WEB, e.name), e.name);
+  }
 }
-log('  ' + patchFiles.length + ' 个界面文件 / ' + (patchBytes / 1024).toFixed(0) + ' KB（排除 .mjs 与 .bak-*）');
+copyWebSubtree('shared');
+copyWebSubtree('themes');
+log('  ' + patchFiles.length + ' 个界面文件 / ' + (patchBytes / 1024).toFixed(0) + ' KB（含 shared/ 与 themes/，排除 .mjs 与 .bak-*）');
 rmrf(HTMLPATCH);
 const patchRawNames = createPosixZip(patchStage, HTMLPATCH);
 log('  ' + (fs.statSync(HTMLPATCH).size / 1024).toFixed(0) + ' KB（' + patchRawNames.length + ' 条，0 条反斜杠）');

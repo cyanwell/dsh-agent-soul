@@ -54,6 +54,7 @@ const NAV_ITEMS = [
 ];
 
 const ACTIVE_ALIAS_MAP = {
+  vital: 'lumen',
   aurabot: 'events',
   waker: 'events',
   ask: 'events',

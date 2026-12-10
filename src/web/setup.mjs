@@ -6,6 +6,7 @@
 //
 // ★ 完整灵魂形态：不提供精简模式（mode: memory），不拆外挂包。
 // ★ 首页跳转只针对真正的新安装：没完成过向导、且一个会话都没有。老用户永远不会被拦。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,9 +30,14 @@ export function readSetupState(dataDir) {
 export function markSetupComplete(dataDir, now = new Date()) {
   const f = setupStatePath(dataDir);
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  const tmp = f + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify({ completedAt: now.toISOString() }, null, 2), 'utf8');
-  fs.renameSync(tmp, f);
+  const tmp = f + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ completedAt: now.toISOString() }, null, 2), 'utf8');
+    fs.renameSync(tmp, f);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   return readSetupState(dataDir);
 }
 
@@ -358,10 +364,15 @@ export function saveSetupConfig(payload, { root = appRoot() } = {}) {
   }
 
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-  const tmp = cfgPath + '.tmp-' + process.pid;
+  const tmp = cfgPath + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
   const serialized = JSON.stringify(next, null, 2) + '\n';
-  fs.writeFileSync(tmp, serialized, 'utf8');
-  fs.renameSync(tmp, cfgPath);
+  try {
+    fs.writeFileSync(tmp, serialized, 'utf8');
+    fs.renameSync(tmp, cfgPath);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 
   return {
     ok: true,

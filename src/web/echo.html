@@ -861,6 +861,219 @@
     color: var(--status-ok);
   }
 
+  /* ── 5.5 分类天文星图（ECHO Graph v2 Star Map） ─────────────────────────── */
+  .star-toolbar {
+    padding: 13px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-strong);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .star-ctrl-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .star-ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .star-legend-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+  .star-rel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: all 160ms var(--ease-out);
+  }
+  .star-rel-chip:hover {
+    color: var(--text-primary);
+    border-color: var(--border-glow);
+    transform: translateY(-1px);
+  }
+  .star-rel-chip.active {
+    color: var(--text-primary);
+    border-color: var(--rel-color, var(--border-glow));
+    background: color-mix(in srgb, var(--rel-color, var(--accent-ice)) 18%, var(--bg-surface));
+    box-shadow: 0 2px 10px color-mix(in srgb, var(--rel-color, var(--accent-ice)) 20%, transparent);
+    font-weight: 600;
+  }
+  .star-rel-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+    box-shadow: 0 0 6px currentColor;
+  }
+  .star-rel-cnt {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    opacity: 0.82;
+  }
+  .star-stage-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.55fr) minmax(300px, 360px);
+    gap: 14px;
+    align-items: stretch;
+  }
+  .star-canvas-wrap {
+    position: relative;
+    border-radius: var(--radius-lg, 16px);
+    border: 1px solid var(--border-glow);
+    overflow: hidden;
+    min-height: 580px;
+    height: 64vh;
+    max-height: 760px;
+    background: #070B16;
+    box-shadow: var(--shadow-glass);
+  }
+  [data-color-scheme="light"] .star-canvas-wrap,
+  [data-theme="paper"] .star-canvas-wrap,
+  [data-theme="light"] .star-canvas-wrap {
+    background: #F4F1EA;
+    border-color: var(--border-default);
+  }
+  #starCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: grab;
+  }
+  #starCanvas.dragging { cursor: grabbing; }
+  .star-hud-top {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    pointer-events: none;
+  }
+  .star-hud-badge {
+    pointer-events: auto;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    background: color-mix(in srgb, var(--bg-surface-strong) 86%, transparent);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    backdrop-filter: blur(8px);
+  }
+  .star-hud-zoom {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    gap: 5px;
+  }
+  .star-hud-zoom button {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface-strong) 88%, transparent);
+    color: var(--text-primary);
+    font-size: 14px;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .star-hud-zoom button:hover {
+    border-color: var(--border-glow);
+    background: var(--bg-elevated);
+  }
+  .star-tooltip {
+    position: absolute;
+    pointer-events: none;
+    z-index: 12;
+    max-width: 280px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--bg-surface-strong);
+    border: 1px solid var(--border-glow);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    display: none;
+  }
+  .star-inspector {
+    border-radius: var(--radius-lg, 16px);
+    background: var(--bg-surface-strong);
+    border: 1px solid var(--border-subtle);
+    padding: 15px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    max-height: 64vh;
+    min-height: 580px;
+    overflow-y: auto;
+  }
+  .star-insp-kpis {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .star-insp-kpi {
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+  .star-insp-kpi .k { font-size: 10.5px; color: var(--text-muted); }
+  .star-insp-kpi .v { font-size: 14px; font-weight: 600; font-family: var(--font-mono); color: var(--text-primary); margin-top: 2px; }
+  .star-rel-group {
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .star-neighbor-btn {
+    width: 100%;
+    text-align: left;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .star-neighbor-btn:hover {
+    border-color: var(--border-glow);
+    background: var(--bg-hover);
+  }
+
   /* ── 6. 同步 / 体检 / 日记 / 原文证据抽屉 ──────────────────────────────── */
   .kv-line {
     display: flex;
@@ -1027,6 +1240,8 @@
   @media (max-width: 1020px) {
     .hmm-telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .hmm-stage-grid { grid-template-columns: 1fr; }
+    .star-stage-grid { grid-template-columns: 1fr; }
+    .star-inspector { min-height: 320px; max-height: none; }
   }
   @media (max-width: 860px) {
     .diary-layout { grid-template-columns: 1fr; }
@@ -1093,6 +1308,10 @@
         <span>记忆检索结果</span>
         <span class="tab-badge" id="badgeSearchCount">0</span>
       </button>
+      <button class="as-tab" data-tab="starmap" type="button" aria-selected="false">
+        <span>✦ 分类天文星图</span>
+        <span class="tab-badge" id="badgeStarCount">—</span>
+      </button>
       <button class="as-tab" data-tab="ledger" type="button" aria-selected="false">
         <span>《墨》SQLite 主动记忆</span>
         <span class="tab-badge" id="badgeLedgerCount">—</span>
@@ -1118,6 +1337,60 @@
           </div>
         </div>
       </div>
+    </div>
+  </section>
+
+  <!-- Tab 1.5: 分类天文星图（ECHO Graph v2） -->
+  <section class="tab-panel" id="panel-starmap">
+    <div class="star-toolbar">
+      <div class="star-ctrl-row">
+        <div class="star-ctrl-group">
+          <div class="scope-switch" id="starModeSwitch" role="tablist" aria-label="星图视角模式">
+            <button type="button" class="scope-btn active" data-star-mode="relation" aria-selected="true">✦ 关系星座视图</button>
+            <button type="button" class="scope-btn" data-star-mode="platform" aria-selected="false">◎ 平台拓扑视图</button>
+          </div>
+          <select class="as-input" id="starLimitSelect" style="width:auto;height:32px;padding:0 9px;font-size:12px" title="星图采样节点上限">
+            <option value="120">采样 120 星体</option>
+            <option value="220" selected>采样 220 星体</option>
+            <option value="360">采样 360 星体</option>
+          </select>
+          <input class="as-input" id="starSearchInput" type="search" placeholder="高亮 / 定位星体关键词… (Enter)" style="width:210px;height:32px;padding:0 10px;font-size:12px">
+        </div>
+        <div class="star-ctrl-group">
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnStarResetCam">居中复位</button>
+          <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnStarReload">刷新星图</button>
+          <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btnStarEnrich" title="执行跨平台拓扑桥边增量织网 (POST /api/echo/graph/enrich)">✦ 增量织网</button>
+        </div>
+      </div>
+      <!-- 交互式关系图例芯片 -->
+      <div class="star-legend-row" id="starLegendRow">
+        <span style="font-size:11.5px;color:var(--text-muted)">关系星轨图例（点击高亮/筛选）：</span>
+      </div>
+    </div>
+
+    <div class="star-stage-grid">
+      <div class="star-canvas-wrap" id="starCanvasWrap">
+        <canvas id="starCanvas"></canvas>
+        <div class="star-hud-top">
+          <span class="star-hud-badge" id="starHudSummary">加载星图拓扑中…</span>
+          <span class="star-hud-badge" id="starHudFilter" style="display:none"></span>
+        </div>
+        <div class="star-hud-zoom">
+          <button type="button" id="btnStarZoomIn" title="放大">＋</button>
+          <button type="button" id="btnStarZoomOut" title="缩小">－</button>
+          <button type="button" id="btnStarZoomFit" title="自适应全图">◎</button>
+        </div>
+        <div class="star-tooltip" id="starTooltip"></div>
+      </div>
+
+      <aside class="star-inspector" id="starInspector">
+        <div class="as-empty" style="padding:28px 12px">
+          <strong>星体档案卡</strong>
+          <div style="font-size:12px;margin-top:6px;line-height:1.6">
+            点击左侧任意发光星体查看完整档案、按关系分类的连接星轨清单，以及一键回取一手原文。
+          </div>
+        </div>
+      </aside>
     </div>
   </section>
 
@@ -1564,9 +1837,29 @@ const S = {
   diaryEntries: [],
   activeDiary: null,
   diaryFilter: '',
+  star: {
+    loaded: false,
+    loading: false,
+    mode: 'relation',
+    limitNodes: 220,
+    activeRel: null,
+    searchQ: '',
+    nodes: [],
+    edges: [],
+    stats: null,
+    posMap: new Map(),
+    nodeById: new Map(),
+    adjById: new Map(),
+    selectedId: null,
+    hoverId: null,
+    cam: { x: 0, y: 0, zoom: 1 },
+    drag: { active: false, moved: false, startX: 0, startY: 0, camX: 0, camY: 0 },
+    bgStars: null,
+    rafId: 0,
+  },
 };
 
-const TABS = new Set(['search', 'ledger', 'hmm', 'sync', 'doctor', 'diary']);
+const TABS = new Set(['search', 'starmap', 'ledger', 'hmm', 'sync', 'doctor', 'diary']);
 
 function switchTab(t, pushHash = true) {
   const target = TABS.has(t) ? t : 'search';
@@ -1581,6 +1874,10 @@ function switchTab(t, pushHash = true) {
   });
   if (pushHash && location.hash !== '#' + target) {
     history.replaceState(null, '', '#' + target);
+  }
+  if (target === 'starmap') {
+    if (!S.star.loaded && !S.star.loading) loadStarMap(false);
+    else requestAnimationFrame(() => { resizeStarCanvas(); drawStarMap(); });
   }
   if (target === 'sync') loadSyncTab();
   if (target === 'ledger') loadLedgerTab();
@@ -2227,6 +2524,951 @@ async function openLedgerTraceDrawer(rowId, fallbackRef = '') {
 
   $('evBody').innerHTML = ledgerCard + targetHtml;
   bindEvJumpButtons();
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   2.5 分类天文星图（ECHO Graph v2 · 5 类关系语义着色 + 防叠标签 + 星体档案卡）
+   ═══════════════════════════════════════════════════════════════════════════ */
+const STAR_RELATIONS = [
+  { key: 'mo_anchor',       zh: '《墨》锚点', sector: '《墨》核心星环', dark: '#F6C86E', light: '#B5720C' },
+  { key: 'semantic_bridge', zh: '语义星桥',   sector: '语义星桥星区',   dark: '#4CE0D2', light: '#0E8F84' },
+  { key: 'co_entity',       zh: '共现实体',   sector: '共现实体星区',   dark: '#B68CFF', light: '#6D3BD6' },
+  { key: 'block_chain',     zh: '推理链条',   sector: '推理链星区',     dark: '#FF8B6A', light: '#C84B28' },
+  { key: 'adjacent',        zh: '时序邻接',   sector: '时序银道带',     dark: '#7EA8D8', light: '#3B6BA5' },
+];
+const STAR_REL_MAP = Object.fromEntries(STAR_RELATIONS.map((r) => [r.key, r]));
+
+function isLightSchemeNow() {
+  const root = document.documentElement;
+  const scheme = root.getAttribute('data-color-scheme');
+  const dt = root.getAttribute('data-theme');
+  return scheme === 'light' || dt === 'paper' || dt === 'light';
+}
+
+function normalizeStarRel(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'mo_anchor' || s === 'mo' || s === 'anchor') return 'mo_anchor';
+  if (s === 'semantic_bridge' || s === 'semantic' || s === 'bridge') return 'semantic_bridge';
+  if (s === 'co_entity' || s === 'cooccur' || s === 'entity') return 'co_entity';
+  if (s === 'block_chain' || s === 'chain' || s === 'reasoning_chain' || s === 'same_block') return 'block_chain';
+  return 'adjacent';
+}
+
+function starRelColor(relKey, light = isLightSchemeNow()) {
+  const def = STAR_REL_MAP[normalizeStarRel(relKey)] || STAR_RELATIONS[4];
+  return light ? def.light : def.dark;
+}
+
+function starNodeColor(node, light = isLightSchemeNow()) {
+  if (!node) return starRelColor('adjacent', light);
+  if (S.star.mode === 'platform') {
+    const src = String(node.source || node.sid || '').toLowerCase();
+    if (node.kind === 'mo' || src.includes('mo')) return starRelColor('mo_anchor', light);
+    if (src.includes('dsh')) return starRelColor('semantic_bridge', light);
+    if (src.includes('anti') || src.includes('agy')) return starRelColor('co_entity', light);
+    if (src.includes('qq')) return starRelColor('block_chain', light);
+    return starRelColor('adjacent', light);
+  }
+  if (node.kind === 'mo') return starRelColor('mo_anchor', light);
+  return starRelColor(node.primaryRelation || 'adjacent', light);
+}
+
+function hashStr32(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function computeStarLayout() {
+  const nodes = S.star.nodes;
+  const edges = S.star.edges;
+  const n = nodes.length;
+  S.star.posMap = new Map();
+  if (!n) return;
+
+  const groupIdx = new Array(n);
+  const groupCounts = [0, 0, 0, 0, 0];
+  const localIdx = new Array(n);
+  const idxMap = new Map();
+
+  for (let i = 0; i < n; i++) {
+    const nd = nodes[i];
+    idxMap.set(nd.id, i);
+    let g = 4;
+    if (S.star.mode === 'platform') {
+      const src = String(nd.source || nd.sid || '').toLowerCase();
+      if (nd.kind === 'mo' || src.includes('mo')) g = 0;
+      else if (src.includes('dsh')) g = 1;
+      else if (src.includes('anti') || src.includes('agy')) g = 2;
+      else if (src.includes('qq')) g = 3;
+      else g = 4;
+    } else {
+      const rk = nd.kind === 'mo' ? 'mo_anchor' : normalizeStarRel(nd.primaryRelation);
+      g = STAR_RELATIONS.findIndex((r) => r.key === rk);
+      if (g < 0) g = 4;
+    }
+    groupIdx[i] = g;
+    localIdx[i] = groupCounts[g];
+    groupCounts[g] += 1;
+  }
+
+  const px = new Float32Array(n);
+  const py = new Float32Array(n);
+  const ax = new Float32Array(n);
+  const ay = new Float32Array(n);
+  const GOLDEN = 0.61803398875;
+
+  // 分区黄金角初始化：中央《墨》星环 + 东/南/西三主星区 + 外环时序银道带
+  for (let i = 0; i < n; i++) {
+    const nd = nodes[i];
+    const g = groupIdx[i];
+    const li = localIdx[i];
+    const tot = Math.max(1, groupCounts[g]);
+    const frac = (li + 0.5) / tot;
+    const goldU = (li * GOLDEN) % 1;
+    const h = hashStr32(nd.id);
+    const ja = ((h & 0xffff) / 65535) - 0.5;
+    const jb = (((h >>> 16) & 0xffff) / 65535) - 0.5;
+    const degPull = Math.min(1, (Number(nd.degree) || 0) / 14);
+
+    let angle = 0;
+    let radius = 200;
+    if (g === 0) {
+      angle = frac * Math.PI * 2 + ja * 0.16;
+      radius = (nd.kind === 'mo' ? 76 : 112) + (li % 3) * 20 + Math.abs(jb) * 18;
+    } else if (g === 1) {
+      angle = -Math.PI * 0.42 + frac * (Math.PI * 0.74) + ja * 0.08;
+      radius = 185 + (1 - degPull * 0.5) * 115 + (goldU - 0.5) * 58;
+    } else if (g === 2) {
+      angle = Math.PI * 0.42 + frac * (Math.PI * 0.72) + ja * 0.08;
+      radius = 185 + (1 - degPull * 0.5) * 115 + (goldU - 0.5) * 58;
+    } else if (g === 3) {
+      angle = Math.PI * 1.18 + frac * (Math.PI * 0.52) + ja * 0.08;
+      radius = 195 + (1 - degPull * 0.5) * 110 + (goldU - 0.5) * 52;
+    } else {
+      angle = frac * Math.PI * 2 + ja * 0.12;
+      radius = 280 + goldU * 98 + jb * 26;
+    }
+    px[i] = Math.cos(angle) * radius;
+    py[i] = Math.sin(angle) * radius;
+    ax[i] = px[i];
+    ay[i] = py[i];
+  }
+
+  const ePairs = [];
+  for (const e of edges) {
+    const a = idxMap.get(e.src);
+    const b = idxMap.get(e.dst);
+    if (a === undefined || b === undefined || a === b) continue;
+    const same = groupIdx[a] === groupIdx[b];
+    const w = Math.max(0.4, Math.min(2.0, Number(e.weight) || 1));
+    ePairs.push([a, b, same ? 0.016 * w : 0.006 * w, same ? 78 : 175]);
+  }
+
+  const dxArr = new Float32Array(n);
+  const dyArr = new Float32Array(n);
+  const stride = n > 240 ? 2 : 1;
+  for (let iter = 0; iter < 24; iter++) {
+    dxArr.fill(0);
+    dyArr.fill(0);
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j += stride) {
+        const dx = px[i] - px[j];
+        const dy = py[i] - py[j];
+        const d2 = dx * dx + dy * dy + 24;
+        if (d2 < 14000) {
+          const dist = Math.sqrt(d2);
+          const f = (groupIdx[i] === groupIdx[j] ? 980 : 620) / d2;
+          const fx = (dx / dist) * f;
+          const fy = (dy / dist) * f;
+          dxArr[i] += fx;
+          dyArr[i] += fy;
+          dxArr[j] -= fx;
+          dyArr[j] -= fy;
+        }
+      }
+    }
+    for (let k = 0; k < ePairs.length; k++) {
+      const [a, b, strength, ideal] = ePairs[k];
+      const dx = px[b] - px[a];
+      const dy = py[b] - py[a];
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const pull = (dist - ideal) * strength;
+      const fx = (dx / dist) * pull;
+      const fy = (dy / dist) * pull;
+      dxArr[a] += fx;
+      dyArr[a] += fy;
+      dxArr[b] -= fx;
+      dyArr[b] -= fy;
+    }
+    for (let i = 0; i < n; i++) {
+      // 软锚定防止星区坍缩成毛球
+      dxArr[i] += (ax[i] - px[i]) * 0.045;
+      dyArr[i] += (ay[i] - py[i]) * 0.045;
+      const lim = 16;
+      px[i] += Math.max(-lim, Math.min(lim, dxArr[i]));
+      py[i] += Math.max(-lim, Math.min(lim, dyArr[i]));
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    S.star.posMap.set(nodes[i].id, { x: px[i], y: py[i] });
+  }
+}
+
+function resizeStarCanvas() {
+  const wrap = $('starCanvasWrap');
+  const canvas = $('starCanvas');
+  if (!wrap || !canvas) return;
+  const rect = wrap.getBoundingClientRect();
+  const w = Math.max(320, Math.floor(rect.width));
+  const h = Math.max(420, Math.floor(rect.height));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(h * dpr);
+  }
+}
+
+function fitStarCamera() {
+  const canvas = $('starCanvas');
+  if (!canvas || !S.star.posMap.size) {
+    S.star.cam = { x: 0, y: 0, zoom: 1 };
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of S.star.posMap.values()) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const spanX = Math.max(120, maxX - minX + 120);
+  const spanY = Math.max(120, maxY - minY + 120);
+  const zoom = Math.max(0.35, Math.min(1.65, Math.min((rect.width || 720) / spanX, (rect.height || 580) / spanY) * 0.92));
+  S.star.cam = {
+    x: -((minX + maxX) / 2),
+    y: -((minY + maxY) / 2),
+    zoom,
+  };
+}
+
+function worldToScreen(wx, wy, w, h) {
+  const cam = S.star.cam;
+  return {
+    sx: w / 2 + (wx + cam.x) * cam.zoom,
+    sy: h / 2 + (wy + cam.y) * cam.zoom,
+  };
+}
+
+function screenToWorld(sx, sy, w, h) {
+  const cam = S.star.cam;
+  return {
+    wx: (sx - w / 2) / cam.zoom - cam.x,
+    wy: (sy - h / 2) / cam.zoom - cam.y,
+  };
+}
+
+function nodeStarRadius(nd) {
+  const deg = Number(nd.degree) || 0;
+  const wt = Number(nd.weight) || 0.5;
+  const base = nd.kind === 'mo' ? 6.8 : (nd.kind === 'summary' ? 5.2 : 4.1);
+  return Math.min(11.8, base + Math.min(3.5, Math.sqrt(deg) * 1.15) + Math.min(2.0, wt * 0.9) + (nd.activePulse > 0 ? 1.8 : 0));
+}
+
+function ensureBgStars() {
+  if (S.star.bgStars) return S.star.bgStars;
+  const arr = [];
+  for (let i = 0; i < 84; i++) {
+    const h = hashStr32('bgstar_' + i);
+    arr.push({
+      u: (h & 0xffff) / 65535,
+      v: ((h >>> 16) & 0xffff) / 65535,
+      r: 0.6 + (i % 3) * 0.45,
+      a: 0.14 + ((i * 19) % 10) * 0.03,
+    });
+  }
+  S.star.bgStars = arr;
+  return arr;
+}
+
+function drawStarMap() {
+  const canvas = $('starCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = canvas.width / dpr;
+  const h = canvas.height / dpr;
+  if (w < 10 || h < 10) return;
+
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  const light = isLightSchemeNow();
+
+  // 1. 天球背景（暗色深空 / 亮色宣纸浅靛，彻底告别死黑块）
+  const bgGrad = ctx.createRadialGradient(w * 0.5, h * 0.46, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.72);
+  if (light) {
+    bgGrad.addColorStop(0, '#FCFBF7');
+    bgGrad.addColorStop(0.55, '#F2F0E8');
+    bgGrad.addColorStop(1, '#E6ECF5');
+  } else {
+    bgGrad.addColorStop(0, '#0E172B');
+    bgGrad.addColorStop(0.55, '#090F1E');
+    bgGrad.addColorStop(1, '#050811');
+  }
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // 微弱背景星尘与天球经纬圆环
+  const bgStars = ensureBgStars();
+  ctx.fillStyle = light ? 'rgba(37, 78, 138, 0.14)' : 'rgba(208, 226, 255, 0.36)';
+  for (const st of bgStars) {
+    ctx.globalAlpha = st.a;
+    ctx.beginPath();
+    ctx.arc(st.u * w, st.v * h, st.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  const centerPt = worldToScreen(0, 0, w, h);
+  ctx.strokeStyle = light ? 'rgba(35, 65, 118, 0.085)' : 'rgba(138, 180, 248, 0.08)';
+  ctx.lineWidth = 1;
+  for (const rr of [110, 220, 330]) {
+    ctx.beginPath();
+    ctx.arc(centerPt.sx, centerPt.sy, rr * S.star.cam.zoom, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  const nodes = S.star.nodes;
+  const edges = S.star.edges;
+  if (!nodes.length) {
+    ctx.fillStyle = light ? '#475569' : '#94A3B8';
+    ctx.font = '13px "Segoe UI", "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('图记忆库暂无可绘制星体，可点击右上角「✦ 增量织网」或先同步 ECHO 索引。', w / 2, h / 2);
+    ctx.restore();
+    return;
+  }
+
+  const focusId = S.star.selectedId || S.star.hoverId;
+  const focusNeighbors = new Set();
+  if (focusId) {
+    focusNeighbors.add(focusId);
+    const adj = S.star.adjById.get(focusId) || [];
+    for (const item of adj) focusNeighbors.add(item.neighborId);
+  }
+  const activeRel = S.star.activeRel;
+  const activeRelNodeSet = new Set();
+  if (activeRel) {
+    for (const e of edges) {
+      if (normalizeStarRel(e.kind) === activeRel) {
+        activeRelNodeSet.add(e.src);
+        activeRelNodeSet.add(e.dst);
+      }
+    }
+    for (const nd of nodes) {
+      if (normalizeStarRel(nd.primaryRelation) === activeRel) activeRelNodeSet.add(nd.id);
+    }
+  }
+  const searchTerm = S.star.searchQ.trim().toLowerCase();
+
+  // 2. 绘制优雅贝塞尔星轨连线
+  for (let i = 0; i < edges.length; i++) {
+    const e = edges[i];
+    const pA = S.star.posMap.get(e.src);
+    const pB = S.star.posMap.get(e.dst);
+    if (!pA || !pB) continue;
+    const rk = normalizeStarRel(e.kind);
+    if (activeRel && rk !== activeRel) continue;
+
+    const a = worldToScreen(pA.x, pA.y, w, h);
+    const b = worldToScreen(pB.x, pB.y, w, h);
+    if ((a.sx < -40 && b.sx < -40) || (a.sx > w + 40 && b.sx > w + 40) || (a.sy < -40 && b.sy < -40) || (a.sy > h + 40 && b.sy > h + 40)) {
+      continue;
+    }
+
+    const isFocusEdge = focusId && (e.src === focusId || e.dst === focusId);
+    const col = starRelColor(rk, light);
+    const mx = (a.sx + b.sx) / 2;
+    const my = (a.sy + b.sy) / 2;
+    const dx = b.sx - a.sx;
+    const dy = b.sy - a.sy;
+    const curve = ((i % 2 === 0 ? 1 : -1) * Math.min(28, Math.sqrt(dx * dx + dy * dy) * 0.14));
+    const len = Math.sqrt(dx * dx + dy * dy) || 1;
+    const cx = mx - (dy / len) * curve;
+    const cy = my + (dx / len) * curve;
+
+    ctx.save();
+    ctx.strokeStyle = col;
+    ctx.globalAlpha = isFocusEdge ? 0.92 : (focusId ? 0.10 : (activeRel ? 0.62 : (light ? 0.34 : 0.30)));
+    ctx.lineWidth = isFocusEdge ? 2.1 : (e.crossPlatform ? 1.35 : 1.0);
+    if (e.crossPlatform && !isFocusEdge) ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(a.sx, a.sy);
+    ctx.quadraticCurveTo(cx, cy, b.sx, b.sy);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 3. 绘制星体（星等发光层次 + 径向星晕 + 核心星芒）
+  const labelCandidates = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const nd = nodes[i];
+    const p = S.star.posMap.get(nd.id);
+    if (!p) continue;
+    const sp = worldToScreen(p.x, p.y, w, h);
+    if (sp.sx < -30 || sp.sx > w + 30 || sp.sy < -30 || sp.sy > h + 30) continue;
+
+    const r = nodeStarRadius(nd) * Math.max(0.72, Math.min(1.35, Math.sqrt(S.star.cam.zoom)));
+    const col = starNodeColor(nd, light);
+    const isSel = nd.id === S.star.selectedId;
+    const isHov = nd.id === S.star.hoverId;
+    const isMatch = Boolean(searchTerm && ((nd.label || '').toLowerCase().includes(searchTerm) || (nd.ptr || '').toLowerCase().includes(searchTerm)));
+    const dimmedByRel = Boolean(activeRel && !activeRelNodeSet.has(nd.id));
+    const dimmedByFocus = Boolean(focusId && !focusNeighbors.has(nd.id));
+    const alpha = (isSel || isHov || isMatch) ? 1.0 : ((dimmedByRel || dimmedByFocus) ? 0.16 : 0.94);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+
+    // 柔和径向星晕 (radial glow)
+    const haloR = r * (isSel ? 3.8 : (nd.kind === 'mo' || nd.activePulse > 0 ? 3.0 : 2.3));
+    const glow = ctx.createRadialGradient(sp.sx, sp.sy, r * 0.25, sp.sx, sp.sy, haloR);
+    glow.addColorStop(0, col);
+    glow.addColorStop(0.38, light ? col + '44' : col + '55');
+    glow.addColorStop(1, col + '00');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(sp.sx, sp.sy, haloR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 星体本体 + 高光内核
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(sp.sx, sp.sy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = light ? '#FFFFFF' : '#F8FBFF';
+    ctx.globalAlpha = alpha * (light ? 0.72 : 0.85);
+    ctx.beginPath();
+    ctx.arc(sp.sx - r * 0.2, sp.sy - r * 0.2, Math.max(1.2, r * 0.36), 0, Math.PI * 2);
+    ctx.fill();
+
+    // 核心恒星 / 选中星体十字星芒 & 轨道指示环
+    if (isSel || isHov || isMatch || nd.kind === 'mo' || nd.activePulse > 0) {
+      ctx.globalAlpha = alpha * 0.9;
+      ctx.strokeStyle = isMatch ? '#F59E0B' : col;
+      ctx.lineWidth = isSel || isMatch ? 1.8 : 1.1;
+      ctx.beginPath();
+      ctx.arc(sp.sx, sp.sy, r + (isSel ? 5.2 : 3.2), 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (isSel || nd.kind === 'mo') {
+        const arm = r * 2.1;
+        ctx.beginPath();
+        ctx.moveTo(sp.sx - arm, sp.sy);
+        ctx.lineTo(sp.sx + arm, sp.sy);
+        ctx.moveTo(sp.sx, sp.sy - arm);
+        ctx.lineTo(sp.sx, sp.sy + arm);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    if (!dimmedByRel && (!dimmedByFocus || isSel || isHov || isMatch)) {
+      const priority = (isSel ? 1000 : 0) + (isHov ? 800 : 0) + (isMatch ? 700 : 0) +
+        (nd.activePulse > 0 ? 400 : 0) + (nd.kind === 'mo' ? 220 : 0) + (Number(nd.degree) || 0) * 12 + (Number(nd.weight) || 0) * 30;
+      labelCandidates.push({ nd, sx: sp.sx, sy: sp.sy, r, priority, isSel, isHov, isMatch });
+    }
+  }
+
+  // 4. 智能防重叠标签绘制（按重要度贪心 AABB 避让）
+  labelCandidates.sort((a, b) => b.priority - a.priority);
+  const placedBoxes = [];
+  const maxLabels = S.star.cam.zoom >= 1.15 ? 36 : 22;
+  ctx.font = '11px "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
+  ctx.textBaseline = 'middle';
+
+  let drawn = 0;
+  for (const item of labelCandidates) {
+    if (drawn >= maxLabels && !item.isSel && !item.isHov && !item.isMatch) break;
+    const rawLbl = String(item.nd.label || item.nd.ptr || item.nd.nodeId || '').trim();
+    if (!rawLbl) continue;
+    const txt = rawLbl.length > 16 ? rawLbl.slice(0, 16) + '…' : rawLbl;
+    const tw = ctx.measureText(txt).width;
+    const bx = item.sx + item.r + 6;
+    const by = item.sy - 8;
+    const bw = tw + 8;
+    const bh = 16;
+
+    let hit = false;
+    if (!item.isSel && !item.isHov) {
+      for (const box of placedBoxes) {
+        if (bx < box.x + box.w + 4 && bx + bw + 4 > box.x && by < box.y + box.h + 3 && by + bh + 3 > box.y) {
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (hit) continue;
+    placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
+    drawn += 1;
+
+    ctx.save();
+    ctx.fillStyle = light ? 'rgba(255, 253, 248, 0.86)' : 'rgba(9, 14, 26, 0.78)';
+    ctx.strokeStyle = item.isSel || item.isMatch
+      ? starNodeColor(item.nd, light)
+      : (light ? 'rgba(22, 32, 51, 0.14)' : 'rgba(148, 179, 255, 0.18)');
+    ctx.lineWidth = item.isSel ? 1.3 : 0.8;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = light ? '#131C2E' : '#EBF2FF';
+    ctx.textAlign = 'left';
+    ctx.fillText(txt, bx + 4, item.sy);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function renderStarLegend() {
+  const row = $('starLegendRow');
+  if (!row) return;
+  const light = isLightSchemeNow();
+  const edgeCounts = {};
+  for (const r of STAR_RELATIONS) edgeCounts[r.key] = 0;
+  for (const e of S.star.edges) {
+    const rk = normalizeStarRel(e.kind);
+    edgeCounts[rk] = (edgeCounts[rk] || 0) + 1;
+  }
+  const totalEdges = S.star.edges.length;
+  const activeRel = S.star.activeRel;
+
+  const allChip =
+    '<button type="button" class="star-rel-chip' + (!activeRel ? ' active' : '') + '" data-rel-pick="">' +
+      '<span>全部星轨</span><span class="star-rel-cnt">' + formatNum(totalEdges) + '</span>' +
+    '</button>';
+
+  const chips = STAR_RELATIONS.map((rel) => {
+    const col = light ? rel.light : rel.dark;
+    const cnt = edgeCounts[rel.key] || 0;
+    const totalGlobal = S.star.stats && S.star.stats.edgesByKind && S.star.stats.edgesByKind[rel.key]
+      ? S.star.stats.edgesByKind[rel.key].count
+      : null;
+    const title = rel.zh + '（' + rel.sector + '）· 当前采样 ' + cnt + ' 条' + (totalGlobal != null ? ' / 全库 ' + formatNum(totalGlobal) + ' 条' : '');
+    return '<button type="button" class="star-rel-chip' + (activeRel === rel.key ? ' active' : '') + '" data-rel-pick="' + rel.key + '" style="--rel-color:' + col + '" title="' + escapeHtml(title) + '">' +
+      '<span class="star-rel-dot" style="background:' + col + ';color:' + col + '"></span>' +
+      '<span>' + escapeHtml(rel.zh) + '</span>' +
+      '<span class="star-rel-cnt">' + formatNum(cnt) + '</span>' +
+    '</button>';
+  }).join('');
+
+  row.innerHTML = '<span style="font-size:11.5px;color:var(--text-muted)">关系星轨图例（点击筛选）：</span>' + allChip + chips;
+  row.querySelectorAll('button[data-rel-pick]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.relPick || null;
+      S.star.activeRel = (S.star.activeRel === k) ? null : k;
+      renderStarLegend();
+      updateStarHud();
+      drawStarMap();
+    });
+  });
+}
+
+function updateStarHud() {
+  const st = S.star.stats || {};
+  $('starHudSummary').textContent =
+    '星体 ' + formatNum(S.star.nodes.length) + ' / ' + formatNum(st.totalNodes ?? S.star.nodes.length) +
+    ' · 星轨 ' + formatNum(S.star.edges.length) + ' / ' + formatNum(st.totalEdges ?? S.star.edges.length) +
+    (st.sampledCrossPlatformEdges ? (' · 跨平台桥 ' + formatNum(st.sampledCrossPlatformEdges)) : '');
+  const fEl = $('starHudFilter');
+  if (S.star.activeRel) {
+    const def = STAR_REL_MAP[S.star.activeRel];
+    fEl.style.display = '';
+    fEl.textContent = '筛选：' + (def ? def.zh : S.star.activeRel) + '（点击芯片复原）';
+  } else {
+    fEl.style.display = 'none';
+  }
+}
+
+function focusStarNode(nodeId) {
+  const p = S.star.posMap.get(nodeId);
+  if (!p) return;
+  S.star.selectedId = nodeId;
+  S.star.cam.x = -p.x;
+  S.star.cam.y = -p.y;
+  if (S.star.cam.zoom < 1.05) S.star.cam.zoom = 1.15;
+  renderStarInspector();
+  drawStarMap();
+}
+
+function renderStarInspector() {
+  const box = $('starInspector');
+  if (!box) return;
+  const light = isLightSchemeNow();
+  const nd = S.star.selectedId ? S.star.nodeById.get(S.star.selectedId) : null;
+
+  if (!nd) {
+    const st = S.star.stats || {};
+    const ebk = st.sampledEdgesByKind || {};
+    const totalSampled = Math.max(1, S.star.edges.length);
+    const bars = STAR_RELATIONS.map((rel) => {
+      const cnt = Number(ebk[rel.key] || 0);
+      const pct = Math.round((cnt / totalSampled) * 100);
+      const col = light ? rel.light : rel.dark;
+      return '<div style="margin-bottom:7px">' +
+        '<div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:3px">' +
+          '<span><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + col + ';margin-right:5px"></i>' + escapeHtml(rel.zh) + '</span>' +
+          '<span style="font-family:var(--font-mono);color:var(--text-muted)">' + formatNum(cnt) + ' (' + pct + '%)</span>' +
+        '</div>' +
+        '<div class="as-bar"><div class="as-bar-fill" style="width:' + Math.max(cnt ? 4 : 0, pct) + '%;background:' + col + '"></div></div>' +
+      '</div>';
+    }).join('');
+    box.innerHTML =
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
+        '<strong style="font-size:14.5px">✦ 星体档案卡</strong>' +
+        '<span class="as-pill info">拓扑概览</span>' +
+      '</div>' +
+      '<div style="font-size:12px;color:var(--text-secondary);line-height:1.6">点击左侧星图任意星体，查看详细节点属性、按关系类别分组的连接星轨与一键回取一手原文（双击星体可直达原文抽屉）。</div>' +
+      '<div class="star-insp-kpis">' +
+        '<div class="star-insp-kpi"><div class="k">全库星体总数</div><div class="v">' + formatNum(st.totalNodes ?? S.star.nodes.length) + '</div></div>' +
+        '<div class="star-insp-kpi"><div class="k">全库星轨总边</div><div class="v">' + formatNum(st.totalEdges ?? S.star.edges.length) + '</div></div>' +
+        '<div class="star-insp-kpi"><div class="k">跨平台桥边</div><div class="v">' + formatNum(st.crossPlatformEdges ?? 0) + '</div></div>' +
+        '<div class="star-insp-kpi"><div class="k">HMM 活跃脉冲星</div><div class="v">' + formatNum(st.activePulseNodes ?? 0) + '</div></div>' +
+      '</div>' +
+      '<div style="margin-top:4px">' +
+        '<div style="font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text-secondary)">当前采样关系星轨构成</div>' +
+        bars +
+      '</div>';
+    return;
+  }
+
+  const relKey = nd.kind === 'mo' ? 'mo_anchor' : normalizeStarRel(nd.primaryRelation);
+  const relDef = STAR_REL_MAP[relKey] || STAR_RELATIONS[4];
+  const relCol = light ? relDef.light : relDef.dark;
+  const kindZh = nd.kind === 'mo' ? '《墨》恒星' : (nd.kind === 'summary' ? '压缩摘要' : '对话词句');
+  const adj = S.star.adjById.get(nd.id) || [];
+
+  // 按关系类别分组邻居
+  const grouped = new Map();
+  for (const item of adj) {
+    const rk = normalizeStarRel(item.kind);
+    if (!grouped.has(rk)) grouped.set(rk, []);
+    grouped.get(rk).push(item);
+  }
+  const groupsHtml = STAR_RELATIONS.filter((r) => grouped.has(r.key)).map((r) => {
+    const items = grouped.get(r.key);
+    const col = light ? r.light : r.dark;
+    return '<div class="star-rel-group">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;font-size:11.5px;font-weight:600">' +
+        '<span><i style="display:inline-block;width:7px;height:7px;border-radius:50%;background:' + col + ';margin-right:5px"></i>' + escapeHtml(r.zh) + '</span>' +
+        '<span style="font-family:var(--font-mono);color:var(--text-muted)">' + items.length + ' 条</span>' +
+      '</div>' +
+      items.slice(0, 8).map((it) => {
+        const nb = S.star.nodeById.get(it.neighborId);
+        const nbLbl = (nb && (nb.label || nb.ptr)) || it.neighborId;
+        return '<button type="button" class="star-neighbor-btn" data-star-jump="' + escapeHtml(it.neighborId) + '">' +
+          '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(nbLbl) + '</span>' +
+          '<span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);flex:none">w=' + Number(it.weight || 1).toFixed(2) + '</span>' +
+        '</button>';
+      }).join('') +
+    '</div>';
+  }).join('');
+
+  box.innerHTML =
+    '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">' +
+      '<div style="min-width:0">' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px">' +
+          '<span class="as-pill" style="border-color:' + relCol + ';color:' + relCol + '">' + escapeHtml(relDef.zh) + '</span>' +
+          '<span class="as-pill info">' + escapeHtml(kindZh) + '</span>' +
+          (nd.source ? '<span class="as-pill">' + escapeHtml(nd.source) + '</span>' : '') +
+        '</div>' +
+        '<strong style="font-size:14.5px;line-height:1.45;word-break:break-word">' + escapeHtml(nd.label || nd.ptr || nd.nodeId) + '</strong>' +
+      '</div>' +
+      '<button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnStarClearSel" style="padding:2px 8px;flex:none">✕</button>' +
+    '</div>' +
+    '<div style="font-family:var(--font-mono);font-size:11px;color:var(--accent-ice);word-break:break-all">' + escapeHtml(nd.ptr || nd.id) + '</div>' +
+    '<div class="star-insp-kpis">' +
+      '<div class="star-insp-kpi"><div class="k">连接度数</div><div class="v">' + formatNum(nd.degree || adj.length) + '</div></div>' +
+      '<div class="star-insp-kpi"><div class="k">星等权重</div><div class="v">' + Number(nd.weight || 0).toFixed(2) + '</div></div>' +
+      '<div class="star-insp-kpi"><div class="k">采纳 calls</div><div class="v">' + formatNum(nd.calls || 0) + '</div></div>' +
+      '<div class="star-insp-kpi"><div class="k">HMM 脉冲</div><div class="v">' + Number(nd.activePulse || 0).toFixed(2) + '</div></div>' +
+    '</div>' +
+    '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+      '<button type="button" class="as-btn as-btn-primary as-btn-sm" id="btnStarOpenSource" style="flex:1">📖 查看一手原文</button>' +
+      '<button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnStarCopyPtr">复制门牌</button>' +
+    '</div>' +
+    '<div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-top:2px">连接星轨清单（共 ' + adj.length + ' 条）</div>' +
+    (groupsHtml || '<div class="as-empty" style="padding:14px;font-size:12px">当前采样视图中该星体暂无可见相连边。</div>');
+
+  $('btnStarClearSel').addEventListener('click', () => {
+    S.star.selectedId = null;
+    renderStarInspector();
+    drawStarMap();
+  });
+  $('btnStarOpenSource').addEventListener('click', () => {
+    openEvidenceDrawer({ ptr: nd.ptr, echoSourceId: nd.sid, session: nd.session, seq: nd.seq, snippet: nd.label });
+  });
+  $('btnStarCopyPtr').addEventListener('click', async () => {
+    await copyText(nd.ptr || nd.id);
+    toast('已复制星体门牌：' + (nd.ptr || nd.id), 'ok');
+  });
+  box.querySelectorAll('button[data-star-jump]').forEach((b) => {
+    b.addEventListener('click', () => focusStarNode(b.dataset.starJump));
+  });
+}
+
+async function loadStarMap(forceFresh = false) {
+  if (S.star.loading) return;
+  S.star.loading = true;
+  $('starHudSummary').textContent = '正在采样 ECHO 知识星图拓扑…';
+  try {
+    const qs = new URLSearchParams({
+      limitNodes: String(S.star.limitNodes || 220),
+      limitEdges: String(Math.max(480, (S.star.limitNodes || 220) * 2)),
+    });
+    if (S.hmm && S.hmm.sessionId) qs.set('session', S.hmm.sessionId);
+    if (forceFresh) qs.set('fresh', '1');
+    const raw = await apiGet('/api/echo/graph/topology?' + qs.toString(), { timeoutMs: 12000 }).catch((e) => ({ ok: false, error: e.message }));
+    const r = unwrapPayload(raw);
+    S.star.loaded = true;
+    if (!r || r.ok === false || !r.graphReady) {
+      S.star.nodes = [];
+      S.star.edges = [];
+      S.star.stats = (r && r.stats) || null;
+      $('badgeStarCount').textContent = '0';
+      $('starHudSummary').textContent = (r && (r.error || '图记忆库尚未就绪')) || '图记忆库尚未就绪';
+      renderStarLegend();
+      renderStarInspector();
+      resizeStarCanvas();
+      drawStarMap();
+      return;
+    }
+
+    S.star.nodes = Array.isArray(r.nodes) ? r.nodes : [];
+    S.star.edges = Array.isArray(r.edges) ? r.edges : [];
+    S.star.stats = r.stats || {};
+    S.star.nodeById = new Map(S.star.nodes.map((n) => [n.id, n]));
+    S.star.adjById = new Map();
+    for (const e of S.star.edges) {
+      if (!S.star.adjById.has(e.src)) S.star.adjById.set(e.src, []);
+      if (!S.star.adjById.has(e.dst)) S.star.adjById.set(e.dst, []);
+      S.star.adjById.get(e.src).push({ neighborId: e.dst, kind: e.kind, weight: e.weight });
+      S.star.adjById.get(e.dst).push({ neighborId: e.src, kind: e.kind, weight: e.weight });
+    }
+    if (S.star.selectedId && !S.star.nodeById.has(S.star.selectedId)) {
+      S.star.selectedId = null;
+    }
+
+    $('badgeStarCount').textContent = formatNum(S.star.nodes.length);
+    computeStarLayout();
+    resizeStarCanvas();
+    fitStarCamera();
+    renderStarLegend();
+    updateStarHud();
+    renderStarInspector();
+    drawStarMap();
+  } finally {
+    S.star.loading = false;
+  }
+}
+
+function hitTestStarNode(sx, sy) {
+  const canvas = $('starCanvas');
+  if (!canvas) return null;
+  const rect = canvas.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  let best = null;
+  let bestD2 = Infinity;
+  for (const nd of S.star.nodes) {
+    const p = S.star.posMap.get(nd.id);
+    if (!p) continue;
+    const sp = worldToScreen(p.x, p.y, w, h);
+    const hitR = Math.max(11, nodeStarRadius(nd) + 5);
+    const dx = sp.sx - sx;
+    const dy = sp.sy - sy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= hitR * hitR && d2 < bestD2) {
+      bestD2 = d2;
+      best = nd;
+    }
+  }
+  return best;
+}
+
+function bindStarMapEvents() {
+  const canvas = $('starCanvas');
+  if (!canvas) return;
+  const tip = $('starTooltip');
+
+  canvas.addEventListener('pointerdown', (ev) => {
+    S.star.drag = {
+      active: true,
+      moved: false,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      camX: S.star.cam.x,
+      camY: S.star.cam.y,
+    };
+    canvas.classList.add('dragging');
+    canvas.setPointerCapture(ev.pointerId);
+  });
+
+  canvas.addEventListener('pointermove', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const sx = ev.clientX - rect.left;
+    const sy = ev.clientY - rect.top;
+
+    if (S.star.drag.active) {
+      const dx = ev.clientX - S.star.drag.startX;
+      const dy = ev.clientY - S.star.drag.startY;
+      if (Math.abs(dx) > 3 || Math.abs(dy) > 3) S.star.drag.moved = true;
+      S.star.cam.x = S.star.drag.camX + dx / S.star.cam.zoom;
+      S.star.cam.y = S.star.drag.camY + dy / S.star.cam.zoom;
+      tip.style.display = 'none';
+      drawStarMap();
+      return;
+    }
+
+    const hit = hitTestStarNode(sx, sy);
+    const nextHover = hit ? hit.id : null;
+    if (nextHover !== S.star.hoverId) {
+      S.star.hoverId = nextHover;
+      canvas.style.cursor = hit ? 'pointer' : 'grab';
+      drawStarMap();
+    }
+    if (hit) {
+      const relDef = STAR_REL_MAP[hit.kind === 'mo' ? 'mo_anchor' : normalizeStarRel(hit.primaryRelation)] || STAR_RELATIONS[4];
+      tip.innerHTML =
+        '<strong>' + escapeHtml(hit.label || hit.ptr || hit.nodeId) + '</strong>' +
+        '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px">' +
+          escapeHtml(relDef.zh) + ' · 度数 ' + (hit.degree || 0) + ' · calls ' + (hit.calls || 0) +
+        '</div>';
+      tip.style.display = 'block';
+      tip.style.left = Math.min(rect.width - 200, Math.max(10, sx + 14)) + 'px';
+      tip.style.top = Math.min(rect.height - 64, Math.max(10, sy + 14)) + 'px';
+    } else {
+      tip.style.display = 'none';
+    }
+  });
+
+  canvas.addEventListener('pointerup', (ev) => {
+    const wasMoved = S.star.drag.moved;
+    S.star.drag.active = false;
+    canvas.classList.remove('dragging');
+    try { canvas.releasePointerCapture(ev.pointerId); } catch {}
+    if (!wasMoved) {
+      const rect = canvas.getBoundingClientRect();
+      const hit = hitTestStarNode(ev.clientX - rect.left, ev.clientY - rect.top);
+      S.star.selectedId = hit ? hit.id : null;
+      renderStarInspector();
+      drawStarMap();
+    }
+  });
+
+  canvas.addEventListener('dblclick', (ev) => {
+    const rect = canvas.getBoundingClientRect();
+    const hit = hitTestStarNode(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (hit) {
+      openEvidenceDrawer({ ptr: hit.ptr, echoSourceId: hit.sid, session: hit.session, seq: hit.seq, snippet: hit.label });
+    }
+  });
+
+  canvas.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const sx = ev.clientX - rect.left;
+    const sy = ev.clientY - rect.top;
+    const before = screenToWorld(sx, sy, rect.width, rect.height);
+    const factor = ev.deltaY < 0 ? 1.14 : 0.88;
+    S.star.cam.zoom = Math.max(0.28, Math.min(4.2, S.star.cam.zoom * factor));
+    const after = screenToWorld(sx, sy, rect.width, rect.height);
+    S.star.cam.x += after.wx - before.wx;
+    S.star.cam.y += after.wy - before.wy;
+    drawStarMap();
+  }, { passive: false });
+
+  document.querySelectorAll('#starModeSwitch button[data-star-mode]').forEach((b) => {
+    b.addEventListener('click', () => {
+      S.star.mode = b.dataset.starMode || 'relation';
+      document.querySelectorAll('#starModeSwitch button[data-star-mode]').forEach((x) => {
+        x.classList.toggle('active', x === b);
+        x.setAttribute('aria-selected', x === b ? 'true' : 'false');
+      });
+      computeStarLayout();
+      fitStarCamera();
+      drawStarMap();
+    });
+  });
+
+  $('starLimitSelect').addEventListener('change', () => {
+    S.star.limitNodes = Number($('starLimitSelect').value) || 220;
+    loadStarMap(true);
+  });
+  $('starSearchInput').addEventListener('input', (e) => {
+    S.star.searchQ = e.target.value;
+    drawStarMap();
+  });
+  $('starSearchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const q = e.target.value.trim().toLowerCase();
+      if (!q) return;
+      const found = S.star.nodes.find((nd) => (nd.label || '').toLowerCase().includes(q) || (nd.ptr || '').toLowerCase().includes(q));
+      if (found) focusStarNode(found.id);
+      else toast('当前采样星图中未找到匹配星体', 'warn');
+    }
+  });
+  $('btnStarResetCam').addEventListener('click', () => { fitStarCamera(); drawStarMap(); });
+  $('btnStarZoomFit').addEventListener('click', () => { fitStarCamera(); drawStarMap(); });
+  $('btnStarZoomIn').addEventListener('click', () => { S.star.cam.zoom = Math.min(4.2, S.star.cam.zoom * 1.24); drawStarMap(); });
+  $('btnStarZoomOut').addEventListener('click', () => { S.star.cam.zoom = Math.max(0.28, S.star.cam.zoom * 0.8); drawStarMap(); });
+  $('btnStarReload').addEventListener('click', async () => {
+    await loadStarMap(true);
+    toast('分类天文星图已刷新', 'ok', 2000);
+  });
+  $('btnStarEnrich').addEventListener('click', async () => {
+    const btn = $('btnStarEnrich');
+    btn.disabled = true;
+    btn.textContent = '织网中…';
+    try {
+      const raw = await apiPost('/api/echo/graph/enrich', {}, { timeoutMs: 25000 }).catch((e) => ({ ok: false, error: e.message }));
+      const r = unwrapPayload(raw);
+      if (r && r.ok) {
+        toast('跨平台增量织网完成，正在重绘星图…', 'ok');
+        await loadStarMap(true);
+      } else {
+        toast('织网提示：' + ((r && (r.error || r.message)) || '未完成'), 'warn');
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '✦ 增量织网';
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    if (S.tab === 'starmap') {
+      resizeStarCanvas();
+      drawStarMap();
+    }
+  });
+  window.addEventListener('as-theme-change', () => {
+    if (S.star.loaded) {
+      renderStarLegend();
+      renderStarInspector();
+      if (S.tab === 'starmap') drawStarMap();
+    }
+  });
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -3315,10 +4557,12 @@ $('btnRefToLedger').addEventListener('click', () => {
 
 // 初始化启动
 updateScopeUi();
+bindStarMapEvents();
 const initHash = location.hash.replace(/^#/, '');
 if (TABS.has(initHash)) switchTab(initHash, false);
 
 Promise.all([
+  loadStarMap(false).catch(() => {}),
   loadLedgerTab().catch(() => {}),
   loadHmmState(true).catch(() => {}),
   loadSyncTab().catch(() => {}),

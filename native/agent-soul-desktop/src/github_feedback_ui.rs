@@ -429,7 +429,9 @@ pub fn render_github_feedback_modal(
                             tp.accent_primary,
                             elapsed,
                         );
+                        let title_max_w = (content_w - 118.0).max(180.0);
                         ui.vertical(|ui| {
+                            ui.set_max_width(title_max_w);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(bold_text(
@@ -441,12 +443,15 @@ pub fn render_github_feedback_modal(
                                     semantic_badge(ui, &tp, &state.repo, tp.accent_secondary);
                                 }
                             });
-                            ui.label(
-                                RichText::new(
-                                    "零命令行门槛 · 强制双重隐私脱敏 · 支持 gh CLI 直提或浏览器预填",
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "零命令行门槛 · 强制双重隐私脱敏 · 支持 gh CLI 直提或浏览器预填",
+                                    )
+                                    .size(type_scale::MICRO)
+                                    .color(tp.text_secondary),
                                 )
-                                .size(type_scale::MICRO)
-                                .color(tp.text_secondary),
+                                .wrap(),
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

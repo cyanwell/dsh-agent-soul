@@ -8162,7 +8162,7 @@ pub struct ThemeOverridesRemoteDto {
     pub backdrop_opacity: Option<f32>,
     #[serde(default)]
     pub surface_style: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u8_lossy")]
     pub glass_blur_px: Option<u8>,
     #[serde(default)]
     pub motion_mode: Option<String>,
@@ -8176,7 +8176,85 @@ fn default_true_theme_sync() -> bool {
     true
 }
 
+fn deserialize_opt_u8_lossy<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = opt else {
+        return Ok(None);
+    };
+    if let Some(u) = v.as_u64() {
+        return Ok(Some(u.min(u8::MAX as u64) as u8));
+    }
+    if let Some(i) = v.as_i64() {
+        return Ok(Some(i.clamp(0, u8::MAX as i64) as u8));
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return Ok(Some(f.round().clamp(0.0, u8::MAX as f64) as u8));
+        }
+    }
+    Ok(None)
+}
+
 impl ThemeOverridesRemoteDto {
+    pub fn apply_to_local(&self, base: &crate::theme::ThemeOverrides) -> crate::theme::ThemeOverrides {
+        let mut out = base.clone();
+        out.palette_theme_id = self
+            .palette_theme_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::theme::ThemeId::from_str_id);
+        if let Some(bm) = self.backdrop_mode.as_deref() {
+            out.backdrop_mode = match bm.trim().to_ascii_lowercase().as_str() {
+                "image" => crate::theme::BackdropMode::Image,
+                "ambient" => crate::theme::BackdropMode::Ambient,
+                "minimal" => crate::theme::BackdropMode::Minimal,
+                "none" | "off" => crate::theme::BackdropMode::None,
+                _ => out.backdrop_mode,
+            };
+        }
+        if let Some(op) = self.backdrop_opacity {
+            if op.is_finite() {
+                out.backdrop_opacity = op;
+            }
+        }
+        out.surface_style = self.surface_style.as_deref().and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "glass" => Some(crate::theme::SurfaceStyleOverride::Glass),
+                "liquid-glass" | "liquid_glass" | "liquidglass" => {
+                    Some(crate::theme::SurfaceStyleOverride::LiquidGlass)
+                }
+                "paper" => Some(crate::theme::SurfaceStyleOverride::Paper),
+                "chamfer" => Some(crate::theme::SurfaceStyleOverride::Chamfer),
+                "bookmark" => Some(crate::theme::SurfaceStyleOverride::Bookmark),
+                "double-rim" | "double_rim" | "doublerim" => {
+                    Some(crate::theme::SurfaceStyleOverride::DoubleRim)
+                }
+                "solid" => Some(crate::theme::SurfaceStyleOverride::Solid),
+                _ => None,
+            }
+        });
+        out.glass_blur_px = self.glass_blur_px;
+        if let Some(mm) = self.motion_mode.as_deref() {
+            out.motion_mode = match mm.trim().to_ascii_lowercase().as_str() {
+                "full" | "rich" | "normal" => crate::theme::MotionMode::Full,
+                "reduced" => crate::theme::MotionMode::Reduced,
+                "off" | "zen" => crate::theme::MotionMode::Off,
+                _ => out.motion_mode,
+            };
+        }
+        if let Some(fs) = self.font_scale {
+            if fs.is_finite() {
+                out.font_scale = fs;
+            }
+        }
+        out.sync_avatar_on_theme_change = self.sync_avatar_on_theme_change;
+        out.sanitized()
+    }
+
     pub fn from_local(ov: &crate::theme::ThemeOverrides) -> Self {
         let clean = ov.clone().sanitized();
         let backdrop_mode = match clean.backdrop_mode {

@@ -1,4 +1,5 @@
 // AgentSoul v4 通用多路并发底座插件 —— soul-swarm
+import fs from 'node:fs';
 import path from 'node:path';
 import { SwarmManager } from './lib/swarm-manager.mjs';
 
@@ -30,6 +31,7 @@ function sendJson(res, statusCode, payload) {
 }
 
 export async function activate(ctx) {
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
   const dataDir = ctx.pluginDataDir || path.join(ctx.dataDir || process.cwd(), 'plugins', 'soul-swarm', 'data');
   const controlHub = ctx.control || (typeof ctx.getService === 'function' ? ctx.getService('control') : null) || globalThis.__controlHub || null;
   const harnessRuntime = typeof ctx.getService === 'function' ? ctx.getService('harnessRuntime') : null;
@@ -46,10 +48,16 @@ export async function activate(ctx) {
       try { ctx.emit(ev, payload)?.catch?.(() => {}); } catch {}
     },
     log: (m, lvl) => ctx.log(m, lvl || 'info'),
-    monitorIntervalMs: 15000,
+    monitorIntervalMs: isReadonly ? 0 : 15000,
   });
 
-  if (!manager._initialized) await manager.init();
+  if (!manager._initialized) {
+    if (!isReadonly || fs.existsSync(path.join(dataDir, 'swarms-index.json'))) {
+      await manager.init();
+    } else {
+      manager._initialized = true;
+    }
+  }
   ctx.registerService('swarm', manager);
 
   // ── 9 个通用 MCP 工具 ──────────────────────────────────────────

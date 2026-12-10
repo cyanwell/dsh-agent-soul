@@ -1471,6 +1471,64 @@ function createThemeEngine() {
   let serverAvailable = false;
   let listenersBound = false;
 
+  // Cross-end real-time theme hot-sync state (Desktop <-> Web)
+  let _lastKnownUpdatedAt = (_bootCache && typeof _bootCache.remoteUpdatedAt === 'string')
+    ? _bootCache.remoteUpdatedAt
+    : '';
+  let _writeProtectUntil = 0;
+  let _syncTimer = null;
+  let _syncInFlight = false;
+  let _syncListenersBound = false;
+  let _draggingRange = false;
+  let _draggingResetTimer = null;
+  let _syncSmoothTimer = null;
+
+  function overridesEqual(a, b) {
+    const oa = sanitizeOverrides(a || {});
+    const ob = sanitizeOverrides(b || {});
+    const ka = Object.keys(oa);
+    const kb = Object.keys(ob);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i += 1) {
+      const k = ka[i];
+      if (oa[k] !== ob[k]) return false;
+    }
+    return true;
+  }
+
+  function isRemoteNewer(remoteUpdatedAt, knownUpdatedAt) {
+    const remote = typeof remoteUpdatedAt === 'string' ? remoteUpdatedAt.trim() : '';
+    if (!remote) return false;
+    const known = typeof knownUpdatedAt === 'string' ? knownUpdatedAt.trim() : '';
+    if (!known) return true;
+    if (remote === known) return false;
+    const rMs = Date.parse(remote);
+    const kMs = Date.parse(known);
+    if (Number.isFinite(rMs) && Number.isFinite(kMs)) {
+      return rMs > kMs;
+    }
+    return remote !== known;
+  }
+
+  function applySmoothSyncTransition() {
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    const root = document.documentElement;
+    if (!document.getElementById('as-theme-sync-transition')) {
+      const stEl = document.createElement('style');
+      stEl.id = 'as-theme-sync-transition';
+      stEl.textContent =
+        'html[data-theme-syncing="1"], html[data-theme-syncing="1"] body, html[data-theme-syncing="1"] .as-topbar, html[data-theme-syncing="1"] .as-card, html[data-theme-syncing="1"] .chat-pane {' +
+        ' transition: background-color 280ms ease, color 240ms ease, border-color 260ms ease !important; }';
+      (document.head || document.documentElement).appendChild(stEl);
+    }
+    root.setAttribute('data-theme-syncing', '1');
+    if (_syncSmoothTimer) clearTimeout(_syncSmoothTimer);
+    _syncSmoothTimer = setTimeout(() => {
+      root.removeAttribute('data-theme-syncing');
+      _syncSmoothTimer = null;
+    }, 340);
+  }
+
   if (_bootCache && _bootCache.theme && !themes.some((t) => t.id === _bootCache.theme.id)) {
     themes.push(normalizeTheme(_bootCache.theme));
   }
@@ -1546,6 +1604,7 @@ function createThemeEngine() {
         theme: compiled.theme,
         cssText: compiled.cssText,
         updatedAt: Date.now(),
+        remoteUpdatedAt: _lastKnownUpdatedAt || undefined,
       });
       pushRecentTheme(compiled.theme.id);
     }
@@ -1606,6 +1665,9 @@ function createThemeEngine() {
     themes = res.themes.map((t) => normalizeTheme(t));
 
     const st = res.state && typeof res.state === 'object' ? res.state : {};
+    if (typeof st.updatedAt === 'string' && st.updatedAt.trim()) {
+      _lastKnownUpdatedAt = st.updatedAt.trim();
+    }
     const serverId = st.activeThemeId || savedState.activeThemeId || themes[0].id;
     const serverOv = sanitizeOverrides(st.overrides || {});
 
@@ -1617,7 +1679,134 @@ function createThemeEngine() {
     if (!previewing) {
       renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: true, isPrev: false });
     }
-    return { ok: true, themes, state: savedState };
+    return { ok: true, themes, state: { ...savedState, updatedAt: _lastKnownUpdatedAt || null } };
+  }
+
+  async function pollRemoteTheme() {
+    if (typeof document === 'undefined') return false;
+    if (document.visibilityState !== 'visible') return false;
+    if (previewing || _draggingRange || _syncInFlight) return false;
+    if (Date.now() < _writeProtectUntil) return false;
+
+    _syncInFlight = true;
+    try {
+      const res = await apiGet('/api/themes', { timeoutMs: 3500 });
+      if (!res || res.ok === false || !Array.isArray(res.themes) || !res.themes.length) {
+        return false;
+      }
+      serverAvailable = true;
+      // Re-check guards after async boundary in case user started dragging/previewing/writing
+      if (previewing || _draggingRange || Date.now() < _writeProtectUntil) return false;
+
+      themes = res.themes.map((t) => normalizeTheme(t));
+      const remoteState = res.state && typeof res.state === 'object' ? res.state : {};
+      const remoteUpdatedAt = typeof remoteState.updatedAt === 'string' ? remoteState.updatedAt.trim() : '';
+      if (!remoteUpdatedAt || !isRemoteNewer(remoteUpdatedAt, _lastKnownUpdatedAt)) {
+        return false;
+      }
+
+      const nextId = findTheme(remoteState.activeThemeId || savedState.activeThemeId || themes[0].id).id;
+      const nextOv = sanitizeOverrides(remoteState.overrides || {});
+      _lastKnownUpdatedAt = remoteUpdatedAt;
+
+      const changed =
+        nextId !== currentState.activeThemeId ||
+        !overridesEqual(nextOv, currentState.overrides);
+
+      if (!changed) return false;
+
+      applySmoothSyncTransition();
+      await applyTheme(nextId, nextOv, { persist: false });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('as-theme-synced', {
+            detail: {
+              activeThemeId: nextId,
+              overrides: nextOv,
+              updatedAt: remoteUpdatedAt,
+              source: 'remote-poll',
+            },
+          })
+        );
+      }
+      return true;
+    } catch {
+      // Offline / network errors are silently absorbed to keep UI noise-free
+      return false;
+    } finally {
+      _syncInFlight = false;
+    }
+  }
+
+  function onSyncWindowFocus() {
+    pollRemoteTheme().catch(() => {});
+  }
+
+  function onSyncVisibilityChange() {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      pollRemoteTheme().catch(() => {});
+    }
+  }
+
+  function onSyncPointerDown(ev) {
+    const t = ev && ev.target;
+    if (t && t.tagName === 'INPUT' && t.type === 'range') {
+      _draggingRange = true;
+      if (_draggingResetTimer) clearTimeout(_draggingResetTimer);
+      _draggingResetTimer = setTimeout(() => {
+        _draggingRange = false;
+        _draggingResetTimer = null;
+      }, 6000);
+    }
+  }
+
+  function onSyncPointerEnd() {
+    if (!_draggingRange) return;
+    _draggingRange = false;
+    if (_draggingResetTimer) {
+      clearTimeout(_draggingResetTimer);
+      _draggingResetTimer = null;
+    }
+  }
+
+  function startCrossEndSync(intervalMs = 4000) {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const ms = Math.max(1500, Number(intervalMs) || 4000);
+    if (_syncTimer) {
+      clearInterval(_syncTimer);
+      _syncTimer = null;
+    }
+    if (!_syncListenersBound) {
+      _syncListenersBound = true;
+      window.addEventListener('focus', onSyncWindowFocus);
+      document.addEventListener('visibilitychange', onSyncVisibilityChange);
+      document.addEventListener('pointerdown', onSyncPointerDown, true);
+      document.addEventListener('mousedown', onSyncPointerDown, true);
+      window.addEventListener('pointerup', onSyncPointerEnd, true);
+      window.addEventListener('mouseup', onSyncPointerEnd, true);
+      window.addEventListener('pointercancel', onSyncPointerEnd, true);
+    }
+    _syncTimer = setInterval(() => {
+      pollRemoteTheme().catch(() => {});
+    }, ms);
+  }
+
+  function stopCrossEndSync() {
+    if (_syncTimer) {
+      clearInterval(_syncTimer);
+      _syncTimer = null;
+    }
+    if (_syncListenersBound && typeof window !== 'undefined' && typeof document !== 'undefined') {
+      _syncListenersBound = false;
+      window.removeEventListener('focus', onSyncWindowFocus);
+      document.removeEventListener('visibilitychange', onSyncVisibilityChange);
+      document.removeEventListener('pointerdown', onSyncPointerDown, true);
+      document.removeEventListener('mousedown', onSyncPointerDown, true);
+      window.removeEventListener('pointerup', onSyncPointerEnd, true);
+      window.removeEventListener('mouseup', onSyncPointerEnd, true);
+      window.removeEventListener('pointercancel', onSyncPointerEnd, true);
+    }
+    onSyncPointerEnd();
   }
 
   async function init() {
@@ -1636,6 +1825,7 @@ function createThemeEngine() {
           renderToDom(savedState.activeThemeId, savedState.overrides, { persistCache: true, isPrev: false });
         }
       }
+      startCrossEndSync(4000);
       return getActive();
     })();
     return initPromise;
@@ -1674,6 +1864,7 @@ function createThemeEngine() {
 
     let remoteResult = { ok: true, localOnly: !persist };
     if (persist) {
+      _writeProtectUntil = Date.now() + 1500;
       try {
         const res = await apiPost('/api/themes/active', {
           activeThemeId: compiled.theme.id,
@@ -1682,6 +1873,23 @@ function createThemeEngine() {
         remoteResult = res || { ok: false, error: '无响应' };
         if (res && res.ok !== false) {
           serverAvailable = true;
+          const remoteTs = res.state && typeof res.state.updatedAt === 'string' && res.state.updatedAt.trim()
+            ? res.state.updatedAt.trim()
+            : new Date().toISOString();
+          _lastKnownUpdatedAt = remoteTs;
+          _writeProtectUntil = Date.now() + 1500;
+          writeCache({
+            activeThemeId: compiled.theme.id,
+            overrides: compiled.overrides,
+            colorScheme: compiled.colorScheme,
+            surfaceStyle: compiled.surfaceStyle,
+            motionMode: compiled.motionMode,
+            iridescent: compiled.iridescent,
+            theme: compiled.theme,
+            cssText: compiled.cssText,
+            updatedAt: Date.now(),
+            remoteUpdatedAt: _lastKnownUpdatedAt,
+          });
         }
       } catch (err) {
         remoteResult = { ok: false, error: String(err && err.message ? err.message : err) };
@@ -1843,6 +2051,9 @@ function createThemeEngine() {
   const api = {
     init,
     refresh: refreshFromServer,
+    startCrossEndSync,
+    stopCrossEndSync,
+    pollRemoteTheme,
     list,
     getActive,
     findTheme,

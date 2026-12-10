@@ -437,32 +437,14 @@ pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
         .unwrap_or_default()
 }
 
-/// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，只读目录或写入失败返回 `Err` 绝不崩）。
+/// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，原子落盘）。
 pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), String> {
-    if !data_dir.exists() {
-        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
-    }
-    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
-    let mut obj = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-
-    obj.insert(
-        "theme".to_string(),
-        serde_json::Value::String(theme.as_str().to_string()),
-    );
-    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
-        .map_err(|e| format!("序列化主题偏好失败: {e}"))?;
-    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        // Windows 若目标已存在某些 FS 上 rename 失败，安全回退直接覆盖写
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
-    }
-    Ok(())
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "theme".to_string(),
+            serde_json::Value::String(theme.as_str().to_string()),
+        );
+    })
 }
 
 /// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
@@ -485,27 +467,11 @@ pub fn save_desktop_theme_overrides_in_dir(
     data_dir: &Path,
     overrides: &crate::theme::ThemeOverrides,
 ) -> Result<(), String> {
-    if !data_dir.exists() {
-        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
-    }
-    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
-    let mut obj = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
     let clean = overrides.clone().sanitized();
     let v = serde_json::to_value(&clean).map_err(|e| format!("序列化主题定制失败: {e}"))?;
-    obj.insert("themeOverrides".to_string(), v);
-    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
-        .map_err(|e| format!("序列化偏好失败: {e}"))?;
-    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
-    }
-    Ok(())
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("themeOverrides".to_string(), v);
+    })
 }
 
 /// 读取用户持久化 5 轴主题定制覆写（按 `resolve_desktop_prefs_dir(app_root)` 定位 `desktop-prefs.json`）。
@@ -593,25 +559,96 @@ fn mutate_desktop_prefs<F>(data_dir: &Path, mutate: F) -> Result<(), String>
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if !data_dir.exists() {
         fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
     }
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
-    let mut obj = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+
+    // 保留既有 JSON 键，绝不因瞬时共享锁或损坏而静默清空
+    let mut obj = if path.exists() {
+        let mut raw_opt: Option<String> = None;
+        let mut last_read_err: Option<std::io::Error> = None;
+        for attempt in 0..3 {
+            match fs::read_to_string(&path) {
+                Ok(s) => {
+                    raw_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_read_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        let raw = raw_opt.ok_or_else(|| {
+            format!(
+                "读取既有偏好文件失败，已拒写以防丢失配置: {}",
+                last_read_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".to_string())
+            )
+        })?;
+        if raw.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            let val = serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("既有偏好文件 JSON 损坏，已拒写以防清空旧键: {e}"))?;
+            val.as_object()
+                .cloned()
+                .ok_or_else(|| "既有偏好文件根节点非对象，已拒写以防清空旧键".to_string())?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
     mutate(&mut obj);
     let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
         .map_err(|e| format!("序列化偏好失败: {e}"))?;
-    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.{pid}.{nanos}.{seq}.tmp"));
+
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+        let _ = f.sync_all();
     }
-    Ok(())
+
+    // Windows 下对 rename 做最多 5 次 × 15ms 退避重试，严禁降级为非原子直接覆写
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "原子替换偏好文件失败（已重试 5 次）: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 /// 读取用户已跳过的更新版本号（`desktop-prefs.json` 中的 `"skippedUpdateVersion"`）。
@@ -906,6 +943,7 @@ pub enum TrayAction {
     FocusMainWindow,
     HideToTray,
     ToggleFloatingCompanion,
+    ToggleWallpaperMode,
     OpenChat,
     OpenStage,
     OpenAurabot,
@@ -930,6 +968,7 @@ pub const IDM_TRAY_OPEN_AURABOT: u32 = 1013;
 pub const IDM_TRAY_OPEN_THEME_CENTER: u32 = 1014;
 pub const IDM_TRAY_CHECK_UPDATE: u32 = 1015;
 pub const IDM_TRAY_RESTART_CORE: u32 = 1016;
+pub const IDM_TRAY_WALLPAPER: u32 = 1017;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
     (IDM_TRAY_FOCUS, "显示主窗口", TrayAction::FocusMainWindow),
@@ -938,6 +977,11 @@ pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
         IDM_TRAY_FLOATING,
         "呼出 / 收起悬浮桌宠",
         TrayAction::ToggleFloatingCompanion,
+    ),
+    (
+        IDM_TRAY_WALLPAPER,
+        "退出动态壁纸 / 设为动态壁纸",
+        TrayAction::ToggleWallpaperMode,
     ),
     (IDM_TRAY_OPEN_CHAT, "打开对话空间", TrayAction::OpenChat),
     (IDM_TRAY_OPEN_STAGE, "打开灵境舞台", TrayAction::OpenStage),
@@ -2079,8 +2123,8 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 3. 验证生产级托盘右键菜单 12 项命令 ID 映射、UTF-16 NUL 结尾、零豆腐块与动态 Tooltip 去重
-        assert_eq!(TRAY_MENU_ITEMS.len(), 12);
+        // 3. 验证生产级托盘右键菜单 13 项命令 ID 映射、UTF-16 NUL 结尾、零豆腐块与动态 Tooltip 去重
+        assert_eq!(TRAY_MENU_ITEMS.len(), 13);
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
@@ -2092,6 +2136,10 @@ mod tests {
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FLOATING),
             Some(TrayAction::ToggleFloatingCompanion)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_WALLPAPER),
+            Some(TrayAction::ToggleWallpaperMode)
         );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_OPEN_CHAT),

@@ -2264,6 +2264,7 @@ pub fn render_live2d_stage_full(
         stage_ctrl,
         frame_id,
         &telem,
+        None,
     );
     act
 }
@@ -2284,6 +2285,7 @@ pub fn render_live2d_stage_v24(
     mut stage_ctrl: Option<&mut crate::stage::StageController>,
     frame_id: u64,
     telem: &StageTelemetryContext<'_>,
+    resolved_bg_override: Option<(egui::TextureId, [usize; 2])>,
 ) -> (Option<Live2DAction>, Option<StageDeckAction>) {
     let cur_theme = active_theme();
     let tp = active_palette();
@@ -2312,35 +2314,68 @@ pub fn render_live2d_stage_v24(
     let (rect, response) = ui.allocate_exact_size(avail.size(), Sense::click());
     let painter = ui.painter_at(rect);
 
-    // 1. 七曜纯净 2K 建筑光影舞台底图 + 300ms 丝滑光学交叉淡入（零假圆球、零乱码水印）
+    // 1. 七曜纯净 2K/4K 建筑光影舞台底图 + HORIZON 真黑洞视界特判（绝不贴古风旧图或撒星屑）
     let theme_ease = smoothstep(0.0, 1.0, state.theme_transition);
-    painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
+    let is_horizon = matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
+    if is_horizon {
+        crate::soul_gfx::aesthetics::paint_horizon_radial_backdrop_gradient(
+            &painter,
+            rect,
+            tp.is_light,
+        );
+        crate::soul_gfx::aesthetics::paint_horizon_event_horizon_backdrop(
+            &painter,
+            rect,
+            &tp,
+            0.0,
+            raw_anim_t,
+            motion_mode,
+        );
+    } else {
+        painter.rect_filled(rect, CornerRadius::ZERO, tp.bg_void);
 
-    if theme_ease < 0.995 {
-        if let Some(prev_bg) = bank.backdrop_for_theme(state.prev_theme) {
-            let uv = cover_uv(rect, prev_bg.size_vec2());
-            let prev_a = ((1.0 - theme_ease) * 244.0).round() as u8;
-            if prev_a > 1 {
-                painter.image(
-                    prev_bg.id(),
-                    rect,
-                    uv,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, prev_a),
-                );
+        if theme_ease < 0.995
+            && !matches!(
+                state.prev_theme,
+                ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
+            )
+        {
+            if let Some(prev_bg) = bank.backdrop_for_theme(state.prev_theme) {
+                let uv = cover_uv(rect, prev_bg.size_vec2());
+                let prev_a = ((1.0 - theme_ease) * 244.0).round() as u8;
+                if prev_a > 1 {
+                    painter.image(
+                        prev_bg.id(),
+                        rect,
+                        uv,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, prev_a),
+                    );
+                }
             }
         }
-    }
-    if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
-        let uv = cover_uv(rect, bg.size_vec2());
-        let cur_bg_a = (theme_ease * 248.0).round() as u8;
-        painter.image(
-            bg.id(),
-            rect,
-            uv,
-            Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
-        );
-        let veil = with_alpha(tp.bg_void, if tp.is_light { 16 } else { 22 });
-        painter.rect_filled(rect, CornerRadius::ZERO, veil);
+        if let Some((bg_id, bg_sz)) = resolved_bg_override {
+            let uv = cover_uv(rect, vec2(bg_sz[0].max(1) as f32, bg_sz[1].max(1) as f32));
+            let cur_bg_a = (theme_ease * 248.0).round() as u8;
+            painter.image(
+                bg_id,
+                rect,
+                uv,
+                Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
+            );
+            let veil = with_alpha(tp.bg_void, if tp.is_light { 14 } else { 18 });
+            painter.rect_filled(rect, CornerRadius::ZERO, veil);
+        } else if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
+            let uv = cover_uv(rect, bg.size_vec2());
+            let cur_bg_a = (theme_ease * 248.0).round() as u8;
+            painter.image(
+                bg.id(),
+                rect,
+                uv,
+                Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
+            );
+            let veil = with_alpha(tp.bg_void, if tp.is_light { 16 } else { 22 });
+            painter.rect_filled(rect, CornerRadius::ZERO, veil);
+        }
     }
 
     if motion_mode != crate::theme::MotionMode::Off {
@@ -2351,8 +2386,7 @@ pub fn render_live2d_stage_v24(
             }
             ThemeId::SpatialAstralStudy
             | ThemeId::AstrolabeLattice
-            | ThemeId::GeminiStarcat
-            | ThemeId::HorizonVoid => {
+            | ThemeId::GeminiStarcat => {
                 draw_ambient_starfield(&painter, rect, anim_t, state.focus_shift, cur_theme);
             }
             _ => {}
@@ -8958,6 +8992,7 @@ mod tests {
                             None,
                             1,
                             &telem,
+                            None,
                         );
                     });
                 });

@@ -407,10 +407,10 @@ impl Default for SoulMechanismsDraft {
             deg_intervene_at: 6,
             deg_break_zero_streak: 4,
             autonomy_enabled: false,
-            autonomy_idle_threshold_min: 20,
+            autonomy_idle_threshold_min: 15,
             autonomy_warmup_min: 5,
-            autonomy_max_runs_per_day: 24,
-            autonomy_quiet_hours: "01:00-07:30".to_string(),
+            autonomy_max_runs_per_day: 8,
+            autonomy_quiet_hours: String::new(),
             autonomy_push_to_host: true,
             echo_live_enabled: true,
             echo_live_interval_sec: 15,
@@ -427,6 +427,37 @@ impl Default for SoulMechanismsDraft {
             hot_reload_by_key: BTreeMap::new(),
             baseline: BTreeMap::new(),
         }
+    }
+}
+
+/// 将界面输入的静默时段文本（空串 / `"2, 7"` / `"2-7"` / `"01:00-07:30"`）
+/// 严格转换为后端 `src/config.mjs` 接受的 `null` 或 `[startHour, endHour]`（0..=23 整数数组），
+/// 杜绝发送字符串触发 HTTP 400 拒写。
+fn parse_quiet_hours_to_json(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed == "关闭"
+    {
+        return Value::Null;
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|c: char| matches!(c, ',' | '，' | '-' | '~' | '–' | '—') || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 2 {
+        return Value::Null;
+    }
+    let parse_hour = |part: &str| -> Option<u64> {
+        let head = part.split(':').next()?.trim();
+        let h = head.parse::<u64>().ok()?;
+        (h <= 23).then_some(h)
+    };
+    match (parse_hour(parts[0]), parse_hour(parts[1])) {
+        (Some(start), Some(end)) => json!([start, end]),
+        _ => Value::Null,
     }
 }
 
@@ -573,11 +604,22 @@ impl SoulMechanismsDraft {
                             self.autonomy_max_runs_per_day = v.clamp(1, 500);
                         }
                     }
-                    "autonomy.quietHours" => {
-                        if let Some(s) = f.value.as_str() {
-                            self.autonomy_quiet_hours = s.to_string();
+                    "autonomy.quietHours" => match &f.value {
+                        Value::Null => {
+                            self.autonomy_quiet_hours.clear();
                         }
-                    }
+                        Value::Array(arr) if arr.len() == 2 => {
+                            if let (Some(start), Some(end)) = (arr[0].as_u64(), arr[1].as_u64()) {
+                                if start <= 23 && end <= 23 {
+                                    self.autonomy_quiet_hours = format!("{start}, {end}");
+                                }
+                            }
+                        }
+                        Value::String(s) => {
+                            self.autonomy_quiet_hours = s.trim().to_string();
+                        }
+                        _ => {}
+                    },
                     "autonomy.pushToHost" => {
                         if let Some(b) = as_bool() {
                             self.autonomy_push_to_host = b;
@@ -681,7 +723,7 @@ impl SoulMechanismsDraft {
         );
         all.insert(
             "autonomy.quietHours".into(),
-            json!(self.autonomy_quiet_hours.trim()),
+            parse_quiet_hours_to_json(&self.autonomy_quiet_hours),
         );
         all.insert("autonomy.pushToHost".into(), json!(self.autonomy_push_to_host));
         all.insert("echoLive.enabled".into(), json!(self.echo_live_enabled));
@@ -5064,8 +5106,8 @@ fn render_soul_mechanisms_tab(
                                 .id(qh_id)
                                 .text_color(tp.text_primary)
                                 .frame(false)
-                                .hint_text("如 01:00-07:30")
-                                .desired_width(104.0),
+                                .hint_text("如 2, 7 或 02:00-07:00（留空关闭）")
+                                .desired_width(156.0),
                         );
                     });
                 render_mech_hot_badge(ui, &state.soul_mech, "autonomy.quietHours");
@@ -8031,5 +8073,61 @@ mod settings_p0_tests {
             ..Default::default()
         });
         assert_eq!(st.managed_models, vec!["claude-sonnet-4".to_string()]);
+    }
+
+    #[test]
+    fn test_autonomy_quiet_hours_roundtrip_and_json_type_safety() {
+        // 1. 默认值对齐后端 src/config.mjs，且静默时段为空串 -> JSON null（绝不发字符串触发 HTTP 400）
+        let mut mech = SoulMechanismsDraft::default();
+        assert_eq!(mech.autonomy_idle_threshold_min, 15);
+        assert_eq!(mech.autonomy_max_runs_per_day, 8);
+        assert!(mech.autonomy_quiet_hours.is_empty());
+        assert_eq!(parse_quiet_hours_to_json(""), Value::Null);
+        assert_eq!(parse_quiet_hours_to_json("   "), Value::Null);
+        assert_eq!(parse_quiet_hours_to_json("null"), Value::Null);
+        assert_eq!(parse_quiet_hours_to_json("2-7"), json!([2, 7]));
+        assert_eq!(parse_quiet_hours_to_json("2, 7"), json!([2, 7]));
+        assert_eq!(parse_quiet_hours_to_json("01:00-07:30"), json!([1, 7]));
+        assert_eq!(parse_quiet_hours_to_json("23:00-06:00"), json!([23, 6]));
+        assert_eq!(parse_quiet_hours_to_json("25-30"), Value::Null);
+
+        let patch_empty = mech.build_patch();
+        assert_eq!(patch_empty.get("autonomy.quietHours"), Some(&Value::Null));
+
+        // 2. 从后端 JSON 数组 [2, 7] 与 null 水合再导出
+        let view_arr = ConfigViewResponse {
+            ok: true,
+            groups: vec![ConfigGroup {
+                id: "autonomy".to_string(),
+                fields: vec![ConfigField {
+                    key: "autonomy.quietHours".to_string(),
+                    value: json!([2, 7]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mech.hydrate_from_config(&view_arr);
+        assert_eq!(mech.autonomy_quiet_hours, "2, 7");
+        mech.autonomy_quiet_hours = "01:00-07:30".to_string();
+        let patch_range = mech.build_patch();
+        assert_eq!(patch_range.get("autonomy.quietHours"), Some(&json!([1, 7])));
+
+        let view_null = ConfigViewResponse {
+            ok: true,
+            groups: vec![ConfigGroup {
+                id: "autonomy".to_string(),
+                fields: vec![ConfigField {
+                    key: "autonomy.quietHours".to_string(),
+                    value: Value::Null,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mech.hydrate_from_config(&view_null);
+        assert!(mech.autonomy_quiet_hours.is_empty());
     }
 }

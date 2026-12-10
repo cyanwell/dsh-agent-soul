@@ -116,6 +116,7 @@ fn pool_source_label_zh(source: &str) -> &'static str {
 
 /// 保持原签名 100% 向后兼容；若在「主动意图与情绪池」子页产生操作指令，会同步暂存到
 /// `state.always_on_intent.pending_action`，主窗口也可直接改调 `render_cognitive_panel_with_actions`。
+#[allow(dead_code)]
 pub fn render_cognitive_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, elapsed: f32) {
     if let Some(act) = render_cognitive_panel_with_actions(ui, api, state, elapsed) {
         state.always_on_intent.pending_action = Some(act);

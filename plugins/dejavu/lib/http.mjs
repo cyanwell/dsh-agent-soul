@@ -145,8 +145,20 @@ export function createDejaVuHttpHandler(deps = {}) {
     uiHtmlPath = '',
     verifyToken = null,
     allowUnauthenticatedForTest = false,
+    readonly = false,
     log = () => {},
   } = deps;
+
+  function openDbForRead() {
+    if (!dbPath) return null;
+    if (readonly) {
+      if (!fs.existsSync(dbPath)) return null;
+      return openSqlite(dbPath, { mode: 'readonly' });
+    }
+    const db = openSqlite(dbPath, { mode: 'readwrite' });
+    ensureDejaVuSchema(db);
+    return db;
+  }
 
   function checkWriteAuth(req, urlObj) {
     if (typeof verifyToken === 'function') {
@@ -180,6 +192,10 @@ export function createDejaVuHttpHandler(deps = {}) {
     try { u = new URL(req.url || pathname, 'http://127.0.0.1'); } catch { u = new URL('http://127.0.0.1' + pathname); }
 
     if (method !== 'GET' && method !== 'HEAD' && WRITE_SUBPATHS.has(sub)) {
+      if (readonly || process.env.AGENT_SOUL_READONLY === '1') {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式（AGENT_SOUL_READONLY）已开启，禁止执行既视感写操作' });
+        return;
+      }
       if (!checkWriteAuth(req, u)) {
         sendJson(res, 401, { ok: false, error: 'unauthorized: valid soul token required' });
         return;
@@ -220,18 +236,18 @@ export function createDejaVuHttpHandler(deps = {}) {
       // 2. 状态总览
       if ((sub === '' || sub === '/status') && method === 'GET') {
         const counts = { active: 0, archived: 0, seeds: 0, events: 0 };
-        if (dbPath) {
-          const db = openSqlite(dbPath, { mode: 'readwrite' });
+        const db = openDbForRead();
+        if (db) {
           try {
-            ensureDejaVuSchema(db);
             counts.active = Number(db.prepare("SELECT COUNT(*) n FROM belief_cards WHERE status='active'").get().n) || 0;
             counts.archived = Number(db.prepare("SELECT COUNT(*) n FROM belief_cards WHERE status='archived'").get().n) || 0;
             counts.seeds = Number(db.prepare('SELECT COUNT(*) n FROM topic_seeds').get().n) || 0;
             counts.events = Number(db.prepare('SELECT COUNT(*) n FROM belief_events').get().n) || 0;
-          } finally { try { db.close(); } catch {} }
+          } catch { /* 只读空库或尚未建表时返回 0 */ } finally { try { db.close(); } catch {} }
         }
         sendJson(res, 200, {
           ok: true,
+          readonly: Boolean(readonly),
           engine: engine ? engine.status() : null,
           worker: worker ? worker.view() : null,
           counts,
@@ -244,15 +260,20 @@ export function createDejaVuHttpHandler(deps = {}) {
         if (!dbPath) { sendJson(res, 503, { ok: false, error: 'dbPath missing' }); return; }
         const statusFilter = u.searchParams.get('status') || null;
         const withHistory = u.searchParams.get('history') !== '0';
-        const db = openSqlite(dbPath, { mode: 'readwrite' });
+        const db = openDbForRead();
+        if (!db) {
+          sendJson(res, 200, { ok: true, count: 0, cards: [] });
+          return;
+        }
         try {
-          ensureDejaVuSchema(db);
           const cards = listCards(db, { status: statusFilter }).map((c) => ({
             ...c,
             threshold: computeThreshold(c.cardKind, c.confirmCount, engine?.cfg),
             history: withHistory ? listHistory(db, c.cardId, 10) : undefined,
           }));
           sendJson(res, 200, { ok: true, count: cards.length, cards });
+        } catch {
+          sendJson(res, 200, { ok: true, count: 0, cards: [] });
         } finally { try { db.close(); } catch {} }
         return;
       }
@@ -260,11 +281,16 @@ export function createDejaVuHttpHandler(deps = {}) {
       // 4. 种子孵化池列表
       if (sub === '/seeds' && method === 'GET') {
         if (!dbPath) { sendJson(res, 503, { ok: false, error: 'dbPath missing' }); return; }
-        const db = openSqlite(dbPath, { mode: 'readwrite' });
+        const db = openDbForRead();
+        if (!db) {
+          sendJson(res, 200, { ok: true, count: 0, seeds: [] });
+          return;
+        }
         try {
-          ensureDejaVuSchema(db);
           const seeds = listSeeds(db, false);
           sendJson(res, 200, { ok: true, count: seeds.length, seeds });
+        } catch {
+          sendJson(res, 200, { ok: true, count: 0, seeds: [] });
         } finally { try { db.close(); } catch {} }
         return;
       }
@@ -274,11 +300,16 @@ export function createDejaVuHttpHandler(deps = {}) {
         if (!dbPath) { sendJson(res, 503, { ok: false, error: 'dbPath missing' }); return; }
         const limit = Number(u.searchParams.get('limit')) || 80;
         const cardId = u.searchParams.get('cardId') || null;
-        const db = openSqlite(dbPath, { mode: 'readwrite' });
+        const db = openDbForRead();
+        if (!db) {
+          sendJson(res, 200, { ok: true, count: 0, events: [] });
+          return;
+        }
         try {
-          ensureDejaVuSchema(db);
           const events = listEvents(db, limit, cardId);
           sendJson(res, 200, { ok: true, count: events.length, events });
+        } catch {
+          sendJson(res, 200, { ok: true, count: 0, events: [] });
         } finally { try { db.close(); } catch {} }
         return;
       }

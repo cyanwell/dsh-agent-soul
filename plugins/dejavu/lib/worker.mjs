@@ -33,6 +33,8 @@ import {
 } from './engine.mjs';
 
 const STATE_KEY_ROWID = 'dejavu_word_rowid';
+const STATE_KEY_SEEDED = 'dejavu_word_seeded';
+const COLD_START_SEED_WINDOW = 200;
 
 function stripJson(raw) {
   const s = String(raw || '').trim();
@@ -440,14 +442,21 @@ export function createDejaVuWorker(options = {}) {
         }
 
         const maxRowid = Number(mDb.prepare('SELECT MAX(rowid) AS m FROM echo_words').get()?.m) || 0;
-        const mark = getStateMark(gDb, STATE_KEY_ROWID);
-        if (mark === 0 && maxRowid > 0) {
-          setStateMark(gDb, STATE_KEY_ROWID, maxRowid);
-          stats.watermarkRowid = maxRowid;
-          stats.lastRunAt = new Date().toISOString();
-          stats.lastCode = 'WATERMARK_INITIALIZED';
-          stats.lastMs = Date.now() - t0;
-          return { ok: true, code: 'WATERMARK_INITIALIZED', watermarkRowid: maxRowid, ms: stats.lastMs };
+        let mark = getStateMark(gDb, STATE_KEY_ROWID);
+        const seeded = getStateMark(gDb, STATE_KEY_SEEDED);
+        if (mark === 0 && !seeded && maxRowid > 0) {
+          // 首轮冷启动种子窗口：回溯最近 200 条对话而非直接置 maxRowid 跳过全部历史
+          const seedMark = Math.max(0, maxRowid - COLD_START_SEED_WINDOW);
+          setStateMark(gDb, STATE_KEY_ROWID, seedMark);
+          setStateMark(gDb, STATE_KEY_SEEDED, 1);
+          mark = seedMark;
+          stats.watermarkRowid = seedMark;
+          if (!llmAvailable()) {
+            stats.lastRunAt = new Date().toISOString();
+            stats.lastCode = 'WATERMARK_INITIALIZED';
+            stats.lastMs = Date.now() - t0;
+            return { ok: true, code: 'WATERMARK_INITIALIZED', watermarkRowid: seedMark, seedWindow: maxRowid - seedMark, ms: stats.lastMs };
+          }
         }
         stats.watermarkRowid = mark;
 

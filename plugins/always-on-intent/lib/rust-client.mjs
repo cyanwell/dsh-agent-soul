@@ -53,7 +53,7 @@ export function createRustEngineClient({
     while (queue.length) {
       const item = queue.shift();
       clearTimeout(item.timer);
-      item.reject(err);
+      if (!item.timedOut) item.reject(err);
     }
   }
 
@@ -91,10 +91,11 @@ export function createRustEngineClient({
         fallback = createJsEngineFallback({ dataDir, intervalHours });
         ready = true;
         log(`Rust 状态机进程启动异常（${String(err?.message || err)}），已自动无缝降级至纯 Node 协议兼容引擎`, 'warn');
-        // 将已排队但未发出/未响应的 RPC 转交给 JS 兼容引擎，避免调用方超时或崩溃
+        // 将已排队但未发出/未响应的 RPC 转交给 JS 兼容引擎，避免调用方超时或崩溃（跳过已超时槽位）
         const pending = queue.splice(0, queue.length);
         for (const item of pending) {
           clearTimeout(item.timer);
+          if (item.timedOut) continue;
           if (item.cmd) {
             fallback.rpc(item.cmd).then(item.resolve, item.reject);
           } else {
@@ -111,6 +112,8 @@ export function createRustEngineClient({
       const item = queue.shift();
       if (!item) return;
       clearTimeout(item.timer);
+      // 保留 FIFO 槽位对齐：已超时请求对应的迟到响应直接静默丢弃，绝不错配给下一条请求
+      if (item.timedOut) return;
       try {
         const parsed = JSON.parse(line);
         if (parsed && parsed.ok) item.resolve(parsed.result);
@@ -143,17 +146,18 @@ export function createRustEngineClient({
     if (fallback) return fallback.rpc(cmd);
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = queue.findIndex((q) => q.timer === timer);
-        if (idx >= 0) queue.splice(idx, 1);
+      const entry = { resolve, reject, timer: null, cmd, timedOut: false };
+      entry.timer = setTimeout(() => {
+        entry.timedOut = true;
         reject(new Error(`rust rpc timeout (${cmd.cmd})`));
       }, timeoutMs);
-      queue.push({ resolve, reject, timer, cmd });
+      queue.push(entry);
       try {
         proc.stdin.write(JSON.stringify(cmd) + '\n');
       } catch (e) {
-        clearTimeout(timer);
-        queue.pop();
+        clearTimeout(entry.timer);
+        const idx = queue.indexOf(entry);
+        if (idx >= 0) queue.splice(idx, 1);
         reject(e);
       }
     });

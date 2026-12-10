@@ -1287,7 +1287,7 @@ impl ThemeId {
                 bg_tray: Color32::from_rgba_unmultiplied(234, 242, 252, 238),
                 hairline: Color32::from_rgb(0x98, 0xB3, 0xDB),
                 specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-                border_glass: Color32::from_rgb(0xB4, 0xCA, 0xEC),
+                border_glass: Color32::from_rgb(0xD8, 0xE6, 0xFA),
                 border_glow: Color32::from_rgba_unmultiplied(29, 91, 255, 126),
                 accent_primary: Color32::from_rgb(0x16, 0x46, 0xCC),   // 皇家钴蓝 (>= 6.2:1 on surface_3)
                 accent_secondary: Color32::from_rgb(0x03, 0x5E, 0x91), // 晴空深蓝 (>= 5.6:1 on surface_3)
@@ -1344,7 +1344,7 @@ impl ThemeId {
                 border_glass: Color32::from_rgb(0x28, 0x50, 0x8A),
                 border_glow: Color32::from_rgba_unmultiplied(145, 212, 255, 146),
                 accent_primary: Color32::from_rgb(0x38, 0xBD, 0xF8),   // 冰川蓝移主色
-                accent_secondary: Color32::from_rgb(0xAA, 0x9F, 0xFF), // 极光星环星紫
+                accent_secondary: Color32::from_rgb(0x78, 0xB8, 0xFF), // 纯正深空冰蓝 (WCAG >= 4.5:1 on surface_4)
                 accent_highlight: Color32::from_rgb(0x6E, 0xE7, 0xB7), // 翡翠活跃信号
                 accent_warm: Color32::from_rgb(0xFB, 0xBF, 0x24),      // 引力红移琥珀
                 semantic_ok: Color32::from_rgb(0x6E, 0xE7, 0xB7),

@@ -553,10 +553,10 @@ void main() {
         vec3 fresnel_cyan = mix(vec3(0.478, 0.922, 1.00), vec3(1.00, 0.72, 0.44), rm * 0.70);
 
         if (u_is_light > 0.5) {
-            // 瓷白晴空模式：极淡深渊钴蓝水墨奇点核心（克制通透，不破坏白昼清透感）
-            vec3 ink_core = vec3(0.06, 0.18, 0.46);
-            float core_a = (0.075 + dark_tide * 0.045 + fresnel_soft * 0.09) * sphere_aa * gain;
-            vec3 rim_c = mix(ink_core, vec3(0.12, 0.42, 0.92), fresnel_px * 0.75);
+            // 瓷白晴空模式：清晰深渊钴蓝水墨奇点核心 + 锐利皇家钴蓝 #1D5BFF 光子环
+            vec3 ink_core = vec3(0.035, 0.105, 0.285);
+            float core_a = clamp(0.42 + dark_tide * 0.12 + fresnel_soft * 0.14, 0.42, 0.62) * sphere_aa * gain;
+            vec3 rim_c = mix(ink_core, vec3(0.114, 0.357, 1.00), fresnel_px * 0.90);
             vec4 sp_pm = vec4(rim_c * core_a, core_a);
             accum = sp_pm + accum * (1.0 - sp_pm.a);
         } else {

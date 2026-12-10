@@ -1202,10 +1202,31 @@ function normalizeField(fd, v) {
  *   config.json 坏了，下次启动直接起不来，所以这一步不能省。
  * ★ Windows 上如果编辑器正开着这个文件，rename 会 EBUSY —— 所以重试几次再说失败。
  */
+const _configWriteLocks = new Map();
+
+/**
+ * 按目标文件路径串行化的内存 Promise 互斥队列，杜绝同一进程内并发读-改-写造成 Lost Update。
+ */
+export async function withConfigWriteLock(file, fn) {
+  const key = path.resolve(String(file || 'config.json')).toLowerCase();
+  const prev = _configWriteLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => { release = r; });
+  const chained = prev.then(() => next);
+  _configWriteLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (_configWriteLocks.get(key) === chained) _configWriteLocks.delete(key);
+  }
+}
+
 async function writeFileAtomic(file, text) {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = file + '.' + process.pid + '.tmp';
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
   let fd = null;
   try {
     fd = fs.openSync(tmp, 'w');
@@ -1582,6 +1603,8 @@ const PAGE_OF = {
         '/echo': 'echo.html',
         '/waker': 'waker.html',
         '/vital': 'vital.html',
+        '/lumen': 'vital.html',
+        '/lumen.html': 'vital.html',
         '/events': 'events.html',
         '/plugins': 'plugins.html',
         '/setup': 'setup.html',
@@ -1590,9 +1613,9 @@ const PAGE_OF = {
         '/status': 'status.html',
         '/themes': 'themes.html',
       };
-      // 单跳 302 兼容旧书签（/dashboard 已在上方直接提供诊断页，不再重定向）
-      if (isGetOrHead && (p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
-        res.writeHead(302, { Location: '/dashboard' });
+      // 单跳 302 兼容旧书签（/lumen 直接 200 渲染带统一 shell.js 顶栏的灵境/体征总览页；/sphere /galaxy 兼容跳转至 /lumen）
+      if (isGetOrHead && (p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
+        res.writeHead(302, { Location: '/lumen' });
         return res.end();
       }
       if (isGetOrHead && (p === '/params' || p === '/params.html')) {
@@ -1990,6 +2013,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return json(res, 200, updateChecker.getDownloadStatus(), { 'Cache-Control': 'no-store' });
       }
       if (p === '/api/update/download' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
         const body = await readBody(req);
         const result = await updateChecker.startDownload({
           version: body && body.version ? String(body.version) : undefined,
@@ -1998,6 +2022,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return json(res, result.httpStatus || 200, result.body, { 'Cache-Control': 'no-store' });
       }
       if (p === '/api/update/apply' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
         const body = await readBody(req);
         const result = await updateChecker.applyUpdate({
           mode: body && body.mode ? String(body.mode) : '',
@@ -2999,8 +3024,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        // ③ 用磁盘上的最新内容当底 —— 不用内存里那份旧对象，
-        //    否则会覆盖掉别人刚手改过的字段。
+        // ③ 用磁盘上的最新内容当底 —— 串行互斥写锁保护读-改-写全链路，杜绝并发覆盖（Lost Update）。
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) {
           return json(res, 500, {
@@ -3332,6 +3357,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           groups: back.groups,
           stats: back.stats,
         });
+        });
       }
 
       // —— 会话列表（?archived=1 时列已归档会话） ——
@@ -3398,6 +3424,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
         }
 
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) return json(res, 500, { ok: false, error: before.error });
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
@@ -3436,6 +3463,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           modelOverrides: mergedOverrides,
           count: models.length,
           hotReloaded,
+        });
         });
       }
 
@@ -3638,6 +3666,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return json(res, 400, { ok: false, error: 'action 仅支持 save 或 remove' });
         }
 
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) return json(res, 500, { ok: false, error: before.error });
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
@@ -3775,6 +3804,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           restartNote: hotReloaded
             ? '自定义供应商已原子落盘并原地热生效（无需重启）'
             : '自定义供应商已落盘，重启后生效',
+        });
         });
       }
 

@@ -378,8 +378,8 @@ export function buildPortableUpdateScript({
     '  }',
     '}',
     '',
-    '# 3b. Sync plugins/ and assets/ if provided (never overwrite user data/, workspace/, or config.json)',
-    'foreach ($syncDir in @("plugins", "assets")) {',
+    '# 3b. Sync plugins/, assets/, and gsv.cpp/ if provided (never overwrite user data/, workspace/, or config.json)',
+    'foreach ($syncDir in @("plugins", "assets", "gsv.cpp")) {',
     '  $bundledSub = Join-Path $payloadRoot $syncDir',
     '  if (Test-Path -LiteralPath $bundledSub) {',
     '    $dstSub = Join-Path $installRoot $syncDir',
@@ -460,6 +460,26 @@ async function safeWhitelistedFetch(url, { fetchImpl = globalThis.fetch, headers
 }
 
 // ── 5 · 更新检查与下载器实例 ───────────────────────────────────────────
+
+function computeFileSha256Sync(filePath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const hash = crypto.createHash('sha256');
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+    return hash.digest('hex').toLowerCase();
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
 
 export function createUpdateChecker(opts = {}) {
   const dataDir = path.resolve(opts.dataDir || path.join(appRoot(), 'data'));
@@ -865,7 +885,7 @@ export function createUpdateChecker(opts = {}) {
       };
     }
 
-    // 兼容进程重启后从磁盘 .verified.json 恢复（仍严格校验路径边界与文件存在）
+    // 兼容进程重启后从磁盘 .verified.json 恢复（仍严格校验路径边界、文件存在，并重算 SHA-256 断言匹配）
     const ver = reqVer || downloadState.version;
     if (ver && isSafeVersionDirName(ver)) {
       const dir = path.resolve(updatesRoot, ver);
@@ -875,15 +895,19 @@ export function createUpdateChecker(opts = {}) {
           if (fs.existsSync(metaFile)) {
             const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
             const assetName = path.basename(String(meta && meta.assetName || ''));
+            const expectedHash = String(meta && meta.sha256 || '').trim().toLowerCase();
             const fp = assetName ? path.resolve(dir, assetName) : null;
-            if (fp && isPathInsideDir(fp, dir) && fs.existsSync(fp) && meta.sha256) {
-              return {
-                version: ver,
-                assetName,
-                filePath: fp,
-                dirPath: dir,
-                sha256Verified: true,
-              };
+            if (fp && isPathInsideDir(fp, dir) && fs.existsSync(fp) && /^[0-9a-f]{64}$/.test(expectedHash)) {
+              const actualHash = computeFileSha256Sync(fp);
+              if (actualHash && actualHash === expectedHash) {
+                return {
+                  version: ver,
+                  assetName,
+                  filePath: fp,
+                  dirPath: dir,
+                  sha256Verified: true,
+                };
+              }
             }
           }
         } catch { /* ignore */ }
@@ -986,7 +1010,8 @@ export function createUpdateChecker(opts = {}) {
       corePid: process.pid,
       logPath,
     });
-    await fsPromises.writeFile(scriptPath, scriptBody, 'utf8');
+    // Windows PowerShell 5.1 解析含中文路径/字符的 .ps1 时必须带 UTF-8 BOM 防乱码
+    await fsPromises.writeFile(scriptPath, '\uFEFF' + scriptBody, 'utf8');
 
     const launchTimer = setTimeout(() => {
       try {

@@ -164,7 +164,7 @@
     padding: 9px 11px;
     border-radius: var(--radius-md, 11px);
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
-    background: rgba(12, 16, 28, 0.48);
+    background: var(--bg-input, rgba(12, 16, 28, 0.48));
     cursor: pointer;
     transition: border-color .16s ease, transform .16s ease;
   }
@@ -188,7 +188,7 @@
     word-break: break-word;
   }
   .hit-snip mark {
-    background: rgba(138, 196, 255, 0.24);
+    background: var(--bg-active, rgba(138, 196, 255, 0.24));
     color: var(--text-primary, #ffffff);
     border-radius: 3px;
     padding: 0 2px;
@@ -202,7 +202,7 @@
     align-items: center;
     gap: 10px;
     flex: none;
-    background: rgba(12, 16, 26, 0.34);
+    background: var(--bg-elevated, rgba(12, 16, 26, 0.34));
   }
   .stage-info {
     min-width: 0;
@@ -276,8 +276,8 @@
     position: relative;
   }
   .msg-row.user .msg-bubble {
-    background: linear-gradient(145deg, rgba(122, 180, 255, 0.22), rgba(145, 130, 250, 0.18));
-    border: 1px solid rgba(138, 196, 255, 0.34);
+    background: linear-gradient(145deg, color-mix(in srgb, var(--accent-ice, #76A9FA) 18%, var(--bg-surface-strong)), color-mix(in srgb, var(--accent-violet, #A78BFA) 14%, var(--bg-surface-strong)));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.34));
     border-bottom-right-radius: 5px;
     color: var(--text-primary, #f3f7ff);
     white-space: pre-wrap;
@@ -290,12 +290,12 @@
   }
   .msg-row.ai.streaming .msg-bubble {
     border-color: var(--border-glow, rgba(138, 196, 255, 0.42));
-    box-shadow: 0 0 22px rgba(138, 196, 255, 0.1);
+    box-shadow: 0 0 22px color-mix(in srgb, var(--accent-ice, #76A9FA) 14%, transparent);
   }
   .msg-row.err .msg-bubble {
-    background: rgba(248, 113, 113, 0.1);
-    border: 1px solid rgba(248, 113, 113, 0.35);
-    color: #fca5a5;
+    background: var(--status-bad-bg, rgba(248, 113, 113, 0.1));
+    border: 1px solid var(--status-bad-border, rgba(248, 113, 113, 0.35));
+    color: var(--status-bad, #fca5a5);
     font-size: 12.5px;
     white-space: pre-wrap;
   }
@@ -305,8 +305,8 @@
     width: 100%;
     padding: 11px 14px;
     border-radius: 12px;
-    border: 1px solid rgba(138, 196, 255, 0.28);
-    background: linear-gradient(135deg, rgba(18, 26, 44, 0.86), rgba(24, 22, 46, 0.82));
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.28));
+    background: var(--bg-elevated, rgba(18, 26, 44, 0.86));
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -316,14 +316,14 @@
     color: var(--text-primary, #eef3ff);
   }
   .notice-card.warn {
-    border-color: rgba(245, 185, 113, 0.42);
-    background: rgba(245, 185, 113, 0.09);
-    color: #fde68a;
+    border-color: var(--status-warn-border, rgba(245, 185, 113, 0.42));
+    background: var(--status-warn-bg, rgba(245, 185, 113, 0.09));
+    color: var(--text-primary, #fde68a);
   }
   .notice-card.steer {
-    border-color: rgba(167, 139, 250, 0.38);
-    background: rgba(167, 139, 250, 0.09);
-    color: #ddd6fe;
+    border-color: var(--border-violet, rgba(167, 139, 250, 0.38));
+    background: color-mix(in srgb, var(--accent-violet, #A78BFA) 10%, var(--bg-surface-strong));
+    color: var(--text-primary, #ddd6fe);
   }
   .notice-card-body {
     flex: 1;
@@ -339,14 +339,14 @@
     font-size: 10.5px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-variant-numeric: tabular-nums;
-    border: 1px solid rgba(138, 196, 255, 0.36);
-    background: rgba(138, 196, 255, 0.12);
-    color: #bfe0ff;
+    border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.36));
+    background: var(--status-info-bg, rgba(138, 196, 255, 0.12));
+    color: var(--accent-ice, #bfe0ff);
   }
   .step-pill.warn {
-    border-color: rgba(245, 185, 113, 0.48);
-    background: rgba(245, 185, 113, 0.14);
-    color: #fde68a;
+    border-color: var(--status-warn-border, rgba(245, 185, 113, 0.48));
+    background: var(--status-warn-bg, rgba(245, 185, 113, 0.14));
+    color: var(--status-warn, #fde68a);
   }
   .composer-left {
     display: flex;
@@ -361,7 +361,7 @@
     gap: 3px;
     padding: 2px 4px;
     border-radius: 9px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--bg-input, rgba(255, 255, 255, 0.03));
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
   }
   .step-cap-label {
@@ -382,17 +382,17 @@
   }
   .step-cap-group button:hover {
     color: var(--text-primary, #eef3ff);
-    background: rgba(138, 196, 255, 0.08);
+    background: var(--bg-hover, rgba(138, 196, 255, 0.08));
   }
   .step-cap-group button.active {
     color: var(--text-primary, #ffffff);
     border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
-    background: linear-gradient(135deg, rgba(138, 196, 255, 0.2), rgba(167, 139, 250, 0.16));
+    background: var(--bg-active, linear-gradient(135deg, rgba(138, 196, 255, 0.2), rgba(167, 139, 250, 0.16)));
   }
   .as-btn-steer {
-    background: linear-gradient(135deg, rgba(167, 139, 250, 0.28), rgba(138, 196, 255, 0.24)) !important;
-    border-color: rgba(167, 139, 250, 0.55) !important;
-    color: #f3e8ff !important;
+    background: color-mix(in srgb, var(--accent-violet, #A78BFA) 22%, var(--bg-surface-strong)) !important;
+    border-color: var(--border-violet, rgba(167, 139, 250, 0.55)) !important;
+    color: var(--text-primary, #f3e8ff) !important;
   }
   .stream-cursor {
     display: inline-block;
@@ -456,7 +456,7 @@
     width: 100%;
     border-radius: 11px;
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
-    background: rgba(11, 15, 25, 0.62);
+    background: var(--bg-input, rgba(11, 15, 25, 0.62));
     overflow: hidden;
   }
   .tool-card summary {
@@ -514,14 +514,14 @@
     font-size: 12px;
     padding: 1px 5px;
     border-radius: 5px;
-    background: rgba(138, 196, 255, 0.12);
-    color: #cce4ff;
+    background: var(--status-info-bg, rgba(138, 196, 255, 0.12));
+    color: var(--accent-ice, #cce4ff);
   }
   .md-code {
     margin: 9px 0;
     border-radius: 10px;
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
-    background: rgba(8, 11, 20, 0.85);
+    background: var(--as-code-bg, rgba(8, 11, 20, 0.85));
     overflow: hidden;
   }
   .md-code-head {
@@ -529,7 +529,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 5px 10px;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--bg-hover, rgba(255, 255, 255, 0.03));
     border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-size: 11px;
@@ -542,7 +542,7 @@
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-size: 12px;
     line-height: 1.62;
-    color: #dbe7ff;
+    color: var(--text-primary, #dbe7ff);
   }
   .copy-code-btn {
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
@@ -559,11 +559,128 @@
     border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
   }
 
+  /* ── 肺活量 · 上下文水位与一键换气状态条 ── */
+  .lung-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 11px;
+    border-radius: 11px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
+    background: var(--bg-elevated, rgba(15, 22, 38, 0.72));
+    transition: border-color .2s ease, background .2s ease;
+  }
+  .lung-strip.lv-ok { border-color: color-mix(in srgb, var(--status-ok, #3DD9B3) 34%, var(--border-subtle)); }
+  .lung-strip.lv-warn { border-color: color-mix(in srgb, var(--status-warn, #F5B841) 52%, var(--border-subtle)); }
+  .lung-strip.lv-alert { border-color: rgba(249, 115, 22, 0.56); }
+  .lung-strip.lv-emergency {
+    border-color: var(--status-bad-border, rgba(248, 113, 113, 0.65));
+    background: color-mix(in srgb, var(--status-bad, #F87171) 9%, var(--bg-elevated));
+  }
+  .lung-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .lung-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+  }
+  .lung-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .lung-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--status-ok, #3DD9B3);
+    box-shadow: 0 0 8px currentColor;
+    flex: none;
+  }
+  .lung-strip.lv-ok .lung-dot { background: var(--status-ok, #3DD9B3); color: var(--status-ok, #3DD9B3); }
+  .lung-strip.lv-warn .lung-dot { background: var(--status-warn, #F5B841); color: var(--status-warn, #F5B841); }
+  .lung-strip.lv-alert .lung-dot { background: #F97316; color: #F97316; }
+  .lung-strip.lv-emergency .lung-dot { background: var(--status-bad, #F87171); color: var(--status-bad, #F87171); animation: blink 1.1s infinite; }
+  .lung-lv-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  }
+  .lung-strip.lv-ok .lung-lv-badge { color: var(--status-ok, #3DD9B3); background: var(--status-ok-bg, rgba(61, 217, 179, 0.12)); border-color: var(--status-ok-border, rgba(61, 217, 179, 0.35)); }
+  .lung-strip.lv-warn .lung-lv-badge { color: var(--status-warn, #F5B841); background: var(--status-warn-bg, rgba(245, 184, 65, 0.12)); border-color: var(--status-warn-border, rgba(245, 184, 65, 0.38)); }
+  .lung-strip.lv-alert .lung-lv-badge { color: #F97316; background: rgba(249, 115, 22, 0.14); border-color: rgba(249, 115, 22, 0.42); }
+  .lung-strip.lv-emergency .lung-lv-badge { color: var(--status-bad, #F87171); background: var(--status-bad-bg, rgba(248, 113, 113, 0.14)); border-color: var(--status-bad-border, rgba(248, 113, 113, 0.45)); }
+  .lung-nums {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+  }
+  .lung-nums strong { color: var(--text-primary); font-weight: 600; }
+  .lung-track {
+    position: relative;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-input, rgba(148, 179, 255, 0.12));
+    border: 1px solid var(--border-subtle);
+    overflow: visible;
+  }
+  .lung-fill {
+    height: 100%;
+    border-radius: 999px;
+    width: 0%;
+    transition: width .35s var(--ease-out, cubic-bezier(.16,1,.3,1)), background .25s ease;
+    background: linear-gradient(90deg, #3DD9B3, #60A5FA);
+  }
+  .lung-strip.lv-ok .lung-fill { background: linear-gradient(90deg, var(--status-ok, #3DD9B3), var(--accent-ice, #60A5FA)); }
+  .lung-strip.lv-warn .lung-fill { background: linear-gradient(90deg, #F5B841, #FBBF24); }
+  .lung-strip.lv-alert .lung-fill { background: linear-gradient(90deg, #F59E0B, #F97316); }
+  .lung-strip.lv-emergency .lung-fill { background: linear-gradient(90deg, #F97316, var(--status-bad, #EF4444)); }
+  .lung-tick {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    border-radius: 2px;
+    transform: translateX(-1px);
+    opacity: 0.78;
+    pointer-events: auto;
+  }
+  .lung-tick.tk-warn { background: var(--status-warn, #F5B841); }
+  .lung-tick.tk-alert { background: #F97316; }
+  .lung-tick.tk-compact { background: var(--accent-violet, #A78BFA); }
+  .lung-tick.tk-emergency { background: var(--status-bad, #F87171); }
+  .lung-huanqi-btn {
+    flex: none;
+    height: 30px;
+    padding: 0 11px;
+    font-size: 11.5px;
+    font-weight: 500;
+    border-radius: 9px;
+    white-space: nowrap;
+  }
+
   /* 输入区 */
   .composer {
-    padding: 12px 16px 14px;
+    padding: 10px 16px 13px;
     border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
-    background: rgba(12, 16, 26, 0.48);
+    background: var(--bg-surface-strong, rgba(12, 16, 26, 0.48));
     flex: none;
   }
   .composer-box {
@@ -610,7 +727,7 @@
   .mini-card {
     padding: 12px 13px;
     border-radius: var(--radius-md, 12px);
-    background: rgba(12, 16, 28, 0.54);
+    background: var(--bg-elevated, rgba(12, 16, 28, 0.54));
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
     display: flex;
     flex-direction: column;
@@ -654,7 +771,7 @@
     padding: 8px 10px;
     border-radius: 9px;
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
-    background: rgba(255, 255, 255, 0.025);
+    background: var(--bg-input, rgba(255, 255, 255, 0.025));
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -675,7 +792,7 @@
     line-height: 1.5;
     padding: 6px 8px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.02);
+    background: var(--bg-input, rgba(255, 255, 255, 0.02));
     border-left: 2px solid var(--accent-ice, #8ac4ff);
   }
   .trace-row.res { border-left-color: var(--status-ok, #5eead4); }
@@ -735,7 +852,7 @@
     margin: 0;
     padding: 14px;
     border-radius: 10px;
-    background: rgba(6, 9, 18, 0.85);
+    background: var(--as-code-bg, rgba(6, 9, 18, 0.85));
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-size: 12px;
@@ -743,6 +860,42 @@
     color: var(--text-primary, #e4edff);
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  /* ── 浅色主题（porcelain / celadon / sunlit / xuanzhi / bookmark）高对比精细适配 ── */
+  [data-color-scheme="light"] .sess-item:hover,
+  [data-theme="paper"] .sess-item:hover {
+    background: var(--bg-hover, rgba(29, 78, 216, 0.065));
+  }
+  [data-color-scheme="light"] .sess-item.active,
+  [data-theme="paper"] .sess-item.active {
+    background: var(--bg-active, rgba(29, 78, 216, 0.12));
+  }
+  [data-color-scheme="light"] .md-code,
+  [data-theme="paper"] .md-code,
+  [data-color-scheme="light"] .prompt-pre,
+  [data-theme="paper"] .prompt-pre {
+    background: var(--as-code-bg, #F1EFEA);
+    color: var(--text-primary, #131C2E);
+  }
+  [data-color-scheme="light"] .lung-strip,
+  [data-theme="paper"] .lung-strip {
+    background: var(--bg-surface-strong, rgba(255, 253, 248, 0.96));
+  }
+  [data-color-scheme="light"] .lung-track,
+  [data-theme="paper"] .lung-track {
+    background: rgba(22, 32, 51, 0.08);
+  }
+  [data-color-scheme="light"] .lung-strip.lv-alert .lung-lv-badge,
+  [data-theme="paper"] .lung-strip.lv-alert .lung-lv-badge {
+    color: #C2410C;
+    background: rgba(234, 88, 12, 0.11);
+    border-color: rgba(234, 88, 12, 0.36);
+  }
+  [data-color-scheme="light"] .think-box,
+  [data-theme="paper"] .think-box {
+    background: color-mix(in srgb, var(--accent-violet, #6D28D9) 6%, var(--bg-surface-strong));
+    border-color: color-mix(in srgb, var(--accent-violet, #6D28D9) 26%, transparent);
   }
 
   .mobile-sess-toggle { display: none; }
@@ -819,6 +972,31 @@
 
     <div class="composer">
       <div class="composer-box">
+        <!-- 肺活量 · 上下文水位与一键换气实时状态条 -->
+        <div class="lung-strip lv-ok" id="lungStrip" title="当前会话上下文水位（肺活量）监测">
+          <div class="lung-main">
+            <div class="lung-head">
+              <span class="lung-title">
+                <span class="lung-dot" id="lungDot"></span>
+                <span>肺活量 · 上下文水位</span>
+                <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
+              </span>
+              <span class="lung-nums">
+                <strong id="lungTokens">— / — tok</strong>
+                <span id="lungPct">0.0%</span>
+                <span id="lungFrames">0 帧</span>
+              </span>
+            </div>
+            <div class="lung-track" id="lungTrack">
+              <div class="lung-fill" id="lungFill" style="width:0%"></div>
+              <span class="lung-tick tk-warn" id="lungTickWarn" style="left:45%" title="温和预警线 warn (45%)"></span>
+              <span class="lung-tick tk-alert" id="lungTickAlert" style="left:60%" title="警示水位线 alert (60%)"></span>
+              <span class="lung-tick tk-compact" id="lungTickCompact" style="left:72%" title="自动压缩线 compact (72%)"></span>
+              <span class="lung-tick tk-emergency" id="lungTickEmergency" style="left:80%" title="临界水位线 emergency (80%)"></span>
+            </div>
+          </div>
+          <button class="as-btn as-btn-ghost lung-huanqi-btn" id="btnHuanqi" type="button" title="对当前会话执行一键换气整理（POST /api/context/huanqi），折叠早期历史并释放上下文空间">一键换气整理</button>
+        </div>
         <div class="composer-row">
           <textarea class="as-input" id="inp" rows="2" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
           <button class="as-btn as-btn-primary" id="btnSend" type="button" style="height:46px;min-width:88px">发送</button>
@@ -968,7 +1146,147 @@ const S = {
   traces: [],
   modalCopyText: '',
   windowTokens: 131072,
+  contextVitals: null,
+  huanqiBusy: false,
+  contextVitalsTimer: null,
 };
+
+const LUNG_LEVEL_META = {
+  ok: { cls: 'lv-ok', label: '充裕 OK' },
+  warn: { cls: 'lv-warn', label: '温和 WARN' },
+  alert: { cls: 'lv-alert', label: '警示 ALERT' },
+  emergency: { cls: 'lv-emergency', label: '临界 EMERGENCY' },
+};
+
+function fmtCompactTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return (v / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (v >= 10_000) return (v / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return formatNum(v);
+}
+
+function renderContextVitals(v) {
+  const strip = $('lungStrip');
+  if (!strip) return;
+  if (!v || v.ok === false) {
+    strip.className = 'lung-strip lv-ok';
+    $('lungLevelBadge').textContent = '待检测';
+    $('lungTokens').textContent = '— / — tok';
+    $('lungPct').textContent = '—';
+    $('lungFrames').textContent = '0 帧';
+    $('lungFill').style.width = '0%';
+    return;
+  }
+  const lv = LUNG_LEVEL_META[v.level] ? v.level : 'ok';
+  const meta = LUNG_LEVEL_META[lv];
+  strip.className = 'lung-strip ' + meta.cls;
+  $('lungLevelBadge').textContent = meta.label;
+
+  const est = Number(v.estimatedTokens || 0);
+  const win = Number(v.windowTokens || S.windowTokens || 131072);
+  if (win > 0) S.windowTokens = win;
+  const ratio = Number.isFinite(Number(v.usageRatio))
+    ? Number(v.usageRatio)
+    : (win > 0 ? est / win : 0);
+  const pct = Math.max(0, ratio * 100);
+  const barPct = Math.min(100, pct);
+
+  $('lungTokens').textContent = fmtCompactTokens(est) + ' / ' + fmtCompactTokens(win) + ' tok';
+  $('lungPct').textContent = pct.toFixed(1) + '%';
+  $('lungFrames').textContent = formatNum(v.frameCount || 0) + ' 帧';
+  $('lungFill').style.width = barPct.toFixed(2) + '%';
+
+  const wm = v.watermark || {};
+  const setTick = (id, key, defVal, labelZh) => {
+    const el = $(id);
+    if (!el) return;
+    const raw = Number.isFinite(Number(wm[key])) ? Number(wm[key]) : defVal;
+    const clamped = Math.max(2, Math.min(98, raw * 100));
+    el.style.left = clamped.toFixed(1) + '%';
+    el.title = labelZh + ' ' + key + ' (' + Math.round(raw * 100) + '%)';
+  };
+  setTick('lungTickWarn', 'warn', 0.45, '温和预警线');
+  setTick('lungTickAlert', 'alert', 0.60, '警示水位线');
+  setTick('lungTickCompact', 'compact', 0.72, '自动压缩线');
+  setTick('lungTickEmergency', 'emergency', 0.80, '临界水位线');
+
+  const btn = $('btnHuanqi');
+  if (btn && !S.huanqiBusy) {
+    btn.disabled = !S.sid;
+    btn.className = 'as-btn lung-huanqi-btn ' + (lv === 'alert' || lv === 'emergency' ? 'as-btn-primary' : 'as-btn-ghost');
+  }
+}
+
+async function loadContextVitals() {
+  try {
+    const q = S.sid ? ('?session=' + encodeURIComponent(S.sid)) : '';
+    const v = await apiGet('/api/context/vitals' + q, { timeoutMs: 4000 });
+    if (v && v.ok) {
+      S.contextVitals = v;
+      renderContextVitals(v);
+    }
+  } catch {}
+}
+
+function scheduleContextVitals(delayMs = 220) {
+  if (S.contextVitalsTimer) clearTimeout(S.contextVitalsTimer);
+  S.contextVitalsTimer = setTimeout(() => {
+    S.contextVitalsTimer = null;
+    loadContextVitals();
+  }, delayMs);
+}
+
+async function triggerHuanqiCompact() {
+  if (S.huanqiBusy) return;
+  if (!S.sid) {
+    toast('请先选择或创建一个对话会话后再换气整理', 'warn');
+    return;
+  }
+  if (S.busy) {
+    toast('当前回合正在流式生成中，请待回复完成或停止后再换气整理', 'warn');
+    return;
+  }
+  const btn = $('btnHuanqi');
+  S.huanqiBusy = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '换气整理中…';
+  }
+  try {
+    const r = await apiPost('/api/context/huanqi', {
+      sessionId: S.sid,
+      reason: 'manual-lung-huanqi',
+      force: true,
+    }, { timeoutMs: 15000 });
+    if (!r || r.ok === false) {
+      const errMsg = (r && (r.error || r.message || r.reason)) || '换气整理未执行';
+      toast('换气整理提示：' + errMsg, 'warn', 4200);
+      return;
+    }
+    const folded = Number(r.foldedFrames ?? r.compactedFrames ?? r.folded ?? 0);
+    const kept = Number(r.keptFrames ?? r.kept ?? 0);
+    const saved = Number(r.savedTokens ?? ((Number(r.beforeTokens || 0) - Number(r.afterTokens || 0)) || 0));
+    const parts = [];
+    if (folded > 0) parts.push('折叠 ' + formatNum(folded) + ' 帧');
+    if (kept > 0) parts.push('保留 ' + formatNum(kept) + ' 帧');
+    if (saved > 0) parts.push('释放约 ' + fmtCompactTokens(saved) + ' tok');
+    const msg = r.skipped
+      ? ('当前上下文已足够轻盈（' + (r.reason || '无需压缩') + '）')
+      : (parts.length ? ('换气整理完成：' + parts.join(' · ')) : '换气整理完成，上下文已刷新');
+    toast(msg, r.skipped ? 'info' : 'ok', 4200);
+    await Promise.all([loadContextVitals(), loadVitals()]);
+    await openSession(S.sid);
+  } catch (e) {
+    toast('换气整理失败：' + ((e && e.message) || e), 'bad');
+  } finally {
+    S.huanqiBusy = false;
+    if (btn) {
+      btn.disabled = !S.sid;
+      btn.textContent = '一键换气整理';
+    }
+    if (S.contextVitals) renderContextVitals(S.contextVitals);
+  }
+}
 
 function renderStepCapSelection() {
   const grp = $('stepCapGroup');
@@ -1472,6 +1790,7 @@ async function openSession(id) {
     $('msgsView').innerHTML = '';
     if (!frames.length) {
       $('msgsView').innerHTML = '<div class="as-empty">这个会话还没有消息，发送第一句话开始。</div>';
+      scheduleContextVitals(150);
       return;
     }
     const stamp = (f) => {
@@ -1505,6 +1824,7 @@ async function openSession(id) {
     }
     renderTraces();
     scrollMsgsBottom();
+    scheduleContextVitals(180);
   } catch (e) {
     $('msgsView').innerHTML = '<div class="as-empty">读取会话帧失败：' + escapeHtml(e.message) + '</div>';
   }
@@ -1679,6 +1999,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
     setRunningUi(false);
     loadSessions();
     loadVitals();
+    scheduleContextVitals(220);
   }
 }
 
@@ -1874,6 +2195,7 @@ if ($('stepCapGroup')) {
 }
 renderStepCapSelection();
 $('btnNew').addEventListener('click', createNewSession);
+$('btnHuanqi').addEventListener('click', triggerHuanqiCompact);
 $('btnPrompt').addEventListener('click', showPromptPreview);
 $('btnToggleLeft').addEventListener('click', () => $('paneLeft').classList.toggle('open'));
 
@@ -1937,8 +2259,10 @@ async function boot() {
   await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions()]);
   const v4First = S.allSessions.find((x) => String(x.id || '').startsWith('s_')) || S.allSessions[0];
   if (v4First && !S.sid) openSession(v4First.id);
+  else scheduleContextVitals(120);
 
   createPoller(loadVitals, 5000, { immediate: false }).start();
+  createPoller(() => { if (!S.busy && S.sid) loadContextVitals(); }, 15000, { immediate: false }).start();
   createPoller(loadQuestions, 15000, { immediate: false }).start();
   createPoller(loadHealth, 30000, { immediate: false }).start();
 }

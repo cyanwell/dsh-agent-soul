@@ -90,7 +90,7 @@
     "image": "backdrop.webp",
     "fallbackAsset": "/assets/bg-whale-abyss.jpg",
     "opacity": 0.34,
-    "scrim": "linear-gradient(180deg, rgba(5, 10, 24, 0.48) 0%, rgba(5, 10, 24, 0.86) 100%)",
+    "scrim": "linear-gradient(180deg, rgba(22, 9, 13, 0.44) 0%, rgba(22, 9, 13, 0.84) 100%)",
     "ambient": "radial-gradient(circle at 20% 18%, rgba(255, 92, 130, 0.46), transparent 48%)"
   },
   "motion": {

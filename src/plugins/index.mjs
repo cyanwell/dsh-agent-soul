@@ -270,6 +270,7 @@ export function createFirstClassRepoPluginDescriptors({
   repoPluginsDir = DEFAULT_REPO_PLUGINS_DIR,
   userPluginsDir = null,
   ids = FIRST_CLASS_REPO_PLUGIN_IDS,
+  readonly = false,
 } = {}) {
   const out = [];
   if (!repoPluginsDir || !fs.existsSync(repoPluginsDir)) return out;
@@ -329,6 +330,7 @@ export function createFirstClassRepoPluginDescriptors({
       meta: {
         ...(mf.meta && typeof mf.meta === 'object' ? mf.meta : {}),
         firstClassNative: true,
+        ...(readonly ? { readonly: true } : {}),
       },
     });
     if (norm) out.push(norm);

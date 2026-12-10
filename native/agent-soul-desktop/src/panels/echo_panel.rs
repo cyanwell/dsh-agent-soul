@@ -1137,6 +1137,7 @@ fn topology_fingerprint(nodes: &[GraphTopologyNode], edges: &[GraphTopologyEdge]
 }
 
 /// 确定性 3D 天文星图布局默认入口（默认走「关系星座视图」，保留旧签名以兼容单测与调用方）。
+#[allow(dead_code)]
 pub(crate) fn compute_starmap_layout(
     nodes: &[GraphTopologyNode],
     edges: &[GraphTopologyEdge],
@@ -2854,41 +2855,46 @@ fn render_starmap_3d_canvas(
             );
         }
 
-        // 克制三档星等渲染（告别 45 个点叠加过曝毛球）
+        // 克制三档星等渲染（告别 45 个点叠加过曝毛球；亮色主题自动换深邃高对比星核，杜绝白底白点）
+        let core_base = if tp.is_light {
+            palette::mix_color(col, tp.text_primary, 0.58, 255)
+        } else {
+            Color32::WHITE
+        };
         match mag {
             StarMagnitude::First => {
-                let halo_a = (24.0 * eff_alpha).min(24.0) as u8;
+                let halo_a = ((if tp.is_light { 34.0 } else { 24.0 }) * eff_alpha).min(38.0) as u8;
                 if halo_a > 1 {
                     p.circle_filled(st.screen, r * 1.9, palette::with_alpha(col, halo_a));
                 }
                 p.circle_filled(st.screen, r, palette::with_alpha(col, (242.0 * eff_alpha) as u8));
-                // 锐利微白星核 (1.25px)
+                // 锐利星核 (1.25px)
                 p.circle_filled(
                     st.screen,
                     1.25_f32,
-                    palette::with_alpha(Color32::WHITE, (245.0 * eff_alpha) as u8),
+                    palette::with_alpha(core_base, (245.0 * eff_alpha) as u8),
                 );
             }
             StarMagnitude::Second => {
-                let halo_a = (18.0 * eff_alpha).min(18.0) as u8;
+                let halo_a = ((if tp.is_light { 26.0 } else { 18.0 }) * eff_alpha).min(28.0) as u8;
                 if halo_a > 1 {
                     p.circle_filled(st.screen, r * 1.6, palette::with_alpha(col, halo_a));
                 }
                 p.circle_filled(st.screen, r, palette::with_alpha(col, (232.0 * eff_alpha) as u8));
-                // 锐利微白星核 (1.15px)
+                // 锐利星核 (1.15px)
                 p.circle_filled(
                     st.screen,
                     1.15_f32,
-                    palette::with_alpha(Color32::WHITE, (235.0 * eff_alpha) as u8),
+                    palette::with_alpha(core_base, (235.0 * eff_alpha) as u8),
                 );
             }
             StarMagnitude::Third => {
-                // 三等伴星无厚重光晕，呈现高对比深空清冽质感
+                // 三等伴星无厚重光晕，呈现高对比清冽质感
                 p.circle_filled(st.screen, r, palette::with_alpha(col, (218.0 * eff_alpha) as u8));
                 p.circle_filled(
                     st.screen,
                     0.95_f32,
-                    palette::with_alpha(Color32::WHITE, (210.0 * eff_alpha) as u8),
+                    palette::with_alpha(core_base, (210.0 * eff_alpha) as u8),
                 );
             }
         }
@@ -2907,7 +2913,10 @@ fn render_starmap_3d_canvas(
                 Stroke::new(1.1_f32, ray_col),
             );
             let diag = ray * 0.48;
-            let diag_col = palette::with_alpha(Color32::WHITE, (130.0 * eff_alpha) as u8);
+            let diag_col = palette::with_alpha(
+                if tp.is_light { col } else { Color32::WHITE },
+                (145.0 * eff_alpha) as u8,
+            );
             p.line_segment(
                 [st.screen + vec2(-diag, -diag), st.screen + vec2(diag, diag)],
                 Stroke::new(0.75_f32, diag_col),

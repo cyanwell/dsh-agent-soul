@@ -1,13 +1,32 @@
 // ui-routes.mjs —— 委员会监控 UI 静态资产白名单路由。
 //
 // 硬约束（C4）：
-//   - 只服务插件目录 ui/ 下的只读资产，绝不内联 __SOUL_TOKEN 或任何凭据（GET /api/p/* 免鉴权 = 公开面）；
+//   - 只服务插件目录 ui/ 下的只读资产；非 HTML 静态资产（JS/CSS/SVG 等）及非回环请求绝不内联 __SOUL_TOKEN；
+//   - 仅当显式开启 injectLoopbackToken 且请求来自本机回环（127.0.0.1 / ::1）访问 HTML 页面时，
+//     参照 dejavu/lib/http.mjs 同源回环口径从 <dataDir>/token.txt 安全注入 window.__SOUL_TOKEN；
 //   - 路径规范化，拒绝 ../ 穿越、绝对路径、盘符、空字节与控制字符；
 //   - 扩展名白名单 + 显式文件名白名单（allowedNames）+ 正确 MIME + X-Content-Type-Options:nosniff；
 //   - 文件不存在返回 404 JSON，绝不回退到目录列表。
 
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
+
+function isLoopbackReq(req) {
+  const ip = String(req?.socket?.remoteAddress || '');
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === '::ffff:7f00:1';
+}
+
+function readDiskToken(dataDir) {
+  if (!dataDir) return '';
+  try {
+    const file = path.join(String(dataDir), 'token.txt');
+    if (!fsSync.existsSync(file)) return '';
+    return String(fsSync.readFileSync(file, 'utf8') || '').trim();
+  } catch {
+    return '';
+  }
+}
 
 export const ASSET_MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -98,13 +117,15 @@ function sendJson(res, status, payload) {
 
 /**
  * 创建静态资产处理器。
- * @param {{ rootDir:string, allowedNames?:string[], defaultAsset?:string, maxBytes?:number }} opts
+ * @param {{ rootDir:string, allowedNames?:string[], defaultAsset?:string, maxBytes?:number, dataDir?:string, injectLoopbackToken?:boolean }} opts
  */
 export function createUiRouteHandler({
   rootDir,
   allowedNames = null,
   defaultAsset = 'committee.html',
   maxBytes = 4 * 1024 * 1024,
+  dataDir = '',
+  injectLoopbackToken = false,
 } = {}) {
   return async function uiRouteHandler(req, res, ctxInfo = {}) {
     const method = String((req && req.method) || 'GET').toUpperCase();
@@ -140,6 +161,21 @@ export function createUiRouteHandler({
     } catch {
       sendJson(res, 404, { ok: false, code: 'ASSET_NOT_FOUND', message: `静态资产读取失败: ${resolved.relPath}` });
       return;
+    }
+    if (
+      injectLoopbackToken === true
+      && (resolved.ext === '.html' || resolved.ext === '.htm')
+      && isLoopbackReq(req)
+    ) {
+      const tok = readDiskToken(dataDir);
+      if (tok) {
+        let html = body.toString('utf8');
+        if (!/window\.__SOUL_TOKEN\s*=(?!=)/.test(html)) {
+          const inject = `<script>window.__SOUL_TOKEN=${JSON.stringify(tok)};</script>`;
+          html = html.includes('</head>') ? html.replace('</head>', inject + '\n</head>') : (inject + html);
+          body = Buffer.from(html, 'utf8');
+        }
+      }
     }
     if (res.headersSent || res.writableEnded) return;
     res.writeHead(200, {

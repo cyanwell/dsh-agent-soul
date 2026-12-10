@@ -303,6 +303,23 @@ export async function activate(ctx) {
   const log = (msg, level = 'info') => {
     try { ctx.log(String(msg || ''), level); } catch {}
   };
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
+  if (isReadonly) {
+    // 只读模式（AGENT_SOUL_READONLY=1）：零子进程、零定时器、零落盘，仅提供只读状态响应
+    const roHandler = async (req, res) => {
+      if (!isLoopbackReq(req)) { sendJson(res, 403, { ok: false, error: '仅允许本机回环访问' }); return; }
+      const method = String((req && req.method) || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式已开启，禁止修改常驻意图状态' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, readonly: true, running: false, message: '只读模式下常驻意图后台引擎未启动' });
+    };
+    ctx.registerRoute('*', '/api/p/always-on-intent', roHandler);
+    ctx.registerRoute('*', '/api/p/always-on-intent/*', roHandler);
+    log('always-on-intent 已以只读模式挂载（未启动后台引擎与定时器）');
+    return;
+  }
   const isHpaLegacy = Boolean(ctx.meta && ctx.meta.legacy);
   const { poolKey, runtime, reused } = acquireRuntime(ctx, log);
   const { dataDir, rust, profileSync, envProbe, emotionEngine, sensor, dropInRunner, orchestrator } = runtime;

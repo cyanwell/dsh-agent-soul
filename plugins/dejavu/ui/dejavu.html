@@ -3,16 +3,69 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AgentSoul · 既视感 3.0 认识卡与新会话初始化中枢</title>
+<title>AgentSoul · 认知工作台（DejaVu 3.0 × HMM + 常驻意图 v2.5）</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
 <style>
+  /* ── 顶层双子分页胶囊切换条 ── */
+  .cog-subtabs {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+  }
+  .cog-subtab-bar {
+    display: inline-flex;
+    padding: 4px;
+    gap: 4px;
+    border-radius: 15px;
+    background: var(--bg-surface-strong, rgba(16, 22, 38, 0.82));
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
+    box-shadow: var(--shadow-glass, 0 8px 28px rgba(0, 0, 0, 0.24));
+  }
+  .cog-subtab-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary, #b2bfd6);
+    padding: 8px 15px;
+    border-radius: 11px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    transition: all .18s var(--ease-out, cubic-bezier(.16,1,.3,1));
+  }
+  .cog-subtab-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .cog-subtab-btn.active {
+    color: var(--text-primary);
+    border-color: var(--border-glow);
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent-ice, #76A9FA) 22%, var(--bg-surface)), color-mix(in srgb, var(--accent-violet, #A78BFA) 18%, var(--bg-surface)));
+    box-shadow: 0 3px 12px color-mix(in srgb, var(--accent-ice, #76A9FA) 18%, transparent);
+    font-weight: 600;
+  }
+  .cog-subpane { display: none; animation: cogFade .22s ease both; }
+  .cog-subpane.active { display: block; }
+  @keyframes cogFade {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
   .dv-hero {
     padding: 18px 20px;
     margin-bottom: 16px;
     border-radius: var(--radius-lg, 16px);
-    background: linear-gradient(145deg, rgba(18, 25, 44, 0.86), rgba(16, 20, 34, 0.72));
+    background:
+      radial-gradient(620px 210px at 8% 0%, color-mix(in srgb, var(--accent-ice, #76A9FA) 12%, transparent), transparent 70%),
+      radial-gradient(500px 200px at 92% 0%, color-mix(in srgb, var(--accent-violet, #A78BFA) 10%, transparent), transparent 68%),
+      var(--bg-surface-strong, rgba(18, 25, 44, 0.86));
     border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.26));
     box-shadow: var(--shadow-glass, 0 14px 44px rgba(0, 0, 0, 0.36));
   }
@@ -25,15 +78,15 @@
   .dv-stat {
     padding: 11px 13px;
     border-radius: var(--radius-md, 12px);
-    background: rgba(10, 14, 24, 0.65);
+    background: var(--bg-elevated, rgba(10, 14, 24, 0.65));
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
     transition: border-color .2s ease, background .2s ease;
   }
   .dv-stat.clickable { cursor: pointer; }
   .dv-stat.clickable:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.4)); }
   .dv-stat.armed {
-    border-color: rgba(245, 185, 113, 0.72);
-    background: linear-gradient(145deg, rgba(64, 42, 16, 0.48), rgba(24, 18, 12, 0.65));
+    border-color: var(--status-warn-border, rgba(245, 185, 113, 0.72));
+    background: var(--status-warn-bg, rgba(64, 42, 16, 0.28));
   }
   .dv-stat-label {
     font-size: 11px;
@@ -50,12 +103,116 @@
     color: var(--text-primary, #eef3ff);
     font-variant-numeric: tabular-nums;
   }
-  .dv-stat.armed .dv-stat-val { color: #fbbf24; }
+  .dv-stat.armed .dv-stat-val { color: var(--status-warn, #fbbf24); }
   .dv-stat-sub {
     font-size: 11px;
     color: var(--text-secondary, #b2bfd6);
     margin-top: 2px;
   }
+
+  /* ── HMM 5 态归一化概率分布卡片 ── */
+  .hmm-dist-card {
+    padding: 14px 16px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md, 14px);
+    background: var(--bg-surface, rgba(16, 20, 32, 0.74));
+    border: 1px solid var(--border-subtle);
+  }
+  .hmm-dist-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .hmm-stacked-bar {
+    display: flex;
+    width: 100%;
+    height: 11px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    gap: 1px;
+  }
+  .hmm-seg {
+    height: 100%;
+    transition: width .35s var(--ease-out, cubic-bezier(.16,1,.3,1));
+  }
+  .hmm-seg.st-idle { background: #64748B; }
+  .hmm-seg.st-exploring { background: #60A5FA; }
+  .hmm-seg.st-focused { background: #3DD9B3; }
+  .hmm-seg.st-transitioning { background: #F5B841; }
+  .hmm-seg.st-recall_ready { background: #A78BFA; }
+  .hmm-5-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 10px;
+  }
+  @media (max-width: 820px) {
+    .hmm-5-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .hmm-st-tile {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .hmm-st-tile.dominant {
+    border-color: var(--border-glow);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-ice, #76A9FA) 22%, transparent);
+  }
+  .hmm-st-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .hmm-st-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+    margin-right: 4px;
+  }
+  .hmm-st-pct {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+  .hmm-st-mini {
+    height: 4px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+  .hmm-st-mini i {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    transition: width .35s ease;
+  }
+  .hmm-terms-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
   .dv-recall-box {
     display: flex;
     gap: 8px;
@@ -71,15 +228,34 @@
   }
   .dv-recall-out {
     margin-top: 10px;
-    padding: 10px 13px;
+    padding: 11px 14px;
     border-radius: 10px;
-    background: rgba(8, 12, 22, 0.72);
+    background: var(--bg-elevated, rgba(8, 12, 22, 0.72));
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
     font-size: 12.5px;
     line-height: 1.55;
     display: none;
   }
   .dv-recall-out.show { display: block; }
+  .fusion-hit {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .fusion-hit.risk { border-color: var(--status-warn-border); }
+  .fusion-hit-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .dv-toolbar {
     display: flex;
     align-items: center;
@@ -93,9 +269,9 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #fbbf24;
+    background: var(--status-warn, #fbbf24);
     margin-left: 5px;
-    box-shadow: 0 0 8px rgba(251, 191, 36, 0.85);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--status-warn, #fbbf24) 75%, transparent);
     vertical-align: middle;
   }
   .dv-filter-row {
@@ -128,8 +304,8 @@
     transition: border-color .18s ease;
   }
   .dv-card:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.36)); }
-  .dv-card.warn { border-color: rgba(245, 185, 113, 0.55); }
-  .dv-card.picked { border-color: rgba(61, 217, 179, 0.65); }
+  .dv-card.warn { border-color: var(--status-warn-border, rgba(245, 185, 113, 0.55)); }
+  .dv-card.picked { border-color: var(--status-ok-border, rgba(61, 217, 179, 0.65)); }
   .dv-card-head {
     display: flex;
     align-items: flex-start;
@@ -154,10 +330,10 @@
   .dv-card-scope {
     font-size: 11.5px;
     line-height: 1.45;
-    color: var(--text-muted, #8c99b2);
+    color: var(--text-secondary, #8c99b2);
     padding: 6px 8px;
     border-radius: 8px;
-    background: rgba(8, 12, 22, 0.45);
+    background: var(--bg-input, rgba(8, 12, 22, 0.45));
   }
   .dv-meter-wrap { display: flex; flex-direction: column; gap: 4px; }
   .dv-meter-label {
@@ -170,24 +346,24 @@
   .dv-meter-bar {
     height: 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-input, rgba(255, 255, 255, 0.08));
     overflow: hidden;
   }
   .dv-meter-fill {
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, #60a5fa, #3dd9b3);
+    background: linear-gradient(90deg, var(--accent-ice, #60a5fa), var(--status-ok, #3dd9b3));
     transition: width .25s ease;
   }
-  .dv-meter-fill.warn { background: linear-gradient(90deg, #f5b971, #f97316); }
+  .dv-meter-fill.warn { background: linear-gradient(90deg, var(--status-warn, #f5b971), #f97316); }
   .dv-pending {
     font-size: 12px;
     line-height: 1.5;
     padding: 7px 9px;
     border-radius: 8px;
-    border: 1px solid rgba(245, 185, 113, 0.4);
-    background: rgba(245, 185, 113, 0.09);
-    color: #f8d49d;
+    border: 1px solid var(--status-warn-border, rgba(245, 185, 113, 0.4));
+    background: var(--status-warn-bg, rgba(245, 185, 113, 0.09));
+    color: var(--text-primary);
   }
   .dv-ptrs { display: flex; gap: 6px; flex-wrap: wrap; }
   .dv-ptr {
@@ -200,8 +376,8 @@
     font-size: 10.5px;
     padding: 2px 7px;
     border-radius: 6px;
-    border: 1px solid rgba(138, 196, 255, 0.28);
-    background: rgba(138, 196, 255, 0.09);
+    border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.28));
+    background: var(--status-info-bg, rgba(138, 196, 255, 0.09));
     color: var(--accent-ice, #8ac4ff);
     cursor: pointer;
   }
@@ -227,7 +403,7 @@
     font-size: 11.5px;
     padding: 6px 8px;
     border-radius: 8px;
-    background: rgba(8, 12, 22, 0.55);
+    background: var(--bg-input, rgba(8, 12, 22, 0.55));
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
@@ -244,13 +420,37 @@
   }
   .dv-table th { color: var(--text-muted, #8693ad); font-weight: 500; font-size: 11.5px; }
 
+  /* ── 统一认知时间线 ── */
+  .cog-tl-list { display: flex; flex-direction: column; gap: 8px; }
+  .cog-tl-item {
+    padding: 11px 14px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--accent-ice);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .cog-tl-item.src-hmm { border-left-color: var(--accent-violet); }
+  .cog-tl-item.src-dejavu { border-left-color: var(--status-ok); }
+  .cog-tl-item.src-cognitive { border-left-color: var(--status-warn); }
+  .cog-tl-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
   /* ── 既视感 3.0：新会话初始化工作区 ── */
   .dv-arm-banner {
     padding: 13px 16px;
     margin-bottom: 14px;
     border-radius: var(--radius-md, 13px);
-    border: 1px solid rgba(245, 185, 113, 0.65);
-    background: linear-gradient(135deg, rgba(84, 52, 16, 0.42), rgba(20, 18, 24, 0.78));
+    border: 1px solid var(--status-warn-border, rgba(245, 185, 113, 0.65));
+    background: var(--status-warn-bg, rgba(84, 52, 16, 0.3));
     display: none;
     align-items: center;
     justify-content: space-between;
@@ -283,7 +483,7 @@
   }
   .dv-mode-btn {
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.18));
-    background: rgba(8, 12, 22, 0.6);
+    background: var(--bg-input, rgba(8, 12, 22, 0.6));
     color: var(--text-secondary, #b2bfd6);
     padding: 8px 6px;
     border-radius: 9px;
@@ -293,10 +493,10 @@
     transition: all .18s ease;
   }
   .dv-mode-btn.active {
-    border-color: rgba(138, 196, 255, 0.6);
-    background: linear-gradient(135deg, rgba(118, 169, 250, 0.24), rgba(167, 139, 250, 0.18));
-    color: #fff;
-    font-weight: 500;
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.6));
+    background: var(--bg-active, linear-gradient(135deg, rgba(118, 169, 250, 0.24), rgba(167, 139, 250, 0.18)));
+    color: var(--text-primary);
+    font-weight: 600;
   }
   .dv-chip-list { display: flex; gap: 6px; flex-wrap: wrap; }
   .dv-chip {
@@ -306,9 +506,9 @@
     padding: 4px 9px;
     border-radius: 999px;
     font-size: 12px;
-    background: rgba(61, 217, 179, 0.14);
-    border: 1px solid rgba(61, 217, 179, 0.42);
-    color: #9ff3dd;
+    background: var(--status-ok-bg, rgba(61, 217, 179, 0.14));
+    border: 1px solid var(--status-ok-border, rgba(61, 217, 179, 0.42));
+    color: var(--status-ok);
   }
   .dv-chip button {
     border: 0;
@@ -326,7 +526,7 @@
     padding: 11px 12px;
     border-radius: 10px;
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
-    background: rgba(7, 10, 18, 0.85);
+    background: var(--bg-input, rgba(7, 10, 18, 0.85));
     color: var(--text-primary, #e4ecfc);
     font-family: var(--font-sans, system-ui, sans-serif);
     font-size: 12.5px;
@@ -340,7 +540,7 @@
   .dv-modal-mask {
     position: fixed;
     inset: 0;
-    background: rgba(4, 7, 15, 0.72);
+    background: var(--as-overlay, rgba(4, 7, 15, 0.72));
     backdrop-filter: blur(5px);
     display: none;
     align-items: center;
@@ -354,9 +554,9 @@
     max-width: 100%;
     padding: 18px 20px;
     border-radius: 16px;
-    background: #101625;
+    background: var(--bg-surface-strong, #101625);
     border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.34));
-    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.48);
     display: flex;
     flex-direction: column;
     gap: 11px;
@@ -370,18 +570,152 @@
     font-size: 13px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
-    background: rgba(8, 12, 22, 0.8);
+    background: var(--bg-input, rgba(8, 12, 22, 0.8));
     color: var(--text-primary, #eef3ff);
   }
   .dv-field textarea { min-height: 76px; resize: vertical; line-height: 1.5; }
+
+  /* ── 子页 2：Always-On Intent v2.5 常驻意图与情绪池 ── */
+  .aoi-section {
+    padding: 16px 18px;
+    border-radius: var(--radius-md, 14px);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 14px;
+  }
+  .aoi-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .aoi-sec-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .aoi-emo-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px;
+  }
+  .aoi-emo-card {
+    padding: 11px 12px;
+    border-radius: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .aoi-emo-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+  .aoi-emo-val {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .aoi-emo-bar {
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+  .aoi-emo-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width .35s ease;
+  }
+  .aoi-sensor-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 10px;
+  }
+  .aoi-sensor-card {
+    padding: 12px 13px;
+    border-radius: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .aoi-sensor-card.offline { opacity: 0.62; }
+  .aoi-pool-card {
+    padding: 11px 13px;
+    border-radius: 11px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .aoi-history-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .aoi-history-row {
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .aoi-offline-box {
+    padding: 22px 20px;
+    border-radius: var(--radius-lg, 16px);
+    background: var(--bg-surface-strong);
+    border: 1px solid var(--status-warn-border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
 </style>
 </head>
 <body>
 <div class="as-page">
+  <!-- 顶层平滑双子分页切换 -->
+  <div class="cog-subtabs">
+    <div class="cog-subtab-bar" id="cogSubTabs" role="tablist" aria-label="认知工作台子页">
+      <button class="cog-subtab-btn active" data-sub="sentinel" type="button" role="tab" aria-selected="true">
+        <span>✦ 认知哨兵 · DejaVu 3.0 × HMM</span>
+      </button>
+      <button class="cog-subtab-btn" data-sub="always-on" type="button" role="tab" aria-selected="false">
+        <span>◎ 常驻意图与情绪池 · Always-On v2.5</span>
+        <span class="as-pill info" id="aoiNavBadge" style="font-size:10px;padding:1px 6px">待探测</span>
+      </button>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span id="cogGlobalSyncHint" style="font-size:11.5px;color:var(--text-muted)">双引擎认知中枢已对齐</span>
+    </div>
+  </div>
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       子页 1：认知哨兵（DejaVu 3.0 × HMM 融合观察窗）
+       ══════════════════════════════════════════════════════════════════════ -->
+  <div class="cog-subpane active" id="subpane-sentinel">
   <section class="dv-hero">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
       <div>
-        <h1 style="margin:0;font-size:19px">既视感 3.0 · 认识卡与新会话初始化中枢</h1>
+        <h1 style="margin:0;font-size:19px">认知哨兵 · DejaVu 3.0 × HMM 融合观察窗</h1>
         <div id="dvSubtitle" style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:3px">加载状态中…</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -416,14 +750,46 @@
         <div class="dv-stat-sub" id="stLlm">内置 LLM —</div>
       </div>
       <div class="dv-stat">
-        <div class="dv-stat-label">种子孵化池</div>
-        <div class="dv-stat-val" id="stSeeds">—</div>
-        <div class="dv-stat-sub" id="stEvents">审计事件 —</div>
+        <div class="dv-stat-label">融合采纳反哺</div>
+        <div class="dv-stat-val" id="stFeedback">0 / 0</div>
+        <div class="dv-stat-sub" id="stSeedsEvents">种子 — · 审计 —</div>
+      </div>
+    </div>
+
+    <!-- HMM 5 态归一化概率分布条 -->
+    <div class="hmm-dist-card" id="hmmDistCard">
+      <div class="hmm-dist-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:13px">HMM 5 态归一化概率分布</strong>
+          <span class="as-pill info" id="hmmMainStatePill">静默待机 · 82%</span>
+          <span style="font-size:11.5px;color:var(--text-muted)" id="hmmWindowMeta">Turn #0 · Epoch #0</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <select class="as-input" id="hmmSessionSelect" style="height:28px;padding:0 8px;font-size:11.5px;width:auto;min-width:160px">
+            <option value="">自动跟踪最新活跃会话</option>
+          </select>
+        </div>
+      </div>
+      <div class="hmm-stacked-bar" id="hmmStackedBar" aria-label="HMM 5 态概率堆叠条">
+        <div class="hmm-seg st-idle" style="width:82%"></div>
+        <div class="hmm-seg st-exploring" style="width:8%"></div>
+        <div class="hmm-seg st-focused" style="width:4%"></div>
+        <div class="hmm-seg st-transitioning" style="width:3%"></div>
+        <div class="hmm-seg st-recall_ready" style="width:3%"></div>
+      </div>
+      <div class="hmm-5-grid" id="hmm5Grid"></div>
+      <div class="hmm-terms-row" id="hmmTermsRow">
+        <span>活跃主题词：</span>
+        <span style="color:var(--text-muted)">等待会话观测…</span>
       </div>
     </div>
 
     <div class="dv-recall-box">
-      <input class="as-input" id="recallInput" type="text" placeholder="在线沙盒测试：输入一句用户发言，实测 BGE-CLS 既视感召回与 FilterV2 过滤…">
+      <select class="as-input" id="recallModeSelect" style="width:auto;height:40px;padding:0 10px;font-size:12.5px">
+        <option value="fusion">HMM × 既视感融合检索</option>
+        <option value="bge">纯 BGE 既视感召回</option>
+      </select>
+      <input class="as-input" id="recallInput" type="text" placeholder="在线沙盒测试：输入一句用户发言，实测 HMM 上下文加权融合召回与采纳闭环…">
       <label style="font-size:12px;color:var(--text-secondary,#b2bfd6);display:inline-flex;align-items:center;gap:5px;cursor:pointer">
         <input id="recallDryRun" type="checkbox" checked> dryRun（不记冷却）
       </label>
@@ -435,6 +801,7 @@
   <div class="dv-toolbar">
     <div class="as-tabs" id="dvTabs">
       <button class="as-tab active" data-tab="active" type="button">活跃认识卡</button>
+      <button class="as-tab" data-tab="timeline" type="button">统一认知时间线</button>
       <button class="as-tab" data-tab="continuity" type="button" id="tabContinuityBtn">新会话初始化</button>
       <button class="as-tab" data-tab="archived" type="button">已归档</button>
       <button class="as-tab" data-tab="seeds" type="button">种子孵化池</button>
@@ -457,12 +824,31 @@
     <div id="activeCardsGrid" class="dv-card-grid"></div>
   </section>
 
+  <!-- Tab 1.5: 统一认知时间线（HMM 跃迁 + 既视感 + 反馈闭环） -->
+  <section id="panel-timeline" class="dv-tab-panel">
+    <div class="dv-filter-row" style="justify-content:space-between">
+      <div style="display:flex;gap:6px;flex-wrap:wrap" id="tlSourceFilter">
+        <button class="as-btn as-btn-primary" data-tl-src="" type="button" style="padding:4px 11px;font-size:12px">全部来源</button>
+        <button class="as-btn as-btn-ghost" data-tl-src="hmm" type="button" style="padding:4px 11px;font-size:12px">HMM 状态跃迁</button>
+        <button class="as-btn as-btn-ghost" data-tl-src="dejavu" type="button" style="padding:4px 11px;font-size:12px">既视感演进</button>
+        <button class="as-btn as-btn-ghost" data-tl-src="cognitive" type="button" style="padding:4px 11px;font-size:12px">融合召回与反馈</button>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span id="tlCountHint" style="font-size:12px;color:var(--text-muted)">0 条事件</span>
+        <button class="as-btn as-btn-ghost" id="btnReloadTimeline" type="button" style="padding:4px 10px;font-size:12px">刷新时间线</button>
+      </div>
+    </div>
+    <div id="cogTimelineList" class="cog-tl-list">
+      <div class="as-card"><div class="as-empty">加载统一认知时间线中…</div></div>
+    </div>
+  </section>
+
   <!-- Tab 2: 新会话初始化（一次性装填） -->
   <section id="panel-continuity" class="dv-tab-panel">
     <div id="armActiveBanner" class="dv-arm-banner">
       <div>
-        <div style="font-size:14px;font-weight:600;color:#fbbf24">已装填：仅对下一个符合条件的真实人类新会话注入一次</div>
-        <div id="armBannerMeta" style="font-size:12px;color:#f5d59c;margin-top:3px">—</div>
+        <div style="font-size:14px;font-weight:600;color:var(--status-warn)">已装填：仅对下一个符合条件的真实人类新会话注入一次</div>
+        <div id="armBannerMeta" style="font-size:12px;color:var(--text-secondary);margin-top:3px">—</div>
       </div>
       <div style="display:flex;gap:8px">
         <button class="as-btn as-btn-ghost" id="btnDisarmBanner" type="button">撤回装填</button>
@@ -600,6 +986,121 @@
       </table>
     </div>
   </section>
+  </div><!-- /subpane-sentinel -->
+
+  <!-- ══════════════════════════════════════════════════════════════════════
+       子页 2：常驻意图与情绪池（Always-On Intent v2.5）
+       ══════════════════════════════════════════════════════════════════════ -->
+  <div class="cog-subpane" id="subpane-always-on">
+    <section class="dv-hero" id="aoiHero">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h1 style="margin:0;font-size:19px">常驻意图与情绪池 · Always-On Intent v2.5</h1>
+            <span class="as-pill info" id="aoiEngineBadge">探测引擎中…</span>
+            <span class="as-pill" id="aoiRunBadge">—</span>
+          </div>
+          <div id="aoiSubtitle" style="font-size:12px;color:var(--text-muted);margin-top:4px">确定性事件触发状态机 · 9 维情绪池能量态势 · 本机环境传感器矩阵 · 决策审计流水</div>
+        </div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap">
+          <button class="as-btn as-btn-ghost" id="btnAoiRefresh" type="button">刷新快照</button>
+          <button class="as-btn as-btn-ghost" id="btnAoiToggleSensor" type="button">开启实时感知</button>
+          <button class="as-btn as-btn-ghost" id="btnAoiToggleEmotion" type="button">情绪引擎开关</button>
+          <button class="as-btn as-btn-ghost" id="btnAoiProbeEnv" type="button">手动触发探测</button>
+          <button class="as-btn as-btn-primary" id="btnAoiCalibrate" type="button">一键历史情绪校准</button>
+          <a class="as-btn as-btn-ghost" href="/api/p/always-on-intent/ui" target="_blank" rel="noopener" style="text-decoration:none">完整工坊 ↗</a>
+        </div>
+      </div>
+      <div class="dv-stats" id="aoiKpiRow" style="margin-bottom:0">
+        <div class="dv-stat"><div class="dv-stat-label">状态机与规则书</div><div class="dv-stat-val">—</div><div class="dv-stat-sub">等待连接</div></div>
+        <div class="dv-stat"><div class="dv-stat-label">当前性格基调</div><div class="dv-stat-val">—</div><div class="dv-stat-sub">—</div></div>
+        <div class="dv-stat"><div class="dv-stat-label">逐规则情绪池</div><div class="dv-stat-val">—</div><div class="dv-stat-sub">—</div></div>
+        <div class="dv-stat"><div class="dv-stat-label">触发器与审计</div><div class="dv-stat-val">—</div><div class="dv-stat-sub">—</div></div>
+      </div>
+    </section>
+
+    <!-- 优雅离线 / 未启用提示卡 -->
+    <div id="aoiOfflineWrap" style="display:none;margin-bottom:14px">
+      <div class="aoi-offline-box">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="as-pill warn">优雅离线态</span>
+          <strong style="font-size:15px">常驻主动意图插件（always-on-intent v2.5）暂未就绪或未启用</strong>
+        </div>
+        <div id="aoiOfflineReason" style="font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+          后端尚未挂载 `/api/p/always-on-intent/status` 路由，或插件当前处于停用状态。不会影响左侧「认知哨兵（DejaVu 3.0 × HMM）」正常使用。
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+          <button class="as-btn as-btn-primary" id="btnAoiRetry" type="button">重新探测连接</button>
+          <a class="as-btn as-btn-ghost" href="/settings" style="text-decoration:none">前往设置 / 插件管理</a>
+          <a class="as-btn as-btn-ghost" href="/api/p/always-on-intent/ui" target="_blank" rel="noopener" style="text-decoration:none">尝试打开独立工坊 ↗</a>
+        </div>
+      </div>
+    </div>
+
+    <div id="aoiOnlineBody">
+      <!-- 当前活跃搭话 -->
+      <section class="aoi-section" id="aoiOutreachSec" style="display:none;border-color:var(--border-glow)">
+        <div class="aoi-sec-head">
+          <div class="aoi-sec-title"><span>✦ 当前活跃主动搭话 / 邀约</span></div>
+          <div id="aoiOutreachBadges" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+        </div>
+        <div id="aoiOutreachText" style="font-size:14px;line-height:1.65;padding:10px 12px;border-radius:10px;background:var(--bg-elevated);margin-bottom:10px"></div>
+        <div id="aoiOutreachActions" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+      </section>
+
+      <!-- 多维情绪池能量进度条与数值卡 -->
+      <section class="aoi-section">
+        <div class="aoi-sec-head">
+          <div class="aoi-sec-title">
+            <span>多维情绪池能量分布（9 维灵敏度 0.30x – 2.00x）</span>
+            <span class="as-pill ok" id="aoiEmoStatePill">运行中</span>
+          </div>
+          <div id="aoiEmoScalarsMeta" style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">—</div>
+        </div>
+        <div class="aoi-emo-grid" id="aoiEmoGrid"></div>
+        <div id="aoiRecentEmoRow" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px;padding-top:9px;border-top:1px dashed var(--border-subtle);font-size:11.5px;color:var(--text-muted)"></div>
+      </section>
+
+      <!-- 逐规则情绪池快览 -->
+      <section class="aoi-section">
+        <div class="aoi-sec-head">
+          <div class="aoi-sec-title">
+            <span>逐规则情绪策略池</span>
+            <span class="as-pill info" id="aoiRulePoolsCount">0 条</span>
+          </div>
+          <span id="aoiGuardStats" style="font-size:11.5px;color:var(--text-muted)">—</span>
+        </div>
+        <div id="aoiRulePoolsList"></div>
+      </section>
+
+      <!-- 环境传感器状态矩阵 -->
+      <section class="aoi-section">
+        <div class="aoi-sec-head">
+          <div class="aoi-sec-title">
+            <span>本机环境传感器状态矩阵</span>
+            <span class="as-pill info" id="aoiSensorsCount">0 探针</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span id="aoiHardwareLine" style="font-size:11.5px;color:var(--text-muted)">—</span>
+            <button class="as-btn as-btn-ghost" id="btnAoiDesktopSample" type="button" style="padding:4px 10px;font-size:11.5px">触发桌面采样</button>
+          </div>
+        </div>
+        <div class="aoi-sensor-grid" id="aoiSensorsGrid"></div>
+      </section>
+
+      <!-- 意图决策历史流水 -->
+      <section class="aoi-section">
+        <div class="aoi-sec-head">
+          <div class="aoi-sec-title">
+            <span>意图决策与审计历史流水</span>
+            <span class="as-pill info" id="aoiHistoryCount">0 条</span>
+          </div>
+          <span id="aoiNextAuditLine" style="font-size:11.5px;color:var(--text-muted)">—</span>
+        </div>
+        <div class="aoi-history-list" id="aoiHistoryList"></div>
+      </section>
+    </div>
+  </div><!-- /subpane-always-on -->
 </div>
 
 <div id="cardModalMask" class="dv-modal-mask">
@@ -646,19 +1147,53 @@ import { apiGet, apiPost, createPoller, escapeHtml, copyText } from '/shared/api
 
 initShell({
   active: 'dejavu',
-  title: '既视感 3.0',
-  subtitle: '认识卡常驻召回 · G7 冲突状态机 · 新会话一次性记忆初始化',
+  title: '认知工作台 · DejaVu 3.0 × HMM + Always-On Intent',
+  subtitle: 'HMM 5 态认知观察窗 · 既视感融合召回与反馈闭环 · 常驻意图 v2.5 情绪池与环境探针',
 });
 
 const $ = (id) => document.getElementById(id);
 
+const HMM_STATE_DEFS = [
+  { key: 'idle', zh: '静默待机', color: '#64748B', pill: '' },
+  { key: 'exploring', zh: '发散探索', color: '#60A5FA', pill: 'info' },
+  { key: 'focused', zh: '深度聚焦', color: '#3DD9B3', pill: 'ok' },
+  { key: 'transitioning', zh: '话题跃迁', color: '#F5B841', pill: 'warn' },
+  { key: 'recall_ready', zh: '召回就绪', color: '#A78BFA', pill: 'violet' },
+];
+const HMM_STATE_MAP = Object.fromEntries(HMM_STATE_DEFS.map((x) => [x.key, x]));
+
+const EMO_META = {
+  happy:   { zh: '开心',     cluster: '明快轻问', grad: 'linear-gradient(90deg, #F5B841, #FBBF24)' },
+  tease:   { zh: '调侃坏笑', cluster: '调侃吐槽', grad: 'linear-gradient(90deg, #A78BFA, #F472B6)' },
+  warm:    { zh: '温柔关切', cluster: '温和陈述', grad: 'linear-gradient(90deg, #3DD9B3, #34D399)' },
+  think:   { zh: '专注思索', cluster: '冷静排障', grad: 'linear-gradient(90deg, #60A5FA, #38BDF8)' },
+  curious: { zh: '好奇倾听', cluster: '明快轻问', grad: 'linear-gradient(90deg, #76A9FA, #818CF8)' },
+  shock:   { zh: '干脆告警', cluster: '冷静排障', grad: 'linear-gradient(90deg, #F97316, #F87171)' },
+  shy:     { zh: '害羞反差', cluster: '轻柔留白', grad: 'linear-gradient(90deg, #FB7185, #F48FD4)' },
+  pout:    { zh: '轻嗔吐槽', cluster: '调侃吐槽', grad: 'linear-gradient(90deg, #F59E0B, #FB7185)' },
+  sleepy:  { zh: '慵懒留白', cluster: '轻柔留白', grad: 'linear-gradient(90deg, #94A3B8, #A78BFA)' },
+  neutral: { zh: '平静',     cluster: '温和陈述', grad: 'linear-gradient(90deg, #64748B, #94A3B8)' },
+};
+const EMO_ORDER = ['happy', 'tease', 'warm', 'think', 'curious', 'shock', 'shy', 'pout', 'sleepy'];
+const PRESET_ZH = {
+  balanced: '均衡自然', lively: '活泼外向', gentle: '温柔治愈', tsundere: '灵动傲娇', calm: '沉静克制',
+};
+
 const S = {
+  subTab: 'sentinel',
   tab: 'active',
   cards: [],
   seeds: [],
   events: [],
   status: null,
   continuity: null,
+  cognitiveOverview: null,
+  cognitiveSessionId: '',
+  timelineEvents: [],
+  timelineSource: '',
+  aoiStatus: null,
+  aoiOffline: false,
+  aoiLoaded: false,
   initMode: 'latest_tail',
   pickedCardIds: [],
   lastPreviewSummary: '',
@@ -680,6 +1215,22 @@ function hostText(h) {
   return h || '—';
 }
 
+function switchSubTab(sub) {
+  const next = sub === 'always-on' ? 'always-on' : 'sentinel';
+  S.subTab = next;
+  document.querySelectorAll('#cogSubTabs .cog-subtab-btn').forEach((b) => {
+    const act = b.dataset.sub === next;
+    b.classList.toggle('active', act);
+    b.setAttribute('aria-selected', act ? 'true' : 'false');
+  });
+  document.querySelectorAll('.cog-subpane').forEach((p) => {
+    p.classList.toggle('active', p.id === 'subpane-' + next);
+  });
+  if (next === 'always-on' && !S.aoiLoaded) {
+    loadAlwaysOnIntent(false);
+  }
+}
+
 function switchTab(t) {
   S.tab = t;
   document.querySelectorAll('#dvTabs .as-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
@@ -687,10 +1238,13 @@ function switchTab(t) {
   if (t === 'continuity' && !$('initPreviewText').value.trim()) {
     refreshPreview(false);
   }
+  if (t === 'timeline') {
+    loadCognitiveTimeline();
+  }
 }
 
 async function loadStatus() {
-  const r = await apiGet('/api/p/dejavu/status');
+  const r = await apiGet('/api/p/dejavu/status').catch(() => null);
   if (!r || !r.ok) return;
   S.status = r;
   const eng = r.engine || {};
@@ -704,11 +1258,135 @@ async function loadStatus() {
   $('stLoaded').textContent = '常驻 ' + (eng.activeCardsLoaded ?? 0) + ' 张卡';
   $('stWorker').textContent = wk.running ? '提炼中…' : (wk.enabled ? '值守中' : '未启动');
   $('stLlm').textContent = '内置 LLM：' + (wk.llmReady ? '就绪' : '未配置');
-  $('stSeeds').textContent = String(c.seeds ?? 0);
-  $('stEvents').textContent = '审计事件 ' + (c.events ?? 0);
+  $('stSeedsEvents').textContent = '种子 ' + (c.seeds ?? 0) + ' · 审计 ' + (c.events ?? 0);
   $('dvSubtitle').textContent =
     'G7 参数档 · 均衡阈值 s1≥' + (params.s1Min ?? 0.58) + ' / z≥' + (params.zMin ?? 3.1) +
     ' · 已运行 ' + (wkStats.rounds ?? 0) + ' 轮' + (wkStats.lastRunAt ? ' · 上次 ' + fmtTime(wkStats.lastRunAt) : '');
+}
+
+async function loadCognitiveOverview() {
+  const qs = S.cognitiveSessionId ? ('?sessionId=' + encodeURIComponent(S.cognitiveSessionId)) : '';
+  const r = await apiGet('/api/cognitive/overview' + qs, { timeoutMs: 6000 }).catch(() => null);
+  if (!r || !r.ok) return;
+  S.cognitiveOverview = r;
+  const hmm = r.hmm || {};
+  const dist = hmm.distribution || { idle: 0.82, exploring: 0.08, focused: 0.04, transitioning: 0.03, recall_ready: 0.03 };
+  const fb = (r.fusion && r.fusion.feedbackStats) || { adopted: 0, dismissed: 0 };
+  $('stFeedback').textContent = String(fb.adopted || 0) + ' 采纳 / ' + String(fb.dismissed || 0) + ' 忽略';
+
+  const stInfo = HMM_STATE_MAP[hmm.state] || HMM_STATE_DEFS[0];
+  const confPct = Math.round(Math.max(0, Math.min(1, Number(hmm.confidence ?? dist[hmm.state] ?? 0))) * 100);
+  const pill = $('hmmMainStatePill');
+  pill.className = 'as-pill ' + (stInfo.pill || 'info');
+  pill.textContent = stInfo.zh + ' (' + (hmm.state || 'idle') + ') · ' + confPct + '%';
+
+  $('hmmWindowMeta').textContent =
+    'Turn #' + (hmm.turn || 0) + ' · Epoch #' + (hmm.topicEpoch || 0) +
+    ' · 活跃节点 ' + (hmm.activeNodeCount || 0) +
+    ' · ' + ((r.fusion && r.fusion.scoringMode) || 'lexical+hmm');
+
+  // 会话选择器
+  const sel = $('hmmSessionSelect');
+  const sessions = Array.isArray(hmm.activeSessions) ? hmm.activeSessions : [];
+  const prevVal = S.cognitiveSessionId;
+  sel.innerHTML = '<option value="">自动跟踪最新活跃会话 (' + sessions.length + ')</option>' +
+    sessions.map((s) => {
+      const sMeta = HMM_STATE_MAP[s.state] || HMM_STATE_DEFS[0];
+      return '<option value="' + escapeHtml(s.sessionId) + '">' +
+        escapeHtml(String(s.sessionId).slice(0, 20)) + ' · ' + escapeHtml(sMeta.zh) + ' (T' + (s.turn || 0) + ')' +
+      '</option>';
+    }).join('');
+  if (prevVal && sessions.some((s) => s.sessionId === prevVal)) sel.value = prevVal;
+
+  // 归一化 5 态概率分布条与 5 卡片
+  const rawProbs = HMM_STATE_DEFS.map((d) => ({ ...d, p: Math.max(0, Number(dist[d.key] ?? 0)) }));
+  const sum = rawProbs.reduce((acc, x) => acc + x.p, 0) || 1;
+  const norm = rawProbs.map((x) => ({ ...x, pct: (x.p / sum) * 100 }));
+
+  $('hmmStackedBar').innerHTML = norm.map((x) => (
+    '<div class="hmm-seg st-' + x.key + '" style="width:' + x.pct.toFixed(2) + '%" title="' + escapeHtml(x.zh) + '：' + x.pct.toFixed(1) + '%"></div>'
+  )).join('');
+
+  $('hmm5Grid').innerHTML = norm.map((x) => {
+    const isDom = x.key === (hmm.state || 'idle');
+    return '<div class="hmm-st-tile' + (isDom ? ' dominant' : '') + '">' +
+      '<div class="hmm-st-top">' +
+        '<span><i class="hmm-st-dot" style="background:' + x.color + '"></i>' + escapeHtml(x.zh) + '</span>' +
+        '<span class="hmm-st-pct">' + x.pct.toFixed(1) + '%</span>' +
+      '</div>' +
+      '<div class="hmm-st-mini"><i style="width:' + Math.max(2, Math.min(100, x.pct)).toFixed(1) + '%;background:' + x.color + '"></i></div>' +
+    '</div>';
+  }).join('');
+
+  const terms = Array.isArray(hmm.activeTopicTerms) ? hmm.activeTopicTerms : [];
+  $('hmmTermsRow').innerHTML = '<span>活跃主题词：</span>' + (
+    terms.length
+      ? terms.slice(0, 14).map((t) => '<span class="as-pill info" style="font-size:11px;padding:1px 7px">' + escapeHtml(t) + '</span>').join('')
+      : '<span style="color:var(--text-muted)">当前处于静默待机，产生对话观测后将实时提取主题词</span>'
+  );
+}
+
+async function loadCognitiveTimeline() {
+  const qs = new URLSearchParams({ limit: '60' });
+  if (S.timelineSource) qs.set('source', S.timelineSource);
+  if (S.cognitiveSessionId) qs.set('sessionId', S.cognitiveSessionId);
+  const r = await apiGet('/api/cognitive/timeline?' + qs.toString(), { timeoutMs: 6000 }).catch(() => null);
+  const listEl = $('cogTimelineList');
+  if (!r || !r.ok) {
+    $('tlCountHint').textContent = '接口未就绪';
+    listEl.innerHTML = '<div class="as-card"><div class="as-empty">统一认知时间线暂不可达</div></div>';
+    return;
+  }
+  const evs = Array.isArray(r.events) ? r.events : [];
+  S.timelineEvents = evs;
+  $('tlCountHint').textContent = evs.length + ' 条认知事件';
+  if (!evs.length) {
+    listEl.innerHTML = '<div class="as-card"><div class="as-empty">当前筛选条件下暂无认知事件（运行融合召回、HMM 观测或提交反馈后将自动出现）</div></div>';
+    return;
+  }
+  const srcMap = { hmm: ['violet', 'HMM 跃迁'], dejavu: ['ok', '既视感'], cognitive: ['warn', '融合反馈'] };
+  listEl.innerHTML = evs.map((ev) => {
+    const [pCls, pLabel] = srcMap[ev.source] || ['info', ev.source || 'event'];
+    return '<div class="cog-tl-item src-' + escapeHtml(ev.source || 'cognitive') + '">' +
+      '<div class="cog-tl-head">' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+          '<span class="as-pill ' + pCls + '" style="font-size:10.5px">' + escapeHtml(pLabel) + '</span>' +
+          (ev.eventType ? '<span class="as-pill" style="font-size:10.5px;font-family:var(--font-mono)">' + escapeHtml(ev.eventType) + '</span>' : '') +
+          '<strong>' + escapeHtml(ev.title || ev.eventType || '认知事件') + '</strong>' +
+        '</div>' +
+        '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(ev.at) + '</span>' +
+      '</div>' +
+      (ev.summary ? '<div style="font-size:12.5px;color:var(--text-secondary);line-height:1.55">' + escapeHtml(ev.summary) + '</div>' : '') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' +
+        (ev.sessionId ? '<span>sid: ' + escapeHtml(String(ev.sessionId).slice(0, 20)) + '</span>' : '') +
+        (ev.cardId ? '<span>card: ' + escapeHtml(ev.cardId) + '</span>' : '') +
+        (ev.ptr ? '<span style="color:var(--accent-ice)">ptr: ' + escapeHtml(ev.ptr) + '</span>' : '') +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+async function submitCognitiveFeedback(action, cardId, ptr, matchedState, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const r = await apiPost('/api/cognitive/feedback', {
+      action,
+      cardId: cardId || undefined,
+      ptr: ptr || undefined,
+      sessionId: S.cognitiveSessionId || 'web-cognitive',
+      matchedState: matchedState || undefined,
+    });
+    if (r && r.ok) {
+      toast(action === 'adopt' ? '✓ 已采纳并反哺认识卡确认权重' : '已忽略该建议并记入认知时间线', 'ok');
+      await Promise.all([loadCognitiveOverview(), loadCognitiveTimeline()]);
+    } else {
+      toast((r && (r.message || r.error)) || '反馈写入失败', 'warn');
+      if (btnEl) btnEl.disabled = false;
+    }
+  } catch (e) {
+    toast('反馈异常：' + e.message, 'bad');
+    if (btnEl) btnEl.disabled = false;
+  }
 }
 
 async function loadContinuity() {
@@ -1036,12 +1714,14 @@ function renderEvents() {
 }
 
 async function loadAll() {
-  const [, , cs, ss, ev] = await Promise.all([
+  const [, , , , cs, ss, ev] = await Promise.all([
     loadStatus(),
     loadContinuity(),
-    apiGet('/api/p/dejavu/cards?history=1'),
-    apiGet('/api/p/dejavu/seeds'),
-    apiGet('/api/p/dejavu/events?limit=80'),
+    loadCognitiveOverview(),
+    loadCognitiveTimeline(),
+    apiGet('/api/p/dejavu/cards?history=1').catch(() => null),
+    apiGet('/api/p/dejavu/seeds').catch(() => null),
+    apiGet('/api/p/dejavu/events?limit=80').catch(() => null),
   ]);
   if (cs && cs.ok) S.cards = cs.cards || [];
   if (ss && ss.ok) S.seeds = ss.seeds || [];
@@ -1115,9 +1795,75 @@ async function doRollback(cardId, historyId) {
 async function runRecallTest() {
   const text = $('recallInput').value.trim();
   if (!text) { toast('请先输入测试发言', 'warn'); return; }
+  const mode = $('recallModeSelect') ? $('recallModeSelect').value : 'fusion';
   const out = $('recallOutput');
   out.classList.add('show');
-  out.textContent = '召回计算中…';
+  out.textContent = mode === 'fusion' ? '正在执行 HMM × 既视感双引擎融合检索…' : 'BGE 召回计算中…';
+
+  if (mode === 'fusion') {
+    const r = await apiPost('/api/cognitive/query', {
+      text,
+      sessionId: S.cognitiveSessionId || 'web-sandbox',
+      topK: 5,
+      dryRun: $('recallDryRun').checked,
+    }).catch((e) => ({ ok: false, error: e.message }));
+    if (!r || !r.ok) {
+      out.innerHTML = '<span class="as-pill bad">失败</span> ' + escapeHtml((r && (r.message || r.error)) || '融合检索请求失败');
+      return;
+    }
+    const matches = Array.isArray(r.matches) ? r.matches : [];
+    const hc = r.hmmContext || {};
+    const stMeta = HMM_STATE_MAP[hc.state] || HMM_STATE_DEFS[0];
+    const header =
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">' +
+        '<span class="as-pill ' + (matches.length ? 'ok' : 'warn') + '">' + (matches.length ? ('融合命中 ' + matches.length + ' 张卡') : '未命中') + '</span>' +
+        '<span class="as-pill info">' + escapeHtml(r.scoringMode || 'lexical+hmm') + '</span>' +
+        '<span class="as-pill ' + (stMeta.pill || 'info') + '">HMM: ' + escapeHtml(stMeta.zh) + '</span>' +
+        '<span style="color:var(--text-muted);font-size:11.5px">候选 ' + (r.totalCandidates ?? 0) + ' · ' + (r.ms ?? 0) + 'ms</span>' +
+      '</div>';
+
+    if (!matches.length) {
+      out.innerHTML = header + '<div style="color:var(--text-muted)">当前发言未达到融合召回门槛，可尝试切换关键词或先在 ECHO 喂入 HMM 对话观测。</div>';
+      return;
+    }
+    out.innerHTML = header + matches.map((m, idx) => {
+      const boostTxt = Number(m.hmmContextBoost || 0) > 0
+        ? '<span class="as-pill violet">HMM +' + Number(m.hmmContextBoost).toFixed(2) + '</span>'
+        : '';
+      const termsTxt = Array.isArray(m.matchedTerms) && m.matchedTerms.length
+        ? '<span style="font-size:11px;color:var(--text-muted)">共振词：' + escapeHtml(m.matchedTerms.join(' / ')) + '</span>'
+        : '';
+      return '<div class="fusion-hit' + (m.isRisk ? ' risk' : '') + '">' +
+        '<div class="fusion-hit-head">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+            '<strong>' + escapeHtml(m.topic || m.cardId) + '</strong>' +
+            '<span class="as-pill ok">总分 ' + Number(m.finalScore || 0).toFixed(2) + '</span>' +
+            '<span class="as-pill">base ' + Number(m.baseScore || 0).toFixed(2) + '</span>' +
+            boostTxt +
+            (m.isRisk ? '<span class="as-pill warn">⚠ 风险/冲突预警</span>' : '') +
+          '</div>' +
+          '<div style="display:flex;gap:6px">' +
+            '<button class="as-btn as-btn-ghost act-fb-adopt" data-fb-idx="' + idx + '" type="button" style="padding:3px 9px;font-size:11.5px">✓ 采纳反哺</button>' +
+            '<button class="as-btn as-btn-ghost act-fb-dismiss" data-fb-idx="' + idx + '" type="button" style="padding:3px 9px;font-size:11.5px">✕ 忽略</button>' +
+          '</div>' +
+        '</div>' +
+        '<div style="color:var(--text-primary);font-size:12.5px">' + escapeHtml(m.currentText || m.hint || '') + '</div>' +
+        (termsTxt ? '<div>' + termsTxt + '</div>' : '') +
+      '</div>';
+    }).join('');
+
+    out.querySelectorAll('.act-fb-adopt').forEach((btn) => {
+      const m = matches[Number(btn.dataset.fbIdx)];
+      btn.addEventListener('click', () => submitCognitiveFeedback('adopt', m.cardId, (m.evidencePtrs && m.evidencePtrs[0]) || '', m.matchedState, btn));
+    });
+    out.querySelectorAll('.act-fb-dismiss').forEach((btn) => {
+      const m = matches[Number(btn.dataset.fbIdx)];
+      btn.addEventListener('click', () => submitCognitiveFeedback('dismiss', m.cardId, (m.evidencePtrs && m.evidencePtrs[0]) || '', m.matchedState, btn));
+    });
+    loadCognitiveTimeline();
+    return;
+  }
+
   const r = await apiPost('/api/p/dejavu/recall', {
     text,
     sessionId: 'web-sandbox',
@@ -1145,6 +1891,356 @@ async function runRecallTest() {
       '</div>';
   }
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   子页 2：Always-On Intent v2.5 常驻意图与情绪池（直连 /api/p/always-on-intent/*）
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderAlwaysOnIntent(d) {
+  const navBadge = $('aoiNavBadge');
+  if (!d || d.ok === false || !d.rulebook) {
+    S.aoiOffline = true;
+    $('aoiOfflineWrap').style.display = 'block';
+    $('aoiOnlineBody').style.display = 'none';
+    $('aoiEngineBadge').className = 'as-pill warn';
+    $('aoiEngineBadge').textContent = '插件未就绪';
+    $('aoiRunBadge').className = 'as-pill';
+    $('aoiRunBadge').textContent = '离线态';
+    if (navBadge) { navBadge.className = 'as-pill warn'; navBadge.textContent = '离线'; }
+    const errTxt = (d && (d.error || d.message)) || '后端未挂载 /api/p/always-on-intent/status 路由，或插件尚未启用。';
+    $('aoiOfflineReason').textContent = '探测回执：' + errTxt + '（你可以在插件工坊启用 always-on-intent v2.5 后点下方重新探测）';
+    return;
+  }
+
+  S.aoiOffline = false;
+  S.aoiStatus = d;
+  $('aoiOfflineWrap').style.display = 'none';
+  $('aoiOnlineBody').style.display = 'block';
+
+  const isRust = d.rust && d.rust.backend === 'rust';
+  const paused = Boolean(d.desktop && d.desktop.paused);
+  const frozen = Boolean(d.auditState && d.auditState.antiCollapseFrozen);
+  const emo = d.emotion || {};
+  const emoOn = Boolean(emo.enabled);
+  const prof = emo.profile || {};
+  const presetCode = prof.preset || 'balanced';
+  const presetName = (emo.presetsMeta && emo.presetsMeta[presetCode] && emo.presetsMeta[presetCode].zh) || PRESET_ZH[presetCode] || presetCode;
+
+  $('aoiEngineBadge').className = 'as-pill ' + (isRust ? 'ok' : 'info');
+  $('aoiEngineBadge').textContent = isRust ? ('Rust 原生引擎 · PID ' + (d.rust.pid || '?')) : 'JS Fallback 兼容引擎';
+
+  $('aoiRunBadge').className = 'as-pill ' + (paused ? 'warn' : (frozen ? 'bad' : 'ok'));
+  $('aoiRunBadge').textContent = paused ? '实时感知暂停' : (frozen ? '反坍缩冻结中' : '实时感知运行中');
+  if (navBadge) {
+    navBadge.className = 'as-pill ' + (paused ? 'warn' : 'ok');
+    navBadge.textContent = paused ? '静默' : '运行中';
+  }
+
+  $('btnAoiToggleSensor').textContent = paused ? '开启实时感知' : '暂停实时感知';
+  $('btnAoiToggleEmotion').textContent = emoOn ? '停用情绪引擎' : '开启情绪引擎';
+
+  const mm = d.maintainabilityMetrics || {};
+  const poolsObj = emo.effectiveRulePools || {};
+  const poolsList = Object.values(poolsObj);
+  const lockedCnt = poolsList.filter((x) => x && x.locked).length;
+  const triggersArr = (d.triggers && Array.isArray(d.triggers.triggers)) ? d.triggers.triggers : [];
+  const activeTrgCnt = triggersArr.filter((t) => ['ACTIVE', 'TRIAL'].includes(t.status)).length;
+  const propTrgCnt = triggersArr.filter((t) => t.status === 'PROPOSED').length;
+
+  $('aoiKpiRow').innerHTML = [
+    ['规则书版本', 'v' + (d.rulebook.version ?? 1), (mm.enabledRules ?? d.rulebook.rules.length) + ' / ' + (mm.totalRules ?? d.rulebook.rules.length) + ' 条启用'],
+    ['当前性格基调', emoOn ? presetName : '情绪引擎已停用', '张力 ' + (prof.globalAmpScale ?? 1) + 'x · 门槛 ' + (prof.baseTriggerThreshold ?? 0.42)],
+    ['逐规则情绪池', poolsList.length + ' 条策略池', '已锁定 ' + lockedCnt + ' 条 · 工程门槛 ' + (prof.engineeringTriggerThreshold ?? 0.65)],
+    ['触发器与审计', activeTrgCnt + ' 活跃 / ' + propTrgCnt + ' 待审', '累计审计 ' + ((d.auditState && d.auditState.totalAuditsCompleted) || 0) + ' 次'],
+  ].map(([k, v, sub]) => (
+    '<div class="dv-stat"><div class="dv-stat-label">' + escapeHtml(k) + '</div><div class="dv-stat-val" style="font-size:16px">' + escapeHtml(v) + '</div><div class="dv-stat-sub">' + escapeHtml(sub) + '</div></div>'
+  )).join('');
+
+  // 当前活跃搭话
+  const aoSec = $('aoiOutreachSec');
+  if (d.activeOutreach) {
+    const ao = d.activeOutreach;
+    aoSec.style.display = 'block';
+    const emZh = ao.selectedEmotionZh || (EMO_META[ao.selectedEmotion] && EMO_META[ao.selectedEmotion].zh) || ao.selectedEmotion || '';
+    $('aoiOutreachBadges').innerHTML =
+      '<span class="as-pill info">' + (ao.kind === 'invite' ? 'L2 主动邀请' : 'L1 轻气泡') + '</span>' +
+      (emZh ? '<span class="as-pill violet">' + escapeHtml(emZh) + '</span>' : '') +
+      (ao.triggerKind ? '<span class="as-pill">' + escapeHtml(ao.triggerKind) + '</span>' : '');
+    $('aoiOutreachText').textContent = '「' + (ao.message || '') + '」';
+    const actBtns = ao.kind === 'invite'
+      ? [['accept', '接受帮忙', 'as-btn-primary'], ['reject', '太吵了（拒绝）', 'as-btn-danger'], ['dismiss', '先忽略', 'as-btn-ghost']]
+      : [['ambient_escalated', '挺好的（顺着聊）', 'as-btn-primary'], ['ambient_dismissed', '别打扰', 'as-btn-ghost']];
+    $('aoiOutreachActions').innerHTML = actBtns.map(([act, lbl, cls]) => (
+      '<button class="as-btn ' + cls + ' aoi-fb-btn" data-aoi-fb="' + act + '" type="button" style="padding:5px 11px;font-size:12px">' + escapeHtml(lbl) + '</button>'
+    )).join('');
+    $('aoiOutreachActions').querySelectorAll('.aoi-fb-btn').forEach((b) => {
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        const r = await apiPost('/api/p/always-on-intent/feedback', { action: b.dataset.aoiFb }).catch(() => null);
+        if (r && r.ok !== false) { toast('已记录主动搭话反馈', 'ok'); loadAlwaysOnIntent(true); }
+        else { toast('反馈提交失败', 'warn'); b.disabled = false; }
+      });
+    });
+  } else {
+    aoSec.style.display = 'none';
+  }
+
+  // 多维情绪池能量条
+  const emoPill = $('aoiEmoStatePill');
+  emoPill.className = 'as-pill ' + (emoOn ? 'ok' : 'warn');
+  emoPill.textContent = emoOn ? ('已开启 · ' + presetName) : '已停用';
+  $('aoiEmoScalarsMeta').textContent =
+    '张力 ' + (prof.globalAmpScale ?? 1.0) + 'x · 基础门槛 ' + (prof.baseTriggerThreshold ?? 0.42) +
+    ' · 工程隔离 ' + (prof.engineeringTriggerThreshold ?? 0.65) + ' · 防复读 ' + (prof.antiRepeatDecay ?? 0.18);
+
+  const sens = prof.emotionSensitivities || {};
+  const keys = Object.keys(sens).length ? EMO_ORDER.filter((k) => sens[k] !== undefined).concat(Object.keys(sens).filter((k) => !EMO_ORDER.includes(k))) : EMO_ORDER;
+  $('aoiEmoGrid').innerHTML = keys.map((em) => {
+    const val = Number(sens[em] ?? 1.0);
+    const pct = Math.max(4, Math.min(100, ((val - 0.3) / 1.7) * 100));
+    const meta = EMO_META[em] || { zh: em, cluster: '情绪', grad: 'linear-gradient(90deg, var(--accent-ice), var(--accent-violet))' };
+    return '<div class="aoi-emo-card">' +
+      '<div class="aoi-emo-top">' +
+        '<span><strong>' + escapeHtml(meta.zh) + '</strong> <span style="font-size:11px;color:var(--text-muted)">' + escapeHtml(em) + '</span></span>' +
+        '<span class="aoi-emo-val">' + val.toFixed(2) + 'x</span>' +
+      '</div>' +
+      '<div class="aoi-emo-bar"><div class="aoi-emo-fill" style="width:' + pct.toFixed(1) + '%;background:' + meta.grad + '"></div></div>' +
+      '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-muted)">' +
+        '<span>语用簇：' + escapeHtml(meta.cluster) + '</span>' +
+        '<span>0.30 – 2.00</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+
+  const recentEmos = Array.isArray(emo.recentEmotions) ? emo.recentEmotions : [];
+  $('aoiRecentEmoRow').innerHTML = '<span>双轴防复读最近轨迹：</span>' + (
+    recentEmos.length
+      ? recentEmos.slice(-8).map((em) => {
+          const m = EMO_META[em] || { zh: em };
+          return '<span class="as-pill violet" style="font-size:11px;padding:1px 7px">' + escapeHtml(m.zh) + ' (' + escapeHtml(em) + ')</span>';
+        }).join('')
+      : '<span style="color:var(--text-muted)">暂无近期触发轨迹</span>'
+  );
+
+  // 逐规则情绪池
+  $('aoiRulePoolsCount').textContent = poolsList.length + ' 条规则池';
+  const gs = emo.guardStats || {};
+  $('aoiGuardStats').textContent = '护栏已检 ' + (gs.rawPoolsEvaluated || 0) + ' · 同义去重 ' + (gs.synonymClusterCollisions || 0) + ' · 任务隔离 ' + (gs.taskEmotionLeakagesBlocked || 0);
+  $('aoiRulePoolsList').innerHTML = poolsList.length
+    ? poolsList.slice(0, 12).map((rp) => {
+        const srcText = rp.source === 'user_edited' ? '用户手调' : (rp.source === 'audit' ? '12h 审计' : '档案默认');
+        const pills = (rp.items || []).map((it) => {
+          const m = EMO_META[it.emotion] || { zh: it.emotion };
+          return '<span class="as-pill info" style="font-size:11px">' + escapeHtml(m.zh) + ' ' + Math.round(Number(it.weight || 0) * 100) + '%</span>';
+        }).join('');
+        return '<div class="aoi-pool-card">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<strong style="font-size:13px">' + escapeHtml(rp.title || rp.ruleId) + '</strong>' +
+              '<span class="as-pill">' + escapeHtml(srcText) + '</span>' +
+              (rp.locked ? '<span class="as-pill warn">已锁定</span>' : '') +
+            '</div>' +
+            '<div style="display:flex;gap:6px">' +
+              (rp.source !== 'profile_default'
+                ? '<button class="as-btn as-btn-ghost act-pool-lock" data-rid="' + escapeHtml(rp.ruleId) + '" data-lock="' + (!rp.locked ? '1' : '0') + '" type="button" style="padding:3px 9px;font-size:11px">' + (rp.locked ? '解锁' : '锁定') + '</button>' +
+                  '<button class="as-btn as-btn-ghost act-pool-reset" data-rid="' + escapeHtml(rp.ruleId) + '" type="button" style="padding:3px 9px;font-size:11px">恢复默认</button>'
+                : '') +
+            '</div>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' + pills + '</div>' +
+        '</div>';
+      }).join('')
+    : '<div class="as-empty" style="padding:14px">暂无活跃的非静默规则情绪池</div>';
+
+  $('aoiRulePoolsList').querySelectorAll('.act-pool-lock').forEach((b) => {
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      const locked = b.dataset.lock === '1';
+      const r = await apiPost('/api/p/always-on-intent/emotion/rule-pool/toggle-lock', { ruleId: b.dataset.rid, locked }).catch(() => null);
+      if (r && r.ok !== false) { toast(locked ? '已锁定规则情绪池' : '已解锁规则情绪池', 'ok'); loadAlwaysOnIntent(true); }
+      else { toast('更新锁定状态失败', 'warn'); b.disabled = false; }
+    });
+  });
+  $('aoiRulePoolsList').querySelectorAll('.act-pool-reset').forEach((b) => {
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      const r = await apiPost('/api/p/always-on-intent/emotion/rule-pool/reset', { ruleId: b.dataset.rid }).catch(() => null);
+      if (r && r.ok !== false) { toast('已恢复为档案默认情绪池', 'ok'); loadAlwaysOnIntent(true); }
+      else { toast('恢复失败', 'warn'); b.disabled = false; }
+    });
+  });
+
+  // 环境传感器状态矩阵
+  const sensors = (d.envCatalog && Array.isArray(d.envCatalog.availableSensors)) ? d.envCatalog.availableSensors : [];
+  const readySensors = sensors.filter((s) => s.available).length;
+  $('aoiSensorsCount').textContent = readySensors + ' / ' + sensors.length + ' 就绪';
+  const hw = d.envCatalog && d.envCatalog.hardware;
+  const gpuTxt = hw && hw.gpu && hw.gpu.available
+    ? (hw.gpu.name + ' · VRAM ' + hw.gpu.vramUsedPct + '%')
+    : '无独显遥测';
+  $('aoiHardwareLine').textContent = gpuTxt + (hw && hw.ramTotalGb ? (' · ' + hw.ramTotalGb + ' GB RAM') : '');
+  $('aoiSensorsGrid').innerHTML = sensors.length
+    ? sensors.map((s) => {
+        const isDropIn = s.origin === 'user_dropin';
+        return '<div class="aoi-sensor-card' + (s.available ? '' : ' offline') + '">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
+            '<strong style="font-size:13px">' + escapeHtml(s.label || s.sensorKey) + '</strong>' +
+            '<div style="display:flex;gap:4px">' +
+              '<span class="as-pill ' + (isDropIn ? 'violet' : '') + '" style="font-size:10px">' + (isDropIn ? '外挂' : '内置') + '</span>' +
+              '<span class="as-pill ' + (s.available ? 'ok' : 'warn') + '" style="font-size:10px">' + (s.available ? '已就绪' : '不可用') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">key: ' + escapeHtml(s.sensorKey || '') + (s.liveSample ? (' · ' + escapeHtml(s.liveSample)) : '') + '</div>' +
+          '<div style="font-size:11.5px;color:var(--text-secondary)">触发类型：<code>' + escapeHtml((s.supportedTriggerKinds || []).join(', ') || '—') + '</code></div>' +
+        '</div>';
+      }).join('')
+    : '<div class="as-empty" style="grid-column:1/-1;padding:14px">后台环境探针尚未返回列表，可点击上方「手动触发探测」</div>';
+
+  // 意图决策与审计历史流水
+  const evList = Array.isArray(d.recentEvents) ? d.recentEvents.slice(-20).reverse() : [];
+  const trList = Array.isArray(d.recentTrace) ? d.recentTrace.slice(-20).reverse() : [];
+  const combined = [];
+  for (const e of evList) {
+    combined.push({
+      kind: 'event',
+      at: e.at || e.atMs || e.timestamp || '',
+      badge: e.kind || e.type || 'audit',
+      title: e.triggerKind || e.ruleId || e.action || '状态机事件',
+      detail: e.summary || e.message || e.reason || JSON.stringify(e).slice(0, 180),
+    });
+  }
+  for (const t of trList) {
+    combined.push({
+      kind: 'trace',
+      at: t.at || t.atMs || t.ts || '',
+      badge: t.stage || t.decision || 'trace',
+      title: t.triggerKind || t.matchedRuleId || t.appName || '决策轨迹',
+      detail: t.reason || t.outreach || t.message || JSON.stringify(t).slice(0, 180),
+    });
+  }
+  $('aoiHistoryCount').textContent = combined.length + ' 条记录';
+  const nextDue = d.auditState && d.auditState.nextDueAtMs ? new Date(d.auditState.nextDueAtMs).toLocaleString('zh-CN', { hour12: false }) : '—';
+  $('aoiNextAuditLine').textContent = '下次 12h 审计：' + nextDue;
+  $('aoiHistoryList').innerHTML = combined.length
+    ? combined.slice(0, 30).map((it) => (
+        '<div class="aoi-history-row">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+            '<div style="display:flex;align-items:center;gap:6px">' +
+              '<span class="as-pill ' + (it.kind === 'event' ? 'info' : 'violet') + '" style="font-size:10px">' + escapeHtml(it.badge) + '</span>' +
+              '<strong>' + escapeHtml(it.title) + '</strong>' +
+            '</div>' +
+            '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(it.at) + '</span>' +
+          '</div>' +
+          '<div style="color:var(--text-secondary);line-height:1.5;word-break:break-word">' + escapeHtml(it.detail) + '</div>' +
+        '</div>'
+      )).join('')
+    : '<div class="as-empty" style="padding:16px">暂无意图决策或审计历史流水（触发桌面采样或开启实时感知后将实时记录）</div>';
+}
+
+async function loadAlwaysOnIntent(silent = false) {
+  try {
+    const d = await apiGet('/api/p/always-on-intent/status', { timeoutMs: 5000 });
+    S.aoiLoaded = true;
+    renderAlwaysOnIntent(d);
+    if (!silent && d && d.ok !== false && d.rulebook) {
+      toast('常驻意图状态快照已同步', 'ok', 2000);
+    }
+  } catch (e) {
+    S.aoiLoaded = true;
+    renderAlwaysOnIntent({ ok: false, error: (e && e.message) || '无法连接' });
+  }
+}
+
+document.querySelectorAll('#cogSubTabs .cog-subtab-btn').forEach((b) => {
+  b.addEventListener('click', () => switchSubTab(b.dataset.sub));
+});
+$('hmmSessionSelect').addEventListener('change', () => {
+  S.cognitiveSessionId = $('hmmSessionSelect').value || '';
+  loadCognitiveOverview();
+  if (S.tab === 'timeline') loadCognitiveTimeline();
+});
+document.querySelectorAll('#tlSourceFilter button[data-tl-src]').forEach((b) => {
+  b.addEventListener('click', () => {
+    S.timelineSource = b.dataset.tlSrc || '';
+    document.querySelectorAll('#tlSourceFilter button[data-tl-src]').forEach((x) => {
+      x.className = 'as-btn ' + (x === b ? 'as-btn-primary' : 'as-btn-ghost');
+    });
+    loadCognitiveTimeline();
+  });
+});
+$('btnReloadTimeline').addEventListener('click', () => loadCognitiveTimeline());
+
+// Always-On Intent v2.5 按钮绑定
+$('btnAoiRefresh').addEventListener('click', () => loadAlwaysOnIntent(false));
+$('btnAoiRetry').addEventListener('click', () => loadAlwaysOnIntent(false));
+$('btnAoiToggleSensor').addEventListener('click', async () => {
+  if (!S.aoiStatus) return;
+  const paused = Boolean(S.aoiStatus.desktop && S.aoiStatus.desktop.paused);
+  const r = await apiPost('/api/p/always-on-intent/sensor', { enabled: paused }).catch(() => null);
+  if (r && r.ok !== false) {
+    toast(paused ? '已开启实时桌面感知' : '已暂停实时桌面感知', 'ok');
+    loadAlwaysOnIntent(true);
+  } else {
+    toast((r && r.error) || '切换实时感知失败', 'warn');
+  }
+});
+$('btnAoiToggleEmotion').addEventListener('click', async () => {
+  if (!S.aoiStatus) return;
+  const next = !(S.aoiStatus.emotion && S.aoiStatus.emotion.enabled);
+  const r = await apiPost('/api/p/always-on-intent/emotion/toggle', { enabled: next }).catch(() => null);
+  if (r && r.ok !== false) {
+    toast(next ? '情绪引擎已开启' : '情绪引擎已停用', 'ok');
+    loadAlwaysOnIntent(true);
+  } else {
+    toast((r && r.error) || '切换情绪引擎失败', 'warn');
+  }
+});
+$('btnAoiProbeEnv').addEventListener('click', async () => {
+  const btn = $('btnAoiProbeEnv');
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/p/always-on-intent/env/probe', {}).catch(() => null);
+    if (r && r.ok !== false) {
+      toast('已完成一次本机硬件与环境探针探测', 'ok');
+      await loadAlwaysOnIntent(true);
+    } else {
+      toast((r && r.error) || '环境探测未完成', 'warn');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('btnAoiDesktopSample').addEventListener('click', async () => {
+  const btn = $('btnAoiDesktopSample');
+  btn.disabled = true;
+  try {
+    const r = await apiPost('/api/p/always-on-intent/desktop-sample', {}).catch(() => null);
+    if (r && r.ok !== false) {
+      toast('已注入一次桌面传感器采样快照', 'ok');
+      await loadAlwaysOnIntent(true);
+    } else {
+      toast((r && r.error) || '桌面采样失败', 'warn');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('btnAoiCalibrate').addEventListener('click', async () => {
+  const btn = $('btnAoiCalibrate');
+  btn.disabled = true;
+  btn.textContent = '历史语料校准中…';
+  try {
+    const r = await apiPost('/api/p/always-on-intent/emotion/calibrate', {}).catch(() => null);
+    if (r && r.ok !== false) {
+      toast('情绪引擎已完成本机历史语料一键校准', 'ok');
+      await loadAlwaysOnIntent(true);
+    } else {
+      toast((r && r.error) || '校准未完成', 'warn');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '一键历史情绪校准';
+  }
+});
 
 document.querySelectorAll('#dvTabs .as-tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 $('statContinuityCard').addEventListener('click', (e) => {
@@ -1203,7 +2299,13 @@ $('btnManualTick').addEventListener('click', async () => {
 });
 
 loadAll();
-createPoller(() => Promise.all([loadStatus(), loadContinuity()]), 15000, { immediate: false }).start();
+loadAlwaysOnIntent(true);
+createPoller(() => Promise.all([
+  loadStatus(),
+  loadContinuity(),
+  loadCognitiveOverview(),
+  S.subTab === 'always-on' ? loadAlwaysOnIntent(true) : Promise.resolve(),
+]), 15000, { immediate: false }).start();
 </script>
 </body>
 </html>

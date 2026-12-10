@@ -450,6 +450,7 @@ function buildScaffoldSource({ id, name, description, template }) {
 export class PluginHost {
   constructor({
     dataDir = null,
+    readonly = false,
     builtinPlugins = [],
     userPluginsDir = null,
     tools = null,
@@ -464,6 +465,7 @@ export class PluginHost {
     log = () => {},
   } = {}) {
     this.dataDir = dataDir ? path.resolve(dataDir) : null;
+    this.readonly = Boolean(readonly);
     this.pluginsRootDir = this.dataDir ? path.join(this.dataDir, 'plugins') : null;
     this.userPluginsDir = userPluginsDir
       ? path.resolve(userPluginsDir)
@@ -528,7 +530,7 @@ export class PluginHost {
   }
 
   #saveState() {
-    if (!this.stateFile) return;
+    if (this.readonly || !this.stateFile) return;
     const pluginsState = {};
     for (const [id, rec] of this._plugins.entries()) {
       pluginsState[id] = {
@@ -567,7 +569,7 @@ export class PluginHost {
   }
 
   #saveSnapshots() {
-    if (!this.snapshotsFile) return;
+    if (this.readonly || !this.snapshotsFile) return;
     try {
       writeJsonAtomic(this.snapshotsFile, {
         version: 1,
@@ -1014,6 +1016,7 @@ export class PluginHost {
     const api = {
       id: record.id,
       meta,
+      readonly: Boolean(host.readonly || (record.meta && record.meta.readonly)),
       sandbox: record.sandbox || 'none',
       config: isWasmSandbox ? EMPTY_FROZEN_OBJECT : host.config,
       dataDir: isWasmSandbox ? null : host.dataDir,
@@ -1921,6 +1924,16 @@ export class PluginHost {
     const verifier = typeof opts.authVerifier === 'function' ? opts.authVerifier : this._authVerifier;
     const enforceWriteAuth = Boolean(opts.enforceWriteAuth === true || this._enforceWriteAuth || verifier);
     const isWriteMethod = method !== 'GET' && method !== 'HEAD';
+
+    if (this.readonly && isWriteMethod) {
+      sendJsonResponse(res, 403, {
+        ok: false,
+        code: 'SOUL_READONLY',
+        pluginId: route.pluginId,
+        error: '只读模式（AGENT_SOUL_READONLY）已开启，禁止执行插件写操作',
+      });
+      return true;
+    }
 
     if (enforceWriteAuth && isWriteMethod) {
       const roVerifier = typeof opts.readOnlyPostVerifier === 'function'

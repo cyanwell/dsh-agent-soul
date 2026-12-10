@@ -54,7 +54,9 @@ function loadCommitteePluginConfig(dataDir) {
 }
 
 export async function activate(ctx) {
-  const dataDir = ctx.pluginDataDir || path.join(ctx.dataDir || process.cwd(), 'plugins', 'agent-committee', 'data');
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
+  const hostDataDir = ctx.dataDir || (ctx.config && ctx.config.dataDir) || '';
+  const dataDir = ctx.pluginDataDir || path.join(hostDataDir || process.cwd(), 'plugins', 'agent-committee', 'data');
   const pluginCfg = loadCommitteePluginConfig(dataDir);
 
   const sharedOrchestrator = typeof ctx.getService === 'function'
@@ -76,7 +78,13 @@ export async function activate(ctx) {
     requireActorToken: true,
   });
 
-  if (!orchestrator._loaded) await orchestrator.init();
+  if (!orchestrator._loaded) {
+    if (!isReadonly || fs.existsSync(path.join(dataDir, 'state.json'))) {
+      await orchestrator.init();
+    } else {
+      orchestrator._loaded = true;
+    }
+  }
   ctx.registerService('committee', orchestrator);
 
   // ── Tier 1 书记主控工具（11 个）─────────────────────────────────
@@ -608,6 +616,8 @@ export async function activate(ctx) {
     rootDir: path.join(PLUGIN_DIR, 'ui'),
     allowedNames: ALLOWED_UI_ASSETS,
     defaultAsset: 'committee.html',
+    dataDir: hostDataDir,
+    injectLoopbackToken: true,
   });
   ctx.registerRoute('GET', '/api/p/agent-committee/assets/*', uiRouteHandler);
   ctx.registerRoute('GET', '/api/p/agent-committee/ui', uiPageHandler);

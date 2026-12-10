@@ -550,23 +550,27 @@ fn paint_event_horizon_cpu_core(
 
     // 4. 漆黑事件视界球 (#01030A) + 1.5px 锋利冰青 Fresnel 光边 (#7AEBFF)
     if tp.is_light {
-        // 瓷白晴空模式：极淡深渊钴蓝水墨奇点核心（绝不黑坨）
+        // 瓷白晴空模式：高对比深渊钴蓝水墨奇点核心 + 锐利皇家钴蓝 #1D5BFF 光子环
+        let core_alpha = (138.0 * intensity).clamp(115.0, 165.0) as u8;
         painter.circle_filled(
             center,
             r_horizon,
-            palette::with_alpha(Color32::from_rgb(0x0B, 0x25, 0x5C), (22.0 * intensity) as u8),
+            palette::with_alpha(Color32::from_rgb(0x09, 0x1D, 0x4A), core_alpha),
         );
         painter.circle_filled(
             center,
-            r_horizon * 0.76,
-            palette::with_alpha(Color32::from_rgb(0xF3, 0xF7, 0xFD), 44),
+            r_horizon * 0.72,
+            palette::with_alpha(Color32::from_rgb(0x05, 0x11, 0x2F), (core_alpha as f32 * 0.52) as u8),
         );
         painter.circle_stroke(
             center,
             r_horizon,
             Stroke::new(
-                1.5_f32,
-                palette::with_alpha(Color32::from_rgb(0x1D, 0x5B, 0xFF), (96.0 * intensity) as u8),
+                1.65_f32,
+                palette::with_alpha(
+                    Color32::from_rgb(0x1D, 0x5B, 0xFF),
+                    (192.0 * intensity).clamp(128.0, 240.0) as u8,
+                ),
             ),
         );
     } else {
@@ -826,6 +830,7 @@ pub fn paint_p3r_diagonal_wipe(
 ///
 /// - GL 就绪时自动联动 `soul_gfx::blur_cache` L2 Dual-Kawase 真景深模糊快照；
 /// - 无头/CPU 模式降级为多层径向暗角 + 柔霜景深遮罩，绝不 panic。
+#[allow(dead_code)]
 pub fn paint_rack_focus_scrim(
     painter: &Painter,
     screen_rect: Rect,

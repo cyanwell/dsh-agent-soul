@@ -9,6 +9,7 @@ mod plugins_panel;
 mod team_panel;
 mod vital_panel;
 
+#[allow(unused_imports)]
 pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
@@ -1070,20 +1071,25 @@ impl StarRelationKind {
         Self::from_str_opt(raw).unwrap_or(Self::Adjacent)
     }
 
-    /// 天文星图标准色（浅色宣纸主题自动柔和压深，确保高对比清晰）
+    /// 天文星图标准色（浅色宣纸/瓷白主题自动切换高对比深宝石色调，杜绝浅底浅线发灰）
     pub fn color(self) -> Color32 {
-        let base = match self {
-            Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E),       // 暖星金 #F6C86E
-            Self::SemanticBridge => Color32::from_rgb(0x4C, 0xE0, 0xD2), // 极光青 #4CE0D2
-            Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF),       // 星云紫 #B68CFF
-            Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A),     // 珊瑚橙 #FF8B6A
-            Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8),       // 苍穹银蓝 #7EA8D8
-        };
         let tp = active_palette();
         if tp.is_light {
-            palette::mix_color(base, tp.text_primary, 0.30, 255)
+            match self {
+                Self::MoAnchor => Color32::from_rgb(0xB4, 0x62, 0x0A),       // 深琥珀金
+                Self::SemanticBridge => Color32::from_rgb(0x0B, 0x7A, 0x72), // 深海碧青
+                Self::CoEntity => Color32::from_rgb(0x6D, 0x3F, 0xCF),       // 深星靛紫
+                Self::BlockChain => Color32::from_rgb(0xC9, 0x45, 0x24),     // 深朱珊瑚
+                Self::Adjacent => Color32::from_rgb(0x24, 0x56, 0x9C),       // 深钴银蓝
+            }
         } else {
-            base
+            match self {
+                Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E),       // 暖星金 #F6C86E
+                Self::SemanticBridge => Color32::from_rgb(0x4C, 0xE0, 0xD2), // 极光青 #4CE0D2
+                Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF),       // 星云紫 #B68CFF
+                Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A),     // 珊瑚橙 #FF8B6A
+                Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8),       // 苍穹银蓝 #7EA8D8
+            }
         }
     }
 }
