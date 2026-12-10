@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel } from '../src/db/echo-vectors.mjs';
 import { windowsOf, isInjectedText, windowIncrementalCompletion, putWindowVectors, readWindowVectorState, beginWindowRebuild, clearWindowVectors, finishWindowRebuild } from '../src/db/echo-windows.mjs';
+import { openVectorsStoreForMetaDb } from '../src/db/vectors-store.mjs';
 import { createBgeEmbedder, buildModelFingerprint, DEFAULT_MODEL_DIR } from './echo-embed.mjs';
 import { acquireEchoWindowLock, releaseEchoWindowLock, verifyEchoWindowLock } from '../src/organs/echo-window-vectorize-lock.mjs';
 
@@ -143,29 +144,36 @@ const spec = {
 const store = openMetaStore({ path: DB, mode: 'readwrite' });
 store.migrate();
 const db = store.db;
-const reg = registerEchoVectorModel(db, spec);
-console.log('windowModelKey=' + reg.modelKey);
+const vecStore = openVectorsStoreForMetaDb(db, { readOnly: false });
+const vecDb = vecStore ? vecStore.db : db;
+const vecOpts = vecStore ? { vectorDb: vecDb } : {};
+const closeAllStores = () => {
+  try { if (vecStore) vecStore.close(); } catch {}
+  try { store.close(); } catch {}
+};
+const reg = registerEchoVectorModel(db, spec, vecOpts);
+console.log('windowModelKey=' + reg.modelKey + ' store=' + (vecStore ? 'vectors.sqlite' : 'meta.sqlite'));
 
 const srcRow = db.prepare('SELECT echo_source_id, words_count FROM echo_index_sources').get();
 const sid = srcRow.echo_source_id;
-const windowState = readWindowVectorState(db, sid, reg.modelKey);
+const windowState = readWindowVectorState(db, sid, reg.modelKey, vecOpts);
 let resumeRebuild = windowState.rebuilding;
 let rebuildMarkerStarted = resumeRebuild;
 // Incremental no-op / interrupted-tail recovery, shared with the SQL injection classifier.
 if (incremental) {
-  const completion = windowIncrementalCompletion(db, sid, reg.modelKey, { includeInjected, targetChars, maxChars });
+  const completion = windowIncrementalCompletion(db, sid, reg.modelKey, { includeInjected, targetChars, maxChars, ...vecOpts });
   if (completion.complete) {
-    if (resumeRebuild) finishWindowRebuild(db, sid, reg.modelKey);
-    console.log(JSON.stringify({ ms: 0, incremental: true, skipped: 'up-to-date', repairedInterruptedRebuild: resumeRebuild, lastVectorized: completion.lastVectorized, head: completion.head, windowsWritten: 0 }));
-    store.close();
+    if (resumeRebuild) finishWindowRebuild(db, sid, reg.modelKey, vecOpts);
+    console.log(JSON.stringify({ ms: 0, incremental: true, skipped: 'up-to-date', store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', repairedInterruptedRebuild: resumeRebuild, lastVectorized: completion.lastVectorized, head: completion.head, windowsWritten: 0 }));
+    closeAllStores();
     process.exit(0);
   }
   if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
     // The last vectorized word has a partial set: mark and repair that word atomically.
     const repairWordOrd = completion.pendingWordOrd;
-    beginWindowRebuild(db, sid, reg.modelKey);
+    beginWindowRebuild(db, sid, reg.modelKey, vecOpts);
     resumeRebuild = true; rebuildMarkerStarted = true;
-    db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, reg.modelKey, repairWordOrd);
+    vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, reg.modelKey, repairWordOrd);
     console.log('incremental: repairing incomplete wordOrd=' + repairWordOrd);
   }
 }
@@ -177,7 +185,7 @@ const WINDOW_MODEL_KEY = reg.modelKey;
 // ★ 存的是 Float32Array 本体，不是 blob —— putWindowVectors 内部才做序列化。
 //   130441 个 × 512 × 4B ≈ 267 MB 常驻；本机内存够。
 const vecCache = dedup ? new Map() : null;
-const have = db.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
+const have = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
 console.log('existingWindows=' + have);
 // ★ 开跑前清空本 (source, model) 的旧窗口 —— 重跑就是要完整重建。
 //   原来靠「第一批 mode:'replace'」来清，但若第一批词恰好全是被跳过的注入块，旧数据就永远不清。
@@ -189,7 +197,7 @@ console.log('existingWindows=' + have);
 if (resume && have > 0) {
   console.log('resume mode: keep ' + have + ' existing windows, do NOT clear');
 } else if (doClear) {
-  const cleared = clearWindowVectors(db, sid, WINDOW_MODEL_KEY);
+  const cleared = clearWindowVectors(db, sid, WINDOW_MODEL_KEY, vecOpts);
   rebuildMarkerStarted = true;
   console.log('cleared ' + cleared + ' stale windows; full rebuild revision started');
 }
@@ -201,10 +209,10 @@ const WORDSCAN = 200;
 let cursor = -1;
 if (resume) {
   if (resumeRebuild) {
-    const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, maxChars });
+    const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, maxChars, ...vecOpts });
     if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
       const repairWordOrd = completion.pendingWordOrd;
-      db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, WINDOW_MODEL_KEY, repairWordOrd);
+      vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=?').run(sid, WINDOW_MODEL_KEY, repairWordOrd);
       cursor = repairWordOrd - 1;
       console.log('resume: removed incomplete word_ord=' + repairWordOrd + '; restart from word_ord > ' + cursor);
     } else {
@@ -212,7 +220,7 @@ if (resume) {
       if (cursor >= 0) console.log('resume from word_ord > ' + cursor + ' after tail integrity check');
     }
   } else {
-    const m = db.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).v;
+    const m = vecDb.prepare('SELECT COALESCE(MAX(word_ord), -1) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).v;
     if (Number(m) >= 0) { cursor = Number(m); console.log('resume from word_ord > ' + cursor); }
   }
 }
@@ -242,7 +250,7 @@ for (;;) {
     }
     const rows = batch.map((b) => ({ wordOrd: b.wordOrd, windowOrd: b.win.index, charStart: b.win.start, charEnd: b.win.end, text: b.win.text, sourceContentHash: b.contentHash, vector: vecCache ? vecCache.get(b.textSha) : b.vec }));
     // 先按 (source, model) 清空一次，之后按词 upsert（避免每个词都全量删）
-    putWindowVectors(db, sid, WINDOW_MODEL_KEY, fp.dimension, rows, { mode: 'upsert' });
+    putWindowVectors(db, sid, WINDOW_MODEL_KEY, fp.dimension, rows, { mode: 'upsert', ...vecOpts });
     windowsWritten += rows.length;
   }
   done += words.length;
@@ -252,15 +260,15 @@ for (;;) {
     console.log('  words=' + done + '  windows=' + windowsWritten + '  skippedInjected=' + skippedInjected + '  ' + el.toFixed(0) + 's');
   }
 }
-const total = db.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
+const total = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
 const hasRemainingWords = Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor));
 const fullPassComplete = !hasRemainingWords;
 let rebuildFinished = false;
 if (rebuildMarkerStarted && fullPassComplete) {
-  finishWindowRebuild(db, sid, WINDOW_MODEL_KEY);
+  finishWindowRebuild(db, sid, WINDOW_MODEL_KEY, vecOpts);
   rebuildFinished = true;
 } else if (rebuildMarkerStarted && !fullPassComplete) {
   console.log('rebuild remains fail-closed: words still remain; rerun --incremental to resume');
 }
-console.log(JSON.stringify({ ms: Date.now() - t0, wordsScanned: done, skippedInjected, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null, rebuildFinished, rebuilding: !rebuildFinished && rebuildMarkerStarted }));
-store.close();
+console.log(JSON.stringify({ ms: Date.now() - t0, store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', wordsScanned: done, skippedInjected, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null, rebuildFinished, rebuilding: !rebuildFinished && rebuildMarkerStarted }));
+closeAllStores();

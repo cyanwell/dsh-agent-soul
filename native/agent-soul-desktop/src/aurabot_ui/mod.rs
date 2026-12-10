@@ -13,9 +13,9 @@ pub mod sim_ops;
 pub mod state;
 
 pub use state::{
-    AurabotContextInfo, AurabotGroup, AurabotLogEntry, AurabotPersonaView,
-    AurabotPublicConfigView, AurabotRustStatus, AurabotSection, AurabotSimulateResult,
-    AurabotStudioAction, AurabotStudioState, AurabotUsageSummaryView,
+    resolve_aurabot_channel_status, AurabotContextInfo, AurabotGroup, AurabotLogEntry,
+    AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus, AurabotSection,
+    AurabotSimulateResult, AurabotStudioAction, AurabotStudioState, AurabotUsageSummaryView,
 };
 
 use crate::aurabot_ui::overview::{semantic_chip, studio_card};
@@ -232,23 +232,32 @@ fn render_hero_bar(
                 tp.text_primary,
             ));
 
-            let (engine_lbl, engine_col) = if state.status.is_rust_engine() {
-                (
-                    format!("Rust 原生引擎 {}", state.status.engine),
-                    tp.accent_primary,
-                )
+            let ch_summary = resolve_aurabot_channel_status(
+                &state.status,
+                ctx_info,
+                state.draft_config.rust_direct_ws,
+            );
+            let engine_col = if state.status.is_rust_engine() {
+                tp.accent_primary
             } else {
-                ("Node 兼容引擎".to_string(), tp.accent_secondary)
+                tp.accent_secondary
             };
-            semantic_chip(ui, tp, &engine_lbl, engine_col, true);
+            semantic_chip(ui, tp, &ch_summary.control_plane_label, engine_col, true);
 
-            // OneBot 在线状态灯
-            let (online_lbl, online_col) = if state.status.online {
-                ("OneBot 在线", tp.semantic_ok)
-            } else {
-                ("OneBot 待命", tp.semantic_warn)
+            // QQ 消息面真实连通状态灯（standby 下绝不被 Rust ws_online=false 覆盖）
+            let online_col = match ch_summary.qq_channel_tone {
+                "ok" => tp.semantic_ok,
+                "err" => tp.semantic_err,
+                "warn" => tp.semantic_warn,
+                _ => tp.semantic_info,
             };
-            status_beacon(ui, online_lbl, online_col, state.status.online, ctx_info.elapsed);
+            status_beacon(
+                ui,
+                &ch_summary.qq_channel_label,
+                online_col,
+                ch_summary.qq_channel_connected,
+                ctx_info.elapsed,
+            );
 
             // Outbox 深度徽章
             semantic_chip(
@@ -715,6 +724,8 @@ mod tests {
             qq_gateway_hint: "QQ 网关已就绪",
             qq_probe_busy: false,
             qq_connect_busy: false,
+            core_qq_connected: true,
+            core_aurabot_state: "ready",
         };
 
         // 8 主题 × 16 视图（宽屏 + 窄屏）无 panic 全量渲染校验
@@ -803,5 +814,34 @@ mod tests {
         );
         assert_eq!(st.config_path.as_deref(), Some("/tmp/aurabot/config.json"));
         assert_eq!(st.data_dir.as_deref(), Some("/tmp/aurabot"));
+    }
+
+    #[test]
+    fn test_aurabot_standby_does_not_mark_connected_qq_offline() {
+        let mut status = AurabotRustStatus::default();
+        status.ok = true;
+        status.engine = "rust-v2.5".to_string();
+        status.mode = "standby".to_string();
+        status.online = false;
+        status.ws_worker_active = false;
+
+        let ctx_connected = AurabotContextInfo {
+            qq_gateway_status: "ready",
+            core_qq_connected: true,
+            core_aurabot_state: "ready",
+            ..AurabotContextInfo::default()
+        };
+
+        let s = resolve_aurabot_channel_status(&status, &ctx_connected, false);
+        assert!(s.control_plane_label.contains("Rust 原生控制面就绪"));
+        assert!(s.control_plane_label.contains("Core 托管 QQ 入站"));
+        assert!(s.qq_channel_connected);
+        assert_eq!(s.qq_channel_tone, "ok");
+        assert!(s.qq_channel_label.contains("已连通"));
+        assert!(!s.qq_channel_label.contains("离线"));
+        assert_eq!(
+            s.direct_ws_label,
+            "rustDirectWs: 实验（默认关闭，消息面由 Core 托管）"
+        );
     }
 }

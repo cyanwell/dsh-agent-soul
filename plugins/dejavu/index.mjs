@@ -29,7 +29,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const meta = {
   id: 'dejavu',
   name: '既视感 3.0（认识卡召回 + 新会话记忆初始化）',
-  version: '3.0.0',
+  version: '3.1.0',
   description: 'AgentSoul v4 记忆激活与新会话连续性插件',
   license: 'MIT',
   ui: {
@@ -116,26 +116,50 @@ export async function activate(ctx) {
   ctx.registerService('dejavu', { engine, worker, continuity, dbPath, metaPath });
   ctx.registerService('dejavuContinuity', continuity);
 
+  let engineWarmed = Boolean(
+    (sharedDejaVu && sharedDejaVu.engine && (typeof engine.status !== 'function' || engine.status()?.ready !== false))
+    || (typeof engine.status === 'function' && engine.status()?.ready === true)
+  );
+  let warmInFlight = null;
+  const triggerWarmAsync = () => {
+    if (engineWarmed || warmInFlight || typeof engine.warm !== 'function') return;
+    warmInFlight = Promise.resolve()
+      .then(() => engine.warm())
+      .then(() => { engineWarmed = true; })
+      .catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'))
+      .finally(() => { warmInFlight = null; });
+  };
+
   // 1.5 注册 Harness <runtime_tail> 临时包尾提供者（适配上游 PR #39；老版本宿主无此方法时自动兼容跳过）
   //     触发认识卡主动推送时只进本次请求末尾的 <runtime_tail> 段，不落盘、不破坏前缀缓存
   if (typeof ctx.registerTailProvider === 'function') {
     ctx.registerTailProvider({
       id: 'dejavu-card',
-      timeoutMs: 1200,
+      timeoutMs: 3000,
       handler: async ({ sessionId = '', latestUserText = '' } = {}) => {
         const text = String(latestUserText || '').trim();
         if (!text) return null;
-        const r = await engine.recall({
-          text,
-          sessionId: String(sessionId || ''),
-          dryRun: false,
-        });
-        if (!r || !r.hit || !r.hint) return null;
-        return {
-          id: 'dejavu-card',
-          title: '既视感认识卡',
-          text: String(r.hint),
-        };
+        // 未预热完成时直接安全返回（异步触发后台预热），避免冷加载 ONNX 拖垮首轮对话
+        const readyNow = engineWarmed || (typeof engine.status === 'function' && engine.status()?.ready === true);
+        if (!readyNow) {
+          if (!isReadonly) triggerWarmAsync();
+          return null;
+        }
+        try {
+          const r = await engine.recall({
+            text,
+            sessionId: String(sessionId || ''),
+            dryRun: false,
+          });
+          if (!r || !r.hit || !r.hint) return null;
+          return {
+            id: 'dejavu-card',
+            title: '既视感认识卡',
+            text: String(r.hint),
+          };
+        } catch {
+          return null;
+        }
       },
     });
   }
@@ -252,7 +276,7 @@ export async function activate(ctx) {
   // 4. 后台预热与受管异步工人（只读模式绝不启动后台写库工人）
   if (!isReadonly) {
     ctx.setTimeout(() => {
-      engine.warm().catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'));
+      triggerWarmAsync();
     }, 1500);
 
     if (pluginCfg.worker.enabled !== false) {

@@ -2354,7 +2354,7 @@ pub fn render_live2d_stage_v24(
             }
         }
         if let Some((bg_id, bg_sz)) = resolved_bg_override {
-            let uv = cover_uv(rect, vec2(bg_sz[0].max(1) as f32, bg_sz[1].max(1) as f32));
+            let uv = crate::ui_assets::compute_backdrop_cover_uv(rect, bg_sz, bg_sz[1] > bg_sz[0]);
             let cur_bg_a = (theme_ease * 248.0).round() as u8;
             painter.image(
                 bg_id,

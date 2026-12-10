@@ -13,6 +13,9 @@ pub const COLD_START_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// 稳态在线后的常规后台轮询间隔。
 pub const STEADY_ONLINE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// 在线态下判定为真正离线的连续健康探活失败阈值（防单次/两次瞬态抖动闪红）。
+pub const OFFLINE_FAILURE_THRESHOLD: u8 = 3;
+
 /// 健康探活回执触发的状态跃迁事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealthTransition {
@@ -27,10 +30,15 @@ pub enum HealthTransition {
 }
 
 /// 跟踪 Core 在线状态跃迁，识别冷启动就绪与运行时断线重连边沿。
+///
+/// 在线态具备 `consecutive_failures` 滞回保护：
+/// - 连续失败 `< 3` 次或当前正在接收活跃 SSE 流式对话回复时，绝不翻转 `BecameOffline`；
+/// - 任意一次健康探针成功或收到活跃 SSE chunk 时立即归零 `consecutive_failures`。
 #[derive(Debug, Clone)]
 pub struct CoreRecoveryTracker {
     online: bool,
     ever_online: bool,
+    consecutive_failures: u8,
     auto_refresh_count: u64,
 }
 
@@ -40,6 +48,7 @@ impl CoreRecoveryTracker {
         Self {
             online: initial_online,
             ever_online: initial_online,
+            consecutive_failures: 0,
             auto_refresh_count: 0,
         }
     }
@@ -53,29 +62,66 @@ impl CoreRecoveryTracker {
         }
     }
 
-    /// 消费一次 `/api/health` 结果并判定是否需要触发自动重刷。
+    /// 收到活跃 SSE 流式对话 chunk 时调用：本机 Core 正在输出数据，立即归零连续失败计数。
+    pub fn on_active_stream_activity(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    /// 主动触发平滑重启 Core 时调用：显式切入离线等待态以启用 1 秒快速探活。
+    pub fn mark_restarting(&mut self) {
+        self.online = false;
+        self.consecutive_failures = 0;
+    }
+
+    /// 消费一次 `/api/health` 结果并判定是否需要触发状态跃迁（兼容无流式活动上下文的调用）。
+    #[allow(dead_code)]
     pub fn on_health_result(&mut self, healthy: bool) -> HealthTransition {
-        let prev = self.online;
-        self.online = healthy;
-        match (prev, healthy) {
-            (false, true) => {
+        self.on_health_result_with_activity(healthy, false)
+    }
+
+    /// 消费一次 `/api/health` 结果，并结合当前是否正在接收活跃 SSE 流式回复进行滞回判定。
+    pub fn on_health_result_with_activity(
+        &mut self,
+        healthy: bool,
+        streaming_active: bool,
+    ) -> HealthTransition {
+        if healthy {
+            self.consecutive_failures = 0;
+            let prev = self.online;
+            self.online = true;
+            if !prev {
                 let cold_start = !self.ever_online;
                 self.ever_online = true;
                 self.auto_refresh_count += 1;
                 HealthTransition::BecameOnline { cold_start }
-            }
-            (true, false) => HealthTransition::BecameOffline,
-            (true, true) => {
+            } else {
                 self.ever_online = true;
                 HealthTransition::StillOnline
             }
-            (false, false) => HealthTransition::StillOffline,
+        } else if !self.online {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            HealthTransition::StillOffline
+        } else if streaming_active {
+            // 活跃 SSE 流正在接收来自 Core 的实时回复，抑制瞬态探活抖动导致的闪红误报
+            HealthTransition::StillOnline
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures >= OFFLINE_FAILURE_THRESHOLD {
+                self.online = false;
+                HealthTransition::BecameOffline
+            } else {
+                HealthTransition::StillOnline
+            }
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_online(&self) -> bool {
         self.online
+    }
+
+    #[allow(dead_code)]
+    pub fn consecutive_failures(&self) -> u8 {
+        self.consecutive_failures
     }
 
     #[allow(dead_code)]
@@ -115,6 +161,7 @@ mod tests {
             HealthTransition::BecameOnline { cold_start: true }
         );
         assert!(tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 0);
         assert_eq!(tracker.poll_interval(), STEADY_ONLINE_POLL_INTERVAL);
         assert_eq!(tracker.auto_refresh_count(), 1);
         assert_eq!(
@@ -130,7 +177,40 @@ mod tests {
     }
 
     #[test]
-    fn attached_online_then_disconnect_and_reconnect_triggers_recovery() {
+    fn single_and_double_jitter_do_not_drop_offline_and_success_resets_counter() {
+        let mut tracker = CoreRecoveryTracker::new(true);
+        assert!(tracker.is_online());
+
+        // 第 1 次失败：不掉线、不切快速轮询
+        assert_eq!(
+            tracker.on_health_result(false),
+            HealthTransition::StillOnline
+        );
+        assert!(tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 1);
+        assert_eq!(tracker.poll_interval(), STEADY_ONLINE_POLL_INTERVAL);
+
+        // 第 2 次连续失败：仍不掉线
+        assert_eq!(
+            tracker.on_health_result(false),
+            HealthTransition::StillOnline
+        );
+        assert!(tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 2);
+        assert_eq!(tracker.poll_interval(), STEADY_ONLINE_POLL_INTERVAL);
+
+        // 随后一次探针成功：归零失败计数，且不触发虚假的 BecameOnline 全量页面重刷
+        assert_eq!(
+            tracker.on_health_result(true),
+            HealthTransition::StillOnline
+        );
+        assert!(tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 0);
+        assert_eq!(tracker.auto_refresh_count(), 0);
+    }
+
+    #[test]
+    fn attached_online_requires_three_consecutive_failures_to_go_offline_and_recover() {
         let mut tracker = CoreRecoveryTracker::new(true);
         assert!(tracker.is_online());
         assert_eq!(tracker.poll_interval(), STEADY_ONLINE_POLL_INTERVAL);
@@ -143,9 +223,21 @@ mod tests {
 
         assert_eq!(
             tracker.on_health_result(false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_result(false),
+            HealthTransition::StillOnline
+        );
+        assert!(tracker.is_online());
+
+        // 连续第 3 次失败才判定真正离线
+        assert_eq!(
+            tracker.on_health_result(false),
             HealthTransition::BecameOffline
         );
         assert!(!tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 3);
         assert_eq!(tracker.poll_interval(), COLD_START_POLL_INTERVAL);
 
         assert_eq!(
@@ -153,11 +245,57 @@ mod tests {
             HealthTransition::BecameOnline { cold_start: false }
         );
         assert!(tracker.is_online());
+        assert_eq!(tracker.consecutive_failures(), 0);
         assert_eq!(tracker.poll_interval(), STEADY_ONLINE_POLL_INTERVAL);
         assert_eq!(tracker.auto_refresh_count(), 1);
         assert_eq!(
             reconnect_toast_text(false),
             "Core 连接已恢复，已自动刷新当前页面"
         );
+    }
+
+    #[test]
+    fn active_sse_streaming_suppresses_false_offline_and_resets_failures() {
+        let mut tracker = CoreRecoveryTracker::new(true);
+
+        // 先发生两次普通失败
+        assert_eq!(
+            tracker.on_health_result_with_activity(false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_result_with_activity(false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(tracker.consecutive_failures(), 2);
+
+        // 收到活跃 SSE chunk：失败计数归零
+        tracker.on_active_stream_activity();
+        assert_eq!(tracker.consecutive_failures(), 0);
+
+        // 流式活跃期间连续多次探活超时，均抑制掉线误报
+        for _ in 0..5 {
+            assert_eq!(
+                tracker.on_health_result_with_activity(false, true),
+                HealthTransition::StillOnline
+            );
+            assert!(tracker.is_online());
+            assert_eq!(tracker.consecutive_failures(), 0);
+        }
+
+        // 流结束后若真正断连，仍需满 3 次连续失败才掉线
+        assert_eq!(
+            tracker.on_health_result_with_activity(false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_result_with_activity(false, false),
+            HealthTransition::StillOnline
+        );
+        assert_eq!(
+            tracker.on_health_result_with_activity(false, false),
+            HealthTransition::BecameOffline
+        );
+        assert!(!tracker.is_online());
     }
 }

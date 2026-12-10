@@ -1061,6 +1061,9 @@ function findSafeCutIndex(activeFrames, targetCut, minTail) {
  * @param {boolean} [opts.force=false]
  * @param {boolean} [opts.dryRun=false]
  */
+export const DEFAULT_MIN_COMPACT_TOKENS = 2000;
+export const DEFAULT_MIN_SAVED_TOKENS = 1000;
+
 function planNativeCompaction({
   store,
   sessionId,
@@ -1070,6 +1073,9 @@ function planNativeCompaction({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
 } = {}) {
   const sid = String(sessionId || '').trim();
   if (!store || !sid) {
@@ -1139,6 +1145,37 @@ function planNativeCompaction({
 
   const toCompact = active.slice(0, cut);
   const tailKept = active.slice(cut);
+  const toCompactTokens = toCompact.reduce((acc, f) => acc + frameTokens(f), 0);
+  const normReason = String(reason || 'manual');
+  const autoGuard = !force && !dryRun && normReason === 'watermark';
+  const bTok = Number(budgetTokens);
+  const hasTinyBudget = Number.isFinite(bTok) && bTok > 0 && bTok < 16000;
+  const defaultMinCompact = hasTinyBudget ? Math.min(DEFAULT_MIN_COMPACT_TOKENS, Math.floor(bTok * 0.30)) : DEFAULT_MIN_COMPACT_TOKENS;
+  const defaultMinSaved = hasTinyBudget ? Math.min(DEFAULT_MIN_SAVED_TOKENS, Math.floor(bTok * 0.15)) : DEFAULT_MIN_SAVED_TOKENS;
+  const effMinCompactTokens = Number.isFinite(Number(minCompactTokens))
+    ? Math.max(0, Math.floor(Number(minCompactTokens)))
+    : (autoGuard ? defaultMinCompact : 0);
+  const effMinSavedTokens = Number.isFinite(Number(minSavedTokens))
+    ? Math.max(0, Math.floor(Number(minSavedTokens)))
+    : (autoGuard ? defaultMinSaved : 0);
+
+  if (!force && !dryRun && effMinCompactTokens > 0 && toCompactTokens < effMinCompactTokens) {
+    return {
+      done: true,
+      result: {
+        ok: true,
+        compacted: false,
+        dryRun: false,
+        sessionId: sid,
+        reason: normReason,
+        skippedReason: 'low-savings',
+        activeFrames: totalActive,
+        keepTailFrames: keepTail,
+        toCompactTokens,
+        savedTokens: 0,
+      },
+    };
+  }
 
   const firstFrame = toCompact[0];
   const lastFrame = toCompact[toCompact.length - 1];
@@ -1159,13 +1196,16 @@ function planNativeCompaction({
     active,
     toCompact,
     tailKept,
+    toCompactTokens,
     coveredFromSeq,
     coveredToSeq,
     tailStartSeq,
     beforeTokens: active.reduce((acc, f) => acc + frameTokens(f), 0),
     tailTokens: tailKept.reduce((acc, f) => acc + frameTokens(f), 0),
-    reason: String(reason || 'manual'),
+    reason: normReason,
+    force: Boolean(force),
     dryRun: Boolean(dryRun),
+    minSavedTokens: effMinSavedTokens,
   };
 }
 
@@ -1208,6 +1248,24 @@ function commitNativeCompaction(store, plan, { summaryText, timelineState, worki
       telemetry,
       preview: summaryText.slice(0, 1600),
       fullText: summaryText,
+    };
+  }
+
+  if (!plan.dryRun && !plan.force && Number(plan.minSavedTokens) > 0 && savedTokens < Number(plan.minSavedTokens)) {
+    return {
+      ok: true,
+      compacted: false,
+      dryRun: false,
+      sessionId: plan.sid,
+      reason: plan.reason,
+      skippedReason: 'low-savings',
+      format: CHECKPOINT_TIMELINE_FORMAT,
+      beforeTokens: plan.beforeTokens,
+      afterTokens,
+      savedTokens,
+      toCompactTokens: plan.toCompactTokens,
+      ptr,
+      telemetry,
     };
   }
 
@@ -1288,9 +1346,12 @@ export function compactNativeSession({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -1334,12 +1395,15 @@ export async function compactNativeSessionAsync({
   maxFrames = 400,
   force = false,
   dryRun = false,
+  budgetTokens = undefined,
+  minCompactTokens = undefined,
+  minSavedTokens = undefined,
   llm = null,
   cachedMessages = null,
   callOpts = {},
   checkpointOpts = {},
 } = {}) {
-  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun });
+  const plan = planNativeCompaction({ store, sessionId, reason, keepTailFrames, ratio, maxFrames, force, dryRun, budgetTokens, minCompactTokens, minSavedTokens });
   if (plan.done) return plan.result;
 
   const now = new Date();
@@ -2033,14 +2097,18 @@ export function prepareHarnessContext({
   let compacted = null;
 
   // 水位线超限自动触发整段检查点压缩（切换新 epoch，不破坏原帧，只追加 summary + event）
+  // 护栏：仅当历史帧体量足够大（>= max(4000, 15% 预算)）才触发，绝不因固定系统提示词占高比例而空压历史
   const activeCount = pass.win.frames.length;
   const tailKeep = Math.max(2, Math.floor(Number(keepTailFrames) || DEFAULT_CONTEXT_MANAGER_OPTS.keepTailFrames));
+  const historyTokens = Number(pass.assembled?.slotTokens?.history || 0) + Number(pass.assembled?.slotTokens?.input || 0);
+  const minHistoryForAutoCompact = Math.min(Math.floor(budget * 0.45), Math.max(4000, Math.floor(budget * 0.15)));
   if (
     autoCompact
     && !readonly
     && store
     && sid
     && pass.assembled.watermarkRatio >= watermark
+    && historyTokens >= minHistoryForAutoCompact
     && activeCount > tailKeep
   ) {
     const cRes = compactNativeSession({
@@ -2050,6 +2118,7 @@ export function prepareHarnessContext({
       keepTailFrames: tailKeep,
       ratio: compactRatio,
       maxFrames: Math.max(fetchLimit, 400),
+      budgetTokens: budget,
       checkpointOpts,
     });
     if (cRes && cRes.ok && cRes.compacted) {

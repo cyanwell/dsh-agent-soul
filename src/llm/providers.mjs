@@ -583,7 +583,7 @@ export function resolveStaticModelInfo(providerId, modelId) {
     id: mKey,
     name: deepSeekV4Name || mKey || 'custom-model',
     contextWindow: DEFAULT_CONTEXT_WINDOW_FALLBACK,
-    contextWindowSource: 'default',
+    contextWindowSource: isDeepSeekV4 ? 'preset' : 'default',
     maxTokens: isDeepSeekV4 ? 32768 : 4096,
     inputModalities: visionGuess,
     reasoning: isDeepSeekV4 ? { efforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' } : null,
@@ -644,7 +644,7 @@ export function listSelectableModels(config = {}, opts = {}) {
         modelOverrides[parsed.id] = { ...(modelOverrides[parsed.id] || {}), ...parsed };
       }
     };
-    if (spec && spec.model) pushModel(spec.model);
+    if (spec && (spec.model || spec.defaultModel)) pushModel(spec.model || spec.defaultModel);
     if (spec && Array.isArray(spec.models)) spec.models.forEach(pushModel);
     if (spec && spec.modelOverrides && typeof spec.modelOverrides === 'object' && !Array.isArray(spec.modelOverrides)) {
       for (const [mid, ov] of Object.entries(spec.modelOverrides)) {
@@ -663,7 +663,7 @@ export function listSelectableModels(config = {}, opts = {}) {
       configured,
       models: modelIds,
       modelOverrides,
-      defaultModel: String((spec && spec.model) || modelIds[0] || ''),
+      defaultModel: String((spec && (spec.model || spec.defaultModel)) || modelIds[0] || ''),
     });
   };
 

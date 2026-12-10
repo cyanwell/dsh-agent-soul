@@ -18,7 +18,7 @@ use egui::{
     Margin, Order, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 供零豆腐块自检审计的设置与向导工作台固定中文标签（严禁易乱码 Unicode / Emoji）
 #[allow(dead_code)]
@@ -897,6 +897,10 @@ pub struct SettingsPanelState {
     // Wave 2 · Track 3：逐模型精细能力覆写与草稿直探状态
     pub model_profile_drafts: BTreeMap<String, ModelProfileEditorDraft>,
     pub probed_model_profiles: BTreeMap<String, ProviderModelProfile>,
+    /// 被用户点击「恢复默认」显式清除自定义覆写的模型 ID（保存时对应 key 传 JSON `null`）。
+    pub cleared_model_overrides: BTreeSet<String>,
+    pub model_profile_search: String,
+    pub model_profiles_expanded_all: bool,
     pub expanded_model_config: Option<String>,
     pub model_config_springs: crate::ui_motion::SpringPool,
     pub draft_probe_busy: bool,
@@ -1023,6 +1027,9 @@ impl Default for SettingsPanelState {
             sync_error: None,
             model_profile_drafts: BTreeMap::new(),
             probed_model_profiles: BTreeMap::new(),
+            cleared_model_overrides: BTreeSet::new(),
+            model_profile_search: String::new(),
+            model_profiles_expanded_all: false,
             expanded_model_config: None,
             model_config_springs: crate::ui_motion::SpringPool::default(),
             draft_probe_busy: false,
@@ -1413,6 +1420,7 @@ impl SettingsPanelState {
                                 .unwrap_or("保存快捷模型清单失败");
                             return Some((format!("保存模型清单失败: {msg}"), false));
                         }
+                        self.cleared_model_overrides.clear();
                         Some(("已保存逐模型能力配置并热生效".to_string(), true))
                     }
                     Err(e) => Some((format!("保存模型清单失败: {e}"), false)),
@@ -1989,6 +1997,9 @@ impl SettingsPanelState {
         }
         self.managed_models = ordered;
         self.model_profile_drafts.clear();
+        self.cleared_model_overrides.clear();
+        self.model_profile_search.clear();
+        self.model_profiles_expanded_all = false;
         for prof in &p.model_profiles {
             let clean = prof.id.trim();
             if is_clean_model_id(clean) {
@@ -2009,6 +2020,44 @@ impl SettingsPanelState {
         }
     }
 
+    /// 将指定模型草稿恢复为上游探测或默认能力预设，并标记为“显式清除覆写”（保存时传 JSON `null`）。
+    pub(crate) fn reset_model_profile_to_default(&mut self, mid: &str) {
+        let mut base_draft = if let Some(probed) = self.probed_model_profiles.get(mid) {
+            ModelProfileEditorDraft::from_profile(probed)
+        } else {
+            ModelProfileEditorDraft::fallback_for_id(mid)
+        };
+        base_draft.has_custom_override = false;
+        self.model_profile_drafts
+            .insert(mid.to_string(), base_draft);
+        self.cleared_model_overrides.insert(mid.to_string());
+    }
+
+    /// 构造 `POST /api/llm/provider-models` 的 `modelOverrides` 载荷：
+    /// - 仅对 `has_custom_override == true` 的模型提交结构化覆写，绝不把未编辑模型固化为永久覆写；
+    /// - 对点击过「恢复默认」显式清除覆写的模型，对应 key 传 JSON `null` 与后端合并协议对齐。
+    pub(crate) fn build_structured_model_overrides(&self, model_ids: &[String]) -> Map<String, Value> {
+        let mut overrides = Map::new();
+        for mid in model_ids {
+            if self.cleared_model_overrides.contains(mid) {
+                overrides.insert(mid.clone(), Value::Null);
+                continue;
+            }
+            if let Some(draft) = self.model_profile_drafts.get(mid) {
+                if draft.has_custom_override {
+                    let p = draft.to_payload();
+                    if let Ok(v) = serde_json::to_value(&p) {
+                        overrides.insert(mid.clone(), v);
+                    }
+                }
+            }
+        }
+        for cleared_id in &self.cleared_model_overrides {
+            overrides.entry(cleared_id.clone()).or_insert(Value::Null);
+        }
+        overrides
+    }
+
     /// 构造并提交结构化逐模型能力配置（`POST /api/llm/provider-models`，热生效）。
     pub(crate) fn save_structured_provider_models(&mut self, api: &ApiHub) {
         let provider = self.selected_provider.trim().to_string();
@@ -2026,18 +2075,7 @@ impl SettingsPanelState {
         if is_clean_model_id(cur_model) && !model_ids.iter().any(|x| x == cur_model) {
             model_ids.insert(0, cur_model.to_string());
         }
-        let mut overrides = Map::new();
-        for mid in &model_ids {
-            let draft = self
-                .model_profile_drafts
-                .get(mid)
-                .cloned()
-                .unwrap_or_else(|| ModelProfileEditorDraft::fallback_for_id(mid));
-            let p = draft.to_payload();
-            if let Ok(v) = serde_json::to_value(&p) {
-                overrides.insert(mid.clone(), v);
-            }
-        }
+        let overrides = self.build_structured_model_overrides(&model_ids);
         self.managed_models = model_ids.clone();
         self.saving_model_profiles = true;
         api.save_provider_models_structured(provider, model_ids, overrides);
@@ -4255,15 +4293,66 @@ fn render_provider_model_profiles_editor(
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new("点击任意模型旁的「配置」可展开编辑多模态视觉、上下文窗口、最大输出与思考强度挡位。")
+        RichText::new("点击任意模型旁的「配置」可展开编辑多模态视觉、上下文窗口、最大输出与思考强度挡位（仅已编辑模型会落盘覆写）。")
             .size(crate::theme::scaled_px(type_scale::MICRO))
             .color(tp.text_muted),
     );
     ui.add_space(6.0);
 
+    // 模型搜索过滤栏（解除 24 条静默截断，支持即时检索与展开全部）
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        Frame::NONE
+            .fill(tp.bg_input)
+            .stroke(Stroke::new(1.0_f32, tp.border_glass))
+            .corner_radius(tp.badge_radius())
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.model_profile_search)
+                        .frame(false)
+                        .hint_text("搜索模型 ID（例如 claude / gemini / deepseek）")
+                        .desired_width(240.0),
+                );
+            });
+        if !state.model_profile_search.trim().is_empty()
+            && mini_chip(ui, "清空筛选", false, tp.text_secondary).clicked()
+        {
+            state.model_profile_search.clear();
+        }
+    });
+    ui.add_space(6.0);
+
+    let search_q = state.model_profile_search.trim().to_ascii_lowercase();
+    let filtered_models: Vec<String> = if search_q.is_empty() {
+        visible_models
+    } else {
+        visible_models
+            .into_iter()
+            .filter(|m| m.to_ascii_lowercase().contains(&search_q))
+            .collect()
+    };
+
+    if filtered_models.is_empty() {
+        ui.label(
+            RichText::new("没有匹配当前关键词的模型，请调整搜索条件或点击「清空筛选」。")
+                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                .color(tp.text_muted),
+        );
+        return;
+    }
+
+    const COLLAPSED_MODEL_LIMIT: usize = 24;
+    let total_filtered = filtered_models.len();
+    let display_limit = if state.model_profiles_expanded_all || total_filtered <= COLLAPSED_MODEL_LIMIT {
+        total_filtered
+    } else {
+        COLLAPSED_MODEL_LIMIT
+    };
+
     let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.001, 0.05);
 
-    for mid in visible_models.iter().take(24) {
+    for mid in filtered_models.iter().take(display_limit) {
         ui.push_id(mid, |ui| {
             state
                 .model_profile_drafts
@@ -4382,6 +4471,7 @@ fn render_provider_model_profiles_editor(
 
                         let mut reset_to_default = false;
                         let mut save_now = false;
+                        let mut edited_custom = false;
 
                         if let Some(draft) = state.model_profile_drafts.get_mut(mid) {
                             // 1) 多模态图片识别开关
@@ -4395,6 +4485,7 @@ fn render_provider_model_profiles_editor(
                                 .changed()
                                 {
                                     draft.has_custom_override = true;
+                                    edited_custom = true;
                                 }
                                 ui.label(
                                     RichText::new(if draft.supports_vision {
@@ -4425,6 +4516,7 @@ fn render_provider_model_profiles_editor(
                                         draft.context_window_text = val.to_string();
                                         draft.context_window_source = "user".to_string();
                                         draft.has_custom_override = true;
+                                        edited_custom = true;
                                     }
                                 }
                                 Frame::NONE
@@ -4446,6 +4538,7 @@ fn render_provider_model_profiles_editor(
                                         {
                                             draft.context_window_source = "user".to_string();
                                             draft.has_custom_override = true;
+                                            edited_custom = true;
                                         }
                                     });
                                 let src_zh = match draft.context_window_source.as_str() {
@@ -4475,6 +4568,7 @@ fn render_provider_model_profiles_editor(
                                     if mini_chip(ui, lbl, active, tp.accent_primary).clicked() {
                                         draft.max_tokens_text = val.to_string();
                                         draft.has_custom_override = true;
+                                        edited_custom = true;
                                     }
                                 }
                                 Frame::NONE
@@ -4495,6 +4589,7 @@ fn render_provider_model_profiles_editor(
                                             .changed()
                                         {
                                             draft.has_custom_override = true;
+                                            edited_custom = true;
                                         }
                                     });
                             });
@@ -4511,6 +4606,7 @@ fn render_provider_model_profiles_editor(
                                 .changed()
                                 {
                                     draft.has_custom_override = true;
+                                    edited_custom = true;
                                     if draft.supports_reasoning && draft.reasoning_efforts.is_empty()
                                     {
                                         draft.reasoning_efforts =
@@ -4530,6 +4626,7 @@ fn render_provider_model_profiles_editor(
                                 .changed()
                                 {
                                     draft.has_custom_override = true;
+                                    edited_custom = true;
                                 }
                             });
 
@@ -4551,6 +4648,7 @@ fn render_provider_model_profiles_editor(
                                                 draft.reasoning_efforts.push(eff.to_string());
                                             }
                                             draft.has_custom_override = true;
+                                            edited_custom = true;
                                         }
                                     }
                                 });
@@ -4580,6 +4678,7 @@ fn render_provider_model_profiles_editor(
                                         if mini_chip(ui, eff, is_def, tp.accent_primary).clicked() {
                                             draft.default_reasoning_effort = eff.clone();
                                             draft.has_custom_override = true;
+                                            edited_custom = true;
                                         }
                                     }
                                 });
@@ -4616,14 +4715,11 @@ fn render_provider_model_profiles_editor(
                             });
                         }
 
+                        if edited_custom {
+                            state.cleared_model_overrides.remove(mid);
+                        }
                         if reset_to_default {
-                            let base_draft =
-                                if let Some(probed) = state.probed_model_profiles.get(mid) {
-                                    ModelProfileEditorDraft::from_profile(probed)
-                                } else {
-                                    ModelProfileEditorDraft::fallback_for_id(mid)
-                                };
-                            state.model_profile_drafts.insert(mid.clone(), base_draft);
+                            state.reset_model_profile_to_default(mid);
                         }
                         if save_now {
                             state.save_structured_provider_models(api);
@@ -4631,6 +4727,38 @@ fn render_provider_model_profiles_editor(
                     }
                 });
             ui.add_space(5.0);
+        });
+    }
+
+    if total_filtered > COLLAPSED_MODEL_LIMIT {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let toggle_label = if state.model_profiles_expanded_all {
+                format!("收起列表 (仅显示前 {COLLAPSED_MODEL_LIMIT} 个)")
+            } else {
+                format!("展开全部 (共 {total_filtered} 个模型)")
+            };
+            if action_pill_button(
+                ui,
+                None,
+                &toggle_label,
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.model_profiles_expanded_all = !state.model_profiles_expanded_all;
+            }
+            if !state.model_profiles_expanded_all {
+                ui.label(
+                    RichText::new(format!(
+                        "当前已展示 {display_limit} / {total_filtered} 个模型，也可使用上方搜索框快速定位"
+                    ))
+                    .size(crate::theme::scaled_px(type_scale::MICRO))
+                    .color(tp.text_muted),
+                );
+            }
         });
     }
 
@@ -8129,5 +8257,78 @@ mod settings_p0_tests {
         };
         mech.hydrate_from_config(&view_null);
         assert!(mech.autonomy_quiet_hours.is_empty());
+    }
+
+    #[test]
+    fn test_p1_model_override_selective_submit_and_explicit_null_clear() {
+        let mut st = SettingsPanelState::default();
+        st.hydrate_provider_model_profiles(&LlmProviderInfo {
+            id: "relay".to_string(),
+            default_model: "m-untouched".to_string(),
+            models: vec![
+                "m-untouched".to_string(),
+                "m-edited".to_string(),
+                "m-reset".to_string(),
+            ],
+            model_profiles: vec![
+                ProviderModelProfile {
+                    id: "m-reset".to_string(),
+                    has_custom_override: true,
+                    context_window: 262_144,
+                    max_tokens: 16_384,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        // 仅编辑 m-edited
+        if let Some(d) = st.model_profile_drafts.get_mut("m-edited") {
+            d.supports_vision = true;
+            d.has_custom_override = true;
+        }
+        // 点击「恢复默认」清除 m-reset 的自定义覆写
+        st.reset_model_profile_to_default("m-reset");
+        assert!(
+            !st.model_profile_drafts["m-reset"].has_custom_override,
+            "reset to default must clear has_custom_override"
+        );
+        assert!(st.cleared_model_overrides.contains("m-reset"));
+
+        let ids = vec![
+            "m-untouched".to_string(),
+            "m-edited".to_string(),
+            "m-reset".to_string(),
+        ];
+        let overrides = st.build_structured_model_overrides(&ids);
+        // 1) 未编辑模型绝不固化进 overrides
+        assert!(
+            !overrides.contains_key("m-untouched"),
+            "untouched model must NOT be persisted as custom override"
+        );
+        // 2) 已编辑模型完整提交对象
+        assert!(
+            overrides
+                .get("m-edited")
+                .and_then(|v| v.get("supportsVision"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        );
+        // 3) 恢复默认的模型显式传 JSON null
+        assert_eq!(overrides.get("m-reset"), Some(&Value::Null));
+
+        // 4) 超过 24 条模型时支持过滤与展开全部（无静默截断）
+        st.managed_models = (0..32).map(|i| format!("model-{i:02}")).collect();
+        st.model_profile_search = "model-31".to_string();
+        assert_eq!(
+            st.managed_models
+                .iter()
+                .filter(|m| m.contains(&st.model_profile_search))
+                .count(),
+            1
+        );
+        st.model_profile_search.clear();
+        st.model_profiles_expanded_all = true;
+        assert_eq!(st.managed_models.len(), 32);
     }
 }

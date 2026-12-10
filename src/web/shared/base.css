@@ -56,7 +56,7 @@ body::before {
     var(--bg-scrim, radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%)),
     var(--bg-art-global, var(--bg-art-nebula, url('/assets/bg-nebula-ink.jpg')));
   background-size: cover;
-  background-position: center center;
+  background-position: var(--bg-art-pos, center center);
   background-repeat: no-repeat;
   opacity: var(--bg-art-opacity, 0.76);
   transform: translateZ(0);

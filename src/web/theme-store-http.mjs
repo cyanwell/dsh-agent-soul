@@ -391,6 +391,35 @@ function isSafeSingleAssetFilename(name) {
   return ALLOWED_IMAGE_EXTS.has(path.extname(name).toLowerCase());
 }
 
+function isSafeExternalAssetFilename(name) {
+  if (typeof name !== 'string') return false;
+  const s = name.trim();
+  if (!s || s.length > 160 || s.includes('..') || s.includes('/') || s.includes('\\') || /[\0\s]/.test(s)) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s)) return false;
+  if (isWindowsUnsafeName(s)) return false;
+  const ext = path.extname(s).toLowerCase();
+  return ext === '.zip' || ALLOWED_IMAGE_EXTS.has(ext);
+}
+
+function deriveReleaseDownloadUrl(assetSpec) {
+  const rawFn = typeof assetSpec?.filename === 'string' ? assetSpec.filename.trim() : '';
+  if (!rawFn || !isSafeExternalAssetFilename(rawFn)) return '';
+  const releaseTag = (typeof assetSpec?.releaseTag === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(assetSpec.releaseTag.trim()))
+    ? assetSpec.releaseTag.trim()
+    : '';
+  return releaseTag
+    ? `https://github.com/${DEFAULT_STORE_REPO}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(rawFn)}`
+    : `https://github.com/${DEFAULT_STORE_REPO}/releases/latest/download/${encodeURIComponent(rawFn)}`;
+}
+
+function findCachedStoreTheme(dataDir, themeId) {
+  if (!dataDir || !themeId) return null;
+  const cached = safeReadJson(storeCachePath(dataDir));
+  if (!cached || !Array.isArray(cached.themes)) return null;
+  const hit = cached.themes.find((t) => isPlainObject(t) && String(t.id || '').trim() === themeId);
+  return hit || null;
+}
+
 // ── 防 Zip Slip 原生安全 ZIP 解压器 ─────────────────────────────────────────
 
 function findZipEocd(buf) {
@@ -954,9 +983,13 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     }
 
     const baseRawDir = registryUrl.replace(/\/registry\.json(?:\?.*)?$/i, '');
+    const cachedStoreItem = findCachedStoreTheme(dataDir, id);
+    const cachedManifestUrl = (cachedStoreItem && typeof cachedStoreItem.manifestUrl === 'string' && isAllowedThemeStoreUrl(cachedStoreItem.manifestUrl.trim(), extraAllowedHosts))
+      ? cachedStoreItem.manifestUrl.trim()
+      : '';
     const targetManifestUrl = hasExplicitManifestUrl
       ? body.manifestUrl.trim()
-      : `${baseRawDir}/${encodeURIComponent(id)}/manifest.json`;
+      : (cachedManifestUrl || `${baseRawDir}/${encodeURIComponent(id)}/manifest.json`);
 
     let manifestBuf = null;
     let sourceMode = 'remote';
@@ -979,6 +1012,10 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
         if (!hasExplicitManifestUrl && fs.existsSync(localManifestPath)) {
           manifestBuf = fs.readFileSync(localManifestPath);
           sourceMode = 'local-fallback';
+        } else if (cachedStoreItem && isPlainObject(cachedStoreItem.manifest) && !hasDangerousKey(cachedStoreItem.manifest)) {
+          // 目录缓存命中有效内联 manifest 时的安全兜底（后续仍完整执行全部 schema/CSS/WCAG/隐私/文件名门禁）
+          manifestBuf = Buffer.from(JSON.stringify(cachedStoreItem.manifest), 'utf8');
+          sourceMode = 'cache-fallback';
         } else {
           sendJson(res, err.statusCode || 502, {
             ok: false,
@@ -1267,9 +1304,24 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       });
       return true;
     }
-    const downloadUrl = (typeof assetSpec.url === 'string' && assetSpec.url.trim())
-      ? assetSpec.url.trim()
-      : (typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '');
+    const specUrl = (typeof assetSpec.url === 'string' && assetSpec.url.trim()) ? assetSpec.url.trim() : '';
+    const bodyUrl = (typeof body.downloadUrl === 'string' && body.downloadUrl.trim()) ? body.downloadUrl.trim() : '';
+    let downloadUrl = specUrl;
+    let urlSource = specUrl ? 'manifest' : '';
+    if (!downloadUrl && bodyUrl && isAllowedThemeStoreUrl(bodyUrl, extraAllowedHosts)) {
+      downloadUrl = bodyUrl;
+      urlSource = 'request';
+    }
+    if (!downloadUrl) {
+      const derived = deriveReleaseDownloadUrl(assetSpec);
+      if (derived && isAllowedThemeStoreUrl(derived, extraAllowedHosts)) {
+        downloadUrl = derived;
+        urlSource = 'derived-release';
+      } else if (bodyUrl) {
+        downloadUrl = bodyUrl;
+        urlSource = 'request';
+      }
+    }
     if (!downloadUrl) {
       sendJson(res, 400, {
         ok: false,
@@ -1344,6 +1396,8 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
           themeId,
           assetKey,
           mode: 'zip-extracted',
+          urlSource,
+          downloadUrl,
           bytesDownloaded: downloaded.buffer.length,
           sha256: actualSha256,
           sha256Verified: Boolean(expectedSha256),
@@ -1396,6 +1450,8 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       themeId,
       assetKey,
       mode: 'single-image',
+      urlSource,
+      downloadUrl,
       bytesDownloaded: downloaded.buffer.length,
       sha256: actualSha256,
       sha256Verified: Boolean(expectedSha256),

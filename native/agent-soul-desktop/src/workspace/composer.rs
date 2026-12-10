@@ -781,7 +781,12 @@ fn render_context_vitals_strip(
     actions: &mut Vec<ComposerAction>,
 ) {
     let ratio = (vitals.usage_ratio as f32).clamp(0.0, 1.0);
-    let pct = (ratio * 100.0).round() as u32;
+    let pct_raw = ratio * 100.0;
+    let pct = if vitals.estimated_tokens > 0 && pct_raw > 0.0 && pct_raw < 1.0 {
+        1u32
+    } else {
+        pct_raw.round().clamp(0.0, 100.0) as u32
+    };
     let level = vitals.level.trim().to_ascii_lowercase();
     let (bar_col, pulse_speed, level_zh) = match level.as_str() {
         "emergency" => (tp.semantic_err, 3.8_f32, "紧急"),

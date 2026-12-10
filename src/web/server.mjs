@@ -77,9 +77,9 @@ import {
   normalizeModelOverrideEntry,
   extractUpstreamModelProfile,
 } from '../llm/providers.mjs';
-import { resolveEffectiveContextWindow, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
+import { resolveEffectiveContextWindow, computeEffectiveContextBudget, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
 import { compactNativeSession } from '../agent/context-manager.mjs';
-import { frameTokens } from '../agent/context-budget.mjs';
+import { estimateTokens, frameTokens } from '../agent/context-budget.mjs';
 import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
@@ -565,7 +565,7 @@ const CFG_RESTART_WHY = {
   persona: '人格层在启动时把文件读进内存，预算也是那一刻的快照。',
   events: '调度器的 tick 间隔与两条规则在启动时定下。',
   organs: '换气阈值在会话第一次调用时读取；思考退化的四项是启动时 spread 进 DegradationTracker 的（index.mjs:216-219）—— 两组都是构造那一刻拍快照，已经在跑的检测器不回看配置，改了都要重启才生效。',
-  autonomy: '自主循环在启动时构造，配置被 spread 进实例。',
+  autonomy: '自主循环支持通过 Autonomy.reconfigure() 原地热重载（含开关启停、阈值、勿扰时段与每日预算），修改后即时生效，无需重启。',
   soul: '书房索引第一次用到时建好并常驻，不会自己重建。',
   server: '监听地址在 server.listen() 那一刻定死；SessionStore 也只在启动时拿一次数据目录。',
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
@@ -573,7 +573,7 @@ const CFG_RESTART_WHY = {
 };
 
 /** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，POST /api/config 落盘后同步热更新内存 config / llm）。 */
-const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm']);
+const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm', 'autonomy']);
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -624,7 +624,7 @@ const CFG_GROUPS = [
       { key: 'context.maxTokens', label: '历史预算上限（可选）', type: 'int', min: 2000, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
         note: '留空 = 自动按「有效模型窗口 × 预算比例 − 回复上限 − 安全余量」计算；填正整数则作为历史上下文预算硬上限。' },
       { key: 'context.budgetRatio', label: '窗口预算比例', type: 'float', min: 0.4, max: 0.95, step: 0.05, restart: false,
-        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.80）。' },
+        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.90）。' },
       { key: 'context.keepTailFrames', label: '尾部强制保留帧数', type: 'int', min: 2, max: 120, unit: 'frames', restart: false,
         note: '换气压缩时强制完整保留最近 N 帧原文（统一默认 12）。' },
       { key: 'context.compactWatermarkRatio', label: '自动压缩触发水位', type: 'float', min: 0.30, max: 0.95, step: 0.02, restart: false,
@@ -703,28 +703,28 @@ const CFG_GROUPS = [
   },
   {
     id: 'autonomy', name: '自主',
-    note: '人不在了，它自己动。★ 默认关着 —— 打开是一个明确的决定。',
+    note: '人不在了，它自己动。★ 默认关着 —— 打开是一个明确的决定（支持热生效）。',
     fields: [
-      { key: 'autonomy.enabled', label: '总开关', type: 'bool', restart: true,
+      { key: 'autonomy.enabled', label: '总开关', type: 'bool', restart: false,
         note: '关着时连手动触发也不许绕过 —— 这是老版立下的规矩，不因这次改界面而松。' },
-      { key: 'autonomy.idleThresholdMinutes', label: '静默多久算人不在', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: true,
+      { key: 'autonomy.idleThresholdMinutes', label: '静默多久算人不在', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: false,
         note: '宿主按 session 上报的最后活动距今多久算「人不在」。★ 拿不到宿主上报 = UNKNOWN = 不动（不再拿本机会话文件的 mtime 顶）。' },
-      { key: 'autonomy.warmupMinutes', label: '启动预热观察期', type: 'int', min: 0, max: 120, unit: 'minutes', restart: true,
+      { key: 'autonomy.warmupMinutes', label: '启动预热观察期', type: 'int', min: 0, max: 120, unit: 'minutes', restart: false,
         note: '进程刚启动后额外等待多少分钟再允许首次自主行动（默认 5 分钟）。' },
-      { key: 'autonomy.maxRunsPerDay', label: '每日预算', type: 'int', min: 0, max: 1000, unit: 'runs', restart: true,
+      { key: 'autonomy.maxRunsPerDay', label: '每日预算', type: 'int', min: 0, max: 1000, unit: 'runs', restart: false,
         note: '一天最多自己动几次。这是上限，不是目标。' },
-      { key: 'autonomy.quietHours', label: '安静时段', type: 'hours', allowNull: true, restart: true,
+      { key: 'autonomy.quietHours', label: '安静时段', type: 'hours', allowNull: true, restart: false,
         note: '这两个整点之间不动，例如 [2, 7]；留空 = 不设。' },
       // ★★ 2026-11-10 D 切片：字段名从 session 改成 targetSession，语义也换了 ——
       //   旧值**不自动迁移**（旧语义是「没有就新建 autonomy 容器」，那从来不是谁指定的目标）。
       // ★★★ 2026-11-11 语义修正（开发者：「自主默认下发 lead，lead 会话 id 会随交接变化，
       //   所以默认动态匹配」）：D 切片把「留空」读成了「不下发」，那是**把能力收窄**了。
-      { key: 'autonomy.targetSession', label: '自主下发给哪个会话', type: 'string', allowNull: true, restart: true,
+      { key: 'autonomy.targetSession', label: '自主下发给哪个会话', type: 'string', allowNull: true, restart: false,
         note: '★ 留空 = 跟随《墨》当前 lead（动态）；显式填写 = 固定覆盖（不请求心跳）；无法解析（心跳不可用 / 没主导 / 缺 id / 歧义）= 不下发。'
           + '绝不新建 autonomy 容器。填的话要填宿主回执里会回的那个会话 id（DSH 的 agent.id，通常带 session- 前缀，要逐字一致）。' },
-      { key: 'autonomy.pushToHost', label: '推给宿主', type: 'bool', restart: true,
+      { key: 'autonomy.pushToHost', label: '推给宿主', type: 'bool', restart: false,
         note: '关 = 连宿主都不投（现在也没有「自己跑」这条退路）。这是一个明确决定，不是故障。' },
-      { key: 'autonomy.hostMutationPolicy', label: '跨宿主安全边界', type: 'string', restart: true,
+      { key: 'autonomy.hostMutationPolicy', label: '跨宿主安全边界', type: 'string', restart: false,
         pattern: /^read-only-proposal$/, patternMessage: '安全红线已锁定为 read-only-proposal（禁止无人值守修改或重启外部宿主）',
         note: '硬安全边界：仅允许只读诊断与生成人工审批补丁提案，禁止无人值守自动改动外部宿主代码或重启外部宿主。' },
     ],
@@ -3193,10 +3193,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               if (next.llm.baseUrl && (explicitBaseUrl || (!providerSwitched && !prevEntry.baseUrl))) {
                 prevEntry.baseUrl = String(next.llm.baseUrl).trim();
               }
-              if (next.llm.model && (explicitModel || !providerSwitched || !prevEntry.defaultModel)) {
+              if (next.llm.model && (explicitModel || !providerSwitched || (!prevEntry.defaultModel && !prevEntry.model))) {
                 const m = String(next.llm.model).trim();
                 if (m && m.toLowerCase() !== '[object object]') {
                   prevEntry.defaultModel = m;
+                  prevEntry.model = m;
                   const curModels = Array.isArray(prevEntry.models) ? prevEntry.models : [];
                   const hasModel = curModels.some((item) => (
                     typeof item === 'string' ? item.trim() === m : (item && typeof item === 'object' && String(item.id || '').trim() === m)
@@ -3317,9 +3318,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           for (const k of hotRuntimeKeys) {
             setIn(config, k, clean[k]);
           }
+          const touchedAutonomyKeys = hotRuntimeKeys.filter((k) => k.startsWith('autonomy.'));
+          let autonomyHotOk = true;
+          if (touchedAutonomyKeys.length > 0 && autonomy && typeof autonomy.reconfigure === 'function') {
+            try {
+              autonomy.reconfigure(config.autonomy || {});
+            } catch {
+              autonomyHotOk = false;
+            }
+          }
           runtimeHotReloaded = true;
           for (const item of changed) {
             if (item.key && hotRuntimeKeys.includes(item.key)) {
+              if (item.key.startsWith('autonomy.') && !autonomyHotOk) continue;
               item.restart = false;
               item.hotReloaded = true;
             }
@@ -3408,21 +3419,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const parsedModels = normalizeProviderModels(body && body.models);
         if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
         const models = parsedModels.models;
-        const entries = parsedModels.entries;
-        const mergedOverrides = { ...(parsedModels.modelOverrides || {}) };
-        if (body && body.modelOverrides && typeof body.modelOverrides === 'object' && !Array.isArray(body.modelOverrides)) {
-          for (const [mid, ov] of Object.entries(body.modelOverrides)) {
-            if (!ov || typeof ov !== 'object') continue;
-            const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
-            if (norm && !norm.error && norm.id) {
-              const cleanObj = { ...norm };
-              delete cleanObj.hasCustomOverride;
-              mergedOverrides[norm.id] = cleanObj;
-              const idx = models.indexOf(norm.id);
-              if (idx >= 0) entries[idx] = cleanObj;
-            }
-          }
-        }
+        const modelSet = new Set(models);
+        const replaceOverrides = Boolean(body && body.replaceOverrides === true);
 
         return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
@@ -3436,14 +3434,73 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const prev = Object.prototype.hasOwnProperty.call(dict, providerId) && dict[providerId] && typeof dict[providerId] === 'object'
           ? dict[providerId]
           : {};
+
+        // ★ P0-2：除非 replaceOverrides === true，先继承 prev.modelOverrides 中仍在 models 列表里的已有覆写
+        const mergedOverrides = {};
+        if (!replaceOverrides) {
+          if (Array.isArray(prev.models)) {
+            for (const item of prev.models) {
+              if (!item || typeof item !== 'object') continue;
+              const norm = normalizeModelOverrideEntry(item, { maxIdLen: MAX_MODEL_ID_LEN });
+              if (norm && !norm.error && norm.id && modelSet.has(norm.id) && norm.hasCustomOverride) {
+                const cleanObj = { ...norm };
+                delete cleanObj.hasCustomOverride;
+                mergedOverrides[norm.id] = cleanObj;
+              }
+            }
+          }
+          if (prev.modelOverrides && typeof prev.modelOverrides === 'object' && !Array.isArray(prev.modelOverrides)) {
+            for (const [mid, ov] of Object.entries(prev.modelOverrides)) {
+              if (!ov || typeof ov !== 'object') continue;
+              const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
+              if (norm && !norm.error && norm.id && modelSet.has(norm.id)) {
+                const cleanObj = { ...norm };
+                delete cleanObj.hasCustomOverride;
+                mergedOverrides[norm.id] = cleanObj;
+              }
+            }
+          }
+        }
+        // 叠入本次 body.models 数组内携带的对象覆写
+        for (const [mid, ov] of Object.entries(parsedModels.modelOverrides || {})) {
+          if (!ov || typeof ov !== 'object') continue;
+          const cleanObj = { ...ov };
+          delete cleanObj.hasCustomOverride;
+          mergedOverrides[mid] = cleanObj;
+        }
+        // 按 key 合并 body.modelOverrides；若显式传 null 则删除该模型覆写（恢复默认）
+        if (body && body.modelOverrides && typeof body.modelOverrides === 'object' && !Array.isArray(body.modelOverrides)) {
+          for (const [mid, ov] of Object.entries(body.modelOverrides)) {
+            const cleanMid = String(mid || '').trim();
+            if (!cleanMid) continue;
+            if (ov === null) {
+              delete mergedOverrides[cleanMid];
+              continue;
+            }
+            if (typeof ov !== 'object' || Array.isArray(ov)) continue;
+            const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || cleanMid }, { maxIdLen: MAX_MODEL_ID_LEN });
+            if (norm && !norm.error && norm.id) {
+              const cleanObj = { ...norm };
+              delete cleanObj.hasCustomOverride;
+              mergedOverrides[norm.id] = cleanObj;
+            }
+          }
+        }
+        const entries = models.map((mid) => (
+          Object.prototype.hasOwnProperty.call(mergedOverrides, mid) ? mergedOverrides[mid] : mid
+        ));
+
         const isCurrentActive = String(next.llm.provider || '').trim() === providerId;
+        const resolvedDefaultModel = String(
+          prev.defaultModel || prev.model || (isCurrentActive && next.llm.model ? next.llm.model : '')
+        ).trim();
         dict[providerId] = {
           ...prev,
           provider: providerId,
           ...(isCurrentActive && !prev.protocol && next.llm.protocol ? { protocol: next.llm.protocol } : {}),
           ...(isCurrentActive && !prev.baseUrl && next.llm.baseUrl ? { baseUrl: next.llm.baseUrl } : {}),
           ...(isCurrentActive && !prev.apiKeyRef && next.llm.apiKeyRef ? { apiKeyRef: next.llm.apiKeyRef } : {}),
-          ...(isCurrentActive && !prev.defaultModel && next.llm.model ? { defaultModel: next.llm.model } : {}),
+          ...(resolvedDefaultModel ? { defaultModel: resolvedDefaultModel, model: resolvedDefaultModel } : {}),
           models: entries,
           modelOverrides: mergedOverrides,
           ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
@@ -3721,18 +3778,54 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (modelId.length > MAX_MODEL_ID_LEN || /[\r\n\0]/.test(modelId)) {
             return json(res, 400, { ok: false, error: '默认模型名格式不合法' });
           }
+          const prev = Object.prototype.hasOwnProperty.call(dict, id) && dict[id] && typeof dict[id] === 'object'
+            ? dict[id]
+            : null;
+          let modelsList = [];
           let modelsEntries = [];
           let modelOverridesMap = {};
           if (spec.models !== undefined) {
             const parsedModels = normalizeProviderModels(spec.models);
             if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
+            modelsList = parsedModels.models;
             modelsEntries = parsedModels.entries;
             modelOverridesMap = { ...(parsedModels.modelOverrides || {}) };
+          } else if (prev && Array.isArray(prev.models) && prev.models.length > 0) {
+            const parsedPrev = normalizeProviderModels(prev.models);
+            if (parsedPrev.ok) {
+              modelsList = parsedPrev.models;
+              modelsEntries = parsedPrev.entries;
+              modelOverridesMap = { ...(parsedPrev.modelOverrides || {}) };
+            }
           }
-          if (spec.modelOverrides && typeof spec.modelOverrides === 'object' && !Array.isArray(spec.modelOverrides)) {
+
+          const allowedModelIds = new Set(modelsList);
+          if (modelId) allowedModelIds.add(modelId);
+          // ★ P0-2：若 spec.modelOverrides 未显式传入，保留 prev.modelOverrides 中仍在模型列表内的条目
+          if (spec.modelOverrides === undefined) {
+            if (prev && prev.modelOverrides && typeof prev.modelOverrides === 'object' && !Array.isArray(prev.modelOverrides)) {
+              for (const [mid, ov] of Object.entries(prev.modelOverrides)) {
+                if (!ov || typeof ov !== 'object') continue;
+                const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
+                if (norm && !norm.error && norm.id && (allowedModelIds.size === 0 || allowedModelIds.has(norm.id))) {
+                  if (!Object.prototype.hasOwnProperty.call(modelOverridesMap, norm.id)) {
+                    const cleanObj = { ...norm };
+                    delete cleanObj.hasCustomOverride;
+                    modelOverridesMap[norm.id] = cleanObj;
+                  }
+                }
+              }
+            }
+          } else if (spec.modelOverrides && typeof spec.modelOverrides === 'object' && !Array.isArray(spec.modelOverrides)) {
             for (const [mid, ov] of Object.entries(spec.modelOverrides)) {
-              if (!ov || typeof ov !== 'object') continue;
-              const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
+              const cleanMid = String(mid || '').trim();
+              if (!cleanMid) continue;
+              if (ov === null) {
+                delete modelOverridesMap[cleanMid];
+                continue;
+              }
+              if (typeof ov !== 'object' || Array.isArray(ov)) continue;
+              const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || cleanMid }, { maxIdLen: MAX_MODEL_ID_LEN });
               if (norm && !norm.error && norm.id) {
                 const cleanObj = { ...norm };
                 delete cleanObj.hasCustomOverride;
@@ -3740,10 +3833,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
               }
             }
           }
-
-          const prev = Object.prototype.hasOwnProperty.call(dict, id) && dict[id] && typeof dict[id] === 'object'
-            ? dict[id]
-            : null;
+          if (modelsList.length > 0) {
+            modelsEntries = modelsList.map((mid) => (
+              Object.prototype.hasOwnProperty.call(modelOverridesMap, mid) ? modelOverridesMap[mid] : mid
+            ));
+          }
           const keyVal = String(spec.apiKey || '').trim();
           if (keyVal && (/\s/.test(keyVal) || keyVal.length > 512)) {
             return json(res, 400, { ok: false, error: 'API Key 不能包含空白字符且不超过 512 字符' });
@@ -3773,12 +3867,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           }
 
+          const finalModelId = modelId || String((prev && (prev.model || prev.defaultModel)) || '').trim();
           dict[id] = {
             provider: id,
             providerName: name,
             protocol,
             baseUrl: urlCheck.cleanBaseUrl,
-            ...(modelId ? { model: modelId } : {}),
+            ...(finalModelId ? { model: finalModelId, defaultModel: finalModelId } : {}),
             ...(modelsEntries.length ? { models: modelsEntries } : {}),
             ...(Object.keys(modelOverridesMap).length ? { modelOverrides: modelOverridesMap } : {}),
             ...keyFields,
@@ -3868,13 +3963,26 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const emergencyTh = Number.isFinite(Number(wmCfg.emergency)) ? Number(wmCfg.emergency) : 0.80;
         const compactTh = Number.isFinite(Number(ctxCfg.compactWatermarkRatio)) ? Number(ctxCfg.compactWatermarkRatio) : 0.72;
         const maxFrames = Number(ctxCfg.maxFrames) || 60;
-        const modelInfo = (llm && typeof llm.resolveModelInfo === 'function') ? llm.resolveModelInfo() : null;
-        const windowTokens = (modelInfo && Number(modelInfo.contextWindow) >= 2048 ? Number(modelInfo.contextWindow) : null)
-          || Number(ctxCfg.windowTokens)
-          || 1048576;
 
+        const winInfo = resolveEffectiveContextWindow({ config, llm });
+        const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+        const budgetCalc = computeEffectiveContextBudget({
+          contextWindow: winInfo.contextWindow,
+          maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
+          userMaxTokens: explicitCfgBudget,
+          budgetRatio: ctxCfg.budgetRatio,
+          safetyMargin: ctxCfg.safetyMargin,
+        });
+
+        let windowTokens = winInfo.contextWindow;
+        let budgetTokens = budgetCalc.budgetTokens;
+        let contextWindowSource = winInfo.contextWindowSource || 'default';
         let frameCount = 0;
+        let historyTokens = 0;
+        let systemPrefixTokens = 0;
         let estimatedTokens = 0;
+        let source = 'estimated';
+
         if (targetSid && store) {
           try {
             const frames = typeof store.readAll === 'function'
@@ -3888,21 +3996,62 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 if (frames[i] && frames[i].type === 'summary') { startIdx = i; break; }
               }
               for (let i = startIdx; i < frames.length; i++) {
-                estimatedTokens += frameTokens(frames[i]);
+                historyTokens += frameTokens(frames[i]);
               }
             }
           } catch { /* ignore */ }
         }
-        const usageRatio = windowTokens > 0 ? Number(Math.min(1.5, estimatedTokens / windowTokens).toFixed(4)) : 0;
+
+        // ★ 与 loop.mjs 保持 100% 同一把尺子：若当前会话有实时 __lastBudget，直接复用其真实校准值与有效预算
+        const liveBudget = (loop && loop.__lastBudget && targetSid && loop.__budgetSession === targetSid)
+          ? loop.__lastBudget
+          : null;
+        if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
+          source = 'live-budget';
+          windowTokens = Number(liveBudget.contextWindow) >= 2048 ? Number(liveBudget.contextWindow) : windowTokens;
+          budgetTokens = Number(liveBudget.budgetTokens);
+          contextWindowSource = liveBudget.contextWindowSource || contextWindowSource;
+          const cal = Number(liveBudget.calibratedTotalTokens);
+          const rawTot = Number(liveBudget.totalTokens);
+          estimatedTokens = Number.isFinite(cal) && cal > 0 ? Math.round(cal) : (Number.isFinite(rawTot) ? Math.round(rawTot) : historyTokens);
+          const liveKept = Number(liveBudget.keptTokens);
+          if (Number.isFinite(liveKept) && liveKept >= 0) {
+            historyTokens = Math.round(liveKept);
+            systemPrefixTokens = Math.max(0, estimatedTokens - historyTokens);
+          }
+        } else {
+          // 无实时 __lastBudget 时，估算系统前缀（systemPrompt + 工具 schema），与 loop.mjs 保持同一口径
+          try {
+            if (loop && typeof loop.systemPrompt === 'function' && targetSid) {
+              const sysText = loop.systemPrompt(targetSid, { tools });
+              if (sysText) systemPrefixTokens += estimateTokens(sysText);
+            }
+          } catch { /* ignore */ }
+          try {
+            const specs = tools && typeof tools.specs === 'function' ? tools.specs() : [];
+            if (Array.isArray(specs) && specs.length > 0) {
+              systemPrefixTokens += estimateTokens(JSON.stringify(specs));
+            }
+          } catch { /* ignore */ }
+          estimatedTokens = historyTokens + systemPrefixTokens;
+        }
+
+        const usageRatio = budgetTokens > 0
+          ? Number(Math.min(1.5, estimatedTokens / budgetTokens).toFixed(4))
+          : 0;
         const level = usageRatio >= emergencyTh ? 'emergency'
           : (usageRatio >= alertTh ? 'alert'
             : (usageRatio >= warnTh ? 'warn' : 'ok'));
         return json(res, 200, {
           ok: true,
           sessionId: targetSid || null,
-          model: (modelInfo && modelInfo.id) || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
-          contextWindowSource: (modelInfo && modelInfo.contextWindowSource) || 'default',
+          model: winInfo.modelId || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
+          contextWindowSource,
+          source,
           estimatedTokens,
+          historyTokens,
+          systemPrefixTokens,
+          budgetTokens,
           windowTokens,
           frameCount,
           maxFrames,

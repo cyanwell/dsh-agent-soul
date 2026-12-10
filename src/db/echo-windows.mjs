@@ -15,8 +15,33 @@
 //   给它们建窗口 = 烧 90% 算力产出几万份近乎相同的向量，还会淹没真实结果。
 
 import { createHash } from 'node:crypto';
+import {
+  openVectorsStoreForMetaDb,
+  ensureVectorsSchema,
+  upsertWindowVectors,
+  recordVectorsSourceGeneration,
+} from './vectors-store.mjs';
 
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+
+function withWindowVectorDb(metaDb, options, fn, { readOnly = false } = {}) {
+  const opts = options || {};
+  if (opts.vectorDb) {
+    if (!readOnly) ensureVectorsSchema(opts.vectorDb);
+    return fn(opts.vectorDb, true);
+  }
+  if (opts.preferMetaOnly !== true) {
+    const extStore = openVectorsStoreForMetaDb(metaDb, { readOnly });
+    if (extStore) {
+      try {
+        return fn(extStore.db, true);
+      } finally {
+        extStore.close();
+      }
+    }
+  }
+  return fn(metaDb, false);
+}
 
 /** 换行符。用常量而不是字面反斜杠 —— 见下面切句那一处的说明。 */
 const NL = String.fromCharCode(10);
@@ -62,30 +87,32 @@ export function injectedSqlWhere(col = 'text') {
 }
 
 // Completion helper for crash recovery and incremental no-op detection.
-export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = 192, maxChars = 512 } = {}) {
-  const lastRow = db.prepare(
-    'SELECT MAX(e.word_ord) AS v FROM echo_words e WHERE e.echo_source_id=? AND EXISTS (SELECT 1 FROM echo_word_windows w WHERE w.echo_source_id=e.echo_source_id AND w.model_key=? AND w.word_ord=e.word_ord)'
-  ).get(echoSourceId, modelKey);
-  const lastVectorized = lastRow.v == null ? -1 : Number(lastRow.v);
-  let pendingWordOrd = null;
-  if (lastVectorized >= 0) {
-    const last = db.prepare('SELECT content_hash,text FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId,lastVectorized);
-    const expected = last ? ((!includeInjected && isInjectedText(last.text)) ? [] : windowsOf(last.text,{targetChars,maxChars}).filter((w)=>String(w.text).trim())) : [];
-    const actual = db.prepare('SELECT window_ord,char_start,char_end,window_text_sha256,source_content_hash FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=? ORDER BY window_ord').all(echoSourceId,modelKey,lastVectorized);
-    const intact = Boolean(last) && expected.length===actual.length && expected.every((w,i)=>Number(actual[i].window_ord)===Number(w.index)&&Number(actual[i].char_start)===Number(w.start)&&Number(actual[i].char_end)===Number(w.end)&&actual[i].window_text_sha256===sha256(w.text)&&actual[i].source_content_hash===last.content_hash);
-    if (!intact) pendingWordOrd = lastVectorized;
-  }
-  if (pendingWordOrd === null) {
-    const injectionFilter = includeInjected ? '' : ' AND NOT (' + injectedSqlWhere('text') + ')';
-    const pending = db.prepare('SELECT word_ord,text FROM echo_words WHERE echo_source_id=? AND word_ord>?'+injectionFilter+' ORDER BY word_ord').all(echoSourceId,lastVectorized);
-    for (const row of pending) {
-      const wins = windowsOf(row.text,{targetChars,maxChars}).filter((w)=>String(w.text).trim());
-      if (wins.length) { pendingWordOrd=Number(row.word_ord); break; }
+export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = 192, maxChars = 512, vectorDb = null, preferMetaOnly = false } = {}) {
+  return withWindowVectorDb(db, { vectorDb, preferMetaOnly }, (vecDb) => {
+    const lastRow = vecDb.prepare(
+      'SELECT MAX(word_ord) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?'
+    ).get(echoSourceId, modelKey);
+    const lastVectorized = lastRow && lastRow.v != null ? Number(lastRow.v) : -1;
+    let pendingWordOrd = null;
+    if (lastVectorized >= 0) {
+      const last = db.prepare('SELECT content_hash,text FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, lastVectorized);
+      const expected = last ? ((!includeInjected && isInjectedText(last.text)) ? [] : windowsOf(last.text, { targetChars, maxChars }).filter((w) => String(w.text).trim())) : [];
+      const actual = vecDb.prepare('SELECT window_ord,char_start,char_end,window_text_sha256,source_content_hash FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=? ORDER BY window_ord').all(echoSourceId, modelKey, lastVectorized);
+      const intact = Boolean(last) && expected.length === actual.length && expected.every((w, i) => Number(actual[i].window_ord) === Number(w.index) && Number(actual[i].char_start) === Number(w.start) && Number(actual[i].char_end) === Number(w.end) && actual[i].window_text_sha256 === sha256(w.text) && actual[i].source_content_hash === last.content_hash);
+      if (!intact) pendingWordOrd = lastVectorized;
     }
-  }
-  const headRow = db.prepare('SELECT MAX(word_ord) AS v FROM echo_words WHERE echo_source_id=?').get(echoSourceId);
-  const head = headRow.v == null ? -1 : Number(headRow.v);
-  return { complete: pendingWordOrd === null, lastVectorized, head, pendingWordOrd };
+    if (pendingWordOrd === null) {
+      const injectionFilter = includeInjected ? '' : ' AND NOT (' + injectedSqlWhere('text') + ')';
+      const pending = db.prepare('SELECT word_ord,text FROM echo_words WHERE echo_source_id=? AND word_ord>?' + injectionFilter + ' ORDER BY word_ord').all(echoSourceId, lastVectorized);
+      for (const row of pending) {
+        const wins = windowsOf(row.text, { targetChars, maxChars }).filter((w) => String(w.text).trim());
+        if (wins.length) { pendingWordOrd = Number(row.word_ord); break; }
+      }
+    }
+    const headRow = db.prepare('SELECT MAX(word_ord) AS v FROM echo_words WHERE echo_source_id=?').get(echoSourceId);
+    const head = headRow && headRow.v != null ? Number(headRow.v) : -1;
+    return { complete: pendingWordOrd === null, lastVectorized, head, pendingWordOrd };
+  }, { readOnly: true });
 }
 
 /** 切句：保留标点，空句丢掉。 */
@@ -152,113 +179,193 @@ function ensureWindowStateTable(db) {
 function ensureWindowStateRow(db, echoSourceId, modelKey) {
   db.prepare('INSERT OR IGNORE INTO echo_window_state (echo_source_id,model_key,revision,rebuild_revision,rebuilding) VALUES (?,?,0,0,0)').run(echoSourceId, modelKey);
 }
-export function readWindowVectorState(db, echoSourceId, modelKey) {
-  try {
-    const r = db.prepare('SELECT revision,rebuild_revision,rebuilding FROM echo_window_state WHERE echo_source_id=? AND model_key=?').get(echoSourceId, modelKey);
-    return r ? { revision: Number(r.revision), rebuildRevision: Number(r.rebuild_revision), rebuilding: Number(r.rebuilding) === 1 } : { revision: 0, rebuildRevision: 0, rebuilding: false };
-  } catch (e) {
-    if (/no such table/i.test(String(e && e.message))) return { revision: 0, rebuildRevision: 0, rebuilding: false };
-    throw e;
-  }
+export function readWindowVectorState(db, echoSourceId, modelKey, options = {}) {
+  return withWindowVectorDb(db, options, (vecDb) => {
+    try {
+      const r = vecDb.prepare('SELECT revision,rebuild_revision,rebuilding FROM echo_window_state WHERE echo_source_id=? AND model_key=?').get(echoSourceId, modelKey);
+      return r ? { revision: Number(r.revision), rebuildRevision: Number(r.rebuild_revision), rebuilding: Number(r.rebuilding) === 1 } : { revision: 0, rebuildRevision: 0, rebuilding: false };
+    } catch (e) {
+      if (/no such table/i.test(String(e && e.message))) return { revision: 0, rebuildRevision: 0, rebuilding: false };
+      throw e;
+    }
+  }, { readOnly: true });
 }
-export function beginWindowRebuild(db, echoSourceId, modelKey) {
-  ensureWindowStateTable(db);
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    ensureWindowStateRow(db, echoSourceId, modelKey);
-    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
-    db.exec('COMMIT');
-  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+export function beginWindowRebuild(db, echoSourceId, modelKey, options = {}) {
+  return withWindowVectorDb(db, options, (vecDb) => {
+    ensureWindowStateTable(vecDb);
+    vecDb.exec('BEGIN IMMEDIATE');
+    try {
+      ensureWindowStateRow(vecDb, echoSourceId, modelKey);
+      vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      vecDb.exec('COMMIT');
+    } catch (e) { try { vecDb.exec('ROLLBACK'); } catch {} throw e; }
+  }, { readOnly: false });
 }
 
-export function clearWindowVectors(db, echoSourceId, modelKey) {
-  ensureWindowStateTable(db);
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    ensureWindowStateRow(db, echoSourceId, modelKey);
-    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
-    const out = db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
-    db.exec('COMMIT');
-    return Number(out.changes || 0);
-  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+export function clearWindowVectors(db, echoSourceId, modelKey, options = {}) {
+  return withWindowVectorDb(db, options, (vecDb) => {
+    ensureWindowStateTable(vecDb);
+    vecDb.exec('BEGIN IMMEDIATE');
+    try {
+      ensureWindowStateRow(vecDb, echoSourceId, modelKey);
+      vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      const out = vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      vecDb.exec('COMMIT');
+      return Number(out.changes || 0);
+    } catch (e) { try { vecDb.exec('ROLLBACK'); } catch {} throw e; }
+  }, { readOnly: false });
 }
-export function finishWindowRebuild(db, echoSourceId, modelKey) {
-  ensureWindowStateTable(db);
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    ensureWindowStateRow(db, echoSourceId, modelKey);
-    db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuilding=0 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
-    db.exec('COMMIT');
-  } catch (e) { try { db.exec('ROLLBACK'); } catch {} throw e; }
+export function finishWindowRebuild(db, echoSourceId, modelKey, options = {}) {
+  return withWindowVectorDb(db, options, (vecDb) => {
+    ensureWindowStateTable(vecDb);
+    vecDb.exec('BEGIN IMMEDIATE');
+    try {
+      ensureWindowStateRow(vecDb, echoSourceId, modelKey);
+      vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuilding=0 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      vecDb.exec('COMMIT');
+    } catch (e) { try { vecDb.exec('ROLLBACK'); } catch {} throw e; }
+  }, { readOnly: false });
 }
 
 /**
  * 把窗口向量写进库。
  * ★ 陈旧检测与 echo_word_vectors 同一口径：source_content_hash 必须等于当前 word 的 content_hash。
+ * ★ v2.6.2 统一写路由：同目录存在 vectors.sqlite（或显式传 vectorDb）时，统一写入 vectors.sqlite（含 int8 量化），绝不再写回 meta.sqlite 造成双库分裂。
  */
 export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, options = {}) {
   if (options && Object.prototype.hasOwnProperty.call(options, 'finish')) throw new TypeError('putWindowVectors does not accept finish callbacks; complete rebuilds after commit');
   if (!Array.isArray(rows)) throw new TypeError('rows must be an array');
   const mode = options.mode === 'upsert' ? 'upsert' : 'replace';
-  ensureWindowStateTable(db);
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    ensureWindowStateRow(db, echoSourceId, modelKey);
-    let rebuildRevision = mode === 'replace';
-    if (mode === 'replace') {
-      db.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+  const dim = Number(dimension);
+
+  // 先在权威 meta.sqlite 上校验每一行的词与 content_hash，并完成 Float32 序列化
+  const selWord = db.prepare('SELECT content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?');
+  const prepared = [];
+  for (const r of rows) {
+    const w = selWord.get(echoSourceId, r.wordOrd);
+    if (!w) throw Object.assign(new Error('window vector has no matching ECHO word'), { code: 'ECHO_WINDOW_WORD_NOT_FOUND', wordOrd: r.wordOrd });
+    if (w.content_hash !== r.sourceContentHash) {
+      throw Object.assign(new Error('source word changed before window vector commit'), { code: 'ECHO_WINDOW_STALE', wordOrd: r.wordOrd });
     }
-    const existsWindow = mode === 'upsert' ? db.prepare('SELECT 1 FROM echo_word_windows WHERE echo_source_id=? AND word_ord=? AND window_ord=? AND model_key=?') : null;
-    const selWord = db.prepare('SELECT content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?');
-    const ins = db.prepare([
-      'INSERT INTO echo_word_windows (echo_source_id, word_ord, window_ord, model_key, char_start, char_end,',
-      '  window_text_sha256, source_content_hash, vector_dimension, vector_blob, vector_sha256, created_at)',
-      'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-      'ON CONFLICT(echo_source_id, word_ord, window_ord, model_key) DO UPDATE SET',
-      '  char_start=excluded.char_start, char_end=excluded.char_end, window_text_sha256=excluded.window_text_sha256,',
-      '  source_content_hash=excluded.source_content_hash, vector_dimension=excluded.vector_dimension,',
-      '  vector_blob=excluded.vector_blob, vector_sha256=excluded.vector_sha256, created_at=excluded.created_at',
-    ].join(' '));
-    const now = new Date().toISOString();
-    let written = 0;
-    for (const r of rows) {
-      if (existsWindow && existsWindow.get(echoSourceId, r.wordOrd, r.windowOrd, modelKey)) rebuildRevision = true;
-      const w = selWord.get(echoSourceId, r.wordOrd);
-      if (!w) throw Object.assign(new Error('window vector has no matching ECHO word'), { code: 'ECHO_WINDOW_WORD_NOT_FOUND', wordOrd: r.wordOrd });
-      if (w.content_hash !== r.sourceContentHash) {
-        throw Object.assign(new Error('source word changed before window vector commit'), { code: 'ECHO_WINDOW_STALE', wordOrd: r.wordOrd });
-      }
-      const vals = r.vector;
-      const dim = Number(dimension);
-      if (!vals || vals.length !== dim) throw new TypeError('vector dimension mismatch');
-      const blob = Buffer.allocUnsafe(dim * 4);
-      for (let i = 0; i < dim; i += 1) {
-        const n = Number(vals[i]);
-        if (!Number.isFinite(n)) throw new TypeError('vector value not finite');
-        blob.writeFloatLE(n, i * 4);
-      }
-      ins.run(echoSourceId, r.wordOrd, r.windowOrd, modelKey, r.charStart, r.charEnd,
-        sha256(r.text), r.sourceContentHash, dim, blob, sha256(blob), now);
-      written += 1;
+    const vals = r.vector;
+    if (!vals || vals.length !== dim) throw new TypeError('vector dimension mismatch');
+    const blob = Buffer.allocUnsafe(dim * 4);
+    for (let i = 0; i < dim; i += 1) {
+      const n = Number(vals[i]);
+      if (!Number.isFinite(n)) throw new TypeError('vector value not finite');
+      blob.writeFloatLE(n, i * 4);
     }
-    if (written > 0 || mode === 'replace') {
-      db.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+? WHERE echo_source_id=? AND model_key=?').run(rebuildRevision ? 1 : 0, echoSourceId, modelKey);
-    }
-    db.exec('COMMIT');
-    return { written, mode };
-  } catch (err) {
-    try { db.exec('ROLLBACK'); } catch { /* 已回滚 */ }
-    throw err;
+    prepared.push({
+      wordOrd: r.wordOrd,
+      windowOrd: r.windowOrd,
+      charStart: r.charStart,
+      charEnd: r.charEnd,
+      windowTextSha256: sha256(r.text),
+      sourceContentHash: r.sourceContentHash,
+      blob,
+      vectorSha256: sha256(blob),
+    });
   }
+
+  return withWindowVectorDb(db, options, (vecDb, isExternal) => {
+    const now = new Date().toISOString();
+    if (isExternal) {
+      let srcGen = null;
+      try {
+        const srcRow = db.prepare('SELECT generation FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
+        if (srcRow && Number.isFinite(Number(srcRow.generation))) srcGen = Number(srcRow.generation);
+      } catch { /* ignore */ }
+      ensureVectorsSchema(vecDb);
+      ensureWindowStateTable(vecDb);
+      vecDb.exec('BEGIN IMMEDIATE');
+      try {
+        ensureWindowStateRow(vecDb, echoSourceId, modelKey);
+        let rebuildRevision = mode === 'replace';
+        if (mode === 'replace') {
+          vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+        } else if (prepared.length > 0) {
+          const existsWindow = vecDb.prepare('SELECT 1 FROM echo_word_windows WHERE echo_source_id=? AND word_ord=? AND window_ord=? AND model_key=?');
+          for (const r of prepared) {
+            if (existsWindow.get(echoSourceId, r.wordOrd, r.windowOrd, modelKey)) {
+              rebuildRevision = true;
+              break;
+            }
+          }
+        }
+        const written = prepared.length > 0
+          ? upsertWindowVectors(vecDb, prepared.map((r) => ({
+              echoSourceId,
+              wordOrd: r.wordOrd,
+              windowOrd: r.windowOrd,
+              modelKey,
+              charStart: r.charStart,
+              charEnd: r.charEnd,
+              windowTextSha256: r.windowTextSha256,
+              sourceContentHash: r.sourceContentHash,
+              vectorDimension: dim,
+              vectorBlob: r.blob,
+              vectorSha256: r.vectorSha256,
+              createdAt: now,
+            })), { inTransaction: true, withQ8: true, now })
+          : 0;
+        if (written > 0 || mode === 'replace') {
+          vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+? WHERE echo_source_id=? AND model_key=?').run(rebuildRevision ? 1 : 0, echoSourceId, modelKey);
+        }
+        if (srcGen !== null) recordVectorsSourceGeneration(vecDb, echoSourceId, srcGen, now);
+        vecDb.exec('COMMIT');
+        return { written, mode, store: 'vectors.sqlite' };
+      } catch (err) {
+        try { vecDb.exec('ROLLBACK'); } catch { /* 已回滚 */ }
+        throw err;
+      }
+    }
+
+    ensureWindowStateTable(vecDb);
+    vecDb.exec('BEGIN IMMEDIATE');
+    try {
+      ensureWindowStateRow(vecDb, echoSourceId, modelKey);
+      let rebuildRevision = mode === 'replace';
+      if (mode === 'replace') {
+        vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      }
+      const existsWindow = mode === 'upsert' ? vecDb.prepare('SELECT 1 FROM echo_word_windows WHERE echo_source_id=? AND word_ord=? AND window_ord=? AND model_key=?') : null;
+      const ins = vecDb.prepare([
+        'INSERT INTO echo_word_windows (echo_source_id, word_ord, window_ord, model_key, char_start, char_end,',
+        '  window_text_sha256, source_content_hash, vector_dimension, vector_blob, vector_sha256, created_at)',
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        'ON CONFLICT(echo_source_id, word_ord, window_ord, model_key) DO UPDATE SET',
+        '  char_start=excluded.char_start, char_end=excluded.char_end, window_text_sha256=excluded.window_text_sha256,',
+        '  source_content_hash=excluded.source_content_hash, vector_dimension=excluded.vector_dimension,',
+        '  vector_blob=excluded.vector_blob, vector_sha256=excluded.vector_sha256, created_at=excluded.created_at',
+      ].join(' '));
+      let written = 0;
+      for (const r of prepared) {
+        if (existsWindow && existsWindow.get(echoSourceId, r.wordOrd, r.windowOrd, modelKey)) rebuildRevision = true;
+        ins.run(echoSourceId, r.wordOrd, r.windowOrd, modelKey, r.charStart, r.charEnd,
+          r.windowTextSha256, r.sourceContentHash, dim, r.blob, r.vectorSha256, now);
+        written += 1;
+      }
+      if (written > 0 || mode === 'replace') {
+        vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+? WHERE echo_source_id=? AND model_key=?').run(rebuildRevision ? 1 : 0, echoSourceId, modelKey);
+      }
+      vecDb.exec('COMMIT');
+      return { written, mode, store: 'meta.sqlite' };
+    } catch (err) {
+      try { vecDb.exec('ROLLBACK'); } catch { /* 已回滚 */ }
+      throw err;
+    }
+  }, { readOnly: false });
 }
 
 /** 读一个源的窗口向量（检索用）。返回 blob + 元数据，不返回原文本（那条要走账本）。 */
-export function listWindowVectors(db, echoSourceId, modelKey, limit = 0) {
-  const sql = [
-    'SELECT word_ord, window_ord, char_start, char_end, vector_dimension, vector_blob',
-    'FROM echo_word_windows WHERE echo_source_id=? AND model_key=?',
-    'ORDER BY word_ord, window_ord',
-  ].join(' ');
-  const rows = db.prepare(sql).all(echoSourceId, modelKey);
-  return limit > 0 ? rows.slice(0, limit) : rows;
+export function listWindowVectors(db, echoSourceId, modelKey, limit = 0, options = {}) {
+  return withWindowVectorDb(db, options, (vecDb) => {
+    const sql = [
+      'SELECT word_ord, window_ord, char_start, char_end, vector_dimension, vector_blob',
+      'FROM echo_word_windows WHERE echo_source_id=? AND model_key=?',
+      'ORDER BY word_ord, window_ord',
+    ].join(' ');
+    const rows = vecDb.prepare(sql).all(echoSourceId, modelKey);
+    return limit > 0 ? rows.slice(0, limit) : rows;
+  }, { readOnly: true });
 }

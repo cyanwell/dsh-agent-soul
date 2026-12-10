@@ -1090,6 +1090,7 @@ impl AgentSoulApp {
             std::thread::sleep(Duration::from_millis(450));
         }
         self.lifecycle = CoreLifecycle::spawn_managed(&self.cfg);
+        self.recovery.mark_restarting();
         self.online = false;
         self.core_mismatch_dismissed = false;
         self.update_ui.check_error = None;
@@ -2724,7 +2725,6 @@ impl AgentSoulApp {
                 ApiEvent::Health { result, latency_ms } => match result {
                     Ok(h) => {
                         let healthy = h.ok;
-                        self.online = healthy;
                         self.last_latency_ms = Some(latency_ms);
                         self.latency_history.push(latency_ms as f32);
                         if self.latency_history.len() > 24 {
@@ -2732,9 +2732,11 @@ impl AgentSoulApp {
                             self.latency_history.drain(0..overflow);
                         }
                         self.health = Some(h);
-                        if let HealthTransition::BecameOnline { cold_start } =
-                            self.recovery.on_health_result(healthy)
-                        {
+                        let transition = self
+                            .recovery
+                            .on_health_result_with_activity(healthy, self.chat.streaming);
+                        self.online = self.recovery.is_online();
+                        if let HealthTransition::BecameOnline { cold_start } = transition {
                             self.refresh_active_page(true);
                             if self.tab != WorkspaceTab::Chat {
                                 self.api.fetch_sessions();
@@ -2744,8 +2746,10 @@ impl AgentSoulApp {
                         }
                     }
                     Err(_) => {
-                        self.online = false;
-                        self.recovery.on_health_result(false);
+                        let _ = self
+                            .recovery
+                            .on_health_result_with_activity(false, self.chat.streaming);
+                        self.online = self.recovery.is_online();
                     }
                 },
                 ApiEvent::Status(Ok(st)) => {
@@ -3069,6 +3073,14 @@ impl AgentSoulApp {
 
         // ── 全量扩展事件泵（真 SSE 对话 / 事件与 Aurabot / 设置与向导 / ECHO / Vital / Live2D） ──
         while let Some(ev) = self.api.try_recv_ext() {
+            // 收到活跃 SSE 流式 chunk 说明本机 Core 正在输出，立即归零健康滞回失败计数
+            if matches!(
+                ev,
+                ApiExtEvent::TurnStream(ref te) | ApiExtEvent::TurnStreamSession { event: ref te, .. }
+                    if !matches!(te, TurnStreamEvent::Error { .. })
+            ) {
+                self.recovery.on_active_stream_activity();
+            }
             if let Some((msg, ok)) = self.chat.apply_ext_event(&ev) {
                 self.show_toast(msg, ok);
             }
@@ -7976,6 +7988,8 @@ impl eframe::App for AgentSoulApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
+        self.v22_tex_cache.begin_frame();
+        self.v22_tex_cache.poll_async_uploads(ctx);
         self.drain_api_events(ctx);
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
@@ -8424,12 +8438,12 @@ impl eframe::App for AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
                 let overrides = active_theme_overrides();
-                let theme_bg_src = if matches!(
+                let (theme_bg_src, p3r_bg_is_portrait) = if matches!(
                     cur_theme,
                     ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
                 ) {
                     // HORIZON 系列严禁叠加任何古风/回退照片底图，仅渲染纯正宇宙径向渐变 + V8 真黑洞引力奇点
-                    None
+                    (None, false)
                 } else if cur_theme == ThemeId::P3rReload {
                     let p3r_entry = overrides
                         .p3r_wallpaper_slug
@@ -8443,7 +8457,10 @@ impl eframe::App for AgentSoulApp {
                         })
                         .or_else(|| self.p3r_wallpapers.default_allout_or_first())
                         .cloned();
-                    p3r_entry
+                    let is_portrait = p3r_entry
+                        .as_ref()
+                        .is_some_and(|e| e.style == ui_assets::P3rWallpaperStyle::Portrait);
+                    let src = p3r_entry
                         .as_ref()
                         .and_then(|e| self.v22_tex_cache.load_p3r_wallpaper_full(ctx, e))
                         .or_else(|| {
@@ -8454,15 +8471,18 @@ impl eframe::App for AgentSoulApp {
                         .or_else(|| {
                             self.v22_tex_cache
                                 .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
-                        })
+                        });
+                    (src, is_portrait)
                 } else {
-                    self.live2d_bank
+                    let src = self
+                        .live2d_bank
                         .backdrop_for_theme(cur_theme)
                         .map(|h| (h.id(), h.size()))
                         .or_else(|| {
                             self.v22_tex_cache
                                 .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
-                        })
+                        });
+                    (src, false)
                 };
                 let xfade_prev_bg_src = if self.theme_xfade.active
                     && self.theme_xfade.from_theme != cur_theme
@@ -8541,7 +8561,11 @@ impl eframe::App for AgentSoulApp {
                         _ => {
                             wp_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                             if let Some((bg_id, bg_sz)) = theme_bg_src {
-                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                let uv = ui_assets::compute_backdrop_cover_uv(
+                                    screen_rect,
+                                    bg_sz,
+                                    p3r_bg_is_portrait,
+                                );
                                 wp_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
                             } else {
                                 crate::ui_kit::paint_ambient_panel_backdrop(
@@ -8675,7 +8699,11 @@ impl eframe::App for AgentSoulApp {
                                 bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                                 if let Some((prev_id, prev_sz)) = xfade_prev_bg_src {
                                     if use_bg_image && xfade_t < 0.995 {
-                                        let uv = ui_assets::compute_cover_uv(screen_rect, prev_sz, 0.5, 0.5);
+                                        let uv = ui_assets::compute_backdrop_cover_uv(
+                                            screen_rect,
+                                            prev_sz,
+                                            false,
+                                        );
                                         let prev_a = (255.0 * bg_opacity * (1.0 - xfade_t))
                                             .round()
                                             .clamp(0.0, 255.0) as u8;
@@ -8690,7 +8718,11 @@ impl eframe::App for AgentSoulApp {
                                     }
                                 }
                                 if let Some((bg_id, bg_sz)) = effective_bg_src {
-                                    let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                    let uv = ui_assets::compute_backdrop_cover_uv(
+                                        screen_rect,
+                                        bg_sz,
+                                        p3r_bg_is_portrait,
+                                    );
                                     let img_a = (255.0 * bg_opacity * xfade_t)
                                         .round()
                                         .clamp(0.0, 255.0) as u8;

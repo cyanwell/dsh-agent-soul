@@ -552,7 +552,7 @@ impl ApiHub {
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let t0 = Instant::now();
-            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(4)).await;
+            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(6)).await;
             let _ = tx.send(ApiEvent::Health {
                 result: res,
                 latency_ms: t0.elapsed().as_millis() as u64,
@@ -2562,12 +2562,8 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("id".into(), json!(id));
-            if let Some(m) = raw_manifest {
-                obj.insert("manifest".into(), m);
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let payload = build_store_install_payload(&id, raw_manifest);
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
@@ -2613,13 +2609,8 @@ impl ApiHub {
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("themeId".into(), json!(theme_id));
-            obj.insert("assetKey".into(), json!("wallpapers4k"));
-            if !url.trim().is_empty() {
-                obj.insert("downloadUrl".into(), json!(url.trim()));
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let payload = build_theme_external_asset_payload(&theme_id, &url);
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             let res = request_json_lenient::<Value>(
                 &cfg,
                 Method::POST,
@@ -5097,6 +5088,57 @@ impl ApiHub {
     }
 }
 
+/// 构造 `POST /api/themes/store/install` 请求体，并透传商店目录项附带的 `manifestUrl`（兼容 `manifest_url`）。
+pub(crate) fn build_store_install_payload(id: &str, raw_manifest: Option<Value>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(id));
+    if let Some(m) = raw_manifest {
+        let manifest_url = m
+            .get("manifestUrl")
+            .or_else(|| m.get("manifest_url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(u) = manifest_url {
+            obj.insert("manifestUrl".into(), json!(u));
+        }
+        obj.insert("manifest".into(), m);
+    }
+    Value::Object(obj)
+}
+
+/// 构造 `POST /api/themes/store/external-asset` 请求体：
+/// - 若 `url` 为 `asset://<key>` 伪协议，提取真实 `assetKey` 且**绝不**发送 `downloadUrl`（防后端 400 `DISALLOWED_URL`）；
+/// - **仅当** `url` 以 `https://` 开头时才写入 `downloadUrl`。
+pub(crate) fn build_theme_external_asset_payload(theme_id: &str, url: &str) -> Value {
+    let trimmed = url.trim();
+    let mut asset_key = "wallpapers4k".to_string();
+    let mut download_url: Option<&str> = None;
+
+    if let Some(rest) = trimmed.strip_prefix("asset://") {
+        let key = rest.trim().trim_matches('/');
+        if !key.is_empty()
+            && key.len() <= 64
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            asset_key = key.to_string();
+        }
+    } else if trimmed.starts_with("https://") {
+        download_url = Some(trimmed);
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("themeId".into(), json!(theme_id));
+    obj.insert("assetKey".into(), json!(asset_key));
+    if let Some(u) = download_url {
+        obj.insert("downloadUrl".into(), json!(u));
+    }
+    Value::Object(obj)
+}
+
 #[allow(dead_code)]
 fn notify_repaint(repaint_ctx: &Arc<Mutex<Option<egui::Context>>>) {
     if let Ok(guard) = repaint_ctx.lock() {
@@ -6490,5 +6532,49 @@ mod v160_api_tests {
         }
 
         server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn theme_external_asset_payload_extracts_asset_key_and_guards_download_url() {
+        // 1) asset://<key> 伪协议：提取真实 assetKey，绝不发送 downloadUrl（防 400 DISALLOWED_URL）
+        let p_custom = build_theme_external_asset_payload("p3r-reload", "asset://hd_wallpapers_4k");
+        assert_eq!(p_custom.get("themeId"), Some(&json!("p3r-reload")));
+        assert_eq!(p_custom.get("assetKey"), Some(&json!("hd_wallpapers_4k")));
+        assert!(p_custom.get("downloadUrl").is_none());
+
+        // 2) https:// 真实白名单外链：允许作为 downloadUrl 发送，默认 assetKey 回退 wallpapers4k
+        let https_url = "https://github.com/cyanwell/dsh-agent-soul/releases/download/v2.6/pack.zip";
+        let p_https = build_theme_external_asset_payload("custom-aurora", https_url);
+        assert_eq!(p_https.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert_eq!(p_https.get("downloadUrl"), Some(&json!(https_url)));
+
+        // 3) 非 https 协议或空串：不发送 downloadUrl
+        let p_http = build_theme_external_asset_payload("custom-aurora", "http://example.com/a.zip");
+        assert_eq!(p_http.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert!(p_http.get("downloadUrl").is_none());
+
+        let p_empty = build_theme_external_asset_payload("p3r-reload", "   ");
+        assert_eq!(p_empty.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert!(p_empty.get("downloadUrl").is_none());
+    }
+
+    #[test]
+    fn store_install_payload_forwards_manifest_url() {
+        let url = "https://raw.githubusercontent.com/cyanwell/dsh-agent-soul/v4main/themes/aurora/manifest.json";
+        let p_camel = build_store_install_payload(
+            "aurora",
+            Some(json!({ "id": "aurora", "manifestUrl": url })),
+        );
+        assert_eq!(p_camel.get("id"), Some(&json!("aurora")));
+        assert_eq!(p_camel.get("manifestUrl"), Some(&json!(url)));
+
+        let p_snake = build_store_install_payload(
+            "aurora",
+            Some(json!({ "id": "aurora", "manifest_url": url })),
+        );
+        assert_eq!(p_snake.get("manifestUrl"), Some(&json!(url)));
+
+        let p_none = build_store_install_payload("aurora", Some(json!({ "id": "aurora" })));
+        assert!(p_none.get("manifestUrl").is_none());
     }
 }

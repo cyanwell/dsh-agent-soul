@@ -745,11 +745,40 @@ export function inspectTieredStorageHealth({
 
     // ── 诊断建议 ──────────────────────────────────────────────────────────
     const recommendations = [];
-    if (deprecatedRowsInMeta > 0) {
+    const metaActiveRows = metaVecAnalysis.allModels
+      .filter((m) => metaVecAnalysis.activeModelKeys.includes(m.modelKey))
+      .reduce((a, m) => a + m.totalRows, 0);
+    const extTotalRows = externalVecAnalysis
+      ? (externalVecAnalysis.totalWindowRows + externalVecAnalysis.totalWordRows)
+      : 0;
+    const isPartiallyTieredWithActiveMeta = Boolean(vectorsExists && embeddedVectorsInMeta && metaActiveRows > 0);
+    const metaVectorsAheadOfExternal = Boolean(isPartiallyTieredWithActiveMeta && extTotalRows < metaActiveRows);
+
+    if (isPartiallyTieredWithActiveMeta) {
+      recommendations.push({
+        severity: 'high',
+        code: 'PARTIALLY_TIERED_VECTORS_SYNC_REQUIRED',
+        safeOrder: [
+          '增量同步/补齐 vectors.sqlite（将 meta.sqlite 中较新的活跃向量补齐写入 vectors.sqlite）',
+          '校验 vectors.sqlite 与 meta.sqlite 的 source_generation 及 content_hash 完全一致',
+          '确认读端已稳定切至 vectors.sqlite 后，再安全清理 meta.sqlite 旧向量表',
+        ],
+        doNotDeleteMetaVectorsYet: true,
+        message: `检测到半迁移状态（partially-tiered）：meta.sqlite 仍有 ${metaActiveRows} 行活跃向量在服役（vectors.sqlite 当前 ${extTotalRows} 行${metaVectorsAheadOfExternal ? '，滞后于热库' : ''}）。切勿直接删除 meta.sqlite 向量！请严格按安全顺序执行：① 增量同步/补齐 vectors.sqlite → ② 校验 generation 与 content_hash 一致 → ③ 确认读端已切至 vectors.sqlite 后再清理 meta 旧表`,
+      });
+    }
+    if (deprecatedRowsInMeta > 0 && !isPartiallyTieredWithActiveMeta) {
       recommendations.push({
         severity: 'high',
         code: 'DEPRECATED_VECTOR_MODELS',
         message: `热库存在 ${deprecatedModelsInMeta.length} 个废弃向量模型（${deprecatedRowsInMeta} 行），建议抽离活跃模型至 vectors.sqlite 并淘汰废弃模型`,
+      });
+    } else if (deprecatedRowsInMeta > 0 && isPartiallyTieredWithActiveMeta) {
+      recommendations.push({
+        severity: 'medium',
+        code: 'DEPRECATED_VECTOR_MODELS_DEFER_CLEANUP',
+        doNotDeleteMetaVectorsYet: true,
+        message: `热库同时存在 ${deprecatedModelsInMeta.length} 个旧向量模型（${deprecatedRowsInMeta} 行），请在完成上述 ①→②→③ 同步校验并确认读端已切至 vectors.sqlite 后，再一并安全清理`,
       });
     }
     if (embeddedVectorsInMeta && !vectorsExists) {

@@ -1660,6 +1660,16 @@
 
     <div class="as-grid-4" id="doctorHero" style="margin-bottom:14px"></div>
     <div class="as-card" id="sentinelStrip" style="margin-bottom:14px;padding:11px 15px;font-size:12.5px">哨兵读数加载中…</div>
+    <div class="as-card" id="storageHealthCard" style="margin-bottom:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:14px">四域分层存储健康 (meta.sqlite / vectors.sqlite / echo-graph.db / archive)</strong>
+          <span class="as-pill info" id="storageTierPill">只读体检中…</span>
+        </div>
+        <button class="as-btn as-btn-ghost as-btn-sm" id="btnRefreshStorageHealth" type="button">刷新存储健康</button>
+      </div>
+      <div id="storageHealthBody" style="font-size:12.5px;color:var(--text-secondary)">正在执行纯只读四域存储体检（0 字节写盘）…</div>
+    </div>
     <div class="as-grid-2" id="doctorGrid">
       <div class="as-card as-skeleton" style="min-height:110px"></div>
       <div class="as-card as-skeleton" style="min-height:110px"></div>
@@ -4217,10 +4227,138 @@ async function loadSyncTab() {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   6. Tab 5：15 项 ECHO 体检
+   6. Tab 5：15 项 ECHO 体检 + 四域分层存储健康（与桌面端双端对齐）
    ═══════════════════════════════════════════════════════════════════════════ */
+const STORAGE_TIER_META = {
+  'four-domain-optimal': { label: '四域分层就绪 (optimal)', cls: 'ok' },
+  'partially-tiered': { label: '半迁移过渡期 (partially-tiered · 禁删热库向量)', cls: 'warn' },
+  'monolithic-legacy': { label: '单库内嵌态 (monolithic-legacy)', cls: 'info' },
+};
+
+function renderStorageHealthCard(raw) {
+  const pill = $('storageTierPill');
+  const body = $('storageHealthBody');
+  if (!pill || !body) return;
+  const h = unwrapPayload(raw);
+  if (!h || h.ok === false) {
+    pill.className = 'as-pill warn';
+    pill.textContent = (h && h.code === 'META_DB_NOT_FOUND') ? '尚未建库' : '暂不可读';
+    body.innerHTML = '<div style="color:var(--text-muted)">' + escapeHtml((h && h.error) || '当前无法读取 /api/storage/health 只读报告。') + '</div>';
+    return;
+  }
+
+  const tierStatus = String(h.tierStatus || 'unknown');
+  const tierMeta = STORAGE_TIER_META[tierStatus] || { label: tierStatus, cls: 'info' };
+  pill.className = 'as-pill ' + tierMeta.cls;
+  pill.textContent = tierMeta.label;
+
+  const dom = h.domains || {};
+  const vh = h.vectorsHealth || {};
+  const recs = Array.isArray(h.recommendations) ? h.recommendations : [];
+  const partialRec = recs.find((r) => r && (r.code === 'PARTIALLY_TIERED_VECTORS_SYNC_REQUIRED' || r.doNotDeleteMetaVectorsYet));
+  const isPartialTransition = tierStatus === 'partially-tiered' || Boolean(partialRec);
+
+  const hotB = Number((dom.hotMeta && (dom.hotMeta.totalBytes ?? dom.hotMeta.bytes)) || 0);
+  const vecB = Number((dom.vectors && (dom.vectors.totalBytes ?? dom.vectors.bytes)) || 0);
+  const grB = Number((dom.graph && (dom.graph.totalBytes ?? dom.graph.bytes)) || 0);
+  const arcB = Number((dom.archives && dom.archives.totalBytes) || 0);
+  const totB = Math.max(1, Number(dom.totalLibraryBytes || (hotB + vecB + grB + arcB)));
+
+  const pctStr = (b) => ((b / totB) * 100).toFixed(1) + '%';
+  const tilesHtml =
+    '<div style="display:flex;height:9px;border-radius:999px;overflow:hidden;background:var(--bg-input);margin-bottom:10px">' +
+      '<span style="width:' + pctStr(hotB) + ';background:var(--accent-ice)" title="热库 meta.sqlite ' + escapeHtml(formatBytes(hotB)) + '"></span>' +
+      '<span style="width:' + pctStr(vecB) + ';background:var(--accent-violet)" title="独立向量库 vectors.sqlite ' + escapeHtml(formatBytes(vecB)) + '"></span>' +
+      '<span style="width:' + pctStr(grB) + ';background:var(--status-ok)" title="唯一图库 echo-graph.db ' + escapeHtml(formatBytes(grB)) + '"></span>' +
+      '<span style="width:' + pctStr(arcB) + ';background:var(--status-warn)" title="只读季度归档 archive/ ' + escapeHtml(formatBytes(arcB)) + '"></span>' +
+    '</div>' +
+    '<div class="as-grid-4" style="margin-bottom:10px">' +
+      '<div style="padding:8px 10px;border-radius:9px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">' +
+        '<div style="font-size:11px;color:var(--text-muted)">热库 meta.sqlite</div>' +
+        '<strong class="as-mono" style="font-size:14px">' + escapeHtml(formatBytes(hotB)) + '</strong>' +
+        '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">占比 ' + pctStr(hotB) + ' · WAL ' + escapeHtml(formatBytes((dom.hotMeta && dom.hotMeta.walBytes) || 0)) + '</div>' +
+      '</div>' +
+      '<div style="padding:8px 10px;border-radius:9px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">' +
+        '<div style="font-size:11px;color:var(--text-muted)">独立向量库 vectors.sqlite</div>' +
+        '<strong class="as-mono" style="font-size:14px">' + (dom.vectors && dom.vectors.exists ? escapeHtml(formatBytes(vecB)) : '未分离') + '</strong>' +
+        '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">' + (dom.vectors && dom.vectors.isolated ? '已独立隔离' : (isPartialTransition ? '半迁移过渡期（与热库并存）' : '内嵌于热库')) + '</div>' +
+      '</div>' +
+      '<div style="padding:8px 10px;border-radius:9px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">' +
+        '<div style="font-size:11px;color:var(--text-muted)">唯一图库 echo-graph.db</div>' +
+        '<strong class="as-mono" style="font-size:14px">' + (dom.graph && dom.graph.exists ? escapeHtml(formatBytes(grB)) : '未建立') + '</strong>' +
+        '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">' + (dom.graph && dom.graph.externalPresent ? '外置图库在线' : '外置图库缺失') + '</div>' +
+      '</div>' +
+      '<div style="padding:8px 10px;border-radius:9px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">' +
+        '<div style="font-size:11px;color:var(--text-muted)">只读季度归档 archive/</div>' +
+        '<strong class="as-mono" style="font-size:14px">' + escapeHtml(formatBytes(arcB)) + '</strong>' +
+        '<div style="font-size:11px;color:var(--text-muted);margin-top:2px">' + Number((dom.archives && dom.archives.shardCount) || 0) + ' 个只读分片</div>' +
+      '</div>' +
+    '</div>';
+
+  // 半迁移过渡期强制安全警告横幅（严禁提示删除 meta.sqlite 向量表或误标为可清理废弃表）
+  let guardBannerHtml = '';
+  if (isPartialTransition) {
+    const safeOrder = (partialRec && Array.isArray(partialRec.safeOrder) && partialRec.safeOrder.length)
+      ? partialRec.safeOrder
+      : [
+          '增量同步/补齐 vectors.sqlite（将 meta.sqlite 中较新的活跃向量补齐写入 vectors.sqlite）',
+          '校验 vectors.sqlite 与 meta.sqlite 的 source_generation 及 content_hash 完全一致',
+          '确认读端已稳定切至 vectors.sqlite 后，再安全清理 meta.sqlite 旧向量表',
+        ];
+    guardBannerHtml =
+      '<div style="padding:10px 12px;border-radius:10px;background:var(--status-warn-bg);border:1px solid var(--status-warn-border);margin-bottom:10px">' +
+        '<div style="font-weight:600;color:var(--status-warn);margin-bottom:4px">⚠ 半迁移过渡期安全提示（partially-tiered）· 严禁直接删除 meta.sqlite 向量表</div>' +
+        '<div style="font-size:12px;color:var(--text-primary);line-height:1.6">' +
+          '当前 <code>meta.sqlite</code> 与 <code>vectors.sqlite</code> 处于半迁移过渡状态，热库中仍有活跃或过渡期向量数据，<strong>切勿视为“可清理废弃表”直接删除</strong>。请严格按以下顺序完成完整迁移与核验后再清理：' +
+        '</div>' +
+        '<ol style="margin:6px 0 0 18px;padding:0;font-size:12px;color:var(--text-secondary);line-height:1.6">' +
+          safeOrder.map((step) => '<li>' + escapeHtml(step) + '</li>').join('') +
+        '</ol>' +
+      '</div>';
+  }
+
+  const depRows = Number(vh.deprecatedRowsInMeta || 0);
+  const metaVecSummary = isPartialTransition
+    ? ('热库向量行 ' + formatNum((vh.metaWindowRows || 0) + (vh.metaWordRows || 0)) + '（半迁移过渡期 · 暂缓清理，待新库核验后方可清理）')
+    : (depRows > 0
+      ? ('旧模型向量 ' + formatNum(depRows) + ' 行（需先确认 vectors.sqlite 完整迁移并核验后再清理）')
+      : '无滞留旧模型向量');
+
+  const recsHtml = recs.length
+    ? '<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">' +
+        recs.map((rec) => {
+          const sev = String(rec.severity || 'info').toLowerCase();
+          const cls = (sev === 'high' || sev === 'critical' || sev === 'error') ? 'bad' : ((sev === 'medium' || sev === 'warn' || sev === 'warning') ? 'warn' : 'info');
+          const safeMsg = (isPartialTransition && rec.code === 'DEPRECATED_VECTOR_MODELS')
+            ? '当前处于半迁移过渡期，热库旧向量表严禁直接删除，请先完成 vectors.sqlite 完整同步与一致性核验后再清理。'
+            : String(rec.message || '');
+          return '<div style="padding:7px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:12px;line-height:1.55">' +
+            '<span class="as-pill ' + cls + '" style="margin-right:6px;font-size:10.5px">' + escapeHtml(rec.code || sev) + '</span>' +
+            escapeHtml(safeMsg) +
+          '</div>';
+        }).join('') +
+      '</div>'
+    : '';
+
+  body.innerHTML = tilesHtml + guardBannerHtml +
+    '<div style="font-size:12px;color:var(--text-muted)">向量表状态：' + escapeHtml(metaVecSummary) + '</div>' +
+    recsHtml;
+}
+
+async function loadStorageHealth(fresh = false) {
+  const pill = $('storageTierPill');
+  if (pill) {
+    pill.className = 'as-pill info';
+    pill.textContent = fresh ? '重新体检中…' : '只读体检中…';
+  }
+  const res = await apiGet('/api/storage/health' + (fresh ? '?fresh=1' : ''), { timeoutMs: 26000 })
+    .catch((e) => ({ ok: false, error: e.message }));
+  renderStorageHealthCard(res);
+}
+
 async function loadDoctorTab(force = false) {
   $('doctorMeta').textContent = force ? '正在强制重跑 15 项体检…' : '正在读取体检结果…';
+  loadStorageHealth(force).catch(() => {});
   const [doc, sent] = await Promise.all([
     apiGet('/api/echo' + (force ? '?force=1' : '')).catch((e) => ({ ok: false, error: e.message })),
     apiGet('/api/echo-sentinel' + (force ? '?refresh=1' : '')).catch(() => null),
@@ -4523,8 +4661,17 @@ $('btnRunDoctor').addEventListener('click', async () => {
   $('btnRunDoctor').disabled = true;
   await loadDoctorTab(true);
   $('btnRunDoctor').disabled = false;
-  toast('ECHO 体检已更新', 'ok');
+  toast('ECHO 体检与四域存储健康已更新', 'ok');
 });
+if ($('btnRefreshStorageHealth')) {
+  $('btnRefreshStorageHealth').addEventListener('click', async () => {
+    const b = $('btnRefreshStorageHealth');
+    b.disabled = true;
+    await loadStorageHealth(true);
+    b.disabled = false;
+    toast('四域分层存储健康已刷新', 'ok');
+  });
+}
 
 $('diaryFilter').addEventListener('input', (e) => {
   S.diaryFilter = e.target.value;

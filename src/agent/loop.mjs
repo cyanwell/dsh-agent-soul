@@ -1257,32 +1257,61 @@ export class AgentLoop {
       });
     };
 
-    const ctxCfg = (this.config && this.config.context) || {};
-    const maxFramesCfg = ctxCfg.maxFrames || 60;
     const explicitTurnBudget = Number(turnOpts && turnOpts.maxTokens) > 0 ? Number(turnOpts.maxTokens) : null;
-    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Number(ctxCfg.maxTokens) : null;
-    const checkpointBaseCfg = (ctxCfg.checkpoint && typeof ctxCfg.checkpoint === 'object') ? ctxCfg.checkpoint : {};
+    const resolveLiveCtxParams = () => {
+      const ctxCfg = (this.config && this.config.context) || {};
+      const maxFramesCfg = Number(ctxCfg.maxFrames) > 0 ? Math.floor(Number(ctxCfg.maxFrames)) : 60;
+      const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+      const checkpointBaseCfg = (ctxCfg.checkpoint && typeof ctxCfg.checkpoint === 'object') ? ctxCfg.checkpoint : {};
+      const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
+        ? Math.floor(Number(turnOpts.keepTailFrames))
+        : (Number(ctxCfg.keepTailFrames) > 0 ? Math.floor(Number(ctxCfg.keepTailFrames)) : 12);
+      const keepRawTailCfg = (turnOpts && turnOpts.keepRawTail !== undefined)
+        ? Number(turnOpts.keepRawTail)
+        : (ctxCfg.keepRawTail !== undefined ? Number(ctxCfg.keepRawTail) : 6);
+      const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
+        ? Number(turnOpts.foldToolChars)
+        : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
+      const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
+        ? Number(turnOpts.compactWatermarkRatio)
+        : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
+      const compactRatioCfg = (turnOpts && turnOpts.compactRatio !== undefined)
+        ? Number(turnOpts.compactRatio)
+        : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50);
+      const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
+        || ctxCfg.prefixCacheMode
+        || 'turn-fold';
+      return {
+        ctxCfg,
+        maxFramesCfg,
+        explicitCfgBudget,
+        checkpointBaseCfg,
+        keepTailCfg,
+        keepRawTailCfg,
+        foldToolCharsCfg,
+        watermarkRatioCfg,
+        compactRatioCfg,
+        prefixCacheModeCfg,
+      };
+    };
+    let {
+      ctxCfg,
+      maxFramesCfg,
+      explicitCfgBudget,
+      checkpointBaseCfg,
+      keepTailCfg,
+      keepRawTailCfg,
+      foldToolCharsCfg,
+      watermarkRatioCfg,
+      compactRatioCfg,
+      prefixCacheModeCfg,
+    } = resolveLiveCtxParams();
     if (!this.__tokenCalibrator) this.__tokenCalibrator = createTokenUsageCalibrator();
     let prevStepMessages = null;
     let prevStepBudget = null;
-    const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
-      ? Number(turnOpts.keepTailFrames)
-      : (ctxCfg.keepTailFrames || 12);
-    const keepRawTailCfg = (turnOpts && turnOpts.keepRawTail !== undefined)
-      ? Number(turnOpts.keepRawTail)
-      : (ctxCfg.keepRawTail !== undefined ? Number(ctxCfg.keepRawTail) : 6);
-    const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
-      ? Number(turnOpts.foldToolChars)
-      : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
-    const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
-      ? Number(turnOpts.compactWatermarkRatio)
-      : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
-    const compactRatioCfg = (turnOpts && turnOpts.compactRatio !== undefined)
-      ? Number(turnOpts.compactRatio)
-      : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50);
-    const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
-      || ctxCfg.prefixCacheMode
-      || 'turn-fold';
+    // 自动换气步间冷却：非 model-switch 刚自动压缩过后，至少间隔 3 步或新增历史 >= 8000 tokens 才允许再次自动压缩
+    let lastAutoCompactStep = -Infinity;
+    let lastAutoCompactHistoryTokens = 0;
 
     // ★ v2.0.0 Prompt Prefix Cache 冻结锚点：
     //   1. 单轮起始时定位当前轮最新一条 FRAME.USER 的 seq 作为锚点，多步工具循环内绝不移动、绝不篡改历史帧；
@@ -1511,6 +1540,30 @@ export class AgentLoop {
             sessionId,
             latestUserText,
           });
+          if (Array.isArray(pluginTailSections) && pluginTailSections.length > 0) {
+            const dejavuHits = pluginTailSections.filter((s) => (
+              s && typeof s === 'object'
+              && (s.id === 'dejavu-card' || s.pluginId === 'dejavu' || String(s.id || '').startsWith('dejavu'))
+              && String(s.text || '').trim().length > 0
+            ));
+            if (dejavuHits.length > 0) {
+              const rawPreview = String(dejavuHits[0].text || '')
+                .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+                .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+                .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+                .replace(/\s+/g, ' ')
+                .trim();
+              const preview = rawPreview.length > 120 ? rawPreview.slice(0, 120) + '…' : rawPreview;
+              emit({
+                kind: 'dejavu_hit',
+                type: 'dejavu_hit',
+                sessionId,
+                step: steps,
+                count: dejavuHits.length,
+                preview,
+              });
+            }
+          }
         } catch (tailErr) {
           pluginTailSections = [];
           const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
@@ -1553,7 +1606,21 @@ export class AgentLoop {
         ? turnOpts.latestImages
         : null;
 
-      // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > 默认 1M）
+      // 每步热读最新 this.config.context，确保设置窗热改 context.* 在运行期立刻生效
+      ({
+        ctxCfg,
+        maxFramesCfg,
+        explicitCfgBudget,
+        checkpointBaseCfg,
+        keepTailCfg,
+        keepRawTailCfg,
+        foldToolCharsCfg,
+        watermarkRatioCfg,
+        compactRatioCfg,
+        prefixCacheModeCfg,
+      } = resolveLiveCtxParams());
+
+      // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > context.windowTokens / 默认 1M）
       const stepWinInfo = resolveEffectiveContextWindow({
         config: this.config,
         llm: this.llm,
@@ -1616,20 +1683,31 @@ export class AgentLoop {
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
       let prepared = buildPrepared(false);
       let asyncCompacted = null;
-      const calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
+      let calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
         modelId: effectiveProfile.model,
         sessionId,
         rawEstimated: prepared.totalTokens,
       });
-      const calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
+      let calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
       const shrunkByModelSwitch = prevStepBudget !== null
         && stepBudgetTokens < prevStepBudget
         && calibratedTotalTokens >= stepBudgetTokens;
 
+      // 双重防空压护栏：
+      //   1) 仅当历史帧本身有足够体量（>= max(4000, 15% 预算)）才触发水印压缩，绝不因系统前缀占高比例反复空压历史；
+      //   2) 同回合内自动水印压缩至少间隔 3 步或新增历史 >= 8000 tokens，杜绝连续每步狂刷换气；
+      const historySlotTokens = Number(prepared?.slotTokens?.history || 0) + Number(prepared?.slotTokens?.input || 0);
+      const minHistoryForAutoCompact = Math.min(Math.floor(stepBudgetTokens * 0.45), Math.max(4000, Math.floor(stepBudgetTokens * 0.15)));
+      const hasSubstantialHistory = historySlotTokens >= minHistoryForAutoCompact;
+      const stepsSinceLastCompact = steps - lastAutoCompactStep;
+      const historyGrowthSinceCompact = historySlotTokens - lastAutoCompactHistoryTokens;
+      const cooldownPassed = stepsSinceLastCompact >= 3 || historyGrowthSinceCompact >= 8000;
+      const allowWatermarkCompact = calibratedWatermark >= watermarkRatioCfg && hasSubstantialHistory && cooldownPassed;
+
       if (
         turnOpts?.autoCompact !== false
         && !readonlyEnabled()
-        && (calibratedWatermark >= watermarkRatioCfg || shrunkByModelSwitch)
+        && (allowWatermarkCompact || shrunkByModelSwitch)
         && prepared.frames.length > keepTailCfg
       ) {
         const cRes = await compactNativeSessionAsync({
@@ -1637,9 +1715,10 @@ export class AgentLoop {
           sessionId,
           reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
           keepTailFrames: keepTailCfg,
-          ratio: ctxCfg.compactRatio,
+          ratio: compactRatioCfg,
           maxFrames: Math.max(maxFramesCfg, 400),
           force: shrunkByModelSwitch,
+          budgetTokens: stepBudgetTokens,
           llm: this.llm,
           cachedMessages: prevStepMessages,
           callOpts: llmCallOpts,
@@ -1647,8 +1726,21 @@ export class AgentLoop {
         });
         if (cRes && cRes.ok && cRes.compacted) {
           asyncCompacted = cRes;
+          if (!shrunkByModelSwitch) {
+            lastAutoCompactStep = steps;
+          }
           turnThinkingMap.clear();
           prepared = buildPrepared(false);
+          const postHistoryTokens = Number(prepared?.slotTokens?.history || 0) + Number(prepared?.slotTokens?.input || 0);
+          if (!shrunkByModelSwitch) {
+            lastAutoCompactHistoryTokens = postHistoryTokens;
+          }
+          calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
+            modelId: effectiveProfile.model,
+            sessionId,
+            rawEstimated: prepared.totalTokens,
+          });
+          calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
         }
       }
 

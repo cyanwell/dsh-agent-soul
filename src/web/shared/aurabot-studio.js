@@ -546,6 +546,28 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     await loadAll(true);
   }
 
+  async function triggerSnowlumaAction(start) {
+    const actionPath = start ? '/aurabot/api/snowluma/start' : '/aurabot/api/snowluma/stop';
+    setNotice(start ? '正在启动 SnowLuma 网关…' : '正在停止 SnowLuma 网关…', 'info');
+    try {
+      const res = await apiPost(actionPath, {}, { timeoutMs: 18000 });
+      if (!res || res.ok === false) {
+        const errMsg = (res && (res.error || res.message)) || (start ? '启动 SnowLuma 失败' : '停止 SnowLuma 失败');
+        setNotice(errMsg, 'bad');
+        toast(errMsg, 'bad', 3800);
+        return;
+      }
+      const okMsg = res.message || (start ? 'SnowLuma 网关已触发启动' : 'SnowLuma 网关已停止');
+      setNotice(`✓ ${okMsg}`, 'ok');
+      toast(okMsg, 'ok', 3000);
+      await loadAll(true);
+    } catch (err) {
+      const msg = err.message || String(err);
+      setNotice(`SnowLuma 控制请求异常：${msg}`, 'bad');
+      toast(msg, 'bad', 3800);
+    }
+  }
+
   async function triggerBackup() {
     const res = await apiPost('/api/aurabot/rust/api/backup', {}, { timeoutMs: 12000 });
     state.backupResult = res;
@@ -573,6 +595,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     const todayU = usage.today || usage.summary || st.usage || {};
 
     if (state.group === 'core') {
+      const slStat = (st.snowluma && typeof st.snowluma === 'object') ? st.snowluma : {};
+      const slRunning = Boolean(slStat.running);
+      const slInstalled = slStat.installed === true || Boolean(d.snowluma.dir);
+      const slStatusText = slRunning
+        ? (slStat.attached ? 'SnowLuma 运行中（已附着）' : 'SnowLuma 运行中')
+        : (slInstalled ? 'SnowLuma 已配置 · 未运行' : 'SnowLuma 未检出目录');
+      const slPillCls = slRunning ? 'ok' : (slInstalled ? 'warn' : 'info');
+
       return `
         <div class="ab-kpi-grid">
           <div class="ab-kpi"><div class="ab-kpi-k">今日调用次数</div><div class="ab-kpi-v">${formatNum(todayU.totalCalls || 0)}</div></div>
@@ -583,8 +613,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
         <div class="as-card">
           <div class="as-card-header">
-            <h3 class="as-card-title">网关与 QQ / OneBot 连接配置</h3>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h3 class="as-card-title">网关与 QQ / OneBot 连接配置</h3>
+              <span class="as-pill ${slPillCls}">${escapeHtml(slStatusText)}</span>
+            </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
+              ${!slRunning
+                ? '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-start" style="border-color:var(--status-warn-border);color:var(--status-warn)">▶ 启动 SnowLuma 网关</button>'
+                : '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-stop">停止 SnowLuma</button>'}
               ${onNavigateQqConnect ? '<button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="goto-qq">前往 QQ 一键打通 →</button>' : '<a class="as-btn as-btn-sm as-btn-primary" href="/events#qq-connect">前往 QQ 一键打通 →</a>'}
             </div>
           </div>
@@ -607,6 +643,10 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             <div class="as-field">
               <label class="as-label">OneBot 正向 WS 地址</label>
               <input class="as-input as-mono" data-bind="onebot.wsUrl" value="${escapeHtml(d.onebot.wsUrl)}">
+            </div>
+            <div class="as-field">
+              <label class="as-label">SnowLuma 安装目录 (snowluma.dir)</label>
+              <input class="as-input as-mono" data-bind="snowluma.dir" value="${escapeHtml(d.snowluma.dir)}" placeholder="留空则自动探测本机安装目录">
             </div>
             <div class="as-field">
               <label class="as-label">SnowLuma WebUI 端口</label>
@@ -1094,6 +1134,10 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       runSimulate();
     } else if (act === 'clear-logs') {
       clearLogs();
+    } else if (act === 'snowluma-start') {
+      triggerSnowlumaAction(true);
+    } else if (act === 'snowluma-stop') {
+      triggerSnowlumaAction(false);
     } else if (act === 'backup') {
       triggerBackup();
     }

@@ -54,7 +54,7 @@ import { EventBus } from './events/bus.mjs';
 import { Scheduler } from './events/scheduler.mjs';
 import { PersonaLayer } from './persona/layer.mjs';
 import { HuanqiDetector, STALL, createAmphibiousHuanqiIntervener, handleHarnessCompactApi } from './organs/huanqi.mjs';
-import { isAurabotQqConnectPath, handleAurabotQqConnectApi, hydrateOneBotTokenFromConfig, syncQqRuntimeFromConfig } from './aurabot/qq-connect.mjs';
+import { isAurabotQqConnectPath, handleAurabotQqConnectApi, hydrateOneBotTokenFromConfig, syncQqRuntimeFromConfig, syncCoreTransportFromAurabotConfig } from './aurabot/qq-connect.mjs';
 import { Autonomy } from './organs/autonomy.mjs';
 // ★ 2026-11-10 D 切片：自主的「投给谁、投到没有」从本文件搬到这里 —— 它需要 control hub，
 //   而本文件只负责接线（顺序见下面「自主投递」那一段）。
@@ -1515,9 +1515,22 @@ globalThis.__cognitiveHub = cognitiveHub;
 
 let aurabotReloadConfigFromDisk = null;
 
-function reloadNodeAurabotConfigFromDisk() {
+function reloadNodeAurabotConfigFromDisk(cleanRoute = '') {
   if (typeof aurabotReloadConfigFromDisk === 'function') {
     try { aurabotReloadConfigFromDisk(); } catch { /* ignore */ }
+  }
+  const routeKey = String(cleanRoute || '').trim().toLowerCase();
+  if (!routeKey || routeKey === 'config' || routeKey === 'save' || routeKey === 'reload') {
+    try {
+      syncCoreTransportFromAurabotConfig({
+        aurabot,
+        aurabotDataDir: canonicalAurabotDir,
+        config,
+        env: process.env,
+        onReloadOutbox: reloadOutboxForQqConnect,
+        onReloadIngress: reloadEventsIngressForQqConnect,
+      });
+    } catch { /* 热同步异常绝不炸配置写路由 */ }
   }
 }
 
@@ -1600,9 +1613,10 @@ const server = createServer({
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
   ledgerService, hmmTracker, hmmDispatcher, teamHub, cognitiveHub,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
-  onAurabotDiskChanged: reloadNodeAurabotConfigFromDisk,
+  onAurabotDiskChanged: (routeName) => reloadNodeAurabotConfigFromDisk(routeName),
   qqConnectDeps: {
     configPath: path.join(appRoot(), 'config.json'),
+    aurabotDataDir: canonicalAurabotDir,
     getEventsIngress: () => eventsIngress,
     getOutbox: () => outbox,
     getAurabot: () => aurabot,
@@ -1872,6 +1886,7 @@ server.on('request', (req, res) => {
       Promise.resolve(handleAurabotQqConnectApi(req, res, p0, {
         config,
         configPath: path.join(appRoot(), 'config.json'),
+        aurabotDataDir: canonicalAurabotDir,
         getEventsIngress: () => eventsIngress,
         getOutbox: () => outbox,
         getAurabot: () => aurabot,
@@ -1978,7 +1993,7 @@ server.on('request', (req, res) => {
               return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
             }
             if ((m === 'POST' || m === 'PUT' || m === 'PATCH') && r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.ok !== false) {
-              reloadNodeAurabotConfigFromDisk();
+              reloadNodeAurabotConfigFromDisk(p0.slice('/aurabot/api/'.length));
             }
             sendOut(r.statusCode, r.body != null ? r.body : { ok: r.statusCode < 400 });
           })
@@ -2003,6 +2018,7 @@ server.on('request', (req, res) => {
         qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
           config,
           configPath: path.join(appRoot(), 'config.json'),
+          aurabotDataDir: canonicalAurabotDir,
           getEventsIngress: () => eventsIngress,
           getOutbox: () => outbox,
           getAurabot: () => aurabot,

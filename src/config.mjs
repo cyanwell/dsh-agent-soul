@@ -101,8 +101,8 @@ export const DEFAULTS = {
   // 上下文与换气压缩预算（单一真相源，支持用户自定义调节）
   context: {
     maxFrames: 60,
-    maxTokens: 40000,
-    budgetRatio: 0.80,
+    maxTokens: null,
+    budgetRatio: 0.90,
     safetyMargin: 4096,
     // 尾部强制保留的帧数（统一为 12，消除历史 10/12 漂移）
     keepTailFrames: 12,

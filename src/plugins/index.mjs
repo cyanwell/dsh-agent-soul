@@ -291,8 +291,8 @@ export function createFirstClassRepoPluginDescriptors({
     }
     if (!mf || typeof mf !== 'object') continue;
 
-    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version >= 仓库内置版本时主动避让；
-    // 旧版残余副本（如历史拷贝的 0.4.1）不得遮蔽更新的一等内置核心。
+    // 若用户目录已有同 id 插件：仅当用户副本未写 version 或 version 严格高于仓库内置版本（>）时主动避让；
+    // 同版本号或更低版本的旧用户副本不得遮蔽官方修复的一等内置核心。
     if (userPluginsDir) {
       const userManifestPath = path.join(userPluginsDir, cleanId, 'plugin.json');
       if (fs.existsSync(userManifestPath)) {
@@ -302,7 +302,7 @@ export function createFirstClassRepoPluginDescriptors({
         } catch {}
         const userVer = userMf && userMf.version ? String(userMf.version).trim() : '';
         const repoVer = String(mf.version || '1.0.0').trim();
-        if (!userVer || compareSemver(userVer, repoVer) >= 0) {
+        if (!userVer || compareSemver(userVer, repoVer) > 0) {
           continue;
         }
       }

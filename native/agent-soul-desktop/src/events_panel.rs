@@ -172,6 +172,7 @@ pub struct EventsPanelState {
     pub aurabot_action_busy: bool,
     pub pending_post_connect_refresh: bool,
     pub pending_aurabot_refresh: bool,
+    pub pending_snowluma_reprobe: bool,
     pub last_error: Option<String>,
     pub aurabot_panel_err: Option<String>,
     #[allow(dead_code)]
@@ -221,6 +222,7 @@ impl Default for EventsPanelState {
             aurabot_action_busy: false,
             pending_post_connect_refresh: false,
             pending_aurabot_refresh: false,
+            pending_snowluma_reprobe: false,
             last_error: None,
             aurabot_panel_err: None,
             show_aurabot_logs: false,
@@ -292,6 +294,24 @@ impl EventsPanelState {
             api.fetch_aurabot_rust_personas();
             api.fetch_aurabot_rust_logs(80);
             api.fetch_aurabot_rust_usage();
+        }
+        if self.pending_snowluma_reprobe {
+            self.pending_snowluma_reprobe = false;
+            self.probe_busy = true;
+            if self.qq_http_url.trim().is_empty()
+                && self.qq_ws_url.trim().is_empty()
+                && self.qq_onebot_config_path.trim().is_empty()
+                && self.qq_token_env.trim().is_empty()
+            {
+                api.probe_qq_gateway();
+            } else {
+                api.probe_qq_gateway_with_options(
+                    non_empty(&self.qq_http_url),
+                    non_empty(&self.qq_ws_url),
+                    non_empty(&self.qq_onebot_config_path),
+                    non_empty(&self.qq_token_env),
+                );
+            }
         }
     }
 
@@ -829,6 +849,9 @@ impl EventsPanelState {
                     Ok(r) => {
                         if r.ok {
                             self.pending_aurabot_refresh = true;
+                            if action == "snowluma_start" {
+                                self.pending_snowluma_reprobe = true;
+                            }
                         }
                         let default_msg = match action.as_str() {
                             "persona_use" => "已切换 Aurabot 活跃人格",
@@ -1358,6 +1381,28 @@ fn render_aurabot_studio_tab(
         .as_ref()
         .map(|p| p.hint.as_str())
         .unwrap_or("");
+    let core_aurabot_state = state
+        .aurabot
+        .as_ref()
+        .and_then(|a| a.state.as_deref())
+        .unwrap_or("");
+    let panel_onebot_connected = state
+        .aurabot_panel
+        .as_ref()
+        .and_then(|p| p.onebot.as_object())
+        .and_then(|o| o.get("state"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("connected") || s.eq_ignore_ascii_case("online"));
+    let aurabot_status_ready = state.aurabot.as_ref().is_some_and(|a| {
+        a.ready
+            || a.state.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("ready")
+                    || s.eq_ignore_ascii_case("connected")
+                    || s.eq_ignore_ascii_case("online")
+            })
+    });
+    let core_qq_connected =
+        qq_status == "ready" || aurabot_status_ready || panel_onebot_connected;
 
     let ctx_info = AurabotContextInfo {
         elapsed,
@@ -1366,6 +1411,8 @@ fn render_aurabot_studio_tab(
         qq_gateway_hint: qq_hint,
         qq_probe_busy: state.probe_busy,
         qq_connect_busy: state.connect_busy,
+        core_qq_connected,
+        core_aurabot_state,
     };
 
     if let Some(action) = render_aurabot_studio(ui, &mut state.aurabot_studio, &ctx_info) {
@@ -2028,26 +2075,37 @@ fn render_aurabot_qq_tab(
                     && !state.connect_busy
                 {
                     state.connect_busy = true;
-                    let mut obj = Map::new();
-                    if let Some(u) = non_empty(&state.qq_http_url) {
-                        obj.insert("httpUrl".into(), json!(u));
+                    api.connect_qq_one_click(build_qq_connect_payload(state));
+                }
+
+                let is_gateway_offline = state
+                    .qq_probe
+                    .as_ref()
+                    .is_some_and(|p| p.status == "gateway_offline")
+                    || state
+                        .qq_connect
+                        .as_ref()
+                        .is_some_and(|c| !c.connected && c.status == "gateway_offline");
+                if is_gateway_offline {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Play),
+                        if state.aurabot_action_busy {
+                            "正在启动 SnowLuma..."
+                        } else {
+                            "启动 SnowLuma 网关"
+                        },
+                        crate::theme::active_palette().semantic_warn,
+                        true,
+                        elapsed,
+                    )
+                    .on_hover_text("检测到本地 OneBot 网关未启动，一键拉起 SnowLuma 并在启动后自动复探 QQ 连接")
+                    .clicked()
+                        && !state.aurabot_action_busy
+                    {
+                        state.aurabot_action_busy = true;
+                        api.aurabot_snowluma_action(true);
                     }
-                    if let Some(u) = non_empty(&state.qq_ws_url) {
-                        obj.insert("wsUrl".into(), json!(u));
-                    }
-                    if let Some(p) = non_empty(&state.qq_onebot_config_path) {
-                        obj.insert("onebotConfigPath".into(), json!(p));
-                    }
-                    if let Some(te) = non_empty(&state.qq_token_env) {
-                        obj.insert("tokenEnv".into(), json!(te));
-                    }
-                    if let Some(tok) = non_empty(&state.qq_token_input) {
-                        obj.insert("token".into(), json!(tok));
-                    }
-                    if state.qq_force_write {
-                        obj.insert("forceWrite".into(), json!(true));
-                    }
-                    api.connect_qq_one_click(Value::Object(obj));
                 }
 
                 if action_pill_button(
@@ -3189,6 +3247,31 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+/// 构造 `POST /api/aurabot/qq-connect` 请求体（始终带上 `autoStartSnowluma: true` 联动本机 SnowLuma 拉起）。
+fn build_qq_connect_payload(state: &EventsPanelState) -> Value {
+    let mut obj = Map::new();
+    obj.insert("autoStartSnowluma".into(), json!(true));
+    if let Some(u) = non_empty(&state.qq_http_url) {
+        obj.insert("httpUrl".into(), json!(u));
+    }
+    if let Some(u) = non_empty(&state.qq_ws_url) {
+        obj.insert("wsUrl".into(), json!(u));
+    }
+    if let Some(p) = non_empty(&state.qq_onebot_config_path) {
+        obj.insert("onebotConfigPath".into(), json!(p));
+    }
+    if let Some(te) = non_empty(&state.qq_token_env) {
+        obj.insert("tokenEnv".into(), json!(te));
+    }
+    if let Some(tok) = non_empty(&state.qq_token_input) {
+        obj.insert("token".into(), json!(tok));
+    }
+    if state.qq_force_write {
+        obj.insert("forceWrite".into(), json!(true));
+    }
+    Value::Object(obj)
+}
+
 #[cfg(test)]
 mod events_p0_tests {
     use super::*;
@@ -3253,5 +3336,63 @@ mod events_p0_tests {
             }
         }
         set_active_theme(ThemeId::AstralLiquidGlass);
+    }
+
+    #[test]
+    fn test_qq_connect_payload_enables_autostart_and_snowluma_start_arms_reprobe() {
+        let mut st = EventsPanelState::default();
+        let payload = build_qq_connect_payload(&st);
+        assert_eq!(
+            payload.get("autoStartSnowluma").and_then(Value::as_bool),
+            Some(true),
+            "qq-connect payload must always include autoStartSnowluma: true"
+        );
+
+        // 模拟 gateway_offline 探针状态
+        st.qq_probe = Some(QqProbeResponse {
+            ok: false,
+            status: "gateway_offline".to_string(),
+            hint: "本地 OneBot 网关未启动".to_string(),
+            ..Default::default()
+        });
+        assert!(!st.pending_snowluma_reprobe);
+
+        let act_res = crate::models::AurabotActionResponse {
+            ok: true,
+            message: Some("SnowLuma 已拉起".to_string()),
+            ..Default::default()
+        };
+        let toast = st.apply_ext_event(&ApiExtEvent::AurabotAction {
+            action: "snowluma_start".to_string(),
+            result: Ok(act_res),
+        });
+        assert_eq!(toast.map(|(_, ok)| ok), Some(true));
+        assert!(st.pending_aurabot_refresh);
+        assert!(
+            st.pending_snowluma_reprobe,
+            "snowluma_start success must arm automatic QQ gateway reprobe"
+        );
+
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        st.initialized = true;
+        st.flush_pending_refresh(&api);
+        assert!(!st.pending_snowluma_reprobe);
+        assert!(st.probe_busy, "reprobe must mark probe_busy while querying");
+
+        // 在 gateway_offline 下渲染 AurabotQq 子页（包含「启动 SnowLuma 网关」快捷按钮），不得 panic
+        st.sub_tab = EventsSubTab::AurabotQq;
+        set_active_theme(ThemeId::AstralLiquidGlass);
+        let ctx = egui::Context::default();
+        apply_theme_for(&ctx, ThemeId::AstralLiquidGlass);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_events_panel(ui, &api, &mut st, 2.0);
+            });
+        });
+        assert!(!out.shapes.is_empty());
     }
 }

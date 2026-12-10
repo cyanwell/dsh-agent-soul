@@ -49,6 +49,14 @@ export function canStartOneBot(ctx, env = process.env) {
   return ctx?.aurabotOneBotConnect !== false && env.AURABOT_NO_CONNECT !== '1'
 }
 
+export function canAutoStartSnowLuma(ctx, env = process.env) {
+  if (ctx?.aurabotSnowLumaAutoStart === false) return false
+  if (ctx?.aurabotManagedTemp === true) return false
+  if (env && (env.AGENT_SOUL_READONLY === '1' || env.AGENT_SOUL_READONLY === 'true')) return false
+  if (env && env.AURABOT_NO_CONNECT === '1') return false
+  return true
+}
+
 export function canAttachSnowLuma({ running, consented }) {
   return running === true && consented === true
 }
@@ -100,6 +108,16 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
     if (bridge && before.bridge.dshTools !== cfg.bridge.dshTools) bridge.refresh()
     if (mods && (JSON.stringify(before.modules) !== JSON.stringify(cfg.modules) || before.safeMode !== cfg.safeMode)) mods.sync().catch(() => {})
     mods?.emit('config', cfg, before)
+    if (!cloneMode) {
+      const gwChanged = before.gateway !== cfg.gateway
+        || before.snowluma?.dir !== cfg.snowluma?.dir
+        || before.snowluma?.autoStart !== cfg.snowluma?.autoStart
+      if (before.enabled && !cfg.enabled) {
+        if (onebot.state !== 'stopped') onebot.stop()
+      } else if (cfg.enabled && (!before.enabled || gwChanged)) {
+        setTimeout(safe(watchdog, '看门狗'), 100).unref?.()
+      }
+    }
     return cfg
   }
   const setConfig = (next) => {
@@ -463,7 +481,7 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
     }
     const own = cfg.gateway === 'snowluma' // 接别人的 OneBot 时不启动、不注入 SnowLuma
     const inst = snowluma.detect()
-    if (own && inst.installed && cfg.snowluma.autoStart && !(await snowluma.running())) {
+    if (own && inst.installed && cfg.snowluma.autoStart !== false && canAutoStartSnowLuma(ctx) && !(await snowluma.running())) {
       const r = await snowluma.start()
       log.info('SnowLuma：', r.message)
     }
@@ -925,7 +943,7 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
   log.info(`Aurabot v${VERSION} 已加载｜总开关 ${cfg.enabled ? '开' : '关'}｜试运行 ${cfg.dryRun ? '开' : '关'}｜工作区 ${workspaceDirOf(cfg)}`)
 
   return {
-    hub, onebot, snowluma, getConfig, setConfig, reloadConfigFromDisk, receiveCoreIngressEvent, logger, modules: mods, bridge, ready: booted,
+    hub, onebot, snowluma, watchdog, getConfig, setConfig, reloadConfigFromDisk, receiveCoreIngressEvent, logger, modules: mods, bridge, ready: booted,
     get stickers() { return use('stickers') },
     get qzone() { return use('diary') },
     get mood() { return use('mood') },

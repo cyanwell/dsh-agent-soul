@@ -6,7 +6,8 @@
 //! - 卡片与徽章严格响应 `tp.card_radius` / `tp.chip_radius()` / `tp.badge_radius()`。
 
 use crate::aurabot_ui::state::{
-    AurabotContextInfo, AurabotSection, AurabotStudioAction, AurabotStudioState,
+    resolve_aurabot_channel_status, AurabotContextInfo, AurabotSection, AurabotStudioAction,
+    AurabotStudioState,
 };
 use crate::theme::{
     active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette,
@@ -222,25 +223,50 @@ pub fn render_overview(
             "全部能力原生内嵌于 AgentSoul 桌面端，无需跳出浏览器，且所有 API 返回均经过编译期脱敏",
         );
 
-        ui.horizontal_wrapped(|ui| {
-            let engine_label = if state.status.is_rust_engine() {
-                format!("Rust 原生引擎 {}", state.status.engine)
-            } else {
-                "Node 兼容引擎".to_string()
-            };
-            semantic_chip(ui, &tp, &engine_label, tp.accent_primary, true);
+        let ch_summary = resolve_aurabot_channel_status(
+            &state.status,
+            ctx_info,
+            state.draft_config.rust_direct_ws,
+        );
+        let qq_tone = match ch_summary.qq_channel_tone {
+            "ok" => tp.semantic_ok,
+            "err" => tp.semantic_err,
+            "warn" => tp.semantic_warn,
+            _ => tp.semantic_info,
+        };
 
-            let online_col = if state.status.online {
-                tp.semantic_ok
-            } else {
-                tp.semantic_warn
-            };
-            let online_lbl = if state.status.online {
-                "OneBot 已连通"
-            } else {
-                "控制面待命"
-            };
-            semantic_chip(ui, &tp, online_lbl, online_col, false);
+        ui.horizontal_wrapped(|ui| {
+            semantic_chip(
+                ui,
+                &tp,
+                &ch_summary.control_plane_label,
+                if ch_summary.control_plane_ok {
+                    tp.accent_primary
+                } else {
+                    tp.semantic_warn
+                },
+                true,
+            );
+
+            semantic_chip(
+                ui,
+                &tp,
+                &ch_summary.qq_channel_label,
+                qq_tone,
+                false,
+            );
+
+            semantic_chip(
+                ui,
+                &tp,
+                ch_summary.direct_ws_label,
+                if ch_summary.direct_ws_active {
+                    tp.semantic_warn
+                } else {
+                    tp.semantic_info
+                },
+                false,
+            );
 
             let sl_lbl = if state.status.snowluma_running {
                 if state.status.snowluma_attached {
@@ -472,15 +498,25 @@ pub fn render_gateway(
             "1 端口探测 -> 2 鉴权核验 -> 3 脱敏配置落盘 -> 4 通道重连（绝不落盘明文 Token）",
         );
 
+        let gw_summary = resolve_aurabot_channel_status(
+            &state.status,
+            ctx_info,
+            state.draft_config.rust_direct_ws,
+        );
         ui.horizontal_wrapped(|ui| {
-            let (lbl, col) = match ctx_info.qq_gateway_status {
-                "ready" => ("已打通在线", tp.semantic_ok),
-                "auth_failed" => ("Token 认证失败", tp.semantic_err),
-                "not_logged_in" => ("待扫码登录", tp.semantic_warn),
-                _ => ("网关待探测", tp.semantic_info),
+            let (lbl, col, is_ready) = if gw_summary.qq_channel_connected {
+                (gw_summary.qq_channel_label.as_str(), tp.semantic_ok, true)
+            } else {
+                match ctx_info.qq_gateway_status {
+                    "ready" => ("已打通在线", tp.semantic_ok, true),
+                    "auth_failed" => ("Token 认证失败", tp.semantic_err, false),
+                    "not_logged_in" => ("待扫码登录", tp.semantic_warn, false),
+                    _ => ("网关待探测（消息面由 Core 托管）", tp.semantic_info, false),
+                }
             };
-            status_beacon(ui, lbl, col, ctx_info.qq_gateway_status == "ready", ctx_info.elapsed);
+            status_beacon(ui, lbl, col, is_ready, ctx_info.elapsed);
             ui.add_space(6.0);
+            semantic_chip(ui, &tp, gw_summary.direct_ws_label, tp.semantic_info, false);
             if !ctx_info.qq_gateway_hint.is_empty() {
                 ui.label(
                     RichText::new(ctx_info.qq_gateway_hint)

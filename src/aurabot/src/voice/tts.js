@@ -10,6 +10,14 @@ import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { dataDir } from '../core/store.js'
+import {
+  breezeBlueUrl,
+  cleanSpeechText,
+  BREEZEBLUE_DEFAULT_BASE_URL,
+  BREEZEBLUE_DEFAULT_STABILITY,
+  BREEZEBLUE_DEFAULT_SIMILARITY_BOOST,
+} from '../../../notify/tts-breezeblue.mjs'
+import { buildApiRequest } from '../../../notify/tts-api.mjs'
 
 // edge-tts 的私有 Python 环境，一键安装时自动创建。老安装沿用 C:\Aurabot\pyenv；新安装放在用户目录下
 const LEGACY_PYENV = 'C:\\Aurabot\\pyenv'
@@ -157,10 +165,137 @@ async function windowsSynth(text) {
   return file
 }
 
-// ---------- 本地 / 自建 TTS 服务（地址是主人自己填的，所以允许 127.0.0.1） ----------
+// ---------- 本地 / 在线 TTS 服务（统一兼容 Desktop 扁平字段与 Node 嵌套配置） ----------
 
-async function fetchAudio(url, init, timeoutMs = 120000) {
-  const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+const TTS_DEFAULTS = Object.freeze({
+  cosyvoiceUrl: 'http://127.0.0.1:50000',
+  cosyvoiceSpkId: '中文女',
+  cosyvoiceMode: 'sft',
+  cosyvoiceSampleRate: 22050,
+  gptsovitsUrl: 'http://127.0.0.1:9880',
+  breezeMode: 'cloud',
+  breezeUrl: 'https://api.breeze.blue',
+  volcanoUrl: 'https://openspeech.bytedance.com/api/v1/tts',
+  volcanoVoiceType: 'zh_female_vv_uranus_bigtts',
+  minimaxUrl: 'https://api.minimaxi.com/v1/t2a_v2',
+  minimaxVoiceId: 'Chinese (Mandarin)_Soft_Girl',
+  minimaxModel: 'speech-2.8-turbo',
+  fishUrl: 'https://api.fish.audio/v1/tts',
+  fishModel: 's1',
+})
+
+function pickStr(flatVal, nestedVal, fallback = '') {
+  const f = typeof flatVal === 'string' ? flatVal.trim() : ''
+  const n = typeof nestedVal === 'string' ? nestedVal.trim() : ''
+  if (f && f !== fallback) return f
+  if (n) return n
+  if (f) return f
+  return fallback
+}
+
+function pickNum(flatVal, nestedVal, fallback) {
+  const f = Number(flatVal)
+  const n = Number(nestedVal)
+  if (Number.isFinite(f) && f > 0 && f !== fallback) return f
+  if (Number.isFinite(n) && n > 0) return n
+  if (Number.isFinite(f) && f > 0) return f
+  return fallback
+}
+
+/**
+ * 统一兼容 Rust/Desktop AuraBot 扁平 voice 字段（cosyvoiceUrl / breezeUrl / fishReferenceId 等）
+ * 与旧 Node 嵌套配置（voice.cosyvoice / voice.gptsovits / voice.http 等）。
+ */
+export function normalizeVoiceConfig(voice = {}) {
+  const v = voice && typeof voice === 'object' ? voice : {}
+  const rawEngine = String(v.engine || 'auto').trim().toLowerCase() || 'auto'
+  const engine = rawEngine === 'breezeblue' ? 'breeze' : rawEngine
+
+  const cosyNest = v.cosyvoice && typeof v.cosyvoice === 'object' ? v.cosyvoice : {}
+  const gptsNest = v.gptsovits && typeof v.gptsovits === 'object' ? v.gptsovits : {}
+  const httpNest = v.http && typeof v.http === 'object' ? v.http : {}
+  const breezeNest = (v.breeze && typeof v.breeze === 'object' ? v.breeze : null)
+    || (v.breezeblue && typeof v.breezeblue === 'object' ? v.breezeblue : {})
+  const volcanoNest = v.volcano && typeof v.volcano === 'object' ? v.volcano : {}
+  const minimaxNest = v.minimax && typeof v.minimax === 'object' ? v.minimax : {}
+  const fishNest = v.fish && typeof v.fish === 'object' ? v.fish : {}
+
+  const cosyvoice = {
+    url: pickStr(v.cosyvoiceUrl, cosyNest.url, TTS_DEFAULTS.cosyvoiceUrl),
+    spkId: pickStr(v.cosyvoiceSpkId, cosyNest.spkId, TTS_DEFAULTS.cosyvoiceSpkId),
+    mode: pickStr(v.cosyvoiceMode, cosyNest.mode, TTS_DEFAULTS.cosyvoiceMode),
+    instruct: pickStr(v.cosyvoiceInstruct, cosyNest.instruct, ''),
+    sampleRate: pickNum(v.cosyvoiceSampleRate, cosyNest.sampleRate, TTS_DEFAULTS.cosyvoiceSampleRate),
+  }
+
+  const gptsovits = {
+    url: pickStr(v.gptsovitsUrl, gptsNest.url, TTS_DEFAULTS.gptsovitsUrl),
+    refAudio: pickStr(v.gptsovitsRefAudio, gptsNest.refAudio, ''),
+    promptText: pickStr(v.gptsovitsPromptText, gptsNest.promptText, ''),
+    promptLang: pickStr(v.gptsovitsPromptLang, gptsNest.promptLang, 'zh'),
+    textLang: pickStr(v.gptsovitsTextLang, gptsNest.textLang, 'zh'),
+  }
+
+  const http = {
+    urlTemplate: pickStr(v.httpUrlTemplate, httpNest.urlTemplate, ''),
+  }
+
+  const breeze = {
+    mode: pickStr(v.breezeMode, breezeNest.mode, TTS_DEFAULTS.breezeMode),
+    url: pickStr(v.breezeUrl, breezeNest.url || breezeNest.baseUrl, TTS_DEFAULTS.breezeUrl),
+    voiceId: pickStr(v.breezeVoiceId, breezeNest.voiceId, ''),
+    apiKey: pickStr(v.breezeApiKey, breezeNest.apiKey || breezeNest.key, ''),
+    stability: Number.isFinite(Number(v.breezeStability ?? breezeNest.stability))
+      ? Number(v.breezeStability ?? breezeNest.stability)
+      : BREEZEBLUE_DEFAULT_STABILITY,
+    similarityBoost: Number.isFinite(Number(v.breezeSimilarityBoost ?? breezeNest.similarityBoost))
+      ? Number(v.breezeSimilarityBoost ?? breezeNest.similarityBoost)
+      : BREEZEBLUE_DEFAULT_SIMILARITY_BOOST,
+  }
+
+  const volcano = {
+    url: pickStr(v.volcanoUrl, volcanoNest.url || volcanoNest.baseUrl, TTS_DEFAULTS.volcanoUrl),
+    voiceType: pickStr(v.volcanoVoiceType, volcanoNest.voiceType || volcanoNest.voice, TTS_DEFAULTS.volcanoVoiceType),
+    appId: pickStr(v.volcanoAppId, volcanoNest.appId, ''),
+    accessToken: pickStr(v.volcanoAccessToken, volcanoNest.accessToken, ''),
+    apiKey: pickStr(v.volcanoApiKey, volcanoNest.apiKey || volcanoNest.key, ''),
+    cluster: pickStr(v.volcanoCluster, volcanoNest.cluster, 'volcano_tts'),
+  }
+
+  const minimax = {
+    url: pickStr(v.minimaxUrl, minimaxNest.url || minimaxNest.baseUrl, TTS_DEFAULTS.minimaxUrl),
+    voiceId: pickStr(v.minimaxVoiceId, minimaxNest.voiceId || minimaxNest.voice, TTS_DEFAULTS.minimaxVoiceId),
+    model: pickStr(v.minimaxModel, minimaxNest.model, TTS_DEFAULTS.minimaxModel),
+    apiKey: pickStr(v.minimaxApiKey, minimaxNest.apiKey || minimaxNest.key, ''),
+    groupId: pickStr(v.minimaxGroupId, minimaxNest.groupId, ''),
+  }
+
+  const fish = {
+    url: pickStr(v.fishUrl, fishNest.url || fishNest.baseUrl, TTS_DEFAULTS.fishUrl),
+    referenceId: pickStr(v.fishReferenceId, fishNest.referenceId || fishNest.voice, ''),
+    model: pickStr(v.fishModel, fishNest.model, TTS_DEFAULTS.fishModel),
+    apiKey: pickStr(v.fishApiKey, fishNest.apiKey || fishNest.key, ''),
+  }
+
+  return {
+    ...v,
+    engine,
+    voice: typeof v.voice === 'string' && v.voice.trim() ? v.voice.trim() : 'zh-CN-XiaoyiNeural',
+    rate: typeof v.rate === 'string' && v.rate.trim() ? v.rate.trim() : '+0%',
+    pitch: typeof v.pitch === 'string' && v.pitch.trim() ? v.pitch.trim() : '+0Hz',
+    cosyvoice,
+    gptsovits,
+    http,
+    breeze,
+    breezeblue: breeze,
+    volcano,
+    minimax,
+    fish,
+  }
+}
+
+async function fetchAudio(url, init, timeoutMs = 120000, fetchImpl = globalThis.fetch) {
+  const r = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
   if (!r.ok) throw new Error(`HTTP ${r.status}：${(await r.text().catch(() => '')).slice(0, 120)}`)
   const buf = Buffer.from(await r.arrayBuffer())
   if (buf.length < 400) throw new Error('返回的音频太短：' + buf.toString('utf8').slice(0, 120))
@@ -181,29 +316,169 @@ function saveAudio(buf, sampleRate) {
 }
 
 /** CosyVoice 官方 runtime/python/fastapi：/inference_sft（tts_text, spk_id）、/inference_instruct（再加 instruct_text）。 */
-async function cosyvoiceSynth(text, c) {
+async function cosyvoiceSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
   const base = String(c.url || '').replace(/\/+$/, '')
   if (!base) throw new Error('没填 CosyVoice 地址')
   const instruct = c.mode === 'instruct' && c.instruct
   const form = new URLSearchParams({ tts_text: text, spk_id: c.spkId || '中文女' })
   if (instruct) form.set('instruct_text', c.instruct)
-  const buf = await fetchAudio(`${base}/${instruct ? 'inference_instruct' : 'inference_sft'}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form })
+  const buf = await fetchAudio(`${base}/${instruct ? 'inference_instruct' : 'inference_sft'}`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: form }, 120000, fetchImpl)
   return saveAudio(buf, c.sampleRate || 22050)
 }
 
 /** GPT-SoVITS api_v2：GET /tts?text=…&text_lang=zh&ref_audio_path=…&prompt_text=…&prompt_lang=zh */
-async function gptsovitsSynth(text, c) {
+async function gptsovitsSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
   const base = String(c.url || '').replace(/\/+$/, '')
   if (!base) throw new Error('没填 GPT-SoVITS 地址')
   const q = new URLSearchParams({ text, text_lang: c.textLang || 'zh', ref_audio_path: c.refAudio || '', prompt_text: c.promptText || '', prompt_lang: c.promptLang || 'zh', media_type: 'wav' })
-  return saveAudio(await fetchAudio(`${base}/tts?${q}`, { method: 'GET' }), 32000)
+  return saveAudio(await fetchAudio(`${base}/tts?${q}`, { method: 'GET' }, 120000, fetchImpl), 32000)
 }
 
 /** 通用：GET 一个地址模板，{text} 换成要念的话。 */
-async function httpSynth(text, c) {
+async function httpSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
   const tpl = String(c.urlTemplate || '')
   if (!tpl.includes('{text}')) throw new Error('通用 TTS 地址里要有 {text}')
-  return saveAudio(await fetchAudio(tpl.split('{text}').join(encodeURIComponent(text)), { method: 'GET' }), 24000)
+  return saveAudio(await fetchAudio(tpl.split('{text}').join(encodeURIComponent(text)), { method: 'GET' }, 120000, fetchImpl), 24000)
+}
+
+/** BreezeBlue（ElevenLabs 兼容协议）：支持 cloud / local 模式。 */
+async function breezeSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
+  const spoken = cleanSpeechText(text) || String(text || '').trim()
+  const base = String(c.url || BREEZEBLUE_DEFAULT_BASE_URL).trim() || BREEZEBLUE_DEFAULT_BASE_URL
+  const voiceId = String(c.voiceId || '').trim()
+  if (!voiceId) throw new Error('没填 BreezeBlue 音色 ID（breezeVoiceId）')
+  const url = breezeBlueUrl(base, voiceId)
+  const key = String(c.apiKey || process.env.BREEZEBLUE_API_KEY || process.env.BREEZE_API_KEY || '').trim()
+  const stab = Math.max(0, Math.min(1, Number.isFinite(Number(c.stability)) ? Number(c.stability) : BREEZEBLUE_DEFAULT_STABILITY))
+  const sim = Math.max(0, Math.min(1, Number.isFinite(Number(c.similarityBoost)) ? Number(c.similarityBoost) : BREEZEBLUE_DEFAULT_SIMILARITY_BOOST))
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'audio/mpeg, audio/*;q=0.9',
+    ...(key ? { 'xi-api-key': key, Authorization: 'Bearer ' + key } : {}),
+  }
+  const buf = await fetchAudio(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      text: spoken,
+      voice_settings: { stability: Number(stab.toFixed(2)), similarity_boost: Number(sim.toFixed(2)) },
+    }),
+    redirect: 'error',
+  }, 60000, fetchImpl)
+  return saveAudio(buf, 24000)
+}
+
+/** Fish Audio TTS：复用 tts-api.mjs 的 Fish 请求构造。 */
+async function fishSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
+  const key = String(c.apiKey || process.env.FISH_AUDIO_API_KEY || process.env.FISH_API_KEY || '').trim()
+  const req = buildApiRequest({
+    provider: 'fish',
+    baseUrl: c.url || TTS_DEFAULTS.fishUrl,
+    model: c.model || TTS_DEFAULTS.fishModel,
+    voice: c.referenceId || 'default',
+    format: 'mp3',
+    text,
+    key,
+  })
+  const buf = await fetchAudio(req.url, {
+    method: req.method,
+    headers: req.headers,
+    body: req.body,
+    redirect: 'error',
+  }, 60000, fetchImpl)
+  return saveAudio(buf, 24000)
+}
+
+/** 火山豆包 TTS：复用 tts-api.mjs 的 doubao 请求构造，兼容 JSON Base64 与二进制音频流。 */
+async function volcanoSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
+  const combinedKey = (c.appId && c.accessToken)
+    ? `${c.appId}:${c.accessToken}`
+    : String(c.apiKey || c.accessToken || process.env.VOLCANO_TTS_KEY || process.env.DOUBAO_TTS_KEY || '').trim()
+  const req = buildApiRequest({
+    provider: 'doubao',
+    baseUrl: c.url || TTS_DEFAULTS.volcanoUrl,
+    model: c.cluster || 'volcano_tts',
+    voice: c.voiceType || TTS_DEFAULTS.volcanoVoiceType,
+    format: 'mp3',
+    text,
+    key: combinedKey,
+  })
+  const r = await fetchImpl(req.url, {
+    method: req.method,
+    headers: req.headers,
+    body: req.body,
+    redirect: 'error',
+    signal: AbortSignal.timeout(60000),
+  })
+  if (!r.ok) throw new Error(`HTTP ${r.status}：${(await r.text().catch(() => '')).slice(0, 120)}`)
+  const rawBuf = Buffer.from(await r.arrayBuffer())
+  const ct = String(r.headers?.get?.('content-type') || '')
+  let audioBuf = rawBuf
+  if (/application\/json/i.test(ct) || (rawBuf.length > 2 && rawBuf[0] === 0x7b)) {
+    const parsed = JSON.parse(rawBuf.toString('utf8'))
+    if (parsed && typeof parsed.data === 'string' && parsed.data.length > 32) {
+      audioBuf = Buffer.from(parsed.data, 'base64')
+    } else {
+      throw new Error('火山语音返回错误：' + String(parsed?.message || parsed?.msg || '未知错误').slice(0, 120))
+    }
+  }
+  if (audioBuf.length < 400) throw new Error('火山语音返回的音频太短')
+  return saveAudio(audioBuf, 24000)
+}
+
+/** MiniMax T2A v2 语音合成（兼容 hex/base64 JSON 与二进制音频流）。 */
+async function minimaxSynth(text, c, { fetchImpl = globalThis.fetch } = {}) {
+  const key = String(c.apiKey || process.env.MINIMAX_API_KEY || '').trim()
+  let url = String(c.url || TTS_DEFAULTS.minimaxUrl).trim() || TTS_DEFAULTS.minimaxUrl
+  if (c.groupId && !/[?&]GroupId=/i.test(url)) {
+    url += (url.includes('?') ? '&' : '?') + 'GroupId=' + encodeURIComponent(c.groupId)
+  }
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, audio/mpeg, audio/*;q=0.9',
+    ...(key ? { Authorization: 'Bearer ' + key } : {}),
+  }
+  const payload = {
+    model: c.model || TTS_DEFAULTS.minimaxModel,
+    text,
+    stream: false,
+    voice_setting: {
+      voice_id: c.voiceId || TTS_DEFAULTS.minimaxVoiceId,
+      speed: 1,
+      vol: 1,
+      pitch: 0,
+    },
+    audio_setting: {
+      sample_rate: 32000,
+      bitrate: 128000,
+      format: 'mp3',
+      channel: 1,
+    },
+  }
+  const r = await fetchImpl(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    redirect: 'error',
+    signal: AbortSignal.timeout(60000),
+  })
+  if (!r.ok) throw new Error(`HTTP ${r.status}：${(await r.text().catch(() => '')).slice(0, 120)}`)
+  const rawBuf = Buffer.from(await r.arrayBuffer())
+  const ct = String(r.headers?.get?.('content-type') || '')
+  let audioBuf = rawBuf
+  if (/application\/json/i.test(ct) || (rawBuf.length > 2 && rawBuf[0] === 0x7b)) {
+    const parsed = JSON.parse(rawBuf.toString('utf8'))
+    const encoded = parsed?.data?.audio
+    if (typeof encoded === 'string' && encoded.length > 32) {
+      audioBuf = (/^[0-9a-fA-F]+$/.test(encoded) && encoded.length % 2 === 0)
+        ? Buffer.from(encoded, 'hex')
+        : Buffer.from(encoded, 'base64')
+    } else {
+      throw new Error('MiniMax 语音返回错误：' + String(parsed?.base_resp?.status_msg || parsed?.message || '未知错误').slice(0, 120))
+    }
+  }
+  if (audioBuf.length < 400) throw new Error('MiniMax 语音返回的音频太短')
+  return saveAudio(audioBuf, 32000)
 }
 
 /** 说话语音的后处理：目前原样返回（RVC 换音色只用在翻唱上，语音条直接用 TTS 的声音）。 */
@@ -215,19 +490,31 @@ export const voiceConverters = []
 export async function textToSpeech(text, opt = {}, log) {
   const clean = String(text || '').trim()
   if (!clean) throw new Error('没有要念的文字')
+  const norm = normalizeVoiceConfig(opt)
+  const fetchImpl = typeof opt?.fetchImpl === 'function' ? opt.fetchImpl : globalThis.fetch
   let file = ''
   let engine = ''
-  const local = { cosyvoice: cosyvoiceSynth, gptsovits: gptsovitsSynth, http: httpSynth }[opt.engine]
-  if (local) {
+  const engines = {
+    cosyvoice: cosyvoiceSynth,
+    gptsovits: gptsovitsSynth,
+    http: httpSynth,
+    breeze: breezeSynth,
+    breezeblue: breezeSynth,
+    fish: fishSynth,
+    volcano: volcanoSynth,
+    minimax: minimaxSynth,
+  }
+  const synthFn = engines[norm.engine]
+  if (synthFn) {
     try {
-      file = await local(clean, opt[opt.engine] || {})
-      engine = opt.engine
+      file = await synthFn(clean, norm[norm.engine] || {}, { fetchImpl })
+      engine = norm.engine
     } catch (error) {
-      log?.warn(`${opt.engine} 失败：${error.message} → 改用 Windows 语音`)
+      log?.warn(`${norm.engine} 失败：${error.message} → 改用 Windows 语音`)
     }
-  } else if (opt.engine !== 'windows' && edgeInstalled()) {
+  } else if (norm.engine !== 'windows' && edgeInstalled()) {
     try {
-      file = await edgeSynth(clean, opt.voice || 'zh-CN-XiaoyiNeural', opt.rate, opt.pitch)
+      file = await edgeSynth(clean, norm.voice || 'zh-CN-XiaoyiNeural', norm.rate, norm.pitch)
       engine = 'edge'
     } catch (error) {
       log?.warn(error.message, '→ 改用 Windows 语音')

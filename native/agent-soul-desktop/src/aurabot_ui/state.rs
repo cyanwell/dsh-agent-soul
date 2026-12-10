@@ -330,6 +330,7 @@ pub struct AurabotRustStatus {
     pub enabled: bool,
     pub dry_run: bool,
     pub online: bool,
+    pub ws_worker_active: bool,
     pub mode: String,
     pub gateway: String,
     pub bot_qq: String,
@@ -371,6 +372,99 @@ pub struct AurabotRuntimeLogItem {
 impl AurabotRustStatus {
     pub fn is_rust_engine(&self) -> bool {
         self.engine.to_ascii_lowercase().starts_with("rust")
+    }
+
+    /// Rust 微内核是否处于默认控制面待命态（消息面由 Core 托管，绝不代表 QQ 离线）。
+    pub fn is_control_standby(&self) -> bool {
+        self.is_rust_engine()
+            && !self.ws_worker_active
+            && !self.mode.eq_ignore_ascii_case("direct-ws")
+    }
+}
+
+/// 控制面与 QQ 消息面解耦后的统一展示口径（供总览仪盘与顶部英雄条共用，防 standby 误报离线）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AurabotChannelStatusSummary {
+    pub control_plane_label: String,
+    pub control_plane_ok: bool,
+    pub qq_channel_label: String,
+    pub qq_channel_connected: bool,
+    /// `"ok"` | `"warn"` | `"err"` | `"info"`
+    pub qq_channel_tone: &'static str,
+    pub direct_ws_label: &'static str,
+    pub direct_ws_active: bool,
+}
+
+/// 综合 Rust 控制面状态、`qq_probe` 与 Core `aurabot_status`，输出解耦后的双面展示口径。
+pub fn resolve_aurabot_channel_status(
+    status: &AurabotRustStatus,
+    ctx_info: &AurabotContextInfo<'_>,
+    rust_direct_ws: bool,
+) -> AurabotChannelStatusSummary {
+    let direct_ws_active = status.ws_worker_active
+        || status.mode.eq_ignore_ascii_case("direct-ws")
+        || rust_direct_ws;
+
+    let (control_plane_label, control_plane_ok) = if status.is_rust_engine() {
+        if direct_ws_active {
+            (
+                format!(
+                    "控制面: Rust 原生直连 {}（实验模式）",
+                    status.engine
+                ),
+                status.ok,
+            )
+        } else {
+            (
+                "控制面: Rust 原生控制面就绪（Core 托管 QQ 入站）".to_string(),
+                true,
+            )
+        }
+    } else {
+        ("控制面: Node 兼容引擎".to_string(), true)
+    };
+
+    // 真实 QQ 消息面连通性：在 Rust standby 模式下严禁用 ws_online=false 覆盖 Core 侧已连通态
+    let qq_probe_ready = ctx_info.qq_gateway_status == "ready";
+    let core_ready = ctx_info.core_qq_connected || qq_probe_ready;
+
+    let (qq_channel_label, qq_channel_connected, qq_channel_tone) =
+        if direct_ws_active && status.online {
+            ("QQ 通道: 已连通（Rust 直连）".to_string(), true, "ok")
+        } else if core_ready {
+            ("QQ 通道: 已连通（Core 托管）".to_string(), true, "ok")
+        } else if !status.is_control_standby() && status.online {
+            ("QQ 通道: 已连通".to_string(), true, "ok")
+        } else if ctx_info.qq_gateway_status == "auth_failed" {
+            ("QQ 通道: Token 认证失败".to_string(), false, "err")
+        } else if ctx_info.qq_gateway_status == "not_logged_in" {
+            ("QQ 通道: 待扫码登录".to_string(), false, "warn")
+        } else if !ctx_info.core_aurabot_state.trim().is_empty()
+            && !ctx_info.core_aurabot_state.eq_ignore_ascii_case("unknown")
+        {
+            (
+                format!("QQ 通道: {}（Core 托管）", ctx_info.core_aurabot_state.trim()),
+                false,
+                "info",
+            )
+        } else {
+            ("QQ 通道: 待探测（Core 托管）".to_string(), false, "info")
+        };
+
+    let direct_ws_label = if direct_ws_active {
+        "rustDirectWs: 实验（已开启）"
+    } else {
+        "rustDirectWs: 实验（默认关闭，消息面由 Core 托管）"
+    };
+
+    AurabotChannelStatusSummary {
+        control_plane_label,
+        control_plane_ok,
+        qq_channel_label,
+        qq_channel_connected,
+        qq_channel_tone,
+        direct_ws_label,
+        direct_ws_active,
     }
 }
 
@@ -1094,6 +1188,7 @@ pub struct AurabotPublicConfigView {
     pub modules: BTreeMap<String, ModuleToggleView>,
     pub profile_perms: BTreeMap<String, String>,
     pub safe_mode: bool,
+    pub rust_direct_ws: bool,
 }
 
 impl Default for AurabotPublicConfigView {
@@ -1182,6 +1277,7 @@ impl Default for AurabotPublicConfigView {
             modules: BTreeMap::new(),
             profile_perms,
             safe_mode: false,
+            rust_direct_ws: false,
         }
     }
 }
@@ -1408,6 +1504,10 @@ pub struct AurabotContextInfo<'a> {
     pub qq_gateway_hint: &'a str,
     pub qq_probe_busy: bool,
     pub qq_connect_busy: bool,
+    /// Core 托管的真实 QQ / OneBot 通道是否已连通（来自 `qq_probe` / `aurabot_status` / `aurabot_panel`）。
+    pub core_qq_connected: bool,
+    /// Core 侧 `aurabot_status.state` 原始状态标签（只读参考，不覆写已连通态）。
+    pub core_aurabot_state: &'a str,
 }
 
 impl Default for AurabotContextInfo<'static> {
@@ -1419,6 +1519,8 @@ impl Default for AurabotContextInfo<'static> {
             qq_gateway_hint: "",
             qq_probe_busy: false,
             qq_connect_busy: false,
+            core_qq_connected: false,
+            core_aurabot_state: "",
         }
     }
 }
@@ -1602,6 +1704,7 @@ impl Default for AurabotStudioState {
                 enabled: default_cfg.enabled,
                 dry_run: default_cfg.dry_run,
                 online: false,
+                ws_worker_active: false,
                 mode: "standby".to_string(),
                 gateway: "snowluma".to_string(),
                 bot_qq: String::new(),

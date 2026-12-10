@@ -231,6 +231,7 @@
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
           <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">1 · 探测网关状态</button>
+          <button class="as-btn as-btn-ghost" id="btnStartSnowluma" type="button" style="display:none;border-color:var(--status-warn-border);color:var(--status-warn)" title="检测到本地 OneBot 网关离线，一键拉起 SnowLuma 并在启动后自动复探">▶ 启动 SnowLuma 网关</button>
           <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">2 · 一键打通连接</button>
         </div>
       </div>
@@ -383,6 +384,13 @@ const QQ_STATUS_META = {
   gateway_offline: { label: '网关离线 (ECONNREFUSED)', cls: 'bad', short: '离线' },
 };
 
+const SNOWLUMA_STATUS_META = {
+  ready: { label: '已运行且就绪', cls: 'ok' },
+  running_waiting_qq_login: { label: '运行中 · 等待 QQ 登录', cls: 'warn' },
+  installed_not_running: { label: '已安装但未运行（可一键拉起）', cls: 'warn' },
+  not_installed: { label: '未检测到安装目录（请到工坊配置 snowluma.dir）', cls: 'info' },
+};
+
 function setRailStep(idx, cls, desc) {
   const el = $('qqStep' + idx);
   if (!el) return;
@@ -396,6 +404,7 @@ function renderQqProbeResult(probe) {
   const hintEl = $('qqProbeHint');
   const detailEl = $('qqProbeDetail');
   const badge = $('badgeQq');
+  const startBtn = $('btnStartSnowluma');
 
   if (!probe || !probe.status) {
     pill.className = 'as-pill bad';
@@ -403,6 +412,7 @@ function renderQqProbeResult(probe) {
     hintEl.textContent = (probe && probe.error) || '探诊接口暂不可用';
     detailEl.style.display = 'none';
     if (badge) badge.textContent = '异常';
+    if (startBtn) startBtn.style.display = 'none';
     setRailStep(1, 'bad', '无法连接探诊接口');
     return;
   }
@@ -416,21 +426,62 @@ function renderQqProbeResult(probe) {
   const httpInfo = probe.http || {};
   const wsInfo = probe.ws || {};
   const loginInfo = probe.login || {};
+  const slStatus = String(probe.snowlumaStatus || '').trim();
+  const slInstall = (probe.snowlumaInstall && typeof probe.snowlumaInstall === 'object') ? probe.snowlumaInstall : null;
+  const slAux = (probe.snowluma && typeof probe.snowluma === 'object') ? probe.snowluma : null;
+  const slMeta = SNOWLUMA_STATUS_META[slStatus] || null;
 
-  // 更新 4 步进度轨前两步
+  // 当网关离线且 SnowLuma 存在或可启动时，展示明确的「启动 SnowLuma 网关」操作按钮
+  if (startBtn) {
+    const canStartSnowluma = probe.status === 'gateway_offline' && (
+      slStatus === 'installed_not_running'
+      || probe.nextAction === 'start_snowluma'
+      || (slInstall && (slInstall.installed || slInstall.hasDir) && !slInstall.running)
+      || (!slStatus && !slInstall)
+    );
+    startBtn.style.display = canStartSnowluma ? '' : 'none';
+  }
+
+  // 更新 4 步进度轨前两步（绝不回显明文 QQ 号或 Token）
   if (httpInfo.reachable || wsInfo.reachable) {
     setRailStep(1, 'ok', `HTTP ${httpInfo.reachable ? '通' : '未通'} · WS ${wsInfo.reachable ? '通' : '未通'}`);
+  } else if (probe.substatus === 'snowluma_hook_pending') {
+    setRailStep(1, 'warn', 'SnowLuma WebUI 在线，等待 QQ Hook 注入');
+  } else if (slStatus === 'installed_not_running') {
+    setRailStep(1, 'warn', 'SnowLuma 已安装未运行，可一键启动');
   } else {
     setRailStep(1, 'bad', httpInfo.error || '端口未监听');
   }
+
+  const safeLoginLabel = loginInfo.nickname
+    ? ('已登录 · ' + String(loginInfo.nickname))
+    : '已登录（账号已脱敏）';
   if (probe.status === 'ready' || loginInfo.loggedIn) {
-    setRailStep(2, 'ok', `已登录：${loginInfo.nickname || loginInfo.userId || 'OK'}`);
+    setRailStep(2, 'ok', safeLoginLabel);
   } else if (probe.status === 'auth_failed') {
     setRailStep(2, 'bad', 'Access Token 校验失败');
-  } else if (probe.status === 'not_logged_in') {
+  } else if (probe.status === 'not_logged_in' || slStatus === 'running_waiting_qq_login') {
     setRailStep(2, 'warn', '请在 SnowLuma / NTQQ 扫码登录');
   } else {
     setRailStep(2, '', '等待网关连通后核验');
+  }
+
+  const slParts = [];
+  if (slMeta) {
+    slParts.push(`<span class="as-pill ${slMeta.cls}" style="font-size:10.5px;padding:1px 7px">${escapeHtml(slMeta.label)}</span>`);
+  } else if (slStatus) {
+    slParts.push(`<span class="as-pill info" style="font-size:10.5px;padding:1px 7px">${escapeHtml(slStatus)}</span>`);
+  }
+  if (slInstall) {
+    const dirTag = slInstall.hasDir ? '目录已配置' : '自动探测';
+    const verTag = slInstall.version ? (' · v' + escapeHtml(slInstall.version)) : '';
+    slParts.push(`${slInstall.installed ? '已安装' : '未检出'}（${dirTag}${verTag}）`);
+  }
+  if (slAux && slAux.webUi && slAux.webUi.reachable) {
+    slParts.push(`WebUI 在线 (${escapeHtml(slAux.webUi.url || '127.0.0.1:5099')})`);
+  }
+  if (slAux && slAux.hookLog && slAux.hookLog.recentHookTimeout) {
+    slParts.push(`近期 Hook 超时 ${Number(slAux.hookLog.hookTimeoutCount || 0)} 次`);
   }
 
   detailEl.style.display = 'block';
@@ -441,8 +492,11 @@ function renderQqProbeResult(probe) {
     '<div class="kv-line"><span class="k">正向 WS 端口</span><span class="v">' +
       escapeHtml(wsInfo.url || '—') + ' · ' + (wsInfo.reachable ? '连通' : ('未通 (' + escapeHtml(wsInfo.error || 'offline') + ')')) +
     '</span></div>' +
+    '<div class="kv-line"><span class="k">SnowLuma 网关状态</span><span class="v" style="font-family:inherit;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">' +
+      (slParts.length ? slParts.join(' · ') : '未探测到 SnowLuma 元信息') +
+    '</span></div>' +
     '<div class="kv-line"><span class="k">QQ 登录态</span><span class="v">' +
-      (loginInfo.loggedIn ? ('已登录 · ' + escapeHtml(loginInfo.nickname || loginInfo.userId || 'OK')) : '未登录') +
+      (loginInfo.loggedIn ? escapeHtml(safeLoginLabel) : '未登录') +
     '</span></div>' +
     '<div class="kv-line"><span class="k">Token 凭据</span><span class="v">' +
       (probe.hasToken ? ('已加载（脱敏 · ' + escapeHtml(probe.tokenSource || 'mem') + '）') : '无') +
@@ -491,11 +545,38 @@ async function runQqProbe(silent = false) {
   }
 }
 
+async function startSnowlumaGateway() {
+  const btn = $('btnStartSnowluma');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '正在启动 SnowLuma…';
+  }
+  try {
+    const res = await apiPost('/aurabot/api/snowluma/start', {}, { timeoutMs: 18000 });
+    if (res && res.ok !== false) {
+      toast((res && res.message) || '已触发 SnowLuma 网关启动，正在复探端口状态…', 'ok', 3600);
+      studio.refresh();
+      refreshAbBadge();
+      setTimeout(() => { runQqProbe(true); }, 1500);
+    } else {
+      toast((res && (res.error || res.message)) || '启动 SnowLuma 失败，请检查 AuraBot 工坊中的 snowluma.dir 配置', 'bad', 4200);
+    }
+  } catch (err) {
+    toast('启动 SnowLuma 异常：' + err.message, 'bad');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '▶ 启动 SnowLuma 网关';
+    }
+  }
+}
+
 async function runQqConnect() {
   const btn = $('btnQqConnect');
   if (btn) btn.disabled = true;
   try {
-    const payload = {};
+    // 对齐桌面端：默认携带 autoStartSnowluma: true，离线且已装 SnowLuma 时自动拉起并等待端口就绪
+    const payload = { autoStartSnowluma: true };
     const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
     const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
     const tok = ($('qqToken') && $('qqToken').value || '').trim();
@@ -505,7 +586,7 @@ async function runQqConnect() {
     if (tok) payload.token = tok;
     if (cfgP) payload.onebotConfigPath = cfgP;
 
-    const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 15000 });
+    const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 25000 });
     if (res && res.probe) renderQqProbeResult(res.probe);
     if (res && res.steps) renderQqConnectSteps(res.steps, Boolean(res.ok && res.connected));
 
@@ -831,6 +912,7 @@ window.addEventListener('hashchange', () => {
 });
 
 $('btnQqProbe').addEventListener('click', () => runQqProbe(false));
+$('btnStartSnowluma').addEventListener('click', () => startSnowlumaGateway());
 $('btnQqConnect').addEventListener('click', () => runQqConnect());
 
 $('btnRefresh').addEventListener('click', async () => {

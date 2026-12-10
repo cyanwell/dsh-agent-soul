@@ -372,13 +372,26 @@
   .tc-mini-bg {
     position: absolute;
     inset: 0;
-    background-size: cover;
-    background-position: center;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .tc-mini-bg-img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: cover;
+    object-position: center center;
     pointer-events: none;
     transition: transform 420ms var(--ease-out);
   }
 
-  .tc-card:hover .tc-mini-bg {
+  .tc-mini-bg-img.is-portrait {
+    object-fit: cover;
+    object-position: center top;
+  }
+
+  .tc-card:hover .tc-mini-bg-img {
     transform: scale(1.035);
   }
 
@@ -1391,7 +1404,7 @@ function renderHero() {
   const avBox = $('heroCompAvatar');
   const previewUrl = matchedAv && (matchedAv.previewUrl || (matchedAv.layers && matchedAv.layers.base));
   if (previewUrl) {
-    avBox.innerHTML = `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(matchedAv.name || avId)}">`;
+    avBox.innerHTML = `<img src="${escapeHtml(previewUrl)}" alt="${escapeHtml(matchedAv.name || avId)}" loading="lazy" decoding="async">`;
     $('heroCompAvatarMeta').textContent = `关联立绘：${matchedAv.name || avId} · 双端主题状态共享`;
   } else {
     avBox.innerHTML = `<span style="font-size:24px">${motif === 'starcat' ? '🐱' : '✦'}</span>`;
@@ -1463,9 +1476,18 @@ function buildMiniStageHtml(t, isAct, isPrev, overrideAccent = null, overrideCra
       ? `<span class="tc-mini-tag" style="background:${acc1}28;color:${txt1};border:1px solid ${acc1}80">✓ 当前生效</span>`
       : '';
 
+  const isPortraitWallpaper = Boolean(
+    classifyThemeGroup(t) === 'p3r-character'
+    || String(t.id || '').startsWith('p3r-')
+    || (Array.isArray(t.meta && t.meta.tags) && t.meta.tags.some((tg) => /^(?:p3r|portrait|character|立绘)$/i.test(String(tg))))
+    || (bd.position && /top/i.test(String(bd.position)))
+    || (assetUrl && /(?:p3r|portrait)/i.test(String(assetUrl)))
+  );
+  const bgPosInline = bd.position ? `;object-position:${escapeHtml(String(bd.position))}` : '';
+
   return `
     <div class="tc-mini-stage" data-card-preview="${escapeHtml(t.id)}" style="background:${escapeHtml(ambientBg)}" title="点击立即全站试穿「${escapeHtml((t.meta && t.meta.name) || t.id)}」">
-      ${assetUrl ? `<div class="tc-mini-bg" style="background-image:url('${escapeHtml(assetUrl)}');opacity:${isLight ? 0.14 : 0.42}"></div>` : ''}
+      ${assetUrl ? `<div class="tc-mini-bg"><img class="tc-mini-bg-img${isPortraitWallpaper ? ' is-portrait' : ''}" src="${escapeHtml(assetUrl)}" alt="" loading="lazy" decoding="async" style="opacity:${isLight ? 0.14 : 0.42}${bgPosInline}"></div>` : ''}
       <div class="tc-mini-scrim" style="background:${isLight ? 'linear-gradient(180deg, rgba(255,253,248,0.12), rgba(250,247,240,0.45))' : 'linear-gradient(180deg, rgba(6,9,18,0.20), rgba(6,9,18,0.58))'}"></div>
 
       <div class="tc-mini-badges">

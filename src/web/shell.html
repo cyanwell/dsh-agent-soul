@@ -348,6 +348,41 @@
     background: var(--status-warn-bg, rgba(245, 185, 113, 0.14));
     color: var(--status-warn, #fde68a);
   }
+  .dejavu-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1.5;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-variant-numeric: tabular-nums;
+    border: 1px solid color-mix(in srgb, var(--accent-violet, #A78BFA) 34%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent-violet, #A78BFA) 10%, var(--bg-surface-strong));
+    color: var(--accent-violet, #c4b5fd);
+    cursor: pointer;
+    transition: border-color .16s ease, background .16s ease, color .16s ease;
+  }
+  .dejavu-pill:hover,
+  .dejavu-pill.open {
+    border-color: color-mix(in srgb, var(--accent-violet, #A78BFA) 62%, var(--border-glow));
+    background: color-mix(in srgb, var(--accent-violet, #A78BFA) 18%, var(--bg-surface-strong));
+    color: var(--text-primary, #f3f7ff);
+  }
+  .dejavu-preview {
+    max-width: min(92%, 760px);
+    margin: 0 0 7px;
+    padding: 7px 11px;
+    border-radius: 9px;
+    border: 1px solid color-mix(in srgb, var(--accent-violet, #A78BFA) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent-violet, #A78BFA) 7%, var(--bg-surface-strong));
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--text-secondary, #b8c5dc);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
   .composer-left {
     display: flex;
     align-items: center;
@@ -897,6 +932,17 @@
     background: color-mix(in srgb, var(--accent-violet, #6D28D9) 6%, var(--bg-surface-strong));
     border-color: color-mix(in srgb, var(--accent-violet, #6D28D9) 26%, transparent);
   }
+  [data-color-scheme="light"] .dejavu-pill,
+  [data-theme="paper"] .dejavu-pill {
+    color: var(--accent-violet, #6D28D9);
+    background: color-mix(in srgb, var(--accent-violet, #6D28D9) 8%, var(--bg-surface-strong));
+    border-color: color-mix(in srgb, var(--accent-violet, #6D28D9) 30%, transparent);
+  }
+  [data-color-scheme="light"] .dejavu-preview,
+  [data-theme="paper"] .dejavu-preview {
+    background: color-mix(in srgb, var(--accent-violet, #6D28D9) 5%, var(--bg-surface-strong));
+    border-color: color-mix(in srgb, var(--accent-violet, #6D28D9) 22%, transparent);
+  }
 
   .mobile-sess-toggle { display: none; }
   @media (max-width: 1140px) {
@@ -958,6 +1004,7 @@
           <span id="stageSid">尚未选择会话</span>
           <span id="stageEngine"></span>
           <span class="step-pill" id="stepPill" style="display:none"></span>
+          <span class="dejavu-pill" id="dejavuPill" style="display:none"></span>
         </div>
       </div>
       <div class="stage-actions">
@@ -1146,6 +1193,7 @@ const S = {
   traces: [],
   modalCopyText: '',
   windowTokens: 131072,
+  budgetTokens: 0,
   contextVitals: null,
   huanqiBusy: false,
   contextVitalsTimer: null,
@@ -1165,6 +1213,23 @@ function fmtCompactTokens(n) {
   return formatNum(v);
 }
 
+function syncAsideContextFromVitals(v) {
+  const txtEl = $('vCtxTxt');
+  const barEl = $('vCtxBar');
+  if (!txtEl || !barEl || !v || v.ok === false) return;
+  const budget = Number(v.budgetTokens || v.effectiveBudget || v.windowTokens || S.budgetTokens || S.windowTokens || 0);
+  const used = Number(v.promptTokens ?? v.estimatedTokens ?? v.usedTokens ?? 0);
+  const ratio = Number.isFinite(Number(v.usageRatio))
+    ? Number(v.usageRatio)
+    : (Number.isFinite(Number(v.ratio))
+      ? Number(v.ratio)
+      : (Number.isFinite(Number(v.usagePct)) ? Number(v.usagePct) / 100 : (budget > 0 ? used / budget : 0)));
+  const pct = Math.min(100, Math.max(0, ratio * 100));
+  const srcTag = v.source === 'live-budget' ? '实测' : '估算';
+  txtEl.textContent = fmtCompactTokens(used) + ' / ' + fmtCompactTokens(budget) + ' tok · ' + pct.toFixed(1) + '% (' + srcTag + ')';
+  barEl.style.width = pct.toFixed(1) + '%';
+}
+
 function renderContextVitals(v) {
   const strip = $('lungStrip');
   if (!strip) return;
@@ -1177,38 +1242,78 @@ function renderContextVitals(v) {
     $('lungFill').style.width = '0%';
     return;
   }
-  const lv = LUNG_LEVEL_META[v.level] ? v.level : 'ok';
+  const wm = v.watermark || {};
+  const warnTh = Number.isFinite(Number(wm.warn)) ? Number(wm.warn) : 0.45;
+  const alertTh = Number.isFinite(Number(wm.alert)) ? Number(wm.alert) : 0.60;
+  const compactTh = Number.isFinite(Number(wm.compact)) ? Number(wm.compact) : 0.72;
+  const emergencyTh = Number.isFinite(Number(wm.emergency)) ? Number(wm.emergency) : 0.80;
+
+  const used = Number(v.promptTokens ?? v.estimatedTokens ?? v.usedTokens ?? 0);
+  const budget = Number(v.budgetTokens || v.effectiveBudget || v.windowTokens || S.budgetTokens || S.windowTokens || 131072);
+  const win = Number(v.windowTokens || S.windowTokens || budget || 131072);
+  if (budget > 0) S.budgetTokens = budget;
+  if (win > 0) S.windowTokens = win;
+
+  let ratio = 0;
+  if (Number.isFinite(Number(v.usageRatio))) {
+    ratio = Number(v.usageRatio);
+  } else if (Number.isFinite(Number(v.ratio))) {
+    ratio = Number(v.ratio);
+  } else if (Number.isFinite(Number(v.usagePct))) {
+    ratio = Number(v.usagePct) / 100;
+  } else if (budget > 0) {
+    ratio = used / budget;
+  }
+  // 防止上游回传 usageRatio=0 但真实 used > 0 的错位
+  if (ratio <= 0 && used > 0 && budget > 0) {
+    ratio = used / budget;
+  }
+  const pct = Math.max(0, ratio * 100);
+  const barPct = Math.min(100, pct);
+
+  const computedLevel = ratio >= emergencyTh ? 'emergency'
+    : (ratio >= alertTh ? 'alert' : (ratio >= warnTh ? 'warn' : 'ok'));
+  const lv = LUNG_LEVEL_META[v.level] ? v.level : computedLevel;
   const meta = LUNG_LEVEL_META[lv];
   strip.className = 'lung-strip ' + meta.cls;
   $('lungLevelBadge').textContent = meta.label;
 
-  const est = Number(v.estimatedTokens || 0);
-  const win = Number(v.windowTokens || S.windowTokens || 131072);
-  if (win > 0) S.windowTokens = win;
-  const ratio = Number.isFinite(Number(v.usageRatio))
-    ? Number(v.usageRatio)
-    : (win > 0 ? est / win : 0);
-  const pct = Math.max(0, ratio * 100);
-  const barPct = Math.min(100, pct);
+  const triggerTokens = Number.isFinite(Number(v.triggerTokens)) && Number(v.triggerTokens) > 0
+    ? Math.round(Number(v.triggerTokens))
+    : Math.round(budget * compactTh);
 
-  $('lungTokens').textContent = fmtCompactTokens(est) + ' / ' + fmtCompactTokens(win) + ' tok';
+  $('lungTokens').textContent = fmtCompactTokens(used) + ' / ' + fmtCompactTokens(budget) + ' tok';
   $('lungPct').textContent = pct.toFixed(1) + '%';
   $('lungFrames').textContent = formatNum(v.frameCount || 0) + ' 帧';
   $('lungFill').style.width = barPct.toFixed(2) + '%';
 
-  const wm = v.watermark || {};
+  const tipParts = [
+    '当前上下文 ' + formatNum(used) + ' tok / 有效预算 ' + formatNum(budget) + ' tok (' + pct.toFixed(1) + '%)',
+    '自动换气触发点 ≈ ' + fmtCompactTokens(triggerTokens) + ' tok (' + Math.round(compactTh * 100) + '%)',
+  ];
+  if (win > 0 && win !== budget) {
+    tipParts.push('模型有效窗口 ' + fmtCompactTokens(win) + ' tok (' + (v.contextWindowSource || 'auto') + ')');
+  }
+  if (Number.isFinite(Number(v.historyTokens)) || Number.isFinite(Number(v.systemPrefixTokens))) {
+    tipParts.push('历史 ' + fmtCompactTokens(v.historyTokens || 0) + ' + 系统前缀 ' + fmtCompactTokens(v.systemPrefixTokens || 0));
+  }
+  strip.title = tipParts.join(' · ');
+
   const setTick = (id, key, defVal, labelZh) => {
     const el = $(id);
     if (!el) return;
     const raw = Number.isFinite(Number(wm[key])) ? Number(wm[key]) : defVal;
     const clamped = Math.max(2, Math.min(98, raw * 100));
+    const tokAt = budget > 0 ? Math.round(budget * raw) : 0;
     el.style.left = clamped.toFixed(1) + '%';
-    el.title = labelZh + ' ' + key + ' (' + Math.round(raw * 100) + '%)';
+    el.title = labelZh + ' ' + key + ' (' + Math.round(raw * 100) + '%' + (tokAt > 0 ? (' ≈ ' + fmtCompactTokens(tokAt) + ' tok') : '') + ')';
   };
   setTick('lungTickWarn', 'warn', 0.45, '温和预警线');
   setTick('lungTickAlert', 'alert', 0.60, '警示水位线');
   setTick('lungTickCompact', 'compact', 0.72, '自动压缩线');
   setTick('lungTickEmergency', 'emergency', 0.80, '临界水位线');
+
+  syncAsideContextFromVitals(v);
 
   const btn = $('btnHuanqi');
   if (btn && !S.huanqiBusy) {
@@ -1322,6 +1427,22 @@ function updateStepPill(step, maxSteps, warn = false) {
   if (S.busy) {
     $('composerState').textContent = '运行中 · 步 ' + S.curStep + ' / ' + capLabel + ' · 可插话纠偏';
   }
+}
+
+function updateDejavuPill(count, preview = '') {
+  const pill = $('dejavuPill');
+  if (!pill) return;
+  const n = Number(count) || 0;
+  if (n <= 0) {
+    pill.style.display = 'none';
+    pill.textContent = '';
+    pill.title = '';
+    return;
+  }
+  const cleanPreview = String(preview || '').trim();
+  pill.textContent = '✦ 既视感命中 ×' + n;
+  pill.title = cleanPreview ? ('DejaVu 既视感召回：' + cleanPreview) : 'DejaVu 既视感已为本回合召回历史记忆';
+  pill.style.display = '';
 }
 
 function setRunningUi(running) {
@@ -1632,8 +1753,48 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
   row.className = 'msg-row ai' + (streaming ? ' streaming' : '');
   const who = document.createElement('div');
   who.className = 'msg-who';
-  who.textContent = 'AgentSoul' + (ts ? ' · ' + ts : '');
+  const whoLabel = document.createElement('span');
+  whoLabel.textContent = 'AgentSoul' + (ts ? ' · ' + ts : '');
+  who.appendChild(whoLabel);
   row.appendChild(who);
+
+  let dejavuBtn = null;
+  let dejavuPreviewEl = null;
+  let dejavuTotal = 0;
+  let dejavuPreviews = [];
+  const setDejavuHit = ({ count = 1, preview = '' } = {}) => {
+    const add = Math.max(1, Number(count) || 1);
+    dejavuTotal += add;
+    const p = String(preview || '').trim();
+    if (p && !dejavuPreviews.includes(p)) dejavuPreviews.push(p);
+    const mergedPreview = dejavuPreviews.join('\n');
+    if (!dejavuBtn) {
+      dejavuBtn = document.createElement('button');
+      dejavuBtn.type = 'button';
+      dejavuBtn.className = 'dejavu-pill';
+      dejavuBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!dejavuPreviewEl) return;
+        const willOpen = dejavuPreviewEl.hidden;
+        dejavuPreviewEl.hidden = !willOpen;
+        dejavuBtn.classList.toggle('open', willOpen);
+      });
+      who.appendChild(dejavuBtn);
+    }
+    dejavuBtn.textContent = '✦ 既视感命中 ×' + dejavuTotal;
+    dejavuBtn.title = mergedPreview
+      ? ('DejaVu 既视感召回（点击展开/收起）：\n' + mergedPreview)
+      : 'DejaVu 既视感已为本回合召回相关记忆';
+    if (!dejavuPreviewEl) {
+      dejavuPreviewEl = document.createElement('div');
+      dejavuPreviewEl.className = 'dejavu-preview';
+      dejavuPreviewEl.hidden = true;
+      row.insertBefore(dejavuPreviewEl, thinkDetails || bub);
+    }
+    dejavuPreviewEl.textContent = mergedPreview || 'DejaVu 既视感已命中并静默注入本回合上下文。';
+    return { count: dejavuTotal, preview: mergedPreview };
+  };
 
   let thinkDetails = null;
   let thinkBody = null;
@@ -1690,6 +1851,7 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
     addText(delta) { rawText += delta; update(false); },
     setText(full) { rawText = full; update(false); },
     addReasoning(delta) { rawReason += delta; update(false); },
+    setDejavuHit,
     finish(note) {
       if (note) rawText = rawText ? (rawText + '\n\n> ' + note) : ('> ' + note);
       update(true);
@@ -1772,9 +1934,12 @@ function appendContinueCard(ev) {
 async function openSession(id) {
   if (!id) return;
   S.sid = id;
+  S.contextVitals = null;
   S.traces = [];
+  updateDejavuPill(0);
   renderTraces();
   renderSidebar();
+  scheduleContextVitals(40);
   const sessMeta = S.allSessions.find((x) => x.id === id);
   $('stageTitle').textContent = sessMeta ? sessionLabel(sessMeta) : id;
   $('stageSid').textContent = 'ID ' + id;
@@ -1891,6 +2056,7 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
 
   setRunningUi(true);
   updateStepPill(1, effectiveMaxSteps, false);
+  updateDejavuPill(0);
 
   const empty = $('msgsView').querySelector('.as-empty');
   if (empty) empty.remove();
@@ -1969,6 +2135,20 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
           } else if (o.kind === 'loop_guard') {
             appendNoticeCard('🛡 ' + (o.message || '智能死循环守卫已安全熔断'), 'warn');
             pushTrace('err', 'loop_guard', o.message || '');
+          } else if (o.kind === 'dejavu_hit' || o.type === 'dejavu_hit') {
+            const hitCount = Math.max(1, Number(o.count ?? o.hits ?? (Array.isArray(o.items) ? o.items.length : 1)) || 1);
+            const previewText = String(o.preview ?? o.summary ?? o.snippet ?? '').trim();
+            const merged = ai.setDejavuHit({ count: hitCount, preview: previewText });
+            updateDejavuPill(merged.count, merged.preview);
+            pushTrace('res', '既视感命中 ×' + merged.count, previewText || 'DejaVu 已召回关联记忆');
+          } else if (o.kind === 'compact' || o.kind === 'huanqi' || o.kind === 'checkpoint') {
+            pushTrace('res', '换气压缩', o.message || o.reason || '上下文已自动换气折叠');
+            scheduleContextVitals(120);
+          } else if (o.kind === 'budget' && (o.budgetTokens || o.effectiveBudget || o.estimatedTokens || o.promptTokens)) {
+            S.contextVitals = Object.assign({}, S.contextVitals || {}, { ok: true }, o);
+            renderContextVitals(S.contextVitals);
+          } else if (o.kind === 'done') {
+            scheduleContextVitals(120);
           } else if (o.kind === 'aborted') {
             abortedByServer = true;
             pushTrace('err', 'aborted', o.reason || '已停止');
@@ -2054,15 +2234,18 @@ async function loadVitals() {
     $('vPersonaTxt').textContent = formatNum(pUsed) + ' / ' + formatNum(pBudget) + ' B · ' + pPct + '%';
     $('vPersonaBar').style.width = pPct + '%';
 
-    // 上下文水位（tokens 口径，独立于人格字节口径）
-    if (v.context && Number.isFinite(v.context.keptTokens)) {
+    // 上下文水位（tokens 口径，优先与 /api/context/vitals 的真实预算口径对齐，杜绝 50K+ 上下文误显 0%）
+    if (S.contextVitals && S.contextVitals.ok) {
+      syncAsideContextFromVitals(S.contextVitals);
+    } else if (v.context && Number.isFinite(v.context.keptTokens)) {
       const kept = Number(v.context.keptTokens || 0);
       const folded = Number(v.context.foldedTokens || 0);
-      const ctxPct = S.windowTokens > 0 ? Math.min(100, Math.round((kept / S.windowTokens) * 100)) : 0;
+      const denom = S.budgetTokens || S.windowTokens || 131072;
+      const ctxPct = denom > 0 ? Math.min(100, Math.round((kept / denom) * 100)) : 0;
       $('vCtxTxt').textContent = formatNum(kept) + ' tok（保留 ' + (v.context.kept || 0) + ' 帧 / 折 ' + formatNum(folded) + '）';
       $('vCtxBar').style.width = ctxPct + '%';
     } else {
-      $('vCtxTxt').textContent = '本进程尚未触发回合';
+      $('vCtxTxt').textContent = S.sid ? '同步当前会话肺活量中…' : '本进程尚未触发回合';
       $('vCtxBar').style.width = '0%';
     }
 

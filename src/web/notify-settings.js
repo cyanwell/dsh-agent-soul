@@ -148,9 +148,8 @@ function skeleton() {
     + '<div class="nt-pane" data-nt="edgePane">'
     + row('Edge 音色', 'tts.edge.voice', '<select class="as-select" style="max-width:380px" data-nt="edgeVoice"></select>'
       + '<div class="field-note">Microsoft Edge Neural 免费云端神经语音，无需 API Key。</div>')
-    + row('语速 / 音调', 'tts.edge.rate · pitch', '<div class="nt-inline">'
-      + '<label style="font-size:12px">语速 <input type="number" class="as-input nt-num" min="-50" max="100" step="5" data-nt="edgeRate"> %</label>'
-      + '<label style="font-size:12px">音调 <input type="number" class="as-input nt-num" min="-50" max="50" step="2" data-nt="edgePitch"> Hz</label></div>')
+    + row('Edge 语速', 'tts.edge.rate · -10 ~ +10 档', '<div class="nt-inline"><input type="range" class="nt-range" min="-10" max="10" step="1" data-nt="edgeRate"><span class="nt-val" data-nt="edgeRateVal"></span></div>')
+    + row('Edge 音调', 'tts.edge.pitch', '<div class="nt-inline"><label style="font-size:12px">音调 <input type="number" class="as-input nt-num" min="-50" max="50" step="2" data-nt="edgePitch"> Hz</label></div>')
     + '</div>'
     + '<div class="nt-pane" data-nt="breezePane">'
     + row('接口地址', 'tts.breezeblue.baseUrl', '<input class="as-input" data-nt="bbBase" placeholder="https://api.breeze.blue/v1">')
@@ -312,7 +311,9 @@ function fillTts() {
   $('rateVal').textContent = (((t.local && t.local.rate) || 0) > 0 ? '+' : '') + ((t.local && t.local.rate) ?? 0);
 
   if (t.edge) {
-    if ($('edgeRate') && document.activeElement !== $('edgeRate')) $('edgeRate').value = String(t.edge.rate ?? 0);
+    const er = Math.max(-10, Math.min(10, Math.round(Number(t.edge.rate ?? 0)) || 0));
+    if ($('edgeRate')) $('edgeRate').value = String(er);
+    if ($('edgeRateVal')) $('edgeRateVal').textContent = (er > 0 ? '+' : '') + er + ' 档';
     if ($('edgePitch') && document.activeElement !== $('edgePitch')) $('edgePitch').value = String(t.edge.pitch ?? 0);
   }
   fillEdgeVoices();
@@ -565,7 +566,11 @@ function wire() {
   $('rate').addEventListener('change', (e) => save({ tts: { local: { rate: Number(e.target.value) } } }));
 
   $('edgeVoice').addEventListener('change', (e) => save({ tts: { edge: { voice: e.target.value } } }));
-  onNumber($('edgeRate'), (v) => ({ tts: { edge: { rate: v } } }));
+  $('edgeRate').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    if ($('edgeRateVal')) $('edgeRateVal').textContent = (v > 0 ? '+' : '') + v + ' 档';
+  });
+  $('edgeRate').addEventListener('change', (e) => save({ tts: { edge: { rate: Number(e.target.value) } } }));
   onNumber($('edgePitch'), (v) => ({ tts: { edge: { pitch: v } } }));
 
   $('bbBase').addEventListener('change', (e) => save({ tts: { breezeblue: { baseUrl: e.target.value.trim() } } }));

@@ -20,8 +20,9 @@ use crate::theme::{
     SurfaceStyleOverride, ThemeId, ThemeOverrides, ThemePalette, P3R_CAST_THEMES,
 };
 use crate::ui_assets::{
-    compute_cover_uv, paint_context_atlas_badge, paint_rounded_image, P3rWallpaperCatalog,
-    P3rWallpaperEntry, P3rWallpaperStyle, TextureLruCache, V22AssetLocator, P3R_CHARACTER_SPECS,
+    compute_contain_rect, compute_cover_uv, paint_context_atlas_badge, paint_rounded_image,
+    P3rWallpaperCatalog, P3rWallpaperEntry, P3rWallpaperStyle, TextureLruCache, V22AssetLocator,
+    P3R_CHARACTER_SPECS,
 };
 use crate::ui_kit::{
     action_pill_button, bold_text, interactive_chip, mono_meta, paint_fading_hairline, paint_icon,
@@ -2677,8 +2678,11 @@ fn render_store_theme_card(
                             && !is_ext_busy
                         {
                             state.external_asset_busy_id = Some(entry.id.clone());
-                            let download_url = if ext_url.starts_with("https://") {
-                                ext_url.clone()
+                            let trimmed_ext = ext_url.trim();
+                            let download_url = if trimmed_ext.starts_with("https://")
+                                || trimmed_ext.starts_with("asset://")
+                            {
+                                trimmed_ext.to_string()
                             } else {
                                 String::new()
                             };
@@ -3408,7 +3412,7 @@ fn render_p3r_character_wallpaper_card(
         let thumb_h = if entry.style == P3rWallpaperStyle::AllOut {
             94.0_f32
         } else {
-            116.0_f32
+            156.0_f32
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::click());
         if resp.hovered() {
@@ -3418,27 +3422,43 @@ fn render_p3r_character_wallpaper_card(
         if ui.is_rect_visible(rect) {
             let p = ui.painter();
             let cr = CornerRadius::same(if tp.use_chamfer { 2 } else { 8 });
-            p.rect_filled(rect, cr, ThemeId::P3rReload.palette().surface_0);
+            let card_bg = normalize_p3r_cast_id(entry.character_id)
+                .and_then(p3r_cast_palette)
+                .unwrap_or_else(|| ThemeId::P3rReload.palette())
+                .surface_0;
+            p.rect_filled(rect, cr, card_bg);
 
             let thumb = assets.as_mut().and_then(|a| {
                 a.tex_cache
                     .load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 360)
             });
             if let Some((tex_id, sz)) = thumb {
-                let focus_y = if entry.style == P3rWallpaperStyle::Portrait {
-                    0.22
+                let rounding = if tp.use_chamfer { 2.0 } else { 8.0 };
+                if entry.style == P3rWallpaperStyle::Portrait {
+                    // 负空间立绘（2:3 竖图）：完整 contain 居中呈现，100% 保留人物头冠与发丝绝不裁头，
+                    // 两侧自然融入角色专属原画底色与轻量角色辉光
+                    let clipped = p.with_clip_rect(rect);
+                    paint_radial_glow(
+                        &clipped,
+                        pos2(rect.left() + rect.width() * 0.16, rect.center().y),
+                        62.0,
+                        char_accent,
+                        34,
+                    );
+                    paint_radial_glow(
+                        &clipped,
+                        pos2(rect.right() - rect.width() * 0.16, rect.center().y),
+                        62.0,
+                        char_accent,
+                        34,
+                    );
+                    let fit_rect = compute_contain_rect(rect, sz);
+                    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    paint_rounded_image(&clipped, fit_rect, tex_id, full_uv, 0.0, Color32::WHITE);
                 } else {
-                    0.42
-                };
-                let uv = compute_cover_uv(rect, sz, 0.5, focus_y);
-                paint_rounded_image(
-                    p,
-                    rect,
-                    tex_id,
-                    uv,
-                    if tp.use_chamfer { 2.0 } else { 8.0 },
-                    Color32::WHITE,
-                );
+                    let uv = compute_cover_uv(rect, sz, 0.5, 0.42);
+                    paint_rounded_image(p, rect, tex_id, uv, rounding, Color32::WHITE);
+                }
             } else {
                 let clipped = p.with_clip_rect(rect);
                 paint_radial_glow(
@@ -4355,7 +4375,15 @@ fn render_p3r_cast_theme_card(
         ui.set_width(inner_w);
 
         // 1. 4K 专属缩略图（自动匹配当前 Style 2 总攻击 / Style 1 负空间立绘，缺图时绘制高定 P3R 斜切海报封面）
-        let thumb_h = 98.0_f32;
+        let is_portrait_style = matched_wp
+            .as_ref()
+            .map(|e| e.style == P3rWallpaperStyle::Portrait)
+            .unwrap_or(state.p3r_style_filter == P3rWallpaperStyle::Portrait);
+        let thumb_h = if is_portrait_style {
+            156.0_f32
+        } else {
+            98.0_f32
+        };
         let (thumb_rect, thumb_resp) =
             ui.allocate_exact_size(vec2(inner_w, thumb_h), Sense::click());
         if thumb_resp.hovered() {
@@ -4373,13 +4401,29 @@ fn render_p3r_cast_theme_card(
                     .and_then(|a| a.tex_cache.load_p3r_wallpaper_thumbnail(ui.ctx(), entry, 360))
             });
             if let Some((tex_id, sz)) = tex {
-                let focus_y = if state.p3r_style_filter == P3rWallpaperStyle::Portrait {
-                    0.22
+                if is_portrait_style {
+                    // 负空间立绘（2:3 竖图）：完整 contain 居中绘制，绝不裁头，两侧融入角色专属底色与轻辉光
+                    paint_radial_glow(
+                        &clipped,
+                        pos2(thumb_rect.left() + thumb_rect.width() * 0.16, thumb_rect.center().y),
+                        58.0,
+                        spec.accent_primary,
+                        if cast_pal.is_light { 26 } else { 38 },
+                    );
+                    paint_radial_glow(
+                        &clipped,
+                        pos2(thumb_rect.right() - thumb_rect.width() * 0.16, thumb_rect.center().y),
+                        58.0,
+                        spec.accent_secondary,
+                        if cast_pal.is_light { 22 } else { 32 },
+                    );
+                    let fit_rect = compute_contain_rect(thumb_rect, sz);
+                    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    paint_rounded_image(&clipped, fit_rect, tex_id, full_uv, 0.0, Color32::WHITE);
                 } else {
-                    0.42
-                };
-                let uv = compute_cover_uv(thumb_rect, sz, 0.5, focus_y);
-                paint_rounded_image(&clipped, thumb_rect, tex_id, uv, 2.0, Color32::WHITE);
+                    let uv = compute_cover_uv(thumb_rect, sz, 0.5, 0.42);
+                    paint_rounded_image(&clipped, thumb_rect, tex_id, uv, 2.0, Color32::WHITE);
+                }
                 // 左下轻量梯度遮罩确保序号与英文可读
                 let strip = Rect::from_min_max(
                     pos2(thumb_rect.left(), thumb_rect.bottom() - 24.0),

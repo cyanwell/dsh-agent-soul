@@ -555,8 +555,88 @@ function urlUsesStandardOneBotPort(rawUrl) {
   }
 }
 
+function readAurabotConfigSafe({ aurabot = null, aurabotConfig = null, aurabotDataDir = '', env = process.env } = {}) {
+  if (aurabotConfig && typeof aurabotConfig === 'object') return aurabotConfig;
+  if (aurabot && typeof aurabot.getConfig === 'function') {
+    try {
+      const c = aurabot.getConfig();
+      if (c && typeof c === 'object') return c;
+    } catch { /* ignore */ }
+  }
+  const dir = String(aurabotDataDir || (env && env.AURABOT_DATA_DIR) || '').trim();
+  if (!dir) return null;
+  try {
+    const file = path.join(dir, 'config.json');
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function detectSnowlumaInstallSafe({ aurabot = null, aurabotCfg = null } = {}) {
+  if (aurabot && aurabot.snowluma && typeof aurabot.snowluma.detect === 'function') {
+    try {
+      const det = aurabot.snowluma.detect();
+      if (det && typeof det === 'object') {
+        return {
+          installed: Boolean(det.installed),
+          hasDir: Boolean(det.dir || (aurabotCfg && aurabotCfg.snowluma && String(aurabotCfg.snowluma.dir || '').trim())),
+          version: det.version || null,
+          reason: det.installed ? '' : redactLogSnippet(det.reason || '未检测到 SnowLuma 安装'),
+        };
+      }
+    } catch { /* ignore */ }
+  }
+  const sl = (aurabotCfg && aurabotCfg.snowluma && typeof aurabotCfg.snowluma === 'object') ? aurabotCfg.snowluma : null;
+  const dir = sl ? String(sl.dir || '').trim() : '';
+  if (!dir) return { installed: false, hasDir: false, version: null, reason: '未配置 SnowLuma 目录' };
+  if (/[^\x00-\x7f]/.test(dir)) {
+    return { installed: false, hasDir: true, version: null, reason: 'SnowLuma 目录包含非 ASCII 字符，请改用纯英文路径' };
+  }
+  try {
+    const entry = path.join(dir, 'index.mjs');
+    if (fs.existsSync(entry) && fs.statSync(entry).isFile()) {
+      return { installed: true, hasDir: true, version: null, reason: '' };
+    }
+  } catch { /* ignore */ }
+  return { installed: false, hasDir: true, version: null, reason: '配置目录中未找到 SnowLuma 入口文件 (index.mjs)' };
+}
+
+async function resolveSnowlumaStatus({ aurabot = null, aurabotCfg = null, snowlumaAux = null, status = 'gateway_offline' } = {}) {
+  const inst = detectSnowlumaInstallSafe({ aurabot, aurabotCfg });
+  let running = Boolean(snowlumaAux && snowlumaAux.webUi && snowlumaAux.webUi.reachable);
+  if (!running && aurabot && aurabot.snowluma && typeof aurabot.snowluma.running === 'function') {
+    try {
+      running = Boolean(await aurabot.snowluma.running());
+    } catch { /* ignore */ }
+  }
+  let snowlumaStatus = 'not_installed';
+  if (status === 'ready') {
+    snowlumaStatus = 'ready';
+  } else if (running) {
+    snowlumaStatus = 'running_waiting_qq_login';
+  } else if (inst.installed) {
+    snowlumaStatus = 'installed_not_running';
+  } else {
+    snowlumaStatus = 'not_installed';
+  }
+  return {
+    snowlumaStatus,
+    installed: inst.installed,
+    running,
+    hasDir: inst.hasDir,
+    version: inst.version,
+    reason: inst.reason,
+  };
+}
+
 async function probeQqGatewayInternal({
   config = {},
+  aurabot = null,
+  aurabotConfig = null,
+  aurabotDataDir = '',
   onebotConfigPath = '',
   httpUrl = '',
   wsUrl = '',
@@ -573,13 +653,19 @@ async function probeQqGatewayInternal({
 } = {}) {
   const cfgIngOb = (config && config.events && config.events.ingress && config.events.ingress.onebot) || {};
   const cfgEgOb = (config && config.events && config.events.egress && config.events.egress.onebot) || {};
+  const aurabotCfg = readAurabotConfigSafe({ aurabot, aurabotConfig, aurabotDataDir, env });
+  const abSl = (aurabotCfg && aurabotCfg.snowluma && typeof aurabotCfg.snowluma === 'object') ? aurabotCfg.snowluma : {};
+  const abOb = (aurabotCfg && aurabotCfg.onebot && typeof aurabotCfg.onebot === 'object') ? aurabotCfg.onebot : {};
+  const slWebUiFallback = (!snowlumaWebUiUrl && Number(abSl.webuiPort) > 0)
+    ? `http://127.0.0.1:${Number(abSl.webuiPort)}`
+    : snowlumaWebUiUrl;
 
   const parsedObCfg = parseOneBotConfigInternal(onebotConfigPath, env, config);
 
   const explicitHttp = normalizeHttpUrl(httpUrl);
   const explicitWs = normalizeWsUrl(wsUrl);
-  const configHttp = normalizeHttpUrl(cfgEgOb.httpUrl);
-  const configWs = normalizeWsUrl(cfgIngOb.wsUrl);
+  const configHttp = normalizeHttpUrl(cfgEgOb.httpUrl) || normalizeHttpUrl(abOb.httpUrl) || normalizeHttpUrl(abSl.httpUrl);
+  const configWs = normalizeWsUrl(cfgIngOb.wsUrl) || normalizeWsUrl(abOb.wsUrl) || normalizeWsUrl(abSl.wsUrl);
   const obCfgHttp = parsedObCfg ? parsedObCfg.httpUrl : '';
   const obCfgWs = parsedObCfg ? parsedObCfg.wsUrl : '';
 
@@ -693,7 +779,7 @@ async function probeQqGatewayInternal({
   let snowluma = null;
   if (shouldRunSnowLumaAux) {
     snowluma = await probeSnowLumaAux({
-      snowlumaWebUiUrl,
+      snowlumaWebUiUrl: slWebUiFallback,
       snowlumaLogDir,
       onebotConfigPath,
       env,
@@ -712,6 +798,12 @@ async function probeQqGatewayInternal({
         : '';
       hint = `检测到 SnowLuma WebUI (${snowluma.webUi.url}) 在线，但 OneBot HTTP/WS 端口尚未就绪（snowluma_hook_pending）${logExtra}。通常是 QQ 客户端 Hook 注入挂起或未登录，请检查 QQ 客户端并重新启动注入后再试。`;
     }
+  }
+
+  const slRuntime = await resolveSnowlumaStatus({ aurabot, aurabotCfg, snowlumaAux: snowluma, status });
+  if (status === 'gateway_offline' && slRuntime.snowlumaStatus === 'installed_not_running' && substatus !== 'snowluma_hook_pending') {
+    nextAction = 'start_snowluma';
+    hint = '检测到本机已安装 SnowLuma 网关但尚未运行（installed_not_running）。请启动 SnowLuma 或点击「一键连接」自动拉起网关。';
   }
 
   const configSource = explicitHttp || explicitWs
@@ -748,6 +840,14 @@ async function probeQqGatewayInternal({
       nickname: selectedHttp ? selectedHttp.nickname : '',
     },
     ...(snowluma ? { snowluma } : {}),
+    snowlumaStatus: slRuntime.snowlumaStatus,
+    snowlumaInstall: {
+      installed: slRuntime.installed,
+      running: slRuntime.running,
+      hasDir: slRuntime.hasDir,
+      version: slRuntime.version,
+      reason: slRuntime.reason,
+    },
     hasToken: Boolean(secretToken),
     tokenEnv: resolvedTokenEnv || (secretToken ? DEFAULT_ONEBOT_TOKEN_ENV : ''),
     tokenSource,
@@ -795,11 +895,14 @@ export async function connectQqOneClick({
   eventsIngress = null,
   outbox = null,
   aurabot = null,
+  aurabotConfig = null,
+  aurabotDataDir = '',
   options = {},
   env = process.env,
   onReloadIngress = null,
   onReloadOutbox = null,
   onSyncAurabotConfig = null,
+  onStartSnowluma = null,
   fetchImpl = globalThis.fetch,
   tcpProbeImpl = tcpProbeUrl,
 } = {}) {
@@ -818,9 +921,11 @@ export async function connectQqOneClick({
   const opts = options && typeof options === 'object' ? options : {};
   const steps = [];
 
-  // Step 1: 探诊网关
-  const { probe, secretToken, resolvedOnebotConfigPath } = await probeQqGatewayInternal({
+  const runProbeOnce = () => probeQqGatewayInternal({
     config,
+    aurabot,
+    aurabotConfig,
+    aurabotDataDir,
     onebotConfigPath: opts.onebotConfigPath || '',
     httpUrl: opts.httpUrl || '',
     wsUrl: opts.wsUrl || '',
@@ -833,12 +938,68 @@ export async function connectQqOneClick({
     discoverFallback: Boolean(opts.discoverFallback),
   });
 
+  // Step 1: 探诊网关
+  let { probe, secretToken, resolvedOnebotConfigPath } = await runProbeOnce();
+
   steps.push({
     id: 'probe_gateway',
     ok: probe.status === 'ready',
     status: probe.status,
+    snowlumaStatus: probe.snowlumaStatus,
     detail: probe.hint,
   });
+
+  // Step 1b: 若端口离线且本机已安装 SnowLuma，支持 autoStartSnowluma 自动先拉起 SnowLuma 并等待网关就绪
+  const wantAutoStartSnowluma = Boolean(opts.autoStartSnowluma);
+  const startSnowlumaFn = typeof onStartSnowluma === 'function'
+    ? onStartSnowluma
+    : (aurabot && aurabot.snowluma && typeof aurabot.snowluma.start === 'function'
+        ? () => aurabot.snowluma.start()
+        : null);
+
+  if (
+    wantAutoStartSnowluma
+    && probe.status === 'gateway_offline'
+    && probe.snowlumaStatus === 'installed_not_running'
+    && startSnowlumaFn
+  ) {
+    let startRes = null;
+    try {
+      startRes = await Promise.resolve(startSnowlumaFn());
+    } catch (err) {
+      startRes = { ok: false, message: redactSecret(String((err && err.message) || err), [secretToken]) };
+    }
+    const startOk = startRes == null ? true : startRes.ok !== false;
+    steps.push({
+      id: 'start_snowluma',
+      ok: startOk,
+      detail: startOk
+        ? (String((startRes && startRes.message) || '已启动 SnowLuma 网关，正在等待 OneBot 端口就绪…'))
+        : ('启动 SnowLuma 失败：' + String((startRes && startRes.message) || '未知错误')),
+    });
+    if (startOk) {
+      const waitMs = Math.max(200, Math.min(30000, Number(opts.snowlumaWaitMs) || 8000));
+      const pollMs = Math.max(50, Math.min(2000, Number(opts.snowlumaPollMs) || 500));
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, pollMs));
+        const nextProbeRes = await runProbeOnce();
+        probe = nextProbeRes.probe;
+        if (nextProbeRes.secretToken) secretToken = nextProbeRes.secretToken;
+        if (nextProbeRes.resolvedOnebotConfigPath) resolvedOnebotConfigPath = nextProbeRes.resolvedOnebotConfigPath;
+        if (probe.status === 'ready' || probe.status === 'not_logged_in' || probe.status === 'auth_failed') {
+          break;
+        }
+      }
+      steps.push({
+        id: 'probe_gateway_after_start',
+        ok: probe.status === 'ready',
+        status: probe.status,
+        snowlumaStatus: probe.snowlumaStatus,
+        detail: probe.hint,
+      });
+    }
+  }
 
   const forceWrite = Boolean(opts.forceWrite);
   if (probe.status !== 'ready' && !forceWrite) {
@@ -848,6 +1009,7 @@ export async function connectQqOneClick({
       connected: false,
       status: probe.status,
       substatus: probe.substatus,
+      snowlumaStatus: probe.snowlumaStatus,
       steps,
       probe,
       nextAction: probe.nextAction,
@@ -1135,6 +1297,7 @@ export async function connectQqOneClick({
     connected,
     status: probe.status,
     substatus: probe.substatus,
+    snowlumaStatus: probe.snowlumaStatus,
     steps,
     config: {
       ingressMode: 'direct-ws',
@@ -1152,6 +1315,145 @@ export async function connectQqOneClick({
     hint: connected
       ? `QQ / OneBot 通道已一键打通（${probe.login.nickname || probe.login.userId}），入站 WS 与出站 HTTP 均已就绪！`
       : `配置已保存，但通道尚未完全就绪：${probe.hint}`,
+  };
+}
+
+/**
+ * 将 AuraBot 磁盘/Rust 权威配置热同步到 Core 侧传输层（eventsIngress / outbox / qqRuntime）。
+ *   · 用户通过 POST /api/aurabot/rust/api/config 或 /aurabot/api/config 切换 enabled / gateway / onebot / snowluma 后，
+ *     立刻生效，无需重启 Core；
+ *   · 严守零明文写盘铁律：若配置中含 token，仅注入进程内存 env[tokenEnv]，绝不写入 Core config.json 或回显日志。
+ */
+export function syncCoreTransportFromAurabotConfig({
+  aurabotConfig = null,
+  aurabot = null,
+  aurabotDataDir = '',
+  config = {},
+  env = process.env,
+  onReloadOutbox = null,
+  onReloadIngress = null,
+} = {}) {
+  const abCfg = readAurabotConfigSafe({ aurabot, aurabotConfig, aurabotDataDir, env });
+  if (!abCfg || typeof abCfg !== 'object' || !config || typeof config !== 'object') {
+    return { synced: false, reason: 'no-aurabot-config' };
+  }
+
+  const enabled = abCfg.enabled === true;
+  const gw = String(abCfg.gateway || 'snowluma').trim().toLowerCase();
+  const abOb = (abCfg.onebot && typeof abCfg.onebot === 'object') ? abCfg.onebot : {};
+  const abSl = (abCfg.snowluma && typeof abCfg.snowluma === 'object') ? abCfg.snowluma : {};
+  let autoSlEp = null;
+  if (gw === 'snowluma' && aurabot && aurabot.snowluma && typeof aurabot.snowluma.endpoint === 'function') {
+    try { autoSlEp = aurabot.snowluma.endpoint() || null; } catch { autoSlEp = null; }
+  }
+
+  const httpUrl = gw === 'onebot'
+    ? (normalizeHttpUrl(abOb.httpUrl) || normalizeHttpUrl(abSl.httpUrl))
+    : (normalizeHttpUrl(abSl.httpUrl) || normalizeHttpUrl(abOb.httpUrl) || normalizeHttpUrl(autoSlEp && autoSlEp.httpUrl));
+  const wsUrl = gw === 'onebot'
+    ? (normalizeWsUrl(abOb.wsUrl) || normalizeWsUrl(abSl.wsUrl))
+    : (normalizeWsUrl(abSl.wsUrl) || normalizeWsUrl(abOb.wsUrl) || normalizeWsUrl(autoSlEp && autoSlEp.wsUrl));
+  const memToken = String(
+    (gw === 'onebot' ? (abOb.accessToken || abOb.token || abOb.httpToken || abOb.wsToken) : '')
+    || abSl.wsToken
+    || abSl.httpToken
+    || abOb.wsToken
+    || abOb.httpToken
+    || (autoSlEp && (autoSlEp.wsToken || autoSlEp.httpToken))
+    || ''
+  ).trim();
+  const botQq = String(abCfg.botQQ || abCfg.botQq || '').replace(/\D+/g, '');
+
+  const cfgEvents = (config.events && typeof config.events === 'object') ? config.events : {};
+  const cfgIng = (cfgEvents.ingress && typeof cfgEvents.ingress === 'object') ? cfgEvents.ingress : {};
+  const cfgIngOb = (cfgIng.onebot && typeof cfgIng.onebot === 'object') ? cfgIng.onebot : {};
+  const cfgEg = (cfgEvents.egress && typeof cfgEvents.egress === 'object') ? cfgEvents.egress : {};
+  const cfgEgOb = (cfgEg.onebot && typeof cfgEg.onebot === 'object') ? cfgEg.onebot : {};
+
+  let tokenEnv = String(cfgIngOb.tokenEnv || cfgEgOb.tokenEnv || '').trim();
+  if (memToken && env) {
+    if (!tokenEnv || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)) {
+      tokenEnv = DEFAULT_ONEBOT_TOKEN_ENV;
+    }
+    env[tokenEnv] = memToken;
+  }
+
+  const prevIngMode = String(cfgIng.mode || 'off');
+  const prevIngWs = normalizeWsUrl(cfgIngOb.wsUrl);
+  const prevEgMode = String(cfgEg.mode || 'off');
+  const prevEgHttp = normalizeHttpUrl(cfgEgOb.httpUrl);
+
+  let changedIngress = false;
+  let changedOutbox = false;
+
+  if (!enabled) {
+    if (prevIngMode !== 'off') {
+      config.events = {
+        ...cfgEvents,
+        ingress: { ...cfgIng, mode: 'off' },
+        egress: prevEgMode !== 'off' ? { ...cfgEg, mode: 'off' } : cfgEg,
+      };
+      changedIngress = true;
+      changedOutbox = prevEgMode !== 'off';
+    } else if (prevEgMode !== 'off') {
+      config.events = {
+        ...cfgEvents,
+        egress: { ...cfgEg, mode: 'off' },
+      };
+      changedOutbox = true;
+    }
+  } else {
+    const nextIng = { ...cfgIng };
+    const nextEg = { ...cfgEg };
+    if (wsUrl) {
+      const nextIngOb = {
+        ...cfgIngOb,
+        wsUrl,
+        ...(tokenEnv ? { tokenEnv } : {}),
+        ...(botQq ? { selfId: botQq } : {}),
+      };
+      if (prevIngMode !== 'direct-ws' || prevIngWs !== wsUrl || cfgIngOb.selfId !== nextIngOb.selfId || cfgIngOb.tokenEnv !== nextIngOb.tokenEnv) {
+        nextIng.mode = 'direct-ws';
+        nextIng.onebot = nextIngOb;
+        changedIngress = true;
+      }
+    }
+    if (httpUrl) {
+      const nextEgOb = {
+        ...cfgEgOb,
+        httpUrl,
+        ...(tokenEnv ? { tokenEnv } : {}),
+      };
+      if (prevEgMode !== 'onebot-http' || prevEgHttp !== httpUrl || cfgEgOb.tokenEnv !== nextEgOb.tokenEnv) {
+        nextEg.mode = 'onebot-http';
+        nextEg.onebot = nextEgOb;
+        changedOutbox = true;
+      }
+    }
+    if (changedIngress || changedOutbox) {
+      config.events = { ...cfgEvents, ingress: nextIng, egress: nextEg };
+    }
+  }
+
+  if (changedOutbox) {
+    if (typeof onReloadOutbox === 'function') {
+      try { onReloadOutbox(); } catch { /* ignore */ }
+    } else {
+      try { syncQqRuntimeFromConfig(config, env); } catch { /* ignore */ }
+    }
+  }
+  if (changedIngress && typeof onReloadIngress === 'function') {
+    try { onReloadIngress(); } catch { /* ignore */ }
+  }
+
+  return {
+    synced: true,
+    enabled,
+    gateway: gw,
+    httpUrl,
+    wsUrl,
+    changedOutbox,
+    changedIngress,
   };
 }
 
@@ -1221,6 +1523,8 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
     try {
       const probe = await probeQqGateway({
         config: deps.config || {},
+        aurabot: typeof deps.getAurabot === 'function' ? deps.getAurabot() : (deps.aurabot || null),
+        aurabotDataDir: deps.aurabotDataDir || '',
         onebotConfigPath: sp.get('onebotConfigPath') || '',
         httpUrl: sp.get('httpUrl') || '',
         wsUrl: sp.get('wsUrl') || '',
@@ -1271,11 +1575,13 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
       eventsIngress: typeof deps.getEventsIngress === 'function' ? deps.getEventsIngress() : (deps.eventsIngress || null),
       outbox: typeof deps.getOutbox === 'function' ? deps.getOutbox() : (deps.outbox || null),
       aurabot: typeof deps.getAurabot === 'function' ? deps.getAurabot() : (deps.aurabot || null),
+      aurabotDataDir: deps.aurabotDataDir || '',
       options: body,
       env: deps.env || process.env,
       onReloadIngress: deps.onReloadIngress || null,
       onReloadOutbox: deps.onReloadOutbox || null,
       onSyncAurabotConfig: deps.onSyncAurabotConfig || null,
+      onStartSnowluma: deps.onStartSnowluma || null,
       fetchImpl: deps.fetchImpl || globalThis.fetch,
       tcpProbeImpl: deps.tcpProbeImpl || tcpProbeUrl,
     });

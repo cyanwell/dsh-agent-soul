@@ -668,7 +668,7 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
   }
   const models = modelIds.length
     ? modelIds
-    : (preset ? preset.models.map((m) => m.id) : (r.model ? [String(r.model)] : []));
+    : (preset ? preset.models.map((m) => m.id) : ((r.model || r.defaultModel) ? [String(r.model || r.defaultModel)] : []));
   const providerContextWindow = Number.isFinite(Number(r.contextWindow)) && Number(r.contextWindow) >= 2048
     ? Math.floor(Number(r.contextWindow))
     : null;
@@ -683,7 +683,7 @@ function normalizeProviderProfile(id, raw, fallbackAuthStyle = '') {
     apiKey: typeof r.apiKey === 'string' ? r.apiKey : '',
     apiKeySource: r.apiKeySource || (r.apiKey ? 'config' : 'none'),
     apiKeyRef: typeof r.apiKeyRef === 'string' ? r.apiKeyRef : '',
-    model: String(r.model || (models[0] || (protocol === 'gemini' ? 'gemini-2.5-flash' : protocol === 'anthropic' ? 'claude-sonnet-4-5' : 'deepseek-chat'))),
+    model: String(r.model || r.defaultModel || (models[0] || (protocol === 'gemini' ? 'gemini-2.5-flash' : protocol === 'anthropic' ? 'claude-sonnet-4-5' : 'deepseek-chat'))),
     models,
     modelOverrides,
     contextWindow: providerContextWindow,
@@ -798,7 +798,9 @@ export class LlmClient {
                 apiKey: (typeof spec.apiKey === 'string' && spec.apiKey.trim()) ? spec.apiKey : defaultProfile.apiKey,
                 apiKeySource: spec.apiKeySource || (spec.apiKey ? 'config' : defaultProfile.apiKeySource),
                 apiKeyRef: (typeof spec.apiKeyRef === 'string' && spec.apiKeyRef.trim()) ? spec.apiKeyRef : defaultProfile.apiKeyRef,
-                model: (typeof spec.model === 'string' && spec.model.trim()) ? spec.model : defaultProfile.model,
+                model: (typeof spec.model === 'string' && spec.model.trim())
+                  ? spec.model
+                  : ((typeof spec.defaultModel === 'string' && spec.defaultModel.trim()) ? spec.defaultModel : defaultProfile.model),
                 maxTokens: spec.maxTokens != null ? spec.maxTokens : defaultProfile.maxTokens,
                 temperature: spec.temperature != null ? spec.temperature : defaultProfile.temperature,
                 authStyle: (typeof spec.authStyle === 'string' && spec.authStyle.trim()) ? spec.authStyle : defaultProfile.authStyle,
@@ -864,8 +866,12 @@ export class LlmClient {
 
   /** 解析单次调用最终生效的供应商档案（支持传 provider / model / protocol / baseUrl / apiKey / reasoningEffort 覆盖）。 */
   resolveProfile(callOpts) {
-    const c = callOpts && typeof callOpts === 'object' ? callOpts : null;
+    const c = callOpts && typeof callOpts === 'object' ? callOpts : {};
+    const activeProviderProf = (this.providers && this.provider && this.providers.has(this.provider))
+      ? this.providers.get(this.provider)
+      : null;
     const defaultProf = {
+      ...(activeProviderProf || {}),
       id: this.provider,
       name: this.providerName,
       protocol: this.protocol,
@@ -878,9 +884,11 @@ export class LlmClient {
       promptCache: this.promptCache,
       promptCacheKey: this.promptCacheKey || '',
       authStyle: this.authStyle,
+      modelOverrides: (activeProviderProf && activeProviderProf.modelOverrides) ? activeProviderProf.modelOverrides : {},
+      modelContextWindows: (activeProviderProf && activeProviderProf.modelContextWindows) ? activeProviderProf.modelContextWindows : {},
+      contextWindow: (activeProviderProf && activeProviderProf.contextWindow) ?? this.contextWindow ?? null,
       signal: null,
     };
-    if (!c) return defaultProf;
 
     const reqProvider = c.provider ? String(c.provider).trim() : '';
     let baseProf = defaultProf;
@@ -903,6 +911,9 @@ export class LlmClient {
           maxTokens: this.maxTokens,
           temperature: this.temperature,
           authStyle: this._explicitAuthStyle || defaultAuthStyleFor(protocol),
+          modelOverrides: {},
+          modelContextWindows: {},
+          contextWindow: null,
         };
       }
     }
@@ -923,10 +934,16 @@ export class LlmClient {
       ? c.reasoningEffort
       : ((modelOv && modelOv.defaultReasoningEffort) ? modelOv.defaultReasoningEffort : this.reasoningEffort);
     const resolvedEffort = normalizeReasoningEffort(rawEffort);
+    const baseMaxTokens = baseProf.maxTokens != null ? Number(baseProf.maxTokens) : this.maxTokens;
     const resolvedMaxTokens = c.maxTokens != null
       ? Number(c.maxTokens)
-      : ((modelOv && Number(modelOv.maxTokens) >= 256) ? Number(modelOv.maxTokens) : baseProf.maxTokens);
+      : ((modelOv && Number(modelOv.maxTokens) >= 256) ? Number(modelOv.maxTokens) : baseMaxTokens);
     const resolvedStrictNoThinking = Boolean(c.strictNoThinking) || Boolean(modelOv && modelOv.disableThinkingCompat);
+    const resolvedContextWindow = (modelOv && Number(modelOv.contextWindow) >= 2048)
+      ? Math.floor(Number(modelOv.contextWindow))
+      : ((baseProf.modelContextWindows && resolvedModel && Number(baseProf.modelContextWindows[resolvedModel]) >= 2048)
+          ? Math.floor(Number(baseProf.modelContextWindows[resolvedModel]))
+          : (Number(baseProf.contextWindow) >= 2048 ? Math.floor(Number(baseProf.contextWindow)) : null));
     const resolvedCacheKey = c.promptCacheKey !== undefined
       ? String(c.promptCacheKey || '').trim()
       : (this.promptCacheKey || '');
@@ -938,6 +955,7 @@ export class LlmClient {
       apiKey: c.apiKey != null ? String(c.apiKey) : baseProf.apiKey,
       model: resolvedModel,
       maxTokens: resolvedMaxTokens,
+      contextWindow: resolvedContextWindow,
       temperature: c.temperature != null ? Number(c.temperature) : baseProf.temperature,
       reasoningEffort: resolvedEffort,
       strictNoThinking: resolvedStrictNoThinking,

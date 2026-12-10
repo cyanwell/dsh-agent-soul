@@ -69,6 +69,57 @@ export function resolveVectorsDbForMetaDb(metaDb) {
   }
 }
 
+/**
+ * 若 metaDb 同目录存在 vectors.sqlite，则打开并返回其句柄；否则返回 null。
+ */
+export function openVectorsStoreForMetaDb(metaDb, options = {}) {
+  const vecPath = resolveVectorsDbForMetaDb(metaDb);
+  if (!vecPath) return null;
+  return openVectorsStore(vecPath, options);
+}
+
+/**
+ * 在向量库中幂等登记模型规格并校验 collision（与 meta.sqlite 同口径）。
+ */
+export function ensureVectorModelInDb(vecDb, s) {
+  ensureVectorsSchema(vecDb);
+  vecDb.prepare(
+    'INSERT OR IGNORE INTO echo_vector_models (model_key,model_id,model_revision,model_sha256,tokenizer_spec,preprocess_spec,pooling_spec,normalize,dimension,max_seq_length,spec_sha256,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+  ).run(
+    s.modelKey, s.modelId, s.revision, s.modelSha256,
+    s.tokenizerSpec, s.preprocessSpec, s.poolingSpec,
+    s.normalize ? 1 : 0, s.dimension, s.maxSeqLength, s.specSha256,
+    new Date().toISOString(),
+  );
+  const row = vecDb.prepare('SELECT * FROM echo_vector_models WHERE model_key=?').get(s.modelKey);
+  if (
+    !row
+    || row.model_id !== s.modelId
+    || row.model_revision !== s.revision
+    || row.model_sha256 !== s.modelSha256
+    || row.tokenizer_spec !== s.tokenizerSpec
+    || row.preprocess_spec !== s.preprocessSpec
+    || row.pooling_spec !== s.poolingSpec
+    || row.normalize !== (s.normalize ? 1 : 0)
+    || row.dimension !== s.dimension
+    || row.max_seq_length !== s.maxSeqLength
+    || row.spec_sha256 !== s.specSha256
+  ) {
+    failVec('ECHO_VECTOR_SPEC_COLLISION', 'stored model spec differs for identical model_key');
+  }
+  return row;
+}
+
+/**
+ * 记录某 echo_source_id 写入 vectors.sqlite 时的权威 generation，便于一致性观测。
+ */
+export function recordVectorsSourceGeneration(vecDb, echoSourceId, generation, now = new Date().toISOString()) {
+  if (!vecDb || !echoSourceId || !Number.isFinite(Number(generation))) return;
+  vecDb.prepare(
+    'INSERT INTO vectors_store_meta (k, v, updated_at) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, updated_at=excluded.updated_at',
+  ).run('source_generation:' + String(echoSourceId), String(Number(generation)), now);
+}
+
 // ── Schema 初始化 ──────────────────────────────────────────────────────────
 
 export const VECTORS_SCHEMA_SQL = [

@@ -33,6 +33,27 @@
 - **更新弹窗 SHA256 误报彻底修复（PR #52 + 后端同源修复）**：后端 `update-checker.mjs` 在 `idle` / `downloading` 阶段将 `sha256Verified` 复位为 `null`（仅真失败时为 `false`）；桌面端更新弹窗在 `downloading` / `idle` 隐藏残留红字、`verifying` 始终正确显示「SHA256 校验中…」。
 - **安全与打包全量加固**：主题商店 CSS 注入白名单、Windows 保留设备名拦截与 SHA256 强制校验；GitHub 协作预览内容哈希一致、异步非阻塞、单飞锁与 `stdin` 传正文；Always-On Intent / HPA 停用泄漏与 RPC 超时防 FIFO 错位；便携更新脚本 UTF-8 BOM 与重算 SHA256；分发包补全 `gsv.cpp/`，补丁包 `htmlpatch.zip` 递归纳入 `src/web/shared/`。
 
+### 5. 实机打通与全链路穿透审计深度修补（Stable 定版）
+- **根治换气 36K/50K 死循环 & 肺活量 0% 脱节**：
+  - 取消 `DEFAULTS.context.maxTokens = 40000` 遗留硬截断（改默认 `null`、预算比 `0.90`），修复 `computeEffectiveContextBudget` 对 `maxTokens=65536` 的过度预留，使 128K 模型有效预算恢复至 ~97K、`deepseek-v4*` 正确识别 1M 窗口；
+  - 增设最小历史体量、最小净省收益门槛与步间冷却，彻底杜绝 0-token 空压破坏 KV 缓存；每步热读 `config.context.*` 实时联动设置窗；
+  - 统一后端 `/api/context/vitals`、桌面端底栏肺活量、右翼 Powertools 实时 Quota 与 Web 对话壳，切换会话 / 换气 / 回合结束即时刷新，彻底消灭「右翼 77K、下方 0%」错位；Web 设置页新增实时有效预算预览。
+- **彻底修补向量分层半迁移（社区反馈）**：
+  - 同目录存在 `vectors.sqlite` 时，词向量/句窗向量/模型登记与生产向量化脚本全部自动切换写入与读取 `vectors.sqlite`，彻底消除双库分裂；
+  - `partially-tiered` 过渡态下提供带 `generation + content_hash` 严校的安全回退，严禁面板建议删除仍在服役的 `meta.sqlite` 向量表，并在 Web/ECHO 体检页给出三步安全迁移指引。
+- **P3R 负空间立绘壁纸防裁头 + 双线程全异步零卡顿解码**：
+  - 桌面端画廊卡片改完整 `contain` 不裁切（头顶到裙摆 100% 露出），全屏背景/灵境舞台/Web 背景竖图锁死顶部锚点 (`focus_y = 0.0` / `center top`) 绝不切头；
+  - 缩略图与 4K 全图全面迁移至双后台异步解码线程（全图预缩放到 2560px + 连点跳过过期代际 + 上一帧无缝托底 + 单帧最多上传 2 张纹理），彻底消除快速切图卡顿与误报 `Core 离线`；
+  - 补传 `AgentSoul-P3R-18-4K-Wallpapers.zip` 至 Release 附件并打通桌面端/后端下载协议（修复 `asset://` 误传 400）。
+- **AuraBot / SnowLuma 一键拉起、状态口径与语音全链路打通**：
+  - 解除 `mount.mjs` 对 `AURABOT_NO_CONNECT` 的误锁，新增 SnowLuma 常见目录自动探测、`connectQqOneClick({ autoStartSnowluma: true })`、网关离线「启动 SnowLuma 网关」快捷按钮及改配置免重启热重连 QQ；
+  - 明确区分 Rust 控制面与 Core 托管 QQ 消息面状态口径，不再在 standby 下误标已连通 QQ 为离线；
+  - 统一兼容 Rust 扁平语音字段与 Node 嵌套语音结构（补通 `breeze` / `fish` / `volcano` / `minimax` 合成），修复 Web Edge 语速滑块 `-50..100` 报 400。
+- **逐模型自定义配置、既视感 DejaVu 3.1.0、自主思考热生效与 `Core 离线` 防抖**：
+  - 修复默认对话未传 `provider` 时 `LlmClient.resolveProfile()` 静默丢弃 `modelOverrides`、保存单模型/改自定义供应商清空其它模型覆写、`model` vs `defaultModel` 错位、桌面端未编辑模型被固化覆写及 24 条静默截断；
+  - 升级内置 DejaVu 至 `3.1.0` 并修复插件加载器同版本号旧用户副本遮蔽官方修复（打破实机 0 命中死锁），`timeoutMs` 放宽至 3000ms，命中时发射轻量 `dejavu_hit` SSE 徽章事件；
+  - `autonomy` 支持 `reconfigure()` 热启停与参数刷新无需重启；桌面端健康检查超时放宽至 6s 并新增连续 3 次失败防抖与活跃流式抑制，根治偶发抖动闪红 `Core 离线`。
+
 ---
 
 ## 升级说明

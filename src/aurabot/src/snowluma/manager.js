@@ -7,9 +7,14 @@
 import { spawn, execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import net from 'node:net'
 import { registerSecret } from '../core/redact.js'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_APP_ROOT = resolve(HERE, '..', '..', '..', '..')
 
 export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest'
 
@@ -23,22 +28,86 @@ function readJsonSafe(file) {
   }
 }
 
-/** 主人装好的 SnowLuma 在不在、是什么版本。 */
-export function detectInstall(dir) {
+/** SnowLuma 常见安装位置（按优先级排列，自动去重）。 */
+export function defaultSnowLumaCandidates(appRoot = DEFAULT_APP_ROOT) {
+  const root = String(appRoot || DEFAULT_APP_ROOT).trim() || DEFAULT_APP_ROOT
+  const raw = [
+    join(root, 'snowluma'),
+    resolve(root, '..', 'snowluma'),
+    join('D:\\', 'AI', 'snowluma'),
+    join(homedir(), '.dsh', 'snowluma'),
+    'C:\\Aurabot\\snowluma',
+  ]
+  const seen = new Set()
+  const out = []
+  for (const cand of raw) {
+    const clean = String(cand || '').trim()
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+  }
+  return out
+}
+
+function inspectSnowLumaDir(dir) {
   const d = String(dir || '').trim()
-  if (!d) return { installed: false, reason: '还没填 SnowLuma 目录' }
-  if (/[^\x00-\x7f]/.test(d)) return { installed: false, reason: '目录里有中文，请换成纯英文路径（例如 C:\\Aurabot\\snowluma）' }
+  if (!d) return { ok: false, reason: '还没填 SnowLuma 目录' }
+  if (/[^\x00-\x7f]/.test(d)) return { ok: false, reason: '目录里有中文，请换成纯英文路径（例如 C:\\Aurabot\\snowluma）' }
   const entry = join(d, 'index.mjs')
-  if (!existsSync(entry)) return { installed: false, reason: `在 ${d} 里没找到 index.mjs，请确认解压位置` }
+  if (!existsSync(entry)) return { ok: false, reason: `在 ${d} 里没找到 index.mjs，请确认解压位置` }
   const nodeExe = join(d, 'node.exe')
   const release = readJsonSafe(join(d, 'release.json')) || {}
   return {
-    installed: true,
+    ok: true,
     dir: d,
     entry,
     nodeExe: existsSync(nodeExe) ? nodeExe : '',
     version: release.version || readJsonSafe(join(d, 'package.json'))?.version || '?',
   }
+}
+
+/** 主人装好的 SnowLuma 在不在、是什么版本；配置目录缺失或无效时自动按优先级探测常见安装路径。 */
+export function detectInstall(dir, opts = {}) {
+  const d = String(dir || '').trim()
+  const direct = inspectSnowLumaDir(d)
+  if (direct.ok) {
+    return {
+      installed: true,
+      dir: direct.dir,
+      entry: direct.entry,
+      nodeExe: direct.nodeExe,
+      version: direct.version,
+      autoDiscovered: false,
+    }
+  }
+
+  if (opts.autoDiscover !== false) {
+    const candidates = Array.isArray(opts.candidates)
+      ? opts.candidates
+      : defaultSnowLumaCandidates(opts.appRoot)
+    const directKey = d.toLowerCase()
+    for (const cand of candidates) {
+      const c = String(cand || '').trim()
+      if (!c || c.toLowerCase() === directKey) continue
+      const probe = inspectSnowLumaDir(c)
+      if (probe.ok) {
+        return {
+          installed: true,
+          dir: probe.dir,
+          entry: probe.entry,
+          nodeExe: probe.nodeExe,
+          version: probe.version,
+          autoDiscovered: true,
+          discoveredDir: probe.dir,
+          configuredDir: d,
+        }
+      }
+    }
+  }
+
+  return { installed: false, reason: direct.reason, autoDiscovered: false }
 }
 
 /**
@@ -234,11 +303,14 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
   async function start() {
     const inst = detectInstall(cfg().dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
+    if (inst.autoDiscovered) {
+      log.info(`配置目录未命中 SnowLuma，已自动发现有效安装目录：${inst.dir}`)
+    }
     if (await running()) return { ok: true, message: 'SnowLuma 已经在运行' }
     // 上一轮 DSH 退出时 SnowLuma 可能还没退干净：先看网关/端口，别在端口没释放时硬启
     // （硬启会 bind 失败，变成"WebUI 起来了但 OneBot 没监听"，之后所有消息都发不出去）
     // ⚠ botQQ 在配置顶层（snowluma 段里没有），这里要和 endpoint() 用同一个来源
-    const ep = readOneBotEndpoint(cfg().dir, getConfig().botQQ)
+    const ep = readOneBotEndpoint(inst.dir, getConfig().botQQ)
     if (await gatewayHealthy(ep)) {
       log.info('检测到还活着的 SnowLuma 网关，直接复用（不再启动第二个实例）')
       return { ok: true, message: 'SnowLuma 已经在跑（直接复用）' }
@@ -525,7 +597,10 @@ export function createSnowLumaManager({ getConfig, log, savePassword }) {
 
   return {
     detect: () => detectInstall(cfg().dir),
-    endpoint: () => readOneBotEndpoint(cfg().dir, getConfig().botQQ),
+    endpoint: () => {
+      const inst = detectInstall(cfg().dir)
+      return readOneBotEndpoint(inst.installed ? inst.dir : cfg().dir, getConfig().botQQ)
+    },
     running,
     start,
     stop,

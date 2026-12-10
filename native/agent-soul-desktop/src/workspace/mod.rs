@@ -714,6 +714,7 @@ pub struct ChatPanelState {
     pub huanqi_busy: bool,
     pub pending_vitals_refresh: bool,
     pub last_vitals_poll_elapsed: f32,
+    pub last_vitals_session_id: Option<String>,
     pub pending_open_settings: Option<(Option<String>, String)>,
     pub pending_cross_nav: Option<WorkspaceCrossNav>,
     pub pending_powertools_nav: Option<PowertoolsNav>,
@@ -836,6 +837,7 @@ impl Default for ChatPanelState {
             huanqi_busy: false,
             pending_vitals_refresh: false,
             last_vitals_poll_elapsed: -30.0,
+            last_vitals_session_id: None,
             pending_open_settings: None,
             pending_cross_nav: None,
             pending_powertools_nav: None,
@@ -1074,6 +1076,10 @@ impl ChatPanelState {
         self.frames_tail_limit = 300;
         self.frames_truncated = false;
         self.user_scrolled_up = false;
+        self.context_vitals = None;
+        self.last_cache_telemetry = None;
+        self.engine_snapshot = None;
+        self.last_vitals_session_id = Some(target_id.clone());
         self.clear_session_image_cache();
 
         if let Some(cached) = self.session_streams.get(&target_id).cloned() {
@@ -1127,6 +1133,10 @@ impl ChatPanelState {
         self.frames_tail_limit = 300;
         self.frames_truncated = false;
         self.user_scrolled_up = false;
+        self.context_vitals = None;
+        self.last_cache_telemetry = None;
+        self.engine_snapshot = None;
+        self.last_vitals_session_id = Some(meta.id.clone());
         self.clear_session_image_cache();
         self.frames_loading = true;
         api.fetch_session_frames(meta.id, self.frames_tail_limit);
@@ -1658,6 +1668,11 @@ impl ChatPanelState {
                             self.frames_error = None;
                             self.frames_truncated = false;
                             self.user_scrolled_up = false;
+                            self.context_vitals = None;
+                            self.last_cache_telemetry = None;
+                            self.engine_snapshot = None;
+                            self.pending_vitals_refresh = true;
+                            self.last_vitals_session_id = Some(sid.clone());
                             self.focus_capsule = FocusCapsuleState::default();
                             if !self.sessions.iter().any(|s| s.id == sid) {
                                 self.sessions.insert(
@@ -1718,6 +1733,7 @@ impl ChatPanelState {
                                 self.auto_scroll_bottom = true;
                             }
                         }
+                        self.pending_vitals_refresh = true;
                     }
                     Err(e) => {
                         self.frames_error = Some(e.clone());
@@ -1889,8 +1905,11 @@ impl ChatPanelState {
 
             ApiExtEvent::HarnessCompact(res) => {
                 self.compact_busy = false;
+                self.pending_vitals_refresh = true;
+                self.pending_engine_refresh = true;
                 match res {
                     Ok(r) if r.ok && r.compacted => {
+                        self.last_cache_telemetry = None;
                         let note = format!(
                             "换气整理完成: 压缩 {} 帧，节省约 {} tokens",
                             r.compacted_frames, r.saved_tokens
@@ -1929,7 +1948,19 @@ impl ChatPanelState {
             ApiExtEvent::ContextVitals(res) => {
                 if let Ok(v) = res {
                     if v.ok {
-                        self.context_vitals = Some(v.clone());
+                        let session_matches = match (
+                            v.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                            self.selected_session_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            (Some(vs), Some(cur)) => vs == cur,
+                            _ => true,
+                        };
+                        if session_matches {
+                            self.context_vitals = Some(v.clone());
+                        }
                     }
                 }
                 None
@@ -1938,8 +1969,12 @@ impl ChatPanelState {
             ApiExtEvent::ContextHuanqi(res) => {
                 self.huanqi_busy = false;
                 self.pending_vitals_refresh = true;
+                self.pending_engine_refresh = true;
                 match res {
                     Ok(r) if r.ok => {
+                        if r.compacted {
+                            self.last_cache_telemetry = None;
+                        }
                         let msg = if r.compacted {
                             format!(
                                 "换气完成：已轻装 {} 帧（保留 {} 帧）",
@@ -2864,6 +2899,9 @@ impl ChatPanelState {
                     title: "上下文换气整理".to_string(),
                     detail,
                 });
+                self.pending_vitals_refresh = true;
+                self.pending_engine_refresh = true;
+                self.last_cache_telemetry = None;
                 if !self.user_scrolled_up {
                     self.auto_scroll_bottom = true;
                 }
@@ -3214,12 +3252,40 @@ pub fn render_chat_panel_with_companion(
         }
     }
 
-    // 提案 C：自动刷新当前会话肺活量水位（事件触发 + 20 秒低频保底刷新）
-    if state.pending_vitals_refresh || (elapsed - state.last_vitals_poll_elapsed) >= 20.0 {
+    // 提案 C：自动刷新当前会话肺活量水位（会话对齐 + 流式 4s 实时刷新 / 空闲 20s 保底刷新）
+    if state.last_vitals_session_id != state.selected_session_id {
+        state.last_vitals_session_id = state.selected_session_id.clone();
+        state.pending_vitals_refresh = true;
+    }
+    let vitals_poll_interval = if state.streaming { 4.0_f32 } else { 20.0_f32 };
+    if state.pending_vitals_refresh || (elapsed - state.last_vitals_poll_elapsed) >= vitals_poll_interval
+    {
         state.pending_vitals_refresh = false;
         state.last_vitals_poll_elapsed = elapsed;
         api.fetch_context_vitals(state.selected_session_id.clone());
     }
+
+    // 融合右翼 Powertools 实时 context 额度 + SSE/引擎 CacheTelemetry + 服务端 /api/context/vitals，
+    // 彻底杜绝「右翼已显示 77.17K 上下文占用、输入框肺活量仍停在 0%」的脱节问题。
+    let effective_vitals = {
+        let live_quota = companion
+            .as_ref()
+            .and_then(|c| c.powertools.as_ref())
+            .and_then(|pt| pt.sidebar.live.as_ref())
+            .and_then(|live| {
+                live.quotas
+                    .iter()
+                    .find(|q| q.key.eq_ignore_ascii_case("context"))
+                    .map(|q| (live.session_id.as_deref(), q))
+            });
+        resolve_effective_context_vitals(
+            state.selected_session_id.as_deref(),
+            state.context_vitals.as_ref(),
+            state.sampled_cache_snapshot(),
+            live_quota,
+            state.streaming,
+        )
+    };
 
     // 同步伴随展开态标记（用于 main.rs 决定 60fps 重绘节拍）
     state.companion_pip_expanded =
@@ -3416,7 +3482,14 @@ pub fn render_chat_panel_with_companion(
                             let inner_h = (total_h - 8.0).max(200.0);
                             ui.set_min_size(vec2(inner_w, inner_h));
                             speak_text_req = render_center_column(
-                                ui, api, state, health, inner_w, inner_h, elapsed,
+                                ui,
+                                api,
+                                state,
+                                health,
+                                effective_vitals.as_ref(),
+                                inner_w,
+                                inner_h,
+                                elapsed,
                             );
                         });
                 } else {
@@ -3428,7 +3501,14 @@ pub fn render_chat_panel_with_companion(
                             let inner_h = (total_h - 12.0).max(200.0);
                             ui.set_min_size(vec2(inner_w, inner_h));
                             speak_text_req = render_center_column(
-                                ui, api, state, health, inner_w, inner_h, elapsed,
+                                ui,
+                                api,
+                                state,
+                                health,
+                                effective_vitals.as_ref(),
+                                inner_w,
+                                inner_h,
+                                elapsed,
                             );
                         });
                     let mut cst = SdfSurfaceStyle::from_theme(
@@ -3644,11 +3724,13 @@ pub fn render_chat_panel_with_companion(
 }
 
 /// 渲染中栏（顶栏工具条 + 杂志居中正文流 + Live Focus 悬浮胶囊 + 超级输入舱）。
+#[allow(clippy::too_many_arguments)]
 fn render_center_column(
     ui: &mut Ui,
     api: &ApiHub,
     state: &mut ChatPanelState,
     health: Option<&HealthResponse>,
+    effective_vitals: Option<&ContextVitalsResponse>,
     center_w: f32,
     total_h: f32,
     elapsed: f32,
@@ -4124,7 +4206,7 @@ fn render_center_column(
                     state.viewing_archived_session.is_some(),
                     &model_lbl,
                     model_supports_vision,
-                    state.context_vitals.as_ref(),
+                    effective_vitals,
                     state.huanqi_busy,
                     state.step_budget,
                     elapsed,
@@ -5583,5 +5665,266 @@ fn reasoning_effort_label(val: &str) -> &'static str {
         "high" => "深",
         "max" => "极",
         _ => "均",
+    }
+}
+
+/// 融合服务端 `/api/context/vitals`、SSE/引擎 `CacheTelemetrySnapshot` 与右翼 Powertools 实时 `context` Quota，
+/// 确保流式生成期间与右翼「上下文占用」始终 100% 同源一致，杜绝「右翼已显示 77.17K、下方仍显示肺活量 0%」的脱节。
+pub(crate) fn resolve_effective_context_vitals(
+    selected_session_id: Option<&str>,
+    base_vitals: Option<&ContextVitalsResponse>,
+    cache_snap: Option<&CacheTelemetrySnapshot>,
+    live_context_quota: Option<(Option<&str>, &crate::powertools::models::QuotaItem)>,
+    streaming: bool,
+) -> Option<ContextVitalsResponse> {
+    let cur_sid = selected_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let session_compatible = |candidate: Option<&str>| -> bool {
+        match (
+            candidate.map(str::trim).filter(|s| !s.is_empty()),
+            cur_sid,
+        ) {
+            (Some(cand), Some(cur)) => cand == cur,
+            _ => true,
+        }
+    };
+
+    let base_valid = base_vitals
+        .filter(|v| v.ok && v.window_tokens > 0 && session_compatible(v.session_id.as_deref()));
+
+    let pt_quota = live_context_quota.and_then(|(live_sid, q)| {
+        if session_compatible(live_sid) {
+            Some(q)
+        } else {
+            None
+        }
+    });
+
+    let pt_used: Option<u64> = pt_quota
+        .and_then(|q| q.used)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .map(|u| u.round() as u64);
+    let pt_limit: Option<u64> = pt_quota
+        .and_then(|q| q.limit)
+        .filter(|l| l.is_finite() && *l > 0.0)
+        .map(|l| l.round() as u64);
+    let pt_ratio: Option<f64> = pt_quota
+        .and_then(crate::powertools::sidebar::quota_ratio)
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| r.clamp(0.0, 1.0));
+
+    let cache_used: Option<u64> = cache_snap.and_then(|s| {
+        if s.total_context_tokens > 0 {
+            Some(s.total_context_tokens)
+        } else if let Some(inp) = s.input_tokens.filter(|&v| v > 0) {
+            Some(inp)
+        } else {
+            s.six_slot_breakdown
+                .as_ref()
+                .map(|b| b.total_tokens())
+                .filter(|&v| v > 0)
+        }
+    });
+    let cache_window: Option<u64> =
+        cache_snap.and_then(|s| (s.budget_tokens > 0).then_some(s.budget_tokens));
+    let cache_ratio: Option<f64> = cache_snap
+        .and_then(|s| {
+            (s.watermark_ratio.is_finite() && s.watermark_ratio > 0.0)
+                .then_some(s.watermark_ratio.clamp(0.0, 1.0))
+        });
+
+    let live_used = pt_used.unwrap_or(0).max(cache_used.unwrap_or(0));
+    let live_ratio = match (pt_ratio, cache_ratio) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut out = if let Some(base) = base_valid {
+        base.clone()
+    } else if live_used > 0 || live_ratio.is_some() {
+        let win = pt_limit.or(cache_window).unwrap_or(131_072);
+        ContextVitalsResponse {
+            ok: true,
+            session_id: cur_sid.map(str::to_string),
+            model: pt_quota
+                .and_then(|q| q.model.clone())
+                .or_else(|| cache_snap.and_then(|s| s.model.clone())),
+            context_window_source: if pt_limit.is_some() {
+                "powertools-live".to_string()
+            } else if cache_window.is_some() {
+                "turn-budget".to_string()
+            } else {
+                "default".to_string()
+            },
+            estimated_tokens: 0,
+            window_tokens: win,
+            frame_count: 0,
+            max_frames: 0,
+            usage_ratio: 0.0,
+            watermark: crate::models::ContextWatermarkSpec {
+                warn: 0.65,
+                alert: 0.80,
+                emergency: 0.92,
+                compact: 0.72,
+            },
+            level: "ok".to_string(),
+            error: None,
+        }
+    } else {
+        return None;
+    };
+
+    // 若服务端回包缺少有效窗口，使用实时遥测窗口补齐
+    if out.window_tokens == 0 {
+        out.window_tokens = pt_limit.or(cache_window).unwrap_or(131_072);
+    }
+
+    // 在流式生成期间、静态 vitals 为 0、或同会话实时遥测高于静态快照时，实时同步占用与水位
+    let should_apply_live = streaming
+        || (out.estimated_tokens == 0 && (live_used > 0 || live_ratio.is_some()))
+        || live_used > out.estimated_tokens;
+
+    if should_apply_live {
+        if live_used > out.estimated_tokens {
+            out.estimated_tokens = live_used;
+        }
+        let mut next_ratio = if out.window_tokens > 0 && out.estimated_tokens > 0 {
+            (out.estimated_tokens as f64 / out.window_tokens as f64).clamp(0.0, 1.0)
+        } else {
+            out.usage_ratio.clamp(0.0, 1.0)
+        };
+        if let Some(lr) = live_ratio {
+            if out.estimated_tokens == 0 || pt_limit.is_none() {
+                next_ratio = next_ratio.max(lr);
+            }
+        }
+        if next_ratio > out.usage_ratio || out.estimated_tokens > 0 {
+            out.usage_ratio = next_ratio;
+            let warn_th = if out.watermark.warn > 0.0 {
+                out.watermark.warn
+            } else {
+                0.65
+            };
+            let alert_th = if out.watermark.alert > 0.0 {
+                out.watermark.alert
+            } else {
+                0.80
+            };
+            let emer_th = if out.watermark.emergency > 0.0 {
+                out.watermark.emergency
+            } else {
+                0.92
+            };
+            out.level = if out.usage_ratio >= emer_th {
+                "emergency".to_string()
+            } else if out.usage_ratio >= alert_th {
+                "alert".to_string()
+            } else if out.usage_ratio >= warn_th {
+                "warn".to_string()
+            } else {
+                "ok".to_string()
+            };
+        }
+    }
+
+    Some(out)
+}
+
+#[cfg(test)]
+mod context_vitals_sync_tests {
+    use super::*;
+    use crate::models::ContextWatermarkSpec;
+    use crate::powertools::models::QuotaItem;
+
+    fn make_base_vitals(sid: &str, est: u64, win: u64) -> ContextVitalsResponse {
+        ContextVitalsResponse {
+            ok: true,
+            session_id: Some(sid.to_string()),
+            model: Some("deepseek-chat".to_string()),
+            context_window_source: "model-catalog".to_string(),
+            estimated_tokens: est,
+            window_tokens: win,
+            frame_count: 12,
+            max_frames: 200,
+            usage_ratio: if win > 0 { est as f64 / win as f64 } else { 0.0 },
+            watermark: ContextWatermarkSpec {
+                warn: 0.65,
+                alert: 0.80,
+                emergency: 0.92,
+                compact: 0.72,
+            },
+            level: "ok".to_string(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn merges_powertools_live_77k_when_static_vitals_is_zero() {
+        // 复现真机痛点：/api/context/vitals 暂报 0%，右翼 Powertools 已有 77.17K / 131072
+        let base = make_base_vitals("sess-1", 0, 131_072);
+        let q = QuotaItem {
+            key: "context".to_string(),
+            used: Some(77_170.0),
+            limit: Some(131_072.0),
+            pct: Some(58.88),
+            level: "ok".to_string(),
+            ..Default::default()
+        };
+        let eff = resolve_effective_context_vitals(
+            Some("sess-1"),
+            Some(&base),
+            None,
+            Some((Some("sess-1"), &q)),
+            true,
+        )
+        .expect("must produce merged vitals");
+        assert_eq!(eff.estimated_tokens, 77_170);
+        assert!((eff.usage_ratio - (77_170.0 / 131_072.0)).abs() < 1e-4);
+        assert_eq!((eff.usage_ratio * 100.0).round() as u32, 59);
+    }
+
+    #[test]
+    fn synthesizes_vitals_from_stream_cache_telemetry_and_escalates_level() {
+        let snap = CacheTelemetrySnapshot {
+            total_context_tokens: 110_000,
+            budget_tokens: 131_072,
+            watermark_ratio: 110_000.0 / 131_072.0,
+            ..Default::default()
+        };
+        let eff = resolve_effective_context_vitals(
+            Some("sess-stream"),
+            None,
+            Some(&snap),
+            None,
+            true,
+        )
+        .expect("must synthesize from live cache telemetry");
+        assert_eq!(eff.estimated_tokens, 110_000);
+        assert_eq!(eff.window_tokens, 131_072);
+        assert_eq!(eff.level, "alert");
+    }
+
+    #[test]
+    fn ignores_mismatched_session_vitals_and_quota() {
+        let stale_base = make_base_vitals("sess-old", 90_000, 131_072);
+        let stale_q = QuotaItem {
+            key: "context".to_string(),
+            used: Some(80_000.0),
+            limit: Some(131_072.0),
+            pct: Some(61.0),
+            ..Default::default()
+        };
+        let eff = resolve_effective_context_vitals(
+            Some("sess-new"),
+            Some(&stale_base),
+            None,
+            Some((Some("sess-old"), &stale_q)),
+            false,
+        );
+        assert!(eff.is_none(), "不同会话的旧数据不得串台显示");
     }
 }

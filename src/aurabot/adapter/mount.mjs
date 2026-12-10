@@ -21,6 +21,7 @@ import { createAurabotLlm } from './llm-adapter.mjs';
 import { createNativeWorkspaceRegistry, createNativeSessionController, createNativeAttachments, isFullPowerAurabotPreset, createGlobalAurabotToolsAdapter } from './native-runtime.mjs';
 import { selectAurabotOutbox } from './outbox-gateway.mjs';
 import { importAurabotHostBeforeEvaluation } from '../../util/aurabot-host-import.mjs';
+import { readonlyEnabled } from '../../security/write-manifest.mjs';
 
 export { handleAurabotApi, AURABOT_API_PREFIX } from './http.mjs';
 export { handleAurabotStatic } from './static.mjs';
@@ -109,6 +110,9 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
   }
 
   async function mountInner() {
+    // 即使 onebotConnect: false（入站归 Core eventsIngress），正常启动下允许受控自动拉起已安装的 SnowLuma 网关；
+    // 在只读 / managedTemp / 外部显式 AURABOT_NO_CONNECT=1 模式下严格禁止自动拉起任何外部子进程。
+    const allowSnowlumaAutoStart = !cfg.__managedTemp && !readonlyEnabled() && process.env.AURABOT_NO_CONNECT !== '1';
     if (abMode === 'bridge') {
       bridgeServices = createBridgeServices(control, { log: abLog });
       let abApi = null;
@@ -125,6 +129,8 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       });
       ab = createAurabotCtx({
         onebotConnect: false,
+        snowlumaAutoStart: allowSnowlumaAutoStart,
+        managedTemp: Boolean(cfg.__managedTemp),
         log: abLog,
         logLevel: cfg.quiet ? 'warn' : 'info',
         services: {
@@ -186,6 +192,8 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       globalTools = createGlobalAurabotToolsAdapter(tools, { log: abLog });
       ab = createAurabotCtx({
         onebotConnect: false,
+        snowlumaAutoStart: allowSnowlumaAutoStart,
+        managedTemp: Boolean(cfg.__managedTemp),
         bridgeEvents: false,
         log: abLog,
         logLevel: cfg.quiet ? 'warn' : 'info',
@@ -209,12 +217,18 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       abApi = ab;
     }
 
-    process.env.AURABOT_NO_CONNECT = '1';
+    // 注意：不再无条件写 process.env.AURABOT_NO_CONNECT = '1'，以免误杀受控 SnowLuma 自动拉起；
+    // Core 独占 QQ 入站已由 createAurabotCtx({ onebotConnect: false }) → ctx.aurabotOneBotConnect === false 严格保障。
     const { host: mod, applyOptions } = await importAurabotHostBeforeEvaluation({
       options: undefined,
       importHost: typeof importHost === 'function' ? importHost : () => import('../src/host.js'),
     });
     const aurabotHostApi = await mod.apply(ab.ctx, applyOptions);
+    if (aurabotHostApi && ab) {
+      ab.snowluma = aurabotHostApi.snowluma || null;
+      ab.getConfig = typeof aurabotHostApi.getConfig === 'function' ? aurabotHostApi.getConfig : null;
+      ab.watchdog = typeof aurabotHostApi.watchdog === 'function' ? aurabotHostApi.watchdog : null;
+    }
     const ingressReceiver = aurabotHostApi && typeof aurabotHostApi.receiveCoreIngressEvent === 'function'
       ? (event, meta) => aurabotHostApi.receiveCoreIngressEvent(event, meta)
       : null;

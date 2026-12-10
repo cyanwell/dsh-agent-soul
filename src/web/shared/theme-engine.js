@@ -1091,6 +1091,15 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
   const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.2);
 
   const assetUrl = resolveThemeAssetUrl(theme);
+  const isPortraitBackdrop = Boolean(
+    classifyThemeGroup(theme) === 'p3r-character'
+    || String(theme.id || '').toLowerCase().startsWith('p3r-')
+    || (Array.isArray(theme.meta && theme.meta.tags) && theme.meta.tags.some((tg) => /^(?:p3r|portrait|character|立绘)$/i.test(String(tg))))
+    || (assetUrl && /(?:p3r|portrait)/i.test(String(assetUrl)))
+  );
+  const bgArtPos = (typeof bd.position === 'string' && bd.position.trim())
+    ? bd.position.trim()
+    : (isPortraitBackdrop ? 'center top' : 'center center');
   const isArtlessBackdrop = !assetUrl && (
     bd.mode === 'ambient' || bd.mode === 'none' || bd.mode === 'minimal' ||
     (bd.image === null && !bd.fallbackAsset)
@@ -1245,6 +1254,7 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
     `--bg-art-global: ${cssUrlValue(assetUrl)};`,
     `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
     `--bg-art-nebula: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || '/assets/bg-nebula-ink.jpg'))};`,
+    `--bg-art-pos: ${bgArtPos};`,
     `--bg-art-opacity: ${wpOpacity};`,
     `--bg-art-stage-opacity: ${stageOpacity};`,
     `--bg-ambient: ${bgAmbient};`,

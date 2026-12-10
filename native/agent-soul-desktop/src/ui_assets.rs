@@ -18,14 +18,20 @@ use egui::{
     TextureOptions,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 /// 默认显存预算上限：128 MiB
 pub const DEFAULT_TEXTURE_LRU_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// P3R 全图壁纸后台解码最长边上限（肉眼 2K/4K 无损清晰，显存骤降约一半、GPU 上传快 3 倍）
+pub const P3R_FULL_WALLPAPER_MAX_EDGE_PX: u32 = 2560;
+/// 每帧最多从后台解码通道上传至 GPU 的纹理数，杜绝单帧 GPU 上传卡顿
+pub const ASYNC_TEX_MAX_UPLOADS_PER_FRAME: usize = 2;
 /// 每个圆角的扇形分段数（4 角 × (7 + 1) = 32 圆周顶点 + 1 中心点 = 33 顶点）
 pub const ROUNDED_IMAGE_CORNER_SEGMENTS: usize = 7;
 
@@ -194,6 +200,51 @@ pub fn compute_cover_uv(rect: Rect, img_size: [usize; 2], focus_x: f32, focus_y:
         let v0 = ((1.0 - vis_h) * focus_y.clamp(0.0, 1.0)).clamp(0.0, 1.0 - vis_h);
         Rect::from_min_max(pos2(0.0, v0), pos2(1.0, v0 + vis_h))
     }
+}
+
+/// 以 contain 模式计算居中完整容纳的渲染矩形（类似 CSS `object-fit: contain`），
+/// 100% 保留原图顶部发丝/头冠与全身构图，绝不裁切任何 1 像素。
+pub fn compute_contain_rect(bounds: Rect, img_size: [usize; 2]) -> Rect {
+    let iw = img_size[0].max(1) as f32;
+    let ih = img_size[1].max(1) as f32;
+    let bw = bounds.width().max(1.0);
+    let bh = bounds.height().max(1.0);
+    let img_ar = iw / ih;
+    let box_ar = bw / bh;
+    if (img_ar - box_ar).abs() < 0.005 {
+        return bounds;
+    }
+    if img_ar > box_ar {
+        let h = (bw / img_ar).clamp(1.0, bh);
+        let y0 = bounds.top() + (bh - h) * 0.5;
+        Rect::from_min_max(pos2(bounds.left(), y0), pos2(bounds.right(), y0 + h))
+    } else {
+        let w = (bh * img_ar).clamp(1.0, bw);
+        let x0 = bounds.left() + (bw - w) * 0.5;
+        Rect::from_min_max(pos2(x0, bounds.top()), pos2(x0 + w, bounds.bottom()))
+    }
+}
+
+/// 计算背景图的防裁头 cover UV：当画风为负空间竖图（或原图高 > 宽）时强制 `focus_y = 0.0`（绝对贴顶零裁头），
+/// 确保人物头冠与发丝完整留在画面内，只从底部轻微裁切。
+pub fn compute_backdrop_cover_uv(
+    rect: Rect,
+    img_size: [usize; 2],
+    portrait_top_anchor: bool,
+) -> Rect {
+    let is_portrait = portrait_top_anchor || img_size[1] > img_size[0];
+    let focus_y = if is_portrait { 0.0 } else { 0.5 };
+    compute_cover_uv(rect, img_size, 0.5, focus_y)
+}
+
+/// 按 P3R 壁纸画风计算全屏防裁头 cover UV（负空间立绘强制 `uv.min.y == 0.0` 贴顶保护）。
+#[allow(dead_code)]
+pub fn compute_p3r_wallpaper_cover_uv(
+    rect: Rect,
+    img_size: [usize; 2],
+    style: P3rWallpaperStyle,
+) -> Rect {
+    compute_backdrop_cover_uv(rect, img_size, style == P3rWallpaperStyle::Portrait)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -598,12 +649,225 @@ impl<V> LruBudgetCache<V> {
     }
 }
 
-/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 128 MB）。
+#[derive(Debug, Clone)]
+struct AsyncImageJob {
+    key: String,
+    path: PathBuf,
+    max_edge: u32,
+    options: TextureOptions,
+    full_gen: u64,
+}
+
+enum AsyncDecodeResult {
+    Ready {
+        key: String,
+        color_image: ColorImage,
+        options: TextureOptions,
+        is_full_wallpaper: bool,
+        full_gen: u64,
+    },
+    Skipped {
+        key: String,
+        is_full_wallpaper: bool,
+        full_gen: u64,
+    },
+    Failed {
+        key: String,
+        is_full_wallpaper: bool,
+        full_gen: u64,
+    },
+}
+
+struct AsyncImageDecoder {
+    thumb_tx: mpsc::Sender<AsyncImageJob>,
+    full_tx: mpsc::Sender<AsyncImageJob>,
+    rx: mpsc::Receiver<AsyncDecodeResult>,
+    repaint_ctx: Arc<Mutex<Option<Context>>>,
+    latest_full_gen: Arc<AtomicU64>,
+}
+
+fn decode_image_to_color_image(path: &Path, max_edge: u32) -> Option<ColorImage> {
+    let bytes = fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let resized = if max_edge > 0 && (img.width() > max_edge || img.height() > max_edge) {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        rgba.as_raw(),
+    ))
+}
+
+fn notify_repaint(repaint_ctx: &Arc<Mutex<Option<Context>>>) {
+    if let Ok(guard) = repaint_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl AsyncImageDecoder {
+    fn spawn() -> Self {
+        let (thumb_tx, thumb_rx) = mpsc::channel::<AsyncImageJob>();
+        let (full_tx, full_rx) = mpsc::channel::<AsyncImageJob>();
+        let (done_tx, done_rx) = mpsc::channel::<AsyncDecodeResult>();
+        let repaint_ctx: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+        let latest_full_gen = Arc::new(AtomicU64::new(0));
+
+        // 线程 1：画廊缩略图后台解码（低延迟逐张完成，绝不阻塞全图切换）
+        let thumb_done = done_tx.clone();
+        let thumb_repaint = Arc::clone(&repaint_ctx);
+        let _ = thread::Builder::new()
+            .name("agentsoul-tex-thumb".to_string())
+            .spawn(move || {
+                while let Ok(job) = thumb_rx.recv() {
+                    let res = match decode_image_to_color_image(&job.path, job.max_edge) {
+                        Some(color_image) => AsyncDecodeResult::Ready {
+                            key: job.key,
+                            color_image,
+                            options: job.options,
+                            is_full_wallpaper: false,
+                            full_gen: 0,
+                        },
+                        None => AsyncDecodeResult::Failed {
+                            key: job.key,
+                            is_full_wallpaper: false,
+                            full_gen: 0,
+                        },
+                    };
+                    if thumb_done.send(res).is_err() {
+                        break;
+                    }
+                    notify_repaint(&thumb_repaint);
+                }
+            });
+
+        // 线程 2：全图壁纸专用后台解码（支持 latest_full_gen 秒跳过连点旧任务，防积压）
+        let full_done = done_tx;
+        let full_repaint = Arc::clone(&repaint_ctx);
+        let full_gen_ref = Arc::clone(&latest_full_gen);
+        let _ = thread::Builder::new()
+            .name("agentsoul-tex-full".to_string())
+            .spawn(move || {
+                while let Ok(job) = full_rx.recv() {
+                    if job.full_gen != full_gen_ref.load(Ordering::Acquire) {
+                        let _ = full_done.send(AsyncDecodeResult::Skipped {
+                            key: job.key,
+                            is_full_wallpaper: true,
+                            full_gen: job.full_gen,
+                        });
+                        continue;
+                    }
+                    let Ok(bytes) = fs::read(&job.path) else {
+                        if full_done
+                            .send(AsyncDecodeResult::Failed {
+                                key: job.key,
+                                is_full_wallpaper: true,
+                                full_gen: job.full_gen,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        notify_repaint(&full_repaint);
+                        continue;
+                    };
+                    if job.full_gen != full_gen_ref.load(Ordering::Acquire) {
+                        let _ = full_done.send(AsyncDecodeResult::Skipped {
+                            key: job.key,
+                            is_full_wallpaper: true,
+                            full_gen: job.full_gen,
+                        });
+                        continue;
+                    }
+                    let Ok(img) = image::load_from_memory(&bytes) else {
+                        if full_done
+                            .send(AsyncDecodeResult::Failed {
+                                key: job.key,
+                                is_full_wallpaper: true,
+                                full_gen: job.full_gen,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        notify_repaint(&full_repaint);
+                        continue;
+                    };
+                    if job.full_gen != full_gen_ref.load(Ordering::Acquire) {
+                        let _ = full_done.send(AsyncDecodeResult::Skipped {
+                            key: job.key,
+                            is_full_wallpaper: true,
+                            full_gen: job.full_gen,
+                        });
+                        continue;
+                    }
+                    let resized = if job.max_edge > 0
+                        && (img.width() > job.max_edge || img.height() > job.max_edge)
+                    {
+                        img.resize(
+                            job.max_edge,
+                            job.max_edge,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    } else {
+                        img
+                    };
+                    let rgba = resized.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let res = if w > 0 && h > 0 {
+                        AsyncDecodeResult::Ready {
+                            key: job.key,
+                            color_image: ColorImage::from_rgba_unmultiplied(
+                                [w as usize, h as usize],
+                                rgba.as_raw(),
+                            ),
+                            options: job.options,
+                            is_full_wallpaper: true,
+                            full_gen: job.full_gen,
+                        }
+                    } else {
+                        AsyncDecodeResult::Failed {
+                            key: job.key,
+                            is_full_wallpaper: true,
+                            full_gen: job.full_gen,
+                        }
+                    };
+                    if full_done.send(res).is_err() {
+                        break;
+                    }
+                    notify_repaint(&full_repaint);
+                }
+            });
+
+        Self {
+            thumb_tx,
+            full_tx,
+            rx: done_rx,
+            repaint_ctx,
+            latest_full_gen,
+        }
+    }
+}
+
+/// 面向 `egui::TextureHandle` 的有界显存 LRU 纹理池（默认 128 MB），内置双线程零卡顿异步解码管线。
 pub struct TextureLruCache {
     inner: LruBudgetCache<TextureHandle>,
     failed_keys: HashMap<String, u64>,
     grain_loaded: bool,
     cached_atlas_meta: Option<(String, Arc<SpriteAtlasMetadata>)>,
+    async_decoder: Option<AsyncImageDecoder>,
+    inflight_thumbs: HashSet<String>,
+    inflight_full_gen: HashMap<String, u64>,
+    latest_full_request_key: Option<String>,
+    last_ready_p3r_full_key: Option<String>,
 }
 
 impl Default for TextureLruCache {
@@ -624,7 +888,125 @@ impl TextureLruCache {
             failed_keys: HashMap::new(),
             grain_loaded: false,
             cached_atlas_meta: None,
+            async_decoder: None,
+            inflight_thumbs: HashSet::new(),
+            inflight_full_gen: HashMap::new(),
+            latest_full_request_key: None,
+            last_ready_p3r_full_key: None,
         }
+    }
+
+    fn ensure_async_decoder(&mut self, ctx: &Context) -> &AsyncImageDecoder {
+        let dec = self
+            .async_decoder
+            .get_or_insert_with(AsyncImageDecoder::spawn);
+        if let Ok(mut guard) = dec.repaint_ctx.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+        dec
+    }
+
+    /// 每帧主循环调用一次：从后台解码通道非阻塞收取已解码图像并上传至 GPU（每帧上限 2 张防止掉帧）。
+    pub fn poll_async_uploads(&mut self, ctx: &Context) -> usize {
+        let Some(dec) = self.async_decoder.as_ref() else {
+            return 0;
+        };
+        if let Ok(mut guard) = dec.repaint_ctx.lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+
+        let mut uploaded = 0usize;
+        let mut ready_batch: Vec<(String, ColorImage, TextureOptions, bool, u64)> = Vec::new();
+        let mut failed_batch: Vec<(String, bool, u64)> = Vec::new();
+        let mut skipped_batch: Vec<(String, bool, u64)> = Vec::new();
+        let mut hit_frame_cap = false;
+
+        while let Ok(item) = dec.rx.try_recv() {
+            match item {
+                AsyncDecodeResult::Ready {
+                    key,
+                    color_image,
+                    options,
+                    is_full_wallpaper,
+                    full_gen,
+                } => {
+                    ready_batch.push((key, color_image, options, is_full_wallpaper, full_gen));
+                    if ready_batch.len() >= ASYNC_TEX_MAX_UPLOADS_PER_FRAME {
+                        hit_frame_cap = true;
+                        break;
+                    }
+                }
+                AsyncDecodeResult::Skipped {
+                    key,
+                    is_full_wallpaper,
+                    full_gen,
+                } => {
+                    skipped_batch.push((key, is_full_wallpaper, full_gen));
+                }
+                AsyncDecodeResult::Failed {
+                    key,
+                    is_full_wallpaper,
+                    full_gen,
+                } => {
+                    failed_batch.push((key, is_full_wallpaper, full_gen));
+                }
+            }
+        }
+
+        for (key, is_full, full_gen) in skipped_batch {
+            if is_full {
+                if self.inflight_full_gen.get(&key) == Some(&full_gen) {
+                    self.inflight_full_gen.remove(&key);
+                }
+            } else {
+                self.inflight_thumbs.remove(&key);
+            }
+        }
+
+        for (key, is_full, full_gen) in failed_batch {
+            if is_full {
+                if self.inflight_full_gen.get(&key) == Some(&full_gen) {
+                    self.inflight_full_gen.remove(&key);
+                    self.failed_keys.insert(key, self.inner.current_frame());
+                }
+            } else {
+                self.inflight_thumbs.remove(&key);
+                self.failed_keys.insert(key, self.inner.current_frame());
+            }
+        }
+
+        for (key, color_image, options, is_full, full_gen) in ready_batch {
+            if is_full {
+                if self.inflight_full_gen.get(&key) == Some(&full_gen) {
+                    self.inflight_full_gen.remove(&key);
+                }
+            } else {
+                self.inflight_thumbs.remove(&key);
+            }
+            let handle = ctx.load_texture(&key, color_image, options);
+            self.insert(key.clone(), handle);
+            if is_full {
+                self.last_ready_p3r_full_key = Some(key);
+            }
+            uploaded += 1;
+        }
+
+        if hit_frame_cap || uploaded > 0 {
+            ctx.request_repaint();
+        }
+        uploaded
+    }
+
+    pub fn async_inflight_count(&self) -> usize {
+        self.inflight_thumbs.len() + self.inflight_full_gen.len()
+    }
+
+    pub fn last_ready_p3r_full_key(&self) -> Option<&str> {
+        self.last_ready_p3r_full_key.as_deref()
     }
 
     pub fn begin_frame(&mut self) {
@@ -873,19 +1255,61 @@ impl TextureLruCache {
         self.failed_keys.clear();
         self.grain_loaded = false;
         self.cached_atlas_meta = None;
+        self.inflight_thumbs.clear();
+        self.inflight_full_gen.clear();
+        self.latest_full_request_key = None;
+        self.last_ready_p3r_full_key = None;
+        if let Some(dec) = &self.async_decoder {
+            dec.latest_full_gen.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
-    /// 按需加载 P3R 4K 全图壁纸进 LRU 纹理缓存（单张 4K PNG 仅在使用时懒加载，由 LRU 预算自动回收）。
+    /// 全异步后台解码加载 P3R 4K 壁纸进 LRU 纹理缓存（0ms 阻塞 UI 主线程）：
+    /// - 命中缓存 → O(1) 立即返回；
+    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 2560px，且连点切换时秒跳过过期旧任务）；
+    /// - 解码期间自动返回上一张已就绪壁纸 `last_ready_p3r_full` 无缝托底，杜绝黑闪！
     pub fn load_p3r_wallpaper_full(
         &mut self,
         ctx: &Context,
         entry: &P3rWallpaperEntry,
     ) -> Option<(TextureId, [usize; 2])> {
         let key = format!("p3r_wp_full_{}", entry.slug);
-        self.load_or_get_file_with_size(ctx, &key, &entry.path, TextureOptions::LINEAR)
+        if let Some(h) = self.inner.get(&key) {
+            let res = (h.id(), h.size());
+            self.last_ready_p3r_full_key = Some(key.clone());
+            self.latest_full_request_key = Some(key);
+            return Some(res);
+        }
+        if !self.failed_keys.contains_key(&key) {
+            let already_latest_inflight = self.latest_full_request_key.as_deref()
+                == Some(key.as_str())
+                && self.inflight_full_gen.contains_key(&key);
+            if !already_latest_inflight {
+                let dec = self.ensure_async_decoder(ctx);
+                let gen = dec.latest_full_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                let job = AsyncImageJob {
+                    key: key.clone(),
+                    path: entry.path.clone(),
+                    max_edge: P3R_FULL_WALLPAPER_MAX_EDGE_PX,
+                    options: TextureOptions::LINEAR,
+                    full_gen: gen,
+                };
+                if dec.full_tx.send(job).is_ok() {
+                    self.inflight_full_gen.insert(key.clone(), gen);
+                    self.latest_full_request_key = Some(key);
+                }
+            }
+        }
+        // 无缝过渡防黑闪：目标壁纸后台解码期间返回上一张已就绪壁纸托底
+        if let Some(prev_key) = self.last_ready_p3r_full_key.clone() {
+            if let Some(h) = self.inner.get(&prev_key) {
+                return Some((h.id(), h.size()));
+            }
+        }
+        None
     }
 
-    /// 按需解码并缩放 P3R 壁纸缩略图进 LRU 纹理缓存（供画廊网格展示 18 张壁纸，零启动卡顿、极低显存占用）。
+    /// 全异步后台解码并缩放 P3R 壁纸缩略图进 LRU 纹理缓存（0ms 阻塞 UI 主线程，打开 18 张画廊丝滑 60fps）。
     pub fn load_p3r_wallpaper_thumbnail(
         &mut self,
         ctx: &Context,
@@ -897,38 +1321,21 @@ impl TextureLruCache {
         if let Some(h) = self.inner.get(&key) {
             return Some((h.id(), h.size()));
         }
-        if self.failed_keys.contains_key(&key) {
+        if self.failed_keys.contains_key(&key) || self.inflight_thumbs.contains(&key) {
             return None;
         }
-        let Ok(bytes) = fs::read(&entry.path) else {
-            self.failed_keys.insert(key, self.inner.current_frame());
-            return None;
+        let dec = self.ensure_async_decoder(ctx);
+        let job = AsyncImageJob {
+            key: key.clone(),
+            path: entry.path.clone(),
+            max_edge: clamped_edge,
+            options: TextureOptions::LINEAR,
+            full_gen: 0,
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
-            self.failed_keys.insert(key, self.inner.current_frame());
-            return None;
-        };
-        let resized = if img.width() > clamped_edge || img.height() > clamped_edge {
-            img.resize(
-                clamped_edge,
-                clamped_edge,
-                image::imageops::FilterType::Triangle,
-            )
-        } else {
-            img
-        };
-        let rgba = resized.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        if w == 0 || h == 0 {
-            self.failed_keys.insert(key, self.inner.current_frame());
-            return None;
+        if dec.thumb_tx.send(job).is_ok() {
+            self.inflight_thumbs.insert(key);
         }
-        let dims = [w as usize, h as usize];
-        let color_img = ColorImage::from_rgba_unmultiplied(dims, rgba.as_raw());
-        let handle = ctx.load_texture(&key, color_img, TextureOptions::LINEAR);
-        let id = handle.id();
-        self.insert(key, handle);
-        Some((id, dims))
+        None
     }
 }
 
@@ -2390,5 +2797,147 @@ mod tests {
         assert!(empty.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p3r_portrait_wallpaper_uv_is_top_anchored_and_contain_never_crops_head() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let portrait_sz = [2160usize, 3240usize];
+        let uv_portrait =
+            compute_p3r_wallpaper_cover_uv(screen, portrait_sz, P3rWallpaperStyle::Portrait);
+        assert!(
+            uv_portrait.min.y.abs() < 1e-6,
+            "负空间立绘全屏 cover 必须贴顶 uv.min.y == 0.0，实际 {}",
+            uv_portrait.min.y
+        );
+        assert!(uv_portrait.max.y < 1.0 && uv_portrait.max.y > 0.2);
+
+        // 即使未显式传 Portrait 标志，只要原图高 > 宽（如托底期间），compute_backdrop_cover_uv 也自动贴顶保护
+        let uv_auto = compute_backdrop_cover_uv(screen, portrait_sz, false);
+        assert!(uv_auto.min.y.abs() < 1e-6);
+
+        // 16:9 总攻击横图在 16:9 屏幕下完整铺满
+        let allout_sz = [3840usize, 2160usize];
+        let uv_allout =
+            compute_p3r_wallpaper_cover_uv(screen, allout_sz, P3rWallpaperStyle::AllOut);
+        assert!((uv_allout.min.y).abs() < 1e-5 && (uv_allout.max.y - 1.0).abs() < 1e-5);
+
+        // 画廊卡片 contain 模式：380x156 扁卡容纳 2160x3240 竖图，应完整居中零裁切
+        let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(380.0, 156.0));
+        let fit = compute_contain_rect(card, portrait_sz);
+        assert!((fit.height() - 156.0).abs() < 0.5);
+        assert!((fit.width() - 104.0).abs() < 0.5);
+        assert!(fit.left() >= card.left() && fit.right() <= card.right());
+        assert!((fit.center().x - card.center().x).abs() < 0.5);
+        assert!((fit.top() - card.top()).abs() < 0.5);
+    }
+
+    #[test]
+    fn async_p3r_wallpaper_decode_dedup_and_seamless_fallback() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(123);
+        let dir = std::env::temp_dir().join(format!("agentsoul_async_tex_test_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_a = dir.join("01_a_初始立绘_2160x3240.png");
+        let p_b = dir.join("02_b_总攻击4K_3840x2160.png");
+        image::RgbaImage::from_pixel(400, 600, image::Rgba([24, 180, 255, 255]))
+            .save(&p_a)
+            .unwrap();
+        image::RgbaImage::from_pixel(640, 360, image::Rgba([255, 64, 96, 255]))
+            .save(&p_b)
+            .unwrap();
+
+        let entry_a = P3rWallpaperEntry {
+            slug: "gemini_s1".into(),
+            character_order: 1,
+            character_id: "gemini",
+            character_name_zh: "Gemini 哈基米",
+            short_name_zh: "哈基米",
+            accent_rgb: [56, 189, 248],
+            style: P3rWallpaperStyle::Portrait,
+            path: p_a,
+            file_size_bytes: 1024,
+        };
+        let entry_b = P3rWallpaperEntry {
+            slug: "deepseek_s2".into(),
+            character_order: 2,
+            character_id: "deepseek",
+            character_name_zh: "DeepSeek 鲸禾",
+            short_name_zh: "鲸禾",
+            accent_rgb: [45, 212, 191],
+            style: P3rWallpaperStyle::AllOut,
+            path: p_b,
+            file_size_bytes: 1024,
+        };
+
+        let ctx = Context::default();
+        let mut cache = TextureLruCache::new();
+
+        // 1. 缩略图异步入队 + 防重复提交
+        assert!(cache.load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360).is_none());
+        assert_eq!(cache.async_inflight_count(), 1);
+        assert!(cache.load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360).is_none());
+        assert_eq!(cache.async_inflight_count(), 1, "重复提交不得增加 inflight");
+
+        let mut uploaded = 0usize;
+        for _ in 0..80 {
+            uploaded += cache.poll_async_uploads(&ctx);
+            if uploaded > 0 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(uploaded, 1, "缩略图必须在后台线程完成并上传");
+        let (thumb_id, thumb_sz) = cache
+            .load_p3r_wallpaper_thumbnail(&ctx, &entry_a, 360)
+            .expect("命中缓存后应 O(1) 立即返回");
+        assert!(thumb_sz[0] <= 360 && thumb_sz[1] <= 360);
+        let _ = thumb_id;
+
+        // 2. 全图异步加载 + 切换期间由上一张已就绪壁纸无缝托底防黑闪
+        assert!(cache.load_p3r_wallpaper_full(&ctx, &entry_a).is_none());
+        let mut got_a = false;
+        for _ in 0..80 {
+            if cache.poll_async_uploads(&ctx) > 0
+                && cache.last_ready_p3r_full_key() == Some("p3r_wp_full_gemini_s1")
+            {
+                got_a = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(got_a, "全图 A 必须就绪");
+        let (id_a, _) = cache
+            .load_p3r_wallpaper_full(&ctx, &entry_a)
+            .expect("全图 A 应立即可用");
+
+        // 切换到 B：在 B 后台解码期间应返回 A 托底，不闪黑屏
+        let fallback = cache.load_p3r_wallpaper_full(&ctx, &entry_b);
+        assert_eq!(
+            fallback.map(|(id, _)| id),
+            Some(id_a),
+            "切换新全图解码期间应返回上一张已就绪壁纸托底"
+        );
+
+        let mut got_b = false;
+        for _ in 0..80 {
+            if cache.poll_async_uploads(&ctx) > 0
+                && cache.last_ready_p3r_full_key() == Some("p3r_wp_full_deepseek_s2")
+            {
+                got_b = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(got_b, "全图 B 必须就绪");
+        let (id_b, _) = cache
+            .load_p3r_wallpaper_full(&ctx, &entry_b)
+            .expect("全图 B 就绪后立即返回");
+        assert_ne!(id_a, id_b);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

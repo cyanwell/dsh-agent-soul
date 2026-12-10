@@ -108,7 +108,8 @@
       "filename": "AgentSoul-P3R-18-4K-Wallpapers.zip",
       "description": "配套 P3R P3R哈基米 4K 无损立绘 + 总攻击双画风壁纸包（与全部 9 位 AI 娘共享）",
       "sha256": "77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763",
-      "sizeBytes": 79457721
+      "sizeBytes": 79457721,
+      "url": "https://github.com/cyanwell/dsh-agent-soul/releases/download/2.6.1/AgentSoul-P3R-18-4K-Wallpapers.zip"
     }
   }
 }

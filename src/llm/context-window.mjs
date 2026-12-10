@@ -8,7 +8,7 @@
 
 import { resolveStaticModelInfo } from './providers.mjs';
 
-export const DEFAULT_BUDGET_RATIO = 0.80;
+export const DEFAULT_BUDGET_RATIO = 0.90;
 export const DEFAULT_SAFETY_MARGIN = 4096;
 export const DEFAULT_FALLBACK_CONTEXT_WINDOW = 1048576; // 上游获取不到时默认 1M
 export const MIN_CONTEXT_WINDOW = 2048;
@@ -119,14 +119,36 @@ function findUserModelWindowOverride(llmCfg, providerId, modelId) {
   const pid = String(providerId || '').trim();
   const mid = String(modelId || '').trim();
 
-  // 1a. 供应商配置里的 models 数组项：{ id, contextWindow }
+  // 1a. 供应商配置里的 models 数组项：{ id, contextWindow } 与 modelOverrides[mid]
   const prof = findProviderConfig(llmCfg, pid);
+  if (prof && prof.modelOverrides && typeof prof.modelOverrides === 'object' && !Array.isArray(prof.modelOverrides) && mid) {
+    const ov = prof.modelOverrides[mid];
+    if (ov && typeof ov === 'object') {
+      const w = validPositiveWindow(ov.contextWindow);
+      if (w) return { contextWindow: w, overrideScope: 'provider-model-override' };
+    }
+  }
   if (prof && Array.isArray(prof.models) && mid) {
     for (const item of prof.models) {
       if (item && typeof item === 'object' && String(item.id || '').trim() === mid) {
         const w = validPositiveWindow(item.contextWindow);
         if (w) return { contextWindow: w, overrideScope: 'provider-model' };
       }
+    }
+  }
+
+  // 1a-2. 顶层 llm.modelOverrides[mid] / llm.modelOverrides["provider/model"]
+  if (llmCfg.modelOverrides && typeof llmCfg.modelOverrides === 'object' && !Array.isArray(llmCfg.modelOverrides) && mid) {
+    const composite = pid ? `${pid}/${mid}` : '';
+    const ovComp = composite ? llmCfg.modelOverrides[composite] : null;
+    if (ovComp && typeof ovComp === 'object') {
+      const wComp = validPositiveWindow(ovComp.contextWindow);
+      if (wComp) return { contextWindow: wComp, overrideScope: 'llm-model-override' };
+    }
+    const ovBare = llmCfg.modelOverrides[mid];
+    if (ovBare && typeof ovBare === 'object') {
+      const wBare = validPositiveWindow(ovBare.contextWindow);
+      if (wBare) return { contextWindow: wBare, overrideScope: 'llm-model-override' };
     }
   }
 
@@ -212,6 +234,21 @@ export function resolveEffectiveContextWindow({
     ? rawSrc
     : 'default';
 
+  // 4. 若未命中显式 llm 覆盖 / 上游 / 已知预设，联动设置窗 context.windowTokens（非默认 1M 时视为用户指定）
+  if (source === 'default') {
+    const cfgCtxWin = validPositiveWindow(config && config.context && config.context.windowTokens);
+    if (cfgCtxWin && cfgCtxWin !== DEFAULT_FALLBACK_CONTEXT_WINDOW) {
+      return {
+        providerId: effProvider || (staticInfo && staticInfo.provider) || '',
+        modelId: effModel || (staticInfo && staticInfo.id) || '',
+        contextWindow: cfgCtxWin,
+        contextWindowSource: 'user',
+        overrideScope: 'context-window',
+        warning: null,
+      };
+    }
+  }
+
   return {
     providerId: effProvider || (staticInfo && staticInfo.provider) || '',
     modelId: effModel || (staticInfo && staticInfo.id) || '',
@@ -235,18 +272,22 @@ export function computeEffectiveContextBudget({
   maxOutputTokens = 4096,
   userMaxTokens = null,
   budgetRatio = DEFAULT_BUDGET_RATIO,
-  safetyMargin = DEFAULT_SAFETY_MARGIN,
+  safetyMargin = undefined,
 } = {}) {
   const win = validPositiveWindow(contextWindow) || DEFAULT_FALLBACK_CONTEXT_WINDOW;
   const ratio = Number.isFinite(Number(budgetRatio))
     ? Math.min(0.95, Math.max(0.40, Number(budgetRatio)))
     : DEFAULT_BUDGET_RATIO;
-  const outReserve = Number.isFinite(Number(maxOutputTokens)) && Number(maxOutputTokens) > 0
-    ? Math.min(Math.floor(win * 0.35), Math.floor(Number(maxOutputTokens)))
-    : 4096;
-  const margin = Number.isFinite(Number(safetyMargin)) && Number(safetyMargin) >= 0
-    ? Math.min(Math.floor(win * 0.20), Math.floor(Number(safetyMargin)))
-    : DEFAULT_SAFETY_MARGIN;
+  // 单步实际输出极少吃满 64K，输出预留封顶在 min(15% 窗口, maxOutputTokens, 16K/32K)，避免把 128K 砍到 48K
+  const outHardCap = win >= 512000 ? 32768 : 16384;
+  const rawOut = Number(maxOutputTokens);
+  const outReserve = Number.isFinite(rawOut) && rawOut > 0
+    ? Math.min(Math.floor(win * 0.15), Math.min(Math.floor(rawOut), outHardCap))
+    : Math.min(Math.floor(win * 0.15), 4096);
+  const hasExplicitMargin = safetyMargin !== undefined && safetyMargin !== null && Number.isFinite(Number(safetyMargin)) && Number(safetyMargin) >= 0;
+  const margin = hasExplicitMargin
+    ? Math.min(Math.floor(win * 0.20), Math.min(DEFAULT_SAFETY_MARGIN, Math.floor(Number(safetyMargin))))
+    : Math.min(Math.floor(win * 0.05), DEFAULT_SAFETY_MARGIN);
 
   const rawBudget = Math.floor(win * ratio) - outReserve - margin;
   // 极小窗口保护（如 8K/16K 本地模型），绝不算成负数或过小不可用值
