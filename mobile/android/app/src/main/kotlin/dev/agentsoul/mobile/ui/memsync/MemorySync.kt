@@ -46,7 +46,8 @@ data class SyncReportView(
  * - [originChanged]：拉取时手机发现电脑重装过或账本被换了（MEMSYNC_ORIGIN_CHANGED）。这次什么都没写，**不自动重试**；
  *   用户确认后在手机上「从头对一遍」。
  * - [desktopEpoch]：推送时电脑认为这台手机的账本换了（MEMSYNC_DESKTOP_EPOCH）。手机上没法替电脑确认，
- *   要用户到电脑「手机配对 → 记忆同步」里重置这台手机的同步纪元；手机上的「从头对一遍」对它没用。
+ *   要用户用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里重置这台手机的同步纪元
+ *   （原生桌面版的设置里没有这个开关）；手机上的「从头对一遍」对它没用。
  * - [needsDesktopSetting]：电脑端没开记忆同步或不允许这个方向。
  * - [needsLink]：还没连接电脑。
  */

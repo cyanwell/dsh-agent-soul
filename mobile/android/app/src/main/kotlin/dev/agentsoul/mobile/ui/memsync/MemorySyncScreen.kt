@@ -180,7 +180,10 @@ fun MemorySyncScreen(onOpenLink: () -> Unit = {}, vm: MemorySyncVm = viewModel()
                 s.lastError?.let { Text("上次出错：$it", style = Soul.type.caption.copy(color = p.warn)) }
                 Text("本机实例：${s.instanceId.take(8)}…", style = Soul.type.micro)
             }
-            Text("电脑端也要在「设置 → 手机配对」里打开记忆同步，并允许对应的方向。", style = Soul.type.micro)
+            Text(
+                "电脑端也要打开记忆同步并允许对应的方向：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里设置（桌面版的设置里没有这个开关）。",
+                style = Soul.type.micro,
+            )
         }
 
         SoulCard(Modifier.fillMaxWidth()) {
@@ -231,7 +234,7 @@ fun MemorySyncScreen(onOpenLink: () -> Unit = {}, vm: MemorySyncVm = viewModel()
                         // 推送时电脑端拦下的：只能在电脑上确认，手机上的「从头对一遍」管不到
                         Text("这次没有推送任何东西，不会自动重试。", style = Soul.type.caption)
                         Text(
-                            "请在电脑上打开「设置 → 手机配对 → 记忆同步」，点「重置这台手机的同步纪元」，再回来同步。",
+                            "请用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里点「重置这台手机的同步纪元」，再回来同步。",
                             style = Soul.type.caption,
                             modifier = Modifier.testTag("memsync_desktop_epoch_hint"),
                         )
@@ -265,7 +268,10 @@ private fun PreviewView(pv: SyncPreviewView, mode: SyncMode) {
         val accPull = pv.desktopAccept == SyncMode.PULL || pv.desktopAccept == SyncMode.BOTH
         val accPush = pv.desktopAccept == SyncMode.PUSH || pv.desktopAccept == SyncMode.BOTH
         if ((wantsPull && !accPull) || (wantsPush && !accPush)) {
-            Text("电脑端没允许你选的全部方向：在电脑上 设置 → 手机配对 页面打开记忆同步。", style = Soul.type.caption.copy(color = p.warn))
+            Text(
+                "电脑端没允许你选的全部方向：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开。",
+                style = Soul.type.caption.copy(color = p.warn),
+            )
         }
         pv.pull?.let { SideView("电脑 → 手机：能拉进", it) }
         pv.push?.let { SideView("手机 → 电脑：能发出", it) }

@@ -12,6 +12,8 @@ import dev.agentsoul.mobile.ui.theme.widgetShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,6 +60,7 @@ import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.ui.EngineVm
 import dev.agentsoul.mobile.ui.ErrorLine
+import dev.agentsoul.mobile.ui.components.SoulChip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -82,14 +85,55 @@ data class CustomDraft(
     val editing: Boolean = false,
     val id: String = "",
     val name: String = "",
+    /** openai / anthropic / gemini，默认 openai 兼容。 */
+    val protocol: String = "openai",
     val baseUrl: String = "",
     val model: String = "",
     /** 用户自己改过标识就不再自动生成。 */
     val idTouched: Boolean = false,
 ) {
     companion object {
-        fun of(p: ProviderView) = CustomDraft(editing = true, id = p.id, name = p.name, baseUrl = p.baseUrl, model = p.defaultModel, idTouched = true)
+        fun of(p: ProviderView) = CustomDraft(
+            editing = true,
+            id = p.id,
+            name = p.name,
+            protocol = p.protocol.trim().lowercase().ifEmpty { "openai" },
+            baseUrl = p.baseUrl,
+            model = p.defaultModel,
+            idTouched = true,
+        )
     }
+}
+
+/** 自定义供应商能选的协议（soul-llm 三种都实现了）：引擎认的写法 → 表单上的名字。 */
+private val CUSTOM_PROTOCOLS = listOf("openai" to "OpenAI 兼容", "anthropic" to "Anthropic Messages", "gemini" to "Gemini")
+
+/** 协议的显示名；不认识的原样显示。 */
+internal fun protocolLabel(protocol: String): String = when (protocol.trim().lowercase()) {
+    "", "openai" -> "OpenAI 兼容"
+    "anthropic" -> "Anthropic"
+    "gemini" -> "Gemini"
+    else -> protocol
+}
+
+/** 思考挡位的中文（引擎认的仍是 off / low / medium / high / max）。 */
+internal fun effortLabel(effort: String): String = when (effort) {
+    "off" -> "关"
+    "low" -> "低"
+    "medium" -> "中"
+    "high" -> "高"
+    "max" -> "最高"
+    else -> effort
+}
+
+/**
+ * 选模型时带的思考强度（A31）：模型不支持思考（或能力查不到）就不发，传 null；
+ * 支持时沿用当前已选的挡位（这个模型也有这一挡才行），否则用它的默认挡。
+ */
+internal fun pickEffort(profile: ModelProfileView?, current: String?): String? = when {
+    profile == null || !profile.supportsReasoning -> null
+    current != null && (current == "off" || current in profile.reasoningEfforts) -> current
+    else -> profile.defaultReasoningEffort
 }
 
 /** 内置预设的别名（与 soul-llm 预设表一致）：自定义供应商不能占用。撞了引擎也会拦，这里只是提前避开。 */
@@ -117,6 +161,14 @@ class ProvidersVm(app: Application) : EngineVm(app) {
     private val _ui = MutableStateFlow(ProvidersUi())
     val ui: StateFlow<ProvidersUi> = _ui.asStateFlow()
 
+    // —— 逐模型能力（UI-CONTRACT §1.10）——
+    // 放在 init 前面：init 里的 refresh() 在 IO 线程上就会用到它们
+    private val _profiles = MutableStateFlow<Map<String, ModelProfileView>>(emptyMap())
+    val profiles: StateFlow<Map<String, ModelProfileView>> = _profiles.asStateFlow()
+    private val _fieldError = MutableStateFlow<Pair<String, String>?>(null)
+    /** 覆写被 Rust 拒绝时点名的字段（camelCase）和原因。 */
+    val fieldError: StateFlow<Pair<String, String>?> = _fieldError.asStateFlow()
+
     init {
         refresh()
     }
@@ -130,6 +182,8 @@ class ProvidersVm(app: Application) : EngineVm(app) {
             val want = select ?: u.selected ?: r.provider
             u.copy(providers = list, readiness = r, selected = if (list.any { it.id == want }) want else r.provider)
         }
+        // 正在用的模型的能力：思考挡位那一排要用；取不到就不显示那一排，不报错
+        if (r.model.isNotBlank()) runCatching { e.modelProfile(r.provider, r.model) }.getOrNull()?.let(::put)
     }
 
     /** 做一件事：先显示进度，成功显示结果；失败时清掉进度，错误由 [error] 显示。 */
@@ -179,20 +233,32 @@ class ProvidersVm(app: Application) : EngineVm(app) {
         }
     }
 
+    /** 点一个模型就选用，思考强度按 [pickEffort] 带上（先查这个模型的能力，同步调用，在 IO 线程上）。 */
     fun select(id: String, model: String) = act(null) { e ->
-        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = null))
+        val prof = runCatching { e.modelProfile(id, model) }.getOrNull()
+        prof?.let(::put)
+        val effort = pickEffort(prof, e.status().llm.reasoningEffort)
+        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = effort))
         load(e, id)
         val name = _ui.value.providers.firstOrNull { it.id == id }?.name ?: id
-        if (r.ready) "已选用：$name / ${r.model}" else "已选用，但还不能用：${r.reason}"
+        val think = r.reasoningEffort?.let { " · 思考 ${effortLabel(it)}" } ?: ""
+        if (r.ready) "已选用：$name / ${r.model}$think" else "已选用，但还不能用：${r.reason}"
     }
 
-    /** 保存自定义供应商（只有 openai 兼容协议）；成功后关掉表单，并把它选进下面的卡片。 */
+    /** 给正在用的模型换思考挡位（A31 前一半；会话级覆写等 FFI 17）。 */
+    fun setEffort(id: String, model: String, effort: String) = act(null) { e ->
+        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = effort))
+        load(e, id)
+        "思考强度：${effortLabel(r.reasoningEffort ?: effort)}，下一步起生效"
+    }
+
+    /** 保存自定义供应商（协议可选 OpenAI 兼容 / Anthropic Messages / Gemini）；成功后关掉表单，并把它选进下面的卡片。 */
     fun saveCustom(d: CustomDraft, key: String, onSaved: () -> Unit) = act(null) { e ->
         val v = e.saveProvider(
             ProviderInput(
                 id = d.id.trim(),
                 name = d.name.trim(),
-                protocol = "openai",
+                protocol = d.protocol,
                 baseUrl = d.baseUrl.trim(),
                 model = d.model.trim().ifEmpty { null },
                 models = null,
@@ -204,13 +270,6 @@ class ProvidersVm(app: Application) : EngineVm(app) {
         withContext(Dispatchers.Main) { onSaved() }
         "已保存「${v.name}」。下一步：测试连接，或者探测模型后点一个选用"
     }
-
-    // —— 逐模型能力（UI-CONTRACT §1.10）——
-    private val _profiles = MutableStateFlow<Map<String, ModelProfileView>>(emptyMap())
-    val profiles: StateFlow<Map<String, ModelProfileView>> = _profiles.asStateFlow()
-    private val _fieldError = MutableStateFlow<Pair<String, String>?>(null)
-    /** 覆写被 Rust 拒绝时点名的字段（camelCase）和原因。 */
-    val fieldError: StateFlow<Pair<String, String>?> = _fieldError.asStateFlow()
 
     private fun put(v: ModelProfileView) = _profiles.update { it + ("${v.provider}/${v.model}" to v) }
 
@@ -225,12 +284,15 @@ class ProvidersVm(app: Application) : EngineVm(app) {
             throw x
         }
         put(v)
+        // 覆写里的默认挡位优先于选模型时的挡位：生效的挡位可能变了，重读一次
+        _ui.update { it.copy(readiness = e.status().llm) }
         "已保存「${v.name}」的模型配置，下一步起生效"
     }
 
     fun clearOverride(id: String, model: String) = act(null) { e ->
         _fieldError.value = null
         put(e.clearModelOverride(id, model))
+        _ui.update { it.copy(readiness = e.status().llm) }
         "已恢复默认"
     }
 
@@ -282,8 +344,8 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
         // 供应商快速选型网格（电脑端 settings_panel.rs:3326-3375）：预设在前、自定义在后，手机上 2 列（宽屏 3 列）
         SectionCard("模型供应商快速选型") {
             Text(
-                "点一张卡片看详情、存 key、探测模型。Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用；" +
-                    "中转站、自建服务请加「自定义供应商」（openai 兼容）。",
+                "点一张卡片看详情、存 key、探测模型。OpenAI 兼容、Anthropic、Gemini 三种协议手机上都能用；" +
+                    "中转站、自建服务请加「自定义供应商」，并选对它用的协议。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -346,8 +408,9 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
 private fun ReadinessLine(ui: ProvidersUi) {
     val r = ui.readiness ?: return
     val name = ui.providers.firstOrNull { it.id == r.provider }?.name ?: r.provider
+    val think = r.reasoningEffort?.let { " · 思考 ${effortLabel(it)}" } ?: ""
     Text(
-        if (r.ready) "正在使用：$name / ${r.model} · 可以对话" else "正在使用：$name / ${r.model} · 还不能用：${r.reason ?: "没配好"}",
+        if (r.ready) "正在使用：$name / ${r.model}$think · 可以对话" else "正在使用：$name / ${r.model}$think · 还不能用：${r.reason ?: "没配好"}",
         style = MaterialTheme.typography.bodyMedium,
         color = if (r.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
         modifier = Modifier.testTag("providers_readiness"),
@@ -437,7 +500,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
     SectionCard("当前选中：${p.name}") {
         Text("地址：${p.baseUrl}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("provider_base_url"))
         Text(
-            "协议：" + (if (p.protocolSupported) "openai 兼容" else "${p.protocol}（手机端还没实现）") + " · " + keyLabel(p),
+            "协议：" + (if (p.protocolSupported) protocolLabel(p.protocol) else "${p.protocol}（手机端还没实现）") + " · " + keyLabel(p),
             style = MaterialTheme.typography.bodySmall,
             color = if (p.keyState == KeyState.NEEDS_REENTRY) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         )
@@ -502,6 +565,13 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                     modifier = Modifier.testTag("provider_model_cfg_$m"),
                 ) { Text(if (editing == m) "收起" else "配置") }
             }
+            // 思考强度（A31）：只给正在用、而且支持思考的模型显示；不支持思考的不显示，选用时也不发挡位
+            if (using) {
+                profiles["${p.id}/$m"]?.takeIf { it.supportsReasoning }?.let { prof ->
+                    // using 为真时 readiness 一定不为空（编译器据此智能转换）
+                    EffortRow(prof, current = ui.readiness.reasoningEffort, working = ui.working) { vm.setEffort(p.id, m, it) }
+                }
+            }
             if (editing == m) {
                 profiles["${p.id}/$m"]?.let { prof ->
                     dev.agentsoul.mobile.ui.harness.ProfileBadges(prof)
@@ -519,6 +589,58 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
     }
 }
 
+/**
+ * 思考强度一排：「关」+ 这个模型支持的挡位。选中的是当前挡位，还没指定时按模型的默认挡。
+ * 这个模型的「配置」里定了默认挡位时，请求按那一挡发（UI-CONTRACT §1.10），这里置灰并说明。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EffortRow(prof: ModelProfileView, current: String?, working: Boolean, onPick: (String) -> Unit) {
+    val pinned = !prof.userOverride?.defaultReasoningEffort.isNullOrBlank()
+    val chosen = current ?: prof.defaultReasoningEffort
+    Column(
+        Modifier.fillMaxWidth().padding(start = SoulSpacing.l, bottom = SoulSpacing.s).testTag("provider_effort_row"),
+        verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs),
+    ) {
+        Text("思考强度", style = MaterialTheme.typography.labelMedium)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            (listOf("off") + prof.reasoningEfforts).distinct().forEach { e ->
+                SoulChip(
+                    effortLabel(e),
+                    selected = chosen == e,
+                    onClick = { if (current != e) onPick(e) },
+                    enabled = !working && !pinned,
+                    modifier = Modifier.testTag("provider_effort_$e"),
+                )
+            }
+        }
+        when {
+            pinned -> Text("这个模型的「配置」里定了默认挡位，请求按那一挡发；要换挡请到「配置」里改。", style = MaterialTheme.typography.bodySmall)
+            current == null -> Text("还没指定挡位：现在请求里不带思考参数，由服务商按它的默认来。点一挡就按那一挡发。", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** 表单里随协议变的说明、地址示例和模型示例。局域网 Ollama 免 key 只认 openai 协议（soul-llm is_keyless），所以只在 openai 下提。 */
+private fun protocolHints(protocol: String): Triple<String, String, String> = when (protocol) {
+    "anthropic" -> Triple(
+        "Anthropic Messages 接口：Claude 官方，或者提供这种接口的中转站。",
+        "https://api.anthropic.com",
+        "如 claude-sonnet-4-5",
+    )
+    "gemini" -> Triple(
+        "Gemini generateContent 接口：Gemini 官方，或者提供这种接口的中转站。",
+        "https://generativelanguage.googleapis.com/v1beta",
+        "如 gemini-2.5-flash",
+    )
+    else -> Triple(
+        "任何 OpenAI 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。",
+        "https://relay.example.com/v1",
+        "如 deepseek-v4.1-flash",
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomDialog(
     initial: CustomDraft,
@@ -537,12 +659,24 @@ private fun CustomDialog(
     val urlOk = url.startsWith("http://") || url.startsWith("https://")
     val idOk = ID_RULE.matches(id)
     val canSave = d.name.isNotBlank() && urlOk && d.model.isNotBlank() && idOk && !working
+    val (intro, urlExample, modelExample) = protocolHints(d.protocol)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (d.editing) "编辑自定义供应商" else "添加自定义供应商") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-                Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。", style = MaterialTheme.typography.bodySmall)
+                Text("协议", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CUSTOM_PROTOCOLS.forEach { (value, label) ->
+                        SoulChip(
+                            label,
+                            selected = d.protocol == value,
+                            onClick = { d = d.copy(protocol = value) },
+                            modifier = Modifier.testTag("custom_protocol_$value"),
+                        )
+                    }
+                }
+                Text(intro, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("custom_protocol_hint"))
                 OutlinedTextField(
                     value = d.name,
                     onValueChange = { d = d.copy(name = it) },
@@ -554,7 +688,7 @@ private fun CustomDialog(
                     value = d.baseUrl,
                     onValueChange = { d = d.copy(baseUrl = it) },
                     label = { Text("Base URL") },
-                    placeholder = { Text("https://relay.example.com/v1") },
+                    placeholder = { Text(urlExample) },
                     singleLine = true,
                     isError = url.isNotEmpty() && !urlOk,
                     supportingText = { if (url.isNotEmpty() && !urlOk) Text("要以 http:// 或 https:// 开头") },
@@ -565,7 +699,7 @@ private fun CustomDialog(
                     value = d.model,
                     onValueChange = { d = d.copy(model = it) },
                     label = { Text("默认模型") },
-                    placeholder = { Text("如 deepseek-v4.1-flash") },
+                    placeholder = { Text(modelExample) },
                     supportingText = { Text("保存后也能探测模型再选") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("custom_model"),

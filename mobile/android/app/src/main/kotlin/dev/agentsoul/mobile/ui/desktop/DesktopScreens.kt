@@ -6,8 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -25,15 +27,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.agentsoul.mobile.ui.components.CardTitle
@@ -46,10 +54,13 @@ import dev.agentsoul.mobile.ui.theme.SoulSpacing
 import dev.agentsoul.mobile.ui.theme.mix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
     val status: StateFlow<LinkStatus> = DesktopLinkState.status
@@ -67,6 +78,20 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
     val errorField: StateFlow<String?> = _errorField.asStateFlow()
     private val _hasMore = MutableStateFlow(false)
     val hasMore: StateFlow<Boolean> = _hasMore.asStateFlow()
+    private val _pullTrouble = MutableStateFlow<String?>(null)
+    /** 自动拉新消息没成功时的一句说明：只在页面上挂一行，不弹提示；下次拉成功就清掉。 */
+    val pullTrouble: StateFlow<String?> = _pullTrouble.asStateFlow()
+
+    /** 列表里是电脑上哪个会话的消息；电脑换了会话就整页重读，不把两个会话混在一起。 */
+    @Volatile
+    private var session: String? = null
+
+    /** 上一拍自动拉取还没回来。 */
+    @Volatile
+    private var pulling = false
+
+    /** 自动拉取出错后的等待时间（毫秒），成功就回到 4 秒。 */
+    private var backoff = PULL_EVERY_MS
 
     private fun run(block: suspend (DesktopLinkApi) -> Unit) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -115,20 +140,93 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
         DesktopLinkState.publish(api.status())
     }
 
-    /** 读最近一页（进页面、点刷新时；不轮询）。 */
-    fun loadRecent() = run { api ->
-        val page = api.recent(null, null, 50)
+    /** 读最近一页，整页换掉（进页面、点刷新时）。在前台时另有 [autoPull] 只取增量。 */
+    fun loadRecent() = run { api -> replaceWith(api.recent(null, null, 50)) }
+
+    private fun replaceWith(page: DesktopPage) {
+        session = page.session
         _messages.value = page.items
         _hasMore.value = page.hasMore
         _hint.value = page.hint ?: if (page.session == null) "电脑上还没有会话" else null
+    }
+
+    /** 把新取到的并到列表末尾：按 seq 去重、排好，已有的不动（列表不闪）。 */
+    private fun mergeTail(items: List<DesktopMsg>) {
+        if (items.isEmpty()) return
+        _messages.update { cur ->
+            val seen = cur.mapTo(HashSet()) { it.seq }
+            val add = items.filter { it.seq !in seen }
+            if (add.isEmpty()) cur else (cur + add).sortedBy { it.seq }
+        }
     }
 
     /** 往上翻一页。 */
     fun loadEarlier() = run { api ->
         val first = _messages.value.firstOrNull()?.seq ?: return@run
         val page = api.recent(null, first, 50)
-        _messages.value = page.items + _messages.value.filter { m -> page.items.none { it.seq == m.seq } }
+        _messages.update { cur -> page.items + cur.filter { m -> page.items.none { it.seq == m.seq } } }
         _hasMore.value = page.hasMore
+    }
+
+    /**
+     * 前台自动拉新消息（F35）。节奏照电脑端给手机浏览器用的 phone.html：每 4 秒按「最后一条之后」取一次增量；
+     * 出错按 1.6 倍退避，最长 20 秒一次，只在 [pullTrouble] 里挂一句，不弹提示；电脑不认这台手机了就不再联网拉。
+     * 由界面在页面处于前台（RESUMED）时调用；退到后台、离开页面时协程被取消，循环随之结束，不用常驻服务。
+     * [immediate]：从后台回来时先拉一次（同 phone.html 页面重新可见时）。
+     */
+    suspend fun autoPull(immediate: Boolean) {
+        var wait = if (immediate) 0L else PULL_EVERY_MS
+        while (true) {
+            delay(wait)
+            wait = pullOnce()
+        }
+    }
+
+    /** 拉一拍，返回下一拍等多久。正在发送、刷新、翻页，或者上一拍还没回来，就跳过这一拍。 */
+    private suspend fun pullOnce(): Long {
+        if (_busy.value || pulling) return PULL_EVERY_MS
+        pulling = true
+        try {
+            withContext(Dispatchers.IO) {
+                val api = DesktopLinkState.api
+                // 先看本地记下的状态（不联网）：没配对、或者电脑已经不认这台手机了，就不拉
+                when (api.status()) {
+                    is LinkStatus.Paired -> Unit
+                    is LinkStatus.NeedsRepair -> {
+                        _pullTrouble.value = "电脑那边不认这台手机了，自动刷新已停。请到「设置 → 连接电脑」重新配对。"
+                        return@withContext
+                    }
+                    LinkStatus.Unpaired -> {
+                        _pullTrouble.value = null
+                        return@withContext
+                    }
+                }
+                val last = _messages.value.lastOrNull()?.seq
+                if (last == null) {
+                    // 列表还是空的（电脑上原来没有会话，或者进页面时没读到）：取最近一页
+                    replaceWith(api.recent(null, null, 50))
+                } else {
+                    val page = api.recent(last, null, 50)
+                    if (session != null && page.session != session) {
+                        replaceWith(api.recent(null, null, 50))
+                    } else {
+                        session = page.session
+                        mergeTail(page.items)
+                    }
+                }
+                _pullTrouble.value = null
+                backoff = PULL_EVERY_MS
+            }
+            return backoff
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _pullTrouble.value = "自动刷新没成功：${e.message ?: e.javaClass.simpleName}。会隔一会儿自己再试，也可以点「刷新」。"
+            backoff = minOf((backoff * 1.6).toLong(), PULL_MAX_MS)
+            return backoff
+        } finally {
+            pulling = false
+        }
     }
 
     /**
@@ -157,10 +255,13 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
             r.queued -> Toasts.show("电脑上一轮还在跑，这条排在后面")
         }
         val last = _messages.value.lastOrNull()?.seq
-        val page = api.recent(last, null, 50)
-        _messages.value = _messages.value + page.items.filter { m -> _messages.value.none { it.seq == m.seq } }
+        mergeTail(api.recent(last, null, 50).items)
     }
 }
+
+/** 前台自动拉取的间隔和出错后退避的上限（同电脑端 phone.html：4 秒，出错 ×1.6，最多 20 秒）。 */
+private const val PULL_EVERY_MS = 4_000L
+private const val PULL_MAX_MS = 20_000L
 
 /**
  * 设置 → 连接电脑（局域网配对；远程是预留的）。对应电脑端「手机配对与远程通道」（settings_panel.rs:5796-6173）
@@ -273,6 +374,7 @@ private fun statusColor(s: LinkStatus) = when (s) {
 /**
  * 电脑上的灵魂：只读看电脑当前会话的最近消息，加一个输入框发消息（权限同电脑端手机通道）。
  * 没有工具卡、贴图、换气。顶部一直标着「这是电脑上的会话」，免得和手机本地会话混在一起。
+ * 页面在前台时每 4 秒自动拉一次新消息（[DesktopLinkVm.autoPull]），退到后台、离开页面就停。
  */
 @Composable
 fun DesktopChatScreen(vm: DesktopLinkVm = viewModel()) {
@@ -282,11 +384,41 @@ fun DesktopChatScreen(vm: DesktopLinkVm = viewModel()) {
     val err by vm.error.collectAsStateWithLifecycle()
     val hint by vm.hint.collectAsStateWithLifecycle()
     val hasMore by vm.hasMore.collectAsStateWithLifecycle()
+    val pullTrouble by vm.pullTrouble.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.loadRecent() }
+    // 只在这个页面处于前台（RESUMED）时自动拉；退到后台、离开页面时取消。从后台回来先拉一次
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(vm, lifecycleOwner) {
+        var back = false
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val now = back
+            back = true
+            vm.autoPull(immediate = now)
+        }
+    }
     val p = Soul.palette
     var input by rememberSaveable { mutableStateOf("") }
     val list = rememberLazyListState()
-    LaunchedEffect(msgs.size) { if (msgs.isNotEmpty()) list.scrollToItem(msgs.size - 1) }
+    val scope = rememberCoroutineScope()
+    // 跟到底：停在最底下时为真。用户往上翻着时为假，这时来了新消息只亮「有新消息」，不动滚动位置
+    var follow by remember { mutableStateOf(true) }
+    var unseen by remember { mutableStateOf(false) }
+    LaunchedEffect(list) {
+        snapshotFlow { list.isScrollInProgress }.collect { moving ->
+            if (!moving) {
+                follow = !list.canScrollForward
+                if (follow) unseen = false
+            }
+        }
+    }
+    // 列表末尾的锚点（见下面 key = "bottom"）：滚到它就是滚到底，长消息也能露出结尾
+    val bottomIndex = msgs.size + (if (hasMore) 1 else 0)
+    val lastSeq = msgs.lastOrNull()?.seq
+    // 只在末尾来了新消息时处理；往上翻页（加在前面）不动位置。用户手指正在拖的时候也不抢
+    LaunchedEffect(lastSeq) {
+        if (lastSeq == null) return@LaunchedEffect
+        if (follow && !list.isScrollInProgress) list.scrollToItem(bottomIndex) else unseen = true
+    }
     Column(Modifier.fillMaxSize().imePadding().testTag("desktop_chat")) {
         // 一直钉在顶上的标识
         Row(
@@ -301,6 +433,14 @@ fun DesktopChatScreen(vm: DesktopLinkVm = viewModel()) {
                 modifier = Modifier.weight(1f).testTag("desktop_chat_banner"),
             )
             TextButton(onClick = { vm.loadRecent() }, enabled = !busy) { Text("刷新") }
+        }
+        // 自动拉取出错只在这里挂一行，不弹提示，也不每 4 秒刷一次
+        pullTrouble?.let {
+            Text(
+                it,
+                style = Soul.type.caption.copy(color = p.warn),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.xs).testTag("desktop_chat_pull"),
+            )
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (msgs.isEmpty()) {
@@ -336,6 +476,19 @@ fun DesktopChatScreen(vm: DesktopLinkVm = viewModel()) {
                         m.at?.let { Text(it, style = Soul.type.micro) }
                     }
                 }
+                item(key = "bottom") { Spacer(Modifier.fillMaxWidth().height(1.dp)) }
+            }
+            if (unseen) {
+                SoulChip(
+                    "有新消息，点这里到底",
+                    selected = true,
+                    onClick = {
+                        follow = true
+                        unseen = false
+                        scope.launch { list.animateScrollToItem(bottomIndex) }
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = SoulSpacing.m).testTag("desktop_chat_new"),
+                )
             }
         }
         err?.let {
@@ -356,6 +509,9 @@ fun DesktopChatScreen(vm: DesktopLinkVm = viewModel()) {
                 onClick = {
                     val t = input.trim()
                     input = ""
+                    // 自己发的要看到：回到跟到底
+                    follow = true
+                    unseen = false
                     vm.send(t) { back -> if (input.isBlank()) input = back }
                 },
                 enabled = input.isNotBlank() && !busy && status is LinkStatus.Paired,

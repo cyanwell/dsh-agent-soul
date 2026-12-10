@@ -82,14 +82,17 @@ class EngineMemorySync(private val holder: EngineHolder) : MemorySyncApi {
         fun translate(e: SoulException): MemorySyncException = when {
             e is SoulException.Gate && e.code == "MEMSYNC_DISABLED" -> MemorySyncException("记忆同步是关着的：先选一个同步方向")
             e is SoulException.Gate && e.code == "MEMSYNC_DESKTOP_DISABLED" ->
-                MemorySyncException("电脑端没开记忆同步，或者不允许这个方向：在电脑上 设置 → 手机配对 页面打开记忆同步", needsDesktopSetting = true)
+                MemorySyncException(
+                    "电脑端没有打开记忆同步，或不允许这个方向：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开（桌面版的设置里没有这个开关）",
+                    needsDesktopSetting = true,
+                )
             e is SoulException.Gate && e.code == "MEMSYNC_ORIGIN_CHANGED" ->
                 MemorySyncException("电脑那边变了：可能重装过，或者从备份还原过。", originChanged = true)
             e is SoulException.Gate && e.code == "MEMSYNC_DESKTOP_EPOCH" ->
                 MemorySyncException("电脑认为这台手机的账本换了（手机重装或还原过？），这次推过去的内容电脑没收。", desktopEpoch = true)
             e is SoulException.Gate && e.code == "MEMSYNC_SELF_LOOP" -> MemorySyncException("收到的是这台手机自己发出去的内容，已经忽略")
             e is SoulException.Gate && e.code == "MEMSYNC_INSTANCE_MISMATCH" ->
-                MemorySyncException("电脑认出这台手机换了身份（重装过 App？）：请在电脑的「手机配对」页处理")
+                MemorySyncException("电脑认出这台手机换了身份（重装过 App？）：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing）处理")
             e is SoulException.Gate && e.code == "MEMSYNC_BAD_PAGE" -> MemorySyncException("电脑发来的内容格式不对，这次没有写入")
             e is SoulException.Gate && e.code == "MEMSYNC_READONLY" ->
                 MemorySyncException("电脑端的账本是只读的（只读部署），不收手机推过去的内容。拉取不受影响")
