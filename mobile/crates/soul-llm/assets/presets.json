@@ -2,6 +2,8 @@
   "source": "src/llm/providers.mjs",
   "sourceSha256": "7f95a0c0e1510af1d6768b94de32c365ff6e9caecd476271e0d8fb06ee90b830",
   "equivalentSourceSha256": [
+    "3eb0b87e97ce230ff53784bbf11182be921e0c2212ef9f587bd587222305dd74",
+    "481c55afe86f6ce71961f08d1ec1a8fc47a5c703e2af2e301f878b617b9da011",
     "e18e5734fae363a23085bab9377a5b19335a962d8f8cdb85295461263fd965e7"
   ],
   "generator": "mobile/tools/gen-presets.mjs",

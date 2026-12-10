@@ -88,11 +88,15 @@ pub fn default_base(protocol: &str) -> &'static str {
 }
 
 /// 归一化 5 档思考强度：返回 `off` / `low` / `medium` / `high` / `max`，无效值返回空串。
+/// 别名照电脑端 dev `5773650` 的 `normalizeReasoningEffort`：`xhigh` / `extra_high` / `extra-high` 归 `max`，
+/// `minimal` / `min` 归 `low`（别家 API 的档位名，导入配置或电脑端同步过来时会遇到）。
 pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
     let s = raw.trim().to_lowercase();
     match s.as_str() {
         "" => "",
         "none" | "disabled" | "false" | "0" | "off" => "off",
+        "xhigh" | "extra_high" | "extra-high" => "max",
+        "minimal" | "min" => "low",
         "low" => "low",
         "medium" => "medium",
         "high" => "high",
@@ -269,7 +273,22 @@ mod tests {
 
     #[test]
     fn reasoning_effort_normalization() {
-        for (raw, want) in [("", ""), ("none", "off"), ("Disabled", "off"), ("false", "off"), ("0", "off"), ("MAX", "max"), ("medium", "medium"), ("turbo", "")] {
+        for (raw, want) in [
+            ("", ""),
+            ("none", "off"),
+            ("Disabled", "off"),
+            ("false", "off"),
+            ("0", "off"),
+            ("MAX", "max"),
+            ("medium", "medium"),
+            ("turbo", ""),
+            // 电脑端 dev 5773650 加的别名
+            ("xhigh", "max"),
+            ("Extra-High", "max"),
+            ("extra_high", "max"),
+            ("minimal", "low"),
+            ("min", "low"),
+        ] {
             assert_eq!(normalize_reasoning_effort(raw), want, "{raw:?}");
         }
     }
