@@ -33,7 +33,11 @@ import dev.agentsoul.mobile.core.SessionFilter
 import dev.agentsoul.mobile.ui.components.CardTitle
 import dev.agentsoul.mobile.ui.components.Dot
 import dev.agentsoul.mobile.ui.components.SoulCard
+import dev.agentsoul.mobile.ui.stage.AffectiveState
 import dev.agentsoul.mobile.ui.stage.SoulStage
+import dev.agentsoul.mobile.ui.stage.StageMood
+import dev.agentsoul.mobile.ui.stage.StageWhisperBubble
+import dev.agentsoul.mobile.ui.stage.rememberStageWhisperState
 import dev.agentsoul.mobile.ui.theme.LocalMotionMode
 import dev.agentsoul.mobile.ui.theme.MotionMode
 import dev.agentsoul.mobile.ui.theme.Soul
@@ -93,9 +97,13 @@ fun StageScreen(vm: StageVm = viewModel()) {
     }
 }
 
-/** 舞台：单图微动立绘（`ui/stage/SoulStage.kt`），动效档换算成电脑端的 motion_scale（1 / 0.35 / 0）。 */
+/**
+ * 舞台：单图微动立绘（`ui/stage/SoulStage.kt`），动效档换算成电脑端的 motion_scale（1 / 0.35 / 0）。
+ * 上方叠一个轻语气泡（`ui/stage/StageWhisper.kt`），点按和情绪指令的轻语都显示在这里，所有用 StageSlot 的地方都带。
+ */
 @Composable
 fun StageSlot(modifier: Modifier, palette: SoulPalette) {
+    val whisper = rememberStageWhisperState()
     Box(
         modifier
             .clip(palette.cardShape())
@@ -108,7 +116,10 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
             MotionMode.Reduced -> 0.35f
             MotionMode.Off -> 0f
         }
-        SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale)
+        // 静谧：动效关闭时情绪导演不发动作、调制全 0（电脑端 affective.rs set_zen_mode）
+        LaunchedEffect(scale) { StageMood.setZen(scale == 0f) }
+        SoulStage(Modifier.fillMaxSize(), themeId = palette.id.slug, motionScale = scale, onWhisper = { text, holdMs -> whisper.show(text, holdMs) })
+        StageWhisperBubble(whisper, Modifier.align(Alignment.TopCenter).padding(top = 12.dp, start = 16.dp, end = 16.dp))
     }
 }
 
@@ -116,6 +127,8 @@ fun StageSlot(modifier: Modifier, palette: SoulPalette) {
 private fun Telemetry(t: StageTelemetry, doctor: DoctorReport?) {
     val p = Soul.palette
     val s = t.status
+    // 情绪导演的当前状态（D16，电脑端 affective.rs AffectiveState::label_zh）
+    val mood by StageMood.state.collectAsStateWithLifecycle()
     SoulCard(Modifier.fillMaxWidth().testTag("stage_telemetry"), accentBar = if (s.readOnly != null) p.err else p.accentPrimary) {
         CardTitle("灵魂遥测")
         Reading("Core", "在线 · v${t.coreVersion}", p.ok)
@@ -124,6 +137,7 @@ private fun Telemetry(t: StageTelemetry, doctor: DoctorReport?) {
             if (s.llm.ready) "${s.llm.provider} / ${s.llm.model}" else "还不能对话：${s.llm.reason ?: "没配好"}",
             if (s.llm.ready) p.ok else p.warn,
         )
+        Reading("情绪", mood.labelZh, moodColor(mood, p))
         Reading("会话", "${t.sessions} 个活动" + (if (t.archived > 0) " · ${t.archived} 个归档" else ""), p.accentSecondary)
         Reading("正在跑的回合", "${s.activeTurns}" + (if (s.pendingResolutions > 0u) " · 待续跑 ${s.pendingResolutions}" else ""), if (s.activeTurns > 0u) p.ok else p.textMuted)
         Reading(s.ledgerName, "${s.ledgerRows} 行" + (s.currentLead?.let { " · 主导 #${it.rowId}" } ?: ""), p.accentHighlight)
@@ -142,6 +156,17 @@ private fun Telemetry(t: StageTelemetry, doctor: DoctorReport?) {
         }
         s.readOnly?.let { Reading("只读", "${it.code}：${it.reason}", p.err) }
     }
+}
+
+/** 情绪读数的点色：待机灰，思索 / 专注 / 诉说用强调色，欣喜绿，温情印红，待拍板黄。 */
+private fun moodColor(m: AffectiveState, p: SoulPalette): Color = when (m) {
+    AffectiveState.Idle -> p.textMuted
+    AffectiveState.Reasoning -> p.accentSecondary
+    AffectiveState.ToolWorking -> p.info
+    AffectiveState.Speaking -> p.accentPrimary
+    AffectiveState.Success -> p.ok
+    AffectiveState.Affection -> p.sealRed
+    AffectiveState.NeedsApproval -> p.warn
 }
 
 @Composable

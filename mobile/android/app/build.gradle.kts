@@ -41,6 +41,11 @@ android {
     packaging {
         jniLibs { useLegacyPackaging = false }   // .so 不压缩、按页对齐
     }
+
+    testOptions {
+        // JVM 单元测试（src/test）只测纯逻辑；碰到 android.* 返回默认值，不抛「not mocked」
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -61,6 +66,9 @@ dependencies {
 
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)
+
+    testImplementation(libs.junit)
+    testImplementation("org.json:json:20240303")
 
     androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.compose.ui.test.junit4)

@@ -149,6 +149,9 @@ fun AppearanceScreen(modifier: Modifier = Modifier) {
                     }
                 }
 
+                // 对话页显示伴随灵境（D17）：开关组件在 ui/stage/CompanionStage.kt
+                dev.agentsoul.mobile.ui.stage.CompanionSettingCard()
+
                 SoulCard {
                     CardTitle("字号缩放") { Text("${(prefs.fontScale * 100).roundToInt()}%", style = Soul.type.caption) }
                     var k by remember(prefs.fontScale) { mutableFloatStateOf(prefs.fontScale) }
