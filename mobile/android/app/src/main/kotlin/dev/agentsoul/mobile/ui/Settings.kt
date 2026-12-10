@@ -283,6 +283,7 @@ fun SettingsScreen(
     onLedgerRenamed: () -> Unit = {},
     onOpenUsage: () -> Unit = {},
     onOpenPricing: () -> Unit = {},
+    onOpenRemote: () -> Unit = {},
     vm: SettingsVm = viewModel(),
 ) {
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
@@ -332,6 +333,7 @@ fun SettingsScreen(
         GroupLabel("连接")
         Section("") {
             EntryRow("连接电脑", "局域网配对电脑端，在手机上看电脑当前会话、给它发消息", "open_desktop", onOpenDesktop)
+            EntryRow("远程灵魂", "连电脑上的 soul，手机只当界面（ACP）", "open_remote", onOpenRemote)
             EntryRow("记忆同步", "和电脑交换账本里的事实、得、失、搁置；两边各是一个灵魂", "open_memsync", onOpenMemSync)
         }
 
