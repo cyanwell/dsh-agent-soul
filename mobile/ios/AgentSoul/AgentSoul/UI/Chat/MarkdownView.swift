@@ -269,6 +269,8 @@ struct MdTableView: View {
             RoundedRectangle(cornerRadius: 8).stroke(p.hairline, lineWidth: 1)
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
+        // 同代码块：先声明成「包含子元素」的容器再挂标识，标识才不会被并进子元素或父视图
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("md_table")
     }
 }

@@ -137,7 +137,13 @@ final class ChatFlowTests: XCTestCase {
         send.tap()
         XCTAssertTrue(app.buttons["md_copy_code"].waitForExistence(timeout: 30), "代码块没有「复制代码」按钮")
         XCTAssertTrue(byId(app, "md_code_block").exists, "回复里没有渲染出代码块")
-        XCTAssertTrue(byId(app, "md_table").exists, "回复里没有渲染出表格")
+        // 表格排在代码块后面：先等这一轮吐完，再找；不在屏幕里（懒加载列表还没建出来）就往上滑一下
+        waitGone(app.buttons["chat_stop"], timeout: 30)
+        let table = byId(app, "md_table")
+        if !table.waitForExistence(timeout: 5) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(table.waitForExistence(timeout: 10), "回复里没有渲染出表格")
     }
 
     /// -fake-history：水位到了预警，肺活量条上的「换气」先让选方式，按规则整理后说一句结果。
