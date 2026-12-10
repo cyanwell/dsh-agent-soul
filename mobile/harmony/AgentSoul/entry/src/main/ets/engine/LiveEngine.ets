@@ -84,6 +84,7 @@ import {
   endOf,
   phaseOf
 } from './EngineApi';
+import { setVaultNotice } from './EngineHolder';
 import { loadOrCreateDataKey } from './KeyVault';
 
 // —— 错误 ——
@@ -635,9 +636,19 @@ async function appVersion(): Promise<string> {
  * 打开真引擎：加载原生库 → 取数据密钥（HUKS）→ memoryKeyCipher → SoulEngine.open。
  * 数据根 filesDir/agentsoul，缓存 cacheDir/agentsoul。同一个数据根只能开一次（第二次报 Busy(ENGINE_OPEN)）。
  */
+let nativeLoaded: boolean = false;
+
 export async function openLiveEngine(ctx: common.UIAbilityContext): Promise<LiveEngine> {
-  uniffiLoad();
+  // 「重试」会再走一遍这里：原生库只加载一次
+  if (!nativeLoaded) {
+    uniffiLoad();
+    nativeLoaded = true;
+  }
+  // 可重试的密钥柜错误（HUKS 暂时出错等）直接抛出：旧文件没动，界面给「重试」
   const dataKey = await loadOrCreateDataKey(ctx.filesDir);
+  if (dataKey.replaced) {
+    setVaultNotice('密钥柜确定解不开了（包装密钥丢失或文件损坏），已经换了一把新的：之前存的 API Key 要重新输入。旧文件已改名留底。');
+  }
   const dataRoot = `${ctx.filesDir}/agentsoul`;
   const cacheDir = `${ctx.cacheDir}/agentsoul`;
   ensureDir(dataRoot);

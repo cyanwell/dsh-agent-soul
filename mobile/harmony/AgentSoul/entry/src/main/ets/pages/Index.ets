@@ -1,6 +1,6 @@
 // 唯一的页面：首启没做 → 向导；做了 → 底栏三页。引擎打不开 → 说明原因，不悄悄用假数据。
-import { EngineApi, describeError } from '../engine/EngineApi';
-import { engineOpenError, getEngine } from '../engine/EngineHolder';
+import { describeError } from '../engine/EngineApi';
+import { engineOpenError, getEngine, retryOpen } from '../engine/EngineHolder';
 import { TITLES_KEY } from '../common/SessionTitles';
 import { Palette, paletteFor } from '../common/Theme';
 import { MainTabs } from '../view/MainTabs';
@@ -16,7 +16,7 @@ struct Index {
   @State loaded: boolean = false;
   @State onboardingDone: boolean = false;
   @State startupError: string = '';
-  private engine: EngineApi = getEngine();
+  @State retrying: boolean = false;
 
   get p(): Palette {
     return paletteFor(this.isDark);
@@ -24,16 +24,30 @@ struct Index {
 
   aboutToAppear(): void {
     this.startupError = engineOpenError();
-    this.refresh();
+    if (this.startupError.length === 0) {
+      this.refresh();
+    }
   }
 
   async refresh(): Promise<void> {
     try {
-      const s = await this.engine.status();
+      // 每次现取：「重试」成功后装进来的是新的引擎
+      const s = await getEngine().status();
       this.onboardingDone = s.onboardingDone;
       this.loaded = true;
     } catch (e) {
       this.startupError = describeError(e as Error);
+    }
+  }
+
+  /** 再开一次引擎（比如 HUKS 暂时出错时）。旧的密钥文件没动过。 */
+  async retry(): Promise<void> {
+    this.retrying = true;
+    const err = await retryOpen();
+    this.retrying = false;
+    this.startupError = err;
+    if (err.length === 0) {
+      await this.refresh();
     }
   }
 
@@ -52,6 +66,14 @@ struct Index {
           Text('数据都还在本机，没有删。可以把上面这句话反馈给我们。')
             .fontSize(13)
             .fontColor(this.p.textMuted)
+          Button(this.retrying ? '正在重试…' : '重试')
+            .backgroundColor(this.p.accentPrimary)
+            .fontColor(this.p.onAccent)
+            .enabled(!this.retrying)
+            .onClick(() => {
+              this.retry();
+            })
+            .id('startup_retry')
         }
         .alignItems(HorizontalAlign.Start)
         .padding(24)
