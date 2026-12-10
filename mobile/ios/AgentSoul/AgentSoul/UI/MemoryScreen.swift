@@ -31,11 +31,22 @@ func ledgerRefFromInput(_ raw: String) -> String? {
     return s
 }
 
-/// 底栏「记忆」：账本列表（最近 100 行，新的在上）。账本只追加、不能改；长文折叠，可以展开全文。
-/// 上面有「写一条」（G08，同安卓 Pages.kt LedgerScreen）：从界面写的算本人操作，promise 的人签由引擎置位；闸门都在引擎里。
+/// 账本页的状态：统计、筛选、列表（新的在上，往前一段一段翻）、写一条的草稿。
+/// 账本只追加、不能改；写一条（G08）从界面写的算本人操作，promise 的人签由引擎置位；闸门都在引擎里。
+/// 统计和筛选（F10 / F14，§1.17 F）照安卓 ui/ledger/LedgerVm.kt。
 @MainActor
 final class LedgerModel: ObservableObject {
+    /// 第一段往前翻多少行：不筛选时正好是原来的「最近 100 行」。
+    private static let firstWindow: UInt64 = 100
+    /// 一段最多翻多少行（ledgerPage 的 limit 上限是 500）。
+    private static let maxWindow: UInt64 = 500
+    /// 一页凑够这么多条就停。
+    private static let pageRows = 100
+    /// 一次最多往前翻这么多行：关键字很偏的时候不至于一口气把整本翻完，剩下的点「再往前翻」接着翻。
+    private static let maxScanRows: UInt64 = 20_000
+
     let engine: EngineApi
+    /// 已列出的行，新的在上。
     @Published var rows: [LedgerRow] = []
     @Published var total: UInt64 = 0
     @Published var name = defaultLedgerName
@@ -46,31 +57,157 @@ final class LedgerModel: ObservableObject {
     /// 写成功后的提示（「已写入第 N 行」）。
     @Published var notice: String? = nil
     @Published var writing = false
+    /// 账本统计（ledgerStats）；nil = 还没读到。
+    @Published private(set) var stats: LedgerSummary? = nil
+    /// 按类型筛（nil = 全部）。
+    @Published private(set) var filterType: String? = nil
+    /// 生效中的关键字（去抖之后的；空 = 不检索）。
+    @Published private(set) var keyword = ""
+    /// 往前还有多少行没翻（还没翻过的最大行号）；0 表示已经翻到第 1 行。
+    @Published private(set) var remaining: UInt64 = 0
+    /// 读过一次列表了（列表上方那句话用：没读过时写「读取中…」）。
+    @Published private(set) var loaded = false
+
+    // 写一条的草稿、检索框里正在打的字：放在这里，切到「检索」页签再回来还在
+    @Published var draftType = "fact"
+    @Published var draftText = ""
+    @Published var draftRef = ""
+    @Published var draftFeel = ""
+    /// 写入者会话 id；空 = 还没选，用最近活动的会话。
+    @Published var draftActor = ""
+    @Published var query = ""
+
+    /// 下一次往前翻从这一行（含）往前翻。
+    private var cursor: UInt64 = 0
+    /// 每次重读列表加一：筛选连着改几次、重读和「再往前翻」交错时，只认最新的那次。
+    private var listSeq = 0
+    /// 看到过的引擎代数。
+    private var seenGeneration: Int
 
     init(engine: EngineApi) {
         self.engine = engine
+        seenGeneration = EngineBus.shared.generation
     }
 
+    /// 筛选生效中（类型或关键字）。
+    var filtering: Bool { filterType != nil || !keyword.isEmpty }
+
+    /// 进账本页、下拉刷新、写入成功、引擎重启后调：写入者候选、统计和列表一起重取。
     func refresh() async {
-        loading = true
-        do {
-            let head = try await engine.ledgerPage(afterRow: 0, limit: 1)
-            total = head.total
-            name = head.name
-            let after: UInt64 = head.total > 100 ? head.total - 100 : 0
-            let page = try await engine.ledgerPage(afterRow: after, limit: 100)
-            rows = Array(page.rows.reversed())
-        } catch {
-            self.error = describeError(error)
-        }
+        seenGeneration = EngineBus.shared.generation
         await reloadSessions()
-        loading = false
+        await reloadList()
+    }
+
+    /// 引擎代数变了（重启过）就整页重取。
+    func syncGeneration(_ g: Int) async {
+        guard g != seenGeneration else { return }
+        await refresh()
     }
 
     func reloadSessions() async {
         if let list = try? await engine.listSessions() {
             sessions = list.sorted { $0.updatedAt > $1.updatedAt }
         }
+    }
+
+    /// 按类型筛选；再点一次同一类（传 nil）就是取消。
+    func setType(_ type: String?) async {
+        guard filterType != type else { return }
+        filterType = type
+        await reloadList()
+    }
+
+    /// 关键字检索（界面上已经去抖过）。前后空白不算。
+    func setKeyword(_ raw: String) async {
+        let k = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard keyword != k else { return }
+        keyword = k
+        await reloadList()
+    }
+
+    /// 统计和列表一起重取：列表从最新一行往前翻第一页。
+    func reloadList() async {
+        listSeq += 1
+        let seq = listSeq
+        let type = filterType
+        let word: String? = keyword.isEmpty ? nil : keyword
+        loading = true
+        let st = await engine.ledgerStats()
+        guard seq == listSeq else { return }
+        stats = st
+        total = st.total
+        do {
+            // 账本名和整本的行数：取最后一行之后的空页（不带回正文）
+            let head = try await engine.ledgerPage(afterRow: st.total, limit: 1, entryType: nil, keyword: nil)
+            guard seq == listSeq else { return }
+            name = head.name
+            total = max(head.total, st.total)
+            let (found, next) = try await scan(from: total, type: type, keyword: word)
+            guard seq == listSeq else { return }
+            rows = found
+            cursor = next
+            remaining = next
+        } catch {
+            guard seq == listSeq else { return }
+            // 筛选条件可能已经换了：旧条件下列出的行不留，免得和新条件的下一页拼在一起
+            rows = []
+            cursor = 0
+            remaining = 0
+            self.error = describeError(error)
+        }
+        loaded = true
+        loading = false
+    }
+
+    /// 接着往前翻一页。
+    func loadOlder() async {
+        guard cursor > 0, !loading else { return }
+        let seq = listSeq
+        let type = filterType
+        let word: String? = keyword.isEmpty ? nil : keyword
+        loading = true
+        do {
+            let (older, next) = try await scan(from: cursor, type: type, keyword: word)
+            guard seq == listSeq else { return }
+            rows += older
+            cursor = next
+            remaining = next
+        } catch {
+            guard seq == listSeq else { return }
+            self.error = describeError(error)
+        }
+        loading = false
+    }
+
+    /// 从 start 这一行（含）往前一段一段地翻，凑够一页、翻到第 1 行、或者这一次翻的行数到了上限就停。
+    /// 返回翻到的行（新的在前）和翻完之后的游标。
+    ///
+    /// 每段 (from, upto] 用 afterRow = from 往后取：afterRow 是账本行号，limit 按匹配的行算，
+    /// 所以 limit 取这段的行数就能把这段里匹配的全部取回；万一没取完（hasMore 且最后一行还没到 upto），
+    /// 就把 afterRow 挪到最后一行接着取。超过 upto 的（上一段已经列过）丢掉。
+    /// 没有匹配的段会越翻越大，最大 500 行一段。不筛选时第一段就是最近 100 行。
+    private func scan(from start: UInt64, type: String?, keyword: String?) async throws -> ([LedgerRow], UInt64) {
+        var out: [LedgerRow] = []
+        var upto = start
+        var window = Self.firstWindow
+        var scanned: UInt64 = 0
+        while upto > 0 && out.count < Self.pageRows && scanned < Self.maxScanRows {
+            let from = upto > window ? upto - window : 0
+            var after = from
+            var chunk: [LedgerRow] = []
+            while after < upto {
+                let page = try await engine.ledgerPage(afterRow: after, limit: UInt32(upto - after), entryType: type, keyword: keyword)
+                chunk += page.rows.filter { $0.rowId > from && $0.rowId <= upto }
+                guard page.hasMore, let last = page.rows.last, last.rowId < upto, last.rowId > after else { break }
+                after = last.rowId
+            }
+            out += chunk.sorted { $0.rowId > $1.rowId }
+            scanned += upto - from
+            upto = from
+            window = min(window * 2, Self.maxWindow)
+        }
+        return (out, upto)
     }
 
     /// 写一条。成功返回 true（表单清空）；被闸门拦下返回 false，原文留着改了再交。
@@ -92,6 +229,7 @@ final class LedgerModel: ObservableObject {
         do {
             let r = try await engine.ledgerAppend(draft)
             notice = "已写入第 \(r.rowId) 行（\(ledgerTypeLabel(r.entryType))）"
+            // 写了主导会换掉「当前主导」，统计和列表一起重取
             await refresh()
             return true
         } catch {
@@ -101,37 +239,88 @@ final class LedgerModel: ObservableObject {
     }
 }
 
+/// 记忆页的两个页签：账本、检索（同安卓 MemoryScreen 的页签；体检、体征在设置里）。
+enum MemoryTab: Hashable {
+    case ledger, echo
+}
+
+/// 底栏「记忆」：账本（统计、筛选、写一条、列表）和检索（会话、账本、书房）。
 @MainActor
 struct MemoryScreen: View {
     @EnvironmentObject private var app: AppModel
 
     var body: some View {
-        LedgerContent(engine: app.engine)
+        MemoryContent(engine: app.engine)
+    }
+}
+
+@MainActor
+struct MemoryContent: View {
+    @EnvironmentObject private var app: AppModel
+    @StateObject private var ledger: LedgerModel
+    @StateObject private var echo: EchoSearchModel
+    @State private var tab: MemoryTab = .ledger
+
+    init(engine: EngineApi) {
+        _ledger = StateObject(wrappedValue: LedgerModel(engine: engine))
+        _echo = StateObject(wrappedValue: EchoSearchModel(engine: engine))
+    }
+
+    /// 抽屉里「到对话里看」：切到对话页，打开这个会话并跳到门牌指的那一帧（对话页建的 ChatSessionJump）。
+    private func openSession(_ sessionId: String, _ seq: UInt64?) {
+        ChatSessionJump.shared.open(sessionId: sessionId, seq: seq, app: app)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch tab {
+                case .ledger:
+                    LedgerContent(model: ledger, onOpenSession: openSession)
+                case .echo:
+                    EchoSearchPanel(model: echo, ledgerName: ledger.name, onOpenSession: openSession)
+                }
+            }
+            .navigationTitle(ledger.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Picker("记忆", selection: $tab) {
+                        Text(ledger.name).tag(MemoryTab.ledger)
+                        Text("检索").tag(MemoryTab.echo)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 280)
+                    .accessibilityIdentifier("memory_tabs")
+                }
+            }
+        }
     }
 }
 
 @MainActor
 struct LedgerContent: View {
-    @StateObject private var model: LedgerModel
+    @EnvironmentObject private var app: AppModel
+    @ObservedObject private var model: LedgerModel
     @ObservedObject private var bus = EngineBus.shared
     @ObservedObject private var titles = SessionTitles.shared
     @Environment(\.palette) private var p
-    @State private var type = "fact"
-    @State private var text = ""
-    @State private var ref = ""
-    @State private var feel = ""
-    /// 写入者会话 id；空 = 还没选，用最近活动的会话。
-    @State private var actor = ""
+    @State private var opened: MemEchoTarget? = nil
+    private let onOpenSession: ((_ sessionId: String, _ seq: UInt64?) -> Void)?
 
-    init(engine: EngineApi) {
-        _model = StateObject(wrappedValue: LedgerModel(engine: engine))
+    /// 写成功后滚到的位置：提示和新写的那一行。
+    private static let noticeAnchor = "ledger_notice_anchor"
+
+    init(model: LedgerModel, onOpenSession: ((_ sessionId: String, _ seq: UInt64?) -> Void)? = nil) {
+        _model = ObservedObject(wrappedValue: model)
+        self.onOpenSession = onOpenSession
     }
 
     /// 整体只读、账本只读都写不了账本。
     private var readOnly: ReadOnlyInfo? { bus.readOnly }
 
     private var canAppend: Bool {
-        readOnly == nil && !model.writing && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        readOnly == nil && !model.writing && !model.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func hint(_ code: String) -> String {
@@ -140,33 +329,50 @@ struct LedgerContent: View {
 
     /// 选中的会话被删了、或者还没选：落回最近活动的那个。
     private func syncActor() {
-        if actor.isEmpty || !model.sessions.contains(where: { $0.id == actor }) {
-            actor = model.sessions.first?.id ?? ""
+        if model.draftActor.isEmpty || !model.sessions.contains(where: { $0.id == model.draftActor }) {
+            model.draftActor = model.sessions.first?.id ?? ""
         }
     }
 
-    private func submit() {
-        let trimmedFeel = feel.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 抽屉里「到对话里看」：先收起抽屉，再交给宿主跳转。
+    private var jump: ((_ sessionId: String, _ seq: UInt64?) -> Void)? {
+        guard let f = onOpenSession else { return nil }
+        return { sid, seq in
+            opened = nil
+            f(sid, seq)
+        }
+    }
+
+    private func openRef(_ ptr: String) {
+        opened = MemEchoTarget(ptr: ptr)
+    }
+
+    private func submit(_ proxy: ScrollViewProxy) {
+        let trimmedFeel = model.draftFeel.trimmingCharacters(in: .whitespacesAndNewlines)
         let note = LedgerNote(
-            entryType: type,
-            text: text,
-            ledgerRef: ledgerRefFromInput(ref),
+            entryType: model.draftType,
+            text: model.draftText,
+            ledgerRef: ledgerRefFromInput(model.draftRef),
             feel: trimmedFeel.isEmpty ? nil : trimmedFeel,
-            actor: actor
+            actor: model.draftActor
         )
         Task {
             if await model.append(note) {
                 // 写成功才清空；被闸门拦下时原文留着，改了再交
-                text = ""
-                ref = ""
-                feel = ""
+                model.draftText = ""
+                model.draftRef = ""
+                model.draftFeel = ""
                 syncActor()
+                // 滚到「已写入第 N 行」和新写的那一行（中间隔着概况和筛选，不滚可能看不到）
+                DispatchQueue.main.async {
+                    withAnimation { proxy.scrollTo(Self.noticeAnchor, anchor: .top) }
+                }
             }
         }
     }
 
     @ViewBuilder
-    private var form: some View {
+    private func form(_ proxy: ScrollViewProxy) -> some View {
         if let ro = readOnly {
             Text((ro.scope == .whole ? "整体只读" : "账本只读") + "：现在不能写账本（\(ro.reason)）")
                 .font(.footnote)
@@ -174,35 +380,35 @@ struct LedgerContent: View {
                 .accessibilityIdentifier("ledger_readonly")
         }
         Group {
-            Picker("类型", selection: $type) {
+            Picker("类型", selection: $model.draftType) {
                 ForEach(ledgerEntryKinds) { k in
                     Text("\(ledgerTypeLabel(k.code))（\(k.code)）").tag(k.code)
                 }
             }
             .pickerStyle(.menu)
             .accessibilityIdentifier("ledger_type")
-            Text(hint(type))
+            Text(hint(model.draftType))
                 .font(.caption)
                 .foregroundStyle(p.textMuted)
-            if type == "promise" {
+            if model.draftType == "promise" {
                 Text("承诺：从这里写算你本人签字。它必须由当前主导（lead）的会话写，否则闸门会拦下。")
                     .font(.caption)
                     .foregroundStyle(p.warn)
                     .accessibilityIdentifier("ledger_promise_hint")
             }
-            if type == "lead" {
+            if model.draftType == "lead" {
                 Text("主导要写明「第 N 代」，并引用一行（下面填行号，如 1）。")
                     .font(.caption)
                     .foregroundStyle(p.warn)
             }
-            TextField("正文", text: $text, axis: .vertical)
+            TextField("正文", text: $model.draftText, axis: .vertical)
                 .lineLimit(1...6)
                 .accessibilityIdentifier("ledger_text")
-            TextField("引用（可选）：填行号，如 1；也可以填别的门牌", text: $ref)
+            TextField("引用（可选）：填行号，如 1；也可以填别的门牌", text: $model.draftRef)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("ledger_ref")
-            TextField("感受（可空）：这件事有感觉就写，没有就空着", text: $feel, axis: .vertical)
+            TextField("感受（可空）：这件事有感觉就写，没有就空着", text: $model.draftFeel, axis: .vertical)
                 .lineLimit(1...3)
                 .accessibilityIdentifier("ledger_feel")
             if model.sessions.isEmpty {
@@ -210,7 +416,7 @@ struct LedgerContent: View {
                     .font(.caption)
                     .foregroundStyle(p.textMuted)
             } else {
-                Picker("写入者", selection: $actor) {
+                Picker("写入者", selection: $model.draftActor) {
                     ForEach(model.sessions) { s in
                         Text(titles.title(s)).tag(s.id)
                     }
@@ -221,39 +427,87 @@ struct LedgerContent: View {
                     .font(.caption)
                     .foregroundStyle(p.textMuted)
             }
-            Button(model.writing ? "正在写…" : "追加") { submit() }
+            Button(model.writing ? "正在写…" : "追加") { submit(proxy) }
                 .disabled(!canAppend)
                 .accessibilityIdentifier("ledger_append")
         }
         .disabled(readOnly != nil)
-        if let n = model.notice {
-            Text(n)
-                .font(.caption)
-                .foregroundStyle(p.ok)
-                .accessibilityIdentifier("ledger_notice")
-        }
         if model.error != nil {
             ErrorLine(text: model.error) { model.error = nil }
         }
     }
 
+    /// 列表上方一句话：在翻、没找到、按什么条件列出了几条、往前还剩多少。不筛选、有行时不占地方。
+    private var listHead: String? {
+        var conds: [String] = []
+        if let t = model.filterType { conds.append("「\(ledgerTypeLabel(t))」") }
+        if !model.keyword.isEmpty { conds.append("含「\(model.keyword)」") }
+        let cond = conds.joined(separator: "、")
+        if !model.loaded || (model.loading && model.rows.isEmpty) { return "读取中…" }
+        if model.rows.isEmpty && model.filtering {
+            return model.remaining > 0 ? "筛选 \(cond)：往前翻了一段还没找到，可以接着往前翻" : "筛选 \(cond)：没找到"
+        }
+        if model.rows.isEmpty { return "账本还是空的" }
+        if model.filtering {
+            return "筛选 \(cond)：列出 \(model.rows.count) 条" + (model.remaining > 0 ? "（往前还有 \(model.remaining) 行没翻）" : "（已经翻到第 1 行）")
+        }
+        return nil
+    }
+
     var body: some View {
-        NavigationStack {
+        ScrollViewReader { proxy in
             List {
                 Section {
-                    form
+                    form(proxy)
                 } header: {
                     Text("写一条")
                 }
                 Section {
-                    if model.rows.isEmpty && !model.loading {
-                        Text("账本还是空的")
+                    LedgerStatsCard(stats: model.stats, ledgerName: model.name, onOpenRef: openRef)
+                    LedgerTypeFilter(stats: model.stats, selected: model.filterType) { t in
+                        Task { await model.setType(t) }
+                    }
+                    if model.filterType == "promise" || model.filterType == "shelved" {
+                        Text("内核只给未结的数量，分不出是哪几条没结：这里列的是这一类的全部条目。")
+                            .font(.caption2)
+                            .foregroundStyle(p.textMuted)
+                            .accessibilityIdentifier("ledger_filter_note")
+                    }
+                    LedgerSearchField(query: $model.query)
+                } header: {
+                    Text("账本概况")
+                }
+                Section {
+                    if let n = model.notice {
+                        Text(n)
+                            .font(.caption)
+                            .foregroundStyle(p.ok)
+                            .accessibilityIdentifier("ledger_notice")
+                            .listRowBackground(Color.clear)
+                            .id(Self.noticeAnchor)
+                    }
+                    if let head = listHead {
+                        Text(head)
+                            .font(.caption)
                             .foregroundStyle(p.textMuted)
                             .listRowBackground(Color.clear)
+                            .accessibilityIdentifier("ledger_list_head")
                     }
                     ForEach(model.rows) { r in
-                        LedgerRowView(row: r, ledgerName: model.name)
-                            .listRowBackground(Color.clear)
+                        LedgerRowView(
+                            row: r,
+                            ledgerName: model.name,
+                            isCurrentLead: model.stats?.currentLeadRow == r.rowId,
+                            onOpenRef: openRef
+                        )
+                        .listRowBackground(Color.clear)
+                    }
+                    if model.remaining > 0 {
+                        Button("再往前翻（还有 \(model.remaining) 行没翻）") {
+                            Task { await model.loadOlder() }
+                        }
+                        .disabled(model.loading)
+                        .accessibilityIdentifier("ledger_more")
                     }
                 } header: {
                     Text("\(model.name) · 共 \(model.total) 行 · 只追加、不能改")
@@ -264,48 +518,31 @@ struct LedgerContent: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .background(p.surface0)
-            .navigationTitle(model.name)
-            .navigationBarTitleDisplayMode(.inline)
             .refreshable { await model.refresh() }
-            .task {
-                await model.refresh()
-                syncActor()
-            }
-            .onChange(of: model.sessions) { _ in syncActor() }
             .accessibilityIdentifier("ledger_list")
         }
-    }
-}
-
-struct LedgerRowView: View {
-    @Environment(\.palette) private var p
-    let row: LedgerRow
-    let ledgerName: String
-
-    /// 「#行号 · 类型 · 时间」，同步进来的写「来自 <电脑名>（电脑端第 N 行）」，本人签的写「人签」。
-    private var meta: String {
-        var s = "#\(row.rowId) · \(ledgerTypeLabel(row.entryType)) · \(row.t)"
-        if row.imported {
-            s += " · " + (row.origin ?? "导入")
-            if let line = row.legacyLine { s += "（电脑端第 \(line) 行）" }
+        .task {
+            await model.refresh()
+            syncActor()
         }
-        if row.byUser { s += " · 人签" }
-        return s
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(meta)
-                .font(.caption2)
-                .foregroundStyle(p.textMuted)
-            ExpandableText(text: row.text)
-            if let r = row.ledgerRef {
-                Text("引用：" + displayRef(r, ledgerName: ledgerName))
-                    .font(.caption2)
-                    .foregroundStyle(p.textSecondary)
+        // 去抖：停手 400 毫秒才查；清空时马上回到不检索
+        .task(id: model.query) {
+            if !model.query.trimmingCharacters(in: .whitespaces).isEmpty {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if Task.isCancelled { return }
             }
+            await model.setKeyword(model.query)
         }
-        .padding(.vertical, 4)
-        .accessibilityIdentifier("ledger_row_\(row.rowId)")
+        .onChange(of: model.sessions) { _ in syncActor() }
+        // 引擎重启（方舟导回导出包之后）：账本、会话都换了，整页重取
+        .onChange(of: bus.generation) { g in
+            opened = nil
+            Task { await model.syncGeneration(g) }
+        }
+        .sheet(item: $opened) { target in
+            EchoOpenSheet(pointer: target.ptr, onOpenSession: jump)
+                .environmentObject(app)
+                .soulThemed()
+        }
     }
 }
