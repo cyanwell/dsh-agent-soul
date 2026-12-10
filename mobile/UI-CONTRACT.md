@@ -17,7 +17,7 @@
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
-  FFI 17 起 `SoulEngine` 共 115 个（再加 §1.17 的 26 个，`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
+  FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
 
 ## 0. 通用约定
 
@@ -722,10 +722,16 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `UsageGroup` 取 `Day` / `Model` / `Provider` / `Session` / `Origin`。
 - `UsageOverview { totals: UsageTotals, rows: List<UsageRow>, currency: String?, unpricedRequests: ULong }`：
   - `currency` 混了币种或没有价目时为 null；
-  - `UsageRow { key, label, totals }`；
+  - `UsageRow { key, label, totals }`。`key` 和 `label` 按分组：
+    - `Day`：都是 `YYYY-MM-DD`；
+    - `Model`：`key` 是 `<供应商 id>/<模型>`，按第一个 `/` 拆（供应商 id 里没有 `/`，模型名里可能有）；`label` 是模型名；
+    - `Provider`：`key` 是供应商 id，`label` 是显示名；
+    - `Session`：`key` 是会话 id，`label` 是标题，没有标题时用 id 前 8 位；
+    - `Origin`：`key` 是发起方代码，`label` 是中文；
   - `UsageTotals { requests, failures, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens, cost: Double? }`。
-- `RequestQuery { limit: UInt = 100（≤500）, sessionId: String? = null, failedOnly: Boolean = false, before: String? = null }`。
-- `RequestEvent`：`t, sessionId, turnId, origin: TurnOrigin, provider, model`，各项 token，`latencyMs: ULong, ok: Boolean, errorCode: String?, cost: Double?`。
+- `RequestQuery { limit: UInt = 100（≤500）, sessionId: String? = null, failedOnly: Boolean = false, before: String? = null }`。`before` 表示严格早于（`t < before`），翻页时传上一页最后一条的 `t`。
+- `RequestEvent`：`t, sessionId, turnId, origin: TurnOrigin, provider, model, promptTokens, completionTokens, cachedTokens, cacheWriteTokens, reasoningTokens, latencyMs: ULong, ok: Boolean, errorCode: String?, cost: Double?`。`t` 是 RFC 3339，精确到毫秒。
+- `setPricing` 报 `Invalid` 时，`field` 写成 `prices[<下标>].<字段>`，下标从 0 开始，例如 `prices[2].inputPerM`。
 - `ModelPrice`：
   - `provider`、`model`（末尾可以带 `*` 表示前缀匹配）、`currency`（`CNY` / `USD`）；
   - `inputPerM`、`outputPerM`、`cachedInputPerM: Double? = null`、`cacheWritePerM: Double? = null`：都是每百万 token 的价格；
@@ -740,7 +746,8 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `arkVerify(path: String): ArkVerifyReport` | 挂起 | 抛 | 只读检查一个待还原的文件 |
 | `arkRestore(path: String, dryRun: Boolean): ArkRestoreReport` | 挂起 | 抛 | 还原，见下 |
 
-- `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。
+- `path` 是 App 复制进缓存目录的文件，安卓走 SAF，iOS 走文件选择器。约定放在 `<cacheDir>/agentsoul/ark-import/`，保留原扩展名；内核不限定目录，也不删这个文件，由 App 清理。
+- `BundleKind` 只按内容判断，不看扩展名。
 - `ExportReport` 加 `manifestSha256: String = ""`。
 - 认得两种文件（`BundleKind`）：
   - `MobileExport`：本 App 导出的包；
@@ -773,6 +780,9 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | `sessionDiagnose(sessionId: String?, kind: DiagKind?, limit: UInt): List<DiagFinding>` | 挂起 | 抛 | 回看会话，找绕圈、空转、重复、重影 |
 
 - `LedgerQuery` 加 `entryType: String? = null`、`keyword: String? = null`。关键字不分大小写，匹配正文、感受、引用和写入者。
+  - 过滤时 `afterRow` 仍然是账本行号，不是过滤结果里的偏移量：只返回行号大于 `afterRow` 的匹配行，按行号升序；
+  - `limit` 按匹配行算；
+  - `LedgerPage.total` 仍是整本账本的行数，不受过滤影响；`hasMore` 表示最后一条之后还有没有匹配行。
 - `LedgerStats { total, local, imported, byType: List<TypeCount>, firstT: String?, lastT: String?, openPromises: UInt, openShelved: UInt, staleOpen: UInt, currentLeadRow: ULong? }`：
   - `TypeCount { entryType, count }`；
   - `staleOpen` 是放了 7 天以上还没结的承诺和搁置。
@@ -797,6 +807,25 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
   - `temperature: Double? = null`，取值 0..=2，不填用 0.7；
   - `authStyle: String? = null`，取值 `auto` / `bearer` / `x-api-key` / `both` / `api-key` / `query` / `none`，不填按协议默认。
 - `ProviderView` 加 `temperature: Double?`、`authStyle: String`。
+
+#### H. 引擎生命周期
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `shutdown(timeoutMs: UInt = 3000): ShutdownReport` | 同步，最多阻塞 `timeoutMs` 再加一点 | — | 可靠地关掉引擎。方舟还原以后 `restartRequired = true`，App 就是靠它关掉引擎再重新打开 |
+
+- 用途：只调 `close()`（或者丢掉引用）的话，心跳、回合、记忆同步、连接电脑、压缩守卫这些后台任务各自还持有引擎，要等它们都结束，数据根才会放开。在那之前再 `open` 同一个数据根，会报 `Busy(ENGINE_OPEN)`，什么时候能打开说不准。
+- 语义：
+  - **幂等**：第二次及以后直接返回，`ShutdownReport` 全是零值。
+  - **调用后旧对象作废**：旧对象上除 `shutdown` 以外的方法，会抛错的一律报 `Busy(code = ENGINE_CLOSED)`，不抛的返回空列表、null 或默认值。旧的 `TurnHandle`、`TurnEventQueue`、`EngineEventQueue` 也一样。
+  - **在跑的回合一律取消**，用户回合和自主回合都算。observer 照常收到 `onFinished`，`outcome` 为取消，回合帧照常收尾。心跳、记忆同步、连接电脑、手动换气一并取消。
+  - **派发线程**先把已经排队的回调发完（含上面那些 `onFinished`），再停下。之后 `EngineEvents` 不再回调。
+  - 在 `timeoutMs` 内等后台任务收尾。超时就强行放下，`forced = true`，没写完的那一步按「中断」处理，下次打开会出现在待续跑里。
+  - **返回前同步做完**：放掉单写锁，把数据根从本进程的已打开表里撤掉。`shutdown` 一返回，同一个数据根就能立刻 `open` 成功。
+  - 方舟暂存区换根照原设计，留在下一次 `open` 里做。
+- `ShutdownReport { cancelledTurns: UInt, forced: Boolean }`。
+- 不要在主线程上调用。Kotlin 放在 `Dispatchers.IO`，Swift 放在后台 Task。鸿蒙只有一个 JS 线程，会阻塞最多 `timeoutMs`，重启流程里先显示等待界面。
+- 包装层：SoulCore 的 `SoulHost.restart()` 先 `shutdown`，再用原来的配置 `open`；安卓的 `EngineHolder.restartEngine()` 由主会话写。
 
 #### 这一版不做的（来自界面 §5）
 
