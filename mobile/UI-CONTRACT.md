@@ -714,7 +714,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 |---|---|---|---|
 | `usageOverview(range: UsageRange): UsageOverview` | 挂起 | 抛 | 按天 / 模型 / 供应商 / 会话 / 发起方汇总 |
 | `requestEvents(query: RequestQuery): List<RequestEvent>` | 挂起 | 抛 | 最近的请求明细，按时间倒序 |
-| `pricing(): List<ModelPrice>` | 同步 | — | 内置价目加用户自定义，用户的优先 |
+| `pricing(): List<ModelPrice>` | 同步 | — | 内置价目加用户自定义，用户的优先。内置价目目前是空表，和电脑端 `pricing.mjs` 一样，不编造价格；界面要引导用户从用过的模型添加 |
 | `setPricing(prices: List<ModelPrice>)` | 同步 | 抛 | 整表替换用户自定义的价目（内置的删不掉，只能覆盖） |
 | `spendSummary(): SpendSummary` | 挂起 | — | 今天、本月 |
 
