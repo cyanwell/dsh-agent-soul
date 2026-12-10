@@ -307,8 +307,8 @@ impl VmPanelState {
                     });
                     cols[0].horizontal(|ui| {
                         ui.label("系统预设：");
-                        cols[0].selectable_value(&mut self.form_os_preset, "linux".to_string(), "Linux（主力·高性能）");
-                        cols[0].selectable_value(&mut self.form_os_preset, "windows".to_string(), "Windows（免驱兼容）");
+                        ui.selectable_value(&mut self.form_os_preset, "linux".to_string(), "Linux（主力·高性能）");
+                        ui.selectable_value(&mut self.form_os_preset, "windows".to_string(), "Windows（免驱兼容）");
                     });
                     cols[0].horizontal(|ui| {
                         ui.label("ISO 路径：");
