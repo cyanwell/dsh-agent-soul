@@ -92,7 +92,7 @@
 
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
-| `listSessions(SessionFilter): List<SessionSummary>` | 同步 | | 按 `archived` 区分活动区和归档区 |
+| `listSessions(SessionFilter): List<SessionSummary>` | 同步 | | 按 `archived` 区分活动区和归档区。`SessionSummary.title`：建会话时给了标题就用它；没给的话，取第一条推得出标题的用户消息做自动标题（照电脑端 dev b5117e1：去掉代码、链接、开头的礼貌话，最多 22 字加「…」），读的时候推导，不写盘，老会话也有。用户发出第一句后刷新一次列表，就能看到标题；界面本地改的名字仍然优先 |
 | `createSession(title?): SessionSummary` | 同步 | 抛 | |
 | `frames(sessionId, beforeSeq?, limit): FramePage` | 同步 | 抛 | 翻页只读索引，不解码图片 |
 | `frameImage(sessionId, seq, index): FrameImage` | 同步 | 抛 | 按需取一张原图 |

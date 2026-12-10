@@ -265,10 +265,12 @@ impl SessionStore {
         Ok(h.str_field("actorUuid").filter(|u| crate::ledger::is_canonical_uuid(u)).map(str::to_string).unwrap_or_else(|| derived_actor_uuid(sid)))
     }
 
+    /// 会话概况。`title`：会话头里显式给的优先，没有就从前几条用户帧的预览推自动标题（读时推导，不写盘，见 `title.rs`）。
     pub fn meta(&self, sid: &str) -> io::Result<SessionMeta> {
         let h = self.header(sid)?;
         let dir = self.dir(sid)?;
-        let frames = self.index(sid)?.len() as u64;
+        let idx = self.index(sid)?;
+        let frames = idx.len() as u64;
         let updated_ms = fs::metadata(dir.join(FRAMES_FILE))?
             .modified()
             .ok()
@@ -278,11 +280,18 @@ impl SessionStore {
         Ok(SessionMeta {
             id: sid.to_string(),
             actor_uuid: self.actor_uuid(sid)?,
-            title: h.str_field("title").map(str::to_string),
+            title: super::title::effective_title(h.str_field("title"), &idx),
             created_ms: h.t,
             updated_ms,
             frames,
         })
+    }
+
+    /// 只要标题时用（规则同 [`Self::meta`]）。
+    pub fn title(&self, sid: &str) -> io::Result<Option<String>> {
+        let h = self.header(sid)?;
+        let idx = self.index(sid)?;
+        Ok(super::title::effective_title(h.str_field("title"), &idx))
     }
 
     /// 全部会话，最近更新的在前。读不了的会话跳过。
