@@ -38,6 +38,22 @@ targets:
       properties:
         keychain-access-groups:
           - $(AppIdentifierPrefix)dev.agentsoul.mobile
+    # 周期心跳（BGTaskScheduler，Platform/HeartbeatScheduler.swift）要 Info.plist 里有 UIBackgroundModes 和
+    # BGTaskSchedulerPermittedIdentifiers。这两个键没有对应的 INFOPLIST_KEY_* 构建设置（Xcode 只认一组固定的键，数组也写不了），
+    # 所以用 XcodeGen 的 info: 在生成工程时写一个 Info.plist，并把 INFOPLIST_FILE 指过去；下面照旧保留
+    # GENERATE_INFOPLIST_FILE: YES，Xcode 会把这个文件和 INFOPLIST_KEY_* 生成的键合并（Apple 构建设置文档 GENERATE_INFOPLIST_FILE）。
+    # - XcodeGen 会往文件里补 CFBundle* 默认键，其中版本号默认写死 1.0 / 1；这里改成取构建设置，免得和 MARKETING_VERSION 打架；
+    # - 这个文件不会进 Copy Bundle Resources（XcodeGen 把 info.path 的构建阶段置空）；它是 xcodegen generate 的产物，和 entitlements 一样每次重写。
+    info:
+      path: AgentSoul/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - dev.agentsoul.mobile.heartbeat
+          - dev.agentsoul.mobile.autonomy
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile

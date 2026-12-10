@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 底栏「设置」：模型与供应商、外观（先用默认主题）、关于。
+/// 底栏「设置」：模型与供应商、灵魂（心跳、提示与语音）、数据（灵魂方舟）、外观（先用默认主题）、关于。
 @MainActor
 struct SettingsScreen: View {
     @EnvironmentObject private var app: AppModel
@@ -18,6 +18,32 @@ struct SettingsScreen: View {
                     .accessibilityIdentifier("open_providers")
                 } header: {
                     Text("模型")
+                }
+                Section {
+                    NavigationLink {
+                        HeartbeatScreen(engine: app.engine)
+                    } label: {
+                        EntryLabel(title: "心跳", detail: "立即心跳、看每一步的结果；定时心跳由系统安排，不保证准时")
+                    }
+                    .accessibilityIdentifier("open_heartbeat")
+                    NavigationLink {
+                        NotifyScreen(engine: app.engine, notifier: app.notifier)
+                    } label: {
+                        EntryLabel(title: "提示与语音", detail: "需要你操作、任务完成时的提示音和语音播报")
+                    }
+                    .accessibilityIdentifier("open_notify")
+                } header: {
+                    Text("灵魂")
+                }
+                Section {
+                    NavigationLink {
+                        ArkScreen(engine: app.engine)
+                    } label: {
+                        EntryLabel(title: "灵魂方舟", detail: "导出书房、账本、会话；扫到密钥整个拦下")
+                    }
+                    .accessibilityIdentifier("open_ark")
+                } header: {
+                    Text("数据")
                 }
                 Section {
                     EntryLabel(
