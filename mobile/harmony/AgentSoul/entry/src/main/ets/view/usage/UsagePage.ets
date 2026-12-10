@@ -359,7 +359,7 @@ export struct UsagePage {
     return out;
   }
 
-  valueOf(pt: DayPoint): number {
+  pointValue(pt: DayPoint): number {
     const t = pt.totals;
     if (t === undefined) {
       return 0;
@@ -376,14 +376,14 @@ export struct UsagePage {
   chartMax(): number {
     let max = 0;
     for (const pt of this.dayPoints()) {
-      max = Math.max(max, this.valueOf(pt));
+      max = Math.max(max, this.pointValue(pt));
     }
     return max;
   }
 
   barHeight(pt: DayPoint): number {
     const max = this.chartMax();
-    const v = this.valueOf(pt);
+    const v = this.pointValue(pt);
     if (max <= 0 || v <= 0) {
       return 0;
     }

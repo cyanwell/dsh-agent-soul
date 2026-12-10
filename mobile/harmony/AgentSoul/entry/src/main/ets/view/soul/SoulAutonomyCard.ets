@@ -71,7 +71,7 @@ export struct SoulAutonomyCard {
   @State loaded: boolean = false;
   @State saved: AutonomyConfig = defaultAutonomyConfig();
   /** 编辑中的值（保存前不生效）。 */
-  @State enabled: boolean = false;
+  @State autonomyOn: boolean = false;  // 不能叫 enabled：会和组件通用属性 .enabled() 撞名
   @State idleText: string = '';
   @State maxRunsText: string = '';
   @State quietText: string = '';
@@ -110,7 +110,7 @@ export struct SoulAutonomyCard {
 
   applySaved(a: AutonomyConfig): void {
     this.saved = a;
-    this.enabled = a.enabled;
+    this.autonomyOn = a.enabled;
     this.idleText = `${a.idleThresholdMinutes}`;
     this.maxRunsText = `${a.maxRunsPerDay}`;
     this.quietText = quietToText(a.quietHours);
@@ -141,7 +141,7 @@ export struct SoulAutonomyCard {
       return;
     }
     const c = copyAutonomyConfig(this.saved);
-    c.enabled = this.enabled;
+    c.enabled = this.autonomyOn;
     c.idleThresholdMinutes = idle;
     c.maxRunsPerDay = runs;
     c.quietHours = parseQuiet(this.quietText);
@@ -263,10 +263,10 @@ export struct SoulAutonomyCard {
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.enabled })
+          Toggle({ type: ToggleType.Switch, isOn: this.autonomyOn })
             .enabled(!this.saving)
             .onChange((v: boolean) => {
-              this.enabled = v;
+              this.autonomyOn = v;
             })
             .id('autonomy_switch')
         }
