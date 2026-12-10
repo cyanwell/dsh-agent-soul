@@ -1,13 +1,19 @@
-// 模型与供应商（同安卓 ui/providers/ProvidersScreen.kt）：内置供应商、自定义供应商（openai 兼容）、
-// 存 / 清 key、测试连接、探测模型、点一个模型选用。key 只在输入框里待到提交，提交后立刻清空，不留存。
+// 模型与供应商（同安卓 ui/providers/ProvidersScreen.kt）：内置供应商、自定义供应商（openai / anthropic / gemini 三种协议）、
+// 存 / 清 key、测试连接、探测模型、点一个模型选用（模型支持思考时再给一排思考挡位）。
+// key 只在输入框里待到提交，提交后立刻清空，不留存。
 // 一个面板里切换「列表 / 详情 / 表单」三种视图，首启向导和设置页都直接嵌这个面板。
 import {
   EngineApi,
   KeyStatus,
+  ModelProfileInfo,
+  PROVIDER_PROTOCOLS,
   ProviderDraft,
   ProviderItem,
   Readiness,
-  describeError
+  describeError,
+  effortChoices,
+  protocolLabel,
+  reasoningEffortLabel
 } from '../engine/EngineApi';
 import { getEngine } from '../engine/EngineHolder';
 import { deriveProviderId, keyLabel, validProviderId } from '../common/Logic';
@@ -56,11 +62,17 @@ export struct ProvidersPanel {
   @State filter: string = '';
   @State confirmDelete: boolean = false;
   @State formName: string = '';
+  /** 表单里选的协议：openai / anthropic / gemini。 */
+  @State formProto: string = 'openai';
   @State formUrl: string = '';
   @State formModel: string = '';
   @State formKey: string = '';
   @State formId: string = '';
   @State formIdTouched: boolean = false;
+  /** 正在使用的模型能选的思考挡位（off 打头）；模型不支持思考时为空，不显示。 */
+  @State efforts: string[] = [];
+  /** efforts 是哪个「供应商|模型」的。 */
+  @State effortsFor: string = '';
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
@@ -155,17 +167,75 @@ export struct ProvidersPanel {
     });
   }
 
+  /** 取模型能力；取不到（模型名不合规之类）当作不支持思考，不报错。 */
+  async profileFor(id: string, model: string): Promise<ModelProfileInfo | null> {
+    try {
+      return await this.engine.modelProfile(id, model);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * 点一个模型选用：模型支持思考就带上挡位（还是这个模型就沿用当前挡位，否则用模型的默认挡位），
+   * 不支持就传 null（不发思考参数）。选完显示这个模型能选的挡位。
+   */
   select(id: string, model: string): void {
     this.run('', async (): Promise<string> => {
-      const r = await this.engine.selectModel(id, model);
+      const prof = await this.profileFor(id, model);
+      const choices: string[] = prof !== null ? effortChoices(prof) : [];
+      let effort: string | null = null;
+      if (prof !== null && choices.length > 0) {
+        const same = this.readiness.provider === id && this.readiness.model === model;
+        const cur = same ? this.readiness.reasoningEffort : undefined;
+        effort = cur !== undefined && choices.includes(cur) ? cur : prof.defaultReasoningEffort;
+      }
+      const r = await this.engine.selectModel(id, model, effort);
+      this.efforts = choices;
+      this.effortsFor = `${id}|${model}`;
       await this.load();
       const pv = this.findProvider(id);
       const name = pv !== undefined ? pv.name : id;
+      const thinking = effort !== null ? ` · 思考：${reasoningEffortLabel(effort)}` : '';
       if (r.ready) {
-        return `已选用：${name} / ${r.model}`;
+        return `已选用：${name} / ${r.model}${thinking}`;
       }
       return `已选用，但还不能用：${r.reason ?? '没配好'}`;
     });
+  }
+
+  /** 换思考挡位：同一个模型再选一次，带上新挡位。 */
+  setEffort(effort: string): void {
+    const id = this.cur().id;
+    const model = this.readiness.model;
+    this.run('', async (): Promise<string> => {
+      const r = await this.engine.selectModel(id, model, effort);
+      await this.load();
+      if (r.ready) {
+        return `思考强度：${reasoningEffortLabel(effort)}`;
+      }
+      return `已改，但还不能用：${r.reason ?? '没配好'}`;
+    });
+  }
+
+  /** 打开正在使用的供应商时，取一次当前模型能选的挡位。 */
+  loadEfforts(pv: ProviderItem): void {
+    const model = this.readiness.model;
+    if (!pv.active || model.length === 0) {
+      this.efforts = [];
+      this.effortsFor = '';
+      return;
+    }
+    this.profileFor(pv.id, model).then((prof: ModelProfileInfo | null) => {
+      this.efforts = prof !== null ? effortChoices(prof) : [];
+      this.effortsFor = `${pv.id}|${model}`;
+    });
+  }
+
+  /** 挡位那一排显示不显示：只在正在使用的供应商、当前模型支持思考时显示。 */
+  showEfforts(): boolean {
+    const pv = this.cur();
+    return pv.active && this.efforts.length > 0 && this.effortsFor === `${pv.id}|${this.readiness.model}`;
   }
 
   remove(id: string): void {
@@ -184,17 +254,57 @@ export struct ProvidersPanel {
     const pv = this.selected();
     if (mode === 'edit' && pv !== undefined) {
       this.formName = pv.name;
+      this.formProto = PROVIDER_PROTOCOLS.includes(pv.proto) ? pv.proto : 'openai';
       this.formUrl = pv.baseUrl;
       this.formModel = pv.defaultModel;
       this.formId = pv.id;
       this.formIdTouched = true;
     } else {
       this.formName = '';
+      this.formProto = 'openai';
       this.formUrl = '';
       this.formModel = '';
       this.formId = '';
       this.formIdTouched = false;
     }
+  }
+
+  /** 表单说明随协议变；「局域网 Ollama 免 key」只在 openai 下说。 */
+  formIntro(): string {
+    if (this.formProto === 'anthropic') {
+      return '走 Anthropic Messages 接口：Claude 官方、DeepSeek 的 Anthropic 接口，或者支持这个接口的中转站。';
+    }
+    if (this.formProto === 'gemini') {
+      return '走 Gemini 接口：Gemini 官方，或者支持这个接口的中转站。';
+    }
+    return '任何 OpenAI 兼容的地址都行：中转站、公司网关、自建服务；局域网里的 Ollama 也行，免 key。';
+  }
+
+  urlPlaceholder(): string {
+    if (this.formProto === 'anthropic') {
+      return 'Base URL，如 https://api.anthropic.com';
+    }
+    if (this.formProto === 'gemini') {
+      return 'Base URL，如 https://generativelanguage.googleapis.com/v1beta';
+    }
+    return 'Base URL，如 https://relay.example.com/v1';
+  }
+
+  modelPlaceholder(): string {
+    if (this.formProto === 'anthropic') {
+      return '默认模型，如 claude-haiku-4-5';
+    }
+    if (this.formProto === 'gemini') {
+      return '默认模型，如 gemini-3.8-flash';
+    }
+    return '默认模型，如 deepseek-v4.1-flash';
+  }
+
+  keyPlaceholder(): string {
+    if (this.formMode === 'edit') {
+      return 'API Key（留空不改）';
+    }
+    return this.formProto === 'openai' ? 'API Key（本机或局域网地址可以不填）' : 'API Key';
   }
 
   effectiveId(): string {
@@ -220,6 +330,7 @@ export struct ProvidersPanel {
     const draft: ProviderDraft = {
       id: this.effectiveId().trim(),
       name: this.formName.trim(),
+      protocol: this.formProto,
       baseUrl: this.formUrl.trim(),
       model: this.formModel.trim(),
       apiKey: k.length > 0 ? k : undefined
@@ -250,7 +361,7 @@ export struct ProvidersPanel {
 
   rowSubtitle(pv: ProviderItem): string {
     if (!pv.protocolSupported) {
-      return '协议还没做';
+      return `${pv.proto} 协议手机端还没实现`;
     }
     const using = pv.active ? '使用中 · ' : '';
     const model = pv.defaultModel.length > 0 ? ` · ${pv.defaultModel}` : '';
@@ -302,6 +413,7 @@ export struct ProvidersPanel {
       this.confirmDelete = false;
       this.notice = '';
       this.error = '';
+      this.loadEfforts(pv);
     })
     .id(`provider_${pv.id}`)
   }
@@ -313,7 +425,7 @@ export struct ProvidersPanel {
         .fontSize(16)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.p.textPrimary)
-      Text('点一张卡片看详情、存 key、探测模型。Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用；中转站、自建服务请加「自定义供应商」（openai 兼容）。')
+      Text('点一张卡片看详情、存 key、探测模型。OpenAI 兼容、Anthropic、Gemini 三种协议都能用；中转站、自建服务请加「自定义供应商」，并选对协议。')
         .fontSize(13)
         .fontColor(this.p.textSecondary)
       if (this.readinessLine().length > 0) {
@@ -371,9 +483,10 @@ export struct ProvidersPanel {
         .fontColor(this.p.textSecondary)
         .copyOption(CopyOptions.LocalDevice)
         .id('provider_url')
-      Text('协议：' + (this.cur().protocolSupported ? 'openai 兼容' : `${this.cur().proto}（手机端还没实现）`))
+      Text('协议：' + (this.cur().protocolSupported ? protocolLabel(this.cur().proto) : `${this.cur().proto}（手机端还没实现）`))
         .fontSize(13)
         .fontColor(this.p.textSecondary)
+        .id('provider_protocol')
       Text(keyLabel(this.cur().keyStatus))
         .fontSize(13)
         .fontColor(this.cur().keyStatus === KeyStatus.NeedsReentry ? this.p.warn : this.p.textSecondary)
@@ -421,6 +534,26 @@ export struct ProvidersPanel {
             this.probe(this.cur());
           })
           .id('provider_probe')
+      }
+      if (this.showEfforts()) {
+        Text(`思考强度（${this.readiness.model}）：`)
+          .fontSize(13)
+          .fontColor(this.p.textMuted)
+          .margin({ top: 6 })
+        Row({ space: 6 }) {
+          ForEach(this.efforts, (e: string) => {
+            Button(reasoningEffortLabel(e))
+              .plainButton(this.p)
+              .backgroundColor(this.readiness.reasoningEffort === e ? this.p.accentPrimary : this.p.surface2)
+              .fontColor(this.readiness.reasoningEffort === e ? this.p.onAccent : this.p.textPrimary)
+              .enabled(!this.working)
+              .onClick(() => {
+                this.setEffort(e);
+              })
+              .id(`effort_${e}`)
+          }, (e: string) => e)
+        }
+        .id('provider_efforts')
       }
       if (this.modelsOf(this.cur()).length > 0) {
         Text('点一个模型就选用：')
@@ -511,15 +644,31 @@ export struct ProvidersPanel {
         .fontSize(16)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.p.textPrimary)
-      Text('任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。')
+      Text('协议')
+        .fontSize(13)
+        .fontColor(this.p.textMuted)
+      Row({ space: 8 }) {
+        ForEach(PROVIDER_PROTOCOLS, (proto: string) => {
+          Button(protocolLabel(proto))
+            .plainButton(this.p)
+            .backgroundColor(this.formProto === proto ? this.p.accentPrimary : this.p.surface2)
+            .fontColor(this.formProto === proto ? this.p.onAccent : this.p.textPrimary)
+            .onClick(() => {
+              this.formProto = proto;
+            })
+            .id(`custom_proto_${proto}`)
+        }, (proto: string) => proto)
+      }
+      Text(this.formIntro())
         .fontSize(13)
         .fontColor(this.p.textSecondary)
+        .id('custom_intro')
       TextInput({ text: this.formName, placeholder: '名称' })
         .onChange((v: string) => {
           this.formName = v;
         })
         .id('custom_name')
-      TextInput({ text: this.formUrl, placeholder: 'Base URL' })
+      TextInput({ text: this.formUrl, placeholder: this.urlPlaceholder() })
         .onChange((v: string) => {
           this.formUrl = v;
         })
@@ -529,7 +678,7 @@ export struct ProvidersPanel {
           .fontSize(12)
           .fontColor(this.p.err)
       }
-      TextInput({ text: this.formModel, placeholder: '默认模型，如 deepseek-v4.1-flash' })
+      TextInput({ text: this.formModel, placeholder: this.modelPlaceholder() })
         .onChange((v: string) => {
           this.formModel = v;
         })
@@ -539,7 +688,7 @@ export struct ProvidersPanel {
         .fontColor(this.p.textMuted)
       TextInput({
         text: this.formKey,
-        placeholder: this.formMode === 'edit' ? 'API Key（留空不改）' : 'API Key（本机地址可以不填）'
+        placeholder: this.keyPlaceholder()
       })
         .type(InputType.Password)
         .onChange((v: string) => {
