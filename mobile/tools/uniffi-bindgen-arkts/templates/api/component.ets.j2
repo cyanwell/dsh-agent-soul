@@ -1,0 +1,16 @@
+{{ header }}import * as native from '{{ native_import_path }}';
+
+{% if external_imports != "" %}
+{{ external_imports }}
+{% endif %}
+{% if has_runtime_import %}
+import { ByteReader, ByteWriter, FfiConverterString, __arktsAwaitNative{% if has_typed_error_runtime_import %}, __arktsRethrowNativeError{% endif %}{% if has_temporal_runtime_import %}, readUniffiDuration, readUniffiTimestamp, writeUniffiDuration, writeUniffiTimestamp{% endif %} } from './runtime/ffi-converters';
+{% endif %}
+
+{% if has_manual_load %}
+export function uniffiLoad(): void { native.uniffiLoad(); }
+export function uniffiUnload(): void { native.uniffiUnload(); }
+{% endif %}
+{% if has_body %}
+{{ body }}
+{% endif %}

@@ -1,0 +1,11 @@
+{
+  "name": {{ package_name_json }},
+  "version": "0.1.0",
+  "description": "Generated UniFFI ArkTS bindings",
+  "main": {{ main_json }},
+  "types": {{ types_json }},
+  "dependencies": {
+{% for dependency in dependencies %}    {{ dependency.name_json }}: {{ dependency.value_json }}{% if !loop.last %},
+{% endif %}{% endfor %}
+  }
+}

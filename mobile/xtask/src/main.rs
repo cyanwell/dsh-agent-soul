@@ -8,9 +8,14 @@
 //!   cargo xtask kill-test [--rounds N]     真机：压力写账本时 am force-stop 杀进程，重启后体检 mo 必须是 ok（要先装 debug 包）
 //!   cargo xtask ios [--profile P]          只在 macOS：gate → 编 3 个 iOS 目标的静态库 → 模拟器两片 lipo 合并 →
 //!                                          生成 Swift 绑定 → XCFramework 放进 ios/SoulCore/Artifacts，soul_ffi.swift 放进 Generated/
+//!   cargo xtask ohos [--profile P]         鸿蒙 NEXT：要 OHOS_NDK_HOME。两个 ABI 编内核和 N-API 适配层 → 生成 ArkTS 包
+//!                                          → .so 剥离后放进 harmony/SoulCore/libs/<abi>/（见 ohos.rs）
+//!   cargo xtask ohos-host-test             不要鸿蒙 SDK：适配层编成 Node 插件，在 Node 里跑 ArkTS 绑定的往返用例
 //!
 //! 不修改系统环境变量：NDK 路径只传给子进程。SDK 位置按顺序取
 //! android/local.properties 的 sdk.dir → ANDROID_HOME / ANDROID_SDK_ROOT → %LOCALAPPDATA%\Android\Sdk。
+
+mod ohos;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,9 +51,11 @@ fn main() -> ExitCode {
         Some("sandbox") => sandbox(),
         Some("kill-test") => kill_test(&args[1..]),
         Some("ios") => ios(&args[1..]),
+        Some("ohos") => ohos::ohos(&args[1..]),
+        Some("ohos-host-test") => ohos::ohos_host_test(),
         _ => {
             eprintln!(
-                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N] | ios [--profile release|debug]>"
+                "用法：cargo xtask <gate | android [--profile release|debug] | bindings | check-16k [--apk] | sandbox | kill-test [--rounds N] [--serial S] [--seed N] | ios [--profile release|debug] | ohos [--profile release|debug] | ohos-host-test>"
             );
             return ExitCode::from(2);
         }

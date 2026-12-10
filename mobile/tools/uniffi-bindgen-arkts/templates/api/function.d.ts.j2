@@ -1,0 +1,2 @@
+{{ doc }}export declare function {{ name }}({% for argument in arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ return_type }};
+

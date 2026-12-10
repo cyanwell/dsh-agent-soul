@@ -1,0 +1,15 @@
+{% if has_value %}
+{% if is_void %}
+{{ result_type }} { call_status: RustCallStatus::default() }
+{% else if is_rust_buffer %}
+match rustbuffer_from_bytes({{ value_name }}.as_ref()) { Ok(return_value) => {{ result_type }} { return_value, call_status: RustCallStatus::default() }, Err(err) => {{ result_type }} { return_value: RustBuffer::default(), call_status: callback_error(format!("failed to serialize UniFFI async callback return: {err}")) } }
+{% else %}
+{{ result_type }} { return_value: {{ return_expr }}, call_status: RustCallStatus::default() }
+{% endif %}
+{% else %}
+{% if is_void %}
+{{ result_type }} { call_status: {{ call_status_expr }} }
+{% else %}
+{{ result_type }} { return_value: {{ default_value_expr }}, call_status: {{ call_status_expr }} }
+{% endif %}
+{% endif %}

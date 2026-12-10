@@ -1,0 +1,3 @@
+{{ doc }}export interface {{ name }} {
+{% for method in methods %}  {{ method.name }}({% for argument in method.arguments %}{{ argument.name }}: {{ argument.type_name }}{% if !loop.last %}, {% endif %}{% endfor %}): {{ method.return_type }};
+{% endfor %}}

@@ -1,0 +1,41 @@
+#[napi]
+pub fn {{ register_fn }}(callback: Object) -> napi_ohos::Result<napi_ohos::bindgen_prelude::BigInt> {
+{% for method in methods %}
+    let {{ method.field }}_fn = callback.get::<{{ method.function_type }}>("{{ method.member_name }}")?.ok_or_else(|| Error::new(Status::InvalidArg, "missing UniFFI callback method {{ callback_name }}.{{ method.name }}"))?;
+    let {{ method.field }} = {{ method.wrapper }}(CallbackFunction::new(&{{ method.field }}_fn, &callback)?);
+{% endfor %}
+    let handle = {{ handles_fn }}().lock().expect("UniFFI callback handle map poisoned").insert({{ struct_name }} {
+{% for method in methods %}
+        {{ method.field }},
+{% endfor %}
+    });
+    Ok(u64_to_bigint(handle))
+}
+{% for register in snapshot_registers %}
+#[napi(js_name = "{{ register.function_name }}")]
+pub fn {{ register.rust_function_name }}(
+{% if register.is_arg_map %}
+    inputs: Vec<napi_ohos::bindgen_prelude::Uint8Array>,
+    outputs: Vec<napi_ohos::bindgen_prelude::Uint8Array>,
+{% else %}
+    output: napi_ohos::bindgen_prelude::Uint8Array,
+{% endif %}
+) -> napi_ohos::Result<napi_ohos::bindgen_prelude::BigInt> {
+{% if register.is_arg_map %}
+    if inputs.len() != outputs.len() {
+        return Err(Error::new(Status::InvalidArg, "UniFFI snapshot callback input/output length mismatch"));
+    }
+    let snapshots = inputs
+        .into_iter()
+        .zip(outputs.into_iter())
+        .map(|(input, output)| (input.as_ref().to_vec(), output.as_ref().to_vec()))
+        .collect::<BTreeMap<_, _>>();
+{% endif %}
+    let handle = {{ register.handles_fn }}().lock().expect("UniFFI callback handle map poisoned").insert({{ register.struct_name }} {
+{% for field in register.fields %}
+        {{ field }}
+{% endfor %}
+    });
+    Ok(u64_to_bigint(handle))
+}
+{% endfor %}

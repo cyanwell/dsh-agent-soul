@@ -1,0 +1,11 @@
+struct {{ struct_name }} {
+{% for method in methods %}
+    {{ method.field }}: {{ method.tsfn_type }},
+{% endfor %}
+}
+
+static {{ handles_static }}: OnceLock<Mutex<CallbackHandleMap<{{ struct_name }}>>> = OnceLock::new();
+
+fn {{ handles_fn }}() -> &'static Mutex<CallbackHandleMap<{{ struct_name }}>> {
+    {{ handles_static }}.get_or_init(|| Mutex::new(CallbackHandleMap::default()))
+}

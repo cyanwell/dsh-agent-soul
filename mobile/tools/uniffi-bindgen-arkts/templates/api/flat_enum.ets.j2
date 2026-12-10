@@ -1,0 +1,3 @@
+{{ doc }}export enum {{ name }} {
+{% for variant in variants %}{{ variant.doc }}  {{ variant.name }} = {{ variant.value }},
+{% endfor %}}

@@ -1,0 +1,687 @@
+unsafe extern "C" {
+    #[link_name = "{{ rustbuffer_from_bytes_symbol }}"]
+    fn __arkts_rustbuffer_from_bytes(bytes: ForeignBytes, call_status: &mut RustCallStatus) -> RustBuffer;
+}
+
+fn foreign_bytes(bytes: &[u8]) -> Result<ForeignBytes> {
+    let len = i32::try_from(bytes.len()).map_err(|_| Error::new(Status::InvalidArg, "UniFFI byte buffer is too large"))?;
+    Ok(unsafe { ForeignBytes::from_raw_parts(bytes.as_ptr(), len) })
+}
+
+fn rustbuffer_from_bytes(bytes: &[u8]) -> Result<RustBuffer> {
+    let bytes = foreign_bytes(bytes)?;
+    let mut status = RustCallStatus::default();
+    let buffer = unsafe { __arkts_rustbuffer_from_bytes(bytes, &mut status) };
+    check_call_status(&mut status)?;
+    Ok(buffer)
+}
+
+fn bigint_to_u64(value: napi_ohos::bindgen_prelude::BigInt, name: &str) -> Result<u64> {
+    let (signed, value, lossless) = value.get_u64();
+    if signed || !lossless {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{name} must be a lossless unsigned 64-bit BigInt"),
+        ));
+    }
+    Ok(value)
+}
+
+fn bigint_to_i64(value: napi_ohos::bindgen_prelude::BigInt, name: &str) -> Result<i64> {
+    let (value, lossless) = value.get_i64();
+    if !lossless {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("{name} must be a lossless signed 64-bit BigInt"),
+        ));
+    }
+    Ok(value)
+}
+
+fn u64_to_bigint(value: u64) -> napi_ohos::bindgen_prelude::BigInt {
+    napi_ohos::bindgen_prelude::BigInt {
+        sign_bit: false,
+        words: vec![value],
+    }
+}
+
+fn i64_to_bigint(value: i64) -> napi_ohos::bindgen_prelude::BigInt {
+    napi_ohos::bindgen_prelude::BigInt {
+        sign_bit: value < 0,
+        words: vec![value.unsigned_abs()],
+    }
+}
+
+fn js_value_to_string(env: napi_ohos::sys::napi_env, value: napi_ohos::sys::napi_value) -> String {
+    let mut string_value = std::ptr::null_mut();
+    let status = unsafe { napi_ohos::sys::napi_coerce_to_string(env, value, &mut string_value) };
+    if status != napi_ohos::sys::Status::napi_ok {
+        return format!("failed to stringify JS value: {status:?}");
+    }
+
+    let mut len = 0;
+    let status = unsafe {
+        napi_ohos::sys::napi_get_value_string_utf8(
+            env,
+            string_value,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        )
+    };
+    if status != napi_ohos::sys::Status::napi_ok {
+        return format!("failed to measure JS string: {status:?}");
+    }
+
+    let mut bytes = vec![0u8; len + 1];
+    let mut written = 0;
+    let status = unsafe {
+        napi_ohos::sys::napi_get_value_string_utf8(
+            env,
+            string_value,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut written,
+        )
+    };
+    if status != napi_ohos::sys::Status::napi_ok {
+        return format!("failed to read JS string: {status:?}");
+    }
+    String::from_utf8_lossy(&bytes[..written]).into_owned()
+}
+
+fn take_error_message(status: &mut RustCallStatus) -> String {
+    let buffer = unsafe { ManuallyDrop::take(&mut status.error_buf) };
+    let bytes = buffer.destroy_into_vec();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn take_error_hex(status: &mut RustCallStatus) -> String {
+    let buffer = unsafe { ManuallyDrop::take(&mut status.error_buf) };
+    let bytes = buffer.destroy_into_vec();
+    let mut out = String::with_capacity("UNIFFI_ERROR_HEX:".len() + bytes.len() * 2);
+    out.push_str("UNIFFI_ERROR_HEX:");
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn check_call_status(status: &mut RustCallStatus) -> Result<()> {
+    match status.code {
+        RustCallStatusCode::Success => Ok(()),
+        RustCallStatusCode::Cancelled => Err(Error::new(Status::Cancelled, "UniFFI async call was cancelled")),
+        RustCallStatusCode::Error => Err(Error::new(Status::GenericFailure, take_error_hex(status))),
+        RustCallStatusCode::UnexpectedError => {
+            let message = take_error_message(status);
+            if message.is_empty() {
+                Err(Error::new(Status::GenericFailure, "UniFFI call failed: UnexpectedError"))
+            } else {
+                Err(Error::new(Status::GenericFailure, format!("UniFFI call failed: UnexpectedError: {message}")))
+            }
+        }
+    }
+}
+
+{% if has_callbacks %}
+struct CallbackReferenceCleanup {
+    env: usize,
+    reference: usize,
+}
+
+struct CallbackReferenceCleanupDispatcher {
+    raw: usize,
+}
+
+impl CallbackReferenceCleanupDispatcher {
+    fn new(env: napi_ohos::sys::napi_env) -> Result<Self> {
+        let name = b"uniffi_callback_reference_cleanup";
+        let mut resource_name = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_create_string_utf8(
+                env,
+                name.as_ptr().cast(),
+                name.len() as isize,
+                &mut resource_name,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to create UniFFI callback cleanup resource name: {status:?}"),
+            ));
+        }
+
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_create_threadsafe_function(
+                env,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                resource_name,
+                0,
+                1,
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+                Some(callback_reference_cleanup_call_js),
+                &mut raw,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to create UniFFI callback cleanup dispatcher: {status:?}"),
+            ));
+        }
+        Ok(Self { raw: raw as usize })
+    }
+
+    fn dispatch(&self, cleanup: CallbackReferenceCleanup) -> Status {
+        unsafe {
+            napi_ohos::sys::napi_call_threadsafe_function(
+                self.raw as napi_ohos::sys::napi_threadsafe_function,
+                Box::into_raw(Box::new(cleanup)).cast(),
+                napi_ohos::sys::ThreadsafeFunctionCallMode::nonblocking,
+            )
+        }
+        .into()
+    }
+}
+
+unsafe extern "C" fn callback_reference_cleanup_call_js(
+    env: napi_ohos::sys::napi_env,
+    _js_callback: napi_ohos::sys::napi_value,
+    _context: *mut std::ffi::c_void,
+    data: *mut std::ffi::c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    let cleanup = unsafe { Box::from_raw(data.cast::<CallbackReferenceCleanup>()) };
+    let cleanup_env = cleanup.env as napi_ohos::sys::napi_env;
+    if cleanup_env != env {
+        return;
+    }
+    let _ = unsafe {
+        napi_ohos::sys::napi_delete_reference(
+            env,
+            cleanup.reference as napi_ohos::sys::napi_ref,
+        )
+    };
+}
+
+struct CallbackReferenceCleanupDispatchers {
+    dispatchers: BTreeMap<usize, CallbackReferenceCleanupDispatcher>,
+}
+
+impl CallbackReferenceCleanupDispatchers {
+    fn dispatcher_for_env(
+        &mut self,
+        env: napi_ohos::sys::napi_env,
+    ) -> Result<&CallbackReferenceCleanupDispatcher> {
+        let env_key = env as usize;
+        if !self.dispatchers.contains_key(&env_key) {
+            self.dispatchers
+                .insert(env_key, CallbackReferenceCleanupDispatcher::new(env)?);
+        }
+        Ok(self.dispatchers.get(&env_key).expect("cleanup dispatcher inserted"))
+    }
+}
+
+static CALLBACK_REFERENCE_CLEANUP_DISPATCHERS: OnceLock<Mutex<CallbackReferenceCleanupDispatchers>> = OnceLock::new();
+
+fn callback_reference_cleanup_dispatchers() -> &'static Mutex<CallbackReferenceCleanupDispatchers> {
+    CALLBACK_REFERENCE_CLEANUP_DISPATCHERS.get_or_init(|| {
+        Mutex::new(CallbackReferenceCleanupDispatchers { dispatchers: BTreeMap::new() })
+    })
+}
+
+fn dispatch_callback_reference_cleanup(env: usize, reference: usize) -> Result<()> {
+    let cleanup = CallbackReferenceCleanup { env, reference };
+    let mut dispatchers = callback_reference_cleanup_dispatchers()
+        .lock()
+        .expect("UniFFI callback cleanup dispatcher map poisoned");
+    let status = dispatchers
+        .dispatcher_for_env(env as napi_ohos::sys::napi_env)?
+        .dispatch(cleanup);
+    if status != Status::Ok {
+        return Err(Error::new(
+            status,
+            format!("failed to dispatch UniFFI callback cleanup: {status:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn promise_rejection_message(value: &napi_ohos::bindgen_prelude::Unknown<'_>) -> String {
+    let raw = napi_ohos::bindgen_prelude::JsValue::value(value);
+    js_value_to_string(raw.env, raw.value)
+}
+
+struct CallbackFunction<Args, Return>
+where
+    Args: 'static + napi_ohos::bindgen_prelude::JsValuesTupleIntoVec,
+    Return: 'static + napi_ohos::bindgen_prelude::FromNapiValue,
+{
+    function: ThreadsafeFunction<Args, Return, Args, Status, false>,
+    env: usize,
+    function_reference: usize,
+    receiver_reference: usize,
+    thread_id: std::thread::ThreadId,
+    _marker: std::marker::PhantomData<fn(Args) -> Return>,
+}
+
+impl<Args, Return> CallbackFunction<Args, Return>
+where
+    Args: 'static + napi_ohos::bindgen_prelude::JsValuesTupleIntoVec,
+    Return: 'static + napi_ohos::bindgen_prelude::FromNapiValue,
+{
+    fn new(function: &Function<Args, Return>, receiver: &Object) -> Result<Self> {
+        let function_value = napi_ohos::bindgen_prelude::JsValue::value(function);
+        let receiver_value = napi_ohos::bindgen_prelude::JsValue::value(receiver);
+        if function_value.env != receiver_value.env {
+            return Err(Error::new(
+                Status::InvalidArg,
+                "UniFFI callback method and receiver belong to different ArkTS environments",
+            ));
+        }
+
+        let mut function_reference = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_create_reference(
+                function_value.env,
+                function_value.value,
+                1,
+                &mut function_reference,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to retain UniFFI callback function: {status:?}"),
+            ));
+        }
+        let mut receiver_reference = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_create_reference(
+                receiver_value.env,
+                receiver_value.value,
+                1,
+                &mut receiver_reference,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            let _ = unsafe {
+                napi_ohos::sys::napi_delete_reference(
+                    function_value.env,
+                    function_reference,
+                )
+            };
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to retain UniFFI callback receiver: {status:?}"),
+            ));
+        }
+        Ok(Self {
+            function: function.build_threadsafe_function().build()?,
+            env: function_value.env as usize,
+            function_reference: function_reference as usize,
+            receiver_reference: receiver_reference as usize,
+            thread_id: std::thread::current().id(),
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    fn call_direct(&self, args: Args) -> Result<Return> {
+        if std::thread::current().id() != self.thread_id {
+            return Err(Error::new(
+                Status::GenericFailure,
+                "UniFFI callback cannot be called directly from a different thread",
+            ));
+        }
+
+        let env = self.env as napi_ohos::sys::napi_env;
+        let mut scope = std::ptr::null_mut();
+        let status = unsafe { napi_ohos::sys::napi_open_handle_scope(env, &mut scope) };
+        if status != napi_ohos::sys::Status::napi_ok {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to open UniFFI callback handle scope: {status:?}"),
+            ));
+        }
+
+        let mut function = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_get_reference_value(
+                env,
+                self.function_reference as napi_ohos::sys::napi_ref,
+                &mut function,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            let _ = unsafe { napi_ohos::sys::napi_close_handle_scope(env, scope) };
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to load UniFFI callback function: {status:?}"),
+            ));
+        }
+
+        let mut receiver = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_get_reference_value(
+                env,
+                self.receiver_reference as napi_ohos::sys::napi_ref,
+                &mut receiver,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            let _ = unsafe { napi_ohos::sys::napi_close_handle_scope(env, scope) };
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to load UniFFI callback receiver: {status:?}"),
+            ));
+        }
+
+        let js_args = match args.into_vec(env) {
+            Ok(args) => args,
+            Err(err) => {
+                let _ = unsafe { napi_ohos::sys::napi_close_handle_scope(env, scope) };
+                return Err(err);
+            }
+        };
+        let mut raw_return = std::ptr::null_mut();
+        let status = unsafe {
+            napi_ohos::sys::napi_call_function(
+                env,
+                receiver,
+                function,
+                js_args.len(),
+                js_args.as_ptr(),
+                &mut raw_return,
+            )
+        };
+        if status != napi_ohos::sys::Status::napi_ok {
+            let _ = unsafe { napi_ohos::sys::napi_close_handle_scope(env, scope) };
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to call UniFFI callback function: {status:?}"),
+            ));
+        }
+
+        let result = unsafe { Return::from_napi_value(env, raw_return) };
+        let close_status = unsafe { napi_ohos::sys::napi_close_handle_scope(env, scope) };
+        if close_status != napi_ohos::sys::Status::napi_ok {
+            return Err(Error::new(
+                Status::GenericFailure,
+                format!("failed to close UniFFI callback handle scope: {close_status:?}"),
+            ));
+        }
+        result
+    }
+
+    fn call_blocking(&self, args: Args) -> Result<Return> {
+        if std::thread::current().id() == self.thread_id {
+            return self.call_direct(args);
+        }
+
+        let _ = args;
+        Err(Error::new(
+            Status::GenericFailure,
+            "synchronous UniFFI callback was invoked from a different thread; ArkTS cannot synchronously dispatch this callback without blocking the JS thread",
+        ))
+    }
+
+    fn call_with_return_callback<F>(&self, args: Args, callback: F) -> Result<()>
+    where
+        F: 'static + FnOnce(Result<Return>, napi_ohos::Env) -> Result<()>,
+    {
+        let status = self.function.call_with_return_value(
+            args,
+            ThreadsafeFunctionCallMode::NonBlocking,
+            callback,
+        );
+        if status != Status::Ok {
+            return Err(Error::new(status, format!("failed to dispatch UniFFI callback: {status:?}")));
+        }
+        Ok(())
+    }
+}
+
+impl<Args, Return> Drop for CallbackFunction<Args, Return>
+where
+    Args: 'static + napi_ohos::bindgen_prelude::JsValuesTupleIntoVec,
+    Return: 'static + napi_ohos::bindgen_prelude::FromNapiValue,
+{
+    fn drop(&mut self) {
+        let _ = dispatch_callback_reference_cleanup(self.env, self.function_reference);
+        let _ = dispatch_callback_reference_cleanup(self.env, self.receiver_reference);
+    }
+}
+
+struct CallbackHandleEntry<T> {
+    value: Arc<T>,
+    ref_count: usize,
+}
+
+struct CallbackHandleMap<T> {
+    next_handle: u64,
+    entries: BTreeMap<u64, CallbackHandleEntry<T>>,
+}
+
+impl<T> Default for CallbackHandleMap<T> {
+    fn default() -> Self {
+        Self { next_handle: 1, entries: BTreeMap::new() }
+    }
+}
+
+impl<T> CallbackHandleMap<T> {
+    fn insert(&mut self, value: T) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.checked_add(2).unwrap_or(1);
+        self.entries.insert(handle, CallbackHandleEntry { value: Arc::new(value), ref_count: 1 });
+        handle
+    }
+
+    fn get(&self, handle: u64) -> Option<Arc<T>> {
+        self.entries.get(&handle).map(|entry| Arc::clone(&entry.value))
+    }
+
+    fn clone_handle(&mut self, handle: u64) -> u64 {
+        if let Some(entry) = self.entries.get_mut(&handle) {
+            entry.ref_count += 1;
+            handle
+        } else {
+            0
+        }
+    }
+
+    fn free(&mut self, handle: u64) {
+        let should_remove = self.entries.get_mut(&handle).map(|entry| {
+            entry.ref_count = entry.ref_count.saturating_sub(1);
+            entry.ref_count == 0
+        }).unwrap_or(false);
+        if should_remove {
+            self.entries.remove(&handle);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+enum CallbackRustBufferReturn0<F> {
+    Function(F),
+    Snapshot(Vec<u8>),
+}
+
+enum CallbackRustBufferReturn1<F> {
+    Function(F),
+    Snapshots(BTreeMap<Vec<u8>, Vec<u8>>),
+}
+
+fn callback_identity<T>(value: T) -> T {
+    value
+}
+
+fn callback_error(message: impl Into<String>) -> RustCallStatus {
+    RustCallStatus::error(message.into())
+}
+
+fn set_callback_error(status: &mut RustCallStatus, message: impl Into<String>) {
+    *status = callback_error(message);
+}
+
+extern "C" fn uniffi_callback_future_dropped_noop(_data: u64) {}
+
+struct PendingForeignFutureSet {
+    next_handle: u64,
+    pending: BTreeMap<u64, ()>,
+}
+
+impl Default for PendingForeignFutureSet {
+    fn default() -> Self {
+        Self { next_handle: 1, pending: BTreeMap::new() }
+    }
+}
+
+impl PendingForeignFutureSet {
+    fn insert(&mut self) -> u64 {
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.checked_add(2).unwrap_or(1);
+        self.pending.insert(handle, ());
+        handle
+    }
+
+    fn take(&mut self, handle: u64) -> bool {
+        self.pending.remove(&handle).is_some()
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+static PENDING_FOREIGN_FUTURES: OnceLock<Mutex<PendingForeignFutureSet>> = OnceLock::new();
+
+fn pending_foreign_futures() -> &'static Mutex<PendingForeignFutureSet> {
+    PENDING_FOREIGN_FUTURES.get_or_init(|| Mutex::new(PendingForeignFutureSet::default()))
+}
+
+fn insert_pending_foreign_future() -> u64 {
+    pending_foreign_futures().lock().expect("UniFFI pending foreign future set poisoned").insert()
+}
+
+fn take_pending_foreign_future(handle: u64) -> bool {
+    pending_foreign_futures().lock().expect("UniFFI pending foreign future set poisoned").take(handle)
+}
+
+fn clear_pending_foreign_futures() {
+    pending_foreign_futures().lock().expect("UniFFI pending foreign future set poisoned").clear();
+}
+
+extern "C" fn uniffi_callback_future_dropped(handle: u64) {
+    let _ = take_pending_foreign_future(handle);
+}
+
+{% endif %}
+{% if has_async %}
+type RustFutureContinuationCallback = extern "C" fn(u64, i8);
+type RustFuturePollFn = unsafe extern "C" fn(u64, RustFutureContinuationCallback, u64);
+type RustFutureFreeFn = unsafe extern "C" fn(u64);
+
+const UNIFFI_RUST_FUTURE_POLL_READY: i8 = 0;
+const UNIFFI_RUST_FUTURE_POLL_WAKE: i8 = 1;
+
+struct RustFutureGuard {
+    handle: u64,
+    free_func: RustFutureFreeFn,
+}
+
+impl RustFutureGuard {
+    fn new(handle: u64, free_func: RustFutureFreeFn) -> Self {
+        Self { handle, free_func }
+    }
+
+    fn handle(&self) -> u64 {
+        self.handle
+    }
+}
+
+impl Drop for RustFutureGuard {
+    fn drop(&mut self) {
+        unsafe { (self.free_func)(self.handle) };
+    }
+}
+
+struct RustFuturePollState {
+    result: Option<i8>,
+    waker: Option<Waker>,
+}
+
+struct RustFuturePollData {
+    state: Arc<Mutex<RustFuturePollState>>,
+}
+
+struct RustFuturePollOnce {
+    handle: u64,
+    poll_func: RustFuturePollFn,
+    state: Arc<Mutex<RustFuturePollState>>,
+    polling: bool,
+}
+
+impl RustFuturePollOnce {
+    fn new(handle: u64, poll_func: RustFuturePollFn) -> Self {
+        Self {
+            handle,
+            poll_func,
+            state: Arc::new(Mutex::new(RustFuturePollState { result: None, waker: None })),
+            polling: false,
+        }
+    }
+}
+
+impl Future for RustFuturePollOnce {
+    type Output = i8;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        {
+            let mut state = self.state.lock().expect("UniFFI future poll state poisoned");
+            if let Some(result) = state.result.take() {
+                return Poll::Ready(result);
+            }
+            state.waker = Some(cx.waker().clone());
+        }
+
+        if !self.polling {
+            self.polling = true;
+            let data = Box::new(RustFuturePollData { state: Arc::clone(&self.state) });
+            let data = Box::into_raw(data) as u64;
+            unsafe { (self.poll_func)(self.handle, rust_future_continuation_callback, data) };
+        }
+        Poll::Pending
+    }
+}
+
+extern "C" fn rust_future_continuation_callback(data: u64, poll_result: i8) {
+    let data = unsafe { Box::from_raw(data as *mut RustFuturePollData) };
+    let mut state = data.state.lock().expect("UniFFI future poll state poisoned");
+    state.result = Some(poll_result);
+    if let Some(waker) = state.waker.take() {
+        waker.wake();
+    }
+}
+
+async fn poll_rust_future(handle: u64, poll_func: RustFuturePollFn) -> Result<()> {
+    loop {
+        match RustFuturePollOnce::new(handle, poll_func).await {
+            UNIFFI_RUST_FUTURE_POLL_READY => return Ok(()),
+            UNIFFI_RUST_FUTURE_POLL_WAKE => continue,
+            code => return Err(Error::new(Status::GenericFailure, format!("UniFFI future poll failed with code {code}"))),
+        }
+    }
+}
+
+{% endif %}

@@ -1,0 +1,14 @@
+fn main() {
+    let link_search_dir = std::env::var_os("UNIFFI_ARKTS_LINK_SEARCH_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let default_dir = std::path::Path::new({{ link_search_dir_json }});
+            if default_dir.is_absolute() {
+                default_dir.to_path_buf()
+            } else {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(default_dir)
+            }
+        });
+    println!("cargo:rustc-link-search=native={}", link_search_dir.display());
+    println!("cargo:rustc-link-lib=dylib={}", {{ link_lib_name_json }});
+}

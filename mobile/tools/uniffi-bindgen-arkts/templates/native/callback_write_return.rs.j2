@@ -1,0 +1,16 @@
+{% if is_void %}
+    *{{ status_name }} = RustCallStatus::default();
+{% else if is_rust_buffer %}
+    let return_value = match rustbuffer_from_bytes({{ value_name }}.as_ref()) {
+        Ok(return_value) => return_value,
+        Err(err) => {
+            set_callback_error({{ status_name }}, format!("failed to serialize UniFFI callback return: {err}"));
+            return;
+        }
+    };
+    unsafe { *uniffi_out_return = return_value };
+    *{{ status_name }} = RustCallStatus::default();
+{% else %}
+    unsafe { *uniffi_out_return = {{ return_expr }} };
+    *{{ status_name }} = RustCallStatus::default();
+{% endif %}
