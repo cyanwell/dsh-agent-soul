@@ -120,6 +120,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { old.handle?.close() }
         }
         _turn.value = null
+        dev.agentsoul.mobile.ui.stage.StageMood.feed(null)
     }
 
     init {
@@ -220,6 +221,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val last = s.ui.first { st ->
                 if (following.get() === me) {
                     _turn.value = st
+                    dev.agentsoul.mobile.ui.stage.StageMood.feed(st)
                     val u = st.usage
                     if (u != null && u != lastUsage && st.finished == null) {
                         lastUsage = u
