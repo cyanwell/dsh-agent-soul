@@ -108,6 +108,10 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/open',
   '/api/echo/hmm/state',
   '/api/echo/hmm/candidates',
+  '/api/echo/kernel/status',
+  '/api/echo/kernel/traces',
+  '/api/echo/kernel/fitness',
+  '/api/echo/darwin/status',
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
@@ -116,36 +120,21 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
   'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
   'POST /api/echo/hmm/candidates/decide': '审核决定候选《墨》（accept 写入 SQLite mo_ledger 或 dismiss 忽略，promise 硬拒）',
+  'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2）',
+  'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant)',
+  'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
+  'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
+  'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
 });
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
-  'GET /api/echo/search',
-  'GET /api/echo/hybrid-search',
-  'GET /api/echo/graph',
-  'GET /api/echo/graph/topology',
-  'POST /api/echo/graph/enrich',
-  'GET /api/echo/open',
-  'GET /api/echo/hmm/state',
-  'POST /api/echo/hmm/observe',
-  'POST /api/echo/hmm/ack',
-  'POST /api/echo/hmm/reset',
-  'GET /api/echo/hmm/candidates',
-  'POST /api/echo/hmm/candidates/decide',
+  ...ECHO_QUERY_READ_ROUTES.map((r) => 'GET ' + r),
+  ...Object.keys(ECHO_QUERY_WRITE_ROUTES),
 ]);
 
 const ECHO_QUERY_PATH_SET = new Set([
-  '/api/echo/search',
-  '/api/echo/hybrid-search',
-  '/api/echo/graph',
-  '/api/echo/graph/topology',
-  '/api/echo/graph/enrich',
-  '/api/echo/open',
-  '/api/echo/hmm/state',
-  '/api/echo/hmm/observe',
-  '/api/echo/hmm/ack',
-  '/api/echo/hmm/reset',
-  '/api/echo/hmm/candidates',
-  '/api/echo/hmm/candidates/decide',
+  ...ECHO_QUERY_READ_ROUTES,
+  ...Object.keys(ECHO_QUERY_WRITE_ROUTES).map((k) => k.replace(/^[A-Z]+\s+/, '')),
 ]);
 
 let _defaultTracker = null;
@@ -1446,6 +1435,130 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         try { ledgerSvc.close(); } catch {}
       }
     }
+  }
+
+  // ── 12. ECHO v3.0 统一神经记忆总线与 Darwin-ECHO 观测/控制路由 ─────────────
+  const echoKernel = (deps && deps.echoKernel) || globalThis.__echoKernel || null;
+
+  if (p === '/api/echo/kernel/status') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!echoKernel) {
+      sendJson(res, 200, { ok: true, version: 'echo-kernel/3.0', available: false, reason: 'kernel_not_mounted', ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    sendJson(res, 200, Object.assign({ available: true }, echoKernel.getObservabilitySnapshot(), { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/traces') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const limit = clampInt(url.searchParams.get('limit'), 30, 1, 60);
+    const traces = echoKernel ? echoKernel.getRecentTraces(limit) : [];
+    sendJson(res, 200, { ok: true, count: traces.length, traces, ms: Date.now() - t0 }, isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/fitness') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
+    const snap = echoKernel ? echoKernel.getFitnessSnapshot(limit) : { total: 0, counts: { l0Reflex: 0, l1Active: 0, l2Dormant: 0 }, l0Reflex: [], l2Dormant: [] };
+    sendJson(res, 200, Object.assign({ ok: true }, snap, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/recall') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const q = String(body.query || '').trim();
+    if (!q) { sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少 query' }); return true; }
+    const out = await echoKernel.recall({
+      sessionId: String(body.sessionId || 'inspector'),
+      query: q,
+      stage: String(body.stage || 'auto'),
+      limit: clampInt(body.limit, 6, 1, 30),
+      activePtrs: Array.isArray(body.activePtrs) ? body.activePtrs : [],
+      pagedOutPtrs: Array.isArray(body.pagedOutPtrs) ? body.pagedOutPtrs : [],
+      forceDeep: Boolean(body.forceDeep),
+    });
+    sendJson(res, 200, out);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/fitness/action') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止修改适应度生态位' }); return true; }
+    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    try {
+      const result = echoKernel.applyFitnessAction({ id: body.id, action: body.action, note: body.note });
+      sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
+    } catch (e) {
+      sendJson(res, 400, { ok: false, code: e.code || 'FITNESS_ACTION_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/status') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!echoKernel) { sendJson(res, 200, { ok: true, available: false, generation: 0, history: [], ms: Date.now() - t0 }, isHead); return true; }
+    sendJson(res, 200, Object.assign({ available: true }, echoKernel.getDarwinSnapshot(), { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/policy') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止修改 Darwin 进化策略' }); return true; }
+    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const policy = echoKernel.setAutoWeeklyPolicy({
+      enabled: typeof body.autoWeeklyEnabled === 'boolean' ? body.autoWeeklyEnabled : undefined,
+      maxJudgeCases: body.maxJudgeCases,
+    });
+    sendJson(res, 200, { ok: true, policy, ms: Date.now() - t0 });
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/evolve') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止落盘进化基因' }); return true; }
+    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const out = await echoKernel.evolveNow({
+      generations: clampInt(body.generations, 6, 1, 20),
+      populationSize: clampInt(body.populationSize, 8, 4, 16),
+      withLlmJudge: Boolean(body.withLlmJudge),
+      maxJudgeCases: clampInt(body.maxJudgeCases, 20, 1, 20),
+      dryRun: Boolean(body.dryRun),
+    });
+    sendJson(res, out && out.ok === false && out.code === 'EVOLUTION_BUSY' ? 409 : 200, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/rollback') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止回滚基因组' }); return true; }
+    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const targetGen = body.generation !== undefined && body.generation !== null ? Number(body.generation) : null;
+    const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null);
+    sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
   }
 
   return false;

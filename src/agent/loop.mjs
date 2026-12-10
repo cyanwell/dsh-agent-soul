@@ -43,6 +43,7 @@ import {
   getActiveToolLogClient,
   countLines,
 } from '../tools/digest-protocol.mjs';
+import { formatReflexTailSection } from '../memory/echo-kernel.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
 import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
 
@@ -1384,6 +1385,9 @@ export class AgentLoop {
     // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
     let cachedToolsKey = '';
     let cachedCanonicalSpecs = [];
+    // ★ v3.0 ECHO 统一神经记忆总线本回合追踪态（步骤 1 唤起并冻结整轮，回合结束回传微观适应度）
+    let frozenEchoKernelSection = null;
+    let turnEchoTraceId = null;
 
     try {
     while (steps < stepCap) {
@@ -1414,6 +1418,47 @@ export class AgentLoop {
       // ★ 实时 Steer 纠偏消费：每步开始前消费（见 applySteers）；上一步末尾才到的纠偏已落盘，这里一并提示
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
+
+      // ★ v3.0：ECHO 统一神经记忆总线（L0 脊髓反射 <5ms -> L1 四路 RRF+CRAG -> 避让热工作集，整轮冻结不破缓存）
+      if (steps === 1 && this.__echoKernel && typeof this.__echoKernel.recall === 'function') {
+        try {
+          const tailForEcho = this.store.recent(sessionId, 24);
+          let latestUserText = '';
+          const activePtrs = [];
+          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+            const f = tailForEcho[i];
+            if (!f) continue;
+            if (!latestUserText && f.type === FRAME.USER && f.text) {
+              latestUserText = String(f.text);
+            }
+            if (f.toolPtr) activePtrs.push(String(f.toolPtr));
+            if (f.seq != null) activePtrs.push(`v4log:${sessionId}#seq=${f.seq}`);
+          }
+          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
+            const kRes = await Promise.resolve(this.__echoKernel.recall({
+              sessionId,
+              query: latestUserText,
+              stage: 'auto',
+              limit: 4,
+              activePtrs,
+            })).catch(() => null);
+            if (kRes && kRes.ok) {
+              turnEchoTraceId = kRes.traceId || null;
+              if (kRes.trace) {
+                emit({
+                  kind: 'echo_trace',
+                  type: 'echo_trace',
+                  sessionId,
+                  step: steps,
+                  trace: kRes.trace,
+                });
+              }
+              const sec = formatReflexTailSection(kRes);
+              if (sec) frozenEchoKernelSection = sec;
+            }
+          }
+        } catch { /* ECHO 神经反射异常绝不阻断主对话 */ }
+      }
 
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
@@ -1595,6 +1640,7 @@ export class AgentLoop {
       //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        frozenEchoKernelSection,
         ...(Array.isArray(pluginTailSections) ? pluginTailSections : []),
         runtimeCtxSection,
         ...pendingTailNotes,
@@ -2475,6 +2521,24 @@ export class AgentLoop {
       }
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
+      // ★ v3.0：把本回合最终回复喂回 ECHO 神经总线，驱动微观适应度真实闭环（采纳晋升 L0 / 无视沉降 L2_dormant）
+      if (turnEchoTraceId && this.__echoKernel && typeof this.__echoKernel.observeOutcome === 'function') {
+        try {
+          const outcome = this.__echoKernel.observeOutcome({
+            traceId: turnEchoTraceId,
+            sessionId,
+            replyText: lastText || '',
+          });
+          if (outcome && Array.isArray(outcome.shifts) && outcome.shifts.length > 0) {
+            emit({
+              kind: 'echo_fitness_shift',
+              type: 'echo_fitness_shift',
+              sessionId,
+              shifts: outcome.shifts,
+            });
+          }
+        } catch { /* 反馈闭环异常绝不影响主回复返回 */ }
+      }
       turnSteps.push({
         title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
         status: 'done',

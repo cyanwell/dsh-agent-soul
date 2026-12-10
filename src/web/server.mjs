@@ -2100,12 +2100,13 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (handled) return;
       }
 
-      // —— v1.5.0 / v2.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》与 HMM 脉冲 (/api/echo/*) ——
+      // —— v1.5.0 / v2.0.0 / v3.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》、HMM 脉冲与统一神经总线 (/api/echo/*) ——
       if (isEchoQueryPath(p)) {
         const handled = await handleEchoQueryHttp(req, res, {
           config,
           hmmTracker,
           hmmDispatcher: globalThis.__hmmActiveDispatcher || null,
+          echoKernel: globalThis.__echoKernel || null,
           ledgerService: globalThis.__ledgerService || null,
           auth,
           readonly: readonlyEnabled(),
