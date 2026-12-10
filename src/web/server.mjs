@@ -64,7 +64,8 @@ import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
-import { computeWorkingSetBreakdown } from '../memory/huanqi/working-set.mjs';
+import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mjs';
+import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
 import { handleRerankerHttp } from './reranker-http.mjs';
 import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
 import { createTeamHub } from '../team/team-hub.mjs';
@@ -3968,161 +3969,32 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return json(res, statusCode, respBody);
       }
 
-      // —— v2.5 提案 C：对话区「肺活量（上下文水位 + 一键换气）」接口 ——
-      if (p === '/api/context/vitals' && req.method === 'GET') {
-        const reqSid = String(url.searchParams.get('session') || url.searchParams.get('sessionId') || '').trim();
-        let targetSid = reqSid;
-        if (!targetSid && store && typeof store.list === 'function') {
-          try {
-            const ls = store.list();
-            if (Array.isArray(ls) && ls.length) targetSid = String(ls[0].id || ls[0].sessionId || '');
-          } catch { /* ignore */ }
-        }
-        const ctxCfg = (config && config.context) || {};
-        const wmCfg = (ctxCfg.watermark && typeof ctxCfg.watermark === 'object') ? ctxCfg.watermark : {};
-        const warnTh = Number.isFinite(Number(wmCfg.warn)) ? Number(wmCfg.warn) : 0.45;
-        const alertTh = Number.isFinite(Number(wmCfg.alert)) ? Number(wmCfg.alert) : 0.60;
-        const emergencyTh = Number.isFinite(Number(wmCfg.emergency)) ? Number(wmCfg.emergency) : 0.80;
-        const compactTh = Number.isFinite(Number(ctxCfg.compactWatermarkRatio)) ? Number(ctxCfg.compactWatermarkRatio) : 0.72;
-        const maxFrames = Number(ctxCfg.maxFrames) || 60;
-
-        const winInfo = resolveEffectiveContextWindow({ config, llm });
-        const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
-        const budgetCalc = computeEffectiveContextBudget({
-          contextWindow: winInfo.contextWindow,
-          maxOutputTokens: Number(config && config.llm && config.llm.maxTokens) || 4096,
-          userMaxTokens: explicitCfgBudget,
-          budgetRatio: ctxCfg.budgetRatio,
-          safetyMargin: ctxCfg.safetyMargin,
+      // —— v3.0 换气与虚拟内存领域路由（已从 server.mjs 拆解至 routes/huanqi-routes.mjs） ——
+      if (isHuanqiRoutePath(p)) {
+        const handled = await handleHuanqiRoutes(req, res, url, {
+          config,
+          llm,
+          store,
+          loop,
+          tools,
+          json,
+          readBody,
+          isLoopbackReq,
+          readonlyEnabled,
+          rejection,
         });
-
-        let windowTokens = winInfo.contextWindow;
-        let budgetTokens = budgetCalc.budgetTokens;
-        let contextWindowSource = winInfo.contextWindowSource || 'default';
-        let frameCount = 0;
-        let historyTokens = 0;
-        let systemPrefixTokens = 0;
-        let estimatedTokens = 0;
-        let source = 'estimated';
-
-        if (targetSid && store) {
-          try {
-            const frames = typeof store.readAll === 'function'
-              ? store.readAll(targetSid)
-              : (typeof store.recent === 'function' ? store.recent(targetSid, Math.max(maxFrames, 200)) : []);
-            if (Array.isArray(frames)) {
-              frameCount = frames.length;
-              // 若存在 summary 帧，仅统计最新 summary 及其之后的活跃工作集
-              let startIdx = 0;
-              for (let i = frames.length - 1; i >= 0; i--) {
-                if (frames[i] && frames[i].type === 'summary') { startIdx = i; break; }
-              }
-              for (let i = startIdx; i < frames.length; i++) {
-                historyTokens += frameTokens(frames[i]);
-              }
-            }
-          } catch { /* ignore */ }
-        }
-
-        // ★ 与 loop.mjs 保持 100% 同一把尺子：若当前会话有实时 __lastBudget，直接复用其真实校准值与有效预算
-        const liveBudget = (loop && loop.__lastBudget && targetSid && loop.__budgetSession === targetSid)
-          ? loop.__lastBudget
-          : null;
-        if (liveBudget && Number.isFinite(Number(liveBudget.budgetTokens)) && Number(liveBudget.budgetTokens) > 0) {
-          source = 'live-budget';
-          windowTokens = Number(liveBudget.contextWindow) >= 2048 ? Number(liveBudget.contextWindow) : windowTokens;
-          budgetTokens = Number(liveBudget.budgetTokens);
-          contextWindowSource = liveBudget.contextWindowSource || contextWindowSource;
-          const cal = Number(liveBudget.calibratedTotalTokens);
-          const rawTot = Number(liveBudget.totalTokens);
-          estimatedTokens = Number.isFinite(cal) && cal > 0 ? Math.round(cal) : (Number.isFinite(rawTot) ? Math.round(rawTot) : historyTokens);
-          const liveKept = Number(liveBudget.keptTokens);
-          if (Number.isFinite(liveKept) && liveKept >= 0) {
-            historyTokens = Math.round(liveKept);
-            systemPrefixTokens = Math.max(0, estimatedTokens - historyTokens);
-          }
-        } else {
-          // 无实时 __lastBudget 时，估算系统前缀（systemPrompt + 工具 schema），与 loop.mjs 保持同一口径
-          try {
-            if (loop && typeof loop.systemPrompt === 'function' && targetSid) {
-              const sysText = loop.systemPrompt(targetSid, { tools });
-              if (sysText) systemPrefixTokens += estimateTokens(sysText);
-            }
-          } catch { /* ignore */ }
-          try {
-            const specs = tools && typeof tools.specs === 'function' ? tools.specs() : [];
-            if (Array.isArray(specs) && specs.length > 0) {
-              systemPrefixTokens += estimateTokens(JSON.stringify(specs));
-            }
-          } catch { /* ignore */ }
-          estimatedTokens = historyTokens + systemPrefixTokens;
-        }
-
-        const usageRatio = budgetTokens > 0
-          ? Number(Math.min(1.5, estimatedTokens / budgetTokens).toFixed(4))
-          : 0;
-        const level = usageRatio >= emergencyTh ? 'emergency'
-          : (usageRatio >= alertTh ? 'alert'
-            : (usageRatio >= warnTh ? 'warn' : 'ok'));
-        const engineSnap = (loop && loop.__sessionEngineSnapshots && targetSid)
-          ? loop.__sessionEngineSnapshots.get(targetSid)
-          : null;
-        const workingSet = (engineSnap && engineSnap.workingSet) || computeWorkingSetBreakdown({
-          slotTokens: { persona: systemPrefixTokens, history: historyTokens, input: 0, material: 0 },
-          totalTokens: estimatedTokens,
-          budgetTokens,
-          foldedTools: engineSnap ? engineSnap.foldedTools : {},
-          stepMasked: engineSnap ? engineSnap.stepMasked : {},
-          cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
-        });
-        return json(res, 200, {
-          ok: true,
-          sessionId: targetSid || null,
-          model: winInfo.modelId || (llm && llm.model) || (config && config.llm && config.llm.model) || null,
-          contextWindowSource,
-          source,
-          estimatedTokens,
-          historyTokens,
-          systemPrefixTokens,
-          budgetTokens,
-          windowTokens,
-          frameCount,
-          maxFrames,
-          usageRatio,
-          watermark: { warn: warnTh, alert: alertTh, emergency: emergencyTh, compact: compactTh },
-          level,
-          workingSet,
-          stepMasked: (engineSnap && engineSnap.stepMasked) || { count: 0, savedChars: 0, savedTokens: 0, items: [] },
-          cacheHitRatio: engineSnap && engineSnap.usage ? engineSnap.usage.cacheHitRatio : null,
-        });
+        if (handled) return;
       }
 
-      if (p === '/api/context/huanqi' && req.method === 'POST') {
-        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
-        if (readonlyEnabled()) return json(res, 403, rejection('http', { key: 'POST /api/context/huanqi' }));
-        const body = await readBody(req);
-        const sessionId = String((body && (body.sessionId || body.session)) || '').trim();
-        if (!sessionId) return json(res, 400, { ok: false, error: '缺少 sessionId' });
-        const ctxCfg = (config && config.context) || {};
-        const keepTailFrames = Number.isFinite(Number(body && body.keepTailFrames))
-          ? Math.max(2, Math.floor(Number(body.keepTailFrames)))
-          : (Number(ctxCfg.keepTailFrames) || 12);
-        const compactRatio = Number.isFinite(Number(body && body.compactRatio))
-          ? Math.max(0.2, Math.min(0.85, Number(body.compactRatio)))
-          : (Number(ctxCfg.compactRatio) || 0.50);
-        const cRes = compactNativeSession({
-          store,
-          sessionId,
-          reason: String((body && body.reason) || 'manual-lung-huanqi').slice(0, 64),
-          keepTailFrames,
-          compactRatio,
-          force: body && body.force !== undefined ? Boolean(body.force) : true,
+      // —— v3.0 架构全景聚合状态路由（routes/system-v3-routes.mjs） ——
+      if (isSystemV3RoutePath(p)) {
+        const handled = await handleSystemV3Routes(req, res, url, {
+          config,
+          loop,
+          echoKernel: globalThis.__echoKernel || null,
+          json,
         });
-        return json(res, cRes && cRes.ok ? 200 : 400, {
-          ok: Boolean(cRes && cRes.ok),
-          sessionId,
-          ...cRes,
-        });
+        if (handled) return;
       }
 
       // —— v2.2：Artifact 审阅账本 + 行内批注与 Proceed 门禁闭环 (/api/artifacts*) ——
