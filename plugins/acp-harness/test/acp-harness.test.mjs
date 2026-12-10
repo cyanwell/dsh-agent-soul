@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { activate, meta } from '../index.mjs';
 import { createAcpTurnAdapter } from '../lib/acp-turn-adapter.mjs';
 import { normalizeBackendProfile } from '../lib/acp-profiles.mjs';
+import { classifyPermissionReply, matchPermissionOption } from '../lib/acp-translator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -84,7 +85,20 @@ rl.on('line', async (line) => {
     const sid = msg.params.sessionId;
     const text = (msg.params.prompt || []).find((b) => b.type === 'text')?.text || '';
     send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking...' } } } });
-    if (text.includes('NEED_PERM')) {
+    if (text.includes('NEED_PERM_FEEDBACK')) {
+      const decision = await askClient('session/request_permission', {
+        sessionId: sid,
+        toolCall: { toolCallId: 'tc_fb', name: 'write_file', title: 'Overwrite config.json' },
+        options: [
+          { optionId: 'allow_always', name: 'Always Allow', kind: 'allow_always' },
+          { optionId: 'allow_once', name: 'Allow Once', kind: 'allow_once' },
+          { optionId: 'reject_always', name: 'Always Deny', kind: 'reject_always' },
+          { optionId: 'reject_once', name: 'Deny Once', kind: 'reject_once' },
+        ],
+      });
+      const chosen = decision?.outcome?.optionId || 'cancelled';
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first_perm=' + chosen } } } });
+    } else if (text.includes('NEED_PERM')) {
       const decision = await askClient('session/request_permission', {
         sessionId: sid,
         toolCall: { toolCallId: 'tc_1', name: 'write_file', title: 'Write demo.txt' },
@@ -231,6 +245,120 @@ test('HPA lifecycle: capabilities match registrations, custom backend mounts, di
     for (const fn of cleanups) await fn();
     assert.equal(registeredBackends.size, 0);
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Security: matchPermissionOption never escalates one-shot approval to allow_always and prioritizes deny', () => {
+  const alwaysFirstOpts = [
+    { optionId: 'allow_always', kind: 'allow_always', name: '总是允许' },
+    { optionId: 'allow_once', kind: 'allow_once', name: '允许一次' },
+    { optionId: 'reject_always', kind: 'reject_always', name: '总是拒绝' },
+    { optionId: 'reject_once', kind: 'reject_once', name: '拒绝一次' },
+  ];
+
+  // 核心回归：allow_always 排在最前时，纯短肯定词（含「可以」「行」「是」「允许」「yes」「ok」）只能命中 allow_once
+  for (const ans of ['是', '允许', '同意', '可以', '行', '好', '好的', 'yes', 'ok', 'allow', '允许一次', '可以！']) {
+    const picked = matchPermissionOption(alwaysFirstOpts, ans);
+    assert.equal(picked?.optionId, 'allow_once', `answer "${ans}" must pick allow_once, not allow_always`);
+  }
+
+  // 仅当用户显式表达「总是/始终/always」或精确点击按钮时，才允许命中 allow_always
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '总是允许')?.optionId, 'allow_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, 'always allow')?.optionId, 'allow_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '本会话允许')?.optionId, 'allow_always');
+
+  // 拒绝永远优先于 always：含「不」「不行」「否」「拒绝」「总是拒绝 / always deny」
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '总是拒绝')?.optionId, 'reject_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, 'always deny')?.optionId, 'reject_always');
+  for (const ans of ['否', '不', '不行', '不要', '别', '算了', '拒绝', 'no', 'deny', '不行。']) {
+    assert.equal(matchPermissionOption(alwaysFirstOpts, ans)?.optionId, 'reject_once', `deny "${ans}" must pick reject_once`);
+  }
+
+  // 带条件/补充说明的长句（哪怕以「可以」「允许」开头）绝不误放行，而是转为 feedback + 仅一次性拒绝（绝不选 reject_always）
+  for (const fb of ['可以，但先把原文件备份再改', '允许，不过别动 config.mjs', '不行，改用 mv 不要删', '别改这个文件，改旁边那个']) {
+    const cls = classifyPermissionReply(alwaysFirstOpts, fb);
+    assert.equal(cls.kind, 'feedback', `"${fb}" must classify as feedback`);
+    assert.equal(cls.rejectOption?.optionId, 'reject_once', `"${fb}" must use reject_once, never reject_always`);
+    assert.equal(cls.feedback, fb);
+    assert.equal(matchPermissionOption(alwaysFirstOpts, fb), null);
+  }
+
+  // 若后端只提供 allow_always 而无 allow_once，纯短回复「是 / 可以」返回 unmatched_allow（取消），不放大也不误转发
+  const onlyAlwaysOpts = [
+    { optionId: 'allow_always', kind: 'allow_always', name: 'Always Allow' },
+    { optionId: 'reject_always', kind: 'reject_always', name: 'Always Deny' },
+  ];
+  assert.equal(classifyPermissionReply(onlyAlwaysOpts, '是').kind, 'unmatched_allow');
+  assert.equal(classifyPermissionReply(onlyAlwaysOpts, '可以').kind, 'unmatched_allow');
+  assert.equal(matchPermissionOption(onlyAlwaysOpts, '是'), null);
+  assert.equal(matchPermissionOption(onlyAlwaysOpts, 'Always Allow')?.optionId, 'allow_always');
+  // 只有 reject_always 时，补充说明不得选 reject_always（应留 rejectOption=null 走 cancelled，避免永久拉黑）
+  const fbOnlyAlways = classifyPermissionReply(onlyAlwaysOpts, '先备份再执行');
+  assert.equal(fbOnlyAlways.kind, 'feedback');
+  assert.equal(fbOnlyAlways.rejectOption, null);
+
+  // 即使 kind 仅写 allow、但 name 含 Always，普通「是」也不得命中它
+  const sneakyNameOpts = [
+    { optionId: 'opt_1', kind: 'allow', name: 'Always allow this tool' },
+    { optionId: 'opt_2', kind: 'allow', name: 'Allow' },
+  ];
+  assert.equal(matchPermissionOption(sneakyNameOpts, '是')?.optionId, 'opt_2');
+
+  // 通用双按钮（Allow / Deny，不含 always）仍可正常匹配
+  const simpleOpts = [
+    { optionId: 'allow', kind: 'allow', name: 'Allow' },
+    { optionId: 'deny', kind: 'deny', name: 'Deny' },
+  ];
+  assert.equal(matchPermissionOption(simpleOpts, '可以')?.optionId, 'allow');
+  assert.equal(matchPermissionOption(simpleOpts, '不行')?.optionId, 'deny');
+});
+
+test('E2E: approval free-text feedback rejects safely once and forwards instruction to the same ACP session', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-feedback-e2e-'));
+  let adapter = null;
+  try {
+    const mockScript = createMockAcpAgentScript(tmpDir);
+    const norm = normalizeBackendProfile({
+      id: 'mockfb',
+      name: 'Mock Feedback ACP',
+      command: process.execPath,
+      args: [mockScript],
+      versionArgs: [],
+      cwd: tmpDir,
+    });
+    assert.equal(norm.ok, true);
+    adapter = createAcpTurnAdapter({
+      profile: norm.profile,
+      executable: process.execPath,
+      version: 'test-1.0',
+      dataDir: tmpDir,
+      pluginDataDir: path.join(tmpDir, 'pdata'),
+      defaultCwd: tmpDir,
+      autoSyncExternalLogs: false,
+      log: () => {},
+    });
+
+    const events = [];
+    const res = await adapter.runTurn({
+      sessionId: 'soul_fb_1',
+      text: 'NEED_PERM_FEEDBACK',
+      model: 'mock-model-a',
+      permissionMode: 'default',
+      onEvent: (ev) => events.push(ev),
+      requestApproval: async () => ({ ok: true, answer: '可以，但先把原文件备份再改' }),
+    });
+
+    assert.equal(res.ok, true);
+    assert.ok(res.text.includes('first_perm=reject_once'), 'must reject original action with reject_once, never allow');
+    assert.ok(res.text.includes('可以，但先把原文件备份再改'), 'must auto-forward user feedback to same ACP session');
+    assert.ok(res.text.includes('Overwrite config.json'), 'forwarded prompt must reference rejected tool title');
+    assert.equal(
+      events.some((e) => e.kind === 'steer_applied' && String(e.texts?.[0] || '').includes('可以，但先把原文件备份再改')),
+      true,
+    );
+  } finally {
+    if (adapter) await adapter.dispose().catch(() => {});
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
