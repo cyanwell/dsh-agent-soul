@@ -892,16 +892,18 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 
 - `LinkTarget` 加两个字段：
   - `url: String? = null`：`Remote` 必填，`address` 这时不用（传空串）。
-    - 局域网写 `ws://IP:端口/acp`：主机只收局域网私有 IP，规则同 §1.13 的 `address`。
-    - 隧道写 `wss://主机名/acp`。
+    - 局域网写 `ws://IP:端口/api/acp/ws`：主机只收局域网私有 IP，规则同 §1.13 的 `address`。
+    - 隧道写 `wss://主机名/api/acp/ws`。
+    - 路径照电脑端的端点写。电脑端适配器默认是 `/api/acp/ws`，界面拼地址时默认用它，用户可以改。
     - 不许带用户名密码、查询串、片段，凭证绝不进 URL。`http(s)://`（Streamable HTTP）这一期还不支持。
   - `pin: String? = null`：服务器证书公钥（SPKI）的 SHA-256，base64 编码，可以带 `sha256/` 前缀。`ws` 时必须为空。
     - 给了 `pin`：只认这个公钥，不再信系统根证书；
     - 没给：照常校验证书链（内置的公共根证书）和主机名。
     - `wss` 不强制 `pin`：Cloudflare Tunnel、Tailscale 这类隧道用公共 CA 签的证书，还会定期换，强制钉住的话一换证书就连不上。自签证书过不了公共根，自然只能给 `pin`。
-- 鉴权 `RemoteAuth`：凭证只放在 WebSocket 升级请求的一个头里。电脑端 ACP 适配器最终用什么格式还没定，所以头名、前缀和取值来源都做成可配置，不写死：
-  - `header: String = "X-Chat-Token"`：头名。不能是 `Host`、`Origin`、`Connection`、`Upgrade`、`Content-Length`，也不能以 `Sec-WebSocket-` 开头。
-  - `prefix: String = ""`：放在凭证前面的前缀，比如 `"Bearer "`。最多 32 个字符，只能是可见 ASCII 和空格。
+- 鉴权 `RemoteAuth`：凭证只放在 WebSocket 升级请求的一个头里。电脑端适配器的方向是 Bearer Token，细节还可能变，所以头名、前缀和取值来源都做成可配置，不写死：
+  - `header: String = "Authorization"`：头名。不能是 `Host`、`Origin`、`Connection`、`Upgrade`、`Content-Length`，也不能以 `Sec-WebSocket-` 开头。
+  - `prefix: String = "Bearer "`：放在凭证前面的前缀。最多 32 个字符，只能是可见 ASCII 和空格。
+  - 备选：电脑端要是沿用手机通道的做法，传 `header = "X-Chat-Token"`、`prefix = ""`。
   - `source: String = "device-token"`：凭证从哪来。
     - `device-token`：`linkPair` 换来的设备凭证，和 §1.13 一样；
     - `acp-token`：`remoteSetToken` 存的专用凭证；
@@ -909,7 +911,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 不合规报 `Invalid(REMOTE_AUTH_INVALID, header / prefix / source)`。选了 `acp-token` 但没存过，报 `NotConfigured(REMOTE_TOKEN_MISSING)`；`release` 构建选 `none` 报 `Invalid(REMOTE_AUTH_INVALID, source)`。
   - 凭证绝不放进 URL 查询串，免得进日志。
   - 连上后，`auth` 的三个字段跟地址一起记下（不含凭证），重连时照用。
-  - 默认值就是现在手机通道的做法。电脑端定了以后，界面只需要改传进来的 `auth`，接口不变。
+  - 电脑端的格式定了以后，界面只需要改传进来的 `auth`，接口不变。
 - 握手时手机不声明 `fs`、`terminal` 能力，所以电脑上的 agent 读不了手机的文件，也开不了手机的终端；声明支持 `form`、`url` 两种提问。
 - 传输（照 ACP 传输 RFD）：
   - 只发文本帧，一帧一条消息，不发 JSON 数组批量。
