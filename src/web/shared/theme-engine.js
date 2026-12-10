@@ -19,6 +19,30 @@ const STYLE_EL_ID = 'as-theme-vars';
 const SURFACE_STYLES = new Set(['glass', 'liquid-glass', 'chamfer', 'double-rim', 'paper', 'bookmark']);
 const MOTION_MODES = new Set(['rich', 'normal', 'reduced', 'zen']);
 
+export const P3R_CHARACTER_IDS = Object.freeze([
+  'p3r-claude',
+  'p3r-deepseek',
+  'p3r-gemini',
+  'p3r-glm',
+  'p3r-gpt',
+  'p3r-grok',
+  'p3r-kimi',
+  'p3r-minimax',
+  'p3r-qwen',
+]);
+
+const P3R_CHARACTER_SET = new Set(P3R_CHARACTER_IDS);
+
+export function classifyThemeGroup(theme) {
+  if (!theme || typeof theme !== 'object') return 'flagship';
+  const id = String(theme.id || '').toLowerCase();
+  if (!theme.builtin) return 'community';
+  if (P3R_CHARACTER_SET.has(id) || (id.startsWith('p3r-') && id !== 'p3r-reload')) {
+    return 'p3r-character';
+  }
+  return 'flagship';
+}
+
 // ── Color & WCAG Utilities ──────────────────────────────────────────────────
 
 export function parseColorToRgb(input) {
@@ -1732,9 +1756,10 @@ function createThemeEngine() {
     return { ok: false, error: (res && res.error) || '导入主题失败', raw: res };
   }
 
-  async function exportTheme(id, inlineAssets = true) {
+  async function exportTheme(id, inlineAssets = true, ext = '.soultheme') {
     const target = findTheme(id || currentState.activeThemeId);
-    const filename = `${target.id}.agentsoul-theme.json`;
+    const suffix = ext === '.agentsoul-theme.json' ? '.agentsoul-theme.json' : '.soultheme';
+    const filename = `${target.id}${suffix}`;
     const url = `/api/themes/export/${encodeURIComponent(target.id)}?inlineAssets=${inlineAssets ? '1' : '0'}`;
 
     try {
@@ -1834,6 +1859,8 @@ function createThemeEngine() {
     resolveAssetUrl: resolveThemeAssetUrl,
     getWcag: getThemeWcag,
     compileThemeCss,
+    classifyThemeGroup,
+    P3R_CHARACTER_IDS,
   };
 
   if (typeof window !== 'undefined') {

@@ -27,7 +27,7 @@ const MODE_LABEL = { chime: '默认提示音', tts: '语音播报', phrase: '常
 const SINK_LABEL = { native: '原生端', web: '网页端', all: '两端' };
 const KEY_SOURCE_LABEL = { dpapi: 'DPAPI 加密保存', env: '环境变量 AGENT_SOUL_TTS_KEY', none: '' };
 
-const S = { cfg: null, phrases: [], voices: null, status: null, pendingPhraseMode: {} };
+const S = { cfg: null, phrases: [], voices: null, presets: null, status: null, pendingPhraseMode: {} };
 
 const STYLE = `
 #sec-notify .nt-sub { margin: 20px 0 6px; font-size: 13.5px; font-weight: 600; color: var(--text-primary, #eef3ff); }
@@ -130,18 +130,48 @@ function skeleton() {
     + row('冷却时间', 'cooldownSec', '<label class="nt-inline" style="font-size:12.5px"><input type="number" class="as-input nt-num" min="0" max="3600" step="1" data-nt="cooldownSec"> 秒内同一类只响一次</label>')
     + '<div class="nt-sub">两类提示</div>'
     + '<div class="nt-events">' + KINDS.map(eventCard).join('') + '</div>'
-    + '<div class="nt-sub">语音合成</div>'
+    + '<div class="nt-sub">语音合成（4 引擎对齐）</div>'
     + row('合成引擎', 'tts.engine', '<div class="as-segmented" role="radiogroup" aria-label="合成引擎" data-nt="engine">'
-      + '<button type="button" data-engine="local">本机（Windows 语音）</button><button type="button" data-engine="api">接口（OpenAI 兼容）</button></div>'
+      + '<button type="button" data-engine="local">系统 SAPI</button>'
+      + '<button type="button" data-engine="edge">Edge Neural</button>'
+      + '<button type="button" data-engine="breezeblue">BreezeBlue</button>'
+      + '<button type="button" data-engine="api">在线 API</button></div>'
       + '<div class="field-note" data-nt="engineNote"></div>')
+    + row('快速试听', 'POST /api/tts/speak', '<div class="nt-inline">'
+      + '<input class="as-input" style="max-width:340px" maxlength="200" data-nt="ttsTestText" value="你好，AgentSoul 语音合成测试已就绪。">'
+      + '<button type="button" class="as-btn as-btn-primary as-btn-sm" data-nt="ttsTestBtn">试听语音</button></div>')
     + '<div class="nt-pane" data-nt="localPane">'
-    + row('语音', 'tts.local.voice', '<div class="nt-inline"><select class="as-select" style="max-width:360px" data-nt="voice"></select>'
+    + row('本机语音', 'tts.local.voice', '<div class="nt-inline"><select class="as-select" style="max-width:360px" data-nt="voice"></select>'
       + '<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-nt="voiceRefresh">刷新</button></div><div class="field-note" data-nt="voiceNote"></div>')
     + row('语速', 'tts.local.rate', '<div class="nt-inline"><input type="range" class="nt-range" min="-10" max="10" step="1" data-nt="rate"><span class="nt-val" data-nt="rateVal"></span></div>')
     + '</div>'
+    + '<div class="nt-pane" data-nt="edgePane">'
+    + row('Edge 音色', 'tts.edge.voice', '<select class="as-select" style="max-width:380px" data-nt="edgeVoice"></select>'
+      + '<div class="field-note">Microsoft Edge Neural 免费云端神经语音，无需 API Key。</div>')
+    + row('语速 / 音调', 'tts.edge.rate · pitch', '<div class="nt-inline">'
+      + '<label style="font-size:12px">语速 <input type="number" class="as-input nt-num" min="-50" max="100" step="5" data-nt="edgeRate"> %</label>'
+      + '<label style="font-size:12px">音调 <input type="number" class="as-input nt-num" min="-50" max="50" step="2" data-nt="edgePitch"> Hz</label></div>')
+    + '</div>'
+    + '<div class="nt-pane" data-nt="breezePane">'
+    + row('接口地址', 'tts.breezeblue.baseUrl', '<input class="as-input" data-nt="bbBase" placeholder="https://api.breeze.blue/v1">')
+    + row('默认音色 ID', 'tts.breezeblue.voiceId', '<input class="as-input" style="max-width:320px" data-nt="bbVoice" placeholder="中文默认 voice_id">')
+    + row('稳定度 / 相似度', 'stability · similarityBoost', '<div class="nt-inline">'
+      + '<label style="font-size:12px">稳定度 <input type="number" class="as-input nt-num" min="0" max="1" step="0.05" data-nt="bbStability"></label>'
+      + '<label style="font-size:12px">相似度 <input type="number" class="as-input nt-num" min="0" max="1" step="0.05" data-nt="bbSimilarity"></label></div>')
+    + row('BreezeBlue 密钥', 'tts.breezeblue.key · 只写不读', '<div class="nt-inline"><input type="password" class="as-input" style="max-width:320px" autocomplete="new-password" data-nt="bbKey" placeholder="填入后点「保存密钥」">'
+      + '<button type="button" class="as-btn as-btn-primary as-btn-sm" data-nt="bbKeySave">保存密钥</button>'
+      + '<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-nt="bbKeyClear">清除</button></div>'
+      + '<div class="field-note" data-nt="bbKeyState"></div>')
+    + '</div>'
     + '<div class="nt-pane" data-nt="apiPane">'
+    + row('兼容类型', 'tts.api.provider', '<select class="as-select" style="max-width:280px" data-nt="apiProvider">'
+      + '<option value="openai">OpenAI 兼容 (/v1/audio/speech)</option>'
+      + '<option value="fish">Fish Audio</option>'
+      + '<option value="cosyvoice">CosyVoice 本地/远端</option>'
+      + '<option value="gptsovits">GPT-SoVITS</option>'
+      + '<option value="doubao">豆包 / 火山引擎</option></select>')
     + row('接口地址', 'tts.api.baseUrl', '<input class="as-input" data-nt="apiBase" placeholder="https://api.openai.com/v1（填到 /v1 或域名都行）">'
-      + '<div class="field-note">请求发往 <code>{地址}/v1/audio/speech</code>，要 WAV。地址已经以 /v1 结尾时不会重复拼接。</div>')
+      + '<div class="field-note">请求发往 <code>{地址}/v1/audio/speech</code>（或按兼容类型适配）。</div>')
     + row('模型', 'tts.api.model', '<input class="as-input" style="max-width:260px" data-nt="apiModel" placeholder="tts-1">')
     + row('音色', 'tts.api.voice', '<input class="as-input" style="max-width:260px" data-nt="apiVoice" placeholder="alloy">')
     + row('密钥', 'tts.api.key · 只写不读', '<div class="nt-inline"><input type="password" class="as-input" style="max-width:320px" autocomplete="new-password" data-nt="apiKey" placeholder="填入后点「保存密钥」">'
@@ -239,23 +269,76 @@ function fillStatus() {
   if (cs && st && st.cache) cs.textContent = ' · 现有 ' + st.cache.entries + ' 条（固定 ' + st.cache.pinned + '），共 ' + formatBytes(st.cache.bytes);
 }
 
+function fillEdgeVoices() {
+  const sel = $('edgeVoice');
+  if (!sel || !S.cfg) return;
+  const cur = (S.cfg.tts.edge && S.cfg.tts.edge.voice) || 'zh-CN-XiaoxiaoNeural';
+  const list = (S.presets && Array.isArray(S.presets.edgeVoices)) ? S.presets.edgeVoices : [
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 (zh-CN · 女声 · 温暖自然)' },
+    { id: 'zh-CN-XiaoyiNeural', label: '晓伊 (zh-CN · 女声 · 清亮活泼)' },
+    { id: 'zh-CN-YunxiNeural', label: '云希 (zh-CN · 男声 · 阳光清爽)' },
+    { id: 'zh-CN-YunjianNeural', label: '云健 (zh-CN · 男声 · 沉稳大气)' },
+  ];
+  const opts = list.map((x) => {
+    const id = typeof x === 'string' ? x : (x.id || x.name || '');
+    const lbl = typeof x === 'string' ? x : (x.label || x.name || id);
+    return '<option value="' + escapeHtml(id) + '">' + escapeHtml(lbl) + '</option>';
+  });
+  if (cur && !list.some((x) => (typeof x === 'string' ? x : (x.id || x.name)) === cur)) {
+    opts.push('<option value="' + escapeHtml(cur) + '">' + escapeHtml(cur) + '</option>');
+  }
+  sel.innerHTML = opts.join('');
+  sel.value = cur;
+}
+
 function fillTts() {
   const t = S.cfg.tts;
-  $$('[data-nt="engine"] [data-engine]').forEach((b) => b.classList.toggle('active', b.dataset.engine === t.engine));
-  $('localPane').hidden = t.engine !== 'local';
-  $('apiPane').hidden = t.engine !== 'api';
-  $('engineNote').textContent = t.engine === 'local'
-    ? '用 Windows 自带的语音（System.Speech）在本机合成，不联网、不花钱。'
-    : '调 OpenAI 兼容的语音接口。合成过的句子会缓存，同一句话只请求一次。';
-  $('rate').value = String(t.local.rate);
-  $('rateVal').textContent = (t.local.rate > 0 ? '+' : '') + t.local.rate;
-  for (const [k, f] of [['apiBase', 'baseUrl'], ['apiModel', 'model'], ['apiVoice', 'voice']]) {
-    const el = $(k);
-    if (document.activeElement !== el) el.value = t.api[f] || '';
+  const eng = t.engine || 'local';
+  $$('[data-nt="engine"] [data-engine]').forEach((b) => b.classList.toggle('active', b.dataset.engine === eng));
+  $('localPane').hidden = eng !== 'local';
+  $('edgePane').hidden = eng !== 'edge';
+  $('breezePane').hidden = eng !== 'breezeblue';
+  $('apiPane').hidden = eng !== 'api';
+
+  const notes = {
+    local: '使用 Windows 自带 SAPI（System.Speech）本机离线合成，不联网、不花钱。',
+    edge: '使用 Microsoft Edge Neural 免费高质量云端神经语音，免 Key 开箱即用。',
+    breezeblue: '使用 BreezeBlue 拟真情感语音接口（支持多语种 voiceId 与 DPAPI 加密存密钥）。',
+    api: '调用 OpenAI / Fish / CosyVoice / GPT-SoVITS / 豆包等兼容语音接口，合成结果自动缓存。',
+  };
+  $('engineNote').textContent = notes[eng] || notes.local;
+
+  $('rate').value = String((t.local && t.local.rate) ?? 0);
+  $('rateVal').textContent = (((t.local && t.local.rate) || 0) > 0 ? '+' : '') + ((t.local && t.local.rate) ?? 0);
+
+  if (t.edge) {
+    if ($('edgeRate') && document.activeElement !== $('edgeRate')) $('edgeRate').value = String(t.edge.rate ?? 0);
+    if ($('edgePitch') && document.activeElement !== $('edgePitch')) $('edgePitch').value = String(t.edge.pitch ?? 0);
   }
-  $('keyState').textContent = t.api.hasKey
-    ? '已保存（' + (KEY_SOURCE_LABEL[t.api.keySource] || t.api.keySource) + '）。内容不回显；要换就直接填新的再保存。'
-    : '还没保存密钥。本地自建、不需要密钥的服务可以不填。';
+  fillEdgeVoices();
+
+  if (t.breezeblue) {
+    if ($('bbBase') && document.activeElement !== $('bbBase')) $('bbBase').value = t.breezeblue.baseUrl || '';
+    if ($('bbVoice') && document.activeElement !== $('bbVoice')) $('bbVoice').value = t.breezeblue.voiceId || '';
+    if ($('bbStability') && document.activeElement !== $('bbStability')) $('bbStability').value = String(t.breezeblue.stability ?? 0.5);
+    if ($('bbSimilarity') && document.activeElement !== $('bbSimilarity')) $('bbSimilarity').value = String(t.breezeblue.similarityBoost ?? 0.78);
+    if ($('bbKeyState')) {
+      $('bbKeyState').textContent = t.breezeblue.hasKey
+        ? '已保存（' + (KEY_SOURCE_LABEL[t.breezeblue.keySource] || t.breezeblue.keySource || 'DPAPI') + '），内容绝不回显。'
+        : '尚未保存 BreezeBlue 密钥。';
+    }
+  }
+
+  if (t.api) {
+    if ($('apiProvider')) $('apiProvider').value = t.api.provider || 'openai';
+    for (const [k, f] of [['apiBase', 'baseUrl'], ['apiModel', 'model'], ['apiVoice', 'voice']]) {
+      const el = $(k);
+      if (el && document.activeElement !== el) el.value = t.api[f] || '';
+    }
+    $('keyState').textContent = t.api.hasKey
+      ? '已保存（' + (KEY_SOURCE_LABEL[t.api.keySource] || t.api.keySource) + '）。内容不回显；要换就直接填新的再保存。'
+      : '还没保存密钥。本地自建、不需要密钥的服务可以不填。';
+  }
   fillVoices();
 }
 
@@ -318,7 +401,11 @@ async function loadVoices(refresh = false) {
 }
 
 async function loadAll() {
-  const cfg = await apiGet('/api/notify/config');
+  const [cfg, presets] = await Promise.all([
+    apiGet('/api/notify/config'),
+    apiGet('/api/tts/presets').catch(() => null),
+  ]);
+  if (presets && presets.ok !== false) S.presets = presets;
   if (isErr(cfg) || !cfg.events) {
     host.querySelector('.sec-note').textContent = '读不到提示音设置：' + errText(cfg);
     return;
@@ -453,10 +540,53 @@ function wire() {
     const ok = await save({ tts: { engine: b.dataset.engine } });
     if (ok && b.dataset.engine === 'local' && !S.voices) loadVoices(false);
   }));
+  $('ttsTestBtn').addEventListener('click', async () => {
+    const text = ($('ttsTestText') && $('ttsTestText').value || '').trim() || '语音合成测试';
+    const btn = $('ttsTestBtn');
+    btn.disabled = true;
+    msg('正在调用当前引擎合成试听语音…');
+    try {
+      const r = await apiPost('/api/tts/speak', { text }, { timeoutMs: 60000 });
+      if (isErr(r) || !r.url) {
+        msg('试听合成失败：' + errText(r), 'bad');
+        toast('试听合成失败：' + errText(r), 'bad');
+        return;
+      }
+      msg('✓ 试听合成成功（' + ((Number(r.durationMs) || 0) / 1000).toFixed(1) + ' 秒' + (r.cached ? ' · 命中缓存' : '') + '）', 'ok');
+      play(r.url, currentVolume());
+      loadPhrases();
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('voice').addEventListener('change', (e) => save({ tts: { local: { voice: e.target.value } } }));
   $('voiceRefresh').addEventListener('click', () => loadVoices(true));
   $('rate').addEventListener('input', (e) => { const v = Number(e.target.value); $('rateVal').textContent = (v > 0 ? '+' : '') + v; });
   $('rate').addEventListener('change', (e) => save({ tts: { local: { rate: Number(e.target.value) } } }));
+
+  $('edgeVoice').addEventListener('change', (e) => save({ tts: { edge: { voice: e.target.value } } }));
+  onNumber($('edgeRate'), (v) => ({ tts: { edge: { rate: v } } }));
+  onNumber($('edgePitch'), (v) => ({ tts: { edge: { pitch: v } } }));
+
+  $('bbBase').addEventListener('change', (e) => save({ tts: { breezeblue: { baseUrl: e.target.value.trim() } } }));
+  $('bbVoice').addEventListener('change', (e) => save({ tts: { breezeblue: { voiceId: e.target.value.trim() } } }));
+  onNumber($('bbStability'), (v) => ({ tts: { breezeblue: { stability: v } } }));
+  onNumber($('bbSimilarity'), (v) => ({ tts: { breezeblue: { similarityBoost: v } } }));
+  $('bbKeySave').addEventListener('click', async () => {
+    const el = $('bbKey');
+    const v = el.value.trim();
+    if (!v) { msg('先填 BreezeBlue 密钥再保存', 'bad'); return; }
+    const ok = await save({ tts: { breezeblue: { key: v } } }, 'BreezeBlue 密钥已加密保存（不回显）');
+    el.value = '';
+    if (!ok) el.focus();
+  });
+  $('bbKeyClear').addEventListener('click', async () => {
+    if (!S.cfg.tts.breezeblue || !S.cfg.tts.breezeblue.hasKey) { msg('本来就没有保存 BreezeBlue 密钥'); return; }
+    if (!window.confirm('清除已保存的 BreezeBlue 密钥？')) return;
+    await save({ tts: { breezeblue: { key: '' } } }, 'BreezeBlue 密钥已清除');
+  });
+
+  $('apiProvider').addEventListener('change', (e) => save({ tts: { api: { provider: e.target.value } } }));
   $('apiBase').addEventListener('change', (e) => save({ tts: { api: { baseUrl: e.target.value.trim() } } }));
   $('apiModel').addEventListener('change', (e) => save({ tts: { api: { model: e.target.value.trim() } } }));
   $('apiVoice').addEventListener('change', (e) => save({ tts: { api: { voice: e.target.value.trim() } } }));

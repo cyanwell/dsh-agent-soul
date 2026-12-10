@@ -82,6 +82,32 @@ impl AurabotApiState {
         })
     }
 
+    pub fn config_path_str(&self) -> Option<String> {
+        self.config_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+    }
+
+    pub fn data_dir_str(&self) -> Option<String> {
+        self.config_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.display().to_string())
+    }
+
+    /// 读取合并基底：当磁盘 `config_path` 存在且可解析时优先以最新磁盘配置为准，
+    /// 彻底杜绝外部（如 Web 面板/QQ 打通）写盘后被内存过期副本覆盖。
+    pub fn load_disk_base_or_mem(&self) -> AurabotConfig {
+        if let Some(ref path) = self.config_path {
+            if path.exists() {
+                if let Ok(disk_cfg) = AurabotConfig::load_from_path(path) {
+                    return disk_cfg;
+                }
+            }
+        }
+        self.config.read().clone()
+    }
+
     pub fn log_event(
         &self,
         level: &str,
@@ -122,6 +148,7 @@ pub fn api_subrouter(state: Arc<AurabotApiState>) -> Router {
         .route("/status", get(get_status))
         .route("/config", get(get_config).post(post_config))
         .route("/save", post(post_config))
+        .route("/reload", post(post_reload))
         .route("/personas", get(get_personas).post(post_persona))
         .route(
             "/groups/policy",
@@ -181,6 +208,8 @@ async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
         "recentErrorCount": log_counts.error,
         "lastError": last_err,
         "logFile": log_file,
+        "configPath": state.config_path_str(),
+        "dataDir": state.data_dir_str(),
     }))
 }
 
@@ -189,25 +218,104 @@ async fn get_config(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "config": pub_cfg,
+        "configPath": state.config_path_str(),
+        "dataDir": state.data_dir_str(),
     }))
+}
+
+async fn post_reload(State(state): State<Arc<AurabotApiState>>) -> (StatusCode, Json<Value>) {
+    let config_path_str = state.config_path_str();
+    let data_dir_str = state.data_dir_str();
+    let Some(ref path) = state.config_path else {
+        let pub_cfg = state.config.read().to_public();
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "reloaded": false,
+                "config": pub_cfg,
+                "configPath": config_path_str,
+                "dataDir": data_dir_str,
+            })),
+        );
+    };
+
+    match AurabotConfig::load_from_path(path) {
+        Ok(loaded) => {
+            let pub_cfg = loaded.to_public();
+            *state.config.write() = loaded;
+            state.log_event(
+                "info",
+                "config",
+                "CONFIG_RELOADED",
+                "已从磁盘强制重载 AuraBot 配置到内存",
+                config_path_str.as_deref(),
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "reloaded": true,
+                    "config": pub_cfg,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
+            )
+        }
+        Err(err) => {
+            let msg = format!("从磁盘重载配置失败: {err}");
+            state.log_event(
+                "error",
+                "config",
+                "CONFIG_RELOAD_ERR",
+                &msg,
+                config_path_str.as_deref(),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": msg,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
+            )
+        }
+    }
 }
 
 async fn post_config(
     State(state): State<Arc<AurabotApiState>>,
     Json(incoming): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let current = state.config.read().clone();
+    let config_path_str = state.config_path_str();
+    let data_dir_str = state.data_dir_str();
+    let current = state.load_disk_base_or_mem();
     match AurabotConfig::merge_from_panel(&current, &incoming) {
         Ok(next) => {
+            let mut saved_to_disk = false;
             if let Some(ref path) = state.config_path {
                 if let Err(err) = next.save_to_path(path) {
                     let msg = format!("保存配置失败: {err}");
-                    state.log_event("error", "config", "CONFIG_SAVE_ERR", &msg, Some(&path.display().to_string()));
+                    state.log_event(
+                        "error",
+                        "config",
+                        "CONFIG_SAVE_ERR",
+                        &msg,
+                        Some(&path.display().to_string()),
+                    );
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "ok": false, "error": msg })),
+                        Json(json!({
+                            "ok": false,
+                            "error": msg,
+                            "savedToDisk": false,
+                            "configPath": config_path_str,
+                            "dataDir": data_dir_str,
+                        })),
                     );
                 }
+                saved_to_disk = true;
             }
             let summary = format!(
                 "配置已热更新并落盘（enabled={}, dryRun={}, gateway={}）",
@@ -215,18 +323,42 @@ async fn post_config(
             );
             let pub_cfg = next.to_public();
             *state.config.write() = next;
-            state.log_event("info", "config", "CONFIG_SAVED", &summary, None);
+            state.log_event(
+                "info",
+                "config",
+                "CONFIG_SAVED",
+                &summary,
+                config_path_str.as_deref(),
+            );
             (
                 StatusCode::OK,
-                Json(json!({ "ok": true, "config": pub_cfg })),
+                Json(json!({
+                    "ok": true,
+                    "savedToDisk": saved_to_disk,
+                    "config": pub_cfg,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
             )
         }
         Err(e) => {
             let msg = e.to_string();
-            state.log_event("error", "config", "CONFIG_INVALID", "面板配置校验失败", Some(&msg));
+            state.log_event(
+                "error",
+                "config",
+                "CONFIG_INVALID",
+                "面板配置校验失败",
+                Some(&msg),
+            );
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": msg })),
+                Json(json!({
+                    "ok": false,
+                    "error": msg,
+                    "savedToDisk": false,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
             )
         }
     }
@@ -239,6 +371,8 @@ async fn get_personas(State(state): State<Arc<AurabotApiState>>) -> Json<Value> 
         "ok": true,
         "current": current,
         "personas": list,
+        "configPath": state.config_path_str(),
+        "dataDir": state.data_dir_str(),
     }))
 }
 
@@ -259,19 +393,72 @@ async fn post_persona(
     State(state): State<Arc<AurabotApiState>>,
     Json(req): Json<SavePersonaBody>,
 ) -> (StatusCode, Json<Value>) {
+    let config_path_str = state.config_path_str();
+    let data_dir_str = state.data_dir_str();
     match state
         .personas
         .save(&req.id, &req.name, &req.tags, &req.body)
     {
         Ok(doc) => {
+            let mut saved_to_disk = true;
             if req.activate {
-                state.config.write().persona.current = doc.id.clone();
+                let mut next = state.load_disk_base_or_mem();
+                next.persona.current = doc.id.clone();
+                if let Some(ref path) = state.config_path {
+                    if let Err(err) = next.save_to_path(path) {
+                        let msg = format!("激活人设写盘失败: {err}");
+                        state.log_event(
+                            "error",
+                            "persona",
+                            "PERSONA_ACTIVATE_SAVE_ERR",
+                            &msg,
+                            Some(&path.display().to_string()),
+                        );
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "ok": false,
+                                "error": msg,
+                                "savedToDisk": false,
+                                "configPath": config_path_str,
+                                "dataDir": data_dir_str,
+                            })),
+                        );
+                    }
+                } else {
+                    saved_to_disk = false;
+                }
+                *state.config.write() = next;
+                state.log_event(
+                    "info",
+                    "persona",
+                    "PERSONA_ACTIVATED",
+                    &format!("已保存并激活人设: {}", doc.id),
+                    config_path_str.as_deref(),
+                );
             }
-            (StatusCode::OK, Json(json!({ "ok": true, "persona": doc })))
+            let current = state.config.read().persona.current.clone();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "savedToDisk": saved_to_disk,
+                    "persona": doc,
+                    "current": current,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
+            )
         }
         Err(msg) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": msg })),
+            Json(json!({
+                "ok": false,
+                "error": msg,
+                "savedToDisk": false,
+                "configPath": config_path_str,
+                "dataDir": data_dir_str,
+            })),
         ),
     }
 }
@@ -282,6 +469,8 @@ async fn get_groups_policy(State(state): State<Arc<AurabotApiState>>) -> Json<Va
         "ok": true,
         "policy": cfg.group.policy,
         "overrides": cfg.group.overrides,
+        "configPath": state.config_path_str(),
+        "dataDir": state.data_dir_str(),
     }))
 }
 
@@ -295,26 +484,70 @@ struct UpdateGroupPolicyBody {
 async fn post_groups_policy(
     State(state): State<Arc<AurabotApiState>>,
     Json(req): Json<UpdateGroupPolicyBody>,
-) -> Json<Value> {
-    let mut cfg = state.config.write();
+) -> (StatusCode, Json<Value>) {
+    let config_path_str = state.config_path_str();
+    let data_dir_str = state.data_dir_str();
+    let mut next = state.load_disk_base_or_mem();
     if let Some(mut pol) = req.policy {
         pol.normalize();
-        cfg.group.policy = pol;
+        next.group.policy = pol;
     }
     if let Some(mut ovs) = req.overrides {
         for pol in ovs.values_mut() {
             pol.normalize();
         }
-        cfg.group.overrides = ovs;
+        next.group.overrides = ovs;
     }
+    next.normalize();
+
+    let mut saved_to_disk = false;
     if let Some(ref path) = state.config_path {
-        let _ = cfg.save_to_path(path);
+        if let Err(err) = next.save_to_path(path) {
+            let msg = format!("保存群聊策略失败: {err}");
+            state.log_event(
+                "error",
+                "group_policy",
+                "GROUP_POLICY_SAVE_ERR",
+                &msg,
+                Some(&path.display().to_string()),
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": msg,
+                    "savedToDisk": false,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
+            );
+        }
+        saved_to_disk = true;
     }
-    Json(json!({
-        "ok": true,
-        "policy": cfg.group.policy,
-        "overrides": cfg.group.overrides,
-    }))
+
+    let pub_cfg = next.to_public();
+    let policy_out = next.group.policy.clone();
+    let overrides_out = next.group.overrides.clone();
+    *state.config.write() = next;
+    state.log_event(
+        "info",
+        "group_policy",
+        "GROUP_POLICY_SAVED",
+        "群聊策略已更新并落盘",
+        config_path_str.as_deref(),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "savedToDisk": saved_to_disk,
+            "policy": policy_out,
+            "overrides": overrides_out,
+            "config": pub_cfg,
+            "configPath": config_path_str,
+            "dataDir": data_dir_str,
+        })),
+    )
 }
 
 async fn get_title_filter(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
@@ -323,24 +556,68 @@ async fn get_title_filter(State(state): State<Arc<AurabotApiState>>) -> Json<Val
         "ok": true,
         "titleFilter": cfg.title_filter,
         "stats": state.title_filter.stats(),
+        "configPath": state.config_path_str(),
+        "dataDir": state.data_dir_str(),
     }))
 }
 
 async fn post_title_filter(
     State(state): State<Arc<AurabotApiState>>,
     Json(tf): Json<TitleFilterConfig>,
-) -> Json<Value> {
-    let mut cfg = state.config.write();
-    cfg.title_filter = tf;
-    cfg.normalize();
+) -> (StatusCode, Json<Value>) {
+    let config_path_str = state.config_path_str();
+    let data_dir_str = state.data_dir_str();
+    let mut next = state.load_disk_base_or_mem();
+    next.title_filter = tf;
+    next.normalize();
+
+    let mut saved_to_disk = false;
     if let Some(ref path) = state.config_path {
-        let _ = cfg.save_to_path(path);
+        if let Err(err) = next.save_to_path(path) {
+            let msg = format!("保存头衔过滤规则失败: {err}");
+            state.log_event(
+                "error",
+                "title_filter",
+                "TITLE_FILTER_SAVE_ERR",
+                &msg,
+                Some(&path.display().to_string()),
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": msg,
+                    "savedToDisk": false,
+                    "configPath": config_path_str,
+                    "dataDir": data_dir_str,
+                })),
+            );
+        }
+        saved_to_disk = true;
     }
-    Json(json!({
-        "ok": true,
-        "titleFilter": cfg.title_filter,
-        "stats": state.title_filter.stats(),
-    }))
+
+    let pub_cfg = next.to_public();
+    let tf_out = next.title_filter.clone();
+    *state.config.write() = next;
+    state.log_event(
+        "info",
+        "title_filter",
+        "TITLE_FILTER_SAVED",
+        "头衔过滤规则已更新并落盘",
+        config_path_str.as_deref(),
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "savedToDisk": saved_to_disk,
+            "titleFilter": tf_out,
+            "stats": state.title_filter.stats(),
+            "config": pub_cfg,
+            "configPath": config_path_str,
+            "dataDir": data_dir_str,
+        })),
+    )
 }
 
 #[derive(Debug, Deserialize)]

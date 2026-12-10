@@ -354,6 +354,12 @@ impl AurabotRuntimeState {
             .log_file_path()
             .map(|p| p.display().to_string());
 
+        let data_dir_str = self
+            .config_path
+            .parent()
+            .map(|p| p.display().to_string());
+        let config_path_str = self.config_path.display().to_string();
+
         json!({
             "ok": true,
             "engine": AURABOT_RUST_ENGINE_VERSION,
@@ -368,6 +374,8 @@ impl AurabotRuntimeState {
             "config": pub_cfg,
             "titleFilterStats": tf_stats,
             "usage": usage,
+            "configPath": config_path_str,
+            "dataDir": data_dir_str,
             "paths": {
                 "config": self.config_path.to_string_lossy(),
                 "db": self.db_path.to_string_lossy(),

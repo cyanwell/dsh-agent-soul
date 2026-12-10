@@ -2183,7 +2183,8 @@ impl ApiHub {
         });
     }
 
-    /// 保存脱敏 AuraBot 配置补丁（优先 `POST /api/aurabot/rust/api/config`，不可用时平滑回退 `POST /aurabot/api/config`）。
+    /// 保存脱敏 AuraBot 配置补丁（单一权威写盘通道：`POST /api/aurabot/rust/api/config`）。
+    /// 严禁在 Rust 返回 4xx/5xx 写盘或校验失败时静默回退去覆盖 Node；仅当服务端明确返回 `available == false` 时才兼容回退。
     /// 安全铁律：绝不在日志或错误消息中打印 patch 原文。
     pub fn save_aurabot_rust_config(&self, patch: Value) {
         let cfg = Arc::clone(&self.cfg);
@@ -2200,19 +2201,18 @@ impl ApiHub {
             )
             .await;
 
-            let use_fallback = match &primary {
-                Ok(v) => {
-                    v.get("available").and_then(Value::as_bool) == Some(false)
-                        || v.get("ok").and_then(Value::as_bool) == Some(false)
-                }
-                Err(_) => true,
-            };
+            // 仅当 Rust 微内核明确尚未就绪（available == false）时才允许回退到 Node；
+            // 任何 400 校验失败或 500 写盘失败必须原样透传，绝不静默吞错或触发二次写入。
+            let engine_unavailable = matches!(
+                &primary,
+                Ok(v) if v.get("available").and_then(Value::as_bool) == Some(false)
+            );
 
-            let res = if use_fallback {
+            let res = if engine_unavailable {
                 let fb = request_json_lenient::<Value>(
                     &cfg,
                     Method::POST,
-                    "/aurabot/api/config",
+                    "/aurabot/api/save",
                     Some(body),
                     Duration::from_secs(8),
                 )

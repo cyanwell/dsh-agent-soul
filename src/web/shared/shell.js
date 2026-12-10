@@ -1,20 +1,14 @@
 /**
  * AgentSoul v4 Global Unified AppShell (48px Floating Obsidian Glass Topbar)
- * Shared across all workspaces: galaxy, chat, vital, echo, events, settings, etc.
+ * Dual-client aligned with Rust Native Desktop (7 core workspaces + 20-theme switcher + Update + GitHub Feedback).
  */
 
-import { apiGet, createPoller, escapeHtml } from './api.js';
-import { themeEngine } from './theme-engine.js';
+import { apiGet, apiPost, createPoller, escapeHtml, copyText } from './api.js';
+import { themeEngine, classifyThemeGroup } from './theme-engine.js';
 
 export { themeEngine };
 
 const NAV_ITEMS = [
-  {
-    id: 'galaxy',
-    href: '/',
-    label: '星系',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 7.5A9 6 28 1 0 4.6 16.5"/><path d="M4.6 7.5A9 6 -28 1 1 19.4 16.5"/></svg>',
-  },
   {
     id: 'chat',
     href: '/chat',
@@ -22,22 +16,28 @@ const NAV_ITEMS = [
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>',
   },
   {
-    id: 'vital',
-    href: '/vital',
-    label: '体征',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+    id: 'lumen',
+    href: '/lumen',
+    label: '灵境',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.4 5.4L20 10.5l-4.2 3.8 1 5.7L12 17.2 7.2 20l1-5.7L4 10.5l5.6-2.1L12 3Z"/></svg>',
   },
   {
-    id: 'echo',
-    href: '/echo',
-    label: 'ECHO',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><path d="M11 8v6M8 11h6"/></svg>',
+    id: 'committee',
+    href: '/committee',
+    label: '团队',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="9" cy="7" r="3.2"/><path d="M17 21v-2a4 4 0 0 0-3-3.87"/><path d="M14.5 4.2a3.2 3.2 0 0 1 0 6.1"/></svg>',
   },
   {
     id: 'dejavu',
     href: '/dejavu',
-    label: '既视感',
+    label: '认知',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.8"/></svg>',
+  },
+  {
+    id: 'echo',
+    href: '/echo',
+    label: '记忆',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><path d="M11 8v6M8 11h6"/></svg>',
   },
   {
     id: 'events',
@@ -46,30 +46,20 @@ const NAV_ITEMS = [
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
   },
   {
-    id: 'committee',
-    href: '/committee',
-    label: '委员会',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2"/><circle cx="9" cy="7" r="3.2"/><path d="M17 21v-2a4 4 0 0 0-3-3.87"/><path d="M14.5 4.2a3.2 3.2 0 0 1 0 6.1"/></svg>',
-  },
-  {
-    id: 'plugins',
-    href: '/plugins',
-    label: '插件·双核',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l3 3-3 3-3-3 3-3z"/><path d="M2 12l3-3 3 3-3 3-3-3z"/><path d="M22 12l-3-3-3 3 3 3 3-3z"/><path d="M12 22l-3-3 3-3 3 3-3 3z"/><circle cx="12" cy="12" r="2.2"/></svg>',
-  },
-  {
-    id: 'themes',
-    href: '/themes',
-    label: '主题',
-    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.25-1.26-.66-1.72-.4-.46-.64-1.05-.64-1.7 0-1.38 1.12-2.5 2.5-2.5H18a4 4 0 0 0 4-4c0-4.42-4.48-7.58-10-7.58Z"/><circle cx="7.5" cy="10.5" r="1.1"/><circle cx="11.5" cy="7.5" r="1.1"/><circle cx="16" cy="9.5" r="1.1"/></svg>',
-  },
-  {
     id: 'settings',
     href: '/settings',
     label: '设置',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
   },
 ];
+
+const ACTIVE_ALIAS_MAP = {
+  aurabot: 'events',
+  waker: 'events',
+  ask: 'events',
+  cognitive: 'dejavu',
+  team: 'committee',
+};
 
 const BRAND_SVG = `
 <svg class="as-brand-logo" viewBox="0 0 32 32" fill="none" aria-hidden="true">
@@ -88,8 +78,9 @@ const BRAND_SVG = `
   <circle cx="16.2" cy="15.8" r="2.1" fill="#EEF3FF"/>
 </svg>`;
 
-const ICON_PHONE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>';
 const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.25-1.26-.66-1.72-.4-.46-.64-1.05-.64-1.7 0-1.38 1.12-2.5 2.5-2.5H18a4 4 0 0 0 4-4c0-4.42-4.48-7.58-10-7.58Z"/><circle cx="7.5" cy="10.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="11.5" cy="7.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="16" cy="9.5" r="1.1" fill="currentColor" stroke="none"/></svg>';
+const ICON_UPDATE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
+const ICON_FEEDBACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-5 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="15" r="0.8" fill="currentColor"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
 const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
 
@@ -115,7 +106,6 @@ export function toast(msg, level = 'info', durationMs = 3400) {
   item.innerHTML = `<span class="as-dot ${lv}"></span><span>${escapeHtml(msg)}</span>`;
   stack.appendChild(item);
 
-  // Cap stack height
   while (stack.children.length > 5) {
     stack.removeChild(stack.firstChild);
   }
@@ -138,32 +128,9 @@ function applyTheme(themeIdOrPolarity) {
   return cur.colorScheme === 'light' ? 'paper' : 'dark';
 }
 
-function pickPopoverThemes() {
-  const all = themeEngine.list();
-  if (!all.length) return [];
-  const active = themeEngine.getActive();
-  const recent = themeEngine.getRecentThemeIds();
-  const picked = [];
-  const addById = (id) => {
-    if (!id || picked.length >= 4) return;
-    const found = all.find((t) => t.id === id);
-    if (found && !picked.some((p) => p.id === found.id)) picked.push(found);
-  };
-  // Always surface active theme + 星语猫娘 (gemini-starcat) + recent + at least one light theme
-  addById(active.activeThemeId);
-  addById('gemini-starcat');
-  for (const rid of recent) addById(rid);
-  const lightTheme = all.find((t) => t.meta && t.meta.colorScheme === 'light');
-  if (lightTheme) addById(lightTheme.id);
-  for (const t of all) {
-    if (picked.length >= 4) break;
-    addById(t.id);
-  }
-  return picked.slice(0, 4);
-}
-
 const SURFACE_SHORT = {
   glass: '玻璃',
+  'liquid-glass': '液璃',
   'double-rim': '双檐',
   chamfer: '切角',
   paper: '宣纸',
@@ -206,7 +173,8 @@ function resolveVersion() {
     return String(window.__SOUL_VERSION);
   }
   const meta = document.querySelector('meta[name="agentsoul-build"]');
-  return meta ? String(meta.getAttribute('content') || '') : '';
+  const val = meta ? String(meta.getAttribute('content') || '') : '';
+  return val && val !== '0.0.0' ? val : '';
 }
 
 export function initShell({
@@ -231,16 +199,17 @@ export function initShell({
   }
   bindCardSpotlight();
 
-  const existing = document.getElementById('as-topbar');
-  if (existing) existing.remove();
-  const existingPop = document.getElementById('as-theme-popover');
-  if (existingPop) existingPop.remove();
+  for (const oldId of ['as-topbar', 'as-theme-popover', 'as-update-modal', 'as-feedback-modal']) {
+    const el = document.getElementById(oldId);
+    if (el) el.remove();
+  }
 
+  const normalizedActive = ACTIVE_ALIAS_MAP[active] || active;
   const ver = resolveVersion();
   const verHtml = ver ? `<span class="as-ver">v${escapeHtml(ver)}</span>` : '';
 
   const navHtml = NAV_ITEMS.map((item) => {
-    const isAct = active === item.id;
+    const isAct = normalizedActive === item.id;
     return `<a class="as-nav-item${isAct ? ' active' : ''}" href="${item.href}"${
       isAct ? ' aria-current="page"' : ''
     }>${item.icon}<span>${item.label}</span></a>`;
@@ -251,7 +220,7 @@ export function initShell({
   topbar.className = 'as-topbar';
   topbar.innerHTML = `
     <div class="as-topbar-left">
-      <a class="as-brand" href="/" title="${escapeHtml(subtitle || 'AgentSoul v4 控制台')}">
+      <a class="as-brand" href="/chat" title="${escapeHtml(subtitle || 'AgentSoul 控制台')}">
         ${BRAND_SVG}
         <span class="as-brand-text">AgentSoul</span>
       </a>
@@ -260,51 +229,81 @@ export function initShell({
     <nav class="as-nav" aria-label="主工作台导航">${navHtml}</nav>
     <div class="as-topbar-right">
       ${extraRightHtml ? `<div class="as-topbar-extra" id="as-topbar-extra">${extraRightHtml}</div>` : ''}
-      <a id="as-chip-hosts" class="as-chip" href="/vital" title="正在检测宿主连接…">
+      <a id="as-chip-hosts" class="as-chip as-chip-hide-md" href="/vital" title="正在检测宿主连接…">
         <span class="as-dot"></span><span>宿主…</span>
-      </a>
-      <a id="as-chip-kernel" class="as-chip as-chip-hide-sm" href="/vital" title="内核引擎状态">
-        <span>内核…</span>
-      </a>
-      <a id="as-chip-llm" class="as-chip as-chip-hide-md" href="/settings" title="模型接口状态">
-        <span>LLM…</span>
       </a>
       <a id="as-chip-questions" class="as-chip warn as-chip-pulse" href="/events#ask" style="display:none" title="有待回答的人工提问">
         <span class="as-dot warn"></span><span id="as-chip-q-text">0 待答</span>
       </a>
-      <a class="as-icon-btn" href="/pairing" title="手机配对与移动接入" aria-label="手机配对">
-        ${ICON_PHONE}
-      </a>
-      <button type="button" id="as-theme-btn" class="as-icon-btn" title="快捷换装与主题切换" aria-label="快捷换装" aria-haspopup="dialog" aria-expanded="false">
-        ${ICON_PALETTE}
+      <button type="button" id="as-theme-btn" class="as-chip as-theme-pill${active === 'themes' ? ' info' : ''}" title="20 主题快切与主题中心" aria-label="主题快切" aria-haspopup="dialog" aria-expanded="false">
+        <span class="as-pill-ico">${ICON_PALETTE}</span>
+        <span id="as-theme-pill-label" class="as-chip-label-hide-sm">主题</span>
+      </button>
+      <button type="button" id="as-update-btn" class="as-chip as-update-pill" title="检测版本更新" aria-label="版本更新检测">
+        <span class="as-pill-ico">${ICON_UPDATE}</span>
+        <span id="as-update-pill-label" class="as-chip-label-hide-sm">检测更新</span>
+      </button>
+      <button type="button" id="as-feedback-btn" class="as-icon-btn" title="GitHub 反馈 / 提 Issue（自动脱敏）" aria-label="GitHub 反馈">
+        ${ICON_FEEDBACK}
       </button>
     </div>
   `;
 
   document.body.insertBefore(topbar, document.body.firstChild);
 
-  // ── 快捷换装 Popover ────────────────────────────────────────────────────────
+  // ── 1. 20 主题分组快切 Popover ─────────────────────────────────────────────
   const popover = document.createElement('div');
   popover.id = 'as-theme-popover';
-  popover.className = 'as-theme-popover';
+  popover.className = 'as-theme-popover as-theme-popover-wide';
   popover.setAttribute('role', 'dialog');
-  popover.setAttribute('aria-label', '快捷换装');
+  popover.setAttribute('aria-label', '20 主题快切');
   document.body.appendChild(popover);
 
   let popoverOpen = false;
+  let popoverGroup = 'all';
   const themeBtn = document.getElementById('as-theme-btn');
+
+  function updateThemePillLabel() {
+    const lbl = document.getElementById('as-theme-pill-label');
+    const cur = themeEngine.getActive();
+    if (!cur || !cur.theme) return;
+    const shortName = (cur.theme.meta && (cur.theme.meta.shortLabel || cur.theme.meta.name)) || cur.activeThemeId;
+    if (lbl) lbl.textContent = shortName;
+    if (themeBtn) {
+      themeBtn.title = `20 主题快切（当前：${(cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId}）`;
+    }
+  }
 
   function renderPopover() {
     const cur = themeEngine.getActive();
-    const picks = pickPopoverThemes();
+    const all = themeEngine.list();
+    const flagship = all.filter((t) => classifyThemeGroup(t) === 'flagship');
+    const p3rChars = all.filter((t) => classifyThemeGroup(t) === 'p3r-character');
+    const community = all.filter((t) => classifyThemeGroup(t) === 'community');
+
+    const filtered = popoverGroup === 'flagship'
+      ? flagship
+      : popoverGroup === 'p3r'
+        ? p3rChars
+        : popoverGroup === 'community'
+          ? community
+          : all;
+
     const isLight = cur.colorScheme === 'light';
     const isZen = cur.motionMode === 'zen';
     const isReduced = cur.motionMode === 'reduced';
     const badgeTxt = cur.previewing
-      ? `试穿 · ${cur.theme.meta.name}`
-      : cur.theme.meta.name;
+      ? `试穿 · ${(cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId}`
+      : ((cur.theme.meta && cur.theme.meta.name) || cur.activeThemeId);
 
-    const swatchesHtml = picks.map((t) => {
+    const groupTabs = [
+      { id: 'all', label: `全部 (${all.length})` },
+      { id: 'flagship', label: `旗舰 (${flagship.length})` },
+      { id: 'p3r', label: `P3R 角色 (${p3rChars.length})` },
+      ...(community.length ? [{ id: 'community', label: `社区 (${community.length})` }] : []),
+    ];
+
+    const swatchesHtml = filtered.map((t) => {
       const isAct = t.id === cur.activeThemeId;
       const bgVoid = (t.palette && t.palette.surface && t.palette.surface.void) || '#070A12';
       const bgCanv = (t.palette && t.palette.surface && t.palette.surface.canvas) || '#0B101D';
@@ -315,7 +314,7 @@ export function initShell({
       const surfLabel = SURFACE_SHORT[(t.surface && t.surface.style) || 'glass'] || '玻璃';
       const code = (t.meta && t.meta.codeNum) ? `№${t.meta.codeNum}` : '';
       return `
-        <button type="button" class="as-tp-swatch${isAct ? ' active' : ''}" data-tp-theme="${escapeHtml(t.id)}">
+        <button type="button" class="as-tp-swatch${isAct ? ' active' : ''}" data-tp-theme="${escapeHtml(t.id)}" title="${escapeHtml((t.meta && t.meta.subtitle) || t.id)}">
           <div class="as-tp-preview" style="background:radial-gradient(circle at 18% 20%, ${escapeHtml(acc1)}44, transparent 62%),radial-gradient(circle at 86% 24%, ${escapeHtml(acc2)}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(bgVoid)}, ${escapeHtml(bgCanv)});color:${escapeHtml(txtC)}">
             <span class="as-tp-dots">
               <i style="background:${escapeHtml(acc1)}"></i>
@@ -334,10 +333,13 @@ export function initShell({
 
     popover.innerHTML = `
       <div class="as-tp-head">
-        <span class="as-tp-title">✦ 快捷换装</span>
+        <span class="as-tp-title">✦ 主题快切 (${all.length})</span>
         <span class="as-tp-current-badge" title="${escapeHtml(badgeTxt)}">${escapeHtml(badgeTxt)}</span>
       </div>
-      <div class="as-tp-grid">${swatchesHtml}</div>
+      <div class="as-tp-tabs" role="tablist">
+        ${groupTabs.map((g) => `<button type="button" class="as-tp-tab${popoverGroup === g.id ? ' active' : ''}" data-tp-group="${g.id}">${escapeHtml(g.label)}</button>`).join('')}
+      </div>
+      <div class="as-tp-grid as-tp-grid-scroll">${swatchesHtml || '<div class="as-empty" style="grid-column:1/-1;padding:16px">暂无主题</div>'}</div>
       <div class="as-tp-controls">
         <button type="button" class="as-tp-ctrl-btn" data-tp-action="polarity" title="一键切换深色 / 浅色极性">
           <span style="display:inline-flex;width:13px;height:13px">${isLight ? ICON_MOON : ICON_SUN}</span>
@@ -348,7 +350,7 @@ export function initShell({
         </button>
       </div>
       <div class="as-tp-foot">
-        <a class="as-tp-link" href="/themes">打开主题中心 →</a>
+        <a class="as-tp-link" href="/themes">打开 4-Tab 主题中心 →</a>
       </div>
     `;
   }
@@ -369,12 +371,24 @@ export function initShell({
   }
 
   function onPopoverClick(ev) {
+    const tabBtn = ev.target.closest('button[data-tp-group]');
+    if (tabBtn) {
+      popoverGroup = tabBtn.dataset.tpGroup || 'all';
+      renderPopover();
+      return;
+    }
     const swatch = ev.target.closest('button[data-tp-theme]');
     if (swatch) {
       const id = swatch.dataset.tpTheme;
       const found = themeEngine.findTheme(id);
-      themeEngine.applyTheme(id, {}, { persist: true }).then(() => {
-        toast(`已切换至「${(found && found.meta && found.meta.name) || id}」`, 'ok', 2200);
+      themeEngine.applyTheme(id, {}, { persist: true }).then((res) => {
+        const name = (found && found.meta && found.meta.name) || id;
+        toast(
+          res && res.persisted ? `已切换并同步至「${name}」` : `已在本地切换至「${name}」`,
+          res && res.persisted ? 'ok' : 'warn',
+          2200
+        );
+        updateThemePillLabel();
         renderPopover();
       });
       return;
@@ -386,6 +400,7 @@ export function initShell({
         themeEngine.toggleColorScheme().then(() => {
           const cur = themeEngine.getActive();
           toast(`已切至${cur.colorScheme === 'light' ? '浅色' : '暗夜'}主题「${cur.theme.meta.name}」`, 'info', 2000);
+          updateThemePillLabel();
           renderPopover();
         });
       } else if (act === 'zen') {
@@ -399,6 +414,374 @@ export function initShell({
     }
   }
 
+  // ── 2. 更新检测状态胶囊与弹窗（调用 /api/update/check?force=0|1） ──────────
+  const updateState = {
+    last: null,
+    dl: null,
+    checking: false,
+  };
+  const updateBtn = document.getElementById('as-update-btn');
+
+  const updateModal = document.createElement('div');
+  updateModal.id = 'as-update-modal';
+  updateModal.className = 'as-modal-backdrop';
+  updateModal.setAttribute('role', 'dialog');
+  updateModal.setAttribute('aria-modal', 'true');
+  updateModal.setAttribute('aria-label', '版本更新检测');
+  updateModal.innerHTML = `
+    <div class="as-modal" style="width:min(540px,100%)">
+      <div class="as-modal-header">
+        <strong style="font-size:15px">版本更新检测</strong>
+        <button type="button" class="as-icon-btn" data-upd-close aria-label="关闭">✕</button>
+      </div>
+      <div class="as-modal-body" id="as-upd-body">
+        <div class="as-empty">正在读取版本更新状态…</div>
+      </div>
+      <div class="as-modal-footer">
+        <button type="button" class="as-btn as-btn-ghost" id="as-upd-recheck">立即复检</button>
+        <button type="button" class="as-btn as-btn-primary" id="as-upd-download" style="display:none">下载更新包</button>
+        <button type="button" class="as-btn as-btn-ghost" data-upd-close>关闭</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(updateModal);
+
+  function renderUpdateChip() {
+    const lbl = document.getElementById('as-update-pill-label');
+    if (!updateBtn || !lbl) return;
+    const d = updateState.last;
+    if (updateState.checking) {
+      updateBtn.className = 'as-chip as-update-pill info';
+      lbl.textContent = '检测中…';
+      return;
+    }
+    if (!d || d.ok === false) {
+      updateBtn.className = 'as-chip as-update-pill';
+      lbl.textContent = ver ? `v${ver}` : '检测更新';
+      updateBtn.title = (d && d.error) ? `更新检测暂不可用：${d.error}` : '点击检测版本更新';
+      return;
+    }
+    if (d.hasUpdate) {
+      updateBtn.className = 'as-chip as-update-pill warn as-chip-pulse';
+      lbl.textContent = `新版 ${d.latestVersion || ''}`;
+      updateBtn.title = `发现新版本 ${d.latestVersion || ''}（当前 ${d.currentVersion || ver || '—'}），点击查看`;
+    } else {
+      updateBtn.className = 'as-chip as-update-pill ok';
+      lbl.textContent = d.currentVersion ? `v${String(d.currentVersion).replace(/^v/i, '')}` : '已最新';
+      updateBtn.title = `已是最新版本（当前 ${d.currentVersion || ver || '—'}），点击复检`;
+    }
+  }
+
+  function renderUpdateModalBody() {
+    const body = document.getElementById('as-upd-body');
+    const dlBtn = document.getElementById('as-upd-download');
+    if (!body) return;
+    const d = updateState.last;
+    const dl = updateState.dl;
+    if (updateState.checking && !d) {
+      body.innerHTML = '<div class="as-empty">正在连接更新源检查最新版本…</div>';
+      if (dlBtn) dlBtn.style.display = 'none';
+      return;
+    }
+    if (!d || d.ok === false) {
+      body.innerHTML = `<div class="as-empty error"><strong>更新检测失败</strong><div style="font-size:12px">${escapeHtml((d && d.error) || '无法连接本机更新服务')}</div></div>`;
+      if (dlBtn) dlBtn.style.display = 'none';
+      return;
+    }
+    const statusCls = d.hasUpdate ? 'warn' : 'ok';
+    const statusTxt = d.hasUpdate ? `发现新版本 ${d.latestVersion || ''}` : '当前已是最新版本';
+    const notes = d.releaseNotes ? String(d.releaseNotes).slice(0, 900) : '';
+    let dlHtml = '';
+    if (dl && dl.state && dl.state !== 'idle') {
+      const pct = Number.isFinite(dl.percent) ? `${Math.round(dl.percent)}%` : '';
+      dlHtml = `<div class="as-kv"><span class="as-kv-label">下载状态</span><span class="as-kv-value">${escapeHtml(dl.state)} ${escapeHtml(pct)} ${escapeHtml(dl.error || '')}</span></div>`;
+    }
+    body.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+        <span class="as-pill ${statusCls}">${escapeHtml(statusTxt)}</span>
+        <span style="font-size:11.5px;color:var(--text-muted)">来源：${escapeHtml(d.source || d.repo || 'GitHub Releases')}</span>
+      </div>
+      <div class="as-kv"><span class="as-kv-label">当前版本</span><span class="as-kv-value as-mono">${escapeHtml(d.currentVersion || ver || '—')}</span></div>
+      <div class="as-kv"><span class="as-kv-label">最新版本</span><span class="as-kv-value as-mono">${escapeHtml(d.latestVersion || d.currentVersion || '—')}</span></div>
+      <div class="as-kv"><span class="as-kv-label">检测渠道</span><span class="as-kv-value">${escapeHtml(d.channel || 'stable')}${d.cached ? ' · 缓存' : ''}</span></div>
+      ${dlHtml}
+      ${d.releaseUrl ? `<div style="margin-top:10px"><a class="as-btn as-btn-sm as-btn-ghost" href="${escapeHtml(d.releaseUrl)}" target="_blank" rel="noopener">在 GitHub 查看 Release 说明 ↗</a></div>` : ''}
+      ${notes ? `<pre style="margin:10px 0 0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;max-height:200px;overflow:auto;color:var(--text-secondary)">${escapeHtml(notes)}</pre>` : ''}
+    `;
+    if (dlBtn) {
+      dlBtn.style.display = d.hasUpdate ? 'inline-flex' : 'none';
+    }
+  }
+
+  async function checkUpdates(force = false) {
+    updateState.checking = true;
+    renderUpdateChip();
+    if (updateModal.classList.contains('open')) renderUpdateModalBody();
+    try {
+      const [res, dl] = await Promise.all([
+        apiGet(`/api/update/check?force=${force ? '1' : '0'}`, { timeoutMs: 12000 }),
+        apiGet('/api/update/download-status', { timeoutMs: 4000 }).catch(() => null),
+      ]);
+      updateState.last = res;
+      if (dl && dl.ok !== false) updateState.dl = dl;
+      if (force) {
+        if (res && res.ok !== false) {
+          toast(res.hasUpdate ? `发现新版本 ${res.latestVersion || ''}` : '当前已是最新版本', res.hasUpdate ? 'warn' : 'ok');
+        } else {
+          toast((res && res.error) || '更新检测失败', 'bad');
+        }
+      }
+    } catch (err) {
+      updateState.last = { ok: false, error: err.message || String(err) };
+    } finally {
+      updateState.checking = false;
+      renderUpdateChip();
+      if (updateModal.classList.contains('open')) renderUpdateModalBody();
+    }
+  }
+
+  function openUpdateModal() {
+    setPopoverOpen(false);
+    updateModal.classList.add('open');
+    renderUpdateModalBody();
+    if (!updateState.last) checkUpdates(false);
+  }
+  function closeUpdateModal() {
+    updateModal.classList.remove('open');
+  }
+
+  if (updateBtn) updateBtn.addEventListener('click', openUpdateModal);
+  updateModal.addEventListener('click', (e) => {
+    if (e.target === updateModal || e.target.closest('[data-upd-close]')) closeUpdateModal();
+  });
+  const updRecheckBtn = document.getElementById('as-upd-recheck');
+  if (updRecheckBtn) updRecheckBtn.addEventListener('click', () => checkUpdates(true));
+  const updDownloadBtn = document.getElementById('as-upd-download');
+  if (updDownloadBtn) {
+    updDownloadBtn.addEventListener('click', async () => {
+      updDownloadBtn.disabled = true;
+      updDownloadBtn.textContent = '启动下载中…';
+      try {
+        const res = await apiPost('/api/update/download', {
+          version: updateState.last && updateState.last.latestVersion,
+          assetKind: 'auto',
+        }, { timeoutMs: 15000 });
+        if (res && res.ok !== false) {
+          toast('已启动更新包后台下载与 SHA-256 校验', 'ok');
+          const dl = await apiGet('/api/update/download-status', { timeoutMs: 4000 }).catch(() => null);
+          if (dl) updateState.dl = dl;
+          renderUpdateModalBody();
+        } else {
+          toast((res && res.error) || '启动下载失败', 'bad');
+        }
+      } finally {
+        updDownloadBtn.disabled = false;
+        updDownloadBtn.textContent = '下载更新包';
+      }
+    });
+  }
+
+  // ── 3. GitHub 统一脱敏反馈弹窗（GET /api/github/status + POST /api/github/issue） ──
+  const fbBtn = document.getElementById('as-feedback-btn');
+  const fbModal = document.createElement('div');
+  fbModal.id = 'as-feedback-modal';
+  fbModal.className = 'as-modal-backdrop';
+  fbModal.setAttribute('role', 'dialog');
+  fbModal.setAttribute('aria-modal', 'true');
+  fbModal.setAttribute('aria-label', 'GitHub 反馈与提 Issue');
+  fbModal.innerHTML = `
+    <div class="as-modal" style="width:min(620px,100%)">
+      <div class="as-modal-header">
+        <div style="display:flex;align-items:center;gap:8px">
+          <strong style="font-size:15px">GitHub 反馈 / 提 Issue</strong>
+          <span class="as-pill info" id="as-fb-gh-pill">探测 gh CLI…</span>
+        </div>
+        <button type="button" class="as-icon-btn" data-fb-close aria-label="关闭">✕</button>
+      </div>
+      <div class="as-modal-body" style="display:flex;flex-direction:column;gap:12px">
+        <div id="as-fb-gh-note" style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+          所有提交内容与系统诊断包均经过服务端双重 privacy-guard 脱敏（自动抹除路径用户名、Token 与凭据）。
+        </div>
+        <div style="display:grid;grid-template-columns:150px minmax(0,1fr);gap:10px">
+          <div class="as-field">
+            <label class="as-label" for="as-fb-cat">反馈类别</label>
+            <select id="as-fb-cat" class="as-select">
+              <option value="bug">缺陷反馈 (Bug)</option>
+              <option value="feature">功能建议 (Feature)</option>
+              <option value="theme">主题与视觉 (Theme)</option>
+              <option value="question">使用咨询 (Question)</option>
+            </select>
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="as-fb-title">标题（1–160 字）</label>
+            <input id="as-fb-title" class="as-input" type="text" maxlength="160" placeholder="一句话概括遇到的问题或建议">
+          </div>
+        </div>
+        <div class="as-field">
+          <label class="as-label" for="as-fb-body">详细描述（支持 Markdown，禁止粘贴真实 API Key / Cookie）</label>
+          <textarea id="as-fb-body" class="as-textarea" rows="5" placeholder="复现步骤、预期行为、实际现象…"></textarea>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+            <input type="checkbox" id="as-fb-diag" checked>
+            附带已脱敏系统诊断摘要
+          </label>
+          <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="as-fb-preview-diag">预览脱敏诊断包</button>
+        </div>
+        <pre id="as-fb-diag-box" style="display:none;margin:0;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;max-height:160px;overflow:auto;color:var(--text-secondary)"></pre>
+        <div id="as-fb-result" style="display:none;padding:10px 12px;border-radius:10px;font-size:12.5px;line-height:1.55"></div>
+      </div>
+      <div class="as-modal-footer">
+        <button type="button" class="as-btn as-btn-ghost" data-fb-close>关闭</button>
+        <button type="button" class="as-btn as-btn-primary" id="as-fb-submit">脱敏校验并提交</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(fbModal);
+
+  async function refreshGhStatusInModal() {
+    const pill = document.getElementById('as-fb-gh-pill');
+    const note = document.getElementById('as-fb-gh-note');
+    if (!pill || !note) return;
+    pill.className = 'as-pill info';
+    pill.textContent = '探测中…';
+    const st = await apiGet('/api/github/status', { timeoutMs: 8000 });
+    if (!st || st.ok === false) {
+      pill.className = 'as-pill warn';
+      pill.textContent = 'Web 预填模式';
+      note.textContent = '未能探测本机 gh CLI，提交时将自动脱敏并生成 GitHub Web 预填链接。';
+      return;
+    }
+    if (st.installed && st.authenticated) {
+      pill.className = 'as-pill ok';
+      pill.textContent = `gh 已登录 · ${st.account || 'OK'}`;
+      note.textContent = `目标仓库 ${st.repo || ''} · 将通过本机 gh CLI 直提 Issue（提交前自动执行双重隐私脱敏）。`;
+    } else if (st.installed) {
+      pill.className = 'as-pill warn';
+      pill.textContent = 'gh 未登录 · 降级 Web 预填';
+      note.textContent = '已检测到 GitHub CLI，但尚未 OAuth 登录；提交时将自动脱敏并生成浏览器预填链接（也可在设置页一键登录）。';
+    } else {
+      pill.className = 'as-pill info';
+      pill.textContent = '未装 gh · 降级 Web 预填';
+      note.textContent = '未安装 GitHub CLI，提交时将严格脱敏并生成一键打开的 GitHub Issue 预填链接。';
+    }
+  }
+
+  function openFeedbackModal() {
+    setPopoverOpen(false);
+    fbModal.classList.add('open');
+    const resBox = document.getElementById('as-fb-result');
+    if (resBox) resBox.style.display = 'none';
+    refreshGhStatusInModal();
+  }
+  function closeFeedbackModal() {
+    fbModal.classList.remove('open');
+  }
+
+  if (fbBtn) fbBtn.addEventListener('click', openFeedbackModal);
+  fbModal.addEventListener('click', (e) => {
+    if (e.target === fbModal || e.target.closest('[data-fb-close]')) closeFeedbackModal();
+  });
+
+  const fbPreviewBtn = document.getElementById('as-fb-preview-diag');
+  if (fbPreviewBtn) {
+    fbPreviewBtn.addEventListener('click', async () => {
+      const box = document.getElementById('as-fb-diag-box');
+      if (!box) return;
+      fbPreviewBtn.disabled = true;
+      try {
+        const res = await apiPost('/api/github/diagnostics', {}, { timeoutMs: 8000 });
+        box.style.display = 'block';
+        if (res && res.ok !== false && res.markdown) {
+          box.textContent = res.markdown;
+        } else {
+          box.textContent = (res && res.error) || '获取诊断包失败';
+        }
+      } finally {
+        fbPreviewBtn.disabled = false;
+      }
+    });
+  }
+
+  const fbSubmitBtn = document.getElementById('as-fb-submit');
+  if (fbSubmitBtn) {
+    fbSubmitBtn.addEventListener('click', async () => {
+      const titleEl = document.getElementById('as-fb-title');
+      const bodyEl = document.getElementById('as-fb-body');
+      const catEl = document.getElementById('as-fb-cat');
+      const diagEl = document.getElementById('as-fb-diag');
+      const resBox = document.getElementById('as-fb-result');
+      const issueTitle = String((titleEl && titleEl.value) || '').trim();
+      const issueBody = String((bodyEl && bodyEl.value) || '').trim();
+      if (!issueTitle) {
+        toast('请填写反馈标题', 'warn');
+        if (titleEl) titleEl.focus();
+        return;
+      }
+      fbSubmitBtn.disabled = true;
+      fbSubmitBtn.textContent = '脱敏提交中…';
+      try {
+        const res = await apiPost('/api/github/issue', {
+          category: (catEl && catEl.value) || 'bug',
+          title: issueTitle,
+          body: issueBody,
+          includeDiagnostics: Boolean(diagEl && diagEl.checked),
+        }, { timeoutMs: 25000 });
+
+        if (!res || res.ok === false) {
+          const errMsg = (res && res.error) || '提交失败';
+          if (resBox) {
+            resBox.style.display = 'block';
+            resBox.style.background = 'var(--status-bad-bg)';
+            resBox.style.border = '1px solid var(--status-bad-border)';
+            resBox.style.color = 'var(--status-bad)';
+            resBox.textContent = `提交未通过：${errMsg}`;
+          }
+          toast(errMsg, 'bad');
+          return;
+        }
+
+        if (resBox) {
+          resBox.style.display = 'block';
+          resBox.style.background = 'var(--status-ok-bg)';
+          resBox.style.border = '1px solid var(--status-ok-border)';
+          resBox.style.color = 'var(--text-primary)';
+          const blockedTip = res.blockedSecretsCount > 0
+            ? `（已自动脱敏拦截 ${res.blockedSecretsCount} 处敏感信息）`
+            : '（隐私门禁复检零泄露）';
+          if (res.mode === 'gh-cli' && res.issueUrl) {
+            resBox.innerHTML = `
+              <div><strong>✓ Issue 已直提成功</strong> ${escapeHtml(blockedTip)}</div>
+              <div style="margin-top:6px"><a class="as-btn as-btn-sm as-btn-primary" href="${escapeHtml(res.issueUrl)}" target="_blank" rel="noopener">查看已创建的 Issue ↗</a></div>
+            `;
+            toast('GitHub Issue 已成功创建', 'ok');
+          } else {
+            resBox.innerHTML = `
+              <div><strong>✓ 已生成脱敏 Web 预填链接</strong> ${escapeHtml(blockedTip)}</div>
+              <div style="font-size:11.5px;color:var(--text-secondary);margin-top:4px">${escapeHtml(res.hint || '')}</div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+                ${res.prefillUrl ? `<a class="as-btn as-btn-sm as-btn-primary" href="${escapeHtml(res.prefillUrl)}" target="_blank" rel="noopener">在浏览器打开预填 Issue ↗</a>` : ''}
+                ${res.markdown ? '<button type="button" class="as-btn as-btn-sm as-btn-ghost" id="as-fb-copy-md">复制脱敏正文</button>' : ''}
+              </div>
+            `;
+            const copyBtn = document.getElementById('as-fb-copy-md');
+            if (copyBtn && res.markdown) {
+              copyBtn.addEventListener('click', async () => {
+                await copyText(res.markdown);
+                toast('已复制脱敏后的 Markdown 正文', 'ok');
+              });
+            }
+            toast('已生成脱敏 GitHub 反馈预填链接', 'ok');
+          }
+        }
+      } finally {
+        fbSubmitBtn.disabled = false;
+        fbSubmitBtn.textContent = '脱敏校验并提交';
+      }
+    });
+  }
+
+  // ── 4. 全局事件与生命状态轮询 ───────────────────────────────────────────────
   function onDocPointerDown(ev) {
     if (!popoverOpen) return;
     if (popover.contains(ev.target) || (themeBtn && themeBtn.contains(ev.target))) return;
@@ -406,16 +789,15 @@ export function initShell({
   }
 
   function onDocKeyDown(ev) {
-    if (ev.key === 'Escape' && popoverOpen) {
-      setPopoverOpen(false);
+    if (ev.key === 'Escape') {
+      if (fbModal.classList.contains('open')) closeFeedbackModal();
+      else if (updateModal.classList.contains('open')) closeUpdateModal();
+      else if (popoverOpen) setPopoverOpen(false);
     }
   }
 
   function onThemeChanged() {
-    if (themeBtn) {
-      const cur = themeEngine.getActive();
-      themeBtn.title = `快捷换装（当前：${cur.theme.meta.name}）`;
-    }
+    updateThemePillLabel();
     if (popoverOpen) renderPopover();
   }
 
@@ -427,11 +809,10 @@ export function initShell({
   themeEngine.init().then(() => onThemeChanged()).catch(() => {});
 
   function renderTelemetry(health, vitals) {
-    // 1) 多宿主连接胶囊（真实故障率感知，绝不假绿）
     const hostChip = document.getElementById('as-chip-hosts');
     if (hostChip) {
       if (!health || health.ok === false) {
-        hostChip.className = 'as-chip bad';
+        hostChip.className = 'as-chip as-chip-hide-md bad';
         hostChip.innerHTML = '<span class="as-dot bad"></span><span>离线</span>';
         hostChip.title = `核心接口不可达：${(health && health.error) || '未知错误'}`;
       } else {
@@ -450,16 +831,16 @@ export function initShell({
           tipLines.push(`${h.host || h.id || 'host'}${sid}${rateTxt}`);
         }
         if (count === 0) {
-          hostChip.className = 'as-chip';
+          hostChip.className = 'as-chip as-chip-hide-md';
           hostChip.innerHTML = '<span class="as-dot"></span><span>0 宿主</span>';
-          hostChip.title = '当前无宿主连入 /control 控制通道（仅检测到本机客户端安装不计入已连接宿主）';
+          hostChip.title = '当前无宿主连入 /control 控制通道';
         } else if (maxFailRate > 0.2) {
           const cls = maxFailRate > 0.5 ? 'bad' : 'warn';
-          hostChip.className = `as-chip ${cls}`;
+          hostChip.className = `as-chip as-chip-hide-md ${cls}`;
           hostChip.innerHTML = `<span class="as-dot ${cls}"></span><span>${count} 宿主 · 异常</span>`;
           hostChip.title = `宿主调用故障率偏高：\n${tipLines.join('\n')}`;
         } else {
-          hostChip.className = 'as-chip ok';
+          hostChip.className = 'as-chip as-chip-hide-md ok';
           hostChip.innerHTML = `<span class="as-dot ok pulse"></span><span>${count} 宿主</span>`;
           const lastSid = ctrl.lastState && ctrl.lastState.sessionId
             ? `\n最近会话：${ctrl.lastState.sessionId}`
@@ -469,59 +850,6 @@ export function initShell({
       }
     }
 
-    // 2) Rust 内核徽章
-    const kernelChip = document.getElementById('as-chip-kernel');
-    if (kernelChip) {
-      const k = (health && health.kernel) || null;
-      const rustReady = Boolean((k && k.ready) || (vitals && vitals.kernelReady));
-      const rss =
-        (vitals && Number.isFinite(vitals.kernelRssMB) ? vitals.kernelRssMB : null) ??
-        (k && Number.isFinite(k.rssMb) ? k.rssMb : null);
-      const nodeMem = vitals && Number.isFinite(vitals.memMB) ? vitals.memMB : null;
-
-      if (rustReady) {
-        kernelChip.className = 'as-chip as-chip-hide-sm ok';
-        kernelChip.textContent = rss != null ? `⚡ Rust · ${Math.round(rss)}MB` : '⚡ Rust';
-        kernelChip.title = `Rust 原生内核就绪${rss != null ? ` · RSS ${rss} MB` : ''}${nodeMem != null ? ` · Node ${nodeMem} MB` : ''}`;
-      } else {
-        kernelChip.className = 'as-chip as-chip-hide-sm';
-        kernelChip.textContent = nodeMem != null ? `JS · ${nodeMem}MB` : 'JS';
-        kernelChip.title = `纯 JS 回退引擎运行中${nodeMem != null ? ` · Node RSS ${nodeMem} MB` : ''}`;
-      }
-    }
-
-    // 3) LLM 胶囊
-    const llmChip = document.getElementById('as-chip-llm');
-    if (llmChip && health && health.ok !== false) {
-      const provider = String(health.provider || '').toLowerCase();
-      const baseUrl = String(health.baseUrl || '').toLowerCase();
-      const isLocalFree =
-        provider === 'ollama' ||
-        baseUrl.includes('127.0.0.1:11434') ||
-        baseUrl.includes('localhost:11434');
-
-      if (health.llmUsable === true) {
-        llmChip.className = 'as-chip as-chip-hide-md ok';
-        llmChip.textContent = isLocalFree ? '免Key本地' : 'LLM 可用';
-        llmChip.title = `模型：${health.model || '未指定'} · 协议：${health.protocol || '—'}`;
-      } else if (health.llmReady) {
-        llmChip.className = 'as-chip as-chip-hide-md bad';
-        llmChip.textContent = 'LLM 异常';
-        llmChip.title = health.llmLastError
-          ? `最近调用失败：${health.llmLastError}`
-          : '模型已配置但最近调用失败';
-      } else if (isLocalFree) {
-        llmChip.className = 'as-chip as-chip-hide-md info';
-        llmChip.textContent = '免Key本地';
-        llmChip.title = `本地模型通道：${health.model || provider}`;
-      } else {
-        llmChip.className = 'as-chip as-chip-hide-md';
-        llmChip.textContent = '未配置';
-        llmChip.title = '尚未配置 LLM API Key（点击前往设置）';
-      }
-    }
-
-    // 4) 待答提问气泡徽章
     const qChip = document.getElementById('as-chip-questions');
     const qText = document.getElementById('as-chip-q-text');
     if (qChip && qText && vitals && vitals.ok !== false) {
@@ -547,40 +875,8 @@ export function initShell({
   const poller = createPoller(refreshStatus, 12000, { immediate: true, pauseOnHidden: true });
   poller.start();
 
-  // 插件扩展页静默探测：插件未安装/未启用时自动隐藏对应顶栏入口，绝不阻塞主导航启动。
-  function probePluginNav(href, probeUrl, navId) {
-    const link = topbar.querySelector(`.as-nav-item[href="${href}"]`);
-    if (!link) return;
-    let settled = false;
-    let timer = null;
-    const hide = () => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (active !== navId) link.style.display = 'none';
-    };
-    try {
-      timer = setTimeout(hide, 2000);
-      fetch(probeUrl, {
-        method: 'GET',
-        credentials: 'same-origin',
-        headers: { accept: 'application/json' },
-      })
-        .then((res) => {
-          if (!res || !res.ok) {
-            hide();
-            return;
-          }
-          settled = true;
-          if (timer) clearTimeout(timer);
-        })
-        .catch(() => hide());
-    } catch {
-      hide();
-    }
-  }
-  probePluginNav('/dejavu', '/api/p/dejavu/status', 'dejavu');
-  probePluginNav('/committee', '/api/p/agent-committee/overview', 'committee');
+  // 静默缓存态更新检测（不阻塞首屏）
+  setTimeout(() => { checkUpdates(false); }, 1200);
 
   function setStageBadge(htmlOrText, opts = {}) {
     let slot = document.getElementById('as-topbar-extra');
@@ -602,17 +898,23 @@ export function initShell({
   function destroy() {
     poller.stop();
     if (themeBtn) themeBtn.removeEventListener('click', onThemeBtnClick);
+    if (updateBtn) updateBtn.removeEventListener('click', openUpdateModal);
+    if (fbBtn) fbBtn.removeEventListener('click', openFeedbackModal);
     popover.removeEventListener('click', onPopoverClick);
     document.removeEventListener('pointerdown', onDocPointerDown);
     document.removeEventListener('keydown', onDocKeyDown);
     window.removeEventListener('as-theme-change', onThemeChanged);
     popover.remove();
+    updateModal.remove();
+    fbModal.remove();
   }
 
   const shellApi = {
     toast,
     setStageBadge,
     refreshStatus,
+    openFeedbackModal,
+    openUpdateModal,
     setTheme: applyTheme,
     getTheme: () => (document.documentElement.getAttribute('data-color-scheme') === 'light' || document.documentElement.getAttribute('data-theme') === 'paper' ? 'paper' : 'dark'),
     themeEngine,

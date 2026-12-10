@@ -342,6 +342,8 @@ pub struct AurabotRustStatus {
     pub usage: AurabotUsageSummaryView,
     pub recent_error_count: usize,
     pub log_file: Option<String>,
+    pub config_path: Option<String>,
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1506,6 +1508,11 @@ pub struct AurabotStudioState {
     pub sim_busy: bool,
     pub sim_result: Option<AurabotSimulateResult>,
 
+    // 单一真相源落盘路径与最近写盘遥测
+    pub config_path: Option<String>,
+    pub data_dir: Option<String>,
+    pub last_save_error: Option<String>,
+
     // 备份、乐观写锁与忙态提示（彻底防止旧轮询回包把总开关/草稿弹回）
     pub busy: bool,
     pub saving: bool,
@@ -1607,6 +1614,8 @@ impl Default for AurabotStudioState {
                 usage: AurabotUsageSummaryView::default(),
                 recent_error_count: 0,
                 log_file: None,
+                config_path: None,
+                data_dir: None,
             },
             saved_config: default_cfg.clone(),
             draft_config: default_cfg,
@@ -1649,6 +1658,9 @@ impl Default for AurabotStudioState {
             sim_sample_reply: "</p>\n挺有意思的呀<system-reminder>内部提示不可外泄</system-reminder>\n内部备忘\n【目的】维持简洁".to_string(),
             sim_busy: false,
             sim_result: None,
+            config_path: None,
+            data_dir: None,
+            last_save_error: None,
             busy: false,
             saving: false,
             pending_save_ops: 0,
@@ -1717,11 +1729,52 @@ impl AurabotStudioState {
                 .unwrap_or(false)
     }
 
-    /// 任一引擎确认保存落盘成功时提交基线，并保留 1.8s 防旧轮询保护窗。
+    /// 记录并刷新后端返回的单一真相配置文件路径与数据目录。
+    pub fn update_truth_paths(&mut self, config_path: Option<String>, data_dir: Option<String>) {
+        if let Some(p) = config_path {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                self.config_path = Some(trimmed.to_string());
+                self.status.config_path = Some(trimmed.to_string());
+            }
+        }
+        if let Some(d) = data_dir {
+            let trimmed = d.trim();
+            if !trimmed.is_empty() {
+                self.data_dir = Some(trimmed.to_string());
+                self.status.data_dir = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    /// 格式化最近一次真实落盘时间（零外部时间依赖，清晰透明）。
+    pub fn last_saved_label(&self) -> String {
+        if let Some(ref err) = self.last_save_error {
+            return format!("最近写盘失败: {err}");
+        }
+        match self.last_save_succeeded_at {
+            Some(at) => {
+                let secs = at.elapsed().as_secs();
+                if secs < 5 {
+                    "已落盘（刚刚）".to_string()
+                } else if secs < 60 {
+                    format!("已落盘（{secs} 秒前）")
+                } else if secs < 3600 {
+                    format!("已落盘（{} 分钟前）", secs / 60)
+                } else {
+                    format!("已落盘（{} 小时前）", secs / 3600)
+                }
+            }
+            None => "当前会话尚未写盘".to_string(),
+        }
+    }
+
+    /// 唯一权威写盘通道确认落盘成功时提交基线，并保留 1.8s 防旧轮询保护窗。
     pub fn commit_saved_config(&mut self, cfg_opt: Option<AurabotPublicConfigView>) {
         self.saving = false;
         self.pending_save_ops = self.pending_save_ops.saturating_sub(1);
         self.dirty = false;
+        self.last_save_error = None;
         self.last_save_succeeded_at = Some(Instant::now());
         self.save_lock_until = Some(Instant::now() + Duration::from_millis(1800));
 
@@ -1752,30 +1805,16 @@ impl AurabotStudioState {
         }
     }
 
-    /// 记录一次保存通道失败；仅当所有并发行通道均结束且最近未成功时才释放保存态并提示失败。
+    /// 单一权威写盘通道失败时立即显性报错并保留 `dirty = true`，绝不静默吞错或伪装成功。
     pub fn finish_failed_save(&mut self) -> bool {
-        self.pending_save_ops = self.pending_save_ops.saturating_sub(1);
-        let recently_saved = self
-            .last_save_succeeded_at
-            .map(|t| t.elapsed() < Duration::from_secs(3))
-            .unwrap_or(false);
-        if recently_saved {
-            // 另一引擎已经成功落盘，静默忽略次级通道失败，严禁回滚！
-            if self.pending_save_ops == 0 {
-                self.saving = false;
-            }
-            return false;
-        }
-        if self.pending_save_ops == 0 {
-            self.saving = false;
-            self.save_lock_until = None;
-            self.optimistic_enabled = None;
-            self.optimistic_dry_run = None;
-            self.optimistic_debug = None;
-            true
-        } else {
-            false
-        }
+        self.pending_save_ops = 0;
+        self.saving = false;
+        self.save_lock_until = None;
+        self.optimistic_enabled = None;
+        self.optimistic_dry_run = None;
+        self.optimistic_debug = None;
+        self.dirty = true;
+        true
     }
 
     fn sync_nested_aliases(&self, cfg: &mut AurabotPublicConfigView) {

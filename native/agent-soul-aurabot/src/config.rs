@@ -1065,17 +1065,88 @@ impl AurabotConfig {
         Ok(cfg)
     }
 
-    /// 原子落盘 `config.json`。
+    /// 原子落盘 `config.json`：
+    /// - 唯一临时文件名（`<name>.<pid>.<nanos>.<seq>.tmp`），杜绝并发写同一个 `.tmp`；
+    /// - 写入后 `sync_all()`；
+    /// - Windows 短暂文件锁退避重试 `rename`（最多 5 次、20ms 递增退避）；
+    /// - 落盘后立即回读验证 JSON 完整可解析，确保零半截写、零假成功。
     pub fn save_to_path(&self, path: &Path) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let normalized = self.clone().normalized();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
+
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp_name = format!("{file_name}.{pid}.{nanos}.{seq}.tmp");
+        let tmp = match path.parent() {
+            Some(parent) => parent.join(tmp_name),
+            None => Path::new(&tmp_name).to_path_buf(),
+        };
+
         let body = serde_json::to_string_pretty(&normalized)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-        fs::write(&tmp, format!("{body}\n"))?;
-        fs::rename(&tmp, path)?;
+        let bytes = format!("{body}\n");
+
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(bytes.as_bytes())?;
+            let _ = f.sync_all();
+        }
+
+        let mut last_err: Option<std::io::Error> = None;
+        let max_attempts = 5u32;
+        for attempt in 1..=max_attempts {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let retryable = matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::AlreadyExists
+                    ) || matches!(err.raw_os_error(), Some(5 | 32 | 33 | 183));
+                    last_err = Some(err);
+                    if retryable && attempt < max_attempts {
+                        std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+
+        // 写后立即回读验证磁盘 JSON 完整可解析
+        let verify_raw = fs::read_to_string(path)?;
+        let verify_clean = verify_raw.trim_start_matches('\u{FEFF}');
+        let _: Value = serde_json::from_str(verify_clean).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("落盘后回读 JSON 校验失败: {e}"),
+            )
+        })?;
         Ok(())
     }
 

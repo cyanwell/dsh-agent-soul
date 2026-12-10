@@ -89,6 +89,19 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
   let bridge = null
   const getConfig = () => cfg
   const secrets = () => { for (const k of ['webuiPassword', 'httpToken', 'wsToken']) registerSecret(cfg.snowluma[k]); registerSecret(cfg.imageGen.apiKey); registerSecret(cfg.bridge.token) }
+  const reloadConfigFromDisk = () => {
+    const before = cfg
+    cfg = configDeps.load()
+    if (before.botQQ !== cfg.botQQ) {
+      wrongAccount = ''
+      if (startOneBot && onebotState === 'connected') onebot.restart()
+    }
+    if (!cloneMode) secrets()
+    if (bridge && before.bridge.dshTools !== cfg.bridge.dshTools) bridge.refresh()
+    if (mods && (JSON.stringify(before.modules) !== JSON.stringify(cfg.modules) || before.safeMode !== cfg.safeMode)) mods.sync().catch(() => {})
+    mods?.emit('config', cfg, before)
+    return cfg
+  }
   const setConfig = (next) => {
     const before = cfg
     cfg = configDeps.save(next)
@@ -537,11 +550,13 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
 
   route('/save', async (req) => {
     const body = await readBody(req)
-    const before = cfg
+    // 合并前先读最新磁盘配置，防止 Rust 侧刚落盘的字段被 Node 内存旧副本冲回
+    const latestDisk = configDeps.load()
+    const before = latestDisk
     // 控制台密码不能只改配置（SnowLuma 那边还是旧的）：拿出来单独去 SnowLuma 改
     const newPw = typeof body?.snowluma?.webuiPassword === 'string' ? body.snowluma.webuiPassword : ''
     if (body?.snowluma) delete body.snowluma.webuiPassword
-    setConfig(configDeps.mergeFromPanel(cfg, body))
+    setConfig(configDeps.mergeFromPanel(latestDisk, body))
     let pw = null
     if (newPw && newPw !== before.snowluma.webuiPassword) pw = await snowluma.setPassword(newPw)
     const changedConn = before.gateway !== cfg.gateway || ['httpUrl', 'wsUrl', 'httpToken', 'wsToken', 'dir'].some((k) => before.snowluma[k] !== cfg.snowluma[k])
@@ -910,7 +925,7 @@ export function apply(ctx, options, getPackageMetadataImpl = getPackageMetadata)
   log.info(`Aurabot v${VERSION} 已加载｜总开关 ${cfg.enabled ? '开' : '关'}｜试运行 ${cfg.dryRun ? '开' : '关'}｜工作区 ${workspaceDirOf(cfg)}`)
 
   return {
-    hub, onebot, snowluma, getConfig, setConfig, receiveCoreIngressEvent, logger, modules: mods, bridge, ready: booted,
+    hub, onebot, snowluma, getConfig, setConfig, reloadConfigFromDisk, receiveCoreIngressEvent, logger, modules: mods, bridge, ready: booted,
     get stickers() { return use('stickers') },
     get qzone() { return use('diary') },
     get mood() { return use('mood') },

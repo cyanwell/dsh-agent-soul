@@ -104,7 +104,7 @@ import { handleAurabotStatus, aurabotView } from './adapters/aurabot-http.mjs';
 //   src/aurabot/ 是它的完整源码副本（85 文件 / 1363KB），一行没改；
 //   适配层把 cordis 的 ctx 换成我们的（9 个能力），57 个 route 就全注册了。
 import { mountAurabot, handleAurabotApi, handleAurabotStatic, formatAurabotStatus } from './aurabot/adapter/mount.mjs';
-import { createKernelClient } from './native/kernel-client.mjs';
+import { createKernelClient, resolveAurabotDataDir } from './native/kernel-client.mjs';
 import { createDshTurboController } from './native/dsh-turbo.mjs';
 import { isDshTurboPath, handleDshTurboApi } from './native/dsh-turbo-http.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './web/avatars.mjs';
@@ -212,6 +212,10 @@ try {
 } catch (error) {
   console.error('  首启种子失败：' + String((error && error.message) || error));
 }
+// ★ 单一真相源目录：在 Rust Kernel 启动与 Node AuraBot 挂载之前就锁定唯一规范目录并写入环境变量，
+//   彻底消除 Rust 读 `<dataDir>/aurabot` 而 Node 写 `~/.dsh/plugins-data/aurabot` 导致的重启回档！
+const canonicalAurabotDir = resolveAurabotDataDir(config.dataDir);
+process.env.AURABOT_DATA_DIR = canonicalAurabotDir;
 const store = new SessionStore(config.dataDir);
 const kernel = createKernelClient({
   appRoot: config.appRoot || ROOT,
@@ -1494,6 +1498,86 @@ const cognitiveHub = createCognitiveHub({
 globalThis.__teamHub = teamHub;
 globalThis.__cognitiveHub = cognitiveHub;
 
+let aurabotReloadConfigFromDisk = null;
+
+function reloadNodeAurabotConfigFromDisk() {
+  if (typeof aurabotReloadConfigFromDisk === 'function') {
+    try { aurabotReloadConfigFromDisk(); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 打通 aurabotqq 与 aurabot 单一真相源：仅同步非密钥端点（onebot.httpUrl / wsUrl，以及 snowluma 留空端点与 botQq），
+ * 严守零明文密钥铁律（绝不传 token，绝不写明文凭据到 AgentSoul 根 config.json）。
+ */
+async function syncAurabotConfigForQqConnect({ httpUrl = '', wsUrl = '', botQq = '' } = {}) {
+  const cleanHttp = String(httpUrl || '').trim();
+  const cleanWs = String(wsUrl || '').trim();
+  const cleanBotQq = String(botQq || '').replace(/\D+/g, '');
+  if (!cleanHttp && !cleanWs) return { ok: true, skipped: true };
+
+  if (kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApiWithStatus === 'function') {
+    const curRes = await kernel.aurabotApiWithStatus('GET', 'config', null, 2500).catch(() => null);
+    const curCfg = (curRes && curRes.ok && curRes.body && curRes.body.config) || {};
+    const patch = {
+      onebot: {
+        ...(cleanHttp ? { httpUrl: cleanHttp } : {}),
+        ...(cleanWs ? { wsUrl: cleanWs } : {}),
+      },
+    };
+    const gw = String(curCfg.gateway || 'snowluma').toLowerCase();
+    const curSl = (curCfg.snowluma && typeof curCfg.snowluma === 'object') ? curCfg.snowluma : {};
+    if (gw === 'snowluma') {
+      const slPatch = {};
+      if (cleanHttp && !String(curSl.httpUrl || '').trim()) slPatch.httpUrl = cleanHttp;
+      if (cleanWs && !String(curSl.wsUrl || '').trim()) slPatch.wsUrl = cleanWs;
+      if (Object.keys(slPatch).length > 0) patch.snowluma = slPatch;
+    }
+    if (cleanBotQq && !String(curCfg.botQq || curCfg.botQQ || '').trim()) {
+      patch.botQq = cleanBotQq;
+    }
+    const saveRes = await kernel.aurabotApiWithStatus('POST', 'config', patch, 4000).catch(() => null);
+    if (saveRes && saveRes.ok && saveRes.body && saveRes.body.ok !== false) {
+      reloadNodeAurabotConfigFromDisk();
+      return { ok: true, engine: 'rust', configPath: saveRes.body.configPath || path.join(canonicalAurabotDir, 'config.json') };
+    }
+    return { ok: false, error: (saveRes && saveRes.error) || 'Rust AuraBot 端点同步失败' };
+  }
+
+  // Rust Kernel 尚未就绪时，直接原子更新规范目录中的 aurabot/config.json（只改非密钥字段）
+  try {
+    const abCfgPath = path.join(canonicalAurabotDir, 'config.json');
+    let disk = {};
+    if (fs.existsSync(abCfgPath)) {
+      disk = JSON.parse(fs.readFileSync(abCfgPath, 'utf8').replace(/^\uFEFF/, '')) || {};
+    }
+    const nextOnebot = {
+      ...(disk.onebot && typeof disk.onebot === 'object' ? disk.onebot : {}),
+      ...(cleanHttp ? { httpUrl: cleanHttp } : {}),
+      ...(cleanWs ? { wsUrl: cleanWs } : {}),
+    };
+    const nextDisk = { ...disk, onebot: nextOnebot };
+    const gw = String(disk.gateway || 'snowluma').toLowerCase();
+    if (gw === 'snowluma') {
+      const sl = (disk.snowluma && typeof disk.snowluma === 'object') ? { ...disk.snowluma } : {};
+      if (cleanHttp && !String(sl.httpUrl || '').trim()) sl.httpUrl = cleanHttp;
+      if (cleanWs && !String(sl.wsUrl || '').trim()) sl.wsUrl = cleanWs;
+      nextDisk.snowluma = sl;
+    }
+    if (cleanBotQq && !String(disk.botQq || disk.botQQ || '').trim()) {
+      nextDisk.botQQ = cleanBotQq;
+    }
+    fs.mkdirSync(canonicalAurabotDir, { recursive: true });
+    const tmp = `${abCfgPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(nextDisk, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, abCfgPath);
+    reloadNodeAurabotConfigFromDisk();
+    return { ok: true, engine: 'disk', configPath: abCfgPath };
+  } catch (err) {
+    return { ok: false, error: String((err && err.message) || err) };
+  }
+}
+
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
@@ -1501,6 +1585,16 @@ const server = createServer({
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
   ledgerService, hmmTracker, hmmDispatcher, teamHub, cognitiveHub,
   aurabotStatus: () => formatAurabotStatus({ state: aurabotState, error: aurabotError, mode: aurabotMode }),
+  onAurabotDiskChanged: reloadNodeAurabotConfigFromDisk,
+  qqConnectDeps: {
+    configPath: path.join(appRoot(), 'config.json'),
+    getEventsIngress: () => eventsIngress,
+    getOutbox: () => outbox,
+    getAurabot: () => aurabot,
+    onReloadOutbox: reloadOutboxForQqConnect,
+    onReloadIngress: reloadEventsIngressForQqConnect,
+    onSyncAurabotConfig: syncAurabotConfigForQqConnect,
+  },
   onRestartCore: ({ reason, exitCode } = {}) => shutdown(reason || 'restart-core', {
     exitCode: Number.isInteger(exitCode) ? exitCode : RESTART_EXIT_CODE,
     spawnRestart: true,
@@ -1594,6 +1688,7 @@ if (managedPreflight) {
     aurabotParts = mounted.parts;
     aurabotMode = mounted.parts && mounted.parts.mode;
     aurabotIngressReceiver = mounted.ingressReceiver;
+    aurabotReloadConfigFromDisk = mounted.reloadConfigFromDisk || null;
     setAurabotGlobalTools(mounted.globalTools || null);
     if (sessionRouter && typeof sessionRouter.setAurabotProvider === 'function') {
       sessionRouter.setAurabotProvider(mounted.getService || null);
@@ -1767,6 +1862,7 @@ server.on('request', (req, res) => {
         getAurabot: () => aurabot,
         onReloadOutbox: reloadOutboxForQqConnect,
         onReloadIngress: reloadEventsIngressForQqConnect,
+        onSyncAurabotConfig: syncAurabotConfigForQqConnect,
       })).catch(() => { try { res.destroy(); } catch {} });
       return;
     }
@@ -1824,20 +1920,84 @@ server.on('request', (req, res) => {
       webDir: path.join(HERE, 'web'),
       aurabotDir: path.join(HERE, 'aurabot'),
     })) return;
-    if (aurabot && handleAurabotApi(req, res, {
-      routes: aurabot.routes,
-      log: (m) => { if (!config.quiet) console.log(m) },
-      qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
-        config,
-        configPath: path.join(appRoot(), 'config.json'),
-        getEventsIngress: () => eventsIngress,
-        getOutbox: () => outbox,
-        getAurabot: () => aurabot,
-        onReloadOutbox: reloadOutboxForQqConnect,
-        onReloadIngress: reloadEventsIngressForQqConnect,
-      }),
-    })) return;
-    if (handleAurabotStatus(req, res, {})) return;
+    // ★ 单一真相源桥接：若 Rust Kernel 就绪，/aurabot/api/config 与 /aurabot/api/reload 直接走 Rust 唯一权威路由；
+    //   写盘成功后同步刷新 Node 内存态（绝不反写磁盘）。
+    if (
+      kernel && typeof kernel.isReady === 'function' && kernel.isReady()
+      && typeof kernel.aurabotApiWithStatus === 'function'
+      && (p0 === '/aurabot/api/config' || p0 === '/aurabot/api/reload')
+    ) {
+      const sub = p0.slice('/aurabot/api/'.length) + (u0 && u0.search ? u0.search : '');
+      const m = String(req.method || 'GET').toUpperCase();
+      const sendOut = (code, obj) => {
+        if (res.writableEnded || res.headersSent) return;
+        const rawOut = JSON.stringify(obj);
+        try {
+          res.writeHead(code, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Length': Buffer.byteLength(rawOut),
+            'Cache-Control': 'no-store',
+          });
+          res.end(rawOut);
+        } catch {}
+      };
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total <= 2 * 1024 * 1024) chunks.push(c);
+      });
+      req.on('end', () => {
+        let parsedBody = null;
+        if (m === 'POST' || m === 'PUT' || m === 'PATCH') {
+          const rawStr = Buffer.concat(chunks).toString('utf8');
+          if (rawStr.trim()) {
+            try { parsedBody = JSON.parse(rawStr); } catch { return sendOut(400, { ok: false, error: '请求体 JSON 解析失败' }); }
+          } else {
+            parsedBody = {};
+          }
+        }
+        kernel.aurabotApiWithStatus(m, sub, parsedBody, 5000)
+          .then((r) => {
+            if (!r || !r.statusCode) {
+              return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
+            }
+            if ((m === 'POST' || m === 'PUT' || m === 'PATCH') && r.statusCode >= 200 && r.statusCode < 300 && r.body && r.body.ok !== false) {
+              reloadNodeAurabotConfigFromDisk();
+            }
+            sendOut(r.statusCode, r.body != null ? r.body : { ok: r.statusCode < 400 });
+          })
+          .catch((e) => sendOut(502, { ok: false, error: String((e && e.message) || e) }));
+      });
+      return;
+    }
+    if (aurabot && p0.startsWith('/aurabot/api')) {
+      // ★ 双向一致：若 Web 面板通过 Node /aurabot/api/*（如 /save、/persona/use、/persona/save、/setup/finish）写了盘，
+      //   响应完成后立刻通知 Rust Kernel 从磁盘 POST /reload 重载最新真相，彻底杜绝 Web 与 Rust 互相覆盖！
+      const isWriteReq = req.method !== 'GET' && req.method !== 'HEAD';
+      if (isWriteReq && kernel && typeof kernel.isReady === 'function' && kernel.isReady() && typeof kernel.aurabotApi === 'function') {
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 400) {
+            kernel.aurabotApi('POST', 'reload', {}, 3000).catch(() => {});
+          }
+        });
+      }
+      if (handleAurabotApi(req, res, {
+        routes: aurabot.routes,
+        log: (m) => { if (!config.quiet) console.log(m) },
+        qqConnectHandler: (rq, rs, mapped) => handleAurabotQqConnectApi(rq, rs, mapped, {
+          config,
+          configPath: path.join(appRoot(), 'config.json'),
+          getEventsIngress: () => eventsIngress,
+          getOutbox: () => outbox,
+          getAurabot: () => aurabot,
+          onReloadOutbox: reloadOutboxForQqConnect,
+          onReloadIngress: reloadEventsIngressForQqConnect,
+          onSyncAurabotConfig: syncAurabotConfigForQqConnect,
+        }),
+      })) return;
+    }
+    if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir })) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）
   }

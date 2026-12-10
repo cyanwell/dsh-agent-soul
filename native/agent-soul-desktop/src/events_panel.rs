@@ -452,6 +452,7 @@ impl EventsPanelState {
                             self.aurabot_studio.set_notice(msg.clone(), false);
                             Some((msg, true))
                         } else if self.aurabot_studio.finish_failed_save() {
+                            self.aurabot_studio.last_save_error = Some(msg.clone());
                             self.aurabot_studio.set_notice(msg.clone(), true);
                             Some((msg, false))
                         } else {
@@ -462,6 +463,7 @@ impl EventsPanelState {
                         self.aurabot_panel_err = Some(e.clone());
                         if self.aurabot_studio.finish_failed_save() {
                             let msg = format!("Aurabot 设置保存失败: {e}");
+                            self.aurabot_studio.last_save_error = Some(msg.clone());
                             self.aurabot_studio.set_notice(msg.clone(), true);
                             Some((msg, false))
                         } else {
@@ -512,6 +514,17 @@ impl EventsPanelState {
                             .unwrap_or_else(|| val.get("ok").and_then(Value::as_bool).unwrap_or(false));
                         if available {
                             let body = val.get("status").unwrap_or(val);
+                            let cfg_path = body
+                                .get("configPath")
+                                .or_else(|| body.pointer("/paths/config"))
+                                .or_else(|| val.get("configPath"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let data_dir = body
+                                .get("dataDir")
+                                .or_else(|| val.get("dataDir"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
                             if let Ok(mut parsed) =
                                 serde_json::from_value::<AurabotRustStatus>(body.clone())
                             {
@@ -523,6 +536,7 @@ impl EventsPanelState {
                                 self.aurabot_studio.status.engine = "rust-v2.5".to_string();
                                 self.aurabot_studio.status.ok = true;
                             }
+                            self.aurabot_studio.update_truth_paths(cfg_path, data_dir);
                             if let Some(cfg_v) = body.get("config") {
                                 if let Ok(pub_cfg) =
                                     serde_json::from_value::<AurabotPublicConfigView>(cfg_v.clone())
@@ -546,6 +560,15 @@ impl EventsPanelState {
                 self.aurabot_studio.busy = false;
                 if let Ok(val) = res {
                     if val.get("available").and_then(Value::as_bool) != Some(false) {
+                        let cfg_path = val
+                            .get("configPath")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let data_dir = val
+                            .get("dataDir")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        self.aurabot_studio.update_truth_paths(cfg_path, data_dir);
                         let cfg_node = val.get("config").unwrap_or(val);
                         if let Ok(pub_cfg) =
                             serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone())
@@ -561,7 +584,16 @@ impl EventsPanelState {
                 self.aurabot_studio.busy = false;
                 match res {
                     Ok(val) => {
-                        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                        let cfg_path = val
+                            .get("configPath")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let data_dir = val
+                            .get("dataDir")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        self.aurabot_studio.update_truth_paths(cfg_path, data_dir);
+                        let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false)
                             && val.get("available").and_then(Value::as_bool) != Some(false);
                         if ok {
                             let parsed_cfg = val.get("config").and_then(|cfg_node| {
@@ -569,15 +601,20 @@ impl EventsPanelState {
                                     .ok()
                             });
                             self.aurabot_studio.commit_saved_config(parsed_cfg);
-                            self.aurabot_studio.set_notice("AuraBot 配置已保存生效", false);
-                            Some(("AuraBot 配置已保存生效".to_string(), true))
+                            let notice = match self.aurabot_studio.config_path.as_deref() {
+                                Some(p) => format!("AuraBot 配置已真实落盘生效 ({p})"),
+                                None => "AuraBot 配置已保存生效".to_string(),
+                            };
+                            self.aurabot_studio.set_notice(notice.clone(), false);
+                            Some((notice, true))
                         } else if self.aurabot_studio.finish_failed_save() {
                             let err = val
                                 .get("error")
                                 .or_else(|| val.get("message"))
                                 .and_then(Value::as_str)
-                                .unwrap_or("保存配置失败（后端引擎暂不可用）")
+                                .unwrap_or("保存配置失败（后端引擎返回失败）")
                                 .to_string();
+                            self.aurabot_studio.last_save_error = Some(err.clone());
                             self.aurabot_studio.set_notice(err.clone(), true);
                             Some((err, false))
                         } else {
@@ -587,6 +624,7 @@ impl EventsPanelState {
                     Err(e) => {
                         if self.aurabot_studio.finish_failed_save() {
                             let msg = format!("保存 AuraBot 配置失败: {e}");
+                            self.aurabot_studio.last_save_error = Some(msg.clone());
                             self.aurabot_studio.set_notice(msg.clone(), true);
                             Some((msg, false))
                         } else {
@@ -624,10 +662,21 @@ impl EventsPanelState {
 
             ApiExtEvent::AurabotRustPersonaSaved(res) => match res {
                 Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let cfg_path = val
+                        .get("configPath")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let data_dir = val
+                        .get("dataDir")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.aurabot_studio.update_truth_paths(cfg_path, data_dir);
                     self.aurabot_studio.persona_dirty = false;
-                    self.aurabot_studio.set_notice("人格卡已保存并同步", false);
+                    self.aurabot_studio.last_save_error = None;
+                    self.aurabot_studio.last_save_succeeded_at = Some(std::time::Instant::now());
+                    self.aurabot_studio.set_notice("人格卡已保存并落盘同步", false);
                     self.pending_aurabot_refresh = true;
-                    Some(("人格卡已保存并同步".to_string(), true))
+                    Some(("人格卡已保存并落盘同步".to_string(), true))
                 }
                 Ok(val) => {
                     let msg = val
@@ -1334,60 +1383,60 @@ fn render_aurabot_studio_tab(
             }
             AurabotStudioAction::ToggleEnabled(v) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
-                state.aurabot_studio.begin_optimistic_save(Some(v), None, None, ops);
+                state.aurabot_studio.begin_optimistic_save(Some(v), None, None, 1);
                 let patch = json!({ "enabled": v });
-                api.save_aurabot_config(patch.clone());
                 if rust_on {
                     api.save_aurabot_rust_config(patch);
+                } else {
+                    api.save_aurabot_config(patch);
                 }
             }
             AurabotStudioAction::ToggleDryRun(v) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
                 let debug_next = if v { Some(false) } else { None };
                 state
                     .aurabot_studio
-                    .begin_optimistic_save(None, Some(v), debug_next, ops);
+                    .begin_optimistic_save(None, Some(v), debug_next, 1);
                 let patch = if v {
                     json!({ "dryRun": true, "debug": false })
                 } else {
                     json!({ "dryRun": false })
                 };
-                api.save_aurabot_config(patch.clone());
                 if rust_on {
                     api.save_aurabot_rust_config(patch);
+                } else {
+                    api.save_aurabot_config(patch);
                 }
             }
             AurabotStudioAction::ToggleDebug(v) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
                 let dry_next = if v { Some(false) } else { None };
                 state
                     .aurabot_studio
-                    .begin_optimistic_save(None, dry_next, Some(v), ops);
+                    .begin_optimistic_save(None, dry_next, Some(v), 1);
                 let patch = if v {
                     json!({ "debug": true, "dryRun": false })
                 } else {
                     json!({ "debug": false })
                 };
-                api.save_aurabot_config(patch.clone());
                 if rust_on {
                     api.save_aurabot_rust_config(patch);
+                } else {
+                    api.save_aurabot_config(patch);
                 }
             }
             AurabotStudioAction::SaveConfig(patch) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
                 state.aurabot_studio.begin_optimistic_save(
                     Some(state.aurabot_studio.draft_config.enabled),
                     Some(state.aurabot_studio.draft_config.dry_run),
                     Some(state.aurabot_studio.draft_config.debug),
-                    ops,
+                    1,
                 );
-                api.save_aurabot_config(patch.clone());
                 if rust_on {
                     api.save_aurabot_rust_config(patch);
+                } else {
+                    api.save_aurabot_config(patch);
                 }
             }
             AurabotStudioAction::SavePersona {
@@ -1397,42 +1446,45 @@ fn render_aurabot_studio_tab(
                 body,
                 activate,
             } => {
-                if activate && !id.trim().is_empty() {
-                    api.use_aurabot_persona(id.clone());
+                let rust_on = state.aurabot_studio.status.is_rust_engine();
+                if rust_on {
+                    // 单一写盘权威：Rust 端保存人设并在 activate=true 时原子写盘 config.json，禁止并发双写
+                    api.save_aurabot_rust_persona(json!({
+                        "id": id,
+                        "name": name,
+                        "tags": tags,
+                        "body": body,
+                        "activate": activate,
+                    }));
+                } else if activate && !id.trim().is_empty() {
+                    api.use_aurabot_persona(id);
                 }
-                api.save_aurabot_rust_persona(json!({
-                    "id": id,
-                    "name": name,
-                    "tags": tags,
-                    "body": body,
-                    "activate": activate,
-                }));
             }
             AurabotStudioAction::SaveGroupPolicy(payload) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
                 state
                     .aurabot_studio
-                    .begin_optimistic_save(None, None, None, ops);
-                let compat_patch = if let Some(pol) = payload.get("policy") {
-                    json!({ "group": pol })
-                } else {
-                    json!({ "group": payload })
-                };
-                api.save_aurabot_config(compat_patch);
+                    .begin_optimistic_save(None, None, None, 1);
                 if rust_on {
                     api.save_aurabot_rust_group_policy(payload);
+                } else {
+                    let compat_patch = if let Some(pol) = payload.get("policy") {
+                        json!({ "group": pol })
+                    } else {
+                        json!({ "group": payload })
+                    };
+                    api.save_aurabot_config(compat_patch);
                 }
             }
             AurabotStudioAction::SaveTitleFilter(payload) => {
                 let rust_on = state.aurabot_studio.status.is_rust_engine();
-                let ops = if rust_on { 2 } else { 1 };
                 state
                     .aurabot_studio
-                    .begin_optimistic_save(None, None, None, ops);
-                api.save_aurabot_config(json!({ "titleFilter": payload }));
+                    .begin_optimistic_save(None, None, None, 1);
                 if rust_on {
                     api.save_aurabot_rust_title_filter(payload);
+                } else {
+                    api.save_aurabot_config(json!({ "titleFilter": payload }));
                 }
             }
             AurabotStudioAction::RunSimulate(req) => {

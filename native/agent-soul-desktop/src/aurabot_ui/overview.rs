@@ -266,6 +266,44 @@ pub fn render_overview(
             semantic_chip(ui, &tp, "零明文密钥回显", tp.semantic_ok, false);
         });
 
+        ui.add_space(8.0);
+        let truth_cfg = state
+            .config_path
+            .as_deref()
+            .or(state.status.config_path.as_deref())
+            .unwrap_or("尚未获取到配置文件路径");
+        let truth_dir = state
+            .data_dir
+            .as_deref()
+            .or(state.status.data_dir.as_deref())
+            .unwrap_or("尚未获取到数据目录");
+        let save_status = state.last_saved_label();
+        let save_tone = if state.last_save_error.is_some() {
+            tp.semantic_err
+        } else if state.last_save_succeeded_at.is_some() {
+            tp.semantic_ok
+        } else {
+            tp.text_secondary
+        };
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, tp.accent_primary, 0.06, 210))
+            .stroke(Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 95)))
+            .corner_radius(CornerRadius::same(tp.chip_radius()))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text("单一真相配置路径:", type_scale::MICRO, tp.text_secondary));
+                    ui.label(mono_meta(truth_cfg, type_scale::MICRO, tp.text_primary));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text("数据目录:", type_scale::MICRO, tp.text_muted));
+                    ui.label(mono_meta(truth_dir, type_scale::MICRO, tp.text_secondary));
+                    ui.separator();
+                    ui.label(bold_text(&save_status, type_scale::MICRO, save_tone));
+                });
+            });
+
         ui.add_space(10.0);
 
         ui.horizontal_wrapped(|ui| {

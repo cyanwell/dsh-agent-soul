@@ -799,6 +799,7 @@ export async function connectQqOneClick({
   env = process.env,
   onReloadIngress = null,
   onReloadOutbox = null,
+  onSyncAurabotConfig = null,
   fetchImpl = globalThis.fetch,
   tcpProbeImpl = tcpProbeUrl,
 } = {}) {
@@ -1093,7 +1094,33 @@ export async function connectQqOneClick({
     });
   }
 
-  // Step 6: 可选通知 Aurabot 运行时刷新（不阻断主回执）
+  // Step 6: 同步非密钥端点到单一真相源 aurabot/config.json（绝不传入明文 token），消除 aurabot 与 aurabotqq 两套割裂
+  if (typeof onSyncAurabotConfig === 'function') {
+    try {
+      const syncRes = await Promise.resolve(onSyncAurabotConfig({
+        httpUrl: finalHttpUrl,
+        wsUrl: finalWsUrl,
+        botQq: probe.login.userId || '',
+        config,
+      }));
+      const syncedOk = syncRes == null ? true : syncRes.ok !== false;
+      steps.push({
+        id: 'sync_aurabot_config',
+        ok: syncedOk,
+        detail: syncedOk
+          ? `已同步 OneBot 非密钥端点到 aurabot/config.json（http=${finalHttpUrl}, ws=${finalWsUrl}）`
+          : ('同步 aurabot/config.json 失败：' + redactSecret(String((syncRes && syncRes.error) || '未知错误'), [secretToken])),
+      });
+    } catch (err) {
+      steps.push({
+        id: 'sync_aurabot_config',
+        ok: false,
+        detail: '同步 aurabot/config.json 异常：' + redactSecret(String((err && err.message) || err), [secretToken]),
+      });
+    }
+  }
+
+  // Step 7: 可选通知 Aurabot 运行时刷新（不阻断主回执）
   if (aurabot && typeof aurabot.refreshGateway === 'function') {
     try {
       await Promise.resolve(aurabot.refreshGateway({ httpUrl: finalHttpUrl, wsUrl: finalWsUrl }));
@@ -1248,6 +1275,7 @@ export async function handleAurabotQqConnectApi(req, res, pathname, deps = {}) {
       env: deps.env || process.env,
       onReloadIngress: deps.onReloadIngress || null,
       onReloadOutbox: deps.onReloadOutbox || null,
+      onSyncAurabotConfig: deps.onSyncAurabotConfig || null,
       fetchImpl: deps.fetchImpl || globalThis.fetch,
       tcpProbeImpl: deps.tcpProbeImpl || tcpProbeUrl,
     });

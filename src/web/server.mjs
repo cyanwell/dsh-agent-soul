@@ -1238,7 +1238,7 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
@@ -1575,7 +1575,10 @@ const PAGE_OF = {
   //   所以那一版不是「脚本永远 404」，是能跑的。开发者 23:30 报「自带界面丢了」指的就是这一行。
   //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
   //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
-  '/aurabot': 'aurabot-panel.html',
+  // ★ v2.6.1 双端统一：/aurabot 默认直达与 Rust 桌面端一致的统一 AuraBot 原生工坊（直连单一真相源 /api/aurabot/rust/*），
+  //   不再回退旧版 Node React 面板导致两套配置互打；旧版面板保留在 /aurabot-legacy 仅供排查兼容。
+  '/aurabot': 'aurabot.html',
+  '/aurabot-legacy': 'aurabot-panel.html',
         '/echo': 'echo.html',
         '/waker': 'waker.html',
         '/vital': 'vital.html',
@@ -3787,16 +3790,35 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       }
       if (p.startsWith('/api/aurabot/rust/api/')) {
         if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
-        const k = kernel && typeof kernel.aurabotApi === 'function' ? kernel : null;
+        const k = kernel && (typeof kernel.aurabotApiWithStatus === 'function' || typeof kernel.aurabotApi === 'function') ? kernel : null;
         if (!k || !k.isReady()) {
-          return json(res, 503, { ok: false, error: 'Rust 微内核尚未就绪' });
+          return json(res, 503, { ok: false, available: false, error: 'Rust 微内核尚未就绪' });
         }
         const subPath = p.slice('/api/aurabot/rust/api/'.length) + (url.search || '');
+        const cleanRoute = p.slice('/api/aurabot/rust/api/'.length).replace(/^\/+/, '');
         const method = String(req.method || 'GET').toUpperCase();
         const body = (method === 'POST' || method === 'PUT' || method === 'PATCH') ? await readBody(req) : null;
-        const r = await k.aurabotApi(method, subPath, body, 5000).catch(() => null);
-        if (!r) return json(res, 502, { ok: false, error: 'Rust AuraBot 路由请求失败' });
-        return json(res, 200, r);
+        let statusCode = 200;
+        let respBody = null;
+        if (typeof k.aurabotApiWithStatus === 'function') {
+          const r = await k.aurabotApiWithStatus(method, subPath, body, 5000).catch(() => null);
+          if (!r || !r.statusCode) {
+            return json(res, 502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由请求失败' });
+          }
+          statusCode = r.statusCode;
+          respBody = r.body != null ? r.body : { ok: statusCode >= 200 && statusCode < 300 };
+        } else {
+          const r = await k.aurabotApi(method, subPath, body, 5000).catch(() => null);
+          if (!r) return json(res, 502, { ok: false, error: 'Rust AuraBot 路由请求失败' });
+          statusCode = r.ok === false ? 500 : 200;
+          respBody = r;
+        }
+        const isConfigWrite = (method === 'POST' || method === 'PUT' || method === 'PATCH')
+          && (cleanRoute === 'config' || cleanRoute === 'save' || cleanRoute === 'groups/policy' || cleanRoute === 'title-filter' || cleanRoute === 'personas' || cleanRoute === 'reload');
+        if (isConfigWrite && statusCode >= 200 && statusCode < 300 && respBody && respBody.ok !== false && typeof onAurabotDiskChanged === 'function') {
+          try { onAurabotDiskChanged(cleanRoute); } catch { /* ignore */ }
+        }
+        return json(res, statusCode, respBody);
       }
 
       // —— v2.5 提案 C：对话区「肺活量（上下文水位 + 一键换气）」接口 ——

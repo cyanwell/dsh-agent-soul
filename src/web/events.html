@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="agentsoul-build" content="0.0.0">
-<title>AgentSoul · 事件与群聊中心</title>
+<title>AgentSoul · 事件中心与 AuraBot 原生工坊</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
@@ -38,12 +38,56 @@
   }
   .tab-panel {
     display: none;
-    animation: fadeUp .25s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+    animation: fadeUp .22s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
   }
   .tab-panel.active { display: block; }
   @keyframes fadeUp {
-    from { opacity: 0; transform: translateY(7px); }
+    from { opacity: 0; transform: translateY(6px); }
     to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* QQ 4步进度轨 */
+  .qq-rail {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin: 14px 0;
+  }
+  .qq-step {
+    padding: 11px 13px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .qq-step.ok {
+    border-color: var(--status-ok-border);
+    background: var(--status-ok-bg);
+  }
+  .qq-step.warn {
+    border-color: var(--status-warn-border);
+    background: var(--status-warn-bg);
+  }
+  .qq-step.bad {
+    border-color: var(--status-bad-border);
+    background: var(--status-bad-bg);
+  }
+  .qq-step-num {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .qq-step-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .qq-step-desc {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
   }
 
   /* Waker 瓷砖与行 */
@@ -56,35 +100,28 @@
   .vtile {
     padding: 12px 13px;
     border-radius: var(--radius-md, 12px);
-    background: var(--bg-surface, rgba(16, 20, 32, 0.72));
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     cursor: pointer;
     transition: all .18s ease;
     text-align: left;
   }
-  .vtile:hover {
-    border-color: var(--border-glow, rgba(138, 196, 255, 0.34));
-    transform: translateY(-1px);
-  }
+  .vtile:hover { border-color: var(--border-glow); transform: translateY(-1px); }
   .vtile.active {
-    background: linear-gradient(135deg, rgba(138, 196, 255, 0.16), rgba(167, 139, 250, 0.12));
-    border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
+    background: var(--bg-active);
+    border-color: var(--accent-ice);
   }
   .vtile .n {
-    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-family: var(--font-mono);
     font-size: 22px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    color: var(--text-primary, #eef3ff);
+    color: var(--text-primary);
   }
-  .vtile .k {
-    font-size: 11.5px;
-    color: var(--text-muted, #8693ad);
-    margin-top: 2px;
-  }
+  .vtile .k { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
   .waker-row {
     padding: 13px 15px;
-    border-bottom: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -92,113 +129,61 @@
     flex-wrap: wrap;
   }
   .waker-row:last-child { border-bottom: none; }
-  .waker-title {
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--text-primary, #eef3ff);
-    line-height: 1.55;
-    word-break: break-word;
-  }
-  .waker-meta {
-    display: flex;
-    gap: 7px;
-    flex-wrap: wrap;
-    align-items: center;
-    margin-top: 5px;
-    font-size: 11.5px;
-    color: var(--text-muted, #8693ad);
-  }
+  .waker-title { font-size: 13.5px; font-weight: 500; color: var(--text-primary); line-height: 1.55; word-break: break-word; }
+  .waker-meta { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin-top: 5px; font-size: 11.5px; color: var(--text-muted); }
   .charter-note {
     margin-top: 6px;
     padding: 6px 10px;
     border-radius: 8px;
     background: rgba(167, 139, 250, 0.08);
-    border-left: 2px solid var(--accent-violet, #a78bfa);
+    border-left: 2px solid var(--accent-violet);
     font-size: 12px;
-    color: var(--text-secondary, #b8c5dc);
+    color: var(--text-secondary);
   }
 
   /* Ask 提问卡 */
   .ask-card {
     padding: 16px 18px;
     margin-bottom: 12px;
-    border-radius: var(--radius-md, 14px);
-    background: var(--bg-surface, rgba(16, 20, 32, 0.78));
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.15));
-    transition: border-color .18s ease;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
   }
   .ask-card.block {
-    border-left: 3px solid var(--status-warn, #f5b971);
+    border-left: 3px solid var(--status-warn);
     box-shadow: 0 0 24px rgba(245, 185, 113, 0.08);
   }
-  .ask-q {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-primary, #f3f7ff);
-    line-height: 1.55;
-  }
-  .ask-detail {
-    margin-top: 7px;
-    font-size: 13px;
-    color: var(--text-secondary, #b2bfd6);
-    white-space: pre-wrap;
-    line-height: 1.65;
-  }
-  .ask-actions {
-    margin-top: 12px;
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    align-items: center;
-  }
-  .ask-custom {
-    margin-top: 10px;
-    display: none;
-    flex-direction: column;
-    gap: 8px;
-  }
+  .ask-q { font-size: 15px; font-weight: 600; color: var(--text-primary); line-height: 1.55; }
+  .ask-detail { margin-top: 7px; font-size: 13px; color: var(--text-secondary); white-space: pre-wrap; line-height: 1.65; }
+  .ask-actions { margin-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ask-custom { margin-top: 10px; display: none; flex-direction: column; gap: 8px; }
   .ask-custom.open { display: flex; }
 
-  /* Aurabot 区域 */
   .kv-line {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
     gap: 10px;
     padding: 7px 0;
-    border-bottom: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.1));
+    border-bottom: 1px dashed var(--border-subtle);
     font-size: 12.5px;
   }
   .kv-line:last-child { border-bottom: none; }
-  .kv-line .k { color: var(--text-muted, #8693ad); }
+  .kv-line .k { color: var(--text-muted); }
   .kv-line .v {
-    color: var(--text-primary, #eef3ff);
-    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
     text-align: right;
     word-break: break-all;
-  }
-  .aurabot-frame-wrap {
-    margin-top: 14px;
-    border-radius: var(--radius-lg, 16px);
-    overflow: hidden;
-    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.25));
-    background: rgba(8, 11, 20, 0.9);
-    display: none;
-  }
-  .aurabot-frame-wrap.open { display: block; }
-  .aurabot-frame-wrap iframe {
-    width: 100%;
-    height: 76vh;
-    min-height: 540px;
-    border: 0;
-    display: block;
   }
 
   @media (max-width: 960px) {
     .view-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .qq-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
   @media (max-width: 560px) {
     .view-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .qq-rail { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -206,22 +191,90 @@
 <div class="as-page">
   <div class="ev-head">
     <div>
-      <h1>事件、待答与内置 Aurabot 中心</h1>
-      <div style="font-size:12.5px;color:var(--text-muted,#8693ad);margin-top:4px">
-        统一收拢唤醒台账 (Waker)、异步提问决策 (Ask) 与完整内置 Aurabot Native 社交状态
+      <h1>事件中心与 AuraBot 原生工坊</h1>
+      <div style="font-size:12.5px;color:var(--text-muted);margin-top:4px">
+        与 Rust 桌面端完全对齐：AuraBot 原生工坊 · QQ / OneBot 一键打通 · 唤醒台账 · 人工提问 · 事件总线与出站
       </div>
     </div>
-    <button class="as-btn as-btn-ghost" id="btnRefresh" type="button">立即刷新</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="as-btn as-btn-ghost" href="/aurabot" style="text-decoration:none">独立工坊视图 (/aurabot)</a>
+      <button class="as-btn as-btn-ghost" id="btnRefresh" type="button">立即刷新</button>
+    </div>
   </div>
 
-  <div class="as-tabs" id="evTabs" style="margin-bottom:18px">
-    <button class="as-tab active" data-tab="waker" type="button">唤醒台账 (Waker)<span class="tab-badge" id="badgeWaker">0</span></button>
-    <button class="as-tab" data-tab="ask" type="button">向你提问 (Ask)<span class="tab-badge" id="badgeAsk">0</span></button>
-    <button class="as-tab" data-tab="aurabot" type="button">内置 Aurabot Native<span class="tab-badge" id="badgeAb">—</span></button>
+  <!-- 5 大子 Tab（顺序与命名严格对齐 Rust 桌面端） -->
+  <div class="as-tabs" id="evTabs" style="margin-bottom:18px" role="tablist">
+    <button class="as-tab active" data-tab="aurabot" type="button" role="tab">AuraBot 原生工坊<span class="tab-badge" id="badgeAb">—</span></button>
+    <button class="as-tab" data-tab="qq-connect" type="button" role="tab">QQ / OneBot 一键打通<span class="tab-badge" id="badgeQq">待测</span></button>
+    <button class="as-tab" data-tab="waker" type="button" role="tab">唤醒台账 (Waker)<span class="tab-badge" id="badgeWaker">0</span></button>
+    <button class="as-tab" data-tab="ask" type="button" role="tab">向你提问 (Ask)<span class="tab-badge" id="badgeAsk">0</span></button>
+    <button class="as-tab" data-tab="bus" type="button" role="tab">事件总线与出站<span class="tab-badge" id="badgeBus">0</span></button>
   </div>
 
-  <!-- Tab 1: 唤醒台账 (Waker) -->
-  <section class="tab-panel active" id="panel-waker">
+  <!-- Tab 1: AuraBot 原生工坊（挂载统一共享组件 aurabot-studio.js） -->
+  <section class="tab-panel active" id="panel-aurabot">
+    <div id="abStudioMount"></div>
+  </section>
+
+  <!-- Tab 2: QQ / OneBot 一键打通 -->
+  <section class="tab-panel" id="panel-qq-connect">
+    <div class="as-card" style="margin-bottom:14px">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:16px">QQ / OneBot 通道一键打通</strong>
+            <span class="as-pill info" id="qqProbePill">未探测</span>
+          </div>
+          <div id="qqProbeHint" style="margin-top:6px;font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+            自动探测本机 OneBot / SnowLuma 网关（HTTP + 正向 WS），识别「就绪 / 鉴权失败 / 未扫码 / 离线」四态并一键原子写盘与热重连。Token 仅驻留内存，绝不明文落盘。
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
+          <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">1 · 探测网关状态</button>
+          <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">2 · 一键打通连接</button>
+        </div>
+      </div>
+
+      <!-- 4 步进度轨 -->
+      <div class="qq-rail" id="qqProgressRail">
+        <div class="qq-step" id="qqStep1"><span class="qq-step-num">STEP 01</span><span class="qq-step-title">网关端口探诊</span><span class="qq-step-desc">等待探测 HTTP / WS 端口</span></div>
+        <div class="qq-step" id="qqStep2"><span class="qq-step-num">STEP 02</span><span class="qq-step-title">QQ 登录态核验</span><span class="qq-step-desc">等待校验扫码登录账号</span></div>
+        <div class="qq-step" id="qqStep3"><span class="qq-step-num">STEP 03</span><span class="qq-step-title">原子配置写盘</span><span class="qq-step-desc">脱敏写入地址与事件通道</span></div>
+        <div class="qq-step" id="qqStep4"><span class="qq-step-num">STEP 04</span><span class="qq-step-title">通道热重连</span><span class="qq-step-desc">刷新 Ingress / Outbox 实时生效</span></div>
+      </div>
+
+      <div id="qqProbeDetail" style="margin-top:10px;display:none"></div>
+
+      <details style="margin-top:12px" open>
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);user-select:none">
+          连接参数（留空则自动发现默认端口与 SNOW_CFG 配置）
+        </summary>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px">
+          <label class="as-field">
+            <span class="as-label">OneBot HTTP 地址</span>
+            <input class="as-input as-mono" id="qqHttpUrl" type="text" placeholder="如 http://127.0.0.1:3002">
+          </label>
+          <label class="as-field">
+            <span class="as-label">OneBot 正向 WS 地址</span>
+            <input class="as-input as-mono" id="qqWsUrl" type="text" placeholder="如 ws://127.0.0.1:3003/">
+          </label>
+          <label class="as-field">
+            <span class="as-label">Access Token（仅驻留内存，绝不回显）</span>
+            <input class="as-input" id="qqToken" type="password" placeholder="可选，绝不写明文进 config.json" autocomplete="off">
+          </label>
+          <label class="as-field">
+            <span class="as-label">OneBot 配置文件路径（可选）</span>
+            <input class="as-input as-mono" id="qqOnebotCfgPath" type="text" placeholder="可选 JSON 路径（留空读 SNOW_CFG）">
+          </label>
+        </div>
+      </details>
+
+      <div id="qqConnectSteps" style="margin-top:12px;display:none"></div>
+    </div>
+  </section>
+
+  <!-- Tab 3: 唤醒台账 (Waker) -->
+  <section class="tab-panel" id="panel-waker">
     <div class="as-card" id="liveBanner" style="margin-bottom:14px;padding:11px 16px;font-size:12.5px">
       实时队列状态加载中…
     </div>
@@ -231,128 +284,72 @@
     </div>
   </section>
 
-  <!-- Tab 2: 向你提问 (Ask) -->
+  <!-- Tab 4: 向你提问 (Ask) -->
   <section class="tab-panel" id="panel-ask">
     <div id="askOpenList"><div class="as-card"><div class="as-empty">读取待答问题中…</div></div></div>
     <details class="as-card" style="margin-top:16px" id="askArchive">
-      <summary style="cursor:pointer;font-size:13.5px;font-weight:500;color:var(--text-secondary,#b2bfd6);user-select:none">
+      <summary style="cursor:pointer;font-size:13.5px;font-weight:500;color:var(--text-secondary);user-select:none">
         已答归档（<span id="askDoneCount">0</span> 条）
       </summary>
       <div id="askDoneList" style="margin-top:12px"></div>
     </details>
   </section>
 
-  <!-- Tab 3: 内置 Aurabot Native -->
-  <section class="tab-panel" id="panel-aurabot">
-    <div class="as-card" id="abHeroCard" style="margin-bottom:14px">
-      <div class="as-empty">读取内置 Aurabot Native 运行状态…</div>
-    </div>
-
-    <div class="as-card" id="abQqConnectCard" style="margin-bottom:14px">
-      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
-        <div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <strong style="font-size:15px">QQ / OneBot 通道一键打通</strong>
-            <span class="as-pill info" id="qqProbePill">未探测</span>
-          </div>
-          <div id="qqProbeHint" style="margin-top:6px;font-size:12.5px;color:var(--text-secondary,#b2bfd6);line-height:1.6">
-            自动探测本机 OneBot / SnowLuma 网关（HTTP + 正向 WS），识别在线/鉴权/未扫码/离线四态并一键原子写入配置与热重连。
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
-          <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">探测状态</button>
-          <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">一键打通 QQ / OneBot 连接</button>
-        </div>
-      </div>
-
-      <div id="qqProbeDetail" style="margin-top:10px;display:none"></div>
-
-      <details style="margin-top:10px">
-        <summary style="cursor:pointer;font-size:12px;color:var(--text-muted,#8693ad);user-select:none">
-          高级参数（留空则自动发现默认端口与 SNOW_CFG 配置）
-        </summary>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px">
-          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
-            OneBot HTTP 地址
-            <input class="as-input" id="qqHttpUrl" type="text" placeholder="如 http://127.0.0.1:3002">
-          </label>
-          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
-            OneBot 正向 WS 地址
-            <input class="as-input" id="qqWsUrl" type="text" placeholder="如 ws://127.0.0.1:3003/">
-          </label>
-          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
-            Access Token（仅驻留内存）
-            <input class="as-input" id="qqToken" type="password" placeholder="可选，绝不写明文进 config.json" autocomplete="off">
-          </label>
-          <label style="font-size:12px;color:var(--text-muted,#8693ad);display:flex;flex-direction:column;gap:4px">
-            OneBot 配置文件路径（可选）
-            <input class="as-input" id="qqOnebotCfgPath" type="text" placeholder="可选 JSON 路径（留空读 SNOW_CFG）">
-          </label>
-        </div>
-      </details>
-
-      <div id="qqConnectSteps" style="margin-top:10px;display:none"></div>
-    </div>
-
-    <div class="as-grid-3" id="abDiagGrid" style="margin-bottom:14px">
+  <!-- Tab 5: 事件总线与出站 -->
+  <section class="tab-panel" id="panel-bus">
+    <div class="as-grid-3" id="busDiagGrid" style="margin-bottom:14px">
       <div class="as-card as-skeleton" style="min-height:140px"></div>
       <div class="as-card as-skeleton" style="min-height:140px"></div>
       <div class="as-card as-skeleton" style="min-height:140px"></div>
     </div>
-
-    <div class="as-card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <div>
-        <strong style="font-size:14px">完整 Aurabot Native 控制面板</strong>
-        <div style="font-size:12px;color:var(--text-muted,#8693ad);margin-top:3px">
-          Aurabot 为 AgentSoul v4 原生内置社交闭环模块，可直接在下方内嵌操控或在独立标签页打开 <code>/aurabot</code>。
-        </div>
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="as-btn as-btn-primary" id="btnToggleEmbed" type="button">展开内嵌控制面板</button>
-        <a class="as-btn as-btn-ghost" href="/aurabot" target="_blank" rel="noopener" style="text-decoration:none">独立页打开 /aurabot ↗</a>
-      </div>
-    </div>
-
-    <div class="aurabot-frame-wrap" id="abFrameWrap">
-      <iframe id="abIframe" title="Aurabot Native 控制面板"></iframe>
+    <div class="as-card" id="busRecentCard">
+      <div class="as-empty">加载近期出站与事件投递流水…</div>
     </div>
   </section>
 </div>
 
 <script type="module">
 import { initShell, toast } from '/shared/shell.js';
-import {
-  apiGet,
-  apiPost,
-  createPoller,
-  escapeHtml,
-} from '/shared/api.js';
+import { apiGet, apiPost, createPoller, escapeHtml } from '/shared/api.js';
+import { mountAurabotStudio } from '/shared/aurabot-studio.js';
 
 initShell({
   active: 'events',
-  title: '事件与群聊中心',
-  subtitle: '唤醒台账 · 异步决策提问 · 内置 Aurabot Native',
+  title: '事件中心与 AuraBot 原生工坊',
+  subtitle: 'AuraBot 工坊 · QQ 一键打通 · 唤醒台账 · 异步提问 · 事件总线',
 });
 
 const $ = (id) => document.getElementById(id);
 
+const TABS = new Set(['aurabot', 'qq-connect', 'waker', 'ask', 'bus']);
 const S = {
-  tab: 'waker',
+  tab: 'aurabot',
   wakerView: 'all',
   wakerData: null,
   liveData: null,
-  embedOpen: false,
 };
 
-const TABS = new Set(['waker', 'ask', 'aurabot']);
-
 function switchTab(t, updateHash = true) {
-  const target = TABS.has(t) ? t : 'waker';
+  const target = TABS.has(t) ? t : 'aurabot';
   S.tab = target;
-  document.querySelectorAll('#evTabs .as-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === target));
-  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === 'panel-' + target));
-  if (updateHash && location.hash !== '#' + target) history.replaceState(null, '', '#' + target);
+  document.querySelectorAll('#evTabs .as-tab').forEach((b) => {
+    const on = b.dataset.tab === target;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => {
+    p.classList.toggle('active', p.id === 'panel-' + target);
+  });
+  if (updateHash && location.hash !== '#' + target) {
+    history.replaceState(null, '', '#' + target);
+  }
+  if (target === 'qq-connect') runQqProbe(true);
+  if (target === 'bus') loadBusAndOutbox();
 }
+
+const studio = mountAurabotStudio($('abStudioMount'), {
+  onNavigateQqConnect: () => switchTab('qq-connect', true),
+});
 
 function fmtAgo(iso) {
   const ms = Date.parse(iso);
@@ -365,7 +362,170 @@ function fmtAgo(iso) {
   return Math.round(hrs / 24) + ' 天前';
 }
 
-/* ── 1. Waker 台账 ── */
+/* ── 1. AuraBot 徽章状态 ── */
+async function refreshAbBadge() {
+  const st = await apiGet('/api/aurabot/rust/status', { timeoutMs: 4000 }).catch(() => null);
+  const el = $('badgeAb');
+  if (!el) return;
+  if (st && st.ok !== false) {
+    el.textContent = st.online ? '在线' : (st.enabled ? '待命' : '关闭');
+    el.classList.toggle('hot', Boolean(st.recentErrorCount > 0));
+  } else {
+    el.textContent = '离线';
+  }
+}
+
+/* ── 2. QQ / OneBot 探诊与一键打通（4 步进度轨） ── */
+const QQ_STATUS_META = {
+  ready: { label: '网关与 QQ 已就绪', cls: 'ok', short: '就绪' },
+  auth_failed: { label: 'Token 鉴权失败 (401/403)', cls: 'bad', short: '鉴权' },
+  not_logged_in: { label: '网关在线 · QQ 未扫码登录', cls: 'warn', short: '未登' },
+  gateway_offline: { label: '网关离线 (ECONNREFUSED)', cls: 'bad', short: '离线' },
+};
+
+function setRailStep(idx, cls, desc) {
+  const el = $('qqStep' + idx);
+  if (!el) return;
+  el.className = 'qq-step' + (cls ? ' ' + cls : '');
+  const d = el.querySelector('.qq-step-desc');
+  if (d && desc) d.textContent = desc;
+}
+
+function renderQqProbeResult(probe) {
+  const pill = $('qqProbePill');
+  const hintEl = $('qqProbeHint');
+  const detailEl = $('qqProbeDetail');
+  const badge = $('badgeQq');
+
+  if (!probe || !probe.status) {
+    pill.className = 'as-pill bad';
+    pill.textContent = '探测异常';
+    hintEl.textContent = (probe && probe.error) || '探诊接口暂不可用';
+    detailEl.style.display = 'none';
+    if (badge) badge.textContent = '异常';
+    setRailStep(1, 'bad', '无法连接探诊接口');
+    return;
+  }
+
+  const meta = QQ_STATUS_META[probe.status] || { label: probe.status, cls: 'info', short: probe.status };
+  pill.className = 'as-pill ' + meta.cls;
+  pill.textContent = meta.label;
+  hintEl.textContent = probe.hint || '';
+  if (badge) badge.textContent = meta.short;
+
+  const httpInfo = probe.http || {};
+  const wsInfo = probe.ws || {};
+  const loginInfo = probe.login || {};
+
+  // 更新 4 步进度轨前两步
+  if (httpInfo.reachable || wsInfo.reachable) {
+    setRailStep(1, 'ok', `HTTP ${httpInfo.reachable ? '通' : '未通'} · WS ${wsInfo.reachable ? '通' : '未通'}`);
+  } else {
+    setRailStep(1, 'bad', httpInfo.error || '端口未监听');
+  }
+  if (probe.status === 'ready' || loginInfo.loggedIn) {
+    setRailStep(2, 'ok', `已登录：${loginInfo.nickname || loginInfo.userId || 'OK'}`);
+  } else if (probe.status === 'auth_failed') {
+    setRailStep(2, 'bad', 'Access Token 校验失败');
+  } else if (probe.status === 'not_logged_in') {
+    setRailStep(2, 'warn', '请在 SnowLuma / NTQQ 扫码登录');
+  } else {
+    setRailStep(2, '', '等待网关连通后核验');
+  }
+
+  detailEl.style.display = 'block';
+  detailEl.innerHTML =
+    '<div class="kv-line"><span class="k">HTTP 网关</span><span class="v">' +
+      escapeHtml(httpInfo.url || '—') + ' · ' + (httpInfo.reachable ? ('连通 (' + (httpInfo.statusCode || 200) + ')') : ('未通 (' + escapeHtml(httpInfo.error || 'offline') + ')')) +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">正向 WS 端口</span><span class="v">' +
+      escapeHtml(wsInfo.url || '—') + ' · ' + (wsInfo.reachable ? '连通' : ('未通 (' + escapeHtml(wsInfo.error || 'offline') + ')')) +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">QQ 登录态</span><span class="v">' +
+      (loginInfo.loggedIn ? ('已登录 · ' + escapeHtml(loginInfo.nickname || loginInfo.userId || 'OK')) : '未登录') +
+    '</span></div>' +
+    '<div class="kv-line"><span class="k">Token 凭据</span><span class="v">' +
+      (probe.hasToken ? ('已加载（脱敏 · ' + escapeHtml(probe.tokenSource || 'mem') + '）') : '无') +
+    '</span></div>';
+}
+
+function renderQqConnectSteps(steps, connected) {
+  const host = $('qqConnectSteps');
+  if (!Array.isArray(steps) || !steps.length) {
+    host.style.display = 'none';
+    return;
+  }
+  setRailStep(3, connected ? 'ok' : 'warn', connected ? '配置已原子落盘' : '请查看下方步骤详情');
+  setRailStep(4, connected ? 'ok' : 'warn', connected ? 'Ingress & Outbox 已热重连' : '等待通道就绪');
+  host.style.display = 'block';
+  host.innerHTML = steps.map((s) => (
+    '<div class="kv-line">' +
+      '<span class="k"><span class="as-pill ' + (s.ok ? 'ok' : 'warn') + '" style="margin-right:6px">' + (s.ok ? '✓' : '!') + '</span>' + escapeHtml(s.id || 'step') + '</span>' +
+      '<span class="v" style="font-family:inherit">' + escapeHtml(s.detail || '') + '</span>' +
+    '</div>'
+  )).join('');
+}
+
+async function runQqProbe(silent = false) {
+  const btn = $('btnQqProbe');
+  if (btn) btn.disabled = true;
+  try {
+    const qs = new URLSearchParams();
+    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
+    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
+    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
+    if (hUrl) qs.set('httpUrl', hUrl);
+    if (wUrl) qs.set('wsUrl', wUrl);
+    if (cfgP) qs.set('onebotConfigPath', cfgP);
+    const url = '/api/aurabot/qq-probe' + (qs.toString() ? '?' + qs.toString() : '');
+    const res = await apiGet(url, { timeoutMs: 10000 });
+    renderQqProbeResult(res);
+    if (!silent) {
+      toast(res && res.status === 'ready' ? 'QQ / OneBot 网关已就绪' : ((res && res.hint) || '探测完成'), res && res.status === 'ready' ? 'ok' : 'warn');
+    }
+  } catch (err) {
+    renderQqProbeResult({ status: 'gateway_offline', hint: '探测请求异常：' + err.message });
+    if (!silent) toast('探测失败：' + err.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runQqConnect() {
+  const btn = $('btnQqConnect');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {};
+    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
+    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
+    const tok = ($('qqToken') && $('qqToken').value || '').trim();
+    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
+    if (hUrl) payload.httpUrl = hUrl;
+    if (wUrl) payload.wsUrl = wUrl;
+    if (tok) payload.token = tok;
+    if (cfgP) payload.onebotConfigPath = cfgP;
+
+    const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 15000 });
+    if (res && res.probe) renderQqProbeResult(res.probe);
+    if (res && res.steps) renderQqConnectSteps(res.steps, Boolean(res.ok && res.connected));
+
+    if (res && res.ok && res.connected) {
+      if ($('qqToken')) $('qqToken').value = '';
+      toast('QQ / OneBot 通道已一键打通并热重连！', 'ok');
+      studio.refresh();
+      refreshAbBadge();
+    } else {
+      const msg = (res && (res.hint || res.why || res.error)) || '通道未就绪，请按上方指引排查';
+      toast(msg, 'warn');
+    }
+  } catch (err) {
+    toast('一键打通失败：' + err.message, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ── 3. 唤醒台账 (Waker) ── */
 function renderWaker() {
   const d = S.wakerData;
   const lv = S.liveData;
@@ -384,10 +544,11 @@ function renderWaker() {
           '<span class="as-pill info">10m 在途投递 ' + inf + '</span>' +
           (fails > 0 ? '<span class="as-pill bad">近期失败 ' + fails + '</span>' : '') +
         '</div>' +
-        '<span style="font-size:11px;color:var(--text-muted,#8693ad)">' +
+        '<span style="font-size:11px;color:var(--text-muted)">' +
           ((st.inflight || st.fails) ? ('另有更早历史记录已折叠（在途 ' + (st.inflight || 0) + ' / 失败 ' + (st.fails || 0) + '）') : '全部为 10 分钟内实时态') +
         '</span>' +
       '</div>';
+    $('badgeBus').textContent = String((w.pending || 0) + inf);
   }
 
   if (!d || d.ok === false) {
@@ -452,13 +613,13 @@ function renderWaker() {
           (e.decision ? '<span class="as-pill ok">判定 ' + escapeHtml(e.decision) + '</span>' : '') +
         '</div>' +
         (e.charterNote ? '<div class="charter-note">宪章理由：' + escapeHtml(e.charterNote) + '</div>' : '') +
-        (e.note ? '<div style="margin-top:4px;font-size:11.5px;color:var(--text-muted,#8693ad)">备注：' + escapeHtml(e.note) + '</div>' : '') +
+        (e.note ? '<div style="margin-top:4px;font-size:11.5px;color:var(--text-muted)">备注：' + escapeHtml(e.note) + '</div>' : '') +
       '</div>' +
       (canDecide
         ? '<div style="display:flex;gap:6px;flex-wrap:wrap;flex:none">' +
-            '<button type="button" class="as-btn as-btn-primary" data-wk="' + escapeHtml(e.key) + '" data-wd="resume" data-wc="pass" style="padding:5px 11px;font-size:12px">放行接手</button>' +
-            '<button type="button" class="as-btn as-btn-ghost" data-wk="' + escapeHtml(e.key) + '" data-wd="hold" data-wc="pass" style="padding:5px 10px;font-size:12px">搁置</button>' +
-            '<button type="button" class="as-btn as-btn-danger" data-wk="' + escapeHtml(e.key) + '" data-wd="drop" data-wc="block" style="padding:5px 10px;font-size:12px">拦截</button>' +
+            '<button type="button" class="as-btn as-btn-primary as-btn-sm" data-wk="' + escapeHtml(e.key) + '" data-wd="resume" data-wc="pass">放行接手</button>' +
+            '<button type="button" class="as-btn as-btn-ghost as-btn-sm" data-wk="' + escapeHtml(e.key) + '" data-wd="hold" data-wc="pass">搁置</button>' +
+            '<button type="button" class="as-btn as-btn-danger as-btn-sm" data-wk="' + escapeHtml(e.key) + '" data-wd="drop" data-wc="block">拦截</button>' +
           '</div>'
         : '') +
     '</div>';
@@ -495,7 +656,7 @@ async function loadWaker() {
   renderWaker();
 }
 
-/* ── 2. Ask 待答提问 ── */
+/* ── 4. 向你提问 (Ask) ── */
 async function submitAnswer(qid, text, cardEl) {
   const trimmed = String(text || '').trim();
   if (!trimmed) { toast('回答不能为空', 'warn'); return; }
@@ -534,7 +695,6 @@ async function loadAsk() {
       for (const q of open) {
         const card = document.createElement('div');
         card.className = 'ask-card' + (q.urgency === 'block' ? ' block' : '');
-
         const metaTags = [];
         if (q.urgency === 'block') metaTags.push('<span class="as-pill warn">阻塞等待中</span>');
         if (q.delivered === false) metaTags.push('<span class="as-pill bad">通知未送达</span>');
@@ -589,7 +749,7 @@ async function loadAsk() {
       ? done.map((q) => (
           '<div class="ask-card" style="opacity:.78">' +
             '<div class="ask-q" style="font-size:14px">' + escapeHtml(q.question || '') + '</div>' +
-            '<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:rgba(94,234,212,.09);font-size:13px;color:var(--status-ok,#5eead4)">' +
+            '<div style="margin-top:8px;padding:8px 11px;border-radius:9px;background:var(--status-ok-bg);font-size:13px;color:var(--status-ok)">' +
               '你的回答：' + escapeHtml(q.answer || '') + (q.answeredAt ? ' · ' + escapeHtml(fmtAgo(q.answeredAt)) : '') +
             '</div>' +
           '</div>'
@@ -600,50 +760,14 @@ async function loadAsk() {
   }
 }
 
-/* ── 3. 内置 Aurabot Native ── */
-async function loadAurabot() {
-  const [st, legacy, ob, qq] = await Promise.all([
-    apiGet('/api/aurabot/status').catch(() => null),
-    apiGet('/api/aurabot').catch(() => null),
-    apiGet('/api/outbox?limit=8').catch(() => null),
+/* ── 5. 事件总线与出站 ── */
+async function loadBusAndOutbox() {
+  const [ob, qq, lv] = await Promise.all([
+    apiGet('/api/outbox?limit=12').catch(() => null),
     apiGet('/api/qq').catch(() => null),
+    apiGet('/api/live').catch(() => null),
   ]);
 
-  const state = (st && st.state) || 'unknown';
-  const mode = (st && st.mode) || 'native';
-  const pillCls = state === 'mounted' ? 'ok' : (state === 'failed' ? 'bad' : (state === 'disabled' ? 'warn' : 'info'));
-  const stateLabel = {
-    mounted: '已挂载运行中',
-    loading: '初始化挂载中',
-    disabled: '配置显式关闭',
-    managed: '托管预检跳过',
-    failed: '挂载失败（已降级）',
-  }[state] || state;
-
-  $('badgeAb').textContent = state === 'mounted' ? mode : state;
-
-  $('abHeroCard').innerHTML =
-    '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:14px;flex-wrap:wrap">' +
-      '<div>' +
-        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-          '<strong style="font-size:16px">Aurabot Native（AgentSoul v4 完整内置社交引擎）</strong>' +
-          '<span class="as-pill ' + pillCls + '">' + escapeHtml(stateLabel) + '</span>' +
-          '<span class="as-pill info">模式：' + escapeHtml(mode) + '</span>' +
-        '</div>' +
-        '<p style="margin:8px 0 0;font-size:13px;color:var(--text-secondary,#b2bfd6);line-height:1.65">' +
-          escapeHtml((st && st.reason) || '读取内置挂载状态中…') +
-        '</p>' +
-        (st && st.error ? '<p style="margin:6px 0 0;font-size:12px;color:var(--status-bad,#f87171);font-family:var(--font-mono,monospace)">错误详情：' + escapeHtml(st.error) + '</p>' : '') +
-        (state === 'disabled'
-          ? '<p style="margin:6px 0 0;font-size:12px;color:var(--text-muted,#8693ad)">排查指引：前往 <a href="/settings" style="color:var(--accent-ice,#8ac4ff)">设置 → 内置 Aurabot Native</a> 打开 <code>aurabot.enabled</code> 并重启 Core。</p>'
-          : (state === 'failed'
-            ? '<p style="margin:6px 0 0;font-size:12px;color:var(--text-muted,#8693ad)">排查指引：请检查 OneBot / 运行配置与启动日志；核心记忆、换气与多宿主能力不受影响。</p>'
-            : '')) +
-      '</div>' +
-      '<a href="/settings" class="as-btn as-btn-ghost" style="text-decoration:none">配置运行模式</a>' +
-    '</div>';
-
-  // 卡 1：出站口 (Outbox)
   const obStats = (ob && ob.stats) || {};
   const obCard =
     '<div class="as-card">' +
@@ -657,159 +781,44 @@ async function loadAurabot() {
       '<div class="kv-line"><span class="k">白名单动作数</span><span class="v">' + ((ob && ob.actions && ob.actions.length) || 0) + ' 项</span></div>' +
     '</div>';
 
-  // 卡 2：QQ 只读工具接线
   const qqClient = (qq && qq.client) || {};
   const qqBridge = (qq && qq.bridge) || {};
   const qqCard =
     '<div class="as-card">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
         '<strong>QQ 只读面 (/api/qq)</strong>' +
-        '<span class="as-pill ' + (qqClient.configured || qqBridge.configured ? 'ok' : 'info') + '">' +
-          ((qq && qq.tools && qq.tools.length) || 0) + ' 个工具' +
-        '</span>' +
+        '<span class="as-pill ' + (qqClient.configured || qqBridge.configured ? 'ok' : 'info') + '">' + ((qq && qq.tools && qq.tools.length) || 0) + ' 个工具</span>' +
       '</div>' +
       '<div class="kv-line"><span class="k">OneBot 客户端</span><span class="v">' + (qqClient.configured ? '已配置' : '未配置') + '</span></div>' +
       '<div class="kv-line"><span class="k">Bridge 控制台</span><span class="v">' + (qqBridge.configured ? '已配置' : '未配置') + '</span></div>' +
       '<div class="kv-line"><span class="k">累计调用</span><span class="v">' + ((qqClient.calls || 0) + (qqBridge.calls || 0)) + ' 次</span></div>' +
-      '<div style="margin-top:8px;font-size:11px;color:var(--text-muted,#8693ad);line-height:1.5">脱敏说明：此视图绝不暴露令牌与私聊正文。</div>' +
     '</div>';
 
-  // 卡 3：资料统计（/api/aurabot 白名单快照）
-  const cnt = (legacy && legacy.counts) || {};
-  const cfg = (legacy && legacy.config) || {};
-  const profileCard =
+  const w = (lv && lv.waiting) || {};
+  const liveCard =
     '<div class="as-card">' +
       '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">' +
-        '<strong>社交资产快照</strong>' +
-        '<span class="as-pill ' + (legacy && legacy.ok ? 'ok' : 'info') + '">' + (legacy && legacy.unconfigured ? '独立原生目录' : (legacy && legacy.ok ? '白名单已读' : '待配置')) + '</span>' +
+        '<strong>实时事件总线 (/api/live)</strong>' +
+        '<span class="as-pill info">10 分钟滑窗</span>' +
       '</div>' +
-      (legacy && legacy.ok
-        ? '<div class="kv-line"><span class="k">人格 / 表情库</span><span class="v">' + (cnt.personas || 0) + ' / ' + (cnt.stickers || 0) + '</span></div>' +
-          '<div class="kv-line"><span class="k">QQ 会话 / 聊天日志</span><span class="v">' + ((legacy.chats && legacy.chats.count) || 0) + ' / ' + (cnt.chatlog || 0) + '</span></div>' +
-          '<div class="kv-line"><span class="k">试运行 / 长任务</span><span class="v">' + (cfg.dryRun ? '试运行' : '实发') + ' · ' + (cfg.longTasks ? '开' : '关') + '</span></div>' +
-          (legacy.mood ? '<div class="kv-line"><span class="k">当前心情值</span><span class="v">' + legacy.mood.value + ' / 100</span></div>' : '')
-        : '<div style="font-size:12px;color:var(--text-muted,#8693ad);line-height:1.65;margin-top:4px">' +
-            escapeHtml((legacy && legacy.error) || '请直接打开下方 Aurabot Native 控制面板查看实时配置与群聊状态。') +
-          '</div>') +
+      '<div class="kv-line"><span class="k">等待中事件</span><span class="v">' + (w.pending || 0) + '</span></div>' +
+      '<div class="kv-line"><span class="k">已拦截事件</span><span class="v">' + (w.blocked || 0) + '</span></div>' +
+      '<div class="kv-line"><span class="k">在途投递 / 失败</span><span class="v">' + ((lv && lv.inflight && lv.inflight.length) || 0) + ' / ' + ((lv && lv.fails && lv.fails.length) || 0) + '</span></div>' +
     '</div>';
 
-  $('abDiagGrid').innerHTML = obCard + qqCard + profileCard;
-}
+  $('busDiagGrid').innerHTML = obCard + qqCard + liveCard;
 
-/* ── 3b. QQ / OneBot 探诊与一键打通连接 ── */
-const QQ_STATUS_META = {
-  ready: { label: '网关与 QQ 已就绪', cls: 'ok' },
-  auth_failed: { label: 'Token 鉴权失败 (401/403)', cls: 'bad' },
-  not_logged_in: { label: '网关在线 · QQ 未扫码登录', cls: 'warn' },
-  gateway_offline: { label: '网关离线 (ECONNREFUSED)', cls: 'bad' },
-};
-
-function renderQqProbeResult(probe) {
-  const pill = $('qqProbePill');
-  const hintEl = $('qqProbeHint');
-  const detailEl = $('qqProbeDetail');
-  if (!probe || !probe.status) {
-    pill.className = 'as-pill bad';
-    pill.textContent = '探测异常';
-    hintEl.textContent = (probe && probe.error) || '探诊接口暂不可用';
-    detailEl.style.display = 'none';
-    return;
-  }
-  const meta = QQ_STATUS_META[probe.status] || { label: probe.status, cls: 'info' };
-  pill.className = 'as-pill ' + meta.cls;
-  pill.textContent = meta.label;
-  hintEl.textContent = probe.hint || '';
-
-  const httpInfo = probe.http || {};
-  const wsInfo = probe.ws || {};
-  const loginInfo = probe.login || {};
-  detailEl.style.display = 'block';
-  detailEl.innerHTML =
-    '<div class="kv-line"><span class="k">HTTP 网关</span><span class="v">' +
-      escapeHtml(httpInfo.url || '—') + ' · ' + (httpInfo.reachable ? ('连通 (' + (httpInfo.statusCode || 200) + ')') : ('未通 (' + escapeHtml(httpInfo.error || 'offline') + ')')) +
-    '</span></div>' +
-    '<div class="kv-line"><span class="k">正向 WS 端口</span><span class="v">' +
-      escapeHtml(wsInfo.url || '—') + ' · ' + (wsInfo.reachable ? '连通' : ('未通 (' + escapeHtml(wsInfo.error || 'offline') + ')')) +
-    '</span></div>' +
-    '<div class="kv-line"><span class="k">QQ 登录态</span><span class="v">' +
-      (loginInfo.loggedIn ? ('已登录 · ' + escapeHtml(loginInfo.nickname || loginInfo.userId || 'OK')) : '未登录') +
-    '</span></div>' +
-    '<div class="kv-line"><span class="k">Token 凭据</span><span class="v">' +
-      (probe.hasToken ? ('已加载（脱敏 · ' + escapeHtml(probe.tokenSource || 'mem') + '）') : '无') +
-    '</span></div>';
-}
-
-function renderQqConnectSteps(steps) {
-  const host = $('qqConnectSteps');
-  if (!Array.isArray(steps) || !steps.length) {
-    host.style.display = 'none';
-    return;
-  }
-  host.style.display = 'block';
-  host.innerHTML = steps.map((s) => (
-    '<div class="kv-line">' +
-      '<span class="k"><span class="as-pill ' + (s.ok ? 'ok' : 'warn') + '" style="margin-right:6px">' + (s.ok ? '✓' : '!') + '</span>' + escapeHtml(s.id || 'step') + '</span>' +
-      '<span class="v" style="font-family:inherit">' + escapeHtml(s.detail || '') + '</span>' +
-    '</div>'
-  )).join('');
-}
-
-async function runQqProbe(silent = false) {
-  const btn = $('btnQqProbe');
-  if (btn) btn.disabled = true;
-  try {
-    const qs = new URLSearchParams();
-    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
-    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
-    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
-    if (hUrl) qs.set('httpUrl', hUrl);
-    if (wUrl) qs.set('wsUrl', wUrl);
-    if (cfgP) qs.set('onebotConfigPath', cfgP);
-    const url = '/api/aurabot/qq-probe' + (qs.toString() ? '?' + qs.toString() : '');
-    const res = await apiGet(url, { timeoutMs: 10000 });
-    renderQqProbeResult(res);
-    if (!silent) {
-      toast(res && res.status === 'ready' ? 'QQ / OneBot 网关已就绪' : ((res && res.hint) || '探测完成'), res && res.status === 'ready' ? 'ok' : 'warn');
-    }
-  } catch (err) {
-    renderQqProbeResult({ status: 'gateway_offline', hint: '探测请求异常：' + err.message });
-    if (!silent) toast('探测失败：' + err.message, 'bad');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function runQqConnect() {
-  const btn = $('btnQqConnect');
-  if (btn) btn.disabled = true;
-  try {
-    const payload = {};
-    const hUrl = ($('qqHttpUrl') && $('qqHttpUrl').value || '').trim();
-    const wUrl = ($('qqWsUrl') && $('qqWsUrl').value || '').trim();
-    const tok = ($('qqToken') && $('qqToken').value || '').trim();
-    const cfgP = ($('qqOnebotCfgPath') && $('qqOnebotCfgPath').value || '').trim();
-    if (hUrl) payload.httpUrl = hUrl;
-    if (wUrl) payload.wsUrl = wUrl;
-    if (tok) payload.token = tok;
-    if (cfgP) payload.onebotConfigPath = cfgP;
-
-    const res = await apiPost('/api/aurabot/qq-connect', payload, { timeoutMs: 15000 });
-    if (res && res.probe) renderQqProbeResult(res.probe);
-    if (res && res.steps) renderQqConnectSteps(res.steps);
-
-    if (res && res.ok && res.connected) {
-      if ($('qqToken')) $('qqToken').value = '';
-      toast('QQ / OneBot 通道已一键打通并热重连！', 'ok');
-      await loadAurabot();
-    } else {
-      const msg = (res && (res.hint || res.why || res.error)) || '通道未就绪，请按上方指引排查';
-      toast(msg, 'warn');
-    }
-  } catch (err) {
-    toast('一键打通失败：' + err.message, 'bad');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
+  const recent = (ob && Array.isArray(ob.recent)) ? ob.recent : [];
+  $('busRecentCard').innerHTML =
+    '<div class="as-card-header"><h3 class="as-card-title">近期出站流水 (Outbox Recent)</h3><span class="as-pill info">' + recent.length + ' 条</span></div>' +
+    (recent.length
+      ? recent.map((item) => (
+          '<div class="kv-line">' +
+            '<span class="k">' + escapeHtml(item.action || item.type || 'event') + ' · ' + escapeHtml(item.target || item.id || '') + '</span>' +
+            '<span class="v">' + escapeHtml(item.status || (item.ok ? 'sent' : 'failed')) + (item.ts ? ' · ' + escapeHtml(fmtAgo(item.ts)) : '') + '</span>' +
+          '</div>'
+        )).join('')
+      : '<div class="as-empty" style="padding:18px">暂无近期出站记录。</div>');
 }
 
 /* ── 事件绑定 ── */
@@ -824,26 +833,19 @@ window.addEventListener('hashchange', () => {
 $('btnQqProbe').addEventListener('click', () => runQqProbe(false));
 $('btnQqConnect').addEventListener('click', () => runQqConnect());
 
-$('btnToggleEmbed').addEventListener('click', () => {
-  S.embedOpen = !S.embedOpen;
-  $('abFrameWrap').classList.toggle('open', S.embedOpen);
-  $('btnToggleEmbed').textContent = S.embedOpen ? '收起内嵌控制面板' : '展开内嵌控制面板';
-  if (S.embedOpen && !$('abIframe').getAttribute('src')) {
-    $('abIframe').setAttribute('src', '/aurabot');
-  }
-});
-
 $('btnRefresh').addEventListener('click', async () => {
-  await Promise.all([loadWaker(), loadAsk(), loadAurabot()]);
-  toast('事件中心数据已刷新', 'ok');
+  await Promise.all([studio.refresh(), refreshAbBadge(), loadWaker(), loadAsk(), loadBusAndOutbox()]);
+  toast('事件中心与工坊数据已刷新', 'ok');
 });
 
 const h = location.hash.replace(/^#/, '');
 if (TABS.has(h)) switchTab(h, false);
 
-Promise.all([loadWaker(), loadAsk(), loadAurabot()]);
+Promise.all([refreshAbBadge(), loadWaker(), loadAsk(), loadBusAndOutbox()]);
 createPoller(loadWaker, 15000, { immediate: false }).start();
 createPoller(loadAsk, 12000, { immediate: false }).start();
+createPoller(refreshAbBadge, 15000, { immediate: false }).start();
 </script>
+<script src="/notify-client.js" defer></script>
 </body>
 </html>

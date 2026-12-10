@@ -235,7 +235,11 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       }
     }
 
-    const parts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events, globalTools };
+    const reloadConfigFromDisk = aurabotHostApi && typeof aurabotHostApi.reloadConfigFromDisk === 'function'
+      ? () => aurabotHostApi.reloadConfigFromDisk()
+      : null;
+
+    const parts = { mode: abMode, services: bridgeServices, sessionController, workspaceRegistry, events: ab.events, globalTools, reloadConfigFromDisk };
     const v = ab.view();
     console.log('  aurabot 已挂载(' + abMode + ')：' + v.routes + ' 个接口 · 变量 ' + v.variables.length + ' 个 · 定时器 ' + v.intervals
       + (abMode === 'native' ? ' · v4原生闭环就绪' : (' · 事件层 ' + (v.events && v.events.ready ? '已就绪' : (v.events ? '未就绪' : '未建')))));
@@ -243,6 +247,7 @@ export async function mountAurabot({ config, control, llm, outbox, getOutbox = n
       aurabot: ab,
       parts,
       globalTools,
+      reloadConfigFromDisk,
       getService: () => (ab && typeof ab.getService === 'function' ? ab.getService('aurabot') : null),
       ingressReceiver,
       status: formatAurabotStatus({ state: 'mounted', mode: abMode }),

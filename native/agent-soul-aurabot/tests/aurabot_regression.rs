@@ -1215,3 +1215,227 @@ async fn test_11_onebot_http_client_and_qq_connect_probe() {
     http_srv.abort();
     ws_srv.abort();
 }
+
+/// 用例 13：单一真相源与零回档持久化回归测试
+/// 覆盖：post_config / post_persona(activate=true) / post_groups_policy / post_title_filter / post_reload
+/// 并在销毁整个 AurabotApiState 后从磁盘重新初始化（模拟重启），断言 100% 零回档、configPath 一致、写盘失败显性报 500。
+#[tokio::test]
+async fn test_13_zero_rollback_persistence_across_restart_and_disk_reload() {
+    let dir = std::env::temp_dir().join(format!("as25-zero-rollback-{}", uuid::Uuid::new_v4()));
+    let config_path = dir.join("config.json");
+    let personas_dir = dir.join("personas");
+    std::fs::create_dir_all(&dir).expect("mkdir tmp");
+
+    let send_req = |app: &axum::Router, method: Method, uri: &str, body: Option<Value>| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let req = match body {
+                Some(v) => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&v).unwrap()))
+                    .unwrap(),
+                None => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, parsed)
+        }
+    };
+
+    let expected_cfg_path = config_path.display().to_string();
+    let expected_data_dir = dir.display().to_string();
+
+    // 阶段 1：首次运行，通过 4 个写接口落盘
+    {
+        let cfg = AurabotConfig::load_from_path(&config_path).expect("load initial");
+        let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+        let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+        let hub = Arc::new(ChatHub::new(64));
+        let personas = Arc::new(PersonaStore::new(personas_dir.clone()));
+        let state = AurabotApiState::with_config_path(
+            cfg,
+            Some(config_path.clone()),
+            storage,
+            tf,
+            hub,
+            personas,
+        );
+        let app = build_router(state);
+
+        // 1) POST /aurabot/api/config
+        let (st1, v1) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/config",
+            Some(json!({
+                "enabled": true,
+                "dryRun": false,
+                "botQQ": "10000001",
+                "ownerQQ": "10000002",
+                "gateway": "onebot",
+                "onebot": {
+                    "httpUrl": "http://127.0.0.1:3002",
+                    "wsUrl": "ws://127.0.0.1:3003/"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        assert_eq!(v1.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(v1.get("dataDir").and_then(Value::as_str), Some(expected_data_dir.as_str()));
+
+        // 2) POST /aurabot/api/personas (activate = true) 必须真实写盘！
+        let (st2, v2) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/personas",
+            Some(json!({
+                "id": "whale-zero-rollback",
+                "name": "小鲸测试卡",
+                "tags": ["稳定", "不回档"],
+                "body": "我是持久化测试人格。",
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(v2.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        assert_eq!(v2.get("current").and_then(Value::as_str), Some("whale-zero-rollback"));
+        assert_eq!(v2.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+
+        // 3) POST /aurabot/api/groups/policy
+        let (st3, v3) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/groups/policy",
+            Some(json!({
+                "policy": {
+                    "mode": "mention",
+                    "cooldownSec": 45,
+                    "engageSec": 180
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(v3.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        assert_eq!(v3.pointer("/policy/cooldownSec").and_then(Value::as_u64), Some(45));
+        assert_eq!(v3.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+
+        // 4) POST /aurabot/api/title-filter
+        let (st4, v4) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/title-filter",
+            Some(json!({
+                "enabled": true,
+                "groups": ["90000001"],
+                "title": "测试头衔",
+                "allowAt": true,
+                "atCooldownSec": 420,
+                "groupAtCooldownSec": 240,
+                "allAllowedGroups": true
+            })),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(v4.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        assert_eq!(v4.pointer("/titleFilter/title").and_then(Value::as_str), Some("测试头衔"));
+        assert_eq!(v4.pointer("/titleFilter/atCooldownSec").and_then(Value::as_u64), Some(420));
+        assert_eq!(v4.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+    } // 此处彻底销毁阶段 1 的所有内存态
+
+    // 阶段 2：完全从磁盘重新初始化（模拟进程重启），验证 100% 零回档
+    {
+        let cfg = AurabotConfig::load_from_path(&config_path).expect("reload after restart");
+        let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+        let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+        let hub = Arc::new(ChatHub::new(64));
+        let personas = Arc::new(PersonaStore::new(personas_dir.clone()));
+        let state = AurabotApiState::with_config_path(
+            cfg,
+            Some(config_path.clone()),
+            storage,
+            tf,
+            hub,
+            personas,
+        );
+        let app = build_router(state);
+
+        let (st_cfg, v_cfg) = send_req(&app, Method::GET, "/aurabot/api/config", None).await;
+        assert_eq!(st_cfg, StatusCode::OK);
+        assert_eq!(v_cfg.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+        assert_eq!(v_cfg.pointer("/config/enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(v_cfg.pointer("/config/dryRun").and_then(Value::as_bool), Some(false));
+        assert_eq!(v_cfg.pointer("/config/botQq").and_then(Value::as_str), Some("10000001"));
+        assert_eq!(v_cfg.pointer("/config/ownerQq").and_then(Value::as_str), Some("10000002"));
+        assert_eq!(v_cfg.pointer("/config/persona/current").and_then(Value::as_str), Some("whale-zero-rollback"));
+        assert_eq!(v_cfg.pointer("/config/group/cooldownSec").and_then(Value::as_u64), Some(45));
+        assert_eq!(v_cfg.pointer("/config/titleFilter/title").and_then(Value::as_str), Some("测试头衔"));
+        assert_eq!(v_cfg.pointer("/config/titleFilter/atCooldownSec").and_then(Value::as_u64), Some(420));
+
+        // 模拟外部进程（如 Web 面板）修改了磁盘 config.json，验证 POST /aurabot/api/reload 立即同步
+        let mut ext_cfg = AurabotConfig::load_from_path(&config_path).expect("ext load");
+        ext_cfg.owner_name = "外部已更新昵称".to_string();
+        ext_cfg.save_to_path(&config_path).expect("ext save");
+
+        let (st_rel, v_rel) = send_req(&app, Method::POST, "/aurabot/api/reload", None).await;
+        assert_eq!(st_rel, StatusCode::OK);
+        assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
+        assert_eq!(v_rel.pointer("/config/ownerName").and_then(Value::as_str), Some("外部已更新昵称"));
+        assert_eq!(v_rel.get("configPath").and_then(Value::as_str), Some(expected_cfg_path.as_str()));
+    }
+
+    // 阶段 3：验证写盘失败（目标路径被目录占用）时绝不静默吞错，必须返回 HTTP 500 + savedToDisk=false
+    {
+        let bad_dir = dir.join("blocked-as-dir");
+        std::fs::create_dir_all(&bad_dir).expect("mkdir blocking dir");
+        let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+        let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+        let hub = Arc::new(ChatHub::new(64));
+        let personas = Arc::new(PersonaStore::new(personas_dir.clone()));
+        let state = AurabotApiState::with_config_path(
+            AurabotConfig::default(),
+            Some(bad_dir.clone()),
+            storage,
+            tf,
+            hub,
+            personas,
+        );
+        let app = build_router(state);
+
+        let (st_gp, v_gp) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/groups/policy",
+            Some(json!({ "policy": { "cooldownSec": 99 } })),
+        )
+        .await;
+        assert_eq!(st_gp, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(v_gp.get("ok").and_then(Value::as_bool), Some(false));
+        assert_eq!(v_gp.get("savedToDisk").and_then(Value::as_bool), Some(false));
+
+        let (st_tf, v_tf) = send_req(
+            &app,
+            Method::POST,
+            "/aurabot/api/title-filter",
+            Some(json!({ "enabled": true, "title": "不应静默成功" })),
+        )
+        .await;
+        assert_eq!(st_tf, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(v_tf.get("ok").and_then(Value::as_bool), Some(false));
+        assert_eq!(v_tf.get("savedToDisk").and_then(Value::as_bool), Some(false));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

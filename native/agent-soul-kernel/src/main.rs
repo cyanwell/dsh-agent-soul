@@ -1744,4 +1744,146 @@ mod tests {
             Some("1")
         ));
     }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_restart_zero_rollback_full_lifecycle() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-ab-restart-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let expected_cfg_path = dir.join("aurabot").join("config.json").display().to_string();
+
+        // 1) 首次启动内核 AurabotRuntimeState，执行四类写盘接口
+        {
+            let app = build_app(make_test_state(&dir));
+
+            let (st1, _, v1) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/config",
+                Some(json!({
+                    "enabled": true,
+                    "dryRun": false,
+                    "botQQ": "10000001",
+                    "ownerQQ": "10000002",
+                    "gateway": "onebot",
+                    "onebot": {
+                        "httpUrl": "http://127.0.0.1:3002",
+                        "wsUrl": "ws://127.0.0.1:3003/"
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st1, StatusCode::OK);
+            assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v1.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+
+            let (st2, _, v2) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/personas",
+                Some(json!({
+                    "id": "kernel-restarted-persona",
+                    "name": "重启测试人设",
+                    "tags": ["持久化"],
+                    "body": "重启后依然激活。",
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(st2, StatusCode::OK);
+            assert_eq!(v2.get("savedToDisk").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v2.get("current").and_then(Value::as_str),
+                Some("kernel-restarted-persona")
+            );
+
+            let (st3, _, v3) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/groups/policy",
+                Some(json!({
+                    "policy": { "mode": "mention", "cooldownSec": 66 }
+                })),
+            )
+            .await;
+            assert_eq!(st3, StatusCode::OK);
+            assert_eq!(v3.get("savedToDisk").and_then(Value::as_bool), Some(true));
+
+            let (st4, _, v4) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/title-filter",
+                Some(json!({
+                    "enabled": true,
+                    "title": "重启不丢头衔",
+                    "atCooldownSec": 510,
+                    "groupAtCooldownSec": 260
+                })),
+            )
+            .await;
+            assert_eq!(st4, StatusCode::OK);
+            assert_eq!(v4.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        } // 彻底销毁第一个 AppState / AurabotRuntimeState
+
+        // 2) 重新 init 整个内核状态（模拟重启），验证 100% 零回档且 configPath 完全一致
+        {
+            let app2 = build_app(make_test_state(&dir));
+
+            let (st_st, _, v_st) =
+                oneshot_json(&app2, http::Method::GET, "/kernel/aurabot/status", None).await;
+            assert_eq!(st_st, StatusCode::OK);
+            assert_eq!(
+                v_st.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+            assert_eq!(
+                v_st.pointer("/config/enabled").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                v_st.pointer("/config/dryRun").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                v_st.pointer("/config/persona/current").and_then(Value::as_str),
+                Some("kernel-restarted-persona")
+            );
+            assert_eq!(
+                v_st.pointer("/config/group/cooldownSec")
+                    .and_then(Value::as_u64),
+                Some(66)
+            );
+            assert_eq!(
+                v_st.pointer("/config/titleFilter/title").and_then(Value::as_str),
+                Some("重启不丢头衔")
+            );
+            assert_eq!(
+                v_st.pointer("/config/titleFilter/atCooldownSec")
+                    .and_then(Value::as_u64),
+                Some(510)
+            );
+
+            // 验证 /kernel/aurabot/api/reload 路由可用且返回 configPath
+            let (st_rel, _, v_rel) =
+                oneshot_json(&app2, http::Method::POST, "/kernel/aurabot/api/reload", None).await;
+            assert_eq!(st_rel, StatusCode::OK);
+            assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v_rel.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

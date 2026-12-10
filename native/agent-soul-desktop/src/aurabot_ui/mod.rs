@@ -63,6 +63,8 @@ pub const AURABOT_STUDIO_UI_LABELS: &[&str] = &[
     "有未保存更改",
     "放弃更改",
     "保存生效",
+    "权威配置",
+    "写盘状态",
 ];
 
 /// AuraBot 原生工坊主入口视图。
@@ -322,6 +324,41 @@ fn render_hero_bar(
             {
                 action = Some(AurabotStudioAction::RefreshAll);
             }
+        });
+
+        // 权威配置文件路径与最近真实落盘状态条（零黑盒，字号严格 >= 11.0px）
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let path_display = state
+                .config_path
+                .as_deref()
+                .or(state.status.config_path.as_deref())
+                .unwrap_or("等待微内核回报配置路径...");
+            ui.label(
+                RichText::new("权威配置:")
+                    .size(scaled_px(type_scale::MICRO))
+                    .color(tp.text_muted),
+            );
+            ui.label(
+                RichText::new(path_display)
+                    .monospace()
+                    .size(scaled_px(type_scale::MICRO))
+                    .color(tp.text_secondary),
+            );
+            ui.separator();
+            let save_lbl = state.last_saved_label();
+            let save_col = if state.last_save_error.is_some() {
+                tp.semantic_err
+            } else if state.last_save_succeeded_at.is_some() {
+                tp.semantic_ok
+            } else {
+                tp.text_muted
+            };
+            ui.label(
+                RichText::new(format!("写盘状态: {save_lbl}"))
+                    .size(scaled_px(type_scale::MICRO))
+                    .color(save_col),
+            );
         });
     });
 
@@ -715,8 +752,8 @@ mod tests {
         let mut st = AurabotStudioState::default();
         assert!(!st.draft_config.enabled);
 
-        // 用户点击总开关 -> 加乐观锁
-        st.begin_optimistic_save(Some(true), None, None, 2);
+        // 用户点击总开关 -> 单一写盘权威（ops = 1）加乐观锁
+        st.begin_optimistic_save(Some(true), None, None, 1);
         assert!(st.draft_config.enabled);
         assert!(st.status.enabled);
         assert!(st.is_save_locked());
@@ -738,20 +775,33 @@ mod tests {
             "stale status must NOT bounce status.enabled back to false during save lock"
         );
 
-        // 兼容引擎先成功保存
+        // 单一权威引擎确认落盘成功：提交基线并记录落盘时间
         let mut saved_cfg = AurabotPublicConfigView::default();
         saved_cfg.enabled = true;
         st.commit_saved_config(Some(saved_cfg));
         assert!(st.draft_config.enabled);
         assert!(st.saved_config.enabled);
-
-        // 次级引擎（如 Rust 503）随后失败：绝不回滚也不报致命错误
-        let is_fatal = st.finish_failed_save();
-        assert!(!is_fatal);
-        assert!(st.draft_config.enabled);
+        assert!(!st.dirty);
+        assert!(st.last_save_succeeded_at.is_some());
 
         // 后置 1.8s 保护窗内再来一条旧轮询包：依然不被冲回
         st.apply_remote_config(stale_cfg);
         assert!(st.draft_config.enabled);
+
+        // 再次发起保存但唯一通道写盘失败：绝不静默吞错，必须显性报错且保留 dirty=true
+        st.begin_optimistic_save(Some(false), None, None, 1);
+        let is_fatal = st.finish_failed_save();
+        assert!(is_fatal, "single-writer failure must surface loudly and never be swallowed");
+        assert!(st.dirty, "failed save must keep dirty=true so user knows changes are unsaved");
+        assert!(!st.saving);
+        assert!(!st.is_save_locked());
+
+        // 验证权威路径记录与展示
+        st.update_truth_paths(
+            Some("/tmp/aurabot/config.json".to_string()),
+            Some("/tmp/aurabot".to_string()),
+        );
+        assert_eq!(st.config_path.as_deref(), Some("/tmp/aurabot/config.json"));
+        assert_eq!(st.data_dir.as_deref(), Some("/tmp/aurabot"));
     }
 }

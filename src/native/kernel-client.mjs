@@ -15,22 +15,29 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 
 /**
- * 解析 AuraBot 唯一真相源目录，对齐 Node AuraBot (`src/aurabot/src/core/store.js`)：
+ * 解析 AuraBot 唯一真相源目录，确立一经落盘永不漂移的 4 级确定性优先级：
  *   1. 显式环境变量 `AURABOT_DATA_DIR`
- *   2. 已有配置的 `DSH_HOME/plugins-data/aurabot`（或 `~/.dsh/plugins-data/aurabot`）
- *   3. 回退到当前 AgentSoul 的 `<dataDir>/aurabot`（便携版/纯净安装）
+ *   2. 若便携目录 `<dataDir>/aurabot/config.json` 已存在，优先锁定之（绝不因外部冒出旧文件而跳槽）
+ *   3. 否则若 `DSH_HOME/plugins-data/aurabot/config.json`（或 `~/.dsh/plugins-data/aurabot/config.json`）已存在，沿用之
+ *   4. 否则默认使用当前 AgentSoul 的便携目录 `<dataDir>/aurabot`
  */
 export function resolveAurabotDataDir(dataDir) {
   const explicit = String(process.env.AURABOT_DATA_DIR || '').trim();
-  if (explicit) return explicit;
+  if (explicit) return path.resolve(explicit);
+  const portableDir = path.resolve(path.join(String(dataDir), 'aurabot'));
+  try {
+    if (fs.existsSync(path.join(portableDir, 'config.json'))) {
+      return portableDir;
+    }
+  } catch { /* ignore */ }
   const dshHome = String(process.env.DSH_HOME || '').trim() || path.join(os.homedir(), '.dsh');
-  const dshAurabotDir = path.join(dshHome, 'plugins-data', 'aurabot');
+  const dshAurabotDir = path.resolve(path.join(dshHome, 'plugins-data', 'aurabot'));
   try {
     if (fs.existsSync(path.join(dshAurabotDir, 'config.json'))) {
       return dshAurabotDir;
     }
   } catch { /* ignore */ }
-  return path.join(String(dataDir), 'aurabot');
+  return portableDir;
 }
 
 let activeKernelClient = null;
@@ -229,6 +236,71 @@ export function createKernelClient(opts = {}) {
     }, 500);
     killer.unref?.();
     proc.once('exit', () => clearTimeout(killer));
+  }
+
+  function requestJsonWithStatus(method, reqPath, body = null, timeoutMs = 4000) {
+    if (!ready || !port) {
+      return Promise.resolve({ ok: false, statusCode: 0, body: null, error: 'kernel not ready' });
+    }
+    return new Promise((resolve) => {
+      const payload = body == null ? null : Buffer.from(JSON.stringify(body), 'utf8');
+      const headers = payload
+        ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
+        : undefined;
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        resolve(val);
+      };
+
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        agent: ensureAgent(),
+        headers,
+      }, (res) => {
+        const statusCode = Number(res.statusCode) || 0;
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', (e) => {
+          const msg = String((e && e.message) || e);
+          lastError = msg;
+          finish({ ok: false, statusCode: 0, body: null, error: msg });
+        });
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch {
+            parsed = { ok: false, error: raw ? raw.slice(0, 240) : `HTTP ${statusCode}` };
+          }
+          finish({
+            ok: statusCode >= 200 && statusCode < 300,
+            statusCode,
+            body: parsed,
+            error: statusCode >= 400
+              ? String((parsed && (parsed.error || parsed.message)) || `HTTP ${statusCode}`)
+              : null,
+          });
+        });
+      });
+
+      req.setTimeout(timeoutMs, () => {
+        try { req.destroy(); } catch {}
+        finish({ ok: false, statusCode: 0, body: null, error: 'timeout' });
+      });
+      req.on('error', (e) => {
+        const msg = String((e && e.message) || e);
+        lastError = msg;
+        finish({ ok: false, statusCode: 0, body: null, error: msg });
+      });
+      if (payload) req.write(payload);
+      req.end();
+    });
   }
 
   function requestJson(method, reqPath, body = null, timeoutMs = 4000) {
@@ -705,6 +777,14 @@ export function createKernelClient(opts = {}) {
     return requestJson(method, '/kernel/aurabot/api/' + cleanSub, body, ms);
   }
 
+  function aurabotApiWithStatus(method, subPath, body = null, ms = 4000) {
+    if (!ready || !port) {
+      return Promise.resolve({ ok: false, statusCode: 0, body: null, error: 'Rust 微内核尚未就绪' });
+    }
+    const cleanSub = String(subPath || '').replace(/^\/+/, '');
+    return requestJsonWithStatus(method, '/kernel/aurabot/api/' + cleanSub, body, ms);
+  }
+
   // Domain 5: Pure-Rust rolling-shard tool logs proxy
   function toolLogsPut(rec, ms = 4000) {
     if (!ready || !port || !rec || typeof rec !== 'object') return Promise.resolve(null);
@@ -807,6 +887,8 @@ export function createKernelClient(opts = {}) {
     fsSweepStats,
     aurabotStatus,
     aurabotApi,
+    aurabotApiWithStatus,
+    requestJsonWithStatus,
     toolLogsPut,
     toolLogsGet,
     toolLogsSlice,

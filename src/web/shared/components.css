@@ -308,7 +308,26 @@
   height: 15px;
 }
 
-/* 顶栏紧凑适配：1360px 以下适度收紧导航项间距，避免 1280px 宽时最右侧导航被状态胶囊挤压 */
+/* 顶栏按钮胶囊内小图标 */
+.as-pill-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.as-pill-ico svg {
+  width: 14px;
+  height: 14px;
+}
+
+button.as-chip {
+  cursor: pointer;
+}
+
+/* 顶栏紧凑适配：1380px 以下适度收紧导航项间距，避免 1280px 宽时最右侧导航被状态胶囊挤压 */
 @media (max-width: 1380px) {
   .as-topbar {
     gap: 8px;
@@ -318,7 +337,7 @@
     gap: 2px;
   }
   .as-nav-item {
-    padding: 4px 8px;
+    padding: 4px 9px;
     font-size: 12px;
     gap: 4px;
   }
@@ -331,6 +350,9 @@
   .as-chip-hide-md {
     display: none !important;
   }
+  .as-ver {
+    display: none;
+  }
 }
 
 @media (max-width: 960px) {
@@ -338,17 +360,17 @@
     padding: 0 10px;
     gap: 6px;
   }
-  .as-ver {
-    display: none;
-  }
   .as-nav-item {
-    padding: 4px 8px;
+    padding: 4px 7px;
     font-size: 12px;
     gap: 4px;
   }
   .as-chip {
     padding: 0 7px;
     font-size: 11px;
+  }
+  .as-chip-label-hide-sm {
+    display: none;
   }
 }
 
@@ -1343,10 +1365,51 @@ body:has(.tc-preview-dock.show) .as-toast-stack {
   white-space: nowrap;
 }
 
+.as-theme-popover-wide {
+  width: min(392px, calc(100vw - 24px));
+}
+
+.as-tp-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.as-tp-tab {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.as-tp-tab:hover {
+  border-color: var(--border-glow);
+  color: var(--text-primary);
+}
+
+.as-tp-tab.active {
+  background: var(--bg-active);
+  border-color: var(--accent-ice);
+  color: var(--text-primary);
+}
+
 .as-tp-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+}
+
+.as-tp-grid-scroll {
+  max-height: 286px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .as-tp-swatch {
