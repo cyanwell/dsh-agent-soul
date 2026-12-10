@@ -261,6 +261,86 @@ async fn live_node_agent() {
     compare_with_fixture(&rec.expect("录像").frames(), true);
 }
 
+/// 假 agent 按 requestId 去重（接口方案 §3.5）：同一个 requestId 不开第二轮。
+/// 原回合跑完了，重复请求直接回原来的 stopReason；原回合还在跑，重复请求等它跑完、回同样的结果。
+#[tokio::test]
+#[ignore = "要本机有 node：cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent_dedupes_request_id --exact"]
+async fn live_node_agent_dedupes_request_id() {
+    let link = StdioLink::new("node", [fake_agent().to_string_lossy().into_owned()]);
+    let cancel = CancellationToken::new();
+    let opts = ClientOptions { request_timeout: Duration::from_secs(10), load_timeout: Duration::from_secs(10), prompt_timeout: Some(Duration::from_secs(10)), ..Default::default() };
+    let (conn, mut ev) = AcpConnection::start(link.connect(&cancel).await.expect("拉起假 agent"), opts);
+    // 记下：每轮开头的 affect（数回合）、agent 说的话、回放出来的用户消息和它带的 requestId
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    tokio::spawn(async move {
+        while let Some(e) = ev.recv().await {
+            let s = match e {
+                AcpEvent::ExtNotification { method, .. } if method == ext::notify::AFFECT => "affect".to_string(),
+                AcpEvent::Update(n) => match &n.update {
+                    SessionUpdate::UserMessageChunk(c) => {
+                        let rid = c.meta.as_ref().and_then(|m| m.get(ext::meta::REQUEST_ID)).and_then(Value::as_str).unwrap_or("-");
+                        format!("user {} {rid}", c.content.as_text().unwrap_or(""))
+                    }
+                    SessionUpdate::AgentMessageChunk(c) => format!("say {}", c.content.as_text().unwrap_or("")),
+                    _ => continue,
+                },
+                AcpEvent::Closed { .. } => break,
+                _ => continue,
+            };
+            l.lock().unwrap().push(s);
+        }
+    });
+    let count = |what: &str| log.lock().unwrap().iter().filter(|s| *s == what).count();
+
+    conn.initialize(&InitializeRequest::agentsoul("0.0.0-test"), &cancel).await.unwrap();
+    let sid = conn.new_session(&NewSessionRequest { cwd: "/soul".into(), mcp_servers: vec![], meta: None }, &cancel).await.unwrap().session_id;
+    let ask = |t: &str, rid: &str| {
+        let mut meta = Map::new();
+        meta.insert(ext::meta::REQUEST_ID.into(), json!(rid));
+        PromptRequest { session_id: sid.clone(), prompt: text(t), meta: Some(meta) }
+    };
+
+    // 1. 已经跑完：重复请求直接回原来的 stopReason，不开第二轮
+    assert_eq!(conn.prompt(&ask("你好", "r-1"), &cancel).await.unwrap().stop(), StopReason::EndTurn);
+    assert_eq!(conn.prompt(&ask("你好", "r-1"), &cancel).await.unwrap().stop(), StopReason::EndTurn);
+    assert_eq!(count("affect"), 1, "只跑了一轮");
+
+    // 2. 还在跑：重复请求等原回合跑完，回同样的结果
+    let first = tokio::spawn({
+        let (conn, req, cancel) = (conn.clone(), ask("慢慢想", "r-2"), cancel.clone());
+        async move { conn.prompt(&req, &cancel).await }
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while count("say 我想想……") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "慢回合没开始：{:?}", log.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let dup = tokio::spawn({
+        let (conn, req, cancel) = (conn.clone(), ask("慢慢想", "r-2"), cancel.clone());
+        async move { conn.prompt(&req, &cancel).await }
+    });
+    // 等重复请求发出去（一条连接上的帧按顺序到），再取消原回合
+    while conn.pending_requests() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "重复请求没发出去");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    conn.cancel_turn(&sid).await.unwrap();
+    assert_eq!(first.await.unwrap().unwrap().stop(), StopReason::Cancelled);
+    assert_eq!(dup.await.unwrap().expect("重复请求等到了原回合的结果").stop(), StopReason::Cancelled);
+    // 跑完以后再来一次：直接回原来的结果
+    assert_eq!(conn.prompt(&ask("慢慢想", "r-2"), &cancel).await.unwrap().stop(), StopReason::Cancelled);
+    assert_eq!(count("affect"), 2, "三次 r-2 只跑了一轮");
+    assert_eq!(count("say 我想想……"), 1);
+
+    // 3. 历史里每个 requestId 只有一条用户消息，回放时带回
+    conn.load_session(&LoadSessionRequest { session_id: sid.clone(), cwd: "/soul".into(), mcp_servers: vec![], meta: None }, &cancel).await.unwrap();
+    let users: Vec<String> = log.lock().unwrap().iter().filter(|s| s.starts_with("user ")).cloned().collect();
+    assert_eq!(users, vec!["user 你好 r-1", "user 慢慢想 r-2"]);
+    conn.close();
+}
+
 /// WS 版假 agent 进程：丢掉时杀掉。
 struct NodeWs(Child);
 
