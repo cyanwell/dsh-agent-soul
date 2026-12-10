@@ -31,10 +31,20 @@ targets:
     dependencies:
       - package: SoulCore
         product: SoulCore
+    # 钥匙串权限：KeychainCipher 要用。模拟器上用 ad-hoc 签名（"-"）就能带上，不需要开发者账号。
+    # 出 ipa 那一步 CI 用 CODE_SIGNING_ALLOWED=NO，不受这里影响；真机安装时由使用者用自己的 Apple ID 重签。
+    entitlements:
+      path: AgentSoul/AgentSoul.entitlements
+      properties:
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)dev.agentsoul.mobile
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile
         PRODUCT_NAME: AgentSoul
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: AgentSoul
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -43,6 +53,27 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
         ENABLE_PREVIEWS: YES
+
+  # SoulCore 的 XCTest 托管在 App 里跑：SwiftPM 测试包在模拟器上没有宿主 App，拿不到钥匙串权限
+  # （errSecMissingEntitlement -34018）。源码直接用 ../SoulCore/Tests/SoulCoreTests，不复制；用例原样跑。
+  SoulCoreHostedTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ../SoulCore/Tests/SoulCoreTests
+    dependencies:
+      - target: AgentSoul
+      - package: SoulCore
+        product: SoulCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.soulcoretests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AgentSoul.app/AgentSoul"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
 
   AgentSoulUITests:
     type: bundle.ui-testing
@@ -62,8 +93,10 @@ schemes:
     build:
       targets:
         AgentSoul: all
+        SoulCoreHostedTests: [test]
         AgentSoulUITests: [test]
     test:
       config: Debug
       targets:
+        - SoulCoreHostedTests
         - AgentSoulUITests
