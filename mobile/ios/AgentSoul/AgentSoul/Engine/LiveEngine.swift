@@ -1575,11 +1575,9 @@ final class LiveEngine: EngineApi, @unchecked Sendable {
 
     func heartbeat(_ reason: HeartbeatReason, deadlineMs: UInt64?) async -> HeartbeatResult {
         let t = LiveEngine.trigger(reason)
-        // 绑定里 heartbeat 不抛；写成 try? 是为了万一生成成 throws 也能编过
-        if let o = try? await engine.heartbeat(trigger: t, deadlineMs: deadlineMs) {
-            return LiveEngine.heartbeatResult(o)
-        }
-        return HeartbeatResult(runId: nil, ran: false, skipped: "心跳没能跑起来", resumed: false, steps: [], autonomy: nil)
+        // 绑定里 heartbeat 是 async、不抛（已按 FFI 17 生成物核对），不写 try
+        let o = await engine.heartbeat(trigger: t, deadlineMs: deadlineMs)
+        return LiveEngine.heartbeatResult(o)
     }
 
     func heartbeatPolicy() async -> HeartbeatPlan {
