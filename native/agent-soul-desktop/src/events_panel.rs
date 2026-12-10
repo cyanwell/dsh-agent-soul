@@ -922,10 +922,16 @@ impl EventsPanelState {
 
             ApiExtEvent::Waker(res) => {
                 self.refreshing = false;
-                if let Ok(w) = res {
-                    self.waker = Some(w.clone());
+                match res {
+                    Ok(w) => {
+                        self.waker = Some(w.clone());
+                        None
+                    }
+                    Err(e) => {
+                        self.last_error = Some(e.clone());
+                        Some((format!("读取唤醒台账失败: {e}"), false))
+                    }
                 }
-                None
             }
 
             ApiExtEvent::WakerDecided { key, result } => {
@@ -934,16 +940,40 @@ impl EventsPanelState {
                 }
                 match result {
                     Ok(r) if r.ok => {
+                        if key == WAKER_DRILL_KEY {
+                            self.waker_filter = WakerViewFilter::Act;
+                            return Some((
+                                "已生成安全演练唤醒（进入待拍板视图，可验证拍板流转）".to_string(),
+                                true,
+                            ));
+                        }
                         self.waker_notes.remove(key);
+                        let next_stage = r
+                            .event
+                            .as_ref()
+                            .and_then(|v| v.get("stage"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         if let Some(w) = &mut self.waker {
-                            let before = w.views.act.len();
                             w.views.act.retain(|it| it.key != *key);
-                            if w.views.act.len() < before {
-                                w.counts.act = w.views.act.len();
-                                w.counts.done = w.counts.done.saturating_add(1);
+                            w.counts.act = w.views.act.len();
+                            if next_stage != "auditing" && next_stage != "stuck" {
+                                w.views.audit.retain(|it| it.key != *key);
+                                w.counts.audit = w.views.audit.len();
+                            }
+                            if next_stage != "blocked" {
+                                w.views.blocked.retain(|it| it.key != *key);
+                                w.counts.blocked = w.views.blocked.len();
                             }
                         }
-                        Some(("已写入唤醒台账拍板决定".to_string(), true))
+                        let msg = match next_stage {
+                            "done" => "已批准放行并写入唤醒台账（已完成）",
+                            "blocked" => "已拒绝拦截并写入唤醒台账（已拦截）",
+                            "auditing" => "已转入唤醒台账审计队列（审计）",
+                            "held" => "已搁置并写入唤醒台账",
+                            _ => "已写入唤醒台账拍板决定",
+                        };
+                        Some((msg.to_string(), true))
                     }
                     Ok(r) => Some((
                         r.error
@@ -2354,6 +2384,87 @@ fn render_aurabot_qq_tab(
 // 子页 2：唤醒台账 (Waker)
 // ═════════════════════════════════════════════════════════════════════════════
 
+const WAKER_DRILL_KEY: &str = "__drill__";
+
+fn build_waker_drill_request() -> WakerDecideRequest {
+    WakerDecideRequest {
+        key: WAKER_DRILL_KEY.to_string(),
+        decision: Some("drill".to_string()),
+        charter: None,
+        charter_note: None,
+        note: Some("桌面端人工触发台账全链路安全演练".to_string()),
+    }
+}
+
+fn build_waker_approve_request(key: &str, note: Option<String>, from_blocked: bool) -> WakerDecideRequest {
+    WakerDecideRequest {
+        key: key.to_string(),
+        decision: Some("resume".to_string()),
+        charter: Some("pass".to_string()),
+        charter_note: if from_blocked {
+            Some("桌面端人工复核解封放行".to_string())
+        } else {
+            None
+        },
+        note,
+    }
+}
+
+fn build_waker_audit_request(key: &str, note: Option<String>) -> WakerDecideRequest {
+    WakerDecideRequest {
+        key: key.to_string(),
+        decision: Some("audit".to_string()),
+        charter: Some("ask".to_string()),
+        charter_note: Some("桌面端转入人工审计复核".to_string()),
+        note,
+    }
+}
+
+fn build_waker_block_request(key: &str, note: Option<String>) -> WakerDecideRequest {
+    let reason = note
+        .clone()
+        .unwrap_or_else(|| "桌面端人工拒绝拦截".to_string());
+    WakerDecideRequest {
+        key: key.to_string(),
+        decision: Some("block".to_string()),
+        charter: Some("block".to_string()),
+        charter_note: Some(reason),
+        note,
+    }
+}
+
+fn waker_stage_label_zh(stage: &str) -> &str {
+    match stage {
+        "pending" => "待处理",
+        "woken" => "待拍板",
+        "done" => "已完成",
+        "held" => "已搁置",
+        "auditing" => "待审计",
+        "stuck" => "唤醒超时",
+        "blocked" => "已拦截",
+        other => other,
+    }
+}
+
+fn waker_charter_label_zh(charter: &str) -> &str {
+    match charter {
+        "pass" => "宪章放行",
+        "ask" => "宪章待审",
+        "block" => "宪章拦截",
+        "unchecked" => "未经审核",
+        other => other,
+    }
+}
+
+fn waker_decision_label_zh(decision: &str) -> &str {
+    match decision {
+        "resume" => "批准放行",
+        "hold" => "搁置/拦截",
+        "audit" => "转入审计",
+        other => other,
+    }
+}
+
 fn render_waker_tab(
     ui: &mut Ui,
     api: &ApiHub,
@@ -2361,7 +2472,7 @@ fn render_waker_tab(
     elapsed: f32,
 ) {
     let tp = active_palette();
-    glass_section_box(ui, crate::theme::active_palette().semantic_warn, |ui| {
+    glass_section_box(ui, tp.semantic_warn, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 crate::ui_kit::bold_text("唤醒台账五视图", 14.0, tp.text_primary),
@@ -2385,7 +2496,12 @@ fn render_waker_tab(
                                 })
                                 .unwrap_or(0);
                             let label = format!("{} ({cnt})", f.label_zh());
-                            if mini_toggle_chip(ui, &label, state.waker_filter == f, crate::theme::active_palette().semantic_warn)
+                            let chip_accent = if f == WakerViewFilter::Blocked && cnt > 0 {
+                                tp.semantic_err
+                            } else {
+                                tp.semantic_warn
+                            };
+                            if mini_toggle_chip(ui, &label, state.waker_filter == f, chip_accent)
                                 .clicked()
                             {
                                 state.waker_filter = f;
@@ -2398,20 +2514,35 @@ fn render_waker_tab(
                 filter_slot,
                 filter_inner.response.rect,
                 11.0,
-                crate::theme::active_palette().semantic_warn,
+                tp.semantic_warn,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if action_pill_button(
                     ui,
                     Some(IconKind::RefreshSync),
                     "刷新台账",
-                    crate::theme::active_palette().semantic_warn,
+                    tp.semantic_warn,
                     false,
                     elapsed,
                 )
                 .clicked()
                 {
                     api.fetch_waker();
+                }
+                let drill_busy = state.waker_busy_key.as_deref() == Some(WAKER_DRILL_KEY);
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Play),
+                    if drill_busy { "演练中..." } else { "演练唤醒" },
+                    tp.accent_primary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !drill_busy
+                {
+                    state.waker_busy_key = Some(WAKER_DRILL_KEY.to_string());
+                    api.decide_waker(build_waker_drill_request());
                 }
             });
         });
@@ -2435,10 +2566,54 @@ fn render_waker_tab(
                 .waker
                 .as_ref()
                 .and_then(|w| w.why.as_deref())
-                .unwrap_or("当前视图下暂无唤醒记录");
+                .filter(|s| !s.is_empty())
+                .unwrap_or("当前筛选视图下暂无唤醒记录。");
             ui.label(
                 RichText::new(reason)
                     .size(12.5)
+                    .color(tp.text_muted),
+            );
+            if let Some(w) = state.waker.as_ref() {
+                let non_empty_others: Vec<(WakerViewFilter, usize)> = WakerViewFilter::ALL
+                    .into_iter()
+                    .filter(|f| *f != state.waker_filter)
+                    .filter_map(|f| {
+                        let cnt = match f {
+                            WakerViewFilter::Act => w.counts.act,
+                            WakerViewFilter::Done => w.counts.done,
+                            WakerViewFilter::Audit => w.counts.audit,
+                            WakerViewFilter::Auto => w.counts.auto,
+                            WakerViewFilter::Blocked => w.counts.blocked,
+                        };
+                        if cnt > 0 { Some((f, cnt)) } else { None }
+                    })
+                    .collect();
+                if !non_empty_others.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("其他视图已有记录，可点击直达：")
+                                .size(12.0)
+                                .color(tp.text_secondary),
+                        );
+                        for (f, cnt) in non_empty_others {
+                            let jump_label = format!("查看{} ({cnt})", f.label_zh());
+                            let jump_accent = if f == WakerViewFilter::Blocked {
+                                tp.semantic_err
+                            } else {
+                                tp.semantic_warn
+                            };
+                            if mini_toggle_chip(ui, &jump_label, false, jump_accent).clicked() {
+                                state.waker_filter = f;
+                            }
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("提示：点击右上角「演练唤醒」可写入一条安全测试记录，用于现场验证批准放行、转审计、拒绝拦截与持久化闭环。")
+                    .size(11.5)
                     .color(tp.text_muted),
             );
             return;
@@ -2446,117 +2621,195 @@ fn render_waker_tab(
 
         let mut decide_req: Option<WakerDecideRequest> = None;
         for item in &items {
-            let can_decide = state.waker_filter == WakerViewFilter::Act;
-            let accent = if can_decide {
-                crate::theme::active_palette().semantic_warn
+            let is_blocked_view = state.waker_filter == WakerViewFilter::Blocked
+                || item.stage.as_deref() == Some("blocked")
+                || item.charter.as_deref() == Some("block");
+            let can_decide = matches!(
+                state.waker_filter,
+                WakerViewFilter::Act | WakerViewFilter::Audit | WakerViewFilter::Blocked
+            );
+            let accent = if is_blocked_view {
+                tp.semantic_err
+            } else if state.waker_filter == WakerViewFilter::Act
+                || state.waker_filter == WakerViewFilter::Audit
+            {
+                tp.semantic_warn
             } else {
                 tp.accent_secondary
             };
             accent_item_card(ui, accent, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            crate::ui_kit::bold_text(if item.title.is_empty() {
-                                item.key.as_str()
-                            } else {
-                                item.title.as_str()
-                            }, 14.0, tp.text_primary),
-                        );
-                        if let Some(tier) = item.tier.as_deref() {
-                            mini_badge(ui, tier, tp.accent_primary);
-                        }
-                        if let Some(stage) = item.stage.as_deref() {
-                            mini_badge(ui, stage, accent);
-                        }
-                        if let Some(dec) = item.decision.as_deref() {
-                            mini_badge(ui, dec, crate::theme::active_palette().semantic_ok);
-                        }
-                    });
-                    ui.add_space(5.0);
-                    let meta_line = format!(
-                        "键: {}  |  来源: {}  |  时间: {}",
-                        item.key,
-                        item.from.as_deref().unwrap_or("--"),
-                        item.t.as_deref().unwrap_or("--")
-                    );
-                    ui.label(
-                        RichText::new(meta_line)
-                            .size(11.0)
-                            .monospace()
-                            .color(tp.text_muted),
-                    );
-                    if let Some(note) = item
-                        .note
-                        .as_deref()
-                        .or(item.charter_note.as_deref())
-                        .filter(|s| !s.is_empty())
-                    {
-                        ui.add_space(5.0);
-                        ui.label(
-                            RichText::new(note)
-                                .size(12.5)
-                                .color(tp.text_secondary),
-                        );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(crate::ui_kit::bold_text(
+                        if item.title.is_empty() {
+                            item.key.as_str()
+                        } else {
+                            item.title.as_str()
+                        },
+                        14.0,
+                        tp.text_primary,
+                    ));
+                    if let Some(tier) = item.tier.as_deref().filter(|s| !s.is_empty()) {
+                        mini_badge(ui, tier, tp.accent_primary);
                     }
+                    if let Some(stage) = item.stage.as_deref().filter(|s| !s.is_empty()) {
+                        mini_badge(ui, waker_stage_label_zh(stage), accent);
+                    }
+                    if let Some(charter) = item.charter.as_deref().filter(|s| !s.is_empty()) {
+                        let charter_col = match charter {
+                            "pass" => tp.semantic_ok,
+                            "block" => tp.semantic_err,
+                            "ask" => tp.semantic_warn,
+                            _ => tp.text_muted,
+                        };
+                        mini_badge(ui, waker_charter_label_zh(charter), charter_col);
+                    }
+                    if let Some(dec) = item.decision.as_deref().filter(|s| !s.is_empty()) {
+                        let dec_col = if dec == "resume" {
+                            tp.semantic_ok
+                        } else if is_blocked_view {
+                            tp.semantic_err
+                        } else {
+                            tp.semantic_warn
+                        };
+                        mini_badge(ui, waker_decision_label_zh(dec), dec_col);
+                    }
+                });
+                ui.add_space(5.0);
+                let meta_line = format!(
+                    "键: {}  |  来源: {}  |  时间: {}",
+                    item.key,
+                    item.from.as_deref().unwrap_or("--"),
+                    item.t.as_deref().unwrap_or("--")
+                );
+                ui.label(
+                    RichText::new(meta_line)
+                        .size(11.5)
+                        .monospace()
+                        .color(tp.text_muted),
+                );
+                if let Some(charter_note) = item
+                    .charter_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.add_space(5.0);
+                    let prefix = if is_blocked_view {
+                        "拦截原因: "
+                    } else {
+                        "宪章说明: "
+                    };
+                    let note_col = if is_blocked_view {
+                        tp.semantic_err
+                    } else {
+                        tp.text_secondary
+                    };
+                    ui.label(
+                        RichText::new(format!("{prefix}{charter_note}"))
+                            .size(12.5)
+                            .color(note_col),
+                    );
+                }
+                if let Some(note) = item
+                    .note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("拍板备注: {note}"))
+                            .size(12.0)
+                            .color(tp.text_secondary),
+                    );
+                }
 
-                    if can_decide {
-                        ui.add_space(9.0);
-                        let note_buf = state.waker_notes.entry(item.key.clone()).or_default();
-                        ui.horizontal(|ui| {
-                            Frame::NONE
-                                .fill(tp.bg_input)
-                                .stroke(Stroke::new(1.0_f32, tp.border_glass))
-                                .corner_radius(CornerRadius::same(9))
-                                .inner_margin(Margin::symmetric(9, 6))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(note_buf)
-                                            .frame(false)
-                                            .hint_text("可选拍板备注...")
-                                            .desired_width(220.0),
-                                    );
-                                });
-                            let busy = state.waker_busy_key.as_deref() == Some(item.key.as_str());
+                if can_decide {
+                    ui.add_space(9.0);
+                    let note_buf = state.waker_notes.entry(item.key.clone()).or_default();
+                    let hint = if state.waker_filter == WakerViewFilter::Blocked {
+                        "可选复核理由（推翻拦截放行时写入）..."
+                    } else {
+                        "可选拍板或拦截理由..."
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        Frame::NONE
+                            .fill(tp.bg_input)
+                            .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(note_buf)
+                                        .frame(false)
+                                        .hint_text(hint)
+                                        .desired_width(220.0),
+                                );
+                            });
+                        let busy = state.waker_busy_key.as_deref() == Some(item.key.as_str());
+                        let approve_label = if busy {
+                            "提交中..."
+                        } else if state.waker_filter == WakerViewFilter::Blocked {
+                            "人工复核放行"
+                        } else {
+                            "批准放行"
+                        };
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::Check),
+                            approve_label,
+                            tp.semantic_ok,
+                            true,
+                            elapsed,
+                        )
+                        .clicked()
+                            && !busy
+                        {
+                            decide_req = Some(build_waker_approve_request(
+                                &item.key,
+                                non_empty(note_buf),
+                                state.waker_filter == WakerViewFilter::Blocked,
+                            ));
+                        }
+                        if state.waker_filter != WakerViewFilter::Audit {
                             if action_pill_button(
                                 ui,
-                                Some(IconKind::Check),
-                                if busy { "提交中..." } else { "放行" },
-                                crate::theme::active_palette().semantic_ok,
-                                true,
-                                elapsed,
-                            )
-                            .clicked()
-                                && !busy
-                            {
-                                decide_req = Some(WakerDecideRequest {
-                                    key: item.key.clone(),
-                                    decision: Some("allow".to_string()),
-                                    charter: None,
-                                    charter_note: None,
-                                    note: non_empty(note_buf),
-                                });
-                            }
-                            if action_pill_button(
-                                ui,
-                                Some(IconKind::Close),
-                                "跳过",
-                                crate::theme::active_palette().semantic_err,
+                                Some(IconKind::Warn),
+                                "转审计",
+                                tp.semantic_warn,
                                 false,
                                 elapsed,
                             )
                             .clicked()
                                 && !busy
                             {
-                                decide_req = Some(WakerDecideRequest {
-                                    key: item.key.clone(),
-                                    decision: Some("skip".to_string()),
-                                    charter: None,
-                                    charter_note: None,
-                                    note: non_empty(note_buf),
-                                });
+                                decide_req = Some(build_waker_audit_request(
+                                    &item.key,
+                                    non_empty(note_buf),
+                                ));
                             }
-                        });
-                    }
-                });
+                        }
+                        if state.waker_filter != WakerViewFilter::Blocked {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Close),
+                                "拒绝拦截",
+                                tp.semantic_err,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                                && !busy
+                            {
+                                decide_req = Some(build_waker_block_request(
+                                    &item.key,
+                                    non_empty(note_buf),
+                                ));
+                            }
+                        }
+                    });
+                }
+            });
             ui.add_space(9.0);
         }
 
@@ -3394,5 +3647,97 @@ mod events_p0_tests {
             });
         });
         assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn test_waker_requests_and_five_views_render() {
+        let drill = build_waker_drill_request();
+        assert_eq!(drill.key, WAKER_DRILL_KEY);
+        assert_eq!(drill.decision.as_deref(), Some("drill"));
+
+        let approve = build_waker_approve_request("k-1", Some("同意执行".to_string()), false);
+        assert_eq!(approve.decision.as_deref(), Some("resume"));
+        assert_eq!(approve.charter.as_deref(), Some("pass"));
+
+        let audit = build_waker_audit_request("k-2", None);
+        assert_eq!(audit.decision.as_deref(), Some("audit"));
+        assert_eq!(audit.charter.as_deref(), Some("ask"));
+
+        let block = build_waker_block_request("k-3", Some("高风险操作拒绝".to_string()));
+        assert_eq!(block.decision.as_deref(), Some("block"));
+        assert_eq!(block.charter.as_deref(), Some("block"));
+        assert_eq!(block.charter_note.as_deref(), Some("高风险操作拒绝"));
+
+        let mut st = EventsPanelState::default();
+        st.sub_tab = EventsSubTab::Waker;
+        let sample: WakerResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "badge": 2,
+                "total": 4,
+                "counts": {"act": 1, "done": 1, "audit": 1, "auto": 1, "blocked": 1},
+                "views": {
+                    "act": [{"key": "k-act", "t": "2026-12-10T10:00:00Z", "title": "待拍板演练", "from": "waker-drill", "tier": "act", "stage": "woken", "charter": "unchecked", "note": "等待拍板"}],
+                    "done": [{"key": "k-done", "t": "2026-12-10T09:00:00Z", "title": "已完成记录", "from": "v4-panel", "tier": "act", "stage": "done", "decision": "resume", "charter": "pass"}],
+                    "audit": [{"key": "k-audit", "t": "2026-12-10T09:30:00Z", "title": "待审计记录", "from": "v4-panel", "tier": "act", "stage": "auditing", "decision": "audit", "charter": "ask", "charterNote": "需人工核查"}],
+                    "auto": [{"key": "k-done", "t": "2026-12-10T09:00:00Z", "title": "已完成记录", "from": "v4-panel", "tier": "act", "stage": "done", "decision": "resume", "charter": "pass"}],
+                    "blocked": [{"key": "k-blk", "t": "2026-12-03T08:41:29Z", "title": "凭据护栏拦截记录", "from": "v4-panel", "tier": "act", "stage": "blocked", "charter": "block", "charterNote": "凭据：请求涉及凭据（token）", "note": "人工复核备注"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(st.apply_ext_event(&ApiExtEvent::Waker(Ok(sample))).is_none());
+
+        // 演练成功回执自动切回 Act
+        st.waker_filter = WakerViewFilter::Blocked;
+        st.waker_busy_key = Some(WAKER_DRILL_KEY.to_string());
+        let drill_toast = st.apply_ext_event(&ApiExtEvent::WakerDecided {
+            key: WAKER_DRILL_KEY.to_string(),
+            result: Ok(crate::models::WakerDecideResponse {
+                ok: true,
+                key: Some("drill|1".to_string()),
+                event: Some(json!({"stage": "woken"})),
+                error: None,
+            }),
+        });
+        assert_eq!(drill_toast.map(|(_, ok)| ok), Some(true));
+        assert_eq!(st.waker_filter, WakerViewFilter::Act);
+        assert!(st.waker_busy_key.is_none());
+
+        // 常规拒绝拦截拍板回执，不乱加 done 计数
+        let dec_toast = st.apply_ext_event(&ApiExtEvent::WakerDecided {
+            key: "k-act".to_string(),
+            result: Ok(crate::models::WakerDecideResponse {
+                ok: true,
+                key: Some("k-act".to_string()),
+                event: Some(json!({"stage": "blocked"})),
+                error: None,
+            }),
+        });
+        assert_eq!(dec_toast.map(|(_, ok)| ok), Some(true));
+        assert_eq!(st.waker.as_ref().unwrap().counts.act, 0);
+        assert_eq!(st.waker.as_ref().unwrap().counts.done, 1);
+
+        // 五视图在四主题下均可正常渲染无 panic
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            for view in WakerViewFilter::ALL {
+                st.waker_filter = view;
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 700.0))),
+                    ..Default::default()
+                };
+                let out = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_events_panel(ui, &api, &mut st, 1.5);
+                    });
+                });
+                assert!(!out.shapes.is_empty());
+            }
+        }
+        set_active_theme(ThemeId::AstralLiquidGlass);
     }
 }

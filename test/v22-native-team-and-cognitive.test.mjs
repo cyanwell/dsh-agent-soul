@@ -130,9 +130,9 @@ test('1. 一等原生插件免手动安装自动激活 + 单实例共享 + 用�
   const bus = new EventBus();
   const deps = makeMinimalServerDeps(tmpDir, { bus });
 
-  // 验证：空 dataDir/plugins 下，三套一等插件全部自动产出描述符
+  // 验证：空 dataDir/plugins 下，全部一等插件自动产出描述符
   const firstClass = createFirstClassRepoPluginDescriptors({ userPluginsDir });
-  assert.deepEqual(firstClass.map((d) => d.id), ['soul-swarm', 'agent-committee', 'dejavu']);
+  assert.deepEqual(firstClass.map((d) => d.id), ['soul-swarm', 'agent-committee', 'dejavu', 'always-on-intent']);
 
   const builtinPlugins = createBuiltinPluginDescriptors({
     includeTelemetry: false,
@@ -214,7 +214,7 @@ test('1. 一等原生插件免手动安装自动激活 + 单实例共享 + 用�
     fs.mkdirSync(fakeUserSwarmDir, { recursive: true });
     fs.writeFileSync(path.join(fakeUserSwarmDir, 'plugin.json'), JSON.stringify({ id: 'soul-swarm', name: 'user-override' }));
     const afterOverride = createFirstClassRepoPluginDescriptors({ userPluginsDir });
-    assert.deepEqual(afterOverride.map((d) => d.id), ['agent-committee', 'dejavu']);
+    assert.deepEqual(afterOverride.map((d) => d.id), ['agent-committee', 'dejavu', 'always-on-intent']);
   } finally {
     await teamHub.dispose();
     cognitiveHub.dispose();
@@ -1088,11 +1088,16 @@ test('6. v2.2.1：默认仅拉起 v4 原生 soul 分身 + 拦截 antigravity/dsh
     assert.equal(addRes.member.host, 'soul');
     assert.equal(addRes.member.status, 'working');
 
-    // 等待原生 runTurn 结束，校验自动汇报发帖 + 状态切回 waiting（杜绝误报空闲监督升级）
-    await new Promise((r) => setTimeout(r, 90));
-    const detail = sw.getSwarmDetail(swarmId);
+    // 等待原生 runTurn 结束，校验自动汇报发帖 + 状态切回 waiting（轮询等待防高并发 CPU 抖动）
+    const waitDeadline = Date.now() + 2000;
+    let detail = sw.getSwarmDetail(swarmId);
+    let scout = detail.ok ? detail.workers.find((w) => w.name === 'scout') : null;
+    while ((!scout || scout.status !== 'waiting') && Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+      detail = sw.getSwarmDetail(swarmId);
+      scout = detail.ok ? detail.workers.find((w) => w.name === 'scout') : null;
+    }
     assert.equal(detail.ok, true);
-    const scout = detail.workers.find((w) => w.name === 'scout');
     assert.ok(scout, 'scout 必须出现在 workers 列表中');
     assert.equal(scout.status, 'waiting', '原生回合完成后应自动切回 waiting');
     assert.ok(

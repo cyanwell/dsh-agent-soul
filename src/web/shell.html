@@ -336,7 +336,7 @@
     gap: 5px;
     padding: 1px 8px;
     border-radius: 999px;
-    font-size: 10.5px;
+    font-size: 11px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-variant-numeric: tabular-nums;
     border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.36));
@@ -400,7 +400,7 @@
     border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
   }
   .step-cap-label {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-muted, #8693ad);
     padding: 0 5px 0 3px;
   }
@@ -647,7 +647,7 @@
   .lung-strip.lv-alert .lung-dot { background: #F97316; color: #F97316; }
   .lung-strip.lv-emergency .lung-dot { background: var(--status-bad, #F87171); color: var(--status-bad, #F87171); animation: blink 1.1s infinite; }
   .lung-lv-badge {
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     padding: 1px 7px;
     border-radius: 999px;
@@ -795,7 +795,7 @@
   }
   .unit-tag {
     display: inline-block;
-    font-size: 10px;
+    font-size: 11px;
     padding: 1px 6px;
     border-radius: 999px;
     background: rgba(138, 196, 255, 0.12);
@@ -1086,7 +1086,7 @@
       <section class="mini-card">
         <div class="mini-card-head">
           <span>水位与内存</span>
-          <span id="vitalsAge" style="font-weight:400;font-size:10.5px;color:var(--text-muted,#8693ad)">5s 刷新</span>
+          <span id="vitalsAge" style="font-weight:400;font-size:11px;color:var(--text-muted,#8693ad)">5s 刷新</span>
         </div>
         <div>
           <div class="kv-row" style="margin-bottom:5px">
@@ -1596,8 +1596,8 @@ function renderSidebar() {
   if (S.searchQuery && S.searchHits !== null) {
     const meta = S.searchMeta || {};
     $('searchEngineBadge').innerHTML = meta.engine === 'rust'
-      ? '<span class="as-pill ok" style="padding:1px 7px;font-size:10px">Rust · ' + (meta.tookMs != null ? meta.tookMs + 'ms' : '极速') + '</span>'
-      : '<span class="as-pill info" style="padding:1px 7px;font-size:10px">全文匹配</span>';
+      ? '<span class="as-pill ok" style="padding:1px 7px;font-size:11px">Rust · ' + (meta.tookMs != null ? meta.tookMs + 'ms' : '极速') + '</span>'
+      : '<span class="as-pill info" style="padding:1px 7px;font-size:11px">全文匹配</span>';
     if (!S.searchHits.length) {
       box.innerHTML = '<div class="as-empty">未在会话帧中找到「' + escapeHtml(S.searchQuery) + '」</div>';
       return;
@@ -1867,7 +1867,7 @@ function appendToolCard(kind, title, payload) {
   const sum = document.createElement('summary');
   const pill = document.createElement('span');
   pill.className = 'as-pill ' + (kind === 'tool_result' ? 'ok' : 'info');
-  pill.style.cssText = 'padding:1px 7px;font-size:10px';
+  pill.style.cssText = 'padding:1px 7px;font-size:11px';
   pill.textContent = kind === 'tool_result' ? '结果' : '工具';
   const label = document.createElement('span');
   label.textContent = title || 'tool';
@@ -1950,7 +1950,7 @@ async function openSession(id) {
     const j = await apiGet('/api/session/' + encodeURIComponent(id) + '/frames?tail=200');
     const frames = Array.isArray(j.frames) ? j.frames : [];
     const eng = j.engine || 'tail';
-    $('stageEngine').innerHTML = '<span class="as-pill ' + (eng === 'rust' ? 'ok' : 'info') + '" style="padding:1px 7px;font-size:10px">' +
+    $('stageEngine').innerHTML = '<span class="as-pill ' + (eng === 'rust' ? 'ok' : 'info') + '" style="padding:1px 7px;font-size:11px">' +
       escapeHtml(eng) + ' · ' + frames.length + ' 帧</span>';
     $('msgsView').innerHTML = '';
     if (!frames.length) {
@@ -2203,13 +2203,13 @@ async function loadHealth() {
     $('mModel').textContent = h.model || '未配置';
     $('mProto').textContent = [h.protocol || '—', h.provider || ''].filter(Boolean).join(' · ');
     if (h.llmReady && h.llmUsable !== false) {
-      $('mReady').innerHTML = '<span class="as-pill ok" style="padding:1px 7px;font-size:10.5px">可用</span>';
+      $('mReady').innerHTML = '<span class="as-pill ok" style="padding:1px 7px;font-size:11px">可用</span>';
       $('composerHint').textContent = '模型 ' + (h.model || '—') + ' · 已就绪 · Enter 发送 / Shift+Enter 换行';
     } else if (h.llmReady && h.llmUsable === false) {
-      $('mReady').innerHTML = '<span class="as-pill warn" style="padding:1px 7px;font-size:10.5px">上次调用报错</span>';
+      $('mReady').innerHTML = '<span class="as-pill warn" style="padding:1px 7px;font-size:11px">上次调用报错</span>';
       $('composerHint').textContent = '最近报错：' + String(h.llmLastError || '请检查模型配额或网络').slice(0, 80);
     } else {
-      $('mReady').innerHTML = '<span class="as-pill bad" style="padding:1px 7px;font-size:10.5px">未配模型</span>';
+      $('mReady').innerHTML = '<span class="as-pill bad" style="padding:1px 7px;font-size:11px">未配模型</span>';
       $('composerHint').innerHTML = '未配置模型密钥，前往 <a href="/settings" style="color:var(--accent-ice,#8ac4ff)">设置</a> 或 <a href="/setup" style="color:var(--accent-ice,#8ac4ff)">首启向导</a> 接入';
     }
     const allTools = Array.isArray(h.tools) ? h.tools : [];
@@ -2443,6 +2443,19 @@ async function boot() {
   const v4First = S.allSessions.find((x) => String(x.id || '').startsWith('s_')) || S.allSessions[0];
   if (v4First && !S.sid) openSession(v4First.id);
   else scheduleContextVitals(120);
+
+  // 支持新手向导通过 /chat?prompt=... 带入开箱示例对话
+  try {
+    const qs = new URLSearchParams(location.search);
+    const presetPrompt = qs.get('prompt');
+    if (presetPrompt && presetPrompt.trim() && $('inp')) {
+      $('inp').value = presetPrompt.trim();
+      $('inp').focus();
+      qs.delete('prompt');
+      const nextUrl = location.pathname + (qs.toString() ? '?' + qs.toString() : '') + (location.hash || '');
+      history.replaceState(null, '', nextUrl);
+    }
+  } catch {}
 
   createPoller(loadVitals, 5000, { immediate: false }).start();
   createPoller(() => { if (!S.busy && S.sid) loadContextVitals(); }, 15000, { immediate: false }).start();

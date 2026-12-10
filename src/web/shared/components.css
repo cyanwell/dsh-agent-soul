@@ -66,7 +66,7 @@
 
 .as-ver {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-muted);
   padding: 1px 6px;
@@ -1352,7 +1352,7 @@ body:has(.tc-preview-dock.show) .as-toast-stack {
 }
 
 .as-tp-current-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   font-family: var(--font-mono);
   color: var(--accent-ice);
   padding: 1px 7px;
@@ -1467,7 +1467,7 @@ body:has(.tc-preview-dock.show) .as-toast-stack {
 
 .as-tp-code {
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   opacity: 0.82;
   position: relative;
   z-index: 1;
@@ -1484,7 +1484,7 @@ body:has(.tc-preview-dock.show) .as-toast-stack {
 }
 
 .as-tp-tag {
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--text-muted);
   font-weight: 500;
 }

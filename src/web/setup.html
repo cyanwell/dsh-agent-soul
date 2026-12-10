@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="agentsoul-build" content="0.0.0">
-<title>AgentSoul v4 · 欢迎启程</title>
+<title>AgentSoul v4 · 5 步新手向导</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
@@ -12,23 +12,23 @@
   body {
     min-height: 100vh;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: center;
-    padding: 28px 16px 40px;
+    padding: 26px 16px 48px;
   }
   .wizard-shell {
-    width: min(880px, 100%);
+    width: min(940px, 100%);
     display: flex;
     flex-direction: column;
     gap: 18px;
-    animation: riseIn .4s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+    animation: riseIn .38s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
   }
   @keyframes riseIn {
-    from { opacity: 0; transform: translateY(14px); }
+    from { opacity: 0; transform: translateY(12px); }
     to { opacity: 1; transform: translateY(0); }
   }
 
-  /* 顶部发光进度轴 */
+  /* 顶部品牌栏与 5 步进度轴 */
   .wiz-top {
     display: flex;
     align-items: center;
@@ -40,177 +40,298 @@
   .wiz-brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 11px;
   }
   .wiz-orb {
-    width: 32px;
-    height: 32px;
+    width: 34px;
+    height: 34px;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #e0f2fe, #8ac4ff 45%, #7c3aed 100%);
-    box-shadow: 0 0 22px rgba(138, 196, 255, 0.45);
+    background: radial-gradient(circle at 35% 30%, #e0f2fe, var(--accent-ice, #8ac4ff) 46%, var(--accent-violet, #7c3aed) 100%);
+    box-shadow: 0 0 22px rgba(118, 169, 250, 0.4);
+    flex: none;
+  }
+  .wiz-brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: .03em;
+    color: var(--text-primary);
+  }
+  .wiz-brand-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 1px;
+  }
+  .wiz-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .stepper-wrap {
+    padding: 12px 16px;
+    border-radius: 16px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
   }
   .stepper {
     display: flex;
     align-items: center;
-    gap: 10px;
+    justify-content: space-between;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
+  .stepper::-webkit-scrollbar { display: none; }
   .step-node {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     font-size: 12.5px;
-    color: var(--text-muted, #8693ad);
+    color: var(--text-muted);
     cursor: pointer;
     user-select: none;
-    transition: color .2s ease;
+    white-space: nowrap;
+    padding: 4px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    transition: all .2s ease;
+  }
+  .step-node:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
   }
   .step-node .num {
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 12px;
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.22));
-    background: rgba(14, 19, 32, 0.8);
-    transition: all .22s ease;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    transition: all .2s ease;
   }
   .step-node.active {
-    color: var(--text-primary, #f3f7ff);
-    font-weight: 500;
+    color: var(--text-primary);
+    font-weight: 600;
+    background: var(--bg-active);
+    border-color: var(--border-glow);
   }
   .step-node.active .num {
-    border-color: var(--accent-ice, #8ac4ff);
-    background: linear-gradient(135deg, rgba(138, 196, 255, 0.28), rgba(167, 139, 250, 0.26));
-    box-shadow: 0 0 18px rgba(138, 196, 255, 0.4);
-    color: #fff;
+    border-color: var(--accent-ice);
+    background: var(--accent-ice);
+    color: var(--bg-void, #070a12);
+    box-shadow: 0 0 14px rgba(118, 169, 250, 0.36);
+  }
+  .step-node.done {
+    color: var(--text-secondary);
   }
   .step-node.done .num {
-    border-color: var(--status-ok, #5eead4);
-    color: var(--status-ok, #5eead4);
+    border-color: var(--status-ok-border);
+    background: var(--status-ok-bg);
+    color: var(--status-ok);
   }
   .step-line {
-    width: 34px;
+    flex: 1 1 16px;
+    min-width: 12px;
     height: 2px;
     border-radius: 2px;
-    background: var(--border-subtle, rgba(168, 198, 255, 0.16));
+    background: var(--border-subtle);
     transition: background .25s ease;
   }
   .step-line.lit {
-    background: linear-gradient(90deg, var(--accent-ice, #8ac4ff), var(--accent-violet, #a78bfa));
+    background: linear-gradient(90deg, var(--accent-ice), var(--accent-violet));
   }
 
-  /* 玻璃主卡 */
+  /* 主玻璃卡片 */
   .wiz-card {
     padding: 26px 28px 24px;
     border-radius: 20px;
-    background: var(--bg-surface, rgba(15, 20, 34, 0.8));
-    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.24));
-    box-shadow: 0 22px 68px rgba(0, 0, 0, 0.45);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-glow);
+    box-shadow: var(--shadow-lg, 0 22px 60px rgba(0, 0, 0, 0.32));
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
   }
   .wiz-step {
     display: none;
-    animation: stepSlide .3s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
+    animation: stepSlide .28s var(--ease-out, cubic-bezier(.16,1,.3,1)) both;
   }
   .wiz-step.active { display: block; }
   @keyframes stepSlide {
-    from { opacity: 0; transform: translateX(12px); }
+    from { opacity: 0; transform: translateX(10px); }
     to { opacity: 1; transform: translateX(0); }
+  }
+  .wiz-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-ice);
+    letter-spacing: .04em;
+    margin-bottom: 6px;
   }
   .wiz-h1 {
     margin: 0 0 8px;
-    font-size: 24px;
-    font-weight: 600;
+    font-size: 23px;
+    font-weight: 700;
     letter-spacing: .01em;
-    color: var(--text-primary, #f3f7ff);
+    color: var(--text-primary);
   }
   .wiz-lead {
     margin: 0 0 20px;
     font-size: 13.5px;
-    color: var(--text-secondary, #b2bfd6);
+    color: var(--text-secondary);
     line-height: 1.68;
   }
 
-  /* Step 1 完整能力网格 */
-  .soul-grid {
+  /* Step 1 · 4 款主题精选卡 */
+  .theme-grid {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 11px;
-    margin-bottom: 22px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 16px;
   }
-  .soul-tile {
-    padding: 13px 14px;
-    border-radius: 13px;
-    background: rgba(10, 14, 24, 0.58);
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.13));
+  .theme-card {
+    padding: 14px;
+    border-radius: 15px;
+    border: 1.5px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    text-align: left;
+    cursor: pointer;
     display: flex;
     flex-direction: column;
+    gap: 11px;
+    transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease;
+    color: var(--text-primary);
+  }
+  .theme-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--border-glow);
+  }
+  .theme-card.active {
+    border-color: var(--accent-ice);
+    box-shadow: 0 0 0 2px var(--bg-active), 0 10px 28px rgba(0, 0, 0, 0.16);
+  }
+  .theme-preview {
+    height: 92px;
+    border-radius: 11px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid rgba(128, 128, 128, 0.2);
+  }
+  .theme-preview-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .theme-dots {
+    display: inline-flex;
     gap: 5px;
   }
-  .soul-tile strong {
-    font-size: 13.5px;
-    color: var(--text-primary, #eef3ff);
+  .theme-dots i {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.22);
   }
-  .soul-tile span {
-    font-size: 11.5px;
-    line-height: 1.55;
-    color: var(--text-muted, #8c9ab5);
+  .theme-scheme-tag {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    background: rgba(0, 0, 0, 0.28);
+    color: inherit;
+    backdrop-filter: blur(6px);
+  }
+  .theme-preview-mock {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .theme-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .theme-meta-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+  .theme-meta-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+  .wiz-note-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 11px 14px;
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-secondary);
   }
 
-  /* Step 2 三种模型路径 */
-  .mode-tabs {
+  /* Step 2 · 供应商卡片与模型探测 */
+  .provider-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 10px;
-    margin-bottom: 18px;
+    margin-bottom: 16px;
   }
-  .mode-btn {
-    padding: 13px 14px;
+  .prov-card {
+    padding: 12px 13px;
     border-radius: 13px;
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.15));
-    background: rgba(10, 14, 24, 0.55);
-    color: var(--text-secondary, #b2bfd6);
+    border: 1.5px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
     text-align: left;
     cursor: pointer;
-    transition: all .18s ease;
     display: flex;
     flex-direction: column;
     gap: 4px;
+    transition: all .16s ease;
   }
-  .mode-btn:hover { border-color: var(--border-glow, rgba(138, 196, 255, 0.36)); }
-  .mode-btn.active {
-    background: linear-gradient(140deg, rgba(138, 196, 255, 0.18), rgba(167, 139, 250, 0.14));
-    border-color: var(--border-glow, rgba(138, 196, 255, 0.56));
-    color: var(--text-primary, #fff);
+  .prov-card:hover { border-color: var(--border-glow); color: var(--text-primary); }
+  .prov-card.active {
+    border-color: var(--accent-ice);
+    background: var(--bg-active);
+    color: var(--text-primary);
   }
-  .mode-btn strong { font-size: 13.5px; }
-  .mode-btn span { font-size: 11.5px; color: var(--text-muted, #8fa0be); line-height: 1.45; }
-
-  .preset-strip {
+  .prov-card-head {
     display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
-    margin-bottom: 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
   }
-  .preset-chip {
-    padding: 6px 12px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.16));
-    background: rgba(10, 14, 24, 0.52);
-    color: var(--text-secondary, #b2bfd6);
-    font-size: 12px;
-    cursor: pointer;
-    transition: all .15s ease;
-  }
-  .preset-chip.active, .preset-chip:hover {
-    color: #fff;
-    border-color: var(--border-glow, rgba(138, 196, 255, 0.5));
-    background: rgba(138, 196, 255, 0.16);
-  }
+  .prov-card strong { font-size: 13.5px; color: var(--text-primary); }
+  .prov-card span { font-size: 11.5px; color: var(--text-muted); line-height: 1.45; }
+
   .form-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -223,10 +344,70 @@
   }
   .form-field label {
     font-size: 12px;
-    color: var(--text-secondary, #b2bfd6);
+    font-weight: 500;
+    color: var(--text-secondary);
   }
+  .probe-bar {
+    margin-top: 14px;
+    padding: 13px 14px;
+    border-radius: 13px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .probe-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .probe-result {
+    font-size: 12.5px;
+    line-height: 1.55;
+    padding: 9px 12px;
+    border-radius: 10px;
+    display: none;
+  }
+  .probe-result.ok {
+    display: block;
+    background: var(--status-ok-bg);
+    border: 1px solid var(--status-ok-border);
+    color: var(--text-primary);
+  }
+  .probe-result.bad {
+    display: block;
+    background: var(--status-bad-bg);
+    border: 1px solid var(--status-bad-border);
+    color: var(--status-bad);
+  }
+  .adv-fold {
+    margin-top: 12px;
+    padding: 10px 13px;
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    border: 1px dashed var(--border-subtle);
+  }
+  .adv-fold summary {
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .adv-fold[open] summary { margin-bottom: 10px; color: var(--text-secondary); }
 
-  /* Step 3 宿主探测 */
+  /* Step 3 · 宿主探测 + 一键建索引 */
+  .sec-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 10px;
+    flex-wrap: wrap;
+  }
+  .sec-subhead strong { font-size: 14px; color: var(--text-primary); }
   .host-list {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -235,46 +416,272 @@
   }
   .host-pick {
     padding: 12px 13px;
-    border-radius: 12px;
-    background: rgba(10, 14, 24, 0.58);
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    border-radius: 13px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 7px;
-    transition: border-color .16s ease;
+    transition: border-color .16s ease, background .16s ease;
   }
   .host-pick.checked {
-    border-color: var(--border-glow, rgba(138, 196, 255, 0.45));
-    background: rgba(138, 196, 255, 0.08);
+    border-color: var(--border-glow);
+    background: var(--bg-active);
   }
   .cand-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
-    background: rgba(10, 14, 24, 0.5);
+    padding: 9px 12px;
+    border-radius: 11px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
     margin-bottom: 7px;
     font-size: 12px;
+  }
+
+  .index-panel {
+    margin-top: 14px;
+    padding: 16px 18px;
+    border-radius: 15px;
+    background: var(--bg-elevated);
+    border: 1.5px solid var(--border-glow);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .index-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .index-kpi {
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+  .index-kpi .k {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .index-kpi .v {
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-top: 3px;
+  }
+  .idx-progress-track {
+    height: 7px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    display: none;
+  }
+  .idx-progress-track.show { display: block; }
+  .idx-progress-bar {
+    height: 100%;
+    width: 35%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent-ice), var(--accent-violet), var(--status-ok));
+    transition: width .35s ease;
+  }
+  .idx-progress-bar.running {
+    width: 55%;
+    animation: idxPulse 1.3s ease-in-out infinite alternate;
+  }
+  @keyframes idxPulse {
+    from { transform: translateX(-25%); }
+    to { transform: translateX(95%); }
+  }
+
+  /* Step 4 · 可选能力速配 */
+  .cap-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .cap-card {
+    padding: 16px 18px;
+    border-radius: 15px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .cap-info {
+    flex: 1 1 320px;
+    min-width: 0;
+  }
+  .cap-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 4px;
+    flex-wrap: wrap;
+  }
+  .cap-desc {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.6;
+  }
+  .cap-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .switch-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .switch-wrap input {
+    width: 40px;
+    height: 22px;
+    appearance: none;
+    -webkit-appearance: none;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    position: relative;
+    cursor: pointer;
+    transition: background .18s ease, border-color .18s ease;
+    flex: none;
+  }
+  .switch-wrap input::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: transform .18s ease, background .18s ease;
+  }
+  .switch-wrap input:checked {
+    background: var(--status-ok-bg);
+    border-color: var(--status-ok-border);
+  }
+  .switch-wrap input:checked::after {
+    transform: translateX(18px);
+    background: var(--status-ok);
+  }
+
+  /* Step 5 · 就绪清单与开箱对话 */
+  .checklist-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .check-item {
+    padding: 13px 15px;
+    border-radius: 14px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .check-item.ok { border-color: var(--status-ok-border); }
+  .check-item.warn { border-color: var(--status-warn-border); }
+  .check-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    margin-bottom: 3px;
+  }
+  .check-detail {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .starter-box {
+    padding: 16px 18px;
+    border-radius: 15px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-glow);
+  }
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .starter-btn {
+    padding: 13px 14px;
+    border-radius: 13px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: transform .15s ease, border-color .15s ease, background .15s ease;
+  }
+  .starter-btn:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent-ice);
+    background: var(--bg-active);
+  }
+  .starter-btn strong { font-size: 13px; color: var(--text-primary); }
+  .starter-btn span { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+  .err-banner {
+    display: none;
+    padding: 10px 13px;
+    border-radius: 10px;
+    background: var(--status-bad-bg);
+    border: 1px solid var(--status-bad-border);
+    color: var(--status-bad);
+    font-size: 12.5px;
+    margin-top: 12px;
   }
 
   .wiz-foot {
     margin-top: 22px;
     padding-top: 16px;
-    border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.12));
+    border-top: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
   }
+  .wiz-foot-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
 
-  @media (max-width: 720px) {
+  @media (max-width: 780px) {
     .wiz-card { padding: 20px 18px; }
-    .soul-grid, .mode-tabs, .form-grid, .host-list { grid-template-columns: 1fr; }
-    .step-line { width: 16px; }
+    .theme-grid, .provider-grid, .form-grid, .host-list, .checklist-grid, .starter-grid {
+      grid-template-columns: 1fr;
+    }
+    .index-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .step-line { min-width: 8px; }
   }
 </style>
 </head>
@@ -284,283 +691,836 @@
     <div class="wiz-brand">
       <div class="wiz-orb" aria-hidden="true"></div>
       <div>
-        <strong style="font-size:15px;letter-spacing:.04em">AgentSoul v4</strong>
-        <div style="font-size:11px;color:var(--text-muted,#8693ad)">完整灵魂基座 · 3 步零摩擦首启</div>
+        <div class="wiz-brand-title">AgentSoul v4 · 新手向导</div>
+        <div class="wiz-brand-sub">5 步零压力上手 · 所有记忆与凭据默认驻留本机</div>
       </div>
     </div>
+    <div class="wiz-top-actions">
+      <button type="button" class="as-btn as-btn-ghost" id="btnSkipAll">跳过向导，直接进对话</button>
+    </div>
+  </div>
 
-    <div class="stepper" id="stepper">
-      <div class="step-node active" data-goto="1"><span class="num">1</span><span>引擎确认</span></div>
+  <!-- 5 步发光进度轴 -->
+  <div class="stepper-wrap">
+    <div class="stepper" id="stepper" role="tablist" aria-label="新手向导步骤">
+      <button type="button" class="step-node active" data-goto="1"><span class="num">1</span><span>选主题</span></button>
       <div class="step-line" id="line12"></div>
-      <div class="step-node" data-goto="2"><span class="num">2</span><span>接入模型</span></div>
+      <button type="button" class="step-node" data-goto="2"><span class="num">2</span><span>接大模型</span></button>
       <div class="step-line" id="line23"></div>
-      <div class="step-node" data-goto="3"><span class="num">3</span><span>宿主与数据源</span></div>
+      <button type="button" class="step-node" data-goto="3"><span class="num">3</span><span>宿主与建索引</span></button>
+      <div class="step-line" id="line34"></div>
+      <button type="button" class="step-node" data-goto="4"><span class="num">4</span><span>能力速配</span></button>
+      <div class="step-line" id="line45"></div>
+      <button type="button" class="step-node" data-goto="5"><span class="num">5</span><span>开启对话</span></button>
     </div>
   </div>
 
   <div class="wiz-card">
-    <!-- Step 1 · 欢迎 & 灵魂引擎确认 -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- Step 1 · 选一套顺眼的主题                                            -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
     <section class="wiz-step active" id="step-1">
-      <h1 class="wiz-h1">欢迎来到 AgentSoul v4</h1>
+      <div class="wiz-kicker">第 1 步 / 共 5 步 · 外观与氛围</div>
+      <h1 class="wiz-h1">先选一套顺眼的主题</h1>
       <p class="wiz-lead">
-        你即将启动的是 AgentSoul v4 完整灵魂引擎 —— 全部核心能力开箱即就绪，无需额外拆分安装，所有记忆与凭据默认驻留本机。
+        点选下面任意一张卡片，整页会立刻实时换装预览并自动保存。全部 20 套亮/暗主题都通过了高对比度检验，随时可在顶栏右上角自由切换。
       </p>
 
-      <div class="soul-grid">
-        <div class="soul-tile">
-          <strong>本地记忆 ECHO 与图谱</strong>
-          <span>FTS5 全文检索、联想记忆图谱与 <code>ptr</code> 原文门牌回取，零外泄。</span>
-        </div>
-        <div class="soul-tile">
-          <strong>换气纯刹车与诊断</strong>
-          <span>只给上下文安全网与可疑段门牌报告，不私自压缩你的思考。</span>
-        </div>
-        <div class="soul-tile">
-          <strong>三层人格与自我层</strong>
-          <span>CORE / WORK / CONTEXT 分级预算，配合活体账本《墨》与一手日记。</span>
-        </div>
-        <div class="soul-tile">
-          <strong>Rust 原生极速内核</strong>
-          <span>毫秒级会话检索、尾帧读取与后台扫描，低内存零卡顿。</span>
-        </div>
-        <div class="soul-tile">
-          <strong>内置 Aurabot Native</strong>
-          <span>原生全权 QQ / OneBot 社交闭环与宪章审核网关一体化集成。</span>
-        </div>
-        <div class="soul-tile">
-          <strong>星系 &amp; Live2D 双舞台</strong>
-          <span>一镜到底星系状态总览与全动 Live2D 交互舞台，随时流畅切换。</span>
-        </div>
+      <div class="theme-grid" id="featuredThemes">
+        <div class="as-skeleton" style="height:170px;border-radius:15px"></div>
+        <div class="as-skeleton" style="height:170px;border-radius:15px"></div>
+        <div class="as-skeleton" style="height:170px;border-radius:15px"></div>
+        <div class="as-skeleton" style="height:170px;border-radius:15px"></div>
+      </div>
+
+      <div class="wiz-note-bar">
+        <span id="activeThemeSummary">当前生效主题：正在读取…</span>
+        <a href="/themes" class="as-btn as-btn-ghost" style="padding:5px 11px;font-size:12px;text-decoration:none">浏览全部 20 套主题 ↗</a>
       </div>
 
       <div class="wiz-foot">
-        <button type="button" class="as-btn as-btn-ghost" id="btnSkipAll">我是老用户，直接跳过进入主页</button>
-        <button type="button" class="as-btn as-btn-primary" id="btnNext1">开始配置模型 →</button>
+        <span style="font-size:12px;color:var(--text-muted)">小提示：支持随心回跳任意步骤，随时可从顶栏「新手向导」重新打开。</span>
+        <button type="button" class="as-btn as-btn-primary" id="btnNext1">选好了，去接大模型 →</button>
       </div>
     </section>
 
-    <!-- Step 2 · 零门槛模型配置 -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- Step 2 · 接通你的 AI 大模型                                          -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
     <section class="wiz-step" id="step-2">
-      <h1 class="wiz-h1">配置对话与诊断模型</h1>
+      <div class="wiz-kicker">第 2 步 / 共 5 步 · 大脑连接</div>
+      <h1 class="wiz-h1">接通你的 AI 大模型</h1>
       <p class="wiz-lead">
-        支持主流云端大模型，也支持本机 Ollama / LM Studio / vLLM 免 API Key 零门槛运行；或者先跳过，立即体验离线记忆与多宿主同步。
+        选一家常用的模型服务商，填入 API Key（自动通过 Windows DPAPI 加密保管，不往配置文件写明文），或直接选本地 Ollama 零密钥使用。
       </p>
 
-      <div class="mode-tabs" id="llmModeTabs">
-        <button type="button" class="mode-btn active" data-lmode="cloud">
-          <strong>云端大模型</strong>
-          <span>DeepSeek / OpenAI / Claude / Gemini 等</span>
-        </button>
-        <button type="button" class="mode-btn" data-lmode="local">
-          <strong>本地模型（免 Key）</strong>
-          <span>Ollama / LM Studio / vLLM 零密钥可用</span>
-        </button>
-        <button type="button" class="mode-btn" data-lmode="later">
-          <strong>稍后配置模型</strong>
-          <span>立即体验离线记忆、检索与五平台宿主</span>
-        </button>
-      </div>
+      <div class="provider-grid" id="providerGrid"></div>
 
-      <!-- 云端 / 本地共用的可填面板 -->
       <div id="llmFormPanel">
-        <div class="preset-strip" id="presetStrip"></div>
         <div class="form-grid">
-          <div class="form-field">
-            <label for="fProto">协议</label>
-            <select class="as-select" id="fProto">
-              <option value="openai">openai (/chat/completions)</option>
-              <option value="anthropic">anthropic (/v1/messages)</option>
-              <option value="gemini">gemini (generateContent)</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label for="fModel">模型名称</label>
-            <input class="as-input" id="fModel" type="text" placeholder="例如 deepseek-chat / qwen2.5:14b">
-          </div>
           <div class="form-field" style="grid-column:1/-1">
             <label for="fBaseUrl">接口地址 (Base URL)</label>
-            <input class="as-input" id="fBaseUrl" type="url" placeholder="https://api.deepseek.com 或 http://127.0.0.1:11434/v1">
+            <input class="as-input" id="fBaseUrl" type="url" placeholder="例如 https://api.deepseek.com 或 http://127.0.0.1:11434/v1">
           </div>
-          <div class="form-field" id="fKeyWrap">
-            <label for="fApiKey">API Key（可选留空改用下方引用）</label>
-            <input class="as-input" id="fApiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key，绝不回显明文">
+          <div class="form-field" id="fKeyWrap" style="grid-column:1/-1">
+            <label for="fApiKey">API Key <span id="existingKeyHint" style="color:var(--status-ok);font-weight:500"></span></label>
+            <input class="as-input" id="fApiKey" type="password" autocomplete="new-password" placeholder="粘贴 API Key，保存时自动加密写入本机 DPAPI，绝不回显明文">
           </div>
-          <div class="form-field" id="fRefWrap">
-            <label for="fApiKeyRef">秘密引用（推荐 dpapi: 或 env:）</label>
-            <input class="as-input" id="fApiKeyRef" type="text" placeholder="例如 dpapi:deepseek-official 或 env:AGENT_SOUL_KEY">
+          <div class="form-field" id="localHintWrap" style="display:none;grid-column:1/-1">
+            <span class="as-pill ok" style="align-self:flex-start">✓ 本地回环端点免 API Key，零凭据即可拉取并运行本地模型</span>
           </div>
           <div class="form-field">
-            <label for="fAuthStyle">鉴权头风格 (authStyle)</label>
-            <select class="as-select" id="fAuthStyle">
-              <option value="auto">auto（按协议自动默认）</option>
-              <option value="x-api-key">x-api-key</option>
-              <option value="bearer">bearer</option>
+            <label for="fModel">默认对话模型</label>
+            <input class="as-input" id="fModel" type="text" placeholder="例如 deepseek-chat / gpt-4o-mini / qwen2.5:14b">
+          </div>
+          <div class="form-field" id="probedModelWrap">
+            <label for="fProbedSelect">从连通检测拉取的模型中选择</label>
+            <select class="as-select" id="fProbedSelect" disabled>
+              <option value="">点击下方「测试连通并拉取模型」自动填充…</option>
             </select>
           </div>
-          <div class="form-field" id="localHintWrap" style="display:none;justify-content:center">
-            <span class="as-pill ok" style="align-self:flex-start">✓ 本地回环端点免 API Key，无需任何凭据</span>
-          </div>
         </div>
+
+        <div class="probe-bar">
+          <div class="probe-bar-head">
+            <div style="font-size:12.5px;color:var(--text-secondary)">
+              填好地址与 Key 后，强烈建议先测一下连通并实时拉取可用模型列表。
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="as-btn as-btn-primary" id="btnProbeModels">测试连通并拉取模型</button>
+              <button type="button" class="as-btn as-btn-ghost" id="btnSaveLlmOnly">仅保存模型配置</button>
+            </div>
+          </div>
+          <div class="probe-result" id="probeResultBox"></div>
+        </div>
+
+        <details class="adv-fold">
+          <summary>高级设置（协议 / 鉴权头风格 / 环境变量或 DPAPI 槽位引用，普通用户可保持默认）</summary>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="fProto">协议格式</label>
+              <select class="as-select" id="fProto">
+                <option value="openai">openai (/chat/completions)</option>
+                <option value="anthropic">anthropic (/v1/messages)</option>
+                <option value="gemini">gemini (generateContent)</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="fAuthStyle">鉴权头风格 (authStyle)</label>
+              <select class="as-select" id="fAuthStyle">
+                <option value="auto">auto（按协议自动）</option>
+                <option value="bearer">bearer</option>
+                <option value="x-api-key">x-api-key</option>
+              </select>
+            </div>
+            <div class="form-field" style="grid-column:1/-1">
+              <label for="fApiKeyRef">秘密引用槽位（可选，如 dpapi:deepseek-official 或 env:OPENAI_API_KEY）</label>
+              <input class="as-input" id="fApiKeyRef" type="text" placeholder="留空时自动分配 dpapi:<供应商ID> 加密槽位">
+            </div>
+          </div>
+        </details>
       </div>
 
-      <div id="llmLaterPanel" style="display:none;padding:18px;border-radius:13px;background:rgba(138,196,255,.07);border:1px solid rgba(138,196,255,.22);font-size:13px;color:var(--text-secondary,#b8c5dc);line-height:1.7">
-        已选择稍后配置模型。完成向导后，本地 ECHO 记忆检索、Rust 会话扫描、日记阅读、五平台 MCP 宿主接入均可立即可用；需要对话或语义诊断时，随时可到 <strong>设置 → 模型接入</strong> 一键启用。
+      <div id="llmLaterPanel" style="display:none;padding:18px;border-radius:14px;background:var(--bg-elevated);border:1px solid var(--border-glow);font-size:13px;color:var(--text-secondary);line-height:1.7">
+        已选择<strong>稍后配置模型</strong>。完成向导后，你依然可以立即使用本地 ECHO 记忆检索、历史会话同步、日记与五平台 MCP 宿主接入；准备开聊时随时可去 <strong>设置 → 模型接入</strong> 启用。
       </div>
+
+      <div class="err-banner" id="step2Err"></div>
 
       <div class="wiz-foot">
         <button type="button" class="as-btn as-btn-ghost" id="btnPrev2">← 上一步</button>
-        <div style="display:flex;gap:8px">
-          <button type="button" class="as-btn as-btn-primary" id="btnNext2">下一步：探测宿主与数据源 →</button>
+        <div class="wiz-foot-group">
+          <button type="button" class="as-btn as-btn-ghost" id="btnSkipStep2">先跳过模型</button>
+          <button type="button" class="as-btn as-btn-primary" id="btnNext2">保存并下一步：扫描宿主与建索引 →</button>
         </div>
       </div>
     </section>
 
-    <!-- Step 3 · 五平台宿主自动探测 & 数据源 -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- Step 3 · 扫描本机 AI 宿主并一键建索引（还清 ①b 建索引老账）            -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
     <section class="wiz-step" id="step-3">
-      <h1 class="wiz-h1">五平台宿主探测与数据源</h1>
+      <div class="wiz-kicker">第 3 步 / 共 5 步 · 宿主联动与记忆建库</div>
+      <h1 class="wiz-h1">扫描本机 AI 宿主并一键建立记忆索引</h1>
       <p class="wiz-lead">
-        已自动只读扫描本机已安装的宿主环境。勾选你希望联动的宿主，随时可一键复制即用 MCP 配置。
+        自动只读探测本机已安装的 AI 编程工具，帮你打通统一记忆；并可立刻触发 ECHO 记忆建库，把历史会话变成毫秒可搜的本地知识星图。
       </p>
 
+      <div class="sec-subhead">
+        <strong>本机五平台 AI 宿主探测</strong>
+        <button type="button" class="as-btn as-btn-ghost" id="btnRefreshHosts" style="padding:4px 10px;font-size:12px">重新扫描</button>
+      </div>
       <div class="host-list" id="hostList">
-        <div class="as-skeleton" style="height:100px;border-radius:12px"></div>
-        <div class="as-skeleton" style="height:100px;border-radius:12px"></div>
+        <div class="as-skeleton" style="height:96px;border-radius:13px"></div>
+        <div class="as-skeleton" style="height:96px;border-radius:13px"></div>
       </div>
 
-      <div style="margin-bottom:14px">
-        <strong style="font-size:13px;display:block;margin-bottom:8px">会话同步源（可选）</strong>
-        <div id="dshCandidates"></div>
-        <div class="form-grid" style="margin-top:8px">
+      <details class="adv-fold" id="syncDirFold">
+        <summary>会话同步目录与书房根目录（已自动探测候选，点击可展开调整）</summary>
+        <div id="dshCandidates" style="margin-bottom:8px"></div>
+        <div class="form-grid">
           <div class="form-field">
-            <label for="fSyncRoot">同步会话根目录 (sync.sourceRoot，留空则不启用外部同步)</label>
-            <input class="as-input" id="fSyncRoot" type="text" placeholder="点击上方候选自动填入，或手动输入目录路径">
+            <label for="fSyncRoot">外部会话同步目录 (sync.sourceRoot)</label>
+            <input class="as-input" id="fSyncRoot" type="text" placeholder="点击上方候选填入，留空则只索引本机 v4 会话">
           </div>
           <div class="form-field">
             <label for="fSoulRoot">书房目录 (soul.root，可选)</label>
-            <input class="as-input" id="fSoulRoot" type="text" placeholder="存放人格、账本《墨》与日记的目录">
+            <input class="as-input" id="fSoulRoot" type="text" placeholder="存放人格宪章、账本《墨》与日记的目录">
+          </div>
+        </div>
+      </details>
+
+      <!-- 核心：一键同步并建立 ECHO 记忆索引 -->
+      <div class="index-panel">
+        <div class="sec-subhead" style="margin-bottom:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <strong>ECHO 本地记忆索引</strong>
+            <span class="as-pill info" id="idxStatePill">正在探测…</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-primary" id="btnTriggerIndexSync">立即同步并建立记忆索引</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnRefreshIndex" style="font-size:12px">刷新进度</button>
+          </div>
+        </div>
+
+        <div class="index-kpi-grid">
+          <div class="index-kpi">
+            <div class="k">索引库体积</div>
+            <div class="v" id="idxKpiSize">—</div>
+          </div>
+          <div class="index-kpi">
+            <div class="k">已入库词条</div>
+            <div class="v" id="idxKpiWords">—</div>
+          </div>
+          <div class="index-kpi">
+            <div class="k">会话 / 摘要</div>
+            <div class="v" id="idxKpiSessions">—</div>
+          </div>
+          <div class="index-kpi">
+            <div class="k">上次同步耗时</div>
+            <div class="v" id="idxKpiDuration">—</div>
+          </div>
+        </div>
+
+        <div class="idx-progress-track" id="idxProgressTrack">
+          <div class="idx-progress-bar" id="idxProgressBar"></div>
+        </div>
+        <div id="idxStatusLine" style="font-size:12px;color:var(--text-secondary);line-height:1.55">
+          点击「立即同步并建立记忆索引」将安全在后台构建 <code>meta.sqlite</code> 全文检索库；如果会话较多，也可随时先点下一步，后台会继续自动完成。
+        </div>
+      </div>
+
+      <div class="wiz-foot">
+        <button type="button" class="as-btn as-btn-ghost" id="btnPrev3">← 上一步</button>
+        <div class="wiz-foot-group">
+          <button type="button" class="as-btn as-btn-ghost" id="btnSkipIndex">先跳过，稍后在记忆页建</button>
+          <button type="button" class="as-btn as-btn-primary" id="btnNext3">下一步：可选能力速配 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- Step 4 · 可选能力速配                                                -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <section class="wiz-step" id="step-4">
+      <div class="wiz-kicker">第 4 步 / 共 5 步 · 按需开启，不打扰</div>
+      <h1 class="wiz-h1">三项常用可选能力速配</h1>
+      <p class="wiz-lead">
+        全部开关都是即时热生效、随时可改。拿不准就保持默认最省心，先把核心聊起来再慢慢玩。
+      </p>
+
+      <div class="cap-stack">
+        <!-- 1. 语音与完成提醒 -->
+        <div class="cap-card">
+          <div class="cap-info">
+            <div class="cap-title">
+              <span>语音与完成提醒</span>
+              <span class="as-pill ok" id="notifyStatePill">读取中…</span>
+            </div>
+            <div class="cap-desc">
+              当复杂任务做完、或者 AI 卡住需要你拍板时，用轻柔的提示音或语音叫你一声，不用一直盯着屏幕干等。
+            </div>
+          </div>
+          <div class="cap-actions">
+            <button type="button" class="as-btn as-btn-ghost" id="btnTestNotify" style="font-size:12px">试听一声</button>
+            <label class="switch-wrap">
+              <input type="checkbox" id="swNotifyEnabled" checked>
+              <span id="swNotifyText">已开启</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 2. 无人值守自主思考 -->
+        <div class="cap-card">
+          <div class="cap-info">
+            <div class="cap-title">
+              <span>无人值守自主思考</span>
+              <span class="as-pill" id="autonomyStatePill">默认关闭</span>
+            </div>
+            <div class="cap-desc">
+              你长时间离开电脑时，允许它在每日预算和安静时段内主动巡检记忆、提出整理建议。<strong>默认关闭防打扰</strong>，只有你亲手拨开才会动。
+            </div>
+          </div>
+          <div class="cap-actions">
+            <label class="switch-wrap">
+              <input type="checkbox" id="swAutonomyEnabled">
+              <span id="swAutonomyText">已关闭（推荐）</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 3. AuraBot QQ 4 步向导直达卡 -->
+        <div class="cap-card" style="border-color:var(--border-glow)">
+          <div class="cap-info">
+            <div class="cap-title">
+              <span>把 AgentSoul 接入 QQ · AuraBot 4 步向导</span>
+              <span class="as-pill info" id="aurabotStatePill">探测中…</span>
+            </div>
+            <div class="cap-desc">
+              想在手机 QQ 私聊或群聊里随时找到你的 AI 助手？我们为 QQ 机器人准备了独立的 4 步配对向导（扫码登录 / 连通检测 / 群权限防护），随时可以去配。
+            </div>
+          </div>
+          <div class="cap-actions">
+            <a href="/events#aurabot" target="_blank" rel="noopener" class="as-btn as-btn-primary" style="text-decoration:none">打开 QQ 4 步向导 ↗</a>
           </div>
         </div>
       </div>
 
-      <div id="setupErrBox" style="display:none;padding:10px 13px;border-radius:10px;background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.38);color:#fca5a5;font-size:12.5px;margin-top:10px"></div>
+      <div class="wiz-foot">
+        <button type="button" class="as-btn as-btn-ghost" id="btnPrev4">← 上一步</button>
+        <button type="button" class="as-btn as-btn-primary" id="btnNext4">下一步：最后检查并开聊 →</button>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- Step 5 · 准备就绪，开启第一句对话                                     -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <section class="wiz-step" id="step-5">
+      <div class="wiz-kicker">第 5 步 / 共 5 步 · 准备就绪</div>
+      <h1 class="wiz-h1">一切就绪，开启你的第一句对话</h1>
+      <p class="wiz-lead">
+        下面是你刚刚完成的本机配置自检清单。挑一条开箱示例直接开聊，或直接进入完整工作台。
+      </p>
+
+      <div class="checklist-grid" id="summaryChecklist"></div>
+
+      <div class="starter-box">
+        <div class="sec-subhead" style="margin-bottom:4px">
+          <strong>开箱对话示例（点一下直接带入对话页）</strong>
+          <span style="font-size:12px;color:var(--text-muted)">点击会自动完成向导并填入输入框</span>
+        </div>
+        <div class="starter-grid" id="starterGrid">
+          <button type="button" class="starter-btn" data-prompt="你好！先简单介绍一下你能帮我做什么，顺便帮我看看当前本机记忆索引和已连接的宿主状态。">
+            <strong>认识一下 &amp; 本机状态速览</strong>
+            <span>“先简单介绍一下你能帮我做什么，顺便看看当前本机记忆和宿主状态。”</span>
+          </button>
+          <button type="button" class="starter-btn" data-prompt="请帮我用本地 ECHO 记忆检索一下，看看我最近聊过哪些重要事项或待办，整理成清晰要点。">
+            <strong>体验本地 ECHO 记忆检索</strong>
+            <span>“帮我用本地记忆检索一下最近聊过的重点事项，整理成清晰要点。”</span>
+          </button>
+          <button type="button" class="starter-btn" data-prompt="我想高效用好 AgentSoul：请告诉我对话工作台、换气水位线和《墨》账本日常怎么配合最省心？">
+            <strong>解锁日常高效玩法指南</strong>
+            <span>“对话工作台、换气水位线和《墨》账本日常怎么配合最省心？”</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="err-banner" id="setupErrBox"></div>
 
       <div class="wiz-foot">
-        <button type="button" class="as-btn as-btn-ghost" id="btnPrev3">← 上一步</button>
-        <button type="button" class="as-btn as-btn-primary" id="btnFinish" style="padding:9px 22px">完成并进入星系舞台 ✦</button>
+        <button type="button" class="as-btn as-btn-ghost" id="btnPrev5">← 回去微调</button>
+        <div class="wiz-foot-group">
+          <button type="button" class="as-btn as-btn-ghost" id="btnFinishStage">进入灵境舞台</button>
+          <button type="button" class="as-btn as-btn-primary" id="btnFinishChat" style="padding:9px 22px">进入流式对话工作台 ✦</button>
+        </div>
       </div>
     </section>
   </div>
 </div>
 
 <script type="module">
-import { toast } from '/shared/shell.js';
+import { toast, themeEngine } from '/shared/shell.js';
 import {
   apiGet,
   apiPost,
   escapeHtml,
   copyText,
+  formatBytes,
+  formatNum,
 } from '/shared/api.js';
 
 const $ = (id) => document.getElementById(id);
+
+const FEATURED_THEMES = [
+  {
+    id: 'astrolabe-lattice',
+    title: '深海星象 · 星象仪轨',
+    desc: '沉静深海星图暗夜，微光层次柔和，适合夜晚长时段专注编码与对话。',
+    fallback: { bg1: '#070B18', bg2: '#101A33', a1: '#76A9FA', a2: '#A78BFA', ok: '#3DD9B3', txt: '#EEF3FF', scheme: 'dark' },
+  },
+  {
+    id: 'neo-celadon-editorial',
+    title: '青瓷白昼 · 天青宋韵',
+    desc: '温润青瓷宣纸浅色主题，白天强光下高对比度清晰护眼。',
+    fallback: { bg1: '#F3F6F4', bg2: '#E5ECE9', a1: '#2B6E6C', a2: '#5B8A87', ok: '#2E8B57', txt: '#1A2B2A', scheme: 'light' },
+  },
+  {
+    id: 'p3r-reload',
+    title: 'P3R 电青 · 午夜电青',
+    desc: '经典电光冰蓝切角舞台风格，利落现代、视觉张力十足。',
+    fallback: { bg1: '#050D1E', bg2: '#0B1E3D', a1: '#00D4FF', a2: '#3B82F6', ok: '#22D3EE', txt: '#F0F9FF', scheme: 'dark' },
+  },
+  {
+    id: 'horizon-void',
+    title: '黑洞视界 · 事件视界',
+    desc: '极致纯粹的深空暗黑界面，压低干扰元素，把焦点留给文字本身。',
+    fallback: { bg1: '#050608', bg2: '#11141B', a1: '#94A3B8', a2: '#64748B', ok: '#34D399', txt: '#F1F5F9', scheme: 'dark' },
+  },
+];
+
+const QUICK_PROVIDERS = [
+  {
+    id: 'deepseek-official',
+    name: 'DeepSeek',
+    badge: '性价比首选',
+    desc: 'deepseek-chat / deepseek-reasoner',
+    protocol: 'openai',
+    baseUrl: 'https://api.deepseek.com',
+    defaultModel: 'deepseek-chat',
+    keyless: false,
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    badge: '通用旗舰',
+    desc: 'GPT-4o / o3 / 官方及兼容端点',
+    protocol: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+    keyless: false,
+  },
+  {
+    id: 'anthropic',
+    name: 'Anthropic (Claude)',
+    badge: '长文与编程',
+    desc: 'Claude Sonnet / Opus 原生协议',
+    protocol: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    defaultModel: 'claude-sonnet-4-20250514',
+    keyless: false,
+  },
+  {
+    id: 'gemini',
+    name: 'Google Gemini',
+    badge: '超大上下文',
+    desc: 'Gemini 2.5 Pro / Flash',
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    defaultModel: 'gemini-2.5-flash',
+    keyless: false,
+  },
+  {
+    id: 'ollama',
+    name: '本地免 Key · Ollama',
+    badge: '零密钥离线',
+    desc: '连接本机 127.0.0.1:11434',
+    protocol: 'openai',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen2.5:14b',
+    keyless: true,
+  },
+  {
+    id: 'custom',
+    name: '自定义中转站',
+    badge: '任意兼容 API',
+    desc: '自填中转 Base URL 与协议',
+    protocol: 'openai',
+    baseUrl: '',
+    defaultModel: '',
+    keyless: false,
+  },
+  {
+    id: 'later',
+    name: '稍后配置模型',
+    badge: '先用离线能力',
+    desc: '立即体验本地记忆与五平台宿主',
+    protocol: 'openai',
+    baseUrl: '',
+    defaultModel: '',
+    later: true,
+  },
+];
 
 const LOCAL_IDS = new Set(['ollama', 'lmstudio', 'vllm']);
 
 const S = {
   step: 1,
-  llmMode: 'cloud',
-  providers: [],
+  activeThemeId: 'astrolabe-lattice',
   selectedProvider: 'deepseek-official',
+  llmMode: 'cloud', // 'cloud' | 'local' | 'later'
+  llmSavedOk: false,
+  llmHasExistingKey: false,
+  providersFromApi: [],
+  probedModels: [],
   harnesses: [],
   selectedHosts: new Set(),
   setupStatus: null,
+  indexStatus: null,
+  authorityView: null,
+  indexPollTimer: null,
+  notifyEnabled: true,
+  autonomyEnabled: false,
+  aurabotStatus: null,
 };
 
+function sanitizeDpapiSlot(pid) {
+  const s = String(pid || 'custom').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!s) return 'custom';
+  return /^[a-z]/.test(s) ? s : ('p-' + s);
+}
+
+/* ── 步骤导航 ── */
 function goStep(n) {
-  S.step = Math.max(1, Math.min(3, n));
-  for (let i = 1; i <= 3; i++) {
-    const el = $('step-' + i);
-    if (el) el.classList.toggle('active', i === S.step);
+  const prev = S.step;
+  S.step = Math.max(1, Math.min(5, Number(n) || 1));
+  for (let i = 1; i <= 5; i++) {
+    const sec = $('step-' + i);
+    if (sec) sec.classList.toggle('active', i === S.step);
   }
   document.querySelectorAll('#stepper .step-node').forEach((node) => {
     const idx = Number(node.dataset.goto);
     node.classList.toggle('active', idx === S.step);
     node.classList.toggle('done', idx < S.step);
   });
-  $('line12').classList.toggle('lit', S.step >= 2);
-  $('line23').classList.toggle('lit', S.step >= 3);
+  for (let i = 1; i <= 4; i++) {
+    const line = $('line' + i + (i + 1));
+    if (line) line.classList.toggle('lit', S.step > i);
+  }
+  if (S.step === 3 && prev !== 3) {
+    refreshIndexStatus();
+  }
+  if (S.step === 5) {
+    renderSummaryChecklist();
+  }
+  if (S.step !== 3 && S.indexPollTimer) {
+    clearInterval(S.indexPollTimer);
+    S.indexPollTimer = null;
+  }
+  window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-function setLlmMode(mode) {
-  S.llmMode = mode;
-  document.querySelectorAll('#llmModeTabs .mode-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.lmode === mode);
+/* ═══════════════════════════════════════════════════════════════════════════
+   Step 1 · 4 款主题精选与即时切换
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderFeaturedThemes() {
+  const cur = themeEngine.getActive();
+  const activeId = (cur && cur.activeThemeId) || S.activeThemeId;
+  S.activeThemeId = activeId;
+  const allThemes = themeEngine.list() || [];
+  const byId = new Map(allThemes.map((t) => [t.id, t]));
+
+  $('featuredThemes').innerHTML = FEATURED_THEMES.map((item) => {
+    const t = byId.get(item.id);
+    const pal = (t && t.palette) || {};
+    const bg1 = (pal.surface && pal.surface.void) || item.fallback.bg1;
+    const bg2 = (pal.surface && pal.surface.canvas) || item.fallback.bg2;
+    const a1 = (pal.accent && (pal.accent.primary || pal.accent.ice)) || item.fallback.a1;
+    const a2 = (pal.accent && (pal.accent.secondary || pal.accent.violet)) || item.fallback.a2;
+    const ok = (pal.semantic && pal.semantic.ok) || item.fallback.ok;
+    const txt = (pal.text && pal.text.primary) || item.fallback.txt;
+    const scheme = (t && t.colorScheme) || item.fallback.scheme;
+    const isAct = activeId === item.id;
+    const schemeLabel = scheme === 'light' ? '☀ 浅色高对比' : '☾ 暗夜沉浸';
+    return `
+      <button type="button" class="theme-card${isAct ? ' active' : ''}" data-pick-theme="${escapeHtml(item.id)}">
+        <div class="theme-preview" style="background:radial-gradient(circle at 18% 20%, ${escapeHtml(a1)}44, transparent 62%),radial-gradient(circle at 86% 24%, ${escapeHtml(a2)}3d, transparent 58%),linear-gradient(135deg, ${escapeHtml(bg1)}, ${escapeHtml(bg2)});color:${escapeHtml(txt)}">
+          <div class="theme-preview-top">
+            <span class="theme-dots">
+              <i style="background:${escapeHtml(a1)}"></i>
+              <i style="background:${escapeHtml(a2)}"></i>
+              <i style="background:${escapeHtml(ok)}"></i>
+            </span>
+            <span class="theme-scheme-tag">${schemeLabel}</span>
+          </div>
+          <div class="theme-preview-mock">
+            <span>${escapeHtml((t && t.meta && t.meta.name) || item.title)}</span>
+            <span style="opacity:.85;font-size:11px">${isAct ? '✓ 使用中' : '点击试穿'}</span>
+          </div>
+        </div>
+        <div class="theme-meta-row">
+          <span class="theme-meta-title">${escapeHtml(item.title)}</span>
+          ${isAct ? '<span class="as-pill ok">当前已选</span>' : ''}
+        </div>
+        <div class="theme-meta-desc">${escapeHtml(item.desc)}</div>
+      </button>
+    `;
+  }).join('');
+
+  $('featuredThemes').querySelectorAll('button[data-pick-theme]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.pickTheme;
+      const res = await themeEngine.applyTheme(id, {}, { persist: true }).catch(() => null);
+      S.activeThemeId = id;
+      renderFeaturedThemes();
+      const found = byId.get(id);
+      const name = (found && found.meta && found.meta.name) || id;
+      toast(res && res.persisted ? `已切换并保存主题「${name}」` : `已预览主题「${name}」`, 'ok', 2200);
+    });
   });
-  const isLater = mode === 'later';
-  const isLocal = mode === 'local';
-  $('llmFormPanel').style.display = isLater ? 'none' : '';
-  $('llmLaterPanel').style.display = isLater ? '' : 'none';
-  $('fKeyWrap').style.display = isLocal ? 'none' : '';
-  $('fRefWrap').style.display = isLocal ? 'none' : '';
-  $('localHintWrap').style.display = isLocal ? 'flex' : 'none';
-  if (!isLater) {
-    renderPresetChips();
-    const pool = S.providers.filter((p) => isLocal ? LOCAL_IDS.has(p.id) : !LOCAL_IDS.has(p.id));
-    if (pool.length && !pool.some((p) => p.id === S.selectedProvider)) {
-      applyPreset(pool[0].id);
+
+  const activeObj = byId.get(activeId);
+  const activeName = (activeObj && activeObj.meta && activeObj.meta.name) || activeId;
+  const activeScheme = ((activeObj && activeObj.colorScheme) || (cur && cur.colorScheme) || 'dark') === 'light' ? '浅色模式' : '暗夜模式';
+  $('activeThemeSummary').innerHTML = `当前生效主题：<strong>${escapeHtml(activeName)}</strong>（${activeScheme}）`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Step 2 · AI 大模型选择、实时探测拉取与 DPAPI 安全落盘
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderProviderGrid() {
+  $('providerGrid').innerHTML = QUICK_PROVIDERS.map((p) => {
+    const isAct = (S.llmMode === 'later' && p.later) || (S.llmMode !== 'later' && S.selectedProvider === p.id);
+    return `
+      <button type="button" class="prov-card${isAct ? ' active' : ''}" data-qprov="${escapeHtml(p.id)}">
+        <div class="prov-card-head">
+          <strong>${escapeHtml(p.name)}</strong>
+          <span class="as-pill${p.keyless ? ' ok' : (p.later ? '' : ' info')}" style="padding:1px 7px;font-size:11px">${escapeHtml(p.badge)}</span>
+        </div>
+        <span>${escapeHtml(p.desc)}</span>
+      </button>
+    `;
+  }).join('');
+
+  $('providerGrid').querySelectorAll('button[data-qprov]').forEach((btn) => {
+    btn.addEventListener('click', () => selectQuickProvider(btn.dataset.qprov, true));
+  });
+}
+
+function selectQuickProvider(pid, overwriteFields = false) {
+  const item = QUICK_PROVIDERS.find((x) => x.id === pid) || QUICK_PROVIDERS[0];
+  if (item.later) {
+    S.llmMode = 'later';
+    $('llmFormPanel').style.display = 'none';
+    $('llmLaterPanel').style.display = '';
+    renderProviderGrid();
+    return;
+  }
+
+  S.selectedProvider = item.id;
+  S.llmMode = item.keyless ? 'local' : 'cloud';
+  $('llmFormPanel').style.display = '';
+  $('llmLaterPanel').style.display = 'none';
+  $('fKeyWrap').style.display = item.keyless ? 'none' : '';
+  $('localHintWrap').style.display = item.keyless ? 'flex' : 'none';
+
+  // 若服务端预设列表里有更精准的默认值则优先合并
+  const srv = S.providersFromApi.find((x) => x.id === item.id);
+  if (overwriteFields) {
+    $('fProto').value = (srv && srv.protocol) || item.protocol || 'openai';
+    $('fBaseUrl').value = (srv && srv.baseUrl) || item.baseUrl || '';
+    $('fModel').value = (srv && (srv.defaultModel || (srv.models && srv.models[0]))) || item.defaultModel || '';
+    $('fAuthStyle').value = 'auto';
+    if (!item.keyless && item.id !== 'custom') {
+      $('fApiKeyRef').value = '';
     }
+    const pr = $('probeResultBox');
+    pr.className = 'probe-result';
+    pr.textContent = '';
+  }
+  renderProviderGrid();
+}
+
+async function probeModels() {
+  const baseUrl = $('fBaseUrl').value.trim();
+  const protocol = $('fProto').value || 'openai';
+  const apiKey = S.llmMode === 'local' ? '' : $('fApiKey').value.trim();
+  const box = $('probeResultBox');
+  const btn = $('btnProbeModels');
+
+  if (!baseUrl) {
+    box.className = 'probe-result bad';
+    box.textContent = '请先填写接口地址 (Base URL) 再测试连通。';
+    $('fBaseUrl').focus();
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '正在探测并拉取模型…';
+  box.className = 'probe-result';
+  box.textContent = '';
+
+  try {
+    const r = await apiPost('/api/llm/probe-models', {
+      protocol,
+      baseUrl,
+      apiKey: apiKey || undefined,
+      provider: S.selectedProvider === 'custom' ? undefined : S.selectedProvider,
+    }, { timeoutMs: 16000 });
+
+    if (!r || r.ok === false) {
+      const msg = (r && r.error) || '连通检测失败';
+      const hint = (r && r.hint) ? `（${r.hint}）` : '';
+      box.className = 'probe-result bad';
+      box.textContent = `✗ ${msg}${hint}`;
+      toast('连通测试未通过：' + msg, 'bad');
+      return;
+    }
+
+    const models = Array.isArray(r.models) ? r.models : [];
+    S.probedModels = models;
+    const sel = $('fProbedSelect');
+    if (models.length > 0) {
+      const curModel = $('fModel').value.trim();
+      sel.disabled = false;
+      sel.innerHTML = models.map((m) => (
+        `<option value="${escapeHtml(m)}"${m === curModel ? ' selected' : ''}>${escapeHtml(m)}</option>`
+      )).join('');
+      if (!curModel || !models.includes(curModel)) {
+        // 保持已有合理默认或取第一条
+        if (!curModel) {
+          $('fModel').value = models[0];
+          sel.value = models[0];
+        }
+      }
+      box.className = 'probe-result ok';
+      box.innerHTML = `<strong>✓ 连通成功！</strong> 已从 <code>${escapeHtml(r.endpoint || baseUrl)}</code> 拉取到 <strong>${models.length}</strong> 个可用模型，可在上方下拉框直接选用。`;
+      toast(`连通成功，拉取到 ${models.length} 个模型`, 'ok');
+    } else {
+      sel.disabled = true;
+      sel.innerHTML = '<option value="">端点连通但未返回模型清单，请手动填写模型名</option>';
+      box.className = 'probe-result ok';
+      box.textContent = '✓ 接口已连通，但该端点未返回 models 列表，请直接在上方的「默认对话模型」栏填写模型名称即可。';
+      toast('接口已连通，请手动确认模型名', 'ok');
+    }
+  } catch (e) {
+    box.className = 'probe-result bad';
+    box.textContent = '✗ 请求异常：' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '测试连通并拉取模型';
   }
 }
 
-function renderPresetChips() {
-  const isLocal = S.llmMode === 'local';
-  const pool = S.providers.filter((p) => isLocal ? LOCAL_IDS.has(p.id) : !LOCAL_IDS.has(p.id));
-  $('presetStrip').innerHTML = pool.map((p) => (
-    '<button type="button" class="preset-chip' + (p.id === S.selectedProvider ? ' active' : '') + '" data-pid="' + escapeHtml(p.id) + '">' +
-      escapeHtml(p.name || p.id) +
-    '</button>'
-  )).join('');
-  $('presetStrip').querySelectorAll('.preset-chip').forEach((b) => {
-    b.addEventListener('click', () => applyPreset(b.dataset.pid));
-  });
+async function saveLlmConfig({ silentIfEmpty = false } = {}) {
+  const errEl = $('step2Err');
+  errEl.style.display = 'none';
+
+  if (S.llmMode === 'later') {
+    return true;
+  }
+
+  const protocol = $('fProto').value || 'openai';
+  const baseUrl = $('fBaseUrl').value.trim();
+  const model = $('fModel').value.trim();
+  const apiKey = $('fApiKey').value.trim();
+  const rawRef = $('fApiKeyRef').value.trim();
+  const authStyle = $('fAuthStyle').value || 'auto';
+
+  if (S.llmMode === 'local') {
+    const r = await apiPost('/api/setup/save', {
+      llm: {
+        keyless: true,
+        provider: LOCAL_IDS.has(S.selectedProvider) ? S.selectedProvider : 'ollama',
+        protocol,
+        baseUrl: baseUrl || 'http://127.0.0.1:11434/v1',
+        model: model || 'qwen2.5:14b',
+        authStyle: 'none',
+      },
+    });
+    if (!r || r.ok === false) {
+      const detail = (r && (r.hint || r.error)) || '保存本地模型配置失败';
+      errEl.textContent = '保存失败：' + detail;
+      errEl.style.display = 'block';
+      return false;
+    }
+    S.llmSavedOk = true;
+    toast('本地免 Key 模型配置已保存', 'ok');
+    return true;
+  }
+
+  // 云端模式：如果啥都没填且允许静默跳过，则不强写
+  if (!baseUrl && !model && !apiKey && !rawRef && !S.llmHasExistingKey) {
+    if (silentIfEmpty) return true;
+    errEl.textContent = '请至少填写接口地址、模型名或 API Key，或者点击「稍后配置模型」。';
+    errEl.style.display = 'block';
+    return false;
+  }
+
+  // 优先走 POST /api/config：当用户输入了 API Key 且未指定 env: 时，自动分配 dpapi:<slot> 安全落 DPAPI 零明文！
+  const patch = {
+    'llm.provider': S.selectedProvider === 'custom' ? 'custom' : S.selectedProvider,
+    'llm.protocol': protocol,
+  };
+  if (baseUrl) patch['llm.baseUrl'] = baseUrl;
+  if (model) patch['llm.model'] = model;
+  if (authStyle && authStyle !== 'auto') patch['llm.authStyle'] = authStyle;
+
+  if (rawRef) {
+    patch['llm.apiKeyRef'] = rawRef;
+  } else if (apiKey) {
+    patch['llm.apiKeyRef'] = 'dpapi:' + sanitizeDpapiSlot(S.selectedProvider);
+  }
+  if (apiKey && !rawRef.startsWith('env:')) {
+    patch['llm.apiKey'] = apiKey;
+  }
+
+  const r = await apiPost('/api/config', { patch });
+  if (r && r.ok !== false) {
+    S.llmSavedOk = true;
+    if (apiKey) {
+      S.llmHasExistingKey = true;
+      $('fApiKey').value = '';
+      $('existingKeyHint').textContent = '（✓ 已加密存入本机 DPAPI，无需重复粘贴）';
+      if (patch['llm.apiKeyRef']) $('fApiKeyRef').value = patch['llm.apiKeyRef'];
+    }
+    toast(apiKey ? '模型配置已热生效，API Key 已安全写入本机 DPAPI' : '模型配置已保存并热生效', 'ok');
+    return true;
+  }
+
+  // 若 DPAPI 环境暂不可用，清晰展示错误而不静默丢弃
+  const errMsg = (r && Array.isArray(r.errors) && r.errors.length)
+    ? r.errors.map((x) => `${x.field}: ${x.message}`).join('；')
+    : ((r && (r.note || r.hint || r.error)) || '保存模型配置失败');
+  errEl.textContent = '模型保存未通过：' + errMsg;
+  errEl.style.display = 'block';
+  toast('模型保存失败：' + errMsg, 'bad');
+  return false;
 }
 
-function applyPreset(pid) {
-  const p = S.providers.find((x) => x.id === pid);
-  if (!p) return;
-  S.selectedProvider = p.id;
-  $('fProto').value = p.protocol || 'openai';
-  $('fBaseUrl').value = p.baseUrl || '';
-  $('fModel').value = p.defaultModel || (p.models && p.models[0]) || '';
-  renderPresetChips();
-}
-
+/* ═══════════════════════════════════════════════════════════════════════════
+   Step 3 · 五平台宿主探测 + 一键同步建 ECHO 索引（①b 闭环）
+   ═══════════════════════════════════════════════════════════════════════════ */
 function renderHarnesses() {
   const host = $('hostList');
   if (!S.harnesses.length) {
-    host.innerHTML = '<div class="as-empty" style="grid-column:1/-1">未获取到宿主探测信息</div>';
+    host.innerHTML = '<div class="as-empty" style="grid-column:1/-1">未获取到宿主探测信息，可点击右上角重新扫描</div>';
     return;
   }
   host.innerHTML = S.harnesses.map((h, i) => {
     const checked = S.selectedHosts.has(h.id);
     const mcp = h.mcpConfig || {};
-    return '<div class="host-pick' + (checked ? ' checked' : '') + '">' +
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
-        '<label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13.5px">' +
-          '<input type="checkbox" data-hid="' + escapeHtml(h.id) + '"' + (checked ? ' checked' : '') + '>' +
-          '<span>' + escapeHtml(h.name || h.id) + '</span>' +
-        '</label>' +
-        '<span class="as-pill ' + (h.connected ? 'ok' : (h.installed ? 'installed' : '')) + '">' +
-          (h.connected ? '<span class="as-dot ok pulse"></span>已连接' : (h.installed ? '已安装 · 未连控制通道' : '未检测到')) +
-        '</span>' +
-      '</div>' +
-      '<div style="font-size:11.5px;color:var(--text-muted,#8693ad);line-height:1.5">' + escapeHtml(h.description || '') + '</div>' +
-      (mcp.snippet
-        ? '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-            '<button type="button" class="as-btn as-btn-ghost" data-copy-h="' + i + '" style="padding:3px 9px;font-size:11px">复制 MCP 配置</button>' +
-            (mcp.cliCommand ? '<button type="button" class="as-btn as-btn-ghost" data-copy-hcli="' + i + '" style="padding:3px 9px;font-size:11px">复制 CLI 命令</button>' : '') +
-          '</div>'
-        : '') +
-    '</div>';
+    const pillCls = h.connected ? 'ok' : (h.installed ? 'info' : '');
+    const pillTxt = h.connected
+      ? '<span class="as-dot ok pulse"></span>已连接'
+      : (h.installed ? '已安装 · 可联动' : '未检测到');
+    return `
+      <div class="host-pick${checked ? ' checked' : ''}">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;font-size:13.5px;color:var(--text-primary)">
+            <input type="checkbox" data-hid="${escapeHtml(h.id)}"${checked ? ' checked' : ''}>
+            <span>${escapeHtml(h.name || h.id)}</span>
+          </label>
+          <span class="as-pill ${pillCls}">${pillTxt}</span>
+        </div>
+        <div style="font-size:11.5px;color:var(--text-muted);line-height:1.5">${escapeHtml(h.description || '')}</div>
+        ${mcp.snippet ? `
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost" data-copy-h="${i}" style="padding:3px 9px;font-size:11.5px">复制 MCP 配置</button>
+            ${mcp.cliCommand ? `<button type="button" class="as-btn as-btn-ghost" data-copy-hcli="${i}" style="padding:3px 9px;font-size:11.5px">复制 CLI 命令</button>` : ''}
+          </div>
+        ` : ''}
+      </div>
+    `;
   }).join('');
 
   host.querySelectorAll('input[data-hid]').forEach((cb) => {
@@ -575,7 +1535,7 @@ function renderHarnesses() {
       const h = S.harnesses[Number(b.dataset.copyH)];
       if (!h || !h.mcpConfig || !h.mcpConfig.snippet) return;
       await copyText(h.mcpConfig.snippet);
-      toast('已复制 ' + h.name + ' 的 MCP 配置', 'ok');
+      toast(`已复制 ${h.name} 的 MCP 配置`, 'ok');
     });
   });
   host.querySelectorAll('button[data-copy-hcli]').forEach((b) => {
@@ -594,89 +1554,255 @@ function renderCandidates() {
   const cands = (st && st.dsh && Array.isArray(st.dsh.candidates)) ? st.dsh.candidates : [];
   const existing = cands.filter((c) => c.exists);
   if (!existing.length) {
-    box.innerHTML = '<div style="font-size:12px;color:var(--text-muted,#8693ad);margin-bottom:6px">未在本机探测到已有会话目录，将直接从全新会话库开始。</div>';
+    box.innerHTML = '<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">未探测到额外外部会话目录，将自动索引本机 AgentSoul 会话库。</div>';
     return;
   }
-  box.innerHTML = existing.map((c, i) => (
-    '<div class="cand-row">' +
-      '<div style="min-width:0;flex:1">' +
-        '<div style="color:var(--text-primary,#eef3ff);font-family:var(--font-mono,monospace);word-break:break-all">' + escapeHtml(c.path) + '</div>' +
-        '<div style="font-size:11px;color:var(--text-muted,#8693ad)">来源：' + escapeHtml(c.source || '') + (c.sessions != null ? ' · 检测到 ' + c.sessions + ' 个会话' : '') + '</div>' +
-      '</div>' +
-      '<button type="button" class="as-btn as-btn-ghost" data-pick-cand="' + i + '" style="padding:4px 10px;font-size:11.5px">选用此目录</button>' +
-    '</div>'
-  )).join('');
+  box.innerHTML = existing.map((c, i) => `
+    <div class="cand-row">
+      <div style="min-width:0;flex:1">
+        <div style="color:var(--text-primary);font-family:var(--font-mono,monospace);word-break:break-all">${escapeHtml(c.path)}</div>
+        <div style="font-size:11.5px;color:var(--text-muted)">来源：${escapeHtml(c.source || '')}${c.sessions != null ? ` · 检测到 ${c.sessions} 个会话` : ''}</div>
+      </div>
+      <button type="button" class="as-btn as-btn-ghost" data-pick-cand="${i}" style="padding:4px 10px;font-size:11.5px">选用此目录</button>
+    </div>
+  `).join('');
   box.querySelectorAll('button[data-pick-cand]').forEach((b) => {
     b.addEventListener('click', () => {
       const c = existing[Number(b.dataset.pickCand)];
       if (!c) return;
       $('fSyncRoot').value = c.path;
-      toast('已填入同步目录', 'ok');
+      toast('已填入外部同步会话目录', 'ok');
     });
   });
 }
 
-function buildPayload() {
-  const payload = {};
-  if (S.llmMode === 'local') {
-    payload.llm = {
-      keyless: true,
-      provider: S.selectedProvider,
-      protocol: $('fProto').value || 'openai',
-      baseUrl: $('fBaseUrl').value.trim(),
-      model: $('fModel').value.trim(),
-      authStyle: 'none',
-    };
-  } else if (S.llmMode === 'cloud') {
-    const apiKey = $('fApiKey').value.trim();
-    const apiKeyRef = $('fApiKeyRef').value.trim();
-    const baseUrl = $('fBaseUrl').value.trim();
-    const model = $('fModel').value.trim();
-    if (baseUrl || model || apiKey || apiKeyRef) {
-      payload.llm = {
-        keyless: false,
-        provider: S.selectedProvider,
-        protocol: $('fProto').value || 'openai',
-        baseUrl,
-        model,
-        authStyle: $('fAuthStyle').value || 'auto',
-      };
-      if (apiKeyRef) payload.llm.apiKeyRef = apiKeyRef;
-      else if (apiKey) payload.llm.apiKey = apiKey;
+function renderIndexStatus() {
+  const idx = S.indexStatus;
+  const auth = S.authorityView;
+  const pill = $('idxStatePill');
+  const track = $('idxProgressTrack');
+  const bar = $('idxProgressBar');
+  const line = $('idxStatusLine');
+  const btn = $('btnTriggerIndexSync');
+
+  const rows = (auth && auth.sources && Array.isArray(auth.sources.rows)) ? auth.sources.rows : [];
+  let totalWords = 0;
+  let totalSummaries = 0;
+  for (const r of rows) {
+    if (r && r.counts) {
+      totalWords += Number(r.counts.words || 0);
+      totalSummaries += Number(r.counts.summaries || 0);
     }
   }
+  const v4Sessions = (S.setupStatus && Number.isFinite(S.setupStatus.v4Sessions)) ? S.setupStatus.v4Sessions : 0;
 
-  const syncRoot = $('fSyncRoot').value.trim();
-  if (syncRoot) payload.sync = { enabled: true, sourceRoot: syncRoot };
+  $('idxKpiSize').textContent = (idx && idx.dbExists) ? formatBytes(idx.dbBytes || 0) : '未建库';
+  $('idxKpiWords').textContent = totalWords > 0 ? formatNum(totalWords) : ((idx && idx.dbExists) ? '0' : '—');
+  $('idxKpiSessions').textContent = (totalSummaries > 0 || v4Sessions > 0)
+    ? `${formatNum(v4Sessions)} / ${formatNum(totalSummaries)}`
+    : '—';
+  $('idxKpiDuration').textContent = (idx && idx.lastDurationMs != null) ? `${idx.lastDurationMs} ms` : '—';
 
-  const soulRoot = $('fSoulRoot').value.trim();
-  if (soulRoot) payload.soul = { root: soulRoot };
-
-  if (S.selectedHosts.size > 0) {
-    payload.hosts = { selected: [...S.selectedHosts] };
+  if (idx && idx.running) {
+    pill.className = 'as-pill warn';
+    pill.innerHTML = '<span class="as-dot warn pulse"></span>正在建立索引…';
+    track.classList.add('show');
+    bar.className = 'idx-progress-bar running';
+    btn.disabled = true;
+    btn.textContent = '后台建索引中…';
+    line.textContent = '正在扫描本机历史会话并写入 ECHO FTS5 索引，页面每 1.5 秒自动刷新进度，你也可以先点「下一步」不耽误配置。';
+  } else if (idx && idx.dbExists) {
+    pill.className = 'as-pill ok';
+    pill.textContent = '✓ 索引已就绪';
+    track.classList.add('show');
+    bar.className = 'idx-progress-bar';
+    bar.style.width = '100%';
+    btn.disabled = false;
+    btn.textContent = '重新增量同步索引';
+    const sumTxt = idx.lastSummary ? ` · ${idx.lastSummary}` : '';
+    const errTxt = idx.lastError ? `（上次提醒：${idx.lastError}）` : '';
+    line.textContent = `本地记忆库已就绪（累计执行 ${idx.runs || 0} 次${sumTxt}）${errTxt}。`;
+  } else {
+    pill.className = 'as-pill info';
+    pill.textContent = '尚未建库';
+    track.classList.remove('show');
+    btn.disabled = false;
+    btn.textContent = '立即同步并建立记忆索引';
+    line.textContent = (idx && idx.lastError)
+      ? `上次构建提示：${idx.lastError}。可点击右侧按钮重新触发。`
+      : '尚未建立 ECHO 记忆索引。点击「立即同步并建立记忆索引」一键完成，或先跳过稍后在记忆页建立。';
   }
-  return payload;
 }
 
-async function finishSetup(skipConfig = false) {
+async function refreshIndexStatus() {
+  const [idx, auth, st] = await Promise.all([
+    apiGet('/api/index/status', { timeoutMs: 6000 }).catch(() => null),
+    apiGet('/api/echo/authority-view', { timeoutMs: 8000 }).catch(() => null),
+    apiGet('/api/setup/status', { timeoutMs: 6000 }).catch(() => null),
+  ]);
+  if (idx) S.indexStatus = idx;
+  if (auth && auth.ok !== false) S.authorityView = auth;
+  if (st && st.ok !== false) S.setupStatus = st;
+  renderIndexStatus();
+  return idx;
+}
+
+async function saveStep3Sources() {
+  const payload = {};
+  const syncRoot = $('fSyncRoot').value.trim();
+  if (syncRoot) payload.sync = { enabled: true, sourceRoot: syncRoot };
+  const soulRoot = $('fSoulRoot').value.trim();
+  if (soulRoot) payload.soul = { root: soulRoot };
+  if (S.selectedHosts.size > 0) payload.hosts = { selected: [...S.selectedHosts] };
+  if (Object.keys(payload).length > 0) {
+    await apiPost('/api/setup/save', payload).catch(() => null);
+  }
+}
+
+async function triggerIndexSync() {
+  const btn = $('btnTriggerIndexSync');
+  btn.disabled = true;
+  btn.textContent = '正在启动同步…';
+  try {
+    await saveStep3Sources();
+    const r = await apiPost('/api/index/sync', {}, { timeoutMs: 12000 });
+    if (r && r.ok !== false) {
+      toast('已启动 ECHO 记忆索引构建，正在实时追踪进度…', 'ok');
+    } else {
+      const reason = (r && (r.reason || r.detail || r.hint || r.error)) || '未能启动同步';
+      toast(reason, 'warn');
+    }
+    await refreshIndexStatus();
+    if (S.indexPollTimer) clearInterval(S.indexPollTimer);
+    let ticks = 0;
+    S.indexPollTimer = setInterval(async () => {
+      ticks += 1;
+      const latest = await refreshIndexStatus();
+      if (!latest || !latest.running || ticks >= 40) {
+        clearInterval(S.indexPollTimer);
+        S.indexPollTimer = null;
+        if (latest && !latest.running && latest.dbExists) {
+          toast('ECHO 记忆索引同步完成！', 'ok');
+        }
+      }
+    }, 1500);
+  } catch (e) {
+    toast('启动索引构建失败：' + e.message, 'bad');
+    btn.disabled = false;
+    btn.textContent = '立即同步并建立记忆索引';
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Step 4 · 可选能力速配（提醒 / 自主思考 / AuraBot QQ 向导直达）
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderStep4State() {
+  $('swNotifyEnabled').checked = S.notifyEnabled;
+  $('swNotifyText').textContent = S.notifyEnabled ? '已开启' : '已静音';
+  $('notifyStatePill').className = 'as-pill ' + (S.notifyEnabled ? 'ok' : '');
+  $('notifyStatePill').textContent = S.notifyEnabled ? '已开启' : '已关闭';
+
+  $('swAutonomyEnabled').checked = S.autonomyEnabled;
+  $('swAutonomyText').textContent = S.autonomyEnabled ? '已开启' : '已关闭（推荐）';
+  $('autonomyStatePill').className = 'as-pill ' + (S.autonomyEnabled ? 'warn' : '');
+  $('autonomyStatePill').textContent = S.autonomyEnabled ? '已启用' : '默认关闭';
+
+  const ab = S.aurabotStatus;
+  const abPill = $('aurabotStatePill');
+  if (!ab || ab.ok === false) {
+    abPill.className = 'as-pill info';
+    abPill.textContent = '随时可配';
+  } else if (ab.connected || (ab.online === true)) {
+    abPill.className = 'as-pill ok';
+    abPill.textContent = 'QQ 已在线';
+  } else {
+    abPill.className = 'as-pill info';
+    abPill.textContent = '待配对 QQ';
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   Step 5 · 配置自检清单与开箱对话跳转
+   ═══════════════════════════════════════════════════════════════════════════ */
+function renderSummaryChecklist() {
+  const curTheme = themeEngine.getActive();
+  const themeName = (curTheme && curTheme.theme && curTheme.theme.meta && curTheme.theme.meta.name) || S.activeThemeId;
+  const themeScheme = (curTheme && curTheme.colorScheme === 'light') ? '浅色' : '暗夜';
+
+  const modelName = $('fModel').value.trim();
+  let llmOk = false;
+  let llmDesc = '';
+  if (S.llmMode === 'later') {
+    llmDesc = '已选稍后配置（本地离线记忆随时可用）';
+  } else if (S.llmMode === 'local') {
+    llmOk = true;
+    llmDesc = `本地免 Key (${S.selectedProvider}) · ${modelName || '默认本地模型'}`;
+  } else if (S.llmSavedOk || S.llmHasExistingKey || $('fApiKey').value.trim() || $('fApiKeyRef').value.trim()) {
+    llmOk = true;
+    llmDesc = `${S.selectedProvider} · ${modelName || '已配置端点'}（凭据安全保管）`;
+  } else {
+    llmDesc = '尚未填入 API Key，可回第 2 步补全或先体验离线功能';
+  }
+
+  const idxReady = Boolean(S.indexStatus && S.indexStatus.dbExists);
+  const idxRunning = Boolean(S.indexStatus && S.indexStatus.running);
+  const rows = (S.authorityView && S.authorityView.sources && Array.isArray(S.authorityView.sources.rows)) ? S.authorityView.sources.rows : [];
+  let words = 0;
+  for (const r of rows) if (r && r.counts) words += Number(r.counts.words || 0);
+  const idxDesc = idxRunning
+    ? '正在后台同步建立索引中…'
+    : (idxReady
+      ? `已就绪 · 库体积 ${formatBytes(S.indexStatus.dbBytes || 0)}${words > 0 ? ` · ${formatNum(words)} 词条` : ''}`
+      : '尚未建立，随时可回第 3 步或记忆页一键构建');
+
+  const hostCount = S.selectedHosts.size;
+  const capDesc = `已选 ${hostCount} 个宿主 · 提醒${S.notifyEnabled ? '开' : '关'} · 自主${S.autonomyEnabled ? '开' : '关'}`;
+
+  const items = [
+    { ok: true, title: '视觉主题', desc: `${themeName}（${themeScheme}模式）`, goto: 1, btn: '更换' },
+    { ok: llmOk, title: 'AI 大模型', desc: llmDesc, goto: 2, btn: '配置' },
+    { ok: idxReady, title: 'ECHO 记忆索引', desc: idxDesc, goto: 3, btn: idxReady ? '查看' : '去建库' },
+    { ok: true, title: '宿主与扩展能力', desc: capDesc, goto: 4, btn: '调整' },
+  ];
+
+  $('summaryChecklist').innerHTML = items.map((it) => `
+    <div class="check-item ${it.ok ? 'ok' : 'warn'}">
+      <div style="min-width:0;flex:1">
+        <div class="check-title">${it.ok ? '✓ ' : '○ '}${escapeHtml(it.title)}</div>
+        <div class="check-detail">${escapeHtml(it.desc)}</div>
+      </div>
+      <button type="button" class="as-btn as-btn-ghost" data-jump-step="${it.goto}" style="padding:4px 10px;font-size:11.5px;flex:none">${it.btn}</button>
+    </div>
+  `).join('');
+
+  $('summaryChecklist').querySelectorAll('button[data-jump-step]').forEach((b) => {
+    b.addEventListener('click', () => goStep(Number(b.dataset.jumpStep)));
+  });
+}
+
+async function completeAndNavigate(targetUrl, { skipConfig = false } = {}) {
   const errBox = $('setupErrBox');
   errBox.style.display = 'none';
-  const btn = skipConfig ? $('btnSkipAll') : $('btnFinish');
-  btn.disabled = true;
   try {
-    const body = skipConfig ? {} : buildPayload();
-    const r = await apiPost('/api/setup/complete', body);
-    if (!r || !r.ok) {
-      const detail = (r && r.data && (r.data.hint || r.data.error)) || (r && (r.hint || r.error));
-      throw new Error(detail || '保存向导状态失败');
+    const body = {};
+    if (!skipConfig) {
+      const syncRoot = $('fSyncRoot').value.trim();
+      if (syncRoot) body.sync = { enabled: true, sourceRoot: syncRoot };
+      const soulRoot = $('fSoulRoot').value.trim();
+      if (soulRoot) body.soul = { root: soulRoot };
+      if (S.selectedHosts.size > 0) body.hosts = { selected: [...S.selectedHosts] };
     }
-    toast('配置完成，正在进入星系舞台…', 'ok');
-    setTimeout(() => { location.replace(skipConfig ? '/?skipSetup=1' : '/'); }, 350);
+    const r = await apiPost('/api/setup/complete', body);
+    if (!r || r.ok === false) {
+      const detail = (r && (r.hint || r.error)) || '标记向导完成失败';
+      throw new Error(detail);
+    }
+    toast('配置已就绪，正在进入工作台…', 'ok');
+    setTimeout(() => { location.replace(targetUrl); }, 280);
   } catch (e) {
-    btn.disabled = false;
     errBox.textContent = '提交失败：' + e.message;
-    errBox.style.display = '';
-    toast('向导提交失败：' + e.message, 'bad');
+    errBox.style.display = 'block';
+    toast('完成向导失败：' + e.message, 'bad');
   }
 }
 
@@ -684,55 +1810,172 @@ async function finishSetup(skipConfig = false) {
 document.querySelectorAll('#stepper .step-node').forEach((n) => {
   n.addEventListener('click', () => goStep(Number(n.dataset.goto)));
 });
-document.querySelectorAll('#llmModeTabs .mode-btn').forEach((b) => {
-  b.addEventListener('click', () => setLlmMode(b.dataset.lmode));
-});
-$('btnNext1').addEventListener('click', () => goStep(2));
-$('btnPrev2').addEventListener('click', () => goStep(1));
-$('btnNext2').addEventListener('click', () => goStep(3));
-$('btnPrev3').addEventListener('click', () => goStep(2));
-$('btnSkipAll').addEventListener('click', () => finishSetup(true));
-$('btnFinish').addEventListener('click', () => finishSetup(false));
 
-/* ── 初始数据加载 ── */
+$('btnSkipAll').addEventListener('click', () => completeAndNavigate('/chat?skipSetup=1', { skipConfig: true }));
+$('btnNext1').addEventListener('click', () => goStep(2));
+
+$('btnPrev2').addEventListener('click', () => goStep(1));
+$('btnSkipStep2').addEventListener('click', () => {
+  selectQuickProvider('later', false);
+  goStep(3);
+});
+$('btnProbeModels').addEventListener('click', probeModels);
+$('btnSaveLlmOnly').addEventListener('click', () => saveLlmConfig({ silentIfEmpty: false }));
+$('btnNext2').addEventListener('click', async () => {
+  const btn = $('btnNext2');
+  btn.disabled = true;
+  try {
+    const ok = await saveLlmConfig({ silentIfEmpty: true });
+    if (ok) goStep(3);
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('fProbedSelect').addEventListener('change', () => {
+  const val = $('fProbedSelect').value;
+  if (val) $('fModel').value = val;
+});
+
+$('btnRefreshHosts').addEventListener('click', async () => {
+  const harRes = await apiGet('/api/harnesses').catch(() => ({ harnesses: [] }));
+  S.harnesses = Array.isArray(harRes && harRes.harnesses) ? harRes.harnesses : [];
+  renderHarnesses();
+  toast('已刷新本机五平台宿主探测结果', 'ok');
+});
+$('btnTriggerIndexSync').addEventListener('click', triggerIndexSync);
+$('btnRefreshIndex').addEventListener('click', async () => {
+  await refreshIndexStatus();
+  toast('索引进度已刷新', 'ok');
+});
+$('btnPrev3').addEventListener('click', () => goStep(2));
+$('btnSkipIndex').addEventListener('click', async () => {
+  await saveStep3Sources();
+  goStep(4);
+});
+$('btnNext3').addEventListener('click', async () => {
+  await saveStep3Sources();
+  goStep(4);
+});
+
+$('swNotifyEnabled').addEventListener('change', async () => {
+  const nextVal = $('swNotifyEnabled').checked;
+  const r = await apiPost('/api/notify/config', { enabled: nextVal }).catch(() => null);
+  if (r && r.ok !== false) {
+    S.notifyEnabled = nextVal;
+    toast(nextVal ? '已开启语音与完成提醒' : '已关闭语音提醒', 'ok');
+  } else {
+    $('swNotifyEnabled').checked = S.notifyEnabled;
+    toast((r && r.error) || '更新提醒开关失败', 'bad');
+  }
+  renderStep4State();
+});
+$('btnTestNotify').addEventListener('click', async () => {
+  const r = await apiPost('/api/notify/test', { kind: 'done' }).catch(() => null);
+  if (r && r.ok !== false) toast('已发送一条完成提示音试听', 'ok');
+  else toast((r && r.error) || '试听触发失败', 'warn');
+});
+
+$('swAutonomyEnabled').addEventListener('change', async () => {
+  const nextVal = $('swAutonomyEnabled').checked;
+  const r = await apiPost('/api/config', { patch: { 'autonomy.enabled': nextVal } }).catch(() => null);
+  if (r && r.ok !== false) {
+    S.autonomyEnabled = nextVal;
+    toast(nextVal ? '已开启无人值守自主思考（可在设置页细调预算）' : '已关闭无人值守自主思考', 'ok');
+  } else {
+    $('swAutonomyEnabled').checked = S.autonomyEnabled;
+    toast((r && r.note) || (r && r.error) || '切换自主思考开关失败', 'bad');
+  }
+  renderStep4State();
+});
+
+$('btnPrev4').addEventListener('click', () => goStep(3));
+$('btnNext4').addEventListener('click', () => goStep(5));
+
+$('btnPrev5').addEventListener('click', () => goStep(4));
+$('btnFinishChat').addEventListener('click', () => completeAndNavigate('/chat'));
+$('btnFinishStage').addEventListener('click', () => completeAndNavigate('/'));
+document.querySelectorAll('#starterGrid .starter-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const q = btn.dataset.prompt || '';
+    const target = q ? ('/chat?prompt=' + encodeURIComponent(q)) : '/chat';
+    completeAndNavigate(target);
+  });
+});
+
+window.addEventListener('as-theme-change', () => renderFeaturedThemes());
+
+/* ── 初始化并行拉取真实状态 ── */
 async function boot() {
-  const [st, provRes, harRes] = await Promise.all([
+  await themeEngine.init().catch(() => {});
+  renderFeaturedThemes();
+
+  const [st, provRes, harRes, idxRes, authRes, notifyRes, cfgRes, abRes] = await Promise.all([
     apiGet('/api/setup/status').catch(() => null),
     apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
     apiGet('/api/harnesses').catch(() => ({ harnesses: [] })),
+    apiGet('/api/index/status').catch(() => null),
+    apiGet('/api/echo/authority-view').catch(() => null),
+    apiGet('/api/notify/config').catch(() => null),
+    apiGet('/api/config').catch(() => null),
+    apiGet('/api/aurabot/status').catch(() => null),
   ]);
-  S.setupStatus = st;
-  S.providers = Array.isArray(provRes && provRes.providers) ? provRes.providers : [];
-  S.harnesses = Array.isArray(harRes && harRes.harnesses) ? harRes.harnesses : [];
 
-  // 默认勾选已安装的宿主
+  S.setupStatus = st;
+  S.providersFromApi = Array.isArray(provRes && provRes.providers) ? provRes.providers : [];
+  S.harnesses = Array.isArray(harRes && harRes.harnesses) ? harRes.harnesses : [];
+  S.indexStatus = idxRes;
+  if (authRes && authRes.ok !== false) S.authorityView = authRes;
+  S.aurabotStatus = abRes;
+
+  // Step 2 回填已有模型配置（不含密钥明文）
+  if (st && st.llm && st.llm.configured) {
+    const pid = st.llm.provider || 'deepseek-official';
+    const known = QUICK_PROVIDERS.some((p) => p.id === pid);
+    S.selectedProvider = st.llm.keyless ? 'ollama' : (known ? pid : 'custom');
+    S.llmMode = st.llm.keyless ? 'local' : 'cloud';
+    S.llmHasExistingKey = Boolean(st.llm.hasKey);
+    S.llmSavedOk = true;
+    selectQuickProvider(S.selectedProvider, false);
+    if (st.llm.protocol) $('fProto').value = st.llm.protocol;
+    if (st.llm.baseUrl) $('fBaseUrl').value = st.llm.baseUrl;
+    if (st.llm.model) $('fModel').value = st.llm.model;
+    if (st.llm.authStyle && ['auto', 'bearer', 'x-api-key'].includes(st.llm.authStyle)) {
+      $('fAuthStyle').value = st.llm.authStyle;
+    }
+    if (st.llm.apiKeyRef && /^(env:|dpapi:)/.test(st.llm.apiKeyRef)) {
+      $('fApiKeyRef').value = st.llm.apiKeyRef;
+    }
+    if (st.llm.hasKey) {
+      $('existingKeyHint').textContent = '（✓ 已配置本机凭据，留空即继续沿用）';
+    }
+  } else {
+    selectQuickProvider('deepseek-official', true);
+  }
+
+  // Step 3 宿主与目录回填
   for (const h of S.harnesses) {
     if (h.installed || h.connected) S.selectedHosts.add(h.id);
   }
   if (st && st.hostsConfig && Array.isArray(st.hostsConfig.selected)) {
     for (const id of st.hostsConfig.selected) S.selectedHosts.add(id);
   }
-
-  // 回填已有配置（不含密钥明文）
-  if (st && st.llm) {
-    if (st.llm.provider) S.selectedProvider = st.llm.provider;
-    if (st.llm.protocol) $('fProto').value = st.llm.protocol;
-    if (st.llm.baseUrl) $('fBaseUrl').value = st.llm.baseUrl;
-    if (st.llm.model) $('fModel').value = st.llm.model;
-    if (st.llm.authStyle && ['auto', 'x-api-key', 'bearer'].includes(st.llm.authStyle)) $('fAuthStyle').value = st.llm.authStyle;
-    if (st.llm.apiKeyRef && /^(env:|dpapi:)/.test(st.llm.apiKeyRef)) $('fApiKeyRef').value = st.llm.apiKeyRef;
-    if (st.llm.keyless) setLlmMode('local');
-    else setLlmMode('cloud');
-  } else {
-    setLlmMode('cloud');
-    if (S.providers.length) applyPreset(S.providers[0].id);
-  }
-
   if (st && st.dsh && st.dsh.configured) $('fSyncRoot').value = st.dsh.configured;
   if (st && st.soul && st.soul.root) $('fSoulRoot').value = st.soul.root;
-
   renderHarnesses();
   renderCandidates();
+  renderIndexStatus();
+
+  // Step 4 开关回填
+  if (notifyRes && typeof notifyRes.enabled === 'boolean') {
+    S.notifyEnabled = notifyRes.enabled;
+  }
+  if (cfgRes && Array.isArray(cfgRes.groups)) {
+    for (const g of cfgRes.groups) {
+      const f = (g.fields || []).find((x) => x.key === 'autonomy.enabled');
+      if (f && typeof f.value === 'boolean') S.autonomyEnabled = f.value;
+    }
+  }
+  renderStep4State();
 }
 
 boot();

@@ -128,7 +128,7 @@
 .ov-root .pt-ov-toggle:focus-visible { box-shadow: 0 0 0 1px var(--ring); }
 .ov-root .pt-ov-title { font-size: 12px; line-height: 16px; font-weight: 500; opacity: 0.5; transition: opacity var(--motion-base) ease; }
 .ov-root .pt-ov-badge {
-  font-size: 10px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
+  font-size: 11px; line-height: 1; font-weight: 500; padding: 2px 6px; border-radius: 9999px;
   background: var(--border); color: var(--foreground); opacity: 0.5; font-variant-numeric: tabular-nums; white-space: nowrap;
   transition: opacity var(--motion-base) ease;
 }
@@ -231,7 +231,7 @@
   width: 72px; height: 21px; padding: 0 6px; border-radius: 6px; font-size: 11px; white-space: nowrap;
   background: var(--pt-pill-bg); color: var(--foreground);
 }
-.ov-root .pt-ov-qpill-win { font-size: 10.5px; color: var(--muted-foreground); }
+.ov-root .pt-ov-qpill-win { font-size: 11px; color: var(--muted-foreground); }
 .ov-root .pt-ov-qpill-val { overflow: hidden; text-overflow: ellipsis; }
 .ov-root .pt-ov-qpill-bar { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--primary); transition: width 260ms var(--ease-out); }
 .ov-root .pt-ov-qpill[data-tone="warning"] { color: var(--warning); }

@@ -80,6 +80,7 @@ const BRAND_SVG = `
 </svg>`;
 
 const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 0 0 0 20 2.5 2.5 0 0 0 2.5-2.5c0-.66-.25-1.26-.66-1.72-.4-.46-.64-1.05-.64-1.7 0-1.38 1.12-2.5 2.5-2.5H18a4 4 0 0 0 4-4c0-4.42-4.48-7.58-10-7.58Z"/><circle cx="7.5" cy="10.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="11.5" cy="7.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="16" cy="9.5" r="1.1" fill="currentColor" stroke="none"/></svg>';
+const ICON_GUIDE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>';
 const ICON_UPDATE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>';
 const ICON_FEEDBACK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-5 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z"/><line x1="12" y1="8" x2="12" y2="12"/><circle cx="12" cy="15" r="0.8" fill="currentColor"/></svg>';
 const ICON_MOON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>';
@@ -240,6 +241,10 @@ export function initShell({
         <span class="as-pill-ico">${ICON_PALETTE}</span>
         <span id="as-theme-pill-label" class="as-chip-label-hide-sm">主题</span>
       </button>
+      <a id="as-guide-btn" class="as-chip as-guide-pill${active === 'setup' ? ' info' : ''}" href="/setup" title="打开 AgentSoul 5 步新手向导（选主题 · 配模型 · 建索引 · 能力速配）" aria-label="新手向导">
+        <span class="as-pill-ico">${ICON_GUIDE}</span>
+        <span class="as-chip-label-hide-sm">新手向导</span>
+      </a>
       <button type="button" id="as-update-btn" class="as-chip as-update-pill" title="检测版本更新" aria-label="版本更新检测">
         <span class="as-pill-ico">${ICON_UPDATE}</span>
         <span id="as-update-pill-label" class="as-chip-label-hide-sm">检测更新</span>

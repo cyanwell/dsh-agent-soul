@@ -54,6 +54,32 @@
   - 升级内置 DejaVu 至 `3.1.0` 并修复插件加载器同版本号旧用户副本遮蔽官方修复（打破实机 0 命中死锁），`timeoutMs` 放宽至 3000ms，命中时发射轻量 `dejavu_hit` SSE 徽章事件；
   - `autonomy` 支持 `reconfigure()` 热启停与参数刷新无需重启；桌面端健康检查超时放宽至 6s 并新增连续 3 次失败防抖与活跃流式抑制，根治偶发抖动闪红 `Core 离线`。
 
+### 6. 双端新手向导、台账与负空间精修、全仓测试 100% 绿灯与体检加固
+- **AgentSoul 本体「5 步丝滑新手引导向导」（桌面端 + Web 双端齐平）**：
+  - 覆盖「选主题 → 接通大模型并一键测试连通 → 五平台探测与 **①b 一键建记忆索引** → 常用能力速配 & 直达 AuraBot 4 步 QQ 向导 → 开启首句对话」完整闭环；首次无 Key 启动温和引导、老用户零打扰，底栏/顶栏常驻「新手向导」入口随时重开。
+- **AuraBot 对齐原版「4 步极速新手引导」+ 极简分层**：
+  - 总览页彻底取消只读死锁，可直接行内填写/一键自动读取并保存机器人 QQ、主人 QQ 与称呼；针对 `snowluma_hook_pending` 一步配齐「打开 SnowLuma WebUI (127.0.0.1:5099)」+ 重启 + 重新探诊；左侧导航分层降噪为「快速上手（4 项）+ 默认折叠的进阶工坊」。
+- **唤醒台账（Waker）全链路修通与五视图实测闭环**：
+  - 修复 `viewsOf()` 漏掉 `stage === 'pending'` 导致新入账记录隐身、桌面端拍板 `allow/skip` 与后端 `resume/hold/audit` 错位报 400、错误字段 `err`/`error` 失配等问题；补全持久化 `auditLog`、已拦截详情与拦截原因分栏展示、空视图快速跳转及右上角安全「演练唤醒」按钮。
+- **P3R 负空间立绘壁纸高纯度纯色全身构图（桌面端 + Web 双端）**：
+  - 加载时自动中位采样左右/顶边纯色铺满宽屏 + 3.2% 平滑羽化消除 1px 接缝 + 2:3 竖版人物完整全身 `contain` 缩放；灵境页动态定位中廊黄金净空带避免与右侧活体立绘撞脸，浅底角色自适应读字保护暗纱。
+- **体检项修补与全仓 1,200+ 单测 / 门禁 100% 绿灯**：
+  - 修复 `soul_persona` 绕过 `personaFilesOf()` 报 0 文件、人格层默认预算由 `80,000` 抬升至 `100,000`、`fs-slow.log` / `loop-stall.log` 增加 2 MB 原子滚动轮转、`events/store.mjs` 消除启动期双倍整读大文件；
+  - `src/tools/registry.mjs` 补齐 `DEFAULT_DIGEST` 安全兜底、入库 `test/fixtures/npm-plugin/`、根治 `hpa-sandbox` worker 句柄泄漏挂死、修复 `server.mjs` `/tool-outputs` 凭据脱敏透传回退、`core-entry.mjs` 补齐 `--help`/`--version` 秒退、`migrate-tiered-storage.mjs` 封堵空样本门禁；
+  - `tools/ui-design-gate.mjs` 零蚂蚁字红线扩展至 Web 与插件 UI 全站并彻底清零 258 处 `< 11px`。
+
+---
+
+## 分发附件与 SHA-256 校验清单
+
+| 文件名 | 用途 | 字节数 | SHA-256 |
+|---|---|---|---|
+| `AgentSoul-2.6.1-portable.zip` | 绿色便携完整版（含原生 Rust 桌面端 + Rust 内核 + 模型 + 20 主题） | `167,657,058` (159.9 MB) | `59747b6945264308a89a4e30d4dec524496c69a2960b24f81b003a68a416ec5e` |
+| `AgentSoul-Setup-2.6.1.exe` | Windows 图形安装/原地升级程序（保留既有配置与数据） | `167,840,376` (160.1 MB) | `b6e7ad26308c06a4efccea08fcb4722c78851c274a6bd4347fe7381085f30be1` |
+| `AgentSoul-2.6.1-htmlpatch.zip` | 轻量前端界面热补丁包（含 `shared/` 与 `themes/`） | `823,362` (804 KB) | `df3d1287c0960d8aaba1172e9142534f3e86ceeb064d542034431654e08a140f` |
+| `AgentSoul-P3R-18-4K-Wallpapers.zip` | P3R 9 角色 18 张 4K 超清扩展壁纸包（主题中心可按需一键下载） | `79,457,721` (75.8 MB) | `77944105f94300f989fab0ec48468921858131a4354cf0a82b628c8c290e4763` |
+| `SHA256SUMS.txt` / `SHA256SUMS-2.6.1.txt` | 校验和清单（注：未配置 Authenticode 代码签名证书） | `453` | `4867fc402b7359d4d315804c2e46f618266598838cc9ffe0401ac9eff441ee21` |
+
 ---
 
 ## 升级说明

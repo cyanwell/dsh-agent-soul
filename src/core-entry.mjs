@@ -20,6 +20,34 @@ const APP_VERSION = (() => {
     return JSON.parse(fs.readFileSync(u, 'utf8')).version;
   } catch { return 'unknown'; }
 })();
+
+// ★ CLI 帮助 / 版本快速返回：不读配置、不抢单实例锁、不起 HTTP 服务
+{
+  const cliArgs = process.argv.slice(2);
+  if (cliArgs.includes('--help') || cliArgs.includes('-h')) {
+    console.log([
+      `AgentSoul Core v${APP_VERSION}`,
+      '',
+      'Usage:',
+      '  node src/index.mjs [options]',
+      '  node src/core-entry.mjs [options]',
+      '',
+      'Options:',
+      '  -h, --help      Show this help message and exit',
+      '  -v, --version   Print version and exit',
+      '',
+      'Environment:',
+      '  AGENT_SOUL_HOME       Data & config root directory',
+      '  AGENT_SOUL_PORT       HTTP server port (default from config.json)',
+      '  AGENT_SOUL_READONLY   Set to 1 to start in read-only mode',
+    ].join('\n'));
+    process.exit(0);
+  }
+  if (cliArgs.includes('--version') || cliArgs.includes('-v')) {
+    console.log(`agent-soul ${APP_VERSION}`);
+    process.exit(0);
+  }
+}
 import { readonlyEnabled, syncDisabled, classifyHttp, rejection } from './security/write-manifest.mjs';
 import { installParentWatchdog } from './util/parent-watchdog.mjs';
 import { acquireSingleInstance, releaseSingleInstance, installLoopStallProbe } from './util/core-guard.mjs';

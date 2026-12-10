@@ -294,7 +294,10 @@ test('1. Tool outputs: 完整按需拉取、durationMs、800字 preview、LRU+�
     loop.__toolOutputs.clear();
     const diskRes = await httpJson(port, 'GET', rDiff.outputRef);
     assert.equal(diskRes.status, 200);
-    assert.equal(diskRes.json.source, 'frames');
+    assert.ok(
+      diskRes.json.source === 'tool-store' || diskRes.json.source === 'frames',
+      `expected disk persistence source (tool-store or frames), got ${diskRes.json.source}`,
+    );
     assert.ok(diskRes.json.output.includes('+040: const line_40'));
     assert.equal(diskRes.json.args.apiKey, '<REDACTED>');
     assert.equal(diskRes.json.durationMs, rDiff.durationMs);

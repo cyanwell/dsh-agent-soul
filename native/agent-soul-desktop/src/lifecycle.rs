@@ -736,6 +736,33 @@ pub fn save_close_window_behavior(
     })
 }
 
+/// 桌面端偏好快照中的向导完成状态（保持 `#[serde(default)]` 向后兼容，支持 camelCase 与 snake_case）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSetupPrefs {
+    #[serde(default, alias = "setup_wizard_completed")]
+    pub setup_wizard_completed: Option<bool>,
+}
+
+/// 读取 `desktop-prefs.json` 中 AgentSoul 本体 5 步新手向导完成状态（缺失或损坏时返回 `None`）。
+pub fn load_setup_wizard_completed(data_dir: &Path) -> Option<bool> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let prefs = serde_json::from_str::<DesktopSetupPrefs>(&raw).ok()?;
+    prefs.setup_wizard_completed
+}
+
+/// 持久化 AgentSoul 本体 5 步新手向导完成状态到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
+pub fn save_setup_wizard_completed(data_dir: &Path, completed: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "setupWizardCompleted".to_string(),
+            serde_json::Value::Bool(completed),
+        );
+    })
+}
+
 /// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
 /// 保留端口与 `--no-autostart`，绝不透传 `--self-check` 或命令行明文 token。
 pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {

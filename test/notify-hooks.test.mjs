@@ -144,8 +144,15 @@ test('被人中止的回合不响；超时被停下的响 attention；忙（已�
     await waitFor(() => log.turn.length === 2);
     assert.ok(log.turn.every((r) => r.emitted === false && r.why === 'not-notifiable'), JSON.stringify(log.turn));
 
-    const p2 = rt.runTurn('sess-timeout', null, { timeoutMs: 50 });
-    const r2 = await p2;
+    // session-runtime 的 turn timeout 定时器做了 unref()，纯 mock Promise 下需短暂保活 event loop
+    const keepAlive = setTimeout(() => {}, 2000);
+    let r2;
+    try {
+      const p2 = rt.runTurn('sess-timeout', null, { timeoutMs: 50 });
+      r2 = await p2;
+    } finally {
+      clearTimeout(keepAlive);
+    }
     assert.equal(r2.aborted, true);
     await waitFor(() => log.turn.length === 3);
     assert.equal(log.turn[2].event.kind, 'attention');

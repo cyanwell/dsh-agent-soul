@@ -14,6 +14,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import path from 'node:path';
+import { appendWithRotate, DEFAULT_LOG_MAX_BYTES } from './fs-watch.mjs';
 
 const LOCK_NAME = 'core.lock';
 const STALL_LOG = 'loop-stall.log';
@@ -106,6 +107,8 @@ export function installLoopStallProbe(opts) {
   if (!logFile) throw new Error('installLoopStallProbe requires logFile');
   const thresholdMs = Number(o.thresholdMs) > 0 ? Number(o.thresholdMs) : 200;
   const sampleMs = Number(o.sampleMs) > 0 ? Number(o.sampleMs) : 50;
+  const maxBytes = Number(o.maxBytes) > 0 ? Number(o.maxBytes) : DEFAULT_LOG_MAX_BYTES;
+  const onRotateError = typeof o.onError === 'function' ? o.onError : undefined;
   const state = { phase: o.phase ? String(o.phase) : 'startup' };
 
   // ★★ 2026-11-17（阶段 1 · 定位 1,300~1,400ms 阻塞）：光记「卡了多久」不够 ——
@@ -156,12 +159,16 @@ export function installLoopStallProbe(opts) {
       //   **观测者效应**：在同步段里抓同步采样，测到的必然是采样器。
       //   已撤。要定位「卡在谁身上」，正确做法是**打桩**（在已知同步大段前后量时间），
       //   不是在探针里采样。
-      fs.appendFileSync(logFile, JSON.stringify({
+      appendWithRotate(logFile, JSON.stringify({
         at: new Date().toISOString(), stallMs: gap, phase: state.phase, pid: process.pid,
         heapMB: Math.round(mem.heapUsed / 1048576), rssMB: Math.round(mem.rss / 1048576),
         gc: recentGc,
-      }) + '\n', 'utf8');
-    } catch { /* 探针写不进去不许影响服务 */ }
+      }) + '\n', { maxBytes, onError: onRotateError });
+    } catch (e) {
+      if (onRotateError) {
+        try { onRotateError(e, 'loop-stall', logFile); } catch { /* ignore */ }
+      }
+    }
   }, sampleMs);
   if (timer.unref) timer.unref();
   return {
@@ -169,6 +176,7 @@ export function installLoopStallProbe(opts) {
     state,
     setPhase: function (name) { state.phase = String(name || 'unknown'); },
     logFile,
+    maxBytes,
   };
 }
 

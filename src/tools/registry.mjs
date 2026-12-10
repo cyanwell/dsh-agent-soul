@@ -15,6 +15,12 @@ import {
   countLines,
 } from './digest-protocol.mjs';
 
+export const DEFAULT_DIGEST = Object.freeze({
+  kind: 'auto',
+  targetArgs: Object.freeze([]),
+  foldPolicy: 'turn-end',
+});
+
 export class ToolRegistry {
   constructor() {
     this.tools = new Map();      // name -> def
@@ -37,7 +43,8 @@ export class ToolRegistry {
       throw new Error('工具定义必须含 name 与 handler');
     }
     if (this.tools.has(def.name)) throw new Error('工具重名: ' + def.name);
-    const normalizedDigest = validateDigestSpec(def.name, def.digest);
+    const rawDigest = def.digest === undefined ? DEFAULT_DIGEST : def.digest;
+    const normalizedDigest = validateDigestSpec(def.name, rawDigest);
     this.tools.set(def.name, {
       scope: 'global',
       parameters: { type: 'object', properties: {} },

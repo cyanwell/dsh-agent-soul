@@ -211,7 +211,7 @@
     }
 
     .arm-lb .lv {
-      font-size: 10px;
+      font-size: 11px;
       opacity: 0.84;
     }
 
@@ -532,13 +532,13 @@
     }
 
     .dim-chip .d-ro {
-      font-size: 10.5px;
+      font-size: 11px;
       opacity: 0.78;
       font-weight: 600;
     }
 
     .dim-chip .d-lv {
-      font-size: 10px;
+      font-size: 11px;
       opacity: 0.78;
     }
 
@@ -699,7 +699,7 @@
 
     .hmm-ptr-tag {
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 11px;
       color: var(--accent-ice);
       max-width: 170px;
       overflow: hidden;
@@ -738,7 +738,7 @@
     }
 
     .drawer-crumb {
-      font-size: 10.5px;
+      font-size: 11px;
       letter-spacing: 0.08em;
       color: var(--text-muted);
       text-transform: uppercase;
@@ -2431,7 +2431,7 @@
                   </span>
                   <span class="as-pill ${rateCls}">${calls > 0 ? `故障率 ${(rate * 100).toFixed(0)}%` : `已连接 · ${capsN} 能力`}</span>
                 </div>
-                <div class="as-muted as-mono" style="font-size:10.5px">
+                <div class="as-muted as-mono" style="font-size:11px">
                   ${sid ? `session: ${escapeHtml(String(sid).slice(0, 24))}` : '尚未上报活跃 sessionId'}
                   ${calls > 0 ? ` · ${fails}/${calls} 次失败` : ''}
                 </div>
@@ -2559,7 +2559,7 @@
         <section class="drawer-section">
           <div class="drawer-sec-title">
             <span>六大运行维度（点击一镜深入）</span>
-            <span class="as-muted" style="font-size:10.5px">键 1–6</span>
+            <span class="as-muted" style="font-size:11px">键 1–6</span>
           </div>
           ${layerBarsHtml}
         </section>
@@ -3293,7 +3293,7 @@
               <div class="avatar-thumb">${thumbHtml}</div>
               <div class="as-between" style="gap:6px">
                 <strong class="as-truncate" style="font-size:12.5px">${escapeHtml(av.name)}</strong>
-                <span class="as-pill ${badge.cls}" style="font-size:10px;padding:1px 6px">${badge.label}</span>
+                <span class="as-pill ${badge.cls}" style="font-size:11px;padding:1px 6px">${badge.label}</span>
               </div>
               <div class="as-muted" style="font-size:11px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">
                 ${escapeHtml(av.subtitle || '2.5D 骨骼全动角色')}
@@ -3577,7 +3577,7 @@
                   return `
                     <div class="hmm-trace-step">
                       <div><strong>#${i + 1} ${escapeHtml(kindLbl)}</strong>${delta}${via}</div>
-                      <div class="as-mono" style="font-size:10px;opacity:0.86">${escapeHtml(stepPtr)}${terms}</div>
+                      <div class="as-mono" style="font-size:11px;opacity:0.86">${escapeHtml(stepPtr)}${terms}</div>
                       ${step.snippet ? `<div style="margin-top:2px;opacity:0.82">${escapeHtml(String(step.snippet).slice(0, 96))}</div>` : ''}
                     </div>
                   `;

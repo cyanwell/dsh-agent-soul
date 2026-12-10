@@ -54,6 +54,9 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
     version: String(mod.version || meta.version || defaults.version || '1.0.0'),
     description: String(mod.description || meta.description || defaults.description || ''),
     category: String(mod.category || meta.category || defaults.category || 'core'),
+    ns: String(mod.ns || meta.ns || defaults.ns || 'standard'),
+    spc: String(mod.spc || meta.spc || defaults.spc || '1.0'),
+    isolation: String(mod.isolation || meta.isolation || defaults.isolation || 'worker'),
     enabled: mod.enabled !== undefined ? Boolean(mod.enabled) : (defaults.enabled !== false),
     capabilities: Array.isArray(mod.capabilities)
       ? [...mod.capabilities]
@@ -61,6 +64,9 @@ export function normalizePluginDescriptor(raw, defaults = {}) {
     requires: Array.isArray(mod.requires)
       ? [...mod.requires]
       : (Array.isArray(meta.requires) ? [...meta.requires] : [...(defaults.requires || [])]),
+    optional: Array.isArray(mod.optional)
+      ? [...mod.optional]
+      : (Array.isArray(meta.optional) ? [...meta.optional] : [...(defaults.optional || [])]),
     ...(entryPath ? { entryPath } : {}),
     ...(typeof activate === 'function' ? { activate } : {}),
     ...(typeof mod.deactivate === 'function' ? { deactivate: mod.deactivate } : {}),
@@ -84,9 +90,13 @@ export function createSoulEchoTelemetryPlugin() {
     version: '1.0.0',
     description: '零副作用轻量遥测示范插件：提供只读状态路由、诊断工具、只读 MCP 探针与插件事件计数，支持零重启热重载验证',
     category: 'telemetry',
+    ns: 'standard',
+    spc: '1.0',
+    isolation: 'inline',
     enabled: true,
     capabilities: ['tool', 'mcp', 'route', 'service', 'event'],
     requires: [],
+    optional: [],
     meta: {
       builtinDemo: true,
       readOnly: true,

@@ -9,6 +9,10 @@ use crate::aurabot_ui::state::{
     resolve_aurabot_channel_status, AurabotContextInfo, AurabotSection, AurabotStudioAction,
     AurabotStudioState,
 };
+use crate::aurabot_ui::wizard::{
+    detect_gateway_wizard_state, render_qq_identity_editor, render_snowluma_action_banner,
+    GatewayWizardState,
+};
 use crate::theme::{
     active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette,
 };
@@ -155,6 +159,117 @@ pub fn render_overview(
     let mut action = None;
 
     section_banner(ui, &tp, AurabotSection::Overview, ctx_info.elapsed);
+
+    // 新手欢迎引导卡片（当 botQQ 或 ownerQQ 为空且网关未连通时自动浮现，可一键进向导也可收起）
+    if state.needs_onboarding(ctx_info) && !state.welcome_banner_dismissed {
+        studio_card(ui, &tp, Some(tp.accent_primary), true, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold_text(
+                    "欢迎使用 AuraBot · 4 步接通 QQ",
+                    type_scale::SUBTITLE,
+                    tp.text_primary,
+                ));
+                semantic_chip(ui, &tp, "首次使用推荐", tp.accent_primary, true);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_pill_button(
+                        ui,
+                        Some(IconKind::Close),
+                        "收起引导卡",
+                        tp.text_muted,
+                        false,
+                        ctx_info.elapsed,
+                    )
+                    .clicked()
+                    {
+                        state.welcome_banner_dismissed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            let mut missing: Vec<&str> = Vec::new();
+            if state.draft_config.bot_qq.trim().is_empty() {
+                missing.push("机器人 QQ 号尚未填写");
+            }
+            if state.draft_config.owner_qq.trim().is_empty() {
+                missing.push("主人 QQ 号尚未填写");
+            }
+            let gw_st = detect_gateway_wizard_state(state, ctx_info);
+            if gw_st == GatewayWizardState::SnowLumaHookPending {
+                missing.push("SnowLuma WebUI 已在线但 QQ 尚未挂载注入");
+            } else if gw_st == GatewayWizardState::InstalledNotRunning {
+                missing.push("SnowLuma 网关尚未启动");
+            }
+            let summary_txt = if missing.is_empty() {
+                "跟随 4 步引导完成网关检测、QQ 身份填写、人格挑选与群防刷屏设置，几分钟即可接通 QQ。".to_string()
+            } else {
+                format!("当前待完成：{}。点击下方按钮顺着 4 步向导一次配好：", missing.join(" / "))
+            };
+            ui.label(
+                RichText::new(summary_txt)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    "开始 4 步新手引导",
+                    tp.accent_primary,
+                    true,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    let start_step = if gw_st == GatewayWizardState::Connected { 1 } else { 0 };
+                    state.open_wizard(start_step);
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::FederationMesh),
+                    "直接去填 QQ 身份",
+                    tp.semantic_ok,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    state.open_wizard(1);
+                }
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::SearchEcho),
+                    if ctx_info.qq_probe_busy { "探诊中..." } else { "探诊网关状态" },
+                    tp.semantic_info,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    action = Some(AurabotStudioAction::ProbeGateway);
+                }
+            });
+
+            if matches!(
+                gw_st,
+                GatewayWizardState::SnowLumaHookPending
+                    | GatewayWizardState::InstalledNotRunning
+                    | GatewayWizardState::NotLoggedIn
+            ) {
+                ui.add_space(8.0);
+                if let Some(a) = render_snowluma_action_banner(ui, &tp, state, ctx_info) {
+                    action = Some(a);
+                }
+            }
+        });
+        ui.add_space(12.0);
+    } else if detect_gateway_wizard_state(state, ctx_info) == GatewayWizardState::SnowLumaHookPending {
+        if let Some(a) = render_snowluma_action_banner(ui, &tp, state, ctx_info) {
+            action = Some(a);
+        }
+        ui.add_space(12.0);
+    }
 
     // KPI 四联卡片（响应式列数：宽屏 4 列，窄屏 2 列）
     let avail = ui.available_width();
@@ -414,9 +529,67 @@ pub fn render_overview(
 
     ui.add_space(12.0);
 
-    // 快捷信息摘要
-    studio_card(ui, &tp, None, false, |ui| {
-        card_heading(ui, &tp, "当前身份与通道快照", "只读脱敏摘要，修改请前往对应子视图");
+    // 身份快捷编辑与通道快照（不再只读死锁，可直接填写并保存 QQ 号）
+    studio_card(ui, &tp, Some(tp.semantic_ok), false, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "当前身份与 QQ 快捷设置",
+                type_scale::SUBTITLE,
+                tp.text_primary,
+            ));
+            let missing_qq = state.draft_config.bot_qq.trim().is_empty()
+                || state.draft_config.owner_qq.trim().is_empty();
+            if missing_qq {
+                semantic_chip(ui, &tp, "待填写 QQ 账号", tp.semantic_warn, true);
+            } else {
+                semantic_chip(ui, &tp, "身份已配置", tp.semantic_ok, false);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle_lbl = if state.overview_identity_edit_open {
+                    "收起快捷编辑"
+                } else {
+                    "快捷编辑 QQ 身份"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    toggle_lbl,
+                    tp.accent_primary,
+                    false,
+                    ctx_info.elapsed,
+                )
+                .clicked()
+                {
+                    state.overview_identity_edit_open = !state.overview_identity_edit_open;
+                }
+            });
+        });
+        ui.label(
+            RichText::new("可直接在此填写或修改机器人 QQ 号、主人 QQ 号与称呼，点击「保存 QQ 身份」立即落盘生效")
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_muted),
+        );
+        ui.add_space(8.0);
+
+        if state.overview_identity_edit_open
+            || state.draft_config.bot_qq.trim().is_empty()
+            || state.draft_config.owner_qq.trim().is_empty()
+        {
+            if let Some(a) = render_qq_identity_editor(
+                ui,
+                &tp,
+                state,
+                ctx_info,
+                "ab_overview_quick_identity_grid",
+                false,
+            ) {
+                action = Some(a);
+            }
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+        }
+
         egui::Grid::new("ab_overview_meta_grid")
             .num_columns(2)
             .spacing(vec2(18.0, 6.0))
@@ -552,7 +725,54 @@ pub fn render_gateway(
             {
                 action = Some(AurabotStudioAction::ConnectGateway);
             }
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                "重新走一遍新手引导",
+                tp.accent_primary,
+                false,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                state.open_wizard(0);
+            }
         });
+
+        // 当处于 snowluma_hook_pending / installed_not_running / not_logged_in 时直接显示一步到位操作引导
+        if matches!(
+            detect_gateway_wizard_state(state, ctx_info),
+            GatewayWizardState::SnowLumaHookPending
+                | GatewayWizardState::InstalledNotRunning
+                | GatewayWizardState::NotLoggedIn
+        ) {
+            ui.add_space(10.0);
+            if let Some(a) = render_snowluma_action_banner(ui, &tp, state, ctx_info) {
+                action = Some(a);
+            }
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // QQ 身份绑定卡片（支持在网关页直接编辑并保存 botQQ / ownerQQ / ownerName）
+    studio_card(ui, &tp, Some(tp.accent_primary), false, |ui| {
+        card_heading(
+            ui,
+            &tp,
+            "QQ 身份绑定（机器人 QQ 与主人 QQ）",
+            "填好机器人小号与主人大号并点击「保存 QQ 身份」即可落盘，无需翻找其他页面",
+        );
+        if let Some(a) = render_qq_identity_editor(
+            ui,
+            &tp,
+            state,
+            ctx_info,
+            "ab_gateway_identity_grid",
+            false,
+        ) {
+            action = Some(a);
+        }
     });
 
     ui.add_space(12.0);

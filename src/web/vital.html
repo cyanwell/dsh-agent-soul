@@ -140,7 +140,7 @@
   }
   .prov-line {
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-muted, #7f8da8);
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.1));
@@ -763,7 +763,7 @@ function renderResourcesAndCaps() {
           '<span class="cap-name">' + escapeHtml(f.name || f.id) + '</span>' +
           '<span class="as-pill ' + (f.available ? 'ok' : 'warn') + '">' + (f.available ? '就绪' : '未就绪') + '</span>' +
         '</div>' +
-        '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:10.5px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--text-muted,#8693ad);font-family:var(--font-mono,monospace)">' +
           '<span>id: ' + escapeHtml(f.id) + '</span><span>· needs: ' + escapeHtml(f.needs || 'none') + '</span>' +
           (f.connectedCount != null ? '<span>· 在线宿主 ' + f.connectedCount + '</span>' : '') +
         '</div>' +

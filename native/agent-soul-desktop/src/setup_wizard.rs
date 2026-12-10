@@ -1,0 +1,2405 @@
+//! AgentSoul Rust 原生桌面端本体「5 步丝滑新手引导向导」(`setup_wizard.rs`)。
+//!
+//! 面向零基础小白的 5 步卡片式居中浮层向导：
+//! 1. 选一套顺眼的主题（4 套旗舰精选主题卡片，点击立刻实时换肤预览）
+//! 2. 接通你的 AI 大模型（主流供应商预填 + 隐藏 Key 输入 + 保存并一键探测可用模型快速点选）
+//! 3. 扫描本机 AI 宿主 & 一键建立 ECHO 记忆索引（彻底闭环 ①b 建索引，实时展示进度与已入库会话）
+//! 4. 常用能力速配 & AuraBot 4 步 QQ 机器人向导一键直达
+//! 5. 准备就绪，自检清单 + 3 条一键体验首句对话模板
+//!
+//! 设计红线：
+//! - 严禁任何 Unicode Emoji / 箭号 / 特殊几何符号（100% 通过 `check_text_no_tofu_symbols`）；
+//! - 全部字号 `>= 11.0px`（通过 `tools/ui-design-gate.mjs` 视觉门禁）；
+//! - 零打扰防重复弹窗：已配好 API Key（或本地免 Key）的老用户绝不自动弹窗，仅全新未配 Key 且 Core 在线时首次温和弹出。
+
+use crate::api::ApiExtEvent;
+use crate::models::{HarnessesResponse, HostLinkState, IndexSyncStatusResponse, SetupStatusResponse};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, palette, scaled_px, type_scale, ThemeId, ThemePalette};
+use crate::ui_kit::{
+    action_pill_button, block_card, bold_text, interactive_chip, modal_pop_anim_values, mono_meta,
+    paint_icon, semantic_badge, serif_heading, status_beacon, toggle_pill_switch, IconKind,
+};
+use crate::ui_motion;
+use egui::{
+    pos2, vec2, Align, Align2, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
+    Order, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui,
+};
+use serde_json::{json, Map, Value};
+use std::time::{Duration, Instant};
+
+/// 供零豆腐块自检审计的全部静态中文文案清单（严禁高危 Unicode / Emoji / 箭号）。
+#[allow(dead_code)]
+pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
+    "AgentSoul 新手引导",
+    "5 步完成主题、模型、记忆索引与首句对话，老手可随时跳过",
+    "稍后再说",
+    "以后不再自动弹出",
+    "1. 选一套皮肤",
+    "2. 接通大模型",
+    "3. 扫描与建索引",
+    "4. 常用与 QQ",
+    "5. 开启对话",
+    "上一步",
+    "下一步",
+    "完成引导",
+    "挑一套你看着最顺眼的界面风格",
+    "点一下卡片就会立刻实时换肤，后面随时都能在「主题中心」自由切换 11 套主题。",
+    "当前使用",
+    "点击预览",
+    "接通你的 AI 大模型",
+    "选一家常用供应商会自动填好接口地址和推荐模型；填完 API Key 点测试即可自动拉取可用模型。",
+    "当前模型已就绪",
+    "尚未配置可用模型",
+    "接口协议",
+    "接口地址 (Base URL)",
+    "默认模型",
+    "API Key（安全落盘，绝不回显）",
+    "显示",
+    "隐藏",
+    "本地免 Key 模式：直接连接本机 Ollama 服务，无需填写 API Key。",
+    "保存并一键测试连通",
+    "保存并测试中...",
+    "已探测到的可用模型（点一下即可选用）",
+    "扫描本机 AI 宿主并建立记忆索引",
+    "把散落在本机各 AI 工具里的对话汇集成统一 ECHO 记忆库，以后一句话就能秒级找回历史上下文。",
+    "重新扫描",
+    "已探测本机 AI 宿主",
+    "一键建立 / 同步 ECHO 记忆索引",
+    "立即同步并建立记忆索引",
+    "正在同步建立记忆索引...",
+    "先跳过，稍后再建",
+    "常用能力速配与 AuraBot QQ 联动",
+    "默认以安静不打扰为原则，下面两项常用设置先让你心里有数。",
+    "桌面提示音与语音播报",
+    "自主思考 (Autonomy) 防打扰策略",
+    "开启自主思考（默认关闭）",
+    "需要接入 QQ 机器人？",
+    "打开 AuraBot 4 步 QQ 向导",
+    "一切准备就绪，开始你的第一句对话",
+    "快速核对一下当前状态，也可以直接点下面任意体验句立刻聊起来。",
+    "配置自检清单",
+    "视觉主题",
+    "AI 大模型",
+    "记忆索引",
+    "选一句直接开始体验",
+    "完成引导，直接进入对话",
+];
+
+/// 5 步向导步骤枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupWizardStep {
+    #[default]
+    Theme = 0,
+    Model = 1,
+    HostsIndex = 2,
+    QuickPrefs = 3,
+    ReadyChat = 4,
+}
+
+impl SetupWizardStep {
+    pub const ALL: [Self; 5] = [
+        Self::Theme,
+        Self::Model,
+        Self::HostsIndex,
+        Self::QuickPrefs,
+        Self::ReadyChat,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Theme,
+            1 => Self::Model,
+            2 => Self::HostsIndex,
+            3 => Self::QuickPrefs,
+            _ => Self::ReadyChat,
+        }
+    }
+
+    pub fn short_title(self) -> &'static str {
+        match self {
+            Self::Theme => "1. 选一套皮肤",
+            Self::Model => "2. 接通大模型",
+            Self::HostsIndex => "3. 扫描与建索引",
+            Self::QuickPrefs => "4. 常用与 QQ",
+            Self::ReadyChat => "5. 开启对话",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::from_index((self.index() + 1).min(4))
+    }
+
+    pub fn prev(self) -> Self {
+        Self::from_index(self.index().saturating_sub(1))
+    }
+}
+
+/// 第 1 步精选的 4 套旗舰主题元数据。
+#[derive(Debug, Clone, Copy)]
+pub struct FeaturedThemeCard {
+    pub id: ThemeId,
+    pub title: &'static str,
+    pub badge: &'static str,
+    pub desc: &'static str,
+}
+
+pub const FEATURED_THEMES: [FeaturedThemeCard; 4] = [
+    FeaturedThemeCard {
+        id: ThemeId::AbyssalBiolume,
+        title: "深海鲸歌",
+        badge: "默认推荐 · 暗色",
+        desc: "深海蓝阶梯配生物荧光青与暖金点缀，长时间使用柔和护眼。",
+    },
+    FeaturedThemeCard {
+        id: ThemeId::NeoCeladonEditorial,
+        title: "青瓷白昼",
+        badge: "白昼宣纸 · 浅色",
+        desc: "温润宋韵宣纸底色配汝窑青瓷与细墨线，适合白天办公阅读。",
+    },
+    FeaturedThemeCard {
+        id: ThemeId::P3rReload,
+        title: "P3R 电青",
+        badge: "高对比 · 战术风",
+        desc: "深钴午夜配冰电青与绯红印记，锐利醒目、充满动感张力。",
+    },
+    FeaturedThemeCard {
+        id: ThemeId::HorizonVoid,
+        title: "黑洞视界",
+        badge: "液态玻璃 · 暗色",
+        desc: "深空事件视界磨砂玻璃配极光星环青紫高光，沉静极客质感。",
+    },
+];
+
+/// 第 2 步主流大模型供应商一键预设。
+#[derive(Debug, Clone, Copy)]
+pub struct WizardProviderPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub protocol: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+    pub keyless: bool,
+    pub hint: &'static str,
+}
+
+pub const WIZARD_PROVIDER_PRESETS: [WizardProviderPreset; 6] = [
+    WizardProviderPreset {
+        id: "deepseek",
+        label: "DeepSeek 官方",
+        protocol: "openai",
+        base_url: "https://api.deepseek.com/v1",
+        default_model: "deepseek-chat",
+        keyless: false,
+        hint: "性价比高、中文理解极佳，直接填 DeepSeek 开放平台 API Key 即可。",
+    },
+    WizardProviderPreset {
+        id: "openai",
+        label: "OpenAI 官方",
+        protocol: "openai",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        keyless: false,
+        hint: "支持 GPT-4o / o3 等全系模型，使用 OpenAI 官方密钥。",
+    },
+    WizardProviderPreset {
+        id: "anthropic",
+        label: "Anthropic Claude",
+        protocol: "anthropic",
+        base_url: "https://api.anthropic.com",
+        default_model: "claude-sonnet-4-5",
+        keyless: false,
+        hint: "自动使用 Anthropic 原生协议，适合长文本推理与编程。",
+    },
+    WizardProviderPreset {
+        id: "gemini",
+        label: "Google Gemini",
+        protocol: "gemini",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        default_model: "gemini-2.5-flash",
+        keyless: false,
+        hint: "自动使用 Gemini 协议与 Header 鉴权，支持超长上下文。",
+    },
+    WizardProviderPreset {
+        id: "ollama",
+        label: "本地免 Key Ollama",
+        protocol: "openai",
+        base_url: "http://127.0.0.1:11434/v1",
+        default_model: "qwen2.5:7b",
+        keyless: true,
+        hint: "纯本机离线运行，完全无需 API Key；请先确保本机 Ollama 已启动。",
+    },
+    WizardProviderPreset {
+        id: "custom",
+        label: "自定义中转站",
+        protocol: "openai",
+        base_url: "",
+        default_model: "",
+        keyless: false,
+        hint: "兼容各类中转站、OpenRouter、硅基流动或自建网关，可自由选择协议。",
+    },
+];
+
+/// 第 5 步一键体验首句对话模板。
+#[derive(Debug, Clone, Copy)]
+pub struct StarterPromptTemplate {
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub prompt: &'static str,
+    pub icon: IconKind,
+}
+
+pub const STARTER_PROMPTS: [StarterPromptTemplate; 3] = [
+    StarterPromptTemplate {
+        title: "体检当前状态与记忆库",
+        subtitle: "快速核查本机服务、已连接宿主和 ECHO 索引健康度",
+        prompt: "帮我体检一下当前 AgentSoul 状态与记忆库",
+        icon: IconKind::VitalPulse,
+    },
+    StarterPromptTemplate {
+        title: "介绍一下你能帮我做什么",
+        subtitle: "用大白话快速了解 AgentSoul 的日常工作流和记忆能力",
+        prompt: "介绍一下你能帮我做什么",
+        icon: IconKind::Sparkles,
+    },
+    StarterPromptTemplate {
+        title: "帮我规划今天的工作任务",
+        subtitle: "立刻开启第一轮协作对话，梳理今天的优先事项",
+        prompt: "帮我规划今天的工作任务",
+        icon: IconKind::InkLedger,
+    },
+];
+
+/// 向导 UI 回传给主程序 (`main.rs`) 的高层动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupWizardAction {
+    /// 第 1 步实时换肤预览并持久化。
+    ApplyTheme(ThemeId),
+    /// 第 2 步保存配置并一键探测可用模型。
+    SaveAndProbeModel {
+        provider: String,
+        protocol: String,
+        base_url: String,
+        model: String,
+        api_key: String,
+        keyless: bool,
+    },
+    /// 第 2 步点选已探测出的模型并即时保存。
+    SelectProbedModel {
+        provider: String,
+        protocol: String,
+        base_url: String,
+        model: String,
+        keyless: bool,
+    },
+    /// 第 3 步重新扫描宿主与索引状态。
+    RefreshHostsAndIndex,
+    /// 第 3 步触发真实后端同步与建记忆索引 (`POST /api/index/sync`)。
+    TriggerIndexSync,
+    /// 第 4 步切换自主思考开关并热保存配置。
+    ToggleAutonomy(bool),
+    /// 第 4 步一键直达 AuraBot 4 步 QQ 向导。
+    JumpToAurabotWizard,
+    /// 第 5 步完成引导并直接进入对话页。
+    FinishOnly,
+    /// 第 5 步完成引导、切到对话页并填入/发起首句体验对话。
+    FinishAndSendPrompt(String),
+    /// 点击右上角「稍后再说」或 Esc 关闭弹窗。
+    DismissLater { remember_dont_auto_open: bool },
+}
+
+/// 零打扰自动弹窗判定纯函数（便于严格单测防回归）：
+/// 仅当「本次运行尚未自动弹出」「Core 已在线」「本地偏好与服务端均未标记完成」「且尚未配置任何可用模型 API Key（本地免 Key 除外）」时才返回 `true`。
+pub fn should_auto_open_setup_wizard(
+    pref_completed: Option<bool>,
+    core_online: bool,
+    setup_status: &SetupStatusResponse,
+    already_prompted_this_run: bool,
+) -> bool {
+    if already_prompted_this_run || !core_online {
+        return false;
+    }
+    if pref_completed == Some(true) || setup_status.completed {
+        return false;
+    }
+    let has_usable_model = setup_status
+        .llm
+        .as_ref()
+        .is_some_and(|l| l.has_key || l.keyless || l.configured);
+    !has_usable_model
+}
+
+/// 构造 `POST /api/config` 的 LLM 热更新补丁（绝不把空 Key 或非法协议塞进补丁）。
+pub fn build_wizard_config_patch(
+    provider: &str,
+    protocol: &str,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    keyless: bool,
+) -> Value {
+    let mut patch = Map::new();
+    let proto = protocol.trim().to_ascii_lowercase();
+    if matches!(proto.as_str(), "openai" | "anthropic" | "gemini") {
+        patch.insert("llm.protocol".into(), json!(proto));
+    }
+    if !provider.trim().is_empty() {
+        patch.insert("llm.provider".into(), json!(provider.trim()));
+    }
+    if !base_url.trim().is_empty() {
+        patch.insert("llm.baseUrl".into(), json!(base_url.trim()));
+    }
+    if !model.trim().is_empty() {
+        patch.insert("llm.model".into(), json!(model.trim()));
+    }
+    if !keyless && !api_key.trim().is_empty() {
+        patch.insert("llm.apiKey".into(), json!(api_key.trim()));
+    }
+    Value::Object(patch)
+}
+
+/// 构造 `POST /api/setup/save` 的同步持久化载荷（补全 `llm.keyless` 字段）。
+pub fn build_wizard_setup_save_payload(
+    provider: &str,
+    protocol: &str,
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    keyless: bool,
+) -> Value {
+    let mut llm = Map::new();
+    let proto = protocol.trim().to_ascii_lowercase();
+    if matches!(proto.as_str(), "openai" | "anthropic" | "gemini") {
+        llm.insert("protocol".into(), json!(proto));
+    }
+    if !provider.trim().is_empty() {
+        llm.insert("provider".into(), json!(provider.trim()));
+    }
+    if !base_url.trim().is_empty() {
+        llm.insert("baseUrl".into(), json!(base_url.trim()));
+    }
+    if !model.trim().is_empty() {
+        llm.insert("model".into(), json!(model.trim()));
+    }
+    llm.insert("keyless".into(), json!(keyless));
+    if !keyless && !api_key.trim().is_empty() {
+        llm.insert("apiKey".into(), json!(api_key.trim()));
+    }
+    json!({
+        "llm": Value::Object(llm),
+    })
+}
+
+/// 格式化字节数为人类可读字符串（KB / MB）。
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if (bytes as f64) >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 校验探测到的模型 ID 合法性（防止异常空串或过长垃圾串）。
+fn is_clean_probed_model_id(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.contains('\n')
+        && !s.contains('\r')
+        && !s.starts_with('[')
+        && !s.eq_ignore_ascii_case("object")
+}
+
+/// AgentSoul 本体 5 步新手引导状态机。
+#[derive(Debug, Clone)]
+pub struct SetupWizardState {
+    pub open: bool,
+    pub step: SetupWizardStep,
+    pub selected_theme: ThemeId,
+    pub dont_auto_open_again: bool,
+
+    // 步骤 2：模型与供应商状态
+    pub preset_id: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_input: String,
+    pub show_api_key: bool,
+    pub keyless: bool,
+    pub model_configured: bool,
+    pub has_saved_key: bool,
+    pub active_provider_summary: String,
+    pub active_model_summary: String,
+    pub probe_busy: bool,
+    pub probe_ok: Option<bool>,
+    pub probe_message: Option<String>,
+    pub probed_models: Vec<String>,
+    pub form_touched: bool,
+
+    // 步骤 3：宿主与建记忆索引状态
+    pub v4_sessions: u64,
+    pub index_status: Option<IndexSyncStatusResponse>,
+    pub index_sync_requesting: bool,
+    pub index_sync_notice: Option<(String, bool)>,
+    pub last_index_poll: Instant,
+
+    // 步骤 4：常用能力
+    pub autonomy_enabled: bool,
+    pub notify_sound_hint: String,
+
+    // 底部通用提示
+    pub banner_notice: Option<(String, bool)>,
+}
+
+impl SetupWizardState {
+    pub fn new(initial_theme: ThemeId) -> Self {
+        let first = WIZARD_PROVIDER_PRESETS[0];
+        Self {
+            open: false,
+            step: SetupWizardStep::Theme,
+            selected_theme: initial_theme,
+            dont_auto_open_again: false,
+            preset_id: first.id.to_string(),
+            protocol: first.protocol.to_string(),
+            base_url: first.base_url.to_string(),
+            model: first.default_model.to_string(),
+            api_key_input: String::new(),
+            show_api_key: false,
+            keyless: first.keyless,
+            model_configured: false,
+            has_saved_key: false,
+            active_provider_summary: String::new(),
+            active_model_summary: String::new(),
+            probe_busy: false,
+            probe_ok: None,
+            probe_message: None,
+            probed_models: Vec::new(),
+            form_touched: false,
+            v4_sessions: 0,
+            index_status: None,
+            index_sync_requesting: false,
+            index_sync_notice: None,
+            last_index_poll: Instant::now() - Duration::from_secs(10),
+            autonomy_enabled: false,
+            notify_sound_hint: "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
+                .to_string(),
+            banner_notice: None,
+        }
+    }
+
+    /// 打开 5 步向导并同步当前皮肤，清理临时明文输入。
+    pub fn open_at(&mut self, step: SetupWizardStep, current_theme: ThemeId) {
+        self.open = true;
+        self.step = step;
+        self.selected_theme = current_theme;
+        self.api_key_input.clear();
+        self.show_api_key = false;
+        self.banner_notice = None;
+    }
+
+    /// 关闭向导并立即清零内存中的临时密钥缓冲。
+    pub fn close(&mut self) {
+        self.open = false;
+        self.api_key_input.clear();
+        self.show_api_key = false;
+    }
+
+    /// 选中第 2 步主流供应商预设，自动填充默认 Base URL / 协议 / 推荐模型。
+    pub fn select_provider_preset(&mut self, preset_id: &str) {
+        if let Some(p) = WIZARD_PROVIDER_PRESETS.iter().find(|item| item.id == preset_id) {
+            self.preset_id = p.id.to_string();
+            self.protocol = p.protocol.to_string();
+            self.keyless = p.keyless;
+            if p.id != "custom" {
+                self.base_url = p.base_url.to_string();
+                self.model = p.default_model.to_string();
+            }
+            if p.keyless {
+                self.api_key_input.clear();
+                self.show_api_key = false;
+            }
+            self.form_touched = true;
+            self.probe_ok = None;
+            self.probe_message = None;
+        }
+    }
+
+    /// 判断当前是否处于建索引同步中、需要每 2 秒拉取一次 `/api/index/status`。
+    pub fn should_poll_index_status(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        let running = self.index_sync_requesting
+            || self.index_status.as_ref().is_some_and(|st| st.running);
+        if !running {
+            return false;
+        }
+        if self.last_index_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_index_poll = Instant::now();
+            return true;
+        }
+        false
+    }
+
+    /// 摘要当前是否已有可用模型（供步骤 5 自检清单与发首句对话判定）。
+    pub fn is_model_ready(&self) -> bool {
+        self.model_configured || self.has_saved_key || self.keyless || self.probe_ok == Some(true)
+    }
+
+    /// 摘要当前记忆索引是否已就绪。
+    pub fn is_index_ready(&self) -> bool {
+        self.index_status
+            .as_ref()
+            .is_some_and(|st| st.db_exists && st.db_bytes > 0)
+            || self.v4_sessions > 0
+    }
+
+    /// 消化来自 `ApiHub` 的扩展事件，实时更新向导状态。
+    pub fn apply_ext_event(&mut self, ev: &ApiExtEvent) {
+        match ev {
+            ApiExtEvent::SetupStatus(Ok(st)) => {
+                self.v4_sessions = st.v4_sessions;
+                if let Some(llm) = &st.llm {
+                    self.model_configured = llm.configured || llm.has_key || llm.keyless;
+                    self.has_saved_key = llm.has_key;
+                    self.active_provider_summary = llm.provider.clone().unwrap_or_default();
+                    self.active_model_summary = llm.model.clone().unwrap_or_default();
+
+                    if !self.form_touched {
+                        if let Some(p) = llm.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let pl = p.trim().to_ascii_lowercase();
+                            if WIZARD_PROVIDER_PRESETS.iter().any(|x| x.id == pl) {
+                                self.preset_id = pl;
+                            } else if pl.contains("deepseek") {
+                                self.preset_id = "deepseek".to_string();
+                            } else if pl.contains("openai") {
+                                self.preset_id = "openai".to_string();
+                            } else if pl.contains("anthropic") || pl.contains("claude") {
+                                self.preset_id = "anthropic".to_string();
+                            } else if pl.contains("gemini") || pl.contains("google") {
+                                self.preset_id = "gemini".to_string();
+                            } else if pl.contains("ollama") {
+                                self.preset_id = "ollama".to_string();
+                            } else {
+                                self.preset_id = "custom".to_string();
+                            }
+                        }
+                        if let Some(proto) = llm.protocol.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            self.protocol = proto.trim().to_ascii_lowercase();
+                        }
+                        if let Some(url) = llm.base_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                            self.base_url = url.trim().to_string();
+                        }
+                        if let Some(m) = llm.model.as_deref().filter(|s| !s.trim().is_empty()) {
+                            self.model = m.trim().to_string();
+                        }
+                        self.keyless = llm.keyless;
+                    }
+                }
+            }
+            ApiExtEvent::ProbeModels(res) => {
+                if !self.probe_busy && !self.open {
+                    return;
+                }
+                self.probe_busy = false;
+                match res {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                        if ok {
+                            let mut ids: Vec<String> = v
+                                .get("models")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| {
+                                            item.as_str()
+                                                .or_else(|| item.get("id").and_then(Value::as_str))
+                                                .map(str::trim)
+                                                .filter(|s| is_clean_probed_model_id(s))
+                                                .map(str::to_string)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            ids.truncate(24);
+                            let count = ids.len();
+                            if self.model.trim().is_empty() {
+                                if let Some(first_m) = ids.first() {
+                                    self.model = first_m.clone();
+                                }
+                            }
+                            self.probed_models = ids;
+                            self.probe_ok = Some(true);
+                            self.model_configured = true;
+                            if !self.keyless {
+                                self.has_saved_key = true;
+                            }
+                            self.active_provider_summary = self.preset_id.clone();
+                            self.active_model_summary = self.model.clone();
+                            self.probe_message = Some(if count > 0 {
+                                format!(
+                                    "连通成功，共探测到 {count} 个可用模型，可直接点下方模型选用或进入下一步。"
+                                )
+                            } else {
+                                "连通成功，配置已保存，可直接进入下一步。".to_string()
+                            });
+                        } else {
+                            let err_txt = v
+                                .get("hint")
+                                .and_then(Value::as_str)
+                                .or_else(|| v.get("error").and_then(Value::as_str))
+                                .unwrap_or("未能连上目标模型端点，请检查 API Key、接口地址或网络代理。");
+                            self.probe_ok = Some(false);
+                            self.probe_message = Some(err_txt.to_string());
+                        }
+                    }
+                    Err(err) => {
+                        self.probe_ok = Some(false);
+                        self.probe_message = Some(format!("测试连通失败: {err}"));
+                    }
+                }
+            }
+            ApiExtEvent::ConfigSaved(res) => {
+                if !self.open {
+                    return;
+                }
+                match res {
+                    Ok(save) if save.ok => {
+                        self.banner_notice = Some(("配置已保存并热生效。".to_string(), true));
+                    }
+                    Ok(save) => {
+                        let msg = save
+                            .errors
+                            .first()
+                            .map(|e| e.message.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .or(save.note.as_deref())
+                            .or(save.restart_note.as_deref())
+                            .unwrap_or("保存配置未成功");
+                        self.banner_notice = Some((msg.to_string(), false));
+                    }
+                    Err(err) => {
+                        self.banner_notice = Some((format!("保存配置失败: {err}"), false));
+                    }
+                }
+            }
+            ApiExtEvent::SetupSaved(Ok(s)) if s.ok => {
+                if let Some(llm) = &s.llm {
+                    self.model_configured = llm.configured || llm.has_key || llm.keyless;
+                    self.has_saved_key = llm.has_key;
+                    self.keyless = llm.keyless;
+                    if let Some(p) = &llm.provider {
+                        self.active_provider_summary = p.clone();
+                    }
+                    if let Some(m) = &llm.model {
+                        self.active_model_summary = m.clone();
+                    }
+                }
+            }
+            ApiExtEvent::IndexStatus(res) => match res {
+                Ok(st) => {
+                    if !st.running {
+                        self.index_sync_requesting = false;
+                    }
+                    if let Some(err) = st.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+                        self.index_sync_notice = Some((format!("最近一次同步提示: {err}"), false));
+                    } else if !st.running && st.runs > 0 {
+                        if let Some(sum) =
+                            st.last_summary.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            self.index_sync_notice = Some((format!("索引同步完成: {sum}"), true));
+                        }
+                    }
+                    self.index_status = Some(st.clone());
+                }
+                Err(err) => {
+                    self.index_sync_requesting = false;
+                    if self.open {
+                        self.index_sync_notice =
+                            Some((format!("读取索引状态失败: {err}"), false));
+                    }
+                }
+            },
+            ApiExtEvent::IndexSyncTriggered(res) => match res {
+                Ok(r) if r.ok => {
+                    self.index_sync_requesting = r.started;
+                    self.last_index_poll = Instant::now() - Duration::from_secs(2);
+                    let msg = if r.started {
+                        "已启动后台记忆索引建立与同步，正在实时刷新进度...".to_string()
+                    } else {
+                        r.hint
+                            .clone()
+                            .or_else(|| r.detail.clone())
+                            .unwrap_or_else(|| "记忆索引同步已在运行或已完成。".to_string())
+                    };
+                    self.index_sync_notice = Some((msg, true));
+                }
+                Ok(r) => {
+                    self.index_sync_requesting = false;
+                    let msg = r
+                        .hint
+                        .as_deref()
+                        .or(r.detail.as_deref())
+                        .or(r.error.as_deref())
+                        .unwrap_or("无法启动索引同步");
+                    self.index_sync_notice = Some((msg.to_string(), false));
+                }
+                Err(err) => {
+                    self.index_sync_requesting = false;
+                    self.index_sync_notice = Some((format!("触发索引同步失败: {err}"), false));
+                }
+            },
+            ApiExtEvent::Autonomy(Ok(auto)) => {
+                if let Some(en) = auto
+                    .verdict
+                    .as_ref()
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(Value::as_bool)
+                {
+                    self.autonomy_enabled = en;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 渲染 AgentSoul 本体 5 步新手引导居中悬浮弹窗。
+///
+/// 宽屏（>= 1024px）展示 780px 舒展双列卡片；窄屏自动收缩至 `screen.width() - 32px` 并单列排布，确保零裁切零溢出。
+pub fn render_setup_wizard_modal(
+    ctx: &egui::Context,
+    state: &mut SetupWizardState,
+    harnesses: Option<&HarnessesResponse>,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let pop_t = ui_motion::animate_bool(
+        ctx,
+        Id::new("agentsoul_setup_wizard_modal_pop"),
+        state.open,
+        0.18,
+    );
+    if !state.open && pop_t <= 0.01 {
+        return None;
+    }
+
+    if state.open && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let remember = state.dont_auto_open_again;
+        state.close();
+        return Some(SetupWizardAction::DismissLater {
+            remember_dont_auto_open: remember,
+        });
+    }
+
+    let (modal_opacity, modal_scale, modal_dy) = modal_pop_anim_values(pop_t);
+    let tp = active_palette();
+    let screen = ctx.screen_rect();
+    let base_w = 780.0_f32.min((screen.width() - 32.0).max(340.0));
+    let modal_w = (base_w * modal_scale).max(320.0);
+    let content_w = (modal_w - 40.0).max(280.0);
+    let max_body_h = (screen.height() - 250.0).clamp(220.0, 490.0);
+
+    let mut action: Option<SetupWizardAction> = None;
+    let mut dismiss_clicked = false;
+
+    // 1. 全屏柔焦遮罩
+    egui::Area::new(Id::new("agentsoul_setup_wizard_backdrop"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(state.open)
+        .show(ctx, |ui| {
+            let (bg_r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), bg_r, &tp, modal_opacity);
+            if resp.clicked() && state.open && !state.probe_busy {
+                dismiss_clicked = true;
+            }
+        });
+
+    // 2. 居中玻璃向导主卡
+    egui::Area::new(Id::new("agentsoul_setup_wizard_card"))
+        .order(Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, -4.0 + modal_dy))
+        .constrain_to(screen)
+        .interactable(state.open)
+        .show(ctx, |ui| {
+            ui.multiply_opacity(modal_opacity);
+            ui.set_min_width(modal_w);
+            ui.set_max_width(modal_w);
+
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_min_width(content_w);
+                    ui.set_max_width(content_w);
+
+                    // ── 顶部标题栏与右上角「稍后再说」 ──
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                        let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
+                        ui.painter().rect_filled(
+                            ir,
+                            cr,
+                            palette::mix_color(tp.surface_2, tp.accent_primary, 0.18, 236),
+                        );
+                        ui.painter().rect_stroke(
+                            ir,
+                            cr,
+                            Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 150)),
+                            StrokeKind::Inside,
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            ir.center(),
+                            17.0,
+                            IconKind::Sparkles,
+                            tp.accent_primary,
+                            elapsed,
+                        );
+
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.label(serif_heading(
+                                "AgentSoul 新手引导",
+                                type_scale::TITLE,
+                                tp.text_primary,
+                            ));
+                            ui.label(
+                                RichText::new("5 步完成主题、模型、记忆索引与首句对话，老手可随时跳过")
+                                    .size(scaled_px(type_scale::CAPTION))
+                                    .color(tp.text_secondary),
+                            );
+                        });
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::Close),
+                                "稍后再说",
+                                tp.text_secondary,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                dismiss_clicked = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // ── 5 步横向进度条 ──
+                    render_step_progress_bar(ui, &tp, state, elapsed);
+
+                    ui.add_space(12.0);
+
+                    // ── 步骤主体滚动区 ──
+                    ScrollArea::vertical()
+                        .id_salt("agentsoul_setup_wizard_body_scroll")
+                        .max_height(max_body_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(content_w);
+                            ui.set_max_width(content_w);
+
+                            let step_act = match state.step {
+                                SetupWizardStep::Theme => {
+                                    render_step_theme(ui, &tp, state, content_w, elapsed)
+                                }
+                                SetupWizardStep::Model => {
+                                    render_step_model(ui, &tp, state, content_w, elapsed)
+                                }
+                                SetupWizardStep::HostsIndex => {
+                                    render_step_hosts_index(ui, &tp, state, harnesses, elapsed)
+                                }
+                                SetupWizardStep::QuickPrefs => {
+                                    render_step_quick_prefs(ui, &tp, state, elapsed)
+                                }
+                                SetupWizardStep::ReadyChat => {
+                                    render_step_ready_chat(ui, &tp, state, elapsed)
+                                }
+                            };
+                            if step_act.is_some() {
+                                action = step_act;
+                            }
+                        });
+
+                    if let Some((msg, ok)) = &state.banner_notice {
+                        ui.add_space(8.0);
+                        let col = if *ok { tp.semantic_ok } else { tp.semantic_err };
+                        Frame::NONE
+                            .fill(palette::mix_color(tp.surface_2, col, 0.14, 224))
+                            .stroke(Stroke::new(0.9_f32, palette::with_alpha(col, 150)))
+                            .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(content_w - 24.0);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .size(scaled_px(type_scale::CAPTION))
+                                        .color(tp.text_primary),
+                                );
+                            });
+                    }
+
+                    ui.add_space(12.0);
+
+                    // ── 底部导航栏：上一步 / 以后不再自动弹出 / 下一步或完成 ──
+                    ui.horizontal(|ui| {
+                        if state.step.index() > 0 {
+                            if action_pill_button(
+                                ui,
+                                None,
+                                "上一步",
+                                tp.text_secondary,
+                                false,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                state.step = state.step.prev();
+                            }
+                        } else {
+                            toggle_pill_switch(
+                                ui,
+                                &mut state.dont_auto_open_again,
+                                "以后不再自动弹出",
+                                tp.accent_secondary,
+                            );
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if state.step == SetupWizardStep::ReadyChat {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Check),
+                                    "完成引导",
+                                    tp.semantic_ok,
+                                    true,
+                                    elapsed,
+                                )
+                                .clicked()
+                                {
+                                    action = Some(SetupWizardAction::FinishOnly);
+                                }
+                            } else {
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::ChevronRight),
+                                    "下一步",
+                                    tp.accent_primary,
+                                    true,
+                                    elapsed,
+                                )
+                                .clicked()
+                                {
+                                    let next_step = state.step.next();
+                                    state.step = next_step;
+                                    if next_step == SetupWizardStep::HostsIndex && action.is_none() {
+                                        action = Some(SetupWizardAction::RefreshHostsAndIndex);
+                                    }
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(mono_meta(
+                                format!("第 {} / 5 步", state.step.index() + 1),
+                                type_scale::CAPTION,
+                                tp.text_muted,
+                            ));
+                        });
+                    });
+                });
+
+            let mut style = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_elevated),
+                Some(tp.accent_primary),
+                None,
+                true,
+                None,
+            );
+            style.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, inner.response.rect, &style);
+        });
+
+    if dismiss_clicked && action.is_none() {
+        let remember = state.dont_auto_open_again;
+        state.close();
+        return Some(SetupWizardAction::DismissLater {
+            remember_dont_auto_open: remember,
+        });
+    }
+
+    action
+}
+
+/// 顶部 5 步可点击步骤条。
+fn render_step_progress_bar(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    elapsed: f32,
+) {
+    let cur_idx = state.step.index();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for step in SetupWizardStep::ALL {
+            let idx = step.index();
+            let is_cur = idx == cur_idx;
+            let is_done = idx < cur_idx;
+            let accent = if is_cur {
+                tp.accent_primary
+            } else if is_done {
+                tp.semantic_ok
+            } else {
+                tp.text_muted
+            };
+            let fill = if is_cur {
+                palette::mix_color(tp.surface_2, tp.accent_primary, 0.22, 236)
+            } else if is_done {
+                palette::mix_color(tp.surface_2, tp.semantic_ok, 0.12, 218)
+            } else {
+                palette::with_alpha(tp.surface_1, 190)
+            };
+            let stroke_col = if is_cur {
+                palette::with_alpha(tp.accent_primary, 195)
+            } else if is_done {
+                palette::with_alpha(tp.semantic_ok, 130)
+            } else {
+                palette::with_alpha(tp.border_glass, 110)
+            };
+
+            let font = FontId::proportional(scaled_px(type_scale::CAPTION));
+            let text_col = if is_cur {
+                tp.text_primary
+            } else if is_done {
+                tp.semantic_ok
+            } else {
+                tp.text_secondary
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(step.short_title().to_string(), font, text_col);
+            let icon_w = if is_done { 15.0 } else { 0.0 };
+            let sz = vec2((galley.size().x + icon_w + 18.0).ceil(), 26.0);
+            let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if ui.is_rect_visible(rect) {
+                let cr = CornerRadius::same(tp.chip_radius().max(7));
+                ui.painter().rect_filled(rect, cr, fill);
+                ui.painter()
+                    .rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+                let mut x = rect.left() + 9.0;
+                if is_done {
+                    paint_icon(
+                        ui.painter(),
+                        pos2(x + 5.5, rect.center().y),
+                        11.0,
+                        IconKind::Check,
+                        accent,
+                        elapsed,
+                    );
+                    x += icon_w;
+                }
+                ui.painter().galley(
+                    pos2(x, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    text_col,
+                );
+            }
+            if resp.clicked() {
+                state.step = step;
+            }
+        }
+    });
+}
+
+/// 步骤 1：4 套精选主题卡片，点一下立刻实时换肤预览。
+fn render_step_theme(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    content_w: f32,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+    ui.label(bold_text(
+        "挑一套你看着最顺眼的界面风格",
+        type_scale::SUBTITLE,
+        tp.text_primary,
+    ));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("点一下卡片就会立刻实时换肤，后面随时都能在「主题中心」自由切换 11 套主题。")
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    ui.add_space(12.0);
+
+    let two_cols = content_w >= 560.0;
+    let gap = 10.0;
+    let card_w = if two_cols {
+        ((content_w - gap) * 0.5).floor()
+    } else {
+        content_w
+    };
+
+    let mut render_card = |ui: &mut Ui, card: FeaturedThemeCard| {
+        let card_pal = card.id.palette();
+        let selected = state.selected_theme == card.id;
+        let card_h = 118.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let cr = CornerRadius::same(if tp.use_chamfer { 5 } else { 11 });
+            let bg = if selected {
+                palette::mix_color(tp.surface_2, card_pal.accent_primary, 0.16, 238)
+            } else if resp.hovered() {
+                palette::mix_color(tp.surface_2, card_pal.accent_primary, 0.08, 224)
+            } else {
+                palette::with_alpha(tp.surface_1, 215)
+            };
+            let bd = if selected {
+                Stroke::new(1.6_f32, card_pal.accent_primary)
+            } else {
+                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 140))
+            };
+            p.rect_filled(rect, cr, bg);
+            p.rect_stroke(rect, cr, bd, StrokeKind::Inside);
+
+            // 顶部真实 4 色块主题色带预览
+            let swatch_h = 16.0;
+            let swatch_rect = egui::Rect::from_min_size(
+                pos2(rect.left() + 12.0, rect.top() + 12.0),
+                vec2((rect.width() - 24.0).max(60.0), swatch_h),
+            );
+            let sw_w = swatch_rect.width() / 4.0;
+            let swatches = [
+                card_pal.surface_0,
+                card_pal.surface_2,
+                card_pal.accent_primary,
+                card_pal.accent_secondary,
+            ];
+            for (i, col) in swatches.into_iter().enumerate() {
+                let seg = egui::Rect::from_min_size(
+                    pos2(swatch_rect.left() + sw_w * i as f32, swatch_rect.top()),
+                    vec2(sw_w, swatch_h),
+                );
+                p.rect_filled(seg, CornerRadius::same(3), col);
+            }
+            p.rect_stroke(
+                swatch_rect,
+                CornerRadius::same(4),
+                Stroke::new(0.8_f32, palette::with_alpha(tp.border_glass, 145)),
+                StrokeKind::Inside,
+            );
+
+            // 标题 + 选中状态标签
+            let title_pos = pos2(rect.left() + 12.0, swatch_rect.bottom() + 9.0);
+            let title_galley = p.layout_no_wrap(
+                card.title.to_string(),
+                FontId::proportional(scaled_px(type_scale::BODY)),
+                tp.text_primary,
+            );
+            p.galley(title_pos, title_galley, tp.text_primary);
+
+            let badge_txt = if selected { "当前使用" } else { card.badge };
+            let badge_col = if selected {
+                card_pal.accent_primary
+            } else {
+                tp.text_secondary
+            };
+            let badge_galley = p.layout_no_wrap(
+                badge_txt.to_string(),
+                FontId::proportional(scaled_px(type_scale::CAPTION)),
+                badge_col,
+            );
+            let badge_x = rect.right() - 12.0 - badge_galley.size().x;
+            p.galley(
+                pos2(badge_x.max(title_pos.x + 86.0), title_pos.y + 1.0),
+                badge_galley,
+                badge_col,
+            );
+
+            // 描述多行文字
+            let desc_pos = pos2(rect.left() + 12.0, title_pos.y + 24.0);
+            let desc_galley = p.layout(
+                card.desc.to_string(),
+                FontId::proportional(scaled_px(type_scale::CAPTION)),
+                tp.text_secondary,
+                (rect.width() - 24.0).max(80.0),
+            );
+            p.galley(desc_pos, desc_galley, tp.text_secondary);
+
+            if selected {
+                paint_icon(
+                    p,
+                    pos2(rect.right() - 18.0, rect.bottom() - 16.0),
+                    13.0,
+                    IconKind::Check,
+                    card_pal.accent_primary,
+                    elapsed,
+                );
+            }
+        }
+        if resp.clicked() {
+            state.selected_theme = card.id;
+            act = Some(SetupWizardAction::ApplyTheme(card.id));
+        }
+    };
+
+    if two_cols {
+        for pair in FEATURED_THEMES.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &card in pair {
+                    render_card(ui, card);
+                }
+            });
+            ui.add_space(gap);
+        }
+    } else {
+        for &card in &FEATURED_THEMES {
+            render_card(ui, card);
+            ui.add_space(8.0);
+        }
+    }
+
+    act
+}
+
+/// 步骤 2：接通你的 AI 大模型（快速选供应商 + 填 Key + 保存并测试连通 + 可用模型点选）。
+fn render_step_model(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    content_w: f32,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(bold_text(
+            "接通你的 AI 大模型",
+            type_scale::SUBTITLE,
+            tp.text_primary,
+        ));
+        ui.add_space(6.0);
+        if state.is_model_ready() {
+            let summary = if state.keyless {
+                "当前模型已就绪 · 本地免 Key".to_string()
+            } else if !state.active_model_summary.trim().is_empty() {
+                format!(
+                    "当前模型已就绪 · {}",
+                    state.active_model_summary.trim()
+                )
+            } else {
+                "当前模型已就绪".to_string()
+            };
+            semantic_badge(ui, tp, &summary, tp.semantic_ok);
+        } else {
+            semantic_badge(ui, tp, "尚未配置可用模型", tp.semantic_warn);
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("选一家常用供应商会自动填好接口地址和推荐模型；填完 API Key 点测试即可自动拉取可用模型。")
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    ui.add_space(10.0);
+
+    // 1. 供应商快选胶囊
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for preset in WIZARD_PROVIDER_PRESETS {
+            let active = state.preset_id == preset.id;
+            if interactive_chip(ui, tp, preset.label, active, tp.accent_primary).clicked() {
+                state.select_provider_preset(preset.id);
+            }
+        }
+    });
+
+    if let Some(cur) = WIZARD_PROVIDER_PRESETS
+        .iter()
+        .find(|p| p.id == state.preset_id)
+    {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(cur.hint)
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_muted),
+        );
+    }
+
+    ui.add_space(10.0);
+
+    // 2. 参数表单卡片
+    let field_w = (content_w - 36.0).max(220.0);
+    block_card(ui, tp, Some(tp.accent_primary), |ui| {
+        ui.set_min_width(field_w);
+
+        // 自定义中转站允许切换协议
+        if state.preset_id == "custom" {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(bold_text("接口协议", type_scale::CAPTION, tp.text_secondary));
+                for (proto_id, proto_lbl) in [
+                    ("openai", "OpenAI 兼容"),
+                    ("anthropic", "Anthropic 原生"),
+                    ("gemini", "Gemini 原生"),
+                ] {
+                    if interactive_chip(
+                        ui,
+                        tp,
+                        proto_lbl,
+                        state.protocol == proto_id,
+                        tp.accent_secondary,
+                    )
+                    .clicked()
+                    {
+                        state.protocol = proto_id.to_string();
+                        state.form_touched = true;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+
+        ui.label(bold_text(
+            "接口地址 (Base URL)",
+            type_scale::CAPTION,
+            tp.text_secondary,
+        ));
+        ui.add_space(3.0);
+        let url_resp = ui.add_sized(
+            vec2(field_w, 28.0),
+            TextEdit::singleline(&mut state.base_url)
+                .font(FontId::monospace(scaled_px(type_scale::CAPTION)))
+                .hint_text("例如 https://api.deepseek.com/v1"),
+        );
+        if url_resp.changed() {
+            state.form_touched = true;
+        }
+
+        ui.add_space(8.0);
+        ui.label(bold_text("默认模型", type_scale::CAPTION, tp.text_secondary));
+        ui.add_space(3.0);
+        let model_resp = ui.add_sized(
+            vec2(field_w, 28.0),
+            TextEdit::singleline(&mut state.model)
+                .font(FontId::monospace(scaled_px(type_scale::CAPTION)))
+                .hint_text("例如 deepseek-chat / gpt-4o-mini / qwen2.5:7b"),
+        );
+        if model_resp.changed() {
+            state.form_touched = true;
+        }
+
+        ui.add_space(8.0);
+        if state.keyless {
+            Frame::NONE
+                .fill(palette::mix_color(tp.surface_2, tp.semantic_ok, 0.12, 215))
+                .stroke(Stroke::new(0.8_f32, palette::with_alpha(tp.semantic_ok, 125)))
+                .corner_radius(CornerRadius::same(tp.chip_radius().max(6)))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("本地免 Key 模式：直接连接本机 Ollama 服务，无需填写 API Key。")
+                            .size(scaled_px(type_scale::CAPTION))
+                            .color(tp.text_primary),
+                    );
+                });
+        } else {
+            ui.label(bold_text(
+                "API Key（安全落盘，绝不回显）",
+                type_scale::CAPTION,
+                tp.text_secondary,
+            ));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                let key_hint = if state.has_saved_key {
+                    "已保存可用密钥，留空则继续沿用；如需更换请粘贴新密钥"
+                } else {
+                    "请粘贴你的 API Key（默认掩码隐藏）"
+                };
+                let key_w = (field_w - 72.0).max(150.0);
+                let key_resp = ui.add_sized(
+                    vec2(key_w, 28.0),
+                    TextEdit::singleline(&mut state.api_key_input)
+                        .password(!state.show_api_key)
+                        .font(FontId::monospace(scaled_px(type_scale::CAPTION)))
+                        .hint_text(key_hint),
+                );
+                if key_resp.changed() {
+                    state.form_touched = true;
+                }
+                if action_pill_button(
+                    ui,
+                    None,
+                    if state.show_api_key { "隐藏" } else { "显示" },
+                    tp.text_secondary,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.show_api_key = !state.show_api_key;
+                }
+            });
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let btn_label = if state.probe_busy {
+                "保存并测试中..."
+            } else {
+                "保存并一键测试连通"
+            };
+            let clicked = action_pill_button(
+                ui,
+                Some(IconKind::Check),
+                btn_label,
+                tp.accent_primary,
+                true,
+                elapsed,
+            )
+            .clicked();
+            if clicked && !state.probe_busy {
+                let base_url = state.base_url.trim().to_string();
+                let model = state.model.trim().to_string();
+                let api_key = state.api_key_input.trim().to_string();
+                if base_url.is_empty() {
+                    state.probe_ok = Some(false);
+                    state.probe_message =
+                        Some("请先填写接口地址 (Base URL) 再测试连通。".to_string());
+                } else {
+                    state.probe_busy = true;
+                    state.probe_ok = None;
+                    state.probe_message = Some("正在保存配置并探测可用模型...".to_string());
+                    // 发出动作后立刻清零明文输入与显隐开关
+                    state.api_key_input.clear();
+                    state.show_api_key = false;
+                    act = Some(SetupWizardAction::SaveAndProbeModel {
+                        provider: state.preset_id.clone(),
+                        protocol: state.protocol.clone(),
+                        base_url,
+                        model,
+                        api_key,
+                        keyless: state.keyless,
+                    });
+                }
+            }
+        });
+    });
+
+    // 3. 探测结果与快速点选模型区
+    if let Some(msg) = &state.probe_message {
+        ui.add_space(8.0);
+        let col = match state.probe_ok {
+            Some(true) => tp.semantic_ok,
+            Some(false) => tp.semantic_err,
+            None => tp.semantic_info,
+        };
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, col, 0.13, 224))
+            .stroke(Stroke::new(0.9_f32, palette::with_alpha(col, 150)))
+            .corner_radius(CornerRadius::same(tp.chip_radius().max(7)))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(field_w);
+                ui.label(
+                    RichText::new(msg)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_primary),
+                );
+            });
+    }
+
+    if !state.probed_models.is_empty() {
+        ui.add_space(8.0);
+        ui.label(bold_text(
+            "已探测到的可用模型（点一下即可选用）",
+            type_scale::CAPTION,
+            tp.text_secondary,
+        ));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for model_id in state.probed_models.iter().take(12).cloned() {
+                let selected = state.model.trim() == model_id;
+                if interactive_chip(ui, tp, &model_id, selected, tp.semantic_ok).clicked() {
+                    state.model = model_id.clone();
+                    state.active_model_summary = model_id.clone();
+                    act = Some(SetupWizardAction::SelectProbedModel {
+                        provider: state.preset_id.clone(),
+                        protocol: state.protocol.clone(),
+                        base_url: state.base_url.trim().to_string(),
+                        model: model_id,
+                        keyless: state.keyless,
+                    });
+                }
+            }
+        });
+    }
+
+    act
+}
+
+/// 步骤 3：扫描本机 AI 宿主 & 一键建立 ECHO 记忆索引（彻底闭环 ①b 建索引）。
+fn render_step_hosts_index(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    harnesses: Option<&HarnessesResponse>,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(bold_text(
+            "扫描本机 AI 宿主并建立记忆索引",
+            type_scale::SUBTITLE,
+            tp.text_primary,
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action_pill_button(
+                ui,
+                Some(IconKind::RefreshSync),
+                "重新扫描",
+                tp.accent_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                act = Some(SetupWizardAction::RefreshHostsAndIndex);
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(
+            "把散落在本机各 AI 工具里的对话汇集成统一 ECHO 记忆库，以后一句话就能秒级找回历史上下文。",
+        )
+        .size(scaled_px(type_scale::CAPTION))
+        .color(tp.text_secondary),
+    );
+    ui.add_space(10.0);
+
+    // 区块 A：已探测到的本机 AI 宿主
+    block_card(ui, tp, Some(tp.accent_secondary), |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "已探测本机 AI 宿主",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            if let Some(hr) = harnesses {
+                semantic_badge(
+                    ui,
+                    tp,
+                    &format!("已接入 {} / 已安装 {}", hr.connected_count, hr.installed_count),
+                    if hr.connected_count > 0 {
+                        tp.semantic_ok
+                    } else {
+                        tp.accent_secondary
+                    },
+                );
+            }
+            if state.v4_sessions > 0 {
+                semantic_badge(
+                    ui,
+                    tp,
+                    &format!("已入库会话 {} 条", state.v4_sessions),
+                    tp.accent_primary,
+                );
+            }
+        });
+        ui.add_space(8.0);
+
+        if let Some(hr) = harnesses {
+            if hr.harnesses.is_empty() {
+                ui.label(
+                    RichText::new("暂未检测到其他本机 AI 宿主，你依然可以直接在 AgentSoul 内开始对话并积累记忆。")
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for item in &hr.harnesses {
+                        let (col, tag) = match item.link_state() {
+                            HostLinkState::Connected => (tp.semantic_ok, "已接入"),
+                            HostLinkState::InstalledOnly => (tp.semantic_info, "已安装"),
+                            HostLinkState::NotInstalled => (tp.text_muted, "未检测"),
+                        };
+                        let name = if item.name.trim().is_empty() {
+                            item.id.as_str()
+                        } else {
+                            item.name.as_str()
+                        };
+                        Frame::NONE
+                            .fill(palette::mix_color(tp.surface_2, col, 0.12, 218))
+                            .stroke(Stroke::new(0.85_f32, palette::with_alpha(col, 130)))
+                            .corner_radius(CornerRadius::same(tp.chip_radius().max(7)))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(bold_text(name, type_scale::CAPTION, tp.text_primary));
+                                    ui.label(
+                                        RichText::new(tag)
+                                            .size(scaled_px(type_scale::CAPTION))
+                                            .color(col),
+                                    );
+                                });
+                            });
+                    }
+                });
+            }
+        } else {
+            ui.label(
+                RichText::new("正在读取本机宿主列表，如稍后仍未显示可点击右上角「重新扫描」。")
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_muted),
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 区块 B：一键建立 / 同步 ECHO 记忆索引
+    let running = state.index_sync_requesting
+        || state.index_status.as_ref().is_some_and(|st| st.running);
+    block_card(ui, tp, Some(tp.accent_primary), |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "一键建立 / 同步 ECHO 记忆索引",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+            if running {
+                status_beacon(ui, "同步建索引中", tp.semantic_warn, true, elapsed);
+            } else if state.is_index_ready() {
+                status_beacon(ui, "索引库已就绪", tp.semantic_ok, false, elapsed);
+            } else {
+                status_beacon(ui, "待建立索引", tp.text_muted, false, elapsed);
+            }
+        });
+        ui.add_space(6.0);
+
+        if let Some(st) = &state.index_status {
+            let db_desc = if st.db_exists {
+                format!(
+                    "索引库体积 {} · 已运行 {} 次{}",
+                    format_bytes_human(st.db_bytes),
+                    st.runs,
+                    st.last_duration_ms
+                        .map(|ms| format!(" · 上次耗时 {ms} ms"))
+                        .unwrap_or_default()
+                )
+            } else {
+                "尚未生成本地 ECHO 索引文件，点击下方按钮即可一键扫描并建立。".to_string()
+            };
+            ui.label(
+                RichText::new(db_desc)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+            if let Some(sum) = st.last_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.add_space(3.0);
+                ui.label(mono_meta(
+                    format!("最近同步摘要: {sum}"),
+                    type_scale::CAPTION,
+                    tp.text_muted,
+                ));
+            }
+        } else {
+            ui.label(
+                RichText::new("点击下方按钮会立即触发后台增量同步，把本机历史会话写入可秒查的 ECHO 索引库。")
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(tp.text_secondary),
+            );
+        }
+
+        if let Some((msg, ok)) = &state.index_sync_notice {
+            ui.add_space(6.0);
+            let col = if *ok { tp.semantic_ok } else { tp.semantic_warn };
+            ui.label(
+                RichText::new(msg)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(col),
+            );
+        }
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            let btn_txt = if running {
+                "正在同步建立记忆索引..."
+            } else {
+                "立即同步并建立记忆索引"
+            };
+            if action_pill_button(
+                ui,
+                Some(IconKind::SearchEcho),
+                btn_txt,
+                tp.accent_primary,
+                true,
+                elapsed,
+            )
+            .clicked()
+                && !running
+            {
+                state.index_sync_requesting = true;
+                state.last_index_poll = Instant::now();
+                state.index_sync_notice =
+                    Some(("正在请求后端建立记忆索引...".to_string(), true));
+                act = Some(SetupWizardAction::TriggerIndexSync);
+            }
+
+            ui.add_space(6.0);
+            if action_pill_button(
+                ui,
+                None,
+                "先跳过，稍后再建",
+                tp.text_secondary,
+                false,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.step = SetupWizardStep::QuickPrefs;
+            }
+        });
+    });
+
+    act
+}
+
+/// 步骤 4：常用能力速配 & AuraBot 4 步 QQ 机器人向导一键直达。
+fn render_step_quick_prefs(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+
+    ui.label(bold_text(
+        "常用能力速配与 AuraBot QQ 联动",
+        type_scale::SUBTITLE,
+        tp.text_primary,
+    ));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("默认以安静不打扰为原则，下面两项常用设置先让你心里有数。")
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    ui.add_space(10.0);
+
+    // 卡片 1：桌面提示音与语音播报 + 自主思考默认关闭说明
+    block_card(ui, tp, Some(tp.accent_secondary), |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                15.0,
+                IconKind::VoiceWave,
+                tp.accent_secondary,
+                elapsed,
+            );
+            ui.label(bold_text(
+                "桌面提示音与语音播报",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(&state.notify_sound_hint)
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+        );
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            paint_icon(
+                ui.painter(),
+                ir.center(),
+                15.0,
+                IconKind::DualCoreShield,
+                tp.semantic_ok,
+                elapsed,
+            );
+            ui.label(bold_text(
+                "自主思考 (Autonomy) 防打扰策略",
+                type_scale::BODY,
+                tp.text_primary,
+            ));
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "默认保持关闭，绝不会在后台擅自发消息或消耗模型额度；如果你希望它定时巡检或主动提醒，可以随时打开。",
+            )
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+        );
+        ui.add_space(6.0);
+        let prev = state.autonomy_enabled;
+        toggle_pill_switch(
+            ui,
+            &mut state.autonomy_enabled,
+            "开启自主思考（默认关闭）",
+            tp.accent_primary,
+        );
+        if state.autonomy_enabled != prev {
+            act = Some(SetupWizardAction::ToggleAutonomy(state.autonomy_enabled));
+        }
+    });
+
+    ui.add_space(12.0);
+
+    // 卡片 2：醒目直达 AuraBot 4 步 QQ 新手向导
+    Frame::NONE
+        .fill(palette::mix_color(tp.surface_2, tp.accent_highlight, 0.14, 232))
+        .stroke(Stroke::new(1.2_f32, palette::with_alpha(tp.accent_highlight, 175)))
+        .corner_radius(CornerRadius::same(if tp.use_chamfer { 5 } else { 12 }))
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    18.0,
+                    IconKind::Butterfly,
+                    tp.accent_highlight,
+                    elapsed,
+                );
+                ui.label(bold_text(
+                    "需要接入 QQ 机器人？",
+                    type_scale::SUBTITLE,
+                    tp.text_primary,
+                ));
+                semantic_badge(ui, tp, "内置 4 步 QQ 向导", tp.accent_highlight);
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "AgentSoul 已深度融合 AuraBot 原生工坊，支持 SnowLuma 扫码接入、主人 QQ 安全隔离与群聊防刷屏策略。点下面按钮即可直接跳转并展开 4 步 QQ 新手向导。",
+                )
+                .size(scaled_px(type_scale::CAPTION))
+                .color(tp.text_secondary),
+            );
+            ui.add_space(10.0);
+            if action_pill_button(
+                ui,
+                Some(IconKind::Butterfly),
+                "打开 AuraBot 4 步 QQ 向导",
+                tp.accent_highlight,
+                true,
+                elapsed,
+            )
+            .clicked()
+            {
+                act = Some(SetupWizardAction::JumpToAurabotWizard);
+            }
+        });
+
+    act
+}
+
+/// 步骤 5：准备就绪，自检清单 + 3 条一键体验首句对话模板。
+fn render_step_ready_chat(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let mut act = None;
+
+    ui.label(bold_text(
+        "一切准备就绪，开始你的第一句对话",
+        type_scale::SUBTITLE,
+        tp.text_primary,
+    ));
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("快速核对一下当前状态，也可以直接点下面任意体验句立刻聊起来。")
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+    );
+    ui.add_space(10.0);
+
+    // 自检清单卡片
+    let model_ok = state.is_model_ready();
+    let index_ok = state.is_index_ready();
+    let index_running = state.index_sync_requesting
+        || state.index_status.as_ref().is_some_and(|st| st.running);
+
+    block_card(ui, tp, Some(tp.semantic_ok), |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(bold_text("配置自检清单", type_scale::BODY, tp.text_primary));
+        ui.add_space(8.0);
+
+        let rows: [(&str, String, bool); 3] = [
+            (
+                "视觉主题",
+                format!("已选定 {}", state.selected_theme.display_name()),
+                true,
+            ),
+            (
+                "AI 大模型",
+                if model_ok {
+                    if state.keyless {
+                        format!(
+                            "本地免 Key 已就绪 ({})",
+                            if state.model.trim().is_empty() {
+                                "Ollama"
+                            } else {
+                                state.model.trim()
+                            }
+                        )
+                    } else {
+                        let m = if !state.active_model_summary.trim().is_empty() {
+                            state.active_model_summary.trim()
+                        } else if !state.model.trim().is_empty() {
+                            state.model.trim()
+                        } else {
+                            "默认模型"
+                        };
+                        format!("已接通 ({m})")
+                    }
+                } else {
+                    "尚未填写 API Key（可返回第 2 步配置，或稍后在「设置」中补填）".to_string()
+                },
+                model_ok,
+            ),
+            (
+                "记忆索引",
+                if index_running {
+                    "后台同步建索引进行中，完成后立即可搜".to_string()
+                } else if index_ok {
+                    if let Some(st) = &state.index_status {
+                        if st.db_exists {
+                            format!("ECHO 索引已就绪 ({})", format_bytes_human(st.db_bytes))
+                        } else {
+                            format!("已入库 {} 条会话", state.v4_sessions)
+                        }
+                    } else {
+                        format!("已入库 {} 条会话", state.v4_sessions)
+                    }
+                } else {
+                    "暂未建立（随时可在「ECHO」页或重新打开新手向导一键同步）".to_string()
+                },
+                index_ok || index_running,
+            ),
+        ];
+
+        for (label, detail, ok) in rows {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    13.0,
+                    if ok { IconKind::Check } else { IconKind::Warn },
+                    if ok { tp.semantic_ok } else { tp.semantic_warn },
+                    elapsed,
+                );
+                ui.label(bold_text(label, type_scale::CAPTION, tp.text_primary));
+                ui.label(
+                    RichText::new(detail)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(if ok { tp.text_secondary } else { tp.semantic_warn }),
+                );
+            });
+            ui.add_space(4.0);
+        }
+    });
+
+    ui.add_space(12.0);
+    ui.label(bold_text(
+        "选一句直接开始体验",
+        type_scale::BODY,
+        tp.text_primary,
+    ));
+    ui.add_space(6.0);
+
+    for tpl in STARTER_PROMPTS {
+        let card_h = 54.0;
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let cr = CornerRadius::same(tp.chip_radius().max(9));
+            let fill = if resp.hovered() {
+                palette::mix_color(tp.surface_2, tp.accent_primary, 0.18, 236)
+            } else {
+                palette::mix_color(tp.surface_1, tp.accent_primary, 0.06, 218)
+            };
+            let bd = if resp.hovered() {
+                tp.accent_primary
+            } else {
+                palette::with_alpha(tp.border_glass, 138)
+            };
+            p.rect_filled(rect, cr, fill);
+            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+            paint_icon(
+                p,
+                pos2(rect.left() + 20.0, rect.center().y),
+                16.0,
+                tpl.icon,
+                tp.accent_primary,
+                elapsed,
+            );
+
+            let title_g = p.layout_no_wrap(
+                tpl.title.to_string(),
+                FontId::proportional(scaled_px(type_scale::BODY)),
+                tp.text_primary,
+            );
+            let sub_g = p.layout_no_wrap(
+                tpl.subtitle.to_string(),
+                FontId::proportional(scaled_px(type_scale::CAPTION)),
+                tp.text_secondary,
+            );
+            p.galley(
+                pos2(rect.left() + 38.0, rect.top() + 9.0),
+                title_g,
+                tp.text_primary,
+            );
+            p.galley(
+                pos2(rect.left() + 38.0, rect.top() + 30.0),
+                sub_g,
+                tp.text_secondary,
+            );
+            paint_icon(
+                p,
+                pos2(rect.right() - 18.0, rect.center().y),
+                13.0,
+                IconKind::ChevronRight,
+                tp.accent_primary,
+                elapsed,
+            );
+        }
+        if resp.clicked() {
+            act = Some(SetupWizardAction::FinishAndSendPrompt(
+                tpl.prompt.to_string(),
+            ));
+        }
+        ui.add_space(6.0);
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if action_pill_button(
+            ui,
+            Some(IconKind::Play),
+            "完成引导，直接进入对话",
+            tp.accent_secondary,
+            false,
+            elapsed,
+        )
+        .clicked()
+        {
+            act = Some(SetupWizardAction::FinishOnly);
+        }
+    });
+
+    act
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::{load_setup_wizard_completed, save_setup_wizard_completed};
+    use crate::models::{HarnessHostItem, SetupLlmSummary};
+    use crate::theme::{apply_theme_for, set_active_theme};
+    use crate::ui_kit::check_text_no_tofu_symbols;
+    use egui::Rect;
+
+    #[test]
+    fn setup_wizard_five_step_state_flow_and_presets() {
+        let mut st = SetupWizardState::new(ThemeId::AbyssalBiolume);
+        assert!(!st.open);
+        assert_eq!(st.step, SetupWizardStep::Theme);
+
+        // 1. 打开并校验 5 步前进与后退闭环
+        st.open_at(SetupWizardStep::Theme, ThemeId::HorizonVoid);
+        assert!(st.open);
+        assert_eq!(st.selected_theme, ThemeId::HorizonVoid);
+
+        for expected in [
+            SetupWizardStep::Model,
+            SetupWizardStep::HostsIndex,
+            SetupWizardStep::QuickPrefs,
+            SetupWizardStep::ReadyChat,
+            SetupWizardStep::ReadyChat, // 末步不越界
+        ] {
+            st.step = st.step.next();
+            assert_eq!(st.step, expected);
+        }
+        for expected in [
+            SetupWizardStep::QuickPrefs,
+            SetupWizardStep::HostsIndex,
+            SetupWizardStep::Model,
+            SetupWizardStep::Theme,
+            SetupWizardStep::Theme, // 首步不下溢
+        ] {
+            st.step = st.step.prev();
+            assert_eq!(st.step, expected);
+        }
+
+        // 2. 切换供应商预设自动填充 Base URL / 协议 / 推荐模型
+        st.select_provider_preset("ollama");
+        assert!(st.keyless);
+        assert_eq!(st.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(st.protocol, "openai");
+
+        st.select_provider_preset("anthropic");
+        assert!(!st.keyless);
+        assert_eq!(st.protocol, "anthropic");
+        assert_eq!(st.base_url, "https://api.anthropic.com");
+
+        // 3. 消费 ProbeModels 与 IndexStatus 事件
+        st.probe_busy = true;
+        st.apply_ext_event(&ApiExtEvent::ProbeModels(Ok(json!({
+            "ok": true,
+            "models": [
+                { "id": "claude-sonnet-4-5" },
+                "claude-haiku-4-5"
+            ]
+        }))));
+        assert!(!st.probe_busy);
+        assert_eq!(st.probe_ok, Some(true));
+        assert_eq!(
+            st.probed_models,
+            vec!["claude-sonnet-4-5".to_string(), "claude-haiku-4-5".to_string()]
+        );
+        assert!(st.is_model_ready());
+
+        st.apply_ext_event(&ApiExtEvent::IndexStatus(Ok(IndexSyncStatusResponse {
+            ok: true,
+            running: false,
+            runs: 2,
+            db_exists: true,
+            db_bytes: 2 * 1024 * 1024,
+            last_summary: Some("已索引 18 个会话".to_string()),
+            ..Default::default()
+        })));
+        assert!(st.is_index_ready());
+
+        // 4. 关闭向导时清空临时密钥缓冲
+        st.api_key_input = "sk-temporary-test".to_string();
+        st.show_api_key = true;
+        st.close();
+        assert!(!st.open);
+        assert!(st.api_key_input.is_empty());
+        assert!(!st.show_api_key);
+    }
+
+    #[test]
+    fn setup_wizard_auto_open_respects_existing_users_and_prefs() {
+        // 1. 全新未配 Key 且 Core 在线 -> 应温和弹出
+        let fresh_status = SetupStatusResponse {
+            ok: true,
+            completed: false,
+            llm: Some(SetupLlmSummary {
+                configured: false,
+                keyless: false,
+                has_key: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(should_auto_open_setup_wizard(None, true, &fresh_status, false));
+
+        // 2. Core 尚未在线 -> 绝不弹窗
+        assert!(!should_auto_open_setup_wizard(None, false, &fresh_status, false));
+
+        // 3. 本地已标记完成 -> 绝不弹窗
+        assert!(!should_auto_open_setup_wizard(
+            Some(true),
+            true,
+            &fresh_status,
+            false
+        ));
+
+        // 4. 老用户已配好 API Key（即便 setup_status.completed == false）-> 绝不强行弹窗！
+        let existing_key_user = SetupStatusResponse {
+            ok: true,
+            completed: false,
+            llm: Some(SetupLlmSummary {
+                configured: true,
+                keyless: false,
+                has_key: true,
+                provider: Some("deepseek".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!should_auto_open_setup_wizard(
+            None,
+            true,
+            &existing_key_user,
+            false
+        ));
+
+        // 5. 本地免 Key 老用户 -> 绝不强行弹窗！
+        let keyless_user = SetupStatusResponse {
+            ok: true,
+            completed: false,
+            llm: Some(SetupLlmSummary {
+                configured: true,
+                keyless: true,
+                has_key: false,
+                provider: Some("ollama".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!should_auto_open_setup_wizard(
+            None,
+            true,
+            &keyless_user,
+            false
+        ));
+
+        // 6. 同次启动已弹过一次 -> 绝不重复弹出
+        assert!(!should_auto_open_setup_wizard(None, true, &fresh_status, true));
+
+        // 7. 验证 lifecycle 持久化读写与向后兼容（保留旧字段）
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "as_setup_wizard_prefs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        assert_eq!(load_setup_wizard_completed(&tmp_dir), None);
+        save_setup_wizard_completed(&tmp_dir, true).expect("保存向导完成态应成功");
+        assert_eq!(load_setup_wizard_completed(&tmp_dir), Some(true));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn setup_wizard_headless_render_wide_narrow_and_no_tofu() {
+        // 1. 全部静态文案、主题卡、供应商预设与对话模板必须 100% 通过零豆腐块检查
+        for label in SETUP_WIZARD_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "新手向导静态文案含易乱码符号: {label}"
+            );
+        }
+        for card in FEATURED_THEMES {
+            assert!(check_text_no_tofu_symbols(card.title));
+            assert!(check_text_no_tofu_symbols(card.badge));
+            assert!(check_text_no_tofu_symbols(card.desc));
+        }
+        for preset in WIZARD_PROVIDER_PRESETS {
+            assert!(check_text_no_tofu_symbols(preset.label));
+            assert!(check_text_no_tofu_symbols(preset.hint));
+        }
+        for tpl in STARTER_PROMPTS {
+            assert!(check_text_no_tofu_symbols(tpl.title));
+            assert!(check_text_no_tofu_symbols(tpl.subtitle));
+            assert!(check_text_no_tofu_symbols(tpl.prompt));
+        }
+
+        // 2. 宽屏 (1280x800) 与窄屏 (760x620) × 深色/浅色主题 × 5 步无头渲染验证
+        let harnesses = HarnessesResponse {
+            ok: true,
+            total: 3,
+            installed_count: 2,
+            connected_count: 1,
+            harnesses: vec![
+                HarnessHostItem {
+                    id: "dsh".to_string(),
+                    name: "DSH".to_string(),
+                    installed: true,
+                    connected: true,
+                    ..Default::default()
+                },
+                HarnessHostItem {
+                    id: "antigravity".to_string(),
+                    name: "Antigravity".to_string(),
+                    installed: true,
+                    connected: false,
+                    ..Default::default()
+                },
+                HarnessHostItem {
+                    id: "claude-code".to_string(),
+                    name: "Claude Code".to_string(),
+                    installed: false,
+                    connected: false,
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let prev_theme = crate::theme::active_theme();
+        for theme in [ThemeId::AbyssalBiolume, ThemeId::NeoCeladonEditorial] {
+            set_active_theme(theme);
+            for (w, h) in [(1280.0_f32, 800.0_f32), (760.0_f32, 620.0_f32)] {
+                let ctx = egui::Context::default();
+                apply_theme_for(&ctx, theme);
+                let mut st = SetupWizardState::new(theme);
+                st.open_at(SetupWizardStep::Theme, theme);
+                st.probed_models = vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()];
+
+                for step in SetupWizardStep::ALL {
+                    st.step = step;
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+                    let raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let out = ctx.run(raw, |ctx| {
+                        let _ = render_setup_wizard_modal(ctx, &mut st, Some(&harnesses), 1.2);
+                    });
+                    assert!(
+                        !out.shapes.is_empty(),
+                        "向导步骤 {:?} 在 {w}x{h} 主题 {:?} 下无头渲染应生成有效图元",
+                        step,
+                        theme
+                    );
+                }
+            }
+        }
+        set_active_theme(prev_theme);
+    }
+}

@@ -106,15 +106,33 @@ export function openStore (opts = {}) {
   const seq0 = { value: 0 }
   const cursors = {}
   let lastCursorFlush = 0
+  let cachedEnvelopes = null
+  let cachedById = new Map()
+  let cachedEnvSig = ''
+
+  function statEnvSig () {
+    if (!stats.configured) return ''
+    try {
+      const st = fs.statSync(join(dir, FILES.envelopes))
+      return st.size + ':' + Math.round(st.mtimeMs)
+    } catch { return '' }
+  }
 
   // —— 从既有账重建去重索引（账本 append-only，所以重建是精确的；不另建去重文件，少一个会漂的真相）——
+  // ★ 同时填充 envelopes 内存缓存，避免首次 tail()/readAll()/getIndex() 重复整读解析第二遍大文件
   if (stats.configured && fs.existsSync(join(dir, FILES.envelopes))) {
     try {
-      const raw = fs.readFileSync(join(dir, FILES.envelopes), 'utf8')
+      const envFile = join(dir, FILES.envelopes)
+      const sigBefore = statEnvSig()
+      const raw = fs.readFileSync(envFile, 'utf8')
+      const bootRows = []
+      const bootById = new Map()
       for (const line of raw.split('\n')) {
         if (line.trim() === '') continue
         let env2
         try { env2 = JSON.parse(line) } catch { continue }   // 坏行跳过：一行坏了不牵连别人
+        bootRows.push(env2)
+        if (env2 && typeof env2.event_id === 'string') bootById.set(env2.event_id, env2)
         if (env2.dedup_key) seenKeys.add(env2.dedup_key)
         if (env2.source && env2.payload_hash) seenHashes.add(env2.source + '|' + env2.payload_hash)
         if (Number.isFinite(env2.seq)) seq0.value = Math.max(seq0.value, env2.seq)
@@ -127,6 +145,11 @@ export function openStore (opts = {}) {
           }
         }
         stats.reused = seenKeys.size
+      }
+      if (sigBefore) {
+        cachedEnvelopes = bootRows
+        cachedById = bootById
+        cachedEnvSig = sigBefore
       }
     } catch (e) { stats.lastError = { code: 'LEDGER_UNREADABLE', detail: String(e && e.message || e) } }
   }
@@ -316,18 +339,6 @@ export function openStore (opts = {}) {
   }
 
   // ── 增量内存缓存（按 envelopes.jsonl 的 size:mtimeMs 强校验，杜绝每次 derive/decide 同步全量重读数 MB 文件）──
-  let cachedEnvelopes = null
-  let cachedById = new Map()
-  let cachedEnvSig = ''
-
-  function statEnvSig () {
-    if (!stats.configured) return ''
-    try {
-      const st = fs.statSync(join(dir, FILES.envelopes))
-      return st.size + ':' + Math.round(st.mtimeMs)
-    } catch { return '' }
-  }
-
   function ensureEnvelopesCache () {
     if (!stats.configured) return []
     const sig = statEnvSig()

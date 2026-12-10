@@ -14,8 +14,8 @@ use crate::config::{discover_app_root, load_embedded_app_icon_color_image, resol
 use crate::theme::ThemeId;
 use egui::epaint::{Mesh, Vertex};
 use egui::{
-    pos2, Color32, ColorImage, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId,
-    TextureOptions,
+    pos2, Color32, ColorImage, Context, CornerRadius, Id, Painter, Pos2, Rect, Shape, Stroke,
+    TextureHandle, TextureId, TextureOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -235,6 +235,313 @@ pub fn compute_backdrop_cover_uv(
     let is_portrait = portrait_top_anchor || img_size[1] > img_size[0];
     let focus_y = if is_portrait { 0.0 } else { 0.5 };
     compute_cover_uv(rect, img_size, 0.5, focus_y)
+}
+
+/// P3R 负空间竖版立绘左右边缘平滑羽化比例（3.2%，消除 1 色阶接缝且绝不伤及龙翼/飘逸衣袖）
+pub const P3R_NEGATIVE_SPACE_FEATHER_LR: f32 = 0.032;
+/// P3R 负空间竖版立绘顶边缘平滑羽化比例（2.0%，底部保持 1.0 贴底落地防切断线）
+pub const P3R_NEGATIVE_SPACE_FEATHER_TOP: f32 = 0.020;
+
+/// 负空间立绘全身构图场景枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegativeSpaceScene {
+    /// 禅意全屏桌面壁纸（零 UI 遮挡，人物对称居中，占视口高度 97%）
+    ZenWallpaper,
+    /// 对话 / 记忆 / 事件 / 设置等常规工作台（占视口高度 96%，略偏右 center_x = 0.52 贴合主工作区）
+    Workspace,
+    /// 灵境舞台页（占视口高度 91%，动态中廊定位同时避让左侧星轨卡片与右侧前景 Live2D 活体）
+    StageWithActor,
+}
+
+/// P3R 全图壁纸可视化描述符（随双线程异步缓存原子返回，杜绝切换托底期间样式/底色错配）。
+#[derive(Debug, Clone, Copy)]
+pub struct P3rWallpaperVisual {
+    pub tex_id: TextureId,
+    pub size: [usize; 2],
+    pub edge_bg_color: Option<Color32>,
+    pub is_portrait: bool,
+}
+
+/// 计算 sRGB 颜色的感知相对亮度 (`0.0..=1.0`)，用于亮底负空间角色（如白龙/千问/小C）自适应读字暗纱。
+#[inline]
+pub fn relative_luminance_srgb(color: Color32) -> f32 {
+    (0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32) / 255.0
+}
+
+/// 自动采样图像左边缘、右边缘与顶边缘多点像素的中位 RGB，零色差还原负空间壁纸原生高纯度单调底色。
+pub fn sample_edge_median_rgb(rgba: &image::RgbaImage) -> Color32 {
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Color32::from_rgb(8, 18, 46);
+    }
+
+    let mut rs: Vec<u8> = Vec::with_capacity(512);
+    let mut gs: Vec<u8> = Vec::with_capacity(512);
+    let mut bs: Vec<u8> = Vec::with_capacity(512);
+
+    let mut push_px = |x: u32, y: u32| {
+        let p = rgba.get_pixel(x.min(w - 1), y.min(h - 1));
+        if p[3] >= 16 {
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+    };
+
+    if w < 6 || h < 6 {
+        for x in 0..w {
+            push_px(x, 0);
+        }
+        for y in 0..h {
+            push_px(0, y);
+            push_px(w - 1, y);
+        }
+    } else {
+        let band = (w / 200).clamp(2, 8).min(w / 3);
+        let step_y = (h / 96).max(1);
+        let step_x = (w / 64).max(1);
+        let y0 = ((h as f32) * 0.04) as u32;
+        let y1 = (((h as f32) * 0.96) as u32).max(y0 + 1).min(h);
+        let x0 = ((w as f32) * 0.04) as u32;
+        let x1 = (((w as f32) * 0.96) as u32).max(x0 + 1).min(w);
+
+        let mut y = y0;
+        while y < y1 {
+            for dx in 1..=band {
+                push_px(dx, y);
+                push_px(w.saturating_sub(1 + dx), y);
+            }
+            y = y.saturating_add(step_y);
+        }
+        let mut x = x0;
+        while x < x1 {
+            for dy in 1..=band {
+                push_px(x, dy);
+            }
+            x = x.saturating_add(step_x);
+        }
+    }
+
+    if rs.is_empty() {
+        return Color32::from_rgb(8, 18, 46);
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    Color32::from_rgb(rs[mid], gs[mid], bs[mid])
+}
+
+/// 对负空间竖版立绘的左右边缘与顶边缘施加 smoothstep 渐变羽化，彻底消除任何 1 个色阶的接缝线；
+/// 底部保持满不透明度，保证贴底裙摆类角色（如白龙/千问/青鸾）与视口底边严丝合缝零切断线。
+pub fn feather_portrait_edges_rgba(rgba: &mut image::RgbaImage, lr_ratio: f32, top_ratio: f32) {
+    let (w, h) = rgba.dimensions();
+    if w < 4 || h < 4 {
+        return;
+    }
+    let lr_px = ((w as f32 * lr_ratio.clamp(0.0, 0.15)).round() as u32)
+        .max(if lr_ratio > 0.0 { 2 } else { 0 })
+        .min(w / 4);
+    let top_px = ((h as f32 * top_ratio.clamp(0.0, 0.15)).round() as u32)
+        .max(if top_ratio > 0.0 { 2 } else { 0 })
+        .min(h / 4);
+
+    if lr_px == 0 && top_px == 0 {
+        return;
+    }
+
+    let smooth = |t: f32| -> f32 {
+        let c = t.clamp(0.0, 1.0);
+        c * c * (3.0 - 2.0 * c)
+    };
+
+    let mut fx = vec![1.0_f32; w as usize];
+    if lr_px > 0 {
+        let denom = (lr_px.saturating_sub(1)).max(1) as f32;
+        for i in 0..lr_px {
+            let s = smooth(i as f32 / denom);
+            fx[i as usize] = s;
+            fx[(w - 1 - i) as usize] = s;
+        }
+    }
+
+    let mut fy = vec![1.0_f32; h as usize];
+    if top_px > 0 {
+        let denom = (top_px.saturating_sub(1)).max(1) as f32;
+        for j in 0..top_px {
+            fy[j as usize] = smooth(j as f32 / denom);
+        }
+    }
+
+    let raw = rgba.as_mut();
+    let stride = w as usize;
+    for y in 0..(h as usize) {
+        let my = fy[y];
+        let row_off = y * stride * 4;
+        if my >= 0.9999 {
+            // 仅处理左右羽化条带，跳过中间 93%+ 像素，极致省 CPU
+            let edge_w = lr_px as usize;
+            for x in 0..edge_w {
+                let idx = row_off + x * 4 + 3;
+                raw[idx] = ((raw[idx] as f32) * fx[x]).round().clamp(0.0, 255.0) as u8;
+            }
+            for x in (stride.saturating_sub(edge_w))..stride {
+                let idx = row_off + x * 4 + 3;
+                raw[idx] = ((raw[idx] as f32) * fx[x]).round().clamp(0.0, 255.0) as u8;
+            }
+        } else {
+            for x in 0..stride {
+                let idx = row_off + x * 4 + 3;
+                let factor = my * fx[x];
+                raw[idx] = ((raw[idx] as f32) * factor).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// 灵境页动态黄金中廊横坐标：精确计算左侧星轨甲板右边缘 (`min(0.425*W, 526)`) 与右侧前景活体之间的无碰撞中点。
+#[inline]
+pub fn compute_negative_space_stage_center_x(viewport_width: f32) -> f32 {
+    if !viewport_width.is_finite() || viewport_width < 860.0 {
+        return 0.50;
+    }
+    let deck_right_frac = 0.425_f32.min((28.0 + 498.0) / viewport_width);
+    (((deck_right_frac + 0.04) + 0.59) * 0.5).clamp(0.445, 0.485)
+}
+
+/// 计算负空间竖版立绘的全身 `contain` 黄金构图矩形：
+/// - 100% 保持原图纵横比、零放大裁头、全身轮廓与裙摆完整展示；
+/// - 底部贴齐视口底边、顶部保留呼吸空间，按场景自动匹配黄金水平中心（灵境页智能避让右侧活体与左侧星轨卡片）。
+pub fn compute_negative_space_portrait_rect(
+    viewport: Rect,
+    img_size: [usize; 2],
+    scene: NegativeSpaceScene,
+) -> Rect {
+    let vw = viewport.width().max(1.0);
+    let vh = viewport.height().max(1.0);
+    let iw = img_size[0].max(1) as f32;
+    let ih = img_size[1].max(1) as f32;
+    let img_ar = iw / ih;
+
+    let (height_frac, center_x_frac) = match scene {
+        NegativeSpaceScene::ZenWallpaper => (0.97_f32, 0.50_f32),
+        NegativeSpaceScene::Workspace => (0.96_f32, 0.52_f32),
+        NegativeSpaceScene::StageWithActor => {
+            (0.91_f32, compute_negative_space_stage_center_x(vw))
+        }
+    };
+
+    let mut target_h = (vh * height_frac).clamp(1.0, vh);
+    let mut target_w = target_h * img_ar;
+    if target_w > vw {
+        target_w = vw;
+        target_h = (target_w / img_ar).clamp(1.0, vh);
+    }
+
+    let raw_x0 = viewport.left() + vw * center_x_frac - target_w * 0.5;
+    let x0 = raw_x0.clamp(viewport.left(), (viewport.right() - target_w).max(viewport.left()));
+    let y0 = (viewport.bottom() - target_h).max(viewport.top());
+    Rect::from_min_max(pos2(x0, y0), pos2(x0 + target_w, y0 + target_h))
+}
+
+/// 以「原生高纯度负空间纯色延展 + 全身 contain 黄金构图 + 克制 P3R 对角几何层次」渲染竖版负空间壁纸。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_negative_space_wallpaper(
+    painter: &Painter,
+    viewport: Rect,
+    tex_id: TextureId,
+    img_size: [usize; 2],
+    edge_bg_color: Color32,
+    scene: NegativeSpaceScene,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.004 || viewport.width() < 2.0 || viewport.height() < 2.0 {
+        return;
+    }
+
+    // 1. 全视口原生边缘高纯度纯色无缝铺底
+    let bg_a = (255.0 * op).round().clamp(0.0, 255.0) as u8;
+    let fill_col = Color32::from_rgba_unmultiplied(
+        edge_bg_color.r(),
+        edge_bg_color.g(),
+        edge_bg_color.b(),
+        bg_a,
+    );
+    painter.rect_filled(viewport, CornerRadius::ZERO, fill_col);
+
+    // 2. 全身 contain 完整绘制（左右+顶部已在后台解码线程完成平滑羽化，0 像素接缝）
+    let portrait_rect = compute_negative_space_portrait_rect(viewport, img_size, scene);
+    let depth_mul = match scene {
+        NegativeSpaceScene::ZenWallpaper => 1.0_f32,
+        NegativeSpaceScene::Workspace => 0.94_f32,
+        NegativeSpaceScene::StageWithActor => 0.88_f32,
+    };
+    let img_a = (255.0 * op * depth_mul).round().clamp(0.0, 255.0) as u8;
+    painter.image(
+        tex_id,
+        portrait_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+    );
+
+    // 3. 极克制的 P3R 四角对角几何层次（仅位于画面最外侧，绝不喧宾夺主、增强主机级海报纵深感）
+    let lum = relative_luminance_srgb(edge_bg_color);
+    let polish_strength = match scene {
+        NegativeSpaceScene::ZenWallpaper => 0.95_f32,
+        NegativeSpaceScene::StageWithActor => 0.85_f32,
+        NegativeSpaceScene::Workspace => 0.78_f32,
+    } * op;
+
+    let hi_alpha = ((if lum < 0.55 { 8.0 } else { 7.0 }) * polish_strength)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let lo_alpha = ((if lum < 0.55 { 13.0 } else { 10.0 }) * polish_strength)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+
+    let l = viewport.left();
+    let t = viewport.top();
+    let r = viewport.right();
+    let b = viewport.bottom();
+    let w = viewport.width();
+    let h = viewport.height();
+
+    if hi_alpha > 0 {
+        let hi_col = if lum < 0.55 {
+            Color32::from_rgba_unmultiplied(255, 255, 255, hi_alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(12, 24, 52, hi_alpha)
+        };
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(l, t + h * 0.06),
+                pos2(l + w * 0.21, t),
+                pos2(l + w * 0.30, t),
+                pos2(l, t + h * 0.22),
+            ],
+            hi_col,
+            Stroke::NONE,
+        ));
+    }
+
+    if lo_alpha > 0 {
+        let lo_col = if lum < 0.55 {
+            Color32::from_rgba_unmultiplied(4, 8, 22, lo_alpha)
+        } else {
+            Color32::from_rgba_unmultiplied(16, 28, 60, lo_alpha)
+        };
+        painter.add(Shape::convex_polygon(
+            vec![
+                pos2(l + w * 0.80, b),
+                pos2(r, t + h * 0.68),
+                pos2(r, t + h * 0.87),
+                pos2(l + w * 0.91, b),
+            ],
+            lo_col,
+            Stroke::NONE,
+        ));
+    }
 }
 
 /// 按 P3R 壁纸画风计算全屏防裁头 cover UV（负空间立绘强制 `uv.min.y == 0.0` 贴顶保护）。
@@ -656,6 +963,7 @@ struct AsyncImageJob {
     max_edge: u32,
     options: TextureOptions,
     full_gen: u64,
+    feather_negative_space: bool,
 }
 
 enum AsyncDecodeResult {
@@ -665,6 +973,7 @@ enum AsyncDecodeResult {
         options: TextureOptions,
         is_full_wallpaper: bool,
         full_gen: u64,
+        edge_bg_color: Option<Color32>,
     },
     Skipped {
         key: String,
@@ -735,6 +1044,7 @@ impl AsyncImageDecoder {
                             options: job.options,
                             is_full_wallpaper: false,
                             full_gen: 0,
+                            edge_bg_color: None,
                         },
                         None => AsyncDecodeResult::Failed {
                             key: job.key,
@@ -820,9 +1130,17 @@ impl AsyncImageDecoder {
                     } else {
                         img
                     };
-                    let rgba = resized.to_rgba8();
+                    let mut rgba = resized.to_rgba8();
                     let (w, h) = rgba.dimensions();
                     let res = if w > 0 && h > 0 {
+                        let edge_color = sample_edge_median_rgb(&rgba);
+                        if job.feather_negative_space || h > w {
+                            feather_portrait_edges_rgba(
+                                &mut rgba,
+                                P3R_NEGATIVE_SPACE_FEATHER_LR,
+                                P3R_NEGATIVE_SPACE_FEATHER_TOP,
+                            );
+                        }
                         AsyncDecodeResult::Ready {
                             key: job.key,
                             color_image: ColorImage::from_rgba_unmultiplied(
@@ -832,6 +1150,7 @@ impl AsyncImageDecoder {
                             options: job.options,
                             is_full_wallpaper: true,
                             full_gen: job.full_gen,
+                            edge_bg_color: Some(edge_color),
                         }
                     } else {
                         AsyncDecodeResult::Failed {
@@ -861,6 +1180,7 @@ impl AsyncImageDecoder {
 pub struct TextureLruCache {
     inner: LruBudgetCache<TextureHandle>,
     failed_keys: HashMap<String, u64>,
+    edge_colors: HashMap<String, Color32>,
     grain_loaded: bool,
     cached_atlas_meta: Option<(String, Arc<SpriteAtlasMetadata>)>,
     async_decoder: Option<AsyncImageDecoder>,
@@ -886,6 +1206,7 @@ impl TextureLruCache {
         Self {
             inner: LruBudgetCache::with_budget_bytes(max_bytes),
             failed_keys: HashMap::new(),
+            edge_colors: HashMap::new(),
             grain_loaded: false,
             cached_atlas_meta: None,
             async_decoder: None,
@@ -920,7 +1241,8 @@ impl TextureLruCache {
         }
 
         let mut uploaded = 0usize;
-        let mut ready_batch: Vec<(String, ColorImage, TextureOptions, bool, u64)> = Vec::new();
+        let mut ready_batch: Vec<(String, ColorImage, TextureOptions, bool, u64, Option<Color32>)> =
+            Vec::new();
         let mut failed_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut skipped_batch: Vec<(String, bool, u64)> = Vec::new();
         let mut hit_frame_cap = false;
@@ -933,8 +1255,16 @@ impl TextureLruCache {
                     options,
                     is_full_wallpaper,
                     full_gen,
+                    edge_bg_color,
                 } => {
-                    ready_batch.push((key, color_image, options, is_full_wallpaper, full_gen));
+                    ready_batch.push((
+                        key,
+                        color_image,
+                        options,
+                        is_full_wallpaper,
+                        full_gen,
+                        edge_bg_color,
+                    ));
                     if ready_batch.len() >= ASYNC_TEX_MAX_UPLOADS_PER_FRAME {
                         hit_frame_cap = true;
                         break;
@@ -979,7 +1309,7 @@ impl TextureLruCache {
             }
         }
 
-        for (key, color_image, options, is_full, full_gen) in ready_batch {
+        for (key, color_image, options, is_full, full_gen, edge_bg_color) in ready_batch {
             if is_full {
                 if self.inflight_full_gen.get(&key) == Some(&full_gen) {
                     self.inflight_full_gen.remove(&key);
@@ -989,6 +1319,9 @@ impl TextureLruCache {
             }
             let handle = ctx.load_texture(&key, color_image, options);
             self.insert(key.clone(), handle);
+            if let Some(ec) = edge_bg_color {
+                self.edge_colors.insert(key.clone(), ec);
+            }
             if is_full {
                 self.last_ready_p3r_full_key = Some(key);
             }
@@ -1253,6 +1586,7 @@ impl TextureLruCache {
     pub fn clear(&mut self) {
         self.inner.clear();
         self.failed_keys.clear();
+        self.edge_colors.clear();
         self.grain_loaded = false;
         self.cached_atlas_meta = None;
         self.inflight_thumbs.clear();
@@ -1264,21 +1598,29 @@ impl TextureLruCache {
         }
     }
 
-    /// 全异步后台解码加载 P3R 4K 壁纸进 LRU 纹理缓存（0ms 阻塞 UI 主线程）：
+    /// 全异步后台解码加载 P3R 4K 壁纸并返回完整可视化元数据（含自动采样的边缘纯色 `edge_bg_color` 与实际竖图标记）：
     /// - 命中缓存 → O(1) 立即返回；
-    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 2560px，且连点切换时秒跳过过期旧任务）；
-    /// - 解码期间自动返回上一张已就绪壁纸 `last_ready_p3r_full` 无缝托底，杜绝黑闪！
-    pub fn load_p3r_wallpaper_full(
+    /// - 未命中 → 向专用全图解码线程提交（自动缩放到最长边 <= 2560px，负空间竖图同步执行 3.2%/2.0% 平滑羽化与边缘中位采样）；
+    /// - 解码期间自动返回上一张已就绪壁纸及其自身对应的 `edge_bg_color / is_portrait` 无缝托底，杜绝黑闪与横竖错配！
+    pub fn load_p3r_wallpaper_full_with_meta(
         &mut self,
         ctx: &Context,
         entry: &P3rWallpaperEntry,
-    ) -> Option<(TextureId, [usize; 2])> {
+    ) -> Option<P3rWallpaperVisual> {
         let key = format!("p3r_wp_full_{}", entry.slug);
         if let Some(h) = self.inner.get(&key) {
-            let res = (h.id(), h.size());
+            let tex_id = h.id();
+            let size = h.size();
+            let edge_bg_color = self.edge_colors.get(&key).copied();
+            let is_portrait = entry.style == P3rWallpaperStyle::Portrait || size[1] > size[0];
             self.last_ready_p3r_full_key = Some(key.clone());
             self.latest_full_request_key = Some(key);
-            return Some(res);
+            return Some(P3rWallpaperVisual {
+                tex_id,
+                size,
+                edge_bg_color,
+                is_portrait,
+            });
         }
         if !self.failed_keys.contains_key(&key) {
             let already_latest_inflight = self.latest_full_request_key.as_deref()
@@ -1293,6 +1635,7 @@ impl TextureLruCache {
                     max_edge: P3R_FULL_WALLPAPER_MAX_EDGE_PX,
                     options: TextureOptions::LINEAR,
                     full_gen: gen,
+                    feather_negative_space: entry.style == P3rWallpaperStyle::Portrait,
                 };
                 if dec.full_tx.send(job).is_ok() {
                     self.inflight_full_gen.insert(key.clone(), gen);
@@ -1300,13 +1643,29 @@ impl TextureLruCache {
                 }
             }
         }
-        // 无缝过渡防黑闪：目标壁纸后台解码期间返回上一张已就绪壁纸托底
+        // 无缝过渡防黑闪：返回上一张已就绪壁纸及其真实对应的尺寸/边缘色/竖图属性托底
         if let Some(prev_key) = self.last_ready_p3r_full_key.clone() {
             if let Some(h) = self.inner.get(&prev_key) {
-                return Some((h.id(), h.size()));
+                let size = h.size();
+                return Some(P3rWallpaperVisual {
+                    tex_id: h.id(),
+                    size,
+                    edge_bg_color: self.edge_colors.get(&prev_key).copied(),
+                    is_portrait: size[1] > size[0],
+                });
             }
         }
         None
+    }
+
+    /// 全异步后台解码加载 P3R 4K 壁纸进 LRU 纹理缓存（向后兼容接口，委托至 `load_p3r_wallpaper_full_with_meta`）。
+    pub fn load_p3r_wallpaper_full(
+        &mut self,
+        ctx: &Context,
+        entry: &P3rWallpaperEntry,
+    ) -> Option<(TextureId, [usize; 2])> {
+        self.load_p3r_wallpaper_full_with_meta(ctx, entry)
+            .map(|v| (v.tex_id, v.size))
     }
 
     /// 全异步后台解码并缩放 P3R 壁纸缩略图进 LRU 纹理缓存（0ms 阻塞 UI 主线程，打开 18 张画廊丝滑 60fps）。
@@ -1331,6 +1690,7 @@ impl TextureLruCache {
             max_edge: clamped_edge,
             options: TextureOptions::LINEAR,
             full_gen: 0,
+            feather_negative_space: false,
         };
         if dec.thumb_tx.send(job).is_ok() {
             self.inflight_thumbs.insert(key);
@@ -2938,6 +3298,115 @@ mod tests {
             .expect("全图 B 就绪后立即返回");
         assert_ne!(id_a, id_b);
 
+        // 3. 验证全图元数据返回精确边缘采样 RGB 与竖图标记，且切回 A 时零错配
+        let vis_a = cache
+            .load_p3r_wallpaper_full_with_meta(&ctx, &entry_a)
+            .expect("全图 A 元数据应命中缓存");
+        assert!(vis_a.is_portrait);
+        assert_eq!(vis_a.edge_bg_color, Some(Color32::from_rgb(24, 180, 255)));
+
+        let vis_b = cache
+            .load_p3r_wallpaper_full_with_meta(&ctx, &entry_b)
+            .expect("全图 B 元数据应命中缓存");
+        assert!(!vis_b.is_portrait);
+        assert_eq!(vis_b.edge_bg_color, Some(Color32::from_rgb(255, 64, 96)));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negative_space_edge_median_sampling_and_feathering() {
+        // 构造 DeepSeek 钴蓝纯底 + 中间人物色块 + 极少数角落噪点，检验中位采样精准无偏移
+        let mut img = image::RgbaImage::from_pixel(300, 450, image::Rgba([10, 62, 184, 255]));
+        for y in 80..420 {
+            for x in 60..240 {
+                img.put_pixel(x, y, image::Rgba([250, 250, 255, 255]));
+            }
+        }
+        // 在边界注入少量孤立噪点，验证中位数稳健抗干扰
+        img.put_pixel(2, 50, image::Rgba([255, 0, 0, 255]));
+        img.put_pixel(297, 100, image::Rgba([0, 255, 0, 255]));
+
+        let sampled = sample_edge_median_rgb(&img);
+        assert_eq!(sampled, Color32::from_rgb(10, 62, 184));
+
+        // 验证左右 3.2% + 顶边 2.0% 平滑羽化：最外像素完全透明、中心保持 255、底边中间保持 255
+        feather_portrait_edges_rgba(
+            &mut img,
+            P3R_NEGATIVE_SPACE_FEATHER_LR,
+            P3R_NEGATIVE_SPACE_FEATHER_TOP,
+        );
+        assert_eq!(img.get_pixel(0, 225)[3], 0, "左边缘首列必须完全羽化到 0");
+        assert_eq!(img.get_pixel(299, 225)[3], 0, "右边缘末列必须完全羽化到 0");
+        assert_eq!(img.get_pixel(150, 0)[3], 0, "顶边缘首行必须完全羽化到 0");
+        assert_eq!(img.get_pixel(150, 225)[3], 255, "画面中心必须保持 100% 不透明");
+        assert_eq!(
+            img.get_pixel(150, 449)[3],
+            255,
+            "底边中间必须保持 255 贴底不裁断裙摆"
+        );
+        // 左右羽化梯度必须单调上升
+        let a_edge = img.get_pixel(2, 225)[3];
+        let a_mid = img.get_pixel(5, 225)[3];
+        let a_inner = img.get_pixel(12, 225)[3];
+        assert!(a_edge < a_mid && a_mid < a_inner && a_inner == 255);
+    }
+
+    #[test]
+    fn negative_space_contain_rect_and_stage_actor_avoidance() {
+        let portrait_sz = [2160usize, 3240usize];
+        let screen_1080p = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+
+        // 1. 禅意全屏：居中 97% 高度，完整 2:3 比例，顶部留呼吸、底部贴齐
+        let zen = compute_negative_space_portrait_rect(
+            screen_1080p,
+            portrait_sz,
+            NegativeSpaceScene::ZenWallpaper,
+        );
+        assert!((zen.height() - 1080.0 * 0.97).abs() < 1.0);
+        assert!((zen.width() / zen.height() - (2.0 / 3.0)).abs() < 0.005);
+        assert!((zen.center().x - 960.0).abs() < 1.0);
+        assert!((zen.bottom() - 1080.0).abs() < 0.5);
+        assert!(zen.top() > 20.0, "顶部必须保留呼吸空间");
+
+        // 2. 常规工作台/对话页：96% 高度，略偏右贴合主工作区
+        let ws = compute_negative_space_portrait_rect(
+            screen_1080p,
+            portrait_sz,
+            NegativeSpaceScene::Workspace,
+        );
+        assert!((ws.height() - 1080.0 * 0.96).abs() < 1.0);
+        assert!(ws.center().x > 960.0 && ws.center().x < 1060.0);
+        assert!((ws.bottom() - 1080.0).abs() < 0.5);
+
+        // 3. 灵境页防撞脸避让：必须落在左侧星轨卡片(x=526)与右侧活体中心(x=1373)之间的黄金净空走廊！
+        let st = compute_negative_space_portrait_rect(
+            screen_1080p,
+            portrait_sz,
+            NegativeSpaceScene::StageWithActor,
+        );
+        let left_deck_right = 28.0 + 498.0;
+        let right_actor_center = 1920.0 * 0.715;
+        assert!((st.height() - 1080.0 * 0.91).abs() < 1.0);
+        assert!(
+            st.center().x > left_deck_right + 250.0,
+            "灵境背景人物中心必须在左侧卡片之外"
+        );
+        assert!(
+            right_actor_center - st.center().x > 420.0,
+            "灵境背景人物中心必须与右侧前景活体拉开 >= 420px 防撞脸间距，实际 {:.1}px",
+            right_actor_center - st.center().x
+        );
+        assert!(st.left() >= 0.0 && st.right() <= 1920.0);
+
+        // 4. 窄屏 (< 860px) 安全居中且绝不溢出视口
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, 520.0));
+        let st_narrow = compute_negative_space_portrait_rect(
+            narrow,
+            portrait_sz,
+            NegativeSpaceScene::StageWithActor,
+        );
+        assert!((st_narrow.center().x - 380.0).abs() < 1.0);
+        assert!(st_narrow.left() >= 0.0 && st_narrow.right() <= 760.0);
     }
 }

@@ -101,9 +101,9 @@ test('正常包不产生"入口缺失"告警', () => {
 
 /* ── 管道顺序 ── */
 
-test('默认管道：cordis → legacy → npm', () => {
+test('默认管道：cordis → entrypoint → legacy → npm', () => {
   const pipe = createAdapterPipeline(createDefaultAdapters());
-  assert.deepStrictEqual(pipe.list(), ['adapter-cordis', 'adapter-legacy', 'adapter-npm']);
+  assert.deepStrictEqual(pipe.list(), ['adapter-cordis', 'adapter-entrypoint', 'adapter-legacy', 'adapter-npm']);
   assert.strictEqual(pipe.resolve({ dir: FIXTURE_DIR }).id, NPM_ADAPTER_ID);
 });
 

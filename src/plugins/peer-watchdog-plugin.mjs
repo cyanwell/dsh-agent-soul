@@ -1144,9 +1144,13 @@ export function createPeerWatchdogPlugin({
     version: '1.0.0',
     description: '独立监控对端 DSH 及自定义对端节点：3 级自愈状态机 + 指数退避熔断拉回 + 只读救援提案 + 原子版本回滚',
     category: 'resilience',
+    ns: 'standard',
+    spc: '1.0',
+    isolation: 'worker',
     enabled: true,
     capabilities: ['tool', 'route', 'service', 'timer'],
     requires: [],
+    optional: [],
     meta: {
       hostMutationPolicy: HOST_MUTATION_POLICY,
       routes: ['/api/p/watchdog/status', '/api/p/watchdog/probe', '/api/p/watchdog/heal'],

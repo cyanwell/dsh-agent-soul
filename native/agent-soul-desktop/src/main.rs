@@ -20,6 +20,7 @@ mod notify;
 mod panels;
 mod self_check;
 mod settings_panel;
+mod setup_wizard;
 mod soul_gfx;
 mod soulrig_stage;
 mod stage;
@@ -48,18 +49,19 @@ use egui::{
     Margin, Modifiers, Order, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
     Vec2, ViewportBuilder, ViewportCommand, ViewportId, WindowLevel,
 };
-use events_panel::{render_events_panel, EventsPanelState};
+use events_panel::{render_events_panel, EventsPanelState, EventsSubTab};
 use galaxy::GalaxyDimension;
 use github_feedback_ui::{
     render_github_feedback_modal, GithubFeedbackAction, GithubFeedbackState,
 };
 use lifecycle::{
     load_close_window_behavior, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
-    load_skipped_update_version, load_workspace_layout_pref, resolve_desktop_prefs_dir,
-    save_close_window_behavior, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
-    save_skipped_update_version, save_workspace_layout_pref, spawn_relaunch_self,
-    CloseWindowBehavior, CoreLifecycle, CoreOwnership, GlobalHotkeyService, SingleInstanceGuard,
-    SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
+    load_setup_wizard_completed, load_skipped_update_version, load_workspace_layout_pref,
+    resolve_desktop_prefs_dir, save_close_window_behavior, save_desktop_theme_overrides_in_dir,
+    save_desktop_theme_pref, save_setup_wizard_completed, save_skipped_update_version,
+    save_workspace_layout_pref, spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle,
+    CoreOwnership, GlobalHotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
+    SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
 };
 use live2d::{
     render_live2d_stage_full, render_live2d_stage_v24, Live2DAction, Live2DState,
@@ -78,6 +80,10 @@ use panels::{
 use settings_panel::{
     render_settings_panel_with_theme_center, render_setup_wizard_overlay, SettingsPanelState,
     SettingsSubTab,
+};
+use setup_wizard::{
+    build_wizard_config_patch, build_wizard_setup_save_payload, render_setup_wizard_modal,
+    should_auto_open_setup_wizard, SetupWizardAction, SetupWizardState, SetupWizardStep,
 };
 use soulrig_stage::{
     ambient_light_for_palette, find_motion_spec, FloatingRigGlSlot, SoulRigStageController,
@@ -126,6 +132,7 @@ pub(crate) const CHROME_UI_LABELS: &[&str] = &[
     "设置",
     "主题中心",
     "指令板 Ctrl+K",
+    "新手向导",
     "微内核插件工坊",
     "Harness · 双核自愈 & MCP Hub",
     "跨平台联邦星图 & 自愈直投",
@@ -844,6 +851,9 @@ struct AgentSoulApp {
 
     // 首启与形象同步一次性标志（防重复弹出或重复刷新）
     setup_wizard_auto_prompted: bool,
+    setup_wizard_completed_pref: Option<bool>,
+    latest_setup_status: Option<models::SetupStatusResponse>,
+    setup_wizard: SetupWizardState,
     initial_avatar_synced: bool,
     avatar_custom_active: bool,
 
@@ -961,6 +971,8 @@ impl AgentSoulApp {
         let initial_online = matches!(lifecycle.ownership, CoreOwnership::AttachedExisting);
         let close_behavior = load_close_window_behavior(&prefs_dir);
         let skipped_update_version = load_skipped_update_version(&prefs_dir);
+        let setup_wizard_completed_pref = load_setup_wizard_completed(&prefs_dir);
+        let setup_wizard = SetupWizardState::new(saved_theme);
         Self {
             cfg,
             prefs_dir,
@@ -1012,6 +1024,9 @@ impl AgentSoulApp {
             elapsed: 0.0,
             last_poll: Instant::now(),
             setup_wizard_auto_prompted: false,
+            setup_wizard_completed_pref,
+            latest_setup_status: None,
+            setup_wizard,
             initial_avatar_synced: false,
             avatar_custom_active: false,
             update_ui: UpdateUiState::new(skipped_update_version),
@@ -1741,6 +1756,149 @@ impl AgentSoulApp {
         self.palette_state.open_launcher();
     }
 
+    /// 打开 AgentSoul 本体 5 步丝滑新手引导向导并刷新宿主/模型/索引实时状态。
+    fn open_setup_wizard(&mut self) {
+        if !self.setup_wizard.open {
+            soul_gfx::bump_modal_rack_focus_epoch();
+        }
+        self.settings.wizard_open = false;
+        self.setup_wizard
+            .open_at(SetupWizardStep::Theme, active_theme());
+        self.api.fetch_setup_status();
+        self.api.fetch_harnesses();
+        self.api.fetch_index_status();
+        self.api.fetch_autonomy();
+    }
+
+    /// 零打扰首次自动弹出判定：仅当本地偏好未完成、Core 已在线、且尚未配置可用模型 Key 时自动温和弹出。
+    fn maybe_auto_open_setup_wizard(&mut self) {
+        let Some(st) = self.latest_setup_status.as_ref() else {
+            return;
+        };
+        if should_auto_open_setup_wizard(
+            self.setup_wizard_completed_pref,
+            self.online,
+            st,
+            self.setup_wizard_auto_prompted,
+        ) {
+            self.setup_wizard_auto_prompted = true;
+            self.open_setup_wizard();
+        }
+    }
+
+    /// 处理 AgentSoul 本体 5 步新手向导回传的高层动作。
+    fn handle_setup_wizard_action(&mut self, ctx: &egui::Context, action: SetupWizardAction) {
+        match action {
+            SetupWizardAction::ApplyTheme(target) => {
+                self.apply_and_persist_theme(ctx, target);
+            }
+            SetupWizardAction::SaveAndProbeModel {
+                provider,
+                protocol,
+                base_url,
+                model,
+                api_key,
+                keyless,
+            } => {
+                let patch = build_wizard_config_patch(
+                    &provider, &protocol, &base_url, &model, &api_key, keyless,
+                );
+                let setup_payload = build_wizard_setup_save_payload(
+                    &provider, &protocol, &base_url, &model, &api_key, keyless,
+                );
+                if patch.as_object().is_some_and(|m| !m.is_empty()) {
+                    self.api.save_config(patch);
+                }
+                self.api.save_setup(setup_payload);
+                self.api.probe_models(base_url, api_key, protocol, provider);
+            }
+            SetupWizardAction::SelectProbedModel {
+                provider,
+                protocol,
+                base_url,
+                model,
+                keyless,
+            } => {
+                let patch =
+                    build_wizard_config_patch(&provider, &protocol, &base_url, &model, "", keyless);
+                if patch.as_object().is_some_and(|m| !m.is_empty()) {
+                    self.api.save_config(patch);
+                }
+                let setup_payload = build_wizard_setup_save_payload(
+                    &provider, &protocol, &base_url, &model, "", keyless,
+                );
+                self.api.save_setup(setup_payload);
+                self.show_toast(format!("已切换默认模型为 {model}"), true);
+            }
+            SetupWizardAction::RefreshHostsAndIndex => {
+                self.api.fetch_harnesses();
+                self.api.fetch_index_status();
+                self.api.fetch_setup_status();
+            }
+            SetupWizardAction::TriggerIndexSync => {
+                self.api.trigger_index_sync();
+                self.show_toast("已触发 ECHO 记忆索引建立与同步", true);
+            }
+            SetupWizardAction::ToggleAutonomy(enabled) => {
+                self.api
+                    .save_config(serde_json::json!({ "autonomy.enabled": enabled }));
+                self.show_toast(
+                    if enabled {
+                        "已开启自主思考 (Autonomy)"
+                    } else {
+                        "已关闭自主思考（保持安静不打扰）"
+                    },
+                    true,
+                );
+            }
+            SetupWizardAction::JumpToAurabotWizard => {
+                self.setup_wizard.close();
+                self.events.sub_tab = EventsSubTab::AurabotPanel;
+                self.events.ensure_loaded(&self.api);
+                self.events.aurabot_studio.open_wizard(0);
+                self.switch_to_tab(WorkspaceTab::Events);
+                self.show_toast("已为你直达 AuraBot 4 步 QQ 机器人新手向导", true);
+            }
+            SetupWizardAction::FinishOnly => {
+                self.setup_wizard.close();
+                self.setup_wizard_completed_pref = Some(true);
+                let _ = save_setup_wizard_completed(&self.prefs_dir, true);
+                self.api.complete_setup(None);
+                self.switch_to_tab(WorkspaceTab::Chat);
+                self.show_toast("新手引导已完成，欢迎开始使用 AgentSoul", true);
+            }
+            SetupWizardAction::FinishAndSendPrompt(prompt) => {
+                let model_ready = self.setup_wizard.is_model_ready();
+                self.setup_wizard.close();
+                self.setup_wizard_completed_pref = Some(true);
+                let _ = save_setup_wizard_completed(&self.prefs_dir, true);
+                self.api.complete_setup(None);
+                self.switch_to_tab(WorkspaceTab::Chat);
+                if model_ready && self.online {
+                    self.chat.quick_send_companion(&self.api, prompt);
+                    self.live2d_state.set_action(Live2DAction::Think);
+                    self.show_toast("已为你发起第一句体验对话", true);
+                } else {
+                    self.show_toast(
+                        "已进入对话页；完成大模型配置后即可立刻发起对话",
+                        true,
+                    );
+                }
+            }
+            SetupWizardAction::DismissLater {
+                remember_dont_auto_open,
+            } => {
+                self.setup_wizard.close();
+                if remember_dont_auto_open {
+                    self.setup_wizard_completed_pref = Some(true);
+                    let _ = save_setup_wizard_completed(&self.prefs_dir, true);
+                    self.show_toast("已记住不再自动弹出，随时可从底栏「新手向导」重新打开", true);
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn toggle_floating_companion(&mut self, ctx: &egui::Context) {
         self.floating_companion_open = !self.floating_companion_open;
         if self.floating_companion_open {
@@ -1851,6 +2009,7 @@ impl AgentSoulApp {
         // v2.5 全局页面刷新：F5 / Ctrl+R（排除模态弹窗与指令板打开期间）
         if !self.palette_state.open
             && !self.settings.wizard_open
+            && !self.setup_wizard.open
             && !self.close_prompt_open
             && !self.update_ui.modal_open
         {
@@ -1868,6 +2027,7 @@ impl AgentSoulApp {
         if ctx.wants_keyboard_input()
             || self.palette_state.open
             || self.settings.wizard_open
+            || self.setup_wizard.open
             || self.close_prompt_open
             || self.update_ui.modal_open
         {
@@ -2741,6 +2901,13 @@ impl AgentSoulApp {
                             if self.tab != WorkspaceTab::Chat {
                                 self.api.fetch_sessions();
                             }
+                            if !self.setup_wizard_auto_prompted {
+                                if self.latest_setup_status.is_some() {
+                                    self.maybe_auto_open_setup_wizard();
+                                } else {
+                                    self.api.fetch_setup_status();
+                                }
+                            }
                             self.show_toast(reconnect_toast_text(cold_start), true);
                             ctx.request_repaint();
                         }
@@ -3093,15 +3260,12 @@ impl AgentSoulApp {
             if let Some((msg, ok)) = self.panels.apply_ext_event(&ev) {
                 self.show_toast(msg, ok);
             }
+            self.setup_wizard.apply_ext_event(&ev);
 
             match ev {
                 ApiExtEvent::SetupStatus(Ok(st)) => {
-                    if !st.completed && !self.setup_wizard_auto_prompted {
-                        self.setup_wizard_auto_prompted = true;
-                        self.settings.wizard_open = true;
-                        self.api.fetch_llm_providers();
-                        self.api.fetch_llm_models(None);
-                    }
+                    self.latest_setup_status = Some(st);
+                    self.maybe_auto_open_setup_wizard();
                 }
                 ApiExtEvent::Avatars(Ok(resp)) => {
                     self.live2d_state.apply_avatars_list(&resp);
@@ -5179,6 +5343,7 @@ impl AgentSoulApp {
 
         let mut open_web_clicked = false;
         let mut open_lingxi_clicked = false;
+        let mut open_setup_wizard_clicked = false;
         let mut open_feedback_clicked = false;
         let mut update_pill_clicked: Option<UpdatePillClick> = None;
         let global_hk = self.hotkey_service.is_registered();
@@ -5342,6 +5507,19 @@ impl AgentSoulApp {
                     {
                         open_lingxi_clicked = true;
                     }
+                    render_micro_dot(ui);
+                    if render_bottom_link_pill(
+                        ui,
+                        IconKind::Sparkles,
+                        "新手向导",
+                        tp.accent_highlight,
+                        self.elapsed,
+                    )
+                    .on_hover_text("随时打开 AgentSoul 5 步新手向导（换肤、配大模型、建记忆索引与 QQ 联动）")
+                    .clicked()
+                    {
+                        open_setup_wizard_clicked = true;
+                    }
 
                     let parallel_tools = self
                         .chat
@@ -5445,6 +5623,9 @@ impl AgentSoulApp {
         }
         if open_lingxi_clicked {
             self.open_lingxi_launcher();
+        }
+        if open_setup_wizard_clicked {
+            self.open_setup_wizard();
         }
         if open_feedback_clicked {
             if !self.github_feedback.open {
@@ -8438,12 +8619,12 @@ impl eframe::App for AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
                 let overrides = active_theme_overrides();
-                let (theme_bg_src, p3r_bg_is_portrait) = if matches!(
+                let (theme_bg_src, p3r_bg_visual) = if matches!(
                     cur_theme,
                     ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
                 ) {
                     // HORIZON 系列严禁叠加任何古风/回退照片底图，仅渲染纯正宇宙径向渐变 + V8 真黑洞引力奇点
-                    (None, false)
+                    (None, None)
                 } else if cur_theme == ThemeId::P3rReload {
                     let p3r_entry = overrides
                         .p3r_wallpaper_slug
@@ -8457,12 +8638,11 @@ impl eframe::App for AgentSoulApp {
                         })
                         .or_else(|| self.p3r_wallpapers.default_allout_or_first())
                         .cloned();
-                    let is_portrait = p3r_entry
-                        .as_ref()
-                        .is_some_and(|e| e.style == ui_assets::P3rWallpaperStyle::Portrait);
-                    let src = p3r_entry
-                        .as_ref()
-                        .and_then(|e| self.v22_tex_cache.load_p3r_wallpaper_full(ctx, e))
+                    let p3r_vis = p3r_entry.as_ref().and_then(|e| {
+                        self.v22_tex_cache.load_p3r_wallpaper_full_with_meta(ctx, e)
+                    });
+                    let src = p3r_vis
+                        .map(|v| (v.tex_id, v.size))
                         .or_else(|| {
                             self.live2d_bank
                                 .backdrop_for_theme(cur_theme)
@@ -8472,7 +8652,7 @@ impl eframe::App for AgentSoulApp {
                             self.v22_tex_cache
                                 .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
                         });
-                    (src, is_portrait)
+                    (src, p3r_vis)
                 } else {
                     let src = self
                         .live2d_bank
@@ -8482,8 +8662,9 @@ impl eframe::App for AgentSoulApp {
                             self.v22_tex_cache
                                 .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
                         });
-                    (src, false)
+                    (src, None)
                 };
+                let p3r_bg_is_portrait = p3r_bg_visual.is_some_and(|v| v.is_portrait);
                 let xfade_prev_bg_src = if self.theme_xfade.active
                     && self.theme_xfade.from_theme != cur_theme
                 {
@@ -8561,12 +8742,27 @@ impl eframe::App for AgentSoulApp {
                         _ => {
                             wp_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.bg_void);
                             if let Some((bg_id, bg_sz)) = theme_bg_src {
-                                let uv = ui_assets::compute_backdrop_cover_uv(
-                                    screen_rect,
-                                    bg_sz,
-                                    p3r_bg_is_portrait,
-                                );
-                                wp_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
+                                if p3r_bg_is_portrait || bg_sz[1] > bg_sz[0] {
+                                    let edge_col = p3r_bg_visual
+                                        .and_then(|v| v.edge_bg_color)
+                                        .unwrap_or(tp.bg_void);
+                                    ui_assets::paint_negative_space_wallpaper(
+                                        &wp_painter,
+                                        screen_rect,
+                                        bg_id,
+                                        bg_sz,
+                                        edge_col,
+                                        ui_assets::NegativeSpaceScene::ZenWallpaper,
+                                        1.0,
+                                    );
+                                } else {
+                                    let uv = ui_assets::compute_backdrop_cover_uv(
+                                        screen_rect,
+                                        bg_sz,
+                                        false,
+                                    );
+                                    wp_painter.image(bg_id, screen_rect, uv, Color32::WHITE);
+                                }
                             } else {
                                 crate::ui_kit::paint_ambient_panel_backdrop(
                                     &wp_painter,
@@ -8718,27 +8914,53 @@ impl eframe::App for AgentSoulApp {
                                     }
                                 }
                                 if let Some((bg_id, bg_sz)) = effective_bg_src {
-                                    let uv = ui_assets::compute_backdrop_cover_uv(
-                                        screen_rect,
-                                        bg_sz,
-                                        p3r_bg_is_portrait,
-                                    );
-                                    let img_a = (255.0 * bg_opacity * xfade_t)
-                                        .round()
-                                        .clamp(0.0, 255.0) as u8;
-                                    bg_painter.image(
-                                        bg_id,
-                                        screen_rect,
-                                        uv,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
-                                    );
+                                    if p3r_bg_is_portrait || bg_sz[1] > bg_sz[0] {
+                                        let edge_col = p3r_bg_visual
+                                            .and_then(|v| v.edge_bg_color)
+                                            .unwrap_or(tp.bg_void);
+                                        ui_assets::paint_negative_space_wallpaper(
+                                            &bg_painter,
+                                            screen_rect,
+                                            bg_id,
+                                            bg_sz,
+                                            edge_col,
+                                            ui_assets::NegativeSpaceScene::Workspace,
+                                            bg_opacity * xfade_t,
+                                        );
+                                    } else {
+                                        let uv = ui_assets::compute_backdrop_cover_uv(
+                                            screen_rect,
+                                            bg_sz,
+                                            false,
+                                        );
+                                        let img_a = (255.0 * bg_opacity * xfade_t)
+                                            .round()
+                                            .clamp(0.0, 255.0)
+                                            as u8;
+                                        bg_painter.image(
+                                            bg_id,
+                                            screen_rect,
+                                            uv,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                        );
+                                    }
                                 }
                                 let base_veil = match cur_theme {
                                     ThemeId::SpatialAstralStudy => 128.0_f32,
                                     ThemeId::GeminiStarcat => 126.0_f32,
                                     ThemeId::GoldenDuskStudy => 136.0_f32,
                                     ThemeId::AbyssalBiolume => 142.0_f32,
-                                    ThemeId::P3rReload => 68.0_f32,
+                                    ThemeId::P3rReload => {
+                                        if p3r_bg_is_portrait {
+                                            let edge_col = p3r_bg_visual
+                                                .and_then(|v| v.edge_bg_color)
+                                                .unwrap_or(tp.bg_void);
+                                            let lum = ui_assets::relative_luminance_srgb(edge_col);
+                                            (62.0 + lum * 92.0).clamp(62.0, 154.0)
+                                        } else {
+                                            68.0_f32
+                                        }
+                                    }
                                     _ => 148.0_f32,
                                 };
                                 // 提案 A 共享背景暗纱平滑插值：Stage(22) <---> Chat(base_veil)
@@ -8970,7 +9192,16 @@ impl eframe::App for AgentSoulApp {
                             frame_id,
                             &telem,
                             if cur_theme == ThemeId::P3rReload {
-                                theme_bg_src
+                                p3r_bg_visual.or_else(|| {
+                                    theme_bg_src.map(|(tex_id, size)| {
+                                        ui_assets::P3rWallpaperVisual {
+                                            tex_id,
+                                            size,
+                                            edge_bg_color: None,
+                                            is_portrait: size[1] > size[0],
+                                        }
+                                    })
+                                })
                             } else {
                                 None
                             },
@@ -9307,14 +9538,31 @@ impl eframe::App for AgentSoulApp {
         // ── 全局 Ctrl+K / Alt+Space 灵犀指令板 (Command Palette，内部 ModalPop 自控进退场) ──
         self.render_lingxi_launcher_overlay(ctx);
 
-        // ── 首启 3 步无脑引导暗玻璃模态覆盖层（内部 ModalPop 自控进退场） ──
-        render_setup_wizard_overlay(
-            ctx,
-            &self.api,
-            &mut self.settings,
-            self.harnesses.as_ref(),
-            self.elapsed,
-        );
+        // ── 首启 3 步无脑引导暗玻璃模态覆盖层（仅保留设置页手动入口兼容） ──
+        if !self.setup_wizard.open {
+            render_setup_wizard_overlay(
+                ctx,
+                &self.api,
+                &mut self.settings,
+                self.harnesses.as_ref(),
+                self.elapsed,
+            );
+        }
+
+        // ── AgentSoul 本体 5 步丝滑新手引导向导（含主题 / 模型 / 建索引 / AuraBot QQ 直达 / 首句体验） ──
+        if !wallpaper_zen {
+            if self.setup_wizard.should_poll_index_status() {
+                self.api.fetch_index_status();
+            }
+            if let Some(wiz_act) = render_setup_wizard_modal(
+                ctx,
+                &mut self.setup_wizard,
+                self.harnesses.as_ref(),
+                self.elapsed,
+            ) {
+                self.handle_setup_wizard_action(ctx, wiz_act);
+            }
+        }
 
         // ── 独立无边框透明置顶悬浮桌宠视口（与主工作台无缝共存） ───────────
         self.render_floating_companion_viewport(ctx, dt, stage_evaluated_this_frame);

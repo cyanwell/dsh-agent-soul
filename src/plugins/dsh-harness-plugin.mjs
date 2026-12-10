@@ -923,11 +923,21 @@ export function createDshHarnessPlugin({
     id: DSH_PLUGIN_ID,
     name: 'DSH 外置执行插件',
     version: '1.0.0',
+    description: '将 DSH 倒反为可热插拔外置执行插件：在线经 Bridge 调会话/派发/只读上下文，离线平滑进入 standby',
     category: 'harness',
+    ns: 'standard',
+    spc: '1.0',
+    isolation: 'worker',
+    enabled: true,
+    capabilities: ['tool', 'route'],
+    requires: [],
+    optional: [],
+    meta: {
+      /** 供测试与主机快速读取当前插件状态快照 */
+      statusView: buildStatusView,
+    },
     activate,
     deactivate,
-    /** 供测试与主机快速读取当前插件状态快照 */
-    status: buildStatusView,
   };
 }
 

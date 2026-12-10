@@ -73,7 +73,7 @@ const STUDIO_CSS = `
   color: var(--text-primary); background: var(--bg-active);
   border-color: var(--border-glow); font-weight: 600;
 }
-.ab-nav-sub { font-size: 10.5px; color: var(--text-muted); font-weight: 400; display: block; margin-top: 2px; }
+.ab-nav-sub { font-size: 11px; color: var(--text-muted); font-weight: 400; display: block; margin-top: 2px; }
 
 .ab-content { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .ab-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 10px; }
@@ -112,22 +112,81 @@ const STUDIO_CSS = `
   border: 1px solid var(--status-warn-border);
   box-shadow: var(--shadow-elevated);
 }
+.ab-nav-section-title {
+  padding: 4px 10px 2px; font-size: 11px; font-weight: 600;
+  color: var(--text-muted); letter-spacing: 0.04em; text-transform: uppercase;
+}
+.ab-nav-divider { height: 1px; background: var(--border-subtle); margin: 6px 4px; }
+.ab-nav-collapse-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  width: 100%; padding: 8px 10px; border-radius: 9px;
+  border: 1px dashed var(--border-default); background: var(--bg-elevated);
+  color: var(--text-secondary); font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.ab-nav-collapse-btn:hover { color: var(--text-primary); border-color: var(--border-glow); }
+.ab-wiz-steps {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 10px;
+}
+.ab-wiz-step {
+  padding: 9px 11px; border-radius: 10px; text-align: left; cursor: pointer;
+  border: 1px solid var(--border-subtle); background: var(--bg-elevated);
+  color: var(--text-secondary); font-size: 12px; font-weight: 500;
+}
+.ab-wiz-step.active {
+  border-color: var(--border-glow); background: var(--bg-active);
+  color: var(--text-primary); font-weight: 600;
+}
+.ab-wiz-step.done { border-color: var(--status-ok-border); color: var(--status-ok); }
+.ab-guide-banner {
+  padding: 13px 15px; border-radius: var(--radius-md);
+  background: var(--status-warn-bg); border: 1px solid var(--status-warn-border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.ab-welcome-card {
+  padding: 16px 18px; border-radius: var(--radius-lg);
+  background: radial-gradient(480px 160px at 4% 0%, var(--card-spotlight), transparent 70%), var(--bg-surface-strong);
+  border: 1px solid var(--border-glow);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.ab-choice-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.ab-choice-card {
+  padding: 12px 14px; border-radius: 10px; text-align: left; cursor: pointer;
+  border: 1px solid var(--border-subtle); background: var(--bg-elevated); color: var(--text-secondary);
+}
+.ab-choice-card.active {
+  border-color: var(--border-glow); background: var(--bg-active); color: var(--text-primary);
+}
+.ab-choice-card strong { display: block; font-size: 13px; color: var(--text-primary); margin-bottom: 4px; }
+.ab-choice-card span { font-size: 11.5px; line-height: 1.5; }
 
 @media (max-width: 900px) {
   .ab-shell { grid-template-columns: 1fr; }
   .ab-sidebar { position: static; flex-direction: row; flex-wrap: wrap; }
   .ab-nav-btn { width: auto; flex: 1 1 130px; }
   .ab-nav-sub { display: none; }
+  .ab-wiz-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 `;
 
-const GROUPS = [
-  { id: 'core', label: '1 · 运行与连接', sub: '总览仪盘 · 网关与 QQ 打通' },
-  { id: 'persona', label: '2 · 人格与群防', sub: '人格卡 · 群聊策略 · 头衔过滤' },
-  { id: 'model', label: '3 · 模型与表达', sub: '对话/识图 · 语音 ASR · 生图' },
-  { id: 'social', label: '4 · 社交与生活', sub: '空间日记 · 主动搭话 · B站翻唱' },
-  { id: 'sim', label: '5 · 扩展与模拟', sub: '本地槽位 · 离线推演模拟器' },
-  { id: 'ops', label: '6 · 观测与安全', sub: '实时日志 · 红线自检 · 快照备份' },
+const QUICK_GROUPS = [
+  { id: 'wizard', label: '新手引导', sub: '4 步极速接通 QQ' },
+  { id: 'core', label: '总览仪盘', sub: '运行态势 · 快捷 QQ 身份' },
+  { id: 'gateway', label: '网关与 QQ 身份', sub: 'SnowLuma · OneBot · 绑定' },
+  { id: 'persona', label: '人格与群聊', sub: '人格卡 · 防刷屏 · 白名单' },
+];
+
+const ADVANCED_GROUPS = [
+  { id: 'model', label: '模型与表达', sub: '对话/识图 · 语音 ASR · 生图' },
+  { id: 'social', label: '社交与生活', sub: '空间日记 · 主动搭话 · B站翻唱' },
+  { id: 'sim', label: '扩展与模拟', sub: '本地槽位 · 离线推演模拟器' },
+  { id: 'ops', label: '观测与安全', sub: '实时日志 · 红线自检 · 快照备份' },
+];
+
+const WIZ_STEP_TITLES = [
+  '1 · 网关与 QQ 就绪',
+  '2 · 填写身份与 QQ 号',
+  '3 · 模型与人格选择',
+  '4 · 群聊策略与启航',
 ];
 
 function ensureStyle() {
@@ -180,12 +239,38 @@ function getByPath(obj, pathStr, fallback = '') {
   return cur === undefined || cur === null ? fallback : cur;
 }
 
+function cleanQqDigits(raw) {
+  return String(raw || '').replace(/\D+/g, '');
+}
+
+function validateQqIdentity(botRaw, ownerRaw) {
+  const bot = cleanQqDigits(botRaw);
+  const owner = cleanQqDigits(ownerRaw);
+  if (bot.length < 5 || bot.length > 11) {
+    return { ok: false, error: '机器人 QQ 号应为 5 到 11 位数字（强烈建议使用小号）' };
+  }
+  if (owner.length < 5 || owner.length > 11) {
+    return { ok: false, error: '主人 QQ 号应为 5 到 11 位数字（填写你的常用大号）' };
+  }
+  if (bot === owner) {
+    return { ok: false, error: '机器人 QQ 号和主人 QQ 号不能是同一个账号' };
+  }
+  return { ok: true, bot, owner };
+}
+
+function snowlumaWebuiUrl(port) {
+  const p = Number(port) || 5099;
+  const safePort = p > 0 && p <= 65535 ? p : 5099;
+  return `http://127.0.0.1:${safePort}`;
+}
+
 function normalizeConfigView(raw) {
   const c = (raw && raw.config && typeof raw.config === 'object') ? raw.config : (raw && typeof raw === 'object' ? raw : {});
   return {
     enabled: Boolean(c.enabled),
     dryRun: Boolean(c.dryRun),
     debug: Boolean(c.debug),
+    setupDone: Boolean(c.setupDone),
     botQQ: String(c.botQQ || c.botQq || ''),
     ownerQQ: String(c.ownerQQ || c.ownerQq || ''),
     ownerName: String(c.ownerName || '主人'),
@@ -326,6 +411,16 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
   const state = {
     group: 'core',
+    wizardStep: 0,
+    wizardModelCustom: false,
+    wizardGroupPreset: 0,
+    wizardTestGroup: '',
+    welcomeDismissed: false,
+    advancedExpanded: false,
+    probing: false,
+    connecting: false,
+    qqProbe: null,
+    connectResult: null,
     loading: true,
     saving: false,
     dirty: false,
@@ -352,6 +447,78 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     backupResult: null,
   };
 
+  function isGatewayConnected() {
+    const st = state.status || {};
+    const p = state.qqProbe || {};
+    return Boolean(st.online || p.status === 'ready');
+  }
+
+  function isHookPending() {
+    const p = state.qqProbe || {};
+    const st = state.status || {};
+    const sl = (st.snowluma && typeof st.snowluma === 'object') ? st.snowluma : {};
+    const hint = String(p.hint || '').toLowerCase();
+    return !isGatewayConnected() && (
+      p.substatus === 'snowluma_hook_pending'
+      || (p.snowluma && p.snowluma.webUi && p.snowluma.webUi.reachable)
+      || (sl.running && !sl.attached)
+      || hint.includes('5099')
+      || hint.includes('hook')
+    );
+  }
+
+  function isInstalledNotRunning() {
+    const p = state.qqProbe || {};
+    const slStatus = String(p.snowlumaStatus || '');
+    const slInstall = (p.snowlumaInstall && typeof p.snowlumaInstall === 'object') ? p.snowlumaInstall : null;
+    return !isGatewayConnected() && !isHookPending() && (
+      slStatus === 'installed_not_running'
+      || p.nextAction === 'start_snowluma'
+      || (slInstall && (slInstall.installed || slInstall.hasDir) && !slInstall.running)
+    );
+  }
+
+  function needsOnboarding() {
+    const d = state.draft;
+    const missingId = !cleanQqDigits(d.botQQ) || !cleanQqDigits(d.ownerQQ);
+    return missingId && !isGatewayConnected();
+  }
+
+  function openWizard(step = 0) {
+    state.group = 'wizard';
+    state.wizardStep = Math.max(0, Math.min(3, Number(step) || 0));
+    const m = state.draft.model || {};
+    state.wizardModelCustom = Boolean((m.provider || '').trim() || (m.model || '').trim() || (m.baseUrl || '').trim());
+    const gp = state.draft.group || {};
+    if (Number(gp.interjectChance) <= 0.001 && Number(gp.engageSec) === 0) state.wizardGroupPreset = 0;
+    else if (Number(gp.interjectChance) <= 0.2) state.wizardGroupPreset = 1;
+    else state.wizardGroupPreset = 2;
+    render();
+  }
+
+  function applyGroupPreset(preset) {
+    const p = Math.max(0, Math.min(2, Number(preset) || 0));
+    state.wizardGroupPreset = p;
+    if (p === 0) {
+      state.draft.group.interjectChance = 0;
+      state.draft.group.engageSec = 0;
+      state.draft.group.cooldownSec = 120;
+      state.draft.group.maxPerHour = 6;
+    } else if (p === 1) {
+      state.draft.group.interjectChance = 0.15;
+      state.draft.group.engageSec = 0;
+      state.draft.group.cooldownSec = 90;
+      state.draft.group.maxPerHour = 6;
+    } else {
+      state.draft.group.interjectChance = 0.35;
+      state.draft.group.engageSec = 45;
+      state.draft.group.cooldownSec = 60;
+      state.draft.group.maxPerHour = 12;
+    }
+    state.dirty = true;
+    render();
+  }
+
   function setNotice(text, level = 'ok') {
     state.notice = { text, level };
     render();
@@ -362,18 +529,41 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     render();
   }
 
+  async function runProbe(silent = false) {
+    state.probing = true;
+    if (!silent) render();
+    try {
+      const res = await apiGet('/api/aurabot/qq-probe', { timeoutMs: 10000 });
+      if (res && typeof res === 'object') {
+        state.qqProbe = res;
+        if (!silent) {
+          toast(res.status === 'ready' ? 'QQ / OneBot 网关已就绪' : (res.hint || '探诊完成'), res.status === 'ready' ? 'ok' : 'warn');
+        }
+      }
+    } catch (err) {
+      if (!silent) toast('探诊异常：' + (err.message || err), 'bad');
+    } finally {
+      state.probing = false;
+      render();
+    }
+  }
+
   async function loadAll(silent = false) {
     state.loading = true;
     if (!silent) render();
-    const [st, cfgRes, perRes, usageRes, logsRes] = await Promise.all([
+    const [st, cfgRes, perRes, usageRes, logsRes, probeRes] = await Promise.all([
       apiGet('/api/aurabot/rust/status', { timeoutMs: 6000 }),
       apiGet('/api/aurabot/rust/api/config', { timeoutMs: 6000 }),
       apiGet('/api/aurabot/rust/api/personas', { timeoutMs: 6000 }),
       apiGet('/api/aurabot/rust/api/usage', { timeoutMs: 6000 }),
       apiGet('/api/aurabot/rust/api/logs?limit=160', { timeoutMs: 6000 }),
+      apiGet('/api/aurabot/qq-probe', { timeoutMs: 6000 }).catch(() => null),
     ]);
 
     state.status = st && st.ok !== false ? st : { ok: false, error: (st && st.error) || 'Rust AuraBot 控制面暂未就绪' };
+    if (probeRes && typeof probeRes === 'object' && probeRes.status) {
+      state.qqProbe = probeRes;
+    }
     if (cfgRes && cfgRes.ok !== false) {
       state.configPath = String(cfgRes.configPath || (st && st.configPath) || '');
       const norm = normalizeConfigView(cfgRes);
@@ -408,12 +598,30 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     render();
   }
 
+  function buildConfigPayload(source) {
+    const p = deepClone(source || state.draft);
+    if (Object.prototype.hasOwnProperty.call(p, 'botQQ') || Object.prototype.hasOwnProperty.call(p, 'botQq')) {
+      const bot = cleanQqDigits(p.botQQ ?? p.botQq);
+      p.botQQ = bot;
+      p.botQq = bot;
+    }
+    if (Object.prototype.hasOwnProperty.call(p, 'ownerQQ') || Object.prototype.hasOwnProperty.call(p, 'ownerQq')) {
+      const owner = cleanQqDigits(p.ownerQQ ?? p.ownerQq);
+      p.ownerQQ = owner;
+      p.ownerQq = owner;
+    }
+    if (p.botQq && p.ownerQq) {
+      p.setupDone = true;
+    }
+    return p;
+  }
+
   async function saveDraftConfig(overridePatch = null, successPrefix = '配置已落盘生效') {
-    if (state.saving) return;
+    if (state.saving) return false;
     state.saving = true;
     render();
     try {
-      const payload = overridePatch || state.draft;
+      const payload = buildConfigPayload(overridePatch || state.draft);
       const res = await apiPost('/api/aurabot/rust/api/config', payload, { timeoutMs: 10000 });
       if (!res || res.ok === false || res.available === false) {
         const errMsg = (res && (res.error || res.message || res.reason)) || '保存到 /api/aurabot/rust/api/config 失败';
@@ -442,6 +650,109 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       return false;
     } finally {
       state.saving = false;
+      render();
+    }
+  }
+
+  async function saveIdentityOnly() {
+    const v = validateQqIdentity(state.draft.botQQ, state.draft.ownerQQ);
+    if (!v.ok) {
+      setNotice(v.error, 'bad');
+      toast(v.error, 'bad', 3400);
+      return false;
+    }
+    state.draft.botQQ = v.bot;
+    state.draft.ownerQQ = v.owner;
+    if (!String(state.draft.ownerName || '').trim()) {
+      state.draft.ownerName = '主人';
+    }
+    state.draft.setupDone = true;
+    const ok = await saveDraftConfig({
+      botQQ: v.bot,
+      botQq: v.bot,
+      ownerQQ: v.owner,
+      ownerQq: v.owner,
+      ownerName: state.draft.ownerName.trim(),
+      ownerLevel: state.draft.ownerLevel || 'full',
+      setupDone: true,
+    }, 'QQ 身份已保存并落盘');
+    if (ok) state.dirty = false;
+    return ok;
+  }
+
+  async function autofillBotQqFromConnected() {
+    const probeLogin = state.qqProbe && state.qqProbe.login;
+    let detected = cleanQqDigits(
+      (probeLogin && (probeLogin.uin || probeLogin.userId || probeLogin.user_id))
+      || (state.status && (state.status.botQq || state.status.botQQ))
+      || '',
+    );
+    if (!detected) {
+      await runProbe(true);
+      const p2 = state.qqProbe && state.qqProbe.login;
+      detected = cleanQqDigits((p2 && (p2.uin || p2.userId || p2.user_id)) || '');
+    }
+    if (!detected) {
+      const panelSt = await apiGet('/aurabot/api/state', { timeoutMs: 4000 }).catch(() => null);
+      detected = cleanQqDigits(panelSt && panelSt.onebot && panelSt.onebot.login && panelSt.onebot.login.uin);
+    }
+    if (detected.length >= 5 && detected.length <= 11) {
+      state.draft.botQQ = detected;
+      state.dirty = true;
+      setNotice(`✓ 已从当前已连接 QQ 自动读取机器人账号：${detected}，请点击「保存 QQ 身份」落盘`, 'ok');
+      toast(`已读取机器人 QQ：${detected}`, 'ok');
+      render();
+    } else {
+      setNotice('当前未检测到已登录的 QQ 账号，请先完成步骤 1 并确认机器人 QQ 已上线', 'warn');
+      toast('未检测到在线 QQ 登录态', 'warn');
+    }
+  }
+
+  async function restartSnowluma() {
+    setNotice('正在重启 SnowLuma 网关，请稍候…', 'warn');
+    await apiPost('/aurabot/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 900));
+    await triggerSnowlumaAction(true);
+    setTimeout(() => runProbe(true), 1800);
+  }
+
+  async function finishWizardAndConnect() {
+    const v = validateQqIdentity(state.draft.botQQ, state.draft.ownerQQ);
+    if (!v.ok) {
+      state.wizardStep = 1;
+      setNotice(`请先补全 QQ 身份：${v.error}`, 'bad');
+      toast(v.error, 'bad', 3400);
+      render();
+      return;
+    }
+    state.draft.botQQ = v.bot;
+    state.draft.ownerQQ = v.owner;
+    if (!String(state.draft.ownerName || '').trim()) state.draft.ownerName = '主人';
+    state.draft.enabled = true;
+    state.draft.setupDone = true;
+    const saved = await saveDraftConfig(null, '新手引导配置已保存');
+    if (!saved) return;
+
+    state.connecting = true;
+    render();
+    try {
+      const res = await apiPost('/api/aurabot/qq-connect', { autoStartSnowluma: true }, { timeoutMs: 25000 });
+      state.connectResult = res;
+      if (res && res.probe) state.qqProbe = res.probe;
+      if (res && res.ok && res.connected) {
+        setNotice('✓ 新手引导完成！QQ / OneBot 通道已一键打通并实时生效', 'ok');
+        toast('QQ 通道已连通！', 'ok', 3200);
+        state.group = 'core';
+        await loadAll(true);
+      } else {
+        const msg = (res && (res.hint || res.why || res.error)) || '配置已保存，但 QQ 网关尚未就绪，请按上方提示检查 QQ 登录与注入状态';
+        setNotice(msg, 'warn');
+        toast(msg, 'warn', 4200);
+      }
+    } catch (err) {
+      setNotice(`配置已保存，但触发一键打通异常：${err.message || err}`, 'warn');
+    } finally {
+      state.connecting = false;
       render();
     }
   }
@@ -588,13 +899,275 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     return state.logs.filter((l) => String(l.level || '').toLowerCase() === 'error').length;
   }
 
+  function renderSnowlumaGuideBanner() {
+    const d = state.draft;
+    const webui = snowlumaWebuiUrl(d.snowluma.webuiPort);
+    const port = Number(d.snowluma.webuiPort) || 5099;
+    if (isHookPending()) {
+      return `
+        <div class="ab-guide-banner">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="as-pill warn">SnowLuma WebUI 在线 · 等待 QQ Hook 注入</span>
+              <code style="font-size:12px">${escapeHtml(webui)}</code>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <a class="as-btn as-btn-sm as-btn-primary" href="${escapeHtml(webui)}" target="_blank" rel="noopener noreferrer">打开 SnowLuma WebUI (127.0.0.1:${port}) ↗</a>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '一键重新探诊'}</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-restart">重启 SnowLuma</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);line-height:1.65">
+            SnowLuma 控制台已经在线，但 OneBot HTTP/WS 端口尚未就绪，请按下面 3 步检查：<br>
+            1) 确认电脑上已打开桌面版 QQ 并登录<strong>机器人小号</strong>（你的常用大号可照常开着，互不干扰）；<br>
+            2) 点击右侧「打开 SnowLuma WebUI」，在 <code>127.0.0.1:${port}</code> 页面确认该机器人 QQ 已挂载并启用 OneBot 服务；<br>
+            3) 挂载完成后回到这里点击「一键重新探诊」，若仍卡在注入等待可点「重启 SnowLuma」。
+          </div>
+        </div>
+      `;
+    }
+    if (isInstalledNotRunning()) {
+      return `
+        <div class="ab-guide-banner">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span class="as-pill warn">SnowLuma 已安装但未运行</span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="snowluma-start">▶ 启动 SnowLuma</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '一键重新探诊'}</button>
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary)">点击「启动 SnowLuma」即可在后台拉起本地 QQ 网关，启动完成后会自动重新探诊。</div>
+        </div>
+      `;
+    }
+    return '';
+  }
+
+  function renderQuickIdentityCard(title = '当前身份与 QQ 快捷设置', desc = '可直接在此填写或修改机器人 QQ 号、主人 QQ 号与称呼，点击「保存 QQ 身份」立即落盘生效。') {
+    const d = state.draft;
+    const sameQq = cleanQqDigits(d.botQQ) && cleanQqDigits(d.botQQ) === cleanQqDigits(d.ownerQQ);
+    const missingQq = !cleanQqDigits(d.botQQ) || !cleanQqDigits(d.ownerQQ);
+    return `
+      <div class="as-card">
+        <div class="as-card-header">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 class="as-card-title">${escapeHtml(title)}</h3>
+            <span class="as-pill ${missingQq ? 'warn' : 'ok'}">${missingQq ? '待填写 QQ 账号' : '身份已配置'}</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="autofill-bot-qq">从已连接 QQ 自动读取</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="save-identity"${state.saving ? ' disabled' : ''}>${state.saving ? '保存中…' : '保存 QQ 身份'}</button>
+          </div>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">${escapeHtml(desc)}</div>
+        <div class="ab-form-grid">
+          <div class="as-field">
+            <label class="as-label">机器人 QQ 号 (botQQ)</label>
+            <input class="as-input as-mono" data-bind="botQQ" value="${escapeHtml(d.botQQ)}" placeholder="强烈建议使用独立 QQ 小号，如 123456789">
+          </div>
+          <div class="as-field">
+            <label class="as-label">主人 QQ 号 (ownerQQ)</label>
+            <input class="as-input as-mono" data-bind="ownerQQ" value="${escapeHtml(d.ownerQQ)}" placeholder="填写你的常用大号 QQ（群管与本机工具仅认主人）">
+          </div>
+          <div class="as-field">
+            <label class="as-label">对主人的称呼 (ownerName)</label>
+            <input class="as-input" data-bind="ownerName" value="${escapeHtml(d.ownerName)}" placeholder="主人">
+          </div>
+        </div>
+        ${sameQq ? '<div style="margin-top:8px;font-size:12px;color:var(--status-bad)">提示：机器人 QQ 号和主人 QQ 号不能是同一个账号，建议机器人使用独立小号。</div>' : ''}
+      </div>
+    `;
+  }
+
+  function renderWizardView() {
+    const d = state.draft;
+    const step = state.wizardStep;
+    const port = Number(d.snowluma.webuiPort) || 5099;
+    const webui = snowlumaWebuiUrl(port);
+    const connected = isGatewayConnected();
+
+    let stepBody = '';
+    if (step === 0) {
+      stepBody = `
+        <div class="as-card">
+          <div class="as-card-header">
+            <h3 class="as-card-title">步骤 1 · 选择 QQ 网关并确认客户端就绪</h3>
+            <span class="as-pill ${connected ? 'ok' : (isHookPending() ? 'warn' : 'info')}">
+              ${connected ? 'QQ 网关已连通' : (isHookPending() ? 'WebUI 在线 · 待挂载 QQ' : ((state.qqProbe && state.qqProbe.status) || '待探测'))}
+            </span>
+          </div>
+          <div class="ab-choice-grid" style="margin-bottom:12px">
+            <button type="button" class="ab-choice-card${d.gateway !== 'onebot' ? ' active' : ''}" data-wiz-gateway="snowluma">
+              <strong>SnowLuma 一体化网关（推荐）</strong>
+              <span>自动管理本机 SnowLuma，支持自动拉起与 QQ 进程附着。</span>
+            </button>
+            <button type="button" class="ab-choice-card${d.gateway === 'onebot' ? ' active' : ''}" data-wiz-gateway="onebot">
+              <strong>外部 OneBot v11 服务</strong>
+              <span>对接你已部署的 NapCat、LLOneBot、Lagrange 或 Docker 网关。</span>
+            </button>
+          </div>
+          ${d.gateway === 'onebot' ? `
+            <div class="ab-form-grid">
+              <div class="as-field"><label class="as-label">OneBot HTTP 地址</label><input class="as-input as-mono" data-bind="onebot.httpUrl" value="${escapeHtml(d.onebot.httpUrl)}" placeholder="http://127.0.0.1:3002"></div>
+              <div class="as-field"><label class="as-label">OneBot 正向 WS 地址</label><input class="as-input as-mono" data-bind="onebot.wsUrl" value="${escapeHtml(d.onebot.wsUrl)}" placeholder="ws://127.0.0.1:3003/"></div>
+            </div>
+          ` : `
+            <div class="ab-form-grid" style="margin-bottom:10px">
+              <div class="as-field"><label class="as-label">SnowLuma 安装目录 (snowluma.dir)</label><input class="as-input as-mono" data-bind="snowluma.dir" value="${escapeHtml(d.snowluma.dir)}" placeholder="推荐纯英文目录如 C:\\Aurabot\\snowluma（留空自动探测）"></div>
+              <div class="as-field"><label class="as-label">SnowLuma WebUI 端口</label><input class="as-input as-mono" type="number" data-bind="snowluma.webuiPort" data-type="int" value="${port}"></div>
+            </div>
+            ${renderSnowlumaGuideBanner()}
+          `}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+            ${d.gateway !== 'onebot' ? `
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-start">▶ 启动 SnowLuma</button>
+              <a class="as-btn as-btn-sm as-btn-ghost" href="${escapeHtml(webui)}" target="_blank" rel="noopener noreferrer">打开 SnowLuma WebUI (127.0.0.1:${port}) ↗</a>
+            ` : ''}
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '一键重新探诊'}</button>
+          </div>
+        </div>
+      `;
+    } else if (step === 1) {
+      stepBody = renderQuickIdentityCard(
+        '步骤 2 · 填写机器人与主人 QQ 号',
+        '强烈建议为机器人准备独立 QQ 小号；你的常用大号填在「主人 QQ 号」，群管与本机工具仅认主人。点击「保存 QQ 身份」立刻落盘并刷新状态。',
+      );
+    } else if (step === 2) {
+      const personas = state.personas.length
+        ? state.personas
+        : [{ id: d.persona.current || 'default', name: d.persona.current || '默认人格', body: '默认对话人格卡' }];
+      stepBody = `
+        <div class="as-card">
+          <div class="as-card-header"><h3 class="as-card-title">步骤 3A · 选择对话模型</h3></div>
+          <div class="ab-choice-grid">
+            <button type="button" class="ab-choice-card${!state.wizardModelCustom ? ' active' : ''}" data-wiz-model="reuse">
+              <strong>复用 AgentSoul 主模型（推荐）</strong>
+              <span>自动继承核心模型与凭据，零重复配置即可开聊。</span>
+            </button>
+            <button type="button" class="ab-choice-card${state.wizardModelCustom ? ' active' : ''}" data-wiz-model="custom">
+              <strong>自定义独立对话模型</strong>
+              <span>为 QQ 聊天单独指定供应商、模型名和 Base URL。</span>
+            </button>
+          </div>
+          ${state.wizardModelCustom ? `
+            <div class="ab-form-grid" style="margin-top:12px">
+              <div class="as-field"><label class="as-label">供应商 (model.provider)</label><input class="as-input" data-bind="model.provider" value="${escapeHtml(d.model.provider)}" placeholder="openai / deepseek / anthropic"></div>
+              <div class="as-field"><label class="as-label">模型名 (model.model)</label><input class="as-input as-mono" data-bind="model.model" value="${escapeHtml(d.model.model)}" placeholder="如 deepseek-chat / gpt-4o"></div>
+              <div class="as-field"><label class="as-label">Base URL（可选）</label><input class="as-input as-mono" data-bind="model.baseUrl" value="${escapeHtml(d.model.baseUrl)}" placeholder="留空使用默认接口"></div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="as-card">
+          <div class="as-card-header">
+            <h3 class="as-card-title">步骤 3B · 一键挑选当前生效人格卡</h3>
+            <span class="as-pill ok">当前已选：${escapeHtml(d.persona.current || 'default')}</span>
+          </div>
+          <div class="ab-choice-grid">
+            ${personas.map((p) => {
+              const pid = String(p.id || p.name || 'default');
+              const pname = String(p.name || pid);
+              const pdesc = String(p.body || p.content || p.text || '').slice(0, 80);
+              const isCur = d.persona.current === pid || d.persona.current === pname;
+              return `
+                <button type="button" class="ab-choice-card${isCur ? ' active' : ''}" data-wiz-persona="${escapeHtml(pid)}">
+                  <strong>${escapeHtml(pname)}${isCur ? ' · 已选' : ''}</strong>
+                  <span>${escapeHtml(pdesc || '点击选用此人格卡')}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    } else {
+      stepBody = `
+        <div class="as-card">
+          <div class="as-card-header"><h3 class="as-card-title">步骤 4 · 群聊防刷屏策略与完成启航</h3></div>
+          <div class="ab-choice-grid">
+            <button type="button" class="ab-choice-card${state.wizardGroupPreset === 0 ? ' active' : ''}" data-wiz-group-preset="0">
+              <strong>仅 @ 提及回复（防刷屏推荐）</strong>
+              <span>主动插话概率 0%，只响应 @ 机器人或回复消息，新手首选。</span>
+            </button>
+            <button type="button" class="ab-choice-card${state.wizardGroupPreset === 1 ? ' active' : ''}" data-wiz-group-preset="1">
+              <strong>适度参与讨论</strong>
+              <span>插话概率 15%，冷却 90 秒，每小时最多 6 次。</span>
+            </button>
+            <button type="button" class="ab-choice-card${state.wizardGroupPreset === 2 ? ' active' : ''}" data-wiz-group-preset="2">
+              <strong>积极互动</strong>
+              <span>插话概率 35%，开启 45 秒追聊窗口。</span>
+            </button>
+          </div>
+          <div class="ab-form-grid" style="margin-top:12px">
+            <div class="as-field">
+              <label class="as-label">白名单群号（可选，逗号分隔）</label>
+              <input class="as-input as-mono" data-bind="allow.groups" data-type="list" value="${escapeHtml(joinList(d.allow.groups))}" placeholder="填写要启用的测试 QQ 群号">
+            </div>
+            <div class="as-field">
+              <label class="as-label">上线模式</label>
+              <div class="ab-chk-grid">
+                <label class="ab-chk"><input type="checkbox" data-bind="enabled" data-type="bool"${d.enabled ? ' checked' : ''}> 开启总开关</label>
+                <label class="ab-chk"><input type="checkbox" data-bind="dryRun" data-type="bool"${d.dryRun ? ' checked' : ''}> 先试运行（只记日志不发消息）</label>
+              </div>
+            </div>
+          </div>
+          <div style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:12px;color:var(--text-secondary)">
+            核对清单：网关 <strong>${escapeHtml(d.gateway)}</strong> · 机器人 QQ <strong>${escapeHtml(d.botQQ || '未填写')}</strong> · 主人 QQ <strong>${escapeHtml(d.ownerQQ || '未填写')}</strong> (${escapeHtml(d.ownerName || '主人')}) · 人格 <strong>${escapeHtml(d.persona.current || 'default')}</strong> · ${d.dryRun ? '试运行观察' : '正式上线'}
+          </div>
+          ${state.connectResult ? `
+            <div style="margin-top:10px;padding:10px 12px;border-radius:10px;background:var(--bg-elevated);border:1px solid var(--border-subtle);font-size:12px;color:var(--text-secondary)">
+              最近一次连通反馈：${escapeHtml(state.connectResult.connected ? '已连通 QQ / OneBot 通道！' : (state.connectResult.hint || state.connectResult.why || state.connectResult.error || '等待网关就绪'))}
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="as-card">
+        <div class="as-card-header">
+          <div>
+            <h3 class="as-card-title" style="font-size:16px">AuraBot 4 步极速新手引导</h3>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px">顺着 4 个简单步骤，几分钟即可把 QQ 身份、网关、人格和防刷屏策略全部配好。</div>
+          </div>
+          <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-group="core">返回总览仪盘</button>
+        </div>
+        <div class="ab-wiz-steps">
+          ${WIZ_STEP_TITLES.map((t, i) => `
+            <button type="button" class="ab-wiz-step${i === step ? ' active' : (i < step ? ' done' : '')}" data-wiz-step="${i}">${escapeHtml(t)}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      ${stepBody}
+
+      <div class="as-card" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div>
+          ${step > 0 ? '<button type="button" class="as-btn as-btn-ghost" data-ab-act="wiz-prev">← 上一步</button>' : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${step < 3 ? `
+            <button type="button" class="as-btn as-btn-ghost" data-ab-act="wiz-next-skip">跳过此步</button>
+            <button type="button" class="as-btn as-btn-primary" data-ab-act="wiz-next"${state.saving ? ' disabled' : ''}>保存并进入下一步 →</button>
+          ` : `
+            <button type="button" class="as-btn as-btn-ghost" data-ab-act="wiz-save-only"${state.saving ? ' disabled' : ''}>仅保存配置并进入总览</button>
+            <button type="button" class="as-btn as-btn-primary" data-ab-act="wiz-finish"${(state.saving || state.connecting) ? ' disabled' : ''}>${state.connecting ? '正在连通 QQ…' : '完成引导并连通 QQ'}</button>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
   function renderGroupContent() {
     const d = state.draft;
     const st = state.status || {};
     const usage = state.usage || {};
     const todayU = usage.today || usage.summary || st.usage || {};
 
-    if (state.group === 'core') {
+    if (state.group === 'wizard') {
+      return renderWizardView();
+    }
+
+    if (state.group === 'core' || state.group === 'gateway') {
       const slStat = (st.snowluma && typeof st.snowluma === 'object') ? st.snowluma : {};
       const slRunning = Boolean(slStat.running);
       const slInstalled = slStat.installed === true || Boolean(d.snowluma.dir);
@@ -602,14 +1175,44 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
         ? (slStat.attached ? 'SnowLuma 运行中（已附着）' : 'SnowLuma 运行中')
         : (slInstalled ? 'SnowLuma 已配置 · 未运行' : 'SnowLuma 未检出目录');
       const slPillCls = slRunning ? 'ok' : (slInstalled ? 'warn' : 'info');
+      const port = Number(d.snowluma.webuiPort) || 5099;
+      const webui = snowlumaWebuiUrl(port);
+
+      const welcomeBanner = (state.group === 'core' && needsOnboarding() && !state.welcomeDismissed) ? `
+        <div class="ab-welcome-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:15px">欢迎使用 AuraBot · 4 步接通 QQ</strong>
+              <span class="as-pill info">首次使用推荐</span>
+            </div>
+            <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="dismiss-welcome">收起引导卡</button>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-secondary);line-height:1.6">
+            检测到你尚未填完机器人 QQ 号或主人 QQ 号且网关未连通。顺着 4 步新手引导，几分钟就能把 SnowLuma 网关、QQ 身份、人格与防刷屏全部接好。
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-primary" data-ab-act="open-wizard">开始 4 步新手引导</button>
+            <button type="button" class="as-btn as-btn-ghost" data-ab-act="open-wizard-step2">直接填写 QQ 身份</button>
+            <button type="button" class="as-btn as-btn-ghost" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '探诊网关状态'}</button>
+          </div>
+        </div>
+      ` : '';
+
+      const guideBanner = renderSnowlumaGuideBanner();
 
       return `
-        <div class="ab-kpi-grid">
-          <div class="ab-kpi"><div class="ab-kpi-k">今日调用次数</div><div class="ab-kpi-v">${formatNum(todayU.totalCalls || 0)}</div></div>
-          <div class="ab-kpi"><div class="ab-kpi-k">今日 Token 消耗</div><div class="ab-kpi-v">${formatNum(todayU.totalTokens || 0)}</div></div>
-          <div class="ab-kpi"><div class="ab-kpi-k">白名单群聊 / 活跃会话</div><div class="ab-kpi-v">${st.allowedGroupsCount ?? d.allow.groups.length} / ${st.activeSessions ?? 0}</div></div>
-          <div class="ab-kpi"><div class="ab-kpi-k">Outbox 队列深度</div><div class="ab-kpi-v">${st.outboxDepth ?? 0}</div></div>
-        </div>
+        ${welcomeBanner}
+        ${guideBanner}
+        ${state.group === 'core' ? `
+          <div class="ab-kpi-grid">
+            <div class="ab-kpi"><div class="ab-kpi-k">今日调用次数</div><div class="ab-kpi-v">${formatNum(todayU.totalCalls || 0)}</div></div>
+            <div class="ab-kpi"><div class="ab-kpi-k">今日 Token 消耗</div><div class="ab-kpi-v">${formatNum(todayU.totalTokens || 0)}</div></div>
+            <div class="ab-kpi"><div class="ab-kpi-k">白名单群聊 / 活跃会话</div><div class="ab-kpi-v">${st.allowedGroupsCount ?? d.allow.groups.length} / ${st.activeSessions ?? 0}</div></div>
+            <div class="ab-kpi"><div class="ab-kpi-k">Outbox 队列深度</div><div class="ab-kpi-v">${st.outboxDepth ?? 0}</div></div>
+          </div>
+        ` : ''}
+
+        ${renderQuickIdentityCard()}
 
         <div class="as-card">
           <div class="as-card-header">
@@ -621,14 +1224,12 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               ${!slRunning
                 ? '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-start" style="border-color:var(--status-warn-border);color:var(--status-warn)">▶ 启动 SnowLuma 网关</button>'
                 : '<button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="snowluma-stop">停止 SnowLuma</button>'}
+              <a class="as-btn as-btn-sm as-btn-ghost" href="${escapeHtml(webui)}" target="_blank" rel="noopener noreferrer">打开 SnowLuma WebUI (127.0.0.1:${port}) ↗</a>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="probe-gateway">${state.probing ? '探诊中…' : '一键重新探诊'}</button>
               ${onNavigateQqConnect ? '<button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="goto-qq">前往 QQ 一键打通 →</button>' : '<a class="as-btn as-btn-sm as-btn-primary" href="/events#qq-connect">前往 QQ 一键打通 →</a>'}
             </div>
           </div>
           <div class="ab-form-grid">
-            <div class="as-field">
-              <label class="as-label">机器人 QQ 号 (botQQ)</label>
-              <input class="as-input" data-bind="botQQ" value="${escapeHtml(d.botQQ)}" placeholder="例如 123456789">
-            </div>
             <div class="as-field">
               <label class="as-label">网关类型 (gateway)</label>
               <select class="as-select" data-bind="gateway">
@@ -1042,6 +1643,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               ${errCount > 0 ? `<button type="button" class="as-pill bad" style="cursor:pointer" data-ab-act="jump-errors">报错 ${errCount} 条 · 查看日志</button>` : ''}
             </div>
             <div class="ab-hero-switches">
+              <button type="button" class="as-btn as-btn-sm ${state.group === 'wizard' || needsOnboarding() ? 'as-btn-primary' : 'as-btn-ghost'}" data-ab-act="open-wizard">${state.group === 'wizard' ? '新手引导向导 (进行中)' : '新手引导向导'}</button>
               <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="enabled"${d.enabled ? ' checked' : ''}> 总开关</label>
               <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="dryRun"${d.dryRun ? ' checked' : ''}> 试运行</label>
               <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="debug"${d.debug ? ' checked' : ''}> 调试模式</label>
@@ -1063,7 +1665,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
         <div class="ab-shell">
           <nav class="ab-sidebar" aria-label="AuraBot 工坊分组">
-            ${GROUPS.map((g) => `
+            <div class="ab-nav-section-title">快速上手</div>
+            ${QUICK_GROUPS.map((g) => `
               <button type="button" class="ab-nav-btn${state.group === g.id ? ' active' : ''}" data-ab-group="${g.id}">
                 <div>
                   <div>${escapeHtml(g.label)}</div>
@@ -1071,6 +1674,19 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
                 </div>
               </button>
             `).join('')}
+            <div class="ab-nav-divider"></div>
+            <button type="button" class="ab-nav-collapse-btn" data-ab-act="toggle-advanced">
+              <span>进阶工坊 (${ADVANCED_GROUPS.length} 组)</span>
+              <span>${state.advancedExpanded ? '收起 ▲' : '展开 ▼'}</span>
+            </button>
+            ${state.advancedExpanded ? ADVANCED_GROUPS.map((g) => `
+              <button type="button" class="ab-nav-btn${state.group === g.id ? ' active' : ''}" data-ab-group="${g.id}">
+                <div>
+                  <div>${escapeHtml(g.label)}</div>
+                  <span class="ab-nav-sub">${escapeHtml(g.sub)}</span>
+                </div>
+              </button>
+            `).join('') : ''}
           </nav>
 
           <div class="ab-content">
@@ -1096,8 +1712,51 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   function onClick(ev) {
     const grpBtn = ev.target.closest('button[data-ab-group]');
     if (grpBtn) {
-      state.group = grpBtn.dataset.abGroup;
+      const g = grpBtn.dataset.abGroup;
+      if (g === 'wizard') openWizard(state.wizardStep);
+      else {
+        state.group = g;
+        if (ADVANCED_GROUPS.some((x) => x.id === g)) state.advancedExpanded = true;
+        render();
+      }
+      return;
+    }
+    const wizStepBtn = ev.target.closest('[data-wiz-step]');
+    if (wizStepBtn) {
+      state.wizardStep = Math.max(0, Math.min(3, Number(wizStepBtn.dataset.wizStep) || 0));
       render();
+      return;
+    }
+    const wizGwBtn = ev.target.closest('[data-wiz-gateway]');
+    if (wizGwBtn) {
+      state.draft.gateway = wizGwBtn.dataset.wizGateway === 'onebot' ? 'onebot' : 'snowluma';
+      state.dirty = true;
+      render();
+      return;
+    }
+    const wizModelBtn = ev.target.closest('[data-wiz-model]');
+    if (wizModelBtn) {
+      const custom = wizModelBtn.dataset.wizModel === 'custom';
+      state.wizardModelCustom = custom;
+      if (!custom) {
+        state.draft.model.provider = '';
+        state.draft.model.model = '';
+        state.draft.model.baseUrl = '';
+        state.dirty = true;
+      }
+      render();
+      return;
+    }
+    const wizPersonaBtn = ev.target.closest('[data-wiz-persona]');
+    if (wizPersonaBtn) {
+      state.draft.persona.current = wizPersonaBtn.dataset.wizPersona || 'default';
+      state.dirty = true;
+      render();
+      return;
+    }
+    const wizPresetBtn = ev.target.closest('[data-wiz-group-preset]');
+    if (wizPresetBtn) {
+      applyGroupPreset(Number(wizPresetBtn.dataset.wizGroupPreset) || 0);
       return;
     }
     const logBtn = ev.target.closest('button[data-log-filter]');
@@ -1111,7 +1770,58 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     const act = actEl.dataset.abAct;
     if (act === 'refresh') loadAll(false);
     else if (act === 'dismiss-notice') clearNotice();
-    else if (act === 'jump-errors') {
+    else if (act === 'dismiss-welcome') {
+      state.welcomeDismissed = true;
+      render();
+    } else if (act === 'toggle-advanced') {
+      state.advancedExpanded = !state.advancedExpanded;
+      render();
+    } else if (act === 'open-wizard') {
+      openWizard(isGatewayConnected() ? 1 : 0);
+    } else if (act === 'open-wizard-step2') {
+      openWizard(1);
+    } else if (act === 'probe-gateway') {
+      runProbe(false);
+    } else if (act === 'autofill-bot-qq') {
+      autofillBotQqFromConnected();
+    } else if (act === 'save-identity') {
+      saveIdentityOnly();
+    } else if (act === 'snowluma-restart') {
+      restartSnowluma();
+    } else if (act === 'wiz-prev') {
+      state.wizardStep = Math.max(0, state.wizardStep - 1);
+      render();
+    } else if (act === 'wiz-next-skip') {
+      state.wizardStep = Math.min(3, state.wizardStep + 1);
+      render();
+    } else if (act === 'wiz-next') {
+      if (state.wizardStep === 1) {
+        saveIdentityOnly().then((ok) => {
+          if (ok) {
+            state.wizardStep = 2;
+            render();
+          }
+        });
+      } else {
+        const go = () => {
+          state.wizardStep = Math.min(3, state.wizardStep + 1);
+          render();
+        };
+        if (state.dirty) saveDraftConfig(null, '当前步骤配置已保存').then((ok) => { if (ok) go(); });
+        else go();
+      }
+    } else if (act === 'wiz-save-only') {
+      state.draft.setupDone = true;
+      saveDraftConfig(null, '引导配置已保存').then((ok) => {
+        if (ok) {
+          state.group = 'core';
+          render();
+        }
+      });
+    } else if (act === 'wiz-finish') {
+      finishWizardAndConnect();
+    } else if (act === 'jump-errors') {
+      state.advancedExpanded = true;
       state.group = 'ops';
       state.logFilter = 'error';
       render();
@@ -1218,6 +1928,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
   return {
     refresh: () => loadAll(true),
+    openWizard: (step = 0) => openWizard(step),
     destroy: () => {
       container.removeEventListener('click', onClick);
       container.removeEventListener('input', onInputOrChange);

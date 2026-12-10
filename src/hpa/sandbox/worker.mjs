@@ -17,17 +17,28 @@ export function createWorkerTransport(entryFile = WORKER_ENTRY) {
   return {
     start({ onMessage, onError, onClose }) {
       worker = new Worker(entryFile);
-      // 沙箱不该拖住宿主退出：宿主结束时它跟着走
-      worker.unref();
       worker.on('message', onMessage);
       worker.on('error', onError);
       worker.on('exit', (code) => onClose(code));
+      // ★ 必须在绑定 message 监听之后再 unref()：Node.js worker.on('message') 会重新 ref() 底层 MessagePort
+      worker.unref();
     },
     send(msg) {
       worker.postMessage(msg);
     },
+    ref() {
+      if (worker && typeof worker.ref === 'function') worker.ref();
+    },
+    unref() {
+      if (worker && typeof worker.unref === 'function') worker.unref();
+    },
     async close() {
-      try { await worker.terminate(); } catch { /* 已经结束 */ }
+      const w = worker;
+      worker = null;
+      if (!w) return;
+      try { w.removeAllListeners(); } catch { /* ignore */ }
+      try { w.unref(); } catch { /* ignore */ }
+      try { await w.terminate(); } catch { /* 已经结束 */ }
     },
   };
 }

@@ -11,6 +11,7 @@ pub mod overview;
 pub mod persona_group;
 pub mod sim_ops;
 pub mod state;
+pub mod wizard;
 
 pub use state::{
     resolve_aurabot_channel_status, AurabotContextInfo, AurabotGroup, AurabotLogEntry,
@@ -45,7 +46,19 @@ pub const AURABOT_STUDIO_UI_LABELS: &[&str] = &[
     "扩展与模拟",
     "观测与安全",
     "总览仪盘",
-    "网关与连接",
+    "网关与 QQ 身份",
+    "新手引导",
+    "新手引导向导",
+    "快速上手",
+    "进阶工坊",
+    "欢迎使用 AuraBot · 4 步接通 QQ",
+    "当前身份与 QQ 快捷设置",
+    "保存 QQ 身份",
+    "打开 SnowLuma WebUI (127.0.0.1:5099)",
+    "一键重新探诊",
+    "从已连接 QQ 自动读取",
+    "完成引导并连通 QQ",
+    "人格与群聊",
     "人格工坊",
     "群聊与头衔防护",
     "权限与命令",
@@ -285,9 +298,34 @@ fn render_hero_bar(
                 )
                 .clicked()
                 {
+                    state.wizard_open = false;
+                    state.advanced_nav_expanded = true;
                     state.active_section = AurabotSection::LogsTranscript;
                     state.log_level = state::LogLevelFilter::Error;
                     action = Some(AurabotStudioAction::RefreshAll);
+                }
+            }
+
+            // 顶栏醒目「新手引导向导」入口按钮
+            let wiz_highlight = state.wizard_open || state.needs_onboarding(ctx_info);
+            if action_pill_button(
+                ui,
+                Some(IconKind::Sparkles),
+                if state.wizard_open {
+                    "新手引导向导 (进行中)"
+                } else {
+                    "新手引导向导"
+                },
+                tp.accent_primary,
+                wiz_highlight,
+                ctx_info.elapsed,
+            )
+            .clicked()
+            {
+                if state.wizard_open {
+                    state.wizard_open = false;
+                } else {
+                    state.open_wizard(0);
                 }
             }
 
@@ -374,7 +412,9 @@ fn render_hero_bar(
     action
 }
 
-/// 宽屏左侧 6 组 16 视图精致分组导航栏（含 `SpringPool` 活跃滑轨光条）。
+/// 宽屏左侧分层降噪导航栏：
+/// 顶部「快速上手」仅展示 4 个高频入口（新手引导、总览仪盘、网关与 QQ 身份、人格与群聊）；
+/// 其余进阶分组收进可折叠的「进阶工坊（默认收起，点一下展开）」。
 fn render_sidebar_nav(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -394,96 +434,175 @@ fn render_sidebar_nav(
                 .show(ui, |ui| {
                     let mut active_item_rect: Option<Rect> = None;
 
-                    for (g_idx, grp) in AurabotGroup::ALL.iter().enumerate() {
-                        if g_idx > 0 {
-                            ui.add_space(8.0);
+                    // ── 区块 1：快速上手（常驻展开 4 项） ──
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        let icon_sz = scaled_px(12.0);
+                        let (ir, _) = ui.allocate_exact_size(
+                            vec2(icon_sz + 2.0, icon_sz + 2.0),
+                            Sense::hover(),
+                        );
+                        paint_icon(
+                            ui.painter(),
+                            ir.center(),
+                            icon_sz,
+                            IconKind::Sparkles,
+                            tp.accent_primary,
+                            elapsed,
+                        );
+                        ui.label(bold_text("快速上手", type_scale::MICRO, tp.accent_primary));
+                    });
+                    ui.add_space(4.0);
+
+                    let quick_items: [(&str, IconKind, Option<AurabotSection>, bool); 4] = [
+                        ("新手引导", IconKind::Sparkles, None, state.wizard_open),
+                        (
+                            "总览仪盘",
+                            IconKind::VitalPulse,
+                            Some(AurabotSection::Overview),
+                            !state.wizard_open && state.active_section == AurabotSection::Overview,
+                        ),
+                        (
+                            "网关与 QQ 身份",
+                            IconKind::FederationMesh,
+                            Some(AurabotSection::Gateway),
+                            !state.wizard_open && state.active_section == AurabotSection::Gateway,
+                        ),
+                        (
+                            "人格与群聊",
+                            IconKind::Butterfly,
+                            Some(AurabotSection::Personas),
+                            !state.wizard_open
+                                && matches!(
+                                    state.active_section,
+                                    AurabotSection::Personas
+                                        | AurabotSection::GroupTitleFilter
+                                        | AurabotSection::AccessCommands
+                                )
+                                && !state.advanced_nav_expanded,
+                        ),
+                    ];
+
+                    for (label, icon, target_sec, active) in quick_items {
+                        let rect = render_sidebar_row(
+                            ui,
+                            tp,
+                            label,
+                            icon,
+                            tp.accent_primary,
+                            active,
+                            elapsed,
+                        );
+                        if let Some(r) = rect.0 {
+                            active_item_rect = Some(r);
                         }
-                        let g_accent = grp.accent(tp);
-                        ui.horizontal(|ui| {
-                            ui.add_space(4.0);
-                            let icon_sz = scaled_px(12.0);
-                            let (ir, _) = ui.allocate_exact_size(
-                                vec2(icon_sz + 2.0, icon_sz + 2.0),
-                                Sense::hover(),
-                            );
-                            paint_icon(ui.painter(), ir.center(), icon_sz, grp.icon(), g_accent, elapsed);
-                            ui.label(bold_text(grp.label_zh(), type_scale::MICRO, tp.text_muted));
-                        });
-                        ui.add_space(3.0);
-
-                        for &sec in grp.sections() {
-                            let active = state.active_section == sec;
-                            let row_h = scaled_px(30.0);
-                            let (rect, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), row_h),
-                                Sense::click(),
-                            );
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            if resp.clicked() {
-                                state.active_section = sec;
-                            }
-                            if active {
-                                active_item_rect = Some(rect);
-                            }
-
-                            let hov_t = ui_motion::animate_bool(
-                                ui.ctx(),
-                                resp.id.with("ab_nav_hov"),
-                                resp.hovered(),
-                                0.14,
-                            );
-                            let act_t = ui_motion::animate_bool(
-                                ui.ctx(),
-                                resp.id.with("ab_nav_act"),
-                                active,
-                                0.18,
-                            );
-
-                            if ui.is_rect_visible(rect) {
-                                let p = ui.painter();
-                                let blend = act_t.max(hov_t * 0.45);
-                                if blend > 0.01 {
-                                    let fill = palette::mix_color(
-                                        tp.surface_1,
-                                        g_accent,
-                                        0.10 + 0.12 * act_t,
-                                        (blend * 215.0).round() as u8,
-                                    );
-                                    p.rect_filled(rect, CornerRadius::same(tp.chip_radius()), fill);
+                        if rect.1 {
+                            match target_sec {
+                                None => state.open_wizard(state.wizard_step),
+                                Some(sec) => {
+                                    state.wizard_open = false;
+                                    state.active_section = sec;
                                 }
-                                let ic_pos = pos2(rect.left() + 16.0, rect.center().y);
-                                let ic_col = if active { g_accent } else { tp.text_muted };
-                                paint_icon(
-                                    p,
-                                    ic_pos,
-                                    scaled_px(13.0),
+                            }
+                        }
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    // ── 区块 2：进阶工坊（默认折叠，点击展开） ──
+                    let in_advanced = !state.wizard_open
+                        && !AurabotStudioState::is_quick_start_section(state.active_section);
+                    let adv_title = if state.advanced_nav_expanded {
+                        "进阶工坊 (点击收起)"
+                    } else if in_advanced {
+                        "进阶工坊 (当前在此 · 展开)"
+                    } else {
+                        "进阶工坊 (点击展开 · 13项)"
+                    };
+                    let (_, adv_clicked) = render_sidebar_row(
+                        ui,
+                        tp,
+                        adv_title,
+                        IconKind::Layers,
+                        tp.accent_secondary,
+                        state.advanced_nav_expanded || in_advanced,
+                        elapsed,
+                    );
+                    if adv_clicked {
+                        state.advanced_nav_expanded = !state.advanced_nav_expanded;
+                    }
+
+                    if state.advanced_nav_expanded {
+                        let adv_groups: [(&str, IconKind, egui::Color32, &[AurabotSection]); 5] = [
+                            (
+                                "人格与群防进阶",
+                                IconKind::ArkShield,
+                                tp.accent_highlight,
+                                &[
+                                    AurabotSection::GroupTitleFilter,
+                                    AurabotSection::AccessCommands,
+                                ],
+                            ),
+                            (
+                                "模型与表达",
+                                IconKind::Sparkles,
+                                tp.accent_secondary,
+                                AurabotGroup::ModelMedia.sections(),
+                            ),
+                            (
+                                "社交与生活",
+                                IconKind::CeladonLeaf,
+                                tp.accent_warm,
+                                AurabotGroup::SocialLife.sections(),
+                            ),
+                            (
+                                "扩展与模拟",
+                                IconKind::PluginCube,
+                                tp.semantic_info,
+                                AurabotGroup::ModulesSim.sections(),
+                            ),
+                            (
+                                "观测与安全",
+                                IconKind::DualCoreShield,
+                                tp.semantic_ok,
+                                AurabotGroup::OpsSecurity.sections(),
+                            ),
+                        ];
+
+                        for (g_title, g_icon, g_accent, secs) in adv_groups {
+                            ui.add_space(7.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                let icon_sz = scaled_px(12.0);
+                                let (ir, _) = ui.allocate_exact_size(
+                                    vec2(icon_sz + 2.0, icon_sz + 2.0),
+                                    Sense::hover(),
+                                );
+                                paint_icon(ui.painter(), ir.center(), icon_sz, g_icon, g_accent, elapsed);
+                                ui.label(bold_text(g_title, type_scale::MICRO, tp.text_muted));
+                            });
+                            ui.add_space(2.0);
+
+                            for &sec in secs {
+                                let active = !state.wizard_open && state.active_section == sec;
+                                let (opt_rect, clicked) = render_sidebar_row(
+                                    ui,
+                                    tp,
+                                    sec.label_zh(),
                                     sec.icon(),
-                                    ic_col,
+                                    g_accent,
+                                    active,
                                     elapsed,
                                 );
-
-                                let text_col = if active {
-                                    tp.text_primary
-                                } else {
-                                    tp.text_secondary
-                                };
-                                let font = if active {
-                                    egui::FontId::new(
-                                        scaled_px(type_scale::CAPTION),
-                                        crate::theme::font_family_bold(),
-                                    )
-                                } else {
-                                    egui::FontId::proportional(scaled_px(type_scale::CAPTION))
-                                };
-                                p.text(
-                                    pos2(rect.left() + 30.0, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    sec.label_zh(),
-                                    font,
-                                    text_col,
-                                );
+                                if let Some(r) = opt_rect {
+                                    active_item_rect = Some(r);
+                                }
+                                if clicked {
+                                    state.wizard_open = false;
+                                    state.active_section = sec;
+                                }
                             }
                         }
                     }
@@ -498,7 +617,11 @@ fn render_sidebar_nav(
                             SpringConfig::SNAPPY_TAB,
                             MotionChannel::SpatialGeometry,
                         );
-                        let accent = state.active_section.group().accent(tp);
+                        let accent = if state.wizard_open {
+                            tp.accent_primary
+                        } else {
+                            state.active_section.group().accent(tp)
+                        };
                         let rail = Rect::from_center_size(
                             pos2(target_rect.left() + 3.0, rail_y),
                             vec2(3.0, target_rect.height() * 0.62),
@@ -514,12 +637,76 @@ fn render_sidebar_nav(
         inner.response.rect,
         tp.card_radius,
         tp.bg_glass,
-        state.active_section.group().accent(tp),
+        if state.wizard_open {
+            tp.accent_primary
+        } else {
+            state.active_section.group().accent(tp)
+        },
         false,
     );
 }
 
-/// 窄屏顶部双层胶囊导航（上层 6 组 + 下层当前组子视图）。
+/// 侧边栏单行导航项绘制（返回 `(若激活时的 Rect, 是否被点击)`）。
+fn render_sidebar_row(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    label: &str,
+    icon: IconKind,
+    g_accent: egui::Color32,
+    active: bool,
+    elapsed: f32,
+) -> (Option<Rect>, bool) {
+    let row_h = scaled_px(30.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hov_t = ui_motion::animate_bool(ui.ctx(), resp.id.with("ab_nav_hov"), resp.hovered(), 0.14);
+    let act_t = ui_motion::animate_bool(ui.ctx(), resp.id.with("ab_nav_act"), active, 0.18);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let blend = act_t.max(hov_t * 0.45);
+        if blend > 0.01 {
+            let fill = palette::mix_color(
+                tp.surface_1,
+                g_accent,
+                0.10 + 0.12 * act_t,
+                (blend * 215.0).round() as u8,
+            );
+            p.rect_filled(rect, CornerRadius::same(tp.chip_radius()), fill);
+        }
+        let ic_pos = pos2(rect.left() + 16.0, rect.center().y);
+        let ic_col = if active { g_accent } else { tp.text_muted };
+        paint_icon(p, ic_pos, scaled_px(13.0), icon, ic_col, elapsed);
+
+        let text_col = if active {
+            tp.text_primary
+        } else {
+            tp.text_secondary
+        };
+        let font = if active {
+            egui::FontId::new(
+                scaled_px(type_scale::CAPTION),
+                crate::theme::font_family_bold(),
+            )
+        } else {
+            egui::FontId::proportional(scaled_px(type_scale::CAPTION))
+        };
+        p.text(
+            pos2(rect.left() + 30.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            text_col,
+        );
+    }
+
+    (if active { Some(rect) } else { None }, resp.clicked())
+}
+
+/// 窄屏顶部双层胶囊导航（快速上手 4 项 + 可折叠进阶工坊）。
 fn render_compact_top_nav(
     ui: &mut Ui,
     tp: &ThemePalette,
@@ -528,29 +715,52 @@ fn render_compact_top_nav(
 ) {
     let cur_group = state.active_section.group();
 
-    // 上层：6 大分组托盘
+    // 上层：快速上手 4 项 + 进阶工坊展开开关
     let tray_slot = ui.painter().add(Shape::Noop);
     let tray_inner = Frame::NONE
         .inner_margin(Margin::symmetric(6, 5))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for &grp in &AurabotGroup::ALL {
-                    let active = grp == cur_group;
-                    if nav_pill_button(
-                        ui,
-                        grp.icon(),
-                        grp.label_zh(),
-                        active,
-                        grp.accent(tp),
-                        elapsed,
-                    )
-                    .clicked()
-                        && !active
+                if nav_pill_button(
+                    ui,
+                    IconKind::Sparkles,
+                    "新手引导",
+                    state.wizard_open,
+                    tp.accent_primary,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.open_wizard(state.wizard_step);
+                }
+                for (sec, lbl) in [
+                    (AurabotSection::Overview, "总览仪盘"),
+                    (AurabotSection::Gateway, "网关与 QQ 身份"),
+                    (AurabotSection::Personas, "人格与群聊"),
+                ] {
+                    let active = !state.wizard_open && state.active_section == sec;
+                    if nav_pill_button(ui, sec.icon(), lbl, active, tp.accent_primary, elapsed)
+                        .clicked()
                     {
-                        if let Some(&first) = grp.sections().first() {
-                            state.active_section = first;
-                        }
+                        state.wizard_open = false;
+                        state.active_section = sec;
                     }
+                }
+                if nav_pill_button(
+                    ui,
+                    IconKind::Layers,
+                    if state.advanced_nav_expanded {
+                        "收起进阶"
+                    } else {
+                        "进阶工坊"
+                    },
+                    state.advanced_nav_expanded,
+                    tp.accent_secondary,
+                    elapsed,
+                )
+                .clicked()
+                {
+                    state.advanced_nav_expanded = !state.advanced_nav_expanded;
                 }
             });
         });
@@ -559,31 +769,60 @@ fn render_compact_top_nav(
         tray_slot,
         tray_inner.response.rect,
         tp.chip_radius() as f32 + 4.0,
-        cur_group.accent(tp),
+        if state.wizard_open {
+            tp.accent_primary
+        } else {
+            cur_group.accent(tp)
+        },
     );
 
-    ui.add_space(6.0);
-
-    // 下层：当前分组下的子视图胶囊
-    ui.horizontal_wrapped(|ui| {
-        let accent = cur_group.accent(tp);
-        for &sec in cur_group.sections() {
-            let active = state.active_section == sec;
-            if action_pill_button(ui, Some(sec.icon()), sec.label_zh(), accent, active, elapsed)
+    if state.advanced_nav_expanded {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for &grp in &AurabotGroup::ALL {
+                let active = !state.wizard_open && grp == cur_group;
+                if action_pill_button(
+                    ui,
+                    Some(grp.icon()),
+                    grp.label_zh(),
+                    grp.accent(tp),
+                    active,
+                    elapsed,
+                )
                 .clicked()
-            {
-                state.active_section = sec;
+                {
+                    state.wizard_open = false;
+                    if let Some(&first) = grp.sections().first() {
+                        state.active_section = first;
+                    }
+                }
             }
-        }
-    });
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let accent = cur_group.accent(tp);
+            for &sec in cur_group.sections() {
+                let active = !state.wizard_open && state.active_section == sec;
+                if action_pill_button(ui, Some(sec.icon()), sec.label_zh(), accent, active, elapsed)
+                    .clicked()
+                {
+                    state.wizard_open = false;
+                    state.active_section = sec;
+                }
+            }
+        });
+    }
 }
 
-/// 路由到当前选中的 16 视图之一。
+/// 路由到新手引导向导或当前选中的 16 视图之一。
 fn render_active_section(
     ui: &mut Ui,
     state: &mut AurabotStudioState,
     ctx_info: &AurabotContextInfo<'_>,
 ) -> Option<AurabotStudioAction> {
+    if state.wizard_open {
+        return wizard::render_setup_wizard(ui, state, ctx_info);
+    }
     match state.active_section {
         AurabotSection::Overview => overview::render_overview(ui, state, ctx_info),
         AurabotSection::Gateway => overview::render_gateway(ui, state, ctx_info),
@@ -843,5 +1082,117 @@ mod tests {
             s.direct_ws_label,
             "rustDirectWs: 实验（默认关闭，消息面由 Core 托管）"
         );
+    }
+
+    #[test]
+    fn test_aurabot_qq_identity_validation_and_patch_serialization() {
+        // 1. 清洗与边界校验（与原版 AuraBot 向导对齐）
+        assert_eq!(AurabotPublicConfigView::clean_qq_digits(" 123-456 789 "), "123456789");
+        assert!(AurabotPublicConfigView::validate_qq_identity("1234", "987654321").is_err());
+        assert!(AurabotPublicConfigView::validate_qq_identity("123456789", "123456789").is_err());
+        let ok = AurabotPublicConfigView::validate_qq_identity(" 100001 ", " 200002 ").unwrap();
+        assert_eq!(ok, ("100001".to_string(), "200002".to_string()));
+
+        // 2. 快捷身份保存与全量保存 JSON 字段严格双兼容 Rust (botQq/ownerQq) 与 Node (botQQ/ownerQQ)
+        let mut cfg = AurabotPublicConfigView::default();
+        cfg.bot_qq = " 100001 ".to_string();
+        cfg.owner_qq = " 200002 ".to_string();
+        cfg.owner_name = "阿曦".to_string();
+        cfg.gateway = "snowluma".to_string();
+        cfg.snowluma.dir = r"C:\Aurabot\snowluma".to_string();
+
+        let id_patch = cfg.to_identity_patch_json();
+        assert_eq!(id_patch["botQq"], "100001");
+        assert_eq!(id_patch["botQQ"], "100001");
+        assert_eq!(id_patch["ownerQq"], "200002");
+        assert_eq!(id_patch["ownerQQ"], "200002");
+        assert_eq!(id_patch["ownerName"], "阿曦");
+        assert_eq!(id_patch["setupDone"], true);
+
+        let full_patch = cfg.to_panel_patch_json();
+        assert_eq!(full_patch["botQq"], "100001");
+        assert_eq!(full_patch["ownerQq"], "200002");
+        assert_eq!(full_patch["setupDone"], true);
+        assert_eq!(full_patch["snowluma"]["dir"], r"C:\Aurabot\snowluma");
+        // 零明文密钥字段
+        assert!(full_patch["onebot"].get("accessToken").is_none());
+        assert!(full_patch["snowluma"].get("webuiPassword").is_none());
+
+        // 3. 自动读取已连接机器人 QQ 与群防刷屏预设
+        let mut st = AurabotStudioState::default();
+        st.status.bot_qq = "300003".to_string();
+        assert_eq!(st.try_autofill_bot_qq().as_deref(), Some("300003"));
+        assert_eq!(st.draft_config.bot_qq, "300003");
+        st.apply_wizard_group_preset(0);
+        assert_eq!(st.draft_config.group.interject_chance, 0.0);
+        assert_eq!(st.draft_config.group.engage_sec, 0);
+    }
+
+    #[test]
+    fn test_aurabot_wizard_4_steps_and_hook_pending_headless() {
+        let prev_theme = active_theme();
+        let ctx = egui::Context::default();
+        crate::theme::ensure_custom_font_families(&ctx);
+
+        let mut state = AurabotStudioState::default();
+        state.status.snowluma_running = true;
+        state.status.snowluma_attached = false;
+
+        let pending_info = AurabotContextInfo {
+            elapsed: 0.8,
+            dt: 0.016,
+            qq_gateway_status: "gateway_offline",
+            qq_gateway_hint: "SnowLuma WebUI (http://127.0.0.1:5099) 在线，等待 QQ Hook 注入 (snowluma_hook_pending)",
+            qq_probe_busy: false,
+            qq_connect_busy: false,
+            core_qq_connected: false,
+            core_aurabot_state: "offline",
+        };
+
+        assert!(state.needs_onboarding(&pending_info));
+        assert_eq!(
+            wizard::detect_gateway_wizard_state(&state, &pending_info),
+            wizard::GatewayWizardState::SnowLumaHookPending
+        );
+        assert_eq!(wizard::snowluma_webui_url(5099), "http://127.0.0.1:5099");
+        assert_eq!(wizard::snowluma_webui_url(0), "http://127.0.0.1:5099");
+
+        // 渲染总览欢迎卡 + 4 步向导全部步骤（宽屏与窄屏）
+        for step in 0..4 {
+            state.open_wizard(step);
+            let width = if step % 2 == 0 { 1120.0 } else { 720.0 };
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width, 760.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = render_aurabot_studio(ui, &mut state, &pending_info);
+                });
+            });
+            assert!(!out.shapes.is_empty(), "wizard step {step} produced empty shapes");
+        }
+
+        // 收起向导后渲染总览引导卡与行内快捷编辑
+        state.wizard_open = false;
+        state.active_section = AurabotSection::Overview;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1120.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = render_aurabot_studio(ui, &mut state, &pending_info);
+            });
+        });
+        assert!(!out.shapes.is_empty());
+
+        set_active_theme(prev_theme);
     }
 }

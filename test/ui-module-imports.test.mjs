@@ -505,7 +505,7 @@ test('7. avatars.mjs 9 态全量透传且支持 HEAD 请求', async () => {
 test('8. P1 语义一致性：galaxy / settings / setup 严格区分已连接控制通道与仅本机已安装', () => {
   for (const page of ['galaxy.html', 'settings.html', 'setup.html']) {
     const html = fs.readFileSync(path.join(WEB_DIR, page), 'utf8');
-    assert.match(html, /已安装 · 未连控制通道/, `${page} 缺少「已安装 · 未连控制通道」中性状态文案`);
+    assert.match(html, /已安装 · (?:未连控制通道|可联动)/, `${page} 缺少「已安装 · 未连控制通道 / 可联动」中性状态文案`);
     assert.doesNotMatch(
       html,
       /as-pill '\s*\+\s*\(h\.installed\s*\?\s*'ok'/,

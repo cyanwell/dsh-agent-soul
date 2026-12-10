@@ -21,10 +21,15 @@ const WATCH = [
   'mkdirSync', 'unlinkSync', 'renameSync', 'realpathSync',
 ];
 
+export const DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024; // 2 MB；滚动保留 .log + .log.1 总计 <= 4 MB
+
 let logFile = '';
 let thresholdMs = 100;
+let maxBytes = DEFAULT_LOG_MAX_BYTES;
 let installed = false;
 const totals = new Map();
+const WARN_INTERVAL_MS = 60_000;
+const lastWarnAt = new Map();
 
 // ★★★ 2026-11-17（实测抓到的自激）：探针会**把自己噎死**。
 //   现象：fs-slow.log 里 941 条记录中 **696 条是探针自己写日志**，
@@ -41,19 +46,127 @@ const PRISTINE = new Map();
 for (const name of WATCH) if (typeof fs[name] === 'function') PRISTINE.set(name, fs[name]);
 const pristineAppend = PRISTINE.get('appendFileSync') || fs.appendFileSync;
 const pristineStat = PRISTINE.get('statSync') || fs.statSync;
+const pristineRename = PRISTINE.get('renameSync') || fs.renameSync;
+const pristineUnlink = PRISTINE.get('unlinkSync') || fs.unlinkSync;
 let inProbe = false;                 // re-entrancy 闸（同步代码，单线程足够）
 
-/** 这是不是探针自己的日志文件（是 → 不计、不记）。 */
+/** 这是不是探针自己的日志文件（含滚动备份 .1；是 → 不计、不记）。 */
 function isProbeOwnedLog(p) {
   const s = String(p || '');
-  return /(fs-slow|loop-stall|sync-spans)\.log$/.test(s);
+  return /(fs-slow|loop-stall|sync-spans)\.log(\.1)?$/.test(s);
+}
+
+function reportLogError(file, stage, err, onError) {
+  if (typeof onError === 'function') {
+    try { onError(err, stage, file); } catch { /* ignore */ }
+    return;
+  }
+  const key = stage + ':' + file;
+  const now = Date.now();
+  const prev = lastWarnAt.get(key) || 0;
+  if (now - prev < WARN_INTERVAL_MS) return;
+  lastWarnAt.set(key, now);
+  try {
+    console.warn(`[log-rotate] ${stage} 失败 (${file}): ${(err && err.message) || err}`);
+  } catch { /* ignore */ }
+}
+
+/**
+ * 轻量安全日志轮转：超过 maxBytes（默认 2 MB）时原子滚动 *.log → *.log.1（覆盖旧 .1）。
+ * ★ 全程使用打桩前捕获的原生 fs 方法并置 inProbe 闸门，绝不触发探针自激、绝不阻塞主循环；
+ *   轮转失败时通过 onError 或限频 console.warn 暴露真实错误，绝不静默丢错也不拖垮业务。
+ */
+export function rotateLogIfNeeded(file, opts = {}) {
+  const target = file ? String(file) : '';
+  if (!target) return { rotated: false, backupFile: null, bytesBefore: 0, error: null };
+  const limit = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : DEFAULT_LOG_MAX_BYTES;
+  const incomingBytes = Number(opts.incomingBytes) > 0 ? Number(opts.incomingBytes) : 0;
+  const backupFile = target + '.1';
+  const statFn = opts._statSync || pristineStat;
+  const renameFn = opts._renameSync || pristineRename;
+  const unlinkFn = opts._unlinkSync || pristineUnlink;
+
+  const prevInProbe = inProbe;
+  inProbe = true;
+  try {
+    let size = 0;
+    try {
+      size = statFn(target).size;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        return { rotated: false, backupFile, bytesBefore: 0, error: null };
+      }
+      reportLogError(target, 'stat', e, opts.onError);
+      return { rotated: false, backupFile, bytesBefore: 0, error: e };
+    }
+    if (!(size > 0 && (size >= limit || size + incomingBytes > limit))) {
+      return { rotated: false, backupFile, bytesBefore: size, error: null };
+    }
+    try {
+      renameFn(target, backupFile);
+      return { rotated: true, backupFile, bytesBefore: size, error: null };
+    } catch (firstErr) {
+      try {
+        try { unlinkFn(backupFile); } catch (ue) {
+          if (!ue || ue.code !== 'ENOENT') throw ue;
+        }
+        renameFn(target, backupFile);
+        return { rotated: true, backupFile, bytesBefore: size, error: null };
+      } catch (secondErr) {
+        const err = secondErr || firstErr;
+        reportLogError(target, 'rotate', err, opts.onError);
+        return { rotated: false, backupFile, bytesBefore: size, error: err };
+      }
+    }
+  } finally {
+    inProbe = prevInProbe;
+  }
+}
+
+/** 带 2 MB 安全滚动上限的探针日志追加写入（不经 fs-watch 打桩、不静默吞错）。 */
+export function appendWithRotate(file, line, opts = {}) {
+  const target = file ? String(file) : '';
+  if (!target) {
+    return { ok: false, rotated: false, backupFile: null, bytesBefore: 0, error: new Error('empty logFile') };
+  }
+  const text = String(line ?? '');
+  const incomingBytes = Buffer.byteLength(text, 'utf8');
+  const appendFn = opts._appendFileSync || pristineAppend;
+
+  const prevInProbe = inProbe;
+  inProbe = true;
+  try {
+    const rot = rotateLogIfNeeded(target, { ...opts, incomingBytes });
+    try {
+      appendFn(target, text, 'utf8');
+      return {
+        ok: true,
+        rotated: rot.rotated,
+        backupFile: rot.backupFile,
+        bytesBefore: rot.bytesBefore,
+        error: rot.error,
+      };
+    } catch (e) {
+      reportLogError(target, 'append', e, opts.onError);
+      return {
+        ok: false,
+        rotated: rot.rotated,
+        backupFile: rot.backupFile,
+        bytesBefore: rot.bytesBefore,
+        error: e,
+      };
+    }
+  } finally {
+    inProbe = prevInProbe;
+  }
 }
 
 export function installFsWatch(opts) {
   const o = opts || {};
   logFile = o.logFile ? String(o.logFile) : '';
   thresholdMs = Number(o.thresholdMs) > 0 ? Number(o.thresholdMs) : 100;
-  if (installed || !logFile) return { installed: false, logFile, thresholdMs };
+  maxBytes = Number(o.maxBytes) > 0 ? Number(o.maxBytes) : DEFAULT_LOG_MAX_BYTES;
+  if (installed || !logFile) return { installed: false, logFile, thresholdMs, maxBytes };
   installed = true;
 
   for (const name of WATCH) {
@@ -85,19 +198,18 @@ export function installFsWatch(opts) {
                 .map((l) => l.trim().replace(/^at\s+/, '').replace(/^.*agent-soul[\\/]/, ''))
                 .join(' <- ');
             } catch { /* 抓不到栈不影响 */ }
-            // ③ 用**原函数**写，且整段上闸 —— 写日志这件事本身不进测量。
-            inProbe = true;
-            try {
-              pristineAppend(logFile, JSON.stringify({
-                at: new Date().toISOString(), fn: name, path: String(p).slice(-90), ms: Math.round(ms), size, pid: process.pid, stack: stack.slice(0, 320),
-              }) + '\n', 'utf8');
-            } finally { inProbe = false; }
-          } catch { /* 记不进去不影响业务 */ }
+            // ③ 用**原函数 + 2 MB 安全滚动**写，且整段上闸 —— 写日志这件事本身不进测量。
+            appendWithRotate(logFile, JSON.stringify({
+              at: new Date().toISOString(), fn: name, path: String(p).slice(-90), ms: Math.round(ms), size, pid: process.pid, stack: stack.slice(0, 320),
+            }) + '\n', { maxBytes });
+          } catch (err) {
+            reportLogError(logFile, 'probe', err);
+          }
         }
       }
     };
   }
-  return { installed: true, logFile, thresholdMs, watched: WATCH.length };
+  return { installed: true, logFile, thresholdMs, maxBytes, watched: WATCH.length };
 }
 
 export function fsWatchTotals() {

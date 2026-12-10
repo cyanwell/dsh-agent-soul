@@ -28,7 +28,7 @@
     margin-left: 6px;
     border-radius: 999px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 10.5px;
+    font-size: 11px;
     background: rgba(138, 196, 255, 0.16);
     color: var(--accent-ice, #8ac4ff);
   }
@@ -230,8 +230,11 @@
           </div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
+          <button class="as-btn as-btn-ghost" id="btnGoQqWizard" type="button" title="打开 4 步新手引导填写机器人 QQ 与主人 QQ">4 步新手引导 / 填 QQ 号</button>
           <button class="as-btn as-btn-ghost" id="btnQqProbe" type="button">1 · 探测网关状态</button>
           <button class="as-btn as-btn-ghost" id="btnStartSnowluma" type="button" style="display:none;border-color:var(--status-warn-border);color:var(--status-warn)" title="检测到本地 OneBot 网关离线，一键拉起 SnowLuma 并在启动后自动复探">▶ 启动 SnowLuma 网关</button>
+          <a class="as-btn as-btn-ghost" id="btnOpenSnowlumaWebui" href="http://127.0.0.1:5099" target="_blank" rel="noopener noreferrer" style="display:none;border-color:var(--status-warn-border);color:var(--status-warn);text-decoration:none" title="在浏览器打开本机 SnowLuma 控制台检查 QQ 挂载与注入状态">打开 SnowLuma WebUI (127.0.0.1:5099) ↗</a>
+          <button class="as-btn as-btn-ghost" id="btnRestartSnowluma" type="button" style="display:none" title="重启 SnowLuma 进程并在启动后重新探诊">重启 SnowLuma</button>
           <button class="as-btn as-btn-primary" id="btnQqConnect" type="button">2 · 一键打通连接</button>
         </div>
       </div>
@@ -405,6 +408,8 @@ function renderQqProbeResult(probe) {
   const detailEl = $('qqProbeDetail');
   const badge = $('badgeQq');
   const startBtn = $('btnStartSnowluma');
+  const openWebuiBtn = $('btnOpenSnowlumaWebui');
+  const restartBtn = $('btnRestartSnowluma');
 
   if (!probe || !probe.status) {
     pill.className = 'as-pill bad';
@@ -413,6 +418,8 @@ function renderQqProbeResult(probe) {
     detailEl.style.display = 'none';
     if (badge) badge.textContent = '异常';
     if (startBtn) startBtn.style.display = 'none';
+    if (openWebuiBtn) openWebuiBtn.style.display = 'none';
+    if (restartBtn) restartBtn.style.display = 'none';
     setRailStep(1, 'bad', '无法连接探诊接口');
     return;
   }
@@ -442,6 +449,21 @@ function renderQqProbeResult(probe) {
     startBtn.style.display = canStartSnowluma ? '' : 'none';
   }
 
+  const webuiReachable = Boolean(slAux && slAux.webUi && slAux.webUi.reachable);
+  const isHookPending = probe.substatus === 'snowluma_hook_pending' || (webuiReachable && probe.status !== 'ready');
+  const rawWebuiUrl = (slAux && slAux.webUi && slAux.webUi.url) || 'http://127.0.0.1:5099';
+  const safeWebuiUrl = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/i.test(String(rawWebuiUrl))
+    ? String(rawWebuiUrl)
+    : 'http://127.0.0.1:5099';
+  if (openWebuiBtn) {
+    openWebuiBtn.href = safeWebuiUrl;
+    openWebuiBtn.textContent = '打开 SnowLuma WebUI (' + safeWebuiUrl.replace(/^https?:\/\//i, '') + ') ↗';
+    openWebuiBtn.style.display = (isHookPending || webuiReachable || probe.status === 'not_logged_in') ? '' : 'none';
+  }
+  if (restartBtn) {
+    restartBtn.style.display = isHookPending ? '' : 'none';
+  }
+
   // 更新 4 步进度轨前两步（绝不回显明文 QQ 号或 Token）
   if (httpInfo.reachable || wsInfo.reachable) {
     setRailStep(1, 'ok', `HTTP ${httpInfo.reachable ? '通' : '未通'} · WS ${wsInfo.reachable ? '通' : '未通'}`);
@@ -468,9 +490,9 @@ function renderQqProbeResult(probe) {
 
   const slParts = [];
   if (slMeta) {
-    slParts.push(`<span class="as-pill ${slMeta.cls}" style="font-size:10.5px;padding:1px 7px">${escapeHtml(slMeta.label)}</span>`);
+    slParts.push(`<span class="as-pill ${slMeta.cls}" style="font-size:11px;padding:1px 7px">${escapeHtml(slMeta.label)}</span>`);
   } else if (slStatus) {
-    slParts.push(`<span class="as-pill info" style="font-size:10.5px;padding:1px 7px">${escapeHtml(slStatus)}</span>`);
+    slParts.push(`<span class="as-pill info" style="font-size:11px;padding:1px 7px">${escapeHtml(slStatus)}</span>`);
   }
   if (slInstall) {
     const dirTag = slInstall.hasDir ? '目录已配置' : '自动探测';
@@ -484,8 +506,18 @@ function renderQqProbeResult(probe) {
     slParts.push(`近期 Hook 超时 ${Number(slAux.hookLog.hookTimeoutCount || 0)} 次`);
   }
 
+  const hookGuideHtml = isHookPending
+    ? '<div style="margin-bottom:10px;padding:11px 13px;border-radius:10px;background:var(--status-warn-bg);border:1px solid var(--status-warn-border);font-size:12px;color:var(--text-secondary);line-height:1.65">' +
+        '<strong style="color:var(--status-warn)">SnowLuma WebUI 已在线，等待 QQ Hook 注入（3 步排查）：</strong><br>' +
+        '1) 请先确认本机桌面版 QQ 已登录<strong>机器人小号</strong>（你的大号可照常开着）；<br>' +
+        '2) 点击上方「打开 SnowLuma WebUI」进入 <code>' + escapeHtml(safeWebuiUrl) + '</code>，确认账号已挂载并开启 OneBot HTTP/WS 服务；<br>' +
+        '3) 挂载完成后回到此处点「1 · 探测网关状态」，若持续等待注入可点「重启 SnowLuma」。' +
+      '</div>'
+    : '';
+
   detailEl.style.display = 'block';
   detailEl.innerHTML =
+    hookGuideHtml +
     '<div class="kv-line"><span class="k">HTTP 网关</span><span class="v">' +
       escapeHtml(httpInfo.url || '—') + ' · ' + (httpInfo.reachable ? ('连通 (' + (httpInfo.statusCode || 200) + ')') : ('未通 (' + escapeHtml(httpInfo.error || 'offline') + ')')) +
     '</span></div>' +
@@ -567,6 +599,24 @@ async function startSnowlumaGateway() {
     if (btn) {
       btn.disabled = false;
       btn.textContent = '▶ 启动 SnowLuma 网关';
+    }
+  }
+}
+
+async function restartSnowlumaGateway() {
+  const btn = $('btnRestartSnowluma');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '正在重启 SnowLuma…';
+  }
+  try {
+    await apiPost('/aurabot/api/snowluma/stop', {}, { timeoutMs: 12000 }).catch(() => null);
+    await new Promise((r) => setTimeout(r, 900));
+    await startSnowlumaGateway();
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '重启 SnowLuma';
     }
   }
 }
@@ -911,8 +961,13 @@ window.addEventListener('hashchange', () => {
   if (TABS.has(h)) switchTab(h, false);
 });
 
+$('btnGoQqWizard').addEventListener('click', () => {
+  switchTab('aurabot', true);
+  studio.openWizard(1);
+});
 $('btnQqProbe').addEventListener('click', () => runQqProbe(false));
 $('btnStartSnowluma').addEventListener('click', () => startSnowlumaGateway());
+$('btnRestartSnowluma').addEventListener('click', () => restartSnowlumaGateway());
 $('btnQqConnect').addEventListener('click', () => runQqConnect());
 
 $('btnRefresh').addEventListener('click', async () => {

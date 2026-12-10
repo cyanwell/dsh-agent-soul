@@ -90,7 +90,7 @@ main.as-page.cm-root,
 }
 
 .cm-brand-sub {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -134,7 +134,7 @@ main.as-page.cm-root,
   background: var(--bg-elevated);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   letter-spacing: 0.08em;
   white-space: nowrap;
 }
@@ -206,7 +206,7 @@ main.as-page.cm-root,
 }
 
 .cm-metric-k {
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--text-muted);
@@ -282,7 +282,7 @@ main.as-page.cm-root,
 }
 
 .cm-card-sub {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -299,7 +299,7 @@ main.as-page.cm-root,
   border: 1px dashed var(--border-default);
   border-radius: var(--radius-sm);
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.6;
   text-align: center;
   background: var(--bg-input);
@@ -371,7 +371,7 @@ main.as-page.cm-root,
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 9.5px;
+  font-size: 11px;
   line-height: 1.5;
   white-space: nowrap;
   overflow: hidden;
@@ -499,7 +499,7 @@ main.as-page.cm-root,
 .sm-code {
   fill: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 7.5px;
+  font-size: 11px;
   letter-spacing: 0.04em;
   text-anchor: middle;
   pointer-events: none;
@@ -539,7 +539,7 @@ main.as-page.cm-root,
 .sm-cap text {
   fill: var(--text-secondary);
   font-family: var(--font-sans);
-  font-size: 8.5px;
+  font-size: 11px;
   text-anchor: middle;
   pointer-events: none;
 }
@@ -547,7 +547,7 @@ main.as-page.cm-root,
 .sm-more {
   fill: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 11px;
   text-anchor: middle;
   pointer-events: none;
 }
@@ -555,7 +555,7 @@ main.as-page.cm-root,
 .sm-self-badge {
   fill: var(--accent-violet);
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 11px;
   text-anchor: middle;
   pointer-events: none;
 }
@@ -570,7 +570,7 @@ main.as-page.cm-root,
 .sm-unmapped-title {
   fill: var(--status-warn);
   font-family: var(--font-sans);
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 600;
   text-anchor: start;
   letter-spacing: 0.04em;
@@ -583,7 +583,7 @@ main.as-page.cm-root,
   flex-wrap: wrap;
   padding: 5px 2px 0;
   color: var(--text-muted);
-  font-size: 9px;
+  font-size: 11px;
 }
 
 .sm-caption .sm-key {
@@ -631,7 +631,7 @@ main.as-page.cm-root,
 }
 
 .ss-tier-name {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
   color: var(--text-secondary);
@@ -640,7 +640,7 @@ main.as-page.cm-root,
 .ss-tier-count {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -709,7 +709,7 @@ main.as-page.cm-root,
 
 .ss-role {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -725,7 +725,7 @@ main.as-page.cm-root,
   background: var(--bg-input);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   letter-spacing: 0.04em;
   white-space: nowrap;
 }
@@ -746,7 +746,7 @@ main.as-page.cm-root,
 
 .ss-model {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-secondary);
   max-width: 100%;
   overflow: hidden;
@@ -756,7 +756,7 @@ main.as-page.cm-root,
 
 .ss-sot {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--accent-ice);
   background: var(--bg-hover);
   border: 1px solid var(--border-subtle);
@@ -811,7 +811,7 @@ main.as-page.cm-root,
 .ss-budget-label {
   flex: 0 0 auto;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -846,7 +846,7 @@ main.as-page.cm-root,
   display: flex;
   align-items: flex-start;
   gap: 4px;
-  font-size: 9px;
+  font-size: 11px;
   line-height: 1.4;
   color: var(--status-warn);
 }
@@ -901,14 +901,14 @@ main.as-page.cm-root,
   gap: 4px;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-primary);
   white-space: nowrap;
 }
 
 .dg-lock-scope {
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -917,7 +917,7 @@ main.as-page.cm-root,
 }
 
 .dg-lock-meta {
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -934,7 +934,7 @@ main.as-page.cm-root,
   align-items: center;
   gap: 5px;
   min-width: 0;
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--status-warn);
 }
 
@@ -968,7 +968,7 @@ main.as-page.cm-root,
   margin-bottom: 4px;
   border-bottom: 1px dashed var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: 0.08em;
   color: var(--text-muted);
 }
@@ -983,7 +983,7 @@ main.as-page.cm-root,
   align-items: center;
   gap: 4px;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
   margin-bottom: 3px;
   overflow: hidden;
@@ -1033,7 +1033,7 @@ main.as-page.cm-root,
 }
 
 .dg-node-title {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
@@ -1044,7 +1044,7 @@ main.as-page.cm-root,
 .dg-node-id {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -1060,7 +1060,7 @@ main.as-page.cm-root,
 .dg-scope {
   margin-top: 2px;
   font-family: var(--font-mono);
-  font-size: 8px;
+  font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1069,7 +1069,7 @@ main.as-page.cm-root,
 
 .dg-wait-badge {
   margin-top: 3px;
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--status-warn);
   line-height: 1.35;
 }
@@ -1107,7 +1107,7 @@ main.as-page.cm-root,
 }
 
 .pn-sec-title {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.07em;
   color: var(--text-secondary);
@@ -1117,7 +1117,7 @@ main.as-page.cm-root,
 .pn-sec-sub {
   margin-left: auto;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -1134,7 +1134,7 @@ main.as-page.cm-root,
 
 .pn-k {
   flex: 0 0 auto;
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -1142,7 +1142,7 @@ main.as-page.cm-root,
 .pn-v {
   margin-left: auto;
   min-width: 0;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-primary);
   text-align: right;
   overflow: hidden;
@@ -1150,7 +1150,7 @@ main.as-page.cm-root,
   white-space: nowrap;
 }
 
-.pn-v.is-mono { font-family: var(--font-mono); font-size: 9px; color: var(--text-secondary); }
+.pn-v.is-mono { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }
 .pn-v.is-ok { color: var(--status-ok); }
 .pn-v.is-warn { color: var(--status-warn); }
 .pn-v.is-bad { color: var(--status-bad); }
@@ -1182,7 +1182,7 @@ main.as-page.cm-root,
   gap: 6px;
   margin-top: 2px;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1203,7 +1203,7 @@ main.as-page.cm-root,
   border: 1px solid var(--border-subtle);
   background: var(--bg-input);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
 }
@@ -1231,7 +1231,7 @@ main.as-page.cm-root,
   border-radius: var(--radius-sm);
   background: var(--status-warn-bg);
   color: var(--status-warn);
-  font-size: 9px;
+  font-size: 11px;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
@@ -1257,7 +1257,7 @@ main.as-page.cm-root,
   min-width: 0;
   padding: 2px 0;
   border-bottom: 1px dashed var(--border-subtle);
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   line-height: 1.45;
 }
@@ -1267,7 +1267,7 @@ main.as-page.cm-root,
 .pn-li .pn-li-i {
   flex: 0 0 auto;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1282,14 +1282,14 @@ main.as-page.cm-root,
 
 .pn-empty {
   color: var(--text-muted);
-  font-size: 9.5px;
+  font-size: 11px;
   padding: 4px 0;
 }
 
 .pn-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 9px;
+  font-size: 11px;
   table-layout: fixed;
 }
 
@@ -1307,11 +1307,11 @@ main.as-page.cm-root,
 .pn-table th {
   color: var(--text-muted);
   font-weight: 600;
-  font-size: 8.5px;
+  font-size: 11px;
   letter-spacing: 0.04em;
 }
 
-.pn-table td.is-mono { font-family: var(--font-mono); font-size: 8.5px; }
+.pn-table td.is-mono { font-family: var(--font-mono); font-size: 11px; }
 .pn-table td.is-bad { color: var(--status-bad); }
 .pn-table td.is-warn { color: var(--status-warn); }
 .pn-table td.is-ok { color: var(--status-ok); }
@@ -1330,7 +1330,7 @@ main.as-page.cm-root,
   background: var(--bg-input);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -1371,7 +1371,7 @@ main.as-page.cm-root,
   gap: 5px;
   min-width: 0;
   font-family: var(--font-mono);
-  font-size: 8.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1388,7 +1388,7 @@ main.as-page.cm-root,
 
 .pn-entry-text {
   margin-top: 1px;
-  font-size: 9.5px;
+  font-size: 11px;
   color: var(--text-secondary);
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -1475,7 +1475,7 @@ main.as-page.cm-root,
 .cm-root .as-drawer-sub {
   margin-top: 2px;
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-muted);
   overflow-wrap: anywhere;
 }
@@ -1517,14 +1517,14 @@ main.as-page.cm-root,
   gap: 3px 8px;
   padding: 4px 0;
   border-bottom: 1px dashed var(--border-subtle);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .as-kv:last-child { border-bottom: 0; }
 
 .as-kv-k {
   color: var(--text-muted);
-  font-size: 9.5px;
+  font-size: 11px;
   overflow-wrap: anywhere;
 }
 
@@ -1536,7 +1536,7 @@ main.as-page.cm-root,
 
 .as-kv-v.is-mono {
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
@@ -1546,7 +1546,7 @@ main.as-page.cm-root,
 
 .as-section-title {
   margin: 12px 0 4px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1561,7 +1561,7 @@ main.as-page.cm-root,
   background: var(--bg-input);
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 11px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

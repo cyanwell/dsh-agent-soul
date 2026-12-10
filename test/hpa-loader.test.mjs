@@ -31,7 +31,7 @@ const cordisSource = (file = 'demo-plugin.mjs') => ({
 
 test('默认管道：cordis 优先，legacy 兜底', () => {
   const p = createAdapterPipeline(createDefaultAdapters());
-  assert.deepStrictEqual(p.list(), ['adapter-cordis', 'adapter-legacy', 'adapter-npm']);
+  assert.deepStrictEqual(p.list(), ['adapter-cordis', 'adapter-entrypoint', 'adapter-legacy', 'adapter-npm']);
 });
 
 test('管道拒绝没有 adapter.matches 的东西', () => {

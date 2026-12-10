@@ -57,6 +57,7 @@ import { gatherStatus, measureCacheBytes as measureCacheBytesOf } from './status
 //   两个页面各算各的，正是「0 / 3」和「1 条台账」这类死读数活下来的方式。
 import { huanqiCard, readHuanqi } from '../organs/huanqi-read.mjs';
 import { wakerCard, readWakerLedger } from '../organs/waker-read.mjs';
+import { isWakerPath, handleWakerApi } from '../adapters/waker-http.mjs';
 // ★ 2026-11-10（E/F 切片）：回执与哨兵结果的**只读**出口 —— 读法与状态台同一实现。
 import { readCleanupState } from '../organs/cleanup.mjs';
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
@@ -2077,6 +2078,16 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ledgerService,
           getEchoStore: typeof echoStore === 'function' ? echoStore : () => echoStore,
           readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— 唤醒台账 HTTP 路由 (/api/waker*) —— 与 core-entry 共享同一份 handleWakerApi
+      if (isWakerPath(req)) {
+        const handled = await handleWakerApi(req, res, {
+          ledger,
+          config,
+          log: (m) => { if (!config || !config.quiet) console.log(m); },
         });
         if (handled) return;
       }
@@ -4174,6 +4185,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return await handleToolOutputsHttp(req, res, {
             sidRaw: mToolOut[1], callIdRaw: mToolOut[2], url, store, loop,
             isLoopbackReq, json,
+            redactArtifactText,
+            sliceUtf8ByMaxBytes,
+            sanitizeToolArgsForHttp,
+            maxHttpBytes: TOOL_OUTPUT_HTTP_MAX_BYTES,
           });
         }
       }

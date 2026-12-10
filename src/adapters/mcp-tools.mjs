@@ -5,7 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { SessionStore } from '../session/store.mjs';
-import { loadConfig, appRoot, devPathOr } from '../config.mjs';
+import { loadConfig, appRoot, devPathOr, personaFilesOf, DEFAULTS } from '../config.mjs';
 import { check as guardCheck, redactText as guardRedact, redactEvidence as guardRedactEvidence, redactBody as guardBody } from '../organs/guard.mjs';
 import { diagnose } from '../organs/diagnose.mjs';
 import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs';
@@ -1721,8 +1721,8 @@ async function callToolCore(name, args, ctx = {}) {
 
   if (name === 'soul_persona') {
     const { PersonaLayer } = await import('../persona/layer.mjs');
-    const p = new PersonaLayer({ budget: (cfg.persona && cfg.persona.budget) || 80000 });
-    const r = p.load((cfg.persona && cfg.persona.files) || [], { root: ROOT });
+    const p = new PersonaLayer({ budget: (cfg.persona && cfg.persona.budget) || DEFAULTS.persona.budget });
+    const r = p.load(personaFilesOf(cfg), { root: ROOT });
     const out = p.render();
     return out.text
       + '\n\n---\n已装 ' + r.loaded + ' 个文件，' + out.used + 'B / 预算 ' + out.budget + 'B'

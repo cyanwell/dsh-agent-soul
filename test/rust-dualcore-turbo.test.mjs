@@ -120,7 +120,10 @@ test('Rust kernel v0.4.0: binary zero user-path leak & health version/features',
     const hl = await kernel.health();
     assert.equal(hl.ok, true);
     assert.equal(hl.engine, 'rust');
-    assert.equal(hl.version, '0.4.0');
+    const cargoToml = fs.readFileSync(path.resolve(REPO_ROOT, 'native/agent-soul-kernel/Cargo.toml'), 'utf8');
+    const cargoVerMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+    assert.ok(cargoVerMatch, 'Cargo.toml should declare package version');
+    assert.equal(hl.version, cargoVerMatch[1]);
     assert.ok(Array.isArray(hl.features));
     for (const feat of ['index', 'search-2gram', 'diagnose-stream', 'peer-probe', 'dsh-turbo-proxy', 'fs-sweep']) {
       assert.ok(hl.features.includes(feat), `missing feature: ${feat}`);

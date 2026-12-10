@@ -373,7 +373,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-    font-size: 10.5px;
+    font-size: 11px;
     padding: 2px 7px;
     border-radius: 6px;
     border: 1px solid var(--status-info-border, rgba(138, 196, 255, 0.28));
@@ -700,7 +700,7 @@
       </button>
       <button class="cog-subtab-btn" data-sub="always-on" type="button" role="tab" aria-selected="false">
         <span>◎ 常驻意图与情绪池 · Always-On v2.5</span>
-        <span class="as-pill info" id="aoiNavBadge" style="font-size:10px;padding:1px 6px">待探测</span>
+        <span class="as-pill info" id="aoiNavBadge" style="font-size:11px;padding:1px 6px">待探测</span>
       </button>
     </div>
     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
@@ -734,7 +734,7 @@
       <div class="dv-stat clickable" id="statContinuityCard" title="点击切到新会话初始化工作区">
         <div class="dv-stat-label">
           <span>新会话初始化</span>
-          <button class="as-btn as-btn-ghost" id="btnQuickDisarm" type="button" style="display:none;padding:1px 6px;font-size:10.5px">撤回</button>
+          <button class="as-btn as-btn-ghost" id="btnQuickDisarm" type="button" style="display:none;padding:1px 6px;font-size:11px">撤回</button>
         </div>
         <div class="dv-stat-val" id="stArmState">待命</div>
         <div class="dv-stat-sub" id="stArmSub">默认不自动注入</div>
@@ -1350,8 +1350,8 @@ async function loadCognitiveTimeline() {
     return '<div class="cog-tl-item src-' + escapeHtml(ev.source || 'cognitive') + '">' +
       '<div class="cog-tl-head">' +
         '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
-          '<span class="as-pill ' + pCls + '" style="font-size:10.5px">' + escapeHtml(pLabel) + '</span>' +
-          (ev.eventType ? '<span class="as-pill" style="font-size:10.5px;font-family:var(--font-mono)">' + escapeHtml(ev.eventType) + '</span>' : '') +
+          '<span class="as-pill ' + pCls + '" style="font-size:11px">' + escapeHtml(pLabel) + '</span>' +
+          (ev.eventType ? '<span class="as-pill" style="font-size:11px;font-family:var(--font-mono)">' + escapeHtml(ev.eventType) + '</span>' : '') +
           '<strong>' + escapeHtml(ev.title || ev.eventType || '认知事件') + '</strong>' +
         '</div>' +
         '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(ev.at) + '</span>' +
@@ -2004,7 +2004,7 @@ function renderAlwaysOnIntent(d) {
         '<span class="aoi-emo-val">' + val.toFixed(2) + 'x</span>' +
       '</div>' +
       '<div class="aoi-emo-bar"><div class="aoi-emo-fill" style="width:' + pct.toFixed(1) + '%;background:' + meta.grad + '"></div></div>' +
-      '<div style="display:flex;justify-content:space-between;font-size:10.5px;color:var(--text-muted)">' +
+      '<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted)">' +
         '<span>语用簇：' + escapeHtml(meta.cluster) + '</span>' +
         '<span>0.30 – 2.00</span>' +
       '</div>' +
@@ -2085,8 +2085,8 @@ function renderAlwaysOnIntent(d) {
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">' +
             '<strong style="font-size:13px">' + escapeHtml(s.label || s.sensorKey) + '</strong>' +
             '<div style="display:flex;gap:4px">' +
-              '<span class="as-pill ' + (isDropIn ? 'violet' : '') + '" style="font-size:10px">' + (isDropIn ? '外挂' : '内置') + '</span>' +
-              '<span class="as-pill ' + (s.available ? 'ok' : 'warn') + '" style="font-size:10px">' + (s.available ? '已就绪' : '不可用') + '</span>' +
+              '<span class="as-pill ' + (isDropIn ? 'violet' : '') + '" style="font-size:11px">' + (isDropIn ? '外挂' : '内置') + '</span>' +
+              '<span class="as-pill ' + (s.available ? 'ok' : 'warn') + '" style="font-size:11px">' + (s.available ? '已就绪' : '不可用') + '</span>' +
             '</div>' +
           '</div>' +
           '<div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">key: ' + escapeHtml(s.sensorKey || '') + (s.liveSample ? (' · ' + escapeHtml(s.liveSample)) : '') + '</div>' +
@@ -2125,7 +2125,7 @@ function renderAlwaysOnIntent(d) {
         '<div class="aoi-history-row">' +
           '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
             '<div style="display:flex;align-items:center;gap:6px">' +
-              '<span class="as-pill ' + (it.kind === 'event' ? 'info' : 'violet') + '" style="font-size:10px">' + escapeHtml(it.badge) + '</span>' +
+              '<span class="as-pill ' + (it.kind === 'event' ? 'info' : 'violet') + '" style="font-size:11px">' + escapeHtml(it.badge) + '</span>' +
               '<strong>' + escapeHtml(it.title) + '</strong>' +
             '</div>' +
             '<span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">' + fmtTime(it.at) + '</span>' +

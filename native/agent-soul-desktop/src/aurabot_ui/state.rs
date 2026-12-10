@@ -171,7 +171,7 @@ impl AurabotSection {
     pub fn label_zh(self) -> &'static str {
         match self {
             Self::Overview => "总览仪盘",
-            Self::Gateway => "网关与连接",
+            Self::Gateway => "网关与 QQ 身份",
             Self::Personas => "人格工坊",
             Self::GroupTitleFilter => "群聊与头衔防护",
             Self::AccessCommands => "权限与命令",
@@ -1142,6 +1142,7 @@ pub struct AurabotPublicConfigView {
     pub enabled: bool,
     pub dry_run: bool,
     pub debug: bool,
+    pub setup_done: bool,
     #[serde(alias = "botQQ")]
     pub bot_qq: String,
     #[serde(alias = "ownerQQ")]
@@ -1212,6 +1213,7 @@ impl Default for AurabotPublicConfigView {
             enabled: false,
             dry_run: true,
             debug: false,
+            setup_done: false,
             bot_qq: String::new(),
             owner_qq: String::new(),
             owner_name: "主人".to_string(),
@@ -1283,16 +1285,61 @@ impl Default for AurabotPublicConfigView {
 }
 
 impl AurabotPublicConfigView {
+    /// 仅提取 ASCII 数字清洗 QQ 号。
+    pub fn clean_qq_digits(raw: &str) -> String {
+        raw.chars().filter(|c| c.is_ascii_digit()).collect()
+    }
+
+    /// 校验机器人 QQ 与主人 QQ（与原版 AuraBot 新手引导一致：5-11 位数字且不可相同）。
+    pub fn validate_qq_identity(bot_qq: &str, owner_qq: &str) -> Result<(String, String), String> {
+        let bot = Self::clean_qq_digits(bot_qq);
+        let owner = Self::clean_qq_digits(owner_qq);
+        if !(5..=11).contains(&bot.len()) {
+            return Err("机器人 QQ 号应为 5 到 11 位数字（强烈建议使用小号）".to_string());
+        }
+        if !(5..=11).contains(&owner.len()) {
+            return Err("主人 QQ 号应为 5 到 11 位数字（填写你的常用大号）".to_string());
+        }
+        if bot == owner {
+            return Err("机器人 QQ 号和主人 QQ 号不能是同一个账号".to_string());
+        }
+        Ok((bot, owner))
+    }
+
+    /// 序列化快捷身份保存补丁（同时兼容 Rust `botQq/ownerQq` 与 Node `botQQ/ownerQQ`）。
+    pub fn to_identity_patch_json(&self) -> Value {
+        let bot = Self::clean_qq_digits(&self.bot_qq);
+        let owner = Self::clean_qq_digits(&self.owner_qq);
+        let name = if self.owner_name.trim().is_empty() {
+            "主人"
+        } else {
+            self.owner_name.trim()
+        };
+        let setup_done = self.setup_done || (!bot.is_empty() && !owner.is_empty());
+        json!({
+            "botQq": bot,
+            "botQQ": bot,
+            "ownerQq": owner,
+            "ownerQQ": owner,
+            "ownerName": name,
+            "ownerLevel": self.owner_level,
+            "setupDone": setup_done,
+        })
+    }
+
     /// 序列化为提交给 Rust `/api/aurabot/rust/api/config` 与 Node `/aurabot/api/save` 的双兼容脱敏补丁 JSON。
     pub fn to_panel_patch_json(&self) -> Value {
+        let bot = Self::clean_qq_digits(&self.bot_qq);
+        let owner = Self::clean_qq_digits(&self.owner_qq);
         json!({
             "enabled": self.enabled,
             "dryRun": self.dry_run,
             "debug": self.debug,
-            "botQq": self.bot_qq,
-            "botQQ": self.bot_qq,
-            "ownerQq": self.owner_qq,
-            "ownerQQ": self.owner_qq,
+            "setupDone": self.setup_done || (!bot.is_empty() && !owner.is_empty()),
+            "botQq": bot,
+            "botQQ": bot,
+            "ownerQq": owner,
+            "ownerQQ": owner,
             "ownerName": self.owner_name,
             "ownerLevel": self.owner_level,
             "longTasks": self.long_tasks,
@@ -1628,6 +1675,21 @@ pub struct AurabotStudioState {
     pub last_backup_preview: Option<String>,
     pub notice_text: Option<String>,
     pub notice_is_err: bool,
+
+    // 4 步极速新手引导与导航分层降噪状态
+    pub wizard_open: bool,
+    pub wizard_step: usize,
+    pub wizard_model_custom: bool,
+    /// 0 = 仅 @ 提及回复（推荐防刷屏），1 = 适度参与讨论，2 = 积极互动
+    pub wizard_group_preset: u8,
+    pub wizard_test_group: String,
+    /// 完成引导后等待本次 SaveConfig 落盘再自动触发 ConnectGateway
+    pub wizard_finish_pending_connect: bool,
+    pub welcome_banner_dismissed: bool,
+    /// 左侧「进阶工坊」默认折叠，降低新手认知负担
+    pub advanced_nav_expanded: bool,
+    /// 总览页快捷编辑 QQ 身份展开开关
+    pub overview_identity_edit_open: bool,
 }
 
 impl Default for AurabotStudioState {
@@ -1776,6 +1838,15 @@ impl Default for AurabotStudioState {
             last_backup_preview: None,
             notice_text: None,
             notice_is_err: false,
+            wizard_open: false,
+            wizard_step: 0,
+            wizard_model_custom: false,
+            wizard_group_preset: 0,
+            wizard_test_group: String::new(),
+            wizard_finish_pending_connect: false,
+            welcome_banner_dismissed: false,
+            advanced_nav_expanded: false,
+            overview_identity_edit_open: true,
         };
         st.springs.snap("dirty_bar", 0.0);
         st
@@ -1987,5 +2058,85 @@ impl AurabotStudioState {
         self.runtime_log_counts
             .error
             .max(self.status.recent_error_count)
+    }
+
+    /// 是否需要提示新手引导：机器人 QQ 或主人 QQ 尚未填写，且 QQ 通道未连通。
+    pub fn needs_onboarding(&self, ctx_info: &AurabotContextInfo<'_>) -> bool {
+        let missing_identity = self.draft_config.bot_qq.trim().is_empty()
+            || self.draft_config.owner_qq.trim().is_empty();
+        if !missing_identity {
+            return false;
+        }
+        let ch = resolve_aurabot_channel_status(
+            &self.status,
+            ctx_info,
+            self.draft_config.rust_direct_ws,
+        );
+        !ch.qq_channel_connected
+    }
+
+    /// 打开 4 步极速新手引导向导并同步当前草稿推导的预设项。
+    pub fn open_wizard(&mut self, step: usize) {
+        self.wizard_open = true;
+        self.wizard_step = step.min(3);
+        self.wizard_model_custom = !self.draft_config.model.provider.trim().is_empty()
+            || !self.draft_config.model.model.trim().is_empty()
+            || !self.draft_config.model.base_url.trim().is_empty();
+        self.wizard_group_preset = if self.draft_config.group.interject_chance <= 0.001
+            && self.draft_config.group.engage_sec == 0
+        {
+            0
+        } else if self.draft_config.group.interject_chance <= 0.20 {
+            1
+        } else {
+            2
+        };
+    }
+
+    /// 应用向导步骤 4 的群聊响应策略预设（0=仅@防刷屏，1=适度参与，2=积极互动）。
+    pub fn apply_wizard_group_preset(&mut self, preset: u8) {
+        self.wizard_group_preset = preset.min(2);
+        match self.wizard_group_preset {
+            0 => {
+                self.draft_config.group.interject_chance = 0.0;
+                self.draft_config.group.engage_sec = 0;
+                self.draft_config.group.cooldown_sec = 120;
+                self.draft_config.group.max_per_hour = 6;
+            }
+            1 => {
+                self.draft_config.group.interject_chance = 0.15;
+                self.draft_config.group.engage_sec = 0;
+                self.draft_config.group.cooldown_sec = 90;
+                self.draft_config.group.max_per_hour = 6;
+            }
+            _ => {
+                self.draft_config.group.interject_chance = 0.35;
+                self.draft_config.group.engage_sec = 45;
+                self.draft_config.group.cooldown_sec = 60;
+                self.draft_config.group.max_per_hour = 12;
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// 识别当前分区是否属于顶部「快速上手」高频区（其余归入可折叠的「进阶工坊」）。
+    pub fn is_quick_start_section(section: AurabotSection) -> bool {
+        matches!(
+            section,
+            AurabotSection::Overview
+                | AurabotSection::Gateway
+                | AurabotSection::Personas
+        )
+    }
+
+    /// 尝试从已连接状态（`status.bot_qq`）自动回填机器人 QQ 号。
+    pub fn try_autofill_bot_qq(&mut self) -> Option<String> {
+        let detected = AurabotPublicConfigView::clean_qq_digits(&self.status.bot_qq);
+        if (5..=11).contains(&detected.len()) {
+            self.draft_config.bot_qq = detected.clone();
+            self.mark_dirty();
+            return Some(detected);
+        }
+        None
     }
 }

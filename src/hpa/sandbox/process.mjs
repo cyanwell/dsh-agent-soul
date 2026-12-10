@@ -30,9 +30,20 @@ export function createProcessTransport(entryFile = PROCESS_ENTRY, options = {}) 
     send(msg) {
       child.send(msg);
     },
+    ref() {
+      if (child && typeof child.ref === 'function') child.ref();
+    },
+    unref() {
+      if (child && typeof child.unref === 'function') child.unref();
+    },
     async close() {
-      try { if (child && child.connected) child.disconnect(); } catch { /* 已经断开 */ }
-      try { if (child) child.kill(); } catch { /* 已经结束 */ }
+      const c = child;
+      child = null;
+      if (!c) return;
+      try { c.removeAllListeners(); } catch { /* ignore */ }
+      try { if (c.connected) c.disconnect(); } catch { /* 已经断开 */ }
+      try { if (typeof c.unref === 'function') c.unref(); } catch { /* ignore */ }
+      try { c.kill(); } catch { /* 已经结束 */ }
     },
   };
 }

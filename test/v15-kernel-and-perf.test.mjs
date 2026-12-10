@@ -489,7 +489,7 @@ test('v1.5.0 [6]: rust-dualcore-turbo.test.mjs unifies findKernelBinary and gate
   assert.ok(src.includes('findKernelBinary({ root: REPO_ROOT })'));
   assert.ok(src.includes("process.env.AGENT_SOUL_ALLOW_RUST_SKIP === '1'"));
   assert.ok(src.includes('assert.fail('));
-  assert.ok(src.includes("'0.4.0'"));
+  assert.ok(src.includes('hl.version') && src.includes('Cargo.toml'));
   assert.ok(src.includes("'fs-sweep'"));
 });
 

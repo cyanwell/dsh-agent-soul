@@ -233,7 +233,7 @@ test('三个真内置插件都能经 legacy 适配器装进 HPA host，且停用
 
 test('默认管道：cordis 优先，legacy 兜底', () => {
   const pipe = createAdapterPipeline(createDefaultAdapters());
-  assert.deepStrictEqual(pipe.list(), ['adapter-cordis', 'adapter-legacy', 'adapter-npm']);
+  assert.deepStrictEqual(pipe.list(), ['adapter-cordis', 'adapter-entrypoint', 'adapter-legacy', 'adapter-npm']);
 
   const cordisSrc = { file: 'a.mjs', module: { apply() {} } };
   assert.strictEqual(pipe.resolve(cordisSrc).id, 'adapter-cordis');

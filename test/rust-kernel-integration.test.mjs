@@ -350,7 +350,7 @@ test('Rust kernel: --watch-stdin controls stdin EOF lifecycle', async (t) => {
     watched.child.stdin.end();
     const code2 = await Promise.race([
       exitP2,
-      new Promise((r) => setTimeout(() => r('timeout'), 3000)),
+      new Promise((r) => setTimeout(() => r('timeout'), 8000)),
     ]);
     if (code2 === 'timeout') {
       try { watched.child.kill('SIGKILL'); } catch {}

@@ -1,0 +1,10 @@
+{
+  "name": "@hpa-test/word-counter",
+  "version": "1.2.3",
+  "description": "HPA npm adapter test fixture for word counting",
+  "type": "module",
+  "main": "index.mjs",
+  "hpa": {
+    "capabilities": ["tool"]
+  }
+}

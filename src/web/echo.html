@@ -114,7 +114,7 @@
     box-shadow: 0 2px 8px rgba(22, 32, 51, 0.10), inset 0 0 0 1px rgba(37, 99, 235, 0.25);
   }
   .scope-tag {
-    font-size: 10px;
+    font-size: 11px;
     font-family: var(--font-mono);
     padding: 1px 5px;
     border-radius: 999px;
@@ -189,7 +189,7 @@
   }
   .tab-badge {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     padding: 0 6px;
     border-radius: 999px;
     background: rgba(148, 179, 255, 0.14);
@@ -927,7 +927,7 @@
   }
   .star-rel-cnt {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     opacity: 0.82;
   }
   .star-stage-grid {
@@ -1042,7 +1042,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
   }
-  .star-insp-kpi .k { font-size: 10.5px; color: var(--text-muted); }
+  .star-insp-kpi .k { font-size: 11px; color: var(--text-muted); }
   .star-insp-kpi .v { font-size: 14px; font-weight: 600; font-family: var(--font-mono); color: var(--text-primary); margin-top: 2px; }
   .star-rel-group {
     padding: 9px 10px;
@@ -3189,7 +3189,7 @@ function renderStarInspector() {
         const nbLbl = (nb && (nb.label || nb.ptr)) || it.neighborId;
         return '<button type="button" class="star-neighbor-btn" data-star-jump="' + escapeHtml(it.neighborId) + '">' +
           '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + escapeHtml(nbLbl) + '</span>' +
-          '<span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);flex:none">w=' + Number(it.weight || 1).toFixed(2) + '</span>' +
+          '<span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);flex:none">w=' + Number(it.weight || 1).toFixed(2) + '</span>' +
         '</button>';
       }).join('') +
     '</div>';
@@ -3362,7 +3362,7 @@ function bindStarMapEvents() {
       const relDef = STAR_REL_MAP[hit.kind === 'mo' ? 'mo_anchor' : normalizeStarRel(hit.primaryRelation)] || STAR_RELATIONS[4];
       tip.innerHTML =
         '<strong>' + escapeHtml(hit.label || hit.ptr || hit.nodeId) + '</strong>' +
-        '<div style="color:var(--text-muted);font-size:10.5px;margin-top:2px">' +
+        '<div style="color:var(--text-muted);font-size:11px;margin-top:2px">' +
           escapeHtml(relDef.zh) + ' · 度数 ' + (hit.degree || 0) + ' · calls ' + (hit.calls || 0) +
         '</div>';
       tip.style.display = 'block';
@@ -3606,7 +3606,7 @@ async function loadLedgerTab() {
     const t = btn.dataset.ftype || '';
     const cnt = t ? (byType[t] ?? 0) : (stats.total ?? rows.length);
     const baseText = t ? (t + ' · ' + ((LEDGER_TYPE_META[t] && LEDGER_TYPE_META[t].label) || t)) : '全部';
-    btn.innerHTML = '<span>' + escapeHtml(baseText) + '</span><span style="opacity:.72;font-family:var(--font-mono);font-size:10.5px">' + formatNum(cnt) + '</span>';
+    btn.innerHTML = '<span>' + escapeHtml(baseText) + '</span><span style="opacity:.72;font-family:var(--font-mono);font-size:11px">' + formatNum(cnt) + '</span>';
     btn.classList.toggle('active', t === S.ledger.filterType);
   });
 
@@ -4047,7 +4047,7 @@ function renderHmmFocusCard(push, isCurrentTurn, isFreshPush, threshold, maxW) {
                 : (step.kind === 'spread-1hop' ? '↝ 1 跳图扩散' : (step.kind === 'spread-2hop' ? '↝ 2 跳图扩散' : step.kind));
               const kindPill = step.kind === 'seed' ? 'info' : 'violet';
               const termsHtml = Array.isArray(step.terms) && step.terms.length
-                ? step.terms.map((t) => '<span class="as-pill" style="font-size:10.5px;padding:1px 6px">' + escapeHtml(t) + '</span>').join('')
+                ? step.terms.map((t) => '<span class="as-pill" style="font-size:11px;padding:1px 6px">' + escapeHtml(t) + '</span>').join('')
                 : '';
               return '<div class="trace-step kind-' + escapeHtml(step.kind || 'seed') + (isTarget ? ' is-target' : '') + '">' +
                 '<div class="trace-step-head">' +
@@ -4333,7 +4333,7 @@ function renderStorageHealthCard(raw) {
             ? '当前处于半迁移过渡期，热库旧向量表严禁直接删除，请先完成 vectors.sqlite 完整同步与一致性核验后再清理。'
             : String(rec.message || '');
           return '<div style="padding:7px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border-subtle);font-size:12px;line-height:1.55">' +
-            '<span class="as-pill ' + cls + '" style="margin-right:6px;font-size:10.5px">' + escapeHtml(rec.code || sev) + '</span>' +
+            '<span class="as-pill ' + cls + '" style="margin-right:6px;font-size:11px">' + escapeHtml(rec.code || sev) + '</span>' +
             escapeHtml(safeMsg) +
           '</div>';
         }).join('') +

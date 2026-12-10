@@ -52,15 +52,35 @@ body::before {
   inset: 0;
   z-index: -1;
   pointer-events: none;
+  background-color: var(--bg-art-fill, transparent);
   background-image:
     var(--bg-scrim, radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.44) 0%, rgba(7, 10, 18, 0.78) 68%, rgba(7, 10, 18, 0.94) 100%)),
     var(--bg-art-global, var(--bg-art-nebula, url('/assets/bg-nebula-ink.jpg')));
-  background-size: cover;
-  background-position: var(--bg-art-pos, center center);
+  background-size: 100% 100%, var(--bg-art-size, cover);
+  background-position: center center, var(--bg-art-pos, center center);
   background-repeat: no-repeat;
   opacity: var(--bg-art-opacity, 0.76);
   transform: translateZ(0);
-  transition: opacity 320ms var(--ease-out);
+  transition: opacity 320ms var(--ease-out), background-color 280ms var(--ease-out);
+}
+
+/* P3R 竖版负空间立绘全身海报模式：原生边缘高纯度纯色铺满 + 全身 contain 不裁头不撑爆 + 克制对角暗角 */
+[data-backdrop-fit="negative-space"] body::before {
+  background-color: var(--bg-art-fill, var(--bg-void));
+  background-image:
+    var(--bg-scrim, radial-gradient(88% 72% at 50% 38%, rgba(7, 10, 18, 0.28) 0%, rgba(7, 10, 18, 0.56) 72%, rgba(7, 10, 18, 0.78) 100%)),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.03) 0%, transparent 24%, transparent 78%, rgba(4, 8, 22, 0.08) 100%),
+    var(--bg-art-global, var(--bg-art-nebula, none));
+  background-size: 100% 100%, 100% 100%, var(--bg-art-size, auto 97vh);
+  background-position: center center, center center, var(--bg-art-pos, 52% bottom);
+  background-repeat: no-repeat;
+}
+
+@media (max-aspect-ratio: 3/4) {
+  [data-backdrop-fit="negative-space"] body::before {
+    background-size: 100% 100%, 100% 100%, contain;
+    background-position: center center, center center, center bottom;
+  }
 }
 
 /* /plugins 插件工坊与双核监控台专属高定背景 */

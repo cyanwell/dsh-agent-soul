@@ -31,7 +31,77 @@ export const P3R_CHARACTER_IDS = Object.freeze([
   'p3r-qwen',
 ]);
 
+// 9 位 P3R 角色 Style 1 负空间立绘（2160x3240）实测边缘中位纯色表（与桌面端 0 色差对齐）
+export const P3R_NEGATIVE_SPACE_BG_MAP = Object.freeze({
+  'p3r-gemini': '#27126B',
+  gemini: '#27126B',
+  'p3r-deepseek': '#0A3EB8',
+  deepseek: '#0A3EB8',
+  'p3r-reload': '#0A3EB8',
+  'p3r-gpt': '#C2D1ED',
+  chatgpt: '#C2D1ED',
+  gpt: '#C2D1ED',
+  'p3r-claude': '#D94D17',
+  claude: '#D94D17',
+  'p3r-kimi': '#17192B',
+  kimi: '#17192B',
+  'p3r-qwen': '#E5EAFB',
+  qwen: '#E5EAFB',
+  'p3r-minimax': '#F66D60',
+  minimax: '#F66D60',
+  'p3r-grok': '#A10B2A',
+  grok: '#A10B2A',
+  'p3r-glm': '#262C34',
+  glm: '#262C34',
+});
+
 const P3R_CHARACTER_SET = new Set(P3R_CHARACTER_IDS);
+
+export function resolveP3rNegativeSpaceColor(theme, assetUrl = '', overrides = {}) {
+  const bd = (theme && theme.backdrop) || {};
+  if (typeof bd.negativeSpaceColor === 'string' && parseColorToRgb(bd.negativeSpaceColor)) {
+    return rgbToHex(parseColorToRgb(bd.negativeSpaceColor));
+  }
+  const slug = String((overrides && overrides.p3rWallpaperSlug) || '').trim().toLowerCase();
+  if (slug) {
+    const baseChar = slug.replace(/[_-]s[12]$/, '');
+    if (P3R_NEGATIVE_SPACE_BG_MAP[baseChar]) return P3R_NEGATIVE_SPACE_BG_MAP[baseChar];
+  }
+  const castId = String((overrides && overrides.p3rCastId) || '').trim().toLowerCase();
+  if (castId && P3R_NEGATIVE_SPACE_BG_MAP[castId]) {
+    return P3R_NEGATIVE_SPACE_BG_MAP[castId];
+  }
+  const tid = String((theme && theme.id) || '').trim().toLowerCase();
+  if (tid && P3R_NEGATIVE_SPACE_BG_MAP[tid]) {
+    return P3R_NEGATIVE_SPACE_BG_MAP[tid];
+  }
+  const u = String(assetUrl || '').toLowerCase();
+  for (const [k, hex] of Object.entries(P3R_NEGATIVE_SPACE_BG_MAP)) {
+    if (!k.startsWith('p3r-') && u.includes(k)) {
+      return hex;
+    }
+  }
+  return '';
+}
+
+export function isNegativeSpacePortraitBackdrop(theme, assetUrl = '', overrides = {}) {
+  const bd = (theme && theme.backdrop) || {};
+  const fit = typeof bd.fit === 'string' ? bd.fit.trim().toLowerCase() : '';
+  const style = typeof bd.style === 'string' ? bd.style.trim().toLowerCase() : '';
+  if (fit === 'negative-space' || fit === 'contain-portrait' || style === 'portrait') {
+    return true;
+  }
+  if (fit === 'cover' || style === 'allout') {
+    return false;
+  }
+  const slug = String((overrides && overrides.p3rWallpaperSlug) || '').trim().toLowerCase();
+  if (slug && /(?:_s1|-s1)$/.test(slug)) {
+    return true;
+  }
+  const url = String(assetUrl || '');
+  const rawImg = typeof bd.image === 'string' ? bd.image : '';
+  return /(?:_s1|-s1|style1|2160x3240|初始立绘|负空间|portrait)/i.test(`${url} ${rawImg}`);
+}
 
 export function classifyThemeGroup(theme) {
   if (!theme || typeof theme !== 'object') return 'flagship';
@@ -897,6 +967,12 @@ function sanitizeOverrides(raw) {
     const num = Number(raw.fontScale);
     if (Number.isFinite(num)) out.fontScale = Math.round(clamp(num, 0.85, 1.2) * 100) / 100;
   }
+  if (typeof raw.p3rWallpaperSlug === 'string' && raw.p3rWallpaperSlug.trim()) {
+    out.p3rWallpaperSlug = raw.p3rWallpaperSlug.trim().slice(0, 64);
+  }
+  if (typeof raw.p3rCastId === 'string' && raw.p3rCastId.trim()) {
+    out.p3rCastId = raw.p3rCastId.trim().slice(0, 32);
+  }
   return out;
 }
 
@@ -985,9 +1061,12 @@ export function normalizeTheme(raw) {
     )
   );
   const hasCustomAmbientStr = Boolean(rawBd && typeof rawBd.ambient === 'string' && rawBd.ambient.trim());
+  const hasExplicitRawImage = Boolean(rawBd && typeof rawBd.image === 'string' && rawBd.image.trim());
+  const hasExplicitRawAssetUrl = Boolean(rawBd && typeof rawBd.assetUrl === 'string' && rawBd.assetUrl.trim());
   const backdrop = {
     ...base.backdrop,
     ...(rawBd || {}),
+    ...(hasExplicitRawImage && !hasExplicitRawAssetUrl ? { assetUrl: '' } : {}),
     ...(isArtlessRaw ? { assetUrl: '', fallbackAsset: '' } : {}),
     ...(hasCustomAmbientStr && !Array.isArray(rawBd.ambientGradients) ? { ambientGradients: [] } : {}),
   };
@@ -1091,15 +1170,17 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
   const fontScale = ov.fontScale !== undefined ? ov.fontScale : clamp(ty.scale ?? 1, 0.85, 1.2);
 
   const assetUrl = resolveThemeAssetUrl(theme);
-  const isPortraitBackdrop = Boolean(
-    classifyThemeGroup(theme) === 'p3r-character'
-    || String(theme.id || '').toLowerCase().startsWith('p3r-')
-    || (Array.isArray(theme.meta && theme.meta.tags) && theme.meta.tags.some((tg) => /^(?:p3r|portrait|character|立绘)$/i.test(String(tg))))
-    || (assetUrl && /(?:p3r|portrait)/i.test(String(assetUrl)))
-  );
+  const isNegativeSpacePortrait = isNegativeSpacePortraitBackdrop(theme, assetUrl, ov);
+  const negativeSpaceFill = isNegativeSpacePortrait
+    ? (resolveP3rNegativeSpaceColor(theme, assetUrl, ov) || voidColor)
+    : 'transparent';
+  const bgArtSize = (typeof bd.size === 'string' && bd.size.trim())
+    ? bd.size.trim()
+    : (isNegativeSpacePortrait ? 'auto 97vh' : 'cover');
   const bgArtPos = (typeof bd.position === 'string' && bd.position.trim())
     ? bd.position.trim()
-    : (isPortraitBackdrop ? 'center top' : 'center center');
+    : (isNegativeSpacePortrait ? '52% bottom' : 'center center');
+  const backdropFit = isNegativeSpacePortrait ? 'negative-space' : 'cover';
   const isArtlessBackdrop = !assetUrl && (
     bd.mode === 'ambient' || bd.mode === 'none' || bd.mode === 'minimal' ||
     (bd.image === null && !bd.fallbackAsset)
@@ -1254,6 +1335,8 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
     `--bg-art-global: ${cssUrlValue(assetUrl)};`,
     `--bg-art-stage: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || bd.fallbackAsset || '/assets/bg-nebula-ink.jpg'))};`,
     `--bg-art-nebula: ${cssUrlValue(isArtlessBackdrop ? '' : (assetUrl || '/assets/bg-nebula-ink.jpg'))};`,
+    `--bg-art-fill: ${negativeSpaceFill};`,
+    `--bg-art-size: ${bgArtSize};`,
     `--bg-art-pos: ${bgArtPos};`,
     `--bg-art-opacity: ${wpOpacity};`,
     `--bg-art-stage-opacity: ${stageOpacity};`,
@@ -1347,6 +1430,9 @@ export function compileThemeCss(rawTheme, rawOverrides = {}) {
     surfaceStyle,
     motionMode,
     iridescent: Boolean(mo.iridescentSweep),
+    backdropFit,
+    negativeSpaceFill,
+    assetUrl,
     overrides: ov,
     theme,
   };
@@ -1369,7 +1455,7 @@ function injectStyleCss(cssText) {
   }
 }
 
-function setDocumentAttributes({ themeId, colorScheme, surfaceStyle, motionMode, iridescent }) {
+function setDocumentAttributes({ themeId, colorScheme, surfaceStyle, motionMode, iridescent, backdropFit }) {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   if (themeId) root.setAttribute('data-theme', themeId);
@@ -1377,6 +1463,117 @@ function setDocumentAttributes({ themeId, colorScheme, surfaceStyle, motionMode,
   if (surfaceStyle) root.setAttribute('data-surface-style', surfaceStyle);
   if (motionMode) root.setAttribute('data-motion', motionMode);
   root.setAttribute('data-theme-iridescent', iridescent ? '1' : '0');
+  root.setAttribute('data-backdrop-fit', backdropFit || 'cover');
+}
+
+// 浏览器端自动检测自定义/负空间竖图，并实时中位采样左/右/顶边缘 RGB 实现 0 色差无缝融合
+const _backdropProbeCache = new Map();
+let _backdropProbeSeq = 0;
+
+function sampleEdgeMedianHexFromImage(img) {
+  if (typeof document === 'undefined' || !img || !img.naturalWidth || !img.naturalHeight) return '';
+  try {
+    const scale = Math.min(1, 220 / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(8, Math.round(img.naturalWidth * scale));
+    const h = Math.max(8, Math.round(img.naturalHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return '';
+    ctx.drawImage(img, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const rs = [];
+    const gs = [];
+    const bs = [];
+    const pushPx = (x, y) => {
+      const idx = (y * w + x) * 4;
+      if (data[idx + 3] >= 16) {
+        rs.push(data[idx]);
+        gs.push(data[idx + 1]);
+        bs.push(data[idx + 2]);
+      }
+    };
+    const band = Math.max(2, Math.min(5, Math.floor(w / 40)));
+    const y0 = Math.floor(h * 0.04);
+    const y1 = Math.max(y0 + 1, Math.floor(h * 0.96));
+    const x0 = Math.floor(w * 0.04);
+    const x1 = Math.max(x0 + 1, Math.floor(w * 0.96));
+    for (let y = y0; y < y1; y += 2) {
+      for (let dx = 1; dx <= band; dx += 1) {
+        pushPx(dx, y);
+        pushPx(w - 1 - dx, y);
+      }
+    }
+    for (let x = x0; x < x1; x += 2) {
+      for (let dy = 1; dy <= band; dy += 1) {
+        pushPx(x, dy);
+      }
+    }
+    if (!rs.length) return '';
+    rs.sort((a, b) => a - b);
+    gs.sort((a, b) => a - b);
+    bs.sort((a, b) => a - b);
+    const mid = Math.floor(rs.length / 2);
+    return rgbToHex([rs[mid], gs[mid], bs[mid]]);
+  } catch {
+    return '';
+  }
+}
+
+function applyProbedBackdropFit(root, probed, fallbackHex) {
+  if (!root || !probed) return;
+  if (probed.isPortrait) {
+    const fillHex = probed.edgeHex || fallbackHex;
+    root.setAttribute('data-backdrop-fit', 'negative-space');
+    if (fillHex && fillHex !== 'transparent') {
+      root.style.setProperty('--bg-art-fill', fillHex);
+    }
+    root.style.setProperty('--bg-art-size', 'auto 97vh');
+    root.style.setProperty('--bg-art-pos', '52% bottom');
+  } else {
+    root.style.removeProperty('--bg-art-fill');
+    root.style.removeProperty('--bg-art-size');
+    root.style.removeProperty('--bg-art-pos');
+    root.setAttribute('data-backdrop-fit', 'cover');
+  }
+}
+
+function probeBackdropPortraitAndEdgeColor(assetUrl, fallbackHex, explicitPortrait) {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return;
+  const root = document.documentElement;
+  if (!assetUrl) {
+    root.style.removeProperty('--bg-art-fill');
+    root.style.removeProperty('--bg-art-size');
+    root.style.removeProperty('--bg-art-pos');
+    return;
+  }
+  const seq = ++_backdropProbeSeq;
+  const cached = _backdropProbeCache.get(assetUrl);
+  if (cached) {
+    applyProbedBackdropFit(root, cached, fallbackHex);
+    return;
+  }
+  if (!explicitPortrait) {
+    root.style.removeProperty('--bg-art-fill');
+    root.style.removeProperty('--bg-art-size');
+    root.style.removeProperty('--bg-art-pos');
+  }
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.decoding = 'async';
+  img.onload = () => {
+    if (seq !== _backdropProbeSeq) return;
+    const isPortrait = explicitPortrait || img.naturalHeight > img.naturalWidth;
+    const edgeHex = isPortrait ? sampleEdgeMedianHexFromImage(img) : '';
+    const result = { isPortrait, edgeHex };
+    _backdropProbeCache.set(assetUrl, result);
+    applyProbedBackdropFit(root, result, fallbackHex);
+  };
+  img.onerror = () => {
+    // 静默回退静态编译的 P3R_NEGATIVE_SPACE_BG_MAP
+  };
+  img.src = assetUrl;
 }
 
 function readCache() {
@@ -1433,6 +1630,7 @@ const _bootCache = (function hydrateSyncOnLoad() {
       surfaceStyle: cached.surfaceStyle || (cached.colorScheme === 'light' ? 'paper' : 'glass'),
       motionMode: cached.motionMode || 'normal',
       iridescent: Boolean(cached.iridescent),
+      backdropFit: cached.backdropFit || 'cover',
     });
     return cached;
   }
@@ -1592,7 +1790,15 @@ function createThemeEngine() {
       surfaceStyle: compiled.surfaceStyle,
       motionMode: compiled.motionMode,
       iridescent: compiled.iridescent,
+      backdropFit: compiled.backdropFit,
     });
+    probeBackdropPortraitAndEdgeColor(
+      compiled.assetUrl,
+      compiled.negativeSpaceFill && compiled.negativeSpaceFill !== 'transparent'
+        ? compiled.negativeSpaceFill
+        : resolveP3rNegativeSpaceColor(compiled.theme, compiled.assetUrl, compiled.overrides),
+      compiled.backdropFit === 'negative-space'
+    );
 
     currentState = {
       activeThemeId: compiled.theme.id,
@@ -1611,6 +1817,7 @@ function createThemeEngine() {
         surfaceStyle: compiled.surfaceStyle,
         motionMode: compiled.motionMode,
         iridescent: compiled.iridescent,
+        backdropFit: compiled.backdropFit,
         theme: compiled.theme,
         cssText: compiled.cssText,
         updatedAt: Date.now(),
@@ -1895,6 +2102,7 @@ function createThemeEngine() {
             surfaceStyle: compiled.surfaceStyle,
             motionMode: compiled.motionMode,
             iridescent: compiled.iridescent,
+            backdropFit: compiled.backdropFit,
             theme: compiled.theme,
             cssText: compiled.cssText,
             updatedAt: Date.now(),
@@ -2081,7 +2289,10 @@ function createThemeEngine() {
     getWcag: getThemeWcag,
     compileThemeCss,
     classifyThemeGroup,
+    resolveP3rNegativeSpaceColor,
+    isNegativeSpacePortraitBackdrop,
     P3R_CHARACTER_IDS,
+    P3R_NEGATIVE_SPACE_BG_MAP,
   };
 
   if (typeof window !== 'undefined') {

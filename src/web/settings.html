@@ -124,7 +124,7 @@
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-muted, #8693ad);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
   }
@@ -132,7 +132,7 @@
     display: inline-block;
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 10px;
+    font-size: 11px;
     background: rgba(94, 234, 212, 0.15);
     color: var(--status-ok, #5eead4);
     border: 1px solid rgba(94, 234, 212, 0.34);
@@ -1289,7 +1289,7 @@ function renderConfigForm(d) {
   for (const g of (d.groups || [])) {
     const a = document.createElement('a');
     a.href = '#sec-grp-' + g.id;
-    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:10.5px;opacity:.65">' + (g.fields || []).length + '</span>';
+    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:11px;opacity:.65">' + (g.fields || []).length + '</span>';
     navHost.appendChild(a);
 
     const card = document.createElement('section');

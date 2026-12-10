@@ -25,6 +25,9 @@ studio-rig = { path = "../studio-rig", features = ["gl-renderer"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 url = "2.5.9"
 
+# 注：Linux 联网编译桌面端时可为 eframe 追加 features = ["x11", "wayland"]；
+# 默认保持与 Cargo.lock 严格闭环以支持 Windows 纯离线构建。
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59.0", features = [
     "Win32_Foundation",

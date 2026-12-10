@@ -4,11 +4,43 @@ use crate::aurabot_ui::overview::{card_heading, section_banner, semantic_chip, s
 use crate::aurabot_ui::state::{
     AurabotContextInfo, AurabotSection, AurabotStudioAction, AurabotStudioState,
 };
-use crate::theme::{active_palette, palette, scaled_px, type_scale};
+use crate::aurabot_ui::wizard::render_qq_identity_editor;
+use crate::theme::{active_palette, palette, scaled_px, type_scale, ThemePalette};
 use crate::theme_center::themed_range_slider;
 use crate::ui_kit::{action_pill_button, bold_text, mono_meta, toggle_pill_switch, IconKind};
 use egui::{vec2, RichText, Ui};
 use serde_json::json;
+
+/// 「人格与群聊」组内轻量快捷切换条（方便从左侧「快速上手 -> 人格与群聊」一键直达 3 个关联子页）。
+fn render_persona_group_subnav(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut AurabotStudioState,
+    elapsed: f32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        for (sec, lbl) in [
+            (AurabotSection::Personas, "人格工坊"),
+            (AurabotSection::GroupTitleFilter, "群聊与头衔防护"),
+            (AurabotSection::AccessCommands, "权限与 QQ 白名单"),
+        ] {
+            let active = state.active_section == sec;
+            if action_pill_button(
+                ui,
+                Some(sec.icon()),
+                lbl,
+                tp.accent_highlight,
+                active,
+                elapsed,
+            )
+            .clicked()
+            {
+                state.active_section = sec;
+            }
+        }
+    });
+    ui.add_space(8.0);
+}
 
 /// 组 2-1：人格工坊（多节人设编辑器 + 草稿保护 + ECHO 记忆规则提示）。
 pub fn render_personas(
@@ -20,6 +52,7 @@ pub fn render_personas(
     let mut action = None;
 
     section_banner(ui, &tp, AurabotSection::Personas, ctx_info.elapsed);
+    render_persona_group_subnav(ui, &tp, state, ctx_info.elapsed);
 
     // ECHO 记忆与画图规则自动注入说明
     studio_card(ui, &tp, Some(tp.accent_highlight), false, |ui| {
@@ -287,6 +320,7 @@ pub fn render_group_title_filter(
     let mut action = None;
 
     section_banner(ui, &tp, AurabotSection::GroupTitleFilter, ctx_info.elapsed);
+    render_persona_group_subnav(ui, &tp, state, ctx_info.elapsed);
 
     // 卡片 A：鱼头衔双冷却锁（防多 AI 车轮战互刷 + 乒乓链斩断）
     studio_card(ui, &tp, Some(tp.accent_highlight), true, |ui| {
@@ -679,8 +713,10 @@ pub fn render_access_commands(
     ctx_info: &AurabotContextInfo<'_>,
 ) -> Option<AurabotStudioAction> {
     let tp = active_palette();
+    let mut action = None;
 
     section_banner(ui, &tp, AurabotSection::AccessCommands, ctx_info.elapsed);
+    render_persona_group_subnav(ui, &tp, state, ctx_info.elapsed);
 
     // 纵深安全隔离矩阵卡
     studio_card(ui, &tp, Some(tp.semantic_ok), true, |ui| {
@@ -746,56 +782,16 @@ pub fn render_access_commands(
     studio_card(ui, &tp, None, false, |ui| {
         card_heading(ui, &tp, "主人账号与白名单会话", "主人永远可私聊；群聊仅对白名单内群号生效");
 
-        egui::Grid::new("ab_access_owner_grid")
-            .num_columns(2)
-            .spacing(vec2(14.0, 8.0))
-            .show(ui, |ui| {
-                ui.label(bold_text("机器人 QQ", type_scale::CAPTION, tp.text_secondary));
-                if ui
-                    .add(egui::TextEdit::singleline(&mut state.draft_config.bot_qq).desired_width(200.0))
-                    .changed()
-                {
-                    state.mark_dirty();
-                }
-                ui.end_row();
-
-                ui.label(bold_text("主人 QQ", type_scale::CAPTION, tp.text_secondary));
-                if ui
-                    .add(egui::TextEdit::singleline(&mut state.draft_config.owner_qq).desired_width(200.0))
-                    .changed()
-                {
-                    state.mark_dirty();
-                }
-                ui.end_row();
-
-                ui.label(bold_text("主人称呼", type_scale::CAPTION, tp.text_secondary));
-                if ui
-                    .add(egui::TextEdit::singleline(&mut state.draft_config.owner_name).desired_width(200.0))
-                    .changed()
-                {
-                    state.mark_dirty();
-                }
-                ui.end_row();
-
-                ui.label(bold_text("主人权限档位", type_scale::CAPTION, tp.text_secondary));
-                ui.horizontal_wrapped(|ui| {
-                    for (id, lbl) in [
-                        ("full", "完整权限 (full)"),
-                        ("social", "社交权限 (social)"),
-                        ("chat", "纯聊天 (chat)"),
-                    ] {
-                        let sel = state.draft_config.owner_level == id;
-                        if action_pill_button(ui, None, lbl, tp.accent_primary, sel, ctx_info.elapsed)
-                            .clicked()
-                            && !sel
-                        {
-                            state.draft_config.owner_level = id.to_string();
-                            state.mark_dirty();
-                        }
-                    }
-                });
-                ui.end_row();
-            });
+        if let Some(a) = render_qq_identity_editor(
+            ui,
+            &tp,
+            state,
+            ctx_info,
+            "ab_access_owner_grid",
+            true,
+        ) {
+            action = Some(a);
+        }
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
@@ -1098,5 +1094,5 @@ pub fn render_access_commands(
         });
     });
 
-    None
+    action
 }

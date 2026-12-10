@@ -13,6 +13,7 @@ import path from 'node:path';
 import { FRAME, newSessionId, nowMs, sessionHeader, extractText } from './frame.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { span as spanSync } from '../util/sync-timer.mjs';
+import { appendWithRotate } from '../util/fs-watch.mjs';
 
 /**
  * 把一个查询切成检索单元。
@@ -1043,10 +1044,10 @@ export class SessionStore {
       try {
         let __stack = '';
         try { __stack = String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at\s+/, '').replace(/^.*agent-soul[\\/]/, '')).join(' <- '); } catch { /* ignore */ }
-        fs.appendFileSync(path.join(path.dirname(this.root), 'fs-slow.log'), JSON.stringify({
+        appendWithRotate(path.join(path.dirname(this.root), 'fs-slow.log'), JSON.stringify({
           at: new Date().toISOString(), fn: 'store.load', path: id.slice(0, 40),
           sizeMB: Math.round(__size / 1048576), pid: process.pid, stack: __stack.slice(0, 320),
-        }) + '\n', 'utf8');
+        }) + '\n');
       } catch { /* 记不进去不影响 */ }
     }
     for (const line of fs.readFileSync(f, 'utf8').split('\n')) {

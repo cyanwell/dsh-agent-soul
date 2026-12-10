@@ -2,8 +2,8 @@
 // tools/ui-design-gate.mjs
 // AgentSoul v2.6.0 —— 前端美学自动质检门禁（Visual Design Gate）
 //
-// 吸收 Visual Design Playbook (G-012 / G-014) 核心机检规则，覆盖三大渲染面：
-//   1. src/web/                   ：零外链 CDN 脚本/字体、零 filter: invert() 假暗夜 hack、主舞台防 object-fit: cover
+// 吸收 Visual Design Playbook (G-012 / G-014) 核心机检规则，覆盖四大渲染面：
+//   1. src/web/ & plugins/*/ui/   ：零外链 CDN 脚本/字体、零 filter: invert() 假暗夜 hack、主舞台防 object-fit: cover、零 < 11.0px 蚂蚁字
 //   2. native/agent-soul-desktop/ ：零 < 11.0px 蚂蚁字（FontId::proportional / FontId::monospace / type_scale::MICRO）
 //   3. themes/                    ：全部主题包体积 <= 2 MB、registry.json 与目录 100% 一致、WCAG 2.1 AA+ & 隐私路径零泄漏
 //
@@ -25,6 +25,11 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(HERE, '..');
 const PRIVACY_PATH_RE = /(?:[A-Za-z]:\\Users\\[^\\/\s]+|\/Users\/[^/\s]+|\/home\/[^/\s]+)/i;
 const MIN_NATIVE_FONT_PX = 11.0;
+const MIN_WEB_FONT_PX = 11.0;
+
+// Web CSS / 内联样式蚂蚁字（< 11.0px，0px 布局技巧跳过；单行 /* gate-allow-micro */ 可显式豁免）
+const WEB_FONT_SIZE_RE = /\bfont-size\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*px\b/gi;
+const GATE_ALLOW_MICRO_RE = /\/\*\s*gate-allow-micro\s*\*\//i;
 
 // G-014: 外链 CDN 脚本/样式/字体（离线断网会导致白屏或字体塌陷）
 const CDN_URL_RE = /https?:\/\/(?:cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|cdn\.bootcdn\.net|cdn\.staticfile\.org|cdn\.tailwindcss\.com|ajax\.googleapis\.com)[^"'\s)>]*/gi;
@@ -81,6 +86,7 @@ function toRel(rootDir, absPath) {
 export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
   const absRoot = path.resolve(rootDir);
   const webDir = path.join(absRoot, 'src', 'web');
+  const pluginsDir = path.join(absRoot, 'plugins');
   const themesDir = path.join(absRoot, 'themes');
   const nativeSrcDir = path.join(absRoot, 'native', 'agent-soul-desktop', 'src');
 
@@ -88,6 +94,7 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
   const warnings = [];
   const stats = {
     webFilesScanned: 0,
+    pluginUiFilesScanned: 0,
     nativeFilesScanned: 0,
     themesScanned: 0,
   };
@@ -97,6 +104,27 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
   };
   const addWarn = (rule, file, line, message) => {
     warnings.push({ rule, file, line: line || null, message });
+  };
+
+  const scanWebMinFont = (fp, rel, content) => {
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineText = lines[i];
+      if (GATE_ALLOW_MICRO_RE.test(lineText)) continue;
+      WEB_FONT_SIZE_RE.lastIndex = 0;
+      let mFont;
+      while ((mFont = WEB_FONT_SIZE_RE.exec(lineText)) !== null) {
+        const px = Number(mFont[1]);
+        if (Number.isFinite(px) && px > 0 && px < MIN_WEB_FONT_PX) {
+          addFail(
+            'WEB-MIN-FONT-11PX',
+            rel,
+            i + 1,
+            `检测到 < ${MIN_WEB_FONT_PX.toFixed(1)}px Web 蚂蚁字：font-size: ${mFont[1]}px（最低可读字号红线为 11px）`,
+          );
+        }
+      }
+    }
   };
 
   // ── Check 1 & 2：扫描 src/web/（零外链 CDN + 零 filter: invert + 主舞台 object-fit） ──
@@ -145,6 +173,11 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
       }
     }
 
+    // 2.5) Web 零 < 11px 蚂蚁字（覆盖 .html / .htm / .css / .js）
+    if (ext === '.css' || ext === '.html' || ext === '.htm' || ext === '.js') {
+      scanWebMinFont(fp, rel, content);
+    }
+
     // 柔和提示：HTML 可见区域未清理占位文案
     if (ext === '.html' || ext === '.htm') {
       const visibleHtml = content
@@ -160,6 +193,24 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
           `检测到疑似占位文案「${placeholderHit[0]}」，建议交付前清理。`,
         );
       }
+    }
+  }
+
+  // ── Check 2.6：扫描 plugins/*/ui/（零 < 11.0px Web 蚂蚁字） ──
+  if (fs.existsSync(pluginsDir)) {
+    const pluginUiFiles = [];
+    for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      const uiDir = path.join(pluginsDir, ent.name, 'ui');
+      if (fs.existsSync(uiDir)) {
+        pluginUiFiles.push(...walkFiles(uiDir, /\.(html|htm|css|js)$/i));
+      }
+    }
+    stats.pluginUiFilesScanned = pluginUiFiles.length;
+    for (const fp of pluginUiFiles) {
+      const rel = toRel(absRoot, fp);
+      const content = fs.readFileSync(fp, 'utf8');
+      scanWebMinFont(fp, rel, content);
     }
   }
 
@@ -322,6 +373,7 @@ export function runUiDesignGate({ rootDir = DEFAULT_ROOT } = {}) {
     noExternalCdn: { pass: ruleCount('G-014-NO-CDN') === 0, failCount: ruleCount('G-014-NO-CDN') },
     noFilterInvert: { pass: ruleCount('G-012-NO-FILTER-INVERT') === 0, failCount: ruleCount('G-012-NO-FILTER-INVERT') },
     noStageCoverCrop: { pass: ruleCount('G-012-STAGE-CONTAIN') === 0, failCount: ruleCount('G-012-STAGE-CONTAIN') },
+    webMinFont11px: { pass: ruleCount('WEB-MIN-FONT-11PX') === 0, failCount: ruleCount('WEB-MIN-FONT-11PX') },
     nativeMinFont11px: { pass: ruleCount('NATIVE-MIN-FONT-11PX') === 0, failCount: ruleCount('NATIVE-MIN-FONT-11PX') },
     themesBudgetAndRegistry: { pass: ruleCount('THEME-') === 0, failCount: ruleCount('THEME-') },
   };
@@ -371,11 +423,12 @@ if (isDirectRun()) {
   } else {
     console.log(`=== AgentSoul UI Design Gate (v2.6.0) ===`);
     console.log(`Root   : ${report.root}`);
-    console.log(`Scanned: ${report.stats.webFilesScanned} web files, ${report.stats.nativeFilesScanned} Rust UI files, ${report.stats.themesScanned} theme packs`);
+    console.log(`Scanned: ${report.stats.webFilesScanned} web files, ${report.stats.pluginUiFilesScanned} plugin UI files, ${report.stats.nativeFilesScanned} Rust UI files, ${report.stats.themesScanned} theme packs`);
     console.log(`Checks :`);
     console.log(`  [${report.checks.noExternalCdn.pass ? 'PASS' : 'FAIL'}] Zero external CDN scripts/fonts (G-014)`);
     console.log(`  [${report.checks.noFilterInvert.pass ? 'PASS' : 'FAIL'}] Zero filter: invert() fake dark-mode hacks (G-012)`);
     console.log(`  [${report.checks.noStageCoverCrop.pass ? 'PASS' : 'FAIL'}] Zero main-stage object-fit: cover cropping (G-012)`);
+    console.log(`  [${report.checks.webMinFont11px.pass ? 'PASS' : 'FAIL'}] Zero < 11.0px ant-sized fonts in Web & Plugin UI`);
     console.log(`  [${report.checks.nativeMinFont11px.pass ? 'PASS' : 'FAIL'}] Zero < 11.0px ant-sized fonts in native desktop UI`);
     console.log(`  [${report.checks.themesBudgetAndRegistry.pass ? 'PASS' : 'FAIL'}] Themes <= 2 MB & registry.json synced with directories`);
 

@@ -302,7 +302,7 @@
 
   .tc-chip .cnt {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-muted);
   }
 
@@ -412,7 +412,7 @@
 
   .tc-mini-code {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
@@ -428,7 +428,7 @@
 
   .tc-mini-tag {
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 11px;
     padding: 2px 7px;
     border-radius: 999px;
     backdrop-filter: blur(8px);
@@ -541,7 +541,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 9px;
+    font-size: 11px;
     font-weight: 600;
     color: #FFFFFF;
     letter-spacing: 0.04em;
@@ -615,7 +615,7 @@
   }
 
   .tc-card-tag {
-    font-size: 10.5px;
+    font-size: 11px;
     padding: 1px 7px;
     border-radius: 999px;
     background: var(--bg-hover);
@@ -853,7 +853,7 @@
     border: 1px solid var(--border-default);
     background: var(--bg-elevated);
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-primary);
   }
 
@@ -1089,7 +1089,7 @@
           <div class="tc-save-as-box">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
               <strong style="font-size:13px;color:var(--text-primary)">另存为独立自定义主题（可导出或发起 PR）</strong>
-              <span class="as-pill violet" style="font-size:10px">agentsoul.theme/v1</span>
+              <span class="as-pill violet" style="font-size:11px">agentsoul.theme/v1</span>
             </div>
             <input type="text" class="as-input" id="inpCustomName" placeholder="新主题名称，例如：深夜星猫 · 液璃版" maxlength="36">
             <input type="text" class="as-input" id="inpCustomSub" placeholder="一句话描述（可选）" maxlength="80">
@@ -1561,9 +1561,9 @@ function renderGrid() {
     const isLight = (t.meta && t.meta.colorScheme) === 'light';
     const grp = classifyThemeGroup(t);
     const grpBadge = grp === 'p3r-character'
-      ? '<span class="as-pill violet" style="font-size:10px;padding:1px 6px">P3R 角色</span>'
+      ? '<span class="as-pill violet" style="font-size:11px;padding:1px 6px">P3R 角色</span>'
       : grp === 'community'
-        ? '<span class="as-pill info" style="font-size:10px;padding:1px 6px">社区导入</span>'
+        ? '<span class="as-pill info" style="font-size:11px;padding:1px 6px">社区导入</span>'
         : '';
 
     return `
@@ -1575,7 +1575,7 @@ function renderGrid() {
               <span>${escapeHtml((t.meta && t.meta.name) || t.id)}</span>
               ${grpBadge}
             </h2>
-            <span class="as-pill" style="font-size:10.5px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
+            <span class="as-pill" style="font-size:11px;padding:1px 7px">${isLight ? '☀ 浅色' : '☾ 暗夜'}</span>
           </div>
           <p class="tc-card-sub">${escapeHtml((t.meta && t.meta.subtitle) || 'AgentSoul 声明式视觉主题')}</p>
           <div class="tc-card-meta-row">
@@ -1681,13 +1681,13 @@ function renderStoreGrid() {
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
             <div class="tc-palette-dots">${sw.slice(0, 5).map((c) => `<i style="background:${escapeHtml(c)}"></i>`).join('')}</div>
-            <span class="as-mono" style="font-size:10.5px;color:#EEF3FF;opacity:0.86">${escapeHtml(sizeTxt)}</span>
+            <span class="as-mono" style="font-size:11px;color:#EEF3FF;opacity:0.86">${escapeHtml(sizeTxt)}</span>
           </div>
         </div>
         <div class="tc-card-body">
           <div class="tc-card-head">
             <h2 class="tc-card-name">${escapeHtml(it.name || it.id)}</h2>
-            <span class="as-pill" style="font-size:10px">${escapeHtml(it.colorScheme === 'light' ? '浅色' : '暗夜')}</span>
+            <span class="as-pill" style="font-size:11px">${escapeHtml(it.colorScheme === 'light' ? '浅色' : '暗夜')}</span>
           </div>
           <p class="tc-card-sub">${escapeHtml(it.description || it.subtitle || '社区贡献主题包')}</p>
           <div class="tc-card-meta-row">
@@ -1702,7 +1702,7 @@ function renderStoreGrid() {
               ? `<button type="button" class="as-btn as-btn-sm as-btn-danger" data-store-uninstall="${escapeHtml(it.id)}">卸载</button>`
               : ''}
             <span class="spacer"></span>
-            ${it.wcagGrade ? `<span class="as-pill ok" style="font-size:10px">WCAG ${escapeHtml(it.wcagGrade)}</span>` : ''}
+            ${it.wcagGrade ? `<span class="as-pill ok" style="font-size:11px">WCAG ${escapeHtml(it.wcagGrade)}</span>` : ''}
           </div>
         </div>
       </article>

@@ -2285,7 +2285,7 @@ pub fn render_live2d_stage_v24(
     mut stage_ctrl: Option<&mut crate::stage::StageController>,
     frame_id: u64,
     telem: &StageTelemetryContext<'_>,
-    resolved_bg_override: Option<(egui::TextureId, [usize; 2])>,
+    resolved_bg_override: Option<crate::ui_assets::P3rWallpaperVisual>,
 ) -> (Option<Live2DAction>, Option<StageDeckAction>) {
     let cur_theme = active_theme();
     let tp = active_palette();
@@ -2353,17 +2353,37 @@ pub fn render_live2d_stage_v24(
                 }
             }
         }
-        if let Some((bg_id, bg_sz)) = resolved_bg_override {
-            let uv = crate::ui_assets::compute_backdrop_cover_uv(rect, bg_sz, bg_sz[1] > bg_sz[0]);
-            let cur_bg_a = (theme_ease * 248.0).round() as u8;
-            painter.image(
-                bg_id,
-                rect,
-                uv,
-                Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
-            );
-            let veil = with_alpha(tp.bg_void, if tp.is_light { 14 } else { 18 });
-            painter.rect_filled(rect, CornerRadius::ZERO, veil);
+        if let Some(bg_vis) = resolved_bg_override {
+            if bg_vis.is_portrait || bg_vis.size[1] > bg_vis.size[0] {
+                let edge_col = bg_vis.edge_bg_color.unwrap_or(tp.bg_void);
+                crate::ui_assets::paint_negative_space_wallpaper(
+                    &painter,
+                    rect,
+                    bg_vis.tex_id,
+                    bg_vis.size,
+                    edge_col,
+                    crate::ui_assets::NegativeSpaceScene::StageWithActor,
+                    theme_ease,
+                );
+                let lum = crate::ui_assets::relative_luminance_srgb(edge_col);
+                let veil_a = ((18.0 + lum * 70.0) * theme_ease)
+                    .round()
+                    .clamp(0.0, 96.0) as u8;
+                if veil_a > 0 {
+                    painter.rect_filled(rect, CornerRadius::ZERO, with_alpha(tp.bg_void, veil_a));
+                }
+            } else {
+                let uv = crate::ui_assets::compute_backdrop_cover_uv(rect, bg_vis.size, false);
+                let cur_bg_a = (theme_ease * 248.0).round() as u8;
+                painter.image(
+                    bg_vis.tex_id,
+                    rect,
+                    uv,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, cur_bg_a),
+                );
+                let veil = with_alpha(tp.bg_void, if tp.is_light { 14 } else { 18 });
+                painter.rect_filled(rect, CornerRadius::ZERO, veil);
+            }
         } else if let Some(bg) = bank.backdrop_for_theme(cur_theme) {
             let uv = cover_uv(rect, bg.size_vec2());
             let cur_bg_a = (theme_ease * 248.0).round() as u8;
