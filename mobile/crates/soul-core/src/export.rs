@@ -7,6 +7,10 @@
 //! - **命中就中止导出**：列出命中的位置（会话帧给门牌 `v4log:<sid>#seq=<n>`，账本给 `墨:<行>`，其余给 `路径:行`），
 //!   一个字节都不写，**不自动改写权威源**。
 //! - 包格式：不压缩的 tar（ustar），写到缓存目录 `exports/`，由 App 经 SAF 复制到用户选的位置后删掉。
+//! - **清单**（FFI 17）：包的**最后一个**条目是 `agentsoul/manifest.json`，
+//!   `{format, label, createdAt, appVersion, files: [{path, bytes, sha256}]}`。`path` 相对数据根（不带 `agentsoul/`），
+//!   顺序和包里一致。放最后是因为边写边算：清单记的就是真正写进包的字节，打包途中文件被改也对得上。
+//!   还原（[`crate::restore`]）靠它逐个文件核对；没有清单的老包照样认，只是核对不了。
 
 use std::fs;
 use std::io::{self, Write};
@@ -14,12 +18,19 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use zeroize_free::Secret;
 
 use crate::paths::Paths;
 
 /// 进包的顶层目录。
 pub const WHITELIST: [&str; 6] = ["soul", "ledger", "sessions", "sessions-archive", "hub", "events"];
+/// 包里所有条目共同的顶层目录。
+pub const BUNDLE_DIR: &str = "agentsoul";
+/// 清单在包里的名字（`agentsoul/` 之下）。
+pub const MANIFEST_NAME: &str = "manifest.json";
+/// 清单格式。
+pub const MANIFEST_FORMAT: &str = "agentsoul-mobile-export/1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretFinding {
@@ -32,14 +43,45 @@ pub struct SecretFinding {
 pub struct ExportReport {
     /// 导出包的路径；被拦下时为空。
     pub path: Option<PathBuf>,
+    /// 数据文件数和字节数（不含清单本身）。
     pub files: u32,
     pub bytes: u64,
     /// 没进包的（不在白名单里的顶层项）。
     pub excluded: Vec<String>,
     pub blocked: Vec<SecretFinding>,
+    /// `manifest.json` 的 sha256（小写十六进制）；被拦下时为空。
+    pub manifest_sha256: String,
 }
 
-static PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+/// 导出时写进清单的附加信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportMeta {
+    /// 用户给这个包起的标签（调用方已校验长度）。
+    pub label: Option<String>,
+    /// App 版本号。
+    pub app_version: String,
+}
+
+/// 清单里的一个文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestFile {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// `manifest.json` 的结构。字段顺序就是写出的顺序。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportManifest {
+    pub format: String,
+    pub label: Option<String>,
+    pub created_at: String,
+    pub app_version: String,
+    pub files: Vec<ManifestFile>,
+}
+
+pub(crate) static PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     [
         ("sk- 形式的 API Key", r"\bsk-[A-Za-z0-9_\-]{16,}"),
         ("Bearer 令牌", r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
@@ -88,7 +130,7 @@ fn list(root: &Path) -> io::Result<(Vec<String>, Vec<String>)> {
 }
 
 /// 命中位置：会话帧给门牌，账本给 `墨:<行>`，其余给 `路径:行`。
-fn location(rel: &str, line_no: usize, line: &str) -> String {
+pub(crate) fn location(rel: &str, line_no: usize, line: &str) -> String {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts.len() == 3
         && (parts[0] == "sessions" || parts[0] == "sessions-archive")
@@ -105,6 +147,21 @@ fn location(rel: &str, line_no: usize, line: &str) -> String {
     format!("{rel}:{}", line_no + 1)
 }
 
+/// 一行过一遍密钥规则：常见 key 格式各报一次，已配置 key 的原文（长度 ≥ 8）报一次。
+/// 导出和还原（[`crate::restore`]）共用这一套，两边拦的东西一样。`line_no` 从 0 起。
+pub(crate) fn scan_line(rel: &str, line_no: usize, line: &str, secrets: &[Secret<'_>], found: &mut Vec<SecretFinding>) {
+    for (kind, re) in PATTERNS.iter() {
+        if re.is_match(line) {
+            found.push(SecretFinding { location: location(rel, line_no, line), kind: kind.to_string() });
+        }
+    }
+    for s in secrets.iter().filter(|s| s.0.len() >= 8) {
+        if line.contains(s.0) {
+            found.push(SecretFinding { location: location(rel, line_no, line), kind: "已配置的 API Key 原文".into() });
+        }
+    }
+}
+
 /// 扫描（不写任何东西）。
 pub fn scan(paths: &Paths, secrets: &[Secret<'_>]) -> io::Result<(Vec<String>, Vec<String>, Vec<SecretFinding>)> {
     let (files, excluded) = list(paths.root())?;
@@ -113,16 +170,7 @@ pub fn scan(paths: &Paths, secrets: &[Secret<'_>]) -> io::Result<(Vec<String>, V
         let bytes = fs::read(paths.root().join(rel))?;
         let text = String::from_utf8_lossy(&bytes);
         for (i, line) in text.lines().enumerate() {
-            for (kind, re) in PATTERNS.iter() {
-                if re.is_match(line) {
-                    found.push(SecretFinding { location: location(rel, i, line), kind: kind.to_string() });
-                }
-            }
-            for s in secrets.iter().filter(|s| s.0.len() >= 8) {
-                if line.contains(s.0) {
-                    found.push(SecretFinding { location: location(rel, i, line), kind: "已配置的 API Key 原文".into() });
-                }
-            }
+            scan_line(rel, i, line, secrets, &mut found);
         }
     }
     found.dedup();
@@ -181,11 +229,30 @@ fn tar_header(name: &str, size: u64, mtime: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 扫描通过才打包；命中就中止，一个字节都不写。
+/// 扫描通过才打包；命中就中止，一个字节都不写。不带标签（等于 [`export_with`] 配默认的 [`ExportMeta`]）。
 pub fn export(paths: &Paths, secrets: &[Secret<'_>], now: chrono::DateTime<chrono::Local>) -> io::Result<ExportReport> {
-    let (files, excluded, blocked) = scan(paths, secrets)?;
+    export_with(paths, secrets, now, &ExportMeta::default())
+}
+
+/// 一个条目：头 + 正文 + 补齐到 512 字节。
+fn write_entry(out: &mut impl Write, name: &str, bytes: &[u8], mtime: u64) -> io::Result<()> {
+    out.write_all(&tar_header(name, bytes.len() as u64, mtime)?)?;
+    out.write_all(bytes)?;
+    let pad = (512 - bytes.len() % 512) % 512;
+    out.write_all(&vec![0u8; pad])
+}
+
+/// 扫描通过才打包；命中就中止，一个字节都不写。包的最后一个条目是清单 `agentsoul/manifest.json`（见模块文档）。
+/// 标签也过一遍密钥规则（它要写进清单），命中报在 `manifest.json:label`。
+pub fn export_with(paths: &Paths, secrets: &[Secret<'_>], now: chrono::DateTime<chrono::Local>, meta: &ExportMeta) -> io::Result<ExportReport> {
+    let (files, excluded, mut blocked) = scan(paths, secrets)?;
+    if let Some(label) = &meta.label {
+        let mut hits = Vec::new();
+        scan_line(MANIFEST_NAME, 0, label, secrets, &mut hits);
+        blocked.extend(hits.into_iter().map(|h| SecretFinding { location: format!("{MANIFEST_NAME}:label"), kind: h.kind }));
+    }
     if !blocked.is_empty() {
-        return Ok(ExportReport { path: None, files: 0, bytes: 0, excluded, blocked });
+        return Ok(ExportReport { path: None, files: 0, bytes: 0, excluded, blocked, manifest_sha256: String::new() });
     }
     let dir = paths.exports();
     fs::create_dir_all(&dir)?;
@@ -194,19 +261,36 @@ pub fn export(paths: &Paths, secrets: &[Secret<'_>], now: chrono::DateTime<chron
     let mut out = io::BufWriter::new(fs::File::create(&tmp)?);
     let mtime = now.timestamp().max(0) as u64;
     let mut total = 0u64;
+    let mut listed = Vec::with_capacity(files.len());
     for rel in &files {
         let bytes = fs::read(paths.root().join(rel))?;
-        out.write_all(&tar_header(&format!("agentsoul/{rel}"), bytes.len() as u64, mtime)?)?;
-        out.write_all(&bytes)?;
-        let pad = (512 - bytes.len() % 512) % 512;
-        out.write_all(&vec![0u8; pad])?;
+        write_entry(&mut out, &format!("{BUNDLE_DIR}/{rel}"), &bytes, mtime)?;
+        // 清单记的就是这一次真正写进包的字节
+        listed.push(ManifestFile { path: rel.clone(), bytes: bytes.len() as u64, sha256: crate::ledger::sha256_hex(&bytes) });
         total += bytes.len() as u64;
     }
+    let manifest = ExportManifest {
+        format: MANIFEST_FORMAT.into(),
+        label: meta.label.clone(),
+        created_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        app_version: meta.app_version.clone(),
+        files: listed,
+    };
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?;
+    manifest_bytes.push(b'\n');
+    write_entry(&mut out, &format!("{BUNDLE_DIR}/{MANIFEST_NAME}"), &manifest_bytes, mtime)?;
     out.write_all(&[0u8; 1024])?;
     out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     let path = dir.join(name);
     fs::rename(&tmp, &path)?;
-    Ok(ExportReport { path: Some(path), files: files.len() as u32, bytes: total, excluded, blocked: vec![] })
+    Ok(ExportReport {
+        path: Some(path),
+        files: files.len() as u32,
+        bytes: total,
+        excluded,
+        blocked: vec![],
+        manifest_sha256: crate::ledger::sha256_hex(&manifest_bytes),
+    })
 }
 
 #[cfg(test)]
@@ -305,6 +389,63 @@ mod tests {
         assert!(crate::authority::classify("config/memsync.json").is_some());
         assert!(secret_hit("fake-configured-key-EXAMPLE-42 在这", &[CONFIGURED]));
         assert!(!secret_hit("短的不比", &["short"]));
+    }
+
+    /// 逐个条目读包（ustar 的 prefix + name，或者前面的 PAX 头里的 path）。
+    fn entries_of(tar: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let cstr = |b: &[u8]| String::from_utf8(b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())].to_vec()).unwrap();
+        let mut out = Vec::new();
+        let mut at = 0;
+        let mut pax: Option<String> = None;
+        while at + 512 <= tar.len() && tar[at..at + 512].iter().any(|b| *b != 0) {
+            let h = &tar[at..at + 512];
+            let size = usize::from_str_radix(std::str::from_utf8(&h[124..135]).unwrap(), 8).unwrap();
+            let body = tar[at + 512..at + 512 + size].to_vec();
+            at += 512 + size.div_ceil(512) * 512;
+            if h[156] == b'x' {
+                let rec = String::from_utf8(body).unwrap();
+                pax = Some(rec.split_once("path=").unwrap().1.trim_end_matches('\n').to_string());
+                continue;
+            }
+            let (name, prefix) = (cstr(&h[..100]), cstr(&h[345..500]));
+            let full = pax.take().unwrap_or(if prefix.is_empty() { name } else { format!("{prefix}/{name}") });
+            out.push((full, body));
+        }
+        out
+    }
+
+    /// 清单是最后一个条目；逐个文件的字节数、sha256 都对，顺序和包里一致；标签、版本写进去；标签里有密钥也拦。
+    #[test]
+    fn manifest_is_last_and_matches() {
+        let (_d, p, _ledger, s) = world();
+        s.create(Some("对话")).unwrap();
+        let meta = ExportMeta { label: Some("换机前".into()), app_version: "9.9.9".into() };
+        let r = export_with(&p, &[], chrono::Local::now(), &meta).unwrap();
+        let mut entries = entries_of(&fs::read(r.path.as_ref().unwrap()).unwrap());
+        let (last, body) = entries.pop().unwrap();
+        assert_eq!(last, "agentsoul/manifest.json");
+        assert_eq!(r.manifest_sha256, crate::ledger::sha256_hex(&body));
+        let m: ExportManifest = serde_json::from_slice(&body).unwrap();
+        assert_eq!((m.format.as_str(), m.label.as_deref(), m.app_version.as_str()), (MANIFEST_FORMAT, Some("换机前"), "9.9.9"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&m.created_at).is_ok());
+        assert_eq!((m.files.len(), r.files as usize), (entries.len(), entries.len()));
+        for (f, (name, bytes)) in m.files.iter().zip(&entries) {
+            assert_eq!(format!("agentsoul/{}", f.path), *name);
+            assert_eq!((f.bytes, f.sha256.as_str()), (bytes.len() as u64, crate::ledger::sha256_hex(bytes).as_str()));
+        }
+        assert_eq!(r.bytes, m.files.iter().map(|f| f.bytes).sum::<u64>(), "files / bytes 不算清单本身");
+        // 不带标签：label 是 null
+        let r = export(&p, &[], chrono::Local::now()).unwrap();
+        let entries = entries_of(&fs::read(r.path.as_ref().unwrap()).unwrap());
+        let m: ExportManifest = serde_json::from_slice(&entries.last().unwrap().1).unwrap();
+        assert_eq!(m.label, None);
+        // 标签里带密钥：拦下，一个字节都不写
+        fs::remove_dir_all(p.exports()).unwrap();
+        let leaky = ExportMeta { label: Some(format!("备份 {FAKE}")), app_version: String::new() };
+        let r = export_with(&p, &[], chrono::Local::now(), &leaky).unwrap();
+        assert!(r.path.is_none() && r.manifest_sha256.is_empty());
+        assert_eq!(r.blocked.iter().map(|b| b.location.as_str()).collect::<Vec<_>>(), ["manifest.json:label"]);
+        assert!(!p.exports().exists() || fs::read_dir(p.exports()).unwrap().count() == 0);
     }
 
     fn checksum_ok(h: &[u8]) -> bool {
