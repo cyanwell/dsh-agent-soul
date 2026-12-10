@@ -1,7 +1,9 @@
-// 设置 → 灵魂机制（照安卓 Settings.kt 的 SoulMechanismsScreen 心跳那张卡、Pages.kt 的「立即心跳」）：
-// - 心跳：策略说明、「立即心跳」（HeartbeatKind.Manual）和每一步的结果。跳过（Pending）不等于通过。
-// - 定时心跳在鸿蒙上的做法和限制（系统周期任务排不上，只在 App 开着时定时做），平台事实一并列出。
-// 时机、预算、去抖都在引擎里，这里只负责按按钮和看结果。
+// 设置 → 灵魂机制（照安卓 Settings.kt 的 SoulMechanismsScreen；卡的先后同安卓：自主 → 心跳 → 换气 → 主动想起）：
+// - 自主思考（G11）：开关、静默分钟、每天次数、安静时段，保存后重排定时；现在会不会主动找你（autonomyStatus）。见 soul/SoulAutonomyCard.ets；
+// - 心跳：策略说明、「立即心跳」（HeartbeatKind.Manual）和每一步的结果。跳过（Pending）不等于通过；
+// - 换气与上下文压缩、主动想起（FFI 17 recallEnabled）：共用一份换气设置。见 soul/SoulHuanqiCards.ets；
+// - 这台设备上：通知权限、定时心跳在鸿蒙上的做法和限制、回合在后台继续。
+// 时机、预算、去抖都在引擎里，这里只负责按按钮、存设置和看结果。引擎代数（engineGeneration）变了就整页重取（各卡自己也重取）。
 import {
   EngineApi,
   HeartbeatKind,
@@ -14,8 +16,11 @@ import {
 import { getEngine } from '../engine/EngineHolder';
 import { shortTime } from '../common/Logic';
 import { Palette, paletteFor } from '../common/Theme';
-import { lastTimerAutonomyAt, lastTimerBeatAt } from '../common/platform/HeartbeatTimer';
+import { lastTimerBeatAt } from '../common/platform/HeartbeatTimer';
 import { backgroundTurnAllowed, periodicTaskScheduled } from '../common/platform/PlatformFacts';
+import { SoulAutonomyCard } from './soul/SoulAutonomyCard';
+import { levelColor, levelLabel } from './soul/SoulFormat';
+import { SoulHuanqiCards } from './soul/SoulHuanqiCards';
 import { ErrorLine } from './Widgets';
 
 const EMPTY_POLICY: HeartbeatSchedule = {
@@ -26,19 +31,7 @@ const EMPTY_BEAT: HeartbeatResult = { ran: false, resumed: false, steps: [] };
 
 /** 步骤状态的中文（同安卓体检页的说法）：跳过不等于通过。 */
 export function stepLabel(s: StepLevel): string {
-  if (s === StepLevel.Ok) {
-    return '通过';
-  }
-  if (s === StepLevel.Warn) {
-    return '注意';
-  }
-  if (s === StepLevel.Error) {
-    return '出错';
-  }
-  if (s === StepLevel.Pending) {
-    return '跳过（不等于通过）';
-  }
-  return '信息';
+  return levelLabel(s);
 }
 
 /** 自主这次处在哪个阶段：UNKNOWN 和 IDLE 要分开说。 */
@@ -63,6 +56,8 @@ export struct SoulPage {
   @StorageProp('isDark') isDark: boolean = false;
   /** PlatformFacts.PLATFORM_NOTIFY_KEY（装饰器里写字面值）。 */
   @StorageProp('platformNotifyGranted') notifyGranted: boolean = false;
+  /** EngineHolder.ENGINE_GENERATION_KEY：引擎代数，变了就重取策略、清掉上一次心跳的结果。 */
+  @StorageProp('engineGeneration') @Watch('onGeneration') generation: number = 0;
   @State policy: HeartbeatSchedule = EMPTY_POLICY;
   @State policyLoaded: boolean = false;
   @State beat: HeartbeatResult = EMPTY_BEAT;
@@ -70,7 +65,6 @@ export struct SoulPage {
   @State working: boolean = false;
   @State error: string = '';
   @State lastBeat: number = 0;
-  @State lastAuto: number = 0;
   private engine: EngineApi = getEngine();
 
   get p(): Palette {
@@ -81,9 +75,15 @@ export struct SoulPage {
     this.load();
   }
 
+  onGeneration(): void {
+    this.beat = EMPTY_BEAT;
+    this.hasBeat = false;
+    this.error = '';
+    this.load();
+  }
+
   async load(): Promise<void> {
     this.lastBeat = lastTimerBeatAt();
-    this.lastAuto = lastTimerAutonomyAt();
     try {
       this.policy = await this.engine.heartbeatPolicy();
       this.policyLoaded = true;
@@ -104,26 +104,11 @@ export struct SoulPage {
     this.working = false;
   }
 
-  stepColor(s: StepLevel): string {
-    if (s === StepLevel.Ok) {
-      return this.p.ok;
-    }
-    if (s === StepLevel.Warn) {
-      return this.p.warn;
-    }
-    if (s === StepLevel.Error) {
-      return this.p.err;
-    }
-    if (s === StepLevel.Info) {
-      return this.p.info;
-    }
-    return this.p.textMuted;
-  }
-
   policyText(): string {
     const p = this.policy;
+    const auto = p.autonomyEnabled ? `自主打开着：App 开着时每 ${p.autonomyPeriodicMinutes} 分钟看一眼。` : '';
     return `定时心跳每 ${p.periodicMinutes} 分钟（弹性 ${p.flexMinutes} 分钟），回到前台时距上次超过 10 分钟会补做一次；` +
-      '没有「错过」这回事，不追补。';
+      `没有「错过」这回事，不追补。${auto}`;
   }
 
   beatHead(): string {
@@ -166,6 +151,14 @@ export struct SoulPage {
             }
           })
 
+          // —— 自主思考 ——
+          SoulAutonomyCard({
+            onSaved: () => {
+              // 自主开没开会改心跳策略里的自主间隔
+              this.load();
+            }
+          })
+
           // —— 心跳 ——
           Column({ space: 8 }) {
             this.card('心跳')
@@ -204,7 +197,7 @@ export struct SoulPage {
                 Row({ space: 8 }) {
                   Text('●')
                     .fontSize(12)
-                    .fontColor(this.stepColor(st.status))
+                    .fontColor(levelColor(this.p, st.status))
                   Column({ space: 2 }) {
                     Text(`${st.step} · ${stepLabel(st.status)} · ${st.ms} 毫秒`)
                       .fontSize(13)
@@ -237,28 +230,8 @@ export struct SoulPage {
           .backgroundColor(this.p.surface1)
           .borderRadius(this.p.cardRadius)
 
-          // —— 自主思考 ——
-          if (this.policyLoaded) {
-            Column({ space: 8 }) {
-              this.card('自主思考（后台定时，默认关闭）')
-              Text(this.policy.autonomyEnabled ?
-                `已打开：App 开着时每 ${this.policy.autonomyPeriodicMinutes} 分钟看一眼；人在场时不会动，动不动由引擎判。` :
-                '关着。手机鸿蒙版还没有自主开关（要等引擎接口），这里只显示状态。')
-                .fontSize(13)
-                .fontColor(this.p.textSecondary)
-                .id('autonomy_state')
-              if (this.lastAuto > 0) {
-                Text(`这次打开以来最近一次定时自主：${shortTime(this.lastAuto)}`)
-                  .fontSize(12)
-                  .fontColor(this.p.textMuted)
-              }
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(12)
-            .backgroundColor(this.p.surface1)
-            .borderRadius(this.p.cardRadius)
-          }
+          // —— 换气与上下文压缩、主动想起 ——
+          SoulHuanqiCards()
 
           // —— 平台 ——
           Column({ space: 6 }) {
