@@ -6,6 +6,13 @@
 //! - `POST /api/github/auth-login`   安全唤起 `gh auth login --web` 浏览器官方 OAuth；
 //! - `POST /api/github/diagnostics`  采集并强制过双重隐私门禁脱敏的系统诊断快照；
 //! - `POST /api/github/issue`        通过 `gh CLI` 一键创建 Issue，未登录/未安装时优雅降级为脱敏 Web 预填链接。
+//!
+//! 提交分两步（预览即提交）：先 `dryRun` 拿到服务端脱敏、附诊断之后的最终全文和 `contentHash`，
+//! 用户核对后再带 `contentHash` 确认，服务端原样提交那一份。输入改动后预览作废，要重新预览。
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, palette, scaled_px, type_scale};
@@ -48,6 +55,12 @@ pub const GITHUB_FEEDBACK_UI_LABELS: &[&str] = &[
     "收起脱敏诊断预览",
     "通过 gh CLI 一键创建 Issue",
     "生成脱敏预填 Issue 链接",
+    "预览最终内容",
+    "生成预览中...",
+    "确认提交（与预览一致）",
+    "确认生成预填链接（与预览一致）",
+    "最终提交内容预览",
+    "内容已修改，需重新预览",
     "提交中...",
     "打开已创建 Issue",
     "打开脱敏预填提交页",
@@ -107,6 +120,20 @@ impl IssueCategory {
     }
 }
 
+/// 服务端 `dryRun` 返回的最终提交内容（脱敏、附诊断之后的全文）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuePreview {
+    pub title: String,
+    pub body: String,
+    /// 服务端给的 `contentHash`；旧服务端没有这个字段时为 `None`（确认时退回旧的按字段提交）。
+    pub content_hash: Option<String>,
+    pub blocked_secrets: usize,
+    /// 发起预览时的输入指纹（分类、标题、正文、是否附诊断）；输入一改，这份预览就不能再确认。
+    pub input_fingerprint: u64,
+    /// 本地过期时间，比服务端的有效期略早，避免确认时才发现服务端已经过期。
+    pub expires_at: Instant,
+}
+
 /// 社区反馈弹窗状态机（由主应用持有，后端异步响应直接回填）。
 #[derive(Debug, Clone)]
 pub struct GithubFeedbackState {
@@ -132,6 +159,12 @@ pub struct GithubFeedbackState {
     pub diagnostics_expanded: bool,
     pub diagnostics_redacted_privacy: usize,
     pub repo: String,
+    /// 最近一次预览（确认提交时带它的 `contentHash`）。
+    pub preview: Option<IssuePreview>,
+    /// 预览请求进行中。
+    pub previewing: bool,
+    /// 预览请求发出时的输入指纹，响应回来时记进 `IssuePreview`。
+    pub preview_request_fp: Option<u64>,
 }
 
 impl Default for GithubFeedbackState {
@@ -158,9 +191,15 @@ impl Default for GithubFeedbackState {
             diagnostics_expanded: false,
             diagnostics_redacted_privacy: 0,
             repo: "cyanwell/dsh-agent-soul".to_string(),
+            preview: None,
+            previewing: false,
+            preview_request_fp: None,
         }
     }
 }
+
+/// 预览本地有效期比服务端短这么多秒。
+const PREVIEW_LOCAL_MARGIN_SECS: u64 = 15;
 
 impl GithubFeedbackState {
     /// 打开社区反馈弹窗。
@@ -278,18 +317,97 @@ impl GithubFeedbackState {
         }
     }
 
-    /// 消化 `POST /api/github/issue` 返回的 JSON。
+    /// 当前输入（分类、标题、正文、是否附诊断）的指纹，用来判断预览是否还对得上。
+    pub fn input_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.category.api_key().hash(&mut h);
+        self.title.trim().hash(&mut h);
+        self.body.trim().hash(&mut h);
+        self.include_diagnostics.hash(&mut h);
+        h.finish()
+    }
+
+    /// 和当前输入一致、且还没过期的预览；没有就返回 `None`（这时只能先预览）。
+    pub fn valid_preview(&self) -> Option<&IssuePreview> {
+        let fp = self.input_fingerprint();
+        self.preview
+            .as_ref()
+            .filter(|p| p.input_fingerprint == fp && Instant::now() < p.expires_at)
+    }
+
+    /// 消化 `dryRun` 预览返回的 JSON：记下服务端给的最终全文和 `contentHash`。
+    fn apply_issue_preview_json(&mut self, v: &Value) {
+        let text = |key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let content_hash = v
+            .get("contentHash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
+        let ttl_secs = v
+            .get("previewExpiresInSec")
+            .and_then(Value::as_u64)
+            .unwrap_or(600)
+            .saturating_sub(PREVIEW_LOCAL_MARGIN_SECS)
+            .max(1);
+        let blocked_secrets = v
+            .get("blockedSecretsCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let input_fingerprint = self
+            .preview_request_fp
+            .take()
+            .unwrap_or_else(|| self.input_fingerprint());
+        self.preview = Some(IssuePreview {
+            title: text("title"),
+            body: text("body"),
+            content_hash,
+            blocked_secrets,
+            input_fingerprint,
+            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+        });
+        self.notice = Some((
+            format!(
+                "已生成最终提交内容预览（拦截凭据 {blocked_secrets} 处）。核对无误后点「确认提交」，提交的就是下面这一份。"
+            ),
+            true,
+        ));
+    }
+
+    /// 消化 `POST /api/github/issue` 返回的 JSON（预览和确认提交共用这个路由）。
     pub fn apply_issue_submit_json(&mut self, v: &Value) {
         self.submitting = false;
+        self.previewing = false;
         let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        if ok && v.get("dryRun").and_then(Value::as_bool).unwrap_or(false) {
+            self.apply_issue_preview_json(v);
+            return;
+        }
         if !ok {
+            self.preview_request_fp = None;
             let err = v
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("提交社区反馈失败，请稍后重试");
-            self.notice = Some((err.to_string(), false));
+            let msg = match v.get("code").and_then(Value::as_str).unwrap_or_default() {
+                "PREVIEW_EXPIRED" | "INVALID_CONTENT_HASH" => {
+                    self.preview = None;
+                    "预览已过期（10 分钟内有效），请重新预览、核对后再确认提交。".to_string()
+                }
+                "BUSY" => "已有一个 Issue / PR 提交正在进行，请等它完成后再试。".to_string(),
+                _ => err.to_string(),
+            };
+            self.notice = Some((msg, false));
             return;
         }
+        // 真提交成功：这份预览用完了，再提交要重新预览
+        self.preview = None;
+        let idempotent = v.get("idempotent").and_then(Value::as_bool).unwrap_or(false);
         let issue_url = v
             .get("issueUrl")
             .or_else(|| v.get("url"))
@@ -310,7 +428,12 @@ impl GithubFeedbackState {
         self.last_prefill_url = prefill_url.clone();
 
         if let Some(url) = issue_url {
-            self.notice = Some((format!("Issue 已通过 gh CLI 成功创建: {url}"), true));
+            let msg = if idempotent {
+                format!("这份内容 10 分钟内已经提交过，没有重复创建，上次的 Issue: {url}")
+            } else {
+                format!("Issue 已通过 gh CLI 成功创建: {url}")
+            };
+            self.notice = Some((msg, true));
         } else if prefill_url.is_some() {
             let hint = v
                 .get("hint")
@@ -329,11 +452,21 @@ pub enum GithubFeedbackAction {
     RefreshStatus,
     LaunchAuthLogin,
     CollectDiagnostics,
+    /// 第一步：`dryRun` 预览服务端要提交的最终全文。
+    PreviewIssue {
+        title: String,
+        body: String,
+        category: IssueCategory,
+        include_diagnostics: bool,
+    },
+    /// 第二步：带预览的 `contentHash` 确认提交（服务端原样提交预览那一份）。
+    /// 字段照旧一起发，旧服务端不认 `contentHash` 时仍能按字段提交。
     SubmitIssue {
         title: String,
         body: String,
         category: IssueCategory,
         include_diagnostics: bool,
+        content_hash: Option<String>,
     },
     CopyDiagnostics,
     OpenUrl(String),
@@ -567,6 +700,9 @@ pub fn render_github_feedback_modal(
                             // ── 区块 C：脱敏系统诊断快照开关与可折叠预览 ──────────
                             render_diagnostics_card(ui, &tp, state, elapsed, &mut action);
 
+                            // ── 区块 C2：最终提交内容预览（预览即提交） ──────────
+                            render_issue_preview_card(ui, &tp, state);
+
                             // ── 区块 D：反馈提示与提交结果链接卡片 ──────────────
                             if let Some((msg, ok)) = state.notice.as_ref() {
                                 ui.add_space(10.0);
@@ -689,32 +825,41 @@ pub fn render_github_feedback_modal(
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let direct_ready = state.gh_installed && state.gh_authenticated;
+                            let in_flight = state.submitting || state.previewing;
+                            // 先预览、后确认：只有和当前输入一致的预览才能确认提交
+                            let confirm_hash = state
+                                .valid_preview()
+                                .map(|p| p.content_hash.clone());
                             let submit_label = if state.submitting {
                                 "提交中..."
+                            } else if state.previewing {
+                                "生成预览中..."
+                            } else if confirm_hash.is_none() {
+                                "预览最终内容"
                             } else if direct_ready {
-                                "通过 gh CLI 一键创建 Issue"
+                                "确认提交（与预览一致）"
                             } else {
-                                "生成脱敏预填 Issue 链接"
+                                "确认生成预填链接（与预览一致）"
                             };
-                            let submit_accent = if direct_ready {
+                            let submit_accent = if confirm_hash.is_some() && direct_ready {
                                 tp.semantic_ok
                             } else {
                                 tp.accent_primary
                             };
                             if action_pill_button(
                                 ui,
-                                Some(if direct_ready {
+                                Some(if confirm_hash.is_some() {
                                     IconKind::Check
                                 } else {
                                     IconKind::Sparkles
                                 }),
                                 submit_label,
                                 submit_accent,
-                                !state.submitting,
+                                !in_flight,
                                 elapsed,
                             )
                             .clicked()
-                                && !state.submitting
+                                && !in_flight
                             {
                                 let clean_title = state.title.trim().to_string();
                                 if clean_title.is_empty() {
@@ -727,10 +872,21 @@ pub fn render_github_feedback_modal(
                                         "反馈标题请控制在 160 字符以内。".to_string(),
                                         false,
                                     ));
-                                } else {
+                                } else if let Some(content_hash) = confirm_hash {
                                     state.submitting = true;
                                     state.notice = None;
                                     action = Some(GithubFeedbackAction::SubmitIssue {
+                                        title: clean_title,
+                                        body: state.body.trim().to_string(),
+                                        category: state.category,
+                                        include_diagnostics: state.include_diagnostics,
+                                        content_hash,
+                                    });
+                                } else {
+                                    state.previewing = true;
+                                    state.preview_request_fp = Some(state.input_fingerprint());
+                                    state.notice = None;
+                                    action = Some(GithubFeedbackAction::PreviewIssue {
                                         title: clean_title,
                                         body: state.body.trim().to_string(),
                                         category: state.category,
@@ -774,6 +930,107 @@ pub fn render_github_feedback_modal(
     }
 
     action
+}
+
+/// 预览卡片：展示服务端 `dryRun` 返回的最终标题与正文（确认后提交的就是这一份）。
+fn render_issue_preview_card(
+    ui: &mut Ui,
+    tp: &crate::theme::ThemePalette,
+    state: &mut GithubFeedbackState,
+) {
+    // 本地过期就丢掉，按钮回到「预览最终内容」
+    if state
+        .preview
+        .as_ref()
+        .is_some_and(|p| Instant::now() >= p.expires_at)
+    {
+        state.preview = None;
+    }
+    let current_fp = state.input_fingerprint();
+    let direct_ready = state.gh_installed && state.gh_authenticated;
+    let Some(preview) = state.preview.as_ref() else {
+        return;
+    };
+    let stale = preview.input_fingerprint != current_fp;
+    let accent = if stale {
+        tp.semantic_warn
+    } else {
+        tp.semantic_ok
+    };
+
+    ui.add_space(10.0);
+    block_card(ui, tp, Some(accent), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bold_text(
+                "最终提交内容预览",
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            ui.add_space(6.0);
+            if stale {
+                semantic_badge(ui, tp, "内容已修改，需重新预览", tp.semantic_warn);
+            } else {
+                semantic_badge(
+                    ui,
+                    tp,
+                    if direct_ready {
+                        "通过 gh CLI 一键创建 Issue"
+                    } else {
+                        "生成脱敏预填 Issue 链接"
+                    },
+                    tp.accent_secondary,
+                );
+                if preview.blocked_secrets > 0 {
+                    semantic_badge(
+                        ui,
+                        tp,
+                        &format!("已拦截敏感凭据 {} 处", preview.blocked_secrets),
+                        tp.semantic_warn,
+                    );
+                }
+            }
+            if let Some(hash) = preview.content_hash.as_deref() {
+                ui.label(mono_meta(
+                    format!("contentHash {}", hash.get(..12).unwrap_or(hash)),
+                    type_scale::MICRO,
+                    tp.text_muted,
+                ));
+            }
+        });
+        if stale {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(bold_text(
+                preview.title.as_str(),
+                type_scale::BODY,
+                tp.text_primary,
+            ))
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        Frame::NONE
+            .fill(palette::with_alpha(tp.code_bg, 224))
+            .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 180)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("github_feedback_issue_preview_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(mono_meta(
+                                preview.body.clone(),
+                                type_scale::MICRO,
+                                tp.code_text,
+                            ))
+                            .wrap(),
+                        );
+                    });
+            });
+    });
 }
 
 fn render_gh_connection_card(
@@ -1136,6 +1393,111 @@ mod tests {
     }
 
     #[test]
+    fn test_issue_preview_then_confirm_with_content_hash() {
+        let mut st = GithubFeedbackState::default();
+        st.title = "启动后白屏".to_string();
+        st.body = "复现：打开即白屏".to_string();
+        // 发起预览时记下输入指纹
+        st.previewing = true;
+        st.preview_request_fp = Some(st.input_fingerprint());
+        let hash = "ab".repeat(32);
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "dryRun": true,
+            "mode": "dry-run",
+            "title": "[Bug] 启动后白屏",
+            "body": "复现：打开即白屏\n\n<details>diag</details>",
+            "contentHash": hash,
+            "previewExpiresInSec": 600,
+            "blockedSecretsCount": 1
+        }));
+        assert!(!st.previewing && st.preview_request_fp.is_none());
+        let p = st.valid_preview().expect("输入没改，预览可以确认");
+        assert_eq!(p.content_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(p.title, "[Bug] 启动后白屏");
+        assert_eq!(p.blocked_secrets, 1);
+        assert!(st.last_issue_url.is_none() && st.last_prefill_url.is_none(), "预览不算提交");
+
+        // 改了正文：预览作废，只能重新预览；改回来又对得上
+        st.body.push_str("（补充）");
+        assert!(st.valid_preview().is_none());
+        st.body = "复现：打开即白屏".to_string();
+        assert!(st.valid_preview().is_some());
+        // 关掉附带诊断也算改了输入
+        st.include_diagnostics = false;
+        assert!(st.valid_preview().is_none());
+        st.include_diagnostics = true;
+
+        // 服务端说预览过期：清掉预览
+        st.apply_issue_submit_json(&json!({
+            "ok": false,
+            "code": "PREVIEW_EXPIRED",
+            "error": "预览已过期"
+        }));
+        assert!(st.preview.is_none());
+        assert!(matches!(st.notice, Some((_, false))));
+
+        // 幂等返回：提示没有重复创建
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "mode": "gh-cli",
+            "issueUrl": "https://github.com/cyanwell/dsh-agent-soul/issues/1",
+            "idempotent": true
+        }));
+        assert_eq!(
+            st.last_issue_url.as_deref(),
+            Some("https://github.com/cyanwell/dsh-agent-soul/issues/1")
+        );
+        assert!(st
+            .notice
+            .as_ref()
+            .is_some_and(|(m, ok)| *ok && m.contains("没有重复创建")));
+    }
+
+    #[test]
+    fn test_issue_preview_local_expiry_busy_and_bad_hash() {
+        let mut st = GithubFeedbackState::default();
+        st.title = "t".to_string();
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "dryRun": true,
+            "title": "[Bug] t",
+            "body": "",
+            "contentHash": "CD".repeat(32),
+            "previewExpiresInSec": 600
+        }));
+        let p = st.valid_preview().expect("预览");
+        assert_eq!(p.content_hash.as_deref(), Some("cd".repeat(32).as_str()), "统一成小写");
+        // 本地有效期到了：不能再确认
+        st.preview.as_mut().unwrap().expires_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("系统已运行超过 1 秒");
+        assert!(st.valid_preview().is_none());
+        // BUSY 不动预览
+        st.preview.as_mut().unwrap().expires_at = Instant::now() + Duration::from_secs(60);
+        st.apply_issue_submit_json(&json!({ "ok": false, "code": "BUSY", "error": "busy" }));
+        assert!(st.valid_preview().is_some());
+        // 不像 sha256 的 contentHash 不记（确认时退回按字段提交）
+        st.apply_issue_submit_json(&json!({
+            "ok": true,
+            "dryRun": true,
+            "title": "[Bug] t",
+            "body": "",
+            "contentHash": "not-a-hash"
+        }));
+        assert_eq!(st.valid_preview().map(|p| p.content_hash.clone()), Some(None));
+        // 真提交失败（例如正文超长）：预览请求的指纹清掉
+        st.preview_request_fp = Some(1);
+        st.apply_issue_submit_json(&json!({
+            "ok": false,
+            "code": "BODY_TOO_LONG",
+            "error": "too long"
+        }));
+        assert!(st.preview_request_fp.is_none());
+        assert!(st.notice.as_ref().is_some_and(|(m, ok)| !*ok && m == "too long"));
+    }
+
+    #[test]
     fn test_github_feedback_modal_headless_render_all_themes() {
         let ctx = egui::Context::default();
         crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
@@ -1143,6 +1505,15 @@ mod tests {
         st.open = true;
         st.diagnostics_expanded = true;
         st.diagnostics_preview = "### AgentSoul Diagnostics\n- OS: win32".to_string();
+        st.title = "预览渲染".to_string();
+        st.preview = Some(IssuePreview {
+            title: "[Bug] 预览渲染".to_string(),
+            body: "正文\n\n<details>diag</details>".to_string(),
+            content_hash: Some("ef".repeat(32)),
+            blocked_secrets: 2,
+            input_fingerprint: st.input_fingerprint(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+        });
 
         for theme in ThemeId::ALL {
             set_active_theme(theme);

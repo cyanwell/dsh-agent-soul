@@ -183,10 +183,12 @@ impl RuntimeLogStore {
                 guard.pop_front();
             }
             guard.push_back(entry.clone());
-        }
-
-        if let Some(ref path) = self.log_path {
-            let _ = append_jsonl_with_rotate(path, &entry, self.rotate_bytes, self.rotate_keep);
+            // ★ 落盘也放在同一把锁里：多个 tokio 任务并发写时，否则两行会交错成 `{A}{B}\n\n`
+            //   （重启回读时两条都解析失败丢掉），轮转「先查大小再改名」也会被并发重复执行、提前淘汰 .N。
+            //   单条日志很小，串行写的代价可以忽略。
+            if let Some(ref path) = self.log_path {
+                let _ = append_jsonl_with_rotate(path, &entry, self.rotate_bytes, self.rotate_keep);
+            }
         }
 
         entry
@@ -319,15 +321,19 @@ impl RuntimeLogStore {
 
     /// 清空内存缓冲并截断当前持久化日志文件。
     pub fn clear(&self) -> std::io::Result<()> {
-        {
-            let mut guard = self.entries.lock();
-            guard.clear();
-        }
+        // 和 record 用同一把锁，清空时不会和并发写入交错
+        let mut guard = self.entries.lock();
+        guard.clear();
         if let Some(ref path) = self.log_path {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, b"")?;
+            // 「清空」要连轮转出来的 .1 … .N 历史副本一起删，否则旧日志还留在磁盘上
+            let base = path.display().to_string();
+            for idx in 1..=self.rotate_keep.max(1) {
+                let _ = fs::remove_file(PathBuf::from(format!("{base}.{idx}")));
+            }
         }
         Ok(())
     }
@@ -482,8 +488,10 @@ fn append_jsonl_with_rotate(
         }
     }
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    let line = serde_json::to_string(entry).unwrap_or_default();
-    writeln!(f, "{line}")?;
+    // 先拼好整行（含换行）再一次写出：writeln! 会把正文和换行分两次 write
+    let mut line = serde_json::to_string(entry).unwrap_or_default();
+    line.push('\n');
+    f.write_all(line.as_bytes())?;
     Ok(())
 }
 
@@ -637,6 +645,48 @@ mod tests {
         }
         let rot1 = PathBuf::from(format!("{}.1", p.display()));
         assert!(rot1.exists(), "expected rotated .1 file to exist");
+        let _ = fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    /// 并发写入：每一行都必须是完整的一条 JSON（不交错成 `{A}{B}\n\n`）；清空要连轮转副本一起删。
+    #[test]
+    fn test_concurrent_writes_stay_line_atomic_and_clear_removes_rotated() {
+        let p = temp_log_path("concurrent");
+        let store = std::sync::Arc::new(RuntimeLogStore::with_options(Some(p.clone()), 5000, 64 * 1024, 3));
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let s = store.clone();
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        s.record("info", "gateway", "TICK", &format!("t{t}-i{i}-{}", "y".repeat(60)), None, &[]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let base = p.display().to_string();
+        let mut files = vec![p.clone()];
+        for idx in 1..=3 {
+            files.push(PathBuf::from(format!("{base}.{idx}")));
+        }
+        let mut lines = 0usize;
+        for f in &files {
+            if let Ok(text) = fs::read_to_string(f) {
+                for line in text.lines() {
+                    assert!(serde_json::from_str::<serde_json::Value>(line).is_ok(), "日志行被并发写坏了：{line}");
+                    lines += 1;
+                }
+            }
+        }
+        assert!(lines > 0);
+        assert!(PathBuf::from(format!("{base}.1")).exists(), "这么多条应该已经轮转过");
+        store.clear().unwrap();
+        for idx in 1..=3 {
+            assert!(!PathBuf::from(format!("{base}.{idx}")).exists(), "清空后不该还留着 .{idx}");
+        }
+        assert_eq!(fs::read_to_string(&p).unwrap_or_default(), "");
         let _ = fs::remove_dir_all(p.parent().unwrap());
     }
 }

@@ -184,9 +184,13 @@ test('1. always-on-intent is registered as first-class repo plugin and passes HP
   assert.equal(descs.length, 1);
   assert.equal(descs[0].id, 'always-on-intent');
 
+  // HPA 独立装载（没有主实例可借用）时必须显式给数据目录：插件不再回退到系统临时目录
+  const hpaDataDir = makeTempDir('soul-ao-hpa-');
+  const hpaDesc = { ...descs[0], meta: { ...descs[0].meta, userConfig: { pluginDataDir: hpaDataDir } } };
+
   const rt = createHpaRuntime({ sandbox: false });
   const t0 = Date.now();
-  const res = await loadBuiltins(rt, descs);
+  const res = await loadBuiltins(rt, [hpaDesc]);
   const elapsedMs = Date.now() - t0;
 
   try {
@@ -233,6 +237,7 @@ test('1. always-on-intent is registered as first-class repo plugin and passes HP
     assert.equal(mcpRes.ok, true);
   } finally {
     await rt.host.deactivate('always-on-intent');
+    fs.rmSync(hpaDataDir, { recursive: true, force: true });
   }
 });
 

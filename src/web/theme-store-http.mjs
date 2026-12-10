@@ -183,9 +183,22 @@ function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
 function checkWriteAuth(req, url, deps) {
   if (deps && typeof deps.checkAuth === 'function') return Boolean(deps.checkAuth(req, url));
   if (deps && deps.auth && typeof deps.auth.ok === 'function') return Boolean(deps.auth.ok(req, url));
-  // Fail-Closed：未提供鉴权器时默认拒绝写操作，杜绝无鉴权旁路
+  // Fail-Closed：未提供鉴权器时默认拒绝写操作，杜绝无鉴权旁路（server.mjs 始终传入 auth）
   return false;
 }
+
+/**
+ * Windows 保留设备名（CON、PRN、AUX、NUL、COM1–9、LPT1–9，带扩展名也算，如 nul.png、COM1.png），
+ * 以及以点或空格结尾的名字。写这些名字在 Windows 上会被丢弃、报错，甚至同步打开串口卡住。
+ */
+const WIN_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\..*)?$/i;
+function isWindowsUnsafeName(seg) {
+  return WIN_RESERVED_NAME_RE.test(seg) || /[. ]$/.test(seg);
+}
+
+/** `?fresh=1` 强制回源的最小间隔：这个 GET 不要 token，任何网页都能反复触发它去打 GitHub、重写缓存文件。 */
+const FORCE_FRESH_MIN_INTERVAL_MS = 60_000;
+const lastForcedFreshAt = new Map();
 
 function isReadonlyMode(deps) {
   if (deps && typeof deps.readonly === 'boolean') return deps.readonly;
@@ -374,6 +387,7 @@ function matchesImageMagic(buf, ext) {
 function isSafeSingleAssetFilename(name) {
   if (typeof name !== 'string') return false;
   if (!FILE_RE.test(name) || name.includes('..') || name.includes('/') || name.includes('\\')) return false;
+  if (isWindowsUnsafeName(name)) return false;
   return ALLOWED_IMAGE_EXTS.has(path.extname(name).toLowerCase());
 }
 
@@ -420,6 +434,11 @@ function validateZipEntryPath(rawName, destRoot) {
     }
     if (/^[A-Za-z]:/.test(seg) || /[<>:"|?*]/.test(seg)) {
       const err = new Error(`ZIP 条目包含非法文件名字符：${rawName}`);
+      err.code = 'ZIP_SLIP_BLOCKED';
+      throw err;
+    }
+    if (isWindowsUnsafeName(seg)) {
+      const err = new Error(`ZIP 条目使用了 Windows 保留设备名或以点 / 空格结尾：${rawName}`);
       err.code = 'ZIP_SLIP_BLOCKED';
       throw err;
     }
@@ -749,10 +768,17 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
     }
 
     const parsedUrl = url || new URL(req.url || '/api/themes/store', 'http://127.0.0.1');
-    const forceFresh = parsedUrl.searchParams.get('fresh') === '1' || parsedUrl.searchParams.get('fresh') === 'true';
+    const wantFresh = parsedUrl.searchParams.get('fresh') === '1' || parsedUrl.searchParams.get('fresh') === 'true';
     const cacheFile = dataDir ? storeCachePath(dataDir) : null;
     const cached = cacheFile ? safeReadJson(cacheFile) : null;
     const now = Date.now();
+    // 强制回源限流：同一个数据目录 60 秒内只认一次（deps.forceFreshMinIntervalMs 可调，测试用）
+    const freshKey = dataDir || '';
+    const minInterval = deps && Number.isFinite(Number(deps.forceFreshMinIntervalMs))
+      ? Number(deps.forceFreshMinIntervalMs)
+      : FORCE_FRESH_MIN_INTERVAL_MS;
+    const forceFresh = wantFresh && (now - (lastForcedFreshAt.get(freshKey) || 0)) >= minInterval;
+    if (forceFresh) lastForcedFreshAt.set(freshKey, now);
 
     if (!forceFresh && cached && Array.isArray(cached.themes) && typeof cached.fetchedAt === 'number' && (now - cached.fetchedAt) < cacheTtlMs) {
       const themes = decorateStoreItems(cached.themes, { dataDir, deps, registryUrl });
@@ -1229,6 +1255,18 @@ export async function handleThemeStoreApi(req, res, url, deps = {}) {
       return true;
     }
 
+    // ★ 外置资源必须在主题清单里写明合法的 sha256：白名单只限到 github.com 这一级、不限仓库，
+    //   没有哈希时「白名单 + 校验」就只剩白名单，任何人放在 GitHub 上的文件都能被下载解压到用户目录。
+    //   原来缺哈希时照样下载解压、只在返回里标 sha256Verified:false。
+    const declaredSha = typeof assetSpec.sha256 === 'string' ? assetSpec.sha256.trim().toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(declaredSha)) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'SHA256_REQUIRED',
+        error: '该外置资源没有在主题清单里声明合法的 sha256（64 位十六进制），拒绝下载',
+      });
+      return true;
+    }
     const downloadUrl = (typeof assetSpec.url === 'string' && assetSpec.url.trim())
       ? assetSpec.url.trim()
       : (typeof body.downloadUrl === 'string' ? body.downloadUrl.trim() : '');

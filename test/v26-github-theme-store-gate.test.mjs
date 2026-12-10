@@ -92,7 +92,7 @@ async function callHandler(handler, opts, deps = {}) {
   if (effDeps.omitAuth) {
     delete effDeps.omitAuth;
   } else if (effDeps.auth === undefined && effDeps.checkAuth === undefined) {
-    effDeps.checkAuth = () => true;
+    effDeps.auth = { ok: () => true };
   }
   const handled = await handler(req, res, url, effDeps);
   return { handled, status: res.statusCode, body: res.json(), res };

@@ -47,6 +47,13 @@ export function createRustEngineClient({
   let queue = [];
   let closed = false;
   let ready = false;
+  let degraded = false;
+  let lastError = '';
+
+  function markDegraded(reason) {
+    degraded = true;
+    lastError = String(reason || '').slice(0, 240);
+  }
 
   function failAll(reason) {
     const err = new Error(reason);
@@ -69,24 +76,30 @@ export function createRustEngineClient({
     }
     if (proc) return;
 
+    let child = null;
     try {
-      proc = spawn(
+      child = spawn(
         resolvedBin,
         ['--data-dir', dataDir, '--now-ms', String(Date.now()), '--interval-hours', String(intervalHours)],
         { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
       );
     } catch (e) {
       proc = null;
+      markDegraded(`spawn: ${String((e && (e.code || e.message)) || e)}`);
       fallback = createJsEngineFallback({ dataDir, intervalHours });
       ready = true;
       log(`拉起 Rust 引擎失败（${String(e?.message || e)}），已自动无缝降级至纯 Node 协议兼容引擎`, 'warn');
       return;
     }
+    proc = child;
     ready = true;
 
-    proc.on('error', (err) => {
+    child.on('error', (err) => {
+      try { child.kill(); } catch {}
+      if (proc !== child) return; // 旧进程迟到的错误，不能误伤新进程的排队请求
       if (rl) { try { rl.close(); } catch {} rl = null; }
       proc = null;
+      markDegraded(`process: ${String((err && (err.code || err.message)) || err)}`);
       if (!closed && !fallback) {
         fallback = createJsEngineFallback({ dataDir, intervalHours });
         ready = true;
@@ -106,8 +119,20 @@ export function createRustEngineClient({
         failAll(`rust engine spawn error: ${String(err?.message || err)}`);
       }
     });
+    // ★ 管道也要挂 'error'：子进程退出后再写 stdin 会以 EPIPE 'error' 事件抛出，没人接就是未捕获异常，
+    //   直接把 Core 打崩。这里只记日志、标记降级并结束子进程；清理排队请求和下次重新拉起交给 'exit' 处理。
+    const onPipeError = (where) => (e) => {
+      try { child.kill(); } catch {}
+      if (closed) return; // 已在卸载：写 quit 撞上 EPIPE 属正常，不报
+      const msg = `${where}: ${String((e && (e.code || e.message)) || e)}`;
+      markDegraded(msg);
+      log(`Rust 状态机管道异常（${msg}），进程退出后下次 RPC 时重新拉起`, 'warn');
+    };
+    if (child.stdin) child.stdin.on('error', onPipeError('stdin'));
+    if (child.stdout) child.stdout.on('error', onPipeError('stdout'));
+    if (child.stderr) child.stderr.on('error', onPipeError('stderr'));
 
-    rl = readline.createInterface({ input: proc.stdout });
+    rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
       const item = queue.shift();
       if (!item) return;
@@ -123,13 +148,13 @@ export function createRustEngineClient({
       }
     });
 
-    proc.stderr.on('data', (chunk) => {
+    child.stderr.on('data', (chunk) => {
       const s = String(chunk || '').trim();
       if (s) log(`[rust-engine] ${s.slice(0, 220)}`, 'warn');
     });
 
-    proc.on('exit', (code, signal) => {
-      if (fallback) return;
+    child.on('exit', (code, signal) => {
+      if (fallback || proc !== child) return; // 已降级到 JS 引擎，或已被 error 处理 / 换了新进程
       ready = false;
       proc = null;
       if (rl) { try { rl.close(); } catch {} rl = null; }
@@ -144,6 +169,7 @@ export function createRustEngineClient({
     if (closed) return Promise.reject(new Error('engine client disposed'));
     if (!ready) start();
     if (fallback) return fallback.rpc(cmd);
+    if (!proc) return Promise.reject(new Error(`rust engine unavailable (${lastError || 'not started'})`));
 
     return new Promise((resolve, reject) => {
       const entry = { resolve, reject, timer: null, cmd, timedOut: false };
@@ -191,6 +217,8 @@ export function createRustEngineClient({
       backend: 'rust',
       pid: proc ? proc.pid : null,
       binPath: resolvedBin,
+      degraded,
+      lastError: lastError || null,
     };
   }
 

@@ -1117,6 +1117,42 @@ async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "shuttingDown": true }))
 }
 
+/// 浏览器发来的跨站写请求一律拒绝（CSRF 兜底）。
+///
+/// ★ 内核只绑 127.0.0.1、没有 token，`POST /kernel/shutdown`、`/aurabot/api/logs/clear` 这类不带请求体的 POST
+///   任何网页都能用简单请求（form / no-cors fetch）打过来。浏览器发跨站 POST 必带 `Origin`，伪造不了；
+///   Core（Node fetch）和桌面端的 HTTP 客户端不带 `Origin`，所以：写方法上带了非本机回环的 Origin 就 403。
+async fn reject_cross_site_writes(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let m = req.method();
+    let is_write = !(m == axum::http::Method::GET || m == axum::http::Method::HEAD || m == axum::http::Method::OPTIONS);
+    if is_write {
+        if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
+            if !origin.to_str().map(is_loopback_origin).unwrap_or(false) {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "CROSS_SITE_FORBIDDEN", "hint": "内核的写接口不接受来自网页的跨站请求" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// `http(s)://127.0.0.1[:port]`、`localhost`、`[::1]` 算本机；`null`（沙箱 iframe、file://）和其他一律不算。
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+    } else {
+        rest.split([':', '/']).next().unwrap_or("").to_ascii_lowercase()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
 fn build_app(state: AppState) -> Router {
     let aurabot_api = state.aurabot.api_state.clone();
     Router::new()
@@ -1147,6 +1183,7 @@ fn build_app(state: AppState) -> Router {
             "/kernel/aurabot/api",
             agent_soul_aurabot::http_api::api_subrouter(aurabot_api),
         )
+        .layer(axum::middleware::from_fn(reject_cross_site_writes))
 }
 
 struct CliArgs {
@@ -1360,6 +1397,37 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_origin_rules() {
+        for ok in ["http://127.0.0.1:7310", "http://localhost:7310", "http://LOCALHOST", "https://127.0.0.1", "http://[::1]:7310"] {
+            assert!(is_loopback_origin(ok), "{ok}");
+        }
+        for bad in ["null", "https://evil.example", "http://127.0.0.1.evil.example", "http://localhost.evil.example:80", "file://", "", "http://192.168.1.2:7310"] {
+            assert!(!is_loopback_origin(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_site_write_is_rejected_but_native_clients_pass() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/w", post(|| async { "ok" }).get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(reject_cross_site_writes));
+        let req = |m: &str, origin: Option<&str>| {
+            let mut b = axum::http::Request::builder().method(m).uri("/w");
+            if let Some(o) = origin {
+                b = b.header("origin", o);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let st = |r: axum::response::Response| r.status().as_u16();
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("https://evil.example"))).await.unwrap()), 403);
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("null"))).await.unwrap()), 403);
+        assert_eq!(st(app.clone().oneshot(req("POST", None)).await.unwrap()), 200, "Core / 桌面端不带 Origin");
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("http://127.0.0.1:7310"))).await.unwrap()), 200);
+        assert_eq!(st(app.clone().oneshot(req("GET", Some("https://evil.example"))).await.unwrap()), 200, "只读请求不拦");
+    }
     use diagnose::DiagnoseStats;
 
     fn dummy_report(sid: &str) -> DiagnoseReport {

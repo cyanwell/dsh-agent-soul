@@ -8,12 +8,20 @@
 //   POST /api/github/diagnostics    收集标准化系统诊断包，强制过 privacy-guard + 二次脱敏
 //   POST /api/github/issue          提交社区反馈 Issue（强制双重脱敏；未装/未登 gh 优雅降级 Web 预填链接）
 //   POST /api/github/theme-pr       校验并提交本地自定义主题 PR（WCAG AA+ + <=2MB + 隐私零违规；支持优雅降级）
+//
+// ★ 2026-12-09（v2.6.0 审计修复）：
+//   · 补齐 Cookie / Authorization / ?token= / JWT / 智谱 key / 邮箱 / IPv4 / QQ / 本机目录与用户名等漏擦形态；
+//   · Issue 预览即提交：dryRun 返回最终全文 + contentHash，真提交凭 contentHash 取服务端缓存原样提交；
+//   · 路由内的 gh / git 调用全部改为异步子进程（不再 execFileSync 卡住 Core），status 结果缓存 60 秒；
+//   · Issue / PR 提交单飞锁（并发 409 BUSY）+ 10 分钟幂等窗口（客户端超时重试不再重复建 Issue/PR）；
+//   · 正文经 stdin（--body-file -）传给 gh，不再受 Windows 命令行长度限制；最终正文超 GitHub 上限时明确拒绝；
+//   · 写端点未注入鉴权依赖时默认拒绝（fail-closed）。
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { redactHome } from '../util/redact-home.mjs';
@@ -48,6 +56,17 @@ const ALLOWED_ISSUE_CATEGORIES = Object.freeze({
 const ALLOWED_THEME_PR_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg']);
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+
+// GET /api/github/status 免鉴权、可被跨站页面反复触发：探测结果缓存 60 秒
+export const GH_STATUS_CACHE_TTL_MS = 60 * 1000;
+// dryRun 预览的最终内容在服务端保留 10 分钟，真提交凭 contentHash 原样取用
+export const ISSUE_PREVIEW_TTL_MS = 10 * 60 * 1000;
+// 同一内容 10 分钟内已成功提交过，直接返回上次结果（防客户端超时重试造成重复 Issue / PR）
+export const SUBMISSION_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+// GitHub Issue 正文硬上限（字符）。用户原文另有 30000 字符上限；这里管的是拼上诊断包、脱敏之后的最终正文
+export const MAX_FINAL_ISSUE_BODY_CHARS = 65536;
+const MAX_STATE_CACHE_ENTRIES = 32;
+const CONTENT_HASH_RE = /^[a-f0-9]{64}$/;
 
 export const GITHUB_COLLAB_READ_ROUTES = Object.freeze([
   '/api/github/status',
@@ -94,6 +113,21 @@ function hasDangerousKey(obj, depth = 0) {
 function defaultIsLoopbackReq(req) {
   const addr = String((req && req.socket && req.socket.remoteAddress) || '').trim();
   return LOOPBACK_ADDRS.has(addr);
+}
+
+function resolveRepo(deps) {
+  return (deps && typeof deps.repo === 'string' && SAFE_REPO_RE.test(deps.repo))
+    ? deps.repo
+    : DEFAULT_GITHUB_REPO;
+}
+
+// 时间源可注入（测试用 deps.nowFn 推进时钟验证 TTL）
+function nowMs(deps) {
+  return (deps && typeof deps.nowFn === 'function') ? Number(deps.nowFn()) : Date.now();
+}
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 function sendJson(res, code, obj, isHead = false) {
@@ -189,44 +223,209 @@ function buildInstallGuide() {
   };
 }
 
-// ── 强制脱敏管线（privacy-guard + 额外密钥/路径/QQ 兜底擦除） ─────────────────
+// ── 强制脱敏管线（privacy-sanitizer + 额外密钥/请求头/路径/邮箱/IP/QQ/本机身份兜底擦除） ──────
+//
+// ★ 2026-12-09（审计修复）：以下形态以前漏擦、且仍报 verifiedClean=true，现补齐：
+//   · 手机通道设备凭据 `Cookie: as_chat=…` / `X-Chat-Token: …`、`Authorization: Basic …` —— 整段请求头值抹掉；
+//   · 链接里的本机主 token `?token=…`；键名 token / refresh_token / session / as_chat / x-chat-token / x-api-key；
+//   · JWT（eyJ…）、智谱形态 key（32 位十六进制 + "." + 16 位）；
+//   · 邮箱、非回环 IPv4、`QQ 123456789` / `群123456789` 写法；
+//   · 本机真实用户目录（os.homedir() 字面量，含正反斜杠与 JSON 转义写法）与系统用户名字面量。
+//   这些规则只作用于 Core 的协作脱敏；privacy-sanitizer.mjs 与 git 钩子的判定保持不变。
+//   所有规则都是幂等的：复检时再跑一遍若还有改动，就说明有残留，verifiedClean=false 并拦截提交。
+
+const REDACTED_SECRET = '[REDACTED_SECRET]';
+const REDACTED_EMAIL = '[REDACTED_EMAIL]';
+const REDACTED_IP = '[REDACTED_IP]';
+const REDACTED_QQ = '[REDACTED_QQ]';
+
+// 值整段抹掉的请求头（Cookie 里是手机通道设备凭据 as_chat；Authorization 可能是 Basic / Bearer / 任意方案）
+const SECRET_HEADER_NAMES = 'set-cookie|cookie|proxy-authorization|authorization|x-chat-token|x-soul-token|x-api-key';
+// key=value / "key": "value" 形态的凭据键名（token 单独成词也算：本机主 token、手机通道 token）
+const SECRET_KEY_NAMES = 'api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token'
+  + '|client[_-]?secret|password|passwd|x-soul-token|x-chat-token|x-api-key|as_chat|session|token';
+// URL 查询串 / 片段里的凭据参数
+const SECRET_QUERY_NAMES = 'token|access_token|refresh_token|id_token|auth_token|session|as_chat|api_key|apikey|key|password|sig|signature';
+
+const redactWhole = (full) => (full === REDACTED_SECRET ? full : REDACTED_SECRET);
 
 const EXTRA_SECRET_SCRUBBERS = [
-  { name: 'Private key block', re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/g },
-  { name: 'Anthropic key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}/g },
-  { name: 'OpenAI/DeepSeek API key', re: /\bsk-[A-Za-z0-9_-]{16,}/g },
-  { name: 'GitHub classic token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}/g },
-  { name: 'GitHub fine-grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{30,}/g },
-  { name: 'AWS Access Key', re: /\bAKIA[0-9A-Z]{16}\b/g },
-  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { name: 'Slack token', re: /\bxox[baprs]-[0-9A-Za-z-]{10,}/g },
-  { name: 'Bearer token', re: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, keepPrefix: true },
+  {
+    name: 'Private key block',
+    re: /-----BEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/g,
+    replace: redactWhole,
+  },
+  {
+    // 整段请求头值：`Cookie: as_chat=…; theme=…`、`Authorization: Basic …`、JSON 里的 "authorization": "…"
+    name: 'Credential header value',
+    re: new RegExp('(\\b(?:' + SECRET_HEADER_NAMES + ')\\b["\']?[ \\t]*[:=][ \\t]*)(["\']?)([^\\r\\n]*)', 'gi'),
+    replace: (full, head, quote, rest) => {
+      let value = rest;
+      let tail = '';
+      if (quote) {
+        const end = rest.indexOf(quote);
+        if (end >= 0) {
+          value = rest.slice(0, end);
+          tail = rest.slice(end);
+        }
+      }
+      const trimmed = value.trim();
+      if (!trimmed || trimmed === REDACTED_SECRET) return full;
+      return head + quote + REDACTED_SECRET + tail;
+    },
+  },
+  {
+    name: 'Credential URL parameter',
+    re: new RegExp('([?&#](?:' + SECRET_QUERY_NAMES + ')=)([^&#\\s"\'<>`]+)', 'gi'),
+    replace: (full, head, value) => (value === REDACTED_SECRET ? full : head + REDACTED_SECRET),
+  },
+  { name: 'JWT', re: /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?/g, replace: redactWhole },
+  { name: 'Anthropic key', re: /\bsk-ant-[A-Za-z0-9_-]{16,}/g, replace: redactWhole },
+  { name: 'OpenAI/DeepSeek API key', re: /\bsk-[A-Za-z0-9_-]{16,}/g, replace: redactWhole },
+  { name: 'GitHub classic token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}/g, replace: redactWhole },
+  { name: 'GitHub fine-grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{30,}/g, replace: redactWhole },
+  { name: 'AWS Access Key', re: /\bAKIA[0-9A-Z]{16}\b/g, replace: redactWhole },
+  { name: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g, replace: redactWhole },
+  { name: 'Slack token', re: /\bxox[baprs]-[0-9A-Za-z-]{10,}/g, replace: redactWhole },
+  { name: 'Zhipu API key', re: /\b[0-9a-f]{32}\.[A-Za-z0-9]{16}\b/gi, replace: redactWhole },
+  { name: 'Bearer token', re: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, replace: (full, prefix) => prefix + REDACTED_SECRET },
   {
     name: 'Hardcoded secret literal',
-    re: /(["']?(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|x-soul-token)["']?\s*[:=]\s*["']?)([^"'\s,;)\r\n]{8,})(["']?)/gi,
-    replaceKeyVal: true,
+    re: new RegExp('(["\']?(?:' + SECRET_KEY_NAMES + ')["\']?\\s*[:=]\\s*["\']?)([^"\'\\s,;)\\r\\n]{8,})(["\']?)', 'gi'),
+    replace: (full, head, _value, tail) => (full.includes(REDACTED_SECRET) ? full : head + REDACTED_SECRET + (tail || '')),
+  },
+];
+
+const EXTRA_CONTACT_SCRUBBERS = [
+  {
+    name: 'Email address',
+    re: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])/g,
+    replace: () => REDACTED_EMAIL,
+  },
+  {
+    // 非回环 IPv4（127.x 与 0.0.0.0 不含个人信息，保留；v1.2.3.4、1.2.3.4.5 这类版本号不算 IP）
+    name: 'Non-loopback IPv4',
+    re: /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\w|\.\d)/g,
+    replace: (full) => ((/^127\./.test(full) || full === '0.0.0.0') ? full : REDACTED_IP),
   },
 ];
 
 const EXTRA_PATH_SCRUBBERS = [
-  { re: /([A-Za-z]:(?:\\{1,4}|\/)Users(?:\\{1,4}|\/))(?!<USER>|<HOME>|%[^%]+%)[^\\/:*?"'`<>|\r\n\t\s,;)]+/gi, replace: '$1<USER>' },
-  { re: /(\/(?:Users|home)\/)(?!<USER>|<HOME>)[^/\s"'`,;)\r\n]+/g, replace: '$1<USER>' },
+  {
+    name: 'Windows user home directory',
+    re: /([A-Za-z]:(?:\\{1,4}|\/)Users(?:\\{1,4}|\/))(?!<USER>|<HOME>|%[^%]+%)[^\\/:*?"'`<>|\r\n\t\s,;)]+/gi,
+    replace: (full, prefix) => prefix + '<USER>',
+  },
+  {
+    name: 'POSIX user home directory',
+    re: /(\/(?:Users|home)\/)(?!<USER>|<HOME>)[^/\s"'`,;)\r\n]+/g,
+    replace: (full, prefix) => prefix + '<USER>',
+  },
 ];
 
 const EXTRA_QQ_SCRUBBERS = [
   {
+    name: 'QQ / group id (context)',
     re: /(\[CQ:at,qq=|\bqq\b["']?\s*(?:={2,3}|[=:：])\s*["']?(?:群|私聊)?|Q\s*Q\s*号(?:码)?\s*[:：]?\s*|群\s*号(?:码)?\s*[:：]?\s*|<at:|<reply:)(\d{5,11})(?!\d)/gi,
-    replace: '$1[REDACTED_QQ]',
+    replace: (full, prefix) => prefix + REDACTED_QQ,
   },
   {
+    name: 'QQ / group id (field)',
     re: /(\b(?:group_id|user_id|self_id|target_id|operator_id|groupId|userId|selfId|targetId|uin|ownerQQ|botQQ|masterQQ|adminQQ|selfQQ|qqId|qqNumber)\b["']?\s*(?:[!=]={1,2}|[:=：])\s*["']?)(\d{6,11})(?!\d)/gi,
-    replace: '$1[REDACTED_QQ]',
+    replace: (full, prefix) => prefix + REDACTED_QQ,
   },
   {
+    name: 'QQ / group id (chat id)',
     re: /(\b(?:group|private):)(\d{6,11})(?!\d)/gi,
-    replace: '$1[REDACTED_QQ]',
+    replace: (full, prefix) => prefix + REDACTED_QQ,
+  },
+  {
+    // 行文写法：`QQ 123456789`、`群123456789`、`QQ群：123456789`（12 位以上视为时间戳等，不动）
+    name: 'QQ / group id (prose)',
+    re: /((?<![A-Za-z])QQ|群)([ \t\u3000]*[:：]?[ \t\u3000]*)(\d{5,11})(?!\d)/gi,
+    replace: (full, label, gap) => label + gap + REDACTED_QQ,
   },
 ];
+
+// 通用 / 过短的系统用户名不做全文替换，避免把正常词汇大面积误抹（真正的用户目录仍由路径规则兜底）
+const MIN_IDENTITY_USERNAME_LEN = 3;
+const GENERIC_OS_USERNAMES = new Set([
+  'user', 'users', 'admin', 'administrator', 'root', 'guest', 'default', 'public', 'home', 'owner',
+  'test', 'node', 'runner', 'runneradmin', 'ubuntu', 'system', 'redacted', 'secret', 'email',
+]);
+
+let _cachedLocalIdentity = null;
+function getLocalIdentitySafe() {
+  if (_cachedLocalIdentity) return _cachedLocalIdentity;
+  let homeDir = '';
+  let userName = '';
+  try { homeDir = String(os.homedir() || ''); } catch {}
+  try { userName = String((os.userInfo() || {}).username || ''); } catch {}
+  _cachedLocalIdentity = { homeDir, userName };
+  return _cachedLocalIdentity;
+}
+
+const _identityScrubberCache = new Map();
+function buildIdentityScrubbers(identity) {
+  const homeDir = String((identity && identity.homeDir) || '').trim().replace(/[\\/]+$/, '');
+  const userName = String((identity && identity.userName) || '').trim();
+  const cacheKey = homeDir + '\u0000' + userName;
+  const hit = _identityScrubberCache.get(cacheKey);
+  if (hit) return hit;
+
+  const caseFlag = (process.platform === 'win32' || process.platform === 'darwin') ? 'i' : '';
+  const home = [];
+  const user = [];
+  if (homeDir.length >= 4 && !/^[A-Za-z]:$/.test(homeDir)) {
+    // 正斜杠、反斜杠与 JSON 转义（\\）写法统一匹配
+    const pattern = homeDir.split(/[\\/]+/).map(escapeRegExp).join('(?:\\\\{1,4}|/)');
+    home.push({
+      name: 'Local home directory',
+      re: new RegExp(pattern + '(?![A-Za-z0-9_-])', 'g' + caseFlag),
+      replace: () => '<HOME>',
+    });
+  }
+  if (userName.length >= MIN_IDENTITY_USERNAME_LEN && !GENERIC_OS_USERNAMES.has(userName.toLowerCase())) {
+    user.push({
+      name: 'Local OS username',
+      re: new RegExp('(?<![A-Za-z0-9_])' + escapeRegExp(userName) + '(?![A-Za-z0-9_])', 'gi'),
+      replace: () => '<USER>',
+    });
+  }
+  const rules = { home, user };
+  if (_identityScrubberCache.size >= 8) _identityScrubberCache.clear();
+  _identityScrubberCache.set(cacheKey, rules);
+  return rules;
+}
+
+function scrubWithRules(text, rules) {
+  let out = text;
+  let count = 0;
+  for (const rule of rules) {
+    rule.re.lastIndex = 0;
+    out = out.replace(rule.re, (...args) => {
+      const full = args[0];
+      const next = rule.replace(...args);
+      if (next !== full) count += 1;
+      return next;
+    });
+  }
+  return { text: out, count };
+}
+
+/** 跑一遍 Core 侧额外擦除规则；返回擦除后的文本与命中计数（密钥 / 隐私分开计）。 */
+function applyExtraScrubbers(text, identity) {
+  const idRules = buildIdentityScrubbers(identity);
+  const secretPass = scrubWithRules(text, EXTRA_SECRET_SCRUBBERS);
+  const privacyPass = scrubWithRules(secretPass.text, [
+    ...EXTRA_CONTACT_SCRUBBERS,
+    ...idRules.home,
+    ...EXTRA_PATH_SCRUBBERS,
+    ...idRules.user,
+    ...EXTRA_QQ_SCRUBBERS,
+  ]);
+  return { text: privacyPass.text, secrets: secretPass.count, privacy: privacyPass.count };
+}
 
 let _cachedLocalPrivacyRules = null;
 function getLocalPrivacyRulesSafe() {
@@ -241,54 +440,36 @@ function getLocalPrivacyRulesSafe() {
 
 /**
  * 强制双重脱敏管线：
- * 1) 跑 `.githooks/privacy-guard.mjs` 的 `scanAndSanitizeText(..., { autoFix: true })`
- * 2) 擦除所有命中及额外形态的密钥、Bearer Token、Windows/POSIX 用户目录、QQ 号
- * 3) 再次复检 `scanAndSanitizeText`，确保残留零命中
+ * 1) 跑 `src/web/privacy-sanitizer.mjs` 的 `scanAndSanitizeText(..., { autoFix: true })`（与 git 钩子同一套规则）
+ * 2) 擦除额外形态：密钥 / 请求头凭据 / URL token / JWT / 邮箱 / IPv4 / 用户目录 / 本机用户名 / QQ 号
+ * 3) 再次复检 `scanAndSanitizeText`，并把第 2 步规则再跑一遍 —— 任何一处仍有改动都记为残留
+ *
+ * @param {object} [opts]
+ * @param {{homeDir?: string, userName?: string}} [opts.identity] 覆盖本机身份（测试用；默认取 os.homedir() / os.userInfo()）
  */
-export function sanitizeCollaboratorText(rawText, relPath = 'github-collab.md', localRules = getLocalPrivacyRulesSafe()) {
+export function sanitizeCollaboratorText(rawText, relPath = 'github-collab.md', localRules = getLocalPrivacyRulesSafe(), opts = {}) {
   const input = String(rawText == null ? '' : rawText);
+  const identity = (opts && opts.identity && typeof opts.identity === 'object')
+    ? opts.identity
+    : getLocalIdentitySafe();
   const firstPass = scanAndSanitizeText(relPath, input, localRules, { autoFix: true });
 
-  let text = firstPass.sanitized;
-  let blockedSecretsCount = 0;
-  let redactedPrivacyCount = firstPass.privacyHits.length + firstPass.unknownIdHits.length;
-
-  for (const rule of EXTRA_SECRET_SCRUBBERS) {
-    rule.re.lastIndex = 0;
-    text = text.replace(rule.re, (...args) => {
-      const full = args[0];
-      if (full.includes('[REDACTED_SECRET]')) return full;
-      blockedSecretsCount += 1;
-      if (rule.keepPrefix) return args[1] + '[REDACTED_SECRET]';
-      if (rule.replaceKeyVal) return args[1] + '[REDACTED_SECRET]' + (args[3] || '');
-      return '[REDACTED_SECRET]';
-    });
-  }
-
-  for (const rule of EXTRA_PATH_SCRUBBERS) {
-    rule.re.lastIndex = 0;
-    const before = text;
-    text = text.replace(rule.re, rule.replace);
-    if (text !== before) redactedPrivacyCount += 1;
-  }
-
-  for (const rule of EXTRA_QQ_SCRUBBERS) {
-    rule.re.lastIndex = 0;
-    const before = text;
-    text = text.replace(rule.re, rule.replace);
-    if (text !== before) redactedPrivacyCount += 1;
-  }
+  const extra = applyExtraScrubbers(firstPass.sanitized, identity);
+  let text = extra.text;
+  let blockedSecretsCount = extra.secrets;
+  const redactedPrivacyCount = firstPass.privacyHits.length + firstPass.unknownIdHits.length + extra.privacy;
 
   // 若 firstPass 检测到 secretHits 但上述兜底未计数，保留最高计数
   if (firstPass.secretHits.length > blockedSecretsCount) {
     blockedSecretsCount = firstPass.secretHits.length;
   }
 
-  // 最终复检：确保输出完全通过 privacy-guard 门禁
+  // 最终复检：确保输出完全通过 privacy-sanitizer 门禁，且额外规则再跑一遍零改动
   const verifyPass = scanAndSanitizeText(relPath, text, localRules, { autoFix: true });
   text = verifyPass.sanitized;
-  const residualSecrets = verifyPass.secretHits.length;
-  const residualPrivacy = verifyPass.privacyHits.length + verifyPass.unknownIdHits.length;
+  const recheck = applyExtraScrubbers(text, identity);
+  const residualSecrets = verifyPass.secretHits.length + recheck.secrets;
+  const residualPrivacy = verifyPass.privacyHits.length + verifyPass.unknownIdHits.length + recheck.privacy;
 
   return {
     text,
@@ -350,12 +531,11 @@ function parseGhAuthStatus(output) {
   return { authenticated: loggedIn && Boolean(account), account };
 }
 
-export function detectGhCli(deps = {}) {
-  const execFn = (deps && typeof deps.execFileSyncFn === 'function') ? deps.execFileSyncFn : execFileSync;
+// ★ 2026-12-09（审计修复）：探测流程写成生成器 —— 只描述「跑哪条命令、拿到输出后怎么判」。
+//   导出的 detectGhCli 仍用同步驱动（兼容既有调用方）；HTTP 路由一律走异步驱动，不再 execFileSync 卡住 Core 事件循环。
+function* ghDetectFlow(deps = {}) {
   const existsFn = (deps && typeof deps.existsSyncFn === 'function') ? deps.existsSyncFn : fs.existsSync;
-  const repo = (deps && typeof deps.repo === 'string' && SAFE_REPO_RE.test(deps.repo))
-    ? deps.repo
-    : DEFAULT_GITHUB_REPO;
+  const repo = resolveRepo(deps);
 
   let resolvedExe = null;
   let version = null;
@@ -363,12 +543,16 @@ export function detectGhCli(deps = {}) {
   for (const cand of candidateGhPaths(deps)) {
     if (cand !== 'gh' && !existsFn(cand)) continue;
     try {
-      const out = execFn(cand, ['--version'], {
-        encoding: 'utf8',
-        timeout: 4000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const out = yield {
+        file: cand,
+        args: ['--version'],
+        opts: {
+          encoding: 'utf8',
+          timeout: 4000,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        },
+      };
       const ver = parseGhVersion(out);
       if (ver) {
         resolvedExe = cand;
@@ -394,25 +578,21 @@ export function detectGhCli(deps = {}) {
   }
 
   // 安全探测登录状态：仅执行 `gh auth status`，严禁传 `--show-token` 或调用 `gh auth token`
+  const authOpts = {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  };
   let authRaw = '';
   try {
-    authRaw = String(execFn(resolvedExe, ['auth', 'status', '--hostname', 'github.com'], {
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }) || '');
+    authRaw = String((yield { file: resolvedExe, args: ['auth', 'status', '--hostname', 'github.com'], opts: authOpts }) || '');
   } catch (err) {
     // gh auth status 未登录时返回非 0 退出码，stdout/stderr 仍可能含状态文本
     authRaw = String((err && err.stdout) || '') + '\n' + String((err && err.stderr) || '');
     if (/unknown flag.*--hostname/i.test(authRaw)) {
       try {
-        authRaw = String(execFn(resolvedExe, ['auth', 'status'], {
-          encoding: 'utf8',
-          timeout: 5000,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        }) || '');
+        authRaw = String((yield { file: resolvedExe, args: ['auth', 'status'], opts: authOpts }) || '');
       } catch (err2) {
         authRaw = String((err2 && err2.stdout) || '') + '\n' + String((err2 && err2.stderr) || '');
       }
@@ -430,6 +610,162 @@ export function detectGhCli(deps = {}) {
     repo,
     installGuide: buildInstallGuide(),
   };
+}
+
+function runFlowSync(gen, execFn) {
+  let step = gen.next();
+  while (!step.done) {
+    const { file, args, opts } = step.value;
+    let out;
+    let error = null;
+    let failed = false;
+    try {
+      out = execFn(file, args, opts);
+    } catch (err) {
+      failed = true;
+      error = err;
+    }
+    step = failed ? gen.throw(error) : gen.next(out);
+  }
+  return step.value;
+}
+
+async function runFlowAsync(gen, execAsync) {
+  let step = gen.next();
+  while (!step.done) {
+    const { file, args, opts } = step.value;
+    let out;
+    let error = null;
+    let failed = false;
+    try {
+      out = await execAsync(file, args, opts);
+    } catch (err) {
+      failed = true;
+      error = err;
+    }
+    step = failed ? gen.throw(error) : gen.next(out);
+  }
+  return step.value;
+}
+
+function normalizeExecOutput(out) {
+  if (out && typeof out === 'object' && !Buffer.isBuffer(out) && 'stdout' in out) return out.stdout;
+  return out;
+}
+
+/**
+ * 真实异步子进程：execFile（无 shell），opts.input 经 stdin 写入后关闭（gh 的 `--body-file -` 从这里读正文）。
+ * 失败时 err.stdout / err.stderr 与 execFileSync 的错误对象同形，便于复用既有判错逻辑。
+ */
+function execFileAsyncReal(file, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const { input, stdio: _ignoredStdio, ...rest } = opts || {};
+    let child;
+    try {
+      child = execFile(file, args, { maxBuffer: 8 * 1024 * 1024, ...rest }, (err, stdout, stderr) => {
+        if (err) {
+          if (err.stdout === undefined) err.stdout = stdout;
+          if (err.stderr === undefined) err.stderr = stderr;
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (child && child.stdin) {
+      // 子进程提前退出时写 stdin 可能 EPIPE —— 结果以进程退出码为准，这里忽略
+      child.stdin.on('error', () => {});
+      if (input === undefined || input === null) child.stdin.end();
+      else child.stdin.end(input);
+    }
+  });
+}
+
+/**
+ * 解析异步执行器：deps.execFileAsyncFn（可返回 string 或 { stdout }）优先；
+ * 只注入了同步桩 deps.execFileSyncFn 时把它包成 Promise —— 测试 / 旧调用方注入桩时绝不回落到真实进程。
+ */
+function resolveExecAsync(deps) {
+  if (deps && typeof deps.execFileAsyncFn === 'function') {
+    const fn = deps.execFileAsyncFn;
+    return async (file, args, opts) => normalizeExecOutput(await fn(file, args, opts));
+  }
+  if (deps && typeof deps.execFileSyncFn === 'function') {
+    const fn = deps.execFileSyncFn;
+    return async (file, args, opts) => normalizeExecOutput(fn(file, args, opts));
+  }
+  return execFileAsyncReal;
+}
+
+export function detectGhCli(deps = {}) {
+  const execFn = (deps && typeof deps.execFileSyncFn === 'function') ? deps.execFileSyncFn : execFileSync;
+  return runFlowSync(ghDetectFlow(deps), execFn);
+}
+
+/** 异步版探测（不阻塞事件循环）；HTTP 路由使用。 */
+export async function detectGhCliAsync(deps = {}) {
+  return runFlowAsync(ghDetectFlow(deps), resolveExecAsync(deps));
+}
+
+// ── gh 状态缓存（60 秒）与并发合并 ─────────────────────────────────────────
+// GET /api/github/status 免鉴权、可被跨站页面反复触发：结果缓存 60 秒，同一时刻的并发探测合并成一次。
+// 缓存键包含注入的探测桩（函数身份）、ghExe 与 repo —— 换了桩 / 配置就不会串用旧结果。
+
+const _ghStatusCache = { entry: null, inflight: null };
+
+function ghProbeKey(deps) {
+  return {
+    execSync: (deps && typeof deps.execFileSyncFn === 'function') ? deps.execFileSyncFn : null,
+    execAsync: (deps && typeof deps.execFileAsyncFn === 'function') ? deps.execFileAsyncFn : null,
+    exists: (deps && typeof deps.existsSyncFn === 'function') ? deps.existsSyncFn : null,
+    ghExe: (deps && typeof deps.ghExe === 'string') ? deps.ghExe.trim() : '',
+    ghBinEnv: String(process.env.GH_BIN || ''),
+    repo: resolveRepo(deps),
+  };
+}
+
+function sameGhProbeKey(a, b) {
+  return Boolean(a && b)
+    && a.execSync === b.execSync
+    && a.execAsync === b.execAsync
+    && a.exists === b.exists
+    && a.ghExe === b.ghExe
+    && a.ghBinEnv === b.ghBinEnv
+    && a.repo === b.repo;
+}
+
+/** 丢弃缓存的 gh 状态（登录流程被唤起、提交完成后调用）。 */
+export function invalidateGhStatusCache() {
+  _ghStatusCache.entry = null;
+}
+
+/**
+ * 取 gh 状态：60 秒内命中缓存直接返回（cached: true）；fresh=true 时跳过缓存重新探测并刷新缓存。
+ * 并发调用共享同一个进行中的探测。
+ */
+export async function getGhStatusCached(deps = {}, { fresh = false } = {}) {
+  const key = ghProbeKey(deps);
+  const entry = _ghStatusCache.entry;
+  if (!fresh && entry && sameGhProbeKey(entry.key, key) && nowMs(deps) - entry.at < GH_STATUS_CACHE_TTL_MS) {
+    return { ...entry.value, cached: true };
+  }
+  const inflight = _ghStatusCache.inflight;
+  if (inflight && sameGhProbeKey(inflight.key, key)) {
+    return { ...(await inflight.promise), cached: false };
+  }
+  const promise = detectGhCliAsync(deps);
+  const slot = { key, promise };
+  _ghStatusCache.inflight = slot;
+  try {
+    const value = await promise;
+    _ghStatusCache.entry = { key, at: nowMs(deps), value };
+    return { ...value, cached: false };
+  } finally {
+    if (_ghStatusCache.inflight === slot) _ghStatusCache.inflight = null;
+  }
 }
 
 // ── 诊断包收集器（强制脱敏） ────────────────────────────────────────────────
@@ -481,7 +817,10 @@ export function collectSanitizedDiagnostics(deps = {}, options = {}) {
   const config = (deps && deps.config) || {};
   const dataDir = (deps && deps.dataDir) || config.dataDir || null;
   const version = (deps && deps.version) || readPackageVersion(repoRoot);
-  const ghInfo = detectGhCli(deps);
+  // HTTP 路由会先异步探测好 gh 状态再传进来（options.ghInfo），避免这里同步起子进程
+  const ghInfo = (options && options.ghInfo && typeof options.ghInfo === 'object')
+    ? options.ghInfo
+    : detectGhCli(deps);
 
   let themeState = { activeThemeId: 'abyssal-biolume', overrides: {} };
   if (dataDir) {
@@ -597,7 +936,14 @@ export function collectSanitizedDiagnostics(deps = {}, options = {}) {
 
   const rawMd = mdLines.join('\n') + '\n';
   const scrubbed = sanitizeCollaboratorText(rawMd, 'diagnostics-report.md');
-  const cleanSummary = JSON.parse(sanitizeCollaboratorText(JSON.stringify(summary), 'diagnostics-summary.json').text);
+  const summaryPass = sanitizeCollaboratorText(JSON.stringify(summary), 'diagnostics-summary.json');
+  let cleanSummary;
+  try {
+    cleanSummary = JSON.parse(summaryPass.text);
+  } catch {
+    // 整段请求头擦除可能吞掉同一行 JSON 的收尾 —— 宁可不给结构化摘要，也不回退未脱敏数据
+    cleanSummary = { sanitized: true, unavailable: 'SUMMARY_REDACTION_UNPARSABLE' };
+  }
 
   return {
     ok: true,
@@ -606,7 +952,7 @@ export function collectSanitizedDiagnostics(deps = {}, options = {}) {
     sanitized: true,
     blockedSecretsCount: scrubbed.blockedSecretsCount,
     redactedPrivacyCount: scrubbed.redactedPrivacyCount,
-    verifiedClean: scrubbed.verifiedClean,
+    verifiedClean: scrubbed.verifiedClean && summaryPass.verifiedClean,
   };
 }
 
@@ -854,7 +1200,7 @@ function checkWriteAuth(req, url, deps) {
   if (deps && deps.auth && typeof deps.auth.ok === 'function') {
     return Boolean(deps.auth.ok(req, url));
   }
-  // Fail-Closed：未提供鉴权器时默认拒绝写操作，杜绝无鉴权旁路
+  // Fail-Closed：未注入鉴权依赖时默认拒绝写操作（server.mjs 始终传入 auth）
   return false;
 }
 
@@ -874,6 +1220,185 @@ function sendReadonlyRejection(res, route) {
   });
 }
 
+// ── 提交一致性：预览缓存 / 幂等记录 / 单飞锁 ────────────────────────────────
+// ★ 2026-12-09（审计修复）：
+//   · dryRun 返回的 title / body 就是最终要提交的全文，附 contentHash = sha256(JSON.stringify([title, body]))；
+//     真提交带 contentHash 时直接取服务端缓存的那一份（10 分钟有效），不再重新收集诊断包 —— 用户看到的就是提交的。
+//   · 同一时刻只允许一个 Issue / PR 提交在跑，第二个并发请求 409 BUSY。
+//   · 同一内容 10 分钟内已成功提交过，直接返回上次结果（idempotent: true），客户端超时重试不会再建重复 Issue / PR。
+
+const _issuePreviewCache = new Map();
+const _recentSubmissions = new Map();
+let _submissionLock = null;
+
+/** Issue 最终内容的指纹：sha256(JSON.stringify([title, body]))，十六进制小写。 */
+export function computeIssueContentHash(title, body) {
+  return crypto.createHash('sha256').update(JSON.stringify([String(title), String(body)]), 'utf8').digest('hex');
+}
+
+function pruneExpired(map, now) {
+  for (const [k, v] of map) {
+    if (!v || v.expiresAt <= now) map.delete(k);
+  }
+}
+
+function putBounded(map, key, value) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_STATE_CACHE_ENTRIES) map.delete(map.keys().next().value);
+}
+
+function lookupUnexpired(map, key, now) {
+  const v = map.get(key);
+  if (!v) return null;
+  if (v.expiresAt <= now) {
+    map.delete(key);
+    return null;
+  }
+  return v;
+}
+
+function rememberIssuePreview(hash, content, now) {
+  pruneExpired(_issuePreviewCache, now);
+  putBounded(_issuePreviewCache, hash, { content: { ...content }, expiresAt: now + ISSUE_PREVIEW_TTL_MS });
+}
+
+function lookupIssuePreview(hash, now) {
+  const v = lookupUnexpired(_issuePreviewCache, hash, now);
+  return v ? { ...v.content } : null;
+}
+
+function rememberSubmission(key, result, now) {
+  pruneExpired(_recentSubmissions, now);
+  putBounded(_recentSubmissions, key, { result: { ...result }, expiresAt: now + SUBMISSION_IDEMPOTENCY_TTL_MS });
+}
+
+function lookupSubmission(key, now) {
+  const v = lookupUnexpired(_recentSubmissions, key, now);
+  return v ? { ...v.result } : null;
+}
+
+/** 单飞锁：拿到返回令牌，拿不到返回 null。检查与加锁之间不能有 await。 */
+function tryAcquireSubmissionLock(kind) {
+  if (_submissionLock) return null;
+  const token = { kind, since: Date.now() };
+  _submissionLock = token;
+  return token;
+}
+
+function releaseSubmissionLock(token) {
+  if (token && _submissionLock === token) _submissionLock = null;
+}
+
+function sendBusy(res, route) {
+  sendJson(res, 409, {
+    ok: false,
+    code: 'BUSY',
+    route,
+    error: '已有一个 GitHub Issue / PR 提交正在进行，请等它完成后再试（避免重复创建）',
+  });
+}
+
+/** 仅供测试：清空 gh 状态缓存、预览缓存、幂等记录与提交锁。 */
+export function __resetGithubCollabStateForTests() {
+  _ghStatusCache.entry = null;
+  _ghStatusCache.inflight = null;
+  _issuePreviewCache.clear();
+  _recentSubmissions.clear();
+  _submissionLock = null;
+  _cachedLocalIdentity = null;
+  _identityScrubberCache.clear();
+}
+
+/**
+ * 真提交 Issue（调用方已完成脱敏 / 门禁 / 幂等检查）：持单飞锁 → 新鲜探测 gh → `gh issue create --body-file -`。
+ * 正文经 stdin 传入，不再受 Windows 命令行长度上限（约 32K 字符）影响。
+ */
+async function submitIssueContent(res, content, deps) {
+  const {
+    repo, category, title, body, labels, prefillUrl, blockedSecretsCount, contentHash, previewed,
+  } = content;
+  const base = {
+    repo, category, title, labels, sanitized: true, blockedSecretsCount, contentHash, previewed,
+  };
+  const lockToken = tryAcquireSubmissionLock('issue');
+  if (!lockToken) {
+    sendBusy(res, 'POST /api/github/issue');
+    return;
+  }
+  try {
+    const status = await getGhStatusCached(deps, { fresh: true });
+    if (!status.installed || !status.authenticated || !status.ghExeInternal) {
+      sendJson(res, 200, {
+        ok: true,
+        mode: 'web-fallback',
+        ...base,
+        markdown: body,
+        prefillUrl,
+        hint: !status.installed
+          ? '本机未安装 GitHub CLI，已为您生成脱敏后的 Web 预填链接，点击即可在浏览器提交 Issue。'
+          : 'GitHub CLI 尚未登录，已降级为浏览器预填链接；也可先完成 gh auth login 后一键直提。',
+      });
+      return;
+    }
+
+    // 真实提交：严格使用参数数组，零 shell 注入；正文走 stdin
+    const execAsync = resolveExecAsync(deps);
+    const ghOpts = {
+      encoding: 'utf8',
+      timeout: 20000,
+      windowsHide: true,
+      input: body,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    };
+    const baseArgs = ['issue', 'create', '--repo', repo, '--title', title, '--body-file', '-'];
+    let stdout = '';
+    try {
+      stdout = String((await execAsync(status.ghExeInternal, [...baseArgs, '--label', labels.join(',')], ghOpts)) || '');
+    } catch (err) {
+      const errMsg = String((err && err.stderr) || (err && err.message) || '');
+      // 仓库未建该 label 时自动回退无 label 重试一次
+      if (/label.*not found|could not add label/i.test(errMsg)) {
+        try {
+          stdout = String((await execAsync(status.ghExeInternal, baseArgs, ghOpts)) || '');
+        } catch (err2) {
+          sendJson(res, 200, {
+            ok: true,
+            mode: 'web-fallback',
+            ...base,
+            markdown: body,
+            prefillUrl,
+            hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(String((err2 && err2.message) || err2)),
+          });
+          return;
+        }
+      } else {
+        sendJson(res, 200, {
+          ok: true,
+          mode: 'web-fallback',
+          ...base,
+          markdown: body,
+          prefillUrl,
+          hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(errMsg || 'network/auth error'),
+        });
+        return;
+      }
+    }
+
+    const urlMatch = /https:\/\/github\.com\/[^\s]+/i.exec(stdout);
+    const result = {
+      ok: true,
+      mode: 'gh-cli',
+      ...base,
+      issueUrl: urlMatch ? urlMatch[0].trim() : null,
+    };
+    rememberSubmission('issue:' + contentHash, result, nowMs(deps));
+    sendJson(res, 200, result);
+  } finally {
+    releaseSubmissionLock(lockToken);
+  }
+}
+
 // ── 主 HTTP 分派器 ──────────────────────────────────────────────────────────
 
 export async function handleGithubCollabApi(req, res, url, deps = {}) {
@@ -890,16 +1415,13 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
     return true;
   }
 
-  const repo = (deps && typeof deps.repo === 'string' && SAFE_REPO_RE.test(deps.repo))
-    ? deps.repo
-    : DEFAULT_GITHUB_REPO;
+  const repo = resolveRepo(deps);
   const baseBranch = (deps && typeof deps.baseBranch === 'string' && /^[A-Za-z0-9._/-]{1,64}$/.test(deps.baseBranch))
     ? deps.baseBranch
     : DEFAULT_GITHUB_BASE_BRANCH;
   const config = (deps && deps.config) || {};
   const dataDir = (deps && deps.dataDir) || config.dataDir || null;
   const repoRoot = (deps && deps.repoRoot) || DEFAULT_REPO_ROOT;
-  const execFn = (deps && typeof deps.execFileSyncFn === 'function') ? deps.execFileSyncFn : execFileSync;
   const spawnFn = (deps && typeof deps.spawnFn === 'function') ? deps.spawnFn : spawn;
 
   // 1) GET /api/github/status（只读探测，绝不触碰 token）
@@ -908,7 +1430,21 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       sendJson(res, 405, { ok: false, error: '只支持 GET / HEAD' });
       return true;
     }
-    const status = detectGhCli(deps);
+    // 免鉴权口：结果缓存 60 秒 + 异步探测，跨站反复触发也卡不住 Core。
+    // ?fresh=1 只有带有效 token 时才绕过缓存（例如登录完成后桌面端主动刷新）。
+    const wantFresh = Boolean(url && url.searchParams && url.searchParams.get('fresh') === '1')
+      && checkWriteAuth(req, url, deps);
+    let status;
+    try {
+      status = await getGhStatusCached(deps, { fresh: wantFresh });
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        code: 'GH_STATUS_PROBE_FAILED',
+        error: '探测 GitHub CLI 状态失败：' + sanitizePathDisplay(String((err && err.message) || err)),
+      }, isHead);
+      return true;
+    }
     sendJson(res, 200, {
       ok: true,
       installed: status.installed,
@@ -918,6 +1454,7 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       account: status.account,
       repo: status.repo,
       installGuide: status.installGuide,
+      cached: Boolean(status.cached),
     }, isHead);
     return true;
   }
@@ -946,7 +1483,7 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
 
   // 2a) POST /api/github/install-hint
   if (pathname === '/api/github/install-hint') {
-    const status = detectGhCli(deps);
+    const status = await getGhStatusCached(deps);
     sendJson(res, 200, {
       ok: true,
       installed: status.installed,
@@ -965,7 +1502,8 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       sendReadonlyRejection(res, 'POST /api/github/auth-login');
       return true;
     }
-    const status = detectGhCli(deps);
+    // 用户主动发起的登录：跳过缓存，按当下真实状态判断
+    const status = await getGhStatusCached(deps, { fresh: true });
     const guide = buildInstallGuide();
     if (!status.installed || !status.ghExeInternal) {
       sendJson(res, 200, {
@@ -1006,6 +1544,8 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
           },
         );
         if (child && typeof child.unref === 'function') child.unref();
+        // 登录完成后状态会变：丢弃缓存，下一次 status 重新探测
+        invalidateGhStatusCache();
         sendJson(res, 200, {
           ok: true,
           launched: true,
@@ -1039,21 +1579,62 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
 
   // 3) POST /api/github/diagnostics（强制脱敏诊断包）
   if (pathname === '/api/github/diagnostics') {
+    const ghInfo = await getGhStatusCached(deps);
     const diag = collectSanitizedDiagnostics(deps, {
       extraLogs: typeof body.extraLogs === 'string' ? body.extraLogs : '',
       userNote: typeof body.userNote === 'string' ? body.userNote : '',
+      ghInfo,
     });
     sendJson(res, 200, diag);
     return true;
   }
 
-  // 4) POST /api/github/issue（双重脱敏 + gh CLI 或 Web 降级）
+  // 4) POST /api/github/issue（双重脱敏 + 预览即提交 + gh CLI 或 Web 降级）
   if (pathname === '/api/github/issue') {
     const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
     const rawBody = typeof body.body === 'string' ? body.body.trim() : '';
     const categoryKey = typeof body.category === 'string' ? body.category.trim().toLowerCase() : 'bug';
     const includeDiagnostics = body.includeDiagnostics !== false;
     const dryRun = body.dryRun === true;
+    const rawContentHash = body.contentHash;
+    const hasContentHash = !dryRun
+      && rawContentHash !== undefined && rawContentHash !== null && rawContentHash !== '';
+
+    // 4a) 带 contentHash 的真提交：只认 dryRun 时缓存的那份最终内容，原样提交，不再重新收集诊断包
+    if (hasContentHash) {
+      const contentHash = typeof rawContentHash === 'string' ? rawContentHash.trim().toLowerCase() : '';
+      if (!CONTENT_HASH_RE.test(contentHash)) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_CONTENT_HASH',
+          error: 'contentHash 必须是 dryRun 预览返回的 64 位十六进制 SHA-256',
+        });
+        return true;
+      }
+      if (isReadonlyMode(deps)) {
+        sendReadonlyRejection(res, 'POST /api/github/issue');
+        return true;
+      }
+      const now = nowMs(deps);
+      // 幂等检查与加锁（submitIssueContent 开头）之间不能有 await
+      const prior = lookupSubmission('issue:' + contentHash, now);
+      if (prior) {
+        sendJson(res, 200, { ...prior, idempotent: true });
+        return true;
+      }
+      const preview = lookupIssuePreview(contentHash, now);
+      if (!preview) {
+        sendJson(res, 410, {
+          ok: false,
+          code: 'PREVIEW_EXPIRED',
+          contentHash,
+          error: '预览已过期或不存在（有效期 10 分钟），请重新预览并确认后再提交',
+        });
+        return true;
+      }
+      await submitIssueContent(res, { ...preview, contentHash, previewed: true }, deps);
+      return true;
+    }
 
     if (!rawTitle || rawTitle.length > 160) {
       sendJson(res, 400, { ok: false, error: 'title 必须为 1–160 字符的非空字符串' });
@@ -1081,7 +1662,8 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
     let combinedBody = cleanBodyRes.text;
     let diagBlockedSecrets = 0;
     if (includeDiagnostics) {
-      const diag = collectSanitizedDiagnostics(deps);
+      const ghInfo = await getGhStatusCached(deps);
+      const diag = collectSanitizedDiagnostics(deps, { ghInfo });
       diagBlockedSecrets = diag.blockedSecretsCount;
       combinedBody = (combinedBody ? combinedBody + '\n\n' : '')
         + '<details>\n<summary>System Diagnostics (Sanitized)</summary>\n\n'
@@ -1112,125 +1694,66 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       return true;
     }
 
+    // 长度以「脱敏 + 附诊断」之后的最终正文为准（脱敏占位符可能让正文变长）
+    const finalTitle = finalTitlePass.text;
+    const finalBody = finalBodyPass.text;
+    if (finalBody.length > MAX_FINAL_ISSUE_BODY_CHARS) {
+      sendJson(res, 400, {
+        ok: false,
+        code: 'BODY_TOO_LONG',
+        error: `脱敏并附加诊断后的最终正文 ${finalBody.length} 字符，超过 GitHub 上限 ${MAX_FINAL_ISSUE_BODY_CHARS} 字符；请精简正文或取消附带诊断`,
+        finalBodyChars: finalBody.length,
+        maxChars: MAX_FINAL_ISSUE_BODY_CHARS,
+      });
+      return true;
+    }
+
     const prefillUrl = buildIssuePrefillUrl({
       repo,
-      title: finalTitlePass.text,
-      body: finalBodyPass.text,
+      title: finalTitle,
+      body: finalBody,
       labels: catCfg.labels,
     });
+    const contentHash = computeIssueContentHash(finalTitle, finalBody);
+    const content = {
+      repo,
+      category: categoryKey,
+      title: finalTitle,
+      body: finalBody,
+      labels: catCfg.labels,
+      prefillUrl,
+      blockedSecretsCount: totalBlockedSecrets,
+    };
 
     if (dryRun) {
+      // 预览里的 title / body 就是最终提交内容；真提交带回 contentHash 即原样提交这一份
+      rememberIssuePreview(contentHash, content, nowMs(deps));
       sendJson(res, 200, {
         ok: true,
         dryRun: true,
         mode: 'dry-run',
         repo,
         category: categoryKey,
-        title: finalTitlePass.text,
-        body: finalBodyPass.text,
+        title: finalTitle,
+        body: finalBody,
         labels: catCfg.labels,
         prefillUrl,
         sanitized: true,
         blockedSecretsCount: totalBlockedSecrets,
         verifiedClean: true,
+        contentHash,
+        previewExpiresInSec: Math.round(ISSUE_PREVIEW_TTL_MS / 1000),
       });
       return true;
     }
 
-    const status = detectGhCli(deps);
-    if (!status.installed || !status.authenticated || !status.ghExeInternal) {
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'web-fallback',
-        repo,
-        title: finalTitlePass.text,
-        markdown: finalBodyPass.text,
-        labels: catCfg.labels,
-        prefillUrl,
-        sanitized: true,
-        blockedSecretsCount: totalBlockedSecrets,
-        hint: !status.installed
-          ? '本机未安装 GitHub CLI，已为您生成脱敏后的 Web 预填链接，点击即可在浏览器提交 Issue。'
-          : 'GitHub CLI 尚未登录，已降级为浏览器预填链接；也可先完成 gh auth login 后一键直提。',
-      });
+    // 4b) 旧客户端（未带 contentHash）：保持兼容（服务端此刻重新组装的内容），但标注 previewed:false
+    const prior = lookupSubmission('issue:' + contentHash, nowMs(deps));
+    if (prior) {
+      sendJson(res, 200, { ...prior, idempotent: true, previewed: false });
       return true;
     }
-
-    // 真实提交：严格使用参数数组，零 shell 注入
-    const argsWithLabels = [
-      'issue', 'create',
-      '--repo', repo,
-      '--title', finalTitlePass.text,
-      '--body', finalBodyPass.text,
-      '--label', catCfg.labels.join(','),
-    ];
-    let stdout = '';
-    try {
-      stdout = String(execFn(status.ghExeInternal, argsWithLabels, {
-        encoding: 'utf8',
-        timeout: 20000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }) || '');
-    } catch (err) {
-      const errMsg = String((err && err.stderr) || (err && err.message) || '');
-      // 仓库未建该 label 时自动回退无 label 重试一次
-      if (/label.*not found|could not add label/i.test(errMsg)) {
-        try {
-          stdout = String(execFn(status.ghExeInternal, [
-            'issue', 'create',
-            '--repo', repo,
-            '--title', finalTitlePass.text,
-            '--body', finalBodyPass.text,
-          ], {
-            encoding: 'utf8',
-            timeout: 20000,
-            windowsHide: true,
-            stdio: ['ignore', 'pipe', 'pipe'],
-          }) || '');
-        } catch (err2) {
-          sendJson(res, 200, {
-            ok: true,
-            mode: 'web-fallback',
-            repo,
-            title: finalTitlePass.text,
-            markdown: finalBodyPass.text,
-            labels: catCfg.labels,
-            prefillUrl,
-            sanitized: true,
-            blockedSecretsCount: totalBlockedSecrets,
-            hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(String((err2 && err2.message) || err2)),
-          });
-          return true;
-        }
-      } else {
-        sendJson(res, 200, {
-          ok: true,
-          mode: 'web-fallback',
-          repo,
-          title: finalTitlePass.text,
-          markdown: finalBodyPass.text,
-          labels: catCfg.labels,
-          prefillUrl,
-          sanitized: true,
-          blockedSecretsCount: totalBlockedSecrets,
-          hint: 'gh CLI 提交失败，已自动降级为 Web 预填链接：' + sanitizePathDisplay(errMsg || 'network/auth error'),
-        });
-        return true;
-      }
-    }
-
-    const urlMatch = /https:\/\/github\.com\/[^\s]+/i.exec(stdout);
-    sendJson(res, 200, {
-      ok: true,
-      mode: 'gh-cli',
-      repo,
-      issueUrl: urlMatch ? urlMatch[0].trim() : null,
-      title: finalTitlePass.text,
-      labels: catCfg.labels,
-      sanitized: true,
-      blockedSecretsCount: totalBlockedSecrets,
-    });
+    await submitIssueContent(res, { ...content, contentHash, previewed: false }, deps);
     return true;
   }
 
@@ -1323,143 +1846,134 @@ export async function handleGithubCollabApi(req, res, url, deps = {}) {
       return true;
     }
 
-    const status = detectGhCli(deps);
-    if (!status.installed || !status.authenticated || !status.ghExeInternal || !status.account) {
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'web-fallback',
-        repo,
-        baseBranch,
-        themeId,
-        checks: gate.checks,
-        prTitle: cleanPrTitle.text,
-        prBody: finalPrBody.text,
-        webPrUrl,
-        soulthemeHint: '未登录 GitHub CLI：请通过主题中心导出 .soultheme，或按 webPrUrl 引导在 GitHub 网页端提交 PR。',
-        hint: !status.installed
-          ? '本机未安装 gh CLI，已提供完整校验清单与 Web PR 引导。'
-          : 'gh CLI 未登录，请先执行 gh auth login --web 或使用 Web PR 引导提交。',
-      });
+    // 幂等：同一主题、同一标题/正文 10 分钟内已成功开过 PR，直接返回上次结果（客户端超时重试不会重复开 PR）
+    const prSubmissionKey = 'theme-pr:' + crypto.createHash('sha256')
+      .update(JSON.stringify([repo, baseBranch, themeId, cleanPrTitle.text, finalPrBody.text]), 'utf8')
+      .digest('hex');
+    const priorPr = lookupSubmission(prSubmissionKey, nowMs(deps));
+    if (priorPr) {
+      sendJson(res, 200, { ...priorPr, idempotent: true });
+      return true;
+    }
+    // 单飞锁：检查与加锁之间不能有 await
+    const lockToken = tryAcquireSubmissionLock('theme-pr');
+    if (!lockToken) {
+      sendBusy(res, 'POST /api/github/theme-pr');
       return true;
     }
 
-    // 真实提交：在隔离临时目录执行 fork -> clone -> 写入 themes/<slug> -> 同步 registry.json -> commit -> push -> gh pr create
-    const gitExe = (deps && typeof deps.gitExe === 'string' && deps.gitExe) || 'git';
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-theme-pr-'));
-    const cloneDir = path.join(tmpRoot, 'repo');
-    const branchName = `theme/${themeId}-${Date.now().toString(36)}`;
-    const repoNameOnly = repo.split('/')[1] || 'dsh-agent-soul';
-    const forkRepo = `${status.account}/${repoNameOnly}`;
-
     try {
-      // 1) 确保用户账号下已有 fork（如已存在 gh fork 返回 0 或提示已存在）
-      try {
-        execFn(status.ghExeInternal, ['repo', 'fork', repo, '--clone=false'], {
-          encoding: 'utf8',
-          timeout: 30000,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
+      const status = await getGhStatusCached(deps, { fresh: true });
+      if (!status.installed || !status.authenticated || !status.ghExeInternal || !status.account) {
+        sendJson(res, 200, {
+          ok: true,
+          mode: 'web-fallback',
+          repo,
+          baseBranch,
+          themeId,
+          checks: gate.checks,
+          prTitle: cleanPrTitle.text,
+          prBody: finalPrBody.text,
+          webPrUrl,
+          soulthemeHint: '未登录 GitHub CLI：请通过主题中心导出 .soultheme，或按 webPrUrl 引导在 GitHub 网页端提交 PR。',
+          hint: !status.installed
+            ? '本机未安装 gh CLI，已提供完整校验清单与 Web PR 引导。'
+            : 'gh CLI 未登录，请先执行 gh auth login --web 或使用 Web PR 引导提交。',
         });
-      } catch {
-        // 已存在 fork 或由后续 clone 直接验证
+        return true;
       }
 
-      // 2) 浅克隆 fork 仓库的 baseBranch 到隔离临时目录
-      execFn(status.ghExeInternal, ['repo', 'clone', forkRepo, cloneDir, '--', '--depth', '1', '--branch', baseBranch], {
+      // 真实提交：在隔离临时目录执行 fork -> clone -> 写入 themes/<slug> -> 同步 registry.json -> commit -> push -> gh pr create
+      // 全程异步子进程（clone / push 最长各 60 秒），不阻塞 Core 事件循环
+      const execAsync = resolveExecAsync(deps);
+      const gitExe = (deps && typeof deps.gitExe === 'string' && deps.gitExe) || 'git';
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsoul-theme-pr-'));
+      const cloneDir = path.join(tmpRoot, 'repo');
+      const branchName = `theme/${themeId}-${Date.now().toString(36)}`;
+      const repoNameOnly = repo.split('/')[1] || 'dsh-agent-soul';
+      const forkRepo = `${status.account}/${repoNameOnly}`;
+      const cmdOpts = (timeout, extra = {}) => ({
         encoding: 'utf8',
-        timeout: 60000,
+        timeout,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
+        ...extra,
       });
 
-      // 3) 切出主题投稿分支
-      execFn(gitExe, ['checkout', '-b', branchName], {
-        cwd: cloneDir,
-        encoding: 'utf8',
-        timeout: 15000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      try {
+        // 1) 确保用户账号下已有 fork（如已存在 gh fork 返回 0 或提示已存在）
+        try {
+          await execAsync(status.ghExeInternal, ['repo', 'fork', repo, '--clone=false'], cmdOpts(30000));
+        } catch {
+          // 已存在 fork 或由后续 clone 直接验证
+        }
 
-      // 4) 写入 themes/<themeId>/ 与安全文件，并更新 themes/registry.json
-      const dstThemesRoot = path.join(cloneDir, 'themes');
-      const dstThemeDir = path.join(dstThemesRoot, themeId);
-      fs.mkdirSync(dstThemeDir, { recursive: true });
-      fs.writeFileSync(path.join(dstThemeDir, 'manifest.json'), JSON.stringify(mf, null, 2) + '\n', 'utf8');
-      for (const fname of gate.files) {
-        if (fname === 'manifest.json' || !gate.themeDir) continue;
-        fs.copyFileSync(path.join(gate.themeDir, fname), path.join(dstThemeDir, fname));
+        // 2) 浅克隆 fork 仓库的 baseBranch 到隔离临时目录
+        await execAsync(status.ghExeInternal, ['repo', 'clone', forkRepo, cloneDir, '--', '--depth', '1', '--branch', baseBranch], cmdOpts(60000));
+
+        // 3) 切出主题投稿分支
+        await execAsync(gitExe, ['checkout', '-b', branchName], cmdOpts(15000, { cwd: cloneDir }));
+
+        // 4) 写入 themes/<themeId>/ 与安全文件，并更新 themes/registry.json
+        const dstThemesRoot = path.join(cloneDir, 'themes');
+        const dstThemeDir = path.join(dstThemesRoot, themeId);
+        fs.mkdirSync(dstThemeDir, { recursive: true });
+        fs.writeFileSync(path.join(dstThemeDir, 'manifest.json'), JSON.stringify(mf, null, 2) + '\n', 'utf8');
+        for (const fname of gate.files) {
+          if (fname === 'manifest.json' || !gate.themeDir) continue;
+          fs.copyFileSync(path.join(gate.themeDir, fname), path.join(dstThemeDir, fname));
+        }
+        rebuildThemesRegistryInDir(dstThemesRoot);
+
+        // 5) git add / commit / push
+        await execAsync(gitExe, ['add', `themes/${themeId}`, 'themes/registry.json'], cmdOpts(15000, { cwd: cloneDir }));
+        await execAsync(gitExe, ['commit', '-m', `feat(themes): add community theme ${themeId}`], cmdOpts(15000, { cwd: cloneDir }));
+        await execAsync(gitExe, ['push', '-u', 'origin', branchName], cmdOpts(60000, { cwd: cloneDir }));
+
+        // 6) gh pr create（正文经 stdin：--body-file -）
+        const prOut = String((await execAsync(status.ghExeInternal, [
+          'pr', 'create',
+          '--repo', repo,
+          '--base', baseBranch,
+          '--head', `${status.account}:${branchName}`,
+          '--title', cleanPrTitle.text,
+          '--body-file', '-',
+        ], cmdOpts(30000, { cwd: cloneDir, input: finalPrBody.text, stdio: ['pipe', 'pipe', 'pipe'] }))) || '');
+
+        const prUrlMatch = /https:\/\/github\.com\/[^\s]+/i.exec(prOut);
+        const result = {
+          ok: true,
+          mode: 'gh-cli',
+          repo,
+          baseBranch,
+          branch: branchName,
+          themeId,
+          prUrl: prUrlMatch ? prUrlMatch[0].trim() : null,
+          checks: gate.checks,
+        };
+        rememberSubmission(prSubmissionKey, result, nowMs(deps));
+        sendJson(res, 200, result);
+        return true;
+      } catch (err) {
+        sendJson(res, 200, {
+          ok: true,
+          mode: 'web-fallback',
+          repo,
+          baseBranch,
+          themeId,
+          checks: gate.checks,
+          prTitle: cleanPrTitle.text,
+          prBody: finalPrBody.text,
+          webPrUrl,
+          soulthemeHint: '自动提交 PR 遇阻，已安全回退为 Web PR 引导，也可以导出 .soultheme 附件提交。',
+          hint: '自动提交失败：' + sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err)),
+        });
+        return true;
+      } finally {
+        try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
       }
-      rebuildThemesRegistryInDir(dstThemesRoot);
-
-      // 5) git add / commit / push
-      execFn(gitExe, ['add', `themes/${themeId}`, 'themes/registry.json'], {
-        cwd: cloneDir,
-        encoding: 'utf8',
-        timeout: 15000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      execFn(gitExe, ['commit', '-m', `feat(themes): add community theme ${themeId}`], {
-        cwd: cloneDir,
-        encoding: 'utf8',
-        timeout: 15000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      execFn(gitExe, ['push', '-u', 'origin', branchName], {
-        cwd: cloneDir,
-        encoding: 'utf8',
-        timeout: 60000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-
-      // 6) gh pr create
-      const prOut = String(execFn(status.ghExeInternal, [
-        'pr', 'create',
-        '--repo', repo,
-        '--base', baseBranch,
-        '--head', `${status.account}:${branchName}`,
-        '--title', cleanPrTitle.text,
-        '--body', finalPrBody.text,
-      ], {
-        cwd: cloneDir,
-        encoding: 'utf8',
-        timeout: 30000,
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }) || '');
-
-      const prUrlMatch = /https:\/\/github\.com\/[^\s]+/i.exec(prOut);
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'gh-cli',
-        repo,
-        baseBranch,
-        branch: branchName,
-        themeId,
-        prUrl: prUrlMatch ? prUrlMatch[0].trim() : null,
-        checks: gate.checks,
-      });
-      return true;
-    } catch (err) {
-      sendJson(res, 200, {
-        ok: true,
-        mode: 'web-fallback',
-        repo,
-        baseBranch,
-        themeId,
-        checks: gate.checks,
-        prTitle: cleanPrTitle.text,
-        prBody: finalPrBody.text,
-        webPrUrl,
-        soulthemeHint: '自动提交 PR 遇阻，已安全回退为 Web PR 引导，也可以导出 .soultheme 附件提交。',
-        hint: '自动提交失败：' + sanitizePathDisplay(String((err && err.stderr) || (err && err.message) || err)),
-      });
-      return true;
     } finally {
-      try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+      releaseSubmissionLock(lockToken);
     }
   }
 
