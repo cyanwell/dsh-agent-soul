@@ -266,6 +266,7 @@ export const FIRST_CLASS_REPO_PLUGIN_IDS = Object.freeze([
   'agent-committee',
   'dejavu',
   'always-on-intent',
+  'acp-harness',
 ]);
 
 /**

@@ -18,6 +18,15 @@ export function defaultAntigravityRoot() {
   return process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
 }
 
+export function defaultAntigravityCliRoot() {
+  return process.env.ANTIGRAVITY_CLI_HOME || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+}
+
+export function defaultAntigravityRoots() {
+  const roots = [defaultAntigravityRoot(), defaultAntigravityCliRoot()];
+  return [...new Set(roots.map((r) => path.resolve(String(r))))];
+}
+
 function toStr(v) {
   if (v === null || v === undefined) return '';
   return typeof v === 'bigint' ? v.toString() : String(v);
@@ -28,6 +37,30 @@ function toStr(v) {
  * 失败时返回空数组并附带 error 字段，不悄悄吞错。
  */
 export function listAntigravityConversations(agyRoot = defaultAntigravityRoot()) {
+  if (Array.isArray(agyRoot)) {
+    const byId = new Map();
+    const dbPaths = [];
+    let anyOk = false;
+    for (const root of agyRoot) {
+      if (!root) continue;
+      const r = listAntigravityConversations(root);
+      if (r.ok) {
+        anyOk = true;
+        dbPaths.push(r.dbPath);
+        for (const c of r.conversations) {
+          const item = { ...c, agyRoot: root };
+          const prev = byId.get(c.conversationId);
+          if (!prev || String(item.lastModifiedTime || '') > String(prev.lastModifiedTime || '')) {
+            byId.set(c.conversationId, item);
+          }
+        }
+      }
+    }
+    const conversations = [...byId.values()].sort((a, b) =>
+      String(b.lastModifiedTime || '').localeCompare(String(a.lastModifiedTime || ''))
+    );
+    return { ok: anyOk, dbPath: dbPaths[0] || '', dbPaths, conversations };
+  }
   const dbPath = path.join(agyRoot, 'conversation_summaries.db');
   if (!fs.existsSync(dbPath)) {
     return { ok: false, dbPath, conversations: [], error: 'conversation_summaries.db 不存在' };
@@ -85,6 +118,18 @@ export function inspectConversationDb(cid, agyRoot = defaultAntigravityRoot()) {
  *      除非调用方显式传 allowCompact: true。
  */
 export function resolveTranscriptSource(cid, agyRoot = defaultAntigravityRoot(), overridePath = null, opts = {}) {
+  if (Array.isArray(agyRoot)) {
+    let fallback = null;
+    for (const root of agyRoot) {
+      if (!root) continue;
+      const res = resolveTranscriptSource(cid, root, overridePath, opts);
+      if (res.path && res.authoritative) return { ...res, agyRoot: root };
+      if (!fallback || (res.path && !fallback.path) || (res.conversationsDbPath && !fallback.conversationsDbPath)) {
+        fallback = { ...res, agyRoot: root };
+      }
+    }
+    return fallback || { path: null, compactPath: null, kind: 'none', authoritative: false, truncatedOnly: false, conversationsDbPath: null };
+  }
   const allowCompact = opts && opts.allowCompact === true;
   const convDbPath = path.join(agyRoot, 'conversations', `${cid}.db`);
   const hasConvDb = fs.existsSync(convDbPath);
