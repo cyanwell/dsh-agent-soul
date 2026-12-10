@@ -1,0 +1,69 @@
+# XcodeGen 工程描述（不提交 .xcodeproj）。生成：在本目录运行 `xcodegen generate`。
+# 界面只依赖 AgentSoul/Engine/EngineApi.swift 里的协议；真引擎在 LiveEngine.swift（#if canImport(SoulCore)），
+# SoulCore 是同仓库的本地 SwiftPM 包 ../SoulCore（任务2 维护，含 UniFFI 生成的绑定和 XCFramework）。
+name: AgentSoul
+options:
+  bundleIdPrefix: dev.agentsoul
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+
+packages:
+  SoulCore:
+    path: ../SoulCore
+
+targets:
+  AgentSoul:
+    type: application
+    platform: iOS
+    sources:
+      - path: AgentSoul
+    dependencies:
+      - package: SoulCore
+        product: SoulCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile
+        PRODUCT_NAME: AgentSoul
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: AgentSoul
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        ENABLE_PREVIEWS: YES
+
+  AgentSoulUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: AgentSoulUITests
+    dependencies:
+      - target: AgentSoul
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.agentsoul.mobile.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: AgentSoul
+
+schemes:
+  AgentSoul:
+    build:
+      targets:
+        AgentSoul: all
+        AgentSoulUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - AgentSoulUITests
