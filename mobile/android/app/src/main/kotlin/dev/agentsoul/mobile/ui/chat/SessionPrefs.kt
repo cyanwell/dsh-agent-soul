@@ -24,6 +24,18 @@ class SessionPrefs private constructor(context: Context) {
     private val _state = MutableStateFlow(load())
     val state: StateFlow<SessionMeta> = _state.asStateFlow()
 
+    /**
+     * 本轮步数上限（A32 / F05）：输入区那个小选择，全局一份、所有会话共用，存手机本地。
+     * 和电脑端一样（shell.html 的 `agentsoul.chat.maxSteps` 存在浏览器本地，也不分会话）。
+     */
+    private val _stepCap = MutableStateFlow(StepCap.entries.firstOrNull { it.key == sp.getString(K_STEPS, null) } ?: StepCap.FOLLOW)
+    val stepCap: StateFlow<StepCap> = _stepCap.asStateFlow()
+
+    fun setStepCap(c: StepCap) {
+        sp.edit().putString(K_STEPS, c.key).apply()
+        _stepCap.value = c
+    }
+
     private fun load(): SessionMeta {
         val titles = sp.all.filterKeys { it.startsWith(T) }.mapNotNull { (k, v) -> (v as? String)?.let { k.removePrefix(T) to it } }.toMap()
         return SessionMeta(
@@ -64,6 +76,7 @@ class SessionPrefs private constructor(context: Context) {
         private const val K_PIN = "pinned"
         private const val K_STAR = "starred"
         private const val T = "title:"
+        private const val K_STEPS = "step_cap"
 
         @Volatile
         private var instance: SessionPrefs? = null

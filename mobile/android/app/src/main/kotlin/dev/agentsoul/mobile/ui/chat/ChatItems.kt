@@ -104,6 +104,12 @@ sealed interface ChatItem {
     }
 }
 
+/** 这一项里最大的帧号。检索跳转用：命中的那一帧本身不显示时，跳到它后面最近的一项。 */
+fun ChatItem.lastSeq(): ULong = when (this) {
+    is ChatItem.Single -> frame.seq
+    is ChatItem.Tools -> calls.maxOfOrNull { maxOf(it.callSeq ?: 0uL, it.resultSeq ?: 0uL) }?.takeIf { it > 0uL } ?: firstSeq
+}
+
 /** 界面上要显示的帧（其余帧类型不显示）。 */
 fun shownFrame(f: FrameView): Boolean = when (f.kind) {
     "user", "tool_call", "tool_result", "error" -> true
@@ -146,21 +152,39 @@ fun CheckpointCard(f: FrameView) {
     }
 }
 
-/** 把帧序列分成「单条」和「工具组」：一串连续的 tool_call / tool_result 合成一组，结果按工具名配给最近一个还没结果的调用。 */
+/**
+ * 把帧序列分成「单条」和「工具组」：一串连续的 tool_call / tool_result 合成一组，结果按工具名配给最近一个还没结果的调用。
+ * 历史帧的思考（FFI 17 `FrameView.reasoning`）：同一轮里各步的思考攒起来，挂到这一轮下一条显示出来的回复上，
+ * 和进行中回合一样一轮一个思考块；中间只有思考、没有正文的步照旧不单独显示，工具组不会被拆开。
+ */
 fun groupFrames(frames: List<FrameView>): List<ChatItem> {
     val out = mutableListOf<ChatItem>()
     var calls: MutableList<ToolCallView>? = null
     var first: ULong = 0u
+    var thinking = StringBuilder()
     fun close() {
         calls?.let { if (it.isNotEmpty()) out += ChatItem.Tools(first, it.toList()) }
         calls = null
     }
     for (f in frames) {
+        // 用户开了新的一轮（插话不算）：上一轮没挂出去的思考丢掉
+        if (f.kind == "user" && !f.steer) thinking = StringBuilder()
+        if (f.kind == "assistant") {
+            f.reasoning?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                if (thinking.isNotEmpty()) thinking.append("\n\n")
+                thinking.append(it)
+            }
+        }
         if (!shownFrame(f)) continue
         val isTool = f.kind == "tool_call" || f.kind == "tool_result"
         if (!isTool) {
             close()
-            out += ChatItem.Single(f)
+            if (f.kind == "assistant" && thinking.isNotEmpty()) {
+                out += ChatItem.Single(f.copy(reasoning = thinking.toString()))
+                thinking = StringBuilder()
+            } else {
+                out += ChatItem.Single(f)
+            }
             continue
         }
         val list = calls ?: mutableListOf<ToolCallView>().also { calls = it; first = f.seq }

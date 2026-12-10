@@ -45,6 +45,7 @@ import dev.agentsoul.mobile.engine.WorkScheduler
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import dev.agentsoul.mobile.ui.components.CardTitle
@@ -153,10 +154,27 @@ class SettingsVm(app: Application) : EngineVm(app) {
         _cont.value = e.continuityStatus()
     }
 
-    /** 先导出到缓存目录；扫到密钥就整个拦下（[ExportReport.blocked] 非空）。 */
-    fun export() = io { e ->
-        exportLaunched = false
-        _export.value = e.exportBundle()
+    /** 上一次导出成功的摘要（文件数、清单的 sha256），导出完留在页面上给人核对、复制。 */
+    data class ExportDone(val files: UInt, val manifestSha256: String, val label: String?)
+
+    private val _exported = MutableStateFlow<ExportDone?>(null)
+    val exported: StateFlow<ExportDone?> = _exported.asStateFlow()
+
+    /** 这次导出填的备注，导出成功后跟 sha256 一起显示。 */
+    private var exportLabel: String? = null
+
+    /**
+     * 先导出到缓存目录；扫到密钥就整个拦下（[ExportReport.blocked] 非空）。
+     * [label] 是可选的备注（FFI 17 `exportBundle(label)`），空着就不带。
+     */
+    fun export(label: String = "") {
+        val l = label.trim().ifEmpty { null }
+        exportLabel = l
+        io { e ->
+            exportLaunched = false
+            _exported.value = null
+            _export.value = e.exportBundle(l)
+        }
     }
 
     /** 系统保存对话框已经弹过了（转屏后不再弹第二次）。存在 ViewModel 里，转屏不丢。 */
@@ -182,6 +200,7 @@ class SettingsVm(app: Application) : EngineVm(app) {
         src.delete()
         _notice.value = "已导出 ${_export.value?.files} 个文件"
         dev.agentsoul.mobile.ui.components.Toasts.show("已导出 ${_export.value?.files} 个文件")
+        _export.value?.let { r -> _exported.value = ExportDone(r.files, r.manifestSha256, exportLabel) }
         _export.value = null
     }
 }
@@ -216,6 +235,30 @@ private fun EntryRow(title: String, subtitle: String, tag: String, onClick: () -
     }
 }
 
+/** 「用量与花费」入口：右边挂花费胶囊（E33），点哪儿都进用量页。 */
+@Composable
+private fun UsageEntryRow(onClick: () -> Unit) {
+    val p = Soul.palette
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = SoulSpacing.xs, vertical = SoulSpacing.m)
+            .testTag("open_usage"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(SoulSpacing.s),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("用量与花费", style = Soul.type.body.copy(fontWeight = FontWeight.Medium))
+            Text("每次请求的 token、耗时和花费；按天、模型、供应商看", style = Soul.type.caption)
+        }
+        // 限宽：字多时胶囊自己省略，不挤标题
+        dev.agentsoul.mobile.ui.usage.SpendCapsule(modifier = Modifier.widthIn(max = 200.dp), onClick = onClick)
+        Icon(SoulIcons.ChevronRight, contentDescription = null, tint = p.textMuted)
+    }
+}
+
 @Composable
 private fun GroupLabel(text: String) {
     Text(text, style = Soul.type.micro.copy(color = Soul.palette.accentPrimary, fontWeight = FontWeight.Bold), modifier = Modifier.padding(start = 20.dp, top = SoulSpacing.gutter, bottom = 2.dp))
@@ -238,6 +281,8 @@ fun SettingsScreen(
     onOpenAbout: () -> Unit = {},
     onOpenDevTools: (() -> Unit)? = null,
     onLedgerRenamed: () -> Unit = {},
+    onOpenUsage: () -> Unit = {},
+    onOpenPricing: () -> Unit = {},
     vm: SettingsVm = viewModel(),
 ) {
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
@@ -254,6 +299,7 @@ fun SettingsScreen(
         GroupLabel("模型")
         Section("") {
             EntryRow("模型与供应商", "内置供应商、中转站和自建服务；Key 只存 Keystore 加密后的密文", "open_providers", onOpenProviders)
+            EntryRow("模型价格", "每百万 token 的单价，花费按它估算；内置的可以覆盖", "open_pricing", onOpenPricing)
         }
 
         GroupLabel("灵魂")
@@ -291,7 +337,8 @@ fun SettingsScreen(
 
         GroupLabel("数据")
         Section("") {
-            EntryRow("灵魂方舟", "导出书房、账本、会话；扫到密钥整个拦下", "open_ark", onOpenArk)
+            UsageEntryRow(onOpenUsage)
+            EntryRow("灵魂方舟", "导出、校验、还原书房、账本、会话；扫到密钥整个拦下", "open_ark", onOpenArk)
         }
 
         GroupLabel("关于")
@@ -361,13 +408,15 @@ fun SoulMechanismsScreen(vm: SettingsVm = viewModel()) {
     }
 }
 
-/** 灵魂方舟：导出（电脑端 settings_panel.rs:7082-7246）。校验和还原等任务2 的接口。 */
+/** 灵魂方舟：导出（电脑端 settings_panel.rs:7082-7246），加上校验和还原（FFI 17，UI-CONTRACT §1.17 E）。 */
 @Composable
 fun ArkScreen(vm: SettingsVm = viewModel()) {
     val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
     val export by vm.export.collectAsStateWithLifecycle()
+    val exported by vm.exported.collectAsStateWithLifecycle()
     val notice by vm.notice.collectAsStateWithLifecycle()
     val err by vm.error.collectAsStateWithLifecycle()
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val saf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-tar")) { uri -> if (uri != null) vm.copyTo(uri) else vm.cancelExport() }
     LaunchedEffect(Unit) { vm.refresh() }
     LaunchedEffect(export) {
@@ -382,7 +431,35 @@ fun ArkScreen(vm: SettingsVm = viewModel()) {
         notice?.let { Text(it, style = Soul.type.caption, modifier = Modifier.padding(horizontal = SoulSpacing.l, vertical = SoulSpacing.s)) }
         Section("导出（经系统文件选择器保存）") {
             Text("只打包书房、账本、会话、hub、事件层；config/（密钥）永不出包。扫到任何密钥会整个拦下。", style = Soul.type.caption)
-            Button(onClick = { vm.export() }, modifier = Modifier.testTag("export_button")) { Text("导出") }
+            var label by rememberSaveable { mutableStateOf("") }
+            OutlinedTextField(
+                value = label,
+                onValueChange = { label = it },
+                label = { Text("备注（可不填）") },
+                placeholder = { Text("比如：换机前") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().testTag("export_label"),
+            )
+            Button(onClick = { vm.export(label) }, modifier = Modifier.testTag("export_button")) { Text("导出") }
+            exported?.let { d ->
+                Text(
+                    "已导出 ${d.files} 个文件" + (d.label?.let { "，备注「$it」" } ?: "") + "。",
+                    style = Soul.type.caption.copy(color = Soul.palette.ok),
+                )
+                if (d.manifestSha256.isNotBlank()) {
+                    Text("清单 manifest.json 的 sha256（还原时用它核对包有没有被改过）：", style = Soul.type.caption)
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(d.manifestSha256, style = Soul.type.mono, modifier = Modifier.testTag("export_manifest_sha"))
+                    }
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            clipboard.setText(androidx.compose.ui.text.AnnotatedString(d.manifestSha256))
+                            dev.agentsoul.mobile.ui.components.Toasts.show("已复制 sha256")
+                        },
+                        modifier = Modifier.testTag("export_sha_copy"),
+                    ) { Text("复制") }
+                }
+            }
             export?.let { r ->
                 if (r.blocked.isNotEmpty()) {
                     Text(
@@ -394,6 +471,11 @@ fun ArkScreen(vm: SettingsVm = viewModel()) {
                 }
             }
         }
+        // 校验和还原（C22）：选文件 → 复制进缓存 → arkVerify → 演练 → 确认 → arkRestore
+        dev.agentsoul.mobile.ui.ark.ArkRestoreSection(
+            ledgerName = ledgerName,
+            modifier = Modifier.padding(horizontal = SoulSpacing.gutter, vertical = 5.dp),
+        )
     }
 }
 

@@ -20,7 +20,10 @@ import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.core.TurnHandle
 import dev.agentsoul.mobile.core.TurnOutcome
 import dev.agentsoul.mobile.core.ContextVitals
+import dev.agentsoul.mobile.core.EchoHit
 import dev.agentsoul.mobile.core.ModelProfileView
+import dev.agentsoul.mobile.core.ModelSelection
+import dev.agentsoul.mobile.core.ProviderView
 import dev.agentsoul.mobile.core.UsageView
 import dev.agentsoul.mobile.core.UserInput
 import dev.agentsoul.mobile.engine.TurnSession
@@ -38,6 +41,21 @@ import kotlinx.coroutines.flow.first
 private const val PAGE = 100
 private const val MAX_FRAMES = 2000
 private const val MAX_IMAGE_BYTES = 4 * 1024 * 1024
+
+/** 检索点进来、命中的那一帧不在已加载的页里时，最多往前翻几页（每页 [PAGE] 帧）。 */
+private const val JUMP_PAGES = 5
+
+/** 到顶续跑「继续执行（+80 步）」的步数（同电脑端，也是 continueTurn 不填时的默认）。 */
+const val CONTINUE_STEPS: UInt = 80u
+
+/** 本轮步数填 0 表示不封顶（同设置里 maxSteps = 0、电脑端「∞ 无限」），内核仍有 500 步的安全上限。 */
+const val UNLIMITED_STEPS: UInt = 0u
+
+/** 当前会话上一轮以「步数到顶」结束（A33）：对话末尾给「继续执行」横幅。 */
+data class StepLimitHit(val sessionId: String, val steps: UInt)
+
+/** 会话正文检索（F02）的一次结果：失败时 hits 为空、error 是给人看的一行说明。 */
+data class BodySearch(val hits: List<EchoHit>, val error: String? = null)
 
 /** 选好、还没发出去的一张图。 */
 data class PendingImage(val mediaType: String, val bytes: ByteArray, val name: String)
@@ -66,8 +84,21 @@ data class ChatUi(
     val compacting: Boolean = false,
     /** 当前会话的上下文水位（肺活量微条，UI-CONTRACT §1.10）。 */
     val vitals: ContextVitals? = null,
-    /** 当前选中模型的能力（视觉门禁用 supportsVision）。 */
+    /** 当前选中模型的能力（视觉门禁用 supportsVision）。会话单独选了模型时按会话的算。 */
     val profile: ModelProfileView? = null,
+    /** 这个会话单独用的模型（A31，FFI 17 sessionModel）；null = 跟随全局。 */
+    val sessionModel: ModelSelection? = null,
+    /** 上一轮步数到顶（A33）；发了新消息、换了会话、点了继续或「不用了」就清掉。 */
+    val stepLimit: StepLimitHit? = null,
+    /** 检索点进来要滚到的帧号（F02）；列表滚过去后清掉。 */
+    val jumpTo: ULong? = null,
+    /**
+     * 主动想起的线索（FFI 17 onMemoryRecall），按会话 id 分开。线索不落帧，回合结束重读历史后引擎里就没有了，
+     * 所以留在这里：回合结束、切会话再切回来都还在；只在内存里，App 重启就没了（电脑端也只在实时事件里有）。
+     */
+    val recalls: Map<String, List<RecallMark>> = emptyMap(),
+    /** 账本的显示名：线索卡把 `墨:12` 说成「<账本名> 第 12 行」。 */
+    val ledgerName: String = dev.agentsoul.mobile.ui.DEFAULT_LEDGER_NAME,
 )
 
 /** 排队的一条消息（只有文字；带图请等本轮结束后直接发）。 */
@@ -91,6 +122,9 @@ private fun outcomeLabel(o: TurnOutcome): String = when (o) {
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val holder = (app as AgentSoulApp).engineHolder
+
+    /** 本机偏好：本轮步数上限（A32）从这里读。 */
+    private val prefs = SessionPrefs.get(app)
 
     private val _ui = MutableStateFlow(ChatUi())
     val ui: StateFlow<ChatUi> = _ui.asStateFlow()
@@ -149,7 +183,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun describe(e: SoulException): String = when (e) {
         is SoulException.Invalid -> if (e.code == "MODEL_NO_VISION") "当前模型没开图片识别，图片没有发出去。到模型设置里打开「图片识别」，或者去掉图片再发。" else e.detail
-        is SoulException.NotConfigured -> "还没配好模型：${e.detail}（到「设置 → 供应商与密钥」填 Key，或选本机服务）"
+        // 会话单独选的供应商后来没了 key（FFI 17）：给改回跟随全局的路
+        is SoulException.NotConfigured -> if (e.code == "PROVIDER_UNCONFIGURED" && _ui.value.sessionModel != null) {
+            "这个会话单独选的供应商现在没有可用的 key：${e.detail}。到供应商页填 key，或者点输入框下面的模型，改回「跟随全局」。"
+        } else {
+            "还没配好模型：${e.detail}（到「设置 → 供应商与密钥」填 Key，或选本机服务）"
+        }
         // 收尾阶段插话被拒（UI-CONTRACT §1.5）：原文已经还回输入框
         is SoulException.Busy -> if (e.code == "TURN_FINISHING") "这一轮刚好在收尾，没插进去，原文还给你了" else "这个会话已经有一个回合在跑"
         is SoulException.ReadOnly -> "现在是只读状态：${e.detail}"
@@ -164,6 +203,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val limit = if (_ui.value.current == sid) maxOf(PAGE, _ui.value.frames.size + 20).coerceAtMost(MAX_FRAMES) else PAGE
         val page = engine.frames(sid, null, limit.toUInt())
         val pending = engine.pendingResolutions().firstOrNull { it.sessionId == sid }
+        val status = engine.status()
         _ui.update {
             it.copy(
                 sessions = sessions,
@@ -171,15 +211,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 frames = page.frames,
                 hasMore = page.hasMore,
                 pending = pending,
-                readiness = engine.status().llm,
+                readiness = status.llm,
+                ledgerName = status.ledgerName,
                 // 只在换会话时清错误：同一会话刷新（比如回合收尾）不能把刚写入的错误冲掉
                 error = if (it.current == sid) it.error else null,
+                // 到顶横幅、会话模型、检索跳转都是跟着会话走的：换了会话就清掉（会话模型随后由 refreshHarness 重读）
+                stepLimit = if (it.current == sid) it.stepLimit else null,
+                sessionModel = if (it.current == sid) it.sessionModel else null,
+                jumpTo = if (it.current == sid) it.jumpTo else null,
             )
         }
         // 换了会话：先放掉原来那个会话的回合（只 close 句柄，回合照常跑）
         following.get()?.let { if (it.sid != sid) detach() }
         refreshHarness(engine, sid)
         val active = engine.activeTurns().firstOrNull { it.sessionId == sid }
+        // 主动想起的线索推来时没查到用户帧的（很少见）：回合已经结束了，就挂到这一页最后一条用户消息下面
+        lastUserSeq(page.frames)?.let { last -> fillAnchors(sid) { m -> if (m.turnId != active?.turnId) last else null } }
         val cur = followFor(sid)
         if (active != null && cur?.turnId != active.turnId) {
             // 页面重建或切回来：拿回句柄，再挂 observer（引擎先补发当前状态和挂起的弹窗）
@@ -204,9 +251,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun refreshHarness(engine: SoulEngine, sid: String) {
         val r = engine.status().llm
+        // 会话单独选了模型（A31，FFI 17）：这个会话的回合、窗口和看图门禁都按它算
+        val sm = try { engine.sessionModel(sid) } catch (e: SoulException) { null }
         val vit = try { engine.contextVitals(sid) } catch (e: SoulException) { null }
-        val prof = try { engine.modelProfile(r.provider, r.model) } catch (e: SoulException) { null }
-        _ui.update { if (it.current == sid) it.copy(vitals = vit, profile = prof) else it }
+        val prof = try { engine.modelProfile(sm?.provider ?: r.provider, sm?.model ?: r.model) } catch (e: SoulException) { null }
+        _ui.update { if (it.current == sid) it.copy(vitals = vit, profile = prof, sessionModel = sm) else it }
     }
 
     /**
@@ -218,7 +267,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val job = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val me = meRef
             var lastUsage: UsageView? = null
+            var recallsSeen = 0
             val last = s.ui.first { st ->
+                // 主动想起（FFI 17）：线索不落帧，按会话记下来，回合结束重读历史后还挂在这一轮下面
+                if (st.recalls.size > recallsSeen) {
+                    noteRecalls(sid, turnId ?: st.turnId, st.recalls.drop(recallsSeen))
+                    recallsSeen = st.recalls.size
+                }
                 if (following.get() === me) {
                     _turn.value = st
                     dev.agentsoul.mobile.ui.stage.StageMood.feed(st)
@@ -234,7 +289,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             // 还是当前跟着的回合才收尾；已经被换掉的（切了会话）什么都不做
             if (following.compareAndSet(me, null)) {
                 runCatching { h?.close() }
-                _ui.update { it.copy(lastUsage = fin.usage) }
+                // 步数到顶（A33）：对话末尾给「继续执行」横幅；别的结束状态把旧横幅清掉
+                _ui.update { it.copy(lastUsage = fin.usage, stepLimit = if (fin.outcome == TurnOutcome.STEP_LIMIT) StepLimitHit(sid, fin.steps) else null) }
                 io { engine ->
                     open(engine, _ui.value.current ?: return@io)
                     drainQueue(engine, sid, fin.outcome)
@@ -249,6 +305,47 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (old.handle !== h) runCatching { old.handle?.close() }
         }
         job.start()
+    }
+
+    /**
+     * 记下回合推来的主动想起线索（FFI 17），再去引擎里查这一轮的用户消息是哪一帧，把线索挂上去。
+     * 想起只在用户回合第 1 步推，这时这一轮的用户消息已经落盘，而且是会话里最后一条用户发的消息（插话有标记，不算）。
+     * 开回合时不能先算：用户帧是回合任务里写的，startTurn 返回时可能还没落盘。
+     * 同一回合重新挂 observer 时引擎可能补发，按回合 + 内容去重。
+     */
+    private fun noteRecalls(sid: String, turnId: String?, list: List<dev.agentsoul.mobile.core.MemoryRecall>) {
+        if (list.isEmpty()) return
+        var added = false
+        _ui.update { u ->
+            val old = u.recalls[sid].orEmpty()
+            val fresh = list.filter { r -> old.none { it.turnId == turnId && it.recall == r } }
+            added = fresh.isNotEmpty()
+            if (fresh.isEmpty()) u else u.copy(recalls = u.recalls + (sid to old + fresh.map { RecallMark(turnId, null, it) }))
+        }
+        if (!added) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val seq = lastUserSeq(holder.engine().frames(sid, null, 50u).frames) ?: return@launch
+                fillAnchors(sid) { m -> if (m.turnId == turnId) seq else null }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 查不到也不报错：先显示在进行中的回合里，回合结束重读历史时（open）再挂到最后一条用户消息下面
+            }
+        }
+    }
+
+    /** 给这个会话里还没对上号的线索定下挂在哪条用户消息下面；[pick] 返回 null 表示这条先不动。 */
+    private fun fillAnchors(sid: String, pick: (RecallMark) -> ULong?) {
+        _ui.update { u ->
+            val list = u.recalls[sid] ?: return@update u
+            if (list.none { it.anchor == null }) return@update u
+            var changed = false
+            val next = list.map { m ->
+                if (m.anchor != null) m else pick(m)?.let { changed = true; m.copy(anchor = it) } ?: m
+            }
+            if (changed) u.copy(recalls = u.recalls + (sid to next)) else u
+        }
     }
 
     /**
@@ -316,8 +413,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 开一个新回合，并把刚落盘的用户消息刷出来。 */
     private fun start(engine: SoulEngine, sid: String, text: String, imgs: List<ImageInput>) {
         val s = TurnSession()
-        val h = engine.startTurn(sid, UserInput(text, imgs), s)
-        _ui.update { it.copy(pending = null, error = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
+        // 本轮步数上限（A32）：输入区选的；「跟随设置」不填，用设置里的 maxSteps
+        val h = engine.startTurn(sid, UserInput(text = text, images = imgs, maxSteps = prefs.stepCap.value.steps), s)
+        // 发了新消息：到顶横幅不再显示
+        _ui.update { it.copy(pending = null, error = null, stepLimit = null, images = if (imgs.isEmpty()) it.images else emptyList()) }
         // 记下回合 id：随后的 refresh/open 看到同一个回合就不会再挂一次 observer
         follow(s, h, sid, runCatching { h.turnId() }.getOrNull())
         // 回合已经开起来了：后面刷新失败也不能往外抛（否则调用方会以为没发出去而重发）
@@ -427,19 +526,163 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val sid = _ui.value.current ?: return@io
         val h = engine.resolveInterrupted(sid, action)
         _ui.update { it.copy(pending = null) }
-        if (h != null) {
-            val s = TurnSession()
-            val tid = h.turnId()
-            try {
-                engine.attachObserver(tid, s)
-                follow(s, h, sid, tid)
-            } catch (e: SoulException.NotFound) {
-                // 续跑的回合已经跑完了：不跟了，下面 open() 会刷出结果
-                runCatching { h.close() }
-            }
-        }
+        if (h != null) adopt(engine, sid, h)
         open(engine, sid)
     }
+
+    /**
+     * 接管一个引擎已经开起来的回合（中断续跑、到顶续跑共用）：挂 observer 再跟，和开新回合走同一个 [follow]。
+     * 刚好已经跑完（NotFound）就不跟了，调用方随后的 open() 会刷出结果。
+     */
+    private fun adopt(engine: SoulEngine, sid: String, h: TurnHandle) {
+        val s = TurnSession()
+        val tid = h.turnId()
+        try {
+            engine.attachObserver(tid, s)
+            follow(s, h, sid, tid)
+        } catch (e: SoulException.NotFound) {
+            runCatching { h.close() }
+        }
+    }
+
+    /**
+     * 步数到顶后「继续执行」（A33，FFI 17 continueTurn）。内核自己在会话末尾落一条用户帧
+     * 「请继续完成上一轮没做完的工作。」再开回合，这里不另加；开起来后和别的回合一样跟。
+     * [maxSteps] 是 [CONTINUE_STEPS] 或 [UNLIMITED_STEPS]。
+     */
+    fun continueAfterLimit(maxSteps: UInt) {
+        // 先收起横幅再续跑：连点两下时只有第一下能把横幅从「有」换成「没有」，也就只续跑一次
+        while (true) {
+            val cur = _ui.value
+            val sid = cur.current ?: return
+            val hit = cur.stepLimit?.takeIf { it.sessionId == sid } ?: return
+            if (_ui.compareAndSet(cur, cur.copy(stepLimit = null, error = null))) {
+                io { engine -> continueNow(engine, sid, hit, maxSteps) }
+                return
+            }
+        }
+    }
+
+    private fun continueNow(engine: SoulEngine, sid: String, hit: StepLimitHit, maxSteps: UInt) {
+        val h = try {
+            engine.continueTurn(sid, maxSteps)
+        } catch (e: SoulException) {
+            // 已经有回合在跑（Busy TURN_ACTIVE）就不用再给横幅了；别的错误把横幅留着，好再点一次
+            _ui.update { it.copy(error = describe(e), stepLimit = if (e is SoulException.Busy || it.current != sid) null else hit) }
+            return
+        }
+        // 这一会儿用户已经换了会话：回合照常跑（切回来时 open() 会接上），这里只放掉句柄
+        if (_ui.value.current != sid) {
+            runCatching { h.close() }
+            return
+        }
+        adopt(engine, sid, h)
+        open(engine, sid)
+    }
+
+    /** 到顶横幅点「不用了」。 */
+    fun dismissStepLimit() = _ui.update { it.copy(stepLimit = null) }
+
+    // —— 会话级模型（A31，FFI 17）——
+
+    /** 弹层要列的供应商（全部，弹层里再只挑配好 key 或免 key 的）。读不到给空列表。 */
+    suspend fun modelChoices(): List<ProviderView> = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            holder.engine().providers()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** 一个模型的能力（思考挡位、看图）；查不到返回 null，不报错。 */
+    suspend fun profileOf(provider: String, model: String): ModelProfileView? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            holder.engine().modelProfile(provider, model)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 设这个会话单独用的模型；[selection] 为 null 表示恢复跟随全局。
+     * 成功返回 null 并刷新水位和能力；失败返回给人看的一句话（弹层里显示，不弹窗）。
+     */
+    suspend fun setSessionModel(sid: String, selection: ModelSelection?, providerName: String? = null): String? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            try {
+                val engine = holder.engine()
+                engine.setSessionModel(sid, selection)
+                // 抽屉里的小字（SessionSummary.model）和顶栏 chip 都要跟上
+                val sessions = engine.listSessions(SessionFilter(archived = false))
+                _ui.update { if (it.current == sid) it.copy(sessions = sessions, sessionModel = selection) else it.copy(sessions = sessions) }
+                refreshHarness(engine, sid)
+                null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: SoulException.NotConfigured) {
+                if (e.code == "PROVIDER_UNCONFIGURED") {
+                    "「${providerName ?: selection?.provider ?: "这个供应商"}」还没有可用的 API Key，也不是免 key 的本机服务，这个会话用不了它。先到供应商页填 key，再回来选。"
+                } else {
+                    describe(e)
+                }
+            } catch (e: SoulException.Busy) {
+                "这个会话有回合在跑，等这一轮结束再换模型。"
+            } catch (e: SoulException) {
+                describe(e)
+            } catch (e: Exception) {
+                "出错了：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+
+    // —— 会话正文检索（F02，FFI 17 searchSessions）——
+
+    /** 全文检索会话正文，最多 30 条。删掉的会话内核本来就搜不到。失败给一行说明。 */
+    suspend fun searchBody(query: String): BodySearch = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        try {
+            BodySearch(holder.engine().searchSessions(query, 30u).hits.filter { it.sessionId != null })
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: SoulException) {
+            BodySearch(emptyList(), "正文检索没成功：${describe(e)}")
+        } catch (e: Exception) {
+            BodySearch(emptyList(), "正文检索没成功：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 检索结果点进来：打开那个会话，命中的帧不在已加载的页里就按「加载更早」往前翻，最多 [JUMP_PAGES] 页。
+     * 翻到了让列表滚过去（[ChatUi.jumpTo]）；翻不到就提示在更早的地方，列表滚到最上面「加载更早的历史」那里。
+     */
+    fun openAt(sid: String, seq: ULong?) = io { engine ->
+        open(engine, sid)
+        if (seq == null) return@io
+        var pages = 0
+        while (pages < JUMP_PAGES) {
+            val u = _ui.value
+            if (u.current != sid) return@io
+            val first = u.frames.firstOrNull()?.seq ?: break
+            if (first <= seq || !u.hasMore || u.frames.size >= MAX_FRAMES) break
+            val page = engine.frames(sid, first, PAGE.toUInt())
+            _ui.update { cur ->
+                if (cur.current != sid) cur else cur.copy(frames = page.frames + cur.frames.filter { f -> page.frames.none { it.seq == f.seq } }, hasMore = page.hasMore)
+            }
+            pages++
+        }
+        val u = _ui.value
+        if (u.current != sid) return@io
+        val first = u.frames.firstOrNull()?.seq
+        if (first != null && first > seq && u.hasMore) {
+            dev.agentsoul.mobile.ui.components.Toasts.show("第 $seq 帧在更早的位置，往上点「加载更早的历史」能翻到", ok = false)
+        }
+        _ui.update { if (it.current == sid) it.copy(jumpTo = seq) else it }
+    }
+
+    /** 列表已经滚到检索命中的那一帧。 */
+    fun consumeJump() = _ui.update { it.copy(jumpTo = null) }
 
     fun dismissError() = _ui.update { it.copy(error = null) }
 
@@ -520,6 +763,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 删除：界面上已经确认过（输入了会话名），这里把会话 id 原样再给一遍。 */
     fun delete(sid: String) = io { engine ->
         engine.deleteSession(sid, DeleteConfirm(sid))
+        // 会话删了，它的线索也不留（门牌已经打不开了）
+        _ui.update { it.copy(recalls = it.recalls - sid) }
         val next = engine.listSessions(SessionFilter(archived = false)).firstOrNull()?.sessionId ?: engine.createSession(null).sessionId
         open(engine, next)
     }
