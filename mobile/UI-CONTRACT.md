@@ -910,11 +910,16 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 凭证绝不放进 URL 查询串，免得进日志。
   - 连上后，`auth` 的三个字段跟地址一起记下（不含凭证），重连时照用。
   - 默认值就是现在手机通道的做法。电脑端定了以后，界面只需要改传进来的 `auth`，接口不变。
-- 握手时手机不声明 `fs`、`terminal` 能力，所以电脑上的 agent 读不了手机的文件，也开不了手机的终端；声明支持表单提问。
+- 握手时手机不声明 `fs`、`terminal` 能力，所以电脑上的 agent 读不了手机的文件，也开不了手机的终端；声明支持 `form`、`url` 两种提问。
+- 传输（照 ACP 传输 RFD）：
+  - 只发文本帧，一帧一条消息，不发 JSON 数组批量。
+  - 升级请求不带 `Origin`。
+  - 服务器设的 cookie 收下、在本次连接里回传，只放内存，断开就清，隧道和负载均衡靠它做粘性会话。
+  - 每 20 秒发一次 WS ping，连续两次没回音就当断线（隧道后面常见半开连接）。
 - 成功后，`url`、`pin` 和 `auth` 的三个字段记进 `config/link.json`（不含凭证），`remoteStatus().url` 下次还能拿到。整体只读时不记，连接照常建立。
 - `RemoteInfo`：
   - `agentName: String`、`agentTitle: String?`、`agentVersion: String`、`protocolVersion: UShort`；
-  - `loadSession: Boolean`、`listSessions: Boolean`、`images: Boolean`：对方声明的能力；
+  - `loadSession: Boolean`、`listSessions: Boolean`、`resume: Boolean`、`images: Boolean`：对方声明的能力。`resume`（`session/resume`，v1 已稳定）只接回会话、不回放；
   - `ext: RemoteExt?`：对方在 `agentCapabilities._meta["dev.agentsoul/ext"]` 里声明的自家扩展。为空表示第三方 agent 或旧版电脑端，F 节的增量补拉也就用不了。
 - `RemoteExt { version: UInt, methods: List<String>, notifications: List<String> }`。
 - `RemoteStatus`：
@@ -929,6 +934,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   | `lastOkAt: String?` | 本进程里最近一次连上的时间 |
   | `errorCode: String?`、`errorDetail: String?` | 最近一次断开或失败的原因，码见 G 节；连上后清空 |
   | `retryInMs: ULong?` | `Reconnecting` 时，下一次重试还要等多久 |
+  | `currentSessionId: String?` | 「当前会话」（F 节），重连后引擎恢复的就是它 |
 
 #### B. 会话
 
@@ -945,7 +951,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 只有对方声明了扩展（`RemoteInfo.ext != null`）时才按 `afterSeq` 增量回放。否则（第三方 agent、旧版电脑端）对方会整份回放，引擎就先发 `onReset(sessionId)`，界面清空这个会话的时间线，再接收回放。
   - 不传 `afterSeq` 也会先发 `onReset`。
   - `RemoteLoadResult { reset: Boolean, items: UInt }`：`reset` 表示这次发过 `onReset`，`items` 是这次回放触到的时间线项数。
-  - 对方没声明 `loadSession` 时报 `Gate(ACP_UNSUPPORTED)`：这样的 agent 只能看本次连接里开的会话。
+  - 对方没声明 `loadSession`、但声明了 `resume`：改发 `session/resume`，只接回会话、不回放历史，返回 `items = 0`。两个都没声明时报 `Gate(ACP_UNSUPPORTED)`：这样的 agent 只能看本次连接里开的会话。
   - 会话不存在报 `NotFound`。同一个会话已经有一次载入在进行，报 `Busy(REMOTE_BUSY)`。
 
 #### C. 回合
@@ -1003,30 +1009,40 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `toolKind: String?`：`read` / `edit` / `delete` / `move` / `search` / `execute` / `think` / `fetch` / `other`；
   - `toolKey: String?`：对应时间线里那一项工具调用的 `key`，界面可以据此高亮；
   - `level: String?`：`L1` / `L2` / `L3`，来自 `_meta["dev.agentsoul/level"]`，第三方 agent 不给；
-  - `canAllow: Boolean`：对方给了「允许一次」才为 true。
+  - `canAllow: Boolean`：对方给了「允许一次」（`allow_once`）才为 true；
+  - `canReject: Boolean`：对方给了「拒绝一次」（`reject_once`）才为 true。
 - `remoteAnswerPermission(requestKey, allow)`：
-  - **手机只给「允许一次 / 拒绝」**：`allow = true` 选对方的「允许一次」，`allow = false` 选「拒绝一次」。对方没给「拒绝一次」时按「取消」答，对方通常会就此结束这一轮。
-  - 「总是允许」「总是拒绝」会改电脑端的策略，引擎从不发送，只能在电脑上点。
-  - 返回 `false` 表示没送出去：已经答过（电脑上先答了、回合取消了、对方撤回了、断线了），或者 `allow = true` 但 `canAllow = false`。界面收起卡片即可。
+  - **手机只给「允许一次 / 拒绝」**：`allow = true` 选对方的「允许一次」，`allow = false` 选「拒绝一次」。
+  - 对方没给「拒绝一次」（`canReject = false`）时，`allow = false` 走 `remoteCancel` 的路子：先发 `session/cancel`，再把这个会话挂着的审批、提问都按 `cancelled` 答掉（规范只在客户端取消回合时才用 `cancelled`），之后照常等 `onTurnEnded(stopReason = cancelled)`。界面这时把按钮写成「拒绝并停下这一轮」。
+  - 「总是允许」「总是拒绝」会改电脑端的策略，引擎从不发送，也不会拿它们来代选，只能在电脑上点。
+  - 返回 `false` 表示没送出去：已经答过（电脑上先答了、回合取消了、对方撤回了），连接已经断了，或者 `allow = true` 但 `canAllow = false`。界面收起卡片即可。
+- 同一个工具调用（`toolKey` 相同）只保留最新的一张卡：电脑端重发审批时 `requestKey` 会变，引擎先对旧卡发 `onRequestWithdrawn`，再发新卡。
 - 不答的后果：
   - 电脑端超时按拒绝。
-  - 断线时，手机这边挂着的卡片一律按「取消」答掉，界面收到 `onRequestWithdrawn`。
-  - 重连后，电脑端把还挂着的审批重新发来，这一条要电脑端适配器实现，假 agent 已经照做。
+  - 断线时，旧连接已经没了，手机发不出任何答复：引擎只在本地收起卡片（`onRequestWithdrawn`），什么都不发。
+  - 重连后，电脑端把还挂着的审批换个新 id 重新发来。这一条要电脑端适配器实现（见 H 节末尾），假 agent 已经照做。
   - 先答者生效，不管是手机先答还是电脑本机先答。
 - 审计（哪台设备、什么时间、批了什么）、远程回合在电脑上标「来自手机」，都由电脑端做。
 - **后续项（这一期不做）**：`level = L3` 的审批，手机上批准前要过本机生物识别。届时 `RemotePermission` 加 `needsBiometric`，答复方法加验证参数。
 
 提问卡片：`onElicitation(sessionId: String?, request: RemoteElicitation)`。
 
-- `RemoteElicitation { requestKey, message: String, mode: String, schemaJson: String?, url: String? }`：
-  - `mode = form`：`schemaJson` 是平铺的受限 JSON Schema（字符串、数字、布尔、字符串多选），界面据此画表单。
-  - `mode = url`：只给网址。界面要先把网址给用户看，用户同意了才打开，引擎不会自己打开。
+- 握手时 `form`、`url` 两种提问模式都显式声明（规范要求：没声明的模式 agent 不许发）。
+- `RemoteElicitation { requestKey, message: String, mode: String, schemaJson: String?, url: String?, toolKey: String? }`：
+  - `mode = form`：`schemaJson` 是平铺的受限 JSON Schema（字符串、数字、布尔、字符串多选），界面据此画表单。用户要能检查、修改后再发，要有明确的拒绝和取消按钮。
+  - `mode = url`：只给网址。规范的硬要求：
+    - 先把主机名和完整网址给用户看，用户同意后才打开；
+    - 不预取；
+    - 在安全的环境里打开：安卓用系统浏览器或 Custom Tabs，iOS 用 `SFSafariViewController` 或系统浏览器，不用 App 内的 WebView。
+    - 引擎不会自己打开。
+  - `toolKey`：提问挂在某个工具调用上时，给出那一项的 `key`。
 - `remoteAnswerElicitation(requestKey, action, contentJson)`：
   - `ElicitationAction` 取 `Accept` / `Decline` / `Cancel`。
   - `Accept` 时，表单模式要带 `contentJson`：一个 JSON 对象，值只能是字符串、数字、布尔或字符串数组，必填项要齐，键要在 schema 里。不合规报 `Invalid(REMOTE_FORM_INVALID, contentJson)`，什么都不发。
   - 返回 `false` 的含义同审批。
+- url 模式在网页那边完成后，对方会发 `elicitation/complete`，引擎转成 `onRequestWithdrawn`，界面收起卡片。
 
-`onRequestWithdrawn(sessionId: String?, requestKey)`：对方撤回、回合取消、断线时，收起对应的卡片。
+`onRequestWithdrawn(sessionId: String?, requestKey)`：对方撤回、url 提问已完成、回合取消、断线、同一工具调用来了新卡时，收起对应的卡片。
 
 #### F. 观察者、断线与后台
 
@@ -1048,6 +1064,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 
 - `RemoteItem`：
   - `key: String`：在一个会话里唯一，界面不要解析。对方给了消息 id、工具调用 id 时，重连、重新载入以后 key 不变；对方没给时，key 只在两次 `onReset` 之间有效。
+    - 手机发出的用户消息：引擎先插一条，key 在回放到来之前就定了。回放出来的用户消息只要有一个分片的 `_meta` 带同一个 `requestId`，引擎就把它的消息 id 记成这个 key 的别名，key 不换，界面不会出现删一条、加一条。
   - `kind: RemoteItemKind`：`User` / `Agent` / `Thought` / `Tool`。
   - `text: String`：消息是拼好的全文；工具调用是输出里的文字，最多 16000 字，超出截断并加「…」。
   - `seq: ULong?`：它在电脑端会话里的帧号，来自 `_meta["dev.agentsoul/seq"]`，实时到达的为 null，断线补拉靠它。
@@ -1079,11 +1096,12 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 证书或钉子对不上（`LINK_TLS`）；
   - 协议版本不对（`ACP_VERSION`）。
 - 断开的那一刻：
-  - 挂着的审批和提问按「取消」答掉，界面收到 `onRequestWithdrawn`；
+  - 挂着的审批和提问只在本地收起（`onRequestWithdrawn`），什么都不发：旧连接已经没了；
   - 这台手机发起、还没收尾的回合收到 `onTurnEnded(unconfirmed = true)`。
-- 重新连上后，引擎自动恢复「当前会话」，也就是最近一次 `remoteNewSession`、`remoteLoad` 或 `remotePrompt` 的那个会话：
+- 重新连上后，引擎自动恢复「当前会话」（`RemoteStatus.currentSessionId`），也就是最近一次 `remoteNewSession`、`remoteLoad` 或 `remotePrompt` 的那个会话：
   - 对方声明了扩展，而且已经见过带 `seq` 的项：按见过的最大 `seq` 增量补拉；
-  - 否则：先 `onReset`，再整份载入。
+  - 否则对方支持 `loadSession`：先 `onReset`，再整份载入；
+  - 否则对方只支持 `resume`：只接回会话，断线期间的内容看不到（v1 传输不重放）。界面按 `RemoteInfo` 判断出这种情况时，提示一句「断线期间的内容要到电脑上看」。
   - 别的会话，界面打开时自己调 `remoteLoad(sessionId, afterSeq)`。
 - 切到后台（`setAppVisible(false)`）超过 30 秒就断开，状态变成 `Paused`（K1：后台不保持连接）。回到前台自动重连，并恢复当前会话。回合在电脑上照常跑，手机被杀也不影响。
 - `shutdown` 时断开连接，之后不再回调。
@@ -1132,6 +1150,13 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 不认 `requestId`：手动重发前提示「可能会重复发送」（C 节）；
   - 401 不带 JSON 的 `code`：照样按状态码报 `LINK_UNPAIRED`；
   - 不给审批等级：`RemotePermission.level` 为 null，照常显示。
+- **要电脑端 ACP 适配器配合的**（主会话转给适配器的开发者；假 agent 都照做了）：
+  1. 握手结果的 `_meta` 声明 `dev.agentsoul/ext`，并给出 `dev.agentsoul/defaultCwd`；
+  2. 回放的每一片带 `_meta["dev.agentsoul/seq"]`，`session/load` 认 `_meta["dev.agentsoul/afterSeq"]`；
+  3. 手机发起的回合，回放用户消息时，至少第一个分片的 `_meta` 带回 `dev.agentsoul/requestId`；
+  4. **连接断了不等于用户答了 `cancelled`**：审批挂起，换新的 JSON-RPC id 发给重连上来的客户端，超时再按拒绝；回合和连接解耦，断线不清掉回合（传输 RFD 说断开时清理关联会话，照字面实现会把回合一起清掉）；
+  5. 401 时回 JSON `{"code": "PAIRING_REQUIRED"}`；没开端点回 404；
+  6. 以后做 Origin 校验时，放行不带 `Origin` 的原生客户端。
 - 只读：整体只读时 `remote*` 照常可用，只是不记地址；`remoteSetToken` 报 `ReadOnly`。
 - `linkUnpair` 同时清掉 `remoteSetToken` 存的凭证和记下的远程地址，并断开远程连接。
 
@@ -1142,7 +1167,8 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - 切换电脑端会话的模式（比如电脑端的 auto 档）：放宽策略和「总是允许」一样，只能在电脑上做。这一期 `RemoteConfig.mode` 只显示。
 - 发图片、显示图片内容。
 - 自家扩展方法（账本、ECHO、体检，`ACP-契约草案.md` §3.3），以及把 `onExt` 接到主动想起和情绪导演。
-- ACP v2（`session/resume` 加 `replayFrom`）：出来以后 `remoteLoad(afterSeq)` 改用它，对界面透明。
+- ACP v2 的 `replayFrom` 增量回放（`session/resume` 本身 v1 已经稳定，但不回放）：出来以后 `remoteLoad(afterSeq)` 改用它，对界面透明。
+- 电脑本机发起的回合「在不在跑」：v1 没有这类通知（v2 才有），这一期手机只能从 `onItem` 推测。以后电脑端扩展加 `_dev.agentsoul/turn_state`，引擎转成 `onSessionState(sessionId, running)`；第三方 agent 不显示。
 - 能力清单加 `remote-soul` 一项。
 
 ### 1.8 调试接口
@@ -1223,5 +1249,5 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 | 首启没做完 | `status().onboardingDone = false` | 先走首启 |
 | 远程灵魂断开 / 重连中 | `onConnection`、`remoteStatus().state` | 常驻显示状态和 `errorCode` 对应的说明；`Reconnecting` 显示倒计时。**不要**自动切回本机灵魂（§1.18 H） |
 | 远程回合结果不明 | `RemoteTurnEnd.unconfirmed = true` | 提示「已发出，结果不明，重连后看结果」，不自动重发。用户手动重发时用原来的 `requestId` |
-| 远程审批、提问 | `onPermission`、`onElicitation`、`onRequestWithdrawn` | 审批只给「允许一次」「拒绝」两个按钮，`canAllow = false` 时不显示允许；收到撤回就收起卡片 |
+| 远程审批、提问 | `onPermission`、`onElicitation`、`onRequestWithdrawn` | 审批只给「允许一次」「拒绝」两个按钮：`canAllow = false` 时不显示允许；`canReject = false` 时拒绝按钮写成「拒绝并停下这一轮」。url 提问先给用户看主机名和完整网址，同意后在系统浏览器里打开。收到撤回就收起卡片 |
 | 通知权限 | Android 13 起的 `POST_NOTIFICATIONS` | 第一次发消息时申请；用户拒了也照常能用 |
