@@ -34,11 +34,26 @@ mobile/ios/SoulCore/
 
 ## 测试
 
+测试要跑在 App host 里。原因：模拟器上没有 host App 的测试包拿不到 Keychain 权限，访问 Keychain 会报 `errSecMissingEntitlement`（-34018）。iOS CI 第一轮就是这样，20 条里有 6 条 Keychain 用例因此失败。
+
+托管测试 target 是 `SoulCoreHostedTests`，在 `mobile/ios/AgentSoul/project.yml` 里，由 App 那边维护：
+- 类型是 `bundle.unit-test`，宿主是 AgentSoul App；
+- 源码就是本包 `Tests/SoulCoreTests/` 下的两个文件，原样引用，没有另抄一份；
+- App 用 ad-hoc 签名（`-`），entitlements 里 `keychain-access-groups = $(AppIdentifierPrefix)dev.agentsoul.mobile`。KeychainCipher 的 `accessGroup` 默认是 nil，用的正是这个默认组。
+
 ```sh
 cargo xtask ios          # 先产出上面两样东西
-cd mobile/ios/SoulCore
-xcodebuild test -scheme SoulCore -destination 'platform=iOS Simulator,name=iPhone 15'
+cd mobile/ios/AgentSoul
+xcodegen generate
+# scheme AgentSoul 的 test 动作同时跑 SoulCoreHostedTests 和 AgentSoulUITests；只跑本包的用例时加 -only-testing
+xcodebuild test -project AgentSoul.xcodeproj -scheme AgentSoul \
+  -destination 'platform=iOS Simulator,name=iPhone 15' \
+  -only-testing:SoulCoreHostedTests
 ```
+
+- 在 Xcode 里跑：`xcodegen generate` 之后打开 `AgentSoul.xcodeproj`，选 scheme `AgentSoul` 和一个模拟器，在 Test 导航里单独跑 `SoulCoreHostedTests`。
+- 只编译、不测 Keychain 时，也可以在本包目录直接 `xcodebuild test -scheme SoulCore …`。这种方式没有 host App，Keychain 用例会报 -34018，其余用例照常能跑。
+- 测试包和 App 都链接了 SoulCore，进程里会有两份 Rust 静态库。只靠宿主那份不行：App 会剥掉自己没用到的符号，测试包就链接不上。为了避免两份同时跑起来，App 检测到自己是测试宿主（环境变量 `XCTestConfigurationFilePath`）时不开真引擎，所以真正工作的只有测试包那一份。
 
 - `FfiRoundTripTests` 对应安卓的 `FfiRoundTripTest`，覆盖以下内容：
   - FFI 版本 16、UniFFI 0.33.0；
@@ -49,7 +64,7 @@ xcodebuild test -scheme SoulCore -destination 'platform=iOS Simulator,name=iPhon
 - `PlatformTests` 不开引擎，单测 KeychainCipher、TurnStream 和 EngineEventsHub。
 - 全程不联网，不碰真 key。测试里的假 key 都带 `fake-EXAMPLE` 字样。
 - 每个用例用独立的临时数据根和独立的 Keychain service，收尾时删掉。
-- 已知风险：模拟器上没有 host App 的测试包，访问 Keychain 可能报 `errSecMissingEntitlement`（-34018）。KeychainCipher 会把这个状态码原样写进错误信息。真遇到了，就给测试 target 配一个 host App。
+- KeychainCipher 遇到 -34018 会把状态码原样写进错误信息（`CipherError.Failed`）。看到它，说明测试没跑在 host App 里。
 
 ## 给 App 用
 

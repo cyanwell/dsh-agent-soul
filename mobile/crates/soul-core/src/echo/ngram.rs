@@ -12,12 +12,17 @@
 //! - 帧里的图片从不进索引；正文里 200 字以上的 base64 串在分词前剔掉。
 //!
 //! 索引是衍生物：任何分片、meta.json 删掉都能逐字节重建（`authority::REBUILDERS`）。
+//!
+//! - 写入（增量更新、全量重建、删会话时摘索引）按数据根串行：心跳 S2、回合结束、删除会话可能同时来。
+//!   检索不拿锁：分片和 meta.json 都是原子替换，读到的总是某个完整版本。
+//! - 会话删掉（活动区和归档区都没有）以后，它的来源在下一次更新时摘掉、分片目录删掉；删除会话时也会立即摘
+//!   （[`forget_session`]）。检索时再按会话是否还在过滤一遍，两者之间的空档也搜不到已删的会话。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -81,6 +86,19 @@ pub struct UpdateReport {
     pub shards_written: u32,
     pub units_added: u64,
     pub recovered: Vec<String>,
+    /// 摘掉的已删会话来源和残留分片目录。
+    pub pruned: Vec<String>,
+}
+
+/// 每个数据根一把写锁（增量更新、全量重建、摘索引互斥）。
+static WRITE_LOCKS: LazyLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn write_lock(paths: &Paths) -> Arc<Mutex<()>> {
+    WRITE_LOCKS.lock().unwrap_or_else(|p| p.into_inner()).entry(index_root(paths)).or_default().clone()
+}
+
+fn hold(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,11 +467,68 @@ fn rebuild_shard(paths: &Paths, sessions: &SessionStore, source: &str, s: &Shard
     atomic_write(&p, &encode_units(&units))
 }
 
+/// 会话还在不在（活动区或归档区）。
+fn session_alive(paths: &Paths, sid: &str) -> bool {
+    SessionStore::new(paths.clone()).exists(sid) || SessionStore::archive(paths.clone()).exists(sid)
+}
+
+/// 摘掉已删会话的来源（先改 meta 这个提交点，再删分片目录），再删掉 meta 没登记的残留分片目录
+/// （删除或提交做到一半被杀留下的；没提交的分片会照游标重放，删了也不丢东西）。
+fn prune_gone(paths: &Paths, meta: &mut Meta, report: &mut UpdateReport) -> io::Result<()> {
+    let gone: Vec<String> =
+        meta.sources.keys().filter(|k| k.strip_prefix("session-").is_some_and(|sid| !session_alive(paths, sid))).cloned().collect();
+    if !gone.is_empty() {
+        for k in &gone {
+            meta.sources.remove(k);
+        }
+        save_meta(paths, meta)?;
+    }
+    let ngram_dir = index_root(paths).join("ngram");
+    if let Ok(rd) = fs::read_dir(&ngram_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() && !meta.sources.contains_key(&name) {
+                fs::remove_dir_all(e.path())?;
+                report.pruned.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 删除会话后立即摘掉它的索引（不等下一次更新）。没有这个来源也算成功；返回是否摘掉了东西。
+pub fn forget_session(paths: &Paths, sid: &str) -> io::Result<bool> {
+    if !crate::session::frame::is_session_id(sid) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("会话 id 不合法：{sid}")));
+    }
+    let lock = write_lock(paths);
+    let _g = hold(&lock);
+    let key = format!("session-{sid}");
+    let mut meta = load_meta(paths);
+    let had = meta.sources.remove(&key).is_some();
+    if had {
+        save_meta(paths, &meta)?;
+    }
+    let dir = index_root(paths).join("ngram").join(&key);
+    let had_dir = dir.exists();
+    if had_dir {
+        fs::remove_dir_all(&dir)?;
+    }
+    Ok(had || had_dir)
+}
+
 /// 增量更新全部来源（心跳 S2、回合结束）。幂等：没有新东西就什么都不写。
 pub fn update(paths: &Paths, sessions: &SessionStore) -> io::Result<UpdateReport> {
+    let lock = write_lock(paths);
+    let _g = hold(&lock);
+    update_locked(paths, sessions)
+}
+
+fn update_locked(paths: &Paths, sessions: &SessionStore) -> io::Result<UpdateReport> {
     let mut report = UpdateReport::default();
     let mut meta = load_meta(paths);
     settle_receipts(paths, &meta, &mut report)?;
+    prune_gone(paths, &mut meta, &mut report)?;
     verify_shards(paths, sessions, &meta, &mut report)?;
     let mut sids: Vec<String> = sessions.list()?.into_iter().map(|m| m.id).collect();
     sids.sort();
@@ -493,11 +568,13 @@ pub fn update(paths: &Paths, sessions: &SessionStore) -> io::Result<UpdateReport
 
 /// 删掉整个索引，从头建（结果与增量逐字节一致）。
 pub fn rebuild_all(paths: &Paths, sessions: &SessionStore) -> io::Result<UpdateReport> {
+    let lock = write_lock(paths);
+    let _g = hold(&lock);
     let root = index_root(paths);
     if root.exists() {
         fs::remove_dir_all(&root)?;
     }
-    update(paths, sessions)
+    update_locked(paths, sessions)
 }
 
 /// `authority::REBUILDERS` 用：重建 `hub/index/` 下的一个衍生文件。
@@ -506,37 +583,162 @@ pub fn rebuild_path(paths: &Paths, rel: &str) -> io::Result<()> {
     if rel == "hub/index/meta.json" {
         rebuild_all(paths, &sessions).map(|_| ())
     } else {
-        let meta = load_meta(paths);
+        let lock = write_lock(paths);
+        let _g = hold(&lock);
+        let mut meta = load_meta(paths);
         let mut r = UpdateReport::default();
+        prune_gone(paths, &mut meta, &mut r)?;
         verify_shards(paths, &sessions, &meta, &mut r)
     }
 }
 
-/// 检索：合并全部分片的结果。
+/// 检索面：会话帧、账本、书房。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Sessions,
+    Ledger,
+    Docs,
+}
+
+impl Surface {
+    /// 来源名属于哪个面（`session-<sid>` / `ledger` / `soul-docs`）。
+    pub fn of_source(source: &str) -> Option<Self> {
+        if source.starts_with("session-") {
+            Some(Self::Sessions)
+        } else if source == LEDGER_SOURCE {
+            Some(Self::Ledger)
+        } else if source == DOCS_SOURCE {
+            Some(Self::Docs)
+        } else {
+            None
+        }
+    }
+}
+
+/// 多个词怎么算命中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMode {
+    /// 仓库原口径：整串命中记 1 分，否则按命中词的比例，低于 0.34 不要。
+    #[default]
+    Any,
+    /// 整串命中，或者每个词都命中（只沾边的不要）。
+    All,
+}
+
+/// [`search_opts`] 的选项。默认值等于 [`search`]：全部来源、Any、不扫尾帧。
+#[derive(Debug, Clone, Default)]
+pub struct SearchOpts<'a> {
+    pub mode: SearchMode,
+    /// 只搜这些面；空表示全部。给了 `session` 时只搜那一个会话。
+    pub surfaces: &'a [Surface],
+    pub session: Option<&'a str>,
+    /// 只要这些帧类型或账本类型（单元的 `k`，如 `user`、`assistant`、`fact`）；`None` 表示全部。
+    pub kinds: Option<&'a [&'a str]>,
+    /// 毫秒时间戳，闭区间。没有时间的单元（书房）不受时间过滤。
+    pub since_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+    /// 最多返回几条（至少 1）。
+    pub limit: usize,
+    /// 也扫每个活动会话游标之后、还没进索引的帧（只读，不写索引）。刚说过的话也能搜到。
+    pub fresh: bool,
+}
+
+/// `fresh` 时每个会话最多扫多少条游标之后的帧（取最新的）。
+pub const FRESH_TAIL_MAX: usize = 2000;
+
+fn score_unit(u: &Unit, needle: &str, terms: &[String], mode: SearchMode) -> Option<f64> {
+    if u.x.to_lowercase().contains(needle) {
+        return Some(1.0);
+    }
+    let hit = terms.iter().filter(|t| u.g.binary_search(t).is_ok()).count();
+    let score = hit as f64 / terms.len() as f64;
+    match mode {
+        SearchMode::Any => (score >= MIN_SCORE).then_some(score),
+        SearchMode::All => (hit == terms.len()).then_some(score),
+    }
+}
+
+fn unit_wanted(u: &Unit, opts: &SearchOpts) -> bool {
+    if opts.kinds.is_some_and(|ks| !ks.contains(&u.k.as_str())) {
+        return false;
+    }
+    if u.t > 0 && (opts.since_ms.is_some_and(|s| u.t < s) || opts.until_ms.is_some_and(|e| u.t > e)) {
+        return false;
+    }
+    true
+}
+
+/// 检索：合并全部分片的结果（仓库口径，见模块文档）。已删会话的来源一律跳过。
 pub fn search(paths: &Paths, query: &str, limit: usize) -> io::Result<Vec<Hit>> {
+    search_opts(paths, query, &SearchOpts { limit, ..Default::default() })
+}
+
+/// 带选项的检索：按面、会话、类型、时间过滤，Any / All 两种模式，可选扫没进索引的尾帧。
+/// 排序同 [`search`]：分数降序、时间升序、门牌升序。
+pub fn search_opts(paths: &Paths, query: &str, opts: &SearchOpts) -> io::Result<Vec<Hit>> {
     let terms = tokenize(query);
     if terms.is_empty() {
         return Ok(vec![]);
     }
     let needle = query.to_lowercase();
     let meta = load_meta(paths);
+    let only_source = opts.session.map(|s| format!("session-{s}"));
+    let surface_on = |s: Surface| only_source.is_none() && (opts.surfaces.is_empty() || opts.surfaces.contains(&s));
+    let mut alive: BTreeMap<String, bool> = BTreeMap::new();
     let mut hits = Vec::new();
     for (source, sm) in &meta.sources {
+        let wanted = match &only_source {
+            Some(o) => source == o,
+            None => Surface::of_source(source).is_some_and(surface_on),
+        };
+        if !wanted {
+            continue;
+        }
+        if let Some(sid) = source.strip_prefix("session-")
+            && !*alive.entry(sid.to_string()).or_insert_with(|| session_alive(paths, sid))
+        {
+            continue;
+        }
         for s in &sm.shards {
             for u in read_units(&shard_path(paths, source, &s.name)).unwrap_or_default() {
-                let score = if u.x.to_lowercase().contains(&needle) {
-                    1.0
-                } else {
-                    terms.iter().filter(|t| u.g.binary_search(t).is_ok()).count() as f64 / terms.len() as f64
-                };
-                if score >= MIN_SCORE {
+                if !unit_wanted(&u, opts) {
+                    continue;
+                }
+                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
+                    hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
+                }
+            }
+        }
+    }
+    if opts.fresh && (only_source.is_some() || surface_on(Surface::Sessions)) {
+        let sessions = SessionStore::new(paths.clone());
+        let sids: Vec<String> = match opts.session {
+            Some(s) => vec![s.to_string()],
+            None => sessions.list()?.into_iter().map(|m| m.id).collect(),
+        };
+        for sid in sids {
+            // 归档区的会话不会再长新帧，索引里已经齐了
+            if !sessions.exists(&sid) {
+                continue;
+            }
+            let source = format!("session-{sid}");
+            let cursor = meta.sources.get(&source).map(|m| m.cursor).unwrap_or(0);
+            let idx = sessions.index(&sid)?;
+            let tail: Vec<&crate::session::IndexLine> = idx.iter().filter(|l| l.seq >= cursor).collect();
+            for l in &tail[tail.len().saturating_sub(FRESH_TAIL_MAX)..] {
+                let Ok(f) = sessions.read_lite_at(&sid, l) else { continue };
+                let Some(u) = session_unit(&sid, &f) else { continue };
+                if !unit_wanted(&u, opts) {
+                    continue;
+                }
+                if let Some(score) = score_unit(&u, &needle, &terms, opts.mode) {
                     hits.push(Hit { ptr: u.p, t: u.t, kind: u.k, text: u.x, score, source: source.clone() });
                 }
             }
         }
     }
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then(a.t.cmp(&b.t)).then(a.ptr.cmp(&b.ptr)));
-    hits.truncate(limit.max(1));
+    hits.truncate(opts.limit.max(1));
     Ok(hits)
 }
 
@@ -585,10 +787,10 @@ mod tests {
         W { sessions: SessionStore::new(paths.clone()), paths, ledger, _d: d }
     }
 
-    fn say(w: &W, sid: &str, kind: FrameType, text: &str) {
+    fn say(w: &W, sid: &str, kind: FrameType, text: &str) -> u64 {
         let mut m = Map::new();
         m.insert("text".into(), json!(text));
-        w.sessions.append(sid, kind, m).unwrap();
+        w.sessions.append(sid, kind, m).unwrap().seq
     }
 
     fn fact(w: &mut W, text: &str) {
@@ -697,6 +899,89 @@ mod tests {
             assert!(back.contains("传输") || back.contains("拆分"), "{}：{back}", h.ptr);
         }
         assert!(search(&w.paths, "今天下雨", 5).unwrap()[0].score == 1.0, "整串命中记 1 分");
+    }
+
+    /// 删除会话以后，它的正文在索引里一个字都不留：检索搜不到，来源从 meta 摘掉，分片目录删掉。
+    /// 没经 delete_session 就没了的会话（删到一半被杀），检索也会跳过，下一次更新时摘掉；没登记的残留分片目录也删掉。
+    #[test]
+    fn deleted_sessions_leave_nothing_in_the_index() {
+        let w = w();
+        let keep = w.sessions.create(None).unwrap().id;
+        let gone = w.sessions.create(None).unwrap().id;
+        say(&w, &keep, FrameType::User, "留下来的话：向日葵");
+        say(&w, &gone, FrameType::User, "要删掉的秘密：紫罗兰");
+        update(&w.paths, &w.sessions).unwrap();
+        assert_eq!(search(&w.paths, "紫罗兰", 5).unwrap().len(), 1);
+
+        crate::session::store::delete_session(&w.sessions, &gone).unwrap();
+        assert!(search(&w.paths, "紫罗兰", 5).unwrap().is_empty(), "删掉的会话还能搜到");
+        assert!(!load_meta(&w.paths).sources.contains_key(&format!("session-{gone}")));
+        assert!(!index_root(&w.paths).join("ngram").join(format!("session-{gone}")).exists());
+        assert_eq!(search(&w.paths, "向日葵", 5).unwrap().len(), 1, "别的会话不受影响");
+        let files = crate::authority::list_files(&index_root(&w.paths)).unwrap();
+        for f in &files {
+            let text = fs::read_to_string(index_root(&w.paths).join(f)).unwrap_or_default();
+            assert!(!text.contains("紫罗兰"), "{f} 里还有删掉的正文");
+        }
+
+        // 绕过 delete_session 直接没了的会话：检索先过滤掉，更新时再摘
+        let crash = w.sessions.create(None).unwrap().id;
+        say(&w, &crash, FrameType::User, "断电那次的话：郁金香");
+        update(&w.paths, &w.sessions).unwrap();
+        fs::remove_dir_all(w.sessions.dir(&crash).unwrap()).unwrap();
+        assert!(search(&w.paths, "郁金香", 5).unwrap().is_empty());
+        let stray = index_root(&w.paths).join("ngram").join("session-s_00000000000000ab");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join("000000.idx"), "残留").unwrap();
+        let r = update(&w.paths, &w.sessions).unwrap();
+        assert!(!load_meta(&w.paths).sources.contains_key(&format!("session-{crash}")));
+        assert!(r.pruned.contains(&format!("session-{crash}")) && r.pruned.iter().any(|p| p == "session-s_00000000000000ab"), "{r:?}");
+        assert!(!stray.exists());
+        // 摘过以后和全量重建一致
+        let after = snapshot(&w.paths);
+        rebuild_all(&w.paths, &w.sessions).unwrap();
+        assert_eq!(snapshot(&w.paths), after);
+        assert!(forget_session(&w.paths, "../x").is_err(), "会话 id 要校验");
+    }
+
+    #[test]
+    fn search_opts_filters_modes_and_fresh_tail() {
+        let mut w = w();
+        let a = w.sessions.create(None).unwrap().id;
+        let b = w.sessions.create(None).unwrap().id;
+        say(&w, &a, FrameType::User, "传输层的事");
+        say(&w, &a, FrameType::Assistant, "传输层拆分按两步走");
+        say(&w, &b, FrameType::User, "缓存拆分");
+        fact(&mut w, "传输层拆分定了");
+        update(&w.paths, &w.sessions).unwrap();
+        let ptrs = |hits: Vec<Hit>| hits.into_iter().map(|h| h.ptr).collect::<Vec<_>>();
+
+        // Any 会带上只沾边的；All 只要每个词都中的
+        let any = search_opts(&w.paths, "传输层 拆分", &SearchOpts { limit: 50, ..Default::default() }).unwrap();
+        let all = search_opts(&w.paths, "传输层 拆分", &SearchOpts { mode: SearchMode::All, limit: 50, ..Default::default() }).unwrap();
+        assert!(any.len() > all.len(), "{any:?} / {all:?}");
+        assert!(all.iter().all(|h| h.text.contains("传输") && h.text.contains("拆分")), "{all:?}");
+        // 面、会话、类型
+        let ledger_only = search_opts(&w.paths, "传输层", &SearchOpts { surfaces: &[Surface::Ledger], limit: 50, ..Default::default() }).unwrap();
+        assert!(!ledger_only.is_empty() && ledger_only.iter().all(|h| h.source == LEDGER_SOURCE));
+        let in_b = ptrs(search_opts(&w.paths, "拆分", &SearchOpts { session: Some(&b), limit: 50, ..Default::default() }).unwrap());
+        assert_eq!(in_b, [format!("v4log:{b}#seq=1")]);
+        let assistant = search_opts(&w.paths, "传输层", &SearchOpts { kinds: Some(&["assistant"]), limit: 50, ..Default::default() }).unwrap();
+        assert!(!assistant.is_empty() && assistant.iter().all(|h| h.kind == "assistant"));
+        // 时间：都在「以后」之前，什么都没有；书房不受时间过滤
+        let future = search_opts(&w.paths, "传输层", &SearchOpts { since_ms: Some(u64::MAX), limit: 50, ..Default::default() }).unwrap();
+        assert!(future.iter().all(|h| h.source == DOCS_SOURCE), "{future:?}");
+
+        // 还没进索引的尾帧：fresh 才看得到
+        let new_seq = say(&w, &a, FrameType::User, "刚刚说的话：雏菊");
+        assert!(search_opts(&w.paths, "雏菊", &SearchOpts { limit: 5, ..Default::default() }).unwrap().is_empty());
+        let fresh = ptrs(search_opts(&w.paths, "雏菊", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap());
+        assert_eq!(fresh, [format!("v4log:{a}#seq={new_seq}")]);
+        let fresh_b = search_opts(&w.paths, "雏菊", &SearchOpts { session: Some(&b), limit: 5, fresh: true, ..Default::default() }).unwrap();
+        assert!(fresh_b.is_empty(), "只扫指定的会话");
+        // 进了索引以后不重复
+        update(&w.paths, &w.sessions).unwrap();
+        assert_eq!(search_opts(&w.paths, "雏菊", &SearchOpts { limit: 5, fresh: true, ..Default::default() }).unwrap().len(), 1);
     }
 
     /// 两阶段回执：在每一步被杀，重启后都恢复到和没被杀一样的结果（§6.1）。
