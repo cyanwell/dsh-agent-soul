@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { activate, meta } from '../index.mjs';
 import { createAcpTurnAdapter } from '../lib/acp-turn-adapter.mjs';
 import { normalizeBackendProfile } from '../lib/acp-profiles.mjs';
+import { matchPermissionOption } from '../lib/acp-translator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -233,4 +234,54 @@ test('HPA lifecycle: capabilities match registrations, custom backend mounts, di
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Security: matchPermissionOption never escalates one-shot approval to allow_always and prioritizes deny', () => {
+  const alwaysFirstOpts = [
+    { optionId: 'allow_always', kind: 'allow_always', name: '总是允许' },
+    { optionId: 'allow_once', kind: 'allow_once', name: '允许一次' },
+    { optionId: 'reject_always', kind: 'reject_always', name: '总是拒绝' },
+    { optionId: 'reject_once', kind: 'reject_once', name: '拒绝一次' },
+  ];
+
+  // 核心回归：allow_always 排在最前时，随口回复「是 / 允许 / yes / ok」只能命中 allow_once
+  for (const ans of ['是', '允许', '同意', 'yes', 'ok', 'allow', '允许一次']) {
+    const picked = matchPermissionOption(alwaysFirstOpts, ans);
+    assert.equal(picked?.optionId, 'allow_once', `answer "${ans}" must pick allow_once, not allow_always`);
+  }
+
+  // 仅当用户显式表达「总是/始终/always」或精确点击按钮时，才允许命中 allow_always
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '总是允许')?.optionId, 'allow_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, 'always allow')?.optionId, 'allow_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '本会话允许')?.optionId, 'allow_always');
+
+  // 拒绝永远优先于 always：回「总是拒绝 / always deny」绝不误命中 allow_always
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '总是拒绝')?.optionId, 'reject_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, 'always deny')?.optionId, 'reject_always');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '否')?.optionId, 'reject_once');
+  assert.equal(matchPermissionOption(alwaysFirstOpts, '拒绝')?.optionId, 'reject_once');
+
+  // 若后端只提供 allow_always 而无 allow_once，随口回复「是」必须返回 null（取消），绝不静默放大
+  const onlyAlwaysOpts = [
+    { optionId: 'allow_always', kind: 'allow_always', name: 'Always Allow' },
+    { optionId: 'reject_once', kind: 'reject_once', name: 'Deny' },
+  ];
+  assert.equal(matchPermissionOption(onlyAlwaysOpts, '是'), null);
+  assert.equal(matchPermissionOption(onlyAlwaysOpts, 'yes'), null);
+  assert.equal(matchPermissionOption(onlyAlwaysOpts, 'Always Allow')?.optionId, 'allow_always');
+
+  // 即使 kind 仅写 allow、但 name 含 Always，普通「是」也不得命中它
+  const sneakyNameOpts = [
+    { optionId: 'opt_1', kind: 'allow', name: 'Always allow this tool' },
+    { optionId: 'opt_2', kind: 'allow', name: 'Allow' },
+  ];
+  assert.equal(matchPermissionOption(sneakyNameOpts, '是')?.optionId, 'opt_2');
+
+  // 通用双按钮（Allow / Deny，不含 always）仍可正常匹配
+  const simpleOpts = [
+    { optionId: 'allow', kind: 'allow', name: 'Allow' },
+    { optionId: 'deny', kind: 'deny', name: 'Deny' },
+  ];
+  assert.equal(matchPermissionOption(simpleOpts, '是')?.optionId, 'allow');
+  assert.equal(matchPermissionOption(simpleOpts, '否')?.optionId, 'deny');
 });

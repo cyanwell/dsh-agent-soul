@@ -112,22 +112,63 @@ export function matchPermissionOption(options, answerText) {
   if (!list.length) return null;
   const raw = String(answerText || '').trim();
   const low = raw.toLowerCase();
+  if (!low) return null;
+
+  // 1) 精确匹配按钮标签或 optionId（用户显式点击按钮，含显式选择「总是允许」）
   const exact = list.find((o) =>
-    String(o.name || '').trim().toLowerCase() === low || String(o.optionId || '').trim().toLowerCase() === low
+    String(o?.name || '').trim().toLowerCase() === low
+    || String(o?.optionId || '').trim().toLowerCase() === low
   );
   if (exact) return exact;
-  if (/always|始终|总是|本会话/.test(low)) {
-    const a = list.find((o) => /allow_always|always/i.test(String(o.kind || o.optionId || '')));
-    if (a) return a;
+
+  const optTag = (o) => String(o?.kind || o?.optionId || '').trim().toLowerCase();
+  const optName = (o) => String(o?.name || '').trim().toLowerCase();
+  const isAlwaysOpt = (o) =>
+    /(?:^|[_-])always(?:$|[_-])|allow_always|reject_always|always_allow|always_reject/.test(optTag(o))
+    || /(?:^|[\s_-])always(?:$|[\s_-])|总是|始终|永久/.test(optName(o));
+  const isRejectOpt = (o) => /reject|deny/.test(optTag(o));
+  const isAllowOpt = (o) => /allow/.test(optTag(o)) && !isRejectOpt(o);
+  const isOnceOpt = (o) => /(?:^|[_-])once(?:$|[_-])|allow_once|reject_once/.test(optTag(o));
+
+  const wantsAlways = /always|始终|总是|本会话|永久/.test(low);
+  const wantsDeny = /^(否|拒绝|取消|不同意|不许|no|n|deny|reject|cancel)\b/i.test(low)
+    || /^(否|拒绝|取消|不同意|不许)/.test(low)
+    || /(拒绝|否决|不批准|不放行|不同意|deny|reject)/.test(low);
+  const wantsAllow = !wantsDeny
+    && (/^(是|允许|同意|放行|批准|好|yes|y|ok|allow|approve)\b/i.test(low)
+      || /^(是|允许|同意|放行|批准)/.test(low)
+      || (wantsAlways && /(允许|同意|放行|allow|approve)/.test(low)));
+
+  // 2) 拒绝优先于允许：防止「总是拒绝 / always deny」误命中 allow_always
+  if (wantsDeny) {
+    if (wantsAlways) {
+      return list.find((o) => isRejectOpt(o) && isAlwaysOpt(o))
+        || list.find((o) => isRejectOpt(o))
+        || null;
+    }
+    return list.find((o) => isRejectOpt(o) && isOnceOpt(o))
+      || list.find((o) => isRejectOpt(o) && !isAlwaysOpt(o))
+      || list.find((o) => isRejectOpt(o))
+      || null;
   }
-  if (/^(是|允许|同意|放行|yes|ok|allow)/i.test(low)) {
-    const a = list.find((o) => /allow_once|allow/i.test(String(o.kind || o.optionId || '')));
-    if (a) return a;
+
+  // 3) 仅在明确表达「总是 / 始终 / 本会话 / always」时允许命中 allow_always；
+  //    否则可安全降级到 allow_once（只收缩，不放大）
+  if (wantsAllow && wantsAlways) {
+    return list.find((o) => isAllowOpt(o) && isAlwaysOpt(o))
+      || list.find((o) => isAllowOpt(o) && isOnceOpt(o))
+      || list.find((o) => isAllowOpt(o) && !isAlwaysOpt(o))
+      || null;
   }
-  if (/^(否|拒绝|取消|no|deny|reject)/i.test(low)) {
-    const d = list.find((o) => /reject|deny/i.test(String(o.kind || o.optionId || '')));
-    if (d) return d;
+
+  // 4) 普通「是 / 允许 / yes / ok / allow」严守最小权限：
+  //    优先 allow_once，其次不含 always 的普通 allow，绝不回落到 allow_always
+  if (wantsAllow) {
+    return list.find((o) => isAllowOpt(o) && isOnceOpt(o))
+      || list.find((o) => isAllowOpt(o) && !isAlwaysOpt(o))
+      || null;
   }
+
   return null;
 }
 
