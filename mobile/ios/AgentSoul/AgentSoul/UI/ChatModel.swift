@@ -390,7 +390,8 @@ final class ChatModel: ObservableObject {
         guardedTurnId = nil
         background.begin()
         following = Following(token: token, sessionId: sid)
-        let task = Task { [weak self] in
+        // 显式标 Task<Void, Never>：闭包末尾是可选链调用，不标会推断成 Task<()?, Never>
+        let task = Task<Void, Never> { [weak self] in
             await self?.runFollow(token: token, sessionId: sid, opening: opening)
         }
         if following?.token == token {
