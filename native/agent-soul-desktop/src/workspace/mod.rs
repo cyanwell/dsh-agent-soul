@@ -5773,6 +5773,7 @@ pub(crate) fn resolve_effective_context_vitals(
             },
             level: "ok".to_string(),
             error: None,
+            ..Default::default()
         }
     } else {
         return None;
@@ -5859,6 +5860,7 @@ mod context_vitals_sync_tests {
             },
             level: "ok".to_string(),
             error: None,
+            ..Default::default()
         }
     }
 

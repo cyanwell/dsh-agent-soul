@@ -302,6 +302,9 @@ pub enum ApiEvent {
         tier: String,
         result: Result<RerankerActionResponse, String>,
     },
+    EchoV3ObservatorySnapshot(Result<serde_json::Value, String>),
+    EchoV3Recall(Result<serde_json::Value, String>),
+    EchoV3Action(Result<serde_json::Value, String>),
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -5208,6 +5211,94 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeDeleted { id, result: res });
+        });
+    }
+
+    // ── 16. v3.0 ECHO 统一神经总线观测台与 Darwin 实验室 (/api/echo/kernel/*, /api/echo/darwin/*) ──
+
+    pub fn fetch_echo_v3_observatory(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let st = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/status", None, Duration::from_secs(6)).await;
+            let tr = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/traces?limit=20", None, Duration::from_secs(6)).await;
+            let fit = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/fitness?limit=30", None, Duration::from_secs(6)).await;
+            let dar = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/darwin/status", None, Duration::from_secs(6)).await;
+            let bundle = match (st, tr, fit, dar) {
+                (Ok(s), t, f, d) => Ok(json!({
+                    "status": s,
+                    "traces": t.unwrap_or_else(|_| json!({ "traces": [] })),
+                    "fitness": f.unwrap_or_else(|_| json!({ "l0Reflex": [], "l2Dormant": [] })),
+                    "darwin": d.unwrap_or_else(|_| json!({ "generation": 0 })),
+                })),
+                (Err(e), _, _, _) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::EchoV3ObservatorySnapshot(bundle));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn run_echo_v3_recall(&self, query: String, stage: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "query": query,
+                "stage": stage,
+                "limit": 5,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/kernel/recall",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Recall(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v3_fitness_action(&self, id: String, action: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "id": id, "action": action }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/kernel/fitness/action",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v3_darwin_action(&self, endpoint: &'static str, payload: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                endpoint,
+                Some(body),
+                Duration::from_secs(45),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
         });
     }
 

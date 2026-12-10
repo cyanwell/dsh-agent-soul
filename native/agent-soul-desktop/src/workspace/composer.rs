@@ -796,8 +796,29 @@ fn render_context_vitals_strip(
     };
     let pulse = crate::ui_motion::motion_pulse(elapsed as f64, pulse_speed as f64);
 
+    let ws = vitals.working_set.as_ref();
+    let cache_hit = ws
+        .and_then(|w| w.cache_shield.hit_ratio)
+        .or(vitals.cache_hit_ratio);
+    let ptr_saved_tokens = ws.map(|w| w.pointers.saved_tokens).unwrap_or(0);
+    let step_masked_cnt = ws.map(|w| w.pointers.step_masked_count).unwrap_or(0);
+
+    let vm_extra = if let Some(w) = ws {
+        format!(
+            "\n换气 v3 虚拟内存: 前缀锁定 {} / 热工作集 {} / 温指针 {}\n无损指针已省: {} tok (步级遮蔽 {} 步) · 冷库已换出 {} 页",
+            w.layers.prefix_locked_tokens,
+            w.layers.hot_working_tokens,
+            w.layers.warm_pointer_tokens,
+            w.pointers.saved_tokens,
+            w.pointers.step_masked_count,
+            vitals.paged_out_count,
+        )
+    } else {
+        String::new()
+    };
+
     let tooltip = format!(
-        "会话肺活量 · {level_zh} ({pct}%)\n估算 Token: {} / 有效窗口 {} ({})\n上下文帧数: {} / {}\n自动压缩触发线: {:.0}%  (warn {:.0}% / alert {:.0}% / emergency {:.0}%)",
+        "会话肺活量 · {level_zh} ({pct}%)\n估算 Token: {} / 有效窗口 {} ({})\n上下文帧数: {} / {}\n自动压缩触发线: {:.0}%  (warn {:.0}% / alert {:.0}% / emergency {:.0}%){vm_extra}",
         vitals.estimated_tokens,
         vitals.window_tokens,
         if vitals.context_window_source.trim().is_empty() {
@@ -816,27 +837,58 @@ fn render_context_vitals_strip(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
 
-        let right_reserve = 128.0_f32;
-        let bar_w = (ui.available_width() - right_reserve).max(80.0);
+        let mut right_reserve = 128.0_f32;
+        if cache_hit.is_some() {
+            right_reserve += 76.0;
+        }
+        if ptr_saved_tokens > 0 || step_masked_cnt > 0 {
+            right_reserve += 86.0;
+        }
+        let bar_w = (ui.available_width() - right_reserve).max(72.0);
         let (bar_rect, bar_resp) = ui.allocate_exact_size(vec2(bar_w, 12.0), Sense::hover());
         if ui.is_rect_visible(bar_rect) {
             let p = ui.painter();
             let cy = bar_rect.center().y;
             let track_rect = Rect::from_min_max(
-                pos2(bar_rect.left(), cy - 1.75),
-                pos2(bar_rect.right(), cy + 1.75),
+                pos2(bar_rect.left(), cy - 2.25),
+                pos2(bar_rect.right(), cy + 2.25),
             );
             let cr = CornerRadius::same(2);
             p.rect_filled(track_rect, cr, palette::with_alpha(tp.surface_3, 210));
 
-            let fill_w = (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
-            if fill_w > 0.5 {
-                let fill_rect = Rect::from_min_max(
-                    track_rect.min,
-                    pos2(track_rect.left() + fill_w, track_rect.max.y),
-                );
-                let fill_alpha = (205.0 + 45.0 * pulse).round() as u8;
-                p.rect_filled(fill_rect, cr, palette::with_alpha(bar_col, fill_alpha));
+            let fill_alpha = (205.0 + 45.0 * pulse).round() as u8;
+            if let Some(w) = ws {
+                // v3.0 三段色虚拟内存绘制：前缀 Cache 锁定(青蓝) + 热工作集(状态主色) + 温指针骨架(紫)
+                let p_r = (w.layers.prefix_ratio as f32).clamp(0.0, 1.0);
+                let h_r = (w.layers.hot_ratio as f32).clamp(0.0, (1.0 - p_r).max(0.0));
+                let w_r = (w.layers.warm_ratio as f32).clamp(0.0, (1.0 - p_r - h_r).max(0.0));
+                let mut cur_x = track_rect.left();
+                let pw = track_rect.width() * p_r;
+                if pw > 0.8 {
+                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + pw, track_rect.max.y));
+                    p.rect_filled(r, cr, palette::with_alpha(tp.semantic_info, 225));
+                    cur_x += pw;
+                }
+                let hw = track_rect.width() * h_r;
+                if hw > 0.8 {
+                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + hw, track_rect.max.y));
+                    p.rect_filled(r, CornerRadius::ZERO, palette::with_alpha(bar_col, fill_alpha));
+                    cur_x += hw;
+                }
+                let ww = track_rect.width() * w_r;
+                if ww > 0.8 {
+                    let r = Rect::from_min_max(pos2(cur_x, track_rect.min.y), pos2(cur_x + ww, track_rect.max.y));
+                    p.rect_filled(r, cr, palette::with_alpha(tp.accent_secondary, 220));
+                }
+            } else {
+                let fill_w = (track_rect.width() * ratio).max(if ratio > 0.002 { 3.0 } else { 0.0 });
+                if fill_w > 0.5 {
+                    let fill_rect = Rect::from_min_max(
+                        track_rect.min,
+                        pos2(track_rect.left() + fill_w, track_rect.max.y),
+                    );
+                    p.rect_filled(fill_rect, cr, palette::with_alpha(bar_col, fill_alpha));
+                }
             }
 
             // 自动压缩触发线微刻痕
@@ -867,7 +919,32 @@ fn render_context_vitals_strip(
                 type_scale::MICRO,
                 bar_col,
             ))
-            .on_hover_text(tooltip);
+            .on_hover_text(tooltip.clone());
+            if ptr_saved_tokens > 0 || step_masked_cnt > 0 {
+                let saved_k = (ptr_saved_tokens as f64) / 1000.0;
+                ui.label(mono_meta(
+                    format!("省 {saved_k:.1}K"),
+                    type_scale::MICRO,
+                    tp.accent_secondary,
+                ))
+                .on_hover_text(tooltip.clone());
+            }
+            if let Some(hit) = cache_hit {
+                let hit_pct = (hit * 100.0).round().clamp(0.0, 100.0) as u32;
+                let shield_col = if hit >= 0.80 {
+                    tp.semantic_ok
+                } else if hit >= 0.55 {
+                    tp.semantic_warn
+                } else {
+                    tp.semantic_err
+                };
+                ui.label(mono_meta(
+                    format!("Cache {hit_pct}%"),
+                    type_scale::MICRO,
+                    shield_col,
+                ))
+                .on_hover_text("Prompt KV Cache 前缀命中护盾");
+            }
         });
     });
 }

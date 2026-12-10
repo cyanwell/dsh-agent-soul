@@ -670,11 +670,13 @@
   .lung-nums strong { color: var(--text-primary); font-weight: 600; }
   .lung-track {
     position: relative;
-    height: 7px;
+    height: 8px;
     border-radius: 999px;
     background: var(--bg-input, rgba(148, 179, 255, 0.12));
     border: 1px solid var(--border-subtle);
     overflow: visible;
+    display: flex;
+    align-items: stretch;
   }
   .lung-fill {
     height: 100%;
@@ -683,6 +685,40 @@
     transition: width .35s var(--ease-out, cubic-bezier(.16,1,.3,1)), background .25s ease;
     background: linear-gradient(90deg, #3DD9B3, #60A5FA);
   }
+  .lung-seg {
+    height: 100%;
+    transition: width .32s var(--ease-out, cubic-bezier(.16,1,.3,1));
+  }
+  .lung-seg-prefix {
+    background: linear-gradient(90deg, #38BDF8, #60A5FA);
+    border-radius: 999px 0 0 999px;
+  }
+  .lung-seg-hot {
+    background: linear-gradient(90deg, var(--status-ok, #3DD9B3), #34D399);
+  }
+  .lung-strip.lv-warn .lung-seg-hot { background: linear-gradient(90deg, #F5B841, #FBBF24); }
+  .lung-strip.lv-alert .lung-seg-hot { background: linear-gradient(90deg, #F59E0B, #F97316); }
+  .lung-strip.lv-emergency .lung-seg-hot { background: linear-gradient(90deg, #F97316, var(--status-bad, #EF4444)); }
+  .lung-seg-warm {
+    background: linear-gradient(90deg, #A78BFA, #C084FC);
+    border-radius: 0 999px 999px 0;
+  }
+  .lung-vm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+    color: var(--text-secondary);
+  }
+  .lung-vm-pill.shield-strong { color: var(--status-ok, #3DD9B3); border-color: color-mix(in srgb, var(--status-ok, #3DD9B3) 42%, transparent); }
+  .lung-vm-pill.shield-fair { color: var(--status-warn, #F5B841); border-color: color-mix(in srgb, var(--status-warn, #F5B841) 42%, transparent); }
+  .lung-vm-pill.shield-broken { color: var(--status-bad, #F87171); border-color: color-mix(in srgb, var(--status-bad, #F87171) 42%, transparent); }
+  .lung-vm-pill.ptr-saved { color: var(--accent-violet, #A78BFA); border-color: color-mix(in srgb, var(--accent-violet, #A78BFA) 38%, transparent); }
   .lung-strip.lv-ok .lung-fill { background: linear-gradient(90deg, var(--status-ok, #3DD9B3), var(--accent-ice, #60A5FA)); }
   .lung-strip.lv-warn .lung-fill { background: linear-gradient(90deg, #F5B841, #FBBF24); }
   .lung-strip.lv-alert .lung-fill { background: linear-gradient(90deg, #F59E0B, #F97316); }
@@ -1027,6 +1063,8 @@
                 <span class="lung-dot" id="lungDot"></span>
                 <span>肺活量 · 上下文水位</span>
                 <span class="lung-lv-badge" id="lungLevelBadge">充裕 OK</span>
+                <span class="lung-vm-pill" id="lungCacheShield" style="display:none" title="Prompt KV Cache 前缀命中护盾">⚡ Cache —</span>
+                <span class="lung-vm-pill ptr-saved" id="lungPtrSaved" style="display:none" title="换气 v3 步级/回合无损指针遮蔽已节省上下文">🔖 省 0 tok</span>
               </span>
               <span class="lung-nums">
                 <strong id="lungTokens">— / — tok</strong>
@@ -1035,7 +1073,10 @@
               </span>
             </div>
             <div class="lung-track" id="lungTrack">
-              <div class="lung-fill" id="lungFill" style="width:0%"></div>
+              <div class="lung-seg lung-seg-prefix" id="lungSegPrefix" style="width:0%" title="静态前缀 · KV Cache 锁定底座"></div>
+              <div class="lung-seg lung-seg-hot" id="lungSegHot" style="width:0%" title="热工作集 · 最近 3 步完整上下文"></div>
+              <div class="lung-seg lung-seg-warm" id="lungSegWarm" style="width:0%" title="温指针骨架 · 步级/回合无损折卷胶囊"></div>
+              <div class="lung-fill" id="lungFill" style="width:0%;display:none"></div>
               <span class="lung-tick tk-warn" id="lungTickWarn" style="left:45%" title="温和预警线 warn (45%)"></span>
               <span class="lung-tick tk-alert" id="lungTickAlert" style="left:60%" title="警示水位线 alert (60%)"></span>
               <span class="lung-tick tk-compact" id="lungTickCompact" style="left:72%" title="自动压缩线 compact (72%)"></span>
@@ -1286,6 +1327,54 @@ function renderContextVitals(v) {
   $('lungPct').textContent = pct.toFixed(1) + '%';
   $('lungFrames').textContent = formatNum(v.frameCount || 0) + ' 帧';
   $('lungFill').style.width = barPct.toFixed(2) + '%';
+
+  // ★ 换气 v3.0 三段色虚拟内存分解（静态前缀 Cache 锁定 / 热工作集 / 温指针骨架）+ 护盾与省流胶囊
+  const ws = v.workingSet && v.workingSet.layers ? v.workingSet : null;
+  const segPrefix = $('lungSegPrefix');
+  const segHot = $('lungSegHot');
+  const segWarm = $('lungSegWarm');
+  if (segPrefix && segHot && segWarm) {
+    if (ws) {
+      const pPct = Math.max(0, Math.min(100, Number(ws.layers.prefixRatio || 0) * 100));
+      const hPct = Math.max(0, Math.min(100 - pPct, Number(ws.layers.hotRatio || 0) * 100));
+      const wPct = Math.max(0, Math.min(100 - pPct - hPct, Number(ws.layers.warmRatio || 0) * 100));
+      segPrefix.style.width = pPct.toFixed(2) + '%';
+      segHot.style.width = hPct.toFixed(2) + '%';
+      segWarm.style.width = wPct.toFixed(2) + '%';
+      segPrefix.title = '静态前缀 (Cache 锁定): ' + fmtCompactTokens(ws.layers.prefixLockedTokens || 0) + ' tok';
+      segHot.title = '热工作集 (近 3 步原文): ' + fmtCompactTokens(ws.layers.hotWorkingTokens || 0) + ' tok';
+      segWarm.title = '温指针骨架 (无损门牌): ' + fmtCompactTokens(ws.layers.warmPointerTokens || 0) + ' tok';
+    } else {
+      const pPct = budget > 0 ? Math.min(100, Math.max(0, ((v.systemPrefixTokens || 0) / budget) * 100)) : 0;
+      const hPct = Math.max(0, Math.min(100 - pPct, barPct - pPct));
+      segPrefix.style.width = pPct.toFixed(2) + '%';
+      segHot.style.width = hPct.toFixed(2) + '%';
+      segWarm.style.width = '0%';
+    }
+  }
+  const shieldEl = $('lungCacheShield');
+  if (shieldEl) {
+    const hit = ws && ws.cacheShield && ws.cacheShield.hitRatio !== null ? Number(ws.cacheShield.hitRatio) : (v.cacheHitRatio != null ? Number(v.cacheHitRatio) : null);
+    if (hit !== null && Number.isFinite(hit)) {
+      const st = hit >= 0.80 ? 'shield-strong' : (hit >= 0.55 ? 'shield-fair' : 'shield-broken');
+      shieldEl.className = 'lung-vm-pill ' + st;
+      shieldEl.textContent = '⚡ Cache ' + Math.round(hit * 100) + '%';
+      shieldEl.style.display = 'inline-flex';
+    } else {
+      shieldEl.style.display = 'none';
+    }
+  }
+  const ptrEl = $('lungPtrSaved');
+  if (ptrEl) {
+    const savedTok = Number((ws && ws.pointers && ws.pointers.savedTokens) || (v.stepMasked && v.stepMasked.savedTokens) || 0);
+    const stepCnt = Number((ws && ws.pointers && ws.pointers.stepMaskedCount) || (v.stepMasked && v.stepMasked.count) || 0);
+    if (savedTok > 0 || stepCnt > 0) {
+      ptrEl.textContent = '🔖 指针省 ' + fmtCompactTokens(savedTok) + (stepCnt > 0 ? (' · ' + stepCnt + ' 步') : '');
+      ptrEl.style.display = 'inline-flex';
+    } else {
+      ptrEl.style.display = 'none';
+    }
+  }
 
   const tipParts = [
     '当前上下文 ' + formatNum(used) + ' tok / 有效预算 ' + formatNum(budget) + ' tok (' + pct.toFixed(1) + '%)',

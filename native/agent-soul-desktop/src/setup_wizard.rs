@@ -2479,11 +2479,11 @@ fn render_reranker_card(
         ui.horizontal_wrapped(|ui| {
             let prev_mirror = state.reranker_use_mirror;
             ui.add_enabled_ui(!is_downloading, |ui| {
-                ui.checkbox(
+                crate::ui_kit::toggle_pill_switch(
+                    ui,
                     &mut state.reranker_use_mirror,
-                    RichText::new("国内镜像加速 (hf-mirror)")
-                        .size(scaled_px(type_scale::CAPTION))
-                        .color(tp.text_primary),
+                    "国内镜像加速 (hf-mirror)",
+                    tp.accent_primary,
                 );
             });
             if state.reranker_use_mirror != prev_mirror {

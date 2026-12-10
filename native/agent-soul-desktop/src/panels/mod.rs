@@ -4,6 +4,7 @@ mod dejavu_panel;
 mod echo_panel;
 mod echo_doctor_panel;
 mod echo_hmm_panel;
+mod echo_v3_observatory;
 mod federation_panel;
 mod plugins_panel;
 mod team_panel;
@@ -14,6 +15,7 @@ pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_ac
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
+pub use echo_v3_observatory::EchoV3ObservatoryState;
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
 pub use team_panel::{render_team_panel, TeamKindFilter};
@@ -266,17 +268,19 @@ pub enum EchoSubTab {
     Hmm,
     IndexSync,
     Doctor,
+    Observatory,
     Diary,
 }
 
 impl EchoSubTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Search,
         Self::StarMap,
         Self::Ledger,
         Self::Hmm,
         Self::IndexSync,
         Self::Doctor,
+        Self::Observatory,
         Self::Diary,
     ];
 
@@ -288,6 +292,7 @@ impl EchoSubTab {
             Self::Hmm => "HMM 推理窗口",
             Self::IndexSync => "索引与同步",
             Self::Doctor => "15项体检与哨兵",
+            Self::Observatory => "神经观测台 v3",
             Self::Diary => "日记档案",
         }
     }
@@ -300,6 +305,7 @@ impl EchoSubTab {
             Self::Hmm => IconKind::Sparkles,
             Self::IndexSync => IconKind::RefreshSync,
             Self::Doctor => IconKind::DualCoreShield,
+            Self::Observatory => IconKind::VitalPulse,
             Self::Diary => IconKind::Layers,
         }
     }
@@ -313,6 +319,7 @@ impl EchoSubTab {
             Self::Hmm => tp.accent_primary,
             Self::IndexSync => crate::theme::active_palette().semantic_ok,
             Self::Doctor => crate::theme::active_palette().semantic_warn,
+            Self::Observatory => tp.accent_primary,
             Self::Diary => crate::theme::active_palette().seal_red,
         }
     }
@@ -1291,6 +1298,7 @@ pub(super) fn ledger_types() -> [(&'static str, &'static str, Color32); 8] {
 pub struct PanelsState {
     // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
+    pub echo_v3: EchoV3ObservatoryState,
 
     // 子页 1：4 路检索引擎 + 一手原文抽屉
     pub search_query: String,
@@ -1547,6 +1555,7 @@ impl Default for PanelsState {
     fn default() -> Self {
         Self {
             echo_sub_tab: EchoSubTab::Search,
+            echo_v3: EchoV3ObservatoryState::default(),
 
             search_query: String::new(),
             search_mode: SearchMode::EchoFts,
