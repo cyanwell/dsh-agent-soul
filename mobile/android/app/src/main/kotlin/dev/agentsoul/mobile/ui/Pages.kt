@@ -21,8 +21,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -55,16 +53,12 @@ import dev.agentsoul.mobile.core.HeartbeatTrigger
 import dev.agentsoul.mobile.core.InboxFilter
 import dev.agentsoul.mobile.core.InboxItem
 import dev.agentsoul.mobile.core.InboxStatus
-import dev.agentsoul.mobile.core.LedgerDraft
-import dev.agentsoul.mobile.core.LedgerEntryView
-import dev.agentsoul.mobile.core.LedgerQuery
 import dev.agentsoul.mobile.core.OnboardingAnswers
-import dev.agentsoul.mobile.core.SessionFilter
-import kotlinx.coroutines.Dispatchers
+import dev.agentsoul.mobile.ui.ledger.LedgerPage
+import dev.agentsoul.mobile.ui.ledger.LedgerVm
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.withContext
 
 @Composable
 fun ErrorLine(text: String?, onDismiss: () -> Unit) {
@@ -316,117 +310,16 @@ fun InboxScreen(vm: InboxVm = viewModel()) {
 }
 
 // —— 账本 ——
+// 页面和 ViewModel 在 ui/ledger/ 下（FFI 17：统计头和未结台账、按类型筛选、关键字检索；
+// 写入表单补了感受、容器类型、选写入者；门牌标出来）。这里只做接线，入口名字不变。
 
-class LedgerVm(app: Application) : EngineVm(app) {
-    private val _rows = MutableStateFlow<List<LedgerEntryView>>(emptyList())
-    val rows: StateFlow<List<LedgerEntryView>> = _rows.asStateFlow()
-    private val _sessions = MutableStateFlow<List<Pair<String, String>>>(emptyList())
-    val sessions: StateFlow<List<Pair<String, String>>> = _sessions.asStateFlow()
-    private val _notice = MutableStateFlow<String?>(null)
-    val notice: StateFlow<String?> = _notice.asStateFlow()
-    private val _ledgerName = MutableStateFlow(DEFAULT_LEDGER_NAME)
-    val ledgerName: StateFlow<String> = _ledgerName.asStateFlow()
-    private val _total = MutableStateFlow(0uL)
-    val total: StateFlow<ULong> = _total.asStateFlow()
-
-    fun refresh() = io { e ->
-        _ledgerName.value = e.ledgerName()
-        val total = e.ledgerPage(LedgerQuery(0u, 1u)).total
-        _total.value = total
-        val after = if (total > 100u) total - 100u else 0u
-        _rows.value = e.ledgerPage(LedgerQuery(after, 100u)).entries.reversed()
-        _sessions.value = e.listSessions(SessionFilter(archived = false)).map { it.sessionId to (it.title ?: it.sessionId.takeLast(6)) }
-    }
-
-    /** 界面上写一条：从 UniFFI 进来算本人操作（promise 由引擎置人签）。写入者是选中会话的 actorUuid。引用只填行号时按门牌 `墨:<行号>` 写。 */
-    fun append(type: String, text: String, ref: String, sessionId: String, onDone: () -> Unit) = io { e ->
-        val r = e.ledgerAppend(LedgerDraft(type, text, refFromInput(ref), null, sessionId, null, null))
-        _notice.value = "已写入第 ${r.rowId} 行（${ledgerTypeLabel(r.entryType)}）"
-        withContext(Dispatchers.Main) { onDone() }
-        refresh()
-    }
-}
-
+/**
+ * 账本页。[onOpenRef] 是点门牌（如 `墨:12`、`v4log:…`）时的回调，交出去的是门牌原文；不给就只标出来、不能点。
+ * TODO(ECHO)：门牌抽屉 ui/echo/EchoOpenSheet 做好后，由记忆页（MemoryScreen）传一个打开抽屉的回调进来。
+ */
 @Composable
-fun LedgerScreen(vm: LedgerVm = viewModel()) {
-    val rows by vm.rows.collectAsStateWithLifecycle()
-    val sessions by vm.sessions.collectAsStateWithLifecycle()
-    val err by vm.error.collectAsStateWithLifecycle()
-    val notice by vm.notice.collectAsStateWithLifecycle()
-    val ledgerName by vm.ledgerName.collectAsStateWithLifecycle()
-    val total by vm.total.collectAsStateWithLifecycle()
-    var type by rememberSaveable { mutableStateOf("fact") }
-    var text by rememberSaveable { mutableStateOf("") }
-    var ref by rememberSaveable { mutableStateOf("") }
-    var menu by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { vm.refresh() }
-    // 整页一个列表：标题、写一条、各行一起滚。小屏或键盘弹出时，列表不会被表单挤没
-    LazyColumn(Modifier.fillMaxSize().testTag("ledger_list")) {
-        item(key = "title") {
-            Text(
-                "$ledgerName · 共 $total 行 · 只追加、不能改",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(start = SoulSpacing.gutter, end = SoulSpacing.gutter, top = SoulSpacing.m).testTag("ledger_title"),
-            )
-        }
-        item(key = "form") {
-            dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth().padding(SoulSpacing.m), padding = 0.dp) {
-                Column(Modifier.padding(SoulSpacing.gutter), verticalArrangement = Arrangement.spacedBy(SoulSpacing.s)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("写一条：", style = MaterialTheme.typography.titleSmall)
-                        OutlinedButton(onClick = { menu = true }, modifier = Modifier.testTag("ledger_type")) { Text("${ledgerTypeLabel(type)}（$type）") }
-                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                            listOf("fact", "gain", "loss", "shelved", "persona", "lead", "promise").forEach { t ->
-                                DropdownMenuItem(text = { Text("${ledgerTypeLabel(t)}（$t）") }, onClick = { type = t; menu = false }, modifier = Modifier.testTag("ledger_type_$t"))
-                            }
-                        }
-                    }
-                    if (type == "promise") Text("承诺：从这里写算你本人签字。它必须由当前主导（lead）的会话写，否则闸门会拦下。", style = MaterialTheme.typography.bodySmall)
-                    if (type == "lead") Text("主导要写明「第 N 代」，并引用一行（下面填行号，如 1）。", style = MaterialTheme.typography.bodySmall)
-                    // 最多显示 6 行、超出在框内滚动：写长了也不会把「追加」按钮挤出屏幕
-                    OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("正文") }, maxLines = 6, modifier = Modifier.fillMaxWidth().testTag("ledger_text"))
-                    OutlinedTextField(
-                        value = ref,
-                        onValueChange = { ref = it },
-                        label = { Text("引用（可选）") },
-                        placeholder = { Text("填行号，如 1；也可以填别的门牌") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("ledger_ref"),
-                    )
-                    val sid = sessions.firstOrNull()?.first
-                    Text(if (sid == null) "还没有会话：先去对话页开一个" else "写入者：会话「${sessions.first().second}」的身份", style = MaterialTheme.typography.labelSmall)
-                    Button(
-                        onClick = {
-                            if (sid != null) {
-                                vm.append(type, text, ref, sid) {
-                                    // 写成功才清空；被闸门拦下时原文留着，改了再交
-                                    text = ""
-                                    ref = ""
-                                }
-                            }
-                        },
-                        enabled = text.isNotBlank() && sid != null,
-                        modifier = Modifier.testTag("ledger_append"),
-                    ) { Text("追加") }
-                    ErrorLine(err) { vm.dismissError() }
-                    notice?.let { Text(it, style = MaterialTheme.typography.labelSmall) }
-                }
-            }
-        }
-        items(rows, key = { it.rowId.toLong() }) { e ->
-            Column(Modifier.fillMaxWidth().padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.s).testTag("ledger_row_${e.rowId}")) {
-                Text(
-                    "#${e.rowId} · ${ledgerTypeLabel(e.entryType)} · ${e.t}" +
-                        // 来源标记（UI-CONTRACT §1.15）：从电脑同步进来的写「来自 <电脑名>」和电脑端原始行号，不当成本机自己写的
-                        (if (e.imported) " · " + (e.origin ?: "导入") + (e.legacyLine?.let { "（电脑端第 $it 行）" } ?: "") else "") +
-                        (if (e.byUser) " · 人签" else ""),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                ExpandableText(e.text)
-                e.ledgerRef?.let { Text("引用：${displayRef(it, ledgerName)}", style = MaterialTheme.typography.labelSmall) }
-            }
-        }
-    }
+fun LedgerScreen(vm: LedgerVm = viewModel(), onOpenRef: ((String) -> Unit)? = null) {
+    LedgerPage(vm, onOpenRef)
 }
 
 // —— 体检 ——

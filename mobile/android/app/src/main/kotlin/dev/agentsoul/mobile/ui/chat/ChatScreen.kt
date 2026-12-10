@@ -112,8 +112,15 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     var lightbox by remember { mutableStateOf<Pair<FrameView, Int>?>(null) }
     var inspector by remember { mutableStateOf(false) }
     var fullText by remember { mutableStateOf<ULong?>(null) }
+    // 主动想起的线索卡点开：门牌原文抽屉（门牌、抽屉标题）
+    var recallPtr by rememberSaveable { mutableStateOf<String?>(null) }
+    var recallTitle by rememberSaveable { mutableStateOf<String?>(null) }
     val sessionStore = SessionPrefs.get(androidx.compose.ui.platform.LocalContext.current)
     val sessionMeta by sessionStore.state.collectAsStateWithLifecycle()
+    // 本轮步数上限（A32）：全局一份，存本机
+    val stepCap by sessionStore.stepCap.collectAsStateWithLifecycle()
+    // 会话级模型弹层（A31）
+    var modelSheet by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val p = Soul.palette
@@ -149,6 +156,11 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                         scope.launch { drawer.close() }
                         onOpenDesktop()
                     },
+                    onSearchBody = { vm.searchBody(it) },
+                    onOpenHit = { sid, seq ->
+                        vm.openAt(sid, seq)
+                        scope.launch { drawer.close() }
+                    },
                 )
             }
         },
@@ -167,7 +179,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             )
             if (isArchived) ArchivedBanner(onRestore = { ui.current?.let { vm.restore(it) } })
             ui.readiness?.let { r ->
-                if (!r.ready) {
+                // 这个会话单独选了模型（A31）时，全局没配好不影响它
+                if (!r.ready && ui.sessionModel == null) {
                     NoticeCard(
                         "还不能对话",
                         "${r.reason ?: "模型没配好"}。到「设置 → 供应商与密钥」填 Key，或选本机 Ollama 之类免 key 的服务。",
@@ -192,7 +205,21 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
             // 伴随灵境（D17，ui/stage/CompanionStage.kt）：横幅之下、消息列表之上的一条，能展开 / 全屏，外观里能关
             dev.agentsoul.mobile.ui.stage.CompanionStage()
             Box(Modifier.weight(1f).fillMaxWidth()) {
-                MessageList(ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) }, onFullText = { fullText = it })
+                MessageList(
+                    ui, turn, onImage = { f, i -> lightbox = f to i }, onLoadEarlier = { vm.loadEarlier() }, onQuote = quote, onQuick = { vm.send(it) }, onFullText = { fullText = it },
+                    // 步数到顶横幅（A33）放在对话末尾；归档会话只读，不给
+                    stepLimit = ui.stepLimit?.takeIf { it.sessionId == ui.current && !isArchived },
+                    stepLimitEnabled = !ui.compacting && !running,
+                    onContinue = { vm.continueAfterLimit(it) },
+                    onDismissLimit = { vm.dismissStepLimit() },
+                    onJumped = { vm.consumeJump() },
+                    // 主动想起的线索卡（FFI 17）：来源写本机看到的会话名，点开看门牌原文
+                    sessionTitleOf = { sid -> (ui.sessions + ui.archived).firstOrNull { it.sessionId == sid }?.let { sessionMeta.title(it) } },
+                    onOpenRecall = { ptr, t ->
+                        recallTitle = t
+                        recallPtr = ptr
+                    },
+                )
             }
 
             ui.error?.let { e ->
@@ -234,7 +261,8 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                 onInput = { input = it },
                 running = running,
                 images = ui.images,
-                model = ui.readiness?.let { if (it.ready) it.model else null },
+                // 会话单独选了模型显示「会话：」，否则「全局：」；全局也没配好就是 null（chip 显示「模型没配好」）
+                model = ui.sessionModel?.let { "会话：${it.model}" } ?: ui.readiness?.let { if (it.ready) "全局：${it.model}" else null },
                 onRemoveImage = { vm.removeImage(it) },
                 visionOff = noVision,
                 onPick = {
@@ -242,7 +270,9 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
                     else picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
                 onStop = { vm.stop() },
-                onOpenModels = onOpenModels,
+                onModelChip = { if (ui.current != null) modelSheet = true else onOpenModels() },
+                stepCap = stepCap,
+                onStepCap = { sessionStore.setStepCap(it) },
                 onQueue = {
                     vm.enqueue(input)
                     input = ""
@@ -265,6 +295,35 @@ fun ChatScreen(modifier: Modifier = Modifier, vm: ChatViewModel = viewModel(), o
     }
 
     fullText?.let { seq -> ui.current?.let { sid -> ToolFullTextDialog(sid, seq, vm, onClose = { fullText = null }) } }
+
+    // 主动想起的线索：门牌原文抽屉。「到对话里看」就在对话页里跳过去；对话页跳不到账本页，不给「到账本看」
+    recallPtr?.let { ptr ->
+        dev.agentsoul.mobile.ui.echo.EchoOpenSheet(
+            ptr = ptr,
+            onDismiss = {
+                recallPtr = null
+                recallTitle = null
+            },
+            title = recallTitle,
+            ledgerName = ui.ledgerName,
+            onOpenSession = { sid, seq -> vm.openAt(sid, seq) },
+        )
+    }
+
+    // 会话级模型（A31）：点输入框下面的模型 chip 打开
+    if (modelSheet) {
+        ui.current?.let { sid ->
+            SessionModelSheet(
+                sid = sid,
+                current = ui.sessionModel,
+                global = ui.readiness,
+                running = running,
+                vm = vm,
+                onManage = onOpenModels,
+                onDismiss = { modelSheet = false },
+            )
+        }
+    }
 
     // 检查器（电脑端右侧检查器 right_inspector.rs → 手机上是底部弹层）：媒体、遥测
     if (inspector) {
@@ -397,12 +456,30 @@ private fun MessageList(
     onQuote: (String) -> Unit,
     onQuick: (String) -> Unit,
     onFullText: (ULong) -> Unit,
+    /** 上一轮步数到顶（A33）：对话末尾给「继续执行」横幅；null 不显示。 */
+    stepLimit: StepLimitHit? = null,
+    stepLimitEnabled: Boolean = true,
+    onContinue: (UInt) -> Unit = {},
+    onDismissLimit: () -> Unit = {},
+    /** 检索跳转（[ChatUi.jumpTo]）滚过去了。 */
+    onJumped: () -> Unit = {},
+    /** 会话 id → 显示的标题（本机改过名的用本机的）：线索卡的来源用。 */
+    sessionTitleOf: (String) -> String? = { null },
+    /** 点了一张线索卡：门牌、抽屉标题。 */
+    onOpenRecall: (ptr: String, title: String?) -> Unit = { _, _ -> },
 ) {
     val p = Soul.palette
     val listState = rememberLazyListState()
     val items = remember(ui.frames) { groupFrames(ui.frames) }
     val live = turn?.takeIf { it.finished == null }
-    val total = items.size + (if (ui.hasMore) 1 else 0) + (if (live != null) 1 else 0)
+    // 主动想起的线索（FFI 17，不落帧）：挂在这一轮的用户消息下面、回复上面；还没对上号时先放在进行中的回合最上面
+    val recallMarks = ui.current?.let { ui.recalls[it] }.orEmpty()
+    val placed = remember(recallMarks, ui.frames, live?.turnId) { placeRecalls(recallMarks, ui.frames, live?.turnId) }
+    val recallCard: @Composable (RecallMark) -> Unit = { m ->
+        val title = m.recall.sessionId?.let(sessionTitleOf)
+        RecallCard(m.recall, ui.ledgerName, onOpen = { onOpenRecall(m.recall.ptr, recallSheetTitle(m.recall, title)) }, sessionTitle = title)
+    }
+    val total = items.size + (if (ui.hasMore) 1 else 0) + (if (live != null) 1 else 0) + (if (stepLimit != null) 1 else 0)
     // 在底部附近（48dp 内）就跟着新内容走；用户往上翻了就不再强制滚动（电脑端 workspace/mod.rs:4032-4039）
     val atBottom by remember {
         derivedStateOf {
@@ -415,8 +492,34 @@ private fun MessageList(
     LaunchedEffect(atBottom, listState.isScrollInProgress) {
         if (listState.isScrollInProgress) stick = atBottom else if (atBottom) stick = true
     }
-    LaunchedEffect(total, live?.text?.length, live?.tools?.size, live?.reasoning?.length, ui.current) {
-        if (stick && total > 0) listState.scrollToEnd(total)
+    // 新来一张线索卡也算新内容：停在底部就跟到底，往上翻着就不动
+    LaunchedEffect(total, live?.text?.length, live?.tools?.size, live?.reasoning?.length, ui.current, recallMarks.size) {
+        // 检索点进来时由下面的跳转来滚，这里不抢
+        if (stick && total > 0 && ui.jumpTo == null) listState.scrollToEnd(total)
+    }
+    // 检索跳转（F02）：滚到命中的那一帧；那一帧本身不显示就滚到它后面最近的一项；还在更早的页里就滚到最上面「加载更早」那里
+    var flash by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(ui.jumpTo, items) {
+        val target = ui.jumpTo ?: return@LaunchedEffect
+        stick = false
+        val firstSeq = ui.frames.firstOrNull()?.seq
+        val idx = items.indexOfFirst { it.lastSeq() >= target }
+        when {
+            ui.hasMore && firstSeq != null && firstSeq > target -> listState.scrollToItem(0)
+            idx >= 0 -> {
+                listState.scrollToItem(idx + if (ui.hasMore) 1 else 0)
+                flash = items[idx].key
+            }
+            total > 0 -> listState.scrollToEnd(total)
+        }
+        onJumped()
+    }
+    // 跳到的那一项淡淡地标一下，一会儿就消掉
+    LaunchedEffect(flash) {
+        if (flash != null) {
+            kotlinx.coroutines.delay(1800)
+            flash = null
+        }
     }
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize()) {
@@ -429,22 +532,42 @@ private fun MessageList(
                 }
             }
             items(items, key = { it.key }) { item ->
-                when (item) {
-                    is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText)
-                    is ChatItem.Single -> FrameRow(item.frame, onImage, onQuote)
+                Box(if (item.key == flash) Modifier.fillMaxWidth().background(p.accentPrimary.copy(alpha = 0.10f)).testTag("chat_jump_target") else Modifier) {
+                    when (item) {
+                        is ChatItem.Tools -> ToolGroup(item.key, item.calls, onFullText = onFullText)
+                        is ChatItem.Single -> {
+                            val recalls = placed.under[item.frame.seq]
+                            if (recalls == null) {
+                                FrameRow(item.frame, onImage, onQuote)
+                            } else {
+                                // 和这条用户消息放在同一项里：列表项数不变，检索跳转、滚到底的下标都不受影响
+                                Column(Modifier.fillMaxWidth()) {
+                                    FrameRow(item.frame, onImage, onQuote)
+                                    recalls.forEach { recallCard(it) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             live?.let { t ->
                 item(key = "live") {
                     Column(Modifier.fillMaxWidth().testTag("live_turn")) {
+                        placed.live.forEach { recallCard(it) }
                         if (t.tools.isNotEmpty()) ToolGroup("live-${t.turnId}", liveCalls(t.tools))
                         AssistantBlock(text = t.text, streaming = true, time = null, reasoning = t.reasoning)
                     }
                 }
             }
-            if (items.isEmpty() && live == null && !ui.hasMore) {
+            stepLimit?.let { hit ->
+                item(key = "step-limit") {
+                    StepLimitBanner(hit, enabled = stepLimitEnabled, onContinue = onContinue, onDismiss = onDismissLimit)
+                }
+            }
+            if (items.isEmpty() && live == null && !ui.hasMore && stepLimit == null) {
                 item(key = "empty") {
-                    EmptyHero(p.id.displayName, ready = ui.readiness?.ready == true && ui.archived.none { it.sessionId == ui.current }, onQuick = onQuick)
+                    // 会话单独选了模型（A31）也算能对话
+                    EmptyHero(p.id.displayName, ready = (ui.readiness?.ready == true || ui.sessionModel != null) && ui.archived.none { it.sessionId == ui.current }, onQuick = onQuick)
                 }
             }
         }
@@ -473,7 +596,8 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
                 }
             }
         }
-        "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, onQuote = onQuote)
+        // 历史帧的思考（FFI 17）：和进行中回合一样折叠显示；同一轮各步的思考由 groupFrames 攒到这条回复上
+        "assistant" -> AssistantBlock(text = f.text, streaming = false, time = time, reasoning = f.reasoning.orEmpty(), onQuote = onQuote)
         "error" -> NoticeCard("出错了", f.text, NoticeKind.Error)
         "summary" -> CheckpointCard(f)
         "event" -> NoticeCard(
@@ -497,7 +621,7 @@ private fun FrameRow(f: FrameView, onImage: (FrameView, Int) -> Unit, onQuote: (
 
 /**
  * 输入框：圆角玻璃容器（编辑类主题 4～5、切角主题 0），生成中描边换强调色；
- * 底部工具条：模型 chip、贴图，右侧发送 / 插话、停止（电脑端 workspace/composer.rs）。
+ * 底部工具条：模型 chip（点开会话级模型弹层）、贴图、本轮步数，右侧发送 / 插话、停止（电脑端 workspace/composer.rs）。
  */
 @Composable
 private fun Composer(
@@ -505,12 +629,15 @@ private fun Composer(
     onInput: (String) -> Unit,
     running: Boolean,
     images: List<PendingImage>,
+    /** chip 上的字（「会话：…」或「全局：…」）；null = 模型没配好。 */
     model: String?,
     onRemoveImage: (Int) -> Unit,
     visionOff: Boolean,
     onPick: () -> Unit,
     onStop: () -> Unit,
-    onOpenModels: () -> Unit,
+    onModelChip: () -> Unit,
+    stepCap: StepCap,
+    onStepCap: (StepCap) -> Unit,
     onQueue: () -> Unit,
     onSend: () -> Unit,
     canSend: Boolean,
@@ -556,10 +683,12 @@ private fun Composer(
             ),
         )
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            SoulChip(model ?: "模型没配好", selected = false, onClick = onOpenModels, accent = if (model == null) p.warn else p.accentPrimary, modifier = Modifier.weight(1f, fill = false).testTag("chat_model_chip"))
+            SoulChip(model ?: "模型没配好", selected = false, onClick = onModelChip, accent = if (model == null) p.warn else p.accentPrimary, modifier = Modifier.weight(1f, fill = false).testTag("chat_model_chip"))
             IconButton(onClick = onPick, enabled = !running, modifier = Modifier.testTag("chat_pick_image")) {
                 Icon(SoulIcons.Image, contentDescription = if (visionOff) "贴图（当前模型没开图片识别）" else "贴图", tint = if (running || visionOff) p.textMuted.copy(alpha = 0.5f) else p.textSecondary)
             }
+            // 本轮步数上限（A32）：发新消息时填 UserInput.maxSteps。回合在跑时发的是插话，用不上，收起来给停止、排队腾地方
+            if (!running) StepCapPicker(stepCap, onPick = onStepCap)
             Spacer(Modifier.weight(1f))
             if (running) {
                 TextButton(onClick = onStop, modifier = Modifier.testTag("chat_stop")) { Text("停止", color = p.err) }
@@ -580,6 +709,7 @@ private fun Composer(
  * 会话抽屉（电脑端左栏 left_rail.rs）：新会话、搜索、活跃 / 归档切换；置顶在前、其次星标、其余按最近更新；
  * 有置顶时分「置顶会话 / 最近会话」两段。长按行：置顶、星标、重命名、归档 / 恢复、删除。
  * 置顶、星标、重命名只存本地（[SessionPrefs]），和电脑端一样。
+ * 搜索框输入 [BODY_MIN_CHARS] 个字起，标题匹配下面再列「正文里提到的」（F02，searchSessions，停 400ms 再查）。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -593,6 +723,9 @@ private fun SessionDrawer(
     onRestore: (String) -> Unit,
     onDelete: (String) -> Unit,
     onOpenDesktop: () -> Unit = {},
+    onSearchBody: suspend (String) -> BodySearch = { BodySearch(emptyList()) },
+    /** 点了一条正文命中：会话 id、命中的帧号。 */
+    onOpenHit: (String, ULong?) -> Unit = { sid, _ -> onSelect(sid) },
 ) {
     val p = Soul.palette
     val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -609,6 +742,22 @@ private fun SessionDrawer(
         meta,
     )
     val hasPinned = !showArchived && list.any { it.sessionId in meta.pinned }
+    // 正文检索（F02）：停 400ms 再查，换了关键字就丢掉上一次的结果；删掉的会话内核本来就搜不到
+    val bodyQ = q.trim()
+    val bodyOn = bodyQ.length >= BODY_MIN_CHARS
+    var body by remember { mutableStateOf<BodySearch?>(null) }
+    LaunchedEffect(bodyQ) {
+        body = null
+        if (bodyQ.length < BODY_MIN_CHARS) return@LaunchedEffect
+        kotlinx.coroutines.delay(BODY_DEBOUNCE_MS)
+        body = onSearchBody(bodyQ)
+    }
+    // 命中的会话标题：改过名的用本地的名字，找不到就用内核给的标题
+    val titleOf = { h: dev.agentsoul.mobile.core.EchoHit ->
+        (sessions + archived).firstOrNull { it.sessionId == h.sessionId }?.let { meta.title(it) }
+            ?: h.sessionTitle
+            ?: "会话 ${h.sessionId.orEmpty().takeLast(10)}"
+    }
     Column(Modifier.fillMaxHeight().padding(12.dp).testTag("session_drawer"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("会话", style = Soul.type.title, modifier = Modifier.weight(1f))
@@ -638,7 +787,7 @@ private fun SessionDrawer(
         OutlinedTextField(
             value = q,
             onValueChange = { q = it },
-            placeholder = { Text("检索会话标题或 ID…") },
+            placeholder = { Text("检索会话标题、ID 或正文…") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().testTag("drawer_search"),
         )
@@ -647,7 +796,14 @@ private fun SessionDrawer(
             SoulChip("归档（${archived.size}）", selected = showArchived, onClick = { showArchived = true }, accent = p.warn, modifier = Modifier.testTag("drawer_archived"))
         }
         if (list.isEmpty()) {
-            Text(if (showArchived) "归档箱暂无匹配会话" else "暂无匹配会话，点「+ 新会话」开启对话", style = Soul.type.caption)
+            Text(
+                when {
+                    bodyOn -> "标题和 ID 里没有匹配的会话"
+                    showArchived -> "归档箱暂无匹配会话"
+                    else -> "暂无匹配会话，点「+ 新会话」开启对话"
+                },
+                style = Soul.type.caption,
+            )
         }
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             list.forEachIndexed { i, s ->
@@ -659,6 +815,15 @@ private fun SessionDrawer(
                 }
                 item(key = s.sessionId) {
                     SessionRow(s, meta, selected = s.sessionId == current, onSelect, onArchive, onRestore, onDelete, store, onRename = { renaming = s })
+                }
+            }
+            // 标题匹配下面：正文里提到的（活跃、归档都搜，归档的带徽章）
+            if (bodyOn) {
+                item(key = "body-hdr") { BodySearchHeader(body) }
+                body?.hits?.forEachIndexed { i, h ->
+                    item(key = "hit-$i") {
+                        BodyHitRow(i, h, title = titleOf(h), query = bodyQ, onOpen = { h.sessionId?.let { onOpenHit(it, h.seq) } })
+                    }
                 }
             }
         }
@@ -736,6 +901,16 @@ private fun SessionRow(
                     },
                     style = Soul.type.micro.copy(fontFamily = FontFamily.Monospace),
                 )
+                // 这个会话单独选了模型（A31，SessionSummary.model）：小字带上
+                s.model?.let { m ->
+                    Text(
+                        "会话模型 · ${m.model}",
+                        style = Soul.type.micro.copy(color = p.accentSecondary),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("session_model_tag_${s.sessionId}"),
+                    )
+                }
             }
             if (starred) Dot(p.accentHighlight, size = 7.dp, modifier = Modifier.padding(end = 8.dp).testTag("session_star_${s.sessionId}"))
             if (s.activeTurn != null) {

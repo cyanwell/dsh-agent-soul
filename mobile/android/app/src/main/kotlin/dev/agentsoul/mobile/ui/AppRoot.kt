@@ -109,6 +109,8 @@ object Routes {
     const val DESKTOP_CHAT = "chat/desktop"
     const val FEEDBACK = "settings/feedback"
     const val MEMSYNC = "settings/memsync"
+    const val USAGE = "settings/usage"
+    const val PRICING = "settings/pricing"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -133,6 +135,8 @@ private val SUB_TITLES = mapOf(
     Routes.DESKTOP_CHAT to "电脑上的灵魂",
     Routes.FEEDBACK to "反馈 / 提 Issue",
     Routes.MEMSYNC to "记忆同步",
+    Routes.USAGE to "用量与花费",
+    Routes.PRICING to "模型价格",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -256,6 +260,8 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
                     onOpenAbout = { nav.open(Routes.ABOUT) },
                     onOpenDevTools = if (BuildConfig.DEBUG) ({ nav.open(Routes.DEVTOOLS) }) else null,
                     onLedgerRenamed = { vm.refresh() },
+                    onOpenUsage = { nav.open(Routes.USAGE) },
+                    onOpenPricing = { nav.open(Routes.PRICING) },
                 )
             }
             composable(Routes.PROVIDERS) { ProvidersScreen() }
@@ -269,6 +275,8 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
             composable(Routes.DESKTOP_CHAT) { dev.agentsoul.mobile.ui.desktop.DesktopChatScreen() }
             composable(Routes.FEEDBACK) { dev.agentsoul.mobile.ui.feedback.FeedbackScreen() }
             composable(Routes.MEMSYNC) { dev.agentsoul.mobile.ui.memsync.MemorySyncScreen(onOpenLink = { nav.open(Routes.DESKTOP_LINK) }) }
+            composable(Routes.USAGE) { dev.agentsoul.mobile.ui.usage.UsageScreen(onOpenPricing = { nav.open(Routes.PRICING) }) }
+            composable(Routes.PRICING) { dev.agentsoul.mobile.ui.usage.PricingScreen() }
         }
     }
 }
