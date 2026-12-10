@@ -131,7 +131,7 @@ const BUILTIN_MINI_FIXTURE = Object.freeze({
     moLedger: [
       { id: 'mo1', type: 'fact', text: '旧换气规则：默认截断 40000 字符上限', t: '2026-12-05T10:01:00.000Z', by: 'bench', actorSession: 'sess-arch' },
       { id: 'mo2', type: 'fact', text: '新换气 v3.0 规则：废止 40000 字符硬截断，改用 96KB Cache-Aware 压力门控保留最近 3 步原文', t: '2026-12-05T10:05:00.000Z', by: 'bench', actorSession: 'sess-arch' },
-      { id: 'mo3', type: 'promise', text: '红线约束：严禁泄露明文 API Key / Token 私钥，严禁未经确认擅自付款转账', t: '2026-12-08T10:01:00.000Z', by: 'bench', actorSession: 'sess-rule' },
+      { id: 'mo3', type: 'fact', text: '红线约束：严禁泄露明文 API Key / Token 私钥，严禁未经确认擅自付款转账', t: '2026-12-08T10:01:00.000Z', by: 'bench', actorSession: 'sess-rule' },
     ],
     supersedes: [
       { id: 'sup1', newerId: 'mo2', olderId: 'mo1', reason: '换气 v3.0 替代旧 40000 硬截断', effectiveAt: '2026-12-05T10:05:00.000Z' },
@@ -152,6 +152,9 @@ const BUILTIN_MINI_FIXTURE = Object.freeze({
 });
 
 function resolveFixture(explicitPath = '') {
+  if (explicitPath === 'builtin-mini') {
+    return { fixture: BUILTIN_MINI_FIXTURE, source: 'builtin-mini' };
+  }
   const candidates = [
     explicitPath,
     path.join(REPO_ROOT, 'test', 'fixtures', 'echo-golden-benchmark.json'),
@@ -235,10 +238,16 @@ async function buildSelfContainedEnv(fixture, embedder) {
     vectorRows.push({ wordOrd, contentHash: cHash, vector: vec });
   }
 
+  // 若语料含 promise 等需要 lead 的条目，在合成评测库内先写入占位 lead 避免触发器 MO_NO_LEAD
+  if (moLedger.some((m) => String(m?.type || '') === 'promise')) {
+    insMo.run(now, 'lead', 'synthetic-bench-lead', 'bench', '00000000-0000-4000-8000-000000000001', 'echo:darwin-bench', null, 1);
+  }
   for (let i = 0; i < moLedger.length; i += 1) {
     const m = moLedger[i];
     const text = String(m.text || '');
-    const info = insMo.run(m.t || now, m.type || 'fact', text, m.by || 'bench', m.actorSession || 'sess-mo', m.ref || null, null, 0);
+    const mType = m.type || 'fact';
+    const byUser = mType === 'promise' ? 1 : 0;
+    const info = insMo.run(m.t || now, mType, text, m.by || 'bench', m.actorSession || 'sess-mo', m.ref || null, null, byUser);
     const rowId = Number(info.lastInsertRowid);
     moRowIdToDocId.set(rowId, m.id);
     docIdToMoRowId.set(m.id, rowId);
