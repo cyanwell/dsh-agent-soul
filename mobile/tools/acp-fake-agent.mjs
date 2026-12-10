@@ -69,6 +69,10 @@
 //     带 messageId 和 _meta["dev.agentsoul/seq"]；用户消息当初带了 requestId 的，_meta 里再加
 //     "dev.agentsoul/requestId"），再回 {}；_meta["dev.agentsoul/afterSeq"] 为数字 k 时只回放 seq > k 的。
 //   - session/resume：会话存在就回 {}，不回放；不存在回 -32002。
+//   - session/prompt 按 _meta["dev.agentsoul/requestId"] 去重（同一会话内）：同一个 requestId 再来时不开新回合，
+//     原回合还在跑就等它结束、回同样的结果（stopReason 或错误），已经结束就直接回原来的结果；重复的请求也会把会话挂到
+//     发它的连接上。在等的重复请求收到针对它的 $/cancel_request 时，只撤回它自己（回 -32800），原回合照跑。
+//     去重检查在「会话忙」之前：会话有别的回合在跑、又来一个新的 requestId（或没带 requestId），回 -32602。
 //   - session/prompt：把 prompt 里 text 块的文字拼成 T；该会话第 n 个回合（每个会话从 1 数）。
 //     先把用户消息记进历史（m_<sid>_<n>_u；prompt 的 _meta["dev.agentsoul/requestId"] 是字符串就一起记下），
 //     发 _dev.agentsoul/affect { mood: "calm" }；T 含「想起」时再发 _dev.agentsoul/memory_recall
@@ -212,6 +216,12 @@ function sendRequest(conn, id, method, params) {
   conn.write({ jsonrpc: '2.0', id, method, params });
 }
 
+/** 回一个回合的结果：{ result } 或 { error: ERR.* }。 */
+function replyOutcome(conn, id, outcome) {
+  if (outcome.error) sendError(conn, id, outcome.error);
+  else sendResult(conn, id, outcome.result);
+}
+
 // ---------- 会话 ----------
 
 /**
@@ -223,7 +233,8 @@ const sessions = new Map();
 let newSessionCount = 0;
 
 function createSession(sessionId, cwd, title) {
-  const session = { sessionId, cwd, title, updatedAt: FIXED_UPDATED_AT, history: [], turns: 0, turn: null, conn: null };
+  // prompts：带 requestId 的回合，requestId → { outcome（跑完以后的结果）, waiters（重复请求在等的 { conn, id }）}
+  const session = { sessionId, cwd, title, updatedAt: FIXED_UPDATED_AT, history: [], turns: 0, turn: null, conn: null, prompts: new Map() };
   sessions.set(sessionId, session);
   return session;
 }
@@ -281,10 +292,11 @@ const abandoned = new Set();
  *   { kind: 'cancel_request' }      —— 收到针对本 prompt 请求的 $/cancel_request
  */
 class Turn {
-  constructor(session, conn, requestId, text) {
+  constructor(session, conn, requestId, text, clientRequestId = null) {
     this.session = session;
     this.conn = conn; // 发 prompt 的连接：结果回给它
-    this.requestId = requestId; // session/prompt 请求的 id
+    this.requestId = requestId; // session/prompt 请求的 JSON-RPC id
+    this.clientRequestId = clientRequestId; // _meta["dev.agentsoul/requestId"]（手机生成的发送 id），没有是 null
     this.text = text; // T：prompt 里 text 块拼起来
     session.turns += 1;
     this.n = session.turns; // 本会话第几个回合
@@ -377,8 +389,16 @@ class Turn {
     this.requests.clear();
     this.resolveWait = null;
     this.session.turn = null;
-    if (outcome.error) sendError(this.conn, this.requestId, outcome.error);
-    else sendResult(this.conn, this.requestId, outcome.result);
+    replyOutcome(this.conn, this.requestId, outcome);
+    // 同一个 requestId 的重复请求：回同样的结果，之后再来的直接回这个
+    if (this.clientRequestId !== null) {
+      const seen = this.session.prompts.get(this.clientRequestId);
+      if (seen) {
+        seen.outcome = outcome;
+        for (const w of seen.waiters) replyOutcome(w.conn, w.id, outcome);
+        seen.waiters = [];
+      }
+    }
   }
 
   endWith(stopReason) {
@@ -625,6 +645,19 @@ function onSessionPrompt(conn, id, params) {
   const session = sessions.get(params.sessionId);
   if (!session) return sendError(conn, id, ERR.NOT_FOUND);
   if (!Array.isArray(params.prompt)) return sendError(conn, id, ERR.INVALID_PARAMS);
+  const requestIdRaw = isObject(params._meta) ? params._meta['dev.agentsoul/requestId'] : undefined;
+  const requestId = typeof requestIdRaw === 'string' ? requestIdRaw : null;
+
+  // 同一个 requestId 不跑第二轮：原回合还在跑就等它跑完回同样的结果，跑完了直接回原来的结果。
+  if (requestId !== null) {
+    const seen = session.prompts.get(requestId);
+    if (seen) {
+      attach(session, conn);
+      if (seen.outcome) replyOutcome(conn, id, seen.outcome);
+      else seen.waiters.push({ conn, id });
+      return undefined;
+    }
+  }
   // 同一会话同时只跑一个回合（规范没规定并发 prompt 怎么办，这里直接拒）。
   if (session.turn) return sendError(conn, id, ERR.INVALID_PARAMS);
 
@@ -632,12 +665,11 @@ function onSessionPrompt(conn, id, params) {
     .filter((block) => isObject(block) && block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text)
     .join('');
-  const requestIdRaw = isObject(params._meta) ? params._meta['dev.agentsoul/requestId'] : undefined;
-  const requestId = typeof requestIdRaw === 'string' ? requestIdRaw : null;
 
   attach(session, conn);
-  const turn = new Turn(session, conn, id, text);
+  const turn = new Turn(session, conn, id, text, requestId);
   session.turn = turn;
+  if (requestId !== null) session.prompts.set(requestId, { outcome: null, waiters: [] });
   appendHistory(session, 'user', turn.messageId('u'), text, requestId);
   turn.run().catch((err) => turn.crash(err));
   return undefined;
@@ -768,9 +800,18 @@ function onSessionCancel(params) {
   // 没有在跑的回合就忽略。
 }
 
-function onCancelRequest(params) {
+function onCancelRequest(conn, params) {
   if (!isObject(params) || !hasOwn(params, 'requestId')) return;
   for (const session of sessions.values()) {
+    // 在等原回合结果的重复请求：只撤回它自己（回 -32800），原回合照跑
+    for (const seen of session.prompts.values()) {
+      const i = seen.waiters.findIndex((w) => w.conn === conn && w.id === params.requestId);
+      if (i !== -1) {
+        seen.waiters.splice(i, 1);
+        sendError(conn, params.requestId, ERR.CANCELLED);
+        return;
+      }
+    }
     if (session.turn && session.turn.requestId === params.requestId) {
       session.turn.deliver({ kind: 'cancel_request' });
       return;
@@ -779,9 +820,9 @@ function onCancelRequest(params) {
   // 不是在跑的 prompt 请求：忽略（其他请求都是当场回完的）。
 }
 
-function handleNotification(method, params) {
+function handleNotification(conn, method, params) {
   if (method === 'session/cancel') onSessionCancel(params);
-  else if (method === '$/cancel_request') onCancelRequest(params);
+  else if (method === '$/cancel_request') onCancelRequest(conn, params);
   // 其余通知（含 `_` 开头的扩展通知）一律忽略。
 }
 
@@ -834,7 +875,7 @@ function handleMessage(conn, text) {
       return;
     }
     if (hasId) handleRequest(conn, msg.id, msg.method, msg.params);
-    else handleNotification(msg.method, msg.params);
+    else handleNotification(conn, msg.method, msg.params);
     return;
   }
 
