@@ -36,6 +36,26 @@ pub struct ToolNote {
     pub args_preview: String,
     pub result_preview: Option<String>,
     pub duration_ms: Option<u64>,
+    /// 并发批次号（FFI 17）：同一批并发执行的只读工具共用一个非零批次号（每回合内从 1 递增），单独执行的为 0。
+    pub batch: u32,
+}
+
+/// 主动想起放进包尾的一条记忆（FFI 17，给界面的 `onMemoryRecall`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallNote {
+    pub ptr: String,
+    /// 命中处前后截出来，不超过 200 字。
+    pub snippet: String,
+    pub score: f64,
+    /// 检索面：`sessions` / `ledger` / `docs`。
+    pub surface: String,
+    /// 记忆同步进来的账本行：「来自 <电脑名>」；别的为 `None`。
+    pub origin: Option<String>,
+    /// 命中会话帧时：那个会话的 id 和标题。
+    pub session_id: Option<String>,
+    pub session_title: Option<String>,
+    /// 那一条的时间（本地时区 RFC 3339）；书房条目为 `None`。
+    pub t: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +109,16 @@ pub trait TurnIo: Send + Sync {
     fn close_steers(&self) -> Vec<String> {
         self.take_steers()
     }
+
+    /// 回合以非取消的方式结束（步数上限、熔断、失败、结果不明）时调用（H-04）：**原子地**取走剩下的全部插话并关门，
+    /// 之后的插话要明确报错。回合把取到的落成 `steer:true` 的 user 帧，留在会话里，下一回合自然进上下文。
+    /// 默认实现只是取走；界面那一侧（soul-ffi）要实现成真正原子的。
+    fn drain_steers(&self) -> Vec<String> {
+        self.take_steers()
+    }
+
+    /// 主动想起把一条记忆放进了这一轮的包尾（FFI 17）。只投递，不做重活；默认什么都不做。
+    fn memory_recall(&self, _recall: RecallNote) {}
 }
 
 /// 什么都不做的实现：问题一律当作关掉弹窗，审批一律拒绝。

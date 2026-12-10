@@ -94,7 +94,8 @@ pub struct CompactOutcome {
     pub degrade_reason: Option<String>,
 }
 
-/// 读帧：全部读出后取最后 min(2000, max(60, max_frames)) 帧（等价电脑端 `tailFrames`）。
+/// 读帧：最后 min(2000, max(60, max_frames)) 帧（等价电脑端 `tailFrames`）。
+/// S-03：按索引偏移只读这几帧，不整读帧文件；图片只留占位（张数不变——压缩只用到「[附带 N 张图片]」），原文不读进内存。
 fn load_tail(store: &SessionStore, sid: &str, max_frames: usize) -> io::Result<Vec<Frame>> {
     if sid.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "compactNativeSession 需要有效的 store 与 sessionId"));
@@ -102,10 +103,8 @@ fn load_tail(store: &SessionStore, sid: &str, max_frames: usize) -> io::Result<V
     if !store.exists(sid) {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("会话不存在：{sid}")));
     }
-    let mut frames = store.load(sid)?;
     let n = (if max_frames == 0 { 400 } else { max_frames }).clamp(60, 2000);
-    frames.drain(..frames.len().saturating_sub(n));
-    Ok(frames)
+    store.load_tail(sid, n, crate::session::store::ImagePolicy::Stub)
 }
 
 fn skeleton_for(store: &SessionStore, plan: &commit::Plan<'_>, raw: &[&Frame], opts: &CompactOptions, now_ms: i64) -> io::Result<timeline::Skeleton> {

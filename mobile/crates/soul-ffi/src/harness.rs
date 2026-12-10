@@ -2,7 +2,7 @@
 //!
 //! 只做类型映射；合成规则在 `soul_llm::model_profile`，预算与水位在 `soul_core::agent::window`。
 
-use soul_core::agent::window::{Level, effective_budget, usage_ratio, window_usage};
+use soul_core::agent::window::{Level, effective_budget_with, usage_ratio, window_usage};
 use soul_llm::model_profile::{EffectiveModel, ModelOverride as LlmModelOverride, WindowSource as LlmWindowSource, validate_override};
 
 use crate::engine::SoulEngine;
@@ -130,12 +130,13 @@ fn from_llm(provider: &str, model: &str, o: &LlmModelOverride) -> ModelOverride 
 }
 
 /// 这个模型每一步的预算：按窗口算，再和换气设置里的上下文上限取小。
-fn budget_of(e: &EffectiveModel, cap: u64) -> u64 {
-    effective_budget(e.context_window, u64::from(e.max_output_tokens), cap)
+/// 和回合循环同一个算法，比例取换气设置里的 `budgetRatio`（FFI 17）。
+fn budget_of(e: &EffectiveModel, cap: u64, ratio: f64) -> u64 {
+    effective_budget_with(e.context_window, u64::from(e.max_output_tokens), cap, ratio)
 }
 
-fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64) -> ModelProfileView {
-    let budget_tokens = budget_of(&e, cap);
+fn view(e: EffectiveModel, ov: Option<LlmModelOverride>, cap: u64, ratio: f64) -> ModelProfileView {
+    let budget_tokens = budget_of(&e, cap, ratio);
     ModelProfileView {
         user_override: ov.as_ref().map(|o| from_llm(&e.provider, &e.model, o)),
         provider: e.provider,
@@ -167,7 +168,8 @@ impl SoulEngine {
     /// 某个模型生效后的能力和预算（覆写 > 预设 > 保守默认）。
     pub fn model_profile(&self, provider: String, model: String) -> Result<ModelProfileView, SoulError> {
         let (e, ov) = self.inner.llm.effective(&provider, &model)?;
-        Ok(view(e, ov, self.inner.agent.config().max_tokens))
+        let cfg = self.inner.agent.config();
+        Ok(view(e, ov, cfg.max_tokens, cfg.budget_ratio))
     }
 
     /// 写入一个模型的覆写；任一项越界整包拒绝。全部字段都为空等于清除。
@@ -205,7 +207,7 @@ impl SoulEngine {
         let level = wm.level(ratio);
         Ok(ContextVitals {
             session_id,
-            budget_tokens: budget_of(&e, cfg.max_tokens),
+            budget_tokens: budget_of(&e, cfg.max_tokens, cfg.budget_ratio),
             provider: e.provider,
             model: e.model,
             estimated_tokens: usage.estimated_tokens,

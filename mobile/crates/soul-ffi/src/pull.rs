@@ -181,7 +181,7 @@ impl<T> Queue<T> {
 
 // —— 回合事件 ——
 
-/// 回合里的一个事件：`TurnObserver` 的 8 个方法各对应一个变体，字段就是方法参数。
+/// 回合里的一个事件：`TurnObserver` 的 9 个方法各对应一个变体，字段就是方法参数。
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum TurnEvent {
     State { turn_id: String, state: TurnState },
@@ -191,6 +191,8 @@ pub enum TurnEvent {
     AskUser { turn_id: String, request: AskUserRequest },
     Approval { turn_id: String, request: ApprovalRequest },
     Usage { turn_id: String, usage: UsageView },
+    /// 主动想起把一条旧记忆放进了包尾（FFI 17）。
+    MemoryRecall { turn_id: String, recall: MemoryRecall },
     /// 恰好一次，而且是最后一条。
     Finished { turn_id: String, summary: TurnSummary },
 }
@@ -266,6 +268,11 @@ impl TurnObserver for TurnSink {
 
     fn on_usage(&self, turn_id: String, usage: UsageView) -> Result<(), UiCallbackError> {
         self.0.push(TurnEvent::Usage { turn_id, usage }, false);
+        Ok(())
+    }
+
+    fn on_memory_recall(&self, turn_id: String, recall: MemoryRecall) -> Result<(), UiCallbackError> {
+        self.0.push(TurnEvent::MemoryRecall { turn_id, recall }, false);
         Ok(())
     }
 

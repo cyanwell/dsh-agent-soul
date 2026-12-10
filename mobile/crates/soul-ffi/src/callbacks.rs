@@ -23,6 +23,8 @@ pub trait TurnObserver: Send + Sync {
     fn on_ask_user(&self, turn_id: String, request: AskUserRequest) -> Result<(), UiCallbackError>;
     fn on_approval(&self, turn_id: String, request: ApprovalRequest) -> Result<(), UiCallbackError>;
     fn on_usage(&self, turn_id: String, usage: UsageView) -> Result<(), UiCallbackError>;
+    /// 主动想起把一条旧记忆放进了这一轮的包尾（FFI 17）：每个回合至多一次，在 `on_finished` 之前。
+    fn on_memory_recall(&self, turn_id: String, recall: MemoryRecall) -> Result<(), UiCallbackError>;
     fn on_finished(&self, turn_id: String, summary: TurnSummary) -> Result<(), UiCallbackError>;
 }
 
