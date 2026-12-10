@@ -212,13 +212,13 @@ fn map_status(status: u16, v: &Value) -> LinkError {
         // 记忆同步（MEMSYNC-PROTOCOL.md 第 5 节）
         (403, "MEMSYNC_DISABLED") => LinkError::Gate {
             code: "MEMSYNC_DESKTOP_DISABLED",
-            detail: detail("电脑端没有打开记忆同步，或不允许这个方向：在电脑的「手机配对」页里打开"),
+            detail: detail("电脑端没有打开记忆同步，或不允许这个方向：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里打开（桌面版的设置里没有这个开关）"),
         },
         (403, "MEMSYNC_INSTANCE_MISMATCH") => LinkError::Gate { code: "MEMSYNC_INSTANCE_MISMATCH", detail: detail("电脑端发现这台手机换了实例 ID，拒绝同步") },
         (409, "MEMSYNC_SELF_LOOP") => LinkError::Gate { code: "MEMSYNC_SELF_LOOP", detail: detail("电脑端收到的是它自己发出的页") },
         (409, "MEMSYNC_ORIGIN_CHANGED") => LinkError::Gate {
             code: "MEMSYNC_ORIGIN_CHANGED",
-            detail: detail("电脑端认为这台手机的账本换了：请到电脑的「手机配对」页处理"),
+            detail: detail("电脑端认为这台手机的账本换了：用电脑浏览器打开 AgentSoul 网页面板的「手机配对」页（/pairing），在「记忆同步」里点「重置这台手机的同步纪元」"),
         },
         (400, "MEMSYNC_BAD_PAGE") => LinkError::Gate { code: "MEMSYNC_BAD_PAGE", detail: detail("电脑端说这一页的格式不对") },
         (403, "MEMSYNC_READONLY") => LinkError::Gate { code: "MEMSYNC_READONLY", detail: detail("电脑端是只读部署，不收推送") },

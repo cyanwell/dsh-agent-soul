@@ -534,6 +534,8 @@ pub fn move_session(from: &SessionStore, to: &SessionStore, sid: &str) -> io::Re
 }
 
 /// 删除一个会话：先整个目录改名进 `sessions-trash/`（运行时区），再删掉；删到一半被杀也只在回收站里留残骸。
+/// 然后立即摘掉它在 2-gram 索引里的来源和分片：索引分片里存着正文，不摘的话删掉的话还能被检索到、还会进导出包。
+/// 摘索引失败只记日志——会话已经没了，下一次索引更新会再摘一遍，检索时也会按会话是否还在过滤。
 pub fn delete_session(store: &SessionStore, sid: &str) -> io::Result<()> {
     let src = store.dir(sid)?;
     if !src.join(FRAMES_FILE).is_file() {
@@ -544,7 +546,11 @@ pub fn delete_session(store: &SessionStore, sid: &str) -> io::Result<()> {
     let dst = trash.join(format!("{sid}-{}", super::frame::now_ms()));
     fs::rename(&src, &dst)?;
     store.lock_seq().remove(sid);
-    fs::remove_dir_all(&dst)
+    fs::remove_dir_all(&dst)?;
+    if let Err(e) = crate::echo::ngram::forget_session(&store.paths, sid) {
+        tracing::warn!("删除会话后摘索引失败（下一次索引更新会再摘）：{e}");
+    }
+    Ok(())
 }
 /// 重建一个会话目录的索引（和写帧互斥）。
 pub fn rebuild_index_at(dir: &Path) -> io::Result<()> {
