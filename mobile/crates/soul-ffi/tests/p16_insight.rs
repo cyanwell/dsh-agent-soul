@@ -404,3 +404,56 @@ async fn storage_usage_by_top_level_dir() {
     assert!(part("sessions").files >= 1 && part("soul").files >= 1, "{u:?}");
     assert!(part("other").files >= 1, "install.json 在数据根下：{u:?}");
 }
+
+// —— 会话诊断 ——
+
+/// sessionDiagnose：包 soul-core 的判据库。绕圈能认出来、带范围门牌、能用 echoOpen 打开；按类型过滤；
+/// 片段 id 找会话；归档区也能诊断；没有这个会话报 NotFound；只读，一个字节都不写。
+#[test]
+fn session_diagnose_finds_spin_and_opens_ptr() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path(), true));
+    let (looping, calm) = {
+        let store = SessionStore::new(core_paths(dir.path()));
+        let looping = store.create(Some("绕圈的会话")).unwrap().id;
+        for i in 0..3 {
+            let id = format!("c{i}");
+            let call: Map<_, _> = json!({"callId": id, "name": "read_file", "args": {"path": "a.txt"}}).as_object().cloned().unwrap();
+            store.append(&looping, FrameType::ToolCall, call).unwrap();
+            let res: Map<_, _> = json!({"callId": id, "name": "read_file", "content": "[失败] 没有这个文件"}).as_object().cloned().unwrap();
+            store.append(&looping, FrameType::ToolResult, res).unwrap();
+        }
+        let calm = store.create(Some("平静的会话")).unwrap().id;
+        let mut m = Map::new();
+        m.insert("text".into(), json!("今天一切正常"));
+        store.append(&calm, FrameType::User, m).unwrap();
+        (looping, calm)
+    };
+    let (engine, _e) = open(dir.path(), true);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let before = snapshot(&data_root(dir.path()));
+
+    let f = rt.block_on(engine.session_diagnose(Some(looping.clone()), None, 10)).unwrap();
+    let spin: Vec<&DiagFinding> = f.iter().filter(|x| x.kind == DiagKind::Spin).collect();
+    assert_eq!(spin.len(), 1, "{f:#?}");
+    let s = spin[0];
+    assert_eq!((s.session_id.as_str(), s.count, s.alive), (looping.as_str(), 3, None));
+    assert_eq!(s.ptr, format!("v4log:{looping}#seq={}-{}", s.from_seq, s.to_seq));
+    assert!(s.sample.as_deref().is_some_and(|x| x.starts_with("read_file")) && !s.summary.is_empty(), "{s:?}");
+    let opened = engine.echo_open(s.ptr.clone(), 0).unwrap();
+    assert!(opened.segments.len() >= 5 && opened.segments.iter().any(|g| g.text.contains("没有这个文件")), "{opened:#?}");
+
+    // 按类型过滤；平静的会话没有候选；片段 id 也找得到
+    assert!(rt.block_on(engine.session_diagnose(Some(looping.clone()), Some(DiagKind::Dup), 10)).unwrap().is_empty());
+    assert!(rt.block_on(engine.session_diagnose(Some(calm.clone()), None, 10)).unwrap().is_empty());
+    let frag = &looping[looping.len() - 8..];
+    assert_eq!(rt.block_on(engine.session_diagnose(Some(frag.into()), Some(DiagKind::Spin), 10)).unwrap().len(), 1);
+    // 没有这个会话
+    assert!(is_not_found(rt.block_on(engine.session_diagnose(Some("s_ffffffffffffffff".into()), None, 10))));
+    // 只读
+    assert_eq!(snapshot(&data_root(dir.path())), before, "诊断不写任何东西");
+
+    // 归档区的会话照样能诊断
+    engine.archive_session(looping.clone()).unwrap();
+    assert_eq!(rt.block_on(engine.session_diagnose(Some(looping.clone()), Some(DiagKind::Spin), 10)).unwrap().len(), 1);
+}

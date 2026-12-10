@@ -75,7 +75,7 @@ fn live_memsync_roundtrip_with_real_desktop() {
     assert_eq!((s2.pulled_total, s2.pushed_total), (s.pulled_total, s.pushed_total), "重跑不应新增");
 
     // 手机账本里拉进来的行带来源
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     let imported: Vec<_> = page.entries.iter().filter(|e| e.imported).collect();
     println!("手机账本：共 {} 行，其中导入 {} 行；导入样例：{:?}", page.entries.len(), imported.len(), imported.iter().take(2).map(|e| (&e.text, &e.origin)).collect::<Vec<_>>());
     assert!(imported.len() >= 3);

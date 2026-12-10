@@ -805,7 +805,13 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `StorageUsage { totalBytes, freeBytes: ULong?, parts: List<StoragePart> }`：
   - `StoragePart { name, bytes, files, complete }`。除了数据目录的各个子目录，还有 `workspace`（工作区）和 `other`（没归类的）两部分；
   - 每部分最多数 20 万个文件，超了 `complete = false`。
-- `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。`DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score }`，`ptr` 是范围门牌。
+- `DiagKind` 取 `Spin` / `Empty` / `Repeat` / `Dup`。
+- `DiagFinding { sessionId, kind, fromSeq, toSeq, ptr, summary, score, count: UInt, sample: String?, alive: Boolean? }`：
+  - `ptr` 是范围门牌，用 `echoOpen` 打开；
+  - `count` 是涉及几次（绕圈、空转、重复的条数，重影多写的帧数）；
+  - `sample` 是样本：绕圈给调用指纹，重复给文本指纹，其他类型为 null；
+  - `alive` 只有 `Dup` 有，表示最近 30 分钟内还在发生，其他类型一律为 null。
+- `sessionDiagnose` 的 `sessionId`：为空时取最近更新的会话；给了就先按完整 id 找（活动区、归档区都行），再按片段找，片段只认能唯一对上的一个。找不到报 `NotFound`。`limit` 夹在 1..=100。只读，不写任何东西。和模型工具 `soul_diagnose` 用同一套判据（dshgo 移植的 `soul_core::diagnose`）。
 - `VitalsView` 加 `indexUnits: ULong = 0`、`indexUpdatedAt: String? = null`、`stallBreaks: ULong = 0`、`recallPushes: ULong = 0`。
 
 #### G. 供应商
