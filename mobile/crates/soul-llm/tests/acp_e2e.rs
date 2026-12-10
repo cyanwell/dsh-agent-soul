@@ -129,7 +129,7 @@ async fn run_scenario(link: &dyn AcpLink, record_to: Option<&mut Option<soul_llm
     let mut stops = Vec::new();
     for t in ["你好", "用工具读一下", "问我名字"] {
         let r = conn.prompt(&PromptRequest { session_id: first.clone(), prompt: text(t), meta: None }, &cancel).await.expect(t);
-        stops.push(r.stop_reason);
+        stops.push(r.stop());
     }
     // 慢回合：看到「我想想……」就 session/cancel，照旧等它以 cancelled 结束
     let slow = tokio::spawn({
@@ -140,7 +140,7 @@ async fn run_scenario(link: &dyn AcpLink, record_to: Option<&mut Option<soul_llm
     });
     let sid = tokio::time::timeout(Duration::from_secs(10), slow_rx.recv()).await.expect("等「我想想」").unwrap();
     conn.cancel_turn(&sid).await.unwrap();
-    stops.push(slow.await.unwrap().expect("慢回合").stop_reason);
+    stops.push(slow.await.unwrap().expect("慢回合").stop());
 
     let ledger_stats = conn.ext_request(ext::method::LEDGER_STATS, json!({}), &cancel).await.unwrap();
 

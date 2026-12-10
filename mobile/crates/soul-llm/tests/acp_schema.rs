@@ -16,11 +16,12 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 use soul_llm::acp::transport::{Dir, frames_from_jsonl};
+use soul_llm::acp::config::SetSessionConfigOptionRequest;
 use soul_llm::acp::types::{
-    CreateElicitationResponse, ElicitationAction, InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionResponse,
+    CloseSessionRequest, CreateElicitationResponse, ElicitationAction, InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionResponse, ResumeSessionRequest, SessionNotification, SetSessionModeRequest,
 };
-use soul_llm::acp::{ContentBlock, Message, RequestId};
+use soul_llm::acp::{ConfigOption, ConfigValue, ContentBlock, Message, RequestId};
 
 fn schema_path() -> PathBuf {
     if let Ok(p) = std::env::var("ACP_SCHEMA_V1") {
@@ -266,7 +267,33 @@ fn our_serialized_types_conform() {
         ("CreateElicitationResponse", serde_json::to_value(CreateElicitationResponse { action: ElicitationAction::Cancel, meta: None }).unwrap()),
         ("CancelNotification", json!({"sessionId": "s"})),
         ("CancelRequestNotification", json!({"requestId": 3})),
+        (
+            "SetSessionConfigOptionRequest",
+            serde_json::to_value(SetSessionConfigOptionRequest { session_id: "s".into(), config_id: "effort".into(), value: ConfigValue::Choice("high".into()), meta: None }).unwrap(),
+        ),
+        (
+            "SetSessionConfigOptionRequest",
+            serde_json::to_value(SetSessionConfigOptionRequest { session_id: "s".into(), config_id: "brave".into(), value: ConfigValue::Bool(true), meta: None }).unwrap(),
+        ),
+        ("SetSessionModeRequest", serde_json::to_value(SetSessionModeRequest { session_id: "s".into(), mode_id: "ask".into(), meta: None }).unwrap()),
+        ("ResumeSessionRequest", serde_json::to_value(ResumeSessionRequest { session_id: "s".into(), cwd: "/soul".into(), mcp_servers: vec![], meta: None }).unwrap()),
+        ("CloseSessionRequest", serde_json::to_value(CloseSessionRequest { session_id: "s".into(), meta: None }).unwrap()),
     ];
+    // 配置项：读进来再写出去，仍要符合 schema（含分组、开关）
+    for raw in [
+        json!({"id": "effort", "name": "思考", "category": "thought_level", "type": "select", "currentValue": "high", "options": [{"value": "low", "name": "低"}, {"value": "high", "name": "高"}]}),
+        json!({"id": "model", "name": "模型", "category": "model", "type": "select", "currentValue": "a", "options": [{"group": "g", "name": "一组", "options": [{"value": "a", "name": "A"}]}]}),
+        json!({"id": "brave", "name": "大胆", "type": "boolean", "currentValue": true}),
+    ] {
+        let o: ConfigOption = serde_json::from_value(raw).unwrap();
+        let v = serde_json::to_value(&o).unwrap();
+        let errs = s.check("SessionConfigOption", &v);
+        assert!(errs.is_empty(), "SessionConfigOption {v}：{errs:?}");
+        let u = json!({"sessionId": "s", "update": {"sessionUpdate": "config_option_update", "configOptions": [v]}});
+        let n: SessionNotification = serde_json::from_value(u).unwrap();
+        let errs = s.check("SessionNotification", &serde_json::to_value(&n).unwrap());
+        assert!(errs.is_empty(), "config_option_update：{errs:?}");
+    }
     let mut bad = Vec::new();
     for (def, v) in &samples {
         for e in s.check(def, v) {

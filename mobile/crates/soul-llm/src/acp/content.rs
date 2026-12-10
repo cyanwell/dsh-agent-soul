@@ -8,6 +8,7 @@ use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use super::config::{ConfigOptionUpdate, CurrentModeUpdate};
 use super::de::{Meta, lenient, lenient_opt_vec, lenient_vec, str_enum, tag_of, tagged};
 
 // —— 内容块 ——
@@ -329,7 +330,11 @@ pub enum SessionUpdate {
     ToolCallUpdate(ToolCallUpdate),
     Plan(Plan),
     UsageUpdate(UsageUpdate),
-    /// 这一期不解析的种类（命令列表、模式、配置项、会话信息、提示、换气、子代理……）：原样保留。
+    /// 配置项整份替换（模型、思考档位……）。连接按会话记下最新一份。
+    ConfigOptionUpdate(ConfigOptionUpdate),
+    /// 会话模式变了（旧接口）。
+    CurrentModeUpdate(CurrentModeUpdate),
+    /// 这一期不解析的种类（命令列表、会话信息、提示、换气、子代理……）：原样保留。
     Other { kind: String, raw: Value },
 }
 
@@ -343,6 +348,8 @@ impl SessionUpdate {
             SessionUpdate::ToolCallUpdate(_) => "tool_call_update",
             SessionUpdate::Plan(_) => "plan",
             SessionUpdate::UsageUpdate(_) => "usage_update",
+            SessionUpdate::ConfigOptionUpdate(_) => "config_option_update",
+            SessionUpdate::CurrentModeUpdate(_) => "current_mode_update",
             SessionUpdate::Other { kind, .. } => kind,
         }
     }
@@ -357,6 +364,8 @@ impl Serialize for SessionUpdate {
             SessionUpdate::ToolCallUpdate(t) => tagged("sessionUpdate", &k, t),
             SessionUpdate::Plan(p) => tagged("sessionUpdate", &k, p),
             SessionUpdate::UsageUpdate(u) => tagged("sessionUpdate", &k, u),
+            SessionUpdate::ConfigOptionUpdate(c) => tagged("sessionUpdate", &k, c),
+            SessionUpdate::CurrentModeUpdate(c) => tagged("sessionUpdate", &k, c),
             SessionUpdate::Other { raw, .. } => Ok(raw.clone()),
         }
         .map_err(S::Error::custom)?;
@@ -379,6 +388,8 @@ impl<'de> Deserialize<'de> for SessionUpdate {
             "tool_call_update" => SessionUpdate::ToolCallUpdate(from::<D, _>(v)?),
             "plan" => SessionUpdate::Plan(from::<D, _>(v)?),
             "usage_update" => SessionUpdate::UsageUpdate(from::<D, _>(v)?),
+            "config_option_update" => SessionUpdate::ConfigOptionUpdate(from::<D, _>(v)?),
+            "current_mode_update" => SessionUpdate::CurrentModeUpdate(from::<D, _>(v)?),
             _ => SessionUpdate::Other { kind, raw: v },
         })
     }
@@ -419,6 +430,11 @@ mod tests {
             json!({"sessionUpdate": "plan", "entries": [{"content": "回答", "priority": "high", "status": "completed"}]}),
             json!({"sessionUpdate": "usage_update", "used": 100, "size": 1000, "cost": {"amount": 0.01, "currency": "USD"}}),
             json!({"sessionUpdate": "available_commands_update", "availableCommands": [{"name": "体检", "description": "x"}]}),
+            json!({"sessionUpdate": "config_option_update", "configOptions": [
+                {"id": "effort", "name": "思考", "category": "thought_level", "type": "select", "currentValue": "high",
+                 "options": [{"value": "low", "name": "低"}, {"value": "high", "name": "高"}]},
+                {"id": "brave", "name": "大胆", "type": "boolean", "currentValue": false}]}),
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": "code"}),
         ];
         for c in cases {
             let u: SessionUpdate = rt(c.clone());

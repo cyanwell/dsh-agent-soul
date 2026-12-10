@@ -9,6 +9,10 @@
 //!   **先答者生效**：句柄丢了没答，自动按默认值答（审批 = cancelled、提问 = cancel、扩展请求 = -32601）；
 //!   已经被 `cancel_turn` 或对方的 `$/cancel_request` 答掉的，再答返回 `false`。
 //! - 我们不声明 `fs` / `terminal` 能力，agent 发来这类请求一律回 -32601。
+//! - 配置状态：新建 / 载入 / 恢复 / 设值的结果和 `config_option_update` / `current_mode_update` 推送，都在读线程里按线上
+//!   顺序合进每个会话的 [`SessionConfigState`]（推送比 session/new 的结果先到也接得住，谁后到听谁的）。
+//!   设值前按这份校验，绝不发列表外的值。
+//! - 握手后，对方没声明的方法（list / load / resume / close）不发，报 `Unsupported`；能力字段为 null 也算没声明。
 //! - 事件通道要有人一直读：读的人不读，响应也会被堵住。
 
 use std::collections::HashMap;
@@ -23,10 +27,13 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::config::{self, ConfigCategory, ConfigKind, ConfigOption, ConfigValue, SessionModeState, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse};
+use super::content::SessionUpdate;
 use super::ext;
-use super::rpc::{Message, RequestId, RpcError};
+use super::rpc::{Message, RequestId, RpcError, code};
 use super::transport::{AcpStream, StreamStatus};
 use super::types::{
+    AgentCapabilities, CloseSessionRequest, EmptyResponse, ResumeSessionRequest, ResumeSessionResponse, SetSessionModeRequest,
     CancelRequestNotification, CompleteElicitationNotification, CreateElicitationRequest, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PROTOCOL_VERSION, PermissionOptionKind, PromptRequest,
     PromptResponse, RequestPermissionRequest, SessionNotification, method,
@@ -63,7 +70,9 @@ pub enum AcpError {
     Decode { method: String, detail: String },
     /// 对方只支持别的协议版本。
     Version { agent: u16 },
-    /// 调用参数不对（扩展方法名不带 `_` 之类）。
+    /// 对方握手时没声明支持这个方法（能力字段缺或为 null），没发出去。
+    Unsupported { method: String },
+    /// 调用参数不对（扩展方法名不带 `_`、配置值不在列表里之类），没发出去。
     Invalid(String),
 }
 
@@ -77,8 +86,35 @@ impl AcpError {
             AcpError::Closed { .. } => "ACP_CLOSED",
             AcpError::Decode { .. } => "ACP_DECODE",
             AcpError::Version { .. } => "ACP_VERSION",
+            AcpError::Unsupported { .. } => "ACP_UNSUPPORTED",
             AcpError::Invalid(_) => "ACP_INVALID",
         }
+    }
+
+    /// 对方要求先登录（-32000）：界面单独提示「去电脑上登录这个后端」，别当成一般失败。
+    pub fn is_auth_required(&self) -> bool {
+        matches!(self, AcpError::Rpc { error, .. } if error.code == code::AUTH_REQUIRED)
+    }
+}
+
+/// 一个会话的配置状态：最新一份配置项和模式。按线上收到的先后更新（结果和推送谁后到听谁的）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionConfigState {
+    pub options: Vec<ConfigOption>,
+    pub modes: Option<SessionModeState>,
+}
+
+impl SessionConfigState {
+    pub fn option(&self, id: &str) -> Option<&ConfigOption> {
+        self.options.iter().find(|o| o.id == id)
+    }
+    /// 第一个单选的思考档位项（规范：同类有多个时，排前面的优先）。
+    pub fn thought_level(&self) -> Option<&ConfigOption> {
+        self.options.iter().find(|o| o.is_thought_level() && matches!(o.kind, ConfigKind::Select { .. }))
+    }
+    /// 第一个单选的模型项。
+    pub fn model(&self) -> Option<&ConfigOption> {
+        self.options.iter().find(|o| o.category == Some(ConfigCategory::Model) && matches!(o.kind, ConfigKind::Select { .. }))
     }
 }
 
@@ -92,6 +128,7 @@ impl fmt::Display for AcpError {
             AcpError::Closed { reason: None } => f.write_str("连接已关闭"),
             AcpError::Decode { method, detail } => write!(f, "{method} 的结果看不懂：{detail}"),
             AcpError::Version { agent } => write!(f, "对方只支持 ACP 协议版本 {agent}，手机端是 {PROTOCOL_VERSION}"),
+            AcpError::Unsupported { method } => write!(f, "对方没声明支持 {method}"),
             AcpError::Invalid(d) => write!(f, "参数不对：{d}"),
         }
     }
@@ -147,13 +184,25 @@ struct Incoming {
     session_id: Option<String>,
 }
 
+/// 一个在等响应的请求。方法名和参数里的会话 / 模式记下来，响应到达时（在读线程里、按线上顺序）更新配置状态。
+struct Pending {
+    tx: oneshot::Sender<Result<Value, RpcError>>,
+    method: String,
+    session: Option<String>,
+    mode: Option<String>,
+}
+
 struct Inner {
     tx: Mutex<Option<mpsc::Sender<String>>>,
     next_id: AtomicI64,
-    pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>>,
+    pending: Mutex<HashMap<RequestId, Pending>>,
     incoming: Mutex<HashMap<RequestId, Incoming>>,
     closed: CancellationToken,
     close_reason: Mutex<Option<String>>,
+    /// 握手时对方声明的能力（没握手前是 None，这时不拦）。
+    agent_caps: Mutex<Option<AgentCapabilities>>,
+    /// 每个会话的配置状态。推送可能比 session/new 的结果先到，所以按 sessionId 记，不要求先认识这个会话。
+    configs: Mutex<HashMap<String, SessionConfigState>>,
     opts: ClientOptions,
 }
 
@@ -197,6 +246,51 @@ impl Inner {
         }
         self.send_now(Message::Response { id: id.clone(), result });
         true
+    }
+
+    /// 结果到达时更新配置状态（在读线程里，按线上顺序）。
+    fn apply_result(&self, p: &Pending, v: &Value) {
+        let sid = match p.method.as_str() {
+            method::SESSION_NEW => v.get("sessionId").and_then(Value::as_str).map(str::to_string),
+            method::SESSION_LOAD | method::SESSION_RESUME | method::SESSION_SET_CONFIG_OPTION | method::SESSION_SET_MODE | method::SESSION_CLOSE => p.session.clone(),
+            _ => None,
+        };
+        let Some(sid) = sid else { return };
+        let mut configs = lock(&self.configs);
+        if p.method == method::SESSION_CLOSE {
+            configs.remove(&sid);
+            return;
+        }
+        let st = configs.entry(sid).or_default();
+        if p.method == method::SESSION_SET_MODE {
+            if let (Some(mode), Some(modes)) = (&p.mode, st.modes.as_mut()) {
+                modes.current_mode_id = mode.clone();
+            }
+            return;
+        }
+        // 结果里没带的就不动（可能是更早的推送给的）
+        if let Some(items) = v.get("configOptions").and_then(Value::as_array) {
+            st.options = items.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect();
+        }
+        if let Some(modes) = v.get("modes").and_then(|x| serde_json::from_value::<SessionModeState>(x.clone()).ok()) {
+            st.modes = Some(modes);
+        }
+    }
+
+    /// 推送到达时更新配置状态。
+    fn apply_update(&self, session_id: &str, u: &SessionUpdate) {
+        let mut configs = lock(&self.configs);
+        match u {
+            SessionUpdate::ConfigOptionUpdate(c) => configs.entry(session_id.to_string()).or_default().options = c.config_options.clone(),
+            SessionUpdate::CurrentModeUpdate(c) => {
+                let st = configs.entry(session_id.to_string()).or_default();
+                match st.modes.as_mut() {
+                    Some(m) => m.current_mode_id = c.current_mode_id.clone(),
+                    None => st.modes = Some(SessionModeState { current_mode_id: c.current_mode_id.clone(), available_modes: vec![], meta: None }),
+                }
+            }
+            _ => {}
+        }
     }
 
     fn shut(&self, reason: Option<String>) {
@@ -350,6 +444,8 @@ impl AcpConnection {
             incoming: Mutex::new(HashMap::new()),
             closed: CancellationToken::new(),
             close_reason: Mutex::new(None),
+            agent_caps: Mutex::new(None),
+            configs: Mutex::new(HashMap::new()),
             opts,
         });
         tokio::spawn(reader(Arc::downgrade(&inner), rx, status, ev_tx));
@@ -386,7 +482,9 @@ impl AcpConnection {
         }
         let id = RequestId::Number(self.inner.next_id.fetch_add(1, Ordering::SeqCst));
         let (otx, orx) = oneshot::channel();
-        lock(&self.inner.pending).insert(id.clone(), otx);
+        let field = |k: &str| params.get(k).and_then(Value::as_str).map(str::to_string);
+        let mode = if method == method::SESSION_SET_MODE { field("modeId") } else { None };
+        lock(&self.inner.pending).insert(id.clone(), Pending { tx: otx, method: method.to_string(), session: field("sessionId"), mode });
         if let Err(e) = self.inner.send(Message::request(id.clone(), method, Some(params))).await {
             lock(&self.inner.pending).remove(&id);
             return Err(e);
@@ -432,7 +530,26 @@ impl AcpConnection {
         if r.protocol_version != PROTOCOL_VERSION {
             return Err(AcpError::Version { agent: r.protocol_version });
         }
+        *lock(&self.inner.agent_caps) = Some(r.agent_capabilities.clone());
         Ok(r)
+    }
+
+    /// 握手时对方声明的能力。
+    pub fn agent_capabilities(&self) -> Option<AgentCapabilities> {
+        lock(&self.inner.agent_caps).clone()
+    }
+
+    /// 某个会话最新的配置项和模式（新建 / 载入 / 恢复的结果和 `config_option_update` 推送，按线上顺序合并）。
+    pub fn session_config(&self, session_id: &str) -> Option<SessionConfigState> {
+        lock(&self.inner.configs).get(session_id).cloned()
+    }
+
+    /// 握手过、对方又没声明支持：不发，报 `Unsupported`（能力字段缺和 null 都算没声明）。没握手时不拦。
+    fn require(&self, method: &str, declared: impl Fn(&AgentCapabilities) -> bool) -> Result<(), AcpError> {
+        match lock(&self.inner.agent_caps).as_ref() {
+            Some(c) if !declared(c) => Err(AcpError::Unsupported { method: method.into() }),
+            _ => Ok(()),
+        }
     }
 
     pub async fn new_session(&self, req: &NewSessionRequest, cancel: &CancellationToken) -> Result<NewSessionResponse, AcpError> {
@@ -440,12 +557,100 @@ impl AcpConnection {
     }
 
     pub async fn list_sessions(&self, req: &ListSessionsRequest, cancel: &CancellationToken) -> Result<ListSessionsResponse, AcpError> {
+        self.require(method::SESSION_LIST, |c| c.session_capabilities.list.is_some())?;
         self.request(method::SESSION_LIST, req, Some(self.inner.opts.request_timeout), cancel).await
     }
 
     /// 载入会话。回放的历史先以 `Update` 事件到达，最后才返回。
     pub async fn load_session(&self, req: &LoadSessionRequest, cancel: &CancellationToken) -> Result<LoadSessionResponse, AcpError> {
+        self.require(method::SESSION_LOAD, |c| c.load_session)?;
         self.request(method::SESSION_LOAD, req, Some(self.inner.opts.load_timeout), cancel).await
+    }
+
+    /// 恢复会话：接着用，不回放历史。
+    pub async fn resume_session(&self, req: &ResumeSessionRequest, cancel: &CancellationToken) -> Result<ResumeSessionResponse, AcpError> {
+        self.require(method::SESSION_RESUME, |c| c.session_capabilities.resume.is_some())?;
+        self.request(method::SESSION_RESUME, req, Some(self.inner.opts.load_timeout), cancel).await
+    }
+
+    /// 关会话：对方释放资源；这里也丢掉它的配置状态。
+    pub async fn close_session(&self, session_id: &str, cancel: &CancellationToken) -> Result<(), AcpError> {
+        self.require(method::SESSION_CLOSE, |c| c.session_capabilities.close.is_some())?;
+        let req = CloseSessionRequest { session_id: session_id.into(), meta: None };
+        let _: EmptyResponse = self.request(method::SESSION_CLOSE, &req, Some(self.inner.opts.request_timeout), cancel).await?;
+        Ok(())
+    }
+
+    /// 切会话模式（旧接口）。`mode_id` 必须是对方给的 `availableModes` 里的，否则不发。
+    pub async fn set_mode(&self, session_id: &str, mode_id: &str, cancel: &CancellationToken) -> Result<(), AcpError> {
+        let known = self.session_config(session_id).and_then(|s| s.modes).ok_or_else(|| AcpError::Invalid(format!("会话 {session_id} 没有模式列表")))?;
+        if !known.available_modes.iter().any(|m| m.id == mode_id) {
+            return Err(AcpError::Invalid(format!("{mode_id} 不在会话 {session_id} 的可选模式里")));
+        }
+        let req = SetSessionModeRequest { session_id: session_id.into(), mode_id: mode_id.into(), meta: None };
+        let _: EmptyResponse = self.request(method::SESSION_SET_MODE, &req, Some(self.inner.opts.request_timeout), cancel).await?;
+        Ok(())
+    }
+
+    /// 设一个配置项。**绝不发列表外的值**：单选的值不在 `options` 里、类型对不上、不认识这个配置项，都不发、报 `Invalid`。
+    /// 结果里是设完以后的整份配置，会话的配置状态随之更新。
+    pub async fn set_config_option(&self, session_id: &str, config_id: &str, value: ConfigValue, cancel: &CancellationToken) -> Result<SetSessionConfigOptionResponse, AcpError> {
+        let st = self.session_config(session_id).ok_or_else(|| AcpError::Invalid(format!("还不知道会话 {session_id} 的配置项")))?;
+        let opt = st.option(config_id).ok_or_else(|| AcpError::Invalid(format!("会话 {session_id} 没有配置项 {config_id}")))?;
+        match (&opt.kind, &value) {
+            (ConfigKind::Select { options, .. }, ConfigValue::Choice(v)) if !options.contains(v) => {
+                return Err(AcpError::Invalid(format!("{v} 不在配置项 {config_id} 的可选值里")));
+            }
+            (ConfigKind::Select { .. }, ConfigValue::Choice(_)) | (ConfigKind::Boolean { .. }, ConfigValue::Bool(_)) => {}
+            _ => return Err(AcpError::Invalid(format!("配置项 {config_id} 的类型和要设的值对不上"))),
+        }
+        let req = SetSessionConfigOptionRequest { session_id: session_id.into(), config_id: config_id.into(), value, meta: None };
+        self.request(method::SESSION_SET_CONFIG_OPTION, &req, Some(self.inner.opts.request_timeout), cancel).await
+    }
+
+    /// 设思考档位：在会话的思考档位项里挑最接近 `want` 的值（[`config::resolve_choice`]：同名、max ↔ xhigh、再往低取最近的）。
+    /// 返回实际生效的值；没有档位项、挑不出来时返回 `None`，什么都不发（保持对方的当前值）。和当前值相同也不发。
+    pub async fn set_thought_level(&self, session_id: &str, want: &str, cancel: &CancellationToken) -> Result<Option<String>, AcpError> {
+        let Some(st) = self.session_config(session_id) else { return Ok(None) };
+        let Some(opt) = st.thought_level() else { return Ok(None) };
+        let ConfigKind::Select { current_value, options } = &opt.kind else { return Ok(None) };
+        let Some(v) = config::resolve_choice(options, want) else { return Ok(None) };
+        if &v != current_value {
+            self.set_config_option(session_id, &opt.id, ConfigValue::Choice(v.clone()), cancel).await?;
+        }
+        Ok(Some(v))
+    }
+
+    /// 设模型：只认列表里同名的值（不分大小写），没有就返回 `None`、不发。
+    pub async fn set_model(&self, session_id: &str, want: &str, cancel: &CancellationToken) -> Result<Option<String>, AcpError> {
+        let Some(st) = self.session_config(session_id) else { return Ok(None) };
+        let Some(opt) = st.model() else { return Ok(None) };
+        let ConfigKind::Select { current_value, options } = &opt.kind else { return Ok(None) };
+        let w = want.trim().to_lowercase();
+        let Some(v) = options.choices().iter().find(|c| c.value.to_lowercase() == w).map(|c| c.value.clone()) else { return Ok(None) };
+        if &v != current_value {
+            self.set_config_option(session_id, &opt.id, ConfigValue::Choice(v.clone()), cancel).await?;
+        }
+        Ok(Some(v))
+    }
+
+    /// 先设模型、再设思考档位：换了模型，可选的档位常常跟着变，所以档位按换完以后的那份配置挑（照电脑端插件的顺序）。
+    pub async fn set_model_and_level(
+        &self,
+        session_id: &str,
+        model: Option<&str>,
+        level: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<String>, Option<String>), AcpError> {
+        let m = match model {
+            Some(m) => self.set_model(session_id, m, cancel).await?,
+            None => None,
+        };
+        let l = match level {
+            Some(l) => self.set_thought_level(session_id, l, cancel).await?,
+            None => None,
+        };
+        Ok((m, l))
     }
 
     /// 发一轮，等它停。过程中的更新、审批、提问以事件到达。`cancel` 是硬取消（放弃这个请求）；
@@ -513,12 +718,19 @@ async fn dispatch(inner: &Arc<Inner>, weak: &Weak<Inner>, line: &str, events: &m
         }
     };
     match msg {
-        Message::Response { id, result } => match lock(&inner.pending).remove(&id) {
-            Some(tx) => {
-                let _ = tx.send(result);
+        Message::Response { id, result } => {
+            let pending = lock(&inner.pending).remove(&id);
+            match pending {
+                Some(p) => {
+                    // 先记配置状态（按线上顺序），再交给等的人：它拿到结果时状态已经是新的
+                    if let Ok(v) = &result {
+                        inner.apply_result(&p, v);
+                    }
+                    let _ = p.tx.send(result);
+                }
+                None => log::debug!("acp: 没人等的响应 {id}（可能已超时或取消）"),
             }
-            None => log::debug!("acp: 没人等的响应 {id}（可能已超时或取消）"),
-        },
+        }
         Message::Request { id, method: m, params } => on_request(inner, weak, id, m, params.unwrap_or(Value::Null), events).await,
         Message::Notification { method: m, params } => on_notification(inner, m, params.unwrap_or(Value::Null), events).await,
     }
@@ -562,7 +774,10 @@ async fn bad_params(inner: &Arc<Inner>, id: RequestId, m: &str, e: serde_json::E
 async fn on_notification(inner: &Arc<Inner>, m: String, params: Value, events: &mpsc::Sender<AcpEvent>) {
     match m.as_str() {
         method::SESSION_UPDATE => match serde_json::from_value::<SessionNotification>(params) {
-            Ok(n) => emit(events, AcpEvent::Update(n)).await,
+            Ok(n) => {
+                inner.apply_update(&n.session_id, &n.update);
+                emit(events, AcpEvent::Update(n)).await
+            }
             Err(e) => emit(events, AcpEvent::Malformed { method: m, detail: e.to_string() }).await,
         },
         method::ELICITATION_COMPLETE => match serde_json::from_value::<CompleteElicitationNotification>(params) {
@@ -791,6 +1006,159 @@ mod tests {
         assert!(c.is_closed());
         assert_eq!(c.close_reason().as_deref(), Some("读写出错：测试断线"));
         assert!(matches!(c.notify("x", json!({})).await, Err(AcpError::Closed { .. })));
+    }
+
+    /// 一份配置：思考档位（给定可选值和当前值）、模型（m1 / M2）、一个开关。
+    fn cfg(levels: &[&str], level: &str, model: &str) -> Value {
+        json!([
+            {"id": "effort", "name": "思考", "category": "thought_level", "type": "select", "currentValue": level,
+             "options": levels.iter().map(|v| json!({"value": v, "name": v})).collect::<Vec<_>>()},
+            {"id": "model", "name": "模型", "category": "model", "type": "select", "currentValue": model,
+             "options": [{"value": "m1", "name": "一"}, {"value": "M2", "name": "二"}]},
+            {"id": "brave", "name": "大胆", "type": "boolean", "currentValue": false}
+        ])
+    }
+
+    fn level_of(c: &AcpConnection, sid: &str) -> Option<String> {
+        c.session_config(sid)?.thought_level()?.current_choice().map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn config_state_follows_wire_order_and_never_sends_values_outside_list() {
+        let (c, mut ev, mut p) = setup(ClientOptions::default());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.new_session(&NewSessionRequest { cwd: "/".into(), mcp_servers: vec![], meta: None }, &CancellationToken::new()).await }
+        });
+        let Message::Request { id, .. } = p.recv().await else { panic!() };
+        // 推送比结果先到（这时客户端还不知道 s1）：照样记下；随后到的结果更新，按线上顺序以它为准
+        p.send(Message::notification("session/update", Some(json!({"sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": cfg(&["low", "high"], "low", "m1")}})))).await;
+        p.send(Message::ok(id, json!({"sessionId": "s1", "configOptions": cfg(&["low", "medium", "high"], "medium", "m1")}))).await;
+        assert_eq!(task.await.unwrap().unwrap().config_options.unwrap().len(), 3);
+        assert!(matches!(next_event(&mut ev).await, AcpEvent::Update(_)));
+        assert_eq!(level_of(&c, "s1").as_deref(), Some("medium"), "结果后到，听结果的");
+        // 结果之后的推送（比如对方马上推一份原始配置）：再覆盖
+        p.send(Message::notification("session/update", Some(json!({"sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": cfg(&["low", "high", "xhigh"], "high", "m1")}})))).await;
+        assert!(matches!(next_event(&mut ev).await, AcpEvent::Update(_)));
+        assert_eq!(level_of(&c, "s1").as_deref(), Some("high"));
+
+        // 设档位：max 不在列表里，用 xhigh 替补；对方回整份配置，状态跟着更新
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.set_thought_level("s1", "max", &CancellationToken::new()).await }
+        });
+        let Message::Request { id, method, params } = p.recv().await else { panic!() };
+        assert_eq!((method.as_str(), params.unwrap()), ("session/set_config_option", json!({"sessionId": "s1", "configId": "effort", "value": "xhigh"})));
+        p.send(Message::ok(id, json!({"configOptions": cfg(&["low", "high", "xhigh"], "xhigh", "m1")}))).await;
+        assert_eq!(task.await.unwrap().unwrap().as_deref(), Some("xhigh"));
+        assert_eq!(level_of(&c, "s1").as_deref(), Some("xhigh"));
+
+        // 下面这些都不发：和当前值相同、挑不出来、列表外的值、类型不对、不认识的项或会话
+        assert_eq!(c.set_thought_level("s1", "xhigh", &cancel).await.unwrap().as_deref(), Some("xhigh"));
+        assert_eq!(c.set_thought_level("s1", "banana", &cancel).await.unwrap(), None);
+        for (sid, id, v) in [
+            ("s1", "effort", ConfigValue::Choice("max".into())),
+            ("s1", "effort", ConfigValue::Bool(true)),
+            ("s1", "brave", ConfigValue::Choice("on".into())),
+            ("s1", "nope", ConfigValue::Choice("x".into())),
+            ("s404", "effort", ConfigValue::Choice("low".into())),
+        ] {
+            assert!(matches!(c.set_config_option(sid, id, v, &cancel).await, Err(AcpError::Invalid(_))), "{sid}/{id}");
+        }
+        assert!(p.0.rx.try_recv().is_err(), "上面那些一帧都没发");
+
+        // 开关：带 type: boolean
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.set_config_option("s1", "brave", ConfigValue::Bool(true), &CancellationToken::new()).await }
+        });
+        let Message::Request { id, params, .. } = p.recv().await else { panic!() };
+        assert_eq!(params.unwrap(), json!({"sessionId": "s1", "configId": "brave", "type": "boolean", "value": true}));
+        p.send(Message::ok(id, json!({"configOptions": cfg(&["low", "high", "xhigh"], "xhigh", "m1")}))).await;
+        task.await.unwrap().unwrap();
+
+        // 先设模型、再按新配置设档位：模型同名不分大小写；换完模型档位只剩 low / high，max 退到 high
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.set_model_and_level("s1", Some("m2"), Some("max"), &CancellationToken::new()).await }
+        });
+        let Message::Request { id, params, .. } = p.recv().await else { panic!() };
+        assert_eq!(params.unwrap()["value"], json!("M2"));
+        p.send(Message::ok(id, json!({"configOptions": cfg(&["low", "high"], "low", "M2")}))).await;
+        let Message::Request { id, params, .. } = p.recv().await else { panic!() };
+        assert_eq!(params.unwrap()["value"], json!("high"), "档位按换完模型以后的那份挑");
+        p.send(Message::ok(id, json!({"configOptions": cfg(&["low", "high"], "high", "M2")}))).await;
+        assert_eq!(task.await.unwrap().unwrap(), (Some("M2".into()), Some("high".into())));
+        assert_eq!(c.set_model("s1", "m3", &cancel).await.unwrap(), None, "列表里没有的模型不发");
+
+        // 关会话：丢掉它的配置状态（没握手时不按能力拦）
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.close_session("s1", &CancellationToken::new()).await }
+        });
+        let Message::Request { id, method, .. } = p.recv().await else { panic!() };
+        assert_eq!(method, "session/close");
+        p.send(Message::ok(id, json!({}))).await;
+        task.await.unwrap().unwrap();
+        assert!(c.session_config("s1").is_none());
+    }
+
+    #[tokio::test]
+    async fn modes_capability_gates_and_auth_hint() {
+        let (c, mut ev, mut p) = setup(ClientOptions::default());
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.initialize(&InitializeRequest::agentsoul("0"), &CancellationToken::new()).await }
+        });
+        let Message::Request { id, .. } = p.recv().await else { panic!() };
+        // list 给了 null、close 没给、loadSession false：都算没声明；resume 声明了
+        p.send(Message::ok(id, json!({"protocolVersion": 1, "agentCapabilities": {"loadSession": false, "sessionCapabilities": {"list": null, "resume": {}}}}))).await;
+        task.await.unwrap().unwrap();
+        assert!(c.agent_capabilities().unwrap().session_capabilities.resume.is_some());
+        let load = LoadSessionRequest { session_id: "s9".into(), cwd: "/".into(), mcp_servers: vec![], meta: None };
+        assert_eq!(c.list_sessions(&ListSessionsRequest::default(), &cancel).await.unwrap_err().code(), "ACP_UNSUPPORTED");
+        assert_eq!(c.load_session(&load, &cancel).await.unwrap_err().code(), "ACP_UNSUPPORTED");
+        assert_eq!(c.close_session("s9", &cancel).await.unwrap_err().code(), "ACP_UNSUPPORTED");
+        assert!(p.0.rx.try_recv().is_err(), "没声明的一帧都没发");
+
+        // resume：发出去；结果里的模式记下
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.resume_session(&ResumeSessionRequest { session_id: "s9".into(), cwd: "/".into(), mcp_servers: vec![], meta: None }, &CancellationToken::new()).await }
+        });
+        let Message::Request { id, method, params } = p.recv().await else { panic!() };
+        assert_eq!((method.as_str(), params.unwrap()), ("session/resume", json!({"sessionId": "s9", "cwd": "/", "mcpServers": []})));
+        p.send(Message::ok(id, json!({"modes": {"currentModeId": "ask", "availableModes": [{"id": "ask", "name": "先问"}, {"id": "code", "name": "直接改"}]}}))).await;
+        task.await.unwrap().unwrap();
+        // 列表外的模式不发
+        assert!(matches!(c.set_mode("s9", "yolo", &cancel).await, Err(AcpError::Invalid(_))));
+        assert!(matches!(c.set_mode("s-unknown", "ask", &cancel).await, Err(AcpError::Invalid(_))));
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.set_mode("s9", "code", &CancellationToken::new()).await }
+        });
+        let Message::Request { id, params, .. } = p.recv().await else { panic!() };
+        assert_eq!(params.unwrap(), json!({"sessionId": "s9", "modeId": "code"}));
+        p.send(Message::ok(id, json!({}))).await;
+        task.await.unwrap().unwrap();
+        assert_eq!(c.session_config("s9").unwrap().modes.unwrap().current_mode_id, "code");
+        // 对方推 current_mode_update
+        p.send(Message::notification("session/update", Some(json!({"sessionId": "s9", "update": {"sessionUpdate": "current_mode_update", "currentModeId": "ask"}})))).await;
+        assert!(matches!(next_event(&mut ev).await, AcpEvent::Update(_)));
+        assert_eq!(c.session_config("s9").unwrap().modes.unwrap().current_mode_id, "ask");
+
+        // -32000：要登录，单独认出来
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.ext_request("_x/y", json!({}), &CancellationToken::new()).await }
+        });
+        let Message::Request { id, .. } = p.recv().await else { panic!() };
+        p.send(Message::err(id, RpcError::new(code::AUTH_REQUIRED, "Authentication required"))).await;
+        let e = task.await.unwrap().unwrap_err();
+        assert!(e.is_auth_required(), "{e:?}");
+        assert!(!AcpError::Timeout { method: "x".into() }.is_auth_required());
     }
 
     #[tokio::test]
