@@ -88,8 +88,8 @@ fn lan_pair_recent_send_revoke_unpair() {
     assert!(matches!(rt.block_on(engine.link_recent(None, None, 20)), Err(SoulError::NotConfigured { code, .. }) if code == "LINK_NOT_PAIRED"));
 
     // 参数：远程未实现、外网地址、坏地址、坏配对码
-    let lan = |a: &str| LinkTarget { kind: LinkKind::Lan, address: a.into() };
-    assert_eq!(invalid_code(rt.block_on(engine.link_pair(LinkTarget { kind: LinkKind::Remote, address: addr.clone() }, "123456".into()))).0, "LINK_REMOTE_NOT_IMPLEMENTED");
+    let lan = |a: &str| LinkTarget { kind: LinkKind::Lan, address: a.into(), url: None, pin: None };
+    assert_eq!(invalid_code(rt.block_on(engine.link_pair(LinkTarget { kind: LinkKind::Remote, address: addr.clone(), url: None, pin: None }, "123456".into()))).0, "LINK_REMOTE_NOT_IMPLEMENTED");
     assert_eq!(invalid_code(rt.block_on(engine.link_pair(lan("8.8.8.8:8898"), "123456".into()))), ("LINK_ADDRESS_NOT_LAN".into(), "address".into()));
     assert_eq!(invalid_code(rt.block_on(engine.link_pair(lan("pc.local:8898"), "123456".into()))).0, "LINK_ADDRESS_INVALID");
     assert_eq!(invalid_code(rt.block_on(engine.link_pair(lan(&addr), "12ab56".into()))).1, "code");
@@ -160,7 +160,7 @@ fn read_only_rejects_pair_and_unpair() {
     let _other = soul_core::fsx::SingleWriterLock::acquire(&root.join(".lock"), "另一个进程", "t").unwrap();
     let (ro, _e) = open(dir.path(), true);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let t = LinkTarget { kind: LinkKind::Lan, address: "192.168.1.20:8898".into() };
+    let t = LinkTarget { kind: LinkKind::Lan, address: "192.168.1.20:8898".into(), url: None, pin: None };
     assert!(matches!(rt.block_on(ro.link_pair(t, "123456".into())), Err(SoulError::ReadOnly { .. })));
     assert!(matches!(ro.link_unpair(), Err(SoulError::ReadOnly { .. })));
     assert!(!ro.link_status().paired);

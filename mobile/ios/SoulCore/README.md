@@ -1,6 +1,6 @@
 # SoulCore（iOS）
 
-AgentSoul 的 Rust 内核（soul-core / soul-llm / soul-ffi）在 iOS 上的 SwiftPM 包。和安卓共用同一个内核，接口契约见 `mobile/UI-CONTRACT.md`（FFI 17）。
+AgentSoul 的 Rust 内核（soul-core / soul-llm / soul-ffi）在 iOS 上的 SwiftPM 包。和安卓共用同一个内核，接口契约见 `mobile/UI-CONTRACT.md`（FFI 18）。
 
 `TurnStream` / `EngineEventsHub` 推出的事件，用的是生成的 `TurnEvent` / `EngineEvent` 枚举（§1.16）。这和鸿蒙拉取队列用的是同一套枚举。iOS 上回调能直接跨线程，所以照旧用回调；想用 `TurnEventQueue` 拉取也可以。
 

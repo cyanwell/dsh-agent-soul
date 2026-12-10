@@ -2,7 +2,7 @@
 
 重写 Compose 界面时，只对接本文列出的东西。灵魂语义都在 Rust 里，Kotlin 只负责展示和调度。
 
-- 接口版本：soul-ffi `FFI_API_VERSION = 17`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
+- 接口版本：soul-ffi `FFI_API_VERSION = 18`（运行时用 `info().ffiApiVersion` 核对），UniFFI `0.33.0`。
   - 8 新增：§1.7a 提示音与语音播报（主会话）。
   - 9 新增：§1.10 模型能力与上下文水位，`startTurn` 的图片门禁（核心层期 A）。
   - 10 新增：§1.11 换气检查点压缩 `compactSession`（核心层期 B）。
@@ -13,11 +13,13 @@
   - 15 新增：§1.15 记忆同步与独立，`LedgerEntryView.origin`。
   - 16 新增：§1.16 拉取式事件队列（`TurnEventQueue`、`EngineEventQueue`）与内存密钥加密器 `memoryKeyCipher`，给鸿蒙 NEXT 用。
   - 17 新增：§1.17 检索与门牌、回合控制与会话级模型、用量与价格、导出与还原、账本与洞察；`TurnObserver.onMemoryRecall`（破坏性，三端观察者都要补）。
+  - 18 新增：§1.18 远程灵魂（ACP）：`remote*` 方法、`RemoteObserver`、`RemoteEventQueue`；`LinkTarget` 加 `url`、`pin`（带默认值，不破坏旧代码）。
   - 和别的分支并行加接口时，谁先合进集成分支谁先占号，后合的一方顺延，并重算下一行的方法数。
 - 绑定包名：`dev.agentsoul.mobile.core`。
 - 方法表从生成的绑定里机械提取：`SoulEngine` 89 个（58 + 提示音 10 + 期 A 4 + 期 B 1 + 期 D 4 + 连接电脑 6 + 反馈 1 + 记忆同步 5）、`TurnHandle` 8 个；
   FFI 16 起另有顶层函数 `memoryKeyCipher`，`TurnEventQueue` 和 `EngineEventQueue` 各 4 个方法加构造函数。
   FFI 17 起 `SoulEngine` 共 116 个（再加 §1.17 的 27 个，含 H 节的 `shutdown`；`exportBundle` 只是加了带默认值的参数，不算新方法）；`TurnObserver` 9 个。
+  FFI 18 起 `SoulEngine` 共 130 个（再加 §1.18 的 14 个）；另有 `RemoteObserver` 11 个，`RemoteEventQueue` 3 个方法加构造函数。
 
 ## 0. 通用约定
 
@@ -386,7 +388,7 @@ App 作为电脑端「手机通道」的客户端。电脑端在 2.5.0 的 `src/
 - 手机填上电脑的局域网地址和配对码，换到一个设备凭证。
 - 之后就能读电脑上当前会话的最近消息，也能往里发消息；发出的消息会叫醒电脑上的灵魂。
 
-传输层抽象成 `LinkKind`：这一期只实现 `Lan`。`Remote`（中继或隧道）先占位，调用时报明确的错误码。以后接上 `Remote`，界面不用改。
+传输层抽象成 `LinkKind`：本节的方法只实现 `Lan`，传 `Remote` 时报明确的错误码。FFI 18 起，`Remote` 是远程灵魂的 ACP 通道，只给 `remoteConnect` 用，见 §1.18。
 
 | 方法 | 方式 | 抛 | 说明 |
 |---|---|---|---|
@@ -400,7 +402,7 @@ App 作为电脑端「手机通道」的客户端。电脑端在 2.5.0 的 `src/
 **记录**
 
 - `LinkKind`：`Lan` / `Remote`。
-- `LinkTarget { kind: LinkKind, address: String }`
+- `LinkTarget { kind: LinkKind, address: String, url: String? = null, pin: String? = null }`：`url`、`pin` 是 FFI 18 加的，只给 §1.18 用
   - `address` 写成 `IP:端口`，IPv6 写成 `[地址]:端口`，例如 `192.168.1.20:8898`。
   - 只收 IP，不收主机名：不做 DNS，也就没有 DNS 重绑定。
 - `LinkStatus`
@@ -862,6 +864,318 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `onTodo` 回调：`todos(sessionId)` 够用，回合结束后拉一次即可。
 - `HuanqiSettings.maxFrames` / `windowTokens`：电脑端这两个只是砚台面板估算用的参数，手机按实际模型窗口算，不需要。
 
+### 1.18 远程灵魂（ACP）（FFI 18）
+
+来源：dshgo 的 `android-port/parity/ACP-契约草案.md`，以及 `ACP与Agents-Anywhere解析.md` §6（审批）、§7（两种模式）。内核在 `soul_llm::acp`。
+
+App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电脑上的 soul，手机只当界面。灵魂、模型、费用、工具都在电脑那边。这一期能做到：
+- 列出电脑上的会话、开新会话、载入历史；
+- 发回合、收流式更新、答审批和提问、取消；
+- 读、改会话的配置项（模型、思考档位）。
+
+**和 §1.13 的关系**：只加不改。
+
+- `linkPair` / `linkRecent` / `linkSend` 照旧，留给还没有 ACP 端点的电脑端。
+- 配对照旧走 `Lan`：远程灵魂复用 `linkPair` 换来的设备凭证，自己不配对。
+- `LinkKind.Remote` 从「预留」改成 **ACP 通道**，只给 `remoteConnect` 用。`link*` 方法传 `Remote` 仍然报 `LINK_REMOTE_NOT_IMPLEMENTED`，意思是「这个方法不走 ACP 通道」。
+
+**兼容规则**：新加的记录字段都带默认值，`LinkTarget` 原来的构造代码不用改。唯一要三端补的，是自己实现 `RemoteObserver` 的那一端（新接口，不影响旧代码）。
+
+#### A. 连接
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remoteConnect(target: LinkTarget, observer: RemoteObserver, auth: RemoteAuth? = null): RemoteInfo` | 挂起 | 抛 | 连上并握手（`initialize`，协议 v1）。已连着或正在连的，先断开旧的，旧观察者之后不再收到回调。成功后引擎负责断线重连，见 F 节。`auth` 见下，不填用默认 |
+| `remoteDisconnect()` | 同步 | — | 断开，并停掉自动重连。幂等。电脑上在跑的回合照常跑完，下次连上后用 `remoteLoad` 看结果 |
+| `remoteStatus(): RemoteStatus` | 同步 | — | 当前连接状态，不联网 |
+| `remoteForget()` | 同步 | — | 忘掉记下的远程地址：`config/link.json` 里的地址、`pin`、`auth` 三项。连着的先断开。幂等，不抛错。不动配对、设备凭证，也不动 `remoteSetToken` 存的凭证；整体只读时只清内存里的，什么都不写。`linkUnpair` 照旧会连同清掉 |
+| `remoteSetToken(token: String?)` | 同步 | 抛 | 存一个 ACP 专用凭证，给 `auth.source = "acp-token"` 用；传 null 清掉。明文只经过这一次调用，同 `setApiKey`。整体只读时报 `ReadOnly` |
+
+- `LinkTarget` 加两个字段：
+  - `url: String? = null`：`Remote` 必填，`address` 这时不用（传空串）。
+    - 局域网写 `ws://IP:端口/api/acp/ws`：主机只收局域网私有 IP，规则同 §1.13 的 `address`。
+    - 隧道写 `wss://主机名/api/acp/ws`。
+    - 路径照电脑端的端点写。电脑端适配器默认是 `/api/acp/ws`，界面拼地址时默认用它，用户可以改。
+    - 不许带用户名密码、查询串、片段，凭证绝不进 URL。`http(s)://`（Streamable HTTP）这一期还不支持。
+  - `pin: String? = null`：服务器证书公钥（SPKI）的 SHA-256，base64 编码，可以带 `sha256/` 前缀。`ws` 时必须为空。
+    - 给了 `pin`：只认这个公钥，不再信系统根证书；
+    - 没给：照常校验证书链（内置的公共根证书）和主机名。
+    - `wss` 不强制 `pin`：Cloudflare Tunnel、Tailscale 这类隧道用公共 CA 签的证书，还会定期换，强制钉住的话一换证书就连不上。自签证书过不了公共根，自然只能给 `pin`。
+- 鉴权 `RemoteAuth`：凭证只放在 WebSocket 升级请求的一个头里。电脑端适配器的方向是 Bearer Token，细节还可能变，所以头名、前缀和取值来源都做成可配置，不写死：
+  - `header: String = "Authorization"`：头名。不能是 `Host`、`Origin`、`Connection`、`Upgrade`、`Content-Length`，也不能以 `Sec-WebSocket-` 开头。
+  - `prefix: String = "Bearer "`：放在凭证前面的前缀。最多 32 个字符，只能是可见 ASCII 和空格。
+  - 备选：电脑端要是沿用手机通道的做法，传 `header = "X-Chat-Token"`、`prefix = ""`。
+  - `source: String = "device-token"`：凭证从哪来。
+    - `device-token`：`linkPair` 换来的设备凭证，和 §1.13 一样；
+    - `acp-token`：`remoteSetToken` 存的专用凭证；
+    - `none`：不带凭证，只用于 debug 构建连本机测试。
+  - 不合规报 `Invalid(REMOTE_AUTH_INVALID, header / prefix / source)`。选了 `acp-token` 但没存过，报 `NotConfigured(REMOTE_TOKEN_MISSING)`；`release` 构建选 `none` 报 `Invalid(REMOTE_AUTH_INVALID, source)`。
+  - 凭证绝不放进 URL 查询串，免得进日志。
+  - 连上后，`auth` 的三个字段跟地址一起记下（不含凭证），重连时照用。
+  - 电脑端的格式定了以后，界面只需要改传进来的 `auth`，接口不变。
+- 握手时手机不声明 `fs`、`terminal` 能力，所以电脑上的 agent 读不了手机的文件，也开不了手机的终端；声明支持 `form`、`url` 两种提问。
+- 传输（照 ACP 传输 RFD）：
+  - 只发文本帧，一帧一条消息，不发 JSON 数组批量。
+  - 升级请求不带 `Origin`。
+  - 服务器设的 cookie 收下、在本次连接里回传，只放内存，断开就清，隧道和负载均衡靠它做粘性会话。
+  - 每 20 秒发一次 WS ping，连续两次没回音就当断线（隧道后面常见半开连接）。
+- 成功后，`url`、`pin` 和 `auth` 的三个字段记进 `config/link.json`（不含凭证），`remoteStatus().url` 下次还能拿到。整体只读时不记，连接照常建立。
+- `RemoteInfo`：
+  - `agentName: String`、`agentTitle: String?`、`agentVersion: String`、`protocolVersion: UShort`；
+  - `loadSession: Boolean`、`listSessions: Boolean`、`resume: Boolean`、`images: Boolean`：对方声明的能力。`resume`（`session/resume`，v1 已稳定）只接回会话、不回放；
+  - `ext: RemoteExt?`：对方在 `agentCapabilities._meta["dev.agentsoul/ext"]` 里声明的自家扩展。为空表示第三方 agent 或旧版电脑端，F 节的增量补拉也就用不了。
+- `RemoteExt { version: UInt, methods: List<String>, notifications: List<String> }`。
+- `RemoteStatus`：
+
+  | 字段 | 说明 |
+  |---|---|
+  | `state: RemoteState` | `Disconnected` / `Connecting` / `Connected` / `Reconnecting` / `Paused`（切到后台断开了，回前台会自动重连） |
+  | `url: String?` | 最近一次成功连上的地址 |
+  | `plaintext: Boolean` | `ws://` 为 `true`。界面照 §1.13 提示「局域网明文传输，只在自己信得过的网络里用」 |
+  | `protection: RemoteProtection?` | 当前地址的保护等级，没有地址时为 null。界面要常驻标清楚：`Plaintext`（ws，只限局域网，明文）/ `PublicCa`（wss，公共证书）/ `Pinned`（wss，已钉证书） |
+  | `agentName: String?`、`agentVersion: String?` | 连上时才有 |
+  | `lastOkAt: String?` | 本进程里最近一次连上的时间 |
+  | `errorCode: String?`、`errorDetail: String?` | 最近一次断开或失败的原因，码见 G 节；连上后清空 |
+  | `retryInMs: ULong?` | `Reconnecting` 时，下一次重试还要等多久 |
+  | `currentSessionId: String?` | 「当前会话」（F 节），重连后引擎恢复的就是它 |
+
+#### B. 会话
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remoteSessions(cursor: String? = null): RemoteSessionPage` | 挂起 | 抛 | 电脑上的会话（`session/list`），一页多少由电脑端定。对方没声明 `list` 时报 `Gate(ACP_UNSUPPORTED)` |
+| `remoteNewSession(cwd: String? = null): RemoteSessionInfo` | 挂起 | 抛 | 开新会话（`session/new`），它也就成了「当前会话」（见 F 节）。`cwd` 不填时用对方握手时在扩展声明里给的 `agentCapabilities._meta["dev.agentsoul/ext"].defaultCwd`；对方也没给的话，报 `Invalid(REMOTE_CWD_REQUIRED, cwd)`，界面可以拿 `remoteSessions` 里某个会话的 `cwd` 来填 |
+| `remoteLoad(sessionId: String, afterSeq: ULong? = null): RemoteLoadResult` | 挂起 | 抛 | 载入历史（`session/load`），它也就成了「当前会话」。回放的历史先经 `onItem` 到达，全部到齐后才返回。见下 |
+
+- `RemoteSessionPage { items: List<RemoteSessionInfo>, nextCursor: String? }`。
+- `RemoteSessionInfo { sessionId, cwd: String, title: String?, updatedAt: String? }`：`updatedAt` 是电脑端给的 ISO 8601 原文。
+- `remoteLoad`：
+  - `afterSeq`：只要电脑端会话里这一帧之后的。界面有缓存时，传缓存里最大的 `RemoteItem.seq`。
+  - 只有对方声明了扩展（`RemoteInfo.ext != null`）时才按 `afterSeq` 增量回放。否则（第三方 agent、旧版电脑端）对方会整份回放，引擎就先发 `onReset(sessionId)`，界面清空这个会话的时间线，再接收回放。
+  - 不传 `afterSeq` 也会先发 `onReset`。
+  - `RemoteLoadResult { reset: Boolean, items: UInt }`：`reset` 表示这次发过 `onReset`，`items` 是这次回放触到的时间线项数。
+  - 对方没声明 `loadSession`、但声明了 `resume`：改发 `session/resume`，只接回会话、不回放历史，返回 `items = 0`。两个都没声明时报 `Gate(ACP_UNSUPPORTED)`：这样的 agent 只能看本次连接里开的会话。
+  - 会话不存在报 `NotFound`。同一个会话已经有一次载入在进行，报 `Busy(REMOTE_BUSY)`。
+  - 规范要求载入时带 `cwd`：引擎用这次连接里 `remoteSessions`、`remoteNewSession` 见过的这个会话的 `cwd`，没见过就用 `defaultCwd`，都没有报 `Invalid(REMOTE_CWD_REQUIRED, sessionId)`，界面先调一次 `remoteSessions` 再载入。
+
+#### C. 回合
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remotePrompt(sessionId: String, input: UserInput, requestId: String)` | 挂起 | 抛 | 发一轮（`session/prompt`），**发出即返回**。过程和结果都走观察者，最后以 `onTurnEnded` 收尾。这个会话也成了「当前会话」 |
+| `remoteCancel(sessionId: String)` | 挂起 | 抛 | 停下这个会话的回合（`session/cancel`），这个会话挂着的审批、提问一并按「取消」答掉，界面收到 `onRequestWithdrawn`。之后照旧等 `onTurnEnded`，`stopReason = cancelled` |
+| `remoteAnswerPermission(requestKey: String, allow: Boolean): Boolean` | 同步 | — | 答审批，见 E 节 |
+| `remoteAnswerElicitation(requestKey: String, action: ElicitationAction, contentJson: String? = null): Boolean` | 同步 | 抛 | 答提问，见 E 节 |
+
+- `remotePrompt`：
+  - `input.text` 去掉首尾空白后不能为空，否则报 `Invalid(INVALID_INPUT, text)`。
+  - 这一期只发文字。`input.images` 不为空时报 `Invalid(REMOTE_NO_IMAGES, images)`。`input.maxSteps` 不用，步数由电脑端定。
+  - `requestId`：由 App 生成，1..=64 个字符，只能是字母、数字、`-`、`_`，否则报 `Invalid(INVALID_INPUT, requestId)`。
+    - 它放在 `_meta["dev.agentsoul/requestId"]` 里，电脑端据此去重（v1 没有幂等键）。
+    - 用户手动「重发」同一条消息时，用同一个 `requestId`。
+    - 对方没声明扩展（`RemoteInfo.ext == null`）时，电脑端不一定认 `requestId`。这时手动重发前，界面要先提示「可能会重复发送」。
+  - **发出后结果不明（断线、超时）时绝不自动重发**，同 §3.1 第 3 条。
+  - 引擎先在时间线里插一条用户消息（`onItem`，`kind = User`），再发出去。电脑端回放这条消息时会带上同一个 `requestId`，引擎把两者认作同一项，不会出现两条。
+  - 同一个会话里，这台手机发出的上一轮还没收尾时，报 `Busy(TURN_ACTIVE)`。电脑本机发起的回合引擎不知道，不拦，由电脑端决定排队还是拒绝。
+  - 没连上报 `Gate(ACP_CLOSED)`：**不会**落回本机灵魂去回答（H 节）。
+- `onTurnEnded` 收到 `RemoteTurnEnd`：
+  - `sessionId`、`requestId`；
+  - `stopReason: String?`：`end_turn` / `max_tokens` / `max_turn_requests` / `refusal` / `cancelled`，以后新增的原样给；
+  - `error: ErrorView?`：码见 G 节；
+  - `unconfirmed: Boolean`：请求已经发出，但连接断了或超时，结果不明。回合可能还在电脑上跑，界面提示「已发出，结果不明，重连后看结果」，不要自动重发。
+
+#### D. 配置项（模型、思考档位）
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `remoteConfig(sessionId: String): RemoteConfig?` | 同步 | — | 这个会话最新的配置项。来自开新会话、载入的结果和电脑端的推送，按收到的先后合并。还不知道时为 null |
+| `remoteSetConfig(sessionId: String, configId: String, value: String): RemoteConfig` | 挂起 | 抛 | 设一个配置项，返回设完以后的整份配置 |
+
+- `RemoteConfig`：
+  - `options: List<RemoteConfigOption>`；
+  - `modelOptionId: String?`：哪一项是模型，没有为 null；
+  - `thoughtLevelOptionId: String?`：哪一项是思考档位，没有为 null；
+  - `mode: String?`：电脑端会话的当前模式（只显示，这一期手机不能改，见 I 节）。
+- `RemoteConfigOption { id, name, description: String?, category: String?, kind: String, current: String, choices: List<RemoteChoice> }`：
+  - `kind` 取 `select` 或 `boolean`；
+  - `boolean` 时，`current` 是 `"true"` / `"false"`，`choices` 为空。
+- `RemoteChoice { value, name, description: String?, group: String? }`：`group` 是分组名，选项没分组时为 null。
+- 设值**绝不发列表外的值**：值不在 `choices` 里、类型对不上、不认识 `configId`，都报 `Invalid(ACP_INVALID, value 或 configId)`，什么都不发。
+- 电脑端推来新配置时，观察者收到 `onConfig(sessionId, config)`。
+
+#### E. 远程回合的审批与提问（解析 §6）
+
+审批卡片：`onPermission(sessionId, request: RemotePermission)`。
+
+- `RemotePermission`：
+  - `requestKey: String`：界面原样带回，不要解析；
+  - `title: String`：要做的动作，来自工具调用的标题；
+  - `toolKind: String?`：`read` / `edit` / `delete` / `move` / `search` / `execute` / `think` / `fetch` / `other`；
+  - `toolKey: String?`：对应时间线里那一项工具调用的 `key`，界面可以据此高亮；
+  - `level: String?`：`L1` / `L2` / `L3`，来自 `_meta["dev.agentsoul/level"]`，第三方 agent 不给；
+  - `canAllow: Boolean`：对方给了「允许一次」（`allow_once`）才为 true；
+  - `canReject: Boolean`：对方给了「拒绝一次」（`reject_once`）才为 true。
+- `remoteAnswerPermission(requestKey, allow)`：
+  - **手机只给「允许一次 / 拒绝」**：`allow = true` 选对方的「允许一次」，`allow = false` 选「拒绝一次」。
+  - 对方没给「拒绝一次」（`canReject = false`）时，`allow = false` 走 `remoteCancel` 的路子：先发 `session/cancel`，再把这个会话挂着的审批、提问都按 `cancelled` 答掉（规范只在客户端取消回合时才用 `cancelled`），之后照常等 `onTurnEnded(stopReason = cancelled)`。界面这时把按钮写成「拒绝并停下这一轮」。
+  - 「总是允许」「总是拒绝」会改电脑端的策略，引擎从不发送，也不会拿它们来代选，只能在电脑上点。
+  - 返回 `false` 表示没送出去：已经答过（电脑上先答了、回合取消了、对方撤回了），连接已经断了，或者 `allow = true` 但 `canAllow = false`。界面收起卡片即可。
+- 同一个工具调用（`toolKey` 相同）只保留最新的一张卡：电脑端重发审批时 `requestKey` 会变，引擎先对旧卡发 `onRequestWithdrawn`，再发新卡。
+- 不答的后果：
+  - 电脑端超时按拒绝。
+  - 断线时，旧连接已经没了，手机发不出任何答复：引擎只在本地收起卡片（`onRequestWithdrawn`），什么都不发。
+  - 重连后，电脑端把还挂着的审批换个新 id 重新发来。这一条要电脑端适配器实现（见 H 节末尾），假 agent 已经照做。
+  - 先答者生效，不管是手机先答还是电脑本机先答。
+- 审计（哪台设备、什么时间、批了什么）、远程回合在电脑上标「来自手机」，都由电脑端做。
+- **后续项（这一期不做）**：`level = L3` 的审批，手机上批准前要过本机生物识别。届时 `RemotePermission` 加 `needsBiometric`，答复方法加验证参数。
+
+提问卡片：`onElicitation(sessionId: String?, request: RemoteElicitation)`。
+
+- 握手时 `form`、`url` 两种提问模式都显式声明（规范要求：没声明的模式 agent 不许发）。
+- `RemoteElicitation { requestKey, message: String, mode: String, schemaJson: String?, url: String?, toolKey: String? }`：
+  - `mode = form`：`schemaJson` 是平铺的受限 JSON Schema（字符串、数字、布尔、字符串多选），界面据此画表单。用户要能检查、修改后再发，要有明确的拒绝和取消按钮。
+  - `mode = url`：只给网址。规范的硬要求：
+    - 先把主机名和完整网址给用户看，用户同意后才打开；
+    - 不预取；
+    - 在安全的环境里打开：安卓用系统浏览器或 Custom Tabs，iOS 用 `SFSafariViewController` 或系统浏览器，不用 App 内的 WebView。
+    - 引擎不会自己打开。
+  - `toolKey`：提问挂在某个工具调用上时，给出那一项的 `key`。
+- `remoteAnswerElicitation(requestKey, action, contentJson)`：
+  - `ElicitationAction` 取 `Accept` / `Decline` / `Cancel`。
+  - `Accept` 时，表单模式要带 `contentJson`：一个 JSON 对象，值只能是字符串、数字、布尔或字符串数组，必填项要齐，键要在 schema 里。不合规报 `Invalid(REMOTE_FORM_INVALID, contentJson)`，什么都不发。
+  - 返回 `false` 的含义同审批。
+- url 模式在网页那边完成后，对方会发 `elicitation/complete`，引擎转成 `onRequestWithdrawn`，界面收起卡片。
+
+`onRequestWithdrawn(sessionId: String?, requestKey)`：对方撤回、url 提问已完成、回合取消、断线、同一工具调用来了新卡时，收起对应的卡片。
+
+#### F. 观察者、断线与后台
+
+**`RemoteObserver`**（App 实现，11 个方法；回调在 `soul-ui-dispatch` 线程上，约定同 §1.9）：
+
+| 回调 | 说明 |
+|---|---|
+| `onConnection(status: RemoteStatus)` | 连接状态变了 |
+| `onItem(sessionId, item: RemoteItem, inserted: Boolean)` | 时间线的一项新增或变了。**界面按 `item.key` upsert**，`inserted` 只用来决定要不要做进场动画 |
+| `onReset(sessionId)` | 清空这个会话的时间线，接下来整份重放 |
+| `onPlan(sessionId, entries: List<RemotePlanEntry>)` | 整份替换 |
+| `onUsage(sessionId, usage: RemoteUsage)` | 上下文用量 |
+| `onConfig(sessionId, config: RemoteConfig)` | 配置项变了 |
+| `onPermission(sessionId, request: RemotePermission)` | 审批卡片 |
+| `onElicitation(sessionId: String?, request: RemoteElicitation)` | 提问卡片 |
+| `onRequestWithdrawn(sessionId: String?, requestKey: String)` | 收起卡片 |
+| `onTurnEnded(end: RemoteTurnEnd)` | 这台手机发起的回合收尾，每次 `remotePrompt` 恰好一次 |
+| `onExt(method: String, paramsJson: String)` | 电脑端的自家扩展通知（`_dev.agentsoul/` 开头，比如情绪），原样转交；不认识的忽略 |
+
+- `RemoteItem`：
+  - `key: String`：在一个会话里唯一，界面不要解析。对方给了消息 id、工具调用 id 时，重连、重新载入以后 key 不变；对方没给时，key 只在两次 `onReset` 之间有效。
+    - 手机发出的用户消息：引擎先插一条，key 在回放到来之前就定了。回放出来的用户消息只要有一个分片的 `_meta` 带同一个 `requestId`，引擎就把它的消息 id 记成这个 key 的别名，key 不换，界面不会出现删一条、加一条。
+  - `kind: RemoteItemKind`：`User` / `Agent` / `Thought` / `Tool`。
+  - `text: String`：消息是拼好的全文；工具调用是输出里的文字，最多 16000 字，超出截断并加「…」。
+  - `seq: ULong?`：它在电脑端会话里的帧号，来自 `_meta["dev.agentsoul/seq"]`，实时到达的为 null，断线补拉靠它。
+  - `attachments: UInt`：图片等非文字块的个数，这一期不传内容。
+  - `pointers: List<String>`：门牌（`_meta["dev.agentsoul/pointers"]`），这一期只显示。远程门牌在电脑上，`echoOpen` 打不开。
+  - `toolTitle: String?`、`toolKind: String?`、`toolStatus: String?`：只有 `Tool` 有。`toolStatus` 取 `pending` / `in_progress` / `completed` / `failed`。
+- 同一项在很短时间内的连续变化，引擎可能合并成一次 `onItem`，但最终状态一定会送到。
+- `RemotePlanEntry { content, priority, status }`、`RemoteUsage { used: ULong, size: ULong, costAmount: Double?, costCurrency: String? }`。
+
+**拉取式队列 `RemoteEventQueue`**（鸿蒙用，iOS、安卓也可以用；照 §1.16）：
+
+| 方法 | 同步/挂起 | 抛 | 说明 |
+|---|---|---|---|
+| `RemoteEventQueue()` | 同步 | — | 新建 |
+| `observer(): RemoteObserver` | 同步 | — | 交给 `remoteConnect` |
+| `nextBatch(maxItems: UInt, waitMs: ULong): List<RemoteEvent>` | 挂起 | — | 同 §1.16 |
+| `dropped(): ULong` | 同步 | — | 因为队列满而丢掉的事件数 |
+
+- `RemoteEvent` 的 11 个变体和观察者的 11 个方法一一对应：`Connection`、`Item`、`Reset`、`Plan`、`Usage`、`Config`、`Permission`、`Elicitation`、`Withdrawn`、`TurnEnded`、`Ext`。
+- 队列里还没取走的事件，如果是同一会话、同一 `key` 的 `Item`，只留最新一份，位置取第一次进队的位置。所以流式输出不会把队列撑大。
+- 容量 4096，满了丢最旧的。`dropped()` 变大以后，界面对当前会话调一次 `remoteLoad(sessionId)` 重新对齐。
+
+**断线与重连**（引擎负责，界面只看 `onConnection`）：
+
+- 连着的时候意外断开：状态变成 `Reconnecting`，按 1、2、4、8、16、30 秒退避重试，之后每 30 秒一次，直到连上或 `remoteDisconnect`。
+- 以下情况重试也没用，直接停在 `Disconnected`，`errorCode` 写明原因：
+  - 凭证被撤销（401，`LINK_UNPAIRED`）；
+  - 403、电脑端没开端点（404，`REMOTE_NOT_AVAILABLE`）、Host 被拒（421，`LINK_HOST_REJECTED`）；
+  - 证书或钉子对不上（`LINK_TLS`）；
+  - 协议版本不对（`ACP_VERSION`）。
+- 断开的那一刻：
+  - 挂着的审批和提问只在本地收起（`onRequestWithdrawn`），什么都不发：旧连接已经没了；
+  - 这台手机发起、还没收尾的回合收到 `onTurnEnded(unconfirmed = true)`。
+- 重新连上后，引擎自动恢复「当前会话」（`RemoteStatus.currentSessionId`），也就是最近一次 `remoteNewSession`、`remoteLoad` 或 `remotePrompt` 的那个会话：
+  - 对方声明了扩展，而且已经见过带 `seq` 的项：按见过的最大 `seq` 增量补拉；
+  - 否则对方支持 `loadSession`：先 `onReset`，再整份载入；
+  - 否则对方只支持 `resume`：只接回会话，断线期间的内容看不到（v1 传输不重放）。界面按 `RemoteInfo` 判断出这种情况时，提示一句「断线期间的内容要到电脑上看」。
+  - 别的会话，界面打开时自己调 `remoteLoad(sessionId, afterSeq)`。
+- 切到后台（`setAppVisible(false)`）超过 30 秒就断开，状态变成 `Paused`（K1：后台不保持连接）。回到前台自动重连，并恢复当前会话。回合在电脑上照常跑，手机被杀也不影响。
+- `shutdown` 时断开连接，之后不再回调。
+
+#### G. 错误码
+
+方法抛出的异常：
+
+| 情况 | 异常 | `code` |
+|---|---|---|
+| `url` 写错，或者带了用户名密码、查询串、片段 | `Invalid(field = url)` | `LINK_URL_INVALID` |
+| `ws://` 的主机不是局域网私有 IP | `Invalid(field = url)` | `LINK_ADDRESS_NOT_LAN` |
+| `pin` 不是 base64 的 32 字节，或者 `ws://` 也给了 `pin` | `Invalid(field = pin)` | `LINK_PIN_INVALID` |
+| `auth` 不合规 | `Invalid(field = header / prefix / source)` | `REMOTE_AUTH_INVALID` |
+| `auth.source = "acp-token"` 但没存过 | `NotConfigured` | `REMOTE_TOKEN_MISSING` |
+| `target.kind` 不是 `Remote` | `Invalid(field = kind)` | `LINK_KIND_MISMATCH` |
+| 还没配对 / 凭证没有或解不开 | `NotConfigured` / `Gate` | `LINK_NOT_PAIRED` / `LINK_UNPAIRED`（同 §1.13） |
+| 升级请求被拒：401 | `Gate` | `LINK_UNPAIRED`，`linkStatus().needsRepair` 随之变成 `true` |
+| 升级请求被拒：404（电脑端没开 ACP 端点） | `NotConfigured` | `REMOTE_NOT_AVAILABLE` |
+| 升级请求被拒：403 | `Gate` | `LINK_FORBIDDEN` |
+| 升级请求被拒：421 | `Gate` | `LINK_HOST_REJECTED` |
+| 升级请求被拒：其他非 101 | `Http(status)` | |
+| 证书不对、钉子对不上 | `Tls` | |
+| 连不上 | `Network(BeforeSend)` | |
+| 没连上、已断开，请求没发出去 | `Gate` | `ACP_CLOSED` |
+| 请求发出后断线或超时（已发 `$/cancel_request`） | `Network(AfterSend)` | 结果不明 |
+| 对方回了 JSON-RPC 错误 | `Gate` | `ACP_RPC`，`detail` 带错误码和原文。-32002（会话不存在）改报 `NotFound`；-32000（要先登录）报 `Gate(ACP_AUTH_REQUIRED)`，界面提示「先在电脑上登录这个后端」 |
+| 对方回的东西和规范对不上 | `Gate` | `ACP_DECODE` |
+| 对方只支持别的协议版本 | `Gate` | `ACP_VERSION` |
+| 对方没声明支持这个方法 | `Gate` | `ACP_UNSUPPORTED` |
+| 参数不合规（配置值不在列表里等） | `Invalid` | `ACP_INVALID` |
+| 调用被取消 | `Cancelled` | |
+
+回调里（`RemoteStatus.errorCode`、`RemoteTurnEnd.error.code`）用同一套码；那里没有异常类型，`Tls` 写成 `LINK_TLS`，连不上写成 `LINK_UNREACHABLE`。
+
+#### H. 本机灵魂和远程灵魂共存（解析 §7）
+
+- **会话分开列**：`listSessions` 只有本机会话，`remoteSessions` 只有电脑上的会话，两边从不混。界面上远程会话标「来自 <电脑名>」，电脑名取 `RemoteInfo.agentTitle`，没有就用 `agentName`。注意 `linkStatus().deviceLabel` 是电脑给这台手机起的名字，不是电脑名。
+- **显式切换，不自动降级**：远程模式下电脑离线时，界面显示断开和重连状态，引擎也不会把消息转给本机灵魂。用户要用本机灵魂，自己切回去。
+- **远程模式不写手机的账本和会话**：`remote*` 方法只写两样东西，`config/link.json` 里的地址，以及 `remoteSetToken` 存进 Keystore 的凭证。远程对话产生的记忆落在电脑账本里，下次记忆同步时照 §1.15 拉回手机，来源标电脑名。
+- 引擎不把远程会话的内容落盘。界面要缓存的话，只放 App 私有目录，并且随「取消配对」一起清掉。
+- 人格、模型、费用、提示音都在电脑那边，手机的供应商设置不参与远程回合。
+- 本机的能力闸和审批规则（§3.1 第 1 条）管的是本机回合；远程回合的审批规则见 E 节。
+- **对方不是新版 soul 时的降级**（第三方 agent、电脑端适配器还没配合到位），这些都要能跑通：
+  - 没声明 `dev.agentsoul/ext`：界面不显示扩展功能，`onExt` 不会来；
+  - 没有 `seq`、不认 `afterSeq`：先 `onReset`，再整份载入；
+  - 不认 `requestId`：手动重发前提示「可能会重复发送」（C 节）；
+  - 401 不带 JSON 的 `code`：照样按状态码报 `LINK_UNPAIRED`；
+  - 不给审批等级：`RemotePermission.level` 为 null，照常显示。
+- **要电脑端 ACP 适配器配合的**（主会话转给适配器的开发者；假 agent 都照做了）：
+  1. 握手结果的 `agentCapabilities._meta` 声明 `dev.agentsoul/ext`，并在里面给出 `defaultCwd`（`{"version": 1, "methods": [...], "notifications": [...], "defaultCwd": "..."}`）；
+  2. 回放的每一片带 `_meta["dev.agentsoul/seq"]`，`session/load` 认 `_meta["dev.agentsoul/afterSeq"]`；
+  3. 手机发起的回合，回放用户消息时，至少第一个分片的 `_meta` 带回 `dev.agentsoul/requestId`；
+  4. **连接断了不等于用户答了 `cancelled`**：审批挂起，换新的 JSON-RPC id 发给重连上来的客户端，超时再按拒绝；回合和连接解耦，断线不清掉回合（传输 RFD 说断开时清理关联会话，照字面实现会把回合一起清掉）；
+  5. 401 时回 JSON `{"code": "PAIRING_REQUIRED"}`；没开端点回 404；
+  6. 以后做 Origin 校验时，放行不带 `Origin` 的原生客户端。
+- 只读：整体只读时 `remote*` 照常可用，只是不记地址；`remoteSetToken` 报 `ReadOnly`。
+- `linkUnpair` 同时清掉 `remoteSetToken` 存的凭证和记下的远程地址，并断开远程连接。
+
+#### I. 这一期不做的（后续项）
+
+- L3 审批过本机生物识别（E 节）。
+- 4 档会话权限（上游 B-03）：本机灵魂的会话档位，另起一期。
+- 切换电脑端会话的模式（比如电脑端的 auto 档）：放宽策略和「总是允许」一样，只能在电脑上做。这一期 `RemoteConfig.mode` 只显示。
+- 发图片、显示图片内容。
+- 自家扩展方法（账本、ECHO、体检，`ACP-契约草案.md` §3.3），以及把 `onExt` 接到主动想起和情绪导演。
+- ACP v2 的 `replayFrom` 增量回放（`session/resume` 本身 v1 已经稳定，但不回放）：出来以后 `remoteLoad(afterSeq)` 改用它，对界面透明。
+- 电脑本机发起的回合「在不在跑」：v1 没有这类通知（v2 才有），这一期手机只能从 `onItem` 推测。以后电脑端扩展加 `_dev.agentsoul/turn_state`，引擎转成 `onSessionState(sessionId, running)`；第三方 agent 不显示。
+- 能力清单加 `remote-soul` 一项。
+
 ### 1.8 调试接口
 
 `debugPing`、`debugPingAsync`（suspend）、`debugDemoTurn`、`debugCipherRoundtrip`、`debugTlsSelftest`、`debugFail`、`debugPanic`、`debugStressLedger`。
@@ -873,6 +1187,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 - `EngineEvents`（7 个）：`onTurnStarted`、`onTurnFinished`、`onDoctorReport`、`onHeartbeat`、`onInboxChanged`、`onReadOnly`、`onAttention`
 - `TurnObserver`（9 个）：`onState`、`onText`、`onReasoning`、`onTool`、`onAskUser`、`onApproval`、`onUsage`、`onMemoryRecall`（FFI 17）、`onFinished`
 - `SecretCipher`（2 个）：`encrypt`、`decrypt`（由 `KeystoreCipher` 实现）
+- `RemoteObserver`（11 个，FFI 18）：见 §1.18 F 节。拉取式的 Rust 实现是 `RemoteEventQueue.observer()`
 - FFI 16 起，这三个接口也有 Rust 实现：`memoryKeyCipher`、`TurnEventQueue.observer()`、`EngineEventQueue.events()`，见 §1.16。
 
 回调约定：
@@ -937,4 +1252,7 @@ SELF、人格、设置、密钥、会话原文、`lead` / `promise` / `persona` 
 | 对话 Markdown 渲染 | 助手回复的文本 | **待办**：现在按纯文本显示。新界面要渲染 Markdown（标题、列表、代码块、复制代码），还要照顾流式输出途中不完整的语法 |
 | 密钥失效 | `KeyState.NeedsReentry`、`Cipher` | 提示重新输入 key |
 | 首启没做完 | `status().onboardingDone = false` | 先走首启 |
+| 远程灵魂断开 / 重连中 | `onConnection`、`remoteStatus().state` | 常驻显示状态和 `errorCode` 对应的说明；`Reconnecting` 显示倒计时。**不要**自动切回本机灵魂（§1.18 H） |
+| 远程回合结果不明 | `RemoteTurnEnd.unconfirmed = true` | 提示「已发出，结果不明，重连后看结果」，不自动重发。用户手动重发时用原来的 `requestId` |
+| 远程审批、提问 | `onPermission`、`onElicitation`、`onRequestWithdrawn` | 审批只给「允许一次」「拒绝」两个按钮：`canAllow = false` 时不显示允许；`canReject = false` 时拒绝按钮写成「拒绝并停下这一轮」。url 提问先给用户看主机名和完整网址，同意后在系统浏览器里打开。收到撤回就收起卡片 |
 | 通知权限 | Android 13 起的 `POST_NOTIFICATIONS` | 第一次发消息时申请；用户拒了也照常能用 |

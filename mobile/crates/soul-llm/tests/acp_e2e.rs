@@ -1,15 +1,24 @@
-//! ACP 客户端端到端：同一套剧本跑两遍。
+//! ACP 客户端端到端：同一套剧本，经不同的传输跑，结果和夹具逐帧相同。
 //!
 //! - `replay_fixture`（常规测试）：按 `tests/fixtures/acp/fake-agent-basic.jsonl` 回放。客户端发出的每一帧都要和录像
 //!   逐字段相等，CI 上不需要 node。
-//! - `live_node_agent`（默认忽略，要本机有 node）：拉起 `tools/acp-fake-agent.mjs`，边跑边录像，再和夹具比对。
-//!   夹具要更新时：`ACP_RECORD=1 cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent`。
+//! - `replay_fixture_over_ws`（常规测试）：同一份夹具，放在测试用的 WebSocket 服务端后面回放，客户端走 `WsLink`
+//!   （Bearer 凭证、升级握手、分帧都是真的）。回放对不上时服务端以 1011 关闭，客户端看得到。
+//! - `live_node_agent` / `live_node_agent_ws`（默认忽略，要本机有 node）：拉起 `tools/acp-fake-agent.mjs`（stdio /
+//!   `--ws`），边跑边录像，再和夹具比对：两种传输上的每一帧都和夹具相同。
+//!   夹具要更新时：`ACP_RECORD=1 cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent --exact`。
+//! - `live_node_agent_ws_reconnect`（默认忽略，要 node）：WS 版假 agent 上的断线重连：「断线」回合被对方掐断、
+//!   挂着的审批在断线后由新连接收到（换了新 id）、重连后 resume、load(afterSeq) 补回断线期间的消息。
 //!
 //! 剧本覆盖：握手和扩展能力、会话列表分页、新建、默认回合（思考 / 消息 / 计划 / 用量）、带工具和审批的回合、
 //! 带提问的回合、中途 `session/cancel` 的回合、扩展请求、扩展通知、`session/load` 只回放 afterSeq 之后的历史、关闭。
 
+mod ws_server;
+
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,9 +27,16 @@ use soul_llm::acp::content::{ToolCallContent, ToolCallStatus};
 use soul_llm::acp::ext;
 use soul_llm::acp::transport::{frames_from_jsonl, frames_to_jsonl, record};
 use soul_llm::acp::types::{InitializeRequest, ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, StopReason};
-use soul_llm::acp::{AcpConnection, AcpEvent, AcpLink, ClientOptions, ContentBlock, ReplayLink, Role, SessionUpdate, StdioLink, Transcript};
+use soul_llm::acp::{
+    AcpConnection, AcpError, AcpEvent, AcpLink, Backoff, ClientOptions, ContentBlock, RemoteClient, RemoteEvent, RemoteOptions, ReplayLink, Role, SessionUpdate, StdioLink,
+    Transcript, WsLink, WsPolicy,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use ws_server::{ServerOpts, TOKEN};
+use zeroize::Zeroizing;
+
+const LOOPBACK: WsPolicy = WsPolicy { allow_loopback: true, require_pin: false };
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -155,7 +171,7 @@ async fn run_scenario(link: &dyn AcpLink, record_to: Option<&mut Option<soul_llm
 }
 
 fn check(o: &Outcome) {
-    assert_eq!(o.ext_methods, vec![ext::method::LEDGER_STATS.to_string()]);
+    assert_eq!(o.ext_methods, [ext::method::LEDGER_STATS, ext::method::LEDGER_LIST, ext::method::ECHO_SEARCH, ext::method::POINTER_OPEN].map(String::from).to_vec());
     assert_eq!(o.page1, vec!["sess_seed", "sess_1"]);
     assert_eq!(o.next_cursor.as_deref(), Some("page:2"));
     assert_eq!(o.page2, vec!["sess_2"]);
@@ -206,17 +222,25 @@ async fn replay_fixture() {
 }
 
 #[tokio::test]
-#[ignore = "要本机有 node：cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent"]
-async fn live_node_agent() {
-    let agent = crate_dir().join("..").join("..").join("tools").join("acp-fake-agent.mjs");
-    let link = StdioLink::new("node", [agent.to_string_lossy().into_owned()]);
-    let mut rec = None;
-    let o = run_scenario(&link, Some(&mut rec)).await;
+async fn replay_fixture_over_ws() {
+    let text = std::fs::read_to_string(fixture_path()).expect("读夹具");
+    let replay: Arc<dyn AcpLink> = Arc::new(ReplayLink::from_jsonl(&text).expect("夹具格式"));
+    let srv = ws_server::start(replay, ServerOpts { token: Some(TOKEN.into()), ..Default::default() }).await;
+    let link = WsLink::from_url(&srv.url(), None, Some(Zeroizing::new(TOKEN.into())), LOOPBACK).unwrap();
+    let o = run_scenario(&link, None).await;
     check(&o);
-    let got = rec.expect("录像").frames();
-    if std::env::var("ACP_RECORD").as_deref() == Ok("1") {
+    assert_eq!(srv.upgrades().len(), 1);
+}
+
+fn fake_agent() -> PathBuf {
+    crate_dir().join("..").join("..").join("tools").join("acp-fake-agent.mjs")
+}
+
+/// 录像和夹具逐帧比对；`ACP_RECORD=1` 且 `may_record` 时改成写夹具。
+fn compare_with_fixture(got: &[soul_llm::acp::RecordedFrame], may_record: bool) {
+    if may_record && std::env::var("ACP_RECORD").as_deref() == Ok("1") {
         std::fs::create_dir_all(fixture_path().parent().unwrap()).unwrap();
-        std::fs::write(fixture_path(), frames_to_jsonl(&got)).unwrap();
+        std::fs::write(fixture_path(), frames_to_jsonl(got)).unwrap();
         eprintln!("已写夹具：{} 帧", got.len());
         return;
     }
@@ -225,4 +249,140 @@ async fn live_node_agent() {
     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
         assert_eq!(g, w, "第 {} 帧不同", i + 1);
     }
+}
+
+#[tokio::test]
+#[ignore = "要本机有 node：cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent --exact"]
+async fn live_node_agent() {
+    let link = StdioLink::new("node", [fake_agent().to_string_lossy().into_owned()]);
+    let mut rec = None;
+    let o = run_scenario(&link, Some(&mut rec)).await;
+    check(&o);
+    compare_with_fixture(&rec.expect("录像").frames(), true);
+}
+
+/// WS 版假 agent 进程：丢掉时杀掉。
+struct NodeWs(Child);
+
+impl Drop for NodeWs {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 拉起 `--ws 127.0.0.1:0`，读第一行拿到地址。
+fn spawn_node_ws() -> (NodeWs, String) {
+    let mut child = Command::new("node")
+        .arg(fake_agent())
+        .args(["--ws", "127.0.0.1:0", "--token", TOKEN])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("拉起 node");
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).expect("读 listening 行");
+    let url = line.trim().strip_prefix("listening ").unwrap_or_else(|| panic!("第一行不对：{line}")).to_string();
+    assert!(url.ends_with("/api/acp/ws"), "{url}");
+    (NodeWs(child), url)
+}
+
+#[tokio::test]
+#[ignore = "要本机有 node：cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent_ws --exact"]
+async fn live_node_agent_ws() {
+    let (_agent, url) = spawn_node_ws();
+    let link = WsLink::from_url(&url, None, Some(Zeroizing::new(TOKEN.into())), LOOPBACK).unwrap();
+    let mut rec = None;
+    let o = run_scenario(&link, Some(&mut rec)).await;
+    check(&o);
+    compare_with_fixture(&rec.expect("录像").frames(), false);
+}
+
+#[tokio::test]
+#[ignore = "要本机有 node：cargo test -p soul-llm --test acp_e2e -- --ignored live_node_agent_ws_reconnect --exact"]
+async fn live_node_agent_ws_reconnect() {
+    let (_agent, url) = spawn_node_ws();
+    let link: Arc<dyn AcpLink> = Arc::new(WsLink::from_url(&url, None, Some(Zeroizing::new(TOKEN.into())), LOOPBACK).unwrap());
+    let mut opts = RemoteOptions::new(InitializeRequest::agentsoul("0.0.0-test"));
+    opts.backoff = Backoff { initial: Duration::from_millis(50), max: Duration::from_millis(200) };
+    opts.client = ClientOptions { request_timeout: Duration::from_secs(10), load_timeout: Duration::from_secs(10), ..Default::default() };
+    let cancel = CancellationToken::new();
+    let (client, mut rx, info) = RemoteClient::connect(link, opts, &cancel).await.expect("连上 WS 版假 agent");
+    let ext_cap = ext::capability(&info.agent_capabilities).expect("声明了扩展");
+    assert_eq!(ext_cap.default_cwd.as_deref(), Some("/soul"));
+    let sid = client.new_session(&NewSessionRequest { cwd: "/soul".into(), mcp_servers: vec![], meta: None }, &cancel).await.unwrap().session_id;
+
+    // 事件：审批第一次来时先不答（等断线），第二次（新连接、新 id）选允许；其余记下来
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (perm_tx, mut perm_rx) = mpsc::channel(4);
+    let l = log.clone();
+    tokio::spawn(async move {
+        while let Some(e) = rx.recv().await {
+            let s = match e {
+                RemoteEvent::Acp { generation, event: AcpEvent::Permission(p) } => {
+                    let s = format!("permission {generation} {}", p.id());
+                    let _ = perm_tx.send((generation, p)).await;
+                    s
+                }
+                RemoteEvent::Acp { generation, event: AcpEvent::Update(n) } => match &n.update {
+                    SessionUpdate::AgentMessageChunk(c) => {
+                        let seq = c.meta.as_ref().and_then(|m| m.get(ext::meta::SEQ)).and_then(Value::as_i64);
+                        format!("say {generation} {} {seq:?}", c.content.as_text().unwrap_or(""))
+                    }
+                    SessionUpdate::ToolCallUpdate(u) => format!("tool {generation} {:?}", u.status),
+                    other => format!("update {generation} {}", other.kind()),
+                },
+                RemoteEvent::Connected { generation, .. } => format!("connected {generation}"),
+                RemoteEvent::Disconnected { generation, reason } => format!("disconnected {generation} {}", reason.is_some()),
+                RemoteEvent::Resumed { session_id } => format!("resumed {session_id}"),
+                other => format!("{other:?}"),
+            };
+            l.lock().unwrap().push(s);
+        }
+    });
+    let wait = |what: String| {
+        let log = log.clone();
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !log.lock().unwrap().contains(&what) {
+                assert!(tokio::time::Instant::now() < deadline, "没等到「{what}」：{:?}", log.lock().unwrap());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    // 1. 「断线」：agent 发完半句就掐断连接；这个 prompt 结果不明（Closed），回合在 agent 里照常跑完
+    let r = client.connection().unwrap().prompt(&PromptRequest { session_id: sid.clone(), prompt: vec![ContentBlock::text("断线测试")], meta: None }, &cancel).await;
+    assert!(matches!(r, Err(AcpError::Closed { .. })), "{r:?}");
+    wait("resumed sess_1".into()).await;
+    assert_eq!(client.generation(), Some(2));
+    // load(afterSeq=0) 补回：用户一句、agent 完整的一句（带 seq）
+    let mut meta = Map::new();
+    meta.insert(ext::meta::AFTER_SEQ.into(), json!(0));
+    client.load_session(&LoadSessionRequest { session_id: sid.clone(), cwd: "/soul".into(), mcp_servers: vec![], meta: Some(meta) }, &cancel).await.unwrap();
+    wait("say 2 收到：断线测试 Some(2)".into()).await;
+
+    // 2. 审批挂着时断线：新连接 resume 以后，审批换新 id 重发，答了以后工具在新连接上跑完
+    let turn = tokio::spawn({
+        let conn = client.wait_connected(Duration::from_secs(5)).await.unwrap();
+        let (req, cancel) = (PromptRequest { session_id: sid.clone(), prompt: vec![ContentBlock::text("用工具读一下")], meta: None }, cancel.clone());
+        async move { conn.prompt(&req, &cancel).await }
+    });
+    let (g1, first) = tokio::time::timeout(Duration::from_secs(10), perm_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(g1, 2);
+    let first_id = first.id().clone();
+    // 手机这边断开（审批还没答）：之后自动重连成第 3 代
+    client.connection().unwrap().close();
+    drop(first); // 连接已关，默认答复发不出去
+    assert!(matches!(turn.await.unwrap(), Err(AcpError::Closed { .. })));
+    let (g2, again) = tokio::time::timeout(Duration::from_secs(10), perm_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(g2, 3, "新连接上重发");
+    assert_ne!(again.id(), &first_id, "重发换了新 id");
+    assert!(again.select("allow"));
+    wait("tool 3 Some(Completed)".into()).await;
+    let l = log.lock().unwrap().clone();
+    assert!(l.contains(&"disconnected 1 true".to_string()), "被对方掐断算异常断开：{l:?}");
+    assert!(l.contains(&"disconnected 2 false".to_string()), "自己关的算正常关闭：{l:?}");
+    client.shutdown();
 }

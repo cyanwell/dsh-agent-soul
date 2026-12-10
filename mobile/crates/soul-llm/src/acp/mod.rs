@@ -10,6 +10,9 @@
 //! - [`config`]：配置项（模型、思考档位……）和模式；设值绝不发列表外的值，按会话记最新一份；
 //! - [`fold`]：把流式更新归并成时间线，形状照 v2（消息按 id、工具调用按 id upsert）；
 //! - [`transport`]：流式会话的传输抽象 [`transport::AcpLink`]（和 `link::DesktopLink` 并列），内存、stdio、录像、回放；
+//! - [`ws`]：WebSocket 传输（RFD 的 WS 部分）：局域网 `ws://`、隧道 `wss://`（证书钉可选），鉴权头钩子，cookie，心跳；
+//! - [`remote`]：远程灵魂的连接管理：握手、断线退避重连、重连后 `session/resume` 接回会话（不回放）；
+//!   Streamable HTTP 以后作为 [`transport::AcpLink`] 的另一个实现接进来，这一层不用改；
 //! - [`ext`]：自家扩展的命名草案（`dev.agentsoul` 前缀）。
 //!
 //! 为什么手写、不用官方 crate：官方 Rust SDK（`agent-client-protocol`）和 schema crate 都强制打开 serde_json 的
@@ -25,9 +28,11 @@ pub mod content;
 mod de;
 pub mod ext;
 pub mod fold;
+pub mod remote;
 pub mod rpc;
 pub mod transport;
 pub mod types;
+pub mod ws;
 
 pub use client::{AcpConnection, AcpError, AcpEvent, ClientOptions, ElicitationRequest, ExtRequest, PermissionRequest, SessionConfigState};
 pub use config::{ConfigCategory, ConfigKind, ConfigOption, ConfigValue, SelectOptions, SessionModeState};
@@ -35,5 +40,7 @@ pub use content::{ContentBlock, ContentChunk, Plan, SessionUpdate, ToolCall, Too
 pub use de::Meta;
 pub use fold::{Applied, Role, TimelineItem, Transcript};
 pub use rpc::{Message, RequestId, RpcError};
+pub use remote::{Backoff, Reattach, RemoteClient, RemoteEvent, RemoteOptions};
 pub use transport::{AcpLink, AcpStream, MemoryLink, RecordedFrame, Recording, ReplayLink, StdioLink, TransportError};
 pub use types::PROTOCOL_VERSION;
+pub use ws::{TokenHeader, WsAuth, WsLink, WsOptions, WsPolicy, WsTarget};

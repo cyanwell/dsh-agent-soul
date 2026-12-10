@@ -22,15 +22,28 @@ const SLOT: &str = "link:desktop";
 #[serde(rename_all = "lowercase")]
 pub enum LinkKind {
     Lan,
-    /// 预留：中继 / 隧道。这一期调用一律报 `LINK_REMOTE_NOT_IMPLEMENTED`。
+    /// FFI 18 起是远程灵魂的 ACP 通道，只给 `remote_connect` 用；本节的 `link_*` 传它仍报 `LINK_REMOTE_NOT_IMPLEMENTED`。
     Remote,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LinkTarget {
     pub kind: LinkKind,
-    /// `IP:端口`，IPv6 写成 `[地址]:端口`。
+    /// `IP:端口`，IPv6 写成 `[地址]:端口`。`Remote` 时不用（传空串）。
     pub address: String,
+    /// `Remote` 用（FFI 18）：`ws://IP:端口/api/acp/ws` 或 `wss://主机名/api/acp/ws`。
+    #[uniffi(default = None)]
+    pub url: Option<String>,
+    /// `wss` 时可选的证书钉（SPKI 的 SHA-256，base64）；`ws` 时必须为空。
+    #[uniffi(default = None)]
+    pub pin: Option<String>,
+}
+
+impl LinkTarget {
+    /// 局域网配对用的目标。
+    pub fn lan(address: impl Into<String>) -> Self {
+        Self { kind: LinkKind::Lan, address: address.into(), url: None, pin: None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -100,6 +113,21 @@ struct LinkFile {
     paired_at: Option<String>,
     #[serde(default)]
     needs_repair: bool,
+    /// 远程灵魂最近一次连上的地址和鉴权方式（FFI 18，不含凭证）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<RemoteFile>,
+}
+
+/// `config/link.json` 里的远程灵魂地址（不含凭证）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteFile {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    pub header: String,
+    pub prefix: String,
+    pub source: String,
 }
 
 /// 只在内存里的运行态。
@@ -165,8 +193,38 @@ fn transport(inner: &Inner, f: &LinkFile) -> Result<Box<dyn DesktopLink>, SoulEr
     }
 }
 
+/// 已经配过对（远程灵魂的 `device-token` 来源要先配对）。
+pub(crate) fn is_paired(inner: &Inner) -> bool {
+    let f = load(inner);
+    f.kind.is_some() && f.address.is_some()
+}
+
+/// 记下的远程灵魂地址。
+pub(crate) fn remote_saved(inner: &Inner) -> Option<RemoteFile> {
+    load(inner).remote
+}
+
+/// 记下远程灵魂的地址和鉴权方式（不含凭证）。
+pub(crate) fn save_remote(inner: &Inner, r: RemoteFile) -> Result<(), SoulError> {
+    let mut f = load(inner);
+    if f.remote.as_ref() == Some(&r) {
+        return Ok(());
+    }
+    f.remote = Some(r);
+    save(inner, &f)
+}
+
+/// 忘掉记下的远程灵魂地址（`remote_disconnect(forget = true)`）。没记过就什么都不做。
+pub(crate) fn forget_remote(inner: &Inner) -> Result<(), SoulError> {
+    let mut f = load(inner);
+    if f.remote.take().is_none() {
+        return Ok(());
+    }
+    save(inner, &f)
+}
+
 /// 取凭证。槽位没有或解不开 → 记成「要重配」。
-fn token(inner: &Inner) -> Result<Zeroizing<String>, SoulError> {
+pub(crate) fn token(inner: &Inner) -> Result<Zeroizing<String>, SoulError> {
     match inner.llm.vault.reveal_slot(SLOT) {
         Ok(Some(t)) if !t.is_empty() => Ok(t),
         Ok(_) => {
@@ -238,10 +296,13 @@ impl SoulEngine {
     }
 
     /// 取消配对：删掉密钥柜里的凭证和 `config/link.json`。电脑端那台设备的记录不会自动撤销。
+    /// FFI 18 起一并清掉远程灵魂的专用凭证和地址，并断开远程连接。
     pub fn link_unpair(&self) -> Result<(), SoulError> {
         self.inner.alive()?;
         self.inner.writable()?;
+        self.inner.remote.disconnect();
         self.inner.llm.vault.remove(SLOT)?;
+        self.inner.llm.vault.remove(crate::remote::ACP_SLOT)?;
         match std::fs::remove_file(file(&self.inner)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -280,6 +341,8 @@ impl SoulEngine {
                         device_label: paired.device_label,
                         paired_at: Some(now_iso()),
                         needs_repair: false,
+                        // 重新配对不丢远程灵魂的地址
+                        remote: load(&inner).remote,
                     },
                 )?;
                 *rt(&inner) = LinkRuntime::default();
