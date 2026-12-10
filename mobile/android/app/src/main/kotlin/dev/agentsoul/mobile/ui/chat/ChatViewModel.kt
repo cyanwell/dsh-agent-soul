@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 
 /** 一页帧数和最多保留的帧数（电脑端分页上限 300 → 2000）。 */
@@ -129,6 +130,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val list = engine.listSessions(SessionFilter(archived = false))
             val sid = list.firstOrNull()?.sessionId ?: engine.createSession("第一个会话").sessionId
             open(engine, sid)
+        }
+        // 引擎重开（方舟导回之后 EngineHolder.restartEngine）：旧引擎上的句柄、正在跟的回合全部作废，整页重载。
+        // 原来的会话在新数据根里还在就留在它上面，否则回到第一个会话。drop(1)：跳过订阅时的当前值。
+        viewModelScope.launch {
+            holder.generation.drop(1).collect {
+                detach()
+                io { engine ->
+                    val list = engine.listSessions(SessionFilter(archived = false))
+                    val keep = _ui.value.current?.takeIf { cur -> list.any { s -> s.sessionId == cur } }
+                    val sid = keep ?: list.firstOrNull()?.sessionId ?: engine.createSession("第一个会话").sessionId
+                    open(engine, sid)
+                }
+            }
         }
     }
 
