@@ -261,6 +261,10 @@ async fn run_heartbeat(inner: Arc<Inner>, trigger: HeartbeatTrigger, deadline_ms
         };
         // 占用由 _busy 在离开作用域时放开（含 panic 展开），这里不再手动移除
         drop(_busy);
+        // T-36：自主回合里 soul_compact 登记的压缩，S8 放开占用以后照普通回合的规矩执行（否则要等下一个用户回合才被取走）
+        if let Some(sid) = target.session_id.as_deref() {
+            crate::turns::run_post_turn(&inner, sid).await;
+        }
         lock(&inner.pending_cache).take();
         let out = match r {
             Ok(o) => HeartbeatOutcome {

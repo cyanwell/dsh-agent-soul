@@ -287,9 +287,10 @@ impl From<soul_core::compact::CompactOutcome> for CompactReport {
 }
 
 /// 换气期间占住这个会话（不开新回合、不归档删除），结束时（含被取消）放开。
-struct CompactingGuard {
-    inner: std::sync::Arc<crate::engine::Inner>,
-    sid: String,
+/// 回合后的规则压缩（`turns::run_post_turn`，soul_compact 登记的）也用它。
+pub(crate) struct CompactingGuard {
+    pub(crate) inner: std::sync::Arc<crate::engine::Inner>,
+    pub(crate) sid: String,
 }
 
 impl Drop for CompactingGuard {
