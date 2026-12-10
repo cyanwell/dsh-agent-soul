@@ -1,15 +1,8 @@
 import Foundation
 
-/// 引擎级事件：`EngineEvents` 回调的 Swift 表示。
-public enum EngineEvent {
-    case turnStarted(TurnBrief)
-    case turnFinished(turnId: String, outcome: TurnOutcome)
-    case doctor(DoctorReport)
-    case heartbeat(HeartbeatOutcome)
-    case inboxChanged(unread: UInt32)
-    case readOnly(ReadOnlyState?)
-    case attention(AttentionItem)
-}
+// 事件类型直接用生成的 `EngineEvent`（FFI 16，UI-CONTRACT §1.16）：和鸿蒙的拉取队列同一套枚举，
+// `.turnStarted(brief:)`、`.turnFinished(turnId:outcome:)`、`.doctor(report:)`、`.heartbeat(outcome:)`、
+// `.inboxChanged(unread:)`、`.readOnly(state:)`、`.attention(item:)`。
 
 /// App 挂上的钩子。在 Rust 的派发线程上调用，里面只做非阻塞的事（例如登记后台任务、发本地通知）。
 public struct EngineEventHooks {
@@ -91,7 +84,7 @@ public final class EngineEventsHub: EngineEvents, @unchecked Sendable {
 
     public func onTurnStarted(brief: TurnBrief) throws {
         let hooks = update { _ = $0._activeTurns.insert(brief.turnId) }
-        broadcast(.turnStarted(brief))
+        broadcast(.turnStarted(brief: brief))
         hooks.turnStarted?(brief)
     }
 
@@ -103,11 +96,11 @@ public final class EngineEventsHub: EngineEvents, @unchecked Sendable {
 
     public func onDoctorReport(report: DoctorReport) throws {
         _ = update { $0._lastDoctor = report }
-        broadcast(.doctor(report))
+        broadcast(.doctor(report: report))
     }
 
     public func onHeartbeat(outcome: HeartbeatOutcome) throws {
-        broadcast(.heartbeat(outcome))
+        broadcast(.heartbeat(outcome: outcome))
     }
 
     public func onInboxChanged(unread: UInt32) throws {
@@ -116,12 +109,12 @@ public final class EngineEventsHub: EngineEvents, @unchecked Sendable {
 
     public func onReadOnly(state: ReadOnlyState?) throws {
         _ = update { $0._readOnly = state }
-        broadcast(.readOnly(state))
+        broadcast(.readOnly(state: state))
     }
 
     public func onAttention(item: AttentionItem) throws {
         let hooks = update { _ in }
-        broadcast(.attention(item))
+        broadcast(.attention(item: item))
         hooks.attention?(item)
     }
 

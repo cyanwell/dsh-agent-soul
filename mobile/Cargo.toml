@@ -45,6 +45,8 @@ hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "ht
 http-body-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "tls12", "logging", "webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# 原本只经 rustls 间接依赖；FFI 16 的内存密钥加密器直接用它做 AES-256-GCM（同一个 0.17，不引入新包）
+ring = "0.17"
 webpki-roots = "1"
 uniffi = { version = "=0.33.0", default-features = false }   # 锁死：绑定与 .so 必须同版本（§5.7）
 android_logger = "0.15"

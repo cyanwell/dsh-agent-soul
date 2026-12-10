@@ -52,7 +52,7 @@ final class FfiRoundTripTests: XCTestCase {
         let engine = try eng()
         XCTAssertTrue(try engine.debugPing().hasPrefix("pong"))
         let info = engine.info()
-        XCTAssertEqual(info.ffiApiVersion, 15)
+        XCTAssertEqual(info.ffiApiVersion, 16)
         XCTAssertEqual(info.uniffiVersion, "0.33.0")
         XCTAssertTrue(info.components.contains { $0.slot == "atomic-write" && $0.implementation.hasSuffix("atomic_write") }, "\(info.components)")
         XCTAssertTrue(info.components.contains { $0.slot == "tls" && $0.implementation.hasSuffix("tls_selftest") }, "\(info.components)")
@@ -220,11 +220,11 @@ final class FfiRoundTripTests: XCTestCase {
         var text = ""
         var last: TurnEvent?
         for await event in stream.events {
-            if case .text(let chunk) = event { text += chunk.text }
+            if case .text(_, let chunk) = event { text += chunk.text }
             last = event
         }
         XCTAssertEqual(text, s.text)
-        guard case .finished(let fin)? = last else { return XCTFail("最后一个事件应是 finished：\(String(describing: last))") }
+        guard case .finished(_, let fin)? = last else { return XCTFail("最后一个事件应是 finished：\(String(describing: last))") }
         XCTAssertEqual(fin.outcome, .completed)
     }
 
@@ -248,7 +248,7 @@ final class FfiRoundTripTests: XCTestCase {
         let hostRoot = root.appendingPathComponent("host", isDirectory: true)
         let hostPaths = SoulPaths(dataRoot: hostRoot.appendingPathComponent("AgentSoul"), cacheDir: hostRoot.appendingPathComponent("Caches/AgentSoul"))
         let host = try SoulHost.open(paths: hostPaths, cipher: cipher, appVersion: "ios-xctest", debugTools: true)
-        XCTAssertEqual(host.engine.info().ffiApiVersion, 15)
+        XCTAssertEqual(host.engine.info().ffiApiVersion, 16)
         XCTAssertEqual(host.config.androidApi, 0)
         XCTAssertFalse(host.config.deviceModel.isEmpty)
         XCTAssertTrue(try host.engine.debugCipherRoundtrip(text: "fake-EXAMPLE-host"))

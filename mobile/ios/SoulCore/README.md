@@ -1,6 +1,8 @@
 # SoulCore（iOS）
 
-AgentSoul 的 Rust 内核（soul-core / soul-llm / soul-ffi）在 iOS 上的 SwiftPM 包。和安卓共用同一个内核，接口契约见 `mobile/UI-CONTRACT.md`（FFI 15）。
+AgentSoul 的 Rust 内核（soul-core / soul-llm / soul-ffi）在 iOS 上的 SwiftPM 包。和安卓共用同一个内核，接口契约见 `mobile/UI-CONTRACT.md`（FFI 16）。
+
+`TurnStream` / `EngineEventsHub` 推出的事件，用的是生成的 `TurnEvent` / `EngineEvent` 枚举（§1.16）。这和鸿蒙拉取队列用的是同一套枚举。iOS 上回调能直接跨线程，所以照旧用回调；想用 `TurnEventQueue` 拉取也可以。
 
 ## 目录
 
@@ -39,7 +41,7 @@ xcodebuild test -scheme SoulCore -destination 'platform=iOS Simulator,name=iPhon
 ```
 
 - `FfiRoundTripTests` 对应安卓的 `FfiRoundTripTest`，覆盖以下内容：
-  - FFI 版本 15、UniFFI 0.33.0；
+  - FFI 版本 16、UniFFI 0.33.0；
   - 用 Keychain 加密器开引擎，API Key 不落明文、重开能解开、密钥没了要求重新输入；
   - 建会话、账本写读；
   - 不联网的流式回合（`debugDemoTurn`）：按顺序、恰好结束一次、可取消；

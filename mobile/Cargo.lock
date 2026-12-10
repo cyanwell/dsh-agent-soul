@@ -1235,6 +1235,7 @@ dependencies = [
  "futures-util",
  "log",
  "regex",
+ "ring",
  "serde",
  "serde_json",
  "soul-core",
