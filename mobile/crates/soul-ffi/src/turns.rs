@@ -30,18 +30,12 @@ pub const PREVIEW_MAX_CHARS: usize = 4000;
 /// 判定中断时往回看多少帧。
 pub const PENDING_LOOKBACK: usize = 64;
 
-/// 默认人格（P4 起由 SELF 装配替代）。`hub/SELF.md` 存在就用它。
-pub const DEFAULT_PERSONA: &str = "你是 Agent Soul：住在这台手机里、长期存在的一个灵魂。你有自己的账本（只追加、不能改），\
-记着你做过的事、得到的和失去的。说话直接，先核对证据再下结论；不确定就明说不确定，不编造。";
+/// 默认人格。挪到 soul-core 了（`soul_persona` 工具要和引擎一字不差），这里留个别名。
+pub use soul_core::persona::DEFAULT_PERSONA;
 
-/// ① persona：`hub/SELF.md`（没有就用默认人格），末尾告诉模型账本在界面上叫什么。
-/// 门牌照旧写 `墨:<行号>`：那是和电脑端通用的协议，不随展示名变。
+/// ① persona：实现在 `soul_core::persona::persona_text`，引擎和工具共用。
 pub(crate) fn persona(paths: &Paths, ledger_name: &str) -> String {
-    let base = match std::fs::read_to_string(paths.hub().join("SELF.md")) {
-        Ok(s) if !s.trim().is_empty() => format!("===== 自我层（SELF） =====\n{}", s.trim()),
-        _ => DEFAULT_PERSONA.to_string(),
-    };
-    format!("{base}\n\n（你的账本在界面上叫「{ledger_name}」。引用账本某一行时写门牌 墨:<行号>，这是和电脑端通用的固定写法。）")
+    soul_core::persona::persona_text(paths, ledger_name)
 }
 
 fn lock<T>(m: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {

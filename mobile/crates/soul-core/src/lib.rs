@@ -33,6 +33,7 @@ pub mod manifest;
 pub mod memsync;
 pub mod ops;
 pub mod paths;
+pub mod persona;
 pub mod placeholder;
 pub mod ptr;
 pub mod redact;

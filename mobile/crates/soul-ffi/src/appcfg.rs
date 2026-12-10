@@ -14,10 +14,8 @@ use serde_json::{Value, json};
 use crate::engine::{Inner, SoulEngine};
 use crate::error::SoulError;
 
-/// 账本的默认展示名（中性，不叫《墨》）。
-pub const DEFAULT_LEDGER_NAME: &str = "记忆账本";
-/// 展示名最多几个字。
-pub const MAX_LEDGER_NAME_CHARS: usize = 20;
+/// 账本的默认展示名和长度上限：定义在 soul-core（`soul_persona` 工具也要用），这里转出。
+pub use soul_core::persona::{DEFAULT_LEDGER_NAME, MAX_LEDGER_NAME_CHARS};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -44,27 +42,14 @@ pub(crate) fn update(inner: &Inner, f: impl FnOnce(&mut Value)) -> Result<(), So
 }
 
 /// 校验展示名：去掉首尾空白；空表示回到默认（返回 None）；最多 20 个字，不能有换行和控制字符。
+/// 规则在 `soul_core::persona::clean_ledger_name`，这里只把错误换成 FFI 的 `Invalid`。
 pub fn clean_ledger_name(raw: &str) -> Result<Option<String>, SoulError> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    if s.chars().count() > MAX_LEDGER_NAME_CHARS || s.chars().any(char::is_control) {
-        return Err(SoulError::invalid(
-            "INVALID_INPUT",
-            "ledgerName",
-            format!("账本名称最多 {MAX_LEDGER_NAME_CHARS} 个字，不能有换行"),
-        ));
-    }
-    Ok(Some(s.to_string()))
+    soul_core::persona::clean_ledger_name(raw).map_err(|msg| SoulError::invalid("INVALID_INPUT", "ledgerName", msg))
 }
 
 /// 当前生效的账本展示名：用户起过就用它，没起过（或存的值不合规）就是「记忆账本」。
 pub(crate) fn ledger_name(inner: &Inner) -> String {
-    read(inner)["ledgerName"]
-        .as_str()
-        .and_then(|s| clean_ledger_name(s).ok().flatten())
-        .unwrap_or_else(|| DEFAULT_LEDGER_NAME.to_string())
+    soul_core::persona::ledger_name(&inner.paths)
 }
 
 /// 把展示名写进（或移出）一份 app.json。
