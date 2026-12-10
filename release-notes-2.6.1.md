@@ -28,8 +28,9 @@
   - P3R 灵境舞台接入 4K 角色壁纸、6 款深色角色恢复专属色相 `scrim`、对齐 Web/桌面切角方向与斜切顶栏；
   - 根治全局 `SpringPool` 双倍速 double-tick Bug，优化 `MoodBorderBeam` 静息态、窄屏顶/底栏防撞车、GitHub 弹窗去双遮罩并恢复退场动画。
 
-### 4. 合入社区 PR #50（v2.6.0 审计加固）& PR #51（手机端双向记忆同步）
+### 4. 合入社区 PR #50（v2.6.0 审计加固）、PR #51（手机端双向记忆同步）与 PR #52（更新弹窗 SHA256 误报根治）
 - **手机端双向记忆同步 (`agent-soul-memsync/v1`)**：新增手机通道 `/api/memory/status|export|import` 三条路由与配对页开关，内置出站/入站双脱敏防密钥、防回声、实例绑定、纪元变更保护与幂等导入。
+- **更新弹窗 SHA256 误报彻底修复（PR #52 + 后端同源修复）**：后端 `update-checker.mjs` 在 `idle` / `downloading` 阶段将 `sha256Verified` 复位为 `null`（仅真失败时为 `false`）；桌面端更新弹窗在 `downloading` / `idle` 隐藏残留红字、`verifying` 始终正确显示「SHA256 校验中…」。
 - **安全与打包全量加固**：主题商店 CSS 注入白名单、Windows 保留设备名拦截与 SHA256 强制校验；GitHub 协作预览内容哈希一致、异步非阻塞、单飞锁与 `stdin` 传正文；Always-On Intent / HPA 停用泄漏与 RPC 超时防 FIFO 错位；便携更新脚本 UTF-8 BOM 与重算 SHA256；分发包补全 `gsv.cpp/`，补丁包 `htmlpatch.zip` 递归纳入 `src/web/shared/`。
 
 ---

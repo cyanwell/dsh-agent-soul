@@ -706,18 +706,13 @@ pub fn render_update_modal(
                                         );
                                     }
 
-                                    let sha_txt = if dl.state.eq_ignore_ascii_case("downloading") {
-                                        None
-                                    } else {
-                                        match dl.sha256_verified {
-                                            Some(true) => Some(("SHA256 校验通过", tp.semantic_ok)),
-                                            Some(false) => Some(("SHA256 校验未通过（已拦截）", tp.semantic_err)),
-                                            None if dl.state.eq_ignore_ascii_case("verifying") => {
-                                                Some(("SHA256 校验中…", tp.semantic_warn))
-                                            }
-                                            None => None,
-                                        }
-                                    };
+                                    let sha_txt = resolve_sha256_badge_text(
+                                        &dl.state,
+                                        dl.sha256_verified,
+                                        tp.semantic_ok,
+                                        tp.semantic_warn,
+                                        tp.semantic_err,
+                                    );
                                     if let Some((txt, col)) = sha_txt {
                                         ui.add_space(4.0);
                                         ui.label(RichText::new(txt).size(11.0).color(col));
@@ -929,6 +924,30 @@ pub fn render_update_modal(
     actions
 }
 
+/// 根据下载状态与校验标志生成 SHA256 状态提示：
+/// - `idle` / `downloading`：尚未进入校验阶段，一律不展示校验结果（避免历史 `false` 误报）；
+/// - `verifying`：始终展示「SHA256 校验中…」（兼容旧版 Core 在校验中返回 `sha256Verified: false`）；
+/// - `ready` / `error`：按真实布尔值展示通过或拦截提示。
+fn resolve_sha256_badge_text(
+    state: &str,
+    sha256_verified: Option<bool>,
+    ok_col: egui::Color32,
+    warn_col: egui::Color32,
+    err_col: egui::Color32,
+) -> Option<(&'static str, egui::Color32)> {
+    if state.eq_ignore_ascii_case("downloading") || state.eq_ignore_ascii_case("idle") {
+        return None;
+    }
+    if state.eq_ignore_ascii_case("verifying") {
+        return Some(("SHA256 校验中…", warn_col));
+    }
+    match sha256_verified {
+        Some(true) => Some(("SHA256 校验通过", ok_col)),
+        Some(false) => Some(("SHA256 校验未通过（已拦截）", err_col)),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,5 +1065,31 @@ mod tests {
                 let _ = render_update_modal(ctx, &mut st, 1.2);
             });
         }
+    }
+
+    #[test]
+    fn sha256_badge_hides_stale_false_during_downloading_and_verifying() {
+        let ok = egui::Color32::GREEN;
+        let warn = egui::Color32::YELLOW;
+        let err = egui::Color32::RED;
+
+        assert_eq!(resolve_sha256_badge_text("idle", Some(false), ok, warn, err), None);
+        assert_eq!(resolve_sha256_badge_text("downloading", Some(false), ok, warn, err), None);
+        assert_eq!(
+            resolve_sha256_badge_text("verifying", Some(false), ok, warn, err),
+            Some(("SHA256 校验中…", warn))
+        );
+        assert_eq!(
+            resolve_sha256_badge_text("verifying", None, ok, warn, err),
+            Some(("SHA256 校验中…", warn))
+        );
+        assert_eq!(
+            resolve_sha256_badge_text("ready", Some(true), ok, warn, err),
+            Some(("SHA256 校验通过", ok))
+        );
+        assert_eq!(
+            resolve_sha256_badge_text("error", Some(false), ok, warn, err),
+            Some(("SHA256 校验未通过（已拦截）", err))
+        );
     }
 }
