@@ -45,6 +45,20 @@ val HUANQI_DEFAULTS = HuanqiSettings(
     processGuard = true,
 )
 
+/** 把这张卡管的几项换成推荐默认，其余字段（FFI 17 的主动想起、步数上限、停滞检测等）不动。 */
+private fun HuanqiSettings.withCardDefaults(): HuanqiSettings = copy(
+    autoCompact = HUANQI_DEFAULTS.autoCompact,
+    watermarkWarn = HUANQI_DEFAULTS.watermarkWarn,
+    watermarkAlert = HUANQI_DEFAULTS.watermarkAlert,
+    watermarkEmergency = HUANQI_DEFAULTS.watermarkEmergency,
+    compactWatermark = HUANQI_DEFAULTS.compactWatermark,
+    compactRatio = HUANQI_DEFAULTS.compactRatio,
+    keepTailFrames = HUANQI_DEFAULTS.keepTailFrames,
+    contextMaxTokens = HUANQI_DEFAULTS.contextMaxTokens,
+    turnFold = HUANQI_DEFAULTS.turnFold,
+    processGuard = HUANQI_DEFAULTS.processGuard,
+)
+
 /**
  * 「灵魂机制 · 换气与上下文压缩」卡（电脑端 settings_panel.rs:4672-4845 里手机适用的部分）。
  * 常用开关直接给；水位线和比例在「高级微调」里。整包保存，下一步生效；越界时错误落到对应那一项。
@@ -75,7 +89,9 @@ fun HuanqiCard(saved: HuanqiSettings, fieldError: Pair<String, String>?, onSave:
         fieldError?.let { (f, d) -> Text("$f：$d", style = Soul.type.caption.copy(color = p.err), modifier = Modifier.testTag("huanqi_field_error")) }
         Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
             Button(onClick = { onSave(s) }, enabled = s != saved, modifier = Modifier.testTag("huanqi_save")) { Text("保存生效") }
-            OutlinedButton(onClick = { s = HUANQI_DEFAULTS }, enabled = s != HUANQI_DEFAULTS) { Text("恢复推荐默认") }
+            // 只恢复这张卡上的项；主动想起、步数上限这些别处管的设置保持原样
+            val defaults = s.withCardDefaults()
+            OutlinedButton(onClick = { s = defaults }, enabled = s != defaults) { Text("恢复推荐默认") }
         }
     }
 }

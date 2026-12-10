@@ -701,6 +701,13 @@ class UiFlowTest {
             rule.onNodeWithTag("huanqi_save").performScrollTo().performClick()
             waitText("换气设置已保存")
             assertTrue("过程熔断应已关闭", runBlocking { !app.engineHolder.engine().huanqiSettings().processGuard })
+            // 主动想起：开关点了就存，不动换气卡里的其他项
+            rule.onNodeWithTag("recall_switch").performScrollTo().performClick()
+            waitText("主动想起已关闭")
+            runBlocking { app.engineHolder.engine().huanqiSettings() }.let { h ->
+                assertTrue("主动想起应已关闭", !h.recallEnabled)
+                assertTrue("关主动想起不应改回过程熔断", !h.processGuard)
+            }
             // 越界：上下文上限 100 < 2000，整包拒绝并点名字段
             rule.onNodeWithTag("huanqi_max").performScrollTo().performTextReplacement("100")
             rule.onNodeWithTag("huanqi_save").performScrollTo().performClick()
