@@ -27,7 +27,16 @@ export async function handleVmHttp(req, res, { pathname, dataDir, readBody, json
   try {
     // 1. 环境与引擎状态探测
     if (pathname === '/api/vms/env' && req.method === 'GET') {
-      return json(res, 200, { ok: true, env: mgr.probeEnvironment() }), true;
+      return json(res, 200, { ok: true, env: mgr.probeEnvironment(), engineInstall: mgr.getEngineInstallStatus() }), true;
+    }
+
+    // 1.5 QEMU 引擎按需下载与进度查询（独立分发，不随主程序打包）
+    if (pathname === '/api/vms/engine/progress' && req.method === 'GET') {
+      return json(res, 200, { ok: true, status: mgr.getEngineInstallStatus() }), true;
+    }
+    if (pathname === '/api/vms/engine/install' && req.method === 'POST') {
+      const body = await readBody(req);
+      return json(res, 200, mgr.startEngineInstall(body || {})), true;
     }
 
     // 2. 自定义默认存储目录

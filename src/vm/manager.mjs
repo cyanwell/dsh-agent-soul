@@ -29,6 +29,90 @@ export class SoulVmManager {
     this.defaultStorageRoot = path.join(this.dataDir, 'vms');
     this.qemuDir = opts.qemuDir ? path.resolve(opts.qemuDir) : path.join(this.dataDir, 'runtime', 'qemu');
     this._running = new Map(); // id -> { proc, pid, vncPort, vncDisplay, qmpPort, startedAt, accel, cores, memoryMb }
+    this._engineInstall = { state: 'idle', percent: 0, downloadedBytes: 0, totalBytes: 0, message: '', error: null };
+  }
+
+  /** 查询 QEMU 按需下载/安装进度 */
+  getEngineInstallStatus() {
+    return { ...this._engineInstall, qemu: this.resolveQemuBins() };
+  }
+
+  /** 启动按需下载并静默安装 QEMU 引擎至 <dataDir>/runtime/qemu（独立分发，不随主程序打包） */
+  startEngineInstall(opts = {}) {
+    if (this._engineInstall.state === 'resolving' || this._engineInstall.state === 'downloading' || this._engineInstall.state === 'installing') {
+      return { ok: true, alreadyInProgress: true, status: this.getEngineInstallStatus() };
+    }
+    const existing = this.resolveQemuBins();
+    if (existing.installed && !opts.force) {
+      this._engineInstall = { state: 'done', percent: 100, downloadedBytes: 0, totalBytes: 0, message: 'QEMU 引擎已就绪', error: null };
+      return { ok: true, alreadyInstalled: true, status: this.getEngineInstallStatus() };
+    }
+
+    this._engineInstall = { state: 'resolving', percent: 0, downloadedBytes: 0, totalBytes: 0, message: '正在获取官方最新 QEMU 下载地址…', error: null };
+
+    (async () => {
+      const tmpSetup = path.join(this.dataDir, 'runtime', 'qemu-setup.tmp.exe');
+      try {
+        fs.mkdirSync(this.qemuDir, { recursive: true });
+        let url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : '';
+        if (!url) {
+          const idxRes = await fetch('https://qemu.weilnetz.de/w64/');
+          if (!idxRes.ok) throw new Error(`拉取 QEMU 列表失败: HTTP ${idxRes.status}`);
+          const html = await idxRes.text();
+          const matches = [...html.matchAll(/qemu-w64-setup-[0-9]{8}\.exe/g)].map((m) => m[0]);
+          const latest = matches.length ? matches[matches.length - 1] : null;
+          if (!latest) throw new Error('未能从官方索引解析到最新 QEMU 安装包');
+          url = `https://qemu.weilnetz.de/w64/${latest}`;
+        }
+
+        this._engineInstall = { ...this._engineInstall, state: 'downloading', message: `正在下载 ${path.basename(url)}…` };
+        const res = await fetch(url);
+        if (!res.ok || !res.body) throw new Error(`下载失败: HTTP ${res.status}`);
+        const totalBytes = Number(res.headers.get('content-length')) || 0;
+        let downloadedBytes = 0;
+
+        const out = fs.createWriteStream(tmpSetup);
+        const reader = res.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          out.write(Buffer.from(value));
+          downloadedBytes += value.byteLength;
+          const percent = totalBytes > 0 ? Math.min(95, Math.round((downloadedBytes / totalBytes) * 95)) : 0;
+          this._engineInstall = {
+            state: 'downloading',
+            percent,
+            downloadedBytes,
+            totalBytes,
+            message: `正在下载 QEMU 引擎 (${(downloadedBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB)…`,
+            error: null,
+          };
+        }
+        await new Promise((resolve, reject) => { out.end(() => resolve()); out.on('error', reject); });
+
+        this._engineInstall = { ...this._engineInstall, state: 'installing', percent: 96, message: '正在静默释放 QEMU 引擎到独立运行目录…' };
+        await new Promise((resolve, reject) => {
+          const p = spawn(tmpSetup, ['/S', `/D=${this.qemuDir}`], { windowsHide: true, stdio: 'ignore' });
+          p.once('error', reject);
+          p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`安装器退出码: ${code}`))));
+        });
+        try { fs.unlinkSync(tmpSetup); } catch {}
+
+        const check = this.resolveQemuBins();
+        if (!check.installed) throw new Error('释放完成但未检测到 qemu-system-x86_64.exe');
+        this._engineInstall = { state: 'done', percent: 100, downloadedBytes, totalBytes, message: 'QEMU 引擎安装完成，已就绪！', error: null };
+      } catch (e) {
+        try { if (fs.existsSync(tmpSetup)) fs.unlinkSync(tmpSetup); } catch {}
+        this._engineInstall = {
+          ...this._engineInstall,
+          state: 'error',
+          message: `下载/安装失败：${String((e && e.message) || e)}`,
+          error: String((e && e.message) || e),
+        };
+      }
+    })();
+
+    return { ok: true, started: true, status: this.getEngineInstallStatus() };
   }
 
   getSettings() {

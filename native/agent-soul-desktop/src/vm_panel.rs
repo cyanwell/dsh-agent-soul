@@ -40,10 +40,18 @@ pub struct VmEnvInfo {
     pub storage_root: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct EngineInstallProgress {
+    pub state: String,
+    pub percent: u32,
+    pub message: String,
+}
+
 enum VmBgResult {
     Refreshed {
         env: Option<VmEnvInfo>,
         vms: Vec<VmItem>,
+        install: Option<EngineInstallProgress>,
         err: Option<String>,
     },
     ActionDone {
@@ -58,12 +66,15 @@ pub struct VmPanelState {
     pub loading: bool,
     pub env: VmEnvInfo,
     pub vms: Vec<VmItem>,
+    pub install_progress: EngineInstallProgress,
+    pub last_poll_at: Option<std::time::Instant>,
     pub notice: Option<(bool, String)>,
 
     // 自定义存储目录输入
     pub storage_root_input: String,
     // 新建 VM 表单
     pub form_name: String,
+    pub form_os_preset: String,
     pub form_iso: String,
     pub form_cores: u32,
     pub form_mem_mb: u32,
@@ -86,9 +97,12 @@ impl Default for VmPanelState {
                 ..Default::default()
             },
             vms: Vec::new(),
+            install_progress: EngineInstallProgress::default(),
+            last_poll_at: None,
             notice: None,
             storage_root_input: String::new(),
             form_name: "Soul-VM-1".to_string(),
+            form_os_preset: "linux".to_string(),
             form_iso: String::new(),
             form_cores: 2,
             form_mem_mb: 2048,
@@ -115,11 +129,19 @@ impl VmPanelState {
             let env_res = http_json(&base, "GET", "/api/vms/env", None, tok.as_deref());
             let list_res = http_json(&base, "GET", "/api/vms", None, tok.as_deref());
             let mut env_info = None;
+            let mut install_info = None;
             let mut err_msg = None;
             match env_res {
                 Ok(v) if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) => {
                     if let Some(e) = v.get("env") {
                         env_info = Some(parse_env(e));
+                    }
+                    if let Some(st) = v.get("engineInstall") {
+                        install_info = Some(EngineInstallProgress {
+                            state: st.get("state").and_then(|x| x.as_str()).unwrap_or("idle").to_string(),
+                            percent: st.get("percent").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                            message: st.get("message").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        });
                     }
                 }
                 Ok(v) => err_msg = Some(v.get("error").and_then(|x| x.as_str()).unwrap_or("环境探测失败").to_string()),
@@ -135,7 +157,7 @@ impl VmPanelState {
                     }
                 }
             }
-            let _ = tx.send(VmBgResult::Refreshed { env: env_info, vms, err: err_msg });
+            let _ = tx.send(VmBgResult::Refreshed { env: env_info, vms, install: install_info, err: err_msg });
         });
     }
 
@@ -167,12 +189,15 @@ impl VmPanelState {
         while let Ok(msg) = self.rx.try_recv() {
             self.loading = false;
             match msg {
-                VmBgResult::Refreshed { env, vms, err } => {
+                VmBgResult::Refreshed { env, vms, install, err } => {
                     if let Some(e) = env {
                         if self.storage_root_input.is_empty() {
                             self.storage_root_input = e.storage_root.clone();
                         }
                         self.env = e;
+                    }
+                    if let Some(ins) = install {
+                        self.install_progress = ins;
                     }
                     self.vms = vms;
                     if let Some(em) = err {
@@ -187,6 +212,23 @@ impl VmPanelState {
         }
         if need_refresh {
             self.trigger_refresh(base_url, token);
+        }
+
+        // 若正在下载/安装 QEMU 引擎，每 0.8 秒自动轮询一次进度条
+        let is_installing = matches!(
+            self.install_progress.state.as_str(),
+            "resolving" | "downloading" | "installing"
+        );
+        if self.open && is_installing && !self.loading {
+            let should_poll = self
+                .last_poll_at
+                .map(|t| t.elapsed() >= Duration::from_millis(800))
+                .unwrap_or(true);
+            if should_poll {
+                self.last_poll_at = Some(std::time::Instant::now());
+                self.trigger_refresh(base_url, token);
+            }
+            ctx.request_repaint_after(Duration::from_millis(300));
         }
 
         if !self.open {
@@ -208,7 +250,17 @@ impl VmPanelState {
                         self.env.host_threads, self.env.total_mem_mb
                     )).size(12.0));
                     ui.separator();
-                    ui.label(RichText::new(if self.env.qemu_installed { "QEMU 引擎已就绪" } else { "QEMU 未安装（按需下载）" }).size(12.0).color(qemu_col));
+                    ui.label(RichText::new(if self.env.qemu_installed { "QEMU 引擎已就绪" } else { "QEMU 未安装（独立按需分发）" }).size(12.0).color(qemu_col));
+                    if !self.env.qemu_installed && !is_installing {
+                        if ui.button("⬇ 一键下载 QEMU 引擎").clicked() {
+                            self.install_progress = EngineInstallProgress {
+                                state: "resolving".to_string(),
+                                percent: 1,
+                                message: "正在启动 QEMU 引擎按需下载…".to_string(),
+                            };
+                            self.dispatch_post(base_url, token, "POST", "/api/vms/engine/install".to_string(), Some(json!({})), "已开始后台下载 QEMU 引擎".to_string());
+                        }
+                    }
                     ui.separator();
                     ui.label(RichText::new(format!("加速: {}", self.env.recommended_accel.to_uppercase())).size(12.0).color(accel_col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -217,6 +269,15 @@ impl VmPanelState {
                         }
                     });
                 });
+
+                if is_installing || self.install_progress.state == "error" || (self.install_progress.state == "done" && !self.install_progress.message.is_empty()) {
+                    ui.add_space(4.0);
+                    let frac = (self.install_progress.percent as f32 / 100.0).clamp(0.0, 1.0);
+                    let bar = egui::ProgressBar::new(frac)
+                        .show_percentage()
+                        .text(&self.install_progress.message);
+                    ui.add(bar);
+                }
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -245,6 +306,11 @@ impl VmPanelState {
                         ui.text_edit_singleline(&mut self.form_name);
                     });
                     cols[0].horizontal(|ui| {
+                        ui.label("系统预设：");
+                        cols[0].selectable_value(&mut self.form_os_preset, "linux".to_string(), "Linux（主力·高性能）");
+                        cols[0].selectable_value(&mut self.form_os_preset, "windows".to_string(), "Windows（免驱兼容）");
+                    });
+                    cols[0].horizontal(|ui| {
                         ui.label("ISO 路径：");
                         ui.add(egui::TextEdit::singleline(&mut self.form_iso).hint_text("可选：填入本地 .iso 镜像路径"));
                     });
@@ -258,6 +324,7 @@ impl VmPanelState {
                     if cols[0].button("＋ 创建虚拟机").clicked() {
                         let body = json!({
                             "name": self.form_name.trim(),
+                            "osPreset": self.form_os_preset,
                             "isoPath": self.form_iso.trim(),
                             "cores": self.form_cores,
                             "memoryMb": self.form_mem_mb,
