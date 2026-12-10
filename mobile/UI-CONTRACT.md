@@ -898,7 +898,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `pin: String? = null`：服务器证书公钥（SPKI）的 SHA-256，base64 编码，可以带 `sha256/` 前缀。`ws` 时必须为空。
     - 给了 `pin`：只认这个公钥，不再信系统根证书；
     - 没给：照常校验证书链（内置的公共根证书）和主机名。
-    - 要不要对 `wss` 强制 `pin`，主会话定；强制的话，没给时报 `Invalid(LINK_PIN_REQUIRED, pin)`。
+    - `wss` 不强制 `pin`：Cloudflare Tunnel、Tailscale 这类隧道用公共 CA 签的证书，还会定期换，强制钉住的话一换证书就连不上。自签证书过不了公共根，自然只能给 `pin`。
 - 鉴权 `RemoteAuth`：凭证只放在 WebSocket 升级请求的一个头里。电脑端 ACP 适配器最终用什么格式还没定，所以头名、前缀和取值来源都做成可配置，不写死：
   - `header: String = "X-Chat-Token"`：头名。不能是 `Host`、`Origin`、`Connection`、`Upgrade`、`Content-Length`，也不能以 `Sec-WebSocket-` 开头。
   - `prefix: String = ""`：放在凭证前面的前缀，比如 `"Bearer "`。最多 32 个字符，只能是可见 ASCII 和空格。
@@ -924,6 +924,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   | `state: RemoteState` | `Disconnected` / `Connecting` / `Connected` / `Reconnecting` / `Paused`（切到后台断开了，回前台会自动重连） |
   | `url: String?` | 最近一次成功连上的地址 |
   | `plaintext: Boolean` | `ws://` 为 `true`。界面照 §1.13 提示「局域网明文传输，只在自己信得过的网络里用」 |
+  | `protection: RemoteProtection?` | 当前地址的保护等级，没有地址时为 null。界面要常驻标清楚：`Plaintext`（ws，只限局域网，明文）/ `PublicCa`（wss，公共证书）/ `Pinned`（wss，已钉证书） |
   | `agentName: String?`、`agentVersion: String?` | 连上时才有 |
   | `lastOkAt: String?` | 本进程里最近一次连上的时间 |
   | `errorCode: String?`、`errorDetail: String?` | 最近一次断开或失败的原因，码见 G 节；连上后清空 |
@@ -962,6 +963,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - `requestId`：由 App 生成，1..=64 个字符，只能是字母、数字、`-`、`_`，否则报 `Invalid(INVALID_INPUT, requestId)`。
     - 它放在 `_meta["dev.agentsoul/requestId"]` 里，电脑端据此去重（v1 没有幂等键）。
     - 用户手动「重发」同一条消息时，用同一个 `requestId`。
+    - 对方没声明扩展（`RemoteInfo.ext == null`）时，电脑端不一定认 `requestId`。这时手动重发前，界面要先提示「可能会重复发送」。
   - **发出后结果不明（断线、超时）时绝不自动重发**，同 §3.1 第 3 条。
   - 引擎先在时间线里插一条用户消息（`onItem`，`kind = User`），再发出去。电脑端回放这条消息时会带上同一个 `requestId`，引擎把两者认作同一项，不会出现两条。
   - 同一个会话里，这台手机发出的上一轮还没收尾时，报 `Busy(TURN_ACTIVE)`。电脑本机发起的回合引擎不知道，不拦，由电脑端决定排队还是拒绝。
@@ -1080,7 +1082,7 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
   - 挂着的审批和提问按「取消」答掉，界面收到 `onRequestWithdrawn`；
   - 这台手机发起、还没收尾的回合收到 `onTurnEnded(unconfirmed = true)`。
 - 重新连上后，引擎自动恢复「当前会话」，也就是最近一次 `remoteNewSession`、`remoteLoad` 或 `remotePrompt` 的那个会话：
-  - 对方声明了扩展：按已经见过的最大 `seq` 增量补拉；
+  - 对方声明了扩展，而且已经见过带 `seq` 的项：按见过的最大 `seq` 增量补拉；
   - 否则：先 `onReset`，再整份载入。
   - 别的会话，界面打开时自己调 `remoteLoad(sessionId, afterSeq)`。
 - 切到后台（`setAppVisible(false)`）超过 30 秒就断开，状态变成 `Paused`（K1：后台不保持连接）。回到前台自动重连，并恢复当前会话。回合在电脑上照常跑，手机被杀也不影响。
@@ -1094,7 +1096,6 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 |---|---|---|
 | `url` 写错，或者带了用户名密码、查询串、片段 | `Invalid(field = url)` | `LINK_URL_INVALID` |
 | `ws://` 的主机不是局域网私有 IP | `Invalid(field = url)` | `LINK_ADDRESS_NOT_LAN` |
-| `wss://` 没给 `pin`（只在强制 `pin` 时） | `Invalid(field = pin)` | `LINK_PIN_REQUIRED` |
 | `pin` 不是 base64 的 32 字节，或者 `ws://` 也给了 `pin` | `Invalid(field = pin)` | `LINK_PIN_INVALID` |
 | `auth` 不合规 | `Invalid(field = header / prefix / source)` | `REMOTE_AUTH_INVALID` |
 | `auth.source = "acp-token"` 但没存过 | `NotConfigured` | `REMOTE_TOKEN_MISSING` |
@@ -1125,6 +1126,12 @@ App 作为 ACP（Agent Client Protocol v1）客户端，经 WebSocket 连到电�
 - 引擎不把远程会话的内容落盘。界面要缓存的话，只放 App 私有目录，并且随「取消配对」一起清掉。
 - 人格、模型、费用、提示音都在电脑那边，手机的供应商设置不参与远程回合。
 - 本机的能力闸和审批规则（§3.1 第 1 条）管的是本机回合；远程回合的审批规则见 E 节。
+- **对方不是新版 soul 时的降级**（第三方 agent、电脑端适配器还没配合到位），这些都要能跑通：
+  - 没声明 `dev.agentsoul/ext`：界面不显示扩展功能，`onExt` 不会来；
+  - 没有 `seq`、不认 `afterSeq`：先 `onReset`，再整份载入；
+  - 不认 `requestId`：手动重发前提示「可能会重复发送」（C 节）；
+  - 401 不带 JSON 的 `code`：照样按状态码报 `LINK_UNPAIRED`；
+  - 不给审批等级：`RemotePermission.level` 为 null，照常显示。
 - 只读：整体只读时 `remote*` 照常可用，只是不记地址；`remoteSetToken` 报 `ReadOnly`。
 - `linkUnpair` 同时清掉 `remoteSetToken` 存的凭证和记下的远程地址，并断开远程连接。
 
