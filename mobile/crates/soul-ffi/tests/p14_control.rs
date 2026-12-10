@@ -372,7 +372,12 @@ fn huanqi_settings_new_fields() {
     };
     assert_eq!(e.set_huanqi_settings(want.clone()).unwrap(), want);
     let p = e.model_profile("mock-a".into(), "model-a".into()).unwrap();
-    assert_eq!(p.budget_tokens, soul_core::agent::window::effective_budget(p.context_window, u64::from(p.max_output_tokens), 0), "不封顶时只按窗口算");
+    // 界面上的预算和回合循环同一个口径：比例取刚设的 budgetRatio（0.95）
+    assert_eq!(
+        p.budget_tokens,
+        soul_core::agent::window::effective_budget_with(p.context_window, u64::from(p.max_output_tokens), 0, 0.95),
+        "不封顶时只按窗口算，比例用设置里的 budgetRatio"
+    );
     let text = std::fs::read_to_string(data_root(w.dir.path()).join("config/harness.json")).unwrap();
     for k in ["\"maxSteps\": 0", "\"loopRepeatLimit\": 50", "\"parallelReadOnly\": false", "\"budgetRatio\": 0.95", "\"contextMaxTokens\": 0", "\"recallCooldownTurns\": 0"] {
         assert!(text.contains(k), "{k} 不在 {text}");

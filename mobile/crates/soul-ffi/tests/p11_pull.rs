@@ -35,7 +35,7 @@ fn demo_turn_through_pull_queues() {
     let dir = tempfile::tempdir().unwrap();
     let rt = rt();
     let (engine, engine_events) = open_with_key(dir.path(), 0x5a);
-    assert_eq!(engine.info().ffi_api_version, 16);
+    assert_eq!(engine.info().ffi_api_version, FFI_API_VERSION);
 
     let turns = TurnEventQueue::new();
     let handle = engine.debug_demo_turn(turns.clone().observer()).unwrap();
