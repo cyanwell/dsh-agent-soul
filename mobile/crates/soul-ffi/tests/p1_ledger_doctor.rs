@@ -100,7 +100,7 @@ fn ledger_page_walks_every_row() {
     let mut seen = Vec::new();
     let mut after = 0;
     loop {
-        let page = engine.ledger_page(LedgerQuery { after_row: after, limit: 20 }).unwrap();
+        let page = engine.ledger_page(LedgerQuery { after_row: after, limit: 20, entry_type: None, keyword: None }).unwrap();
         assert_eq!(page.total, 52);
         seen.extend(page.entries.iter().map(|e| e.row_id));
         if !page.has_more {
@@ -109,9 +109,9 @@ fn ledger_page_walks_every_row() {
         after = page.entries.last().unwrap().row_id;
     }
     assert_eq!(seen, (1..=52).collect::<Vec<u64>>());
-    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 0 }).unwrap().entries.len(), 1, "limit 至少 1");
-    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 100_000 }).unwrap().entries.len(), 52);
-    let tail = engine.ledger_page(LedgerQuery { after_row: 52, limit: 20 }).unwrap();
+    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 0, entry_type: None, keyword: None }).unwrap().entries.len(), 1, "limit 至少 1");
+    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 100_000, entry_type: None, keyword: None }).unwrap().entries.len(), 52);
+    let tail = engine.ledger_page(LedgerQuery { after_row: 52, limit: 20, entry_type: None, keyword: None }).unwrap();
     assert!(tail.entries.is_empty() && !tail.has_more);
 }
 
@@ -146,7 +146,7 @@ async fn lock_held_elsewhere_opens_whole_read_only_and_writes_nothing() {
 
     assert_eq!(read_only_code(engine.ledger_append(draft("fact", "x", USER))), "SOUL_READONLY");
     assert_eq!(read_only_code(engine.debug_stress_ledger(3)), "SOUL_READONLY");
-    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 10 }).unwrap().total, 2, "只读也能读");
+    assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 10, entry_type: None, keyword: None }).unwrap().total, 2, "只读也能读");
     let r = engine.run_doctor(DoctorMode::Deep).await;
     for id in ["paths", "atomic"] {
         let c = r.checks.iter().find(|c| c.id == id).unwrap();
@@ -174,7 +174,7 @@ fn tampered_ledger_opens_ledger_only_read_only() {
     assert_eq!(read_only_code(engine.ledger_append(draft("fact", "x", USER))), "READONLY");
     assert!(engine.status().read_only.is_some());
     // 只读时照样能读，但只给校验通过的前缀：被改过的第 3 行不会被当真
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 10 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 10, entry_type: None, keyword: None }).unwrap();
     assert_eq!(page.entries.iter().map(|e| e.row_id).collect::<Vec<_>>(), [1, 2]);
     assert!(page.entries.iter().all(|e| !e.text.contains("第二条")));
 }
@@ -193,7 +193,7 @@ fn failed_bootstrap_opens_ledger_read_only_and_recovers() {
         assert_eq!(events.wait_read_only(1)[0].as_ref().map(|s| s.level), Some(ReadOnlyLevel::LedgerOnly));
         assert!(engine.bootstrap_report().seed_error.is_some_and(|e| e.starts_with("首装没做完")));
         assert_eq!(read_only_code(engine.ledger_append(draft("fact", "x", USER))), "READONLY");
-        assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 10 }).unwrap().total, 0, "只读也能读");
+        assert_eq!(engine.ledger_page(LedgerQuery { after_row: 0, limit: 10, entry_type: None, keyword: None }).unwrap().total, 0, "只读也能读");
     }
     std::fs::remove_file(&blocker).unwrap();
     let (engine, _events) = open(dir.path(), true);

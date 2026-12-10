@@ -366,8 +366,9 @@ fn check_net(ctx: &Context<'_>, _: Mode) -> Outcome {
     }
 }
 
+/// 数据根所在分区的剩余空间（`storage` 的占用统计也用它）。
 #[cfg(unix)]
-fn free_bytes(p: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn free_bytes(p: &Path) -> io::Result<Option<u64>> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other)?;
@@ -382,7 +383,7 @@ fn free_bytes(p: &Path) -> io::Result<Option<u64>> {
 }
 
 #[cfg(not(unix))]
-fn free_bytes(_p: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn free_bytes(_p: &Path) -> io::Result<Option<u64>> {
     Ok(None)
 }
 
