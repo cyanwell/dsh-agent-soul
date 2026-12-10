@@ -23,14 +23,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +51,12 @@ import dev.agentsoul.mobile.ui.components.ReadOnlyBanner
 import dev.agentsoul.mobile.ui.components.SoulIcons
 import dev.agentsoul.mobile.ui.probe.ProbeScreen
 import dev.agentsoul.mobile.ui.providers.ProvidersScreen
+import dev.agentsoul.mobile.ui.remote.LocalOpenRemoteConnect
+import dev.agentsoul.mobile.ui.remote.RemoteChatScreen
+import dev.agentsoul.mobile.ui.remote.RemoteConnectScreen
+import dev.agentsoul.mobile.ui.remote.RemoteSessionsSheet
+import dev.agentsoul.mobile.ui.remote.RemoteSoulStore
+import dev.agentsoul.mobile.ui.remote.openFromSheet
 import dev.agentsoul.mobile.ui.settings.AppearanceScreen
 import dev.agentsoul.mobile.ui.theme.Soul
 import dev.agentsoul.mobile.ui.theme.motionTween
@@ -111,6 +120,7 @@ object Routes {
     const val MEMSYNC = "settings/memsync"
     const val USAGE = "settings/usage"
     const val PRICING = "settings/pricing"
+    const val REMOTE = "settings/remote"
 }
 
 private data class Tab(val route: String, val label: String, val icon: ImageVector, val tag: String)
@@ -137,6 +147,7 @@ private val SUB_TITLES = mapOf(
     Routes.MEMSYNC to "记忆同步",
     Routes.USAGE to "用量与花费",
     Routes.PRICING to "模型价格",
+    Routes.REMOTE to "远程灵魂",
 )
 
 /** 应用的根：首启没做完先走向导；之后是底栏五页加设置的二级页。只读告警横幅常驻顶部。 */
@@ -180,6 +191,11 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
     val route = entry?.destination?.route
     val isTop = TABS.any { it.route == route } || route == null
     LaunchedEffect(route) { onReadingSurface(isReadingRoute(route)) }
+    // 远程灵魂（§1.18）：对话页按「本机 / 远程」分流。remoteMode 在 prefs 构造时同步读出，冷启动第一帧就是对的
+    val ctx = LocalContext.current
+    val remote = remember(ctx) { RemoteSoulStore.get(ctx) }
+    val remoteMode by remote.prefs.remoteMode.collectAsStateWithLifecycle()
+    val openRemote: () -> Unit = remember(nav) { { nav.open(Routes.REMOTE) } }
     val motion = Soul.motion
     Scaffold(
         containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -243,7 +259,27 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
             enterTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) EnterTransition.None else fadeIn(motionTween(motion, 160)) },
             exitTransition = { if (motion == dev.agentsoul.mobile.ui.theme.MotionMode.Off) ExitTransition.None else fadeOut(motionTween(motion, 120)) },
         ) {
-            composable(Routes.CHAT) { ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) }) }
+            composable(Routes.CHAT) {
+                // 对话页顶上的 SoulModeSwitch 切到远程、还没配地址时，经它去远程灵魂页
+                CompositionLocalProvider(LocalOpenRemoteConnect provides openRemote) {
+                    if (remoteMode) {
+                        // 远程模式：电脑离线也不落回本机灵魂（§1.18 H），要用本机由用户自己点切换
+                        var sessionsOpen by rememberSaveable { mutableStateOf(false) }
+                        RemoteChatScreen(onOpenConnect = openRemote, onOpenSessions = { sessionsOpen = true })
+                        if (sessionsOpen) {
+                            RemoteSessionsSheet(
+                                onOpen = { id ->
+                                    sessionsOpen = false
+                                    remote.openFromSheet(id)
+                                },
+                                onDismiss = { sessionsOpen = false },
+                            )
+                        }
+                    } else {
+                        ChatScreen(onOpenModels = { nav.open(Routes.PROVIDERS) }, onOpenDesktop = { nav.open(Routes.DESKTOP_CHAT) })
+                    }
+                }
+            }
             composable(Routes.STAGE) { StageScreen() }
             composable(Routes.MEMORY) { MemoryScreen(ledgerName = ledgerName) }
             composable(Routes.EVENTS) { InboxScreen() }
@@ -262,6 +298,7 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
                     onLedgerRenamed = { vm.refresh() },
                     onOpenUsage = { nav.open(Routes.USAGE) },
                     onOpenPricing = { nav.open(Routes.PRICING) },
+                    onOpenRemote = openRemote,
                 )
             }
             composable(Routes.PROVIDERS) { ProvidersScreen() }
@@ -277,6 +314,13 @@ private fun MainScaffold(vm: RootVm, onReadingSurface: (Boolean) -> Unit = {}) {
             composable(Routes.MEMSYNC) { dev.agentsoul.mobile.ui.memsync.MemorySyncScreen(onOpenLink = { nav.open(Routes.DESKTOP_LINK) }) }
             composable(Routes.USAGE) { dev.agentsoul.mobile.ui.usage.UsageScreen(onOpenPricing = { nav.open(Routes.PRICING) }) }
             composable(Routes.PRICING) { dev.agentsoul.mobile.ui.usage.PricingScreen() }
+            composable(Routes.REMOTE) {
+                RemoteConnectScreen(
+                    // 从对话页过来的（切换开关、远程对话页的「去连接」），连上就回对话页；从设置进来的留在这页看状态和能力
+                    onConnected = { if (nav.previousBackStackEntry?.destination?.route == Routes.CHAT) nav.popBackStack() },
+                    onOpenPairing = { nav.open(Routes.DESKTOP_LINK) },
+                )
+            }
         }
     }
 }

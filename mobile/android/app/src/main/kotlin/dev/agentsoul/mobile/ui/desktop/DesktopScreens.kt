@@ -129,6 +129,8 @@ class DesktopLinkVm(app: Application) : AndroidViewModel(app) {
         api.unpair()
         DesktopLinkState.publish(LinkStatus.Unpaired)
         _messages.value = emptyList()
+        // 远程灵魂复用这份配对凭证（UI-CONTRACT §1.18 H）：App 这边也忘掉远程地址、切回本机
+        dev.agentsoul.mobile.ui.remote.RemoteSoulStore.get(getApplication()).forget()
         // 电脑端那台设备的记录不会自动撤销（UI-CONTRACT §1.13）
         Toasts.show("已取消配对。也可以在电脑上 设置 → 手机配对 里撤销这台手机")
     }

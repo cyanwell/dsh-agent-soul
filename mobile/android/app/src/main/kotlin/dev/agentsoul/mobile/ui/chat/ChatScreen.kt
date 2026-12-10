@@ -443,6 +443,14 @@ private fun ChatTopBar(title: String, turn: TurnUiState?, onMenu: () -> Unit, on
             IconButton(onClick = onNew, modifier = Modifier.testTag("chat_new_session")) { Icon(SoulIcons.Plus, contentDescription = "新会话", tint = p.accentPrimary) }
             TextButton(onClick = onManage, enabled = manageEnabled, modifier = Modifier.testTag("chat_manage")) { Text("管理") }
         }
+        // 本机灵魂 / 远程灵魂的显式切换（UI-CONTRACT §1.18 H）：第一行已经放满，单独一窄行，不挤标题和按钮
+        // 只在记过远程地址（连上过一次）或已在远程模式时出现：没用过远程灵魂的人不需要它，也不占对话页的高度
+        val remotePrefs = dev.agentsoul.mobile.ui.remote.RemoteSoulStore.get(androidx.compose.ui.platform.LocalContext.current).prefs
+        val hasRemote by remotePrefs.hasEndpoint.collectAsStateWithLifecycle()
+        val remoteMode by remotePrefs.remoteMode.collectAsStateWithLifecycle()
+        if (hasRemote || remoteMode) {
+            Box(Modifier.fillMaxWidth().background(p.surface1).padding(start = 12.dp, end = 12.dp, bottom = 4.dp)) { dev.agentsoul.mobile.ui.remote.SoulModeSwitch() }
+        }
         Box(Modifier.fillMaxWidth().height(if (p.isEditorial) 0.65.dp else 1.dp).background(p.hairline))
     }
 }
