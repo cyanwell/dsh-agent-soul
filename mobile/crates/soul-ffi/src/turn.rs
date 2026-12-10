@@ -419,6 +419,8 @@ impl TurnIo for FfiIo {
             cached_tokens: total.cached_tokens,
             reasoning_tokens: total.reasoning_tokens,
             calls,
+            cache_write_tokens: total.cache_write_tokens,
+            cache_miss_tokens: total.cache_miss_tokens,
         });
     }
 

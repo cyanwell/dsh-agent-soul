@@ -755,6 +755,8 @@ impl AgentLoop {
                 acc.usage.completion_tokens += u.completion_tokens;
                 acc.usage.cached_tokens += u.cached_tokens;
                 acc.usage.reasoning_tokens += u.reasoning_tokens;
+                acc.usage.cache_write_tokens += u.cache_write_tokens;
+                acc.usage.cache_miss_tokens += u.cache_miss_tokens;
                 if let Some(s) = acc.sample.as_mut()
                     && u.prompt_tokens > 0
                 {

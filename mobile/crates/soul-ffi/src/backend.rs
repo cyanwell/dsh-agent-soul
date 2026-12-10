@@ -39,6 +39,8 @@ fn usage(u: soul_llm::usage::Usage) -> LlmUsage {
         completion_tokens: u.output_tokens.unwrap_or(0),
         cached_tokens: u.cache_read_tokens,
         reasoning_tokens: u.reasoning_tokens.unwrap_or(0),
+        cache_write_tokens: u.cache_write_tokens,
+        cache_miss_tokens: u.cache_miss_tokens.unwrap_or(0),
     }
 }
 
@@ -55,7 +57,8 @@ impl LlmBackend for SoulLlm {
             let req = ChatRequest { messages, tools: vec![], tail: None };
             let opts = CallOpts { reasoning_effort: Some("off".into()), max_tokens: Some(max_tokens), temperature: Some(0.1), ..Default::default() };
             let cancel = CancellationToken::new();
-            match self.llm.client.chat(&req, &opts, &mut |_| {}, &cancel).await {
+            // 用量记账（FFI 17）：发一次记一行
+            match crate::usage::chat_logged(&self.llm, &req, &opts, &mut |_| {}, &cancel).await {
                 Ok(r) => Ok(r.text.trim().to_string()),
                 Err(e) => Err(safe_error_text(&e.to_string()).chars().take(120).collect()),
             }
@@ -74,7 +77,8 @@ impl LlmBackend for SoulLlm {
                 Delta::Text(t) => on_delta(LlmDelta::Text(t)),
                 Delta::Reasoning(r) => on_delta(LlmDelta::Reasoning(r)),
             };
-            match self.llm.client.chat_retry(&creq, &CallOpts::default(), &mut cb, cancel, CHAT_TRIES).await {
+            // 用量记账（FFI 17）：重试策略同 chat_retry，每一次实际发出的请求各记一行
+            match crate::usage::chat_retry_logged(&self.llm, &creq, &CallOpts::default(), &mut cb, cancel, CHAT_TRIES).await {
                 Ok(r) => Ok(LlmReply {
                     text: r.text,
                     reasoning: r.reasoning,

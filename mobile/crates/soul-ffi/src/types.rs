@@ -628,6 +628,12 @@ pub struct UsageView {
     pub cached_tokens: u64,
     pub reasoning_tokens: u64,
     pub calls: u32,
+    /// 缓存写入（FFI 17）。
+    #[uniffi(default = 0)]
+    pub cache_write_tokens: u64,
+    /// 缓存未命中（FFI 17）：openai / gemini 口径是输入 − 命中（DeepSeek 用它自己报的数），anthropic 口径是未缓存 + 写入。
+    #[uniffi(default = 0)]
+    pub cache_miss_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
