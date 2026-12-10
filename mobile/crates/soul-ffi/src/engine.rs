@@ -525,18 +525,20 @@ impl SoulEngine {
         self.inner.bootstrap.clone()
     }
 
+    /// 按 `afterRow` 往后翻。带了 `entryType` / `keyword`（FFI 17）就只给符合条件的行：`afterRow` 仍是账本行号，
+    /// `limit` 按符合条件的行数算，`hasMore` 是最后一条之后还有没有符合条件的；`total` 照旧是整本账的行数，不受筛选影响。
     pub fn ledger_page(&self, query: LedgerQuery) -> Result<LedgerPage, SoulError> {
         let limit = query.limit.clamp(1, LEDGER_PAGE_MAX) as usize;
         let ledger = self.inner.ledger();
-        let page = ledger.page(query.after_row, limit);
-        let last = page.last().map(|e| e.row_id).unwrap_or(query.after_row);
+        let filter = soul_core::ledger::LedgerFilter::new(query.entry_type.as_deref(), query.keyword.as_deref());
+        let page = ledger.query(&filter, query.after_row, limit);
         // 同步进来的行标出「来自 <电脑名>」：电脑名记在 config/memsync.json（这一页有导入行才去读）
-        let sync = page.iter().any(|e| !e.is_local()).then(|| soul_core::memsync::load_state(&self.inner.paths));
+        let sync = page.entries.iter().any(|e| !e.is_local()).then(|| soul_core::memsync::load_state(&self.inner.paths));
         let origin = |e: &LedgerEntry| {
             let s = sync.as_ref()?;
             ledger.sync_source(e).map(|id| soul_core::memsync::origin_text(&s.peer_name(id)))
         };
-        Ok(LedgerPage { entries: page.iter().map(|e| entry_view_with(e, origin(e))).collect(), total: ledger.len(), has_more: last < ledger.len() })
+        Ok(LedgerPage { entries: page.entries.iter().map(|e| entry_view_with(e, origin(e))).collect(), total: ledger.len(), has_more: page.has_more })
     }
 
     /// 界面上写一条账本：算用户本人的操作，promise 的人签由这里置位（§5.1）。
@@ -596,6 +598,8 @@ impl SoulEngine {
             let report = report_view(doctor::run(&ctx, core_mode), &crate::appcfg::ledger_name(&inner));
             drop(ledger);
             *inner.last_doctor.lock().unwrap_or_else(|p| p.into_inner()) = Some((report.at.clone(), report.counts.clone()));
+            // 六层健康（FFI 17 layersStatus）要逐项状态，另记一份
+            crate::insight::note_doctor(&inner, &report);
             let ev = inner.events.clone();
             let pushed = report.clone();
             inner.dispatcher.post(move || {

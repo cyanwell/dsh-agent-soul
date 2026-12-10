@@ -156,7 +156,7 @@ fn ledger_display_name_is_presentation_only() {
     // 1. 默认中性名；首装种子的正文不叫《墨》，门牌照旧
     assert_eq!(engine.status().ledger_name, "记忆账本");
     assert_eq!(engine.onboarding_defaults().ledger_name, None, "账本名不预填");
-    let seed = engine.ledger_page(LedgerQuery { after_row: 0, limit: 10 }).unwrap().entries;
+    let seed = engine.ledger_page(LedgerQuery { after_row: 0, limit: 10, entry_type: None, keyword: None }).unwrap().entries;
     let fact = seed.iter().find(|e| e.entry_type == "fact").expect("首装种子 fact");
     assert!(!fact.text.contains('墨'), "种子正文：{}", fact.text);
     assert_eq!(fact.ledger_ref.as_deref(), Some("墨:1"), "门牌是协议，照旧");

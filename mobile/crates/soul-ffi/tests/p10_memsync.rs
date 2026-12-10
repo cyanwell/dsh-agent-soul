@@ -252,7 +252,7 @@ fn memsync_pull_push_resume_origin_and_labels() {
     assert!(exports.iter().any(|p| p.contains("after=4")) && exports.iter().any(|p| p.contains("after=8")), "{exports:?}");
 
     // —— 账本页：同步进来的行 imported、origin「来自 测试电脑」、legacyLine 是电脑端行号 ——
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     let synced: Vec<&LedgerEntryView> = page.entries.iter().filter(|e| e.imported).collect();
     assert_eq!(synced.iter().map(|e| e.legacy_line.unwrap()).collect::<Vec<_>>(), [1, 2, 5, 6, 8]);
     assert!(synced.iter().all(|e| e.origin.as_deref() == Some("来自 测试电脑") && e.actor_session.is_none()));
@@ -332,7 +332,7 @@ fn memsync_pull_push_resume_origin_and_labels() {
     let s = engine.memory_sync_status();
     assert_eq!((s.peer_instance_id.as_deref(), s.pull_after), (Some("e".repeat(32).as_str()), Some(d.ledger.lock().unwrap().len())));
     // 老来源的行照样标得出电脑名（重置不清电脑名）
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     assert!(page.entries.iter().filter(|e| e.imported).all(|e| e.origin.as_deref() == Some("来自 测试电脑")));
     // 同步状态不进导出包
     let r = rt.block_on(engine.export_bundle()).unwrap();
@@ -418,7 +418,7 @@ fn memsync_restored_peer_same_instance() {
     assert_eq!((r.pulled, r.pull_done), (2, true), "{r:?}");
     assert_eq!(r.skipped.iter().map(|s| (s.row, s.reason.as_str())).collect::<Vec<_>>(), [(2, "DUP_CONTENT")]);
 
-    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500 }).unwrap();
+    let page = engine.ledger_page(LedgerQuery { after_row: 0, limit: 500, entry_type: None, keyword: None }).unwrap();
     let synced: Vec<&LedgerEntryView> = page.entries.iter().filter(|e| e.imported).collect();
     assert_eq!(synced.iter().map(|e| (e.legacy_line.unwrap(), e.text.as_str())).collect::<Vec<_>>(), [
         (1, "电脑记下：周末去爬山"),
