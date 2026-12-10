@@ -15,26 +15,41 @@ import crypto from 'node:crypto';
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 /** 握手：把 HTTP upgrade 请求变成一条 WS 连接 */
-export function accept(req, socket) {
+export function accept(req, socket, opts = {}) {
   const key = req.headers['sec-websocket-key'];
   if (!key) { socket.destroy(); return null; }
-  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  const acceptVal = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  let extra = '';
+  const extraHeaders = opts && opts.extraHeaders;
+  if (extraHeaders && typeof extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (!k || v === undefined || v === null) continue;
+      const ck = String(k).replace(/[\r\n:]/g, '').trim();
+      const cv = String(v).replace(/[\r\n]/g, '').trim();
+      if (ck && cv) extra += ck + ': ' + cv + '\r\n';
+    }
+  }
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n' +
     'Upgrade: websocket\r\n' +
     'Connection: Upgrade\r\n' +
-    'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n'
+    'Sec-WebSocket-Accept: ' + acceptVal + '\r\n' +
+    extra + '\r\n'
   );
-  return new Conn(socket);
+  return new Conn(socket, opts);
 }
 
 export class Conn {
-  constructor(socket) {
+  constructor(socket, opts = {}) {
     this.socket = socket;
     this.buf = Buffer.alloc(0);
     this.open = true;
     this.onmessage = null;
     this.onclose = null;
+    this.onactivity = null;
+    this.maxFrameBytes = Number.isInteger(opts && opts.maxFrameBytes) && opts.maxFrameBytes > 0
+      ? opts.maxFrameBytes
+      : 32 * 1024 * 1024;
     this.closedPromise = new Promise((res) => { this.#resClosed = res; });
 
     socket.setNoDelay(true);
@@ -80,7 +95,7 @@ export class Conn {
       //     而外面看到的只是「read 很慢」。**失败被包装成了慢。**
       //   ★ 新上限 32MB：足够 1200 帧；仍然是个闸（不是无限制）。
       //   ★ 真要更大的数据，应该走分页而不是抬无上限 —— 所以保留了闸。
-      if (len > 32 * 1024 * 1024) { this.close(1009, '帧太大（>32MB）'); return; }
+      if (len > this.maxFrameBytes) { this.close(1009, '帧太大'); return; }
 
       const maskLen = masked ? 4 : 0;
       if (this.buf.length < off + maskLen + len) return;   // 还没收全
@@ -93,6 +108,7 @@ export class Conn {
         payload = out;
       }
       this.buf = this.buf.subarray(off + maskLen + len);
+      try { this.onactivity && this.onactivity(opcode); } catch {}
 
       if (opcode === 0x8) { this.close(); return; }          // close
       if (opcode === 0x9) { this.#frame(0xa, payload); continue; }  // ping → pong
@@ -126,6 +142,14 @@ export class Conn {
   send(obj) {
     if (!this.open) return false;
     this.#frame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
+    return true;
+  }
+
+  /** 发一帧 Ping（保活探测） */
+  ping(payload = '') {
+    if (!this.open) return false;
+    const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload || ''), 'utf8');
+    this.#frame(0x9, data);
     return true;
   }
 

@@ -28,11 +28,25 @@ const ANSWER_MAX = 2000;
 export function createQuestionStore({ file, log = () => {} } = {}) {
   let cache = null;
   const answerListeners = new Set();
+  const addListeners = new Set();
+  const withdrawListeners = new Set();
 
   function onAnswer(fn) {
     if (typeof fn !== 'function') return () => {};
     answerListeners.add(fn);
     return () => answerListeners.delete(fn);
+  }
+
+  function onAdd(fn) {
+    if (typeof fn !== 'function') return () => {};
+    addListeners.add(fn);
+    return () => addListeners.delete(fn);
+  }
+
+  function onWithdraw(fn) {
+    if (typeof fn !== 'function') return () => {};
+    withdrawListeners.add(fn);
+    return () => withdrawListeners.delete(fn);
   }
 
   function withdraw(questionId, reason = 'withdrawn') {
@@ -48,6 +62,10 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
         hit.stage = String(reason || 'withdrawn').slice(0, 40);
         cache = all;
         save();
+        const ev = { questionId: id, sessionId: sid, reason: hit.stage };
+        for (const fn of [...withdrawListeners]) {
+          try { fn(ev); } catch { /* ignore */ }
+        }
         return { ok: true, questionId: id, sessionId: sid };
       }
       return { ok: false, questionId: id, status: hit.status };
@@ -117,6 +135,10 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
     x.all[x.sid] = x.list;
     cache = x.all;
     save();
+    const addedEv = { ...rec, sessionId: x.sid };
+    for (const fn of [...addListeners]) {
+      try { fn(addedEv); } catch { /* ignore */ }
+    }
     return rec;
   }
 
@@ -177,7 +199,7 @@ export function createQuestionStore({ file, log = () => {} } = {}) {
     return { open, answered: answered.slice(0, answeredLimit) };
   }
 
-  return { list, add, answer, withdraw, onAnswer, digest, digestAll };
+  return { list, add, answer, withdraw, onAnswer, onAdd, onWithdraw, digest, digestAll };
 }
 
 export function registerAskTools(registry, { dataDir, notify = null, guardFn = null, log = () => {} } = {}) {

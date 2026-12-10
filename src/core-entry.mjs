@@ -2092,7 +2092,9 @@ server.listen(config.port, config.host, () => {
   // ★ 手机通道：**第二个监听**，绑 0.0.0.0（主 server 绑 127.0.0.1，手机连不上）。
   //   单独一个端口、不带认证 —— 所以它只读最近的对话 + 能发消息，
   //   **不给文件访问、不给命令执行**。关掉它：config.chat.enabled = false。
-  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({ store, loop, config, log: console.log }))
+  import('./chat/mobile.mjs').then(({ startMobileChat }) => startMobileChat({
+    store, loop, config, harnessRuntime, questionStore, ledgerService, log: console.log,
+  }))
     .then((r) => {
       mobileChat = r;   // ★ 退出时要把这个监听也关掉（它绑的是另一个端口）
       if (r && r.started) {

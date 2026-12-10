@@ -95,6 +95,7 @@ function wrapToolsForTurn(baseTools, turnState, { questionStore = null, onEvent 
           options: ['允许一次', '本会话允许同类', '拒绝'],
           signal: turnState.abortController.signal,
           onEvent,
+          ...(turnState.approvalTimeoutMs > 0 ? { timeoutMs: turnState.approvalTimeoutMs } : {}),
         });
         const judged = appRes.ok ? interpretNativeApprovalAnswer(appRes.answer) : 'deny';
         if (judged === 'allow_session' && sessionGrants) {
@@ -746,6 +747,7 @@ export function createHarnessRuntime({
       model: effectiveModel || null,
       reasoningEffort: effectiveEffort || null,
       permissionMode: effectivePermissionMode,
+      approvalTimeoutMs: Number(opts && opts.approvalTimeoutMs) > 0 ? Number(opts.approvalTimeoutMs) : 0,
       externalBackend: matchedExternalBackend || null,
       lastCacheTelemetry: null,
       stepFromEvent: false,
@@ -957,7 +959,7 @@ export function createHarnessRuntime({
         options: Array.isArray(req?.options) && req.options.length ? req.options : ['允许', '拒绝'],
         signal: abortController.signal,
         onEvent: wrappedEmit,
-        timeoutMs: Number(req?.timeoutMs) || 10 * 60 * 1000,
+        timeoutMs: Number(req?.timeoutMs) || (Number(opts?.approvalTimeoutMs) > 0 ? Number(opts.approvalTimeoutMs) : 10 * 60 * 1000),
       });
 
       const res = await backend.runTurn({
