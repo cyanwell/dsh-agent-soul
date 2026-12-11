@@ -3687,7 +3687,14 @@ pub fn render_chat_panel_with_companion(
     // 处理左栏动作
     for act in left_actions {
         match act {
-            LeftRailAction::CreateSession => state.trigger_new_session(api),
+            LeftRailAction::CreateSession => {
+                // 延迟创建：仅进入本地空白草稿态，真正发送第一条消息时才在后端落盘创建会话
+                state.viewing_archived_session = None;
+                state.selected_session_id = None;
+                state.messages.clear();
+                state.streaming = false;
+                state.left_rail_ui.draft_workspace_choice = state.left_rail_ui.pending_draft_ws.take();
+            }
             LeftRailAction::SelectActiveSession(sid) => state.select_session(api, sid),
             LeftRailAction::SelectArchivedSession(meta) => state.select_archived_session(api, meta),
             LeftRailAction::SwitchArchiveMode(arch) => {
@@ -4188,12 +4195,175 @@ fn render_center_column(
         .to_string();
     let model_supports_vision = state.current_model_supports_vision();
     let mut composer_actions = Vec::new();
+    let cur_sid_for_ws = state.selected_session_id.clone();
+    let is_brand_new_session =
+        state.viewing_archived_session.is_none() && state.messages.is_empty();
+    let need_ws_pick = is_brand_new_session
+        && match cur_sid_for_ws.as_deref() {
+            Some(sid) => !state.left_rail_ui.session_has_workspace_choice(sid),
+            None => state.left_rail_ui.draft_workspace_choice.is_none(),
+        };
+
     let comp_resp = ui.horizontal(|ui| {
         ui.add_space(side_pad);
         ui.allocate_ui_with_layout(
             vec2(content_col_w, 0.0),
             Layout::top_down(Align::Min),
             |ui| {
+                // DSH 风格：刚启动/新会话在输入框上方必选工作区（或显式选「临时会话」）
+                if is_brand_new_session {
+                    state.left_rail_ui.ensure_workspaces_loaded();
+                    let cur_ws_id: Option<String> = match cur_sid_for_ws.as_deref() {
+                        Some(sid) => state.left_rail_ui.session_workspace.get(sid).cloned(),
+                        None => state
+                            .left_rail_ui
+                            .draft_workspace_choice
+                            .as_ref()
+                            .and_then(|c| c.clone()),
+                    };
+                    let is_temp_chosen = match cur_sid_for_ws.as_deref() {
+                        Some(sid) => {
+                            cur_ws_id.is_none()
+                                && state.left_rail_ui.temp_confirmed_sessions.contains(sid)
+                        }
+                        None => matches!(state.left_rail_ui.draft_workspace_choice, Some(None)),
+                    };
+                    let ws_snapshot: Vec<(String, String)> = state
+                        .left_rail_ui
+                        .workspaces
+                        .iter()
+                        .map(|w| (w.id.clone(), w.name.clone()))
+                        .collect();
+                    let cur_label = if let Some(ref wid) = cur_ws_id {
+                        ws_snapshot
+                            .iter()
+                            .find(|(id, _)| id == wid)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "选择工作区".to_string())
+                    } else if is_temp_chosen {
+                        "临时会话".to_string()
+                    } else {
+                        "选择工作区".to_string()
+                    };
+                    let mut picked_ws: Option<Option<String>> = None;
+                    let mut trigger_add_ws = false;
+                    ui.horizontal(|ui| {
+                        let lbl_col = if need_ws_pick { tp.semantic_warn } else { tp.text_primary };
+                        ui.scope(|ui| {
+                            let v = ui.visuals_mut();
+                            v.window_fill = tp.bg_card;
+                            v.window_stroke = egui::Stroke::new(1.0_f32, tp.hairline);
+                            v.widgets.inactive.weak_bg_fill = palette::with_alpha(tp.surface_2, 210);
+                            v.widgets.inactive.bg_fill = palette::with_alpha(tp.surface_2, 210);
+                            v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, tp.hairline);
+                            v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, tp.text_secondary);
+                            v.widgets.hovered.weak_bg_fill = palette::with_alpha(tp.surface_3, 230);
+                            v.widgets.hovered.bg_fill = palette::with_alpha(tp.surface_3, 230);
+                            v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, tp.accent_primary);
+                            v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, tp.text_primary);
+                            v.widgets.open.weak_bg_fill = palette::with_alpha(tp.surface_3, 240);
+                            v.widgets.open.bg_fill = palette::with_alpha(tp.surface_3, 240);
+                            v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, tp.accent_primary);
+                            v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, tp.accent_primary);
+                            egui::ComboBox::from_id_salt("composer_workspace_picker")
+                                .selected_text(RichText::new(&cur_label).size(type_scale::CAPTION).color(lbl_col))
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    let vis = ui.visuals_mut();
+                                    vis.selection.bg_fill = Color32::TRANSPARENT;
+                                    vis.selection.stroke = egui::Stroke::NONE;
+                                    vis.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                    vis.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                                    vis.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                                    vis.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+                                    vis.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
+                                    vis.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+
+                                    for (wid, wname) in &ws_snapshot {
+                                        let active = cur_ws_id.as_deref() == Some(wid.as_str());
+                                        let row_txt = if active {
+                                            format!("{wname}   √")
+                                        } else {
+                                            wname.clone()
+                                        };
+                                        if ui
+                                            .selectable_label(
+                                                false,
+                                                RichText::new(row_txt)
+                                                    .size(type_scale::CAPTION)
+                                                    .color(if active { tp.accent_primary } else { tp.text_primary }),
+                                            )
+                                            .clicked()
+                                        {
+                                            picked_ws = Some(Some(wid.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    let temp_txt = if is_temp_chosen { "临时会话   √" } else { "临时会话" };
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new(temp_txt)
+                                                .size(type_scale::CAPTION)
+                                                .color(if is_temp_chosen { tp.accent_secondary } else { tp.text_secondary }),
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_ws = Some(None);
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            RichText::new("+ 添加工作区...")
+                                                .size(type_scale::CAPTION)
+                                                .color(tp.accent_highlight),
+                                        )
+                                        .clicked()
+                                    {
+                                        trigger_add_ws = true;
+                                        ui.close_menu();
+                                    }
+                                });
+                        });
+                        if need_ws_pick {
+                            ui.label(
+                                RichText::new("请先选择工作区后再开始对话")
+                                    .size(type_scale::MICRO)
+                                    .color(tp.semantic_warn),
+                            );
+                        }
+                    });
+                    if let Some(choice) = picked_ws {
+                        match choice {
+                            Some(wid) => {
+                                if let Some(ref sid) = cur_sid_for_ws {
+                                    state.left_rail_ui.session_workspace.insert(sid.clone(), wid.clone());
+                                    state.left_rail_ui.temp_confirmed_sessions.remove(sid);
+                                } else {
+                                    state.left_rail_ui.draft_workspace_choice = Some(Some(wid.clone()));
+                                }
+                                state.left_rail_ui.active_workspace_id = Some(wid);
+                            }
+                            None => {
+                                if let Some(ref sid) = cur_sid_for_ws {
+                                    state.left_rail_ui.session_workspace.remove(sid);
+                                    state.left_rail_ui.temp_confirmed_sessions.insert(sid.clone());
+                                } else {
+                                    state.left_rail_ui.draft_workspace_choice = Some(None);
+                                }
+                                state.left_rail_ui.active_workspace_id = None;
+                            }
+                        }
+                        state.left_rail_ui.ws_gate_notice = None;
+                        state.left_rail_ui.save_workspaces();
+                    }
+                    if trigger_add_ws {
+                        state.left_rail_ui.trigger_folder_picker();
+                    }
+                    ui.add_space(6.0);
+                }
                 composer_actions = render_composer(
                     ui,
                     &mut state.input_text,
@@ -4225,7 +4395,26 @@ fn render_center_column(
 
     for ca in composer_actions {
         match ca {
-            ComposerAction::SendNow(msg) => state.send_user_message(api, msg),
+            ComposerAction::SendNow(msg) => {
+                if need_ws_pick {
+                    if state.input_text.trim().is_empty() {
+                        state.input_text = msg;
+                    }
+                    state.pending_companion_toast = Some((
+                        "请先在输入框上方选择一个工作区（或点击「临时会话」）后再开始对话".to_string(),
+                        false,
+                    ));
+                } else {
+                    if state.selected_session_id.is_none() {
+                        if let Some(Some(ws_id)) = state.left_rail_ui.draft_workspace_choice.clone() {
+                            let prev: HashSet<String> =
+                                state.sessions.iter().map(|s| s.id.clone()).collect();
+                            state.left_rail_ui.pending_assign_ws = Some((ws_id, prev));
+                        }
+                    }
+                    state.send_user_message(api, msg);
+                }
+            }
             ComposerAction::QueueMessage(msg) => {
                 state.composer_ui.queued_messages.push(msg);
                 state.pending_companion_toast =
