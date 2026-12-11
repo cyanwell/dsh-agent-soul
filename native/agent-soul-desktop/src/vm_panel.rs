@@ -33,7 +33,6 @@ pub struct VmItem {
 pub struct VmEditState {
     pub id: String,
     pub name: String,
-    pub iso_path: String,
     pub cores: u32,
     pub memory_mb: u32,
     pub net_nat: bool,
@@ -906,7 +905,6 @@ impl VmPanelState {
                                         self.edit_vm = Some(VmEditState {
                                             id: vm.id.clone(),
                                             name: vm.name.clone(),
-                                            iso_path: vm.iso_path.clone().unwrap_or_default(),
                                             cores: vm.cores,
                                             memory_mb: vm.memory_mb,
                                             net_nat: vm.net_mode != "offline",
@@ -1126,13 +1124,6 @@ impl VmPanelState {
                         ui.label("名称：");
                         ui.text_edit_singleline(&mut ed.name);
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("ISO 镜像：");
-                        ui.add(egui::TextEdit::singleline(&mut ed.iso_path).desired_width(250.0).hint_text("留空表示不挂光盘"));
-                        if ui.button("清空").clicked() {
-                            ed.iso_path.clear();
-                        }
-                    });
                     ui.add(egui::Slider::new(&mut ed.cores, 1..=max_c).text("CPU 核心数"));
                     ui.add(egui::Slider::new(&mut ed.memory_mb, 512..=max_m).step_by(256.0).text("内存 (MB)"));
                     ui.checkbox(&mut ed.net_nat, "NAT 网络网关（关闭即纯离线沙箱）");
@@ -1153,7 +1144,6 @@ impl VmPanelState {
             if do_save {
                 let body = json!({
                     "name": ed.name.trim(),
-                    "isoPath": ed.iso_path.trim(),
                     "cores": ed.cores,
                     "memoryMb": ed.memory_mb,
                     "netMode": if ed.net_nat { "nat" } else { "offline" },
