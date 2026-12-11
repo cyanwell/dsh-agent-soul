@@ -982,7 +982,7 @@ export function createUpdateChecker(opts = {}) {
       const doLaunch = () => {
         try {
           if (process.platform === 'win32') {
-            spawnProcess('explorer.exe', [verified.filePath], { detached: true, stdio: 'ignore', windowsHide: false });
+            spawnProcess('cmd.exe', ['/c', 'start', '""', verified.filePath], { detached: true, stdio: 'ignore', windowsHide: true });
           } else {
             spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
           }
