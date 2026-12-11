@@ -250,8 +250,15 @@
 
 [data-theme="p3r-reload"] .as-topbar,
 [data-theme^="p3r-"] .as-topbar {
-  border-bottom: 2.5px solid var(--accent-ice, #49E6FF);
-  box-shadow: 0 6px 24px rgba(2, 6, 20, 0.52);
+  max-width: min(1440px, calc(100vw - 24px));
+  margin: 8px auto 0;
+  left: 0;
+  right: 0;
+  border-radius: 999px;
+  border-bottom: 1.5px solid color-mix(in srgb, var(--accent-ice, #49E6FF) 78%, transparent);
+  box-shadow:
+    0 10px 30px rgba(2, 6, 20, 0.52),
+    0 2px 14px color-mix(in srgb, var(--accent-ice, #49E6FF) 28%, transparent);
 }
 
 [data-theme="p3r-reload"] .as-card::after,
@@ -360,4 +367,17 @@
 [data-motion="zen"] .as-dot.pulse,
 [data-motion="zen"] .as-chip-pulse {
   box-shadow: none !important;
+}
+
+/* ── 8. JOUSKA v3.2 全站统一对称悬空液璃剧场（「居中平衡 ↔ 铺满全宽」） ── */
+[data-theater="centered"] .as-page,
+[data-theater="centered"] .chat-root {
+  max-width: 1120px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+
+[data-theater="full"] .as-page,
+[data-theater="full"] .chat-root {
+  max-width: none !important;
 }

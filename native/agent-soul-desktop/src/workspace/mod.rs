@@ -19,10 +19,10 @@ use crate::affective::AffectiveDirector;
 use crate::api::{ApiExtEvent, ApiHub};
 use crate::live2d::{Live2DAction, Live2DState, Live2DTextureBank};
 use crate::models::{
-    CacheTelemetrySnapshot, ContextVitalsResponse, HealthResponse, ImageView,
-    PromptPreviewResponse, QuestionItem, SelectableModelsResponse, SessionEngineSnapshot,
-    SessionFrame, SessionMeta, SetSessionModelRequest, SixSlotBreakdown, StatusResponse,
-    TurnRequest, TurnStreamEvent,
+    CacheTelemetrySnapshot, ContextVitalsResponse, HarnessPresetItem, HealthResponse, ImageView,
+    PromptPreviewResponse, PtcCheckpointItem, QuestionItem, SelectableModelsResponse,
+    SessionEngineSnapshot, SessionFrame, SessionMeta, SessionPresetResponse,
+    SetSessionModelRequest, SixSlotBreakdown, StatusResponse, TurnRequest, TurnStreamEvent,
 };
 use crate::powertools::{PowertoolsNav, PowertoolsUi};
 use crate::soul_gfx::{self, BlurSourceLayer, ClipShape, SdfSurfaceStyle};
@@ -42,8 +42,8 @@ use egui::{
 use focus_capsule::{render_focus_capsule, FocusCapsuleState};
 use left_rail::{render_left_rail, short_session_id, LeftRailAction, LeftRailUiState};
 use markdown::{
-    render_markdown_body, render_message_hover_actions, render_reasoning_collapsible,
-    MessageHoverAction,
+    is_message_hover_zone_hit, render_markdown_body, render_message_hover_actions_aligned,
+    render_reasoning_collapsible, MessageHoverAction,
 };
 use right_inspector::{
     render_right_inspector, InspectorTab, MediaGalleryItem, RightInspectorState,
@@ -54,8 +54,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use tool_group::{
-    group_message_flow, render_inline_ask_user_cards, render_tool_group_card, FlowRenderSegment,
-    ToolGroupUiState,
+    group_message_flow, render_active_ptc_progress_strip, render_inline_ask_user_cards,
+    render_tool_group_card, FlowRenderSegment, ToolGroupUiState,
 };
 
 /// 5 档思考强度配置（对应后端 `off / low / medium / high / max`）
@@ -141,6 +141,16 @@ pub const CHAT_PANEL_UI_LABELS: &[&str] = &[
     "换气",
     "视觉门禁",
     "前往模型设置开启图片识别",
+    "运行预设",
+    "按需 PTC",
+    "PTC: 开",
+    "PTC: 关",
+    "PTC: 只读禁用",
+    "PTC 阶段进度",
+    "切换会话运行预设 (Preset)",
+    "只读安全",
+    "内置",
+    "自定义",
 ];
 
 /// 图片对话安全配额（与加固后端保持一致）
@@ -556,6 +566,10 @@ pub struct SessionStreamState {
     pub step_limit_banner: Option<StepLimitBanner>,
     pub tool_trace: Vec<ToolTraceEntry>,
     pub focus: FocusCapsuleState,
+    pub ptc_checkpoints_by_call: HashMap<String, Vec<PtcCheckpointItem>>,
+    pub ptc_description_by_call: HashMap<String, String>,
+    pub active_ptc_checkpoints: Vec<PtcCheckpointItem>,
+    pub active_ptc_description: Option<String>,
 }
 
 impl SessionStreamState {
@@ -714,6 +728,18 @@ pub struct ChatPanelState {
     pub engine_snapshot: Option<SessionEngineSnapshot>,
     pub engine_loading: bool,
     pub pending_engine_refresh: bool,
+    // v3.2.0 原生 Harness Preset 一键切换 + 按需 PTC 开关状态
+    pub harness_presets: Vec<HarnessPresetItem>,
+    pub presets_loaded: bool,
+    pub presets_loading: bool,
+    pub active_preset_id: String,
+    pub active_preset_name: String,
+    pub active_ptc_enabled: bool,
+    pub active_preset_readonly: bool,
+    pub preset_switching: bool,
+    pub preset_picker_open: bool,
+    pub pending_preset_sync: Option<(Option<String>, Option<bool>)>,
+    pub pending_preset_fetch: bool,
     // 提案 C：会话上下文肺活量与一键优雅换气
     pub context_vitals: Option<ContextVitalsResponse>,
     pub huanqi_busy: bool,
@@ -841,6 +867,17 @@ impl Default for ChatPanelState {
             engine_snapshot: None,
             engine_loading: false,
             pending_engine_refresh: false,
+            harness_presets: Vec::new(),
+            presets_loaded: false,
+            presets_loading: false,
+            active_preset_id: "yanqing-all".to_string(),
+            active_preset_name: "全能探索".to_string(),
+            active_ptc_enabled: true,
+            active_preset_readonly: false,
+            preset_switching: false,
+            preset_picker_open: false,
+            pending_preset_sync: None,
+            pending_preset_fetch: false,
             context_vitals: None,
             huanqi_busy: false,
             pending_vitals_refresh: false,
@@ -915,14 +952,164 @@ impl ChatPanelState {
             self.sessions_loading = true;
             self.questions_loading = true;
             self.models_loading = true;
+            self.presets_loading = true;
             api.fetch_sessions();
             api.fetch_questions();
             api.fetch_models();
+            api.fetch_harness_presets();
             if let Some(sid) = self.selected_session_id.clone() {
                 self.engine_loading = true;
                 api.fetch_harness_engine(sid.clone());
+                api.fetch_session_preset(sid.clone());
                 api.list_artifacts(Some(sid), None);
+            } else {
+                api.fetch_session_preset(String::new());
             }
+        }
+    }
+
+    /// 供顶栏胶囊展示的紧凑预设中文名。
+    pub fn preset_short_label(&self) -> String {
+        let name = self.active_preset_name.trim();
+        if !name.is_empty() {
+            return name
+                .trim_end_matches("（默认）")
+                .trim_end_matches("(默认)")
+                .to_string();
+        }
+        match self.active_preset_id.trim() {
+            "yanqing-all" => "全能探索".to_string(),
+            "yanqing-coding" | "geek-coding" => "极客编码".to_string(),
+            "yanqing-social-readonly" => "社交只读".to_string(),
+            other if !other.is_empty() => other.to_string(),
+            _ => "全能探索".to_string(),
+        }
+    }
+
+    /// 应用 `/api/harness/session/preset` 返回的会话预设与 PTC 状态。
+    pub fn apply_session_preset_response(&mut self, resp: &SessionPresetResponse) {
+        let pid = resp.preset_id.trim();
+        if !pid.is_empty() {
+            self.active_preset_id = pid.to_string();
+        }
+        let readonly = resp.effective_readonly();
+        self.active_preset_readonly = readonly;
+        self.active_ptc_enabled = if readonly { false } else { resp.ptc_enabled };
+        if let Some(p) = &resp.preset {
+            if !p.name.trim().is_empty() {
+                self.active_preset_name = p.name.trim().to_string();
+            }
+        } else if let Some(found) = self
+            .harness_presets
+            .iter()
+            .find(|p| p.id == self.active_preset_id)
+        {
+            if !found.name.trim().is_empty() {
+                self.active_preset_name = found.name.trim().to_string();
+            }
+        }
+    }
+
+    /// 从 `/api/harness/engine` 附带的 `preset` 对象增量同步当前会话预设与 PTC 状态。
+    fn sync_preset_from_engine_value(&mut self, val: &Value) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        if let Some(pid) = obj
+            .get("presetId")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.active_preset_id = pid.to_string();
+        }
+        if let Some(name) = obj
+            .get("name")
+            .or_else(|| obj.get("preset").and_then(|p| p.get("name")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.active_preset_name = name.to_string();
+        }
+        let readonly = obj
+            .get("readonly")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                obj.get("preset")
+                    .and_then(|p| p.get("readonly"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(self.active_preset_readonly);
+        self.active_preset_readonly = readonly;
+        if let Some(ptc_en) = obj
+            .get("ptcEnabled")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                obj.get("ptc")
+                    .and_then(|p| p.get("enabled"))
+                    .and_then(Value::as_bool)
+            })
+            .or_else(|| {
+                obj.get("preset")
+                    .and_then(|p| p.get("ptc"))
+                    .and_then(|p| p.get("enabled"))
+                    .and_then(Value::as_bool)
+            })
+        {
+            self.active_ptc_enabled = if readonly { false } else { ptc_en };
+        } else if readonly {
+            self.active_ptc_enabled = false;
+        }
+    }
+
+    /// 提交 Preset 或按需 PTC 开关切换：已有会话立即发往后端，尚未建会话则记录并随新建会话同步。
+    pub fn commit_preset_change(
+        &mut self,
+        api: &ApiHub,
+        preset_id: Option<String>,
+        ptc_enabled: Option<bool>,
+    ) {
+        if let Some(pid) = preset_id.as_deref() {
+            self.active_preset_id = pid.to_string();
+            if let Some(found) = self.harness_presets.iter().find(|p| p.id == pid) {
+                self.active_preset_name = found.name.clone();
+                self.active_preset_readonly = found.is_readonly();
+                if self.active_preset_readonly {
+                    self.active_ptc_enabled = false;
+                } else if let Some(en) = ptc_enabled {
+                    self.active_ptc_enabled = en;
+                } else {
+                    self.active_ptc_enabled = found.ptc.enabled;
+                }
+            }
+        } else if let Some(en) = ptc_enabled {
+            if self.active_preset_readonly {
+                return;
+            }
+            self.active_ptc_enabled = en;
+        }
+
+        if let Some(sid) = self.selected_session_id.clone() {
+            self.preset_switching = true;
+            api.set_session_preset(sid, preset_id, ptc_enabled);
+        } else {
+            self.pending_preset_sync = Some((
+                Some(self.active_preset_id.clone()),
+                if self.active_preset_readonly {
+                    None
+                } else {
+                    Some(self.active_ptc_enabled)
+                },
+            ));
+            self.pending_companion_toast = Some((
+                format!(
+                    "已预设模式：{}（新建会话后立即生效）",
+                    self.preset_short_label()
+                ),
+                true,
+            ));
         }
     }
 
@@ -1059,6 +1246,10 @@ impl ChatPanelState {
                         step_limit_banner: self.step_limit_banner.clone(),
                         tool_trace: self.tool_trace.clone(),
                         focus: self.focus_capsule.clone(),
+                        ptc_checkpoints_by_call: self.tool_group_ui.ptc_checkpoints_by_call.clone(),
+                        ptc_description_by_call: self.tool_group_ui.ptc_description_by_call.clone(),
+                        active_ptc_checkpoints: self.tool_group_ui.active_ptc_checkpoints.clone(),
+                        active_ptc_description: self.tool_group_ui.active_ptc_description.clone(),
                     },
                 );
             }
@@ -1107,6 +1298,10 @@ impl ChatPanelState {
             self.step_limit_banner = cached.step_limit_banner;
             self.tool_trace = cached.tool_trace;
             self.focus_capsule = cached.focus;
+            self.tool_group_ui.ptc_checkpoints_by_call = cached.ptc_checkpoints_by_call;
+            self.tool_group_ui.ptc_description_by_call = cached.ptc_description_by_call;
+            self.tool_group_ui.active_ptc_checkpoints = cached.active_ptc_checkpoints;
+            self.tool_group_ui.active_ptc_description = cached.active_ptc_description;
             self.auto_scroll_bottom = true;
             if !self.streaming {
                 self.frames_loading = true;
@@ -1120,12 +1315,20 @@ impl ChatPanelState {
             self.step_limit_banner = None;
             self.tool_trace.clear();
             self.focus_capsule = FocusCapsuleState::default();
+            self.tool_group_ui.ptc_checkpoints_by_call.clear();
+            self.tool_group_ui.ptc_description_by_call.clear();
+            self.tool_group_ui.clear_active_ptc();
             self.frames_loading = true;
             api.fetch_session_frames(target_id.clone(), self.frames_tail_limit);
         }
 
         self.engine_loading = true;
         api.fetch_harness_engine(target_id.clone());
+        if !self.presets_loaded && !self.presets_loading {
+            self.presets_loading = true;
+            api.fetch_harness_presets();
+        }
+        api.fetch_session_preset(target_id.clone());
         api.fetch_context_vitals(Some(target_id.clone()));
         api.list_artifacts(Some(target_id), None);
     }
@@ -1738,8 +1941,12 @@ impl ChatPanelState {
                             self.last_cache_telemetry = None;
                             self.engine_snapshot = None;
                             self.pending_vitals_refresh = true;
+                            self.pending_preset_fetch = true;
                             self.last_vitals_session_id = Some(sid.clone());
                             self.focus_capsule = FocusCapsuleState::default();
+                            self.tool_group_ui.ptc_checkpoints_by_call.clear();
+                            self.tool_group_ui.ptc_description_by_call.clear();
+                            self.tool_group_ui.clear_active_ptc();
                             if !self.sessions.iter().any(|s| s.id == sid) {
                                 self.sessions.insert(
                                     0,
@@ -2221,10 +2428,86 @@ impl ChatPanelState {
                                 self.enforce_reasoning_capability();
                             }
                         }
+                        if !self.preset_switching {
+                            if let Some(pv) = &snap.preset {
+                                self.sync_preset_from_engine_value(pv);
+                            }
+                        }
                         self.engine_snapshot = Some(snap.clone());
                     }
                 }
                 None
+            }
+
+            ApiExtEvent::HarnessPresets(res) => {
+                self.presets_loading = false;
+                if let Ok(resp) = res {
+                    if resp.ok || !resp.presets.is_empty() {
+                        self.presets_loaded = true;
+                        self.harness_presets = resp.presets.clone();
+                        if let Some(found) = self
+                            .harness_presets
+                            .iter()
+                            .find(|p| p.id == self.active_preset_id)
+                        {
+                            if !found.name.trim().is_empty() {
+                                self.active_preset_name = found.name.clone();
+                            }
+                            self.active_preset_readonly = found.is_readonly();
+                            if self.active_preset_readonly {
+                                self.active_ptc_enabled = false;
+                            }
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::SessionPreset { session_id, result } => {
+                let matches_cur = self.selected_session_id.is_none()
+                    || self.selected_session_id.as_deref() == Some(session_id.as_str())
+                    || session_id.trim().is_empty();
+                if matches_cur && !self.preset_switching {
+                    if let Ok(resp) = result {
+                        if resp.ok || !resp.preset_id.trim().is_empty() {
+                            self.apply_session_preset_response(resp);
+                        }
+                    }
+                }
+                None
+            }
+
+            ApiExtEvent::SessionPresetSet { session_id, result } => {
+                self.preset_switching = false;
+                let matches_cur = self.selected_session_id.is_none()
+                    || self.selected_session_id.as_deref() == Some(session_id.as_str())
+                    || session_id.trim().is_empty();
+                match result {
+                    Ok(resp) if resp.ok => {
+                        if matches_cur {
+                            self.apply_session_preset_response(resp);
+                            self.pending_engine_refresh = true;
+                        }
+                        let mode_lbl = self.preset_short_label();
+                        let ptc_note = if self.active_preset_readonly {
+                            "只读安全 · PTC 已强制禁用"
+                        } else if self.active_ptc_enabled {
+                            "按需 PTC 已开启"
+                        } else {
+                            "按需 PTC 已关闭"
+                        };
+                        Some((format!("运行模式：{mode_lbl}（{ptc_note}）"), true))
+                    }
+                    Ok(resp) => {
+                        let err = resp
+                            .error
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("切换运行预设失败");
+                        Some((format!("切换预设失败: {err}"), false))
+                    }
+                    Err(e) => Some((format!("切换预设失败: {e}"), false)),
+                }
             }
 
             _ => None,
@@ -2300,6 +2583,10 @@ impl ChatPanelState {
                         step_limit_banner: self.step_limit_banner.clone(),
                         tool_trace: self.tool_trace.clone(),
                         focus: self.focus_capsule.clone(),
+                        ptc_checkpoints_by_call: self.tool_group_ui.ptc_checkpoints_by_call.clone(),
+                        ptc_description_by_call: self.tool_group_ui.ptc_description_by_call.clone(),
+                        active_ptc_checkpoints: self.tool_group_ui.active_ptc_checkpoints.clone(),
+                        active_ptc_description: self.tool_group_ui.active_ptc_description.clone(),
                     },
                 );
             }
@@ -2455,10 +2742,65 @@ impl ChatPanelState {
             TurnStreamEvent::StepsUpdate { steps, .. } => {
                 st.focus.update_steps(steps.clone());
             }
+            TurnStreamEvent::PtcCheckpoint {
+                description,
+                checkpoint,
+                ..
+            } => {
+                let target_cid = st.messages.iter().rev().find_map(|entry| {
+                    if let ChatEntry::ToolCall {
+                        call_id,
+                        name,
+                        ok,
+                        ..
+                    } = entry
+                    {
+                        if name == "soul_ptc_exec" && ok.is_none() {
+                            return call_id.clone();
+                        }
+                    }
+                    None
+                });
+                let desc_trim = description.trim();
+                if !desc_trim.is_empty() {
+                    st.active_ptc_description = Some(desc_trim.to_string());
+                }
+                st.active_ptc_checkpoints.push(checkpoint.clone());
+                if st.active_ptc_checkpoints.len() > 40 {
+                    let drain_n = st.active_ptc_checkpoints.len() - 40;
+                    st.active_ptc_checkpoints.drain(0..drain_n);
+                }
+                if let Some(cid) = target_cid.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if !desc_trim.is_empty() {
+                        st.ptc_description_by_call
+                            .insert(cid.to_string(), desc_trim.to_string());
+                    }
+                    let list = st
+                        .ptc_checkpoints_by_call
+                        .entry(cid.to_string())
+                        .or_default();
+                    list.push(checkpoint.clone());
+                    if list.len() > 40 {
+                        let drain_n = list.len() - 40;
+                        list.drain(0..drain_n);
+                    }
+                }
+                st.focus.update_focus(
+                    format!("PTC 检查点 #{} · {}", checkpoint.index, checkpoint.label),
+                    Some("ptc"),
+                    if checkpoint.data_summary.is_empty() {
+                        None
+                    } else {
+                        Some(checkpoint.data_summary.as_str())
+                    },
+                );
+            }
             TurnStreamEvent::Aborted { .. } | TurnStreamEvent::End { .. } => {
                 st.streaming = false;
                 st.finish_streaming_assistant();
                 st.focus.clear_turn();
+                st.active_ptc_checkpoints.clear();
+                st.active_ptc_description = None;
             }
             TurnStreamEvent::Error { message } => {
                 st.finish_streaming_assistant();
@@ -2585,6 +2927,9 @@ impl ChatPanelState {
                 parallel,
             } => {
                 self.finish_streaming_assistant_if_nonempty();
+                if name == "soul_ptc_exec" {
+                    self.tool_group_ui.clear_active_ptc();
+                }
                 let args_summary = summarize_json(args, 260);
                 self.messages.push(ChatEntry::ToolCall {
                     call_id: call_id.clone(),
@@ -2695,6 +3040,27 @@ impl ChatPanelState {
                         ok: Some(*ok),
                         parallel: *parallel,
                     });
+                }
+                if name == "soul_ptc_exec" {
+                    if let Some(cid) = call_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let has_bound = self
+                            .tool_group_ui
+                            .ptc_checkpoints_by_call
+                            .get(cid)
+                            .is_some_and(|v| !v.is_empty());
+                        if !has_bound && !self.tool_group_ui.active_ptc_checkpoints.is_empty() {
+                            self.tool_group_ui.ptc_checkpoints_by_call.insert(
+                                cid.to_string(),
+                                self.tool_group_ui.active_ptc_checkpoints.clone(),
+                            );
+                            if let Some(desc) = self.tool_group_ui.active_ptc_description.clone() {
+                                self.tool_group_ui
+                                    .ptc_description_by_call
+                                    .insert(cid.to_string(), desc);
+                            }
+                        }
+                    }
+                    self.tool_group_ui.clear_active_ptc();
                 }
                 if !self.user_scrolled_up {
                     self.auto_scroll_bottom = true;
@@ -3058,6 +3424,64 @@ impl ChatPanelState {
                 None
             }
 
+            TurnStreamEvent::PtcCheckpoint {
+                description,
+                checkpoint,
+                ..
+            } => {
+                // 优先挂到当前活跃（ok.is_none()）的 soul_ptc_exec 工具调用卡片，其次最近一条 soul_ptc_exec
+                let target_cid = self
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|entry| {
+                        if let ChatEntry::ToolCall {
+                            call_id,
+                            name,
+                            ok,
+                            ..
+                        } = entry
+                        {
+                            if name == "soul_ptc_exec" && ok.is_none() {
+                                return call_id.clone();
+                            }
+                        }
+                        None
+                    })
+                    .or_else(|| {
+                        self.messages.iter().rev().find_map(|entry| {
+                            if let ChatEntry::ToolCall { call_id, name, .. } = entry {
+                                if name == "soul_ptc_exec" {
+                                    return call_id.clone();
+                                }
+                            }
+                            None
+                        })
+                    });
+                self.tool_group_ui.record_ptc_checkpoint(
+                    target_cid.as_deref(),
+                    description,
+                    checkpoint.clone(),
+                );
+                let focus_title = format!(
+                    "PTC 检查点 #{} · {}",
+                    checkpoint.index, checkpoint.label
+                );
+                let detail_str = if !checkpoint.data_summary.is_empty() {
+                    Some(checkpoint.data_summary.as_str())
+                } else if !description.is_empty() {
+                    Some(description.as_str())
+                } else {
+                    None
+                };
+                self.focus_capsule
+                    .update_focus(focus_title, Some("ptc"), detail_str);
+                if !self.user_scrolled_up {
+                    self.auto_scroll_bottom = true;
+                }
+                None
+            }
+
             TurnStreamEvent::SessionTitle { .. } => None,
         }
     }
@@ -3401,6 +3825,18 @@ pub fn render_chat_panel_with_companion(
         if let Some(sid) = state.selected_session_id.clone() {
             state.engine_loading = true;
             api.fetch_harness_engine(sid);
+        }
+    }
+
+    // 新建会话后同步待应用 Preset/PTC 或拉取当前会话预设状态
+    if let Some(sid) = state.selected_session_id.clone() {
+        if let Some((pid_opt, ptc_opt)) = state.pending_preset_sync.take() {
+            state.pending_preset_fetch = false;
+            state.preset_switching = true;
+            api.set_session_preset(sid, pid_opt, ptc_opt);
+        } else if state.pending_preset_fetch {
+            state.pending_preset_fetch = false;
+            api.fetch_session_preset(sid);
         }
     }
 
@@ -3880,9 +4316,12 @@ pub fn render_chat_panel_with_companion(
         }
     }
 
-    // 模态浮层：模型选择器 / Prompt 预览 / 图片独立灯箱
+    // 模态浮层：模型选择器 / Preset 运行预设选择器 / Prompt 预览 / 图片独立灯箱
     if state.model_picker_open {
         render_model_picker_modal(ui.ctx(), api, state, elapsed);
+    }
+    if state.preset_picker_open {
+        render_preset_picker_modal(ui.ctx(), api, state, elapsed);
     }
     if state.prompt_modal_open {
         render_prompt_preview_modal(ui.ctx(), state, elapsed);
@@ -3979,6 +4418,64 @@ fn render_center_column(
                     .clicked()
                     {
                         state.toggle_zen_mode();
+                    }
+
+                    // v3.2.0 按需 PTC 开关徽章（只读预设下自动灰显禁用，切回可写预设即时可点）
+                    let ptc_readonly = state.active_preset_readonly;
+                    let ptc_on = state.active_ptc_enabled && !ptc_readonly;
+                    let ptc_lbl = if ptc_readonly {
+                        "PTC: 只读禁用"
+                    } else if ptc_on {
+                        "PTC: 开"
+                    } else {
+                        "PTC: 关"
+                    };
+                    let ptc_col = if ptc_readonly {
+                        tp.text_muted
+                    } else if ptc_on {
+                        tp.semantic_ok
+                    } else {
+                        tp.text_secondary
+                    };
+                    let ptc_hint = if ptc_readonly {
+                        "当前只读安全预设已强制禁用 PTC 脚本执行；切回可写预设即可启用"
+                    } else if ptc_on {
+                        "按需增强版 PTC 已开启（支持 soul_ptc_exec 实时检查点）；点击关闭"
+                    } else {
+                        "按需增强版 PTC 当前关闭；点击开启"
+                    };
+                    ui.add_enabled_ui(!ptc_readonly && !state.preset_switching, |ui| {
+                        if interactive_chip(ui, &tp, ptc_lbl, ptc_on, ptc_col)
+                            .on_hover_text(ptc_hint)
+                            .on_disabled_hover_text(ptc_hint)
+                            .clicked()
+                        {
+                            state.commit_preset_change(api, None, Some(!ptc_on));
+                        }
+                    });
+
+                    // v3.2.0 Preset 一键切换胶囊（内置 5 套 + 自定义预设）
+                    let preset_lbl = format!("预设: {}", state.preset_short_label());
+                    let preset_col = if ptc_readonly {
+                        tp.semantic_warn
+                    } else {
+                        tp.accent_primary
+                    };
+                    if interactive_chip(
+                        ui,
+                        &tp,
+                        &preset_lbl,
+                        state.preset_picker_open || ptc_readonly,
+                        preset_col,
+                    )
+                    .on_hover_text("切换当前会话运行预设 (Preset) 与工具安全边界")
+                    .clicked()
+                    {
+                        state.preset_picker_open = !state.preset_picker_open;
+                        if state.preset_picker_open && !state.presets_loaded && !state.presets_loading {
+                            state.presets_loading = true;
+                            api.fetch_harness_presets();
+                        }
                     }
                 });
             });
@@ -4270,6 +4767,14 @@ fn render_center_column(
                             );
                             ui.add_space(6.0);
                         }
+
+                        // v3.2.0 流式期活跃 PTC 检查点实时进度条
+                        render_active_ptc_progress_strip(
+                            ui,
+                            &state.tool_group_ui,
+                            state.streaming,
+                            elapsed,
+                        );
 
                         if state.auto_scroll_bottom && !state.user_scrolled_up {
                             ui.scroll_to_cursor(Some(Align::BOTTOM));
@@ -4955,142 +5460,186 @@ fn render_single_message(
             } else {
                 palette::mix_color(tp.surface_2, accent, 0.12, 212)
             };
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let bubble_max = (text_col_w * 0.84).max(220.0);
-                let u_slot = ui.painter().add(Shape::Noop);
-                let resp = Frame::NONE
-                    .inner_margin(Margin::symmetric(13, 9))
-                    .show(ui, |ui| {
-                        ui.set_max_width(bubble_max);
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            if is_steer || time.is_some() {
-                                ui.horizontal(|ui| {
-                                    if is_steer {
-                                        semantic_badge(ui, &tp, "实时插话", tp.semantic_warn);
-                                    }
-                                    if let Some(t) = time.as_deref() {
-                                        ui.label(mono_meta(t, type_scale::MICRO, tp.text_muted));
-                                    }
-                                });
-                                ui.add_space(3.0);
-                            }
-                            if !text.is_empty() {
-                                ui.label(
-                                    RichText::new(&text)
-                                        .size(type_scale::BODY)
-                                        .color(tp.text_primary),
-                                );
-                            }
-                            if !images.is_empty() {
-                                ui.add_space(6.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                    for im in &images {
-                                        let hash = image_content_hash(&im.data);
-                                        if let Some(tex) = state.peek_cached_chat_texture(hash) {
-                                            let sz = tex.size_vec2();
-                                            let scale = (220.0 / sz.x.max(1.0))
-                                                .min(180.0 / sz.y.max(1.0))
-                                                .min(1.0);
-                                            let disp = vec2(
-                                                (sz.x * scale).max(52.0),
-                                                (sz.y * scale).max(52.0),
-                                            );
-                                            let (r, rresp) = ui.allocate_exact_size(disp, Sense::click());
-                                            if rresp.hovered() {
-                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            }
-                                            if ui.is_rect_visible(r) {
-                                                state.touch_cached_chat_texture(hash);
-                                                paint_rounded_image(
-                                                    ui.painter(),
-                                                    r,
-                                                    tex.id(),
-                                                    Rect::from_min_max(
-                                                        pos2(0.0, 0.0),
-                                                        pos2(1.0, 1.0),
-                                                    ),
-                                                    8.0,
-                                                    Color32::WHITE,
+            let user_row_bar_rect_key = Id::new("u_hov_bar_rect").with(idx);
+            let prev_bar_rect = ui
+                .ctx()
+                .data(|d| d.get_temp::<Rect>(user_row_bar_rect_key));
+            let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+            let mut bubble_rect = Rect::NOTHING;
+            let mut bubble_hovered = false;
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let bubble_max = (text_col_w * 0.84).max(220.0);
+                    let u_slot = ui.painter().add(Shape::Noop);
+                    let resp = Frame::NONE
+                        .inner_margin(Margin::symmetric(13, 9))
+                        .show(ui, |ui| {
+                            ui.set_max_width(bubble_max);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                if is_steer || time.is_some() {
+                                    ui.horizontal(|ui| {
+                                        if is_steer {
+                                            semantic_badge(ui, &tp, "实时插话", tp.semantic_warn);
+                                        }
+                                        if let Some(t) = time.as_deref() {
+                                            ui.label(mono_meta(t, type_scale::MICRO, tp.text_muted));
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                if !text.is_empty() {
+                                    ui.label(
+                                        RichText::new(&text)
+                                            .size(type_scale::BODY)
+                                            .color(tp.text_primary),
+                                    );
+                                }
+                                if !images.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                        for im in &images {
+                                            let hash = image_content_hash(&im.data);
+                                            if let Some(tex) = state.peek_cached_chat_texture(hash) {
+                                                let sz = tex.size_vec2();
+                                                let scale = (220.0 / sz.x.max(1.0))
+                                                    .min(180.0 / sz.y.max(1.0))
+                                                    .min(1.0);
+                                                let disp = vec2(
+                                                    (sz.x * scale).max(52.0),
+                                                    (sz.y * scale).max(52.0),
                                                 );
-                                                ui.painter().rect_stroke(
-                                                    r,
-                                                    CornerRadius::same(8),
-                                                    Stroke::new(1.0_f32, tp.border_glass),
-                                                    StrokeKind::Inside,
-                                                );
-                                            }
-                                            // 关键改进：单击即开画廊 / 灯箱预览！
-                                            if rresp.on_hover_text("单击在画廊放大预览").clicked() {
-                                                clicked_img = Some((
-                                                    hash,
-                                                    [sz.x.round() as usize, sz.y.round() as usize],
+                                                let (r, rresp) =
+                                                    ui.allocate_exact_size(disp, Sense::click());
+                                                if rresp.hovered() {
+                                                    ui.ctx()
+                                                        .set_cursor_icon(CursorIcon::PointingHand);
+                                                }
+                                                if ui.is_rect_visible(r) {
+                                                    state.touch_cached_chat_texture(hash);
+                                                    paint_rounded_image(
+                                                        ui.painter(),
+                                                        r,
+                                                        tex.id(),
+                                                        Rect::from_min_max(
+                                                            pos2(0.0, 0.0),
+                                                            pos2(1.0, 1.0),
+                                                        ),
+                                                        8.0,
+                                                        Color32::WHITE,
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        r,
+                                                        CornerRadius::same(8),
+                                                        Stroke::new(1.0_f32, tp.border_glass),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                }
+                                                // 关键改进：单击即开画廊 / 灯箱预览！
+                                                if rresp.on_hover_text("单击在画廊放大预览").clicked()
+                                                {
+                                                    clicked_img = Some((
+                                                        hash,
+                                                        [
+                                                            sz.x.round() as usize,
+                                                            sz.y.round() as usize,
+                                                        ],
+                                                    ));
+                                                }
+                                            } else if state.is_chat_image_failed(hash) {
+                                                ui.label(mono_meta(
+                                                    "(图片解码失败)",
+                                                    type_scale::MICRO,
+                                                    tp.semantic_warn,
                                                 ));
-                                            }
-                                        } else if state.is_chat_image_failed(hash) {
-                                            ui.label(mono_meta(
-                                                "(图片解码失败)",
-                                                type_scale::MICRO,
-                                                tp.semantic_warn,
-                                            ));
-                                        } else {
-                                            let (r, _) =
-                                                ui.allocate_exact_size(vec2(88.0, 62.0), Sense::hover());
-                                            if ui.is_rect_visible(r) {
-                                                state.request_chat_image_decode_if_room(
-                                                    ui.ctx(),
-                                                    hash,
-                                                    &im.data,
+                                            } else {
+                                                let (r, _) = ui.allocate_exact_size(
+                                                    vec2(88.0, 62.0),
+                                                    Sense::hover(),
                                                 );
-                                                ui.painter().rect_filled(
-                                                    r,
-                                                    CornerRadius::same(8),
-                                                    tp.bg_input,
-                                                );
-                                                ui.painter().text(
-                                                    r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    "解码中...",
-                                                    FontId::proportional(type_scale::MICRO),
-                                                    tp.text_muted,
-                                                );
+                                                if ui.is_rect_visible(r) {
+                                                    state.request_chat_image_decode_if_room(
+                                                        ui.ctx(),
+                                                        hash,
+                                                        &im.data,
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        r,
+                                                        CornerRadius::same(8),
+                                                        tp.bg_input,
+                                                    );
+                                                    ui.painter().text(
+                                                        r.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        "解码中...",
+                                                        FontId::proportional(type_scale::MICRO),
+                                                        tp.text_muted,
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                });
-                            }
-                        });
-                    })
-                    .response;
+                                    });
+                                }
+                            });
+                        })
+                        .response;
 
-                let mut ust = SdfSurfaceStyle::from_theme(
-                    &tp,
-                    Some(if tp.use_chamfer { 0.0 } else if is_editorial { 5.0 } else { 13.0 }),
-                    Some(bg),
-                    Some(accent),
-                    None,
-                    false,
-                    None,
-                );
-                if is_editorial {
-                    ust.border_width = 0.65;
-                    ust.border_color = palette::with_alpha(tp.hairline, 185);
-                    ust.shadow_blur = 0.0;
-                    ust.shadow_color = Color32::TRANSPARENT;
-                } else if tp.glass_refraction > 0.02 {
-                    ust.blur_layer = BlurSourceLayer::L1StageBackdrop;
-                }
-                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), u_slot, resp.rect, &ust);
+                    let mut ust = SdfSurfaceStyle::from_theme(
+                        &tp,
+                        Some(if tp.use_chamfer {
+                            0.0
+                        } else if is_editorial {
+                            5.0
+                        } else {
+                            13.0
+                        }),
+                        Some(bg),
+                        Some(accent),
+                        None,
+                        false,
+                        None,
+                    );
+                    if is_editorial {
+                        ust.border_width = 0.65;
+                        ust.border_color = palette::with_alpha(tp.hairline, 185);
+                        ust.shadow_blur = 0.0;
+                        ust.shadow_color = Color32::TRANSPARENT;
+                    } else if tp.glass_refraction > 0.02 {
+                        ust.blur_layer = BlurSourceLayer::L1StageBackdrop;
+                    }
+                    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), u_slot, resp.rect, &ust);
+                    bubble_rect = resp.rect;
+                    bubble_hovered = resp.hovered();
+                });
 
-                if resp.hovered() && !text.is_empty() {
-                    if let Some(MessageHoverAction::Copy) = render_message_hover_actions(
+                // 紧贴用户气泡正下方右对齐渲染 [复制] [引用] 操作条，包裹统一连续热区，杜绝隔空与捉迷藏消失
+                if !text.is_empty() {
+                    let row_hovered = bubble_hovered
+                        || is_message_hover_zone_hit(bubble_rect, prev_bar_rect, pointer_pos);
+                    let (act_opt, bar_rect) = render_message_hover_actions_aligned(
                         ui,
                         &format!("u_hov_{idx}"),
-                        true,
+                        row_hovered,
                         false,
+                        true,
                         elapsed,
-                    ) {
-                        ui.ctx().copy_text(text.clone());
+                    );
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(user_row_bar_rect_key, bar_rect));
+                    if let Some(act) = act_opt {
+                        match act {
+                            MessageHoverAction::Copy => {
+                                ui.ctx().copy_text(text.clone());
+                                state.pending_companion_toast =
+                                    Some(("已复制用户消息".to_string(), true));
+                            }
+                            MessageHoverAction::Quote => {
+                                quote_req = Some(text.clone());
+                            }
+                            MessageHoverAction::Speak => {}
+                        }
                     }
                 }
             });
@@ -5313,15 +5862,24 @@ fn render_single_message(
                 *slot_open = reasoning_open;
             }
 
-            // 悬停操作栏（复制 / 引用 / 朗读）
+            // 悬停操作栏（复制 / 引用 / 朗读），统一连续热区 + 柔和常驻微显
             if !streaming && !text.is_empty() {
-                if let Some(act) = render_message_hover_actions(
+                let ai_bar_rect_key = Id::new("a_hov_bar_rect").with(idx);
+                let prev_ai_bar_rect = ui.ctx().data(|d| d.get_temp::<Rect>(ai_bar_rect_key));
+                let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+                let ai_hovered = card_resp.hovered()
+                    || is_message_hover_zone_hit(card_resp.rect, prev_ai_bar_rect, pointer_pos);
+                let (act_opt, ai_bar_rect) = render_message_hover_actions_aligned(
                     ui,
                     &format!("a_hov_{idx}"),
-                    card_resp.hovered(),
+                    ai_hovered,
                     true,
+                    false,
                     elapsed,
-                ) {
+                );
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(ai_bar_rect_key, ai_bar_rect));
+                if let Some(act) = act_opt {
                     match act {
                         MessageHoverAction::Copy => {
                             ui.ctx().copy_text(text.clone());
@@ -5574,6 +6132,188 @@ fn render_model_picker_modal(
                 None,
             );
             soul_gfx::paint_sdf_surface_into_slot(ui.painter(), m_slot, m_inner.response.rect, &mst);
+        });
+    let _ = elapsed;
+}
+
+fn render_preset_picker_modal(
+    ctx: &egui::Context,
+    api: &ApiHub,
+    state: &mut ChatPanelState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        state.preset_picker_open = false;
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let w = (screen.width() - 48.0).clamp(320.0, 500.0);
+    let pos = pos2(screen.center().x - w * 0.5, (screen.top() + 86.0).max(24.0));
+
+    egui::Area::new(Id::new("workspace_preset_picker"))
+        .order(Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            ui.set_width(w);
+            let p_slot = ui.painter().add(Shape::Noop);
+            let p_inner = Frame::NONE.inner_margin(Margin::same(14)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(bold_text(
+                        "切换会话运行预设 (Preset)",
+                        type_scale::SUBTITLE,
+                        tp.text_primary,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::ui_kit::micro_pill_button(ui, "关闭", tp.text_secondary, false)
+                            .clicked()
+                        {
+                            state.preset_picker_open = false;
+                        }
+                        if crate::ui_kit::micro_pill_button(
+                            ui,
+                            if state.presets_loading { "刷新中..." } else { "刷新" },
+                            tp.accent_secondary,
+                            false,
+                        )
+                        .clicked()
+                            && !state.presets_loading
+                        {
+                            state.presets_loading = true;
+                            api.fetch_harness_presets();
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "内置 5 套预设与自定义预设按会话即时生效；只读安全模式会强制禁用 PTC 与一切写工具。",
+                    )
+                    .size(type_scale::MICRO)
+                    .color(tp.text_muted),
+                );
+                ui.add_space(8.0);
+
+                ScrollArea::vertical()
+                    .id_salt("workspace_preset_picker_scroll")
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        if state.harness_presets.is_empty() {
+                            ui.label(
+                                RichText::new(if state.presets_loading {
+                                    "正在读取 Harness Preset 目录..."
+                                } else {
+                                    "暂未获取到 Preset 列表，请点击右上角「刷新」重试。"
+                                })
+                                .size(type_scale::CAPTION)
+                                .color(tp.text_muted),
+                            );
+                            return;
+                        }
+
+                        let presets = state.harness_presets.clone();
+                        for p in &presets {
+                            let is_active = state.active_preset_id == p.id;
+                            let is_ro = p.is_readonly();
+                            let card_col = if is_active {
+                                if is_ro {
+                                    tp.semantic_warn
+                                } else {
+                                    tp.accent_primary
+                                }
+                            } else if is_ro {
+                                tp.semantic_warn
+                            } else {
+                                tp.accent_secondary
+                            };
+                            let fill = if is_active {
+                                palette::mix_color(tp.surface_2, card_col, 0.14, 236)
+                            } else {
+                                palette::with_alpha(tp.surface_2, 206)
+                            };
+                            let resp = Frame::NONE
+                                .fill(fill)
+                                .stroke(Stroke::new(
+                                    if is_active { 1.4_f32 } else { 1.0_f32 },
+                                    palette::with_alpha(
+                                        card_col,
+                                        if is_active { 210 } else { 95 },
+                                    ),
+                                ))
+                                .corner_radius(CornerRadius::same(if tp.use_chamfer { 3 } else { 9 }))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                                        let disp_name = if p.name.trim().is_empty() {
+                                            p.id.as_str()
+                                        } else {
+                                            p.name.as_str()
+                                        };
+                                        ui.label(bold_text(
+                                            disp_name,
+                                            type_scale::CAPTION,
+                                            tp.text_primary,
+                                        ));
+                                        ui.label(mono_meta(
+                                            &p.id,
+                                            type_scale::MICRO,
+                                            tp.text_muted,
+                                        ));
+                                        if !p.badge.trim().is_empty() {
+                                            semantic_badge(ui, &tp, &p.badge, card_col);
+                                        }
+                                        semantic_badge(
+                                            ui,
+                                            &tp,
+                                            if p.builtin { "内置" } else { "自定义" },
+                                            tp.text_secondary,
+                                        );
+                                        if is_ro {
+                                            semantic_badge(ui, &tp, "只读安全", tp.semantic_warn);
+                                        } else if p.ptc.enabled {
+                                            semantic_badge(ui, &tp, "默认开 PTC", tp.semantic_ok);
+                                        } else {
+                                            semantic_badge(ui, &tp, "默认关 PTC", tp.text_muted);
+                                        }
+                                        if is_active {
+                                            semantic_badge(ui, &tp, "当前生效", tp.accent_highlight);
+                                        }
+                                    });
+                                    if !p.description.trim().is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(truncate_chars(&p.description, 120))
+                                                .size(type_scale::MICRO)
+                                                .color(tp.text_secondary),
+                                        );
+                                    }
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() && !state.preset_switching {
+                                state.commit_preset_change(api, Some(p.id.clone()), None);
+                                state.preset_picker_open = false;
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+            let pst = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_glass_strong),
+                Some(tp.accent_primary),
+                None,
+                true,
+                None,
+            );
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), p_slot, p_inner.response.rect, &pst);
         });
     let _ = elapsed;
 }

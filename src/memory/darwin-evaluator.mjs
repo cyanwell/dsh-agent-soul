@@ -295,10 +295,88 @@ async function buildSelfContainedEnv(fixture, embedder) {
   };
 }
 
-export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
+function adaptExternalEmbedder(rawEmb) {
+  if (!rawEmb || typeof rawEmb !== 'object') return null;
+  const hasBatch = typeof rawEmb.embedQueries === 'function' && typeof rawEmb.embedDocuments === 'function';
+  const hasSingle = typeof rawEmb.embedQuery === 'function' && typeof rawEmb.embedDocument === 'function';
+  if (!hasBatch && !hasSingle) return null;
+  const dim = Number(
+    rawEmb.dimension
+    || (rawEmb.fingerprint && rawEmb.fingerprint.dimension)
+    || (rawEmb.modelSpec && rawEmb.modelSpec.dimension)
+    || 512,
+  );
+  const modelId = String(
+    (rawEmb.fingerprint && rawEmb.fingerprint.modelId)
+    || (rawEmb.modelSpec && rawEmb.modelSpec.modelId)
+    || rawEmb.modelId
+    || 'local/real-embedder',
+  );
+  const modelSpec = rawEmb.modelSpec || {
+    modelId,
+    revision: (rawEmb.fingerprint && rawEmb.fingerprint.modelRevision) || 'local',
+    modelSha256: (rawEmb.fingerprint && rawEmb.fingerprint.modelSha256) || sha256(modelId + ':' + dim),
+    tokenizerSpec: sha256(modelId + ':tok'),
+    preprocessSpec: JSON.stringify({ queryPrefix: '', documentPrefix: '', maxInputChars: 1000, truncation: 'slice' }),
+    poolingSpec: 'mean',
+    normalize: true,
+    dimension: dim,
+    maxSeqLength: 512,
+  };
+  return {
+    modelId,
+    dimension: dim,
+    modelSpec,
+    isSynthetic: false,
+    async embedQuery(t) {
+      if (hasSingle) return await rawEmb.embedQuery(t);
+      const out = await rawEmb.embedQueries([t]);
+      return out && out[0] ? (out[0].vector || out[0]) : new Float32Array(dim);
+    },
+    async embedDocument(t) {
+      if (hasSingle) return await rawEmb.embedDocument(t);
+      const out = await rawEmb.embedDocuments([t]);
+      return out && out[0] ? (out[0].vector || out[0]) : new Float32Array(dim);
+    },
+  };
+}
+
+/**
+ * 按类别分层切分 Dev / Holdout 双榜（默认 70% Dev / 30% Holdout，确定性索引切分，防过拟合）。
+ */
+function splitQueriesDevHoldout(queries = [], holdoutRatio = 0.30) {
+  const byCat = new Map();
+  for (const q of queries) {
+    const cat = String(q.category || 'default');
+    if (!byCat.has(cat)) byCat.set(cat, []);
+    byCat.get(cat).push(q);
+  }
+  const dev = [];
+  const holdout = [];
+  for (const list of byCat.values()) {
+    const n = list.length;
+    const holdCount = n >= 3 ? Math.max(1, Math.round(n * holdoutRatio)) : 0;
+    const devCount = n - holdCount;
+    for (let i = 0; i < n; i += 1) {
+      if (i < devCount) dev.push(list[i]);
+      else holdout.push(list[i]);
+    }
+  }
+  return { dev, holdout };
+}
+
+export async function createDefaultDarwinEvaluator({
+  fixturePath = '',
+  embedder: externalEmbedder = null,
+  holdoutRatio = 0.30,
+} = {}) {
   const { fixture, source } = resolveFixture(fixturePath);
-  const embedder = createSelfContainedEmbedder(BENCH_DIM);
+  const adapted = adaptExternalEmbedder(externalEmbedder);
+  const isSyntheticEmbedder = !adapted;
+  const isMiniFixture = source === 'builtin-mini';
+  const embedder = adapted || createSelfContainedEmbedder(BENCH_DIM);
   const env = await buildSelfContainedEnv(fixture, embedder);
+  const { dev: devQueries, holdout: holdoutQueries } = splitQueriesDevHoldout(fixture.queries, holdoutRatio);
 
   const cachedVectorHits = new Map();
   async function fetchVectorHits(qText, vecLimit = 40) {
@@ -373,12 +451,12 @@ export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
     };
   }
 
-  async function evaluateGenome(genome, evalOpts = {}) {
+  async function evaluateQueries(queryList, genome, evalOpts = {}) {
     const topK = Math.max(10, Number(evalOpts.topK) || 10);
     const perQuery = [];
     const latencies = [];
 
-    for (const q of fixture.queries) {
+    for (const q of queryList) {
       const res = await runSingleQuery(q, genome, { topK });
       latencies.push(res.latencyMs);
 
@@ -445,6 +523,8 @@ export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
 
     return {
       source,
+      isSyntheticEmbedder,
+      isMiniFixture,
       metrics: {
         RecallAt5: round4(avg(positive.map((x) => x.recallAt5))),
         MRRAt10: round4(avg(positive.map((x) => x.rrAt10))),
@@ -469,6 +549,22 @@ export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
       },
       perQuery,
     };
+  }
+
+  async function evaluateGenome(genome, evalOpts = {}) {
+    const split = evalOpts && evalOpts.split ? String(evalOpts.split) : 'all';
+    const targetList = split === 'dev'
+      ? devQueries
+      : (split === 'holdout' ? holdoutQueries : fixture.queries);
+    return await evaluateQueries(targetList, genome, evalOpts);
+  }
+
+  async function evaluateDev(genome, evalOpts = {}) {
+    return await evaluateQueries(devQueries, genome, evalOpts);
+  }
+
+  async function evaluateHoldout(genome, evalOpts = {}) {
+    return await evaluateQueries(holdoutQueries.length > 0 ? holdoutQueries : fixture.queries, genome, evalOpts);
   }
 
   function selectJudgeCases({ baseline, champion, maxCases = 20 }) {
@@ -500,8 +596,16 @@ export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
 
   return {
     source,
+    isSyntheticEmbedder,
+    isMiniFixture,
+    embedderModelId: embedder.modelId,
+    embedderDimension: embedder.dimension,
     queryCount: fixture.queries.length,
+    devCount: devQueries.length,
+    holdoutCount: holdoutQueries.length,
     evaluateGenome,
+    evaluateDev,
+    evaluateHoldout,
     selectJudgeCases,
     cleanup: env.cleanup,
   };

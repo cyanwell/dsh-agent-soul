@@ -412,6 +412,36 @@
     align-items: center;
     gap: 6px;
     flex: none;
+    flex-wrap: wrap;
+  }
+  .preset-select {
+    height: 30px;
+    max-width: 172px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-glass, rgba(148,163,184,.28));
+    background: var(--bg-glass-subtle, rgba(255,255,255,.06));
+    color: var(--text-primary, #eef2ff);
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+  }
+  .preset-select:focus {
+    border-color: var(--accent-primary, #7c8cff);
+  }
+  .ptc-toggle {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 12px;
+    border-radius: 999px;
+  }
+  .ptc-toggle.is-on {
+    border-color: var(--semantic-ok, #34d399);
+    color: var(--semantic-ok, #34d399);
+  }
+  .ptc-toggle:disabled {
+    opacity: .48;
+    cursor: not-allowed;
   }
   .msgs-view {
     flex: 1;
@@ -471,6 +501,45 @@
   .msg-row.ai.streaming .msg-bubble {
     border-color: var(--border-glow, rgba(138, 196, 255, 0.42));
     box-shadow: 0 0 22px color-mix(in srgb, var(--accent-ice, #76A9FA) 14%, transparent);
+  }
+  /* 紧贴气泡正下方 4px 的统一操作条：用户消息右对齐、AI 消息左对齐，零 hover 断层 */
+  .msg-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+    padding-top: 2px;
+    opacity: 0.42;
+    transition: opacity .15s ease;
+  }
+  .msg-row.user .msg-actions {
+    align-self: flex-end;
+    justify-content: flex-end;
+  }
+  .msg-row.ai .msg-actions {
+    align-self: flex-start;
+    justify-content: flex-start;
+  }
+  .msg-row:hover .msg-actions,
+  .msg-actions:hover,
+  .msg-actions:focus-within {
+    opacity: 1;
+  }
+  .msg-act-btn {
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.18));
+    background: var(--bg-surface-strong, rgba(20, 26, 42, 0.78));
+    color: var(--text-secondary, #b8c6e0);
+    font-size: 11.5px;
+    line-height: 1.2;
+    padding: 3px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: border-color .14s ease, color .14s ease, background .14s ease;
+  }
+  .msg-act-btn:hover {
+    color: var(--text-primary, #f3f7ff);
+    border-color: var(--accent-ice, #49E6FF);
+    background: color-mix(in srgb, var(--accent-ice, #49E6FF) 14%, var(--bg-surface-strong));
   }
   .msg-row.err .msg-bubble {
     background: var(--status-bad-bg, rgba(248, 113, 113, 0.1));
@@ -1267,6 +1336,10 @@
         </div>
       </div>
       <div class="stage-actions">
+        <select class="preset-select" id="presetSelect" title="切换当前会话运行预设 (Preset)">
+          <option value="yanqing-all">全能探索（默认）</option>
+        </select>
+        <button class="as-btn as-btn-ghost ptc-toggle is-on" id="btnPtcToggle" type="button" title="按需开启或关闭当前会话的 PTC 编排工具">PTC: 开</button>
         <button class="as-btn as-btn-ghost" id="btnPrompt" type="button" title="查看本轮发给模型的完整 System Prompt">Prompt 预览</button>
         <a class="as-btn as-btn-ghost" href="/settings" style="text-decoration:none">切换模型</a>
       </div>
@@ -2420,6 +2493,37 @@ function pushTrace(kind, name, text, when) {
   renderTraces();
 }
 
+function createMsgActionsBar(getText, copyToastText) {
+  const bar = document.createElement('div');
+  bar.className = 'msg-actions';
+  const btnCopy = document.createElement('button');
+  btnCopy.type = 'button';
+  btnCopy.className = 'msg-act-btn';
+  btnCopy.textContent = '复制';
+  btnCopy.addEventListener('click', async () => {
+    const t = String(getText() || '').trim();
+    if (!t) return;
+    await copyText(t);
+    toast(copyToastText || '已复制到剪贴板', 'ok', 1800);
+  });
+  const btnQuote = document.createElement('button');
+  btnQuote.type = 'button';
+  btnQuote.className = 'msg-act-btn';
+  btnQuote.textContent = '引用';
+  btnQuote.addEventListener('click', () => {
+    const t = String(getText() || '').trim();
+    const inp = $('inp');
+    if (!t || !inp) return;
+    const quoted = t.split(/\r?\n/).slice(0, 6).map((l) => '> ' + l).join('\n') + '\n\n';
+    inp.value = inp.value ? (inp.value.trimEnd() + '\n\n' + quoted) : quoted;
+    inp.focus();
+    toast('已引用到输入框', 'ok', 1500);
+  });
+  bar.appendChild(btnCopy);
+  bar.appendChild(btnQuote);
+  return bar;
+}
+
 function appendUserMsg(text, ts) {
   const row = document.createElement('div');
   row.className = 'msg-row user';
@@ -2431,6 +2535,9 @@ function appendUserMsg(text, ts) {
   bub.textContent = text;
   row.appendChild(who);
   row.appendChild(bub);
+  if (String(text || '').trim()) {
+    row.appendChild(createMsgActionsBar(() => text, '已复制用户消息'));
+  }
   $('msgsView').appendChild(row);
   scrollMsgsBottom();
   return row;
@@ -2509,9 +2616,12 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
   const bub = document.createElement('div');
   bub.className = 'msg-bubble';
   row.appendChild(bub);
+  let rawText = text;
+  const actionsBar = createMsgActionsBar(() => rawText, '已复制助手回复');
+  actionsBar.style.display = streaming ? 'none' : '';
+  row.appendChild(actionsBar);
   $('msgsView').appendChild(row);
 
-  let rawText = text;
   let rawReason = reasoning;
   const update = (isDone = false) => {
     if (rawReason) {
@@ -2525,9 +2635,11 @@ function appendAiMsg({ text = '', reasoning = '', streaming = false, ts = '' } =
       const cur = document.createElement('span');
       cur.className = 'stream-cursor';
       bub.appendChild(cur);
+      actionsBar.style.display = 'none';
     } else {
       row.classList.remove('streaming');
       mountMarkdown(bub, rawText || '（本轮无文本输出）');
+      actionsBar.style.display = String(rawText || '').trim() ? '' : 'none';
     }
     scrollMsgsBottom();
   };
@@ -2773,6 +2885,7 @@ async function openSession(id) {
   renderSidebar();
   updateScrollBottomFab();
   scheduleContextVitals(40);
+  loadSessionPreset(id);
   const sessMeta = S.allSessions.find((x) => x.id === id) || S.archivedSessions.find((x) => x.id === id);
   $('stageTitle').textContent = sessMeta ? sessionLabel(sessMeta) : id;
   $('stageSid').textContent = 'ID ' + id;
@@ -2981,6 +3094,14 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
               seq: o.seq || '',
             });
             pushTrace('res', label, String(o.content || '').slice(0, 180));
+          } else if (o.kind === 'ptc_checkpoint' || o.type === 'ptc_checkpoint') {
+            const cp = o.checkpoint || o;
+            const idx = Number(cp.index || 0);
+            const lbl = String(cp.label || '阶段检查点');
+            const summary = cp.data == null ? '' : (typeof cp.data === 'string' ? cp.data : JSON.stringify(cp.data)).slice(0, 140);
+            const line = '#' + idx + ' ' + lbl + (summary ? ' · ' + summary : '') + (cp.truncated ? ' [已截断]' : '');
+            appendToolCard('tool_call', 'PTC 检查点 #' + idx + ' · ' + lbl, summary || (o.description || '阶段进展'));
+            pushTrace('tool', 'PTC #' + idx, line);
           } else if (o.kind === 'step_limit') {
             appendContinueCard(o);
             pushTrace('tool', 'step_limit', o.message || '到达步数上限，可一键续跑');
@@ -3302,6 +3423,89 @@ $('btnSearchClear').addEventListener('click', () => {
   runSessionSearch('', { fullText: false });
 });
 
+/* ── Preset 与按需 PTC 顶栏控制闭环 ── */
+S.presets = [];
+S.presetState = { presetId: 'yanqing-all', ptcEnabled: true, readonly: false };
+
+function applySessionPresetUi(st) {
+  if (!st || typeof st !== 'object') return;
+  const readonly = Boolean(st.readonly || (st.preset && (st.preset.readonly || (st.preset.toolPolicy && st.preset.toolPolicy.readonly))));
+  const ptcEnabled = readonly ? false : Boolean(st.ptcEnabled);
+  const presetId = String(st.presetId || (st.preset && st.preset.id) || 'yanqing-all');
+  S.presetState = { presetId, ptcEnabled, readonly };
+  const sel = $('presetSelect');
+  if (sel && Array.from(sel.options).some((opt) => opt.value === presetId)) {
+    sel.value = presetId;
+  }
+  const btn = $('btnPtcToggle');
+  if (btn) {
+    btn.disabled = readonly;
+    btn.classList.toggle('is-on', ptcEnabled && !readonly);
+    btn.textContent = readonly ? 'PTC: 只读禁用' : (ptcEnabled ? 'PTC: 开' : 'PTC: 关');
+    btn.title = readonly
+      ? '当前只读安全预设已强制禁用 PTC；切回可写预设后可重新启用'
+      : (ptcEnabled ? '按需 PTC 已开启，点击关闭' : '按需 PTC 当前关闭，点击开启');
+  }
+}
+
+async function loadHarnessPresets() {
+  try {
+    const j = await apiGet('/api/harness/presets');
+    const list = Array.isArray(j && j.presets) ? j.presets : [];
+    S.presets = list;
+    const sel = $('presetSelect');
+    if (sel && list.length) {
+      sel.innerHTML = list.map((p) => {
+        const suffix = p.readonly ? ' [只读]' : '';
+        return '<option value="' + escapeHtml(p.id) + '">' + escapeHtml((p.name || p.id) + suffix) + '</option>';
+      }).join('');
+      applySessionPresetUi(S.presetState);
+    }
+  } catch {}
+}
+
+async function loadSessionPreset(sid) {
+  try {
+    const q = sid ? ('?sessionId=' + encodeURIComponent(sid)) : '';
+    const j = await apiGet('/api/harness/session/preset' + q);
+    if (j && (j.ok !== false)) applySessionPresetUi(j);
+  } catch {}
+}
+
+async function updateSessionPreset(patch) {
+  if (!S.sid) {
+    toast('请先选择或新建一个会话再切换运行预设', 'warn');
+    return;
+  }
+  try {
+    const r = await apiPost('/api/harness/session/preset', Object.assign({ sessionId: S.sid }, patch));
+    if (r && r.ok !== false) {
+      applySessionPresetUi(r);
+      const name = (r.preset && r.preset.name) || r.presetId || '预设';
+      toast('已切换：' + name + (r.readonly ? '（只读安全，PTC 禁用）' : (r.ptcEnabled ? '（PTC 开）' : '（PTC 关）')), 'ok');
+    } else {
+      toast('切换预设失败：' + ((r && r.error) || '未知错误'), 'err');
+      loadSessionPreset(S.sid);
+    }
+  } catch (e) {
+    toast('切换预设失败：' + ((e && e.message) || e), 'err');
+    loadSessionPreset(S.sid);
+  }
+}
+
+if ($('presetSelect')) {
+  $('presetSelect').addEventListener('change', (e) => {
+    const pid = String(e.target.value || '').trim();
+    if (pid) updateSessionPreset({ presetId: pid });
+  });
+}
+if ($('btnPtcToggle')) {
+  $('btnPtcToggle').addEventListener('click', () => {
+    if (S.presetState.readonly) return;
+    updateSessionPreset({ ptcEnabled: !S.presetState.ptcEnabled });
+  });
+}
+
 /* ── 初始化 ── */
 async function boot() {
   try {
@@ -3313,10 +3517,13 @@ async function boot() {
       }
     }
   } catch {}
-  await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions()]);
+  await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions(), loadHarnessPresets()]);
   const nativeFirst = S.allSessions.find((x) => isNativeSession(x)) || S.allSessions[0];
   if (nativeFirst && !S.sid) openSession(nativeFirst.id);
-  else scheduleContextVitals(120);
+  else {
+    scheduleContextVitals(120);
+    loadSessionPreset(S.sid || '');
+  }
 
   // 支持新手向导通过 /chat?prompt=... 带入开箱示例对话
   try {

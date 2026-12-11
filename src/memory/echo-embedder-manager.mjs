@@ -14,7 +14,6 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -28,11 +27,15 @@ import {
 } from '../../tools/echo-embed.mjs';
 import {
   detectHardwareProfile,
-  isAllowedRerankerUrl,
-  isAllowedRedirectUrl,
-  sanitizeErrorMessage,
   formatHardwareSummary,
 } from '../db/echo-reranker.mjs';
+import {
+  DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES,
+  atomicWriteJson,
+  buildWhitelistedHfFileUrl,
+  createManagedModelDownloader,
+  sanitizeErrorMessage,
+} from '../db/model-downloader.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from '../db/vectors-store.mjs';
 import { openMetaStore } from '../db/index.mjs';
 
@@ -41,25 +44,7 @@ const DEFAULT_WINDOW_VECTORIZE_SCRIPT = path.resolve(HERE, '..', '..', 'tools', 
 
 const PREF_FILENAME = 'echo-embedder.json';
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 45 * 60 * 1000;
-const MAX_SINGLE_MODEL_FILE_BYTES = 1536 * 1024 * 1024; // 1.5 GB 上限
-const MAX_REDIRECTS = 5;
-
-function isWithinDir(baseDir, targetPath) {
-  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-function atomicWriteJson(filePath, obj) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
+const MAX_SINGLE_MODEL_FILE_BYTES = DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES;
 
 function unwrapDb(dbOrStore) {
   if (!dbOrStore) return null;
@@ -176,62 +161,7 @@ export function buildEmbedderFileUrl(tier, remotePath, { useMirror = true } = {}
   if (profile.tier !== 'qwen3-0.6b') {
     throw Object.assign(new Error(`档位 ${profile.tier} 已内置，无需在线下载`), { code: 'TIER_NOT_DOWNLOADABLE' });
   }
-  const cleanRel = String(remotePath || '').replace(/^\/+/, '');
-  if (!cleanRel || cleanRel.includes('..') || cleanRel.includes('\\')) {
-    throw Object.assign(new Error(`非法的模型文件相对路径：${cleanRel}`), { code: 'INVALID_PATH' });
-  }
-  const origin = useMirror ? 'https://hf-mirror.com' : 'https://huggingface.co';
-  const url = `${origin}/${profile.modelId}/resolve/main/${cleanRel}`;
-  if (!isAllowedRerankerUrl(url)) {
-    throw Object.assign(new Error('模型下载 URL 未通过白名单校验'), { code: 'DISALLOWED_URL' });
-  }
-  return url;
-}
-
-async function fetchWithAllowedRedirects(initialUrl, { fetchFn, signal, maxRedirects = MAX_REDIRECTS } = {}) {
-  if (!isAllowedRerankerUrl(initialUrl)) {
-    const err = new Error('模型下载源不在白名单内（仅允许 https://hf-mirror.com 与 https://huggingface.co）');
-    err.code = 'DISALLOWED_URL';
-    throw err;
-  }
-  let currentUrl = initialUrl;
-  for (let hops = 0; hops <= maxRedirects; hops += 1) {
-    const res = await fetchFn(currentUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal,
-      headers: {
-        'User-Agent': 'AgentSoul-Embedder-Downloader/3.1.1',
-      },
-    });
-    if (res && res.status >= 300 && res.status < 400) {
-      const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
-      if (!loc) {
-        const err = new Error(`重定向响应缺少 Location 头（HTTP ${res.status}）`);
-        err.code = 'INVALID_REDIRECT';
-        throw err;
-      }
-      let nextUrl;
-      try {
-        nextUrl = new URL(loc, currentUrl).toString();
-      } catch {
-        const err = new Error('重定向目标 URL 非法');
-        err.code = 'INVALID_REDIRECT';
-        throw err;
-      }
-      if (!isAllowedRedirectUrl(nextUrl)) {
-        const err = new Error('重定向目标超出模型白名单域名范围（已拦截潜在 SSRF）');
-        err.code = 'DISALLOWED_REDIRECT';
-        throw err;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-    return { response: res, finalUrl: currentUrl };
-  }
-  const err = new Error(`重定向次数超过上限（${maxRedirects} 次）`);
-  err.code = 'TOO_MANY_REDIRECTS';
-  throw err;
+  return buildWhitelistedHfFileUrl(profile.modelId, remotePath, { useMirror });
 }
 
 // ── 索引快速统计：每个 tier 的句窗向量数量与覆盖率（纯覆盖索引，绝不扫正文）──
@@ -475,24 +405,14 @@ export function createEchoEmbedderManager({
   const resolvedDataDir = path.resolve(String(dataDir || '.'));
   const resolvedModelsRoot = modelsRoot ? path.resolve(String(modelsRoot)) : null;
 
-  let activeDownloadController = null;
-  let activeDownloadPromise = null;
+  const downloader = createManagedModelDownloader({
+    fetchFn,
+    downloadTimeoutMs,
+    maxSingleFileBytes,
+    userAgent: 'AgentSoul-Embedder-Downloader/3.2.0',
+    tierField: 'tier',
+  });
   let activeBuildChild = null;
-
-  const downloadProgress = {
-    state: 'idle', // 'idle' | 'downloading' | 'ready' | 'error' | 'cancelled'
-    tier: null,
-    useMirror: true,
-    currentFile: null,
-    filesCompleted: 0,
-    filesTotal: 0,
-    bytesDownloaded: 0,
-    bytesTotal: 0,
-    pct: 0,
-    startedAt: null,
-    finishedAt: null,
-    error: null,
-  };
 
   const buildJob = {
     state: 'idle', // 'idle' | 'running' | 'completed' | 'failed'
@@ -511,21 +431,11 @@ export function createEchoEmbedderManager({
   };
 
   function snapshotDownload() {
-    return { ...downloadProgress };
+    return downloader.snapshot();
   }
 
   function snapshotBuildJob() {
     return { ...buildJob };
-  }
-
-  function updateDownloadPct() {
-    if (downloadProgress.bytesTotal > 0) {
-      downloadProgress.pct = Math.max(0, Math.min(100, Math.round((downloadProgress.bytesDownloaded / downloadProgress.bytesTotal) * 100)));
-    } else if (downloadProgress.filesTotal > 0) {
-      downloadProgress.pct = Math.max(0, Math.min(100, Math.round((downloadProgress.filesCompleted / downloadProgress.filesTotal) * 100)));
-    } else {
-      downloadProgress.pct = 0;
-    }
   }
 
   function resolveCurrentDbPath(explicitDbPath = null) {
@@ -596,98 +506,6 @@ export function createEchoEmbedderManager({
     }
   }
 
-  async function downloadOneFile(url, destFile, { signal, onChunkBytes }) {
-    fs.mkdirSync(path.dirname(destFile), { recursive: true });
-    const tmpFile = `${destFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-    const { response } = await fetchWithAllowedRedirects(url, { fetchFn, signal });
-    if (!response || !response.ok) {
-      const code = response ? response.status : 0;
-      const err = new Error(`模型文件下载失败（HTTP ${code}）`);
-      err.code = 'DOWNLOAD_HTTP_ERROR';
-      err.httpStatus = code;
-      throw err;
-    }
-
-    const clHeader = response.headers && typeof response.headers.get === 'function'
-      ? response.headers.get('content-length')
-      : null;
-    const contentLength = clHeader ? Number(clHeader) : 0;
-    if (Number.isFinite(contentLength) && contentLength > maxSingleFileBytes) {
-      const err = new Error('单个模型文件超过体积上限');
-      err.code = 'FILE_TOO_LARGE';
-      throw err;
-    }
-
-    let written = 0;
-    const hasher = crypto.createHash('sha256');
-    const outStream = fs.createWriteStream(tmpFile);
-
-    try {
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        try {
-          while (true) {
-            if (signal && signal.aborted) {
-              const abortErr = new Error('下载已取消');
-              abortErr.name = 'AbortError';
-              throw abortErr;
-            }
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            const buf = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-            written += buf.length;
-            if (written > maxSingleFileBytes) {
-              const err = new Error('单个模型文件下载超过体积上限');
-              err.code = 'FILE_TOO_LARGE';
-              throw err;
-            }
-            hasher.update(buf);
-            if (!outStream.write(buf)) {
-              await new Promise((resolve, reject) => {
-                outStream.once('drain', resolve);
-                outStream.once('error', reject);
-              });
-            }
-            if (typeof onChunkBytes === 'function') onChunkBytes(buf.length);
-          }
-        } finally {
-          try { reader.releaseLock(); } catch {}
-        }
-      } else {
-        const arrBuf = await response.arrayBuffer();
-        const buf = Buffer.from(arrBuf);
-        written = buf.length;
-        if (written > maxSingleFileBytes) {
-          const err = new Error('单个模型文件下载超过体积上限');
-          err.code = 'FILE_TOO_LARGE';
-          throw err;
-        }
-        hasher.update(buf);
-        outStream.write(buf);
-        if (typeof onChunkBytes === 'function') onChunkBytes(buf.length);
-      }
-
-      await new Promise((resolve, reject) => {
-        outStream.end(() => resolve());
-        outStream.on('error', reject);
-      });
-
-      if (written <= 0) {
-        const err = new Error('下载的模型文件为空');
-        err.code = 'EMPTY_FILE';
-        throw err;
-      }
-
-      fs.renameSync(tmpFile, destFile);
-      return { bytes: written, sha256: hasher.digest('hex') };
-    } catch (err) {
-      try { outStream.destroy(); } catch {}
-      try { fs.unlinkSync(tmpFile); } catch {}
-      throw err;
-    }
-  }
-
   function startInstall({ tier = 'qwen3-0.6b', useMirror = true, force = false } = {}) {
     const profile = getEmbedderProfile(tier);
     if (profile.tier !== 'qwen3-0.6b') {
@@ -699,22 +517,18 @@ export function createEchoEmbedderManager({
       };
     }
 
-    if (activeDownloadPromise && downloadProgress.state === 'downloading') {
+    if (downloader.isDownloading()) {
       return {
         ok: true,
         alreadyRunning: true,
-        tier: downloadProgress.tier,
+        tier: downloader.getActiveTier(),
         download: snapshotDownload(),
       };
     }
 
     const existing = inspectTier(profile.tier);
     if (existing.installed && !force) {
-      downloadProgress.state = 'ready';
-      downloadProgress.tier = profile.tier;
-      downloadProgress.pct = 100;
-      downloadProgress.error = null;
-      downloadProgress.finishedAt = downloadProgress.finishedAt || new Date().toISOString();
+      downloader.markReady(profile.tier);
       return {
         ok: true,
         alreadyInstalled: true,
@@ -728,64 +542,19 @@ export function createEchoEmbedderManager({
       modelsRoot: resolvedModelsRoot,
     });
     const files = profile.downloadFiles || [];
-    const totalApproxBytes = files.reduce((acc, f) => acc + (Number(f.approxBytes) || 0), 0);
 
-    downloadProgress.state = 'downloading';
-    downloadProgress.tier = profile.tier;
-    downloadProgress.useMirror = Boolean(useMirror);
-    downloadProgress.currentFile = null;
-    downloadProgress.filesCompleted = 0;
-    downloadProgress.filesTotal = files.length;
-    downloadProgress.bytesDownloaded = 0;
-    downloadProgress.bytesTotal = totalApproxBytes;
-    downloadProgress.pct = 0;
-    downloadProgress.startedAt = new Date().toISOString();
-    downloadProgress.finishedAt = null;
-    downloadProgress.error = null;
-
-    const controller = new AbortController();
-    activeDownloadController = controller;
-    const timeoutHandle = setTimeout(() => {
-      try { controller.abort(new Error('download timeout')); } catch {}
-    }, downloadTimeoutMs);
-    if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
-
-    const run = async () => {
-      try {
-        fs.mkdirSync(targetDir, { recursive: true });
+    downloader.startBatch({
+      tier: profile.tier,
+      targetDir,
+      files,
+      useMirror: Boolean(useMirror),
+      buildUrl: (f) => buildEmbedderFileUrl(profile.tier, f.remotePath, { useMirror: Boolean(useMirror) }),
+      buildManifest: (fileRecords) => {
         const downloadedMeta = {};
-        for (const f of files) {
-          downloadProgress.currentFile = f.localPath;
-          const destFile = path.join(targetDir, f.localPath);
-          if (!isWithinDir(targetDir, destFile)) {
-            throw Object.assign(new Error('目标文件路径越界'), { code: 'PATH_TRAVERSAL' });
-          }
-          const url = buildEmbedderFileUrl(profile.tier, f.remotePath, { useMirror: Boolean(useMirror) });
-          try {
-            const res = await downloadOneFile(url, destFile, {
-              signal: controller.signal,
-              onChunkBytes: (n) => {
-                downloadProgress.bytesDownloaded += n;
-                if (downloadProgress.bytesDownloaded > downloadProgress.bytesTotal) {
-                  downloadProgress.bytesTotal = downloadProgress.bytesDownloaded;
-                }
-                updateDownloadPct();
-              },
-            });
-            downloadedMeta[f.localPath] = { bytes: res.bytes, sha256: res.sha256 };
-            downloadProgress.filesCompleted += 1;
-            updateDownloadPct();
-          } catch (fileErr) {
-            if (!f.required && fileErr && fileErr.httpStatus === 404) {
-              downloadProgress.filesCompleted += 1;
-              updateDownloadPct();
-              continue;
-            }
-            throw fileErr;
-          }
+        for (const r of fileRecords) {
+          downloadedMeta[r.localPath] = { bytes: r.bytes, sha256: r.sha256 };
         }
-
-        atomicWriteJson(path.join(targetDir, 'manifest.json'), {
+        return {
           tier: profile.tier,
           modelId: profile.modelId,
           dimension: profile.dimension,
@@ -793,29 +562,11 @@ export function createEchoEmbedderManager({
           useMirror: Boolean(useMirror),
           installedAt: new Date().toISOString(),
           files: downloadedMeta,
-        });
+        };
+      },
+      cancelMessage: '下载已取消',
+    });
 
-        downloadProgress.state = 'ready';
-        downloadProgress.currentFile = null;
-        downloadProgress.pct = 100;
-        downloadProgress.finishedAt = new Date().toISOString();
-        downloadProgress.error = null;
-        return { ok: true, tier: profile.tier, download: snapshotDownload() };
-      } catch (err) {
-        const isAbort = Boolean(controller.signal.aborted || (err && err.name === 'AbortError'));
-        downloadProgress.state = isAbort ? 'cancelled' : 'error';
-        downloadProgress.currentFile = null;
-        downloadProgress.finishedAt = new Date().toISOString();
-        downloadProgress.error = isAbort ? '下载已取消' : sanitizeErrorMessage(err);
-        return { ok: false, tier: profile.tier, error: downloadProgress.error, download: snapshotDownload() };
-      } finally {
-        clearTimeout(timeoutHandle);
-        if (activeDownloadController === controller) activeDownloadController = null;
-        activeDownloadPromise = null;
-      }
-    };
-
-    activeDownloadPromise = run();
     return {
       ok: true,
       started: true,
@@ -825,11 +576,8 @@ export function createEchoEmbedderManager({
   }
 
   function cancelDownload() {
-    if (activeDownloadController) {
-      try { activeDownloadController.abort(new Error('cancelled by user')); } catch {}
-      return { ok: true, cancelled: true, download: snapshotDownload() };
-    }
-    return { ok: true, cancelled: false, download: snapshotDownload() };
+    const res = downloader.cancel();
+    return { ok: true, cancelled: Boolean(res.cancelled), download: snapshotDownload() };
   }
 
   function startWindowBuild({
@@ -1095,10 +843,7 @@ export function createEchoEmbedderManager({
   }
 
   function close() {
-    if (activeDownloadController) {
-      try { activeDownloadController.abort(new Error('manager closed')); } catch {}
-      activeDownloadController = null;
-    }
+    downloader.cancel();
     if (activeBuildChild && typeof activeBuildChild.kill === 'function') {
       try { activeBuildChild.kill(); } catch {}
       activeBuildChild = null;
@@ -1114,7 +859,7 @@ export function createEchoEmbedderManager({
     getStatus,
     startInstall,
     cancelDownload,
-    waitForActiveDownload: () => activeDownloadPromise,
+    waitForActiveDownload: () => downloader.waitForActive(),
     activateTier,
     startWindowBuild,
     getDownloadProgress: snapshotDownload,

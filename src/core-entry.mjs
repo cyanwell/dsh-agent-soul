@@ -1489,7 +1489,9 @@ try { setMcpToolDeps({ hmmDispatcher, embedderManager: echoEmbedderManager }); }
 
 // ★ v3.0：统一 ECHO 神经记忆总线（L0 脊髓反射 + L1 四路 RRF/CRAG + L2 ONNX 精排 + 微观适应度闭环 + Darwin-ECHO）
 const echoKernel = createEchoMemoryKernel({
-  dataDir: config.dataDir,
+  dataDir: isSafeReadonlyOrManaged ? null : config.dataDir,
+  readonly: isSafeReadonlyOrManaged,
+  modelsRoot: config?.memory?.modelsRoot || (config.dataDir ? path.join(path.dirname(config.dataDir), 'models') : null),
   config,
   resolveMetaPath: () => metaDbFile,
   embedderManager: echoEmbedderManager,
@@ -2540,6 +2542,7 @@ async function shutdown(reason, opts = {}) {
   try { disposeCoderTools(); } catch {}
   try { if (dshTurbo && dshTurbo.isAvailable()) await dshTurbo.stopProxy(1200); } catch {}
   try { if (dshTurbo) dshTurbo.dispose(); } catch {}
+  try { if (echoKernel && typeof echoKernel.close === 'function') echoKernel.close(); } catch {}
   try { jobManager.killAll('shutdown'); } catch {}
   try { await kernel.stop(); } catch {}
   mark('stopTimers');

@@ -88,6 +88,104 @@ function matchesRule(rule, sig, appId) {
   return true;
 }
 
+export function buildSeedDefaultRulebook(nowMs = Date.now()) {
+  return {
+    schema: 'agent-soul/always-on-rulebook/v2.2',
+    version: 1,
+    updatedAtMs: nowMs,
+    lastAuditRunId: null,
+    rules: [
+      {
+        id: 'rb_seed_stuck',
+        owner: 'model',
+        pinned: false,
+        enabled: true,
+        priority: 50,
+        title: '开发或查文档卡壳时主动帮忙',
+        domain: 'task',
+        rationale: '冷启动种子：在 IDE 或技术文档低输入高频切窗时尝试轻量排障邀请',
+        createdAtMs: nowMs,
+        hitCount: 0,
+        helpfulCount: 0,
+        harmfulCount: 0,
+        evidenceRunIds: ['seed'],
+        when: {
+          triggerKind: ['stuck_bounce', 'error_dialog'],
+          appCategory: ['ide', 'browser_docs'],
+          targetApps: [],
+          signalTags: [],
+          rhythm: ['low_input_high_switch', 'paused'],
+          minDwellSec: 120,
+          timeBucket: [],
+        },
+        then: {
+          outreach: 'OUT_INVITE',
+          tonePreset: 'direct_helpful',
+          cooldownMultiplier: 1.0,
+        },
+      },
+      {
+        id: 'rb_seed_leisure',
+        owner: 'model',
+        pinned: false,
+        enabled: true,
+        priority: 40,
+        title: '休闲娱乐稳定态轻气泡陪伴',
+        domain: 'life',
+        rationale: '冷启动种子：在看片、听歌或休闲收尾时发不打扰的 L1 轻气泡',
+        createdAtMs: nowMs,
+        hitCount: 0,
+        helpfulCount: 0,
+        harmfulCount: 0,
+        evidenceRunIds: ['seed'],
+        when: {
+          triggerKind: ['leisure_steady', 'session_wrap'],
+          appCategory: ['game', 'video', 'music'],
+          targetApps: [],
+          signalTags: [],
+          rhythm: [],
+          minDwellSec: 300,
+          timeBucket: [],
+        },
+        then: {
+          outreach: 'OUT_AMBIENT',
+          tonePreset: 'playful_brief',
+          cooldownMultiplier: 1.0,
+        },
+      },
+      {
+        id: 'rb_seed_download',
+        owner: 'model',
+        pinned: false,
+        enabled: true,
+        priority: 45,
+        title: '批量下载完成提醒整理',
+        domain: 'task',
+        rationale: '冷启动种子：下载目录突增文件时询问是否归类',
+        createdAtMs: nowMs,
+        hitCount: 0,
+        helpfulCount: 0,
+        harmfulCount: 0,
+        evidenceRunIds: ['seed'],
+        when: {
+          triggerKind: ['download_burst'],
+          appCategory: [],
+          targetApps: [],
+          signalTags: [],
+          rhythm: [],
+          minDwellSec: null,
+          timeBucket: [],
+        },
+        then: {
+          outreach: 'OUT_INVITE',
+          tonePreset: 'gentle_short',
+          cooldownMultiplier: 1.0,
+        },
+      },
+    ],
+  };
+}
+
 export function createJsEngineFallback({ dataDir, intervalHours = 12 }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const rbPath = path.join(dataDir, 'rulebook.json');
@@ -97,7 +195,7 @@ export function createJsEngineFallback({ dataDir, intervalHours = 12 }) {
   const logPath = path.join(dataDir, 'audit-log.jsonl');
   const intervalMs = Math.max(1, Number(intervalHours) || 12) * 3600 * 1000;
 
-  let rulebook = readJson(rbPath, { schema: 'agent-soul/always-on-rulebook/v2.2', version: 1, rules: [] });
+  let rulebook = readJson(rbPath, null) || buildSeedDefaultRulebook(Date.now());
   let triggers = readJson(trgPath, {
     schema: 'agent-soul/always-on-triggers/v2.2',
     triggers: [

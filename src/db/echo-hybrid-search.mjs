@@ -14,6 +14,12 @@ import { searchWindowVectors } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
 import { classifyEchoText } from './echo-injection-guard.mjs';
+import {
+  isToolFrame,
+  lookupToolSymbolFollowupDialogue,
+  loadBatchTemplateSignatures,
+  isBatchTemplateItem,
+} from './echo-tool-compact.mjs';
 import { loadActiveQuarantinedSet } from '../memory/echo-hygiene.mjs';
 import {
   getConditionsByMoId,
@@ -82,7 +88,32 @@ const GENERIC_ZH_BIGRAMS = new Set([
   '界面', '页面', '加载', '启动', '运行', '系统', '程序', '功能', '问题', '原因',
   '步骤', '流程', '说明', '记录', '查看', '检查', '使用', '默认', '设置', '参数',
   '文件', '目录', '数据', '服务', '工具', '模式', '状态', '提示', '内容', '信息',
+  '端口', '接口', '方案', '版本', '规则', '代码', '模块', '组件', '脚本', '策略',
+  '排查', '调试', '测试', '修复', '升级', '更新', '调整', '开启', '关闭', '禁止',
+  '不要', '不能', '必须', '需要', '建议', '如何', '怎么', '什么', '哪些', '原因',
 ]);
+
+// 通用低区分度英文技术泛词（用于 CRAG OOV 领域专词提取，避免靠泛词逃逸 OOV 硬锁）
+const GENERIC_EN_TECH_TERMS = new Set([
+  'api', 'app', 'arg', 'args', 'bug', 'call', 'cfg', 'check', 'cli', 'cmd', 'code',
+  'conf', 'config', 'cpu', 'data', 'db', 'debug', 'default', 'dev', 'dir', 'doc',
+  'docs', 'env', 'err', 'error', 'fail', 'failed', 'file', 'fix', 'flag', 'func',
+  'get', 'gpu', 'host', 'http', 'https', 'id', 'info', 'init', 'input', 'item',
+  'job', 'json', 'key', 'limit', 'line', 'list', 'load', 'local', 'log', 'logs',
+  'main', 'max', 'mem', 'min', 'mode', 'msg', 'name', 'net', 'new', 'node', 'old',
+  'opt', 'opts', 'out', 'output', 'page', 'path', 'pid', 'port', 'post', 'proc',
+  'prod', 'query', 'ram', 'read', 'req', 'res', 'reset', 'retry', 'root', 'route',
+  'run', 'save', 'scan', 'search', 'server', 'service', 'set', 'setup', 'show',
+  'size', 'src', 'start', 'state', 'status', 'step', 'stop', 'store', 'sync',
+  'sys', 'system', 'task', 'temp', 'test', 'text', 'time', 'timeout', 'tmp',
+  'token', 'tool', 'tools', 'type', 'ui', 'update', 'url', 'user', 'val', 'value',
+  'ver', 'version', 'view', 'warn', 'web', 'work', 'write',
+]);
+
+// 显式多跳关系词（路 4 触发门控之一）
+const MULTIHOP_REL_RE = /(?:指向|别名|代号|底层|依赖|驱动|负责|对应|映射|关联|所属|上游|下游|谁负责|属于哪个|挂载在|引用了|背后是|实际是)/;
+const BOOK_TITLE_ENTITY_RE = /《([^》\n]{2,24})》/g;
+const PATH_TWO_SEG_RE = /(?:^|[\s(`"'【（])([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\.(?:mjs|cjs|js|ts|tsx|jsx|json|sqlite|sql|md|rs|py|toml|yaml|yml))\b/g;
 
 const ZH_NEGATION_TERMS = Object.freeze([
   '不要', '禁止', '不能', '不是', '避免', '严禁', '切忌', '切勿', '绝不', '不得',
@@ -152,7 +183,7 @@ export function classifyQueryIntent(query) {
   const raw = String(query == null ? '' : query).trim();
   const lower = raw.toLowerCase();
 
-  // 1. 精确符号抽取（覆盖 POSIX 错误码、HTTP 状态码、端口号、双段协议头、命名规范标识符）
+  // 1. 精确符号抽取：区分强符号 strongSymbols（享精确符号路由与快轨）与弱符号 weakSymbols（如孤立端口号，绝不享 CRAG 免检）
   const symbolSet = new Set();
   collectRegexMatches(raw, PTR_RE, symbolSet);
   collectRegexMatches(raw, API_PATH_RE, symbolSet);
@@ -161,11 +192,6 @@ export function classifyQueryIntent(query) {
   collectRegexMatches(raw, UPPER_CODE_RE, symbolSet);
   collectRegexMatches(raw, POSIX_ERR_RE, symbolSet);
   collectRegexMatches(raw, HTTP_STATUS_RE, symbolSet);
-  PORT_NUM_RE.lastIndex = 0;
-  let pm;
-  while ((pm = PORT_NUM_RE.exec(raw)) !== null) {
-    if (pm[1]) symbolSet.add(String(pm[1]).trim());
-  }
   collectRegexMatches(raw, SNAKE_ID_RE, symbolSet);
   collectRegexMatches(raw, CAMEL_ID_RE, symbolSet);
   collectRegexMatches(raw, KEBAB_TECH_RE, symbolSet);
@@ -177,11 +203,23 @@ export function classifyQueryIntent(query) {
   }
   collectRegexMatches(raw, HEX_CODE_RE, symbolSet);
 
+  // 孤立端口号拆入 weakSymbols（不进入 strongSymbols / exactSymbols，防止“端口 9999 怎么配置”绕过 CRAG）
+  const weakSymbolSet = new Set();
+  PORT_NUM_RE.lastIndex = 0;
+  let pm;
+  while ((pm = PORT_NUM_RE.exec(raw)) !== null) {
+    if (pm[1]) weakSymbolSet.add(String(pm[1]).trim());
+  }
+
   // 去重：去掉被更长精确符号完整包裹的纯子段（例如 echo-windows.mjs 已含 echo-windows）
   const rawSymbols = Array.from(symbolSet);
   const exactSymbols = rawSymbols.filter((sym) => {
     const symLow = sym.toLowerCase();
     return !rawSymbols.some((other) => other.length > sym.length && other.toLowerCase().includes(symLow));
+  });
+  const weakSymbols = Array.from(weakSymbolSet).filter((ws) => {
+    const wsLow = ws.toLowerCase();
+    return !exactSymbols.some((s) => s.toLowerCase().includes(wsLow));
   });
 
   // 2. 否定词 / 约束词抽取
@@ -237,6 +275,8 @@ export function classifyQueryIntent(query) {
     intent,
     hasExactSymbols: exactSymbols.length > 0,
     exactSymbols,
+    strongSymbols: exactSymbols,
+    weakSymbols,
     hasNegation,
     negationTerms,
     hasTemporal,
@@ -246,6 +286,98 @@ export function classifyQueryIntent(query) {
     ledgerHints,
     weights: { fts: baseWeights.fts, vector: baseWeights.vector, ledger: baseWeights.ledger },
   };
+}
+
+/**
+ * 提取查询中具备领域区分度的专词（过滤通用技术泛词与停用词），供 CRAG OOV 硬锁校验。
+ */
+export function extractQueryDomainTerms(query, intentArg = null) {
+  const raw = String(query || '').trim();
+  if (!raw) return [];
+  const intent = intentArg || classifyQueryIntent(raw);
+  const units = extractQueryUnits(raw, intent);
+  const terms = [];
+  const seen = new Set();
+  const pushTerm = (term, kind) => {
+    const clean = String(term || '').trim();
+    const low = clean.toLowerCase();
+    if (!low || seen.has(low)) return;
+    seen.add(low);
+    terms.push({ term: clean, low, kind });
+  };
+
+  // 1. 强精确符号
+  for (const sym of intent.strongSymbols || intent.exactSymbols || []) {
+    pushTerm(sym, 'symbol');
+  }
+
+  // 2. 英文专词（剔除通用技术泛词、纯数字端口、已被强符号包含的子串）
+  for (const w of units.asciiWords || []) {
+    if (w.length < 3 || /^\d+$/.test(w)) continue;
+    if (EN_STOP_WORDS.has(w) || GENERIC_EN_TECH_TERMS.has(w)) continue;
+    if (terms.some((t) => t.low.includes(w))) continue;
+    pushTerm(w, 'en_domain');
+  }
+
+  // 3. 中文非泛词领域词段：先剥离通用泛词/虚词/连接词，保留真实语义块（不盲目步长 2 错位乱切）
+  const zhNoiseSet = new Set([
+    ...ZH_NEGATION_TERMS,
+    ...ZH_TEMPORAL_LATEST,
+    ...ZH_TEMPORAL_PAST,
+    ...LEDGER_HINT_TERMS,
+  ]);
+  const ZH_BOUNDARY_FUNC_RE = /(?:要求|至少|多少|几个|几帧|怎么|如何|判据|定为|写入|生成|接入|遇到|保留|允许|占用|最大|最小|那个|哪个|哪些|毫秒|[与和及在时后前中内里上下是为把被将对给用按从到由让使之其该此每各两三个种条项步层判])/g;
+  for (const seg of units.zhSegments || []) {
+    const chars = Array.from(seg);
+    if (chars.length < 2) continue;
+    let cleaned = seg;
+    for (const g of GENERIC_ZH_BIGRAMS) {
+      if (cleaned.includes(g)) cleaned = cleaned.split(g).join(' ');
+    }
+    for (const n of zhNoiseSet) {
+      if (cleaned.includes(n)) cleaned = cleaned.split(n).join(' ');
+    }
+    cleaned = cleaned.replace(ZH_BOUNDARY_FUNC_RE, ' ');
+    for (const piece of cleaned.split(/\s+/)) {
+      const p = piece.trim();
+      const pChars = Array.from(p);
+      if (pChars.length >= 2) {
+        pushTerm(p, 'zh_domain');
+      }
+    }
+  }
+
+  return terms;
+}
+
+function matchesDomainTerm(dt, lowText) {
+  if (!dt || !lowText) return false;
+  if (lowText.includes(dt.low)) return true;
+  if (dt.kind === 'symbol') {
+    const stems = splitIdentifierStems(dt.term);
+    if (stems.length >= 2 && stems.every((st) => lowText.includes(st))) return true;
+  }
+  // 中文复合词（>=3字，如“主从复制”“窗口向量”“防陈旧拦截器”）：按非泛 2-gram 匹配
+  if (dt.kind === 'zh_domain') {
+    const chars = Array.from(dt.term);
+    if (chars.length >= 3) {
+      const subs = [];
+      for (let i = 0; i + 1 < chars.length; i += 1) {
+        const bg = chars[i] + chars[i + 1];
+        if (!GENERIC_ZH_BIGRAMS.has(bg)) subs.push(bg);
+      }
+      if (subs.length > 0) {
+        let hit = 0;
+        for (const bg of subs) if (lowText.includes(bg)) hit += 1;
+        if (chars.length >= 5) {
+          if (hit >= 2 || hit / subs.length >= 0.30) return true;
+        } else if (hit / subs.length >= 0.45) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -405,7 +537,8 @@ export function evaluateTextOverlap(text, intent, units) {
   const low = raw.toLowerCase();
 
   // 1. 精确符号覆盖（支持完全字面命中 1.0 + 跨命名规范词根全命中 0.78）
-  const exactSymbols = intent.exactSymbols || [];
+  const exactSymbols = intent.strongSymbols || intent.exactSymbols || [];
+  const weakSymbols = intent.weakSymbols || [];
   const matchedSymbols = [];
   let symbolScoreSum = 0;
   for (const sym of exactSymbols) {
@@ -422,6 +555,13 @@ export function evaluateTextOverlap(text, intent, units) {
     }
   }
   const exactSymbolCoverage = exactSymbols.length > 0 ? Math.min(1, symbolScoreSum / exactSymbols.length) : 0;
+
+  // 弱符号（如孤立端口号）仅用于区分同错误码下的不同实例，绝不计入 strong exactSymbolCoverage
+  const matchedWeakSymbols = [];
+  for (const ws of weakSymbols) {
+    if (low.includes(ws.toLowerCase())) matchedWeakSymbols.push(ws);
+  }
+  const weakSymbolCoverage = weakSymbols.length > 0 ? matchedWeakSymbols.length / weakSymbols.length : 0;
 
   // 2. 词面覆盖率 + 去泛词加权覆盖率（通用高频开发泛词权重 0.30，专有实词权重 1.0–2.0）
   let totalUnits = 0;
@@ -449,11 +589,14 @@ export function evaluateTextOverlap(text, intent, units) {
 
   for (const w of units.asciiWords) {
     if (exactSymbols.some((s) => s.toLowerCase().includes(w))) continue;
-    totalUnits += 1.5;
-    weightedTotal += 1.6;
+    const isWeakPort = weakSymbols.some((ws) => ws.toLowerCase() === w);
+    const isGenericEn = GENERIC_EN_TECH_TERMS.has(w);
+    const uWeight = isWeakPort ? 0.55 : (isGenericEn ? 0.35 : 1.6);
+    totalUnits += isWeakPort ? 0.6 : 1.5;
+    weightedTotal += uWeight;
     if (low.includes(w)) {
-      matchedUnits += 1.5;
-      weightedMatched += 1.6;
+      matchedUnits += isWeakPort ? 0.6 : 1.5;
+      weightedMatched += uWeight;
     }
   }
 
@@ -476,9 +619,12 @@ export function evaluateTextOverlap(text, intent, units) {
     lexicalCoverage = 1;
     weightedLexicalCoverage = 1;
   }
-  // 全泛词问句（无符号、无英文词、非泛中文词全为 0 或未命中任何非泛词）降低加权覆盖上限
+  // 全泛词问句（无强符号、无非泛英文专词、非泛中文词全为 0 或未命中任何非泛词）降低加权覆盖上限
+  const nonGenericAsciiWords = (units.asciiWords || []).filter(
+    (w) => !/^\d+$/.test(w) && !GENERIC_EN_TECH_TERMS.has(w) && !weakSymbols.some((ws) => ws.toLowerCase() === w),
+  );
   const onlyGenericHits = exactSymbols.length === 0
-    && units.asciiWords.length === 0
+    && nonGenericAsciiWords.length === 0
     && (nonGenericZhTotal === 0 || nonGenericZhMatched === 0);
   if (onlyGenericHits) {
     weightedLexicalCoverage = Math.min(weightedLexicalCoverage, 0.25);
@@ -499,6 +645,8 @@ export function evaluateTextOverlap(text, intent, units) {
   return {
     exactSymbolCoverage,
     matchedSymbols,
+    weakSymbolCoverage,
+    matchedWeakSymbols,
     lexicalCoverage,
     weightedLexicalCoverage,
     onlyGenericHits,
@@ -695,7 +843,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
           validUntil: null,
           bm25,
           overlap,
-          channelScore: (overlap.exactSymbolCoverage * 4.0) + (overlap.lexicalCoverage * 2.0) + (1 / (1 + Math.max(0, 10 + bm25))),
+          channelScore: (overlap.exactSymbolCoverage * 4.0) + ((overlap.weakSymbolCoverage || 0) * 1.1) + (overlap.lexicalCoverage * 2.0) + (1 / (1 + Math.max(0, 10 + bm25))),
         });
       }
     }
@@ -878,6 +1026,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
 
     // 1. 收集候选窗口模型（显式优先，否则收集外部向量分库 + meta.sqlite 全部 sentence-window 模型）
     let candidateModels = [];
+    let filteredByDimension = false;
     if (explicitModelKey) {
       const mk = String(explicitModelKey);
       let meta = null;
@@ -886,6 +1035,12 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         if (hit) { meta = hit; break; }
       }
       candidateModels = [meta || { modelKey: mk, modelId: '', dimension: 0, createdAt: '' }];
+      // BUG-08 修复：显式传 modelKey 时仍严格执行维度门禁校验，绝不跨维度强查
+      if (wantDimension && wantDimension > 0) {
+        const before = candidateModels.length;
+        candidateModels = candidateModels.filter((m) => !m.dimension || Number(m.dimension) === wantDimension);
+        if (before > 0 && candidateModels.length === 0) filteredByDimension = true;
+      }
     } else {
       const seenModels = new Set();
       for (const pdb of probeDbs) {
@@ -898,7 +1053,9 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
       }
       // ★ v3.1.1 精准维度门禁：已知查询向量/底座维度时，严格过滤维度一致的模型，绝不拿 1024d 去查 512d 矩阵！
       if (wantDimension && wantDimension > 0) {
+        const before = candidateModels.length;
         candidateModels = candidateModels.filter((m) => Number(m.dimension) === wantDimension);
+        if (before > 0 && candidateModels.length === 0) filteredByDimension = true;
       }
     }
 
@@ -907,6 +1064,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         modelKey: null,
         modelId: null,
         dimension: null,
+        dimensionMismatch: filteredByDimension,
         activeSources: [],
         skippedEmptySources: candidateSourceIds.slice(),
       };
@@ -1032,7 +1190,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
         if (!plan.modelKey) {
           status.degraded = true;
-          status.reason = 'window_model_not_found';
+          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
           return { items: [], status };
         }
         if (plan.activeSources.length === 0) {
@@ -1058,7 +1216,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
         if (!plan.modelKey) {
           status.degraded = true;
-          status.reason = 'window_model_not_found';
+          status.reason = plan.dimensionMismatch ? 'dimension_mismatch' : 'window_model_not_found';
           return { items: [], status };
         }
         if (plan.activeSources.length === 0) {
@@ -1144,7 +1302,15 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
     return { items: [], status };
   }
 
-  // 按 wordOrd 批量水合原文与元数据（仅当需要且 echo_words 存在时）
+  // 按 wordOrd 批量水合原文、元数据与真实命名空间（BUG-08：绝不硬编码 'log'）
+  const sourceNsById = new Map();
+  if (tableExists(db, 'echo_index_sources')) {
+    try {
+      for (const s of db.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
+        sourceNsById.set(String(s.echo_source_id), String(s.namespace || 'log'));
+      }
+    } catch { /* ignore */ }
+  }
   const hasWordsTable = tableExists(db, 'echo_words');
   const wordMetaByKey = new Map();
   if (hasWordsTable) {
@@ -1204,7 +1370,10 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
     const safeFullText = viewerCtx.nonOwner ? redactForViewer(fullText, viewerCtx.viewer) : fullText;
     const safeWindowText = viewerCtx.nonOwner ? redactForViewer(windowText, viewerCtx.viewer) : windowText;
 
-    const ptr = h.ptr || (hydrated ? makePtr('log', hydrated.session, Number(hydrated.seq)) : null);
+    const realNs = (sid && sourceNsById.get(String(sid)))
+      || (h.namespace ? String(h.namespace) : null)
+      || (h.ptr && String(h.ptr).includes(':') ? String(h.ptr).split(':', 1)[0] : 'log');
+    const ptr = h.ptr || (hydrated ? makePtr(realNs, hydrated.session, Number(hydrated.seq)) : null);
     if (!shouldKeepByHygiene(ptr, fullText || windowText, hygieneCtx)) continue;
     const key = (sid && ord !== null)
       ? ('w:' + sid + ':' + ord)
@@ -1221,11 +1390,12 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       surface: 'windows',
       ptr,
       echoSourceId: sid,
-      namespace: ptr && ptr.startsWith('v4log:') ? 'v4log' : 'log',
+      namespace: realNs,
       wordOrd: ord,
       windowOrd: h.windowOrd !== undefined && h.windowOrd !== null ? Number(h.windowOrd) : null,
       charStart,
       charEnd,
+      hitWindowText: safeWindowText,
       session: hydrated ? hydrated.session : (h.session || null),
       seq: hydrated ? Number(hydrated.seq) : (h.seq !== undefined ? Number(h.seq) : null),
       t: hydrated ? hydrated.t : (h.t || null),
@@ -1300,6 +1470,9 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     const negBonus = (intent.hasNegation && overlap.negationMatched) ? negBoost : 1.0;
     const effectiveScore = rawScore * typeBonus * negBonus * (isSup ? supersededPenalty : 1.0);
 
+    const promotedFromText = promotedFrom && rowById.has(Number(promotedFrom))
+      ? String(rowById.get(Number(promotedFrom)).text || '')
+      : '';
     return {
       key: 'mo:' + rowId,
       kind: 'mo_ledger',
@@ -1320,6 +1493,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       validUntil: supRec ? supRec.validUntil : null,
       supersedeReason: supRec ? supRec.reason : null,
       promotedFromSupersede: promotedFrom,
+      promotedFromText,
       overlap,
       ledgerScore: effectiveScore,
       rawLedgerScore: rawScore,
@@ -1409,7 +1583,17 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     return b.rowId - a.rowId;
   });
 
-  // 供跨表级联废止传播使用：返回每一条废止关系的旧/新《墨》行文本与时间边界
+  // 收集全部现行有效（未废止）《墨》的归一化 ref 锚点集合，供级联废止防株连共享原话
+  const activeMoRefs = new Set();
+  for (const r of rows) {
+    const rid = Number(r.row_id);
+    if (!supersededMap.has(rid) && r.ref) {
+      const normRef = normalizeAnchorPtr(r.ref);
+      if (normRef) activeMoRefs.add(normRef);
+    }
+  }
+
+  // 供跨表级联废止传播使用：返回每一条废止关系的旧/新《墨》行文本、锚点 ref 与时间边界
   const supersedeChains = [];
   for (const [oldId, supRec] of supersededMap.entries()) {
     const oldRow = rowById.get(oldId);
@@ -1419,6 +1603,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       supersedeChains.push({
         oldId,
         newId: finalNewId,
+        oldRef: normalizeAnchorPtr(oldRow.ref),
         oldText: String(oldRow.text || ''),
         newText: String(newRow.text || ''),
         validUntil: supRec.validUntil || null,
@@ -1430,10 +1615,18 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
 
   const cap = Math.max(20, Math.min(80, Number(opts.ledgerCandidateLimit) || (opts.limit * 4)));
   status.count = out.length;
-  return { items: out.slice(0, cap), status, supersededMap, supersedeChains, rowById, makeLedgerItem };
+  return { items: out.slice(0, cap), status, supersededMap, supersedeChains, activeMoRefs, rowById, makeLedgerItem };
 }
 
-// ── 跨表级联废止传播：识别并压制与旧《墨》同源的 echo_words 历史原文帧 ─────────
+function normalizeAnchorPtr(rawPtr) {
+  const s = String(rawPtr || '').trim();
+  if (!s) return null;
+  const m = /^(?:v4log|log):([^#]+)#(?:seq=)?(\d+)$/i.exec(s);
+  if (m) return `log:${m[1]}#${Number(m[2])}`;
+  return s.toLowerCase();
+}
+
+// ── 跨表级联废止传播（v3.2.0 重构：前置 query 相关性 + oldRow.ref 精确锚点优先 + 严收词面兜底 + 防多主题株连）─
 function extractDistinctiveTokens(text) {
   const s = String(text || '');
   const tokens = new Set();
@@ -1450,40 +1643,72 @@ function extractDistinctiveTokens(text) {
   return tokens;
 }
 
-function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem) {
+// 去掉新《墨》中“替代原 XXX / 废止原 XXX”之后的旧值尾部，避免旧值错误混入 shared 导致 oldOnly 为空
+function stripReplacedOldTail(text) {
+  return String(text || '').replace(/(?:替代原|取代原|废弃原|废止原|不再使用|淘汰原)[^，。；;\n]*/g, ' ');
+}
+
+function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem, activeMoRefs = new Set()) {
   if (!Array.isArray(supersedeChains) || supersedeChains.length === 0) return { cascadedWords: 0, promotedLedgers: 0 };
 
-  // 预计算每条废止链的「旧值独有词（oldOnly）」与「新值独有词（newOnly）」及共享主题词（shared）
-  const sigs = supersedeChains.map((ch) => {
+  // 1. 前置当前 query 相关性过滤：与当前问句无关的废止链绝不跨表扫描或插队
+  const relevantChains = [];
+  for (const ch of supersedeChains) {
+    const oldOv = evaluateTextOverlap(ch.oldText, intent, units);
+    const newOv = evaluateTextOverlap(ch.newText, intent, units);
+    const maxSym = Math.max(oldOv.exactSymbolCoverage, newOv.exactSymbolCoverage);
+    const maxLex = Math.max(oldOv.weightedLexicalCoverage, newOv.weightedLexicalCoverage);
+    if (maxSym <= 0 && maxLex < 0.16) continue;
+    relevantChains.push({ ...ch, oldOv, newOv });
+  }
+  if (relevantChains.length === 0) return { cascadedWords: 0, promotedLedgers: 0 };
+
+  // 2. 预计算每条相关废止链的 oldOnly / newOnly / shared 特征
+  const sigs = relevantChains.map((ch) => {
     const oldSet = extractDistinctiveTokens(ch.oldText);
-    const newSet = extractDistinctiveTokens(ch.newText);
+    const newSetClean = extractDistinctiveTokens(stripReplacedOldTail(ch.newText));
     const oldOnly = [];
     const newOnly = [];
     const shared = [];
     for (const t of oldSet) {
-      if (newSet.has(t)) shared.push(t);
+      if (newSetClean.has(t)) shared.push(t);
       else oldOnly.push(t);
     }
-    for (const t of newSet) {
+    for (const t of newSetClean) {
       if (!oldSet.has(t)) newOnly.push(t);
     }
-    return { ...ch, oldSet, newSet, oldOnly, newOnly, shared };
+    return { ...ch, oldSet, newSet: newSetClean, oldOnly, newOnly, shared };
   });
 
   const existingLedgerIds = new Set(ledgerItems.map((x) => x.rowId).filter((x) => x != null));
   let cascadedWords = 0;
   let promotedLedgers = 0;
 
+  const promoteNewLedger = (sig) => {
+    if (existingLedgerIds.has(sig.newId) || typeof makeLedgerItem !== 'function') return;
+    const newText = String(sig.newRow.text || '') + (sig.newRow.feel ? ' ' + String(sig.newRow.feel) : '');
+    const tOverlap = evaluateTextOverlap(newText, intent, units);
+    // 删除 1.6 暴力插队保底分：严格按真实重叠度 + 废止链关联相关性评分
+    const realRaw = (tOverlap.exactSymbolCoverage * 4.0) + (tOverlap.lexicalCoverage * 2.2);
+    const oldRaw = (sig.oldOv.exactSymbolCoverage * 4.0) + (sig.oldOv.lexicalCoverage * 2.2);
+    const rawScore = Math.max(realRaw, oldRaw * 0.92);
+    if (rawScore <= 0) return;
+    ledgerItems.unshift(makeLedgerItem(sig.newRow, tOverlap, rawScore, null, sig.oldId));
+    existingLedgerIds.add(sig.newId);
+    promotedLedgers += 1;
+  };
+
   const inspectWord = (item) => {
     if (!item || item.kind === 'mo_ledger') return;
     const txt = String(item.text || item.snippet || '');
     if (!txt) return;
+    const normItemPtr = normalizeAnchorPtr(item.ptr);
+    const isSharedActiveAnchor = Boolean(normItemPtr && activeMoRefs && activeMoRefs.has(normItemPtr));
     const itemMs = item.t ? Date.parse(item.t) : NaN;
     const wordHasNegVoice = SUPERSEDE_NEG_VOICE_RE.test(txt);
     const wordSet = extractDistinctiveTokens(txt);
-    for (const sig of sigs) {
-      if (sig.oldOnly.length === 0 || sig.shared.length === 0) continue;
 
+    for (const sig of sigs) {
       // 时间守卫：明显晚于废止生效时间（> 1 天）的新记录不是旧《墨》的同期历史原文帧
       const validUntilMs = sig.validUntil ? Date.parse(sig.validUntil) : NaN;
       if (Number.isFinite(itemMs) && Number.isFinite(validUntilMs) && itemMs > validUntilMs + 86_400_000) {
@@ -1495,10 +1720,30 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
         continue;
       }
 
+      // 路径 A：优先按 oldRow.ref 精确锚点压制（且不株连也是其他活跃《墨》锚点的共享原话）
+      const anchorExactMatch = Boolean(sig.oldRef && normItemPtr && sig.oldRef === normItemPtr);
+      if (anchorExactMatch) {
+        if (isSharedActiveAnchor) continue;
+        item.superseded = true;
+        item.supersededBy = sig.newId;
+        item.validUntil = sig.validUntil;
+        item.authority = 'echo_word_superseded';
+        item.cascadedFromMoId = sig.oldId;
+        item.cascadeMatchMode = 'anchor_ref';
+        cascadedWords += 1;
+        promoteNewLedger(sig);
+        break;
+      }
+
+      // 若该原话已是其他现行活跃《墨》的权威锚点，禁止词面兜底误株连
+      if (isSharedActiveAnchor) continue;
+
+      // 路径 B：无锚点词面兜底（严收阈值 + 多主题防株连守卫）
+      if (sig.oldOnly.length === 0 || sig.shared.length === 0) continue;
+
       let sharedHits = 0;
       for (const t of sig.shared) if (wordSet.has(t)) sharedHits += 1;
       const sharedRatio = sharedHits / sig.shared.length;
-      if (sharedRatio < 0.25) continue;
 
       let oldOnlyHits = 0;
       for (const t of sig.oldOnly) if (wordSet.has(t)) oldOnlyHits += 1;
@@ -1508,27 +1753,28 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
       for (const t of sig.newOnly) if (wordSet.has(t)) newOnlyHits += 1;
       const newOnlyRatio = sig.newOnly.length > 0 ? newOnlyHits / sig.newOnly.length : 0;
 
-      // 该原文句窗包含旧《墨》已废止的值/表述，且不包含新《墨》的新值 → 级联打标 superseded
-      if (oldOnlyHits >= 1 && oldOnlyRatio >= 0.20 && newOnlyRatio < 0.35) {
+      // 多主题长原话防株连守卫：长原话中与旧《墨》无关的独有 token 占比过高时视为多主题记录，拒绝整帧压制
+      const oldRelatedCount = sharedHits + oldOnlyHits;
+      const multiTopicSafe = txt.length <= 420 || (wordSet.size > 0 && (oldRelatedCount / wordSet.size) >= 0.30);
+
+      // 严收门槛：sharedHits >= 3 && sharedRatio >= 0.60 && oldOnlyHits >= 2 && oldOnlyRatio >= 0.50（当旧独有词本身只有 1 个极强值词如 0.75/旧文件名时，要求该词命中且 sharedHits >= 3 && sharedRatio >= 0.60）
+      const strictOldMatch = (oldOnlyHits >= 2 && oldOnlyRatio >= 0.50)
+        || (sig.oldOnly.length === 1 && oldOnlyHits === 1 && oldOnlyRatio === 1.0);
+      if (
+        sharedHits >= 3
+        && sharedRatio >= 0.60
+        && strictOldMatch
+        && newOnlyRatio < 0.25
+        && multiTopicSafe
+      ) {
         item.superseded = true;
         item.supersededBy = sig.newId;
         item.validUntil = sig.validUntil;
         item.authority = 'echo_word_superseded';
         item.cascadedFromMoId = sig.oldId;
+        item.cascadeMatchMode = 'lexical_strict';
         cascadedWords += 1;
-
-        // 自动把对应的最新《墨》拉进 ledger 候选，确保新结论置顶且不漏检
-        if (!existingLedgerIds.has(sig.newId) && typeof makeLedgerItem === 'function') {
-          const newText = String(sig.newRow.text || '') + (sig.newRow.feel ? ' ' + String(sig.newRow.feel) : '');
-          const tOverlap = evaluateTextOverlap(newText, intent, units);
-          const rawScore = Math.max(
-            (tOverlap.exactSymbolCoverage * 4.0) + (tOverlap.lexicalCoverage * 2.2),
-            1.6,
-          );
-          ledgerItems.unshift(makeLedgerItem(sig.newRow, tOverlap, rawScore, null, sig.oldId));
-          existingLedgerIds.add(sig.newId);
-          promotedLedgers += 1;
-        }
+        promoteNewLedger(sig);
         break;
       }
     }
@@ -1539,19 +1785,37 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
   return { cascadedWords, promotedLedgers };
 }
 
-// ── 路 4：轻量 2-Hop 实体桥接展开（Entity-Bridge 2-Hop，零外部模型 <3ms）─────────
+// ── 路 4：轻量 2-Hop 实体桥接展开（v3.2.0 治理：门控防空转 + 书名号/路径末两段 + DF>60 剔除 + bridgeWeight=0.22）
 const BRIDGE_ENTITY_RE = /\b(?:[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[a-z]+[A-Z][A-Za-z0-9]{2,}|[A-Z][A-Z0-9]{2,}(?:_[A-Z0-9]+)+|[A-Za-z0-9._-]+\.(?:mjs|js|ts|rs|py|json|sqlite|md))\b/g;
 
 function extractQuotedEntities(text) {
   const src = String(text || '');
   const out = [];
-  QUOTED_ENTITY_RE.lastIndex = 0;
-  let m;
-  while ((m = QUOTED_ENTITY_RE.exec(src)) !== null) {
-    const val = String(m[1] || '').trim();
-    if (val && !out.includes(val)) out.push(val);
+  for (const re of [QUOTED_ENTITY_RE, BOOK_TITLE_ENTITY_RE]) {
+    re.lastIndex = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const val = String(m[1] || '').trim();
+      if (val && !out.includes(val)) out.push(val);
+    }
   }
   return out;
+}
+
+function probeBridgeEntityDocFreq(db, entity, maxDf = 60) {
+  const built = buildSearchText(entity);
+  if (!built.tokens.length) return maxDf + 1;
+  const expr = built.tokens.length === 1
+    ? quoteFtsToken(built.tokens[0].t)
+    : '(' + built.tokens.map((x) => quoteFtsToken(x.t)).join(' AND ') + ')';
+  try {
+    const row = db.prepare(
+      'SELECT COUNT(*) AS n FROM (SELECT rowid FROM echo_words_fts WHERE echo_words_fts MATCH ? LIMIT ?)',
+    ).get(expr, maxDf + 1);
+    return Number(row && row.n) || 0;
+  } catch {
+    return 0;
+  }
 }
 
 function extractBridgeEntities(seedItems, query, quotedEntities = []) {
@@ -1567,39 +1831,70 @@ function extractBridgeEntities(seedItems, query, quotedEntities = []) {
   }
 
   const bridges = new Map();
+  const addBridge = (ent, seed, seedRank, seedLex, hasQuoted, entityKind = 'code') => {
+    const clean = String(ent || '').trim();
+    const low = clean.toLowerCase();
+    if (clean.length < 2 || qLow.includes(low) || EN_STOP_WORDS.has(low) || GENERIC_EN_TECH_TERMS.has(low)) return;
+    let rec = bridges.get(low);
+    if (!rec) {
+      rec = { entity: clean, entityKind, sources: [], sourceKeys: new Set() };
+      bridges.set(low, rec);
+    } else if (rec.entityKind === 'book' && entityKind !== 'book') {
+      rec.entityKind = entityKind;
+    }
+    if (!rec.sourceKeys.has(seed.key)) {
+      rec.sourceKeys.add(seed.key);
+      rec.sources.push({ key: seed.key, seedRank, seedLex, hasQuoted });
+    }
+  };
+
   for (const item of ordered) {
     const { seed, txt, hasQuoted, seedRank, seedLex } = item;
     if (!txt) continue;
+
+    // 1) 代码标识符 / 驼峰 / 大写常量 / 文件名（硬核跳板实体）
     BRIDGE_ENTITY_RE.lastIndex = 0;
     let m;
     while ((m = BRIDGE_ENTITY_RE.exec(txt)) !== null) {
-      const ent = String(m[0] || '').trim();
-      const low = ent.toLowerCase();
-      if (ent.length < 4 || qLow.includes(low) || EN_STOP_WORDS.has(low)) continue;
-      let rec = bridges.get(low);
-      if (!rec) {
-        rec = { entity: ent, sources: [], sourceKeys: new Set() };
-        bridges.set(low, rec);
-      }
-      if (!rec.sourceKeys.has(seed.key)) {
-        rec.sourceKeys.add(seed.key);
-        rec.sources.push({ key: seed.key, seedRank, seedLex, hasQuoted });
-      }
+      if (String(m[0]).length >= 4) addBridge(m[0], seed, seedRank, seedLex, hasQuoted, 'code');
+    }
+    // 2) 路径末两段（如 db/echo-reflex.mjs，硬核跳板实体）
+    PATH_TWO_SEG_RE.lastIndex = 0;
+    while ((m = PATH_TWO_SEG_RE.exec(txt)) !== null) {
+      if (m[1]) addBridge(m[1], seed, seedRank, seedLex, hasQuoted, 'path');
+    }
+    // 3) 书名号中文专名（《...》：弱叙事跳板，仅轻量补充绝不抢强语义 Top-1）
+    BOOK_TITLE_ENTITY_RE.lastIndex = 0;
+    while ((m = BOOK_TITLE_ENTITY_RE.exec(txt)) !== null) {
+      const val = String(m[1] || '').trim();
+      if (val.length >= 2 && val.length <= 20) addBridge(val, seed, seedRank, seedLex, hasQuoted, 'book');
     }
   }
-  return Array.from(bridges.values()).slice(0, 6);
+  return Array.from(bridges.values()).slice(0, 8);
 }
 
 function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, viewerCtx, hygieneCtx) {
-  const status = { available: false, degraded: false, count: 0, bridges: [], reason: null };
+  const status = { available: false, degraded: false, count: 0, bridges: [], skippedHighDf: [], reason: null };
   if (opts.enableBridgeTwoHop === false || !tableExists(db, 'echo_words') || !tableExists(db, 'echo_words_fts')) {
     return { items: [], status };
   }
   if (!Array.isArray(seedItems) || seedItems.length === 0) return { items: [], status };
 
-  // 若 1-hop Top-1 已经直接高覆盖回答了原问句（无需多跳），跳过桥接避免次生干扰
+  const quotedEntities = extractQuotedEntities(query);
+  const hasExplicitMultiHopCue = MULTIHOP_REL_RE.test(query);
   const top1Seed = seedItems[0];
-  if (top1Seed && (top1Seed.overlap?.lexicalCoverage || 0) >= 0.58) {
+  const top1WeightedLex = top1Seed?.overlap?.weightedLexicalCoverage ?? top1Seed?.overlap?.lexicalCoverage ?? 0;
+  const top1SymCov = top1Seed?.overlap?.exactSymbolCoverage ?? 0;
+  const isWeakOneHop = top1WeightedLex < 0.35 && top1SymCov < 0.50;
+
+  // 路 4 触发门控：仅在引号/书名号专名、显式多跳关系词或 1-hop 弱命中时触发（消灭 65% 空转）
+  if (quotedEntities.length === 0 && !hasExplicitMultiHopCue && !isWeakOneHop) {
+    status.reason = 'bridge_gate_not_needed';
+    return { items: [], status };
+  }
+
+  // 若 1-hop Top-1 已经直接高覆盖回答了原问句（无需多跳），跳过桥接避免次生干扰
+  if (top1Seed && (top1Seed.overlap?.lexicalCoverage || 0) >= 0.58 && quotedEntities.length === 0) {
     status.reason = 'top1_direct_sufficient';
     return { items: [], status };
   }
@@ -1608,7 +1903,6 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
   const validSeeds = seedItems.slice(0, 5).filter((s) => (s.overlap?.weightedLexicalCoverage || 0) >= 0.14);
   if (validSeeds.length === 0) return { items: [], status };
 
-  const quotedEntities = extractQuotedEntities(query);
   const seedInfoByKey = new Map();
   validSeeds.forEach((s, idx) => {
     const txt = String(s.text || s.snippet || '');
@@ -1616,11 +1910,29 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
       seedRank: idx + 1,
       seedLex: s.overlap?.weightedLexicalCoverage ?? s.overlap?.lexicalCoverage ?? 0,
       hasQuoted: quotedEntities.length > 0 && quotedEntities.some((qe) => txt.includes(qe)),
+      text: txt,
     });
   });
 
-  const bridges = extractBridgeEntities(validSeeds, query, quotedEntities);
-  if (bridges.length === 0) return { items: [], status };
+  const rawBridges = extractBridgeEntities(validSeeds, query, quotedEntities);
+  if (rawBridges.length === 0) return { items: [], status };
+
+  // FTS 文档频次 > 60 泛实体剔除（防止高频通用类名/文件名把 2-hop 变全库噪音广播）
+  const maxBridgeDf = Number.isFinite(Number(opts.maxBridgeDocFreq)) ? Number(opts.maxBridgeDocFreq) : 60;
+  const bridges = [];
+  for (const b of rawBridges) {
+    const df = probeBridgeEntityDocFreq(db, b.entity, maxBridgeDf);
+    if (df > maxBridgeDf) {
+      status.skippedHighDf.push(b.entity);
+      continue;
+    }
+    bridges.push(b);
+    if (bridges.length >= 6) break;
+  }
+  if (bridges.length === 0) {
+    status.reason = 'all_bridges_too_generic';
+    return { items: [], status };
+  }
 
   status.available = true;
   status.bridges = bridges.map((b) => b.entity);
@@ -1684,7 +1996,7 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
           });
           if (validSources.length > 0) {
             validSources.sort((a, c) => (a.hasQuoted === c.hasQuoted ? a.seedRank - c.seedRank : (a.hasQuoted ? -1 : 1)));
-            hitBridges.push({ entity: b.entity, bestSource: validSources[0] });
+            hitBridges.push({ entity: b.entity, entityKind: b.entityKind || 'code', bestSource: validSources[0] });
           }
         }
         if (hitBridges.length === 0) continue;
@@ -1715,6 +2027,9 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
           supersededBy: null,
           validUntil: null,
           bridgedVia: hitBridges.map((b) => b.entity),
+          bridgeHardEntity: hitBridges.some((b) => b.entityKind !== 'book'),
+          bridgedFromQuoted: Boolean(bestBridge.hasQuoted && !rowHasQuoted),
+          bridgeSeedText: (seedInfoByKey.get(bestBridge.key) && seedInfoByKey.get(bestBridge.key).text) || '',
           overlap,
           hopScore,
         });
@@ -1745,7 +2060,8 @@ export function fuseHybridCandidates({
   ledgerNormSlope = 0.45,
   exactSymbolBoost = 0.65,
   negationBoost = 1.25,
-  bridgeWeight = 0.55,
+  bridgeWeight = 0.22,
+  batchTemplateSignatures = null,
 }) {
   const map = new Map();
 
@@ -1771,6 +2087,9 @@ export function fuseHybridCandidates({
         entry.charEnd = item.charEnd;
         entry.windowOrd = item.windowOrd;
       }
+      if (item.hitWindowText && !entry.hitWindowText) {
+        entry.hitWindowText = item.hitWindowText;
+      }
       if (item.bm25 !== undefined && item.bm25 !== null && entry.bm25 == null) {
         entry.bm25 = item.bm25;
       }
@@ -1783,10 +2102,21 @@ export function fuseHybridCandidates({
       if (item.bridgedVia && !entry.bridgedVia) {
         entry.bridgedVia = item.bridgedVia;
       }
+      if (item.bridgedFromQuoted && !entry.bridgedFromQuoted) {
+        entry.bridgedFromQuoted = true;
+      }
+      if (item.bridgeHardEntity !== undefined && entry.bridgeHardEntity !== true) {
+        entry.bridgeHardEntity = Boolean(item.bridgeHardEntity);
+      }
+      if (item.bridgeSeedText && !entry.bridgeSeedText) {
+        entry.bridgeSeedText = item.bridgeSeedText;
+      }
       if (item.overlap) {
         entry.overlap = {
           exactSymbolCoverage: Math.max(entry.overlap?.exactSymbolCoverage || 0, item.overlap.exactSymbolCoverage || 0),
           matchedSymbols: Array.from(new Set([...(entry.overlap?.matchedSymbols || []), ...(item.overlap.matchedSymbols || [])])),
+          weakSymbolCoverage: Math.max(entry.overlap?.weakSymbolCoverage || 0, item.overlap.weakSymbolCoverage || 0),
+          matchedWeakSymbols: Array.from(new Set([...(entry.overlap?.matchedWeakSymbols || []), ...(item.overlap.matchedWeakSymbols || [])])),
           lexicalCoverage: Math.max(entry.overlap?.lexicalCoverage || 0, item.overlap.lexicalCoverage || 0),
           weightedLexicalCoverage: Math.max(entry.overlap?.weightedLexicalCoverage || 0, item.overlap.weightedLexicalCoverage || 0),
           onlyGenericHits: Boolean((entry.overlap?.onlyGenericHits ?? true) && (item.overlap.onlyGenericHits ?? true)),
@@ -1828,10 +2158,17 @@ export function fuseHybridCandidates({
       : lexCov;
     const symCov = entry.overlap ? Number(entry.overlap.exactSymbolCoverage || 0) : 0;
 
+    const isHardQuotedTwoHop = Boolean(
+      entry.ranks.bridge !== null
+      && entry.bridgedFromQuoted
+      && entry.bridgeHardEntity !== false
+      && (weightedLex >= 0.05 || lexCov >= 0.06),
+    );
+
     let rrf = 0;
     if (entry.ranks.fts !== null) {
-      // 相关性调制 RRF：压制纯靠 FTS OR 宽召回擦边进来的极低词面重叠噪声（桥接目标保留原 FTS 权重）
-      const ftsMod = (symCov > 0 || weightedLex >= 0.22 || entry.ranks.bridge !== null)
+      // 相关性调制 RRF：压制纯靠 FTS OR 宽召回擦边进来的极低词面重叠噪声（硬核 2-hop 闭合保留原 FTS 权重）
+      const ftsMod = (symCov > 0 || weightedLex >= 0.22 || isHardQuotedTwoHop)
         ? 1.0
         : (0.35 + 2.95 * Math.max(0, weightedLex));
       rrf += (weights.fts * ftsMod) / (k + entry.ranks.fts);
@@ -1844,8 +2181,18 @@ export function fuseHybridCandidates({
       rrf += (weights.vector * vecMod) / (k + entry.ranks.vector);
     }
     if (entry.ranks.bridge !== null) {
-      const bBoost = weightedLex >= 0.08 ? 1.25 : 0.90;
-      rrf += (bridgeWeight * bBoost) / (k + entry.ranks.bridge);
+      // bridge 仅对「硬核代码/路径实体从引号专名起跳」的真 2-hop 闭合赋予高提权；
+      // 弱叙事书名号跳板仅做轻量补充，严禁抢占强语义向量 Top-1。
+      if (isHardQuotedTwoHop) {
+        rrf += (bridgeWeight * 3.2) / (k + entry.ranks.bridge);
+      } else if (entry.ranks.fts === null) {
+        const bBoost = entry.bridgeHardEntity === false
+          ? (weightedLex >= 0.14 ? 0.75 : 0.45)
+          : (weightedLex >= 0.08 ? 1.15 : 0.75);
+        rrf += (bridgeWeight * bBoost) / (k + entry.ranks.bridge);
+      } else {
+        rrf += (bridgeWeight * 0.20) / (k + entry.ranks.bridge);
+      }
     }
     if (entry.ranks.ledger !== null) {
       let ledgerW = weights.ledger;
@@ -1864,14 +2211,19 @@ export function fuseHybridCandidates({
 
     let multiplier = 1.0;
 
-    // 1. 多路共振加权（仅赋予具备实质相关性支撑的候选，避免低重叠噪声双路挂名白嫖共振）
+    // 1. 多路共振加权：按独立证据源计数（fts 与弱 bridge 同属词面域，仅跨模态或硬核 2-hop 闭合触发双路共振）
+    const independentSources =
+      ((entry.ranks.fts !== null || entry.ranks.bridge !== null) ? 1 : 0)
+      + (entry.ranks.vector !== null ? 1 : 0)
+      + (entry.ranks.ledger !== null ? 1 : 0)
+      + ((isHardQuotedTwoHop && entry.ranks.fts !== null) ? 1 : 0);
     const hasSubstantialRelevance = symCov > 0
       || weightedLex >= 0.16
       || (entry.vectorScore !== null && entry.vectorScore >= 0.52)
       || entry.kind === 'mo_ledger'
       || Boolean(entry.bridgedVia && entry.bridgedVia.length > 0);
-    if (entry.channels.length >= 2 && hasSubstantialRelevance) {
-      multiplier *= entry.channels.length >= 3 ? 1.28 : 1.15;
+    if (independentSources >= 2 && hasSubstantialRelevance) {
+      multiplier *= independentSources >= 3 ? 1.28 : 1.15;
     }
 
     // 2. 精确符号加权 / 多符号全命中增强 / 缺失衰减（根治稠密向量专有名词失明）
@@ -1885,6 +2237,18 @@ export function fuseHybridCandidates({
       } else if (!entry.promotedFromSupersede) {
         multiplier *= 0.60;
       }
+    }
+    // 弱符号（如端口号）仅在已有强符号或实质语义命中时做区分加权（同错误码不同端口），绝不单独免检
+    const weakSymCov = entry.overlap ? Number(entry.overlap.weakSymbolCoverage || 0) : 0;
+    if ((intent.weakSymbols || []).length > 0 && (symCov > 0 || weightedLex >= 0.16)) {
+      multiplier *= weakSymCov > 0 ? (1 + 0.45 * weakSymCov) : 0.72;
+    }
+
+    // 2b. Layer 0 批量子智能体模板降权（seq <= 25 前 65 字跨 >= 3 会话碰撞 -> ×0.55，零删除）
+    let batchTemplateDemoted = false;
+    if (batchTemplateSignatures && batchTemplateSignatures.size > 0 && isBatchTemplateItem(entry, batchTemplateSignatures)) {
+      multiplier *= 0.55;
+      batchTemplateDemoted = true;
     }
 
     // 3. 否定/约束词对齐加权（严禁不带否定约束的 bridge 二跳文档插队到真实红线前面）
@@ -1922,6 +2286,7 @@ export function fuseHybridCandidates({
       ...entry,
       rrfScore: Number(rrf.toFixed(6)),
       score: Number(score.toFixed(6)),
+      batchTemplateDemoted,
       reranked: false,
       rerankScore: null,
     });
@@ -2034,10 +2399,36 @@ export function evaluateCragGate({
     confidence = Math.max(confidence + 0.22, 0.52);
   } else if (top1.kind === 'mo_ledger' && (lexicalCoverage >= 0.35 || exactSymbolCoverage >= 0.5)) {
     confidence += 0.12;
-  } else if (top1BridgeHit) {
-    confidence = Math.max(confidence + 0.18, 0.45);
+  } else if (top1BridgeHit && (weightedLexicalCoverage >= 0.12 || lexicalCoverage >= 0.16)) {
+    // v3.2.0：取消 top1BridgeHit 无条件 0.45 托底，仅在 2-hop 命中具备实质属性词重合时温和加分
+    confidence = Math.min(1, confidence + 0.16);
   }
   confidence = Number(Math.max(0, Math.min(1, confidence)).toFixed(4));
+
+  // v3.2.0 CRAG OOV 专词覆盖率硬锁计算
+  const domainTerms = extractQueryDomainTerms(query, intent);
+  let top3DomainBestCov = 1;
+  let top3DomainMinMissing = 0;
+  if (domainTerms.length >= 2) {
+    top3DomainBestCov = 0;
+    top3DomainMinMissing = domainTerms.length;
+    for (const cand of candidates.slice(0, 3)) {
+      if (!cand) continue;
+      // 对于合法 2-hop 桥接候选或废止晋升新《墨》，将其关联 1-hop 种子/旧《墨》正文联合评估领域词覆盖
+      const combined = String(cand.text || cand.snippet || '')
+        + (cand.bridgedVia && cand.bridgeSeedText ? (' ' + String(cand.bridgeSeedText)) : '')
+        + (cand.promotedFromText ? (' ' + String(cand.promotedFromText)) : '');
+      const low = combined.toLowerCase();
+      let matched = 0;
+      for (const dt of domainTerms) {
+        if (matchesDomainTerm(dt, low)) matched += 1;
+      }
+      const cov = matched / domainTerms.length;
+      const missing = domainTerms.length - matched;
+      if (cov > top3DomainBestCov) top3DomainBestCov = cov;
+      if (missing < top3DomainMinMissing) top3DomainMinMissing = missing;
+    }
+  }
 
   const signals = {
     top1Score: top1.score,
@@ -2046,6 +2437,9 @@ export function evaluateCragGate({
     weightedLexicalCoverage: Number(weightedLexicalCoverage.toFixed(4)),
     onlyGenericHits,
     exactSymbolCoverage: Number(exactSymbolCoverage.toFixed(4)),
+    domainTermCount: domainTerms.length,
+    top3DomainCoverage: Number(top3DomainBestCov.toFixed(4)),
+    top3DomainMissing: top3DomainMinMissing,
     vectorCosine: vectorCosine !== null ? Number(vectorCosine.toFixed(4)) : null,
     rerankScore: rerankScore !== null ? Number(rerankScore.toFixed(4)) : null,
     margin: Number(margin.toFixed(4)),
@@ -2053,6 +2447,37 @@ export function evaluateCragGate({
     top1Superseded,
     top1BridgeHit,
   };
+
+  // 0. CRAG OOV 专词覆盖率硬锁：domainTerms >= 2 && Top3覆盖率 < 35% && 缺失 >= 2 -> 强制 ABSTAIN
+  //    豁免条件：
+  //    - 精排高分（rerankScore >= 0.85）；
+  //    - 强符号完整命中（exactSymbolCoverage >= 0.99）；
+  //    - 已验证的引号专名桥接；
+  //    - 强语义向量支撑且原文确实命中至少 1 项领域专词（vectorCosine >= 0.50 && top3DomainBestCov > 0）：
+  //      避免复合证伪/同义改写长句在向量已精准锁定目标文档时被词面硬锁误删全部证据（保留交给下游或精排判真伪）。
+  const rerankOovExempt = rerankScore !== null && rerankScore >= 0.85;
+  const fullStrongSymbolHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.99;
+  const verifiedQuotedBridge = Boolean(top1.bridgedFromQuoted && (weightedLexicalCoverage >= 0.05 || lexicalCoverage >= 0.06));
+  const strongVectorPartialDomainExempt = vectorCosine !== null && vectorCosine >= 0.50 && top3DomainBestCov > 0;
+  if (
+    domainTerms.length >= 2
+    && top3DomainBestCov < 0.35
+    && top3DomainMinMissing >= 2
+    && !rerankOovExempt
+    && !fullStrongSymbolHit
+    && !verifiedQuotedBridge
+    && !strongVectorPartialDomainExempt
+  ) {
+    return {
+      verdict: 'abstain',
+      confidence: Math.min(confidence, 0.22),
+      abstained: true,
+      abstainReason: `CRAG OOV 专词覆盖率硬锁触发：查询含 ${domainTerms.length} 个领域专词，Top-3 覆盖率 ${(top3DomainBestCov * 100).toFixed(1)}% (<35%) 且缺失 ${top3DomainMinMissing} 项，已强制弃权`,
+      needsVerification: false,
+      verificationHint: null,
+      signals,
+    };
+  }
 
   // 1. 判定 abstain（宁缺毋滥，阻断低重叠/全泛词噪音强推；同时检查 Top-3 防止单条噪声占住 Top-1 导致误弃权）
   const hasStrongTop3Support = candidates.slice(1, 3).some((c) => {
@@ -2064,6 +2489,7 @@ export function evaluateCragGate({
     if (c.overlap && c.overlap.onlyGenericHits) return false;
     if (c.kind === 'mo_ledger' && (c.promotedFromSupersede || cLex >= 0.26 || cSym >= 0.5)) return true;
     if (intent.hasExactSymbols && cSym >= 0.5 && cLex >= 0.25) return true;
+    if (c.vectorScore !== null && c.vectorScore !== undefined && Number(c.vectorScore) >= 0.52 && (cLex >= 0.12 || Number(c.vectorScore) >= 0.60)) return true;
     return false;
   });
 
@@ -2173,15 +2599,60 @@ export function evaluateCragGate({
   };
 }
 
+// ── 30ms 强符号高置信快轨（Step 2.3）─────────────────────────────────────────
+/**
+ * 判定当前检索是否可直接跳过重型 ONNX Cross-Encoder 精排 30ms 直出：
+ *   - 含强符号（strongSymbols > 0）
+ *   - 非否定（!hasNegation）且非演化/时态（!hasTemporal）
+ *   - Top-1 未废止且完整命中全部强符号（exactSymbolCoverage >= 0.99）
+ *   - 具备强向量（vectorScore >= 0.72）或双路高分差（multiChannelHits >= 2 && margin >= 0.25）
+ */
+export function canFastTrackSkipRerank(intent, candidates = []) {
+  if (!intent || !Array.isArray(candidates) || candidates.length === 0) {
+    return { skip: false, reason: 'no_candidates' };
+  }
+  const strongSyms = intent.strongSymbols || intent.exactSymbols || [];
+  if (strongSyms.length === 0) return { skip: false, reason: 'no_strong_symbols' };
+  if (intent.hasNegation) return { skip: false, reason: 'has_negation' };
+  if (intent.hasTemporal) return { skip: false, reason: 'has_temporal' };
+
+  const top1 = candidates[0];
+  if (!top1 || top1.superseded) return { skip: false, reason: 'top1_superseded' };
+  const symCov = Number(top1.overlap?.exactSymbolCoverage || 0);
+  if (symCov < 0.99) return { skip: false, reason: 'incomplete_symbol_coverage' };
+
+  const vecScore = top1.vectorScore !== null && top1.vectorScore !== undefined ? Number(top1.vectorScore) : null;
+  const multiCh = Array.isArray(top1.channels) ? top1.channels.length : 1;
+  const top2 = candidates.length > 1 ? candidates[1] : null;
+  const margin = top2 && top1.score > 0 ? Math.max(0, (top1.score - top2.score) / top1.score) : 1;
+
+  if ((vecScore !== null && vecScore >= 0.72) || (multiCh >= 2 && margin >= 0.25)) {
+    return {
+      skip: true,
+      reason: (vecScore !== null && vecScore >= 0.72) ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track',
+    };
+  }
+  return { skip: false, reason: 'confidence_needs_rerank' };
+}
+
 // ── P1 Cross-Encoder 精排插件槽 ──────────────────────────────────────────────
 async function applyOptionalReranker(query, candidates, rerankerFn, options = {}) {
-  const meta = { enabled: false, applied: false, degraded: false, topN: 0, error: null };
+  const meta = { enabled: false, applied: false, degraded: false, fastTracked: false, skipReason: null, topN: 0, error: null };
   if (typeof rerankerFn !== 'function' || candidates.length === 0) {
     return { candidates, meta };
   }
 
   meta.enabled = true;
-  const topN = Math.max(1, Math.min(candidates.length, Number(options.rerankTopN) || 30));
+  if (options.forceRerank !== true && options.intent) {
+    const ft = canFastTrackSkipRerank(options.intent, candidates);
+    if (ft.skip) {
+      meta.fastTracked = true;
+      meta.skipReason = ft.reason;
+      return { candidates, meta };
+    }
+  }
+
+  const topN = Math.max(1, Math.min(candidates.length, Number(options.rerankTopN) || 14));
   meta.topN = topN;
   const head = candidates.slice(0, topN);
   const tail = candidates.slice(topN);
@@ -2195,6 +2666,11 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
       key: c.key,
       ptr: c.ptr,
       kind: c.kind,
+      ledgerType: c.ledgerType || null,
+      t: c.t || null,
+      charStart: c.charStart !== undefined ? c.charStart : null,
+      charEnd: c.charEnd !== undefined ? c.charEnd : null,
+      hitWindowText: c.hitWindowText || null,
       text: c.text || c.snippet || '',
       snippet: c.snippet || '',
       rrfScore: c.rrfScore,
@@ -2342,10 +2818,57 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     seenExcludedPtrs: new Set(),
   };
 
-  // 2. 三路独立召回 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
+  // 2. 三路独立召回 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
   const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
   const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
   const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
+
+  // Layer 0 强符号兜底回溯：当查询含强符号且对话主召回稀缺时，从 tool_symbol_index 回溯同会话后 12 帧对话
+  let toolSymbolFollowups = 0;
+  if (intent.hasExactSymbols && (ftsRes.items.length + vecRes.items.length) < 2) {
+    const followups = lookupToolSymbolFollowupDialogue(db, intent.strongSymbols || intent.exactSymbols, {
+      echoSourceId: opts.echoSourceId || null,
+      windowFrames: 12,
+      limit: 6,
+    });
+    const seenFtsKeys = new Set(ftsRes.items.map((x) => x.key));
+    for (const fu of followups) {
+      if (seenFtsKeys.has(fu.key) || !shouldKeepByHygiene(fu.ptr, fu.text, hygieneCtx)) continue;
+      seenFtsKeys.add(fu.key);
+      const safeText = viewerCtx.nonOwner ? redactForViewer(fu.text, viewerCtx.viewer) : fu.text;
+      // 将工具关联强符号拼入重叠校验上下文（但交付原文仍是真实对话帧）
+      const overlap = evaluateTextOverlap(safeText + ' ' + fu.viaToolSymbol, intent, units);
+      ftsRes.items.push({
+        key: fu.key,
+        kind: 'echo_word',
+        surface: 'tool_symbol_followup',
+        ptr: fu.ptr,
+        echoSourceId: fu.echoSourceId,
+        namespace: fu.namespace,
+        wordOrd: fu.wordOrd,
+        session: fu.session,
+        seq: fu.seq,
+        t: fu.t,
+        role: fu.role,
+        text: safeText,
+        snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
+        authority: 'echo_tool_followup',
+        superseded: false,
+        supersededBy: null,
+        validUntil: null,
+        viaToolPtr: fu.viaToolPtr,
+        viaToolSymbol: fu.viaToolSymbol,
+        bm25: -1,
+        overlap,
+        channelScore: (overlap.exactSymbolCoverage * 3.2) + (overlap.lexicalCoverage * 1.6),
+      });
+      toolSymbolFollowups += 1;
+    }
+    if (toolSymbolFollowups > 0) {
+      ftsRes.status.available = true;
+      ftsRes.status.count = ftsRes.items.length;
+    }
+  }
 
   const cascadeStats = applyCascadingSupersede(
     ftsRes.items,
@@ -2355,6 +2878,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     intent,
     units,
     ledgerRes.makeLedgerItem,
+    ledgerRes.activeMoRefs,
   );
   if (cascadeStats.promotedLedgers > 0) {
     ledgerRes.status.count = ledgerRes.items.length;
@@ -2371,8 +2895,12 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
   const effectiveWeights = normalizeWeightsForChannels(intent.weights, activeFlags);
 
   const effBridgeWeight = (intent.intent === 'ledger_temporal' || intent.hasTemporal)
-    ? Math.min(0.18, Number.isFinite(Number(genome?.bridgeWeight)) ? Number(genome.bridgeWeight) : 0.18)
-    : (Number.isFinite(Number(genome?.bridgeWeight)) ? Number(genome.bridgeWeight) : 0.55);
+    ? Math.min(0.15, Number.isFinite(Number(genome?.bridgeWeight)) ? Number(genome.bridgeWeight) : 0.15)
+    : (Number.isFinite(Number(genome?.bridgeWeight)) ? Math.min(0.35, Number(genome.bridgeWeight)) : 0.22);
+
+  const batchTemplateSignatures = opts.disableBatchTemplateDemote === true
+    ? new Set()
+    : loadBatchTemplateSignatures(db, { echoSourceId: opts.echoSourceId || null });
 
   // 3. 四路动态权重 RRF 融合（k = effRrfK）
   const rawFusedCandidates = fuseHybridCandidates({
@@ -2390,6 +2918,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     exactSymbolBoost: Number.isFinite(Number(genome?.exactSymbolBoost)) ? Number(genome.exactSymbolBoost) : 0.65,
     negationBoost: effNegationBoost,
     bridgeWeight: effBridgeWeight,
+    batchTemplateSignatures,
   });
 
   // 3b. 融合后对全渠道候选补扫内联负路由条件（保证含内联 "不适用于:" 的对话/级联晋升条目也严格遵守条件级负路由）
@@ -2399,8 +2928,8 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     return !checkNegativeConditionForCandidate(ptr, moId, String(item.text || item.snippet || ''), q, conditionCtx);
   });
 
-  // 4. 可选 P1 Cross-Encoder 精排插件槽
-  const rerankOut = await applyOptionalReranker(q, fusedCandidates, opts.rerankerFn, opts);
+  // 4. 可选 P1 Cross-Encoder 精排插件槽（含 30ms 强符号高置信快轨）
+  const rerankOut = await applyOptionalReranker(q, fusedCandidates, opts.rerankerFn, { ...opts, intent });
   const rankedCandidates = rerankOut.candidates;
 
   // 5. CRAG 三态自纠偏门控
@@ -2455,12 +2984,17 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     windowOrd: item.windowOrd !== undefined ? item.windowOrd : null,
     charStart: item.charStart !== undefined ? item.charStart : null,
     charEnd: item.charEnd !== undefined ? item.charEnd : null,
+    ...(item.hitWindowText ? { hitWindowText: item.hitWindowText } : {}),
+    ...(item.batchTemplateDemoted ? { batchTemplateDemoted: true } : {}),
+    ...(item.viaToolPtr ? { viaToolPtr: item.viaToolPtr, viaToolSymbol: item.viaToolSymbol } : {}),
     rowId: item.rowId !== undefined ? item.rowId : null,
     ledgerType: item.ledgerType || null,
     ref: item.ref || null,
     snippet: item.snippet || '',
     exactSymbolsMatched: item.overlap ? item.overlap.matchedSymbols : [],
     lexicalCoverage: item.overlap ? Number(item.overlap.lexicalCoverage.toFixed(4)) : 0,
+    weightedLexicalCoverage: item.overlap ? Number((item.overlap.weightedLexicalCoverage ?? item.overlap.lexicalCoverage ?? 0).toFixed(4)) : 0,
+    onlyGenericHits: Boolean(item.overlap && item.overlap.onlyGenericHits),
   });
 
   const finalResults = crag.abstained

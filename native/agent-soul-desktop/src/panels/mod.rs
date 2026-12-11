@@ -258,6 +258,17 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "紧急安全护栏",
     "打开 Web 完整工坊",
     "主动意图插件未启用或暂未就绪",
+    "一键冷启动初始化",
+    "桌面传感器",
+    "情绪气质预设",
+    "均衡",
+    "活泼",
+    "温柔",
+    "傲娇",
+    "沉稳",
+    "近期对话情绪演化轨",
+    "主动意图规则列表",
+    "确认删除",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,13 +502,49 @@ pub struct EmotionPoolRow {
     pub candidates: Vec<EmotionPoolCandidate>,
 }
 
+/// 主动意图规则行（映射 `/api/p/always-on-intent/status` 的顶层 `rules[]`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlwaysOnRuleRow {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    pub enabled: bool,
+    pub pinned: bool,
+    pub priority: i32,
+    pub outreach: String,
+    pub tone_preset: String,
+}
+
+/// 真实对话/校准驱动的情绪演化轨迹节点（映射 `emotion.emotionTimeline[]`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EmotionTimelinePoint {
+    pub at_ms: u64,
+    pub at: String,
+    pub session_id: String,
+    pub emotion: String,
+    pub emotion_zh: String,
+    pub cluster: String,
+    pub mood_valence: f32,
+    pub mood_arousal: f32,
+    pub intensity: f32,
+    pub source: String,
+    pub reason: String,
+}
+
 /// 主动意图与情绪池原生工作台操作指令（交由主应用异步调用 `/api/p/always-on-intent/*`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlwaysOnIntentAction {
     Refresh,
+    InitProfile { preset: String },
+    ToggleSensor(bool),
     ToggleEmotion(bool),
+    SetEmotionPreset(String),
     RunCalibrate,
+    #[allow(dead_code)]
     TriggerDesktopSample,
+    ProbeDesktopNow,
+    ToggleRule { id: String, enabled: bool },
+    DeleteRule(String),
     ToggleRuleLock { rule_id: String, locked: bool },
     ResetRulePool(String),
 }
@@ -508,12 +555,21 @@ pub struct AlwaysOnIntentState {
     pub loaded: bool,
     pub busy: bool,
     pub enabled: bool,
+    pub initialized: bool,
+    pub auto_bootstrapped: bool,
+    pub sensor_enabled: bool,
     pub emotion_enabled: bool,
     pub dominant_emotion: String,
     pub mood_valence: f32,
     pub mood_arousal: f32,
+    pub mood_intensity: f32,
+    pub live_last_source: Option<String>,
+    pub live_last_reason: Option<String>,
+    pub live_last_updated_ms: Option<u64>,
     pub sensor_summary: String,
     pub rules_count: usize,
+    pub rules: Vec<AlwaysOnRuleRow>,
+    pub emotion_timeline: Vec<EmotionTimelinePoint>,
     pub emotion_pools: Vec<EmotionPoolRow>,
     pub calibration_busy: bool,
     pub last_calibrated_at: Option<String>,
@@ -521,6 +577,8 @@ pub struct AlwaysOnIntentState {
     pub raw_status_json: Option<Value>,
     // 扩展展示与离线降级态
     pub preset_label: String,
+    pub init_preset_choice: String,
+    pub confirm_delete_rule_id: Option<String>,
     pub recent_emotions: Vec<String>,
     pub plugin_offline: bool,
     pub offline_reason: Option<String>,
@@ -533,18 +591,29 @@ impl Default for AlwaysOnIntentState {
             loaded: false,
             busy: false,
             enabled: false,
+            initialized: false,
+            auto_bootstrapped: false,
+            sensor_enabled: false,
             emotion_enabled: false,
             dominant_emotion: "neutral".to_string(),
             mood_valence: 0.0,
             mood_arousal: 0.15,
+            mood_intensity: 0.35,
+            live_last_source: None,
+            live_last_reason: None,
+            live_last_updated_ms: None,
             sensor_summary: "未采样".to_string(),
             rules_count: 0,
+            rules: Vec::new(),
+            emotion_timeline: Vec::new(),
             emotion_pools: Vec::new(),
             calibration_busy: false,
             last_calibrated_at: None,
             notice: None,
             raw_status_json: None,
             preset_label: "balanced".to_string(),
+            init_preset_choice: "companion_balanced".to_string(),
+            confirm_delete_rule_id: None,
             recent_emotions: Vec::new(),
             plugin_offline: false,
             offline_reason: None,
@@ -605,18 +674,94 @@ impl AlwaysOnIntentState {
         self.plugin_offline = false;
         self.offline_reason = None;
 
-        if let Some(settings) = val.get("settings").and_then(Value::as_object) {
-            let initialized = settings
-                .get("initialized")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let sensor_on = settings
-                .get("sensorEnabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            self.enabled = initialized || sensor_on;
-        } else {
-            self.enabled = true;
+        let top_initialized = val.get("initialized").and_then(Value::as_bool);
+        let top_auto_boot = val.get("autoBootstrapped").and_then(Value::as_bool);
+        let top_sensor = val.get("sensorEnabled").and_then(Value::as_bool);
+        let settings = val.get("settings").and_then(Value::as_object);
+
+        self.initialized = top_initialized
+            .or_else(|| settings.and_then(|s| s.get("initialized").and_then(Value::as_bool)))
+            .unwrap_or(false);
+        self.auto_bootstrapped = top_auto_boot
+            .or_else(|| settings.and_then(|s| s.get("autoBootstrapped").and_then(Value::as_bool)))
+            .unwrap_or(false);
+        self.sensor_enabled = top_sensor
+            .or_else(|| settings.and_then(|s| s.get("sensorEnabled").and_then(Value::as_bool)))
+            .or_else(|| {
+                val.get("desktop")
+                    .and_then(|d| d.get("paused"))
+                    .and_then(Value::as_bool)
+                    .map(|paused| !paused)
+            })
+            .unwrap_or(false);
+        self.enabled = self.initialized || self.sensor_enabled;
+
+        // 解析顶层 rules[]（兼容旧版 rulebook.rules[] 兜底）
+        let raw_rules = val
+            .get("rules")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                val.get("rulebook")
+                    .and_then(|rb| rb.get("rules"))
+                    .and_then(Value::as_array)
+            });
+        if let Some(arr) = raw_rules {
+            let mut parsed_rules = Vec::with_capacity(arr.len());
+            for r in arr {
+                let id = r
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let title = r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                let domain = r
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mixed")
+                    .to_string();
+                let enabled = r.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let pinned = r.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let priority = r.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let outreach = r
+                    .get("outreach")
+                    .or_else(|| r.get("then").and_then(|t| t.get("outreach")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OUT_AMBIENT")
+                    .to_string();
+                let tone_preset = r
+                    .get("tonePreset")
+                    .or_else(|| r.get("then").and_then(|t| t.get("tonePreset")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("gentle_short")
+                    .to_string();
+                parsed_rules.push(AlwaysOnRuleRow {
+                    id,
+                    title,
+                    domain,
+                    enabled,
+                    pinned,
+                    priority,
+                    outreach,
+                    tone_preset,
+                });
+            }
+            parsed_rules.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            self.rules = parsed_rules;
         }
 
         // 统计活跃规则数
@@ -626,15 +771,8 @@ impl AlwaysOnIntentState {
             .and_then(Value::as_u64)
         {
             self.rules_count = cnt as usize;
-        } else if let Some(arr) = val
-            .get("rulebook")
-            .and_then(|rb| rb.get("rules"))
-            .and_then(Value::as_array)
-        {
-            self.rules_count = arr
-                .iter()
-                .filter(|r| r.get("enabled").and_then(Value::as_bool).unwrap_or(true))
-                .count();
+        } else if !self.rules.is_empty() {
+            self.rules_count = self.rules.iter().filter(|r| r.enabled).count();
         }
 
         // 解析桌面传感器摘要
@@ -817,15 +955,104 @@ impl AlwaysOnIntentState {
             self.emotion_pools = rows;
         }
 
-        // 推算当前主导情绪与效价/唤醒度（valence / arousal）
+        // 解析真实对话驱动的 liveState 与 emotionTimeline[]
+        let live_state = em.get("liveState").and_then(Value::as_object);
+        if let Some(ls) = live_state {
+            self.live_last_source = ls
+                .get("lastSource")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            self.live_last_reason = ls
+                .get("lastReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            self.live_last_updated_ms = ls.get("lastUpdatedAtMs").and_then(Value::as_u64);
+        }
+
+        if let Some(tl) = em.get("emotionTimeline").and_then(Value::as_array) {
+            let mut points = Vec::with_capacity(tl.len());
+            for item in tl {
+                let code = item
+                    .get("emotion")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "neutral".to_string());
+                let zh = item
+                    .get("emotionZh")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| emotion_code_label_zh(&code).to_string());
+                let (def_v, def_a) = emotion_code_va(&code);
+                let mood_valence = item
+                    .get("moodValence")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(-1.0, 1.0))
+                    .unwrap_or(def_v);
+                let mood_arousal = item
+                    .get("moodArousal")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(-1.0, 1.0))
+                    .unwrap_or(def_a);
+                let intensity = item
+                    .get("intensity")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.5);
+                points.push(EmotionTimelinePoint {
+                    at_ms: item.get("atMs").and_then(Value::as_u64).unwrap_or(0),
+                    at: item
+                        .get("at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    session_id: item
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    emotion: code,
+                    emotion_zh: zh,
+                    cluster: item
+                        .get("cluster")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    mood_valence,
+                    mood_arousal,
+                    intensity,
+                    source: item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason: item
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+            self.emotion_timeline = points;
+        }
+
+        // 优先直接使用后端实时情绪状态（dominantEmotion / liveState），仅缺失时回退静态兜底表
         let explicit_dom = em
             .get("dominantEmotion")
             .or_else(|| em.get("dominant_emotion"))
+            .or_else(|| live_state.and_then(|ls| ls.get("dominantEmotion")))
             .and_then(Value::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
         let picked = explicit_dom
+            .or_else(|| self.emotion_timeline.last().map(|p| p.emotion.clone()))
             .or_else(|| self.recent_emotions.last().cloned())
             .or_else(|| {
                 em.get("profile")
@@ -847,15 +1074,23 @@ impl AlwaysOnIntentState {
         self.mood_valence = em
             .get("moodValence")
             .or_else(|| em.get("mood_valence"))
+            .or_else(|| live_state.and_then(|ls| ls.get("moodValence")))
             .and_then(Value::as_f64)
             .map(|x| (x as f32).clamp(-1.0, 1.0))
             .unwrap_or(default_v);
         self.mood_arousal = em
             .get("moodArousal")
             .or_else(|| em.get("mood_arousal"))
+            .or_else(|| live_state.and_then(|ls| ls.get("moodArousal")))
             .and_then(Value::as_f64)
             .map(|x| (x as f32).clamp(-1.0, 1.0))
             .unwrap_or(default_a);
+        self.mood_intensity = em
+            .get("intensity")
+            .or_else(|| live_state.and_then(|ls| ls.get("intensity")))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.35);
     }
 }
 

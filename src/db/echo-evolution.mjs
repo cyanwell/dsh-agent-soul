@@ -1296,6 +1296,8 @@ export function rollbackGenome(dataDir, options = {}) {
  */
 export async function runEvolutionCycle({
   evaluateGenomeFn,
+  evaluateHoldoutFn = null,
+  maxHoldoutDrop = 0.05,
   baselineGenome = null,
   generations = 8,
   populationSize = 8,
@@ -1429,11 +1431,44 @@ export async function runEvolutionCycle({
     population = nextPop;
   }
 
-  // 4. 闸门 1：客观分严格提升 + 零硬回退违规
+  // 4. 闸门 1：Dev/客观分严格提升 + 零硬回退违规
   const champion = bestSafeChampion;
   const objectiveDelta = round4(champion.objectiveScore - baseline.objectiveScore);
   const regressionCheck = checkHardRegression(baseline.metrics, champion.metrics, regressionPolicy);
   const objectiveGatePassed = regressionCheck.passed && objectiveDelta >= requiredGain - 1e-9;
+
+  // 4b. 闸门 1b（v3.2.0 双榜验收门禁）：若注入 evaluateHoldoutFn，仅 Dev 涨且 Holdout 不跌才放行
+  let holdoutGate = {
+    enabled: false,
+    passed: true,
+    baselineScore: null,
+    championScore: null,
+    delta: 0,
+    regressionCheck: null,
+  };
+  if (typeof evaluateHoldoutFn === 'function') {
+    holdoutGate.enabled = true;
+    if (!objectiveGatePassed) {
+      holdoutGate.passed = false;
+      holdoutGate.skippedReason = 'objective_gate_failed';
+    } else {
+      const baseHoldRaw = await evaluateHoldoutFn(baseline.genome);
+      const champHoldRaw = await evaluateHoldoutFn(champion.genome);
+      const baseHoldFit = computeObjectiveFitness(baseHoldRaw);
+      const champHoldFit = computeObjectiveFitness(champHoldRaw);
+      const holdDelta = round4(champHoldFit.score - baseHoldFit.score);
+      const holdReg = checkHardRegression(baseHoldFit.rawMetrics, champHoldFit.rawMetrics, regressionPolicy);
+      const holdDropCap = Number.isFinite(Number(maxHoldoutDrop)) ? Math.max(0, Number(maxHoldoutDrop)) : 0.05;
+      holdoutGate = {
+        enabled: true,
+        passed: holdReg.passed && holdDelta >= -holdDropCap - 1e-9,
+        baselineScore: baseHoldFit.score,
+        championScore: champHoldFit.score,
+        delta: holdDelta,
+        regressionCheck: holdReg,
+      };
+    }
+  }
 
   // 5. 闸门 2：可选 LLM 判官 A/B 双序置换盲评
   let llmJudgeResult = {
@@ -1444,14 +1479,14 @@ export async function runEvolutionCycle({
   };
 
   if (typeof llmJudgeFn === 'function') {
-    // 仅当客观闸门已通过或调用方要求强制评估时运行 LLM 判官，节省 token 预算
-    if (!objectiveGatePassed) {
+    // 仅当客观闸门与 Holdout 双榜闸门均通过时运行 LLM 判官，节省 token 预算
+    if (!objectiveGatePassed || !holdoutGate.passed) {
       llmJudgeResult = {
         enabled: true,
         evaluatedCases: 0,
         passed: false,
-        skippedReason: 'objective_gate_failed',
-        summary: 'Skipped LLM judge because objective gate did not pass',
+        skippedReason: !objectiveGatePassed ? 'objective_gate_failed' : 'holdout_gate_failed',
+        summary: 'Skipped LLM judge because objective/holdout gate did not pass',
       };
     } else {
       let judgeCases = Array.isArray(llmJudgeCases) ? llmJudgeCases : null;
@@ -1474,13 +1509,15 @@ export async function runEvolutionCycle({
     }
   }
 
-  // 6. 双闸门晋级决策 + 原子持久化
-  const promoted = objectiveGatePassed && llmJudgeResult.passed;
+  // 6. 双榜 + 双闸门晋级决策 + 原子持久化
+  const promoted = objectiveGatePassed && holdoutGate.passed && llmJudgeResult.passed;
   let rejectReason = null;
   if (!regressionCheck.passed) {
     rejectReason = 'HARD_REGRESSION_VIOLATION';
   } else if (objectiveDelta < requiredGain - 1e-9) {
     rejectReason = 'INSUFFICIENT_OBJECTIVE_GAIN';
+  } else if (holdoutGate.enabled && !holdoutGate.passed) {
+    rejectReason = 'HOLDOUT_REGRESSION_REJECTED';
   } else if (llmJudgeResult.enabled && !llmJudgeResult.passed) {
     rejectReason = 'LLM_JUDGE_REJECTED';
   }
@@ -1542,6 +1579,7 @@ export async function runEvolutionCycle({
         minGain: requiredGain,
         regressionCheck,
       },
+      holdout: holdoutGate,
       llmJudge: llmJudgeResult,
     },
     promoted,

@@ -16,32 +16,30 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { pipeline } from 'node:stream/promises';
-import { Readable } from 'node:stream';
+import { createRequire } from 'node:module';
+import { DEFAULT_MODEL_DIR } from '../../tools/echo-embed.mjs';
+import {
+  ALLOWED_MODEL_HOSTS,
+  DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES,
+  sanitizeErrorMessage,
+  isWithinDir,
+  isAllowedModelUrl,
+  isAllowedRedirectUrl,
+  buildWhitelistedHfFileUrl,
+  createManagedModelDownloader,
+} from './model-downloader.mjs';
 
 const execFileAsyncDefault = promisify(execFile);
 
-export const ALLOWED_RERANKER_HOSTS = Object.freeze([
-  'hf-mirror.com',
-  'huggingface.co',
-]);
-
-const ALLOWED_RERANKER_HOST_SET = new Set(ALLOWED_RERANKER_HOSTS);
-
-// HuggingFace / hf-mirror 下载大模型权重时会 302 到其受控 LFS/CDN 节点，仅允许 https 且匹配受控后缀
-const ALLOWED_REDIRECT_HOST_SUFFIXES = Object.freeze([
-  '.hf.co',
-  '.huggingface.co',
-  '.hf-mirror.com',
-]);
+export const ALLOWED_RERANKER_HOSTS = ALLOWED_MODEL_HOSTS;
+export { sanitizeErrorMessage, isAllowedRedirectUrl };
+export const isAllowedRerankerUrl = isAllowedModelUrl;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 3000;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000;
-const MAX_SINGLE_MODEL_FILE_BYTES = 1536 * 1024 * 1024; // 1.5 GB 硬顶防磁盘撑爆
-const MAX_REDIRECTS = 5;
+const MAX_SINGLE_MODEL_FILE_BYTES = DEFAULT_MAX_SINGLE_MODEL_FILE_BYTES;
 
 const INTEGRATED_GPU_RE = /\b(?:microsoft\s+basic|uhd\s+graphics|iris\s+(?:xe|plus|pro)?\s*graphics|hd\s+graphics|radeon\(tm\)\s+graphics|vega\s+\d+\s+graphics|virtual|vmware|parallels|citrix|remote\s+desktop|qxl|hyper-v|mirage)\b/i;
 const DISCRETE_GPU_RE = /\b(?:nvidia|geforce|rtx|gtx|quadro|tesla|titan|radeon\s+rx|radeon\s+pro|radeon\s+vii|firepro|intel\(r\)\s+arc|intel\s+arc)\b/i;
@@ -55,7 +53,7 @@ export const RERANKER_TIERS = Object.freeze({
     shortName: 'bge-reranker-v2-m3 (ONNX INT8)',
     approxSizeMb: 550,
     approxBytes: 550 * 1024 * 1024,
-    maxSeqLength: 512,
+    maxSeqLength: 384,
     latencyHint: 'GPU 15–35 ms / CPU 90–180 ms',
     recommendedFor: '4 GB+ 独显（GPU 加速，显存忙自动回落 CPU）或 16 GB 内存 + 8 核以上 CPU',
     strengths: '中英多语 + 长文本 + 否定词/细节语义精排最强',
@@ -88,7 +86,7 @@ export const RERANKER_TIERS = Object.freeze({
     shortName: 'bge-reranker-base (ONNX INT8)',
     approxSizeMb: 280,
     approxBytes: 280 * 1024 * 1024,
-    maxSeqLength: 512,
+    maxSeqLength: 384,
     latencyHint: '纯 CPU Top-30 约 50–90 ms',
     recommendedFor: '无 4 GB 独显但具备 8 GB 以上内存的常规电脑',
     strengths: '体积减半、纯 CPU 流畅运行，精度与速度最均衡',
@@ -134,18 +132,6 @@ export const ALL_TIERS = Object.freeze(['v2-m3', 'base', 'off']);
 
 // ── 安全工具函数 ─────────────────────────────────────────────────────────────
 
-export function sanitizeErrorMessage(err) {
-  const raw = String((err && err.message) || err || 'unknown error').slice(0, 260);
-  return raw
-    .replace(/[A-Za-z]:\\[^\s"',;)]+/g, '<local-path>')
-    .replace(/\/(?:Users|home)\/[^\s"',;)]+/g, '<local-path>');
-}
-
-function isWithinDir(baseDir, targetPath) {
-  const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 function sanitizeGpuName(raw) {
   const s = String(raw || '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -157,73 +143,12 @@ function sanitizeGpuName(raw) {
   return s.slice(0, 96);
 }
 
-function isPrivateOrLocalHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h) || /^0\./.test(h)) return true;
-  const m172 = /^172\.(\d+)\./.exec(h);
-  if (m172) {
-    const oct = Number(m172[1]);
-    if (oct >= 16 && oct <= 31) return true;
-  }
-  return false;
-}
-
-/**
- * 严格白名单校验：入口模型下载 URL 仅允许 https://hf-mirror.com/... 或 https://huggingface.co/...
- */
-export function isAllowedRerankerUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
-  let u;
-  try {
-    u = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'https:') return false;
-  if (u.username || u.password) return false;
-  if (u.port && u.port !== '443') return false;
-  const host = u.hostname.toLowerCase();
-  if (isPrivateOrLocalHost(host)) return false;
-  return ALLOWED_RERANKER_HOST_SET.has(host);
-}
-
-/**
- * 重定向目标校验：仅允许 https、无凭据、非内网，且域名为主白名单或受控 HF/mirror LFS 域。
- */
-export function isAllowedRedirectUrl(rawUrl) {
-  if (isAllowedRerankerUrl(rawUrl)) return true;
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
-  let u;
-  try {
-    u = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'https:') return false;
-  if (u.username || u.password) return false;
-  if (u.port && u.port !== '443') return false;
-  const host = u.hostname.toLowerCase();
-  if (isPrivateOrLocalHost(host)) return false;
-  return ALLOWED_REDIRECT_HOST_SUFFIXES.some((sfx) => host.endsWith(sfx) && host.length > sfx.length);
-}
-
 export function buildModelFileUrl(tier, remotePath, { useMirror = true } = {}) {
   const spec = RERANKER_TIERS[tier];
   if (!spec || !spec.onnxRepo) {
     throw new Error(`不支持下载的精排档位：${String(tier)}`);
   }
-  const cleanRel = String(remotePath || '').replace(/^\/+/, '');
-  if (!cleanRel || cleanRel.includes('..') || cleanRel.includes('\\')) {
-    throw new Error(`非法的模型文件相对路径：${cleanRel}`);
-  }
-  const origin = useMirror ? 'https://hf-mirror.com' : 'https://huggingface.co';
-  const url = `${origin}/${spec.onnxRepo}/resolve/main/${cleanRel}`;
-  if (!isAllowedRerankerUrl(url)) {
-    throw new Error('模型下载 URL 未通过白名单校验');
-  }
-  return url;
+  return buildWhitelistedHfFileUrl(spec.onnxRepo, remotePath, { useMirror });
 }
 
 // ── 硬件探测（异步非阻塞 + 3s 超时 + 缓存 + 脱敏） ───────────────────────────
@@ -636,76 +561,7 @@ export function inspectTierInstallation(dataDir, tier) {
   };
 }
 
-function cleanupTmpFiles(dir) {
-  if (!dir || !fs.existsSync(dir)) return;
-  try {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (ent.isFile() && /\.tmp-/.test(ent.name)) {
-        try { fs.unlinkSync(path.join(dir, ent.name)); } catch {}
-      }
-    }
-  } catch {}
-}
-
-function atomicWriteJson(filePath, obj) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, filePath);
-  } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
-    throw err;
-  }
-}
-
-// ── 受控白名单流式下载与安装管理器 ──────────────────────────────────────────
-
-async function fetchWithAllowedRedirects(initialUrl, { fetchFn, signal, maxRedirects = MAX_REDIRECTS } = {}) {
-  if (!isAllowedRerankerUrl(initialUrl)) {
-    const err = new Error('模型下载源不在白名单内（仅允许 https://hf-mirror.com 与 https://huggingface.co）');
-    err.code = 'DISALLOWED_URL';
-    throw err;
-  }
-  let currentUrl = initialUrl;
-  for (let hops = 0; hops <= maxRedirects; hops += 1) {
-    const res = await fetchFn(currentUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      signal,
-      headers: {
-        'User-Agent': 'AgentSoul-Reranker-Downloader/2.6.2',
-      },
-    });
-    if (res && res.status >= 300 && res.status < 400) {
-      const loc = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
-      if (!loc) {
-        const err = new Error(`重定向响应缺少 Location 头（HTTP ${res.status}）`);
-        err.code = 'INVALID_REDIRECT';
-        throw err;
-      }
-      let nextUrl;
-      try {
-        nextUrl = new URL(loc, currentUrl).toString();
-      } catch {
-        const err = new Error('重定向目标 URL 非法');
-        err.code = 'INVALID_REDIRECT';
-        throw err;
-      }
-      if (!isAllowedRedirectUrl(nextUrl)) {
-        const err = new Error('重定向目标超出模型白名单域名范围（已拦截潜在 SSRF）');
-        err.code = 'DISALLOWED_REDIRECT';
-        throw err;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-    return { response: res, finalUrl: currentUrl };
-  }
-  const err = new Error(`重定向次数超过上限（${maxRedirects} 次）`);
-  err.code = 'TOO_MANY_REDIRECTS';
-  throw err;
-}
+// ── 受控白名单流式下载与安装管理器（复用公共 model-downloader.mjs）────────────
 
 export function createRerankerManager({
   dataDir,
@@ -715,167 +571,16 @@ export function createRerankerManager({
   maxSingleFileBytes = MAX_SINGLE_MODEL_FILE_BYTES,
 } = {}) {
   const resolvedDataDir = path.resolve(String(dataDir || '.'));
-  let activeController = null;
-  let activePromise = null;
-
-  const progress = {
-    state: 'idle', // 'idle' | 'downloading' | 'ready' | 'error' | 'cancelled'
-    activeTier: null,
-    useMirror: true,
-    currentFile: null,
-    filesCompleted: 0,
-    filesTotal: 0,
-    bytesDownloaded: 0,
-    bytesTotal: 0,
-    pct: 0,
-    startedAt: null,
-    finishedAt: null,
-    error: null,
-  };
+  const downloader = createManagedModelDownloader({
+    fetchFn,
+    downloadTimeoutMs,
+    maxSingleFileBytes,
+    userAgent: 'AgentSoul-Reranker-Downloader/3.2.0',
+    tierField: 'activeTier',
+  });
 
   function snapshotProgress() {
-    return {
-      state: progress.state,
-      activeTier: progress.activeTier,
-      useMirror: progress.useMirror,
-      currentFile: progress.currentFile,
-      filesCompleted: progress.filesCompleted,
-      filesTotal: progress.filesTotal,
-      bytesDownloaded: progress.bytesDownloaded,
-      bytesTotal: progress.bytesTotal,
-      pct: progress.pct,
-      startedAt: progress.startedAt,
-      finishedAt: progress.finishedAt,
-      error: progress.error,
-    };
-  }
-
-  function updatePct() {
-    if (progress.bytesTotal > 0) {
-      progress.pct = Math.max(0, Math.min(100, Math.round((progress.bytesDownloaded / progress.bytesTotal) * 100)));
-    } else if (progress.filesTotal > 0) {
-      progress.pct = Math.max(0, Math.min(100, Math.round((progress.filesCompleted / progress.filesTotal) * 100)));
-    } else {
-      progress.pct = 0;
-    }
-  }
-
-  async function downloadOneFile(url, destFile, { signal, onChunkBytes }) {
-    fs.mkdirSync(path.dirname(destFile), { recursive: true });
-    const tmpFile = `${destFile}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
-    const { response } = await fetchWithAllowedRedirects(url, { fetchFn, signal });
-    if (!response || !response.ok) {
-      const code = response ? response.status : 0;
-      const err = new Error(`模型文件下载失败（HTTP ${code}）`);
-      err.code = 'DOWNLOAD_HTTP_ERROR';
-      err.httpStatus = code;
-      throw err;
-    }
-
-    const clHeader = response.headers && typeof response.headers.get === 'function'
-      ? response.headers.get('content-length')
-      : null;
-    const contentLength = clHeader ? Number(clHeader) : 0;
-    if (Number.isFinite(contentLength) && contentLength > maxSingleFileBytes) {
-      const err = new Error('单个模型文件超过体积上限');
-      err.code = 'FILE_TOO_LARGE';
-      throw err;
-    }
-
-    let written = 0;
-    const hasher = crypto.createHash('sha256');
-    const outStream = fs.createWriteStream(tmpFile);
-
-    try {
-      if (response.body && typeof response.body.getReader === 'function') {
-        const reader = response.body.getReader();
-        try {
-          while (true) {
-            if (signal && signal.aborted) {
-              const abortErr = new Error('下载已取消');
-              abortErr.name = 'AbortError';
-              throw abortErr;
-            }
-            const { done, value } = await reader.read();
-            if (done) break;
-            const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
-            written += buf.length;
-            if (written > maxSingleFileBytes) {
-              const err = new Error('下载字节数超过体积上限');
-              err.code = 'FILE_TOO_LARGE';
-              throw err;
-            }
-            hasher.update(buf);
-            if (!outStream.write(buf)) {
-              await new Promise((resolve, reject) => {
-                outStream.once('drain', resolve);
-                outStream.once('error', reject);
-              });
-            }
-            onChunkBytes(buf.length, Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0);
-          }
-        } finally {
-          try { reader.releaseLock(); } catch {}
-        }
-        await new Promise((resolve, reject) => {
-          outStream.once('finish', resolve);
-          outStream.once('error', reject);
-          outStream.end();
-        });
-      } else if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
-        const nodeReadable = Readable.from(async function* () {
-          for await (const chunk of response.body) {
-            if (signal && signal.aborted) {
-              const abortErr = new Error('下载已取消');
-              abortErr.name = 'AbortError';
-              throw abortErr;
-            }
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            written += buf.length;
-            if (written > maxSingleFileBytes) {
-              const err = new Error('下载字节数超过体积上限');
-              err.code = 'FILE_TOO_LARGE';
-              throw err;
-            }
-            hasher.update(buf);
-            onChunkBytes(buf.length, Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0);
-            yield buf;
-          }
-        }());
-        await pipeline(nodeReadable, outStream);
-      } else if (typeof response.arrayBuffer === 'function') {
-        const ab = await response.arrayBuffer();
-        const buf = Buffer.from(ab);
-        written = buf.length;
-        if (written > maxSingleFileBytes) {
-          const err = new Error('下载字节数超过体积上限');
-          err.code = 'FILE_TOO_LARGE';
-          throw err;
-        }
-        hasher.update(buf);
-        await new Promise((resolve, reject) => {
-          outStream.once('finish', resolve);
-          outStream.once('error', reject);
-          outStream.end(buf);
-        });
-        onChunkBytes(buf.length, buf.length);
-      } else {
-        throw new Error('响应体不支持流式读取');
-      }
-
-      if (written <= 0) {
-        const err = new Error('下载的模型文件为空');
-        err.code = 'EMPTY_FILE';
-        throw err;
-      }
-
-      fs.renameSync(tmpFile, destFile);
-      return { bytes: written, sha256: hasher.digest('hex') };
-    } catch (err) {
-      try { outStream.destroy(); } catch {}
-      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch {}
-      throw err;
-    }
+    return downloader.snapshot();
   }
 
   function startInstall({ tier, useMirror = true } = {}) {
@@ -887,12 +592,12 @@ export function createRerankerManager({
         download: snapshotProgress(),
       };
     }
-    if (activePromise) {
+    if (downloader.isActive()) {
       return {
         ok: false,
         busy: true,
         code: 'DOWNLOAD_IN_PROGRESS',
-        error: `当前正在下载 ${progress.activeTier}，请等待完成或先取消后再切换`,
+        error: `当前正在下载 ${downloader.getActiveTier()}，请等待完成或先取消后再切换`,
         download: snapshotProgress(),
       };
     }
@@ -907,138 +612,30 @@ export function createRerankerManager({
 
     const spec = RERANKER_TIERS[tier];
     const targetDir = rerankerTierDir(resolvedDataDir, tier);
-    const controller = new AbortController();
-    activeController = controller;
+    const task = downloader.startBatch({
+      tier,
+      targetDir,
+      files: spec.files,
+      useMirror: Boolean(useMirror),
+      buildUrl: (f) => buildModelFileUrl(tier, f.remotePath, { useMirror: Boolean(useMirror) }),
+      buildManifest: (fileRecords) => ({
+        schemaVersion: 1,
+        tier,
+        modelId: spec.modelId,
+        onnxRepo: spec.onnxRepo,
+        useMirror: Boolean(useMirror),
+        installedAt: new Date().toISOString(),
+        totalBytes: fileRecords.reduce((s, r) => s + r.bytes, 0),
+        files: fileRecords.map((r) => ({
+          name: r.name,
+          remotePath: r.remotePath,
+          bytes: r.bytes,
+          sha256: r.sha256,
+        })),
+      }),
+      cancelMessage: '已取消精排模型下载',
+    });
 
-    let timeoutTimer = null;
-    if (Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        try { controller.abort(new Error('模型下载超时')); } catch {}
-      }, downloadTimeoutMs);
-      if (typeof timeoutTimer.unref === 'function') timeoutTimer.unref();
-    }
-
-    const estimatedTotal = spec.files.reduce((sum, f) => sum + (f.approxBytes || 0), 0);
-    progress.state = 'downloading';
-    progress.activeTier = tier;
-    progress.useMirror = Boolean(useMirror);
-    progress.currentFile = spec.files[0] ? spec.files[0].name : null;
-    progress.filesCompleted = 0;
-    progress.filesTotal = spec.files.length;
-    progress.bytesDownloaded = 0;
-    progress.bytesTotal = estimatedTotal;
-    progress.pct = 0;
-    progress.startedAt = new Date().toISOString();
-    progress.finishedAt = null;
-    progress.error = null;
-
-    const task = (async () => {
-      const fileRecords = [];
-      let knownTotalAdjustment = 0;
-      let exactBytesSum = 0;
-      let allContentLengthsKnown = true;
-
-      try {
-        fs.mkdirSync(targetDir, { recursive: true });
-        for (let i = 0; i < spec.files.length; i += 1) {
-          const f = spec.files[i];
-          if (controller.signal.aborted) {
-            const abortErr = new Error('下载已取消');
-            abortErr.name = 'AbortError';
-            throw abortErr;
-          }
-          progress.currentFile = f.name;
-          const fileUrl = buildModelFileUrl(tier, f.remotePath, { useMirror: Boolean(useMirror) });
-          const destFile = path.join(targetDir, f.name);
-          if (!isWithinDir(targetDir, destFile)) {
-            throw new Error('目标文件路径越界');
-          }
-
-          let reportedLengthForFile = false;
-          const res = await downloadOneFile(fileUrl, destFile, {
-            signal: controller.signal,
-            onChunkBytes: (deltaBytes, fileContentLength) => {
-              progress.bytesDownloaded += deltaBytes;
-              if (!reportedLengthForFile) {
-                reportedLengthForFile = true;
-                if (fileContentLength > 0) {
-                  knownTotalAdjustment += (fileContentLength - (f.approxBytes || 0));
-                  exactBytesSum += fileContentLength;
-                  progress.bytesTotal = Math.max(progress.bytesDownloaded, estimatedTotal + knownTotalAdjustment);
-                } else {
-                  allContentLengthsKnown = false;
-                }
-              }
-              if (progress.bytesDownloaded > progress.bytesTotal) {
-                progress.bytesTotal = progress.bytesDownloaded;
-              }
-              updatePct();
-            },
-          });
-
-          fileRecords.push({
-            name: f.name,
-            remotePath: f.remotePath,
-            bytes: res.bytes,
-            sha256: res.sha256,
-          });
-          progress.filesCompleted = i + 1;
-          if (!reportedLengthForFile) {
-            exactBytesSum += res.bytes;
-          }
-          updatePct();
-        }
-
-        if (allContentLengthsKnown && exactBytesSum > 0) {
-          progress.bytesTotal = exactBytesSum;
-        } else {
-          progress.bytesTotal = progress.bytesDownloaded;
-        }
-        progress.pct = 100;
-        progress.currentFile = null;
-
-        atomicWriteJson(path.join(targetDir, 'manifest.json'), {
-          schemaVersion: 1,
-          tier,
-          modelId: spec.modelId,
-          onnxRepo: spec.onnxRepo,
-          useMirror: Boolean(useMirror),
-          installedAt: new Date().toISOString(),
-          totalBytes: fileRecords.reduce((s, r) => s + r.bytes, 0),
-          files: fileRecords,
-        });
-
-        progress.state = 'ready';
-        progress.finishedAt = new Date().toISOString();
-        progress.error = null;
-        return { ok: true, tier, download: snapshotProgress() };
-      } catch (err) {
-        cleanupTmpFiles(targetDir);
-        const aborted = Boolean(controller.signal.aborted || (err && err.name === 'AbortError'));
-        if (aborted) {
-          progress.state = 'cancelled';
-          progress.error = null;
-        } else {
-          progress.state = 'error';
-          progress.error = sanitizeErrorMessage(err);
-        }
-        progress.currentFile = null;
-        progress.finishedAt = new Date().toISOString();
-        return {
-          ok: false,
-          cancelled: aborted,
-          code: aborted ? 'DOWNLOAD_CANCELLED' : ((err && err.code) || 'DOWNLOAD_FAILED'),
-          error: aborted ? '已取消精排模型下载' : progress.error,
-          download: snapshotProgress(),
-        };
-      } finally {
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        if (activeController === controller) activeController = null;
-        if (activePromise === task) activePromise = null;
-      }
-    })();
-
-    activePromise = task;
     return {
       ok: true,
       accepted: true,
@@ -1050,29 +647,11 @@ export function createRerankerManager({
   }
 
   function cancelDownload() {
-    if (!activeController) {
-      return {
-        ok: true,
-        cancelled: false,
-        reason: 'no-active-download',
-        download: snapshotProgress(),
-      };
-    }
-    const tier = progress.activeTier;
-    try { activeController.abort(new Error('用户取消下载')); } catch {}
-    progress.state = 'cancelled';
-    progress.currentFile = null;
-    progress.finishedAt = new Date().toISOString();
-    progress.error = null;
-    if (tier && DOWNLOADABLE_TIERS.includes(tier)) {
-      try { cleanupTmpFiles(rerankerTierDir(resolvedDataDir, tier)); } catch {}
-    }
-    return {
-      ok: true,
-      cancelled: true,
-      tier,
-      download: snapshotProgress(),
-    };
+    const activeTier = downloader.getActiveTier();
+    const cleanupDir = activeTier && DOWNLOADABLE_TIERS.includes(activeTier)
+      ? rerankerTierDir(resolvedDataDir, activeTier)
+      : null;
+    return downloader.cancel({ cleanupDir });
   }
 
   async function uninstall(tier) {
@@ -1083,10 +662,11 @@ export function createRerankerManager({
         error: `仅支持卸载 ${DOWNLOADABLE_TIERS.join(' / ')} 档位`,
       };
     }
-    if (activeController && progress.activeTier === tier) {
+    if (downloader.isActive() && downloader.getActiveTier() === tier) {
       cancelDownload();
-      if (activePromise) {
-        try { await activePromise; } catch {}
+      const pending = downloader.waitForActive();
+      if (pending) {
+        try { await pending; } catch {}
       }
     }
     const targetDir = rerankerTierDir(resolvedDataDir, tier);
@@ -1094,17 +674,7 @@ export function createRerankerManager({
     if (existed) {
       fs.rmSync(targetDir, { recursive: true, force: true });
     }
-    if (progress.activeTier === tier && progress.state !== 'downloading') {
-      progress.state = 'idle';
-      progress.activeTier = null;
-      progress.bytesDownloaded = 0;
-      progress.bytesTotal = 0;
-      progress.pct = 0;
-      progress.filesCompleted = 0;
-      progress.filesTotal = 0;
-      progress.currentFile = null;
-      progress.error = null;
-    }
+    downloader.resetIfTierMatches(tier);
     const installedTiers = DOWNLOADABLE_TIERS.filter((t) => inspectTierInstallation(resolvedDataDir, t).installed);
     return {
       ok: true,
@@ -1165,7 +735,7 @@ export function createRerankerManager({
     uninstall,
     getProgress: snapshotProgress,
     inspectTier: (tier) => inspectTierInstallation(resolvedDataDir, tier),
-    waitForActiveDownload: () => activePromise,
+    waitForActiveDownload: () => downloader.waitForActive(),
   };
 }
 
@@ -1194,11 +764,60 @@ export function sigmoid(x) {
   return z / (1 + z);
 }
 
+// ── 随包依赖解析器（BUG-01：复用 DEFAULT_MODEL_DIR 内置 onnxruntime-node 与 transformers）─
+
+function resolveBundledPackageRequire(runtimeModelDir = null) {
+  const candidates = [];
+  if (runtimeModelDir) candidates.push(path.resolve(String(runtimeModelDir)));
+  if (process.env.ECHO_BGE_MODEL_DIR) candidates.push(path.resolve(String(process.env.ECHO_BGE_MODEL_DIR)));
+  if (DEFAULT_MODEL_DIR) candidates.push(path.resolve(String(DEFAULT_MODEL_DIR)));
+  for (const dir of candidates) {
+    const pkgPath = path.join(dir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        return createRequire(pkgPath);
+      } catch { /* try next */ }
+    }
+  }
+  return null;
+}
+
+export async function defaultOrtLoader(runtimeModelDir = null) {
+  const req = resolveBundledPackageRequire(runtimeModelDir);
+  if (req) {
+    try {
+      const mod = req('onnxruntime-node');
+      if (mod && (mod.default || mod)) return mod.default || mod;
+    } catch { /* fall through to bare import */ }
+  }
+  try {
+    const mod = await import('onnxruntime-node');
+    return mod && (mod.default || mod);
+  } catch {
+    return null;
+  }
+}
+
+export async function defaultTransformersLoader(runtimeModelDir = null) {
+  const req = resolveBundledPackageRequire(runtimeModelDir);
+  if (req) {
+    try {
+      const mod = req('@huggingface/transformers');
+      if (mod && (mod.default || mod)) return mod.default || mod;
+    } catch { /* fall through to bare import */ }
+  }
+  try {
+    const mod = await import('@huggingface/transformers');
+    return mod && (mod.default || mod);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 轻量纯 JS tokenizer.json 编码器（兼容 HuggingFace WordPiece / Unigram / BPE JSON 词汇表），
- * 零强制外部依赖，确保本机只需 onnxruntime-node 即可直接跑 Cross-Encoder。
+ * 兜底轻量 tokenizer.json 编码器（仅在运行环境无 @huggingface/transformers 或合成单测假词表下使用）。
  */
-function loadSimpleTokenizer(tokenizerJsonPath) {
+function loadFallbackTokenizer(tokenizerJsonPath) {
   const raw = JSON.parse(fs.readFileSync(tokenizerJsonPath, 'utf8'));
   const vocab = new Map();
   const model = raw && raw.model ? raw.model : {};
@@ -1239,7 +858,6 @@ function loadSimpleTokenizer(tokenizerJsonPath) {
     const s = String(text || '').trim();
     if (!s) return [];
     const tokens = [];
-    // 按空白、标点与单汉字拆粒度，优先命中整词与 ▁/## 前缀
     const segments = s.match(/[\u4e00-\u9fff]|[A-Za-z0-9]+|[^\s]/g) || [];
     for (const seg of segments) {
       const lower = seg.toLowerCase();
@@ -1252,7 +870,6 @@ function loadSimpleTokenizer(tokenizerJsonPath) {
       } else if (isSentencePiece && vocab.has('\u2581' + lower)) {
         tokens.push(vocab.get('\u2581' + lower));
       } else {
-        // 字符级贪心切分回退
         let matchedAny = false;
         for (let i = 0; i < lower.length; i += 1) {
           const ch = lower[i];
@@ -1268,7 +885,7 @@ function loadSimpleTokenizer(tokenizerJsonPath) {
     return tokens;
   }
 
-  function encodePair(query, passage, maxLength = 512) {
+  function encodePair(query, passage, maxLength = 384) {
     const qIds = tokenizePiece(query);
     const pIds = tokenizePiece(passage);
     const overhead = isSentencePiece ? 4 : 3;
@@ -1291,28 +908,241 @@ function loadSimpleTokenizer(tokenizerJsonPath) {
     return { inputIds, attentionMask, tokenTypeIds, padId };
   }
 
-  return { encodePair, padId, clsId, sepId };
+  return { kind: 'fallback', encodePair, padId, clsId, sepId };
 }
 
-function extractCandidateText(item) {
-  if (typeof item === 'string') return item;
-  if (!item || typeof item !== 'object') return '';
-  return String(item.text ?? item.snippet ?? item.content ?? item.summary ?? '');
-}
+/**
+ * 标准 SentencePiece / BPE 分词器加载器（优先复用本机 @huggingface/transformers）：
+ *   1. 若目录带 tokenizer_config.json，优先 AutoTokenizer.from_pretrained(dir, { local_files_only: true })；
+ *   2. 若旧目录缺 tokenizer_config.json（仅含 tokenizer.json + config.json），直接按模型族构造 XLMRobertaTokenizer / PreTrainedTokenizer；
+ *   3. 若环境缺失 transformers 或面对单元测试伪造的极简 tokenizer.json，则透明回落到 loadFallbackTokenizer。
+ */
+export async function loadStandardTokenizer(
+  tokenizerJsonPath,
+  { transformersLoader = defaultTransformersLoader, maxSeqLength = 384 } = {},
+) {
+  const dir = path.dirname(tokenizerJsonPath);
+  const tf = typeof transformersLoader === 'function' ? await transformersLoader() : null;
+  if (tf) {
+    try {
+      let hfTok = null;
+      const tokCfgPath = path.join(dir, 'tokenizer_config.json');
+      const modelCfgPath = path.join(dir, 'config.json');
+      const hasTokCfg = fs.existsSync(tokCfgPath);
 
-async function defaultOrtLoader() {
-  try {
-    const mod = await import('onnxruntime-node');
-    return mod && (mod.default || mod);
-  } catch {
-    return null;
+      if (hasTokCfg && tf.AutoTokenizer && typeof tf.AutoTokenizer.from_pretrained === 'function') {
+        if (tf.env) {
+          tf.env.allowRemoteModels = false;
+          tf.env.allowLocalModels = true;
+          tf.env.useBrowserCache = false;
+        }
+        hfTok = await tf.AutoTokenizer.from_pretrained(dir, { local_files_only: true });
+      } else {
+        const tokJson = JSON.parse(fs.readFileSync(tokenizerJsonPath, 'utf8'));
+        let cfgJson = {};
+        try {
+          if (fs.existsSync(modelCfgPath)) cfgJson = JSON.parse(fs.readFileSync(modelCfgPath, 'utf8'));
+        } catch { cfgJson = {}; }
+
+        const modelType = String(cfgJson.model_type || '').toLowerCase();
+        const isXlmRoberta = modelType.includes('xlm-roberta')
+          || modelType.includes('roberta')
+          || (tokJson && tokJson.model && tokJson.model.type === 'Unigram');
+        const TokCtor = isXlmRoberta
+          ? (tf.XLMRobertaTokenizer || tf.PreTrainedTokenizer)
+          : (tf.BertTokenizer || tf.PreTrainedTokenizer);
+        if (typeof TokCtor === 'function' && tokJson && tokJson.model && tokJson.normalizer !== undefined) {
+          const defaultCfg = isXlmRoberta
+            ? {
+                model_max_length: maxSeqLength,
+                bos_token: '<s>',
+                eos_token: '</s>',
+                pad_token: '<pad>',
+                unk_token: '<unk>',
+                cls_token: '<s>',
+                sep_token: '</s>',
+                mask_token: '<mask>',
+              }
+            : {
+                model_max_length: maxSeqLength,
+                pad_token: '[PAD]',
+                unk_token: '[UNK]',
+                cls_token: '[CLS]',
+                sep_token: '[SEP]',
+                mask_token: '[MASK]',
+              };
+          hfTok = new TokCtor(tokJson, defaultCfg);
+        }
+      }
+
+      if (hfTok && typeof hfTok === 'function') {
+        const toBigInt64 = (data) => {
+          if (data instanceof BigInt64Array) return data;
+          const arr = new BigInt64Array(data.length);
+          for (let i = 0; i < data.length; i += 1) arr[i] = BigInt(data[i]);
+          return arr;
+        };
+        const encodeBatch = (query, texts, maxLength = maxSeqLength) => {
+          const queries = new Array(texts.length).fill(String(query || ''));
+          const pairs = texts.map((t) => String(t || ''));
+          const enc = hfTok(queries, {
+            text_pair: pairs,
+            padding: true,
+            truncation: true,
+            max_length: maxLength,
+          });
+          const dims = enc.input_ids && Array.isArray(enc.input_ids.dims)
+            ? enc.input_ids.dims
+            : [texts.length, Math.max(1, Math.floor((enc.input_ids?.data?.length || 0) / Math.max(1, texts.length)))];
+          return {
+            dims,
+            inputIds: toBigInt64(enc.input_ids.data),
+            attentionMask: enc.attention_mask ? toBigInt64(enc.attention_mask.data) : null,
+            tokenTypeIds: enc.token_type_ids ? toBigInt64(enc.token_type_ids.data) : null,
+          };
+        };
+        const encodePair = (query, passage, maxLength = maxSeqLength) => {
+          const b = encodeBatch(query, [passage], maxLength);
+          return {
+            inputIds: Array.from(b.inputIds, (v) => Number(v)),
+            attentionMask: b.attentionMask ? Array.from(b.attentionMask, (v) => Number(v)) : new Array(b.inputIds.length).fill(1),
+            tokenTypeIds: b.tokenTypeIds ? Array.from(b.tokenTypeIds, (v) => Number(v)) : new Array(b.inputIds.length).fill(0),
+            padId: Number.isInteger(hfTok.pad_token_id) ? hfTok.pad_token_id : 1,
+          };
+        };
+        return {
+          kind: 'transformers',
+          tokenizerClass: hfTok.constructor ? hfTok.constructor.name : 'AutoTokenizer',
+          padId: Number.isInteger(hfTok.pad_token_id) ? hfTok.pad_token_id : 1,
+          encodeBatch,
+          encodePair,
+        };
+      }
+    } catch {
+      // 回落到轻量纯 JS 分词器（兼容极简合成词表测试）
+    }
   }
+  return loadFallbackTokenizer(tokenizerJsonPath);
+}
+
+/**
+ * 双段拼接 Passage 构造器（Step 2.2）：
+ *   - 文本 <= 580 字：直接拼接 `[meta] 正文`；
+ *   - 超 580 字记录：按 `[meta] + 帧首 210 字结论 + 命中细窗周围 350 字` 双段拼接，
+ *     兼顾帧首摘要结论与中后段命中的细粒度句窗，绝不因 384 token 截断丢掉答案段！
+ */
+export function buildDualSegmentPassage(item, query = '', {
+  longThreshold = 580,
+  headChars = 210,
+  windowChars = 350,
+} = {}) {
+  if (typeof item === 'string') {
+    const raw = item.trim();
+    if (raw.length <= longThreshold) return raw;
+    return `${raw.slice(0, headChars).trimEnd()}\n...\n${pickBestFocusWindow(raw, query, headChars, windowChars)}`;
+  }
+  if (!item || typeof item !== 'object') return '';
+
+  const fullText = String(item.text ?? item.snippet ?? item.content ?? item.summary ?? '').trim();
+  const metaParts = [];
+  if (item.ptr) metaParts.push(String(item.ptr));
+  if (item.ledgerType) metaParts.push(String(item.ledgerType));
+  else if (item.kind === 'mo_ledger') metaParts.push('mo_ledger');
+  if (item.t) {
+    const d = String(item.t).slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(d)) metaParts.push(d);
+  }
+  const metaPrefix = metaParts.length > 0 ? `[${metaParts.join(' | ')}] ` : '';
+
+  if (fullText.length <= longThreshold) {
+    return metaPrefix ? `${metaPrefix}${fullText}` : fullText;
+  }
+
+  const head = fullText.slice(0, headChars).trimEnd();
+  let focus = '';
+
+  const charStart = Number.isInteger(item.charStart) ? item.charStart : null;
+  const charEnd = Number.isInteger(item.charEnd) ? item.charEnd : null;
+  const hitWin = typeof item.hitWindowText === 'string' ? item.hitWindowText.trim() : '';
+
+  if (charStart !== null && charEnd !== null && charStart >= 0 && charEnd > charStart && charStart < fullText.length) {
+    const center = Math.floor((charStart + Math.min(charEnd, fullText.length)) / 2);
+    let winStart = Math.max(headChars, center - Math.floor(windowChars / 2));
+    if (winStart + windowChars > fullText.length) {
+      winStart = Math.max(headChars, fullText.length - windowChars);
+    }
+    focus = fullText.slice(winStart, Math.min(fullText.length, winStart + windowChars)).trim();
+  } else if (hitWin) {
+    const idx = fullText.indexOf(hitWin, Math.max(0, headChars - 40));
+    if (idx >= 0) {
+      const center = idx + Math.floor(hitWin.length / 2);
+      let winStart = Math.max(headChars, center - Math.floor(windowChars / 2));
+      if (winStart + windowChars > fullText.length) {
+        winStart = Math.max(headChars, fullText.length - windowChars);
+      }
+      focus = fullText.slice(winStart, Math.min(fullText.length, winStart + windowChars)).trim();
+    } else {
+      focus = hitWin.slice(0, windowChars);
+    }
+  }
+
+  if (!focus) {
+    focus = pickBestFocusWindow(fullText, query, headChars, windowChars);
+  }
+
+  return `${metaPrefix}${head}\n...\n${focus}`;
+}
+
+function pickBestFocusWindow(fullText, query, headChars, windowChars) {
+  const tailStart = Math.min(headChars, fullText.length);
+  const tail = fullText.slice(tailStart);
+  if (tail.length <= windowChars) return tail.trim();
+
+  const qTerms = [];
+  const qRaw = String(query || '').trim();
+  if (qRaw) {
+    for (const m of qRaw.matchAll(/[A-Za-z0-9_./:-]{3,}|[\u4e00-\u9fff]{2,}/g)) {
+      const tok = m[0];
+      if (tok.length <= 4) {
+        qTerms.push(tok.toLowerCase());
+      } else if (/^[\u4e00-\u9fff]+$/.test(tok)) {
+        for (let i = 0; i + 1 < tok.length && qTerms.length < 24; i += 2) {
+          qTerms.push(tok.slice(i, i + 2));
+        }
+      } else {
+        qTerms.push(tok.toLowerCase());
+      }
+    }
+  }
+
+  if (qTerms.length === 0) {
+    return fullText.slice(Math.max(tailStart, fullText.length - windowChars)).trim();
+  }
+
+  const tailLow = tail.toLowerCase();
+  const step = Math.max(60, Math.floor(windowChars / 3));
+  let bestPos = Math.max(0, tail.length - windowChars);
+  let bestScore = -1;
+  for (let pos = 0; pos < tail.length; pos += step) {
+    const slice = tailLow.slice(pos, pos + windowChars);
+    let hits = 0;
+    for (const term of qTerms) {
+      if (slice.includes(term)) hits += 1;
+    }
+    if (hits > bestScore) {
+      bestScore = hits;
+      bestPos = pos;
+    }
+    if (pos + windowChars >= tail.length) break;
+  }
+  return tail.slice(bestPos, bestPos + windowChars).trim();
 }
 
 export function createOnnxReranker({
   dataDir,
   preferredTier = null,
   ortLoader = defaultOrtLoader,
+  transformersLoader = defaultTransformersLoader,
   tokenizerLoader = null,
   platform = process.platform,
 } = {}) {
@@ -1322,6 +1152,8 @@ export function createOnnxReranker({
   let cachedProvider = null;
   let cachedFallbackFrom = null;
   let cachedTokenizer = null;
+  let inflightSessionPromise = null;
+  let inflightSessionTier = null;
 
   function resolveAvailableTier(overrideTier = null) {
     const want = overrideTier || preferredTier;
@@ -1348,84 +1180,121 @@ export function createOnnxReranker({
       };
     }
 
-    const ort = await ortLoader();
-    if (!ort || !ort.InferenceSession || typeof ort.InferenceSession.create !== 'function') {
-      return { session: null, reason: 'onnxruntime-unavailable' };
+    // BUG-05 单飞锁：并发初始化同 tier 时共享同一 Promise，防并发加载两份 ONNX Session OOM
+    if (inflightSessionPromise && inflightSessionTier === tier) {
+      return await inflightSessionPromise;
     }
 
-    const dir = rerankerTierDir(resolvedDataDir, tier);
-    const modelPath = path.join(dir, 'model_quantized.onnx');
-    const tokenizerPath = path.join(dir, 'tokenizer.json');
-    if (!fs.existsSync(modelPath) || !fs.existsSync(tokenizerPath)) {
-      return { session: null, reason: 'model-not-installed' };
-    }
+    const initTask = (async () => {
+      const ort = await ortLoader();
+      if (!ort || !ort.InferenceSession || typeof ort.InferenceSession.create !== 'function') {
+        return { session: null, reason: 'onnxruntime-unavailable' };
+      }
 
-    const tokenizer = typeof tokenizerLoader === 'function'
-      ? await tokenizerLoader(tokenizerPath, tier)
-      : loadSimpleTokenizer(tokenizerPath);
+      const dir = rerankerTierDir(resolvedDataDir, tier);
+      const modelPath = path.join(dir, 'model_quantized.onnx');
+      const tokenizerPath = path.join(dir, 'tokenizer.json');
+      if (!fs.existsSync(modelPath) || !fs.existsSync(tokenizerPath)) {
+        return { session: null, reason: 'model-not-installed' };
+      }
 
-    // Windows 优先尝试 DirectML GPU，失败无缝回落 CPU；Linux 优先 CUDA，失败回落 CPU
-    const gpuProvider = platform === 'win32' ? 'dml' : (platform === 'linux' ? 'cuda' : null);
-    let session = null;
-    let activeProvider = 'cpu';
-    let fallbackFrom = null;
+      const spec = RERANKER_TIERS[tier] || {};
+      const tokenizer = typeof tokenizerLoader === 'function'
+        ? await tokenizerLoader(tokenizerPath, tier)
+        : await loadStandardTokenizer(tokenizerPath, {
+            transformersLoader,
+            maxSeqLength: spec.maxSeqLength || 384,
+          });
 
-    if (gpuProvider) {
-      try {
-        session = await ort.InferenceSession.create(modelPath, {
-          executionProviders: [gpuProvider],
-        });
-        activeProvider = gpuProvider;
-      } catch {
-        fallbackFrom = gpuProvider;
+      // Windows 优先尝试 DirectML GPU，失败无缝回落 CPU；Linux 优先 CUDA，失败回落 CPU
+      const gpuProvider = platform === 'win32' ? 'dml' : (platform === 'linux' ? 'cuda' : null);
+      let session = null;
+      let activeProvider = 'cpu';
+      let fallbackFrom = null;
+
+      if (gpuProvider) {
+        try {
+          session = await ort.InferenceSession.create(modelPath, {
+            executionProviders: [gpuProvider],
+          });
+          activeProvider = gpuProvider;
+        } catch {
+          fallbackFrom = gpuProvider;
+          session = await ort.InferenceSession.create(modelPath, {
+            executionProviders: ['cpu'],
+          });
+          activeProvider = 'cpu';
+        }
+      } else {
         session = await ort.InferenceSession.create(modelPath, {
           executionProviders: ['cpu'],
         });
         activeProvider = 'cpu';
       }
-    } else {
-      session = await ort.InferenceSession.create(modelPath, {
-        executionProviders: ['cpu'],
-      });
-      activeProvider = 'cpu';
-    }
 
-    session.__ort = ort;
-    cachedSession = session;
-    cachedTier = tier;
-    cachedProvider = activeProvider;
-    cachedFallbackFrom = fallbackFrom;
-    cachedTokenizer = tokenizer;
-    return { session, tokenizer, provider: activeProvider, fallbackFrom, ort };
+      session.__ort = ort;
+      cachedSession = session;
+      cachedTier = tier;
+      cachedProvider = activeProvider;
+      cachedFallbackFrom = fallbackFrom;
+      cachedTokenizer = tokenizer;
+      return { session, tokenizer, provider: activeProvider, fallbackFrom, ort };
+    })();
+
+    inflightSessionPromise = initTask;
+    inflightSessionTier = tier;
+    try {
+      return await initTask;
+    } finally {
+      if (inflightSessionPromise === initTask) {
+        inflightSessionPromise = null;
+        inflightSessionTier = null;
+      }
+    }
   }
 
   async function runBatchInference(ort, session, tokenizer, query, texts, maxLength) {
-    const encoded = texts.map((t) => tokenizer.encodePair(query, t, maxLength));
-    const batchSize = encoded.length;
-    const seqLen = Math.max(1, ...encoded.map((e) => e.inputIds.length));
-    const padId = Number.isInteger(tokenizer.padId) ? tokenizer.padId : 0;
+    const inputNames = Array.isArray(session.inputNames) ? session.inputNames : ['input_ids', 'attention_mask'];
+    let batchSize = texts.length;
+    let seqLen = 1;
+    let inputIds;
+    let attentionMask;
+    let tokenTypeIds;
 
-    const inputIds = new BigInt64Array(batchSize * seqLen);
-    const attentionMask = new BigInt64Array(batchSize * seqLen);
-    const tokenTypeIds = new BigInt64Array(batchSize * seqLen);
+    if (typeof tokenizer.encodeBatch === 'function') {
+      const enc = tokenizer.encodeBatch(query, texts, maxLength);
+      batchSize = Number(enc.dims[0]) || texts.length;
+      seqLen = Number(enc.dims[1]) || 1;
+      inputIds = enc.inputIds;
+      attentionMask = enc.attentionMask || new BigInt64Array(batchSize * seqLen).fill(1n);
+      tokenTypeIds = enc.tokenTypeIds || new BigInt64Array(batchSize * seqLen);
+    } else {
+      const encoded = texts.map((t) => tokenizer.encodePair(query, t, maxLength));
+      batchSize = encoded.length;
+      seqLen = Math.max(1, ...encoded.map((e) => e.inputIds.length));
+      const padId = Number.isInteger(tokenizer.padId) ? tokenizer.padId : 0;
 
-    for (let b = 0; b < batchSize; b += 1) {
-      const row = encoded[b];
-      for (let s = 0; s < seqLen; s += 1) {
-        const idx = b * seqLen + s;
-        if (s < row.inputIds.length) {
-          inputIds[idx] = BigInt(row.inputIds[s]);
-          attentionMask[idx] = BigInt(row.attentionMask[s]);
-          tokenTypeIds[idx] = BigInt(row.tokenTypeIds ? row.tokenTypeIds[s] : 0);
-        } else {
-          inputIds[idx] = BigInt(padId);
-          attentionMask[idx] = 0n;
-          tokenTypeIds[idx] = 0n;
+      inputIds = new BigInt64Array(batchSize * seqLen);
+      attentionMask = new BigInt64Array(batchSize * seqLen);
+      tokenTypeIds = new BigInt64Array(batchSize * seqLen);
+
+      for (let b = 0; b < batchSize; b += 1) {
+        const row = encoded[b];
+        for (let s = 0; s < seqLen; s += 1) {
+          const idx = b * seqLen + s;
+          if (s < row.inputIds.length) {
+            inputIds[idx] = BigInt(row.inputIds[s]);
+            attentionMask[idx] = BigInt(row.attentionMask[s]);
+            tokenTypeIds[idx] = BigInt(row.tokenTypeIds ? row.tokenTypeIds[s] : 0);
+          } else {
+            inputIds[idx] = BigInt(padId);
+            attentionMask[idx] = 0n;
+            tokenTypeIds[idx] = 0n;
+          }
         }
       }
     }
 
-    const inputNames = Array.isArray(session.inputNames) ? session.inputNames : ['input_ids', 'attention_mask'];
     const feeds = {};
     const makeTensor = (arr) => new ort.Tensor('int64', arr, [batchSize, seqLen]);
     if (inputNames.includes('input_ids')) feeds.input_ids = makeTensor(inputIds);
@@ -1516,13 +1385,14 @@ export function createOnnxReranker({
       };
     }
 
-    const texts = list.map(extractCandidateText);
+    const maxSeqLen = Number(opts.maxSeqLength) || spec.maxSeqLength || 384;
+    const texts = list.map((item) => buildDualSegmentPassage(item, String(query)));
     let scoreList;
     let activeProvider = loaded.provider;
     let fallbackFrom = loaded.fallbackFrom;
 
     try {
-      scoreList = await runBatchInference(loaded.ort, loaded.session, loaded.tokenizer, String(query), texts, spec.maxSeqLength || 512);
+      scoreList = await runBatchInference(loaded.ort, loaded.session, loaded.tokenizer, String(query), texts, maxSeqLen);
     } catch (gpuRunErr) {
       // GPU 运行期 OOM / DirectML 设备忙：自动重建 CPU session 无缝回落一次
       if (activeProvider !== 'cpu') {
@@ -1533,12 +1403,15 @@ export function createOnnxReranker({
             executionProviders: ['cpu'],
           });
           cpuSession.__ort = loaded.ort;
+          if (cachedSession && cachedSession !== cpuSession && typeof cachedSession.release === 'function') {
+            try { await cachedSession.release(); } catch {}
+          }
           cachedSession = cpuSession;
           cachedProvider = 'cpu';
           cachedFallbackFrom = activeProvider;
           fallbackFrom = activeProvider;
           activeProvider = 'cpu';
-          scoreList = await runBatchInference(loaded.ort, cpuSession, loaded.tokenizer, String(query), texts, spec.maxSeqLength || 512);
+          scoreList = await runBatchInference(loaded.ort, cpuSession, loaded.tokenizer, String(query), texts, maxSeqLen);
         } catch (cpuErr) {
           return {
             ok: true,
@@ -1597,6 +1470,7 @@ export function createOnnxReranker({
       modelId: spec.modelId,
       provider: activeProvider,
       fallbackFrom,
+      tokenizerKind: loaded.tokenizer ? (loaded.tokenizer.kind || 'custom') : null,
       items: decorated.slice(0, topK),
       ms: Date.now() - t0,
     };
@@ -1611,6 +1485,8 @@ export function createOnnxReranker({
     cachedProvider = null;
     cachedFallbackFrom = null;
     cachedTokenizer = null;
+    inflightSessionPromise = null;
+    inflightSessionTier = null;
   }
 
   return {

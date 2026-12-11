@@ -242,6 +242,9 @@ export function initShell({
       <a id="as-chip-questions" class="as-chip warn as-chip-pulse" href="/events#ask" style="display:none" title="有待回答的人工提问">
         <span class="as-dot warn"></span><span id="as-chip-q-text">0 待答</span>
       </a>
+      <button type="button" id="as-theater-btn" class="as-chip" title="对称悬空液璃剧场：居中平衡（max 1120px）↔ 铺满全宽" aria-label="切换剧场宽度">
+        <span id="as-theater-pill-label" class="as-chip-label-hide-sm">铺满全宽</span>
+      </button>
       <button type="button" id="as-theme-btn" class="as-chip as-theme-pill${active === 'themes' ? ' info' : ''}" title="20 主题快切与主题中心" aria-label="主题快切" aria-haspopup="dialog" aria-expanded="false">
         <span class="as-pill-ico">${ICON_PALETTE}</span>
         <span id="as-theme-pill-label" class="as-chip-label-hide-sm">主题</span>
@@ -260,6 +263,37 @@ export function initShell({
   `;
 
   document.body.insertBefore(topbar, document.body.firstChild);
+
+  // ── 0. 全站对称悬空液璃剧场（「居中平衡 ↔ 铺满全宽」持久化开关） ──────────
+  const THEATER_STORAGE_KEY = 'agentsoul.theaterMode';
+  const theaterBtn = document.getElementById('as-theater-btn');
+  const theaterLbl = document.getElementById('as-theater-pill-label');
+  function applyTheaterMode(mode) {
+    const normalized = mode === 'centered' ? 'centered' : 'full';
+    document.documentElement.dataset.theater = normalized;
+    if (theaterLbl) {
+      theaterLbl.textContent = normalized === 'centered' ? '居中平衡' : '铺满全宽';
+    }
+    if (theaterBtn) {
+      theaterBtn.classList.toggle('info', normalized === 'centered');
+      theaterBtn.title = normalized === 'centered'
+        ? '当前：居中平衡对称悬空液璃剧场（max 1120px）· 点击切换铺满全宽'
+        : '当前：铺满全宽工作区 · 点击切换居中平衡液璃剧场';
+    }
+    try { localStorage.setItem(THEATER_STORAGE_KEY, normalized); } catch {}
+  }
+  let initialTheater = 'full';
+  try {
+    const savedTheater = localStorage.getItem(THEATER_STORAGE_KEY);
+    if (savedTheater === 'centered' || savedTheater === 'full') initialTheater = savedTheater;
+  } catch {}
+  applyTheaterMode(initialTheater);
+  if (theaterBtn) {
+    theaterBtn.addEventListener('click', () => {
+      const cur = document.documentElement.dataset.theater === 'centered' ? 'centered' : 'full';
+      applyTheaterMode(cur === 'centered' ? 'full' : 'centered');
+    });
+  }
 
   // ── 1. 20 主题分组快切 Popover ─────────────────────────────────────────────
   const popover = document.createElement('div');

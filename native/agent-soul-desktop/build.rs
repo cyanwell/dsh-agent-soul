@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/agentsoul-prism.ico");
     println!("cargo:rerun-if-changed=../../build/assets/agentsoul.ico");
     println!("cargo:rerun-if-env-changed=AGENT_SOUL_SKIN_ASSETS_DIR");
 
@@ -67,13 +68,24 @@ fn resolve_icon_source(manifest_dir: &Path) -> Option<PathBuf> {
         let trimmed = skin_dir.trim();
         if !trimmed.is_empty() {
             let base = PathBuf::from(trimmed);
-            for name in ["agentsoul.ico", "agentsoul-v23.ico", "agentsoul-v22.ico"] {
+            for name in [
+                "agentsoul-prism.ico",
+                "agentsoul.ico",
+                "agentsoul-v23.ico",
+                "agentsoul-v22.ico",
+            ] {
                 let cand = base.join(name);
                 if cand.is_file() {
                     return Some(cand);
                 }
             }
         }
+    }
+
+    // v3.2.0 JOUSKA 液璃典藏：优先采用原生内置液璃星鲸 EXE 图标
+    let prism_ico = manifest_dir.join("assets").join("agentsoul-prism.ico");
+    if prism_ico.is_file() {
+        return Some(prism_ico);
     }
 
     let public_ico = manifest_dir

@@ -1,6 +1,6 @@
 # AgentSoul
 
-> **v3.1.1 更新摘要**：高配设备新增可选 **1024 维 `Qwen3-Embedding-0.6B` 旗舰向量底座**按需一键升级（保留出厂轻量 `512d bge-small-zh` 零体积开箱即用）；支持**双 `model_key` 零覆盖共存**与后台增量建窗、**零停机热过渡**及随时无损切回，已在 Rust 桌面端与 Web 端 ECHO 神经观测台及新手向导第 3 步同步上线。
+> **v3.2.0 更新摘要**：**ECHO v3.2 全面硬化 + 零 `npm install` 唤醒本机 ONNX Reranker (`bge-reranker-v2-m3`) + Layer 0 确定性减法**（80 题 Golden 全满贯 `100%`，552 多跳检索不靠精排已达 `Top-1 92.8% / Top-3 98.7%`）；**Always-On Intent v2.5 情绪认知全链路接通**（自动冷启动 + 存量空库复苏 + 真实对话连续情绪演化 + 零假绿桌面探测 + 原生桌面规则/演化轨工作台）；**原生 Harness Preset 体系 + 按需增强版双层隔离 PTC 引擎**（`soul_ptc_exec` + `soul_ptc_catalog`，Worker + `node:vm` 零宿主异常逃逸、五重熔断、实时 `checkpoint()`、零全局劫持）；**JOUSKA HORIZON×P3R 液璃典藏 6 项原生实装**（全新液璃星鲸图标、18×4K 双画风壁纸、无框光刃灵动岛、01–09 换魂色环/纯赏壁纸、320ms 棱镜虹光扫屏、居中/全宽液璃剧场）；并彻底修复桌面端版本横幅 SemVer 误报防降级、用户气泡 `[复制][引用]` 紧贴零断层与 `make-dist` 双版本一致性硬门禁。
 
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索、只追加账本、人格层与多端活体形象收归独立软件管理，通过标准协议接入任意 AI Harness。
 
@@ -144,6 +144,17 @@ agent-soul/
 ---
 
 ## 最新版本摘要
+
+### 3.2.0 ECHO v3.2 硬化与真机 ONNX Reranker 唤醒、情绪认知全链路接通、按需增强版 PTC + Preset 体系与 JOUSKA 液璃典藏原生化（2026-12-11）
+
+- **ECHO v3.2 全面硬化、真机 ONNX Reranker 唤醒与 Layer 0 确定性减法**：清零 11 项 P0/P1 漏洞（`AGENT_SOUL_READONLY` 零写穿透、14 条遗漏路由对齐 `write-manifest`、多源向量化遍历、LRU 矩阵缓存、单飞防 OOM 锁）；无需 `npm install` 直接复用内置运行库唤醒本机 `bge-reranker-v2-m3` + 标准 SentencePiece 分词 + `210/350` 双段拼接 + 30ms 强符号快轨；修复 4 处读路径真伤（L0 收窄、锚点级防株连废止、CRAG OOV 硬锁与强向量豁免、硬核/弱书名号 2-hop 分层防抢跑）；新增 Layer 0 确定性工具压缩与模板降权（`echo-tool-compact.mjs`）及公共模型下载器（`model-downloader.mjs`，4 个重灾模块净减 524 行重复代码）。80 题 Golden 全满贯 **100%**，蜂巢 552 多跳无精排 `Top-1` 跃升至 **92.8% / Top-3 98.7%**。
+- **情绪认知（Always-On Intent v2.5）彻底接通**：对齐 JS Fallback 与 Rust 3 条种子规则，新增首次自动冷启动与存量 83 字节空 `rulebook.json` 平滑复苏；修复 `desktop-sample` 空体假绿（真实单次探测失败返 HTTP 422）与默认规则池锁定 400 报错；打通 `AgentLoop.turn → EventBus → EmotionEngine → SSE` 实时 Valence/Arousal 阻尼演化闭环；Rust 原生桌面端补齐冷启动引导卡、传感器开关、气质预设、规则行内启停删除与近期对话情绪演化轨。
+- **按需增强版 PTC 引擎 + 5 套原生 Harness Preset**：新增 `soul_ptc_exec` + `soul_ptc_catalog` 按需双工具（平时所有原生工具照常直连一步一回头，需要批量/并发聚合时按需调起，零常驻签名 Token 税）；落地 Worker Thread + `node:vm` 双层隔离沙箱（VM 内部参数纯值收敛 + 宿主桥接零异常穿透，阻断 `process/fetch/require/constructor` 与宿主 Error 原型链逃逸）、支持 `Promise.all` 并发、`checkpoint()` 实时流进度条、`abortRun()` 早停、五重硬熔断与凭据脱敏、单调权限收敛；内置 `yanqing-all` / `yanqing-standard` / `yanqing-distill` / `yanqing-coder` / `yanqing-social-readonly` 5 套 Preset + 自定义持久化，桌面端与 Web 顶栏同步上线 Preset 切换胶囊与按需 PTC 开关。
+- **JOUSKA HORIZON×P3R 液璃典藏 6 项原生实装 + 双端 UX 缺陷根治**：集成全新液璃星鲸图标（EXE/任务栏/托盘/灵动岛全覆盖）、18×4K 双画风壁纸零配置发现、HORIZON 无框光刃灵动岛、左侧 01–09 旗舰模型换魂色环/攻立速切/纯矢量四角星一键纯赏壁纸（`Esc` 恢复）、320ms 棱镜虹光斜扫与输入框角色流光束、以及全站居中/全宽液璃剧场切换（完整保留纯白极简低功耗模式 0 GPU 浪费）；彻底修复桌面端 `Core > Desktop` 版本横幅 SemVer 误报降级乌龙（并在 `make-dist.mjs` 焊死双版本一致性硬门禁）与用户气泡 `[复制][引用]` 远距断层自动隐藏问题。
+
+### 3.1.1 Qwen3-Embedding-0.6B 旗舰向量底座与 15.6 GB 生产库 25.5× 极速热缓存（2026-12-11）
+
+- 高配设备新增可选 1024 维 `Qwen3-Embedding-0.6B` ONNX INT8 按需一键升级（双 `model_key` 零覆盖共存、后台增量建窗、随时无损切回），修复 `echo-vector-cache.mjs` 缓存键为规范化 `dbPath`，使 15.6 GB 生产库热召回从 `10.1s` 降至 `397ms`（25.5× 提速）。
 
 ### 3.1.0 ECHO v3.1 脏库可逆自净与元认知盲区地图、AuraBot 纯 Rust 全灭虫与 Harness 原生会话体验升级（2026-12-11）
 

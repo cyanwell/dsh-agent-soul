@@ -51,6 +51,21 @@ export const EMOTION_META = Object.freeze({
   sleepy:  { code: 'sleepy',  cluster: 'C_SOFT_QUIET', zh: '慵懒留白', posture: '极简轻声、留白感强，不打扰不追问也绝不催睡' },
 });
 
+export const EMOTION_VA_ANCHORS = Object.freeze({
+  neutral: { v: 0.0,   a: 0.15 },
+  happy:   { v: 0.78,  a: 0.72 },
+  tease:   { v: 0.52,  a: 0.64 },
+  warm:    { v: 0.65,  a: 0.34 },
+  think:   { v: 0.08,  a: 0.42 },
+  curious: { v: 0.38,  a: 0.58 },
+  shock:   { v: -0.35, a: 0.88 },
+  shy:     { v: 0.32,  a: 0.54 },
+  pout:    { v: -0.45, a: 0.62 },
+  sleepy:  { v: 0.05,  a: 0.12 },
+});
+
+const MAX_EMOTION_TIMELINE = 24;
+
 export const BIAS_PRESETS = Object.freeze({
   balanced: {
     code: 'balanced',
@@ -797,12 +812,16 @@ export function runCalibrationOnSamples({
 /**
  * Stateful, disk-persisted Emotion Engine controller owned by the plugin runtime.
  */
-export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {} } = {}) {
+export function createEmotionEngine({ pluginDataDir, dataDir = '', onStateChanged = null, log = () => {} } = {}) {
   const statePath = path.join(pluginDataDir, 'emotion-state.json');
   const profileCompatPath = path.join(pluginDataDir, 'emotion-profile.json');
+  let stateChangedCb = typeof onStateChanged === 'function' ? onStateChanged : null;
 
   const saved = readJsonSafe(statePath);
   const compatProfile = !saved ? readJsonSafe(profileCompatPath) : null;
+
+  const savedLive = (saved?.liveState && typeof saved.liveState === 'object') ? saved.liveState : {};
+  const initDom = EMOTION_META[savedLive.dominantEmotion] ? savedLive.dominantEmotion : 'neutral';
 
   const state = {
     version: 1,
@@ -818,6 +837,16 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
     recentEmotions: Array.isArray(saved?.recentEmotions) ? saved.recentEmotions.slice(-10) : [],
     lastEmotionByRule: (saved?.lastEmotionByRule && typeof saved.lastEmotionByRule === 'object') ? { ...saved.lastEmotionByRule } : {},
     byRuleEmotionWindow: (saved?.byRuleEmotionWindow && typeof saved.byRuleEmotionWindow === 'object') ? { ...saved.byRuleEmotionWindow } : {},
+    liveState: {
+      dominantEmotion: initDom,
+      moodValence: round3(clamp(savedLive.moodValence, -1, 1, 0.0)),
+      moodArousal: round3(clamp(savedLive.moodArousal, 0, 1, 0.15)),
+      intensity: round3(clamp(savedLive.intensity, 0, 1, 0.2)),
+      lastSource: String(savedLive.lastSource || 'init'),
+      lastReason: String(savedLive.lastReason || ''),
+      lastUpdatedAtMs: Number.isFinite(Number(savedLive.lastUpdatedAtMs)) ? Number(savedLive.lastUpdatedAtMs) : Date.now(),
+    },
+    emotionTimeline: Array.isArray(saved?.emotionTimeline) ? saved.emotionTimeline.slice(-MAX_EMOTION_TIMELINE) : [],
     guardStats: Object.assign(
       {
         rawPoolsEvaluated: 0,
@@ -958,12 +987,41 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
     return { ok: true, ruleId: rid, pool: state.ruleEmotionPools[rid], warnings: validated.warnings };
   }
 
-  function toggleRulePoolLock(ruleId, locked) {
+  function notifyStateChanged(rules = []) {
+    if (!stateChangedCb) return;
+    try {
+      stateChangedCb(getStatusSnapshot(rules));
+    } catch {}
+  }
+
+  function setOnStateChanged(fn) {
+    stateChangedCb = typeof fn === 'function' ? fn : null;
+  }
+
+  function toggleRulePoolLock(ruleId, locked, rule = null) {
     const rid = String(ruleId || '').trim();
     if (!rid) return { ok: false, error: 'ruleId 不能为空' };
-    const existing = state.ruleEmotionPools[rid];
+    let existing = state.ruleEmotionPools[rid];
     if (!existing) {
-      return { ok: false, error: '该规则尚未配置自定义或审计情绪池，请先编辑保存后再锁定' };
+      if (!rule || typeof rule !== 'object') {
+        return { ok: false, error: '该规则尚未配置情绪池且未提供规则定义，无法锁定' };
+      }
+      const fallbackItems = buildDynamicFallbackPool(
+        rule.domain || 'mixed',
+        Array.isArray(rule.when?.triggerKind) ? (rule.when.triggerKind[0] || null) : null,
+        state.profile
+      );
+      const validated = validateRuleEmotionPool(fallbackItems, rule, state.profile, null);
+      const items = validated.items.length ? validated.items : fallbackItems;
+      existing = {
+        items,
+        locked: Boolean(locked),
+        source: 'user_locked_default',
+        updatedAt: new Date().toISOString(),
+      };
+      state.ruleEmotionPools[rid] = existing;
+      persist();
+      return { ok: true, ruleId: rid, pool: existing, materializedDefault: true };
     }
     existing.locked = Boolean(locked);
     existing.updatedAt = new Date().toISOString();
@@ -1011,12 +1069,186 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
     });
   }
 
+  function applyDecayToLiveState(nowMs) {
+    const prevMs = Number(state.liveState.lastUpdatedAtMs) || nowMs;
+    const dtSec = Math.max(0, (nowMs - prevMs) / 1000);
+    const vTau = Math.max(1.0, Number(state.profile.valenceDecaySec) || 22.0);
+    const aTau = Math.max(1.0, Number(state.profile.arousalDecaySec) || 6.0);
+    const vFactor = Math.exp(-dtSec / vTau);
+    const aFactor = Math.exp(-dtSec / aTau);
+    const baseArousal = EMOTION_VA_ANCHORS.neutral.a;
+    const decayedValence = state.liveState.moodValence * vFactor;
+    const decayedArousal = baseArousal + (state.liveState.moodArousal - baseArousal) * aFactor;
+    const decayedIntensity = 0.2 + (state.liveState.intensity - 0.2) * aFactor;
+    return {
+      dtSec,
+      moodValence: round3(clamp(decayedValence, -1, 1, 0.0)),
+      moodArousal: round3(clamp(decayedArousal, 0, 1, baseArousal)),
+      intensity: round3(clamp(decayedIntensity, 0, 1, 0.2)),
+    };
+  }
+
+  function pushTimelinePoint(point) {
+    state.emotionTimeline.push(point);
+    if (state.emotionTimeline.length > MAX_EMOTION_TIMELINE) {
+      state.emotionTimeline.splice(0, state.emotionTimeline.length - MAX_EMOTION_TIMELINE);
+    }
+  }
+
+  /**
+   * 真实对话流驱动的连续情绪状态演化（Valence-Arousal + 指数时间衰减 + 共情/表达双侧分析）。
+   */
+  function observeConversationTurn({
+    sessionId = '',
+    userText = '',
+    assistantText = '',
+    isEngineering = null,
+    source = 'conversation',
+    nowMs = Date.now(),
+  } = {}) {
+    if (!state.enabled) {
+      return { ok: true, skipped: 'disabled', liveState: { ...state.liveState } };
+    }
+    const ts = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const uStr = String(userText || '').trim();
+    const aStr = String(assistantText || '').trim();
+    if (!uStr && !aStr) {
+      return { ok: true, skipped: 'empty', liveState: { ...state.liveState } };
+    }
+
+    const decayed = applyDecayToLiveState(ts);
+    const eng = typeof isEngineering === 'boolean'
+      ? isEngineering
+      : (ENG_CONTEXT_RE.test(uStr) || ENG_CONTEXT_RE.test(aStr) || CODE_FENCE_RE.test(uStr) || CODE_FENCE_RE.test(aStr));
+
+    const aEval = aStr ? evaluateSample({ role: 'assistant', text: aStr }, state.profile) : { kind: 'noise', emotion: 'neutral', inlineTag: false };
+    const uEval = uStr ? evaluateSample({ role: 'user', text: uStr }, state.profile) : { kind: 'noise', emotion: 'neutral', inlineTag: false };
+
+    let chosen = 'neutral';
+    let driveWeight = 0.25;
+    let reason = '平稳对话衰减';
+
+    if (aEval.kind === 'active' && aEval.emotion !== 'neutral') {
+      chosen = aEval.emotion;
+      driveWeight = aEval.inlineTag ? 0.85 : 0.65;
+      reason = aEval.inlineTag
+        ? `助手句内标签 [e:${chosen}] 显式触发`
+        : `助手回复语义触发「${EMOTION_META[chosen]?.zh || chosen}」`;
+    } else if (uEval.kind === 'active' && uEval.emotion !== 'neutral') {
+      // 倾听共情映射：用户情绪触发伴随式回应（强度受 listenerIntensityCap 约束）
+      const empathyMap = {
+        happy: 'happy',
+        tease: 'tease',
+        warm: 'warm',
+        think: 'think',
+        curious: 'curious',
+        shock: eng ? 'think' : 'shock',
+        shy: 'warm',
+        pout: 'warm',
+        sleepy: 'warm',
+      };
+      chosen = empathyMap[uEval.emotion] || uEval.emotion;
+      const cap = clamp(state.profile.listenerIntensityCap, 0.20, 0.52, 0.35);
+      driveWeight = Math.min(0.65, cap + 0.22);
+      reason = `共情响应用户情绪「${EMOTION_META[uEval.emotion]?.zh || uEval.emotion}」→「${EMOTION_META[chosen]?.zh || chosen}」`;
+    } else if (eng) {
+      chosen = 'think';
+      driveWeight = 0.38;
+      reason = '工程/代码语境保持冷静专注';
+    } else if (decayed.dtSec < Math.max(10, state.profile.valenceDecaySec) && Math.abs(decayed.moodValence) >= 0.15) {
+      chosen = state.liveState.dominantEmotion;
+      driveWeight = 0.12;
+      reason = '延续上一轮余温并自然衰减';
+    }
+
+    const anchor = EMOTION_VA_ANCHORS[chosen] || EMOTION_VA_ANCHORS.neutral;
+    const sens = chosen === 'neutral' ? 1.0 : Number(state.profile.emotionSensitivities?.[chosen] ?? 1.0);
+    const amp = clamp(state.profile.globalAmpScale, 0.65, 1.35, 1.0);
+    const effGain = clamp(driveWeight * Math.pow(Math.max(0.3, sens), 0.45) * amp, 0.12, 0.92, 0.5);
+
+    const nextValence = round3(clamp(decayed.moodValence * (1 - effGain) + anchor.v * effGain, -1, 1, 0.0));
+    const nextArousal = round3(clamp(decayed.moodArousal * (1 - effGain) + anchor.a * effGain, 0, 1, 0.15));
+    const mag = Math.sqrt(nextValence * nextValence * 0.6 + nextArousal * nextArousal * 0.4);
+    const nextIntensity = round3(clamp(chosen === 'neutral' ? Math.max(0.15, mag * 0.65) : Math.max(0.30, mag * amp), 0, 1, 0.2));
+
+    state.liveState = {
+      dominantEmotion: chosen,
+      moodValence: nextValence,
+      moodArousal: nextArousal,
+      intensity: nextIntensity,
+      lastSource: String(source || 'conversation'),
+      lastReason: reason,
+      lastUpdatedAtMs: ts,
+    };
+
+    if (chosen !== 'neutral') {
+      state.recentEmotions.push(chosen);
+      if (state.recentEmotions.length > 10) state.recentEmotions.shift();
+    }
+
+    const meta = EMOTION_META[chosen] || EMOTION_META.neutral;
+    const entry = {
+      atMs: ts,
+      at: new Date(ts).toISOString(),
+      sessionId: String(sessionId || ''),
+      emotion: chosen,
+      emotionZh: meta.zh,
+      cluster: meta.cluster,
+      moodValence: nextValence,
+      moodArousal: nextArousal,
+      intensity: nextIntensity,
+      source: String(source || 'conversation'),
+      reason,
+    };
+    pushTimelinePoint(entry);
+    persist();
+    notifyStateChanged();
+    return {
+      ok: true,
+      liveState: { ...state.liveState },
+      entry,
+    };
+  }
+
   function recordEmittedEmotion(ruleKey, emotion) {
     if (!state.enabled || !emotion) return;
+    const ts = Date.now();
     state.recentEmotions.push(emotion);
     if (state.recentEmotions.length > 10) state.recentEmotions.shift();
     if (ruleKey) state.lastEmotionByRule[ruleKey] = emotion;
+
+    const clean = EMOTION_META[emotion] ? emotion : 'neutral';
+    const decayed = applyDecayToLiveState(ts);
+    const anchor = EMOTION_VA_ANCHORS[clean] || EMOTION_VA_ANCHORS.neutral;
+    const amp = clamp(state.profile.globalAmpScale, 0.65, 1.35, 1.0);
+    const gain = 0.6;
+    const nextValence = round3(clamp(decayed.moodValence * (1 - gain) + anchor.v * gain, -1, 1, 0.0));
+    const nextArousal = round3(clamp(decayed.moodArousal * (1 - gain) + anchor.a * gain, 0, 1, 0.15));
+    const nextIntensity = round3(clamp(Math.max(0.35, Math.sqrt(nextValence * nextValence * 0.6 + nextArousal * nextArousal * 0.4) * amp), 0, 1, 0.35));
+    state.liveState = {
+      dominantEmotion: clean,
+      moodValence: nextValence,
+      moodArousal: nextArousal,
+      intensity: nextIntensity,
+      lastSource: 'proactive_outreach',
+      lastReason: `主动触达规则(${ruleKey || 'rule'})触发「${EMOTION_META[clean]?.zh || clean}」`,
+      lastUpdatedAtMs: ts,
+    };
+    pushTimelinePoint({
+      atMs: ts,
+      at: new Date(ts).toISOString(),
+      sessionId: '',
+      emotion: clean,
+      emotionZh: EMOTION_META[clean]?.zh || clean,
+      cluster: EMOTION_META[clean]?.cluster || 'C_WARM',
+      moodValence: nextValence,
+      moodArousal: nextArousal,
+      intensity: nextIntensity,
+      source: 'proactive_outreach',
+      reason: state.liveState.lastReason,
+    });
     persist();
+    notifyStateChanged();
   }
 
   function recordEmotionFeedback(ruleId, emotion, action) {
@@ -1189,6 +1421,12 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
 
     return {
       enabled: state.enabled,
+      dominantEmotion: state.liveState.dominantEmotion,
+      moodValence: state.liveState.moodValence,
+      moodArousal: state.liveState.moodArousal,
+      intensity: state.liveState.intensity,
+      liveState: { ...state.liveState },
+      emotionTimeline: state.emotionTimeline.slice(-MAX_EMOTION_TIMELINE),
       profilePath: profileCompatPath,
       calibrationConfig: { ...state.calibrationConfig },
       profile: { ...state.profile, emotionSensitivities: { ...state.profile.emotionSensitivities } },
@@ -1209,6 +1447,7 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
   return {
     isEnabled: () => state.enabled,
     setEnabled,
+    setOnStateChanged,
     updateCalibrationConfig,
     calibrate,
     updateProfile,
@@ -1217,6 +1456,7 @@ export function createEmotionEngine({ pluginDataDir, dataDir = '', log = () => {
     resetRulePool,
     pruneDeletedRules,
     pickForEvent,
+    observeConversationTurn,
     recordEmittedEmotion,
     recordEmotionFeedback,
     applyAuditEmotionPools,

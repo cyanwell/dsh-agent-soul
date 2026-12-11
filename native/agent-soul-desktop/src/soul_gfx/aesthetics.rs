@@ -826,6 +826,281 @@ pub fn paint_p3r_diagonal_wipe(
     }
 }
 
+/// 3b. JOUSKA v3.2 棱镜虹光斜扫换魂转场（320ms 源角色色 -> 目标角色色融合多光谱折射光刃）。
+///
+/// 纯 GPU 轻量凸多边形绘制、零阻塞 UI；`progress_0_to_1 <= 0.001` 或 `>= 0.999` 时零绘制返回。
+pub fn paint_p3r_prism_wipe(
+    painter: &Painter,
+    rect: Rect,
+    progress_0_to_1: f32,
+    from_accent: Color32,
+    to_accent: Color32,
+    crimson_accent: Color32,
+) {
+    if !progress_0_to_1.is_finite()
+        || progress_0_to_1 <= 0.001
+        || progress_0_to_1 >= 0.999
+        || rect.width() < 8.0
+        || rect.height() < 8.0
+    {
+        return;
+    }
+
+    let p = progress_0_to_1.clamp(0.0, 1.0);
+    // 弹簧急停缓出曲线：瞬间切入 + 丝滑棱镜消散
+    let ease = 1.0 - (1.0 - p).powi(3);
+    let envelope = (p * PI).sin().powf(0.62);
+
+    let clipped = painter.with_clip_rect(rect);
+    let w = rect.width();
+    let h = rect.height();
+    let slant = h * 0.36;
+    let sweep_span = w + slant * 2.3;
+    let lead_x = rect.left() - slant * 1.15 + sweep_span * ease;
+
+    let push_band = |x_center: f32, band_w: f32, col: Color32| {
+        let half = band_w * 0.5;
+        let pts = vec![
+            pos2(x_center - half + slant * 0.5, rect.top() - 4.0),
+            pos2(x_center + half + slant * 0.5, rect.top() - 4.0),
+            pos2(x_center + half - slant * 0.5, rect.bottom() + 4.0),
+            pos2(x_center - half - slant * 0.5, rect.bottom() + 4.0),
+        ];
+        clipped.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    };
+
+    // 1. 深空残影拖尾翼（融合源角色色暗调）
+    let deep_tail = palette::mix_color(Color32::from_rgb(0x06, 0x13, 0x36), from_accent, 0.24, 255);
+    push_band(
+        lead_x - 84.0,
+        (w * 0.22).clamp(64.0, 210.0),
+        palette::with_alpha(deep_tail, (124.0 * envelope) as u8),
+    );
+
+    // 2. 棱镜光谱色散三层：源角色余韵 -> 虹光过渡带 -> 目标角色能量带
+    let prism_mid = palette::mix_color(from_accent, to_accent, 0.5, 255);
+    let prism_violet = palette::mix_color(
+        prism_mid,
+        Color32::from_rgb(0xA8, 0x55, 0xF7),
+        0.38,
+        255,
+    );
+    push_band(
+        lead_x - 52.0,
+        (w * 0.055).clamp(20.0, 56.0),
+        palette::with_alpha(from_accent, (175.0 * envelope) as u8),
+    );
+    push_band(
+        lead_x - 32.0,
+        (w * 0.034).clamp(12.0, 34.0),
+        palette::with_alpha(prism_violet, (182.0 * envelope) as u8),
+    );
+    push_band(
+        lead_x - 18.0,
+        (w * 0.022).clamp(8.0, 22.0),
+        palette::with_alpha(crimson_accent, (165.0 * envelope) as u8),
+    );
+
+    // 3. 目标角色高能主斜切光刃
+    let primary_w = (w * 0.062).clamp(22.0, 62.0);
+    push_band(
+        lead_x,
+        primary_w,
+        palette::with_alpha(to_accent, (226.0 * envelope) as u8),
+    );
+
+    // 4. 锋线钻石白极锐高光棱
+    push_band(
+        lead_x + primary_w * 0.28,
+        (primary_w * 0.19).clamp(3.0, 9.0),
+        Color32::from_rgba_unmultiplied(248, 253, 255, (238.0 * envelope) as u8),
+    );
+
+    // 5. 前导棱镜折射速度细线（冰电青 + 目标色双线）
+    for (offset_x, col, alpha_mul) in [
+        (24.0_f32, to_accent, 0.78_f32),
+        (42.0_f32, prism_mid, 0.48_f32),
+        (58.0_f32, from_accent, 0.26_f32),
+    ] {
+        let sx = lead_x + offset_x;
+        clipped.line_segment(
+            [
+                pos2(sx + slant * 0.5, rect.top()),
+                pos2(sx - slant * 0.5, rect.bottom()),
+            ],
+            Stroke::new(
+                1.25_f32,
+                palette::with_alpha(col, (195.0 * envelope * alpha_mul) as u8),
+            ),
+        );
+    }
+}
+
+/// 3c. JOUSKA v3.2 输入框角色同步边缘流光束（柔和呼吸、不刺眼、不挡文字）。
+///
+/// - `focus_strength` in `0.0..=1.0`：聚焦/流式生成/拖拽活跃态渐强；
+/// - `MotionMode::Off` 时仅绘制极克制静态微边，零动画重绘。
+pub fn paint_composer_role_beam(
+    painter: &Painter,
+    rect: Rect,
+    corner_radius: f32,
+    accent_primary: Color32,
+    accent_secondary: Color32,
+    focus_strength: f32,
+    elapsed: f32,
+    motion_mode: MotionMode,
+) {
+    if rect.width() < 24.0 || rect.height() < 16.0 {
+        return;
+    }
+    let focus = focus_strength.clamp(0.0, 1.0);
+    if focus <= 0.02 {
+        return;
+    }
+    let safe_t = if elapsed.is_finite() {
+        elapsed.rem_euclid(10_000.0)
+    } else {
+        0.0
+    };
+
+    if motion_mode == MotionMode::Off {
+        let cr = CornerRadius::same(
+            corner_radius
+                .clamp(0.0, (rect.width().min(rect.height()) * 0.5).min(24.0))
+                .round() as u8,
+        );
+        let col = palette::mix_color(
+            accent_primary,
+            accent_secondary,
+            0.3,
+            (95.0 * focus).clamp(24.0, 118.0) as u8,
+        );
+        painter.rect_stroke(rect, cr, Stroke::new(1.2_f32, col), StrokeKind::Inside);
+        return;
+    }
+
+    let speed = match motion_mode {
+        MotionMode::Full => 1.25_f32,
+        MotionMode::Reduced => 0.35_f32,
+        MotionMode::Off => 0.0_f32,
+    };
+    let breath = 0.78 + 0.22 * (safe_t * 2.1).sin();
+    let beam_angle = (safe_t * speed).rem_euclid(TAU);
+
+    let pts = sample_rounded_rect_perimeter(rect, corner_radius, 56);
+    let n = pts.len();
+    if n < 4 {
+        return;
+    }
+    let center = rect.center();
+    let specular = Color32::from_rgb(0xF5, 0xFB, 0xFF);
+
+    for i in 0..n {
+        let p0 = pts[i];
+        let p1 = pts[(i + 1) % n];
+        let mid = pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        let seg_ang = (mid.y - center.y).atan2(mid.x - center.x);
+        let lag = (beam_angle - seg_ang).rem_euclid(TAU);
+
+        let primary_w = if lag < 1.85 {
+            let u = lag / 1.85;
+            let lead = (lag / 0.16).clamp(0.0, 1.0);
+            lead * (1.0 - u).powf(1.9)
+        } else {
+            0.0
+        };
+        let opp_lag = (lag - PI).rem_euclid(TAU);
+        let secondary_w = if opp_lag < 1.1 {
+            let u = opp_lag / 1.1;
+            let lead = (opp_lag / 0.18).clamp(0.0, 1.0);
+            lead * (1.0 - u).powf(2.0) * 0.42
+        } else {
+            0.0
+        };
+
+        let intensity = (primary_w + secondary_w).clamp(0.0, 1.0) * focus * breath;
+        if intensity <= 0.025 {
+            continue;
+        }
+
+        let grad_t = (lag / 1.85).clamp(0.0, 1.0);
+        let base_rgb = palette::mix_color(accent_primary, accent_secondary, grad_t, 255);
+        let core_rgb = if primary_w > 0.74 {
+            palette::mix_color(base_rgb, specular, (primary_w - 0.74) * 1.25, 255)
+        } else {
+            base_rgb
+        };
+
+        // 柔和低眩光外晕 + 1.35px 细腻流光刃，绝不刺眼不挡字
+        let halo_a = (intensity * 44.0).clamp(0.0, 68.0) as u8;
+        if halo_a > 3 {
+            painter.line_segment(
+                [p0, p1],
+                Stroke::new(3.2_f32, palette::with_alpha(base_rgb, halo_a)),
+            );
+        }
+        let core_a = (intensity * 192.0).clamp(0.0, 210.0) as u8;
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(1.35_f32, palette::with_alpha(core_rgb, core_a)),
+        );
+    }
+}
+
+/// 3d. HORIZON 无框光刃灵动岛底部微光刃高光线（冰电青 / 当前角色主色渐隐光刃）。
+pub fn paint_horizon_island_lightblade(
+    painter: &Painter,
+    island_rect: Rect,
+    primary_accent: Color32,
+    secondary_accent: Color32,
+    crimson_spark: Option<Color32>,
+) {
+    if island_rect.width() < 48.0 || island_rect.height() < 12.0 {
+        return;
+    }
+    let y = island_rect.bottom() - 0.6;
+    let margin_x = (island_rect.height() * 0.42).clamp(12.0, 22.0);
+    let x0 = island_rect.left() + margin_x;
+    let x1 = island_rect.right() - margin_x;
+    if x1 <= x0 + 8.0 {
+        return;
+    }
+
+    let segs = 28usize;
+    let specular = Color32::from_rgb(0xF2, 0xFC, 0xFF);
+    for i in 0..segs {
+        let t0 = i as f32 / segs as f32;
+        let t1 = (i + 1) as f32 / segs as f32;
+        let tm = (t0 + t1) * 0.5;
+        // 中央饱满、两端平滑渐隐
+        let env = (tm * PI).sin().powf(0.85);
+        if env <= 0.03 {
+            continue;
+        }
+        let xa = x0 + (x1 - x0) * t0;
+        let xb = x0 + (x1 - x0) * t1;
+        let base = if let Some(cr) = crimson_spark {
+            if tm < 0.18 {
+                palette::mix_color(cr, primary_accent, tm / 0.18, 255)
+            } else {
+                palette::mix_color(primary_accent, secondary_accent, (tm - 0.18) / 0.82, 255)
+            }
+        } else {
+            palette::mix_color(primary_accent, secondary_accent, tm, 255)
+        };
+        let core_col = palette::mix_color(base, specular, (env - 0.65).max(0.0) * 0.9, 255);
+
+        painter.line_segment(
+            [pos2(xa, y), pos2(xb, y)],
+            Stroke::new(3.6_f32, palette::with_alpha(base, (58.0 * env) as u8)),
+        );
+        painter.line_segment(
+            [pos2(xa, y), pos2(xb, y)],
+            Stroke::new(1.45_f32, palette::with_alpha(core_col, (215.0 * env) as u8)),
+        );
+    }
+}
+
 /// 4. HORIZON 电影级 Rack-Focus 景深柔焦遮罩（供 `Ctrl+K` 指令板、设置弹窗、反馈弹窗复用）。
 ///
 /// - GL 就绪时自动联动 `soul_gfx::blur_cache` L2 Dual-Kawase 真景深模糊快照；
@@ -1070,6 +1345,35 @@ mod tests {
                 paint_rack_focus_scrim(p, screen, 0.0, false);
                 paint_rack_focus_scrim(p, screen, 0.85, false);
                 paint_rack_focus_scrim(p, screen, 0.85, true);
+
+                // 5. JOUSKA v3.2 Prism Wipe + Composer Role Beam + Island Lightblade
+                paint_p3r_prism_wipe(
+                    p,
+                    screen,
+                    0.42,
+                    Color32::from_rgb(0x49, 0xE6, 0xFF),
+                    Color32::from_rgb(0xF5, 0x9E, 0x0B),
+                    p3r.decor_seal,
+                );
+                for mode in [MotionMode::Full, MotionMode::Reduced, MotionMode::Off] {
+                    paint_composer_role_beam(
+                        p,
+                        card,
+                        15.0,
+                        p3r.accent_primary,
+                        p3r.accent_secondary,
+                        1.0,
+                        1.6,
+                        mode,
+                    );
+                }
+                paint_horizon_island_lightblade(
+                    p,
+                    Rect::from_min_size(pos2(120.0, 8.0), vec2(520.0, 34.0)),
+                    p3r.accent_primary,
+                    p3r.accent_secondary,
+                    Some(p3r.decor_seal),
+                );
             });
         });
         assert!(!out.shapes.is_empty());

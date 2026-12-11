@@ -264,15 +264,15 @@ test('1. L0 脊髓反射弧：100 次查询 P95 < 5ms，精准命中硬约束、
     assert.equal(hardRes.trace.l2Ms, 0);
     assert.ok(hardRes.items.some((it) => it.ptr === `墨:${fixture.rowIds.hardRule}`), '应命中 mo_ledger 硬红线');
 
-    // 校验精确符号触发器命中
+    // 校验精确符号触发器命中（v3.2.0：仅人工硬规则短路，exact_symbol 作为旁路提示给 L1）
     const symRes = engine.reflexL0('排查 ECHO_VECTOR_STALE 异常');
-    assert.equal(symRes.bypassedSlowPath, true);
+    assert.equal(symRes.bypassedSlowPath, false);
     assert.ok(symRes.hits.some((h) => h.id === 'rule:symbol:vector-stale' && h.matchedSymbols.includes('echo_vector_stale')));
 
-    // 校验废止旧事实告警热缓存命中 + 附带 supersededWarning + 自动带出最新替代结论
+    // 校验废止旧事实告警热缓存命中（v3.2.0：解除激进短路，转为 L1 旁路附带 supersededWarning + 自动带出最新替代结论）
     const supRes = await engine.evokeMemory('准备运行 legacy-electron-pack.mjs 构建安装包', { mode: REFLEX_MODES.AUTO });
-    assert.equal(supRes.levelUsed, REFLEX_LEVELS.L0);
-    assert.equal(supRes.bypassedSlowPath, true);
+    assert.equal(supRes.levelUsed, REFLEX_LEVELS.L1);
+    assert.equal(supRes.bypassedSlowPath, false);
     assert.ok(supRes.supersededWarning && supRes.supersededWarning.triggered === true, '命中已废止旧事实时必须附带 supersededWarning');
     assert.equal(supRes.supersededWarning.items[0].oldRowId, fixture.rowIds.oldDeploy);
     assert.equal(supRes.supersededWarning.items[0].newRowId, fixture.rowIds.newDeploy);
@@ -317,12 +317,19 @@ test('2. 正向选择自然演化：采纳 3 次自动晋升至 L0_reflex，并�
     assert.equal(r2.wins, 2);
     assert.equal(r2.promoted, false);
 
-    // 第 3 次采纳：fitness 跨过 0.82 且 wins === 3 -> 自动晋升 L0_reflex！
-    const r3 = fitnessStore.recordReward(cardId, { source: 'adopted' });
+    // v3.2.0 默认在线反馈仅温和调权 [0.88, 1.12]，不自动晋升 L0；仅显式 pinnedHardRule 才晋升 L0
+    const r3Online = fitnessStore.recordReward(cardId, { source: 'adopted' });
+    assert.equal(r3Online.tier, FITNESS_TIERS.L1);
+    assert.equal(r3Online.wins, 3);
+    assert.equal(r3Online.promoted, false);
+    const mult = fitnessStore.getFitnessMultiplier(cardId);
+    assert.ok(mult >= 0.88 && mult <= 1.12, `在线温和调权应在 [0.88, 1.12]，实测 ${mult}`);
+
+    // 人工显式置顶硬规则（pinnedHardRule: true）-> 晋升 L0_reflex 并实时进入脊髓反射弧
+    const r3 = fitnessStore.recordReward(cardId, { source: 'adopted', pinnedHardRule: true });
     assert.equal(r3.tier, FITNESS_TIERS.L0);
-    assert.equal(r3.wins, 3);
     assert.equal(r3.missStreak, 0);
-    assert.ok(r3.fitness >= 0.82, `3 次 adopted 后 fitness 应 >= 0.82，实测 ${r3.fitness}`);
+    assert.ok(r3.fitness >= 0.82, `pinnedHardRule 后 fitness 应 >= 0.82，实测 ${r3.fitness}`);
     assert.equal(r3.promoted, true);
 
     const promotedList = fitnessStore.listL0Promoted();
@@ -334,12 +341,12 @@ test('2. 正向选择自然演化：采纳 3 次自动晋升至 L0_reflex，并�
     assert.equal(stats.L1_active, 0);
     assert.equal(stats.L2_dormant, 0);
 
-    // 订阅实时联动：无需手工重启或重建，reflexL0 立即在 < 5ms 内命中该金牌记忆！
+    // 订阅实时联动：无需手工重启或重建，reflexL0 立即在 < 5ms 内命中该人工硬规则！
     const evoked = await engine.evokeMemory('氧化铝坩埚烧结保温几小时？', { mode: REFLEX_MODES.AUTO });
     assert.equal(evoked.levelUsed, REFLEX_LEVELS.L0);
     assert.equal(evoked.bypassedSlowPath, true);
     assert.ok(evoked.trace.l0Ms < 5);
-    assert.ok(evoked.items.some((it) => it.id === cardId && it.category === 'fitness_promoted'));
+    assert.ok(evoked.items.some((it) => it.id === cardId && it.pinnedHardRule === true));
 
     engine.dispose();
   } finally {
@@ -379,11 +386,12 @@ test('3. 负向淘汰沉降 L2_dormant + 全忆永不删：L1 彻底静默降噪
     assert.equal(before.verdict, 'high');
     assert.ok(before.items.some((it) => it.key === siliconeId), '沉降前 L1 应正常召回硅胶发泡记忆');
 
-    // 3b. 先模拟该卡曾晋升 L0，再验证连续 3 次 ignored 立即移出 L0 并沉降 L2_dormant
+    // 3b. 先模拟该卡经人工置顶晋升 L0，再验证 superseded 立即移出 L0 并沉降 L2_dormant
     const ceramicId = fixture.wordKeys.ceramic;
     for (let i = 0; i < 3; i += 1) {
       fitnessStore.recordReward(ceramicId, {
         source: 'adopted',
+        pinnedHardRule: true,
         meta: { triggers: ['氧化铝坩埚'], text: '高温烧结实验记录：氧化铝坩埚在 1450 度保温 4 小时后无裂纹，晶粒均匀。' },
       });
     }
@@ -400,7 +408,7 @@ test('3. 负向淘汰沉降 L2_dormant + 全忆永不删：L1 彻底静默降噪
     assert.equal(blockedRes.blockedBySuperseded, true);
     assert.equal(blockedRes.tier, FITNESS_TIERS.L2);
 
-    // 3c. 对硅胶发泡记忆连续 3 次 ignored -> 自动沉降回 L2_dormant
+    // 3c. v3.2.0：连续 3 次普通 ignored 不再自动封杀；显式 dismissed / allowAutoDormantOnIgnored 才沉降回 L2_dormant
     const p1 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
     assert.equal(p1.missStreak, 1);
     assert.equal(p1.tier, FITNESS_TIERS.L1);
@@ -409,11 +417,14 @@ test('3. 负向淘汰沉降 L2_dormant + 全忆永不删：L1 彻底静默降噪
     assert.equal(p2.missStreak, 2);
     assert.equal(p2.tier, FITNESS_TIERS.L1);
 
-    const p3 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
-    assert.equal(p3.missStreak, 3);
+    const p3Online = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
+    assert.equal(p3Online.missStreak, 3);
+    assert.equal(p3Online.tier, FITNESS_TIERS.L1, 'v3.2.0 在线 3 次未引用不再自动封杀 L2_dormant');
+
+    const p3 = fitnessStore.recordPenalty(siliconeId, { source: 'dismissed', force: true });
     assert.equal(p3.tier, FITNESS_TIERS.L2);
     assert.equal(fitnessStore.isDormant(siliconeId), true);
-    assert.ok(p3.fitness < 0.25, `连续 3 次 ignored 后 fitness 应 < 0.25，实测 ${p3.fitness}`);
+    assert.ok(p3.fitness < 0.25, `人工 dismissed 后 fitness 应 < 0.25，实测 ${p3.fitness}`);
 
     // 3d. L1 主动唤起：已沉降进 L2_dormant 的硅胶记忆不再主动跳出吵人！
     const afterL1 = await engine.evokeMemory('硅胶发泡工艺辊压间隙和邵氏硬度是多少？', { mode: REFLEX_MODES.AUTO });
@@ -461,9 +472,13 @@ test('4. 周期性温和时间衰减（applyIdleDecay）与硬红线豁免保护
   const store = createMemoryFitnessStore({ inMemory: true });
   const t0 = Date.UTC(2026, 0, 1, 0, 0, 0);
 
-  // 普通记忆卡：3 次 adopted 晋升 L0_reflex
+  // 普通记忆卡：显式开启 allowAutoPromoteL0 测试非硬红线 L0 衰减路径
   for (let i = 0; i < 3; i += 1) {
-    store.recordReward('card:ephemeral-tip', { source: 'adopted', nowMs: t0 + i * 1000 });
+    store.recordReward('card:ephemeral-tip', {
+      source: 'adopted',
+      allowAutoPromoteL0: true,
+      nowMs: t0 + i * 1000,
+    });
   }
   // 硬红线记忆卡：同样晋升 L0_reflex，但标记 pinnedHardRule: true
   for (let i = 0; i < 3; i += 1) {
@@ -503,12 +518,13 @@ test('5. 原子 JSON 持久化重启零丢失（.tmp -> rename 无残余临时�
     for (let i = 0; i < 3; i += 1) {
       storeA.recordReward('mem:gold-1', {
         source: 'adopted',
+        pinnedHardRule: true,
         meta: { ptr: 'log:s1#1', triggers: ['核心部署'] },
       });
     }
     storeA.recordReward('mem:active-2', { source: 'cited' });
     for (let i = 0; i < 3; i += 1) {
-      storeA.recordPenalty('mem:noisy-3', { source: 'ignored' });
+      storeA.recordPenalty('mem:noisy-3', { source: 'dismissed' });
     }
     storeA.recordPenalty('mem:old-4', { source: 'superseded', reason: '已由新方案取代' });
 
@@ -531,7 +547,7 @@ test('5. 原子 JSON 持久化重启零丢失（.tmp -> rename 无残余临时�
     assert.equal(storeB.isDormant('mem:noisy-3'), true);
     assert.equal(storeB.isDormant('mem:old-4'), true);
     assert.equal(storeB.listL0Promoted().length, 1);
-    assert.ok(storeB.getFitnessMultiplier('mem:gold-1') > 1.10);
+    assert.ok(storeB.getFitnessMultiplier('mem:gold-1') >= 1.05 && storeB.getFitnessMultiplier('mem:gold-1') <= 1.12);
     assert.ok(storeB.getFitnessMultiplier('mem:noisy-3') <= 0.25);
   } finally {
     cleanupDir(dir);
@@ -585,8 +601,8 @@ test('6. 负样本彻底静默闭嘴（L0 + L1 CRAG）& L1 适应度温和加权
       assert.ok(ambigRes.items[0].ptr);
       assert.equal(ambigRes.items[0].snippet, undefined, 'ambiguous 模式下不应吐出整段正文噪音');
     } else {
-      // 若严苛门槛直接判 abstain，也符合宁缺毋滥原则；同时用低阈值显式验证 ambiguous 门牌分支
-      const forcedAmbig = await engine.reflexL1('关于咖啡豆烘焙曲线与水温萃取和研磨颗粒度对比研究', {
+      // 若严苛门槛或 OOV 硬锁直接判 abstain，也符合宁缺毋滥原则；同时用库内词+高门槛显式验证 ambiguous 门牌分支
+      const forcedAmbig = await engine.reflexL1('咖啡豆烘焙曲线浅中度酸质', {
         cragThresholds: { highConfidence: 0.99, highLexicalMin: 0.99, abstainConfidence: 0.10 },
       });
       assert.equal(forcedAmbig.verdict, 'ambiguous');
@@ -628,10 +644,10 @@ test('7. 按需补水 L0 晋升卡 + refreshL0Index 热刷新新废止事实 + r
   const fixture = buildReflexFixture(dir);
   try {
     const fitnessStore = createMemoryFitnessStore({ inMemory: true });
-    // 不传 meta.text，仅凭 log:sess-ceramic-lab#seq=1 门牌晋升 L0，验证引擎自动从 SQLite 补水原文
+    // 不传 meta.text，仅凭 log:sess-ceramic-lab#seq=1 门牌人工置顶 L0，验证引擎自动从 SQLite 补水原文
     const ptrId = 'log:sess-ceramic-lab#seq=1';
     for (let i = 0; i < 3; i += 1) {
-      fitnessStore.recordReward(ptrId, { source: 'adopted' });
+      fitnessStore.recordReward(ptrId, { source: 'adopted', pinnedHardRule: true });
     }
     assert.equal(fitnessStore.isL0(ptrId), true);
 
@@ -677,7 +693,9 @@ test('7. 按需补水 L0 晋升卡 + refreshL0Index 热刷新新废止事实 + r
     assert.ok(refreshed.counts.supersededWarnings >= 2);
 
     const portRes = await engine.evokeMemory('连不上 legacy_debug_port_8999 怎么办？', { mode: REFLEX_MODES.AUTO });
-    assert.equal(portRes.levelUsed, REFLEX_LEVELS.L0);
+    assert.equal(portRes.levelUsed, REFLEX_LEVELS.L1);
+    assert.equal(portRes.bypassedSlowPath, false);
+    assert.ok(portRes.supersededWarning && portRes.supersededWarning.triggered === true);
     assert.ok(portRes.supersededWarning && portRes.supersededWarning.triggered === true);
     assert.ok(portRes.supersededWarning.message.includes('soul_service_port_7310'));
 

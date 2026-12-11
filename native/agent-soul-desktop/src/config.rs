@@ -230,6 +230,39 @@ fn parse_clean_version_str(raw: &str) -> Option<String> {
     Some(ver.to_string())
 }
 
+/// 解析严格 SemVer 核心三元组 `(major, minor, patch)`：
+/// 剥除空白与前导 `v`/`V`，忽略 `-prerelease` 与 `+build` 后缀，按数值逐段解析。
+pub fn parse_semver_core(ver: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = ver.trim().trim_start_matches('\u{feff}').trim();
+    let trimmed = trimmed.trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let core = no_build.split('-').next().unwrap_or(no_build).trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 严格 SemVer 数值比较（剥除前导 `v`/`V` 并忽略 `-prerelease` / `+build` 后按 `major.minor.patch` 比较）。
+/// 若任一方无法解析为有效 SemVer，则回退为去前导 `v` 后的大小写不敏感字典序，绝不 panic。
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_semver_core(a), parse_semver_core(b)) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        _ => {
+            let na = a.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+            let nb = b.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+            na.cmp(&nb)
+        }
+    }
+}
+
 /// 轻量 SemVer 解析（兼容可选 `v`/`V` 前缀与 `-prerelease` 后缀），用于判断新旧版本大小。
 fn parse_semver_tuple(ver: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = ver.trim().trim_start_matches(['v', 'V']);
@@ -567,8 +600,8 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
     }
 }
 
-/// 编译期内嵌的官方应用图标（256x256 PNG），避免依赖外部磁盘路径或默认系统白纸图标。
-pub const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
+/// 编译期内嵌的官方液璃星鲸应用图标（256x256 PNG），覆盖窗口标题栏、系统托盘与顶栏品牌 Logo。
+pub const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../assets/agentsoul-prism-256.png");
 
 /// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 `egui::ColorImage`，供顶栏左上角品牌图标无磁盘兜底。
 pub fn load_embedded_app_icon_color_image() -> Option<egui::ColorImage> {
@@ -701,5 +734,18 @@ mod tests {
         assert!(!tmp_root.join("current.txt").exists());
 
         let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn compare_semver_handles_numeric_ordering_and_prefixes() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("3.1.1", "3.0.1"), Ordering::Greater);
+        assert_eq!(compare_semver("3.2.0", "3.1.1"), Ordering::Greater);
+        assert_eq!(compare_semver("3.1.10", "3.1.2"), Ordering::Greater);
+        assert_eq!(compare_semver("3.2.0", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("v3.2.0", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("v3.2.0-rc.1", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("3.0.1", "3.1.1"), Ordering::Less);
+        assert_eq!(compare_semver("2.9.9", "3.0.0"), Ordering::Less);
     }
 }

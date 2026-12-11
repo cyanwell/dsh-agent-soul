@@ -414,9 +414,11 @@ pub fn render_composer(
     }
 
     // 4. 超级输入舱主体 `soul_gfx` SDF 表面（01 45°斜切 / 02 液态折射 / 03&08 宣纸细墨方框 / 09 菱形双细线）
+    let te_id = Id::new("workspace_composer_input");
+    let composer_focused = !read_only_archived && ui.memory(|m| m.has_focus(te_id));
     let comp_accent = if composer_state.drag_hover_active {
         Some(tp.accent_highlight)
-    } else if streaming {
+    } else if streaming || composer_focused {
         Some(tp.accent_primary)
     } else {
         None
@@ -552,8 +554,7 @@ pub fn render_composer(
                 );
             } else {
                 // 先在 TextEdit 消费前检测 IME 状态、无 Shift 的 Enter 提交、以及 Ctrl+V 图片粘贴
-                let te_id = Id::new("workspace_composer_input");
-                let has_focus = ui.memory(|m| m.has_focus(te_id));
+                let has_focus = composer_focused;
                 let now = std::time::Instant::now();
 
                 // 跟踪本帧 IME 事件与文本粘贴事件，避免中文输入法按 Enter 上屏英文时误发送
@@ -870,6 +871,53 @@ pub fn render_composer(
         comp_inner.response.rect,
         &comp_st,
     );
+
+    // 4f. JOUSKA v3.2 输入框角色同步边缘流光束（与当前 01-09 P3R 角色主色 / 主题主色同步，
+    // 焦点或流式/拖拽活跃态柔和呼吸；纯白极简低功耗模式与宣纸编辑风物理跳过，0 GPU 浪费）
+    if !crate::theme::is_low_power_lite_mode() && !is_editorial {
+        let motion_mode = crate::theme::active_motion_mode();
+        let active_beam = composer_focused || streaming || composer_state.drag_hover_active;
+        let focus_t = crate::ui_motion::animate_bool(
+            ui.ctx(),
+            Id::new("workspace_composer_role_beam_focus"),
+            active_beam,
+            0.18,
+        );
+        let is_p3r_or_horizon = matches!(
+            cur_theme,
+            ThemeId::P3rReload
+                | ThemeId::HorizonVoid
+                | ThemeId::HorizonPorcelain
+                | ThemeId::SpatialAstralStudy
+        );
+        let eff_strength = if is_p3r_or_horizon {
+            (0.24 + 0.76 * focus_t).clamp(0.0, 1.0)
+        } else {
+            focus_t
+        };
+        if eff_strength > 0.02 {
+            let beam_radius = if tp.use_chamfer { 3.0 } else { 15.0 };
+            let beam_primary = if composer_state.drag_hover_active {
+                tp.accent_highlight
+            } else {
+                tp.accent_primary
+            };
+            crate::liquid_glass::paint_composer_role_beam(
+                ui.painter(),
+                comp_inner.response.rect.shrink(0.5),
+                beam_radius,
+                beam_primary,
+                tp.accent_secondary,
+                eff_strength,
+                elapsed,
+                motion_mode,
+            );
+            if active_beam && motion_mode != crate::theme::MotionMode::Off {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+            }
+        }
+    }
 
     actions
 }

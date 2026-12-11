@@ -36,6 +36,7 @@ use crate::models::{
     EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
     EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
     EchoEmbedderActionResponse, EchoEmbedderStatusResponse,
+    HarnessPresetsResponse, SessionPresetResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -604,6 +605,18 @@ pub enum ApiExtEvent {
     AlwaysOnAction {
         action: String,
         result: Result<Value, String>,
+    },
+    /// v3.2.0 原生 Harness 运行预设列表（`GET /api/harness/presets`）
+    HarnessPresets(Result<HarnessPresetsResponse, String>),
+    /// v3.2.0 查询指定会话的 Preset 与按需 PTC 开关状态（`GET /api/harness/session/preset`）
+    SessionPreset {
+        session_id: String,
+        result: Result<SessionPresetResponse, String>,
+    },
+    /// v3.2.0 切换指定会话的 Preset 或按需 PTC 开关回执（`POST /api/harness/session/preset`）
+    SessionPresetSet {
+        session_id: String,
+        result: Result<SessionPresetResponse, String>,
     },
 }
 
@@ -3800,6 +3813,97 @@ impl ApiHub {
                 &tx_ext,
                 &repaint,
                 ApiExtEvent::HarnessEngine {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取全部内置与自定义 Harness 运行预设（`GET /api/harness/presets`）。
+    pub fn fetch_harness_presets(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<HarnessPresetsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/harness/presets",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::HarnessPresets(res));
+        });
+    }
+
+    /// 读取指定会话生效的 Preset 与按需 PTC 开关状态（`GET /api/harness/session/preset?sessionId=...`）。
+    pub fn fetch_session_preset(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let trimmed = session_id.trim();
+            let ep = if trimmed.is_empty() {
+                "/api/harness/session/preset".to_string()
+            } else {
+                let qs = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("sessionId", trimmed)
+                    .finish();
+                format!("/api/harness/session/preset?{qs}")
+            };
+            let res = request_json_lenient::<SessionPresetResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionPreset {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 切换指定会话的 Preset 或按需 PTC 开关（`POST /api/harness/session/preset`）。
+    pub fn set_session_preset(
+        &self,
+        session_id: String,
+        preset_id: Option<String>,
+        ptc_enabled: Option<bool>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            map.insert("sessionId".to_string(), Value::String(session_id.clone()));
+            if let Some(pid) = preset_id {
+                map.insert("presetId".to_string(), Value::String(pid));
+            }
+            if let Some(en) = ptc_enabled {
+                map.insert("ptcEnabled".to_string(), Value::Bool(en));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SessionPresetResponse>(
+                &cfg,
+                Method::POST,
+                "/api/harness/session/preset",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionPresetSet {
                     session_id,
                     result: res,
                 },

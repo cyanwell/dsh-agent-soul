@@ -28,6 +28,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 export const SNAPSHOT_VERSION = 1;
 const MAGIC = 'ASVCACHE';
@@ -52,6 +53,16 @@ function snapshotDir(db) {
 function snapshotDisabled() {
   const raw = String(process.env.AGENT_SOUL_ECHO_VECTOR_SNAPSHOT || '').toLowerCase();
   return raw === 'off' || raw === '0' || raw === 'false';
+}
+
+function isReadonlyDbHandle(db) {
+  if (!db || typeof db !== 'object') return false;
+  if (db.__readOnly === true || db.readOnly === true || db.readonly === true) return true;
+  try {
+    const row = db.prepare('PRAGMA query_only').get();
+    if (row && Number(row.query_only) === 1) return true;
+  } catch { /* ignore */ }
+  return false;
 }
 
 function fileFor(db, kind, echoSourceId, modelKey) {
@@ -144,7 +155,7 @@ export function readSnapshot(db, expect, decode) {
  * ★ 先写 .tmp 再 rename —— 原子替换，不会留下半个文件被别人读走。
  */
 export function writeSnapshot(db, expect, encode) {
-  if (snapshotDisabled()) return false;
+  if (snapshotDisabled() || readonlyEnabled() || isReadonlyDbHandle(db)) return false;
   const file = fileFor(db, expect.kind, expect.echoSourceId, expect.modelKey);
   if (!file) return false;
   let tmp = null;
@@ -166,7 +177,7 @@ export function writeSnapshot(db, expect, encode) {
     head.writeUInt32LE(SNAPSHOT_VERSION, 8);
     head.writeUInt32LE(headerBuf.length, 12);
     const pad = (16 + headerBuf.length) % 8 === 0 ? 0 : 8 - ((16 + headerBuf.length) % 8);
-    tmp = file + '.tmp';
+    tmp = file + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
     const fd = fs.openSync(tmp, 'w');
     try {
       fs.writeSync(fd, head);
@@ -199,7 +210,7 @@ export function dropSnapshots(db, echoSourceId, modelKey) {
   let names;
   try { names = fs.readdirSync(dir); } catch { return 0; }
   for (const name of names) {
-    if (!name.endsWith('.bin') && !name.endsWith('.tmp')) continue;
+    if (!name.endsWith('.bin') && !name.endsWith('.tmp') && !name.includes('.tmp.')) continue;
     if (echoSourceId !== undefined && !name.includes(String(echoSourceId).replace(/[^0-9a-zA-Z._-]/g, '_'))) continue;
     if (modelKey !== undefined && !name.includes(String(modelKey).slice(0, 16).replace(/[^0-9a-zA-Z._-]/g, '_'))) continue;
     try { fs.rmSync(path.join(dir, name), { force: true }); removed += 1; } catch { /* 忽略 */ }

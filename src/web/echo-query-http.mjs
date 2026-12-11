@@ -55,7 +55,11 @@ import {
   setLedgerCondition,
 } from '../memory/echo-conditions.mjs';
 import { createBlindspotStore } from '../memory/echo-blindspot.mjs';
-import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
+import {
+  getDefaultEmbedderManager,
+  hasWindowVectorsForTier,
+} from '../memory/echo-embedder-manager.mjs';
+import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -165,9 +169,14 @@ let _defaultTracker = null;
 const _fallbackDispatcherByTracker = new WeakMap();
 const _fallbackBlindspotByKey = new Map();
 let _fallbackLastHygieneScan = null;
+const _httpEmbedderPromiseByKey = new Map();
 const TOPOLOGY_CACHE_TTL_MS = 30_000;
 const TOPOLOGY_CACHE_MAX_ENTRIES = 16;
 const _topologyCache = new Map();
+
+export function clearHttpEmbedderCache() {
+  _httpEmbedderPromiseByKey.clear();
+}
 
 export function clearTopologyCache() {
   _topologyCache.clear();
@@ -316,6 +325,14 @@ function openReadwriteMeta(deps, metaDbPath) {
 
 function getFallbackBlindspotStore(deps, metaDbPath) {
   if (deps && deps.blindspotStore) return deps.blindspotStore;
+  if (isReadonlyMode(deps)) {
+    let st = _fallbackBlindspotByKey.get('__readonly_memory__');
+    if (!st) {
+      st = createBlindspotStore({ dataDir: null });
+      _fallbackBlindspotByKey.set('__readonly_memory__', st);
+    }
+    return st;
+  }
   const dataDir = (deps && deps.dataDir) || (deps && deps.config && deps.config.dataDir) || (metaDbPath ? path.dirname(metaDbPath) : null);
   const key = dataDir ? path.resolve(String(dataDir)) : '__memory__';
   let st = _fallbackBlindspotByKey.get(key);
@@ -355,6 +372,137 @@ function checkAuth(req, res, url, deps) {
     error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
   });
   return false;
+}
+
+function rejectMethod(res, allowedLabel) {
+  sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 ' + allowedLabel });
+  return true;
+}
+
+function rejectReadonly(res, errorMsg, extra = {}) {
+  sendJson(res, 403, Object.assign({
+    ok: false,
+    status: 'rejected',
+    reason: 'UNAVAILABLE',
+    code: 'SOUL_READONLY',
+    service: 'online',
+    error: errorMsg,
+  }, extra));
+  return true;
+}
+
+async function readBodyOr400(req, res) {
+  try {
+    return { ok: true, body: await readJsonBody(req) };
+  } catch (e) {
+    sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) });
+    return { ok: false, body: null };
+  }
+}
+
+async function guardPost(req, res, url, deps, {
+  method,
+  readonlyMsg = null,
+  readonlyExtra = null,
+  echoKernel = null,
+  requireKernel = false,
+  parseBody = true,
+} = {}) {
+  if (method !== 'POST') { rejectMethod(res, 'POST'); return null; }
+  if (!checkAuth(req, res, url, deps)) return null;
+  if (readonlyMsg && isReadonlyMode(deps)) {
+    rejectReadonly(res, readonlyMsg, readonlyExtra || {});
+    return null;
+  }
+  if (requireKernel && !echoKernel) {
+    sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' });
+    return null;
+  }
+  if (!parseBody) return {};
+  const parsed = await readBodyOr400(req, res);
+  return parsed.ok ? parsed.body : null;
+}
+
+function resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath) {
+  if (deps && deps.embedderManager) return deps.embedderManager;
+  if (echoKernel && echoKernel.embedderManager) return echoKernel.embedderManager;
+  if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
+  const resolvedDataDir = (deps && deps.dataDir)
+    || (deps && deps.config && deps.config.dataDir)
+    || (metaDbPath ? path.dirname(metaDbPath) : '.');
+  const resolvedModelsRoot = (deps && deps.modelsRoot)
+    || (deps && deps.config && deps.config.memory && deps.config.memory.modelsRoot)
+    || null;
+  return getDefaultEmbedderManager(resolvedDataDir, {
+    modelsRoot: resolvedModelsRoot,
+    resolveDbPath: () => metaDbPath,
+  });
+}
+
+async function resolveHybridLocalEmbedder(db, echoKernel, deps, metaDbPath) {
+  if (deps && deps.embedder) return deps.embedder;
+  if (!db) return null;
+  const isValidEmbedder = (e) => Boolean(e && (typeof e.embedQueries === 'function' || typeof e.embed === 'function'));
+  if (echoKernel && typeof echoKernel.getActiveEmbedder === 'function') {
+    try {
+      const active = await echoKernel.getActiveEmbedder(db);
+      if (isValidEmbedder(active)) return active;
+    } catch {}
+  }
+  try {
+    const mgr = resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath);
+    if (!mgr || typeof mgr.getEffectiveSearchTier !== 'function') return null;
+    const effectiveTier = mgr.getEffectiveSearchTier(db);
+    const hasVecs = effectiveTier === 'qwen3-0.6b'
+      ? true
+      : hasWindowVectorsForTier(db, effectiveTier);
+    if (!hasVecs) return null;
+    const inst = typeof mgr.inspectTier === 'function' ? mgr.inspectTier(effectiveTier) : null;
+    if (inst && !inst.installed && !(deps && typeof deps.embedderFactory === 'function')) return null;
+
+    if (deps && typeof deps.embedderFactory === 'function') {
+      const created = await deps.embedderFactory(effectiveTier, { dataDir: mgr.dataDir, modelsRoot: mgr.modelsRoot });
+      return isValidEmbedder(created) ? created : null;
+    }
+    const cacheKey = `${effectiveTier}|${mgr.dataDir || ''}|${mgr.modelsRoot || ''}`;
+    let promise = _httpEmbedderPromiseByKey.get(cacheKey);
+    if (!promise) {
+      promise = Promise.resolve().then(() => createEchoEmbedder({
+        tier: effectiveTier,
+        dataDir: mgr.dataDir,
+        modelsRoot: mgr.modelsRoot,
+      }));
+      _httpEmbedderPromiseByKey.set(cacheKey, promise);
+      promise.catch(() => {
+        if (_httpEmbedderPromiseByKey.get(cacheKey) === promise) {
+          _httpEmbedderPromiseByKey.delete(cacheKey);
+        }
+      });
+    }
+    const loaded = await promise;
+    return isValidEmbedder(loaded) ? loaded : null;
+  } catch {
+    return null;
+  }
+}
+
+async function withMetaFallback(deps, metaDbPath, mode, res, t0, failCode, fn) {
+  const opened = mode === 'readwrite' ? openReadwriteMeta(deps, metaDbPath) : openReadonlyMeta(deps, metaDbPath);
+  if (!opened.store) {
+    sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+    return true;
+  }
+  try {
+    const result = await fn(opened.store.db);
+    sendJson(res, 200, Object.assign({}, result, { ms: Date.now() - t0 }));
+    return true;
+  } catch (e) {
+    const status = e && e.code === 'INVALID_INPUT' ? 400 : 500;
+    sendJson(res, status, { ok: false, code: (e && e.code) || failCode, error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    return true;
+  } finally {
+    if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+  }
 }
 
 export function clampInt(raw, fallback, min, max) {
@@ -500,6 +648,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   const t0 = Date.now();
   const tracker = getTracker(deps);
   const { metaDbPath, graphDbPath } = resolveDbPaths(deps);
+  const echoKernel = (deps && deps.echoKernel) || globalThis.__echoKernel || null;
 
   // ── 1. GET /api/echo/search ──────────────────────────────────────────────
   if (p === '/api/echo/search') {
@@ -732,6 +881,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
     try {
       const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
+      const vectorSearchFn = deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined;
+      const resolvedEmbedder = (enableVector && !vectorSearchFn)
+        ? await resolveHybridLocalEmbedder(opened.store.db, echoKernel, deps, metaDbPath)
+        : (deps && deps.embedder ? deps.embedder : undefined);
       const hybridRes = await echoHybridSearch(opened.store.db, q, {
         limit,
         echoSourceId,
@@ -744,8 +897,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         excludeSuperseded,
         context: queryContext,
         enableVector,
-        vectorSearchFn: deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined,
-        embedder: deps && deps.embedder ? deps.embedder : undefined,
+        vectorSearchFn,
+        embedder: resolvedEmbedder || undefined,
         rerankerFn: deps && typeof deps.rerankerFn === 'function' ? deps.rerankerFn : undefined,
         ...(hasExplicitViewer ? { viewer: deps.viewer } : {}),
       });
@@ -1071,12 +1224,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 5. POST /api/echo/hmm/observe ────────────────────────────────────────
   if (p === '/api/echo/hmm/observe') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-
-    let body;
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
 
     const sessionId = String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default';
     const text = String(body.text || '').trim();
@@ -1101,16 +1250,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const candidateFeel = body.candidateFeel !== undefined ? body.candidateFeel : null;
 
     if (deliver === true && isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-hmm',
-        error: '只读模式下禁止向外部宿主会话触发真实投递',
-      });
-      return true;
+      return rejectReadonly(res, '只读模式下禁止向外部宿主会话触发真实投递', { engine: 'echo-graph-hmm' });
     }
 
     let dispatcher = getDispatcher(deps, tracker);
@@ -1164,16 +1304,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 6. POST /api/echo/hmm/ack ────────────────────────────────────────────
   if (p === '/api/echo/hmm/ack') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止写入图记忆采纳计数' });
-      return true;
-    }
-
-    let body;
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入图记忆采纳计数' });
+    if (!body) return true;
 
     const sessionId = body.sessionId ? String(body.sessionId).trim() : null;
     const ptr = body.ptr ? String(body.ptr).trim() : null;
@@ -1216,12 +1348,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 7. POST /api/echo/hmm/reset ──────────────────────────────────────────
   if (p === '/api/echo/hmm/reset') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
 
     const resetAll = body.all === true;
     const sessionId = resetAll ? '*' : (String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default');
@@ -1283,24 +1411,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 9. POST /api/echo/graph/enrich ───────────────────────────────────────
   if (p === '/api/echo/graph/enrich') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-v2',
-        error: '只读模式下禁止写入 echo-graph.db 拓扑桥边（0 写盘）',
-      });
-      return true;
-    }
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止写入 echo-graph.db 拓扑桥边（0 写盘）',
+      readonlyExtra: { engine: 'echo-graph-v2' },
+    });
+    if (!body) return true;
 
     const dryRun = body.dryRun === true;
     const forceRebuild = body.forceRebuild === true;
@@ -1409,24 +1525,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 11. POST /api/echo/hmm/candidates/decide ─────────────────────────────
   if (p === '/api/echo/hmm/candidates/decide') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-hmm',
-        error: '只读模式下禁止审核确认候选《墨》',
-      });
-      return true;
-    }
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止审核确认候选《墨》',
+      readonlyExtra: { engine: 'echo-graph-hmm' },
+    });
+    if (!body) return true;
 
     const id = String(body.id || '').trim();
     const decision = String(body.decision || '').trim().toLowerCase();
@@ -1499,10 +1603,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   // ── 12. ECHO v3.0 统一神经记忆总线与 Darwin-ECHO 观测/控制路由 ─────────────
-  const echoKernel = (deps && deps.echoKernel) || globalThis.__echoKernel || null;
-
   if (p === '/api/echo/kernel/status') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     if (!echoKernel) {
       sendJson(res, 200, { ok: true, version: 'echo-kernel/3.0', available: false, reason: 'kernel_not_mounted', ms: Date.now() - t0 }, isHead);
       return true;
@@ -1512,7 +1614,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/kernel/traces') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     const limit = clampInt(url.searchParams.get('limit'), 30, 1, 60);
     const traces = echoKernel ? echoKernel.getRecentTraces(limit) : [];
     sendJson(res, 200, { ok: true, count: traces.length, traces, ms: Date.now() - t0 }, isHead);
@@ -1520,7 +1622,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/kernel/fitness') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
     const snap = echoKernel ? echoKernel.getFitnessSnapshot(limit) : { total: 0, counts: { l0Reflex: 0, l1Active: 0, l2Dormant: 0 }, l0Reflex: [], l2Dormant: [] };
     sendJson(res, 200, Object.assign({ ok: true }, snap, { ms: Date.now() - t0 }), isHead);
@@ -1528,12 +1630,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/kernel/recall') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, echoKernel, requireKernel: true });
+    if (!body) return true;
     const q = String(body.query || '').trim();
     if (!q) { sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少 query' }); return true; }
     const out = await echoKernel.recall({
@@ -1550,13 +1648,13 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/kernel/fitness/action') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止修改适应度生态位' }); return true; }
-    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止修改适应度生态位',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
     try {
       const result = echoKernel.applyFitnessAction({ id: body.id, action: body.action, note: body.note });
       sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
@@ -1567,20 +1665,20 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/darwin/status') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     if (!echoKernel) { sendJson(res, 200, { ok: true, available: false, generation: 0, history: [], ms: Date.now() - t0 }, isHead); return true; }
     sendJson(res, 200, Object.assign({ available: true }, echoKernel.getDarwinSnapshot(), { ms: Date.now() - t0 }), isHead);
     return true;
   }
 
   if (p === '/api/echo/darwin/policy') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止修改 Darwin 进化策略' }); return true; }
-    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止修改 Darwin 进化策略',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
     const policy = echoKernel.setAutoWeeklyPolicy({
       enabled: typeof body.autoWeeklyEnabled === 'boolean' ? body.autoWeeklyEnabled : undefined,
       maxJudgeCases: body.maxJudgeCases,
@@ -1590,13 +1688,13 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/darwin/evolve') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止落盘进化基因' }); return true; }
-    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止落盘进化基因',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
     const out = await echoKernel.evolveNow({
       generations: clampInt(body.generations, 6, 1, 20),
       populationSize: clampInt(body.populationSize, 8, 4, 16),
@@ -1609,13 +1707,13 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/darwin/rollback') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) { sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止回滚基因组' }); return true; }
-    if (!echoKernel) { sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' }); return true; }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止回滚基因组',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
     const targetGen = body.generation !== undefined && body.generation !== null ? Number(body.generation) : null;
     const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null);
     sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
@@ -1624,7 +1722,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 13. ECHO v3.1 记忆卫生自净 / 条件级负路由 / 元认知盲区地图路由 ──────────
   if (p === '/api/echo/v31/overview') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     if (echoKernel && typeof echoKernel.getV31Overview === 'function') {
       sendJson(res, 200, Object.assign({}, echoKernel.getV31Overview(), { ms: Date.now() - t0 }), isHead);
       return true;
@@ -1635,8 +1733,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         ? getHygieneSummary(opened.store.db)
         : { quarantinedCount: 0, byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 } };
       const condItems = opened.store ? listLedgerConditions(opened.store.db) : [];
-      const bsStore = getFallbackBlindspotStore(deps, metaDbPath);
-      const bsOverview = bsStore.getBlindspotOverview(50);
+      const bsOverview = getFallbackBlindspotStore(deps, metaDbPath).getBlindspotOverview(50);
       sendJson(res, 200, {
         ok: true,
         version: 'echo/3.1',
@@ -1645,16 +1742,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
           byKind: hygieneSummary.byKind,
           lastScan: _fallbackLastHygieneScan,
         },
-        conditions: {
-          count: condItems.length,
-          recentExcludedCount: 0,
-          items: condItems,
-        },
-        blindspots: {
-          openCount: bsOverview.openCount,
-          resolvedCount: bsOverview.resolvedCount,
-          items: bsOverview.items,
-        },
+        conditions: { count: condItems.length, recentExcludedCount: 0, items: condItems },
+        blindspots: { openCount: bsOverview.openCount, resolvedCount: bsOverview.resolvedCount, items: bsOverview.items },
         ms: Date.now() - t0,
       }, isHead);
       return true;
@@ -1664,140 +1753,62 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/v31/hygiene/scan') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
     const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
     if (echoKernel && typeof echoKernel.scanHygiene === 'function') {
-      const resScan = echoKernel.scanHygiene({ sampleLimit });
-      sendJson(res, 200, Object.assign({}, resScan, { ms: Date.now() - t0 }));
+      sendJson(res, 200, Object.assign({}, echoKernel.scanHygiene({ sampleLimit }), { ms: Date.now() - t0 }));
       return true;
     }
-    const opened = openReadonlyMeta(deps, metaDbPath);
-    if (!opened.store) {
-      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
-      return true;
-    }
-    try {
-      const resScan = scanEchoHygiene(opened.store.db, { sampleLimit });
+    return withMetaFallback(deps, metaDbPath, 'readonly', res, t0, 'HYGIENE_SCAN_FAILED', (db) => {
+      const resScan = scanEchoHygiene(db, { sampleLimit });
       _fallbackLastHygieneScan = {
         at: new Date().toISOString(),
         scannedRows: resScan.scannedRows,
         findings: resScan.findings,
         quarantinedCount: resScan.quarantinedCount,
       };
-      sendJson(res, 200, Object.assign({}, resScan, { ms: Date.now() - t0 }));
-      return true;
-    } catch (e) {
-      sendJson(res, 500, { ok: false, code: 'HYGIENE_SCAN_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
-    } finally {
-      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
-    }
+      return resScan;
+    });
   }
 
   if (p === '/api/echo/v31/hygiene/purify') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止写入 echo_hygiene_quarantine 隔离表',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入 echo_hygiene_quarantine 隔离表' });
+    if (!body) return true;
     const dryRun = body.dryRun === true;
     const limit = clampInt(body.limit, 500, 1, 5000);
     const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
 
     if (echoKernel && typeof echoKernel.purifyHygiene === 'function') {
       try {
-        const resPurify = echoKernel.purifyHygiene({ dryRun, limit, sampleLimit });
-        sendJson(res, 200, Object.assign({}, resPurify, { ms: Date.now() - t0 }));
+        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit }), { ms: Date.now() - t0 }));
       } catch (e) {
-        const status = e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500;
-        sendJson(res, status, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+        sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       }
       return true;
     }
-
-    const opened = dryRun ? openReadonlyMeta(deps, metaDbPath) : openReadwriteMeta(deps, metaDbPath);
-    if (!opened.store) {
-      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
-      return true;
-    }
-    try {
-      const resPurify = purifyEchoHygiene(opened.store.db, {
-        dryRun,
-        limit,
-        sampleLimit,
-        fitnessStore: (deps && deps.fitnessStore) || null,
-      });
-      sendJson(res, 200, Object.assign({}, resPurify, { ms: Date.now() - t0 }));
-      return true;
-    } catch (e) {
-      sendJson(res, 500, { ok: false, code: 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
-    } finally {
-      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
-    }
+    return withMetaFallback(deps, metaDbPath, dryRun ? 'readonly' : 'readwrite', res, t0, 'HYGIENE_PURIFY_FAILED', (db) =>
+      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, fitnessStore: (deps && deps.fitnessStore) || null }),
+    );
   }
 
   if (p === '/api/echo/v31/hygiene/restore') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止恢复 echo_hygiene_quarantine 隔离表',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止恢复 echo_hygiene_quarantine 隔离表' });
+    if (!body) return true;
     const ptrs = Array.isArray(body.ptrs) ? body.ptrs : [];
     const all = body.all === true;
 
     if (echoKernel && typeof echoKernel.restoreHygiene === 'function') {
       try {
-        const resRestore = echoKernel.restoreHygiene({ ptrs, all });
-        sendJson(res, 200, Object.assign({}, resRestore, { ms: Date.now() - t0 }));
+        sendJson(res, 200, Object.assign({}, echoKernel.restoreHygiene({ ptrs, all }), { ms: Date.now() - t0 }));
       } catch (e) {
-        const status = e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500;
-        sendJson(res, status, { ok: false, code: (e && e.code) || 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+        sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       }
       return true;
     }
-
-    const opened = openReadwriteMeta(deps, metaDbPath);
-    if (!opened.store) {
-      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
-      return true;
-    }
-    try {
-      const resRestore = restoreEchoHygiene(opened.store.db, { ptrs, all });
-      sendJson(res, 200, Object.assign({}, resRestore, { ms: Date.now() - t0 }));
-      return true;
-    } catch (e) {
-      sendJson(res, 500, { ok: false, code: 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
-    } finally {
-      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
-    }
+    return withMetaFallback(deps, metaDbPath, 'readwrite', res, t0, 'HYGIENE_RESTORE_FAILED', (db) =>
+      restoreEchoHygiene(db, { ptrs, all }),
+    );
   }
 
   if (p === '/api/echo/v31/conditions') {
@@ -1816,70 +1827,29 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
       }
     }
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET 或 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止写入 mo_ledger_conditions 负路由条件表',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
-
+    if (method !== 'POST') return rejectMethod(res, 'GET 或 POST');
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入 mo_ledger_conditions 负路由条件表' });
+    if (!body) return true;
     const moId = Number(body.moId);
     if (!Number.isSafeInteger(moId) || moId < 1) {
       sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'moId 必须为正整数', ms: Date.now() - t0 });
       return true;
     }
-
+    const condPayload = { moId, notApplicableWhen: body.notApplicableWhen, applicableWhen: body.applicableWhen, note: body.note };
     if (echoKernel && typeof echoKernel.setCondition === 'function') {
       try {
-        const saved = echoKernel.setCondition({
-          moId,
-          notApplicableWhen: body.notApplicableWhen,
-          applicableWhen: body.applicableWhen,
-          note: body.note,
-        });
-        sendJson(res, 200, Object.assign({}, saved, { ms: Date.now() - t0 }));
+        sendJson(res, 200, Object.assign({}, echoKernel.setCondition(condPayload), { ms: Date.now() - t0 }));
       } catch (e) {
         const status = e && e.code === 'INVALID_INPUT' ? 400 : (e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500);
         sendJson(res, status, { ok: false, code: (e && e.code) || 'CONDITION_SET_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       }
       return true;
     }
-
-    const opened = openReadwriteMeta(deps, metaDbPath);
-    if (!opened.store) {
-      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
-      return true;
-    }
-    try {
-      const saved = setLedgerCondition(opened.store.db, {
-        moId,
-        notApplicableWhen: body.notApplicableWhen,
-        applicableWhen: body.applicableWhen,
-        note: body.note,
-      });
-      sendJson(res, 200, Object.assign({}, saved, { ms: Date.now() - t0 }));
-      return true;
-    } catch (e) {
-      const status = e && e.code === 'INVALID_INPUT' ? 400 : 500;
-      sendJson(res, status, { ok: false, code: (e && e.code) || 'CONDITION_SET_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
-    } finally {
-      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
-    }
+    return withMetaFallback(deps, metaDbPath, 'readwrite', res, t0, 'CONDITION_SET_FAILED', (db) => setLedgerCondition(db, condPayload));
   }
 
   if (p === '/api/echo/v31/blindspots') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
     const overview = echoKernel && typeof echoKernel.listBlindspots === 'function'
       ? echoKernel.listBlindspots(limit)
@@ -1889,22 +1859,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/v31/blindspots/resolve') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止修改元认知盲区地图',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止修改元认知盲区地图' });
+    if (!body) return true;
     const topic = String(body.topic || '').trim();
     if (!topic) {
       sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 topic', ms: Date.now() - t0 });
@@ -1918,33 +1874,15 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   // ── 14. ECHO v3.1.1 多底座 Embedding 升级体系路由 ─────────────────────────
-  const resolveEmbedderManager = () => {
-    if (deps && deps.embedderManager) return deps.embedderManager;
-    if (echoKernel && echoKernel.embedderManager) return echoKernel.embedderManager;
-    if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
-    const resolvedDataDir = (deps && deps.dataDir)
-      || (deps && deps.config && deps.config.dataDir)
-      || (metaDbPath ? path.dirname(metaDbPath) : '.');
-    const resolvedModelsRoot = (deps && deps.modelsRoot)
-      || (deps && deps.config && deps.config.memory && deps.config.memory.modelsRoot)
-      || null;
-    return getDefaultEmbedderManager(resolvedDataDir, {
-      modelsRoot: resolvedModelsRoot,
-      resolveDbPath: () => metaDbPath,
-    });
-  };
+  const resolveEmbedderManager = () => resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath);
 
   if (p === '/api/echo/embedder/status') {
-    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
     const mgr = resolveEmbedderManager();
     const forceRefreshHardware = parseBoolParam(url.searchParams.get('refreshHardware'));
     const opened = openReadonlyMeta(deps, metaDbPath);
     try {
-      const status = await mgr.getStatus({
-        db: opened.store ? opened.store.db : null,
-        dbPath: metaDbPath,
-        forceRefreshHardware,
-      });
+      const status = await mgr.getStatus({ db: opened.store ? opened.store.db : null, dbPath: metaDbPath, forceRefreshHardware });
       sendJson(res, 200, Object.assign({}, status, { ms: Date.now() - t0 }), isHead);
       return true;
     } catch (e) {
@@ -1956,54 +1894,24 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/embedder/install') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止下载安装向量底座模型',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止下载安装向量底座模型' });
+    if (!body) return true;
     const tier = String(body.tier || 'qwen3-0.6b').trim();
     const useMirror = body.useMirror !== false;
     const force = body.force === true;
-    const mgr = resolveEmbedderManager();
     try {
-      const out = mgr.startInstall({ tier, useMirror, force });
+      const out = resolveEmbedderManager().startInstall({ tier, useMirror, force });
       sendJson(res, 200, Object.assign({}, out, { ms: Date.now() - t0 }));
-      return true;
     } catch (e) {
       const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
       sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_INSTALL_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
     }
+    return true;
   }
 
   if (p === '/api/echo/embedder/activate') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止切换活跃向量底座',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止切换活跃向量底座' });
+    if (!body) return true;
     const tier = String(body.tier || '').trim();
     if (!tier) {
       sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 tier (bge-small-zh | qwen3-0.6b)', ms: Date.now() - t0 });
@@ -2012,10 +1920,9 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const startBuild = body.startBuild === true;
     const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
     const newestFirst = body.newestFirst !== false;
-    const mgr = resolveEmbedderManager();
     const opened = openReadonlyMeta(deps, metaDbPath);
     try {
-      const out = mgr.activateTier({
+      const out = resolveEmbedderManager().activateTier({
         tier,
         startBuild,
         db: opened.store ? opened.store.db : null,
@@ -2023,9 +1930,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         maxWords,
         newestFirst,
       });
-      const statusCode = out && out.ok
-        ? 200
-        : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : 400);
+      const statusCode = out && out.ok ? 200 : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : 400);
       sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
       return true;
     } catch (e) {
@@ -2038,45 +1943,22 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   }
 
   if (p === '/api/echo/embedder/build-windows') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        error: '只读模式下禁止启动句窗向量构建任务',
-      });
-      return true;
-    }
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止启动句窗向量构建任务' });
+    if (!body) return true;
     const tier = body.tier ? String(body.tier).trim() : null;
     const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
     const newestFirst = body.newestFirst !== false;
-    const mgr = resolveEmbedderManager();
     try {
-      const out = mgr.startWindowBuild({
-        tier,
-        dbPath: metaDbPath,
-        maxWords,
-        newestFirst,
-      });
+      const out = resolveEmbedderManager().startWindowBuild({ tier, dbPath: metaDbPath, maxWords, newestFirst });
       const statusCode = out && out.ok
         ? 200
-        : (out && out.code === 'MODEL_NOT_INSTALLED'
-          ? 409
-          : (out && out.code === 'ECHO_INDEX_MISSING' ? 503 : 400));
+        : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : (out && out.code === 'ECHO_INDEX_MISSING' ? 503 : 400));
       sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
-      return true;
     } catch (e) {
       const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
       sendJson(res, statusCode, { ok: false, started: false, code: (e && e.code) || 'EMBEDDER_BUILD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
-      return true;
     }
+    return true;
   }
 
   return false;

@@ -803,6 +803,7 @@ fn test_05_panels_source_zero_tofu_symbols() {
         ("panels/federation_panel.rs", include_str!("federation_panel.rs")),
         ("panels/dejavu_panel.rs", include_str!("dejavu_panel.rs")),
         ("panels/committee_panel.rs", include_str!("committee_panel.rs")),
+        ("panels/cognitive_panel.rs", include_str!("cognitive_panel.rs")),
     ];
     for &(file_name, src) in sources {
         for (line_no, line) in src.lines().enumerate() {
@@ -1068,4 +1069,153 @@ fn test_08_echo_embedder_upgrade_contract_and_dual_theme_render() {
         }
     }
     set_active_theme(ThemeId::AstralLiquidGlass);
+}
+
+#[test]
+fn test_always_on_v25_emotion_live_state_and_timeline_parsing() {
+    let mut ao = super::AlwaysOnIntentState::default();
+    let payload = serde_json::json!({
+        "ok": true,
+        "initialized": true,
+        "autoBootstrapped": true,
+        "sensorEnabled": true,
+        "emotion": {
+            "enabled": true,
+            "dominantEmotion": "curious",
+            "moodValence": 0.48,
+            "moodArousal": 0.62,
+            "intensity": 0.77,
+            "liveState": {
+                "dominantEmotion": "curious",
+                "moodValence": 0.48,
+                "moodArousal": 0.62,
+                "intensity": 0.77,
+                "lastSource": "chat_turn",
+                "lastReason": "用户追问了架构设计细节",
+                "lastUpdatedAtMs": 1733900000000u64
+            },
+            "profile": { "preset": "lively" },
+            "emotionTimeline": [
+                {
+                    "atMs": 1733899900000u64,
+                    "at": "2026-12-11T07:50:00Z",
+                    "sessionId": "s_demo_1",
+                    "emotion": "warm",
+                    "emotionZh": "温柔关切",
+                    "cluster": "care",
+                    "moodValence": 0.61,
+                    "moodArousal": 0.30,
+                    "intensity": 0.55,
+                    "source": "chat_turn",
+                    "reason": "日常问候触发正向亲和"
+                },
+                {
+                    "atMs": 1733900000000u64,
+                    "at": "2026-12-11T08:00:00Z",
+                    "sessionId": "s_demo_1",
+                    "emotion": "curious",
+                    "emotionZh": "好奇倾听",
+                    "cluster": "explore",
+                    "moodValence": 0.48,
+                    "moodArousal": 0.62,
+                    "intensity": 0.77,
+                    "source": "chat_turn",
+                    "reason": "用户追问了架构设计细节"
+                }
+            ],
+            "effectiveRulePools": {}
+        }
+    });
+
+    ao.apply_status_json(&payload);
+    assert!(ao.initialized);
+    assert!(ao.auto_bootstrapped);
+    assert!(ao.sensor_enabled);
+    assert!(ao.emotion_enabled);
+    assert_eq!(ao.dominant_emotion, "curious");
+    assert_eq!(ao.preset_label, "lively");
+    assert!((ao.mood_valence - 0.48).abs() < 1e-4, "must use real backend valence");
+    assert!((ao.mood_arousal - 0.62).abs() < 1e-4, "must use real backend arousal");
+    assert!((ao.mood_intensity - 0.77).abs() < 1e-4);
+    assert_eq!(ao.live_last_source.as_deref(), Some("chat_turn"));
+    assert_eq!(ao.live_last_reason.as_deref(), Some("用户追问了架构设计细节"));
+    assert_eq!(ao.emotion_timeline.len(), 2);
+    assert_eq!(ao.emotion_timeline[0].emotion, "warm");
+    assert_eq!(ao.emotion_timeline[1].emotion_zh, "好奇倾听");
+    assert_eq!(ao.emotion_timeline[1].session_id, "s_demo_1");
+}
+
+#[test]
+fn test_always_on_v25_rules_parsing_and_cognitive_subtab_render() {
+    let mut state = PanelsState::default();
+    state.cognitive_sub_tab = super::CognitiveSubTab::AlwaysOnIntent;
+    let payload = serde_json::json!({
+        "ok": true,
+        "initialized": false,
+        "autoBootstrapped": false,
+        "sensorEnabled": false,
+        "rules": [
+            {
+                "id": "rb_ambient_1",
+                "title": "长时编码卡壳提醒",
+                "domain": "task",
+                "enabled": true,
+                "pinned": false,
+                "priority": 65,
+                "outreach": "OUT_AMBIENT",
+                "tonePreset": "gentle_short"
+            },
+            {
+                "id": "rb_dnd_game",
+                "title": "全屏游戏绝对勿扰",
+                "domain": "boundary",
+                "enabled": true,
+                "pinned": true,
+                "priority": 95,
+                "outreach": "OUT_SILENT",
+                "tonePreset": "silent_observe"
+            },
+            {
+                "id": "rb_paused_life",
+                "title": "深夜休息轻问候",
+                "domain": "life",
+                "enabled": false,
+                "pinned": false,
+                "priority": 40,
+                "outreach": "OUT_INVITE",
+                "tonePreset": "playful_brief"
+            }
+        ],
+        "emotion": {
+            "enabled": true,
+            "dominantEmotion": "happy",
+            "moodValence": 0.72,
+            "moodArousal": 0.58,
+            "intensity": 0.81,
+            "emotionTimeline": []
+        }
+    });
+
+    state.always_on_intent.apply_status_json(&payload);
+    assert!(!state.always_on_intent.initialized);
+    assert!(!state.always_on_intent.sensor_enabled);
+    assert_eq!(state.always_on_intent.rules.len(), 3);
+    assert_eq!(state.always_on_intent.rules_count, 2);
+    // pinned 规则优先排首位
+    assert_eq!(state.always_on_intent.rules[0].id, "rb_dnd_game");
+    assert_eq!(state.always_on_intent.rules[0].outreach, "OUT_SILENT");
+    assert!(state.always_on_intent.rules[0].pinned);
+    assert_eq!(state.always_on_intent.rules[1].id, "rb_ambient_1");
+    assert!(!state.always_on_intent.rules[2].enabled);
+
+    // 验证未初始化引导卡片 + 规则列表 + 情绪演化轨无头双主题渲染不崩溃
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, ThemeId::AstralLiquidGlass);
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let _ = super::render_cognitive_panel_with_actions(ui, &api, &mut state, 1.0);
+        });
+    });
+    assert!(!out.shapes.is_empty());
 }

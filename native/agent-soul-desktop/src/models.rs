@@ -1503,6 +1503,120 @@ pub struct HmmActionResponse {
 
 // ── 11. v1.6.0 真 SSE 流式对话 / 会话管理 / Harness Steer & Abort / Prompt ───
 
+/// v3.2.0 按需增强版 PTC（Programmatic Tool Calling）单条阶段检查点。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtcCheckpointItem {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub data_summary: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+/// v3.2.0 Harness 原生运行预设中的按需 PTC 配置段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetPtc {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_tool_calls: u32,
+    #[serde(default)]
+    pub allow_write: bool,
+}
+
+/// v3.2.0 Harness 原生运行预设中的工具策略段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetToolPolicy {
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub readonly: Option<bool>,
+}
+
+/// v3.2.0 单个 Harness 运行预设条目（内置 5 套 + 自定义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ptc: HarnessPresetPtc,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tool_policy: HarnessPresetToolPolicy,
+}
+
+impl HarnessPresetItem {
+    /// 结合顶层 `readonly` 与 `toolPolicy.readonly` 判断该预设是否为只读安全模式。
+    pub fn is_readonly(&self) -> bool {
+        self.readonly || self.tool_policy.readonly.unwrap_or(false)
+    }
+}
+
+/// `GET /api/harness/presets` 响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub presets: Vec<HarnessPresetItem>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `GET/POST /api/harness/session/preset` 响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPresetResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub preset_id: String,
+    #[serde(default)]
+    pub ptc_enabled: bool,
+    #[serde(default)]
+    pub ptc_override: Option<bool>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub preset: Option<HarnessPresetItem>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl SessionPresetResponse {
+    /// 返回有效只读标志（综合顶层 `readonly` 与内嵌 `preset` 字段）。
+    pub fn effective_readonly(&self) -> bool {
+        self.readonly || self.preset.as_ref().is_some_and(HarnessPresetItem::is_readonly)
+    }
+}
+
 /// `/api/turn` 真 SSE 流式事件（严格对齐 `src/web/server.mjs` 与 `src/agent/loop.mjs`）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
@@ -1621,6 +1735,13 @@ pub enum TurnStreamEvent {
         title: String,
         auto_titled: bool,
     },
+    /// v3.2.0 按需增强版 PTC 脚本检查点实时进度事件（kind/type == "ptc_checkpoint"）
+    PtcCheckpoint {
+        session_id: Option<String>,
+        turn_id: Option<String>,
+        description: String,
+        checkpoint: PtcCheckpointItem,
+    },
     /// v2.0.0 每步 Prompt Prefix Cache 稳定性 + 服务端缓存命中率 + 六槽位分布遥测事件
     CacheTelemetry(CacheTelemetrySnapshot),
     Error {
@@ -1648,6 +1769,7 @@ impl TurnStreamEvent {
             | Self::StepsUpdate { session_id, .. }
             | Self::ArtifactEvent { session_id, .. }
             | Self::SessionTitle { session_id, .. }
+            | Self::PtcCheckpoint { session_id, .. }
             | Self::End { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
             _ => None,
         }
@@ -2086,6 +2208,72 @@ impl TurnStreamEvent {
                         .unwrap_or_default()
                         .to_string(),
                     is_break: tag == "loop_guard",
+                })
+            }
+            "ptc_checkpoint" | "ptc-checkpoint" => {
+                let cp_obj = obj
+                    .get("checkpoint")
+                    .and_then(|x| x.as_object())
+                    .unwrap_or(obj);
+                let index = cp_obj
+                    .get("index")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+                let label = cp_obj
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("阶段检查点")
+                    .to_string();
+                let data_summary = cp_obj
+                    .get("data")
+                    .map(|d| {
+                        let raw = match d {
+                            Value::Null => String::new(),
+                            Value::String(s) => s.trim().to_string(),
+                            other => other.to_string(),
+                        };
+                        let mut out: String = raw.chars().take(160).collect();
+                        if raw.chars().count() > 160 {
+                            out.push_str("...");
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                let truncated = cp_obj
+                    .get("truncated")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let at = cp_obj.get("at").and_then(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .or_else(|| x.as_u64().map(|ms| ms.to_string()))
+                });
+                Some(Self::PtcCheckpoint {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    turn_id: obj
+                        .get("turnId")
+                        .or_else(|| obj.get("turn_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    description: obj
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string(),
+                    checkpoint: PtcCheckpointItem {
+                        index,
+                        label,
+                        data_summary,
+                        truncated,
+                        at,
+                    },
                 })
             }
             "cache_telemetry" => Some(Self::CacheTelemetry(
@@ -5665,6 +5853,8 @@ pub struct SessionEngineSnapshot {
     pub subtasks: Vec<HarnessSubtaskItem>,
     #[serde(default)]
     pub subtask_counts: Option<HarnessSubtasks>,
+    #[serde(default)]
+    pub preset: Option<Value>,
     #[serde(default)]
     pub updated_at: Option<String>,
     #[serde(default)]

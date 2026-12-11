@@ -148,7 +148,7 @@ test('2. EchoMemoryKernel 神经总线：换气 activePtrs 去重、冷库回页
     assert.ok(tailSec && tailSec.id === 'echo-reflex-kernel');
     assert.ok(tailSec.text.includes('冷库回页'));
 
-    // 2b. 回合反馈闭环：连续采纳 3 次晋升 L0，手动 pin/wake/dormant 正常流转
+    // 2b. 回合反馈闭环：v3.2.0 在线反馈仅温和调权 [0.88, 1.12] 不自动晋升 L0，人工 pin/wake/dormant 正常流转
     for (let i = 0; i < 3; i += 1) {
       const rx = await kernel.recall({ sessionId: 's-1', query: 'ECONNREFUSED 3002 端口排查' });
       kernel.observeOutcome({
@@ -157,8 +157,12 @@ test('2. EchoMemoryKernel 神经总线：换气 activePtrs 去重、冷库回页
         replyText: '根据历史记录 log:sess-d#seq=4，ECONNREFUSED 3002 是本地网关启动顺序问题。',
       });
     }
+    const fitOnline = kernel.getFitnessSnapshot();
+    assert.equal(fitOnline.counts.l0Reflex, 0, 'v3.2.0 在线反馈不应自动晋升 L0_reflex');
+
+    kernel.applyFitnessAction({ id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则置顶' });
     const fit1 = kernel.getFitnessSnapshot();
-    assert.ok(fit1.counts.l0Reflex >= 1, '连续引用 3 次应晋升至 L0_reflex');
+    assert.ok(fit1.counts.l0Reflex >= 1, '人工 pin 应晋升至 L0_reflex');
 
     // 手动让一条记忆休眠沉降，再一键唤醒
     kernel.applyFitnessAction({ id: 'log:sess-e#seq=6', action: 'dormant' });
@@ -293,8 +297,8 @@ test('4. 回归：Reflex 真实走 evokeMemory + 短连接只读 DB 连续多次
     assert.equal(r2.stage, 'L1');
     assert.equal(r2.results[0].ptr, 'log:sess-d#seq=5');
 
-    // 连续采纳 3 次使 log:sess-d#seq=4 晋升 L0_reflex，随后 recall 必须触发真实 L0 脊髓反射短路！
-    for (let i = 0; i < 3; i += 1) {
+    // 人工 pin 硬规则使 log:sess-d#seq=4 晋升 L0_reflex，随后 recall 必须触发真实 L0 脊髓反射短路！
+    for (let i = 0; i < 2; i += 1) {
       const rx = await kernel.recall({ sessionId: 's-ephemeral', query: 'ECONNREFUSED 3002 端口排查' });
       assert.equal(rx.ok, true);
       kernel.observeOutcome({
@@ -303,9 +307,10 @@ test('4. 回归：Reflex 真实走 evokeMemory + 短连接只读 DB 连续多次
         replyText: '已按 log:sess-d#seq=4 修复 ECONNREFUSED 3002 网关启动顺序问题。',
       });
     }
+    kernel.applyFitnessAction({ id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则' });
     const rL0 = await kernel.recall({ sessionId: 's-ephemeral', query: 'ECONNREFUSED 3002 端口排查' });
     assert.equal(rL0.ok, true);
-    assert.equal(rL0.stage, 'L0', '晋升 L0 金牌后应真正走 L0 脊髓反射弧短路');
+    assert.equal(rL0.stage, 'L0', '人工置顶 L0 硬规则后应真正走 L0 脊髓反射弧短路');
     assert.equal(rL0.results[0].ptr, 'log:sess-d#seq=4');
 
     // L2 深潜回溯（同样用新鲜 readonly db）

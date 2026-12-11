@@ -51,6 +51,7 @@ import {
   createPagedOutRegistry,
 } from '../memory/huanqi/working-set.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
+import { PTC_ON_DEMAND_MANUAL_NOTE } from '../harness/ptc-tool.mjs';
 import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
 
 export const DEFAULT_MAX_STEPS = 120;
@@ -607,13 +608,17 @@ export class AgentLoop {
       wantDynamic
     );
 
-    // Slot ① persona：静态 SELF 骨架 + 人格 / 长期约定（严禁实时时间戳/gapMinutes/动态水位，永不剪裁）
+    // Slot ① persona：静态 SELF 骨架 + 人格 / 长期约定 + 静态 Preset 前缀（严禁实时时间戳/gapMinutes/动态水位，永不剪裁）
     const personaParts = [];
     if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
     if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
+    const presetPrefix = opts && opts.preset && typeof opts.preset.systemPrefix === 'string'
+      ? opts.preset.systemPrefix.trim()
+      : '';
+    if (presetPrefix) personaParts.push(presetPrefix);
     const slotPersona = personaParts.join('\n\n');
 
-    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 时间连续性协议（随工具集慢变，永不剪裁）
+    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 按需 PTC 极简指引（仅开启时） + 时间连续性协议（随工具集慢变，永不剪裁）
     const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
       '需要调用工具时直接调用；不需要时直接用中文回答。';
     const reg = (opts && opts.tools) || this.tools;
@@ -623,7 +628,13 @@ export class AgentLoop {
     const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
       ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
       : '';
-    const slotManual = base + toolLine + toolLogNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
+    const ptcEnabledInSession = Boolean(
+      opts && opts.preset && opts.preset.ptc && opts.preset.ptc.enabled === true
+      && !opts.preset.readonly
+      && reg && reg.tools && reg.tools.has('soul_ptc_exec')
+    );
+    const ptcManualNote = ptcEnabledInSession ? '\n\n' + PTC_ON_DEMAND_MANUAL_NOTE : '';
+    const slotManual = base + toolLine + toolLogNote + ptcManualNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
     const indexParts = [];
@@ -860,6 +871,7 @@ export class AgentLoop {
 
     let steps = 0;
     let lastText = '';
+    let turnToolCount = 0;
     let nearLimitNotified = false;
     const turnStartedAt = Date.now();
     let lastLlmStartAt = turnStartedAt;
@@ -1280,12 +1292,19 @@ export class AgentLoop {
       const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
         ? Number(turnOpts.foldToolChars)
         : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
+      const presetCompaction = (turnOpts && turnOpts.preset && turnOpts.preset.compaction && typeof turnOpts.preset.compaction === 'object')
+        ? turnOpts.preset.compaction
+        : null;
       const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
         ? Number(turnOpts.compactWatermarkRatio)
-        : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
+        : (presetCompaction && Number.isFinite(Number(presetCompaction.watermarkRatio))
+          ? Number(presetCompaction.watermarkRatio)
+          : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72));
       const compactRatioCfg = (turnOpts && turnOpts.compactRatio !== undefined)
         ? Number(turnOpts.compactRatio)
-        : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50);
+        : (presetCompaction && Number.isFinite(Number(presetCompaction.compactRatio))
+          ? Number(presetCompaction.compactRatio)
+          : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50));
       const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
         || ctxCfg.prefixCacheMode
         || 'turn-fold';
@@ -1339,6 +1358,7 @@ export class AgentLoop {
     const turnFrozenAt = new Date();
     const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
       tools: activeTools,
+      preset: (turnOpts && turnOpts.preset) || null,
       computeEphemeralTail: true,
       frozenAt: turnFrozenAt,
     }).ephemeralTail;
@@ -1563,6 +1583,7 @@ export class AgentLoop {
       }
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
+        preset: (turnOpts && turnOpts.preset) || null,
         sessionIndex: rawSessionIndex,
         extraSystemContext: rawExtraCtx,
         computeEphemeralTail: false,
@@ -2370,11 +2391,20 @@ export class AgentLoop {
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args, parallel: true });
           }
           // 2. Promise.all 并发执行，每个调用独立精确计时
+          turnToolCount += toolCalls.length;
           const rawResults = await Promise.all(
             toolCalls.map((call) => {
               const callStartedAt = Date.now();
               return Promise.resolve()
-                .then(() => activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink }))
+                .then(() => activeTools.execute(call.name, call.args, {
+                  sessionId,
+                  turnId: currentTurnId,
+                  signal,
+                  runtimeTailSink,
+                  activeTools,
+                  onEvent: emit,
+                  ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+                }))
                 .then((res) => ({ res: res || { ok: false, error: '未知工具返回' }, durationMs: Math.max(0, Date.now() - callStartedAt) }))
                 .catch((err) => ({
                   res: { ok: false, error: String((err && err.message) || err) },
@@ -2418,10 +2448,19 @@ export class AgentLoop {
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args });
 
             const callStartedAt = Date.now();
+            turnToolCount += 1;
             let r;
             try {
               // runtimeTailSink：工具的一次性回执（如 _hmmChain）交给包尾，不写进会落盘的工具结果
-              r = await activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink });
+              r = await activeTools.execute(call.name, call.args, {
+                sessionId,
+                turnId: currentTurnId,
+                signal,
+                runtimeTailSink,
+                activeTools,
+                onEvent: emit,
+                ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+              });
             } catch (err) {
               r = { ok: false, error: String((err && err.message) || err) };
             }
@@ -2568,6 +2607,36 @@ export class AgentLoop {
           }
         } catch { /* 反馈闭环异常绝不影响主回复返回 */ }
       }
+      // ★ v3.2.0：真实对话回合完成后向事件总线广播 conversation:turn_completed（驱动情绪引擎连续演化，异常隔离绝不阻塞主对话）
+      try {
+        const bus = this.__bus
+          || (pluginHost && pluginHost.bus)
+          || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('bus') : null);
+        if (bus && typeof bus.emit === 'function') {
+          let latestUserText = '';
+          try {
+            const recentForEmotion = this.store && typeof this.store.recent === 'function'
+              ? this.store.recent(sessionId, 20)
+              : [];
+            for (let i = recentForEmotion.length - 1; i >= 0; i--) {
+              if (recentForEmotion[i] && recentForEmotion[i].type === FRAME.USER && recentForEmotion[i].text) {
+                latestUserText = String(recentForEmotion[i].text);
+                break;
+              }
+            }
+          } catch { /* ignore */ }
+          const emitRes = bus.emit('conversation:turn_completed', {
+            sessionId,
+            userText: latestUserText,
+            assistantText: lastText || '',
+            toolCount: turnToolCount,
+            steps,
+            atMs: Date.now(),
+          });
+          if (emitRes && typeof emitRes.catch === 'function') emitRes.catch(() => {});
+        }
+      } catch { /* 情绪事件发射异常绝不打断主对话 */ }
+
       turnSteps.push({
         title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
         status: 'done',

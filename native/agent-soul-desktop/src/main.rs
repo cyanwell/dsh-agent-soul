@@ -58,12 +58,13 @@ use github_feedback_ui::{
 use lifecycle::{
     has_saved_desktop_prefs, load_close_window_behavior, load_desktop_theme_overrides_in_dir,
     load_desktop_theme_pref, load_low_power_lite_prefs, load_setup_wizard_completed,
-    load_skipped_update_version, load_workspace_layout_pref, resolve_desktop_prefs_dir,
-    save_close_window_behavior, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
-    save_low_power_lite_prefs, save_setup_wizard_completed, save_skipped_update_version,
-    save_workspace_layout_pref, spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle,
-    CoreOwnership, GlobalHotkeyService, LowPowerLitePrefs, SingleInstanceGuard,
-    SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
+    load_skipped_update_version, load_theater_centered_pref, load_workspace_layout_pref,
+    resolve_desktop_prefs_dir, save_close_window_behavior, save_desktop_theme_overrides_in_dir,
+    save_desktop_theme_pref, save_low_power_lite_prefs, save_setup_wizard_completed,
+    save_skipped_update_version, save_theater_centered_pref, save_workspace_layout_pref,
+    spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle, CoreOwnership, GlobalHotkeyService,
+    LowPowerLitePrefs, SingleInstanceGuard, SingleInstanceOutcome, SystemTrayIcon, TrayAction,
+    WorkspaceLayoutPrefs,
 };
 use live2d::{
     render_live2d_stage_full, render_live2d_stage_v24, Live2DAction, Live2DState,
@@ -977,6 +978,12 @@ struct AgentSoulApp {
     p3r_wallpapers: P3rWallpaperCatalog,
     wallpaper_mount: Option<WallpaperMountState>,
     p3r_wipe_progress: f32,
+    p3r_wipe_from_color: Color32,
+    p3r_wipe_to_color: Color32,
+    /// v3.2.0 JOUSKA ✦ 一键纯赏壁纸模式（Esc 或点击右下角胶囊立即恢复）
+    pure_wallpaper_mode: bool,
+    /// v3.2.0 全站对称悬空液璃剧场（「居中平衡」= true ↔ 「铺满全宽」= false，持久化至 desktop-prefs.json）
+    theater_centered: bool,
     last_p3r_slug: Option<String>,
     last_p3r_cast: Option<String>,
     last_always_on_poll: Instant,
@@ -1127,6 +1134,7 @@ impl AgentSoulApp {
         let close_behavior = load_close_window_behavior(&prefs_dir);
         let skipped_update_version = load_skipped_update_version(&prefs_dir);
         let setup_wizard_completed_pref = load_setup_wizard_completed(&prefs_dir);
+        let theater_centered = load_theater_centered_pref(&prefs_dir);
         let mut setup_wizard = SetupWizardState::new(saved_theme);
         setup_wizard.low_power_lite_mode = low_power_lite_mode;
         setup_wizard.local_hardware_summary = local_hardware.summary_zh();
@@ -1227,6 +1235,10 @@ impl AgentSoulApp {
             p3r_wallpapers,
             wallpaper_mount: None,
             p3r_wipe_progress: 1.0,
+            p3r_wipe_from_color: active_palette().accent_primary,
+            p3r_wipe_to_color: active_palette().accent_primary,
+            pure_wallpaper_mode: false,
+            theater_centered,
             last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
             last_p3r_cast: saved_overrides.p3r_cast_id.clone(),
             last_always_on_poll: Instant::now() - Duration::from_secs(20),
@@ -1273,7 +1285,9 @@ impl AgentSoulApp {
             }
             theme::set_low_power_lite_mode(true);
 
-            // 若开启了桌面动态壁纸或悬浮桌宠，一并安全卸载以彻底释放显存
+            // 若开启了桌面动态壁纸、纯赏壁纸或悬浮桌宠，一并安全卸载以彻底释放显存
+            self.pure_wallpaper_mode = false;
+            self.p3r_wipe_progress = 1.0;
             if self.wallpaper_mount.is_some() {
                 self.toggle_wallpaper_mount(false);
             }
@@ -1410,29 +1424,29 @@ impl AgentSoulApp {
         self.api.fetch_ledger_stats();
     }
 
-    /// 返回后台运行中的 Core 版本与当前桌面端 `APP_VERSION` 是否错配（若错配则返回旧 Core 的规范化版本串）。
-    fn core_version_mismatch(&self) -> Option<String> {
+    /// 返回后台运行中的 Core 版本与当前桌面端 `APP_VERSION` 的严格 SemVer 关系。
+    fn core_version_relation(&self) -> Option<CoreVersionRelation> {
         if !self.online {
             return None;
         }
         let raw_core = self
             .health
             .as_ref()
-            .and_then(|h| h.version.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let core_norm = raw_core.trim_start_matches(['v', 'V']);
-        let app_norm = APP_VERSION.trim().trim_start_matches(['v', 'V']);
-        if core_norm.is_empty() || core_norm.eq_ignore_ascii_case(app_norm) {
-            None
-        } else {
-            Some(core_norm.to_string())
-        }
+            .and_then(|h| h.version.as_deref())?;
+        classify_core_version_relation(raw_core, APP_VERSION)
+    }
+
+    /// 仅当后台 Core 严格旧于当前桌面端时返回旧 Core 版本号。
+    fn core_version_is_older(&self) -> bool {
+        matches!(
+            self.core_version_relation(),
+            Some(CoreVersionRelation::CoreOlder(_))
+        )
     }
 
     /// 一键平滑升级/重启 Core：
     /// 无论当前是自托管 Core 还是外部接管的旧版 Core，都先发送优雅关闭，短暂等待端口释放，
-    /// 再拉起最新 `app/current.txt` (`v2.5.0`) 的托管 Core 并触发自动重连与全量刷新。
+    /// 再拉起最新 `app/current.txt` 的托管 Core 并触发自动重连与全量刷新。
     fn upgrade_restart_core(&mut self) {
         self.api.request_graceful_shutdown_blocking();
         if self.lifecycle.is_spawned_by_self() {
@@ -1455,7 +1469,7 @@ impl AgentSoulApp {
     }
 
     fn restart_or_probe_core(&mut self) {
-        if self.lifecycle.is_spawned_by_self() || self.core_version_mismatch().is_some() {
+        if self.lifecycle.is_spawned_by_self() || self.core_version_is_older() {
             self.upgrade_restart_core();
         } else {
             self.sync_realtime_now();
@@ -1466,69 +1480,141 @@ impl AgentSoulApp {
         }
     }
 
-    /// 后台旧 Core 版本错配自愈横幅（位于顶栏下方、主内容区之前，全 8 主题语义适配）。
+    /// 后台 Core 与桌面端版本不一致提示横幅（严格按 SemVer 分流：Core 真旧显示琥珀升级重启；Core 更新显示蓝色桌面端更新提示，绝不降级 Core）。
     fn render_core_version_mismatch_banner(&mut self, ctx: &egui::Context) {
         if self.core_mismatch_dismissed {
             return;
         }
-        let Some(core_ver) = self.core_version_mismatch() else {
+        let Some(rel) = self.core_version_relation() else {
             return;
         };
         let tp = active_palette();
-        let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 242);
-        let border = palette::with_alpha(tp.semantic_warn, 175);
-        let mut do_upgrade = false;
+        let mut do_upgrade_core = false;
+        let mut do_check_desktop_update = false;
         let mut do_dismiss = false;
 
-        egui::TopBottomPanel::top("core_version_mismatch_banner")
-            .frame(
-                Frame::NONE
-                    .fill(bg)
-                    .inner_margin(Margin::symmetric(16, 7))
-                    .stroke(Stroke::new(1.0_f32, border)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                    ui_kit::semantic_badge(
-                        ui,
-                        &tp,
-                        format!("Core v{core_ver} ≠ v{APP_VERSION}").as_str(),
-                        tp.semantic_warn,
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "检测到后台 Core 仍为旧版 v{core_ver}，可能缺少 v{APP_VERSION} 新接口（更新检测 / 模型能力覆写等）。"
-                        ))
-                        .size(theme::scaled_px(theme::type_scale::CAPTION))
-                        .color(tp.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui_kit::interactive_chip(ui, &tp, "稍后", false, tp.text_secondary)
-                            .clicked()
-                        {
-                            do_dismiss = true;
-                        }
-                        if action_pill_button(
-                            ui,
-                            Some(IconKind::RefreshSync),
-                            &format!("一键平滑重启 Core 切至 v{APP_VERSION}"),
-                            tp.semantic_warn,
-                            true,
-                            self.elapsed,
-                        )
-                        .on_hover_text("优雅退出旧后台 Core 并立即拉起最新托管 Core 自动重连")
-                        .clicked()
-                        {
-                            do_upgrade = true;
-                        }
+        match rel {
+            CoreVersionRelation::CoreOlder(core_ver) => {
+                let bg = palette::mix_color(tp.surface_2, tp.semantic_warn, 0.14, 242);
+                let border = palette::with_alpha(tp.semantic_warn, 175);
+                egui::TopBottomPanel::top("core_version_mismatch_banner")
+                    .frame(
+                        Frame::NONE
+                            .fill(bg)
+                            .inner_margin(Margin::symmetric(16, 7))
+                            .stroke(Stroke::new(1.0_f32, border)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui_kit::semantic_badge(
+                                ui,
+                                &tp,
+                                format!("Core v{core_ver} < v{APP_VERSION}").as_str(),
+                                tp.semantic_warn,
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "检测到后台 Core 仍为旧版 v{core_ver}，建议平滑重启切至 v{APP_VERSION}。"
+                                ))
+                                .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                .color(tp.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui_kit::interactive_chip(
+                                    ui,
+                                    &tp,
+                                    "稍后",
+                                    false,
+                                    tp.text_secondary,
+                                )
+                                .clicked()
+                                {
+                                    do_dismiss = true;
+                                }
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::RefreshSync),
+                                    &format!("一键平滑重启 Core 切至 v{APP_VERSION}"),
+                                    tp.semantic_warn,
+                                    true,
+                                    self.elapsed,
+                                )
+                                .on_hover_text("优雅退出旧后台 Core 并立即拉起最新托管 Core 自动重连")
+                                .clicked()
+                                {
+                                    do_upgrade_core = true;
+                                }
+                            });
+                        });
                     });
-                });
-            });
+            }
+            CoreVersionRelation::CoreNewer(core_ver) => {
+                let bg = palette::mix_color(tp.surface_2, tp.semantic_info, 0.13, 242);
+                let border = palette::with_alpha(tp.semantic_info, 170);
+                egui::TopBottomPanel::top("core_version_mismatch_banner")
+                    .frame(
+                        Frame::NONE
+                            .fill(bg)
+                            .inner_margin(Margin::symmetric(16, 7))
+                            .stroke(Stroke::new(1.0_f32, border)),
+                    )
+                    .show(ctx, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            ui_kit::semantic_badge(
+                                ui,
+                                &tp,
+                                format!("Core v{core_ver} > v{APP_VERSION}").as_str(),
+                                tp.semantic_info,
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "后台 Core (v{core_ver}) 新于当前桌面端 (v{APP_VERSION})，请检查桌面端更新包。"
+                                ))
+                                .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                .color(tp.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui_kit::interactive_chip(
+                                    ui,
+                                    &tp,
+                                    "忽略",
+                                    false,
+                                    tp.text_secondary,
+                                )
+                                .clicked()
+                                {
+                                    do_dismiss = true;
+                                }
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Sparkles),
+                                    "检查更新",
+                                    tp.semantic_info,
+                                    true,
+                                    self.elapsed,
+                                )
+                                .on_hover_text("打开桌面端无痛更新检测以升级至与 Core 匹配的新版本")
+                                .clicked()
+                                {
+                                    do_check_desktop_update = true;
+                                }
+                            });
+                        });
+                    });
+            }
+        }
 
-        if do_upgrade {
+        if do_upgrade_core {
             self.upgrade_restart_core();
+        } else if do_check_desktop_update {
+            self.update_ui.modal_open = true;
+            self.update_ui.check_error = None;
+            self.api.check_update(true);
+            ctx.request_repaint();
         } else if do_dismiss {
             self.core_mismatch_dismissed = true;
         }
@@ -1652,7 +1738,86 @@ impl AgentSoulApp {
         }
     }
 
-    /// 根据 P3R 角色 ID 自动在本地 4K 目录中匹配对应壁纸条目（兼容 `"gpt"` <-> `"chatgpt"`，优先总攻击 16:9 画风）。
+    /// 触发 320ms 棱镜虹光斜扫换魂转场（在 `MotionMode::Off` 或极简低功耗模式自动静音跳过）。
+    fn trigger_p3r_prism_wipe(&mut self, from_accent: Color32, to_accent: Color32, motion: theme::MotionMode) {
+        if self.low_power_lite_mode || motion == theme::MotionMode::Off {
+            self.p3r_wipe_progress = 1.0;
+            return;
+        }
+        self.p3r_wipe_from_color = from_accent;
+        self.p3r_wipe_to_color = to_accent;
+        self.p3r_wipe_progress = 0.0;
+    }
+
+    /// 推断当前 P3R 激活角色 ID（如 `"gemini"` / `"deepseek"` / `"gpt"` ... `"glm"`）与当前画风（攻/立）。
+    fn current_p3r_cast_and_style(&self) -> (String, ui_assets::P3rWallpaperStyle) {
+        let ov = active_theme_overrides();
+        resolve_p3r_cast_and_style(
+            ov.p3r_cast_id.as_deref(),
+            ov.p3r_wallpaper_slug.as_deref(),
+            self.theme_center.p3r_style_filter,
+        )
+    }
+
+    /// 左侧 01-09 换魂色环或「攻/立」速切一键换魂：
+    /// 同步切换 P3R 角色色板 + 对应画风 4K 壁纸 + 320ms 棱镜虹光斜扫 + 原子落盘！
+    fn switch_p3r_soul_cast(
+        &mut self,
+        ctx: &egui::Context,
+        raw_cast_id: &str,
+        style_override: Option<ui_assets::P3rWallpaperStyle>,
+    ) {
+        let prev_accent = active_palette().accent_primary;
+        let (_, cur_style) = self.current_p3r_cast_and_style();
+        let target_style = style_override.unwrap_or(cur_style);
+        self.theme_center.p3r_style_filter = target_style;
+
+        let norm_cast = theme::normalize_p3r_cast_id(raw_cast_id)
+            .unwrap_or("deepseek")
+            .to_string();
+        let mut next_ov = active_theme_overrides();
+        next_ov.p3r_cast_id = Some(norm_cast.clone());
+        next_ov.palette_theme_id = None;
+        next_ov.backdrop_mode = BackdropMode::Image;
+
+        let target_slug = resolve_p3r_target_slug(&self.p3r_wallpapers, &norm_cast, target_style);
+        next_ov.p3r_wallpaper_slug = Some(target_slug);
+
+        let clean = next_ov.sanitized();
+        let next_accent = theme::effective_palette_for(ThemeId::P3rReload, &clean).accent_primary;
+        self.trigger_p3r_prism_wipe(prev_accent, next_accent, clean.motion_mode);
+        self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
+        self.last_p3r_cast = clean.p3r_cast_id.clone();
+        self.theme_center
+            .sync_external_committed(ThemeId::P3rReload, clean.clone());
+        self.apply_theme_live(ctx, ThemeId::P3rReload, &clean);
+        let _ = save_desktop_theme_pref(&self.prefs_dir, ThemeId::P3rReload);
+        let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean);
+        self.api
+            .set_active_theme_remote(ThemeId::P3rReload, &clean);
+
+        let style_zh = match target_style {
+            ui_assets::P3rWallpaperStyle::AllOut => "总攻击",
+            ui_assets::P3rWallpaperStyle::Portrait => "负空间立绘",
+        };
+        let char_label = theme::p3r_cast_spec(&norm_cast)
+            .map(|s| format!("{} {}", s.num, s.name_zh))
+            .unwrap_or_else(|| norm_cast.clone());
+        self.show_toast(format!("已换魂「{char_label} · {style_zh}」"), true);
+        ctx.request_repaint();
+    }
+
+    /// 切换「攻（16:9 总攻击）⇄ 立（负空间立绘）」双画风并触发棱镜虹光斜扫。
+    fn toggle_p3r_wallpaper_style(&mut self, ctx: &egui::Context) {
+        let (cast_id, cur_style) = self.current_p3r_cast_and_style();
+        let next_style = match cur_style {
+            ui_assets::P3rWallpaperStyle::AllOut => ui_assets::P3rWallpaperStyle::Portrait,
+            ui_assets::P3rWallpaperStyle::Portrait => ui_assets::P3rWallpaperStyle::AllOut,
+        };
+        self.switch_p3r_soul_cast(ctx, &cast_id, Some(next_style));
+    }
+
+    /// 根据 P3R 角色 ID 自动在本地 4K 目录中匹配对应壁纸条目（兼容 `"gpt"` <-> `"chatgpt"`，优先当前画风）。
     fn find_p3r_wallpaper_for_cast(&self, cast_id: &str) -> Option<&ui_assets::P3rWallpaperEntry> {
         let matches_char = |e: &ui_assets::P3rWallpaperEntry| -> bool {
             e.character_id.eq_ignore_ascii_case(cast_id)
@@ -1685,10 +1850,10 @@ impl AgentSoulApp {
             next_ov.p3r_wallpaper_slug = Some(wp.slug.clone());
             next_ov.backdrop_mode = BackdropMode::Image;
         }
+        let prev_accent = active_palette().accent_primary;
         let clean = next_ov.sanitized();
-        if clean.motion_mode != theme::MotionMode::Off {
-            self.p3r_wipe_progress = 0.0;
-        }
+        let next_accent = theme::effective_palette_for(ThemeId::P3rReload, &clean).accent_primary;
+        self.trigger_p3r_prism_wipe(prev_accent, next_accent, clean.motion_mode);
         self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
         self.last_p3r_cast = clean.p3r_cast_id.clone();
         self.theme_center
@@ -1714,9 +1879,10 @@ impl AgentSoulApp {
                         || overrides.p3r_wallpaper_slug != self.last_p3r_slug
                         || overrides.p3r_cast_id != self.last_p3r_cast)
                 {
-                    if overrides.motion_mode != theme::MotionMode::Off {
-                        self.p3r_wipe_progress = 0.0;
-                    }
+                    let prev_accent = active_palette().accent_primary;
+                    let next_accent =
+                        theme::effective_palette_for(ThemeId::P3rReload, &overrides).accent_primary;
+                    self.trigger_p3r_prism_wipe(prev_accent, next_accent, overrides.motion_mode);
                     self.last_p3r_slug = overrides.p3r_wallpaper_slug.clone();
                     self.last_p3r_cast = overrides.p3r_cast_id.clone();
                 }
@@ -1733,9 +1899,10 @@ impl AgentSoulApp {
                         || clean.p3r_wallpaper_slug != self.last_p3r_slug
                         || clean.p3r_cast_id != self.last_p3r_cast)
                 {
-                    if clean.motion_mode != theme::MotionMode::Off {
-                        self.p3r_wipe_progress = 0.0;
-                    }
+                    let prev_accent = active_palette().accent_primary;
+                    let next_accent =
+                        theme::effective_palette_for(ThemeId::P3rReload, &clean).accent_primary;
+                    self.trigger_p3r_prism_wipe(prev_accent, next_accent, clean.motion_mode);
                     self.last_p3r_slug = clean.p3r_wallpaper_slug.clone();
                     self.last_p3r_cast = clean.p3r_cast_id.clone();
                 }
@@ -2041,6 +2208,26 @@ impl AgentSoulApp {
                 self.api.fetch_always_on_status();
                 self.api.fetch_always_on_emotion();
             }
+            AlwaysOnIntentAction::InitProfile { preset } => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "init",
+                    "init_profile".to_string(),
+                    serde_json::json!({
+                        "preset": preset,
+                        "dndCategories": ["game"],
+                        "enableSensor": true
+                    }),
+                );
+            }
+            AlwaysOnIntentAction::ToggleSensor(enabled) => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "sensor",
+                    "toggle_sensor".to_string(),
+                    serde_json::json!({ "enabled": enabled }),
+                );
+            }
             AlwaysOnIntentAction::ToggleEmotion(enabled) => {
                 self.panels.always_on_intent.busy = true;
                 self.api.post_always_on_action(
@@ -2049,20 +2236,45 @@ impl AgentSoulApp {
                     serde_json::json!({ "enabled": enabled }),
                 );
             }
+            AlwaysOnIntentAction::SetEmotionPreset(preset) => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "emotion/profile",
+                    "set_emotion_preset".to_string(),
+                    serde_json::json!({ "applyPreset": preset }),
+                );
+            }
             AlwaysOnIntentAction::RunCalibrate => {
                 self.panels.always_on_intent.busy = true;
+                self.panels.always_on_intent.calibration_busy = true;
                 self.api.post_always_on_action(
                     "emotion/calibrate",
                     "calibrate".to_string(),
                     serde_json::json!({}),
                 );
             }
-            AlwaysOnIntentAction::TriggerDesktopSample => {
+            AlwaysOnIntentAction::TriggerDesktopSample | AlwaysOnIntentAction::ProbeDesktopNow => {
                 self.panels.always_on_intent.busy = true;
                 self.api.post_always_on_action(
                     "desktop-sample",
                     "desktop_sample".to_string(),
-                    serde_json::json!({}),
+                    serde_json::json!({ "probeNow": true }),
+                );
+            }
+            AlwaysOnIntentAction::ToggleRule { id, enabled } => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "rule/toggle",
+                    "toggle_rule".to_string(),
+                    serde_json::json!({ "id": id, "enabled": enabled }),
+                );
+            }
+            AlwaysOnIntentAction::DeleteRule(id) => {
+                self.panels.always_on_intent.busy = true;
+                self.api.post_always_on_action(
+                    "rule/delete",
+                    "delete_rule".to_string(),
+                    serde_json::json!({ "id": id }),
                 );
             }
             AlwaysOnIntentAction::ToggleRuleLock { rule_id, locked } => {
@@ -2377,6 +2589,15 @@ impl AgentSoulApp {
             self.apply_and_persist_theme(ctx, next);
             return;
         }
+        // v3.2.0 ✦ 一键纯赏壁纸模式：按 Esc 立即无损恢复原画面
+        if self.pure_wallpaper_mode {
+            let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if handle_pure_wallpaper_escape(&mut self.pure_wallpaper_mode, esc_pressed) {
+                ctx.request_repaint();
+                return;
+            }
+        }
+
         let toggle_float = ctx.input_mut(|i| i.consume_key(shift_ctrl, Key::C));
         if toggle_float {
             self.toggle_floating_companion(ctx);
@@ -4614,6 +4835,7 @@ impl AgentSoulApp {
                 }
                 ApiExtEvent::AlwaysOnStatus(res) => {
                     self.panels.always_on_intent.busy = false;
+                    self.panels.always_on_intent.calibration_busy = false;
                     match res {
                         Ok(val) => self.panels.always_on_intent.apply_status_json(&val),
                         Err(e) => self.panels.always_on_intent.mark_offline(e),
@@ -4621,6 +4843,7 @@ impl AgentSoulApp {
                 }
                 ApiExtEvent::AlwaysOnEmotion(res) => {
                     self.panels.always_on_intent.busy = false;
+                    self.panels.always_on_intent.calibration_busy = false;
                     match res {
                         Ok(val) => self.panels.always_on_intent.apply_emotion_json(&val),
                         Err(e) => self.panels.always_on_intent.mark_offline(e),
@@ -4628,22 +4851,57 @@ impl AgentSoulApp {
                 }
                 ApiExtEvent::AlwaysOnAction { action, result } => {
                     self.panels.always_on_intent.busy = false;
+                    self.panels.always_on_intent.calibration_busy = false;
                     match result {
                         Ok(val) => {
-                            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
-                            let msg = val
-                                .get("error")
-                                .or_else(|| val.get("message"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_string)
-                                .unwrap_or_else(|| format!("主动意图动作 ({action}) 已生效"));
-                            self.panels.always_on_intent.notice = Some((msg.clone(), ok));
-                            self.api.fetch_always_on_status();
-                            self.api.fetch_always_on_emotion();
+                            let ok = val
+                                .get("ok")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or_else(|| val.get("error").is_none());
+                            if !ok {
+                                let err = val
+                                    .get("error")
+                                    .or_else(|| val.get("message"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("执行 {action} 未成功"));
+                                self.panels.always_on_intent.notice = Some((err.clone(), false));
+                                self.show_toast(err, false);
+                            } else {
+                                let msg = val
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| match action.as_str() {
+                                        "init_profile" => "已完成冷启动初始化".to_string(),
+                                        "toggle_sensor" => "桌面传感器状态已更新".to_string(),
+                                        "toggle_emotion" => "情绪引擎开关已更新".to_string(),
+                                        "set_emotion_preset" => "情绪气质预设已生效".to_string(),
+                                        "calibrate" => "历史情绪校准已完成".to_string(),
+                                        "desktop_sample" => "桌面传感器实时探测成功".to_string(),
+                                        "toggle_rule" => "主动意图规则状态已更新".to_string(),
+                                        "delete_rule" => "主动意图规则已删除".to_string(),
+                                        "toggle_rule_lock" => "规则情绪池锁定状态已更新".to_string(),
+                                        "reset_rule_pool" => "规则情绪池已重置".to_string(),
+                                        _ => format!("主动意图动作 ({action}) 已生效"),
+                                    });
+                                if val.get("emotion").is_some_and(serde_json::Value::is_object) {
+                                    self.panels.always_on_intent.apply_emotion_json(&val);
+                                }
+                                self.panels.always_on_intent.notice = Some((msg.clone(), true));
+                                self.show_toast(msg, true);
+                                self.api.fetch_always_on_status();
+                                self.api.fetch_always_on_emotion();
+                            }
                         }
                         Err(e) => {
-                            self.panels.always_on_intent.notice =
-                                Some((format!("执行 {action} 失败: {e}"), false));
+                            let err = format!("执行 {action} 失败: {e}");
+                            self.panels.always_on_intent.notice = Some((err.clone(), false));
+                            self.show_toast(err, false);
                         }
                     }
                 }
@@ -4790,15 +5048,22 @@ impl AgentSoulApp {
         let mut open_theme_center = false;
         let mut toggle_floating = false;
         let mut toggle_lite_mode: Option<bool> = None;
+        let mut toggle_theater_centered = false;
         let mut unlock_passthrough = false;
         let mut open_kernel_diag = false;
         let lite_mode_on = self.low_power_lite_mode;
+        let theater_centered_on = self.theater_centered;
         let floating_open = self.floating_companion_open;
         let floating_passthrough = self.is_floating_passthrough();
 
         let is_horizon = matches!(cur_theme, ThemeId::HorizonVoid | ThemeId::HorizonPorcelain);
         let is_p3r = cur_theme == ThemeId::P3rReload;
-        let is_astral_island = cur_theme == ThemeId::SpatialAstralStudy || tp.floating_island_chrome;
+        // v3.2.0 JOUSKA HORIZON 无框光刃灵动岛：P3R / HORIZON / 星穹液璃系（非极简低功耗模式）统一采用悬空液璃灵动岛 + 底部光刃
+        let is_astral_island = !lite_mode_on
+            && (cur_theme == ThemeId::SpatialAstralStudy
+                || tp.floating_island_chrome
+                || is_p3r
+                || is_horizon);
         let is_obsidian = cur_theme == ThemeId::ObsidianPrism;
         let is_paper_editorial = matches!(
             cur_theme,
@@ -4835,24 +5100,56 @@ impl AgentSoulApp {
             tp.semantic_err
         };
 
-        // 02 星穹液璃：尊重 5 轴 BackdropMode 与 backdrop_opacity，再取 2K 背景供透明顶条衔接
+        // 02 星穹液璃 / P3R Reload：尊重 5 轴 BackdropMode 与 backdrop_opacity，取同源 2K/4K 背景供透明顶条衔接
         // HORIZON 双视界严禁贴旧照片底图（必须无缝衔接径向渐变主画布）
         let top_overrides = active_theme_overrides();
         let top_bg_opacity = top_overrides.backdrop_opacity.clamp(0.0, 1.0);
-        let astral_bg_src = if is_astral_island
+        let (astral_bg_src, top_p3r_visual) = if is_astral_island
             && !is_horizon
             && top_overrides.backdrop_mode == BackdropMode::Image
             && top_bg_opacity > 0.01
         {
-            self.live2d_bank
-                .backdrop_for_theme(cur_theme)
-                .map(|h| (h.id(), h.size()))
-                .or_else(|| {
-                    self.v22_tex_cache
-                        .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
-                })
+            if is_p3r {
+                let p3r_entry = top_overrides
+                    .p3r_wallpaper_slug
+                    .as_deref()
+                    .and_then(|slug| self.p3r_wallpapers.find_by_slug(slug))
+                    .or_else(|| {
+                        top_overrides
+                            .p3r_cast_id
+                            .as_deref()
+                            .and_then(|cid| self.find_p3r_wallpaper_for_cast(cid))
+                    })
+                    .or_else(|| self.p3r_wallpapers.default_allout_or_first())
+                    .cloned();
+                let vis = p3r_entry
+                    .as_ref()
+                    .and_then(|e| self.v22_tex_cache.load_p3r_wallpaper_full_with_meta(ctx, e));
+                let src = vis
+                    .map(|v| (v.tex_id, v.size))
+                    .or_else(|| {
+                        self.live2d_bank
+                            .backdrop_for_theme(cur_theme)
+                            .map(|h| (h.id(), h.size()))
+                    })
+                    .or_else(|| {
+                        self.v22_tex_cache
+                            .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                    });
+                (src, vis)
+            } else {
+                let src = self
+                    .live2d_bank
+                    .backdrop_for_theme(cur_theme)
+                    .map(|h| (h.id(), h.size()))
+                    .or_else(|| {
+                        self.v22_tex_cache
+                            .load_theme_backdrop(ctx, &self.v22_assets, cur_theme)
+                    });
+                (src, None)
+            }
         } else {
-            None
+            (None, None)
         };
 
         egui::TopBottomPanel::top("top_nav")
@@ -4881,15 +5178,39 @@ impl AgentSoulApp {
                     } else {
                         p.rect_filled(bar_rect, CornerRadius::ZERO, tp.bg_void);
                         if let Some((bg_id, bg_sz)) = astral_bg_src {
-                            let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
-                            let img_a = (255.0 * top_bg_opacity).round().clamp(0.0, 255.0) as u8;
-                            p.image(
-                                bg_id,
-                                screen_rect,
-                                uv,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
-                            );
-                            let veil_a = if self.tab == WorkspaceTab::Stage { 22 } else { 128 };
+                            let is_portrait =
+                                top_p3r_visual.is_some_and(|v| v.is_portrait) || bg_sz[1] > bg_sz[0];
+                            if is_p3r && is_portrait {
+                                let edge_col = top_p3r_visual
+                                    .and_then(|v| v.edge_bg_color)
+                                    .unwrap_or(tp.bg_void);
+                                ui_assets::paint_negative_space_wallpaper(
+                                    &p,
+                                    screen_rect,
+                                    bg_id,
+                                    bg_sz,
+                                    edge_col,
+                                    ui_assets::NegativeSpaceScene::Workspace,
+                                    top_bg_opacity,
+                                );
+                            } else {
+                                let uv = ui_assets::compute_cover_uv(screen_rect, bg_sz, 0.5, 0.5);
+                                let img_a =
+                                    (255.0 * top_bg_opacity).round().clamp(0.0, 255.0) as u8;
+                                p.image(
+                                    bg_id,
+                                    screen_rect,
+                                    uv,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, img_a),
+                                );
+                            }
+                            let veil_a = if self.tab == WorkspaceTab::Stage {
+                                20
+                            } else if is_p3r {
+                                74
+                            } else {
+                                128
+                            };
                             p.rect_filled(
                                 bar_rect,
                                 CornerRadius::ZERO,
@@ -4986,18 +5307,31 @@ impl AgentSoulApp {
                                     ui.spacing_mut().item_spacing.x =
                                         if nav_compact { 3.0 } else { 5.0 };
 
-                                    // 岛内左端：星芒标 + AGENTSOUL（点击回灵境舞台）
+                                    // 岛内左端：全新液璃星鲸品牌 Logo + AGENTSOUL（点击回灵境舞台）
                                     let (star_r, star_resp) =
-                                        ui.allocate_exact_size(vec2(18.0, 20.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
                                     if star_resp.hovered() {
                                         ctx.set_cursor_icon(CursorIcon::PointingHand);
                                     }
-                                    paint_four_star_vec(
-                                        ui.painter(),
-                                        star_r.center(),
-                                        6.5,
-                                        tp.accent_highlight,
-                                    );
+                                    if let Some(brand_tex) =
+                                        self.v22_tex_cache.load_brand_icon_64(ctx, &self.v22_assets)
+                                    {
+                                        ui_assets::paint_rounded_image(
+                                            ui.painter(),
+                                            Rect::from_center_size(star_r.center(), vec2(19.0, 19.0)),
+                                            brand_tex,
+                                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                            5.0,
+                                            Color32::WHITE,
+                                        );
+                                    } else {
+                                        paint_four_star_vec(
+                                            ui.painter(),
+                                            star_r.center(),
+                                            6.5,
+                                            tp.accent_highlight,
+                                        );
+                                    }
                                     if star_resp
                                         .on_hover_text(format!("AgentSoul v{APP_VERSION} · 返回灵境舞台"))
                                         .clicked()
@@ -5126,20 +5460,38 @@ impl AgentSoulApp {
                         let mut island_style = soul_gfx::SdfSurfaceStyle::from_theme(
                             &tp,
                             Some((island_rect.height() * 0.5).clamp(14.0, 18.0)),
-                            Some(palette::with_alpha(tp.bg_glass_strong, 174)),
-                            Some(active_accent),
+                            Some(palette::with_alpha(
+                                tp.bg_glass_strong,
+                                if is_p3r { 166 } else { 174 },
+                            )),
+                            Some(if is_p3r {
+                                tp.accent_primary
+                            } else {
+                                active_accent
+                            }),
                             None,
                             true,
                             island_hover,
                         );
+                        island_style.shape = soul_gfx::ClipShape::RoundedRect {
+                            radius: (island_rect.height() * 0.5).clamp(14.0, 18.0),
+                        };
                         island_style.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
-                        island_style.refraction_strength = 0.54;
+                        island_style.refraction_strength = 0.56;
                         island_style.shadow_blur = 14.0;
                         soul_gfx::paint_sdf_surface_into_slot(
                             ui.painter(),
                             island_slot,
                             island_rect,
                             &island_style,
+                        );
+                        // HORIZON 无框光刃灵动岛：胶囊底部绘制冰电青 / 角色主色微光刃高光线
+                        liquid_glass::paint_horizon_island_lightblade(
+                            ui.painter(),
+                            island_rect,
+                            tp.accent_primary,
+                            tp.accent_secondary,
+                            if is_p3r { Some(tp.decor_seal) } else { None },
                         );
 
                         if let Some(target) = active_tab_rect {
@@ -5323,6 +5675,35 @@ impl AgentSoulApp {
                             .clicked()
                             {
                                 toggle_floating = true;
+                            }
+
+                            // 1c. 全站对称悬空液璃剧场：「居中平衡 ↔ 铺满全宽」一键切换
+                            if render_astral_micro_icon_btn(
+                                ui,
+                                IconKind::Layers,
+                                if ultra_compact {
+                                    ""
+                                } else if theater_centered_on {
+                                    "居中平衡"
+                                } else {
+                                    "铺满全宽"
+                                },
+                                if theater_centered_on {
+                                    tp.accent_primary
+                                } else {
+                                    tp.accent_secondary
+                                },
+                                theater_centered_on,
+                                self.elapsed,
+                            )
+                            .on_hover_text(if theater_centered_on {
+                                "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）\n点击切换为「铺满全宽」"
+                            } else {
+                                "当前：铺满全宽工作区\n点击切换为「居中平衡」对称悬空液璃剧场（两侧留出壁纸呼吸感）"
+                            })
+                            .clicked()
+                            {
+                                toggle_theater_centered = true;
                             }
 
                             // 1b. 纯白极简低功耗模式一键开关
@@ -5946,6 +6327,40 @@ impl AgentSoulApp {
                                 toggle_floating = true;
                             }
 
+                            // 1c. 全站对称悬空液璃剧场：「居中平衡 ↔ 铺满全宽」一键切换（纯白极简模式隐藏以保极简）
+                            if !lite_mode_on {
+                                let theater_lbl = if ultra_compact {
+                                    ""
+                                } else if theater_centered_on {
+                                    "居中平衡"
+                                } else if compact {
+                                    "全宽"
+                                } else {
+                                    "铺满全宽"
+                                };
+                                if action_pill_button(
+                                    ui,
+                                    Some(IconKind::Layers),
+                                    theater_lbl,
+                                    if theater_centered_on {
+                                        tp.accent_primary
+                                    } else {
+                                        tp.accent_secondary
+                                    },
+                                    theater_centered_on,
+                                    self.elapsed,
+                                )
+                                .on_hover_text(if theater_centered_on {
+                                    "当前：居中平衡液璃剧场（最大 1120px，两侧透视壁纸）\n点击切换为「铺满全宽」"
+                                } else {
+                                    "当前：铺满全宽工作区\n点击切换为「居中平衡」对称悬空液璃剧场"
+                                })
+                                .clicked()
+                                {
+                                    toggle_theater_centered = true;
+                                }
+                            }
+
                             // 1b. 纯白极简低功耗模式一键开关
                             let lite_label = if ultra_compact {
                                 ""
@@ -6021,6 +6436,310 @@ impl AgentSoulApp {
         }
         if let Some(enable_lite) = toggle_lite_mode {
             self.set_low_power_lite_mode(ctx, enable_lite, true);
+        }
+        if toggle_theater_centered {
+            self.theater_centered = !self.theater_centered;
+            let _ = save_theater_centered_pref(&self.prefs_dir, self.theater_centered);
+            let msg = if self.theater_centered {
+                "已切换为「居中平衡」对称悬空液璃剧场"
+            } else {
+                "已切换为「铺满全宽」工作区"
+            };
+            self.show_toast(msg, true);
+            ctx.request_repaint();
+        }
+    }
+
+    /// 渲染 JOUSKA v3.2 左侧 01–09 旗舰大模型换魂色环 + 攻/立双画风速切 + `✦` 一键纯赏壁纸悬浮液璃竖岛。
+    /// 仅在 P3R Reload 主题且非低功耗/非纯赏/非 Zen 模式下显现，零 GPU 浪费。
+    fn render_p3r_soul_dock(&mut self, ctx: &egui::Context) {
+        if self.low_power_lite_mode
+            || self.pure_wallpaper_mode
+            || self.wallpaper_mount.is_some()
+            || active_theme() != ThemeId::P3rReload
+        {
+            return;
+        }
+        let tp = active_palette();
+        let (active_cast, active_style) = self.current_p3r_cast_and_style();
+        let screen = ctx.screen_rect();
+        let dock_h = 318.0_f32;
+        let dock_y = ((screen.height() - dock_h) * 0.52).clamp(62.0, (screen.height() - dock_h - 36.0).max(62.0));
+
+        let mut pick_cast: Option<&'static str> = None;
+        let mut toggle_style = false;
+        let mut enter_pure = false;
+
+        egui::Area::new(Id::new("jouska_p3r_soul_dock"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(8.0, dock_y))
+            .show(ctx, |ui| {
+                let bg_slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::symmetric(5, 8))
+                    .show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+
+                            // 01–09 旗舰大模型紧凑垂直色环
+                            for spec in &ui_assets::P3R_CHARACTER_SPECS {
+                                let norm_spec = theme::normalize_p3r_cast_id(spec.id).unwrap_or(spec.id);
+                                let is_active = norm_spec.eq_ignore_ascii_case(&active_cast);
+                                let col = Color32::from_rgb(
+                                    spec.accent_rgb[0],
+                                    spec.accent_rgb[1],
+                                    spec.accent_rgb[2],
+                                );
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+                                if resp.hovered() {
+                                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let c = r.center();
+                                if is_active {
+                                    let pulse = 0.5 + 0.5 * (self.elapsed * 2.8).sin();
+                                    paint_radial_glow(
+                                        ui.painter(),
+                                        c,
+                                        11.0 + pulse * 2.0,
+                                        col,
+                                        96,
+                                    );
+                                    ui.painter().circle_stroke(
+                                        c,
+                                        8.4,
+                                        Stroke::new(1.7_f32, col),
+                                    );
+                                    ui.painter().circle_filled(c, 5.2, col);
+                                    ui.painter().circle_filled(
+                                        c,
+                                        2.0,
+                                        Color32::from_rgba_unmultiplied(248, 253, 255, 225),
+                                    );
+                                } else {
+                                    let rad = if resp.hovered() { 6.2 } else { 4.8 };
+                                    if resp.hovered() {
+                                        ui.painter().circle_stroke(
+                                            c,
+                                            8.0,
+                                            Stroke::new(1.2_f32, palette::with_alpha(col, 210)),
+                                        );
+                                    }
+                                    ui.painter().circle_filled(
+                                        c,
+                                        rad,
+                                        palette::with_alpha(col, if resp.hovered() { 245 } else { 190 }),
+                                    );
+                                }
+                                let tip = format!(
+                                    "{:02} {} · {}",
+                                    spec.order,
+                                    spec.display_name_zh,
+                                    if is_active {
+                                        "当前激活角色"
+                                    } else {
+                                        "点击一键换魂"
+                                    }
+                                );
+                                if resp.on_hover_text(tip).clicked() {
+                                    pick_cast = Some(spec.id);
+                                }
+                            }
+
+                            // 细分隔线
+                            let (sep_r, _) = ui.allocate_exact_size(vec2(18.0, 4.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [
+                                    pos2(sep_r.left(), sep_r.center().y),
+                                    pos2(sep_r.right(), sep_r.center().y),
+                                ],
+                                Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 145)),
+                            );
+
+                            // 「攻 / 立」双画风一键速切按钮
+                            let is_allout = active_style == ui_assets::P3rWallpaperStyle::AllOut;
+                            let style_char = if is_allout { "攻" } else { "立" };
+                            let style_col = if is_allout {
+                                tp.accent_primary
+                            } else {
+                                tp.accent_highlight
+                            };
+                            let (sr, sresp) =
+                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            if sresp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect_filled(
+                                sr,
+                                CornerRadius::same(7),
+                                palette::with_alpha(style_col, if sresp.hovered() { 62 } else { 36 }),
+                            );
+                            ui.painter().rect_stroke(
+                                sr,
+                                CornerRadius::same(7),
+                                Stroke::new(
+                                    1.1_f32,
+                                    palette::with_alpha(style_col, if sresp.hovered() { 235 } else { 175 }),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                sr.center(),
+                                Align2::CENTER_CENTER,
+                                style_char,
+                                FontId::proportional(11.5),
+                                tp.text_primary,
+                            );
+                            let style_tip = if is_allout {
+                                "当前画风：16:9 总攻击 (攻)\n点击速切至「负空间立绘 (立)」"
+                            } else {
+                                "当前画风：负空间立绘 (立)\n点击速切至「16:9 总攻击 (攻)」"
+                            };
+                            if sresp.on_hover_text(style_tip).clicked() {
+                                toggle_style = true;
+                            }
+
+                            // ✦ 一键纯赏壁纸按钮
+                            let (pr, presp) =
+                                ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            if presp.hovered() {
+                                ctx.set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let star_col = tp.accent_highlight;
+                            if presp.hovered() {
+                                ui.painter().rect_filled(
+                                    pr,
+                                    CornerRadius::same(7),
+                                    palette::with_alpha(star_col, 48),
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                pr,
+                                CornerRadius::same(7),
+                                Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(
+                                        star_col,
+                                        if presp.hovered() { 220 } else { 125 },
+                                    ),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            paint_four_star_vec(
+                                ui.painter(),
+                                pr.center(),
+                                5.8,
+                                if presp.hovered() {
+                                    tp.text_primary
+                                } else {
+                                    star_col
+                                },
+                            );
+                            if presp
+                                .on_hover_text("一键纯赏 4K 壁纸（隐藏前景面板，按 Esc 或点击右下角恢复）")
+                                .clicked()
+                            {
+                                enter_pure = true;
+                            }
+                        });
+                    });
+
+                let dock_rect = inner.response.rect;
+                let mut dst = soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some(16.0),
+                    Some(palette::with_alpha(tp.bg_glass_strong, 178)),
+                    Some(tp.accent_primary),
+                    None,
+                    true,
+                    ctx.input(|i| i.pointer.hover_pos())
+                        .filter(|&m| dock_rect.expand(24.0).contains(m)),
+                );
+                dst.shape = soul_gfx::ClipShape::RoundedRect { radius: 16.0 };
+                dst.blur_layer = soul_gfx::BlurSourceLayer::L1StageBackdrop;
+                dst.refraction_strength = 0.52;
+                dst.shadow_blur = 12.0;
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, dock_rect, &dst);
+            });
+
+        if let Some(cid) = pick_cast {
+            self.switch_p3r_soul_cast(ctx, cid, None);
+        } else if toggle_style {
+            self.toggle_p3r_wallpaper_style(ctx);
+        } else if enter_pure {
+            self.pure_wallpaper_mode = true;
+            ctx.request_repaint();
+        }
+    }
+
+    /// ✦ 纯赏壁纸模式右下角极简半透明恢复胶囊（按 Esc 或点击立即恢复原画面）。
+    fn render_pure_wallpaper_exit_pill(&mut self, ctx: &egui::Context) {
+        if !self.pure_wallpaper_mode {
+            return;
+        }
+        let tp = active_palette();
+        let mut exit_clicked = false;
+
+        egui::Area::new(Id::new("pure_wallpaper_exit_capsule"))
+            .order(Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+            .show(ctx, |ui| {
+                let bg_slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (star_r, _) =
+                                ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            paint_four_star_vec(
+                                ui.painter(),
+                                star_r.center(),
+                                5.2,
+                                tp.accent_primary,
+                            );
+                            ui.label(
+                                RichText::new("纯赏壁纸 · 按 Esc 或点击恢复")
+                                    .font(FontId::proportional(11.5))
+                                    .color(tp.text_primary),
+                            );
+                        });
+                    });
+                let pill_rect = inner.response.rect;
+                let resp = ui.interact(
+                    pill_rect,
+                    Id::new("pure_wallpaper_exit_capsule_click"),
+                    Sense::click(),
+                );
+                if resp.hovered() {
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    exit_clicked = true;
+                }
+                let hovered = resp.hovered();
+                let mut st = soul_gfx::SdfSurfaceStyle::from_theme(
+                    &tp,
+                    Some((pill_rect.height() * 0.5).clamp(12.0, 18.0)),
+                    Some(palette::with_alpha(
+                        tp.bg_glass_strong,
+                        if hovered { 212 } else { 154 },
+                    )),
+                    Some(tp.accent_primary),
+                    None,
+                    hovered,
+                    None,
+                );
+                st.shape = soul_gfx::ClipShape::RoundedRect {
+                    radius: (pill_rect.height() * 0.5).clamp(12.0, 18.0),
+                };
+                st.shadow_blur = 10.0;
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, pill_rect, &st);
+            });
+
+        if exit_clicked {
+            self.pure_wallpaper_mode = false;
+            ctx.request_repaint();
         }
     }
 
@@ -9310,8 +10029,8 @@ impl eframe::App for AgentSoulApp {
             return;
         }
 
-        // ── 顶部琉璃导航栏（6 核心空间 · Zen 或纯壁纸禅意模式下自动隐去）& 底部极简状态栏 ──
-        let wallpaper_zen = self.wallpaper_mount.is_some();
+        // ── 顶部琉璃导航栏（6 核心空间 · Zen / 纯壁纸挂载 / ✦ 纯赏壁纸模式下自动隐去）& 底部极简状态栏 ──
+        let wallpaper_zen = self.wallpaper_mount.is_some() || self.pure_wallpaper_mode;
         let zen_active = self.tab == WorkspaceTab::Chat && self.chat.zen_mode;
         if !zen_active && !wallpaper_zen {
             self.render_top_chrome(ctx, dt);
@@ -9816,7 +10535,43 @@ impl eframe::App for AgentSoulApp {
                 } else {
                     1.0
                 };
-                let content_rect = ui.max_rect().translate(vec2(slide_dx, 0.0));
+                let use_theater_centered = self.theater_centered
+                    && !self.low_power_lite_mode
+                    && !wallpaper_zen
+                    && !(self.tab == WorkspaceTab::Stage
+                        && self.stage_sub_tab == StageSubTab::Live2D);
+                let mut base_content_rect = ui.max_rect();
+                if !self.low_power_lite_mode
+                    && !wallpaper_zen
+                    && !zen_active
+                    && cur_theme == ThemeId::P3rReload
+                    && !(self.tab == WorkspaceTab::Stage
+                        && self.stage_sub_tab == StageSubTab::Live2D)
+                    && base_content_rect.width() > 640.0
+                {
+                    // 为左侧 01-09 换魂色环竖岛留出清爽槽位，杜绝与对话/设置左栏重叠
+                    base_content_rect.min.x += 38.0;
+                }
+                let theater_rect =
+                    compute_theater_content_rect(base_content_rect, use_theater_centered);
+                let content_rect = theater_rect.translate(vec2(slide_dx, 0.0));
+                if use_theater_centered && theater_rect.width() + 8.0 < base_content_rect.width() {
+                    // 全站统一对称悬空液璃剧场轻轮廓（两侧透视壁纸，中间柔和浮影）
+                    let frame_rect = content_rect.expand(4.0);
+                    ui.painter().rect_stroke(
+                        frame_rect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 115)),
+                        StrokeKind::Outside,
+                    );
+                    liquid_glass::paint_horizon_island_lightblade(
+                        ui.painter(),
+                        frame_rect,
+                        tp.accent_primary,
+                        tp.accent_secondary,
+                        None,
+                    );
+                }
                 let mut content_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(content_rect)
@@ -10535,8 +11290,15 @@ impl eframe::App for AgentSoulApp {
             self.handle_always_on_intent_action(ao_act);
         }
 
-        // ── v2.6.0 实时情绪流光边框（MoodBorderBeam）& P3R 对角线斜切转场 ──
-        if !wallpaper_zen {
+        // ── v3.2.0 JOUSKA 左侧 01-09 换魂色环 + 攻/立双画风速切 + ✦ 一键纯赏壁纸 ──
+        if !zen_active && !wallpaper_zen {
+            self.render_p3r_soul_dock(ctx);
+        } else if self.pure_wallpaper_mode {
+            self.render_pure_wallpaper_exit_pill(ctx);
+        }
+
+        // ── v2.6.0 / v3.2.0 实时情绪流光边框（MoodBorderBeam）& 320ms 棱镜虹光斜扫换魂转场 ──
+        if !wallpaper_zen && !self.low_power_lite_mode {
             let ov = active_theme_overrides();
             let cur_theme_fg = active_theme();
             let any_modal_open = self.kernel_diag_open
@@ -10573,19 +11335,25 @@ impl eframe::App for AgentSoulApp {
                 );
             }
             if self.p3r_wipe_progress < 1.0 {
-                self.p3r_wipe_progress = (self.p3r_wipe_progress + dt * 2.6).min(1.0);
-                let wipe_painter = ctx.layer_painter(egui::LayerId::new(
-                    Order::Foreground,
-                    Id::new("p3r_diagonal_wipe_layer"),
-                ));
-                liquid_glass::paint_p3r_diagonal_wipe(
-                    &wipe_painter,
-                    ctx.screen_rect(),
-                    self.p3r_wipe_progress,
-                    tp.accent_primary,
-                    tp.decor_seal,
-                );
-                ctx.request_repaint();
+                if motion_mode == theme::MotionMode::Off {
+                    self.p3r_wipe_progress = 1.0;
+                } else {
+                    // 精确 320ms (1.0 / 0.32 = 3.125) 棱镜虹光斜扫转场
+                    self.p3r_wipe_progress = (self.p3r_wipe_progress + dt * 3.125).min(1.0);
+                    let wipe_painter = ctx.layer_painter(egui::LayerId::new(
+                        Order::Foreground,
+                        Id::new("p3r_diagonal_wipe_layer"),
+                    ));
+                    liquid_glass::paint_p3r_prism_wipe(
+                        &wipe_painter,
+                        ctx.screen_rect(),
+                        self.p3r_wipe_progress,
+                        self.p3r_wipe_from_color,
+                        self.p3r_wipe_to_color,
+                        tp.decor_seal,
+                    );
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -12274,6 +13042,199 @@ mod v25_modal_guard_tests {
         });
         assert!(lite_unfocused.is_some_and(|ms| ms >= 2000));
     }
+
+    #[test]
+    fn core_version_relation_distinguishes_older_newer_and_equal() {
+        assert_eq!(
+            classify_core_version_relation("3.1.1", "3.0.1"),
+            Some(CoreVersionRelation::CoreNewer("3.1.1".to_string()))
+        );
+        assert_eq!(
+            classify_core_version_relation("3.2.0", "3.1.1"),
+            Some(CoreVersionRelation::CoreNewer("3.2.0".to_string()))
+        );
+        assert_eq!(
+            classify_core_version_relation("3.1.10", "3.1.2"),
+            Some(CoreVersionRelation::CoreNewer("3.1.10".to_string()))
+        );
+        assert_eq!(
+            classify_core_version_relation("3.0.1", "3.1.1"),
+            Some(CoreVersionRelation::CoreOlder("3.0.1".to_string()))
+        );
+        assert_eq!(classify_core_version_relation("3.2.0", "3.2.0"), None);
+        assert_eq!(classify_core_version_relation("v3.2.0", "3.2.0"), None);
+        assert_eq!(classify_core_version_relation("", "3.2.0"), None);
+    }
+
+    #[test]
+    fn theater_centered_rect_is_symmetric_and_clamped_to_1120px() {
+        let wide = Rect::from_min_max(pos2(40.0, 60.0), pos2(1920.0, 1020.0));
+        let centered = compute_theater_content_rect(wide, true);
+        assert!((centered.width() - 1120.0).abs() < 0.01);
+        let left_gap = centered.left() - wide.left();
+        let right_gap = wide.right() - centered.right();
+        assert!(
+            (left_gap - right_gap).abs() < 0.01,
+            "left_gap={left_gap} right_gap={right_gap} must be symmetric"
+        );
+
+        let full = compute_theater_content_rect(wide, false);
+        assert_eq!(full, wide);
+
+        // 窄窗口不越界
+        let narrow = Rect::from_min_max(pos2(10.0, 60.0), pos2(960.0, 800.0));
+        assert_eq!(compute_theater_content_rect(narrow, true), narrow);
+    }
+
+    #[test]
+    fn pure_wallpaper_mode_exits_immediately_on_escape() {
+        let mut pure = true;
+        assert!(!handle_pure_wallpaper_escape(&mut pure, false));
+        assert!(pure);
+        assert!(handle_pure_wallpaper_escape(&mut pure, true));
+        assert!(!pure);
+        // 未进入纯赏模式时不误消费
+        assert!(!handle_pure_wallpaper_escape(&mut pure, true));
+    }
+
+    #[test]
+    fn p3r_soul_cast_and_style_resolution_covers_all_9_models_and_toggle() {
+        let catalog = P3rWallpaperCatalog::default();
+        assert_eq!(ui_assets::P3R_CHARACTER_SPECS.len(), 9);
+
+        // 默认识别与双画风后缀解析
+        let (cast, style) = resolve_p3r_cast_and_style(
+            Some("claude"),
+            Some("claude_s1"),
+            ui_assets::P3rWallpaperStyle::AllOut,
+        );
+        assert_eq!(cast, "claude");
+        assert_eq!(style, ui_assets::P3rWallpaperStyle::Portrait);
+
+        let (cast2, style2) = resolve_p3r_cast_and_style(
+            None,
+            Some("gemini_s2"),
+            ui_assets::P3rWallpaperStyle::Portrait,
+        );
+        assert_eq!(cast2, "gemini");
+        assert_eq!(style2, ui_assets::P3rWallpaperStyle::AllOut);
+
+        // 9 大模型攻/立目标 slug 均正确映射（含 chatgpt <-> gpt 兼容）
+        assert_eq!(
+            resolve_p3r_target_slug(&catalog, "gemini", ui_assets::P3rWallpaperStyle::AllOut),
+            "gemini_s2"
+        );
+        assert_eq!(
+            resolve_p3r_target_slug(&catalog, "gemini", ui_assets::P3rWallpaperStyle::Portrait),
+            "gemini_s1"
+        );
+        assert_eq!(
+            resolve_p3r_target_slug(&catalog, "gpt", ui_assets::P3rWallpaperStyle::AllOut),
+            "chatgpt_s2"
+        );
+        assert_eq!(
+            resolve_p3r_target_slug(&catalog, "glm", ui_assets::P3rWallpaperStyle::Portrait),
+            "glm_s1"
+        );
+    }
+}
+
+/// Core 与桌面端严格 SemVer 对比关系。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoreVersionRelation {
+    /// Core 版本严格旧于桌面端（需提示平滑重启 Core 升级）。
+    CoreOlder(String),
+    /// Core 版本严格新于桌面端（提示检查桌面端更新，绝不允许降级 Core）。
+    CoreNewer(String),
+}
+
+/// 基于严格 SemVer 分类 Core 与桌面端版本关系（相等或空串返回 `None`）。
+fn classify_core_version_relation(core_raw: &str, app_raw: &str) -> Option<CoreVersionRelation> {
+    let core_norm = core_raw.trim().trim_start_matches(['v', 'V']).trim();
+    let app_norm = app_raw.trim().trim_start_matches(['v', 'V']).trim();
+    if core_norm.is_empty() || app_norm.is_empty() {
+        return None;
+    }
+    match config::compare_semver(core_norm, app_norm) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some(CoreVersionRelation::CoreOlder(core_norm.to_string())),
+        std::cmp::Ordering::Greater => Some(CoreVersionRelation::CoreNewer(core_norm.to_string())),
+    }
+}
+
+/// 计算全站对称悬空液璃剧场内容矩形（居中平衡最大宽度 1120px，全宽原样返回）。
+fn compute_theater_content_rect(avail: Rect, centered: bool) -> Rect {
+    const THEATER_MAX_WIDTH: f32 = 1120.0;
+    if !centered || avail.width() <= THEATER_MAX_WIDTH + 24.0 {
+        return avail;
+    }
+    let pad_x = (avail.width() - THEATER_MAX_WIDTH) * 0.5;
+    Rect::from_min_max(
+        pos2(avail.left() + pad_x, avail.top()),
+        pos2(avail.right() - pad_x, avail.bottom()),
+    )
+}
+
+/// 纯赏壁纸模式按 `Esc` 恢复辅助函数（返回 `true` 表示本次消费了 Esc 并已退出纯赏模式）。
+fn handle_pure_wallpaper_escape(pure_mode: &mut bool, esc_pressed: bool) -> bool {
+    if *pure_mode && esc_pressed {
+        *pure_mode = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// 解析当前 P3R 激活角色与画风（攻 = `AllOut/_s2`，立 = `Portrait/_s1`）。
+fn resolve_p3r_cast_and_style(
+    cast_id: Option<&str>,
+    slug: Option<&str>,
+    fallback_style: ui_assets::P3rWallpaperStyle,
+) -> (String, ui_assets::P3rWallpaperStyle) {
+    let slug_low = slug.unwrap_or("").trim().to_ascii_lowercase();
+    let style = if slug_low.ends_with("_s1") || slug_low.ends_with("-s1") {
+        ui_assets::P3rWallpaperStyle::Portrait
+    } else if slug_low.ends_with("_s2") || slug_low.ends_with("-s2") {
+        ui_assets::P3rWallpaperStyle::AllOut
+    } else {
+        fallback_style
+    };
+    let cast = cast_id
+        .and_then(theme::normalize_p3r_cast_id)
+        .or_else(|| {
+            let prefix = slug_low.split(['_', '-']).next().unwrap_or("");
+            theme::normalize_p3r_cast_id(prefix)
+        })
+        .unwrap_or("deepseek")
+        .to_string();
+    (cast, style)
+}
+
+/// 为指定 01-09 角色与画风解析规范壁纸 slug（优先匹配已发现目录，无本地图时回退规范 slug）。
+fn resolve_p3r_target_slug(
+    catalog: &P3rWallpaperCatalog,
+    norm_cast: &str,
+    style: ui_assets::P3rWallpaperStyle,
+) -> String {
+    let matches_char = |e: &ui_assets::P3rWallpaperEntry| -> bool {
+        e.character_id.eq_ignore_ascii_case(norm_cast)
+            || (norm_cast == "gpt" && e.character_id.eq_ignore_ascii_case("chatgpt"))
+            || theme::normalize_p3r_cast_id(e.character_id) == Some(norm_cast)
+    };
+    if let Some(found) = catalog
+        .entries()
+        .iter()
+        .find(|e| matches_char(e) && e.style == style)
+        .or_else(|| catalog.entries().iter().find(|e| matches_char(e)))
+    {
+        return found.slug.clone();
+    }
+    let char_slug = if norm_cast == "gpt" {
+        "chatgpt"
+    } else {
+        norm_cast
+    };
+    format!("{}_{}", char_slug, style.slug_suffix())
 }
 
 /// 动态托盘悬停 Tooltip 格式化（纯简体中文、零 Emoji/豆腐块）。

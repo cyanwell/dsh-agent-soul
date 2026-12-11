@@ -428,6 +428,18 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/embedder/install': '从白名单镜像站按需流式下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）至本地模型目录',
   'POST /api/echo/embedder/activate': '原子写入 <dataDir>/echo-embedder.json 切换活跃向量底座（并可选启动后台句窗构建）',
   'POST /api/echo/embedder/build-windows': '在后台非阻塞启动指定向量底座的句窗向量增量构建任务（绝不覆盖旧模型向量）',
+  // ★ v3.2.0：补全全部 ECHO v3 神经总线 / Darwin 进化 / ONNX Reranker 写面路由（100% 对齐 echo-query-http & reranker-http）
+  'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2，非只读态同步更新轨迹与盲区地图）',
+  'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant) 并落盘 echo-fitness.json',
+  'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
+  'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
+  'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限',
+  'POST /api/echo/reranker/install': '从受控白名单按需流式下载本机 Cross-Encoder 精排模型至 <dataDir>/models/reranker/',
+  'POST /api/echo/reranker/cancel': '取消进行中的精排模型按需下载并清理临时文件',
+  'POST /api/echo/reranker/uninstall': '安全卸载指定档位精排模型目录',
+  // ★ v3.2.0：原生 Preset 持久化与会话级 Preset / 按需 PTC 开关写面
+  'POST /api/harness/presets': '新增或更新自定义 Harness Preset 并原子写入 <dataDir>/harness-presets.json',
+  'POST /api/harness/session/preset': '设置指定会话的活跃 Preset 与按需 PTC 开关（social-readonly 下强制禁用 PTC）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -491,6 +503,12 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     route: 'DELETE /api/themes/:id',
     pattern: /^\/api\/themes\/[^/]+$/,
     why: '删除用户自定义主题包目录 <dataDir>/themes/<id>（内置主题返回 403 不可删除）',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/harness/presets/:id',
+    pattern: /^\/api\/harness\/presets\/[^/]+$/,
+    why: '删除用户自定义 Harness Preset 或还原被覆盖的内置 Preset（纯内置返回 400 保护）',
   },
 ]);
 
@@ -572,6 +590,16 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/echo/v31/overview', '/api/echo/v31/conditions', '/api/echo/v31/blindspots',
   // ★ v3.1.1：ECHO 多底座 Embedding 硬件推荐、安装状态、句窗覆盖率与后台进度只读视图
   '/api/echo/embedder/status',
+  // ★ v3.2.0：补全全部 ECHO v3 混合检索 / 神经总线 / Darwin / ONNX Reranker 只读视图（100% 对齐 echo-query-http & reranker-http）
+  '/api/echo/hybrid-search',
+  '/api/echo/kernel/status',
+  '/api/echo/kernel/traces',
+  '/api/echo/kernel/fitness',
+  '/api/echo/darwin/status',
+  '/api/echo/reranker/status',
+  // ★ v3.2.0：Harness 原生 Preset 列表与会话级预设只读视图
+  '/api/harness/presets',
+  '/api/harness/session/preset',
 ];
 
 /**

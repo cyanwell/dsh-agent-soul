@@ -8,7 +8,7 @@
 
 use crate::api::ApiHub;
 use crate::chat_panel::ChatEntry;
-use crate::models::{QuestionItem, ToolOutputResponse};
+use crate::models::{PtcCheckpointItem, QuestionItem, ToolOutputResponse};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, active_theme, palette, type_scale, ThemeId};
 use crate::ui_kit::{
@@ -107,6 +107,11 @@ pub struct ToolGroupUiState {
     pub output_refs: HashMap<String, String>,
     pub full_outputs: HashMap<String, ToolOutputResponse>,
     pub loading_refs: HashSet<String>,
+    /// v3.2.0 按需增强版 PTC 检查点（按工具 `call_id` 索引 + 活跃会话流式缓冲）
+    pub ptc_checkpoints_by_call: HashMap<String, Vec<PtcCheckpointItem>>,
+    pub ptc_description_by_call: HashMap<String, String>,
+    pub active_ptc_checkpoints: Vec<PtcCheckpointItem>,
+    pub active_ptc_description: Option<String>,
 }
 
 impl ToolGroupUiState {
@@ -132,6 +137,64 @@ impl ToolGroupUiState {
                 self.output_refs.insert(cid.to_string(), oref.to_string());
             }
         }
+    }
+
+    /// 挂载单条实时 `ptc_checkpoint` 进度到指定 `call_id`（并同步追加至活跃 PTC 轨迹）。
+    pub fn record_ptc_checkpoint(
+        &mut self,
+        call_id: Option<&str>,
+        description: &str,
+        cp: PtcCheckpointItem,
+    ) {
+        let desc_trim = description.trim();
+        if !desc_trim.is_empty() {
+            self.active_ptc_description = Some(desc_trim.to_string());
+        }
+        self.active_ptc_checkpoints.push(cp.clone());
+        if self.active_ptc_checkpoints.len() > 40 {
+            let drain_n = self.active_ptc_checkpoints.len() - 40;
+            self.active_ptc_checkpoints.drain(0..drain_n);
+        }
+        if let Some(cid) = call_id.filter(|s| !s.trim().is_empty()) {
+            if !desc_trim.is_empty() {
+                self.ptc_description_by_call
+                    .insert(cid.to_string(), desc_trim.to_string());
+            }
+            let list = self
+                .ptc_checkpoints_by_call
+                .entry(cid.to_string())
+                .or_default();
+            list.push(cp);
+            if list.len() > 40 {
+                let drain_n = list.len() - 40;
+                list.drain(0..drain_n);
+            }
+        }
+    }
+
+    /// 将当前活跃 PTC 检查点关联到新启动或刚完成的 `soul_ptc_exec` 调用，并可按需清空活跃态。
+    pub fn clear_active_ptc(&mut self) {
+        self.active_ptc_checkpoints.clear();
+        self.active_ptc_description = None;
+    }
+
+    pub fn checkpoints_for_call(
+        &self,
+        call_id: Option<&str>,
+        is_ptc_tool: bool,
+        is_running: bool,
+    ) -> &[PtcCheckpointItem] {
+        if let Some(cid) = call_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(list) = self.ptc_checkpoints_by_call.get(cid) {
+                if !list.is_empty() {
+                    return list.as_slice();
+                }
+            }
+        }
+        if is_ptc_tool && is_running && !self.active_ptc_checkpoints.is_empty() {
+            return self.active_ptc_checkpoints.as_slice();
+        }
+        &[]
     }
 
     pub fn ingest_full_output(&mut self, output_ref: &str, resp: ToolOutputResponse) {
@@ -279,10 +342,46 @@ pub fn render_tool_group_card(
                 format!("执行耗时 {dur_str} · {} 次工具调用", span.total_count)
             };
 
+            // 统计该工具组关联的 PTC 检查点进度（折叠态亦可见一步一回头进展）
+            let mut ptc_cp_total = 0usize;
+            let mut ptc_last_label: Option<String> = None;
+            for idx in span.start..span.end {
+                if let Some(ChatEntry::ToolCall {
+                    call_id,
+                    name,
+                    ok,
+                    ..
+                }) = messages.get(idx)
+                {
+                    let is_ptc = name == "soul_ptc_exec";
+                    let cps = group_state.checkpoints_for_call(
+                        call_id.as_deref(),
+                        is_ptc,
+                        ok.is_none(),
+                    );
+                    if !cps.is_empty() {
+                        ptc_cp_total += cps.len();
+                        if let Some(last) = cps.last() {
+                            ptc_last_label = Some(format!("#{} {}", last.index, last.label));
+                        }
+                    }
+                }
+            }
+            let summary_line = if ptc_cp_total > 0 {
+                if let Some(lbl) = ptc_last_label.as_deref() {
+                    let clip_lbl: String = lbl.chars().take(24).collect();
+                    format!("{summary} · PTC {ptc_cp_total} 步 ({clip_lbl})")
+                } else {
+                    format!("{summary} · PTC {ptc_cp_total} 步")
+                }
+            } else {
+                summary
+            };
+
             ui.painter().text(
                 pos2(hdr_rect.left() + 34.0, hdr_rect.center().y),
                 Align2::LEFT_CENTER,
-                summary,
+                summary_line,
                 if cur_theme == ThemeId::ObsidianPrism {
                     FontId::monospace(type_scale::CAPTION - 0.5)
                 } else {
@@ -355,6 +454,20 @@ pub fn render_tool_group_card(
                     .is_some_and(|k| group_state.loading_refs.contains(k));
                 let pointer_badge = extract_lossless_pointer_badge(result_summary.as_deref());
                 let is_lossless_folded = pointer_badge.is_some() || is_trunc;
+                let is_ptc_tool = name == "soul_ptc_exec";
+                let ptc_cps: Vec<PtcCheckpointItem> = group_state
+                    .checkpoints_for_call(cid_opt.as_deref(), is_ptc_tool, ok.is_none())
+                    .to_vec();
+                let ptc_desc = cid_opt
+                    .as_deref()
+                    .and_then(|c| group_state.ptc_description_by_call.get(c).cloned())
+                    .or_else(|| {
+                        if is_ptc_tool && ok.is_none() {
+                            group_state.active_ptc_description.clone()
+                        } else {
+                            None
+                        }
+                    });
 
                 let row_slot = ui.painter().add(Shape::Noop);
                 let row_inner = Frame::NONE
@@ -372,6 +485,14 @@ pub fn render_tool_group_card(
                             ui.label(bold_text(name.as_str(), type_scale::CAPTION, tp.text_primary));
                             if *parallel {
                                 semantic_badge(ui, &tp, "并行", tp.accent_highlight);
+                            }
+                            if !ptc_cps.is_empty() {
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    &format!("PTC {} 步", ptc_cps.len()),
+                                    tp.accent_primary,
+                                );
                             }
                             if let Some(ms) = dur_ms {
                                 ui.label(mono_meta(
@@ -445,6 +566,77 @@ pub fn render_tool_group_card(
                                 }
                             });
                         });
+
+                        // PTC 检查点实时进展清单（有检查点即直接展示每一步进展）
+                        if !ptc_cps.is_empty() {
+                            ui.add_space(5.0);
+                            Frame::NONE
+                                .fill(palette::mix_color(
+                                    tp.surface_3,
+                                    tp.accent_primary,
+                                    if tp.is_light { 0.05 } else { 0.09 },
+                                    218,
+                                ))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    palette::with_alpha(tp.accent_primary, 110),
+                                ))
+                                .corner_radius(CornerRadius::same(if tp.use_chamfer { 2 } else { 6 }))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                                        ui.label(bold_text(
+                                            "PTC 阶段进度",
+                                            type_scale::MICRO,
+                                            tp.accent_primary,
+                                        ));
+                                        if let Some(desc) =
+                                            ptc_desc.as_deref().filter(|s| !s.trim().is_empty())
+                                        {
+                                            let clip: String = desc.chars().take(44).collect();
+                                            ui.label(mono_meta(
+                                                clip,
+                                                type_scale::MICRO,
+                                                tp.text_muted,
+                                            ));
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    for cp in &ptc_cps {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(5.0, 2.0);
+                                            ui.label(mono_meta(
+                                                format!("#{}", cp.index),
+                                                type_scale::MICRO,
+                                                tp.accent_highlight,
+                                            ));
+                                            ui.label(bold_text(
+                                                cp.label.as_str(),
+                                                type_scale::MICRO,
+                                                tp.text_primary,
+                                            ));
+                                            if !cp.data_summary.is_empty() {
+                                                let clip: String =
+                                                    cp.data_summary.chars().take(96).collect();
+                                                ui.label(mono_meta(
+                                                    clip,
+                                                    type_scale::MICRO,
+                                                    tp.text_secondary,
+                                                ));
+                                            }
+                                            if cp.truncated {
+                                                semantic_badge(
+                                                    ui,
+                                                    &tp,
+                                                    "已截断",
+                                                    tp.semantic_warn,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                        }
 
                         if *expanded {
                             if !args_summary.trim().is_empty() {
@@ -688,6 +880,95 @@ pub fn render_inline_ask_user_cards(
         soul_gfx::paint_sdf_surface_into_slot(ui.painter(), ask_slot, ask_inner.response.rect, &ask_st);
         ui.add_space(6.0);
     }
+}
+
+/// 流式执行 `soul_ptc_exec` 期间渲染轻量实时 PTC 检查点进度条（回合结束后自动收纳进工具卡片）。
+pub fn render_active_ptc_progress_strip(
+    ui: &mut Ui,
+    group_state: &ToolGroupUiState,
+    streaming: bool,
+    elapsed: f32,
+) {
+    if !streaming || group_state.active_ptc_checkpoints.is_empty() {
+        return;
+    }
+    let tp = active_palette();
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin {
+            left: 14,
+            right: 10,
+            top: 7,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
+                let (dr, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+                let pulse = 0.5 + 0.5 * (elapsed * 4.2).sin();
+                ui.painter().circle_filled(
+                    dr.center(),
+                    4.5 + pulse * 1.4,
+                    palette::with_alpha(tp.accent_primary, 75),
+                );
+                ui.painter().circle_filled(dr.center(), 2.8, tp.accent_primary);
+                ui.label(bold_text(
+                    format!("PTC 实时检查点 ({} 步)", group_state.active_ptc_checkpoints.len()),
+                    type_scale::CAPTION,
+                    tp.accent_primary,
+                ));
+                if let Some(desc) = group_state
+                    .active_ptc_description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let clip: String = desc.chars().take(48).collect();
+                    ui.label(mono_meta(clip, type_scale::MICRO, tp.text_secondary));
+                }
+            });
+            ui.add_space(4.0);
+            let total = group_state.active_ptc_checkpoints.len();
+            let start = total.saturating_sub(5);
+            for cp in &group_state.active_ptc_checkpoints[start..] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                    ui.label(mono_meta(
+                        format!("#{}", cp.index),
+                        type_scale::MICRO,
+                        tp.accent_highlight,
+                    ));
+                    ui.label(bold_text(
+                        cp.label.as_str(),
+                        type_scale::MICRO,
+                        tp.text_primary,
+                    ));
+                    if !cp.data_summary.is_empty() {
+                        let clip: String = cp.data_summary.chars().take(90).collect();
+                        ui.label(mono_meta(clip, type_scale::MICRO, tp.text_secondary));
+                    }
+                    if cp.truncated {
+                        semantic_badge(ui, &tp, "已截断", tp.semantic_warn);
+                    }
+                });
+            }
+        });
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else { 9.0 }),
+        Some(palette::mix_color(
+            tp.surface_1,
+            tp.accent_primary,
+            if tp.is_light { 0.04 } else { 0.08 },
+            224,
+        )),
+        Some(tp.accent_primary),
+        Some(tp.accent_primary),
+        true,
+        None,
+    );
+    st.left_bar_width = 3.0;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
+    ui.add_space(6.0);
 }
 
 #[cfg(test)]

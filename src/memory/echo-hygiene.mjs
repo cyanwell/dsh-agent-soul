@@ -338,11 +338,18 @@ export function purifyEchoHygiene(
     throw err;
   }
 
-  if (fitnessStore) {
-    for (const item of toAdd) {
-      if (demotePtrInFitnessStore(fitnessStore, item.ptr, item.kind)) {
-        demotedCount += 1;
+  if (fitnessStore && toAdd.length > 0) {
+    const applyDemotions = () => {
+      for (const item of toAdd) {
+        if (demotePtrInFitnessStore(fitnessStore, item.ptr, item.kind)) {
+          demotedCount += 1;
+        }
       }
+    };
+    if (typeof fitnessStore.batch === 'function') {
+      fitnessStore.batch(applyDemotions);
+    } else {
+      applyDemotions();
     }
   }
 
@@ -381,11 +388,22 @@ export function restoreEchoHygiene(dbOrStore, { ptrs = [], all = false } = {}) {
       ? Array.from(new Set(ptrs.map((p) => String(p || '').trim()).filter(Boolean)))
       : [];
     if (cleanPtrs.length > 0) {
-      const ph = cleanPtrs.map(() => '?').join(',');
-      const res = db
-        .prepare(`UPDATE echo_hygiene_quarantine SET restored_at = ? WHERE restored_at IS NULL AND ptr IN (${ph})`)
-        .run(ts, ...cleanPtrs);
-      restoredCount = Number(res.changes || 0);
+      const CHUNK_SIZE = 500;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (let i = 0; i < cleanPtrs.length; i += CHUNK_SIZE) {
+          const chunk = cleanPtrs.slice(i, i + CHUNK_SIZE);
+          const ph = chunk.map(() => '?').join(',');
+          const res = db
+            .prepare(`UPDATE echo_hygiene_quarantine SET restored_at = ? WHERE restored_at IS NULL AND ptr IN (${ph})`)
+            .run(ts, ...chunk);
+          restoredCount += Number(res.changes || 0);
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw err;
+      }
     }
   }
 

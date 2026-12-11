@@ -13,8 +13,8 @@
 
 use super::{
     draw_aurora_progress, emotion_code_label_zh, render_empty_glass_notice, render_kpi_glass_tile,
-    render_semantic_accent_card, truncate_chars, AlwaysOnIntentAction, CognitiveSubTab,
-    EmotionPoolRow, PanelsState,
+    render_semantic_accent_card, truncate_chars, AlwaysOnIntentAction, AlwaysOnRuleRow,
+    CognitiveSubTab, EmotionPoolRow, PanelsState,
 };
 use crate::api::ApiHub;
 use crate::theme::{active_palette, palette, type_scale};
@@ -111,6 +111,42 @@ fn pool_source_label_zh(source: &str) -> &'static str {
         "user_edited" => "用户精调",
         "audit" => "12h 审计演化",
         _ => "档案默认推导",
+    }
+}
+
+const INIT_PROFILE_PRESETS: [(&str, &str, &str); 3] = [
+    ("companion_balanced", "均衡陪伴", "日常与工作平衡响应，默认游戏勿扰"),
+    ("observe_48h", "静观观察 48h", "先记录节奏与偏好再低打扰轻触达"),
+    ("troubleshoot_only", "仅排障助手", "仅在编码排障与明确卡壳时温和提示"),
+];
+
+const EMOTION_BIAS_PRESETS: [(&str, &str); 5] = [
+    ("balanced", "均衡"),
+    ("lively", "活泼"),
+    ("gentle", "温柔"),
+    ("tsundere", "傲娇"),
+    ("calm", "沉稳"),
+];
+
+fn outreach_label_zh(outreach: &str) -> &'static str {
+    match outreach.trim().to_ascii_uppercase().as_str() {
+        "OUT_SILENT" => "静默勿扰",
+        "OUT_INVITE" => "主动邀请",
+        "OUT_AMBIENT" => "轻柔陪伴",
+        _ => "默认触达",
+    }
+}
+
+fn emotion_source_label_zh(source: &str) -> &'static str {
+    match source.trim().to_ascii_lowercase().as_str() {
+        "chat_turn" | "conversation" | "chat" => "真实对话",
+        "calibration" | "history_calibration" => "历史校准",
+        "preset" | "profile" => "预设切换",
+        "manual" => "手动调整",
+        "audit" => "周期审计",
+        "outreach" => "主动触达",
+        "" => "系统演化",
+        _ => "运行事件",
     }
 }
 
@@ -933,15 +969,90 @@ fn render_always_on_intent_subtab(
         return action;
     }
 
+    // 1.5 冷启动未初始化引导卡片（零门槛激活）
+    if state.always_on_intent.loaded && !state.always_on_intent.initialized {
+        block_card(ui, &tp, Some(tp.accent_highlight), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir.center(),
+                    15.0,
+                    IconKind::Sparkles,
+                    tp.accent_highlight,
+                    elapsed,
+                );
+                ui.label(bold_text(
+                    "一键冷启动初始化",
+                    type_scale::SUBTITLE,
+                    tp.text_primary,
+                ));
+                semantic_badge(ui, &tp, "尚未初始化", tp.semantic_warn);
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "选择一套初始陪伴档位即可立即建立规则书、启动桌面传感器并激活情绪演化闭环。",
+                )
+                .size(type_scale::CAPTION)
+                .color(tp.text_secondary),
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                for &(preset_id, label, desc) in &INIT_PROFILE_PRESETS {
+                    let active = state.always_on_intent.init_preset_choice == preset_id;
+                    if interactive_chip(ui, &tp, label, active, tp.accent_highlight)
+                        .on_hover_text(desc)
+                        .clicked()
+                    {
+                        state.always_on_intent.init_preset_choice = preset_id.to_string();
+                    }
+                }
+                let chosen = state.always_on_intent.init_preset_choice.clone();
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Play),
+                    if state.always_on_intent.busy {
+                        "初始化中..."
+                    } else {
+                        "一键冷启动初始化"
+                    },
+                    tp.accent_highlight,
+                    !state.always_on_intent.busy,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.always_on_intent.busy
+                {
+                    state.always_on_intent.busy = true;
+                    action = Some(AlwaysOnIntentAction::InitProfile { preset: chosen });
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+
     // 2. 顶部情绪态势 KPI 四卡
     let valence = state.always_on_intent.mood_valence;
     let arousal = state.always_on_intent.mood_arousal;
-    let mood_sub = format!("{dom_code} · 效价 {valence:+.2} / 唤醒 {arousal:+.2}");
+    let intensity_pct = (state.always_on_intent.mood_intensity * 100.0).clamp(0.0, 100.0);
+    let mood_sub =
+        format!("{dom_code} · 效价 {valence:+.2} / 唤醒 {arousal:+.2} / 强度 {intensity_pct:.0}%");
     let emotion_on = state.always_on_intent.emotion_enabled;
     let preset_sub = preset_label_zh(&state.always_on_intent.preset_label);
-    let rules_val = format!("{} 条活跃", state.always_on_intent.rules_count);
+    let total_rules = state.always_on_intent.rules.len();
+    let rules_val = if total_rules > 0 {
+        format!("{} / {} 条启用", state.always_on_intent.rules_count, total_rules)
+    } else {
+        format!("{} 条活跃", state.always_on_intent.rules_count)
+    };
     let sensor_sub = if state.always_on_intent.sensor_summary.trim().is_empty() {
-        "等待桌面传感器采样".to_string()
+        if state.always_on_intent.sensor_enabled {
+            "桌面传感器运行中".to_string()
+        } else {
+            "桌面传感器已暂停".to_string()
+        }
     } else {
         truncate_chars(&state.always_on_intent.sensor_summary, 24)
     };
@@ -953,6 +1064,12 @@ fn render_always_on_intent_subtab(
         .unwrap_or_else(|| "尚未校准".to_string());
     let cal_sub = if state.always_on_intent.calibration_busy {
         "正在分析本地会话历史...".to_string()
+    } else if !state.always_on_intent.emotion_timeline.is_empty() {
+        format!(
+            "演化轨 {} 条 · 近期 {} 次",
+            state.always_on_intent.emotion_timeline.len(),
+            state.always_on_intent.recent_emotions.len()
+        )
     } else if state.always_on_intent.recent_emotions.is_empty() {
         "支持随时基于历史重校".to_string()
     } else {
@@ -988,7 +1105,11 @@ fn render_always_on_intent_subtab(
             "活跃规则与传感器",
             &rules_val,
             &sensor_sub,
-            tp.accent_secondary,
+            if state.always_on_intent.sensor_enabled {
+                tp.accent_secondary
+            } else {
+                tp.text_muted
+            },
             elapsed,
         );
         render_kpi_glass_tile(
@@ -1003,7 +1124,7 @@ fn render_always_on_intent_subtab(
     });
     ui.add_space(10.0);
 
-    // 3. 原生操作栏（情绪引擎开关 + 刷新状态 + 一键历史情绪校准 + 手动采样桌面传感器）
+    // 3. 原生操作栏（情绪引擎开关 + 桌面传感器开关 + 刷新状态 + 一键历史情绪校准 + 手动实时探测 + 情绪气质预设）
     block_card(ui, &tp, Some(tp.accent_primary), |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -1018,6 +1139,19 @@ fn render_always_on_intent_subtab(
                 state.always_on_intent.emotion_enabled = next_emotion_on;
                 state.always_on_intent.busy = true;
                 action = Some(AlwaysOnIntentAction::ToggleEmotion(next_emotion_on));
+            }
+
+            let mut next_sensor_on = state.always_on_intent.sensor_enabled;
+            let sw_sensor = toggle_pill_switch(
+                ui,
+                &mut next_sensor_on,
+                "桌面传感器",
+                tp.accent_secondary,
+            );
+            if sw_sensor.clicked() && !state.always_on_intent.busy {
+                state.always_on_intent.sensor_enabled = next_sensor_on;
+                state.always_on_intent.busy = true;
+                action = Some(AlwaysOnIntentAction::ToggleSensor(next_sensor_on));
             }
 
             if action_pill_button(
@@ -1066,30 +1200,60 @@ fn render_always_on_intent_subtab(
                 false,
                 elapsed,
             )
+            .on_hover_text("向后端发送 probeNow=true 立即探测前台桌面窗口")
             .clicked()
                 && !state.always_on_intent.busy
             {
                 state.always_on_intent.busy = true;
-                action = Some(AlwaysOnIntentAction::TriggerDesktopSample);
+                action = Some(AlwaysOnIntentAction::ProbeDesktopNow);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let state_text = if state.always_on_intent.initialized {
+                    if state.always_on_intent.auto_bootstrapped {
+                        "已自动冷启动"
+                    } else {
+                        "状态机运行中"
+                    }
+                } else {
+                    "待冷启动初始化"
+                };
                 status_beacon(
                     ui,
-                    if state.always_on_intent.enabled {
-                        "状态机运行中"
-                    } else {
-                        "待冷启动初始化"
-                    },
-                    if state.always_on_intent.enabled {
+                    state_text,
+                    if state.always_on_intent.initialized {
                         tp.semantic_ok
                     } else {
                         tp.semantic_warn
                     },
-                    state.always_on_intent.enabled,
+                    state.always_on_intent.initialized,
                     elapsed,
                 );
             });
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.label(bold_text(
+                "情绪气质预设:",
+                type_scale::MICRO,
+                tp.text_secondary,
+            ));
+            let cur_preset = state.always_on_intent.preset_label.clone();
+            for &(code, zh) in &EMOTION_BIAS_PRESETS {
+                let active = cur_preset.eq_ignore_ascii_case(code);
+                if interactive_chip(ui, &tp, zh, active, tp.accent_highlight)
+                    .on_hover_text(preset_label_zh(code))
+                    .clicked()
+                    && !active
+                    && !state.always_on_intent.busy
+                {
+                    state.always_on_intent.preset_label = code.to_string();
+                    state.always_on_intent.busy = true;
+                    action = Some(AlwaysOnIntentAction::SetEmotionPreset(code.to_string()));
+                }
+            }
         });
 
         if !state.always_on_intent.recent_emotions.is_empty() {
@@ -1141,11 +1305,282 @@ fn render_always_on_intent_subtab(
     });
     ui.add_space(10.0);
 
-    // 4. 逐规则情绪池卡片列表
+    // 4. 下方滚动区：近期对话情绪演化轨 + 主动意图规则列表 + 逐规则情绪池矩阵
     ScrollArea::vertical()
         .id_salt("always_on_intent_pools_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // 4A. 近期对话情绪演化轨（emotionTimeline 最近 8 条）
+            block_card(ui, &tp, Some(dom_col), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text(
+                        "近期对话情绪演化轨",
+                        type_scale::SUBTITLE,
+                        tp.text_primary,
+                    ));
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("{} 条实时记录", state.always_on_intent.emotion_timeline.len()),
+                        dom_col,
+                    );
+                    if let Some(src) = state.always_on_intent.live_last_source.as_deref() {
+                        semantic_badge(
+                            ui,
+                            &tp,
+                            &format!("最新来源: {}", emotion_source_label_zh(src)),
+                            tp.accent_secondary,
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(reason) = state.always_on_intent.live_last_reason.as_deref() {
+                            ui.label(
+                                RichText::new(truncate_chars(reason, 42))
+                                    .size(type_scale::MICRO)
+                                    .color(tp.text_muted),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("真实对话、校准与预设变更将实时驱动效价/唤醒度演化")
+                                    .size(type_scale::MICRO)
+                                    .color(tp.text_muted),
+                            );
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                if state.always_on_intent.emotion_timeline.is_empty() {
+                    render_empty_glass_notice(
+                        ui,
+                        IconKind::Sparkles,
+                        "暂未记录对话驱动的情绪演化轨迹。在对话工作台进行自然对话或执行「一键历史情绪校准」后，此处将实时呈现每一步效价、唤醒度与触发来源。",
+                        dom_col,
+                        elapsed,
+                    );
+                } else {
+                    for pt in state.always_on_intent.emotion_timeline.iter().rev().take(8) {
+                        let col = emotion_color(&pt.emotion);
+                        render_semantic_accent_card(ui, col, false, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                let zh_label = if pt.emotion_zh.trim().is_empty() {
+                                    emotion_code_label_zh(&pt.emotion)
+                                } else {
+                                    pt.emotion_zh.as_str()
+                                };
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    &format!("{zh_label} ({})", pt.emotion),
+                                    col,
+                                );
+                                ui.label(mono_meta(
+                                    format!(
+                                        "效价 {:+.2} / 唤醒 {:+.2} / 强度 {:.0}%",
+                                        pt.mood_valence,
+                                        pt.mood_arousal,
+                                        (pt.intensity * 100.0).clamp(0.0, 100.0)
+                                    ),
+                                    type_scale::MICRO,
+                                    tp.text_secondary,
+                                ));
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    emotion_source_label_zh(&pt.source),
+                                    tp.accent_secondary,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(mono_meta(
+                                        short_iso(&pt.at),
+                                        type_scale::MICRO,
+                                        tp.text_muted,
+                                    ));
+                                });
+                            });
+                            if !pt.reason.trim().is_empty() {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(truncate_chars(&pt.reason, 120))
+                                        .size(type_scale::MICRO)
+                                        .color(tp.text_secondary),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            // 4B. 主动意图规则列表（含勿扰规则，支持一键启停与删除）
+            block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
+                let total_r = state.always_on_intent.rules.len();
+                let enabled_r = state
+                    .always_on_intent
+                    .rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bold_text(
+                        "主动意图规则列表",
+                        type_scale::SUBTITLE,
+                        tp.text_primary,
+                    ));
+                    semantic_badge(
+                        ui,
+                        &tp,
+                        &format!("{enabled_r} / {total_r} 条启用"),
+                        tp.accent_secondary,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("含静默勿扰边界规则 · 行内支持一键启停与安全删除")
+                                .size(type_scale::MICRO)
+                                .color(tp.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                if state.always_on_intent.rules.is_empty() {
+                    render_empty_glass_notice(
+                        ui,
+                        IconKind::Layers,
+                        "当前规则书为空。若尚未初始化，可点击顶部「一键冷启动初始化」生成默认陪伴与勿扰规则。",
+                        tp.accent_secondary,
+                        elapsed,
+                    );
+                } else {
+                    let busy = state.always_on_intent.busy;
+                    let rules_snapshot: Vec<AlwaysOnRuleRow> =
+                        state.always_on_intent.rules.clone();
+                    for rule in &rules_snapshot {
+                        let is_silent = rule.outreach.eq_ignore_ascii_case("OUT_SILENT");
+                        let row_col = if !rule.enabled {
+                            tp.text_muted
+                        } else if is_silent {
+                            tp.semantic_warn
+                        } else if rule.pinned {
+                            tp.accent_highlight
+                        } else {
+                            tp.accent_secondary
+                        };
+                        render_semantic_accent_card(ui, row_col, false, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                ui.label(bold_text(
+                                    truncate_chars(&rule.title, 34),
+                                    type_scale::CAPTION,
+                                    if rule.enabled {
+                                        tp.text_primary
+                                    } else {
+                                        tp.text_muted
+                                    },
+                                ));
+                                ui.label(mono_meta(&rule.id, type_scale::MICRO, tp.text_muted));
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    domain_label_zh(&rule.domain),
+                                    tp.accent_secondary,
+                                );
+                                semantic_badge(
+                                    ui,
+                                    &tp,
+                                    outreach_label_zh(&rule.outreach),
+                                    if is_silent {
+                                        tp.semantic_warn
+                                    } else {
+                                        tp.semantic_ok
+                                    },
+                                );
+                                ui.label(mono_meta(
+                                    format!("P{}", rule.priority),
+                                    type_scale::MICRO,
+                                    tp.text_muted,
+                                ));
+                                if rule.pinned {
+                                    semantic_badge(ui, &tp, "置顶", tp.accent_highlight);
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let confirming = state
+                                        .always_on_intent
+                                        .confirm_delete_rule_id
+                                        .as_deref()
+                                        == Some(rule.id.as_str());
+                                    if confirming {
+                                        if action_pill_button(
+                                            ui,
+                                            None,
+                                            "取消",
+                                            tp.text_secondary,
+                                            false,
+                                            elapsed,
+                                        )
+                                        .clicked()
+                                        {
+                                            state.always_on_intent.confirm_delete_rule_id = None;
+                                        }
+                                        if action_pill_button(
+                                            ui,
+                                            Some(IconKind::Warn),
+                                            "确认删除",
+                                            tp.semantic_err,
+                                            true,
+                                            elapsed,
+                                        )
+                                        .clicked()
+                                            && !busy
+                                        {
+                                            state.always_on_intent.confirm_delete_rule_id = None;
+                                            state.always_on_intent.busy = true;
+                                            action = Some(AlwaysOnIntentAction::DeleteRule(
+                                                rule.id.clone(),
+                                            ));
+                                        }
+                                    } else if action_pill_button(
+                                        ui,
+                                        None,
+                                        "删除",
+                                        tp.semantic_err,
+                                        false,
+                                        elapsed,
+                                    )
+                                    .clicked()
+                                        && !busy
+                                    {
+                                        state.always_on_intent.confirm_delete_rule_id =
+                                            Some(rule.id.clone());
+                                    }
+
+                                    let mut next_en = rule.enabled;
+                                    let sw_rule = toggle_pill_switch(
+                                        ui,
+                                        &mut next_en,
+                                        if rule.enabled { "已启用" } else { "已暂停" },
+                                        tp.semantic_ok,
+                                    );
+                                    if sw_rule.clicked() && !busy {
+                                        state.always_on_intent.busy = true;
+                                        action = Some(AlwaysOnIntentAction::ToggleRule {
+                                            id: rule.id.clone(),
+                                            enabled: next_en,
+                                        });
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(5.0);
+                    }
+                }
+            });
+            ui.add_space(10.0);
+
+            // 4C. 逐规则情绪池矩阵
             block_card(ui, &tp, Some(dom_col), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(bold_text(

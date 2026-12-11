@@ -40,7 +40,7 @@ export const DEFAULT_REFLEX_CONFIG = Object.freeze({
   l1DefaultLimit: 8,
   l2DefaultLimit: 30,
   l2CandidateLimit: 30,
-  l2RerankTopN: 30,
+  l2RerankTopN: 14,
 });
 
 // 硬约束/红线关键词（用于从现行《墨》中自动识别需常驻脊髓反射的条目）
@@ -491,6 +491,7 @@ export function createReflexArcEngine(options = {}) {
       t: rawEntry.t || null,
       superseded: Boolean(rawEntry.superseded),
       supersedeInfo: rawEntry.supersedeInfo || null,
+      pinnedHardRule: Boolean(rawEntry.pinnedHardRule || rawEntry.category === 'hard_constraint'),
       fitness: rawEntry.fitness ?? null,
       wins: rawEntry.wins ?? null,
     };
@@ -525,7 +526,8 @@ export function createReflexArcEngine(options = {}) {
   }
 
   function upsertFitnessPromotedEntry(rec) {
-    if (!rec || rec.tier !== FITNESS_TIERS.L0 || rec.superseded) return;
+    // v3.2.0 L0 收窄：仅收录人工显式置顶的 pinnedHardRule（不再把自动反馈刷高的普通记忆塞入 L0）
+    if (!rec || rec.tier !== FITNESS_TIERS.L0 || rec.superseded || !rec.pinnedHardRule) return;
     const entryId = 'fit:' + rec.id;
     const hydrated = hydrateMemoryFromDb(activeDb, rec.id, rec.meta || {});
     const text = hydrated.text || (rec.meta && rec.meta.snippet) || '';
@@ -537,9 +539,9 @@ export function createReflexArcEngine(options = {}) {
       id: entryId,
       fitnessId: rec.id,
       ptr: hydrated.ptr || (rec.meta && rec.meta.ptr) || null,
-      kind: hydrated.kind || 'fitness_promoted',
-      category: 'fitness_promoted',
-      priority: 0.90 + Math.min(0.15, (rec.fitness || 0.82) * 0.15),
+      kind: hydrated.kind || 'hard_constraint',
+      category: 'hard_constraint',
+      priority: 1.15,
       text,
       symbols: extraSymbols,
       triggers: extraTriggers,
@@ -547,6 +549,7 @@ export function createReflexArcEngine(options = {}) {
       t: hydrated.t,
       fitness: rec.fitness,
       wins: rec.wins,
+      pinnedHardRule: true,
     });
     recountL0();
   }
@@ -622,39 +625,33 @@ export function createReflexArcEngine(options = {}) {
           continue;
         }
 
-        // 现行有效《墨》：识别硬约束/红线 或 含高确定性精确符号条目
-        const isHard = row.type === 'promise' || row.type === 'lead' || HARD_CONSTRAINT_RE.test(text);
-        const intent = classifyQueryIntent(text);
-        const hasExactSym = intent.exactSymbols.length > 0;
-
-        if (isHard || hasExactSym) {
-          // 若在 fitnessStore 中已被显式沉降（且非硬红线），不进 L0
-          if (!isHard && (fitnessStore.isDormant('mo:' + rowId) || fitnessStore.isDormant(ptr))) {
-            continue;
-          }
+        // v3.2.0 L0 收窄：mo_ledger 仅收录 type === 'promise' 的人签硬红线（不再把普通 fact/lead 全量灌进 L0 导致误短路）
+        if (row.type === 'promise') {
+          const intent = classifyQueryIntent(text);
           addL0Entry({
             id: 'mo:' + rowId,
             fitnessId: 'mo:' + rowId,
             ptr,
             kind: 'mo_ledger',
-            category: isHard ? 'hard_constraint' : 'exact_symbol',
-            priority: isHard ? 1.15 : 1.0,
+            category: 'hard_constraint',
+            priority: 1.15,
             text,
             symbols: intent.exactSymbols,
             rowId,
             ledgerType: row.type,
             t: row.t || null,
+            pinnedHardRule: true,
           });
         }
       }
     }
 
-    // 3. 装载外部注入的硬约束 / 精确符号规则
+    // 3. 装载外部显式注入的硬规则
     for (let i = 0; i < savedExtraRules.length; i += 1) {
       const rule = savedExtraRules[i];
       if (!rule || typeof rule !== 'object') continue;
       const rid = String(rule.id || ('rule:' + i));
-      const isHard = rule.hardConstraint === true || rule.category === 'hard_constraint' || HARD_CONSTRAINT_RE.test(String(rule.text || ''));
+      const isHard = rule.hardConstraint === true || rule.pinnedHardRule === true || rule.category === 'hard_constraint' || HARD_CONSTRAINT_RE.test(String(rule.text || ''));
       const category = rule.category || (isHard ? 'hard_constraint' : 'exact_symbol');
       addL0Entry({
         id: rid,
@@ -667,14 +664,15 @@ export function createReflexArcEngine(options = {}) {
         symbols: Array.isArray(rule.symbols) ? rule.symbols : [],
         triggers: Array.isArray(rule.triggers) ? rule.triggers : [],
         t: rule.t || null,
+        pinnedHardRule: Boolean(isHard || rule.pinnedHardRule === true),
       });
     }
 
-    // 4. 装载 fitnessStore 中所有晋升的 L0_reflex 金牌记忆
+    // 4. 仅装载 fitnessStore 中人工显式置顶的 pinnedHardRule L0 条目
     if (fitnessStore && typeof fitnessStore.listL0Promoted === 'function') {
       const promoted = fitnessStore.listL0Promoted();
       for (const rec of promoted) {
-        upsertFitnessPromotedEntry(rec);
+        if (rec && rec.pinnedHardRule) upsertFitnessPromotedEntry(rec);
       }
     }
 
@@ -791,20 +789,18 @@ export function createReflexArcEngine(options = {}) {
         if (qFeat.lower.includes(trg)) matchedTriggers.push(trg);
       }
 
-      // 实质 token 覆盖率
+      // 实质 token 覆盖率（v3.2.0 删除泛 entryCov 反客为主匹配，严格仅看查询侧覆盖率 queryCov）
       let matchedTokenCount = 0;
       for (const tok of qFeat.tokens) {
         if (entry.tokenSet.has(tok)) matchedTokenCount += 1;
       }
       const queryCov = qTokenCount > 0 ? matchedTokenCount / qTokenCount : 0;
-      const entryCov = entry.tokens.length > 0 ? matchedTokenCount / entry.tokens.length : 0;
-      const directSubstring = qFeat.lower.length >= 2 && entry.textLower.includes(qFeat.lower);
+      const directSubstring = qFeat.lower.length >= 4 && entry.textLower.includes(qFeat.lower);
 
       const hasSymbolHit = matchedSymbols.length > 0;
       const hasTriggerHit = matchedTriggers.length > 0;
       const strongLexicalHit = directSubstring
-        || (matchedTokenCount >= 2 && Math.max(queryCov, entryCov) >= 0.45)
-        || (qTokenCount === 1 && matchedTokenCount === 1 && qFeat.tokens[0].length >= 3 && entryCov >= 0.25);
+        || (matchedTokenCount >= 2 && queryCov >= 0.55);
 
       if (!hasSymbolHit && !hasTriggerHit && !strongLexicalHit) {
         continue;
@@ -821,14 +817,17 @@ export function createReflexArcEngine(options = {}) {
         score = Math.max(score, 0.94);
         matchReasons.push('trigger_phrase');
       }
-      if (strongLexicalHit) {
-        const lexScore = directSubstring ? 0.88 : (0.58 + 0.30 * Math.max(queryCov, entryCov));
+      if (directSubstring) {
+        score = Math.max(score, 0.90);
+        matchReasons.push('direct_substring');
+      } else if (strongLexicalHit) {
+        const lexScore = 0.58 + 0.30 * queryCov;
         score = Math.max(score, lexScore);
         matchReasons.push('lexical_overlap');
       }
       if (entry.category === 'hard_constraint') matchReasons.push('hard_constraint');
       if (entry.category === 'superseded_warning') matchReasons.push('superseded_fact');
-      if (entry.category === 'fitness_promoted') matchReasons.push('l0_promoted');
+      if (entry.pinnedHardRule) matchReasons.push('pinned_hard_rule');
 
       const weightedScore = Number(Math.min(1.5, score * entry.priority).toFixed(4));
 
@@ -915,6 +914,7 @@ export function createReflexArcEngine(options = {}) {
         text: entry.text,
         snippet: entry.text.length > 280 ? entry.text.slice(0, 280) + '…' : entry.text,
         score: weightedScore,
+        pinnedHardRule: Boolean(entry.pinnedHardRule),
         fitness: entry.fitness,
         wins: entry.wins,
         matchReasons,
@@ -954,19 +954,22 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    const topScore = hits.length > 0 ? hits[0].score : 0;
+    // v3.2.0 解除激进短路：mode='auto' 下仅「人工硬规则（hard_constraint/pinnedHardRule）精确符号/显式触发词/直接子串命中」才短路；
+    // 其余 L0 命中（如废止告警或普通词面）绝不截断 L1，改为作为 l0Advisories / supersededWarning 旁路附加给 L1！
     const allowBypass = opts.allowBypass !== false;
-    const bypassedSlowPath = allowBypass && hits.length > 0 && (
-      topScore >= cfg.l0BypassThreshold
-      || Boolean(supersededWarning)
-      || hits.some((h) => h.category === 'hard_constraint' || h.category === 'fitness_promoted')
-    );
+    const hasExactHardRuleHit = hits.some((h) => {
+      if (!(h.category === 'hard_constraint' || h.pinnedHardRule === true)) return false;
+      const reasons = Array.isArray(h.matchReasons) ? h.matchReasons : [];
+      return reasons.includes('exact_symbol') || reasons.includes('trigger_phrase') || reasons.includes('direct_substring');
+    });
+    const bypassedSlowPath = allowBypass && hasExactHardRuleHit;
 
     return {
       ok: true,
       level: REFLEX_LEVELS.L0,
       latencyMs: roundMs(performance.now() - t0),
       hits,
+      advisories: bypassedSlowPath ? [] : hits,
       supersededWarning,
       bypassedSlowPath,
       stats: {
@@ -1092,7 +1095,7 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    // 若有条目被过滤或顺位调整，用权威 evaluateCragGate 复核留存候选的 CRAG 裁决
+    // 若有条目被过滤或顺位调整，用权威 evaluateCragGate 复核留存候选的 CRAG 裁决（保留 weightedLexicalCoverage 与 onlyGenericHits 防漏判）
     let crag = hybrid.crag;
     if (filteredDormantCount > 0) {
       const intentObj = classifyQueryIntent(rawQuery);
@@ -1102,6 +1105,10 @@ export function createReflexArcEngine(options = {}) {
         score: c.rawHybridScore,
         overlap: {
           lexicalCoverage: Number(c.lexicalCoverage || 0),
+          weightedLexicalCoverage: Number(
+            c.weightedLexicalCoverage !== undefined ? c.weightedLexicalCoverage : (c.lexicalCoverage || 0),
+          ),
+          onlyGenericHits: Boolean(c.onlyGenericHits),
           exactSymbolCoverage: intentObj.hasExactSymbols
             ? Math.min(1, (Array.isArray(c.exactSymbolsMatched) ? c.exactSymbolsMatched.length : 0) / totalExact)
             : 0,
@@ -1246,7 +1253,7 @@ export function createReflexArcEngine(options = {}) {
       vectorCandidateLimit: Math.max(40, candidateLimit * 2),
       ledgerCandidateLimit: Math.max(40, candidateLimit * 2),
       rerankerFn: activeReranker || undefined,
-      rerankTopN: Math.max(30, Math.trunc(Number(opts.rerankTopN || cfg.l2RerankTopN))),
+      rerankTopN: Math.max(1, Math.trunc(Number(opts.rerankTopN || cfg.l2RerankTopN))),
       excludeSuperseded: false, // 深潜永远允许回看历史原话与废止链
       returnAbstainedCandidates: true,
     });
@@ -1452,10 +1459,11 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    // mode === 'auto' 且 L0 未短路 -> 进入 L1 类 DejaVu 杏仁核直觉反射
+    // mode === 'auto' 且 L0 未短路 -> 进入 L1 类 DejaVu 杏仁核直觉反射，并将未短路的 L0 命中作为旁路 l0Advisories / supersededWarning 附加
     const l1 = await reflexL1(query, opts);
     const totalMs = roundMs(performance.now() - totalStart);
     const mergedWarning = l0.supersededWarning || l1.supersededWarning || null;
+    const l0Advisories = Array.isArray(l0.hits) ? l0.hits : [];
 
     return {
       ok: true,
@@ -1467,6 +1475,7 @@ export function createReflexArcEngine(options = {}) {
       abstained: l1.abstained,
       bypassedSlowPath: false,
       supersededWarning: mergedWarning,
+      l0Advisories,
       items: l1.items,
       hints: l1.hints,
       l0,
@@ -1480,6 +1489,7 @@ export function createReflexArcEngine(options = {}) {
         levelUsed: REFLEX_LEVELS.L1,
         verdict: l1.verdict,
         bypassedSlowPath: false,
+        l0AdvisoryCount: l0Advisories.length,
         filteredDormantCount: l1.filteredDormantCount,
         dormantRecoveredCount: 0,
         reranked: false,

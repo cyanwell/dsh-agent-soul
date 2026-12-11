@@ -815,4 +815,135 @@ mod chat_p0_tests {
             assert!(!out.shapes.is_empty());
         }
     }
+
+    #[test]
+    fn test_v320_ptc_checkpoint_sse_parse_and_tool_binding() {
+        // 1. 解析 kind/type == "ptc_checkpoint"
+        let ev1 = TurnStreamEvent::parse_sse_json(&serde_json::json!({
+            "kind": "ptc_checkpoint",
+            "type": "ptc_checkpoint",
+            "sessionId": "sess-ptc-1",
+            "turnId": "turn-9",
+            "description": "批量扫描目录并统计行数",
+            "checkpoint": {
+                "index": 1,
+                "label": "列出候选文件",
+                "data": { "files": 12, "matched": 4 },
+                "truncated": false,
+                "at": "2026-12-11T08:10:00Z"
+            }
+        }))
+        .expect("ptc_checkpoint must parse");
+        assert_eq!(ev1.session_id(), Some("sess-ptc-1"));
+        match &ev1 {
+            TurnStreamEvent::PtcCheckpoint {
+                description,
+                checkpoint,
+                ..
+            } => {
+                assert_eq!(description, "批量扫描目录并统计行数");
+                assert_eq!(checkpoint.index, 1);
+                assert_eq!(checkpoint.label, "列出候选文件");
+                assert!(checkpoint.data_summary.contains("\"matched\":4"));
+                assert!(!checkpoint.truncated);
+            }
+            other => panic!("expected PtcCheckpoint, got {other:?}"),
+        }
+
+        // 2. 挂载到当前活跃 soul_ptc_exec 工具调用卡片，并确保无跨会话窜流
+        let mut st = ChatPanelState::default();
+        st.selected_session_id = Some("sess-ptc-1".to_string());
+        st.apply_ext_event(&ApiExtEvent::TurnStreamSession {
+            session_id: "sess-ptc-1".to_string(),
+            event: TurnStreamEvent::Tool {
+                call_id: Some("call_ptc_1".to_string()),
+                name: "soul_ptc_exec".to_string(),
+                args: serde_json::json!({ "description": "批量扫描目录并统计行数" }),
+                parallel: false,
+            },
+        });
+        st.apply_ext_event(&ApiExtEvent::TurnStreamSession {
+            session_id: "sess-ptc-1".to_string(),
+            event: ev1,
+        });
+        let bound = st
+            .tool_group_ui
+            .checkpoints_for_call(Some("call_ptc_1"), true, true);
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].label, "列出候选文件");
+        assert_eq!(st.tool_group_ui.active_ptc_checkpoints.len(), 1);
+    }
+
+    #[test]
+    fn test_v320_harness_presets_and_session_preset_readonly_enforcement() {
+        let presets_resp: crate::models::HarnessPresetsResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "count": 2,
+                "presets": [
+                    {
+                        "id": "yanqing-all",
+                        "name": "全能探索（默认）",
+                        "badge": "默认",
+                        "description": "完整原生工具直连 + 按需增强版 PTC 开启",
+                        "builtin": true,
+                        "readonly": false,
+                        "ptc": { "enabled": true, "maxToolCalls": 30, "allowWrite": false },
+                        "toolPolicy": { "allow": null, "deny": [] }
+                    },
+                    {
+                        "id": "yanqing-social-readonly",
+                        "name": "社交零执行安全",
+                        "badge": "只读安全",
+                        "description": "严格只读安全沙箱",
+                        "builtin": true,
+                        "readonly": true,
+                        "ptc": { "enabled": false, "maxToolCalls": 0, "allowWrite": false },
+                        "toolPolicy": { "allow": null, "deny": ["run_command", "soul_ptc_exec"], "readonly": true }
+                    }
+                ]
+            }"#,
+        )
+        .expect("HarnessPresetsResponse must deserialize");
+        assert!(presets_resp.ok);
+        assert_eq!(presets_resp.presets.len(), 2);
+        assert!(!presets_resp.presets[0].is_readonly());
+        assert!(presets_resp.presets[1].is_readonly());
+
+        let ro_session: crate::models::SessionPresetResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "sessionId": "s_ro_1",
+                "presetId": "yanqing-social-readonly",
+                "ptcEnabled": true,
+                "ptcOverride": null,
+                "readonly": true,
+                "preset": {
+                    "id": "yanqing-social-readonly",
+                    "name": "社交零执行安全",
+                    "readonly": true,
+                    "ptc": { "enabled": false }
+                }
+            }"#,
+        )
+        .expect("SessionPresetResponse must deserialize");
+
+        let mut st = ChatPanelState::default();
+        st.selected_session_id = Some("s_ro_1".to_string());
+        st.apply_ext_event(&ApiExtEvent::HarnessPresets(Ok(presets_resp)));
+        assert!(st.presets_loaded);
+        assert_eq!(st.harness_presets.len(), 2);
+
+        let toast = st.apply_ext_event(&ApiExtEvent::SessionPresetSet {
+            session_id: "s_ro_1".to_string(),
+            result: Ok(ro_session),
+        });
+        assert!(toast.is_some());
+        assert_eq!(st.active_preset_id, "yanqing-social-readonly");
+        assert!(st.active_preset_readonly);
+        assert!(
+            !st.active_ptc_enabled,
+            "readonly preset must force ptc_enabled = false"
+        );
+    }
 }

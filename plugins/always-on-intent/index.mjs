@@ -268,6 +268,13 @@ function acquireRuntime(ctx, log) {
   const warmupTimer = setTimeout(async () => {
     if (disposed) return;
     try {
+      orchestrator.ensureBusSubscribed();
+      await orchestrator.ensureAutoBootstrap();
+    } catch (e) {
+      log(`后台自动冷启动初始化异常：${String(e?.message || e)}`, 'warn');
+    }
+    if (disposed) return;
+    try {
       await envProbe.probe(false);
       if (!disposed) dropInRunner.reload(envProbe.getLoadedModules());
     } catch (e) {
@@ -296,6 +303,7 @@ function acquireRuntime(ctx, log) {
     async dispose() {
       disposed = true;
       clearTimeout(warmupTimer);
+      try { orchestrator.dispose(); } catch {}
       dropInRunner.dispose();
       sensor.dispose();
       await rust.dispose();
@@ -325,7 +333,8 @@ export async function activate(ctx) {
   const log = (msg, level = 'info') => {
     try { ctx.log(String(msg || ''), level); } catch {}
   };
-  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
+  const envRo = ['1', 'true', 'on', 'yes'].includes(String(process.env.AGENT_SOUL_READONLY || '').trim().toLowerCase());
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || envRo);
   if (isReadonly) {
     // 只读模式（AGENT_SOUL_READONLY=1）：零子进程、零定时器、零落盘，仅提供只读状态响应
     const roHandler = async (req, res) => {
@@ -427,8 +436,44 @@ export async function activate(ctx) {
       return { status: r.ok === false ? 502 : 200, data: r };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/desktop-sample') {
-      sensor.injectSample(body);
-      return { status: 200, data: { ok: true, snapshot: sensor.getSnapshot() } };
+      const payload = (body && typeof body === 'object') ? body : {};
+      const hasProcessName = Boolean(String(payload.processName || '').trim());
+      if (payload.probeNow === true || !hasProcessName) {
+        const probed = await sensor.probeOnceNow({
+          timeoutMs: Number(payload.timeoutMs) || 4500,
+        });
+        if (!probed.ok) {
+          return {
+            status: 422,
+            data: {
+              ok: false,
+              probed: false,
+              error: probed.error || '当前运行环境无法读取桌面前台窗口句柄（可传入手动模拟样本）',
+              snapshot: null,
+            },
+          };
+        }
+        return {
+          status: 200,
+          data: { ok: true, probed: true, snapshot: probed.snapshot },
+        };
+      }
+      const snap = sensor.injectSample(payload, {
+        force: payload.force !== false,
+        allowSelfSnapshot: true,
+      });
+      if (!snap) {
+        return {
+          status: 422,
+          data: {
+            ok: false,
+            probed: false,
+            error: '无法应用模拟样本（请确认 processName 非空且探针未停止）',
+            snapshot: null,
+          },
+        };
+      }
+      return { status: 200, data: { ok: true, probed: false, simulated: true, snapshot: snap } };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/feedback') {
       const r = await orchestrator.handleFeedback(body);
@@ -572,8 +617,10 @@ export async function activate(ctx) {
       };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/emotion/rule-pool/toggle-lock') {
-      const res = emotionEngine.toggleRulePoolLock(String(body.ruleId || ''), Boolean(body.locked));
       const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      const ruleId = String(body.ruleId || '');
+      const matchedRule = (rb?.rules || []).find((r) => r.id === ruleId) || null;
+      const res = emotionEngine.toggleRulePoolLock(ruleId, Boolean(body.locked), matchedRule);
       return {
         status: res.ok ? 200 : 400,
         data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) },
@@ -910,7 +957,8 @@ export async function activate(ctx) {
         return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
       }
       if (act === 'toggle_rule_lock') {
-        const r = emotionEngine.toggleRulePoolLock(args.ruleId, Boolean(args.locked));
+        const matchedRule = rules.find((r) => r.id === String(args.ruleId || '')) || null;
+        const r = emotionEngine.toggleRulePoolLock(args.ruleId, Boolean(args.locked), matchedRule);
         return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
       }
       if (act === 'reset_rule_pool') {

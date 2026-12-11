@@ -35,6 +35,15 @@ import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapsh
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
 
 const ENV_TTL = 'AGENT_SOUL_ECHO_VECTOR_CACHE_TTL_MS';
+const ENV_MAX_ENTRIES = 'AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_ENTRIES';
+const DEFAULT_MAX_CACHED_MATRICES = 2;
+
+function maxCachedMatrices() {
+  const raw = process.env[ENV_MAX_ENTRIES];
+  if (raw === undefined || raw === '') return DEFAULT_MAX_CACHED_MATRICES;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : DEFAULT_MAX_CACHED_MATRICES;
+}
 
 function ttlMs() {
   const raw = process.env[ENV_TTL];
@@ -58,6 +67,58 @@ function cacheDisabled() {
 const pathStores = new Map();
 let memStores = new WeakMap();
 const dbKeyMemo = new WeakMap();
+let lruAccessSeq = 0;
+
+function touchStoreEntry(s, key, value) {
+  lruAccessSeq += 1;
+  if (value && typeof value === 'object') value._lruSeq = lruAccessSeq;
+  // Map 保持插入顺序：删后再插把该项移到 LRU 最新端
+  s.entries.delete(key);
+  s.entries.set(key, value);
+}
+
+function evictPathStoresIfNeeded() {
+  const cap = maxCachedMatrices();
+  let total = 0;
+  for (const s of pathStores.values()) total += s.entries.size;
+  while (total > cap) {
+    let oldestStore = null;
+    let oldestPathKey = null;
+    let oldestEntryKey = null;
+    let oldestSeq = Infinity;
+    for (const [pk, s] of pathStores.entries()) {
+      for (const [ek, val] of s.entries.entries()) {
+        const seq = val && Number.isFinite(val._lruSeq) ? val._lruSeq : 0;
+        if (seq < oldestSeq) {
+          oldestSeq = seq;
+          oldestStore = s;
+          oldestPathKey = pk;
+          oldestEntryKey = ek;
+        }
+      }
+    }
+    if (!oldestStore || oldestEntryKey === null) break;
+    oldestStore.entries.delete(oldestEntryKey);
+    if (oldestStore.entries.size === 0 && oldestPathKey !== null) {
+      pathStores.delete(oldestPathKey);
+    }
+    total -= 1;
+  }
+}
+
+function setStoreEntry(s, key, value) {
+  touchStoreEntry(s, key, value);
+  if (s.pathKey !== ':memory:') {
+    evictPathStoresIfNeeded();
+  } else {
+    const cap = maxCachedMatrices();
+    while (s.entries.size > cap) {
+      const oldestKey = s.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      s.entries.delete(oldestKey);
+    }
+  }
+}
 
 function resolveDbPathKey(db) {
   if (!db || typeof db !== 'object') return null;
@@ -88,11 +149,11 @@ function storeFor(db) {
   const pathKey = resolveDbPathKey(db);
   if (pathKey) {
     let s = pathStores.get(pathKey);
-    if (!s) { s = { pathKey, entries: new Map(), order: [] }; pathStores.set(pathKey, s); }
+    if (!s) { s = { pathKey, entries: new Map() }; pathStores.set(pathKey, s); }
     return s;
   }
   let s = memStores.get(db);
-  if (!s) { s = { pathKey: ':memory:', entries: new Map(), order: [] }; memStores.set(db, s); }
+  if (!s) { s = { pathKey: ':memory:', entries: new Map() }; memStores.set(db, s); }
   return s;
 }
 
@@ -279,11 +340,13 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     cacheAuthority(db, hit, 'ECHO_WINDOW_STALE');
     if (Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision && now - hit.checkedAt < ttlMs()) {
       assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'cached TTL hit');
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     if (vectorFingerprint(db, 'window', echoSourceId, modelKey) === hit.fingerprint && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
       assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'fingerprint hit');
       hit.checkedAt = now;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     // 2026-11-27: the window set grew -> append the new rows instead of rebuilding.
@@ -297,6 +360,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
       hit.sourceGeneration = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE').generation;
       windowAppendStats.appended += grew;
       windowAppendStats.calls += 1;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     windowAppendStats.fallbacks += 1;
@@ -323,7 +387,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
     if (fromSnap.coveredMaxWordOrd === undefined) { let c = -1; for (let k = 0; k < fromSnap.n; k += 1) if (fromSnap.wordOrd[k] > c) c = fromSnap.wordOrd[k]; fromSnap.coveredMaxWordOrd = c; }
     fromSnap.checkedAt = Date.now();
-    s.entries.set(key, fromSnap);
+    setStoreEntry(s, key, fromSnap);
     return fromSnap;
   }
 
@@ -364,7 +428,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
       windowAppendStats.calls += 1;
       windowAppendStats.appended += grew;
       stale.checkedAt = Date.now();
-      s.entries.set(key, stale);
+      setStoreEntry(s, key, stale);
       // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
       // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
       // each new process simply appends its delta again (a few dozen rows, milliseconds).
@@ -390,7 +454,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
   built.authority = authority;
   built.modelKey = modelKey;
   built.wordFingerprint = wordFpNow;
-  s.entries.set(key, built);
+  setStoreEntry(s, key, built);
   writeWindowSnapshot(db, echoSourceId, modelKey, built);
   built.checkedAt = Date.now();
   return built;
@@ -593,9 +657,13 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
   if (hit && Number(hit.sourceGeneration) !== readEchoAuthority(db, echoSourceId, 'ECHO_VECTOR_STALE').generation) { s.entries.delete(key); hit = null; }
   if (hit) {
     cacheAuthority(db, hit, 'ECHO_VECTOR_STALE');
-    if (now - hit.checkedAt < ttlMs()) return hit;
+    if (now - hit.checkedAt < ttlMs()) {
+      touchStoreEntry(s, key, hit);
+      return hit;
+    }
     if (vectorFingerprint(db, 'word', echoSourceId, modelKey) === hit.fingerprint) {
       hit.checkedAt = now;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
   }
@@ -613,7 +681,7 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
     fromSnap.authority = authority;
     fromSnap.modelKey = modelKey;
     fromSnap.fingerprint = fpNow;
-    s.entries.set(key, fromSnap);
+    setStoreEntry(s, key, fromSnap);
     return fromSnap;
   }
 
@@ -623,7 +691,7 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
   built.authority = authority;
   built.modelKey = modelKey;
   built.wordFingerprint = wordFpNow;
-  s.entries.set(key, built);
+  setStoreEntry(s, key, built);
   writeWordSnapshot(db, echoSourceId, modelKey, built);
   return built;
 }

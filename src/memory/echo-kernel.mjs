@@ -134,30 +134,52 @@ export function isSelfEchoMemory(item, queryText) {
   return sampled >= 8 && (hits / sampled) >= 0.6;
 }
 
+const CITE_EN_STOP = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'been', 'will',
+  'your', 'into', 'about', 'more', 'some', 'when', 'what', 'where', 'which',
+  'should', 'would', 'could', 'there', 'their', 'http', 'https', 'json', 'true',
+  'false', 'null', 'undefined', 'error', 'config', 'status', 'default', 'check',
+  'file', 'line', 'code', 'data', 'test', 'mode', 'user', 'system', 'info',
+]);
+
+const CITE_ZH_STOP_CHUNKS = new Set([
+  '以下内容', '需要注意', '可以参考', '建议检查', '已经完成', '没有问题', '排查记录',
+  '配置说明', '注意事项', '系统运行', '默认配置', '相关记忆', '历史记录', '目前状态',
+]);
+
 function extractReplyTokens(text) {
   const s = String(text || '').toLowerCase();
   const out = new Set();
-  for (const m of s.matchAll(/[a-z0-9_./:-]{3,}/g)) out.add(m[0]);
+  for (const m of s.matchAll(/[a-z0-9_./:-]{3,}/g)) {
+    const tok = m[0];
+    if (!CITE_EN_STOP.has(tok)) out.add(tok);
+  }
   return out;
 }
 
 /**
- * 判定一条记忆在助手回复中是否被实际采纳引用（纯本地快速判定，零 LLM 成本）：
+ * 判定一条记忆在助手回复中是否被实际采纳引用（v3.2.0 校准：排除停用词与提问词泄漏）：
  *   - 显式包含门牌 ptr，或
- *   - 命中该记忆中的精确符号 / 至少 2 个高区分度实词，或
- *   - 命中 6 字以上非空连续摘录子串。
+ *   - 命中该记忆中（且非用户提问已自带泄漏的）精确符号，或
+ *   - 命中该记忆相对用户提问新增的 >= 2 个高区分度技术词或中文实词短语。
  */
-export function isMemoryCitedInReply(item, replyText, replyTokens = null) {
+export function isMemoryCitedInReply(item, replyText, replyTokens = null, queryText = '') {
   const reply = String(replyText || '');
   if (!reply || !item) return false;
   const replyLow = reply.toLowerCase();
   const ptr = normalizePtr(item.ptr);
   if (ptr && reply.includes(ptr)) return true;
 
+  const qRaw = String(queryText || '');
+  const qLow = qRaw.toLowerCase();
+  const qToks = qRaw ? extractReplyTokens(qRaw) : new Set();
+
   const syms = Array.isArray(item.exactSymbolsMatched) ? item.exactSymbolsMatched : [];
   for (const sym of syms) {
     const clean = String(sym || '').replace(/~$/, '').toLowerCase();
-    if (clean.length >= 3 && replyLow.includes(clean)) return true;
+    if (clean.length >= 3 && !CITE_EN_STOP.has(clean) && !qLow.includes(clean) && replyLow.includes(clean)) {
+      return true;
+    }
   }
 
   const snippet = String(item.snippet || item.text || '').trim();
@@ -166,20 +188,22 @@ export function isMemoryCitedInReply(item, replyText, replyTokens = null) {
   const itemToks = extractReplyTokens(snippet);
   let sharedTech = 0;
   for (const t of itemToks) {
-    if (t.length >= 4 && rToks.has(t)) {
+    if (t.length >= 4 && !CITE_EN_STOP.has(t) && !qToks.has(t) && !qLow.includes(t) && rToks.has(t)) {
       sharedTech += 1;
       if (sharedTech >= 2) return true;
     }
   }
 
-  // 中文实词片段检查：切出 >= 4 连续汉字短语，命中 2 段即判采纳
+  // 中文实词片段检查：排除提问词泄漏与通用停用短语，切出 >= 4 连续汉字短语，合并新增技术词+中文实词命中 >= 2 即判采纳
   const zhChunks = snippet.match(/[\u4e00-\u9fff]{4,10}/g) || [];
   let zhHits = 0;
-  for (const ch of zhChunks.slice(0, 8)) {
+  for (const ch of zhChunks.slice(0, 12)) {
     const probe = ch.slice(0, 4);
+    if (CITE_ZH_STOP_CHUNKS.has(probe)) continue;
+    if (qRaw && qRaw.includes(probe)) continue;
     if (reply.includes(probe)) {
       zhHits += 1;
-      if (zhHits >= 2) return true;
+      if (sharedTech + zhHits >= 2) return true;
     }
   }
   return false;
@@ -248,22 +272,26 @@ export function formatReflexTailSection(recallResult) {
  * 创建统一记忆神经总线实例（EchoMemoryKernel）。
  */
 export function createEchoMemoryKernel(options = {}) {
-  const dataDir = options.dataDir || null;
+  const isReadonly = options.readonly === true;
+  const dataDir = isReadonly ? null : (options.dataDir || null);
   const config = options.config || {};
   const metaPathResolver = typeof options.resolveMetaPath === 'function'
     ? options.resolveMetaPath
     : () => options.metaDbPath || resolveMetaDbPath(config);
-  const fitnessPath = options.fitnessPath || (dataDir ? path.join(dataDir, 'echo-fitness.json') : null);
-  const genomeDir = options.genomeDir || dataDir || null;
-  const modelsRoot = options.modelsRoot || (dataDir ? path.join(path.dirname(dataDir), 'models') : null);
+  const fitnessPath = isReadonly ? null : (options.fitnessPath || (dataDir ? path.join(dataDir, 'echo-fitness.json') : null));
+  const genomeDir = isReadonly ? null : (options.genomeDir || dataDir || null);
+  const modelsRoot = options.modelsRoot
+    || (config?.memory?.modelsRoot)
+    || (options.dataDir ? path.join(path.dirname(options.dataDir), 'models') : null);
 
-  // 1. 初始化微观适应度持久化仓库 & ECHO v3.1 独立元认知盲区地图
+  // 1. 初始化微观适应度持久化仓库 & ECHO v3.1 独立元认知盲区地图（只读模式下零写盘）
   const fitnessStore = options.fitnessStore || createMemoryFitnessStore({
     filePath: fitnessPath,
+    inMemory: isReadonly || !fitnessPath,
   });
   const blindspotStore = options.blindspotStore || createBlindspotStore({
-    dataDir,
-    filePath: options.blindspotPath || null,
+    dataDir: isReadonly ? null : dataDir,
+    filePath: isReadonly ? null : (options.blindspotPath || null),
   });
   const embedderManager = options.embedderManager
     || (dataDir ? getDefaultEmbedderManager(dataDir, { modelsRoot, resolveDbPath: metaPathResolver }) : null);
@@ -556,6 +584,7 @@ export function createEchoMemoryKernel(options = {}) {
           rerankerFn,
           viewer,
           genome,
+          ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
         });
       } else {
         res = await echoHybridSearch(db, q, {
@@ -565,7 +594,43 @@ export function createEchoMemoryKernel(options = {}) {
           rerankerFn,
           viewer,
           genome,
+          ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
         });
+      }
+
+      // Step 2.3 修复：当 L1（含 L1_amygdala）判定 ambiguous 时，真正触发可选 ONNX Reranker 精排二审！
+      const preStage = String(res?.levelUsed || res?.level || res?.stage || '').toUpperCase();
+      const preVerdict = res?.verdict || res?.crag?.verdict || null;
+      if (preStage.startsWith('L1') && preVerdict === 'ambiguous') {
+        const ambigReranker = await resolveOptionalRerankerFn('L1', 'ambiguous');
+        if (typeof ambigReranker === 'function') {
+          try {
+            const rerankedL1 = await echoHybridSearch(db, q, {
+              limit: Math.max(limit + activeSet.size, limit),
+              embedder: resolvedEmbedder,
+              vectorDb,
+              rerankerFn: ambigReranker,
+              rerankTopN: 14,
+              viewer,
+              genome,
+              ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
+            });
+            if (rerankedL1 && rerankedL1.reranker && rerankedL1.reranker.applied) {
+              res = {
+                ...res,
+                verdict: rerankedL1.verdict,
+                abstained: rerankedL1.abstained,
+                abstainReason: rerankedL1.abstainReason,
+                confidence: rerankedL1.confidence,
+                crag: rerankedL1.crag,
+                reranker: rerankedL1.reranker,
+                results: rerankedL1.results,
+                items: rerankedL1.items,
+                trace: { ...(res.trace || {}), reranked: true },
+              };
+            }
+          } catch { /* 精排二审异常不影响原 L1 结果 */ }
+        }
       }
 
       const rawItems = Array.isArray(res?.results)
@@ -800,45 +865,54 @@ export function createEchoMemoryKernel(options = {}) {
     const explicitUsed = Array.isArray(usedIds) ? new Set(usedIds.map(String)) : null;
     const explicitIgnored = Array.isArray(ignoredIds) ? new Set(ignoredIds.map(String)) : null;
     const replyTokens = replyText ? extractReplyTokens(replyText) : null;
+    const queryText = pending.query || '';
 
     const shifts = [];
-    for (const item of pending.items) {
-      const memId = String(item.ptr || item.key || '');
-      if (!memId) continue;
-      const beforeTier = typeof fitnessStore.get === 'function' ? (fitnessStore.get(memId)?.tier || FITNESS_TIERS.L1) : FITNESS_TIERS.L1;
+    const runBatchUpdate = () => {
+      for (const item of pending.items) {
+        const memId = String(item.ptr || item.key || '');
+        if (!memId) continue;
+        const beforeTier = typeof fitnessStore.get === 'function' ? (fitnessStore.get(memId)?.tier || FITNESS_TIERS.L1) : FITNESS_TIERS.L1;
 
-      let cited = false;
-      if (explicitUsed) cited = explicitUsed.has(memId);
-      else if (explicitIgnored && explicitIgnored.has(memId)) cited = false;
-      else cited = isMemoryCitedInReply(item, replyText, replyTokens);
+        let cited = false;
+        if (explicitUsed) cited = explicitUsed.has(memId);
+        else if (explicitIgnored && explicitIgnored.has(memId)) cited = false;
+        else cited = isMemoryCitedInReply(item, replyText, replyTokens, queryText);
 
-      let updated = null;
-      if (cited) {
-        counters.citationsRecorded += 1;
-        if (typeof fitnessStore.recordReward === 'function') {
-          updated = fitnessStore.recordReward(memId, {
-            source: 'adopted',
-            weight: 1.5,
-            meta: { ptr: item.ptr, kind: item.kind, snippet: String(item.snippet || '').slice(0, 120) },
-          });
+        let updated = null;
+        if (cited) {
+          counters.citationsRecorded += 1;
+          if (typeof fitnessStore.recordReward === 'function') {
+            // v3.2.0 在线反馈：温和调权 [0.88, 1.12]，不再自动晋升 L0
+            updated = fitnessStore.recordReward(memId, {
+              source: 'cited',
+              weight: 1.0,
+              allowAutoPromoteL0: false,
+              meta: { ptr: item.ptr, kind: item.kind, snippet: String(item.snippet || '').slice(0, 120) },
+            });
+          }
+        } else {
+          counters.ignoresRecorded += 1;
+          if (typeof fitnessStore.recordPenalty === 'function') {
+            // v3.2.0 在线反馈：温和降权，不再 3 次未引用即封杀 L2_dormant
+            updated = fitnessStore.recordPenalty(memId, {
+              source: 'ignored',
+              allowAutoDormantOnIgnored: false,
+              meta: { ptr: item.ptr, kind: item.kind },
+            });
+          }
         }
-      } else {
-        counters.ignoresRecorded += 1;
-        if (typeof fitnessStore.recordPenalty === 'function') {
-          updated = fitnessStore.recordPenalty(memId, {
-            source: 'ignored',
-            meta: { ptr: item.ptr, kind: item.kind },
-          });
+
+        const afterTier = updated?.tier || beforeTier;
+        if (afterTier !== beforeTier) {
+          if (afterTier === FITNESS_TIERS.L0) counters.promotionsToL0 += 1;
+          if (afterTier === FITNESS_TIERS.L2) counters.demotionsToDormant += 1;
+          shifts.push({ id: memId, from: beforeTier, to: afterTier, fitness: updated?.fitness ?? null });
         }
       }
-
-      const afterTier = updated?.tier || beforeTier;
-      if (afterTier !== beforeTier) {
-        if (afterTier === FITNESS_TIERS.L0) counters.promotionsToL0 += 1;
-        if (afterTier === FITNESS_TIERS.L2) counters.demotionsToDormant += 1;
-        shifts.push({ id: memId, from: beforeTier, to: afterTier, fitness: updated?.fitness ?? null });
-      }
-    }
+    };
+    if (typeof fitnessStore.batch === 'function') fitnessStore.batch(runBatchUpdate);
+    else runBatchUpdate();
 
     if (shifts.length > 0 && reflexEngine && typeof reflexEngine.refreshL0Index === 'function') {
       try {
@@ -862,33 +936,37 @@ export function createEchoMemoryKernel(options = {}) {
     const memId = String(id || '').trim();
     if (!memId) throw Object.assign(new Error('id is required'), { code: 'INVALID_INPUT' });
     let rec = null;
-    if (action === 'pin') {
-      // 显式置顶：赋予高适应度并直接锁定到 L0_reflex
-      for (let i = 0; i < 4; i += 1) {
+    const runAction = () => {
+      if (action === 'pin') {
+        // 显式人工置顶：赋予高适应度并锁定到 L0_reflex（pinnedHardRule: true）
+        for (let i = 0; i < 4; i += 1) {
+          rec = fitnessStore.recordReward(memId, {
+            source: 'adopted',
+            weight: 2.0,
+            pinnedHardRule: true,
+            meta: { pinned: true, note: String(note || '').slice(0, 120) },
+          });
+        }
+      } else if (action === 'wake') {
         rec = fitnessStore.recordReward(memId, {
           source: 'adopted',
           weight: 2.0,
-          pinnedHardRule: true,
-          meta: { pinned: true, note: String(note || '').slice(0, 120) },
+          allowResurrectSuperseded: true,
+          meta: { woke: true },
         });
+      } else if (action === 'dormant') {
+        for (let i = 0; i < 4; i += 1) {
+          rec = fitnessStore.recordPenalty(memId, {
+            source: 'dismissed',
+            meta: { manualDormant: true },
+          });
+        }
+      } else {
+        throw Object.assign(new Error('action must be pin | wake | dormant'), { code: 'INVALID_INPUT' });
       }
-    } else if (action === 'wake') {
-      rec = fitnessStore.recordReward(memId, {
-        source: 'adopted',
-        weight: 2.0,
-        allowResurrectSuperseded: true,
-        meta: { woke: true },
-      });
-    } else if (action === 'dormant') {
-      for (let i = 0; i < 4; i += 1) {
-        rec = fitnessStore.recordPenalty(memId, {
-          source: 'dismissed',
-          meta: { manualDormant: true },
-        });
-      }
-    } else {
-      throw Object.assign(new Error('action must be pin | wake | dormant'), { code: 'INVALID_INPUT' });
-    }
+    };
+    if (typeof fitnessStore.batch === 'function') fitnessStore.batch(runAction);
+    else runAction();
 
     if (reflexEngine && typeof reflexEngine.refreshL0Index === 'function') {
       try { withReadonlyDb((db) => reflexEngine.refreshL0Index(db, undefined, { retainDb: Boolean(options.db) })); } catch {}
@@ -909,7 +987,11 @@ export function createEchoMemoryKernel(options = {}) {
     llmJudgeFn = null,
     llmEndpoint = null,
     evaluateGenomeFn = null,
+    evaluateHoldoutFn = null,
     selectJudgeCasesFn = null,
+    embedder = null,
+    fixturePath = '',
+    allowSyntheticPromote = false,
     dryRun = false,
   } = {}) {
     if (darwinPolicy.running) {
@@ -925,14 +1007,33 @@ export function createEchoMemoryKernel(options = {}) {
       }
 
       let evalFn = evaluateGenomeFn;
+      let holdoutFn = evaluateHoldoutFn;
       let pickJudgeCases = selectJudgeCasesFn;
       if (typeof evalFn !== 'function') {
-        defaultEvaluator = await createDefaultDarwinEvaluator();
-        evalFn = defaultEvaluator.evaluateGenome;
+        defaultEvaluator = await createDefaultDarwinEvaluator({
+          fixturePath,
+          embedder: embedder || options.embedder || null,
+        });
+        // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
+        evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
+          ? defaultEvaluator.evaluateDev
+          : defaultEvaluator.evaluateGenome;
+        if (typeof holdoutFn !== 'function' && defaultEvaluator.holdoutCount > 0) {
+          holdoutFn = defaultEvaluator.evaluateHoldout;
+        }
         if (typeof pickJudgeCases !== 'function') {
           pickJudgeCases = defaultEvaluator.selectJudgeCases;
         }
       }
+
+      // v3.2.0 生产护栏：切断用 9 句 builtin-mini 假库 / 128d 伪向量自动覆盖线上生产基因组
+      const blockedBySyntheticGuard = Boolean(
+        !dryRun
+        && defaultEvaluator
+        && (defaultEvaluator.isMiniFixture || defaultEvaluator.isSyntheticEmbedder)
+        && allowSyntheticPromote !== true,
+      );
+      const effectiveDryRun = Boolean(dryRun || blockedBySyntheticGuard);
 
       const effectiveJudgeFn = (withLlmJudge && typeof judgeFn === 'function') ? judgeFn : null;
       const res = await runEvolutionCycle({
@@ -940,25 +1041,32 @@ export function createEchoMemoryKernel(options = {}) {
         populationSize: Math.max(4, Math.min(16, Number(populationSize) || 8)),
         seed,
         dataDir: genomeDir,
-        dryRun: Boolean(dryRun),
+        dryRun: effectiveDryRun,
         llmJudgeFn: effectiveJudgeFn,
         llmJudgeMaxCases: cappedCases,
         evaluateGenomeFn: evalFn,
+        evaluateHoldoutFn: holdoutFn || null,
         selectJudgeCasesFn: pickJudgeCases || null,
         baselineGenome: activeGenomeState.genome || DEFAULT_ECHO_GENOME,
       });
 
+      const finalPromoted = blockedBySyntheticGuard ? false : Boolean(res.promoted);
+      const finalRejectReason = blockedBySyntheticGuard
+        ? 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION'
+        : res.rejectReason;
+
       darwinPolicy.lastEvolutionAt = nowIso();
       darwinPolicy.lastEvolutionSummary = {
-        promoted: Boolean(res.promoted),
+        promoted: finalPromoted,
         baselineScore: res.baseline?.objectiveScore ?? null,
         championScore: res.champion?.objectiveScore ?? null,
         delta: res.objectiveDelta ?? 0,
         usedLlmJudge: Boolean(effectiveJudgeFn),
-        dryRun: Boolean(dryRun),
+        dryRun: effectiveDryRun,
+        blockedBySyntheticGuard,
       };
 
-      if (!dryRun && res.promoted && res.champion?.genome) {
+      if (!effectiveDryRun && finalPromoted && res.champion?.genome) {
         if (genomeDir) {
           const reloaded = loadActiveGenome(genomeDir);
           activeGenomeState = { ...reloaded, source: reloaded.exists ? 'disk' : 'default' };
@@ -976,7 +1084,11 @@ export function createEchoMemoryKernel(options = {}) {
       return {
         ok: true,
         ...res,
+        promoted: finalPromoted,
+        rejectReason: finalRejectReason,
+        blockedBySyntheticGuard,
         evaluatorSource: defaultEvaluator ? defaultEvaluator.source : 'custom',
+        isSyntheticEmbedder: defaultEvaluator ? Boolean(defaultEvaluator.isSyntheticEmbedder) : false,
         queryCount: defaultEvaluator ? defaultEvaluator.queryCount : null,
       };
     } finally {
@@ -1184,6 +1296,11 @@ export function createEchoMemoryKernel(options = {}) {
     closeCachedReadonlyStore();
   }
 
+  async function getActiveEmbedder(db, { vectorDb = null } = {}) {
+    const out = await resolveActiveEmbedder(db, options.embedder || null, vectorDb);
+    return out ? out.embedder : null;
+  }
+
   return {
     recall,
     observeOutcome,
@@ -1203,6 +1320,7 @@ export function createEchoMemoryKernel(options = {}) {
     setCondition,
     listBlindspots,
     resolveBlindspot,
+    getActiveEmbedder,
     fitnessStore,
     blindspotStore,
     embedderManager,

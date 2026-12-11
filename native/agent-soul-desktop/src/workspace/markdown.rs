@@ -19,7 +19,7 @@ use crate::ui_kit::{
 use egui::text::LayoutJob;
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
-    Layout, Margin, RichText, ScrollArea, Sense, Shape, Stroke, TextFormat, Ui,
+    Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextFormat, Ui,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1290,7 +1290,25 @@ pub enum MessageHoverAction {
     Speak,
 }
 
-/// 渲染消息轻量悬停操作条（悬停显现，静默时保持画面清爽）。
+/// 判断鼠标指针是否落在「消息气泡 + 间隙 + 底部操作条」的统一连续热区内（零断层防捉迷藏）。
+#[inline]
+pub fn is_message_hover_zone_hit(
+    bubble_rect: Rect,
+    bar_rect: Option<Rect>,
+    pointer_pos: Option<Pos2>,
+) -> bool {
+    let Some(pos) = pointer_pos else {
+        return false;
+    };
+    let unified = match bar_rect {
+        Some(br) => bubble_rect.union(br),
+        None => bubble_rect,
+    };
+    unified.expand(6.0).contains(pos)
+}
+
+/// 渲染消息轻量操作条（向后兼容默认左对齐入口，委托至 `render_message_hover_actions_aligned`）。
+#[allow(dead_code)]
 pub fn render_message_hover_actions(
     ui: &mut Ui,
     id_salt: &str,
@@ -1298,6 +1316,21 @@ pub fn render_message_hover_actions(
     allow_speak: bool,
     elapsed: f32,
 ) -> Option<MessageHoverAction> {
+    render_message_hover_actions_aligned(ui, id_salt, visible, allow_speak, false, elapsed).0
+}
+
+/// 渲染紧贴消息气泡下方的统一操作条（支持左对齐 AI 消息 / 右对齐用户消息）：
+/// - 常态保持 0.38 低不透明度克制微显，悬停至气泡或操作条统一连续热区时平滑亮至 1.0，彻底消除“鼠标移过去按钮就消失”的捉迷藏体验；
+/// - 始终预留固定 24px 高度，防止布局跳动与 `stick_to_bottom` 抽搐；
+/// - 返回 `(点击动作, 操作条本帧矩形)`，便于外层构建连续热区。
+pub fn render_message_hover_actions_aligned(
+    ui: &mut Ui,
+    id_salt: &str,
+    visible: bool,
+    allow_speak: bool,
+    align_right: bool,
+    elapsed: f32,
+) -> (Option<MessageHoverAction>, Rect) {
     let bar_id = Id::new(id_salt).with("msg_hov_bar");
     let prev_bar_hovered = ui
         .ctx()
@@ -1309,49 +1342,86 @@ pub fn render_message_hover_actions(
         effective_visible,
         0.12,
     );
-    // 始终预留固定高度（24px），防止最底部消息 hover 显隐操作栏时触发布局高度跳变与 stick_to_bottom 抽搐
+    let effective_opacity = (0.38 + 0.62 * alpha_t).clamp(0.38, 1.0);
+    let layout = if align_right {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
     let mut act = None;
     let bar_resp = ui.allocate_ui_with_layout(
         vec2(ui.available_width().max(120.0), 24.0),
-        Layout::left_to_right(Align::Center),
+        layout,
         |ui| {
-            if alpha_t <= 0.02 {
-                return;
-            }
             let tp = active_palette();
             ui.scope(|ui| {
-                ui.multiply_opacity(alpha_t);
+                ui.multiply_opacity(effective_opacity);
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let btn = |ui: &mut Ui, label: &str| {
-                    ui.add(
+                    let resp = ui.add(
                         egui::Button::new(
                             RichText::new(label)
                                 .size(type_scale::MICRO)
-                                .color(tp.text_secondary),
+                                .color(if effective_visible {
+                                    tp.text_primary
+                                } else {
+                                    tp.text_secondary
+                                }),
                         )
-                        .fill(palette::with_alpha(tp.surface_2, 215))
-                        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 165)))
+                        .fill(palette::with_alpha(
+                            tp.surface_2,
+                            if effective_visible { 232 } else { 196 },
+                        ))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette::with_alpha(
+                                if effective_visible {
+                                    tp.accent_primary
+                                } else {
+                                    tp.hairline
+                                },
+                                if effective_visible { 140 } else { 150 },
+                            ),
+                        ))
                         .corner_radius(CornerRadius::same(6)),
-                    )
+                    );
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    resp
                 };
-                if btn(ui, "复制").clicked() {
-                    act = Some(MessageHoverAction::Copy);
-                }
-                if btn(ui, "引用").clicked() {
-                    act = Some(MessageHoverAction::Quote);
-                }
-                if allow_speak && btn(ui, "朗读").clicked() {
-                    act = Some(MessageHoverAction::Speak);
+                if align_right {
+                    // right_to_left 布局下先放「引用」再放「复制」，视觉从左到右呈现为 [复制] [引用] 且紧贴气泡右边缘
+                    if allow_speak && btn(ui, "朗读").clicked() {
+                        act = Some(MessageHoverAction::Speak);
+                    }
+                    if btn(ui, "引用").clicked() {
+                        act = Some(MessageHoverAction::Quote);
+                    }
+                    if btn(ui, "复制").clicked() {
+                        act = Some(MessageHoverAction::Copy);
+                    }
+                } else {
+                    if btn(ui, "复制").clicked() {
+                        act = Some(MessageHoverAction::Copy);
+                    }
+                    if btn(ui, "引用").clicked() {
+                        act = Some(MessageHoverAction::Quote);
+                    }
+                    if allow_speak && btn(ui, "朗读").clicked() {
+                        act = Some(MessageHoverAction::Speak);
+                    }
                 }
                 let _ = elapsed;
             });
         },
     );
+    let bar_rect = bar_resp.response.rect;
     let now_bar_hovered = bar_resp.response.hovered()
-        || ui.rect_contains_pointer(bar_resp.response.rect);
+        || ui.rect_contains_pointer(bar_rect.expand(4.0));
     ui.ctx()
         .data_mut(|d| d.insert_temp(bar_id.with("hovered"), now_bar_hovered));
-    act
+    (act, bar_rect)
 }
 
 #[cfg(test)]
@@ -1432,5 +1502,37 @@ mod tests {
             }
             other => panic!("expected CodeBlock, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn message_hover_zone_is_continuous_across_bubble_gap_and_action_bar() {
+        let bubble = Rect::from_min_max(pos2(360.0, 100.0), pos2(720.0, 148.0));
+        let bar = Rect::from_min_max(pos2(580.0, 151.0), pos2(720.0, 175.0));
+
+        // 1. 悬停在气泡上 -> 命中
+        assert!(is_message_hover_zone_hit(
+            bubble,
+            Some(bar),
+            Some(pos2(500.0, 120.0))
+        ));
+        // 2. 悬停在气泡与下方操作条的 3px 间隙上 -> 无断层命中
+        assert!(is_message_hover_zone_hit(
+            bubble,
+            Some(bar),
+            Some(pos2(660.0, 149.5))
+        ));
+        // 3. 悬停在操作条上 -> 命中
+        assert!(is_message_hover_zone_hit(
+            bubble,
+            Some(bar),
+            Some(pos2(640.0, 162.0))
+        ));
+        // 4. 远离气泡与操作条 -> 未命中
+        assert!(!is_message_hover_zone_hit(
+            bubble,
+            Some(bar),
+            Some(pos2(40.0, 120.0))
+        ));
+        assert!(!is_message_hover_zone_hit(bubble, Some(bar), None));
     }
 }

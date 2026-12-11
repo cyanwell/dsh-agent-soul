@@ -12,6 +12,7 @@
 import { TOOLS, callTool } from '../adapters/mcp-tools.mjs';
 import { readonlyEnabled, classifyMcpCall, rejection } from '../security/write-manifest.mjs';
 import { resolveBuiltinToolDigest } from '../tools/digest-protocol.mjs';
+import { registerPtcTools } from './ptc-tool.mjs';
 
 export const HARNESS_ORCHESTRATION_TOOL_NAMES = Object.freeze([
   'harness_spawn_subtask',
@@ -328,8 +329,8 @@ export function registerSoulToolsBridge(toolRegistry, {
         parameters: schema,
         digest: item.digest || resolveBuiltinToolDigest(name, item.pluginId),
         handler: async (args, ctx = {}) => {
-          if (isReadonly()) {
-            return makeReadonlyBlocked(name, '只读模式禁止调用热加载插件动态工具');
+          if (isReadonly() || Boolean(ctx && ctx.readonly)) {
+            return makeReadonlyBlocked(name, '只读模式或只读 Preset 禁止调用热加载插件动态工具');
           }
           const res = await pluginHost.callMcpTool(name, normalizeObjectArgs(args), ctx || {});
           return typeof res === 'string' ? res : JSON.stringify(res ?? null, null, 2);
@@ -389,9 +390,20 @@ export function registerSoulToolsBridge(toolRegistry, {
     };
   }
 
+  // ── 4. 注册按需增强版 PTC 工具（soul_ptc_exec / soul_ptc_catalog，幂等跳过已存在） ──
+  const ptcReg = registerPtcTools(toolRegistry, { readonly: isReadonly, log: logger });
+  if (ptcReg && typeof ptcReg.dispose === 'function') {
+    staticUnregisters.push(() => ptcReg.dispose());
+  }
+  const registeredPtcTools = Array.isArray(ptcReg?.registered) ? ptcReg.registered : [];
+  if (Array.isArray(ptcReg?.skipped)) {
+    for (const s of ptcReg.skipped) skipped.push(s);
+  }
+
   logger(
     '已桥接 ' + registeredSoulTools.length + ' 个灵魂 MCP 工具'
     + (registeredHarnessTools.length ? (' + ' + registeredHarnessTools.length + ' 个多会话编排工具') : '')
+    + (registeredPtcTools.length ? (' + ' + registeredPtcTools.length + ' 个按需 PTC 工具') : '')
     + (initialPluginSync.total ? (' + ' + initialPluginSync.total + ' 个动态插件 MCP 工具') : '')
     + (skipped.length ? ('（跳过已存在 ' + skipped.length + ' 个）') : '')
   );
@@ -419,6 +431,7 @@ export function registerSoulToolsBridge(toolRegistry, {
   return {
     registeredSoulTools,
     registeredHarnessTools,
+    registeredPtcTools,
     skipped,
     syncPluginTools,
     dispose,

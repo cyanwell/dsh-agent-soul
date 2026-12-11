@@ -182,6 +182,8 @@ export function createMemoryFitnessStore(options = {}) {
   const l0Ids = new Set();
   /** @type {Set<Function>} */
   const listeners = new Set();
+  let batchDepth = 0;
+  let batchDirty = false;
 
   function emitChange(event) {
     for (const fn of listeners) {
@@ -294,8 +296,29 @@ export function createMemoryFitnessStore(options = {}) {
   }
 
   function maybePersist() {
-    if (autoPersist && filePath) {
-      flush();
+    if (!autoPersist || !filePath) return;
+    if (batchDepth > 0) {
+      batchDirty = true;
+      return;
+    }
+    flush();
+  }
+
+  /**
+   * 批量写入事务：期间所有 recordReward / recordPenalty / upsertMeta 仅内存更新，
+   * 退出最外层 batch 时若存在改动仅原子落盘 1 次（消灭 2,000 次全量 JSON 重写）。
+   */
+  function batch(fn) {
+    if (typeof fn !== 'function') return undefined;
+    batchDepth += 1;
+    try {
+      return fn();
+    } finally {
+      batchDepth -= 1;
+      if (batchDepth === 0 && batchDirty) {
+        batchDirty = false;
+        if (autoPersist && filePath) flush();
+      }
     }
   }
 
@@ -389,8 +412,9 @@ export function createMemoryFitnessStore(options = {}) {
       resurrected = true;
     }
 
-    // 晋升至 L0_reflex 条件：fitness >= 0.82 && wins >= 3 && !superseded
-    if (!rec.superseded && rec.fitness >= cfg.promoteThreshold && rec.wins >= cfg.promoteMinWins) {
+    // 晋升至 L0_reflex 条件：仅当显式人工置顶（pinnedHardRule）或显式允许自动晋升（allowAutoPromoteL0 === true）
+    const canAutoPromote = Boolean(rec.pinnedHardRule || opts.allowAutoPromoteL0 === true || options.allowAutoPromoteL0 === true);
+    if (!rec.superseded && canAutoPromote && rec.fitness >= cfg.promoteThreshold && rec.wins >= cfg.promoteMinWins) {
       if (rec.tier !== FITNESS_TIERS.L0) promoted = true;
       rec.tier = FITNESS_TIERS.L0;
     }
@@ -466,7 +490,14 @@ export function createMemoryFitnessStore(options = {}) {
       rec.tier = FITNESS_TIERS.L2;
     } else {
       rec.fitness = clamp01(rec.fitness * (1 - beta));
-      const shouldDormant = rec.fitness < cfg.demoteThreshold || rec.missStreak >= cfg.demoteMissStreak;
+      // v3.2.0 校准：在线 'ignored'（未引用）仅温和调权，不再 3 次未引用即封杀沉降 L2_dormant；
+      // 仅人工显式 dismissed / 离线裁判噪声 / force=true / allowAutoDormantOnIgnored=true 可沉降 L2_dormant。
+      const allowDormantForSource = source !== 'ignored'
+        || opts.force === true
+        || opts.allowAutoDormantOnIgnored === true
+        || options.allowAutoDormantOnIgnored === true;
+      const shouldDormant = allowDormantForSource
+        && (rec.fitness < cfg.demoteThreshold || rec.missStreak >= cfg.demoteMissStreak);
       if (shouldDormant && (!rec.pinnedHardRule || opts.force === true)) {
         if (rec.tier === FITNESS_TIERS.L0) removedFromL0 = true;
         if (rec.tier !== FITNESS_TIERS.L2) demoted = true;
@@ -601,11 +632,10 @@ export function createMemoryFitnessStore(options = {}) {
   }
 
   /**
-   * 获取温和适应度乘数：
+   * 获取温和适应度乘数（v3.2.0 校准）：
    *   - 未记录条目：1.0
    *   - L2_dormant：cfg.dormantMultiplier（默认 0.20；L1 会直接过滤，L2 深潜可回捞）
-   *   - L1_active ：1.0 + (fitness - 0.5) * 0.50 ∈ [0.75, 1.25]
-   *   - L0_reflex ：(1.0 + (fitness - 0.5) * 0.50) * 1.04，上限 1.30
+   *   - L1_active / L0_reflex：1.0 + (fitness - 0.5) * 0.24 ∈ [0.88, 1.12]
    */
   function getFitnessMultiplier(id) {
     const key = String(id == null ? '' : id).trim();
@@ -615,9 +645,8 @@ export function createMemoryFitnessStore(options = {}) {
     if (rec.tier === FITNESS_TIERS.L2 || rec.superseded) {
       return cfg.dormantMultiplier;
     }
-    const base = 1.0 + (rec.fitness - 0.5) * 0.50;
-    const mult = rec.tier === FITNESS_TIERS.L0 ? Math.min(1.30, base * 1.04) : base;
-    return Number(Math.max(0.50, Math.min(1.30, mult)).toFixed(4));
+    const base = 1.0 + (rec.fitness - 0.5) * 0.24;
+    return Number(Math.max(0.88, Math.min(1.12, base)).toFixed(4));
   }
 
   function listL0Promoted() {
@@ -696,6 +725,7 @@ export function createMemoryFitnessStore(options = {}) {
     getFitnessMultiplier,
     flush,
     save: flush,
+    batch,
     reload,
     onChange,
     snapshot: serializeState,

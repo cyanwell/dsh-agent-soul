@@ -1431,12 +1431,34 @@ impl TextureLruCache {
         Some((id, dims))
     }
 
-    /// 加载顶栏左上角真品牌图标（优先级：私享 `agentsoul-64.png` -> 公版 `assets/v22/agentsoul-whale-64.png` -> 内嵌 `EMBEDDED_APP_ICON_PNG` 兜底）。
+    /// 加载顶栏左上角真品牌图标（优先级：私享 `agentsoul-64.png` -> 内嵌全新液璃星鲸 `EMBEDDED_APP_ICON_PNG` -> 公版磁盘回退）。
     pub fn load_brand_icon_64(
         &mut self,
         ctx: &Context,
         locator: &V22AssetLocator,
     ) -> Option<TextureId> {
+        const KEY_PRIV: &str = "v23_top_brand_icon_priv_64";
+        if let Some(h) = self.inner.get(KEY_PRIV) {
+            return Some(h.id());
+        }
+        if let Some((path, is_private)) = locator.resolve_app_icon(64) {
+            if is_private {
+                if let Some(id) = self.load_or_get_file(ctx, KEY_PRIV, &path, TextureOptions::LINEAR)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        const KEY_EMBED: &str = "v32_top_brand_icon_prism";
+        if let Some(h) = self.inner.get(KEY_EMBED) {
+            return Some(h.id());
+        }
+        if let Some(color_img) = load_embedded_app_icon_color_image() {
+            let handle = ctx.load_texture(KEY_EMBED, color_img, TextureOptions::LINEAR);
+            let id = handle.id();
+            self.insert(KEY_EMBED.to_string(), handle);
+            return Some(id);
+        }
         const KEY_DISK: &str = "v23_top_brand_icon_64";
         if let Some(h) = self.inner.get(KEY_DISK) {
             return Some(h.id());
@@ -1446,15 +1468,7 @@ impl TextureLruCache {
                 return Some(id);
             }
         }
-        const KEY_EMBED: &str = "v23_top_brand_icon_embedded";
-        if let Some(h) = self.inner.get(KEY_EMBED) {
-            return Some(h.id());
-        }
-        let color_img = load_embedded_app_icon_color_image()?;
-        let handle = ctx.load_texture(KEY_EMBED, color_img, TextureOptions::LINEAR);
-        let id = handle.id();
-        self.insert(KEY_EMBED.to_string(), handle);
-        Some(id)
+        None
     }
 
     /// 按主题优先从私享或 `assets/v22/themes/<slug>/backdrop-2k.webp` 加载高清背景图，缺失时无缝回退。
@@ -2585,15 +2599,20 @@ pub struct P3rWallpaperCatalog {
 impl P3rWallpaperCatalog {
     /// 运行时自动探测候选壁纸目录：
     /// 1) `AGENT_SOUL_P3R_WALLPAPERS_DIR` 环境变量；
-    /// 2) `%USERPROFILE%\AgentSoulData\wallpapers\p3r-4k`（Unix 回退 `$HOME/AgentSoulData/wallpapers/p3r-4k`）；
-    /// 3) `<exe_dir>\wallpapers\p3r-4k`；
-    /// 4) `<app_root>\themes\p3r-reload\wallpapers`。
+    /// 2) `<exe_dir>\wallpapers\p3r-4k`（便携包/同目录免配置即刻命中）；
+    /// 3) `%USERPROFILE%\AgentSoulData\wallpapers\p3r-4k`（Unix 回退 `$HOME/AgentSoulData/wallpapers/p3r-4k`）；
+    /// 4) `<app_root>\wallpapers\p3r-4k` 与 `<app_root>\themes\p3r-reload\wallpapers`。
     pub fn discover() -> Self {
         let mut roots = Vec::new();
         if let Some(env_dir) = std::env::var_os("AGENT_SOUL_P3R_WALLPAPERS_DIR") {
             let p = PathBuf::from(env_dir);
             if !p.as_os_str().is_empty() {
                 roots.push(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                roots.push(exe_dir.join("wallpapers").join("p3r-4k"));
             }
         }
         if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
@@ -2604,12 +2623,8 @@ impl P3rWallpaperCatalog {
                     .join("p3r-4k"),
             );
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                roots.push(exe_dir.join("wallpapers").join("p3r-4k"));
-            }
-        }
         if let Some(app_root) = discover_app_root() {
+            roots.push(app_root.join("wallpapers").join("p3r-4k"));
             let code_dir = resolve_code_dir(&app_root);
             roots.push(
                 code_dir
@@ -2617,7 +2632,6 @@ impl P3rWallpaperCatalog {
                     .join("p3r-reload")
                     .join("wallpapers"),
             );
-            roots.push(app_root.join("wallpapers").join("p3r-4k"));
         }
         Self::discover_in_dirs(&roots)
     }

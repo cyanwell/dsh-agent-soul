@@ -236,6 +236,7 @@ export function createAlwaysOnOrchestrator({
   const settings = Object.assign(
     {
       initialized: false,
+      autoBootstrapped: false,
       coldStartMode: 'ai_accelerated',
       preset: 'companion_balanced',
       dndCategories: ['game'],
@@ -257,6 +258,9 @@ export function createAlwaysOnOrchestrator({
 
   // Sync sensor pause state with saved settings
   sensor.setPaused(!settings.sensorEnabled || settings.readonly);
+
+  let busOffTurnCompleted = null;
+  let autoBootstrapPromise = null;
 
   let activeOutreach = null;
   const recentTrace = [];
@@ -321,6 +325,39 @@ export function createAlwaysOnOrchestrator({
     broadcastSse,
     log,
   });
+
+  if (emotionEngine && typeof emotionEngine.setOnStateChanged === 'function') {
+    emotionEngine.setOnStateChanged((snap) => {
+      broadcastSse('emotion', snap);
+    });
+  }
+
+  function ensureBusSubscribed() {
+    if (busOffTurnCompleted) return true;
+    const bus = getBus();
+    if (!bus || typeof bus.on !== 'function') return false;
+    try {
+      busOffTurnCompleted = bus.on('conversation:turn_completed', (ev) => {
+        if (settings.readonly || !emotionEngine || !emotionEngine.isEnabled()) return;
+        const p = (ev && ev.payload && typeof ev.payload === 'object') ? ev.payload : (ev || {});
+        try {
+          emotionEngine.observeConversationTurn({
+            sessionId: String(p.sessionId || ''),
+            userText: String(p.userText || ''),
+            assistantText: String(p.assistantText || ''),
+            nowMs: Number(p.atMs) || Date.now(),
+            source: 'conversation',
+          });
+        } catch (err) {
+          log(`对话情绪观测异常：${String(err?.message || err)}`, 'warn');
+        }
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  ensureBusSubscribed();
 
   function getModelCatalog() {
     return buildSoulModelCatalog(getLlm(), getHostConfig());
@@ -813,7 +850,13 @@ export function createAlwaysOnOrchestrator({
   }
 
   /** Apply cold-start initialization profile + pinned DND rule (supports `manual_direct` clean slate). */
-  async function applyInitProfile({ preset = 'companion_balanced', dndCategories = ['game'], coldStartMode = null } = {}) {
+  async function applyInitProfile({
+    preset = 'companion_balanced',
+    dndCategories = ['game'],
+    coldStartMode = null,
+    enableSensor = true,
+    autoBoot = false,
+  } = {}) {
     const cleanPreset = ['troubleshoot_only', 'companion_balanced', 'observe_48h', 'manual_direct'].includes(preset)
       ? preset
       : 'companion_balanced';
@@ -839,13 +882,73 @@ export function createAlwaysOnOrchestrator({
       ? coldStartMode
       : (cleanPreset === 'manual_direct' ? 'manual_direct' : (cleanPreset === 'observe_48h' ? 'observe_48h' : settings.coldStartMode || 'ai_accelerated'));
     settings.initialized = true;
+    if (autoBoot === true) settings.autoBootstrapped = true;
     settings.preset = cleanPreset;
     settings.coldStartMode = resolvedMode;
     settings.dndCategories = cleanDnd;
+    if (enableSensor !== false && cleanPreset !== 'manual_direct' && !settings.readonly) {
+      settings.sensorEnabled = true;
+      sensor.setPaused(false);
+    }
     saveSettings();
     await profileSync.refresh();
-    pushTrace({ kind: 'init_profile', preset: cleanPreset, coldStartMode: resolvedMode, dndCategories: cleanDnd, version: res.version });
-    return { ok: true, preset: cleanPreset, coldStartMode: resolvedMode, dndCategories: cleanDnd, rulebookVersion: res.version };
+    pushTrace({
+      kind: 'init_profile',
+      preset: cleanPreset,
+      coldStartMode: resolvedMode,
+      dndCategories: cleanDnd,
+      sensorEnabled: Boolean(settings.sensorEnabled),
+      autoBoot: Boolean(autoBoot),
+      version: res.version,
+    });
+    return {
+      ok: true,
+      preset: cleanPreset,
+      coldStartMode: resolvedMode,
+      dndCategories: cleanDnd,
+      sensorEnabled: Boolean(settings.sensorEnabled),
+      initialized: true,
+      autoBootstrapped: Boolean(settings.autoBootstrapped),
+      rulebookVersion: res.version,
+    };
+  }
+
+  /**
+   * 首次运行自动冷启动（含存量 83 字节空 rulebook.json 脏空库平滑迁移）：
+   * 仅当磁盘尚无 plugin-settings.json 且非只读模式时触发，绝不覆盖用户手动配置。
+   */
+  async function ensureAutoBootstrap() {
+    if (settings.readonly) return { ok: true, skipped: 'readonly' };
+    if (fs.existsSync(settingsPath)) return { ok: true, skipped: 'settings_exists' };
+    if (autoBootstrapPromise) return await autoBootstrapPromise;
+    autoBootstrapPromise = (async () => {
+      try {
+        if (fs.existsSync(settingsPath)) return { ok: true, skipped: 'settings_exists' };
+        const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ version: 1, rules: [] }));
+        const rules = Array.isArray(rb?.rules) ? rb.rules : [];
+        const isDirtyEmpty = Number(rb?.version || 1) === 1 && rules.length === 0;
+        const isFreshSeedOnly = !settings.initialized && Number(rb?.version || 1) <= 1 && (
+          rules.length === 0 || rules.every((r) => String(r?.id || '').startsWith('rb_seed_'))
+        );
+        if (!isDirtyEmpty && !isFreshSeedOnly) {
+          return { ok: true, skipped: 'existing_custom_rules' };
+        }
+        const booted = await applyInitProfile({
+          preset: 'companion_balanced',
+          dndCategories: ['game'],
+          enableSensor: true,
+          autoBoot: true,
+        });
+        log(`已完成常驻主动意图首次自动冷启动（规则书 v${booted.rulebookVersion}，实时感知=开启）`);
+        return { ok: true, bootstrapped: true, ...booted };
+      } catch (e) {
+        log(`首次自动冷启动异常：${String(e?.message || e)}`, 'warn');
+        return { ok: false, error: String(e?.message || e) };
+      } finally {
+        autoBootstrapPromise = null;
+      }
+    })();
+    return await autoBootstrapPromise;
   }
 
   function setColdStartMode(mode) {
@@ -1116,10 +1219,25 @@ export function createAlwaysOnOrchestrator({
   async function onSessionTailHook({ sessionId = '', latestUserText = '' } = {}) {
     const snap = profileSync.getSnapshot();
     const petSid = snap?.petSessionId || null;
-    if (!sessionBridge.matchesBoundSession(sessionId, petSid)) return null;
-
     const text = String(latestUserText || '').trim();
     const nowMs = Date.now();
+    const isBound = sessionBridge.matchesBoundSession(sessionId, petSid);
+
+    // 放开普通会话的只读情绪观察（绝不向普通会话注入冷启动或状态机提示尾注）
+    if (!isBound) {
+      if (text && !settings.readonly && emotionEngine && emotionEngine.isEnabled()) {
+        try {
+          emotionEngine.observeConversationTurn({
+            sessionId,
+            userText: text,
+            assistantText: '',
+            source: 'session_tail_observe',
+            nowMs,
+          });
+        } catch {}
+      }
+      return null;
+    }
 
     if (text) {
       const desktopSnap = sensor.getSnapshot();
@@ -1225,9 +1343,22 @@ export function createAlwaysOnOrchestrator({
       settings.modelPolicyCustom && settings.modelPolicy ? settings.modelPolicy : null,
       modelCatalog.defaultSelection
     );
+    const rulesSummary = (rulebook?.rules || []).map((r) => ({
+      id: r.id,
+      title: r.title || r.id,
+      domain: r.domain || 'mixed',
+      enabled: r.enabled !== false,
+      pinned: Boolean(r.pinned),
+      priority: Number(r.priority || 0),
+      outreach: r.then?.outreach || 'OUT_AMBIENT',
+      tonePreset: r.then?.tonePreset || 'gentle_short',
+    }));
     return {
       ok: true,
       version: '2.5.0',
+      initialized: Boolean(settings.initialized),
+      autoBootstrapped: Boolean(settings.autoBootstrapped),
+      sensorEnabled: Boolean(settings.sensorEnabled),
       settings,
       rust: rust.info(),
       engineStatus,
@@ -1244,6 +1375,7 @@ export function createAlwaysOnOrchestrator({
       profile: profileSync.getSnapshot(),
       emotion: emotionEngine ? emotionEngine.getStatusSnapshot(rulebook?.rules || []) : null,
       activeOutreach,
+      rules: rulesSummary,
       rulebook,
       maintainabilityMetrics: computeMaintainabilityMetrics(rulebook),
       triggers,
@@ -1272,10 +1404,23 @@ export function createAlwaysOnOrchestrator({
     };
   }
 
+  function dispose() {
+    if (busOffTurnCompleted) {
+      try { busOffTurnCompleted(); } catch {}
+      busOffTurnCompleted = null;
+    }
+    if (emotionEngine && typeof emotionEngine.setOnStateChanged === 'function') {
+      emotionEngine.setOnStateChanged(null);
+    }
+    sseClients.clear();
+  }
+
   return {
     handleSignal,
     handleFeedback,
     applyInitProfile,
+    ensureAutoBootstrap,
+    ensureBusSubscribed,
     setColdStartMode,
     runAuditIfDue,
     onSessionTailHook,
@@ -1291,5 +1436,6 @@ export function createAlwaysOnOrchestrator({
     addSseClient: (res) => sseClients.add(res),
     removeSseClient: (res) => sseClients.delete(res),
     getSettings: () => ({ ...settings }),
+    dispose,
   };
 }

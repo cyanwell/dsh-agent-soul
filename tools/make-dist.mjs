@@ -120,9 +120,33 @@ for (const f of ['AgentSoul.exe', 'AgentSoul.exe.config', 'Microsoft.Web.WebView
   fs.copyFileSync(s, path.join(STAGE, f));
 }
 // 原生 Rust GPU 桌面主程序（零 WebView2 依赖）：必选主程序打入安装根目录；AgentSoul.exe 保留为可选 WebView2 兼容回退
+// ★ v3.2.0 版本一致性硬门禁：源码 Cargo.toml 与编译产物 --self-check 版本号必须严格等于 package.json，杜绝“Core 更新却误报旧版”乌龙
+const DESKTOP_CARGO_TOML = path.join(DEV, 'native', 'agent-soul-desktop', 'Cargo.toml');
+if (fs.existsSync(DESKTOP_CARGO_TOML)) {
+  const cargoRaw = fs.readFileSync(DESKTOP_CARGO_TOML, 'utf8');
+  const pkgMatch = /\[package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m.exec(cargoRaw);
+  const cargoVer = pkgMatch ? pkgMatch[1].trim() : '';
+  if (!cargoVer || cargoVer !== VER) {
+    die('桌面端 Cargo.toml 版本 (' + (cargoVer || '未解析') + ') 与 package.json (' + VER + ') 不一致，请先同步版本号再重新编译 AgentSoulNative.exe');
+  }
+}
 const NATIVE_DESKTOP_BIN = path.join(DEV, 'bin', 'AgentSoulNative.exe');
 if (!fs.existsSync(NATIVE_DESKTOP_BIN)) {
   die('缺少原生 Rust GPU 主程序: ' + NATIVE_DESKTOP_BIN + '（请先编译 native/agent-soul-desktop 并复制到 bin/AgentSoulNative.exe）');
+}
+{
+  let selfCheckVer = '';
+  try {
+    const out = execFileSync(NATIVE_DESKTOP_BIN, ['--self-check'], { encoding: 'utf8', timeout: 20000, windowsHide: true });
+    const parsed = JSON.parse(String(out || '').trim());
+    selfCheckVer = String(parsed?.version || '').replace(/^v/i, '').trim();
+  } catch (e) {
+    die('AgentSoulNative.exe --self-check 执行或解析失败：' + String(e?.message || e));
+  }
+  if (!selfCheckVer || selfCheckVer !== VER) {
+    die('bin/AgentSoulNative.exe --self-check 版本 (' + (selfCheckVer || '空') + ') 与 package.json (' + VER + ') 不一致，请重编并覆盖 bin/AgentSoulNative.exe');
+  }
+  log('  ✓ 桌面端双版本一致性门禁通过：Cargo.toml = AgentSoulNative.exe --self-check = package.json (' + VER + ')');
 }
 fs.copyFileSync(NATIVE_DESKTOP_BIN, path.join(STAGE, 'AgentSoulNative.exe'));
 log('  + 主程序（原生 Rust GPU 桌面端）：AgentSoulNative.exe（' + (fs.statSync(NATIVE_DESKTOP_BIN).size / 1048576).toFixed(2) + ' MB）');
@@ -442,6 +466,12 @@ const inZip = [
   'app/current.txt',
   'app/' + VER + '/src/core-entry.mjs',
   'app/' + VER + '/src/db/echo-vector-cache.mjs',
+  'app/' + VER + '/src/db/model-downloader.mjs',
+  'app/' + VER + '/src/db/echo-tool-compact.mjs',
+  'app/' + VER + '/src/harness/ptc-worker.cjs',
+  'app/' + VER + '/src/harness/ptc-runtime.mjs',
+  'app/' + VER + '/src/harness/ptc-tool.mjs',
+  'app/' + VER + '/src/harness/presets.mjs',
   'app/' + VER + '/src/web/server.mjs',
   'app/' + VER + '/src/web/theme-store-http.mjs',
   'app/' + VER + '/src/web/github-collab-http.mjs',

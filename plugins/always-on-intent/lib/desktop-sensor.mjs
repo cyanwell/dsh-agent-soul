@@ -115,6 +115,62 @@ export function buildWindowsProbeScript(pollMs) {
   ].join('\n');
 }
 
+export function buildWindowsOneShotProbeScript() {
+  return [
+    '$OutputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    'Add-Type @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using System.Text;',
+    'public static class SoulDesktopProbeOnce {',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int maxCount);',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO lii);',
+    '  public static uint GetFgPid() {',
+    '    IntPtr h = GetForegroundWindow();',
+    '    if (h == IntPtr.Zero) return 0;',
+    '    uint pid = 0;',
+    '    GetWindowThreadProcessId(h, out pid);',
+    '    return pid;',
+    '  }',
+    '  public static string GetFgTitle() {',
+    '    IntPtr h = GetForegroundWindow();',
+    '    if (h == IntPtr.Zero) return "";',
+    '    StringBuilder sb = new StringBuilder(256);',
+    '    GetWindowText(h, sb, 256);',
+    '    return sb.ToString();',
+    '  }',
+    '  public static int GetIdleSec() {',
+    '    LASTINPUTINFO lii = new LASTINPUTINFO();',
+    '    lii.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));',
+    '    if (!GetLastInputInfo(ref lii)) return 0;',
+    '    uint tick = (uint)Environment.TickCount;',
+    '    uint diff = unchecked(tick - lii.dwTime);',
+    '    return (int)(diff / 1000);',
+    '  }',
+    '}',
+    '"@',
+    'try {',
+    '  $fgPid = [SoulDesktopProbeOnce]::GetFgPid()',
+    '  $title = [SoulDesktopProbeOnce]::GetFgTitle()',
+    '  $pname = ""',
+    '  if ($fgPid -gt 0) { $p = Get-Process -Id $fgPid -ErrorAction SilentlyContinue; if ($p) { $pname = $p.ProcessName } }',
+    '  $idle = [SoulDesktopProbeOnce]::GetIdleSec()',
+    '  $obj = @{ processName = $pname; title = $title; idleSec = $idle; ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }',
+    '  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))',
+    '  [Console]::Out.Flush()',
+    '} catch {',
+    '  $obj = @{ processName = ""; title = ""; idleSec = 0; ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); error = $_.Exception.Message }',
+    '  [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress))',
+    '  [Console]::Out.Flush()',
+    '}',
+  ].join('\n');
+}
+
 export function createDesktopSensor({
   enabled = true,
   pollMs = POLL_MS,
@@ -156,17 +212,20 @@ export function createDesktopSensor({
     });
   }
 
-  function handleSample(sample) {
-    if (paused || stopped || !sample || typeof sample !== 'object') return;
+  function handleSample(sample, { force = false, allowSelfSnapshot = false, suppressSignals = false } = {}) {
+    if ((!force && paused) || stopped || !sample || typeof sample !== 'object') return null;
     const pname = String(sample.processName || '').trim();
     if (!pname) {
       emptyHwndSamples += 1;
-      return;
+      return null;
     }
     emptyHwndSamples = 0;
-    if (SELF_PROCESS_RE.test(pname)) return;
+    const isSelfProc = SELF_PROCESS_RE.test(pname);
+    if (isSelfProc && !allowSelfSnapshot) return null;
 
-    try { onRawSample(sample); } catch {}
+    if (!isSelfProc) {
+      try { onRawSample(sample); } catch {}
+    }
 
     const now = Number(sample.ts) || Date.now();
     const idleSec = Math.max(0, Number(sample.idleSec) || 0);
@@ -177,6 +236,8 @@ export function createDesktopSensor({
     if (winKey !== currentKey) {
       const prevDwellSec = Math.round((now - categoryEnteredAtMs) / 1000);
       if (
+        !isSelfProc &&
+        !suppressSignals &&
         (currentCategory === 'ide' || currentCategory === 'terminal' || currentCategory === 'creative') &&
         prevDwellSec >= 900 &&
         (cat === 'video' || cat === 'music' || cat === 'browser_general')
@@ -211,6 +272,7 @@ export function createDesktopSensor({
     lastSnapshot = {
       appCategory: cat,
       processName: pname.toLowerCase(),
+      title: title.slice(0, 140),
       rhythm,
       dwellSec,
       idleSec,
@@ -219,11 +281,15 @@ export function createDesktopSensor({
       sampledAt: new Date(now).toISOString(),
     };
 
+    if (isSelfProc || suppressSignals) {
+      return lastSnapshot;
+    }
+
     if (idleSec <= 3 && (cat === 'ide' || cat === 'terminal' || cat === 'browser_docs' || cat === 'creative')) {
       onTypingResumed({ appCategory: cat, nowMs: now });
     }
 
-    if (idleSec >= 300) return;
+    if (idleSec >= 300) return lastSnapshot;
 
     if (
       (cat === 'ide' || cat === 'terminal' || cat === 'browser_docs') &&
@@ -232,7 +298,7 @@ export function createDesktopSensor({
       rhythm !== 'high_input_flow'
     ) {
       emitStructuredSignal('trg_sys_error_dialog', 'error_dialog', sample, rhythm, dwellSec);
-      return;
+      return lastSnapshot;
     }
 
     const ideDocsBounce =
@@ -250,12 +316,124 @@ export function createDesktopSensor({
         ideDocsBounce ? 'low_input_high_switch' : rhythm,
         dwellSec
       );
-      return;
+      return lastSnapshot;
     }
 
     if ((cat === 'video' || cat === 'music' || cat === 'game') && dwellSec >= LEISURE_DWELL_SEC) {
       emitStructuredSignal('trg_sys_leisure_steady', 'leisure_steady', sample, 'steady', dwellSec);
     }
+    return lastSnapshot;
+  }
+
+  /**
+   * 即时执行一次 Windows 前台窗口采样（不依赖长驻轮询是否处于 paused）。
+   * 抓不到真实前台窗口句柄或非 Windows 环境时明确返回 ok:false（绝不假绿）。
+   */
+  async function probeOnceNow({ timeoutMs = 4500 } = {}) {
+    if (stopped) {
+      return {
+        ok: false,
+        probed: false,
+        error: '桌面感知探针已停止',
+        snapshot: null,
+      };
+    }
+    if (process.platform !== 'win32') {
+      return {
+        ok: false,
+        probed: false,
+        error: '当前运行环境无法读取桌面前台窗口句柄（可传入手动模拟样本）',
+        snapshot: null,
+      };
+    }
+    const script = buildWindowsOneShotProbeScript();
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    return await new Promise((resolve) => {
+      let settled = false;
+      let stdout = '';
+      let stderr = '';
+      let proc = null;
+      const done = (payload) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        try { if (proc) proc.kill(); } catch {}
+        done({
+          ok: false,
+          probed: false,
+          error: '即时采样桌面前台窗口超时（可传入手动模拟样本）',
+          snapshot: null,
+        });
+      }, Math.max(1000, Number(timeoutMs) || 4500));
+      if (typeof timer.unref === 'function') timer.unref();
+
+      try {
+        proc = spawn(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+          { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+        );
+      } catch (e) {
+        done({
+          ok: false,
+          probed: false,
+          error: `无法启动 Windows 桌面采样器：${String(e?.message || e)}`,
+          snapshot: null,
+        });
+        return;
+      }
+
+      proc.on('error', (e) => {
+        done({
+          ok: false,
+          probed: false,
+          error: `桌面采样器执行异常：${String(e?.message || e)}`,
+          snapshot: null,
+        });
+      });
+      if (proc.stdout) proc.stdout.on('data', (c) => { stdout += c.toString('utf8'); });
+      if (proc.stderr) proc.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+      proc.on('close', () => {
+        const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        let parsed = null;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          try {
+            const obj = JSON.parse(lines[i]);
+            if (obj && typeof obj === 'object') { parsed = obj; break; }
+          } catch {}
+        }
+        const pname = String(parsed?.processName || '').trim();
+        if (!parsed || !pname) {
+          emptyHwndSamples += 1;
+          done({
+            ok: false,
+            probed: false,
+            error: '当前运行环境无法读取桌面前台窗口句柄（可传入手动模拟样本）',
+            snapshot: null,
+            detail: stderr ? stderr.trim().slice(0, 160) : (parsed?.error || null),
+          });
+          return;
+        }
+        const snap = handleSample(parsed, { force: true, allowSelfSnapshot: true, suppressSignals: paused });
+        if (!snap) {
+          done({
+            ok: false,
+            probed: false,
+            error: '当前运行环境无法读取桌面前台窗口句柄（可传入手动模拟样本）',
+            snapshot: null,
+          });
+          return;
+        }
+        done({
+          ok: true,
+          probed: true,
+          snapshot: snap,
+        });
+      });
+    });
   }
 
   function startProbe() {
@@ -345,7 +523,12 @@ export function createDesktopSensor({
         : null;
     },
     getHealth: () => ({ degraded, lastError: lastError || null, running: Boolean(child) }),
-    injectSample: handleSample,
+    injectSample: (sample, opts = {}) => handleSample(sample, {
+      force: opts && typeof opts === 'object' && 'force' in opts ? Boolean(opts.force) : false,
+      allowSelfSnapshot: Boolean(opts && opts.allowSelfSnapshot),
+      suppressSignals: Boolean(opts && opts.suppressSignals),
+    }),
+    probeOnceNow,
     dispose,
   };
 }

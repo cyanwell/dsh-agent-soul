@@ -12,13 +12,18 @@
  * 行首注入块前缀 —— 单一真相源（兼容 echo-windows.mjs 原有全部 6 条历史前缀 + v3.1 实测新增前缀）。
  */
 export const INJECTED_PREFIXES = Object.freeze([
-  // 既有历史前缀（与 echo-windows.mjs / organs/compaction.mjs 完全兼容）
+  // 既有历史前缀（与 echo-windows.mjs / organs/compaction.mjs / echo-content-class.mjs 完全兼容）
   '<system-reminder>',
   'Current runtime context.',
+  'Current runtime context',
   'Instructions from:',
   'Image-gen workbench canvas:',
   '[MNEMON',
+  'MNEMON RUNTIME MEMORY SNAPSHOT',
   '⛬ 压缩索引',
+  'This is an automatically generated checkpoint',
+  'background job ',
+  '===== ECHO ',
   // v3.1 生产库实扫新增行首注入前缀
   '<system_reminder>',
   '<runtime_tail>',
@@ -32,7 +37,32 @@ export const INJECTED_PREFIXES = Object.freeze([
   '[ECHO L0',
   '[ECHO L1',
   '[ECHO L2',
+  // v3.2.0 Layer 0 收编补全的隐藏注入前缀（统一单一真相源）
+  '【会话接续】',
+  '[Plugin context',
+  '<!-- memory-system:',
+  'Time sampled',
+  '<hindsight_knowledge>',
+  '[EAC',
+  '[既视感]',
 ]);
+
+export const ECHO_CONTENT_CLASSES = Object.freeze(['dialogue', 'injection', 'other']);
+export const ECHO_INJECTION_PREFIXES = INJECTED_PREFIXES;
+
+/**
+ * 统一内容面分类函数（收编自原 echo-content-class.mjs，单一真相源）。
+ */
+export function classifyEchoWordContent({ text, role, truncated } = {}) {
+  const body = typeof text === 'string' ? text : '';
+  const trimmed = body.trimStart();
+  const lowerHead = trimmed.slice(0, 64).toLowerCase();
+  if (INJECTED_PREFIXES.some((prefix) => trimmed.startsWith(prefix) || lowerHead.startsWith(prefix.toLowerCase()))) {
+    return 'injection';
+  }
+  if (truncated === true || truncated === 1) return 'other';
+  return role === 'user' || role === 'assistant' ? 'dialogue' : 'other';
+}
 
 /**
  * 文中强注入指纹（无论出现在行首或正文中部，均明确属于系统注入面而非人类经历）。
@@ -48,6 +78,8 @@ export const INJECTED_BODY_SUBSTRINGS = Object.freeze([
   '以下记忆由系统自动注入',
   '=== 相关记忆',
   '<CONTEXT_SUMMARY>',
+  '<!-- memory-system:',
+  '<hindsight_knowledge>',
 ]);
 
 const escapeRe = (s) => String(s).replace(/[.*+?^$()|[\]\\]/g, (m) => String.fromCharCode(92) + m);
@@ -57,9 +89,12 @@ const INJECTED_PREFIX_RE = new RegExp('^(' + INJECTED_PREFIXES.map(escapeRe).joi
 const ECHO_INJECTION_BLOCK_RE = /\[ECHO\s+L[012](?:\s+(?:神经召回|脊髓反射|弱相关门牌线索|认知盲区自检)|[\s·：:\]])/;
 const SYSTEM_HINT_LINE_RE = /^\s*【系统提示/m;
 
-// <system_reminder> / <system-reminder> 块剥离正则（含未闭合尾部块）
+// <system_reminder> / <system-reminder> / <runtime_tail> / <hindsight_knowledge> / <!-- memory-system: --> 块剥离正则
 const SYSTEM_REMINDER_BLOCK_RE = /<system[_-]reminder>[\s\S]*?(?:<\/system[_-]reminder>|$)/gi;
 const RUNTIME_TAIL_BLOCK_RE = /<runtime_tail>[\s\S]*?(?:<\/runtime_tail>|$)/gi;
+const HINDSIGHT_BLOCK_RE = /<hindsight_knowledge>[\s\S]*?(?:<\/hindsight_knowledge>|$)/gi;
+const MEMORY_SYSTEM_COMMENT_RE = /<!--\s*memory-system:[\s\S]*?(?:-->|$)/gi;
+const WRAPPER_LINE_RE = /^\s*(?:【会话接续】[^\n]*|\[Plugin context[^\n]*|\[EAC[^\n]*|\[既视感\][^\n]*|Time sampled[^\n]*)$/gm;
 
 // 二手跨会话群聊 / 私聊合帧转录特征
 const SECONDHAND_GROUP_HEADER_RE = /(?:^|\n)\s*(?:\[[^\]\n]{1,40}\]\s*)?【(?:群聊|私聊)[^】\n]{1,80}】(?:刚才新说的|之前在聊|新消息)/;
@@ -179,8 +214,14 @@ export function stripPromptWrappers(text, { forQuery = false } = {}) {
     s = s.slice(0, cutMatch.index).trim();
   }
 
-  // 2. 剥离内嵌 <runtime_tail> 与 <system_reminder> 块
-  s = s.replace(RUNTIME_TAIL_BLOCK_RE, '').replace(SYSTEM_REMINDER_BLOCK_RE, '').trim();
+  // 2. 剥离内嵌 <runtime_tail> / <system_reminder> / <hindsight_knowledge> / <!-- memory-system: --> 块与包装行
+  s = s
+    .replace(RUNTIME_TAIL_BLOCK_RE, '')
+    .replace(SYSTEM_REMINDER_BLOCK_RE, '')
+    .replace(HINDSIGHT_BLOCK_RE, '')
+    .replace(MEMORY_SYSTEM_COMMENT_RE, '')
+    .replace(WRAPPER_LINE_RE, '')
+    .trim();
 
   // 3. 剥离群聊/私聊合帧标头行（支持带 "[昵称] " 前缀）
   s = s.replace(GROUP_WRAPPER_HEADER_LINE_RE, '').trim();
@@ -235,8 +276,11 @@ export function secondhandTranscriptSqlWhere(col = 'text') {
 
 export default {
   INJECTED_PREFIXES,
+  ECHO_INJECTION_PREFIXES,
+  ECHO_CONTENT_CLASSES,
   INJECTED_BODY_SUBSTRINGS,
   classifyEchoText,
+  classifyEchoWordContent,
   isInjectedText,
   isSecondhandTranscript,
   stripPromptWrappers,

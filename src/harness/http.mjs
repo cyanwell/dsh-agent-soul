@@ -6,6 +6,11 @@
 //   POST   /api/harness/model                        会话级动态切换 provider / model / reasoningEffort
 //   POST   /api/harness/steer                        向活跃或空闲会话注入 Steer 纠偏指令
 //   POST   /api/harness/abort                        优雅中止活跃会话回合
+//   GET    /api/harness/presets                      列出全部内置与自定义 Preset
+//   POST   /api/harness/presets                      新建或更新/克隆覆盖 Preset
+//   DELETE /api/harness/presets/:id                  删除自定义 Preset（内置 Preset 仅允许撤销覆盖恢复默认）
+//   GET    /api/harness/session/preset?sessionId=... 查看指定会话当前生效的 Preset 与 PTC 状态
+//   POST   /api/harness/session/preset               切换指定会话的 Preset 或按需 PTC 开关
 //   GET    /api/harness/mcp-servers                  查看外部 MCP Server 列表
 //   POST   /api/harness/mcp-servers                  添加并可选立即连接外部 MCP Server（stdio / http）
 //   POST   /api/harness/mcp-servers/:id/reconnect    重连指定外部 MCP Server
@@ -163,6 +168,99 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
       }
       const r = harnessRuntime.abort(sid, body.reason || 'api-abort', { cascade: body.cascade !== false });
       sendJson(res, 200, r);
+      return true;
+    }
+
+    if (p === '/api/harness/presets') {
+      if (!harnessRuntime || typeof harnessRuntime.listPresets !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 Preset 系统' });
+        return true;
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        const presets = harnessRuntime.listPresets();
+        sendJson(res, 200, { ok: true, count: presets.length, presets });
+        return true;
+      }
+      if (method === 'POST') {
+        if (readonlyEnabled()) {
+          sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止修改 Preset' });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const r = harnessRuntime.upsertPreset(body);
+        sendJson(res, r && r.ok !== false ? 200 : 400, r);
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: '只支持 GET 或 POST' });
+      return true;
+    }
+
+    if (p.startsWith('/api/harness/presets/')) {
+      if (!harnessRuntime || typeof harnessRuntime.deletePreset !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 Preset 系统' });
+        return true;
+      }
+      const id = decodeURIComponent(p.slice('/api/harness/presets/'.length).replace(/\/+$/, ''));
+      if (!id) {
+        sendJson(res, 400, { ok: false, error: '缺少 presetId' });
+        return true;
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        const one = typeof harnessRuntime.getPreset === 'function' ? harnessRuntime.getPreset(id) : null;
+        if (!one) {
+          sendJson(res, 404, { ok: false, error: '未找到 Preset: ' + id });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, preset: one });
+        return true;
+      }
+      if (method === 'DELETE') {
+        if (readonlyEnabled()) {
+          sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止删除 Preset' });
+          return true;
+        }
+        const r = harnessRuntime.deletePreset(id);
+        const code = r && r.ok !== false ? 200 : (r?.code === 'NOT_FOUND' ? 404 : 400);
+        sendJson(res, code, r);
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: '只支持 GET 或 DELETE' });
+      return true;
+    }
+
+    if (p === '/api/harness/session/preset') {
+      if (!harnessRuntime || typeof harnessRuntime.getSessionPreset !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 Preset 系统' });
+        return true;
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        let sid = '';
+        try {
+          const u = new URL((req && req.url) || p, 'http://127.0.0.1');
+          sid = String(u.searchParams.get('sessionId') || '').trim();
+        } catch {}
+        sendJson(res, 200, harnessRuntime.getSessionPreset(sid));
+        return true;
+      }
+      if (method === 'POST') {
+        if (readonlyEnabled()) {
+          sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止修改会话 Preset' });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const sid = String(body.sessionId || '').trim();
+        if (!sid) {
+          sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+          return true;
+        }
+        const r = harnessRuntime.setSessionPreset(sid, {
+          ...(body.presetId !== undefined ? { presetId: body.presetId } : {}),
+          ...(body.ptcEnabled !== undefined ? { ptcEnabled: body.ptcEnabled } : {}),
+        });
+        sendJson(res, r && r.ok !== false ? 200 : 400, r);
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: '只支持 GET 或 POST' });
       return true;
     }
 

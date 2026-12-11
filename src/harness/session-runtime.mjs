@@ -20,6 +20,11 @@ import {
 } from '../llm/providers.mjs';
 import { isKeylessProfile } from '../llm/client.mjs';
 import { withTurnNotify } from '../notify/hooks.mjs';
+import {
+  DEFAULT_PRESET_ID,
+  createPresetStore,
+  evaluateToolAgainstPreset,
+} from './presets.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -38,12 +43,31 @@ function safeAppendFrame(store, sessionId, type, payload) {
   }
 }
 
-function wrapToolsForTurn(baseTools, turnState) {
+function buildFilteredToolsMap(baseMap, effectivePreset) {
+  if (!baseMap || typeof baseMap.entries !== 'function') return baseMap;
+  if (!effectivePreset) return baseMap;
+  const filtered = new Map();
+  for (const [k, v] of baseMap.entries()) {
+    if (evaluateToolAgainstPreset(k, effectivePreset).allowed) {
+      filtered.set(k, v);
+    }
+  }
+  return filtered;
+}
+
+function wrapToolsForTurn(baseTools, turnState, effectivePreset = null, emitEvent = null) {
   if (!baseTools || typeof baseTools.execute !== 'function') return baseTools;
-  return {
-    get tools() { return baseTools.tools; },
+  const wrapped = {
+    get tools() {
+      return buildFilteredToolsMap(baseTools.tools, effectivePreset);
+    },
     specs(scope) {
-      return typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
+      const raw = typeof baseTools.specs === 'function' ? baseTools.specs(scope) : [];
+      if (!effectivePreset) return raw;
+      return raw.filter((s) => {
+        const name = (s && s.function && s.function.name) || (s && s.name) || '';
+        return evaluateToolAgainstPreset(name, effectivePreset).allowed;
+      });
     },
     execute(name, args, ctx = {}) {
       if (turnState.abortController.signal.aborted) {
@@ -53,14 +77,32 @@ function wrapToolsForTurn(baseTools, turnState) {
           error: '回合已中止（' + (turnState.abortReason || 'aborted') + '），取消工具调用: ' + name,
         });
       }
+      if (effectivePreset) {
+        const verdict = evaluateToolAgainstPreset(name, effectivePreset, args);
+        if (!verdict.allowed) {
+          return Promise.resolve({
+            ok: false,
+            denied: true,
+            reason: verdict.reason,
+          });
+        }
+      }
       return baseTools.execute(name, args, {
         ...ctx,
         sessionId: ctx.sessionId || turnState.sessionId,
         turnId: turnState.turnId,
         signal: turnState.abortController.signal,
+        activeTools: wrapped,
+        onEvent: ctx.onEvent || emitEvent || undefined,
+        ...(effectivePreset ? {
+          preset: effectivePreset,
+          ptcConfig: effectivePreset.ptc,
+          readonly: Boolean(ctx.readonly || effectivePreset.readonly),
+        } : {}),
       });
     },
   };
+  return wrapped;
 }
 
 /**
@@ -79,10 +121,15 @@ export function createHarnessRuntime({
   loop = null,
   tools = null,
   mcpHub = null,
+  dataDir = null,
   log = () => {},
   maxSubtaskDepth = MAX_SUBTASK_DEPTH,
 } = {}) {
   const logger = typeof log === 'function' ? log : () => {};
+  const resolvedDataDir = String(
+    dataDir || (loop && loop.config && loop.config.dataDir) || ''
+  ).trim();
+  const presetStore = createPresetStore({ dataDir: resolvedDataDir, log: logger });
 
   /** @type {Map<string, object>} sessionId -> TurnState */
   const activeTurns = new Map();
@@ -96,8 +143,75 @@ export function createHarnessRuntime({
   const childrenByParent = new Map();
   /** @type {Map<string, { provider: string, model: string, reasoningEffort: string, updatedAt: string }>} */
   const sessionModelConfigs = new Map();
+  /** @type {Map<string, { presetId: string, ptcEnabled: boolean | null, updatedAt: string }>} */
+  const sessionPresets = new Map();
   /** @type {Map<string, object>} sessionId -> latest cache_telemetry */
   const sessionTelemetry = new Map();
+
+  function listPresets() {
+    return presetStore.list();
+  }
+
+  function getPreset(id) {
+    return presetStore.get(id);
+  }
+
+  function upsertPreset(def) {
+    return presetStore.upsert(def);
+  }
+
+  function deletePreset(id) {
+    return presetStore.remove(id);
+  }
+
+  function getSessionPreset(sessionId) {
+    const sid = String(sessionId || '').trim();
+    const saved = sid ? sessionPresets.get(sid) : null;
+    const presetId = (saved && saved.presetId) || DEFAULT_PRESET_ID;
+    const ptcOverride = saved && typeof saved.ptcEnabled === 'boolean' ? saved.ptcEnabled : null;
+    const effective = presetStore.resolveEffective(presetId, { ptcEnabled: ptcOverride });
+    return {
+      ok: true,
+      sessionId: sid || null,
+      presetId: effective.id,
+      ptcEnabled: Boolean(effective.ptc && effective.ptc.enabled),
+      ptcOverride,
+      readonly: Boolean(effective.readonly),
+      preset: effective,
+      updatedAt: (saved && saved.updatedAt) || null,
+    };
+  }
+
+  function setSessionPreset(sessionId, { presetId, ptcEnabled } = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: 'setSessionPreset 需要非空 sessionId' };
+    const prev = sessionPresets.get(sid) || { presetId: DEFAULT_PRESET_ID, ptcEnabled: null };
+    let nextPresetId = prev.presetId;
+    if (presetId !== undefined && presetId !== null && String(presetId).trim() !== '') {
+      const targetId = String(presetId).trim().toLowerCase();
+      const found = presetStore.get(targetId);
+      if (!found) {
+        return { ok: false, code: 'PRESET_NOT_FOUND', error: `未找到 Preset：${targetId}` };
+      }
+      nextPresetId = found.id;
+    }
+    let nextPtcOverride = prev.ptcEnabled;
+    if (ptcEnabled === null) {
+      nextPtcOverride = null;
+    } else if (typeof ptcEnabled === 'boolean') {
+      nextPtcOverride = ptcEnabled;
+    } else if (presetId !== undefined && presetId !== prev.presetId) {
+      // 切换 Preset 时若未同时传 ptcEnabled，重置旧的会话覆盖让新 Preset 默认生效
+      nextPtcOverride = null;
+    }
+    const next = {
+      presetId: nextPresetId,
+      ptcEnabled: nextPtcOverride,
+      updatedAt: new Date().toISOString(),
+    };
+    sessionPresets.set(sid, next);
+    return getSessionPreset(sid);
+  }
 
   function isTargetProviderConfigured(targetProvider) {
     const pid = String(targetProvider || '').trim();
@@ -529,7 +643,16 @@ export function createHarnessRuntime({
       }
     };
 
-    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState);
+    const savedPresetPref = sessionPresets.get(sid) || null;
+    const turnPresetId = (opts && opts.presetId) || (savedPresetPref && savedPresetPref.presetId) || DEFAULT_PRESET_ID;
+    const turnPtcOverride = (opts && typeof opts.ptcEnabled === 'boolean')
+      ? opts.ptcEnabled
+      : (savedPresetPref && typeof savedPresetPref.ptcEnabled === 'boolean' ? savedPresetPref.ptcEnabled : null);
+    const effectivePreset = opts && opts.preset && typeof opts.preset === 'object'
+      ? opts.preset
+      : presetStore.resolveEffective(turnPresetId, { ptcEnabled: turnPtcOverride });
+
+    const activeTools = wrapToolsForTurn((opts && opts.tools) || tools, turnState, effectivePreset, emitUserEvent);
     const baseSystemContext = opts ? opts.systemContext : null;
 
     const dynamicSystemContext = async (info) => {
@@ -567,6 +690,7 @@ export function createHarnessRuntime({
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
+      preset: effectivePreset,
       tools: activeTools,
       signal: abortController.signal,
       llmCall: {
@@ -1022,6 +1146,7 @@ export function createHarnessRuntime({
           }
         : null,
       modelConfig,
+      preset: getSessionPreset(sid),
       // ★ P0-2：无真实采样时如实返回 null，绝不捏造全 0 遥测与假「缓存 0% · 锁定」
       sixSlotBreakdown: rawSlots
         ? {
@@ -1135,6 +1260,12 @@ export function createHarnessRuntime({
     getSubtask,
     setSessionModelConfig,
     getSessionModelConfig,
+    listPresets,
+    getPreset,
+    upsertPreset,
+    deletePreset,
+    setSessionPreset,
+    getSessionPreset,
     getSessionEngineSnapshot,
     view,
     dispose,

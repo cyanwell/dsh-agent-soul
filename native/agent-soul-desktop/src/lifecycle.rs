@@ -555,6 +555,27 @@ pub fn save_workspace_layout_pref(
     })
 }
 
+/// 读取 `desktop-prefs.json` 中的液璃剧场居中平衡偏好（`true` = 对称悬空居中限宽，`false` = 铺满全宽；缺失默认 `false`）。
+pub fn load_theater_centered_pref(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("theaterCentered")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// 持久化液璃剧场居中平衡偏好（`"theaterCentered"`）到 `desktop-prefs.json`（保留其余既有字段）。
+pub fn save_theater_centered_pref(data_dir: &Path, centered: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("theaterCentered".to_string(), serde_json::Value::Bool(centered));
+    })
+}
+
 fn mutate_desktop_prefs<F>(data_dir: &Path, mutate: F) -> Result<(), String>
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
@@ -2453,6 +2474,32 @@ mod tests {
         };
         assert!(save_low_power_lite_prefs(&data_dir, &prefs_off).is_ok());
         assert_eq!(load_low_power_lite_prefs(&data_dir), Some(prefs_off));
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn theater_centered_pref_roundtrip_preserves_other_keys() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-theater-pref-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 默认缺失返回 false（铺满全宽）
+        assert!(!load_theater_centered_pref(&data_dir));
+
+        // 先写入主题偏好，再保存居中平衡偏好，验证互不覆盖
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_theater_centered_pref(&data_dir, true).is_ok());
+        assert!(load_theater_centered_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+
+        // 切回铺满全宽
+        assert!(save_theater_centered_pref(&data_dir, false).is_ok());
+        assert!(!load_theater_centered_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

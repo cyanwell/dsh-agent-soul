@@ -170,8 +170,12 @@ export {
   stripPromptWrappers,
 };
 
+export const DEFAULT_WINDOW_TARGET_CHARS = 225;
+export const DEFAULT_WINDOW_OVERLAP_CHARS = 35;
+export const DEFAULT_WINDOW_MAX_CHARS = 512;
+
 // Completion helper for crash recovery and incremental no-op detection.
-export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = 192, maxChars = 512, vectorDb = null, preferMetaOnly = false } = {}) {
+export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = DEFAULT_WINDOW_TARGET_CHARS, overlapChars = DEFAULT_WINDOW_OVERLAP_CHARS, maxChars = DEFAULT_WINDOW_MAX_CHARS, vectorDb = null, preferMetaOnly = false } = {}) {
   return withWindowVectorDb(db, { vectorDb, preferMetaOnly }, (vecDb) => {
     const lastRow = vecDb.prepare(
       'SELECT MAX(word_ord) AS v FROM echo_word_windows WHERE echo_source_id=? AND model_key=?'
@@ -180,7 +184,7 @@ export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includ
     let pendingWordOrd = null;
     if (lastVectorized >= 0) {
       const last = db.prepare('SELECT content_hash,text FROM echo_words WHERE echo_source_id=? AND word_ord=?').get(echoSourceId, lastVectorized);
-      const expected = last ? ((!includeInjected && isInjectedText(last.text)) ? [] : windowsOf(last.text, { targetChars, maxChars }).filter((w) => String(w.text).trim())) : [];
+      const expected = last ? ((!includeInjected && isInjectedText(last.text)) ? [] : windowsOf(last.text, { targetChars, overlapChars, maxChars }).filter((w) => String(w.text).trim())) : [];
       const actual = vecDb.prepare('SELECT window_ord,char_start,char_end,window_text_sha256,source_content_hash FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord=? ORDER BY window_ord').all(echoSourceId, modelKey, lastVectorized);
       const intact = Boolean(last) && expected.length === actual.length && expected.every((w, i) => Number(actual[i].window_ord) === Number(w.index) && Number(actual[i].char_start) === Number(w.start) && Number(actual[i].char_end) === Number(w.end) && actual[i].window_text_sha256 === sha256(w.text) && actual[i].source_content_hash === last.content_hash);
       if (!intact) pendingWordOrd = lastVectorized;
@@ -189,7 +193,7 @@ export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includ
       const injectionFilter = includeInjected ? '' : ' AND NOT (' + injectedSqlWhere('text') + ')';
       const pending = db.prepare('SELECT word_ord,text FROM echo_words WHERE echo_source_id=? AND word_ord>?' + injectionFilter + ' ORDER BY word_ord').all(echoSourceId, lastVectorized);
       for (const row of pending) {
-        const wins = windowsOf(row.text, { targetChars, maxChars }).filter((w) => String(w.text).trim());
+        const wins = windowsOf(row.text, { targetChars, overlapChars, maxChars }).filter((w) => String(w.text).trim());
         if (wins.length) { pendingWordOrd = Number(row.word_ord); break; }
       }
     }
@@ -217,18 +221,23 @@ export function splitSentences(text) {
 }
 
 /**
- * 把一段文本切成窗口。
+ * 把一段文本切成窗口（v3.2.0 固化默认 targetChars = 225, overlapChars = 35 纯正文细窗）。
  * @param {string} text
- * @param {{targetChars?:number, maxChars?:number, context?:object, header?:string, includeEncodeText?:boolean}} opts
- *   targetChars：凑够这么多字就切一刀（默认 192）
- *   maxChars：单窗口硬上限（默认 512）；超长单句会被硬切，因为模型那边也会截断它
- *   context / header：可选 Contextual Window Header 元数据；提供时在每个窗口附带 encodeText，
- *     但 start / end / text 严格保持指向原文零偏移，旧调用方完全向后兼容。
+ * @param {{targetChars?:number, overlapChars?:number, maxChars?:number, context?:object, header?:string, includeEncodeText?:boolean}} opts
+ *   targetChars：凑够这么多字就切一刀（默认 225）
+ *   overlapChars：相邻窗口回叠字符数（默认 35，<= targetChars/2），严格保持 raw.slice(start, end) === text
+ *   maxChars：单窗口硬上限（默认 512）；超长单句会被硬切
+ *   context / header：可选 Contextual Window Header 元数据（512d 默认严禁拼头，保留 1024d 可选测试能力）；
+ *     提供时在每个窗口附带 encodeText，但 start / end / text 严格保持指向原文零偏移。
  * @returns {{index:number, start:number, end:number, text:string, header?:string, encodeText?:string}[]}
  */
 export function windowsOf(text, opts = {}) {
-  const target = Math.max(32, Number(opts.targetChars) || 192);
-  const maxChars = Math.max(target, Number(opts.maxChars) || 512);
+  const target = Math.max(32, Number(opts.targetChars) || DEFAULT_WINDOW_TARGET_CHARS);
+  const maxChars = Math.max(target, Number(opts.maxChars) || DEFAULT_WINDOW_MAX_CHARS);
+  const rawOverlap = opts.overlapChars !== undefined ? Number(opts.overlapChars) : DEFAULT_WINDOW_OVERLAP_CHARS;
+  const overlap = Number.isFinite(rawOverlap) && rawOverlap > 0
+    ? Math.min(Math.floor(target / 2), Math.floor(rawOverlap))
+    : 0;
   const raw = String(text || '');
   const wantEncodeText = Boolean(
     opts && (opts.includeEncodeText === true || opts.context || (typeof opts.header === 'string' && opts.header.trim())),
@@ -244,24 +253,20 @@ export function windowsOf(text, opts = {}) {
     }
     return win;
   };
-  const out = [];
+  const baseChunks = [];
   let buf = null;
-  const flush = () => { if (buf) { out.push(makeWin(out.length, buf.start, buf.end, buf.text)); buf = null; } };
+  const flush = () => { if (buf) { baseChunks.push({ start: buf.start, end: buf.end }); buf = null; } };
 
   for (const s of splitSentences(raw)) {
     // 超长单句：先 flush 缓冲区，再硬切成若干块（每块 maxChars）
     if (s.text.length > maxChars) {
       flush();
-      for (let i = 0; i < s.text.length; i += maxChars) {
+      const step = Math.max(32, maxChars - overlap);
+      for (let i = 0; i < s.text.length; i += step) {
         const piece = s.text.slice(i, i + maxChars);
-        // ★★ 2026-11-18 03:26 修：硬切出来的块可能**整块是空白**。
-        //   症状：向量化跑到一半 TypeError「texts must be a non-empty array of non-blank strings」
-        //   —— embed 的断言是对的，错在上游把空白当窗口切出来了。
-        //   成因：splitSentences 只保证「整句 trim 后非空」，而一句 512 字以上的文本
-        //   前半可能是纯缩进/换行，硬切的第一块就全是空白。
-        //   ★ 空白窗口没有任何检索价值，也从不可能被查询命中，源头丢掉。
         if (!piece.trim()) continue;
-        out.push(makeWin(out.length, s.start + i, s.start + i + piece.length, piece));
+        baseChunks.push({ start: s.start + i, end: s.start + i + piece.length, alreadyOverlapped: i > 0 });
+        if (i + maxChars >= s.text.length) break;
       }
       continue;
     }
@@ -270,6 +275,23 @@ export function windowsOf(text, opts = {}) {
     if (buf.text.length >= target) flush();
   }
   flush();
+
+  const out = [];
+  for (let i = 0; i < baseChunks.length; i += 1) {
+    const cur = baseChunks[i];
+    let start = cur.start;
+    const end = cur.end;
+    if (overlap > 0 && i > 0 && !cur.alreadyOverlapped) {
+      const prev = baseChunks[i - 1];
+      const desiredStart = Math.max(prev.start, start - overlap);
+      if (end - desiredStart <= maxChars) {
+        start = desiredStart;
+      }
+    }
+    const piece = raw.slice(start, end);
+    if (!piece.trim()) continue;
+    out.push(makeWin(out.length, start, end, piece));
+  }
   return out;
 }
 

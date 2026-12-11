@@ -9,11 +9,12 @@ use crate::soul_gfx::{self, SdfSurfaceStyle};
 use crate::theme::{ThemePalette, palette};
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, pos2, vec2};
 
-// ── AgentSoul v2.6 HORIZON & P3R GPU/CPU 美学渲染原语直接透出 ──────────────
+// ── AgentSoul v2.6 / v3.2 HORIZON & P3R GPU/CPU 美学渲染原语直接透出 ───────
 #[allow(unused_imports)]
 pub use crate::soul_gfx::aesthetics::{
-    MoodBeamState, paint_horizon_event_horizon_backdrop, paint_mood_border_beam,
-    paint_p3r_diagonal_wipe, paint_rack_focus_scrim,
+    MoodBeamState, paint_composer_role_beam, paint_horizon_event_horizon_backdrop,
+    paint_horizon_island_lightblade, paint_mood_border_beam, paint_p3r_diagonal_wipe,
+    paint_p3r_prism_wipe, paint_rack_focus_scrim,
 };
 
 /// 查询当前进程是否启用了 `soul_gfx` OpenGL 3.3 硬件着色器通道。
