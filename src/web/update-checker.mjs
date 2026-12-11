@@ -976,23 +976,15 @@ export function createUpdateChecker(opts = {}) {
       if (ext !== '.exe') {
         return { httpStatus: 400, body: { ok: false, error: '当前已下载的更新包不是 .exe 安装包，无法使用 launch_setup' } };
       }
-      // 在返回 shouldExitDesktop: true 之前立即拉起安装程序：
-      // 1. 避免“关窗停 Core (JobObject)”在 300ms setTimeout 触发前就杀掉 Core 导致安装包从未启动；
-      // 2. Windows 下通过 explorer.exe 委派给系统外壳进程拉起，彻底脱离当前 JobObject，防止桌面退出时误杀安装器。
-      const doLaunch = () => {
-        try {
-          if (process.platform === 'win32') {
-            spawnProcess('cmd.exe', ['/c', 'start', '""', verified.filePath], { detached: true, stdio: 'ignore', windowsHide: true });
-          } else {
+      // Windows 下由桌面端（位于 JobObject 之外）收到 filePath 后直接静默拉起安装器并自动重启，
+      // 避免 Core 子进程在桌面退出时被 JobObject 误杀；非 Windows 保持由 Core 拉起。
+      if (process.platform !== 'win32') {
+        const launchTimer = setTimeout(() => {
+          try {
             spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
-          }
-        } catch { /* ignore */ }
-      };
-      if (opts.applyLaunchDelayMs !== undefined && launchDelayMs > 0) {
-        const launchTimer = setTimeout(doLaunch, launchDelayMs);
+          } catch { /* ignore */ }
+        }, launchDelayMs);
         launchTimer.unref?.();
-      } else {
-        doLaunch();
       }
       return {
         httpStatus: 200,
@@ -1000,7 +992,7 @@ export function createUpdateChecker(opts = {}) {
           ok: true,
           mode: m,
           shouldExitDesktop: true,
-          message: '即将拉起安装程序，请等待当前桌面端退出完成升级',
+          message: '即将静默安装更新并自动重启…',
           dirPath: verified.dirPath,
           filePath: verified.filePath,
         },

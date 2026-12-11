@@ -8723,6 +8723,8 @@ pub struct UpdateApplyResponse {
     pub should_exit_desktop: bool,
     #[serde(default)]
     pub target_path: Option<String>,
+    #[serde(default, alias = "filePath")]
+    pub file_path: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]

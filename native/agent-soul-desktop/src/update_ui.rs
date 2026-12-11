@@ -286,6 +286,19 @@ impl UpdateUiState {
                 actions.push(UpdateUiAction::Toast { text: msg, ok: true });
                 if resp.should_exit_desktop {
                     self.modal_open = false;
+                    // Windows 下由桌面端自身（在 JobObject 之外）直接静默拉起 .exe 安装程序并自动重启应用，
+                    // 彻底避免 Core 子进程在桌面退出瞬间被 JobObject 误杀。
+                    #[cfg(target_os = "windows")]
+                    {
+                        let exe_cand = resp.file_path.as_deref().or(resp.target_path.as_deref());
+                        if let Some(p) = exe_cand {
+                            if p.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(p).exists() {
+                                let _ = std::process::Command::new(p)
+                                    .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                                    .spawn();
+                            }
+                        }
+                    }
                     actions.push(UpdateUiAction::ExitDesktopForUpdate);
                 }
             }
