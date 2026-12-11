@@ -293,8 +293,21 @@ impl UpdateUiState {
                         let exe_cand = resp.file_path.as_deref().or(resp.target_path.as_deref());
                         if let Some(p) = exe_cand {
                             if p.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(p).exists() {
-                                let _ = std::process::Command::new(p)
-                                    .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                                let cur_exe = std::env::current_exe()
+                                    .ok()
+                                    .map(|x| x.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                let p_esc = p.replace('\'', "''");
+                                let cur_esc = cur_exe.replace('\'', "''");
+                                let ps_cmd = if cur_esc.is_empty() {
+                                    format!("Start-Process -FilePath '{p_esc}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS' -Wait")
+                                } else {
+                                    format!("Start-Process -FilePath '{p_esc}' -ArgumentList '/SILENT','/CLOSEAPPLICATIONS' -Wait; Start-Process -FilePath '{cur_esc}'")
+                                };
+                                use std::os::windows::process::CommandExt;
+                                let _ = std::process::Command::new("powershell.exe")
+                                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                                    .creation_flags(0x08000000)
                                     .spawn();
                             }
                         }
