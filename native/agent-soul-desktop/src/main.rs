@@ -1548,10 +1548,24 @@ impl AgentSoulApp {
             }
             ThemeCenterAction::ActivateRemoteTheme(theme_id) => {
                 if !self.try_apply_p3r_cast_theme_by_id(ctx, &theme_id) {
+                    let is_light = self
+                        .theme_center
+                        .remote_themes
+                        .iter()
+                        .find(|t| t.id == theme_id)
+                        .map(|t| t.color_scheme.eq_ignore_ascii_case("light"))
+                        .unwrap_or(false);
+                    let target_id = if is_light {
+                        ThemeId::CeladonLight
+                    } else {
+                        ThemeId::AbyssalBiolume
+                    };
                     let clean = self.theme_center.draft_overrides.clone().sanitized();
+                    self.theme_center.sync_external_committed(target_id, clean.clone());
                     self.theme_center.active_remote_theme_id = Some(theme_id.clone());
+                    self.apply_theme_live(ctx, target_id, &clean);
                     self.api.set_active_theme_remote_by_id(theme_id.clone(), &clean);
-                    self.show_toast(format!("已向 Core 请求切换社区主题「{theme_id}」"), true);
+                    self.show_toast(format!("已应用社区主题「{theme_id}」"), true);
                 }
             }
             ThemeCenterAction::DeleteRemoteTheme(theme_id) => {
