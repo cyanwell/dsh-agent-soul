@@ -13,7 +13,8 @@ import { readonlyEnabled, classifyMcpCall } from '../security/write-manifest.mjs
 //   它读的是**另一个进程**（QQ 网关 / OneBot 桥接），与 soul_* 那套「读灵魂自己」的依赖不同。
 import { QQ_READ_TOOLS, qqJsonSchema } from './qq/tools.mjs';
 import { FEDERATION_MCP_TOOL_DEFS, isFederationMcpTool, handleFederationMcpTool } from '../federation/mcp-tools.mjs';
-import { createBgeEmbedder } from '../../tools/echo-embed.mjs';
+import { createBgeEmbedder, createEchoEmbedder, resolveEmbedderModelDir } from '../../tools/echo-embed.mjs';
+import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 import { openDatabase } from '../db/engine.mjs';
 import { getActiveKernel } from '../native/kernel-client.mjs';
@@ -307,6 +308,41 @@ function echoEmbedderFor(modelDir) {
   return promise;
 }
 
+function resolveMcpEmbedderManager(cfg) {
+  if (_mcpDeps && _mcpDeps.embedderManager) return _mcpDeps.embedderManager;
+  if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
+  const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
+  return dataDir ? getDefaultEmbedderManager(dataDir) : null;
+}
+
+function echoEmbedderForTier(tier, cfg) {
+  const t = String(tier || 'bge-small-zh').trim();
+  if (t !== 'qwen3-0.6b') {
+    const modelDir = (cfg && cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
+    return echoEmbedderFor(modelDir);
+  }
+  const dataDir = cfg && cfg.dataDir ? cfg.dataDir : null;
+  const modelsRoot = (cfg && cfg.memory && cfg.memory.modelsRoot) || null;
+  const resolvedDir = resolveEmbedderModelDir('qwen3-0.6b', { dataDir, modelsRoot });
+  const key = 'tier:qwen3-0.6b:' + String(resolvedDir || 'auto');
+  let promise = echoEmbedderPromises.get(key);
+  if (!promise) {
+    promise = createEchoEmbedder({ tier: 'qwen3-0.6b', modelDir: resolvedDir || undefined, dataDir, modelsRoot });
+    echoEmbedderPromises.set(key, promise);
+    promise.catch(() => { if (echoEmbedderPromises.get(key) === promise) echoEmbedderPromises.delete(key); });
+  }
+  return promise;
+}
+
+async function resolveActiveMcpWindowEmbedder(db, cfg) {
+  const mgr = resolveMcpEmbedderManager(cfg);
+  const tier = mgr && typeof mgr.getEffectiveSearchTier === 'function'
+    ? mgr.getEffectiveSearchTier(db)
+    : 'bge-small-zh';
+  const embedder = await echoEmbedderForTier(tier, cfg);
+  return { embedder, tier };
+}
+
 function echoReaderFor(dbPath, openMetaStore) {
   const key = path.resolve(dbPath);
   let reader = echoReaderStores.get(key);
@@ -398,9 +434,11 @@ async function runEchoTool(name, args) {
       //     window_search   → 句子窗口：问「哪一句真的说了这件事」，更锐利，带原文字符区间。
       //   ★ model key 不能自己编：走 windowSpecFromFingerprint + 库里查，与 semantic_search 同一套判据。
       let embedder;
+      let activeTier = 'bge-small-zh';
       try {
-        const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
-        embedder = await echoEmbedderFor(modelDir);
+        const resolved = await resolveActiveMcpWindowEmbedder(st.db, cfg);
+        embedder = resolved.embedder;
+        activeTier = resolved.tier;
       } catch (error) {
         return JSON.stringify({ ok: false, code: 'MODEL_UNAVAILABLE', readonly: true, granularity: 'sentence-window',
           why: ECHO_CODE_TEXT.MODEL_UNAVAILABLE, detail: String((error && error.message) || error).slice(0, 300), results: [] }, null, 2);
@@ -423,7 +461,7 @@ async function runEchoTool(name, args) {
           echoSourceId: args.echoSourceId,
           limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(100, Number(args.limit))) : 10,
         });
-        return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true }, result), null, 2);
+        return JSON.stringify(Object.assign({ ok: true, db: dbPath, readonly: true, embedderTier: activeTier }, result), null, 2);
       } catch (error) {
         const wCode = String((error && error.code) || '');
         if (wCode.startsWith('ECHO_WINDOW_') || wCode === 'INVALID_INPUT') {
@@ -480,8 +518,8 @@ if (name === 'soul_echo_search') {
               .prepare("SELECT 1 FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' LIMIT 1")
               .get();
             if (hasWindowModel) {
-              const modelDir = (cfg.memory && cfg.memory.bgeModelDir) || process.env.ECHO_BGE_MODEL_DIR || undefined;
-              embedder = await echoEmbedderFor(modelDir);
+              const resolved = await resolveActiveMcpWindowEmbedder(st.db, cfg);
+              embedder = resolved.embedder;
             }
           } catch {
             embedder = null;

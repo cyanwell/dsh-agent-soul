@@ -4,11 +4,12 @@
 
 use super::{render_chip_badge, render_section_title, themed_glass_card, PanelsState};
 use crate::api::ApiHub;
-use crate::models::EchoV31OverviewResponse;
+use crate::models::{EchoEmbedderStatusResponse, EchoV31OverviewResponse};
 use crate::theme::{active_palette, palette, type_scale};
-use crate::ui_kit::{action_pill_button, micro_pill_button, IconKind};
-use egui::{vec2, Align, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+use crate::ui_kit::{action_pill_button, bold_text, micro_pill_button, toggle_pill_switch, IconKind};
+use egui::{vec2, Align, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui};
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 /// 供零豆腐块自检审计的 ECHO v3.1 观测台固定中文标签（严禁任何易乱码 Emoji/箭头符号）。
 #[allow(dead_code)]
@@ -23,6 +24,20 @@ pub const ECHO_V31_UI_LABELS: &[&str] = &[
     "挂载负路由",
     "元认知盲区地图 (self_check)",
     "标记已补齐",
+    "向量底座升级（512d 轻量 / 1024d Qwen3-0.6B 旗舰）",
+    "双 model_key 零覆盖共存 · 后台增量建窗零停机热过渡",
+    "硬件推荐旗舰",
+    "出厂内置",
+    "已安装",
+    "未安装",
+    "当前活跃",
+    "热检索生效",
+    "句窗覆盖率",
+    "国内镜像加速 (hf-mirror)",
+    "一键下载 Qwen3-0.6B (~596 MB)",
+    "切换激活 (双库共存零覆盖)",
+    "后台增量建窗 (2000 词)",
+    "一键切回 bge-small-zh (512d)",
 ];
 
 /// 按中英文逗号、分号或换行拆解条件词，去空白与去重。
@@ -59,6 +74,14 @@ pub struct EchoV3ObservatoryState {
     pub v31_cond_mo_id: String,
     pub v31_cond_not_applicable: String,
     pub v31_cond_note: String,
+    // ── ECHO v3.1.1 高配向量底座升级状态 (512d / 1024d) ──
+    pub embedder_loading: bool,
+    pub embedder_status: Option<EchoEmbedderStatusResponse>,
+    pub embedder_error: Option<String>,
+    pub embedder_busy: bool,
+    pub embedder_message: Option<String>,
+    pub embedder_use_mirror: bool,
+    pub last_embedder_poll: Instant,
 }
 
 impl Default for EchoV3ObservatoryState {
@@ -83,7 +106,50 @@ impl Default for EchoV3ObservatoryState {
             v31_cond_mo_id: String::new(),
             v31_cond_not_applicable: String::new(),
             v31_cond_note: String::new(),
+            embedder_loading: false,
+            embedder_status: None,
+            embedder_error: None,
+            embedder_busy: false,
+            embedder_message: None,
+            embedder_use_mirror: true,
+            last_embedder_poll: Instant::now() - Duration::from_secs(10),
         }
+    }
+}
+
+impl EchoV3ObservatoryState {
+    /// 判断向量底座是否处于后台下载或增量建窗活跃态。
+    pub fn is_embedder_job_active(&self) -> bool {
+        self.embedder_status.as_ref().is_some_and(|st| {
+            st.download.state.eq_ignore_ascii_case("downloading") || st.build_job.running
+        })
+    }
+
+    /// 活跃下载/建窗期间每 1.8 秒触发一次短轮询刷新。
+    pub fn should_poll_embedder_status(&mut self) -> bool {
+        if !self.is_embedder_job_active() {
+            return false;
+        }
+        if self.last_embedder_poll.elapsed() >= Duration::from_millis(1800) {
+            self.last_embedder_poll = Instant::now();
+            return true;
+        }
+        false
+    }
+}
+
+fn format_embedder_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if (bytes as f64) >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -99,8 +165,10 @@ pub fn render_echo_v3_observatory_subtab(
         state.echo_v3.loaded = true;
         state.echo_v3.loading = true;
         state.echo_v3.v31_loading = true;
+        state.echo_v3.embedder_loading = true;
         api.fetch_echo_v3_observatory();
         api.fetch_echo_v31_overview();
+        api.fetch_echo_embedder_status();
     }
 
     ScrollArea::vertical()
@@ -123,7 +191,9 @@ pub fn render_echo_v3_observatory_subtab(
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let any_loading = state.echo_v3.loading || state.echo_v3.v31_loading;
+                        let any_loading = state.echo_v3.loading
+                            || state.echo_v3.v31_loading
+                            || state.echo_v3.embedder_loading;
                         if action_pill_button(
                             ui,
                             Some(IconKind::RefreshSync),
@@ -137,8 +207,10 @@ pub fn render_echo_v3_observatory_subtab(
                         {
                             state.echo_v3.loading = true;
                             state.echo_v3.v31_loading = true;
+                            state.echo_v3.embedder_loading = true;
                             api.fetch_echo_v3_observatory();
                             api.fetch_echo_v31_overview();
+                            api.fetch_echo_embedder_status();
                         }
                     });
                 });
@@ -446,6 +518,11 @@ pub fn render_echo_v3_observatory_subtab(
 
             // ── 5. ECHO v3.1 · 脏库治理与元认知三卡 ───────────────────────────
             render_echo_v31_governance_cards(ui, api, state, elapsed);
+
+            ui.add_space(10.0);
+
+            // ── 5.5 向量底座升级（512d 轻量 / 1024d Qwen3-0.6B 旗舰） ──────────
+            render_echo_embedder_upgrade_card(ui, api, state, elapsed);
 
             ui.add_space(10.0);
 
@@ -846,4 +923,461 @@ fn render_echo_v31_governance_cards(
             }
         });
     });
+}
+
+fn paint_embedder_progress_bar(ui: &mut Ui, frac: f32, accent: egui::Color32) {
+    let tp = active_palette();
+    let clamped = frac.clamp(0.0, 1.0);
+    let bar_w = ui.available_width().max(120.0);
+    let (track_r, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+    if ui.is_rect_visible(track_r) {
+        let p = ui.painter();
+        p.rect_filled(
+            track_r,
+            CornerRadius::same(4),
+            palette::with_alpha(tp.surface_0, 210),
+        );
+        let fill_w = if clamped > 0.0 {
+            (track_r.width() * clamped).max(6.0).min(track_r.width())
+        } else {
+            0.0
+        };
+        if fill_w > 0.5 {
+            let fill_r = egui::Rect::from_min_size(track_r.min, vec2(fill_w, track_r.height()));
+            p.rect_filled(fill_r, CornerRadius::same(4), accent);
+        }
+        p.rect_stroke(
+            track_r,
+            CornerRadius::same(4),
+            Stroke::new(0.75_f32, palette::with_alpha(tp.border_glass, 145)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+fn render_echo_embedder_upgrade_card(
+    ui: &mut Ui,
+    api: &ApiHub,
+    state: &mut PanelsState,
+    elapsed: f32,
+) {
+    let tp = active_palette();
+    let status_opt = state.echo_v3.embedder_status.clone();
+
+    themed_glass_card(ui, Some(tp.accent_secondary), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            render_section_title(
+                ui,
+                IconKind::Sparkles,
+                "向量底座升级（512d 轻量 / 1024d Qwen3-0.6B 旗舰）",
+                tp.accent_secondary,
+                elapsed,
+            );
+            if let Some(st) = status_opt.as_ref().filter(|s| s.ok) {
+                let active_lbl = if st.active_tier.is_empty() {
+                    "bge-small-zh"
+                } else {
+                    st.active_tier.as_str()
+                };
+                let eff_lbl = if st.effective_search_tier.is_empty() {
+                    active_lbl
+                } else {
+                    st.effective_search_tier.as_str()
+                };
+                render_chip_badge(ui, &format!("活跃档位: {active_lbl}"), tp.accent_primary);
+                render_chip_badge(ui, &format!("实际热检索: {eff_lbl}"), tp.semantic_info);
+                if st.recommended_tier == "qwen3-0.6b" {
+                    render_chip_badge(ui, "硬件推荐旗舰", tp.semantic_ok);
+                }
+            } else {
+                render_chip_badge(ui, "双库零覆盖共存", tp.text_muted);
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("双 model_key 零覆盖共存 · 后台增量建窗零停机热过渡")
+                .size(type_scale::MICRO)
+                .color(tp.text_secondary),
+        );
+
+        if let Some(err) = &state.echo_v3.embedder_error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("向量底座提示：{err}"))
+                    .size(type_scale::MICRO)
+                    .color(tp.semantic_warn),
+            );
+        }
+        if let Some(msg) = &state.echo_v3.embedder_message {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(type_scale::MICRO)
+                    .color(tp.semantic_ok),
+            );
+        }
+
+        let Some(st) = status_opt.as_ref().filter(|s| s.ok) else {
+            ui.add_space(6.0);
+            let hint = if state.echo_v3.embedder_loading {
+                "正在读取本机向量底座状态与硬件推荐..."
+            } else {
+                "当前 Core 暂未响应 /api/echo/embedder/status（旧 Core 保持 512d bge-small-zh 兼容运行）。"
+            };
+            ui.label(
+                RichText::new(hint)
+                    .size(type_scale::CAPTION)
+                    .color(tp.text_muted),
+            );
+            return;
+        };
+
+        // 硬件与热过渡摘要行
+        if let Some(hw) = st.hardware.as_ref() {
+            ui.add_space(4.0);
+            let gpu = hw
+                .gpu_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(if hw.has_discrete_gpu { "独立显卡" } else { "核显 / CPU" });
+            let ram = if hw.total_ram_gb > 0.0 {
+                format!("{:.1} GB 内存", hw.total_ram_gb)
+            } else {
+                "内存未知".to_string()
+            };
+            let hot_note = if !st.effective_search_tier.is_empty()
+                && st.effective_search_tier != st.active_tier
+            {
+                format!(
+                    " · 零停机热过渡中（覆盖率达标前仍由 {} 兜底热检索）",
+                    st.effective_search_tier
+                )
+            } else {
+                String::new()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "硬件画像：{gpu} · {ram} · 推荐档位 {}{}",
+                    if st.recommended_tier.is_empty() {
+                        "bge-small-zh"
+                    } else {
+                        st.recommended_tier.as_str()
+                    },
+                    hot_note
+                ))
+                .size(type_scale::MICRO)
+                .color(tp.text_muted),
+            );
+        }
+
+        // 双档详情卡片
+        if !st.tiers.is_empty() {
+            ui.add_space(8.0);
+            let tier_count = st.tiers.len().min(2);
+            if tier_count == 2 {
+                ui.columns(2, |cols| {
+                    for idx in 0..2 {
+                        render_embedder_tier_tile(&mut cols[idx], st, &st.tiers[idx]);
+                    }
+                });
+            } else {
+                for tier in &st.tiers {
+                    render_embedder_tier_tile(ui, st, tier);
+                    ui.add_space(6.0);
+                }
+            }
+        }
+
+        // 下载进度条
+        let is_downloading = st.download.state.eq_ignore_ascii_case("downloading");
+        if is_downloading || (st.download.state.eq_ignore_ascii_case("error") && st.download.error.is_some()) {
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(palette::with_alpha(tp.surface_1, 215))
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    palette::with_alpha(
+                        if is_downloading { tp.accent_primary } else { tp.semantic_err },
+                        115,
+                    ),
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    if is_downloading {
+                        let pct = st.download.pct.min(100);
+                        let dl_tier = st.download.active_tier.as_deref().unwrap_or("qwen3-0.6b");
+                        let bytes_txt = if st.download.bytes_total > 0 {
+                            format!(
+                                "{} / {}",
+                                format_embedder_bytes(st.download.bytes_downloaded),
+                                format_embedder_bytes(st.download.bytes_total)
+                            )
+                        } else {
+                            format_embedder_bytes(st.download.bytes_downloaded)
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("正在后台下载 {dl_tier}（{bytes_txt}）"))
+                                    .size(type_scale::CAPTION)
+                                    .color(tp.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{pct}%"))
+                                        .size(type_scale::CAPTION)
+                                        .color(tp.accent_primary),
+                                );
+                            });
+                        });
+                        ui.add_space(5.0);
+                        paint_embedder_progress_bar(ui, pct as f32 / 100.0, tp.accent_primary);
+                    } else if let Some(err) = st.download.error.as_deref() {
+                        ui.label(
+                            RichText::new(format!("上次下载未完成：{err}"))
+                                .size(type_scale::CAPTION)
+                                .color(tp.semantic_err),
+                        );
+                    }
+                });
+        }
+
+        // 后台增量建窗状态条
+        let is_building = st.build_job.running;
+        if is_building || st.build_job.written_windows > 0 || st.build_job.last_error.is_some() {
+            ui.add_space(6.0);
+            let job_tier = st
+                .build_job
+                .tier
+                .as_deref()
+                .unwrap_or(st.active_tier.as_str());
+            let job_txt = if is_building {
+                format!(
+                    "后台增量建窗进行中（{job_tier}）· 已处理 {} 词 · 新写 {} 句窗",
+                    st.build_job.processed_words, st.build_job.written_windows
+                )
+            } else {
+                format!(
+                    "最近建窗状态（{job_tier}）· 已处理 {} 词 · 写入 {} 句窗",
+                    st.build_job.processed_words, st.build_job.written_windows
+                )
+            };
+            ui.label(
+                RichText::new(job_txt)
+                    .size(type_scale::MICRO)
+                    .color(if is_building { tp.accent_primary } else { tp.text_secondary }),
+            );
+            if let Some(err) = st.build_job.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+                ui.label(
+                    RichText::new(format!("建窗告警：{err}"))
+                        .size(type_scale::MICRO)
+                        .color(tp.semantic_warn),
+                );
+            }
+        }
+
+        // 操作栏
+        ui.add_space(10.0);
+        let qwen_tier = st.tiers.iter().find(|t| t.tier == "qwen3-0.6b");
+        let qwen_installed = qwen_tier.is_some_and(|t| t.installed);
+        let qwen_size = qwen_tier.map(|t| t.approx_size_mb).filter(|&v| v > 0).unwrap_or(596);
+        let qwen_active = st.active_tier == "qwen3-0.6b";
+        let busy = state.echo_v3.embedder_busy;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.add_enabled_ui(!is_downloading, |ui| {
+                toggle_pill_switch(
+                    ui,
+                    &mut state.echo_v3.embedder_use_mirror,
+                    "国内镜像加速 (hf-mirror)",
+                    tp.accent_primary,
+                );
+            });
+
+            if !qwen_installed {
+                let lbl = if is_downloading {
+                    format!("下载中 {}%...", st.download.pct.min(100))
+                } else if busy {
+                    "启动下载中...".to_string()
+                } else {
+                    format!("一键下载 Qwen3-0.6B (~{qwen_size} MB)")
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    &lbl,
+                    tp.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                    && !is_downloading
+                {
+                    state.echo_v3.embedder_busy = true;
+                    state.echo_v3.embedder_error = None;
+                    state.echo_v3.last_embedder_poll = Instant::now();
+                    api.echo_embedder_install(
+                        "qwen3-0.6b".to_string(),
+                        state.echo_v3.embedder_use_mirror,
+                    );
+                }
+            } else if !qwen_active {
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Check),
+                    if busy { "切换中..." } else { "切换激活 (双库共存零覆盖)" },
+                    tp.semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                {
+                    state.echo_v3.embedder_busy = true;
+                    state.echo_v3.embedder_error = None;
+                    api.echo_embedder_activate("qwen3-0.6b".to_string(), Some(true));
+                }
+            } else {
+                let build_lbl = if is_building {
+                    "后台增量建窗中..."
+                } else if busy {
+                    "请求中..."
+                } else {
+                    "后台增量建窗 (2000 词)"
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    build_lbl,
+                    tp.accent_primary,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                    && !is_building
+                {
+                    state.echo_v3.embedder_busy = true;
+                    state.echo_v3.embedder_error = None;
+                    state.echo_v3.last_embedder_poll = Instant::now();
+                    api.echo_embedder_build_windows("qwen3-0.6b".to_string(), Some(2000));
+                }
+
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::RefreshSync),
+                    "一键切回 bge-small-zh (512d)",
+                    tp.semantic_warn,
+                    false,
+                    elapsed,
+                )
+                .clicked()
+                    && !busy
+                {
+                    state.echo_v3.embedder_busy = true;
+                    state.echo_v3.embedder_error = None;
+                    api.echo_embedder_activate("bge-small-zh".to_string(), Some(false));
+                }
+            }
+        });
+    });
+}
+
+fn render_embedder_tier_tile(
+    ui: &mut Ui,
+    status: &EchoEmbedderStatusResponse,
+    tier: &crate::models::EchoEmbedderTierView,
+) {
+    let tp = active_palette();
+    let is_qwen = tier.tier == "qwen3-0.6b";
+    let is_active = tier.active || status.active_tier == tier.tier;
+    let is_eff = status.effective_search_tier == tier.tier;
+    let is_rec = is_qwen && status.recommended_tier == "qwen3-0.6b";
+    let accent = if is_active {
+        tp.accent_primary
+    } else if is_rec {
+        tp.semantic_ok
+    } else {
+        tp.accent_secondary
+    };
+    let cov = tier.coverage_pct.clamp(0.0, 100.0);
+
+    Frame::NONE
+        .fill(palette::with_alpha(tp.surface_1, 215))
+        .stroke(Stroke::new(
+            if is_active { 1.3_f32 } else { 1.0_f32 },
+            palette::with_alpha(accent, if is_active { 165 } else { 85 }),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            let title = if tier.display_name.is_empty() {
+                tier.tier.as_str()
+            } else {
+                tier.display_name.as_str()
+            };
+            ui.label(bold_text(title, type_scale::CAPTION, tp.text_primary));
+            if !tier.model_id.is_empty() {
+                ui.label(
+                    RichText::new(tier.model_id.as_str())
+                        .monospace()
+                        .size(type_scale::MICRO)
+                        .color(tp.text_muted),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                if tier.bundled {
+                    render_chip_badge(ui, "出厂内置", tp.text_secondary);
+                }
+                if tier.installed {
+                    render_chip_badge(ui, "已安装", tp.semantic_ok);
+                } else {
+                    render_chip_badge(ui, "未安装", tp.text_muted);
+                }
+                if is_active {
+                    render_chip_badge(ui, "当前活跃", tp.accent_primary);
+                }
+                if is_eff {
+                    render_chip_badge(ui, "热检索生效", tp.semantic_info);
+                }
+                if is_rec {
+                    render_chip_badge(ui, "硬件推荐旗舰", tp.semantic_ok);
+                }
+            });
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(format!(
+                    "维度 {}d · 体积约 {} MB · 已建句窗 {}",
+                    tier.dimension, tier.approx_size_mb, tier.window_count
+                ))
+                .size(type_scale::MICRO)
+                .color(tp.text_secondary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("句窗覆盖率")
+                        .size(type_scale::MICRO)
+                        .color(tp.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{cov:.1}%"))
+                            .size(type_scale::MICRO)
+                            .color(tp.text_primary),
+                    );
+                });
+            });
+            ui.add_space(3.0);
+            paint_embedder_progress_bar(
+                ui,
+                (cov / 100.0) as f32,
+                if is_qwen { tp.accent_highlight } else { tp.accent_primary },
+            );
+        });
 }

@@ -11,6 +11,71 @@ const MODEL_REVISION = 'local-bundled-unpinned';
 const TRANSFORMERS_VERSION = 'runtime-package-metadata';
 const DIM = 512;
 const QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：';
+
+export const DEFAULT_EMBEDDER_TIER = 'bge-small-zh';
+export const EMBEDDER_TIER_IDS = Object.freeze(['bge-small-zh', 'qwen3-0.6b']);
+
+export const EMBEDDER_PROFILES = Object.freeze({
+  'bge-small-zh': Object.freeze({
+    tier: 'bge-small-zh',
+    modelId: 'BAAI/bge-small-zh-v1.5',
+    modelRevision: 'local-bundled-unpinned',
+    dirName: 'bge-small-zh',
+    onnxFile: 'onnx/model_quantized.onnx',
+    dimension: 512,
+    dtype: 'q8',
+    pooling: 'mean',
+    normalized: true,
+    queryPrefix: '为这个句子生成表示以用于检索相关文章：',
+    documentPrefix: '',
+    maxInputChars: 1000,
+    truncation: 'slice-code-units-before-tokenization',
+    displayName: '轻量内置 · BGE-small-zh (512d)',
+    approxSizeMb: 24,
+    contextTokens: 512,
+    bundled: true,
+    requiredFiles: Object.freeze(['onnx/model_quantized.onnx', 'tokenizer.json', 'config.json']),
+  }),
+  'qwen3-0.6b': Object.freeze({
+    tier: 'qwen3-0.6b',
+    modelId: 'onnx-community/Qwen3-Embedding-0.6B-ONNX',
+    modelRevision: 'local-ondemand-int8',
+    dirName: 'qwen3-embedding-0.6b',
+    onnxFile: 'onnx/model_int8.onnx',
+    dimension: 1024,
+    dtype: 'int8',
+    pooling: 'last_token',
+    normalized: true,
+    queryPrefix: 'Instruct: Given a query, retrieve relevant passages\nQuery: ',
+    documentPrefix: '',
+    maxInputChars: 1500,
+    truncation: 'slice-code-units-before-tokenization',
+    displayName: '旗舰语义 · Qwen3-Embedding-0.6B (1024d · INT8)',
+    approxSizeMb: 615,
+    contextTokens: 32768,
+    bundled: false,
+    requiredFiles: Object.freeze(['onnx/model_int8.onnx', 'tokenizer.json', 'config.json']),
+    downloadFiles: Object.freeze([
+      Object.freeze({ remotePath: 'config.json', localPath: 'config.json', approxBytes: 4 * 1024, required: true }),
+      Object.freeze({ remotePath: 'tokenizer.json', localPath: 'tokenizer.json', approxBytes: 11 * 1024 * 1024, required: true }),
+      Object.freeze({ remotePath: 'tokenizer_config.json', localPath: 'tokenizer_config.json', approxBytes: 16 * 1024, required: false }),
+      Object.freeze({ remotePath: 'onnx/model_int8.onnx', localPath: 'onnx/model_int8.onnx', approxBytes: 604 * 1024 * 1024, required: true }),
+    ]),
+  }),
+});
+
+export const EMBEDDER_TIERS = EMBEDDER_PROFILES;
+
+export function getEmbedderProfile(tier = DEFAULT_EMBEDDER_TIER) {
+  const key = String(tier || DEFAULT_EMBEDDER_TIER).trim();
+  const profile = EMBEDDER_PROFILES[key];
+  if (!profile) {
+    const err = new Error('不支持的 Embedding 档位：' + key);
+    err.code = 'UNKNOWN_EMBEDDER_TIER';
+    throw err;
+  }
+  return profile;
+}
 // ★★ 2026-11-17（开发者：「向量层，包括向量模型也要嵌入程序，不然用户安装也是没有的」）：
 //   模型随程序走，**不再指向某个开发仓库**。候选顺序（先到先用）：
 //     ① 调用方显式给 modelDir / 环境变量 ECHO_BGE_MODEL_DIR（部署者可覆盖）
@@ -54,22 +119,128 @@ const DEFAULT_MODEL_DIR = pickModelDir();
  */
 export { DEFAULT_MODEL_DIR };
 
-export function buildModelFingerprint({ modelDir, modelBytes, tokenizerBytes, configBytes, transformersVersion = TRANSFORMERS_VERSION }) {
+export function isEmbedderDirReady(dir, tier = DEFAULT_EMBEDDER_TIER) {
+  if (!dir || typeof dir !== 'string') return false;
+  const profile = getEmbedderProfile(tier);
+  const abs = path.resolve(dir);
+  for (const rel of profile.requiredFiles) {
+    try {
+      const st = fs.statSync(path.join(abs, rel));
+      if (!st.isFile() || st.size <= 0) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function resolveEmbedderInstallDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null } = {}) {
+  const profile = getEmbedderProfile(tier);
+  if (modelsRoot && String(modelsRoot).trim()) {
+    return path.resolve(String(modelsRoot).trim(), profile.dirName);
+  }
+  if (dataDir && String(dataDir).trim()) {
+    return path.resolve(String(dataDir).trim(), 'models', 'embedder', profile.dirName);
+  }
+  return path.resolve(path.dirname(DEFAULT_MODEL_DIR), profile.dirName);
+}
+
+export function resolveEmbedderModelDir(tier = DEFAULT_EMBEDDER_TIER, { dataDir = null, modelsRoot = null, modelDir = null } = {}) {
+  const profile = getEmbedderProfile(tier);
+  const candidates = [];
+  const push = (p) => {
+    if (!p || typeof p !== 'string' || !p.trim()) return;
+    const abs = path.resolve(p.trim());
+    if (!candidates.includes(abs)) candidates.push(abs);
+  };
+
+  if (profile.tier === 'bge-small-zh') {
+    push(modelDir);
+    push(process.env.ECHO_BGE_MODEL_DIR);
+    if (modelsRoot) push(path.join(String(modelsRoot), profile.dirName));
+    for (const c of modelDirCandidates()) push(c);
+    if (dataDir) push(path.join(String(dataDir), 'models', 'embedder', profile.dirName));
+    for (const cand of candidates) {
+      if (isEmbedderDirReady(cand, 'bge-small-zh')) return cand;
+    }
+    return DEFAULT_MODEL_DIR;
+  }
+
+  // qwen3-0.6b 按优先级探测：显式 → 环境变量 → modelsRoot → <installRoot>/models → <dataDir>/models/embedder
+  push(modelDir);
+  push(process.env.ECHO_QWEN3_MODEL_DIR);
+  if (modelsRoot) push(path.join(String(modelsRoot), profile.dirName));
+  push(path.join(path.dirname(DEFAULT_MODEL_DIR), profile.dirName));
+  push(path.resolve(HERE, '..', 'models', profile.dirName));
+  push(path.resolve(HERE, '..', '..', 'models', profile.dirName));
+  push(path.resolve(HERE, '..', '..', '..', 'models', profile.dirName));
+  if (dataDir) push(path.join(String(dataDir), 'models', 'embedder', profile.dirName));
+
+  for (const cand of candidates) {
+    if (isEmbedderDirReady(cand, profile.tier)) return cand;
+  }
+  return null;
+}
+
+export function buildEmbedderFingerprint({
+  tier = DEFAULT_EMBEDDER_TIER,
+  modelDir,
+  modelBytes,
+  tokenizerBytes,
+  configBytes,
+  transformersVersion = TRANSFORMERS_VERSION,
+}) {
+  const profile = getEmbedderProfile(tier);
   return Object.freeze({
-    modelId: MODEL_ID,
-    modelRevision: MODEL_REVISION,
+    modelId: profile.modelId,
+    modelRevision: profile.modelRevision,
     transformersVersion,
     modelSha256: sha256(modelBytes),
     tokenizerSha256: sha256(tokenizerBytes),
     configSha256: sha256(configBytes),
-    dimension: DIM,
-    dtype: 'q8',
-    pooling: 'mean',
-    normalized: true,
-    queryPrefix: QUERY_PREFIX,
-    documentPrefix: '',
-    maxInputChars: 1000,
-    truncation: 'slice-code-units-before-tokenization',
+    dimension: profile.dimension,
+    dtype: profile.dtype,
+    pooling: profile.pooling,
+    normalized: profile.normalized,
+    queryPrefix: profile.queryPrefix,
+    documentPrefix: profile.documentPrefix,
+    maxInputChars: profile.maxInputChars,
+    truncation: profile.truncation,
+  });
+}
+
+export function buildVectorSpecFromFingerprint(fp, opts = {}) {
+  const pre = {
+    queryPrefix: fp.queryPrefix,
+    documentPrefix: fp.documentPrefix,
+    maxInputChars: fp.maxInputChars,
+    truncation: fp.truncation,
+  };
+  if (opts && opts.granularity) pre.granularity = opts.granularity;
+  if (opts && Number.isFinite(Number(opts.targetChars))) pre.targetChars = Number(opts.targetChars);
+  if (opts && Number.isFinite(Number(opts.maxChars))) pre.maxChars = Number(opts.maxChars);
+  if (opts && typeof opts.includeInjected === 'boolean') pre.includeInjected = opts.includeInjected;
+  return {
+    modelId: fp.modelId,
+    revision: fp.modelRevision,
+    modelSha256: fp.modelSha256,
+    tokenizerSpec: JSON.stringify({ sha256: fp.tokenizerSha256, configSha256: fp.configSha256 }),
+    preprocessSpec: JSON.stringify(pre),
+    poolingSpec: JSON.stringify({ pooling: fp.pooling, dtype: fp.dtype }),
+    normalize: fp.normalized,
+    dimension: fp.dimension,
+    maxSeqLength: fp.maxInputChars,
+  };
+}
+
+export function buildModelFingerprint({ modelDir, modelBytes, tokenizerBytes, configBytes, transformersVersion = TRANSFORMERS_VERSION }) {
+  return buildEmbedderFingerprint({
+    tier: 'bge-small-zh',
+    modelDir,
+    modelBytes,
+    tokenizerBytes,
+    configBytes,
+    transformersVersion,
   });
 }
 
@@ -242,6 +413,307 @@ export async function createBgeEmbedder(options = {}) {
   //   不报的话，GPU 悄悄回退到 CPU 也会显示一切正常 —— 那是假绿。
   return Object.freeze({
     fingerprint: actual,
+    device: () => deviceNote || wantDevice,
+    embedQueries: (texts) => embed(texts, 'query'),
+    embedDocuments: (texts) => embed(texts, 'document'),
+  });
+}
+
+async function resolveTransformersRuntime({ runtimeModelDir, modelDir, transformersEntry, transformersVersion, pipelineFactory, fileReader }) {
+  const { createRequire } = await import('node:module');
+  const candidatePkgDirs = [];
+  if (runtimeModelDir) candidatePkgDirs.push(path.resolve(runtimeModelDir));
+  if (DEFAULT_MODEL_DIR) candidatePkgDirs.push(path.resolve(DEFAULT_MODEL_DIR));
+  if (modelDir) candidatePkgDirs.push(path.resolve(modelDir));
+
+  let chosenPkgDir = candidatePkgDirs[0] || path.resolve(modelDir || DEFAULT_MODEL_DIR);
+  for (const dir of candidatePkgDirs) {
+    if (fs.existsSync(path.join(dir, 'package.json'))) {
+      chosenPkgDir = dir;
+      break;
+    }
+  }
+  const req = createRequire(path.join(chosenPkgDir, 'package.json'));
+
+  let resolvedVersion = transformersVersion || null;
+  if (pipelineFactory && resolvedVersion) {
+    return { require: req, transformersVersion: resolvedVersion };
+  }
+  let entry = transformersEntry || null;
+  if (!entry) {
+    let lastErr = null;
+    for (const dir of candidatePkgDirs) {
+      try {
+        const tryReq = createRequire(path.join(dir, 'package.json'));
+        entry = tryReq.resolve('@huggingface/transformers');
+        return {
+          require: tryReq,
+          transformersVersion: (() => {
+            if (resolvedVersion) return resolvedVersion;
+            let packageDir = path.dirname(entry);
+            while (path.basename(packageDir) !== 'transformers') {
+              const parent = path.dirname(packageDir);
+              if (parent === packageDir) throw new Error('TRANSFORMERS_PACKAGE_ROOT_NOT_FOUND');
+              packageDir = parent;
+            }
+            return JSON.parse(fileReader(path.join(packageDir, 'package.json')).toString('utf8')).version;
+          })(),
+        };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('TRANSFORMERS_PACKAGE_NOT_FOUND');
+  }
+  if (!resolvedVersion) {
+    let packageDir = path.dirname(entry);
+    while (path.basename(packageDir) !== 'transformers') {
+      const parent = path.dirname(packageDir);
+      if (parent === packageDir) throw new Error('TRANSFORMERS_PACKAGE_ROOT_NOT_FOUND');
+      packageDir = parent;
+    }
+    resolvedVersion = JSON.parse(fileReader(path.join(packageDir, 'package.json')).toString('utf8')).version;
+  }
+  return { require: req, transformersVersion: resolvedVersion };
+}
+
+export function loadOrComputeEmbedderFingerprint({
+  tier = DEFAULT_EMBEDDER_TIER,
+  modelDir,
+  transformersVersion = TRANSFORMERS_VERSION,
+  readModelFile = null,
+  useCache = true,
+}) {
+  const profile = getEmbedderProfile(tier);
+  const absDir = path.resolve(modelDir);
+  const onnxPath = path.join(absDir, profile.onnxFile);
+  const tokenizerPath = path.join(absDir, 'tokenizer.json');
+  const configPath = path.join(absDir, 'config.json');
+
+  const canCache = useCache && !readModelFile;
+  const cacheFile = path.join(absDir, '.embedder-fingerprint-cache.json');
+  let fpInputs = null;
+  if (canCache) {
+    try {
+      fpInputs = [profile.onnxFile, 'tokenizer.json', 'config.json'].map((rel) => {
+        const st = fs.statSync(path.join(absDir, rel));
+        return rel + ':' + st.size + ':' + st.mtimeMs;
+      }).join('|');
+      const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      if (cached && cached.tier === profile.tier && cached.inputs === fpInputs && cached.transformersVersion === transformersVersion && cached.fp) {
+        return Object.freeze(cached.fp);
+      }
+    } catch { /* cache miss */ }
+  }
+
+  const fileReader = readModelFile || ((p) => fs.readFileSync(p));
+  const modelBytes = fileReader(onnxPath);
+  const tokenizerBytes = fileReader(tokenizerPath);
+  const configBytes = fileReader(configPath);
+  const fp = buildEmbedderFingerprint({
+    tier: profile.tier,
+    modelDir: absDir,
+    modelBytes,
+    tokenizerBytes,
+    configBytes,
+    transformersVersion,
+  });
+
+  if (canCache && fpInputs) {
+    try {
+      fs.writeFileSync(cacheFile, JSON.stringify({ tier: profile.tier, inputs: fpInputs, transformersVersion, fp }), 'utf8');
+    } catch { /* cache write is best-effort */ }
+  }
+  return fp;
+}
+
+/**
+ * 统一多底座本地 Embedding 工厂：
+ *   - tier = 'bge-small-zh'：委托现有 BGE-small-zh (512d) 实现，100% 兼容；
+ *   - tier = 'qwen3-0.6b'：复用 bge-small-zh 下的 @huggingface/transformers，零重复装 node_modules，
+ *     以 INT8 + last_token pooling + L2 normalize 输出 1024 维向量，Windows DirectML GPU 优先自动回落 CPU。
+ */
+export async function createEchoEmbedder(options = {}) {
+  const profile = getEmbedderProfile(options.tier || DEFAULT_EMBEDDER_TIER);
+  const runtimePlatform = String(options.platform || process.platform);
+  const runtimeArch = String(options.arch || process.arch);
+
+  if (profile.tier === 'bge-small-zh') {
+    const resolvedDir = path.resolve(
+      options.modelDir || resolveEmbedderModelDir('bge-small-zh', { dataDir: options.dataDir, modelsRoot: options.modelsRoot }) || DEFAULT_MODEL_DIR,
+    );
+    let expectedFp = options.expectedModelFingerprint || null;
+    if (!expectedFp) {
+      const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
+      const rt = await resolveTransformersRuntime({
+        runtimeModelDir: options.runtimeModelDir || resolvedDir,
+        modelDir: resolvedDir,
+        transformersEntry: options.transformersEntry,
+        transformersVersion: options.transformersVersion,
+        pipelineFactory: options.pipelineFactory,
+        fileReader,
+      });
+      expectedFp = loadOrComputeEmbedderFingerprint({
+        tier: 'bge-small-zh',
+        modelDir: resolvedDir,
+        transformersVersion: rt.transformersVersion,
+        readModelFile: options.readModelFile || null,
+        useCache: options.useFingerprintCache !== false,
+      });
+    }
+    const bge = await createBgeEmbedder({
+      ...options,
+      modelDir: resolvedDir,
+      expectedModelFingerprint: expectedFp,
+    });
+    const modelSpec = buildVectorSpecFromFingerprint(bge.fingerprint);
+    return Object.freeze({
+      tier: 'bge-small-zh',
+      dimension: profile.dimension,
+      fingerprint: bge.fingerprint,
+      modelSpec,
+      device: bge.device,
+      embedQueries: bge.embedQueries,
+      embedDocuments: bge.embedDocuments,
+    });
+  }
+
+  // qwen3-0.6b (1024d · INT8 · last_token)
+  const resolvedDir = options.modelDir
+    ? path.resolve(options.modelDir)
+    : resolveEmbedderModelDir(profile.tier, { dataDir: options.dataDir, modelsRoot: options.modelsRoot });
+  if (!resolvedDir || !isEmbedderDirReady(resolvedDir, profile.tier)) {
+    const err = new Error('旗舰向量底座尚未安装：' + profile.modelId);
+    err.code = 'MODEL_NOT_INSTALLED';
+    err.tier = profile.tier;
+    throw err;
+  }
+
+  const fileReader = options.readModelFile || ((p) => fs.readFileSync(p));
+  const runtimeDir = path.resolve(options.runtimeModelDir || DEFAULT_MODEL_DIR);
+  const rt = await resolveTransformersRuntime({
+    runtimeModelDir: runtimeDir,
+    modelDir: resolvedDir,
+    transformersEntry: options.transformersEntry,
+    transformersVersion: options.transformersVersion,
+    pipelineFactory: options.pipelineFactory,
+    fileReader,
+  });
+
+  const actual = loadOrComputeEmbedderFingerprint({
+    tier: profile.tier,
+    modelDir: resolvedDir,
+    transformersVersion: rt.transformersVersion,
+    readModelFile: options.readModelFile || null,
+    useCache: options.useFingerprintCache !== false,
+  });
+  if (options.expectedModelFingerprint) {
+    assertFingerprint(actual, options.expectedModelFingerprint);
+  }
+
+  const defaultDevice = runtimePlatform === 'win32' ? 'dml' : 'cpu';
+  const wantDevice = options.device || process.env.ECHO_EMBED_DEVICE || defaultDevice;
+  let deviceNote = '';
+
+  const makePipeline = options.pipelineFactory || (async () => {
+    let transformersMod;
+    try {
+      transformersMod = rt.require('@huggingface/transformers');
+    } catch (err) {
+      throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+    }
+    const { pipeline, env } = transformersMod;
+    env.allowRemoteModels = false;
+    env.allowLocalModels = true;
+    env.localModelPath = path.dirname(resolvedDir);
+    env.useBrowserCache = false;
+    const modelName = path.basename(resolvedDir);
+    const build = (dev) => pipeline('feature-extraction', modelName, {
+      dtype: profile.dtype,
+      device: dev,
+      local_files_only: true,
+    });
+    if (wantDevice === 'cpu') {
+      deviceNote = runtimePlatform === 'win32' ? 'cpu(显式指定)' : 'cpu(' + runtimePlatform + '/' + runtimeArch + ')';
+      try {
+        return await build('cpu');
+      } catch (err) {
+        throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+      }
+    }
+    try {
+      const pipe = await build(wantDevice);
+      deviceNote = wantDevice;
+      return pipe;
+    } catch (err) {
+      const classified = classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+      if (classified !== err && classified.code === 'MODEL_PLATFORM_UNSUPPORTED') throw classified;
+      deviceNote = 'cpu(回退：' + wantDevice + ' 起不来 —— ' + String((err && err.message) || err).slice(0, 120) + ')';
+      try {
+        return await build('cpu');
+      } catch (cpuErr) {
+        throw classifyOnnxLoadError(cpuErr, { platform: runtimePlatform, arch: runtimeArch });
+      }
+    }
+  });
+
+  let pipe;
+  try {
+    pipe = await makePipeline({
+      tier: profile.tier,
+      modelDir: resolvedDir,
+      runtimeModelDir: runtimeDir,
+      dtype: profile.dtype,
+      pooling: profile.pooling,
+      dimension: profile.dimension,
+      fingerprint: actual,
+    });
+  } catch (err) {
+    throw classifyOnnxLoadError(err, { platform: runtimePlatform, arch: runtimeArch });
+  }
+
+  const dimExpected = profile.dimension;
+  async function embed(texts, kind) {
+    if (!Array.isArray(texts) || texts.length === 0 || texts.some((x) => typeof x !== 'string' || !x.trim())) {
+      throw new TypeError('texts must be a non-empty array of non-blank strings');
+    }
+    if (kind !== 'query' && kind !== 'document') {
+      throw new TypeError("kind must be 'query' or 'document'");
+    }
+    const prepared = texts.map((text) => {
+      const cut = text.length > actual.maxInputChars ? text.slice(0, actual.maxInputChars) : text;
+      return kind === 'query' ? profile.queryPrefix + cut : cut;
+    });
+    const out = await pipe(prepared, { pooling: profile.pooling, normalize: true });
+    const dim = out.dims[out.dims.length - 1];
+    if (dim !== dimExpected || out.data.length !== texts.length * dimExpected) {
+      throw new Error('EMBED_DIMENSION_MISMATCH');
+    }
+    const vectors = [];
+    for (let i = 0; i < texts.length; i += 1) {
+      const vector = Float32Array.from(out.data.slice(i * dimExpected, (i + 1) * dimExpected));
+      let normSq = 0;
+      for (const v of vector) {
+        if (!Number.isFinite(v)) throw new Error('EMBED_NONFINITE');
+        normSq += v * v;
+      }
+      if (Math.abs(Math.sqrt(normSq) - 1) > 0.02) throw new Error('EMBED_NOT_NORMALIZED');
+      vectors.push(vector);
+    }
+    return vectors.map((vector, i) => ({
+      vector,
+      kind,
+      modelFingerprint: actual,
+      inputSha256: sha256(Buffer.from(prepared[i], 'utf8')),
+    }));
+  }
+
+  const modelSpec = buildVectorSpecFromFingerprint(actual);
+  return Object.freeze({
+    tier: profile.tier,
+    dimension: profile.dimension,
+    fingerprint: actual,
+    modelSpec,
     device: () => deviceNote || wantDevice,
     embedQueries: (texts) => embed(texts, 'query'),
     embedDocuments: (texts) => embed(texts, 'document'),

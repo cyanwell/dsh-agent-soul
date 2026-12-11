@@ -98,6 +98,7 @@ import { createLedgerService, SYSTEM_SEED_SESSION_ID } from './organs/ledger-ser
 import { isJsonlRetired } from './db/ledger-migration.mjs';
 import { createEchoGraphHmmTracker } from './db/echo-graph-hmm.mjs';
 import { createEchoMemoryKernel } from './memory/echo-kernel.mjs';
+import { createEchoEmbedderManager } from './memory/echo-embedder-manager.mjs';
 import { bootstrapDataRoot } from './portable.mjs';
 // ★ 2026-11-10 E/F 切片：定点清理（只能走宿主 pruner）· 回声哨兵（真只读探测）
 import { createTargetedCleanup } from './organs/cleanup.mjs';
@@ -1129,6 +1130,12 @@ function warmWindowMatrix() {
   }, 12000).unref();
 }
 warmWindowMatrix();
+const echoEmbedderManager = createEchoEmbedderManager({
+  dataDir: config.dataDir,
+  modelsRoot: (config.memory && config.memory.modelsRoot) || null,
+  resolveDbPath: () => echoLiveCfg.dbPath || indexDbPath(config),
+});
+globalThis.__echoEmbedderManager = echoEmbedderManager;
 const echoLive = createEchoLive({
     // 让器官在跑子进程期间把阶段名切成 echo-live —— 否则那一段阻塞会被记成 running。
     setPhase: (name) => { try { if (loopProbe && loopProbe.setPhase) loopProbe.setPhase(name); } catch { /* ignore */ } },
@@ -1145,6 +1152,8 @@ const echoLive = createEchoLive({
   // 2026-11-27: second vector layer (sentence windows). Runs after the long-text
   // vector stage so the sharper "which sentence said it" layer never lags behind.
   windowVectorizeScriptPath: path.join(ROOT, 'tools', 'echo-window-vectorize.mjs'),
+  embedderManager: echoEmbedderManager,
+  modelsRoot: (config.memory && config.memory.modelsRoot) || null,
   intervalSec: echoLiveCfg.intervalSec,
   // ★ 2026-12-02：图记忆库。与主库同目录、独立文件 ——
   //   实测在主库（12 GB 活库，两个常驻写者）上批量写图会一直 database is locked。
@@ -1476,13 +1485,14 @@ const hmmDispatcher = createHmmActiveDispatcher({
 });
 globalThis.__hmmActiveDispatcher = hmmDispatcher;
 loop.__hmmDispatcher = hmmDispatcher;
-try { setMcpToolDeps({ hmmDispatcher }); } catch { /* ignore */ }
+try { setMcpToolDeps({ hmmDispatcher, embedderManager: echoEmbedderManager }); } catch { /* ignore */ }
 
 // ★ v3.0：统一 ECHO 神经记忆总线（L0 脊髓反射 + L1 四路 RRF/CRAG + L2 ONNX 精排 + 微观适应度闭环 + Darwin-ECHO）
 const echoKernel = createEchoMemoryKernel({
   dataDir: config.dataDir,
   config,
   resolveMetaPath: () => metaDbFile,
+  embedderManager: echoEmbedderManager,
 });
 globalThis.__echoKernel = echoKernel;
 loop.__echoKernel = echoKernel;
@@ -2510,6 +2520,7 @@ async function shutdown(reason, opts = {}) {
   // ★ ECHO 增量：先把子进程杀掉，再往下走。它的游标在库里、不在内存里，
   //   所以被杀最多丢一轮，下一轮从上一代已提交的位置继续，**不会重读全量**。
   try { echoLive.stop('shutdown'); } catch {}
+  try { echoEmbedderManager.close(); } catch {}
   try { disposeEchoAuthorityWorkers(); } catch {}
   try { if (ledgerService && typeof ledgerService.close === 'function') ledgerService.close(); } catch {}
   try { if (leadMetaStore) leadMetaStore.close(); } catch {}

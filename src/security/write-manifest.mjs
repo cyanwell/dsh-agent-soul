@@ -424,6 +424,10 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/v31/hygiene/restore': '可逆恢复 echo_hygiene_quarantine 旁路表隔离条目（更新 restored_at）',
   'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（零触碰 MO_APPEND_ONLY）',
   'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图（echo-blindspots.json）指定主题标记为已解盲',
+  // ★ v3.1.1：ECHO 多底座 Embedding 升级体系（受控下载、底座激活与后台句窗向量构建写面）
+  'POST /api/echo/embedder/install': '从白名单镜像站按需流式下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）至本地模型目录',
+  'POST /api/echo/embedder/activate': '原子写入 <dataDir>/echo-embedder.json 切换活跃向量底座（并可选启动后台句窗构建）',
+  'POST /api/echo/embedder/build-windows': '在后台非阻塞启动指定向量底座的句窗向量增量构建任务（绝不覆盖旧模型向量）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -566,6 +570,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/themes', '/api/themes', '/api/themes/store', '/api/github/status', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
   // ★ v3.1：ECHO v3.1 卫生治理总览、条件负路由清单与元认知盲区地图只读视图
   '/api/echo/v31/overview', '/api/echo/v31/conditions', '/api/echo/v31/blindspots',
+  // ★ v3.1.1：ECHO 多底座 Embedding 硬件推荐、安装状态、句窗覆盖率与后台进度只读视图
+  '/api/echo/embedder/status',
 ];
 
 /**

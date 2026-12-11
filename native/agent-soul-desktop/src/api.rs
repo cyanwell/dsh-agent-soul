@@ -35,6 +35,7 @@ use crate::models::{
     ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse,
     EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
     EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
+    EchoEmbedderActionResponse, EchoEmbedderStatusResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -315,6 +316,20 @@ pub enum ApiEvent {
     EchoV31ResolveBlindspot {
         topic: String,
         result: Result<EchoV31ResolveBlindspotResponse, String>,
+    },
+    EchoEmbedderStatus(Result<EchoEmbedderStatusResponse, String>),
+    EchoEmbedderInstall {
+        tier: String,
+        use_mirror: bool,
+        result: Result<EchoEmbedderActionResponse, String>,
+    },
+    EchoEmbedderActivate {
+        tier: String,
+        result: Result<EchoEmbedderActionResponse, String>,
+    },
+    EchoEmbedderBuildWindows {
+        tier: String,
+        result: Result<EchoEmbedderActionResponse, String>,
     },
 }
 
@@ -5435,6 +5450,105 @@ impl ApiHub {
         });
     }
 
+    // ── 16c. v3.1.1 高配可选向量底座升级 (/api/echo/embedder/*) ──
+
+    /// 拉取当前向量底座双档状态、覆盖率、下载进度与后台建窗任务（`GET /api/echo/embedder/status`）。
+    pub fn fetch_echo_embedder_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<EchoEmbedderStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/embedder/status",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderStatus(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发高配向量底座按需下载安装（`POST /api/echo/embedder/install`）。
+    pub fn echo_embedder_install(&self, tier: String, use_mirror: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "tier": tier,
+                "useMirror": use_mirror,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/install",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderInstall {
+                tier,
+                use_mirror,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 切换活跃向量底座（双 `model_key` 零覆盖共存，`POST /api/echo/embedder/activate`）。
+    pub fn echo_embedder_activate(&self, tier: String, start_build: Option<bool>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("tier".to_string(), json!(tier));
+            if let Some(sb) = start_build {
+                obj.insert("startBuild".to_string(), json!(sb));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/activate",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderActivate { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发指定向量底座的后台增量建窗（`POST /api/echo/embedder/build-windows`）。
+    pub fn echo_embedder_build_windows(&self, tier: String, max_words: Option<u64>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("tier".to_string(), json!(tier));
+            if let Some(mw) = max_words {
+                obj.insert("maxWords".to_string(), json!(mw));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/build-windows",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderBuildWindows { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
     // ── 15. P1 硬件感知记忆精排推荐与按需安装 (/api/echo/reranker/*) ──
 
     /// 拉取本机硬件画像、精排三档推荐、已安装态与下载进度（`GET /api/echo/reranker/status`）。
@@ -7133,6 +7247,120 @@ mod v160_api_tests {
                 assert_eq!(tier, "v2-m3");
                 assert!(r.ok && r.removed);
                 assert_eq!(r.installed_tiers.unwrap_or_default().len(), 0);
+            }
+            other => panic!("unexpected event #4: {other:?}"),
+        }
+
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_echo_embedder_four_routes_end_to_end() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = read_http_request_blocking(&mut sock);
+                let (status_line, body) = if req.starts_with("GET /api/echo/embedder/status ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"activeTier":"bge-small-zh","effectiveSearchTier":"bge-small-zh","recommendedTier":"qwen3-0.6b","hardware":{"gpuName":"NVIDIA RTX","hasDiscreteGpu":true,"totalRamGb":24.0},"tiers":[{"tier":"bge-small-zh","modelId":"BAAI/bge-small-zh-v1.5","displayName":"出厂轻量 · bge-small-zh (512d)","dimension":512,"approxSizeMb":24,"installed":true,"active":true,"bundled":true,"windowCount":477949,"coveragePct":100},{"tier":"qwen3-0.6b","modelId":"onnx-community/Qwen3-Embedding-0.6B-ONNX","displayName":"高配旗舰 · Qwen3-Embedding-0.6B (1024d)","dimension":1024,"approxSizeMb":596,"installed":false,"active":false,"bundled":false,"windowCount":0,"coveragePct":0}],"download":{"state":"idle","activeTier":null,"pct":0,"bytesDownloaded":0,"bytesTotal":0,"error":null},"buildJob":{"running":false,"tier":null,"processedWords":0,"writtenWindows":0,"lastError":null}}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/install ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"useMirror\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 202 Accepted",
+                        r#"{"ok":true,"tier":"qwen3-0.6b","download":{"state":"downloading","activeTier":"qwen3-0.6b","pct":15,"bytesDownloaded":93000000,"bytesTotal":624000000,"error":null}}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/activate ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"startBuild\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"activeTier":"qwen3-0.6b","effectiveSearchTier":"bge-small-zh","buildStarted":true}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/build-windows ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"maxWords\":2000"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"started":true,"tier":"qwen3-0.6b","message":"已启动后台增量建窗 (2000 词)"}"#,
+                    )
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"ok":false,"error":"unexpected route"}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
+                sock.flush().unwrap();
+                let _ = sock.shutdown(Shutdown::Both);
+            }
+        });
+
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-emb".into())).unwrap();
+        let wait_ev = || -> ApiEvent {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(ev) = client.try_recv() {
+                    return ev;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            panic!("timed out waiting for ApiEvent");
+        };
+
+        client.fetch_echo_embedder_status();
+        match wait_ev() {
+            ApiEvent::EchoEmbedderStatus(Ok(st)) => {
+                assert!(st.ok);
+                assert_eq!(st.recommended_tier, "qwen3-0.6b");
+                assert_eq!(st.tiers.len(), 2);
+            }
+            other => panic!("unexpected event #1: {other:?}"),
+        }
+
+        client.echo_embedder_install("qwen3-0.6b".into(), true);
+        match wait_ev() {
+            ApiEvent::EchoEmbedderInstall {
+                tier,
+                use_mirror,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(use_mirror && r.ok);
+                assert_eq!(r.download.as_ref().unwrap().pct, 15);
+            }
+            other => panic!("unexpected event #2: {other:?}"),
+        }
+
+        client.echo_embedder_activate("qwen3-0.6b".into(), Some(true));
+        match wait_ev() {
+            ApiEvent::EchoEmbedderActivate {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(r.ok && r.build_started);
+                assert_eq!(r.effective_search_tier.as_deref(), Some("bge-small-zh"));
+            }
+            other => panic!("unexpected event #3: {other:?}"),
+        }
+
+        client.echo_embedder_build_windows("qwen3-0.6b".into(), Some(2000));
+        match wait_ev() {
+            ApiEvent::EchoEmbedderBuildWindows {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(r.ok && r.started);
             }
             other => panic!("unexpected event #4: {other:?}"),
         }

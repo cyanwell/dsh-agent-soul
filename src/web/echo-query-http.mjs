@@ -55,6 +55,7 @@ import {
   setLedgerCondition,
 } from '../memory/echo-conditions.mjs';
 import { createBlindspotStore } from '../memory/echo-blindspot.mjs';
+import { getDefaultEmbedderManager } from '../memory/echo-embedder-manager.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -126,6 +127,7 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/v31/overview',
   '/api/echo/v31/conditions',
   '/api/echo/v31/blindspots',
+  '/api/echo/embedder/status',
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
@@ -144,6 +146,9 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/v31/hygiene/restore': '一键可逆恢复 echo_hygiene_quarantine 已隔离条目（按 ptrs 或全量）',
   'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（notApplicableWhen / applicableWhen）',
   'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图中的指定主题标记为已解盲（resolved）',
+  'POST /api/echo/embedder/install': '从白名单源按需下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）',
+  'POST /api/echo/embedder/activate': '激活指定向量底座偏好并按需启动后台句窗构建（绝不覆盖旧模型向量）',
+  'POST /api/echo/embedder/build-windows': '后台非阻塞启动指定向量底座的增量句窗构建任务',
 });
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
@@ -1910,6 +1915,168 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       : getFallbackBlindspotStore(deps, metaDbPath).resolveBlindspot(topic);
     sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
     return true;
+  }
+
+  // ── 14. ECHO v3.1.1 多底座 Embedding 升级体系路由 ─────────────────────────
+  const resolveEmbedderManager = () => {
+    if (deps && deps.embedderManager) return deps.embedderManager;
+    if (echoKernel && echoKernel.embedderManager) return echoKernel.embedderManager;
+    if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
+    const resolvedDataDir = (deps && deps.dataDir)
+      || (deps && deps.config && deps.config.dataDir)
+      || (metaDbPath ? path.dirname(metaDbPath) : '.');
+    const resolvedModelsRoot = (deps && deps.modelsRoot)
+      || (deps && deps.config && deps.config.memory && deps.config.memory.modelsRoot)
+      || null;
+    return getDefaultEmbedderManager(resolvedDataDir, {
+      modelsRoot: resolvedModelsRoot,
+      resolveDbPath: () => metaDbPath,
+    });
+  };
+
+  if (p === '/api/echo/embedder/status') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const mgr = resolveEmbedderManager();
+    const forceRefreshHardware = parseBoolParam(url.searchParams.get('refreshHardware'));
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const status = await mgr.getStatus({
+        db: opened.store ? opened.store.db : null,
+        dbPath: metaDbPath,
+        forceRefreshHardware,
+      });
+      sendJson(res, 200, Object.assign({}, status, { ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'EMBEDDER_STATUS_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 }, isHead);
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/embedder/install') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止下载安装向量底座模型',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const tier = String(body.tier || 'qwen3-0.6b').trim();
+    const useMirror = body.useMirror !== false;
+    const force = body.force === true;
+    const mgr = resolveEmbedderManager();
+    try {
+      const out = mgr.startInstall({ tier, useMirror, force });
+      sendJson(res, 200, Object.assign({}, out, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_INSTALL_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    }
+  }
+
+  if (p === '/api/echo/embedder/activate') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止切换活跃向量底座',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const tier = String(body.tier || '').trim();
+    if (!tier) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 tier (bge-small-zh | qwen3-0.6b)', ms: Date.now() - t0 });
+      return true;
+    }
+    const startBuild = body.startBuild === true;
+    const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
+    const newestFirst = body.newestFirst !== false;
+    const mgr = resolveEmbedderManager();
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const out = mgr.activateTier({
+        tier,
+        startBuild,
+        db: opened.store ? opened.store.db : null,
+        dbPath: metaDbPath,
+        maxWords,
+        newestFirst,
+      });
+      const statusCode = out && out.ok
+        ? 200
+        : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : 400);
+      sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_ACTIVATE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/embedder/build-windows') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止启动句窗向量构建任务',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const tier = body.tier ? String(body.tier).trim() : null;
+    const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
+    const newestFirst = body.newestFirst !== false;
+    const mgr = resolveEmbedderManager();
+    try {
+      const out = mgr.startWindowBuild({
+        tier,
+        dbPath: metaDbPath,
+        maxWords,
+        newestFirst,
+      });
+      const statusCode = out && out.ok
+        ? 200
+        : (out && out.code === 'MODEL_NOT_INSTALLED'
+          ? 409
+          : (out && out.code === 'ECHO_INDEX_MISSING' ? 503 : 400));
+      sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, started: false, code: (e && e.code) || 'EMBEDDER_BUILD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    }
   }
 
   return false;

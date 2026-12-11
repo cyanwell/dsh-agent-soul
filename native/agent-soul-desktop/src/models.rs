@@ -9155,6 +9155,128 @@ impl EchoV31ResolveBlindspotResponse {
     }
 }
 
+// ── 14. v3.1.1 高配可选向量底座升级 (/api/echo/embedder/*) ──────────────────
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderHardwareView {
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub has_discrete_gpu: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_ram_gb: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderTierView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub model_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dimension: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub approx_size_mb: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub installed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bundled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub coverage_pct: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderDownloadState {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub active_tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pct: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bytes_downloaded: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bytes_total: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderBuildJob {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running: bool,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub processed_words: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub written_windows: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub effective_search_tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended_tier: String,
+    #[serde(default)]
+    pub hardware: Option<EchoEmbedderHardwareView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tiers: Vec<EchoEmbedderTierView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub download: EchoEmbedderDownloadState,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub build_job: EchoEmbedderBuildJob,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub active_tier: Option<String>,
+    #[serde(default)]
+    pub effective_search_tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub build_started: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub started: bool,
+    #[serde(default)]
+    pub download: Option<EchoEmbedderDownloadState>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;
@@ -10536,5 +10658,94 @@ mod v200_model_tests {
             serde_json::from_str(r#"{"ok":true,"resolved":{"topic":"量子芯片参数","status":"resolved"}}"#)
                 .unwrap();
         assert!(res_obj.ok && res_obj.is_resolved());
+    }
+
+    #[test]
+    fn test_echo_embedder_models_contract_and_null_compat() {
+        let full_status = r#"{
+            "ok": true,
+            "activeTier": "bge-small-zh",
+            "effectiveSearchTier": "bge-small-zh",
+            "recommendedTier": "qwen3-0.6b",
+            "hardware": { "gpuName": "NVIDIA RTX", "hasDiscreteGpu": true, "totalRamGb": 24.0 },
+            "tiers": [
+                {
+                    "tier": "bge-small-zh",
+                    "modelId": "BAAI/bge-small-zh-v1.5",
+                    "displayName": "出厂轻量 · bge-small-zh (512d)",
+                    "dimension": 512,
+                    "approxSizeMb": 24,
+                    "installed": true,
+                    "active": true,
+                    "bundled": true,
+                    "windowCount": 477949,
+                    "coveragePct": 100
+                },
+                {
+                    "tier": "qwen3-0.6b",
+                    "modelId": "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+                    "displayName": "高配旗舰 · Qwen3-Embedding-0.6B (1024d)",
+                    "dimension": 1024,
+                    "approxSizeMb": 596,
+                    "installed": false,
+                    "active": false,
+                    "bundled": false,
+                    "windowCount": 0,
+                    "coveragePct": 0
+                }
+            ],
+            "download": { "state": "idle", "activeTier": null, "pct": 0, "bytesDownloaded": 0, "bytesTotal": 0, "error": null },
+            "buildJob": { "running": false, "tier": null, "processedWords": 0, "writtenWindows": 0, "lastError": null }
+        }"#;
+        let st: EchoEmbedderStatusResponse = serde_json::from_str(full_status).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.active_tier, "bge-small-zh");
+        assert_eq!(st.effective_search_tier, "bge-small-zh");
+        assert_eq!(st.recommended_tier, "qwen3-0.6b");
+        assert!(st.hardware.as_ref().unwrap().has_discrete_gpu);
+        assert!((st.hardware.as_ref().unwrap().total_ram_gb - 24.0).abs() < 1e-6);
+        assert_eq!(st.tiers.len(), 2);
+        assert_eq!(st.tiers[0].dimension, 512);
+        assert_eq!(st.tiers[0].window_count, 477949);
+        assert_eq!(st.tiers[1].dimension, 1024);
+        assert_eq!(st.tiers[1].approx_size_mb, 596);
+        assert_eq!(st.download.state, "idle");
+        assert!(!st.build_job.running);
+
+        // 旧 Core 缺失字段 + 全 null 压力测试
+        let empty: EchoEmbedderStatusResponse = serde_json::from_str("{}").unwrap();
+        assert!(!empty.ok);
+        assert!(empty.tiers.is_empty());
+
+        let nulls: EchoEmbedderStatusResponse = serde_json::from_str(
+            r#"{"ok":null,"activeTier":null,"effectiveSearchTier":null,"recommendedTier":null,"hardware":null,"tiers":null,"download":null,"buildJob":null}"#,
+        )
+        .unwrap();
+        assert!(!nulls.ok);
+        assert!(nulls.tiers.is_empty());
+        assert_eq!(nulls.download.pct, 0);
+        assert!(!nulls.build_job.running);
+
+        // install / activate / build-windows 动作回执
+        let inst: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"tier":"qwen3-0.6b","download":{"state":"downloading","activeTier":"qwen3-0.6b","pct":12,"bytesDownloaded":71303168,"bytesTotal":624951296,"error":null}}"#,
+        )
+        .unwrap();
+        assert!(inst.ok && inst.tier.as_deref() == Some("qwen3-0.6b"));
+        assert_eq!(inst.download.as_ref().unwrap().pct, 12);
+
+        let act: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"activeTier":"qwen3-0.6b","effectiveSearchTier":"bge-small-zh","buildStarted":true}"#,
+        )
+        .unwrap();
+        assert!(act.ok && act.build_started);
+        assert_eq!(act.active_tier.as_deref(), Some("qwen3-0.6b"));
+        assert_eq!(act.effective_search_tier.as_deref(), Some("bge-small-zh"));
+
+        let bld: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"started":true,"tier":"qwen3-0.6b","message":"已启动后台增量建窗"}"#,
+        )
+        .unwrap();
+        assert!(bld.ok && bld.started && bld.message.as_deref() == Some("已启动后台增量建窗"));
     }
 }

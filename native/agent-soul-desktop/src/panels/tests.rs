@@ -988,3 +988,84 @@ fn test_07_echo_v31_observatory_contract_and_render() {
     }
     set_active_theme(ThemeId::AstralLiquidGlass);
 }
+
+#[test]
+fn test_08_echo_embedder_upgrade_contract_and_dual_theme_render() {
+    use super::echo_v3_observatory::{render_echo_v3_observatory_subtab, ECHO_V31_UI_LABELS};
+    use crate::models::EchoEmbedderStatusResponse;
+
+    // 1. 零豆腐块：校验全部 Embedder + v3.1 静态标签
+    for label in ECHO_V31_UI_LABELS {
+        assert!(
+            check_text_no_tofu_symbols(label),
+            "ECHO v3.1 / Embedder 标签检出易乱码符号: {label}"
+        );
+    }
+
+    // 2. 构造三组典型运行态：未安装推荐态、后台下载中、激活后后台增量建窗态
+    let idle_rec: EchoEmbedderStatusResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "activeTier": "bge-small-zh",
+            "effectiveSearchTier": "bge-small-zh",
+            "recommendedTier": "qwen3-0.6b",
+            "hardware": { "gpuName": "NVIDIA RTX", "hasDiscreteGpu": true, "totalRamGb": 24.0 },
+            "tiers": [
+                { "tier": "bge-small-zh", "modelId": "BAAI/bge-small-zh-v1.5", "displayName": "出厂轻量 · bge-small-zh (512d)", "dimension": 512, "approxSizeMb": 24, "installed": true, "active": true, "bundled": true, "windowCount": 477949, "coveragePct": 100 },
+                { "tier": "qwen3-0.6b", "modelId": "onnx-community/Qwen3-Embedding-0.6B-ONNX", "displayName": "高配旗舰 · Qwen3-Embedding-0.6B (1024d)", "dimension": 1024, "approxSizeMb": 596, "installed": false, "active": false, "bundled": false, "windowCount": 0, "coveragePct": 0 }
+            ],
+            "download": { "state": "idle", "activeTier": null, "pct": 0, "bytesDownloaded": 0, "bytesTotal": 0, "error": null },
+            "buildJob": { "running": false, "tier": null, "processedWords": 0, "writtenWindows": 0, "lastError": null }
+        }"#,
+    )
+    .unwrap();
+
+    let mut downloading = idle_rec.clone();
+    downloading.download.state = "downloading".to_string();
+    downloading.download.active_tier = Some("qwen3-0.6b".to_string());
+    downloading.download.pct = 48;
+    downloading.download.bytes_downloaded = 290 * 1024 * 1024;
+    downloading.download.bytes_total = 596 * 1024 * 1024;
+
+    let mut building = idle_rec.clone();
+    building.active_tier = "qwen3-0.6b".to_string();
+    building.effective_search_tier = "bge-small-zh".to_string();
+    building.tiers[0].active = false;
+    building.tiers[1].installed = true;
+    building.tiers[1].active = true;
+    building.tiers[1].window_count = 3200;
+    building.tiers[1].coverage_pct = 24.5;
+    building.build_job.running = true;
+    building.build_job.tier = Some("qwen3-0.6b".to_string());
+    building.build_job.processed_words = 1200;
+    building.build_job.written_windows = 3200;
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
+
+    for status in [idle_rec, downloading, building] {
+        let mut state = PanelsState::default();
+        state.echo_v3.loaded = true;
+        state.echo_v3.embedder_status = Some(status);
+        let expect_active = state.echo_v3.is_embedder_job_active();
+        if expect_active {
+            state.echo_v3.last_embedder_poll =
+                std::time::Instant::now() - std::time::Duration::from_secs(3);
+            assert!(state.echo_v3.should_poll_embedder_status());
+            assert!(!state.echo_v3.should_poll_embedder_status());
+        } else {
+            assert!(!state.echo_v3.should_poll_embedder_status());
+        }
+        for theme in [ThemeId::AstralLiquidGlass, ThemeId::HorizonPorcelain] {
+            set_active_theme(theme);
+            let out = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_echo_v3_observatory_subtab(ui, &api, &mut state, 1.2);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+    }
+    set_active_theme(ThemeId::AstralLiquidGlass);
+}

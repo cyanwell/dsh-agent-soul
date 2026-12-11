@@ -34,6 +34,8 @@ import {
   completeIngestReceipt,
   recoverPendingIngestReceipts,
 } from '../db/ingest.mjs';
+import { readEmbedderPreference } from '../memory/echo-embedder-manager.mjs';
+import { resolveEmbedderModelDir } from '../../tools/echo-embed.mjs';
 
 const SQLITE_HEADER_PREFIX = 'SQLite format 3\0';
 const DEFAULT_EMPTY_BACKOFF_SEC = Object.freeze([120, 300, 900, 1800]); // 2m → 5m → 15m → 30m
@@ -154,6 +156,8 @@ export function createEchoLive(o) {
   const scriptPath = String(opts.scriptPath || '');
   const vectorizeScriptPath = String(opts.vectorizeScriptPath || '');
   const windowVectorizeScriptPath = String(opts.windowVectorizeScriptPath || '');
+  const embedderManager = opts.embedderManager || null;
+  const modelsRoot = opts.modelsRoot ? String(opts.modelsRoot) : null;
   const intervalSec = Number(opts.intervalSec) > 0 ? Number(opts.intervalSec) : 120;
 // ★★ 2026-12-09：v4 同步的前缀从写死改成可配。
 //   原来只认 `agy-`，而 aurabot 的会话落在 `data/sessions/ab-*` ——
@@ -294,9 +298,30 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
    * existing windows, and is bounded per call. This runs every 120s, so it
    * must never use full-rebuild arguments.
    */
+  function resolveActiveWindowTier() {
+    try {
+      const activeTier = embedderManager && typeof embedderManager.getActiveTier === 'function'
+        ? embedderManager.getActiveTier()
+        : (dataDir ? readEmbedderPreference(dataDir).activeTier : 'bge-small-zh');
+      if (activeTier === 'qwen3-0.6b') {
+        if (embedderManager && typeof embedderManager.inspectTier === 'function') {
+          const inst = embedderManager.inspectTier('qwen3-0.6b');
+          if (inst && inst.installed) {
+            return { tier: 'qwen3-0.6b', modelDir: inst.modelDir || null };
+          }
+        } else {
+          const dir = resolveEmbedderModelDir('qwen3-0.6b', { dataDir: dataDir || null, modelsRoot });
+          if (dir) return { tier: 'qwen3-0.6b', modelDir: dir };
+        }
+      }
+    } catch { /* fallback to bge-small-zh */ }
+    return { tier: 'bge-small-zh', modelDir: null };
+  }
+
   function windowize() {
     const lock = acquireEchoWindowLock(dbPath);
     if (!lock.ok) return Promise.resolve({ ok: true, code: 'WINDOW_VECTORIZE_LOCKED', skipped: 'busy', error: lock.reason });
+    const tierInfo = resolveActiveWindowTier();
     return new Promise((resolve) => {
       const t0 = Date.now();
       let wChild = null;
@@ -308,26 +333,40 @@ const v4Prefixes = (Array.isArray(opts.v4Prefixes) && opts.v4Prefixes.length ? o
         resolve(result);
       };
       try {
-        wChild = spawn(nodePath, [windowVectorizeScriptPath, '--yes-production', '--incremental', '--max-words', '1000', '--db', dbPath], {
+        const wArgs = [
+          windowVectorizeScriptPath,
+          '--yes-production',
+          '--incremental',
+          '--tier=' + tierInfo.tier,
+          '--max-words',
+          '1000',
+          '--db',
+          dbPath,
+        ];
+        const wEnv = Object.assign({}, process.env, {
+          AGENT_SOUL_ECHO_LIVE: '1',
+          AGENT_SOUL_ECHO_WINDOW_LOCK_NONCE: lock.nonce,
+          AGENT_SOUL_ECHO_WINDOW_LOCK_OWNER_PID: String(lock.pid),
+          ECHO_EMBED_TIER: tierInfo.tier,
+          ...(dataDir ? { AGENT_SOUL_DATA: dataDir } : {}),
+          ...(tierInfo.tier === 'qwen3-0.6b' && tierInfo.modelDir ? { ECHO_QWEN3_MODEL_DIR: tierInfo.modelDir } : {}),
+        });
+        wChild = spawn(nodePath, wArgs, {
           windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-          env: Object.assign({}, process.env, {
-            AGENT_SOUL_ECHO_LIVE: '1',
-            AGENT_SOUL_ECHO_WINDOW_LOCK_NONCE: lock.nonce,
-            AGENT_SOUL_ECHO_WINDOW_LOCK_OWNER_PID: String(lock.pid),
-          }),
+          env: wEnv,
         });
       } catch (e) {
-        finishWindow({ ok: false, code: 'WINDOW_SPAWN_FAILED', error: String((e && e.message) || e) });
+        finishWindow({ ok: false, tier: tierInfo.tier, code: 'WINDOW_SPAWN_FAILED', error: String((e && e.message) || e) });
         return;
       }
       let wOut = '';
       wChild.stdout.on('data', (d) => { wOut = (wOut + d.toString('utf8')).slice(-262144); });
       wChild.stderr.on('data', () => {});
-      wChild.on('error', (e) => finishWindow({ ok: false, code: 'WINDOW_CHILD_ERROR', error: String((e && e.message) || e) }));
+      wChild.on('error', (e) => finishWindow({ ok: false, tier: tierInfo.tier, code: 'WINDOW_CHILD_ERROR', error: String((e && e.message) || e) }));
       wChild.on('close', (code) => {
         const line = lastJsonLine(wOut);
-        if (line) finishWindow(Object.assign({ ok: true, ms: Date.now() - t0 }, line));
-        else finishWindow({ ok: false, code: 'WINDOW_EXIT_' + code, error: String(wOut).slice(-200) || 'no output', ms: Date.now() - t0 });
+        if (line) finishWindow(Object.assign({ ok: true, tier: tierInfo.tier, ms: Date.now() - t0 }, line));
+        else finishWindow({ ok: false, tier: tierInfo.tier, code: 'WINDOW_EXIT_' + code, error: String(wOut).slice(-200) || 'no output', ms: Date.now() - t0 });
       });
     });
   }

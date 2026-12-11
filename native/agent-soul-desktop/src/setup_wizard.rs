@@ -15,7 +15,10 @@
 use crate::api::{
     ApiEvent, ApiExtEvent, RerankerDownloadProgress, RerankerStatusResponse, RerankerTierInfo,
 };
-use crate::models::{HarnessesResponse, HostLinkState, IndexSyncStatusResponse, SetupStatusResponse};
+use crate::models::{
+    EchoEmbedderStatusResponse, HarnessesResponse, HostLinkState, IndexSyncStatusResponse,
+    SetupStatusResponse,
+};
 use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
 use crate::theme::{active_palette, palette, scaled_px, type_scale, ThemeId, ThemePalette};
 use crate::ui_kit::{
@@ -108,6 +111,11 @@ pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
     "关闭极简模式（切回华丽主题）",
     "已开启极简低功耗模式",
     "随时可在顶栏、底栏或主题中心一键切回华丽活体主题，绝不锁死选择。",
+    "可选高配旗舰底座：Qwen3-Embedding-0.6B (1024d) — 支持双库共存零覆盖",
+    "硬件推荐旗舰",
+    "一键下载 Qwen3-0.6B (~596 MB)",
+    "旗舰底座已安装就绪",
+    "不影响当前向导完成，安装后可在 ECHO 神经观测台随时热切换与增量建窗。",
 ];
 
 /// 5 步向导步骤枚举。
@@ -334,6 +342,8 @@ pub enum SetupWizardAction {
     CancelRerankerDownload,
     /// 第 3 步卸载指定档位已安装精排模型 (`POST /api/echo/reranker/uninstall`)。
     UninstallReranker { tier: String },
+    /// 第 3 步一键按需下载高配旗舰向量底座 (`POST /api/echo/embedder/install`, tier = `qwen3-0.6b`)。
+    InstallFlagshipEmbedder { use_mirror: bool },
     /// 第 4 步切换自主思考开关并热保存配置。
     ToggleAutonomy(bool),
     /// 第 4 步一键直达 AuraBot 4 步 QQ 向导。
@@ -503,6 +513,13 @@ pub struct SetupWizardState {
     pub last_reranker_poll: Instant,
     pub reranker_prev_dl_state: String,
 
+    // 步骤 3：高配可选旗舰向量底座推荐与按需下载状态 (Qwen3-Embedding-0.6B 1024d)
+    pub embedder_status: Option<EchoEmbedderStatusResponse>,
+    pub embedder_action_busy: bool,
+    pub embedder_notice: Option<(String, bool)>,
+    pub last_embedder_poll: Instant,
+    pub embedder_prev_dl_state: String,
+
     // 步骤 4：常用能力
     pub autonomy_enabled: bool,
     pub notify_sound_hint: String,
@@ -553,6 +570,11 @@ impl SetupWizardState {
             reranker_notice: None,
             last_reranker_poll: Instant::now() - Duration::from_secs(10),
             reranker_prev_dl_state: "idle".to_string(),
+            embedder_status: None,
+            embedder_action_busy: false,
+            embedder_notice: None,
+            last_embedder_poll: Instant::now() - Duration::from_secs(10),
+            embedder_prev_dl_state: "idle".to_string(),
             autonomy_enabled: false,
             notify_sound_hint: "桌面端已内置轻柔提示音与任务完成语音播报，随时可在「设置」中微调或静音。"
                 .to_string(),
@@ -629,6 +651,25 @@ impl SetupWizardState {
         }
         if self.last_reranker_poll.elapsed() >= Duration::from_millis(1500) {
             self.last_reranker_poll = Instant::now();
+            return true;
+        }
+        false
+    }
+
+    /// 判断高配旗舰向量底座是否正在后台下载中。
+    pub fn is_embedder_downloading(&self) -> bool {
+        self.embedder_status
+            .as_ref()
+            .is_some_and(|st| st.download.state.eq_ignore_ascii_case("downloading"))
+    }
+
+    /// 判断是否需要每 1.5 秒轮询 `/api/echo/embedder/status` 刷新下载进度。
+    pub fn should_poll_embedder_status(&mut self) -> bool {
+        if !self.open || !self.is_embedder_downloading() {
+            return false;
+        }
+        if self.last_embedder_poll.elapsed() >= Duration::from_millis(1500) {
+            self.last_embedder_poll = Instant::now();
             return true;
         }
         false
@@ -836,6 +877,79 @@ impl SetupWizardState {
                     Err(err) => {
                         let msg = format!("卸载精排模型失败: {err}");
                         self.reranker_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                }
+            }
+            ApiEvent::EchoEmbedderStatus(result) => match result {
+                Ok(st) => {
+                    let next_dl = if st.download.state.is_empty() {
+                        "idle".to_string()
+                    } else {
+                        st.download.state.clone()
+                    };
+                    let prev_dl =
+                        std::mem::replace(&mut self.embedder_prev_dl_state, next_dl.clone());
+                    let mut toast = None;
+                    if prev_dl == "downloading" && (next_dl == "ready" || next_dl == "idle") {
+                        if st
+                            .tiers
+                            .iter()
+                            .any(|t| t.tier == "qwen3-0.6b" && t.installed)
+                        {
+                            let msg = "Qwen3-Embedding-0.6B (1024d) 旗舰底座已下载就绪".to_string();
+                            self.embedder_notice = Some((msg.clone(), true));
+                            toast = Some((msg, true));
+                        }
+                    } else if prev_dl == "downloading" && next_dl == "error" {
+                        let err_txt = st.download.error.as_deref().unwrap_or("网络异常");
+                        let msg = format!("旗舰向量底座下载失败: {err_txt}");
+                        self.embedder_notice = Some((msg.clone(), false));
+                        toast = Some((msg, false));
+                    }
+                    if next_dl == "downloading" {
+                        self.last_embedder_poll = Instant::now();
+                    }
+                    self.embedder_status = Some(st.clone());
+                    toast
+                }
+                Err(_) => None,
+            },
+            ApiEvent::EchoEmbedderInstall {
+                tier,
+                use_mirror,
+                result,
+            } => {
+                self.embedder_action_busy = false;
+                match result {
+                    Ok(r) if r.ok => {
+                        if let (Some(st), Some(dl)) =
+                            (self.embedder_status.as_mut(), r.download.as_ref())
+                        {
+                            st.download = dl.clone();
+                            self.embedder_prev_dl_state = dl.state.clone();
+                        }
+                        self.last_embedder_poll = Instant::now();
+                        let src = if *use_mirror {
+                            "hf-mirror 国内镜像"
+                        } else {
+                            "HuggingFace 官方源"
+                        };
+                        let msg = format!("已启动旗舰底座 {tier} 后台下载（{src}）");
+                        self.embedder_notice = Some((msg.clone(), true));
+                        Some((msg, true))
+                    }
+                    Ok(r) => {
+                        let msg = r
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "启动旗舰向量底座下载失败".to_string());
+                        self.embedder_notice = Some((msg.clone(), false));
+                        Some((msg, false))
+                    }
+                    Err(err) => {
+                        let msg = format!("启动旗舰向量底座下载失败: {err}");
+                        self.embedder_notice = Some((msg.clone(), false));
                         Some((msg, false))
                     }
                 }
@@ -2177,6 +2291,161 @@ fn render_step_hosts_index(
     if let Some(rerank_act) = render_reranker_card(ui, tp, state, content_w, elapsed) {
         act = Some(rerank_act);
     }
+
+    // 区块 D（高配设备按需提示）：可选 1024d Qwen3-Embedding-0.6B 旗舰向量底座（不阻塞向导完成）
+    if let Some(emb_act) = render_flagship_embedder_hint_card(ui, tp, state, content_w, elapsed) {
+        act = Some(emb_act);
+    }
+
+    act
+}
+
+/// 第 3 步区块 D：当后端检测到高配设备推荐 `qwen3-0.6b` 时，展示简洁醒目的可选旗舰底座推荐条。
+fn render_flagship_embedder_hint_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    state: &mut SetupWizardState,
+    content_w: f32,
+    elapsed: f32,
+) -> Option<SetupWizardAction> {
+    let st = state.embedder_status.as_ref().filter(|s| s.ok)?.clone();
+    if st.recommended_tier != "qwen3-0.6b" {
+        return None;
+    }
+
+    let mut act = None;
+    let card_inner_w = (content_w - 32.0).max(240.0);
+    let qwen_tier = st.tiers.iter().find(|t| t.tier == "qwen3-0.6b");
+    let qwen_installed = qwen_tier.is_some_and(|t| t.installed);
+    let qwen_size = qwen_tier
+        .map(|t| t.approx_size_mb)
+        .filter(|&v| v > 0)
+        .unwrap_or(596);
+    let is_downloading = st.download.state.eq_ignore_ascii_case("downloading");
+
+    ui.add_space(10.0);
+    block_card(ui, tp, Some(tp.semantic_ok), |ui| {
+        ui.set_min_width(card_inner_w);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+            ui.label(bold_text(
+                "可选高配旗舰底座：Qwen3-Embedding-0.6B (1024d) — 支持双库共存零覆盖",
+                type_scale::CAPTION,
+                tp.text_primary,
+            ));
+            semantic_badge(ui, tp, "硬件推荐旗舰", tp.semantic_ok);
+            if qwen_installed {
+                semantic_badge(ui, tp, "旗舰底座已安装就绪", tp.semantic_info);
+            } else if is_downloading {
+                status_beacon(
+                    ui,
+                    &format!("下载中 {}%", st.download.pct.min(100)),
+                    tp.semantic_warn,
+                    true,
+                    elapsed,
+                );
+            }
+        });
+
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(
+                "不影响当前向导完成，安装后可在 ECHO 神经观测台随时热切换与增量建窗。",
+            )
+            .size(scaled_px(type_scale::CAPTION))
+            .color(tp.text_secondary),
+        );
+
+        if is_downloading {
+            ui.add_space(6.0);
+            let pct = st.download.pct.min(100);
+            let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+            let bytes_txt = if st.download.bytes_total > 0 {
+                format!(
+                    "{} / {}",
+                    format_bytes_human(st.download.bytes_downloaded),
+                    format_bytes_human(st.download.bytes_total)
+                )
+            } else {
+                format_bytes_human(st.download.bytes_downloaded)
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("正在后台下载 Qwen3-0.6B（{bytes_txt}）"))
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(mono_meta(format!("{pct}%"), type_scale::CAPTION, tp.accent_primary));
+                });
+            });
+            ui.add_space(4.0);
+            let bar_w = (card_inner_w - 12.0).max(160.0);
+            let (track_r, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+            if ui.is_rect_visible(track_r) {
+                let p = ui.painter();
+                p.rect_filled(
+                    track_r,
+                    CornerRadius::same(4),
+                    palette::with_alpha(tp.surface_0, 210),
+                );
+                let fill_w = (track_r.width() * frac).max(if pct > 0 { 6.0 } else { 0.0 });
+                if fill_w > 0.5 {
+                    let fill_r = egui::Rect::from_min_size(
+                        track_r.min,
+                        vec2(fill_w.min(track_r.width()), track_r.height()),
+                    );
+                    p.rect_filled(fill_r, CornerRadius::same(4), tp.semantic_ok);
+                }
+                p.rect_stroke(
+                    track_r,
+                    CornerRadius::same(4),
+                    Stroke::new(0.75_f32, palette::with_alpha(tp.border_glass, 145)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        if let Some((msg, ok)) = &state.embedder_notice {
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(scaled_px(type_scale::CAPTION))
+                    .color(if *ok { tp.semantic_ok } else { tp.semantic_warn }),
+            );
+        }
+
+        if !qwen_installed {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let btn_lbl = if is_downloading {
+                    format!("下载中 {}%...", st.download.pct.min(100))
+                } else if state.embedder_action_busy {
+                    "正在启动后台下载...".to_string()
+                } else {
+                    format!("一键下载 Qwen3-0.6B (~{qwen_size} MB)")
+                };
+                if action_pill_button(
+                    ui,
+                    Some(IconKind::Sparkles),
+                    &btn_lbl,
+                    tp.semantic_ok,
+                    true,
+                    elapsed,
+                )
+                .clicked()
+                    && !state.embedder_action_busy
+                    && !is_downloading
+                {
+                    state.embedder_action_busy = true;
+                    state.last_embedder_poll = Instant::now();
+                    act = Some(SetupWizardAction::InstallFlagshipEmbedder {
+                        use_mirror: state.reranker_use_mirror,
+                    });
+                }
+            });
+        }
+    });
 
     act
 }
@@ -3648,5 +3917,95 @@ mod tests {
                 .and_then(|s| s.active_installed_tier.as_deref()),
             Some("off")
         );
+    }
+
+    #[test]
+    fn setup_wizard_flagship_embedder_hint_and_polling_render() {
+        use crate::models::{
+            EchoEmbedderActionResponse, EchoEmbedderDownloadState, EchoEmbedderHardwareView,
+            EchoEmbedderStatusResponse, EchoEmbedderTierView,
+        };
+
+        let mut st = SetupWizardState::new(ThemeId::AbyssalBiolume);
+        st.open_at(SetupWizardStep::HostsIndex, ThemeId::AbyssalBiolume);
+        assert!(!st.is_embedder_downloading());
+
+        let mock_emb = EchoEmbedderStatusResponse {
+            ok: true,
+            active_tier: "bge-small-zh".to_string(),
+            effective_search_tier: "bge-small-zh".to_string(),
+            recommended_tier: "qwen3-0.6b".to_string(),
+            hardware: Some(EchoEmbedderHardwareView {
+                gpu_name: Some("NVIDIA RTX".to_string()),
+                has_discrete_gpu: true,
+                total_ram_gb: 24.0,
+            }),
+            tiers: vec![
+                EchoEmbedderTierView {
+                    tier: "bge-small-zh".to_string(),
+                    model_id: "BAAI/bge-small-zh-v1.5".to_string(),
+                    display_name: "出厂轻量 · bge-small-zh (512d)".to_string(),
+                    dimension: 512,
+                    approx_size_mb: 24,
+                    installed: true,
+                    active: true,
+                    bundled: true,
+                    window_count: 477949,
+                    coverage_pct: 100.0,
+                },
+                EchoEmbedderTierView {
+                    tier: "qwen3-0.6b".to_string(),
+                    model_id: "onnx-community/Qwen3-Embedding-0.6B-ONNX".to_string(),
+                    display_name: "高配旗舰 · Qwen3-Embedding-0.6B (1024d)".to_string(),
+                    dimension: 1024,
+                    approx_size_mb: 596,
+                    installed: false,
+                    active: false,
+                    bundled: false,
+                    window_count: 0,
+                    coverage_pct: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = st.apply_api_event(&ApiEvent::EchoEmbedderStatus(Ok(mock_emb)));
+        assert!(!st.is_embedder_downloading());
+
+        let _ = st.apply_api_event(&ApiEvent::EchoEmbedderInstall {
+            tier: "qwen3-0.6b".to_string(),
+            use_mirror: true,
+            result: Ok(EchoEmbedderActionResponse {
+                ok: true,
+                tier: Some("qwen3-0.6b".to_string()),
+                download: Some(EchoEmbedderDownloadState {
+                    state: "downloading".to_string(),
+                    active_tier: Some("qwen3-0.6b".to_string()),
+                    pct: 36,
+                    bytes_downloaded: 220 * 1024 * 1024,
+                    bytes_total: 596 * 1024 * 1024,
+                    error: None,
+                }),
+                ..Default::default()
+            }),
+        });
+        assert!(st.is_embedder_downloading());
+        st.last_embedder_poll = Instant::now() - Duration::from_millis(1600);
+        assert!(st.should_poll_embedder_status());
+        assert!(!st.should_poll_embedder_status());
+
+        for theme in [ThemeId::AbyssalBiolume, ThemeId::NeoCeladonEditorial] {
+            set_active_theme(theme);
+            let ctx = egui::Context::default();
+            apply_theme_for(&ctx, theme);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let _ = render_setup_wizard_modal(ctx, &mut st, None, 1.5);
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        set_active_theme(ThemeId::AbyssalBiolume);
     }
 }

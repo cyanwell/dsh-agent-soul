@@ -792,14 +792,19 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
   return { items: results.slice(0, candCap), status };
 }
 
-function listWindowModelKeys(targetDb) {
+function listWindowModelRows(targetDb) {
   if (!targetDb || !tableExists(targetDb, 'echo_vector_models')) return [];
   try {
     return targetDb
-      .prepare("SELECT model_key FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
+      .prepare("SELECT model_key, model_id, dimension, created_at FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
       .all()
-      .map((r) => String(r.model_key))
-      .filter(Boolean);
+      .map((r) => ({
+        modelKey: String(r.model_key || ''),
+        modelId: String(r.model_id || ''),
+        dimension: Number(r.dimension) || 0,
+        createdAt: String(r.created_at || ''),
+      }))
+      .filter((r) => Boolean(r.modelKey));
   } catch {
     return [];
   }
@@ -832,7 +837,27 @@ function countWindowVectorsForModel(targetDb, sourceIds, modelKey) {
   return total;
 }
 
-function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, opts) {
+function extractEmbedderHints(opts, qVecOverride = null) {
+  const vec = qVecOverride || (opts && opts.queryVector) || null;
+  const emb = opts && opts.embedder ? opts.embedder : null;
+  let wantDimension = null;
+  if (vec && Number.isFinite(Number(vec.length)) && Number(vec.length) > 0) {
+    wantDimension = Number(vec.length);
+  } else if (emb) {
+    const d = Number(emb.dimension || (emb.fingerprint && emb.fingerprint.dimension) || (emb.modelSpec && emb.modelSpec.dimension) || 0);
+    if (Number.isFinite(d) && d > 0) wantDimension = d;
+  }
+  const wantModelId = String(
+    (opts && opts.modelId)
+    || (emb && emb.fingerprint && emb.fingerprint.modelId)
+    || (emb && emb.modelSpec && emb.modelSpec.modelId)
+    || (emb && emb.modelId)
+    || '',
+  ).trim() || null;
+  return { wantDimension, wantModelId };
+}
+
+function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, opts, qVecOverride = null) {
   const probeDbs = [];
   let ownedExtStore = null;
   try {
@@ -849,33 +874,54 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
     }
     probeDbs.push(metaDb);
 
+    const { wantDimension, wantModelId } = extractEmbedderHints(opts, qVecOverride);
+
     // 1. 收集候选窗口模型（显式优先，否则收集外部向量分库 + meta.sqlite 全部 sentence-window 模型）
     let candidateModels = [];
     if (explicitModelKey) {
-      candidateModels = [String(explicitModelKey)];
+      const mk = String(explicitModelKey);
+      let meta = null;
+      for (const pdb of probeDbs) {
+        const hit = listWindowModelRows(pdb).find((r) => r.modelKey === mk);
+        if (hit) { meta = hit; break; }
+      }
+      candidateModels = [meta || { modelKey: mk, modelId: '', dimension: 0, createdAt: '' }];
     } else {
       const seenModels = new Set();
       for (const pdb of probeDbs) {
-        for (const mk of listWindowModelKeys(pdb)) {
-          if (!seenModels.has(mk)) {
-            seenModels.add(mk);
-            candidateModels.push(mk);
+        for (const row of listWindowModelRows(pdb)) {
+          if (!seenModels.has(row.modelKey)) {
+            seenModels.add(row.modelKey);
+            candidateModels.push(row);
           }
         }
+      }
+      // ★ v3.1.1 精准维度门禁：已知查询向量/底座维度时，严格过滤维度一致的模型，绝不拿 1024d 去查 512d 矩阵！
+      if (wantDimension && wantDimension > 0) {
+        candidateModels = candidateModels.filter((m) => Number(m.dimension) === wantDimension);
       }
     }
 
     if (candidateModels.length === 0) {
-      return { modelKey: null, activeSources: [], skippedEmptySources: candidateSourceIds.slice() };
+      return {
+        modelKey: null,
+        modelId: null,
+        dimension: null,
+        activeSources: [],
+        skippedEmptySources: candidateSourceIds.slice(),
+      };
     }
 
-    // 2. 为每个候选模型做 O(log N) 点查，挑选覆盖非空窗口向量最多的 (modelKey, activeSources)
+    // 2. 为每个候选模型做 O(log N) 点查，优先匹配对应 model_id 且有非空窗口向量的最新 model_key
     let chosenModel = candidateModels[0];
     let chosenActiveSet = new Set();
+    let bestModelIdMatch = false;
     let bestActiveCount = -1;
     let bestRowCount = -1;
+    let bestCreatedAt = '';
 
-    for (const mk of candidateModels) {
+    for (const m of candidateModels) {
+      const mk = m.modelKey;
       const activeSet = new Set();
       for (const pdb of probeDbs) {
         const hitSet = probeWindowVectorPresence(pdb, candidateSourceIds, mk);
@@ -884,29 +930,49 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
       if (activeSet.size === 0) continue;
 
       if (candidateModels.length === 1) {
-        chosenModel = mk;
+        chosenModel = m;
         chosenActiveSet = activeSet;
         bestActiveCount = activeSet.size;
         break;
       }
 
-      // 多个窗口模型共存时，比较各自在 committed 源上的活跃窗口总量，优先取最完整活跃模型
+      const isModelIdMatch = Boolean(wantModelId && m.modelId === wantModelId);
       let rowCount = 0;
       const activeList = Array.from(activeSet);
       for (const pdb of probeDbs) {
         rowCount = Math.max(rowCount, countWindowVectorsForModel(pdb, activeList, mk));
       }
-      if (rowCount > bestRowCount || (rowCount === bestRowCount && activeSet.size > bestActiveCount)) {
-        chosenModel = mk;
+
+      // 优先规则：
+      //   1) 精确匹配 wantModelId 的非空模型优先；
+      //   2) 同匹配级别下，若 wantModelId 命中则优先最新 createdAt（再按 rowCount 破平）；
+      //      否则沿用最大覆盖窗口数 rowCount（再按 activeSet.size 破平）。
+      const better = bestActiveCount < 0
+        || (isModelIdMatch && !bestModelIdMatch)
+        || (isModelIdMatch === bestModelIdMatch && (
+          isModelIdMatch
+            ? (m.createdAt > bestCreatedAt || (m.createdAt === bestCreatedAt && (rowCount > bestRowCount || activeSet.size > bestActiveCount)))
+            : (rowCount > bestRowCount || (rowCount === bestRowCount && activeSet.size > bestActiveCount))
+        ));
+      if (better) {
+        chosenModel = m;
         chosenActiveSet = activeSet;
+        bestModelIdMatch = isModelIdMatch;
         bestActiveCount = activeSet.size;
         bestRowCount = rowCount;
+        bestCreatedAt = m.createdAt || '';
       }
     }
 
     const activeSources = candidateSourceIds.filter((sid) => chosenActiveSet.has(sid));
     const skippedEmptySources = candidateSourceIds.filter((sid) => !chosenActiveSet.has(sid));
-    return { modelKey: chosenModel, activeSources, skippedEmptySources };
+    return {
+      modelKey: chosenModel.modelKey,
+      modelId: chosenModel.modelId || null,
+      dimension: chosenModel.dimension || null,
+      activeSources,
+      skippedEmptySources,
+    };
   } finally {
     if (ownedExtStore) {
       try { ownedExtStore.close(); } catch {}
@@ -959,23 +1025,25 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         return { items: [], status };
       }
 
-      const plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts);
-      const modelKey = plan.modelKey;
-      if (!modelKey) {
-        status.degraded = true;
-        status.reason = 'window_model_not_found';
-        return { items: [], status };
-      }
-
-      if (plan.activeSources.length === 0) {
-        status.degraded = true;
-        status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
-        status.coveredSources = [];
-        status.skippedEmptySources = plan.skippedEmptySources;
-        return { items: [], status };
-      }
-
       let qVec = opts.queryVector || null;
+      const preHints = extractEmbedderHints(opts, qVec);
+      let plan = null;
+      if (preHints.wantDimension || opts.modelKey) {
+        plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
+        if (!plan.modelKey) {
+          status.degraded = true;
+          status.reason = 'window_model_not_found';
+          return { items: [], status };
+        }
+        if (plan.activeSources.length === 0) {
+          status.degraded = true;
+          status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
+          status.coveredSources = [];
+          status.skippedEmptySources = plan.skippedEmptySources;
+          return { items: [], status };
+        }
+      }
+
       if (!qVec && opts.embedder) {
         const embedded = await opts.embedder.embedQueries([query]);
         qVec = embedded && embedded[0] ? embedded[0].vector : null;
@@ -986,7 +1054,27 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         return { items: [], status };
       }
 
+      if (!plan) {
+        plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts, qVec);
+        if (!plan.modelKey) {
+          status.degraded = true;
+          status.reason = 'window_model_not_found';
+          return { items: [], status };
+        }
+        if (plan.activeSources.length === 0) {
+          status.degraded = true;
+          status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
+          status.coveredSources = [];
+          status.skippedEmptySources = plan.skippedEmptySources;
+          return { items: [], status };
+        }
+      }
+
+      const modelKey = plan.modelKey;
       status.mode = 'window-vectors';
+      status.modelKey = modelKey;
+      status.dimension = plan.dimension || qVec.length;
+      if (plan.modelId) status.modelId = plan.modelId;
       const mergedHits = [];
       const coveredSources = [];
       const skippedEmptySources = [...plan.skippedEmptySources];

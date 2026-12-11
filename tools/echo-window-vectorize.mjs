@@ -10,14 +10,32 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel } from '../src/db/echo-vectors.mjs';
-import { windowsOf, isInjectedText, windowIncrementalCompletion, putWindowVectors, readWindowVectorState, beginWindowRebuild, clearWindowVectors, finishWindowRebuild } from '../src/db/echo-windows.mjs';
+import { windowsOf, windowIncrementalCompletion, putWindowVectors, readWindowVectorState, beginWindowRebuild, clearWindowVectors, finishWindowRebuild } from '../src/db/echo-windows.mjs';
+import { isInjectedText } from '../src/db/echo-injection-guard.mjs';
 import { openVectorsStoreForMetaDb } from '../src/db/vectors-store.mjs';
-import { createBgeEmbedder, buildModelFingerprint, DEFAULT_MODEL_DIR } from './echo-embed.mjs';
+import * as echoEmbedMod from './echo-embed.mjs';
 import { acquireEchoWindowLock, releaseEchoWindowLock, verifyEchoWindowLock } from '../src/organs/echo-window-vectorize-lock.mjs';
+
+const {
+  createBgeEmbedder,
+  buildModelFingerprint,
+  DEFAULT_MODEL_DIR,
+  EMBEDDER_PROFILES = null,
+  resolveEmbedderModelDir = null,
+  buildEmbedderFingerprint = null,
+  createEchoEmbedder = null,
+} = echoEmbedMod;
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const args = process.argv.slice(2);
-const getArg = (name, dflt) => { const i = args.indexOf(name); return i < 0 ? dflt : args[i + 1]; };
+const getArg = (name, dflt) => {
+  const eqPrefix = name + '=';
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === name) return args[i + 1];
+    if (args[i].startsWith(eqPrefix)) return args[i].slice(eqPrefix.length);
+  }
+  return dflt;
+};
 // 2026-11-27 fix: the old default '<RepoRoot>/data/meta.sqlite' is a DEAD path —
 // that DB was archived on 2026-11-26 and the library moved to 00-记忆库. Worse, the old
 // guard compared against the same dead literal, so it protected nothing: a run without
@@ -90,7 +108,13 @@ const maxWords = Number(getArg('--max-words', 0)) || 0;
 //     2 隐含 --no-clear：增量只追加，不删已有窗口（删了就是重建）
 //     3 批次有上限（--max-words 由调用方给），单轮不许把常驻循环拖住
 const incremental = args.includes('--incremental');
-const doClear = !args.includes('--no-clear') && !incremental;
+const newestFirst = args.includes('--newest-first');
+const tier = String(getArg('--tier', process.env.ECHO_EMBED_TIER || 'bge-small-zh')).trim() || 'bge-small-zh';
+if (tier !== 'bge-small-zh' && tier !== 'qwen3-0.6b') {
+  console.error('REFUSE: unsupported --tier=' + tier + ' (expected bge-small-zh | qwen3-0.6b)');
+  process.exit(3);
+}
+const doClear = !args.includes('--no-clear') && !incremental && !newestFirst;
 // ★ 2026-11-18：--resume = 从已完成的 MAX(word_ord) 续跑，不重扫前面的词。
 //   原来只能从头扫（靠 upsert 覆盖），6,268 个已完成词白算一遍。
 const resume = args.includes('--resume') || incremental;
@@ -101,36 +125,54 @@ const resume = args.includes('--resume') || incremental;
 // model: it worked from the source checkout only, and nobody would notice until the
 // realtime stage silently failed. echo-embed already solved exactly this (three
 // candidates + expected error text); reuse it rather than re-deriving the path.
-const modelDir = DEFAULT_MODEL_DIR;
+const explicitModelDir = getArg('--model-dir', null);
+const modelDir = tier === 'qwen3-0.6b'
+  ? (explicitModelDir || (typeof resolveEmbedderModelDir === 'function'
+      ? resolveEmbedderModelDir('qwen3-0.6b', {
+          dataDir: process.env.AGENT_SOUL_DATA || null,
+          modelsRoot: process.env.ECHO_MODELS_ROOT || null,
+        })
+      : null))
+  : (explicitModelDir || DEFAULT_MODEL_DIR);
+if (!modelDir || !fs.existsSync(modelDir)) {
+  console.error('MODEL_NOT_INSTALLED: embedder model dir not found for tier=' + tier);
+  process.exit(2);
+}
+const profile = EMBEDDER_PROFILES && EMBEDDER_PROFILES[tier] ? EMBEDDER_PROFILES[tier] : null;
+const onnxRel = profile ? profile.onnxFile : (tier === 'qwen3-0.6b' ? 'onnx/model_int8.onnx' : 'onnx/model_quantized.onnx');
 // 2026-11-27 perf: the fingerprint hashes a 24 MB ONNX file on every call.
 // The realtime loop runs every 120s, so it re-hashed the same bytes 720 times
 // a day for a value that only changes when the model files change.
 // Cache it keyed by (rel, size, mtimeMs) of the three inputs. A stale cache is
 // impossible to misread: any file change changes the key and forces a recompute.
-const fpCacheFile = path.join(modelDir, '.window-fingerprint-cache.json');
-const fpInputs = ['onnx/model_quantized.onnx', 'tokenizer.json', 'config.json'].map((rel) => {
+const fpCacheFile = path.join(modelDir, tier === 'bge-small-zh' ? '.window-fingerprint-cache.json' : ('.window-fingerprint-cache.' + tier + '.json'));
+const fpInputs = [onnxRel, 'tokenizer.json', 'config.json'].map((rel) => {
   const st = fs.statSync(path.join(modelDir, rel));
   return rel + ':' + st.size + ':' + st.mtimeMs;
 }).join('|');
 let fp = null;
 try {
   const cached = JSON.parse(fs.readFileSync(fpCacheFile, 'utf8'));
-  if (cached && cached.inputs === fpInputs && cached.fp && cached.transformersVersion === '4.3.2') {
+  if (cached && cached.inputs === fpInputs && cached.fp && cached.transformersVersion === '4.3.2' && (!cached.tier || cached.tier === tier)) {
     fp = cached.fp;
-    console.log('fingerprint: cache hit (skipped 24MB rehash)');
+    console.log('fingerprint: cache hit (skipped model rehash) tier=' + tier);
   }
 } catch { /* no cache yet or unreadable: fall through and compute */ }
 if (!fp) {
-  fp = buildModelFingerprint({
+  const fpArgs = {
+    tier,
     modelDir,
-    modelBytes: fs.readFileSync(path.join(modelDir, 'onnx', 'model_quantized.onnx')),
+    modelBytes: fs.readFileSync(path.join(modelDir, onnxRel)),
     tokenizerBytes: fs.readFileSync(path.join(modelDir, 'tokenizer.json')),
     configBytes: fs.readFileSync(path.join(modelDir, 'config.json')),
     transformersVersion: '4.3.2',
-  });
+  };
+  fp = (tier === 'qwen3-0.6b' && typeof buildEmbedderFingerprint === 'function')
+    ? buildEmbedderFingerprint(fpArgs)
+    : buildModelFingerprint(fpArgs);
   try {
-    fs.writeFileSync(fpCacheFile, JSON.stringify({ inputs: fpInputs, transformersVersion: '4.3.2', fp }), 'utf8');
-    console.log('fingerprint: computed and cached');
+    fs.writeFileSync(fpCacheFile, JSON.stringify({ tier, inputs: fpInputs, transformersVersion: '4.3.2', fp }), 'utf8');
+    console.log('fingerprint: computed and cached tier=' + tier);
   } catch { /* cache is an optimisation, never a requirement */ }
 }
 const spec = {
@@ -152,7 +194,7 @@ const closeAllStores = () => {
   try { store.close(); } catch {}
 };
 const reg = registerEchoVectorModel(db, spec, vecOpts);
-console.log('windowModelKey=' + reg.modelKey + ' store=' + (vecStore ? 'vectors.sqlite' : 'meta.sqlite'));
+console.log('windowModelKey=' + reg.modelKey + ' tier=' + tier + ' dim=' + fp.dimension + ' store=' + (vecStore ? 'vectors.sqlite' : 'meta.sqlite'));
 
 const srcRow = db.prepare('SELECT echo_source_id, words_count FROM echo_index_sources').get();
 const sid = srcRow.echo_source_id;
@@ -160,11 +202,13 @@ const windowState = readWindowVectorState(db, sid, reg.modelKey, vecOpts);
 let resumeRebuild = windowState.rebuilding;
 let rebuildMarkerStarted = resumeRebuild;
 // Incremental no-op / interrupted-tail recovery, shared with the SQL injection classifier.
-if (incremental) {
+// Note: newest-first mode scans descending from newest word_ord and skips already-vectorized words,
+// so MAX(word_ord) == head does not imply older words are covered.
+if (incremental && !newestFirst) {
   const completion = windowIncrementalCompletion(db, sid, reg.modelKey, { includeInjected, targetChars, maxChars, ...vecOpts });
   if (completion.complete) {
     if (resumeRebuild) finishWindowRebuild(db, sid, reg.modelKey, vecOpts);
-    console.log(JSON.stringify({ ms: 0, incremental: true, skipped: 'up-to-date', store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', repairedInterruptedRebuild: resumeRebuild, lastVectorized: completion.lastVectorized, head: completion.head, windowsWritten: 0 }));
+    console.log(JSON.stringify({ ms: 0, tier, dimension: fp.dimension, modelKey: reg.modelKey, incremental: true, newestFirst: false, skipped: 'up-to-date', store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', repairedInterruptedRebuild: resumeRebuild, lastVectorized: completion.lastVectorized, head: completion.head, windowsWritten: 0 }));
     closeAllStores();
     process.exit(0);
   }
@@ -177,7 +221,9 @@ if (incremental) {
     console.log('incremental: repairing incomplete wordOrd=' + repairWordOrd);
   }
 }
-const emb = await createBgeEmbedder({ expectedModelFingerprint: fp });
+const emb = (tier === 'qwen3-0.6b' && typeof createEchoEmbedder === 'function')
+  ? await createEchoEmbedder({ tier: 'qwen3-0.6b', modelDir, expectedModelFingerprint: fp })
+  : await createBgeEmbedder({ expectedModelFingerprint: fp });
 console.log('device=' + emb.device());
 
 const WINDOW_MODEL_KEY = reg.modelKey;
@@ -202,12 +248,13 @@ if (resume && have > 0) {
   console.log('cleared ' + cleared + ' stale windows; full rebuild revision started');
 }
 
-let done = 0, skippedInjected = 0, windowsWritten = 0, embedCalls = 0, cacheHits = 0;
+let done = 0, skippedInjected = 0, skippedExisting = 0, windowsWritten = 0, embedCalls = 0, cacheHits = 0;
 const t0 = Date.now();
 const CHUNK = 24;   // 每批窗口数（窗口是短文本，CPU 实测 2.4ms/条）
 const WORDSCAN = 200;
 let cursor = -1;
-if (resume) {
+let descCursor = Number.MAX_SAFE_INTEGER;
+if (!newestFirst && resume) {
   if (resumeRebuild) {
     const completion = windowIncrementalCompletion(db, sid, WINDOW_MODEL_KEY, { includeInjected, targetChars, maxChars, ...vecOpts });
     if (completion.pendingWordOrd !== null && completion.pendingWordOrd <= completion.lastVectorized) {
@@ -226,10 +273,33 @@ if (resume) {
 }
 for (;;) {
   if (maxWords && done >= maxWords) break;
-  const words = db.prepare('SELECT word_ord, content_hash, text FROM echo_words WHERE echo_source_id=? AND word_ord > ? ORDER BY word_ord LIMIT ?').all(sid, cursor, maxWords ? Math.min(WORDSCAN, maxWords - done) : WORDSCAN);
+  const fetchLimit = newestFirst ? WORDSCAN : (maxWords ? Math.min(WORDSCAN, maxWords - done) : WORDSCAN);
+  const words = newestFirst
+    ? db.prepare('SELECT word_ord, content_hash, text FROM echo_words WHERE echo_source_id=? AND word_ord < ? ORDER BY word_ord DESC LIMIT ?').all(sid, descCursor, fetchLimit)
+    : db.prepare('SELECT word_ord, content_hash, text FROM echo_words WHERE echo_source_id=? AND word_ord > ? ORDER BY word_ord LIMIT ?').all(sid, cursor, fetchLimit);
   if (!words.length) break;
+
+  let existingWordSet = null;
+  if (newestFirst && resume && words.length > 0) {
+    const ords = words.map((w) => Number(w.word_ord));
+    const ph = ords.map(() => '?').join(',');
+    const existingRows = vecDb
+      .prepare('SELECT DISTINCT word_ord FROM echo_word_windows WHERE echo_source_id=? AND model_key=? AND word_ord IN (' + ph + ')')
+      .all(sid, WINDOW_MODEL_KEY, ...ords);
+    existingWordSet = new Set(existingRows.map((r) => Number(r.word_ord)));
+  }
+
   const pending = [];
+  let processedInBatch = 0;
+  let lastConsumedWordOrd = words[words.length - 1].word_ord;
   for (const w of words) {
+    if (maxWords && (done + processedInBatch) >= maxWords) break;
+    lastConsumedWordOrd = w.word_ord;
+    if (existingWordSet && existingWordSet.has(Number(w.word_ord))) {
+      skippedExisting += 1;
+      continue;
+    }
+    processedInBatch += 1;
     if (!includeInjected && isInjectedText(w.text)) { skippedInjected += 1; continue; }
     const wins = windowsOf(w.text, { targetChars, maxChars });
     // ★ 防御：上游理论上已经丢掉空白窗口，这里再兜一层 —— 一个空字符串就能整批炸掉，
@@ -253,15 +323,18 @@ for (;;) {
     putWindowVectors(db, sid, WINDOW_MODEL_KEY, fp.dimension, rows, { mode: 'upsert', ...vecOpts });
     windowsWritten += rows.length;
   }
-  done += words.length;
-  cursor = words[words.length - 1].word_ord;
-  if (done % 2000 === 0 || done === words.length) {
+  done += processedInBatch;
+  if (newestFirst) descCursor = lastConsumedWordOrd;
+  else cursor = lastConsumedWordOrd;
+  if (done > 0 && (done % 2000 === 0 || done === processedInBatch)) {
     const el = (Date.now() - t0) / 1000;
     console.log('  words=' + done + '  windows=' + windowsWritten + '  skippedInjected=' + skippedInjected + '  ' + el.toFixed(0) + 's');
   }
 }
 const total = vecDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').get(sid, WINDOW_MODEL_KEY).n;
-const hasRemainingWords = Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor));
+const hasRemainingWords = newestFirst
+  ? Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord<? LIMIT 1').get(sid, descCursor))
+  : Boolean(db.prepare('SELECT 1 FROM echo_words WHERE echo_source_id=? AND word_ord>? LIMIT 1').get(sid, cursor));
 const fullPassComplete = !hasRemainingWords;
 let rebuildFinished = false;
 if (rebuildMarkerStarted && fullPassComplete) {
@@ -270,5 +343,5 @@ if (rebuildMarkerStarted && fullPassComplete) {
 } else if (rebuildMarkerStarted && !fullPassComplete) {
   console.log('rebuild remains fail-closed: words still remain; rerun --incremental to resume');
 }
-console.log(JSON.stringify({ ms: Date.now() - t0, store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', wordsScanned: done, skippedInjected, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null, rebuildFinished, rebuilding: !rebuildFinished && rebuildMarkerStarted }));
+console.log(JSON.stringify({ ms: Date.now() - t0, tier, dimension: fp.dimension, modelKey: WINDOW_MODEL_KEY, newestFirst, store: vecStore ? 'vectors.sqlite' : 'meta.sqlite', wordsScanned: done, skippedInjected, skippedExisting, windowsWritten, inDb: total, includeInjected, dedup, embedCalls, cacheHits, uniqueCached: vecCache ? vecCache.size : null, rebuildFinished, rebuilding: !rebuildFinished && rebuildMarkerStarted }));
 closeAllStores();

@@ -5,7 +5,8 @@
 //   2. 交互式反射弧透视查询（实时展示阶段、耗时、CRAG 裁决、4 路通道贡献与门牌）；
 //   3. 微观适应度生态位双栏（L0 金牌池 | L2 休眠池，支持一键 置顶/唤醒/休眠，强调全忆永不删）；
 //   4. Darwin-ECHO 权重竞争进化实验室（历代客观分曲线 + 每周空闲自动进化开关 + 一键进化 + 20 代一键回滚）；
-//   5. ECHO v3.1 脏库治理与元认知（历史脏库三分类可逆自净 / 条件级负路由 notApplicableWhen / 元认知盲区地图 self_check）。
+//   5. ECHO v3.1 脏库治理与元认知（历史脏库三分类可逆自净 / 条件级负路由 notApplicableWhen / 元认知盲区地图 self_check）；
+//   6. 向量底座升级（512d bge-small-zh / 1024d Qwen3-Embedding-0.6B 双 model_key 零覆盖共存与零停机热过渡）。
 
 export function mountEchoV3Observatory(rootEl, deps = {}) {
   if (!rootEl) return { refresh: async () => {} };
@@ -13,6 +14,28 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
   const esc = escapeHtml || ((s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
   const notify = (msg, kind = 'info') => { if (typeof toast === 'function') toast(msg, kind); };
   let lastScanSamples = [];
+  let embedderState = null;
+  let embedderBusy = false;
+  let embedderUseMirror = true;
+  let embedderPollTimer = null;
+  let embedderPrevDlState = 'idle';
+  let embedderPrevBuildRunning = false;
+
+  const formatBytes = (bytes) => {
+    const n = Number(bytes) || 0;
+    if (n <= 0) return '0 B';
+    const mb = 1024 * 1024;
+    if (n >= mb) return `${(n / mb).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  };
+
+  const clearEmbedderPoll = () => {
+    if (embedderPollTimer) {
+      clearTimeout(embedderPollTimer);
+      embedderPollTimer = null;
+    }
+  };
 
   if (!rootEl.dataset.v3Mounted) {
     rootEl.dataset.v3Mounted = '1';
@@ -147,6 +170,37 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
               <div style="font-size:11px;color:var(--text-secondary)">自动汇总高频 CRAG 弃权主题，帮助你定位知识库尚未覆盖的真实盲区。</div>
               <div id="v31BlindList" style="display:flex;flex-direction:column;gap:6px;max-height:270px;overflow-y:auto;font-size:12px"></div>
             </div>
+          </div>
+        </div>
+
+        <!-- 4.5 向量底座升级 · 512d / 1024d 旗舰 -->
+        <div class="as-card" style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
+            <div>
+              <strong style="font-size:14px;color:var(--text-primary)">向量底座升级 · 512d / 1024d 旗舰</strong>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">双 model_key 零覆盖共存 · 后台增量建窗零停机热过渡 · 随时一键无损切回轻量档</div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+              <span id="v31EmbActiveBadge" class="as-badge" style="font-size:11px">活跃档位: —</span>
+              <span id="v31EmbSearchBadge" class="as-badge" style="font-size:11px">实际热检索: —</span>
+              <span id="v31EmbRecommendBadge" class="as-badge" style="display:none;font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐旗舰</span>
+            </div>
+          </div>
+
+          <div id="v31EmbNotice" style="display:none;padding:8px 10px;border-radius:8px;border:1px solid var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn);font-size:12px"></div>
+          <div id="v31EmbHwMeta" style="font-size:11px;color:var(--text-muted)">正在检测本机向量底座与硬件推荐…</div>
+
+          <div id="v31EmbTiersGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px"></div>
+
+          <div id="v31EmbDownloadBox" style="display:none;padding:10px 12px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated)"></div>
+          <div id="v31EmbBuildBox" style="display:none;padding:10px 12px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated)"></div>
+
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer">
+              <input id="v31EmbMirrorChk" type="checkbox" checked />
+              <span>国内镜像加速 (hf-mirror)</span>
+            </label>
+            <div id="v31EmbActions" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center"></div>
           </div>
         </div>
 
@@ -333,6 +387,10 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         btn.textContent = '挂载负路由';
       }
     });
+
+    rootEl.querySelector('#v31EmbMirrorChk').addEventListener('change', (e) => {
+      embedderUseMirror = Boolean(e.target.checked);
+    });
   }
 
   async function doFitnessAction(id, action) {
@@ -487,22 +545,255 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     });
   }
 
+  async function refreshEmbedderOnly() {
+    if (!rootEl.isConnected) {
+      clearEmbedderPoll();
+      return;
+    }
+    const res = await apiGet('/api/echo/embedder/status').catch((e) => ({ ok: false, error: String(e && e.message || e) }));
+    const emb = (res && res.data) || res || { ok: false };
+    renderEmbedder(emb);
+  }
+
+  function scheduleEmbedderPoll(emb) {
+    clearEmbedderPoll();
+    if (!rootEl.isConnected || !emb || emb.ok === false) return;
+    const dlState = String((emb.download && emb.download.state) || 'idle');
+    const buildRunning = Boolean(emb.buildJob && emb.buildJob.running);
+    if (dlState === 'downloading' || buildRunning) {
+      embedderPollTimer = setTimeout(() => {
+        embedderPollTimer = null;
+        refreshEmbedderOnly();
+      }, 1800);
+    }
+  }
+
+  async function runEmbedderAction(kind, payload) {
+    if (embedderBusy) return;
+    embedderBusy = true;
+    renderEmbedder(embedderState);
+    try {
+      let endpoint = '/api/echo/embedder/install';
+      if (kind === 'activate') endpoint = '/api/echo/embedder/activate';
+      else if (kind === 'build') endpoint = '/api/echo/embedder/build-windows';
+      const r = await apiPost(endpoint, payload);
+      const d = (r && r.data) || r || {};
+      if (d.ok) {
+        if (kind === 'install') {
+          notify(`已启动 ${payload.tier} 按需下载（${payload.useMirror ? '国内镜像' : 'HuggingFace 官方源'}）`, 'ok');
+        } else if (kind === 'activate') {
+          const suffix = d.buildStarted ? '，后台已同步启动增量建窗' : '';
+          notify(`已切换活跃向量底座至 ${d.activeTier || payload.tier}（实际热检索: ${d.effectiveSearchTier || d.activeTier || payload.tier}）${suffix}`, 'ok');
+        } else if (kind === 'build') {
+          notify(d.message || `已启动 ${payload.tier} 后台增量建窗（${payload.maxWords || 2000} 词）`, 'ok');
+        }
+        await refreshEmbedderOnly();
+      } else {
+        notify(d.error || '向量底座操作失败', 'error');
+      }
+    } finally {
+      embedderBusy = false;
+      renderEmbedder(embedderState);
+    }
+  }
+
+  function renderEmbedder(emb) {
+    embedderState = emb;
+    const activeBadge = rootEl.querySelector('#v31EmbActiveBadge');
+    const searchBadge = rootEl.querySelector('#v31EmbSearchBadge');
+    const recBadge = rootEl.querySelector('#v31EmbRecommendBadge');
+    const noticeEl = rootEl.querySelector('#v31EmbNotice');
+    const hwMetaEl = rootEl.querySelector('#v31EmbHwMeta');
+    const tiersEl = rootEl.querySelector('#v31EmbTiersGrid');
+    const dlBox = rootEl.querySelector('#v31EmbDownloadBox');
+    const buildBox = rootEl.querySelector('#v31EmbBuildBox');
+    const actionsEl = rootEl.querySelector('#v31EmbActions');
+
+    if (!emb || emb.ok === false) {
+      noticeEl.style.display = 'block';
+      noticeEl.textContent = (emb && emb.error)
+        ? `当前 Core 暂未响应向量底座接口（${emb.error}），已保持出厂 512d 兼容视图。`
+        : '当前 Core 暂未启用向量底座管理接口（向后兼容降级展示）。';
+      activeBadge.textContent = '活跃档位: 离线兼容';
+      searchBadge.textContent = '实际热检索: —';
+      recBadge.style.display = 'none';
+      hwMetaEl.textContent = '升级 Core 至 v3.1.1+ 后可一键按需下载并切换 Qwen3-Embedding-0.6B (1024d)。';
+      tiersEl.innerHTML = '';
+      dlBox.style.display = 'none';
+      buildBox.style.display = 'none';
+      actionsEl.innerHTML = '';
+      clearEmbedderPoll();
+      return;
+    }
+
+    noticeEl.style.display = 'none';
+    const activeTier = String(emb.activeTier || 'bge-small-zh');
+    const effectiveTier = String(emb.effectiveSearchTier || activeTier);
+    const recommendedTier = String(emb.recommendedTier || 'bge-small-zh');
+    const hw = emb.hardware || {};
+    const tiers = Array.isArray(emb.tiers) ? emb.tiers : [];
+    const dl = emb.download || {};
+    const buildJob = emb.buildJob || {};
+    const dlState = String(dl.state || 'idle');
+    const isDownloading = dlState === 'downloading';
+    const isBuilding = Boolean(buildJob.running);
+
+    if (embedderPrevDlState === 'downloading' && (dlState === 'ready' || dlState === 'idle')) {
+      const qwenReady = tiers.some((t) => t.tier === 'qwen3-0.6b' && t.installed);
+      if (qwenReady) notify('Qwen3-Embedding-0.6B (1024d) 下载完成，可随时一键切换激活', 'ok');
+    } else if (embedderPrevDlState === 'downloading' && dlState === 'error') {
+      notify(`向量底座下载失败：${dl.error || '网络异常'}`, 'error');
+    }
+    if (embedderPrevBuildRunning && !isBuilding) {
+      if (buildJob.lastError) notify(`后台建窗结束但有告警：${buildJob.lastError}`, 'warn');
+      else notify(`后台增量建窗本批完成：已处理 ${Number(buildJob.processedWords || 0)} 词，写入 ${Number(buildJob.writtenWindows || 0)} 句窗`, 'ok');
+    }
+    embedderPrevDlState = dlState;
+    embedderPrevBuildRunning = isBuilding;
+
+    activeBadge.textContent = `活跃档位: ${activeTier}`;
+    searchBadge.textContent = `实际热检索: ${effectiveTier}`;
+    recBadge.style.display = recommendedTier === 'qwen3-0.6b' ? 'inline-flex' : 'none';
+
+    const gpuText = hw.gpuName ? `${hw.gpuName}${hw.hasDiscreteGpu ? ' (独显)' : ''}` : (hw.hasDiscreteGpu ? '独立显卡' : '核显 / CPU');
+    const ramText = Number(hw.totalRamGb) > 0 ? `${Number(hw.totalRamGb).toFixed(1)} GB 内存` : '内存未知';
+    const hotHint = activeTier !== effectiveTier
+      ? ` · 当前处于零停机热过渡（覆盖率达标前自动由 ${effectiveTier} 兜底热检索）`
+      : '';
+    hwMetaEl.textContent = `硬件探测：${gpuText} · ${ramText} · 推荐档位 ${recommendedTier}${hotHint}`;
+
+    tiersEl.innerHTML = tiers.map((t) => {
+      const tierId = String(t.tier || '');
+      const isQwen = tierId === 'qwen3-0.6b';
+      const isRec = tierId === recommendedTier && isQwen;
+      const isActive = Boolean(t.active) || tierId === activeTier;
+      const isEff = tierId === effectiveTier;
+      const covPct = Math.max(0, Math.min(100, Number(t.coveragePct || 0)));
+      const borderCol = isActive ? 'var(--accent-ice)' : (isRec ? 'var(--status-ok-border)' : 'var(--border-subtle)');
+      const barCol = isQwen ? 'var(--accent-violet)' : 'var(--accent-ice)';
+      const badges = [
+        t.bundled ? '<span class="as-badge" style="font-size:11px">出厂内置</span>' : '',
+        t.installed
+          ? '<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">已安装</span>'
+          : '<span class="as-badge" style="font-size:11px">未安装</span>',
+        isActive ? '<span class="as-badge" style="font-size:11px;border-color:var(--accent-ice);color:var(--accent-ice)">当前活跃</span>' : '',
+        isEff ? '<span class="as-badge" style="font-size:11px">热检索生效</span>' : '',
+        isRec ? '<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">硬件推荐</span>' : '',
+      ].filter(Boolean).join('');
+
+      return `
+        <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px solid ${borderCol};background:var(--bg-elevated);display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:6px">
+            <div style="min-width:0">
+              <strong style="font-size:13px;color:var(--text-primary)">${esc(t.displayName || tierId)}</strong>
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);margin-top:2px">${esc(t.modelId || tierId)}</div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px">${badges}</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11px;color:var(--text-secondary)">
+            <span>维度: <strong style="color:var(--text-primary)">${Number(t.dimension || 0)}d</strong> · 体积约 ${Number(t.approxSizeMb || 0)} MB</span>
+            <span style="font-variant-numeric:tabular-nums">已建句窗: <strong style="color:var(--text-primary)">${Number(t.windowCount || 0).toLocaleString()}</strong></span>
+          </div>
+          <div>
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:4px">
+              <span>句窗覆盖率</span>
+              <span style="font-family:var(--font-mono);color:var(--text-primary)">${covPct.toFixed(covPct % 1 === 0 ? 0 : 1)}%</span>
+            </div>
+            <div style="height:7px;border-radius:999px;background:var(--bg-input);overflow:hidden;border:1px solid var(--border-subtle)">
+              <div style="height:100%;width:${covPct}%;background:${barCol};transition:width 240ms ease"></div>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    if (isDownloading || (dlState === 'error' && dl.error)) {
+      const pct = Math.max(0, Math.min(100, Number(dl.pct || 0)));
+      dlBox.style.display = 'block';
+      dlBox.innerHTML = isDownloading
+        ? `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px">
+            <span style="color:var(--text-primary)">正在后台下载 <strong>${esc(dl.activeTier || 'qwen3-0.6b')}</strong>（${esc(formatBytes(dl.bytesDownloaded))}${Number(dl.bytesTotal) > 0 ? ' / ' + esc(formatBytes(dl.bytesTotal)) : ''}）</span>
+            <span style="font-family:var(--font-mono);color:var(--accent-ice)">${pct}%</span>
+          </div>
+          <div style="height:7px;border-radius:999px;background:var(--bg-input);overflow:hidden;margin-top:6px;border:1px solid var(--border-subtle)">
+            <div style="height:100%;width:${pct}%;background:var(--accent-ice);transition:width 240ms ease"></div>
+          </div>
+        `
+        : `<div style="font-size:12px;color:var(--status-bad)">上次下载失败：${esc(dl.error)}</div>`;
+    } else {
+      dlBox.style.display = 'none';
+      dlBox.innerHTML = '';
+    }
+
+    if (isBuilding || buildJob.lastError || Number(buildJob.writtenWindows || 0) > 0) {
+      buildBox.style.display = 'block';
+      const statusText = isBuilding
+        ? `后台增量建窗进行中（${esc(buildJob.tier || activeTier)}）· 已处理 ${Number(buildJob.processedWords || 0)} 词 · 新写 ${Number(buildJob.writtenWindows || 0)} 句窗`
+        : `最近建窗记录（${esc(buildJob.tier || activeTier)}）· 已处理 ${Number(buildJob.processedWords || 0)} 词 · 写入 ${Number(buildJob.writtenWindows || 0)} 句窗`;
+      buildBox.innerHTML = `
+        <div style="font-size:12px;color:${isBuilding ? 'var(--accent-ice)' : 'var(--text-secondary)'}">${statusText}</div>
+        ${buildJob.lastError ? `<div style="font-size:11px;color:var(--status-warn);margin-top:4px">建窗提示：${esc(buildJob.lastError)}</div>` : ''}
+      `;
+    } else {
+      buildBox.style.display = 'none';
+      buildBox.innerHTML = '';
+    }
+
+    const qwenTier = tiers.find((t) => t.tier === 'qwen3-0.6b');
+    const qwenInstalled = Boolean(qwenTier && qwenTier.installed);
+    const qwenSize = Number((qwenTier && qwenTier.approxSizeMb) || 596);
+    const btns = [];
+
+    if (!qwenInstalled) {
+      btns.push(`<button id="v31EmbInstallBtn" class="as-btn as-btn-primary as-btn-sm" type="button" ${embedderBusy || isDownloading ? 'disabled' : ''}>${isDownloading ? `下载中 ${Number(dl.pct || 0)}%…` : `一键下载 Qwen3-0.6B (~${qwenSize} MB)`}</button>`);
+    } else if (activeTier !== 'qwen3-0.6b') {
+      btns.push(`<button id="v31EmbActivateQwenBtn" class="as-btn as-btn-primary as-btn-sm" type="button" ${embedderBusy ? 'disabled' : ''}>切换激活 (双库共存零覆盖)</button>`);
+    } else {
+      btns.push(`<button id="v31EmbBuildBtn" class="as-btn as-btn-primary as-btn-sm" type="button" ${embedderBusy || isBuilding ? 'disabled' : ''}>${isBuilding ? '后台增量建窗中…' : '后台增量建窗 (2000 词)'}</button>`);
+      btns.push(`<button id="v31EmbSwitchBgeBtn" class="as-btn as-btn-ghost as-btn-sm" type="button" ${embedderBusy ? 'disabled' : ''}>一键切回 bge-small-zh (512d)</button>`);
+    }
+    actionsEl.innerHTML = btns.join('');
+
+    const installBtn = rootEl.querySelector('#v31EmbInstallBtn');
+    if (installBtn) {
+      installBtn.addEventListener('click', () => runEmbedderAction('install', { tier: 'qwen3-0.6b', useMirror: embedderUseMirror }));
+    }
+    const actQwenBtn = rootEl.querySelector('#v31EmbActivateQwenBtn');
+    if (actQwenBtn) {
+      actQwenBtn.addEventListener('click', () => runEmbedderAction('activate', { tier: 'qwen3-0.6b', startBuild: true }));
+    }
+    const buildBtn = rootEl.querySelector('#v31EmbBuildBtn');
+    if (buildBtn) {
+      buildBtn.addEventListener('click', () => runEmbedderAction('build', { tier: 'qwen3-0.6b', maxWords: 2000 }));
+    }
+    const switchBgeBtn = rootEl.querySelector('#v31EmbSwitchBgeBtn');
+    if (switchBgeBtn) {
+      switchBgeBtn.addEventListener('click', () => runEmbedderAction('activate', { tier: 'bge-small-zh', startBuild: false }));
+    }
+
+    scheduleEmbedderPoll(emb);
+  }
+
   async function refresh() {
-    const [stRes, trRes, fitRes, darRes, v31Res] = await Promise.all([
+    const [stRes, trRes, fitRes, darRes, v31Res, embRes] = await Promise.all([
       apiGet('/api/echo/kernel/status'),
       apiGet('/api/echo/kernel/traces?limit=20'),
       apiGet('/api/echo/kernel/fitness?limit=30'),
       apiGet('/api/echo/darwin/status'),
       apiGet('/api/echo/v31/overview').catch((e) => ({ ok: false, error: String(e && e.message || e) })),
+      apiGet('/api/echo/embedder/status').catch((e) => ({ ok: false, error: String(e && e.message || e) })),
     ]);
     const st = (stRes && stRes.data) || stRes || {};
     const tr = (trRes && trRes.data) || trRes || {};
     const fit = (fitRes && fitRes.data) || fitRes || {};
     const dar = (darRes && darRes.data) || darRes || {};
     const v31 = (v31Res && v31Res.data) || v31Res || { ok: false };
+    const emb = (embRes && embRes.data) || embRes || { ok: false };
 
     renderKpis(st);
     renderV31(v31);
+    renderEmbedder(emb);
 
     const l0List = Array.isArray(fit.l0Reflex) ? fit.l0Reflex : [];
     const l2List = Array.isArray(fit.l2Dormant) ? fit.l2Dormant : [];

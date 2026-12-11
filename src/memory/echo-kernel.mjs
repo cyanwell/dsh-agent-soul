@@ -47,6 +47,11 @@ import {
 } from './echo-conditions.mjs';
 import { createBlindspotStore } from './echo-blindspot.mjs';
 import { createDefaultDarwinEvaluator } from './darwin-evaluator.mjs';
+import {
+  getDefaultEmbedderManager,
+  hasWindowVectorsForTier,
+} from './echo-embedder-manager.mjs';
+import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
 
 export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
 
@@ -260,6 +265,12 @@ export function createEchoMemoryKernel(options = {}) {
     dataDir,
     filePath: options.blindspotPath || null,
   });
+  const embedderManager = options.embedderManager
+    || (dataDir ? getDefaultEmbedderManager(dataDir, { modelsRoot, resolveDbPath: metaPathResolver }) : null);
+  const embedderFactory = typeof options.embedderFactory === 'function'
+    ? options.embedderFactory
+    : (tier) => createEchoEmbedder({ tier, dataDir, modelsRoot });
+  const cachedEmbedderByTier = new Map();
   let lastHygieneScan = null;
   let recentNegativeConditionExcluded = 0;
 
@@ -449,6 +460,32 @@ export function createEchoMemoryKernel(options = {}) {
     }
   }
 
+  async function resolveActiveEmbedder(db, explicitEmbedder, vectorDb = null) {
+    if (explicitEmbedder) return { embedder: explicitEmbedder, tier: explicitEmbedder.tier || null };
+    if (!embedderManager) return { embedder: null, tier: null };
+    try {
+      const effectiveTier = embedderManager.getEffectiveSearchTier(db, { vectorDb });
+      const hasVecs = effectiveTier === 'qwen3-0.6b'
+        ? true
+        : hasWindowVectorsForTier(db, 'bge-small-zh', { vectorDb });
+      if (!hasVecs) return { embedder: null, tier: effectiveTier };
+      let promise = cachedEmbedderByTier.get(effectiveTier);
+      if (!promise) {
+        promise = Promise.resolve().then(() => embedderFactory(effectiveTier));
+        cachedEmbedderByTier.set(effectiveTier, promise);
+        promise.catch(() => {
+          if (cachedEmbedderByTier.get(effectiveTier) === promise) {
+            cachedEmbedderByTier.delete(effectiveTier);
+          }
+        });
+      }
+      const loaded = await promise;
+      return { embedder: loaded || null, tier: effectiveTier };
+    } catch {
+      return { embedder: null, tier: null };
+    }
+  }
+
   function recordTrace(trace) {
     recentTraces.unshift(trace);
     if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
@@ -506,6 +543,7 @@ export function createEchoMemoryKernel(options = {}) {
         effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1',
         null,
       );
+      const { embedder: resolvedEmbedder } = await resolveActiveEmbedder(db, embedder, vectorDb);
 
       let res;
       if (typeof engine.evokeMemory === 'function') {
@@ -513,7 +551,7 @@ export function createEchoMemoryKernel(options = {}) {
           db,
           mode: effectiveMode,
           limit: Math.max(limit + activeSet.size, limit),
-          embedder,
+          embedder: resolvedEmbedder,
           vectorDb,
           rerankerFn,
           viewer,
@@ -522,7 +560,7 @@ export function createEchoMemoryKernel(options = {}) {
       } else {
         res = await echoHybridSearch(db, q, {
           limit: Math.max(limit + activeSet.size, limit),
-          embedder,
+          embedder: resolvedEmbedder,
           vectorDb,
           rerankerFn,
           viewer,
@@ -1142,6 +1180,7 @@ export function createEchoMemoryKernel(options = {}) {
       cachedOnnxReranker = null;
       cachedOnnxTier = null;
     }
+    cachedEmbedderByTier.clear();
     closeCachedReadonlyStore();
   }
 
@@ -1166,6 +1205,7 @@ export function createEchoMemoryKernel(options = {}) {
     resolveBlindspot,
     fitnessStore,
     blindspotStore,
+    embedderManager,
     close,
   };
 }

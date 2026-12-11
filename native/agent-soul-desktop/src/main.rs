@@ -2145,6 +2145,7 @@ impl AgentSoulApp {
         self.api.fetch_harnesses();
         self.api.fetch_index_status();
         self.api.fetch_reranker_status(false);
+        self.api.fetch_echo_embedder_status();
         self.api.fetch_autonomy();
     }
 
@@ -2216,6 +2217,7 @@ impl AgentSoulApp {
                 self.api.fetch_index_status();
                 self.api.fetch_setup_status();
                 self.api.fetch_reranker_status(false);
+                self.api.fetch_echo_embedder_status();
             }
             SetupWizardAction::TriggerIndexSync => {
                 self.api.trigger_index_sync();
@@ -2232,6 +2234,10 @@ impl AgentSoulApp {
             }
             SetupWizardAction::UninstallReranker { tier } => {
                 self.api.uninstall_reranker(tier);
+            }
+            SetupWizardAction::InstallFlagshipEmbedder { use_mirror } => {
+                self.api
+                    .echo_embedder_install("qwen3-0.6b".to_string(), use_mirror);
             }
             SetupWizardAction::ToggleAutonomy(enabled) => {
                 self.api
@@ -3861,6 +3867,128 @@ impl AgentSoulApp {
                         Err(e) => {
                             self.panels.echo_v3.v31_error = Some(e.clone());
                             self.show_toast(format!("标记盲区失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoEmbedderStatus(res) => {
+                    self.panels.echo_v3.embedder_loading = false;
+                    if let Some((msg, ok)) =
+                        self.setup_wizard
+                            .apply_api_event(&ApiEvent::EchoEmbedderStatus(res.clone()))
+                    {
+                        self.show_toast(msg, ok);
+                    }
+                    match res {
+                        Ok(st) => {
+                            if st.ok {
+                                self.panels.echo_v3.embedder_error = None;
+                            } else if let Some(err) = st.error.clone() {
+                                self.panels.echo_v3.embedder_error = Some(err);
+                            }
+                            if st.download.state.eq_ignore_ascii_case("downloading")
+                                || st.build_job.running
+                            {
+                                self.panels.echo_v3.last_embedder_poll = Instant::now();
+                            }
+                            self.panels.echo_v3.embedder_status = Some(st);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.embedder_error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::EchoEmbedderInstall {
+                    tier,
+                    use_mirror,
+                    result,
+                } => {
+                    self.panels.echo_v3.embedder_busy = false;
+                    if let Some((msg, ok)) =
+                        self.setup_wizard.apply_api_event(&ApiEvent::EchoEmbedderInstall {
+                            tier: tier.clone(),
+                            use_mirror,
+                            result: result.clone(),
+                        })
+                    {
+                        self.panels.echo_v3.embedder_message = Some(msg.clone());
+                        if ok {
+                            self.panels.echo_v3.embedder_error = None;
+                        } else {
+                            self.panels.echo_v3.embedder_error = Some(msg.clone());
+                        }
+                        self.show_toast(msg, ok);
+                    }
+                    if let Ok(ref r) = result {
+                        if r.ok {
+                            if let (Some(st), Some(dl)) =
+                                (self.panels.echo_v3.embedder_status.as_mut(), r.download.as_ref())
+                            {
+                                st.download = dl.clone();
+                            }
+                            self.panels.echo_v3.last_embedder_poll = Instant::now();
+                            self.api.fetch_echo_embedder_status();
+                        }
+                    }
+                }
+                ApiEvent::EchoEmbedderActivate { tier, result } => {
+                    self.panels.echo_v3.embedder_busy = false;
+                    match result {
+                        Ok(resp) if resp.ok => {
+                            let active = resp.active_tier.as_deref().unwrap_or(tier.as_str());
+                            let eff = resp
+                                .effective_search_tier
+                                .as_deref()
+                                .unwrap_or(active);
+                            let suffix = if resp.build_started {
+                                "，后台已自动开始增量建窗"
+                            } else {
+                                ""
+                            };
+                            let msg = format!(
+                                "已切换向量底座至 {active}（实际热检索: {eff}）{suffix}"
+                            );
+                            self.panels.echo_v3.embedder_message = Some(msg.clone());
+                            self.panels.echo_v3.embedder_error = None;
+                            self.show_toast(msg, true);
+                            self.panels.echo_v3.embedder_loading = true;
+                            self.api.fetch_echo_embedder_status();
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .unwrap_or_else(|| format!("切换向量底座 {tier} 失败"));
+                            self.panels.echo_v3.embedder_error = Some(err.clone());
+                            self.show_toast(format!("切换向量底座失败：{err}"), false);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.embedder_error = Some(e.clone());
+                            self.show_toast(format!("切换向量底座失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoEmbedderBuildWindows { tier, result } => {
+                    self.panels.echo_v3.embedder_busy = false;
+                    match result {
+                        Ok(resp) if resp.ok => {
+                            let msg = resp.message.unwrap_or_else(|| {
+                                format!("已启动 {tier} 后台增量建窗任务")
+                            });
+                            self.panels.echo_v3.embedder_message = Some(msg.clone());
+                            self.panels.echo_v3.embedder_error = None;
+                            self.panels.echo_v3.last_embedder_poll = Instant::now();
+                            self.show_toast(msg, true);
+                            self.api.fetch_echo_embedder_status();
+                        }
+                        Ok(resp) => {
+                            let err = resp
+                                .error
+                                .unwrap_or_else(|| format!("启动 {tier} 后台增量建窗失败"));
+                            self.panels.echo_v3.embedder_error = Some(err.clone());
+                            self.show_toast(format!("启动增量建窗失败：{err}"), false);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.embedder_error = Some(e.clone());
+                            self.show_toast(format!("启动增量建窗失败：{e}"), false);
                         }
                     }
                 }
@@ -10509,7 +10637,16 @@ impl eframe::App for AgentSoulApp {
             if self.setup_wizard.should_poll_reranker_status() {
                 self.api.fetch_reranker_status(false);
             }
-            if self.setup_wizard.open && self.setup_wizard.is_reranker_downloading() {
+            if self.setup_wizard.should_poll_embedder_status()
+                || self.panels.echo_v3.should_poll_embedder_status()
+            {
+                self.api.fetch_echo_embedder_status();
+            }
+            if (self.setup_wizard.open
+                && (self.setup_wizard.is_reranker_downloading()
+                    || self.setup_wizard.is_embedder_downloading()))
+                || self.panels.echo_v3.is_embedder_job_active()
+            {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
             if let Some(wiz_act) = render_setup_wizard_modal(
