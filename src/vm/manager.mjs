@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 
@@ -29,6 +30,7 @@ export class SoulVmManager {
     this.defaultStorageRoot = path.join(this.dataDir, 'vms');
     this.qemuDir = opts.qemuDir ? path.resolve(opts.qemuDir) : path.join(this.dataDir, 'runtime', 'qemu');
     this._running = new Map(); // id -> { proc, pid, vncPort, vncDisplay, qmpPort, startedAt, accel, cores, memoryMb }
+    this._lastScreenSize = new Map(); // id -> { width, height }
     this._engineInstall = { state: 'idle', percent: 0, downloadedBytes: 0, totalBytes: 0, message: '', error: null };
   }
 
@@ -56,43 +58,57 @@ export class SoulVmManager {
         fs.mkdirSync(this.qemuDir, { recursive: true });
         let url = typeof opts.url === 'string' && opts.url.trim() ? opts.url.trim() : '';
         if (!url) {
-          const idxRes = await fetch('https://qemu.weilnetz.de/w64/');
-          if (!idxRes.ok) throw new Error(`拉取 QEMU 列表失败: HTTP ${idxRes.status}`);
-          const html = await idxRes.text();
-          const matches = [...html.matchAll(/qemu-w64-setup-[0-9]{8}\.exe/g)].map((m) => m[0]);
-          const latest = matches.length ? matches[matches.length - 1] : null;
-          if (!latest) throw new Error('未能从官方索引解析到最新 QEMU 安装包');
-          url = `https://qemu.weilnetz.de/w64/${latest}`;
+          // 默认锁定 2025 正式稳定版（避免 2026 RC 开发版漏打包运行库 DLL 导致 0xC0000135）
+          url = 'https://qemu.weilnetz.de/w64/2025/qemu-w64-setup-20251224.exe';
         }
 
-        this._engineInstall = { ...this._engineInstall, state: 'downloading', message: `正在下载 ${path.basename(url)}…` };
-        const res = await fetch(url);
-        if (!res.ok || !res.body) throw new Error(`下载失败: HTTP ${res.status}`);
-        const totalBytes = Number(res.headers.get('content-length')) || 0;
-        let downloadedBytes = 0;
+        this._engineInstall = { ...this._engineInstall, state: 'downloading', message: `正在连接 ${path.basename(url)}…` };
+        let totalBytes = 0;
+        try {
+          const headRes = await fetch(url, { method: 'HEAD' });
+          if (headRes.ok) totalBytes = Number(headRes.headers.get('content-length')) || 0;
+        } catch { /* ignore */ }
 
-        const out = fs.createWriteStream(tmpSetup);
-        const reader = res.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          out.write(Buffer.from(value));
-          downloadedBytes += value.byteLength;
-          const percent = totalBytes > 0 ? Math.min(95, Math.round((downloadedBytes / totalBytes) * 95)) : 0;
-          this._engineInstall = {
-            state: 'downloading',
-            percent,
-            downloadedBytes,
-            totalBytes,
-            message: `正在下载 QEMU 引擎 (${(downloadedBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB)…`,
-            error: null,
-          };
-        }
-        await new Promise((resolve, reject) => { out.end(() => resolve()); out.on('error', reject); });
+        // 使用系统原生 curl.exe 单线程稳定下载 + 自动断点续传（彻底避免 Node fetch 长连接 terminated）
+        await new Promise((resolve, reject) => {
+          const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
+          const p = spawn(curlBin, ['-fL', '-C', '-', '--retry', '5', '--retry-delay', '2', '-sS', '-o', tmpSetup, url], {
+            windowsHide: true,
+            stdio: ['ignore', 'ignore', 'pipe'],
+          });
+          let stderr = '';
+          if (p.stderr) p.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+          const timer = setInterval(() => {
+            try {
+              if (fs.existsSync(tmpSetup)) {
+                const downloadedBytes = fs.statSync(tmpSetup).size;
+                const percent = totalBytes > 0 ? Math.min(95, Math.round((downloadedBytes / totalBytes) * 95)) : 10;
+                this._engineInstall = {
+                  state: 'downloading',
+                  percent,
+                  downloadedBytes,
+                  totalBytes,
+                  message: totalBytes > 0
+                    ? `正在下载 QEMU 引擎 (${(downloadedBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB)…`
+                    : `正在下载 QEMU 引擎 (${(downloadedBytes / 1048576).toFixed(1)} MB)…`,
+                  error: null,
+                };
+              }
+            } catch { /* ignore */ }
+          }, 500);
+          p.once('error', (err) => { clearInterval(timer); reject(err); });
+          p.once('exit', (code) => {
+            clearInterval(timer);
+            if (code === 0) resolve();
+            else reject(new Error(stderr.trim() || `curl 退出码: ${code}`));
+          });
+        });
+        const downloadedBytes = fs.existsSync(tmpSetup) ? fs.statSync(tmpSetup).size : 0;
 
         this._engineInstall = { ...this._engineInstall, state: 'installing', percent: 96, message: '正在静默释放 QEMU 引擎到独立运行目录…' };
         await new Promise((resolve, reject) => {
-          const p = spawn(tmpSetup, ['/S', `/D=${this.qemuDir}`], { windowsHide: true, stdio: 'ignore' });
+          const psCmd = `Start-Process -FilePath '${tmpSetup.replace(/'/g, "''")}' -ArgumentList '/S','/D=${this.qemuDir.replace(/'/g, "''")}' -Verb RunAs -Wait`;
+          const p = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], { windowsHide: true, stdio: 'ignore' });
           p.once('error', reject);
           p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`安装器退出码: ${code}`))));
         });
@@ -115,15 +131,224 @@ export class SoulVmManager {
     return { ok: true, started: true, status: this.getEngineInstallStatus() };
   }
 
-  getSettings() {
-    let custom = {};
+  _readRawSettings() {
     try {
-      if (fs.existsSync(this.configFile)) custom = JSON.parse(fs.readFileSync(this.configFile, 'utf8'));
+      if (fs.existsSync(this.configFile)) return JSON.parse(fs.readFileSync(this.configFile, 'utf8'));
     } catch { /* ignore */ }
+    return {};
+  }
+
+  _writeRawSettings(obj) {
+    fs.mkdirSync(path.dirname(this.configFile), { recursive: true });
+    fs.writeFileSync(this.configFile, JSON.stringify(obj, null, 2), 'utf8');
+  }
+
+  getSettings() {
+    const custom = this._readRawSettings();
     const storageRoot = typeof custom.storageRoot === 'string' && custom.storageRoot.trim()
       ? path.resolve(custom.storageRoot.trim())
       : this.defaultStorageRoot;
-    return { storageRoot, defaultStorageRoot: this.defaultStorageRoot, qemuDir: this.qemuDir };
+    const exe = process.platform === 'win32' ? '.exe' : '';
+    let qemuEngines = Array.isArray(custom.qemuEngines)
+      ? custom.qemuEngines.filter((e) => e && typeof e.name === 'string' && typeof e.path === 'string')
+      : [];
+    const fallbackDir = typeof custom.qemuDir === 'string' && custom.qemuDir.trim()
+      ? path.resolve(custom.qemuDir.trim())
+      : this.qemuDir;
+    if (qemuEngines.length === 0 && fs.existsSync(path.join(fallbackDir, `qemu-system-x86_64${exe}`))) {
+      qemuEngines = [{ name: path.basename(fallbackDir) || 'qemu', path: fallbackDir }];
+    }
+    let activeEngineName = typeof custom.activeEngineName === 'string' ? custom.activeEngineName : '';
+    const activeEng = qemuEngines.find((e) => e.name === activeEngineName) || qemuEngines[0] || null;
+    if (activeEng) activeEngineName = activeEng.name;
+    const customQemuDir = activeEng ? path.resolve(activeEng.path) : fallbackDir;
+
+    let savedIsos = Array.isArray(custom.savedIsos)
+      ? custom.savedIsos.filter((e) => e && typeof e.name === 'string' && typeof e.path === 'string')
+      : [];
+    let lastIsoPath = typeof custom.lastIsoPath === 'string' ? custom.lastIsoPath.trim() : '';
+    if (savedIsos.length === 0 && fs.existsSync(storageRoot)) {
+      try {
+        for (const ent of fs.readdirSync(storageRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const cfgPath = path.join(storageRoot, ent.name, 'vm.json');
+          if (!fs.existsSync(cfgPath)) continue;
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          if (cfg && typeof cfg.isoPath === 'string' && cfg.isoPath.trim()) {
+            const p = path.resolve(cfg.isoPath.trim());
+            const n = path.basename(p);
+            if (!savedIsos.some((x) => x.path.toLowerCase() === p.toLowerCase())) {
+              savedIsos.push({ name: n, path: p });
+            }
+            if (!lastIsoPath) lastIsoPath = p;
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    return {
+      storageRoot,
+      defaultStorageRoot: this.defaultStorageRoot,
+      qemuDir: customQemuDir,
+      qemuEngines,
+      activeEngineName,
+      savedIsos,
+      lastIsoPath,
+    };
+  }
+
+  selectActiveEngine(name) {
+    const clean = typeof name === 'string' ? name.trim() : '';
+    const cur = this.getSettings();
+    const hit = cur.qemuEngines.find((e) => e.name === clean);
+    if (!hit) return { ok: false, error: `未找到名为「${clean}」的 QEMU 引擎` };
+    const raw = this._readRawSettings();
+    raw.qemuEngines = cur.qemuEngines;
+    raw.activeEngineName = hit.name;
+    raw.qemuDir = hit.path;
+    this._writeRawSettings(raw);
+    this.qemuDir = hit.path;
+    return { ok: true, engine: hit, settings: this.getSettings() };
+  }
+
+  removeEngine(name) {
+    const clean = typeof name === 'string' ? name.trim() : '';
+    const cur = this.getSettings();
+    const next = cur.qemuEngines.filter((e) => e.name !== clean);
+    if (next.length === cur.qemuEngines.length) {
+      return { ok: false, error: `未找到名为「${clean}」的 QEMU 引擎` };
+    }
+    const raw = this._readRawSettings();
+    raw.qemuEngines = next;
+    if (cur.activeEngineName === clean) {
+      raw.activeEngineName = next[0] ? next[0].name : '';
+      raw.qemuDir = next[0] ? next[0].path : this.qemuDir;
+    }
+    this._writeRawSettings(raw);
+    return { ok: true, removed: clean, settings: this.getSettings() };
+  }
+
+  removeIsoEntry(rawPath) {
+    const clean = typeof rawPath === 'string' ? rawPath.trim() : '';
+    const cur = this.getSettings();
+    const next = cur.savedIsos.filter((e) => e.path.toLowerCase() !== clean.toLowerCase());
+    const raw = this._readRawSettings();
+    raw.savedIsos = next;
+    if (cur.lastIsoPath && cur.lastIsoPath.toLowerCase() === clean.toLowerCase()) {
+      raw.lastIsoPath = next[0] ? next[0].path : '';
+    }
+    this._writeRawSettings(raw);
+    return { ok: true, removed: clean, settings: this.getSettings() };
+  }
+
+  saveIsoEntry(rawPath, { overwrite = false } = {}) {
+    const clean = typeof rawPath === 'string' ? rawPath.trim().replace(/^["']|["']$/g, '') : '';
+    if (!clean) return { ok: false, error: 'ISO 路径不能为空' };
+    const abs = path.resolve(clean);
+    const name = path.basename(abs);
+    const cur = this.getSettings();
+    const list = [...cur.savedIsos];
+    const samePathIdx = list.findIndex((e) => e.path.toLowerCase() === abs.toLowerCase());
+    if (samePathIdx >= 0) {
+      const [existing] = list.splice(samePathIdx, 1);
+      list.unshift(existing);
+    } else {
+      const sameNameIdx = list.findIndex((e) => e.name.toLowerCase() === name.toLowerCase());
+      if (sameNameIdx >= 0) {
+        if (!overwrite) {
+          return {
+            ok: false,
+            code: 'ISO_NAME_CONFLICT',
+            name,
+            existingPath: list[sameNameIdx].path,
+            newPath: abs,
+            message: `已存在同名 ISO「${name}」，是否替换为新路径？`,
+          };
+        }
+        list.splice(sameNameIdx, 1);
+      }
+      list.unshift({ name, path: abs });
+    }
+    const raw = this._readRawSettings();
+    raw.savedIsos = list;
+    raw.lastIsoPath = abs;
+    this._writeRawSettings(raw);
+    return { ok: true, entry: { name, path: abs }, settings: this.getSettings() };
+  }
+
+  /** 从用户手动下载的本地 .exe 安装包或已解压 QEMU 目录直接导入引擎（支持多引擎共存，同名询问是否替换） */
+  importLocalEngine(rawPath, { overwrite = false } = {}) {
+    const clean = typeof rawPath === 'string' ? rawPath.trim().replace(/^["']|["']$/g, '') : '';
+    if (!clean) return { ok: false, error: '请输入本地 QEMU 安装包 (.exe) 或目录路径' };
+    const abs = path.resolve(clean);
+    if (!fs.existsSync(abs)) return { ok: false, error: `路径不存在：${abs}` };
+
+    const st = fs.statSync(abs);
+    const engineName = st.isDirectory()
+      ? (path.basename(abs) || 'qemu-local')
+      : path.basename(abs, path.extname(abs));
+    const cur = this.getSettings();
+    const conflictIdx = cur.qemuEngines.findIndex((e) => e.name.toLowerCase() === engineName.toLowerCase());
+    if (conflictIdx >= 0 && !overwrite) {
+      return {
+        ok: false,
+        code: 'ENGINE_NAME_CONFLICT',
+        name: engineName,
+        existingPath: cur.qemuEngines[conflictIdx].path,
+        newPath: abs,
+        message: `已存在同名 QEMU 引擎「${engineName}」，是否替换？`,
+      };
+    }
+
+    const upsertEngine = (name, targetDir) => {
+      const latest = this.getSettings();
+      const engines = latest.qemuEngines.filter((e) => e.name.toLowerCase() !== name.toLowerCase());
+      engines.unshift({ name, path: targetDir });
+      const raw = this._readRawSettings();
+      raw.qemuEngines = engines;
+      raw.activeEngineName = name;
+      raw.qemuDir = targetDir;
+      this._writeRawSettings(raw);
+      this.qemuDir = targetDir;
+    };
+
+    if (st.isDirectory()) {
+      const exe = process.platform === 'win32' ? '.exe' : '';
+      const sys = path.join(abs, `qemu-system-x86_64${exe}`);
+      if (!fs.existsSync(sys)) {
+        return { ok: false, error: `该目录下未找到 qemu-system-x86_64${exe}` };
+      }
+      upsertEngine(engineName, abs);
+      this._engineInstall = { state: 'done', percent: 100, downloadedBytes: 0, totalBytes: 0, message: `已添加并切换 QEMU 引擎「${engineName}」`, error: null };
+      return { ok: true, mode: 'directory', engineName, status: this.getEngineInstallStatus() };
+    }
+
+    if (!abs.toLowerCase().endsWith('.exe')) {
+      return { ok: false, error: '仅支持导入 .exe 安装包或已解压的 QEMU 文件夹' };
+    }
+
+    // 多引擎共存：每个 .exe 安装包释放到独立子目录 runtime/qemu-engines/<engineName>
+    const targetDir = path.join(this.dataDir, 'runtime', 'qemu-engines', engineName);
+    this._engineInstall = { state: 'installing', percent: 50, downloadedBytes: 0, totalBytes: 0, message: `正在静默导入本地安装包 ${path.basename(abs)}…`, error: null };
+    (async () => {
+      try {
+        fs.mkdirSync(targetDir, { recursive: true });
+        await new Promise((resolve, reject) => {
+          const psCmd = `Start-Process -FilePath '${abs.replace(/'/g, "''")}' -ArgumentList '/S','/D=${targetDir.replace(/'/g, "''")}' -Verb RunAs -Wait`;
+          const p = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], { windowsHide: true, stdio: 'ignore' });
+          p.once('error', reject);
+          p.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`安装器退出码: ${code}`))));
+        });
+        const exe = process.platform === 'win32' ? '.exe' : '';
+        if (!fs.existsSync(path.join(targetDir, `qemu-system-x86_64${exe}`))) {
+          throw new Error('释放完成但未检测到 qemu-system-x86_64.exe');
+        }
+        upsertEngine(engineName, targetDir);
+        this._engineInstall = { state: 'done', percent: 100, downloadedBytes: 0, totalBytes: 0, message: `QEMU 引擎「${engineName}」导入完成并已切换！`, error: null };
+      } catch (e) {
+        this._engineInstall = { state: 'error', percent: 0, downloadedBytes: 0, totalBytes: 0, message: `导入失败：${String((e && e.message) || e)}`, error: String((e && e.message) || e) };
+      }
+    })();
+    return { ok: true, mode: 'installer', started: true, engineName, status: this.getEngineInstallStatus() };
   }
 
   setStorageRoot(nextDir) {
@@ -163,7 +388,8 @@ export class SoulVmManager {
   resolveQemuBins() {
     const isWin = process.platform === 'win32';
     const exe = isWin ? '.exe' : '';
-    const candidates = [this.qemuDir, path.join(this.qemuDir, 'qemu'), 'C:\\Program Files\\qemu'];
+    const { qemuDir } = this.getSettings();
+    const candidates = [qemuDir, this.qemuDir, path.join(this.qemuDir, 'qemu'), 'C:\\Program Files\\qemu'];
     for (const dir of candidates) {
       const sys = path.join(dir, `qemu-system-x86_64${exe}`);
       const img = path.join(dir, `qemu-img${exe}`);
@@ -212,6 +438,10 @@ export class SoulVmManager {
       recommendedAccel: whpxHint ? 'whpx' : 'tcg',
       storageRoot: settings.storageRoot,
       defaultStorageRoot: settings.defaultStorageRoot,
+      qemuEngines: settings.qemuEngines,
+      activeEngineName: settings.activeEngineName,
+      savedIsos: settings.savedIsos,
+      lastIsoPath: settings.lastIsoPath,
     };
   }
 
@@ -253,6 +483,10 @@ export class SoulVmManager {
 
     const env = this.probeEnvironment();
     const osPreset = VM_OS_PRESETS.includes(spec.osPreset) ? spec.osPreset : 'linux';
+    const firmware = spec.firmware === 'uefi' ? 'uefi' : 'bios';
+    const diskBus = ['virtio-scsi', 'sata', 'nvme'].includes(spec.diskBus)
+      ? spec.diskBus
+      : (osPreset === 'windows' ? 'sata' : 'virtio-scsi');
     const cores = Math.max(1, Math.min(env.maxSafeCores, Number(spec.cores) || 2));
     const memoryMb = Math.max(256, Math.min(env.maxSafeMemMb, Number(spec.memoryMb) || 2048));
     const diskGb = Math.max(2, Math.min(512, Number(spec.diskGb) || 20));
@@ -273,6 +507,8 @@ export class SoulVmManager {
       id: rawId,
       name,
       osPreset,
+      firmware,
+      diskBus,
       cores,
       memoryMb,
       diskGb,
@@ -282,6 +518,8 @@ export class SoulVmManager {
       netMode,
       portForwards,
       display: spec.display === 'window' ? 'window' : 'headless',
+      screenRefreshMs: Math.max(16, Math.min(500, Math.round(Number(spec.screenRefreshMs) || 33))),
+      mouseSyncMs: Math.max(8, Math.min(200, Math.round(Number(spec.mouseSyncMs) || 16))),
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -292,7 +530,12 @@ export class SoulVmManager {
   updateVm(id, patch = {}) {
     const cur = this.getVm(id);
     if (!cur) throw new Error(`虚拟机不存在：${id}`);
-    if (this._running.has(id)) throw new Error('请先关闭虚拟机再修改硬件配置');
+    const hwChanged =
+      (patch.cores !== undefined && Number(patch.cores) !== cur.cores) ||
+      (patch.memoryMb !== undefined && Number(patch.memoryMb) !== cur.memoryMb) ||
+      (patch.netMode !== undefined && patch.netMode !== cur.netMode) ||
+      (patch.isoPath !== undefined && (patch.isoPath ? path.resolve(String(patch.isoPath).trim()) : null) !== cur.isoPath);
+    if (this._running.has(id) && hwChanged) throw new Error('修改 CPU/内存/网络/ISO 等硬件配置前请先关闭虚拟机（刷新率与鼠标同步间隔支持开机热调整）');
 
     const env = this.probeEnvironment();
     const next = {
@@ -306,6 +549,12 @@ export class SoulVmManager {
         ? (patch.isoPath && String(patch.isoPath).trim() ? path.resolve(String(patch.isoPath).trim()) : null)
         : cur.isoPath,
       portForwards: Array.isArray(patch.portForwards) ? patch.portForwards.slice(0, 16) : cur.portForwards,
+      screenRefreshMs: patch.screenRefreshMs !== undefined
+        ? Math.max(16, Math.min(500, Math.round(Number(patch.screenRefreshMs) || 33)))
+        : (cur.screenRefreshMs || 33),
+      mouseSyncMs: patch.mouseSyncMs !== undefined
+        ? Math.max(8, Math.min(200, Math.round(Number(patch.mouseSyncMs) || 16)))
+        : (cur.mouseSyncMs || 16),
       updatedAt: Date.now(),
     };
     delete next.running;
@@ -343,18 +592,27 @@ export class SoulVmManager {
 
     const args = [
       '-name', cfg.name,
-      '-machine', accel === 'whpx' ? 'q35,accel=whpx' : 'q35,accel=tcg',
+      '-machine', accel === 'whpx' ? 'q35,accel=whpx:tcg' : 'q35,accel=tcg',
+      '-cpu', 'Nehalem',
       '-smp', String(cfg.cores),
       '-m', `${cfg.memoryMb}M`,
+      '-device', 'qemu-xhci,id=usb0',
+      '-device', 'usb-tablet,bus=usb0.0',
       '-qmp', `tcp:127.0.0.1:${qmpPort},server,nowait`,
     ];
 
-    // 动态稀疏磁盘 + discard=unmap,detect-zeroes=unmap 防空间泄漏
-    if (isWinGuest) {
+    // 动态稀疏磁盘 + discard=unmap,detect-zeroes=unmap 防空间泄漏（支持 VirtIO-SCSI / SATA / NVMe）
+    const bus = cfg.diskBus || (isWinGuest ? 'sata' : 'virtio-scsi');
+    if (bus === 'sata') {
       args.push(
         '-drive', `id=disk0,file=${cfg.diskPath},format=qcow2,if=none,discard=unmap,detect-zeroes=unmap`,
         '-device', 'ich9-ahci,id=ahci',
         '-device', 'ide-hd,drive=disk0,bus=ahci.0'
+      );
+    } else if (bus === 'nvme') {
+      args.push(
+        '-drive', `id=disk0,file=${cfg.diskPath},format=qcow2,if=none,discard=unmap,detect-zeroes=unmap`,
+        '-device', 'nvme,drive=disk0,serial=soulvm0'
       );
     } else {
       args.push(
@@ -385,9 +643,10 @@ export class SoulVmManager {
     }
 
     if (headless) {
-      args.push('-vnc', `127.0.0.1:${vncDisplay}`, '-display', 'none');
+      args.push('-vga', 'std', '-vnc', `127.0.0.1:${vncDisplay}`, '-display', 'none');
     } else {
-      args.push('-vnc', `127.0.0.1:${vncDisplay}`, '-display', 'sdl');
+      // Windows 上 -vga std + -display gtk,zoom-to-fit=on 窗口事件循环最稳、不卡未响应
+      args.push('-vga', 'std', '-vnc', `127.0.0.1:${vncDisplay}`, '-display', 'gtk,zoom-to-fit=on');
     }
 
     return args;
@@ -427,7 +686,13 @@ export class SoulVmManager {
     const headless = opts.headless !== undefined ? Boolean(opts.headless) : cfg.display !== 'window';
     const args = this.buildQemuArgs(cfg, { accel, vncDisplay, qmpPort, headless });
 
-    const proc = spawn(env.qemu.systemBin, args, { detached: false, stdio: 'ignore', windowsHide: headless });
+    const proc = spawn(env.qemu.systemBin, args, {
+      cwd: env.qemu.dir,
+      env: { ...process.env, PATH: `${env.qemu.dir}${path.delimiter}${process.env.PATH || ''}` },
+      detached: false,
+      stdio: 'ignore',
+      windowsHide: headless,
+    });
     const entry = { proc, pid: proc.pid, vncPort: 5900 + vncDisplay, vncDisplay, qmpPort, startedAt: Date.now(), accel, cores: cfg.cores, memoryMb: cfg.memoryMb };
     this._running.set(id, entry);
     proc.once('exit', () => {
@@ -435,6 +700,25 @@ export class SoulVmManager {
     });
 
     return { ok: true, vm: this._attachRuntime(cfg), accel, vncPort: entry.vncPort, qmpPort };
+  }
+
+  /** 唤起运行中 VM 的可视化窗口到前台（若为静默后台模式则返回 VNC 接入地址） */
+  focusVmWindow(id) {
+    const entry = this._running.get(id);
+    if (!entry) return { ok: false, error: '虚拟机未运行，请先开机' };
+    if (process.platform === 'win32' && entry.pid) {
+      const ps = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class Win { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); }'; $p = Get-Process -Id ${entry.pid} -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0) { [Win]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; Write-Output 'FOCUSED' } else { Write-Output 'HEADLESS' }`;
+      try {
+        const out = execFileSync('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { encoding: 'utf8', timeout: 3000 }).trim();
+        if (out === 'FOCUSED') return { ok: true, focused: true, vncPort: entry.vncPort, message: '已将虚拟机可视化窗口唤至前台' };
+      } catch { /* ignore */ }
+    }
+    return {
+      ok: true,
+      focused: false,
+      vncPort: entry.vncPort,
+      message: `当前为后台静默运行，可通过 VNC 连接 127.0.0.1:${entry.vncPort} 进入画面`,
+    };
   }
 
   stopVm(id) {
@@ -445,12 +729,27 @@ export class SoulVmManager {
     return { ok: true, id };
   }
 
-  /** 向运行中的 VM 发送 QMP 指令（供 Soul 静默后台 screendump 截屏 / input-send-event 键鼠控制） */
+  /** 缺省 id 时自动解析为当前运行中的 VM（或唯一/首台 VM），避免空值报错 */
+  resolveVmId(id) {
+    const clean = typeof id === 'string' ? id.trim() : '';
+    if (clean) return clean;
+    for (const runId of this._running.keys()) return runId;
+    const all = this.listVms();
+    return all[0] ? all[0].id : '';
+  }
+
+  getLastScreenSize(id) {
+    const key = this.resolveVmId(id) || '__default__';
+    return this._lastScreenSize.get(key) || { width: 1280, height: 800 };
+  }
+
+  /** 向运行中的 VM 发送 QMP 指令（支持自动兜底重连 4444 端口，适配 Core 重启后已运行的孤儿 QEMU） */
   async qmpCommand(id, execute, args = undefined, timeoutMs = 4000) {
-    const entry = this._running.get(id);
-    if (!entry) return { ok: false, code: 'VM_NOT_RUNNING', message: '虚拟机未运行' };
+    const resolvedId = this.resolveVmId(id);
+    const entry = resolvedId ? this._running.get(resolvedId) : null;
+    const qmpPort = entry ? entry.qmpPort : 4444;
     return new Promise((resolve) => {
-      const sock = net.createConnection({ host: '127.0.0.1', port: entry.qmpPort });
+      const sock = net.createConnection({ host: '127.0.0.1', port: qmpPort });
       let buf = '';
       let phase = 0; // 0: greeting -> 1: qmp_capabilities -> 2: command
       const timer = setTimeout(() => {
@@ -459,7 +758,13 @@ export class SoulVmManager {
       }, timeoutMs);
       const done = (res) => { clearTimeout(timer); sock.destroy(); resolve(res); };
 
-      sock.on('error', (e) => done({ ok: false, code: 'QMP_ERROR', message: String(e.message || e) }));
+      sock.on('error', (e) => {
+        if (!entry) {
+          done({ ok: false, code: 'VM_NOT_RUNNING', message: `虚拟机未运行且 QMP 端口 ${qmpPort} 不可连：${String(e.message || e)}` });
+        } else {
+          done({ ok: false, code: 'QMP_ERROR', message: String(e.message || e) });
+        }
+      });
       sock.on('data', (chunk) => {
         buf += chunk.toString('utf8');
         let nl;
@@ -483,6 +788,35 @@ export class SoulVmManager {
         }
       });
     });
+  }
+
+  /** 通过 QMP 静默截屏并直接转为 PNG（不依赖可视化窗口打开，纯 Node 零外部依赖） */
+  async screenshotVm(id, customOutPath = null) {
+    const resolvedId = this.resolveVmId(id);
+    const vm = resolvedId ? this.getVm(resolvedId) : null;
+    const baseDir = vm && vm.diskPath
+      ? path.dirname(vm.diskPath)
+      : path.join(this.getSettings().storageRoot, '_shots');
+    fs.mkdirSync(baseDir, { recursive: true });
+    const pngPath = customOutPath
+      ? path.resolve(String(customOutPath))
+      : path.join(baseDir, 'screen.png');
+    fs.mkdirSync(path.dirname(pngPath), { recursive: true });
+    const ppmPath = pngPath.replace(/\.png$/i, '') + '.tmp.ppm';
+
+    const r = await this.qmpCommand(resolvedId, 'screendump', { filename: ppmPath }, 6000);
+    if (!r.ok) return r;
+    if (!fs.existsSync(ppmPath)) {
+      return { ok: false, code: 'SCREENSHOT_MISSING', message: 'QMP screendump 未生成文件' };
+    }
+    try {
+      const { width, height } = convertPpmToPng(ppmPath, pngPath);
+      this._lastScreenSize.set(resolvedId || '__default__', { width, height });
+      try { fs.unlinkSync(ppmPath); } catch {}
+      return { ok: true, id: resolvedId || 'qmp-4444', path: pngPath, _visionImagePath: pngPath, width, height, format: 'png' };
+    } catch (e) {
+      return { ok: false, code: 'PNG_CONVERT_FAILED', message: `PPM 转 PNG 失败：${String(e.message || e)}`, ppmPath };
+    }
   }
 
   /** 关机态磁盘压缩整理（彻底回收 qcow2 碎片空间） */
@@ -547,4 +881,74 @@ export class SoulVmManager {
       diskUsedBytes,
     };
   }
+}
+
+// ── 零依赖纯 Node PPM (P6 二进制 RGB) → PNG 转换器 ──
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+export function convertPpmToPng(ppmPath, pngPath) {
+  const raw = fs.readFileSync(ppmPath);
+  let i = 0;
+  const tokens = [];
+  while (tokens.length < 4 && i < raw.length) {
+    while (i < raw.length && (raw[i] === 0x20 || raw[i] === 0x09 || raw[i] === 0x0a || raw[i] === 0x0d)) i++;
+    if (raw[i] === 0x23) { // '#' comment
+      while (i < raw.length && raw[i] !== 0x0a) i++;
+      continue;
+    }
+    const start = i;
+    while (i < raw.length && raw[i] !== 0x20 && raw[i] !== 0x09 && raw[i] !== 0x0a && raw[i] !== 0x0d) i++;
+    tokens.push(raw.slice(start, i).toString('ascii'));
+  }
+  if (tokens[0] !== 'P6') throw new Error(`不支持的 PPM 格式: ${tokens[0]}`);
+  const width = Number(tokens[1]);
+  const height = Number(tokens[2]);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new Error(`非法 PPM 尺寸: ${tokens[1]}x${tokens[2]}`);
+  }
+  // 跳过 maxval 后的单个空白字节
+  i += 1;
+  const rowBytes = width * 3;
+  const scanlines = Buffer.alloc((rowBytes + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const dstOff = y * (rowBytes + 1);
+    scanlines[dstOff] = 0; // filter type 0 (None)
+    raw.copy(scanlines, dstOff + 1, i + y * rowBytes, i + (y + 1) * rowBytes);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  const idat = zlib.deflateSync(scanlines, { level: 1 });
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const png = Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
+  fs.writeFileSync(pngPath, png);
+  return { width, height };
 }

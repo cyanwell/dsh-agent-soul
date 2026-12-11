@@ -45,7 +45,7 @@ test('SoulVmManager: 创建/更新/删除 VM 与可控网关 QEMU 参数生成',
     assert.equal(mgr.listVms().length, 1);
 
     const argsNat = mgr.buildQemuArgs(vm, { accel: 'whpx', vncDisplay: 1 });
-    assert.ok(argsNat.includes('q35,accel=whpx'));
+    assert.ok(argsNat.includes('q35,accel=whpx:tcg'));
     assert.ok(argsNat.includes('-cdrom'));
     assert.ok(argsNat.some((a) => a.includes('hostfwd=tcp:127.0.0.1:2222-:22')));
 
