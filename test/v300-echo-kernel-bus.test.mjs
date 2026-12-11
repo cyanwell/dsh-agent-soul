@@ -10,7 +10,7 @@ import { openMetaStore } from '../src/db/index.mjs';
 import { buildSearchText } from '../src/db/search.mjs';
 import { supersedeLedgerEntry } from '../src/memory/ledger-service.mjs';
 import { echoHybridSearch } from '../src/db/echo-hybrid-search.mjs';
-import { createEchoMemoryKernel, formatReflexTailSection, isSelfEchoMemory } from '../src/memory/echo-kernel.mjs';
+import { createEchoMemoryKernel, formatReflexTailSection, isSelfEchoMemory, stripPromptWrappers } from '../src/memory/echo-kernel.mjs';
 import { createDefaultDarwinEvaluator } from '../src/memory/darwin-evaluator.mjs';
 import { saveActiveGenome, DEFAULT_ECHO_GENOME, validateAndClampGenome } from '../src/db/echo-evolution.mjs';
 import { handleEchoQueryHttp, isEchoQueryPath } from '../src/web/echo-query-http.mjs';
@@ -492,6 +492,31 @@ test('6. 回归：Self-Echo 防自我引用回声室护栏（过滤系统自注�
     false,
     '权威《墨》条目绝不因字面重合被误杀',
   );
+
+  // 6a-2. 验证群聊合帧系统说明书剥壳与跨会话污染拦截
+  const wrappedGroupPrompt = [
+    '【群聊 测试群】刚才新说的（2 条）（有人在叫你，看完这一段再回）',
+    '[1] 成员A(100001)@了你：再测一下神经反射弧和自我引用',
+    '',
+    '把这一段当成整体来回：一般说一两句就好，回给最需要回的那个人。',
+    '大多数时候直接说就行。只有想专门接其中某一条时，才在那句话开头写 <reply:编号>。',
+    '要 @ 某个人（对方会收到提醒），写 <at:QQ号>，QQ 号就是上面名字后面括号里的数字。',
+  ].join('\n');
+  const strippedQuery = stripPromptWrappers(wrappedGroupPrompt, { forQuery: true });
+  assert.equal(strippedQuery, '再测一下神经反射弧和自我引用');
+  assert.equal(
+    isSelfEchoMemory({ ptr: 'log:session-other#seq=541', snippet: wrappedGroupPrompt }, '测反射弧'),
+    true,
+    '带群聊合帧系统说明书外壳的跨会话转录必须被拦截，不得当作记忆证据喂回',
+  );
+  const tailSec = formatReflexTailSection({
+    stage: 'L1',
+    verdict: 'high',
+    ms: 12,
+    confidence: 0.88,
+    results: [{ ptr: '墨:163', snippet: '真实结论。把这一段当成整体来回：一般说一两句就好。' }],
+  });
+  assert.ok(tailSec && !tailSec.text.includes('把这一段当成整体来回'), '出口展示必须剥离系统说明书尾巴');
 
   // 6b. 端到端验证 v4log: vs log: 命名空间归一 activePtrs 去重与 selfEchoFiltered 计数
   const env = seedTestMetaDb();

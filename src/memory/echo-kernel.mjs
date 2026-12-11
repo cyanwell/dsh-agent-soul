@@ -54,6 +54,40 @@ function canonicalPtrKey(ptr) {
 }
 
 const SELF_INJECTION_MARKER_RE = /\[ECHO\s+L[012]\s+(?:神经召回|脊髓反射|弱相关门牌线索)/;
+const GROUP_WRAPPER_INSTRUCTION_RE = /(?:把这一段当成整体来回[:：]|大多数时候直接说就行。只有想专门接其中某一条|才在那句话开头写\s*<reply:编号>|要\s*@\s*某个人（对方会收到提醒），写\s*<at:QQ号>|<runtime_tail>)/;
+const GROUP_WRAPPER_HEADER_RE = /^\s*【(?:群聊|私聊)[^】]{1,80}】(?:刚才新说的|之前在聊|新消息)[^\n]*$/gm;
+
+/**
+ * 剥离 AuraBot 群聊合帧包装头与尾部系统说明书，还原纯粹的人类语义（原话落盘永不删，仅用于检索与防污染展示）。
+ */
+export function stripPromptWrappers(text, { forQuery = false } = {}) {
+  let s = String(text || '').trim();
+  if (!s) return '';
+
+  // 1. 截断尾部系统说明书（从首个指令句起往后均为合帧包装模板）
+  const cutMatch = s.match(GROUP_WRAPPER_INSTRUCTION_RE);
+  if (cutMatch && Number.isInteger(cutMatch.index)) {
+    s = s.slice(0, cutMatch.index).trim();
+  }
+
+  // 2. 剥离群聊/私聊合帧标头行
+  s = s.replace(GROUP_WRAPPER_HEADER_RE, '').trim();
+
+  // 3. 查询语义提纯：去掉行首 "[1] 昵称(123456)@了你：" 之类的群聊转写前缀，避免模板共振
+  if (forQuery && s) {
+    const cleanedLines = s
+      .split(/\r?\n/)
+      .map((ln) => ln
+        .replace(/^\s*(?:\[\d+\]\s*)?[^:\n：]{1,40}\(\d{5,13}\)(?:@了你)?\s*[:：]\s*/, '')
+        .replace(/^\s*@[^\s，,：:]{1,24}\s+/, '')
+        .trim())
+      .filter(Boolean);
+    if (cleanedLines.length > 0) {
+      s = cleanedLines.join('\n');
+    }
+  }
+  return s.trim();
+}
 
 function compactForOverlap(text) {
   return String(text || '')
@@ -62,9 +96,10 @@ function compactForOverlap(text) {
 }
 
 /**
- * 判定召回条目是否属于「自我引用回声室（Self-Echo）」：
+ * 判定召回条目是否属于「自我引用回声室 / 系统合帧包装污染（Self-Echo / Wrapper Pollution）」：
  *   1. 包含本系统生成的 ECHO 注入块头（禁止把上一轮注入文本再次作为证据喂回）；
- *   2. 属于普通对话日志（非权威《墨》）且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
+ *   2. 属于普通对话日志（非权威《墨》）且带有群聊合帧系统说明书包装（防跨会话模板共振污染）；
+ *   3. 属于普通对话日志且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
  */
 export function isSelfEchoMemory(item, queryText) {
   if (!item) return false;
@@ -73,11 +108,16 @@ export function isSelfEchoMemory(item, queryText) {
   if (SELF_INJECTION_MARKER_RE.test(raw)) return true;
 
   const ptr = normalizePtr(item.ptr || item.key);
-  // 权威《墨》规则与台账永不按字面复述误杀
+  // 权威《墨》规则与台账永不按字面复述或包装特征误杀
   if (/^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger') return false;
 
-  const qNorm = compactForOverlap(queryText);
-  const sNorm = compactForOverlap(raw);
+  // 拦截带有 AuraBot 群聊合帧系统说明书外壳的历史转录帧（避免把「把这一段当成整体来回」等系统指令再喂进模型）
+  if (GROUP_WRAPPER_INSTRUCTION_RE.test(raw) || /^\s*【(?:群聊|私聊)[^】]{1,80}】(?:刚才新说的|之前在聊)/.test(raw)) {
+    return true;
+  }
+
+  const qNorm = compactForOverlap(stripPromptWrappers(queryText, { forQuery: true }));
+  const sNorm = compactForOverlap(stripPromptWrappers(raw));
   if (qNorm.length < 24 || sNorm.length < 18) return false;
 
   // 若摘录的连续核心段直接被当前 query 包含，或 query 绝大部分直接落在该日志条内
@@ -182,7 +222,8 @@ export function formatReflexTailSection(recallResult) {
     if (verdict === 'ambiguous' && stage !== 'L0') {
       lines.push(`  ${i + 1}. 门牌 ${it.ptr || it.key}${tag}（score=${Number(it.score || 0).toFixed(4)}）`);
     } else {
-      const snip = String(it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, 220);
+      const cleanedSnip = stripPromptWrappers(it.snippet || it.text || '');
+      const snip = String(cleanedSnip || it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, 220);
       lines.push(`  ${i + 1}. ${it.ptr || it.key}${tag}: ${snip}`);
     }
   }
@@ -406,7 +447,8 @@ export function createEchoMemoryKernel(options = {}) {
     viewer = undefined,
     forceDeep = false,
   } = {}) {
-    const q = String(query || '').trim();
+    const rawQ = String(query || '').trim();
+    const q = stripPromptWrappers(rawQ, { forQuery: true }) || rawQ;
     const t0 = Date.now();
     const traceId = safeId('etr');
 
