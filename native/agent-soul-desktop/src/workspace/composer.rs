@@ -574,6 +574,31 @@ pub fn render_composer(
                     });
             }
 
+            // 4d-2. 聚焦输入框时监听 Ctrl+V 贴图（若本帧无非空文本粘贴，则尝试从剪贴板异步读取图片）
+            if !read_only_archived
+                && ui.ctx().memory(|m| m.has_focus(Id::new("workspace_composer_input")))
+            {
+                let (ctrl_v, has_text_paste) = ui.ctx().input(|i| {
+                    let cv = i.modifiers.command
+                        && !i.modifiers.alt
+                        && !i.modifiers.shift
+                        && i.key_pressed(Key::V);
+                    let tp_evt = i.events.iter().any(|ev| {
+                        matches!(ev, egui::Event::Paste(s) if !s.is_empty())
+                    });
+                    (cv, tp_evt)
+                });
+                if ctrl_v && !has_text_paste {
+                    if model_supports_vision == Some(false) {
+                        composer_state.vision_gate_warning = Some(format!(
+                            "当前模型「{model_label}」尚未开启多模态图片识别，已温和拦截发图以避免上游报错。"
+                        ));
+                    } else {
+                        actions.push(ComposerAction::TriggerPasteImage);
+                    }
+                }
+            }
+
             ui.add_space(6.0);
 
             // 4e. 底部工具条（左：模型/步数/贴图/换气/Prompt；右：停止/排队/插话/发送）
