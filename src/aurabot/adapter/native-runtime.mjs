@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { resolveBuiltinToolDigest } from '../../tools/digest-protocol.mjs';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
-import { redactBody } from '../../organs/guard.mjs';
+import { redactBody, redactText } from '../../organs/guard.mjs';
 import { resolveStaticModelInfo } from '../../llm/providers.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
@@ -996,6 +996,37 @@ function resolveTurnCallOpts(llm, modelOverride, log = () => {}) {
   return opts;
 }
 
+/**
+ * 将上游 LLM / Core 报错安全格式化为可读的单行诊断文本：
+ *  - 不能直接走 guard.mjs 的 redactBody()，因为 "LLM HTTP 503: {\"error\":...}" 属于散文+JSON 混排，
+ *    会被 redactBody 整段吞成 "[结构化混排输入已按严格契约省略]"，导致日志彻底丢失真实原因；
+ *  - 此函数先解析尾部 JSON 提取 error.code / error.message 纯文本，再经 redactText 与凭据正则脱敏。
+ */
+export function formatSafeLlmError(rawErr, maxLen = 240) {
+  let msg = String(rawErr ?? '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!msg) return 'unknown-error';
+  const m = msg.match(/^([^{]{1,120}?)(\{[\s\S]*\})\s*$/);
+  if (m) {
+    const prefix = m[1].replace(/[:：\s]+$/, '').trim();
+    try {
+      const parsed = JSON.parse(m[2]);
+      const errObj = (parsed && typeof parsed.error === 'object' && parsed.error) ? parsed.error : parsed;
+      const code = typeof errObj?.code === 'string' ? errObj.code.trim() : '';
+      const detail = typeof errObj?.message === 'string'
+        ? errObj.message.trim()
+        : (typeof parsed?.message === 'string' ? parsed.message.trim() : '');
+      if (detail) {
+        msg = `${prefix}${code ? ` (${code})` : ''}: ${detail}`;
+      }
+    } catch { /* 非合法 JSON 时保留原文继续脱敏 */ }
+  }
+  msg = msg
+    .replace(/\b(sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '<REDACTED_KEY>')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1<REDACTED_TOKEN>');
+  const safe = redactText(msg, maxLen);
+  return String(safe || msg).slice(0, maxLen);
+}
+
 function sanitizeChatSessionId(chatKey) {
   const raw = String(chatKey || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
   return 'ab-rust-' + (raw || 'default').slice(0, 48);
@@ -1147,7 +1178,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
         const firstMsg = String((firstErr && firstErr.message) || firstErr);
         if (effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
           visionRejectedByUpstream = true;
-          log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + redactBody(firstMsg).slice(0, 180));
+          log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(firstMsg, 180));
           res = await invokeLoopTurn([], VISION_FALLBACK_NOTICE);
         } else {
           throw firstErr;
@@ -1230,7 +1261,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
     } catch (directErr) {
       const errMsg = String((directErr && directErr.message) || directErr);
       if (directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
-        log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + redactBody(errMsg).slice(0, 180));
+        log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + formatSafeLlmError(errMsg, 180));
         directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
           buildDirectMessages([], VISION_FALLBACK_NOTICE),
           undefined,
@@ -1253,7 +1284,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
     return {
       ok: false,
       httpStatus: 502,
-      error: redactBody(String((e && e.message) || e)).slice(0, 240),
+      error: formatSafeLlmError(String((e && e.message) || e), 240),
       ms: Date.now() - t0,
     };
   }

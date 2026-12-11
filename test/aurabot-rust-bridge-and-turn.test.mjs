@@ -17,6 +17,7 @@ import {
   SOCIAL_SAFE_BASE_TOOLS,
   createSocialSafeToolView,
   executeInternalAurabotTurn,
+  formatSafeLlmError,
 } from '../src/aurabot/adapter/native-runtime.mjs';
 import { aurabotStatus } from '../src/adapters/aurabot-http.mjs';
 import { createSessionRouter } from '../src/federation/session-router.mjs';
@@ -487,6 +488,35 @@ test('4. Wave 0: dynamicContext via runtimeContext, visionMode (auto/on/off), un
     assert.equal(directCallsD[0][0].content, '静态系统提示');
     assert.equal(typeof directCallsD[1][directCallsD[1].length - 1].content, 'string');
     assert.ok(directCallsD[1][directCallsD[1].length - 1].content.includes('不支持直接看图'));
+
+    // E) 上游 HTTP 503 JSON 错误体严禁被 redactBody 吞成 "[结构化混排输入已按严格契约省略]"，且内嵌密钥必须脱敏
+    const fakeKey = 'sk' + '-1234567890abcdef1234567890';
+    const rawHttpErr = `LLM HTTP 503: {"error":{"code":"model_not_found","message":"No available channel for model deepseek-v4.1-flash (key=${fakeKey})"}}`;
+    const formattedErr = formatSafeLlmError(rawHttpErr, 240);
+    assert.ok(!formattedErr.includes('结构化混排输入'), 'must NOT swallow HTTP JSON error into MIXED_PLACEHOLDER');
+    assert.ok(formattedErr.includes('LLM HTTP 503'), 'must keep HTTP status prefix');
+    assert.ok(formattedErr.includes('model_not_found'), 'must extract upstream error code');
+    assert.ok(formattedErr.includes('No available channel'), 'must keep readable upstream error message');
+    assert.ok(!formattedErr.includes(fakeKey), 'must redact embedded API key');
+
+    const llmFailJson = {
+      provider: 'ssll',
+      model: 'deepseek-v4.1-flash',
+      ready: () => true,
+      resolveProfile: () => ({ provider: 'ssll', model: 'deepseek-v4.1-flash' }),
+      async chat() {
+        throw new Error(rawHttpErr);
+      },
+    };
+    const resE = await executeInternalAurabotTurn({
+      chatKey: 'private:1005',
+      userMessage: '测试错误透传',
+    }, { llm: llmFailJson, config: { workspace: dir } });
+    assert.equal(resE.ok, false);
+    assert.equal(resE.httpStatus, 502);
+    assert.ok(!resE.error.includes('结构化混排输入'));
+    assert.ok(resE.error.includes('model_not_found'));
+    assert.ok(!resE.error.includes(fakeKey));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
