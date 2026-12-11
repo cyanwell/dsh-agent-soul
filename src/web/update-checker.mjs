@@ -976,12 +976,24 @@ export function createUpdateChecker(opts = {}) {
       if (ext !== '.exe') {
         return { httpStatus: 400, body: { ok: false, error: '当前已下载的更新包不是 .exe 安装包，无法使用 launch_setup' } };
       }
-      const launchTimer = setTimeout(() => {
+      // 在返回 shouldExitDesktop: true 之前立即拉起安装程序：
+      // 1. 避免“关窗停 Core (JobObject)”在 300ms setTimeout 触发前就杀掉 Core 导致安装包从未启动；
+      // 2. Windows 下通过 explorer.exe 委派给系统外壳进程拉起，彻底脱离当前 JobObject，防止桌面退出时误杀安装器。
+      const doLaunch = () => {
         try {
-          spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+          if (process.platform === 'win32') {
+            spawnProcess('explorer.exe', [verified.filePath], { detached: true, stdio: 'ignore', windowsHide: false });
+          } else {
+            spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+          }
         } catch { /* ignore */ }
-      }, launchDelayMs);
-      launchTimer.unref?.();
+      };
+      if (opts.applyLaunchDelayMs !== undefined && launchDelayMs > 0) {
+        const launchTimer = setTimeout(doLaunch, launchDelayMs);
+        launchTimer.unref?.();
+      } else {
+        doLaunch();
+      }
       return {
         httpStatus: 200,
         body: {
