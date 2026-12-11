@@ -27,6 +27,7 @@
 //   ★ 写向量/删向量的路径会**主动失效**本进程内的缓存，所以同进程的写不会读旧值。
 
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { makePtr } from './ptr.mjs';
 import { injectedSqlWhere, readWindowVectorState } from './echo-windows.mjs';
 import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapshot.mjs';
@@ -47,12 +48,51 @@ function cacheDisabled() {
   return raw === 'off' || raw === '0' || raw === 'false';
 }
 
-/** key → entry。entry 里带自己的指纹与装载时间。 */
-const stores = new Map();
+/**
+ * 进程内向量矩阵缓存仓库：
+ * - 磁盘 SQLite 文件按规范化路径共享（pathStores），解决短生命周期只读连接
+ *   （如 EchoMemoryKernel.recall / HTTP Worker 每次新建 readonly DatabaseSync）
+ *   反复 cache miss 并在大库上重扫 echo_words 指纹的 10s 级尖峰，同时杜绝旧 db 句柄强引用泄漏；
+ * - 内存库（:memory: / 临时无路径连接）按连接对象隔离在 memStores（WeakMap），自动随 GC 回收。
+ */
+const pathStores = new Map();
+let memStores = new WeakMap();
+const dbKeyMemo = new WeakMap();
+
+function resolveDbPathKey(db) {
+  if (!db || typeof db !== 'object') return null;
+  if (dbKeyMemo.has(db)) return dbKeyMemo.get(db);
+  let resolved = null;
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r.name === 'main') || rows[0];
+    const file = main && main.file ? String(main.file).trim() : '';
+    if (file && file !== ':memory:') {
+      const abs = path.resolve(file);
+      resolved = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    }
+  } catch {
+    resolved = null;
+  }
+  dbKeyMemo.set(db, resolved);
+  return resolved;
+}
+
+function getExistingStore(db) {
+  const pathKey = resolveDbPathKey(db);
+  if (pathKey) return pathStores.get(pathKey) || null;
+  return (db && typeof db === 'object') ? (memStores.get(db) || null) : null;
+}
 
 function storeFor(db) {
-  let s = stores.get(db);
-  if (!s) { s = { entries: new Map(), order: [] }; stores.set(db, s); }
+  const pathKey = resolveDbPathKey(db);
+  if (pathKey) {
+    let s = pathStores.get(pathKey);
+    if (!s) { s = { pathKey, entries: new Map(), order: [] }; pathStores.set(pathKey, s); }
+    return s;
+  }
+  let s = memStores.get(db);
+  if (!s) { s = { pathKey: ':memory:', entries: new Map(), order: [] }; memStores.set(db, s); }
   return s;
 }
 
@@ -657,7 +697,7 @@ function buildWordMatrix(db, echoSourceId, modelKey) {
 export function invalidateVectorCache(db, echoSourceId, modelKey) {
   // ★ 快照是「落盘的缓存」，也要一起丢 —— 否则下一个进程会把旧矩阵读回来。
   dropSnapshots(db, echoSourceId, modelKey);
-  const s = stores.get(db);
+  const s = getExistingStore(db);
   if (!s) return 0;
   if (echoSourceId === undefined && modelKey === undefined) {
     const n = s.entries.size;
@@ -990,9 +1030,10 @@ export function assertFreshRows(db, kind, echoSourceId, modelKey, wordOrds) {
 /** 诊断用：当前进程内的缓存清单。 */
 export function vectorCacheStats() {
   const out = [];
-  for (const [db, s] of stores.entries()) {
+  for (const [pathKey, s] of pathStores.entries()) {
     for (const [k, v] of s.entries.entries()) {
       out.push({
+        dbPath: pathKey,
         key: k,
         rows: v.n,
         dim: v.dim,
@@ -1007,5 +1048,6 @@ export function vectorCacheStats() {
 
 /** 测试/维护用：彻底清空（含连接表）。 */
 export function clearVectorCacheAll() {
-  stores.clear();
+  pathStores.clear();
+  memStores = new WeakMap();
 }

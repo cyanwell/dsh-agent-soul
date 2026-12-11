@@ -26,6 +26,12 @@ import {
 import { openMetaStore } from '../src/db/index.mjs';
 import { registerEchoVectorModel } from '../src/db/echo-vectors.mjs';
 import { putWindowVectors, windowsOf } from '../src/db/echo-windows.mjs';
+import {
+  loadWindowMatrix,
+  invalidateVectorCache,
+  vectorCacheStats,
+  clearVectorCacheAll,
+} from '../src/db/echo-vector-cache.mjs';
 import { echoHybridSearch } from '../src/db/echo-hybrid-search.mjs';
 import { createEchoMemoryKernel } from '../src/memory/echo-kernel.mjs';
 import { handleEchoQueryHttp } from '../src/web/echo-query-http.mjs';
@@ -757,5 +763,50 @@ describe('ECHO v3.1.1 Multi-Embedder & Qwen3 Core Architecture', () => {
 
     await new Promise((r) => setTimeout(r, 50));
     mgr.close();
+  });
+
+  it('reuses path-keyed vector matrix cache across short-lived readonly db handles and invalidates across connections', () => {
+    clearVectorCacheAll();
+    const dbPath = path.join(tmpRoot, 'shared-cache-meta.sqlite');
+    const sampleWords = [
+      { text: 'ECHO v3.1.1 路径键复用缓存防止短只读连接反复扫表' },
+      { text: 'Qwen3-Embedding-0.6B 1024d 语义检索在 15.6 GB 大库上实现百毫秒热召回' },
+    ];
+    const { store: rwStore, db: rwDb, srcId: sourceId } = seedEchoDb(dbPath, sampleWords);
+    const { modelKey } = insertWindowVectorsForTier(
+      rwDb,
+      sourceId,
+      'qwen3-0.6b',
+      sampleWords,
+      [makeNormalizedVector(1024, 1), makeNormalizedVector(1024, 2)],
+    );
+
+    // 打开两个完全独立的短生命周期只读连接，验证第二次直接命中同一份内存矩阵（零重建、零泄漏）
+    const ro1 = openMetaStore({ path: dbPath, mode: 'readonly' });
+    const m1 = loadWindowMatrix(ro1.db, sourceId, modelKey);
+    ro1.close();
+
+    const ro2 = openMetaStore({ path: dbPath, mode: 'readonly' });
+    const m2 = loadWindowMatrix(ro2.db, sourceId, modelKey);
+    ro2.close();
+
+    assert.strictEqual(m1, m2, 'second readonly handle on the same dbPath must reuse the cached Float32Array matrix');
+    const statsBefore = vectorCacheStats().filter((x) => x.key === `w|${sourceId}|${modelKey}`);
+    assert.equal(statsBefore.length, 1, 'path-keyed cache must keep exactly one entry per (dbPath, source, model)');
+
+    // 写连接执行 invalidateVectorCache 必须立刻穿透到共享路径缓存
+    const removed = invalidateVectorCache(rwDb, sourceId, modelKey);
+    assert.equal(removed, 1);
+    const statsAfter = vectorCacheStats().filter((x) => x.key === `w|${sourceId}|${modelKey}`);
+    assert.equal(statsAfter.length, 0);
+
+    // 失效后再次只读打开应重新构建新矩阵对象
+    const ro3 = openMetaStore({ path: dbPath, mode: 'readonly' });
+    const m3 = loadWindowMatrix(ro3.db, sourceId, modelKey);
+    ro3.close();
+    assert.notStrictEqual(m3, m1, 'after write-side invalidation, readonly handle must rebuild a fresh matrix');
+
+    rwStore.close();
+    clearVectorCacheAll();
   });
 });

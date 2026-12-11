@@ -33,8 +33,8 @@ export const SNAPSHOT_VERSION = 1;
 const MAGIC = 'ASVCACHE';
 const HEADER_PROBE = 4096;
 
-/** 快照放哪：和 meta.sqlite 同级目录下的 vector-cache/。 */
-const dirCache = new Map();
+/** 快照放哪：和 meta.sqlite 同级目录下的 vector-cache/。使用 WeakMap 避免短生命周期 db 句柄泄漏。 */
+const dirCache = new WeakMap();
 function snapshotDir(db) {
   let dir = dirCache.get(db);
   if (dir !== undefined) return dir;
