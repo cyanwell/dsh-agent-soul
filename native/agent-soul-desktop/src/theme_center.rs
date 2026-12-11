@@ -486,6 +486,12 @@ pub struct ThemeCenterState {
     pub p3r_panel_force_open: bool,
     /// 切换 P3R 4K 壁纸时触发的对角线战术斜切转场截止时间戳（供本面板与外部舞台读取）。
     pub p3r_slash_wipe_until: Option<f32>,
+    /// 本机硬件探测摘要（用于顶部「纯白极简低功耗模式」性能开关卡片展示）。
+    pub hardware_summary_zh: String,
+    /// 本机硬件是否推荐开启纯白极简低功耗模式（核显 / 轻薄本 / <= 12 GB 无独显）。
+    pub hardware_recommend_lite: bool,
+    /// 预计显存与内存节省提示文案。
+    pub hardware_saving_zh: String,
 }
 
 impl Default for ThemeCenterState {
@@ -551,6 +557,8 @@ pub enum ThemeCenterAction {
     },
     /// 切换 Win32 桌面动态壁纸层挂载（`true` = 挂载至 WorkerW，`false` = 无损恢复普通窗口）。
     ToggleWallpaperMount(bool),
+    /// 一键切换「纯白极简低功耗模式」（`true` = 切纯白极简 + 关闭动效 + 物理禁用/释放活体与壁纸显存；`false` = 恢复华丽主题）。
+    ToggleLowPowerLiteMode(bool),
 }
 
 /// `render_theme_center` 每帧渲染输出。
@@ -626,6 +634,9 @@ impl ThemeCenterState {
             p3r_style_filter: initial_p3r_style,
             p3r_panel_force_open: false,
             p3r_slash_wipe_until: None,
+            hardware_summary_zh: String::new(),
+            hardware_recommend_lite: false,
+            hardware_saving_zh: "预计节省 > 800 MB 显存与 60% 内存".to_string(),
         }
     }
 
@@ -1628,7 +1639,92 @@ pub fn render_theme_center(
 
     // 1. 顶部清晰 4 分页导航栏
     render_top_four_tab_nav(ui, state, &tp, &eff_pal, elapsed, &mut out);
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+
+    // 1b. 外观与性能快捷开关：纯白极简低功耗模式（核显/轻薄本一键省显存与内存，随时可切回华丽活体模式）
+    {
+        let lite_on = crate::theme::is_low_power_lite_mode();
+        let accent = if lite_on {
+            tp.semantic_ok
+        } else if state.hardware_recommend_lite {
+            tp.semantic_warn
+        } else {
+            tp.accent_primary
+        };
+        let fill = if lite_on {
+            palette::mix_color(tp.surface_1, tp.semantic_ok, 0.08, 255)
+        } else if state.hardware_recommend_lite {
+            palette::mix_color(tp.surface_2, tp.semantic_warn, 0.10, 240)
+        } else {
+            palette::with_alpha(tp.surface_1, 224)
+        };
+        Frame::NONE
+            .fill(fill)
+            .stroke(Stroke::new(
+                if lite_on || state.hardware_recommend_lite { 1.25_f32 } else { 0.85_f32 },
+                palette::with_alpha(accent, if lite_on { 185 } else { 140 }),
+            ))
+            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
+                    ui.label(bold_text(
+                        "纯白极简低功耗模式",
+                        type_scale::BODY,
+                        tp.text_primary,
+                    ));
+                    if lite_on {
+                        semantic_badge(ui, &tp, "已开启 · 零活体/零壁纸/零模糊", tp.semantic_ok);
+                    } else if state.hardware_recommend_lite {
+                        semantic_badge(ui, &tp, "本机推荐开启", tp.semantic_warn);
+                    } else {
+                        semantic_badge(ui, &tp, "按需省电可选", tp.semantic_info);
+                    }
+                    if !state.hardware_summary_zh.trim().is_empty() {
+                        ui.label(
+                            RichText::new(format!("本机：{}", state.hardware_summary_zh.trim()))
+                                .size(scaled_px(type_scale::CAPTION))
+                                .color(tp.text_muted),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn_label = if lite_on {
+                            "切回华丽活体模式"
+                        } else {
+                            "一键开启纯白极简模式"
+                        };
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::CeladonLeaf),
+                            btn_label,
+                            if lite_on { tp.accent_secondary } else { tp.semantic_ok },
+                            !lite_on,
+                            elapsed,
+                        )
+                        .on_hover_text(
+                            "开启后切换纯白高对比零模糊主题，物理禁载 .microrig 活体与 2K/4K 大壁纸并立即释放显存，关闭全部粒子动效与空闲高频重绘；可随时一键切回华丽主题。",
+                        )
+                        .clicked()
+                        {
+                            out.action = Some(ThemeCenterAction::ToggleLowPowerLiteMode(!lite_on));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let sub_desc = if lite_on {
+                    "当前已释放全部壁纸与活体模型显存，关闭 GLSL 模糊着色器与空闲高频重绘；在下方直接应用任意华丽主题或点击右侧按钮即可随时切回。"
+                } else {
+                    "专为核显共享显存 / 老旧轻薄本 / 办公续航优化：纯白高对比界面、禁用 .microrig 与 2K/4K 壁纸并立即释放显存（预计节省 > 800 MB 显存与 60% 内存）。"
+                };
+                ui.label(
+                    RichText::new(sub_desc)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            });
+    }
+    ui.add_space(8.0);
 
     // 2. 顶部反馈提示条（复制色值 / JSON 导入导出 / 商店与工坊回执）
     let active_toast: Option<(String, bool)> =

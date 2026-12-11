@@ -8957,6 +8957,204 @@ pub struct UpdateApplyResponse {
     pub error: Option<String>,
 }
 
+// ── 13. v3.1 ECHO 脏库可逆自净、条件级负路由与元认知盲区地图 (/api/echo/v31/*) ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EchoV31HygieneByKind {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub injection: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub secondhand_transcript: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub duplicate_mo: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneLastScan {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scanned_rows: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub by_kind: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_scan: EchoV31HygieneLastScan,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ConditionItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mo_id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub not_applicable_when: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub applicable_when: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub note: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ConditionsOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_excluded_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub items: Vec<EchoV31ConditionItem>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31BlindspotItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub abstain_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_queried_at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sample_queries: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31BlindspotsOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub resolved_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub items: Vec<EchoV31BlindspotItem>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31OverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hygiene: EchoV31HygieneOverview,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conditions: EchoV31ConditionsOverview,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blindspots: EchoV31BlindspotsOverview,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneScanResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scanned_rows: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub samples: Vec<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygienePurifyResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dry_run: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_added: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_quarantined: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub demoted_count: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneRestoreResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub restored_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_quarantined: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31SetConditionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub item: Option<EchoV31ConditionItem>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ResolveBlindspotResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub resolved: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl EchoV31ResolveBlindspotResponse {
+    #[allow(dead_code)]
+    pub fn is_resolved(&self) -> bool {
+        match &self.resolved {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+            Some(Value::Object(_)) => true,
+            Some(Value::String(s)) => !s.is_empty() && s != "false",
+            _ => self.ok,
+        }
+    }
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;
@@ -10236,5 +10434,107 @@ mod v200_model_tests {
         let invalid: Result<AurabotPanelStateResponse, _> =
             serde_json::from_str(r#"{"ok":true,"sessions":123}"#);
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn test_echo_v31_models_contract_and_compat() {
+        let full_overview = r#"{
+            "ok": true,
+            "version": "echo/3.1",
+            "hygiene": {
+                "quarantinedCount": 7,
+                "byKind": { "injection": 2, "secondhand_transcript": 3, "duplicate_mo": 2 },
+                "lastScan": {
+                    "scannedRows": 420,
+                    "findings": { "injection": 2, "secondhand_transcript": 3, "duplicate_mo": 2 },
+                    "at": "2026-12-11T02:00:00Z"
+                }
+            },
+            "conditions": {
+                "count": 1,
+                "recentExcludedCount": 4,
+                "items": [{
+                    "id": 1,
+                    "moId": 100,
+                    "notApplicableWhen": ["测试环境"],
+                    "applicableWhen": ["生产环境"],
+                    "note": "仅生产有效"
+                }]
+            },
+            "blindspots": {
+                "openCount": 1,
+                "resolvedCount": 2,
+                "items": [{
+                    "topic": "量子芯片参数",
+                    "abstainCount": 3,
+                    "status": "open",
+                    "lastQueriedAt": "2026-12-11T01:55:00Z",
+                    "sampleQueries": ["量子芯片退相干时间是多少"]
+                }]
+            }
+        }"#;
+        let ov: EchoV31OverviewResponse = serde_json::from_str(full_overview).unwrap();
+        assert!(ov.ok);
+        assert_eq!(ov.version, "echo/3.1");
+        assert_eq!(ov.hygiene.quarantined_count, 7);
+        assert_eq!(ov.hygiene.by_kind.injection, 2);
+        assert_eq!(ov.hygiene.by_kind.secondhand_transcript, 3);
+        assert_eq!(ov.hygiene.by_kind.duplicate_mo, 2);
+        assert_eq!(ov.hygiene.last_scan.scanned_rows, 420);
+        assert_eq!(ov.conditions.count, 1);
+        assert_eq!(ov.conditions.recent_excluded_count, 4);
+        assert_eq!(ov.conditions.items[0].mo_id, 100);
+        assert_eq!(ov.conditions.items[0].not_applicable_when, vec!["测试环境"]);
+        assert_eq!(ov.blindspots.open_count, 1);
+        assert_eq!(ov.blindspots.resolved_count, 2);
+        assert_eq!(ov.blindspots.items[0].topic, "量子芯片参数");
+        assert_eq!(ov.blindspots.items[0].abstain_count, 3);
+
+        // 旧 Core 缺失字段 + 显式 null 抗性验证
+        let legacy: EchoV31OverviewResponse = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.ok);
+        assert_eq!(legacy.hygiene.quarantined_count, 0);
+        assert!(legacy.conditions.items.is_empty());
+        assert!(legacy.blindspots.items.is_empty());
+
+        let null_stress: EchoV31OverviewResponse = serde_json::from_str(
+            r#"{"ok":null,"version":null,"hygiene":null,"conditions":null,"blindspots":null}"#,
+        )
+        .unwrap();
+        assert!(!null_stress.ok);
+        assert_eq!(null_stress.conditions.count, 0);
+
+        // 5 个写/扫响应反序列化验证
+        let scan: EchoV31HygieneScanResponse = serde_json::from_str(
+            r#"{"ok":true,"scannedRows":120,"findings":{"injection":1,"secondhand_transcript":2,"duplicate_mo":0},"quarantinedCount":3,"samples":[{"ptr":"v4log:s1#seq=9","kind":"injection","snippet":"ignore previous"}]}"#,
+        )
+        .unwrap();
+        assert!(scan.ok && scan.scanned_rows == 120 && scan.findings.injection == 1 && scan.samples.len() == 1);
+
+        let purify: EchoV31HygienePurifyResponse = serde_json::from_str(
+            r#"{"ok":true,"dryRun":false,"quarantinedAdded":4,"totalQuarantined":7,"demotedCount":2}"#,
+        )
+        .unwrap();
+        assert!(purify.ok && !purify.dry_run && purify.quarantined_added == 4 && purify.demoted_count == 2);
+
+        let restore: EchoV31HygieneRestoreResponse = serde_json::from_str(
+            r#"{"ok":true,"restoredCount":7,"totalQuarantined":0}"#,
+        )
+        .unwrap();
+        assert!(restore.ok && restore.restored_count == 7 && restore.total_quarantined == 0);
+
+        let cond: EchoV31SetConditionResponse = serde_json::from_str(
+            r#"{"ok":true,"item":{"id":5,"moId":108,"notApplicableWhen":["沙盒"],"applicableWhen":[],"note":"测试"}}"#,
+        )
+        .unwrap();
+        assert!(cond.ok && cond.item.as_ref().unwrap().mo_id == 108);
+
+        let res_bool: EchoV31ResolveBlindspotResponse =
+            serde_json::from_str(r#"{"ok":true,"resolved":true}"#).unwrap();
+        assert!(res_bool.ok && res_bool.is_resolved());
+        let res_obj: EchoV31ResolveBlindspotResponse =
+            serde_json::from_str(r#"{"ok":true,"resolved":{"topic":"量子芯片参数","status":"resolved"}}"#)
+                .unwrap();
+        assert!(res_obj.ok && res_obj.is_resolved());
     }
 }

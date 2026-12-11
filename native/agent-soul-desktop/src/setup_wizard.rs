@@ -102,6 +102,12 @@ pub(crate) const SETUP_WIZARD_UI_LABELS: &[&str] = &[
     "当前选择仅用 P0 混合检索（免下载）",
     "下载会在后台安全落盘到本地模型目录；你随时可以取消，也可以直接点下一步跳过，不会阻塞使用。",
     "记忆精排",
+    "纯白极简低功耗模式",
+    "检测到当前为核显/轻量配置，已推荐开启【纯白极简低功耗模式】（预计节省 > 800 MB 显存与 60% 内存）",
+    "一键采纳极简模式",
+    "关闭极简模式（切回华丽主题）",
+    "已开启极简低功耗模式",
+    "随时可在顶栏、底栏或主题中心一键切回华丽活体主题，绝不锁死选择。",
 ];
 
 /// 5 步向导步骤枚举。
@@ -297,6 +303,8 @@ pub const STARTER_PROMPTS: [StarterPromptTemplate; 3] = [
 pub enum SetupWizardAction {
     /// 第 1 步实时换肤预览并持久化。
     ApplyTheme(ThemeId),
+    /// 第 1 步 / 第 3 步一键采纳或关闭「纯白极简低功耗模式」。
+    ToggleLowPowerLiteMode(bool),
     /// 第 2 步保存配置并一键探测可用模型。
     SaveAndProbeModel {
         provider: String,
@@ -453,6 +461,10 @@ pub struct SetupWizardState {
     pub open: bool,
     pub step: SetupWizardStep,
     pub selected_theme: ThemeId,
+    pub low_power_lite_mode: bool,
+    pub local_hardware_summary: String,
+    pub hardware_recommend_lite: bool,
+    pub hardware_lite_reason: String,
     pub dont_auto_open_again: bool,
 
     // 步骤 2：模型与供应商状态
@@ -506,6 +518,10 @@ impl SetupWizardState {
             open: false,
             step: SetupWizardStep::Theme,
             selected_theme: initial_theme,
+            low_power_lite_mode: crate::theme::is_low_power_lite_mode(),
+            local_hardware_summary: String::new(),
+            hardware_recommend_lite: false,
+            hardware_lite_reason: String::new(),
             dont_auto_open_again: false,
             preset_id: first.id.to_string(),
             protocol: first.protocol.to_string(),
@@ -1441,7 +1457,77 @@ fn render_step_theme(
             .size(scaled_px(type_scale::CAPTION))
             .color(tp.text_secondary),
     );
-    ui.add_space(12.0);
+    ui.add_space(10.0);
+
+    // 核显/低配设备友好推荐条：第 1 步就能直接一键采纳/关闭纯白极简低功耗模式
+    if state.hardware_recommend_lite || state.low_power_lite_mode {
+        let accent = if state.low_power_lite_mode {
+            tp.semantic_ok
+        } else {
+            tp.semantic_warn
+        };
+        Frame::NONE
+            .fill(palette::mix_color(tp.surface_2, accent, 0.12, 236))
+            .stroke(Stroke::new(1.1_f32, palette::with_alpha(accent, 175)))
+            .corner_radius(CornerRadius::same(if tp.use_chamfer { 4 } else { 10 }))
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_min_width((content_w - 24.0).max(200.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                    ui.label(bold_text(
+                        "纯白极简低功耗模式",
+                        type_scale::CAPTION,
+                        tp.text_primary,
+                    ));
+                    semantic_badge(
+                        ui,
+                        tp,
+                        if state.low_power_lite_mode {
+                            "已开启极简低功耗模式"
+                        } else {
+                            "核显/轻薄本推荐"
+                        },
+                        accent,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn_txt = if state.low_power_lite_mode {
+                            "关闭极简模式（切回华丽主题）"
+                        } else {
+                            "一键采纳极简模式"
+                        };
+                        if action_pill_button(
+                            ui,
+                            Some(IconKind::CeladonLeaf),
+                            btn_txt,
+                            accent,
+                            !state.low_power_lite_mode,
+                            elapsed,
+                        )
+                        .clicked()
+                        {
+                            let next = !state.low_power_lite_mode;
+                            state.low_power_lite_mode = next;
+                            act = Some(SetupWizardAction::ToggleLowPowerLiteMode(next));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                let msg = if state.hardware_recommend_lite {
+                    "检测到当前为核显/轻量配置，已推荐开启【纯白极简低功耗模式】（预计节省 > 800 MB 显存与 60% 内存）。随时可在顶栏、底栏或主题中心一键切回华丽活体主题，绝不锁死选择。"
+                } else {
+                    "纯白极简低功耗模式会释放全部壁纸与活体模型显存、关闭粒子与模糊着色器。随时可一键切回华丽主题。"
+                };
+                ui.label(
+                    RichText::new(msg)
+                        .size(scaled_px(type_scale::CAPTION))
+                        .color(tp.text_secondary),
+                );
+            });
+        ui.add_space(10.0);
+    } else {
+        ui.add_space(2.0);
+    }
 
     let two_cols = content_w >= 560.0;
     let gap = 10.0;
@@ -2250,6 +2336,96 @@ fn render_reranker_card(
                         .color(tp.text_secondary),
                 );
             });
+
+        // 2b. 桌面渲染性能建议条：结合后端硬件检测与本机快速探针，核显/低配高亮推荐纯白极简低功耗模式
+        {
+            let backend_low_power = status_opt
+                .as_ref()
+                .filter(|s| s.ok)
+                .and_then(|s| s.hardware.as_ref())
+                .map(|h| {
+                    let snap = crate::hardware_profile::LocalHardwareSnapshot::from_reranker_hardware(h);
+                    crate::hardware_profile::evaluate_hardware_for_lite_mode(&snap)
+                });
+            let recommend_lite = backend_low_power
+                .as_ref()
+                .map(|r| r.recommend_lite_mode)
+                .unwrap_or(state.hardware_recommend_lite);
+            let lite_on = state.low_power_lite_mode;
+            let accent = if lite_on {
+                tp.semantic_ok
+            } else if recommend_lite {
+                tp.semantic_warn
+            } else {
+                tp.accent_secondary
+            };
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(palette::mix_color(
+                    tp.surface_2,
+                    accent,
+                    if recommend_lite || lite_on { 0.14 } else { 0.06 },
+                    236,
+                ))
+                .stroke(Stroke::new(
+                    if recommend_lite || lite_on { 1.2_f32 } else { 0.85_f32 },
+                    palette::with_alpha(accent, if recommend_lite || lite_on { 180 } else { 125 }),
+                ))
+                .corner_radius(CornerRadius::same(tp.chip_radius().max(8)))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width((card_inner_w - 24.0).max(200.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        ui.label(bold_text(
+                            "纯白极简低功耗模式",
+                            type_scale::CAPTION,
+                            tp.text_primary,
+                        ));
+                        if recommend_lite {
+                            semantic_badge(ui, tp, "为你推荐 · 省 > 800 MB 显存", accent);
+                        } else if lite_on {
+                            semantic_badge(ui, tp, "已开启极简低功耗模式", tp.semantic_ok);
+                        } else {
+                            semantic_badge(ui, tp, "可选省电模式", tp.semantic_info);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let btn_label = if lite_on {
+                                "关闭极简模式（切回华丽主题）"
+                            } else {
+                                "一键采纳极简模式"
+                            };
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::CeladonLeaf),
+                                btn_label,
+                                accent,
+                                recommend_lite && !lite_on,
+                                elapsed,
+                            )
+                            .clicked()
+                            {
+                                let next = !lite_on;
+                                state.low_power_lite_mode = next;
+                                act = Some(SetupWizardAction::ToggleLowPowerLiteMode(next));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let detail = if recommend_lite {
+                        "检测到当前为核显/轻量配置，已推荐开启【纯白极简低功耗模式】（预计节省 > 800 MB 显存与 60% 内存）。随时可在顶栏、底栏或主题中心一键切回华丽活体主题，绝不锁死选择。"
+                    } else if !state.hardware_lite_reason.trim().is_empty() {
+                        state.hardware_lite_reason.as_str()
+                    } else {
+                        "开启后切换纯白极简界面并释放活体模型与大壁纸显存；独显用户也可按需开启以降低办公续航功耗。"
+                    };
+                    ui.label(
+                        RichText::new(detail)
+                            .size(scaled_px(type_scale::CAPTION))
+                            .color(tp.text_secondary),
+                    );
+                });
+        }
 
         // 3. 三档推荐卡片（v2-m3 / base / off）
         let tiers: Vec<RerankerTierInfo> = status_opt

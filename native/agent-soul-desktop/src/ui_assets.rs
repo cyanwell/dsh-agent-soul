@@ -1234,6 +1234,13 @@ impl TextureLruCache {
         let Some(dec) = self.async_decoder.as_ref() else {
             return 0;
         };
+        if crate::theme::is_low_power_lite_mode() {
+            // 低功耗模式物理禁止异步大壁纸纹理上传，直接排空残留解码队列释放内存
+            while dec.rx.try_recv().is_ok() {}
+            self.inflight_thumbs.clear();
+            self.inflight_full_gen.clear();
+            return 0;
+        }
         if let Ok(mut guard) = dec.repaint_ctx.lock() {
             if guard.is_none() {
                 *guard = Some(ctx.clone());
@@ -1457,6 +1464,9 @@ impl TextureLruCache {
         locator: &V22AssetLocator,
         theme: ThemeId,
     ) -> Option<(TextureId, [usize; 2])> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
         let key = format!("v23_backdrop_{}", theme.as_str());
         if let Some(h) = self.inner.get(&key) {
             return Some((h.id(), h.size()));
@@ -1472,6 +1482,9 @@ impl TextureLruCache {
         locator: &V22AssetLocator,
         theme: ThemeId,
     ) -> Option<(TextureId, [usize; 2], bool)> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
         let (path, is_priv) = locator.resolve_theme_stage_mascot(theme)?;
         let key = format!(
             "v23_mascot_{}_{}",
@@ -1607,6 +1620,9 @@ impl TextureLruCache {
         ctx: &Context,
         entry: &P3rWallpaperEntry,
     ) -> Option<P3rWallpaperVisual> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
         let key = format!("p3r_wp_full_{}", entry.slug);
         if let Some(h) = self.inner.get(&key) {
             let tex_id = h.id();
@@ -1675,6 +1691,9 @@ impl TextureLruCache {
         entry: &P3rWallpaperEntry,
         max_edge_px: u32,
     ) -> Option<(TextureId, [usize; 2])> {
+        if crate::theme::is_low_power_lite_mode() {
+            return None;
+        }
         let clamped_edge = max_edge_px.clamp(96, 1024);
         let key = format!("p3r_wp_thumb_{}_{}", entry.slug, clamped_edge);
         if let Some(h) = self.inner.get(&key) {

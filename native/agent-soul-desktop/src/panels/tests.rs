@@ -795,6 +795,7 @@ fn test_05_panels_source_zero_tofu_symbols() {
     let sources: &[(&str, &str)] = &[
         ("panels/mod.rs", include_str!("mod.rs")),
         ("panels/echo_panel.rs", include_str!("echo_panel.rs")),
+        ("panels/echo_v3_observatory.rs", include_str!("echo_v3_observatory.rs")),
         ("panels/echo_hmm_panel.rs", include_str!("echo_hmm_panel.rs")),
         ("panels/echo_doctor_panel.rs", include_str!("echo_doctor_panel.rs")),
         ("panels/vital_panel.rs", include_str!("vital_panel.rs")),
@@ -910,6 +911,80 @@ fn test_06_dejavu_and_committee_models_layout_and_dual_theme_render() {
             });
             assert!(!out.shapes.is_empty());
         }
+    }
+    set_active_theme(ThemeId::AstralLiquidGlass);
+}
+
+#[test]
+fn test_07_echo_v31_observatory_contract_and_render() {
+    use super::echo_v3_observatory::{
+        parse_condition_terms, render_echo_v3_observatory_subtab, ECHO_V31_UI_LABELS,
+    };
+    use crate::models::EchoV31OverviewResponse;
+
+    // 1. 零豆腐块：校验 v3.1 静态标签与条件词解析
+    for label in ECHO_V31_UI_LABELS {
+        assert!(
+            check_text_no_tofu_symbols(label),
+            "ECHO v3.1 标签检出易乱码符号: {label}"
+        );
+    }
+    assert_eq!(
+        parse_condition_terms(" 测试环境 , 旧架构，测试环境 ; 沙盒\n "),
+        vec!["测试环境", "旧架构", "沙盒"]
+    );
+
+    // 2. 反序列化完整 ECHO v3.1 overview 并无头渲染双主题（暗色 + 瓷白浅色）
+    let ov: EchoV31OverviewResponse = serde_json::from_str(
+        r#"{
+            "ok": true,
+            "version": "echo/3.1",
+            "hygiene": {
+                "quarantinedCount": 5,
+                "byKind": { "injection": 1, "secondhand_transcript": 2, "duplicate_mo": 2 },
+                "lastScan": {
+                    "scannedRows": 300,
+                    "findings": { "injection": 1, "secondhand_transcript": 2, "duplicate_mo": 2 },
+                    "at": "2026-12-11T02:10:00Z"
+                }
+            },
+            "conditions": {
+                "count": 1,
+                "recentExcludedCount": 3,
+                "items": [{ "id": 1, "moId": 100, "notApplicableWhen": ["测试环境"], "applicableWhen": [], "note": "测试排除" }]
+            },
+            "blindspots": {
+                "openCount": 1,
+                "resolvedCount": 1,
+                "items": [
+                    { "topic": "量子芯片参数", "abstainCount": 3, "status": "open", "lastQueriedAt": "2026-12-11T02:00:00Z", "sampleQueries": ["退相干时间"] },
+                    { "topic": "已归档主题", "abstainCount": 2, "status": "resolved", "lastQueriedAt": "2026-12-10T10:00:00Z", "sampleQueries": [] }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+    let mut state = PanelsState::default();
+    state.echo_v3.loaded = true;
+    state.echo_v3.v31_overview = Some(ov);
+    state.echo_v3.v31_scan_samples = vec![serde_json::json!({
+        "kind": "injection",
+        "ptr": "v4log:demo#seq=3",
+        "snippet": "sample injection snippet"
+    })];
+
+    let ctx = egui::Context::default();
+    crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
+    for theme in [ThemeId::AstralLiquidGlass, ThemeId::HorizonPorcelain] {
+        set_active_theme(theme);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_echo_v3_observatory_subtab(ui, &api, &mut state, 1.0);
+            });
+        });
+        assert!(!out.shapes.is_empty());
     }
     set_active_theme(ThemeId::AstralLiquidGlass);
 }

@@ -744,6 +744,11 @@ impl StageController {
             .and_then(|a| a.hit_test_and_interact(nx, ny))
     }
 
+    /// 主动在当前渲染帧派发待执行的 OpenGL 纹理/缓冲区回收回调（供切入低功耗模式卸载活体后立即归还显存）。
+    pub fn flush_pending_gl_cleanups(&self, painter: &Painter, anchor: Rect) {
+        self.schedule_drain_gl_cleanups(painter, anchor);
+    }
+
     fn schedule_drain_gl_cleanups(&self, painter: &Painter, anchor: Rect) {
         if !self.has_gl || self.pending_cleanup_count() == 0 {
             return;

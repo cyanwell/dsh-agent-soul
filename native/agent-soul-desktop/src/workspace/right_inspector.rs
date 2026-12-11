@@ -1099,6 +1099,51 @@ fn render_soulrig_wide_stage_tab(
         return (None, false);
     };
 
+    // 纯白极简低功耗模式：物理跳过 2K 背景图、SoulRig GL 与 .microrig 活体渲染，呈现清爽极简状态卡片
+    if crate::theme::is_low_power_lite_mode() {
+        Frame::NONE
+            .fill(tp.surface_0)
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    Frame::NONE
+                        .fill(tp.surface_1)
+                        .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.set_max_width((ui.available_width() - 16.0).max(200.0));
+                            ui.label(
+                                RichText::new("纯白极简低功耗模式")
+                                    .font(FontId::new(
+                                        crate::theme::scaled_px(type_scale::SUBTITLE),
+                                        crate::theme::bold_family_for(ui.ctx()),
+                                    ))
+                                    .color(tp.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "已释放灵境活体模型与 2K/4K 大背景纹理，当前处于零显存、零模糊着色器、零粒子空转的省电流畅状态。",
+                                )
+                                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                .color(tp.text_secondary),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "如需查看活体舞台，随时可点击顶栏/底栏「极简省电」或前往主题中心一键切回华丽模式。",
+                                )
+                                .size(crate::theme::scaled_px(type_scale::CAPTION))
+                                .color(tp.text_muted),
+                            );
+                        });
+                });
+            });
+        return (None, false);
+    }
+
     // 100% 占满右翼剩余全高作为无框通透落地舞台
     let stage_w = ui.available_width().max(220.0);
     let stage_h = ui.available_height().max(260.0);

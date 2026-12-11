@@ -527,7 +527,11 @@ pub fn ensure_l1_stage_backdrop_blur(
     veil_color: Color32,
     blur_offset: f32,
 ) {
-    if !is_gl_ready() || screen_rect.width() < 32.0 || screen_rect.height() < 32.0 {
+    if crate::theme::is_low_power_lite_mode()
+        || !is_gl_ready()
+        || screen_rect.width() < 32.0
+        || screen_rect.height() < 32.0
+    {
         return;
     }
 
@@ -609,6 +613,33 @@ pub fn ensure_l1_stage_backdrop_blur(
     painter.add(Shape::Callback(cb));
 }
 
+/// 切入纯白极简低功耗模式时主动释放 L1/L2 Dual-Kawase 离屏模糊金字塔的 OpenGL FBO 与 RGBA8 纹理，立即归还显存。
+pub fn purge_gl_blur_caches_on_next_frame(painter: &Painter, anchor: Rect) {
+    reset_l1_submitted_hash();
+    if !is_gl_ready() {
+        return;
+    }
+    let tiny_rect = Rect::from_min_size(anchor.min, egui::vec2(1.0, 1.0));
+    let cb = egui::PaintCallback {
+        rect: tiny_rect,
+        callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, gl_painter| {
+            let gl = gl_painter.gl();
+            let restore_fbo = gl_painter.intermediate_fbo();
+            unsafe {
+                let _guard = FastCallbackGuard::new(gl, restore_fbo);
+                with_global_gl_engine(gl, |eng| {
+                    eng.l1_pyramid.destroy(gl);
+                    eng.l1_cached_key = None;
+                    eng.l2_pyramid.destroy(gl);
+                    eng.l2_cached_epoch = 0;
+                    eng.l2_cached_size = [0, 0];
+                });
+            }
+        })),
+    };
+    painter.add(Shape::Callback(cb));
+}
+
 /// 绘制 L2 Cinema Rack Focus 模态一次性景深模糊快照 + 径向暗角背景（不透明度 1.0 兼容入口）。
 #[allow(dead_code)]
 pub fn paint_rack_focus_backdrop(painter: &Painter, screen_rect: Rect, tp: &ThemePalette) {
@@ -631,8 +662,8 @@ pub fn paint_rack_focus_backdrop_alpha(
         return;
     }
 
-    if !is_gl_ready() {
-        // 无头或非 GL 环境优雅回退：随 alpha 渐进的半透明遮罩
+    if crate::theme::is_low_power_lite_mode() || !is_gl_ready() {
+        // 低功耗模式 / 无头或非 GL 环境优雅回退：随 alpha 渐进的纯色半透明遮罩（零 FBO / 零模糊开销）
         let max_a = if tp.is_light { 126.0 } else { 172.0 };
         painter.rect_filled(
             screen_rect,

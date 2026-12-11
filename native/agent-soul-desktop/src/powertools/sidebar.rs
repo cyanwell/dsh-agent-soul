@@ -792,7 +792,10 @@ impl OverviewSidebar {
         // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘。
         // ★ 只在球真正可见时推进（细栏总显示迷你球；卡片里要「任务进度」展开才显示），看不见就不占 CPU。
         let card_visible = !hidden && (self.pinned || now < self.peek_until);
-        let orb_visible = !hidden && (!self.pinned || self.open_progress);
+        let orb_visible = !hidden
+            && (!self.pinned || self.open_progress)
+            && !crate::theme::is_low_power_lite_mode()
+            && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off;
         if orb_visible {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
@@ -811,7 +814,12 @@ impl OverviewSidebar {
             && self.open_progress
             && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let ms = if crate::theme::is_low_power_lite_mode() {
+                500
+            } else {
+                100
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
         let card_w = sidebar_width(viewport_w);
@@ -939,7 +947,9 @@ impl OverviewSidebar {
             live_age_ms,
         );
 
-        if !hidden && self.open_progress {
+        let lite_or_no_motion = crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off;
+        if !hidden && self.open_progress && !lite_or_no_motion {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
                     ctx.request_repaint_after(Duration::from_millis(33));
@@ -957,7 +967,8 @@ impl OverviewSidebar {
             && self.open_progress
             && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let ms = if lite_or_no_motion { 500 } else { 100 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
         let avail_w = ui.available_width().max(240.0);

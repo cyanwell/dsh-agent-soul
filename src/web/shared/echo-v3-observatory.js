@@ -1,16 +1,18 @@
-// src/web/shared/echo-v3-observatory.js —— AgentSoul v3.0 ECHO 神经观测台（Web 模块化组件）
+// src/web/shared/echo-v3-observatory.js —— AgentSoul v3.1 ECHO 神经观测台（Web 模块化组件）
 // ============================================================================
 // 可视化呈现：
 //   1. L0 / L1 / L2 三级反射弧统计 KPI + CRAG 降噪弃权率；
 //   2. 交互式反射弧透视查询（实时展示阶段、耗时、CRAG 裁决、4 路通道贡献与门牌）；
 //   3. 微观适应度生态位双栏（L0 金牌池 | L2 休眠池，支持一键 置顶/唤醒/休眠，强调全忆永不删）；
-//   4. Darwin-ECHO 权重竞争进化实验室（历代客观分曲线 + 每周空闲自动进化开关 + 一键进化 + 20 代一键回滚）。
+//   4. Darwin-ECHO 权重竞争进化实验室（历代客观分曲线 + 每周空闲自动进化开关 + 一键进化 + 20 代一键回滚）；
+//   5. ECHO v3.1 脏库治理与元认知（历史脏库三分类可逆自净 / 条件级负路由 notApplicableWhen / 元认知盲区地图 self_check）。
 
 export function mountEchoV3Observatory(rootEl, deps = {}) {
   if (!rootEl) return { refresh: async () => {} };
   const { apiGet, apiPost, toast, escapeHtml } = deps;
   const esc = escapeHtml || ((s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
   const notify = (msg, kind = 'info') => { if (typeof toast === 'function') toast(msg, kind); };
+  let lastScanSamples = [];
 
   if (!rootEl.dataset.v3Mounted) {
     rootEl.dataset.v3Mounted = '1';
@@ -18,11 +20,11 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       <div class="v3-obs-grid" style="display:flex;flex-direction:column;gap:14px">
         <div class="as-card" style="padding:14px 16px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px">
           <div>
-            <div style="font-size:15px;font-weight:700;color:var(--text-primary)">ECHO v3.0 神经观测台 · 反射弧 / 适应度 / Darwin 进化</div>
-            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">全忆永不删（Lossless Total Recall）· 自然选择只裁决主动唤起权，原话永久可按门牌回溯</div>
+            <div style="font-size:15px;font-weight:700;color:var(--text-primary)">ECHO v3.1 神经观测台 · 反射弧 / 适应度 / 脏库治理与元认知</div>
+            <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">全忆永不删（Lossless Total Recall）· 自然选择与可逆隔离只裁决主动唤起权，原话永久可按门牌回溯</div>
           </div>
           <div style="display:flex;gap:8px;align-items:center">
-            <span id="v3ObsBadge" class="as-badge" style="font-size:11px">echo-kernel/3.0</span>
+            <span id="v3ObsBadge" class="as-badge" style="font-size:11px">echo/3.1</span>
             <button id="v3ObsRefreshBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">刷新观测态</button>
           </div>
         </div>
@@ -31,7 +33,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
 
         <!-- 1. 交互式反射弧透视台 -->
         <div class="as-card" style="padding:14px 16px">
-          <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:8px">⚡ L0 / L1 / L2 三级神经反射弧透视查询</div>
+          <div style="font-size:13px;font-weight:600;color:var(--text-primary);margin-bottom:8px">L0 / L1 / L2 三级神经反射弧透视查询</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <input id="v3RecallInput" class="as-input" type="text" placeholder="输入问题测试反射弧分流与 CRAG 门控（例：ECONNREFUSED 3002 / budgetRatio）…" style="flex:1;min-width:220px;font-size:12px" />
             <select id="v3RecallStage" class="as-input" style="width:130px;font-size:12px">
@@ -48,14 +50,14 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px">
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-              <strong style="font-size:13px;color:var(--text-primary)">🏅 L0 金牌记忆池（毫秒短路直达）</strong>
+              <strong style="font-size:13px;color:var(--text-primary)">L0 金牌记忆池（毫秒短路直达）</strong>
               <span id="v3L0Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L0List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
           </div>
           <div class="as-card" style="padding:14px 16px">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-              <strong style="font-size:13px;color:var(--text-primary)">🌙 L2 休眠降噪池（原话永不删，一键唤醒）</strong>
+              <strong style="font-size:13px;color:var(--text-primary)">L2 休眠降噪池（原话永不删，一键唤醒）</strong>
               <span id="v3L2Count" style="font-size:11px;color:var(--text-muted)">0 条</span>
             </div>
             <div id="v3L2List" style="display:flex;flex-direction:column;gap:8px;max-height:240px;overflow-y:auto;font-size:12px"></div>
@@ -66,7 +68,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
         <div class="as-card" style="padding:14px 16px">
           <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px">
             <div>
-              <strong style="font-size:13px;color:var(--text-primary)">🧬 Darwin-ECHO 权重竞争进化实验室</strong>
+              <strong style="font-size:13px;color:var(--text-primary)">Darwin-ECHO 权重竞争进化实验室</strong>
               <span id="v3DarwinGen" style="margin-left:8px;font-size:11px;color:var(--text-muted)">Gen #0</span>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
@@ -81,9 +83,76 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
           <div id="v3DarwinBody" style="font-size:12px;color:var(--text-secondary)">加载中…</div>
         </div>
 
-        <!-- 4. 最近反射弧遥测流 -->
+        <!-- 4. ECHO v3.1 · 脏库治理与元认知 -->
+        <div class="as-card" style="padding:14px 16px;display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
+            <div>
+              <strong style="font-size:14px;color:var(--text-primary)">ECHO v3.1 · 脏库治理与元认知</strong>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">历史脏库三分类可逆自净 · 条件级负路由（notApplicableWhen）· 元认知盲区地图（self_check）</div>
+            </div>
+            <span id="v31StatusBadge" class="as-badge" style="font-size:11px">echo/3.1</span>
+          </div>
+
+          <div id="v31Notice" style="display:none;padding:8px 10px;border-radius:8px;border:1px solid var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn);font-size:12px"></div>
+
+          <!-- 4.1 脏库可逆自净卡 -->
+          <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated)">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
+              <div>
+                <strong style="font-size:13px;color:var(--text-primary)">脏库可逆自净</strong>
+                <span style="margin-left:8px;font-size:11px;color:var(--status-ok)">原话永不删除，隔离随时可逆</span>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:8px">
+                <button id="v31HygieneScanBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">扫描脏库</button>
+                <button id="v31HygienePurifyBtn" class="as-btn as-btn-primary as-btn-sm" type="button">一键可逆自净</button>
+                <button id="v31HygieneRestoreBtn" class="as-btn as-btn-ghost as-btn-sm" type="button">一键恢复隔离</button>
+              </div>
+            </div>
+            <div id="v31HygieneMetrics" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px"></div>
+            <div id="v31HygieneMeta" style="margin-top:8px;font-size:11px;color:var(--text-muted)">等待拉取脏库治理状态…</div>
+            <div id="v31HygieneSamples" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
+          </div>
+
+          <!-- 4.2 条件级负路由卡 & 4.3 元认知盲区地图卡 -->
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px">
+            <!-- 条件级负路由 -->
+            <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated);display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px">
+                <strong style="font-size:13px;color:var(--text-primary)">条件级负路由（notApplicableWhen）</strong>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <span id="v31CondCountBadge" class="as-badge" style="font-size:11px">条件 0 条</span>
+                  <span id="v31CondExcludedBadge" class="as-badge" style="font-size:11px">拦截 0 次</span>
+                </div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                <input id="v31CondMoId" class="as-input" type="number" min="1" step="1" placeholder="moId（如 100）" style="width:118px;font-size:12px" />
+                <input id="v31CondNotApp" class="as-input" type="text" placeholder="不适用条件，逗号分隔（如：测试环境, 旧版本）" style="flex:1;min-width:170px;font-size:12px" />
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                <input id="v31CondNote" class="as-input" type="text" placeholder="备注说明（可选）" style="flex:1;min-width:160px;font-size:12px" />
+                <button id="v31CondSubmitBtn" class="as-btn as-btn-primary as-btn-sm" type="button">挂载负路由</button>
+              </div>
+              <div id="v31CondList" style="display:flex;flex-direction:column;gap:6px;max-height:230px;overflow-y:auto;font-size:12px"></div>
+            </div>
+
+            <!-- 元认知盲区地图 -->
+            <div style="padding:12px 14px;border-radius:var(--radius-md);border:1px solid var(--border-subtle);background:var(--bg-elevated);display:flex;flex-direction:column;gap:10px">
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px">
+                <strong style="font-size:13px;color:var(--text-primary)">元认知盲区地图（self_check）</strong>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <span id="v31BlindOpenBadge" class="as-badge" style="font-size:11px">待补齐 0</span>
+                  <span id="v31BlindResolvedBadge" class="as-badge" style="font-size:11px">已补齐 0</span>
+                </div>
+              </div>
+              <div style="font-size:11px;color:var(--text-secondary)">自动汇总高频 CRAG 弃权主题，帮助你定位知识库尚未覆盖的真实盲区。</div>
+              <div id="v31BlindList" style="display:flex;flex-direction:column;gap:6px;max-height:270px;overflow-y:auto;font-size:12px"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. 最近反射弧遥测流 -->
         <div class="as-card" style="padding:14px 16px">
-          <strong style="font-size:13px;color:var(--text-primary);display:block;margin-bottom:8px">📡 最近反射弧决策流（echo_trace）</strong>
+          <strong style="font-size:13px;color:var(--text-primary);display:block;margin-bottom:8px">最近反射弧决策流（echo_trace）</strong>
           <div id="v3TraceList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;font-size:12px"></div>
         </div>
       </div>
@@ -100,7 +169,7 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       const r = await apiPost('/api/echo/kernel/recall', { query: q, stage, limit: 5 });
       const d = (r && r.data) || r || {};
       if (!d.ok) {
-        outEl.innerHTML = `<span style="color:var(--status-bad,#f87171)">透视失败：${esc(d.error || '未知错误')}</span>`;
+        outEl.innerHTML = `<span style="color:var(--status-bad)">透视失败：${esc(d.error || '未知错误')}</span>`;
         return;
       }
       const ch = d.channels || {};
@@ -159,6 +228,111 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
       if (d.ok) { notify('已原子回滚至上一代基因组', 'ok'); refresh(); }
       else notify(d.error || '暂无可回滚的历史代', 'warn');
     });
+
+    // ── ECHO v3.1 交互绑定 ──
+    rootEl.querySelector('#v31HygieneScanBtn').addEventListener('click', async () => {
+      const btn = rootEl.querySelector('#v31HygieneScanBtn');
+      btn.disabled = true;
+      btn.textContent = '扫描中…';
+      try {
+        const r = await apiPost('/api/echo/v31/hygiene/scan', {});
+        const d = (r && r.data) || r || {};
+        if (d.ok) {
+          lastScanSamples = Array.isArray(d.samples) ? d.samples.slice(0, 6) : [];
+          const f = d.findings || {};
+          const hitTotal = (Number(f.injection) || 0) + (Number(f.secondhand_transcript) || 0) + (Number(f.duplicate_mo) || 0);
+          notify(`扫描完成：共扫描 ${Number(d.scannedRows || 0)} 条，发现疑似污染 ${hitTotal} 条`, 'ok');
+          refresh();
+        } else {
+          notify(d.error || '扫描脏库失败', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '扫描脏库';
+      }
+    });
+
+    rootEl.querySelector('#v31HygienePurifyBtn').addEventListener('click', async () => {
+      const btn = rootEl.querySelector('#v31HygienePurifyBtn');
+      btn.disabled = true;
+      btn.textContent = '自净中…';
+      try {
+        const r = await apiPost('/api/echo/v31/hygiene/purify', { dryRun: false, limit: 500 });
+        const d = (r && r.data) || r || {};
+        if (d.ok) {
+          notify(`可逆自净完成：新增隔离 ${Number(d.quarantinedAdded || 0)} 条，降权 ${Number(d.demotedCount || 0)} 条（总隔离 ${Number(d.totalQuarantined || 0)} 条）`, 'ok');
+          refresh();
+        } else {
+          notify(d.error || '可逆自净失败', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '一键可逆自净';
+      }
+    });
+
+    rootEl.querySelector('#v31HygieneRestoreBtn').addEventListener('click', async () => {
+      const btn = rootEl.querySelector('#v31HygieneRestoreBtn');
+      btn.disabled = true;
+      btn.textContent = '恢复中…';
+      try {
+        const r = await apiPost('/api/echo/v31/hygiene/restore', { all: true });
+        const d = (r && r.data) || r || {};
+        if (d.ok) {
+          lastScanSamples = [];
+          notify(`已恢复隔离条目 ${Number(d.restoredCount || 0)} 条，当前剩余隔离 ${Number(d.totalQuarantined || 0)} 条`, 'ok');
+          refresh();
+        } else {
+          notify(d.error || '恢复隔离失败', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '一键恢复隔离';
+      }
+    });
+
+    rootEl.querySelector('#v31CondSubmitBtn').addEventListener('click', async () => {
+      const moIdRaw = rootEl.querySelector('#v31CondMoId').value.trim();
+      const notAppRaw = rootEl.querySelector('#v31CondNotApp').value.trim();
+      const note = rootEl.querySelector('#v31CondNote').value.trim();
+      const moId = Number(moIdRaw);
+      if (!Number.isInteger(moId) || moId <= 0) {
+        notify('请输入有效的正整数 moId', 'warn');
+        return;
+      }
+      const notApplicableWhen = notAppRaw
+        .split(/[,，\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (!notApplicableWhen.length) {
+        notify('请至少填写一个不适用条件（多个条件可用逗号分隔）', 'warn');
+        return;
+      }
+      const btn = rootEl.querySelector('#v31CondSubmitBtn');
+      btn.disabled = true;
+      btn.textContent = '挂载中…';
+      try {
+        const r = await apiPost('/api/echo/v31/conditions', {
+          moId,
+          notApplicableWhen,
+          applicableWhen: [],
+          note,
+        });
+        const d = (r && r.data) || r || {};
+        if (d.ok) {
+          rootEl.querySelector('#v31CondMoId').value = '';
+          rootEl.querySelector('#v31CondNotApp').value = '';
+          rootEl.querySelector('#v31CondNote').value = '';
+          notify(`已为 moId=#${moId} 挂载 ${notApplicableWhen.length} 条负路由条件`, 'ok');
+          refresh();
+        } else {
+          notify(d.error || '挂载负路由条件失败', 'error');
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '挂载负路由';
+      }
+    });
   }
 
   async function doFitnessAction(id, action) {
@@ -166,6 +340,19 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     const d = (r && r.data) || r || {};
     if (d.ok) { notify(`已执行 ${action}: ${id}`, 'ok'); refresh(); }
     else notify(d.error || '操作失败', 'error');
+  }
+
+  async function resolveBlindspot(topic) {
+    const clean = String(topic || '').trim();
+    if (!clean) return;
+    const r = await apiPost('/api/echo/v31/blindspots/resolve', { topic: clean });
+    const d = (r && r.data) || r || {};
+    if (d.ok) {
+      notify(`已将盲区「${clean}」标记为已补齐`, 'ok');
+      refresh();
+    } else {
+      notify(d.error || '标记盲区失败', 'error');
+    }
   }
 
   function renderKpis(status) {
@@ -190,19 +377,132 @@ export function mountEchoV3Observatory(rootEl, deps = {}) {
     `).join('');
   }
 
+  function renderV31(v31) {
+    const noticeEl = rootEl.querySelector('#v31Notice');
+    const badgeEl = rootEl.querySelector('#v31StatusBadge');
+    const obsBadgeEl = rootEl.querySelector('#v3ObsBadge');
+
+    if (!v31 || v31.ok === false) {
+      noticeEl.style.display = 'block';
+      noticeEl.textContent = (v31 && v31.error)
+        ? `当前 Core 暂未响应 ECHO v3.1 治理接口（${v31.error}），v3.0 观测能力不受影响。`
+        : '当前 Core 暂未启用 ECHO v3.1 治理接口（向后兼容降级展示）。';
+      badgeEl.textContent = 'echo/3.1 · 离线兼容';
+    } else {
+      noticeEl.style.display = 'none';
+      const ver = v31.version || 'echo/3.1';
+      badgeEl.textContent = ver;
+      if (obsBadgeEl) obsBadgeEl.textContent = ver;
+    }
+
+    const hy = (v31 && v31.hygiene) || {};
+    const byKind = hy.byKind || {};
+    const lastScan = hy.lastScan || {};
+    const scanFindings = lastScan.findings || {};
+    const hygieneCards = [
+      ['已隔离条目', Number(hy.quarantinedCount || 0), '原话保留，随时可逆', 'var(--accent-ice)'],
+      ['注入面 (injection)', Number(byKind.injection || 0), `最近扫描检出 ${Number(scanFindings.injection || 0)}`, 'var(--status-bad)'],
+      ['二手群聊转录', Number(byKind.secondhand_transcript || 0), `最近扫描检出 ${Number(scanFindings.secondhand_transcript || 0)}`, 'var(--status-warn)'],
+      ['重复《墨》', Number(byKind.duplicate_mo || 0), `最近扫描检出 ${Number(scanFindings.duplicate_mo || 0)}`, 'var(--accent-violet)'],
+    ];
+    rootEl.querySelector('#v31HygieneMetrics').innerHTML = hygieneCards.map(([title, val, sub, colorVar]) => `
+      <div style="padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input)">
+        <div style="font-size:11px;color:var(--text-muted)">${esc(title)}</div>
+        <div style="font-size:17px;font-weight:700;color:${colorVar};margin-top:2px;font-variant-numeric:tabular-nums">${esc(val)}</div>
+        <div style="font-size:11px;color:var(--text-secondary);margin-top:2px">${esc(sub)}</div>
+      </div>
+    `).join('');
+
+    const scannedRows = Number(lastScan.scannedRows || 0);
+    const scannedAt = lastScan.at ? String(lastScan.at) : '尚未扫描';
+    rootEl.querySelector('#v31HygieneMeta').textContent = `最近扫描：${scannedAt} · 扫描行数 ${scannedRows} · 原话永不删除，隔离仅影响主动召回并可一键恢复。`;
+
+    const samplesEl = rootEl.querySelector('#v31HygieneSamples');
+    samplesEl.innerHTML = lastScanSamples.length
+      ? lastScanSamples.map((s) => `
+          <div style="padding:6px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);font-size:11px;display:flex;justify-content:space-between;gap:8px;align-items:center">
+            <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary)">
+              <span class="as-badge" style="font-size:11px;margin-right:6px">${esc(s.kind || 'suspect')}</span>
+              <code>${esc(s.ptr || s.id || '-')}</code>
+              ${s.snippet ? ' · ' + esc(String(s.snippet).slice(0, 80)) : ''}
+            </span>
+          </div>`).join('')
+      : '';
+
+    // 条件级负路由
+    const cond = (v31 && v31.conditions) || {};
+    const condItems = Array.isArray(cond.items) ? cond.items : [];
+    rootEl.querySelector('#v31CondCountBadge').textContent = `条件 ${Number(cond.count ?? condItems.length)} 条`;
+    rootEl.querySelector('#v31CondExcludedBadge').textContent = `本会话拦截 ${Number(cond.recentExcludedCount || 0)} 次`;
+
+    const condListEl = rootEl.querySelector('#v31CondList');
+    condListEl.innerHTML = condItems.length
+      ? condItems.map((it) => {
+          const notApps = Array.isArray(it.notApplicableWhen) ? it.notApplicableWhen : [];
+          const apps = Array.isArray(it.applicableWhen) ? it.applicableWhen : [];
+          const tagsHtml = notApps.map((t) => `<span class="as-badge" style="font-size:11px;border-color:var(--status-warn-border);background:var(--status-warn-bg);color:var(--status-warn)">排除: ${esc(t)}</span>`).join('');
+          const appHtml = apps.map((t) => `<span class="as-badge" style="font-size:11px;border-color:var(--status-ok-border);background:var(--status-ok-bg);color:var(--status-ok)">适用: ${esc(t)}</span>`).join('');
+          return `
+            <div style="padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);display:flex;flex-direction:column;gap:4px">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span style="font-family:var(--font-mono);font-size:11px;color:var(--accent-ice)">moId #${esc(it.moId)}</span>
+                <span style="font-size:11px;color:var(--text-muted)">规则 #${esc(it.id)}</span>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px">${tagsHtml}${appHtml}</div>
+              ${it.note ? `<div style="font-size:11px;color:var(--text-secondary)">${esc(it.note)}</div>` : ''}
+            </div>`;
+        }).join('')
+      : '<div style="color:var(--text-muted);padding:8px 0">暂无已挂载的负路由条件，可在上方填入 moId 与不适用场景挂载。</div>';
+
+    // 元认知盲区地图
+    const blind = (v31 && v31.blindspots) || {};
+    const blindItems = Array.isArray(blind.items) ? blind.items : [];
+    rootEl.querySelector('#v31BlindOpenBadge').textContent = `待补齐 ${Number(blind.openCount || 0)}`;
+    rootEl.querySelector('#v31BlindResolvedBadge').textContent = `已补齐 ${Number(blind.resolvedCount || 0)}`;
+
+    const blindListEl = rootEl.querySelector('#v31BlindList');
+    blindListEl.innerHTML = blindItems.length
+      ? blindItems.map((it) => {
+          const isResolved = String(it.status || '').toLowerCase() === 'resolved';
+          const samples = Array.isArray(it.sampleQueries) ? it.sampleQueries.slice(0, 2) : [];
+          return `
+            <div style="padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border-subtle);background:var(--bg-input);display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <strong style="font-size:12px;color:var(--text-primary)">${esc(it.topic)}</strong>
+                  <span class="as-badge" style="font-size:11px">${isResolved ? '已补齐' : '待补齐'}</span>
+                </div>
+                <div style="font-size:11px;color:var(--text-muted);margin-top:3px">弃权 ${Number(it.abstainCount || 0)} 次 · 最近提问 ${esc(it.lastQueriedAt || '—')}</div>
+                ${samples.length ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:3px">例问：${esc(samples.join(' / '))}</div>` : ''}
+              </div>
+              ${isResolved
+                ? '<span style="font-size:11px;color:var(--status-ok);flex:none">已归档</span>'
+                : `<button class="as-btn as-btn-ghost as-btn-sm v31-resolve-btn" data-topic="${esc(it.topic)}" type="button" style="flex:none">标记已补齐</button>`}
+            </div>`;
+        }).join('')
+      : '<div style="color:var(--text-muted);padding:8px 0">当前无待补齐的知识盲区（高频 CRAG 弃权主题会自动汇入此处）。</div>';
+
+    blindListEl.querySelectorAll('.v31-resolve-btn').forEach((btn) => {
+      btn.addEventListener('click', () => resolveBlindspot(btn.dataset.topic));
+    });
+  }
+
   async function refresh() {
-    const [stRes, trRes, fitRes, darRes] = await Promise.all([
+    const [stRes, trRes, fitRes, darRes, v31Res] = await Promise.all([
       apiGet('/api/echo/kernel/status'),
       apiGet('/api/echo/kernel/traces?limit=20'),
       apiGet('/api/echo/kernel/fitness?limit=30'),
       apiGet('/api/echo/darwin/status'),
+      apiGet('/api/echo/v31/overview').catch((e) => ({ ok: false, error: String(e && e.message || e) })),
     ]);
     const st = (stRes && stRes.data) || stRes || {};
     const tr = (trRes && trRes.data) || trRes || {};
     const fit = (fitRes && fitRes.data) || fitRes || {};
     const dar = (darRes && darRes.data) || darRes || {};
+    const v31 = (v31Res && v31Res.data) || v31Res || { ok: false };
 
     renderKpis(st);
+    renderV31(v31);
 
     const l0List = Array.isArray(fit.l0Reflex) ? fit.l0Reflex : [];
     const l2List = Array.isArray(fit.l2Dormant) ? fit.l2Dormant : [];

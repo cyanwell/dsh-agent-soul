@@ -27,7 +27,7 @@ use egui::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 /// 严格收口的 6 档排印字号阶梯（全局小字下限 11.0px，舒适默认正文 14.0px，消灭 8.5–10.5px 蚂蚁字）。
@@ -60,6 +60,8 @@ pub fn font_family_serif() -> FontFamily {
 static ACTIVE_FONT_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 /// 零锁动效模式缓存（0=Full, 1=Reduced, 2=Off，供 `ui_motion` / `stage` 每帧零锁读取）。
 static ACTIVE_MOTION_MODE: AtomicU8 = AtomicU8::new(0);
+/// 零锁纯白极简低功耗模式标志（开启时物理禁止加载 `.microrig` / 2K-4K 壁纸 / GLSL 着色器并强制 `MotionMode::Off`）。
+static ACTIVE_LOW_POWER_LITE_MODE: AtomicBool = AtomicBool::new(false);
 
 /// 7 档语义排印角色（全仓统一经 `scaled_px` 响应 0.85x–1.35x 缩放）。
 #[allow(dead_code)]
@@ -1692,8 +1694,43 @@ fn motion_mode_to_u8(m: MotionMode) -> u8 {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LITE_MODE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+pub fn is_low_power_lite_mode() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LITE_MODE_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    ACTIVE_LOW_POWER_LITE_MODE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_low_power_lite_mode(enabled: bool) {
+    ACTIVE_LOW_POWER_LITE_MODE.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub fn with_test_low_power_lite_mode<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_LITE_MODE_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_LITE_MODE_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    let _guard = Guard(prev);
+    f()
+}
+
 #[inline]
 pub fn active_motion_mode() -> MotionMode {
+    if is_low_power_lite_mode() {
+        return MotionMode::Off;
+    }
     match ACTIVE_MOTION_MODE.load(Ordering::Relaxed) {
         1 => MotionMode::Reduced,
         2 => MotionMode::Off,
@@ -2409,12 +2446,72 @@ pub fn p3r_cast_palette(cast_id: &str) -> Option<ThemePalette> {
     Some(pal)
 }
 
+/// 纯白极简低功耗模式专用色板（高对比纯白办公纸面、零毛玻璃模糊、零噪点、100% 通过 WCAG 2.1 AA+/AAA 门禁）。
+pub fn minimal_white_lite_palette() -> ThemePalette {
+    ThemePalette {
+        id: ThemeId::NeoCeladonEditorial,
+        surface_0: Color32::from_rgb(0xFF, 0xFF, 0xFF),       // 纯白主底
+        surface_1: Color32::from_rgb(0xF8, 0xFA, 0xFC),       // 微冷白卡片
+        surface_2: Color32::from_rgb(0xF1, 0xF5, 0xF9),       // 清爽浮层/工具条
+        surface_3: Color32::from_rgb(0xE2, 0xE8, 0xF0),       // 轻盈分割与悬停阶梯
+        surface_4: Color32::from_rgb(0xFF, 0xFF, 0xFF),       // 纯白输入区
+        bg_void: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        bg_deep: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        bg_card: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+        bg_elevated: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        bg_input: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        bg_chrome: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+        bg_glass: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        bg_glass_strong: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        bg_tray: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        hairline: Color32::from_rgb(0x94, 0xA3, 0xB8),        // 清晰细线 (>= 2.4:1 on surface_1)
+        specular_rim: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        border_glass: Color32::from_rgb(0xCB, 0xD5, 0xE1),
+        border_glow: Color32::from_rgb(0x0F, 0x76, 0x6E),
+        accent_primary: Color32::from_rgb(0x0F, 0x6E, 0x66),  // 青瓷深碧 (>= 4.8:1 on surface_3)
+        accent_secondary: Color32::from_rgb(0x1D, 0x4E, 0xD8),// 钴蓝强调 (>= 5.4:1 on surface_3)
+        accent_highlight: Color32::from_rgb(0x0E, 0x64, 0x7A),// 深湖青
+        accent_warm: Color32::from_rgb(0x9A, 0x34, 0x12),     // 沉稳琥珀棕
+        semantic_ok: Color32::from_rgb(0x16, 0x65, 0x34),     // 深翠绿 (>= 5.8:1 on surface_3)
+        semantic_warn: Color32::from_rgb(0x92, 0x40, 0x0E),   // 深琥珀 (>= 5.5:1 on surface_3)
+        semantic_err: Color32::from_rgb(0xB9, 0x1C, 0x1C),    // 殷红警示 (>= 5.2:1 on surface_3)
+        semantic_info: Color32::from_rgb(0x1E, 0x40, 0xAF),   // 深靛蓝 (>= 6.8:1 on surface_3)
+        semantic_accent_soft: Color32::from_rgba_unmultiplied(15, 110, 102, 24),
+        seal_red: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+        decor_seal: Color32::from_rgb(0xB8, 0x3E, 0x32),
+        decor_bookmark_primary: Color32::from_rgb(0x0F, 0x6E, 0x66),
+        decor_bookmark_secondary: Color32::from_rgb(0x1D, 0x4E, 0xD8),
+        decor_double_rim: Color32::TRANSPARENT,
+        code_bg: Color32::from_rgb(0xF1, 0xF5, 0xF9),
+        code_text: Color32::from_rgb(0x0F, 0x17, 0x2A),       // 深石板墨 (> 15:1 on code_bg)
+        text_primary: Color32::from_rgb(0x0F, 0x17, 0x2A),    // 深石板墨 (> 13:1 on surface_3)
+        text_secondary: Color32::from_rgb(0x33, 0x41, 0x55),  // 深板岩灰 (> 7.5:1 on surface_3)
+        text_muted: Color32::from_rgb(0x47, 0x55, 0x69),      // 沉静中灰 (> 5.5:1 on surface_3)
+        is_light: true,
+        use_chamfer: false,
+        chamfer_px: 0.0,
+        chamfer_corners: [0.0; 4],
+        card_radius: 8.0,
+        border_width: 1.0,
+        double_border_inset: 0.0,
+        glass_refraction: 0.0,
+        noise_amount: 0.0,
+        floating_island_chrome: false,
+        ambient_mult: [1.0, 1.0, 1.0],
+        ambient_screen: [0.0, 0.0, 0.0],
+    }
+}
+
 /// 按基础主题 + 5 轴覆写计算最终生效的 `ThemePalette`：
-/// 0. 若当前为 `ThemeId::P3rReload` 且指定了合法 `p3r_cast_id`，直接以该 P3R 角色完整色板为基底（含浅/深自动切）；
-/// 1. 若指定 `palette_theme_id`，套用其色板槽位同时保留基础主题的几何工艺；
-/// 2. 若指定 `surface_style`，覆写切角/圆角/双细线/折射工艺参数；
-/// 3. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.65`)。
+/// 0. 若当前启用了纯白极简低功耗模式，直接返回零模糊零噪点的高对比纯白色板；
+/// 1. 若当前为 `ThemeId::P3rReload` 且指定了合法 `p3r_cast_id`，直接以该 P3R 角色完整色板为基底（含浅/深自动切）；
+/// 2. 若指定 `palette_theme_id`，套用其色板槽位同时保留基础主题的几何工艺；
+/// 3. 若指定 `surface_style`，覆写切角/圆角/双细线/折射工艺参数；
+/// 4. 若指定 `glass_blur_px`，将其线性映射至 `glass_refraction` (`0.0..=0.65`)。
 pub fn effective_palette_for(theme: ThemeId, overrides: &ThemeOverrides) -> ThemePalette {
+    if is_low_power_lite_mode() {
+        return minimal_white_lite_palette();
+    }
     let base = if theme == ThemeId::P3rReload {
         overrides
             .p3r_cast_id
@@ -3616,5 +3713,32 @@ mod tests {
         assert!(!p3r_cast_palette("minimax").unwrap().is_light);
         assert!(!p3r_cast_palette("grok").unwrap().is_light);
         assert!(!p3r_cast_palette("glm").unwrap().is_light);
+    }
+
+    #[test]
+    fn minimal_white_lite_palette_passes_wcag_and_disables_blur_and_motion() {
+        let lite = minimal_white_lite_palette();
+        assert!(lite.is_light);
+        assert_eq!(lite.surface_0, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(lite.bg_void, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(lite.glass_refraction, 0.0);
+        assert_eq!(lite.noise_amount, 0.0);
+        assert!(!lite.floating_island_chrome);
+        assert!(!lite.use_chamfer);
+
+        let wcag_res = verify_palette_wcag_compliance("MinimalWhiteLite", &lite);
+        assert!(
+            wcag_res.is_ok(),
+            "MinimalWhiteLite palette WCAG failed: {:?}",
+            wcag_res.err()
+        );
+
+        with_test_low_power_lite_mode(true, || {
+            assert!(is_low_power_lite_mode());
+            assert_eq!(active_motion_mode(), MotionMode::Off);
+            let eff = effective_palette_for(ThemeId::AbyssalBiolume, &ThemeOverrides::default());
+            assert_eq!(eff.surface_0, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+            assert_eq!(eff.glass_refraction, 0.0);
+        });
     }
 }

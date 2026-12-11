@@ -1418,6 +1418,13 @@ impl Live2DState {
         self.particles.len()
     }
 
+    /// 立即清空所有粒子与光环脉冲队列（切入纯白极简低功耗模式时零动效零开销）。
+    pub fn clear_fx(&mut self) {
+        self.particles.clear();
+        self.pulse_rings.clear();
+        self.choreo = None;
+    }
+
     /// 兼容别名：步进物理状态机
     #[allow(dead_code)]
     pub fn step(&mut self, dt_raw: f32) {
@@ -1936,6 +1943,9 @@ impl Live2DTextureBank {
     }
 
     pub fn ensure_loaded(&mut self, ctx: &egui::Context) {
+        if crate::theme::is_low_power_lite_mode() {
+            return;
+        }
         if !self.loaded {
             self.loaded = true;
             if let Some(p) = &self.manifest.nebula_bg {
@@ -1968,6 +1978,9 @@ impl Live2DTextureBank {
     }
 
     fn ensure_theme_loaded(&mut self, ctx: &egui::Context, theme: ThemeId) {
+        if crate::theme::is_low_power_lite_mode() {
+            return;
+        }
         let idx = theme_slot(theme);
         if self.theme_loaded[idx] {
             return;
@@ -1988,14 +2001,63 @@ impl Live2DTextureBank {
         }
     }
 
-    /// 主动同步并按需加载目标双世界主题资产（切换后立刻生效且零重复磁盘读取）。
+    /// 主动同步并按需加载目标双世界主题资产（切换后立刻生效且自动释放非当前主题大纹理，防显存累积膨胀）。
     pub fn sync_theme(&mut self, ctx: &egui::Context, theme: ThemeId) {
-        self.ensure_loaded(ctx);
         if self.active_theme != theme {
             self.active_theme = theme;
             self.custom_avatar_override = false;
         }
+        if crate::theme::is_low_power_lite_mode() {
+            self.release_all_textures();
+            return;
+        }
+        self.release_inactive_theme_textures(theme);
+        self.ensure_loaded(ctx);
         self.ensure_theme_loaded(ctx, theme);
+    }
+
+    /// 立即释放全部已缓存的壁纸与立绘 `TextureHandle`，归还 OpenGL 显存（供切入纯白极简低功耗模式使用）。
+    pub fn release_all_textures(&mut self) {
+        self.loaded = false;
+        self.nebula_bg = None;
+        self.workshop_bg = None;
+        self.textures.clear();
+        for idx in 0..ThemeId::COUNT {
+            self.theme_loaded[idx] = false;
+            self.theme_backdrops[idx] = None;
+            self.theme_textures[idx].clear();
+        }
+    }
+
+    /// 切换主题时释放除 `keep` 之外其余主题已缓存的 2K 背景与立绘纹理，防止来回试穿/切换导致显存单调增长。
+    pub fn release_inactive_theme_textures(&mut self, keep: ThemeId) {
+        let keep_idx = theme_slot(keep);
+        for idx in 0..ThemeId::COUNT {
+            if idx != keep_idx {
+                self.theme_loaded[idx] = false;
+                self.theme_backdrops[idx] = None;
+                self.theme_textures[idx].clear();
+            }
+        }
+    }
+
+    /// 当前仍驻留在 GPU 纹理槽中的 `TextureHandle` 总数（用于低功耗模式显存释放回归单测）。
+    #[cfg(test)]
+    pub fn cached_texture_count(&self) -> usize {
+        let mut count = self.textures.len();
+        if self.nebula_bg.is_some() {
+            count += 1;
+        }
+        if self.workshop_bg.is_some() {
+            count += 1;
+        }
+        for idx in 0..ThemeId::COUNT {
+            if self.theme_backdrops[idx].is_some() {
+                count += 1;
+            }
+            count += self.theme_textures[idx].len();
+        }
+        count
     }
 
     #[allow(dead_code)]
@@ -2075,6 +2137,9 @@ impl Live2DTextureBank {
 
     /// 将通过 HTTP 回退拉取到的图像字节动态注册进 GPU 纹理槽
     pub fn ingest_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
+        if crate::theme::is_low_power_lite_mode() {
+            return;
+        }
         if self.textures.contains_key(key) {
             return;
         }
@@ -2093,6 +2158,9 @@ impl Live2DTextureBank {
     /// 覆盖写入指定槽位的新形象立绘纹理（供形象切换后实时换装）。
     #[allow(dead_code)]
     pub fn replace_http_texture(&mut self, ctx: &egui::Context, key: &'static str, bytes: &[u8]) {
+        if crate::theme::is_low_power_lite_mode() {
+            return;
+        }
         if let Some(tex) = load_texture_from_bytes(ctx, &format!("live2d_avatar_{key}"), bytes, 1280) {
             self.textures.insert(key, tex);
             self.custom_avatar_override = true;
@@ -3120,7 +3188,10 @@ pub fn render_live2d_stage_v24(
         }
     }
 
-    // SoulRig v4 节能帧率调度：严格响应 MotionMode（Off 绝不 60fps 空烧 GPU）与窗口失焦降频
+    // SoulRig v4 节能帧率调度：严格响应低功耗模式与 MotionMode（Off 绝不 60fps 空烧 GPU）与窗口失焦降频
+    if crate::theme::is_low_power_lite_mode() {
+        return (triggered_action, deck_action);
+    }
     let focused = ui.ctx().input(|i| i.focused);
     let motion_mode = crate::theme::active_motion_mode();
     let speaking_now = state.streaming_speaking
@@ -3137,9 +3208,9 @@ pub fn render_live2d_stage_v24(
     let delay_ms = match motion_mode {
         crate::theme::MotionMode::Off => {
             if speaking_now {
-                66
+                120
             } else {
-                1000
+                1500
             }
         }
         crate::theme::MotionMode::Reduced => {
@@ -3155,7 +3226,7 @@ pub fn render_live2d_stage_v24(
         }
         crate::theme::MotionMode::Full => {
             if focused {
-                16
+                if has_active_fx { 16 } else { 33 }
             } else if speaking_now {
                 66
             } else {

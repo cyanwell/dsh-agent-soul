@@ -1232,11 +1232,15 @@ impl Dashboard {
         if self.ev_query_changed_at.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if self.indicator.animating(now) {
+        let lite_or_no_motion = crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off;
+        if self.indicator.animating(now) && !lite_or_no_motion {
             ctx.request_repaint();
-        } else if self.current_loading() || now < self.spin_until {
+        } else if (self.current_loading() || now < self.spin_until) && !lite_or_no_motion {
             // 刷新图标转圈 30fps 足够，等回包期间不必满帧重绘
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.current_loading() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
         for notice in [&mut self.price_notice, &mut self.page_notice] {
             if let Some((_, _, until)) = notice {

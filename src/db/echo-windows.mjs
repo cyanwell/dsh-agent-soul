@@ -16,6 +16,14 @@
 
 import { createHash } from 'node:crypto';
 import {
+  INJECTED_PREFIXES,
+  isInjectedText,
+  injectedSqlWhere,
+  classifyEchoText,
+  isSecondhandTranscript,
+  stripPromptWrappers,
+} from './echo-injection-guard.mjs';
+import {
   openVectorsStoreForMetaDb,
   ensureVectorsSchema,
   upsertWindowVectors,
@@ -150,44 +158,17 @@ export function buildWindowEncodeText(windowText, contextOrHeader = null) {
 }
 
 /**
- * 注入块前缀 —— **唯一真源**。
- *
- * ★★★ 2026-11-18：这份表原来被抄成两份（这里一份正则、echo-vectors.mjs 一份 SQL LIKE），
- *   而 SQL 那份抄漏了最后两个前缀，实测 expected 54,858 vs 55,121 差 263 条，
- *   后果是「向量跑完也永远报 ECHO_VECTOR_SOURCE_INCOMPLETE」—— 白跑几小时。
- *   **一份判据只能有一个真源，另一个必须从这里生成。**
- *
- * 前缀的语义是「行首匹配」，与 organs/compaction.mjs 的 stripInject 同源判据。
+ * 注入块判据 —— 统一复用 echo-injection-guard.mjs 单一真相源（v3.1），
+ * 保持全部已有导出（INJECTED_PREFIXES / isInjectedText / injectedSqlWhere）100% 兼容。
  */
-export const INJECTED_PREFIXES = Object.freeze([
-  '<system-reminder>',
-  'Current runtime context.',
-  'Instructions from:',
-  'Image-gen workbench canvas:',
-  '[MNEMON',
-  '⛬ 压缩索引',
-]);
-
-const escapeRe = (s) => String(s).replace(/[.*+?^$()|[\]\\]/g, (m) => String.fromCharCode(92) + m);
-const INJECTED = new RegExp('^(' + INJECTED_PREFIXES.map(escapeRe).join('|') + ')');
-
-export function isInjectedText(text) {
-  return INJECTED.test(String(text || '').trimStart());
-}
-
-/**
- * 与 isInjectedText() **等价**的 SQL 谓词（对结果取 NOT 即「真实文本」）。
- *
- * 用途：聚合计数（12 万行读进 JS 太慢），语义必须与上面那个函数一致。
- * ★ 两侧等价性由断言核对 —— 不要靠「我记得改了两边」。
- */
-export function injectedSqlWhere(col = 'text') {
-  const c = String(col);
-  const trimmed = `LTRIM(${c}, char(9)||char(10)||char(13)||char(32))`;
-  return INJECTED_PREFIXES
-    .map((pfx) => `${trimmed} LIKE '${String(pfx).replace(/'/g, "''")}%'`)
-    .join(' OR ');
-}
+export {
+  INJECTED_PREFIXES,
+  isInjectedText,
+  injectedSqlWhere,
+  classifyEchoText,
+  isSecondhandTranscript,
+  stripPromptWrappers,
+};
 
 // Completion helper for crash recovery and incremental no-op detection.
 export function windowIncrementalCompletion(db, echoSourceId, modelKey, { includeInjected = false, targetChars = 192, maxChars = 512, vectorDb = null, preferMetaOnly = false } = {}) {

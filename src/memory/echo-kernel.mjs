@@ -29,7 +29,26 @@ import {
   getGenomeFilePath,
 } from '../db/echo-evolution.mjs';
 import { getDefaultRerankerManager, createOnnxReranker } from '../db/echo-reranker.mjs';
+import {
+  classifyEchoText,
+  isInjectedText,
+  isSecondhandTranscript,
+  stripPromptWrappers,
+} from '../db/echo-injection-guard.mjs';
+import {
+  scanEchoHygiene,
+  purifyEchoHygiene,
+  restoreEchoHygiene,
+  getHygieneSummary,
+} from './echo-hygiene.mjs';
+import {
+  listLedgerConditions,
+  setLedgerCondition,
+} from './echo-conditions.mjs';
+import { createBlindspotStore } from './echo-blindspot.mjs';
 import { createDefaultDarwinEvaluator } from './darwin-evaluator.mjs';
+
+export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
 
 const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
@@ -53,42 +72,6 @@ function canonicalPtrKey(ptr) {
   return s.replace(/^(?:v4log|log):/i, 'log:');
 }
 
-const SELF_INJECTION_MARKER_RE = /\[ECHO\s+L[012]\s+(?:神经召回|脊髓反射|弱相关门牌线索)/;
-const GROUP_WRAPPER_INSTRUCTION_RE = /(?:把这一段当成整体来回[:：]|大多数时候直接说就行。只有想专门接其中某一条|才在那句话开头写\s*<reply:编号>|要\s*@\s*某个人（对方会收到提醒），写\s*<at:QQ号>|<runtime_tail>)/;
-const GROUP_WRAPPER_HEADER_RE = /^\s*【(?:群聊|私聊)[^】]{1,80}】(?:刚才新说的|之前在聊|新消息)[^\n]*$/gm;
-
-/**
- * 剥离 AuraBot 群聊合帧包装头与尾部系统说明书，还原纯粹的人类语义（原话落盘永不删，仅用于检索与防污染展示）。
- */
-export function stripPromptWrappers(text, { forQuery = false } = {}) {
-  let s = String(text || '').trim();
-  if (!s) return '';
-
-  // 1. 截断尾部系统说明书（从首个指令句起往后均为合帧包装模板）
-  const cutMatch = s.match(GROUP_WRAPPER_INSTRUCTION_RE);
-  if (cutMatch && Number.isInteger(cutMatch.index)) {
-    s = s.slice(0, cutMatch.index).trim();
-  }
-
-  // 2. 剥离群聊/私聊合帧标头行
-  s = s.replace(GROUP_WRAPPER_HEADER_RE, '').trim();
-
-  // 3. 查询语义提纯：去掉行首 "[1] 昵称(123456)@了你：" 之类的群聊转写前缀，避免模板共振
-  if (forQuery && s) {
-    const cleanedLines = s
-      .split(/\r?\n/)
-      .map((ln) => ln
-        .replace(/^\s*(?:\[\d+\]\s*)?[^:\n：]{1,40}\(\d{5,13}\)(?:@了你)?\s*[:：]\s*/, '')
-        .replace(/^\s*@[^\s，,：:]{1,24}\s+/, '')
-        .trim())
-      .filter(Boolean);
-    if (cleanedLines.length > 0) {
-      s = cleanedLines.join('\n');
-    }
-  }
-  return s.trim();
-}
-
 function compactForOverlap(text) {
   return String(text || '')
     .toLowerCase()
@@ -96,23 +79,29 @@ function compactForOverlap(text) {
 }
 
 /**
- * 判定召回条目是否属于「自我引用回声室 / 系统合帧包装污染（Self-Echo / Wrapper Pollution）」：
- *   1. 包含本系统生成的 ECHO 注入块头（禁止把上一轮注入文本再次作为证据喂回）；
- *   2. 属于普通对话日志（非权威《墨》）且带有群聊合帧系统说明书包装（防跨会话模板共振污染）；
- *   3. 属于普通对话日志且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
+ * 判定召回条目是否属于「自我引用回声室 / 注入面 / 二手合帧转录污染（Self-Echo / Wrapper Pollution）」：
+ *   1. 复用 echo-injection-guard.mjs 单一真相源拦截注入面与二手跨会话群聊转录（权威《墨》除外）；
+ *   2. 属于普通对话日志且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
  */
 export function isSelfEchoMemory(item, queryText) {
   if (!item) return false;
   const raw = String(item.snippet || item.text || '').trim();
   if (!raw) return false;
-  if (SELF_INJECTION_MARKER_RE.test(raw)) return true;
 
   const ptr = normalizePtr(item.ptr || item.key);
-  // 权威《墨》规则与台账永不按字面复述或包装特征误杀
-  if (/^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger') return false;
+  const isLedger = /^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger' || item.kind === 'mo_ledger';
 
-  // 拦截带有 AuraBot 群聊合帧系统说明书外壳的历史转录帧（避免把「把这一段当成整体来回」等系统指令再喂进模型）
-  if (GROUP_WRAPPER_INSTRUCTION_RE.test(raw) || /^\s*【(?:群聊|私聊)[^】]{1,80}】(?:刚才新说的|之前在聊)/.test(raw)) {
+  // 即使在任何日志/摘要面，ECHO 注入块头也绝不喂回
+  const cls = classifyEchoText(raw);
+  if (cls.kind === 'injection' && (!isLedger || /\[ECHO\s+L[012]/.test(raw))) {
+    return true;
+  }
+
+  // 权威《墨》规则与台账永不按字面复述或包装特征误杀
+  if (isLedger) return false;
+
+  // 二手跨会话群聊/私聊合帧转录不作为一手回声喂回
+  if (cls.kind === 'secondhand_transcript') {
     return true;
   }
 
@@ -195,7 +184,18 @@ export function isMemoryCitedInReply(item, replyText, replyTokens = null) {
  * 渲染注入 <runtime_tail> 的紧凑 ECHO 反射弧记忆段（不污损前缀缓存）。
  */
 export function formatReflexTailSection(recallResult) {
-  if (!recallResult || recallResult.abstained || !Array.isArray(recallResult.results) || recallResult.results.length === 0) {
+  if (!recallResult) return null;
+  if (recallResult.abstained) {
+    if (recallResult.blindspotAdvisory) {
+      return {
+        id: 'echo-reflex-kernel',
+        title: 'ECHO v3.1 认知盲区自检',
+        text: `[ECHO L1 认知盲区自检 · ${Number(recallResult.ms || 0)}ms] ${String(recallResult.blindspotAdvisory)}`,
+      };
+    }
+    return null;
+  }
+  if (!Array.isArray(recallResult.results) || recallResult.results.length === 0) {
     return null;
   }
   const stage = recallResult.stage || 'L1';
@@ -252,10 +252,16 @@ export function createEchoMemoryKernel(options = {}) {
   const genomeDir = options.genomeDir || dataDir || null;
   const modelsRoot = options.modelsRoot || (dataDir ? path.join(path.dirname(dataDir), 'models') : null);
 
-  // 1. 初始化微观适应度持久化仓库
+  // 1. 初始化微观适应度持久化仓库 & ECHO v3.1 独立元认知盲区地图
   const fitnessStore = options.fitnessStore || createMemoryFitnessStore({
     filePath: fitnessPath,
   });
+  const blindspotStore = options.blindspotStore || createBlindspotStore({
+    dataDir,
+    filePath: options.blindspotPath || null,
+  });
+  let lastHygieneScan = null;
+  let recentNegativeConditionExcluded = 0;
 
   // 2. 加载并热注入活跃 Darwin 基因组（若有历史优胜基因则立刻生效）
   let activeGenomeState = {
@@ -301,6 +307,9 @@ export function createEchoMemoryKernel(options = {}) {
     ignoresRecorded: 0,
     promotionsToL0: 0,
     demotionsToDormant: 0,
+    hygieneFilteredTotal: 0,
+    negativeConditionExcluded: 0,
+    blindspotHits: 0,
   };
 
   // Darwin-ECHO 策略配置（严格默认关闭自动烧额度，遵循用户拍板的选项 A）
@@ -352,6 +361,20 @@ export function createEchoMemoryKernel(options = {}) {
         return fn(cachedReadonlyStore.db, dbPath);
       }
       throw err;
+    }
+  }
+
+  function withReadwriteDb(fn) {
+    if (options.db) return fn(options.db, lastDbPath);
+    const dbPath = metaPathResolver();
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      throw Object.assign(new Error('ECHO 索引库尚未建立（meta.sqlite 不存在）'), { code: 'ECHO_INDEX_MISSING' });
+    }
+    const store = openMetaStore({ path: dbPath, mode: 'readwrite' });
+    try {
+      return fn(store.db, dbPath);
+    } finally {
+      try { store.close(); } catch {}
     }
   }
 
@@ -555,6 +578,17 @@ export function createEchoMemoryKernel(options = {}) {
       if (resolvedReranker?.applied || res?.trace?.reranked) counters.rerankerApplied += 1;
 
       const resolvedChannels = res?.channels || res?.l1?.hybridMeta?.channels || res?.l2?.hybridMeta?.channels || null;
+      const v31HygieneTotal = Number(resolvedChannels?.v31?.hygieneFiltered?.total ?? res?.meta?.hygieneFiltered?.total ?? 0);
+      const v31NegExcluded = Number(
+        resolvedChannels?.v31?.excludedByNegativeConditionCount
+        ?? (Array.isArray(res?.meta?.excludedByNegativeCondition) ? res.meta.excludedByNegativeCondition.length : 0),
+      );
+      if (v31HygieneTotal > 0) counters.hygieneFilteredTotal += v31HygieneTotal;
+      if (v31NegExcluded > 0) {
+        counters.negativeConditionExcluded += v31NegExcluded;
+        recentNegativeConditionExcluded += v31NegExcluded;
+      }
+
       const resolvedConfidence = Number(
         res?.confidence
         ?? res?.l1?.confidence
@@ -567,6 +601,30 @@ export function createEchoMemoryKernel(options = {}) {
         || res?.l2?.abstainReason
         || res?.crag?.abstainReason
         || null;
+
+      // ECHO v3.1 元认知盲区闭环：弃权自动记录并自检，高置信命中自动解盲
+      let blindspotCheck = null;
+      let blindspotAdvisory = null;
+      if (abstained) {
+        const preCheck = blindspotStore.selfCheck(q);
+        blindspotStore.recordAbstain({
+          query: q,
+          reason: resolvedAbstainReason || 'abstain',
+          sessionId: String(sessionId),
+          confidence: resolvedConfidence,
+        });
+        blindspotCheck = blindspotStore.selfCheck(q);
+        if (preCheck.hitBlindspot || (blindspotCheck && blindspotCheck.abstainCount >= 2)) {
+          counters.blindspotHits += 1;
+          blindspotAdvisory = blindspotCheck.advisory;
+        }
+      } else if (filtered.length > 0 && resolvedConfidence >= 0.55) {
+        blindspotStore.markResolvedByRecall({
+          query: q,
+          topPtr: filtered[0]?.ptr || filtered[0]?.key || null,
+          confidence: resolvedConfidence,
+        });
+      }
 
       const ms = Date.now() - t0;
       const supersededWarnings = Array.isArray(res?.supersededWarnings)
@@ -582,6 +640,7 @@ export function createEchoMemoryKernel(options = {}) {
         confidence: resolvedConfidence,
         abstained,
         abstainReason: resolvedAbstainReason,
+        blindspotTopic: blindspotCheck && blindspotCheck.hitBlindspot ? blindspotCheck.topic : null,
         returnedCount: abstained ? 0 : filtered.length,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
@@ -620,6 +679,8 @@ export function createEchoMemoryKernel(options = {}) {
         confidence: trace.confidence,
         abstained,
         abstainReason: trace.abstainReason,
+        blindspot: blindspotCheck,
+        blindspotAdvisory,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
         supersededWarnings,
@@ -983,6 +1044,91 @@ export function createEchoMemoryKernel(options = {}) {
     return recentTraces.slice(0, Math.max(1, Math.min(MAX_RECENT_TRACES, Number(limit) || 30)));
   }
 
+  // ── ECHO v3.1 治理 / 条件负路由 / 盲区地图统一入口 ──────────────────────────
+  function scanHygiene(opts = {}) {
+    const res = withReadonlyDb((db) => scanEchoHygiene(db, opts));
+    if (!res) {
+      return {
+        ok: true,
+        scannedRows: 0,
+        findings: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+        quarantinedCount: 0,
+        byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+        samples: [],
+      };
+    }
+    lastHygieneScan = {
+      at: nowIso(),
+      scannedRows: res.scannedRows,
+      findings: res.findings,
+      quarantinedCount: res.quarantinedCount,
+    };
+    return res;
+  }
+
+  function purifyHygiene(opts = {}) {
+    if (opts && opts.dryRun === true) {
+      const res = withReadonlyDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: true, fitnessStore: null }));
+      return res || {
+        ok: true,
+        dryRun: true,
+        quarantinedAdded: 0,
+        totalQuarantined: 0,
+        demotedCount: 0,
+      };
+    }
+    return withReadwriteDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: false, fitnessStore }));
+  }
+
+  function restoreHygiene(opts = {}) {
+    return withReadwriteDb((db) => restoreEchoHygiene(db, opts));
+  }
+
+  function listConditions() {
+    const items = withReadonlyDb((db) => listLedgerConditions(db));
+    return Array.isArray(items) ? items : [];
+  }
+
+  function setCondition(opts = {}) {
+    return withReadwriteDb((db) => setLedgerCondition(db, opts));
+  }
+
+  function listBlindspots(limit = 50) {
+    return blindspotStore.getBlindspotOverview(limit);
+  }
+
+  function resolveBlindspot(topic) {
+    return blindspotStore.resolveBlindspot(topic);
+  }
+
+  function getV31Overview() {
+    const hygieneSummary = withReadonlyDb((db) => getHygieneSummary(db)) || {
+      quarantinedCount: 0,
+      byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+    };
+    const conditionItems = listConditions();
+    const blindspotOverview = blindspotStore.getBlindspotOverview(50);
+    return {
+      ok: true,
+      version: 'echo/3.1',
+      hygiene: {
+        quarantinedCount: hygieneSummary.quarantinedCount,
+        byKind: hygieneSummary.byKind,
+        lastScan: lastHygieneScan,
+      },
+      conditions: {
+        count: conditionItems.length,
+        recentExcludedCount: recentNegativeConditionExcluded,
+        items: conditionItems,
+      },
+      blindspots: {
+        openCount: blindspotOverview.openCount,
+        resolvedCount: blindspotOverview.resolvedCount,
+        items: blindspotOverview.items,
+      },
+    };
+  }
+
   function close() {
     if (weeklyTimer) {
       clearInterval(weeklyTimer);
@@ -1010,7 +1156,16 @@ export function createEchoMemoryKernel(options = {}) {
     getDarwinSnapshot,
     getObservabilitySnapshot,
     getRecentTraces,
+    getV31Overview,
+    scanHygiene,
+    purifyHygiene,
+    restoreHygiene,
+    listConditions,
+    setCondition,
+    listBlindspots,
+    resolveBlindspot,
     fitnessStore,
+    blindspotStore,
     close,
   };
 }
@@ -1019,4 +1174,7 @@ export default {
   createEchoMemoryKernel,
   formatReflexTailSection,
   isMemoryCitedInReply,
+  isSelfEchoMemory,
+  stripPromptWrappers,
+  classifyEchoText,
 };

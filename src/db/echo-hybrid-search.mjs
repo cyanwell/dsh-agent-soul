@@ -13,6 +13,13 @@ import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { searchWindowVectors } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
+import { classifyEchoText } from './echo-injection-guard.mjs';
+import { loadActiveQuarantinedSet } from '../memory/echo-hygiene.mjs';
+import {
+  getConditionsByMoId,
+  extractInlineNegativeConditions,
+  evaluateNegativeCondition,
+} from '../memory/echo-conditions.mjs';
 import {
   allowed,
   isPrivilegedViewer,
@@ -528,8 +535,65 @@ function optionalAudienceCols(db, table, alias) {
   }
 }
 
+function shouldKeepByHygiene(ptr, rawText, hygieneCtx) {
+  if (!hygieneCtx) return true;
+  if (!hygieneCtx.includeQuarantined && ptr && hygieneCtx.quarantinedSet && hygieneCtx.quarantinedSet.has(ptr)) {
+    hygieneCtx.filtered.quarantined += 1;
+    hygieneCtx.filtered.total += 1;
+    return false;
+  }
+  if (!hygieneCtx.includeInjected || !hygieneCtx.includeTranscripts) {
+    const cls = classifyEchoText(rawText);
+    if (cls.kind === 'injection' && !hygieneCtx.includeInjected) {
+      hygieneCtx.filtered.injection += 1;
+      hygieneCtx.filtered.total += 1;
+      return false;
+    }
+    if (cls.kind === 'secondhand_transcript' && !hygieneCtx.includeTranscripts) {
+      hygieneCtx.filtered.secondhand_transcript += 1;
+      hygieneCtx.filtered.total += 1;
+      return false;
+    }
+  }
+  return true;
+}
+
+function checkNegativeConditionForCandidate(ptr, moId, rawText, query, conditionCtx) {
+  if (!conditionCtx) return false;
+  const tableCond = (moId != null && conditionCtx.conditionsByMoId)
+    ? conditionCtx.conditionsByMoId.get(Number(moId))
+    : null;
+  const inlineCond = extractInlineNegativeConditions(rawText);
+  const notApplicableWhen = [
+    ...(tableCond ? tableCond.notApplicableWhen : []),
+    ...inlineCond.notApplicableWhen,
+  ];
+  const applicableWhen = [
+    ...(tableCond ? tableCond.applicableWhen : []),
+    ...inlineCond.applicableWhen,
+  ];
+  if (notApplicableWhen.length === 0 && applicableWhen.length === 0) return false;
+  const evalRes = evaluateNegativeCondition(query, conditionCtx.context, {
+    notApplicableWhen,
+    applicableWhen,
+  });
+  if (evalRes.excluded) {
+    if (!conditionCtx.seenExcludedPtrs.has(ptr)) {
+      conditionCtx.seenExcludedPtrs.add(ptr);
+      conditionCtx.excluded.push({
+        ptr,
+        ...(moId != null ? { moId: Number(moId) } : {}),
+        matchedRule: evalRes.matchedRule,
+        reason: evalRes.reason,
+      });
+    }
+    return true;
+  }
+  return false;
+}
+
 // ── 路 1：FTS5 词面检索（words + summaries）──────────────────────────────────
-function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
+function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx) {
   const status = { available: false, degraded: false, count: 0, reason: null };
   if (!tableExists(db, 'echo_words') || !tableExists(db, 'echo_words_fts')) {
     status.reason = 'echo_words_fts_missing';
@@ -545,6 +609,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
 
   status.available = true;
   const candCap = Math.max(30, Math.min(120, Number(opts.ftsCandidateLimit) || (opts.limit * 4)));
+  const ftsFetchCap = candCap;
   const sources = new Map();
   try {
     for (const s of db.prepare("SELECT echo_source_id, namespace, source_version FROM echo_index_sources WHERE state='committed'").all()) {
@@ -561,7 +626,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
     try {
       ftsRows = db.prepare(
         'SELECT f.rowid AS rid, bm25(echo_words_fts) AS bm25_score FROM echo_words_fts f WHERE echo_words_fts MATCH ? ORDER BY bm25_score, f.rowid LIMIT ?',
-      ).all(expr, candCap);
+      ).all(expr, ftsFetchCap);
     } catch {
       ftsRows = [];
     }
@@ -598,6 +663,8 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
         if (!opts.includeNonDialogue && row.content_class && row.content_class !== 'dialogue') continue;
         if (viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(row), viewerCtx.viewer)) continue;
         const rawText = String(row.text || '');
+        const ptr = makePtr(src.namespace, row.session, Number(row.seq));
+        if (!shouldKeepByHygiene(ptr, rawText, hygieneCtx)) continue;
         const overlap = evaluateTextOverlap(rawText, intent, units);
         // 避免 FTS OR 误拉进零重叠噪音
         if (overlap.lexicalCoverage <= 0 && overlap.exactSymbolCoverage <= 0) continue;
@@ -612,7 +679,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
           key,
           kind: 'echo_word',
           surface: 'words',
-          ptr: makePtr(src.namespace, row.session, Number(row.seq)),
+          ptr,
           echoSourceId: row.echo_source_id,
           namespace: src.namespace,
           wordOrd: Number(row.word_ord),
@@ -673,6 +740,8 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
           if (row.status === 'void') continue;
           if (viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(row), viewerCtx.viewer)) continue;
           const rawText = String(row.summary || '');
+          const sumPtr = 'idx:' + String(row.cmp_id);
+          if (!shouldKeepByHygiene(sumPtr, rawText, hygieneCtx)) continue;
           const overlap = evaluateTextOverlap(rawText, intent, units);
           if (overlap.lexicalCoverage <= 0 && overlap.exactSymbolCoverage <= 0) continue;
 
@@ -686,7 +755,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
             key,
             kind: 'echo_summary',
             surface: 'summaries',
-            ptr: 'idx:' + String(row.cmp_id),
+            ptr: sumPtr,
             echoSourceId: row.echo_source_id,
             namespace: 'idx',
             cmpId: String(row.cmp_id),
@@ -846,7 +915,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
 }
 
 // ── 路 2：句窗语义向量检索（优雅降级，永不阻断）───────────────────────────────
-async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
+async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx) {
   const status = { available: false, degraded: false, count: 0, reason: null, mode: null };
   if (opts.enableVector === false) {
     status.reason = 'disabled';
@@ -854,6 +923,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
   }
 
   const vecLimit = Math.max(20, Math.min(80, Number(opts.vectorCandidateLimit) || (opts.limit * 4)));
+  const vecFetchLimit = vecLimit;
   let rawHits = null;
   let resolvedSourceId = opts.echoSourceId || null;
 
@@ -927,7 +997,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
           const res = searchWindowVectors(db, qVec, {
             modelKey,
             echoSourceId: srcId,
-            limit: vecLimit,
+            limit: vecFetchLimit,
             vectorDb: opts.vectorDb || null,
             preferMetaOnly: opts.preferMetaOnly === true,
           });
@@ -964,7 +1034,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
         return String(a.ptr || '').localeCompare(String(b.ptr || ''));
       });
 
-      rawHits = mergedHits.slice(0, vecLimit);
+      rawHits = mergedHits.slice(0, vecFetchLimit);
       resolvedSourceId = coveredSources[0];
       status.available = true;
       status.coveredSources = coveredSources;
@@ -1047,6 +1117,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
     const safeWindowText = viewerCtx.nonOwner ? redactForViewer(windowText, viewerCtx.viewer) : windowText;
 
     const ptr = h.ptr || (hydrated ? makePtr('log', hydrated.session, Number(hydrated.seq)) : null);
+    if (!shouldKeepByHygiene(ptr, fullText || windowText, hygieneCtx)) continue;
     const key = (sid && ord !== null)
       ? ('w:' + sid + ':' + ord)
       : (ptr ? ('ptr:' + ptr) : ('vec:' + out.length));
@@ -1083,12 +1154,13 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
   }
 
   out.sort((a, b) => b.vectorScore - a.vectorScore);
-  status.count = out.length;
-  return { items: out, status };
+  const cappedOut = out.slice(0, vecLimit);
+  status.count = cappedOut.length;
+  return { items: cappedOut, status };
 }
 
-// ── 路 3：《墨》结构化账本检索 + 双时态废止链压制 ─────────────────────────────
-function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
+// ── 路 3：《墨》结构化账本检索 + 双时态废止链压制 + 条件级负路由 ──────────────
+function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx) {
   const status = { available: false, degraded: false, count: 0, supersededCount: 0, reason: null };
   if (!tableExists(db, 'mo_ledger')) {
     status.reason = 'mo_ledger_missing';
@@ -1176,6 +1248,15 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
     }
 
     const rowId = Number(row.row_id);
+    const moPtr = '墨:' + rowId;
+    if (hygieneCtx && !hygieneCtx.includeQuarantined && hygieneCtx.quarantinedSet && hygieneCtx.quarantinedSet.has(moPtr)) {
+      hygieneCtx.filtered.quarantined += 1;
+      hygieneCtx.filtered.total += 1;
+      continue;
+    }
+    if (checkNegativeConditionForCandidate(moPtr, rowId, String(row.text || ''), query, conditionCtx)) {
+      continue;
+    }
     const supRec = supersededMap.get(rowId) || null;
     if (supRec && opts.excludeSuperseded === true) {
       // 即使排除旧条，仍探测它是否命中以便把它的新替代条目拉上来
@@ -1185,6 +1266,9 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
         const finalTargetId = resolveSupersedeTarget(supersededMap, rowId);
         if (finalTargetId && rowById.has(finalTargetId) && !matchedById.has(finalTargetId)) {
           const targetRow = rowById.get(finalTargetId);
+          if (checkNegativeConditionForCandidate('墨:' + finalTargetId, finalTargetId, String(targetRow.text || ''), query, conditionCtx)) {
+            continue;
+          }
           const tText = String(targetRow.text || '') + (targetRow.feel ? ' ' + String(targetRow.feel) : '');
           const tOverlap = evaluateTextOverlap(tText, intent, units);
           const promotedRaw = Math.max(
@@ -1211,7 +1295,10 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
       const finalTargetId = resolveSupersedeTarget(supersededMap, rowId);
       if (finalTargetId && rowById.has(finalTargetId)) {
         const targetRow = rowById.get(finalTargetId);
-        if (!viewerCtx.hasExplicitViewer || allowed({ audience: targetRow.audience || 'self', scene: targetRow.scene || 'direct' }, viewerCtx.viewer)) {
+        if (
+          !checkNegativeConditionForCandidate('墨:' + finalTargetId, finalTargetId, String(targetRow.text || ''), query, conditionCtx)
+          && (!viewerCtx.hasExplicitViewer || allowed({ audience: targetRow.audience || 'self', scene: targetRow.scene || 'direct' }, viewerCtx.viewer))
+        ) {
           const tText = String(targetRow.text || '') + (targetRow.feel ? ' ' + String(targetRow.feel) : '');
           const tOverlap = evaluateTextOverlap(tText, intent, units);
           const existing = matchedById.get(finalTargetId);
@@ -1415,7 +1502,7 @@ function extractBridgeEntities(seedItems, query, quotedEntities = []) {
   return Array.from(bridges.values()).slice(0, 6);
 }
 
-function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, viewerCtx) {
+function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, viewerCtx, hygieneCtx) {
   const status = { available: false, degraded: false, count: 0, bridges: [], reason: null };
   if (opts.enableBridgeTwoHop === false || !tableExists(db, 'echo_words') || !tableExists(db, 'echo_words_fts')) {
     return { items: [], status };
@@ -1490,6 +1577,8 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
         if (seenKeys.has(key)) continue;
 
         const rawText = String(row.text || '');
+        const bridgePtr = makePtr(src.namespace, row.session, Number(row.seq));
+        if (!shouldKeepByHygiene(bridgePtr, rawText, hygieneCtx)) continue;
         const low = rawText.toLowerCase();
         const rowHasQuoted = quotedEntities.length > 0 && quotedEntities.some((qe) => rawText.includes(qe));
         const candSeed = seedInfoByKey.get(key) || null;
@@ -2145,10 +2234,30 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
   }
   const units = extractQueryUnits(q, intent);
 
+  // 1b. ECHO v3.1 卫生治理上下文 + 条件级负路由上下文
+  const hygieneCtx = {
+    includeInjected: opts.includeInjected === true,
+    includeTranscripts: opts.includeTranscripts === true,
+    includeQuarantined: opts.includeQuarantined === true,
+    quarantinedSet: opts.includeQuarantined === true ? new Set() : loadActiveQuarantinedSet(db),
+    filtered: {
+      total: 0,
+      injection: 0,
+      secondhand_transcript: 0,
+      quarantined: 0,
+    },
+  };
+  const conditionCtx = {
+    context: opts.context !== undefined ? opts.context : (opts.conditionContext || ''),
+    conditionsByMoId: getConditionsByMoId(db),
+    excluded: [],
+    seenExcludedPtrs: new Set(),
+  };
+
   // 2. 三路独立召回 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
-  const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx);
-  const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx);
-  const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx);
+  const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
+  const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
+  const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
 
   const cascadeStats = applyCascadingSupersede(
     ftsRes.items,
@@ -2164,7 +2273,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
   }
 
   const seedForBridge = [...ftsRes.items.slice(0, 4), ...vecRes.items.slice(0, 2)];
-  const bridgeRes = searchBridgeTwoHopChannel(db, q, intent, units, seedForBridge, opts, viewerCtx);
+  const bridgeRes = searchBridgeTwoHopChannel(db, q, intent, units, seedForBridge, opts, viewerCtx, hygieneCtx);
 
   const activeFlags = {
     fts: ftsRes.status.available,
@@ -2178,7 +2287,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     : (Number.isFinite(Number(genome?.bridgeWeight)) ? Number(genome.bridgeWeight) : 0.55);
 
   // 3. 四路动态权重 RRF 融合（k = effRrfK）
-  const fusedCandidates = fuseHybridCandidates({
+  const rawFusedCandidates = fuseHybridCandidates({
     ftsItems: ftsRes.items,
     vectorItems: vecRes.items,
     ledgerItems: ledgerRes.items,
@@ -2195,6 +2304,13 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     bridgeWeight: effBridgeWeight,
   });
 
+  // 3b. 融合后对全渠道候选补扫内联负路由条件（保证含内联 "不适用于:" 的对话/级联晋升条目也严格遵守条件级负路由）
+  const fusedCandidates = rawFusedCandidates.filter((item) => {
+    const ptr = item.ptr || item.key || '';
+    const moId = item.kind === 'mo_ledger' ? item.rowId : null;
+    return !checkNegativeConditionForCandidate(ptr, moId, String(item.text || item.snippet || ''), q, conditionCtx);
+  });
+
   // 4. 可选 P1 Cross-Encoder 精排插件槽
   const rerankOut = await applyOptionalReranker(q, fusedCandidates, opts.rerankerFn, opts);
   const rankedCandidates = rerankOut.candidates;
@@ -2206,6 +2322,10 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     ledger: ledgerRes.status,
     bridge: bridgeRes.status,
     cascade: cascadeStats,
+    v31: {
+      hygieneFiltered: { ...hygieneCtx.filtered },
+      excludedByNegativeConditionCount: conditionCtx.excluded.length,
+    },
   };
   const genomeCrag = genome ? {
     ...(Number.isFinite(Number(genome.cragHighConf)) ? { highConfidence: Number(genome.cragHighConf) } : {}),
@@ -2295,6 +2415,10 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     },
     results: finalResults,
     items: finalResults,
+    meta: {
+      hygieneFiltered: { ...hygieneCtx.filtered },
+      excludedByNegativeCondition: conditionCtx.excluded,
+    },
     ms: Date.now() - t0,
   };
 

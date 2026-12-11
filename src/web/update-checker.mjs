@@ -389,18 +389,24 @@ export function buildPortableUpdateScript({
     '  }',
     '}',
     '',
-    '# 4. Atomically write app\\current.txt (and root current.txt fallback only if it already exists)',
+    '# 4. Atomically write app\\current.txt (UTF-8 no-BOM) and self-verify before declaring complete',
     '$curTmp = Join-Path $appRootDir "current.txt.tmp"',
     '$curFile = Join-Path $appRootDir "current.txt"',
-    'Set-Content -LiteralPath $curTmp -Value $version -NoNewline -Encoding UTF8',
+    '[System.IO.File]::WriteAllText($curTmp, ($version + "`n"), [System.Text.UTF8Encoding]::new($false))',
     'Move-Item -LiteralPath $curTmp -Destination $curFile -Force',
     '$rootCur = Join-Path $installRoot "current.txt"',
     'if (Test-Path -LiteralPath $rootCur) {',
     '  $rootTmp = Join-Path $installRoot "current.txt.tmp"',
-    '  Set-Content -LiteralPath $rootTmp -Value $version -NoNewline -Encoding UTF8',
+    '  [System.IO.File]::WriteAllText($rootTmp, ($version + "`n"), [System.Text.UTF8Encoding]::new($false))',
     '  Move-Item -LiteralPath $rootTmp -Destination $rootCur -Force',
     '}',
-    'Write-Log "Updated app\\current.txt -> $version (config.json & data/ untouched)"',
+    '$readBack = (Get-Content -LiteralPath $curFile -Raw -Encoding UTF8).Trim()',
+    '$verifyEntry = Join-Path (Join-Path $targetAppVerDir "src") "index.mjs"',
+    'if (($readBack -ne $version) -or (-not (Test-Path -LiteralPath $verifyEntry))) {',
+    '  Write-Log "ERROR: app\\current.txt self-verify failed (readBack=$readBack, expected=$version)"',
+    '  throw "Update pointer self-verification failed: app\\current.txt=$readBack != $version"',
+    '}',
+    'Write-Log "Updated & verified app\\current.txt -> $version (config.json & data/ untouched)"',
     '',
     '# Cleanup staging directory',
     'try { Remove-Item -LiteralPath $stageDir -Recurse -Force } catch {}',
@@ -818,7 +824,9 @@ export function createUpdateChecker(opts = {}) {
         if (actualSha256 !== expectedSha256) {
           try { await fsPromises.unlink(partPath); } catch {}
           try { await fsPromises.unlink(finalFilePath); } catch {}
-          throw new Error(`SHA256 校验失败：期望 ${expectedSha256.slice(0, 12)}… 实际 ${actualSha256.slice(0, 12)}…（已删除损坏文件）`);
+          const mismatchErr = new Error(`SHA256 校验失败：期望 ${expectedSha256.slice(0, 12)}… 实际 ${actualSha256.slice(0, 12)}…（已删除损坏文件）`);
+          mismatchErr.code = 'SHA256_MISMATCH';
+          throw mismatchErr;
         }
 
         if (fs.existsSync(finalFilePath)) {
@@ -854,9 +862,10 @@ export function createUpdateChecker(opts = {}) {
         };
       } catch (e) {
         try { if (fs.existsSync(partPath)) await fsPromises.unlink(partPath); } catch {}
+        const isShaMismatch = Boolean(e && e.code === 'SHA256_MISMATCH');
         downloadState = Object.assign({}, downloadState, {
           state: 'error',
-          sha256Verified: false,
+          sha256Verified: isShaMismatch ? false : null,
           error: String((e && e.message) || e),
         });
       } finally {

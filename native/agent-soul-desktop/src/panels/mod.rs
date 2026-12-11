@@ -292,7 +292,7 @@ impl EchoSubTab {
             Self::Hmm => "HMM 推理窗口",
             Self::IndexSync => "索引与同步",
             Self::Doctor => "15项体检与哨兵",
-            Self::Observatory => "神经观测台 v3",
+            Self::Observatory => "神经观测台 v3.1",
             Self::Diary => "日记档案",
         }
     }

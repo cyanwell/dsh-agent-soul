@@ -763,6 +763,81 @@ pub fn save_setup_wizard_completed(data_dir: &Path, completed: bool) -> Result<(
     })
 }
 
+/// 纯白极简低功耗模式持久化偏好（存储于 `desktop-prefs.json` 的 `"lowPowerLiteMode"` / `"lowPowerLitePrefs"`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LowPowerLitePrefs {
+    /// 是否开启纯白极简低功耗模式。
+    pub enabled: bool,
+    /// 用户是否显式点击过极简开关或手动选择过主题（置 true 后永不再自动回落覆盖）。
+    pub user_explicit: bool,
+    /// 切入低功耗模式前用户所用的华丽主题（退出极简模式时无损恢复）。
+    pub restore_theme: Option<ThemeId>,
+    /// 切入低功耗模式前的动效模式（退出极简模式时无损恢复）。
+    pub restore_motion_mode: Option<crate::theme::MotionMode>,
+    /// 切入低功耗模式前的背景呈现模式（退出极简模式时无损恢复）。
+    pub restore_backdrop_mode: Option<crate::theme::BackdropMode>,
+}
+
+/// 判断指定数据目录是否已存在用户保存过的 `desktop-prefs.json` 偏好（如 `"theme"`、`"lowPowerLiteMode"` 等）。
+/// 若不存在或为空对象则视为首次启动，允许按硬件低配门槛执行一次性温和回落。
+pub fn has_saved_desktop_prefs(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.as_object().is_some_and(|obj| {
+        obj.contains_key("theme")
+            || obj.contains_key("themeOverrides")
+            || obj.contains_key("lowPowerLiteMode")
+            || obj.contains_key("lowPowerLitePrefs")
+    })
+}
+
+/// 读取 `desktop-prefs.json` 中的纯白极简低功耗模式偏好；
+/// 未写入过该字段时返回 `None`（区分“用户明确关闭”与“尚未设置”）。
+pub fn load_low_power_lite_prefs(data_dir: &Path) -> Option<LowPowerLitePrefs> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let obj = val.as_object()?;
+    if let Some(detail) = obj.get("lowPowerLitePrefs") {
+        if let Ok(mut parsed) = serde_json::from_value::<LowPowerLitePrefs>(detail.clone()) {
+            if let Some(top_bool) = obj.get("lowPowerLiteMode").and_then(|v| v.as_bool()) {
+                parsed.enabled = top_bool;
+            }
+            return Some(parsed);
+        }
+    }
+    obj.get("lowPowerLiteMode")
+        .and_then(|v| v.as_bool())
+        .map(|enabled| LowPowerLitePrefs {
+            enabled,
+            user_explicit: true,
+            ..Default::default()
+        })
+}
+
+/// 持久化纯白极简低功耗模式偏好到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
+pub fn save_low_power_lite_prefs(
+    data_dir: &Path,
+    prefs: &LowPowerLitePrefs,
+) -> Result<(), String> {
+    let detail_val =
+        serde_json::to_value(prefs).map_err(|e| format!("序列化极简低功耗偏好失败: {e}"))?;
+    let enabled = prefs.enabled;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "lowPowerLiteMode".to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+        obj.insert("lowPowerLitePrefs".to_string(), detail_val);
+    })
+}
+
 /// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
 /// 保留端口与 `--no-autostart`，绝不透传 `--self-check` 或命令行明文 token。
 pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {
@@ -2326,6 +2401,58 @@ mod tests {
             assert_eq!(load_desktop_theme_overrides(Some(&tmp_root)), updated);
             assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::GeminiStarcat);
         }
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn low_power_lite_prefs_roundtrip_preserves_all_existing_desktop_prefs() {
+        use crate::theme::{BackdropMode, MotionMode};
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-lite-prefs-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 1. 空白首次启动：尚无 desktop-prefs.json
+        assert!(!has_saved_desktop_prefs(&data_dir));
+        assert!(load_low_power_lite_prefs(&data_dir).is_none());
+
+        // 2. 老用户已有主题偏好与关闭偏好，但无 lowPowerLiteMode 字段
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_close_window_behavior(&data_dir, CloseWindowBehavior::HideToTray).is_ok());
+        assert!(has_saved_desktop_prefs(&data_dir));
+        assert!(load_low_power_lite_prefs(&data_dir).is_none());
+
+        // 3. 保存极简低功耗偏好，验证无损往返且不破坏旧字段
+        let prefs = LowPowerLitePrefs {
+            enabled: true,
+            user_explicit: true,
+            restore_theme: Some(ThemeId::P3rReload),
+            restore_motion_mode: Some(MotionMode::Full),
+            restore_backdrop_mode: Some(BackdropMode::Image),
+        };
+        assert!(save_low_power_lite_prefs(&data_dir, &prefs).is_ok());
+        let loaded = load_low_power_lite_prefs(&data_dir).expect("lite prefs must load back");
+        assert_eq!(loaded, prefs);
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+        assert_eq!(
+            load_close_window_behavior(&data_dir),
+            CloseWindowBehavior::HideToTray
+        );
+
+        // 4. 关闭后再次持久化往返
+        let prefs_off = LowPowerLitePrefs {
+            enabled: false,
+            user_explicit: true,
+            restore_theme: Some(ThemeId::P3rReload),
+            restore_motion_mode: Some(MotionMode::Full),
+            restore_backdrop_mode: Some(BackdropMode::Image),
+        };
+        assert!(save_low_power_lite_prefs(&data_dir, &prefs_off).is_ok());
+        assert_eq!(load_low_power_lite_prefs(&data_dir), Some(prefs_off));
 
         let _ = fs::remove_dir_all(&tmp_root);
     }

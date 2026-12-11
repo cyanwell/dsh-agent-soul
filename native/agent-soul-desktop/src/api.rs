@@ -33,6 +33,8 @@ use crate::models::{
     ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
     ToolOutputResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
     ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse,
+    EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
+    EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -305,6 +307,15 @@ pub enum ApiEvent {
     EchoV3ObservatorySnapshot(Result<serde_json::Value, String>),
     EchoV3Recall(Result<serde_json::Value, String>),
     EchoV3Action(Result<serde_json::Value, String>),
+    EchoV31Overview(Result<EchoV31OverviewResponse, String>),
+    EchoV31HygieneScan(Result<EchoV31HygieneScanResponse, String>),
+    EchoV31HygienePurify(Result<EchoV31HygienePurifyResponse, String>),
+    EchoV31HygieneRestore(Result<EchoV31HygieneRestoreResponse, String>),
+    EchoV31SetCondition(Result<EchoV31SetConditionResponse, String>),
+    EchoV31ResolveBlindspot {
+        topic: String,
+        result: Result<EchoV31ResolveBlindspotResponse, String>,
+    },
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -5287,6 +5298,139 @@ impl ApiHub {
             )
             .await;
             let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16b. v3.1 ECHO 脏库可逆自净、条件级负路由与元认知盲区地图 (/api/echo/v31/*) ──
+
+    pub fn fetch_echo_v31_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<EchoV31OverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/v31/overview",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31Overview(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_scan(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = b"{}".to_vec();
+            let res = request_json_lenient::<EchoV31HygieneScanResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/scan",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygieneScan(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_purify(&self, dry_run: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "dryRun": dry_run,
+                "limit": 500,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31HygienePurifyResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/purify",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygienePurify(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_restore_all(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "all": true }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31HygieneRestoreResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/restore",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygieneRestore(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_set_condition(
+        &self,
+        mo_id: i64,
+        not_applicable_when: Vec<String>,
+        applicable_when: Vec<String>,
+        note: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "moId": mo_id,
+                "notApplicableWhen": not_applicable_when,
+                "applicableWhen": applicable_when,
+                "note": note,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31SetConditionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/conditions",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31SetCondition(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_resolve_blindspot(&self, topic: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "topic": topic }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31ResolveBlindspotResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/blindspots/resolve",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31ResolveBlindspot { topic, result: res });
             notify_repaint(&repaint);
         });
     }

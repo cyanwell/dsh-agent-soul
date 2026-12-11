@@ -212,16 +212,117 @@ pub fn discover_app_root() -> Option<PathBuf> {
 fn is_agent_soul_root(dir: &Path) -> bool {
     dir.join("src").join("index.mjs").is_file()
         || dir.join("app").join("current.txt").is_file()
+        || (dir.join("current.txt").is_file() && dir.join("app").is_dir())
         || (dir.join("src").join("web").is_dir() && dir.join("package.json").is_file())
 }
 
-/// 自动解析分发版版本号目录 `app/<ver>` 或源码根本身。
+/// 解析合法的版本目录名（剔除 UTF-8 BOM 与空白，拦截路径穿越字符）。
+fn parse_clean_version_str(raw: &str) -> Option<String> {
+    let ver = raw.trim().trim_start_matches('\u{feff}').trim();
+    if ver.is_empty()
+        || ver.contains("..")
+        || ver.contains('/')
+        || ver.contains('\\')
+        || ver.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
+/// 轻量 SemVer 解析（兼容可选 `v`/`V` 前缀与 `-prerelease` 后缀），用于判断新旧版本大小。
+fn parse_semver_tuple(ver: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = ver.trim().trim_start_matches(['v', 'V']);
+    let (core, is_prerelease) = match trimmed.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (trimmed, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch, !is_prerelease))
+}
+
+/// 比较两个 SemVer 字符串：若 `candidate` 严格新于 `existing` 则返回 `true`。
+fn is_semver_newer(candidate: &str, existing: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(existing)) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// 原子写入 `app/current.txt`（UTF-8 无 BOM + `\n`），避免中途崩溃损坏版本指针。
+fn write_current_txt_atomic(target: &Path, version: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = target.with_extension(format!("txt.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(format!("{version}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    // Windows 下若目标文件已存在，fs::rename 在部分文件系统/权限下可能失败，先尝试直接 rename，失败后移除旧文件再 rename
+    if fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(target);
+        if let Err(e) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 自愈 2.5.0 老升级脚本将新版本号误写到安装根目录 `current.txt` 而非 `app/current.txt` 的遗留问题：
+/// 若 `<root>/current.txt` 读出合法 `root_ver` 且 `<root>/app/<root_ver>/src/index.mjs` 真实存在，
+/// 而 `<root>/app/current.txt` 不存在或其版本号比 `root_ver` 更旧，则原子更新 `app/current.txt` 为 `root_ver\n`
+/// （UTF-8 无 BOM）并移除多余的根目录 `current.txt`。
+pub fn heal_misplaced_root_current_txt(app_root: &Path) -> bool {
+    let root_current = app_root.join("current.txt");
+    let Ok(raw_root) = fs::read_to_string(&root_current) else {
+        return false;
+    };
+    let Some(root_ver) = parse_clean_version_str(&raw_root) else {
+        return false;
+    };
+    let candidate_entry = app_root.join("app").join(&root_ver).join("src").join("index.mjs");
+    if !candidate_entry.is_file() {
+        return false;
+    }
+
+    let app_current = app_root.join("app").join("current.txt");
+    let existing_ver = fs::read_to_string(&app_current)
+        .ok()
+        .and_then(|s| parse_clean_version_str(&s));
+
+    let should_migrate = match existing_ver.as_deref() {
+        None => true,
+        Some(cur_ver) => is_semver_newer(&root_ver, cur_ver),
+    };
+    if !should_migrate {
+        return false;
+    }
+
+    if write_current_txt_atomic(&app_current, &root_ver).is_ok() {
+        let _ = fs::remove_file(&root_current);
+        return true;
+    }
+    false
+}
+
+/// 自动解析分发版版本号目录 `app/<ver>` 或源码根本身（自动执行 2.5.0 根目录 `current.txt` 自愈迁移）。
 pub fn resolve_code_dir(app_root: &Path) -> PathBuf {
+    let _ = heal_misplaced_root_current_txt(app_root);
     let current_txt = app_root.join("app").join("current.txt");
     if let Ok(raw) = fs::read_to_string(&current_txt) {
-        let ver = raw.trim().trim_start_matches('\u{feff}').trim();
-        if !ver.is_empty() && !ver.contains("..") && !ver.contains('/') && !ver.contains('\\') {
-            let ver_dir = app_root.join("app").join(ver);
+        if let Some(ver) = parse_clean_version_str(&raw) {
+            let ver_dir = app_root.join("app").join(&ver);
             if ver_dir.join("src").join("index.mjs").is_file() {
                 return ver_dir;
             }
@@ -542,5 +643,63 @@ mod tests {
     fn decode_icon_png_rejects_invalid_bytes() {
         assert!(decode_icon_png(b"").is_none());
         assert!(decode_icon_png(b"not-a-valid-png").is_none());
+    }
+
+    #[test]
+    fn resolve_code_dir_heals_misplaced_root_current_txt_safely() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-current-txt-heal-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 1. 2.5.0 老升级脚本遗留：app/current.txt 仍为 2.5.0，根目录 current.txt 写了 3.1.0（含 BOM），app/3.1.0/src/index.mjs 存在
+        let old_entry = tmp_root.join("app").join("2.5.0").join("src").join("index.mjs");
+        let new_entry = tmp_root.join("app").join("3.1.0").join("src").join("index.mjs");
+        fs::create_dir_all(old_entry.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_entry.parent().unwrap()).unwrap();
+        fs::write(&old_entry, "// old core").unwrap();
+        fs::write(&new_entry, "// new core").unwrap();
+        fs::write(tmp_root.join("app").join("current.txt"), "2.5.0\n").unwrap();
+        fs::write(tmp_root.join("current.txt"), "\u{feff}3.1.0\r\n").unwrap();
+
+        let resolved = resolve_code_dir(&tmp_root);
+        assert_eq!(resolved, tmp_root.join("app").join("3.1.0"));
+        let healed_bytes = fs::read(tmp_root.join("app").join("current.txt")).unwrap();
+        assert_eq!(
+            healed_bytes, b"3.1.0\n",
+            "app/current.txt must be UTF-8 without BOM + LF"
+        );
+        assert!(
+            !tmp_root.join("current.txt").exists(),
+            "misplaced root current.txt should be removed after migration"
+        );
+
+        // 2. 根目录 current.txt 版本更旧（2.4.0 < 3.1.0）-> 绝不降级 app/current.txt
+        let older_entry = tmp_root.join("app").join("2.4.0").join("src").join("index.mjs");
+        fs::create_dir_all(older_entry.parent().unwrap()).unwrap();
+        fs::write(&older_entry, "// older").unwrap();
+        fs::write(tmp_root.join("current.txt"), "2.4.0\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(
+            fs::read_to_string(tmp_root.join("app").join("current.txt")).unwrap(),
+            "3.1.0\n"
+        );
+
+        // 3. 根目录 current.txt 指向不存在的目录或路径穿越 -> 拒绝迁移
+        fs::write(tmp_root.join("current.txt"), "9.9.9\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        fs::write(tmp_root.join("current.txt"), "../evil\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+
+        // 4. app/current.txt 缺失时也能自动从根 current.txt 自愈创建
+        fs::remove_file(tmp_root.join("app").join("current.txt")).unwrap();
+        fs::write(tmp_root.join("current.txt"), "3.1.0").unwrap();
+        assert!(is_agent_soul_root(&tmp_root));
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(fs::read(tmp_root.join("app").join("current.txt")).unwrap(), b"3.1.0\n");
+        assert!(!tmp_root.join("current.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

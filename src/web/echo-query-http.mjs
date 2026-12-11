@@ -44,6 +44,17 @@ import {
 import { buildEchoGraphBridges } from '../db/echo-graph-builder.mjs';
 import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
 import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
+import {
+  scanEchoHygiene,
+  purifyEchoHygiene,
+  restoreEchoHygiene,
+  getHygieneSummary,
+} from '../memory/echo-hygiene.mjs';
+import {
+  listLedgerConditions,
+  setLedgerCondition,
+} from '../memory/echo-conditions.mjs';
+import { createBlindspotStore } from '../memory/echo-blindspot.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -112,6 +123,9 @@ export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/kernel/traces',
   '/api/echo/kernel/fitness',
   '/api/echo/darwin/status',
+  '/api/echo/v31/overview',
+  '/api/echo/v31/conditions',
+  '/api/echo/v31/blindspots',
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
@@ -125,6 +139,11 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
   'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
   'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
+  'POST /api/echo/v31/hygiene/scan': '只读扫描 ECHO 历史脏库污染（injection / secondhand_transcript / duplicate_mo）',
+  'POST /api/echo/v31/hygiene/purify': '零删除可逆记忆自净：写入 echo_hygiene_quarantine 旁路表并沉降噪声生态位',
+  'POST /api/echo/v31/hygiene/restore': '一键可逆恢复 echo_hygiene_quarantine 已隔离条目（按 ptrs 或全量）',
+  'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（notApplicableWhen / applicableWhen）',
+  'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图中的指定主题标记为已解盲（resolved）',
 });
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
@@ -139,6 +158,8 @@ const ECHO_QUERY_PATH_SET = new Set([
 
 let _defaultTracker = null;
 const _fallbackDispatcherByTracker = new WeakMap();
+const _fallbackBlindspotByKey = new Map();
+let _fallbackLastHygieneScan = null;
 const TOPOLOGY_CACHE_TTL_MS = 30_000;
 const TOPOLOGY_CACHE_MAX_ENTRIES = 16;
 const _topologyCache = new Map();
@@ -271,6 +292,33 @@ function openReadonlyMeta(deps, metaDbPath) {
   } catch (e) {
     return { store: null, owned: false, code: 'ECHO_DB_UNOPENABLE', error: sanitizeErrorText(e) };
   }
+}
+
+function openReadwriteMeta(deps, metaDbPath) {
+  if (metaDbPath && fs.existsSync(metaDbPath)) {
+    try {
+      const store = openMetaStore({ path: metaDbPath, mode: 'readwrite' });
+      return { store, owned: true, error: null, code: null };
+    } catch (e) {
+      return { store: null, owned: false, code: 'ECHO_DB_UNOPENABLE', error: sanitizeErrorText(e) };
+    }
+  }
+  if (deps && deps.metaStore && !deps.metaStore.closed) {
+    return { store: deps.metaStore, owned: false, error: null, code: null };
+  }
+  return { store: null, owned: false, code: 'ECHO_INDEX_MISSING', error: 'ECHO 索引库尚未建立（meta.sqlite 不存在）' };
+}
+
+function getFallbackBlindspotStore(deps, metaDbPath) {
+  if (deps && deps.blindspotStore) return deps.blindspotStore;
+  const dataDir = (deps && deps.dataDir) || (deps && deps.config && deps.config.dataDir) || (metaDbPath ? path.dirname(metaDbPath) : null);
+  const key = dataDir ? path.resolve(String(dataDir)) : '__memory__';
+  let st = _fallbackBlindspotByKey.get(key);
+  if (!st) {
+    st = createBlindspotStore({ dataDir: dataDir || null });
+    _fallbackBlindspotByKey.set(key, st);
+  }
+  return st;
 }
 
 function openGraphHandle(deps, graphDbPath, mode = 'readonly') {
@@ -652,7 +700,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const since = String(url.searchParams.get('since') || '').trim() || undefined;
     const until = String(url.searchParams.get('until') || '').trim() || undefined;
     const includeNonDialogue = parseBoolParam(url.searchParams.get('includeNonDialogue'));
+    const includeInjected = parseBoolParam(url.searchParams.get('includeInjected'));
+    const includeTranscripts = parseBoolParam(url.searchParams.get('includeTranscripts'));
+    const includeQuarantined = parseBoolParam(url.searchParams.get('includeQuarantined'));
     const excludeSuperseded = parseBoolParam(url.searchParams.get('excludeSuperseded'));
+    const queryContext = String(url.searchParams.get('context') || '').trim() || undefined;
     const rawEnableVec = url.searchParams.get('enableVector');
     const enableVector = rawEnableVec === null ? true : !['0', 'false', 'no', 'off'].includes(String(rawEnableVec).trim().toLowerCase());
 
@@ -681,7 +733,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         since,
         until,
         includeNonDialogue,
+        includeInjected,
+        includeTranscripts,
+        includeQuarantined,
         excludeSuperseded,
+        context: queryContext,
         enableVector,
         vectorSearchFn: deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined,
         embedder: deps && deps.embedder ? deps.embedder : undefined,
@@ -1557,6 +1613,301 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
     const targetGen = body.generation !== undefined && body.generation !== null ? Number(body.generation) : null;
     const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null);
+    sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  // ── 13. ECHO v3.1 记忆卫生自净 / 条件级负路由 / 元认知盲区地图路由 ──────────
+  if (p === '/api/echo/v31/overview') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (echoKernel && typeof echoKernel.getV31Overview === 'function') {
+      sendJson(res, 200, Object.assign({}, echoKernel.getV31Overview(), { ms: Date.now() - t0 }), isHead);
+      return true;
+    }
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const hygieneSummary = opened.store
+        ? getHygieneSummary(opened.store.db)
+        : { quarantinedCount: 0, byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 } };
+      const condItems = opened.store ? listLedgerConditions(opened.store.db) : [];
+      const bsStore = getFallbackBlindspotStore(deps, metaDbPath);
+      const bsOverview = bsStore.getBlindspotOverview(50);
+      sendJson(res, 200, {
+        ok: true,
+        version: 'echo/3.1',
+        hygiene: {
+          quarantinedCount: hygieneSummary.quarantinedCount,
+          byKind: hygieneSummary.byKind,
+          lastScan: _fallbackLastHygieneScan,
+        },
+        conditions: {
+          count: condItems.length,
+          recentExcludedCount: 0,
+          items: condItems,
+        },
+        blindspots: {
+          openCount: bsOverview.openCount,
+          resolvedCount: bsOverview.resolvedCount,
+          items: bsOverview.items,
+        },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/hygiene/scan') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+    if (echoKernel && typeof echoKernel.scanHygiene === 'function') {
+      const resScan = echoKernel.scanHygiene({ sampleLimit });
+      sendJson(res, 200, Object.assign({}, resScan, { ms: Date.now() - t0 }));
+      return true;
+    }
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+      return true;
+    }
+    try {
+      const resScan = scanEchoHygiene(opened.store.db, { sampleLimit });
+      _fallbackLastHygieneScan = {
+        at: new Date().toISOString(),
+        scannedRows: resScan.scannedRows,
+        findings: resScan.findings,
+        quarantinedCount: resScan.quarantinedCount,
+      };
+      sendJson(res, 200, Object.assign({}, resScan, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'HYGIENE_SCAN_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/hygiene/purify') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止写入 echo_hygiene_quarantine 隔离表',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const dryRun = body.dryRun === true;
+    const limit = clampInt(body.limit, 500, 1, 5000);
+    const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+
+    if (echoKernel && typeof echoKernel.purifyHygiene === 'function') {
+      try {
+        const resPurify = echoKernel.purifyHygiene({ dryRun, limit, sampleLimit });
+        sendJson(res, 200, Object.assign({}, resPurify, { ms: Date.now() - t0 }));
+      } catch (e) {
+        const status = e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500;
+        sendJson(res, status, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+
+    const opened = dryRun ? openReadonlyMeta(deps, metaDbPath) : openReadwriteMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+      return true;
+    }
+    try {
+      const resPurify = purifyEchoHygiene(opened.store.db, {
+        dryRun,
+        limit,
+        sampleLimit,
+        fitnessStore: (deps && deps.fitnessStore) || null,
+      });
+      sendJson(res, 200, Object.assign({}, resPurify, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/hygiene/restore') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止恢复 echo_hygiene_quarantine 隔离表',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const ptrs = Array.isArray(body.ptrs) ? body.ptrs : [];
+    const all = body.all === true;
+
+    if (echoKernel && typeof echoKernel.restoreHygiene === 'function') {
+      try {
+        const resRestore = echoKernel.restoreHygiene({ ptrs, all });
+        sendJson(res, 200, Object.assign({}, resRestore, { ms: Date.now() - t0 }));
+      } catch (e) {
+        const status = e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500;
+        sendJson(res, status, { ok: false, code: (e && e.code) || 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+
+    const opened = openReadwriteMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+      return true;
+    }
+    try {
+      const resRestore = restoreEchoHygiene(opened.store.db, { ptrs, all });
+      sendJson(res, 200, Object.assign({}, resRestore, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/conditions') {
+    if (isGetOrHead) {
+      if (echoKernel && typeof echoKernel.listConditions === 'function') {
+        const items = echoKernel.listConditions();
+        sendJson(res, 200, { ok: true, count: items.length, items, ms: Date.now() - t0 }, isHead);
+        return true;
+      }
+      const opened = openReadonlyMeta(deps, metaDbPath);
+      try {
+        const items = opened.store ? listLedgerConditions(opened.store.db) : [];
+        sendJson(res, 200, { ok: true, count: items.length, items, ms: Date.now() - t0 }, isHead);
+        return true;
+      } finally {
+        if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+      }
+    }
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET 或 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止写入 mo_ledger_conditions 负路由条件表',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+
+    const moId = Number(body.moId);
+    if (!Number.isSafeInteger(moId) || moId < 1) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'moId 必须为正整数', ms: Date.now() - t0 });
+      return true;
+    }
+
+    if (echoKernel && typeof echoKernel.setCondition === 'function') {
+      try {
+        const saved = echoKernel.setCondition({
+          moId,
+          notApplicableWhen: body.notApplicableWhen,
+          applicableWhen: body.applicableWhen,
+          note: body.note,
+        });
+        sendJson(res, 200, Object.assign({}, saved, { ms: Date.now() - t0 }));
+      } catch (e) {
+        const status = e && e.code === 'INVALID_INPUT' ? 400 : (e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500);
+        sendJson(res, status, { ok: false, code: (e && e.code) || 'CONDITION_SET_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+
+    const opened = openReadwriteMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+      return true;
+    }
+    try {
+      const saved = setLedgerCondition(opened.store.db, {
+        moId,
+        notApplicableWhen: body.notApplicableWhen,
+        applicableWhen: body.applicableWhen,
+        note: body.note,
+      });
+      sendJson(res, 200, Object.assign({}, saved, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      const status = e && e.code === 'INVALID_INPUT' ? 400 : 500;
+      sendJson(res, status, { ok: false, code: (e && e.code) || 'CONDITION_SET_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/blindspots') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
+    const overview = echoKernel && typeof echoKernel.listBlindspots === 'function'
+      ? echoKernel.listBlindspots(limit)
+      : getFallbackBlindspotStore(deps, metaDbPath).getBlindspotOverview(limit);
+    sendJson(res, 200, Object.assign({ ok: true }, overview, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/v31/blindspots/resolve') {
+    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+    if (isReadonlyMode(deps)) {
+      sendJson(res, 403, {
+        ok: false,
+        status: 'rejected',
+        reason: 'UNAVAILABLE',
+        code: 'SOUL_READONLY',
+        service: 'online',
+        error: '只读模式下禁止修改元认知盲区地图',
+      });
+      return true;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); }
+    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const topic = String(body.topic || '').trim();
+    if (!topic) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 topic', ms: Date.now() - t0 });
+      return true;
+    }
+    const out = echoKernel && typeof echoKernel.resolveBlindspot === 'function'
+      ? echoKernel.resolveBlindspot(topic)
+      : getFallbackBlindspotStore(deps, metaDbPath).resolveBlindspot(topic);
     sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
     return true;
   }

@@ -418,6 +418,12 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/github/diagnostics': '收集强制经 privacy-guard 脱敏的系统诊断快照供提交 Issue 前预览',
   'POST /api/github/issue': '双重脱敏后通过本机 gh CLI 创建 GitHub Issue（或降级生成预填 URL）',
   'POST /api/github/theme-pr': '校验 WCAG/体积/隐私三门禁后通过 gh CLI 提交社区主题 PR 至 v4main',
+  // ★ v3.1：ECHO v3.1 可逆记忆自净 / 条件级负路由 / 元认知盲区地图写面
+  'POST /api/echo/v31/hygiene/scan': '触发 ECHO v3.1 历史脏库污染扫描（POST 操作入口，记录扫描遥测）',
+  'POST /api/echo/v31/hygiene/purify': '零删除可逆记忆自净：向旁路表 echo_hygiene_quarantine 写入隔离记录并沉降生态位',
+  'POST /api/echo/v31/hygiene/restore': '可逆恢复 echo_hygiene_quarantine 旁路表隔离条目（更新 restored_at）',
+  'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（零触碰 MO_APPEND_ONLY）',
+  'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图（echo-blindspots.json）指定主题标记为已解盲',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -558,6 +564,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/api/cognitive/overview', '/api/cognitive/timeline',
   // ★ v2.4 / v2.5 / v2.6：主题中心、在线主题商店、GitHub CLI 状态、无痛检测更新与对话区肺活量只读视图
   '/themes', '/api/themes', '/api/themes/store', '/api/github/status', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
+  // ★ v3.1：ECHO v3.1 卫生治理总览、条件负路由清单与元认知盲区地图只读视图
+  '/api/echo/v31/overview', '/api/echo/v31/conditions', '/api/echo/v31/blindspots',
 ];
 
 /**

@@ -12,6 +12,7 @@ mod config;
 mod events_panel;
 mod galaxy;
 mod github_feedback_ui;
+mod hardware_profile;
 mod lifecycle;
 mod liquid_glass;
 mod live2d;
@@ -55,13 +56,14 @@ use github_feedback_ui::{
     render_github_feedback_modal, GithubFeedbackAction, GithubFeedbackState,
 };
 use lifecycle::{
-    load_close_window_behavior, load_desktop_theme_overrides_in_dir, load_desktop_theme_pref,
-    load_setup_wizard_completed, load_skipped_update_version, load_workspace_layout_pref,
-    resolve_desktop_prefs_dir, save_close_window_behavior, save_desktop_theme_overrides_in_dir,
-    save_desktop_theme_pref, save_setup_wizard_completed, save_skipped_update_version,
+    has_saved_desktop_prefs, load_close_window_behavior, load_desktop_theme_overrides_in_dir,
+    load_desktop_theme_pref, load_low_power_lite_prefs, load_setup_wizard_completed,
+    load_skipped_update_version, load_workspace_layout_pref, resolve_desktop_prefs_dir,
+    save_close_window_behavior, save_desktop_theme_overrides_in_dir, save_desktop_theme_pref,
+    save_low_power_lite_prefs, save_setup_wizard_completed, save_skipped_update_version,
     save_workspace_layout_pref, spawn_relaunch_self, CloseWindowBehavior, CoreLifecycle,
-    CoreOwnership, GlobalHotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
-    SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
+    CoreOwnership, GlobalHotkeyService, LowPowerLitePrefs, SingleInstanceGuard,
+    SingleInstanceOutcome, SystemTrayIcon, TrayAction, WorkspaceLayoutPrefs,
 };
 use live2d::{
     render_live2d_stage_full, render_live2d_stage_v24, Live2DAction, Live2DState,
@@ -985,6 +987,15 @@ struct AgentSoulApp {
     live2d_bank: Live2DTextureBank,
     soulrig: SoulRigStageController,
     stage_ctrl: stage::StageController,
+    /// v3.1.0 纯白极简低功耗模式状态与本机硬件检测画像
+    low_power_lite_mode: bool,
+    low_power_prefs: LowPowerLitePrefs,
+    local_hardware: hardware_profile::LocalHardwareSnapshot,
+    hardware_rec: hardware_profile::LiteModeRecommendation,
+    /// 切入低功耗模式后在下一帧主视口一次性销毁 L1/L2 Dual-Kawase 离屏模糊金字塔 FBO 释放显存
+    pending_gl_blur_purge: bool,
+    /// 舞台大纹理与 `.microrig` 懒加载状态（仅在非低功耗且真正需要展示舞台/右翼活体时才加载）
+    stage_assets_bootstrapped: bool,
     panels: PanelsState,
     chat: ChatPanelState,
     events: EventsPanelState,
@@ -1004,24 +1015,48 @@ impl AgentSoulApp {
         tray_icon: SystemTrayIcon,
         restart_after_exit: Arc<AtomicBool>,
     ) -> Self {
-        // 1. 启动即加载持久化主题偏好与 5 轴定制覆写并同步 Visuals + Live2D 舞台
+        // 1. 启动即探测本机硬件画像 + 读取持久化偏好（低配/核显首次启动自动温和回落纯白极简低功耗模式，绝不覆盖已有偏好）
         let prefs_dir = resolve_desktop_prefs_dir(cfg.app_root.as_deref());
-        let saved_theme = load_desktop_theme_pref(&prefs_dir);
-        let saved_overrides = load_desktop_theme_overrides_in_dir(&prefs_dir);
+        let local_hardware = hardware_profile::probe_local_hardware_fast();
+        let hardware_rec = hardware_profile::evaluate_hardware_for_lite_mode(&local_hardware);
+        let has_existing_prefs = has_saved_desktop_prefs(&prefs_dir);
+        let loaded_lite_prefs = load_low_power_lite_prefs(&prefs_dir);
+        let startup_lite = hardware_profile::decide_startup_lite_mode(
+            has_existing_prefs,
+            loaded_lite_prefs.as_ref(),
+            &hardware_rec,
+        );
+        let low_power_lite_mode = startup_lite.enable_lite_mode;
+        let mut low_power_prefs = loaded_lite_prefs.unwrap_or_default();
+        low_power_prefs.enabled = low_power_lite_mode;
+        theme::set_low_power_lite_mode(low_power_lite_mode);
+
+        let mut saved_theme = load_desktop_theme_pref(&prefs_dir);
+        let mut saved_overrides = load_desktop_theme_overrides_in_dir(&prefs_dir);
+        if low_power_lite_mode {
+            if low_power_prefs.restore_theme.is_none() {
+                low_power_prefs.restore_theme = Some(saved_theme);
+                low_power_prefs.restore_motion_mode = Some(saved_overrides.motion_mode);
+                low_power_prefs.restore_backdrop_mode = Some(saved_overrides.backdrop_mode);
+            }
+            saved_theme = ThemeId::NeoCeladonEditorial;
+            saved_overrides.motion_mode = theme::MotionMode::Off;
+            saved_overrides.backdrop_mode = BackdropMode::None;
+        }
         apply_theme_with_overrides(&cc.egui_ctx, saved_theme, &saved_overrides);
 
         let font_report = install_cjk_fonts(&cc.egui_ctx);
-        // 第一时间绑定 egui::Context，确保真 SSE Token、全局热键与托盘激活 60FPS 即时重绘
+        // 第一时间绑定 egui::Context，确保真 SSE Token、全局热键与托盘激活即时重绘
         api.attach_egui_ctx(cc.egui_ctx.clone());
         hotkey_service.attach_egui_ctx(cc.egui_ctx.clone());
         tray_icon.attach_egui_ctx(cc.egui_ctx.clone());
         // 提示音与语音播报：后台订阅内核事件流（断线退避重连，连不上时轮询兜底）
         notify::init(&cfg.base_url, cfg.token.clone(), cc.egui_ctx.clone());
 
+        let saved_layout_prefs = load_workspace_layout_pref(&prefs_dir);
         let mut live2d_state = Live2DState::default();
         live2d_state.sync_theme(saved_theme);
         let mut live2d_bank = Live2DTextureBank::new(cfg.app_root.as_deref());
-        live2d_bank.sync_theme(&cc.egui_ctx, saved_theme);
 
         // 初始化 Phase 3 原生实时 SoulRig 骨骼活体控制器与 soul_gfx OpenGL 3.3 图形内核
         let has_gl = cc.gl.is_some();
@@ -1032,7 +1067,7 @@ impl AgentSoulApp {
             Some(&prefs_dir),
             has_gl,
         );
-        // 默认主舞台优先呈现七曜专属 12 月正版高定微动立绘/视频（用户可在「切换形象」中随时一键开启 SoulRig 3D 骨骼实验态）
+        // 默认主舞台优先呈现高定微动立绘/视频（低功耗模式下物理禁载，常规模式按需懒加载）
         soulrig.set_enabled(false);
         soulrig.attach_egui_ctx(cc.egui_ctx.clone());
 
@@ -1048,41 +1083,71 @@ impl AgentSoulApp {
         // 启动即探一次已装插件清单，以便动态点亮「既视感」「委员会」等已激活插件工作台
         api.fetch_plugins();
 
-        // 若本地目录缺某张立绘 PNG，异步走 /api/avatars/asset/default/<name>.png 优雅补齐
-        let fallback_pairs: [(&'static str, &'static str, bool); 9] = [
-            ("open", "base.png", live2d_bank.manifest.open.is_none()),
-            ("blink", "eyesClosed.png", live2d_bank.manifest.blink.is_none()),
-            ("talk", "mouthOpen.png", live2d_bank.manifest.talk.is_none()),
-            ("alert", "alert.png", live2d_bank.manifest.alert.is_none()),
-            ("happy", "happy.png", live2d_bank.manifest.happy.is_none()),
-            ("think", "think.png", live2d_bank.manifest.think.is_none()),
-            ("focus", "focus.png", live2d_bank.manifest.focus.is_none()),
-            ("butterfly", "butterfly.png", live2d_bank.manifest.butterfly.is_none()),
-            ("sleepy", "sleepy.png", live2d_bank.manifest.sleepy.is_none()),
-        ];
-        for (key, fname, missing) in fallback_pairs {
-            if missing {
-                api.fetch_avatar_asset_fallback(key, fname);
-            }
-        }
-
         let powertools =
             powertools::PowertoolsUi::new(&cfg.base_url, cfg.token.clone(), &prefs_dir);
         let v22_assets = ui_assets::V22AssetLocator::discover(cfg.app_root.as_deref());
         let mut stage_ctrl = stage::StageController::new(has_gl);
-        sync_stage_controller_for_theme(&mut stage_ctrl, &v22_assets, saved_theme);
+        let mut stage_assets_bootstrapped = false;
+
+        // 仅当非低功耗模式且启动界面可见右翼活体舞台时才在首帧预热舞台资产，其余场景按需懒加载！
+        if !low_power_lite_mode && saved_layout_prefs.inspector_open {
+            live2d_bank.sync_theme(&cc.egui_ctx, saved_theme);
+            sync_stage_controller_for_theme(&mut stage_ctrl, &v22_assets, saved_theme);
+            stage_assets_bootstrapped = true;
+
+            // 若本地目录缺某张立绘 PNG，异步走 /api/avatars/asset/default/<name>.png 优雅补齐
+            let fallback_pairs: [(&'static str, &'static str, bool); 9] = [
+                ("open", "base.png", live2d_bank.manifest.open.is_none()),
+                ("blink", "eyesClosed.png", live2d_bank.manifest.blink.is_none()),
+                ("talk", "mouthOpen.png", live2d_bank.manifest.talk.is_none()),
+                ("alert", "alert.png", live2d_bank.manifest.alert.is_none()),
+                ("happy", "happy.png", live2d_bank.manifest.happy.is_none()),
+                ("think", "think.png", live2d_bank.manifest.think.is_none()),
+                ("focus", "focus.png", live2d_bank.manifest.focus.is_none()),
+                ("butterfly", "butterfly.png", live2d_bank.manifest.butterfly.is_none()),
+                ("sleepy", "sleepy.png", live2d_bank.manifest.sleepy.is_none()),
+            ];
+            for (key, fname, missing) in fallback_pairs {
+                if missing {
+                    api.fetch_avatar_asset_fallback(key, fname);
+                }
+            }
+        }
         let floating_stage_ctrl = Arc::new(Mutex::new(stage::StageController::new(has_gl)));
-        let saved_layout_prefs = load_workspace_layout_pref(&prefs_dir);
         let mut chat = ChatPanelState::default();
         chat.configure_assets(cfg.app_root.as_deref(), None);
         chat.apply_layout_prefs(saved_layout_prefs);
 
-        let theme_center = ThemeCenterState::new(saved_theme, saved_overrides.clone());
+        let mut theme_center = ThemeCenterState::new(saved_theme, saved_overrides.clone());
+        theme_center.hardware_summary_zh = local_hardware.summary_zh();
+        theme_center.hardware_recommend_lite = hardware_rec.recommend_lite_mode;
+        theme_center.hardware_saving_zh = hardware_rec.estimated_saving_zh.clone();
+
         let initial_online = matches!(lifecycle.ownership, CoreOwnership::AttachedExisting);
         let close_behavior = load_close_window_behavior(&prefs_dir);
         let skipped_update_version = load_skipped_update_version(&prefs_dir);
         let setup_wizard_completed_pref = load_setup_wizard_completed(&prefs_dir);
-        let setup_wizard = SetupWizardState::new(saved_theme);
+        let mut setup_wizard = SetupWizardState::new(saved_theme);
+        setup_wizard.low_power_lite_mode = low_power_lite_mode;
+        setup_wizard.local_hardware_summary = local_hardware.summary_zh();
+        setup_wizard.hardware_recommend_lite = hardware_rec.recommend_lite_mode;
+        setup_wizard.hardware_lite_reason = hardware_rec.reason_zh.clone();
+
+        let initial_toast = if startup_lite.auto_fallback_applied {
+            Some(Toast {
+                text: "检测到核显/轻量配置，已自动开启纯白极简低功耗模式（顶栏/主题中心可一键切回）"
+                    .to_string(),
+                ok: true,
+                until: Instant::now() + Duration::from_secs(9),
+            })
+        } else {
+            None
+        };
+        let p3r_wallpapers = if low_power_lite_mode {
+            P3rWallpaperCatalog::default()
+        } else {
+            P3rWallpaperCatalog::discover()
+        };
         Self {
             cfg,
             prefs_dir,
@@ -1147,13 +1212,19 @@ impl AgentSoulApp {
             live2d_bank,
             soulrig,
             stage_ctrl,
+            low_power_lite_mode,
+            low_power_prefs,
+            local_hardware,
+            hardware_rec,
+            pending_gl_blur_purge: false,
+            stage_assets_bootstrapped,
             panels: PanelsState::default(),
             chat,
             events: EventsPanelState::default(),
             settings: SettingsPanelState::default(),
             theme_center,
             github_feedback: GithubFeedbackState::default(),
-            p3r_wallpapers: P3rWallpaperCatalog::discover(),
+            p3r_wallpapers,
             wallpaper_mount: None,
             p3r_wipe_progress: 1.0,
             last_p3r_slug: saved_overrides.p3r_wallpaper_slug.clone(),
@@ -1161,13 +1232,166 @@ impl AgentSoulApp {
             last_always_on_poll: Instant::now() - Duration::from_secs(20),
             last_remote_theme_updated_at: None,
             last_theme_sync_poll: Instant::now(),
-            toast: None,
+            toast: initial_toast,
             powertools,
         }
     }
 
+    /// 惰性初始化舞台活体与纹理（常规模式按需加载，低功耗模式下物理跳过）。
+    fn ensure_stage_assets_loaded(&mut self, ctx: &egui::Context) {
+        if self.low_power_lite_mode || theme::is_low_power_lite_mode() {
+            return;
+        }
+        let cur = active_theme();
+        self.live2d_bank.ensure_loaded(ctx);
+        if !self.stage_assets_bootstrapped || self.stage_ctrl.active_actor().is_none() {
+            sync_stage_controller_for_theme(&mut self.stage_ctrl, &self.v22_assets, cur);
+            self.stage_assets_bootstrapped = true;
+        }
+    }
+
+    /// 一键切换「纯白极简低功耗模式」：
+    /// - 开启：记录恢复快照 -> 切纯白极简主题 + MotionMode::Off -> 物理禁载并立即释放全部壁纸/立绘/`.microrig`/FBO 显存 -> 落盘；
+    /// - 关闭：恢复此前保存的主题与动效模式 -> 按需恢复舞台资产 -> 落盘，绝不锁死用户选择！
+    fn set_low_power_lite_mode(
+        &mut self,
+        ctx: &egui::Context,
+        enable: bool,
+        user_explicit: bool,
+    ) {
+        if enable {
+            if !self.low_power_lite_mode {
+                let cur_ov = active_theme_overrides();
+                self.low_power_prefs.restore_theme = Some(active_theme());
+                self.low_power_prefs.restore_motion_mode = Some(cur_ov.motion_mode);
+                self.low_power_prefs.restore_backdrop_mode = Some(cur_ov.backdrop_mode);
+            }
+            self.low_power_lite_mode = true;
+            self.low_power_prefs.enabled = true;
+            if user_explicit {
+                self.low_power_prefs.user_explicit = true;
+            }
+            theme::set_low_power_lite_mode(true);
+
+            // 若开启了桌面动态壁纸或悬浮桌宠，一并安全卸载以彻底释放显存
+            if self.wallpaper_mount.is_some() {
+                self.toggle_wallpaper_mount(false);
+            }
+            if self.floating_companion_open {
+                self.floating_companion_open = false;
+                if let Ok(mut fsc) = self.floating_stage_ctrl.lock() {
+                    fsc.clear_actor();
+                }
+            }
+
+            // 立即物理释放全部缓存的壁纸、立绘、.microrig 与模糊金字塔显存
+            self.live2d_bank.release_all_textures();
+            self.v22_tex_cache.clear();
+            self.stage_ctrl.clear_actor();
+            self.soulrig.set_enabled(false);
+            self.live2d_state.clear_fx();
+            self.stage_assets_bootstrapped = false;
+            self.pending_gl_blur_purge = true;
+            self.theme_xfade.active = false;
+            theme::set_render_palette_override(None);
+
+            let mut lite_ov = active_theme_overrides();
+            lite_ov.motion_mode = theme::MotionMode::Off;
+            lite_ov.backdrop_mode = BackdropMode::None;
+            let clean_ov = lite_ov.sanitized();
+            apply_theme_with_overrides(ctx, ThemeId::NeoCeladonEditorial, &clean_ov);
+            self.theme_center
+                .sync_external_committed(ThemeId::NeoCeladonEditorial, clean_ov);
+            self.setup_wizard.low_power_lite_mode = true;
+            self.setup_wizard.selected_theme = ThemeId::NeoCeladonEditorial;
+            let _ = save_low_power_lite_prefs(&self.prefs_dir, &self.low_power_prefs);
+            self.show_toast(
+                "已开启纯白极简低功耗模式（已释放活体与壁纸显存，随时可一键切回）",
+                true,
+            );
+            ctx.request_repaint();
+        } else {
+            self.low_power_lite_mode = false;
+            self.low_power_prefs.enabled = false;
+            if user_explicit {
+                self.low_power_prefs.user_explicit = true;
+            }
+            theme::set_low_power_lite_mode(false);
+            self.pending_gl_blur_purge = false;
+
+            if self.p3r_wallpapers.entries().is_empty() {
+                self.p3r_wallpapers = P3rWallpaperCatalog::discover();
+            }
+
+            let target_theme = self
+                .low_power_prefs
+                .restore_theme
+                .unwrap_or(ThemeId::AbyssalBiolume);
+            let mut restored_ov = active_theme_overrides();
+            restored_ov.motion_mode = self
+                .low_power_prefs
+                .restore_motion_mode
+                .unwrap_or(theme::MotionMode::Full);
+            restored_ov.backdrop_mode = self
+                .low_power_prefs
+                .restore_backdrop_mode
+                .unwrap_or(BackdropMode::Image);
+            let clean_ov = restored_ov.sanitized();
+            self.theme_center
+                .sync_external_committed(target_theme, clean_ov.clone());
+            self.setup_wizard.low_power_lite_mode = false;
+            self.setup_wizard.selected_theme = target_theme;
+            self.apply_theme_live(ctx, target_theme, &clean_ov);
+            let _ = save_low_power_lite_prefs(&self.prefs_dir, &self.low_power_prefs);
+            let _ = save_desktop_theme_pref(&self.prefs_dir, target_theme);
+            let _ = save_desktop_theme_overrides_in_dir(&self.prefs_dir, &clean_ov);
+            self.show_toast(
+                format!("已退出极简模式并恢复 {}", target_theme.display_name()),
+                true,
+            );
+            ctx.request_repaint();
+        }
+    }
+
+    /// 当用户在极简模式下显式挑选并应用其他华丽主题时自动退出低功耗模式（绝不锁死用户选择）。
+    fn exit_lite_mode_for_explicit_theme(&mut self) {
+        if !self.low_power_lite_mode {
+            return;
+        }
+        self.low_power_lite_mode = false;
+        self.low_power_prefs.enabled = false;
+        self.low_power_prefs.user_explicit = true;
+        theme::set_low_power_lite_mode(false);
+        self.pending_gl_blur_purge = false;
+        self.setup_wizard.low_power_lite_mode = false;
+        if self.p3r_wallpapers.entries().is_empty() {
+            self.p3r_wallpapers = P3rWallpaperCatalog::discover();
+        }
+        let _ = save_low_power_lite_prefs(&self.prefs_dir, &self.low_power_prefs);
+    }
+
+    /// 融合后端 `/api/echo/reranker/status` 返回的权威硬件画像，实时更新向导与主题中心推荐状态。
+    fn sync_hardware_from_reranker(&mut self, hw: &api::RerankerHardwareProfile) {
+        self.local_hardware = hardware_profile::LocalHardwareSnapshot::from_reranker_hardware(hw);
+        self.hardware_rec =
+            hardware_profile::evaluate_hardware_for_lite_mode(&self.local_hardware);
+        let summary = self.local_hardware.summary_zh();
+        self.theme_center.hardware_summary_zh = summary.clone();
+        self.theme_center.hardware_recommend_lite = self.hardware_rec.recommend_lite_mode;
+        self.theme_center.hardware_saving_zh = self.hardware_rec.estimated_saving_zh.clone();
+        self.setup_wizard.local_hardware_summary = summary;
+        self.setup_wizard.hardware_recommend_lite = self.hardware_rec.recommend_lite_mode;
+        self.setup_wizard.hardware_lite_reason = self.hardware_rec.reason_zh.clone();
+    }
+
     fn sync_stage_actor(&mut self, target: ThemeId) {
+        if self.low_power_lite_mode || theme::is_low_power_lite_mode() {
+            self.stage_ctrl.clear_actor();
+            self.stage_assets_bootstrapped = false;
+            return;
+        }
         sync_stage_controller_for_theme(&mut self.stage_ctrl, &self.v22_assets, target);
+        self.stage_assets_bootstrapped = true;
         if self.floating_companion_open {
             if let Ok(mut fsc) = self.floating_stage_ctrl.lock() {
                 sync_stage_controller_for_theme(&mut fsc, &self.v22_assets, target);
@@ -1499,6 +1723,7 @@ impl AgentSoulApp {
                 self.apply_theme_live(ctx, theme, &overrides);
             }
             ThemeCenterAction::ApplyAndSave { theme, overrides } => {
+                self.exit_lite_mode_for_explicit_theme();
                 let clean = overrides.sanitized();
                 if clean.sync_avatar_on_theme_change {
                     self.avatar_custom_active = false;
@@ -1626,6 +1851,9 @@ impl AgentSoulApp {
             }
             ThemeCenterAction::ToggleWallpaperMount(enable) => {
                 self.toggle_wallpaper_mount(enable);
+            }
+            ThemeCenterAction::ToggleLowPowerLiteMode(enable) => {
+                self.set_low_power_lite_mode(ctx, enable, true);
             }
         }
     }
@@ -1857,6 +2085,7 @@ impl AgentSoulApp {
     }
 
     fn apply_and_persist_theme(&mut self, ctx: &egui::Context, target: ThemeId) {
+        self.exit_lite_mode_for_explicit_theme();
         let overrides = active_theme_overrides();
         let sync_avatar = overrides.sync_avatar_on_theme_change;
         if sync_avatar {
@@ -1940,6 +2169,9 @@ impl AgentSoulApp {
         match action {
             SetupWizardAction::ApplyTheme(target) => {
                 self.apply_and_persist_theme(ctx, target);
+            }
+            SetupWizardAction::ToggleLowPowerLiteMode(enable) => {
+                self.set_low_power_lite_mode(ctx, enable, true);
             }
             SetupWizardAction::SaveAndProbeModel {
                 provider,
@@ -2715,6 +2947,11 @@ impl AgentSoulApp {
                 UpdateUiAction::ExitDesktopForUpdate => {
                     let cur_prefs = self.chat.current_layout_prefs();
                     let _ = save_workspace_layout_pref(&self.prefs_dir, cur_prefs);
+                    if self.wallpaper_mount.is_some() {
+                        self.toggle_wallpaper_mount(false);
+                    }
+                    self.floating_companion_open = false;
+                    self.hidden_to_tray = false;
                     self.close_prompt_open = false;
                     self.allow_close = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -3409,6 +3646,14 @@ impl AgentSoulApp {
                 | ApiEvent::RerankerInstall { .. }
                 | ApiEvent::RerankerCancel(_)
                 | ApiEvent::RerankerUninstall { .. }) => {
+                    if let ApiEvent::RerankerStatus {
+                        result: Ok(ref st), ..
+                    } = ev
+                    {
+                        if let Some(ref hw) = st.hardware {
+                            self.sync_hardware_from_reranker(hw);
+                        }
+                    }
                     let should_refresh = matches!(
                         ev,
                         ApiEvent::RerankerInstall { .. }
@@ -3467,6 +3712,155 @@ impl AgentSoulApp {
                         Err(e) => {
                             self.panels.echo_v3.last_error = Some(e.clone());
                             self.show_toast(format!("ECHO v3 操作失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31Overview(res) => {
+                    self.panels.echo_v3.v31_loading = false;
+                    match res {
+                        Ok(ov) => {
+                            if ov.ok {
+                                self.panels.echo_v3.v31_error = None;
+                            } else if let Some(err) = ov.error.clone() {
+                                self.panels.echo_v3.v31_error = Some(err);
+                            }
+                            self.panels.echo_v3.v31_overview = Some(ov);
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31HygieneScan(res) => {
+                    self.panels.echo_v3.v31_busy = false;
+                    match res {
+                        Ok(scan) => {
+                            if scan.ok {
+                                self.panels.echo_v3.v31_scan_samples = scan.samples.clone();
+                                let hits = scan.findings.injection
+                                    + scan.findings.secondhand_transcript
+                                    + scan.findings.duplicate_mo;
+                                let msg = format!(
+                                    "脏库扫描完成：扫描 {} 行，检出疑似污染 {} 条",
+                                    scan.scanned_rows, hits
+                                );
+                                self.panels.echo_v3.v31_message = Some(msg.clone());
+                                self.panels.echo_v3.v31_error = None;
+                                self.show_toast(msg, true);
+                                self.panels.echo_v3.v31_loading = true;
+                                self.api.fetch_echo_v31_overview();
+                            } else {
+                                let err = scan.error.unwrap_or_else(|| "扫描脏库失败".to_string());
+                                self.panels.echo_v3.v31_error = Some(err.clone());
+                                self.show_toast(format!("脏库扫描失败：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e.clone());
+                            self.show_toast(format!("脏库扫描失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31HygienePurify(res) => {
+                    self.panels.echo_v3.v31_busy = false;
+                    match res {
+                        Ok(pur) => {
+                            if pur.ok {
+                                let msg = format!(
+                                    "可逆自净完成：新增隔离 {} 条，降权 {} 条（当前总隔离 {} 条）",
+                                    pur.quarantined_added, pur.demoted_count, pur.total_quarantined
+                                );
+                                self.panels.echo_v3.v31_message = Some(msg.clone());
+                                self.panels.echo_v3.v31_error = None;
+                                self.show_toast(msg, true);
+                                self.panels.echo_v3.v31_loading = true;
+                                self.api.fetch_echo_v31_overview();
+                            } else {
+                                let err = pur.error.unwrap_or_else(|| "可逆自净失败".to_string());
+                                self.panels.echo_v3.v31_error = Some(err.clone());
+                                self.show_toast(format!("可逆自净失败：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e.clone());
+                            self.show_toast(format!("可逆自净失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31HygieneRestore(res) => {
+                    self.panels.echo_v3.v31_busy = false;
+                    match res {
+                        Ok(rst) => {
+                            if rst.ok {
+                                self.panels.echo_v3.v31_scan_samples.clear();
+                                let msg = format!(
+                                    "已恢复隔离条目 {} 条（剩余隔离 {} 条）",
+                                    rst.restored_count, rst.total_quarantined
+                                );
+                                self.panels.echo_v3.v31_message = Some(msg.clone());
+                                self.panels.echo_v3.v31_error = None;
+                                self.show_toast(msg, true);
+                                self.panels.echo_v3.v31_loading = true;
+                                self.api.fetch_echo_v31_overview();
+                            } else {
+                                let err = rst.error.unwrap_or_else(|| "恢复隔离失败".to_string());
+                                self.panels.echo_v3.v31_error = Some(err.clone());
+                                self.show_toast(format!("恢复隔离失败：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e.clone());
+                            self.show_toast(format!("恢复隔离失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31SetCondition(res) => {
+                    self.panels.echo_v3.v31_busy = false;
+                    match res {
+                        Ok(cond) => {
+                            if cond.ok {
+                                let mo_id = cond.item.as_ref().map(|i| i.mo_id).unwrap_or(0);
+                                self.panels.echo_v3.v31_cond_mo_id.clear();
+                                self.panels.echo_v3.v31_cond_not_applicable.clear();
+                                self.panels.echo_v3.v31_cond_note.clear();
+                                let msg = format!("已为 moId #{mo_id} 挂载负路由条件");
+                                self.panels.echo_v3.v31_message = Some(msg.clone());
+                                self.panels.echo_v3.v31_error = None;
+                                self.show_toast(msg, true);
+                                self.panels.echo_v3.v31_loading = true;
+                                self.api.fetch_echo_v31_overview();
+                            } else {
+                                let err = cond.error.unwrap_or_else(|| "挂载负路由失败".to_string());
+                                self.panels.echo_v3.v31_error = Some(err.clone());
+                                self.show_toast(format!("挂载负路由失败：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e.clone());
+                            self.show_toast(format!("挂载负路由失败：{e}"), false);
+                        }
+                    }
+                }
+                ApiEvent::EchoV31ResolveBlindspot { topic, result } => {
+                    self.panels.echo_v3.v31_busy = false;
+                    match result {
+                        Ok(resp) => {
+                            if resp.ok && resp.is_resolved() {
+                                let msg = format!("已将盲区「{topic}」标记为已补齐");
+                                self.panels.echo_v3.v31_message = Some(msg.clone());
+                                self.panels.echo_v3.v31_error = None;
+                                self.show_toast(msg, true);
+                                self.panels.echo_v3.v31_loading = true;
+                                self.api.fetch_echo_v31_overview();
+                            } else {
+                                let err = resp.error.unwrap_or_else(|| "标记盲区失败".to_string());
+                                self.panels.echo_v3.v31_error = Some(err.clone());
+                                self.show_toast(format!("标记盲区失败：{err}"), false);
+                            }
+                        }
+                        Err(e) => {
+                            self.panels.echo_v3.v31_error = Some(e.clone());
+                            self.show_toast(format!("标记盲区失败：{e}"), false);
                         }
                     }
                 }
@@ -4267,8 +4661,10 @@ impl AgentSoulApp {
         let mut switch_theme_to: Option<ThemeId> = None;
         let mut open_theme_center = false;
         let mut toggle_floating = false;
+        let mut toggle_lite_mode: Option<bool> = None;
         let mut unlock_passthrough = false;
         let mut open_kernel_diag = false;
+        let lite_mode_on = self.low_power_lite_mode;
         let floating_open = self.floating_companion_open;
         let floating_passthrough = self.is_floating_passthrough();
 
@@ -4799,6 +5195,35 @@ impl AgentSoulApp {
                             .clicked()
                             {
                                 toggle_floating = true;
+                            }
+
+                            // 1b. 纯白极简低功耗模式一键开关
+                            if render_astral_micro_icon_btn(
+                                ui,
+                                IconKind::CeladonLeaf,
+                                if ultra_compact {
+                                    ""
+                                } else if lite_mode_on {
+                                    "极简开"
+                                } else {
+                                    "极简"
+                                },
+                                if lite_mode_on {
+                                    tp.semantic_ok
+                                } else {
+                                    tp.accent_secondary
+                                },
+                                lite_mode_on,
+                                self.elapsed,
+                            )
+                            .on_hover_text(if lite_mode_on {
+                                "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊）\n点击一键切回华丽活体主题"
+                            } else {
+                                "开启纯白极简低功耗模式：立即释放活体模型与壁纸显存，关闭模糊与动效（核显/轻薄本推荐）"
+                            })
+                            .clicked()
+                            {
+                                toggle_lite_mode = Some(!lite_mode_on);
                             }
 
                             // 1. 当前主题胶囊（主色圆点 + 主题短名；左键开主题中心，右键快切肤）
@@ -5393,6 +5818,40 @@ impl AgentSoulApp {
                                 toggle_floating = true;
                             }
 
+                            // 1b. 纯白极简低功耗模式一键开关
+                            let lite_label = if ultra_compact {
+                                ""
+                            } else if lite_mode_on {
+                                "极简省电"
+                            } else if compact {
+                                "极简"
+                            } else {
+                                "极简模式"
+                            };
+                            if action_pill_button(
+                                ui,
+                                Some(IconKind::CeladonLeaf),
+                                lite_label,
+                                if lite_mode_on {
+                                    tp.semantic_ok
+                                } else if self.hardware_rec.recommend_lite_mode {
+                                    tp.semantic_warn
+                                } else {
+                                    tp.accent_secondary
+                                },
+                                lite_mode_on,
+                                self.elapsed,
+                            )
+                            .on_hover_text(if lite_mode_on {
+                                "纯白极简低功耗模式已开启（已释放壁纸与活体模型显存）\n点击一键切回华丽活体主题"
+                            } else {
+                                "开启纯白极简低功耗模式：纯白高对比零模糊界面、禁载活体与大壁纸并立即释放显存（预计省 > 800 MB 显存）"
+                            })
+                            .clicked()
+                            {
+                                toggle_lite_mode = Some(!lite_mode_on);
+                            }
+
                             // 1. 当前主题胶囊（主色圆点 + 主题短名；左键开主题中心，右键快切肤）
                             let theme_center_active = self.tab == WorkspaceTab::Settings
                                 && self.settings.sub_tab == SettingsSubTab::ThemeCenter;
@@ -5432,6 +5891,9 @@ impl AgentSoulApp {
         if toggle_floating {
             self.toggle_floating_companion(ctx);
         }
+        if let Some(enable_lite) = toggle_lite_mode {
+            self.set_low_power_lite_mode(ctx, enable_lite, true);
+        }
     }
 
     /// 渲染底部七曜变形状态栏：
@@ -5453,7 +5915,9 @@ impl AgentSoulApp {
         let mut open_lingxi_clicked = false;
         let mut open_setup_wizard_clicked = false;
         let mut open_feedback_clicked = false;
+        let mut toggle_lite_mode_clicked: Option<bool> = None;
         let mut update_pill_clicked: Option<UpdatePillClick> = None;
+        let lite_mode_on = self.low_power_lite_mode;
         let global_hk = self.hotkey_service.is_registered();
 
         let bottom_fill = if is_obsidian || is_paper {
@@ -5628,6 +6092,29 @@ impl AgentSoulApp {
                     {
                         open_setup_wizard_clicked = true;
                     }
+                    render_micro_dot(ui);
+                    if render_bottom_link_pill(
+                        ui,
+                        IconKind::CeladonLeaf,
+                        if lite_mode_on { "极简省电: 开" } else { "极简低功耗" },
+                        if lite_mode_on {
+                            tp.semantic_ok
+                        } else if self.hardware_rec.recommend_lite_mode {
+                            tp.semantic_warn
+                        } else {
+                            tp.accent_secondary
+                        },
+                        self.elapsed,
+                    )
+                    .on_hover_text(if lite_mode_on {
+                        "纯白极简低功耗模式已开启（零活体/零壁纸/零模糊，已释放显存）\n点击一键切回华丽活体主题"
+                    } else {
+                        "一键开启纯白极简低功耗模式：释放 .microrig 与 2K/4K 壁纸显存、关闭粒子与模糊着色器（预计节省 > 800 MB 显存）"
+                    })
+                    .clicked()
+                    {
+                        toggle_lite_mode_clicked = Some(!lite_mode_on);
+                    }
 
                     let parallel_tools = self
                         .chat
@@ -5734,6 +6221,9 @@ impl AgentSoulApp {
         }
         if open_setup_wizard_clicked {
             self.open_setup_wizard();
+        }
+        if let Some(enable_lite) = toggle_lite_mode_clicked {
+            self.set_low_power_lite_mode(ctx, enable_lite, true);
         }
         if open_feedback_clicked {
             if !self.github_feedback.open {
@@ -8278,7 +8768,9 @@ impl eframe::App for AgentSoulApp {
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
         self.elapsed += dt;
         self.v22_tex_cache.begin_frame();
-        self.v22_tex_cache.poll_async_uploads(ctx);
+        if !self.low_power_lite_mode {
+            self.v22_tex_cache.poll_async_uploads(ctx);
+        }
         self.drain_api_events(ctx);
         if let Some((msg, ok)) = self.soulrig.poll(&mut self.live2d_state) {
             self.show_toast(msg, ok);
@@ -8435,6 +8927,7 @@ impl eframe::App for AgentSoulApp {
             };
             let interval_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
                 hidden_or_minimized: true,
+                low_power_lite_mode: self.low_power_lite_mode,
                 wallpaper_mounted: false,
                 floating_companion_open: self.floating_companion_open,
                 floating_active_60fps,
@@ -8489,21 +8982,23 @@ impl eframe::App for AgentSoulApp {
             self.apply_and_persist_theme(ctx, new_theme);
         }
 
-        // 2. 按需驱动 Live2D / SoulRig 流式口型能量与 AffectiveDirector（纯静态管理页跳过离屏骨骼/粒子步进）
+        // 2. 按需驱动 Live2D / SoulRig 流式口型能量与 AffectiveDirector（纯白极简低功耗模式与纯静态管理页完全跳过离屏骨骼/粒子步进）
         let speaking = self.chat.is_streaming_output();
         let voice_playing = self.soulrig.is_voice_playing();
-        let chat_rig_visible = self.tab == WorkspaceTab::Chat
+        let chat_rig_visible = !self.low_power_lite_mode
+            && self.tab == WorkspaceTab::Chat
             && self.chat.inspector.open
             && self.chat.inspector.active_tab
                 == workspace::right_inspector::InspectorTab::SoulRig
             && (self.soulrig.is_render_active() || self.stage_ctrl.active_actor().is_some());
-        let avatar_or_stage_active = self.tab == WorkspaceTab::Stage
-            || self.companion_mode
-            || self.floating_companion_open
-            || self.hero_morph.active
-            || chat_rig_visible
-            || speaking
-            || voice_playing;
+        let avatar_or_stage_active = !self.low_power_lite_mode
+            && (self.tab == WorkspaceTab::Stage
+                || self.companion_mode
+                || self.floating_companion_open
+                || self.hero_morph.active
+                || chat_rig_visible
+                || speaking
+                || voice_playing);
 
         if avatar_or_stage_active {
             self.chat.tick_speech_energy(dt);
@@ -8639,12 +9134,14 @@ impl eframe::App for AgentSoulApp {
                 .lock()
                 .ok()
                 .is_some_and(|st| st.last_active_60fps);
-        let active_rig_motion = floating_active_60fps
-            || voice_playing
-            || speaking
-            || self.stage_ctrl.needs_continuous_60fps();
+        let active_rig_motion = !self.low_power_lite_mode
+            && (floating_active_60fps
+                || voice_playing
+                || speaking
+                || self.stage_ctrl.needs_continuous_60fps());
         let repaint_ms = compute_idle_repaint_interval_ms(RepaintBudgetInput {
             hidden_or_minimized: false,
+            low_power_lite_mode: self.low_power_lite_mode,
             wallpaper_mounted: self.wallpaper_mount.is_some(),
             floating_companion_open: self.floating_companion_open,
             floating_active_60fps,
@@ -8714,13 +9211,22 @@ impl eframe::App for AgentSoulApp {
         let mut pending_stage_deck_action: Option<StageDeckAction> = None;
         let mut pending_theme_center_action: Option<ThemeCenterAction> = None;
         let mut pending_always_on_action: Option<AlwaysOnIntentAction> = None;
+        let mut pending_exit_lite_mode = false;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(tp.bg_void).inner_margin(inner_margin))
             .show(ctx, |ui| {
-                // 在主视口共享 GL 上下文中及时销毁已关闭悬浮桌宠释放出的 GPU 资源
+                // 在主视口共享 GL 上下文中及时销毁已关闭悬浮桌宠、已卸载 `.microrig` 活体与离屏模糊金字塔的 GPU 显存
                 self.floating_gl
                     .paint_drain_pending_destroy(ui.painter(), ui.max_rect());
+                if self.stage_ctrl.pending_cleanup_count() > 0 {
+                    self.stage_ctrl
+                        .flush_pending_gl_cleanups(ui.painter(), ui.max_rect());
+                }
+                if self.pending_gl_blur_purge {
+                    self.pending_gl_blur_purge = false;
+                    soul_gfx::purge_gl_blur_caches_on_next_frame(ui.painter(), ui.max_rect());
+                }
                 let panel_full_rect = ui.max_rect().expand2(vec2(
                     inner_margin.left as f32,
                     inner_margin.top as f32,
@@ -8729,7 +9235,10 @@ impl eframe::App for AgentSoulApp {
                 let screen_rect = ctx.screen_rect();
                 let cur_theme = active_theme();
                 let overrides = active_theme_overrides();
-                let (theme_bg_src, p3r_bg_visual) = if matches!(
+                let (theme_bg_src, p3r_bg_visual) = if self.low_power_lite_mode {
+                    // 纯白极简低功耗模式：物理禁止加载/绘制任何 2K/4K 背景壁纸与 P3R 壁纸
+                    (None, None)
+                } else if matches!(
                     cur_theme,
                     ThemeId::HorizonVoid | ThemeId::HorizonPorcelain
                 ) {
@@ -8799,8 +9308,8 @@ impl eframe::App for AgentSoulApp {
                 let use_bg_image = overrides.backdrop_mode == BackdropMode::Image && bg_opacity > 0.01;
                 let effective_bg_src = if use_bg_image { theme_bg_src } else { None };
 
-                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（240ms 换肤过渡期防抖不重算，收敛帧刷新一次）
-                if tp.glass_refraction > 0.02 && !self.theme_xfade.active {
+                // L1 脏区缓存 Dual-Kawase 舞台背景预模糊（低功耗模式物理跳过；240ms 换肤过渡期防抖不重算，收敛帧刷新一次）
+                if !self.low_power_lite_mode && tp.glass_refraction > 0.02 && !self.theme_xfade.active {
                     let veil = palette::with_alpha(tp.bg_void, if tp.is_light { 44 } else { 56 });
                     let blur_radius = overrides
                         .glass_blur_px
@@ -8885,9 +9394,12 @@ impl eframe::App for AgentSoulApp {
                     return;
                 }
 
-                // 非纯灵境舞台页全站铺设主题差异化柔化 2K 背景层（尊重 5 轴 BackdropMode / backdrop_opacity）
+                // 非纯灵境舞台页全站铺设主题差异化柔化 2K 背景层（低功耗模式直接单矩形纯白填充，零壁纸零噪点零着色器）
                 if !(self.tab == WorkspaceTab::Stage && self.stage_sub_tab == StageSubTab::Live2D) {
                     let bg_painter = ui.painter().with_clip_rect(panel_full_rect);
+                    if self.low_power_lite_mode {
+                        bg_painter.rect_filled(panel_full_rect, CornerRadius::ZERO, tp.surface_0);
+                    } else {
                     let micro_tex_id = self
                         .v22_tex_cache
                         .load_theme_micro_texture(ctx, &self.v22_assets, cur_theme);
@@ -9156,6 +9668,7 @@ impl eframe::App for AgentSoulApp {
                             }
                         }
                     }
+                    }
                 }
 
                 // 方向性 SNAPPY_TAB 轻盈入场（干掉旧 160ms 全屏纯色黑幕！Full: ±18px + 淡入；Reduced: 仅 90ms 淡入；Off: 0ms 瞬切）
@@ -9235,9 +9748,83 @@ impl eframe::App for AgentSoulApp {
                         );
                     }
                     WorkspaceTab::Stage => {
+                        if self.low_power_lite_mode {
+                            // 纯白极简低功耗模式：物理禁止加载 .microrig 活体与 2K 壁纸，呈现清爽极简状态总览卡片
+                            Frame::NONE
+                                .fill(tp.surface_0)
+                                .inner_margin(Margin::same(28))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(36.0);
+                                        Frame::NONE
+                                            .fill(tp.surface_1)
+                                            .stroke(Stroke::new(1.0_f32, tp.border_glass))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::symmetric(28, 24))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(560.0);
+                                                ui.label(
+                                                    RichText::new("纯白极简低功耗模式已开启")
+                                                        .font(FontId::new(
+                                                            theme::scaled_px(theme::type_scale::TITLE),
+                                                            theme::bold_family_for(ctx),
+                                                        ))
+                                                        .color(tp.text_primary),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "已物理禁用 .microrig 活体模型、2K/4K 大背景壁纸、GLSL 模糊着色器与粒子动效，并释放全部舞台显存，确保核显/轻薄本长时间流畅省电运行。",
+                                                    )
+                                                    .size(theme::scaled_px(theme::type_scale::BODY))
+                                                    .color(tp.text_secondary),
+                                                );
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "本机硬件：{}  |  Core 状态：{}  |  会话数：{}",
+                                                        self.local_hardware.summary_zh(),
+                                                        if self.online { "在线" } else { "离线" },
+                                                        self.chat.sessions.len()
+                                                    ))
+                                                    .size(theme::scaled_px(theme::type_scale::CAPTION))
+                                                    .color(tp.text_muted),
+                                                );
+                                                ui.add_space(16.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                                    if action_pill_button(
+                                                        ui,
+                                                        Some(IconKind::Sparkles),
+                                                        "一键切回华丽活体舞台",
+                                                        tp.accent_primary,
+                                                        true,
+                                                        self.elapsed,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        pending_exit_lite_mode = true;
+                                                    }
+                                                    if action_pill_button(
+                                                        ui,
+                                                        Some(IconKind::Butterfly),
+                                                        "前往对话工作台",
+                                                        tp.accent_secondary,
+                                                        false,
+                                                        self.elapsed,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.switch_to_tab(WorkspaceTab::Chat);
+                                                    }
+                                                });
+                                            });
+                                    });
+                                });
+                        } else {
                         let stage_rect = ui.available_rect_before_wrap();
                         stage_bounds = Some(stage_rect);
-                        self.live2d_bank.ensure_loaded(ctx);
+                        self.ensure_stage_assets_loaded(ctx);
 
                         // v2.5 彻底退役星系双舞台，灵境唯一主舞台直接承接全部高价值遥测
                         stage_evaluated_this_frame = true;
@@ -9370,9 +9957,17 @@ impl eframe::App for AgentSoulApp {
                         if deck_act.is_some() {
                             pending_stage_deck_action = deck_act;
                         }
+                        }
                     }
                     WorkspaceTab::Chat => {
-                        self.live2d_bank.ensure_loaded(ctx);
+                        // 懒加载优化：仅当非低功耗模式且右翼 SoulRig 舞台实际可见时才按需解码活体与背景纹理
+                        let need_chat_stage = !self.low_power_lite_mode
+                            && self.chat.inspector.open
+                            && self.chat.inspector.active_tab
+                                == workspace::right_inspector::InspectorTab::SoulRig;
+                        if need_chat_stage {
+                            self.ensure_stage_assets_loaded(ctx);
+                        }
                         self.live2d_state.elapsed = self.elapsed;
                         if self.chat.companion_pip_expanded {
                             stage_evaluated_this_frame = true;
@@ -9587,6 +10182,9 @@ impl eframe::App for AgentSoulApp {
         }
 
         // 每帧消费原生主题中心产出的实时试穿 / 持久化保存 / Esc 还原 / 前往灵境舞台动作
+        if pending_exit_lite_mode {
+            self.set_low_power_lite_mode(ctx, false, true);
+        }
         if let Some(tc_action) = pending_theme_center_action {
             self.handle_theme_center_action(ctx, tc_action);
         }
@@ -10680,12 +11278,17 @@ impl AgentSoulApp {
     }
 }
 
-/// 按当前七曜主题将对应的 `.microrig` / `.avloop` 或零白边高定舞台主立绘装载进 `StageController`。
+/// 按当前主题将对应的 `.microrig` / `.avloop` 或零白边高定舞台主立绘装载进 `StageController`。
+/// 纯白极简低功耗模式下物理禁止加载并立即卸载当前演员释放显存。
 fn sync_stage_controller_for_theme(
     stage_ctrl: &mut stage::StageController,
     locator: &ui_assets::V22AssetLocator,
     theme: ThemeId,
 ) {
+    if theme::is_low_power_lite_mode() {
+        stage_ctrl.clear_actor();
+        return;
+    }
     let slug = theme.as_str();
     let roots = locator.collect_stage_roots_for_theme(theme);
     // 1. 优先尝试主题专属 `.microrig` 分层微动、`.avloop` 透明循环视频或 `.soulrig` 多层骨骼活体
@@ -11433,6 +12036,107 @@ mod v25_modal_guard_tests {
         assert!(format_tray_tooltip(true, Some(9), false, Some("2.6.0")).contains("发现新版本 v2.6.0"));
         assert!(format_tray_tooltip(false, None, false, None).contains("连接中"));
     }
+
+    #[test]
+    fn test_v31_low_power_lite_mode_skips_textures_microrig_shaders_and_idle_repaints() {
+        // 1. 构造一张合法 2x2 PNG 用于测试纹理缓存上传与释放
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 120, 180, 255]));
+            let mut cur = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut bank = Live2DTextureBank::new(None);
+        let mut lru = ui_assets::TextureLruCache::new();
+        let mut stage_ctrl = stage::StageController::new(false);
+        let locator = ui_assets::V22AssetLocator::discover(None);
+
+        // 先在常规模式下注入纹理与演员，验证常规态缓存非空
+        theme::with_test_low_power_lite_mode(false, || {
+            bank.ingest_http_texture(&ctx, "open", &png_bytes);
+            assert!(bank.cached_texture_count() >= 1);
+            let h = ctx.load_texture(
+                "test_wp",
+                egui::ColorImage::new([4, 4], egui::Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            lru.insert("test_wp".to_string(), h);
+            assert!(!lru.is_empty());
+            stage_ctrl
+                .load_single_portrait_png("test-actor", &png_bytes)
+                .unwrap();
+            assert!(stage_ctrl.active_actor().is_some());
+        });
+
+        // 切入纯白极简低功耗模式：释放旧缓存 + 物理禁载新纹理/.microrig + 跳过 GLSL 回调
+        theme::with_test_low_power_lite_mode(true, || {
+            assert_eq!(theme::active_motion_mode(), theme::MotionMode::Off);
+
+            // 立即释放旧缓存
+            bank.release_all_textures();
+            lru.clear();
+            assert_eq!(bank.cached_texture_count(), 0);
+            assert!(lru.is_empty());
+
+            // 物理跳过新纹理上传与 .microrig / 立绘装载
+            bank.ingest_http_texture(&ctx, "open", &png_bytes);
+            bank.ensure_loaded(&ctx);
+            assert_eq!(bank.cached_texture_count(), 0);
+
+            sync_stage_controller_for_theme(&mut stage_ctrl, &locator, ThemeId::AbyssalBiolume);
+            assert!(stage_ctrl.active_actor().is_none());
+
+            assert!(lru
+                .load_theme_backdrop(&ctx, &locator, ThemeId::AbyssalBiolume)
+                .is_none());
+            assert!(lru
+                .load_theme_stage_mascot(&ctx, &locator, ThemeId::AbyssalBiolume)
+                .is_none());
+
+            // GLSL SDF 表面在低功耗下必须走原生纯色矩形而非 Shape::Callback
+            let tp = theme::minimal_white_lite_palette();
+            let style = soul_gfx::SdfSurfaceStyle::from_theme(&tp, None, None, None, None, true, None);
+            let shapes = soul_gfx::build_sdf_surface_shapes(
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 120.0)),
+                &style,
+            );
+            assert!(!shapes.is_empty());
+            assert!(shapes.iter().all(|s| !matches!(s, Shape::Callback(_))));
+        });
+
+        // 2. 空闲重绘预算：低功耗模式下彻底消灭 60fps/30fps 空转
+        // 最小化/托盘隐藏 -> None（纯事件驱动，0 CPU 空转）
+        assert_eq!(
+            compute_idle_repaint_interval_ms(RepaintBudgetInput {
+                hidden_or_minimized: true,
+                low_power_lite_mode: true,
+                online: true,
+                ..Default::default()
+            }),
+            None
+        );
+        // 即使处于 Stage 页且 active_rig_motion / springs_or_morph_active 为 true -> 仍 >= 1000ms
+        let lite_stage = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: true,
+            low_power_lite_mode: true,
+            is_stage_tab: true,
+            active_rig_motion: true,
+            springs_or_morph_active: true,
+            online: true,
+            ..Default::default()
+        });
+        assert!(lite_stage.is_some_and(|ms| ms >= 1000));
+
+        // 失焦空闲 -> >= 2000ms
+        let lite_unfocused = compute_idle_repaint_interval_ms(RepaintBudgetInput {
+            focused: false,
+            low_power_lite_mode: true,
+            online: true,
+            ..Default::default()
+        });
+        assert!(lite_unfocused.is_some_and(|ms| ms >= 2000));
+    }
 }
 
 /// 动态托盘悬停 Tooltip 格式化（纯简体中文、零 Emoji/豆腐块）。
@@ -11461,10 +12165,11 @@ fn format_tray_tooltip(
     }
 }
 
-/// 分级动态帧率门控输入快照（纯数据，便于跨 4 大工况单元测试锁定节能回归）。
+/// 分级动态帧率门控输入快照（纯数据，便于跨工况单元测试锁定节能回归）。
 #[derive(Debug, Clone, Copy, Default)]
 struct RepaintBudgetInput {
     hidden_or_minimized: bool,
+    low_power_lite_mode: bool,
     wallpaper_mounted: bool,
     floating_companion_open: bool,
     floating_active_60fps: bool,
@@ -11482,8 +12187,29 @@ struct RepaintBudgetInput {
     toast_active: bool,
 }
 
-/// 计算主循环推荐重绘间隔（毫秒）：`Some(0)` 表示立即 60fps 重绘，高数值表示低功耗节能档。
+/// 计算主循环推荐重绘间隔（毫秒）：`Some(0)` 表示立即 60fps 重绘，`None` 表示完全事件驱动零空转，高数值表示低功耗节能档。
 fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
+    // 0. 纯白极简低功耗模式：彻底消灭空闲高频 60fps/30fps 重绘！
+    //    最小化/隐藏托盘时完全事件驱动（返回 None），前台空闲仅保留 >= 2000ms 极低频心跳。
+    if i.low_power_lite_mode {
+        if i.hidden_or_minimized {
+            if !i.online || i.update_downloading {
+                return Some(2500);
+            }
+            return None;
+        }
+        if i.speaking || i.voice_playing {
+            return Some(120);
+        }
+        if !i.online || i.update_downloading {
+            return Some(1000);
+        }
+        if i.toast_active || i.auto_check_pending {
+            return Some(1500);
+        }
+        return Some(if i.focused { 2000 } else { 3000 });
+    }
+
     if i.hidden_or_minimized {
         if i.floating_companion_open {
             if i.floating_active_60fps {
@@ -11495,10 +12221,10 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
                 66
             });
         }
-        return Some(1500);
+        return Some(5000);
     }
 
-    if i.springs_or_morph_active {
+    if i.springs_or_morph_active && i.motion_mode != theme::MotionMode::Off {
         return Some(0);
     }
 
@@ -11512,19 +12238,26 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
     }
 
     let rig_surface = i.is_stage_tab || i.chat_rig_visible;
-    if i.floating_active_60fps {
+    if i.floating_active_60fps && i.motion_mode != theme::MotionMode::Off {
         return Some(16);
     }
 
     if i.focused {
         if rig_surface {
+            if i.motion_mode == theme::MotionMode::Off {
+                return Some(if i.speaking || i.voice_playing {
+                    120
+                } else {
+                    1500
+                });
+            }
             if i.active_rig_motion {
                 return Some(16);
             }
             return match i.motion_mode {
                 theme::MotionMode::Full => Some(33),
                 theme::MotionMode::Reduced => Some(120),
-                theme::MotionMode::Off => Some(1000),
+                theme::MotionMode::Off => Some(1500),
             };
         }
         if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
@@ -11539,12 +12272,12 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
         if i.auto_check_pending || i.toast_active {
             return Some(1000);
         }
-        return Some(1000);
+        return Some(1500);
     }
 
     // 窗口失焦降频节电档
     if i.speaking || i.voice_playing {
-        return Some(66);
+        return Some(80);
     }
     if i.floating_companion_open && i.motion_mode != theme::MotionMode::Off {
         return Some(80);
@@ -11553,7 +12286,7 @@ fn compute_idle_repaint_interval_ms(i: RepaintBudgetInput) -> Option<u64> {
         return Some(240);
     }
     if !i.online || i.update_downloading {
-        return Some(600);
+        return Some(800);
     }
-    Some(1000)
+    Some(2000)
 }

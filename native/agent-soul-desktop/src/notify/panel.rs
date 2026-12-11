@@ -2314,7 +2314,14 @@ pub(crate) fn render_toasts_with(ctx: &egui::Context, svc: Option<&NotifyService
                 ui.add_space(8.0);
             }
         });
-    ctx.request_repaint_after(Duration::from_millis(40));
+    let toast_repaint_ms = if crate::theme::is_low_power_lite_mode()
+        || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off
+    {
+        250
+    } else {
+        40
+    };
+    ctx.request_repaint_after(Duration::from_millis(toast_repaint_ms));
 }
 
 fn paint_toast_card(ui: &mut Ui, t: &NotifyToast, width: f32, progress: f32, anim_time: f32) {

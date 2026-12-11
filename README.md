@@ -143,6 +143,11 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 3.1.0 ECHO v3.1 脏库可逆自净与元认知盲区地图、AuraBot 纯 Rust 全灭虫与 Harness 原生会话体验升级（2026-12-11）
+
+- **ECHO v3.1 记忆卫生与元认知三大新能力**：落地历史脏库三分类可逆自净（注入面 `injection` / 二手群聊转录 `secondhand_transcript` / 重复《墨》`duplicate_mo`，原话永不删除、隔离随时一键可逆恢复）、条件级负路由（`notApplicableWhen` / `applicableWhen` 细粒度上下文拦截）与元认知盲区地图（`self_check` 自动统计弃权高频主题并支持标记已补齐），Desktop Rust 与 Web 双端「ECHO 神经观测台」同步上线可视化与一键治理面板。
+- **AuraBot 纯 Rust 全灭虫与 Harness 原生会话栏**：完成 AuraBot Rust 侧全链路缺陷清零，原生桌面端对话工作台新增 Harness 原生会话栏与自动会话标题生成，并合入社区协作与工程修复 PR #53–#57。
+
 ### 3.0.1 Darwin-ECHO 离线进化自包含评测器热修（2026-12-11）
 
 - **彻底修复点击「离线 6 代进化」报错 `runEvolutionCycle requires evaluateGenomeFn`**：新增 100% 纯 `src/db/` 自包含双源评测器 `src/memory/darwin-evaluator.mjs`（仓库环境自动跑 80 题 Golden Benchmark，便携生产端自动启用内置 5 类精选语料，零 `tools/` 依赖、零外网、零残留），接入 `src/memory/echo-kernel.mjs` 实测 `POST /api/echo/darwin/evolve` 返回 `200 OK` 并正常晋升进化基因。

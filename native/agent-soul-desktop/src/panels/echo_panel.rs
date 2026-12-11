@@ -105,7 +105,9 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                     }
                     EchoSubTab::Observatory => {
                         state.echo_v3.loading = true;
+                        state.echo_v3.v31_loading = true;
                         api.fetch_echo_v3_observatory();
+                        api.fetch_echo_v31_overview();
                     }
                     EchoSubTab::Diary => {
                         state.diary_loading = true;
@@ -165,7 +167,9 @@ pub fn render_echo_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsState, ela
                     EchoSubTab::Observatory => {
                         state.echo_v3.loaded = true;
                         state.echo_v3.loading = true;
+                        state.echo_v3.v31_loading = true;
                         api.fetch_echo_v3_observatory();
+                        api.fetch_echo_v31_overview();
                     }
                     EchoSubTab::Diary => {
                         api.fetch_diary_list();

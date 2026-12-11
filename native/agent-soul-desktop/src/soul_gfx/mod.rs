@@ -28,6 +28,7 @@ pub use aesthetics::{
 pub use blur_cache::{
     L1BlurKey, bump_modal_rack_focus_epoch, ensure_l1_stage_backdrop_blur,
     paint_rack_focus_backdrop, paint_rack_focus_backdrop_alpha,
+    purge_gl_blur_caches_on_next_frame,
 };
 pub use stencil::with_sdf_clipped_surface;
 
@@ -368,6 +369,28 @@ pub(crate) fn shadow_pad_points(style: &SdfSurfaceStyle) -> f32 {
 pub fn build_sdf_surface_shapes(rect: Rect, style: &SdfSurfaceStyle) -> Vec<Shape> {
     if rect.width() < 2.0 || rect.height() < 2.0 {
         return Vec::new();
+    }
+
+    // 纯白极简低功耗模式：物理跳过 GLSL 着色器与重影阴影，采用最轻 2 图元原生填充 + 细描边
+    if crate::theme::is_low_power_lite_mode() {
+        let radius = match style.shape {
+            ClipShape::RoundedRect { radius } => radius.clamp(0.0, 14.0).round() as u8,
+            ClipShape::Chamfer45 { .. } => 4,
+            ClipShape::Hexagon { .. } => 6,
+        };
+        let cr = egui::CornerRadius::same(radius);
+        let fill = Color32::from_rgb(style.fill_top.r(), style.fill_top.g(), style.fill_top.b());
+        let mut shapes = Vec::with_capacity(2);
+        shapes.push(Shape::rect_filled(rect, cr, fill));
+        if style.border_width > 0.05 && style.border_color.a() > 2 {
+            shapes.push(Shape::rect_stroke(
+                rect,
+                cr,
+                egui::Stroke::new(style.border_width.min(1.5), style.border_color),
+                egui::StrokeKind::Inside,
+            ));
+        }
+        return shapes;
     }
 
     if !is_gl_ready() {
