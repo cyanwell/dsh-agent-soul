@@ -1601,9 +1601,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
 
     if (state.group === 'model') {
+      const visionLabels = {
+        auto: 'auto · 自动检测（仅预设纯文本模型跳过看图，其余直传）',
+        on: 'on · 强制开启（QQ 图片与表情包直接传给当前对话模型）',
+        off: 'off · 关闭看图（纯文本模式，不下载也不传图片）',
+      };
       return `
         <div class="as-card">
-          <div class="as-card-header"><h3 class="as-card-title">主对话与独立识图模型</h3></div>
+          <div class="as-card-header"><h3 class="as-card-title">主对话模型与多模态识图（QQ 图片与表情包直接传给当前对话模型）</h3></div>
           <div class="ab-form-grid">
             <div class="as-field">
               <label class="as-label">主对话供应商 (model.provider)</label>
@@ -1620,14 +1625,10 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
               </select>
             </div>
             <div class="as-field">
-              <label class="as-label">识图模式 (model.vision)</label>
+              <label class="as-label">多模态识图模式 (model.vision，图片直接传给当前对话模型)</label>
               <select class="as-select" data-bind="model.vision">
-                ${['auto', 'on', 'off'].map((v) => `<option value="${v}"${d.model.vision === v ? ' selected' : ''}>${v}</option>`).join('')}
+                ${['auto', 'on', 'off'].map((v) => `<option value="${v}"${d.model.vision === v ? ' selected' : ''}>${escapeHtml(visionLabels[v] || v)}</option>`).join('')}
               </select>
-            </div>
-            <div class="as-field">
-              <label class="as-label">独立识图模型 (visionModel.model)</label>
-              <input class="as-input as-mono" data-bind="visionModel.model" value="${escapeHtml(d.visionModel.model)}" placeholder="可选独立 VLM">
             </div>
             <div class="as-field">
               <label class="as-label">压缩水位阈值 (0.4-0.95)</label>

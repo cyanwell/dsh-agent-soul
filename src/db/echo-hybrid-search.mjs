@@ -10,7 +10,7 @@
 
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
-import { searchWindowVectors } from './echo-window-search.mjs';
+import { searchWindowVectors, searchWindowVectorsAsync } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
 import { classifyEchoText } from './echo-injection-guard.mjs';
@@ -36,6 +36,25 @@ import {
 
 export const RRF_K = 60;
 export const DEFAULT_SUPERSEDED_PENALTY = 0.25;
+export const DEFAULT_HOPFIELD_BETA = 16.0;
+export const DEFAULT_HOPFIELD_LAMBDA = 0.30;
+export const DEFAULT_HOPFIELD_WEIGHT = 0.14;
+export const DEFAULT_HOPFIELD_MIN_SEED_SCORE = 0.55;
+export const DEFAULT_HOPFIELD_SEED_COUNT = 4;
+export const DEFAULT_HOPFIELD_SCAN_LIMIT = 16;
+export const DEFAULT_HOPFIELD_MAX_KEEP = 8;
+
+/**
+ * 读取独立第 5 路 Hopfield 实时多跳实验开关（默认 false）。
+ * 显式传 `opts.enableHopfield === false` 强制关闭；
+ * 否则支持 `opts.enableHopfield === true` 或环境变量 `AGENT_SOUL_ECHO_HOPFIELD=on|1|true`。
+ */
+export function isHopfieldEnabled(opts = {}) {
+  if (opts && opts.enableHopfield === false) return false;
+  if (opts && opts.enableHopfield === true) return true;
+  const raw = String(process.env.AGENT_SOUL_ECHO_HOPFIELD || '').trim().toLowerCase();
+  return raw === 'on' || raw === '1' || raw === 'true';
+}
 
 let defaultEchoGenome = null;
 export function setDefaultEchoGenome(genome) {
@@ -1150,6 +1169,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   const vecFetchLimit = vecLimit;
   let rawHits = null;
   let resolvedSourceId = opts.echoSourceId || null;
+  let hopfieldContext = null;
 
   try {
     if (typeof opts.vectorSearchFn === 'function') {
@@ -1240,12 +1260,14 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
 
       for (const srcId of plan.activeSources) {
         try {
-          const res = searchWindowVectors(db, qVec, {
+          const res = await searchWindowVectorsAsync(db, qVec, {
             modelKey,
             echoSourceId: srcId,
             limit: vecFetchLimit,
             vectorDb: opts.vectorDb || null,
             preferMetaOnly: opts.preferMetaOnly === true,
+            kernelEndpoint: opts.kernelEndpoint || null,
+            disableTernary: opts.disableTernary === true,
           });
           coveredSources.push(srcId);
           const rows = Array.isArray(res && res.results) ? res.results : [];
@@ -1285,6 +1307,12 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       status.available = true;
       status.coveredSources = coveredSources;
       status.skippedEmptySources = skippedEmptySources;
+      hopfieldContext = {
+        qVec,
+        modelKey,
+        coveredSources,
+        dimension: plan.dimension || qVec.length,
+      };
     } else {
       status.degraded = true;
       status.reason = 'no_vector_provider';
@@ -1414,7 +1442,486 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   out.sort((a, b) => b.vectorScore - a.vectorScore);
   const cappedOut = out.slice(0, vecLimit);
   status.count = cappedOut.length;
-  return { items: cappedOut, status };
+  return { items: cappedOut, status, hopfieldContext };
+}
+
+// ── 路 5（灰度实验）：Modern Hopfield 一步实时多跳通道 + 4 条 CRAG 零污染铁律 ───
+function decodeFloat32Blob(blob, expectedDim) {
+  if (!blob || !Number.isInteger(expectedDim) || expectedDim <= 0) return null;
+  const bytes = blob instanceof Uint8Array
+    ? blob
+    : (ArrayBuffer.isView(blob) ? new Uint8Array(blob.buffer, blob.byteOffset, blob.byteLength) : null);
+  if (!bytes || bytes.byteLength < expectedDim * 4) return null;
+  const out = new Float32Array(expectedDim);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, expectedDim * 4);
+  for (let i = 0; i < expectedDim; i += 1) {
+    const v = dv.getFloat32(i * 4, true);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  return out;
+}
+
+function l2NormalizeCopy(vec) {
+  if (!vec || !Number.isFinite(Number(vec.length)) || vec.length <= 0) return null;
+  const n = vec.length;
+  const out = new Float32Array(n);
+  let sq = 0;
+  for (let i = 0; i < n; i += 1) {
+    const v = Number(vec[i]);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+    sq += v * v;
+  }
+  if (sq <= 1e-12) return null;
+  const inv = 1 / Math.sqrt(sq);
+  for (let i = 0; i < n; i += 1) out[i] *= inv;
+  return out;
+}
+
+function dotProductF32(a, b) {
+  const n = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += a[i] * b[i];
+  return sum;
+}
+
+/**
+ * Modern Hopfield 一步查询扩展（纯函数）：
+ *   w_s = softmax(beta * cos(q, v_s))
+ *   q_hop = norm((1 - lambda) * q + lambda * sum_s(w_s * v_s))
+ */
+export function computeHopfieldExpandedQuery(queryVector, seedVectors, options = {}) {
+  const qUnit = l2NormalizeCopy(queryVector);
+  if (!qUnit || !Array.isArray(seedVectors) || seedVectors.length === 0) return null;
+  const dim = qUnit.length;
+  const beta = Number.isFinite(Number(options.beta)) ? Number(options.beta) : DEFAULT_HOPFIELD_BETA;
+  const rawLambda = Number.isFinite(Number(options.lambda)) ? Number(options.lambda) : DEFAULT_HOPFIELD_LAMBDA;
+  const lambda = Math.max(0, Math.min(1, rawLambda));
+
+  const normSeeds = [];
+  const cosines = [];
+  for (const rawSeed of seedVectors) {
+    if (!rawSeed || rawSeed.length !== dim) continue;
+    const unitSeed = l2NormalizeCopy(rawSeed);
+    if (!unitSeed) continue;
+    normSeeds.push(unitSeed);
+    cosines.push(dotProductF32(qUnit, unitSeed));
+  }
+  if (normSeeds.length === 0) return null;
+
+  let maxLogit = -Infinity;
+  const logits = cosines.map((c) => {
+    const lg = beta * c;
+    if (lg > maxLogit) maxLogit = lg;
+    return lg;
+  });
+  let sumExp = 0;
+  const exps = logits.map((lg) => {
+    const e = Math.exp(lg - maxLogit);
+    sumExp += e;
+    return e;
+  });
+  const weights = sumExp > 0 ? exps.map((e) => e / sumExp) : exps.map(() => 1 / exps.length);
+
+  const combined = new Float32Array(dim);
+  const keepWeight = 1 - lambda;
+  for (let i = 0; i < dim; i += 1) {
+    combined[i] = keepWeight * qUnit[i];
+  }
+  for (let s = 0; s < normSeeds.length; s += 1) {
+    const w = lambda * weights[s];
+    const sv = normSeeds[s];
+    for (let i = 0; i < dim; i += 1) {
+      combined[i] += w * sv[i];
+    }
+  }
+  const qHop = l2NormalizeCopy(combined);
+  if (!qHop) return null;
+  return { qUnit, qHop, weights, seedCosines: cosines };
+}
+
+function loadExactWindowVectors(metaDb, extVecDb, modelKey, expectedDim, targets) {
+  const out = new Map();
+  if (!modelKey || !Array.isArray(targets) || targets.length === 0) return out;
+  const probeDbs = [];
+  if (extVecDb && tableExists(extVecDb, 'echo_word_windows')) probeDbs.push(extVecDb);
+  if (metaDb && metaDb !== extVecDb && tableExists(metaDb, 'echo_word_windows')) probeDbs.push(metaDb);
+  if (probeDbs.length === 0) return out;
+
+  const stmts = probeDbs.map((pdb) => ({
+    exact: pdb.prepare(
+      'SELECT vector_dimension, vector_blob FROM echo_word_windows WHERE echo_source_id = ? AND word_ord = ? AND window_ord = ? AND model_key = ?',
+    ),
+    firstWin: pdb.prepare(
+      'SELECT vector_dimension, vector_blob FROM echo_word_windows WHERE echo_source_id = ? AND word_ord = ? AND model_key = ? ORDER BY window_ord ASC LIMIT 1',
+    ),
+  }));
+
+  for (const t of targets) {
+    if (!t || !t.echoSourceId || !Number.isInteger(t.wordOrd) || t.wordOrd < 0) continue;
+    const winOrd = Number.isInteger(t.windowOrd) && t.windowOrd >= 0 ? t.windowOrd : null;
+    const mapKey = `${t.echoSourceId}\u0000${t.wordOrd}\u0000${winOrd !== null ? winOrd : '*'}`;
+    if (out.has(mapKey)) continue;
+    for (const st of stmts) {
+      let row = null;
+      try {
+        row = winOrd !== null
+          ? st.exact.get(t.echoSourceId, t.wordOrd, winOrd, modelKey)
+          : st.firstWin.get(t.echoSourceId, t.wordOrd, modelKey);
+      } catch {
+        row = null;
+      }
+      if (!row || !row.vector_blob) continue;
+      const rowDim = Number(row.vector_dimension) || expectedDim;
+      if (rowDim !== expectedDim) continue;
+      const decoded = decodeFloat32Blob(row.vector_blob, expectedDim);
+      const unit = decoded ? l2NormalizeCopy(decoded) : null;
+      if (unit) {
+        out.set(mapKey, unit);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, ftsRes, ledgerRes, opts, viewerCtx, hygieneCtx) {
+  const t0 = Date.now();
+  const beta = Number.isFinite(Number(opts.hopfieldBeta)) ? Number(opts.hopfieldBeta) : DEFAULT_HOPFIELD_BETA;
+  const lambda = Number.isFinite(Number(opts.hopfieldLambda)) ? Number(opts.hopfieldLambda) : DEFAULT_HOPFIELD_LAMBDA;
+  const minSeedScore = Number.isFinite(Number(opts.hopfieldMinSeedScore))
+    ? Number(opts.hopfieldMinSeedScore)
+    : DEFAULT_HOPFIELD_MIN_SEED_SCORE;
+  const seedLimit = Math.max(3, Math.min(5, Number.isFinite(Number(opts.hopfieldSeedCount))
+    ? Math.trunc(Number(opts.hopfieldSeedCount))
+    : DEFAULT_HOPFIELD_SEED_COUNT));
+  const scanLimit = Math.max(8, Math.min(32, Number.isFinite(Number(opts.hopfieldScanLimit))
+    ? Math.trunc(Number(opts.hopfieldScanLimit))
+    : DEFAULT_HOPFIELD_SCAN_LIMIT));
+  const maxKeep = Math.max(1, Math.min(12, Number.isFinite(Number(opts.hopfieldMaxKeep))
+    ? Math.trunc(Number(opts.hopfieldMaxKeep))
+    : DEFAULT_HOPFIELD_MAX_KEEP));
+
+  const status = {
+    enabled: false,
+    available: false,
+    triggered: false,
+    degraded: false,
+    count: 0,
+    seedCount: 0,
+    seedTop1Score: null,
+    scanned: 0,
+    rawKept: 0,
+    beta,
+    lambda,
+    reason: null,
+    ms: 0,
+  };
+
+  // 0. 灰度开关门控（默认 false）
+  if (!isHopfieldEnabled(opts)) {
+    status.reason = 'disabled';
+    return { items: [], status };
+  }
+  status.enabled = true;
+
+  // 1. 强符号查询严格禁开 + 仅允许 semantic 或显式多跳关系词触发
+  if (intent.intent === 'exact_symbol' || intent.hasExactSymbols) {
+    status.reason = 'exact_symbol_blocked';
+    return { items: [], status };
+  }
+  const hasMultiHopCue = MULTIHOP_REL_RE.test(query);
+  if (intent.intent !== 'semantic' && !hasMultiHopCue) {
+    status.reason = 'intent_not_eligible';
+    return { items: [], status };
+  }
+
+  // 检查 1-hop 窗口向量上下文可用性
+  const hCtx = vecRes && vecRes.hopfieldContext ? vecRes.hopfieldContext : null;
+  const vecItems = Array.isArray(vecRes && vecRes.items) ? vecRes.items : [];
+  if (
+    !vecRes?.status?.available
+    || !hCtx
+    || !hCtx.qVec
+    || !hCtx.modelKey
+    || !Array.isArray(hCtx.coveredSources)
+    || hCtx.coveredSources.length === 0
+    || vecItems.length === 0
+  ) {
+    status.reason = 'one_hop_vector_unavailable';
+    return { items: [], status };
+  }
+
+  const seedTop1 = vecItems[0];
+  const top1VecScore = Number(seedTop1 && seedTop1.vectorScore);
+  status.seedTop1Score = Number.isFinite(top1VecScore) ? Number(top1VecScore.toFixed(6)) : null;
+
+  // 2. 1-hop 尚未高覆盖直接满足门控：top1WeightedLex < 0.45 && top1VecScore < 0.72
+  const top1FtsLex = ftsRes?.items?.[0]?.overlap?.weightedLexicalCoverage ?? ftsRes?.items?.[0]?.overlap?.lexicalCoverage ?? 0;
+  const top1VecLex = seedTop1?.overlap?.weightedLexicalCoverage ?? seedTop1?.overlap?.lexicalCoverage ?? 0;
+  const top1LedgerLex = (ledgerRes?.items?.[0] && !ledgerRes.items[0].superseded)
+    ? (ledgerRes.items[0].overlap?.weightedLexicalCoverage ?? ledgerRes.items[0].overlap?.lexicalCoverage ?? 0)
+    : 0;
+  const top1WeightedLex = Math.max(top1FtsLex, top1VecLex, top1LedgerLex);
+  if (!(top1WeightedLex < 0.45 && top1VecScore < 0.72)) {
+    status.reason = 'one_hop_sufficient';
+    return { items: [], status };
+  }
+
+  // 3. 高质量种子硬门槛：seedTop1.vectorScore >= 0.55
+  if (!Number.isFinite(top1VecScore) || top1VecScore < minSeedScore) {
+    status.reason = 'seed_score_below_threshold';
+    return { items: [], status };
+  }
+
+  let ownedExtStore = null;
+  let extVecDb = null;
+  try {
+    if (opts.vectorDb) {
+      extVecDb = opts.vectorDb;
+    } else if (opts.preferMetaOnly !== true) {
+      const vecPath = resolveVectorsDbForMetaDb(db);
+      if (vecPath) {
+        try {
+          ownedExtStore = openVectorsStore(vecPath, { readOnly: true });
+          extVecDb = ownedExtStore.db;
+        } catch {
+          extVecDb = null;
+        }
+      }
+    }
+
+    // 取 1-hop 去重 word_ord 后的 Top-S (S in [3, 5]) 精确向量
+    const seedTargets = [];
+    const seenSeedWords = new Set();
+    for (const item of vecItems) {
+      if (!item || !item.echoSourceId || !Number.isInteger(item.wordOrd) || item.wordOrd < 0) continue;
+      const wKey = `${item.echoSourceId}\u0000${item.wordOrd}`;
+      if (seenSeedWords.has(wKey)) continue;
+      seenSeedWords.add(wKey);
+      seedTargets.push({
+        echoSourceId: item.echoSourceId,
+        wordOrd: item.wordOrd,
+        windowOrd: Number.isInteger(item.windowOrd) && item.windowOrd >= 0 ? item.windowOrd : null,
+      });
+      if (seedTargets.length >= seedLimit) break;
+    }
+
+    const dim = Number(hCtx.dimension) || hCtx.qVec.length;
+    const seedVecMap = loadExactWindowVectors(db, extVecDb, hCtx.modelKey, dim, seedTargets);
+    const seedVectors = [];
+    for (const st of seedTargets) {
+      const k = `${st.echoSourceId}\u0000${st.wordOrd}\u0000${st.windowOrd !== null ? st.windowOrd : '*'}`;
+      const v = seedVecMap.get(k);
+      if (v) seedVectors.push(v);
+    }
+    if (seedVectors.length === 0) {
+      status.degraded = true;
+      status.reason = 'seed_vectors_missing';
+      status.ms = Date.now() - t0;
+      return { items: [], status };
+    }
+
+    const expanded = computeHopfieldExpandedQuery(hCtx.qVec, seedVectors, { beta, lambda });
+    if (!expanded) {
+      status.degraded = true;
+      status.reason = 'hopfield_expansion_failed';
+      status.ms = Date.now() - t0;
+      return { items: [], status };
+    }
+
+    status.available = true;
+    status.triggered = true;
+    status.seedCount = seedVectors.length;
+
+    // 复扫 searchWindowVectorsAsync 取 Top-16
+    const mergedHopHits = [];
+    for (const srcId of hCtx.coveredSources) {
+      try {
+        const res = await searchWindowVectorsAsync(db, expanded.qHop, {
+          modelKey: hCtx.modelKey,
+          echoSourceId: srcId,
+          limit: scanLimit,
+          vectorDb: opts.vectorDb || null,
+          preferMetaOnly: opts.preferMetaOnly === true,
+          kernelEndpoint: opts.kernelEndpoint || null,
+          disableTernary: opts.disableTernary === true,
+        });
+        status.scanned += Number(res && res.scanned) || 0;
+        const rows = Array.isArray(res && res.results) ? res.results : [];
+        for (const hit of rows) {
+          mergedHopHits.push({
+            ...hit,
+            echoSourceId: hit.echoSourceId || srcId,
+          });
+        }
+      } catch {
+        // 单源异常不阻断主流程
+      }
+    }
+
+    mergedHopHits.sort((a, b) => {
+      const sa = Number(a.score !== undefined ? a.score : a.similarity) || 0;
+      const sb = Number(b.score !== undefined ? b.score : b.similarity) || 0;
+      if (sb !== sa) return sb - sa;
+      return String(a.ptr || '').localeCompare(String(b.ptr || ''));
+    });
+
+    // 剔除 1-hop 已命中 word_ord，同 word 去重后保留最多 Top-8
+    const oneHopWordKeys = new Set();
+    for (const it of vecItems) {
+      if (it && it.echoSourceId && Number.isInteger(it.wordOrd)) {
+        oneHopWordKeys.add(`${it.echoSourceId}\u0000${it.wordOrd}`);
+      }
+    }
+
+    const keptHits = [];
+    const seenNewWords = new Set();
+    for (const h of mergedHopHits.slice(0, scanLimit)) {
+      const sid = h.echoSourceId || hCtx.coveredSources[0] || null;
+      const ord = h.wordOrd !== undefined && h.wordOrd !== null ? Number(h.wordOrd) : null;
+      if (!sid || !Number.isInteger(ord) || ord < 0) continue;
+      const wKey = `${sid}\u0000${ord}`;
+      if (oneHopWordKeys.has(wKey) || seenNewWords.has(wKey)) continue;
+      seenNewWords.add(wKey);
+      keptHits.push({
+        ...h,
+        echoSourceId: sid,
+        wordOrd: ord,
+        windowOrd: h.windowOrd !== undefined && h.windowOrd !== null ? Number(h.windowOrd) : null,
+      });
+      if (keptHits.length >= maxKeep) break;
+    }
+
+    status.rawKept = keptHits.length;
+    if (keptHits.length === 0) {
+      status.reason = 'no_novel_candidates';
+      status.ms = Date.now() - t0;
+      return { items: [], status };
+    }
+
+    // 点查这最多 8 条候选的精确向量，严格用原始查询向量 q 计算 rawQueryCos = dot(q, v_k)
+    const candVecMap = loadExactWindowVectors(db, extVecDb, hCtx.modelKey, dim, keptHits);
+
+    // 水合 echo_words 与真实 namespace
+    const sourceNsById = new Map();
+    if (tableExists(db, 'echo_index_sources')) {
+      try {
+        for (const s of db.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
+          sourceNsById.set(String(s.echo_source_id), String(s.namespace || 'log'));
+        }
+      } catch { /* ignore */ }
+    }
+    const wordMetaByKey = new Map();
+    if (tableExists(db, 'echo_words')) {
+      const audCols = optionalAudienceCols(db, 'echo_words', 'w');
+      const bySource = new Map();
+      for (const h of keptHits) {
+        if (!bySource.has(h.echoSourceId)) bySource.set(h.echoSourceId, new Set());
+        bySource.get(h.echoSourceId).add(h.wordOrd);
+      }
+      for (const [sid, ordSet] of bySource) {
+        const ords = Array.from(ordSet);
+        const ph = ords.map(() => '?').join(',');
+        try {
+          const rows = db.prepare(
+            'SELECT w.echo_source_id, w.word_ord, w.session, w.ws, w.seq, w.t, w.role, w.kind, w.text' + audCols
+            + ' FROM echo_words w WHERE w.echo_source_id = ? AND w.word_ord IN (' + ph + ')',
+          ).all(sid, ...ords);
+          for (const r of rows) {
+            wordMetaByKey.set(`${sid}\u0000${Number(r.word_ord)}`, r);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    const out = [];
+    for (const h of keptHits) {
+      const hopScore = Number(h.score !== undefined ? h.score : h.similarity);
+      if (!Number.isFinite(hopScore)) continue;
+      const winKey = `${h.echoSourceId}\u0000${h.wordOrd}\u0000${Number.isInteger(h.windowOrd) && h.windowOrd >= 0 ? h.windowOrd : '*'}`;
+      const candVec = candVecMap.get(winKey);
+      // 铁律 2：拿不到精确候选向量就宁可放弃，严禁把 cos(q_hop, v_k) 填入 vectorScore！
+      if (!candVec) continue;
+      const rawQueryCos = dotProductF32(expanded.qUnit, candVec);
+      if (!Number.isFinite(rawQueryCos)) continue;
+
+      const hydrated = wordMetaByKey.get(`${h.echoSourceId}\u0000${h.wordOrd}`) || null;
+      if (hydrated && viewerCtx.hasExplicitViewer && !allowed(inferAudienceFromStorageRow(hydrated), viewerCtx.viewer)) {
+        continue;
+      }
+
+      const fullText = hydrated ? String(hydrated.text || '') : String(h.text || h.snippet || '');
+      const charStart = h.charStart !== undefined && h.charStart !== null ? Number(h.charStart) : null;
+      const charEnd = h.charEnd !== undefined && h.charEnd !== null ? Number(h.charEnd) : null;
+      let windowText = fullText;
+      if (
+        fullText
+        && charStart !== null
+        && charEnd !== null
+        && charStart >= 0
+        && charEnd > charStart
+        && charEnd <= fullText.length
+      ) {
+        windowText = fullText.slice(charStart, charEnd);
+      }
+
+      const safeFullText = viewerCtx.nonOwner ? redactForViewer(fullText, viewerCtx.viewer) : fullText;
+      const safeWindowText = viewerCtx.nonOwner ? redactForViewer(windowText, viewerCtx.viewer) : windowText;
+      const realNs = sourceNsById.get(String(h.echoSourceId))
+        || (h.namespace ? String(h.namespace) : null)
+        || (h.ptr && String(h.ptr).includes(':') ? String(h.ptr).split(':', 1)[0] : 'log');
+      const ptr = h.ptr || (hydrated ? makePtr(realNs, hydrated.session, Number(hydrated.seq)) : null);
+      if (!shouldKeepByHygiene(ptr, fullText || windowText, hygieneCtx)) continue;
+
+      const overlap = evaluateTextOverlap(safeFullText || safeWindowText, intent, units);
+      out.push({
+        key: `w:${h.echoSourceId}:${h.wordOrd}`,
+        kind: 'echo_word',
+        surface: 'hopfield_2hop',
+        ptr,
+        echoSourceId: h.echoSourceId,
+        namespace: realNs,
+        wordOrd: h.wordOrd,
+        windowOrd: h.windowOrd,
+        charStart,
+        charEnd,
+        hitWindowText: safeWindowText,
+        session: hydrated ? hydrated.session : (h.session || null),
+        seq: hydrated ? Number(hydrated.seq) : (h.seq !== undefined ? Number(h.seq) : null),
+        t: hydrated ? hydrated.t : (h.t || null),
+        role: hydrated ? (hydrated.role || null) : (h.role || null),
+        text: safeFullText,
+        snippet: safeWindowText.length > 280 ? safeWindowText.slice(0, 280) + '…' : safeWindowText,
+        authority: 'echo_hopfield_2hop',
+        superseded: false,
+        supersededBy: null,
+        validUntil: null,
+        vectorScore: rawQueryCos,
+        hopfieldScore: hopScore,
+        overlap,
+      });
+    }
+
+    out.sort((a, b) => {
+      if (b.hopfieldScore !== a.hopfieldScore) return b.hopfieldScore - a.hopfieldScore;
+      return b.vectorScore - a.vectorScore;
+    });
+
+    status.count = out.length;
+    status.ms = Date.now() - t0;
+    return { items: out, status };
+  } catch (err) {
+    status.degraded = true;
+    status.reason = (err && err.code) || 'hopfield_search_failed';
+    status.ms = Date.now() - t0;
+    return { items: [], status };
+  } finally {
+    if (ownedExtStore) {
+      try { ownedExtStore.close(); } catch { /* ignore */ }
+    }
+  }
 }
 
 // ── 路 3：《墨》结构化账本检索 + 双时态废止链压制 + 条件级负路由 ──────────────
@@ -1648,7 +2155,7 @@ function stripReplacedOldTail(text) {
   return String(text || '').replace(/(?:替代原|取代原|废弃原|废止原|不再使用|淘汰原)[^，。；;\n]*/g, ' ');
 }
 
-function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem, activeMoRefs = new Set()) {
+function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem, activeMoRefs = new Set(), hopfieldItems = []) {
   if (!Array.isArray(supersedeChains) || supersedeChains.length === 0) return { cascadedWords: 0, promotedLedgers: 0 };
 
   // 1. 前置当前 query 相关性过滤：与当前问句无关的废止链绝不跨表扫描或插队
@@ -1782,6 +2289,7 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
 
   for (const item of ftsItems) inspectWord(item);
   for (const item of vectorItems) inspectWord(item);
+  for (const item of hopfieldItems) inspectWord(item);
   return { cascadedWords, promotedLedgers };
 }
 
@@ -2045,12 +2553,13 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
   return { items: results.slice(0, 12), status };
 }
 
-// ── 四路动态权重 RRF 融合（FTS5 + Vector + Ledger + Bridge-2Hop, k = 60）───────
+// ── 五路动态权重 RRF 融合（FTS5 + Vector + Ledger + Bridge-2Hop + Hopfield灰度, k = 60）───────
 export function fuseHybridCandidates({
   ftsItems = [],
   vectorItems = [],
   ledgerItems = [],
   bridgeItems = [],
+  hopfieldItems = [],
   weights,
   intent,
   supersededMap = new Map(),
@@ -2061,6 +2570,7 @@ export function fuseHybridCandidates({
   exactSymbolBoost = 0.65,
   negationBoost = 1.25,
   bridgeWeight = 0.22,
+  hopfieldWeight = DEFAULT_HOPFIELD_WEIGHT,
   batchTemplateSignatures = null,
 }) {
   const map = new Map();
@@ -2071,9 +2581,10 @@ export function fuseHybridCandidates({
       entry = {
         ...item,
         channels: [],
-        ranks: { fts: null, vector: null, ledger: null, bridge: null },
+        ranks: { fts: null, vector: null, ledger: null, bridge: null, hopfield: null },
         rrfScore: 0,
         vectorScore: item.vectorScore !== undefined ? item.vectorScore : null,
+        hopfieldScore: item.hopfieldScore !== undefined ? item.hopfieldScore : null,
         bm25: item.bm25 !== undefined ? item.bm25 : null,
         ledgerScore: item.ledgerScore !== undefined ? item.ledgerScore : null,
       };
@@ -2081,6 +2592,9 @@ export function fuseHybridCandidates({
     } else {
       if (item.vectorScore !== undefined && item.vectorScore !== null) {
         entry.vectorScore = entry.vectorScore === null ? item.vectorScore : Math.max(entry.vectorScore, item.vectorScore);
+      }
+      if (item.hopfieldScore !== undefined && item.hopfieldScore !== null) {
+        entry.hopfieldScore = entry.hopfieldScore === null ? item.hopfieldScore : Math.max(entry.hopfieldScore, item.hopfieldScore);
       }
       if (item.charStart !== undefined && item.charStart !== null && entry.charStart == null) {
         entry.charStart = item.charStart;
@@ -2135,6 +2649,7 @@ export function fuseHybridCandidates({
   vectorItems.forEach((item, idx) => touch(item, 'vector', idx + 1));
   ledgerItems.forEach((item, idx) => touch(item, 'ledger', idx + 1));
   bridgeItems.forEach((item, idx) => touch(item, 'bridge', idx + 1));
+  hopfieldItems.forEach((item, idx) => touch(item, 'hopfield', idx + 1));
 
   // 预计算候选时间范围（供 temporalBias === 'latest' 时对对话原文施加相对时效偏置）
   let minTs = Infinity;
@@ -2194,6 +2709,15 @@ export function fuseHybridCandidates({
         rrf += (bridgeWeight * 0.20) / (k + entry.ranks.bridge);
       }
     }
+    if (entry.ranks.hopfield !== null) {
+      // CRAG 铁律 3：独立第 5 路权重严格克制在 hopfieldWeight=0.14（低于 bridgeWeight=0.22），
+      // 仅按原始查询余弦 rawQueryCos 温和调制，且绝不计入 independentSources 多路共振。
+      const rawCos = entry.vectorScore !== null && entry.vectorScore !== undefined ? Number(entry.vectorScore) : 0;
+      const hopMod = (symCov > 0 || weightedLex >= 0.18 || rawCos >= 0.45)
+        ? 1.0
+        : (0.50 + 1.00 * Math.max(0, rawCos));
+      rrf += (hopfieldWeight * hopMod) / (k + entry.ranks.hopfield);
+    }
     if (entry.ranks.ledger !== null) {
       let ledgerW = weights.ledger;
       if (entry.kind === 'mo_ledger' && !entry.superseded) {
@@ -2211,7 +2735,7 @@ export function fuseHybridCandidates({
 
     let multiplier = 1.0;
 
-    // 1. 多路共振加权：按独立证据源计数（fts 与弱 bridge 同属词面域，仅跨模态或硬核 2-hop 闭合触发双路共振）
+    // 1. 多路共振加权：按独立证据源计数（fts 与弱 bridge 同属词面域，hopfield 派生自 vector 严禁计入独立源）
     const independentSources =
       ((entry.ranks.fts !== null || entry.ranks.bridge !== null) ? 1 : 0)
       + (entry.ranks.vector !== null ? 1 : 0)
@@ -2251,11 +2775,11 @@ export function fuseHybridCandidates({
       batchTemplateDemoted = true;
     }
 
-    // 3. 否定/约束词对齐加权（严禁不带否定约束的 bridge 二跳文档插队到真实红线前面）
+    // 3. 否定/约束词对齐加权（严禁不带否定约束的 bridge / hopfield 二跳文档插队到真实红线前面）
     if (intent.hasNegation) {
       if (entry.overlap && entry.overlap.negationMatched) {
         multiplier *= negationBoost;
-      } else if (entry.channels.includes('bridge') && entry.channels.length === 1) {
+      } else if ((entry.channels.includes('bridge') || entry.channels.includes('hopfield')) && entry.channels.length === 1) {
         multiplier *= 0.45;
       } else {
         multiplier *= 0.78;
@@ -2365,7 +2889,11 @@ export function evaluateCragGate({
   const margin = top2 && top1.score > 0
     ? Math.max(0, (top1.score - top2.score) / top1.score)
     : 1;
-  const multiChannelHits = Array.isArray(top1.channels) ? top1.channels.length : 1;
+  const rawChannels = Array.isArray(top1.channels) ? top1.channels : [];
+  // CRAG 铁律 3/4：hopfield 派生自 vector，不计入独立多路共振也不给 confidence 托底加分
+  const nonHopfieldChannels = rawChannels.filter((c) => c !== 'hopfield');
+  const multiChannelHits = nonHopfieldChannels.length > 0 ? nonHopfieldChannels.length : 1;
+  const top1IsHopfieldOnly = Boolean(rawChannels.includes('hopfield') && !rawChannels.includes('vector'));
   const top1Superseded = Boolean(top1.superseded);
   const top1BridgeHit = Boolean(top1.bridgedVia && top1.bridgedVia.length > 0);
   const top1PromotedLedger = Boolean(
@@ -2458,7 +2986,8 @@ export function evaluateCragGate({
   const rerankOovExempt = rerankScore !== null && rerankScore >= 0.85;
   const fullStrongSymbolHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.99;
   const verifiedQuotedBridge = Boolean(top1.bridgedFromQuoted && (weightedLexicalCoverage >= 0.05 || lexicalCoverage >= 0.06));
-  const strongVectorPartialDomainExempt = vectorCosine !== null && vectorCosine >= 0.50 && top3DomainBestCov > 0;
+  // CRAG 铁律 4：绝不给 hopfield 候选任何 OOV 硬锁豁免
+  const strongVectorPartialDomainExempt = !top1IsHopfieldOnly && vectorCosine !== null && vectorCosine >= 0.50 && top3DomainBestCov > 0;
   if (
     domainTerms.length >= 2
     && top3DomainBestCov < 0.35
@@ -2489,7 +3018,9 @@ export function evaluateCragGate({
     if (c.overlap && c.overlap.onlyGenericHits) return false;
     if (c.kind === 'mo_ledger' && (c.promotedFromSupersede || cLex >= 0.26 || cSym >= 0.5)) return true;
     if (intent.hasExactSymbols && cSym >= 0.5 && cLex >= 0.25) return true;
-    if (c.vectorScore !== null && c.vectorScore !== undefined && Number(c.vectorScore) >= 0.52 && (cLex >= 0.12 || Number(c.vectorScore) >= 0.60)) return true;
+    const cChannels = Array.isArray(c.channels) ? c.channels : [];
+    const cIsHopfieldOnly = Boolean(cChannels.includes('hopfield') && !cChannels.includes('vector'));
+    if (!cIsHopfieldOnly && c.vectorScore !== null && c.vectorScore !== undefined && Number(c.vectorScore) >= 0.52 && (cLex >= 0.12 || Number(c.vectorScore) >= 0.60)) return true;
     return false;
   });
 
@@ -2622,7 +3153,7 @@ export function canFastTrackSkipRerank(intent, candidates = []) {
   if (symCov < 0.99) return { skip: false, reason: 'incomplete_symbol_coverage' };
 
   const vecScore = top1.vectorScore !== null && top1.vectorScore !== undefined ? Number(top1.vectorScore) : null;
-  const multiCh = Array.isArray(top1.channels) ? top1.channels.length : 1;
+  const multiCh = Array.isArray(top1.channels) ? top1.channels.filter((c) => c !== 'hopfield').length : 1;
   const top2 = candidates.length > 1 ? candidates[1] : null;
   const margin = top2 && top1.score > 0 ? Math.max(0, (top1.score - top2.score) / top1.score) : 1;
 
@@ -2818,10 +3349,11 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     seenExcludedPtrs: new Set(),
   };
 
-  // 2. 三路独立召回 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
+  // 2. 三路独立召回 + 独立第 5 路 Hopfield 灰度扩展 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
   const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
   const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
   const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
+  const hopfieldRes = await searchHopfieldTwoHopChannel(db, q, intent, units, vecRes, ftsRes, ledgerRes, opts, viewerCtx, hygieneCtx);
 
   // Layer 0 强符号兜底回溯：当查询含强符号且对话主召回稀缺时，从 tool_symbol_index 回溯同会话后 12 帧对话
   let toolSymbolFollowups = 0;
@@ -2879,6 +3411,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     units,
     ledgerRes.makeLedgerItem,
     ledgerRes.activeMoRefs,
+    hopfieldRes.items,
   );
   if (cascadeStats.promotedLedgers > 0) {
     ledgerRes.status.count = ledgerRes.items.length;
@@ -2902,12 +3435,17 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     ? new Set()
     : loadBatchTemplateSignatures(db, { echoSourceId: opts.echoSourceId || null });
 
-  // 3. 四路动态权重 RRF 融合（k = effRrfK）
+  const effHopfieldWeight = Number.isFinite(Number(opts.hopfieldWeight))
+    ? Math.max(0.01, Math.min(0.20, Number(opts.hopfieldWeight)))
+    : DEFAULT_HOPFIELD_WEIGHT;
+
+  // 3. 五路动态权重 RRF 融合（k = effRrfK）
   const rawFusedCandidates = fuseHybridCandidates({
     ftsItems: ftsRes.items,
     vectorItems: vecRes.items,
     ledgerItems: ledgerRes.items,
     bridgeItems: bridgeRes.items,
+    hopfieldItems: hopfieldRes.items,
     weights: effectiveWeights,
     intent,
     supersededMap: ledgerRes.supersededMap,
@@ -2918,6 +3456,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     exactSymbolBoost: Number.isFinite(Number(genome?.exactSymbolBoost)) ? Number(genome.exactSymbolBoost) : 0.65,
     negationBoost: effNegationBoost,
     bridgeWeight: effBridgeWeight,
+    hopfieldWeight: effHopfieldWeight,
     batchTemplateSignatures,
   });
 
@@ -2938,6 +3477,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     vector: vecRes.status,
     ledger: ledgerRes.status,
     bridge: bridgeRes.status,
+    hopfield: hopfieldRes.status,
     cascade: cascadeStats,
     v31: {
       hygieneFiltered: { ...hygieneCtx.filtered },
@@ -2968,6 +3508,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
     reranked: Boolean(item.reranked),
     rerankScore: item.rerankScore,
     vectorScore: item.vectorScore,
+    ...(item.hopfieldScore !== undefined && item.hopfieldScore !== null ? { hopfieldScore: Number(item.hopfieldScore.toFixed(6)) } : {}),
     channels: item.channels,
     ranks: item.ranks,
     authority: item.authority,
@@ -3033,6 +3574,7 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
       fts: ftsRes.status.count,
       vector: vecRes.status.count,
       ledger: ledgerRes.status.count,
+      hopfield: hopfieldRes.status.count,
       suppressed: crag.abstained ? rankedCandidates.length : Math.max(0, rankedCandidates.length - finalResults.length),
     },
     results: finalResults,

@@ -571,6 +571,15 @@ impl OneBotClient {
         self.call_action("get_msg", json!({ "message_id": message_id }), None)
             .await
     }
+
+    pub async fn get_image(&self, file: &str) -> Result<Value, OneBotError> {
+        self.call_action(
+            "get_image",
+            json!({ "file": file }),
+            Some(Duration::from_secs(15)),
+        )
+        .await
+    }
 }
 
 /// ── 上游 `v1.3.2+` 断线补发队列 (`onebot/outbox.js`) ──

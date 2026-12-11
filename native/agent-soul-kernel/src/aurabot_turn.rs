@@ -19,6 +19,7 @@ use std::time::Duration;
 use agent_soul_aurabot::chat::hub::{
     ChatKind, ChatTarget, EgressMode, OutboxGateway, OutboxGatewayError, TurnSnapshot,
 };
+use agent_soul_aurabot::chat::inbound::InboundMediaSegment;
 use agent_soul_aurabot::chat::outbound_guard::{
     clean_outbound_text, sanitize_outbound_segments_for_filtered_title, DeliveryOutcome,
     OutboundAction, OutboundCause, OutboundTier,
@@ -26,8 +27,13 @@ use agent_soul_aurabot::chat::outbound_guard::{
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
 use agent_soul_aurabot::companion::{ImageGenRequest, MemoryFileStore, MoodStore, StickerLibrary};
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
-use agent_soul_aurabot::media::{path_to_file_url, send_image_buffer, PaintingStore};
-use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotSegment};
+use agent_soul_aurabot::media::{
+    fetch_image_bytes_guarded, path_to_file_url, read_local_image_strict,
+    resolve_inbound_segment_bytes, send_image_buffer, validate_safe_local_image_source,
+    EncodedTurnImage, PaintingStore, IMAGE_FETCH_TIMEOUT_SECS, MAX_SINGLE_IMAGE_BYTES,
+    MAX_TURN_IMAGES, MAX_TURN_TOTAL_IMAGE_BYTES,
+};
+use agent_soul_aurabot::onebot::{now_millis, GroupMemberInfo, OneBotClient, OneBotSegment};
 use agent_soul_aurabot::persona::{render_rules_text, RulesKind};
 use agent_soul_aurabot::storage::PersistedOutboxRow;
 use agent_soul_aurabot::voice::synthesize_speech;
@@ -45,6 +51,7 @@ use crate::peer_probe::{connect_loopback, parse_loopback_http_url};
 const TURN_FLUSH_INTERVAL_MS: u64 = 400;
 const OUTBOX_FLUSH_INTERVAL_SECS: u64 = 10;
 const CORE_TURN_TIMEOUT_SECS: u64 = 180;
+const TURN_IMAGES_TOTAL_TIMEOUT_SECS: u64 = 25;
 const VOICE_PAUSE_MS: u64 = 1200;
 const BUBBLE_PAUSE_MS: u64 = 350;
 const GROUP_MEMBER_CACHE_TTL_MS: u64 = 120_000;
@@ -562,9 +569,12 @@ fn build_disabled_modules(cfg: &AurabotConfig) -> HashSet<String> {
         .collect()
 }
 
-fn build_system_prompt(runtime: &AurabotRuntimeState, cfg: &AurabotConfig, turn: &TurnSnapshot) -> String {
-    let now = now_millis();
-    let persona_body = runtime.api_state.personas.current_text(&cfg.persona.current);
+/// 纯静态系统提示词（人设 + 规则），严禁掺入每轮变化的心情/记忆以保障 Prefix-Cache Slot ③ 命中率。
+fn build_static_system_prompt_parts(
+    persona_body: &str,
+    cfg: &AurabotConfig,
+    turn: &TurnSnapshot,
+) -> String {
     let is_owner_private = turn.chat.kind == ChatKind::Private && turn.turn_has_owner;
     let rules_kind = if is_owner_private {
         RulesKind::Private
@@ -574,24 +584,44 @@ fn build_system_prompt(runtime: &AurabotRuntimeState, cfg: &AurabotConfig, turn:
     let disabled = build_disabled_modules(cfg);
     let rules = render_rules_text(rules_kind, cfg, &disabled, &[]);
 
-    let mut sections: Vec<String> = Vec::with_capacity(5);
+    let mut sections: Vec<String> = Vec::with_capacity(2);
     if !persona_body.trim().is_empty() {
         sections.push(persona_body.trim().to_string());
     }
     if !rules.trim().is_empty() {
         sections.push(rules);
     }
+    sections.join("\n\n")
+}
+
+fn build_system_prompt(
+    runtime: &AurabotRuntimeState,
+    cfg: &AurabotConfig,
+    turn: &TurnSnapshot,
+) -> String {
+    let persona_body = runtime.api_state.personas.current_text(&cfg.persona.current);
+    build_static_system_prompt_parts(&persona_body, cfg, turn)
+}
+
+/// 动态回合上下文（心情 + 记忆召回），走独立 `dynamicContext` 字段注入 `<runtime_tail>`，不击穿静态前缀缓存。
+fn build_dynamic_context_from_dir(
+    aurabot_dir: &Path,
+    cfg: &AurabotConfig,
+    turn: &TurnSnapshot,
+    now_ms: u64,
+) -> String {
+    let mut sections: Vec<String> = Vec::with_capacity(2);
 
     // 心情行
-    let mood_store = MoodStore::new(runtime.aurabot_dir.join("mood.json"));
-    let mood_line = mood_store.context_line(cfg, now);
+    let mood_store = MoodStore::new(aurabot_dir.join("mood.json"));
+    let mood_line = mood_store.context_line(cfg, now_ms);
     if !mood_line.trim().is_empty() {
-        sections.push(mood_line);
+        sections.push(mood_line.trim().to_string());
     }
 
     // 轻量记忆召回
     if cfg.memory.enabled && cfg.memory.recall_count > 0 {
-        let mem_store = MemoryFileStore::new(runtime.aurabot_dir.join("memories.json"));
+        let mem_store = MemoryFileStore::new(aurabot_dir.join("memories.json"));
         let recalled = mem_store.recall(
             &turn.prompt_text,
             Some(&turn.chat.chat_id),
@@ -607,6 +637,14 @@ fn build_system_prompt(runtime: &AurabotRuntimeState, cfg: &AurabotConfig, turn:
     }
 
     sections.join("\n\n")
+}
+
+fn build_dynamic_context(
+    runtime: &AurabotRuntimeState,
+    cfg: &AurabotConfig,
+    turn: &TurnSnapshot,
+) -> String {
+    build_dynamic_context_from_dir(&runtime.aurabot_dir, cfg, turn, now_millis())
 }
 
 fn build_history_json(runtime: &AurabotRuntimeState, chat_id: &str) -> Vec<Value> {
@@ -632,32 +670,396 @@ fn build_history_json(runtime: &AurabotRuntimeState, chat_id: &str) -> Vec<Value
         .collect()
 }
 
-fn resolve_model_override(cfg: &AurabotConfig, chat_id: &str) -> Value {
+#[derive(Default)]
+struct ParsedModelSpec {
+    provider: Option<String>,
+    model: Option<String>,
+    /// `Some(Some(effort))` = 显式指定非 off；`Some(None)` = 显式指定 `"off"`；`None` = 未指定。
+    reasoning_effort: Option<Option<String>>,
+}
+
+fn clean_non_empty(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn parse_reasoning_effort_value(raw: &str) -> Option<Option<String>> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("off") {
+        Some(None)
+    } else {
+        Some(Some(t.to_string()))
+    }
+}
+
+fn parse_model_override_entry(val: &Value) -> Option<ParsedModelSpec> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some((p, m)) = trimmed.split_once('/') {
+                let p = clean_non_empty(Some(p));
+                let m = clean_non_empty(Some(m));
+                if p.is_none() && m.is_none() {
+                    return None;
+                }
+                Some(ParsedModelSpec {
+                    provider: p,
+                    model: m,
+                    reasoning_effort: None,
+                })
+            } else {
+                Some(ParsedModelSpec {
+                    provider: None,
+                    model: Some(trimmed.to_string()),
+                    reasoning_effort: None,
+                })
+            }
+        }
+        Value::Object(map) => {
+            let provider = clean_non_empty(map.get("provider").and_then(Value::as_str));
+            let model = clean_non_empty(map.get("model").and_then(Value::as_str));
+            let effort = map
+                .get("reasoningEffort")
+                .or_else(|| map.get("reasoning_effort"))
+                .and_then(Value::as_str)
+                .and_then(parse_reasoning_effort_value);
+            if provider.is_none() && model.is_none() && effort.is_none() {
+                None
+            } else {
+                Some(ParsedModelSpec {
+                    provider,
+                    model,
+                    reasoning_effort: effort,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_reserved_chat_models_key(k: &str) -> bool {
+    matches!(
+        k,
+        "privates"
+            | "groups"
+            | "privateDefault"
+            | "private_default"
+            | "groupDefault"
+            | "group_default"
+    )
+}
+
+/// 对齐原版 AuraBot `chatModels.{privates, groups, privateDefault, groupDefault}` 的模型解析（兼容旧扁平键 `chatModels[chat_id]`），
+/// 并仅透传非空且非 `"off"` 的 `reasoningEffort`。
+fn resolve_model_override(cfg: &AurabotConfig, chat: &ChatTarget) -> Value {
+    let mut chosen: Option<ParsedModelSpec> = None;
+
     if let Some(chat_models) = cfg
         .extra
         .get("chatModels")
         .or_else(|| cfg.extra.get("chat_models"))
         .and_then(Value::as_object)
     {
-        if let Some(ov) = chat_models.get(chat_id) {
-            if !ov.is_null() {
-                return ov.clone();
+        // 1. 精确单聊/单群覆写（chatModels.privates / chatModels.groups）
+        let nested_hit = match chat.kind {
+            ChatKind::Private => chat_models
+                .get("privates")
+                .and_then(Value::as_object)
+                .and_then(|privs| {
+                    chat.user_id
+                        .as_deref()
+                        .and_then(|uid| privs.get(uid.trim()))
+                        .or_else(|| privs.get(&chat.chat_id))
+                })
+                .and_then(parse_model_override_entry),
+            ChatKind::Group => chat_models
+                .get("groups")
+                .and_then(Value::as_object)
+                .and_then(|grps| {
+                    chat.group_id
+                        .as_deref()
+                        .and_then(|gid| grps.get(gid.trim()))
+                        .or_else(|| grps.get(&chat.chat_id))
+                })
+                .and_then(parse_model_override_entry),
+            ChatKind::System => None,
+        };
+
+        // 2. 兼容旧扁平键 chatModels["group:123"] / chatModels["private:456"]
+        let flat_hit = if nested_hit.is_none() && !is_reserved_chat_models_key(&chat.chat_id) {
+            chat_models
+                .get(&chat.chat_id)
+                .and_then(parse_model_override_entry)
+        } else {
+            None
+        };
+
+        // 3. 按聊天类型默认（privateDefault / groupDefault）
+        let kind_default_hit = if nested_hit.is_none() && flat_hit.is_none() {
+            match chat.kind {
+                ChatKind::Private => chat_models
+                    .get("privateDefault")
+                    .or_else(|| chat_models.get("private_default"))
+                    .and_then(parse_model_override_entry),
+                ChatKind::Group => chat_models
+                    .get("groupDefault")
+                    .or_else(|| chat_models.get("group_default"))
+                    .and_then(parse_model_override_entry),
+                ChatKind::System => None,
+            }
+        } else {
+            None
+        };
+
+        chosen = nested_hit.or(flat_hit).or(kind_default_hit);
+    }
+
+    let global_provider = clean_non_empty(Some(&cfg.model.provider));
+    let global_model = clean_non_empty(Some(&cfg.model.model));
+    let global_effort = parse_reasoning_effort_value(&cfg.model.reasoning_effort);
+
+    let (provider, model, effort) = match chosen {
+        Some(spec) => {
+            let (p, m) = if spec.provider.is_some() || spec.model.is_some() {
+                (spec.provider, spec.model)
+            } else {
+                (global_provider, global_model)
+            };
+            let eff = match spec.reasoning_effort {
+                Some(explicit) => explicit,
+                None => global_effort.flatten(),
+            };
+            (p, m, eff)
+        }
+        None => (global_provider, global_model, global_effort.flatten()),
+    };
+
+    let mut obj = serde_json::Map::new();
+    if let Some(p) = provider {
+        obj.insert("provider".to_string(), Value::String(p));
+    }
+    if let Some(m) = model {
+        obj.insert("model".to_string(), Value::String(m));
+    }
+    if let Some(eff) = effort {
+        obj.insert("reasoningEffort".to_string(), Value::String(eff));
+    }
+
+    if obj.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(obj)
+    }
+}
+
+fn normalize_vision_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => "on",
+        "off" => "off",
+        _ => "auto",
+    }
+}
+
+async fn collect_turn_images_with_client<F>(
+    vision_mode: &str,
+    segments: &[InboundMediaSegment],
+    onebot: Option<&OneBotClient>,
+    total_timeout_secs: u64,
+    mut on_warn: F,
+) -> (Vec<EncodedTurnImage>, bool)
+where
+    F: FnMut(&str, String),
+{
+    if normalize_vision_mode(vision_mode) == "off" || segments.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(total_timeout_secs.max(1));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<EncodedTurnImage> = Vec::new();
+    let mut total_raw_bytes: usize = 0;
+    let mut has_animated = false;
+
+    for seg in segments {
+        if out.len() >= MAX_TURN_IMAGES {
+            break;
+        }
+        let dedup_key = seg
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let f = seg.file.trim();
+                (!f.is_empty()).then_some(f)
+            });
+        let Some(key) = dedup_key else {
+            continue;
+        };
+        if !seen.insert(key.to_string()) {
+            continue;
+        }
+
+        let now_inst = tokio::time::Instant::now();
+        if now_inst >= deadline {
+            on_warn(
+                "IMAGE_COLLECT_TIMEOUT",
+                format!(
+                    "回合图片拉取达到总超时上限 ({total_timeout_secs}s)，已携带 {} 张图继续回复",
+                    out.len()
+                ),
+            );
+            break;
+        }
+        let remain_secs = deadline
+            .saturating_duration_since(now_inst)
+            .as_secs()
+            .clamp(1, IMAGE_FETCH_TIMEOUT_SECS);
+
+        let fetch_res = tokio::time::timeout_at(
+            deadline,
+            resolve_inbound_segment_bytes(seg, onebot, MAX_SINGLE_IMAGE_BYTES, remain_secs),
+        )
+        .await;
+
+        let bytes = match fetch_res {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                on_warn(
+                    "IMAGE_FETCH_FAILED",
+                    format!("入站图片拉取失败，已跳过 ({key}): {err}"),
+                );
+                continue;
+            }
+            Err(_) => {
+                on_warn(
+                    "IMAGE_COLLECT_TIMEOUT",
+                    format!(
+                        "回合图片拉取达到总超时上限 ({total_timeout_secs}s)，已携带 {} 张图继续回复",
+                        out.len()
+                    ),
+                );
+                break;
+            }
+        };
+
+        if total_raw_bytes.saturating_add(bytes.len()) > MAX_TURN_TOTAL_IMAGE_BYTES {
+            on_warn(
+                "IMAGE_TOTAL_BYTES_CAP",
+                format!(
+                    "回合图片累计体积将超过 {}B 上限（当前 {}B + 本张 {}B），已跳过该图",
+                    MAX_TURN_TOTAL_IMAGE_BYTES,
+                    total_raw_bytes,
+                    bytes.len()
+                ),
+            );
+            continue;
+        }
+
+        let label = seg
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| {
+                let f = seg.file.trim();
+                (!f.is_empty()).then(|| f.to_string())
+            });
+
+        match EncodedTurnImage::from_bytes(&bytes, label) {
+            Ok(enc) => {
+                total_raw_bytes = total_raw_bytes.saturating_add(bytes.len());
+                if enc.is_animated {
+                    has_animated = true;
+                }
+                out.push(enc);
+            }
+            Err(err) => {
+                on_warn(
+                    "IMAGE_ENCODE_FAILED",
+                    format!("入站图片校验编码失败，已跳过 ({key}): {err}"),
+                );
             }
         }
     }
-    if !cfg.model.model.trim().is_empty() || !cfg.model.provider.trim().is_empty() {
-        let mut obj = serde_json::Map::new();
-        if !cfg.model.provider.trim().is_empty() {
-            obj.insert("provider".to_string(), json!(cfg.model.provider.trim()));
+
+    (out, has_animated)
+}
+
+async fn collect_turn_images(
+    runtime: &AurabotRuntimeState,
+    cfg: &AurabotConfig,
+    segments: &[InboundMediaSegment],
+) -> (Vec<EncodedTurnImage>, bool) {
+    let client = runtime.onebot.current();
+    collect_turn_images_with_client(
+        &cfg.model.vision,
+        segments,
+        Some(&client),
+        TURN_IMAGES_TOTAL_TIMEOUT_SECS,
+        |code, msg| {
+            runtime.api_state.log_event("warn", "vision", code, &msg, None);
+        },
+    )
+    .await
+}
+
+fn format_user_message_with_animation_hint(base_text: &str, has_animated: bool) -> String {
+    if has_animated {
+        if base_text.trim().is_empty() {
+            "（注：对方发来的是动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）".to_string()
+        } else {
+            format!(
+                "{base_text}\n（注：对方发来的包含动图/GIF 表情，你看到的可能是静态帧，请结合画面自然回应）"
+            )
         }
-        if !cfg.model.model.trim().is_empty() {
-            obj.insert("model".to_string(), json!(cfg.model.model.trim()));
-        }
-        if !obj.is_empty() {
-            return Value::Object(obj);
-        }
+    } else {
+        base_text.to_string()
     }
-    Value::Null
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_core_turn_payload(
+    turn: &TurnSnapshot,
+    cfg: &AurabotConfig,
+    primary_user_id: &str,
+    primary_sender_name: &str,
+    system_prompt: &str,
+    dynamic_context: &str,
+    user_message: &str,
+    history: Vec<Value>,
+    model_override: Value,
+    encoded_images: &[EncodedTurnImage],
+    vision_mode: &str,
+) -> Value {
+    let is_group = turn.chat.kind == ChatKind::Group;
+    let group_id_str = turn.chat.group_id.clone().unwrap_or_default();
+    json!({
+        "chatKey": turn.chat.chat_id,
+        "isGroup": is_group,
+        "groupId": if is_group { Value::String(group_id_str) } else { Value::Null },
+        "userId": primary_user_id,
+        "senderName": primary_sender_name,
+        "isOwner": turn.turn_has_owner,
+        "personaId": cfg.persona.current,
+        "systemPrompt": system_prompt,
+        "dynamicContext": dynamic_context,
+        "userMessage": user_message,
+        "history": history,
+        "modelOverride": model_override,
+        "images": encoded_images,
+        "visionMode": vision_mode,
+    })
 }
 
 async fn fetch_group_members_cached(
@@ -715,22 +1117,27 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         .unwrap_or_else(|| turn.chat.title.clone());
 
     let system_prompt = build_system_prompt(runtime, &cfg, turn);
+    let dynamic_context = build_dynamic_context(runtime, &cfg, turn);
     let history = build_history_json(runtime, &turn.chat.chat_id);
-    let model_override = resolve_model_override(&cfg, &turn.chat.chat_id);
+    let model_override = resolve_model_override(&cfg, &turn.chat);
+    let vision_mode = normalize_vision_mode(&cfg.model.vision);
+    let (encoded_images, has_animated) =
+        collect_turn_images(runtime, &cfg, &turn.media_segments).await;
+    let user_message = format_user_message_with_animation_hint(&turn.prompt_text, has_animated);
 
-    let payload = json!({
-        "chatKey": turn.chat.chat_id,
-        "isGroup": is_group,
-        "groupId": if is_group { Value::String(group_id_str.clone()) } else { Value::Null },
-        "userId": primary_user_id,
-        "senderName": primary_sender_name,
-        "isOwner": turn.turn_has_owner,
-        "personaId": cfg.persona.current,
-        "systemPrompt": system_prompt,
-        "userMessage": turn.prompt_text,
-        "history": history,
-        "modelOverride": model_override,
-    });
+    let payload = build_core_turn_payload(
+        turn,
+        &cfg,
+        &primary_user_id,
+        &primary_sender_name,
+        &system_prompt,
+        &dynamic_context,
+        &user_message,
+        history,
+        model_override,
+        &encoded_images,
+        vision_mode,
+    );
 
     let core_url = runtime.core_url.read().clone();
     let soul_token = read_core_soul_token(&runtime.kernel_data_dir);
@@ -994,6 +1401,75 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     delivered_any
 }
 
+fn strip_verbatim_disk_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        return Err("安全拦截：规范化路径指向 UNC 网络共享".to_string());
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+            return Ok(PathBuf::from(rest));
+        }
+        return Err("安全拦截：规范化路径指向非法设备命名空间".to_string());
+    }
+    Ok(path)
+}
+
+/// 校验 `[image:<local_path>]` 的本地文件必须严格位于受信图片目录内（防提示词注入外发 `config.json` / `.dpapi` / 任意宿主机文件）。
+fn resolve_trusted_outbound_local_image(source: &str, aurabot_dir: &Path) -> Result<PathBuf, String> {
+    let raw_path = validate_safe_local_image_source(source)?;
+    let canonical = fs::canonicalize(&raw_path)
+        .map_err(|e| format!("无法规范化本地图片路径: {e}"))?;
+
+    let trusted_subdirs = [
+        aurabot_dir.join("stickers"),
+        aurabot_dir.join("cache"),
+        aurabot_dir.join("generated"),
+        aurabot_dir.join("paintings"),
+        aurabot_dir.join("imagegen"),
+    ];
+
+    // 若目标位于 aurabot_dir 内，则只允许上述 5 个受信图片子目录（即使 aurabot_dir 处于 temp_dir 下，也严禁放行 config.json / .dpapi）
+    if let Ok(canon_ab) = fs::canonicalize(aurabot_dir) {
+        if canonical.starts_with(&canon_ab) {
+            for sub in &trusted_subdirs {
+                if let Ok(canon_sub) = fs::canonicalize(sub) {
+                    if canonical.starts_with(&canon_sub) {
+                        return strip_verbatim_disk_prefix(canonical);
+                    }
+                }
+            }
+            return Err("安全拦截：禁止外发 aurabot 数据目录下非受信图片子目录的文件".to_string());
+        }
+    }
+
+    for sub in &trusted_subdirs {
+        if let Ok(canon_sub) = fs::canonicalize(sub) {
+            if canonical.starts_with(&canon_sub) {
+                return strip_verbatim_disk_prefix(canonical);
+            }
+        }
+    }
+
+    if let Ok(canon_tmp) = fs::canonicalize(std::env::temp_dir()) {
+        if canonical.starts_with(&canon_tmp) {
+            return strip_verbatim_disk_prefix(canonical);
+        }
+    }
+
+    Err("安全拦截：外发本地图片路径不在受信图片目录（stickers/cache/generated/paintings/imagegen/temp）内".to_string())
+}
+
+async fn load_safe_outbound_local_image(
+    source: &str,
+    aurabot_dir: &Path,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let trusted_path = resolve_trusted_outbound_local_image(source, aurabot_dir)?;
+    let buf = read_local_image_strict(&trusted_path, MAX_SINGLE_IMAGE_BYTES).await?;
+    Ok((trusted_path, buf))
+}
+
 async fn send_reply_image_action(
     runtime: &AurabotRuntimeState,
     gateway: &OneBotOutboxGateway,
@@ -1004,27 +1480,66 @@ async fn send_reply_image_action(
     if trimmed.is_empty() {
         return false;
     }
-    let local_path = Path::new(trimmed);
-    if local_path.is_file() {
-        if let Ok(buf) = fs::read(local_path) {
-            return send_image_buffer(chat_id, &buf, Some(local_path), "[图片]", |cid, segs, label| {
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let segs = [OneBotSegment::image(trimmed.to_string())];
+        return match gateway.send_segments(chat_id, &segs, "[图片]").await {
+            Ok(_) => true,
+            Err(err) => {
+                runtime.api_state.log_event(
+                    "warn",
+                    "media",
+                    "IMAGE_SEND_ERR",
+                    &format!("发送远程图片段失败 ({chat_id}): {err}"),
+                    None,
+                );
+                false
+            }
+        };
+    }
+
+    if lower.starts_with("base64://") || lower.starts_with("data:") {
+        match fetch_image_bytes_guarded(trimmed, MAX_SINGLE_IMAGE_BYTES, 5, false).await {
+            Ok(buf) => {
+                return send_image_buffer(chat_id, &buf, None, "[图片]", |cid, segs, label| {
+                    let gw = gateway.clone();
+                    let cid_s = cid.to_string();
+                    let lbl = label.to_string();
+                    async move { gw.send_segments(&cid_s, &segs, &lbl).await.is_ok() }
+                })
+                .await;
+            }
+            Err(err) => {
+                runtime.api_state.log_event(
+                    "warn",
+                    "media",
+                    "OUTBOUND_IMAGE_BLOCKED",
+                    &format!("拦截非法内联图片外发 ({chat_id}): {err}"),
+                    None,
+                );
+                return false;
+            }
+        }
+    }
+
+    // 其余一律视为本地文件路径（含 file://）：必须通过 UNC/目录白名单 + 流式 8MB + 严格图片魔数校验，绝不回落透传给网关
+    match load_safe_outbound_local_image(trimmed, &runtime.aurabot_dir).await {
+        Ok((trusted_path, buf)) => {
+            send_image_buffer(chat_id, &buf, Some(&trusted_path), "[图片]", |cid, segs, label| {
                 let gw = gateway.clone();
                 let cid_s = cid.to_string();
                 let lbl = label.to_string();
                 async move { gw.send_segments(&cid_s, &segs, &lbl).await.is_ok() }
             })
-            .await;
+            .await
         }
-    }
-    let segs = [OneBotSegment::image(trimmed.to_string())];
-    match gateway.send_segments(chat_id, &segs, "[图片]").await {
-        Ok(_) => true,
         Err(err) => {
             runtime.api_state.log_event(
                 "warn",
                 "media",
-                "IMAGE_SEND_ERR",
-                &format!("发送图片段失败 ({chat_id}): {err}"),
+                "OUTBOUND_IMAGE_BLOCKED",
+                &format!("安全拦截外发本地图片 ({chat_id}): {err}"),
                 None,
             );
             false
@@ -1123,5 +1638,373 @@ pub async fn run_draw_command_job(
                 .send_segments(&chat.chat_id, &[OneBotSegment::text(msg.clone())], &msg)
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_turn(chat: ChatTarget, prompt_text: &str, media: Vec<InboundMediaSegment>) -> TurnSnapshot {
+        TurnSnapshot {
+            session_id: format!("aurabot:{}", chat.chat_id),
+            chat,
+            senders: HashSet::from(["20001".to_string()]),
+            turn_has_owner: true,
+            from_filtered_title: None,
+            filtered_senders: HashSet::new(),
+            filtered_message_ids: HashSet::new(),
+            started_at_ms: 1_700_000_000_000,
+            prompt_text: prompt_text.to_string(),
+            media_segments: media,
+        }
+    }
+
+    #[test]
+    fn test_resolve_model_override_alignment() {
+        let cfg = AurabotConfig::from_json_str(
+            &json!({
+                "model": {
+                    "provider": "ssll",
+                    "model": "deepseek-v4.1-flash",
+                    "reasoningEffort": "low"
+                },
+                "chatModels": {
+                    "privates": {
+                        "10001": { "provider": "anthropic", "model": "claude-sonnet-4", "reasoningEffort": "high" },
+                        "10002": { "provider": "openai", "model": "gpt-4o", "reasoningEffort": "off" }
+                    },
+                    "groups": {
+                        "80001": { "provider": "gemini", "model": "gemini-2.5-flash" }
+                    },
+                    "group:80002": { "provider": "legacy-p", "model": "legacy-m", "reasoningEffort": "medium" },
+                    "privateDefault": { "provider": "p-def", "model": "m-priv-def" },
+                    "groupDefault": { "provider": "g-def", "model": "m-grp-def", "reasoningEffort": "off" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse cfg");
+
+        // 1. privates 精确命中 + reasoningEffort="high" 透传
+        let ov_p1 = resolve_model_override(&cfg, &ChatTarget::private("10001", "Alice"));
+        assert_eq!(ov_p1["provider"], "anthropic");
+        assert_eq!(ov_p1["model"], "claude-sonnet-4");
+        assert_eq!(ov_p1["reasoningEffort"], "high");
+
+        // 2. privates 显式 reasoningEffort="off" 不透传
+        let ov_p2 = resolve_model_override(&cfg, &ChatTarget::private("10002", "Bob"));
+        assert_eq!(ov_p2["provider"], "openai");
+        assert_eq!(ov_p2["model"], "gpt-4o");
+        assert!(ov_p2.get("reasoningEffort").is_none());
+
+        // 3. groups 精确命中，未指定 reasoningEffort 时继承全局非 off 的 "low"
+        let ov_g1 = resolve_model_override(&cfg, &ChatTarget::group("80001", "G1"));
+        assert_eq!(ov_g1["provider"], "gemini");
+        assert_eq!(ov_g1["model"], "gemini-2.5-flash");
+        assert_eq!(ov_g1["reasoningEffort"], "low");
+
+        // 4. 兼容旧扁平键 chatModels["group:80002"]
+        let ov_g2 = resolve_model_override(&cfg, &ChatTarget::group("80002", "G2"));
+        assert_eq!(ov_g2["provider"], "legacy-p");
+        assert_eq!(ov_g2["model"], "legacy-m");
+        assert_eq!(ov_g2["reasoningEffort"], "medium");
+
+        // 5. 未命中精确键时走 privateDefault / groupDefault
+        let ov_p_def = resolve_model_override(&cfg, &ChatTarget::private("99999", "Other"));
+        assert_eq!(ov_p_def["provider"], "p-def");
+        assert_eq!(ov_p_def["model"], "m-priv-def");
+        assert_eq!(ov_p_def["reasoningEffort"], "low");
+
+        let ov_g_def = resolve_model_override(&cfg, &ChatTarget::group("99999", "OtherG"));
+        assert_eq!(ov_g_def["provider"], "g-def");
+        assert_eq!(ov_g_def["model"], "m-grp-def");
+        assert!(ov_g_def.get("reasoningEffort").is_none());
+
+        // 6. 无 chatModels 时回退全局 model，且全局 reasoningEffort="off" 不透传
+        let cfg_off = AurabotConfig::from_json_str(
+            &json!({
+                "model": {
+                    "provider": "deepseek-official",
+                    "model": "deepseek-chat",
+                    "reasoningEffort": "off"
+                }
+            })
+            .to_string(),
+        )
+        .expect("parse cfg_off");
+        let ov_global = resolve_model_override(&cfg_off, &ChatTarget::private("10001", "Alice"));
+        assert_eq!(ov_global["provider"], "deepseek-official");
+        assert_eq!(ov_global["model"], "deepseek-chat");
+        assert!(ov_global.get("reasoningEffort").is_none());
+    }
+
+    #[test]
+    fn test_split_static_system_prompt_and_dynamic_context() {
+        let tmp = std::env::temp_dir().join(format!(
+            "as-kernel-turn-dyn-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = AurabotConfig::from_json_str(
+            &json!({
+                "mood": { "enabled": true },
+                "memory": { "enabled": true, "recallCount": 5 }
+            })
+            .to_string(),
+        )
+        .expect("cfg");
+
+        let now = now_millis();
+        // 写入动态心情与长期记忆
+        std::fs::write(
+            tmp.join("mood.json"),
+            json!({
+                "valence": 0.65,
+                "energy": 0.72,
+                "updatedAt": now,
+                "reason": "今天阳光很好"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("memories.json"),
+            json!([
+                {
+                    "id": "m1",
+                    "text": "用户甲喜欢拿铁和蓝紫色星空主题",
+                    "tags": ["偏好", "拿铁"],
+                    "chatId": "private:20001",
+                    "importance": 0.9,
+                    "at": now
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+
+        let turn = sample_turn(
+            ChatTarget::private("20001", "用户甲"),
+            "我今天想喝拿铁",
+            Vec::new(),
+        );
+
+        let static_sys = build_static_system_prompt_parts("你是小助手，温和清醒。", &cfg, &turn);
+        let dyn_ctx = build_dynamic_context_from_dir(&tmp, &cfg, &turn, now);
+
+        assert!(static_sys.contains("你是小助手，温和清醒。"));
+        assert!(!static_sys.contains("【相关长期记忆】"));
+        assert!(!static_sys.contains("用户甲喜欢拿铁"));
+        assert!(!static_sys.contains("当前心情"));
+
+        assert!(dyn_ctx.contains("【相关长期记忆】"));
+        assert!(dyn_ctx.contains("用户甲喜欢拿铁"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_collect_turn_images_and_payload_with_mock_get_image() {
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        // 构造一个 2 帧最小 GIF89a
+        let mut gif_bytes: Vec<u8> = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&[0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00]);
+        gif_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+        for _ in 0..2 {
+            gif_bytes.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            gif_bytes.extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+            gif_bytes.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00]);
+        }
+        gif_bytes.push(0x3B);
+
+        let png_b64 = EncodedTurnImage::from_bytes(&png_bytes, None).unwrap().data;
+        let gif_b64 = EncodedTurnImage::from_bytes(&gif_bytes, None).unwrap().data;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let png_b64_srv = png_b64.clone();
+        let gif_b64_srv = gif_b64.clone();
+        let server = tokio::spawn(async move {
+            // 响应两次 /get_image（1 张 PNG + 1 张动图 GIF）
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let b64 = if req.contains("anim.gif") {
+                    &gif_b64_srv
+                } else {
+                    &png_b64_srv
+                };
+                let body = json!({
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": { "base64": b64 }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = OneBotClient::new(format!("http://{addr}"), "", "", "");
+        let segments = vec![
+            InboundMediaSegment {
+                seg_type: "image".into(),
+                file: "photo.png".into(),
+                url: None,
+                summary: Some("风景照".into()),
+                sub_type: Some(0),
+                emoji_id: None,
+            },
+            InboundMediaSegment {
+                seg_type: "image".into(),
+                file: "photo.png".into(), // 重复 file 应去重
+                url: None,
+                summary: None,
+                sub_type: Some(0),
+                emoji_id: None,
+            },
+            InboundMediaSegment {
+                seg_type: "mface".into(),
+                file: "anim.gif".into(),
+                url: None,
+                summary: Some("[动画表情]".into()),
+                sub_type: Some(1),
+                emoji_id: Some("e1".into()),
+            },
+        ];
+
+        // 1. vision_mode = "off" 时直接返回空，不发任何网络请求
+        let (off_imgs, off_anim) =
+            collect_turn_images_with_client("off", &segments, Some(&client), 10, |_, _| {}).await;
+        assert!(off_imgs.is_empty());
+        assert!(!off_anim);
+
+        // 2. vision_mode = "auto" 拉取 2 张去重后的图，并识别动图
+        let mut warns = Vec::new();
+        let (imgs, has_anim) =
+            collect_turn_images_with_client("auto", &segments, Some(&client), 10, |code, msg| {
+                warns.push((code.to_string(), msg));
+            })
+            .await;
+        assert!(warns.is_empty(), "unexpected warns: {warns:?}");
+        assert_eq!(imgs.len(), 2);
+        assert!(has_anim);
+        assert_eq!(imgs[0].media_type, "image/png");
+        assert_eq!(imgs[0].data, png_b64);
+        assert!(!imgs[0].is_animated);
+        assert_eq!(imgs[1].media_type, "image/gif");
+        assert_eq!(imgs[1].data, gif_b64);
+        assert!(imgs[1].is_animated);
+
+        // 3. 验证 turn payload 结构
+        let cfg = AurabotConfig::default();
+        let turn = sample_turn(ChatTarget::private("20001", "用户甲"), "你看这两张图", segments);
+        let user_msg = format_user_message_with_animation_hint(&turn.prompt_text, has_anim);
+        assert!(user_msg.contains("动图/GIF"));
+        let payload = build_core_turn_payload(
+            &turn,
+            &cfg,
+            "20001",
+            "用户甲",
+            "静态人设",
+            "动态心情与记忆",
+            &user_msg,
+            vec![],
+            Value::Null,
+            &imgs,
+            "auto",
+        );
+        assert_eq!(payload["visionMode"], "auto");
+        assert_eq!(payload["dynamicContext"], "动态心情与记忆");
+        assert_eq!(payload["systemPrompt"], "静态人设");
+        assert_eq!(payload["images"].as_array().map(|a| a.len()), Some(2));
+        assert_eq!(payload["images"][0]["type"], "image");
+        assert_eq!(payload["images"][0]["mediaType"], "image/png");
+        assert_eq!(payload["images"][1]["mediaType"], "image/gif");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_p2_outbound_image_blocks_arbitrary_files_and_allows_trusted_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "as-kernel-p2-img-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let stickers = base.join("stickers");
+        let cache = base.join("cache");
+        let generated = base.join("generated");
+        std::fs::create_dir_all(&stickers).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&generated).unwrap();
+
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+
+        // 敏感文件放在 aurabot_dir 根部，以及伪造为 .png 后缀的文本文件放在 cache
+        let cfg_file = base.join("config.json");
+        let dpapi_file = base.join("secrets.dpapi");
+        let outside_png = base.join("outside.png");
+        let fake_img = cache.join("fake_secret.png");
+        let ok_sticker = stickers.join("happy.png");
+        let ok_generated = generated.join("art.png");
+
+        std::fs::write(&cfg_file, br#"{"apiKey":"sk-secret"}"#).unwrap();
+        std::fs::write(&dpapi_file, b"DPAPI_SECRET_BLOB").unwrap();
+        std::fs::write(&outside_png, &png_bytes).unwrap();
+        std::fs::write(&fake_img, b"NOT A REAL IMAGE").unwrap();
+        std::fs::write(&ok_sticker, &png_bytes).unwrap();
+        std::fs::write(&ok_generated, &png_bytes).unwrap();
+
+        // 1. 严禁读取 config.json / .dpapi / 非受信子目录文件 / UNC / 设备路径
+        for blocked in [
+            cfg_file.to_string_lossy().to_string(),
+            dpapi_file.to_string_lossy().to_string(),
+            outside_png.to_string_lossy().to_string(),
+            r"\\attacker.example\share\a.png".to_string(),
+            r"\\?\C:\Windows\a.png".to_string(),
+            "file://attacker/share/a.png".to_string(),
+        ] {
+            let res = load_safe_outbound_local_image(&blocked, &base).await;
+            assert!(res.is_err(), "outbound image must block: {blocked}");
+        }
+
+        // 2. 受信目录内的非图片文件必须被魔数校验拦截
+        let err_fake = load_safe_outbound_local_image(&fake_img.to_string_lossy(), &base)
+            .await
+            .unwrap_err();
+        assert!(err_fake.contains("魔数"));
+
+        // 3. 受信子目录 stickers / generated 内的合法 PNG 必须放行
+        let (_, b1) = load_safe_outbound_local_image(&ok_sticker.to_string_lossy(), &base)
+            .await
+            .expect("trusted sticker PNG should be allowed");
+        assert_eq!(b1, png_bytes);
+
+        let (_, b2) = load_safe_outbound_local_image(&ok_generated.to_string_lossy(), &base)
+            .await
+            .expect("trusted generated PNG should be allowed");
+        assert_eq!(b2, png_bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

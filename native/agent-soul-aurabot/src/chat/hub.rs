@@ -18,11 +18,13 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::chat::group_policy::policy_for;
+use crate::chat::inbound::InboundMediaSegment;
 use crate::chat::outbound_guard::{
     clean_outbound_text, sanitize_outbound_segments_for_filtered_title,
 };
 use crate::chat::title_filter::TitleFilter;
 use crate::config::AurabotConfig;
+use crate::media::MAX_TURN_IMAGES;
 use crate::onebot::{now_millis, OneBotSegment};
 
 /// 改道走 `outbox.send` / `outbox.poke` 的 3 个发送动作。
@@ -217,6 +219,10 @@ pub struct BufferedMessage {
     pub is_self: bool,
     pub from_owner: bool,
     pub filtered_title: Option<String>,
+    #[serde(default)]
+    pub images: Vec<InboundMediaSegment>,
+    #[serde(default)]
+    pub stickers: Vec<InboundMediaSegment>,
 }
 
 /// 连发防抖合并桶（每个 `chat_id` 一份）。
@@ -269,6 +275,7 @@ pub struct TurnSnapshot {
     pub filtered_message_ids: HashSet<String>,
     pub started_at_ms: u64,
     pub prompt_text: String,
+    pub media_segments: Vec<InboundMediaSegment>,
 }
 
 #[derive(Default)]
@@ -324,6 +331,8 @@ impl ChatHub {
             is_self: true,
             from_owner: false,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         };
         let hist = guard.history.entry(chat.chat_id.clone()).or_default();
         hist.push_back(entry);
@@ -441,6 +450,7 @@ impl ChatHub {
                     .filter(|m| m.filtered_title.is_some())
                     .filter_map(|m| m.message_id.map(|id| id.to_string()))
                     .collect();
+                let media_segments = collect_bucket_media_segments(&bucket.messages);
                 let snap = TurnSnapshot {
                     session_id: session_id.clone(),
                     chat: bucket.chat,
@@ -451,6 +461,7 @@ impl ChatHub {
                     filtered_message_ids,
                     started_at_ms: now_ms,
                     prompt_text,
+                    media_segments,
                 };
                 guard.active_turns.insert(session_id, snap.clone());
                 turns.push(snap);
@@ -636,6 +647,35 @@ pub fn build_turn_prompt(bucket: &DebounceBucket) -> String {
         filtered_hint,
         lines.join("\n")
     )
+}
+
+/// 从防抖合并桶中按 `[...m.stickers, ...m.images]` 顺序收集媒体段，按非空 `url`/`file` 去重并截断至 `MAX_TURN_IMAGES`。
+fn collect_bucket_media_segments(messages: &[BufferedMessage]) -> Vec<InboundMediaSegment> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<InboundMediaSegment> = Vec::new();
+    for m in messages {
+        for seg in m.stickers.iter().chain(m.images.iter()) {
+            let key = seg
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let f = seg.file.trim();
+                    (!f.is_empty()).then_some(f)
+                });
+            let Some(k) = key else {
+                continue;
+            };
+            if seen.insert(k.to_string()) {
+                out.push(seg.clone());
+                if out.len() >= MAX_TURN_IMAGES {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 便于多模块共享的 `ChatHub` 引用别名。

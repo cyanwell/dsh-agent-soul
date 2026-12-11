@@ -323,10 +323,171 @@ test('3. Zero lingering imports of deleted legacy JS AuraBot files across src/ a
   assert.match(studioJs, /data-bind="qzoneSocial\.enabled"/);
   assert.match(studioJs, /\['pass', 'gate', 'broker'\]/);
   assert.match(studioJs, /\['auto', 'on', 'off'\]/);
+  assert.doesNotMatch(studioJs, /data-bind="visionModel\.model"/);
   assert.doesNotMatch(studioJs, /\/aurabot\/api\/state/);
   assert.doesNotMatch(studioJs, /\/aurabot\/api\/snowluma\//);
   assert.doesNotMatch(eventsHtml, /\/aurabot\/api\/snowluma\//);
   assert.match(eventsHtml, /\/api\/aurabot\/rust\/api\/snowluma\/start/);
   assert.match(eventsHtml, /\/api\/aurabot\/rust\/api\/snowluma\/stop/);
   assert.match(eventsHtml, /\/api\/aurabot\/rust\/api\/snowluma\/attach/);
+});
+
+test('4. Wave 0: dynamicContext via runtimeContext, visionMode (auto/on/off), unready provider warn, and vision-reject auto-retry', async () => {
+  const dir = makeTmpDir('as-ab-wave0-vision-');
+  try {
+    const store = new SessionStore(dir);
+    const sampleImg = {
+      type: 'image',
+      mediaType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    };
+
+    // A) dynamicContext 走 runtimeContext（不污染 systemContext）+ provider 未就绪打 warn
+    const logsA = [];
+    const seenA = [];
+    const llmA = {
+      provider: 'ssll',
+      model: 'deepseek-v4.1-flash',
+      ready: (pid) => !pid || pid === 'ssll',
+      resolveProfile: (opts) => ({
+        provider: (opts && opts.provider) || 'ssll',
+        model: (opts && opts.model) || 'deepseek-v4.1-flash',
+      }),
+      async chat() { return { text: 'unused', usage: {} }; },
+    };
+    const loopA = {
+      llm: llmA,
+      async turn(_sid, _onEv, opts) {
+        seenA.push({
+          systemContext: opts.systemContext ? opts.systemContext() : '',
+          runtimeContext: opts.runtimeContext ? opts.runtimeContext() : '',
+          latestImages: opts.latestImages || [],
+          llmCall: opts.llmCall,
+        });
+        return { text: '看懂了这张自定义模型直传图', usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 } };
+      },
+    };
+
+    const resA = await executeInternalAurabotTurn({
+      chatKey: 'private:1001',
+      userMessage: '你看这张图',
+      systemPrompt: '静态人设与规则',
+      dynamicContext: '当前心情：开心\n\n【相关长期记忆】\n- 喜欢拿铁',
+      images: [sampleImg],
+      visionMode: 'auto',
+      modelOverride: { provider: 'deepseek-exclusive', model: 'deepseek-chat', reasoningEffort: 'low' },
+    }, { llm: llmA, loop: loopA, store, config: { workspace: dir }, log: (m) => logsA.push(m) });
+
+    assert.equal(resA.ok, true);
+    assert.equal(seenA.length, 1);
+    assert.equal(seenA[0].systemContext, '静态人设与规则');
+    assert.ok(!seenA[0].systemContext.includes('当前心情'));
+    assert.ok(seenA[0].runtimeContext.includes('当前心情：开心'));
+    assert.ok(seenA[0].runtimeContext.includes('喜欢拿铁'));
+    // 未知自定义模型 ssll/deepseek-v4.1-flash 在 auto 模式下必须直传图片
+    assert.equal(seenA[0].latestImages.length, 1);
+    assert.ok(logsA.some((l) => l.includes('[warn]') && l.includes('deepseek-exclusive')), 'unready provider should emit warn log');
+
+    // B) visionMode=auto 命中明确 preset 纯文本模型 (deepseek-official / deepseek-chat) 时剥离图片；visionMode=on 强制直传；visionMode=off 剥离
+    const seenB = [];
+    const llmDeepSeek = {
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      ready: () => true,
+      resolveProfile: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }),
+      async chat() { return { text: 'unused', usage: {} }; },
+    };
+    const loopB = {
+      llm: llmDeepSeek,
+      async turn(_sid, _onEv, opts) {
+        seenB.push({ latestImages: opts.latestImages || [] });
+        return { text: 'ok', usage: {} };
+      },
+    };
+
+    await executeInternalAurabotTurn({
+      chatKey: 'private:1002',
+      userMessage: '发图测试 auto',
+      images: [sampleImg],
+      visionMode: 'auto',
+    }, { llm: llmDeepSeek, loop: loopB, store, config: { workspace: dir } });
+    assert.equal(seenB[0].latestImages.length, 0, 'auto mode must strip images for preset text-only deepseek-chat');
+
+    await executeInternalAurabotTurn({
+      chatKey: 'private:1002',
+      userMessage: '发图测试 on',
+      images: [sampleImg],
+      visionMode: 'on',
+    }, { llm: llmDeepSeek, loop: loopB, store, config: { workspace: dir } });
+    assert.equal(seenB[1].latestImages.length, 1, 'on mode must force-pass images');
+
+    await executeInternalAurabotTurn({
+      chatKey: 'private:1002',
+      userMessage: '发图测试 off',
+      images: [sampleImg],
+      visionMode: 'off',
+    }, { llm: llmA, loop: loopB, store, config: { workspace: dir } });
+    assert.equal(seenB[2].latestImages.length, 0, 'off mode must strip images');
+
+    // C) 上游带图直传抛拒图错误 -> 自动去图重试一次并提示用户（AgentLoop 路径 + 直调 LlmClient 路径）
+    const loopCallsC = [];
+    const loopReject = {
+      llm: llmA,
+      async turn(_sid, _onEv, opts) {
+        loopCallsC.push({
+          imgs: (opts.latestImages || []).length,
+          rt: opts.runtimeContext ? opts.runtimeContext() : '',
+        });
+        if (opts.latestImages && opts.latestImages.length > 0) {
+          throw new Error('HTTP 400: this model does not support image_url inputs');
+        }
+        return { text: '抱歉，我当前使用的模型暂时看不到图片哦', usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 } };
+      },
+    };
+    const resC = await executeInternalAurabotTurn({
+      chatKey: 'private:1003',
+      userMessage: '看看这是什么',
+      images: [sampleImg],
+      visionMode: 'on',
+    }, { llm: llmA, loop: loopReject, store, config: { workspace: dir } });
+    assert.equal(resC.ok, true);
+    assert.equal(loopCallsC.length, 2, 'must retry once without images after vision reject');
+    assert.equal(loopCallsC[0].imgs, 1);
+    assert.equal(loopCallsC[1].imgs, 0);
+    assert.ok(loopCallsC[1].rt.includes('不支持直接看图'));
+
+    // 直调 LlmClient.chat 路径拒图重试
+    const directCallsD = [];
+    const llmRejectDirect = {
+      provider: 'ssll',
+      model: 'custom-text-model',
+      ready: () => true,
+      resolveProfile: () => ({ provider: 'ssll', model: 'custom-text-model' }),
+      async chat(messages) {
+        directCallsD.push(messages);
+        const last = messages[messages.length - 1];
+        if (Array.isArray(last.content)) {
+          throw new Error('400 Bad Request: multimodal vision is not supported');
+        }
+        return { text: '直调无图重试回复', usage: { promptTokens: 8, completionTokens: 4, totalTokens: 12 } };
+      },
+    };
+    const resD = await executeInternalAurabotTurn({
+      chatKey: 'private:1004',
+      systemPrompt: '静态系统提示',
+      dynamicContext: '动态心情',
+      userMessage: '看图',
+      images: [sampleImg],
+      visionMode: 'on',
+    }, { llm: llmRejectDirect, config: { workspace: dir } });
+    assert.equal(resD.ok, true);
+    assert.equal(resD.reply, '直调无图重试回复');
+    assert.equal(directCallsD.length, 2);
+    // 静态 system 消息严禁掺入动态心情
+    assert.equal(directCallsD[0][0].content, '静态系统提示');
+    assert.equal(typeof directCallsD[1][directCallsD[1].length - 1].content, 'string');
+    assert.ok(directCallsD[1][directCallsD[1].length - 1].content.includes('不支持直接看图'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

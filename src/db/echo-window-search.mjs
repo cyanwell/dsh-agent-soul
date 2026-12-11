@@ -16,7 +16,8 @@
 //     每个 BLOB 构造一个 Uint8Array —— 21 万次分配，不是磁盘。）
 //   现在向量矩阵由 echo-vector-cache.mjs 常驻内存：首次 ~8.7s，之后 **~0.3s**。
 
-import { loadWindowMatrix, assertFreshRows, readEchoAuthority } from './echo-vector-cache.mjs';
+import { loadWindowMatrix, assertFreshRows, readEchoAuthority, strictMode } from './echo-vector-cache.mjs';
+import { searchTernaryKernel, isTernaryEnabled } from './echo-ternary-client.mjs';
 // 2026-11-27: parallel scoring. Falls back to the serial loop whenever the fast path
 // is unavailable, so this import can never make a search fail.
 import { parallelScores } from './echo-window-scan-pool.mjs';
@@ -326,4 +327,280 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
   }));
 
   return { modelKey, granularity: 'sentence-window', store: storeLabel, scanned: n, authority: { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId:'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation }, generation: authority.generation, state: authority.state, results };
+}
+
+function resolveDbFilePath(db) {
+  if (!db || typeof db.prepare !== 'function') return null;
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r.name === 'main') || rows[0];
+    const file = main && main.file ? String(main.file).trim() : '';
+    if (!file || file === ':memory:') return null;
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+function hydrateMetaWindowHits(metaDb, libraryDir, echoSourceId, modelKey, rawHits, limit) {
+  const srcMeta = metaDb.prepare('SELECT namespace FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
+  const namespace = (srcMeta && srcMeta.namespace) || 'log';
+  const uniqueOrds = Array.from(new Set(rawHits.map((r) => Number(r.wordOrd)).filter((n) => Number.isFinite(n))));
+  // 严格交付前校验：任何一条入选词条 content_hash 漂移立即抛 ECHO_WINDOW_STALE
+  assertFreshRows(metaDb, 'window', echoSourceId, modelKey, uniqueOrds);
+
+  const wordMap = new Map();
+  if (uniqueOrds.length > 0) {
+    const ph = uniqueOrds.map(() => '?').join(',');
+    const rows = metaDb.prepare(
+      'SELECT word_ord, session, seq FROM echo_words WHERE echo_source_id=? AND word_ord IN (' + ph + ')',
+    ).all(echoSourceId, ...uniqueOrds);
+    for (const r of rows) {
+      wordMap.set(Number(r.word_ord), {
+        ptr: makePtr(namespace, r.session, Number(r.seq)),
+        tier: 'hot',
+        shard: null,
+      });
+    }
+  }
+
+  const out = [];
+  for (const r of rawHits) {
+    const wordOrd = Number(r.wordOrd);
+    let loc = wordMap.get(wordOrd);
+    if (!loc) {
+      loc = resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOrd, null);
+    }
+    if (!loc) continue;
+    out.push({
+      score: Number(r.score),
+      ptr: loc.ptr,
+      wordOrd,
+      windowOrd: Number(r.windowOrd),
+      charStart: Number(r.charStart),
+      charEnd: Number(r.charEnd),
+    });
+  }
+
+  out.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const pc = String(a.ptr).localeCompare(String(b.ptr));
+    if (pc !== 0) return pc;
+    return a.windowOrd - b.windowOrd;
+  });
+  return out.slice(0, limit);
+}
+
+function hydrateExternalVecWindowHits(metaDb, vecDb, libraryDir, echoSourceId, modelKey, rawHits, limit) {
+  const srcMeta = metaDb.prepare('SELECT namespace FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
+  const namespace = (srcMeta && srcMeta.namespace) || 'log';
+  const hashStmt = vecDb.prepare(
+    'SELECT source_content_hash FROM echo_word_windows WHERE echo_source_id=? AND word_ord=? AND window_ord=? AND model_key=?',
+  );
+  const out = [];
+  for (const r of rawHits) {
+    const wordOrd = Number(r.wordOrd);
+    const windowOrd = Number(r.windowOrd);
+    const rowMeta = hashStmt.get(echoSourceId, wordOrd, windowOrd, modelKey);
+    const expectedHash = rowMeta ? rowMeta.source_content_hash : null;
+    const loc = resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOrd, expectedHash);
+    if (!loc) continue;
+    out.push({
+      score: Number(r.score),
+      ptr: loc.ptr,
+      wordOrd,
+      windowOrd,
+      charStart: Number(r.charStart),
+      charEnd: Number(r.charEnd),
+      tier: loc.tier,
+      shard: loc.shard,
+    });
+  }
+  out.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const pc = String(a.ptr).localeCompare(String(b.ptr));
+    if (pc !== 0) return pc;
+    return a.windowOrd - b.windowOrd;
+  });
+  return out.slice(0, limit);
+}
+
+/**
+ * 异步句窗向量检索热路径（ECHO-T0 加速通道）：
+ *   - 绝不改变同步 `searchWindowVectors()` 签名与契约；
+ *   - 仅在异步热路径（echo-hybrid-search / mcp-tools）调用；
+ *   - `strictMode()` 或 `AGENT_SOUL_ECHO_TERNARY=off` 或 `:memory:` 库自动旁路；
+ *   - Rust Kernel 离线 / 超时(>50ms) / 预热中(warming) / 断路器开启 → 零 stderr 瞬间无感回落同步 `searchWindowVectors`；
+ *   - 命中 Rust Top-K 后强制执行 `assertFreshRows` / `source_content_hash` 校验，100% 守住 `ECHO_WINDOW_STALE` fail-closed 契约。
+ */
+export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
+  const modelKey = options.modelKey;
+  if (typeof modelKey !== 'string' || !/^[0-9a-f]{64}$/.test(modelKey)) {
+    throw Object.assign(new Error(MSG.MODEL_REQUIRED), { code: 'ECHO_WINDOW_MODEL_REQUIRED' });
+  }
+  const echoSourceId = options.echoSourceId;
+  if (!echoSourceId) throw Object.assign(new Error(MSG.INCOMPLETE), { code: 'ECHO_WINDOW_SOURCE_REQUIRED' });
+
+  // strictMode / 灰度关 / 显式禁用 → 直接走同步严格路径
+  if (strictMode() || !isTernaryEnabled() || options.disableTernary === true) {
+    return searchWindowVectors(db, queryVector, options);
+  }
+
+  const dbPath = resolveDbFilePath(db);
+  if (!dbPath) {
+    return searchWindowVectors(db, queryVector, options);
+  }
+
+  const limit = Math.min(100, Math.max(1, Number(options.limit) || 10));
+  const authority = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
+  const libraryDir = options.libraryDir || resolveLibraryDirFromMetaDb(db);
+
+  // 解析目标向量存储（兼容 meta.sqlite 单库与 vectors.sqlite 分库）
+  let vecDbPath = null;
+  let ownedExtStore = null;
+  let activeVecDb = null;
+  let dim = 0;
+  let winState = null;
+  let useExternal = false;
+
+  try {
+    if (options.vectorDb) {
+      activeVecDb = options.vectorDb;
+      vecDbPath = resolveDbFilePath(options.vectorDb);
+    } else if (options.preferMetaOnly !== true) {
+      const resolvedVecPath = resolveVectorsDbForMetaDb(db);
+      if (resolvedVecPath) {
+        ownedExtStore = openVectorsStore(resolvedVecPath, { readOnly: true });
+        activeVecDb = ownedExtStore.db;
+        vecDbPath = resolvedVecPath;
+      }
+    }
+
+    if (activeVecDb && vecDbPath) {
+      const extModel = activeVecDb.prepare('SELECT * FROM echo_vector_models WHERE model_key=?').get(modelKey);
+      if (extModel) {
+        const extStats = windowTableStats(activeVecDb, echoSourceId, modelKey);
+        const metaStats = windowTableStats(db, echoSourceId, modelKey);
+        if (extStats.count === 0) {
+          if (metaStats.count === 0) {
+            throw Object.assign(new Error(MSG.INCOMPLETE), { code: 'ECHO_WINDOW_SOURCE_EMPTY' });
+          }
+        } else {
+          const extState = readWindowVectorState(activeVecDb, echoSourceId, modelKey, { vectorDb: activeVecDb });
+          let extGenLags = false;
+          try {
+            const genRow = activeVecDb.prepare('SELECT v FROM vectors_store_meta WHERE k=?').get('source_generation:' + String(echoSourceId));
+            if (genRow && Number.isFinite(Number(genRow.v)) && Number(genRow.v) < authority.generation) {
+              extGenLags = true;
+            }
+          } catch { /* ignore */ }
+          const extLagsBehindMeta = metaStats.count > 0 && (extStats.count < metaStats.count || extStats.maxOrd < metaStats.maxOrd);
+          if (!extState.rebuilding && !extGenLags && !extLagsBehindMeta) {
+            useExternal = true;
+            dim = Number(extModel.dimension);
+            winState = extState;
+          } else if (metaStats.count === 0) {
+            if (extState.rebuilding) {
+              throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
+            }
+            if (extGenLags) {
+              throw Object.assign(new Error(MSG.STALE), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, actualGeneration: authority.generation } });
+            }
+          }
+        }
+      }
+    }
+
+    if (!useExternal) {
+      const model = db.prepare('SELECT * FROM echo_vector_models WHERE model_key=?').get(modelKey);
+      if (!model) throw Object.assign(new Error(MSG.MODEL_NOT_FOUND), { code: 'ECHO_WINDOW_MODEL_NOT_FOUND' });
+      dim = Number(model.dimension);
+      winState = readWindowVectorState(db, echoSourceId, modelKey, { preferMetaOnly: true });
+      if (winState.rebuilding) {
+        throw Object.assign(new Error('ECHO window vectors are being rebuilt'), { code: 'ECHO_WINDOW_STALE', details: { sourceId: echoSourceId, modelKey, rebuilding: true } });
+      }
+    }
+
+    if (!queryVector || queryVector.length !== dim) {
+      throw Object.assign(new Error(MSG.VECTOR_DIM), { code: 'ECHO_WINDOW_DIMENSION_MISMATCH' });
+    }
+
+    // 仅支持 64 维对齐向量走位切片三进制内核（其余维度静默回落同步版）
+    if (dim < 64 || (dim % 64) !== 0) {
+      return searchWindowVectors(db, queryVector, options);
+    }
+
+    const ternaryRes = await searchTernaryKernel(
+      {
+        dbPath,
+        vecDbPath: useExternal ? vecDbPath : null,
+        libraryDir,
+        echoSourceId,
+        modelKey,
+        dim,
+        limit,
+        sourceGeneration: authority.generation,
+        revision: winState.revision,
+        rebuildRevision: winState.rebuildRevision,
+      },
+      queryVector,
+      {
+        kernelEndpoint: options.kernelEndpoint || null,
+        timeoutMs: options.ternaryTimeoutMs,
+      },
+    );
+
+    if (ternaryRes && ternaryRes.ok === true && ternaryRes.ready === true && Array.isArray(ternaryRes.results)) {
+      const results = useExternal
+        ? hydrateExternalVecWindowHits(db, activeVecDb, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit)
+        : hydrateMetaWindowHits(db, libraryDir, echoSourceId, modelKey, ternaryRes.results, limit);
+
+      // 交付前二次复核权威代次与重建状态，杜绝并发重建窗口漂移
+      const afterAuth = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE');
+      const afterState = useExternal
+        ? readWindowVectorState(activeVecDb, echoSourceId, modelKey, { vectorDb: activeVecDb })
+        : readWindowVectorState(db, echoSourceId, modelKey, { preferMetaOnly: true });
+      if (
+        afterAuth.generation !== authority.generation
+        || afterState.rebuilding
+        || afterState.rebuildRevision !== winState.rebuildRevision
+      ) {
+        throw Object.assign(new Error('ECHO window state changed during ternary search'), {
+          code: 'ECHO_WINDOW_STALE',
+        });
+      }
+
+      return {
+        modelKey,
+        granularity: 'sentence-window',
+        store: useExternal ? 'vectors.sqlite (ternary-t0)' : 'meta.sqlite (ternary-t0)',
+        mode: 'ternary-t0',
+        scanned: Number(ternaryRes.scanned) || 0,
+        ternary: {
+          simdTier: ternaryRes.simdTier || null,
+          stage0Ms: ternaryRes.stage0Ms ?? null,
+          stage1Ms: ternaryRes.stage1Ms ?? null,
+          totalMs: ternaryRes.totalMs ?? null,
+          oversampledM: ternaryRes.oversampledM ?? null,
+          deltaScanned: ternaryRes.deltaScanned ?? 0,
+        },
+        authority: {
+          sourceId: authority.sourceId,
+          generation: authority.generation,
+          state: authority.state,
+          snapshotId: 'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation,
+        },
+        generation: authority.generation,
+        state: authority.state,
+        results,
+      };
+    }
+  } finally {
+    if (ownedExtStore) {
+      try { ownedExtStore.close(); } catch { /* ignore */ }
+    }
+  }
+
+  // Kernel 离线 / 超时 / warming / 断路器开 → 零报错、零 stderr 无感回落同步版
+  return searchWindowVectors(db, queryVector, options);
 }

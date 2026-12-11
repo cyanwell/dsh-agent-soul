@@ -8,18 +8,23 @@
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use chrono::{DateTime, Local};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use url::Url;
+use serde_json::Value;
+use tokio::io::AsyncReadExt as _;
+use url::{Host, Url};
 
 use crate::chat::hub::{ChatKind, ChatTarget};
+use crate::chat::inbound::InboundMediaSegment;
 use crate::config::AurabotConfig;
-use crate::onebot::{now_millis, OneBotSegment};
+use crate::onebot::{now_millis, OneBotClient, OneBotSegment};
 
 /// SnowLuma OneBot HTTP 单体请求上限 2MB（base64 膨胀 1.33x，超过 1MB 原图必须优先走 `file:///`）。
 pub const BASE64_SAFE_MAX_BYTES: usize = 1024 * 1024;
@@ -27,35 +32,672 @@ pub const BASE64_SAFE_MAX_BYTES: usize = 1024 * 1024;
 /// `file:///` 失败时允许回落 `base64://` 的体积硬上限（1400 KB），超大禁止硬塞避免触发网关 `ECONNRESET`。
 pub const BASE64_FALLBACK_MAX_BYTES: usize = 1400 * 1024;
 
+/// 单回合最多直传给多模态模型的图片/表情包数量上限。
+pub const MAX_TURN_IMAGES: usize = 8;
+
+/// 单张入站图片拉取的原始字节上限（8 MB）。
+pub const MAX_SINGLE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 单回合全部入站图片的原始字节累计上限（12 MB）。
+pub const MAX_TURN_TOTAL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
+/// 单张入站图片下载超时（秒）。
+pub const IMAGE_FETCH_TIMEOUT_SECS: u64 = 15;
+
+const MAX_IMAGE_REDIRECT_HOPS: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageFormatInfo {
     pub ext: &'static str,
     pub mime: &'static str,
 }
 
-/// 通过文件魔数识别常见图片格式（`jpg` / `gif` / `webp` / `png`）。
-pub fn detect_image_format(buf: &[u8]) -> ImageFormatInfo {
+/// 严格按文件头魔数识别 PNG / JPEG / GIF / WEBP，绝不把 HTML / JSON / 空字节误认成图片。
+pub fn detect_strict_image_format(buf: &[u8]) -> Option<ImageFormatInfo> {
+    if buf.len() >= 8 && &buf[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ImageFormatInfo {
+            ext: "png",
+            mime: "image/png",
+        });
+    }
     if buf.len() >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF {
-        return ImageFormatInfo {
+        return Some(ImageFormatInfo {
             ext: "jpg",
             mime: "image/jpeg",
-        };
+        });
     }
     if buf.len() >= 6 && (&buf[..6] == b"GIF87a" || &buf[..6] == b"GIF89a") {
-        return ImageFormatInfo {
+        return Some(ImageFormatInfo {
             ext: "gif",
             mime: "image/gif",
-        };
+        });
     }
     if buf.len() >= 12 && &buf[..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
-        return ImageFormatInfo {
+        return Some(ImageFormatInfo {
             ext: "webp",
             mime: "image/webp",
-        };
+        });
     }
-    ImageFormatInfo {
+    None
+}
+
+/// 通过文件魔数识别常见图片格式（`jpg` / `gif` / `webp` / `png`），未知默认兜底 `png`（兼容旧画作落盘调用）。
+pub fn detect_image_format(buf: &[u8]) -> ImageFormatInfo {
+    detect_strict_image_format(buf).unwrap_or(ImageFormatInfo {
         ext: "png",
         mime: "image/png",
+    })
+}
+
+/// 纯字节流 GIF 帧计数（零外部依赖，支持 GIF87a / GIF89a、全局/局部调色板与各类扩展块）。
+pub fn count_gif_frames(buf: &[u8]) -> usize {
+    if buf.len() < 13 || (&buf[..6] != b"GIF87a" && &buf[..6] != b"GIF89a") {
+        return 0;
+    }
+    let mut pos = 13usize;
+    let lsd_packed = buf[10];
+    if (lsd_packed & 0x80) != 0 {
+        let gct_size = 3usize * (1usize << ((lsd_packed & 0x07) + 1));
+        pos = pos.saturating_add(gct_size);
+    }
+
+    let mut frames = 0usize;
+    while pos < buf.len() {
+        match buf[pos] {
+            0x3B => break, // GIF Trailer
+            0x00 => {
+                pos += 1;
+            }
+            0x21 => {
+                // Extension block: 0x21 <label> <sub-blocks...> 0x00
+                if pos + 2 > buf.len() {
+                    break;
+                }
+                pos += 2;
+                while pos < buf.len() {
+                    let sub_len = buf[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    if pos.saturating_add(sub_len) > buf.len() {
+                        return frames;
+                    }
+                    pos += sub_len;
+                }
+            }
+            0x2C => {
+                // Image Descriptor: 0x2C + 9 bytes header
+                if pos + 10 > buf.len() {
+                    break;
+                }
+                frames += 1;
+                let img_packed = buf[pos + 9];
+                pos += 10;
+                if (img_packed & 0x80) != 0 {
+                    let lct_size = 3usize * (1usize << ((img_packed & 0x07) + 1));
+                    if pos.saturating_add(lct_size) > buf.len() {
+                        break;
+                    }
+                    pos += lct_size;
+                }
+                // 1 byte LZW minimum code size
+                if pos >= buf.len() {
+                    break;
+                }
+                pos += 1;
+                // Image data sub-blocks
+                while pos < buf.len() {
+                    let sub_len = buf[pos] as usize;
+                    pos += 1;
+                    if sub_len == 0 {
+                        break;
+                    }
+                    if pos.saturating_add(sub_len) > buf.len() {
+                        return frames;
+                    }
+                    pos += sub_len;
+                }
+            }
+            _ => break,
+        }
+    }
+    frames
+}
+
+/// 编码后随回合请求传给 Core `/api/internal/aurabot/turn` 的单张多模态图片。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncodedTurnImage {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub media_type: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_animated: bool,
+}
+
+impl EncodedTurnImage {
+    /// 对原始字节做严格魔数校验与动图检测后，编码为标准 base64 负载。
+    pub fn from_bytes(buf: &[u8], name: Option<String>) -> Result<Self, String> {
+        let fmt = detect_strict_image_format(buf)
+            .ok_or_else(|| "数据未通过严格图片魔数校验（仅支持 PNG/JPEG/GIF/WEBP）".to_string())?;
+        let is_animated = fmt.ext == "gif" && count_gif_frames(buf) > 1;
+        Ok(Self {
+            kind: "image".to_string(),
+            media_type: fmt.mime.to_string(),
+            data: B64.encode(buf),
+            name: name.filter(|s| !s.trim().is_empty()),
+            is_animated,
+        })
+    }
+}
+
+/// 判断目标 IP 是否命中 SSRF 拦截黑名单。
+///
+/// 明确放行 `198.18.0.0/15`（兼容代理 TUN / Clash fake-ip 环境）；
+/// 严格拦截回环、内网、链路本地（含云元数据 `169.254.169.254`）、CGNAT、组播、保留地址及 IPv4-mapped IPv6。
+pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ssrf_v4(v4),
+        IpAddr::V6(v6) => is_blocked_ssrf_v6(v6),
+    }
+}
+
+fn is_blocked_ssrf_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    // 明确放行 198.18.0.0/15（兼容本机代理 fake-ip）
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    o[0] == 0 // 0.0.0.0/8
+        || o[0] == 10 // 10.0.0.0/8
+        || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
+        || o[0] == 127 // 127.0.0.0/8 loopback
+        || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16 link-local / cloud metadata
+        || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12 private
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // 192.0.0.0/24, 192.0.2.0/24
+        || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16 private
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
+        || o[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+}
+
+fn is_blocked_ssrf_v6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_blocked_ssrf_v4(mapped);
+    }
+    let segs = v6.segments();
+    // 兼容旧式 IPv4-compatible IPv6（::a.b.c.d）
+    if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0
+    {
+        if v6.is_unspecified() || v6.is_loopback() {
+            return true;
+        }
+        let compat = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xFF) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xFF) as u8,
+        );
+        return is_blocked_ssrf_v4(compat);
+    }
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xFE00) == 0xFC00 // fc00::/7 unique local
+        || (segs[0] & 0xFFC0) == 0xFE80 // fe80::/10 link-local
+        || (segs[0] & 0xFFC0) == 0xFEC0 // fec0::/10 site-local
+        || (segs[0] == 0x2001 && segs[1] == 0x0DB8) // 2001:db8::/32 documentation
+}
+
+fn decode_inline_base64_image(raw_b64: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let cleaned: String = raw_b64.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("base64 图片内容为空".to_string());
+    }
+    // 粗检解码后上界避免超大分配
+    let est_bytes = (cleaned.len() / 4) * 3;
+    if est_bytes > max_bytes.saturating_add(3) {
+        return Err(format!("base64 图片超过单图大小上限 ({max_bytes} B)"));
+    }
+    let bytes = B64
+        .decode(cleaned.as_bytes())
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "图片体积超限 ({} > {max_bytes} B)",
+            bytes.len()
+        ));
+    }
+    if detect_strict_image_format(&bytes).is_none() {
+        return Err("base64 数据未通过严格图片魔数校验".to_string());
+    }
+    Ok(bytes)
+}
+
+/// 检查原始路径字符串是否包含 UNC 网络共享、Windows 设备路径、NT 对象前缀或可疑 `file://host/` 远程主机。
+pub fn is_unc_or_device_path_str(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t.contains('\0') {
+        return true;
+    }
+    // 阻断 UNC (\\host\share, //host/share)、Win32 设备/长路径前缀 (\\?\, \\.\, //?/, //./) 与 NT 前缀 (\??\)
+    if t.starts_with(r"\\")
+        || t.starts_with("//")
+        || t.starts_with(r"\??\")
+        || t.starts_with("/??/")
+        || t.starts_with(r"\Device\")
+    {
+        return true;
+    }
+    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("file://") {
+        let Ok(parsed) = Url::parse(t) else {
+            return true;
+        };
+        if let Some(host) = parsed.host_str() {
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 纯静态校验一个本地 `Path` 是否安全（无 UNC/设备前缀、无 `..` 路径穿越），不触碰任何文件系统 syscall。
+pub fn validate_safe_local_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("本地路径为空或包含非法空字符".to_string());
+    }
+    if is_unc_or_device_path_str(&raw) {
+        return Err("安全拦截：禁止访问 UNC 网络共享或 Windows 设备路径".to_string());
+    }
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err("安全拦截：本地路径禁止包含父目录穿越 (..)".to_string());
+            }
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) => {}
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::Verbatim(_)
+                | Prefix::VerbatimDisk(_)
+                | Prefix::DeviceNS(_) => {
+                    return Err("安全拦截：禁止访问 UNC、Verbatim 或设备命名空间路径".to_string());
+                }
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 将本机路径或 `file:///` URL 校验并解析为安全的本地 `PathBuf`（在任何 FS syscall 前拦截 UNC / 远程 `file://host` / 设备路径 / `..`）。
+pub fn validate_safe_local_image_source(source: &str) -> Result<PathBuf, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("本地图片来源为空".to_string());
+    }
+    if is_unc_or_device_path_str(trimmed) {
+        return Err("安全拦截：禁止访问 UNC 网络共享、远程 file:// 主机或设备路径".to_string());
+    }
+    let path = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let parsed = Url::parse(trimmed).map_err(|e| format!("无效 file:// URL: {e}"))?;
+        if let Some(host) = parsed.host_str() {
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return Err(format!(
+                    "安全拦截：禁止访问带远程主机名的 file:// URL ({host})"
+                ));
+            }
+        }
+        parsed
+            .to_file_path()
+            .map_err(|_| "无法将 file:// URL 转为本机路径".to_string())?
+    } else {
+        PathBuf::from(trimmed)
+    };
+    validate_safe_local_path(&path)?;
+    Ok(path)
+}
+
+/// 严格安全读取本地图片文件：
+/// 1. 拒绝 UNC / 网络共享 / 设备路径 / `..` 穿越（在任何 FS syscall 前拦截，杜绝 Windows SMB 445 外联）；
+/// 2. 通过单一 `File::open` + `AsyncReadExt::take(max_bytes + 1)` 流式限流读取，彻底消除 `metadata.len()` 后的 TOCTOU OOM；
+/// 3. 强制通过 `detect_strict_image_format` 魔数校验（仅允许 PNG / JPEG / GIF / WEBP）。
+pub async fn read_local_image_strict(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    validate_safe_local_path(path)?;
+    let limit = max_bytes.max(1);
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("打开本地图片失败: {e}"))?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| format!("读取本地图片元数据失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("目标本地路径不是常规文件".to_string());
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!(
+            "本地图片超过单图大小上限 ({} > {limit} B)",
+            meta.len()
+        ));
+    }
+
+    let initial_cap = (meta.len() as usize).min(limit).min(512 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let read_cap = (limit as u64).saturating_add(1);
+    file.take(read_cap)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| format!("读取本地图片失败: {e}"))?;
+
+    if bytes.len() > limit {
+        return Err(format!(
+            "本地图片超过单图大小上限 (>{limit} B)，已中止读取"
+        ));
+    }
+    if detect_strict_image_format(&bytes).is_none() {
+        return Err("本地文件未通过严格图片魔数校验，已拒绝读取".to_string());
+    }
+    Ok(bytes)
+}
+
+fn has_env_proxy() -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+}
+
+async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("不支持的图片协议: {scheme}"));
+    }
+    let host = url
+        .host()
+        .ok_or_else(|| "图片 URL 缺少主机名".to_string())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "无法确定图片 URL 端口".to_string())?;
+
+    match host {
+        Host::Ipv4(v4) => {
+            if is_blocked_ssrf_ip(IpAddr::V4(v4)) {
+                return Err(format!("SSRF 防护拦截内网/回环 IPv4 地址: {v4}"));
+            }
+            Ok(None)
+        }
+        Host::Ipv6(v6) => {
+            if is_blocked_ssrf_ip(IpAddr::V6(v6)) {
+                return Err(format!("SSRF 防护拦截内网/回环 IPv6 地址: {v6}"));
+            }
+            Ok(None)
+        }
+        Host::Domain(domain) => {
+            let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
+                return Err(format!("SSRF 防护拦截本地主机名: {domain}"));
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| format!("图片域名 DNS 解析失败 ({domain}): {e}"))?
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("图片域名未解析出任何 IP ({domain})"));
+            }
+            for addr in &addrs {
+                if is_blocked_ssrf_ip(addr.ip()) {
+                    return Err(format!(
+                        "SSRF 防护拦截域名 {domain} 解析到的受限 IP: {}",
+                        addr.ip()
+                    ));
+                }
+            }
+            Ok(Some((domain.to_string(), addrs)))
+        }
+    }
+}
+
+/// 安全拉取单张图片原始字节：
+/// - 支持 `base64://...`、`data:image/...;base64,...`；
+/// - 当 `allow_local == true` 时支持本地绝对路径 / `file://`，且强制通过严格图片魔数校验（绝不外泄任意本地文本文件）；
+/// - 对 `http://` / `https://` 采用 `redirect::Policy::none()` 手动逐跳最多 5 跳 + 每跳 DNS/IP SSRF 校验（放行 `198.18.0.0/15` fake-ip）+ 流式字节上限硬拦截 + 严格图片魔数校验。
+pub async fn fetch_image_bytes_guarded(
+    source: &str,
+    max_bytes: usize,
+    timeout_secs: u64,
+    allow_local: bool,
+) -> Result<Vec<u8>, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("图片来源为空".to_string());
+    }
+    let limit = max_bytes.max(1);
+    let timeout_dur = Duration::from_secs(timeout_secs.max(1));
+
+    // 1. base64:// 或 data:image/...;base64,...
+    if let Some(rest) = trimmed.strip_prefix("base64://") {
+        return decode_inline_base64_image(rest, limit);
+    }
+    if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        if let Some((meta, b64)) = trimmed.split_once(',') {
+            if meta.to_ascii_lowercase().contains(";base64") {
+                return decode_inline_base64_image(b64, limit);
+            }
+        }
+        return Err("仅支持 base64 编码的 data URI 图片".to_string());
+    }
+
+    // 2. file:// 或本地文件路径
+    let is_http = trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
+        || trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://");
+    if !is_http {
+        if !allow_local {
+            return Err("未允许读取本地文件路径".to_string());
+        }
+        let local_path = validate_safe_local_image_source(trimmed)?;
+        return read_local_image_strict(&local_path, limit).await;
+    }
+
+    // 3. HTTP(S) 逐跳防 SSRF 下载
+    let fut = async move {
+        let mut current_url =
+            Url::parse(trimmed).map_err(|e| format!("无效的图片 URL: {e}"))?;
+        let env_proxy = has_env_proxy();
+
+        for hop in 0..=MAX_IMAGE_REDIRECT_HOPS {
+            let resolved_domain = validate_http_url_ssrf(&current_url).await?;
+
+            let mut builder = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 8)))
+                .timeout(timeout_dur);
+
+            // 无外部代理且非 fake-ip 时锁定本次 DNS 解析结果，杜绝 DNS rebinding
+            if !env_proxy {
+                if let Some((ref dom, ref addrs)) = resolved_domain {
+                    let has_fake_ip = addrs.iter().any(|a| match a.ip() {
+                        IpAddr::V4(v4) => {
+                            let o = v4.octets();
+                            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+                        }
+                        IpAddr::V6(_) => false,
+                    });
+                    if !has_fake_ip {
+                        builder = builder.resolve_to_addrs(dom, addrs);
+                    }
+                }
+            }
+
+            let client = builder
+                .build()
+                .map_err(|e| format!("构建图片下载客户端失败: {e}"))?;
+
+            let mut resp = client
+                .get(current_url.clone())
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; AgentSoulAuraBot/3.2)",
+                )
+                .send()
+                .await
+                .map_err(|e| format!("下载图片失败: {e}"))?;
+
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop >= MAX_IMAGE_REDIRECT_HOPS {
+                    return Err(format!(
+                        "图片下载重定向次数超过上限 ({MAX_IMAGE_REDIRECT_HOPS} 跳)"
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("重定向响应 (HTTP {}) 缺少 Location 头", status.as_u16()))?;
+                current_url = current_url
+                    .join(loc)
+                    .map_err(|e| format!("解析重定向 Location 失败: {e}"))?;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(format!("图片下载返回异常状态码 HTTP {}", status.as_u16()));
+            }
+
+            if let Some(cl) = resp.content_length() {
+                if cl > limit as u64 {
+                    return Err(format!(
+                        "图片 Content-Length 超过单图上限 ({cl} > {limit} B)"
+                    ));
+                }
+            }
+
+            let mut buf = Vec::with_capacity(
+                resp.content_length()
+                    .map(|n| (n as usize).min(limit).min(512 * 1024))
+                    .unwrap_or(16 * 1024),
+            );
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("读取图片响应体失败: {e}"))?
+            {
+                if buf.len().saturating_add(chunk.len()) > limit {
+                    return Err(format!(
+                        "图片体积超过单图上限 ({limit} B)，已中止下载"
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+
+            if detect_strict_image_format(&buf).is_none() {
+                return Err("下载内容未通过严格图片魔数校验（可能是 HTML 错误页或防盗链）".to_string());
+            }
+            return Ok(buf);
+        }
+
+        Err("图片下载重定向超限".to_string())
+    };
+
+    tokio::time::timeout(timeout_dur, fut)
+        .await
+        .map_err(|_| format!("图片下载超时 ({timeout_secs}s)"))?
+}
+
+fn looks_like_remote_or_inline_source(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("base64://")
+        || lower.starts_with("data:")
+}
+
+/// 依次按 `seg.url → seg.file (仅远程/内联，绝不直接读本地文件) → onebot.get_image(seg.file)`（的 `base64/file/url`）解析单张入站图片字节。
+pub async fn resolve_inbound_segment_bytes(
+    seg: &InboundMediaSegment,
+    onebot: Option<&OneBotClient>,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let mut errors: Vec<String> = Vec::new();
+
+    // 1. 优先 seg.url（网络地址，禁用本地路径）
+    if let Some(ref url) = seg.url {
+        let u = url.trim();
+        if !u.is_empty() {
+            match fetch_image_bytes_guarded(u, max_bytes, timeout_secs, false).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => errors.push(format!("seg.url: {e}")),
+            }
+        }
+    }
+
+    // 2. 尝试不可信入站 seg.file：严禁 allow_local=true，仅允许 http(s):// / base64:// / data:
+    let file_trimmed = seg.file.trim();
+    if !file_trimmed.is_empty() {
+        if is_unc_or_device_path_str(file_trimmed) {
+            errors.push("seg.file: 安全拦截 UNC/设备/远程 file:// 路径".to_string());
+            return Err(errors.join("; "));
+        }
+        if looks_like_remote_or_inline_source(file_trimmed) {
+            match fetch_image_bytes_guarded(file_trimmed, max_bytes, timeout_secs, false).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => errors.push(format!("seg.file: {e}")),
+            }
+        }
+    }
+
+    // 3. 回退本地受信 OneBot get_image(seg.file) 的 base64 / file / url（仅此处允许安全校验后的本地文件读取）
+    if let Some(client) = onebot {
+        if !file_trimmed.is_empty() {
+            match client.get_image(file_trimmed).await {
+                Ok(data) => {
+                    if let Some(b64) = data.get("base64").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        let prefixed = if b64.starts_with("base64://") || b64.to_ascii_lowercase().starts_with("data:") {
+                            b64.to_string()
+                        } else {
+                            format!("base64://{b64}")
+                        };
+                        match fetch_image_bytes_guarded(&prefixed, max_bytes, timeout_secs, false).await {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(e) => errors.push(format!("get_image.base64: {e}")),
+                        }
+                    }
+                    if let Some(f) = data.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        match fetch_image_bytes_guarded(f, max_bytes, timeout_secs, true).await {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(e) => errors.push(format!("get_image.file: {e}")),
+                        }
+                    }
+                    if let Some(u) = data.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        match fetch_image_bytes_guarded(u, max_bytes, timeout_secs, false).await {
+                            Ok(bytes) => return Ok(bytes),
+                            Err(e) => errors.push(format!("get_image.url: {e}")),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("onebot.get_image: {e}")),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Err("入站图片段缺少可用 url/file 信息".to_string())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -447,5 +1089,352 @@ impl StickerIndex {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_png() -> Vec<u8> {
+        vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ]
+    }
+
+    fn build_minimal_gif(frame_count: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // Header: GIF89a
+        buf.extend_from_slice(b"GIF89a");
+        // Logical Screen Descriptor: 1x1, GCT flag=1 (size=0 => 2 colors = 6 bytes)
+        buf.extend_from_slice(&[0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00]);
+        // Global Color Table (2 * 3 = 6 bytes)
+        buf.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]);
+        for _ in 0..frame_count {
+            // Graphic Control Extension (0x21 0xF9 len=4 ...)
+            buf.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            // Image Descriptor (0x2C + 9 bytes, no LCT)
+            buf.extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+            // LZW minimum code size = 2, sub-block len=2, 2 bytes data, terminator=0
+            buf.extend_from_slice(&[0x02, 0x02, 0x44, 0x01, 0x00]);
+        }
+        // Trailer
+        buf.push(0x3B);
+        buf
+    }
+
+    #[test]
+    fn test_strict_image_format_valid_and_invalid() {
+        assert_eq!(
+            detect_strict_image_format(&sample_png()).map(|f| f.mime),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_strict_image_format(&[0xFF, 0xD8, 0xFF, 0xE0]).map(|f| f.mime),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_strict_image_format(b"GIF89a\x01\x00").map(|f| f.mime),
+            Some("image/gif")
+        );
+        assert_eq!(
+            detect_strict_image_format(b"RIFF\x10\x00\x00\x00WEBPVP8 ").map(|f| f.mime),
+            Some("image/webp")
+        );
+
+        // 非法数据（HTML、JSON、空切片、截断魔数）严禁误认
+        assert!(detect_strict_image_format(b"<!DOCTYPE html><html><body>403</body></html>").is_none());
+        assert!(detect_strict_image_format(b"{\"error\":\"forbidden\"}").is_none());
+        assert!(detect_strict_image_format(b"").is_none());
+        assert!(detect_strict_image_format(b"\x89PNG").is_none());
+        assert!(detect_strict_image_format(b"RIFF\x10\x00\x00\x00WAVEfmt ").is_none());
+    }
+
+    #[test]
+    fn test_count_gif_frames_single_and_multi() {
+        let single = build_minimal_gif(1);
+        assert_eq!(count_gif_frames(&single), 1);
+        let enc_single = EncodedTurnImage::from_bytes(&single, Some("static.gif".into())).unwrap();
+        assert!(!enc_single.is_animated);
+        assert_eq!(enc_single.media_type, "image/gif");
+
+        let multi = build_minimal_gif(3);
+        assert_eq!(count_gif_frames(&multi), 3);
+        let enc_multi = EncodedTurnImage::from_bytes(&multi, Some("anim.gif".into())).unwrap();
+        assert!(enc_multi.is_animated);
+
+        // 非 GIF 返回 0
+        assert_eq!(count_gif_frames(&sample_png()), 0);
+        assert_eq!(count_gif_frames(b"<html></html>"), 0);
+    }
+
+    #[test]
+    fn test_ssrf_ip_rules() {
+        // 必须拦截的内网 / 回环 / 云元数据 / IPv4-mapped IPv6
+        for blocked in [
+            "127.0.0.1",
+            "127.0.0.53",
+            "169.254.169.254",
+            "192.168.1.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.1.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_blocked_ssrf_ip(ip), "expected SSRF block for {blocked}");
+        }
+
+        // 必须放行 198.18.0.0/15 (代理 fake-ip) 及公网 IP
+        for allowed in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:198.18.0.1",
+            "8.8.8.8",
+            "114.114.114.114",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_blocked_ssrf_ip(ip), "expected SSRF allow for {allowed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fetch_image_bytes_guarded_ssrf_and_local_magic() {
+        // 1. 回环与云元数据 URL 必须被 SSRF 拦截
+        let err_loopback = fetch_image_bytes_guarded("http://127.0.0.1:8080/a.png", 1024, 5, false)
+            .await
+            .unwrap_err();
+        assert!(err_loopback.contains("SSRF"));
+
+        let err_meta =
+            fetch_image_bytes_guarded("http://169.254.169.254/latest/meta-data/", 1024, 5, false)
+                .await
+                .unwrap_err();
+        assert!(err_meta.contains("SSRF"));
+
+        let err_v6mapped =
+            fetch_image_bytes_guarded("http://[::ffff:127.0.0.1]:80/a.png", 1024, 5, false)
+                .await
+                .unwrap_err();
+        assert!(err_v6mapped.contains("SSRF"));
+
+        // 2. 本地文件：allow_local=false 拒绝；allow_local=true 时合法 PNG 放行、非图片文本拒绝
+        let tmp = std::env::temp_dir().join(format!("as-media-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let png_path = tmp.join("ok.png");
+        let txt_path = tmp.join("secret.txt");
+        std::fs::write(&png_path, sample_png()).unwrap();
+        std::fs::write(&txt_path, b"API_KEY=do-not-leak").unwrap();
+
+        assert!(
+            fetch_image_bytes_guarded(&png_path.to_string_lossy(), 1024, 5, false)
+                .await
+                .is_err()
+        );
+        let ok_bytes = fetch_image_bytes_guarded(&png_path.to_string_lossy(), 1024, 5, true)
+            .await
+            .expect("valid local PNG should be allowed");
+        assert_eq!(ok_bytes, sample_png());
+
+        let bad_local = fetch_image_bytes_guarded(&txt_path.to_string_lossy(), 1024, 5, true)
+            .await
+            .unwrap_err();
+        assert!(bad_local.contains("魔数"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_resolve_inbound_segment_bytes_via_onebot_get_image() {
+        // 启动一个本地 mock OneBot HTTP 服务，响应 /get_image 返回 base64 PNG
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let png_b64 = B64.encode(sample_png());
+        let expected_png = sample_png();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("POST /get_image "));
+            assert!(req.contains("ABC123.png"));
+            let body = serde_json::json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": { "base64": png_b64 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OneBotClient::new(format!("http://{addr}"), "", "", "");
+        let seg = InboundMediaSegment {
+            seg_type: "image".into(),
+            file: "ABC123.png".into(),
+            url: None,
+            summary: None,
+            sub_type: Some(0),
+            emoji_id: None,
+        };
+
+        let bytes = resolve_inbound_segment_bytes(&seg, Some(&client), MAX_SINGLE_IMAGE_BYTES, 5)
+            .await
+            .expect("should resolve via onebot.get_image");
+        assert_eq!(bytes, expected_png);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_p0_block_unc_device_and_remote_file_urls() {
+        let evil_paths = [
+            r"\\attacker.example\share\a.png",
+            r"//attacker.example/share/a.png",
+            "file://attacker/share/a.png",
+            r"\\?\C:\Windows\a.png",
+            r"\\.\pipe\test",
+            r"\??\C:\Windows\a.png",
+            &["C:", "Users", "demo", "..", "Windows", "a.png"].join("\\"),
+        ];
+
+        for bad in evil_paths {
+            assert!(
+                validate_safe_local_image_source(bad).is_err(),
+                "validate_safe_local_image_source must reject: {bad}"
+            );
+            assert!(
+                fetch_image_bytes_guarded(bad, MAX_SINGLE_IMAGE_BYTES, 5, true)
+                    .await
+                    .is_err(),
+                "fetch_image_bytes_guarded(allow_local=true) must reject: {bad}"
+            );
+            let seg = InboundMediaSegment {
+                seg_type: "image".into(),
+                file: bad.to_string(),
+                url: None,
+                summary: None,
+                sub_type: Some(0),
+                emoji_id: None,
+            };
+            assert!(
+                resolve_inbound_segment_bytes(&seg, None, MAX_SINGLE_IMAGE_BYTES, 5)
+                    .await
+                    .is_err(),
+                "resolve_inbound_segment_bytes must reject untrusted seg.file: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_p0_untrusted_seg_file_cannot_read_local_host_png_but_trusted_get_image_can() {
+        let tmp = std::env::temp_dir().join(format!("as-media-p0-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let host_png = tmp.join("private_host.png");
+        let expected_png = sample_png();
+        std::fs::write(&host_png, &expected_png).unwrap();
+        let host_path_str = host_png.to_string_lossy().to_string();
+        let host_file_url = path_to_file_url(&host_png);
+
+        // 1. 不可信入站 seg.file 传入宿主机真实存在的 PNG 绝对路径或 file:/// URL：必须被拒绝！
+        for untrusted in [&host_path_str, &host_file_url] {
+            let seg = InboundMediaSegment {
+                seg_type: "image".into(),
+                file: untrusted.clone(),
+                url: None,
+                summary: None,
+                sub_type: Some(0),
+                emoji_id: None,
+            };
+            let res = resolve_inbound_segment_bytes(&seg, None, MAX_SINGLE_IMAGE_BYTES, 5).await;
+            assert!(
+                res.is_err(),
+                "untrusted seg.file must NEVER read host local file: {untrusted}"
+            );
+        }
+
+        // 2. 通过本地受信 OneBot get_image 返回的 data.file 本地合法 PNG：必须正常通过！
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_path = host_path_str.clone();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("POST /get_image "));
+            let body = serde_json::json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": { "file": srv_path }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OneBotClient::new(format!("http://{addr}"), "", "", "");
+        let seg_via_onebot = InboundMediaSegment {
+            seg_type: "image".into(),
+            file: "QQ_CACHE_ID_001.png".into(),
+            url: None,
+            summary: None,
+            sub_type: Some(0),
+            emoji_id: None,
+        };
+        let bytes = resolve_inbound_segment_bytes(
+            &seg_via_onebot,
+            Some(&client),
+            MAX_SINGLE_IMAGE_BYTES,
+            5,
+        )
+        .await
+        .expect("trusted onebot.get_image returning local PNG should succeed");
+        assert_eq!(bytes, expected_png);
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_p0_read_local_image_strict_size_cap_rejects_oversized() {
+        let tmp = std::env::temp_dir().join(format!("as-media-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let big_png = tmp.join("oversized.png");
+        let mut data = sample_png();
+        data.resize(4096, 0xAB);
+        std::fs::write(&big_png, &data).unwrap();
+
+        // max_bytes = 1024，文件 4096 字节：必须拒绝
+        let err = read_local_image_strict(&big_png, 1024).await.unwrap_err();
+        assert!(err.contains("上限"));
+
+        // max_bytes = 4096：刚好通过
+        let ok = read_local_image_strict(&big_png, 4096)
+            .await
+            .expect("exact limit should succeed");
+        assert_eq!(ok.len(), 4096);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

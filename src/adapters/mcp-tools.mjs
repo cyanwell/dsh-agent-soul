@@ -447,7 +447,7 @@ async function runEchoTool(name, args) {
       if (!wQuery) return JSON.stringify({ ok: false, code: 'INVALID_INPUT', readonly: true, granularity: 'sentence-window', why: 'query 不能为空', results: [] }, null, 2);
       if (!args.echoSourceId) return JSON.stringify({ ok: false, code: 'ECHO_WINDOW_SOURCE_REQUIRED', readonly: true, granularity: 'sentence-window', why: '必须给 echoSourceId（见 soul_echo_stats）', results: [] }, null, 2);
       try {
-        const { searchWindowVectors } = await import('../db/echo-window-search.mjs');
+        const { searchWindowVectorsAsync } = await import('../db/echo-window-search.mjs');
         // ★★ 2026-11-18 修：读端复现不出写端 spec 里的 targetChars/maxChars，
         //   所以不能做 9 字段精确匹配（那会永远 0 命中，症状是「库里明明有向量却报 MODEL_NOT_FOUND」）。
         //   判据交给 findEchoVectorModel 一处 —— 只比决定向量可比性的字段 + granularity。
@@ -456,7 +456,7 @@ async function runEchoTool(name, args) {
         if (!wModel) return JSON.stringify({ ok: false, code: 'ECHO_WINDOW_MODEL_NOT_FOUND', readonly: true, granularity: 'sentence-window',
           why: '窗口向量模型还没登记（先跑 tools/echo-window-vectorize.mjs）', results: [] }, null, 2);
         const qs = await embedder.embedQueries([wQuery]);
-        const result = searchWindowVectors(st.db, qs[0].vector, {
+        const result = await searchWindowVectorsAsync(st.db, qs[0].vector, {
           modelKey: wModel.modelKey,
           echoSourceId: args.echoSourceId,
           limit: Number.isFinite(Number(args.limit)) ? Math.max(1, Math.min(100, Number(args.limit))) : 10,

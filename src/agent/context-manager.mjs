@@ -55,9 +55,41 @@ export const SIX_SLOT_ORDER = Object.freeze([
 ]);
 
 export const SUMMARY_FRAME_TYPE = FRAME.SUMMARY || 'summary';
+export const CHECKPOINT_CONTEXT_TAG = '[CHECKPOINT_CONTEXT]';
+export const CHECKPOINT_CONTEXT_END_TAG = '[/CHECKPOINT_CONTEXT]';
+const SYNTHETIC_CHECKPOINT_META = Symbol.for('agent-soul.syntheticCheckpoint');
+
+function setSyntheticCheckpointMeta(msg, meta) {
+  if (!msg || typeof msg !== 'object') return msg;
+  try {
+    Object.defineProperty(msg, SYNTHETIC_CHECKPOINT_META, {
+      value: Object.freeze({
+        isSyntheticCheckpoint: Boolean(meta && meta.isSyntheticCheckpoint),
+        checkpointCount: Math.max(0, Math.floor(Number(meta && meta.checkpointCount) || 0)),
+        hasUserBody: Boolean(meta && meta.hasUserBody),
+      }),
+      enumerable: false,
+      configurable: true,
+    });
+  } catch { /* ignore */ }
+  return msg;
+}
+
+function getSyntheticCheckpointMeta(msg) {
+  if (!msg || typeof msg !== 'object') return null;
+  const m = msg[SYNTHETIC_CHECKPOINT_META];
+  return (m && typeof m === 'object') ? m : null;
+}
+
+function cloneWithCheckpointMeta(msg, nextObj) {
+  const meta = getSyntheticCheckpointMeta(msg);
+  if (meta) setSyntheticCheckpointMeta(nextObj, meta);
+  return nextObj;
+}
 
 export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
-  prefixCacheMode: 'turn-fold',
+  prefixCacheMode: 'cache-aware-turn-fold',
+  turnFoldPressureChars: 65536,
   stickyMaxToolChars: 32000,
   stickyHeadChars: 16000,
   stickyTailChars: 8000,
@@ -73,7 +105,125 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   stepMaskEnabled: DEFAULT_STEP_MASK_CONFIG.enabled,
   stepMaskKeepSteps: DEFAULT_STEP_MASK_CONFIG.keepRecentSteps,
   stepMaskMinChars: DEFAULT_STEP_MASK_CONFIG.minMaskChars,
+  stepMaskBatchStride: DEFAULT_STEP_MASK_CONFIG.batchStride,
+  stickyImagesUntilEpoch: true,
+  maxStickyImages: 8,
 });
+
+function extractMessageFirstText(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  if (typeof msg.content === 'string') return msg.content;
+  if (Array.isArray(msg.content)) {
+    const first = msg.content.find((b) => b && b.type === 'text' && typeof b.text === 'string');
+    return first ? first.text : '';
+  }
+  return '';
+}
+
+function wrapCheckpointContextText(text) {
+  const raw = String(text == null ? '' : text).trim();
+  if (!raw) return '';
+  if (raw.startsWith(CHECKPOINT_CONTEXT_TAG) && raw.endsWith(CHECKPOINT_CONTEXT_END_TAG)) {
+    return raw;
+  }
+  // 中性化正文内意外出现的闭合标签，避免提前截断检查点边界
+  const safe = raw.replaceAll(CHECKPOINT_CONTEXT_END_TAG, '［/CHECKPOINT_CONTEXT］');
+  return `${CHECKPOINT_CONTEXT_TAG}\n${safe}\n${CHECKPOINT_CONTEXT_END_TAG}`;
+}
+
+/**
+ * 判定一条历史消息是否为检查点上下文消息：
+ *   - 兼容旧 role='system'；
+ *   - 对 framesToDialogWithMeta 产出的 role='user'，严格以内部合成标记为准，防止普通用户手写 [CHECKPOINT_CONTEXT] 伪造永不裁剪；
+ *   - 对外部直接手造传入 assembleSixSlotMessages（无内部元信息）的裸 user 消息，保留前缀兼容识别。
+ */
+export function isCheckpointContextMessage(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  if (msg.role === 'system') return true;
+  if (msg.role !== 'user') return false;
+  const meta = getSyntheticCheckpointMeta(msg);
+  if (meta !== null) {
+    return meta.isSyntheticCheckpoint === true && meta.checkpointCount > 0;
+  }
+  return extractMessageFirstText(msg).trimStart().startsWith(CHECKPOINT_CONTEXT_TAG);
+}
+
+/**
+ * 提取首条 user 消息中开头连续的一段或多段 [CHECKPOINT_CONTEXT]...[/CHECKPOINT_CONTEXT]，
+ * 并将后续合并的普通用户首轮对话拆分出来，确保紧预算裁剪旧轮时：
+ *   1. 连续多段真实合成检查点全部保留不丢；
+ *   2. 受内部 checkpointCount 约束，用户后续原文里伪造的 [CHECKPOINT_CONTEXT] 绝不会被错误锁死。
+ */
+function splitMergedCheckpointUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return null;
+  const meta = getSyntheticCheckpointMeta(msg);
+  if (meta !== null && (!meta.isSyntheticCheckpoint || meta.checkpointCount <= 0)) {
+    return null;
+  }
+  const maxBlocks = (meta && meta.checkpointCount > 0) ? meta.checkpointCount : Infinity;
+
+  const splitText = (raw) => {
+    let cursor = String(raw || '').trimStart();
+    if (!cursor.startsWith(CHECKPOINT_CONTEXT_TAG)) return null;
+    const chunks = [];
+
+    while (chunks.length < maxBlocks && cursor.startsWith(CHECKPOINT_CONTEXT_TAG)) {
+      const endIdx = cursor.indexOf(CHECKPOINT_CONTEXT_END_TAG);
+      if (endIdx < 0) {
+        if (chunks.length === 0) {
+          // 无闭合标记时整条视作纯检查点（兼容外部手造单段无闭合标记消息）
+          return { checkpointText: cursor.trim(), checkpointCount: 1, restText: '' };
+        }
+        break;
+      }
+      const ckEnd = endIdx + CHECKPOINT_CONTEXT_END_TAG.length;
+      chunks.push(cursor.slice(0, ckEnd).trim());
+      cursor = cursor.slice(ckEnd).trimStart();
+    }
+
+    if (chunks.length === 0) return null;
+    return {
+      checkpointText: chunks.join('\n\n'),
+      checkpointCount: chunks.length,
+      restText: cursor.trim(),
+    };
+  };
+
+  if (typeof msg.content === 'string') {
+    const sp = splitText(msg.content);
+    if (!sp) return null;
+    const restMessage = sp.restText
+      ? setSyntheticCheckpointMeta({ ...msg, content: sp.restText }, { isSyntheticCheckpoint: false, checkpointCount: 0, hasUserBody: true })
+      : null;
+    return {
+      checkpointText: sp.checkpointText,
+      checkpointCount: sp.checkpointCount,
+      restMessage,
+    };
+  }
+  if (Array.isArray(msg.content)) {
+    const blocks = msg.content.slice();
+    const firstTextIdx = blocks.findIndex((b) => b && b.type === 'text' && typeof b.text === 'string');
+    if (firstTextIdx < 0) return null;
+    const sp = splitText(blocks[firstTextIdx].text);
+    if (!sp) return null;
+    const nextBlocks = blocks.slice();
+    if (sp.restText) {
+      nextBlocks[firstTextIdx] = { ...nextBlocks[firstTextIdx], text: sp.restText };
+    } else {
+      nextBlocks.splice(firstTextIdx, 1);
+    }
+    const restMessage = nextBlocks.length > 0
+      ? setSyntheticCheckpointMeta({ ...msg, content: nextBlocks }, { isSyntheticCheckpoint: false, checkpointCount: 0, hasUserBody: true })
+      : null;
+    return {
+      checkpointText: sp.checkpointText,
+      checkpointCount: sp.checkpointCount,
+      restMessage,
+    };
+  }
+  return null;
+}
 
 const INJECT_NOISE_RE = /^(?:Current runtime context|Current DeepSeek Harness|Image-gen workbench canvas|【此刻】|【本轮背景素材】|=====|>\s*⛬)/i;
 
@@ -291,18 +441,50 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   let stepMaskedCount = 0;
   let stepMaskedSavedChars = 0;
   const stepMaskedItems = [];
+  const foldedItems = [];
   const foldedPtrs = [];
   const activeLockKeysSeen = new Set();
 
-  // ★ 换气 v3.0 Stage 1：Cache-Aware 步级无损观察遮蔽
+  // ★ 换气 v3.1：cache-aware-turn-fold 延迟折卷门控
+  // 当累计过往已完成回合的工具输出原始字符 < turnFoldPressureChars（默认 65536）且未显式强制批量折卷时，
+  // 跨回合保持 100% 逐字节 append-only（不原地把旧回合工具输出改写为指针），消除跨回合 KV Cache 击穿；
+  // 跨过压力线或触发 Stage 2 检查点压缩时，一次性批量折卷全部已完成旧回合。
+  const cacheAwareMode = opts.prefixCacheMode === 'cache-aware-turn-fold';
+  const turnFoldPressureChars = Number.isFinite(Number(opts.turnFoldPressureChars))
+    ? Math.max(0, Math.floor(Number(opts.turnFoldPressureChars)))
+    : DEFAULT_CONTEXT_MANAGER_OPTS.turnFoldPressureChars;
+  let pastTurnToolChars = 0;
+  if (cacheAwareMode) {
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i];
+      if (!f || f.type !== FRAME.TOOL_RESULT) continue;
+      const isCur = Boolean(currentTurnId && f.turnId && f.turnId === currentTurnId);
+      if (isCur) continue;
+      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      if (memRaw !== null && memRaw !== undefined) {
+        pastTurnToolChars += String(memRaw).length;
+      } else {
+        const orig = Number(f.origChars ?? f.fullLength);
+        pastTurnToolChars += Number.isFinite(orig) && orig > 0 ? orig : frameToolText(f).length;
+      }
+    }
+  }
+  const turnFoldDeferred = Boolean(
+    cacheAwareMode
+    && opts.forceBatchFold !== true
+    && pastTurnToolChars < turnFoldPressureChars
+  );
+
+  // ★ 换气 v3.0 / v3.1 Stage 1：Cache-Aware 分批步级无损观察遮蔽
   // 仅当当前回合累计工具观察字符数超过 pressureChars（默认 96KB ≈ 43K tokens）压力线时，才对超过最近 3 步的旧只读大观察
-  // 启用步级无损指针遮蔽；低水位下严格保持 100% 逐字节 append-only，保护 95%-99% Prompt Prefix KV Cache 零击穿。
-  const { waveByIdx: currentTurnWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
+  // 按 batchStride（默认 3 步一批）启用步级无损指针遮蔽；低水位下严格保持 100% 逐字节 append-only，保护 95%-99% KV Cache。
+  const { waveByIdx: currentTurnWaves, totalWaves: currentTurnTotalWaves } = mapCurrentTurnToolWaves(list, currentTurnId);
   const stepMaskCfg = {
     enabled: opts.stepMaskEnabled !== false,
     keepRecentSteps: opts.stepMaskKeepSteps ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskKeepSteps,
     minMaskChars: opts.stepMaskMinChars ?? DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskMinChars,
     pressureChars: opts.stepMaskPressureChars ?? DEFAULT_STEP_MASK_CONFIG.pressureChars,
+    batchStride: opts.stepMaskBatchStride ?? DEFAULT_STEP_MASK_CONFIG.batchStride,
   };
   let currentTurnToolChars = 0;
   if (stepMaskCfg.enabled && currentTurnWaves.size > 0) {
@@ -327,6 +509,12 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     if (f.type === FRAME.TOOL_CALL) {
       if (isCurrentTurn) {
+        const rawArgs = getActiveRawArgs && f.callId ? getActiveRawArgs(f.callId) : null;
+        return rawArgs !== null && rawArgs !== undefined
+          ? { ...f, __projectedArgs: rawArgs }
+          : { ...f, __projectedArgs: f.args };
+      }
+      if (turnFoldDeferred) {
         const rawArgs = getActiveRawArgs && f.callId ? getActiveRawArgs(f.callId) : null;
         return rawArgs !== null && rawArgs !== undefined
           ? { ...f, __projectedArgs: rawArgs }
@@ -374,7 +562,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     // 1. 当前回合（除显式 immediate 外）：
     //    - 最近 stepMaskKeepSteps 步（默认 3 步）及报错/写操作/活跃锁：保留完整原文（超 32KB 做确定性封顶）；
-    //    - 超过 3 步的旧只读大观察：触发换气 v3.0 Stage 1 步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
+    //    - 超过 3 步的旧只读大观察：触发换气 v3.1 Stage 1 分批步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
     if (isCurrentTurn && f.foldPolicy !== 'immediate') {
       const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
       const rawText = memRaw !== null && memRaw !== undefined
@@ -388,6 +576,8 @@ export function projectTurnFoldFrames(frames, opts = {}) {
           frame: f,
           rawText,
           wavesFromLatest: waveInfo.wavesFromLatest,
+          waveIdx: waveInfo.waveIdx,
+          totalWaves: currentTurnTotalWaves,
           sessionId,
           pairedArgs,
           isFailed: isToolFrameFailed(f),
@@ -411,6 +601,13 @@ export function projectTurnFoldFrames(frames, opts = {}) {
             wavesFromLatest: maskRes.wavesFromLatest,
             summary: maskRes.summary,
           });
+          foldedItems.push({
+            kind: 'step_mask',
+            tool: f.name || 'tool',
+            seq: f.seq ?? null,
+            ptr: maskRes.ptr || null,
+            savedTokens: maskRes.savedTokens,
+          });
           return {
             ...f,
             content: maskRes.pointerText,
@@ -429,10 +626,45 @@ export function projectTurnFoldFrames(frames, opts = {}) {
           foldedCount += 1;
           savedChars += r.savedChars;
           if (r.ptr) foldedPtrs.push(r.ptr);
+          foldedItems.push({
+            kind: 'giant_cap',
+            tool: f.name || 'tool',
+            seq: f.seq ?? null,
+            ptr: r.ptr || null,
+            savedTokens: Math.ceil(r.savedChars / 2.2),
+          });
         }
         return { ...r.frame, __projectedContent: r.frame.content };
       }
       return { ...f, content: rawText, __projectedContent: rawText };
+    }
+
+    // 1b. cache-aware-turn-fold 延迟折卷期（累计历史工具字符 < turnFoldPressureChars）：
+    //     保持与当轮内完全一致的原文投影（超 32KB 同样走一次性确定性截断），确保跨回合前缀 100% 逐字节不变！
+    if (turnFoldDeferred && f.foldPolicy !== 'immediate') {
+      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const keptText = memRaw !== null && memRaw !== undefined
+        ? String(memRaw)
+        : (typeof f.inlineContent === 'string' && f.inlineContent
+            ? f.inlineContent
+            : (typeof f.content === 'string' ? f.content : String(f.pointerText ?? '')));
+      if (keptText.length > maxChars) {
+        const r = capGiantToolResultFrame({ ...f, content: keptText }, opts);
+        if (r.capped) {
+          foldedCount += 1;
+          savedChars += r.savedChars;
+          if (r.ptr) foldedPtrs.push(r.ptr);
+          foldedItems.push({
+            kind: 'giant_cap',
+            tool: f.name || 'tool',
+            seq: f.seq ?? null,
+            ptr: r.ptr || null,
+            savedTokens: Math.ceil(r.savedChars / 2.2),
+          });
+        }
+        return { ...r.frame, __projectedContent: r.frame.content };
+      }
+      return { ...f, content: keptText, __projectedContent: keptText };
     }
 
     // 2. 活跃生命周期锁（scope 为 result 或 both）：保留展开态
@@ -465,11 +697,19 @@ export function projectTurnFoldFrames(frames, opts = {}) {
           summary: f.digestSummary || '',
         });
         const origLen = Number(f.fullLength ?? f.origChars) || frameToolText(f).length;
+        const delta = Math.max(0, origLen - supText.length);
         foldedCount += 1;
         supersededCount += 1;
         if (!f.toolPtr) virtualFoldedCount += 1;
-        savedChars += Math.max(0, origLen - supText.length);
+        savedChars += delta;
         foldedPtrs.push(ptr);
+        foldedItems.push({
+          kind: 'superseded',
+          tool: f.name || 'tool',
+          seq: f.seq ?? null,
+          ptr,
+          savedTokens: Math.ceil(delta / 2.2),
+        });
         return {
           ...f,
           content: supText,
@@ -485,9 +725,17 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     // 4. 新协议轻量指针帧：已按动态长度判定折叠则投 pointerText，否则投 inlineContent
     if (f.folded === true && typeof f.pointerText === 'string' && f.pointerText) {
       const origLen = Number(f.fullLength ?? f.origChars) || f.pointerText.length;
+      const delta = Math.max(0, origLen - f.pointerText.length);
       foldedCount += 1;
-      savedChars += Math.max(0, origLen - f.pointerText.length);
+      savedChars += delta;
       if (f.toolPtr) foldedPtrs.push(f.toolPtr);
+      foldedItems.push({
+        kind: 'turn_fold',
+        tool: f.name || 'tool',
+        seq: f.seq ?? null,
+        ptr: f.toolPtr || null,
+        savedTokens: Math.ceil(delta / 2.2),
+      });
       return {
         ...f,
         content: f.pointerText,
@@ -539,10 +787,18 @@ export function projectTurnFoldFrames(frames, opts = {}) {
           highlights: digest.highlights,
         });
         if (shouldFoldToolOutput(legacyRaw, pointerText, { foldPolicy: spec.foldPolicy })) {
+          const delta = Math.max(0, legacyRaw.length - pointerText.length);
           foldedCount += 1;
           virtualFoldedCount += 1;
-          savedChars += Math.max(0, legacyRaw.length - pointerText.length);
+          savedChars += delta;
           foldedPtrs.push(legacyPtr);
+          foldedItems.push({
+            kind: 'turn_fold',
+            tool: f.name || 'tool',
+            seq: f.seq ?? null,
+            ptr: legacyPtr,
+            savedTokens: Math.ceil(delta / 2.2),
+          });
           return {
             ...f,
             content: pointerText,
@@ -563,6 +819,13 @@ export function projectTurnFoldFrames(frames, opts = {}) {
       foldedCount += 1;
       savedChars += r.savedChars;
       if (r.ptr) foldedPtrs.push(r.ptr);
+      foldedItems.push({
+        kind: 'giant_cap',
+        tool: f.name || 'tool',
+        seq: f.seq ?? null,
+        ptr: r.ptr || null,
+        savedTokens: Math.ceil(r.savedChars / 2.2),
+      });
     }
     return r.frame;
   });
@@ -575,12 +838,17 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     savedChars,
     savedTokens: Math.ceil(savedChars / 2.2),
     foldedPtrs,
+    foldedItems,
     activeLifecycleLocks,
     supersededCount,
     stepMaskedCount,
     stepMaskedSavedChars,
     stepMaskedSavedTokens: Math.ceil(stepMaskedSavedChars / 2.2),
     stepMaskedItems,
+    turnFoldDeferred,
+    pastTurnToolChars,
+    turnFoldPressureChars,
+    stepMaskBatchStride: stepMaskCfg.batchStride,
   };
 }
 
@@ -1598,18 +1866,28 @@ function prependToLastOrPushUser(msgs, text) {
   pushMergedUserMessage(msgs, txt);
 }
 
-/** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
-export function framesToDialogWithMeta(frames, { latestImages = null, anchorUserSeq = null, turnThinkingMap = null } = {}) {
+/** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user，且 messages 中 0 条中间 system）。 */
+export function framesToDialogWithMeta(frames, {
+  latestImages = null,
+  anchorUserSeq = null,
+  turnThinkingMap = null,
+  stickyImagesUntilEpoch = DEFAULT_CONTEXT_MANAGER_OPTS.stickyImagesUntilEpoch,
+  maxStickyImages = DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages,
+} = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
   let anchorUserIndex = -1;
   const targetSeq = Number.isFinite(Number(anchorUserSeq)) ? Number(anchorUserSeq) : null;
   const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
+  const keepStickyImages = stickyImagesUntilEpoch === true;
+  const imgBudget = Math.max(1, Math.floor(Number(maxStickyImages) || DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages));
 
-  // 仅保留最新一条带图 user 帧的全部图片（按数组下标定位，避免 seq 缺失时误判）；
-  // 当本轮显式传入 latestImages 时，丢弃历史帧里残留的旧图，只让本轮最新图片进入上下文。
-  let lastImgIndex = -1;
-  if (!hasLatestImages) {
+  // ★ 换气 v3.1 历史图片粘滞保护（stickyImagesUntilEpoch）：
+  //   - true：在未超图上限且未触发 Epoch 压缩前，保留前序轮次旧图，防止跨轮发新消息/新图时原地抹除旧图击穿 KV Cache；
+  //   - false：兼容旧策略，仅保留最新一条带图 user 帧（传入 latestImages 时丢弃历史旧图）。
+  const keepImageIndices = new Set();
+  if (keepStickyImages) {
+    let remaining = Math.max(0, imgBudget - (hasLatestImages ? latestImages.length : 0));
     for (let i = list.length - 1; i >= 0; i--) {
       const fr = list[i];
       if (
@@ -1618,7 +1896,23 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         && Array.isArray(fr.images)
         && fr.images.some((im) => im && (im.data || im.url || im.image_url))
       ) {
-        lastImgIndex = i;
+        const validCount = fr.images.filter((im) => im && (im.data || im.url || im.image_url)).length;
+        if (validCount <= remaining || (keepImageIndices.size === 0 && !hasLatestImages)) {
+          keepImageIndices.add(i);
+          remaining = Math.max(0, remaining - validCount);
+        }
+      }
+    }
+  } else if (!hasLatestImages) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const fr = list[i];
+      if (
+        fr
+        && fr.type === FRAME.USER
+        && Array.isArray(fr.images)
+        && fr.images.some((im) => im && (im.data || im.url || im.image_url))
+      ) {
+        keepImageIndices.add(i);
         break;
       }
     }
@@ -1630,7 +1924,7 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
     switch (f.type) {
       case FRAME.USER: {
         let keepImgs = null;
-        if (idx === lastImgIndex && Array.isArray(f.images) && f.images.length) {
+        if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
           const restored = [];
           for (const im of f.images) {
             if (!im || typeof im !== 'object') continue;
@@ -1648,7 +1942,28 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
           }
           if (restored.length) keepImgs = restored;
         }
+        const prevBeforeUser = msgs.length ? msgs[msgs.length - 1] : null;
+        const prevUserMeta = (prevBeforeUser && prevBeforeUser.role === 'user')
+          ? getSyntheticCheckpointMeta(prevBeforeUser)
+          : null;
         pushMergedUserMessage(msgs, f.text || '', keepImgs);
+        const curUserMsg = msgs[msgs.length - 1];
+        if (curUserMsg && curUserMsg.role === 'user') {
+          if (prevBeforeUser === curUserMsg && prevUserMeta && prevUserMeta.isSyntheticCheckpoint) {
+            setSyntheticCheckpointMeta(curUserMsg, {
+              isSyntheticCheckpoint: true,
+              checkpointCount: prevUserMeta.checkpointCount,
+              hasUserBody: true,
+            });
+          } else if (!prevUserMeta || !prevUserMeta.isSyntheticCheckpoint) {
+            // 明确标记为非合成普通用户消息：即使用户手写 [CHECKPOINT_CONTEXT] 也不得冒充检查点逃避预算裁剪
+            setSyntheticCheckpointMeta(curUserMsg, {
+              isSyntheticCheckpoint: false,
+              checkpointCount: 0,
+              hasUserBody: true,
+            });
+          }
+        }
         if (targetSeq !== null && Number(f.seq) === targetSeq) {
           anchorUserIndex = msgs.length - 1;
         }
@@ -1661,10 +1976,33 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         break;
       }
       case SUMMARY_FRAME_TYPE:
+        if (f.transient === true) break;
         if (f.kind === 'dejavu-continuity') {
           prependToLastOrPushUser(msgs, String(f.text || ''));
+          if (msgs.length && msgs[msgs.length - 1].role === 'user' && !getSyntheticCheckpointMeta(msgs[msgs.length - 1])) {
+            setSyntheticCheckpointMeta(msgs[msgs.length - 1], { isSyntheticCheckpoint: false, checkpointCount: 0, hasUserBody: true });
+          }
         } else {
-          msgs.push({ role: 'system', content: String(f.text || '') });
+          // ★ 换气 v3.1：检查点 role='user' 化（带 [CHECKPOINT_CONTEXT] 标记与内部合成元信息，自动合并相邻 user），
+          //   彻底消灭 messages[1..N] 中的 role='system'（防止污染 Anthropic/Gemini 顶层 system 与严格模板 400）。
+          const wrapped = wrapCheckpointContextText(f.text || '');
+          if (wrapped) {
+            const prevMsg = msgs.length ? msgs[msgs.length - 1] : null;
+            const prevMeta = (prevMsg && prevMsg.role === 'user') ? getSyntheticCheckpointMeta(prevMsg) : null;
+            pushMergedUserMessage(msgs, wrapped);
+            const curMsg = msgs[msgs.length - 1];
+            if (curMsg && curMsg.role === 'user') {
+              if (prevMsg !== curMsg) {
+                setSyntheticCheckpointMeta(curMsg, { isSyntheticCheckpoint: true, checkpointCount: 1, hasUserBody: false });
+              } else if (prevMeta && prevMeta.isSyntheticCheckpoint && !prevMeta.hasUserBody) {
+                setSyntheticCheckpointMeta(curMsg, {
+                  isSyntheticCheckpoint: true,
+                  checkpointCount: prevMeta.checkpointCount + 1,
+                  hasUserBody: false,
+                });
+              }
+            }
+          }
         }
         break;
       case FRAME.SYSTEM:
@@ -1673,9 +2011,31 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         // 既视感 3.0 新会话初始化帧：只注入一次，作为普通对话上下文并入首轮 user 消息（与其余历史等同，可正常被压缩）
         if (f.kind === 'dejavu-continuity') {
           prependToLastOrPushUser(msgs, String(f.text || ''));
+          if (msgs.length && msgs[msgs.length - 1].role === 'user' && !getSyntheticCheckpointMeta(msgs[msgs.length - 1])) {
+            setSyntheticCheckpointMeta(msgs[msgs.length - 1], { isSyntheticCheckpoint: false, checkpointCount: 0, hasUserBody: true });
+          }
           break;
         }
-        msgs.push({ role: 'system', content: String(f.text || '') });
+        {
+          const wrapped = wrapCheckpointContextText(f.text || '');
+          if (wrapped) {
+            const prevMsg = msgs.length ? msgs[msgs.length - 1] : null;
+            const prevMeta = (prevMsg && prevMsg.role === 'user') ? getSyntheticCheckpointMeta(prevMsg) : null;
+            pushMergedUserMessage(msgs, wrapped);
+            const curMsg = msgs[msgs.length - 1];
+            if (curMsg && curMsg.role === 'user') {
+              if (prevMsg !== curMsg) {
+                setSyntheticCheckpointMeta(curMsg, { isSyntheticCheckpoint: true, checkpointCount: 1, hasUserBody: false });
+              } else if (prevMeta && prevMeta.isSyntheticCheckpoint && !prevMeta.hasUserBody) {
+                setSyntheticCheckpointMeta(curMsg, {
+                  isSyntheticCheckpoint: true,
+                  checkpointCount: prevMeta.checkpointCount + 1,
+                  hasUserBody: false,
+                });
+              }
+            }
+          }
+        }
         break;
       case FRAME.TOOL_CALL: {
         const rawArgsObj = f.__projectedArgs !== undefined ? f.__projectedArgs : (f.args || {});
@@ -1730,9 +2090,9 @@ export function framesToDialogWithMeta(frames, { latestImages = null, anchorUser
         && msgs[imgIdx].content.some((b) => b && (b.type === 'image' || b.type === 'image_url'));
       if (!alreadyHasImages) {
         if (typeof msgs[imgIdx].content === 'string') {
-          msgs[imgIdx] = { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] };
+          msgs[imgIdx] = cloneWithCheckpointMeta(msgs[imgIdx], { ...msgs[imgIdx], content: [{ type: 'text', text: msgs[imgIdx].content }, ...latestImages] });
         } else if (Array.isArray(msgs[imgIdx].content)) {
-          msgs[imgIdx] = { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] };
+          msgs[imgIdx] = cloneWithCheckpointMeta(msgs[imgIdx], { ...msgs[imgIdx], content: [...msgs[imgIdx].content, ...latestImages] });
         }
       }
     }
@@ -1991,21 +2351,82 @@ export function assembleSixSlotMessages({
   }
 
   // 预算裁剪第 2 顺位：整轮砍最老的 Slot ④ 历史（保留检查点首帧与至少 minTurns 轮，绝不动 ①②③⑥）
+  // ★ 换气 v3.1 联动：同时识别旧 role='system' 与新 role='user' + [CHECKPOINT_CONTEXT] 检查点，
+  //   既防止检查点被紧预算误裁，又确保裁剪后绝不出现连续两条 user。
   if (totalTokens > budget && keptHistory.length > 1) {
     const leadingCheckpoints = [];
+    let pinnedUserCheckpointText = '';
+    let pinnedUserCheckpointCount = 0;
     let bodyStart = 0;
-    while (bodyStart < keptHistory.length && keptHistory[bodyStart] && keptHistory[bodyStart].role === 'system') {
-      leadingCheckpoints.push(keptHistory[bodyStart]);
-      bodyStart++;
+    const workingBody = keptHistory.slice();
+
+    while (bodyStart < workingBody.length && workingBody[bodyStart]) {
+      const head = workingBody[bodyStart];
+      if (head.role === 'system') {
+        leadingCheckpoints.push(head);
+        bodyStart++;
+        continue;
+      }
+      if (head.role === 'user' && isCheckpointContextMessage(head)) {
+        const split = splitMergedCheckpointUserMessage(head);
+        if (split && split.restMessage) {
+          // 检查点（支持连续多段）与首轮 user 合并在同一条消息：抽出全部合成检查点单独锁定，首轮正文留在 turns[0] 接受正常整轮裁剪
+          pinnedUserCheckpointText = [pinnedUserCheckpointText, split.checkpointText].filter(Boolean).join('\n\n');
+          pinnedUserCheckpointCount += split.checkpointCount || 1;
+          workingBody[bodyStart] = split.restMessage;
+          break;
+        }
+        // 纯检查点 user 消息（可能包含连续多段合成检查点，无合并的用户原话）
+        pinnedUserCheckpointText = [pinnedUserCheckpointText, (split && split.checkpointText) || extractMessageFirstText(head)].filter(Boolean).join('\n\n');
+        pinnedUserCheckpointCount += (split && split.checkpointCount) || 1;
+        bodyStart++;
+        continue;
+      }
+      break;
     }
-    const turns = groupHistoryIntoTurns(keptHistory.slice(bodyStart));
+
+    const rebuildWithLeadingCheckpoints = (flatTurns) => {
+      const out = [...leadingCheckpoints];
+      const rest = flatTurns.slice();
+      if (pinnedUserCheckpointText) {
+        if (rest.length > 0 && rest[0] && rest[0].role === 'user') {
+          const first = rest[0];
+          let mergedFirst = first;
+          if (typeof first.content === 'string') {
+            mergedFirst = { ...first, content: `${pinnedUserCheckpointText}\n\n${first.content}` };
+          } else if (Array.isArray(first.content)) {
+            const blocks = first.content.slice();
+            const ti = blocks.findIndex((b) => b && b.type === 'text');
+            if (ti >= 0) {
+              blocks[ti] = { ...blocks[ti], text: `${pinnedUserCheckpointText}\n\n${blocks[ti].text || ''}` };
+            } else {
+              blocks.unshift({ type: 'text', text: pinnedUserCheckpointText });
+            }
+            mergedFirst = { ...first, content: blocks };
+          }
+          rest[0] = setSyntheticCheckpointMeta(mergedFirst, {
+            isSyntheticCheckpoint: true,
+            checkpointCount: Math.max(1, pinnedUserCheckpointCount),
+            hasUserBody: true,
+          });
+        } else {
+          out.push(setSyntheticCheckpointMeta(
+            { role: 'user', content: pinnedUserCheckpointText },
+            { isSyntheticCheckpoint: true, checkpointCount: Math.max(1, pinnedUserCheckpointCount), hasUserBody: false },
+          ));
+        }
+      }
+      return [...out, ...rest];
+    };
+
+    const turns = groupHistoryIntoTurns(workingBody.slice(bodyStart));
     const effectiveMinTurns = (input !== null && input !== undefined)
       ? Math.max(minTurns, 0)
       : Math.max(minTurns, 1); // 无独立 input 时，history 最后一轮包含 Slot ⑥ input，绝不能裁光
     while (totalTokens > budget && turns.length > effectiveMinTurns) {
       const dropped = turns.shift();
       droppedHistoryMessages += dropped.length;
-      keptHistory = [...leadingCheckpoints, ...turns.flat()];
+      keptHistory = rebuildWithLeadingCheckpoints(turns.flat());
       assembled = buildCurrent();
       totalTokens = measure(assembled);
     }
@@ -2095,6 +2516,10 @@ export function prepareHarnessContext({
   tailSections = [],
   runtimeTail = true,
   prefixCacheMode = DEFAULT_CONTEXT_MANAGER_OPTS.prefixCacheMode,
+  turnFoldPressureChars = DEFAULT_CONTEXT_MANAGER_OPTS.turnFoldPressureChars,
+  stepMaskBatchStride = DEFAULT_CONTEXT_MANAGER_OPTS.stepMaskBatchStride,
+  stickyImagesUntilEpoch = DEFAULT_CONTEXT_MANAGER_OPTS.stickyImagesUntilEpoch,
+  maxStickyImages = DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages,
   stickyMaxToolChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars,
   stickyHeadChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyHeadChars,
   stickyTailChars = DEFAULT_CONTEXT_MANAGER_OPTS.stickyTailChars,
@@ -2125,9 +2550,11 @@ export function prepareHarnessContext({
   );
   const effectiveCacheMode = prefixCacheMode === 'sliding-fold'
     ? 'sliding-fold'
-    : (prefixCacheMode === 'sticky-epoch' ? 'sticky-epoch' : 'turn-fold');
+    : (prefixCacheMode === 'sticky-epoch'
+      ? 'sticky-epoch'
+      : (prefixCacheMode === 'turn-fold' ? 'turn-fold' : 'cache-aware-turn-fold'));
 
-  const loadAndProject = () => {
+  const loadAndProject = (forceBatchFold = false) => {
     const raw = (store && typeof store.recent === 'function')
       ? store.recent(sid, fetchLimit)
       : [];
@@ -2151,6 +2578,10 @@ export function prepareHarnessContext({
               isLifecycleActive,
               getActiveRawOutput,
               getActiveRawArgs,
+              prefixCacheMode: effectiveCacheMode,
+              turnFoldPressureChars,
+              stepMaskBatchStride,
+              forceBatchFold,
               stickyMaxToolChars,
               stickyHeadChars,
               stickyTailChars,
@@ -2159,6 +2590,8 @@ export function prepareHarnessContext({
       latestImages,
       anchorUserSeq,
       turnThinkingMap: turnThinkingMap && turnThinkingMap.size > 0 ? turnThinkingMap : null,
+      stickyImagesUntilEpoch,
+      maxStickyImages,
     });
     const assembled = assembleSixSlotMessages({
       persona,
@@ -2178,7 +2611,7 @@ export function prepareHarnessContext({
     return { raw, win, folded: projected, dialogMeta, assembled };
   };
 
-  let pass = loadAndProject();
+  let pass = loadAndProject(false);
   let compacted = null;
 
   // 水位线超限自动触发整段检查点压缩（切换新 epoch，不破坏原帧，只追加 summary + event）
@@ -2212,7 +2645,7 @@ export function prepareHarnessContext({
       if (turnThinkingMap && typeof turnThinkingMap.clear === 'function') {
         turnThinkingMap.clear();
       }
-      pass = loadAndProject();
+      pass = loadAndProject(true);
     }
   }
 
@@ -2224,6 +2657,7 @@ export function prepareHarnessContext({
     count: pass.folded.stepMaskedCount || 0,
     savedChars: pass.folded.stepMaskedSavedChars || 0,
     savedTokens: pass.folded.stepMaskedSavedTokens || 0,
+    batchStride: pass.folded.stepMaskBatchStride ?? stepMaskBatchStride,
     items: Array.isArray(pass.folded.stepMaskedItems) ? pass.folded.stepMaskedItems : [],
   };
   const foldedToolsObj = {
@@ -2232,17 +2666,24 @@ export function prepareHarnessContext({
     savedChars: pass.folded.savedChars,
     savedTokens: pass.folded.savedTokens,
     ptrs: pass.folded.foldedPtrs,
+    items: Array.isArray(pass.folded.foldedItems) ? pass.folded.foldedItems : [],
     activeLifecycleLocks: pass.folded.activeLifecycleLocks || 0,
     supersededCount: pass.folded.supersededCount || 0,
     stepMaskedCount: stepMaskedObj.count,
+    turnFoldDeferred: Boolean(pass.folded.turnFoldDeferred),
+    pastTurnToolChars: Number(pass.folded.pastTurnToolChars) || 0,
+    turnFoldPressureChars: Number(pass.folded.turnFoldPressureChars ?? turnFoldPressureChars) || 0,
   };
-  const workingSet = computeWorkingSetBreakdown({
-    slotTokens: pass.assembled.slotTokens,
-    totalTokens: pass.assembled.totalTokens,
-    budgetTokens: budget,
-    foldedTools: foldedToolsObj,
-    stepMasked: stepMaskedObj,
-  });
+  const workingSet = {
+    ...computeWorkingSetBreakdown({
+      slotTokens: pass.assembled.slotTokens,
+      totalTokens: pass.assembled.totalTokens,
+      budgetTokens: budget,
+      foldedTools: foldedToolsObj,
+      stepMasked: stepMaskedObj,
+    }),
+    ccpVersion: 'ccp/1.0',
+  };
 
   return {
     messages: pass.assembled.messages,

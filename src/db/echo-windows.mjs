@@ -29,6 +29,24 @@ import {
   upsertWindowVectors,
   recordVectorsSourceGeneration,
 } from './vectors-store.mjs';
+import { invalidateVectorCache } from './echo-vector-cache.mjs';
+import { invalidateTernaryKernel } from './echo-ternary-client.mjs';
+
+function notifyWindowCacheInvalidated(metaDb, echoSourceId, modelKey) {
+  try {
+    invalidateVectorCache(metaDb, echoSourceId, modelKey);
+  } catch { /* ignore */ }
+  try {
+    const rows = metaDb && typeof metaDb.prepare === 'function'
+      ? metaDb.prepare('PRAGMA database_list').all()
+      : [];
+    const main = rows.find((r) => r.name === 'main') || rows[0];
+    const dbPath = main && main.file ? String(main.file).trim() : '';
+    if (dbPath && dbPath !== ':memory:') {
+      invalidateTernaryKernel({ dbPath, echoSourceId, modelKey }).catch(() => {});
+    }
+  } catch { /* ignore */ }
+}
 
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
@@ -333,6 +351,7 @@ export function clearWindowVectors(db, echoSourceId, modelKey, options = {}) {
       vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+1,rebuilding=1 WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
       const out = vecDb.prepare('DELETE FROM echo_word_windows WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
       vecDb.exec('COMMIT');
+      notifyWindowCacheInvalidated(db, echoSourceId, modelKey);
       return Number(out.changes || 0);
     } catch (e) { try { vecDb.exec('ROLLBACK'); } catch {} throw e; }
   }, { readOnly: false });
@@ -435,6 +454,9 @@ export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, op
         }
         if (srcGen !== null) recordVectorsSourceGeneration(vecDb, echoSourceId, srcGen, now);
         vecDb.exec('COMMIT');
+        if (mode === 'replace' || rebuildRevision) {
+          notifyWindowCacheInvalidated(db, echoSourceId, modelKey);
+        }
         return { written, mode, store: 'vectors.sqlite' };
       } catch (err) {
         try { vecDb.exec('ROLLBACK'); } catch { /* 已回滚 */ }
@@ -471,6 +493,9 @@ export function putWindowVectors(db, echoSourceId, modelKey, dimension, rows, op
         vecDb.prepare('UPDATE echo_window_state SET revision=revision+1,rebuild_revision=rebuild_revision+? WHERE echo_source_id=? AND model_key=?').run(rebuildRevision ? 1 : 0, echoSourceId, modelKey);
       }
       vecDb.exec('COMMIT');
+      if (mode === 'replace' || rebuildRevision) {
+        notifyWindowCacheInvalidated(db, echoSourceId, modelKey);
+      }
       return { written, mode, store: 'meta.sqlite' };
     } catch (err) {
       try { vecDb.exec('ROLLBACK'); } catch { /* 已回滚 */ }

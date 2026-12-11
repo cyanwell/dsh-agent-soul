@@ -52,15 +52,81 @@ import {
   hasWindowVectorsForTier,
 } from './echo-embedder-manager.mjs';
 import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
 
 export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
 
 const MAX_RECENT_TRACES = 60;
 const MAX_PENDING_TRACES = 128;
-const WEEKLY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_WEEKLY_INTERVAL_DAYS = 7;
+const MIN_WEEKLY_INTERVAL_DAYS = 1;
+const MAX_WEEKLY_INTERVAL_DAYS = 90;
+const WEEKLY_INTERVAL_MS = DEFAULT_WEEKLY_INTERVAL_DAYS * DAY_MS;
+const DEFAULT_AUTO_STARTUP_DELAY_MS = 60 * 1000;
+const DEFAULT_AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const DARWIN_POLICY_SCHEMA_VERSION = 1;
+export const DARWIN_POLICY_FILENAME = 'echo-darwin-policy.json';
+
+export function getDarwinPolicyFilePath(dataDir) {
+  if (!dataDir || typeof dataDir !== 'string') {
+    throw new TypeError('dataDir must be a non-empty directory path');
+  }
+  return path.join(path.resolve(dataDir), DARWIN_POLICY_FILENAME);
+}
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function parseTimestampMs(val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) && val > 0 ? val : null;
+  const ms = Date.parse(String(val));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function normalizeIsoTimestamp(val) {
+  const ms = parseTimestampMs(val);
+  return ms === null ? null : new Date(ms).toISOString();
+}
+
+function clampWeeklyIntervalDays(val, fallback = DEFAULT_WEEKLY_INTERVAL_DAYS) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(MAX_WEEKLY_INTERVAL_DAYS, Math.max(MIN_WEEKLY_INTERVAL_DAYS, Math.trunc(num)));
+}
+
+function clampMaxJudgeCases(val, fallback = HARD_LLM_JUDGE_MAX_CASES) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Math.trunc(num)));
+}
+
+function atomicWriteJsonSync(filePath, payload) {
+  const resolved = path.resolve(String(filePath));
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  const tmpPath = `${resolved}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  const serialized = JSON.stringify(payload, null, 2) + '\n';
+  const fd = fs.openSync(tmpPath, 'w', 0o600);
+  try {
+    fs.writeSync(fd, serialized, 0, 'utf8');
+    try { fs.fsyncSync(fd); } catch { /* ignore on filesystems without fsync */ }
+  } finally {
+    fs.closeSync(fd);
+  }
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      fs.renameSync(tmpPath, resolved);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 2) break;
+    }
+  }
+  try { fs.unlinkSync(tmpPath); } catch {}
+  throw lastErr;
 }
 
 function safeId(prefix = 'etr') {
@@ -272,7 +338,8 @@ export function formatReflexTailSection(recallResult) {
  * 创建统一记忆神经总线实例（EchoMemoryKernel）。
  */
 export function createEchoMemoryKernel(options = {}) {
-  const isReadonly = options.readonly === true;
+  const isReadonly = options.readonly === true || readonlyEnabled();
+  const effectiveReadonly = () => isReadonly || readonlyEnabled();
   const dataDir = isReadonly ? null : (options.dataDir || null);
   const config = options.config || {};
   const metaPathResolver = typeof options.resolveMetaPath === 'function'
@@ -280,6 +347,14 @@ export function createEchoMemoryKernel(options = {}) {
     : () => options.metaDbPath || resolveMetaDbPath(config);
   const fitnessPath = isReadonly ? null : (options.fitnessPath || (dataDir ? path.join(dataDir, 'echo-fitness.json') : null));
   const genomeDir = isReadonly ? null : (options.genomeDir || dataDir || null);
+  const darwinPolicyReadPath = options.darwinPolicyPath
+    ? path.resolve(String(options.darwinPolicyPath))
+    : (options.dataDir ? getDarwinPolicyFilePath(options.dataDir) : null);
+  const darwinPolicyWritePath = isReadonly
+    ? null
+    : (options.darwinPolicyPath
+      ? path.resolve(String(options.darwinPolicyPath))
+      : (dataDir ? getDarwinPolicyFilePath(dataDir) : null));
   const modelsRoot = options.modelsRoot
     || (config?.memory?.modelsRoot)
     || (options.dataDir ? path.join(path.dirname(options.dataDir), 'models') : null);
@@ -352,20 +427,169 @@ export function createEchoMemoryKernel(options = {}) {
   };
 
   // Darwin-ECHO 策略配置（严格默认关闭自动烧额度，遵循用户拍板的选项 A）
+  // 持久化落盘：<dataDir>/echo-darwin-policy.json（重启自动恢复 + 跨关机到期补跑）
+  const configDarwin = (config && config.echo && config.echo.darwin && typeof config.echo.darwin === 'object')
+    ? config.echo.darwin
+    : {};
+  const schedulerCfg = (options.darwinScheduler && typeof options.darwinScheduler === 'object')
+    ? options.darwinScheduler
+    : {};
+  const nowMsFn = typeof schedulerCfg.nowFn === 'function' ? schedulerCfg.nowFn : () => Date.now();
+  const startupDelayMs = Number.isFinite(Number(schedulerCfg.startupDelayMs))
+    ? Math.max(0, Math.trunc(Number(schedulerCfg.startupDelayMs)))
+    : DEFAULT_AUTO_STARTUP_DELAY_MS;
+  const checkIntervalMs = Number.isFinite(Number(schedulerCfg.checkIntervalMs))
+    ? Math.max(10, Math.trunc(Number(schedulerCfg.checkIntervalMs)))
+    : DEFAULT_AUTO_CHECK_INTERVAL_MS;
+  const overrideIntervalMs = Number.isFinite(Number(schedulerCfg.intervalMs)) && Number(schedulerCfg.intervalMs) > 0
+    ? Math.trunc(Number(schedulerCfg.intervalMs))
+    : null;
+  const autoEvolveOptions = (schedulerCfg.evolveOptions && typeof schedulerCfg.evolveOptions === 'object')
+    ? schedulerCfg.evolveOptions
+    : null;
+
   const darwinPolicy = {
-    autoWeeklyEnabled: Boolean(config?.echo?.darwin?.autoWeeklyEnabled === true),
-    maxJudgeCases: Math.min(
-      HARD_LLM_JUDGE_MAX_CASES,
-      Math.max(1, Number(config?.echo?.darwin?.maxJudgeCases) || HARD_LLM_JUDGE_MAX_CASES),
-    ),
+    autoWeeklyEnabled: Boolean(configDarwin.autoWeeklyEnabled === true),
+    weeklyIntervalDays: clampWeeklyIntervalDays(configDarwin.weeklyIntervalDays, DEFAULT_WEEKLY_INTERVAL_DAYS),
+    maxJudgeCases: clampMaxJudgeCases(configDarwin.maxJudgeCases, HARD_LLM_JUDGE_MAX_CASES),
     lastEvolutionAt: null,
     lastEvolutionSummary: null,
+    autoEnabledAt: null,
+    lastAutoAttemptAt: null,
+    lastAutoError: null,
     running: false,
   };
 
-  let weeklyTimer = null;
+  let darwinPolicyLoadedFromDisk = false;
+  if (darwinPolicyReadPath && fs.existsSync(darwinPolicyReadPath)) {
+    try {
+      const raw = fs.readFileSync(darwinPolicyReadPath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        darwinPolicyLoadedFromDisk = true;
+        if (typeof parsed.autoWeeklyEnabled === 'boolean') {
+          darwinPolicy.autoWeeklyEnabled = parsed.autoWeeklyEnabled;
+        }
+        if (parsed.weeklyIntervalDays !== undefined) {
+          darwinPolicy.weeklyIntervalDays = clampWeeklyIntervalDays(
+            parsed.weeklyIntervalDays,
+            darwinPolicy.weeklyIntervalDays,
+          );
+        }
+        if (parsed.maxJudgeCases !== undefined) {
+          darwinPolicy.maxJudgeCases = clampMaxJudgeCases(
+            parsed.maxJudgeCases,
+            darwinPolicy.maxJudgeCases,
+          );
+        }
+        if (parsed.lastEvolutionAt !== undefined) {
+          darwinPolicy.lastEvolutionAt = normalizeIsoTimestamp(parsed.lastEvolutionAt);
+        }
+        if (parsed.lastEvolutionSummary && typeof parsed.lastEvolutionSummary === 'object') {
+          darwinPolicy.lastEvolutionSummary = parsed.lastEvolutionSummary;
+        }
+        if (parsed.autoEnabledAt !== undefined) {
+          darwinPolicy.autoEnabledAt = normalizeIsoTimestamp(parsed.autoEnabledAt);
+        }
+        if (parsed.lastAutoAttemptAt !== undefined) {
+          darwinPolicy.lastAutoAttemptAt = normalizeIsoTimestamp(parsed.lastAutoAttemptAt);
+        }
+        if (typeof parsed.lastAutoError === 'string' || parsed.lastAutoError === null) {
+          darwinPolicy.lastAutoError = parsed.lastAutoError;
+        }
+      }
+    } catch { /* 策略文件损坏时安全回退至配置默认值，不阻断启动 */ }
+  }
+
+  // 若尚未记录 lastEvolutionAt，但存在离线/自动进化生成的基因组文件，则同步对齐最近进化时间戳
+  if (!darwinPolicy.lastEvolutionAt && activeGenomeState && activeGenomeState.exists) {
+    const latestHist = Array.isArray(activeGenomeState.history) && activeGenomeState.history.length > 0
+      ? activeGenomeState.history[activeGenomeState.history.length - 1]
+      : null;
+    const alignedTs = normalizeIsoTimestamp(activeGenomeState.updatedAt)
+      || normalizeIsoTimestamp(latestHist?.promotedAt);
+    if (alignedTs) {
+      darwinPolicy.lastEvolutionAt = alignedTs;
+    }
+  }
+
+  function persistDarwinPolicy() {
+    if (effectiveReadonly() || !darwinPolicyWritePath) return false;
+    const payload = {
+      schemaVersion: DARWIN_POLICY_SCHEMA_VERSION,
+      updatedAt: new Date(nowMsFn()).toISOString(),
+      autoWeeklyEnabled: Boolean(darwinPolicy.autoWeeklyEnabled),
+      weeklyIntervalDays: darwinPolicy.weeklyIntervalDays,
+      maxJudgeCases: darwinPolicy.maxJudgeCases,
+      lastEvolutionAt: darwinPolicy.lastEvolutionAt,
+      lastEvolutionSummary: darwinPolicy.lastEvolutionSummary,
+      autoEnabledAt: darwinPolicy.autoEnabledAt,
+      lastAutoAttemptAt: darwinPolicy.lastAutoAttemptAt,
+      lastAutoError: darwinPolicy.lastAutoError,
+    };
+    atomicWriteJsonSync(darwinPolicyWritePath, payload);
+    return true;
+  }
+
+  // 若通过静态 config.echo.darwin.autoWeeklyEnabled=true 首次开启且尚无基准时间戳，记录开启时间以供跨关机 7 天到期判据
+  if (darwinPolicy.autoWeeklyEnabled && !darwinPolicy.lastEvolutionAt && !darwinPolicy.autoEnabledAt) {
+    darwinPolicy.autoEnabledAt = new Date(nowMsFn()).toISOString();
+    if (!darwinPolicyLoadedFromDisk) {
+      try { persistDarwinPolicy(); } catch {}
+    }
+  }
+
+  let weeklyStartupTimer = null;
+  let weeklyCheckTimer = null;
   let cachedReadonlyStore = null;
   let cachedReadonlyDbPath = null;
+
+  function getWeeklyIntervalMs() {
+    return overrideIntervalMs || (darwinPolicy.weeklyIntervalDays * DAY_MS) || WEEKLY_INTERVAL_MS;
+  }
+
+  function getDueAnchorMs() {
+    return parseTimestampMs(darwinPolicy.lastEvolutionAt)
+      ?? parseTimestampMs(darwinPolicy.autoEnabledAt);
+  }
+
+  function computeNextDueAtIso() {
+    if (!darwinPolicy.autoWeeklyEnabled) return null;
+    const anchorMs = getDueAnchorMs();
+    if (anchorMs === null) return null;
+    return new Date(anchorMs + getWeeklyIntervalMs()).toISOString();
+  }
+
+  function isWeeklySchedulerActive() {
+    return Boolean(weeklyStartupTimer || weeklyCheckTimer);
+  }
+
+  function isAutoEvolutionDue(currentMs = nowMsFn()) {
+    if (!darwinPolicy.autoWeeklyEnabled || effectiveReadonly()) return false;
+    const anchorMs = getDueAnchorMs();
+    if (anchorMs === null) return false;
+    return (currentMs - anchorMs) >= getWeeklyIntervalMs();
+  }
+
+  function getDarwinPolicySnapshot() {
+    return {
+      ...darwinPolicy,
+      schedulerActive: isWeeklySchedulerActive(),
+      nextDueAt: computeNextDueAtIso(),
+      persistedPath: darwinPolicyWritePath || darwinPolicyReadPath || null,
+    };
+  }
+
+  function stopWeeklyScheduler() {
+    if (weeklyStartupTimer) {
+      clearTimeout(weeklyStartupTimer);
+      weeklyStartupTimer = null;
+    }
+    if (weeklyCheckTimer) {
+      clearInterval(weeklyCheckTimer);
+      weeklyCheckTimer = null;
+    }
+  }
 
   function closeCachedReadonlyStore() {
     if (cachedReadonlyStore) {
@@ -1055,7 +1279,7 @@ export function createEchoMemoryKernel(options = {}) {
         ? 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION'
         : res.rejectReason;
 
-      darwinPolicy.lastEvolutionAt = nowIso();
+      darwinPolicy.lastEvolutionAt = new Date(nowMsFn()).toISOString();
       darwinPolicy.lastEvolutionSummary = {
         promoted: finalPromoted,
         baselineScore: res.baseline?.objectiveScore ?? null,
@@ -1065,6 +1289,10 @@ export function createEchoMemoryKernel(options = {}) {
         dryRun: effectiveDryRun,
         blockedBySyntheticGuard,
       };
+      darwinPolicy.lastAutoError = null;
+      if (dryRun !== true) {
+        try { persistDarwinPolicy(); } catch {}
+      }
 
       if (!effectiveDryRun && finalPromoted && res.champion?.genome) {
         if (genomeDir) {
@@ -1113,22 +1341,88 @@ export function createEchoMemoryKernel(options = {}) {
     return res;
   }
 
-  function setAutoWeeklyPolicy({ enabled, maxJudgeCases } = {}) {
-    if (typeof enabled === 'boolean') darwinPolicy.autoWeeklyEnabled = enabled;
-    if (Number.isFinite(Number(maxJudgeCases))) {
-      darwinPolicy.maxJudgeCases = Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Math.trunc(Number(maxJudgeCases))));
+  async function checkAndRunDueAutoEvolution() {
+    if (!darwinPolicy.autoWeeklyEnabled || darwinPolicy.running || effectiveReadonly()) {
+      return { triggered: false, reason: 'inactive_or_busy' };
     }
-    if (darwinPolicy.autoWeeklyEnabled && !weeklyTimer) {
-      weeklyTimer = setInterval(() => {
-        if (!darwinPolicy.autoWeeklyEnabled || darwinPolicy.running) return;
-        evolveNow({ generations: 4, withLlmJudge: false }).catch(() => {});
-      }, WEEKLY_INTERVAL_MS);
-      if (typeof weeklyTimer.unref === 'function') weeklyTimer.unref();
-    } else if (!darwinPolicy.autoWeeklyEnabled && weeklyTimer) {
-      clearInterval(weeklyTimer);
-      weeklyTimer = null;
+    if (!isAutoEvolutionDue()) {
+      return { triggered: false, reason: 'not_due' };
     }
-    return { ...darwinPolicy };
+    darwinPolicy.lastAutoAttemptAt = new Date(nowMsFn()).toISOString();
+    try {
+      const result = await evolveNow({
+        generations: 6,
+        withLlmJudge: false,
+        ...(autoEvolveOptions || {}),
+      });
+      if (result && result.ok === false && result.code === 'EVOLUTION_BUSY') {
+        return { triggered: false, reason: 'busy' };
+      }
+      darwinPolicy.lastAutoError = null;
+      try { persistDarwinPolicy(); } catch {}
+      return { triggered: true, result };
+    } catch (err) {
+      darwinPolicy.lastAutoError = String((err && err.message) || err).slice(0, 240);
+      try { persistDarwinPolicy(); } catch {}
+      return { triggered: false, reason: 'error', error: darwinPolicy.lastAutoError };
+    }
+  }
+
+  function syncWeeklyScheduler({ runStartupCheck = true } = {}) {
+    if (!darwinPolicy.autoWeeklyEnabled || effectiveReadonly()) {
+      stopWeeklyScheduler();
+      return;
+    }
+    if (!weeklyCheckTimer) {
+      weeklyCheckTimer = setInterval(() => {
+        checkAndRunDueAutoEvolution().catch(() => {});
+      }, checkIntervalMs);
+      if (typeof weeklyCheckTimer.unref === 'function') weeklyCheckTimer.unref();
+    }
+    if (runStartupCheck && !weeklyStartupTimer) {
+      weeklyStartupTimer = setTimeout(() => {
+        weeklyStartupTimer = null;
+        checkAndRunDueAutoEvolution().catch(() => {});
+      }, startupDelayMs);
+      if (typeof weeklyStartupTimer.unref === 'function') weeklyStartupTimer.unref();
+    }
+  }
+
+  function setAutoWeeklyPolicy({ enabled, autoWeeklyEnabled, weeklyIntervalDays, maxJudgeCases } = {}) {
+    const wasEnabled = darwinPolicy.autoWeeklyEnabled;
+    const nextEnabled = typeof enabled === 'boolean'
+      ? enabled
+      : (typeof autoWeeklyEnabled === 'boolean' ? autoWeeklyEnabled : undefined);
+    if (typeof nextEnabled === 'boolean') {
+      darwinPolicy.autoWeeklyEnabled = nextEnabled;
+    }
+    if (weeklyIntervalDays !== undefined && Number.isFinite(Number(weeklyIntervalDays))) {
+      darwinPolicy.weeklyIntervalDays = clampWeeklyIntervalDays(
+        weeklyIntervalDays,
+        darwinPolicy.weeklyIntervalDays,
+      );
+    }
+    if (maxJudgeCases !== undefined && Number.isFinite(Number(maxJudgeCases))) {
+      darwinPolicy.maxJudgeCases = clampMaxJudgeCases(maxJudgeCases, darwinPolicy.maxJudgeCases);
+    }
+    if (darwinPolicy.autoWeeklyEnabled && !wasEnabled) {
+      // 记录显式开启时间戳：若从未跑过进化，避免点击开关瞬间阻塞主线程，同时确保跨关机满 7 天必触发
+      darwinPolicy.autoEnabledAt = new Date(nowMsFn()).toISOString();
+      darwinPolicy.lastAutoError = null;
+    }
+    if (!darwinPolicy.autoWeeklyEnabled) {
+      stopWeeklyScheduler();
+    }
+    persistDarwinPolicy();
+    if (darwinPolicy.autoWeeklyEnabled && !effectiveReadonly()) {
+      syncWeeklyScheduler({ runStartupCheck: true });
+    }
+    return getDarwinPolicySnapshot();
+  }
+
+  // 启动自动挂载：若持久化策略或静态配置已启用每周自动进化，启动即挂载跨关机到期检查调度器
+  if (darwinPolicy.autoWeeklyEnabled && !isReadonly) {
+    syncWeeklyScheduler({ runStartupCheck: true });
   }
 
   function getFitnessSnapshot(limit = 50) {
@@ -1164,9 +1458,10 @@ export function createEchoMemoryKernel(options = {}) {
       generation: loaded.generation || 0,
       source: loaded.source || 'default',
       genomePath: genomeDir ? getGenomeFilePath(genomeDir) : null,
+      policyPath: darwinPolicyWritePath || darwinPolicyReadPath || null,
       activeGenome: loaded.genome || DEFAULT_ECHO_GENOME,
       history: Array.isArray(loaded.history) ? loaded.history.slice(-20) : [],
-      policy: { ...darwinPolicy },
+      policy: getDarwinPolicySnapshot(),
     };
   }
 
@@ -1180,9 +1475,12 @@ export function createEchoMemoryKernel(options = {}) {
       darwin: {
         generation: activeGenomeState.generation || 0,
         autoWeeklyEnabled: darwinPolicy.autoWeeklyEnabled,
+        weeklyIntervalDays: darwinPolicy.weeklyIntervalDays,
         maxJudgeCases: darwinPolicy.maxJudgeCases,
         running: darwinPolicy.running,
+        schedulerActive: isWeeklySchedulerActive(),
         lastEvolutionAt: darwinPolicy.lastEvolutionAt,
+        nextDueAt: computeNextDueAtIso(),
         lastEvolutionSummary: darwinPolicy.lastEvolutionSummary,
       },
       recentTracesCount: recentTraces.length,
@@ -1280,10 +1578,7 @@ export function createEchoMemoryKernel(options = {}) {
   }
 
   function close() {
-    if (weeklyTimer) {
-      clearInterval(weeklyTimer);
-      weeklyTimer = null;
-    }
+    stopWeeklyScheduler();
     if (reflexEngine && typeof reflexEngine.dispose === 'function') {
       try { reflexEngine.dispose(); } catch {}
     }
@@ -1308,6 +1603,7 @@ export function createEchoMemoryKernel(options = {}) {
     evolveNow,
     rollbackEvolution,
     setAutoWeeklyPolicy,
+    checkAndRunDueAutoEvolution,
     getFitnessSnapshot,
     getDarwinSnapshot,
     getObservabilitySnapshot,

@@ -5,8 +5,14 @@
 
 export * from './step-masker.mjs';
 export * from './working-set.mjs';
+export * from './focus-state.mjs';
+export * from './compile-manifest.mjs';
+export * from './context-compiler.mjs';
 export {
   SIX_SLOT_ORDER,
+  CHECKPOINT_CONTEXT_TAG,
+  CHECKPOINT_CONTEXT_END_TAG,
+  isCheckpointContextMessage,
   DEFAULT_CONTEXT_MANAGER_OPTS,
   prepareHarnessContext,
   projectTurnFoldFrames,

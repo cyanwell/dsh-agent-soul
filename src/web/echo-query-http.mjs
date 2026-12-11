@@ -1679,8 +1679,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       requireKernel: true,
     });
     if (!body) return true;
+    const enabledVal = typeof body.autoWeeklyEnabled === 'boolean'
+      ? body.autoWeeklyEnabled
+      : (typeof body.enabled === 'boolean' ? body.enabled : undefined);
     const policy = echoKernel.setAutoWeeklyPolicy({
-      enabled: typeof body.autoWeeklyEnabled === 'boolean' ? body.autoWeeklyEnabled : undefined,
+      enabled: enabledVal,
+      weeklyIntervalDays: body.weeklyIntervalDays,
       maxJudgeCases: body.maxJudgeCases,
     });
     sendJson(res, 200, { ok: true, policy, ms: Date.now() - t0 });

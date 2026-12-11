@@ -4,6 +4,7 @@ mod diagnose;
 mod fs_sweep;
 mod peer_probe;
 mod store;
+mod ternary_index;
 mod tool_store;
 mod turbo_proxy;
 
@@ -54,6 +55,7 @@ struct AppState {
     peer_probe: PeerProbeState,
     turbo_proxy: TurboProxyManager,
     aurabot: aurabot_host::AurabotRuntimeState,
+    ternary: Arc<ternary_index::TernaryIndexManager>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -378,7 +380,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "engine": "rust",
         "version": env!("CARGO_PKG_VERSION"),
-        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep", "aurabot-rust-v2.5"],
+        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep", "aurabot-rust-v2.5", "echo-ternary-t0"],
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
@@ -1188,6 +1190,133 @@ async fn aurabot_reload_hook(
     resp
 }
 
+async fn echo_ternary_search_handler(
+    State(st): State<AppState>,
+    body: axum::body::Bytes,
+) -> (StatusCode, Json<Value>) {
+    let (meta, query) = match ternary_index::decode_search_frame(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            );
+        }
+    };
+    if let Err(e) = ternary_index::validate_sqlite_file_path(&meta.db_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        );
+    }
+    if let Some(vp) = meta.vec_db_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = ternary_index::validate_sqlite_file_path(vp) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            );
+        }
+    }
+    if let Some(ld) = meta.library_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = ternary_index::validate_library_dir(ld) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            );
+        }
+    }
+    let mgr = st.ternary.clone();
+    match tokio::task::spawn_blocking(move || mgr.search(&meta, &query)).await {
+        Ok(Ok(ternary_index::SearchOutcome::Ready(out))) => {
+            let mut val = serde_json::to_value(out).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), Value::Bool(true));
+                obj.insert("ready".into(), Value::Bool(true));
+            }
+            (StatusCode::OK, Json(val))
+        }
+        Ok(Ok(ternary_index::SearchOutcome::Warming { reason })) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "ready": false,
+                "warming": true,
+                "reason": reason,
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": false,
+                "ready": false,
+                "error": e,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("ternary search task join error: {}", e),
+            })),
+        ),
+    }
+}
+
+async fn echo_ternary_sync_handler(
+    State(st): State<AppState>,
+    Json(req): Json<ternary_index::TernarySyncRequest>,
+) -> (StatusCode, Json<Value>) {
+    if let Err(e) = ternary_index::validate_sqlite_file_path(&req.db_path) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "ready": false, "error": e })),
+        );
+    }
+    if let Some(vp) = req.vec_db_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = ternary_index::validate_sqlite_file_path(vp) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "ready": false, "error": e })),
+            );
+        }
+    }
+    if let Some(ld) = req.library_dir.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = ternary_index::validate_library_dir(ld) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "ready": false, "error": e })),
+            );
+        }
+    }
+    let mgr = st.ternary.clone();
+    match tokio::task::spawn_blocking(move || mgr.sync_shard(&req)).await {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "ready": false, "error": e })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("ternary sync join error: {}", e) })),
+        ),
+    }
+}
+
+async fn echo_ternary_status_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(st.ternary.status())
+}
+
+async fn echo_ternary_invalidate_handler(
+    State(st): State<AppState>,
+    Json(req): Json<ternary_index::TernaryInvalidateRequest>,
+) -> Json<Value> {
+    let invalidated = st.ternary.invalidate(&req);
+    Json(json!({
+        "ok": true,
+        "invalidated": invalidated,
+    }))
+}
+
 fn build_app(state: AppState) -> Router {
     let aurabot_api = state.aurabot.api_state.clone();
     let aurabot_rt = state.aurabot.clone();
@@ -1211,6 +1340,10 @@ fn build_app(state: AppState) -> Router {
         .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
         .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
         .route("/kernel/aurabot/status", get(aurabot_kernel_status_handler))
+        .route("/kernel/echo/ternary/search", post(echo_ternary_search_handler))
+        .route("/kernel/echo/ternary/sync", post(echo_ternary_sync_handler))
+        .route("/kernel/echo/ternary/status", get(echo_ternary_status_handler))
+        .route("/kernel/echo/ternary/invalidate", post(echo_ternary_invalidate_handler))
         .route("/kernel/shutdown", post(shutdown_handler))
         .with_state(state)
         // 同时暴露 `/aurabot/api/*` 与 `/kernel/aurabot/api/*` 兼容路由，方便 Core 与桌面端无缝切换
@@ -1316,6 +1449,7 @@ async fn main() {
         cli.soul_url.as_deref(),
     );
 
+    let ternary_cache_root = cli.data_dir.join("ternary-cache");
     let state = AppState {
         data_dir: cli.data_dir,
         soul_root: cli.soul_root.clone(),
@@ -1331,6 +1465,7 @@ async fn main() {
         peer_probe: PeerProbeState::new(),
         turbo_proxy: TurboProxyManager::new(),
         aurabot,
+        ternary: ternary_index::TernaryIndexManager::new(ternary_cache_root),
         shutdown_tx,
     };
 
@@ -1592,6 +1727,7 @@ mod tests {
             peer_probe: PeerProbeState::new(),
             turbo_proxy: TurboProxyManager::new(),
             aurabot: aurabot_host::AurabotRuntimeState::init(&dir),
+            ternary: ternary_index::TernaryIndexManager::new(dir.join("ternary-cache")),
             shutdown_tx,
         };
 
@@ -1654,6 +1790,7 @@ mod tests {
             peer_probe: PeerProbeState::new(),
             turbo_proxy: TurboProxyManager::new(),
             aurabot: aurabot_host::AurabotRuntimeState::init(dir),
+            ternary: ternary_index::TernaryIndexManager::new(dir.join("ternary-cache")),
             shutdown_tx,
         }
     }
@@ -2345,6 +2482,162 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_kernel_echo_ternary_routes_end_to_end() {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-ternary-e2e-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("meta.sqlite");
+        let dim = 512usize;
+        let model_key = "a".repeat(64);
+        let source_id = "src-route-test";
+
+        // 写入 64 条归一化 512d 向量到测试 SQLite
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute_batch(
+                "CREATE TABLE echo_index_sources (echo_source_id TEXT PRIMARY KEY, generation INTEGER NOT NULL, state TEXT NOT NULL);
+                 CREATE TABLE echo_vector_models (model_key TEXT PRIMARY KEY, dimension INTEGER NOT NULL);
+                 CREATE TABLE echo_window_state (echo_source_id TEXT NOT NULL, model_key TEXT NOT NULL, revision INTEGER NOT NULL, rebuild_revision INTEGER NOT NULL, rebuilding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(echo_source_id, model_key));
+                 CREATE TABLE echo_word_windows (echo_source_id TEXT NOT NULL, word_ord INTEGER NOT NULL, window_ord INTEGER NOT NULL, model_key TEXT NOT NULL, char_start INTEGER NOT NULL, char_end INTEGER NOT NULL, vector_dimension INTEGER NOT NULL, vector_blob BLOB NOT NULL, PRIMARY KEY(echo_source_id, word_ord, window_ord, model_key));",
+            )
+            .expect("schema");
+            conn.execute(
+                "INSERT INTO echo_index_sources VALUES (?1, 1, 'committed')",
+                rusqlite::params![source_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO echo_vector_models VALUES (?1, ?2)",
+                rusqlite::params![&model_key, dim as i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO echo_window_state VALUES (?1, ?2, 5, 0, 0)",
+                rusqlite::params![source_id, &model_key],
+            )
+            .unwrap();
+            let mut ins = conn
+                .prepare("INSERT INTO echo_word_windows VALUES (?1, ?2, 0, ?3, 0, 64, ?4, ?5)")
+                .unwrap();
+            for row_i in 0..64i32 {
+                let mut v = vec![0.0f32; dim];
+                v[(row_i as usize) % dim] = 1.0;
+                let mut blob = Vec::with_capacity(dim * 4);
+                for &x in &v {
+                    blob.extend_from_slice(&x.to_le_bytes());
+                }
+                ins.execute(rusqlite::params![source_id, row_i, &model_key, dim as i64, blob])
+                    .unwrap();
+            }
+        }
+
+        let app = build_app(make_test_state(&dir));
+
+        // 1) 未同步时直接发二进制帧 /search -> < 1ms 返回 200 { ok: true, ready: false, warming: true }
+        let mut q = vec![0.0f32; dim];
+        q[23] = 1.0;
+        let search_meta = json!({
+            "dbPath": db_path.to_string_lossy().to_string(),
+            "libraryDir": dir.to_string_lossy().to_string(),
+            "echoSourceId": source_id,
+            "modelKey": &model_key,
+            "dim": dim,
+            "limit": 5,
+            "sourceGeneration": 1,
+            "revision": 5,
+            "rebuildRevision": 0
+        });
+        let frame = ternary_index::encode_search_frame(search_meta.to_string().as_bytes(), &q);
+
+        // 先用独立未触发过预热的 source 验 warming 响应，或者直接测 /sync 后 /search
+        let (st_sync, _, v_sync) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/echo/ternary/sync",
+            Some(json!({
+                "dbPath": db_path.to_string_lossy().to_string(),
+                "libraryDir": dir.to_string_lossy().to_string(),
+                "echoSourceId": source_id,
+                "modelKey": &model_key,
+                "dim": dim,
+                "wait": true
+            })),
+        )
+        .await;
+        assert_eq!(st_sync, StatusCode::OK);
+        assert_eq!(v_sync["ok"], true);
+        assert_eq!(v_sync["ready"], true);
+        assert_eq!(v_sync["rows"], 64);
+
+        // 2) 发送 application/octet-stream 二进制帧到 POST /kernel/echo/ternary/search
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/kernel/echo/ternary/search")
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(frame.clone()))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["ready"], true);
+        assert_eq!(parsed["results"][0]["wordOrd"], 23);
+
+        // 3) GET /kernel/echo/ternary/status
+        let (st_st, _, v_st) =
+            oneshot_json(&app, http::Method::GET, "/kernel/echo/ternary/status", None).await;
+        assert_eq!(st_st, StatusCode::OK);
+        assert_eq!(v_st["ok"], true);
+        assert_eq!(v_st["shards"].as_array().map(|a| a.len()), Some(1));
+
+        // 4) POST /kernel/echo/ternary/invalidate -> 清空分片
+        let (st_inv, _, v_inv) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/echo/ternary/invalidate",
+            Some(json!({
+                "dbPath": db_path.to_string_lossy().to_string(),
+                "echoSourceId": source_id,
+                "modelKey": &model_key
+            })),
+        )
+        .await;
+        assert_eq!(st_inv, StatusCode::OK);
+        assert_eq!(v_inv["invalidated"], 1);
+
+        // 5) 失效后再次 /search -> 立即返回 ready=false, warming=true
+        let req2 = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/kernel/echo/ternary/search")
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(frame))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        let parsed2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(parsed2["ok"], true);
+        assert_eq!(parsed2["ready"], false);
+        assert_eq!(parsed2["warming"], true);
+
+        // 等待后台预热线程退出以免 Windows 文件句柄争用删 temp dir
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(app);
         let _ = fs::remove_dir_all(&dir);
     }
 }

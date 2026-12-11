@@ -1,6 +1,6 @@
 # AgentSoul
 
-> **v3.2.0 更新摘要**：**ECHO v3.2 全面硬化 + 零 `npm install` 唤醒本机 ONNX Reranker (`bge-reranker-v2-m3`) + Layer 0 确定性减法**（80 题 Golden 全满贯 `100%`，552 多跳检索不靠精排已达 `Top-1 92.8% / Top-3 98.7%`）；**Always-On Intent v2.5 情绪认知全链路接通**（自动冷启动 + 存量空库复苏 + 真实对话连续情绪演化 + 零假绿桌面探测 + 原生桌面规则/演化轨工作台）；**原生 Harness Preset 体系 + 按需增强版双层隔离 PTC 引擎**（`soul_ptc_exec` + `soul_ptc_catalog`，Worker + `node:vm` 零宿主异常逃逸、五重熔断、实时 `checkpoint()`、零全局劫持）；**JOUSKA HORIZON×P3R 液璃典藏 6 项原生实装**（全新液璃星鲸图标、18×4K 双画风壁纸、无框光刃灵动岛、01–09 换魂色环/纯赏壁纸、320ms 棱镜虹光扫屏、居中/全宽液璃剧场）；并彻底修复桌面端版本横幅 SemVer 误报防降级、用户气泡 `[复制][引用]` 紧贴零断层与 `make-dist` 双版本一致性硬门禁。
+> **v3.3.0 更新摘要**：**ECHO-T0 三进制记忆加速内核（Wave 1–2）**（Rust `agent-soul-kernel v0.6.0` 运行时 `AVX2+POPCNT+FMA` 动态分发 + `Centered + FWHT` 正交旋转 + 1-Trit 库端/2-Level 查询端双三进制位平面 + 只读 `.f32mmap` Stage 1 精确余弦精排 + `.tvec` 5-trits/byte 快照与 $\mathbb{F}_3[x]$ CRC，477,949 条 512d 真实句窗实测 **15.5×** 内存压缩且 `R@20 = 100.00% / R@100 = 99.85%`，支持 `Base + DeltaTail` 增量同步、Windows 无锁代次切换与超时/离线零报错无感降级）；**换气（HuanQi）v3.1 × 逻辑 5 段式上下文编译协议（CCP v1.0）**（默认 `cache-aware-turn-fold` + `step-masker` `batchStride=3` 保护 KV 前缀缓存、检查点 `user` 化消除中间 `system`、`$0` 零云端维护 `FocusState` 与 `<2KB` 零正文 `CompileManifest` 审计清单）；**Hopfield 实时一步多跳灰度通道（Wave 4）**（独立第 5 路默认关闭、严守 4 条 CRAG 零污染铁律）；**AuraBot 纯 Rust 多模态直传 + 桌面顶栏重构 + Darwin 每周自动进化持久化（Wave 0）**（打通 QQ 图片/动图直传与防 SSRF 校验、拆离 `dynamicContext` 保护前缀缓存、修复 `AgentSoulNative.exe` 7 项导航溢出遮挡与 4 档响应密度）。
 
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索、只追加账本、人格层与多端活体形象收归独立软件管理，通过标准协议接入任意 AI Harness。
 
@@ -145,6 +145,22 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 3.3.0 ECHO-T0 三进制记忆加速内核、换气 v3.1 逻辑 5 段式 CCP 上下文编译、Hopfield 灰度多跳与 AuraBot 多模态直传（2026-12-11）
+
+- **ECHO-T0 三进制记忆加速内核（Wave 1–2，Rust `agent-soul-kernel v0.6.0`）**：
+  - 经真实 `477,949` 行 512d `bge-small-zh-v1.5` 生产库双轨验真定案：采用 `Centered`（全局均值拔除）+ 固定随机符号 FWHT 正交旋转 + 库端 1-Trit 位平面与行缩放 + 查询端 2-Level Asymmetric 双三进制平面 + Stage 1 只读 `memmap2` `.f32mmap` 精确余弦精排，实测 **15.5×** 常驻内存压缩（`933.5 MB → 60.2 MB`），`γ*=0.75 / M=6144` 轨 A 真实非对称查询达到 **`R@20 = 100.00%`（2,400/2,400 零漏检） / `R@100 = 99.85%` / `NDCG@20 = 1.000000`**；
+  - 落地 `native/agent-soul-kernel/src/ternary_index.rs`（动态 64 维对齐支持 512d/1024d、运行时 `AVX2+POPCNT+FMA` 三档分发、`.tvec` 5-trits/byte 紧凑快照与 $\mathbb{F}_3[x]$ CRC、Windows 无锁不可变代次文件切换、`Base + DeltaTail` 增量同步与免 SQL 流式 Compaction）及 `/kernel/echo/ternary/{search,sync,status,invalidate}` 路由；
+  - 新增 Node 侧二进制帧客户端 `src/db/echo-ternary-client.mjs`（默认 `AGENT_SOUL_ECHO_TERNARY=auto`、100ms 硬超时、3 次失败进 15s 断路器、`strictMode()` 自动旁路、内核离线零 `stderr` 无感回落同步检索，严守 `ECHO_WINDOW_STALE` 交付前校验）。
+- **换气（HuanQi）v3.1 × 逻辑 5 段式上下文编译协议（CCP v1.0，Wave 3）**：
+  - 修复 3 处 Prefix-Cache 击穿点：默认升级 `cache-aware-turn-fold`（5 轮跨回合前缀复用率对比实测从 `59.5%` 提升至 `100.0%`）、`step-masker.mjs` 新增 `batchStride=3` 分批遮蔽、历史检查点 `summary` 转为 `role: 'user'` + `[CHECKPOINT_CONTEXT]`（全 Provider 0 中间 `system`、0 连续 `user`）；
+  - 新增 `context-compiler.mjs`（逻辑 5 段 `S0 StaticCore / S1 FocusState / S2 CompiledMemory / S3 HotDialog / S4 CurrentInput` × 物理缓存最优顺序）、`$0` 零云端维护 `focus-state.mjs`（硬封顶 400 tokens、永不裁 `pinned`）与 `<2KB` 零正文 `compile-manifest.mjs`（会话侧车滚动落盘、绝不写 `meta.sqlite`），新增 5 条 `/api/harness/focus*` & `/api/harness/manifests` 路由并补齐防路径穿越与只读门禁。
+- **Modern Hopfield 实时一步多跳灰度通道（Wave 4）**：
+  - 在 `src/db/echo-hybrid-search.mjs` 新增独立第 5 路 `hopfield` 通道（默认关闭，支持 `AGENT_SOUL_ECHO_HOPFIELD=on` 灰度开启），用于补足未建图冷窗期跨会话 2-hop 语义桥；严格落实 4 条 CRAG 零污染铁律（`vectorScore` 恒填原始查询余弦 `rawQueryCos`、`hopfieldWeight=0.14`、不计入 `independentSources` 多路共振、不豁免 CRAG OOV 硬锁）。
+- **Wave 0 一线止血与 Darwin 每周自动进化持久化**：
+  - **AuraBot 纯 Rust 多模态直传**：打通 `onebot.rs` `get_image` + `media.rs` 严格魔数/GIF 多帧/防 SSRF 下载 + `chat/hub.rs` 回复时按需拉图 + `aurabot_turn.rs` 对齐 `chatModels` 路由并拆出 `dynamicContext` 保前缀缓存 + `native-runtime.mjs` 消费 `visionMode (auto|on|off)` 与模型拒图自动降级重试，并清理双端无效假 `visionModel` 输入框；
+  - **Native 桌面端顶栏重构**：引入 4 档 `TopBarDensity` + 实测宽三区槽位分配，完整展示 7 项导航（`对话 / 灵境 / 记忆 / 团队 / AuraBot / 插件 / 设置`），多分辨率零挤压零遮挡；
+  - **Darwin-ECHO 每周自动进化持久化**：持久化 `darwin-policy.json` 并支持跨重启/关机到期补跑调度。
+
 ### 3.2.0 ECHO v3.2 硬化与真机 ONNX Reranker 唤醒、情绪认知全链路接通、按需增强版 PTC + Preset 体系与 JOUSKA 液璃典藏原生化（2026-12-11）
 
 - **ECHO v3.2 全面硬化、真机 ONNX Reranker 唤醒与 Layer 0 确定性减法**：清零 11 项 P0/P1 漏洞（`AGENT_SOUL_READONLY` 零写穿透、14 条遗漏路由对齐 `write-manifest`、多源向量化遍历、LRU 矩阵缓存、单飞防 OOM 锁）；无需 `npm install` 直接复用内置运行库唤醒本机 `bge-reranker-v2-m3` + 标准 SentencePiece 分词 + `210/350` 双段拼接 + 30ms 强符号快轨；修复 4 处读路径真伤（L0 收窄、锚点级防株连废止、CRAG OOV 硬锁与强向量豁免、硬核/弱书名号 2-hop 分层防抢跑）；新增 Layer 0 确定性工具压缩与模板降权（`echo-tool-compact.mjs`）及公共模型下载器（`model-downloader.mjs`，4 个重灾模块净减 524 行重复代码）。80 题 Golden 全满贯 **100%**，蜂巢 552 多跳无精排 `Top-1` 跃升至 **92.8% / Top-3 98.7%**。
@@ -192,7 +208,7 @@ agent-soul/
 - **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
 - **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-3.0.1.md`](release-notes-3.0.1.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整发布说明见 [`release-notes-3.3.0.md`](release-notes-3.3.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -202,7 +218,7 @@ agent-soul/
 |---|---|
 | [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-3.0.1.md`](release-notes-3.0.1.md) | 当前最新版本发布说明与实测验收清单 |
+| [`release-notes-3.3.0.md`](release-notes-3.3.0.md) | 当前最新版本发布说明与实测验收清单 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

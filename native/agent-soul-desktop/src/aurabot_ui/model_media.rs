@@ -24,8 +24,8 @@ pub fn render_models_vision(
         card_heading(
             ui,
             &tp,
-            "主对话模型与独立识图槽位",
-            "留空将跟随 AgentSoul 主运行时默认模型；支持单独指定低成本多模态视觉模型用于看图与表情起名",
+            "主对话模型与多模态识图（QQ 图片与表情包直接传给当前对话模型）",
+            "留空将跟随 AgentSoul 主运行时默认模型；收到的 QQ 图片与表情包将按下方视觉模式直接传给当前对话模型",
         );
 
         let input_w = ui.available_width().clamp(160.0, 280.0);
@@ -106,32 +106,6 @@ pub fn render_models_vision(
                         }
                     }
                 });
-                ui.end_row();
-
-                ui.label(bold_text("独立识图 Provider", type_scale::CAPTION, tp.text_secondary));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.draft_config.vision_model.provider)
-                            .desired_width(input_w)
-                            .hint_text("可选：独立视觉模型 Provider"),
-                    )
-                    .changed()
-                {
-                    state.mark_dirty();
-                }
-                ui.end_row();
-
-                ui.label(bold_text("独立识图模型 ID", type_scale::CAPTION, tp.text_secondary));
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut state.draft_config.vision_model.model)
-                            .desired_width(input_w)
-                            .hint_text("可选：独立低价视觉模型 ID"),
-                    )
-                    .changed()
-                {
-                    state.mark_dirty();
-                }
                 ui.end_row();
 
                 ui.label(bold_text("会话压缩水位线", type_scale::CAPTION, tp.text_secondary));

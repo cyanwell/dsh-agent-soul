@@ -1062,6 +1062,8 @@ async fn test_10_axum_routes_and_chat_hub_safety() {
             is_self: false,
             from_owner: false,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         }
     ));
 
@@ -1077,6 +1079,8 @@ async fn test_10_axum_routes_and_chat_hub_safety() {
             is_self: false,
             from_owner: false,
             filtered_title: Some("鱼".into()),
+            images: Vec::new(),
+            stickers: Vec::new(),
         }
     ));
     let turns = hub.flush_ready_turns(&cfg, |c| format!("sess-{}", c.chat_id), 20_000);
@@ -1608,6 +1612,8 @@ async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_tu
             is_self: false,
             from_owner: false,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         },
     );
     hub.ingest_message(
@@ -1622,6 +1628,8 @@ async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_tu
             is_self: false,
             from_owner: false,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         },
     );
     let turns = hub.flush_ready_turns(&base, |c| format!("s-{}", c.chat_id), 20_000);
@@ -1647,6 +1655,8 @@ async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_tu
             is_self: false,
             from_owner: false,
             filtered_title: Some("鱼".into()),
+            images: Vec::new(),
+            stickers: Vec::new(),
         },
     );
     hub2.ingest_message(
@@ -1661,6 +1671,8 @@ async fn test_15_group_delete_no_resurrection_partial_overrides_and_mixed_hub_tu
             is_self: false,
             from_owner: false,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         },
     );
     let mix_turns = hub2.flush_ready_turns(&base, |c| format!("mix-{}", c.chat_id), 20_000);
@@ -2880,4 +2892,89 @@ async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_sl);
+}
+
+/// Wave 0：ChatHub 合桶按 `[...stickers, ...images]` 顺序去重并截断至 `MAX_TURN_IMAGES` (8)
+#[test]
+fn test_chat_hub_media_segments_merge_dedup_and_cap() {
+    use agent_soul_aurabot::chat::inbound::InboundMediaSegment;
+    use agent_soul_aurabot::media::MAX_TURN_IMAGES;
+
+    let cfg = AurabotConfig::default();
+    let hub = ChatHub::new(50);
+    let chat = ChatTarget::private("20001", "测试好友");
+
+    let mk = |seg_type: &str, file: &str, url: Option<&str>| InboundMediaSegment {
+        seg_type: seg_type.into(),
+        file: file.into(),
+        url: url.map(ToString::to_string),
+        summary: None,
+        sub_type: None,
+        emoji_id: None,
+    };
+
+    // 第 1 条消息带 1 个表情包 + 2 张图（其中 1 张与表情包 URL 重复）+ 1 个空项
+    assert!(hub.ingest_message(
+        &cfg,
+        chat.clone(),
+        BufferedMessage {
+            message_id: Some(1),
+            sender_id: "20001".into(),
+            sender_name: "测试好友".into(),
+            text: "[动画表情][图片]".into(),
+            timestamp_ms: 1000,
+            is_self: false,
+            from_owner: true,
+            filtered_title: None,
+            stickers: vec![mk("image", "s1.gif", Some("https://cdn.example/s1.gif"))],
+            images: vec![
+                mk("image", "dup.gif", Some("https://cdn.example/s1.gif")),
+                mk("image", "img1.png", Some("https://cdn.example/img1.png")),
+                mk("image", "  ", None),
+            ],
+        },
+    ));
+
+    // 第 2 条消息连发 8 张图（含 1 张与 img1.png 重复、1 张按 file 去重）
+    let mut more_imgs = vec![
+        mk("image", "img1_dup.png", Some("https://cdn.example/img1.png")),
+        mk("image", "only_file_a.jpg", None),
+        mk("image", "only_file_a.jpg", None),
+    ];
+    for i in 2..=9 {
+        more_imgs.push(mk(
+            "image",
+            &format!("img{i}.png"),
+            Some(&format!("https://cdn.example/img{i}.png")),
+        ));
+    }
+    assert!(hub.ingest_message(
+        &cfg,
+        chat.clone(),
+        BufferedMessage {
+            message_id: Some(2),
+            sender_id: "20001".into(),
+            sender_name: "测试好友".into(),
+            text: "连发一堆图".into(),
+            timestamp_ms: 1200,
+            is_self: false,
+            from_owner: true,
+            filtered_title: None,
+            stickers: vec![mk("mface", "s2.gif", Some("https://cdn.example/s2.gif"))],
+            images: more_imgs,
+        },
+    ));
+
+    let turns = hub.flush_ready_turns(&cfg, |c| format!("sess-{}", c.chat_id), 20_000);
+    assert_eq!(turns.len(), 1);
+    let media = &turns[0].media_segments;
+    assert_eq!(media.len(), MAX_TURN_IMAGES);
+    // 第 1 条消息：sticker s1.gif 排在 img1.png 前
+    assert_eq!(media[0].url.as_deref(), Some("https://cdn.example/s1.gif"));
+    assert_eq!(media[1].url.as_deref(), Some("https://cdn.example/img1.png"));
+    // 第 2 条消息：sticker s2.gif 排在 only_file_a.jpg 和 img2..img6 前
+    assert_eq!(media[2].url.as_deref(), Some("https://cdn.example/s2.gif"));
+    assert_eq!(media[3].file, "only_file_a.jpg");
+    assert_eq!(media[4].url.as_deref(), Some("https://cdn.example/img2.png"));
+    assert_eq!(media[7].url.as_deref(), Some("https://cdn.example/img5.png"));
 }

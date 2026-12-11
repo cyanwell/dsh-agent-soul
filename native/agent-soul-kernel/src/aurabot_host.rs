@@ -879,6 +879,8 @@ impl AurabotRuntimeState {
             is_self: false,
             from_owner: owner,
             filtered_title: None,
+            images: Vec::new(),
+            stickers: Vec::new(),
         };
         if self.api_state.hub.ingest_message(cfg, target, buffered) {
             self.touch_active_session(&poke.chat_id);
@@ -1036,6 +1038,8 @@ impl AurabotRuntimeState {
             is_self: false,
             from_owner: access.is_owner,
             filtered_title,
+            images: msg.images.clone(),
+            stickers: msg.stickers.clone(),
         };
         if self.api_state.hub.ingest_message(cfg, target, buffered) {
             self.touch_active_session(&msg.chat_id);

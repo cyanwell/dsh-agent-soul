@@ -27,7 +27,31 @@ export const DEFAULT_STEP_MASK_CONFIG = Object.freeze({
   // Cache-Aware 压力门槛：单回合内工具观察总字符未超过该阈值（默认 96KB ≈ 43K tokens）前，
   // 保持 100% 逐字节 append-only，严防低水位短工具链提前改写历史帧击穿 95%-99% Prompt Prefix KV Cache。
   pressureChars: 96000,
+  // 换气 v3.1 分批遮蔽步幅：超压后每 batchStride 步整批推进一次遮蔽边界，避免第 8→15 步每步滑 1 格步步击穿缓存。
+  batchStride: 3,
 });
+
+/**
+ * 计算分批遮蔽波次截止线（开区间 [0, cutoff) 内的旧波次允许遮蔽）：
+ *   - batchStride === 1：退化为逐格滑窗（cutoff = max(0, totalWaves - keepRecentSteps)）；
+ *   - batchStride > 1（默认 3）：设 anchor = batchStride - 1（对 3 为 2），
+ *     使 cutoff 以 batchStride 为步长阶梯跃迁（2 → 5 → 8 → 11 ...），
+ *     既保证第 8 步时前 5 步（含 wave 0..4）完整进入首批遮蔽、又在 8→9→10 与 11→12→13 等连续 3 步内零前缀变异。
+ */
+export function computeStepMaskBatchCutoff(totalWaves, {
+  keepRecentSteps = DEFAULT_STEP_MASK_CONFIG.keepRecentSteps,
+  batchStride = DEFAULT_STEP_MASK_CONFIG.batchStride,
+} = {}) {
+  const total = Math.max(0, Math.trunc(Number(totalWaves) || 0));
+  const keep = Math.max(1, Math.trunc(Number(keepRecentSteps) || DEFAULT_STEP_MASK_CONFIG.keepRecentSteps));
+  const stride = Math.max(1, Math.trunc(Number(batchStride) || DEFAULT_STEP_MASK_CONFIG.batchStride));
+  const eligible = Math.max(0, total - keep);
+  if (eligible <= 0) return 0;
+  if (stride <= 1) return eligible;
+  const anchor = stride - 1;
+  if (eligible < anchor) return 0;
+  return anchor + Math.floor((eligible - anchor) / stride) * stride;
+}
 
 const WRITE_OR_MUTATE_TOOL_RE = /(?:write|edit|patch|delete|remove|create|mkdir|rename|move|commit|push|apply|save|set_|update_|put_|post_)/i;
 
@@ -86,6 +110,8 @@ export function tryStepMaskToolResult({
   frame,
   rawText,
   wavesFromLatest,
+  waveIdx = null,
+  totalWaves = null,
   sessionId,
   pairedArgs = {},
   isFailed = false,
@@ -98,9 +124,21 @@ export function tryStepMaskToolResult({
 
   const keepSteps = Math.max(1, Math.trunc(Number(cfg.keepRecentSteps) || DEFAULT_STEP_MASK_CONFIG.keepRecentSteps));
   const minChars = Math.max(256, Math.trunc(Number(cfg.minMaskChars) || DEFAULT_STEP_MASK_CONFIG.minMaskChars));
+  const batchStride = Math.max(1, Math.trunc(Number(cfg.batchStride) || DEFAULT_STEP_MASK_CONFIG.batchStride));
 
   // 白名单硬保护
   if (wavesFromLatest < keepSteps) return { masked: false, reason: 'within_recent_steps' };
+  if (
+    batchStride > 1
+    && Number.isInteger(waveIdx)
+    && Number.isInteger(totalWaves)
+    && totalWaves > 0
+  ) {
+    const cutoff = computeStepMaskBatchCutoff(totalWaves, { keepRecentSteps: keepSteps, batchStride });
+    if (waveIdx >= cutoff) {
+      return { masked: false, reason: 'within_batch_stride_window', batchCutoff: cutoff };
+    }
+  }
   if (isFailed) return { masked: false, reason: 'failed_tool_protected' };
   if (isLifecycleActive) return { masked: false, reason: 'lifecycle_active_protected' };
   if (frame.foldPolicy === 'never') return { masked: false, reason: 'fold_policy_never' };
@@ -166,6 +204,7 @@ export function tryStepMaskToolResult({
 
 export default {
   DEFAULT_STEP_MASK_CONFIG,
+  computeStepMaskBatchCutoff,
   isProtectedMutationTool,
   mapCurrentTurnToolWaves,
   tryStepMaskToolResult,

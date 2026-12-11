@@ -11,6 +11,11 @@
 //   DELETE /api/harness/presets/:id                  删除自定义 Preset（内置 Preset 仅允许撤销覆盖恢复默认）
 //   GET    /api/harness/session/preset?sessionId=... 查看指定会话当前生效的 Preset 与 PTC 状态
 //   POST   /api/harness/session/preset               切换指定会话的 Preset 或按需 PTC 开关
+//   GET    /api/harness/focus?sessionId=...          查看指定会话当前 FocusState 与渲染预览
+//   POST   /api/harness/focus                        更新指定会话 FocusState（目标/约束/文件/步骤，loopback + 只读门禁）
+//   POST   /api/harness/focus/pin                    置顶 FocusState 项（loopback + 只读门禁）
+//   DELETE /api/harness/focus/pin/:id?sessionId=...  取消置顶 FocusState 项（loopback + 只读门禁）
+//   GET    /api/harness/manifests?sessionId=...      读取指定会话最近 CompileManifest 审计清单（默认 limit=20）
 //   GET    /api/harness/mcp-servers                  查看外部 MCP Server 列表
 //   POST   /api/harness/mcp-servers                  添加并可选立即连接外部 MCP Server（stdio / http）
 //   POST   /api/harness/mcp-servers/:id/reconnect    重连指定外部 MCP Server
@@ -18,6 +23,7 @@
 //   DELETE /api/harness/mcp-servers/:id              移除外部 MCP Server 并彻底回收其命名空间工具
 
 import { readonlyEnabled } from '../security/write-manifest.mjs';
+import { isValidSessionId } from '../memory/huanqi/focus-state.mjs';
 
 const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
@@ -58,6 +64,21 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+function isLoopbackRequest(req) {
+  const addr = req && req.socket && typeof req.socket.remoteAddress === 'string'
+    ? req.socket.remoteAddress.trim().toLowerCase()
+    : '';
+  // 无 socket 地址（纯内存单测直调）默认放行；有真实 socket 时严格限制回环地址
+  if (!addr) return true;
+  return (
+    addr === '127.0.0.1'
+    || addr === '::1'
+    || addr === '::ffff:127.0.0.1'
+    || addr === 'localhost'
+    || addr.startsWith('127.')
+  );
 }
 
 export function isHarnessPath(pathname) {
@@ -261,6 +282,166 @@ export async function handleHarnessApi(req, res, pathname, { harnessRuntime = nu
         return true;
       }
       sendJson(res, 405, { ok: false, error: '只支持 GET 或 POST' });
+      return true;
+    }
+
+    if (p === '/api/harness/focus') {
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'FocusState 接口仅允许本机回环访问' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.getFocusState !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 FocusState' });
+        return true;
+      }
+      if (method === 'GET' || method === 'HEAD') {
+        let sid = '';
+        try {
+          const u = new URL((req && req.url) || p, 'http://127.0.0.1');
+          sid = String(u.searchParams.get('sessionId') || '').trim();
+        } catch {}
+        if (!sid) {
+          sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+          return true;
+        }
+        if (!isValidSessionId(sid)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId（禁止路径穿越与特殊字符）' });
+          return true;
+        }
+        sendJson(res, 200, harnessRuntime.getFocusState(sid));
+        return true;
+      }
+      if (method === 'POST') {
+        if (readonlyEnabled()) {
+          sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止修改 FocusState' });
+          return true;
+        }
+        const body = await readJsonBody(req);
+        const sid = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        if (!sid) {
+          sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+          return true;
+        }
+        if (!isValidSessionId(sid)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId（禁止路径穿越与特殊字符）' });
+          return true;
+        }
+        const r = harnessRuntime.updateFocusState(sid, body);
+        sendJson(res, r && r.ok !== false ? 200 : 400, r);
+        return true;
+      }
+      sendJson(res, 405, { ok: false, error: '只支持 GET 或 POST' });
+      return true;
+    }
+
+    if (p === '/api/harness/focus/pin') {
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'FocusState 置顶接口仅允许本机回环访问' });
+        return true;
+      }
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '只支持 POST' });
+        return true;
+      }
+      if (readonlyEnabled()) {
+        sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止置顶 FocusState 项' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.pinFocusItem !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 FocusState' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const sid = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+        return true;
+      }
+      if (!isValidSessionId(sid)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId（禁止路径穿越与特殊字符）' });
+        return true;
+      }
+      const r = harnessRuntime.pinFocusItem(sid, body);
+      const code = r && r.ok !== false ? 200 : (r?.code === 'NOT_FOUND' ? 404 : 400);
+      sendJson(res, code, r);
+      return true;
+    }
+
+    if (p.startsWith('/api/harness/focus/pin/')) {
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'FocusState 取消置顶接口仅允许本机回环访问' });
+        return true;
+      }
+      if (method !== 'DELETE') {
+        sendJson(res, 405, { ok: false, error: '只支持 DELETE' });
+        return true;
+      }
+      if (readonlyEnabled()) {
+        sendJson(res, 403, { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止取消置顶 FocusState 项' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.unpinFocusItem !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 FocusState' });
+        return true;
+      }
+      const pinId = decodeURIComponent(p.slice('/api/harness/focus/pin/'.length).replace(/\/+$/, ''));
+      if (!pinId) {
+        sendJson(res, 400, { ok: false, error: '缺少 pinId' });
+        return true;
+      }
+      let sid = '';
+      try {
+        const u = new URL((req && req.url) || p, 'http://127.0.0.1');
+        sid = String(u.searchParams.get('sessionId') || '').trim();
+      } catch {}
+      if (!sid) {
+        const body = await readJsonBody(req).catch(() => ({}));
+        sid = typeof (body && body.sessionId) === 'string' ? body.sessionId.trim() : '';
+      }
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+        return true;
+      }
+      if (!isValidSessionId(sid)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId（禁止路径穿越与特殊字符）' });
+        return true;
+      }
+      const r = harnessRuntime.unpinFocusItem(sid, pinId);
+      const code = r && r.ok !== false ? 200 : (r?.code === 'NOT_FOUND' ? 404 : 400);
+      sendJson(res, code, r);
+      return true;
+    }
+
+    if (p === '/api/harness/manifests') {
+      if (!isLoopbackRequest(req)) {
+        sendJson(res, 403, { ok: false, code: 'LOOPBACK_ONLY', error: 'CompileManifest 接口仅允许本机回环访问' });
+        return true;
+      }
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: '只支持 GET' });
+        return true;
+      }
+      if (!harnessRuntime || typeof harnessRuntime.listCompileManifests !== 'function') {
+        sendJson(res, 503, { ok: false, error: '原生 Harness 运行态未挂载 CompileManifest' });
+        return true;
+      }
+      let sid = '';
+      let limit = 20;
+      try {
+        const u = new URL((req && req.url) || p, 'http://127.0.0.1');
+        sid = String(u.searchParams.get('sessionId') || '').trim();
+        const rawLimit = Number(u.searchParams.get('limit'));
+        if (Number.isFinite(rawLimit) && rawLimit > 0) limit = Math.min(100, Math.floor(rawLimit));
+      } catch {}
+      if (!sid) {
+        sendJson(res, 400, { ok: false, error: '缺少 sessionId' });
+        return true;
+      }
+      if (!isValidSessionId(sid)) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId（禁止路径穿越与特殊字符）' });
+        return true;
+      }
+      sendJson(res, 200, harnessRuntime.listCompileManifests(sid, { limit }));
       return true;
     }
 

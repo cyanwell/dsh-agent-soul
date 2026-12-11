@@ -440,6 +440,9 @@ export const HTTP_WRITE_ROUTES = {
   // ★ v3.2.0：原生 Preset 持久化与会话级 Preset / 按需 PTC 开关写面
   'POST /api/harness/presets': '新增或更新自定义 Harness Preset 并原子写入 <dataDir>/harness-presets.json',
   'POST /api/harness/session/preset': '设置指定会话的活跃 Preset 与按需 PTC 开关（social-readonly 下强制禁用 PTC）',
+  // ★ v3.3.0：T-Harness CCP 聚焦态（FocusState）持久化与置顶写面
+  'POST /api/harness/focus': '更新指定会话 FocusState 并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
+  'POST /api/harness/focus/pin': '置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -509,6 +512,12 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     route: 'DELETE /api/harness/presets/:id',
     pattern: /^\/api\/harness\/presets\/[^/]+$/,
     why: '删除用户自定义 Harness Preset 或还原被覆盖的内置 Preset（纯内置返回 400 保护）',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/harness/focus/pin/:id',
+    pattern: /^\/api\/harness\/focus\/pin\/[^/]+$/,
+    why: '取消置顶指定会话 FocusState 项并原子写入 <sessionDir>/focus.json（受 loopback + 只读门禁保护）',
   },
 ]);
 
@@ -600,6 +609,9 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v3.2.0：Harness 原生 Preset 列表与会话级预设只读视图
   '/api/harness/presets',
   '/api/harness/session/preset',
+  // ★ v3.3.0：T-Harness CCP 聚焦态与编译清单只读视图（0 写盘）
+  '/api/harness/focus',
+  '/api/harness/manifests',
 ];
 
 /**

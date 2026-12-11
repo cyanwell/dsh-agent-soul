@@ -2365,6 +2365,60 @@ pub fn nav_pill_button(
     response
 }
 
+/// 精确测量单个顶栏弹簧导航胶囊的真实宽度（与 `nav_pill_button_in_tray` 100% 同源公式，零漂移）。
+pub fn measure_nav_pill_in_tray_width(ui: &Ui, label: &str, active: bool, compact: bool) -> f32 {
+    let s = font_scale();
+    let font_sz = scaled_px(if compact { 11.2 } else { 12.0 });
+    let font = if active {
+        FontId::new(font_sz, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(font_sz)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let icon_sz = (if compact { 12.5_f32 } else { 13.5_f32 } * s).clamp(11.0, 17.0);
+    let pad_l = if compact { 7.0_f32 } else { 9.5_f32 };
+    let gap = if compact { 4.2_f32 } else { 5.5_f32 };
+    let pad_r = if compact { 7.5_f32 } else { 10.0_f32 };
+    (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil()
+}
+
+/// 精确测量 `action_pill_button` 的真实宽度（与绘制路径 100% 同源）。
+pub fn measure_action_pill_width(ui: &Ui, has_icon: bool, label: &str, primary: bool) -> f32 {
+    let s = font_scale();
+    let fsize = scaled_px(12.5);
+    let font = if primary {
+        FontId::new(fsize, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(fsize)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    let icon_sz = if has_icon {
+        (13.5 * s).clamp(11.5, 17.0)
+    } else {
+        0.0
+    };
+    let gap = if has_icon && !label.is_empty() {
+        6.0_f32
+    } else {
+        0.0
+    };
+    let pad_x = if label.is_empty() { 8.0_f32 } else { 11.5_f32 };
+    (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil()
+}
+
+/// 精确测量 `status_beacon_button` 的真实宽度（与绘制路径 100% 同源）。
+pub fn measure_status_beacon_width(ui: &Ui, label: &str) -> f32 {
+    let font = FontId::proportional(scaled_px(11.0));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::WHITE);
+    (10.0 + 10.0 + 6.0 + galley.size().x + 11.0).ceil()
+}
+
 /// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，悬停走八曜主题变形系统）。
 pub fn nav_pill_button_in_tray(
     ui: &mut Ui,

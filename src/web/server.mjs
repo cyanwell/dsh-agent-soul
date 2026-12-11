@@ -3978,7 +3978,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (!isLoopbackReq(req)) {
           return json(res, 403, { ok: false, error: '只接受本机回环调用' });
         }
-        const turnBody = await readBody(req);
+        const turnBody = await readBody(req, 24 * 1024 * 1024);
         const turnRes = await executeInternalAurabotTurn(turnBody, {
           llm: llm || (loop && loop.llm) || null,
           loop,

@@ -25,6 +25,21 @@ import {
   createPresetStore,
   evaluateToolAgainstPreset,
 } from './presets.mjs';
+import { readonlyEnabled } from '../security/write-manifest.mjs';
+import {
+  isValidSessionId,
+  loadFocusState,
+  saveFocusState,
+  patchFocusState,
+  applyPinToFocusState,
+  removePinFromFocusState,
+  renderFocusState,
+} from '../memory/huanqi/focus-state.mjs';
+import {
+  listCompileManifests as listSessionCompileManifests,
+  getLatestCompileManifest,
+} from '../memory/huanqi/compile-manifest.mjs';
+import { CCP_VERSION } from '../memory/huanqi/context-compiler.mjs';
 
 const MAX_SUBTASK_DEPTH = 4;
 const MAX_SUMMARY_CHARS = 2000;
@@ -1131,6 +1146,16 @@ export function createHarnessRuntime({
     };
     countTree(tree);
 
+    const latestManifest = (tele && tele.latestManifest)
+      || (loopSnap && loopSnap.latestManifest)
+      || (sid ? getLatestCompileManifest(store, sid) : null);
+    const focusState = (tele && tele.focusState)
+      || (loopSnap && loopSnap.focusState)
+      || (sid ? loadFocusState(store, sid) : null);
+    const ccpSegments = hasTelemetry
+      ? ((tele && tele.ccpSegments) || (loopSnap && loopSnap.ccpSegments) || null)
+      : null;
+
     return {
       ok: true,
       sessionId: sid,
@@ -1147,6 +1172,8 @@ export function createHarnessRuntime({
         : null,
       modelConfig,
       preset: getSessionPreset(sid),
+      ccpVersion: CCP_VERSION,
+      ...(ccpSegments ? { ccpSegments } : {}),
       // ★ P0-2：无真实采样时如实返回 null，绝不捏造全 0 遥测与假「缓存 0% · 锁定」
       sixSlotBreakdown: rawSlots
         ? {
@@ -1160,7 +1187,7 @@ export function createHarnessRuntime({
         : null,
       cache: hasTelemetry
         ? {
-            prefixCacheMode: (tele && tele.prefixCacheMode) || 'sticky-epoch',
+            prefixCacheMode: (tele && tele.prefixCacheMode) || 'cache-aware-turn-fold',
             prefixStable: tele && tele.prefixStable !== undefined ? Boolean(tele.prefixStable) : true,
             prefixMatchTokens: Number(tele && tele.prefixMatchTokens) || 0,
             prefixMatchRatio: Number(tele && tele.prefixMatchRatio) || 0,
@@ -1182,9 +1209,112 @@ export function createHarnessRuntime({
             runtimeTail: (tele && tele.runtimeTail) || null,
           }
         : null,
+      ...(latestManifest ? { latestManifest } : {}),
+      ...(focusState ? { focusState } : {}),
       subtasks: tree,
       subtaskCounts,
       updatedAt: (tele && (tele.at || tele.updatedAt)) || modelConfig.updatedAt || null,
+    };
+  }
+
+  function getFocusState(sessionId) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    if (!isValidSessionId(sid)) return { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId' };
+    const st = (loop && typeof loop.getFocusState === 'function')
+      ? loop.getFocusState(sid)
+      : loadFocusState(store, sid);
+    const rendered = renderFocusState(st);
+    return {
+      ok: true,
+      sessionId: sid,
+      focus: st,
+      rendered: rendered.text,
+      renderedTokens: rendered.tokens,
+      pinnedCount: rendered.pinnedCount,
+    };
+  }
+
+  function updateFocusState(sessionId, patch = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    if (!isValidSessionId(sid)) return { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId' };
+    if (readonlyEnabled()) {
+      return { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止修改 FocusState' };
+    }
+    const workspaceRoot = (loop && loop.config && loop.config.workspaceRoot) || '';
+    const cur = loadFocusState(store, sid);
+    const next = patchFocusState(cur, patch, { workspaceRoot });
+    const saved = saveFocusState(store, sid, next, { readonly: false });
+    const rendered = renderFocusState(saved.state);
+    return {
+      ok: saved.ok !== false,
+      sessionId: sid,
+      persisted: Boolean(saved.persisted),
+      focus: saved.state,
+      rendered: rendered.text,
+      renderedTokens: rendered.tokens,
+    };
+  }
+
+  function pinFocusItem(sessionId, opts = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    if (!isValidSessionId(sid)) return { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId' };
+    if (readonlyEnabled()) {
+      return { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止置顶 FocusState 项' };
+    }
+    const workspaceRoot = (loop && loop.config && loop.config.workspaceRoot) || '';
+    const cur = loadFocusState(store, sid);
+    const res = applyPinToFocusState(cur, { ...opts, workspaceRoot });
+    if (!res.ok) return res;
+    const saved = saveFocusState(store, sid, res.state, { readonly: false });
+    const rendered = renderFocusState(saved.state);
+    return {
+      ok: true,
+      sessionId: sid,
+      pinId: res.pinId,
+      kind: res.kind,
+      persisted: Boolean(saved.persisted),
+      focus: saved.state,
+      rendered: rendered.text,
+      renderedTokens: rendered.tokens,
+    };
+  }
+
+  function unpinFocusItem(sessionId, pinId) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    if (!isValidSessionId(sid)) return { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId' };
+    if (readonlyEnabled()) {
+      return { ok: false, status: 'rejected', code: 'SOUL_READONLY', error: '只读模式禁止取消置顶 FocusState 项' };
+    }
+    const cur = loadFocusState(store, sid);
+    const res = removePinFromFocusState(cur, pinId);
+    if (!res.ok) return res;
+    const saved = saveFocusState(store, sid, res.state, { readonly: false });
+    const rendered = renderFocusState(saved.state);
+    return {
+      ok: true,
+      sessionId: sid,
+      removedId: res.removedId,
+      persisted: Boolean(saved.persisted),
+      focus: saved.state,
+      rendered: rendered.text,
+      renderedTokens: rendered.tokens,
+    };
+  }
+
+  function listCompileManifests(sessionId, { limit = 20 } = {}) {
+    const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!sid) return { ok: false, error: '缺少 sessionId', manifests: [] };
+    if (!isValidSessionId(sid)) return { ok: false, code: 'INVALID_SESSION_ID', error: '非法的 sessionId', manifests: [] };
+    const items = listSessionCompileManifests(store, sid, { limit });
+    return {
+      ok: true,
+      sessionId: sid,
+      count: items.length,
+      manifests: items,
     };
   }
 
@@ -1267,6 +1397,11 @@ export function createHarnessRuntime({
     setSessionPreset,
     getSessionPreset,
     getSessionEngineSnapshot,
+    getFocusState,
+    updateFocusState,
+    pinFocusItem,
+    unpinFocusItem,
+    listCompileManifests,
     view,
     dispose,
   };

@@ -13,6 +13,7 @@ import { resolveBuiltinToolDigest } from '../../tools/digest-protocol.mjs';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
 import { redactBody } from '../../organs/guard.mjs';
+import { resolveStaticModelInfo } from '../../llm/providers.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
 
@@ -924,7 +925,53 @@ function normalizeTurnUsage(raw) {
   return { promptTokens, completionTokens, totalTokens };
 }
 
-function resolveTurnCallOpts(llm, modelOverride) {
+const VISION_REJECT_RE = /image_url|does not support image|multimodal|vision.*not supported/i;
+const VISION_FALLBACK_NOTICE = '【系统提示】当前所选对话模型不支持直接看图，已自动略过本轮图片；请自然礼貌地告诉对方你目前看不到图片内容。';
+
+function normalizeVisionMode(raw) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'on' || s === 'off') return s;
+  return 'auto';
+}
+
+function isConfirmedPresetTextOnlyModel(llm, callOpts) {
+  let pid = String((callOpts && callOpts.provider) || '').trim();
+  let mid = String((callOpts && callOpts.model) || '').trim();
+  try {
+    if (llm && typeof llm.resolveProfile === 'function') {
+      const prof = llm.resolveProfile(callOpts && Object.keys(callOpts).length ? callOpts : undefined);
+      if (prof) {
+        if (!pid && prof.provider) pid = String(prof.provider).trim();
+        if (!mid && prof.model) mid = String(prof.model).trim();
+      }
+    }
+  } catch { /* ignore */ }
+  if (!pid && llm && llm.provider) pid = String(llm.provider).trim();
+  if (!mid && llm && llm.model) mid = String(llm.model).trim();
+  if (!mid) return false;
+
+  let resolvedInfo = null;
+  if (llm && typeof llm.resolveModelInfo === 'function') {
+    try {
+      resolvedInfo = llm.resolveModelInfo(pid, mid);
+    } catch { resolvedInfo = null; }
+  }
+  if (resolvedInfo && resolvedInfo.supportsVision) return false;
+  if (resolvedInfo && resolvedInfo.hasCustomOverride && Array.isArray(resolvedInfo.inputModalities) && !resolvedInfo.inputModalities.includes('image')) {
+    return true;
+  }
+  // 仅当内置 preset 显式声明了纯文本 inputModalities（非 null 启发式）且不含 'image' 时才剥离
+  const staticInfo = resolveStaticModelInfo(pid, mid);
+  return Boolean(
+    staticInfo
+    && staticInfo.contextWindowSource === 'preset'
+    && Array.isArray(staticInfo.inputModalities)
+    && staticInfo.inputModalities.length > 0
+    && !staticInfo.inputModalities.includes('image')
+  );
+}
+
+function resolveTurnCallOpts(llm, modelOverride, log = () => {}) {
   const ov = (modelOverride && typeof modelOverride === 'object') ? modelOverride : {};
   const opts = {};
   const reqProvider = String(ov.provider || '').trim();
@@ -934,10 +981,18 @@ function resolveTurnCallOpts(llm, modelOverride) {
   if (reqProvider && llm && typeof llm.ready === 'function' && llm.ready(reqProvider)) {
     opts.provider = reqProvider;
     if (reqModel) opts.model = reqModel;
-  } else if (reqModel && (!reqProvider || (llm && reqProvider === llm.provider))) {
-    opts.model = reqModel;
+  } else {
+    if (reqProvider && llm && typeof llm.ready === 'function' && !llm.ready(reqProvider)) {
+      const fallbackProvider = String(llm.provider || 'default');
+      log(`[aurabot-internal-turn] [warn] 请求的 provider "${reqProvider}" 未就绪或未配置，将回退默认模型 (active="${fallbackProvider}")`);
+    }
+    if (reqModel && (!reqProvider || (llm && reqProvider === llm.provider))) {
+      opts.model = reqModel;
+    }
   }
-  if (reqEffort) opts.reasoningEffort = reqEffort;
+  if (reqEffort && reqEffort.toLowerCase() !== 'off') {
+    opts.reasoningEffort = reqEffort;
+  }
   return opts;
 }
 
@@ -950,7 +1005,8 @@ function sanitizeChatSessionId(chatKey) {
  * Pure-Rust AuraBot 内部核心回合回调实现（POST /api/internal/aurabot/turn）：
  *   1. 优先复用 AgentSoul Core 的 AgentLoop + ECHO v3.0 只读工具 + SocialToolGuard（严格封禁 LOCAL_EXEC_FORBIDDEN_TOOLS）；
  *   2. 若 AgentLoop 不可用、异常或无文本返回，优雅降级直调 Core LlmClient.chat（自动复用 DPAPI 加密凭据，绝不落明文）；
- *   3. 统一返回 { ok, reply, model, usage: { promptTokens, completionTokens, totalTokens }, ms }。
+ *   3. 支持 `dynamicContext` 走 `<runtime_tail>` 保 Prefix-Cache、`visionMode (auto|on|off)` 与拒图自动去图重试；
+ *   4. 统一返回 { ok, reply, model, usage: { promptTokens, completionTokens, totalTokens }, ms }。
  */
 export async function executeInternalAurabotTurn(payload = {}, {
   llm = null,
@@ -964,15 +1020,17 @@ export async function executeInternalAurabotTurn(payload = {}, {
   const body = (payload && typeof payload === 'object') ? payload : {};
   const userMessage = String(body.userMessage ?? '').trim();
   const systemPrompt = String(body.systemPrompt ?? '').trim();
-  const images = normalizeTurnImages(body.images);
+  const dynamicContext = String(body.dynamicContext ?? '').trim();
+  const rawImages = normalizeTurnImages(body.images);
+  const visionMode = normalizeVisionMode(body.visionMode);
   const history = Array.isArray(body.history) ? body.history : [];
 
-  if (!userMessage && images.length === 0) {
+  if (!userMessage && rawImages.length === 0) {
     return { ok: false, httpStatus: 400, error: 'userMessage 不能为空', ms: Date.now() - t0 };
   }
 
   const effectiveLlm = llm || (loop && loop.llm) || null;
-  const callOpts = resolveTurnCallOpts(effectiveLlm, body.modelOverride);
+  const callOpts = resolveTurnCallOpts(effectiveLlm, body.modelOverride, log);
   const isLlmReady = (() => {
     if (!effectiveLlm) return false;
     if (typeof effectiveLlm.ready === 'function') {
@@ -1001,12 +1059,25 @@ export async function executeInternalAurabotTurn(payload = {}, {
     return String(callOpts.model || (effectiveLlm && effectiveLlm.model) || (config && config.llm && config.llm.model) || 'unknown');
   };
 
+  // 按 visionMode (auto | on | off) 决定是否直传图片
+  let effectiveImages = rawImages;
+  if (rawImages.length > 0) {
+    if (visionMode === 'off') {
+      effectiveImages = [];
+    } else if (visionMode === 'auto' && isConfirmedPresetTextOnlyModel(effectiveLlm, callOpts)) {
+      log(`[aurabot-internal-turn] visionMode=auto 检测到预设纯文本模型 (${resolveModelName()})，已剥离 ${rawImages.length} 张图片`);
+      effectiveImages = [];
+    }
+  }
+
   const socialTools = createSocialSafeToolView(tools);
   const chatKey = String(body.chatKey || (body.isGroup ? `group:${body.groupId || 'unknown'}` : `private:${body.userId || 'unknown'}`)).trim();
   const senderLabel = String(body.senderName || body.userId || '').trim();
   const formattedUserText = senderLabel && body.isGroup
     ? `[${senderLabel}] ${userMessage}`
     : userMessage;
+
+  let visionRejectedByUpstream = false;
 
   // 1) 优先走单回合有界 AgentLoop（带 SocialToolGuard + ECHO 只读召回工具）
   const canUseLoop = Boolean(
@@ -1046,15 +1117,42 @@ export async function executeInternalAurabotTurn(payload = {}, {
           }).filter(Boolean).join('\n')
         : '';
 
-      const res = await withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
-        tools: socialTools,
-        maxSteps: 4,
-        systemContext: systemPrompt ? () => systemPrompt : undefined,
-        runtimeContext: historySummary ? () => historySummary : undefined,
-        latestImages: images,
-        llmCall: Object.keys(callOpts).length ? callOpts : undefined,
-        autoCompact: true,
-      }));
+      const runtimeTailParts = [];
+      if (dynamicContext) runtimeTailParts.push(dynamicContext);
+      if (historySummary) runtimeTailParts.push(historySummary);
+      const baseRuntimeContext = runtimeTailParts.join('\n\n');
+
+      const invokeLoopTurn = (imgs, extraNotice = '') => {
+        const rtText = extraNotice
+          ? (baseRuntimeContext ? `${baseRuntimeContext}\n\n${extraNotice}` : extraNotice)
+          : baseRuntimeContext;
+        return withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
+          tools: socialTools,
+          maxSteps: 4,
+          systemContext: systemPrompt ? () => systemPrompt : undefined,
+          runtimeContext: rtText ? () => rtText : undefined,
+          latestImages: imgs,
+          llmCall: Object.keys(callOpts).length ? callOpts : undefined,
+          autoCompact: true,
+        }));
+      };
+
+      let res = null;
+      try {
+        res = await invokeLoopTurn(effectiveImages);
+        if (effectiveImages.length > 0 && res && res.error && VISION_REJECT_RE.test(String(res.error))) {
+          throw new Error(String(res.error));
+        }
+      } catch (firstErr) {
+        const firstMsg = String((firstErr && firstErr.message) || firstErr);
+        if (effectiveImages.length > 0 && VISION_REJECT_RE.test(firstMsg)) {
+          visionRejectedByUpstream = true;
+          log('[aurabot-internal-turn] [warn] 上游模型拒绝图片输入，自动去图重试一次：' + redactBody(firstMsg).slice(0, 180));
+          res = await invokeLoopTurn([], VISION_FALLBACK_NOTICE);
+        } else {
+          throw firstErr;
+        }
+      }
 
       const reply = String((res && res.text) || '').trim();
       if (reply && !(res && res.error) && !(res && res.aborted)) {
@@ -1081,36 +1179,68 @@ export async function executeInternalAurabotTurn(payload = {}, {
     };
   }
 
-  const messages = [];
-  if (systemPrompt) {
-    messages.push({ role: 'system', content: systemPrompt });
-  }
-  for (const h of history.slice(-24)) {
-    if (!h || typeof h !== 'object') continue;
-    const role = (h.role === 'assistant' || h.role === 'system' || h.role === 'user') ? h.role : 'user';
-    const content = h.content;
-    if (typeof content === 'string') {
-      if (content.trim()) messages.push({ role, content });
-    } else if (Array.isArray(content) && content.length > 0) {
-      messages.push({ role, content });
+  const buildDirectMessages = (imgs, extraNotice = '') => {
+    const msgs = [];
+    if (systemPrompt) {
+      msgs.push({ role: 'system', content: systemPrompt });
     }
-  }
-  if (images.length > 0) {
-    const contentBlocks = [];
-    if (formattedUserText) contentBlocks.push({ type: 'text', text: formattedUserText });
-    for (const img of images) contentBlocks.push(img);
-    messages.push({ role: 'user', content: contentBlocks });
-  } else {
-    messages.push({ role: 'user', content: formattedUserText });
-  }
+    for (const h of history.slice(-24)) {
+      if (!h || typeof h !== 'object') continue;
+      const role = (h.role === 'assistant' || h.role === 'system' || h.role === 'user') ? h.role : 'user';
+      const content = h.content;
+      if (typeof content === 'string') {
+        if (content.trim()) msgs.push({ role, content });
+      } else if (Array.isArray(content) && content.length > 0) {
+        msgs.push({ role, content });
+      }
+    }
+
+    const tailNotes = [];
+    if (dynamicContext) tailNotes.push(dynamicContext);
+    if (extraNotice) tailNotes.push(extraNotice);
+    const tailSuffix = tailNotes.length ? `\n\n${tailNotes.join('\n\n')}` : '';
+    const baseText = formattedUserText || (imgs.length > 0 ? '' : '[图片]');
+    const finalUserText = baseText
+      ? `${baseText}${tailSuffix}`
+      : (tailNotes.length ? tailNotes.join('\n\n') : '');
+
+    if (imgs.length > 0) {
+      const contentBlocks = [];
+      if (finalUserText) contentBlocks.push({ type: 'text', text: finalUserText });
+      for (const img of imgs) contentBlocks.push(img);
+      msgs.push({ role: 'user', content: contentBlocks });
+    } else {
+      msgs.push({ role: 'user', content: finalUserText || '[图片]' });
+    }
+    return msgs;
+  };
+
+  const directImages = visionRejectedByUpstream ? [] : effectiveImages;
+  const directExtraNotice = visionRejectedByUpstream ? VISION_FALLBACK_NOTICE : '';
 
   try {
-    const directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
-      messages,
-      undefined,
-      undefined,
-      Object.keys(callOpts).length ? callOpts : undefined,
-    ));
+    let directRes;
+    try {
+      directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
+        buildDirectMessages(directImages, directExtraNotice),
+        undefined,
+        undefined,
+        Object.keys(callOpts).length ? callOpts : undefined,
+      ));
+    } catch (directErr) {
+      const errMsg = String((directErr && directErr.message) || directErr);
+      if (directImages.length > 0 && VISION_REJECT_RE.test(errMsg)) {
+        log('[aurabot-internal-turn] [warn] 直调模型拒绝图片输入，自动去图重试一次：' + redactBody(errMsg).slice(0, 180));
+        directRes = await withRequestContext({ source: 'chat' }, () => effectiveLlm.chat(
+          buildDirectMessages([], VISION_FALLBACK_NOTICE),
+          undefined,
+          undefined,
+          Object.keys(callOpts).length ? callOpts : undefined,
+        ));
+      } else {
+        throw directErr;
+      }
+    }
     const reply = String((directRes && directRes.text) || '').trim();
     return {
       ok: true,

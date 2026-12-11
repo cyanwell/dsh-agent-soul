@@ -29,7 +29,7 @@ import {
 } from '../llm/context-window.mjs';
 import { createTokenUsageCalibrator } from '../llm/token-estimate.mjs';
 import { TIME_AWARENESS_MANUAL_NOTE, formatCheckpointTailAge } from './checkpoint-timeline.mjs';
-import { syncSessionThreads } from './session-threads.mjs';
+import { syncSessionThreads, loadThreadSidecar } from './session-threads.mjs';
 import { classifyHuanqiTargetSession } from '../organs/huanqi-native-compact.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
 import { createProcessGuard } from './process-guard.mjs';
@@ -50,6 +50,25 @@ import {
   extractPagedOutContract,
   createPagedOutRegistry,
 } from '../memory/huanqi/working-set.mjs';
+import {
+  loadFocusState,
+  syncFocusStateDeterministic,
+  renderFocusState,
+  saveFocusState,
+  patchFocusState,
+  applyPinToFocusState,
+  removePinFromFocusState,
+} from '../memory/huanqi/focus-state.mjs';
+import {
+  recordCompileManifest,
+  listCompileManifests,
+  getLatestCompileManifest,
+} from '../memory/huanqi/compile-manifest.mjs';
+import {
+  CCP_VERSION,
+  buildCcpTailSections,
+  buildCcpReport,
+} from '../memory/huanqi/context-compiler.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
 import { PTC_ON_DEMAND_MANUAL_NOTE } from '../harness/ptc-tool.mjs';
 import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
@@ -508,6 +527,45 @@ export class AgentLoop {
       ...snap,
       modelConfig,
     };
+  }
+
+  getFocusState(sessionId) {
+    const sid = String(sessionId || '').trim();
+    return sid ? loadFocusState(this.store, sid) : null;
+  }
+
+  updateFocusState(sessionId, patch = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    const cur = loadFocusState(this.store, sid);
+    const next = patchFocusState(cur, patch, { workspaceRoot: (this.config && this.config.workspaceRoot) || '' });
+    return saveFocusState(this.store, sid, next, { readonly: readonlyEnabled() });
+  }
+
+  pinFocusItem(sessionId, opts = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    const cur = loadFocusState(this.store, sid);
+    const res = applyPinToFocusState(cur, { ...opts, workspaceRoot: (this.config && this.config.workspaceRoot) || '' });
+    if (!res.ok) return res;
+    const saved = saveFocusState(this.store, sid, res.state, { readonly: readonlyEnabled() });
+    return { ...res, persisted: saved.persisted, state: saved.state };
+  }
+
+  unpinFocusItem(sessionId, pinId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return { ok: false, error: '缺少 sessionId' };
+    const cur = loadFocusState(this.store, sid);
+    const res = removePinFromFocusState(cur, pinId);
+    if (!res.ok) return res;
+    const saved = saveFocusState(this.store, sid, res.state, { readonly: readonlyEnabled() });
+    return { ...res, persisted: saved.persisted, state: saved.state };
+  }
+
+  listCompileManifests(sessionId, opts = {}) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return [];
+    return listCompileManifests(this.store, sid, opts);
   }
 
   /** 人格层：把配置里列的文件读成一段文本（带 mtime 缓存） */
@@ -1307,7 +1365,16 @@ export class AgentLoop {
           : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50));
       const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
         || ctxCfg.prefixCacheMode
-        || 'turn-fold';
+        || 'cache-aware-turn-fold';
+      const turnFoldPressureCharsCfg = (turnOpts && turnOpts.turnFoldPressureChars !== undefined)
+        ? Number(turnOpts.turnFoldPressureChars)
+        : (ctxCfg.turnFoldPressureChars !== undefined ? Number(ctxCfg.turnFoldPressureChars) : 65536);
+      const stepMaskBatchStrideCfg = (turnOpts && turnOpts.stepMaskBatchStride !== undefined)
+        ? Number(turnOpts.stepMaskBatchStride)
+        : (ctxCfg.stepMaskBatchStride !== undefined ? Number(ctxCfg.stepMaskBatchStride) : 3);
+      const stickyImagesUntilEpochCfg = (turnOpts && turnOpts.stickyImagesUntilEpoch !== undefined)
+        ? Boolean(turnOpts.stickyImagesUntilEpoch)
+        : (ctxCfg.stickyImagesUntilEpoch !== undefined ? Boolean(ctxCfg.stickyImagesUntilEpoch) : true);
       return {
         ctxCfg,
         maxFramesCfg,
@@ -1319,6 +1386,9 @@ export class AgentLoop {
         watermarkRatioCfg,
         compactRatioCfg,
         prefixCacheModeCfg,
+        turnFoldPressureCharsCfg,
+        stepMaskBatchStrideCfg,
+        stickyImagesUntilEpochCfg,
       };
     };
     let {
@@ -1332,6 +1402,9 @@ export class AgentLoop {
       watermarkRatioCfg,
       compactRatioCfg,
       prefixCacheModeCfg,
+      turnFoldPressureCharsCfg,
+      stepMaskBatchStrideCfg,
+      stickyImagesUntilEpochCfg,
     } = resolveLiveCtxParams();
     if (!this.__tokenCalibrator) this.__tokenCalibrator = createTokenUsageCalibrator();
     let prevStepMessages = null;
@@ -1411,9 +1484,16 @@ export class AgentLoop {
     // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
     let cachedToolsKey = '';
     let cachedCanonicalSpecs = [];
-    // ★ v3.0 ECHO 统一神经记忆总线本回合追踪态（步骤 1 唤起并冻结整轮，回合结束回传微观适应度）
+    // ★ v3.0 / v3.1 ECHO 统一神经记忆总线 + 插件尾注整轮冻结态（Step 1 采集后整轮冻结，避免 Step 2 起丢失 dejavu-card / 情绪尾注）
     let frozenEchoKernelSection = null;
     let turnEchoTraceId = null;
+    let turnEchoTrace = null;
+    let frozenPluginTailSections = [];
+    let currentFocusState = loadFocusState(this.store, sessionId);
+    const workspaceRoot = (this.config && this.config.workspaceRoot) || '';
+    const ledgerSvc = this.__ledgerService
+      || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('ledger') : null)
+      || null;
 
     try {
     while (steps < stepCap) {
@@ -1473,6 +1553,7 @@ export class AgentLoop {
             })).catch(() => null);
             if (kRes && kRes.ok) {
               turnEchoTraceId = kRes.traceId || null;
+              turnEchoTrace = kRes.trace || null;
               if (kRes.trace) {
                 emit({
                   kind: 'echo_trace',
@@ -1600,8 +1681,8 @@ export class AgentLoop {
         repeatHintBlock,
       ].filter((s) => s && String(s).trim()).join('\n\n');
 
-      // ★ 插件 <runtime_tail> 包尾提供者接线（如既视感 3.0 认识卡主动推送，只在首步采集并入本次请求末尾，不破坏前缀缓存）
-      let pluginTailSections = [];
+      // ★ 插件 <runtime_tail> 包尾提供者接线（Step 1 采集后整轮冻结为 frozenPluginTailSections，
+      //   避免 Step 2 起丢失 dejavu-card / 情绪尾注，同时不破坏正文前缀缓存）
       if (steps === 1 && pluginHost && typeof pluginHost.collectRuntimeTailSections === 'function') {
         try {
           const recentForTail = this.store.recent(sessionId, 20);
@@ -1612,12 +1693,13 @@ export class AgentLoop {
               break;
             }
           }
-          pluginTailSections = await pluginHost.collectRuntimeTailSections({
+          const collectedPluginSections = await pluginHost.collectRuntimeTailSections({
             sessionId,
             latestUserText,
           });
-          if (Array.isArray(pluginTailSections) && pluginTailSections.length > 0) {
-            const dejavuHits = pluginTailSections.filter((s) => (
+          frozenPluginTailSections = Array.isArray(collectedPluginSections) ? collectedPluginSections.slice() : [];
+          if (frozenPluginTailSections.length > 0) {
+            const dejavuHits = frozenPluginTailSections.filter((s) => (
               s && typeof s === 'object'
               && (s.id === 'dejavu-card' || s.pluginId === 'dejavu' || String(s.id || '').startsWith('dejavu'))
               && String(s.text || '').trim().length > 0
@@ -1641,7 +1723,7 @@ export class AgentLoop {
             }
           }
         } catch (tailErr) {
-          pluginTailSections = [];
+          frozenPluginTailSections = [];
           const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
           const safeMsg = String((tailErr && tailErr.message) || tailErr || 'unknown')
             .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
@@ -1665,17 +1747,64 @@ export class AgentLoop {
         }
       }
 
-      // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
-      //   记忆召回（HMM 活跃链）/ 问答状态 → 插件包尾段（如既视感认识卡）→ 调用方的运行时上下文 → 上一步留下的一次性附注（_hmmChain 回执、换气重开）
-      //   → 插话纠偏提示
-      const stepTailSections = [
-        ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
-        frozenEchoKernelSection,
-        ...(Array.isArray(pluginTailSections) ? pluginTailSections : []),
-        runtimeCtxSection,
-        ...pendingTailNotes,
-        steerTailNote,
-      ].filter(Boolean);
+      // ★ 换气 v3.1 FocusState（全程 $0 零云端 LLM 维护：目标/硬约束/活跃文件/当前步，只读零写盘）
+      let stepFocusRender = { text: '', tokens: 0, truncated: false, pinnedCount: 0, hash: '' };
+      try {
+        const recentForFocus = this.store && typeof this.store.recent === 'function'
+          ? this.store.recent(sessionId, 60)
+          : [];
+        let latestUserForFocus = '';
+        let userTurnCount = 0;
+        let hasCheckpointFrame = false;
+        for (let i = recentForFocus.length - 1; i >= 0; i--) {
+          const rf = recentForFocus[i];
+          if (!rf) continue;
+          if (rf.type === FRAME.USER) {
+            userTurnCount += 1;
+            if (!latestUserForFocus && rf.text) latestUserForFocus = String(rf.text);
+          } else if (rf.type === (FRAME.SUMMARY || 'summary')) {
+            hasCheckpointFrame = true;
+          }
+        }
+        const threadSidecar = loadThreadSidecar(this.store, sessionId);
+        currentFocusState = syncFocusStateDeterministic({
+          state: currentFocusState,
+          store: this.store,
+          sessionId,
+          frames: recentForFocus,
+          threadState: threadSidecar,
+          turnSteps,
+          ledgerService: ledgerSvc,
+          workspaceRoot,
+          persist: !readonlyEnabled() && (steps === 1 || currentFocusState.activeFiles.length > 0 || currentFocusState.constraints.length > 0),
+          readonly: readonlyEnabled(),
+        });
+        stepFocusRender = renderFocusState(currentFocusState, {
+          forRuntimeTail: true,
+          latestUserText: latestUserForFocus,
+          hasPriorHistory: userTurnCount > 1 || hasCheckpointFrame,
+        });
+      } catch { /* FocusState 同步异常绝不阻断主对话 */ }
+
+      // ★ CCP 物理缓存最优包尾分段（S1 FocusState → S2 统一编译记忆块 → 一次性瞬态提醒）：
+      //   正文 [S0 唯一 system + tools] → [S3 热历史] → [S4 当前轮] 逐字节 append-only，
+      //   包尾 <runtime_tail> 承载 S1 FocusState + S2 记忆（HMM / ECHO / 整轮冻结插件段 / 问答 / 运行时上下文）+ 瞬态附注
+      const focusTailSection = stepFocusRender.text
+        ? { id: 'focus-state', text: stepFocusRender.text }
+        : null;
+      const stepTailSections = buildCcpTailSections({
+        focusSection: focusTailSection,
+        memorySections: [
+          ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+          frozenEchoKernelSection,
+          ...frozenPluginTailSections,
+          runtimeCtxSection,
+        ].filter(Boolean),
+        transientSections: [
+          ...pendingTailNotes,
+          steerTailNote,
+        ].filter(Boolean),
+      });
       pendingTailNotes = [];   // 已交给本次请求的包尾；下一次请求重新生成
 
       // 带图对话在整轮多步调用内保持锚定于同一条 user 帧，防止第 2 步丢图打穿前缀缓存
@@ -1695,6 +1824,9 @@ export class AgentLoop {
         watermarkRatioCfg,
         compactRatioCfg,
         prefixCacheModeCfg,
+        turnFoldPressureCharsCfg,
+        stepMaskBatchStrideCfg,
+        stickyImagesUntilEpochCfg,
       } = resolveLiveCtxParams());
 
       // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > context.windowTokens / 默认 1M）
@@ -1734,6 +1866,9 @@ export class AgentLoop {
         tailSections: stepTailSections,
         runtimeTail: true,
         prefixCacheMode: prefixCacheModeCfg,
+        turnFoldPressureChars: turnFoldPressureCharsCfg,
+        stepMaskBatchStride: stepMaskBatchStrideCfg,
+        stickyImagesUntilEpoch: stickyImagesUntilEpochCfg,
         currentTurnId,
         isLifecycleActive: resolveLifecycleActive,
         getActiveRawOutput: (callId) => {
@@ -1874,7 +2009,54 @@ export class AgentLoop {
       let stability = analyzePrefixCacheStability(prevFp, currFp);
       this.__sessionPrefixFingerprints.set(sessionId, currFp);
 
+      let ccpReport = buildCcpReport({
+        prepared,
+        focusState: currentFocusState,
+        focusRender: stepFocusRender,
+        tailSections: stepTailSections,
+        material: slotMaterial,
+        materialItems: Array.isArray(turnOpts?.materialItems) ? turnOpts.materialItems : [],
+        echoTrace: turnEchoTrace,
+        sessionId,
+        turnId: currentTurnId,
+        step: steps,
+        provider: effectiveProfile.id || '',
+        protocol: effectiveProfile.protocol || 'openai',
+        model: effectiveProfile.model || '',
+        prefixFingerprint: currFp,
+        stability,
+        compacted: Boolean(compactedInfo && compactedInfo.compacted),
+        overflowRetried: false,
+      });
+
+      const persistStepManifest = (status, extra = {}) => {
+        try {
+          const baseDraft = ccpReport && ccpReport.manifestDraft ? ccpReport.manifestDraft : {};
+          const payload = {
+            ...baseDraft,
+            status,
+            ...(extra.errorCode ? { errorCode: extra.errorCode } : {}),
+            cache: {
+              ...(baseDraft.cache || {}),
+              ...(extra.usage ? {
+                inputTokens: extra.usage.inputTokens ?? null,
+                outputTokens: extra.usage.outputTokens ?? null,
+                cacheReadTokens: extra.usage.cacheReadTokens ?? 0,
+                cacheWriteTokens: extra.usage.cacheWriteTokens ?? 0,
+                cacheHitRatio: extra.usage.cacheHitRatio ?? null,
+              } : {}),
+            },
+            at: extra.at || new Date().toISOString(),
+          };
+          const recRes = recordCompileManifest(this.store, sessionId, payload, { readonly: readonlyEnabled() });
+          return recRes && recRes.record ? recRes.record : null;
+        } catch {
+          return null;
+        }
+      };
+
       if (signal && signal.aborted) {
+        persistStepManifest('aborted', { errorCode: String((signal && signal.reason) || 'aborted_before_llm') });
         return finishAborted('before-llm');
       }
 
@@ -1968,6 +2150,25 @@ export class AgentLoop {
               currFp = prepared.prefixFingerprint || computePrefixFingerprint(messages, canonicalSpecs);
               stability = analyzePrefixCacheStability(prevFp, currFp);
               this.__sessionPrefixFingerprints.set(sessionId, currFp);
+              ccpReport = buildCcpReport({
+                prepared,
+                focusState: currentFocusState,
+                focusRender: stepFocusRender,
+                tailSections: stepTailSections,
+                material: slotMaterial,
+                materialItems: Array.isArray(turnOpts?.materialItems) ? turnOpts.materialItems : [],
+                echoTrace: turnEchoTrace,
+                sessionId,
+                turnId: currentTurnId,
+                step: steps,
+                provider: effectiveProfile.id || '',
+                protocol: effectiveProfile.protocol || 'openai',
+                model: effectiveProfile.model || '',
+                prefixFingerprint: currFp,
+                stability,
+                compacted: true,
+                overflowRetried: true,
+              });
               obs.text = '';
               obs.reasoning = '';
               result = await invokeLlmOnce(messages, runtimeTail);
@@ -1980,6 +2181,7 @@ export class AgentLoop {
         }
       } catch (e) {
         if ((e && (e.__turnAborted || e.name === 'AbortError')) || (signal && signal.aborted)) {
+          persistStepManifest('aborted', { errorCode: String((signal && signal.reason) || (e && e.message) || 'aborted') });
           if (obs.text || obs.reasoning) {
             try {
               this.store.append(sessionId, FRAME.ASSISTANT, {
@@ -1992,6 +2194,7 @@ export class AgentLoop {
         }
         if (e && e.__huanqiBreak) {
           const d = e.detail || {};
+          persistStepManifest('huanqi_break', { errorCode: String(d.reason || 'huanqi_break') });
           if (obs.text || obs.reasoning) {
             this.store.append(sessionId, FRAME.ASSISTANT, {
               text: obs.text || '',
@@ -2063,6 +2266,7 @@ export class AgentLoop {
           };
         }
         const msg = String((e && e.message) || e);
+        persistStepManifest('error', { errorCode: String((e && (e.code || e.name)) || msg || 'llm_error') });
         failOpenSteps();
         emitFocus({ phase: 'idle', tool: null, label: '回合执行出错' });
         this.store.append(sessionId, FRAME.ERROR, { message: msg });
@@ -2103,6 +2307,19 @@ export class AgentLoop {
       const tailTelemetry = runtimeTail
         ? { chars: runtimeTail.chars, sections: runtimeTail.sections.map((s) => s.id) }
         : null;
+      const telemetryAt = new Date().toISOString();
+      const recordedManifest = persistStepManifest('ok', { usage: usageTelemetry, at: telemetryAt });
+      const stepWorkingSet = {
+        ...computeWorkingSetBreakdown({
+          slotTokens: prepared.slotTokens,
+          totalTokens: prepared.totalTokens,
+          budgetTokens: prepared.budgetTokens,
+          foldedTools: prepared.foldedTools,
+          stepMasked: prepared.stepMasked,
+          cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
+        }),
+        ccpVersion: CCP_VERSION,
+      };
       const telemetryEvent = {
         type: 'cache_telemetry',
         kind: 'cache_telemetry',
@@ -2126,6 +2343,8 @@ export class AgentLoop {
         systemPrefixHash: prepared.systemPrefixHash,
         toolsHash: currFp.toolsHash.slice(0, 16),
         sixSlotBreakdown: prepared.sixSlotBreakdown,
+        ccpVersion: CCP_VERSION,
+        ccpSegments: ccpReport.segments,
         totalContextTokens: prepared.totalTokens,
         budgetTokens: prepared.budgetTokens,
         watermarkRatio: prepared.watermarkRatio,
@@ -2137,20 +2356,17 @@ export class AgentLoop {
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
         stepMasked: prepared.stepMasked,
-        workingSet: computeWorkingSetBreakdown({
-          slotTokens: prepared.slotTokens,
-          totalTokens: prepared.totalTokens,
-          budgetTokens: prepared.budgetTokens,
-          foldedTools: prepared.foldedTools,
-          stepMasked: prepared.stepMasked,
-          cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
-        }),
-        at: new Date().toISOString(),
+        workingSet: stepWorkingSet,
+        latestManifest: recordedManifest,
+        focusState: currentFocusState,
+        at: telemetryAt,
       };
       this.__sessionEngineSnapshots.set(sessionId, {
         sessionId,
         step: steps,
         sixSlotBreakdown: prepared.sixSlotBreakdown,
+        ccpVersion: CCP_VERSION,
+        ccpSegments: ccpReport.segments,
         totalContextTokens: prepared.totalTokens,
         budgetTokens: prepared.budgetTokens,
         watermarkRatio: prepared.watermarkRatio,
@@ -2168,6 +2384,8 @@ export class AgentLoop {
         foldedTools: prepared.foldedTools,
         stepMasked: prepared.stepMasked,
         workingSet: telemetryEvent.workingSet,
+        latestManifest: recordedManifest,
+        focusState: currentFocusState,
         updatedAt: telemetryEvent.at,
       });
       emit(telemetryEvent);
@@ -2484,6 +2702,20 @@ export class AgentLoop {
           waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
           emitSteps();
         }
+
+        // ★ 工具波次结束后即时刷新 FocusState（记录活跃文件 LRU + 当前步进度，只读零写盘）
+        try {
+          currentFocusState = syncFocusStateDeterministic({
+            state: currentFocusState,
+            store: this.store,
+            sessionId,
+            toolCalls,
+            turnSteps,
+            workspaceRoot,
+            persist: !readonlyEnabled(),
+            readonly: readonlyEnabled(),
+          });
+        } catch { /* ignore */ }
 
         // ★ 智能死循环守卫：追踪连续相同工具+参数签名且无新进展
         if (repeatLimit > 0) {
