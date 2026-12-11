@@ -502,8 +502,42 @@ test('6. echo-genome.json 原子落盘、最近 20 代裁剪、一键回滚与 e
 
 test('7. 真实 80 题 Golden Benchmark 离线竞争进化实测提分 + CLI 落盘与回滚闭环', async () => {
   const dir = makeTmpDir('as-darwin-bench-');
+  const liveDir = makeTmpDir('as-darwin-bench-live-');
   try {
-    // 7a. dry-run：在真实 80 题 Golden Benchmark 上跑 4 代 × 6 个体，验证冠军严格提分且不写盘
+    // 7a. 校验默认基因组在真实 80 题 Golden Benchmark 上已达高分基线，再以受控次优初始基因组验证竞争进化严格提分
+    const ev = await createGoldenBenchmarkEvaluator();
+    let defaultScore = 0;
+    try {
+      const baseEval = await ev.evaluateGenome(DEFAULT_ECHO_GENOME);
+      assert.equal(baseEval.diagnostics.totalQueries, 80);
+      assert.ok(baseEval.metrics.RecallAt5 >= 0.95);
+      defaultScore = computeObjectiveFitness(baseEval).score;
+      assert.ok(defaultScore >= 95, `默认基因客观分应 >= 95，实际=${defaultScore}`);
+    } finally {
+      ev.cleanup();
+    }
+
+    // 构造一个故意偏置的次优初始基因（高弃权门槛 + 弱精确符号加权 + 弱废止惩罚），验证 Darwin 竞争进化能真实修回高分
+    const suboptimalBaseline = validateAndClampGenome({
+      ...DEFAULT_ECHO_GENOME,
+      cragAbstainConf: 0.52,
+      cragHighConf: 0.88,
+      cragMinLexical: 0.42,
+      exactSymbolBoost: 0.20,
+      supersededPenalty: 0.50,
+      ledgerNormFloor: 0.20,
+      ledgerNormSlope: 0.10,
+      intentWeights: {
+        exact_symbol: { fts: 0.15, vector: 0.75, ledger: 0.10 },
+        semantic: { fts: 0.15, vector: 0.75, ledger: 0.10 },
+        temporal: { fts: 0.45, vector: 0.45, ledger: 0.10 },
+        balanced: { fts: 0.15, vector: 0.75, ledger: 0.10 },
+      },
+    });
+    saveActiveGenome(dir, { generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
+    saveActiveGenome(liveDir, { generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
+
+    // 7b. dry-run：在真实 80 题 Golden Benchmark 上跑 4 代 × 6 个体，验证冠军严格提分且不修改磁盘代数
     const dryOpts = parseCliArgs([
       '--generations=4',
       '--population=6',
@@ -517,45 +551,36 @@ test('7. 真实 80 题 Golden Benchmark 离线竞争进化实测提分 + CLI 落
     assert.equal(dryRes.dryRun, true);
     assert.ok(
       dryRes.champion.objectiveScore > dryRes.baseline.objectiveScore,
-      `预期进化冠军分(${dryRes.champion.objectiveScore}) > 基线分(${dryRes.baseline.objectiveScore})`,
+      `预期进化冠军分(${dryRes.champion.objectiveScore}) > 次优基线分(${dryRes.baseline.objectiveScore})`,
     );
     assert.equal(dryRes.gates.objective.passed, true);
     assert.equal(dryRes.promoted, true);
     assert.equal(dryRes.persisted, null, 'dry-run 绝不能落盘');
-    assert.equal(loadActiveGenome(dir).exists, false);
+    assert.equal(loadActiveGenome(dir).generation, 0, 'dry-run 不得推进落盘代数');
 
-    // 7b. 实盘写入隔离目录并一键回滚
+    // 7c. 实盘写入隔离目录并一键回滚
     const liveOpts = parseCliArgs([
       '--generations=3',
       '--population=6',
       '--seed=42',
       '--min-gain=0.1',
-      `--data-dir=${dir}`,
+      `--data-dir=${liveDir}`,
     ]);
     const liveRes = await runDarwinCli(liveOpts);
     assert.equal(liveRes.promoted, true);
     assert.ok(liveRes.persisted && liveRes.persisted.ok);
-    const saved = loadActiveGenome(dir);
+    const saved = loadActiveGenome(liveDir);
     assert.equal(saved.exists, true);
     assert.equal(saved.generation, 1);
     assert.equal(saved.history.length, 2);
 
-    const rbRes = await runDarwinCli(parseCliArgs(['--rollback', `--data-dir=${dir}`]));
+    const rbRes = await runDarwinCli(parseCliArgs(['--rollback', `--data-dir=${liveDir}`]));
     assert.equal(rbRes.action, 'rollback');
     assert.equal(rbRes.ok, true);
-    assert.equal(rbRes.generation, 0, '一键回滚应精确退回第 0 代基线');
-    assert.deepEqual(loadActiveGenome(dir).genome, validateAndClampGenome(DEFAULT_ECHO_GENOME));
-
-    // 7c. 验证 evaluator 可直接构建并正常释放
-    const ev = await createGoldenBenchmarkEvaluator();
-    try {
-      const baseEval = await ev.evaluateGenome(DEFAULT_ECHO_GENOME);
-      assert.equal(baseEval.diagnostics.totalQueries, 80);
-      assert.ok(baseEval.metrics.RecallAt5 > 0.7);
-    } finally {
-      ev.cleanup();
-    }
+    assert.equal(rbRes.generation, 0, '一键回滚应精确退回第 0 代初始基因');
+    assert.deepEqual(loadActiveGenome(liveDir).genome, suboptimalBaseline);
   } finally {
     cleanupDir(dir);
+    cleanupDir(liveDir);
   }
 });

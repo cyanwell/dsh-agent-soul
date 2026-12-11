@@ -12,6 +12,12 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { FRAME } from '../session/frame.mjs';
+import {
+  isPlaceholderTitle,
+  deriveHeuristicTitle,
+  sanitizeTitleCandidate,
+  scheduleLlmTitleRefinement,
+} from '../session/auto-title.mjs';
 import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
 // ★ 2026-11-10（G2a）：写面的判据不在这张路由表里 —— 只有一份，在 security/write-manifest.mjs。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
@@ -3398,31 +3404,56 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         });
       }
 
-      // —— 会话列表（?archived=1 时列已归档会话） ——
+      // —— 会话列表（?archived=1 时列已归档会话；支持 ?scope=native|external|all，默认全部返回兼容旧客户端） ——
       if (p === '/api/sessions' && req.method === 'GET') {
         if (url.searchParams.get('archived') === '1') {
-          const archived = typeof store.listArchived === 'function' ? store.listArchived() : [];
+          const rawArchived = typeof store.listArchived === 'function' ? store.listArchived() : [];
+          const archived = typeof store.enrichSessions === 'function'
+            ? store.enrichSessions(rawArchived, { archived: true, maxFallbackScan: 30 })
+            : rawArchived;
           return json(res, 200, { sessions: archived, archived: true });
         }
         const nowMs = Date.now();
         if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
+          let rawList;
           if (kernel && kernel.isReady && kernel.isReady()) {
             const ks = await kernel.sessions(false, 2500).catch(() => null);
-            globalThis.__sessCache = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
+            rawList = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
           } else {
-            globalThis.__sessCache = store.list();
+            rawList = store.list();
           }
+          globalThis.__sessCache = typeof store.enrichSessions === 'function'
+            ? store.enrichSessions(rawList, { archived: false, maxFallbackScan: 40 })
+            : rawList;
           globalThis.__sessCacheAt = nowMs;
         }
         const allSessions = Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : [];
+        let nativeCount = 0;
+        let externalCount = 0;
+        for (const item of allSessions) {
+          if (item && item.isNative === false) externalCount += 1;
+          else nativeCount += 1;
+        }
+        const scope = String(url.searchParams.get('scope') || 'all').trim().toLowerCase();
+        const filteredSessions = scope === 'native'
+          ? allSessions.filter((s) => s && s.isNative !== false)
+          : (scope === 'external' ? allSessions.filter((s) => s && s.isNative === false) : allSessions);
+
         const rawLimit = url.searchParams.get('limit');
         const limitNum = rawLimit !== null && rawLimit !== '' ? Number(rawLimit) : NaN;
         if (Number.isInteger(limitNum) && limitNum > 0) {
           const rawOffset = Number(url.searchParams.get('offset'));
           const offsetNum = Number.isInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
-          return json(res, 200, { sessions: allSessions.slice(offsetNum, offsetNum + limitNum), total: allSessions.length, offset: offsetNum, limit: limitNum });
+          return json(res, 200, {
+            sessions: filteredSessions.slice(offsetNum, offsetNum + limitNum),
+            total: filteredSessions.length,
+            nativeCount,
+            externalCount,
+            offset: offsetNum,
+            limit: limitNum,
+          });
         }
-        return json(res, 200, { sessions: allSessions });
+        return json(res, 200, { sessions: filteredSessions, nativeCount, externalCount });
       }
 
       // —— 新建会话 ——
@@ -3430,9 +3461,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const body = await readBody(req);
         // ★ 2026-11-10（R1）：cwd 的默认值不再由页面写死开发机路径。
         //   顺序：请求给的 → config.workspace → <安装根>/workspace。分发版永远落在安装根里。
-        const h = store.create(body.cwd || config.workspace || path.join(appRoot(), 'workspace'), body.persona || null);
+        const rawTitle = body && typeof body.title === 'string' ? body.title.trim() : '';
+        const createOpts = {
+          source: (body && typeof body.source === 'string' && body.source.trim()) ? body.source.trim() : 'native',
+          ...(rawTitle && !isPlaceholderTitle(rawTitle) ? { title: rawTitle, titleLocked: true } : {}),
+        };
+        const h = store.create(
+          (body && body.cwd) || config.workspace || path.join(appRoot(), 'workspace'),
+          (body && body.persona) || null,
+          createOpts,
+        );
         invalidateSessionListCache();
-        return json(res, 200, { session: h });
+        return json(res, 200, { ok: true, session: h });
       }
 
       // —— 保存指定供应商的模型清单（POST /api/llm/provider-models）——
@@ -4156,6 +4196,77 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
         }
 
+        const mPatch = p.match(/^\/api\/sessions\/([^/]+)$/);
+        if (mPatch && req.method === 'PATCH') {
+          if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          let id = '';
+          try { id = decodeURIComponent(mPatch[1]); } catch { return json(res, 400, { ok: false, error: '非法会话 ID 编码' }); }
+          if (!/^[\w-]+$/.test(id)) return json(res, 400, { ok: false, error: '非法会话 ID' });
+          const body = (await readBody(req)) || {};
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return json(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+          }
+
+          try {
+            const whereBefore = typeof store.locateSession === 'function' ? store.locateSession(id) : 'live';
+            if (!whereBefore) return json(res, 404, { ok: false, error: '会话不存在' });
+
+            // 1. 归档/恢复切换（可选）
+            if (typeof body.archived === 'boolean') {
+              if (body.archived && whereBefore === 'live') {
+                if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(id)) {
+                  return json(res, 409, { ok: false, busy: true, error: '该会话有正在运行的回合，无法归档（请先停止回合）' });
+                }
+                if (typeof store.archive === 'function') store.archive(id);
+              } else if (!body.archived && whereBefore === 'archive') {
+                if (typeof store.restore === 'function') store.restore(id);
+              }
+            }
+
+            // 2. 标题与置顶更新（手动重命名后置 titleLocked: true 防止被自动覆盖）
+            const patch = {};
+            if (Object.prototype.hasOwnProperty.call(body, 'title')) {
+              if (body.title === null || String(body.title).trim() === '') {
+                patch.title = '';
+                patch.titleLocked = false;
+                patch.autoTitled = false;
+              } else {
+                const cleanTitle = sanitizeTitleCandidate(body.title, id, 36) || String(body.title).trim().slice(0, 80);
+                if (!cleanTitle) {
+                  return json(res, 400, { ok: false, error: '会话标题不能为空' });
+                }
+                patch.title = cleanTitle;
+                patch.titleLocked = true;
+                patch.autoTitled = false;
+              }
+            }
+            if (typeof body.pinned === 'boolean') {
+              patch.pinned = body.pinned;
+            }
+
+            let updatedMeta = null;
+            if (Object.keys(patch).length > 0 && typeof store.updateSessionMeta === 'function') {
+              updatedMeta = store.updateSessionMeta(id, patch);
+            } else if (typeof store.getSessionMeta === 'function') {
+              updatedMeta = store.getSessionMeta(id);
+            }
+
+            const whereAfter = typeof store.locateSession === 'function' ? store.locateSession(id) : whereBefore;
+            const enriched = typeof store.enrichSession === 'function'
+              ? store.enrichSession({ id, ...(updatedMeta || {}), archived: whereAfter === 'archive' }, { archived: whereAfter === 'archive', allowFallbackScan: true })
+              : { id, ...(updatedMeta || {}), archived: whereAfter === 'archive' };
+
+            invalidateSessionListCache();
+            return json(res, 200, { ok: true, session: enriched });
+          } catch (e) {
+            const code = e && e.code;
+            const status = code === 'ARCHIVE_EXISTS' || code === 'SESSION_EXISTS'
+              ? 409
+              : ((code === 'INVALID_SESSION_ID' || code === 'PATH_TRAVERSAL' || code === 'SYMLINK_FORBIDDEN') ? 400 : 500);
+            return json(res, status, { ok: false, code: code || 'PATCH_FAILED', error: String((e && e.message) || e) });
+          }
+        }
+
         const mDelete = p.match(/^\/api\/sessions\/([^/]+)$/);
         if (mDelete && req.method === 'DELETE') {
           if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
@@ -4186,6 +4297,24 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
       const mFrames = p.match(/^\/api\/session\/([\w-]+)\/frames$/);
       if (mFrames && req.method === 'GET') {
+        const decorateHeader = (hdr, framesArr) => {
+          const base = (hdr && typeof hdr === 'object') ? { ...hdr } : { id: mFrames[1] };
+          const ov = typeof store.getSessionMeta === 'function' ? store.getSessionMeta(mFrames[1]) : {};
+          if (ov && typeof ov.title === 'string' && ov.title.trim()) {
+            base.title = ov.title.trim();
+            base.autoTitled = Boolean(ov.autoTitled);
+            base.titleLocked = Boolean(ov.titleLocked);
+          } else if (isPlaceholderTitle(base.title, mFrames[1]) && Array.isArray(framesArr)) {
+            const firstUser = framesArr.find((f) => f && f.type === 'user' && typeof f.text === 'string' && f.text.trim());
+            const derived = firstUser ? deriveHeuristicTitle(firstUser.text, { sessionId: mFrames[1] }) : null;
+            if (derived) {
+              base.title = derived;
+              base.autoTitled = true;
+            }
+          }
+          if (ov && typeof ov.pinned === 'boolean') base.pinned = ov.pinned;
+          return base;
+        };
         const tailParam = url.searchParams.get('tail') ?? url.searchParams.get('limit');
         const wantTail = (() => {
           if (tailParam === null || tailParam === undefined || String(tailParam).trim() === '') return 0;
@@ -4197,16 +4326,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
             const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
             if (kr && kr.ok && Array.isArray(kr.frames)) {
-              return json(res, 200, { header: kr.header || null, frames: normalizeFramesForUi(kr.frames), tail: wantTail, engine: 'rust' });
+              const normFrames = normalizeFramesForUi(kr.frames);
+              return json(res, 200, { header: decorateHeader(kr.header, normFrames), frames: normFrames, tail: wantTail, engine: 'rust' });
             }
           }
           const tf = typeof store.tailFrames === 'function' ? store.tailFrames(mFrames[1], wantTail) : null;
           if (!tf) return json(res, 404, { error: '会话不存在' });
-          return json(res, 200, { header: tf.header, frames: normalizeFramesForUi(tf.frames), tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
+          const normFrames = normalizeFramesForUi(tf.frames);
+          return json(res, 200, { header: decorateHeader(tf.header, normFrames), frames: normFrames, tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
         }
         const s = store.load(mFrames[1]);
         if (!s) return json(res, 404, { error: '会话不存在' });
-        return json(res, 200, { header: s.header, frames: normalizeFramesForUi(s.frames) });
+        const normFrames = normalizeFramesForUi(s.frames);
+        return json(res, 200, { header: decorateHeader(s.header, normFrames), frames: normFrames });
       }
 
       // —— 会话全文检索（独立路径 /api/sessions/search 及 /api/search?scope=sessions，直通 Rust 2-gram 引擎） ——
@@ -4436,6 +4568,31 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
+        // ★ Harness 自动起标题：首条有效消息立刻同步落盘启发式可读标题（零阻塞），
+        //   同时可选在后台非阻塞调用轻量 LLM 精炼 6-16 字精准标题，静默更新、失败不影响主流程。
+        let immediateAutoTitle = null;
+        let shouldRefineWithLlm = false;
+        if (text && !continueTurn && typeof store.getSessionMeta === 'function' && typeof store.updateSessionMeta === 'function') {
+          try {
+            const curMeta = store.getSessionMeta(sessionId) || {};
+            const existingTitle = curMeta.title || (s.header && s.header.title) || '';
+            if (!curMeta.titleLocked && isPlaceholderTitle(existingTitle, sessionId)) {
+              const hTitle = deriveHeuristicTitle(text, { sessionId });
+              if (hTitle) {
+                store.updateSessionMeta(sessionId, {
+                  title: hTitle,
+                  autoTitled: true,
+                  llmTitled: false,
+                  titleLocked: false,
+                });
+                invalidateSessionListCache();
+                immediateAutoTitle = hTitle;
+                shouldRefineWithLlm = !curMeta.llmTitled;
+              }
+            }
+          } catch { /* 自动起标题失败绝不阻断对话 */ }
+        }
+
         const effectiveMaxSteps = hasMaxSteps
           ? parsedMaxSteps
           : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120);
@@ -4450,6 +4607,31 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ }
         };
         send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
+        if (immediateAutoTitle) {
+          send({ kind: 'session_title', sessionId, title: immediateAutoTitle, autoTitled: true });
+        }
+        if (shouldRefineWithLlm) {
+          scheduleLlmTitleRefinement({
+            sessionId,
+            userText: text,
+            llm,
+            timeoutMs: 8000,
+            onTitle: (refinedTitle) => {
+              try {
+                const latest = store.getSessionMeta(sessionId) || {};
+                if (latest.titleLocked) return;
+                store.updateSessionMeta(sessionId, {
+                  title: refinedTitle,
+                  autoTitled: true,
+                  llmTitled: true,
+                  titleLocked: false,
+                });
+                invalidateSessionListCache();
+                send({ kind: 'session_title', sessionId, title: refinedTitle, autoTitled: true, llmRefined: true });
+              } catch { /* 静默 */ }
+            },
+          }).catch(() => {});
+        }
 
         // ★ v2.2：回合期间订阅 bus 的 artifact:event，实时推送关联 Artifact 注册/更新/审阅事件至 SSE 流
         let offArtifactBus = null;

@@ -205,6 +205,47 @@ function deepClone(obj) {
   }
 }
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isVisionModelEmpty(vm) {
+  if (!isPlainObject(vm)) return true;
+  return !String(vm.provider || '').trim()
+    && !String(vm.model || '').trim()
+    && !String(vm.baseUrl || '').trim();
+}
+
+/**
+ * 计算相对基线快照的最小增量 diff（P4 防未水合整份回写清零）：
+ * - 递归对比对象，仅输出用户实际改动过的脏字段/脏子对象；
+ * - visionModel 前后均为空时不发出空对象，避免误覆盖后端配置；
+ * - 数组与原始值按深等对比，未变更字段绝不出现在返回对象中。
+ */
+export function computeConfigDiff(base, next) {
+  if (!isPlainObject(next)) return {};
+  const prev = isPlainObject(base) ? base : {};
+  const diff = {};
+  for (const key of Object.keys(next)) {
+    const nextVal = next[key];
+    const prevVal = prev[key];
+    if (key === 'visionModel' && isVisionModelEmpty(prevVal) && isVisionModelEmpty(nextVal)) {
+      continue;
+    }
+    if (isPlainObject(nextVal) && isPlainObject(prevVal)) {
+      const sub = computeConfigDiff(prevVal, nextVal);
+      if (Object.keys(sub).length > 0) {
+        diff[key] = sub;
+      }
+      continue;
+    }
+    if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+      diff[key] = deepClone(nextVal);
+    }
+  }
+  return diff;
+}
+
 function splitList(text) {
   return String(text || '')
     .split(/[\r\n,，]+/)
@@ -444,6 +485,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     qqProbe: null,
     connectResult: null,
     loading: true,
+    configHydrated: false,
+    lastLoadedConfig: null,
     saving: false,
     dirty: false,
     status: null,
@@ -453,6 +496,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     personas: [],
     selectedPersonaId: '',
     selectedPersona: '',
+    personaTags: [],
     personaContent: '',
     ttsTesting: false,
     ttsTestResult: null,
@@ -589,13 +633,15 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     if (probeRes && typeof probeRes === 'object' && probeRes.status) {
       state.qqProbe = probeRes;
     }
-    if (cfgRes && cfgRes.ok !== false) {
+    if (cfgRes && cfgRes.ok !== false && cfgRes.available !== false) {
       state.configPath = String(cfgRes.configPath || (st && st.configPath) || '');
       const norm = normalizeConfigView(cfgRes);
       state.baseConfig = deepClone(norm);
-      if (!state.dirty) {
+      state.lastLoadedConfig = deepClone(norm);
+      if (!state.dirty || !state.configHydrated) {
         state.draft = deepClone(norm);
       }
+      state.configHydrated = true;
     } else if (st && st.configPath) {
       state.configPath = String(st.configPath);
     }
@@ -603,11 +649,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     if (perRes && perRes.ok !== false) {
       const list = Array.isArray(perRes.personas) ? perRes.personas : (Array.isArray(perRes.items) ? perRes.items : []);
       state.personas = list;
-      if (!state.selectedPersona && list.length) {
+      if (!state.selectedPersonaId && list.length) {
         const curId = state.draft && state.draft.persona && state.draft.persona.current;
-        const first = (curId && list.find((p) => String(p.id || '') === curId || String(p.name || '') === curId)) || list[0];
+        const first = (curId && list.find((p) => String(p.id || '') === curId))
+          || (curId && list.find((p) => String(p.name || '') === curId))
+          || list[0];
         state.selectedPersonaId = String(first.id || first.name || 'default');
         state.selectedPersona = String(first.name || first.id || 'default');
+        state.personaTags = Array.isArray(first.tags) ? first.tags.slice() : [];
         state.personaContent = String(first.body ?? first.content ?? first.prompt ?? first.text ?? '');
       }
     }
@@ -628,15 +677,15 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   }
 
   function buildConfigPayload(source) {
-    const p = deepClone(source || state.draft);
+    const p = deepClone(source || {});
     if (Object.prototype.hasOwnProperty.call(p, 'botQQ') || Object.prototype.hasOwnProperty.call(p, 'botQq')) {
-      const bot = cleanQqDigits(p.botQQ ?? p.botQq);
-      p.botQQ = bot;
+      const bot = cleanQqDigits(p.botQq ?? p.botQQ);
+      delete p.botQQ;
       p.botQq = bot;
     }
     if (Object.prototype.hasOwnProperty.call(p, 'ownerQQ') || Object.prototype.hasOwnProperty.call(p, 'ownerQq')) {
-      const owner = cleanQqDigits(p.ownerQQ ?? p.ownerQq);
-      p.ownerQQ = owner;
+      const owner = cleanQqDigits(p.ownerQq ?? p.ownerQQ);
+      delete p.ownerQQ;
       p.ownerQq = owner;
     }
     if (p.botQq && p.ownerQq) {
@@ -647,10 +696,27 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
 
   async function saveDraftConfig(overridePatch = null, successPrefix = '配置已落盘生效') {
     if (state.saving) return false;
+    // P4 第一道闸：首次成功加载配置并完成水合前，严禁触发任何保存写回！
+    if (!state.configHydrated) {
+      const msg = '配置尚未完成首次加载与水合，已拦截保存以防覆盖磁盘配置，请稍候或点击「刷新状态」后重试';
+      setNotice(msg, 'warn');
+      toast('配置尚未加载完成，暂不可保存', 'warn', 3200);
+      return false;
+    }
+    const rawPatch = overridePatch
+      ? overridePatch
+      : computeConfigDiff(state.lastLoadedConfig || state.baseConfig, state.draft);
+    const payload = buildConfigPayload(rawPatch);
+    if (!overridePatch && Object.keys(payload).length === 0) {
+      state.dirty = false;
+      setNotice('未检测到实际配置变化，无需写入磁盘', 'ok');
+      render();
+      return true;
+    }
+
     state.saving = true;
     render();
     try {
-      const payload = buildConfigPayload(overridePatch || state.draft);
       const res = await apiPost('/api/aurabot/rust/api/config', payload, { timeoutMs: 10000 });
       if (!res || res.ok === false || res.available === false) {
         const errMsg = (res && (res.error || res.message || res.reason)) || '保存到 /api/aurabot/rust/api/config 失败';
@@ -662,14 +728,22 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       if (res.config && typeof res.config === 'object') {
         const norm = normalizeConfigView(res);
         state.baseConfig = deepClone(norm);
+        state.lastLoadedConfig = deepClone(norm);
         state.draft = deepClone(norm);
       } else if (!overridePatch) {
         state.baseConfig = deepClone(state.draft);
+        state.lastLoadedConfig = deepClone(state.draft);
       }
       if (!overridePatch) state.dirty = false;
+      const warnings = Array.isArray(res.warnings) ? res.warnings.filter(Boolean) : [];
       const pathTip = state.configPath ? ` · 权威路径：${state.configPath}` : '';
-      setNotice(`✓ ${successPrefix}${pathTip}`, 'ok');
-      toast(successPrefix, 'ok', 2600);
+      if (warnings.length > 0) {
+        setNotice(`⚠ ${successPrefix}${pathTip}；服务端提示：${warnings.join('；')}`, 'warn');
+        toast(`${successPrefix}（含 ${warnings.length} 条服务端保护提示）`, 'warn', 4200);
+      } else {
+        setNotice(`✓ ${successPrefix}${pathTip}`, 'ok');
+        toast(successPrefix, 'ok', 2600);
+      }
       loadAll(true);
       return true;
     } catch (err) {
@@ -684,6 +758,11 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   }
 
   async function saveIdentityOnly() {
+    if (!state.configHydrated) {
+      setNotice('配置尚未完成首次加载，请等待刷新后再保存 QQ 身份', 'warn');
+      toast('配置尚未加载完成', 'warn');
+      return false;
+    }
     const v = validateQqIdentity(state.draft.botQQ, state.draft.ownerQQ);
     if (!v.ok) {
       setNotice(v.error, 'bad');
@@ -697,9 +776,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
     state.draft.setupDone = true;
     const ok = await saveDraftConfig({
-      botQQ: v.bot,
       botQq: v.bot,
-      ownerQQ: v.owner,
       ownerQq: v.owner,
       ownerName: state.draft.ownerName.trim(),
       ownerLevel: state.draft.ownerLevel || 'full',
@@ -787,6 +864,11 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   }
 
   async function saveQuickToggle(key, nextVal) {
+    if (!state.configHydrated) {
+      toast('配置尚未完成加载，暂不可切换开关', 'warn');
+      render();
+      return;
+    }
     const prev = { enabled: state.draft.enabled, dryRun: state.draft.dryRun, debug: state.draft.debug };
     state.draft[key] = nextVal;
     const patch = { [key]: nextVal };
@@ -807,6 +889,10 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
   }
 
   async function saveGroupPolicy() {
+    if (!state.configHydrated) {
+      toast('配置尚未完成加载，暂不可保存群聊策略', 'warn');
+      return;
+    }
     const res = await apiPost('/api/aurabot/rust/api/groups/policy', { policy: state.draft.group }, { timeoutMs: 10000 });
     if (!res || res.ok === false) {
       const errMsg = (res && res.error) || '群聊策略保存失败';
@@ -816,11 +902,16 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
     if (res.configPath) state.configPath = String(res.configPath);
     state.baseConfig.group = deepClone(state.draft.group);
+    if (state.lastLoadedConfig) state.lastLoadedConfig.group = deepClone(state.draft.group);
     setNotice(`✓ 群聊防刷屏与追聊策略已落盘${state.configPath ? ` · ${state.configPath}` : ''}`, 'ok');
     toast('群聊策略已保存', 'ok');
   }
 
   async function saveTitleFilter() {
+    if (!state.configHydrated) {
+      toast('配置尚未完成加载，暂不可保存头衔规则', 'warn');
+      return;
+    }
     const res = await apiPost('/api/aurabot/rust/api/title-filter', state.draft.titleFilter, { timeoutMs: 10000 });
     if (!res || res.ok === false) {
       const errMsg = (res && res.error) || '头衔过滤规则保存失败';
@@ -830,22 +921,34 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
     if (res.configPath) state.configPath = String(res.configPath);
     state.baseConfig.titleFilter = deepClone(state.draft.titleFilter);
+    if (state.lastLoadedConfig) state.lastLoadedConfig.titleFilter = deepClone(state.draft.titleFilter);
     setNotice(`✓ 鱼头衔双冷却防护规则已落盘${state.configPath ? ` · ${state.configPath}` : ''}`, 'ok');
     toast('头衔防护规则已保存', 'ok');
   }
 
   function derivePersonaId(name, selectedId) {
-    const foundByName = state.personas.find((p) => String(p.name || p.id || '') === name || String(p.id || '') === name);
-    if (foundByName && foundByName.id) return String(foundByName.id);
-    if (selectedId && state.personas.some((p) => String(p.id || '') === selectedId && String(p.name || p.id || '') === name)) {
-      return selectedId;
+    // P3 防同名串卡：优先精确匹配当前选中的 id（只要用户未改名，绝不串写同名卡）
+    if (selectedId) {
+      const exactSelected = state.personas.find((p) => String(p.id || '') === selectedId);
+      if (exactSelected && String(exactSelected.name || exactSelected.id || '') === name) {
+        return String(exactSelected.id);
+      }
     }
-    const slug = String(name || '')
+    const asciiSlug = String(name || '')
       .trim()
       .toLowerCase()
-      .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    return slug || 'custom-persona';
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40);
+    if (asciiSlug) return asciiSlug;
+    // 纯中文名生成与 Rust 端一致的稳定 ASCII slug（fnv1a）
+    let hash = 2166136261 >>> 0;
+    const bytes = new TextEncoder().encode(String(name || '').trim());
+    for (const b of bytes) {
+      hash ^= b;
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    return `persona-${hash.toString(16).padStart(8, '0')}`;
   }
 
   async function savePersona() {
@@ -855,10 +958,14 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       return;
     }
     const id = derivePersonaId(name, state.selectedPersonaId);
+    const matched = state.personas.find((p) => String(p.id || '') === id);
+    const tags = Array.isArray(state.personaTags) && state.personaTags.length
+      ? state.personaTags.slice()
+      : (matched && Array.isArray(matched.tags) ? matched.tags.slice() : []);
     const res = await apiPost('/api/aurabot/rust/api/personas', {
       id,
       name,
-      tags: [],
+      tags,
       body: state.personaContent,
       activate: true,
     }, { timeoutMs: 10000 });
@@ -868,9 +975,13 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
       toast(errMsg, 'bad');
       return;
     }
-    state.selectedPersonaId = id;
-    state.draft.persona.current = id;
-    setNotice(`✓ 人格卡「${name}」(${id}) 已保存并激活`, 'ok');
+    const savedId = String((res.persona && res.persona.id) || id);
+    state.selectedPersonaId = savedId;
+    state.draft.persona.current = savedId;
+    if (state.lastLoadedConfig && state.lastLoadedConfig.persona) {
+      state.lastLoadedConfig.persona.current = savedId;
+    }
+    setNotice(`✓ 人格卡「${name}」(${savedId}) 已保存并激活`, 'ok');
     toast(`人格卡「${name}」已保存`, 'ok');
     await loadAll(true);
   }
@@ -1053,7 +1164,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="autofill-bot-qq">从已连接 QQ 自动读取</button>
-            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="save-identity"${state.saving ? ' disabled' : ''}>${state.saving ? '保存中…' : '保存 QQ 身份'}</button>
+            <button type="button" class="as-btn as-btn-sm as-btn-primary" data-ab-act="save-identity"${(state.saving || !state.configHydrated) ? ' disabled' : ''}>${state.saving ? '保存中…' : '保存 QQ 身份'}</button>
           </div>
         </div>
         <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">${escapeHtml(desc)}</div>
@@ -1164,8 +1275,8 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             ${personas.map((p) => {
               const pid = String(p.id || p.name || 'default');
               const pname = String(p.name || pid);
-              const pdesc = String(p.body || p.content || p.text || '').slice(0, 80);
-              const isCur = d.persona.current === pid || d.persona.current === pname;
+              const pdesc = String(p.body ?? p.content ?? p.prompt ?? p.text ?? '').slice(0, 80);
+              const isCur = d.persona.current === pid;
               return `
                 <button type="button" class="ab-choice-card${isCur ? ' active' : ''}" data-wiz-persona="${escapeHtml(pid)}">
                   <strong>${escapeHtml(pname)}${isCur ? ' · 已选' : ''}</strong>
@@ -1367,10 +1478,17 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
 
     if (state.group === 'persona') {
+      const nameCounts = new Map();
+      for (const p of state.personas) {
+        const nm = String(p.name || p.id || 'default');
+        nameCounts.set(nm, (nameCounts.get(nm) || 0) + 1);
+      }
       const personaOpts = state.personas.length
         ? state.personas.map((p) => {
-            const nm = String(p.name || p.id || 'default');
-            return `<option value="${escapeHtml(nm)}"${nm === state.selectedPersona ? ' selected' : ''}>${escapeHtml(nm)}</option>`;
+            const pid = String(p.id || p.name || 'default');
+            const nm = String(p.name || pid);
+            const label = (nameCounts.get(nm) || 0) > 1 ? `${nm} (${pid})` : nm;
+            return `<option value="${escapeHtml(pid)}"${pid === state.selectedPersonaId ? ' selected' : ''}>${escapeHtml(label)}</option>`;
           }).join('')
         : `<option value="${escapeHtml(d.persona.current || 'default')}">${escapeHtml(d.persona.current || 'default')}</option>`;
 
@@ -1783,9 +1901,9 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
             </div>
             <div class="ab-hero-switches">
               <button type="button" class="as-btn as-btn-sm ${state.group === 'wizard' || needsOnboarding() ? 'as-btn-primary' : 'as-btn-ghost'}" data-ab-act="open-wizard">${state.group === 'wizard' ? '新手引导向导 (进行中)' : '新手引导向导'}</button>
-              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="enabled"${d.enabled ? ' checked' : ''}> 总开关</label>
-              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="dryRun"${d.dryRun ? ' checked' : ''}> 试运行</label>
-              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="debug"${d.debug ? ' checked' : ''}> 调试模式</label>
+              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="enabled"${d.enabled ? ' checked' : ''}${!state.configHydrated ? ' disabled' : ''}> 总开关</label>
+              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="dryRun"${d.dryRun ? ' checked' : ''}${!state.configHydrated ? ' disabled' : ''}> 试运行</label>
+              <label class="ab-sw-pill"><input type="checkbox" data-quick-toggle="debug"${d.debug ? ' checked' : ''}${!state.configHydrated ? ' disabled' : ''}> 调试模式</label>
               <button type="button" class="as-btn as-btn-sm as-btn-ghost" data-ab-act="refresh">${state.loading ? '刷新中…' : '刷新状态'}</button>
             </div>
           </div>
@@ -1838,7 +1956,7 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
                 </div>
                 <div style="display:flex;gap:8px">
                   <button type="button" class="as-btn as-btn-ghost" data-ab-act="discard">放弃更改</button>
-                  <button type="button" class="as-btn as-btn-primary" data-ab-act="save-all"${state.saving ? ' disabled' : ''}>${state.saving ? '保存中…' : '保存生效'}</button>
+                  <button type="button" class="as-btn as-btn-primary" data-ab-act="save-all"${(state.saving || !state.configHydrated) ? ' disabled' : ''}>${state.saving ? '保存中…' : '保存生效'}</button>
                 </div>
               </div>
             ` : ''}
@@ -2008,10 +2126,12 @@ export function mountAurabotStudio(container, { onNavigateQqConnect = null } = {
     }
 
     if (target.id === 'abPersonaSelect' && ev.type === 'change') {
-      const selName = target.value;
-      state.selectedPersona = selName;
-      const found = state.personas.find((p) => String(p.name || p.id) === selName);
-      state.selectedPersonaId = found ? String(found.id || found.name || selName) : '';
+      const selId = target.value;
+      const found = state.personas.find((p) => String(p.id || '') === selId)
+        || state.personas.find((p) => String(p.name || '') === selId);
+      state.selectedPersonaId = found ? String(found.id || selId) : selId;
+      state.selectedPersona = found ? String(found.name || found.id || selId) : selId;
+      state.personaTags = found && Array.isArray(found.tags) ? found.tags.slice() : [];
       state.personaContent = found ? String(found.body ?? found.content ?? found.prompt ?? found.text ?? '') : '';
       render();
       return;

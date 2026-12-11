@@ -558,8 +558,10 @@ export function createReflexArcEngine(options = {}) {
    *   3. 装载外部注入的 extraRules；
    *   4. 装载 fitnessStore 中所有晋升的 L0_reflex 金牌记忆。
    */
-  function refreshL0Index(dbOverride = undefined, extraRulesOverride = undefined) {
+  function refreshL0Index(dbOverride = undefined, extraRulesOverride = undefined, refreshOpts = {}) {
     const t0 = performance.now();
+    const prevDb = activeDb;
+    const retainDb = refreshOpts && refreshOpts.retainDb === false ? false : true;
     if (dbOverride !== undefined) {
       activeDb = unwrapDbOptional(dbOverride);
     }
@@ -678,6 +680,9 @@ export function createReflexArcEngine(options = {}) {
 
     recountL0();
     l0Index.lastRefreshedAt = Date.now();
+    if (!retainDb) {
+      activeDb = prevDb;
+    }
 
     return {
       ok: true,
@@ -982,8 +987,9 @@ export function createReflexArcEngine(options = {}) {
     const t0 = performance.now();
     const rawQuery = String(query == null ? '' : query).trim();
     const limit = Math.max(1, Math.min(50, Math.trunc(Number(opts.limit || cfg.l1DefaultLimit))));
+    const dbHandle = unwrapDbOptional(opts.db || opts.store || opts.dbOrStore) || activeDb;
 
-    if (!rawQuery || !activeDb) {
+    if (!rawQuery || !dbHandle) {
       return {
         ok: true,
         level: REFLEX_LEVELS.L1,
@@ -1009,7 +1015,7 @@ export function createReflexArcEngine(options = {}) {
       returnAbstainedCandidates: false,
     };
 
-    const hybrid = await echoHybridSearch(activeDb, rawQuery, hybridOpts);
+    const hybrid = await echoHybridSearch(dbHandle, rawQuery, hybridOpts);
 
     // 若底层 CRAG 已判定弃权，立刻彻底闭嘴
     if (hybrid.abstained || !Array.isArray(hybrid.results) || hybrid.results.length === 0) {
@@ -1212,8 +1218,9 @@ export function createReflexArcEngine(options = {}) {
     const rawQuery = String(query == null ? '' : query).trim();
     const limit = Math.max(1, Math.min(50, Math.trunc(Number(opts.limit || cfg.l2DefaultLimit))));
     const candidateLimit = Math.max(30, limit, Math.trunc(Number(opts.candidateLimit || cfg.l2CandidateLimit)));
+    const dbHandle = unwrapDbOptional(opts.db || opts.store || opts.dbOrStore) || activeDb;
 
-    if (!rawQuery || !activeDb) {
+    if (!rawQuery || !dbHandle) {
       return {
         ok: true,
         level: REFLEX_LEVELS.L2,
@@ -1231,7 +1238,7 @@ export function createReflexArcEngine(options = {}) {
 
     const activeReranker = adaptRerankerFn(opts.rerankerFn || opts.reranker) || defaultRerankerFn;
 
-    const hybrid = await echoHybridSearch(activeDb, rawQuery, {
+    const hybrid = await echoHybridSearch(dbHandle, rawQuery, {
       ...defaultSearchOptions,
       ...opts,
       limit: candidateLimit,
@@ -1253,7 +1260,7 @@ export function createReflexArcEngine(options = {}) {
     }
 
     // 批量水合全忆库完整原文（绝不因 280 字 snippet 截断丢细节）
-    const hydratedItems = hydrateFullTextsForL2(activeDb, baseItems.slice(0, limit));
+    const hydratedItems = hydrateFullTextsForL2(dbHandle, baseItems.slice(0, limit));
 
     let dormantRecoveredCount = 0;
     const enriched = hydratedItems.map((item) => {

@@ -476,22 +476,30 @@ pub fn render_qq_identity_editor(
         )
         .clicked()
         {
-            match AurabotPublicConfigView::validate_qq_identity(
-                &state.draft_config.bot_qq,
-                &state.draft_config.owner_qq,
-            ) {
-                Ok((bot, owner)) => {
-                    state.draft_config.bot_qq = bot;
-                    state.draft_config.owner_qq = owner;
-                    if state.draft_config.owner_name.trim().is_empty() {
-                        state.draft_config.owner_name = "主人".to_string();
+            if !state.config_hydrated {
+                state.set_notice(
+                    "配置尚未完成首次加载，请点击「刷新」后再保存 QQ 身份",
+                    true,
+                );
+                action = Some(AurabotStudioAction::RefreshAll);
+            } else {
+                match AurabotPublicConfigView::validate_qq_identity(
+                    &state.draft_config.bot_qq,
+                    &state.draft_config.owner_qq,
+                ) {
+                    Ok((bot, owner)) => {
+                        state.draft_config.bot_qq = bot;
+                        state.draft_config.owner_qq = owner;
+                        if state.draft_config.owner_name.trim().is_empty() {
+                            state.draft_config.owner_name = "主人".to_string();
+                        }
+                        state.draft_config.setup_done = true;
+                        let patch = state.draft_config.to_identity_patch_json();
+                        action = Some(AurabotStudioAction::SaveConfig(patch));
                     }
-                    state.draft_config.setup_done = true;
-                    let patch = state.draft_config.to_identity_patch_json();
-                    action = Some(AurabotStudioAction::SaveConfig(patch));
-                }
-                Err(msg) => {
-                    state.set_notice(msg, true);
+                    Err(msg) => {
+                        state.set_notice(msg, true);
+                    }
                 }
             }
         }
@@ -658,29 +666,42 @@ pub fn render_setup_wizard(
                     .clicked()
                     {
                         if state.wizard_step == 1 {
-                            match AurabotPublicConfigView::validate_qq_identity(
-                                &state.draft_config.bot_qq,
-                                &state.draft_config.owner_qq,
-                            ) {
-                                Ok((bot, owner)) => {
-                                    state.draft_config.bot_qq = bot;
-                                    state.draft_config.owner_qq = owner;
-                                    if state.draft_config.owner_name.trim().is_empty() {
-                                        state.draft_config.owner_name = "主人".to_string();
+                            if !state.config_hydrated {
+                                state.set_notice("配置尚未完成首次加载，请等待刷新后再保存", true);
+                                action = Some(AurabotStudioAction::RefreshAll);
+                            } else {
+                                match AurabotPublicConfigView::validate_qq_identity(
+                                    &state.draft_config.bot_qq,
+                                    &state.draft_config.owner_qq,
+                                ) {
+                                    Ok((bot, owner)) => {
+                                        state.draft_config.bot_qq = bot;
+                                        state.draft_config.owner_qq = owner;
+                                        if state.draft_config.owner_name.trim().is_empty() {
+                                            state.draft_config.owner_name = "主人".to_string();
+                                        }
+                                        state.wizard_step += 1;
+                                        let patch = state.draft_config.to_identity_patch_json();
+                                        action = Some(AurabotStudioAction::SaveConfig(patch));
                                     }
-                                    state.wizard_step += 1;
-                                    let patch = state.draft_config.to_panel_patch_json();
-                                    action = Some(AurabotStudioAction::SaveConfig(patch));
-                                }
-                                Err(msg) => {
-                                    state.set_notice(msg, true);
+                                    Err(msg) => {
+                                        state.set_notice(msg, true);
+                                    }
                                 }
                             }
                         } else {
                             state.wizard_step += 1;
                             if state.dirty {
-                                let patch = state.draft_config.to_panel_patch_json();
-                                action = Some(AurabotStudioAction::SaveConfig(patch));
+                                match state.build_guarded_save_patch() {
+                                    Ok(patch) if !patch.as_object().map(|m| m.is_empty()).unwrap_or(true) => {
+                                        action = Some(AurabotStudioAction::SaveConfig(patch));
+                                    }
+                                    Ok(_) => {}
+                                    Err(msg) => {
+                                        state.set_notice(msg, true);
+                                        action = Some(AurabotStudioAction::RefreshAll);
+                                    }
+                                }
                             }
                         }
                     }
@@ -711,25 +732,37 @@ pub fn render_setup_wizard(
                     )
                     .clicked()
                     {
-                        match AurabotPublicConfigView::validate_qq_identity(
-                            &state.draft_config.bot_qq,
-                            &state.draft_config.owner_qq,
-                        ) {
-                            Ok((bot, owner)) => {
-                                state.draft_config.bot_qq = bot;
-                                state.draft_config.owner_qq = owner;
-                                if state.draft_config.owner_name.trim().is_empty() {
-                                    state.draft_config.owner_name = "主人".to_string();
+                        if !state.config_hydrated {
+                            state.set_notice("配置尚未完成首次加载，请先刷新后再完成引导", true);
+                            action = Some(AurabotStudioAction::RefreshAll);
+                        } else {
+                            match AurabotPublicConfigView::validate_qq_identity(
+                                &state.draft_config.bot_qq,
+                                &state.draft_config.owner_qq,
+                            ) {
+                                Ok((bot, owner)) => {
+                                    state.draft_config.bot_qq = bot;
+                                    state.draft_config.owner_qq = owner;
+                                    if state.draft_config.owner_name.trim().is_empty() {
+                                        state.draft_config.owner_name = "主人".to_string();
+                                    }
+                                    state.draft_config.enabled = true;
+                                    state.draft_config.setup_done = true;
+                                    state.wizard_finish_pending_connect = true;
+                                    match state.build_guarded_save_patch() {
+                                        Ok(patch) => {
+                                            action = Some(AurabotStudioAction::SaveConfig(patch));
+                                        }
+                                        Err(msg) => {
+                                            state.wizard_finish_pending_connect = false;
+                                            state.set_notice(msg, true);
+                                        }
+                                    }
                                 }
-                                state.draft_config.enabled = true;
-                                state.draft_config.setup_done = true;
-                                state.wizard_finish_pending_connect = true;
-                                let patch = state.draft_config.to_panel_patch_json();
-                                action = Some(AurabotStudioAction::SaveConfig(patch));
-                            }
-                            Err(msg) => {
-                                state.wizard_step = 1;
-                                state.set_notice(format!("请先补全 QQ 身份：{msg}"), true);
+                                Err(msg) => {
+                                    state.wizard_step = 1;
+                                    state.set_notice(format!("请先补全 QQ 身份：{msg}"), true);
+                                }
                             }
                         }
                     }
@@ -744,9 +777,18 @@ pub fn render_setup_wizard(
                     .clicked()
                     {
                         state.draft_config.setup_done = true;
-                        let patch = state.draft_config.to_panel_patch_json();
-                        state.wizard_open = false;
-                        action = Some(AurabotStudioAction::SaveConfig(patch));
+                        match state.build_guarded_save_patch() {
+                            Ok(patch) => {
+                                state.wizard_open = false;
+                                if !patch.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                    action = Some(AurabotStudioAction::SaveConfig(patch));
+                                }
+                            }
+                            Err(msg) => {
+                                state.set_notice(msg, true);
+                                action = Some(AurabotStudioAction::RefreshAll);
+                            }
+                        }
                     }
                 }
             });

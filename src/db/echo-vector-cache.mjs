@@ -37,9 +37,9 @@ const ENV_TTL = 'AGENT_SOUL_ECHO_VECTOR_CACHE_TTL_MS';
 
 function ttlMs() {
   const raw = process.env[ENV_TTL];
-  if (raw === undefined || raw === '') return 3000;
+  if (raw === undefined || raw === '') return 30000;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : 3000;
+  return Number.isFinite(n) && n >= 0 ? n : 30000;
 }
 
 function cacheDisabled() {
@@ -281,6 +281,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     if (fromSnap.capacity === undefined) fromSnap.capacity = fromSnap.n;
     if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
     if (fromSnap.coveredMaxWordOrd === undefined) { let c = -1; for (let k = 0; k < fromSnap.n; k += 1) if (fromSnap.wordOrd[k] > c) c = fromSnap.wordOrd[k]; fromSnap.coveredMaxWordOrd = c; }
+    fromSnap.checkedAt = Date.now();
     s.entries.set(key, fromSnap);
     return fromSnap;
   }
@@ -321,6 +322,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     if (grew > 0) {
       windowAppendStats.calls += 1;
       windowAppendStats.appended += grew;
+      stale.checkedAt = Date.now();
       s.entries.set(key, stale);
       // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
       // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
@@ -349,6 +351,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
   built.wordFingerprint = wordFpNow;
   s.entries.set(key, built);
   writeWindowSnapshot(db, echoSourceId, modelKey, built);
+  built.checkedAt = Date.now();
   return built;
 }
 

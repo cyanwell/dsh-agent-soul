@@ -2452,3 +2452,432 @@ async fn test_19_expanded_http_api_endpoints_parity() {
     tts_srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 用例 20：P1 双 Token 隔离 + P2 键名双向兼容与归并提示 + P3 人格卡 id/body/content/prompt 对齐 + P4 防误清零守卫
+#[tokio::test]
+async fn test_20_p1_p2_p3_p4_dual_tokens_key_migration_personas_and_clear_guard() {
+    use agent_soul_aurabot::config::{pre_normalize_config_json_with_notes, PublicAurabotConfig};
+    use agent_soul_aurabot::http_api::{build_router, AurabotApiState};
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    // ── P1: HTTP vs WS 双 Token 彻底分离，绝不跨通道混用 ──
+    let ob_tok = ["fallback", "ob", "tok"].join("-");
+    let http_tok = ["mock", "http", "tok", "aaa"].join("-");
+    let ws_tok = ["mock", "ws", "tok", "bbb"].join("-");
+    let mut cfg_dual = AurabotConfig::from_json_str(
+        &json!({
+            "gateway": "snowluma",
+            "onebot": { "accessToken": ob_tok },
+            "snowluma": {
+                "httpToken": http_tok,
+                "wsToken": ws_tok
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(cfg_dual.effective_http_token(), http_tok);
+    assert_eq!(cfg_dual.effective_ws_token(), ws_tok);
+
+    // 当 wsToken 为空时，WS 必须回落 onebot.accessToken，绝不把 snowluma.httpToken 串给 WS！
+    cfg_dual.snowluma.ws_token.clear();
+    assert_eq!(cfg_dual.effective_http_token(), http_tok);
+    assert_eq!(cfg_dual.effective_ws_token(), ob_tok);
+
+    // ── P2: 旧大小写键 botQQ/ownerQQ 归并日志 + PublicAurabotConfig 双向无损反序列化 ──
+    let mut legacy_val = json!({
+        "botQQ": "100001",
+        "ownerQQ": "200002",
+        "ownerName": "example-owner"
+    });
+    let notes = pre_normalize_config_json_with_notes(&mut legacy_val);
+    assert!(notes.iter().any(|n| n.contains("botQQ")));
+    assert!(notes.iter().any(|n| n.contains("ownerQQ")));
+    assert_eq!(legacy_val.get("botQq").and_then(Value::as_str), Some("100001"));
+    assert_eq!(legacy_val.get("ownerQq").and_then(Value::as_str), Some("200002"));
+    assert!(legacy_val.get("botQQ").is_none());
+    assert!(legacy_val.get("ownerQQ").is_none());
+
+    let mut pub_val = serde_json::to_value(AurabotConfig::default().to_public()).unwrap();
+    let pub_obj = pub_val.as_object_mut().unwrap();
+    pub_obj.remove("botQq");
+    pub_obj.remove("ownerQq");
+    pub_obj.remove("approvalViaQq");
+    pub_obj.insert("botQQ".to_string(), json!("100001"));
+    pub_obj.insert("ownerQQ".to_string(), json!("200002"));
+    pub_obj.insert("approvalViaQQ".to_string(), json!(true));
+    let pub_from_legacy: PublicAurabotConfig = serde_json::from_value(pub_val)
+        .expect("PublicAurabotConfig must accept botQQ/ownerQQ aliases");
+    assert_eq!(pub_from_legacy.bot_qq, "100001");
+    assert_eq!(pub_from_legacy.owner_qq, "200002");
+
+    // ── P3 + P4 HTTP API 端到端测试 ──
+    let dir = std::env::temp_dir().join(format!(
+        "as-aurabot-v302-p3p4-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("config.json");
+    let init_cfg = AurabotConfig::from_json_str(
+        &json!({
+            "enabled": true,
+            "dryRun": false,
+            "botQq": "100001",
+            "ownerQq": "200002",
+            "ownerName": "example-owner",
+            "allow": { "groups": ["300001"], "private": ["200002"] },
+            "snowluma": { "autoStart": true, "autoAttach": true }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    init_cfg.save_to_path(&cfg_path).unwrap();
+
+    let storage = Arc::new(AurabotStorage::open_in_memory().unwrap());
+    let tf = Arc::new(TitleFilter::new(Arc::new(MockTitleLookup)));
+    let hub = Arc::new(ChatHub::new(20));
+    let personas = Arc::new(PersonaStore::new(dir.join("personas")));
+    let state = AurabotApiState::with_config_path(
+        init_cfg,
+        Some(cfg_path.clone()),
+        storage,
+        tf,
+        hub,
+        personas,
+    );
+    let app = build_router(state);
+
+    let call = |method: Method, uri: &str, body: Option<Value>| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        async move {
+            let req = match body {
+                Some(b) => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(b.to_string()))
+                    .unwrap(),
+                None => Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            };
+            let resp = app.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, v)
+        }
+    };
+
+    // P3: 缺 id + 传 content 与 prompt 均成功，且 GET /personas 同时返回 body 与 content，同名不同 id 不串卡
+    let (st1, p1) = call(
+        Method::POST,
+        "/aurabot/api/personas",
+        Some(json!({ "name": "示例同名角色", "content": "第一张同名卡正文", "activate": true })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(p1.pointer("/persona/body").and_then(Value::as_str), Some("第一张同名卡正文"));
+    assert_eq!(p1.pointer("/persona/content").and_then(Value::as_str), Some("第一张同名卡正文"));
+
+    let (st2, p2) = call(
+        Method::POST,
+        "/aurabot/api/personas",
+        Some(json!({ "id": "sample-dup-v2", "name": "示例同名角色", "tags": ["v2"], "prompt": "第二张同名卡正文", "activate": false })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(p2.pointer("/persona/id").and_then(Value::as_str), Some("sample-dup-v2"));
+
+    let (st_list, plist) = call(Method::GET, "/aurabot/api/personas", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let arr = plist.get("personas").and_then(Value::as_array).unwrap();
+    assert_eq!(arr.len(), 2, "同名不同 id 的两张人格卡必须共存不串卡");
+    for item in arr {
+        assert!(item.get("id").and_then(Value::as_str).is_some());
+        assert!(item.get("body").and_then(Value::as_str).is_some());
+        assert_eq!(item.get("body"), item.get("content"));
+    }
+
+    // P4: 未授权清空核心字段（botQq/ownerQq/allow.groups/allow.private/ownerName 退回默认）必须被拦截并给 warnings
+    let (st_guard, v_guard) = call(
+        Method::POST,
+        "/aurabot/api/config",
+        Some(json!({
+            "botQq": "",
+            "ownerQq": "",
+            "ownerName": "主人",
+            "allow": { "groups": [], "private": [] },
+            "snowluma": { "autoStart": false, "autoAttach": false }
+        })),
+    )
+    .await;
+    assert_eq!(st_guard, StatusCode::OK);
+    assert_eq!(v_guard.pointer("/config/botQq").and_then(Value::as_str), Some("100001"));
+    assert_eq!(v_guard.pointer("/config/ownerQq").and_then(Value::as_str), Some("200002"));
+    assert_eq!(v_guard.pointer("/config/ownerName").and_then(Value::as_str), Some("example-owner"));
+    assert_eq!(
+        v_guard.pointer("/config/allow/groups").and_then(Value::as_array).map(|a| a.len()),
+        Some(1)
+    );
+    assert_eq!(
+        v_guard.pointer("/config/allow/private").and_then(Value::as_array).map(|a| a.len()),
+        Some(1)
+    );
+    // autoStart / autoAttach 允许用户显式关闭但必须附带透明提示
+    assert_eq!(v_guard.pointer("/config/snowluma/autoStart").and_then(Value::as_bool), Some(false));
+    assert_eq!(v_guard.pointer("/config/snowluma/autoAttach").and_then(Value::as_bool), Some(false));
+    let warns = v_guard.get("warnings").and_then(Value::as_array).unwrap();
+    assert!(warns.len() >= 7, "应返回 5 条防清零警告 + 2 条守护开关提示，实际: {warns:?}");
+
+    // 显式传 allowClear: true 时允许清空，且标志不污染 extra
+    let (st_clr, v_clr) = call(
+        Method::POST,
+        "/aurabot/api/config",
+        Some(json!({
+            "allowClear": true,
+            "allow": { "groups": [] },
+            "ownerName": "主人"
+        })),
+    )
+    .await;
+    assert_eq!(st_clr, StatusCode::OK);
+    assert_eq!(
+        v_clr.pointer("/config/allow/groups").and_then(Value::as_array).map(|a| a.len()),
+        Some(0)
+    );
+    assert_eq!(v_clr.pointer("/config/ownerName").and_then(Value::as_str), Some("主人"));
+    let disk_after = AurabotConfig::load_from_path(&cfg_path).unwrap();
+    assert!(!disk_after.extra.contains_key("allowClear"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 用例 21：P5 401 自动作废重登 1 次 + P6 启动前探测透明日志 + Bug A `/api/processes` 兼容 `list` 键 + Bug B 非阻塞快速启动
+#[tokio::test]
+async fn test_21_p5_p6_snowluma_list_key_401_relogin_and_nonblocking_start() {
+    use agent_soul_aurabot::snowluma::{
+        attach_qq_processes_with_cache, extract_process_list, is_auth_expired_response,
+        probe_onebot_config, CachedWebUiToken, SnowLumaManager,
+    };
+    use axum::extract::Path as AxumPath;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    // ── Bug A: extract_process_list 兼容 list / processes / 顶层数组 / data.list ──
+    assert_eq!(extract_process_list(&json!({ "list": [{ "pid": 1 }] })).len(), 1);
+    assert_eq!(extract_process_list(&json!({ "processes": [{ "pid": 2 }] })).len(), 1);
+    assert_eq!(extract_process_list(&json!([{ "pid": 3 }])).len(), 1);
+    assert_eq!(
+        extract_process_list(&json!({ "data": { "list": [{ "pid": 4 }] } })).len(),
+        1
+    );
+
+    // ── P5: is_auth_expired_response 与 401 自动清空重登 1 次（防死循环） ──
+    assert!(is_auth_expired_response(StatusCode::UNAUTHORIZED, ""));
+    assert!(is_auth_expired_response(
+        StatusCode::OK,
+        r#"{"success":false,"error":"Token expired or invalid"}"#
+    ));
+
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let proc_calls = Arc::new(AtomicUsize::new(0));
+    let load_calls = Arc::new(AtomicUsize::new(0));
+    let loaded_pids = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let lc = login_calls.clone();
+    let pc = proc_calls.clone();
+    let ldc = load_calls.clone();
+    let lp = loaded_pids.clone();
+
+    let mock_sl = Router::new()
+        .route(
+            "/api/login",
+            post(move || {
+                let lc = lc.clone();
+                async move {
+                    let n = lc.fetch_add(1, Ordering::SeqCst) + 1;
+                    (StatusCode::OK, Json(json!({ "success": true, "token": format!("fresh-tok-{n}") })))
+                }
+            }),
+        )
+        .route(
+            "/api/processes",
+            get(move |headers: HeaderMap| {
+                let pc = pc.clone();
+                async move {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer stale-expired-tok" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "success": false, "error": "Token expired or invalid" })),
+                        );
+                    }
+                    // SnowLuma 2.4.0 返回 {"list": [...]} 结构
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "list": [
+                                { "pid": 10101, "name": "QQ.exe", "uin": "100001", "injected": false },
+                                { "pid": 20202, "name": "QQ.exe", "uin": "999999", "injected": false }
+                            ]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/processes/{pid}/load",
+            post(move |AxumPath(pid): AxumPath<u64>, headers: HeaderMap| {
+                let ldc = ldc.clone();
+                let lp = lp.clone();
+                async move {
+                    let n = ldc.fetch_add(1, Ordering::SeqCst) + 1;
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    // 第一次 load 故意模拟刚重启后 token 失效返回 401，验证 load 也自动重登重试 1 次
+                    if n == 1 && auth == "Bearer fresh-tok-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "success": false, "error": "unauthorized" })),
+                        );
+                    }
+                    lp.lock().push(pid);
+                    (StatusCode::OK, Json(json!({ "success": true })))
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_sl).await;
+    });
+
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let cfg = AurabotConfig::from_json_str(
+        &json!({
+            "botQQ": "100001",
+            "snowluma": { "webuiPassword": "mock-pw" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 预先塞入一把过期的缓存 token，验证命中 401 后立即清空重登并成功注入匹配的 botQQ 进程 10101
+    let cache = Mutex::new(Some(CachedWebUiToken {
+        token: "stale-expired-tok".to_string(),
+        password: "mock-pw".to_string(),
+        base_url: base_url.clone(),
+        obtained_at: Instant::now(),
+    }));
+    let attach_res = attach_qq_processes_with_cache(&base_url, &cfg, &cache)
+        .await
+        .expect("401 relogin attach must succeed");
+    assert!(attach_res.ok);
+    assert_eq!(attach_res.attached_pids, vec![10101], "应精准只注入 botQQ=100001 的进程");
+    assert!(attach_res.skipped_pids.contains(&20202), "非机器人号进程必须跳过");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2, "processes 401 重登 1 次 + load 401 重登 1 次");
+    assert_eq!(proc_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(load_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*loaded_pids.lock(), vec![10101]);
+
+    srv.abort();
+
+    // ── P6: 启动前探测日志透明化（未找到时明示候选目录/模式/字段；存在时精准命中） ──
+    let tmp_sl = std::env::temp_dir().join(format!(
+        "as-aurabot-v302-sl-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(tmp_sl.join("config"));
+    let test_bot_id = "100001";
+    let expected_cfg_name = format!("onebot_{}.json", test_bot_id);
+    let mut cfg_probe = AurabotConfig::default();
+    cfg_probe.bot_qq = test_bot_id.to_string();
+    cfg_probe.snowluma.dir = tmp_sl.display().to_string();
+    let miss = probe_onebot_config(&cfg_probe);
+    assert!(!miss.found);
+    assert!(miss.diagnostic_log.contains("候选目录"));
+    assert!(miss.diagnostic_log.contains(&expected_cfg_name));
+    assert!(miss.diagnostic_log.contains("networks.httpServers"));
+
+    // 写入动态命名的 OneBot 配置文件验证命中与脱敏
+    let probe_http_tok = ["probe", "http", "xyz"].join("-");
+    let probe_ws_tok = ["probe", "ws", "xyz"].join("-");
+    std::fs::write(
+        tmp_sl.join("config").join(&expected_cfg_name),
+        json!({
+            "networks": {
+                "httpServers": [{ "enable": true, "host": "127.0.0.1", "port": 3000, "accessToken": probe_http_tok }],
+                "wsServers": [{ "enable": true, "host": "127.0.0.1", "port": 3001, "path": "/", "accessToken": probe_ws_tok }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let hit = probe_onebot_config(&cfg_probe);
+    assert!(hit.found);
+    assert_eq!(hit.http_url, "http://127.0.0.1:3000");
+    assert_eq!(hit.ws_url, "ws://127.0.0.1:3001/");
+    assert!(hit.has_http_token);
+    assert!(hit.has_ws_token);
+    assert!(!hit.diagnostic_log.contains(&probe_http_tok));
+    assert!(!hit.diagnostic_log.contains(&probe_ws_tok));
+
+    // ── Bug B: start_snowluma 冷启动时非阻塞快速返回 status="starting"，绝不卡死导致 502 ──
+    std::fs::write(
+        tmp_sl.join("index.mjs"),
+        "setTimeout(() => {}, 15000);\n",
+    )
+    .unwrap();
+    // 找一个确定未监听的本地端口
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    cfg_probe.snowluma.webui_port = free_port;
+
+    let mgr = SnowLumaManager::new();
+    let t0 = Instant::now();
+    // 仅当 PATH 中有 node 时执行子进程非阻塞返回验证
+    if std::process::Command::new("node").arg("-v").output().is_ok() {
+        let start_res = mgr.start_snowluma(&cfg_probe).await.expect("start_snowluma");
+        let elapsed = t0.elapsed();
+        assert!(start_res.ok);
+        assert!(start_res.started);
+        assert!(!start_res.ready);
+        assert_eq!(start_res.status, "starting");
+        assert!(start_res.pid.is_some());
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "start_snowluma 必须在几秒内快速返回防 502，实际耗时: {elapsed:?}"
+        );
+        let stop_res = mgr.stop_snowluma();
+        assert!(stop_res.ok);
+        assert_eq!(stop_res.stopped_pid, start_res.pid);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_sl);
+}

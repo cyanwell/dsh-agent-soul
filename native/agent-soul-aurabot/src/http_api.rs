@@ -42,9 +42,9 @@ use crate::config::{
     pre_normalize_config_json, redact_secrets, AurabotConfig, TitleFilterConfig,
 };
 use crate::onebot::{now_millis, OneBotClient, OneBotEvent, OneBotSegment, OneBotSender};
-use crate::persona::{safe_persona_id, PersonaStore};
+use crate::persona::{safe_persona_id, PersonaDoc, PersonaStore};
 use crate::runtime_log::RuntimeLogStore;
-use crate::snowluma::{check_webui, detect_install, SnowLumaManager};
+use crate::snowluma::{check_webui, detect_install, probe_onebot_config, SnowLumaManager};
 use crate::storage::AurabotStorage;
 use crate::voice::synthesize_speech;
 use crate::VERSION;
@@ -327,8 +327,16 @@ async fn post_config(
     let config_path_str = state.config_path_str();
     let data_dir_str = state.data_dir_str();
     let current = state.load_disk_base_or_mem();
-    match AurabotConfig::merge_from_panel(&current, &incoming) {
-        Ok(next) => {
+    match AurabotConfig::merge_from_panel_guarded(&current, &incoming) {
+        Ok(merged) => {
+            let next = merged.config;
+            let warnings = merged.warnings;
+            for note in &merged.migrated_keys {
+                state.log_event("info", "config", "CONFIG_KEY_MIGRATED", note, None);
+            }
+            for w in &warnings {
+                state.log_event("warn", "config", "CONFIG_MERGE_GUARD", w, None);
+            }
             let mut saved_to_disk = false;
             if let Some(ref path) = state.config_path {
                 if let Err(err) = next.save_to_path(path) {
@@ -346,6 +354,7 @@ async fn post_config(
                             "ok": false,
                             "error": msg,
                             "savedToDisk": false,
+                            "warnings": warnings,
                             "configPath": config_path_str,
                             "dataDir": data_dir_str,
                         })),
@@ -371,6 +380,7 @@ async fn post_config(
                 Json(json!({
                     "ok": true,
                     "savedToDisk": saved_to_disk,
+                    "warnings": warnings,
                     "config": pub_cfg,
                     "configPath": config_path_str,
                     "dataDir": data_dir_str,
@@ -392,6 +402,7 @@ async fn post_config(
                     "ok": false,
                     "error": msg,
                     "savedToDisk": false,
+                    "warnings": [],
                     "configPath": config_path_str,
                     "dataDir": data_dir_str,
                 })),
@@ -400,9 +411,25 @@ async fn post_config(
     }
 }
 
+fn persona_to_api_json(doc: &PersonaDoc) -> Value {
+    json!({
+        "id": doc.id,
+        "name": doc.name,
+        "tags": doc.tags,
+        "body": doc.body,
+        "content": doc.body,
+        "chars": doc.chars,
+    })
+}
+
 async fn get_personas(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     let current = state.config.read().persona.current.clone();
-    let list = state.personas.list();
+    let list: Vec<Value> = state
+        .personas
+        .list()
+        .iter()
+        .map(persona_to_api_json)
+        .collect();
     Json(json!({
         "ok": true,
         "current": current,
@@ -421,7 +448,7 @@ struct SavePersonaBody {
     name: String,
     #[serde(default)]
     tags: Vec<String>,
-    #[serde(alias = "content")]
+    #[serde(default, alias = "content", alias = "prompt")]
     body: String,
     #[serde(default)]
     activate: bool,
@@ -516,7 +543,7 @@ async fn post_persona(
                 Json(json!({
                     "ok": true,
                     "savedToDisk": saved_to_disk,
-                    "persona": doc,
+                    "persona": persona_to_api_json(&doc),
                     "current": current,
                     "configPath": config_path_str,
                     "dataDir": data_dir_str,
@@ -1136,6 +1163,7 @@ async fn post_backup(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
 async fn get_snowluma_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     let cfg = state.config.read().clone();
     let install = detect_install(&cfg.snowluma.dir);
+    let onebot_probe = probe_onebot_config(&cfg);
     let port = if cfg.snowluma.webui_port == 0 {
         5099
     } else {
@@ -1150,6 +1178,7 @@ async fn get_snowluma_status(State(state): State<Arc<AurabotApiState>>) -> Json<
         "managedPid": managed_pid,
         "install": install,
         "webui": webui,
+        "onebotProbe": onebot_probe,
     }))
 }
 
@@ -1159,6 +1188,9 @@ async fn post_snowluma_start(
     let cfg = state.config.read().clone();
     match state.snowluma.start_snowluma(&cfg).await {
         Ok(res) => {
+            if let Some(ref preflight) = res.preflight_log {
+                state.log_event("info", "snowluma", "SNOWL_PREFLIGHT", preflight, None);
+            }
             state.log_event("info", "snowluma", "SNOWL_START", &res.message, None);
             (StatusCode::OK, Json(json!(res)))
         }

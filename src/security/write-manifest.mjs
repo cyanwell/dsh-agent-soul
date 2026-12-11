@@ -441,6 +441,12 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     why: '彻底删除活跃或已归档的会话目录（不可恢复）',
   },
   {
+    method: 'PATCH',
+    route: 'PATCH /api/sessions/:id',
+    pattern: /^\/api\/sessions\/[^/]+$/,
+    why: '更新会话标题、置顶或归档状态（写 meta.json 与 _sessions.overlay.json）',
+  },
+  {
     method: 'POST',
     route: 'POST /api/artifacts/:id/review',
     pattern: /^\/api\/artifacts\/[^/]+\/review$/,

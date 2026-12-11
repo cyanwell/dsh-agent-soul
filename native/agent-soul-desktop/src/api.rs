@@ -337,6 +337,10 @@ pub enum ApiExtEvent {
         session_id: String,
         result: Result<Value, String>,
     },
+    SessionUpdated {
+        session_id: String,
+        result: Result<Value, String>,
+    },
     ProbeModels(Result<Value, String>),
     CustomProviderSaved(Result<Value, String>),
     ProviderModelsSaved(Result<Value, String>),
@@ -1764,6 +1768,40 @@ impl ApiHub {
                 &tx_ext,
                 &repaint,
                 ApiExtEvent::SessionDeleted {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 更新会话元信息（`PATCH /api/sessions/<id>`：支持重命名、置顶/取消置顶）。
+    pub fn patch_session(&self, session_id: String, title: Option<String>, pinned: Option<bool>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}", encode_segment(&session_id));
+            let mut obj = serde_json::Map::new();
+            if let Some(t) = title {
+                obj.insert("title".into(), json!(t));
+            }
+            if let Some(p) = pinned {
+                obj.insert("pinned".into(), json!(p));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::PATCH,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionUpdated {
                     session_id,
                     result: res,
                 },

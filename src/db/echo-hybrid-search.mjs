@@ -11,6 +11,7 @@
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { searchWindowVectors } from './echo-window-search.mjs';
+import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
 import {
   allowed,
@@ -63,7 +64,10 @@ const API_PATH_RE = /\/api\/[A-Za-z0-9/_-]+/g;
 const PTR_RE = /(?:log|v4log|idx|墨):[^\s,，。；;!?！？()（）]+/g;
 const KEBAB_TECH_RE = /\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+){2,}\b/g;
 const HEADER_KEBAB_RE = /\b[A-Z][a-z0-9]+-[A-Z][A-Za-z0-9]+\b/g;
+const CLI_FLAG_RE = /(?:^|[\s(「"'`])(--[a-zA-Z][a-zA-Z0-9-]{1,})\b/g;
 const HEX_CODE_RE = /\b0x[0-9a-fA-F]{2,}\b/g;
+const QUOTED_ENTITY_RE = /[“"「『]([^”"」』]{2,24})[”"」』]/g;
+const SUPERSEDE_NEG_VOICE_RE = /(?:废止|废弃|淘汰|停用原|替代原|不再使用|不要|禁止|严禁|不允许|绝不|不得|切勿)/;
 
 // 通用低区分度开发泛词（用于防止“日志报错了怎么处理”类泛化负样本靠泛词凑高词面覆盖）
 const GENERIC_ZH_BIGRAMS = new Set([
@@ -74,8 +78,9 @@ const GENERIC_ZH_BIGRAMS = new Set([
 ]);
 
 const ZH_NEGATION_TERMS = Object.freeze([
-  '不要', '禁止', '不能', '不是', '避免', '严禁', '切忌', '绝不', '不得',
-  '别用', '别再', '禁用', '不可', '无需', '不许', '不要用', '不再使用',
+  '不要', '禁止', '不能', '不是', '避免', '严禁', '切忌', '切勿', '绝不', '不得',
+  '不允许', '绝不允许', '绝对不能', '不应', '不准', '不该',
+  '别用', '别再', '别自动', '不要自动', '禁用', '不可', '无需', '不许', '不要用', '不再使用',
 ]);
 const EN_NEGATION_RE = /\b(?:never|must\s+not|do\s+not|don't|cannot|can't|avoid|forbid|forbidden|prohibit|prohibited|not\s+allowed|no\s+longer|without)\b/gi;
 
@@ -158,6 +163,11 @@ export function classifyQueryIntent(query) {
   collectRegexMatches(raw, CAMEL_ID_RE, symbolSet);
   collectRegexMatches(raw, KEBAB_TECH_RE, symbolSet);
   collectRegexMatches(raw, HEADER_KEBAB_RE, symbolSet);
+  CLI_FLAG_RE.lastIndex = 0;
+  let cm;
+  while ((cm = CLI_FLAG_RE.exec(raw)) !== null) {
+    if (cm[1]) symbolSet.add(String(cm[1]).trim());
+  }
   collectRegexMatches(raw, HEX_CODE_RE, symbolSet);
 
   // 去重：去掉被更长精确符号完整包裹的纯子段（例如 echo-windows.mjs 已含 echo-windows）
@@ -713,6 +723,128 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx) {
   return { items: results.slice(0, candCap), status };
 }
 
+function listWindowModelKeys(targetDb) {
+  if (!targetDb || !tableExists(targetDb, 'echo_vector_models')) return [];
+  try {
+    return targetDb
+      .prepare("SELECT model_key FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
+      .all()
+      .map((r) => String(r.model_key))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function probeWindowVectorPresence(targetDb, sourceIds, modelKey) {
+  const present = new Set();
+  if (!targetDb || !modelKey || !Array.isArray(sourceIds) || sourceIds.length === 0) return present;
+  if (!tableExists(targetDb, 'echo_word_windows')) return present;
+  try {
+    const stmt = targetDb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ? LIMIT 1');
+    for (const sid of sourceIds) {
+      if (stmt.get(sid, modelKey)) present.add(sid);
+    }
+  } catch { /* ignore */ }
+  return present;
+}
+
+function countWindowVectorsForModel(targetDb, sourceIds, modelKey) {
+  if (!targetDb || !modelKey || !Array.isArray(sourceIds) || sourceIds.length === 0) return 0;
+  if (!tableExists(targetDb, 'echo_word_windows')) return 0;
+  let total = 0;
+  try {
+    const stmt = targetDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ?');
+    for (const sid of sourceIds) {
+      const r = stmt.get(sid, modelKey);
+      total += Number(r && r.n) || 0;
+    }
+  } catch { /* ignore */ }
+  return total;
+}
+
+function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, opts) {
+  const probeDbs = [];
+  let ownedExtStore = null;
+  try {
+    if (opts.vectorDb) {
+      probeDbs.push(opts.vectorDb);
+    } else if (opts.preferMetaOnly !== true) {
+      const vecPath = resolveVectorsDbForMetaDb(metaDb);
+      if (vecPath) {
+        try {
+          ownedExtStore = openVectorsStore(vecPath, { readOnly: true });
+          if (ownedExtStore && ownedExtStore.db) probeDbs.push(ownedExtStore.db);
+        } catch { /* ignore */ }
+      }
+    }
+    probeDbs.push(metaDb);
+
+    // 1. 收集候选窗口模型（显式优先，否则收集外部向量分库 + meta.sqlite 全部 sentence-window 模型）
+    let candidateModels = [];
+    if (explicitModelKey) {
+      candidateModels = [String(explicitModelKey)];
+    } else {
+      const seenModels = new Set();
+      for (const pdb of probeDbs) {
+        for (const mk of listWindowModelKeys(pdb)) {
+          if (!seenModels.has(mk)) {
+            seenModels.add(mk);
+            candidateModels.push(mk);
+          }
+        }
+      }
+    }
+
+    if (candidateModels.length === 0) {
+      return { modelKey: null, activeSources: [], skippedEmptySources: candidateSourceIds.slice() };
+    }
+
+    // 2. 为每个候选模型做 O(log N) 点查，挑选覆盖非空窗口向量最多的 (modelKey, activeSources)
+    let chosenModel = candidateModels[0];
+    let chosenActiveSet = new Set();
+    let bestActiveCount = -1;
+    let bestRowCount = -1;
+
+    for (const mk of candidateModels) {
+      const activeSet = new Set();
+      for (const pdb of probeDbs) {
+        const hitSet = probeWindowVectorPresence(pdb, candidateSourceIds, mk);
+        for (const sid of hitSet) activeSet.add(sid);
+      }
+      if (activeSet.size === 0) continue;
+
+      if (candidateModels.length === 1) {
+        chosenModel = mk;
+        chosenActiveSet = activeSet;
+        bestActiveCount = activeSet.size;
+        break;
+      }
+
+      // 多个窗口模型共存时，比较各自在 committed 源上的活跃窗口总量，优先取最完整活跃模型
+      let rowCount = 0;
+      const activeList = Array.from(activeSet);
+      for (const pdb of probeDbs) {
+        rowCount = Math.max(rowCount, countWindowVectorsForModel(pdb, activeList, mk));
+      }
+      if (rowCount > bestRowCount || (rowCount === bestRowCount && activeSet.size > bestActiveCount)) {
+        chosenModel = mk;
+        chosenActiveSet = activeSet;
+        bestActiveCount = activeSet.size;
+        bestRowCount = rowCount;
+      }
+    }
+
+    const activeSources = candidateSourceIds.filter((sid) => chosenActiveSet.has(sid));
+    const skippedEmptySources = candidateSourceIds.filter((sid) => !chosenActiveSet.has(sid));
+    return { modelKey: chosenModel, activeSources, skippedEmptySources };
+  } finally {
+    if (ownedExtStore) {
+      try { ownedExtStore.close(); } catch {}
+    }
+  }
+}
+
 // ── 路 2：句窗语义向量检索（优雅降级，永不阻断）───────────────────────────────
 async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
   const status = { available: false, degraded: false, count: 0, reason: null, mode: null };
@@ -737,34 +869,39 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
       rawHits = Array.isArray(out) ? out : (out && Array.isArray(out.results) ? out.results : []);
       status.available = true;
     } else if (opts.queryVector || (opts.embedder && typeof opts.embedder.embedQueries === 'function')) {
-      if (!tableExists(db, 'echo_index_sources') || !tableExists(db, 'echo_vector_models')) {
+      if (!tableExists(db, 'echo_index_sources')) {
         status.degraded = true;
         status.reason = 'vector_tables_missing';
         return { items: [], status };
       }
 
-      if (!resolvedSourceId) {
-        const firstSrc = db
-          .prepare("SELECT echo_source_id FROM echo_index_sources WHERE state = 'committed' ORDER BY generation DESC, echo_source_id ASC LIMIT 1")
-          .get();
-        if (firstSrc) resolvedSourceId = String(firstSrc.echo_source_id);
-      }
-      if (!resolvedSourceId) {
+      const candidateSourceIds = resolvedSourceId
+        ? [String(resolvedSourceId)]
+        : db
+            .prepare("SELECT echo_source_id FROM echo_index_sources WHERE state = 'committed' ORDER BY generation DESC, echo_source_id ASC")
+            .all()
+            .map((r) => String(r.echo_source_id))
+            .filter(Boolean);
+
+      if (candidateSourceIds.length === 0) {
         status.degraded = true;
         status.reason = 'no_committed_source';
         return { items: [], status };
       }
 
-      let modelKey = opts.modelKey || null;
-      if (!modelKey) {
-        const modelRow = db
-          .prepare("SELECT model_key FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC LIMIT 1")
-          .get();
-        if (modelRow) modelKey = String(modelRow.model_key);
-      }
+      const plan = resolveWindowSearchPlan(db, candidateSourceIds, opts.modelKey || null, opts);
+      const modelKey = plan.modelKey;
       if (!modelKey) {
         status.degraded = true;
         status.reason = 'window_model_not_found';
+        return { items: [], status };
+      }
+
+      if (plan.activeSources.length === 0) {
+        status.degraded = true;
+        status.reason = 'ECHO_WINDOW_SOURCE_EMPTY';
+        status.coveredSources = [];
+        status.skippedEmptySources = plan.skippedEmptySources;
         return { items: [], status };
       }
 
@@ -780,15 +917,58 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx) {
       }
 
       status.mode = 'window-vectors';
-      const res = searchWindowVectors(db, qVec, {
-        modelKey,
-        echoSourceId: resolvedSourceId,
-        limit: vecLimit,
-        vectorDb: opts.vectorDb || null,
-        preferMetaOnly: opts.preferMetaOnly === true,
+      const mergedHits = [];
+      const coveredSources = [];
+      const skippedEmptySources = [...plan.skippedEmptySources];
+      let lastError = null;
+
+      for (const srcId of plan.activeSources) {
+        try {
+          const res = searchWindowVectors(db, qVec, {
+            modelKey,
+            echoSourceId: srcId,
+            limit: vecLimit,
+            vectorDb: opts.vectorDb || null,
+            preferMetaOnly: opts.preferMetaOnly === true,
+          });
+          coveredSources.push(srcId);
+          const rows = Array.isArray(res && res.results) ? res.results : [];
+          for (const hit of rows) {
+            mergedHits.push({
+              ...hit,
+              echoSourceId: hit.echoSourceId || srcId,
+            });
+          }
+        } catch (srcErr) {
+          if (srcErr && srcErr.code === 'ECHO_WINDOW_SOURCE_EMPTY') {
+            skippedEmptySources.push(srcId);
+          } else {
+            lastError = srcErr;
+          }
+        }
+      }
+
+      if (coveredSources.length === 0) {
+        status.available = false;
+        status.degraded = true;
+        status.reason = (lastError && lastError.code) || 'ECHO_WINDOW_SOURCE_EMPTY';
+        status.coveredSources = [];
+        status.skippedEmptySources = skippedEmptySources;
+        return { items: [], status };
+      }
+
+      mergedHits.sort((a, b) => {
+        const sa = Number(a.score !== undefined ? a.score : a.similarity) || 0;
+        const sb = Number(b.score !== undefined ? b.score : b.similarity) || 0;
+        if (sb !== sa) return sb - sa;
+        return String(a.ptr || '').localeCompare(String(b.ptr || ''));
       });
-      rawHits = Array.isArray(res && res.results) ? res.results : [];
+
+      rawHits = mergedHits.slice(0, vecLimit);
+      resolvedSourceId = coveredSources[0];
       status.available = true;
+      status.coveredSources = coveredSources;
+      status.skippedEmptySources = skippedEmptySources;
     } else {
       status.degraded = true;
       status.reason = 'no_vector_provider';
@@ -1019,8 +1199,8 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
 
     const combinedText = String(row.text || '') + (row.feel ? ' ' + String(row.feel) : '') + (row.ref ? ' ' + String(row.ref) : '');
     const overlap = evaluateTextOverlap(combinedText, intent, units);
-    // 门限：至少命中一个精确符号，或词面覆盖 >= 0.20（防止无关《墨》被误召回）
-    if (overlap.exactSymbolCoverage <= 0 && overlap.lexicalCoverage < 0.20) continue;
+    // 门限：至少命中一个精确符号，或词面覆盖 >= 0.20（同时屏蔽仅靠通用泛词擦边的无关《墨》误召回与误晋升）
+    if (overlap.exactSymbolCoverage <= 0 && (overlap.lexicalCoverage < 0.20 || (overlap.onlyGenericHits && overlap.weightedLexicalCoverage < 0.22))) continue;
 
     const rawScore = (overlap.exactSymbolCoverage * 4.0) + (overlap.lexicalCoverage * 2.2);
     matchedById.set(rowId, makeLedgerItem(row, overlap, rawScore, supRec, null));
@@ -1040,7 +1220,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx) {
             (tOverlap.exactSymbolCoverage * 4.0) + (tOverlap.lexicalCoverage * 2.2),
             rawScore * 1.05,
           );
-          matchedById.set(finalTargetId, makeLedgerItem(targetRow, tOverlap, boostedRaw, null, existing ? existing.promotedFromSupersede : rowId));
+          matchedById.set(finalTargetId, makeLedgerItem(targetRow, tOverlap, boostedRaw, null, (existing && existing.promotedFromSupersede) || rowId));
         }
       }
     }
@@ -1123,9 +1303,23 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
     if (!item || item.kind === 'mo_ledger') return;
     const txt = String(item.text || item.snippet || '');
     if (!txt) return;
+    const itemMs = item.t ? Date.parse(item.t) : NaN;
+    const wordHasNegVoice = SUPERSEDE_NEG_VOICE_RE.test(txt);
     const wordSet = extractDistinctiveTokens(txt);
     for (const sig of sigs) {
       if (sig.oldOnly.length === 0 || sig.shared.length === 0) continue;
+
+      // 时间守卫：明显晚于废止生效时间（> 1 天）的新记录不是旧《墨》的同期历史原文帧
+      const validUntilMs = sig.validUntil ? Date.parse(sig.validUntil) : NaN;
+      if (Number.isFinite(itemMs) && Number.isFinite(validUntilMs) && itemMs > validUntilMs + 86_400_000) {
+        continue;
+      }
+
+      // 否定/废止语态守卫：若该原文是在反对/废止旧值（而旧《墨》本身并非否定约束），绝不误判为旧结论帧
+      if (wordHasNegVoice && !SUPERSEDE_NEG_VOICE_RE.test(sig.oldText)) {
+        continue;
+      }
+
       let sharedHits = 0;
       for (const t of sig.shared) if (wordSet.has(t)) sharedHits += 1;
       const sharedRatio = sharedHits / sig.shared.length;
@@ -1173,12 +1367,33 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
 // ── 路 4：轻量 2-Hop 实体桥接展开（Entity-Bridge 2-Hop，零外部模型 <3ms）─────────
 const BRIDGE_ENTITY_RE = /\b(?:[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+|[a-z]+[A-Z][A-Za-z0-9]{2,}|[A-Z][A-Z0-9]{2,}(?:_[A-Z0-9]+)+|[A-Za-z0-9._-]+\.(?:mjs|js|ts|rs|py|json|sqlite|md))\b/g;
 
-function extractBridgeEntities(seedItems, query) {
+function extractQuotedEntities(text) {
+  const src = String(text || '');
+  const out = [];
+  QUOTED_ENTITY_RE.lastIndex = 0;
+  let m;
+  while ((m = QUOTED_ENTITY_RE.exec(src)) !== null) {
+    const val = String(m[1] || '').trim();
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out;
+}
+
+function extractBridgeEntities(seedItems, query, quotedEntities = []) {
   const qLow = String(query || '').toLowerCase();
-  const bridges = new Map();
-  for (let i = 0; i < Math.min(5, seedItems.length); i += 1) {
-    const seed = seedItems[i];
+  const ordered = seedItems.slice(0, 6).map((seed, idx) => {
     const txt = String((seed && (seed.text || seed.snippet)) || '');
+    const hasQuoted = quotedEntities.length > 0 && quotedEntities.some((qe) => txt.includes(qe));
+    const seedLex = seed?.overlap?.weightedLexicalCoverage ?? seed?.overlap?.lexicalCoverage ?? 0;
+    return { seed, txt, hasQuoted, seedRank: idx + 1, seedLex };
+  });
+  if (quotedEntities.length > 0) {
+    ordered.sort((a, b) => (a.hasQuoted === b.hasQuoted ? a.seedRank - b.seedRank : (a.hasQuoted ? -1 : 1)));
+  }
+
+  const bridges = new Map();
+  for (const item of ordered) {
+    const { seed, txt, hasQuoted, seedRank, seedLex } = item;
     if (!txt) continue;
     BRIDGE_ENTITY_RE.lastIndex = 0;
     let m;
@@ -1186,8 +1401,14 @@ function extractBridgeEntities(seedItems, query) {
       const ent = String(m[0] || '').trim();
       const low = ent.toLowerCase();
       if (ent.length < 4 || qLow.includes(low) || EN_STOP_WORDS.has(low)) continue;
-      if (!bridges.has(low)) {
-        bridges.set(low, { entity: ent, fromKey: seed.key, seedRank: i + 1, seedLex: seed.overlap?.lexicalCoverage || 0 });
+      let rec = bridges.get(low);
+      if (!rec) {
+        rec = { entity: ent, sources: [], sourceKeys: new Set() };
+        bridges.set(low, rec);
+      }
+      if (!rec.sourceKeys.has(seed.key)) {
+        rec.sourceKeys.add(seed.key);
+        rec.sources.push({ key: seed.key, seedRank, seedLex, hasQuoted });
       }
     }
   }
@@ -1212,7 +1433,18 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
   const validSeeds = seedItems.slice(0, 5).filter((s) => (s.overlap?.weightedLexicalCoverage || 0) >= 0.14);
   if (validSeeds.length === 0) return { items: [], status };
 
-  const bridges = extractBridgeEntities(validSeeds, query);
+  const quotedEntities = extractQuotedEntities(query);
+  const seedInfoByKey = new Map();
+  validSeeds.forEach((s, idx) => {
+    const txt = String(s.text || s.snippet || '');
+    seedInfoByKey.set(s.key, {
+      seedRank: idx + 1,
+      seedLex: s.overlap?.weightedLexicalCoverage ?? s.overlap?.lexicalCoverage ?? 0,
+      hasQuoted: quotedEntities.length > 0 && quotedEntities.some((qe) => txt.includes(qe)),
+    });
+  });
+
+  const bridges = extractBridgeEntities(validSeeds, query, quotedEntities);
   if (bridges.length === 0) return { items: [], status };
 
   status.available = true;
@@ -1259,14 +1491,31 @@ function searchBridgeTwoHopChannel(db, query, intent, units, seedItems, opts, vi
 
         const rawText = String(row.text || '');
         const low = rawText.toLowerCase();
-        // 只保留来自“非自身”源种子的桥接跳转，允许把已落在 1-hop 后排的真正第 2 跳规格文档精准提权
-        const hitBridges = bridges.filter((b) => b.fromKey !== key && low.includes(b.entity.toLowerCase()));
+        const rowHasQuoted = quotedEntities.length > 0 && quotedEntities.some((qe) => rawText.includes(qe));
+        const candSeed = seedInfoByKey.get(key) || null;
+
+        // Forward-Only 2-hop 守卫：只接受来自“非自身”源种子的正向桥接跳转，
+        // 严禁从高覆盖属性答案文档反向跳回引号主体起跳句或更低覆盖的 1-hop 种子。
+        const hitBridges = [];
+        for (const b of bridges) {
+          if (!low.includes(b.entity.toLowerCase())) continue;
+          const validSources = b.sources.filter((s) => {
+            if (s.key === key) return false;
+            if (quotedEntities.length > 0 && rowHasQuoted && !s.hasQuoted) return false;
+            if (candSeed && !s.hasQuoted && s.seedRank < candSeed.seedRank && s.seedLex > candSeed.seedLex + 0.10) return false;
+            return true;
+          });
+          if (validSources.length > 0) {
+            validSources.sort((a, c) => (a.hasQuoted === c.hasQuoted ? a.seedRank - c.seedRank : (a.hasQuoted ? -1 : 1)));
+            hitBridges.push({ entity: b.entity, bestSource: validSources[0] });
+          }
+        }
         if (hitBridges.length === 0) continue;
 
         seenKeys.add(key);
         const overlap = evaluateTextOverlap(rawText, intent, units);
         // 第 2 跳闭合强度：命中高排名种子的桥接实体 + 与原问句残余属性词（如阈值/心跳/周期/策略）的覆盖
-        const bestBridge = hitBridges[0];
+        const bestBridge = hitBridges[0].bestSource;
         const hopScore = (1.5 / bestBridge.seedRank) + (overlap.weightedLexicalCoverage * 3.0) + (overlap.lexicalCoverage * 1.5);
         const safeText = viewerCtx.nonOwner ? redactForViewer(rawText, viewerCtx.viewer) : rawText;
 
@@ -1396,19 +1645,37 @@ export function fuseHybridCandidates({
 
   const fused = [];
   for (const entry of map.values()) {
+    const lexCov = entry.overlap ? Number(entry.overlap.lexicalCoverage || 0) : 0;
+    const weightedLex = entry.overlap && entry.overlap.weightedLexicalCoverage !== undefined
+      ? Number(entry.overlap.weightedLexicalCoverage)
+      : lexCov;
+    const symCov = entry.overlap ? Number(entry.overlap.exactSymbolCoverage || 0) : 0;
+
     let rrf = 0;
-    if (entry.ranks.fts !== null) rrf += weights.fts / (k + entry.ranks.fts);
-    if (entry.ranks.vector !== null) rrf += weights.vector / (k + entry.ranks.vector);
+    if (entry.ranks.fts !== null) {
+      // 相关性调制 RRF：压制纯靠 FTS OR 宽召回擦边进来的极低词面重叠噪声（桥接目标保留原 FTS 权重）
+      const ftsMod = (symCov > 0 || weightedLex >= 0.22 || entry.ranks.bridge !== null)
+        ? 1.0
+        : (0.35 + 2.95 * Math.max(0, weightedLex));
+      rrf += (weights.fts * ftsMod) / (k + entry.ranks.fts);
+    }
+    if (entry.ranks.vector !== null) {
+      const vecScore = entry.vectorScore !== null && entry.vectorScore !== undefined ? Number(entry.vectorScore) : 0;
+      const vecMod = (symCov > 0 || weightedLex >= 0.18 || vecScore >= 0.50)
+        ? 1.0
+        : (0.45 + 1.10 * Math.max(0, vecScore));
+      rrf += (weights.vector * vecMod) / (k + entry.ranks.vector);
+    }
     if (entry.ranks.bridge !== null) {
-      const bBoost = entry.overlap && entry.overlap.weightedLexicalCoverage >= 0.08 ? 1.25 : 0.90;
+      const bBoost = weightedLex >= 0.08 ? 1.25 : 0.90;
       rrf += (bridgeWeight * bBoost) / (k + entry.ranks.bridge);
     }
     if (entry.ranks.ledger !== null) {
       let ledgerW = weights.ledger;
       if (entry.kind === 'mo_ledger' && !entry.superseded) {
-        const lexCov = entry.overlap ? Number(entry.overlap.lexicalCoverage || 0) : 0;
-        const symCov = entry.overlap ? Number(entry.overlap.exactSymbolCoverage || 0) : 0;
-        const matchStrength = Math.max(lexCov, symCov);
+        const matchStrength = (symCov > 0 && !entry.promotedFromSupersede)
+          ? Math.min(1, 0.55 * lexCov + 0.45 * symCov)
+          : Math.max(lexCov, symCov);
         if (matchStrength >= 0.25 || entry.promotedFromSupersede) {
           const dualSpan = (weights.fts || 0) + (weights.vector || 0);
           const normWeight = dualSpan * (ledgerNormFloor + ledgerNormSlope * Math.min(1, matchStrength));
@@ -1420,16 +1687,24 @@ export function fuseHybridCandidates({
 
     let multiplier = 1.0;
 
-    // 1. 多路共振加权
-    if (entry.channels.length >= 2) {
+    // 1. 多路共振加权（仅赋予具备实质相关性支撑的候选，避免低重叠噪声双路挂名白嫖共振）
+    const hasSubstantialRelevance = symCov > 0
+      || weightedLex >= 0.16
+      || (entry.vectorScore !== null && entry.vectorScore >= 0.52)
+      || entry.kind === 'mo_ledger'
+      || Boolean(entry.bridgedVia && entry.bridgedVia.length > 0);
+    if (entry.channels.length >= 2 && hasSubstantialRelevance) {
       multiplier *= entry.channels.length >= 3 ? 1.28 : 1.15;
     }
 
-    // 2. 精确符号加权 / 缺失衰减（根治稠密向量专有名词失明）
+    // 2. 精确符号加权 / 多符号全命中增强 / 缺失衰减（根治稠密向量专有名词失明）
     if (intent.hasExactSymbols) {
-      const symCov = entry.overlap ? entry.overlap.exactSymbolCoverage : 0;
       if (symCov > 0) {
-        multiplier *= (1 + exactSymbolBoost * symCov);
+        let symMult = 1 + exactSymbolBoost * symCov;
+        if ((intent.exactSymbols || []).length >= 2) {
+          symMult *= symCov >= 0.99 ? 1.30 : 0.82;
+        }
+        multiplier *= symMult;
       } else if (!entry.promotedFromSupersede) {
         multiplier *= 0.60;
       }
@@ -1446,21 +1721,21 @@ export function fuseHybridCandidates({
       }
     }
 
-    // 4. 权威度加权、跨表级联废止压制与最新时态相对时效偏置
+    // 4. 权威度加权、跨表级联废止压制与最新时态相对时效偏置（受相关性门控约束，防无关文档借"最新调整"抢跑）
     if (entry.superseded) {
       multiplier *= supersededPenalty;
     } else if (entry.kind === 'mo_ledger') {
       const temporalBoost = (intent.hasTemporal && intent.temporalBias !== 'past') ? 1.40 : 1.22;
       const supersedeBoost = entry.promotedFromSupersede ? 1.35 : 1.0;
       multiplier *= temporalBoost * supersedeBoost;
-    } else if (intent.hasTemporal && intent.temporalBias === 'latest') {
+    } else if (intent.hasTemporal && intent.temporalBias === 'latest' && (weightedLex >= 0.16 || symCov > 0)) {
       const ms = entry.t ? Date.parse(entry.t) : NaN;
       if (tsSpan > 0 && Number.isFinite(ms)) {
         const recency = (ms - minTs) / tsSpan; // 0 (oldest) .. 1 (newest)
         multiplier *= (0.88 + 0.26 * recency);
       }
       const txt = String(entry.text || entry.snippet || '');
-      if (/(?:最新调整|现行|已改为|已改|替代原|不再使用|废弃原|升级为|更新为)/.test(txt)) {
+      if (/(?:最新调整|最新升级|现行|已改为|已改|替代原|不再使用|废弃原|废弃|升级为|更新为)/.test(txt)) {
         multiplier *= 1.16;
       }
     }
@@ -1551,7 +1826,12 @@ export function evaluateCragGate({
   const multiChannelHits = Array.isArray(top1.channels) ? top1.channels.length : 1;
   const top1Superseded = Boolean(top1.superseded);
   const top1BridgeHit = Boolean(top1.bridgedVia && top1.bridgedVia.length > 0);
-  const top1PromotedLedger = Boolean(top1.kind === 'mo_ledger' && !top1.superseded && (top1.promotedFromSupersede || lexicalCoverage >= 0.22 || exactSymbolCoverage >= 0.5));
+  const top1PromotedLedger = Boolean(
+    top1.kind === 'mo_ledger'
+    && !top1.superseded
+    && !onlyGenericHits
+    && (top1.promotedFromSupersede || lexicalCoverage >= 0.22 || exactSymbolCoverage >= 0.5),
+  );
 
   // 综合信心分 [0, 1]（使用去泛词加权覆盖率防止泛化问句靠通用词虚高）
   const lexPart = weightedLexicalCoverage;
@@ -1597,12 +1877,26 @@ export function evaluateCragGate({
     top1BridgeHit,
   };
 
-  // 1. 判定 abstain（宁缺毋滥，阻断低重叠/全泛词噪音强推）
+  // 1. 判定 abstain（宁缺毋滥，阻断低重叠/全泛词噪音强推；同时检查 Top-3 防止单条噪声占住 Top-1 导致误弃权）
+  const hasStrongTop3Support = candidates.slice(1, 3).some((c) => {
+    if (!c || c.superseded) return false;
+    const cLex = c.overlap && c.overlap.weightedLexicalCoverage !== undefined
+      ? Number(c.overlap.weightedLexicalCoverage)
+      : Number(c.overlap?.lexicalCoverage || 0);
+    const cSym = Number(c.overlap?.exactSymbolCoverage || 0);
+    if (c.overlap && c.overlap.onlyGenericHits) return false;
+    if (c.kind === 'mo_ledger' && (c.promotedFromSupersede || cLex >= 0.26 || cSym >= 0.5)) return true;
+    if (intent.hasExactSymbols && cSym >= 0.5 && cLex >= 0.25) return true;
+    return false;
+  });
+
   const noLexical = weightedLexicalCoverage < th.minLexicalForKeep && !top1PromotedLedger && !top1BridgeHit;
-  const noStrongVector = vectorCosine === null || vectorCosine < th.abstainVectorMin;
+  const zeroLexical = lexicalCoverage === 0 && exactSymbolCoverage === 0 && !top1PromotedLedger && !top1BridgeHit;
+  const effectiveVecMin = zeroLexical ? Math.max(th.abstainVectorMin, 0.62) : th.abstainVectorMin;
+  const noStrongVector = vectorCosine === null || vectorCosine < effectiveVecMin;
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
-  if (noLexical && noStrongVector && noStrongRerank) {
+  if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support) {
     return {
       verdict: 'abstain',
       confidence,
@@ -1614,14 +1908,14 @@ export function evaluateCragGate({
     };
   }
 
-  // 全泛词问句护栏（如“日志报错了怎么处理”“配置修改后界面加载慢怎么办”）：仅单路泛词凑分且零专有实词命中 → 果断弃权
+  // 全泛词问句护栏（如“日志报错了怎么处理”“配置修改后界面加载慢怎么办”）：零专有实体且无高语义/精排支撑 → 果断弃权
   if (
     onlyGenericHits
     && !top1PromotedLedger
     && !top1BridgeHit
+    && !hasStrongTop3Support
     && (vectorCosine === null || vectorCosine < th.highVectorMin)
     && (rerankScore === null || rerankScore < th.highRerankMin)
-    && (multiChannelHits <= 1 || margin < 0.08)
   ) {
     return {
       verdict: 'abstain',
@@ -1639,6 +1933,7 @@ export function evaluateCragGate({
     && exactSymbolCoverage === 0
     && !top1PromotedLedger
     && !top1BridgeHit
+    && !hasStrongTop3Support
     && weightedLexicalCoverage < 0.30
     && (vectorCosine === null || vectorCosine < th.highVectorMin)
     && (rerankScore === null || rerankScore < th.highRerankMin)
@@ -1654,7 +1949,7 @@ export function evaluateCragGate({
     };
   }
 
-  if (confidence < th.abstainConfidence) {
+  if (confidence < th.abstainConfidence && !hasStrongTop3Support) {
     return {
       verdict: 'abstain',
       confidence,

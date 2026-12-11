@@ -258,6 +258,7 @@ pub enum SessionSortMode {
     V4Only,
 }
 
+#[allow(dead_code)]
 impl SessionSortMode {
     pub const ALL: [Self; 3] = [Self::ByTime, Self::ByTitle, Self::V4Only];
 
@@ -653,8 +654,12 @@ pub struct ChatPanelState {
     pub step_budget: StepBudget,
     pub step_limit_banner: Option<StepLimitBanner>,
     pub auto_scroll_bottom: bool,
-    /// 智能滚动贴底：用户往上翻超过 48px 时为 `true`，暂停自动强抢滚动条
+    /// 智能滚动贴底：用户主动向上滚动离底超过容差时为 `true`，暂停自动强抢滚动条
     pub user_scrolled_up: bool,
+    /// 智能滚动帧间追踪：区分「用户向上滚」与「流式输出导致内容增高」
+    pub last_scroll_offset_y: f32,
+    pub last_scroll_content_h: f32,
+    pub scroll_lock_grace_frames: u8,
     /// 多会话 SSE 严格隔离容器（彻底防窜流 + 左栏后台脉冲灯）
     pub session_streams: HashMap<String, SessionStreamState>,
 
@@ -793,6 +798,9 @@ impl Default for ChatPanelState {
             step_limit_banner: None,
             auto_scroll_bottom: false,
             user_scrolled_up: false,
+            last_scroll_offset_y: 0.0,
+            last_scroll_content_h: 0.0,
+            scroll_lock_grace_frames: 0,
             session_streams: HashMap::new(),
             left_rail_open: true,
             left_rail_width: 222.0,
@@ -1076,6 +1084,8 @@ impl ChatPanelState {
         self.frames_tail_limit = 300;
         self.frames_truncated = false;
         self.user_scrolled_up = false;
+        self.auto_scroll_bottom = true;
+        self.scroll_lock_grace_frames = 3;
         self.context_vitals = None;
         self.last_cache_telemetry = None;
         self.engine_snapshot = None;
@@ -1133,6 +1143,8 @@ impl ChatPanelState {
         self.frames_tail_limit = 300;
         self.frames_truncated = false;
         self.user_scrolled_up = false;
+        self.auto_scroll_bottom = true;
+        self.scroll_lock_grace_frames = 3;
         self.context_vitals = None;
         self.last_cache_telemetry = None;
         self.engine_snapshot = None;
@@ -1539,6 +1551,12 @@ impl ChatPanelState {
                     Ok(list) => {
                         self.sessions = list.sessions.clone();
                         self.sessions_error = list.error.clone();
+                        self.left_rail_ui.pinned_ids = self
+                            .sessions
+                            .iter()
+                            .filter(|s| s.pinned)
+                            .map(|s| s.id.clone())
+                            .collect();
                         if let Some(sel) = self.selected_session_id.clone() {
                             if let Some(meta) = self.sessions.iter().find(|s| s.id == sel) {
                                 self.selected_session_title =
@@ -1650,6 +1668,54 @@ impl ChatPanelState {
                 Err(e) => Some((format!("删除失败: {e}"), false)),
             },
 
+            ApiExtEvent::SessionUpdated { session_id, result } => match result {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    if let Some(sess_obj) = v.get("session") {
+                        let new_title = sess_obj
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let new_pinned = sess_obj.get("pinned").and_then(Value::as_bool);
+                        if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == *session_id) {
+                            if let Some(t) = new_title.clone() {
+                                meta.title = Some(t);
+                                meta.auto_titled = false;
+                                meta.title_locked = true;
+                            }
+                            if let Some(p) = new_pinned {
+                                meta.pinned = p;
+                            }
+                        }
+                        if let Some(t) = new_title {
+                            self.left_rail_ui.custom_titles.remove(session_id);
+                            if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                                self.selected_session_title = Some(t);
+                            }
+                        }
+                        if let Some(p) = new_pinned {
+                            if p {
+                                self.left_rail_ui.pinned_ids.insert(session_id.clone());
+                            } else {
+                                self.left_rail_ui.pinned_ids.remove(session_id);
+                            }
+                        }
+                    }
+                    Some(("会话已更新".to_string(), true))
+                }
+                Ok(v) => {
+                    let err = v
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("服务端未确认更新");
+                    Some((format!("更新失败: {err}"), false))
+                }
+                Err(e) => Some((format!("更新失败: {e}"), false)),
+            },
+
             ApiExtEvent::SessionCreated(res) => {
                 self.create_session_busy = false;
                 match res {
@@ -1679,13 +1745,16 @@ impl ChatPanelState {
                                     0,
                                     SessionMeta {
                                         id: sid.clone(),
-                                        title: Some("新会话".to_string()),
+                                        title: hdr.title.clone().or_else(|| Some("新对话".to_string())),
                                         cwd: hdr.cwd.clone(),
                                         persona: hdr.persona.clone(),
                                         created_at: hdr.t.clone(),
                                         mtime: None,
                                         bytes: Some(0),
                                         frames: Some(0),
+                                        source: Some("native".to_string()),
+                                        is_native: Some(true),
+                                        ..Default::default()
                                     },
                                 );
                             }
@@ -1725,12 +1794,28 @@ impl ChatPanelState {
                         }
                         self.frames_error = None;
                         self.frames_truncated = resp.truncated.unwrap_or(false);
+                        if let Some(hdr_title) = resp
+                            .header
+                            .as_ref()
+                            .and_then(|h| h.title.as_deref())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty() && !left_rail::is_placeholder_title(t, session_id))
+                        {
+                            if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == *session_id)
+                            {
+                                meta.title = Some(hdr_title.to_string());
+                            }
+                            if !self.left_rail_ui.custom_titles.contains_key(session_id) {
+                                self.selected_session_title = Some(hdr_title.to_string());
+                            }
+                        }
                         if !self.streaming {
                             let (entries, traces) = build_entries_from_frames(&resp.frames);
                             self.messages = entries;
                             self.tool_trace = traces;
                             if !self.user_scrolled_up {
                                 self.auto_scroll_bottom = true;
+                                self.scroll_lock_grace_frames = 3;
                             }
                         }
                         self.pending_vitals_refresh = true;
@@ -2154,6 +2239,36 @@ impl ChatPanelState {
         target_sid: Option<&str>,
         sev: &TurnStreamEvent,
     ) -> Option<(String, bool)> {
+        if let TurnStreamEvent::SessionTitle {
+            session_id,
+            title,
+            auto_titled,
+        } = sev
+        {
+            let sid = session_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(target_sid)
+                .or(self.selected_session_id.as_deref());
+            if let Some(sid) = sid {
+                let clean = title.trim().to_string();
+                if !clean.is_empty() {
+                    if let Some(meta) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        if !meta.title_locked {
+                            meta.title = Some(clean.clone());
+                            meta.auto_titled = *auto_titled;
+                        }
+                    }
+                    if self.selected_session_id.as_deref() == Some(sid)
+                        && !self.left_rail_ui.custom_titles.contains_key(sid)
+                    {
+                        self.selected_session_title = Some(clean);
+                    }
+                }
+            }
+            return None;
+        }
+
         let is_background = match (target_sid, self.selected_session_id.as_deref()) {
             (Some(ev_sid), Some(cur_sid)) if !ev_sid.is_empty() && ev_sid != cur_sid => true,
             _ => false,
@@ -2942,6 +3057,8 @@ impl ChatPanelState {
                 }
                 None
             }
+
+            TurnStreamEvent::SessionTitle { .. } => None,
         }
     }
 
@@ -3735,6 +3852,23 @@ pub fn render_chat_panel_with_companion(
                     api.fetch_sessions();
                 }
             }
+            LeftRailAction::RenameSession { id, title } => {
+                if let Some(meta) = state.sessions.iter_mut().find(|s| s.id == id) {
+                    meta.title = Some(title.clone());
+                    meta.title_locked = true;
+                    meta.auto_titled = false;
+                }
+                if state.selected_session_id.as_deref() == Some(id.as_str()) {
+                    state.selected_session_title = Some(title.clone());
+                }
+                api.patch_session(id, Some(title), None);
+            }
+            LeftRailAction::TogglePinSession { id, pinned } => {
+                if let Some(meta) = state.sessions.iter_mut().find(|s| s.id == id) {
+                    meta.pinned = pinned;
+                }
+                api.patch_session(id, None, Some(pinned));
+            }
             LeftRailAction::SessionRowCmd { id, action } => match action {
                 SessionRowAction::Archive => api.archive_session(id),
                 SessionRowAction::Restore => api.restore_session(id),
@@ -4146,36 +4280,98 @@ fn render_center_column(
             });
         });
 
-    // 智能滚底容差检测（<= 48px 视为停留在底部，向上翻超过 48px 暂停自动滚底并浮现玻璃「回到底部」胶囊）
+    // 智能粘底检测（Sticky Auto-Scroll）：
+    // - 用户主动向上滚动（滚轮上滑或拖动滚动条使 offset 减小）立即解除粘底，绝不跟用户抢滚动条；
+    // - 流式输出导致 content_size 瞬时增高、或刚切换会话/点击回到底部的宽限帧内，不误判脱底；
+    // - 用户滚回底部 36px 容差内时自动恢复粘底。
     let max_scroll_y = (scroll_out.content_size.y - scroll_out.inner_rect.height()).max(0.0);
-    let dist_from_bottom = (max_scroll_y - scroll_out.state.offset.y).max(0.0);
-    if max_scroll_y > 24.0 {
-        state.user_scrolled_up = dist_from_bottom > 48.0;
-    } else {
-        state.user_scrolled_up = false;
-    }
+    let cur_offset_y = scroll_out.state.offset.y;
+    let dist_from_bottom = (max_scroll_y - cur_offset_y).max(0.0);
+    let content_grew = (scroll_out.content_size.y - state.last_scroll_content_h) > 6.0;
+    let user_wheel_up = ui.ctx().input(|i| {
+        let hovered_scroll = i
+            .pointer
+            .hover_pos()
+            .is_some_and(|p| scroll_out.inner_rect.contains(p));
+        hovered_scroll && i.raw_scroll_delta.y > 0.5
+    });
+    let offset_moved_up = cur_offset_y < state.last_scroll_offset_y - 2.0;
 
-    if state.user_scrolled_up {
+    if max_scroll_y <= 24.0 {
+        state.user_scrolled_up = false;
+        state.scroll_lock_grace_frames = 0;
+    } else if user_wheel_up || (offset_moved_up && dist_from_bottom > 28.0) {
+        state.user_scrolled_up = true;
+        state.auto_scroll_bottom = false;
+        state.scroll_lock_grace_frames = 0;
+    } else if state.scroll_lock_grace_frames > 0 {
+        state.scroll_lock_grace_frames = state.scroll_lock_grace_frames.saturating_sub(1);
+        state.user_scrolled_up = false;
+        if dist_from_bottom > 4.0 {
+            state.auto_scroll_bottom = true;
+        }
+    } else if dist_from_bottom <= 36.0 {
+        state.user_scrolled_up = false;
+    } else if !content_grew && !state.auto_scroll_bottom && dist_from_bottom > 48.0 {
+        state.user_scrolled_up = true;
+    }
+    state.last_scroll_offset_y = cur_offset_y;
+    state.last_scroll_content_h = scroll_out.content_size.y;
+
+    if state.user_scrolled_up && max_scroll_y > 24.0 {
+        let pill_w = 102.0_f32;
         let btn_pos = pos2(
-            scroll_out.inner_rect.right() - 106.0,
+            (scroll_out.inner_rect.center().x - pill_w * 0.5).max(scroll_out.inner_rect.left() + 8.0),
             scroll_out.inner_rect.bottom() - 36.0,
         );
         egui::Area::new(Id::new("workspace_scroll_to_bottom_pill"))
             .order(Order::Foreground)
             .fixed_pos(btn_pos)
             .show(ui.ctx(), |ui| {
-                if action_pill_button(
-                    ui,
-                    Some(IconKind::ChevronRight),
-                    "回到底部",
-                    tp.accent_primary,
-                    true,
-                    elapsed,
-                )
-                .clicked()
-                {
+                let (b_rect, b_resp) = ui.allocate_exact_size(vec2(pill_w, 28.0), Sense::click());
+                if b_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if ui.is_rect_visible(b_rect) {
+                    let fill = if b_resp.hovered() {
+                        palette::mix_color(tp.bg_glass_strong, tp.accent_primary, 0.22, 245)
+                    } else {
+                        palette::with_alpha(tp.bg_glass_strong, 238)
+                    };
+                    ui.painter().rect_filled(b_rect, CornerRadius::same(14), fill);
+                    ui.painter().rect_stroke(
+                        b_rect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0_f32, palette::with_alpha(tp.accent_primary, 170)),
+                        StrokeKind::Inside,
+                    );
+                    // 纯矢量向下箭头（零豆腐块）
+                    let ax = b_rect.left() + 18.0;
+                    let ay = b_rect.center().y;
+                    ui.painter().line_segment(
+                        [pos2(ax, ay - 4.5), pos2(ax, ay + 3.5)],
+                        Stroke::new(1.4_f32, tp.accent_primary),
+                    );
+                    ui.painter().add(Shape::line(
+                        vec![
+                            pos2(ax - 3.2, ay + 0.8),
+                            pos2(ax, ay + 4.2),
+                            pos2(ax + 3.2, ay + 0.8),
+                        ],
+                        Stroke::new(1.4_f32, tp.accent_primary),
+                    ));
+                    ui.painter().text(
+                        pos2(b_rect.left() + 30.0, ay),
+                        Align2::LEFT_CENTER,
+                        "回到底部",
+                        FontId::proportional(type_scale::CAPTION),
+                        tp.text_primary,
+                    );
+                }
+                if b_resp.clicked() {
                     state.user_scrolled_up = false;
                     state.auto_scroll_bottom = true;
+                    state.scroll_lock_grace_frames = 3;
                 }
             });
     }

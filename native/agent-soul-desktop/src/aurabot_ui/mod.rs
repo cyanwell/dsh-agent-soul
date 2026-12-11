@@ -16,10 +16,11 @@ pub mod wizard;
 pub use state::{
     resolve_aurabot_channel_status, AurabotContextInfo, AurabotGroup, AurabotLogEntry,
     AurabotModuleView, AurabotPersonaView, AurabotPublicConfigView, AurabotRustStatus,
-    AurabotSection, AurabotSimulateRequest, AurabotSimulateResult, AurabotStickerView,
-    AurabotStudioAction, AurabotStudioState, AurabotUsageSummaryView, AurabotUsageView,
-    TitleFilterStatsView,
+    AurabotSection, AurabotSimulateResult, AurabotStickerView, AurabotStudioAction,
+    AurabotStudioState, AurabotUsageSummaryView, AurabotUsageView, TitleFilterStatsView,
 };
+#[cfg(test)]
+pub use state::AurabotSimulateRequest;
 
 use crate::aurabot_ui::overview::{semantic_chip, studio_card};
 use crate::theme::{active_palette, contrast_on, palette, scaled_px, type_scale, ThemePalette};
@@ -336,32 +337,47 @@ fn render_hero_bar(
 
             ui.separator();
 
-            // 总开关、试运行与调试模式开关（走乐观写锁 + 双引擎热落盘，杜绝旧轮询弹回）
+            // 总开关、试运行与调试模式开关（P4 水合门禁 + 乐观写锁 + 增量热落盘）
             let mut enabled = state.draft_config.enabled;
             if toggle_pill_switch(ui, &mut enabled, "总开关", tp.semantic_ok).changed() {
-                state.draft_config.enabled = enabled;
-                state.status.enabled = enabled;
-                action = Some(AurabotStudioAction::ToggleEnabled(enabled));
+                if !state.config_hydrated {
+                    state.set_notice("配置尚未完成首次加载，请等待刷新后再切换开关", true);
+                    action = Some(AurabotStudioAction::RefreshAll);
+                } else {
+                    state.draft_config.enabled = enabled;
+                    state.status.enabled = enabled;
+                    action = Some(AurabotStudioAction::ToggleEnabled(enabled));
+                }
             }
 
             let mut dry_run = state.draft_config.dry_run;
             if toggle_pill_switch(ui, &mut dry_run, "试运行", tp.semantic_warn).changed() {
-                state.draft_config.dry_run = dry_run;
-                state.status.dry_run = dry_run;
-                if dry_run {
-                    state.draft_config.debug = false;
+                if !state.config_hydrated {
+                    state.set_notice("配置尚未完成首次加载，请等待刷新后再切换开关", true);
+                    action = Some(AurabotStudioAction::RefreshAll);
+                } else {
+                    state.draft_config.dry_run = dry_run;
+                    state.status.dry_run = dry_run;
+                    if dry_run {
+                        state.draft_config.debug = false;
+                    }
+                    action = Some(AurabotStudioAction::ToggleDryRun(dry_run));
                 }
-                action = Some(AurabotStudioAction::ToggleDryRun(dry_run));
             }
 
             let mut debug_mode = state.draft_config.debug;
             if toggle_pill_switch(ui, &mut debug_mode, "调试模式", tp.accent_secondary).changed() {
-                state.draft_config.debug = debug_mode;
-                if debug_mode {
-                    state.draft_config.dry_run = false;
-                    state.status.dry_run = false;
+                if !state.config_hydrated {
+                    state.set_notice("配置尚未完成首次加载，请等待刷新后再切换开关", true);
+                    action = Some(AurabotStudioAction::RefreshAll);
+                } else {
+                    state.draft_config.debug = debug_mode;
+                    if debug_mode {
+                        state.draft_config.dry_run = false;
+                        state.status.dry_run = false;
+                    }
+                    action = Some(AurabotStudioAction::ToggleDebug(debug_mode));
                 }
-                action = Some(AurabotStudioAction::ToggleDebug(debug_mode));
             }
 
             if action_pill_button(
@@ -916,8 +932,20 @@ fn render_dirty_action_bar(
                 )
                 .clicked()
                 {
-                    let patch = state.draft_config.to_panel_patch_json();
-                    action = Some(AurabotStudioAction::SaveConfig(patch));
+                    match state.build_guarded_save_patch() {
+                        Ok(patch) => {
+                            if patch.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                                state.dirty = false;
+                                state.set_notice("未检测到实际配置变更，无需写入磁盘", false);
+                            } else {
+                                action = Some(AurabotStudioAction::SaveConfig(patch));
+                            }
+                        }
+                        Err(msg) => {
+                            state.set_notice(msg, true);
+                            action = Some(AurabotStudioAction::RefreshAll);
+                        }
+                    }
                 }
             });
         });
@@ -1098,30 +1126,62 @@ mod tests {
         let ok = AurabotPublicConfigView::validate_qq_identity(" 100001 ", " 200002 ").unwrap();
         assert_eq!(ok, ("100001".to_string(), "200002".to_string()));
 
-        // 2. 快捷身份保存与全量保存 JSON 字段严格双兼容 Rust (botQq/ownerQq) 与 Node (botQQ/ownerQQ)
+        // 2. 快捷身份保存与全量视图均严格使用规范单键 botQq/ownerQq（不再双写旧大小写键）
         let mut cfg = AurabotPublicConfigView::default();
         cfg.bot_qq = " 100001 ".to_string();
         cfg.owner_qq = " 200002 ".to_string();
-        cfg.owner_name = "阿曦".to_string();
+        cfg.owner_name = "示例主人".to_string();
         cfg.gateway = "snowluma".to_string();
         cfg.snowluma.dir = r"C:\Aurabot\snowluma".to_string();
 
         let id_patch = cfg.to_identity_patch_json();
         assert_eq!(id_patch["botQq"], "100001");
-        assert_eq!(id_patch["botQQ"], "100001");
+        assert!(id_patch.get("botQQ").is_none());
         assert_eq!(id_patch["ownerQq"], "200002");
-        assert_eq!(id_patch["ownerQQ"], "200002");
-        assert_eq!(id_patch["ownerName"], "阿曦");
+        assert!(id_patch.get("ownerQQ").is_none());
+        assert_eq!(id_patch["ownerName"], "示例主人");
         assert_eq!(id_patch["setupDone"], true);
 
         let full_patch = cfg.to_panel_patch_json();
         assert_eq!(full_patch["botQq"], "100001");
+        assert!(full_patch.get("botQQ").is_none());
         assert_eq!(full_patch["ownerQq"], "200002");
+        assert!(full_patch.get("ownerQQ").is_none());
         assert_eq!(full_patch["setupDone"], true);
         assert_eq!(full_patch["snowluma"]["dir"], r"C:\Aurabot\snowluma");
         // 零明文密钥字段
         assert!(full_patch["onebot"].get("accessToken").is_none());
         assert!(full_patch["snowluma"].get("webuiPassword").is_none());
+
+        // 2b. P4 水合门禁 + 最小 diff 补丁验证
+        let mut st_guard = AurabotStudioState::default();
+        assert!(!st_guard.config_hydrated);
+        assert!(
+            st_guard.build_guarded_save_patch().is_err(),
+            "未水合前必须拦截整份保存以防覆盖磁盘配置"
+        );
+        st_guard.apply_remote_config(cfg.clone());
+        assert!(st_guard.config_hydrated);
+        // 仅改 ownerName：diff 中不得出现 snowluma / bili / visionModel 等无关字段
+        st_guard.draft_config.owner_name = "新昵称".to_string();
+        let diff = st_guard.build_guarded_save_patch().expect("hydrated diff");
+        let diff_obj = diff.as_object().expect("diff object");
+        assert_eq!(diff_obj.len(), 1);
+        assert_eq!(diff_obj.get("ownerName").and_then(|v| v.as_str()), Some("新昵称"));
+        assert!(diff_obj.get("snowluma").is_none());
+        assert!(diff_obj.get("bili").is_none());
+        assert!(diff_obj.get("visionModel").is_none());
+
+        // 2c. P3 AurabotPersonaView 兼容 body 与 content/prompt 反序列化
+        let p_from_content: AurabotPersonaView = serde_json::from_value(serde_json::json!({
+            "id": "demo-card",
+            "name": "示例人格",
+            "tags": ["测试"],
+            "content": "来自旧 content 字段的正文",
+            "chars": 13
+        }))
+        .expect("persona alias");
+        assert_eq!(p_from_content.body, "来自旧 content 字段的正文");
 
         // 3. 自动读取已连接机器人 QQ 与群防刷屏预设
         let mut st = AurabotStudioState::default();

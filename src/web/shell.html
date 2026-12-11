@@ -119,30 +119,71 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 8px;
+    overflow-x: hidden;
+    padding: 6px 8px 12px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
+    overscroll-behavior: contain;
+  }
+  .sess-group-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .04em;
+    color: var(--text-muted, #8693ad);
+    padding: 6px 8px 3px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
   }
   .sess-item {
-    padding: 9px 11px;
-    border-radius: var(--radius-md, 11px);
+    position: relative;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm, 9px);
     border: 1px solid transparent;
     cursor: pointer;
-    transition: background .16s ease, border-color .16s ease, transform .16s ease;
+    transition: background .14s ease, border-color .14s ease;
     display: flex;
-    flex-direction: column;
-    gap: 3px;
+    align-items: center;
+    gap: 7px;
+    min-height: 32px;
+    min-width: 0;
   }
   .sess-item:hover {
-    background: rgba(168, 198, 255, 0.06);
+    background: rgba(168, 198, 255, 0.07);
     border-color: var(--border-subtle, rgba(168, 198, 255, 0.14));
   }
   .sess-item.active {
-    background: linear-gradient(135deg, rgba(138, 196, 255, 0.15), rgba(167, 139, 250, 0.11));
+    background: linear-gradient(135deg, rgba(138, 196, 255, 0.16), rgba(167, 139, 250, 0.11));
     border-color: var(--border-glow, rgba(138, 196, 255, 0.36));
   }
+  .sess-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex: none;
+    background: transparent;
+  }
+  .sess-dot.active { background: var(--accent-ice, #8ac4ff); }
+  .sess-dot.pinned { background: var(--accent-violet, #a78bfa); }
+  .sess-dot.running {
+    background: var(--status-ok, #34d399);
+    box-shadow: 0 0 8px var(--status-ok, #34d399);
+  }
+  .sess-src-tag {
+    flex: none;
+    font-size: 11px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.2));
+    color: var(--text-muted, #8693ad);
+    background: rgba(168, 198, 255, 0.06);
+    font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  }
   .sess-name {
+    flex: 1;
+    min-width: 0;
     font-size: 12.5px;
     color: var(--text-primary, #eef3ff);
     font-weight: 500;
@@ -150,15 +191,154 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .sess-sub {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
+  .sess-item:not(.active) .sess-name {
+    color: var(--text-secondary, #c6d2e8);
+    font-weight: 450;
+  }
+  .sess-time {
+    flex: none;
     font-size: 11px;
     color: var(--text-muted, #8693ad);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-variant-numeric: tabular-nums;
+  }
+  .sess-ops {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+  }
+  .sess-item:hover .sess-time,
+  .sess-item:focus-within .sess-time {
+    display: none;
+  }
+  .sess-item:hover .sess-ops,
+  .sess-item:focus-within .sess-ops {
+    display: inline-flex;
+  }
+  .sess-op-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted, #8693ad);
+    font-size: 12px;
+    line-height: 1;
+    padding: 3px 4px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background .12s ease, color .12s ease;
+  }
+  .sess-op-btn:hover {
+    background: rgba(168, 198, 255, 0.14);
+    color: var(--text-primary, #eef3ff);
+  }
+  .sess-op-btn.danger:hover {
+    color: var(--status-bad, #f87171);
+    background: rgba(248, 113, 113, 0.14);
+  }
+  .sess-rename-wrap {
+    padding: 4px 6px;
+  }
+  .sess-rename-input {
+    width: 100%;
+    font-size: 12.5px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.52));
+    background: var(--bg-input, rgba(12, 16, 28, 0.72));
+    color: var(--text-primary, #eef3ff);
+    outline: none;
+  }
+  .sess-more-btn {
+    margin: 4px 2px 2px;
+    padding: 6px 10px;
+    width: calc(100% - 4px);
+    border-radius: var(--radius-sm, 8px);
+    border: 1px dashed var(--border-subtle, rgba(168, 198, 255, 0.18));
+    background: transparent;
+    color: var(--text-secondary, #b2bfd6);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: center;
+    transition: background .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .sess-more-btn:hover {
+    background: rgba(168, 198, 255, 0.08);
+    color: var(--text-primary, #eef3ff);
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.36));
+  }
+  .ext-drawer-sep {
+    height: 1px;
+    margin: 10px 4px 8px;
+    background: var(--border-subtle, rgba(168, 198, 255, 0.12));
+  }
+  .ext-drawer-toggle {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm, 9px);
+    border: 1px solid var(--border-subtle, rgba(168, 198, 255, 0.14));
+    background: rgba(168, 198, 255, 0.04);
+    color: var(--text-secondary, #b2bfd6);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    transition: background .14s ease, border-color .14s ease, color .14s ease;
+  }
+  .ext-drawer-toggle:hover,
+  .ext-drawer-toggle.open {
+    background: rgba(168, 198, 255, 0.09);
+    border-color: var(--border-glow, rgba(138, 196, 255, 0.32));
+    color: var(--text-primary, #eef3ff);
+  }
+  .ext-drawer-arrow {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted, #8693ad);
+  }
+  .ext-drawer-list {
+    margin-top: 4px;
+    padding-left: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .msgs-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .scroll-bottom-fab {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%) translateY(8px);
+    opacity: 0;
+    pointer-events: none;
+    z-index: 15;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--border-glow, rgba(138, 196, 255, 0.42));
+    background: var(--bg-surface-strong, rgba(18, 24, 40, 0.92));
+    color: var(--text-primary, #eef3ff);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    cursor: pointer;
+    transition: opacity .18s ease, transform .18s ease, background .14s ease;
+  }
+  .scroll-bottom-fab.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(-50%) translateY(0);
+  }
+  .scroll-bottom-fab:hover {
+    background: color-mix(in srgb, var(--accent-ice, #76A9FA) 22%, var(--bg-surface-strong, rgba(18, 24, 40, 0.96)));
   }
   .hit-item {
     padding: 9px 11px;
@@ -237,11 +417,11 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 18px 20px 22px;
+    padding: 18px 20px 26px;
     display: flex;
     flex-direction: column;
     gap: 14px;
-    scroll-behavior: smooth;
+    overscroll-behavior: contain;
   }
   .msg-row {
     display: flex;
@@ -1047,23 +1227,23 @@
 </head>
 <body>
 <div class="chat-root">
-  <!-- 左栏：会话列表 + Rust 全文搜索 -->
+  <!-- 左栏：原生会话 + 外部平台折叠抽屉 + Rust 全文搜索 -->
   <aside class="chat-pane" id="paneLeft">
     <div class="pane-head">
-      <span class="pane-title">会话列表</span>
+      <span class="pane-title">对话</span>
       <span class="pane-count" id="sessCount">0</span>
+      <button class="as-btn as-btn-ghost" id="btnArchivedMode" type="button" style="padding:4px 8px;font-size:11.5px" title="切换查看已归档会话">归档</button>
       <button class="as-btn as-btn-primary" id="btnNew" type="button" style="padding:5px 10px;font-size:12px">+ 新会话</button>
     </div>
     <div class="search-wrap">
       <div class="search-row">
-        <input class="as-input" id="searchInput" type="search" placeholder="Rust 全文检索会话帧… (Enter)" autocomplete="off">
+        <input class="as-input" id="searchInput" type="search" placeholder="过滤标题，Enter 走 Rust 全文检索…" autocomplete="off">
         <button class="as-btn as-btn-ghost" id="btnSearchClear" type="button" style="display:none;padding:0 9px">✕</button>
       </div>
       <div class="search-meta">
         <div class="seg-mini">
-          <button type="button" class="active" data-sort="time" id="sortTime">按时间</button>
-          <button type="button" data-sort="title" id="sortTitle">按标题</button>
-          <button type="button" id="toggleAllSess" title="默认仅显示 v4 原生会话，点此包含外部镜像会话">仅 v4</button>
+          <button type="button" class="active" data-sort="time" id="sortTime">最近</button>
+          <button type="button" data-sort="title" id="sortTitle">标题</button>
         </div>
         <span id="searchEngineBadge"></span>
       </div>
@@ -1092,8 +1272,11 @@
       </div>
     </div>
 
-    <div class="msgs-view" id="msgsView">
-      <div class="as-empty">在下方输入消息开始新对话，或从左侧打开历史会话。</div>
+    <div class="msgs-stage">
+      <div class="msgs-view" id="msgsView">
+        <div class="as-empty">在下方输入消息开始新对话，或从左侧打开历史会话。</div>
+      </div>
+      <button type="button" class="scroll-bottom-fab" id="btnScrollBottom" title="滚动到最新消息">↓ 回到底部</button>
     </div>
 
     <div class="composer">
@@ -1232,6 +1415,8 @@ import { initShell, toast } from '/shared/shell.js';
 import {
   apiGet,
   apiPost,
+  apiPatch,
+  apiDelete,
   createPoller,
   formatBytes,
   formatNum,
@@ -1263,11 +1448,18 @@ const S = {
   sid: null,
   health: null,
   allSessions: [],
+  archivedSessions: [],
+  showArchived: false,
   sortBy: 'time',
-  includeExternal: false,
+  nativeExpanded: false,
+  externalDrawerOpen: false,
+  externalExpanded: false,
+  renamingId: null,
+  filterText: '',
   searchQuery: '',
   searchHits: null,
   searchMeta: null,
+  stickToBottom: true,
   busy: false,
   abortCtrl: null,
   stopFallbackTimer: null,
@@ -1617,13 +1809,66 @@ function fmtShortTime(v) {
   return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function fmtRelativeTime(v) {
+  if (!v) return '';
+  const ts = typeof v === 'number' ? v : Date.parse(v);
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return diffMin + 'm';
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return diffHr + 'h';
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return diffDay + 'd';
+  const diffMon = Math.floor(diffDay / 30);
+  if (diffMon < 12) return diffMon + 'mo';
+  return Math.floor(diffMon / 12) + 'y';
+}
+
+const EXT_ID_RE = /^(?:agy|antigravity|ab|aurabot|qq|dsh|wb|workbuddy|claude|cc|codex|cursor|gemini|windsurf|cline|opencode|ext|external|mirror|sync)[-_:\.]/i;
+
+function isNativeSession(s) {
+  if (!s || typeof s !== 'object') return true;
+  if (typeof s.isNative === 'boolean') return s.isNative;
+  const src = String(s.source || '').trim().toLowerCase();
+  if (src && !['native', 'soul', 'desktop', 'web', 'v4', 'agentsoul'].includes(src)) return false;
+  return !EXT_ID_RE.test(String(s.id || ''));
+}
+
+function sourceBadgeLabel(s) {
+  const src = String((s && s.source) || '').trim().toLowerCase();
+  const sid = String((s && s.id) || '').toLowerCase();
+  const key = src && src !== 'native' ? src : sid;
+  if (key.startsWith('agy') || key.startsWith('antigravity')) return 'AGY';
+  if (key.startsWith('aurabot') || key.startsWith('ab-') || key.startsWith('ab_') || key.startsWith('qq')) return 'AuraBot';
+  if (key.startsWith('dsh')) return 'DSH';
+  if (key.startsWith('wb') || key.startsWith('workbuddy')) return 'WB';
+  if (key.startsWith('claude') || key.startsWith('cc-')) return 'Claude';
+  if (key.startsWith('codex')) return 'Codex';
+  if (key.startsWith('cursor')) return 'Cursor';
+  if (key.startsWith('gemini')) return 'Gemini';
+  return '外部';
+}
+
+function isPlaceholderSessTitle(t, sid) {
+  const s = String(t || '').trim();
+  if (!s) return true;
+  const low = s.toLowerCase();
+  if (['新会话', '新建会话', '新对话', '未命名', '未命名会话', 'untitled', 'new chat', 'new session'].includes(low)) return true;
+  if (sid && low === String(sid).toLowerCase()) return true;
+  if (/^(?:会话|对话|session|chat)\s+[\w.:-]{4,}$/i.test(s)) return true;
+  return false;
+}
+
 function sessionLabel(s) {
-  if (s.title && String(s.title).trim()) return String(s.title).trim();
-  if (s.cwd) {
-    const tail = String(s.cwd).split(/[\\/]/).filter(Boolean).pop();
-    if (tail) return tail + ' · ' + String(s.id || '').slice(-6);
+  if (!s) return '新对话';
+  if (s.title && !isPlaceholderSessTitle(s.title, s.id)) return String(s.title).trim();
+  if (!isNativeSession(s)) {
+    const cleanId = String(s.id || '').replace(EXT_ID_RE, '');
+    return (cleanId || String(s.id || '')).slice(0, 18);
   }
-  return String(s.id || '未命名会话');
+  return '新对话';
 }
 
 /* ── 安全轻量 Markdown 渲染（防 XSS + 代码块一键复制） ── */
@@ -1722,7 +1967,219 @@ function mountMarkdown(el, text) {
   });
 }
 
-/* ── 左栏会话列表 & Rust 搜索 ── */
+/* ── 左栏会话列表（默认仅原生 + 单击展开外部平台抽屉 + 折叠更多 + 置顶/重命名/归档） ── */
+const SIDEBAR_PAGE_LIMIT = 10;
+
+function sortSessionItems(arr) {
+  const list = arr.slice();
+  list.sort((a, b) => {
+    const pa = a && a.pinned ? 1 : 0;
+    const pb = b && b.pinned ? 1 : 0;
+    if (pa !== pb) return pb - pa;
+    if (S.sortBy === 'title') {
+      return sessionLabel(a).localeCompare(sessionLabel(b), 'zh-CN');
+    }
+    const ta = Number((b && (b.updatedAt || b.mtime || b.createdAt)) || 0);
+    const tb = Number((a && (a.updatedAt || a.mtime || a.createdAt)) || 0);
+    return ta - tb;
+  });
+  return list;
+}
+
+function applyLocalSessionTitle(sid, title, opts = {}) {
+  if (!sid || !title) return;
+  const hit = S.allSessions.find((x) => x.id === sid);
+  if (hit) {
+    hit.title = title;
+    if (opts.autoTitled !== undefined) hit.autoTitled = Boolean(opts.autoTitled);
+    if (opts.pinned !== undefined) hit.pinned = Boolean(opts.pinned);
+  }
+  if (S.sid === sid) {
+    $('stageTitle').textContent = title;
+  }
+  renderSidebar();
+}
+
+async function patchSessionField(sid, payload, okToast) {
+  try {
+    const r = await apiPatch('/api/sessions/' + encodeURIComponent(sid), payload);
+    if (!r || r.ok === false) throw new Error((r && r.error) || '更新失败');
+    if (r.session) {
+      const idx = S.allSessions.findIndex((x) => x.id === sid);
+      if (idx >= 0) S.allSessions[idx] = Object.assign({}, S.allSessions[idx], r.session);
+      if (S.sid === sid && r.session.title) $('stageTitle').textContent = sessionLabel(r.session);
+    }
+    renderSidebar();
+    if (okToast) toast(okToast, 'ok');
+  } catch (e) {
+    toast('操作失败：' + ((e && e.message) || e), 'bad');
+  }
+}
+
+async function archiveOrRestoreSession(sid, isRestore = false) {
+  try {
+    const ep = '/api/sessions/' + encodeURIComponent(sid) + (isRestore ? '/restore' : '/archive');
+    const r = await apiPost(ep, {});
+    if (!r || r.ok === false) throw new Error((r && r.error) || '操作失败');
+    toast(isRestore ? '已恢复会话' : '已归档会话', 'ok');
+    await loadSessions();
+    if (S.showArchived) await loadArchivedSessions();
+  } catch (e) {
+    toast((isRestore ? '恢复失败：' : '归档失败：') + ((e && e.message) || e), 'bad');
+  }
+}
+
+async function deleteSessionItem(sid) {
+  if (!window.confirm('确定彻底删除该会话吗？此操作不可撤销。')) return;
+  try {
+    const r = await apiDelete('/api/sessions/' + encodeURIComponent(sid));
+    if (!r || r.ok === false) throw new Error((r && r.error) || '删除失败');
+    if (S.sid === sid) {
+      S.sid = null;
+      $('stageTitle').textContent = '准备就绪';
+      $('stageSid').textContent = '尚未选择会话';
+      $('msgsView').innerHTML = '<div class="as-empty">会话已删除，请选择其他会话或新建对话。</div>';
+    }
+    toast('已彻底删除会话', 'ok');
+    await loadSessions();
+    if (S.showArchived) await loadArchivedSessions();
+  } catch (e) {
+    toast('删除失败：' + ((e && e.message) || e), 'bad');
+  }
+}
+
+function renderSessionRowHtml(s, { showSourceTag = false, archived = false } = {}) {
+  const sid = String(s.id || '');
+  if (S.renamingId === sid) {
+    return '<div class="sess-rename-wrap" data-rename-sid="' + escapeHtml(sid) + '">' +
+      '<input class="sess-rename-input" type="text" value="' + escapeHtml(sessionLabel(s)) + '" maxlength="80" autocomplete="off">' +
+    '</div>';
+  }
+  const active = sid === S.sid ? ' active' : '';
+  const isRunning = S.busy && sid === S.sid;
+  const dotCls = isRunning ? 'running' : (s.pinned ? 'pinned' : (active ? 'active' : ''));
+  const label = sessionLabel(s);
+  const relTime = fmtRelativeTime(s.updatedAt || s.mtime || s.createdAt);
+  const fullTip = [
+    label,
+    'ID: ' + sid,
+    '来源: ' + (isNativeSession(s) ? 'AgentSoul 原生' : sourceBadgeLabel(s)),
+    '更新: ' + fmtShortTime(s.updatedAt || s.mtime || s.createdAt),
+  ].join('\n');
+  const srcHtml = showSourceTag ? ('<span class="sess-src-tag">' + escapeHtml(sourceBadgeLabel(s)) + '</span>') : '';
+  const opsHtml = archived
+    ? (
+      '<span class="sess-ops">' +
+        '<button type="button" class="sess-op-btn" data-act="restore" data-sid="' + escapeHtml(sid) + '" title="恢复会话">↩</button>' +
+        '<button type="button" class="sess-op-btn danger" data-act="delete" data-sid="' + escapeHtml(sid) + '" title="彻底删除">✕</button>' +
+      '</span>'
+    )
+    : (
+      '<span class="sess-ops">' +
+        '<button type="button" class="sess-op-btn" data-act="pin" data-sid="' + escapeHtml(sid) + '" title="' + (s.pinned ? '取消置顶' : '置顶会话') + '">' + (s.pinned ? '★' : '☆') + '</button>' +
+        '<button type="button" class="sess-op-btn" data-act="rename" data-sid="' + escapeHtml(sid) + '" title="重命名">✎</button>' +
+        '<button type="button" class="sess-op-btn" data-act="archive" data-sid="' + escapeHtml(sid) + '" title="归档会话">▤</button>' +
+        '<button type="button" class="sess-op-btn danger" data-act="delete" data-sid="' + escapeHtml(sid) + '" title="删除会话">✕</button>' +
+      '</span>'
+    );
+  return '<div class="sess-item' + active + '" data-sid="' + escapeHtml(sid) + '" title="' + escapeHtml(fullTip) + '">' +
+    '<span class="sess-dot ' + dotCls + '"></span>' +
+    srcHtml +
+    '<span class="sess-name">' + escapeHtml(label) + '</span>' +
+    '<span class="sess-time">' + escapeHtml(relTime) + '</span>' +
+    opsHtml +
+  '</div>';
+}
+
+function bindSidebarEvents(box) {
+  box.querySelectorAll('.sess-item').forEach((node) => {
+    node.addEventListener('click', (ev) => {
+      if (ev.target && ev.target.closest('.sess-op-btn')) return;
+      openSession(node.dataset.sid);
+      $('paneLeft').classList.remove('open');
+    });
+    node.addEventListener('dblclick', (ev) => {
+      if (S.showArchived) return;
+      ev.preventDefault();
+      S.renamingId = node.dataset.sid;
+      renderSidebar();
+    });
+  });
+
+  box.querySelectorAll('.sess-op-btn').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const sid = btn.dataset.sid;
+      const act = btn.dataset.act;
+      if (!sid) return;
+      if (act === 'pin') {
+        const cur = S.allSessions.find((x) => x.id === sid);
+        const nextPinned = !(cur && cur.pinned);
+        patchSessionField(sid, { pinned: nextPinned }, nextPinned ? '已置顶会话' : '已取消置顶');
+      } else if (act === 'rename') {
+        S.renamingId = sid;
+        renderSidebar();
+      } else if (act === 'archive') {
+        archiveOrRestoreSession(sid, false);
+      } else if (act === 'restore') {
+        archiveOrRestoreSession(sid, true);
+      } else if (act === 'delete') {
+        deleteSessionItem(sid);
+      }
+    });
+  });
+
+  const renameWrap = box.querySelector('.sess-rename-wrap');
+  if (renameWrap) {
+    const sid = renameWrap.dataset.renameSid;
+    const inp = renameWrap.querySelector('.sess-rename-input');
+    if (inp) {
+      inp.focus();
+      inp.select();
+      let committed = false;
+      const finishRename = async (save) => {
+        if (committed) return;
+        committed = true;
+        const val = inp.value.trim();
+        S.renamingId = null;
+        if (save && val) {
+          await patchSessionField(sid, { title: val }, '会话已重命名');
+        } else {
+          renderSidebar();
+        }
+      };
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); finishRename(true); }
+        else if (e.key === 'Escape') { e.preventDefault(); finishRename(false); }
+      });
+      inp.addEventListener('blur', () => finishRename(true));
+    }
+  }
+
+  const moreNative = box.querySelector('#btnMoreNative');
+  if (moreNative) {
+    moreNative.addEventListener('click', () => {
+      S.nativeExpanded = !S.nativeExpanded;
+      renderSidebar();
+    });
+  }
+  const extToggle = box.querySelector('#btnExtDrawer');
+  if (extToggle) {
+    extToggle.addEventListener('click', () => {
+      S.externalDrawerOpen = !S.externalDrawerOpen;
+      renderSidebar();
+    });
+  }
+  const moreExt = box.querySelector('#btnMoreExternal');
+  if (moreExt) {
+    moreExt.addEventListener('click', () => {
+      S.externalExpanded = !S.externalExpanded;
+      renderSidebar();
+    });
+  }
+}
+
 function renderSidebar() {
   const box = $('sessList');
   if (S.searchQuery && S.searchHits !== null) {
@@ -1739,10 +2196,12 @@ function renderSidebar() {
     box.innerHTML = S.searchHits.slice(0, 60).map((h, i) => {
       const sid = String(h.sessionId || h.session || '');
       const seq = h.seq != null ? '#' + h.seq : '';
+      const matchedSess = S.allSessions.find((x) => x.id === sid);
+      const headTitle = matchedSess ? sessionLabel(matchedSess) : sid.slice(0, 22);
       const rawText = String(h.text || h.snippet || '').slice(0, 180);
       const highlighted = re ? escapeHtml(rawText).replace(re, '<mark>$1</mark>') : escapeHtml(rawText);
       return '<div class="hit-item" data-hit-idx="' + i + '">' +
-        '<div class="hit-head"><span>' + escapeHtml(sid.slice(0, 22)) + '</span>' +
+        '<div class="hit-head"><span>' + escapeHtml(headTitle) + '</span>' +
         '<span style="margin-left:auto">' + escapeHtml(seq) + '</span></div>' +
         '<div class="hit-snip">' + highlighted + '</div>' +
       '</div>';
@@ -1762,62 +2221,139 @@ function renderSidebar() {
   }
 
   $('searchEngineBadge').innerHTML = '';
-  let list = S.includeExternal
-    ? S.allSessions.slice()
-    : S.allSessions.filter((x) => String(x.id || '').startsWith('s_'));
+  const q = String(S.filterText || '').trim().toLowerCase();
+  const matchFilter = (s) => {
+    if (!q) return true;
+    return sessionLabel(s).toLowerCase().includes(q)
+      || String(s.id || '').toLowerCase().includes(q)
+      || sourceBadgeLabel(s).toLowerCase().includes(q);
+  };
 
-  if (S.sortBy === 'title') {
-    list.sort((a, b) => sessionLabel(a).localeCompare(sessionLabel(b), 'zh-CN'));
-  } else {
-    list.sort((a, b) => Number(b.mtime || b.updatedAt || b.createdAt || 0) - Number(a.mtime || a.updatedAt || a.createdAt || 0));
-  }
-
-  $('sessCount').textContent = String(list.length);
-  if (!list.length) {
-    box.innerHTML = '<div class="as-empty">还没有对话会话，点击上方「+ 新会话」即可开始。</div>';
+  if (S.showArchived) {
+    const archList = sortSessionItems(S.archivedSessions.filter(matchFilter));
+    $('sessCount').textContent = String(archList.length);
+    if (!archList.length) {
+      box.innerHTML = '<div class="as-empty">归档箱暂无匹配会话</div>';
+      return;
+    }
+    box.innerHTML = '<div class="sess-group-label"><span>归档箱（只读）</span><span>' + archList.length + '</span></div>' +
+      archList.slice(0, 80).map((s) => renderSessionRowHtml(s, { showSourceTag: !isNativeSession(s), archived: true })).join('');
+    bindSidebarEvents(box);
     return;
   }
 
-  const shown = list.slice(0, 60);
-  box.innerHTML = shown.map((s) => {
-    const active = s.id === S.sid ? ' active' : '';
-    const when = fmtShortTime(s.mtime || s.createdAt);
-    const bytes = Number.isFinite(s.bytes) ? formatBytes(s.bytes) : '';
-    return '<div class="sess-item' + active + '" data-sid="' + escapeHtml(s.id) + '">' +
-      '<div class="sess-name">' + escapeHtml(sessionLabel(s)) + '</div>' +
-      '<div class="sess-sub"><span>' + escapeHtml(when) + '</span><span>' + escapeHtml(bytes || String(s.id).slice(-8)) + '</span></div>' +
-    '</div>';
-  }).join('') + (list.length > 60 ? '<div class="as-empty" style="padding:10px;font-size:11px">还有 ' + (list.length - 60) + ' 条更早会话，可用上方 Rust 全文检索直达</div>' : '');
+  const allNative = S.allSessions.filter((s) => isNativeSession(s));
+  const allExternal = S.allSessions.filter((s) => !isNativeSession(s));
+  const nativeList = sortSessionItems(allNative.filter(matchFilter));
+  const externalList = sortSessionItems(allExternal.filter(matchFilter));
 
-  box.querySelectorAll('.sess-item').forEach((node) => {
-    node.addEventListener('click', () => {
-      openSession(node.dataset.sid);
-      $('paneLeft').classList.remove('open');
-    });
-  });
+  $('sessCount').textContent = String(nativeList.length);
+
+  const parts = [];
+  if (!nativeList.length) {
+    parts.push('<div class="as-empty" style="padding:18px 10px">' + (q ? '原生对话中无匹配项' : '还没有原生对话，点上方「+ 新会话」开始') + '</div>');
+  } else {
+    const pinnedNative = nativeList.filter((x) => x.pinned);
+    const regularNative = nativeList.filter((x) => !x.pinned);
+    if (pinnedNative.length) {
+      parts.push('<div class="sess-group-label"><span>置顶</span><span>' + pinnedNative.length + '</span></div>');
+      for (const s of pinnedNative) parts.push(renderSessionRowHtml(s, { showSourceTag: false }));
+      if (regularNative.length) parts.push('<div class="sess-group-label"><span>最近</span></div>');
+    }
+    const showLimit = (S.nativeExpanded || q) ? regularNative.length : SIDEBAR_PAGE_LIMIT;
+    for (const s of regularNative.slice(0, showLimit)) {
+      parts.push(renderSessionRowHtml(s, { showSourceTag: false }));
+    }
+    if (!q && regularNative.length > SIDEBAR_PAGE_LIMIT) {
+      const hiddenCount = regularNative.length - SIDEBAR_PAGE_LIMIT;
+      parts.push(
+        '<button type="button" class="sess-more-btn" id="btnMoreNative">' +
+          (S.nativeExpanded ? '收起更早对话' : ('展开更多 (' + hiddenCount + ')')) +
+        '</button>'
+      );
+    }
+  }
+
+  // 外部平台会话单击折叠抽屉（默认收起，绝不污染主列表）
+  if (allExternal.length > 0) {
+    parts.push('<div class="ext-drawer-sep"></div>');
+    const countText = q ? ('命中 ' + externalList.length + ' / 共 ' + allExternal.length) : String(allExternal.length);
+    parts.push(
+      '<button type="button" class="ext-drawer-toggle' + (S.externalDrawerOpen ? ' open' : '') + '" id="btnExtDrawer" title="跨端同步的外部平台会话（AGY / AuraBot / DSH 等），单击展开浏览">' +
+        '<span>🌐 外部平台会话 (' + escapeHtml(countText) + ')</span>' +
+        '<span class="ext-drawer-arrow">' + (S.externalDrawerOpen ? '▾' : '▸') + '</span>' +
+      '</button>'
+    );
+    if (S.externalDrawerOpen) {
+      parts.push('<div class="ext-drawer-list">');
+      if (!externalList.length) {
+        parts.push('<div class="as-empty" style="padding:10px;font-size:11.5px">无匹配的外部平台会话</div>');
+      } else {
+        const extLimit = (S.externalExpanded || q) ? externalList.length : SIDEBAR_PAGE_LIMIT;
+        for (const s of externalList.slice(0, extLimit)) {
+          parts.push(renderSessionRowHtml(s, { showSourceTag: true }));
+        }
+        if (!q && externalList.length > SIDEBAR_PAGE_LIMIT) {
+          const extHidden = externalList.length - SIDEBAR_PAGE_LIMIT;
+          parts.push(
+            '<button type="button" class="sess-more-btn" id="btnMoreExternal">' +
+              (S.externalExpanded ? '收起外部会话' : ('展开更多 (' + extHidden + ')')) +
+            '</button>'
+          );
+        }
+      }
+      parts.push('</div>');
+    }
+  }
+
+  box.innerHTML = parts.join('');
+  bindSidebarEvents(box);
 }
 
 async function loadSessions() {
   try {
     const j = await apiGet('/api/sessions');
     S.allSessions = Array.isArray(j.sessions) ? j.sessions : [];
+    if (S.sid) {
+      const cur = S.allSessions.find((x) => x.id === S.sid);
+      if (cur) $('stageTitle').textContent = sessionLabel(cur);
+    }
     renderSidebar();
   } catch (e) {
     $('sessList').innerHTML = '<div class="as-empty">会话读取失败：' + escapeHtml(e.message) + '</div>';
   }
 }
 
+async function loadArchivedSessions() {
+  try {
+    const j = await apiGet('/api/sessions?archived=1');
+    S.archivedSessions = Array.isArray(j.sessions) ? j.sessions : [];
+    renderSidebar();
+  } catch (e) {
+    $('sessList').innerHTML = '<div class="as-empty">归档读取失败：' + escapeHtml(e.message) + '</div>';
+  }
+}
+
 let searchTimer = null;
-async function runSessionSearch(q) {
+async function runSessionSearch(q, { fullText = false } = {}) {
   const trimmed = String(q || '').trim();
-  S.searchQuery = trimmed;
+  S.filterText = trimmed;
   $('btnSearchClear').style.display = trimmed ? '' : 'none';
   if (!trimmed) {
+    S.searchQuery = '';
     S.searchHits = null;
     S.searchMeta = null;
     renderSidebar();
     return;
   }
+  if (!fullText) {
+    S.searchQuery = '';
+    S.searchHits = null;
+    S.searchMeta = null;
+    renderSidebar();
+    return;
+  }
+  S.searchQuery = trimmed;
   $('sessList').innerHTML = '<div class="as-empty">Rust 引擎检索中…</div>';
   try {
     const res = await apiGet('/api/sessions/search?q=' + encodeURIComponent(trimmed));
@@ -1829,10 +2365,30 @@ async function runSessionSearch(q) {
   }
 }
 
-/* ── 中栏消息流与工具轨迹 ── */
-function scrollMsgsBottom() {
+/* ── 中栏消息流智能粘底（Sticky Auto-Scroll）与工具轨迹 ── */
+function updateScrollBottomFab() {
   const v = $('msgsView');
-  v.scrollTop = v.scrollHeight;
+  const fab = $('btnScrollBottom');
+  if (!v || !fab) return;
+  const dist = Math.max(0, v.scrollHeight - v.scrollTop - v.clientHeight);
+  const canScroll = v.scrollHeight > v.clientHeight + 60;
+  fab.classList.toggle('visible', canScroll && !S.stickToBottom && dist > 48);
+}
+
+function scrollMsgsBottom(force = false, smooth = false) {
+  const v = $('msgsView');
+  if (!v) return;
+  if (!force && !S.stickToBottom) {
+    updateScrollBottomFab();
+    return;
+  }
+  if (force) S.stickToBottom = true;
+  if (smooth && typeof v.scrollTo === 'function') {
+    v.scrollTo({ top: v.scrollHeight, behavior: 'smooth' });
+  } else {
+    v.scrollTop = v.scrollHeight;
+  }
+  updateScrollBottomFab();
 }
 
 function renderTraces() {
@@ -2209,13 +2765,15 @@ function appendContinueCard(ev) {
 async function openSession(id) {
   if (!id) return;
   S.sid = id;
+  S.stickToBottom = true;
   S.contextVitals = null;
   S.traces = [];
   updateDejavuPill(0);
   renderTraces();
   renderSidebar();
+  updateScrollBottomFab();
   scheduleContextVitals(40);
-  const sessMeta = S.allSessions.find((x) => x.id === id);
+  const sessMeta = S.allSessions.find((x) => x.id === id) || S.archivedSessions.find((x) => x.id === id);
   $('stageTitle').textContent = sessMeta ? sessionLabel(sessMeta) : id;
   $('stageSid').textContent = 'ID ' + id;
   $('stageEngine').innerHTML = '';
@@ -2223,6 +2781,9 @@ async function openSession(id) {
 
   try {
     const j = await apiGet('/api/session/' + encodeURIComponent(id) + '/frames?tail=200');
+    if (j && j.header && j.header.title && !isPlaceholderSessTitle(j.header.title, id)) {
+      applyLocalSessionTitle(id, j.header.title, { autoTitled: j.header.autoTitled });
+    }
     const frames = Array.isArray(j.frames) ? j.frames : [];
     const eng = j.engine || 'tail';
     $('stageEngine').innerHTML = '<span class="as-pill ' + (eng === 'rust' ? 'ok' : 'info') + '" style="padding:1px 7px;font-size:11px">' +
@@ -2269,7 +2830,7 @@ async function openSession(id) {
       }
     }
     renderTraces();
-    scrollMsgsBottom();
+    scrollMsgsBottom(true, false);
     scheduleContextVitals(180);
   } catch (e) {
     $('msgsView').innerHTML = '<div class="as-empty">读取会话帧失败：' + escapeHtml(e.message) + '</div>';
@@ -2343,12 +2904,14 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
   if (empty) empty.remove();
 
   const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  S.stickToBottom = true;
   if (cleanText) {
     appendUserMsg(cleanText, nowStr);
   } else if (continueTurn) {
     appendNoticeCard('▶ 正在无缝续跑当前任务（预算 ' + (effectiveMaxSteps === 0 ? '∞ 无限' : (effectiveMaxSteps + ' 步')) + '）…', 'steer');
   }
   const ai = appendAiMsg({ streaming: true, ts: nowStr });
+  scrollMsgsBottom(true, false);
 
   const ctrl = new AbortController();
   S.abortCtrl = ctrl;
@@ -2387,7 +2950,9 @@ async function runTurnStream({ text = '', continueTurn = false, overrideMaxSteps
         for (const l of lines) {
           let o;
           try { o = JSON.parse(l.slice(6)); } catch { continue; }
-          if (o.kind === 'step') {
+          if (o.kind === 'session_title' && o.title) {
+            applyLocalSessionTitle(o.sessionId || S.sid, o.title, { autoTitled: o.autoTitled !== false });
+          } else if (o.kind === 'step') {
             updateStepPill(o.step, o.maxSteps, false);
           } else if (o.kind === 'step_warning') {
             updateStepPill(o.step || S.curStep, o.maxSteps, true);
@@ -2696,28 +3261,45 @@ $('sortTitle').addEventListener('click', () => {
   $('sortTime').classList.remove('active');
   renderSidebar();
 });
-$('toggleAllSess').addEventListener('click', () => {
-  S.includeExternal = !S.includeExternal;
-  $('toggleAllSess').classList.toggle('active', S.includeExternal);
-  $('toggleAllSess').textContent = S.includeExternal ? '全部会话' : '仅 v4';
-  renderSidebar();
-});
+if ($('btnArchivedMode')) {
+  $('btnArchivedMode').addEventListener('click', () => {
+    S.showArchived = !S.showArchived;
+    $('btnArchivedMode').classList.toggle('as-btn-primary', S.showArchived);
+    $('btnArchivedMode').classList.toggle('as-btn-ghost', !S.showArchived);
+    $('btnArchivedMode').textContent = S.showArchived ? '返回' : '归档';
+    if (S.showArchived) loadArchivedSessions();
+    else renderSidebar();
+  });
+}
+
+if ($('msgsView')) {
+  $('msgsView').addEventListener('scroll', () => {
+    const v = $('msgsView');
+    const dist = Math.max(0, v.scrollHeight - v.scrollTop - v.clientHeight);
+    S.stickToBottom = dist <= 48;
+    updateScrollBottomFab();
+  }, { passive: true });
+}
+if ($('btnScrollBottom')) {
+  $('btnScrollBottom').addEventListener('click', () => {
+    scrollMsgsBottom(true, true);
+  });
+}
 
 $('searchInput').addEventListener('input', (e) => {
   clearTimeout(searchTimer);
   const v = e.target.value;
-  if (!v.trim()) { runSessionSearch(''); return; }
-  searchTimer = setTimeout(() => runSessionSearch(v), 280);
+  runSessionSearch(v, { fullText: false });
 });
 $('searchInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     clearTimeout(searchTimer);
-    runSessionSearch(e.target.value);
+    runSessionSearch(e.target.value, { fullText: true });
   }
 });
 $('btnSearchClear').addEventListener('click', () => {
   $('searchInput').value = '';
-  runSessionSearch('');
+  runSessionSearch('', { fullText: false });
 });
 
 /* ── 初始化 ── */
@@ -2732,8 +3314,8 @@ async function boot() {
     }
   } catch {}
   await Promise.all([loadHealth(), loadSessions(), loadVitals(), loadQuestions()]);
-  const v4First = S.allSessions.find((x) => String(x.id || '').startsWith('s_')) || S.allSessions[0];
-  if (v4First && !S.sid) openSession(v4First.id);
+  const nativeFirst = S.allSessions.find((x) => isNativeSession(x)) || S.allSessions[0];
+  if (nativeFirst && !S.sid) openSession(nativeFirst.id);
   else scheduleContextVitals(120);
 
   // 支持新手向导通过 /chat?prompt=... 带入开箱示例对话

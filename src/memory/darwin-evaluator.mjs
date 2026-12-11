@@ -20,6 +20,7 @@ import {
   searchEchoSourceVectors,
 } from '../db/index.mjs';
 import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
+import { supersedeLedgerEntry } from '../db/ledger-service.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -259,12 +260,13 @@ async function buildSelfContainedEnv(fixture, embedder) {
     const olderRow = docIdToMoRowId.get(sp.olderId);
     const newerRow = docIdToMoRowId.get(sp.newerId);
     if (olderRow && newerRow) {
-      try {
-        db.prepare(`
-          INSERT OR REPLACE INTO mo_ledger_supersede (older_id, newer_id, reason, created_at)
-          VALUES (?, ?, ?, ?)
-        `).run(olderRow, newerRow, sp.reason || 'superseded', sp.effectiveAt || now);
-      } catch {}
+      supersedeLedgerEntry(db, {
+        oldMoId: olderRow,
+        newMoId: newerRow,
+        reason: sp.reason || 'superseded',
+        validUntil: sp.effectiveAt || now,
+        createdAt: sp.effectiveAt || now,
+      });
     }
   }
 
@@ -350,6 +352,7 @@ export async function createDefaultDarwinEvaluator({ fixturePath = '' } = {}) {
     for (const item of (out?.results || [])) {
       const docId = env.ptrToDocId.get(item.ptr)
         || (item.wordOrd != null ? env.wordOrdToDocId.get(item.wordOrd) : null)
+        || (item.rowId != null ? env.moRowIdToDocId.get(item.rowId) : null)
         || (item.moRowId != null ? env.moRowIdToDocId.get(item.moRowId) : null);
       if (!docId || seen.has(docId)) continue;
       seen.add(docId);

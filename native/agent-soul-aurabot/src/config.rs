@@ -1563,15 +1563,53 @@ impl AurabotConfig {
                 .map(sanitize_public_extra_value),
         }
     }
+}
 
-    /// 面板局部保存合并：未填写（空字符串）的敏感字段保留原值；显式传 `null` 则清空。
-    /// - 预规范化别名键与旧类型，防止 serde duplicate field 崩溃；
-    /// - 修复 `allow.groups` 与 `allowedGroups` 单侧更新导致删除群复活；
-    /// - `group.overrides` 显式传入时整图替换，确保删掉的单群覆盖不会复活。
+/// `merge_from_panel_guarded` 的合并结果：包含归一化后的新配置与可读警告列表。
+#[derive(Debug, Clone)]
+pub struct PanelMergeResult {
+    pub config: AurabotConfig,
+    pub warnings: Vec<String>,
+    pub migrated_keys: Vec<String>,
+}
+
+/// 面板局部保存合并（带核心字段防清零守卫与守护开关透明提示）：
+/// - 未填写（空字符串）的敏感字段保留原值；显式传 `null` 则清空；
+/// - 预规范化别名键与旧类型（`botQQ`→`botQq`、`ownerQQ`→`ownerQq`），防止 serde duplicate field 崩溃；
+/// - 修复 `allow.groups` 与 `allowedGroups` 单侧更新导致删除群复活；
+/// - `group.overrides` 显式传入时整图替换，确保删掉的单群覆盖不会复活；
+/// - 核心保护字段（`botQq`、`ownerQq`、`allow.groups`、`allow.private`、非默认 `ownerName`）
+///   在未显式传 `forceReset: true` / `allowClear: true` 时禁止从非空被误清空，并在 `warnings` 中明确说明；
+/// - 当 `snowluma.autoStart` 或 `snowluma.autoAttach` 从 `true` 被翻为 `false` 时，在 `warnings` 中附加可读提示。
+impl AurabotConfig {
     pub fn merge_from_panel(current: &Self, incoming: &Value) -> Result<Self, serde_json::Error> {
+        Ok(Self::merge_from_panel_guarded(current, incoming)?.config)
+    }
+
+    pub fn merge_from_panel_guarded(
+        current: &Self,
+        incoming: &Value,
+    ) -> Result<PanelMergeResult, serde_json::Error> {
         let mut base = serde_json::to_value(current)?;
         let mut normalized_incoming = incoming.clone();
-        pre_normalize_config_json(&mut normalized_incoming);
+
+        // 提取显式清空授权标志（绝不落盘进 extra）
+        let allow_clear = normalized_incoming
+            .as_object_mut()
+            .map(|obj| {
+                let force = obj
+                    .remove("forceReset")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let clear = obj
+                    .remove("allowClear")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                force || clear
+            })
+            .unwrap_or(false);
+
+        let migrated_keys = pre_normalize_config_json_with_notes(&mut normalized_incoming);
 
         // 记录删除防复活与整图替换意图
         let has_allow_groups = get_json_path(&normalized_incoming, &["allow", "groups"]).is_some();
@@ -1639,10 +1677,82 @@ impl AurabotConfig {
         pre_normalize_config_json(&mut base);
         let mut next: Self = serde_json::from_value(base)?;
         next.normalize();
-        Ok(next)
+
+        let mut warnings: Vec<String> = Vec::new();
+
+        // 防未水合整份回写误清零守卫（除非显式 forceReset: true / allowClear: true）
+        if !allow_clear {
+            if !current.bot_qq.trim().is_empty() && next.bot_qq.trim().is_empty() {
+                next.bot_qq = current.bot_qq.clone();
+                warnings.push(
+                    "已拦截对 botQq 的误清空（当前配置非空；如确需重置请显式传 allowClear=true 或 forceReset=true）"
+                        .to_string(),
+                );
+            }
+            if !current.owner_qq.trim().is_empty() && next.owner_qq.trim().is_empty() {
+                next.owner_qq = current.owner_qq.clone();
+                warnings.push(
+                    "已拦截对 ownerQq 的误清空（当前配置非空；如确需重置请显式传 allowClear=true 或 forceReset=true）"
+                        .to_string(),
+                );
+            }
+            if !current.allow.groups.is_empty() && next.allow.groups.is_empty() {
+                next.allow.groups = current.allow.groups.clone();
+                next.allowed_groups = current.allow.groups.clone();
+                warnings.push(
+                    "已拦截对 allow.groups 的整表清空（当前白名单群非空；如确需全部清空请显式传 allowClear=true）"
+                        .to_string(),
+                );
+            }
+            if !current.allow.private.is_empty() && next.allow.private.is_empty() {
+                next.allow.private = current.allow.private.clone();
+                warnings.push(
+                    "已拦截对 allow.private 的整表清空（当前私聊白名单非空；如确需全部清空请显式传 allowClear=true）"
+                        .to_string(),
+                );
+            }
+            let cur_owner_name = current.owner_name.trim();
+            let incoming_owner_name = normalized_incoming
+                .get("ownerName")
+                .and_then(Value::as_str)
+                .map(str::trim);
+            if !cur_owner_name.is_empty()
+                && cur_owner_name != "主人"
+                && incoming_owner_name
+                    .map(|s| s.is_empty() || s == "主人")
+                    .unwrap_or(false)
+            {
+                next.owner_name = current.owner_name.clone();
+                warnings.push(
+                    "已拦截将自定义 ownerName 退回默认值「主人」（如确需重置请显式传 allowClear=true 或 forceReset=true）"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 守护开关被翻为 false 时附加透明提示（不阻断显式关闭）
+        if current.snowluma.auto_start && !next.snowluma.auto_start {
+            warnings.push(
+                "提示：snowluma.autoStart 已从 true 变更为 false（SnowLuma 将不再随启动自动拉起）"
+                    .to_string(),
+            );
+        }
+        if current.snowluma.auto_attach && !next.snowluma.auto_attach {
+            warnings.push(
+                "提示：snowluma.autoAttach 已从 true 变更为 false（SnowLuma 将不再自动附着注入 QQ 进程）"
+                    .to_string(),
+            );
+        }
+
+        next.normalize();
+        Ok(PanelMergeResult {
+            config: next,
+            warnings,
+            migrated_keys,
+        })
     }
 
-    /// 返回当前生效的 OneBot HTTP URL（优先 `onebot.http_url`，回退 `snowluma.http_url`）。
+    /// 返回当前生效的 OneBot HTTP URL（优先 `snowluma.http_url`，回退 `onebot.http_url`；`gateway=onebot` 时反向）。
     pub fn effective_http_url(&self) -> &str {
         if self.gateway.eq_ignore_ascii_case("snowluma") {
             if !self.snowluma.http_url.trim().is_empty() {
@@ -1673,37 +1783,22 @@ impl AurabotConfig {
     }
 
     /// 返回当前生效的 HTTP Token（仅供内存内部调用，严禁回显）。
+    /// 优先使用 `snowluma.httpToken`（非空时），再回落 `onebot.accessToken`（严禁拿 `snowluma.wsToken` 跨通道充当 HTTP Token）。
     pub fn effective_http_token(&self) -> &str {
-        if self.gateway.eq_ignore_ascii_case("snowluma") {
-            if !self.snowluma.http_token.trim().is_empty() {
-                return self.snowluma.http_token.trim();
-            }
-            return self.onebot.access_token.trim();
-        }
-        if !self.onebot.access_token.trim().is_empty() {
-            self.onebot.access_token.trim()
-        } else {
+        if !self.snowluma.http_token.trim().is_empty() {
             self.snowluma.http_token.trim()
+        } else {
+            self.onebot.access_token.trim()
         }
     }
 
     /// 返回当前生效的 WS Token（仅供内存内部调用，严禁回显）。
+    /// 优先使用 `snowluma.wsToken`（非空时），再回落 `onebot.accessToken`（严禁拿 `snowluma.httpToken` 跨通道充当 WS Token）。
     pub fn effective_ws_token(&self) -> &str {
-        if self.gateway.eq_ignore_ascii_case("snowluma") {
-            if !self.snowluma.ws_token.trim().is_empty() {
-                return self.snowluma.ws_token.trim();
-            }
-            if !self.snowluma.http_token.trim().is_empty() {
-                return self.snowluma.http_token.trim();
-            }
-            return self.onebot.access_token.trim();
-        }
-        if !self.onebot.access_token.trim().is_empty() {
-            self.onebot.access_token.trim()
-        } else if !self.snowluma.ws_token.trim().is_empty() {
+        if !self.snowluma.ws_token.trim().is_empty() {
             self.snowluma.ws_token.trim()
         } else {
-            self.snowluma.http_token.trim()
+            self.onebot.access_token.trim()
         }
     }
 }
@@ -1850,12 +1945,15 @@ pub struct PublicAurabotConfig {
     pub dry_run: bool,
     pub debug: bool,
     pub setup_done: bool,
+    #[serde(alias = "botQQ")]
     pub bot_qq: String,
+    #[serde(alias = "ownerQQ")]
     pub owner_qq: String,
     pub owner_name: String,
     pub owner_level: String,
     pub long_tasks: bool,
     pub approval_notify: bool,
+    #[serde(alias = "approvalViaQQ")]
     pub approval_via_qq: bool,
     pub approval_timeout_sec: u64,
     pub subagent_background: bool,
@@ -1970,18 +2068,33 @@ fn set_json_path(root: &mut Value, path: &[&str], value: Value) {
 }
 
 /// JSON 预规范化管线：在 `serde_json::from_value::<AurabotConfig>` 之前执行：
-/// 1. 别名键去重（杜绝 `duplicate field` 崩溃）；
+/// 1. 别名键去重（杜绝 `duplicate field` 崩溃），若发现旧大小写键自动归并并输出 info 日志；
 /// 2. 宽容旧 JS 类型强转（字符串/数字数组 -> `Vec<String>`、数组 -> `diary.audienceQqs`、`visionModel: ""` -> `null`、`quietHours` 长度修复）；
 /// 3. 旧嵌套 `voice.{http, cosyvoice, gptsovits}` 迁移至扁平字段。
 pub fn pre_normalize_config_json(val: &mut Value) {
+    let notes = pre_normalize_config_json_with_notes(val);
+    for note in notes {
+        eprintln!("[aurabot-config] [info] {note}");
+    }
+}
+
+/// 带迁移说明返回的 JSON 预规范化管线（供 `http_api` 写入结构化 `info` 运行日志及测试断言）。
+pub fn pre_normalize_config_json_with_notes(val: &mut Value) -> Vec<String> {
+    let mut notes = Vec::new();
     let Some(root) = val.as_object_mut() else {
-        return;
+        return notes;
     };
 
-    // 1. 顶层别名去重
-    dedup_alias_key(root, "botQQ", "botQq");
-    dedup_alias_key(root, "ownerQQ", "ownerQq");
-    dedup_alias_key(root, "approvalViaQQ", "approvalViaQq");
+    // 1. 顶层别名去重（记录旧大小写键归并日志）
+    if dedup_alias_key(root, "botQQ", "botQq") {
+        notes.push("发现旧大小写键 botQQ，已自动归并至规范键 botQq".to_string());
+    }
+    if dedup_alias_key(root, "ownerQQ", "ownerQq") {
+        notes.push("发现旧大小写键 ownerQQ，已自动归并至规范键 ownerQq".to_string());
+    }
+    if dedup_alias_key(root, "approvalViaQQ", "approvalViaQq") {
+        notes.push("发现旧大小写键 approvalViaQQ，已自动归并至规范键 approvalViaQq".to_string());
+    }
 
     // 兼容数字型 QQ 号
     coerce_scalar_to_string_in_obj(root, "botQq");
@@ -2092,6 +2205,8 @@ pub fn pre_normalize_config_json(val: &mut Value) {
             }
         }
     }
+
+    notes
 }
 
 fn is_empty_json_value(v: &Value) -> bool {
@@ -2102,7 +2217,8 @@ fn is_empty_json_value(v: &Value) -> bool {
     }
 }
 
-fn dedup_alias_key(map: &mut serde_json::Map<String, Value>, alias: &str, canonical: &str) {
+/// 若存在 `alias` 旧键则归并到 `canonical` 并移除旧键，返回是否检测到并归并了旧键。
+fn dedup_alias_key(map: &mut serde_json::Map<String, Value>, alias: &str, canonical: &str) -> bool {
     if let Some(alias_val) = map.remove(alias) {
         match map.get(canonical) {
             None => {
@@ -2113,7 +2229,9 @@ fn dedup_alias_key(map: &mut serde_json::Map<String, Value>, alias: &str, canoni
             }
             _ => {}
         }
+        return true;
     }
+    false
 }
 
 fn set_if_missing_or_empty(map: &mut serde_json::Map<String, Value>, key: &str, val: &str) {

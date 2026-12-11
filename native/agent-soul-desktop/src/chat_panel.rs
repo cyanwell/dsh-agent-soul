@@ -372,6 +372,7 @@ mod chat_p0_tests {
             mtime: None,
             bytes: Some(128),
             frames: Some(4),
+            ..Default::default()
         };
         let archived_meta = SessionMeta {
             id: "sess-arch-2".to_string(),
@@ -382,6 +383,7 @@ mod chat_p0_tests {
             mtime: None,
             bytes: Some(64),
             frames: Some(2),
+            ..Default::default()
         };
         st.sessions.push(active_meta.clone());
         st.archived_sessions.push(archived_meta.clone());
@@ -742,5 +744,75 @@ mod chat_p0_tests {
             );
         }
         set_active_theme(ThemeId::AbyssalBiolume);
+    }
+
+    #[test]
+    fn test_v302_harness_sidebar_native_isolation_auto_title_and_drawer_render() {
+        let native = SessionMeta {
+            id: "s_1a2b3c4d".to_string(),
+            title: Some("排查 Rust 侧边栏滚动".to_string()),
+            source: Some("native".to_string()),
+            is_native: Some(true),
+            pinned: true,
+            ..Default::default()
+        };
+        let agy = SessionMeta {
+            id: "agy-1588a9".to_string(),
+            title: None,
+            ..Default::default()
+        };
+        let aurabot = SessionMeta {
+            id: "ab-rust-pr".to_string(),
+            title: None,
+            ..Default::default()
+        };
+
+        assert!(native.resolved_is_native());
+        assert_eq!(native.resolved_source_tag(), None);
+        assert!(!agy.resolved_is_native());
+        assert_eq!(agy.resolved_source_tag(), Some("AGY"));
+        assert!(!aurabot.resolved_is_native());
+        assert_eq!(aurabot.resolved_source_tag(), Some("AuraBot"));
+
+        // SSE session_title 实时刷新标题
+        let mut st = ChatPanelState::default();
+        st.initialized = true;
+        st.selected_session_id = Some(native.id.clone());
+        st.sessions = vec![native.clone(), agy.clone(), aurabot.clone()];
+        assert!(!st.left_rail_ui.external_drawer_open, "外部平台抽屉必须默认收起");
+
+        let parsed = TurnStreamEvent::parse_sse_json(&serde_json::json!({
+            "kind": "session_title",
+            "sessionId": "s_1a2b3c4d",
+            "title": "自动精炼后的精准标题",
+            "autoTitled": true
+        }))
+        .expect("session_title event must parse");
+        st.apply_ext_event(&ApiExtEvent::TurnStreamSession {
+            session_id: "s_1a2b3c4d".to_string(),
+            event: parsed,
+        });
+        assert_eq!(
+            st.selected_session_title.as_deref(),
+            Some("自动精炼后的精准标题")
+        );
+
+        // 渲染默认收起态 + 展开外部抽屉态均不崩溃且正常输出图形
+        let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let ctx = egui::Context::default();
+        apply_theme_for(&ctx, ThemeId::AstralLiquidGlass);
+        for drawer_open in [false, true] {
+            st.left_rail_ui.external_drawer_open = drawer_open;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 760.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_chat_panel(ui, &api, &mut st, None, None, 1.0);
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
     }
 }

@@ -348,6 +348,7 @@ pub struct AurabotRustStatus {
     pub ws_worker_active: bool,
     pub mode: String,
     pub gateway: String,
+    #[serde(alias = "botQQ")]
     pub bot_qq: String,
     pub allowed_groups_count: usize,
     pub active_sessions: usize,
@@ -1327,7 +1328,7 @@ impl AurabotPublicConfigView {
         Ok((bot, owner))
     }
 
-    /// 序列化快捷身份保存补丁（同时兼容 Rust `botQq/ownerQq` 与 Node `botQQ/ownerQQ`）。
+    /// 序列化快捷身份保存补丁（统一使用规范键名 `botQq`/`ownerQq`，绝不同时输出双大小写键）。
     pub fn to_identity_patch_json(&self) -> Value {
         let bot = Self::clean_qq_digits(&self.bot_qq);
         let owner = Self::clean_qq_digits(&self.owner_qq);
@@ -1339,16 +1340,21 @@ impl AurabotPublicConfigView {
         let setup_done = self.setup_done || (!bot.is_empty() && !owner.is_empty());
         json!({
             "botQq": bot,
-            "botQQ": bot,
             "ownerQq": owner,
-            "ownerQQ": owner,
             "ownerName": name,
             "ownerLevel": self.owner_level,
             "setupDone": setup_done,
         })
     }
 
-    /// 序列化为提交给纯 Rust 控制面 `/api/aurabot/rust/api/config` 的脱敏补丁 JSON。
+    /// 递归计算两个配置快照 JSON 的最小增量 diff（P4 防未水合整份回写）。
+    pub fn to_diff_patch_json(&self, baseline: &Self) -> Value {
+        let prev = baseline.to_panel_patch_json();
+        let next = self.to_panel_patch_json();
+        compute_json_diff(&prev, &next)
+    }
+
+    /// 序列化为提交给纯 Rust 控制面 `/api/aurabot/rust/api/config` 的脱敏全量视图 JSON（供最小 diff 对比基准使用）。
     pub fn to_panel_patch_json(&self) -> Value {
         let bot = Self::clean_qq_digits(&self.bot_qq);
         let owner = Self::clean_qq_digits(&self.owner_qq);
@@ -1358,15 +1364,12 @@ impl AurabotPublicConfigView {
             "debug": self.debug,
             "setupDone": self.setup_done || (!bot.is_empty() && !owner.is_empty()),
             "botQq": bot,
-            "botQQ": bot,
             "ownerQq": owner,
-            "ownerQQ": owner,
             "ownerName": self.owner_name,
             "ownerLevel": self.owner_level,
             "longTasks": self.long_tasks,
             "approvalNotify": self.approval_notify,
             "approvalViaQq": self.approval_via_qq,
-            "approvalViaQQ": self.approval_via_qq,
             "approvalTimeoutSec": self.approval_timeout_sec,
             "subagentBackground": self.subagent_background,
             "gateway": self.gateway,
@@ -1438,7 +1441,6 @@ impl AurabotPublicConfigView {
                 "maxChars": self.diary.max_chars,
                 "visibility": self.diary.visibility,
                 "audienceQqs": self.diary.audience_qqs,
-                "audienceQQs": self.diary.audience_qqs,
             },
             "qzoneSocial": self.qzone_social,
             "speakUp": self.speak_up,
@@ -1499,8 +1501,34 @@ pub struct AurabotPersonaView {
     pub id: String,
     pub name: String,
     pub tags: Vec<String>,
+    #[serde(alias = "content", alias = "prompt")]
     pub body: String,
     pub chars: usize,
+}
+
+/// 递归计算最小 JSON 增量补丁（仅输出发生实际变更的叶子键/子对象）。
+pub fn compute_json_diff(base: &Value, next: &Value) -> Value {
+    match (base, next) {
+        (Value::Object(b_map), Value::Object(n_map)) => {
+            let mut out = serde_json::Map::new();
+            for (k, nv) in n_map {
+                match b_map.get(k) {
+                    Some(bv) if bv == nv => {}
+                    Some(bv) if bv.is_object() && nv.is_object() => {
+                        let sub = compute_json_diff(bv, nv);
+                        if sub.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+                            out.insert(k.clone(), sub);
+                        }
+                    }
+                    _ => {
+                        out.insert(k.clone(), nv.clone());
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        _ => next.clone(),
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1631,10 +1659,12 @@ pub struct AurabotStudioState {
     pub active_section: AurabotSection,
     pub springs: SpringPool,
 
-    // 远端状态与脱敏配置基线
+    // 远端状态与脱敏配置基线（P4 水合门禁：首次收到权威远端配置前禁止整份回写）
     pub status: AurabotRustStatus,
     pub saved_config: AurabotPublicConfigView,
     pub draft_config: AurabotPublicConfigView,
+    pub config_hydrated: bool,
+    pub last_loaded_config: Option<AurabotPublicConfigView>,
     pub dirty: bool,
 
     // 人格列表与编辑器草稿
@@ -1816,6 +1846,8 @@ impl Default for AurabotStudioState {
             },
             saved_config: default_cfg.clone(),
             draft_config: default_cfg,
+            config_hydrated: false,
+            last_loaded_config: None,
             dirty: false,
             personas: default_personas,
             selected_persona_id: "default".to_string(),
@@ -1981,6 +2013,21 @@ impl AurabotStudioState {
         }
     }
 
+    /// P4 第二道闸：仅在首次完成服务端配置水合后允许构建最小增量 diff patch；未水合前一律拦截！
+    pub fn build_guarded_save_patch(&self) -> Result<Value, String> {
+        if !self.config_hydrated {
+            return Err(
+                "配置尚未完成首次加载与水合，已拦截保存以防覆盖磁盘配置，请点击「刷新」后再试"
+                    .to_string(),
+            );
+        }
+        let baseline = self
+            .last_loaded_config
+            .as_ref()
+            .unwrap_or(&self.saved_config);
+        Ok(self.draft_config.to_diff_patch_json(baseline))
+    }
+
     /// 唯一权威写盘通道确认落盘成功时提交基线，并保留 1.8s 防旧轮询保护窗。
     pub fn commit_saved_config(&mut self, cfg_opt: Option<AurabotPublicConfigView>) {
         self.saving = false;
@@ -2004,6 +2051,8 @@ impl AurabotStudioState {
             self.sync_nested_aliases(&mut cfg);
             self.status.enabled = cfg.enabled;
             self.status.dry_run = cfg.dry_run;
+            self.config_hydrated = true;
+            self.last_loaded_config = Some(cfg.clone());
             self.saved_config = cfg.clone();
             self.draft_config = cfg;
             self.sync_modules_from_config();
@@ -2014,6 +2063,9 @@ impl AurabotStudioState {
             self.status.enabled = self.draft_config.enabled;
             self.status.dry_run = self.draft_config.dry_run;
             self.saved_config = self.draft_config.clone();
+            if self.config_hydrated {
+                self.last_loaded_config = Some(self.draft_config.clone());
+            }
         }
     }
 
@@ -2057,8 +2109,11 @@ impl AurabotStudioState {
             // 在途或刚保存完毕的 1.8s 保护窗内，忽略可能过期的轮询包，杜绝总开关弹回
             return;
         }
+        let was_hydrated = self.config_hydrated;
+        self.config_hydrated = true;
+        self.last_loaded_config = Some(cfg.clone());
         self.saved_config = cfg.clone();
-        if !self.dirty {
+        if !self.dirty || !was_hydrated {
             self.status.enabled = cfg.enabled;
             self.status.dry_run = cfg.dry_run;
             self.draft_config = cfg;

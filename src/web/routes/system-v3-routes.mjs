@@ -39,15 +39,18 @@ export async function handleSystemV3Routes(req, res, url, deps = {}) {
 
   let rerankerSummary = null;
   try {
-    const mgr = getDefaultRerankerManager({ dataDir: config && config.dataDir });
-    const st = await mgr.getStatus({ refreshHardware: false });
+    const rerankDir = (config && typeof config.dataDir === 'string' && config.dataDir.trim())
+      ? config.dataDir
+      : '.';
+    const mgr = getDefaultRerankerManager(rerankDir);
+    const st = await mgr.getStatus({ forceRefreshHardware: false });
     if (st && st.ok) {
       rerankerSummary = {
-        activeTier: st.activeTier || 'off',
-        recommendedTier: st.recommendation?.tier || 'off',
+        activeTier: st.activeInstalledTier || 'off',
+        recommendedTier: st.recommendation?.recommendedTier || st.recommendation?.tier || 'off',
         gpuName: st.hardware?.gpuName || null,
-        ramGB: st.hardware?.ramGB || null,
-        state: st.state || 'idle',
+        ramGB: st.hardware?.totalRamGb ?? null,
+        state: st.download?.state || 'idle',
       };
     }
   } catch { /* 非关键字段，降级为 null */ }

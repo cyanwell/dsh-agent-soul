@@ -1156,6 +1156,7 @@ mod tests {
                 mtime: None,
                 bytes: None,
                 frames: Some(42),
+                ..Default::default()
             },
             SessionMeta {
                 id: "sess-beta".to_string(),
@@ -1166,6 +1167,7 @@ mod tests {
                 mtime: None,
                 bytes: None,
                 frames: Some(15),
+                ..Default::default()
             },
         ];
         let data = PaletteContext {

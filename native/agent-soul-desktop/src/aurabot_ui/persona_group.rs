@@ -83,13 +83,24 @@ pub fn render_personas(
             .map(|p| (p.id.clone(), p.name.clone(), p.chars))
             .collect();
 
+        let mut name_counts = std::collections::HashMap::<String, usize>::new();
+        for (_, name, _) in &ids {
+            *name_counts.entry(name.clone()).or_insert(0) += 1;
+        }
+
         ui.horizontal_wrapped(|ui| {
             for (id, name, chars) in ids {
                 let selected = state.selected_persona_id == id;
-                let active_lbl = if id == current_id {
-                    format!("{name} · 激活 ({chars}字)")
+                let dup_name = name_counts.get(&name).copied().unwrap_or(0) > 1;
+                let display_name = if dup_name {
+                    format!("{name} [{id}]")
                 } else {
-                    format!("{name} ({chars}字)")
+                    name
+                };
+                let active_lbl = if id == current_id {
+                    format!("{display_name} · 激活 ({chars}字)")
+                } else {
+                    format!("{display_name} ({chars}字)")
                 };
                 if action_pill_button(
                     ui,

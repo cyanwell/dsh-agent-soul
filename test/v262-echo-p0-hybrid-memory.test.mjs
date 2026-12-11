@@ -740,3 +740,108 @@ test('7. HTTP GET /api/echo/hybrid-search（鉴权+脱敏）与 MCP soul_echo_se
     cleanupDir(dir);
   }
 });
+
+test('8. 多源窗口向量回退防 ECHO_WINDOW_SOURCE_EMPTY：高 generation 空副源绝不阻断低 generation 主源窗口向量召回', async () => {
+  const dir = makeTmpDir('as-p0-multisource-win-');
+  try {
+    const dbPath = path.join(dir, 'meta.sqlite');
+    const store = openMetaStore({ path: dbPath, mode: 'readwrite' });
+    store.migrate();
+    const db = store.db;
+    const now = '2026-12-10T00:00:00.000Z';
+
+    // 注册 2 个 committed 源：src-main (generation=1, 有真实窗口向量) + src-aux-empty (generation=9, 0 条窗口向量)
+    const insSrc = db.prepare(`
+      INSERT INTO echo_index_sources
+        (echo_source_id, source_path, source_version, namespace, generation, state, cursor_seq, cursor_json,
+         words_count, summaries_count, src_seq_count, source_sha256, source_bytes, built_at, imported_at, importer)
+      VALUES (?, ?, 'echo-index/1', 'log', ?, 'committed', 1, '{"seq":1}', 1, 0, 0, ?, 128, ?, ?, 'test')
+    `);
+    insSrc.run('src-main-rich', '/virtual/main', 1, sha256('main'), now, now);
+    insSrc.run('src-aux-empty', '/virtual/aux', 9, sha256('aux'), now, now);
+
+    const insWord = db.prepare(`
+      INSERT INTO echo_words
+        (echo_source_id, word_ord, src_line, t, session, ws, seq, turn, log, role, kind, len, truncated, text, content_hash, content_class)
+      VALUES (?, ?, 1, ?, ?, 'ws-test', ?, 1, 'test.jsonl', 'assistant', 'message', ?, 0, ?, ?, 'dialogue')
+    `);
+    const insFts = db.prepare(
+      'INSERT INTO echo_words_fts (rowid, search_text, raw_text, echo_source_id, word_ord, session, seq) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    );
+
+    const mainText = '星海光谱校准记录：采用双缝干涉仪对极光脉冲做亚纳米级基线补偿。';
+    const auxText = '副源临时备忘：常规巡检无异常。';
+    const mainHash = sha256(mainText);
+    const auxHash = sha256(auxText);
+    const rMain = Number(insWord.run('src-main-rich', 0, now, 'sess-main', 1, mainText.length, mainText, mainHash).lastInsertRowid);
+    const rAux = Number(insWord.run('src-aux-empty', 0, now, 'sess-aux', 1, auxText.length, auxText, auxHash).lastInsertRowid);
+    insFts.run(rMain, buildSearchText(mainText).searchText, mainText, 'src-main-rich', 0, 'sess-main', 1);
+    insFts.run(rAux, buildSearchText(auxText).searchText, auxText, 'src-aux-empty', 0, 'sess-aux', 1);
+
+    // 仅为低 generation 的主源 src-main-rich 写入句窗向量（高 generation 副源保持 0 条）
+    const winModelSpec = {
+      modelId: 'test/window-multi-src-v1',
+      revision: 'r1',
+      modelSha256: sha256('test/window-multi-src-v1'),
+      tokenizerSpec: sha256('tok'),
+      preprocessSpec: JSON.stringify({ granularity: 'sentence-window', targetChars: 192 }),
+      poolingSpec: 'mean',
+      normalize: true,
+      dimension: 4,
+      maxSeqLength: 512,
+    };
+    const reg = registerEchoVectorModel(db, winModelSpec, { preferMetaOnly: true });
+    const vec = new Float32Array([0.8, 0.6, 0, 0]);
+    putWindowVectors(db, 'src-main-rich', reg.modelKey, 4, [{
+      wordOrd: 0,
+      windowOrd: 0,
+      charStart: 0,
+      charEnd: mainText.length,
+      text: mainText,
+      sourceContentHash: mainHash,
+      vector: vec,
+    }], { mode: 'replace', preferMetaOnly: true });
+
+    try {
+      // 不传 echoSourceId：必须自动跳过高 generation 空副源，命中主源窗口向量且不降级！
+      const res = await echoHybridSearch(db, '星海光谱校准 极光脉冲补偿', {
+        queryVector: new Float32Array([0.8, 0.6, 0, 0]),
+        preferMetaOnly: true,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.channels.vector.available, true, '有非空主源时 vector 通道必须保持 available');
+      assert.equal(res.channels.vector.degraded, false, '有非空主源时不应因空副源而降级');
+      assert.deepEqual(res.channels.vector.coveredSources, ['src-main-rich']);
+      assert.deepEqual(res.channels.vector.skippedEmptySources, ['src-aux-empty']);
+      const hit = res.results.find((r) => r.ptr === 'log:sess-main#seq=1');
+      assert.ok(hit, '应命中主源结果');
+      assert.ok(hit.channels.includes('vector'), '主源结果必须携带 vector 通道命中');
+
+      // 显式指定空副源时，诚实报告 ECHO_WINDOW_SOURCE_EMPTY 降级
+      const emptyOnly = await echoHybridSearch(db, '星海光谱校准', {
+        echoSourceId: 'src-aux-empty',
+        modelKey: reg.modelKey,
+        queryVector: new Float32Array([0.8, 0.6, 0, 0]),
+        preferMetaOnly: true,
+      });
+      assert.equal(emptyOnly.channels.vector.available, false);
+      assert.equal(emptyOnly.channels.vector.degraded, true);
+      assert.equal(emptyOnly.channels.vector.reason, 'ECHO_WINDOW_SOURCE_EMPTY');
+    } finally {
+      store.close();
+    }
+  } finally {
+    cleanupDir(dir);
+  }
+});
+
+test('9. CLI flag 精确符号召回与跨表级联废止时间/否定守卫回归', async () => {
+  const iCli = classifyQueryIntent('隐私守卫 CLI 的 --check-dir 加上 --check-ids 有什么效果？');
+  assert.equal(iCli.intent, 'exact_symbol');
+  assert.ok(iCli.exactSymbols.includes('--check-dir'));
+  assert.ok(iCli.exactSymbols.includes('--check-ids'));
+
+  const iNeg = classifyQueryIntent('为什么纯 ASCII 查询不允许走 FTS5 整词预筛？');
+  assert.equal(iNeg.hasNegation, true);
+  assert.ok(iNeg.negationTerms.includes('不允许'));
+});

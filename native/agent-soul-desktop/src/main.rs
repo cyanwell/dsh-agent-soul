@@ -3565,6 +3565,9 @@ impl AgentSoulApp {
                 }
                 | ApiExtEvent::SessionDeleted {
                     result: Ok(ref v), ..
+                }
+                | ApiExtEvent::SessionUpdated {
+                    result: Ok(ref v), ..
                 } if v.get("ok").and_then(|x| x.as_bool()) == Some(true) => {
                     self.api.fetch_sessions();
                     if self.chat.show_archived {

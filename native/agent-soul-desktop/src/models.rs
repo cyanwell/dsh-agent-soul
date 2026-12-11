@@ -1615,6 +1615,12 @@ pub enum TurnStreamEvent {
         stage: Option<String>,
         reason: String,
     },
+    /// v3.0.2 Harness 自动起标题实时推送事件
+    SessionTitle {
+        session_id: Option<String>,
+        title: String,
+        auto_titled: bool,
+    },
     /// v2.0.0 每步 Prompt Prefix Cache 稳定性 + 服务端缓存命中率 + 六槽位分布遥测事件
     CacheTelemetry(CacheTelemetrySnapshot),
     Error {
@@ -1641,6 +1647,7 @@ impl TurnStreamEvent {
             | Self::FocusUpdate { session_id, .. }
             | Self::StepsUpdate { session_id, .. }
             | Self::ArtifactEvent { session_id, .. }
+            | Self::SessionTitle { session_id, .. }
             | Self::End { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
             _ => None,
         }
@@ -1674,6 +1681,30 @@ impl TurnStreamEvent {
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
             }),
+            "session_title" => {
+                let title = obj
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                Some(Self::SessionTitle {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    title,
+                    auto_titled: obj
+                        .get("autoTitled")
+                        .or_else(|| obj.get("auto_titled"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(true),
+                })
+            }
             "step" => Some(Self::Step {
                 step: obj.get("step").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 max_steps: obj
@@ -2176,6 +2207,128 @@ pub struct SessionMeta {
     pub bytes: Option<u64>,
     #[serde(default)]
     pub frames: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub is_native: Option<bool>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub auto_titled: bool,
+    #[serde(default)]
+    pub title_locked: bool,
+    #[serde(default)]
+    pub updated_at: Option<f64>,
+    #[serde(default)]
+    pub message_count: Option<u64>,
+}
+
+#[allow(dead_code)]
+impl SessionMeta {
+    /// 识别会话是否为 AgentSoul 原生会话（优先读后端 `isNative`，缺失时按统一前缀规则向后兼容旧 Core）。
+    pub fn resolved_is_native(&self) -> bool {
+        if let Some(native) = self.is_native {
+            return native;
+        }
+        if let Some(src) = self.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let low = src.to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                "native" | "soul" | "desktop" | "web" | "v4" | "agentsoul"
+            ) {
+                return false;
+            }
+        }
+        Self::infer_external_source_from_id(&self.id).is_none()
+    }
+
+    pub fn infer_external_source_from_id(id: &str) -> Option<&'static str> {
+        let low = id.trim().to_ascii_lowercase();
+        let has_prefix = |p: &str| {
+            low.strip_prefix(p).is_some_and(|rest| {
+                rest.starts_with('-')
+                    || rest.starts_with('_')
+                    || rest.starts_with(':')
+                    || rest.starts_with('.')
+            })
+        };
+        if has_prefix("agy") || has_prefix("antigravity") {
+            Some("agy")
+        } else if has_prefix("ab") || has_prefix("aurabot") || has_prefix("qq") {
+            Some("aurabot")
+        } else if has_prefix("dsh") {
+            Some("dsh")
+        } else if has_prefix("wb") || has_prefix("workbuddy") {
+            Some("wb")
+        } else if has_prefix("claude") || has_prefix("cc") {
+            Some("claude")
+        } else if has_prefix("codex") {
+            Some("codex")
+        } else if has_prefix("cursor") {
+            Some("cursor")
+        } else if has_prefix("gemini") {
+            Some("gemini")
+        } else if has_prefix("windsurf") {
+            Some("windsurf")
+        } else if has_prefix("cline") {
+            Some("cline")
+        } else if has_prefix("opencode") {
+            Some("opencode")
+        } else if has_prefix("ext")
+            || has_prefix("external")
+            || has_prefix("mirror")
+            || has_prefix("sync")
+        {
+            Some("external")
+        } else {
+            None
+        }
+    }
+
+    /// 外部平台紧凑展示标签（原生会话返回 `None`）。
+    pub fn resolved_source_tag(&self) -> Option<&'static str> {
+        if self.resolved_is_native() {
+            return None;
+        }
+        let key = self
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("native"))
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| Self::infer_external_source_from_id(&self.id).map(str::to_string))
+            .unwrap_or_else(|| "external".to_string());
+        Some(match key.as_str() {
+            "agy" | "antigravity" => "AGY",
+            "aurabot" | "ab" | "qq" => "AuraBot",
+            "dsh" => "DSH",
+            "wb" | "workbuddy" => "WB",
+            "claude" | "cc" => "Claude",
+            "codex" => "Codex",
+            "cursor" => "Cursor",
+            "gemini" => "Gemini",
+            "windsurf" => "Windsurf",
+            "cline" => "Cline",
+            "opencode" => "OpenCode",
+            _ => "外部",
+        })
+    }
+
+    /// 统一活跃时间戳（毫秒）。
+    pub fn activity_ts_ms(&self) -> Option<f64> {
+        if let Some(u) = self.updated_at.filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(u);
+        }
+        if let Some(m) = self.mtime.filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(m);
+        }
+        if let Some(v) = self.created_at.as_ref() {
+            if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                return Some(n);
+            }
+        }
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -2186,6 +2339,10 @@ pub struct SessionsListResponse {
     pub ok: Option<bool>,
     #[serde(default)]
     pub sessions: Vec<SessionMeta>,
+    #[serde(default)]
+    pub native_count: Option<usize>,
+    #[serde(default)]
+    pub external_count: Option<usize>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -2204,6 +2361,14 @@ pub struct SessionHeader {
     pub v: Option<u32>,
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub auto_titled: Option<bool>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -2713,6 +2878,7 @@ pub struct AurabotStatusResponse {
 /// 兼容 `/aurabot/api/state` 与 `/aurabot/api/save` 的 `sessions` 字段：
 /// 真实后端 `hub.sessions()` 返回按 `chatId` 索引的对象 `{ "private:10001": { ... } }`，
 /// 同时向后兼容数组 `[ { ... } ]` 与 `null`。
+#[allow(dead_code)]
 fn de_aurabot_sessions<'de, D>(d: D) -> Result<Vec<Value>, D::Error>
 where
     D: Deserializer<'de>,
