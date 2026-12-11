@@ -27,6 +27,7 @@
 //   ★ 写向量/删向量的路径会**主动失效**本进程内的缓存，所以同进程的写不会读旧值。
 
 import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { makePtr } from './ptr.mjs';
 import { injectedSqlWhere, readWindowVectorState } from './echo-windows.mjs';
 import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapshot.mjs';
@@ -34,12 +35,21 @@ import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapsh
 const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
 
 const ENV_TTL = 'AGENT_SOUL_ECHO_VECTOR_CACHE_TTL_MS';
+const ENV_MAX_ENTRIES = 'AGENT_SOUL_ECHO_VECTOR_CACHE_MAX_ENTRIES';
+const DEFAULT_MAX_CACHED_MATRICES = 2;
+
+function maxCachedMatrices() {
+  const raw = process.env[ENV_MAX_ENTRIES];
+  if (raw === undefined || raw === '') return DEFAULT_MAX_CACHED_MATRICES;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.trunc(n) : DEFAULT_MAX_CACHED_MATRICES;
+}
 
 function ttlMs() {
   const raw = process.env[ENV_TTL];
-  if (raw === undefined || raw === '') return 3000;
+  if (raw === undefined || raw === '') return 30000;
   const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? n : 3000;
+  return Number.isFinite(n) && n >= 0 ? n : 30000;
 }
 
 function cacheDisabled() {
@@ -47,12 +57,103 @@ function cacheDisabled() {
   return raw === 'off' || raw === '0' || raw === 'false';
 }
 
-/** key → entry。entry 里带自己的指纹与装载时间。 */
-const stores = new Map();
+/**
+ * 进程内向量矩阵缓存仓库：
+ * - 磁盘 SQLite 文件按规范化路径共享（pathStores），解决短生命周期只读连接
+ *   （如 EchoMemoryKernel.recall / HTTP Worker 每次新建 readonly DatabaseSync）
+ *   反复 cache miss 并在大库上重扫 echo_words 指纹的 10s 级尖峰，同时杜绝旧 db 句柄强引用泄漏；
+ * - 内存库（:memory: / 临时无路径连接）按连接对象隔离在 memStores（WeakMap），自动随 GC 回收。
+ */
+const pathStores = new Map();
+let memStores = new WeakMap();
+const dbKeyMemo = new WeakMap();
+let lruAccessSeq = 0;
+
+function touchStoreEntry(s, key, value) {
+  lruAccessSeq += 1;
+  if (value && typeof value === 'object') value._lruSeq = lruAccessSeq;
+  // Map 保持插入顺序：删后再插把该项移到 LRU 最新端
+  s.entries.delete(key);
+  s.entries.set(key, value);
+}
+
+function evictPathStoresIfNeeded() {
+  const cap = maxCachedMatrices();
+  let total = 0;
+  for (const s of pathStores.values()) total += s.entries.size;
+  while (total > cap) {
+    let oldestStore = null;
+    let oldestPathKey = null;
+    let oldestEntryKey = null;
+    let oldestSeq = Infinity;
+    for (const [pk, s] of pathStores.entries()) {
+      for (const [ek, val] of s.entries.entries()) {
+        const seq = val && Number.isFinite(val._lruSeq) ? val._lruSeq : 0;
+        if (seq < oldestSeq) {
+          oldestSeq = seq;
+          oldestStore = s;
+          oldestPathKey = pk;
+          oldestEntryKey = ek;
+        }
+      }
+    }
+    if (!oldestStore || oldestEntryKey === null) break;
+    oldestStore.entries.delete(oldestEntryKey);
+    if (oldestStore.entries.size === 0 && oldestPathKey !== null) {
+      pathStores.delete(oldestPathKey);
+    }
+    total -= 1;
+  }
+}
+
+function setStoreEntry(s, key, value) {
+  touchStoreEntry(s, key, value);
+  if (s.pathKey !== ':memory:') {
+    evictPathStoresIfNeeded();
+  } else {
+    const cap = maxCachedMatrices();
+    while (s.entries.size > cap) {
+      const oldestKey = s.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      s.entries.delete(oldestKey);
+    }
+  }
+}
+
+function resolveDbPathKey(db) {
+  if (!db || typeof db !== 'object') return null;
+  if (dbKeyMemo.has(db)) return dbKeyMemo.get(db);
+  let resolved = null;
+  try {
+    const rows = db.prepare('PRAGMA database_list').all();
+    const main = rows.find((r) => r.name === 'main') || rows[0];
+    const file = main && main.file ? String(main.file).trim() : '';
+    if (file && file !== ':memory:') {
+      const abs = path.resolve(file);
+      resolved = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    }
+  } catch {
+    resolved = null;
+  }
+  dbKeyMemo.set(db, resolved);
+  return resolved;
+}
+
+function getExistingStore(db) {
+  const pathKey = resolveDbPathKey(db);
+  if (pathKey) return pathStores.get(pathKey) || null;
+  return (db && typeof db === 'object') ? (memStores.get(db) || null) : null;
+}
 
 function storeFor(db) {
-  let s = stores.get(db);
-  if (!s) { s = { entries: new Map(), order: [] }; stores.set(db, s); }
+  const pathKey = resolveDbPathKey(db);
+  if (pathKey) {
+    let s = pathStores.get(pathKey);
+    if (!s) { s = { pathKey, entries: new Map() }; pathStores.set(pathKey, s); }
+    return s;
+  }
+  let s = memStores.get(db);
+  if (!s) { s = { pathKey: ':memory:', entries: new Map() }; memStores.set(db, s); }
   return s;
 }
 
@@ -239,11 +340,13 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     cacheAuthority(db, hit, 'ECHO_WINDOW_STALE');
     if (Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision && now - hit.checkedAt < ttlMs()) {
       assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'cached TTL hit');
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     if (vectorFingerprint(db, 'window', echoSourceId, modelKey) === hit.fingerprint && Number(hit.windowRevision || 0) === windowState.revision && Number(hit.rebuildRevision || 0) === windowState.rebuildRevision) {
       assertWindowStateStable(db, echoSourceId, modelKey, windowState, 'fingerprint hit');
       hit.checkedAt = now;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     // 2026-11-27: the window set grew -> append the new rows instead of rebuilding.
@@ -257,6 +360,7 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
       hit.sourceGeneration = readEchoAuthority(db, echoSourceId, 'ECHO_WINDOW_STALE').generation;
       windowAppendStats.appended += grew;
       windowAppendStats.calls += 1;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
     windowAppendStats.fallbacks += 1;
@@ -270,7 +374,8 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     kind: 'window', echoSourceId, modelKey,
     fingerprint: windowSnapshotFingerprint(fpNow, windowState, authority.generation, wordFpNow),
   }, decodeWindowSnapshot);
-  if (fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && windowSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap)) {
+  const snapVerified = fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && Number.isSafeInteger(fromSnap.n) && fromSnap.n > 0 && (!strictMode() || windowSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap));
+  if (snapVerified) {
     fromSnap.sourceId = authority.sourceId;
     fromSnap.authority = authority;
     fromSnap.modelKey = modelKey;
@@ -281,7 +386,8 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     if (fromSnap.capacity === undefined) fromSnap.capacity = fromSnap.n;
     if (fromSnap.sessionIdx === undefined) { const mi = new Map(); for (let i = 0; i < fromSnap.sessions.length; i += 1) mi.set(fromSnap.sessions[i], i); fromSnap.sessionIdx = mi; }
     if (fromSnap.coveredMaxWordOrd === undefined) { let c = -1; for (let k = 0; k < fromSnap.n; k += 1) if (fromSnap.wordOrd[k] > c) c = fromSnap.wordOrd[k]; fromSnap.coveredMaxWordOrd = c; }
-    s.entries.set(key, fromSnap);
+    fromSnap.checkedAt = Date.now();
+    setStoreEntry(s, key, fromSnap);
     return fromSnap;
   }
 
@@ -321,7 +427,8 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     if (grew > 0) {
       windowAppendStats.calls += 1;
       windowAppendStats.appended += grew;
-      s.entries.set(key, stale);
+      stale.checkedAt = Date.now();
+      setStoreEntry(s, key, stale);
       // 2026-11-27: do NOT rewrite the 880 MB snapshot on every append - measured 3.8 s
       // of the 5.6 s cold path was that rewrite. The snapshot stays as the old base and
       // each new process simply appends its delta again (a few dozen rows, milliseconds).
@@ -347,8 +454,9 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
   built.authority = authority;
   built.modelKey = modelKey;
   built.wordFingerprint = wordFpNow;
-  s.entries.set(key, built);
+  setStoreEntry(s, key, built);
   writeWindowSnapshot(db, echoSourceId, modelKey, built);
+  built.checkedAt = Date.now();
   return built;
 }
 
@@ -549,9 +657,13 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
   if (hit && Number(hit.sourceGeneration) !== readEchoAuthority(db, echoSourceId, 'ECHO_VECTOR_STALE').generation) { s.entries.delete(key); hit = null; }
   if (hit) {
     cacheAuthority(db, hit, 'ECHO_VECTOR_STALE');
-    if (now - hit.checkedAt < ttlMs()) return hit;
+    if (now - hit.checkedAt < ttlMs()) {
+      touchStoreEntry(s, key, hit);
+      return hit;
+    }
     if (vectorFingerprint(db, 'word', echoSourceId, modelKey) === hit.fingerprint) {
       hit.checkedAt = now;
+      touchStoreEntry(s, key, hit);
       return hit;
     }
   }
@@ -569,7 +681,7 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
     fromSnap.authority = authority;
     fromSnap.modelKey = modelKey;
     fromSnap.fingerprint = fpNow;
-    s.entries.set(key, fromSnap);
+    setStoreEntry(s, key, fromSnap);
     return fromSnap;
   }
 
@@ -579,7 +691,7 @@ export function loadWordMatrix(db, echoSourceId, modelKey) {
   built.authority = authority;
   built.modelKey = modelKey;
   built.wordFingerprint = wordFpNow;
-  s.entries.set(key, built);
+  setStoreEntry(s, key, built);
   writeWordSnapshot(db, echoSourceId, modelKey, built);
   return built;
 }
@@ -653,7 +765,7 @@ function buildWordMatrix(db, echoSourceId, modelKey) {
 export function invalidateVectorCache(db, echoSourceId, modelKey) {
   // ★ 快照是「落盘的缓存」，也要一起丢 —— 否则下一个进程会把旧矩阵读回来。
   dropSnapshots(db, echoSourceId, modelKey);
-  const s = stores.get(db);
+  const s = getExistingStore(db);
   if (!s) return 0;
   if (echoSourceId === undefined && modelKey === undefined) {
     const n = s.entries.size;
@@ -986,9 +1098,10 @@ export function assertFreshRows(db, kind, echoSourceId, modelKey, wordOrds) {
 /** 诊断用：当前进程内的缓存清单。 */
 export function vectorCacheStats() {
   const out = [];
-  for (const [db, s] of stores.entries()) {
+  for (const [pathKey, s] of pathStores.entries()) {
     for (const [k, v] of s.entries.entries()) {
       out.push({
+        dbPath: pathKey,
         key: k,
         rows: v.n,
         dim: v.dim,
@@ -1003,5 +1116,6 @@ export function vectorCacheStats() {
 
 /** 测试/维护用：彻底清空（含连接表）。 */
 export function clearVectorCacheAll() {
-  stores.clear();
+  pathStores.clear();
+  memStores = new WeakMap();
 }

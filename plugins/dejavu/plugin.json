@@ -1,7 +1,7 @@
 {
   "id": "dejavu",
   "name": "既视感 3.0（认识卡召回 + 新会话记忆初始化）",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "AgentSoul v4 记忆激活与新会话连续性插件：本地 BGE-small-zh CLS 认识卡低延迟召回、G7 量化冲突状态机异步提炼、跨会话种子孵化池与一次性 Arm-and-Fire 新会话真实记忆初始化。",
   "category": "memory",
   "main": "index.mjs",

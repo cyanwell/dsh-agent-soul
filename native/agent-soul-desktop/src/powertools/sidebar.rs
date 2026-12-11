@@ -792,7 +792,10 @@ impl OverviewSidebar {
         // 状态球推进：动画态 30fps 足够细腻；终态收敛期间全速，收敛后停帧不再请求重绘。
         // ★ 只在球真正可见时推进（细栏总显示迷你球；卡片里要「任务进度」展开才显示），看不见就不占 CPU。
         let card_visible = !hidden && (self.pinned || now < self.peek_until);
-        let orb_visible = !hidden && (!self.pinned || self.open_progress);
+        let orb_visible = !hidden
+            && (!self.pinned || self.open_progress)
+            && !crate::theme::is_low_power_lite_mode()
+            && crate::theme::active_motion_mode() != crate::theme::MotionMode::Off;
         if orb_visible {
             if self.step_orb(view.mode, now) {
                 if view.mode.is_animated() {
@@ -811,7 +814,12 @@ impl OverviewSidebar {
             && self.open_progress
             && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
         {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            let ms = if crate::theme::is_low_power_lite_mode() {
+                500
+            } else {
+                100
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
         let card_w = sidebar_width(viewport_w);
@@ -865,7 +873,12 @@ impl OverviewSidebar {
                 self.peek_until = now + 0.35;
             }
             let want = now < self.peek_until;
-            let fade = ctx.animate_bool_with_time(Id::new("pt_overview_peek_fade"), want, 0.15);
+            let fade = crate::ui_motion::animate_bool(
+                ctx,
+                Id::new("pt_overview_peek_fade"),
+                want,
+                0.15,
+            );
             if want {
                 ctx.request_repaint_after(Duration::from_secs_f64(
                     (self.peek_until - now).clamp(0.02, 0.4),
@@ -891,6 +904,94 @@ impl OverviewSidebar {
                 self.peek_hovered = false;
             }
         }
+        action
+    }
+
+    /// v2.2 嵌入式遥测视图：直接绘制在右翼 Inspector 的「引擎遥测」Tab 内，不创建独立 `SidePanel`。
+    pub fn show_embedded(
+        &mut self,
+        ui: &mut Ui,
+        client: &PtClient,
+        next_seq: &mut u64,
+        chat: &ChatPanelState,
+    ) -> Option<SidebarAction> {
+        let ctx = ui.ctx().clone();
+        let t = crate::onyx::onyx();
+        let now = ctx.input(|i| i.time);
+        let now_ms = wall_ms();
+        let local = LocalTurn::from_chat(chat);
+        let hidden = ctx.input(|i| i.viewport().minimized == Some(true));
+
+        if !hidden {
+            if let Some(wait) = self.tick_poll(
+                client,
+                next_seq,
+                now,
+                chat.selected_session_id.as_deref(),
+                chat.streaming,
+            ) {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait.clamp(0.05, 300.0)));
+            }
+        }
+
+        let live_age_ms = if self.live.is_some() {
+            ((now - self.live_at) * 1000.0).max(0.0)
+        } else {
+            0.0
+        };
+        let view = build_progress_view(
+            self.live.as_ref(),
+            self.live_error.as_ref(),
+            &local,
+            now_ms,
+            live_age_ms,
+        );
+
+        let lite_or_no_motion = crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off;
+        if !hidden && self.open_progress && !lite_or_no_motion {
+            if self.step_orb(view.mode, now) {
+                if view.mode.is_animated() {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            self.orb.set_mode(view.mode);
+            self.orb_clock = None;
+        }
+
+        let running_trail = view.trail.iter().any(|r| r.status == TrailStatus::Running);
+        if !hidden
+            && self.open_progress
+            && (running_trail || (view.elapsed_ms.is_some() && view.mode.is_animated()))
+        {
+            let ms = if lite_or_no_motion { 500 } else { 100 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
+        }
+
+        let avail_w = ui.available_width().max(240.0);
+        let mut action = None;
+        Frame::NONE
+            .fill(t.card)
+            .stroke(Stroke::new(1.0_f32, t.border))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(Margin::symmetric(2, 6))
+            .show(ui, |ui| {
+                apply_onyx_style(ui.style_mut(), t);
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                ui.set_width((avail_w - 6.0).max(220.0));
+                if let Some(a) = self.nav_rows(ui, t) {
+                    action = Some(a);
+                }
+                self.subagents_section(ui, t);
+                self.background_section(ui, t);
+                self.progress_section(ui, t, &view, now);
+                if let Some(a) = self.quota_section(ui, t) {
+                    action = Some(a);
+                }
+            });
         action
     }
 
@@ -1041,11 +1142,15 @@ impl OverviewSidebar {
             Rect::from_center_size(pos2(rect.right() - 8.0 - 11.0, cy), vec2(22.0, 22.0));
         let pin_rect = more_rect.translate(vec2(-24.0, 0.0));
 
-        let pin_rot = ui.ctx().animate_value_with_time(
-            Id::new("pt_overview_pin_rot"),
-            if self.pinned { 0.0 } else { 35.0 },
-            0.14,
-        );
+        let pin_rot = if crate::theme::active_motion_mode() == crate::theme::MotionMode::Off {
+            if self.pinned { 0.0 } else { 35.0 }
+        } else {
+            ui.ctx().animate_value_with_time(
+                Id::new("pt_overview_pin_rot"),
+                if self.pinned { 0.0 } else { 35.0 },
+                0.14,
+            )
+        };
         let pin = super::widgets::icon_button_at(
             ui,
             pin_rect,
@@ -1178,9 +1283,12 @@ impl OverviewSidebar {
                 vec2(w - 8.0, 32.0),
             );
             let resp = ui.interact(r, Id::new(("pt_overview_nav", i)), Sense::click());
-            let hov = ui
-                .ctx()
-                .animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
+            let hov = crate::ui_motion::animate_bool(
+                ui.ctx(),
+                resp.id.with("hov"),
+                resp.hovered(),
+                0.12,
+            );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -1234,14 +1342,18 @@ impl OverviewSidebar {
             pos2(outer.right() - 4.0, outer.bottom() - 4.0),
         );
         let resp = ui.interact(toggle, Id::new(("pt_overview_sec", key)), Sense::click());
-        let hov = ui.ctx().animate_bool_with_time(
+        let hov = crate::ui_motion::animate_bool(
+            ui.ctx(),
             resp.id.with("hov"),
             resp.hovered() || resp.has_focus(),
             0.15,
         );
-        let rot = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("rot"), expanded, 0.15);
+        let rot = crate::ui_motion::animate_bool(
+            ui.ctx(),
+            resp.id.with("rot"),
+            expanded,
+            0.15,
+        );
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }

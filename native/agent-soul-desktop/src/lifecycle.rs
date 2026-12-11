@@ -19,13 +19,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Windows 主工作台单实例命名互斥量（用户会话隔离 `Local\`，避免误拦其他会话）。
+/// Windows 单实例命名互斥量（用户会话隔离 `Local\`，避免误拦其他会话）。
 #[allow(dead_code)]
 pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\AgentSoulNative.SingleInstance";
-
-/// Windows 独立桌宠单实例命名互斥量（与主工作台隔离，支持主窗关闭后桌宠独立常驻）。
-#[allow(dead_code)]
-pub const PET_INSTANCE_MUTEX_NAME: &str = "Local\\AgentSoulNative.PetInstance";
 
 /// 单实例检测环境变量开关：设为 `1` 时跳过单实例拦截（供自动化测试与多开调试使用）。
 pub const NO_SINGLE_INSTANCE_ENV: &str = "AGENT_SOUL_NO_SINGLE_INSTANCE";
@@ -62,19 +58,13 @@ impl SingleInstanceGuard {
     ///   唤起已有窗口到前台，并返回 `SingleInstanceOutcome::AlreadyRunning`。
     #[allow(dead_code)]
     pub fn acquire(self_check: bool) -> SingleInstanceOutcome {
-        Self::acquire_for_mode(self_check, false)
-    }
-
-    /// 按运行形态获取独立单实例锁：主工作台与 `--pet` 独立桌宠互不阻塞。
-    #[allow(dead_code)]
-    pub fn acquire_for_mode(self_check: bool, pet_mode: bool) -> SingleInstanceOutcome {
         let env_val = env::var(NO_SINGLE_INSTANCE_ENV).ok();
-        let mutex_name = if pet_mode {
-            PET_INSTANCE_MUTEX_NAME
-        } else {
-            SINGLE_INSTANCE_MUTEX_NAME
-        };
-        Self::acquire_with_options(mutex_name, self_check, env_val.as_deref(), true)
+        Self::acquire_with_options(
+            SINGLE_INSTANCE_MUTEX_NAME,
+            self_check,
+            env_val.as_deref(),
+            true,
+        )
     }
 
     #[allow(dead_code)]
@@ -123,11 +113,7 @@ impl SingleInstanceGuard {
                 if last_err == ERROR_ALREADY_EXISTS {
                     CloseHandle(handle);
                     let focused_existing = if focus_on_duplicate {
-                        if mutex_name == PET_INSTANCE_MUTEX_NAME {
-                            focus_existing_pet_window()
-                        } else {
-                            focus_existing_native_window()
-                        }
+                        focus_existing_native_window()
                     } else {
                         false
                     };
@@ -168,20 +154,26 @@ fn is_single_instance_bypass_enabled(val: Option<&str>) -> bool {
     )
 }
 
-/// 窗口标题匹配优先级：优先命中 `AgentSoul Native`，次选 `AgentSoul`（排除安装器/卸载窗与桌宠子窗）。
+/// 窗口标题匹配优先级：优先命中 `AgentSoul Native`，次选 `AgentSoul`（排除安装器/卸载窗）。
+///
+/// ★ FIX(tray-host-excluded)：必须排除托盘宿主窗口。
+///   托盘线程用 `CreateWindowExW(style = 0)` 建了一个标题为 `AgentSoulTrayHost` 的
+///   隐藏消息窗口（类名 `AgentSoulTrayHostClass`），它的标题同样含 "AgentSoul"，
+///   于是会命中下面第二档。而主窗口被 `hide_to_tray` 用 `ViewportCommand::Visible(false)`
+///   隐藏后 `IsWindowVisible == false`，两者并列在最低档（1），
+///   `EnumWindows` 谁先枚举到谁就胜出 —— 一旦托盘宿主胜出，
+///   `focus_current_process_native_window` 就会对它执行 `ShowWindow(SW_SHOW)`，
+///   屏幕上便弹出一个标题为 `AgentSoulTrayHost` 的空白窗口，主窗口依旧不出现。
 fn window_title_match_priority(title: &str, visible: bool) -> Option<u8> {
     let trimmed = title.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.contains("安装向导")
-        || trimmed.contains("安装器")
-        || trimmed.contains("卸载")
-        || trimmed.contains("桌宠陪伴设定")
-    {
+    // ★ FIX(tray-host-excluded)：排除托盘宿主（隐藏消息窗，绝不能当主窗唤起）
+    if trimmed.contains("AgentSoulTrayHost") {
         return None;
     }
-    if trimmed.contains("AgentSoul Pet") || trimmed.starts_with("AgentSoulPet::") {
+    if trimmed.contains("安装向导") || trimmed.contains("安装器") || trimmed.contains("卸载") {
         return None;
     }
     if trimmed.contains("AgentSoul Native") {
@@ -193,66 +185,15 @@ fn window_title_match_priority(title: &str, visible: bool) -> Option<u8> {
     None
 }
 
-/// 进程名 + 窗口标题双重校验：仅匹配 `AgentSoulNative.exe` 进程的主工作台顶层窗，
-/// 彻底杜绝把记事本/资源管理器/浏览器中含 `AgentSoul` 字样的窗口误当成主窗。
-pub(crate) fn is_main_window_process_and_title(
-    exe_basename: &str,
-    title: &str,
-    visible: bool,
-) -> Option<u8> {
-    let base = exe_basename
-        .trim()
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if base != "agentsoulnative.exe" {
-        return None;
-    }
-    window_title_match_priority(title, visible)
-}
-
-#[cfg(windows)]
-fn query_process_image_basename(pid: u32) -> Option<String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0;
-        let _ = CloseHandle(handle);
-        if !ok || len == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let base = full
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(&full)
-            .to_string();
-        Some(base)
-    }
-}
-
-/// 通过 Win32 `EnumWindows` 寻找已有 `AgentSoulNative.exe` 主工作台顶层窗口，
-/// 最小化时执行 `SW_RESTORE`，已展开时执行 `SW_SHOW` + `BringWindowToTop` + `SetForegroundWindow` 唤起至前台。
+/// 通过 Win32 `EnumWindows` 寻找标题包含 `AgentSoul Native` 或 `AgentSoul` 的已有顶层窗口，
+/// 执行 `ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 将其唤起至前台。
 #[cfg(windows)]
 #[allow(dead_code)]
 pub fn focus_existing_native_window() -> bool {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-        ShowWindow, SW_RESTORE, SW_SHOW,
+        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     struct SearchState {
@@ -280,10 +221,7 @@ pub fn focus_existing_native_window() -> bool {
         }
         let title = String::from_utf16_lossy(&buf[..copied as usize]);
         let visible = IsWindowVisible(hwnd) != 0;
-        let Some(exe_name) = query_process_image_basename(pid) else {
-            return 1;
-        };
-        if let Some(priority) = is_main_window_process_and_title(&exe_name, &title, visible) {
+        if let Some(priority) = window_title_match_priority(&title, visible) {
             if priority > state.best_priority {
                 state.best_hwnd = hwnd;
                 state.best_pid = pid;
@@ -311,14 +249,8 @@ pub fn focus_existing_native_window() -> bool {
         if state.best_pid != 0 {
             let _ = AllowSetForegroundWindow(state.best_pid);
         }
-        if IsIconic(state.best_hwnd) != 0 {
-            let _ = ShowWindow(state.best_hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(state.best_hwnd, SW_SHOW);
-        }
-        let _ = BringWindowToTop(state.best_hwnd);
-        let _ = SetForegroundWindow(state.best_hwnd);
-        true
+        let _ = ShowWindow(state.best_hwnd, SW_RESTORE);
+        SetForegroundWindow(state.best_hwnd) != 0
     }
 }
 
@@ -326,217 +258,6 @@ pub fn focus_existing_native_window() -> bool {
 #[allow(dead_code)]
 pub fn focus_existing_native_window() -> bool {
     false
-}
-
-/// 唤起已运行的独立桌宠窗口（标题包含 `AgentSoul Pet`）。
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn focus_existing_pet_window() -> bool {
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
-
-    struct PetSearch {
-        self_pid: u32,
-        hwnd: HWND,
-        pid: u32,
-    }
-
-    unsafe extern "system" fn enum_pet(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let st = &mut *(lparam as *mut PetSearch);
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 || pid == st.self_pid {
-            return 1;
-        }
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return 1;
-        }
-        let mut buf = vec![0u16; (len as usize) + 1];
-        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if n <= 0 {
-            return 1;
-        }
-        let title = String::from_utf16_lossy(&buf[..n as usize]);
-        if title.contains("AgentSoul Pet") && !title.contains("AgentSoul Pet Wing") {
-            st.hwnd = hwnd;
-            st.pid = pid;
-            return 0;
-        }
-        1
-    }
-
-    let mut st = PetSearch {
-        self_pid: std::process::id(),
-        hwnd: std::ptr::null_mut(),
-        pid: 0,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_pet), (&mut st as *mut PetSearch) as LPARAM);
-        if st.hwnd.is_null() {
-            return false;
-        }
-        if st.pid != 0 {
-            let _ = AllowSetForegroundWindow(st.pid);
-        }
-        let _ = ShowWindow(st.hwnd, SW_RESTORE);
-        SetForegroundWindow(st.hwnd) != 0
-    }
-}
-
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub fn focus_existing_pet_window() -> bool {
-    false
-}
-
-/// 跨进程拉起同二进制另一形态（主窗 → `--pet` 独立桌宠，或桌宠 → 主工作台）；
-/// 若对端已在运行，其单实例互斥锁会自动把已有窗口唤起至前台。
-pub fn spawn_sibling_mode(launch_pet: bool, cfg: &LaunchConfig) -> Result<(), String> {
-    spawn_sibling_mode_with_session(launch_pet, cfg, None)
-}
-
-/// 跨进程拉起同二进制另一形态，并可选附带 `--session <sid>` 以便主工作台直达对应会话（如陪伴会话或后台委派满血会话）。
-/// 若目标形态（主工作台或独立桌宠）已经打开，直接把已有窗口唤起至前台，绝不重复起新进程。
-pub fn spawn_sibling_mode_with_session(
-    launch_pet: bool,
-    cfg: &LaunchConfig,
-    focus_session_id: Option<&str>,
-) -> Result<(), String> {
-    if launch_pet {
-        if focus_existing_pet_window() {
-            return Ok(());
-        }
-    } else if focus_existing_native_window() {
-        return Ok(());
-    }
-
-    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
-    let mut cmd = Command::new(exe);
-    // 绝不把开发脚本中可能存在的 AGENT_SOUL_NO_SINGLE_INSTANCE=1 透传给新主窗，防止重复多开
-    cmd.env_remove(NO_SINGLE_INSTANCE_ENV);
-    if launch_pet {
-        cmd.arg("--pet");
-    }
-    cmd.arg("--port").arg(cfg.port.to_string());
-    if !launch_pet {
-        if let Some(sid) = focus_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--session").arg(sid);
-        }
-    }
-    if !cfg.auto_start_core {
-        cmd.arg("--no-autostart");
-    }
-    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.env("AGENT_SOUL_TOKEN", tok);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("拉起对端进程失败: {e}"))
-}
-
-/// Phase 0 同进程多视口 WGL 异常回退环境变量开关：
-/// 设为 `1` / `true` 时请求启用独立子进程实心侧翼回退线（须配合 `PET_SIBLING_WING_ENTRY_READY == true` 生效）。
-pub const PET_SIBLING_WING_ENV: &str = "AGENT_SOUL_PET_SIBLING_WING";
-
-/// 独立子进程 `--pet-wing` 实心侧翼入口就绪标志：
-/// Phase 1 已在 `config.rs` / `pet_app.rs` / `main.rs` 完整打通 `--pet-wing` 轻量独立非透明实心侧翼路由，
-/// 复用与主窗/`--pet` 相同的 Core HTTP API 与 Token，绝不误拉起 1360x860 主工作台。
-pub const PET_SIBLING_WING_ENTRY_READY: bool = true;
-
-pub fn is_pet_sibling_wing_forced() -> bool {
-    let val = env::var(PET_SIBLING_WING_ENV).ok();
-    is_single_instance_bypass_enabled(val.as_deref())
-}
-
-/// 构造 WGL 异常回退线独立侧翼子进程的启动参数（纯函数便于无头单测）。
-#[allow(dead_code)]
-pub fn build_pet_sibling_wing_args(
-    cfg: &LaunchConfig,
-    session_id: Option<&str>,
-    anchor_pos: Option<[i32; 2]>,
-) -> Vec<String> {
-    let mut args = vec![
-        "--pet-wing".to_string(),
-        "--port".to_string(),
-        cfg.port.to_string(),
-    ];
-    if !cfg.auto_start_core {
-        args.push("--no-autostart".to_string());
-    }
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--session".to_string());
-        args.push(sid.to_string());
-    }
-    if let Some([x, y]) = anchor_pos {
-        args.push("--anchor".to_string());
-        args.push(format!("{x},{y}"));
-    }
-    args
-}
-
-/// WGL 多视口运行期异常回退接口：以独立子进程拉起实心侧翼窗（复用 `spawn_sibling_mode` 同二进制架构，
-/// 并通过 `AGENT_SOUL_NO_SINGLE_INSTANCE=1` 避免与当前 `--pet` 单实例锁冲突）。
-/// 当 `PET_SIBLING_WING_ENTRY_READY == false` 时硬拦截并返回明确错误，绝不误拉起完整主工作台。
-#[allow(dead_code)]
-pub fn spawn_pet_sibling_wing(
-    cfg: &LaunchConfig,
-    session_id: Option<&str>,
-    anchor_pos: Option<[i32; 2]>,
-) -> Result<(), String> {
-    if !PET_SIBLING_WING_ENTRY_READY {
-        return Err("独立侧翼子进程入口 (--pet-wing) 尚未在 Phase 0 启用，继续使用同进程实心侧翼".to_string());
-    }
-    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
-    let args = build_pet_sibling_wing_args(cfg, session_id, anchor_pos);
-    let mut cmd = Command::new(exe);
-    cmd.args(args);
-    cmd.env(NO_SINGLE_INSTANCE_ENV, "1");
-    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.env("AGENT_SOUL_TOKEN", tok);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("拉起独立侧翼回退子进程失败: {e}"))
-}
-
-/// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
-/// 保留端口、`--no-autostart`、`--pet` 等运行参数，绝不透传 `--self-check` 或命令行 token。
-pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {
-    let mut args = vec!["--port".to_string(), cfg.port.to_string()];
-    if !cfg.auto_start_core {
-        args.push("--no-autostart".to_string());
-    }
-    if cfg.pet_mode {
-        args.push("--pet".to_string());
-    }
-    args
-}
-
-/// 在当前进程释放单实例互斥锁与托管资源之后拉起新的 `AgentSoulNative` 进程实现平滑重启。
-pub fn spawn_relaunch_self(cfg: &LaunchConfig) -> Result<(), String> {
-    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
-    let args = build_relaunch_args(cfg);
-    let mut cmd = Command::new(exe);
-    cmd.args(args);
-    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        cmd.env("AGENT_SOUL_TOKEN", tok);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("重启 AgentSoul 失败: {e}"))
 }
 
 /// 唤起当前进程自己的主窗口到前台（用于系统托盘单击与全局 `Alt+Space` 热键唤醒）。
@@ -573,12 +294,7 @@ pub fn focus_current_process_native_window() -> bool {
         }
         let title = String::from_utf16_lossy(&buf[..copied as usize]);
         let visible = IsWindowVisible(hwnd) != 0;
-        let priority = if title.contains("AgentSoul Pet") {
-            Some(if visible { 5 } else { 4 })
-        } else {
-            window_title_match_priority(&title, visible)
-        };
-        if let Some(priority) = priority {
+        if let Some(priority) = window_title_match_priority(&title, visible) {
             if priority > state.best_priority {
                 state.best_hwnd = hwnd;
                 state.best_priority = priority;
@@ -616,6 +332,74 @@ pub fn focus_current_process_native_window() -> bool {
     false
 }
 
+// ★ FIX(force-show-main)：直接按窗口标题精确命中主窗并 Win32 强制显示。
+//
+// 为什么需要它：`hide_to_tray` 用 `ViewportCommand::Visible(false)` 把主窗隐藏后，
+// 再发 `ViewportCommand::Visible(true)` 在实机上并不能把窗口唤回来（用户实测托盘
+// 左键单击 / 双击都无反应），说明隐藏态下 egui 的 viewport 命令链路没有真正执行到
+// winit 的 `set_visible(true)`。而 Win32 的 `ShowWindow` 不受此影响。
+//
+// 这里用标题前缀 `AgentSoul v` 精确匹配（主窗标题是 `AgentSoul v{APP_VERSION}`），
+// 天然排除 `AgentSoulTrayHost` —— 后者不含 " v"。
+#[cfg(windows)]
+pub fn force_show_main_window() -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, EnumWindows, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    struct FindMain {
+        self_pid: u32,
+        hit: HWND,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = &mut *(lparam as *mut FindMain);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != s.self_pid {
+            return 1;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        if title.trim().starts_with("AgentSoul v") {
+            s.hit = hwnd;
+            return 0; // 找到主窗即停止枚举
+        }
+        1
+    }
+
+    let mut s = FindMain {
+        self_pid: std::process::id(),
+        hit: std::ptr::null_mut(),
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), (&mut s as *mut FindMain) as LPARAM);
+        if s.hit.is_null() {
+            return false;
+        }
+        let _ = AllowSetForegroundWindow(s.self_pid);
+        let _ = ShowWindow(s.hit, SW_SHOW);
+        let _ = ShowWindow(s.hit, SW_RESTORE);
+        SetForegroundWindow(s.hit) != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn force_show_main_window() -> bool {
+    false
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // v2.0.0 桌面端用户偏好持久化 (desktop-prefs.json)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -638,252 +422,475 @@ pub fn resolve_desktop_prefs_dir(app_root: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("data"))
 }
 
-/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退默认主题，绝不 panic。
+/// 读取用户持久化主题偏好（`desktop-prefs.json`），文件不存在或解析失败优雅回退开源默认主题 `AbyssalBiolume`，绝不 panic。
 pub fn load_desktop_theme_pref(data_dir: &Path) -> ThemeId {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return ThemeId::YanqingObsidian;
+        return ThemeId::default();
     };
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return ThemeId::YanqingObsidian;
+        return ThemeId::default();
     };
     val.get("theme")
         .and_then(|v| v.as_str())
         .map(ThemeId::from_str_id)
-        .unwrap_or(ThemeId::YanqingObsidian)
+        .unwrap_or_default()
 }
 
-/// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，只读目录或写入失败返回 `Err` 绝不崩）。
+/// 保存用户主题偏好到 `desktop-prefs.json`（保留其余既有字段，原子落盘）。
 pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), String> {
-    if !data_dir.exists() {
-        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
-    }
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "theme".to_string(),
+            serde_json::Value::String(theme.as_str().to_string()),
+        );
+    })
+}
+
+/// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
+pub fn load_desktop_theme_overrides_in_dir(data_dir: &Path) -> crate::theme::ThemeOverrides {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
-    let mut obj = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-
-    obj.insert(
-        "theme".to_string(),
-        serde_json::Value::String(theme.as_str().to_string()),
-    );
-    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
-        .map_err(|e| format!("序列化主题偏好失败: {e}"))?;
-    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        // Windows 若目标已存在某些 FS 上 rename 失败，安全回退直接覆盖写
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入偏好文件失败: {e}"))?;
-    }
-    Ok(())
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return crate::theme::ThemeOverrides::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return crate::theme::ThemeOverrides::default();
+    };
+    val.get("themeOverrides")
+        .and_then(|v| serde_json::from_value::<crate::theme::ThemeOverrides>(v.clone()).ok())
+        .map(crate::theme::ThemeOverrides::sanitized)
+        .unwrap_or_default()
 }
 
-// ═════════════════════════════════════════════════════════════════════════════
-// 独立常驻桌宠偏好持久化 (pet-prefs.json)
-// ═════════════════════════════════════════════════════════════════════════════
-
-const PET_PREFS_FILENAME: &str = "pet-prefs.json";
-
-#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PetPrefs {
-    #[serde(default)]
-    pub pos: Option<[f32; 2]>,
-    #[serde(default = "default_pet_scale")]
-    pub scale: f32,
-    #[serde(default = "default_pet_idle_opacity")]
-    pub idle_opacity: f32,
-    #[serde(default = "default_pet_ghost_opacity")]
-    pub ghost_opacity: f32,
-    #[serde(default = "default_true")]
-    pub auto_avoid_cursor: bool,
-    #[serde(default)]
-    pub hide_on_fullscreen: bool,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// Phase 1：双脑显式切换偏好（route_a / route_b）与路线 B 附身会话 ID
-    #[serde(default)]
-    pub brain_mode: Option<String>,
-    #[serde(default)]
-    pub bound_session_id: Option<String>,
-    /// 桌宠独立主题偏好（与主界面 `desktop-prefs.json` 彻底隔离）
-    #[serde(default)]
-    pub theme: Option<String>,
-    /// Phase 2：按键说话开关与本地音频参数
-    #[serde(default = "default_true")]
-    pub ptt_enabled: bool,
-    #[serde(default = "default_ptt_hotkey")]
-    pub ptt_hotkey: String,
-    #[serde(default = "default_ptt_mode")]
-    pub ptt_mode: String,
-    #[serde(default)]
-    pub ptt_device: Option<String>,
-    #[serde(default = "default_true")]
-    pub ptt_auto_send: bool,
-    #[serde(default = "default_ptt_vad_threshold")]
-    pub ptt_vad_threshold: f32,
-    #[serde(default = "default_ptt_mic_gain")]
-    pub ptt_mic_gain: f32,
-    /// Batch 1：全交互热键自定义（持久化字符串，空串表示未绑定）
-    #[serde(default = "default_hotkey_toggle_input")]
-    pub hotkey_toggle_input: String,
-    #[serde(default = "default_hotkey_hold_interact")]
-    pub hotkey_hold_interact: String,
-    #[serde(default = "default_hotkey_cancel")]
-    pub hotkey_cancel: String,
-    #[serde(default)]
-    pub hotkey_toggle_avoid: String,
-    #[serde(default = "default_hotkey_capture_selection")]
-    pub hotkey_capture_selection: String,
-    #[serde(default = "default_hotkey_capture_screenshot")]
-    pub hotkey_capture_screenshot: String,
-    /// Batch 1：语音输出（复用 Soul 官方 /api/notify/tts，内核不支持时自动静默降级）
-    #[serde(default = "default_true")]
-    pub tts_enabled: bool,
-    #[serde(default = "default_tts_volume")]
-    pub tts_volume: u32,
-    /// Phase 3：受控输出写回外部应用开关（默认严格关闭，必须由用户在桌宠设置中显式开启）
-    #[serde(default)]
-    pub writeback_enabled: bool,
-    /// UI 精修：伴聊侧翼自定义逻辑宽度（dp，范围 320..=640）
-    #[serde(default)]
-    pub companion_wing_width: Option<f32>,
-    /// UI 精修：专注模式会话窗自定义逻辑尺寸 `[width_dp, height_dp]`（范围 440..=920 x 360..=840）
-    #[serde(default)]
-    pub focus_wing_size: Option<[f32; 2]>,
-    /// 专注模式自定义聊天背景图片路径（仅作用于专注对话窗，伴聊态保持纯磨砂极简）
-    #[serde(default)]
-    pub focus_bg_image: Option<String>,
-    /// 专注模式自定义背景显影度（0.10..=0.90，默认 0.48）
-    #[serde(default = "default_focus_bg_opacity")]
-    pub focus_bg_opacity: f32,
-    /// 专注模式自定义背景护眼暗化遮罩（0.15..=0.80，默认 0.46）
-    #[serde(default = "default_focus_bg_dim")]
-    pub focus_bg_dim: f32,
+/// 保存 5 轴主题定制覆写到指定数据目录的 `desktop-prefs.json`（保留 `"theme"`、`"workspaceLayout"` 等既有键，原子落盘）。
+pub fn save_desktop_theme_overrides_in_dir(
+    data_dir: &Path,
+    overrides: &crate::theme::ThemeOverrides,
+) -> Result<(), String> {
+    let clean = overrides.clone().sanitized();
+    let v = serde_json::to_value(&clean).map_err(|e| format!("序列化主题定制失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("themeOverrides".to_string(), v);
+    })
 }
 
-fn default_pet_scale() -> f32 {
-    1.0
+/// 读取用户持久化 5 轴主题定制覆写（按 `resolve_desktop_prefs_dir(app_root)` 定位 `desktop-prefs.json`）。
+#[allow(dead_code)]
+pub fn load_desktop_theme_overrides(app_root: Option<&Path>) -> crate::theme::ThemeOverrides {
+    let data_dir = resolve_desktop_prefs_dir(app_root);
+    load_desktop_theme_overrides_in_dir(&data_dir)
 }
-fn default_pet_idle_opacity() -> f32 {
-    0.80
+
+/// 持久化 5 轴主题定制覆写到 `desktop-prefs.json`（保留 `"theme"`、`"workspaceLayout"` 等既有键，原子落盘）。
+#[allow(dead_code)]
+pub fn save_desktop_theme_overrides(
+    app_root: Option<&Path>,
+    overrides: &crate::theme::ThemeOverrides,
+) -> Result<(), String> {
+    let data_dir = resolve_desktop_prefs_dir(app_root);
+    save_desktop_theme_overrides_in_dir(&data_dir, overrides)
 }
-fn default_pet_ghost_opacity() -> f32 {
-    0.22
-}
-fn default_true() -> bool {
+
+fn default_pref_true() -> bool {
     true
 }
-fn default_ptt_hotkey() -> String {
-    "RightCtrl".to_string()
+fn default_left_rail_width() -> f32 {
+    248.0
 }
-fn default_ptt_mode() -> String {
-    "hold".to_string()
-}
-fn default_ptt_vad_threshold() -> f32 {
-    0.006
-}
-fn default_ptt_mic_gain() -> f32 {
-    1.0
-}
-fn default_hotkey_toggle_input() -> String {
-    "Alt+Shift+Space".to_string()
-}
-fn default_hotkey_hold_interact() -> String {
-    "Alt".to_string()
-}
-fn default_hotkey_cancel() -> String {
-    "Esc".to_string()
-}
-fn default_hotkey_capture_selection() -> String {
-    "Ctrl+Alt+C".to_string()
-}
-fn default_hotkey_capture_screenshot() -> String {
-    "Ctrl+Alt+S".to_string()
-}
-fn default_tts_volume() -> u32 {
-    75
-}
-fn default_focus_bg_opacity() -> f32 {
-    0.48
-}
-fn default_focus_bg_dim() -> f32 {
-    0.46
+fn default_inspector_width() -> f32 {
+    420.0
 }
 
-impl Default for PetPrefs {
+/// 弹性三栏工作台左右栏宽与显隐用户偏好（向后兼容写入 `desktop-prefs.json`）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLayoutPrefs {
+    #[serde(default = "default_pref_true")]
+    pub left_rail_open: bool,
+    #[serde(default = "default_left_rail_width")]
+    pub left_rail_width: f32,
+    #[serde(default = "default_pref_true")]
+    pub inspector_open: bool,
+    #[serde(default = "default_inspector_width")]
+    pub inspector_width: f32,
+}
+
+impl Default for WorkspaceLayoutPrefs {
     fn default() -> Self {
         Self {
-            pos: None,
-            scale: default_pet_scale(),
-            idle_opacity: default_pet_idle_opacity(),
-            ghost_opacity: default_pet_ghost_opacity(),
-            auto_avoid_cursor: true,
-            hide_on_fullscreen: false,
-            session_id: None,
-            brain_mode: None,
-            bound_session_id: None,
-            theme: None,
-            ptt_enabled: true,
-            ptt_hotkey: default_ptt_hotkey(),
-            ptt_mode: default_ptt_mode(),
-            ptt_device: None,
-            ptt_auto_send: true,
-            ptt_vad_threshold: default_ptt_vad_threshold(),
-            ptt_mic_gain: default_ptt_mic_gain(),
-            hotkey_toggle_input: default_hotkey_toggle_input(),
-            hotkey_hold_interact: default_hotkey_hold_interact(),
-            hotkey_cancel: default_hotkey_cancel(),
-            hotkey_toggle_avoid: String::new(),
-            hotkey_capture_selection: default_hotkey_capture_selection(),
-            hotkey_capture_screenshot: default_hotkey_capture_screenshot(),
-            tts_enabled: true,
-            tts_volume: default_tts_volume(),
-            writeback_enabled: false,
-            companion_wing_width: None,
-            focus_wing_size: None,
-            focus_bg_image: None,
-            focus_bg_opacity: default_focus_bg_opacity(),
-            focus_bg_dim: default_focus_bg_dim(),
+            left_rail_open: true,
+            left_rail_width: 248.0,
+            inspector_open: true,
+            inspector_width: 420.0,
         }
     }
 }
 
-pub fn load_pet_prefs(data_dir: &Path) -> PetPrefs {
-    let path = data_dir.join(PET_PREFS_FILENAME);
+/// 读取 `desktop-prefs.json` 中的三栏布局偏好，缺失或损坏时回退安全默认值。
+pub fn load_workspace_layout_pref(data_dir: &Path) -> WorkspaceLayoutPrefs {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
     let Ok(raw) = fs::read_to_string(&path) else {
-        return PetPrefs::default();
+        return WorkspaceLayoutPrefs::default();
     };
-    serde_json::from_str::<PetPrefs>(&raw).unwrap_or_default()
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return WorkspaceLayoutPrefs::default();
+    };
+    let mut prefs = val
+        .get("workspaceLayout")
+        .and_then(|v| serde_json::from_value::<WorkspaceLayoutPrefs>(v.clone()).ok())
+        .unwrap_or_default();
+    prefs.left_rail_width = prefs.left_rail_width.clamp(190.0, 340.0);
+    prefs.inspector_width = prefs.inspector_width.clamp(360.0, 620.0);
+    prefs
 }
 
-pub fn save_pet_prefs(data_dir: &Path, prefs: &PetPrefs) -> Result<(), String> {
+/// 持久化三栏工作台左右栏宽与显隐偏好到 `desktop-prefs.json`（保留其余既有字段）。
+pub fn save_workspace_layout_pref(
+    data_dir: &Path,
+    prefs: WorkspaceLayoutPrefs,
+) -> Result<(), String> {
+    let v = serde_json::to_value(prefs).map_err(|e| format!("序列化布局偏好失败: {e}"))?;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("workspaceLayout".to_string(), v);
+    })
+}
+
+/// 读取 `desktop-prefs.json` 中的液璃剧场居中平衡偏好（`true` = 对称悬空居中限宽，`false` = 铺满全宽；缺失默认 `false`）。
+pub fn load_theater_centered_pref(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.get("theaterCentered")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// 持久化液璃剧场居中平衡偏好（`"theaterCentered"`）到 `desktop-prefs.json`（保留其余既有字段）。
+pub fn save_theater_centered_pref(data_dir: &Path, centered: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert("theaterCentered".to_string(), serde_json::Value::Bool(centered));
+    })
+}
+
+fn mutate_desktop_prefs<F>(data_dir: &Path, mutate: F) -> Result<(), String>
+where
+    F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+{
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if !data_dir.exists() {
-        fs::create_dir_all(data_dir).map_err(|e| format!("创建桌宠偏好目录失败: {e}"))?;
+        fs::create_dir_all(data_dir).map_err(|e| format!("创建偏好目录失败: {e}"))?;
     }
-    let path = data_dir.join(PET_PREFS_FILENAME);
-    let bytes =
-        serde_json::to_vec_pretty(prefs).map_err(|e| format!("序列化桌宠偏好失败: {e}"))?;
-    let tmp_path = data_dir.join(format!("{PET_PREFS_FILENAME}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入桌宠临时偏好失败: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        fs::write(&path, &bytes).map_err(|e| format!("覆盖写入桌宠偏好失败: {e}"))?;
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+
+    // 保留既有 JSON 键，绝不因瞬时共享锁或损坏而静默清空
+    let mut obj = if path.exists() {
+        let mut raw_opt: Option<String> = None;
+        let mut last_read_err: Option<std::io::Error> = None;
+        for attempt in 0..3 {
+            match fs::read_to_string(&path) {
+                Ok(s) => {
+                    raw_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_read_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        let raw = raw_opt.ok_or_else(|| {
+            format!(
+                "读取既有偏好文件失败，已拒写以防丢失配置: {}",
+                last_read_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "unknown error".to_string())
+            )
+        })?;
+        if raw.trim().is_empty() {
+            serde_json::Map::new()
+        } else {
+            let val = serde_json::from_str::<serde_json::Value>(&raw)
+                .map_err(|e| format!("既有偏好文件 JSON 损坏，已拒写以防清空旧键: {e}"))?;
+            val.as_object()
+                .cloned()
+                .ok_or_else(|| "既有偏好文件根节点非对象，已拒写以防清空旧键".to_string())?
+        }
+    } else {
+        serde_json::Map::new()
+    };
+
+    mutate(&mut obj);
+    let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("序列化偏好失败: {e}"))?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!("{DESKTOP_PREFS_FILENAME}.{pid}.{nanos}.{seq}.tmp"));
+
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时偏好文件失败: {e}"))?;
+        f.write_all(&bytes)
+            .map_err(|e| format!("写入临时偏好文件失败: {e}"))?;
+        let _ = f.sync_all();
     }
-    Ok(())
+
+    // Windows 下对 rename 做最多 5 次 × 15ms 退避重试，严禁降级为非原子直接覆写
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp_path, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "原子替换偏好文件失败（已重试 5 次）: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
+/// 读取用户已跳过的更新版本号（`desktop-prefs.json` 中的 `"skippedUpdateVersion"`）。
+pub fn load_skipped_update_version(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    val.get("skippedUpdateVersion")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 持久化（或清除）用户已跳过的更新版本号到 `desktop-prefs.json`（保留其余既有键）。
+pub fn save_skipped_update_version(
+    data_dir: &Path,
+    version: Option<&str>,
+) -> Result<(), String> {
+    let cleaned = version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    mutate_desktop_prefs(data_dir, |obj| match cleaned {
+        Some(v) => {
+            obj.insert("skippedUpdateVersion".to_string(), serde_json::Value::String(v));
+        }
+        None => {
+            obj.remove("skippedUpdateVersion");
+        }
+    })
+}
+
+/// 点击主窗口右上角 `X` 时的默认行为偏好（支持每次询问或记住选择）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseWindowBehavior {
+    #[default]
+    Ask,
+    HideToTray,
+    Exit,
+}
+
+impl CloseWindowBehavior {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::HideToTray => "hide_to_tray",
+            Self::Exit => "exit",
+        }
+    }
+
+    pub fn from_str_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hide_to_tray" | "hide" | "tray" => Self::HideToTray,
+            "exit" | "quit" => Self::Exit,
+            _ => Self::Ask,
+        }
+    }
+}
+
+/// 读取 `desktop-prefs.json` 中点击 `X` 的关闭行为偏好（缺失回退 `Ask`）。
+pub fn load_close_window_behavior(data_dir: &Path) -> CloseWindowBehavior {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return CloseWindowBehavior::Ask;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return CloseWindowBehavior::Ask;
+    };
+    val.get("closeWindowBehavior")
+        .and_then(|v| v.as_str())
+        .map(CloseWindowBehavior::from_str_id)
+        .unwrap_or_default()
+}
+
+/// 持久化点击 `X` 的关闭行为偏好到 `desktop-prefs.json`（保留其余既有键）。
+pub fn save_close_window_behavior(
+    data_dir: &Path,
+    behavior: CloseWindowBehavior,
+) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "closeWindowBehavior".to_string(),
+            serde_json::Value::String(behavior.as_str().to_string()),
+        );
+    })
+}
+
+/// 桌面端偏好快照中的向导完成状态（保持 `#[serde(default)]` 向后兼容，支持 camelCase 与 snake_case）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSetupPrefs {
+    #[serde(default, alias = "setup_wizard_completed")]
+    pub setup_wizard_completed: Option<bool>,
+}
+
+/// 读取 `desktop-prefs.json` 中 AgentSoul 本体 5 步新手向导完成状态（缺失或损坏时返回 `None`）。
+pub fn load_setup_wizard_completed(data_dir: &Path) -> Option<bool> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let prefs = serde_json::from_str::<DesktopSetupPrefs>(&raw).ok()?;
+    prefs.setup_wizard_completed
+}
+
+/// 持久化 AgentSoul 本体 5 步新手向导完成状态到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
+pub fn save_setup_wizard_completed(data_dir: &Path, completed: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "setupWizardCompleted".to_string(),
+            serde_json::Value::Bool(completed),
+        );
+    })
+}
+
+/// 纯白极简低功耗模式持久化偏好（存储于 `desktop-prefs.json` 的 `"lowPowerLiteMode"` / `"lowPowerLitePrefs"`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LowPowerLitePrefs {
+    /// 是否开启纯白极简低功耗模式。
+    pub enabled: bool,
+    /// 用户是否显式点击过极简开关或手动选择过主题（置 true 后永不再自动回落覆盖）。
+    pub user_explicit: bool,
+    /// 切入低功耗模式前用户所用的华丽主题（退出极简模式时无损恢复）。
+    pub restore_theme: Option<ThemeId>,
+    /// 切入低功耗模式前的动效模式（退出极简模式时无损恢复）。
+    pub restore_motion_mode: Option<crate::theme::MotionMode>,
+    /// 切入低功耗模式前的背景呈现模式（退出极简模式时无损恢复）。
+    pub restore_backdrop_mode: Option<crate::theme::BackdropMode>,
+}
+
+/// 判断指定数据目录是否已存在用户保存过的 `desktop-prefs.json` 偏好（如 `"theme"`、`"lowPowerLiteMode"` 等）。
+/// 若不存在或为空对象则视为首次启动，允许按硬件低配门槛执行一次性温和回落。
+pub fn has_saved_desktop_prefs(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    val.as_object().is_some_and(|obj| {
+        obj.contains_key("theme")
+            || obj.contains_key("themeOverrides")
+            || obj.contains_key("lowPowerLiteMode")
+            || obj.contains_key("lowPowerLitePrefs")
+    })
+}
+
+/// 读取 `desktop-prefs.json` 中的纯白极简低功耗模式偏好；
+/// 未写入过该字段时返回 `None`（区分“用户明确关闭”与“尚未设置”）。
+pub fn load_low_power_lite_prefs(data_dir: &Path) -> Option<LowPowerLitePrefs> {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let raw = fs::read_to_string(&path).ok()?;
+    let val = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let obj = val.as_object()?;
+    if let Some(detail) = obj.get("lowPowerLitePrefs") {
+        if let Ok(mut parsed) = serde_json::from_value::<LowPowerLitePrefs>(detail.clone()) {
+            if let Some(top_bool) = obj.get("lowPowerLiteMode").and_then(|v| v.as_bool()) {
+                parsed.enabled = top_bool;
+            }
+            return Some(parsed);
+        }
+    }
+    obj.get("lowPowerLiteMode")
+        .and_then(|v| v.as_bool())
+        .map(|enabled| LowPowerLitePrefs {
+            enabled,
+            user_explicit: true,
+            ..Default::default()
+        })
+}
+
+/// 持久化纯白极简低功耗模式偏好到 `desktop-prefs.json`（保留其余既有键，原子落盘）。
+pub fn save_low_power_lite_prefs(
+    data_dir: &Path,
+    prefs: &LowPowerLitePrefs,
+) -> Result<(), String> {
+    let detail_val =
+        serde_json::to_value(prefs).map_err(|e| format!("序列化极简低功耗偏好失败: {e}"))?;
+    let enabled = prefs.enabled;
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "lowPowerLiteMode".to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+        obj.insert("lowPowerLitePrefs".to_string(), detail_val);
+    })
+}
+
+/// 构造「重启 AgentSoul」子进程的启动参数（纯函数便于无头单测）：
+/// 保留端口与 `--no-autostart`，绝不透传 `--self-check` 或命令行明文 token。
+pub fn build_relaunch_args(cfg: &LaunchConfig) -> Vec<String> {
+    let mut args = vec!["--port".to_string(), cfg.port.to_string()];
+    if !cfg.auto_start_core {
+        args.push("--no-autostart".to_string());
+    }
+    args
+}
+
+/// 在当前进程释放单实例互斥锁与托管资源之后拉起新的 `AgentSoulNative` 进程实现平滑重启。
+pub fn spawn_relaunch_self(cfg: &LaunchConfig) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("定位当前程序失败: {e}"))?;
+    let args = build_relaunch_args(cfg);
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.env("AGENT_SOUL_TOKEN", tok);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("重启 AgentSoul 失败: {e}"))
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
-// v2.0.0 Win32 全局热键服务 (GlobalHotkeyService: 主窗 Alt+Space / 桌宠 Alt+Shift+Space)
+// v2.0.0 Win32 全局 Alt+Space 灵犀热键服务 (GlobalHotkeyService)
 // ═════════════════════════════════════════════════════════════════════════════
 
 const LINGXI_HOTKEY_ID: i32 = 0x4153; // "AS"
-const PET_HOTKEY_ID: i32 = 0x4154; // "AT"
-pub const PET_CAPTURE_SEL_HOTKEY_ID: i32 = 0x4155; // "AU"
-pub const PET_CAPTURE_SCR_HOTKEY_ID: i32 = 0x4156; // "AV"
 
 pub struct GlobalHotkeyService {
     triggered: Arc<AtomicBool>,
@@ -909,52 +916,9 @@ impl GlobalHotkeyService {
     }
 
     /// 启动独立后台监听线程注册全局 `Alt+Space`；`disabled == true`（如 `--self-check`）直接跳过；
-    /// 注册冲突时优雅降级为应用内热键，绝不 panic。
-    #[allow(dead_code)]
+    /// 注册冲突时优雅降级为应用内 `Alt+Space`，绝不 panic。
     pub fn start(disabled: bool) -> Self {
-        Self::start_for_mode(disabled, false)
-    }
-
-    /// 按运行形态注册全局热键：主窗注册 `Alt+Space`，独立桌宠注册 `Alt+Shift+Space`，互不冲突。
-    pub fn start_for_mode(disabled: bool, pet_mode: bool) -> Self {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE,
-            };
-            let mods = if pet_mode {
-                MOD_ALT | MOD_SHIFT | MOD_NOREPEAT
-            } else {
-                MOD_ALT | MOD_NOREPEAT
-            };
-            Self::start_custom(disabled, pet_mode, mods, VK_SPACE as u32)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (disabled, pet_mode);
-            Self::disabled()
-        }
-    }
-
-    /// 按自定义 Win32 `(fsModifiers, vk)` 注册系统全局热键（供桌宠改键热生效，无需重启）。
-    pub fn start_custom(disabled: bool, pet_mode: bool, mods: u32, vk: u32) -> Self {
-        let hotkey_id = if pet_mode {
-            PET_HOTKEY_ID
-        } else {
-            LINGXI_HOTKEY_ID
-        };
-        Self::start_custom_with_id(disabled, pet_mode, hotkey_id, mods, vk)
-    }
-
-    /// 按显式 Win32 `hotkey_id` 注册系统全局热键，支持桌宠同时持有多个系统级快捷键（唤起打字 / 取选区 / 截屏）。
-    pub fn start_custom_with_id(
-        disabled: bool,
-        pet_mode: bool,
-        hotkey_id: i32,
-        mods: u32,
-        vk: u32,
-    ) -> Self {
-        if disabled || vk == 0 {
+        if disabled {
             return Self::disabled();
         }
         #[cfg(windows)]
@@ -963,7 +927,7 @@ impl GlobalHotkeyService {
             use std::ptr;
             use windows_sys::Win32::System::Threading::GetCurrentThreadId;
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                RegisterHotKey, UnregisterHotKey,
+                RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
@@ -976,18 +940,19 @@ impl GlobalHotkeyService {
             let (ready_tx, ready_rx) = mpsc::channel::<(bool, u32)>();
 
             let spawn_res = std::thread::Builder::new()
-                .name(if pet_mode {
-                    "as-pet-hotkey".to_string()
-                } else {
-                    "as-global-hotkey".to_string()
-                })
+                .name("as-global-hotkey".to_string())
                 .spawn(move || unsafe {
                     // 强制先创建线程消息队列，确保主线程立即 Drop 时 PostThreadMessageW 必达
                     let mut init_msg: MSG = zeroed();
                     let _ = PeekMessageW(&mut init_msg, ptr::null_mut(), 0, 0, PM_NOREMOVE);
 
                     let tid = GetCurrentThreadId();
-                    let ok = RegisterHotKey(ptr::null_mut(), hotkey_id, mods, vk) != 0;
+                    let ok = RegisterHotKey(
+                        ptr::null_mut(),
+                        LINGXI_HOTKEY_ID,
+                        MOD_ALT | MOD_NOREPEAT,
+                        VK_SPACE as u32,
+                    ) != 0;
                     let _ = ready_tx.send((ok, tid));
                     if !ok {
                         return;
@@ -995,16 +960,9 @@ impl GlobalHotkeyService {
 
                     let mut msg: MSG = zeroed();
                     while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                        if msg.message == WM_HOTKEY && msg.wParam == hotkey_id as usize {
+                        if msg.message == WM_HOTKEY && msg.wParam == LINGXI_HOTKEY_ID as usize {
                             trig_clone.store(true, Ordering::SeqCst);
-                            if pet_mode {
-                                // 桌宠透明本体窗严格锁定 WS_EX_NOACTIVATE，此处仅授前台权限并唤醒 UI 线程聚焦实心输入侧翼
-                                let _ = windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                                    std::process::id(),
-                                );
-                            } else {
-                                let _ = focus_current_process_native_window();
-                            }
+                            let _ = focus_current_process_native_window();
                             if let Ok(guard) = ctx_clone.lock() {
                                 if let Some(ctx) = guard.as_ref() {
                                     ctx.request_repaint();
@@ -1013,7 +971,7 @@ impl GlobalHotkeyService {
                         }
                     }
 
-                    let _ = UnregisterHotKey(ptr::null_mut(), hotkey_id);
+                    let _ = UnregisterHotKey(ptr::null_mut(), LINGXI_HOTKEY_ID);
                 });
 
             match spawn_res {
@@ -1051,7 +1009,6 @@ impl GlobalHotkeyService {
         }
         #[cfg(not(windows))]
         {
-            let _ = (pet_mode, hotkey_id, mods, vk);
             Self::disabled()
         }
     }
@@ -1099,41 +1056,24 @@ impl Drop for GlobalHotkeyService {
 const WM_TRAY_CALLBACK: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 #[cfg(windows)]
 const TRAY_ICON_UID: u32 = 1;
-#[cfg(windows)]
-const PET_TRAY_ICON_UID: u32 = 2;
-const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v4 · Alt+Space 灵犀唤起";
-const PET_TRAY_TOOLTIP_TEXT: &str = "AgentSoul 桌宠 · Alt+Shift+Space 唤起对话";
-
-/// 系统托盘右键菜单命令（主窗与桌宠各自独立进程、独立菜单项）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrayMenuCommand {
-    Activate,
-    OpenSettings,
-    ToggleAvoid,
-    OpenMain,
-    OpenPet,
-    Quit,
-}
-
-#[cfg(windows)]
-const TRAY_CMD_ACTIVATE: usize = 1001;
-#[cfg(windows)]
-const TRAY_CMD_SETTINGS: usize = 1002;
-#[cfg(windows)]
-const TRAY_CMD_TOGGLE_AVOID: usize = 1003;
-#[cfg(windows)]
-const TRAY_CMD_OPEN_MAIN: usize = 1004;
-#[cfg(windows)]
-const TRAY_CMD_OPEN_PET: usize = 1005;
-#[cfg(windows)]
-const TRAY_CMD_QUIT: usize = 1006;
+const TRAY_TOOLTIP_TEXT: &str = "AgentSoul v2.5.0 · 后台待命";
 
 /// 原生系统托盘菜单动作（仅通过线程安全队列传递到主线程 `update()` 执行，绝不在 WndProc 中变更 egui 状态）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    /// 左键单/双击托盘图标：隐藏或最小化时呼出置顶，前台显示时收进托盘。
+    ToggleMainWindow,
     FocusMainWindow,
+    HideToTray,
     ToggleFloatingCompanion,
+    ToggleWallpaperMode,
+    OpenChat,
+    OpenStage,
+    OpenAurabot,
+    OpenThemeCenter,
+    CheckUpdate,
     CycleTheme,
+    RestartCore,
     RestartApp,
     ExitApp,
 }
@@ -1142,19 +1082,55 @@ pub const IDM_TRAY_FOCUS: u32 = 1001;
 pub const IDM_TRAY_FLOATING: u32 = 1002;
 pub const IDM_TRAY_THEME: u32 = 1003;
 pub const IDM_TRAY_EXIT: u32 = 1004;
-/// 使用 1007 避开 `TRAY_CMD_OPEN_PET (1005)` 与 `TRAY_CMD_QUIT (1006)` 命令 ID。
+/// 使用 1007 与 dev 分支命令编号体系保持一致，绝不与其余托盘命令 ID 撞号。
 pub const IDM_TRAY_RESTART: u32 = 1007;
+pub const IDM_TRAY_HIDE: u32 = 1010;
+pub const IDM_TRAY_OPEN_CHAT: u32 = 1011;
+pub const IDM_TRAY_OPEN_STAGE: u32 = 1012;
+pub const IDM_TRAY_OPEN_AURABOT: u32 = 1013;
+pub const IDM_TRAY_OPEN_THEME_CENTER: u32 = 1014;
+pub const IDM_TRAY_CHECK_UPDATE: u32 = 1015;
+pub const IDM_TRAY_RESTART_CORE: u32 = 1016;
+pub const IDM_TRAY_WALLPAPER: u32 = 1017;
 
 pub const TRAY_MENU_ITEMS: &[(u32, &str, TrayAction)] = &[
-    (IDM_TRAY_FOCUS, "显示 / 聚焦主窗口", TrayAction::FocusMainWindow),
+    (IDM_TRAY_FOCUS, "显示主窗口", TrayAction::FocusMainWindow),
+    (IDM_TRAY_HIDE, "隐藏到托盘", TrayAction::HideToTray),
     (
         IDM_TRAY_FLOATING,
-        "唤出 / 收起透明悬浮桌宠",
+        "呼出 / 收起悬浮桌宠",
         TrayAction::ToggleFloatingCompanion,
     ),
+    (
+        IDM_TRAY_WALLPAPER,
+        "退出动态壁纸 / 设为动态壁纸",
+        TrayAction::ToggleWallpaperMode,
+    ),
+    (IDM_TRAY_OPEN_CHAT, "打开对话空间", TrayAction::OpenChat),
+    (IDM_TRAY_OPEN_STAGE, "打开灵境舞台", TrayAction::OpenStage),
+    (
+        IDM_TRAY_OPEN_AURABOT,
+        "打开 AuraBot 工坊",
+        TrayAction::OpenAurabot,
+    ),
+    (
+        IDM_TRAY_OPEN_THEME_CENTER,
+        "打开主题中心",
+        TrayAction::OpenThemeCenter,
+    ),
     (IDM_TRAY_THEME, "切换视觉主题", TrayAction::CycleTheme),
+    (IDM_TRAY_CHECK_UPDATE, "检查更新", TrayAction::CheckUpdate),
+    (
+        IDM_TRAY_RESTART_CORE,
+        "重启 Core 引擎",
+        TrayAction::RestartCore,
+    ),
     (IDM_TRAY_RESTART, "重启 AgentSoul", TrayAction::RestartApp),
-    (IDM_TRAY_EXIT, "退出 AgentSoul", TrayAction::ExitApp),
+    (
+        IDM_TRAY_EXIT,
+        "退出 AgentSoul（彻底关闭）",
+        TrayAction::ExitApp,
+    ),
 ];
 
 pub fn tray_command_id_to_action(cmd_id: u32) -> Option<TrayAction> {
@@ -1169,8 +1145,6 @@ fn encode_utf16_nul(text: &str) -> Vec<u16> {
 }
 
 static TRAY_ACTIVATE_FLAG: AtomicBool = AtomicBool::new(false);
-static TRAY_IS_PET_MODE: AtomicBool = AtomicBool::new(false);
-static TRAY_PENDING_CMD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static TRAY_REPAINT_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
 static TRAY_ACTION_QUEUE: OnceLock<Mutex<VecDeque<TrayAction>>> = OnceLock::new();
 
@@ -1179,23 +1153,44 @@ fn enqueue_tray_action(action: TrayAction) {
     if let Ok(mut queue) = lock.lock() {
         queue.push_back(action);
     }
-    if action == TrayAction::FocusMainWindow {
+
+    // ★ FIX(tray-direct-show)：主窗被 `ViewportCommand::Visible(false)` 隐藏后，
+    //   winit 不再投递窗口事件，eframe 的主循环停在 Wait —— 排队的 tray action
+    //   因此永远没人消费，点托盘自然毫无反应（实测 hwnd 一直 visible=false，
+    //   而手工 ShowWindow 立刻能把它变可见）。
+    //
+    //   所以在**托盘线程里**直接把主窗 ShowWindow 出来，不等主循环：
+    //   窗口一变可见，Windows 会补发 WM_SHOWWINDOW，winit 收到后主循环即被唤醒，
+    //   随后正常 drain 队列、把 hidden_to_tray 置回 false，UI 照常绘制。
+    if matches!(
+        action,
+        TrayAction::ToggleMainWindow
+            | TrayAction::FocusMainWindow
+            | TrayAction::OpenChat
+            | TrayAction::OpenStage
+            | TrayAction::OpenAurabot
+            | TrayAction::OpenThemeCenter
+            | TrayAction::CheckUpdate
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = force_show_main_window();
+        }
+    }
+    if matches!(
+        action,
+        TrayAction::FocusMainWindow
+            | TrayAction::OpenChat
+            | TrayAction::OpenStage
+            | TrayAction::OpenAurabot
+            | TrayAction::OpenThemeCenter
+            | TrayAction::CheckUpdate
+    ) {
         TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
         let _ = focus_current_process_native_window();
     }
     if let Some(ctx_lock) = TRAY_REPAINT_CTX.get() {
         if let Ok(guard) = ctx_lock.lock() {
-            if let Some(ctx) = guard.as_ref() {
-                ctx.request_repaint();
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn notify_tray_repaint() {
-    if let Some(lock) = TRAY_REPAINT_CTX.get() {
-        if let Ok(guard) = lock.lock() {
             if let Some(ctx) = guard.as_ref() {
                 ctx.request_repaint();
             }
@@ -1210,8 +1205,8 @@ unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-        TrackPopupMenu, HMENU, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+        TrackPopupMenu, HMENU, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_NULL,
     };
 
     struct PopupMenuGuard(HMENU);
@@ -1231,71 +1226,33 @@ unsafe fn show_tray_context_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
     let _menu_guard = PopupMenuGuard(hmenu);
 
-    let is_pet = TRAY_IS_PET_MODE.load(Ordering::SeqCst);
-    if is_pet {
-        let lbl_chat = encode_utf16_nul("呼出 / 收起对话 (Alt+Shift+Space)");
-        let lbl_set = encode_utf16_nul("桌宠陪伴设定");
-        let lbl_avoid = encode_utf16_nul("切换鼠标自动避让虚化");
-        let lbl_main = encode_utf16_nul("打开 Soul 主工作台");
-        let lbl_quit = encode_utf16_nul("退出桌宠");
-        let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_ACTIVATE, lbl_chat.as_ptr());
-        let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_SETTINGS, lbl_set.as_ptr());
-        let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_TOGGLE_AVOID, lbl_avoid.as_ptr());
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_OPEN_MAIN, lbl_main.as_ptr());
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-        let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_QUIT, lbl_quit.as_ptr());
-    } else {
-        for &(cmd_id, label, action) in TRAY_MENU_ITEMS {
-            if action == TrayAction::RestartApp {
-                let lbl_pet = encode_utf16_nul("启动独立常驻桌宠");
-                let _ = AppendMenuW(hmenu, MF_STRING, TRAY_CMD_OPEN_PET, lbl_pet.as_ptr());
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
-            }
-            let wide = encode_utf16_nul(label);
-            let _ = AppendMenuW(hmenu, MF_STRING, cmd_id as usize, wide.as_ptr());
+    for &(cmd_id, label, action) in TRAY_MENU_ITEMS {
+        if matches!(action, TrayAction::OpenChat | TrayAction::RestartCore) {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
         }
+        let wide = encode_utf16_nul(label);
+        let _ = AppendMenuW(hmenu, MF_STRING, cmd_id as usize, wide.as_ptr());
     }
 
     let mut pt = POINT { x: 0, y: 0 };
     let _ = GetCursorPos(&mut pt);
     // MSDN 规范：TrackPopupMenu 前置顶宿主隐藏窗口，结束后投递 WM_NULL，确保点外部立刻关闭菜单
     let _ = SetForegroundWindow(hwnd);
-    let flags = if is_pet {
-        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN
-    } else {
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY
-    };
-    let selected = TrackPopupMenu(hmenu, flags, pt.x, pt.y, 0, hwnd, ptr::null());
+    let selected = TrackPopupMenu(
+        hmenu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        ptr::null(),
+    );
     let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
 
-    if selected <= 0 {
-        return;
-    }
-    let chosen = selected as usize;
-    if is_pet {
-        let code: u8 = match chosen {
-            TRAY_CMD_ACTIVATE => 1,
-            TRAY_CMD_SETTINGS => 2,
-            TRAY_CMD_TOGGLE_AVOID => 3,
-            TRAY_CMD_OPEN_MAIN => 4,
-            TRAY_CMD_OPEN_PET => 5,
-            TRAY_CMD_QUIT => 6,
-            _ => 0,
-        };
-        if code != 0 {
-            if code == 1 {
-                TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
-            } else {
-                TRAY_PENDING_CMD.store(code, Ordering::SeqCst);
-            }
-            notify_tray_repaint();
+    if selected > 0 {
+        if let Some(action) = tray_command_id_to_action(selected as u32) {
+            enqueue_tray_action(action);
         }
-    } else if let Some(action) = tray_command_id_to_action(selected as u32) {
-        enqueue_tray_action(action);
-    } else if chosen == TRAY_CMD_OPEN_PET {
-        TRAY_PENDING_CMD.store(5, Ordering::SeqCst);
-        notify_tray_repaint();
     }
 }
 
@@ -1308,18 +1265,17 @@ unsafe extern "system" fn tray_host_wnd_proc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, PostQuitMessage, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
+        WM_LBUTTONUP, WM_RBUTTONUP,
     };
     match msg {
         WM_TRAY_CALLBACK => {
             let ev = (lparam as u32) & 0xFFFF;
-            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                if TRAY_IS_PET_MODE.load(Ordering::SeqCst) {
-                    TRAY_ACTIVATE_FLAG.store(true, Ordering::SeqCst);
-                    notify_tray_repaint();
-                } else {
-                    enqueue_tray_action(TrayAction::FocusMainWindow);
-                }
+            // ★ FIX(tray-toggle-dedup)：只认 WM_LBUTTONUP，不再叠加 WM_LBUTTONDBLCLK。
+            //   原来两个事件都会 enqueue 一次 ToggleMainWindow —— 用户点快一点（被 Windows
+            //   判定成双击）就会连续收到两条：第一条 restore_from_tray 把窗口显出来，
+            //   第二条紧接着又 hide_to_tray 收回去，净效果就是「点了没反应」。
+            if ev == WM_LBUTTONUP {
+                enqueue_tray_action(TrayAction::ToggleMainWindow);
             } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_tray_context_menu(hwnd);
             }
@@ -1392,6 +1348,7 @@ unsafe fn create_tray_hicon(
 
 pub struct SystemTrayIcon {
     active: bool,
+    last_tooltip: String,
     #[cfg(windows)]
     hwnd_raw: usize,
     #[cfg(windows)]
@@ -1402,6 +1359,7 @@ impl SystemTrayIcon {
     pub fn disabled() -> Self {
         Self {
             active: false,
+            last_tooltip: String::new(),
             #[cfg(windows)]
             hwnd_raw: 0,
             #[cfg(windows)]
@@ -1411,16 +1369,10 @@ impl SystemTrayIcon {
 
     /// 挂载 Windows 系统托盘图标；`disabled == true`（`--self-check`）自动跳过。
     /// 退出 `Drop` 时自动调用 `Shell_NotifyIconW(NIM_DELETE, ...)` 彻底清理，绝不留幽灵图标。
-    #[allow(dead_code)]
     pub fn start(disabled: bool) -> Self {
-        Self::start_for_mode(disabled, false)
-    }
-
-    pub fn start_for_mode(disabled: bool, pet_mode: bool) -> Self {
         if disabled {
             return Self::disabled();
         }
-        TRAY_IS_PET_MODE.store(pet_mode, Ordering::SeqCst);
         #[cfg(windows)]
         {
             use std::mem::{size_of, zeroed};
@@ -1437,29 +1389,17 @@ impl SystemTrayIcon {
 
             let (ready_tx, ready_rx) = mpsc::channel::<(bool, usize)>();
             let spawn_res = std::thread::Builder::new()
-                .name(if pet_mode {
-                    "as-pet-tray".to_string()
-                } else {
-                    "as-system-tray".to_string()
-                })
+                .name("as-system-tray".to_string())
                 .spawn(move || unsafe {
                     let hinst = GetModuleHandleW(ptr::null());
-                    let class_name: Vec<u16> = if pet_mode {
-                        "AgentSoulPetTrayHostClass"
-                    } else {
-                        "AgentSoulTrayHostClass"
-                    }
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                    let wnd_title: Vec<u16> = if pet_mode {
-                        "AgentSoulPetTrayHost"
-                    } else {
-                        "AgentSoulTrayHost"
-                    }
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
+                    let class_name: Vec<u16> = "AgentSoulTrayHostClass"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let wnd_title: Vec<u16> = "AgentSoulTrayHost"
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
 
                     let wc = WNDCLASSW {
                         style: 0,
@@ -1498,21 +1438,12 @@ impl SystemTrayIcon {
                     let mut nid: NOTIFYICONDATAW = zeroed();
                     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
                     nid.hWnd = hwnd;
-                    nid.uID = if pet_mode {
-                        PET_TRAY_ICON_UID
-                    } else {
-                        TRAY_ICON_UID
-                    };
+                    nid.uID = TRAY_ICON_UID;
                     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                     nid.uCallbackMessage = WM_TRAY_CALLBACK;
                     nid.hIcon = hicon;
 
-                    let tip_str = if pet_mode {
-                        PET_TRAY_TOOLTIP_TEXT
-                    } else {
-                        TRAY_TOOLTIP_TEXT
-                    };
-                    let tip_utf16: Vec<u16> = tip_str.encode_utf16().collect();
+                    let tip_utf16: Vec<u16> = TRAY_TOOLTIP_TEXT.encode_utf16().collect();
                     let max_copy = tip_utf16.len().min(nid.szTip.len().saturating_sub(1));
                     nid.szTip[..max_copy].copy_from_slice(&tip_utf16[..max_copy]);
                     nid.szTip[max_copy] = 0;
@@ -1543,6 +1474,7 @@ impl SystemTrayIcon {
                 Ok(handle) => match ready_rx.recv_timeout(Duration::from_millis(1200)) {
                     Ok((true, hwnd_raw)) if hwnd_raw != 0 => Self {
                         active: true,
+                        last_tooltip: TRAY_TOOLTIP_TEXT.to_string(),
                         hwnd_raw,
                         worker: Some(handle),
                     },
@@ -1577,7 +1509,6 @@ impl SystemTrayIcon {
     }
 
     /// 排空全部待主线程处理的系统托盘点击/右键菜单动作。
-    #[allow(dead_code)]
     pub fn drain_actions(&self) -> Vec<TrayAction> {
         let mut out = Vec::new();
         let lock = TRAY_ACTION_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
@@ -1594,23 +1525,45 @@ impl SystemTrayIcon {
         out
     }
 
-    /// 消费系统托盘右键菜单触发的扩展命令（打开设置、切换避让、打开主窗/桌宠、退出）。
-    #[allow(dead_code)]
-    pub fn take_menu_command(&self) -> Option<TrayMenuCommand> {
-        match TRAY_PENDING_CMD.swap(0, Ordering::SeqCst) {
-            1 => Some(TrayMenuCommand::Activate),
-            2 => Some(TrayMenuCommand::OpenSettings),
-            3 => Some(TrayMenuCommand::ToggleAvoid),
-            4 => Some(TrayMenuCommand::OpenMain),
-            5 => Some(TrayMenuCommand::OpenPet),
-            6 => Some(TrayMenuCommand::Quit),
-            _ => None,
-        }
-    }
-
     #[allow(dead_code)]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// 仅当新悬停气泡文案与上次不同时才下发 Win32 `Shell_NotifyIconW(NIM_MODIFY)`，零无效系统调用。
+    /// 返回 `true` 表示本次确实触发了文案变更更新。
+    pub fn update_tooltip(&mut self, text: &str) -> bool {
+        let clean = text.trim();
+        if clean.is_empty() || self.last_tooltip == clean {
+            return false;
+        }
+        self.last_tooltip = clean.to_string();
+        if !self.active {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if self.hwnd_raw != 0 {
+                use std::mem::{size_of, zeroed};
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::Shell::{
+                    Shell_NotifyIconW, NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW,
+                };
+                unsafe {
+                    let mut nid: NOTIFYICONDATAW = zeroed();
+                    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                    nid.hWnd = self.hwnd_raw as HWND;
+                    nid.uID = TRAY_ICON_UID;
+                    nid.uFlags = NIF_TIP;
+                    let tip_utf16: Vec<u16> = clean.encode_utf16().collect();
+                    let max_copy = tip_utf16.len().min(nid.szTip.len().saturating_sub(1));
+                    nid.szTip[..max_copy].copy_from_slice(&tip_utf16[..max_copy]);
+                    nid.szTip[max_copy] = 0;
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -2282,10 +2235,10 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 1. 缺失文件优雅回退 YanqingObsidian
-        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::YanqingObsidian);
+        // 1. 缺失文件优雅回退开源默认主题 AbyssalBiolume
+        assert_eq!(load_desktop_theme_pref(&tmp_dir), ThemeId::AbyssalBiolume);
 
-        // 2. 保存全部 4 主题并逐一读回验证
+        // 2. 保存全部 8 主题并逐一读回验证
         for theme in ThemeId::ALL {
             assert!(save_desktop_theme_pref(&tmp_dir, theme).is_ok());
             assert_eq!(load_desktop_theme_pref(&tmp_dir), theme);
@@ -2293,19 +2246,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // 3. 验证托盘右键菜单 5 项命令 ID 映射（含「重启 AgentSoul」）、无 ID 冲突、UTF-16 NUL 结尾与零豆腐块
-        assert_eq!(TRAY_MENU_ITEMS.len(), 5);
+        // 3. 验证生产级托盘右键菜单 13 项命令 ID 映射、UTF-16 NUL 结尾、零豆腐块与动态 Tooltip 去重
+        assert_eq!(TRAY_MENU_ITEMS.len(), 13);
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FOCUS),
             Some(TrayAction::FocusMainWindow)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_HIDE),
+            Some(TrayAction::HideToTray)
         );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_FLOATING),
             Some(TrayAction::ToggleFloatingCompanion)
         );
         assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_WALLPAPER),
+            Some(TrayAction::ToggleWallpaperMode)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_CHAT),
+            Some(TrayAction::OpenChat)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_STAGE),
+            Some(TrayAction::OpenStage)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_AURABOT),
+            Some(TrayAction::OpenAurabot)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_OPEN_THEME_CENTER),
+            Some(TrayAction::OpenThemeCenter)
+        );
+        assert_eq!(
             tray_command_id_to_action(IDM_TRAY_THEME),
             Some(TrayAction::CycleTheme)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_CHECK_UPDATE),
+            Some(TrayAction::CheckUpdate)
+        );
+        assert_eq!(
+            tray_command_id_to_action(IDM_TRAY_RESTART_CORE),
+            Some(TrayAction::RestartCore)
         );
         assert_eq!(
             tray_command_id_to_action(IDM_TRAY_RESTART),
@@ -2315,10 +2300,14 @@ mod tests {
             tray_command_id_to_action(IDM_TRAY_EXIT),
             Some(TrayAction::ExitApp)
         );
-        // IDM_TRAY_RESTART 与 TRAY_CMD_OPEN_PET / TRAY_CMD_QUIT 绝不能撞号
-        assert_ne!(IDM_TRAY_RESTART as usize, TRAY_CMD_OPEN_PET);
-        assert_ne!(IDM_TRAY_RESTART as usize, TRAY_CMD_QUIT);
         assert_eq!(tray_command_id_to_action(9999), None);
+        let mut tray = SystemTrayIcon::disabled();
+        assert!(tray.update_tooltip("AgentSoul v2.5.0 · 在线 (延迟 8ms)"));
+        assert!(
+            !tray.update_tooltip("AgentSoul v2.5.0 · 在线 (延迟 8ms)"),
+            "identical tooltip text must be deduplicated without redundant Shell_NotifyIconW"
+        );
+        assert!(tray.update_tooltip("AgentSoul v2.5.0 · 后台待命"));
         for &(_, label, _) in TRAY_MENU_ITEMS {
             let wide = encode_utf16_nul(label);
             assert_eq!(wide.last(), Some(&0u16));
@@ -2347,6 +2336,30 @@ mod tests {
         assert!(!parsed_relaunch.auto_start_core);
         assert!(!parsed_relaunch.self_check);
 
+        // 3c. 验证 skippedUpdateVersion 与 closeWindowBehavior 持久化且保留既有键
+        let pref_tmp = std::env::temp_dir().join(format!(
+            "as-desktop-v25-prefs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&pref_tmp);
+        assert!(save_desktop_theme_pref(&pref_tmp, ThemeId::ObsidianPrism).is_ok());
+        assert_eq!(load_skipped_update_version(&pref_tmp), None);
+        assert!(save_skipped_update_version(&pref_tmp, Some("2.5.0")).is_ok());
+        assert_eq!(
+            load_skipped_update_version(&pref_tmp).as_deref(),
+            Some("2.5.0")
+        );
+        assert_eq!(load_close_window_behavior(&pref_tmp), CloseWindowBehavior::Ask);
+        assert!(save_close_window_behavior(&pref_tmp, CloseWindowBehavior::HideToTray).is_ok());
+        assert_eq!(
+            load_close_window_behavior(&pref_tmp),
+            CloseWindowBehavior::HideToTray
+        );
+        assert_eq!(load_desktop_theme_pref(&pref_tmp), ThemeId::ObsidianPrism);
+        assert!(save_skipped_update_version(&pref_tmp, None).is_ok());
+        assert_eq!(load_skipped_update_version(&pref_tmp), None);
+        let _ = fs::remove_dir_all(&pref_tmp);
+
         // 4. --self-check 模式安全跳过托盘与全局热键
         let hk = GlobalHotkeyService::start(true);
         assert!(!hk.is_registered());
@@ -2360,147 +2373,134 @@ mod tests {
     }
 
     #[test]
-    fn phase0_pet_sibling_wing_args_preserve_port_session_and_negative_anchor() {
-        let cfg = LaunchConfig::parse_from(
-            &[
-                "AgentSoulNative.exe".to_string(),
-                "--pet".to_string(),
-                "--port".to_string(),
-                "7399".to_string(),
-                "--no-autostart".to_string(),
-            ],
-            |_| None,
-        )
-        .expect("parse LaunchConfig");
+    fn desktop_theme_overrides_roundtrip_preserves_theme_key() {
+        use crate::theme::{BackdropMode, MotionMode, SurfaceStyleOverride, ThemeOverrides};
 
-        let args = build_pet_sibling_wing_args(&cfg, Some("sess_pet_1"), Some([-1840, 240]));
-        assert_eq!(
-            args,
-            vec![
-                "--pet-wing",
-                "--port",
-                "7399",
-                "--no-autostart",
-                "--session",
-                "sess_pet_1",
-                "--anchor",
-                "-1840,240"
-            ]
-        );
-        assert!(is_single_instance_bypass_enabled(Some("1")));
-        assert!(is_single_instance_bypass_enabled(Some("true")));
-        assert!(!is_single_instance_bypass_enabled(Some("0")));
-        // Phase 1：--pet-wing 入口已正式打通，构造的参数须与 LaunchConfig::parse_from 完整闭环往返
-        assert!(PET_SIBLING_WING_ENTRY_READY);
-        let mut roundtrip_argv = vec!["AgentSoulNative.exe".to_string()];
-        roundtrip_argv.extend(args);
-        let parsed_wing =
-            LaunchConfig::parse_from(&roundtrip_argv, |_| None).expect("roundtrip --pet-wing");
-        assert!(parsed_wing.pet_wing_mode);
-        assert!(!parsed_wing.pet_mode);
-        assert_eq!(parsed_wing.port, 7399);
-        assert!(!parsed_wing.auto_start_core);
-        assert_eq!(
-            parsed_wing.pet_wing_session_id.as_deref(),
-            Some("sess_pet_1")
-        );
-        assert_eq!(parsed_wing.pet_wing_anchor, Some([-1840, 240]));
-    }
-}
-
-#[cfg(test)]
-mod pet_prefs_writeback_tests {
-    use super::*;
-
-    #[test]
-    fn phase3_pet_prefs_writeback_defaults_false_and_roundtrips() {
-        // 1. Default 严格默认关闭受控写回
-        let def = PetPrefs::default();
-        assert!(
-            !def.writeback_enabled,
-            "PetPrefs::default().writeback_enabled 必须严格默认为 false"
-        );
-
-        // 2. 旧版 pet-prefs.json 缺少 writebackEnabled 字段时反序列化必须为 false，且保留既有字段
-        let legacy_json = r#"{
-            "scale": 1.15,
-            "autoAvoidCursor": false,
-            "ttsEnabled": true,
-            "ttsVolume": 60
-        }"#;
-        let parsed: PetPrefs =
-            serde_json::from_str(legacy_json).expect("deserialize legacy pet-prefs.json");
-        assert!(
-            !parsed.writeback_enabled,
-            "省略 writebackEnabled 的旧配置必须默认关闭写回"
-        );
-        assert!((parsed.scale - 1.15).abs() < f32::EPSILON);
-        assert!(!parsed.auto_avoid_cursor);
-        assert_eq!(parsed.tts_volume, 60);
-
-        // 3. save_pet_prefs / load_pet_prefs 持久化往返（false -> true -> false）
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "as-pet-prefs-writeback-test-{}",
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-overrides-test-{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
 
-        assert!(!load_pet_prefs(&tmp_dir).writeback_enabled);
-
-        let mut enabled_prefs = PetPrefs::default();
-        enabled_prefs.writeback_enabled = true;
-        save_pet_prefs(&tmp_dir, &enabled_prefs).expect("save enabled PetPrefs");
-        let raw_saved =
-            fs::read_to_string(tmp_dir.join(PET_PREFS_FILENAME)).expect("read saved pet-prefs.json");
-        assert!(
-            raw_saved.contains("\"writebackEnabled\": true"),
-            "序列化 JSON 必须使用 camelCase 字段 writebackEnabled"
+        // 先写入主题偏好，确认后续写 themeOverrides 绝不覆盖 theme 键
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::GeminiStarcat).is_ok());
+        assert_eq!(
+            load_desktop_theme_overrides_in_dir(&data_dir),
+            ThemeOverrides::default()
         );
-        assert!(load_pet_prefs(&tmp_dir).writeback_enabled);
 
-        enabled_prefs.writeback_enabled = false;
-        save_pet_prefs(&tmp_dir, &enabled_prefs).expect("save disabled PetPrefs");
-        assert!(!load_pet_prefs(&tmp_dir).writeback_enabled);
+        let custom = ThemeOverrides {
+            palette_theme_id: Some(ThemeId::SpatialAstralStudy),
+            backdrop_mode: BackdropMode::Ambient,
+            backdrop_opacity: 0.72,
+            surface_style: Some(SurfaceStyleOverride::DoubleRim),
+            glass_blur_px: Some(24),
+            motion_mode: MotionMode::Reduced,
+            font_scale: 1.12,
+            sync_avatar_on_theme_change: false,
+            ..Default::default()
+        };
+        assert!(save_desktop_theme_overrides_in_dir(&data_dir, &custom).is_ok());
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        let loaded = load_desktop_theme_overrides_in_dir(&data_dir);
+        assert_eq!(loaded, custom);
+        assert_eq!(
+            load_desktop_theme_pref(&data_dir),
+            ThemeId::GeminiStarcat,
+            "saving themeOverrides must preserve existing theme key"
+        );
+
+        // 当未设置 AGENT_SOUL_DATA 时，也一并校验 Option<&Path> 外层 API
+        if std::env::var_os("AGENT_SOUL_DATA").is_none() {
+            assert_eq!(load_desktop_theme_overrides(Some(&tmp_root)), custom);
+            let updated = ThemeOverrides {
+                backdrop_mode: BackdropMode::None,
+                ..custom
+            };
+            assert!(save_desktop_theme_overrides(Some(&tmp_root), &updated).is_ok());
+            assert_eq!(load_desktop_theme_overrides(Some(&tmp_root)), updated);
+            assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::GeminiStarcat);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 
     #[test]
-    fn main_window_matcher_requires_agentsoul_native_exe_and_excludes_pet_and_editors() {
-        assert!(
-            is_main_window_process_and_title("AgentSoulNative.exe", "AgentSoul v2.0.0", true)
-                .is_some()
+    fn low_power_lite_prefs_roundtrip_preserves_all_existing_desktop_prefs() {
+        use crate::theme::{BackdropMode, MotionMode};
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-lite-prefs-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 1. 空白首次启动：尚无 desktop-prefs.json
+        assert!(!has_saved_desktop_prefs(&data_dir));
+        assert!(load_low_power_lite_prefs(&data_dir).is_none());
+
+        // 2. 老用户已有主题偏好与关闭偏好，但无 lowPowerLiteMode 字段
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_close_window_behavior(&data_dir, CloseWindowBehavior::HideToTray).is_ok());
+        assert!(has_saved_desktop_prefs(&data_dir));
+        assert!(load_low_power_lite_prefs(&data_dir).is_none());
+
+        // 3. 保存极简低功耗偏好，验证无损往返且不破坏旧字段
+        let prefs = LowPowerLitePrefs {
+            enabled: true,
+            user_explicit: true,
+            restore_theme: Some(ThemeId::P3rReload),
+            restore_motion_mode: Some(MotionMode::Full),
+            restore_backdrop_mode: Some(BackdropMode::Image),
+        };
+        assert!(save_low_power_lite_prefs(&data_dir, &prefs).is_ok());
+        let loaded = load_low_power_lite_prefs(&data_dir).expect("lite prefs must load back");
+        assert_eq!(loaded, prefs);
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+        assert_eq!(
+            load_close_window_behavior(&data_dir),
+            CloseWindowBehavior::HideToTray
         );
-        assert!(
-            is_main_window_process_and_title(
-                "H:\\AgentSoul\\AgentSoulNative.exe",
-                "AgentSoul Native",
-                false
-            )
-            .is_some()
-        );
-        // 绝不把记事本/资源管理器/浏览器的标题误认成主窗
-        assert!(
-            is_main_window_process_and_title("notepad.exe", "AgentSoul - 记事本", true).is_none()
-        );
-        assert!(
-            is_main_window_process_and_title("explorer.exe", "H:\\AgentSoul-dev", true).is_none()
-        );
-        // 绝不把桌宠自身及其子视口/设置窗误认成主窗
-        assert!(
-            is_main_window_process_and_title("AgentSoulNative.exe", "AgentSoul Pet v2.0.0", true)
-                .is_none()
-        );
-        assert!(
-            is_main_window_process_and_title(
-                "AgentSoulNative.exe",
-                "AgentSoulPet::InputWing::1234",
-                true
-            )
-            .is_none()
-        );
-        assert!(
-            is_main_window_process_and_title("AgentSoulNative.exe", "桌宠陪伴设定", true).is_none()
-        );
+
+        // 4. 关闭后再次持久化往返
+        let prefs_off = LowPowerLitePrefs {
+            enabled: false,
+            user_explicit: true,
+            restore_theme: Some(ThemeId::P3rReload),
+            restore_motion_mode: Some(MotionMode::Full),
+            restore_backdrop_mode: Some(BackdropMode::Image),
+        };
+        assert!(save_low_power_lite_prefs(&data_dir, &prefs_off).is_ok());
+        assert_eq!(load_low_power_lite_prefs(&data_dir), Some(prefs_off));
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn theater_centered_pref_roundtrip_preserves_other_keys() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-theater-pref-test-{}",
+            std::process::id()
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::remove_dir_all(&tmp_root);
+
+        // 默认缺失返回 false（铺满全宽）
+        assert!(!load_theater_centered_pref(&data_dir));
+
+        // 先写入主题偏好，再保存居中平衡偏好，验证互不覆盖
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_theater_centered_pref(&data_dir, true).is_ok());
+        assert!(load_theater_centered_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+
+        // 切回铺满全宽
+        assert!(save_theater_centered_pref(&data_dir, false).is_ok());
+        assert!(!load_theater_centered_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

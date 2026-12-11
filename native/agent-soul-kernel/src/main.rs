@@ -1,3 +1,5 @@
+mod aurabot_host;
+mod aurabot_turn;
 mod diagnose;
 mod fs_sweep;
 mod peer_probe;
@@ -51,6 +53,7 @@ struct AppState {
     soul_scanning: Arc<AtomicBool>,
     peer_probe: PeerProbeState,
     turbo_proxy: TurboProxyManager,
+    aurabot: aurabot_host::AurabotRuntimeState,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -375,7 +378,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "ok": true,
         "engine": "rust",
         "version": env!("CARGO_PKG_VERSION"),
-        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep"],
+        "features": ["index", "search-2gram", "diagnose-stream", "peer-probe", "dsh-turbo-proxy", "fs-sweep", "aurabot-rust-v2.5"],
         "pid": std::process::id(),
         "uptimeMs": st.started_at.elapsed().as_millis() as u64,
         "rssMB": current_rss_mb(),
@@ -386,6 +389,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         "dataBytes": data_bytes,
         "cacheBytes": cache_bytes,
         "lastBuildMs": last_build_ms,
+        "aurabot": st.aurabot.health_probe(),
     }))
 }
 
@@ -1105,9 +1109,121 @@ async fn fs_sweep_handler(Json(payload): Json<FsSweepRequest>) -> impl IntoRespo
     }
 }
 
+async fn aurabot_kernel_status_handler(State(st): State<AppState>) -> Json<Value> {
+    Json(st.aurabot.status_summary())
+}
+
 async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     let _ = st.shutdown_tx.send(true);
     Json(json!({ "ok": true, "shuttingDown": true }))
+}
+
+/// 浏览器发来的跨站写请求一律拒绝（CSRF 兜底）。
+///
+/// ★ 内核只绑 127.0.0.1、没有 token，`POST /kernel/shutdown`、`/aurabot/api/logs/clear` 这类不带请求体的 POST
+///   任何网页都能用简单请求（form / no-cors fetch）打过来。浏览器发跨站 POST 必带 `Origin`，伪造不了；
+///   Core（Node fetch）和桌面端的 HTTP 客户端不带 `Origin`，所以：写方法上带了非本机回环的 Origin 就 403。
+async fn reject_cross_site_writes(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let m = req.method();
+    let is_write = !(m == axum::http::Method::GET || m == axum::http::Method::HEAD || m == axum::http::Method::OPTIONS);
+    if is_write {
+        if let Some(origin) = req.headers().get(axum::http::header::ORIGIN) {
+            if !origin.to_str().map(is_loopback_origin).unwrap_or(false) {
+                return (
+                    axum::http::StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "CROSS_SITE_FORBIDDEN", "hint": "内核的写接口不接受来自网页的跨站请求" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// `http(s)://127.0.0.1[:port]`、`localhost`、`[::1]` 算本机；`null`（沙箱 iframe、file://）和其他一律不算。
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().map(|h| format!("[{h}]")).unwrap_or_default()
+    } else {
+        rest.split([':', '/']).next().unwrap_or("").to_ascii_lowercase()
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+async fn aurabot_reload_hook(
+    State(aurabot): State<aurabot_host::AurabotRuntimeState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let m = req.method().clone();
+    let path = req.uri().path().to_string();
+    let is_reload_write = matches!(
+        m,
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    ) && matches!(
+        path.as_str(),
+        "/aurabot/api/config"
+            | "/aurabot/api/save"
+            | "/aurabot/api/reload"
+            | "/aurabot/api/modules/reload"
+            | "/aurabot/api/personas"
+            | "/aurabot/api/groups/policy"
+            | "/aurabot/api/title-filter"
+            | "/kernel/aurabot/api/config"
+            | "/kernel/aurabot/api/save"
+            | "/kernel/aurabot/api/reload"
+            | "/kernel/aurabot/api/modules/reload"
+            | "/kernel/aurabot/api/personas"
+            | "/kernel/aurabot/api/groups/policy"
+            | "/kernel/aurabot/api/title-filter"
+    );
+    let resp = next.run(req).await;
+    if is_reload_write && resp.status().is_success() {
+        aurabot.notify_config_changed();
+    }
+    resp
+}
+
+fn build_app(state: AppState) -> Router {
+    let aurabot_api = state.aurabot.api_state.clone();
+    let aurabot_rt = state.aurabot.clone();
+    Router::new()
+        .route("/kernel/health", get(health))
+        .route("/kernel/overview", get(overview))
+        .route("/kernel/search", get(search_handler))
+        .route("/kernel/sessions", get(sessions_handler))
+        .route("/kernel/sessions/{id}/search", get(session_search_handler))
+        .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
+        .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
+        .route("/kernel/push", post(push_row_handler))
+        .route("/kernel/diagnose", get(diagnose_handler))
+        .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
+        .route("/kernel/soul-scan", get(soul_scan_handler))
+        .route("/kernel/peer/status", get(peer_status_handler))
+        .route("/kernel/peer/probe", post(peer_probe_handler))
+        .route("/kernel/dsh-proxy/start", post(dsh_proxy_start_handler))
+        .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
+        .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
+        .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
+        .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
+        .route("/kernel/aurabot/status", get(aurabot_kernel_status_handler))
+        .route("/kernel/shutdown", post(shutdown_handler))
+        .with_state(state)
+        // 同时暴露 `/aurabot/api/*` 与 `/kernel/aurabot/api/*` 兼容路由，方便 Core 与桌面端无缝切换
+        .merge(agent_soul_aurabot::http_api::router(aurabot_api.clone()))
+        .nest(
+            "/kernel/aurabot/api",
+            agent_soul_aurabot::http_api::api_subrouter(aurabot_api),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            aurabot_rt,
+            aurabot_reload_hook,
+        ))
+        .layer(axum::middleware::from_fn(reject_cross_site_writes))
 }
 
 struct CliArgs {
@@ -1195,6 +1311,11 @@ async fn main() {
     let cli = parse_args_from(std::env::args().skip(1));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
+    let aurabot = aurabot_host::AurabotRuntimeState::init_with_core_url(
+        &cli.data_dir,
+        cli.soul_url.as_deref(),
+    );
+
     let state = AppState {
         data_dir: cli.data_dir,
         soul_root: cli.soul_root.clone(),
@@ -1209,8 +1330,12 @@ async fn main() {
         soul_scanning: Arc::new(AtomicBool::new(false)),
         peer_probe: PeerProbeState::new(),
         turbo_proxy: TurboProxyManager::new(),
+        aurabot,
         shutdown_tx,
     };
+
+    // Pure-Rust AuraBot 常驻监督与回合循环：enabled==true 默认自动直连 WS，支持配置热重载无缝重连
+    let _ = state.aurabot.spawn_ws_worker_if_enabled(shutdown_rx.clone());
 
     // Optional CLI startup of DSH Turbo Reverse Proxy (--dsh-proxy-port)
     let mut started_dsh_proxy_port: Option<u16> = None;
@@ -1277,28 +1402,7 @@ async fn main() {
         }
     };
 
-    let app = Router::new()
-        .route("/kernel/health", get(health))
-        .route("/kernel/overview", get(overview))
-        .route("/kernel/search", get(search_handler))
-        .route("/kernel/sessions", get(sessions_handler))
-        .route("/kernel/sessions/{id}/search", get(session_search_handler))
-        .route("/kernel/sessions/{id}/frames", get(session_frames_handler))
-        .route("/kernel/sessions/{id}/recent", get(session_frames_handler))
-        .route("/kernel/push", post(push_row_handler))
-        .route("/kernel/diagnose", get(diagnose_handler))
-        .route("/kernel/diagnose/{id}", get(diagnose_by_id_handler))
-        .route("/kernel/soul-scan", get(soul_scan_handler))
-        .route("/kernel/peer/status", get(peer_status_handler))
-        .route("/kernel/peer/probe", post(peer_probe_handler))
-        .route("/kernel/dsh-proxy/start", post(dsh_proxy_start_handler))
-        .route("/kernel/dsh-proxy/stop", post(dsh_proxy_stop_handler))
-        .route("/kernel/dsh-proxy/status", get(dsh_proxy_status_handler))
-        .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
-        .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
-        .route("/kernel/shutdown", post(shutdown_handler))
-        .with_state(state)
-        .merge(tool_store::http::router(tool_logs_store));
+    let app = build_app(state).merge(tool_store::http::router(tool_logs_store));
 
     let listener = match TcpListener::bind(("127.0.0.1", cli.port)).await {
         Ok(l) => l,
@@ -1336,6 +1440,37 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_origin_rules() {
+        for ok in ["http://127.0.0.1:7310", "http://localhost:7310", "http://LOCALHOST", "https://127.0.0.1", "http://[::1]:7310"] {
+            assert!(is_loopback_origin(ok), "{ok}");
+        }
+        for bad in ["null", "https://evil.example", "http://127.0.0.1.evil.example", "http://localhost.evil.example:80", "file://", "", "http://192.168.1.2:7310"] {
+            assert!(!is_loopback_origin(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_site_write_is_rejected_but_native_clients_pass() {
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/w", post(|| async { "ok" }).get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(reject_cross_site_writes));
+        let req = |m: &str, origin: Option<&str>| {
+            let mut b = axum::http::Request::builder().method(m).uri("/w");
+            if let Some(o) = origin {
+                b = b.header("origin", o);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let st = |r: axum::response::Response| r.status().as_u16();
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("https://evil.example"))).await.unwrap()), 403);
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("null"))).await.unwrap()), 403);
+        assert_eq!(st(app.clone().oneshot(req("POST", None)).await.unwrap()), 200, "Core / 桌面端不带 Origin");
+        assert_eq!(st(app.clone().oneshot(req("POST", Some("http://127.0.0.1:7310"))).await.unwrap()), 200);
+        assert_eq!(st(app.clone().oneshot(req("GET", Some("https://evil.example"))).await.unwrap()), 200, "只读请求不拦");
+    }
     use diagnose::DiagnoseStats;
 
     fn dummy_report(sid: &str) -> DiagnoseReport {
@@ -1456,6 +1591,7 @@ mod tests {
             soul_scanning: Arc::new(AtomicBool::new(false)),
             peer_probe: PeerProbeState::new(),
             turbo_proxy: TurboProxyManager::new(),
+            aurabot: aurabot_host::AurabotRuntimeState::init(&dir),
             shutdown_tx,
         };
 
@@ -1497,6 +1633,717 @@ mod tests {
         let hits = search_all(&idx, "AlphaLive", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].seq, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_state(dir: &Path) -> AppState {
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        AppState {
+            data_dir: dir.to_path_buf(),
+            soul_root: None,
+            started_at: Instant::now(),
+            index: Arc::new(RwLock::new(KernelIndex::default())),
+            building: Arc::new(AtomicBool::new(false)),
+            pending_pushes: Arc::new(SyncMutex::new(Vec::new())),
+            build_lock: Arc::new(AsyncMutex::new(())),
+            diag_cache: Arc::new(RwLock::new(DiagCache::new(64))),
+            diag_inflight: Arc::new(SyncMutex::new(HashSet::new())),
+            soul_cache: Arc::new(RwLock::new(None)),
+            soul_scanning: Arc::new(AtomicBool::new(false)),
+            peer_probe: PeerProbeState::new(),
+            turbo_proxy: TurboProxyManager::new(),
+            aurabot: aurabot_host::AurabotRuntimeState::init(dir),
+            shutdown_tx,
+        }
+    }
+
+    async fn oneshot_json(
+        app: &Router,
+        method: http::Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String, Value) {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let req_body = match body {
+            Some(v) => axum::body::Body::from(v.to_string()),
+            None => axum::body::Body::empty(),
+        };
+        let req = http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(req_body)
+            .expect("build request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("collect").to_bytes();
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        (status, raw, parsed)
+    }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_routes_status_config_simulate_zero_secret_leak() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-aurabot-api-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let ab_dir = dir.join("aurabot");
+        fs::create_dir_all(&ab_dir).expect("mkdir aurabot");
+
+        let secrets = [
+            "KERN_OB_SECRET_TOKEN_001".to_string(),
+            "KERN_SL_HTTP_TOKEN_002".to_string(),
+            "KERN_SL_WS_TOKEN_003".to_string(),
+            format!("{}-{}", "sk", "kernel-imagegen-fixture-004"),
+            "KERN_BRIDGE_TOKEN_005".to_string(),
+        ];
+        let seed_cfg = json!({
+            "enabled": true,
+            "dryRun": true,
+            "botQq": "1000000001",
+            "ownerQq": "1000000002",
+            "allow": { "groups": ["800000001"] },
+            "onebot": { "httpUrl": "http://127.0.0.1:3002", "accessToken": secrets[0] },
+            "snowluma": { "httpToken": secrets[1], "wsToken": secrets[2] },
+            "imageGen": { "apiKey": secrets[3] },
+            "bridge": { "token": secrets[4] }
+        });
+        fs::write(
+            ab_dir.join("config.json"),
+            serde_json::to_string_pretty(&seed_cfg).unwrap(),
+        )
+        .expect("write seed config.json");
+
+        let app = build_app(make_test_state(&dir));
+
+        // 1) GET 路由：/kernel/health, /kernel/aurabot/status, /aurabot/api/*, /kernel/aurabot/api/*
+        for uri in [
+            "/kernel/health",
+            "/kernel/aurabot/status",
+            "/aurabot/api/status",
+            "/kernel/aurabot/api/status",
+            "/aurabot/api/config",
+            "/kernel/aurabot/api/config",
+        ] {
+            let (st, raw, parsed) = oneshot_json(&app, http::Method::GET, uri, None).await;
+            assert_eq!(st, StatusCode::OK, "GET {uri} must return 200");
+            assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
+            for sec in &secrets {
+                assert!(!raw.contains(sec.as_str()), "route {uri} leaked secret {sec}");
+            }
+        }
+
+        // 校验 /kernel/aurabot/status 报告 engine="rust" 及全套 Desktop + Web UI 顶层字段
+        let (_, _, ks) =
+            oneshot_json(&app, http::Method::GET, "/kernel/aurabot/status", None).await;
+        assert_eq!(ks.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(ks.get("available").and_then(Value::as_bool), Some(true));
+        assert_eq!(ks.get("engine").and_then(Value::as_str), Some("rust"));
+        assert!(ks.get("version").and_then(Value::as_str).is_some());
+        assert_eq!(ks.get("enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(ks.get("dryRun").and_then(Value::as_bool), Some(true));
+        assert_eq!(ks.get("botQq").and_then(Value::as_str), Some("1000000001"));
+        assert_eq!(ks.get("ownerQq").and_then(Value::as_str), Some("1000000002"));
+        assert!(ks.get("ownerName").and_then(Value::as_str).is_some());
+        assert!(ks.get("persona").and_then(Value::as_str).is_some());
+        assert_eq!(ks.get("allowedGroupsCount").and_then(Value::as_u64), Some(1));
+        assert_eq!(ks.get("activeSessions").and_then(Value::as_u64), Some(0));
+        assert_eq!(ks.get("outboxDepth").and_then(Value::as_u64), Some(0));
+        assert_eq!(ks.get("wsState").and_then(Value::as_str), Some("standby"));
+        assert_eq!(ks.get("mode").and_then(Value::as_str), Some("standby"));
+        assert_eq!(ks.get("online").and_then(Value::as_bool), Some(false));
+        assert_eq!(ks.pointer("/login/loggedIn").and_then(Value::as_bool), Some(false));
+        assert!(ks.pointer("/snowluma/webuiPort").and_then(Value::as_u64).is_some());
+        assert!(ks.get("snowlumaRunning").and_then(Value::as_bool).is_some());
+        assert!(ks.get("snowlumaAttached").and_then(Value::as_bool).is_some());
+        assert!(ks.get("titleFilterStats").is_some());
+        assert!(ks.get("recentErrorCount").is_some());
+        assert!(ks.get("configPath").and_then(Value::as_str).is_some());
+        assert!(ks.get("dataDir").and_then(Value::as_str).is_some());
+        assert_eq!(
+            ks.pointer("/config/onebot/accessTokenSet")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // 2) POST /aurabot/api/simulate 与 /kernel/aurabot/api/simulate 均 200 OK 且完成清洗
+        for uri in ["/aurabot/api/simulate", "/kernel/aurabot/api/simulate"] {
+            let (st, raw, sim) = oneshot_json(
+                &app,
+                http::Method::POST,
+                uri,
+                Some(json!({
+                    "groupId": "800000001",
+                    "text": "小鲸在吗",
+                    "mentioned": true,
+                    "sampleReply": "</p>\n在呀<system-reminder>hide</system-reminder>"
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "POST {uri} must return 200");
+            assert_eq!(sim.get("reply").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                sim.get("cleanedReplyPreview").and_then(Value::as_str),
+                Some("在呀")
+            );
+            for sec in &secrets {
+                assert!(!raw.contains(sec.as_str()));
+            }
+        }
+
+        // 3) POST /aurabot/api/config 空串保存保留原密钥、响应零泄露并落盘
+        let (st_upd, raw_upd, upd) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/aurabot/api/config",
+            Some(json!({
+                "dryRun": false,
+                "onebot": { "accessToken": "" }
+            })),
+        )
+        .await;
+        assert_eq!(st_upd, StatusCode::OK);
+        assert_eq!(
+            upd.pointer("/config/dryRun").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            upd.pointer("/config/onebot/accessTokenSet")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        for sec in &secrets {
+            assert!(!raw_upd.contains(sec.as_str()), "POST /aurabot/api/config leaked {sec}");
+        }
+        let reloaded =
+            agent_soul_aurabot::config::AurabotConfig::load_from_path(&ab_dir.join("config.json"))
+                .expect("reload saved config");
+        assert!(!reloaded.dry_run);
+        assert_eq!(reloaded.onebot.access_token, secrets[0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_kernel_aurabot_safe_standby_and_no_connect_guard() {
+        use agent_soul_aurabot::config::AurabotConfig;
+        use aurabot_host::AurabotRuntimeState;
+
+        // 1) enabled=true 且存在有效 wsUrl → Pure-Rust AuraBot 默认自动直连（无需 rustDirectWs）
+        let cfg_default = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": true,
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_default,
+            None,
+            None
+        ));
+
+        // 2) 显式设置 rustDirectWs=false → 禁止直连
+        let cfg_opt_out = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": true,
+                "rustDirectWs": false,
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_opt_out,
+            None,
+            None
+        ));
+
+        // 3) 环境变量 AURABOT_RUST_DIRECT_WS=0 → 禁止直连
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_default,
+            None,
+            Some("0")
+        ));
+
+        // 4) enabled=false → 待命不连
+        let cfg_disabled = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": false,
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_disabled,
+            None,
+            None
+        ));
+
+        // 5) 设置了 AURABOT_NO_CONNECT=1 → 严格禁止连接
+        assert!(!AurabotRuntimeState::should_auto_connect_ws(
+            &cfg_default,
+            Some("1"),
+            Some("1")
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_hot_reload_refreshes_onebot_client() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-ab-hotreload-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+
+        let st = make_test_state(&dir);
+        let aurabot_rt = st.aurabot.clone();
+        let app = build_app(st);
+
+        let (status, _, _) = oneshot_json(
+            &app,
+            http::Method::POST,
+            "/kernel/aurabot/api/config",
+            Some(json!({
+                "enabled": true,
+                "gateway": "onebot",
+                "onebot": {
+                    "httpUrl": "http://127.0.0.1:19991",
+                    "wsUrl": "ws://127.0.0.1:19992/"
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(aurabot_rt.onebot.current().http_url(), "http://127.0.0.1:19991");
+        assert_eq!(aurabot_rt.onebot.current().ws_url(), "ws://127.0.0.1:19992/");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_e2e_ws_inbound_to_core_turn_and_onebot_send() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-ab-e2e-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let ab_dir = dir.join("aurabot");
+        fs::create_dir_all(&ab_dir).expect("mkdir aurabot");
+        let expected_soul_token = "TEST_SOUL_TOKEN_E2E_987654";
+        fs::write(dir.join("token.txt"), expected_soul_token).expect("write token.txt");
+
+        // 1) 启动 Mock OneBot HTTP Server，捕获所有发出的消息
+        let ob_sent: Arc<SyncMutex<Vec<(String, Value)>>> = Arc::new(SyncMutex::new(Vec::new()));
+        let ob_sent_srv = ob_sent.clone();
+        let ob_app = Router::new()
+            .route(
+                "/get_login_info",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "user_id": 1000000001u64, "nickname": "小鲸测试" }
+                    }))
+                }),
+            )
+            .route(
+                "/get_group_member_info",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "group_id": 800000001u64, "user_id": 2000000001u64, "nickname": "群友甲", "card": "阿甲", "title": "", "role": "member" }
+                    }))
+                }),
+            )
+            .route(
+                "/get_group_member_list",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": [
+                            { "group_id": 800000001u64, "user_id": 2000000001u64, "nickname": "群友甲", "card": "阿甲", "title": "", "role": "member" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/send_group_msg",
+                post({
+                    let sent = ob_sent_srv.clone();
+                    move |Json(body): Json<Value>| {
+                        let sent = sent.clone();
+                        async move {
+                            sent.lock().push(("send_group_msg".to_string(), body));
+                            Json(json!({ "status": "ok", "retcode": 0, "data": { "message_id": 9001 } }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/send_private_msg",
+                post({
+                    let sent = ob_sent_srv.clone();
+                    move |Json(body): Json<Value>| {
+                        let sent = sent.clone();
+                        async move {
+                            sent.lock().push(("send_private_msg".to_string(), body));
+                            Json(json!({ "status": "ok", "retcode": 0, "data": { "message_id": 9002 } }))
+                        }
+                    }
+                }),
+            );
+        let ob_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind mock onebot");
+        let ob_port = ob_listener.local_addr().unwrap().port();
+        let ob_handle = tokio::spawn(async move {
+            let _ = axum::serve(ob_listener, ob_app).await;
+        });
+
+        // 2) 启动 Mock Core Server（POST /api/internal/aurabot/turn）
+        let core_reqs: Arc<SyncMutex<Vec<(Option<String>, Value)>>> =
+            Arc::new(SyncMutex::new(Vec::new()));
+        let core_reqs_srv = core_reqs.clone();
+        let core_app = Router::new().route(
+            "/api/internal/aurabot/turn",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let reqs = core_reqs_srv.clone();
+                async move {
+                    let tok = headers
+                        .get("x-soul-token")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    reqs.lock().push((tok, body));
+                    Json(json!({
+                        "ok": true,
+                        "reply": "<thinking>internal-chain</thinking>你好呀，收到群里召唤啦！",
+                        "model": "mock-e2e-model",
+                        "usage": {
+                            "promptTokens": 42,
+                            "completionTokens": 18,
+                            "cachedTokens": 5,
+                            "totalTokens": 60,
+                            "costUsd": 0.0012
+                        },
+                        "ms": 12
+                    }))
+                }
+            }),
+        );
+        let core_listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind mock core");
+        let core_port = core_listener.local_addr().unwrap().port();
+        let core_handle = tokio::spawn(async move {
+            let _ = axum::serve(core_listener, core_app).await;
+        });
+
+        // 3) 写入 AuraBot 配置并初始化 AurabotRuntimeState
+        let seed_cfg = json!({
+            "enabled": true,
+            "dryRun": false,
+            "gateway": "onebot",
+            "botQq": "1000000001",
+            "ownerQq": "1000000002",
+            "ownerName": "测试主人",
+            "allow": { "groups": ["800000001"], "private": [] },
+            "merge": { "enabled": false },
+            "onebot": {
+                "httpUrl": format!("http://127.0.0.1:{ob_port}"),
+                "wsUrl": ""
+            },
+            "titleFilter": {
+                "enabled": true,
+                "title": "大肥鱼",
+                "allAllowedGroups": true,
+                "allowAt": false
+            }
+        });
+        fs::write(
+            ab_dir.join("config.json"),
+            serde_json::to_string_pretty(&seed_cfg).unwrap(),
+        )
+        .expect("write e2e config.json");
+
+        let core_url = format!("http://127.0.0.1:{core_port}");
+        let rt = aurabot_host::AurabotRuntimeState::init_with_core_url(&dir, Some(&core_url));
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let _ = rt.spawn_ws_worker_if_enabled(sd_rx);
+
+        // 4) 场景 A：受控头衔成员发言 → 被 TitleFilter 拦截（不触发 Core 推理）
+        let filtered_ev = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 1000000001u64,
+            "group_id": 800000001u64,
+            "user_id": 3000000001u64,
+            "message_id": 5001,
+            "sender": { "user_id": 3000000001u64, "nickname": "别家鱼", "title": "大肥鱼" },
+            "message": [
+                { "type": "text", "data": { "text": "嘿嘿" } }
+            ]
+        });
+        rt.handle_ws_text_frame(&filtered_ev.to_string()).await;
+        assert_eq!(rt.api_state.title_filter.stats().blocked, 1);
+
+        // 5) 场景 B：主人私聊斜杠命令 `/ping` → 立即通过 OneBot HTTP 回复
+        let ping_ev = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 1000000001u64,
+            "user_id": 1000000002u64,
+            "message_id": 5002,
+            "sender": { "user_id": 1000000002u64, "nickname": "测试主人" },
+            "message": [
+                { "type": "text", "data": { "text": "/ping" } }
+            ]
+        });
+        rt.handle_ws_text_frame(&ping_ev.to_string()).await;
+        // 相同 message_id 重复投递一次，必须被 60s 去重器丢弃
+        rt.handle_ws_text_frame(&ping_ev.to_string()).await;
+        {
+            let sent = ob_sent.lock();
+            let private_sends: Vec<_> = sent
+                .iter()
+                .filter(|(act, _)| act == "send_private_msg")
+                .collect();
+            assert_eq!(private_sends.len(), 1, "60s dedup must prevent duplicate /ping replies");
+            let txt = private_sends[0].1.to_string();
+            assert!(txt.contains("pong"), "expected pong reply, got {txt}");
+        }
+
+        // 6) 场景 C：白名单群普通成员 @bot → 完整管线入 hub → 400ms flush → Mock Core → reply_parser → Mock OneBot send_group_msg
+        let group_ev = json!({
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 1000000001u64,
+            "group_id": 800000001u64,
+            "user_id": 2000000001u64,
+            "message_id": 5003,
+            "sender": { "user_id": 2000000001u64, "nickname": "群友甲", "card": "阿甲", "title": "" },
+            "message": [
+                { "type": "at", "data": { "qq": "1000000001" } },
+                { "type": "text", "data": { "text": " 你好呀！" } }
+            ]
+        });
+        rt.handle_ws_text_frame(&group_ev.to_string()).await;
+
+        // 等待后台 400ms Turn Flush 完成 Core 调用与 OneBot 出站（最长 4s）
+        let mut got_group_send = false;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if ob_sent.lock().iter().any(|(act, _)| act == "send_group_msg") {
+                got_group_send = true;
+                break;
+            }
+        }
+        assert!(got_group_send, "expected send_group_msg within 4s after turn flush");
+
+        // 验证 Core 收到的请求与 x-soul-token
+        {
+            let reqs = core_reqs.lock();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].0.as_deref(), Some(expected_soul_token));
+            assert_eq!(reqs[0].1.get("chatKey").and_then(Value::as_str), Some("group:800000001"));
+            assert_eq!(reqs[0].1.get("isGroup").and_then(Value::as_bool), Some(true));
+            assert!(reqs[0].1.get("systemPrompt").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false));
+        }
+
+        // 验证 OneBot 收到的群回复经过 reply_parser 清洗（不含 <thinking> 泄露）
+        {
+            let sent = ob_sent.lock();
+            let grp = sent
+                .iter()
+                .find(|(act, _)| act == "send_group_msg")
+                .expect("group send");
+            let raw = grp.1.to_string();
+            assert!(raw.contains("你好呀，收到群里召唤啦！"), "unexpected outbound: {raw}");
+            assert!(!raw.contains("thinking"), "thinking leak not stripped: {raw}");
+            assert!(!raw.contains("internal-chain"), "thinking body not stripped: {raw}");
+        }
+
+        // 验证 SQLite 用量与聊天流水均已持久化，且 0 错误
+        let usage = rt.api_state.storage.summarize_usage(0).unwrap();
+        assert_eq!(usage.total_calls, 1);
+        assert_eq!(usage.prompt_tokens, 42);
+        assert_eq!(usage.completion_tokens, 18);
+
+        let logs = rt
+            .api_state
+            .storage
+            .list_chat_logs(Some("group:800000001"), 10)
+            .unwrap();
+        assert!(logs.iter().any(|l| l.role == "user"));
+        assert!(logs.iter().any(|l| l.role == "assistant"));
+
+        let st_summary = rt.status_summary();
+        assert_eq!(st_summary.get("engine").and_then(Value::as_str), Some("rust"));
+        assert_eq!(st_summary.get("recentErrorCount").and_then(Value::as_u64), Some(0));
+        assert!(st_summary.get("activeSessions").and_then(Value::as_u64).unwrap_or(0) >= 1);
+
+        let _ = sd_tx.send(true);
+        ob_handle.abort();
+        core_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_kernel_aurabot_restart_zero_rollback_full_lifecycle() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-ab-restart-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+        let expected_cfg_path = dir.join("aurabot").join("config.json").display().to_string();
+
+        // 1) 首次启动内核 AurabotRuntimeState，执行四类写盘接口
+        {
+            let app = build_app(make_test_state(&dir));
+
+            let (st1, _, v1) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/config",
+                Some(json!({
+                    "enabled": true,
+                    "dryRun": false,
+                    "botQQ": "10000001",
+                    "ownerQQ": "10000002",
+                    "gateway": "onebot",
+                    "onebot": {
+                        "httpUrl": "http://127.0.0.1:3002",
+                        "wsUrl": "ws://127.0.0.1:3003/"
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st1, StatusCode::OK);
+            assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v1.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+
+            let (st2, _, v2) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/personas",
+                Some(json!({
+                    "id": "kernel-restarted-persona",
+                    "name": "重启测试人设",
+                    "tags": ["持久化"],
+                    "body": "重启后依然激活。",
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(st2, StatusCode::OK);
+            assert_eq!(v2.get("savedToDisk").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v2.get("current").and_then(Value::as_str),
+                Some("kernel-restarted-persona")
+            );
+
+            let (st3, _, v3) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/groups/policy",
+                Some(json!({
+                    "policy": { "mode": "mention", "cooldownSec": 66 }
+                })),
+            )
+            .await;
+            assert_eq!(st3, StatusCode::OK);
+            assert_eq!(v3.get("savedToDisk").and_then(Value::as_bool), Some(true));
+
+            let (st4, _, v4) = oneshot_json(
+                &app,
+                http::Method::POST,
+                "/kernel/aurabot/api/title-filter",
+                Some(json!({
+                    "enabled": true,
+                    "title": "重启不丢头衔",
+                    "atCooldownSec": 510,
+                    "groupAtCooldownSec": 260
+                })),
+            )
+            .await;
+            assert_eq!(st4, StatusCode::OK);
+            assert_eq!(v4.get("savedToDisk").and_then(Value::as_bool), Some(true));
+        } // 彻底销毁第一个 AppState / AurabotRuntimeState
+
+        // 2) 重新 init 整个内核状态（模拟重启），验证 100% 零回档且 configPath 完全一致
+        {
+            let app2 = build_app(make_test_state(&dir));
+
+            let (st_st, _, v_st) =
+                oneshot_json(&app2, http::Method::GET, "/kernel/aurabot/status", None).await;
+            assert_eq!(st_st, StatusCode::OK);
+            assert_eq!(
+                v_st.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+            assert_eq!(
+                v_st.pointer("/config/enabled").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                v_st.pointer("/config/dryRun").and_then(Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                v_st.pointer("/config/persona/current").and_then(Value::as_str),
+                Some("kernel-restarted-persona")
+            );
+            assert_eq!(
+                v_st.pointer("/config/group/cooldownSec")
+                    .and_then(Value::as_u64),
+                Some(66)
+            );
+            assert_eq!(
+                v_st.pointer("/config/titleFilter/title").and_then(Value::as_str),
+                Some("重启不丢头衔")
+            );
+            assert_eq!(
+                v_st.pointer("/config/titleFilter/atCooldownSec")
+                    .and_then(Value::as_u64),
+                Some(510)
+            );
+
+            // 验证 /kernel/aurabot/api/reload 路由可用且返回 configPath
+            let (st_rel, _, v_rel) =
+                oneshot_json(&app2, http::Method::POST, "/kernel/aurabot/api/reload", None).await;
+            assert_eq!(st_rel, StatusCode::OK);
+            assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                v_rel.get("configPath").and_then(Value::as_str),
+                Some(expected_cfg_path.as_str())
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

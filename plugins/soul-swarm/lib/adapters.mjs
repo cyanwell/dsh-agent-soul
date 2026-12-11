@@ -461,7 +461,42 @@ export function createAntigravityAdapter({ controlHub, log = () => {} }) {
   };
 }
 
-export function createSoulNativeAdapter({ harnessRuntime = null, store = null, log = () => {} }) {
+export function createSoulNativeAdapter({ harnessRuntime = null, store = null, log = () => {}, onTurnComplete = null }) {
+  function invokeNativeTurn(sid, promptText, llmCall) {
+    const startedAt = Date.now();
+    Promise.resolve(harnessRuntime.runTurn(String(sid), String(promptText), {
+      ...(Object.keys(llmCall).length ? { llmCall } : {}),
+    }))
+      .then((res) => {
+        if (typeof onTurnComplete === 'function') {
+          Promise.resolve(onTurnComplete({
+            sessionId: String(sid),
+            ok: Boolean(res && res.ok !== false && !res.error && !res.aborted),
+            aborted: Boolean(res && res.aborted),
+            text: String((res && res.text) || ''),
+            error: res && res.error ? String(res.error) : null,
+            steps: Number(res && res.steps) || 0,
+            durationMs: Number(res && res.durationMs) || (Date.now() - startedAt),
+          })).catch(() => {});
+        }
+      })
+      .catch((e) => {
+        const msg = String((e && e.message) || e);
+        log('soul native turn error (' + sid + '): ' + msg, 'error');
+        if (typeof onTurnComplete === 'function') {
+          Promise.resolve(onTurnComplete({
+            sessionId: String(sid),
+            ok: false,
+            aborted: false,
+            text: '',
+            error: msg,
+            steps: 0,
+            durationMs: Date.now() - startedAt,
+          })).catch(() => {});
+        }
+      });
+  }
+
   return {
     name: 'soul',
     capabilities: Object.freeze({
@@ -491,10 +526,8 @@ export function createSoulNativeAdapter({ harnessRuntime = null, store = null, l
         if (spec.provider) llmCall.provider = String(spec.provider);
         if (spec.model) llmCall.model = String(spec.model);
         if (spec.prompt && typeof harnessRuntime.runTurn === 'function') {
-          // 异步启动，不阻塞 MCP 20s 通道
-          Promise.resolve(harnessRuntime.runTurn(sid, String(spec.prompt), {
-            ...(Object.keys(llmCall).length ? { llmCall } : {}),
-          })).catch((e) => log('soul native turn error (' + sid + '): ' + String((e && e.message) || e), 'error'));
+          // 异步启动，不阻塞 MCP 20s 通道；回合结束回调自动发帖汇报并切回 waiting
+          invokeNativeTurn(sid, String(spec.prompt), llmCall);
         }
         return { ok: true, host: 'soul', sessionId: sid, delivered: Boolean(spec.prompt) };
       } catch (e) {
@@ -509,9 +542,7 @@ export function createSoulNativeAdapter({ harnessRuntime = null, store = null, l
       const llmCall = {};
       if (provider) llmCall.provider = String(provider);
       if (model) llmCall.model = String(model);
-      Promise.resolve(harnessRuntime.runTurn(String(sessionId), String(text), {
-        ...(Object.keys(llmCall).length ? { llmCall } : {}),
-      })).catch((e) => log('soul native followup error: ' + String((e && e.message) || e), 'error'));
+      invokeNativeTurn(String(sessionId), String(text), llmCall);
       return { ok: true, delivered: true };
     },
 

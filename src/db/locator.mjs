@@ -15,8 +15,16 @@ export function toPosix(value) {
   return String(value).replace(/\\/g, '/');
 }
 
+function isDriveRelativePath(p) {
+  return /^[A-Za-z]:(?!\/)/.test(p);
+}
+
 function isAbsolutePath(p) {
   return p.charAt(0) === '/' || /^[A-Za-z]:\//.test(p);
+}
+
+function normalizeDrivePrefix(p) {
+  return /^[A-Za-z]:\//.test(p) ? (p.charAt(0).toLowerCase() + p.slice(1)) : p;
 }
 
 // 相对段的规范化：去掉空段与 '.'；'..' 越过根本身即视为越界（null）。
@@ -36,14 +44,17 @@ function normalizeRelative(rel) {
 
 // 入库/迁移时把 frame.rawPath 折算成「相对 source 根」的 posix 路径：
 //   - 等于 source 根            → ''
-//   - 在 source 根之下          → 去掉前缀（含反斜杠、'.'、'..' 归一）
-//   - 本身是相对路径            → 相对 source 根，归一后返回（'..' 越界 → null）
+//   - 在 source 根之下          → 去掉前缀（含反斜杠、'.'、'..' 归一；Windows 盘符大小写无关）
+//   - 本身是相对路径            → 相对 source 根，归一后返回（'..' 越界或驱动器相对路径 C:foo → null）
 //   - 绝对路径但不在 source 根下 → null（不可搬迁；ingest 会直接拒帧，见 D2）
 export function relToSource(sourceRawPath, frameRawPath) {
   const root = toPosix(sourceRawPath).replace(/\/+$/, '');
   const p = toPosix(frameRawPath);
-  if (p === root || p === root + '/') return '';
-  if (root.length > 0 && p.startsWith(root + '/')) {
+  if (isDriveRelativePath(p)) return null;
+  const rootCmp = normalizeDrivePrefix(root);
+  const pCmp = normalizeDrivePrefix(p);
+  if (pCmp === rootCmp || pCmp === rootCmp + '/') return '';
+  if (rootCmp.length > 0 && pCmp.startsWith(rootCmp + '/')) {
     return normalizeRelative(p.slice(root.length + 1));
   }
   if (isAbsolutePath(p)) return null;

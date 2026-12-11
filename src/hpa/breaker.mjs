@@ -44,8 +44,8 @@ export class Breaker {
   }
 }
 
-/** 带 unref 的超时包装：超时 = reject，不让宿主被挂死 */
-export function withTimeout(promise, ms, label) {
+/** 超时包装：超时 = reject，不让宿主被挂死；promise 落定后立刻 clearTimeout，默认保持事件循环活跃以免 await 被提前取消 */
+export function withTimeout(promise, ms, label, opts = {}) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -55,7 +55,7 @@ export function withTimeout(promise, ms, label) {
       e.hpaCode = 'TIMEOUT';
       reject(e);
     }, ms);
-    if (timer.unref) timer.unref();
+    if (opts && opts.unref === true && timer.unref) timer.unref();
 
     promise.then(
       (v) => { if (settled) return; settled = true; clearTimeout(timer); resolve(v); },

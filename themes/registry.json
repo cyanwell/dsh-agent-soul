@@ -1,0 +1,421 @@
+{
+  "schema": "agentsoul.theme-registry/v1",
+  "maxGitThemeBytes": 2097152,
+  "count": 20,
+  "themes": [
+    {
+      "id": "obsidian-prism",
+      "codeNum": "01",
+      "name": "玄曜棱镜 · Prism",
+      "shortLabel": "棱镜",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "chamfer",
+        "tactical",
+        "monolith"
+      ],
+      "sizeBytes": 2502,
+      "wcagPass": true,
+      "path": "themes/obsidian-prism/manifest.json"
+    },
+    {
+      "id": "spatial-astral-study",
+      "codeNum": "02",
+      "name": "星穹液璃 · Astral",
+      "shortLabel": "星穹",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "glass",
+        "astral",
+        "spatial"
+      ],
+      "sizeBytes": 2598,
+      "wcagPass": true,
+      "path": "themes/spatial-astral-study/manifest.json"
+    },
+    {
+      "id": "neo-celadon-editorial",
+      "codeNum": "03",
+      "name": "天青宋韵 · Celadon",
+      "shortLabel": "天青",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "paper",
+        "editorial",
+        "celadon"
+      ],
+      "sizeBytes": 2573,
+      "wcagPass": true,
+      "path": "themes/neo-celadon-editorial/manifest.json"
+    },
+    {
+      "id": "abyssal-biolume",
+      "codeNum": "04",
+      "name": "深海鲸歌 · Abyssal",
+      "shortLabel": "鲸歌",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "default",
+        "ocean",
+        "bioluminescent"
+      ],
+      "sizeBytes": 2608,
+      "wcagPass": true,
+      "path": "themes/abyssal-biolume/manifest.json"
+    },
+    {
+      "id": "sunlit-conservatory",
+      "codeNum": "08",
+      "name": "白昼温室 · Sunlit",
+      "shortLabel": "温室",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": true,
+      "tags": [
+        "light",
+        "bookmark",
+        "journal",
+        "botanical"
+      ],
+      "sizeBytes": 2498,
+      "wcagPass": true,
+      "path": "themes/sunlit-conservatory/manifest.json"
+    },
+    {
+      "id": "astrolabe-lattice",
+      "codeNum": "09",
+      "name": "星象仪轨 · Astrolabe",
+      "shortLabel": "星象",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "double-rim",
+        "observatory",
+        "gold"
+      ],
+      "sizeBytes": 2502,
+      "wcagPass": true,
+      "path": "themes/astrolabe-lattice/manifest.json"
+    },
+    {
+      "id": "golden-dusk-study",
+      "codeNum": "10",
+      "name": "暖暮书斋 · Dusk",
+      "shortLabel": "暖暮",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "warm",
+        "dusk",
+        "study"
+      ],
+      "sizeBytes": 2525,
+      "wcagPass": true,
+      "path": "themes/golden-dusk-study/manifest.json"
+    },
+    {
+      "id": "gemini-starcat",
+      "codeNum": "11",
+      "name": "Gemini 星语猫娘 · Starcat",
+      "shortLabel": "星语猫娘",
+      "author": "AgentSoul",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": true,
+      "tags": [
+        "dark",
+        "flagship",
+        "double-rim",
+        "aurora",
+        "starcat"
+      ],
+      "sizeBytes": 279531,
+      "wcagPass": true,
+      "path": "themes/gemini-starcat/manifest.json"
+    },
+    {
+      "id": "p3r-reload",
+      "codeNum": "C1",
+      "name": "午夜电青 · P3R Reload",
+      "shortLabel": "P3R电青",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "chamfer",
+        "cobalt",
+        "cyan"
+      ],
+      "sizeBytes": 120854,
+      "wcagPass": true,
+      "path": "themes/p3r-reload/manifest.json"
+    },
+    {
+      "id": "horizon-porcelain",
+      "codeNum": "C2",
+      "name": "视界瓷白 · Horizon Porcelain",
+      "shortLabel": "视界瓷白",
+      "author": "HORIZON Contributors",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": false,
+      "tags": [
+        "light",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "porcelain",
+        "cobalt"
+      ],
+      "sizeBytes": 3259,
+      "wcagPass": true,
+      "path": "themes/horizon-porcelain/manifest.json"
+    },
+    {
+      "id": "horizon-void",
+      "codeNum": "C3",
+      "name": "事件视界 · Horizon Void",
+      "shortLabel": "事件视界",
+      "author": "HORIZON Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "horizon",
+        "liquid-glass",
+        "space",
+        "blackhole"
+      ],
+      "sizeBytes": 3333,
+      "wcagPass": true,
+      "path": "themes/horizon-void/manifest.json"
+    },
+    {
+      "id": "p3r-gemini",
+      "codeNum": "P1",
+      "name": "P3R 哈基米 · 星海紫玫",
+      "shortLabel": "P3R哈基米",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "gemini",
+        "chamfer",
+        "purple",
+        "pink"
+      ],
+      "sizeBytes": 132746,
+      "wcagPass": true,
+      "path": "themes/p3r-gemini/manifest.json"
+    },
+    {
+      "id": "p3r-deepseek",
+      "codeNum": "P2",
+      "name": "P3R 鲸禾 · 深海钴青",
+      "shortLabel": "P3R鲸禾",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "deepseek",
+        "chamfer",
+        "cobalt",
+        "cyan"
+      ],
+      "sizeBytes": 109591,
+      "wcagPass": true,
+      "path": "themes/p3r-deepseek/manifest.json"
+    },
+    {
+      "id": "p3r-gpt",
+      "codeNum": "P3",
+      "name": "P3R 白龙前辈 · 冰银秩序",
+      "shortLabel": "P3R白龙",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": false,
+      "tags": [
+        "light",
+        "community",
+        "p3r",
+        "gpt",
+        "chamfer",
+        "silver",
+        "indigo"
+      ],
+      "sizeBytes": 130986,
+      "wcagPass": true,
+      "path": "themes/p3r-gpt/manifest.json"
+    },
+    {
+      "id": "p3r-claude",
+      "codeNum": "P4",
+      "name": "P3R 小C · 赤陶暖橘",
+      "shortLabel": "P3R小C",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "claude",
+        "chamfer",
+        "terracotta",
+        "amber"
+      ],
+      "sizeBytes": 121753,
+      "wcagPass": true,
+      "path": "themes/p3r-claude/manifest.json"
+    },
+    {
+      "id": "p3r-kimi",
+      "codeNum": "P5",
+      "name": "P3R 月之暗面 · 暗月银虹",
+      "shortLabel": "P3R暗月",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "kimi",
+        "chamfer",
+        "moon",
+        "silver"
+      ],
+      "sizeBytes": 125068,
+      "wcagPass": true,
+      "path": "themes/p3r-kimi/manifest.json"
+    },
+    {
+      "id": "p3r-qwen",
+      "codeNum": "P6",
+      "name": "P3R 千问 · 青花瓷白",
+      "shortLabel": "P3R千问",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "light",
+      "official": false,
+      "tags": [
+        "light",
+        "community",
+        "p3r",
+        "qwen",
+        "chamfer",
+        "porcelain",
+        "blue"
+      ],
+      "sizeBytes": 121752,
+      "wcagPass": true,
+      "path": "themes/p3r-qwen/manifest.json"
+    },
+    {
+      "id": "p3r-minimax",
+      "codeNum": "P7",
+      "name": "P3R 海螺娘 · 珊瑚暖绯",
+      "shortLabel": "P3R海螺",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "minimax",
+        "chamfer",
+        "coral",
+        "crimson"
+      ],
+      "sizeBytes": 118162,
+      "wcagPass": true,
+      "path": "themes/p3r-minimax/manifest.json"
+    },
+    {
+      "id": "p3r-grok",
+      "codeNum": "P8",
+      "name": "P3R Ani · 绯红熔金",
+      "shortLabel": "P3R-Ani",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "grok",
+        "chamfer",
+        "crimson",
+        "gold"
+      ],
+      "sizeBytes": 128975,
+      "wcagPass": true,
+      "path": "themes/p3r-grok/manifest.json"
+    },
+    {
+      "id": "p3r-glm",
+      "codeNum": "P9",
+      "name": "P3R Z狐娘 · 午夜炭青",
+      "shortLabel": "P3RZ狐娘",
+      "author": "AgentSoul P3R Reload Contributors",
+      "version": "1.0.0",
+      "colorScheme": "dark",
+      "official": false,
+      "tags": [
+        "dark",
+        "community",
+        "p3r",
+        "glm",
+        "chamfer",
+        "charcoal",
+        "cyan"
+      ],
+      "sizeBytes": 127592,
+      "wcagPass": true,
+      "path": "themes/p3r-glm/manifest.json"
+    }
+  ]
+}

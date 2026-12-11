@@ -1,9 +1,13 @@
 use crate::api::ApiHub;
 use crate::chat_panel::{render_chat_panel, ChatPanelState, CHAT_PANEL_UI_LABELS};
+use crate::command_palette::COMMAND_PALETTE_UI_LABELS;
+#[cfg(test)]
+use crate::command_palette::{render_command_palette, CommandPaletteState, PaletteContext};
 use crate::config::{
     discover_assets, discover_cjk_font_paths, load_embedded_app_icon, validate_target_url,
     LaunchConfig, APP_VERSION,
 };
+use crate::aurabot_ui::AURABOT_STUDIO_UI_LABELS;
 use crate::events_panel::{render_events_panel, EventsPanelState, EVENTS_PANEL_UI_LABELS};
 use crate::galaxy::GalaxyDimension;
 use crate::lifecycle::TRAY_MENU_ITEMS;
@@ -13,6 +17,8 @@ use crate::models::{
     HostLinkState, PluginsViewResponse, SearchResponse, StatusResponse,
 };
 use crate::panels::{render_vital_panel, PANEL_UI_LABELS};
+#[cfg(test)]
+use crate::panels::{render_cognitive_panel, render_team_panel, PanelsState};
 use crate::settings_panel::{
     render_settings_panel, render_setup_wizard_overlay, SettingsPanelState, SettingsSubTab,
     SETTINGS_PANEL_UI_LABELS,
@@ -22,13 +28,18 @@ use crate::soulrig_stage::{
 };
 use crate::theme::{
     active_theme, apply_theme_for, build_cjk_font_definitions, build_dark_visuals,
-    build_visuals_for, glass_card_frame, metric_tile, palette, set_active_theme, status_pill,
-    wcag_contrast_ratio, ThemeId,
+    build_visuals_for, glass_card_frame, metric_tile, set_active_theme, status_pill,
+    verify_all_themes_wcag_compliance, wcag_contrast_ratio, ThemeId,
 };
+use crate::github_feedback_ui::GITHUB_FEEDBACK_UI_LABELS;
+use crate::theme_center::THEME_CENTER_UI_LABELS;
+#[cfg(test)]
+use crate::theme::palette;
 use crate::ui_kit::{
-    action_pill_button, check_text_no_tofu_symbols, glass_card, layer_dock_pill, nav_pill_button,
-    paint_glass_panel, paint_icon, paint_metric_ring, paint_sparkline, status_beacon,
-    toggle_pill_switch, IconKind,
+    action_pill_button, block_card, bold_text, check_text_no_tofu_symbols, glass_card,
+    interactive_chip, kbd_chip, layer_dock_pill, mono_meta, nav_pill_button, paint_glass_panel,
+    paint_icon, paint_metric_ring, paint_sparkline, semantic_badge, serif_heading, status_beacon,
+    toggle_pill_switch, workspace_header, IconKind,
 };
 use crate::{PluginsHubSubTab, WorkspaceTab, CHROME_UI_LABELS};
 use egui::{pos2, vec2, Color32, RawInput, Rect};
@@ -159,6 +170,41 @@ pub fn verify_headless_ui_kit_render() -> usize {
                         tp.accent_secondary,
                     );
                 });
+                workspace_header(
+                    ui,
+                    &tp,
+                    IconKind::Sparkles,
+                    "一母多相设计校验",
+                    theme.display_name(),
+                    tp.accent_primary,
+                    1.0,
+                    |ui| {
+                        kbd_chip(ui, &tp, "Ctrl+K");
+                        semantic_badge(ui, &tp, "WCAG PASS", tp.semantic_ok);
+                    },
+                );
+                block_card(ui, &tp, Some(tp.accent_secondary), |ui| {
+                    ui.label(serif_heading("天青宋韵衬线标题", 18.0, tp.text_primary));
+                    ui.label(bold_text("真粗体语义标题", 14.0, tp.text_primary));
+                    ui.label(mono_meta("FPS 60 | 12ms", 11.0, tp.text_secondary));
+                    let _ = interactive_chip(ui, &tp, "全部", true, tp.accent_primary);
+                });
+                let glass_rect = Rect::from_min_size(pos2(248.0, 80.0), vec2(120.0, 64.0));
+                crate::liquid_glass::paint_liquid_glass_panel(
+                    ui.painter(),
+                    glass_rect,
+                    12.0,
+                    &tp,
+                    Some(glass_rect.center()),
+                );
+                crate::ui_assets::paint_rounded_image(
+                    ui.painter(),
+                    Rect::from_min_size(pos2(380.0, 80.0), vec2(48.0, 48.0)),
+                    egui::TextureId::default(),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    10.0,
+                    Color32::WHITE,
+                );
             });
         });
         total_shapes += output.shapes.len();
@@ -200,7 +246,7 @@ fn verify_headless_primary_panels_render(base_url: &str) -> bool {
         events_state.initialized = true;
         let out_events = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                render_events_panel(ui, &api, &mut events_state, 1.0);
+                let _ = render_events_panel(ui, &api, &mut events_state, 1.0);
             });
         });
 
@@ -294,34 +340,53 @@ fn check_visuals_light_contrast(v: &egui::Visuals) -> bool {
 pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     let mut checks = Vec::new();
 
-    // 1. 四套世界级主题构建与亮度/WCAG 对比度基准校验（3 暗 + 1 浅色宣纸琉璃 >= 7:1）
+    // 1. 一母多相十一曜旗舰主题构建 + 暗玻璃亮度红线 + 全套 WCAG 2.1 自动对比度门禁校验
     let visuals = build_dark_visuals();
-    let v_obsidian = build_visuals_for(ThemeId::YanqingObsidian);
-    let v_whale = build_visuals_for(ThemeId::DeepSeekWhale);
-    let v_moon = build_visuals_for(ThemeId::MoonlightGlass);
-    let v_celadon = build_visuals_for(ThemeId::CeladonLight);
+    let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
+    let v_celadon = build_visuals_for(ThemeId::NeoCeladonEditorial);
+    let v_monolith = build_visuals_for(ThemeId::ObsidianPrism);
+    let v_whale = build_visuals_for(ThemeId::AbyssalBiolume);
+    let v_sunlit = build_visuals_for(ThemeId::SunlitConservatory);
+    let v_astrolabe = build_visuals_for(ThemeId::AstrolabeLattice);
+    let v_dusk = build_visuals_for(ThemeId::GoldenDuskStudy);
+    let v_starcat = build_visuals_for(ThemeId::GeminiStarcat);
+    let v_p3r = build_visuals_for(ThemeId::P3rReload);
+    let v_porcelain = build_visuals_for(ThemeId::HorizonPorcelain);
+    let v_void = build_visuals_for(ThemeId::HorizonVoid);
+    let wcag_res = verify_all_themes_wcag_compliance();
     let celadon_contrast = v_celadon
         .override_text_color
         .map(|t| wcag_contrast_ratio(t, v_celadon.panel_fill))
         .unwrap_or(0.0);
     let theme_ok = visuals.dark_mode
-        && visuals.panel_fill == palette::BG_VOID
-        && visuals.window_fill == palette::BG_CARD
-        && ThemeId::ALL.len() == 4
-        && check_visuals_dark_luma(&v_obsidian)
+        && visuals.panel_fill == ThemeId::default().palette().surface_0
+        && visuals.window_fill == ThemeId::default().palette().surface_1
+        && ThemeId::ALL.len() == 11
+        && check_visuals_dark_luma(&v_astral)
+        && check_visuals_dark_luma(&v_monolith)
         && check_visuals_dark_luma(&v_whale)
-        && check_visuals_dark_luma(&v_moon)
+        && check_visuals_dark_luma(&v_astrolabe)
+        && check_visuals_dark_luma(&v_dusk)
+        && check_visuals_dark_luma(&v_starcat)
+        && check_visuals_dark_luma(&v_p3r)
+        && check_visuals_dark_luma(&v_void)
         && check_visuals_light_contrast(&v_celadon)
-        && v_obsidian.panel_fill != v_whale.panel_fill
-        && v_obsidian.panel_fill != v_moon.panel_fill
-        && v_moon.panel_fill != v_whale.panel_fill
-        && v_celadon.panel_fill != v_obsidian.panel_fill;
+        && check_visuals_light_contrast(&v_sunlit)
+        && check_visuals_light_contrast(&v_porcelain)
+        && wcag_res.is_ok()
+        && v_astral.panel_fill != v_whale.panel_fill
+        && v_astral.panel_fill != v_monolith.panel_fill
+        && v_monolith.panel_fill != v_whale.panel_fill
+        && v_celadon.panel_fill != v_astral.panel_fill;
     checks.push(CheckEntry {
         name: "theme_build",
         ok: theme_ok,
-        detail: format!(
-            "4 themes verified: YanqingObsidian + DeepSeekWhale + MoonlightGlass (all dark luma < 95) + CeladonLight (light WCAG contrast {celadon_contrast:.1}:1 >= 7.0)"
-        ),
+        detail: match wcag_res {
+            Ok(()) => format!(
+                "11 flagship themes verified (default AbyssalBiolume + NeoCeladonEditorial {celadon_contrast:.1}:1 + P3R/Horizon), WCAG 2.1 gate PASS"
+            ),
+            Err(errs) => format!("WCAG 2.1 violations: {}", errs.join("; ")),
+        },
     });
 
     // 2. 中文字体发现与 FontDefinitions 注册校验
@@ -417,7 +482,7 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
 
     // 7. 本地立绘与背景资源发现（缺图也不报错）
     let assets = discover_assets(cfg.app_root.as_deref());
-    let theme_a_assets = discover_theme_assets(cfg.app_root.as_deref(), ThemeId::YanqingObsidian);
+    let theme_a_assets = discover_theme_assets(cfg.app_root.as_deref(), ThemeId::AstralLiquidGlass);
     let theme_b_assets = discover_theme_assets(cfg.app_root.as_deref(), ThemeId::DeepSeekWhale);
     checks.push(CheckEntry {
         name: "asset_discovery",
@@ -456,9 +521,10 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && TRAY_MENU_ITEMS
             .iter()
             .all(|(_, s, _)| check_text_no_tofu_symbols(s));
-    let widgets_theme_ok = check_visuals_dark_luma(&v_obsidian)
+    let widgets_theme_ok = check_visuals_dark_luma(&v_astral)
         && check_visuals_dark_luma(&v_whale)
-        && check_visuals_dark_luma(&v_moon)
+        && check_visuals_dark_luma(&v_monolith)
+        && check_visuals_dark_luma(&v_starcat)
         && check_visuals_light_contrast(&v_celadon);
     checks.push(CheckEntry {
         name: "ui_kit_no_tofu_and_dark_widgets",
@@ -487,8 +553,13 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         .map(|ic| (ic.width, ic.height))
         .unwrap_or((0, 0));
     let tabs_parity_ok = WorkspaceTab::ALL.len() == 7
+        && WorkspaceTab::ALL
+            .iter()
+            .map(|t| t.label_zh())
+            .collect::<Vec<_>>()
+            == vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
         && PluginsHubSubTab::ALL.len() == 3
-        && SettingsSubTab::ALL.len() == 5;
+        && SettingsSubTab::ALL.len() == 6;
     let ext_panels_clean = WorkspaceTab::ALL
         .iter()
         .chain(WorkspaceTab::PLUGIN_TABS.iter())
@@ -502,10 +573,22 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         && CHAT_PANEL_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
+        && COMMAND_PALETTE_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
         && EVENTS_PANEL_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
+        && AURABOT_STUDIO_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
         && SETTINGS_PANEL_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && THEME_CENTER_UI_LABELS
+            .iter()
+            .all(|s| check_text_no_tofu_symbols(s))
+        && GITHUB_FEEDBACK_UI_LABELS
             .iter()
             .all(|s| check_text_no_tofu_symbols(s))
         && SOULRIG_STAGE_UI_LABELS
@@ -533,8 +616,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
     l2d_dual.drive_streaming_lip_sync(true, 0.85, 0.016);
     l2d_dual.trigger_proactive_memory("自检记忆线索", "深海鲸歌主动回忆", Some("log:s1#seq=1".to_string()));
     l2d_dual.tick(0.016);
-    l2d_dual.sync_theme(ThemeId::YanqingObsidian);
-    let dual_sm_ok = l2d_dual.active_theme == ThemeId::YanqingObsidian
+    l2d_dual.sync_theme(ThemeId::AstralLiquidGlass);
+    let dual_sm_ok = l2d_dual.active_theme == ThemeId::AstralLiquidGlass
         && l2d_dual.proactive_cue.is_some();
     checks.push(CheckEntry {
         name: "dual_theme_assets",
@@ -549,8 +632,8 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
         ),
     });
 
-    // 11. 全 10 项 SoulRig 3D 动作编舞 + SurfCore #6 数据驱动 SkinInteractionManifest 命中自检
-    let all_10_motions_ok = BUILTIN_MOTION_SPECS.len() == 10
+    // 11. 全 13 项 SoulRig v4 3D 动作编舞 + SurfCore #6 数据驱动 SkinInteractionManifest 命中自检
+    let all_13_motions_ok = BUILTIN_MOTION_SPECS.len() == 13
         && BUILTIN_MOTION_SPECS.iter().all(|spec| {
             studio_rig::motion::find_builtin_motion(spec.id).is_some()
                 && check_text_no_tofu_symbols(spec.full_zh)
@@ -576,12 +659,12 @@ pub fn run_self_check(cfg: &LaunchConfig) -> SelfCheckReport {
             .is_some_and(|r| r.id == "shoulder_tap" && r.motion_id == "wave_hello")
         && manifest.hit_test(0.02, 0.98).is_none();
     checks.push(CheckEntry {
-        name: "skin_manifest_and_10_motions",
-        ok: all_10_motions_ok && manifest_roundtrip_ok && manifest_hits_ok,
+        name: "skin_manifest_and_13_motions",
+        ok: all_13_motions_ok && manifest_roundtrip_ok && manifest_hits_ok,
         detail: format!(
             "motions={} all_playable={} manifest_regions={} hit_test_ok={} json_roundtrip={}",
             BUILTIN_MOTION_SPECS.len(),
-            all_10_motions_ok,
+            all_13_motions_ok,
             manifest.regions.len(),
             manifest_hits_ok,
             manifest_roundtrip_ok
@@ -614,7 +697,7 @@ pub fn verify_all_api_models_deserialize() -> bool {
     let status_json = r#"{"at":"2026-12-02T00:00:00Z","tookMs":45,"core":{"pid":1234,"uptimeSec":300,"rssMB":88},"watermarks":{"lead":{"ok":true,"pct":42.5},"active":{"ok":true,"count":2},"mirror":{"ok":true,"pct":12.1}},"layers":{"echo":{"key":"echo","name":"ECHO","level":"ok","items":[{"label":"会话容器","value":42,"unit":"个"}]}}}"#;
     let harnesses_json = r#"{"ok":true,"total":5,"installedCount":2,"connectedCount":1,"harnesses":[{"id":"dsh","name":"DeepSeek Harness","installed":true,"connected":true},{"id":"antigravity","name":"Antigravity","installed":true,"connected":false}]}"#;
     let search_json = r#"{"ok":true,"query":"soul","engine":"rust","tookMs":4,"hits":[{"sessionId":"s1","seq":7,"snippet":"hello soul world"}]}"#;
-    let plugins_json = r#"{"ok":true,"total":3,"active":3,"disabled":0,"faulted":0,"dynamicTools":5,"dynamicRoutes":3,"plugins":[{"id":"peer-watchdog","name":"双核互备自愈看护","version":"1.0.0","enabled":true,"status":"active","rev":2,"counts":{"tools":3,"routes":3}}],"snapshots":[{"id":"snap-1","reason":"manual"}]}"#;
+    let plugins_json = r#"{"ok":true,"total":3,"active":3,"disabled":0,"faulted":0,"dynamicTools":5,"dynamicMcpTools":1,"dynamicRoutes":3,"plugins":[{"id":"peer-watchdog","name":"双核互备自愈看护","version":"1.0.0","enabled":true,"status":"active","rev":2,"counts":{"tools":3,"mcpTools":1,"routes":3},"tools":["peer_probe"],"mcpTools":["soul_peer_status"],"routes":[{"method":"GET","pattern":"/api/p/peer-watchdog/ui"}]}],"snapshots":[{"id":"snap-1","reason":"manual"}]}"#;
     let dualcore_json = r#"{"ok":true,"plugin":"peer-watchdog","hostMutationPolicy":"read-only-proposal","peers":{"dsh":{"id":"dsh","name":"DSH","state":"healthy","failThreshold":3,"consecutiveFailures":0,"lastLatencyMs":12}}}"#;
     let fed_json = r#"{"ok":true,"total":2,"peers":[{"id":"dsh","platform":"dsh","label":"DSH","status":"online","transport":"ws-push","unreadCount":1},{"id":"antigravity","platform":"antigravity","label":"Antigravity","status":"standby","transport":"mcp-inbox","unreadCount":0}]}"#;
 
@@ -635,6 +718,10 @@ pub fn verify_all_api_models_deserialize() -> bool {
                 && hr.installed_count == 2
                 && sr.hits.len() == 1
                 && pl.plugins.len() == 1
+                && pl.plugins[0].routes.len() == 1
+                && pl.plugins[0].routes[0].pattern == "/api/p/peer-watchdog/ui"
+                && pl.plugins[0].tools.len() == 1
+                && pl.plugins[0].mcp_tools.len() == 1
                 && dc.peer_list().len() == 1
                 && fd.peers.len() == 2
     )
@@ -699,8 +786,12 @@ mod tests {
     fn test_04_theme_palette_exact_match() {
         let v = build_dark_visuals();
         assert!(v.dark_mode);
-        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x08, 0x0B, 0x12));
-        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x0F, 0x14, 0x20));
+        assert_eq!(v.panel_fill, egui::Color32::from_rgb(0x04, 0x0D, 0x16));
+        assert_eq!(v.window_fill, egui::Color32::from_rgb(0x08, 0x17, 0x26));
+        let v_astral = build_visuals_for(ThemeId::SpatialAstralStudy);
+        assert_eq!(v_astral.panel_fill, egui::Color32::from_rgb(0x07, 0x0B, 0x14));
+        assert_eq!(v_astral.window_fill, egui::Color32::from_rgb(0x0C, 0x12, 0x20));
+        assert!(verify_all_themes_wcag_compliance().is_ok());
         assert_eq!(palette::NEON_CYAN, egui::Color32::from_rgb(0x3D, 0xD9, 0xB3));
         assert_eq!(palette::ICE_BLUE, egui::Color32::from_rgb(0x76, 0xA9, 0xFA));
         assert_eq!(palette::VIOLET, egui::Color32::from_rgb(0xA7, 0x8B, 0xFA));
@@ -913,7 +1004,7 @@ mod tests {
 
     #[test]
     fn test_14_glass_theme_no_white_widgets() {
-        assert_eq!(ThemeId::ALL.len(), 4);
+        assert_eq!(ThemeId::ALL.len(), 11);
         for theme in ThemeId::ALL {
             let v = build_visuals_for(theme);
             if theme.is_light() {
@@ -1199,6 +1290,7 @@ mod tests {
         let mut state = PanelsState::default();
         let latency_hist = vec![14.0_f32, 18.0, 12.0, 21.0, 15.0];
         let ctx = egui::Context::default();
+        apply_theme_for(&ctx, active_theme());
 
         for sub in EchoSubTab::ALL {
             state.echo_sub_tab = sub;
@@ -1256,10 +1348,20 @@ mod tests {
             SETTINGS_PANEL_UI_LABELS,
         };
 
-        // 1. 校验 7 大主导航、PluginsHub 3 子页与三联新面板全部静态文案 100% 零豆腐块
+        // 1. 校验 7 大正交主域（对话 / 灵境 / 记忆 / 团队 / AuraBot / 插件 / 设置）、子域路由、PluginsHub 3 子页与全站静态文案 100% 零豆腐块
         assert_eq!(WorkspaceTab::ALL.len(), 7);
+        assert_eq!(
+            WorkspaceTab::ALL
+                .iter()
+                .map(|t| t.label_zh())
+                .collect::<Vec<_>>(),
+            vec!["对话", "灵境", "记忆", "团队", "AuraBot", "插件", "设置"]
+        );
         assert_eq!(PluginsHubSubTab::ALL.len(), 3);
-        for tab in WorkspaceTab::ALL {
+        for tab in WorkspaceTab::ALL
+            .iter()
+            .chain(WorkspaceTab::PLUGIN_TABS.iter())
+        {
             assert!(
                 check_text_no_tofu_symbols(tab.label_zh()),
                 "主导航标签含易乱码符号: {}",
@@ -1285,10 +1387,28 @@ mod tests {
                 "events_panel.rs 标签含易乱码符号: {label}"
             );
         }
+        for label in AURABOT_STUDIO_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "aurabot_ui 标签含易乱码符号: {label}"
+            );
+        }
         for label in SETTINGS_PANEL_UI_LABELS {
             assert!(
                 check_text_no_tofu_symbols(label),
                 "settings_panel.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in THEME_CENTER_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "theme_center.rs 标签含易乱码符号: {label}"
+            );
+        }
+        for label in GITHUB_FEEDBACK_UI_LABELS {
+            assert!(
+                check_text_no_tofu_symbols(label),
+                "github_feedback_ui.rs 标签含易乱码符号: {label}"
             );
         }
         for label in SOULRIG_STAGE_UI_LABELS {
@@ -1298,8 +1418,8 @@ mod tests {
             );
         }
 
-        // 2. 官方应用图标与 10/10 双世界自检全量通过校验
-        assert_eq!(SettingsSubTab::ALL.len(), 5);
+        // 2. 官方应用图标与 11/11 双世界自检全量通过校验
+        assert_eq!(SettingsSubTab::ALL.len(), 6);
         let icon = load_embedded_app_icon().expect("官方内嵌图标应成功解码");
         assert!(icon.width >= 64 && icon.height >= 64);
         let args = vec!["AgentSoulNative.exe".into(), "--self-check".into()];
@@ -1318,11 +1438,12 @@ mod tests {
         assert!(report
             .checks
             .iter()
-            .any(|c| c.name == "skin_manifest_and_10_motions" && c.ok));
+            .any(|c| c.name == "skin_manifest_and_13_motions" && c.ok));
 
         // 3. 无头 egui::Context 真实渲染 chat_panel / events_panel / settings_panel / setup_wizard / vital 3子页
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
         let ctx = egui::Context::default();
+        apply_theme_for(&ctx, active_theme());
 
         let mut chat_state = ChatPanelState::default();
         chat_state.initialized = true;
@@ -1339,7 +1460,7 @@ mod tests {
             events_state.sub_tab = sub;
             let out_ev = ctx.run(RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    render_events_panel(ui, &api, &mut events_state, 1.2);
+                    let _ = render_events_panel(ui, &api, &mut events_state, 1.2);
                 });
             });
             assert!(
@@ -1565,10 +1686,39 @@ mod tests {
         assert!(toast_opt.map(|(_, ok)| ok).unwrap_or(false));
         assert_eq!(settings.ark_path_input, "/src/data/ark-demo.soulark");
 
-        // 4. 源码级零豆腐块扫描：chat_panel.rs / settings_panel.rs / lifecycle.rs / main.rs / ui_kit.rs 非注释代码严禁乱码符号
+        // 4. 源码级零豆腐块全仓扫描：覆盖主程序、命令板、全部 panels/*.rs 与 workspace/*.rs 非注释代码
         let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for fname in ["chat_panel.rs", "settings_panel.rs", "lifecycle.rs", "main.rs", "ui_kit.rs"] {
-            let path = src_root.join(fname);
+        let mut audit_files: Vec<std::path::PathBuf> = [
+            "affective.rs",
+            "chat_panel.rs",
+            "command_palette.rs",
+            "settings_panel.rs",
+            "lifecycle.rs",
+            "main.rs",
+            "ui_kit.rs",
+            "ui_assets.rs",
+        ]
+        .iter()
+        .map(|f| src_root.join(f))
+        .collect();
+        for subdir in ["workspace", "panels"] {
+            let dir = src_root.join(subdir);
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && p.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+                    {
+                        audit_files.push(p);
+                    }
+                }
+            }
+        }
+        for path in audit_files {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
             let src = std::fs::read_to_string(&path).unwrap();
             for (line_no, line) in src.lines().enumerate() {
                 let code_part = line.split("//").next().unwrap_or("").trim();
@@ -1580,31 +1730,87 @@ mod tests {
                 }
                 assert!(
                     check_text_no_tofu_symbols(code_part),
-                    "{fname} 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                    "{} 第 {} 行检出易乱码 Unicode/Emoji/箭头符号: {}",
+                    path.display(),
                     line_no + 1,
                     code_part
                 );
             }
         }
+
+        // 5. v2.2 新增原生融合面板（团队指挥台 / 认知哨兵 / Command Palette / 拆分后 Workspace）四界主题无头实渲染校验
+        let api_v22 = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
+        let mut v22_panels = PanelsState::default();
+        v22_panels.team_loaded = true;
+        v22_panels.cognitive_loaded = true;
+        let mut v22_chat = ChatPanelState::default();
+        v22_chat.initialized = true;
+        let mut v22_pal = CommandPaletteState::default();
+        v22_pal.open_launcher();
+        let pal_ctx = PaletteContext {
+            sessions: &[],
+            active_session_id: None,
+            echo_hits: &[],
+            floating_open: false,
+            companion_mode: false,
+            inspector_open: true,
+            zen_mode: false,
+            elapsed: 1.0,
+        };
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let tctx = egui::Context::default();
+            apply_theme_for(&tctx, theme);
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1366.0, 768.0))),
+                ..Default::default()
+            };
+            let out_team = tctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_team_panel(ui, &api_v22, &mut v22_panels, 1.0);
+                });
+            });
+            assert!(!out_team.shapes.is_empty(), "team_panel headless failed on {:?}", theme);
+
+            let out_cog = tctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_cognitive_panel(ui, &api_v22, &mut v22_panels, 1.0);
+                });
+            });
+            assert!(!out_cog.shapes.is_empty(), "cognitive_panel headless failed on {:?}", theme);
+
+            let out_ws = tctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_chat_panel(ui, &api_v22, &mut v22_chat, None, None, 1.0);
+                });
+            });
+            assert!(!out_ws.shapes.is_empty(), "workspace headless failed on {:?}", theme);
+
+            let out_pal = tctx.run(raw, |ctx| {
+                let _ = render_command_palette(ctx, &mut v22_pal, &pal_ctx);
+            });
+            assert!(!out_pal.shapes.is_empty(), "command_palette headless failed on {:?}", theme);
+        }
+        set_active_theme(ThemeId::AstralLiquidGlass);
     }
 
     #[test]
     fn test_20_flagship_four_themes_manifest_and_ten_motions_contract() {
-        // 1. 4 套视觉主题闭环循环与短名/ID 往返
-        let mut cur = ThemeId::YanqingObsidian;
+        // 1. 8 套视觉主题闭环循环与短名/ID 往返
+        let mut cur = ThemeId::AstralLiquidGlass;
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..ThemeId::COUNT {
             assert_eq!(ThemeId::from_str_id(cur.as_str()), cur);
             assert!(check_text_no_tofu_symbols(cur.display_name()));
             assert!(check_text_no_tofu_symbols(cur.short_label_zh()));
             seen.push(cur);
             cur = cur.next();
         }
-        assert_eq!(cur, ThemeId::YanqingObsidian);
-        assert_eq!(seen.len(), 4);
+        assert_eq!(cur, ThemeId::AstralLiquidGlass);
+        assert_eq!(seen.len(), ThemeId::COUNT);
 
-        // 2. 全部 10 项内置 3D 动作与 SkinInteractionManifest 4 区域合同
-        assert_eq!(BUILTIN_MOTION_SPECS.len(), 10);
+        // 2. 全部 13 项内置 SoulRig v4 3D 动作与 SkinInteractionManifest 4 区域合同
+        assert_eq!(BUILTIN_MOTION_SPECS.len(), 13);
         for spec in BUILTIN_MOTION_SPECS {
             assert!(
                 studio_rig::motion::find_builtin_motion(spec.id).is_some(),
@@ -1629,6 +1835,309 @@ mod tests {
         assert_eq!(
             manifest.hit_test(0.50, 0.50).map(|r| r.id.as_str()),
             Some("shoulder_tap")
+        );
+    }
+
+    #[test]
+    fn test_21_v22_design_system_wcag_onyx_sync_and_history_tool_ok() {
+        use crate::api::ApiExtEvent;
+        use crate::chat_panel::{ChatEntry, ChatPanelState};
+        use crate::models::{SessionFrame, SessionFramesResponse};
+        use crate::onyx::{onyx, onyx_for};
+
+        // 1. 四界全套语义色 WCAG 2.1 自动对比度门禁
+        verify_all_themes_wcag_compliance().expect("all 4 flagship themes must pass WCAG 2.1");
+
+        // 2. OnyxTokens 与 ThemePalette 实时联动（彻底废除写死 ONYX_DARK）
+        let prev = active_theme();
+        set_active_theme(ThemeId::NeoCeladonEditorial);
+        assert!(!onyx().dark, "NeoCeladonEditorial must switch onyx() into light celadon mode");
+        assert_eq!(onyx().background, ThemeId::NeoCeladonEditorial.palette().surface_0);
+        set_active_theme(ThemeId::KineticMonolith);
+        assert!(onyx().dark);
+        assert_eq!(onyx().primary, ThemeId::KineticMonolith.palette().accent_primary);
+        assert_eq!(onyx_for(ThemeId::AstralLiquidGlass).card, ThemeId::AstralLiquidGlass.palette().surface_1);
+        set_active_theme(prev);
+
+        // 3. 历史 tool_result 帧真实读取 ok=false（不再硬编码 Some(true)）
+        let mut chat = ChatPanelState::default();
+        chat.selected_session_id = Some("s_hist".into());
+        let resp = SessionFramesResponse {
+            frames: vec![
+                SessionFrame {
+                    seq: 1,
+                    frame_type: "tool_call".into(),
+                    call_id: Some("c1".into()),
+                    name: Some("shell_exec".into()),
+                    args: Some(json!({"cmd": "false"})),
+                    ..Default::default()
+                },
+                SessionFrame {
+                    seq: 2,
+                    frame_type: "tool_result".into(),
+                    call_id: Some("c1".into()),
+                    name: Some("shell_exec".into()),
+                    ok: Some(false),
+                    content: Some(json!("exit code 1")),
+                    ..Default::default()
+                },
+                SessionFrame {
+                    seq: 3,
+                    frame_type: "tool_call".into(),
+                    call_id: Some("c2".into()),
+                    name: Some("read_file".into()),
+                    ..Default::default()
+                },
+                SessionFrame {
+                    seq: 4,
+                    frame_type: "tool_result".into(),
+                    call_id: Some("c2".into()),
+                    name: Some("read_file".into()),
+                    content: Some(json!({"ok": false, "error": "permission denied"})),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = chat.apply_ext_event(&ApiExtEvent::SessionFrames {
+            session_id: "s_hist".into(),
+            result: Ok(resp),
+        });
+        let tool_oks: Vec<Option<bool>> = chat
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ChatEntry::ToolCall { ok, .. } => Some(*ok),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_oks, vec![Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn test_22_v22_wave3_design_system_strict_guards() {
+        use crate::config::load_runtime_app_icon;
+        use crate::lifecycle::WorkspaceLayoutPrefs;
+        use crate::theme::ThemeId;
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+
+        fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        collect_rs_files(&p, out);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+
+        fn extract_font_size_literal(line: &str) -> Vec<f32> {
+            let mut out = Vec::new();
+            for prefix in [
+                ".size(",
+                "FontId::proportional(",
+                "FontId::monospace(",
+                "FontId::new(",
+            ] {
+                let mut offset = 0;
+                while let Some(pos) = line[offset..].find(prefix) {
+                    let start = offset + pos + prefix.len();
+                    let rest = line[start..].trim_start();
+                    let num_end = rest
+                        .find(|c: char| !c.is_ascii_digit() && c != '.')
+                        .unwrap_or(rest.len());
+                    if num_end > 0 {
+                        let tail = rest[num_end..].trim_start();
+                        if tail.starts_with(')') || tail.starts_with(',') {
+                            if let Ok(v) = rest[..num_end].parse::<f32>() {
+                                out.push(v);
+                            }
+                        }
+                    }
+                    offset = start;
+                }
+            }
+            out
+        }
+
+        let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut all_files = Vec::new();
+        collect_rs_files(&src_root, &mut all_files);
+
+        for path in all_files {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown");
+            if matches!(
+                fname,
+                "theme.rs"
+                    | "liquid_glass.rs"
+                    | "ui_kit.rs"
+                    | "self_check.rs"
+                    | "soulrig_stage.rs"
+                    | "tests.rs"
+            ) {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let business_src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for (idx, raw_line) in business_src.lines().enumerate() {
+                let code = raw_line.split("//").next().unwrap_or("");
+                if code.trim().is_empty() {
+                    continue;
+                }
+                let line_no = idx + 1;
+
+                // 铁闸 1: 严禁业务代码残留旧 palette::UPPER_CONST 暗荧光常量（词边界排除 command_palette::）
+                let mut p_off = 0;
+                while let Some(pos) = code[p_off..].find("palette::") {
+                    let abs_pos = p_off + pos;
+                    let preceded_by_ident = abs_pos > 0
+                        && code[..abs_pos]
+                            .chars()
+                            .next_back()
+                            .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                            .unwrap_or(false);
+                    if !preceded_by_ident {
+                        let after = &code[abs_pos + "palette::".len()..];
+                        if let Some(first) = after.chars().next() {
+                            assert!(
+                                !first.is_ascii_uppercase(),
+                                "{}:{} 检出遗留旧 palette:: 常量: {}",
+                                path.display(),
+                                line_no,
+                                code.trim()
+                            );
+                        }
+                    }
+                    p_off = abs_pos + "palette::".len();
+                }
+
+                // 铁闸 2: 严禁无浅色守卫地把 specular_rim 用作文字颜色
+                if code.contains("specular_rim")
+                    && (code.contains(".color(")
+                        || code.contains("bold_text(")
+                        || code.contains("mono_meta(")
+                        || code.contains("serif_heading(")
+                        || code.contains("layout_no_wrap(")
+                        || code.contains("painter.text(")
+                        || code.contains("RichText::new("))
+                {
+                    assert!(
+                        code.contains("is_light"),
+                        "{}:{} 检出 specular_rim 直接用于文字色(浅色主题将触发白字事故): {}",
+                        path.display(),
+                        line_no,
+                        code.trim()
+                    );
+                }
+
+                // 铁闸 3: 严禁业务代码直接使用原生 egui 表单丑控件（含 .small_button( 永久封禁）
+                for forbidden_widget in [
+                    "egui::Slider::",
+                    "Slider::new(",
+                    "egui::DragValue::",
+                    "DragValue::new(",
+                    "egui::ComboBox::",
+                    "ComboBox::from",
+                    ".checkbox(",
+                    ".small_button(",
+                ] {
+                    assert!(
+                        !code.contains(forbidden_widget),
+                        "{}:{} 检出未收敛的原生控件 {}: {}",
+                        path.display(),
+                        line_no,
+                        forbidden_widget,
+                        code.trim()
+                    );
+                }
+
+                // 铁闸 4: 严禁伪粗体 .strong() 与 < 11.0 蚂蚁字
+                assert!(
+                    !code.contains(".strong()"),
+                    "{}:{} 检出旧伪粗体 .strong()，请使用 ui_kit::bold_text: {}",
+                    path.display(),
+                    line_no,
+                    code.trim()
+                );
+                for sz in extract_font_size_literal(code) {
+                    assert!(
+                        sz >= 11.0,
+                        "{}:{} 检出小于 11.0px 的蚂蚁字 ({}): {}",
+                        path.display(),
+                        line_no,
+                        sz,
+                        code.trim()
+                    );
+                }
+            }
+        }
+
+        // 行为校验 1 (P0-1): 运行期图标加载返回有效 256x256 图标
+        let icon = load_runtime_app_icon(None).expect("embedded flagship whale icon must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+
+        // 行为校验 2 (P0-2): 四界专属高定 2048x1152 WebP 舞台底图互不重复
+        let mut backdrops = HashSet::new();
+        for theme in ThemeId::ALL {
+            let fname = theme.backdrop_filename();
+            assert!(
+                fname.ends_with(".webp"),
+                "theme {:?} backdrop must use v2.2 WebP asset, got {}",
+                theme,
+                fname
+            );
+            assert!(
+                backdrops.insert(fname),
+                "duplicate backdrop filename {} across themes",
+                fname
+            );
+        }
+        assert_eq!(backdrops.len(), ThemeId::COUNT);
+
+        // 行为校验 3 (P1-3): 工作台三栏布局偏好向后兼容反序列化与往返
+        let empty_default: WorkspaceLayoutPrefs =
+            serde_json::from_str("{}").expect("empty JSON must deserialize via #[serde(default)]");
+        assert!(empty_default.left_rail_open);
+        assert!(empty_default.left_rail_width >= 200.0);
+        let custom = WorkspaceLayoutPrefs {
+            left_rail_open: false,
+            left_rail_width: 288.0,
+            inspector_open: true,
+            inspector_width: 440.0,
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: WorkspaceLayoutPrefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+
+        // 行为校验 4 (v3.1.1): 版本 3.1.1 与悬浮桌宠自适应帧率门禁
+        assert_eq!(APP_VERSION, "3.1.1");
+        assert_eq!(
+            crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, false),
+            66
+        );
+        assert_eq!(
+            crate::compute_floating_repaint_interval_ms(false, false, false, false, false, 0.0, false, true),
+            100
+        );
+        assert_eq!(
+            crate::compute_floating_repaint_interval_ms(true, false, false, false, false, 0.0, false, false),
+            16
+        );
+        assert_eq!(
+            crate::compute_floating_repaint_interval_ms(false, false, true, false, false, 0.0, false, false),
+            16
+        );
+        assert_eq!(
+            crate::compute_floating_repaint_interval_ms(false, false, false, false, true, 0.0, false, false),
+            16
         );
     }
 }

@@ -25,6 +25,14 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { openMetaStore } from '../db/index.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import { parseV4LogFallbackPtr, resolveV4LogFallback } from '../db/echo.mjs';
+import {
+  allowed,
+  isPrivilegedViewer,
+  redactForViewer,
+  resolveViewerOrDefault,
+  inferAudienceFromStorageRow,
+} from '../security/audience-policy.mjs';
 import {
   MO_GRAPH_SID,
   echoGraphSearch,
@@ -35,6 +43,23 @@ import {
 } from '../db/echo-graph.mjs';
 import { buildEchoGraphBridges } from '../db/echo-graph-builder.mjs';
 import { createEchoGraphHmmTracker } from '../db/echo-graph-hmm.mjs';
+import { echoHybridSearch } from '../db/echo-hybrid-search.mjs';
+import {
+  scanEchoHygiene,
+  purifyEchoHygiene,
+  restoreEchoHygiene,
+  getHygieneSummary,
+} from '../memory/echo-hygiene.mjs';
+import {
+  listLedgerConditions,
+  setLedgerCondition,
+} from '../memory/echo-conditions.mjs';
+import { createBlindspotStore } from '../memory/echo-blindspot.mjs';
+import {
+  getDefaultEmbedderManager,
+  hasWindowVectorsForTier,
+} from '../memory/echo-embedder-manager.mjs';
+import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
 import { createHmmActiveDispatcher } from '../organs/hmm-active-dispatcher.mjs';
 import { createLedgerService, SYSTEM_SEED_SESSION_ID } from '../organs/ledger-service.mjs';
 import { readonlyEnabled } from '../security/write-manifest.mjs';
@@ -93,11 +118,20 @@ function runEchoSearchInWorker(workerData, timeoutMs = ECHO_WORKER_TIMEOUT_MS) {
 
 export const ECHO_QUERY_READ_ROUTES = Object.freeze([
   '/api/echo/search',
+  '/api/echo/hybrid-search',
   '/api/echo/graph',
   '/api/echo/graph/topology',
   '/api/echo/open',
   '/api/echo/hmm/state',
   '/api/echo/hmm/candidates',
+  '/api/echo/kernel/status',
+  '/api/echo/kernel/traces',
+  '/api/echo/kernel/fitness',
+  '/api/echo/darwin/status',
+  '/api/echo/v31/overview',
+  '/api/echo/v31/conditions',
+  '/api/echo/v31/blindspots',
+  '/api/echo/embedder/status',
 ]);
 
 export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
@@ -106,38 +140,65 @@ export const ECHO_QUERY_WRITE_ROUTES = Object.freeze({
   'POST /api/echo/hmm/ack': '确认采纳推送记忆，记入 echo-graph.db gn.calls + 1',
   'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
   'POST /api/echo/hmm/candidates/decide': '审核决定候选《墨》（accept 写入 SQLite mo_ledger 或 dismiss 忽略，promise 硬拒）',
+  'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2）',
+  'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant)',
+  'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化（可选双序 LLM 判官盲评，强制脱敏且单轮 ≤ 20 题）',
+  'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
+  'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限（默认关闭）',
+  'POST /api/echo/v31/hygiene/scan': '只读扫描 ECHO 历史脏库污染（injection / secondhand_transcript / duplicate_mo）',
+  'POST /api/echo/v31/hygiene/purify': '零删除可逆记忆自净：写入 echo_hygiene_quarantine 旁路表并沉降噪声生态位',
+  'POST /api/echo/v31/hygiene/restore': '一键可逆恢复 echo_hygiene_quarantine 已隔离条目（按 ptrs 或全量）',
+  'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（notApplicableWhen / applicableWhen）',
+  'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图中的指定主题标记为已解盲（resolved）',
+  'POST /api/echo/embedder/install': '从白名单源按需下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）',
+  'POST /api/echo/embedder/activate': '激活指定向量底座偏好并按需启动后台句窗构建（绝不覆盖旧模型向量）',
+  'POST /api/echo/embedder/build-windows': '后台非阻塞启动指定向量底座的增量句窗构建任务',
 });
 
 export const ECHO_QUERY_ROUTES = Object.freeze([
-  'GET /api/echo/search',
-  'GET /api/echo/graph',
-  'GET /api/echo/graph/topology',
-  'POST /api/echo/graph/enrich',
-  'GET /api/echo/open',
-  'GET /api/echo/hmm/state',
-  'POST /api/echo/hmm/observe',
-  'POST /api/echo/hmm/ack',
-  'POST /api/echo/hmm/reset',
-  'GET /api/echo/hmm/candidates',
-  'POST /api/echo/hmm/candidates/decide',
+  ...ECHO_QUERY_READ_ROUTES.map((r) => 'GET ' + r),
+  ...Object.keys(ECHO_QUERY_WRITE_ROUTES),
 ]);
 
 const ECHO_QUERY_PATH_SET = new Set([
-  '/api/echo/search',
-  '/api/echo/graph',
-  '/api/echo/graph/topology',
-  '/api/echo/graph/enrich',
-  '/api/echo/open',
-  '/api/echo/hmm/state',
-  '/api/echo/hmm/observe',
-  '/api/echo/hmm/ack',
-  '/api/echo/hmm/reset',
-  '/api/echo/hmm/candidates',
-  '/api/echo/hmm/candidates/decide',
+  ...ECHO_QUERY_READ_ROUTES,
+  ...Object.keys(ECHO_QUERY_WRITE_ROUTES).map((k) => k.replace(/^[A-Z]+\s+/, '')),
 ]);
 
 let _defaultTracker = null;
 const _fallbackDispatcherByTracker = new WeakMap();
+const _fallbackBlindspotByKey = new Map();
+let _fallbackLastHygieneScan = null;
+const _httpEmbedderPromiseByKey = new Map();
+const TOPOLOGY_CACHE_TTL_MS = 30_000;
+const TOPOLOGY_CACHE_MAX_ENTRIES = 16;
+const _topologyCache = new Map();
+
+export function clearHttpEmbedderCache() {
+  _httpEmbedderPromiseByKey.clear();
+}
+
+export function clearTopologyCache() {
+  _topologyCache.clear();
+}
+
+function topologyCacheGet(key) {
+  const hit = _topologyCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > TOPOLOGY_CACHE_TTL_MS) {
+    _topologyCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function topologyCacheSet(key, payload) {
+  if (_topologyCache.size >= TOPOLOGY_CACHE_MAX_ENTRIES) {
+    const oldestKey = _topologyCache.keys().next().value;
+    if (oldestKey !== undefined) _topologyCache.delete(oldestKey);
+  }
+  _topologyCache.set(key, { at: Date.now(), payload });
+}
 
 function getTracker(deps) {
   if (deps && deps.hmmDispatcher && deps.hmmDispatcher.tracker) return deps.hmmDispatcher.tracker;
@@ -247,6 +308,41 @@ function openReadonlyMeta(deps, metaDbPath) {
   }
 }
 
+function openReadwriteMeta(deps, metaDbPath) {
+  if (metaDbPath && fs.existsSync(metaDbPath)) {
+    try {
+      const store = openMetaStore({ path: metaDbPath, mode: 'readwrite' });
+      return { store, owned: true, error: null, code: null };
+    } catch (e) {
+      return { store: null, owned: false, code: 'ECHO_DB_UNOPENABLE', error: sanitizeErrorText(e) };
+    }
+  }
+  if (deps && deps.metaStore && !deps.metaStore.closed) {
+    return { store: deps.metaStore, owned: false, error: null, code: null };
+  }
+  return { store: null, owned: false, code: 'ECHO_INDEX_MISSING', error: 'ECHO 索引库尚未建立（meta.sqlite 不存在）' };
+}
+
+function getFallbackBlindspotStore(deps, metaDbPath) {
+  if (deps && deps.blindspotStore) return deps.blindspotStore;
+  if (isReadonlyMode(deps)) {
+    let st = _fallbackBlindspotByKey.get('__readonly_memory__');
+    if (!st) {
+      st = createBlindspotStore({ dataDir: null });
+      _fallbackBlindspotByKey.set('__readonly_memory__', st);
+    }
+    return st;
+  }
+  const dataDir = (deps && deps.dataDir) || (deps && deps.config && deps.config.dataDir) || (metaDbPath ? path.dirname(metaDbPath) : null);
+  const key = dataDir ? path.resolve(String(dataDir)) : '__memory__';
+  let st = _fallbackBlindspotByKey.get(key);
+  if (!st) {
+    st = createBlindspotStore({ dataDir: dataDir || null });
+    _fallbackBlindspotByKey.set(key, st);
+  }
+  return st;
+}
+
 function openGraphHandle(deps, graphDbPath, mode = 'readonly') {
   if (mode === 'readonly' && deps && deps.graphDb) {
     return { db: deps.graphDb, store: null, owned: false };
@@ -276,6 +372,137 @@ function checkAuth(req, res, url, deps) {
     error: '该接口需要鉴权 token（请通过 x-soul-token 或 Authorization: Bearer 提供）',
   });
   return false;
+}
+
+function rejectMethod(res, allowedLabel) {
+  sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 ' + allowedLabel });
+  return true;
+}
+
+function rejectReadonly(res, errorMsg, extra = {}) {
+  sendJson(res, 403, Object.assign({
+    ok: false,
+    status: 'rejected',
+    reason: 'UNAVAILABLE',
+    code: 'SOUL_READONLY',
+    service: 'online',
+    error: errorMsg,
+  }, extra));
+  return true;
+}
+
+async function readBodyOr400(req, res) {
+  try {
+    return { ok: true, body: await readJsonBody(req) };
+  } catch (e) {
+    sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) });
+    return { ok: false, body: null };
+  }
+}
+
+async function guardPost(req, res, url, deps, {
+  method,
+  readonlyMsg = null,
+  readonlyExtra = null,
+  echoKernel = null,
+  requireKernel = false,
+  parseBody = true,
+} = {}) {
+  if (method !== 'POST') { rejectMethod(res, 'POST'); return null; }
+  if (!checkAuth(req, res, url, deps)) return null;
+  if (readonlyMsg && isReadonlyMode(deps)) {
+    rejectReadonly(res, readonlyMsg, readonlyExtra || {});
+    return null;
+  }
+  if (requireKernel && !echoKernel) {
+    sendJson(res, 503, { ok: false, code: 'KERNEL_UNAVAILABLE', error: 'ECHO v3 神经总线未挂载' });
+    return null;
+  }
+  if (!parseBody) return {};
+  const parsed = await readBodyOr400(req, res);
+  return parsed.ok ? parsed.body : null;
+}
+
+function resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath) {
+  if (deps && deps.embedderManager) return deps.embedderManager;
+  if (echoKernel && echoKernel.embedderManager) return echoKernel.embedderManager;
+  if (globalThis.__echoEmbedderManager) return globalThis.__echoEmbedderManager;
+  const resolvedDataDir = (deps && deps.dataDir)
+    || (deps && deps.config && deps.config.dataDir)
+    || (metaDbPath ? path.dirname(metaDbPath) : '.');
+  const resolvedModelsRoot = (deps && deps.modelsRoot)
+    || (deps && deps.config && deps.config.memory && deps.config.memory.modelsRoot)
+    || null;
+  return getDefaultEmbedderManager(resolvedDataDir, {
+    modelsRoot: resolvedModelsRoot,
+    resolveDbPath: () => metaDbPath,
+  });
+}
+
+async function resolveHybridLocalEmbedder(db, echoKernel, deps, metaDbPath) {
+  if (deps && deps.embedder) return deps.embedder;
+  if (!db) return null;
+  const isValidEmbedder = (e) => Boolean(e && (typeof e.embedQueries === 'function' || typeof e.embed === 'function'));
+  if (echoKernel && typeof echoKernel.getActiveEmbedder === 'function') {
+    try {
+      const active = await echoKernel.getActiveEmbedder(db);
+      if (isValidEmbedder(active)) return active;
+    } catch {}
+  }
+  try {
+    const mgr = resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath);
+    if (!mgr || typeof mgr.getEffectiveSearchTier !== 'function') return null;
+    const effectiveTier = mgr.getEffectiveSearchTier(db);
+    const hasVecs = effectiveTier === 'qwen3-0.6b'
+      ? true
+      : hasWindowVectorsForTier(db, effectiveTier);
+    if (!hasVecs) return null;
+    const inst = typeof mgr.inspectTier === 'function' ? mgr.inspectTier(effectiveTier) : null;
+    if (inst && !inst.installed && !(deps && typeof deps.embedderFactory === 'function')) return null;
+
+    if (deps && typeof deps.embedderFactory === 'function') {
+      const created = await deps.embedderFactory(effectiveTier, { dataDir: mgr.dataDir, modelsRoot: mgr.modelsRoot });
+      return isValidEmbedder(created) ? created : null;
+    }
+    const cacheKey = `${effectiveTier}|${mgr.dataDir || ''}|${mgr.modelsRoot || ''}`;
+    let promise = _httpEmbedderPromiseByKey.get(cacheKey);
+    if (!promise) {
+      promise = Promise.resolve().then(() => createEchoEmbedder({
+        tier: effectiveTier,
+        dataDir: mgr.dataDir,
+        modelsRoot: mgr.modelsRoot,
+      }));
+      _httpEmbedderPromiseByKey.set(cacheKey, promise);
+      promise.catch(() => {
+        if (_httpEmbedderPromiseByKey.get(cacheKey) === promise) {
+          _httpEmbedderPromiseByKey.delete(cacheKey);
+        }
+      });
+    }
+    const loaded = await promise;
+    return isValidEmbedder(loaded) ? loaded : null;
+  } catch {
+    return null;
+  }
+}
+
+async function withMetaFallback(deps, metaDbPath, mode, res, t0, failCode, fn) {
+  const opened = mode === 'readwrite' ? openReadwriteMeta(deps, metaDbPath) : openReadonlyMeta(deps, metaDbPath);
+  if (!opened.store) {
+    sendJson(res, 503, { ok: false, code: opened.code || 'ECHO_INDEX_MISSING', error: opened.error || 'ECHO 索引库不可用', ms: Date.now() - t0 });
+    return true;
+  }
+  try {
+    const result = await fn(opened.store.db);
+    sendJson(res, 200, Object.assign({}, result, { ms: Date.now() - t0 }));
+    return true;
+  } catch (e) {
+    const status = e && e.code === 'INVALID_INPUT' ? 400 : 500;
+    sendJson(res, status, { ok: false, code: (e && e.code) || failCode, error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    return true;
+  } finally {
+    if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+  }
 }
 
 export function clampInt(raw, fallback, min, max) {
@@ -421,6 +648,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   const t0 = Date.now();
   const tracker = getTracker(deps);
   const { metaDbPath, graphDbPath } = resolveDbPaths(deps);
+  const echoKernel = (deps && deps.echoKernel) || globalThis.__echoKernel || null;
 
   // ── 1. GET /api/echo/search ──────────────────────────────────────────────
   if (p === '/api/echo/search') {
@@ -600,6 +828,103 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
   }
 
+  // ── 1b. GET /api/echo/hybrid-search（ECHO P0 三路动态 RRF + CRAG 三态门控 + 双时态《墨》）
+  if (p === '/api/echo/hybrid-search') {
+    if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
+    if (!checkAuth(req, res, url, deps)) return true;
+
+    const q = String(url.searchParams.get('q') || url.searchParams.get('query') || '').trim();
+    if (!q) {
+      sendJson(res, 400, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        code: 'INVALID_INPUT',
+        error: '缺少检索关键词参数 q',
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const limit = clampInt(url.searchParams.get('limit'), 10, 1, 50);
+    const echoSourceId = String(url.searchParams.get('echoSourceId') || '').trim() || undefined;
+    const since = String(url.searchParams.get('since') || '').trim() || undefined;
+    const until = String(url.searchParams.get('until') || '').trim() || undefined;
+    const includeNonDialogue = parseBoolParam(url.searchParams.get('includeNonDialogue'));
+    const includeInjected = parseBoolParam(url.searchParams.get('includeInjected'));
+    const includeTranscripts = parseBoolParam(url.searchParams.get('includeTranscripts'));
+    const includeQuarantined = parseBoolParam(url.searchParams.get('includeQuarantined'));
+    const excludeSuperseded = parseBoolParam(url.searchParams.get('excludeSuperseded'));
+    const queryContext = String(url.searchParams.get('context') || '').trim() || undefined;
+    const rawEnableVec = url.searchParams.get('enableVector');
+    const enableVector = rawEnableVec === null ? true : !['0', 'false', 'no', 'off'].includes(String(rawEnableVec).trim().toLowerCase());
+
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    if (!opened.store) {
+      sendJson(res, 503, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        degraded: true,
+        code: opened.code || 'ECHO_INDEX_MISSING',
+        error: opened.error || 'ECHO 索引库不可用',
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    try {
+      const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
+      const vectorSearchFn = deps && typeof deps.vectorSearchFn === 'function' ? deps.vectorSearchFn : undefined;
+      const resolvedEmbedder = (enableVector && !vectorSearchFn)
+        ? await resolveHybridLocalEmbedder(opened.store.db, echoKernel, deps, metaDbPath)
+        : (deps && deps.embedder ? deps.embedder : undefined);
+      const hybridRes = await echoHybridSearch(opened.store.db, q, {
+        limit,
+        echoSourceId,
+        since,
+        until,
+        includeNonDialogue,
+        includeInjected,
+        includeTranscripts,
+        includeQuarantined,
+        excludeSuperseded,
+        context: queryContext,
+        enableVector,
+        vectorSearchFn,
+        embedder: resolvedEmbedder || undefined,
+        rerankerFn: deps && typeof deps.rerankerFn === 'function' ? deps.rerankerFn : undefined,
+        ...(hasExplicitViewer ? { viewer: deps.viewer } : {}),
+      });
+      sendJson(res, 200, Object.assign({}, hybridRes, { ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_HYBRID_SEARCH_FAILED';
+      const status = code === 'INVALID_INPUT' ? 400 : 503;
+      sendJson(res, status, {
+        ok: false,
+        engine: 'echo-hybrid-p0',
+        degraded: status === 503,
+        code,
+        error: sanitizeErrorText(e),
+        verdict: 'abstain',
+        abstained: true,
+        results: [],
+        items: [],
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (opened.owned) { try { opened.store.close(); } catch {} }
+    }
+  }
+
   // ── 2. GET /api/echo/graph ───────────────────────────────────────────────
   if (p === '/api/echo/graph') {
     if (!isGetOrHead) { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 GET' }); return true; }
@@ -697,8 +1022,80 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const contextRadius = clampInt(url.searchParams.get('context'), 3, 0, 10);
     const wantAck = parseBoolParam(url.searchParams.get('ack'));
 
+    const v4Parsed = parseV4LogFallbackPtr(ptr);
+    if (v4Parsed && v4Parsed.malformed) {
+      sendJson(res, 400, {
+        ok: false,
+        engine: 'echo-open',
+        code: 'ECHO_PTR_MALFORMED',
+        error: '非法 v4log 门牌格式（' + v4Parsed.reason + '）',
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    }
+
+    const fallbackOpts = {
+      sessionsDir: (deps && deps.sessionsDir) || (deps && deps.store && deps.store.root) || null,
+      dataDir: (deps && deps.dataDir) || (deps && deps.config && deps.config.dataDir) || (metaDbPath ? path.dirname(metaDbPath) : null),
+      sessionStore: (deps && deps.store) || null,
+      echoSourceId,
+      contextRadius,
+    };
+
+    const respondV4Fallback = (fb) => {
+      if (!fb) return false;
+      const hasExplicitViewer = Boolean(deps && Object.prototype.hasOwnProperty.call(deps, 'viewer') && deps.viewer !== undefined);
+      let wordObj = Object.assign({}, fb.word);
+      let ctxObj = fb.context && typeof fb.context === 'object'
+        ? {
+            before: Array.isArray(fb.context.before) ? fb.context.before.map((x) => Object.assign({}, x)) : [],
+            after: Array.isArray(fb.context.after) ? fb.context.after.map((x) => Object.assign({}, x)) : [],
+          }
+        : { before: [], after: [] };
+
+      if (hasExplicitViewer) {
+        const viewer = resolveViewerOrDefault(deps.viewer);
+        const policyRec = typeof deps.recordAudienceResolver === 'function'
+          ? deps.recordAudienceResolver(wordObj, 'word')
+          : inferAudienceFromStorageRow(wordObj);
+        if (!allowed(policyRec, viewer)) {
+          sendJson(res, 403, {
+            ok: false,
+            engine: 'echo-open',
+            code: 'ECHO_ACCESS_DENIED',
+            error: '当前访问者无权打开该 v4log 门牌',
+            ms: Date.now() - t0,
+          }, isHead);
+          return true;
+        }
+        if (!isPrivilegedViewer(viewer)) {
+          if (wordObj.text != null) wordObj.text = redactForViewer(wordObj.text, viewer);
+          ctxObj.before = ctxObj.before.map((b) => Object.assign({}, b, b.snippet != null ? { snippet: redactForViewer(b.snippet, viewer) } : {}));
+          ctxObj.after = ctxObj.after.map((a) => Object.assign({}, a, a.snippet != null ? { snippet: redactForViewer(a.snippet, viewer) } : {}));
+        }
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        engine: 'echo-open',
+        kind: 'word',
+        ptr: fb.ptr,
+        namespace: 'v4log',
+        fallback: fb.fallback,
+        source: safeSourceSummary(fb.source),
+        word: wordObj,
+        context: ctxObj,
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    };
+
     const opened = openReadonlyMeta(deps, metaDbPath);
     if (!opened.store) {
+      if (v4Parsed && v4Parsed.ok) {
+        const fb = resolveV4LogFallback(null, ptr, fallbackOpts);
+        if (respondV4Fallback(fb)) return true;
+      }
       sendJson(res, 503, {
         ok: false,
         engine: 'echo-open',
@@ -711,7 +1108,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     }
 
     try {
-      const r = opened.store.echoOpen(ptr, { echoSourceId });
+      const lookupPtr = (v4Parsed && v4Parsed.ok && v4Parsed.shorthand) ? v4Parsed.canonicalPtr : ptr;
+      const r = opened.store.echoOpen(lookupPtr, { echoSourceId });
       const payload = {
         ok: true,
         engine: 'echo-open',
@@ -767,6 +1165,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       return true;
     } catch (e) {
       const code = (e && typeof e.code === 'string' && e.code) || 'ECHO_OPEN_FAILED';
+      if ((code === 'ECHO_PTR_NOT_FOUND' || code === 'ECHO_INDEX_MISSING') && v4Parsed && v4Parsed.ok) {
+        const fb = resolveV4LogFallback(opened.store.db, ptr, fallbackOpts);
+        if (respondV4Fallback(fb)) return true;
+      }
       const status = (code === 'ECHO_PTR_MALFORMED' || code === 'ECHO_PTR_UNKNOWN_NAMESPACE' || code === 'INVALID_INPUT')
         ? 400
         : (code === 'ECHO_PTR_NOT_FOUND'
@@ -822,12 +1224,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 5. POST /api/echo/hmm/observe ────────────────────────────────────────
   if (p === '/api/echo/hmm/observe') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-
-    let body;
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
 
     const sessionId = String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default';
     const text = String(body.text || '').trim();
@@ -852,16 +1250,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const candidateFeel = body.candidateFeel !== undefined ? body.candidateFeel : null;
 
     if (deliver === true && isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-hmm',
-        error: '只读模式下禁止向外部宿主会话触发真实投递',
-      });
-      return true;
+      return rejectReadonly(res, '只读模式下禁止向外部宿主会话触发真实投递', { engine: 'echo-graph-hmm' });
     }
 
     let dispatcher = getDispatcher(deps, tracker);
@@ -915,16 +1304,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 6. POST /api/echo/hmm/ack ────────────────────────────────────────────
   if (p === '/api/echo/hmm/ack') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式下禁止写入图记忆采纳计数' });
-      return true;
-    }
-
-    let body;
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入图记忆采纳计数' });
+    if (!body) return true;
 
     const sessionId = body.sessionId ? String(body.sessionId).trim() : null;
     const ptr = body.ptr ? String(body.ptr).trim() : null;
@@ -953,6 +1334,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         graphDb: graph.db,
         metaDb: opened.store ? opened.store.db : null,
       });
+      if (ackRes && ackRes.ok) clearTopologyCache();
       const status = ackRes.ok
         ? 200
         : (ackRes.code === 'ACK_TARGET_NOT_FOUND' ? 404 : (ackRes.code === 'GRAPH_READONLY' ? 403 : 400));
@@ -966,12 +1348,8 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 7. POST /api/echo/hmm/reset ──────────────────────────────────────────
   if (p === '/api/echo/hmm/reset') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
 
     const resetAll = body.all === true;
     const sessionId = resetAll ? '*' : (String(body.sessionId || url.searchParams.get('session') || '').trim() || 'default');
@@ -989,6 +1367,16 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const limitNodes = clampInt(url.searchParams.get('limitNodes'), 240, 1, 1000);
     const limitEdges = clampInt(url.searchParams.get('limitEdges'), 480, 1, 3000);
     const activeSessionId = String(url.searchParams.get('session') || url.searchParams.get('activeSessionId') || '').trim() || null;
+    const forceFresh = parseBoolParam(url.searchParams.get('fresh')) || parseBoolParam(url.searchParams.get('nocache'));
+    const cacheKey = [graphDbPath || '', limitNodes, limitEdges, activeSessionId || ''].join('|');
+
+    if (!forceFresh && !(deps && deps.graphDb)) {
+      const cached = topologyCacheGet(cacheKey);
+      if (cached) {
+        sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, cached, { cached: true, ms: Date.now() - t0 }), isHead);
+        return true;
+      }
+    }
 
     const opened = openReadonlyMeta(deps, metaDbPath);
     const graph = openGraphHandle(deps, graphDbPath, 'readonly');
@@ -998,7 +1386,10 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         opened.store ? opened.store.db : null,
         { limitNodes, limitEdges, activeSessionId, hmmTracker: tracker }
       );
-      sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, sample, { ms: Date.now() - t0 }), isHead);
+      if (sample && sample.ok && !(deps && deps.graphDb)) {
+        topologyCacheSet(cacheKey, sample);
+      }
+      sendJson(res, 200, Object.assign({ engine: 'echo-graph-v2' }, sample, { cached: false, ms: Date.now() - t0 }), isHead);
       return true;
     } catch (e) {
       sendJson(res, 503, {
@@ -1020,24 +1411,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 9. POST /api/echo/graph/enrich ───────────────────────────────────────
   if (p === '/api/echo/graph/enrich') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-v2',
-        error: '只读模式下禁止写入 echo-graph.db 拓扑桥边（0 写盘）',
-      });
-      return true;
-    }
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止写入 echo-graph.db 拓扑桥边（0 写盘）',
+      readonlyExtra: { engine: 'echo-graph-v2' },
+    });
+    if (!body) return true;
 
     const dryRun = body.dryRun === true;
     const forceRebuild = body.forceRebuild === true;
@@ -1107,6 +1486,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         enableCoEntity: body.enableCoEntity !== false,
       });
 
+      if (buildRes && buildRes.ok && !dryRun) clearTopologyCache();
       const status = buildRes.ok ? 200 : (buildRes.code === 'SOUL_READONLY' ? 403 : 503);
       sendJson(res, status, Object.assign({ engine: 'echo-graph-v2' }, buildRes, { ms: Date.now() - t0 }));
       return true;
@@ -1145,24 +1525,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
 
   // ── 11. POST /api/echo/hmm/candidates/decide ─────────────────────────────
   if (p === '/api/echo/hmm/candidates/decide') {
-    if (method !== 'POST') { sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: '只支持 POST' }); return true; }
-    if (!checkAuth(req, res, url, deps)) return true;
-    if (isReadonlyMode(deps)) {
-      sendJson(res, 403, {
-        ok: false,
-        status: 'rejected',
-        reason: 'UNAVAILABLE',
-        code: 'SOUL_READONLY',
-        service: 'online',
-        engine: 'echo-graph-hmm',
-        error: '只读模式下禁止审核确认候选《墨》',
-      });
-      return true;
-    }
-
-    let body = {};
-    try { body = await readJsonBody(req); }
-    catch (e) { sendJson(res, 400, { ok: false, code: 'INVALID_BODY', error: sanitizeErrorText(e) }); return true; }
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止审核确认候选《墨》',
+      readonlyExtra: { engine: 'echo-graph-hmm' },
+    });
+    if (!body) return true;
 
     const id = String(body.id || '').trim();
     const decision = String(body.decision || '').trim().toLowerCase();
@@ -1232,6 +1600,365 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         try { ledgerSvc.close(); } catch {}
       }
     }
+  }
+
+  // ── 12. ECHO v3.0 统一神经记忆总线与 Darwin-ECHO 观测/控制路由 ─────────────
+  if (p === '/api/echo/kernel/status') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!echoKernel) {
+      sendJson(res, 200, { ok: true, version: 'echo-kernel/3.0', available: false, reason: 'kernel_not_mounted', ms: Date.now() - t0 }, isHead);
+      return true;
+    }
+    sendJson(res, 200, Object.assign({ available: true }, echoKernel.getObservabilitySnapshot(), { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/traces') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    const limit = clampInt(url.searchParams.get('limit'), 30, 1, 60);
+    const traces = echoKernel ? echoKernel.getRecentTraces(limit) : [];
+    sendJson(res, 200, { ok: true, count: traces.length, traces, ms: Date.now() - t0 }, isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/fitness') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
+    const snap = echoKernel ? echoKernel.getFitnessSnapshot(limit) : { total: 0, counts: { l0Reflex: 0, l1Active: 0, l2Dormant: 0 }, l0Reflex: [], l2Dormant: [] };
+    sendJson(res, 200, Object.assign({ ok: true }, snap, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/recall') {
+    const body = await guardPost(req, res, url, deps, { method, echoKernel, requireKernel: true });
+    if (!body) return true;
+    const q = String(body.query || '').trim();
+    if (!q) { sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少 query' }); return true; }
+    const out = await echoKernel.recall({
+      sessionId: String(body.sessionId || 'inspector'),
+      query: q,
+      stage: String(body.stage || 'auto'),
+      limit: clampInt(body.limit, 6, 1, 30),
+      activePtrs: Array.isArray(body.activePtrs) ? body.activePtrs : [],
+      pagedOutPtrs: Array.isArray(body.pagedOutPtrs) ? body.pagedOutPtrs : [],
+      forceDeep: Boolean(body.forceDeep),
+    });
+    sendJson(res, 200, out);
+    return true;
+  }
+
+  if (p === '/api/echo/kernel/fitness/action') {
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止修改适应度生态位',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
+    try {
+      const result = echoKernel.applyFitnessAction({ id: body.id, action: body.action, note: body.note });
+      sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
+    } catch (e) {
+      sendJson(res, 400, { ok: false, code: e.code || 'FITNESS_ACTION_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/status') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (!echoKernel) { sendJson(res, 200, { ok: true, available: false, generation: 0, history: [], ms: Date.now() - t0 }, isHead); return true; }
+    sendJson(res, 200, Object.assign({ available: true }, echoKernel.getDarwinSnapshot(), { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/policy') {
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止修改 Darwin 进化策略',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
+    const policy = echoKernel.setAutoWeeklyPolicy({
+      enabled: typeof body.autoWeeklyEnabled === 'boolean' ? body.autoWeeklyEnabled : undefined,
+      maxJudgeCases: body.maxJudgeCases,
+    });
+    sendJson(res, 200, { ok: true, policy, ms: Date.now() - t0 });
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/evolve') {
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止落盘进化基因',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
+    const out = await echoKernel.evolveNow({
+      generations: clampInt(body.generations, 6, 1, 20),
+      populationSize: clampInt(body.populationSize, 8, 4, 16),
+      withLlmJudge: Boolean(body.withLlmJudge),
+      maxJudgeCases: clampInt(body.maxJudgeCases, 20, 1, 20),
+      dryRun: Boolean(body.dryRun),
+    });
+    sendJson(res, out && out.ok === false && out.code === 'EVOLUTION_BUSY' ? 409 : 200, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  if (p === '/api/echo/darwin/rollback') {
+    const body = await guardPost(req, res, url, deps, {
+      method,
+      readonlyMsg: '只读模式下禁止回滚基因组',
+      echoKernel,
+      requireKernel: true,
+    });
+    if (!body) return true;
+    const targetGen = body.generation !== undefined && body.generation !== null ? Number(body.generation) : null;
+    const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null);
+    sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  // ── 13. ECHO v3.1 记忆卫生自净 / 条件级负路由 / 元认知盲区地图路由 ──────────
+  if (p === '/api/echo/v31/overview') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    if (echoKernel && typeof echoKernel.getV31Overview === 'function') {
+      sendJson(res, 200, Object.assign({}, echoKernel.getV31Overview(), { ms: Date.now() - t0 }), isHead);
+      return true;
+    }
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const hygieneSummary = opened.store
+        ? getHygieneSummary(opened.store.db)
+        : { quarantinedCount: 0, byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 } };
+      const condItems = opened.store ? listLedgerConditions(opened.store.db) : [];
+      const bsOverview = getFallbackBlindspotStore(deps, metaDbPath).getBlindspotOverview(50);
+      sendJson(res, 200, {
+        ok: true,
+        version: 'echo/3.1',
+        hygiene: {
+          quarantinedCount: hygieneSummary.quarantinedCount,
+          byKind: hygieneSummary.byKind,
+          lastScan: _fallbackLastHygieneScan,
+        },
+        conditions: { count: condItems.length, recentExcludedCount: 0, items: condItems },
+        blindspots: { openCount: bsOverview.openCount, resolvedCount: bsOverview.resolvedCount, items: bsOverview.items },
+        ms: Date.now() - t0,
+      }, isHead);
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/v31/hygiene/scan') {
+    const body = await guardPost(req, res, url, deps, { method });
+    if (!body) return true;
+    const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+    if (echoKernel && typeof echoKernel.scanHygiene === 'function') {
+      sendJson(res, 200, Object.assign({}, echoKernel.scanHygiene({ sampleLimit }), { ms: Date.now() - t0 }));
+      return true;
+    }
+    return withMetaFallback(deps, metaDbPath, 'readonly', res, t0, 'HYGIENE_SCAN_FAILED', (db) => {
+      const resScan = scanEchoHygiene(db, { sampleLimit });
+      _fallbackLastHygieneScan = {
+        at: new Date().toISOString(),
+        scannedRows: resScan.scannedRows,
+        findings: resScan.findings,
+        quarantinedCount: resScan.quarantinedCount,
+      };
+      return resScan;
+    });
+  }
+
+  if (p === '/api/echo/v31/hygiene/purify') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入 echo_hygiene_quarantine 隔离表' });
+    if (!body) return true;
+    const dryRun = body.dryRun === true;
+    const limit = clampInt(body.limit, 500, 1, 5000);
+    const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
+
+    if (echoKernel && typeof echoKernel.purifyHygiene === 'function') {
+      try {
+        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit }), { ms: Date.now() - t0 }));
+      } catch (e) {
+        sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+    return withMetaFallback(deps, metaDbPath, dryRun ? 'readonly' : 'readwrite', res, t0, 'HYGIENE_PURIFY_FAILED', (db) =>
+      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, fitnessStore: (deps && deps.fitnessStore) || null }),
+    );
+  }
+
+  if (p === '/api/echo/v31/hygiene/restore') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止恢复 echo_hygiene_quarantine 隔离表' });
+    if (!body) return true;
+    const ptrs = Array.isArray(body.ptrs) ? body.ptrs : [];
+    const all = body.all === true;
+
+    if (echoKernel && typeof echoKernel.restoreHygiene === 'function') {
+      try {
+        sendJson(res, 200, Object.assign({}, echoKernel.restoreHygiene({ ptrs, all }), { ms: Date.now() - t0 }));
+      } catch (e) {
+        sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_RESTORE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+    return withMetaFallback(deps, metaDbPath, 'readwrite', res, t0, 'HYGIENE_RESTORE_FAILED', (db) =>
+      restoreEchoHygiene(db, { ptrs, all }),
+    );
+  }
+
+  if (p === '/api/echo/v31/conditions') {
+    if (isGetOrHead) {
+      if (echoKernel && typeof echoKernel.listConditions === 'function') {
+        const items = echoKernel.listConditions();
+        sendJson(res, 200, { ok: true, count: items.length, items, ms: Date.now() - t0 }, isHead);
+        return true;
+      }
+      const opened = openReadonlyMeta(deps, metaDbPath);
+      try {
+        const items = opened.store ? listLedgerConditions(opened.store.db) : [];
+        sendJson(res, 200, { ok: true, count: items.length, items, ms: Date.now() - t0 }, isHead);
+        return true;
+      } finally {
+        if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+      }
+    }
+    if (method !== 'POST') return rejectMethod(res, 'GET 或 POST');
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入 mo_ledger_conditions 负路由条件表' });
+    if (!body) return true;
+    const moId = Number(body.moId);
+    if (!Number.isSafeInteger(moId) || moId < 1) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: 'moId 必须为正整数', ms: Date.now() - t0 });
+      return true;
+    }
+    const condPayload = { moId, notApplicableWhen: body.notApplicableWhen, applicableWhen: body.applicableWhen, note: body.note };
+    if (echoKernel && typeof echoKernel.setCondition === 'function') {
+      try {
+        sendJson(res, 200, Object.assign({}, echoKernel.setCondition(condPayload), { ms: Date.now() - t0 }));
+      } catch (e) {
+        const status = e && e.code === 'INVALID_INPUT' ? 400 : (e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500);
+        sendJson(res, status, { ok: false, code: (e && e.code) || 'CONDITION_SET_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      }
+      return true;
+    }
+    return withMetaFallback(deps, metaDbPath, 'readwrite', res, t0, 'CONDITION_SET_FAILED', (db) => setLedgerCondition(db, condPayload));
+  }
+
+  if (p === '/api/echo/v31/blindspots') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
+    const overview = echoKernel && typeof echoKernel.listBlindspots === 'function'
+      ? echoKernel.listBlindspots(limit)
+      : getFallbackBlindspotStore(deps, metaDbPath).getBlindspotOverview(limit);
+    sendJson(res, 200, Object.assign({ ok: true }, overview, { ms: Date.now() - t0 }), isHead);
+    return true;
+  }
+
+  if (p === '/api/echo/v31/blindspots/resolve') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止修改元认知盲区地图' });
+    if (!body) return true;
+    const topic = String(body.topic || '').trim();
+    if (!topic) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 topic', ms: Date.now() - t0 });
+      return true;
+    }
+    const out = echoKernel && typeof echoKernel.resolveBlindspot === 'function'
+      ? echoKernel.resolveBlindspot(topic)
+      : getFallbackBlindspotStore(deps, metaDbPath).resolveBlindspot(topic);
+    sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
+    return true;
+  }
+
+  // ── 14. ECHO v3.1.1 多底座 Embedding 升级体系路由 ─────────────────────────
+  const resolveEmbedderManager = () => resolveEmbedderManagerHelper(deps, echoKernel, metaDbPath);
+
+  if (p === '/api/echo/embedder/status') {
+    if (!isGetOrHead) return rejectMethod(res, 'GET');
+    const mgr = resolveEmbedderManager();
+    const forceRefreshHardware = parseBoolParam(url.searchParams.get('refreshHardware'));
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const status = await mgr.getStatus({ db: opened.store ? opened.store.db : null, dbPath: metaDbPath, forceRefreshHardware });
+      sendJson(res, 200, Object.assign({}, status, { ms: Date.now() - t0 }), isHead);
+      return true;
+    } catch (e) {
+      sendJson(res, 500, { ok: false, code: 'EMBEDDER_STATUS_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 }, isHead);
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/embedder/install') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止下载安装向量底座模型' });
+    if (!body) return true;
+    const tier = String(body.tier || 'qwen3-0.6b').trim();
+    const useMirror = body.useMirror !== false;
+    const force = body.force === true;
+    try {
+      const out = resolveEmbedderManager().startInstall({ tier, useMirror, force });
+      sendJson(res, 200, Object.assign({}, out, { ms: Date.now() - t0 }));
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_INSTALL_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
+  }
+
+  if (p === '/api/echo/embedder/activate') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止切换活跃向量底座' });
+    if (!body) return true;
+    const tier = String(body.tier || '').trim();
+    if (!tier) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_INPUT', error: '缺少必填字段 tier (bge-small-zh | qwen3-0.6b)', ms: Date.now() - t0 });
+      return true;
+    }
+    const startBuild = body.startBuild === true;
+    const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
+    const newestFirst = body.newestFirst !== false;
+    const opened = openReadonlyMeta(deps, metaDbPath);
+    try {
+      const out = resolveEmbedderManager().activateTier({
+        tier,
+        startBuild,
+        db: opened.store ? opened.store.db : null,
+        dbPath: metaDbPath,
+        maxWords,
+        newestFirst,
+      });
+      const statusCode = out && out.ok ? 200 : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : 400);
+      sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
+      return true;
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, code: (e && e.code) || 'EMBEDDER_ACTIVATE_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+      return true;
+    } finally {
+      if (opened.owned && opened.store) { try { opened.store.close(); } catch {} }
+    }
+  }
+
+  if (p === '/api/echo/embedder/build-windows') {
+    const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止启动句窗向量构建任务' });
+    if (!body) return true;
+    const tier = body.tier ? String(body.tier).trim() : null;
+    const maxWords = clampInt(body.maxWords, 0, 0, 1000000);
+    const newestFirst = body.newestFirst !== false;
+    try {
+      const out = resolveEmbedderManager().startWindowBuild({ tier, dbPath: metaDbPath, maxWords, newestFirst });
+      const statusCode = out && out.ok
+        ? 200
+        : (out && out.code === 'MODEL_NOT_INSTALLED' ? 409 : (out && out.code === 'ECHO_INDEX_MISSING' ? 503 : 400));
+      sendJson(res, statusCode, Object.assign({}, out, { ms: Date.now() - t0 }));
+    } catch (e) {
+      const statusCode = e && e.code === 'UNKNOWN_EMBEDDER_TIER' ? 400 : 500;
+      sendJson(res, statusCode, { ok: false, started: false, code: (e && e.code) || 'EMBEDDER_BUILD_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
+    }
+    return true;
   }
 
   return false;

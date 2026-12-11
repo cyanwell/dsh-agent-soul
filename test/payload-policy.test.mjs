@@ -109,7 +109,8 @@ test('payload whitelist keeps complete single-package runtime, Aurabot Native, R
   assert.ok(BUILD_ARTIFACTS.includes('bin/agent-soul-kernel.exe'));
   for (const must of [
     'src/index.mjs', 'src/core-entry.mjs', 'seed/SELF.src.md', 'sql/ledger.sql',
-    'src/aurabot/src/host.js',
+    'src/aurabot/qq-connect.mjs',
+    'src/aurabot/adapter/mount.mjs',
     'tools/echo-embed.mjs', 'tools/echo-index-import.mjs',
     'tools/echo-live-sync.mjs', 'tools/echo-vectorize-production.mjs',
     'tools/echo-window-vectorize.mjs', 'tools/db-sync.mjs',

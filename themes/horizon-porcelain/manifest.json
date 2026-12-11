@@ -1,0 +1,108 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "horizon-porcelain",
+  "codeNum": "C2",
+  "name": "视界瓷白 · Horizon Porcelain",
+  "shortLabel": "视界瓷白",
+  "subtitle": "瓷白晴空光学液璃 · 深渊钴蓝水墨 · 悬浮极简空间感",
+  "description": "改编自社区开源作品 HORIZON（MIT License）默认白昼瓷白体系：以博物馆级瓷白晴空画布为底，辅以光学液态折射玻璃、深渊钴蓝高对比墨色排版与皇家钴蓝主强调色，呈现通透明净的日间空间计算阅读体验。",
+  "author": "HORIZON Contributors",
+  "license": "MIT",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "horizon",
+    "horizon_porcelain",
+    "porcelain"
+  ],
+  "tags": [
+    "light",
+    "community",
+    "horizon",
+    "liquid-glass",
+    "porcelain",
+    "cobalt"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#E6EFFA",
+      "canvas": "#F3F7FD",
+      "card": "#FBFDFF",
+      "elevated": "#E8F0FC",
+      "input": "#FFFFFF",
+      "code": "#EDF3FC",
+      "glass": "rgba(255, 255, 255, 0.74)",
+      "glassStrong": "rgba(255, 255, 255, 0.90)"
+    },
+    "text": {
+      "primary": "#0B1E46",
+      "secondary": "#2B4B7C",
+      "muted": "#496896",
+      "code": "#0D2356"
+    },
+    "accent": {
+      "primary": "#184FE0",
+      "secondary": "#0369A1",
+      "highlight": "#133EB0",
+      "warm": "#B45309",
+      "gradient": "linear-gradient(135deg, #184FE0 0%, #0284C7 100%)",
+      "glow": "rgba(24, 79, 224, 0.24)"
+    },
+    "semantic": {
+      "ok": "#047857",
+      "warn": "#B45309",
+      "err": "#BE123C",
+      "info": "#0369A1"
+    },
+    "border": {
+      "subtle": "rgba(20, 62, 168, 0.16)",
+      "default": "#BBD0F0",
+      "glow": "rgba(29, 91, 255, 0.48)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#184FE0",
+      "bookmarkPrimary": "#184FE0",
+      "bookmarkSecondary": "#0284C7",
+      "doubleRim": "rgba(255, 255, 255, 0.88)",
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "liquid-glass",
+    "radiusPx": 18,
+    "glassBlurPx": 18,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.015,
+    "floatingIsland": true
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.24,
+    "scrim": "linear-gradient(180deg, rgba(243, 247, 253, 0.35), rgba(230, 239, 250, 0.72))",
+    "ambient": "radial-gradient(circle at 50% 38%, rgba(251, 253, 255, 0.92) 0%, rgba(243, 247, 253, 0.65) 54%, rgba(230, 239, 250, 0.88) 100%), radial-gradient(circle at 18% 16%, rgba(29, 91, 255, 0.08), transparent 48%), radial-gradient(circle at 82% 82%, rgba(56, 189, 248, 0.10), transparent 52%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null,
+  "externalAssets": {
+    "horizon3dWallpaper": {
+      "filename": "horizon-github-oss.zip",
+      "description": "HORIZON 独立 Rust + Tauri 2 + Three.js 3D 交互式黑洞动态壁纸与空间工作台（MIT License）",
+      "sha256": "7cb0c357b07bd82d81dad65b6d4473d0fda468b03e1efffcd15ee20ad805992f",
+      "sizeBytes": 723721
+    }
+  }
+}

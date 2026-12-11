@@ -1,0 +1,89 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "my-community-theme",
+  "codeNum": "C1",
+  "name": "我的社区主题 · My Theme",
+  "shortLabel": "示例",
+  "subtitle": "一句话描述你的主题气质与视觉亮点",
+  "description": "在此填写完整设计说明（配色灵感、表面材质、适用场景）。提交前请将 id、name 和目录名改为唯一标识。",
+  "author": "your-github-handle",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [],
+  "tags": ["dark", "community"],
+  "tokens": {
+    "surface": {
+      "void": "#0B0E14",
+      "canvas": "#0B0E14",
+      "card": "#121722",
+      "elevated": "#1B2333",
+      "input": "#0E131D",
+      "code": "#090D14",
+      "glass": "rgba(18, 23, 34, 0.74)",
+      "glassStrong": "rgba(18, 23, 34, 0.88)"
+    },
+    "text": {
+      "primary": "#F2F5FA",
+      "secondary": "#B4C0D4",
+      "muted": "#8F9DB5",
+      "code": "#E6EEF9"
+    },
+    "accent": {
+      "primary": "#58C4DC",
+      "secondary": "#9B8CFF",
+      "highlight": "#7CE0F4",
+      "warm": "#F0B67F",
+      "gradient": "linear-gradient(135deg, #58C4DC 0%, #9B8CFF 100%)",
+      "glow": "rgba(88, 196, 220, 0.36)"
+    },
+    "semantic": {
+      "ok": "#3BD6A0",
+      "warn": "#F2C15E",
+      "err": "#FF7A85",
+      "info": "#6AB7FF"
+    },
+    "border": {
+      "subtle": "rgba(130, 152, 188, 0.24)",
+      "default": "#2A364D",
+      "glow": "rgba(88, 196, 220, 0.48)",
+      "specular": "#DCE9FF"
+    },
+    "decor": {
+      "seal": "#F0B67F",
+      "bookmarkPrimary": "#58C4DC",
+      "bookmarkSecondary": "#9B8CFF",
+      "doubleRim": null,
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "glass",
+    "radiusPx": 14,
+    "glassBlurPx": 16,
+    "borderWidthPx": 1,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.025,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.42,
+    "scrim": "linear-gradient(180deg, rgba(11, 14, 20, 0.38), rgba(11, 14, 20, 0.78))",
+    "ambient": "radial-gradient(circle at 22% 18%, rgba(88, 196, 220, 0.16), transparent 50%), radial-gradient(circle at 80% 78%, rgba(155, 140, 255, 0.14), transparent 52%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": "default",
+    "stageMode": "live2d"
+  },
+  "preview": null,
+  "externalAssets": {}
+}

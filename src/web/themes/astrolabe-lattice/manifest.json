@@ -1,0 +1,95 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "astrolabe-lattice",
+  "codeNum": "09",
+  "name": "星象仪轨 · Astrolabe",
+  "shortLabel": "星象",
+  "subtitle": "皇家深靛天球 · 香槟金双细线 · 6px菱形切角星轨",
+  "description": "量子天文台皮肤：皇家深靛基底、6px 菱形微切角、香槟星金内缩双细线与量子冰蓝星轨。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "dark",
+  "aliases": [
+    "astrolabe_lattice"
+  ],
+  "tags": [
+    "dark",
+    "double-rim",
+    "observatory",
+    "gold"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#070A18",
+      "canvas": "#070A18",
+      "card": "#0D1228",
+      "elevated": "#141C3B",
+      "input": "#0A0E20",
+      "code": "#080C1D",
+      "glass": "rgba(13, 18, 40, 0.74)",
+      "glassStrong": "rgba(16, 23, 48, 0.86)"
+    },
+    "text": {
+      "primary": "#F2F4FF",
+      "secondary": "#AEB9DC",
+      "muted": "#808CB5",
+      "code": "#EAEEFF"
+    },
+    "accent": {
+      "primary": "#E4C380",
+      "secondary": "#52C7FF",
+      "highlight": "#9D82FF",
+      "warm": "#F0CB85",
+      "gradient": "linear-gradient(135deg, #E4C380 0%, #52C7FF 100%)",
+      "glow": "rgba(228, 195, 128, 0.44)"
+    },
+    "semantic": {
+      "ok": "#4EE0BA",
+      "warn": "#F2C265",
+      "err": "#FF858E",
+      "info": "#52C7FF"
+    },
+    "border": {
+      "subtle": "rgba(59, 56, 86, 0.56)",
+      "default": "#3B3856",
+      "glow": "rgba(228, 195, 128, 0.56)",
+      "specular": "#F6E6C2"
+    },
+    "decor": {
+      "seal": "#E4C380",
+      "bookmarkPrimary": "#E4C380",
+      "bookmarkSecondary": "#52C7FF",
+      "doubleRim": "rgba(228, 195, 128, 0.53)",
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "double-rim",
+    "radiusPx": 0,
+    "glassBlurPx": 16,
+    "borderWidthPx": 1,
+    "chamferPx": 6,
+    "chamferCorners": [6, 6, 6, 6],
+    "doubleRimInsetPx": 3.5,
+    "noiseAmount": 0.03,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.34,
+    "scrim": "linear-gradient(180deg, rgba(7, 10, 24, 0.48), rgba(7, 10, 24, 0.78))",
+    "ambient": "radial-gradient(circle at 24% 20%, rgba(228, 195, 128, 0.12), transparent 46%), radial-gradient(circle at 78% 76%, rgba(82, 199, 255, 0.12), transparent 50%)"
+  },
+  "motion": {
+    "defaultMode": "full",
+    "sheen": true,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

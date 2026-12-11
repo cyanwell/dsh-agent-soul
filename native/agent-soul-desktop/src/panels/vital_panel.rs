@@ -121,7 +121,7 @@ pub fn render_vital_panel_with_state(
                         }
                     }
                     if let Some(ms) = status.and_then(|s| s.took_ms) {
-                        render_chip_badge(ui, &format!("status {ms}ms"), palette::NEON_CYAN);
+                        render_chip_badge(ui, &format!("status {ms}ms"), crate::theme::active_palette().semantic_ok);
                     }
                 },
             );
@@ -208,11 +208,11 @@ fn render_vital_overview_subtab(
         Some(ms) => {
             let score = (1.0 - (ms as f32 / 250.0)).clamp(0.12, 1.0);
             let col = if ms <= 45 {
-                palette::NEON_CYAN
+                crate::theme::active_palette().semantic_ok
             } else if ms <= 120 {
                 tp.accent_secondary
             } else {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             };
             (score, format!("{ms}ms"), col)
         }
@@ -248,9 +248,9 @@ fn render_vital_overview_subtab(
                         ui,
                         &core_beacon_lbl,
                         if online {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         } else {
-                            palette::SOFT_RED
+                            crate::theme::active_palette().semantic_err
                         },
                         online,
                         elapsed,
@@ -266,7 +266,7 @@ fn render_vital_overview_subtab(
                         .unwrap_or_else(|| "RSS 无读数".to_string());
                     ui.label(
                         RichText::new(format!("{pid_txt} · {rss_txt}"))
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                     );
                     let kernel_opt = health.and_then(|h| h.kernel.as_ref());
@@ -294,7 +294,7 @@ fn render_vital_overview_subtab(
                                         .unwrap_or_default();
                                     (
                                         format!("Rust Kernel 未完成建库 ({rows_txt}){brief}"),
-                                        palette::AMBER,
+                                        crate::theme::active_palette().semantic_warn,
                                         err_opt,
                                     )
                                 } else if k.ready {
@@ -304,13 +304,13 @@ fn render_vital_overview_subtab(
                                                 "Rust Kernel 就绪 · {rows_txt} (异常: {})",
                                                 truncate_chars(err, 20)
                                             ),
-                                            palette::AMBER,
+                                            crate::theme::active_palette().semantic_warn,
                                             Some(err),
                                         )
                                     } else {
                                         (
                                             format!("Rust Kernel 就绪 · {rows_txt}"),
-                                            palette::NEON_CYAN,
+                                            crate::theme::active_palette().semantic_ok,
                                             None,
                                         )
                                     }
@@ -320,17 +320,17 @@ fn render_vital_overview_subtab(
                                             "Rust Kernel 未就绪 · {}",
                                             truncate_chars(err, 22)
                                         ),
-                                        palette::SOFT_RED,
+                                        crate::theme::active_palette().semantic_err,
                                         Some(err),
                                     )
                                 } else if k.built == Some(false) {
                                     (
                                         format!("Rust Kernel 未完成建库 ({rows_txt})"),
-                                        palette::AMBER,
+                                        crate::theme::active_palette().semantic_warn,
                                         None,
                                     )
                                 } else {
-                                    ("Rust Kernel 未就绪".to_string(), palette::AMBER, None)
+                                    ("Rust Kernel 未就绪".to_string(), crate::theme::active_palette().semantic_warn, None)
                                 }
                             }
                             None => ("Rust Kernel 无读数".to_string(), tp.text_muted, None),
@@ -351,9 +351,9 @@ fn render_vital_overview_subtab(
 
         // 卡 2：宿主控制接入率 + LLM 引擎状态
         let host_ring_col = if host_connected > 0 {
-            palette::NEON_CYAN
+            crate::theme::active_palette().semantic_ok
         } else if host_installed > 0 {
-            palette::AMBER
+            crate::theme::active_palette().semantic_warn
         } else {
             tp.text_muted
         };
@@ -375,17 +375,14 @@ fn render_vital_overview_subtab(
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(
-                        RichText::new("多宿主控制接入")
-                            .size(13.0)
-                            .strong()
-                            .color(tp.text_primary),
+                        crate::ui_kit::bold_text("多宿主控制接入", 12.5, tp.text_primary),
                     );
                     ui.horizontal_wrapped(|ui| {
                         render_chip_badge(
                             ui,
                             &format!("在线 {host_connected}"),
                             if host_connected > 0 {
-                                palette::NEON_CYAN
+                                crate::theme::active_palette().semantic_ok
                             } else {
                                 tp.text_muted
                             },
@@ -393,7 +390,7 @@ fn render_vital_overview_subtab(
                         render_chip_badge(
                             ui,
                             &format!("已装 {host_installed}/{host_total}"),
-                            palette::AMBER,
+                            crate::theme::active_palette().semantic_warn,
                         );
                     });
                     let llm_model = health
@@ -403,11 +400,11 @@ fn render_vital_overview_subtab(
                     let llm_ok = health.and_then(|h| h.llm_usable).unwrap_or(false);
                     ui.label(
                         RichText::new(format!("LLM: {llm_model}"))
-                            .size(11.5)
+                            .size(11.0)
                             .color(if llm_ok {
                                 tp.accent_secondary
                             } else {
-                                palette::AMBER
+                                crate::theme::active_palette().semantic_warn
                             }),
                     );
                     let key_src = health
@@ -419,7 +416,7 @@ fn render_vital_overview_subtab(
                             health.and_then(|h| h.protocol.as_deref()).unwrap_or("—"),
                             key_src
                         ))
-                        .size(10.5)
+                        .size(11.0)
                         .color(tp.text_muted),
                     );
                 });
@@ -446,15 +443,12 @@ fn render_vital_overview_subtab(
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Core 实时延迟波形")
-                                .size(12.5)
-                                .strong()
-                                .color(tp.text_primary),
+                            crate::ui_kit::bold_text("Core 实时延迟波形", 12.5, tp.text_primary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{} 采样", latency_history.len()))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_muted),
                             );
                         });
@@ -481,13 +475,13 @@ fn render_vital_overview_subtab(
     // 若存在 LLM 异常则以柔和琥珀玻璃提示
     if let Some(err) = health.and_then(|h| h.llm_last_error.as_deref()) {
         ui.add_space(8.0);
-        themed_glass_card(ui, Some(palette::AMBER), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Warn, 14.0, palette::AMBER, elapsed);
+                render_inline_icon(ui, IconKind::Warn, 14.0, crate::theme::active_palette().semantic_warn, elapsed);
                 ui.label(
                     RichText::new(format!("LLM 最近一次异常: {err}"))
-                        .size(12.0)
-                        .color(palette::AMBER),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_warn),
                 );
             });
         });
@@ -564,7 +558,7 @@ fn render_vital_overview_subtab(
         ui,
         IconKind::FederationMesh,
         "五大平台宿主控制矩阵",
-        palette::NEON_CYAN,
+        crate::theme::active_palette().semantic_ok,
         elapsed,
     );
     ui.add_space(6.0);
@@ -645,11 +639,11 @@ fn render_vital_overview_subtab(
 
     let six_layers: [(&str, &str, IconKind, Color32); 6] = [
         ("echo", "Ⅰ ECHO · 记忆索引", IconKind::SearchEcho, tp.accent_secondary),
-        ("vital", "Ⅱ VITAL · 体征水位", IconKind::VitalPulse, palette::NEON_CYAN),
+        ("vital", "Ⅱ VITAL · 体征水位", IconKind::VitalPulse, crate::theme::active_palette().semantic_ok),
         ("capability", "Ⅲ 能力 · 插件与模型", IconKind::PluginCube, tp.accent_primary),
-        ("archive", "Ⅳ 档案 · 《墨》与归档", IconKind::InkLedger, palette::AURORA_TEAL),
-        ("ops", "Ⅴ 运维 · 双核与加速", IconKind::DualCoreShield, palette::AMBER),
-        ("events", "Ⅵ 事件 · 联邦星网", IconKind::FederationMesh, palette::ROSE_GOLD),
+        ("archive", "Ⅳ 档案 · 《墨》与归档", IconKind::InkLedger, crate::theme::active_palette().accent_highlight),
+        ("ops", "Ⅴ 运维 · 双核与加速", IconKind::DualCoreShield, crate::theme::active_palette().semantic_warn),
+        ("events", "Ⅵ 事件 · 联邦星网", IconKind::FederationMesh, crate::theme::active_palette().seal_red),
     ];
 
     for chunk in six_layers.chunks(3) {
@@ -683,13 +677,13 @@ fn render_vital_huanqi_subtab(
     let tp = active_palette();
 
     // 顶部控制条：试跑探测 + 执行自愈 + 刷新诊断
-    themed_glass_card(ui, Some(palette::AMBER), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_warn), |ui| {
         ui.horizontal_wrapped(|ui| {
             render_section_title(
                 ui,
                 IconKind::RefreshSync,
                 "换气自主巡视与上下文自愈实控",
-                palette::AMBER,
+                crate::theme::active_palette().semantic_warn,
                 elapsed,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -716,7 +710,7 @@ fn render_vital_huanqi_subtab(
                     } else {
                         "执行换气自愈"
                     },
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     false,
                     elapsed,
                 )
@@ -735,7 +729,7 @@ fn render_vital_huanqi_subtab(
                     } else {
                         "试跑换气探测 (dry_run=true)"
                     },
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     !state.huanqi_busy,
                     elapsed,
                 )
@@ -754,7 +748,7 @@ fn render_vital_huanqi_subtab(
             RichText::new(
                 "换气面板监控活跃会话距红线距离（退化分与连续无产出），诊断台按绕圈/重复/空转/重影挑出候选段；建议先试跑 dry_run=true 再按需执行自愈。",
             )
-            .size(11.5)
+            .size(11.0)
             .color(tp.text_secondary),
         );
 
@@ -762,9 +756,9 @@ fn render_vital_huanqi_subtab(
         if let Some(auto_r) = &state.huanqi_last_auto {
             ui.add_space(8.0);
             let col = if auto_r.ok {
-                palette::NEON_CYAN
+                crate::theme::active_palette().semantic_ok
             } else {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             };
             Frame::NONE
                 .fill(palette::mix_color(tp.bg_input, col, 0.12, 224))
@@ -803,7 +797,7 @@ fn render_vital_huanqi_subtab(
                             .or(auto_r.no_action.as_deref())
                             .or(auto_r.error.as_deref())
                         {
-                            ui.label(RichText::new(msg).size(11.5).color(tp.text_primary));
+                            ui.label(RichText::new(msg).size(11.0).color(tp.text_primary));
                         }
                     });
                 });
@@ -814,7 +808,7 @@ fn render_vital_huanqi_subtab(
             let col = if iv.ok {
                 tp.accent_secondary
             } else {
-                palette::AMBER
+                crate::theme::active_palette().semantic_warn
             };
             Frame::NONE
                 .fill(palette::mix_color(tp.bg_input, col, 0.10, 220))
@@ -834,7 +828,7 @@ fn render_vital_huanqi_subtab(
                             tp.text_primary,
                         );
                         if let Some(msg) = iv.reason.as_deref().or(iv.error.as_deref()) {
-                            ui.label(RichText::new(msg).size(11.5).color(tp.text_secondary));
+                            ui.label(RichText::new(msg).size(11.0).color(tp.text_secondary));
                         }
                     });
                 });
@@ -843,13 +837,13 @@ fn render_vital_huanqi_subtab(
 
     if let Some(err) = state.huanqi_error.as_deref() {
         ui.add_space(8.0);
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("换气接口异常: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -944,9 +938,9 @@ fn render_vital_huanqi_subtab(
                     },
                     &krss,
                     if vt.kernel_ready {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
-                        palette::AMBER
+                        crate::theme::active_palette().semantic_warn
                     },
                 );
 
@@ -976,7 +970,7 @@ fn render_vital_huanqi_subtab(
                     &mut cols[3],
                     "上下文折叠与待答",
                     &ctx_txt,
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                 );
             });
         }
@@ -989,12 +983,12 @@ fn render_vital_huanqi_subtab(
 
     ui.columns(2, |cols| {
         // 左栏：HuanqiPanel + Cleanup
-        themed_glass_card(&mut cols[0], Some(palette::AMBER), |ui| {
+        themed_glass_card(&mut cols[0], Some(crate::theme::active_palette().semantic_warn), |ui| {
             render_section_title(
                 ui,
                 IconKind::VitalPulse,
                 "退化风险预警与历史换气事件 (/api/huanqi/panel)",
-                palette::AMBER,
+                crate::theme::active_palette().semantic_warn,
                 elapsed,
             );
             ui.add_space(8.0);
@@ -1010,7 +1004,7 @@ fn render_vital_huanqi_subtab(
                     render_chip_badge(
                         ui,
                         &format!("已清理段 {}", hp.purged_count),
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                     );
                     if let Some(th) = &hp.thresholds {
                         let th_txt = format!(
@@ -1019,7 +1013,7 @@ fn render_vital_huanqi_subtab(
                             th.warn.unwrap_or(0.0),
                             th.intervene.unwrap_or(0.0)
                         );
-                        render_chip_badge(ui, &th_txt, palette::AMBER);
+                        render_chip_badge(ui, &th_txt, crate::theme::active_palette().semantic_warn);
                     }
                 });
 
@@ -1037,7 +1031,7 @@ fn render_vital_huanqi_subtab(
                 if hp.sessions.is_empty() {
                     ui.label(
                         RichText::new("当前时间窗内无退化告警会话，所有活跃上下文保持洁净。")
-                            .size(11.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                     );
                 } else {
@@ -1053,11 +1047,7 @@ fn render_vital_huanqi_subtab(
                                 ui.horizontal_wrapped(|ui| {
                                     render_chip_badge(ui, lvl, col);
                                     ui.label(
-                                        RichText::new(truncate_chars(&s.session_id, 24))
-                                            .monospace()
-                                            .strong()
-                                            .size(11.5)
-                                            .color(tp.text_primary),
+                                        crate::ui_kit::mono_meta(truncate_chars(&s.session_id, 24), 11.0, tp.text_primary),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if action_pill_button(
@@ -1088,7 +1078,7 @@ fn render_vital_huanqi_subtab(
                                         "退化中位分 {med} · 长回合 {}/{} · 最近活跃 {age}",
                                         s.long_turns, s.total_turns
                                     ))
-                                    .size(10.5)
+                                    .size(11.0)
                                     .color(tp.text_secondary),
                                 );
                             });
@@ -1100,24 +1090,21 @@ fn render_vital_huanqi_subtab(
                 if let Some(rr) = &hp.recent_runs {
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(format!(
+                        crate::ui_kit::bold_text(format!(
                             "近期自主巡视记录 ({} 条 · 间隔 {}m)",
                             rr.runs.len(),
                             rr.interval_minutes.unwrap_or(0)
-                        ))
-                        .size(11.0)
-                        .strong()
-                        .color(tp.text_muted),
+                        ), 11.0, tp.text_muted),
                     );
                     if let Some(why) = rr.why.as_deref().filter(|s| !s.is_empty()) {
-                        ui.label(RichText::new(why).size(10.5).color(tp.text_secondary));
+                        ui.label(RichText::new(why).size(11.0).color(tp.text_secondary));
                     }
                     for run in rr.runs.iter().take(5) {
                         let summary = format_value_brief(run, 110);
                         ui.label(
                             RichText::new(format!("· {summary}"))
                                 .monospace()
-                                .size(10.5)
+                                .size(11.0)
                                 .color(tp.text_secondary),
                         );
                     }
@@ -1127,7 +1114,7 @@ fn render_vital_huanqi_subtab(
                     ui,
                     IconKind::VitalPulse,
                     "点击上方「刷新诊断」或「试跑换气探测」拉取活跃会话退化风险与换气面板。",
-                    palette::AMBER,
+                    crate::theme::active_palette().semantic_warn,
                     elapsed,
                 );
             }
@@ -1135,22 +1122,19 @@ fn render_vital_huanqi_subtab(
             if let Some(cl) = &state.cleanup {
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new(format!(
+                    crate::ui_kit::bold_text(format!(
                         "定点清理回执历史 ({} 条)",
                         cl.count.unwrap_or(cl.history.len())
-                    ))
-                    .size(11.0)
-                    .strong()
-                    .color(palette::AURORA_TEAL),
+                    ), 11.0, crate::theme::active_palette().accent_highlight),
                 );
                 if let Some(note) = cl.note.as_deref().or(cl.why.as_deref()) {
-                    ui.label(RichText::new(note).size(10.5).color(tp.text_muted));
+                    ui.label(RichText::new(note).size(11.0).color(tp.text_muted));
                 }
                 for h in cl.history.iter().take(4) {
                     ui.label(
                         RichText::new(format!("· {}", format_value_brief(h, 110)))
                             .monospace()
-                            .size(10.5)
+                            .size(11.0)
                             .color(tp.text_secondary),
                     );
                 }
@@ -1169,7 +1153,7 @@ fn render_vital_huanqi_subtab(
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("会话过滤:").size(11.5).color(tp.text_muted));
+                ui.label(RichText::new("会话过滤:").size(11.0).color(tp.text_muted));
                 let w = (ui.available_width() - 102.0).max(120.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.diagnose_session_filter)
@@ -1204,9 +1188,9 @@ fn render_vital_huanqi_subtab(
                         ui,
                         &format!("可疑段 {}", diag.total),
                         if diag.total > 0 {
-                            palette::AMBER
+                            crate::theme::active_palette().semantic_warn
                         } else {
-                            palette::NEON_CYAN
+                            crate::theme::active_palette().semantic_ok
                         },
                     );
                     if let Some(ms) = diag.took_ms {
@@ -1232,7 +1216,7 @@ fn render_vital_huanqi_subtab(
                         ui,
                         IconKind::Check,
                         "当前会话未检出绕圈、重复、空转或重影污染段，上下文健康。",
-                        palette::NEON_CYAN,
+                        crate::theme::active_palette().semantic_ok,
                         elapsed,
                     );
                 } else {
@@ -1262,21 +1246,21 @@ fn render_vital_huanqi_subtab(
                                         );
                                     }
                                     if it.alive == Some(true) {
-                                        render_chip_badge(ui, "仍在活窗", palette::SOFT_RED);
+                                        render_chip_badge(ui, "仍在活窗", crate::theme::active_palette().semantic_err);
                                     }
                                 });
                                 if let Some(why) = it.why.as_deref().filter(|s| !s.is_empty()) {
                                     ui.add_space(3.0);
                                     ui.label(
-                                        RichText::new(why).size(11.5).color(tp.text_primary),
+                                        RichText::new(why).size(11.0).color(tp.text_primary),
                                     );
                                 }
                                 if !it.door.is_empty() {
                                     ui.label(
                                         RichText::new(format!("门牌: {}", it.door.join(" , ")))
                                             .monospace()
-                                            .size(10.5)
-                                            .color(palette::NEON_CYAN),
+                                            .size(11.0)
+                                            .color(crate::theme::active_palette().semantic_ok),
                                     );
                                 }
                                 if let Some(sample) =
@@ -1284,7 +1268,7 @@ fn render_vital_huanqi_subtab(
                                 {
                                     ui.label(
                                         RichText::new(truncate_chars(sample, 130))
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(tp.text_secondary),
                                     );
                                 }
@@ -1321,13 +1305,13 @@ fn render_vital_autonomy_subtab(
 ) {
     let tp = active_palette();
 
-    themed_glass_card(ui, Some(palette::NEON_CYAN), |ui| {
+    themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
         ui.horizontal_wrapped(|ui| {
             render_section_title(
                 ui,
                 IconKind::Sparkles,
                 "自主运行状态机 (/api/autonomy)",
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 elapsed,
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1335,7 +1319,7 @@ fn render_vital_autonomy_subtab(
                     ui,
                     Some(IconKind::RefreshSync),
                     "刷新自主与器官",
-                    palette::NEON_CYAN,
+                    crate::theme::active_palette().semantic_ok,
                     true,
                     elapsed,
                 )
@@ -1352,8 +1336,8 @@ fn render_vital_autonomy_subtab(
         if let Some(err) = state.autonomy_error.as_deref() {
             ui.label(
                 RichText::new(format!("自主/器官接口异常: {err}"))
-                    .size(11.5)
-                    .color(palette::SOFT_RED),
+                    .size(11.0)
+                    .color(crate::theme::active_palette().semantic_err),
             );
             ui.add_space(6.0);
         }
@@ -1361,9 +1345,9 @@ fn render_vital_autonomy_subtab(
         if let Some(au) = &state.autonomy {
             let phase = au.phase.as_deref().unwrap_or("unknown");
             let phase_col = match phase {
-                "ready" | "active" | "running" => palette::NEON_CYAN,
+                "ready" | "active" | "running" => crate::theme::active_palette().semantic_ok,
                 "idle" | "cooldown" | "waiting" => tp.accent_secondary,
-                "blocked" | "disabled" | "off" => palette::AMBER,
+                "blocked" | "disabled" | "off" => crate::theme::active_palette().semantic_warn,
                 _ => tp.accent_primary,
             };
 
@@ -1383,7 +1367,7 @@ fn render_vital_autonomy_subtab(
                         "暂未锁定主导"
                     },
                     if au.resolved {
-                        palette::NEON_CYAN
+                        crate::theme::active_palette().semantic_ok
                     } else {
                         tp.text_muted
                     },
@@ -1395,7 +1379,7 @@ fn render_vital_autonomy_subtab(
                     render_chip_badge(ui, &format!("来源 {src}"), tp.accent_primary);
                 }
                 if let Some(ts) = au.target_session.as_deref() {
-                    render_chip_badge(ui, &format!("目标会话 {ts}"), palette::AURORA_TEAL);
+                    render_chip_badge(ui, &format!("目标会话 {ts}"), crate::theme::active_palette().accent_highlight);
                 }
             });
 
@@ -1431,7 +1415,7 @@ fn render_vital_autonomy_subtab(
                     &mut cols[3],
                     "最近判定/动作",
                     &truncate_chars(&recent_action, 26),
-                    palette::AURORA_TEAL,
+                    crate::theme::active_palette().accent_highlight,
                 );
             });
 
@@ -1439,7 +1423,7 @@ fn render_vital_autonomy_subtab(
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!("判定说明: {reason}"))
-                        .size(11.5)
+                        .size(11.0)
                         .color(tp.text_secondary),
                 );
             }
@@ -1448,7 +1432,7 @@ fn render_vital_autonomy_subtab(
                 ui.label(
                     RichText::new(format!("Verdict 详情: {}", format_value_brief(v, 180)))
                         .monospace()
-                        .size(10.5)
+                        .size(11.0)
                         .color(tp.text_muted),
                 );
             }
@@ -1457,7 +1441,7 @@ fn render_vital_autonomy_subtab(
                 ui.label(
                     RichText::new(format!("解析告警: {err}"))
                         .size(11.0)
-                        .color(palette::AMBER),
+                        .color(crate::theme::active_palette().semantic_warn),
                 );
             }
         } else {
@@ -1465,7 +1449,7 @@ fn render_vital_autonomy_subtab(
                 ui,
                 IconKind::Sparkles,
                 "点击右上角「刷新自主与器官」拉取 /api/autonomy 自主决策状态与日预算。",
-                palette::NEON_CYAN,
+                crate::theme::active_palette().semantic_ok,
                 elapsed,
             );
         }
@@ -1506,10 +1490,7 @@ fn render_vital_autonomy_subtab(
                                     ui.allocate_exact_size(vec2(3.0, 22.0), Sense::hover());
                                 ui.painter().rect_filled(bar_r, CornerRadius::same(2), col);
                                 ui.label(
-                                    RichText::new(&card.name)
-                                        .size(13.5)
-                                        .strong()
-                                        .color(tp.text_primary),
+                                    crate::ui_kit::bold_text(&card.name, 14.0, tp.text_primary),
                                 );
                                 if let Some(k) = card.key.as_deref() {
                                     render_chip_badge(ui, k, tp.text_secondary);
@@ -1526,10 +1507,7 @@ fn render_vital_autonomy_subtab(
                             });
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new(card.display_value())
-                                    .size(20.0)
-                                    .strong()
-                                    .color(col),
+                                crate::ui_kit::bold_text(card.display_value(), 20.0, col),
                             );
                             if let Some(note) =
                                 card.note.as_deref().filter(|s| !s.trim().is_empty())
@@ -1545,8 +1523,8 @@ fn render_vital_autonomy_subtab(
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(format!("异常: {err}"))
-                                        .size(10.5)
-                                        .color(palette::SOFT_RED),
+                                        .size(11.0)
+                                        .color(crate::theme::active_palette().semantic_err),
                                 );
                             }
                         });
@@ -1587,21 +1565,15 @@ fn render_watermark_ruler_slot(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).size(11.5).color(tp.text_muted));
+                ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(v) = pct {
                         ui.label(
-                            RichText::new(format!("{v:.1}%"))
-                                .size(16.5)
-                                .strong()
-                                .color(watermark_color(v)),
+                            crate::ui_kit::bold_text(format!("{v:.1}%"), 16.0, watermark_color(v)),
                         );
                     } else {
                         ui.label(
-                            RichText::new("无读数")
-                                .size(13.0)
-                                .strong()
-                                .color(tp.text_muted),
+                            crate::ui_kit::bold_text("无读数", 12.5, tp.text_muted),
                         );
                     }
                 });
@@ -1611,14 +1583,14 @@ fn render_watermark_ruler_slot(
             ui.add_space(4.0);
             ui.label(
                 RichText::new("刻度: 0% · 70% 警戒 · 85% 自愈红线")
-                    .size(9.5)
+                    .size(11.0)
                     .color(tp.text_muted),
             );
             if let Some(s) = sub.filter(|x| !x.trim().is_empty()) {
-                ui.label(RichText::new(s).size(10.5).color(tp.text_secondary));
+                ui.label(RichText::new(s).size(11.0).color(tp.text_secondary));
             }
             if let Some(w) = why.filter(|x| !x.trim().is_empty()) {
-                ui.label(RichText::new(w).size(10.0).color(tp.text_muted));
+                ui.label(RichText::new(w).size(11.0).color(tp.text_muted));
             }
         });
 }
@@ -1683,19 +1655,19 @@ fn paint_aurora_watermark_ruler(
                     (0.0, palette::mix_color(tp.accent_secondary, fc, 0.35, 235)),
                     (0.40, palette::mix_color(tp.accent_secondary, fc, 0.65, 240)),
                     (0.70, fc),
-                    (0.85, palette::mix_color(fc, palette::ROSE_GOLD, 0.35, 245)),
-                    (1.0, palette::mix_color(fc, palette::SOFT_RED, 0.45, 250)),
+                    (0.85, palette::mix_color(fc, crate::theme::active_palette().seal_red, 0.35, 245)),
+                    (1.0, palette::mix_color(fc, crate::theme::active_palette().semantic_err, 0.45, 250)),
                 ]
             } else {
                 [
-                    (0.0, palette::NEON_CYAN),
+                    (0.0, crate::theme::active_palette().semantic_ok),
                     (0.55, tp.accent_secondary),
-                    (0.70, palette::AMBER),
+                    (0.70, crate::theme::active_palette().semantic_warn),
                     (
                         0.85,
-                        palette::mix_color(palette::AMBER, palette::SOFT_RED, 0.65, 250),
+                        palette::mix_color(crate::theme::active_palette().semantic_warn, crate::theme::active_palette().semantic_err, 0.65, 250),
                     ),
-                    (1.0, palette::SOFT_RED),
+                    (1.0, crate::theme::active_palette().semantic_err),
                 ]
             };
 
@@ -1706,7 +1678,7 @@ fn paint_aurora_watermark_ruler(
                 let u = i as f32 / segs as f32;
                 let global_t = u * frac;
                 let col = sample_gradient_stops(&stops, global_t);
-                let top_c = palette::mix_color(col, palette::STARLIGHT, 0.16, 245);
+                let top_c = palette::mix_color(col, crate::theme::active_palette().specular_rim, 0.16, 245);
                 let bot_c = palette::mix_color(col, tp.bg_void, 0.18, 240);
                 let x = fill_rect.left() + u * fill_rect.width();
                 mesh.vertices.push(Vertex {
@@ -1733,7 +1705,7 @@ fn paint_aurora_watermark_ruler(
                         pos2(fill_rect.left() + 2.0, fill_rect.top() + 0.8),
                         pos2(fill_rect.right() - 2.0, fill_rect.top() + 0.8),
                     ],
-                    Stroke::new(0.9_f32, palette::with_alpha(palette::STARLIGHT, 95)),
+                    Stroke::new(0.9_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 95)),
                 );
             }
 
@@ -1748,7 +1720,7 @@ fn paint_aurora_watermark_ruler(
                 palette::with_alpha(tip_col, (56.0 * pulse) as u8),
             );
             p.circle_filled(bead, 4.8, palette::with_alpha(tip_col, 195));
-            p.circle_filled(bead, 2.5, palette::STARLIGHT);
+            p.circle_filled(bead, 2.5, crate::theme::active_palette().specular_rim);
         }
     }
 
@@ -1761,7 +1733,7 @@ fn paint_aurora_watermark_ruler(
         pos2(x70, r.bottom() + 3.0),
         2.4,
         2.0,
-        Stroke::new(1.2_f32, palette::with_alpha(palette::AMBER, 215)),
+        Stroke::new(1.2_f32, palette::with_alpha(crate::theme::active_palette().semantic_warn, 215)),
     );
     paint_dashed_line(
         p,
@@ -1769,22 +1741,22 @@ fn paint_aurora_watermark_ruler(
         pos2(x85, r.bottom() + 3.0),
         2.4,
         2.0,
-        Stroke::new(1.2_f32, palette::with_alpha(palette::SOFT_RED, 225)),
+        Stroke::new(1.2_f32, palette::with_alpha(crate::theme::active_palette().semantic_err, 225)),
     );
     if show_threshold_labels {
         p.text(
             pos2(x70, alloc_r.top() + 5.0),
             Align2::CENTER_CENTER,
             "70%",
-            FontId::proportional(9.0),
-            palette::with_alpha(palette::AMBER, 205),
+            FontId::proportional(11.0),
+            palette::with_alpha(crate::theme::active_palette().semantic_warn, 205),
         );
         p.text(
             pos2(x85, alloc_r.top() + 5.0),
             Align2::CENTER_CENTER,
             "85%",
-            FontId::proportional(9.0),
-            palette::with_alpha(palette::SOFT_RED, 215),
+            FontId::proportional(11.0),
+            palette::with_alpha(crate::theme::active_palette().semantic_err, 215),
         );
     }
 }
@@ -1799,14 +1771,14 @@ fn sample_gradient_stops(stops: &[(f32, Color32)], t: f32) -> Color32 {
             return palette::mix_color(c0, c1, local, 255);
         }
     }
-    stops.last().map(|s| s.1).unwrap_or(palette::NEON_CYAN)
+    stops.last().map(|s| s.1).unwrap_or(crate::theme::active_palette().semantic_ok)
 }
 
 fn huanqi_level_color(lvl: &str) -> Color32 {
     match lvl.to_ascii_lowercase().as_str() {
-        "intervene" | "emergency" | "bad" | "error" | "critical" => palette::SOFT_RED,
-        "warn" | "watch" | "hot" => palette::AMBER,
-        "ok" | "clean" | "healthy" => palette::NEON_CYAN,
+        "intervene" | "emergency" | "bad" | "error" | "critical" => crate::theme::active_palette().semantic_err,
+        "warn" | "watch" | "hot" => crate::theme::active_palette().semantic_warn,
+        "ok" | "clean" | "healthy" => crate::theme::active_palette().semantic_ok,
         _ => active_palette().accent_secondary,
     }
 }
@@ -1824,19 +1796,19 @@ fn diagnose_kind_label(kind: &str) -> &'static str {
 fn diagnose_kind_color(kind: &str) -> Color32 {
     let tp = active_palette();
     match kind {
-        "spin" => palette::SOFT_RED,
-        "repeat" => palette::AMBER,
+        "spin" => crate::theme::active_palette().semantic_err,
+        "repeat" => crate::theme::active_palette().semantic_warn,
         "empty" => tp.accent_primary,
         "dup" => tp.accent_secondary,
-        _ => palette::AURORA_TEAL,
+        _ => crate::theme::active_palette().accent_highlight,
     }
 }
 
 fn organ_level_color(lvl: &str) -> Color32 {
     match lvl.to_ascii_lowercase().as_str() {
-        "ok" | "healthy" => palette::NEON_CYAN,
-        "warn" | "watch" => palette::AMBER,
-        "bad" | "error" | "emergency" => palette::SOFT_RED,
+        "ok" | "healthy" => crate::theme::active_palette().semantic_ok,
+        "warn" | "watch" => crate::theme::active_palette().semantic_warn,
+        "bad" | "error" | "emergency" => crate::theme::active_palette().semantic_err,
         _ => active_palette().accent_secondary,
     }
 }
@@ -1878,7 +1850,7 @@ fn compute_vital_health(
     status: Option<&StatusResponse>,
 ) -> (f32, String, Color32) {
     if !online {
-        return (0.0, "离线".to_string(), palette::SOFT_RED);
+        return (0.0, "离线".to_string(), crate::theme::active_palette().semantic_err);
     }
     let mut score = 0.55_f32;
     if let Some(k) = health.and_then(|h| h.kernel.as_ref()) {
@@ -1911,11 +1883,11 @@ fn compute_vital_health(
     }
     let clamped = score.clamp(0.15, 1.0);
     let col = if clamped >= 0.80 {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     } else if clamped >= 0.55 {
-        palette::AMBER
+        crate::theme::active_palette().semantic_warn
     } else {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     };
     (clamped, format!("{}%", (clamped * 100.0).round() as u32), col)
 }
@@ -1933,27 +1905,24 @@ fn render_watermark_slot(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(11.5).color(tp.text_muted));
+            ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(v) = pct {
                     let col = fixed_color.unwrap_or_else(|| watermark_color(v));
-                    ui.label(RichText::new(format!("{v:.1}%")).size(18.0).strong().color(col));
+                    ui.label(crate::ui_kit::bold_text(format!("{v:.1}%"), 20.0, col));
                 } else {
                     ui.label(
-                        RichText::new("无读数")
-                            .size(14.0)
-                            .strong()
-                            .color(tp.text_muted),
+                        crate::ui_kit::bold_text("无读数", 14.0, tp.text_muted),
                     );
                 }
             });
         });
         paint_aurora_watermark_ruler(ui, pct, fixed_color, elapsed, true);
         if let Some(s) = sub.filter(|x| !x.trim().is_empty()) {
-            ui.label(RichText::new(s).size(10.5).color(tp.text_secondary));
+            ui.label(RichText::new(s).size(11.0).color(tp.text_secondary));
         }
         if let Some(w) = why.filter(|x| !x.trim().is_empty()) {
-            ui.label(RichText::new(w).size(10.5).color(tp.text_muted));
+            ui.label(RichText::new(w).size(11.0).color(tp.text_muted));
         }
     });
 }
@@ -1970,9 +1939,9 @@ fn render_host_matrix_card(
         (tp.text_muted, "待同步", false, IconKind::RefreshSync)
     } else {
         match state {
-            HostLinkState::Connected => (palette::NEON_CYAN, "控制通道在线", true, IconKind::Check),
+            HostLinkState::Connected => (crate::theme::active_palette().semantic_ok, "控制通道在线", true, IconKind::Check),
             HostLinkState::InstalledOnly => {
-                (palette::AMBER, "本机已安装·未接入", false, IconKind::Warn)
+                (crate::theme::active_palette().semantic_warn, "本机已安装·未接入", false, IconKind::Warn)
             }
             HostLinkState::NotInstalled => (tp.text_muted, "未检测到", false, IconKind::Layers),
         }
@@ -1985,17 +1954,14 @@ fn render_host_matrix_card(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(
-                    RichText::new(&host.name)
-                        .size(13.5)
-                        .strong()
-                        .color(tp.text_primary),
+                    crate::ui_kit::bold_text(&host.name, 14.0, tp.text_primary),
                 );
                 let sub = host
                     .vendor
                     .as_deref()
                     .map(|v| format!("{} · {}", host.id, v))
                     .unwrap_or_else(|| host.id.clone());
-                ui.label(RichText::new(sub).size(10.5).color(tp.text_muted));
+                ui.label(RichText::new(sub).size(11.0).color(tp.text_muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 status_beacon(ui, state_text, accent, pulsing, elapsed);
@@ -2013,7 +1979,7 @@ fn render_host_matrix_card(
                 ui,
                 &ws_txt,
                 if host.connected {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 } else {
                     tp.text_muted
                 },
@@ -2026,7 +1992,7 @@ fn render_host_matrix_card(
                     "本地未检出"
                 },
                 if host.installed {
-                    palette::AMBER
+                    crate::theme::active_palette().semantic_warn
                 } else {
                     tp.text_muted
                 },
@@ -2041,7 +2007,7 @@ fn render_host_matrix_card(
         };
         ui.label(
             RichText::new(truncate_chars(&path_txt, 58))
-                .size(10.5)
+                .size(11.0)
                 .color(tp.text_secondary),
         );
     });
@@ -2061,9 +2027,9 @@ fn render_soul_layer_card(
         (tp.text_muted, "离线", false)
     } else {
         match layer.and_then(|l| l.level.as_deref()) {
-            Some("error") => (palette::SOFT_RED, "异常", false),
-            Some("warn") => (palette::AMBER, "告警", false),
-            Some("ok") => (palette::NEON_CYAN, "健康", true),
+            Some("error") => (crate::theme::active_palette().semantic_err, "异常", false),
+            Some("warn") => (crate::theme::active_palette().semantic_warn, "告警", false),
+            Some("ok") => (crate::theme::active_palette().semantic_ok, "健康", true),
             _ => (base_col, "待同步", false),
         }
     };
@@ -2073,10 +2039,7 @@ fn render_soul_layer_card(
         ui.horizontal(|ui| {
             render_inline_icon(ui, icon, 15.0, base_col, elapsed);
             ui.label(
-                RichText::new(label)
-                    .size(13.0)
-                    .strong()
-                    .color(tp.text_primary),
+                crate::ui_kit::bold_text(label, 12.5, tp.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 status_beacon(ui, status_txt, status_col, pulsing, elapsed);
@@ -2092,25 +2055,22 @@ fn render_soul_layer_card(
                         l.title.as_deref().unwrap_or("实时读数"),
                         ms
                     ))
-                    .size(10.5)
+                    .size(11.0)
                     .color(tp.text_muted),
                 );
             }
             ui.add_space(4.0);
             if l.items.is_empty() {
-                ui.label(RichText::new("无读数").size(12.0).color(tp.text_muted));
+                ui.label(RichText::new("无读数").size(12.5).color(tp.text_muted));
             } else {
                 for it in l.items.iter().take(4) {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&it.label).size(11.5).color(tp.text_secondary));
+                        ui.label(RichText::new(&it.label).size(11.0).color(tp.text_secondary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let val = it.display_value();
                             ui.label(
-                                RichText::new(val)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(if it.na {
-                                        palette::AMBER
+                                crate::ui_kit::bold_text(val, 11.0, if it.na {
+                                        crate::theme::active_palette().semantic_warn
                                     } else {
                                         tp.text_primary
                                     }),
@@ -2123,7 +2083,7 @@ fn render_soul_layer_card(
             ui.add_space(10.0);
             ui.label(
                 RichText::new("无读数 · 等待 /api/status 遥测")
-                    .size(11.5)
+                    .size(11.0)
                     .color(tp.text_muted),
             );
         }
@@ -2132,11 +2092,11 @@ fn render_soul_layer_card(
 
 fn watermark_color(pct: f64) -> Color32 {
     if pct >= 85.0 {
-        palette::SOFT_RED
+        crate::theme::active_palette().semantic_err
     } else if pct >= 70.0 {
-        palette::AMBER
+        crate::theme::active_palette().semantic_warn
     } else {
-        palette::NEON_CYAN
+        crate::theme::active_palette().semantic_ok
     }
 }
 
@@ -2175,6 +2135,7 @@ mod vital_p1_tests {
         // 无头渲染所有三种 kernel 状态（building / built:false+error / ready+built:true）
         let api = ApiHub::new("http://127.0.0.1:7310".to_string(), None).unwrap();
         let ctx = egui::Context::default();
+        crate::theme::apply_theme_for(&ctx, crate::theme::active_theme());
         for (built, building, err) in [
             (Some(false), Some(true), None),
             (Some(false), Some(false), Some("FTS rebuild pending".to_string())),

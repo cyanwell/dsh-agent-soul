@@ -11,7 +11,7 @@
 <style>
   .set-shell {
     display: grid;
-    grid-template-columns: 224px minmax(0, 1fr);
+    grid-template-columns: 242px minmax(0, 1fr);
     gap: 18px;
     align-items: start;
     padding-bottom: 92px;
@@ -39,6 +39,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 8px 11px;
     border-radius: 9px;
     color: var(--text-secondary, #b2bfd6);
@@ -46,6 +47,15 @@
     font-size: 12.5px;
     border: 1px solid transparent;
     transition: all .15s ease;
+  }
+  .set-nav a > span:first-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .set-nav a > span:last-child {
+    flex: none;
   }
   .set-nav a:hover, .set-nav a.active {
     color: var(--text-primary, #ffffff);
@@ -124,7 +134,7 @@
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-muted, #8693ad);
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
   }
@@ -132,7 +142,7 @@
     display: inline-block;
     padding: 1px 6px;
     border-radius: 999px;
-    font-size: 10px;
+    font-size: 11px;
     background: rgba(94, 234, 212, 0.15);
     color: var(--status-ok, #5eead4);
     border: 1px solid rgba(94, 234, 212, 0.34);
@@ -326,9 +336,85 @@
     color: var(--text-primary, #eef3ff);
   }
 
+  /* 浅色极性全量适配 */
+  [data-color-scheme="light"] .prov-card,
+  [data-theme="paper"] .prov-card,
+  [data-theme="light"] .prov-card,
+  [data-color-scheme="light"] .harness-card,
+  [data-theme="paper"] .harness-card,
+  [data-theme="light"] .harness-card {
+    background: var(--bg-surface-strong, rgba(255, 253, 248, 0.94));
+    border-color: var(--border-subtle);
+  }
+  [data-color-scheme="light"] .mcp-box,
+  [data-theme="paper"] .mcp-box,
+  [data-theme="light"] .mcp-box {
+    background: var(--as-code-bg, rgba(236, 231, 220, 0.88));
+  }
+  [data-color-scheme="light"] .mcp-box pre,
+  [data-theme="paper"] .mcp-box pre,
+  [data-theme="light"] .mcp-box pre {
+    color: var(--text-primary);
+  }
+  [data-color-scheme="light"] .save-dock,
+  [data-theme="paper"] .save-dock,
+  [data-theme="light"] .save-dock {
+    background: var(--bg-surface-strong, rgba(255, 253, 248, 0.97));
+    box-shadow: var(--shadow-elevated);
+  }
+
+  /* 外观与主题中心入口卡 */
+  .theme-entry-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 16px 18px;
+    border-radius: var(--radius-md, 14px);
+    background:
+      radial-gradient(460px 180px at 6% 0%, var(--card-spotlight), transparent 68%),
+      radial-gradient(420px 180px at 94% 100%, var(--card-spotlight-2), transparent 68%),
+      var(--bg-elevated);
+    border: 1px solid var(--border-glow);
+  }
+  .theme-entry-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+    flex: 1 1 280px;
+  }
+  .theme-entry-swatch {
+    width: 64px;
+    height: 46px;
+    border-radius: 10px;
+    border: 1px solid var(--border-default);
+    flex: none;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 6px;
+    box-shadow: var(--shadow-glass);
+  }
+  .theme-entry-dots {
+    display: inline-flex;
+    gap: 4px;
+  }
+  .theme-entry-dots i {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    display: inline-block;
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  }
+
   @media (max-width: 920px) {
     .set-shell { grid-template-columns: 1fr; }
-    .set-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+    .set-nav { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
+    .set-nav .set-nav-title,
+    .set-nav .set-nav-sep { flex: 0 0 100%; }
+    .set-nav #groupNavLinks { display: contents; }
     .field-row { grid-template-columns: 1fr; gap: 6px; }
   }
 </style>
@@ -359,10 +445,14 @@
     <!-- 左侧分组导航 -->
     <nav class="set-nav" id="setNav">
       <div class="set-nav-title">核心配置</div>
+      <a href="#sec-appearance">外观与主题中心</a>
       <a href="#sec-providers" class="active">模型与供应商</a>
+      <a href="#sec-model-caps">逐模型能力自定义</a>
+      <a href="#sec-breath-autonomy">换气水位与自主思考</a>
       <a href="#sec-harnesses">五平台宿主接入</a>
       <a href="#sec-persona-viz">人格层预算</a>
-      <a href="#sec-notify">提示音与语音播报</a>
+      <a href="#sec-notify">4 引擎 TTS 与提示音</a>
+      <a href="#sec-update-github">版本更新与 GitHub 协作</a>
       <div class="set-nav-sep"></div>
       <div class="set-nav-title">参数分组</div>
       <div id="groupNavLinks"></div>
@@ -370,6 +460,39 @@
 
     <!-- 右侧主区 -->
     <div class="set-main">
+      <!-- 0. 外观与主题中心入口卡 -->
+      <section class="as-card sec-anchor" id="sec-appearance">
+        <div class="sec-head" style="margin-bottom:10px">
+          <div>
+            <h2>🎨 外观与主题中心</h2>
+            <div class="sec-note">全站 5 套表面工艺、明暗极性、五维混搭微调、主题包导入/导出与星系·灵境舞台配色同步。</div>
+          </div>
+          <span class="as-pill info" id="setThemeSurfacePill">加载主题状态…</span>
+        </div>
+        <div class="theme-entry-banner">
+          <div class="theme-entry-left">
+            <div class="theme-entry-swatch" id="setThemeSwatch">
+              <span class="theme-entry-dots" id="setThemeDots"></span>
+            </div>
+            <div style="min-width:0">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong id="setThemeName" style="font-size:14.5px;color:var(--text-primary)">月曜星夜</strong>
+                <span class="as-pill" id="setThemeSchemePill">暗夜</span>
+                <span class="as-pill" id="setThemeMotionPill">标准动效</span>
+              </div>
+              <div id="setThemeSub" style="font-size:12px;color:var(--text-secondary);margin-top:4px;line-height:1.45">
+                正在读取当前生效主题配置…
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost" id="btnSetTogglePolarity">切暗/浅</button>
+            <button type="button" class="as-btn as-btn-ghost" id="btnSetToggleZen">Zen 静谧</button>
+            <a class="as-btn as-btn-primary" href="/themes" style="text-decoration:none">打开主题中心 →</a>
+          </div>
+        </div>
+      </section>
+
       <!-- 1. 模型与供应商可视化卡片 -->
       <section class="as-card sec-anchor" id="sec-providers">
         <div class="sec-head">
@@ -413,6 +536,160 @@
         </div>
       </section>
 
+      <!-- 1b. 逐模型能力自定义（对齐 Rust 桌面端 v2.6） -->
+      <section class="as-card sec-anchor" id="sec-model-caps">
+        <div class="sec-head">
+          <div>
+            <h2>逐模型能力自定义 (Model Overrides)</h2>
+            <div class="sec-note">按当前供应商逐模型覆盖多模态视觉、上下文窗口、最大输出与思考强度（调用 <code>POST /api/llm/provider-models</code> 原子保存并热重载）。</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span class="as-pill info" id="mcProviderPill">加载模型目录…</span>
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnMcReload">刷新目录</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;align-items:end">
+          <div class="as-field">
+            <label class="as-label" for="mcProviderSelect">目标供应商</label>
+            <select class="as-select" id="mcProviderSelect"></select>
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="mcModelSelect">选择或输入模型 ID</label>
+            <input class="as-input as-mono" id="mcModelInput" list="mcModelDatalist" placeholder="如 claude-sonnet-4-5 / deepseek-reasoner">
+            <datalist id="mcModelDatalist"></datalist>
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="mcContextWindow">上下文窗口 (tokens)</label>
+            <input class="as-input as-mono" id="mcContextWindow" type="number" min="2048" max="10485760" step="1024" placeholder="如 200000">
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="mcMaxTokens">最大输出 (maxTokens)</label>
+            <input class="as-input as-mono" id="mcMaxTokens" type="number" min="256" max="1048576" step="256" placeholder="如 16384">
+          </div>
+          <div class="as-field">
+            <label class="as-label" for="mcReasoningEffort">默认思考强度 (reasoningEffort)</label>
+            <select class="as-select" id="mcReasoningEffort">
+              <option value="off">off（关闭思考）</option>
+              <option value="low">low（轻量）</option>
+              <option value="medium">medium（均衡）</option>
+              <option value="high">high（深度）</option>
+              <option value="max">max（极限）</option>
+            </select>
+          </div>
+          <div class="as-field" style="justify-content:flex-end;gap:8px">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+              <input type="checkbox" id="mcVisionToggle"> 支持多模态视觉 (Vision)
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-secondary);cursor:pointer">
+              <input type="checkbox" id="mcReasoningToggle"> 支持深度思考 (Reasoning)
+            </label>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid var(--border-subtle)">
+          <span id="mcStatusNote" style="font-size:12px;color:var(--text-muted)">选择模型后可查看并覆盖其能力参数。</span>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="as-btn as-btn-ghost as-btn-sm" id="btnMcReset" title="清除此模型的自定义覆盖，恢复内置/默认能力参数">恢复默认</button>
+            <button type="button" class="as-btn as-btn-primary as-btn-sm" id="btnMcSave">保存此模型能力覆盖</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 1c. 换气水位与自主思考完整快捷控制（双向联动 config.json 原子保存栏） -->
+      <section class="as-card sec-anchor" id="sec-breath-autonomy">
+        <div class="sec-head">
+          <div>
+            <h2>换气治理与自主思考控制</h2>
+            <div class="sec-note">完整覆盖全部热生效 <code>context.*</code> / <code>organs.huanqi.*</code> / <code>huanqi.*</code> 与 <code>autonomy.*</code> 配置字段并双向联动，修改后由底部「原子保存」栏统一校验落盘。</div>
+          </div>
+          <span class="as-pill warn" id="baAutonomyBadge">自主思考：默认关闭</span>
+        </div>
+
+        <!-- 实时有效预算与换气触发阈值预览（与后端 computeEffectiveContextBudget 100% 同源） -->
+        <div id="baBudgetPreview" style="padding:12px 14px;border-radius:12px;background:var(--bg-input);border:1px solid var(--border-subtle);margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:13px">当前模型实时有效预算预览</strong>
+              <span class="as-pill info" id="baBudgetSrcPill">同步计算中…</span>
+            </div>
+            <span id="baBudgetModelTag" class="as-mono" style="font-size:11.5px;color:var(--text-muted)">—</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:6px">
+            <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
+              <div style="font-size:11px;color:var(--text-muted)">有效模型窗口</div>
+              <strong id="baPrevWindow" class="as-mono" style="font-size:14px;color:var(--text-primary)">—</strong>
+            </div>
+            <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
+              <div style="font-size:11px;color:var(--text-muted)">有效上下文预算 (budgetTokens)</div>
+              <strong id="baPrevBudget" class="as-mono" style="font-size:14px;color:var(--accent-ice)">—</strong>
+            </div>
+            <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
+              <div style="font-size:11px;color:var(--text-muted)">自动换气触发点 (Compact)</div>
+              <strong id="baPrevTrigger" class="as-mono" style="font-size:14px;color:var(--status-warn)">—</strong>
+            </div>
+            <div style="padding:7px 10px;border-radius:8px;background:var(--bg-elevated);border:1px solid var(--border-subtle)">
+              <div style="font-size:11px;color:var(--text-muted)">红线临界点 (Emergency)</div>
+              <strong id="baPrevEmergency" class="as-mono" style="font-size:14px;color:var(--status-bad)">—</strong>
+            </div>
+          </div>
+          <div id="baBudgetFormulaNote" style="font-size:11.5px;color:var(--text-secondary);line-height:1.55">
+            内置预算引擎与当前设置项 100% 同源：留空 <code>context.maxTokens</code> 时自动按 <code>floor(有效窗口 × budgetRatio) − 输出预留 − 安全余量</code> 计算。
+          </div>
+        </div>
+
+        <div style="padding:12px 14px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <strong style="font-size:13px">上下文换气四档水位线（热生效）</strong>
+            <span id="baWatermarkSummary" class="as-mono" style="font-size:11.5px;color:var(--text-secondary)">Warn 45% · Alert 60% · Compact 72% · Emergency 80%</span>
+          </div>
+          <div style="position:relative;height:10px;border-radius:999px;background:rgba(148,179,255,0.14);overflow:hidden;margin-bottom:10px" id="baWatermarkBar"></div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px">
+            <label class="as-field"><span class="as-label">温和提醒 Warn (0.15-0.85)</span><input class="as-input as-mono" type="number" step="0.05" min="0.15" max="0.85" data-ba-key="context.watermark.warn"></label>
+            <label class="as-field"><span class="as-label">琥珀警示 Alert (0.25-0.92)</span><input class="as-input as-mono" type="number" step="0.05" min="0.25" max="0.92" data-ba-key="context.watermark.alert"></label>
+            <label class="as-field"><span class="as-label">自动换气 Compact (0.30-0.95)</span><input class="as-input as-mono" type="number" step="0.02" min="0.30" max="0.95" data-ba-key="context.compactWatermarkRatio"></label>
+            <label class="as-field"><span class="as-label">红线临界 Emergency (0.40-0.98)</span><input class="as-input as-mono" type="number" step="0.05" min="0.40" max="0.98" data-ba-key="context.watermark.emergency"></label>
+          </div>
+        </div>
+
+        <div style="padding:12px 14px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <strong style="font-size:13px">上下文预算、压缩比例与换气守卫（热生效）</strong>
+            <span class="as-pill ok">全部热生效 · 无需重启</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:10px">
+            <label class="as-field"><span class="as-label">窗口预算比例 budgetRatio (0.40-0.95)</span><input class="as-input as-mono" type="number" step="0.05" min="0.40" max="0.95" data-ba-key="context.budgetRatio"></label>
+            <label class="as-field"><span class="as-label">历史预算硬上限 maxTokens (留空=自动)</span><input class="as-input as-mono" type="number" step="1024" min="2000" max="10485760" placeholder="留空自动贴合模型窗口" data-ba-key="context.maxTokens"></label>
+            <label class="as-field"><span class="as-label">单次压缩裁切比例 compactRatio (0.20-0.85)</span><input class="as-input as-mono" type="number" step="0.05" min="0.20" max="0.85" data-ba-key="context.compactRatio"></label>
+            <label class="as-field"><span class="as-label">尾部强制保留帧数 keepTailFrames</span><input class="as-input as-mono" type="number" step="1" min="2" max="120" data-ba-key="context.keepTailFrames"></label>
+            <label class="as-field"><span class="as-label">回看帧数上限 maxFrames</span><input class="as-input as-mono" type="number" step="1" min="1" max="10000" data-ba-key="context.maxFrames"></label>
+            <label class="as-field"><span class="as-label">兜底窗口分母 windowTokens</span><input class="as-input as-mono" type="number" step="1024" min="1024" max="10485760" data-ba-key="context.windowTokens"></label>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:12px 18px;padding-top:8px;border-top:1px dashed var(--border-subtle);font-size:12.5px;color:var(--text-secondary)">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-ba-bool="organs.huanqi.enabled"> 启用换气器官总开关 (organs.huanqi.enabled)</label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-ba-bool="huanqi.processGuard"> 流式复读实时熔断 (huanqi.processGuard)</label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-ba-bool="context.checkpoint.modelFill"> 检查点模型语义提炼 (checkpoint.modelFill)</label>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-ba-bool="context.checkpoint.keepRelational"> 保留陪伴/情绪事件 (checkpoint.keepRelational)</label>
+          </div>
+        </div>
+
+        <div style="padding:12px 14px;border-radius:12px;background:var(--status-warn-bg);border:1px solid var(--status-warn-border)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+            <label style="display:inline-flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;color:var(--text-primary);cursor:pointer">
+              <input type="checkbox" data-ba-bool="autonomy.enabled">
+              启用自主思考循环 (autonomy.enabled · 默认关闭)
+            </label>
+            <span class="as-pill ok">安全边界锁定：read-only-proposal</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);line-height:1.55;margin-bottom:10px">
+            风险提示：开启后当宿主上报人已静默超过阈值，智能体将按每日预算自主触发推进；关闭时任何手动入口均不允许绕过。跨宿主写权限永久锁定为只读提案。
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px">
+            <label class="as-field"><span class="as-label">静默阈值 (分钟)</span><input class="as-input as-mono" type="number" min="1" max="1440" data-ba-key="autonomy.idleThresholdMinutes"></label>
+            <label class="as-field"><span class="as-label">每日运行上限 (次)</span><input class="as-input as-mono" type="number" min="0" max="1000" data-ba-key="autonomy.maxRunsPerDay"></label>
+            <label class="as-field"><span class="as-label">勿扰安静时段 (如 2, 7)</span><input class="as-input as-mono" type="text" placeholder="留空不设" data-ba-key="autonomy.quietHours"></label>
+          </div>
+        </div>
+      </section>
+
       <!-- 2. 五平台宿主一键接入中心 -->
       <section class="as-card sec-anchor" id="sec-harnesses">
         <div class="sec-head">
@@ -446,6 +723,42 @@
       <!-- 提示音与语音播报：内容由 /notify-settings.js 渲染，走 /api/notify/config（改完即时生效，不进底部保存栏） -->
       <section class="as-card sec-anchor" id="sec-notify"><div class="as-empty">加载提示音设置中…</div></section>
 
+      <!-- 3b. 版本更新检测 & GitHub CLI 协作状态卡片 -->
+      <section class="as-card sec-anchor" id="sec-update-github">
+        <div class="sec-head">
+          <div>
+            <h2>版本更新检测 &amp; GitHub CLI 协作状态</h2>
+            <div class="sec-note">与顶栏胶囊同源：实时检测新版本与本机 <code>gh</code> 登录态，支持一键脱敏反馈 Issue 与主题 PR。</div>
+          </div>
+        </div>
+        <div class="as-grid-2">
+          <div style="padding:13px 15px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <strong style="font-size:14px">版本更新状态</strong>
+              <span class="as-pill info" id="setUpdPill">检测中…</span>
+            </div>
+            <div id="setUpdMeta" style="font-size:12px;color:var(--text-secondary);line-height:1.55">正在调用 <code>GET /api/update/check?force=0</code>…</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto">
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" id="btnSetUpdCheck">立即检查更新</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="btnSetUpdModal">打开更新详情</button>
+            </div>
+          </div>
+
+          <div style="padding:13px 15px;border-radius:12px;background:var(--bg-elevated);border:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <strong style="font-size:14px">GitHub CLI 协作通道</strong>
+              <span class="as-pill info" id="setGhPill">探测中…</span>
+            </div>
+            <div id="setGhMeta" style="font-size:12px;color:var(--text-secondary);line-height:1.55">正在调用 <code>GET /api/github/status</code>（零凭据读取）…</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto">
+              <button type="button" class="as-btn as-btn-sm as-btn-primary" id="btnSetGhFeedback">提交脱敏反馈 Issue</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="btnSetGhLogin">OAuth 登录 gh</button>
+              <button type="button" class="as-btn as-btn-sm as-btn-ghost" id="btnSetGhRefresh">刷新</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 4. 完整 config.json 分组表单 -->
       <div id="configGroupsHost" style="display:flex;flex-direction:column;gap:18px">
         <div class="as-card"><div class="as-empty">加载配置字段中…</div></div>
@@ -467,7 +780,7 @@
 </div>
 
 <script type="module">
-import { initShell, toast } from '/shared/shell.js';
+import { initShell, toast, themeEngine } from '/shared/shell.js';
 import {
   apiGet,
   apiPost,
@@ -477,10 +790,10 @@ import {
   copyText,
 } from '/shared/api.js';
 
-initShell({
+const shellCtrl = initShell({
   active: 'settings',
   title: '设置与多宿主接入',
-  subtitle: '多模型预设 · 五平台 MCP 一键接入 · 原子校验保存',
+  subtitle: '多模型预设 · 逐模型能力 · 换气自主 · 4引擎TTS · 五平台 MCP',
 });
 
 const $ = (id) => document.getElementById(id);
@@ -524,7 +837,9 @@ function normValue(f, v) {
       path: String(it.path || ''),
     })) : [];
   }
-  return v === null || v === undefined ? null : String(v);
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  return s === '' ? null : s;
 }
 
 function initText(f) {
@@ -859,22 +1174,6 @@ function buildFieldControl(f) {
     return { wrap, input: sel };
   }
 
-  if (Array.isArray(f.options) && f.options.length) {
-    const sel = document.createElement('select');
-    sel.className = 'as-select';
-    for (const item of f.options) {
-      const v = typeof item === 'object' ? String(item.value ?? '') : String(item);
-      const lbl = typeof item === 'object' ? String(item.label || item.value || '') : String(item);
-      const o = document.createElement('option');
-      o.value = v;
-      o.textContent = lbl;
-      if (String(f.value || '').toLowerCase() === v.toLowerCase()) o.selected = true;
-      sel.appendChild(o);
-    }
-    wrap.appendChild(sel);
-    return { wrap, input: sel };
-  }
-
   // protocol / aurabot.runtime 专用下拉
   if (f.key === 'llm.protocol' || f.key === 'aurabot.runtime') {
     const sel = document.createElement('select');
@@ -1005,7 +1304,7 @@ function renderConfigForm(d) {
   for (const g of (d.groups || [])) {
     const a = document.createElement('a');
     a.href = '#sec-grp-' + g.id;
-    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:10.5px;opacity:.65">' + (g.fields || []).length + '</span>';
+    a.innerHTML = '<span>' + escapeHtml(g.name) + '</span><span style="font-size:11px;opacity:.65">' + (g.fields || []).length + '</span>';
     navHost.appendChild(a);
 
     const card = document.createElement('section');
@@ -1051,12 +1350,30 @@ function renderConfigForm(d) {
       card.appendChild(rowEl);
 
       const rec = { f, input: ctl.input, clear: ctl.clear || null, rowEl, errEl };
+      if (f.type !== 'secret' && f.key !== 'autonomy.hostMutationPolicy') {
+        f._base = normValue(f, readControlValue(rec));
+      }
       S.rows.push(rec);
       S.rowMap.set(f.key, rec);
 
       if (ctl.input && ctl.input.addEventListener) {
-        ctl.input.addEventListener('input', updateSaveDock);
-        ctl.input.addEventListener('change', updateSaveDock);
+        const onFieldChange = () => {
+          updateSaveDock();
+          if (
+            f.key.startsWith('context.')
+            || f.key.startsWith('autonomy.')
+            || f.key.startsWith('organs.huanqi.')
+            || f.key.startsWith('huanqi.')
+            || f.key === 'llm.contextWindow'
+            || f.key === 'llm.maxTokens'
+            || f.key === 'llm.model'
+          ) {
+            if (f.key === 'llm.contextWindow') refreshContextWindowBanner();
+            syncBreathAutonomyFromForm();
+          }
+        };
+        ctl.input.addEventListener('input', onFieldChange);
+        ctl.input.addEventListener('change', onFieldChange);
       }
       if (ctl.clear) ctl.clear.addEventListener('change', updateSaveDock);
     }
@@ -1069,6 +1386,7 @@ function renderConfigForm(d) {
   $('activeModelPill').textContent = (S.selectedProvider || 'default') + ' · ' + ((modRow && modRow.input && modRow.input.value) || '未设模型');
   renderProviders();
   refreshContextWindowBanner();
+  syncBreathAutonomyFromForm();
   updateSaveDock();
 }
 
@@ -1175,6 +1493,13 @@ async function saveConfig() {
       S.activeContextWindowSource = provs.activeContextWindowSource ? String(provs.activeContextWindowSource) : 'default';
       S.activeContextWindowWarning = provs.activeContextWindowWarning ? String(provs.activeContextWindowWarning) : '';
       refreshContextWindowBanner();
+      renderWatermarkVisual();
+    }).catch(() => {});
+    apiGet('/api/context/vitals').then((cv) => {
+      if (cv && cv.ok) {
+        S.liveContextVitals = cv;
+        renderWatermarkVisual();
+      }
     }).catch(() => {});
     toast('配置已原子保存并完成读回校验', 'ok');
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1188,14 +1513,16 @@ async function saveConfig() {
 
 /* ── 初始化加载 ── */
 async function loadAll() {
-  const [cfg, provs] = await Promise.all([
+  const [cfg, provs, liveVitals] = await Promise.all([
     apiGet('/api/config').catch((e) => ({ ok: false, configError: e.message })),
     apiGet('/api/llm/providers').catch(() => ({ providers: [] })),
+    apiGet('/api/context/vitals').catch(() => null),
   ]);
   S.providers = Array.isArray(provs && provs.providers) ? provs.providers : [];
   S.activeContextWindow = provs && provs.activeContextWindow ? Number(provs.activeContextWindow) : null;
-  S.activeContextWindowSource = provs && provs.activeContextWindowSource ? String(provs.activeContextWindowSource) : 'guess';
+  S.activeContextWindowSource = provs && provs.activeContextWindowSource ? String(provs.activeContextWindowSource) : 'default';
   S.activeContextWindowWarning = provs && provs.activeContextWindowWarning ? String(provs.activeContextWindowWarning) : '';
+  S.liveContextVitals = (liveVitals && liveVitals.ok) ? liveVitals : null;
   if (cfg && cfg.groups) {
     renderConfigForm(cfg);
   } else {
@@ -1215,6 +1542,7 @@ function syncContextWindowField(valStr) {
     $('ctxWindowQuickInput').value = valStr;
   }
   refreshContextWindowBanner();
+  renderWatermarkVisual();
   updateSaveDock();
 }
 
@@ -1251,7 +1579,461 @@ $('btnRefreshHarnesses').addEventListener('click', async () => {
   toast('五平台宿主探测已更新', 'ok');
 });
 
+/* ── 外观与主题中心入口卡片实时联动 ── */
+const SET_SURFACE_ZH = {
+  glass: '墨曜玻璃',
+  'liquid-glass': '光学液璃',
+  'double-rim': '双檐镶边',
+  chamfer: '切角工业',
+  paper: '宣纸手作',
+  bookmark: '藏书票签',
+};
+const SET_MOTION_ZH = {
+  rich: '华丽动效',
+  normal: '标准动效',
+  reduced: '减弱动效',
+  zen: 'Zen 静谧',
+};
+
+function renderAppearanceEntryCard() {
+  const cur = themeEngine.getActive();
+  if (!cur || !cur.theme) return;
+  const t = cur.theme;
+  const ps = (t.palette && t.palette.surface) || {};
+  const pa = (t.palette && t.palette.accent) || {};
+  const psem = (t.palette && t.palette.semantic) || {};
+  const bgVoid = ps.void || '#070A12';
+  const bgCanvas = ps.canvas || '#0B101D';
+  const acc1 = (cur.overrides && cur.overrides.accentColor) || pa.primary || '#76A9FA';
+  const acc2 = pa.secondary || '#A78BFA';
+  const okC = psem.ok || '#3DD9B3';
+
+  const swatch = $('setThemeSwatch');
+  if (swatch) {
+    swatch.style.background = `radial-gradient(circle at 20% 20%, ${acc1}44, transparent 62%), radial-gradient(circle at 86% 24%, ${acc2}40, transparent 60%), linear-gradient(135deg, ${bgVoid}, ${bgCanvas})`;
+  }
+  const dots = $('setThemeDots');
+  if (dots) {
+    dots.innerHTML = [acc1, acc2, okC]
+      .map((c) => `<i style="background:${escapeHtml(c)}"></i>`)
+      .join('');
+  }
+  if ($('setThemeName')) $('setThemeName').textContent = (t.meta && t.meta.name) || t.id;
+  if ($('setThemeSub')) $('setThemeSub').textContent = (t.meta && t.meta.subtitle) || '支持实时试穿、五维混搭与单文件分享';
+  if ($('setThemeSurfacePill')) $('setThemeSurfacePill').textContent = SET_SURFACE_ZH[cur.surfaceStyle] || cur.surfaceStyle;
+  if ($('setThemeSchemePill')) $('setThemeSchemePill').textContent = cur.colorScheme === 'light' ? '浅色极性' : '暗夜极性';
+  if ($('setThemeMotionPill')) $('setThemeMotionPill').textContent = SET_MOTION_ZH[cur.motionMode] || cur.motionMode;
+  const zenBtn = $('btnSetToggleZen');
+  if (zenBtn) {
+    zenBtn.textContent = cur.motionMode === 'zen' ? '退出 Zen 静谧' : 'Zen 静谧';
+  }
+}
+
+window.addEventListener('as-theme-change', renderAppearanceEntryCard);
+themeEngine.init().then(renderAppearanceEntryCard).catch(renderAppearanceEntryCard);
+
+if ($('btnSetTogglePolarity')) {
+  $('btnSetTogglePolarity').addEventListener('click', async () => {
+    await themeEngine.toggleColorScheme();
+    const cur = themeEngine.getActive();
+    toast(`已切换至「${cur.theme.meta.name}」`, 'info', 2000);
+    renderAppearanceEntryCard();
+  });
+}
+if ($('btnSetToggleZen')) {
+  $('btnSetToggleZen').addEventListener('click', async () => {
+    const cur = themeEngine.getActive();
+    const next = cur.motionMode === 'zen' ? (cur.theme.motion.defaultMode || 'normal') : 'zen';
+    await themeEngine.setMotionMode(next);
+    toast(next === 'zen' ? '已开启 Zen 静谧模式' : '已恢复主题动效', 'info', 2000);
+    renderAppearanceEntryCard();
+  });
+}
+
 loadAll();
+
+/* ── v2.6 新增 1：逐模型能力自定义 (GET /api/models + POST /api/llm/provider-models) ── */
+const MC = { catalog: [], byProvider: new Map(), activeProvider: '' };
+
+function populateMcModelFields() {
+  const pid = $('mcProviderSelect').value;
+  const mid = ($('mcModelInput').value || '').trim();
+  const list = MC.byProvider.get(pid) || [];
+  const found = list.find((m) => m.model === mid || m.id === mid);
+  if (!found) {
+    $('mcStatusNote').textContent = mid ? `将以自定义新模型「${mid}」保存至供应商 ${pid}。` : '选择或输入模型 ID 以配置能力覆盖。';
+    return;
+  }
+  $('mcContextWindow').value = found.contextWindow ? String(found.contextWindow) : '';
+  $('mcMaxTokens').value = found.maxTokens ? String(found.maxTokens) : '';
+  $('mcReasoningEffort').value = found.defaultReasoningEffort || 'off';
+  const mods = Array.isArray(found.inputModalities) ? found.inputModalities : [];
+  $('mcVisionToggle').checked = mods.includes('image') || Boolean(found.supportsVision);
+  $('mcReasoningToggle').checked = Boolean(found.supportsReasoning) || (found.defaultReasoningEffort && found.defaultReasoningEffort !== 'off');
+  $('mcStatusNote').textContent = `已载入「${found.model || found.id}」当前能力：窗口 ${found.contextWindow || '默认'} · 视觉 ${$('mcVisionToggle').checked ? '开' : '关'} · 思考 ${$('mcReasoningEffort').value}`;
+}
+
+function renderMcProviderModels() {
+  const pid = $('mcProviderSelect').value;
+  const list = MC.byProvider.get(pid) || [];
+  $('mcModelDatalist').innerHTML = list.map((m) => `<option value="${escapeHtml(m.model || m.id)}">`).join('');
+  if (list.length && (!$('mcModelInput').value || !list.some((m) => (m.model || m.id) === $('mcModelInput').value))) {
+    const activeInProv = list.find((m) => m.active) || list[0];
+    $('mcModelInput').value = activeInProv.model || activeInProv.id || '';
+  }
+  populateMcModelFields();
+}
+
+async function loadModelCapabilities(preservePid = '', preserveMid = '') {
+  const pill = $('mcProviderPill');
+  try {
+    const res = await apiGet('/api/models', { timeoutMs: 6000 });
+    const models = (res && Array.isArray(res.models)) ? res.models : [];
+    MC.catalog = models;
+    MC.byProvider.clear();
+    for (const m of models) {
+      const pid = String(m.provider || 'default');
+      if (!MC.byProvider.has(pid)) MC.byProvider.set(pid, []);
+      MC.byProvider.get(pid).push(m);
+    }
+    const provIds = Array.from(MC.byProvider.keys());
+    const preferredProv = (preservePid && provIds.includes(preservePid))
+      ? preservePid
+      : ((res && res.active && res.active.provider) || S.selectedProvider || provIds[0] || '');
+    MC.activeProvider = preferredProv;
+    $('mcProviderSelect').innerHTML = provIds.map((pid) => `<option value="${escapeHtml(pid)}"${pid === preferredProv ? ' selected' : ''}>${escapeHtml(pid)} (${MC.byProvider.get(pid).length})</option>`).join('');
+    if (preserveMid) $('mcModelInput').value = preserveMid;
+    pill.textContent = `${models.length} 个模型 · ${provIds.length} 供应商`;
+    pill.className = 'as-pill ok';
+    renderMcProviderModels();
+  } catch (err) {
+    pill.textContent = '目录读取失败';
+    pill.className = 'as-pill bad';
+    $('mcStatusNote').textContent = '读取 /api/models 失败：' + (err.message || String(err));
+  }
+}
+
+async function saveModelCapabilityOverride() {
+  const pid = ($('mcProviderSelect').value || '').trim();
+  const mid = ($('mcModelInput').value || '').trim();
+  if (!pid || !mid) {
+    toast('请先选择供应商并填写模型 ID', 'warn');
+    return;
+  }
+  const existing = MC.byProvider.get(pid) || [];
+  const modelsArr = existing.map((m) => m.model || m.id).filter(Boolean);
+  if (!modelsArr.includes(mid)) modelsArr.push(mid);
+
+  const cw = parseInt($('mcContextWindow').value, 10);
+  const mt = parseInt($('mcMaxTokens').value, 10);
+  const effort = $('mcReasoningEffort').value || 'off';
+  const vision = Boolean($('mcVisionToggle').checked);
+  const reasoning = Boolean($('mcReasoningToggle').checked) || effort !== 'off';
+
+  const overrideObj = {
+    id: mid,
+    inputModalities: vision ? ['text', 'image'] : ['text'],
+    supportsReasoning: reasoning,
+    defaultReasoningEffort: effort,
+    ...(Number.isFinite(cw) && cw >= 2048 ? { contextWindow: cw } : {}),
+    ...(Number.isFinite(mt) && mt >= 1 ? { maxTokens: mt } : {}),
+  };
+
+  $('btnMcSave').disabled = true;
+  if ($('btnMcReset')) $('btnMcReset').disabled = true;
+  try {
+    const res = await apiPost('/api/llm/provider-models', {
+      provider: pid,
+      models: modelsArr,
+      modelOverrides: { [mid]: overrideObj },
+    }, { timeoutMs: 12000 });
+    if (!res || res.ok === false) {
+      toast((res && res.error) || '保存模型能力覆盖失败', 'bad');
+      $('mcStatusNote').textContent = '保存失败：' + ((res && res.error) || '未知错误');
+      return;
+    }
+    toast(`已保存「${mid}」能力覆盖${res.hotReloaded ? '并热重载生效' : ''}`, 'ok');
+    await loadModelCapabilities(pid, mid);
+    $('mcStatusNote').textContent = `✓ 已落盘保存「${mid}」覆盖（视觉：${vision ? '开' : '关'} · 窗口：${cw || '自动'} · 最大输出：${mt || '默认'} · 思考：${effort}）`;
+  } finally {
+    $('btnMcSave').disabled = false;
+    if ($('btnMcReset')) $('btnMcReset').disabled = false;
+  }
+}
+
+async function resetModelCapabilityOverride() {
+  const pid = ($('mcProviderSelect').value || '').trim();
+  const mid = ($('mcModelInput').value || '').trim();
+  if (!pid || !mid) {
+    toast('请先选择供应商并填写要恢复默认的模型 ID', 'warn');
+    return;
+  }
+  const existing = MC.byProvider.get(pid) || [];
+  const modelsArr = existing.map((m) => m.model || m.id).filter(Boolean);
+  if (!modelsArr.includes(mid)) modelsArr.push(mid);
+
+  $('btnMcSave').disabled = true;
+  if ($('btnMcReset')) $('btnMcReset').disabled = true;
+  try {
+    const res = await apiPost('/api/llm/provider-models', {
+      provider: pid,
+      models: modelsArr,
+      modelOverrides: { [mid]: null },
+    }, { timeoutMs: 12000 });
+    if (!res || res.ok === false) {
+      toast((res && res.error) || '恢复默认能力失败', 'bad');
+      $('mcStatusNote').textContent = '恢复默认失败：' + ((res && res.error) || '未知错误');
+      return;
+    }
+    toast(`已清除「${mid}」自定义覆盖并恢复默认${res.hotReloaded ? '（已热重载）' : ''}`, 'ok');
+    await loadModelCapabilities(pid, mid);
+    $('mcStatusNote').textContent = `✓ 已清除「${mid}」自定义覆盖，当前显示为默认能力参数。`;
+  } finally {
+    $('btnMcSave').disabled = false;
+    if ($('btnMcReset')) $('btnMcReset').disabled = false;
+  }
+}
+
+$('mcProviderSelect').addEventListener('change', renderMcProviderModels);
+$('mcModelInput').addEventListener('change', populateMcModelFields);
+$('btnMcReload').addEventListener('click', () => loadModelCapabilities($('mcProviderSelect').value, $('mcModelInput').value));
+$('btnMcSave').addEventListener('click', saveModelCapabilityOverride);
+if ($('btnMcReset')) $('btnMcReset').addEventListener('click', resetModelCapabilityOverride);
+loadModelCapabilities();
+
+/* ── v2.6.1：换气治理参数双向同步 + 实时有效预算公式预览（与 src/llm/context-window.mjs 同源） ── */
+function fmtCompactTokSettings(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return (v / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (v >= 10_000) return (v / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return Math.round(v).toLocaleString('en-US');
+}
+
+function computeBudgetPreviewClient({ contextWindow, maxOutputTokens, userMaxTokens, budgetRatio }) {
+  const win = Number.isFinite(Number(contextWindow)) && Number(contextWindow) >= 2048 ? Math.floor(Number(contextWindow)) : 1048576;
+  const ratio = Number.isFinite(Number(budgetRatio)) ? Math.min(0.95, Math.max(0.40, Number(budgetRatio))) : 0.90;
+  const outHardCap = win >= 512000 ? 32768 : 16384;
+  const rawOut = Number(maxOutputTokens);
+  const outReserve = Number.isFinite(rawOut) && rawOut > 0
+    ? Math.min(Math.floor(win * 0.15), Math.min(Math.floor(rawOut), outHardCap))
+    : Math.min(Math.floor(win * 0.15), 4096);
+  const margin = Math.min(Math.floor(win * 0.05), 4096);
+  const rawBudget = Math.floor(win * ratio) - outReserve - margin;
+  const minFloor = Math.min(Math.floor(win * 0.50), 4096);
+  const windowBudget = Math.max(minFloor, rawBudget);
+  const explicitCap = Number.isFinite(Number(userMaxTokens)) && Number(userMaxTokens) > 0 ? Math.floor(Number(userMaxTokens)) : null;
+  const budgetTokens = Math.max(2000, explicitCap !== null ? Math.min(explicitCap, windowBudget) : windowBudget);
+  return {
+    contextWindow: win,
+    windowBudget,
+    budgetTokens,
+    cappedByUserMaxTokens: explicitCap !== null && explicitCap < windowBudget,
+    budgetRatio: ratio,
+    outputReserve: outReserve,
+    safetyMargin: margin,
+  };
+}
+
+function renderWatermarkVisual() {
+  const getVal = (k, fb) => {
+    const r = S.rowMap.get(k);
+    const n = r && r.input ? parseFloat(r.input.value) : fb;
+    return Number.isFinite(n) ? n : fb;
+  };
+  const getRawStr = (k) => {
+    const r = S.rowMap.get(k);
+    return r && r.input ? String(r.input.value || '').trim() : '';
+  };
+
+  const warn = getVal('context.watermark.warn', 0.45);
+  const alert = getVal('context.watermark.alert', 0.60);
+  const compact = getVal('context.compactWatermarkRatio', 0.72);
+  const emerg = getVal('context.watermark.emergency', 0.80);
+  const budgetRatio = getVal('context.budgetRatio', 0.90);
+  const maxOut = getVal('llm.maxTokens', 4096);
+  const userMaxTokRaw = getRawStr('context.maxTokens');
+  const userMaxTok = userMaxTokRaw ? Number(userMaxTokRaw) : null;
+  const fallbackWin = getVal('context.windowTokens', 1048576);
+  const manualWinRaw = getRawStr('llm.contextWindow');
+  const manualWin = manualWinRaw ? Number(manualWinRaw) : null;
+
+  let effWin = Number((S.liveContextVitals && S.liveContextVitals.windowTokens) || S.activeContextWindow || 1048576);
+  let effSrc = String((S.liveContextVitals && S.liveContextVitals.contextWindowSource) || S.activeContextWindowSource || 'default');
+  if (Number.isFinite(manualWin) && manualWin >= 2048) {
+    effWin = Math.floor(manualWin);
+    effSrc = 'user';
+  } else if (effSrc === 'default' && Number.isFinite(fallbackWin) && fallbackWin >= 2048 && fallbackWin !== 1048576) {
+    effWin = Math.floor(fallbackWin);
+    effSrc = 'user';
+  }
+
+  const calc = computeBudgetPreviewClient({
+    contextWindow: effWin,
+    maxOutputTokens: maxOut,
+    userMaxTokens: userMaxTok,
+    budgetRatio,
+  });
+  const warnTok = Math.round(calc.budgetTokens * warn);
+  const alertTok = Math.round(calc.budgetTokens * alert);
+  const compactTok = Math.round(calc.budgetTokens * compact);
+  const emergTok = Math.round(calc.budgetTokens * emerg);
+
+  const srcLabels = { user: '用户覆盖', upstream: '上游拉取', preset: '内置预设', default: '默认 1M' };
+  const srcPill = $('baBudgetSrcPill');
+  if (srcPill) {
+    srcPill.className = 'as-pill ' + (effSrc === 'default' ? 'warn' : 'ok');
+    srcPill.textContent = '口径一致 · ' + (srcLabels[effSrc] || effSrc);
+  }
+  const modRow = S.rowMap.get('llm.model');
+  const modName = (modRow && modRow.input && modRow.input.value) || (S.liveContextVitals && S.liveContextVitals.model) || '当前模型';
+  if ($('baBudgetModelTag')) $('baBudgetModelTag').textContent = `${modName} · budgetRatio ${Math.round(calc.budgetRatio * 100)}%`;
+  if ($('baPrevWindow')) $('baPrevWindow').textContent = `${fmtCompactTokSettings(calc.contextWindow)} tok`;
+  if ($('baPrevBudget')) $('baPrevBudget').textContent = `${fmtCompactTokSettings(calc.budgetTokens)} tok`;
+  if ($('baPrevTrigger')) $('baPrevTrigger').textContent = `${fmtCompactTokSettings(compactTok)} tok (${Math.round(compact * 100)}%)`;
+  if ($('baPrevEmergency')) $('baPrevEmergency').textContent = `${fmtCompactTokSettings(emergTok)} tok (${Math.round(emerg * 100)}%)`;
+  if ($('baBudgetFormulaNote')) {
+    const capNote = calc.cappedByUserMaxTokens
+      ? ` · 已按 context.maxTokens 硬上限封顶（自动预算原为 ${fmtCompactTokSettings(calc.windowBudget)} tok）`
+      : `（自动贴合窗口：${fmtCompactTokSettings(calc.contextWindow)} × ${calc.budgetRatio.toFixed(2)} − 输出预留 ${fmtCompactTokSettings(calc.outputReserve)} − 余量 ${fmtCompactTokSettings(calc.safetyMargin)}）`;
+    const liveNote = (S.liveContextVitals && Number(S.liveContextVitals.budgetTokens) > 0)
+      ? ` · 后端实时口径：${fmtCompactTokSettings(S.liveContextVitals.budgetTokens)} tok`
+      : '';
+    $('baBudgetFormulaNote').textContent =
+      `四档实时阈值：Warn ${fmtCompactTokSettings(warnTok)} · Alert ${fmtCompactTokSettings(alertTok)} · 自动换气 ${fmtCompactTokSettings(compactTok)} · 临界 ${fmtCompactTokSettings(emergTok)} tok${capNote}${liveNote}`;
+  }
+
+  const sum = $('baWatermarkSummary');
+  if (sum) {
+    sum.textContent = `Warn ${Math.round(warn * 100)}% (${fmtCompactTokSettings(warnTok)}) · Alert ${Math.round(alert * 100)}% (${fmtCompactTokSettings(alertTok)}) · Compact ${Math.round(compact * 100)}% (${fmtCompactTokSettings(compactTok)}) · Emergency ${Math.round(emerg * 100)}% (${fmtCompactTokSettings(emergTok)})`;
+  }
+  const bar = $('baWatermarkBar');
+  if (bar) {
+    bar.innerHTML =
+      `<span style="position:absolute;left:0;top:0;bottom:0;width:${Math.min(100, warn * 100)}%;background:var(--status-ok);opacity:0.75"></span>` +
+      `<span style="position:absolute;left:${Math.min(100, warn * 100)}%;top:0;bottom:0;width:${Math.max(0, (alert - warn) * 100)}%;background:var(--status-info);opacity:0.8"></span>` +
+      `<span style="position:absolute;left:${Math.min(100, alert * 100)}%;top:0;bottom:0;width:${Math.max(0, (emerg - alert) * 100)}%;background:var(--status-warn);opacity:0.85"></span>` +
+      `<span style="position:absolute;left:${Math.min(100, emerg * 100)}%;top:0;bottom:0;right:0;background:var(--status-bad);opacity:0.8"></span>` +
+      `<span title="自动换气触发点 ${Math.round(compact * 100)}% (${fmtCompactTokSettings(compactTok)} tok)" style="position:absolute;left:${Math.min(99, compact * 100)}%;top:0;bottom:0;width:2px;background:#FFFFFF"></span>`;
+  }
+  const autoRow = S.rowMap.get('autonomy.enabled');
+  const autoOn = Boolean(autoRow && autoRow.input && autoRow.input.checked);
+  const badge = $('baAutonomyBadge');
+  if (badge) {
+    badge.className = 'as-pill ' + (autoOn ? 'warn' : 'ok');
+    badge.textContent = autoOn ? '自主思考：已开启（按预算受控运行）' : '自主思考：已关闭（默认安全态）';
+  }
+}
+
+function syncBreathAutonomyFromForm() {
+  document.querySelectorAll('[data-ba-key]').forEach((el) => {
+    const r = S.rowMap.get(el.dataset.baKey);
+    if (r && r.input && document.activeElement !== el) {
+      el.value = r.input.value;
+    }
+  });
+  document.querySelectorAll('[data-ba-bool]').forEach((el) => {
+    const r = S.rowMap.get(el.dataset.baBool);
+    if (r && r.input) {
+      el.checked = Boolean(r.input.checked);
+    }
+  });
+  renderWatermarkVisual();
+}
+
+document.querySelectorAll('[data-ba-key]').forEach((el) => {
+  el.addEventListener('input', () => {
+    const r = S.rowMap.get(el.dataset.baKey);
+    if (r && r.input) {
+      r.input.value = el.value;
+      updateSaveDock();
+      renderWatermarkVisual();
+    }
+  });
+});
+document.querySelectorAll('[data-ba-bool]').forEach((el) => {
+  el.addEventListener('change', () => {
+    const r = S.rowMap.get(el.dataset.baBool);
+    if (r && r.input) {
+      r.input.checked = el.checked;
+      r.input.dispatchEvent(new Event('change'));
+      renderWatermarkVisual();
+    }
+  });
+});
+
+/* ── v2.6 新增 3：版本更新检测 & GitHub CLI 协作状态卡片 ── */
+async function loadSettingsUpdateCard(force = false) {
+  const pill = $('setUpdPill');
+  const meta = $('setUpdMeta');
+  pill.className = 'as-pill info';
+  pill.textContent = force ? '正在复检…' : '读取中…';
+  const res = await apiGet(`/api/update/check?force=${force ? '1' : '0'}`, { timeoutMs: 12000 });
+  if (!res || res.ok === false) {
+    pill.className = 'as-pill warn';
+    pill.textContent = '暂不可达';
+    meta.textContent = (res && res.error) || '更新服务暂不可达';
+    return;
+  }
+  if (res.hasUpdate) {
+    pill.className = 'as-pill warn';
+    pill.textContent = `发现新版 ${res.latestVersion || ''}`;
+    meta.textContent = `当前版本 ${res.currentVersion || '—'} → 最新版本 ${res.latestVersion || '—'}，可点击「打开更新详情」下载并验证 SHA-256。`;
+  } else {
+    pill.className = 'as-pill ok';
+    pill.textContent = `已最新 (${res.currentVersion || 'OK'})`;
+    meta.textContent = `当前版本 ${res.currentVersion || '—'} 已是最新发行版（渠道：${res.channel || 'stable'}）。`;
+  }
+}
+
+async function loadSettingsGhCard() {
+  const pill = $('setGhPill');
+  const meta = $('setGhMeta');
+  pill.className = 'as-pill info';
+  pill.textContent = '探测中…';
+  const st = await apiGet('/api/github/status', { timeoutMs: 8000 });
+  if (!st || st.ok === false) {
+    pill.className = 'as-pill warn';
+    pill.textContent = '探测异常';
+    meta.textContent = '无法连接 /api/github/status；反馈提交时会自动降级 Web 预填。';
+    return;
+  }
+  if (st.installed && st.authenticated) {
+    pill.className = 'as-pill ok';
+    pill.textContent = `gh 已登录 · ${st.account || 'OK'}`;
+    meta.textContent = `GitHub CLI (${st.version || 'gh'}) 已认证，支持一键直提脱敏 Issue 与社区主题 PR。`;
+  } else if (st.installed) {
+    pill.className = 'as-pill warn';
+    pill.textContent = 'gh 未登录';
+    meta.textContent = '已检测到 GitHub CLI，点击「OAuth 登录 gh」可在浏览器安全完成授权（零明文 Token 接触）。';
+  } else {
+    pill.className = 'as-pill info';
+    pill.textContent = '未安装 gh';
+    meta.textContent = '未安装 GitHub CLI 时，反馈与主题 PR 将自动脱敏并降级为浏览器预填链接。';
+  }
+}
+
+$('btnSetUpdCheck').addEventListener('click', () => loadSettingsUpdateCard(true));
+$('btnSetUpdModal').addEventListener('click', () => shellCtrl && shellCtrl.openUpdateModal && shellCtrl.openUpdateModal());
+$('btnSetGhFeedback').addEventListener('click', () => shellCtrl && shellCtrl.openFeedbackModal && shellCtrl.openFeedbackModal());
+$('btnSetGhRefresh').addEventListener('click', loadSettingsGhCard);
+$('btnSetGhLogin').addEventListener('click', async () => {
+  const btn = $('btnSetGhLogin');
+  btn.disabled = true;
+  try {
+    const res = await apiPost('/api/github/auth-login', {}, { timeoutMs: 12000 });
+    if (res && res.ok !== false) {
+      toast(res.hint || res.message || '已触发 gh auth login --web 安全登录指引', 'ok', 4000);
+      loadSettingsGhCard();
+    } else {
+      toast((res && res.error) || '未能唤起 OAuth 登录', 'warn');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+loadSettingsUpdateCard(false);
+loadSettingsGhCard();
 </script>
 <script src="/notify-client.js" defer></script>
 <script type="module" src="/notify-settings.js"></script>

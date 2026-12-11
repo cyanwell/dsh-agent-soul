@@ -6,6 +6,11 @@ import { loadWordMatrix, expectedVectorCount, invalidateVectorCache, assertFresh
 import {
   resolveVectorsDbForMetaDb,
   openVectorsStore,
+  openVectorsStoreForMetaDb,
+  ensureVectorsSchema,
+  ensureVectorModelInDb,
+  upsertWordVectors,
+  recordVectorsSourceGeneration,
   searchVectorsTwoStage,
 } from './vectors-store.mjs';
 import {
@@ -63,13 +68,35 @@ function ensureModel(db, s) {
 const begin = (db) => db.exec('BEGIN IMMEDIATE');
 const commit = (db) => db.exec('COMMIT');
 const rollback = (db) => { try { db.exec('ROLLBACK'); } catch {} };
-export function registerEchoVectorModel(db, modelSpec) {
-  vectorsTableReady(db);
+export function registerEchoVectorModel(db, modelSpec, options = {}) {
   const s = normalizeSpec(modelSpec);
+  const opts = options || {};
+  // v2.6.2 统一写路由：若显式传 vectorDb 或同目录存在 vectors.sqlite，优先写入 vectors.sqlite，绝不制造双库分裂
+  if (opts.vectorDb) {
+    ensureVectorsSchema(opts.vectorDb);
+    begin(opts.vectorDb);
+    try { ensureVectorModelInDb(opts.vectorDb, s); commit(opts.vectorDb); }
+    catch (err) { rollback(opts.vectorDb); throw err; }
+    return { modelKey: s.modelKey, modelId: s.modelId, revision: s.revision, dimension: s.dimension, specSha256: s.specSha256, store: 'vectors.sqlite' };
+  }
+  if (opts.preferMetaOnly !== true) {
+    const extStore = openVectorsStoreForMetaDb(db, { readOnly: false });
+    if (extStore) {
+      try {
+        begin(extStore.db);
+        try { ensureVectorModelInDb(extStore.db, s); commit(extStore.db); }
+        catch (err) { rollback(extStore.db); throw err; }
+        return { modelKey: s.modelKey, modelId: s.modelId, revision: s.revision, dimension: s.dimension, specSha256: s.specSha256, store: 'vectors.sqlite' };
+      } finally {
+        extStore.close();
+      }
+    }
+  }
+  vectorsTableReady(db);
   begin(db);
   try { ensureModel(db, s); commit(db); }
   catch (err) { rollback(db); throw err; }
-  return { modelKey:s.modelKey, modelId:s.modelId, revision:s.revision, dimension:s.dimension, specSha256:s.specSha256 };
+  return { modelKey: s.modelKey, modelId: s.modelId, revision: s.revision, dimension: s.dimension, specSha256: s.specSha256, store: 'meta.sqlite' };
 }
 /**
  * 按「模型同一性 + 粒度」找已登记的向量模型。返回 null = 没登记过。
@@ -153,7 +180,6 @@ export function findEchoVectorModel(db, modelSpec, options = {}) {
 }
 
 export function putEchoSourceVectors(db, echoSourceId, modelSpec, rows, options) {
-  vectorsTableReady(db);
   if (typeof echoSourceId !== 'string' || !echoSourceId) fail('ECHO_VECTOR_SOURCE_REQUIRED','echoSourceId is required');
   if (!Array.isArray(rows)) fail('ECHO_VECTOR_ROWS_INVALID','rows must be an array');
   const s = normalizeSpec(modelSpec);
@@ -168,15 +194,72 @@ export function putEchoSourceVectors(db, echoSourceId, modelSpec, rows, options)
     const blob=vectorBytes(r.vector,s.dimension);
     return { wordOrd:r.wordOrd, contentHash:r.contentHash, blob, vectorSha256:sha256(blob) };
   });
+
+  // 无论写入 vectors.sqlite 还是 meta.sqlite，权威词表校验永远以 meta.sqlite 的 echo_words 为唯一真源
+  const verifyAuthoritativeWords = () => {
+    const selectWord = db.prepare('SELECT content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?');
+    for (const row of prepared) {
+      const word = selectWord.get(echoSourceId, row.wordOrd);
+      if (!word) fail('ECHO_VECTOR_WORD_NOT_FOUND', 'vector row has no matching authoritative ECHO word', { echoSourceId, wordOrd: row.wordOrd });
+      if (word.content_hash !== row.contentHash) fail('ECHO_VECTOR_STALE', 'source word content hash changed before vector commit', { echoSourceId, wordOrd: row.wordOrd, expected: word.content_hash, actual: row.contentHash });
+    }
+  };
+
+  // v2.6.2 统一写路由：同目录存在 vectors.sqlite（或显式传 vectorDb）时，统一写入 vectors.sqlite（含 int8 量化），绝不再写回 meta.sqlite 造成双库分裂
+  const writeToExternalVectorsDb = (vecDb) => {
+    verifyAuthoritativeWords();
+    let srcGen = null;
+    try {
+      const srcRow = db.prepare('SELECT generation FROM echo_index_sources WHERE echo_source_id=?').get(echoSourceId);
+      if (srcRow && Number.isFinite(Number(srcRow.generation))) srcGen = Number(srcRow.generation);
+    } catch { /* ignore */ }
+    ensureVectorsSchema(vecDb);
+    const now = new Date().toISOString();
+    begin(vecDb);
+    try {
+      ensureVectorModelInDb(vecDb, s);
+      if (mode === 'replace') vecDb.prepare('DELETE FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').run(echoSourceId, s.modelKey);
+      if (prepared.length > 0) {
+        upsertWordVectors(vecDb, prepared.map((row) => ({
+          echoSourceId,
+          wordOrd: row.wordOrd,
+          modelKey: s.modelKey,
+          sourceContentHash: row.contentHash,
+          vectorDimension: s.dimension,
+          vectorBlob: row.blob,
+          vectorSha256: row.vectorSha256,
+          createdAt: now,
+        })), { inTransaction: true, withQ8: true, now });
+      }
+      if (srcGen !== null) recordVectorsSourceGeneration(vecDb, echoSourceId, srcGen, now);
+      commit(vecDb);
+      invalidateVectorCache(db, echoSourceId, s.modelKey);
+    } catch (err) {
+      rollback(vecDb);
+      throw err;
+    }
+    return { echoSourceId, modelKey: s.modelKey, rows: prepared.length, mode, store: 'vectors.sqlite' };
+  };
+
+  if (opts.vectorDb) {
+    return writeToExternalVectorsDb(opts.vectorDb);
+  }
+  if (opts.preferMetaOnly !== true) {
+    const extStore = openVectorsStoreForMetaDb(db, { readOnly: false });
+    if (extStore) {
+      try {
+        return writeToExternalVectorsDb(extStore.db);
+      } finally {
+        extStore.close();
+      }
+    }
+  }
+
+  vectorsTableReady(db);
   begin(db);
   try {
     ensureModel(db,s);
-    const selectWord = db.prepare('SELECT content_hash FROM echo_words WHERE echo_source_id=? AND word_ord=?');
-    for (const row of prepared) {
-      const word = selectWord.get(echoSourceId,row.wordOrd);
-      if (!word) fail('ECHO_VECTOR_WORD_NOT_FOUND','vector row has no matching authoritative ECHO word',{echoSourceId,wordOrd:row.wordOrd});
-      if (word.content_hash !== row.contentHash) fail('ECHO_VECTOR_STALE','source word content hash changed before vector commit',{echoSourceId,wordOrd:row.wordOrd,expected:word.content_hash,actual:row.contentHash});
-    }
+    verifyAuthoritativeWords();
     if (mode==='replace') db.prepare('DELETE FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').run(echoSourceId,s.modelKey);
     const insert=db.prepare('INSERT INTO echo_word_vectors (echo_source_id,word_ord,model_key,source_content_hash,vector_dimension,vector_blob,vector_sha256,created_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(echo_source_id,word_ord,model_key) DO UPDATE SET source_content_hash=excluded.source_content_hash,vector_dimension=excluded.vector_dimension,vector_blob=excluded.vector_blob,vector_sha256=excluded.vector_sha256,created_at=excluded.created_at');
     const now=new Date().toISOString();
@@ -185,11 +268,46 @@ export function putEchoSourceVectors(db, echoSourceId, modelSpec, rows, options)
     // ★ 同进程写完立刻失效，否则会读到旧矩阵。
     invalidateVectorCache(db, echoSourceId, s.modelKey);
   } catch(err) { rollback(db); throw err; }
-  return { echoSourceId, modelKey:s.modelKey, rows:prepared.length, mode };
+  return { echoSourceId, modelKey:s.modelKey, rows:prepared.length, mode, store: 'meta.sqlite' };
 }
-export function deleteEchoSourceVectors(db, echoSourceId, modelKey) {
-  vectorsTableReady(db);
+export function deleteEchoSourceVectors(db, echoSourceId, modelKey, options = {}) {
   if (typeof echoSourceId!=='string' || !echoSourceId) fail('ECHO_VECTOR_SOURCE_REQUIRED','echoSourceId is required');
+  const opts = options || {};
+  let externalDeleted = 0;
+  const deleteInVecDb = (vecDb) => {
+    begin(vecDb);
+    try {
+      const result = modelKey === undefined
+        ? vecDb.prepare('DELETE FROM echo_word_vectors WHERE echo_source_id=?').run(echoSourceId)
+        : vecDb.prepare('DELETE FROM echo_word_vectors WHERE echo_source_id=? AND model_key=?').run(echoSourceId, modelKey);
+      commit(vecDb);
+      return Number(result.changes || 0);
+    } catch (err) {
+      rollback(vecDb);
+      throw err;
+    }
+  };
+  if (opts.vectorDb) {
+    externalDeleted = deleteInVecDb(opts.vectorDb);
+    invalidateVectorCache(db, echoSourceId);
+    return externalDeleted;
+  }
+  if (opts.preferMetaOnly !== true) {
+    const extStore = openVectorsStoreForMetaDb(db, { readOnly: false });
+    if (extStore) {
+      try {
+        externalDeleted = deleteInVecDb(extStore.db);
+      } finally {
+        extStore.close();
+      }
+    }
+  }
+  const hasMetaTables = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('echo_vector_models','echo_word_vectors')").get().n === 2;
+  if (!hasMetaTables) {
+    invalidateVectorCache(db, echoSourceId);
+    return externalDeleted;
+  }
+  vectorsTableReady(db);
   begin(db);
   try {
     const result = modelKey === undefined
@@ -199,7 +317,7 @@ export function deleteEchoSourceVectors(db, echoSourceId, modelKey) {
     commit(db);
     // ★ 删完立刻失效（不传 modelKey = 该源所有维度都清），否则同进程还会读到旧矩阵。
     invalidateVectorCache(db, echoSourceId);
-    return Number(result.changes);
+    return externalDeleted + Number(result.changes || 0);
   } catch (err) { rollback(db); throw err; }
 }
 function resolveWordPtrForVectorHit(metaDb, libraryDir, sourceNamespaces, echoSourceId, wordOrd, expectedHash) {
@@ -292,26 +410,108 @@ function searchViaExternalVectorsStore(metaDb, vecDb, queryVector, o) {
   };
 }
 
+function hasMetaWordVectors(metaDb, modelKey, echoSourceId = null) {
+  try {
+    const hasTable = metaDb.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='echo_word_vectors'").get();
+    if (!hasTable) return { count: 0, maxOrd: -1 };
+    const row = echoSourceId
+      ? metaDb.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE model_key=? AND echo_source_id=?').get(modelKey, echoSourceId)
+      : metaDb.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE model_key=?').get(modelKey);
+    return { count: Number(row && row.n) || 0, maxOrd: Number(row && row.m) ?? -1 };
+  } catch {
+    return { count: 0, maxOrd: -1 };
+  }
+}
+
+function getExtWordVectorsStats(vecDb, modelKey, echoSourceId = null) {
+  try {
+    const hasTable = vecDb.prepare("SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='echo_word_vectors'").get();
+    if (!hasTable) return { count: 0, maxOrd: -1 };
+    const row = echoSourceId
+      ? vecDb.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE model_key=? AND echo_source_id=?').get(modelKey, echoSourceId)
+      : vecDb.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(word_ord), -1) AS m FROM echo_word_vectors WHERE model_key=?').get(modelKey);
+    return { count: Number(row && row.n) || 0, maxOrd: Number(row && row.m) ?? -1 };
+  } catch {
+    return { count: 0, maxOrd: -1 };
+  }
+}
+
+function searchViaExternalWithSafeFallback(metaDb, vecDb, queryVector, o) {
+  // 半迁移滞后检测（仅针对词级向量场景；若外部明确指定 table='windows' 则直接走外部）
+  const wantTable = o.table || 'auto';
+  const metaStats = wantTable === 'windows' || wantTable === 'echo_word_windows'
+    ? { count: 0, maxOrd: -1 }
+    : hasMetaWordVectors(metaDb, o.modelKey, o.echoSourceId || null);
+  const extStats = wantTable === 'windows' || wantTable === 'echo_word_windows'
+    ? { count: 0, maxOrd: -1 }
+    : getExtWordVectorsStats(vecDb, o.modelKey, o.echoSourceId || null);
+  const extLagsBehindMeta = metaStats.count > 0 && (extStats.count < metaStats.count || extStats.maxOrd < metaStats.maxOrd);
+
+  // 检查 vectors.sqlite 记录的 source_generation 是否落后于 meta.sqlite 当前权威 generation
+  let extGenLags = false;
+  if (metaStats.count > 0 && o.echoSourceId) {
+    try {
+      const auth = readEchoAuthority(metaDb, o.echoSourceId, 'ECHO_VECTOR_STALE');
+      const genRow = vecDb.prepare('SELECT v FROM vectors_store_meta WHERE k=?').get('source_generation:' + String(o.echoSourceId));
+      if (genRow && Number.isFinite(Number(genRow.v)) && Number(genRow.v) < auth.generation) {
+        extGenLags = true;
+      }
+    } catch { /* ignore */ }
+  }
+
+  if (extLagsBehindMeta || extGenLags) {
+    // 尝试安全回退到 meta.sqlite：meta 路径会对 generation、覆盖完整性与每行 content_hash 做全量严格校验
+    try {
+      return searchEchoSourceVectorsInMeta(metaDb, queryVector, o, 'meta.sqlite (fallback-from-stale-tiered)');
+    } catch (metaErr) {
+      // meta 侧同样漂移/不完整时，绝不静默返回过旧数据，抛出严格错误
+      if (extGenLags || (metaErr && metaErr.code === 'ECHO_VECTOR_STALE')) {
+        throw metaErr;
+      }
+    }
+  }
+
+  try {
+    return searchViaExternalVectorsStore(metaDb, vecDb, queryVector, o);
+  } catch (extErr) {
+    if (extErr && extErr.code === 'ECHO_VECTOR_STALE' && metaStats.count > 0) {
+      // vectors.sqlite 停摆在旧代导致 content_hash 失配：仅当 meta.sqlite 持有与当前权威 generation + content_hash 逐条严格一致的热向量时才安全回退
+      try {
+        return searchEchoSourceVectorsInMeta(metaDb, queryVector, o, 'meta.sqlite (fallback-from-stale-tiered)');
+      } catch {
+        throw extErr;
+      }
+    }
+    throw extErr;
+  }
+}
+
 export function searchEchoSourceVectors(db, queryVector, options) {
   const o = options || {};
   if (typeof o.modelKey !== 'string' || !isHash(o.modelKey)) fail('ECHO_VECTOR_MODEL_REQUIRED', 'modelKey is required');
 
-  // v2.0.0：若存在独立向量分库 vectors.sqlite（或显式传入 vectorDb）且含目标模型，优先走两阶段低内存检索。
+  // v2.0.0 + v2.6.2：若存在独立向量分库 vectors.sqlite（或显式传入 vectorDb）且含目标模型，优先走两阶段低内存检索；
+  // 若处于半迁移过渡态且 vectors.sqlite 滞后/陈旧，仅在 meta.sqlite 逐条严格校验通过时安全回退。
   if (o.vectorDb) {
     const extModel = o.vectorDb.prepare('SELECT 1 AS x FROM echo_vector_models WHERE model_key=?').get(o.modelKey);
-    if (extModel) return searchViaExternalVectorsStore(db, o.vectorDb, queryVector, o);
+    if (extModel) return searchViaExternalWithSafeFallback(db, o.vectorDb, queryVector, o);
   } else if (o.preferMetaOnly !== true) {
     const vecPath = resolveVectorsDbForMetaDb(db);
     if (vecPath) {
       const extStore = openVectorsStore(vecPath, { readOnly: true });
       try {
         const extModel = extStore.db.prepare('SELECT 1 AS x FROM echo_vector_models WHERE model_key=?').get(o.modelKey);
-        if (extModel) return searchViaExternalVectorsStore(db, extStore.db, queryVector, o);
+        if (extModel) return searchViaExternalWithSafeFallback(db, extStore.db, queryVector, o);
       } finally {
         extStore.close();
       }
     }
   }
+
+  return searchEchoSourceVectorsInMeta(db, queryVector, o, 'meta.sqlite');
+}
+
+function searchEchoSourceVectorsInMeta(db, queryVector, o, storeLabel = 'meta.sqlite') {
 
   vectorsTableReady(db);
   const requestedAuthority = o.echoSourceId ? readEchoAuthority(db, o.echoSourceId, 'ECHO_VECTOR_STALE') : null;
@@ -392,5 +592,5 @@ export function searchEchoSourceVectors(db, queryVector, options) {
   for (const source of selectedSources) authorities.set(source.echo_source_id, readEchoAuthority(db, source.echo_source_id, 'ECHO_VECTOR_STALE'));
   const authority = requestedAuthority || (selectedSources.length === 1 ? authorities.get(selectedSources[0].echo_source_id) : null);
   const snapshotId = authority ? 'vector:' + authority.sourceId + ':' + o.modelKey + ':g' + authority.generation : null;
-  return { modelKey:o.modelKey, authority: authority ? { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId } : null, generation: authority ? authority.generation : undefined, state: authority ? authority.state : undefined, authorities: Array.from(authorities.values()).map((a) => ({ sourceId:a.sourceId, generation:a.generation, state:a.state, snapshotId:'vector:' + a.sourceId + ':' + o.modelKey + ':g' + a.generation })), results:top.map((r)=>({echoSourceId:r.echoSourceId,ptr:r.ptr,score:r.score})) };
+  return { modelKey:o.modelKey, store: storeLabel, authority: authority ? { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId } : null, generation: authority ? authority.generation : undefined, state: authority ? authority.state : undefined, authorities: Array.from(authorities.values()).map((a) => ({ sourceId:a.sourceId, generation:a.generation, state:a.state, snapshotId:'vector:' + a.sourceId + ':' + o.modelKey + ':g' + a.generation })), results:top.map((r)=>({echoSourceId:r.echoSourceId,ptr:r.ptr,score:r.score})) };
 }

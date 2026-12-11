@@ -1,13 +1,13 @@
 use crate::config::validate_target_url;
 use crate::models::{
-    AnswerQuestionResponse, AttachmentRefDto, AttachmentStageResponseDto, AurabotStatusResponse,
-    AutonomyResponse, AvatarsListResponse,
+    AnswerQuestionResponse, AurabotActionResponse, AurabotStatusResponse, AutonomyResponse,
+    AvatarsListResponse,
     CleanupResponse, ConfigSaveResponse, ConfigViewResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
     EchoDoctorResponse, EchoGraphResponse, EchoLiveResponse, EchoOpenResponse, EchoSearchResponse,
     EchoSentinelResponse, EventsResponse, FederationDeliverResponse, FederationMessagesResponse,
     FederationPeersResponse, FederationSendRequest, FederationWorkspacesResponse,
-    GenericActionResponse, GrantReadPathsResponseDto, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
+    GenericActionResponse, GraphEnrichResponse, GraphTopologyResponse, HarnessAbortResponse,
     HarnessCompactResponse, HarnessStatusResponse, HarnessSteerResponse, HarnessesResponse,
     HealthResponse, HmmActionResponse, HmmCandidateDecideResponse, HmmCandidatesResponse,
     HmmObserveResponse, HmmStateResponse, HuanqiAutoResponse, HuanqiInterveneResponse,
@@ -22,17 +22,30 @@ use crate::models::{
     SetupSaveResponse, SetupStatusResponse, SoulArkResponse, StatusResponse,
     StorageMaintainResponse, TieredStorageHealthResponse, TurnRequest, TurnStreamEvent,
     VitalsResponse, WakerDecideRequest, WakerDecideResponse, WakerResponse,
-    CommitteeGraphResponse, CommitteeOverviewResponse, DejaVuActionResponse, DejaVuCardsResponse,
-    DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse, DejaVuEventsResponse,
-    DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse, SwarmOverviewResponse,
+    CommitteeGraphResponse, CommitteeOverviewResponse, CoreRestartResponse, DejaVuActionResponse,
+    DejaVuCardsResponse, DejaVuContinuityPreviewResponse, DejaVuContinuityStatusResponse,
+    DejaVuEventsResponse, DejaVuRecallResponse, DejaVuSeedsResponse, DejaVuStatusResponse,
+    ArtifactDetailResponse, ArtifactListResponse, ArtifactReviewResponse,
+    CognitiveFeedbackResponse, CognitiveOverviewResponse, CognitiveQueryResponse,
+    CognitiveTimelineResponse, SwarmActionResponse, SwarmDetailResponse, SwarmOverviewResponse,
+    TeamActionResponse, TeamInstanceDetailResponse, TeamInstancesResponse, TeamOverviewResponse,
+    ThemeActiveSyncRequest, ThemeActiveSyncResponse, ThemeDeleteResponse, ThemeImportResponse,
+    ThemeOverridesRemoteDto, ThemePackageResponse, ThemePreparePrResponse, ThemesCatalogResponse,
+    ToolOutputResponse, UpdateApplyResponse, UpdateCheckResponse, UpdateDownloadStatus,
+    ContextHuanqiResponse, ContextVitalsResponse, MicroRigValidateResponse,
+    EchoV31HygienePurifyResponse, EchoV31HygieneRestoreResponse, EchoV31HygieneScanResponse,
+    EchoV31OverviewResponse, EchoV31ResolveBlindspotResponse, EchoV31SetConditionResponse,
+    EchoEmbedderActionResponse, EchoEmbedderStatusResponse,
+    HarnessPresetsResponse, SessionPresetResponse,
 };
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -98,6 +111,115 @@ impl EchoSurface {
             Self::Summaries => "压缩摘要",
         }
     }
+}
+
+/// 本机 Cross-Encoder 精排硬件画像（脱敏，对齐 `GET /api/echo/reranker/status` 的 `hardware` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerHardwareProfile {
+    pub platform: String,
+    pub arch: String,
+    pub cpu_cores: u32,
+    pub total_ram_gb: f64,
+    pub has_discrete_gpu: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_vram_mb: u64,
+    pub gpu_vendor: Option<String>,
+    pub probe_source: Option<String>,
+    pub summary: String,
+    pub detected_at: Option<String>,
+}
+
+/// 硬件感知精排推荐结论（对齐 `recommendation` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerRecommendation {
+    pub recommended_tier: String,
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub execution_mode: String,
+    pub headline: String,
+    pub reason: String,
+    pub summary: String,
+}
+
+/// 三档精排模型规格与本机安装态（对齐 `tiers[]` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerTierInfo {
+    pub tier: String,
+    pub model_id: Option<String>,
+    pub display_name: String,
+    pub short_name: String,
+    pub approx_size_mb: u64,
+    pub latency_hint: String,
+    pub recommended_for: String,
+    pub strengths: String,
+    pub recommended: bool,
+    pub installed: bool,
+    pub installed_bytes: u64,
+    pub missing_files: Vec<String>,
+    pub installed_at: Option<String>,
+}
+
+/// 受控按需下载实时进度快照（对齐 `download` 字段）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerDownloadProgress {
+    pub state: String,
+    pub active_tier: Option<String>,
+    pub use_mirror: bool,
+    pub current_file: Option<String>,
+    pub files_completed: u32,
+    pub files_total: u32,
+    pub bytes_downloaded: u64,
+    pub bytes_total: u64,
+    pub pct: u32,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub error: Option<String>,
+}
+
+/// `GET /api/echo/reranker/status` 响应体。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerStatusResponse {
+    pub ok: bool,
+    pub hardware: Option<RerankerHardwareProfile>,
+    pub recommendation: Option<RerankerRecommendation>,
+    pub tiers: Vec<RerankerTierInfo>,
+    pub installed_tiers: Vec<String>,
+    pub active_installed_tier: Option<String>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub mirror_default: Option<bool>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub ms: Option<u64>,
+}
+
+/// `POST /api/echo/reranker/{install,cancel,uninstall}` 通用业务回执。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RerankerActionResponse {
+    pub ok: bool,
+    pub accepted: bool,
+    pub busy: bool,
+    pub cancelled: bool,
+    pub removed: bool,
+    pub tier: Option<String>,
+    pub use_mirror: Option<bool>,
+    pub reason: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub installed_tiers: Option<Vec<String>>,
+    pub download: Option<RerankerDownloadProgress>,
+    pub ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +292,46 @@ pub enum ApiEvent {
         key: &'static str,
         bytes: Vec<u8>,
     },
+    RerankerStatus {
+        force_refresh: bool,
+        result: Result<RerankerStatusResponse, String>,
+    },
+    RerankerInstall {
+        tier: String,
+        use_mirror: bool,
+        result: Result<RerankerActionResponse, String>,
+    },
+    RerankerCancel(Result<RerankerActionResponse, String>),
+    RerankerUninstall {
+        tier: String,
+        result: Result<RerankerActionResponse, String>,
+    },
+    EchoV3ObservatorySnapshot(Result<serde_json::Value, String>),
+    EchoV3Recall(Result<serde_json::Value, String>),
+    EchoV3Action(Result<serde_json::Value, String>),
+    EchoV31Overview(Result<EchoV31OverviewResponse, String>),
+    EchoV31HygieneScan(Result<EchoV31HygieneScanResponse, String>),
+    EchoV31HygienePurify(Result<EchoV31HygienePurifyResponse, String>),
+    EchoV31HygieneRestore(Result<EchoV31HygieneRestoreResponse, String>),
+    EchoV31SetCondition(Result<EchoV31SetConditionResponse, String>),
+    EchoV31ResolveBlindspot {
+        topic: String,
+        result: Result<EchoV31ResolveBlindspotResponse, String>,
+    },
+    EchoEmbedderStatus(Result<EchoEmbedderStatusResponse, String>),
+    EchoEmbedderInstall {
+        tier: String,
+        use_mirror: bool,
+        result: Result<EchoEmbedderActionResponse, String>,
+    },
+    EchoEmbedderActivate {
+        tier: String,
+        result: Result<EchoEmbedderActionResponse, String>,
+    },
+    EchoEmbedderBuildWindows {
+        tier: String,
+        result: Result<EchoEmbedderActionResponse, String>,
+    },
 }
 
 /// v1.6.0 全量主程序对齐扩展事件通道（含真 SSE 流式 `/api/turn`）。
@@ -181,48 +343,9 @@ pub enum ApiEvent {
 pub enum ApiExtEvent {
     // ── 1. 真 SSE 流式对话 / 会话 / Harness Steer & Abort / Prompt ──
     TurnStream(TurnStreamEvent),
-    CompanionState(Result<crate::models::CompanionStateResponse, String>),
-    CompanionPersona(Result<crate::models::CompanionPersonaResponse, String>),
-    CompanionPersonaSaved(Result<crate::models::CompanionPersonaResponse, String>),
-    CompanionConfigSaved(Result<crate::models::CompanionStateResponse, String>),
-    CompanionAsrResult(Result<crate::models::CompanionAsrResponse, String>),
-    CompanionBusCommands(Result<crate::models::CompanionBusCommandsResponse, String>),
-    CompanionBusInvoked(Result<crate::models::CompanionBusInvokeResponse, String>),
-    /// 探测 Soul 官方语音播报接口状态 (`GET /api/notify/status`)
-    PetNotifyStatus(crate::pet_tts::PetTtsCapability),
-    /// 通过 Soul 官方 `POST /api/notify/tts` + `GET /api/notify/audio/<id>` 合成并拉取的 WAV
-    PetTtsAudioReady {
-        seq: u64,
-        result: Result<(String, Vec<u8>), String>,
-    },
-    /// Batch 2：多会话并发状态监听实时快照
-    CompanionWatchSnapshot(crate::models::CompanionWatchSnapshotDto),
-    /// Batch 2：LLM 自主决策生成的主动提醒
-    CompanionWatchReminder(crate::models::CompanionWatchReminderDto),
-    /// Batch 2：模拟试测提醒回执
-    CompanionWatchTestResult(Result<Option<crate::models::CompanionWatchReminderDto>, String>),
-    /// 宿主静默 P3 电脑状态上报回执（供设置小窗实时展示感知状态）
-    CompanionDesktopReportAck(Result<crate::models::CompanionDesktopReportAckDto, String>),
-    /// 宿主静默 P3 休闲搭话一键试测回执
-    CompanionDesktopTestResult(Result<Option<crate::models::CompanionWatchReminderDto>, String>),
-    /// Phase 1：后台委派状态快照（`GET /api/companion/delegation/status` 或监听流推送）
-    CompanionDelegationStatus(Result<crate::models::DelegationStatusDto, String>),
-    /// Phase 1：显式切换双脑模式回执（`POST /api/companion/brain-mode`）
-    CompanionBrainModeSet(Result<crate::models::DelegationActionResponseDto, String>),
-    /// Phase 1：中止后台委派任务回执（`POST /api/companion/delegation/abort`）
-    CompanionDelegationAborted(Result<crate::models::DelegationActionResponseDto, String>),
-    /// Phase 1：替换排队中的委派任务回执（`POST /api/companion/delegation/replace`）
-    CompanionDelegationReplaced(Result<crate::models::DelegationActionResponseDto, String>),
-    /// Phase 1：关闭柔接管面板并触发 0-LLM 回灌回执（`POST /api/companion/delegation/close-modal`）
-    CompanionDelegationModalClosed(Result<crate::models::CloseModalResponseDto, String>),
-    /// Phase 2：0-Token 多模态暂存图片异步上传回执（`POST /api/attachments/stage`）
-    AttachmentStaged {
-        client_id: String,
-        result: Result<AttachmentRefDto, String>,
-    },
-    /// Phase 2：会话级外部只读路径白名单授权回执（`POST /api/companion/grant-read-paths`）
-    ReadPathsGranted {
-        result: Result<GrantReadPathsResponseDto, String>,
+    TurnStreamSession {
+        session_id: String,
+        event: TurnStreamEvent,
     },
     TurnSteer(Result<HarnessSteerResponse, String>),
     TurnAbort(Result<HarnessAbortResponse, String>),
@@ -238,6 +361,10 @@ pub enum ApiExtEvent {
         result: Result<Value, String>,
     },
     SessionDeleted {
+        session_id: String,
+        result: Result<Value, String>,
+    },
+    SessionUpdated {
         session_id: String,
         result: Result<Value, String>,
     },
@@ -264,6 +391,10 @@ pub enum ApiExtEvent {
         result: Result<WakerDecideResponse, String>,
     },
     AurabotStatus(Result<AurabotStatusResponse, String>),
+    AurabotAction {
+        action: String,
+        result: Result<AurabotActionResponse, String>,
+    },
 
     // ── 3. 设置 / LLM 供应商与模型 / 首启向导 / 手机配对 ──
     Config(Result<ConfigViewResponse, String>),
@@ -360,6 +491,133 @@ pub enum ApiExtEvent {
         result: Result<CommitteeGraphResponse, String>,
     },
     SwarmOverview(Result<SwarmOverviewResponse, String>),
+
+    // ── 9. v2.2 ToolOutput 完整展开 / Artifact 审批 / Swarm 指挥台 / Core 一键重启 ──
+    ToolOutput {
+        output_ref: String,
+        result: Result<ToolOutputResponse, String>,
+    },
+    ArtifactsList(Result<ArtifactListResponse, String>),
+    ArtifactDetail {
+        artifact_id: String,
+        result: Result<ArtifactDetailResponse, String>,
+    },
+    ArtifactReviewed {
+        artifact_id: String,
+        result: Result<ArtifactReviewResponse, String>,
+    },
+    SwarmsList(Result<SwarmOverviewResponse, String>),
+    SwarmDetail {
+        swarm_id: String,
+        result: Result<SwarmDetailResponse, String>,
+    },
+    SwarmAction {
+        swarm_id: String,
+        action: String,
+        result: Result<SwarmActionResponse, String>,
+    },
+    CoreRestarted(Result<CoreRestartResponse, String>),
+
+    // ── 10. v2.2 原生融合智能体团队 (/api/team/*) 与原生认知哨兵 (/api/cognitive/*) ──
+    TeamOverview(Result<TeamOverviewResponse, String>),
+    TeamInstances(Result<TeamInstancesResponse, String>),
+    TeamDetail {
+        kind: String,
+        id: String,
+        result: Result<TeamInstanceDetailResponse, String>,
+    },
+    TeamSteered {
+        kind: String,
+        id: String,
+        result: Result<TeamActionResponse, String>,
+    },
+    TeamKilled {
+        kind: String,
+        id: String,
+        result: Result<TeamActionResponse, String>,
+    },
+    CognitiveOverview(Result<CognitiveOverviewResponse, String>),
+    CognitiveQuery(Result<CognitiveQueryResponse, String>),
+    CognitiveTimeline(Result<CognitiveTimelineResponse, String>),
+    CognitiveFeedback(Result<CognitiveFeedbackResponse, String>),
+
+    // ── 11. v2.4 主题中心可选在线同步 (/api/themes & /api/themes/active) ──
+    ThemesCatalog(Result<ThemesCatalogResponse, String>),
+    ThemeSynced(Result<ThemeActiveSyncResponse, String>),
+    ThemePackaged(Result<ThemePackageResponse, String>),
+    ThemeImported(Result<ThemeImportResponse, String>),
+    ThemePrPrepared(Result<ThemePreparePrResponse, String>),
+    MicroRigValidated(Result<MicroRigValidateResponse, String>),
+    ThemeDeleted {
+        id: String,
+        result: Result<ThemeDeleteResponse, String>,
+    },
+
+    // ── 11b. v2.5 提案 C：上下文肺活量与一键优雅换气 (/api/context/*) ──
+    ContextVitals(Result<ContextVitalsResponse, String>),
+    ContextHuanqi(Result<ContextHuanqiResponse, String>),
+
+    // ── 12. v2.5 无痛检测更新 (/api/update/*) ──
+    UpdateChecked {
+        force: bool,
+        result: Result<UpdateCheckResponse, String>,
+    },
+    UpdateDownloadStarted(Result<UpdateDownloadStatus, String>),
+    UpdateDownloadStatus(Result<UpdateDownloadStatus, String>),
+    UpdateApplied(Result<UpdateApplyResponse, String>),
+
+    // ── 13. v2.5 Wave 5 AuraBot Rust 原生控制面 (/api/aurabot/rust/*) ──
+    AurabotRustStatus(Result<Value, String>),
+    AurabotRustConfig(Result<Value, String>),
+    AurabotRustConfigSaved(Result<Value, String>),
+    AurabotRustPersonas(Result<Value, String>),
+    AurabotRustPersonaSaved(Result<Value, String>),
+    AurabotRustSimulate(Result<Value, String>),
+    AurabotRustLogs(Result<Value, String>),
+    AurabotRustUsage(Result<Value, String>),
+    AurabotRustBackup(Result<Value, String>),
+    AurabotRustStickers(Result<Value, String>),
+    AurabotRustModules(Result<Value, String>),
+    AurabotRustTtsTest(Result<Value, String>),
+
+    // ── 14. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
+    GithubStatus(Result<Value, String>),
+    GithubInstallHint(Result<Value, String>),
+    GithubAuthLogin(Result<Value, String>),
+    GithubDiagnostics(Result<Value, String>),
+    GithubIssueCreated(Result<Value, String>),
+    GithubThemePrCreated(Result<Value, String>),
+    ThemeStoreCatalog(Result<Value, String>),
+    ThemeStoreInstalled {
+        id: String,
+        result: Result<Value, String>,
+    },
+    ThemeStoreUninstalled {
+        id: String,
+        result: Result<Value, String>,
+    },
+    ThemeStoreExternalAsset {
+        theme_id: String,
+        result: Result<Value, String>,
+    },
+    AlwaysOnStatus(Result<Value, String>),
+    AlwaysOnEmotion(Result<Value, String>),
+    AlwaysOnAction {
+        action: String,
+        result: Result<Value, String>,
+    },
+    /// v3.2.0 原生 Harness 运行预设列表（`GET /api/harness/presets`）
+    HarnessPresets(Result<HarnessPresetsResponse, String>),
+    /// v3.2.0 查询指定会话的 Preset 与按需 PTC 开关状态（`GET /api/harness/session/preset`）
+    SessionPreset {
+        session_id: String,
+        result: Result<SessionPresetResponse, String>,
+    },
+    /// v3.2.0 切换指定会话的 Preset 或按需 PTC 开关回执（`POST /api/harness/session/preset`）
+    SessionPresetSet {
+        session_id: String,
+        result: Result<SessionPresetResponse, String>,
+    },
 }
 
 /// 向后兼容且便于调用方按 `ApiClient` 引用的统一类型别名。
@@ -380,8 +638,6 @@ pub struct ApiHub {
     tx_ext: Sender<ApiExtEvent>,
     rx_ext: Receiver<ApiExtEvent>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
-    watch_started: Arc<std::sync::atomic::AtomicBool>,
-    watch_ignore_session: Arc<Mutex<Option<String>>>,
 }
 
 impl ApiHub {
@@ -406,8 +662,6 @@ impl ApiHub {
             tx_ext,
             rx_ext,
             repaint_ctx: Arc::new(Mutex::new(None)),
-            watch_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            watch_ignore_session: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -463,108 +717,12 @@ impl ApiHub {
         });
     }
 
-    /// Phase 0 受控附件二进制暂存上传：`POST /api/attachments/stage`。
-    /// - 以 raw binary 流直传，不经过 JSON base64 膨胀；
-    /// - 强制走 `x-soul-token` 鉴权头，携带 `Content-Type: <mime>` 及可选 `x-attachment-filename` / `x-session-id`；
-    /// - 精确解析 200 / 413 / 415 / 401 等结构化回执。
-    #[allow(dead_code)]
-    pub fn stage_attachment_bytes(
-        &self,
-        bytes: Vec<u8>,
-        mime: &str,
-        filename: Option<&str>,
-        session_id: Option<&str>,
-    ) -> Result<AttachmentRefDto, String> {
-        let cfg = Arc::clone(&self.cfg);
-        let mime_owned = mime.trim().to_string();
-        let filename_owned = filename.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let session_owned = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-
-        self.rt.block_on(async move {
-            stage_attachment_bytes_async(&cfg, bytes, mime_owned, filename_owned, session_owned)
-                .await
-        })
-    }
-
-    /// Phase 2：异步非阻塞暂存多模态图片附件（`POST /api/attachments/stage`，0 LLM 调用）。
-    #[allow(dead_code)]
-    pub fn stage_attachment_async(
-        &self,
-        client_id: String,
-        filename: String,
-        mime: String,
-        bytes: Vec<u8>,
-    ) {
-        self.stage_attachment_async_with_session(client_id, filename, mime, bytes, None);
-    }
-
-    /// Phase 2：异步非阻塞暂存多模态图片附件（可选绑定会话 ID，通过 `ApiExtEvent::AttachmentStaged` 回传）。
-    #[allow(dead_code)]
-    pub fn stage_attachment_async_with_session(
-        &self,
-        client_id: String,
-        filename: String,
-        mime: String,
-        bytes: Vec<u8>,
-        session_id: Option<String>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let filename_owned = Some(filename.trim().to_string()).filter(|s| !s.is_empty());
-        let session_owned = session_id
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        self.rt.spawn(async move {
-            let res =
-                stage_attachment_bytes_async(&cfg, bytes, mime, filename_owned, session_owned)
-                    .await;
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::AttachmentStaged {
-                    client_id,
-                    result: res,
-                },
-            );
-        });
-    }
-
-    /// Phase 2：登记会话级只读外部路径白名单（`POST /api/companion/grant-read-paths`，Header-only `X-Soul-Token`）。
-    #[allow(dead_code)]
-    pub fn grant_read_paths(&self, session_id: String, paths: Vec<String>) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let clean_paths: Vec<String> = paths
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({
-                "sessionId": session_id,
-                "paths": clean_paths,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<GrantReadPathsResponseDto>(
-                &cfg,
-                Method::POST,
-                "/api/companion/grant-read-paths",
-                Some(body),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::ReadPathsGranted { result: res });
-        });
-    }
-
     pub fn fetch_health(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let t0 = Instant::now();
-            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(4)).await;
+            let res = get_json::<HealthResponse>(&cfg, "/api/health", Duration::from_secs(6)).await;
             let _ = tx.send(ApiEvent::Health {
                 result: res,
                 latency_ms: t0.elapsed().as_millis() as u64,
@@ -1656,6 +1814,40 @@ impl ApiHub {
         });
     }
 
+    /// 更新会话元信息（`PATCH /api/sessions/<id>`：支持重命名、置顶/取消置顶）。
+    pub fn patch_session(&self, session_id: String, title: Option<String>, pinned: Option<bool>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/sessions/{}", encode_segment(&session_id));
+            let mut obj = serde_json::Map::new();
+            if let Some(t) = title {
+                obj.insert("title".into(), json!(t));
+            }
+            if let Some(p) = pinned {
+                obj.insert("pinned".into(), json!(p));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::PATCH,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionUpdated {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
     /// 按协议探测指定端点上的可用模型清单（`POST /api/llm/probe-models`）。
     pub fn probe_models(
         &self,
@@ -1749,6 +1941,7 @@ impl ApiHub {
     }
 
     /// 保存指定供应商的快捷模型清单（`POST /api/llm/provider-models`）。
+    #[allow(dead_code)]
     pub fn save_provider_models(&self, provider: String, models: Vec<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -1767,17 +1960,51 @@ impl ApiHub {
         });
     }
 
-    /// 读取会话尾部帧（`GET /api/session/:id/frames?tail=<limit>`，自动走 Rust 内核高速尾读）。
+    /// 保存指定供应商的逐模型结构化配置与能力覆写（`POST /api/llm/provider-models`，热生效）。
+    pub fn save_provider_models_structured(
+        &self,
+        provider: String,
+        models: Vec<String>,
+        model_overrides: serde_json::Map<String, Value>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            // ★ models 固定传纯字符串数组，详细能力覆写放 modelOverrides：
+            //   新 Core (v2.5+) 两者合并写入完整结构化能力；旧 Core (v2.4.x) 也绝不会把对象转成 "[object Object]"
+            let body = json!({
+                "provider": provider,
+                "models": models,
+                "modelOverrides": Value::Object(model_overrides),
+            });
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/llm/provider-models",
+                Some(serde_json::to_vec(&body).unwrap_or_default()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ProviderModelsSaved(res));
+        });
+    }
+
+    /// 读取会话尾部帧（`GET /api/session/:id/frames?tail=<limit>`；当 `limit == 0` 时拉取全量历史帧）。
     #[allow(dead_code)]
     pub fn fetch_session_frames(&self, session_id: String, limit: usize) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let tail = limit.clamp(1, 2000);
-            let ep = format!("/api/session/{}/frames?tail={tail}", encode_segment(&session_id));
+            let ep = if limit == 0 {
+                format!("/api/session/{}/frames", encode_segment(&session_id))
+            } else {
+                let tail = limit.clamp(1, 2000);
+                format!("/api/session/{}/frames?tail={tail}", encode_segment(&session_id))
+            };
             let res =
-                get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(8)).await;
+                get_json::<SessionFramesResponse>(&cfg, &ep, Duration::from_secs(10)).await;
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -1945,6 +2172,679 @@ impl ApiHub {
             )
             .await;
             send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotStatus(res));
+        });
+    }
+
+    /// 热重载全部或指定 AuraBot 模块（纯 Rust 控制面：`POST /api/aurabot/rust/api/modules/reload`）。
+    pub fn reload_aurabot_module(&self, module_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body_bytes =
+                serde_json::to_vec(&serde_json::json!({ "id": module_id.unwrap_or_default() }))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/modules/reload",
+                Some(body_bytes),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: "modules_reload".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 启动、停止或附着注入 SnowLuma 网关（纯 Rust 控制面：`POST /api/aurabot/rust/api/snowluma/{start|stop|attach}`）。
+    pub fn aurabot_snowluma_action(&self, action: &str) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let normalized = match action.trim().to_ascii_lowercase().as_str() {
+            "stop" => "stop",
+            "attach" => "attach",
+            _ => "start",
+        };
+        let path = format!("/api/aurabot/rust/api/snowluma/{normalized}");
+        let action_tag = format!("snowluma_{normalized}");
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                &path,
+                Some(b"{}".to_vec()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: action_tag,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 触发 AuraBot 自测发送（纯 Rust 控制面：`POST /api/aurabot/rust/api/test-send`）。
+    pub fn aurabot_test_send(&self, target_qq: Option<String>, text: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let mut obj = serde_json::Map::new();
+        if let Some(qq) = target_qq.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            obj.insert("targetQq".to_string(), Value::String(qq.clone()));
+            obj.insert("userId".to_string(), Value::String(qq));
+        }
+        if let Some(msg) = text.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            obj.insert("text".to_string(), Value::String(msg.clone()));
+            obj.insert("message".to_string(), Value::String(msg));
+        }
+        let body_bytes = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<AurabotActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/test-send",
+                Some(body_bytes),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AurabotAction {
+                    action: "test_send".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    // ── 2b. v2.5 Wave 5 AuraBot Rust 原生控制面 (/api/aurabot/rust/*) ────────
+
+    /// 拉取 Rust AuraBot 引擎健康与状态摘要（`GET /api/aurabot/rust/status`）。
+    pub fn fetch_aurabot_rust_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/status",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustStatus(res));
+        });
+    }
+
+    /// 拉取脱敏 AuraBot 配置（`GET /api/aurabot/rust/api/config`）。
+    pub fn fetch_aurabot_rust_config(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/config",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfig(res));
+        });
+    }
+
+    /// 保存脱敏 AuraBot 配置补丁（唯一纯 Rust 权威写盘通道：`POST /api/aurabot/rust/api/config`）。
+    /// 任何 4xx/5xx 校验或写盘失败原样透传，绝不静默吞错或回退遗留节点。
+    /// 安全铁律：绝不在日志或错误消息中打印 patch 原文。
+    pub fn save_aurabot_rust_config(&self, patch: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&patch).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/config",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 拉取人格卡列表（`GET /api/aurabot/rust/api/personas`）。
+    pub fn fetch_aurabot_rust_personas(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/personas",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustPersonas(res));
+        });
+    }
+
+    /// 保存/新建人格卡（`POST /api/aurabot/rust/api/personas`）。
+    pub fn save_aurabot_rust_persona(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/personas",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustPersonaSaved(res));
+        });
+    }
+
+    /// 单独更新群聊策略（`POST /api/aurabot/rust/api/groups/policy`）。
+    pub fn save_aurabot_rust_group_policy(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/groups/policy",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 单独更新鱼头衔过滤规则（`POST /api/aurabot/rust/api/title-filter`）。
+    pub fn save_aurabot_rust_title_filter(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/title-filter",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustConfigSaved(res));
+        });
+    }
+
+    /// 运行离线模拟推演（`POST /api/aurabot/rust/api/simulate`，零真 QQ 发送）。
+    pub fn run_aurabot_rust_simulate(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/simulate",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustSimulate(res));
+        });
+    }
+
+    /// 拉取脱敏运行日志与 SQLite 聊天流水（`GET /api/aurabot/rust/api/logs`）。
+    pub fn fetch_aurabot_rust_logs(&self, limit: usize) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let path = format!("/api/aurabot/rust/api/logs?limit={}", limit.clamp(10, 300));
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                &path,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustLogs(res));
+        });
+    }
+
+    /// 清空 Rust AuraBot 持久化运行日志并立刻拉回最新列表（`POST /api/aurabot/rust/api/logs/clear`）。
+    pub fn clear_aurabot_rust_logs(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let _ = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/logs/clear",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(6),
+            )
+            .await;
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/logs?limit=160",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustLogs(res));
+        });
+    }
+
+    /// 拉取 Token 用量账本汇总（`GET /api/aurabot/rust/api/usage`）。
+    pub fn fetch_aurabot_rust_usage(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/usage",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustUsage(res));
+        });
+    }
+
+    /// 一键导出脱敏配置、人格与用量账本快照（`POST /api/aurabot/rust/api/backup`）。
+    pub fn export_aurabot_rust_backup(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/backup",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustBackup(res));
+        });
+    }
+
+    /// 拉取纯 Rust 表情包索引列表（`GET /api/aurabot/rust/api/stickers`）。
+    pub fn fetch_aurabot_stickers(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/stickers",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustStickers(res));
+        });
+    }
+
+    /// 拉取纯 Rust 模块清单与启停状态（`GET /api/aurabot/rust/api/modules`）。
+    pub fn fetch_aurabot_modules(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/aurabot/rust/api/modules",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustModules(res));
+        });
+    }
+
+    /// 触发纯 Rust TTS 语音合成试听测试（`POST /api/aurabot/rust/api/tts/test`）。
+    pub fn test_aurabot_tts(&self, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let body = serde_json::to_vec(&serde_json::json!({ "text": text }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/aurabot/rust/api/tts/test",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AurabotRustTtsTest(res));
+        });
+    }
+
+    // ── 2b. v2.6.0 GitHub CLI 协作 / 在线主题商店 / Always-On Intent 情绪池 ──
+
+    /// 探测本机 GitHub CLI (`gh`) 安装状态与登录态（`GET /api/github/status`，零凭据回显）。
+    ///
+    /// 服务端把探测结果缓存 60 秒；`fresh = true`（用户点刷新、登录流程之后）带 `?fresh=1` 跳过缓存，
+    /// 服务端只对带有效 token 的请求认这个参数。
+    pub fn fetch_github_status(&self, fresh: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let path = if fresh {
+            "/api/github/status?fresh=1"
+        } else {
+            "/api/github/status"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                path,
+                None,
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubStatus(res));
+        });
+    }
+
+    /// 获取各平台 GitHub CLI 一键安装命令与浏览器 OAuth 指引（`POST /api/github/install-hint`）。
+    #[allow(dead_code)]
+    pub fn fetch_github_install_hint(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/install-hint",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubInstallHint(res));
+        });
+    }
+
+    /// 受控唤起 `gh auth login --web` 浏览器 OAuth 登录（`POST /api/github/auth-login`）。
+    pub fn trigger_github_auth_login(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/auth-login",
+                Some(b"{\"launch\":true}".to_vec()),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubAuthLogin(res));
+        });
+    }
+
+    /// 收集并强制双重脱敏本机诊断快照供提交前预览（`POST /api/github/diagnostics`）。
+    pub fn collect_github_diagnostics(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/diagnostics",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubDiagnostics(res));
+        });
+    }
+
+    /// 提交脱敏社区反馈 Issue（`POST /api/github/issue`，支持 gh CLI 或 Web 降级）。
+    ///
+    /// 预览（`dryRun`）和确认提交（带 `contentHash`）都走这里。服务端最坏要：重新探测 gh（约 9 秒）
+    /// + `gh issue create`（20 秒）+ 缺 label 时无 label 重试（20 秒），所以超时给 90 秒，
+    /// 免得客户端先放弃、服务端却已经建好 Issue。
+    pub fn create_github_issue(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/issue",
+                Some(body),
+                Duration::from_secs(90),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubIssueCreated(res));
+        });
+    }
+
+    /// 校验并通过 GitHub CLI 一键提交主题 PR 到 v4main（`POST /api/github/theme-pr`）。
+    ///
+    /// 服务端依次 fork（30 秒）、clone（60 秒）、checkout / add / commit（各 15 秒）、push（60 秒）、
+    /// `gh pr create`（30 秒），最坏接近 4 分钟；超时给 300 秒，避免客户端先超时、用户重试又开一个 PR。
+    pub fn submit_github_theme_pr(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/github/theme-pr",
+                Some(body),
+                Duration::from_secs(300),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::GithubThemePrCreated(res));
+        });
+    }
+
+    /// 拉取 v4main 在线社区主题商店清单（`GET /api/themes/store`）。
+    pub fn fetch_theme_store(&self, force_refresh: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = if force_refresh {
+                "/api/themes/store?fresh=1"
+            } else {
+                "/api/themes/store"
+            };
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeStoreCatalog(res));
+        });
+    }
+
+    /// 一键安装商店主题到本地（`POST /api/themes/store/install`）。
+    pub fn install_store_theme(&self, id: String, raw_manifest: Option<Value>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let payload = build_store_install_payload(&id, raw_manifest);
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/install",
+                Some(body),
+                Duration::from_secs(25),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreInstalled { id, result: res },
+            );
+        });
+    }
+
+    /// 一键卸载商店已安装主题（`POST /api/themes/store/uninstall`）。
+    pub fn uninstall_store_theme(&self, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "id": id })).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/uninstall",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreUninstalled { id, result: res },
+            );
+        });
+    }
+
+    /// 按需下载主题关联的大型外链 4K 壁纸/动效资源包（`POST /api/themes/store/external-asset`）。
+    pub fn download_theme_external_asset(&self, theme_id: String, url: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let payload = build_theme_external_asset_payload(&theme_id, &url);
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                "/api/themes/store/external-asset",
+                Some(body),
+                Duration::from_secs(120),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ThemeStoreExternalAsset {
+                    theme_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取常驻意图与状态机概览（`GET /api/p/always-on-intent/status`）。
+    pub fn fetch_always_on_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/always-on-intent/status",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AlwaysOnStatus(res));
+        });
+    }
+
+    /// 读取 Always-On 情绪引擎快照与动态规则池（`GET /api/p/always-on-intent/emotion`）。
+    pub fn fetch_always_on_emotion(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::GET,
+                "/api/p/always-on-intent/emotion",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::AlwaysOnEmotion(res));
+        });
+    }
+
+    /// 执行 Always-On 情绪引擎与桌面传感器的各类写入动作（`POST /api/p/always-on-intent/<subpath>`）。
+    pub fn post_always_on_action(&self, subpath: &str, action: String, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = format!("/api/p/always-on-intent/{}", subpath.trim_start_matches('/'));
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<Value>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::AlwaysOnAction {
+                    action,
+                    result: res,
+                },
+            );
         });
     }
 
@@ -2840,671 +3740,6 @@ impl ApiHub {
 
     /// 拉取完整可选模型目录、按供应商分组与 5 档思考强度（`GET /api/models`，零密钥回显）。
     #[allow(dead_code)]
-    #[allow(dead_code)]
-    pub fn fetch_companion_state(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<crate::models::CompanionStateResponse>(
-                &cfg,
-                Method::GET,
-                "/api/companion/state",
-                None,
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionState(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn fetch_companion_bus_commands(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<crate::models::CompanionBusCommandsResponse>(
-                &cfg,
-                Method::GET,
-                "/api/companion/bus/commands",
-                None,
-                Duration::from_secs(5),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBusCommands(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn invoke_companion_bus_command(
-        &self,
-        command: String,
-        args: String,
-        raw_text: String,
-        session_id: Option<String>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("command".to_string(), Value::String(command));
-            obj.insert("args".to_string(), Value::String(args));
-            obj.insert("rawText".to_string(), Value::String(raw_text));
-            obj.insert("source".to_string(), Value::String("pet-input".to_string()));
-            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-                obj.insert("sessionId".to_string(), Value::String(sid));
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::CompanionBusInvokeResponse>(
-                &cfg,
-                Method::POST,
-                "/api/companion/bus/invoke",
-                Some(body),
-                Duration::from_secs(18),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBusInvoked(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn fetch_companion_persona(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<crate::models::CompanionPersonaResponse>(
-                &cfg,
-                Method::GET,
-                "/api/companion/persona",
-                None,
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionPersona(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn save_companion_persona(&self, text: String, persona_mode: String) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({
-                "text": text,
-                "personaMode": persona_mode,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::CompanionPersonaResponse>(
-                &cfg,
-                Method::POST,
-                "/api/companion/persona",
-                Some(body),
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionPersonaSaved(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn save_companion_config(&self, prefs: crate::models::CompanionPrefsDto) {
-        self.save_companion_config_with_asr_key(prefs, None);
-    }
-
-    #[allow(dead_code)]
-    pub fn save_companion_config_with_asr_key(
-        &self,
-        prefs: crate::models::CompanionPrefsDto,
-        asr_api_key: Option<String>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut val = serde_json::to_value(&prefs).unwrap_or_else(|_| json!({}));
-            if let Some(key) = asr_api_key {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("asrApiKey".to_string(), Value::String(key));
-                }
-            }
-            let body = serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::CompanionStateResponse>(
-                &cfg,
-                Method::POST,
-                "/api/companion/config",
-                Some(body),
-                Duration::from_secs(12),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionConfigSaved(res));
-        });
-    }
-
-    #[allow(dead_code)]
-    pub fn transcribe_companion_audio(&self, wav_bytes: Vec<u8>) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let b64 = encode_base64_standard(&wav_bytes);
-            let body = serde_json::to_vec(&json!({ "audioBase64": b64 }))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::CompanionAsrResponse>(
-                &cfg,
-                Method::POST,
-                "/api/companion/asr",
-                Some(body),
-                Duration::from_secs(30),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionAsrResult(res));
-        });
-    }
-
-    /// 探测当前 Soul 内核是否提供官方 `/api/notify/status` 语音播报接口（404 时清晰上报 Unsupported，不自建替代接口）
-    #[allow(dead_code)]
-    pub fn probe_notify_tts_status(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let cap = match http_request(
-                &cfg,
-                Method::GET,
-                "/api/notify/status",
-                None,
-                Duration::from_secs(4),
-            )
-            .await
-            {
-                Ok((status, bytes)) if status.is_success() => {
-                    let v: serde_json::Value =
-                        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-                    let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                    if ok {
-                        let tts = v.get("tts");
-                        let engine = tts
-                            .and_then(|t| t.get("engine"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("local")
-                            .to_string();
-                        let local_available = tts
-                            .and_then(|t| t.get("localAvailable"))
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(false);
-                        let api_configured = tts
-                            .and_then(|t| t.get("apiConfigured"))
-                            .and_then(|x| x.as_bool())
-                            .unwrap_or(false);
-                        crate::pet_tts::PetTtsCapability::Available {
-                            engine,
-                            local_available,
-                            api_configured,
-                        }
-                    } else {
-                        crate::pet_tts::PetTtsCapability::Unsupported(
-                            "状态响应无效".to_string(),
-                        )
-                    }
-                }
-                Ok((status, _)) if status == StatusCode::NOT_FOUND => {
-                    crate::pet_tts::PetTtsCapability::Unsupported("内核版本暂未内置 /api/notify".to_string())
-                }
-                Ok((status, _)) => crate::pet_tts::PetTtsCapability::Unsupported(format!(
-                    "HTTP {}",
-                    status.as_u16()
-                )),
-                Err(_) => {
-                    crate::pet_tts::PetTtsCapability::Unsupported("暂未连接到内核".to_string())
-                }
-            };
-            send_ext(&tx_ext, &repaint, ApiExtEvent::PetNotifyStatus(cap));
-        });
-    }
-
-    /// 复用 Soul 官方 `POST /api/notify/tts` 合成语音，随后 `GET /api/notify/audio/<id>` 拉取 WAV
-    #[allow(dead_code)]
-    pub fn synthesize_pet_tts_via_soul(&self, seq: u64, text: String) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({ "text": text }))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            let result: Result<(String, Vec<u8>), String> = async {
-                let (status, bytes) = http_request(
-                    &cfg,
-                    Method::POST,
-                    "/api/notify/tts",
-                    Some(body),
-                    Duration::from_secs(20),
-                )
-                .await?;
-                if status == StatusCode::NOT_FOUND {
-                    return Err("内核未提供 /api/notify/tts 语音接口".to_string());
-                }
-                let val: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|e| format!("解析 TTS 响应失败: {e}"))?;
-                if !status.is_success() {
-                    let msg = val
-                        .get("error")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("语音合成失败");
-                    return Err(msg.to_string());
-                }
-                let audio_url = val
-                    .get("url")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if !audio_url.starts_with("/api/notify/audio/") {
-                    return Err("内核未返回有效的语音音频地址".to_string());
-                }
-                let (a_status, wav_bytes) = http_request(
-                    &cfg,
-                    Method::GET,
-                    &audio_url,
-                    None,
-                    Duration::from_secs(15),
-                )
-                .await?;
-                if !a_status.is_success() || wav_bytes.len() < 44 {
-                    return Err(format!("获取语音音频失败 (HTTP {})", a_status.as_u16()));
-                }
-                Ok((audio_url, wav_bytes))
-            }
-            .await;
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::PetTtsAudioReady { seq, result },
-            );
-        });
-    }
-
-    /// 登记桌宠自身陪伴会话 ID，通知后端多会话监听总线彻底屏蔽，防自我套娃
-    #[allow(dead_code)]
-    pub fn set_companion_watch_ignore_session(&self, sid: Option<String>) {
-        if let Ok(mut g) = self.watch_ignore_session.lock() {
-            *g = sid.clone();
-        }
-        let Some(id) = sid.filter(|s| !s.trim().is_empty()) else {
-            return;
-        };
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let path = format!(
-                "/api/companion/watch/state?ignoreSession={}",
-                encode_query_component(&id)
-            );
-            if let Ok(snap) = request_json_lenient::<crate::models::CompanionWatchSnapshotDto>(
-                &cfg,
-                Method::GET,
-                &path,
-                None,
-                Duration::from_secs(4),
-            )
-            .await
-            {
-                if snap.ok {
-                    send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionWatchSnapshot(snap));
-                }
-            }
-        });
-    }
-
-    /// 启动长驻断线重连 SSE 监听流 (`GET /api/companion/watch/stream`)，零阻塞推送多会话焦点与 LLM 提醒
-    #[allow(dead_code)]
-    pub fn start_companion_watch_stream(&self, ignore_session: Option<String>) {
-        if let Ok(mut g) = self.watch_ignore_session.lock() {
-            *g = ignore_session;
-        }
-        if self
-            .watch_started
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
-        }
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        let ignore_slot = Arc::clone(&self.watch_ignore_session);
-
-        self.rt.spawn(async move {
-            let mut backoff_sec: u64 = 1;
-            loop {
-                let ignore_q = ignore_slot
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .filter(|s| !s.trim().is_empty());
-                let path = match ignore_q {
-                    Some(id) => format!(
-                        "/api/companion/watch/stream?ignoreSession={}",
-                        encode_query_component(&id)
-                    ),
-                    None => "/api/companion/watch/stream".to_string(),
-                };
-
-                let stream_outcome = run_companion_watch_sse_once(
-                    &cfg,
-                    &path,
-                    &tx_ext,
-                    &repaint,
-                )
-                .await;
-
-                match stream_outcome {
-                    WatchSseExit::HealthyDrop => {
-                        backoff_sec = 1;
-                    }
-                    WatchSseExit::Unsupported => {
-                        tokio::time::sleep(Duration::from_secs(45)).await;
-                        continue;
-                    }
-                    WatchSseExit::Error => {
-                        backoff_sec = (backoff_sec * 2).min(15);
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(backoff_sec)).await;
-            }
-        });
-    }
-
-    /// 触发一次多会话监听模拟提醒（`POST /api/companion/watch/test`），方便设置窗一键验收
-    #[allow(dead_code)]
-    pub fn trigger_companion_watch_test(
-        &self,
-        event_type: String,
-        title: String,
-        detail: String,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&json!({
-                "eventType": event_type,
-                "title": title,
-                "detail": detail,
-            }))
-            .unwrap_or_else(|_| b"{}".to_vec());
-            let res: Result<Option<crate::models::CompanionWatchReminderDto>, String> = async {
-                let (status, bytes) = http_request(
-                    &cfg,
-                    Method::POST,
-                    "/api/companion/watch/test",
-                    Some(body),
-                    Duration::from_secs(15),
-                )
-                .await?;
-                let val: Value =
-                    serde_json::from_slice(&bytes).map_err(|e| format!("解析响应失败: {e}"))?;
-                if !status.is_success() {
-                    let msg = val
-                        .get("error")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("试测请求失败");
-                    return Err(msg.to_string());
-                }
-                let latest = val
-                    .get("latestReminder")
-                    .filter(|v| !v.is_null())
-                    .and_then(|v| {
-                        serde_json::from_value::<crate::models::CompanionWatchReminderDto>(
-                            v.clone(),
-                        )
-                        .ok()
-                    });
-                Ok(latest)
-            }
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionWatchTestResult(res));
-        });
-    }
-
-    /// 轻量异步上报经源头脱敏的三层桌面状态快照（`POST /api/companion/desktop/report`）
-    #[allow(dead_code)]
-    pub fn report_desktop_context(&self, sample: crate::desktop_context::DesktopContextSample) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let body = serde_json::to_vec(&sample).unwrap_or_else(|_| b"{}".to_vec());
-            let res: Result<crate::models::CompanionDesktopReportAckDto, String> = async {
-                let (status, bytes) = http_request(
-                    &cfg,
-                    Method::POST,
-                    "/api/companion/desktop/report",
-                    Some(body),
-                    Duration::from_secs(4),
-                )
-                .await?;
-                if !status.is_success() {
-                    return Err(format!("HTTP {}", status.as_u16()));
-                }
-                serde_json::from_slice(&bytes).map_err(|e| format!("解析桌面状态回执失败: {e}"))
-            }
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDesktopReportAck(res));
-        });
-    }
-
-    /// 触发一次基于当前电脑真实三层状态（含内置 B 站解析）的休闲搭话试测（`POST /api/companion/desktop/test`）
-    #[allow(dead_code)]
-    pub fn trigger_companion_desktop_test(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res: Result<Option<crate::models::CompanionWatchReminderDto>, String> = async {
-                let (status, bytes) = http_request(
-                    &cfg,
-                    Method::POST,
-                    "/api/companion/desktop/test",
-                    Some(b"{}".to_vec()),
-                    Duration::from_secs(20),
-                )
-                .await?;
-                let val: Value =
-                    serde_json::from_slice(&bytes).map_err(|e| format!("解析响应失败: {e}"))?;
-                if !status.is_success() {
-                    let msg = val
-                        .get("error")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("试测休闲搭话失败");
-                    return Err(msg.to_string());
-                }
-                let rem = val
-                    .get("reminder")
-                    .filter(|v| !v.is_null())
-                    .and_then(|v| {
-                        serde_json::from_value::<crate::models::CompanionWatchReminderDto>(
-                            v.clone(),
-                        )
-                        .ok()
-                    });
-                Ok(rem)
-            }
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDesktopTestResult(res));
-        });
-    }
-
-    /// Phase 1：拉取双脑与后台委派队列实时状态（`GET /api/companion/delegation/status`，携带 `x-soul-token`）。
-    #[allow(dead_code)]
-    pub fn fetch_delegation_status(&self) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let res = request_json_lenient::<crate::models::DelegationStatusDto>(
-                &cfg,
-                Method::GET,
-                "/api/companion/delegation/status",
-                None,
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationStatus(res));
-        });
-    }
-
-    /// Phase 1：显式切换桌宠双脑模式并同步柔接管展开状态以抑制后端 SessionWatcher 自扰（`POST /api/companion/brain-mode`）。
-    #[allow(dead_code)]
-    pub fn set_companion_brain_mode(
-        &self,
-        brain_mode: String,
-        bound_session_id: Option<String>,
-        modal_expanded: Option<bool>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("brainMode".to_string(), Value::String(brain_mode));
-            if let Some(sid) = bound_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert("boundSessionId".to_string(), Value::String(sid.to_string()));
-            }
-            if let Some(expanded) = modal_expanded {
-                obj.insert("modalExpanded".to_string(), Value::Bool(expanded));
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
-                &cfg,
-                Method::POST,
-                "/api/companion/brain-mode",
-                Some(body),
-                Duration::from_secs(6),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionBrainModeSet(res));
-        });
-    }
-
-    /// Phase 1：中止当前运行中的后台委派任务，并按需顺位拉起排队中的下一条任务（`POST /api/companion/delegation/abort`）。
-    #[allow(dead_code)]
-    pub fn abort_delegated_task(&self, task_id: Option<String>, run_queued_next: bool) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            if let Some(tid) = task_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert("taskId".to_string(), Value::String(tid.to_string()));
-            }
-            obj.insert("runQueuedNext".to_string(), Value::Bool(run_queued_next));
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
-                &cfg,
-                Method::POST,
-                "/api/companion/delegation/abort",
-                Some(body),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationAborted(res));
-        });
-    }
-
-    /// Phase 1：在满队（1 running + 1 queued）时显式替换排队槽中的任务（`POST /api/companion/delegation/replace`）。
-    #[allow(dead_code)]
-    pub fn replace_queued_delegated_task(
-        &self,
-        foreground_sid: String,
-        raw_user_input: String,
-        emotion: Option<String>,
-        reply_to_user: Option<String>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("foregroundSid".to_string(), Value::String(foreground_sid));
-            obj.insert("rawUserInput".to_string(), Value::String(raw_user_input));
-            if let Some(emo) = emotion
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert("emotion".to_string(), Value::String(emo.to_string()));
-            }
-            if let Some(reply) = reply_to_user
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert("replyToUser".to_string(), Value::String(reply.to_string()));
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::DelegationActionResponseDto>(
-                &cfg,
-                Method::POST,
-                "/api/companion/delegation/replace",
-                Some(body),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(&tx_ext, &repaint, ApiExtEvent::CompanionDelegationReplaced(res));
-        });
-    }
-
-    /// Phase 1：关闭柔接管弹窗并触发 0-LLM 摘要回灌至前台陪伴会话（`POST /api/companion/delegation/close-modal`）。
-    #[allow(dead_code)]
-    pub fn close_delegation_modal(
-        &self,
-        task_id: String,
-        foreground_sid: String,
-        summary_note: Option<String>,
-    ) {
-        let cfg = Arc::clone(&self.cfg);
-        let tx_ext = self.tx_ext.clone();
-        let repaint = Arc::clone(&self.repaint_ctx);
-        self.rt.spawn(async move {
-            let mut obj = serde_json::Map::new();
-            obj.insert("taskId".to_string(), Value::String(task_id));
-            obj.insert("foregroundSid".to_string(), Value::String(foreground_sid));
-            if let Some(note) = summary_note
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                obj.insert("summaryNote".to_string(), Value::String(note.to_string()));
-            }
-            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<crate::models::CloseModalResponseDto>(
-                &cfg,
-                Method::POST,
-                "/api/companion/delegation/close-modal",
-                Some(body),
-                Duration::from_secs(8),
-            )
-            .await;
-            send_ext(
-                &tx_ext,
-                &repaint,
-                ApiExtEvent::CompanionDelegationModalClosed(res),
-            );
-        });
-    }
-
     pub fn fetch_models(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
@@ -3578,6 +3813,97 @@ impl ApiHub {
                 &tx_ext,
                 &repaint,
                 ApiExtEvent::HarnessEngine {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取全部内置与自定义 Harness 运行预设（`GET /api/harness/presets`）。
+    pub fn fetch_harness_presets(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<HarnessPresetsResponse>(
+                &cfg,
+                Method::GET,
+                "/api/harness/presets",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::HarnessPresets(res));
+        });
+    }
+
+    /// 读取指定会话生效的 Preset 与按需 PTC 开关状态（`GET /api/harness/session/preset?sessionId=...`）。
+    pub fn fetch_session_preset(&self, session_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let trimmed = session_id.trim();
+            let ep = if trimmed.is_empty() {
+                "/api/harness/session/preset".to_string()
+            } else {
+                let qs = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("sessionId", trimmed)
+                    .finish();
+                format!("/api/harness/session/preset?{qs}")
+            };
+            let res = request_json_lenient::<SessionPresetResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionPreset {
+                    session_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 切换指定会话的 Preset 或按需 PTC 开关（`POST /api/harness/session/preset`）。
+    pub fn set_session_preset(
+        &self,
+        session_id: String,
+        preset_id: Option<String>,
+        ptc_enabled: Option<bool>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut map = serde_json::Map::new();
+            map.insert("sessionId".to_string(), Value::String(session_id.clone()));
+            if let Some(pid) = preset_id {
+                map.insert("presetId".to_string(), Value::String(pid));
+            }
+            if let Some(en) = ptc_enabled {
+                map.insert("ptcEnabled".to_string(), Value::Bool(en));
+            }
+            let body = serde_json::to_vec(&Value::Object(map)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SessionPresetResponse>(
+                &cfg,
+                Method::POST,
+                "/api/harness/session/preset",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SessionPresetSet {
                     session_id,
                     result: res,
                 },
@@ -4075,6 +4401,1405 @@ impl ApiHub {
             send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmOverview(res));
         });
     }
+
+    // ── 9. v2.2 Antigravity 工作台新接口：ToolOutput / Artifact / Swarm / Core 重启 ──
+
+    /// 拉取被截断工具输出的完整正文（优先 `/api/sessions/:id/tool-outputs/:callId`，404 依次回退旧路由）。
+    #[allow(dead_code)]
+    pub fn get_tool_output(&self, session_id: String, output_ref: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let candidates = [
+                format!(
+                    "/api/sessions/{}/tool-outputs/{}",
+                    encode_segment(&session_id),
+                    encode_segment(&output_ref)
+                ),
+                format!(
+                    "/api/sessions/{}/tool-output/{}",
+                    encode_segment(&session_id),
+                    encode_segment(&output_ref)
+                ),
+                format!("/api/harness/tool-output/{}", encode_segment(&output_ref)),
+            ];
+            let mut res: Result<ToolOutputResponse, String> =
+                Err("未找到对应工具输出记录".to_string());
+            for ep in candidates {
+                match http_request(&cfg, Method::GET, &ep, None, Duration::from_secs(8)).await {
+                    Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                        res = parse_lenient_response::<ToolOutputResponse>(status, &body, &ep);
+                        break;
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ToolOutput {
+                    output_ref,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 列出产物清单（`GET /api/artifacts`，支持按会话与类型筛选）。
+    #[allow(dead_code)]
+    pub fn list_artifacts(&self, session_id: Option<String>, kind: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                if let Some(s) = session_id.as_deref().filter(|v| !v.trim().is_empty()) {
+                    ser.append_pair("sessionId", s.trim());
+                }
+                if let Some(k) = kind.as_deref().filter(|v| !v.trim().is_empty()) {
+                    ser.append_pair("kind", k.trim());
+                }
+                let qs = ser.finish();
+                if qs.is_empty() {
+                    "/api/artifacts".to_string()
+                } else {
+                    format!("/api/artifacts?{qs}")
+                }
+            };
+            let res = request_json_lenient::<ArtifactListResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ArtifactsList(res));
+        });
+    }
+
+    /// 读取单个产物详情与完整内容（`GET /api/artifacts/:id`）。
+    #[allow(dead_code)]
+    pub fn get_artifact(&self, artifact_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/artifacts/{}", encode_segment(&artifact_id));
+            let res = request_json_lenient::<ArtifactDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ArtifactDetail {
+                    artifact_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 对产物提交审批/评论决定（`POST /api/artifacts/:id/review`，如 `"proceed"` / `"comment"` / `"reject"`）。
+    #[allow(dead_code)]
+    pub fn review_artifact(
+        &self,
+        artifact_id: String,
+        decision: String,
+        comment: Option<String>,
+    ) {
+        let comments = comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|txt| vec![json!({ "line": 0, "quote": "", "text": txt })])
+            .unwrap_or_default();
+        self.review_artifact_full(artifact_id, decision, comments, None);
+    }
+
+    /// 对产物提交带行内批注数组与会话回注的完整审阅决定（`POST /api/artifacts/:id/review`）。
+    pub fn review_artifact_full(
+        &self,
+        artifact_id: String,
+        decision: String,
+        comments: Vec<Value>,
+        session_id: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/artifacts/{}/review", encode_segment(&artifact_id));
+            let mut payload = serde_json::Map::new();
+            payload.insert("decision".into(), json!(decision));
+            payload.insert("comments".into(), Value::Array(comments));
+            payload.insert("author".into(), json!("native-desktop"));
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                payload.insert("sessionId".into(), json!(sid.trim()));
+            }
+            let body = serde_json::to_vec(&Value::Object(payload))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ArtifactReviewResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::ArtifactReviewed {
+                    artifact_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 列出全部 Swarm 军团（优先 `GET /api/swarms`，404 回退 `/api/p/soul-swarm/overview`）。
+    #[allow(dead_code)]
+    pub fn list_swarms(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = match http_request(&cfg, Method::GET, "/api/swarms", None, Duration::from_secs(6)).await {
+                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<SwarmOverviewResponse>(status, &body, "/api/swarms")
+                }
+                _ => {
+                    request_json_lenient::<SwarmOverviewResponse>(
+                        &cfg,
+                        Method::GET,
+                        "/api/p/soul-swarm/overview",
+                        None,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::SwarmsList(res));
+        });
+    }
+
+    /// 读取指定 Swarm 军团明细、成员与公告板（`GET /api/swarms/:id`）。
+    #[allow(dead_code)]
+    pub fn get_swarm(&self, swarm_id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}", encode_segment(&swarm_id));
+            let res = request_json_lenient::<SwarmDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmDetail {
+                    swarm_id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 向 Swarm 军团或特定成员注入 Steer 纠偏指令（`POST /api/swarms/:id/steer`）。
+    #[allow(dead_code)]
+    pub fn steer_swarm(&self, swarm_id: String, target_member: Option<String>, text: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}/steer", encode_segment(&swarm_id));
+            let body = serde_json::to_vec(&json!({
+                "target": target_member,
+                "text": text,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmAction {
+                    swarm_id,
+                    action: "steer".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 终止指定 Swarm 军团或子成员（`POST /api/swarms/:id/kill`）。
+    #[allow(dead_code)]
+    pub fn kill_swarm(&self, swarm_id: String, target_member: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/swarms/{}/kill", encode_segment(&swarm_id));
+            let body = serde_json::to_vec(&json!({
+                "target": target_member,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<SwarmActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::SwarmAction {
+                    swarm_id,
+                    action: "kill".to_string(),
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 一键平滑重启 AgentSoul Core（优先 `POST /api/core/restart`，404 时优雅回退 `POST /api/restart`）。
+    pub fn restart_core(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = match http_request(
+                &cfg,
+                Method::POST,
+                "/api/core/restart",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(6),
+            )
+            .await
+            {
+                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<CoreRestartResponse>(status, &body, "/api/core/restart")
+                }
+                _ => {
+                    request_json_lenient::<CoreRestartResponse>(
+                        &cfg,
+                        Method::POST,
+                        "/api/restart",
+                        Some(b"{}".to_vec()),
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CoreRestarted(res));
+        });
+    }
+
+    // ── 10. v2.2 原生融合智能体团队 (/api/team/*) & 原生认知哨兵 (/api/cognitive/*) ──
+
+    /// 读取融合团队总览（`GET /api/team/overview`）。
+    pub fn fetch_team_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<TeamOverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/team/overview",
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::TeamOverview(res));
+        });
+    }
+
+    /// 读取团队实例列表（`GET /api/team/instances?kind=swarm|committee`）。
+    pub fn fetch_team_instances(&self, kind: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match kind.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(k) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("kind", k.trim())
+                        .finish();
+                    format!("/api/team/instances?{qs}")
+                }
+                None => "/api/team/instances".to_string(),
+            };
+            let res = request_json_lenient::<TeamInstancesResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::TeamInstances(res));
+        });
+    }
+
+    /// 读取指定团队明细、DAG 节点与日志流（`GET /api/team/instances/:kind/:id`）。
+    pub fn fetch_team_detail(&self, kind: String, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let res = request_json_lenient::<TeamInstanceDetailResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamDetail {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 向指定团队或分身发送 Steer 纠偏指令（`POST /api/team/instances/:kind/:id/steer`）。
+    pub fn steer_team_instance(
+        &self,
+        kind: String,
+        id: String,
+        text: String,
+        target: Option<String>,
+        broadcast: bool,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}/steer",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "text": text,
+                "target": target,
+                "broadcast": broadcast,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<TeamActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamSteered {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 安全终止指定团队或分身（`POST /api/team/instances/:kind/:id/kill`）。
+    pub fn kill_team_instance(
+        &self,
+        kind: String,
+        id: String,
+        target: Option<String>,
+        all: bool,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!(
+                "/api/team/instances/{}/{}/kill",
+                encode_segment(&kind),
+                encode_segment(&id)
+            );
+            let body = serde_json::to_vec(&json!({
+                "target": target,
+                "all": all,
+                "reason": "desktop-user-confirmed",
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<TeamActionResponse>(
+                &cfg,
+                Method::POST,
+                &ep,
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::TeamKilled {
+                    kind,
+                    id,
+                    result: res,
+                },
+            );
+        });
+    }
+
+    /// 读取认知哨兵总览（`GET /api/cognitive/overview`）。
+    pub fn fetch_cognitive_overview(&self, session_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("sessionId", sid.trim())
+                        .finish();
+                    format!("/api/cognitive/overview?{qs}")
+                }
+                None => "/api/cognitive/overview".to_string(),
+            };
+            let res = request_json_lenient::<CognitiveOverviewResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveOverview(res));
+        });
+    }
+
+    /// 融合 HMM 上下文加权的既视感即时检索（`POST /api/cognitive/query`）。
+    pub fn query_cognitive(
+        &self,
+        text: String,
+        session_id: Option<String>,
+        top_k: Option<usize>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("text".into(), json!(text));
+            if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                obj.insert("sessionId".into(), json!(sid.trim()));
+            }
+            if let Some(k) = top_k {
+                obj.insert("topK".into(), json!(k.clamp(1, 20)));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CognitiveQueryResponse>(
+                &cfg,
+                Method::POST,
+                "/api/cognitive/query",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveQuery(res));
+        });
+    }
+
+    /// 读取统一认知时间线（`GET /api/cognitive/timeline`）。
+    pub fn fetch_cognitive_timeline(
+        &self,
+        session_id: Option<String>,
+        source: Option<String>,
+        limit: usize,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let qs = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("limit", &limit.clamp(1, 200).to_string());
+                if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("sessionId", sid.trim());
+                }
+                if let Some(src) = source.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ser.append_pair("source", src.trim());
+                }
+                ser.finish()
+            };
+            let ep = format!("/api/cognitive/timeline?{qs}");
+            let res = request_json_lenient::<CognitiveTimelineResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveTimeline(res));
+        });
+    }
+
+    /// 提交认知召回采纳/忽略反哺反馈（`POST /api/cognitive/feedback`）。
+    pub fn send_cognitive_feedback(
+        &self,
+        action: String,
+        card_id: Option<String>,
+        ptr: Option<String>,
+        matched_state: Option<String>,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "action": action,
+                "cardId": card_id,
+                "ptr": ptr,
+                "matchedState": matched_state,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<CognitiveFeedbackResponse>(
+                &cfg,
+                Method::POST,
+                "/api/cognitive/feedback",
+                Some(body),
+                Duration::from_secs(6),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::CognitiveFeedback(res));
+        });
+    }
+
+    // ── 11. v2.4 主题中心可选在线同步 (/api/themes & POST /api/themes/active) ──
+
+    /// 拉取远端主题目录与当前激活状态（`GET /api/themes`，离线失败静默透传 Err）。
+    #[allow(dead_code)]
+    pub fn fetch_themes(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<ThemesCatalogResponse>(
+                &cfg,
+                Method::GET,
+                "/api/themes",
+                None,
+                Duration::from_secs(4),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemesCatalog(res));
+        });
+    }
+
+    /// 将当前激活主题与 5 轴覆写异步同步至 Core `POST /api/themes/active`（离线时静默失败，本地 `desktop-prefs.json` 仍为权威）。
+    pub fn set_active_theme_remote(
+        &self,
+        theme_id: crate::theme::ThemeId,
+        overrides: &crate::theme::ThemeOverrides,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let req_payload = ThemeActiveSyncRequest {
+            active_theme_id: theme_id.as_str().to_string(),
+            overrides: ThemeOverridesRemoteDto::from_local(overrides),
+            reset_overrides: None,
+            sync_stage_mode: None,
+        };
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeActiveSyncResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/active",
+                Some(body),
+                Duration::from_secs(4),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
+        });
+    }
+
+    // ── 12. v2.5 无痛检测更新 (/api/update/*，全部走本机 Core HTTP，零新增 TLS crate) ──
+
+    /// 检查是否有新版本可用（`GET /api/update/check?force=0|1`）。
+    pub fn check_update(&self, force: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = if force {
+            "/api/update/check?force=1"
+        } else {
+            "/api/update/check?force=0"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<UpdateCheckResponse>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(
+                &tx_ext,
+                &repaint,
+                ApiExtEvent::UpdateChecked { force, result: res },
+            );
+        });
+    }
+
+    /// 触发后台下载并校验更新包（`POST /api/update/download`）。
+    pub fn start_update_download(&self, version: String, asset_kind: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "version": version,
+                "assetKind": asset_kind,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<UpdateDownloadStatus>(
+                &cfg,
+                Method::POST,
+                "/api/update/download",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateDownloadStarted(res));
+        });
+    }
+
+    /// 轮询下载进度与 SHA256 校验状态（`GET /api/update/download-status`）。
+    pub fn fetch_update_download_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<UpdateDownloadStatus>(
+                &cfg,
+                Method::GET,
+                "/api/update/download-status",
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateDownloadStatus(res));
+        });
+    }
+
+    /// 按指定模式应用已下载更新（`POST /api/update/apply`：`in_place` | `open_folder` | `launch_setup`）。
+    pub fn apply_update(&self, mode: String, version: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "mode": mode,
+                "version": version,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<UpdateApplyResponse>(
+                &cfg,
+                Method::POST,
+                "/api/update/apply",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::UpdateApplied(res));
+        });
+    }
+
+    // ── 13. v2.5 提案 C：上下文肺活量与一键优雅换气 (/api/context/*) ──
+
+    /// 拉取当前会话的上下文肺活量与三档水位（`GET /api/context/vitals?session=<id>`）。
+    pub fn fetch_context_vitals(&self, session_id: Option<String>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = match session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(sid) => {
+                    let qs = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("session", sid.trim())
+                        .finish();
+                    format!("/api/context/vitals?{qs}")
+                }
+                None => "/api/context/vitals".to_string(),
+            };
+            let res = request_json_lenient::<ContextVitalsResponse>(
+                &cfg,
+                Method::GET,
+                &ep,
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ContextVitals(res));
+        });
+    }
+
+    /// 触发一键优雅换气压缩（`POST /api/context/huanqi`）。
+    pub fn trigger_context_huanqi(&self, session_id: String, force: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "sessionId": session_id,
+                "force": force,
+                "reason": "desktop-vitals-bar",
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ContextHuanqiResponse>(
+                &cfg,
+                Method::POST,
+                "/api/context/huanqi",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ContextHuanqi(res));
+        });
+    }
+
+    // ── 14. Wave 4 · 主题工坊打包 / 导入 / 社区 PR 投稿 / 活体 MicroRig 校验 ──
+
+    /// 按任意主题 ID（含社区自制主题）激活远端主题（`POST /api/themes/active`）。
+    pub fn set_active_theme_remote_by_id(
+        &self,
+        theme_id: String,
+        overrides: &crate::theme::ThemeOverrides,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let req_payload = ThemeActiveSyncRequest {
+            active_theme_id: theme_id,
+            overrides: ThemeOverridesRemoteDto::from_local(overrides),
+            reset_overrides: None,
+            sync_stage_mode: None,
+        };
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&req_payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeActiveSyncResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/active",
+                Some(body),
+                Duration::from_secs(5),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeSynced(res));
+        });
+    }
+
+    /// 一键打包 `.soultheme` 单文件（`POST /api/themes/package`）。
+    pub fn package_theme(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemePackageResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/package",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemePackaged(res));
+        });
+    }
+
+    /// 导入 `.soultheme` 或主题 manifest JSON（`POST /api/themes/import`）。
+    pub fn import_theme(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemeImportResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/import",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeImported(res));
+        });
+    }
+
+    /// 生成社区 PR 投稿目录与 GitHub PR 提交模板（`POST /api/themes/prepare-pr`）。
+    pub fn prepare_theme_pr(&self, payload: Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<ThemePreparePrResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/prepare-pr",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemePrPrepared(res));
+        });
+    }
+
+    /// 校验 `.microrig` 活体动作容器（`POST /api/themes/validate-microrig`）。
+    pub fn validate_microrig(&self, file_path: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "filePath": file_path }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<MicroRigValidateResponse>(
+                &cfg,
+                Method::POST,
+                "/api/themes/validate-microrig",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::MicroRigValidated(res));
+        });
+    }
+
+    /// 删除用户自定义主题（`DELETE /api/themes/:id`）。
+    pub fn delete_theme(&self, id: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx_ext = self.tx_ext.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let ep = format!("/api/themes/{}", encode_segment(&id));
+            let res = request_json_lenient::<ThemeDeleteResponse>(
+                &cfg,
+                Method::DELETE,
+                &ep,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            send_ext(&tx_ext, &repaint, ApiExtEvent::ThemeDeleted { id, result: res });
+        });
+    }
+
+    // ── 16. v3.0 ECHO 统一神经总线观测台与 Darwin 实验室 (/api/echo/kernel/*, /api/echo/darwin/*) ──
+
+    pub fn fetch_echo_v3_observatory(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let st = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/status", None, Duration::from_secs(6)).await;
+            let tr = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/traces?limit=20", None, Duration::from_secs(6)).await;
+            let fit = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/kernel/fitness?limit=30", None, Duration::from_secs(6)).await;
+            let dar = request_json_lenient::<serde_json::Value>(&cfg, Method::GET, "/api/echo/darwin/status", None, Duration::from_secs(6)).await;
+            let bundle = match (st, tr, fit, dar) {
+                (Ok(s), t, f, d) => Ok(json!({
+                    "status": s,
+                    "traces": t.unwrap_or_else(|_| json!({ "traces": [] })),
+                    "fitness": f.unwrap_or_else(|_| json!({ "l0Reflex": [], "l2Dormant": [] })),
+                    "darwin": d.unwrap_or_else(|_| json!({ "generation": 0 })),
+                })),
+                (Err(e), _, _, _) => Err(e),
+            };
+            let _ = tx.send(ApiEvent::EchoV3ObservatorySnapshot(bundle));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn run_echo_v3_recall(&self, query: String, stage: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "query": query,
+                "stage": stage,
+                "limit": 5,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/kernel/recall",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Recall(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v3_fitness_action(&self, id: String, action: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "id": id, "action": action }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                "/api/echo/kernel/fitness/action",
+                Some(body),
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v3_darwin_action(&self, endpoint: &'static str, payload: serde_json::Value) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<serde_json::Value>(
+                &cfg,
+                Method::POST,
+                endpoint,
+                Some(body),
+                Duration::from_secs(45),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV3Action(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16b. v3.1 ECHO 脏库可逆自净、条件级负路由与元认知盲区地图 (/api/echo/v31/*) ──
+
+    pub fn fetch_echo_v31_overview(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<EchoV31OverviewResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/v31/overview",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31Overview(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_scan(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = b"{}".to_vec();
+            let res = request_json_lenient::<EchoV31HygieneScanResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/scan",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygieneScan(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_purify(&self, dry_run: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "dryRun": dry_run,
+                "limit": 500,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31HygienePurifyResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/purify",
+                Some(body),
+                Duration::from_secs(30),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygienePurify(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_hygiene_restore_all(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "all": true }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31HygieneRestoreResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/hygiene/restore",
+                Some(body),
+                Duration::from_secs(20),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31HygieneRestore(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_set_condition(
+        &self,
+        mo_id: i64,
+        not_applicable_when: Vec<String>,
+        applicable_when: Vec<String>,
+        note: String,
+    ) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "moId": mo_id,
+                "notApplicableWhen": not_applicable_when,
+                "applicableWhen": applicable_when,
+                "note": note,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31SetConditionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/conditions",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31SetCondition(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    pub fn echo_v31_resolve_blindspot(&self, topic: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "topic": topic }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoV31ResolveBlindspotResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/v31/blindspots/resolve",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoV31ResolveBlindspot { topic, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 16c. v3.1.1 高配可选向量底座升级 (/api/echo/embedder/*) ──
+
+    /// 拉取当前向量底座双档状态、覆盖率、下载进度与后台建窗任务（`GET /api/echo/embedder/status`）。
+    pub fn fetch_echo_embedder_status(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<EchoEmbedderStatusResponse>(
+                &cfg,
+                Method::GET,
+                "/api/echo/embedder/status",
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderStatus(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发高配向量底座按需下载安装（`POST /api/echo/embedder/install`）。
+    pub fn echo_embedder_install(&self, tier: String, use_mirror: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "tier": tier,
+                "useMirror": use_mirror,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/install",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderInstall {
+                tier,
+                use_mirror,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 切换活跃向量底座（双 `model_key` 零覆盖共存，`POST /api/echo/embedder/activate`）。
+    pub fn echo_embedder_activate(&self, tier: String, start_build: Option<bool>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("tier".to_string(), json!(tier));
+            if let Some(sb) = start_build {
+                obj.insert("startBuild".to_string(), json!(sb));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/activate",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderActivate { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发指定向量底座的后台增量建窗（`POST /api/echo/embedder/build-windows`）。
+    pub fn echo_embedder_build_windows(&self, tier: String, max_words: Option<u64>) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let mut obj = serde_json::Map::new();
+            obj.insert("tier".to_string(), json!(tier));
+            if let Some(mw) = max_words {
+                obj.insert("maxWords".to_string(), json!(mw));
+            }
+            let body = serde_json::to_vec(&Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<EchoEmbedderActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/embedder/build-windows",
+                Some(body),
+                Duration::from_secs(15),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::EchoEmbedderBuildWindows { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+
+    // ── 15. P1 硬件感知记忆精排推荐与按需安装 (/api/echo/reranker/*) ──
+
+    /// 拉取本机硬件画像、精排三档推荐、已安装态与下载进度（`GET /api/echo/reranker/status`）。
+    pub fn fetch_reranker_status(&self, force_refresh: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        let ep = if force_refresh {
+            "/api/echo/reranker/status?refresh=1"
+        } else {
+            "/api/echo/reranker/status"
+        };
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<RerankerStatusResponse>(
+                &cfg,
+                Method::GET,
+                ep,
+                None,
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerStatus {
+                force_refresh,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 触发受控白名单按需下载指定精排档位（`POST /api/echo/reranker/install`）。
+    pub fn install_reranker(&self, tier: String, use_mirror: bool) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({
+                "tier": tier,
+                "useMirror": use_mirror,
+            }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/install",
+                Some(body),
+                Duration::from_secs(12),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerInstall {
+                tier,
+                use_mirror,
+                result: res,
+            });
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 取消进行中的精排模型按需下载并清理临时文件（`POST /api/echo/reranker/cancel`）。
+    pub fn cancel_reranker(&self) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/cancel",
+                Some(b"{}".to_vec()),
+                Duration::from_secs(8),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerCancel(res));
+            notify_repaint(&repaint);
+        });
+    }
+
+    /// 安全卸载指定档位的本机精排模型目录（`POST /api/echo/reranker/uninstall`）。
+    pub fn uninstall_reranker(&self, tier: String) {
+        let cfg = Arc::clone(&self.cfg);
+        let tx = self.tx.clone();
+        let repaint = Arc::clone(&self.repaint_ctx);
+        self.rt.spawn(async move {
+            let body = serde_json::to_vec(&json!({ "tier": tier }))
+                .unwrap_or_else(|_| b"{}".to_vec());
+            let res = request_json_lenient::<RerankerActionResponse>(
+                &cfg,
+                Method::POST,
+                "/api/echo/reranker/uninstall",
+                Some(body),
+                Duration::from_secs(10),
+            )
+            .await;
+            let _ = tx.send(ApiEvent::RerankerUninstall { tier, result: res });
+            notify_repaint(&repaint);
+        });
+    }
+}
+
+/// 构造 `POST /api/themes/store/install` 请求体，并透传商店目录项附带的 `manifestUrl`（兼容 `manifest_url`）。
+pub(crate) fn build_store_install_payload(id: &str, raw_manifest: Option<Value>) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(id));
+    if let Some(m) = raw_manifest {
+        let manifest_url = m
+            .get("manifestUrl")
+            .or_else(|| m.get("manifest_url"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(u) = manifest_url {
+            obj.insert("manifestUrl".into(), json!(u));
+        }
+        obj.insert("manifest".into(), m);
+    }
+    Value::Object(obj)
+}
+
+/// 构造 `POST /api/themes/store/external-asset` 请求体：
+/// - 若 `url` 为 `asset://<key>` 伪协议，提取真实 `assetKey` 且**绝不**发送 `downloadUrl`（防后端 400 `DISALLOWED_URL`）；
+/// - **仅当** `url` 以 `https://` 开头时才写入 `downloadUrl`。
+pub(crate) fn build_theme_external_asset_payload(theme_id: &str, url: &str) -> Value {
+    let trimmed = url.trim();
+    let mut asset_key = "wallpapers4k".to_string();
+    let mut download_url: Option<&str> = None;
+
+    if let Some(rest) = trimmed.strip_prefix("asset://") {
+        let key = rest.trim().trim_matches('/');
+        if !key.is_empty()
+            && key.len() <= 64
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            asset_key = key.to_string();
+        }
+    } else if trimmed.starts_with("https://") {
+        download_url = Some(trimmed);
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("themeId".into(), json!(theme_id));
+    obj.insert("assetKey".into(), json!(asset_key));
+    if let Some(u) = download_url {
+        obj.insert("downloadUrl".into(), json!(u));
+    }
+    Value::Object(obj)
 }
 
 #[allow(dead_code)]
@@ -4204,25 +5929,32 @@ async fn run_turn_sse_stream(
 ) {
     let session_id = req.session_id.clone();
     let max_steps = req.max_steps;
+    let emit_ev = |ev: TurnStreamEvent| {
+        let sid = ev
+            .session_id()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| session_id.clone());
+        send_ext(
+            tx_ext,
+            repaint_ctx,
+            ApiExtEvent::TurnStreamSession {
+                session_id: sid,
+                event: ev,
+            },
+        );
+    };
     let emit_fail = |msg: String| {
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::Error { message: msg }),
-        );
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::End {
-                session_id: Some(session_id.clone()),
-                steps: None,
-                max_steps,
-                max_steps_reached: false,
-                can_continue: false,
-                aborted: false,
-                loop_guard_triggered: false,
-            }),
-        );
+        emit_ev(TurnStreamEvent::Error { message: msg });
+        emit_ev(TurnStreamEvent::End {
+            session_id: Some(session_id.clone()),
+            steps: None,
+            max_steps,
+            max_steps_reached: false,
+            can_continue: false,
+            aborted: false,
+            loop_guard_triggered: false,
+        });
     };
 
     let safe_base = match validate_target_url(&cfg.base_url) {
@@ -4288,47 +6020,6 @@ async fn run_turn_sse_stream(
             .collect();
         if !arr.is_empty() {
             payload_obj.insert("images".into(), Value::Array(arr));
-        }
-    }
-    if let Some(prof) = req
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        payload_obj.insert("profile".into(), json!(prof));
-    }
-    if let Some(mt) = req.max_output_tokens {
-        payload_obj.insert("maxOutputTokens".into(), json!(mt));
-    }
-    if let Some(tp) = req
-        .tool_policy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        payload_obj.insert("toolPolicy".into(), json!(tp));
-    }
-    if let Some(co) = &req.companion_options {
-        if let Ok(v) = serde_json::to_value(co) {
-            payload_obj.insert("companionOptions".into(), v);
-        }
-    }
-    if let Some(atts) = req.attachments.as_ref().filter(|v| !v.is_empty()) {
-        if let Ok(v) = serde_json::to_value(atts) {
-            payload_obj.insert("attachments".into(), v);
-        }
-    }
-    if !req.granted_read_paths.is_empty() {
-        let cleaned: Vec<&str> = req
-            .granted_read_paths
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !cleaned.is_empty() {
-            payload_obj.insert("grantedReadPaths".into(), json!(cleaned));
         }
     }
     let payload = serde_json::to_vec(&Value::Object(payload_obj)).unwrap_or_default();
@@ -4405,29 +6096,21 @@ async fn run_turn_sse_stream(
                         if matches!(ev, TurnStreamEvent::End { .. }) {
                             saw_end = true;
                         }
-                        send_ext(tx_ext, repaint_ctx, ApiExtEvent::TurnStream(ev));
+                        emit_ev(ev);
                     }
                 }
             }
             Ok(Some(Err(e))) => {
-                send_ext(
-                    tx_ext,
-                    repaint_ctx,
-                    ApiExtEvent::TurnStream(TurnStreamEvent::Error {
-                        message: format!("SSE 流式帧读取中断: {e}"),
-                    }),
-                );
+                emit_ev(TurnStreamEvent::Error {
+                    message: format!("SSE 流式帧读取中断: {e}"),
+                });
                 break;
             }
             Ok(None) => break,
             Err(_) => {
-                send_ext(
-                    tx_ext,
-                    repaint_ctx,
-                    ApiExtEvent::TurnStream(TurnStreamEvent::Error {
-                        message: "SSE 响应流空闲超时 (300s)".to_string(),
-                    }),
-                );
+                emit_ev(TurnStreamEvent::Error {
+                    message: "SSE 响应流空闲超时 (300s)".to_string(),
+                });
                 break;
             }
         }
@@ -4437,66 +6120,33 @@ async fn run_turn_sse_stream(
         if matches!(ev, TurnStreamEvent::End { .. }) {
             saw_end = true;
         }
-        send_ext(tx_ext, repaint_ctx, ApiExtEvent::TurnStream(ev));
+        emit_ev(ev);
     }
 
     if !saw_end {
-        send_ext(
-            tx_ext,
-            repaint_ctx,
-            ApiExtEvent::TurnStream(TurnStreamEvent::End {
-                session_id: Some(session_id),
-                steps: None,
-                max_steps,
-                max_steps_reached: false,
-                can_continue: false,
-                aborted: false,
-                loop_guard_triggered: false,
-            }),
-        );
+        emit_ev(TurnStreamEvent::End {
+            session_id: Some(session_id.clone()),
+            steps: None,
+            max_steps,
+            max_steps_reached: false,
+            can_continue: false,
+            aborted: false,
+            loop_guard_triggered: false,
+        });
     }
 }
 
-/// 宽容 JSON 请求器：即使服务端返回 400/404/409/503，只要响应体是可反序列化为 `T` 的结构化业务回执就透传 `Ok(T)`，
-/// 否则返回 `Err(extract_error_text(...))`；绝不回显任何请求体内容或密钥。
 #[allow(dead_code)]
-fn encode_base64_standard(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-async fn request_json_lenient<T: serde::de::DeserializeOwned>(
-    cfg: &ApiClientConfig,
-    method: Method,
+fn parse_lenient_response<T: serde::de::DeserializeOwned>(
+    status: StatusCode,
+    resp_body: &[u8],
     path_and_query: &str,
-    body: Option<Vec<u8>>,
-    timeout: Duration,
 ) -> Result<T, String> {
-    let (status, resp_body) = http_request(cfg, method, path_and_query, body, timeout).await?;
-    match serde_json::from_slice::<T>(&resp_body) {
+    match serde_json::from_slice::<T>(resp_body) {
         Ok(parsed) => {
             if status.is_success() {
                 Ok(parsed)
-            } else if let Ok(v) = serde_json::from_slice::<Value>(&resp_body) {
+            } else if let Ok(v) = serde_json::from_slice::<Value>(resp_body) {
                 let has_structured = v.get("ok").is_some()
                     || v.get("error").is_some()
                     || v.get("errors").is_some()
@@ -4506,20 +6156,34 @@ async fn request_json_lenient<T: serde::de::DeserializeOwned>(
                 if has_structured {
                     Ok(parsed)
                 } else {
-                    Err(extract_error_text(status, &resp_body))
+                    Err(extract_error_text(status, resp_body))
                 }
             } else {
-                Err(extract_error_text(status, &resp_body))
+                Err(extract_error_text(status, resp_body))
             }
         }
         Err(e) => {
             if !status.is_success() {
-                Err(extract_error_text(status, &resp_body))
+                Err(extract_error_text(status, resp_body))
             } else {
                 Err(format!("JSON 反序列化失败 ({path_and_query}): {e}"))
             }
         }
     }
+}
+
+/// 宽容 JSON 请求器：即使服务端返回 400/404/409/503，只要响应体是可反序列化为 `T` 的结构化业务回执就透传 `Ok(T)`，
+/// 否则返回 `Err(extract_error_text(...))`；绝不回显任何请求体内容或密钥。
+#[allow(dead_code)]
+async fn request_json_lenient<T: serde::de::DeserializeOwned>(
+    cfg: &ApiClientConfig,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<T, String> {
+    let (status, resp_body) = http_request(cfg, method, path_and_query, body, timeout).await?;
+    parse_lenient_response(status, &resp_body, path_and_query)
 }
 
 fn encode_segment(s: &str) -> String {
@@ -4581,157 +6245,73 @@ async fn post_json_value(
     Ok(json!({ "ok": true }))
 }
 
-enum WatchSseExit {
-    HealthyDrop,
-    Unsupported,
-    Error,
+// ── 本机回环 HTTP/1.1 Keep-Alive 连接池（消除高频轮询建连抖动与 TIME_WAIT 消耗） ──
+
+struct PooledHttpConn {
+    addr: String,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    last_used: Instant,
 }
 
-fn encode_query_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
-            out.push(*b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
+const MAX_POOLED_LOOPBACK_CONNS: usize = 6;
+const MAX_CONN_IDLE_SECS: u64 = 25;
+
+fn loopback_conn_pool() -> &'static Mutex<Vec<PooledHttpConn>> {
+    static POOL: OnceLock<Mutex<Vec<PooledHttpConn>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_pooled_conn(addr: &str) -> Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+    let Ok(mut pool) = loopback_conn_pool().lock() else {
+        return None;
+    };
+    let now = Instant::now();
+    pool.retain(|c| {
+        now.duration_since(c.last_used).as_secs() < MAX_CONN_IDLE_SECS && !c.sender.is_closed()
+    });
+    let idx = pool.iter().rposition(|c| c.addr == addr)?;
+    Some(pool.swap_remove(idx).sender)
+}
+
+fn return_pooled_conn(
+    addr: String,
+    sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+) {
+    if sender.is_closed() {
+        return;
     }
-    out
+    if let Ok(mut pool) = loopback_conn_pool().lock() {
+        if pool.len() >= MAX_POOLED_LOOPBACK_CONNS {
+            pool.remove(0);
+        }
+        pool.push(PooledHttpConn {
+            addr,
+            sender,
+            last_used: Instant::now(),
+        });
+    }
 }
 
-async fn run_companion_watch_sse_once(
-    cfg: &ApiClientConfig,
-    path_and_query: &str,
-    tx_ext: &Sender<ApiExtEvent>,
-    repaint: &Arc<Mutex<Option<egui::Context>>>,
-) -> WatchSseExit {
-    let Ok(safe_base) = validate_target_url(&cfg.base_url) else {
-        return WatchSseExit::Error;
-    };
-    let Ok(parsed) = Url::parse(&safe_base) else {
-        return WatchSseExit::Error;
-    };
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_default().unwrap_or(7310);
-    let connect_addr = format!("{host}:{port}");
-    let host_header = format!("{host}:{port}");
-
-    let stream = match tokio::time::timeout(
-        Duration::from_secs(6),
-        TcpStream::connect(&connect_addr),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        _ => return WatchSseExit::Error,
-    };
-
+async fn dial_loopback_http1(
+    connect_addr: &str,
+    connect_timeout: Duration,
+) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>, String> {
+    let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_addr))
+        .await
+        .map_err(|_| format!("连接 {connect_addr} 超时 ({}ms)", connect_timeout.as_millis()))?
+        .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = match tokio::time::timeout(
-        Duration::from_secs(6),
-        hyper::client::conn::http1::handshake(io),
-    )
-    .await
-    {
-        Ok(Ok(pair)) => pair,
-        _ => return WatchSseExit::Error,
-    };
-
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| format!("HTTP 握手失败: {e}"))?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-
-    let mut builder = Request::builder()
-        .method(Method::GET)
-        .uri(path_and_query)
-        .header("Host", host_header)
-        .header("Accept", "text/event-stream")
-        .header("Cache-Control", "no-cache");
-    if let Some(tok) = cfg.token.as_deref().filter(|s| !s.trim().is_empty()) {
-        builder = builder.header("X-Soul-Token", tok.trim());
-    }
-    let Ok(req) = builder.body(Full::new(Bytes::new())) else {
-        return WatchSseExit::Error;
-    };
-
-    let resp = match tokio::time::timeout(Duration::from_secs(6), sender.send_request(req)).await {
-        Ok(Ok(r)) => r,
-        _ => return WatchSseExit::Error,
-    };
-
-    let status = resp.status();
-    if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
-        return WatchSseExit::Unsupported;
-    }
-    if !status.is_success() {
-        return WatchSseExit::Error;
-    }
-
-    let connected_at = std::time::Instant::now();
-    let mut body = resp.into_body();
-    let mut parser = crate::notify::sse::SseParser::new();
-
-    loop {
-        let next = tokio::time::timeout(Duration::from_secs(45), body.frame()).await;
-        match next {
-            Ok(Some(Ok(frame))) => {
-                if let Some(chunk) = frame.data_ref() {
-                    for item in parser.push(chunk) {
-                        if let crate::notify::sse::SseItem::Event { event, data, .. } = item {
-                            let ev_name = event.trim();
-                            if ev_name == "watch_snapshot" {
-                                if let Ok(snap) = serde_json::from_str::<
-                                    crate::models::CompanionWatchSnapshotDto,
-                                >(&data)
-                                {
-                                    send_ext(
-                                        tx_ext,
-                                        repaint,
-                                        ApiExtEvent::CompanionWatchSnapshot(snap),
-                                    );
-                                }
-                            } else if ev_name == "watch_reminder" {
-                                if let Ok(rem) = serde_json::from_str::<
-                                    crate::models::CompanionWatchReminderDto,
-                                >(&data)
-                                {
-                                    send_ext(
-                                        tx_ext,
-                                        repaint,
-                                        ApiExtEvent::CompanionWatchReminder(rem),
-                                    );
-                                }
-                            } else if ev_name == "delegation_status" {
-                                if let Ok(mut st) = serde_json::from_str::<
-                                    crate::models::DelegationStatusDto,
-                                >(&data)
-                                {
-                                    if st.error.is_none() {
-                                        st.ok = true;
-                                    }
-                                    send_ext(
-                                        tx_ext,
-                                        repaint,
-                                        ApiExtEvent::CompanionDelegationStatus(Ok(st)),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(None) | Ok(Some(Err(_))) | Err(_) => {
-                return if connected_at.elapsed() >= Duration::from_secs(15) {
-                    WatchSseExit::HealthyDrop
-                } else {
-                    WatchSseExit::Error
-                };
-            }
-        }
-    }
+    Ok(sender)
 }
 
-/// 纯本机 HTTP/1.1 请求执行器（基于 tokio + hyper + hyper-util，零 OpenSSL 依赖）
+/// 纯本机 HTTP/1.1 Keep-Alive 请求执行器（TCP_NODELAY + 回环连接复用 + 断连自动重试 1 次，零 OpenSSL 依赖）。
 pub async fn http_request(
     cfg: &ApiClientConfig,
     method: Method,
@@ -4745,257 +6325,90 @@ pub async fn http_request(
     let port = parsed.port_or_known_default().unwrap_or(7310);
     let connect_addr = format!("{host}:{port}");
     let host_header = format!("{host}:{port}");
+    let payload_bytes = Bytes::from(body.unwrap_or_default());
+    let token_opt = cfg.token.clone();
+    let method_ref = method.clone();
+    let uri_str = path_and_query.to_string();
 
     let fut = async move {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("HTTP 握手失败: {e}"))?;
+        let connect_timeout = timeout.min(Duration::from_millis(2500));
+        let build_req = || -> Result<Request<Full<Bytes>>, String> {
+            let mut builder = Request::builder()
+                .method(method_ref.clone())
+                .uri(uri_str.as_str())
+                .header("Host", host_header.as_str())
+                .header("Accept", "application/json")
+                .header("Connection", "keep-alive");
 
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let payload = body.unwrap_or_default();
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header("Host", host_header)
-            .header("Accept", "application/json")
-            .header("Connection", "close");
-
-        if !payload.is_empty() {
-            builder = builder.header("Content-Type", "application/json; charset=utf-8");
-        }
-        if let Some(tok) = &cfg.token {
-            if !tok.is_empty() {
-                builder = builder.header("X-Soul-Token", tok.as_str());
+            if !payload_bytes.is_empty() {
+                builder = builder.header("Content-Type", "application/json; charset=utf-8");
             }
-        }
+            if let Some(tok) = &token_opt {
+                if !tok.is_empty() {
+                    builder = builder.header("X-Soul-Token", tok.as_str());
+                }
+            }
+            builder
+                .body(Full::new(payload_bytes.clone()))
+                .map_err(|e| format!("构造请求失败: {e}"))
+        };
 
-        let req = builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| format!("构造请求失败: {e}"))?;
+        // 优先尝试复用空闲 Keep-Alive 连接；若复用连接恰好被服务端关闭，透明新建连接重试 1 次。
+        let mut sender = match take_pooled_conn(&connect_addr) {
+            Some(mut pooled) => {
+                if pooled.ready().await.is_ok() {
+                    let req = build_req()?;
+                    match pooled.send_request(req).await {
+                        Ok(resp) => {
+                            let keep_alive = resp
+                                .headers()
+                                .get("connection")
+                                .and_then(|v| v.to_str().ok())
+                                .map(|s| !s.eq_ignore_ascii_case("close"))
+                                .unwrap_or(true);
+                            let status = resp.status();
+                            let collected = resp
+                                .into_body()
+                                .collect()
+                                .await
+                                .map_err(|e| format!("读取响应体失败: {e}"))?;
+                            if keep_alive {
+                                return_pooled_conn(connect_addr, pooled);
+                            }
+                            return Ok::<(StatusCode, Vec<u8>), String>((
+                                status,
+                                collected.to_bytes().to_vec(),
+                            ));
+                        }
+                        Err(_) => dial_loopback_http1(&connect_addr, connect_timeout).await?,
+                    }
+                } else {
+                    dial_loopback_http1(&connect_addr, connect_timeout).await?
+                }
+            }
+            None => dial_loopback_http1(&connect_addr, connect_timeout).await?,
+        };
 
+        let req = build_req()?;
         let resp = sender
             .send_request(req)
             .await
             .map_err(|e| format!("请求发送失败: {e}"))?;
+        let keep_alive = resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| !s.eq_ignore_ascii_case("close"))
+            .unwrap_or(true);
         let status = resp.status();
         let collected = resp
             .into_body()
             .collect()
             .await
             .map_err(|e| format!("读取响应体失败: {e}"))?;
-        Ok::<(StatusCode, Vec<u8>), String>((status, collected.to_bytes().to_vec()))
-    };
-
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| format!("请求超时 ({}ms): {path_and_query}", timeout.as_millis()))?
-}
-
-#[allow(dead_code)]
-fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| c.is_ascii() && !matches!(c, '\r' | '\n' | '\0'))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-#[allow(dead_code)]
-fn encode_header_value_safe(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed
-        .bytes()
-        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'\r' | b'\n'))
-        && !trimmed.contains('%')
-    {
-        trimmed.to_string()
-    } else {
-        encode_query_component(trimmed)
-    }
-}
-
-#[allow(dead_code)]
-fn parse_attachment_stage_response(
-    status: StatusCode,
-    resp_body: &[u8],
-) -> Result<AttachmentRefDto, String> {
-    let parsed_opt = serde_json::from_slice::<AttachmentStageResponseDto>(resp_body).ok();
-    if status.is_success() {
-        let parsed = parsed_opt
-            .ok_or_else(|| format!("解析附件暂存响应失败 (HTTP {})", status.as_u16()))?;
-        if parsed.ok {
-            if let Some(att) = parsed.attachment {
-                return Ok(att);
-            }
-            return Err("附件暂存响应缺少 attachment 字段".to_string());
+        if keep_alive {
+            return_pooled_conn(connect_addr, sender);
         }
-        let code_prefix = parsed
-            .code
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|c| format!("[{c}] "))
-            .unwrap_or_default();
-        let err = parsed
-            .error
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| parsed.why.filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "服务端拒绝暂存附件".to_string());
-        return Err(format!("HTTP {} · {code_prefix}{err}", status.as_u16()));
-    }
-
-    if let Some(parsed) = parsed_opt {
-        let code_prefix = parsed
-            .code
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|c| format!("[{c}] "))
-            .unwrap_or_default();
-        let detail = parsed
-            .error
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| parsed.why.filter(|s| !s.trim().is_empty()));
-        if let Some(err) = detail {
-            return Err(format!("HTTP {} · {code_prefix}{err}", status.as_u16()));
-        }
-        if !code_prefix.is_empty() {
-            return Err(format!(
-                "HTTP {} · {code_prefix}{}",
-                status.as_u16(),
-                default_attachment_stage_error(status)
-            ));
-        }
-    }
-
-    let extracted = extract_error_text(status, resp_body);
-    if extracted == format!("HTTP {}", status.as_u16()) {
-        Err(format!(
-            "HTTP {} · {}",
-            status.as_u16(),
-            default_attachment_stage_error(status)
-        ))
-    } else {
-        Err(extracted)
-    }
-}
-
-#[allow(dead_code)]
-fn default_attachment_stage_error(status: StatusCode) -> &'static str {
-    match status {
-        StatusCode::UNAUTHORIZED => "鉴权失败：缺少或无效的 x-soul-token",
-        StatusCode::FORBIDDEN => "服务端拒绝暂存附件（可能处于只读模式）",
-        StatusCode::PAYLOAD_TOO_LARGE => "附件体积超出暂存上限",
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => "不支持的附件类型或魔数校验未通过",
-        _ => "附件暂存请求失败",
-    }
-}
-
-#[allow(dead_code)]
-async fn stage_attachment_bytes_async(
-    cfg: &ApiClientConfig,
-    bytes: Vec<u8>,
-    mime: String,
-    filename: Option<String>,
-    session_id: Option<String>,
-) -> Result<AttachmentRefDto, String> {
-    let mime_trimmed = mime.trim();
-    let content_type = if mime_trimmed.is_empty() {
-        "application/octet-stream".to_string()
-    } else {
-        sanitize_header_value(mime_trimmed)
-    };
-    let mut extra_headers: Vec<(&'static str, String)> = Vec::with_capacity(2);
-    if let Some(fname) = filename.filter(|s| !s.trim().is_empty()) {
-        extra_headers.push(("x-attachment-filename", encode_header_value_safe(&fname)));
-    }
-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
-        extra_headers.push(("x-session-id", encode_header_value_safe(&sid)));
-    }
-
-    let (status, resp_body) = http_request_raw_binary(
-        cfg,
-        Method::POST,
-        "/api/attachments/stage",
-        bytes,
-        &content_type,
-        &extra_headers,
-        Duration::from_secs(15),
-    )
-    .await?;
-
-    parse_attachment_stage_response(status, &resp_body)
-}
-
-/// 原始二进制流 HTTP/1.1 请求执行器（用于 `/api/attachments/stage`，零 JSON 膨胀，强制 `x-soul-token`）。
-#[allow(dead_code)]
-async fn http_request_raw_binary(
-    cfg: &ApiClientConfig,
-    method: Method,
-    path_and_query: &str,
-    payload: Vec<u8>,
-    content_type: &str,
-    extra_headers: &[(&'static str, String)],
-    timeout: Duration,
-) -> Result<(StatusCode, Vec<u8>), String> {
-    let safe_base = validate_target_url(&cfg.base_url)?;
-    let parsed = Url::parse(&safe_base).map_err(|e| format!("基础地址非法: {e}"))?;
-    let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_default().unwrap_or(7310);
-    let connect_addr = format!("{host}:{port}");
-    let host_header = format!("{host}:{port}");
-    let ct = content_type.to_string();
-    let headers_owned: Vec<(&'static str, String)> = extra_headers.to_vec();
-
-    let fut = async move {
-        let stream = TcpStream::connect(&connect_addr)
-            .await
-            .map_err(|e| format!("连接 {connect_addr} 失败: {e}"))?;
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("HTTP 握手失败: {e}"))?;
-
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header("Host", host_header)
-            .header("Accept", "application/json")
-            .header("Content-Type", ct)
-            .header("Connection", "close");
-
-        if let Some(tok) = cfg.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            builder = builder.header("x-soul-token", tok);
-        }
-        for (k, v) in headers_owned {
-            if !v.is_empty() {
-                builder = builder.header(k, v);
-            }
-        }
-
-        let req = builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| format!("构造二进制请求失败: {e}"))?;
-
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| format!("发送二进制请求失败: {e}"))?;
-        let status = resp.status();
-        let collected = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("读取响应体失败: {e}"))?;
         Ok::<(StatusCode, Vec<u8>), String>((status, collected.to_bytes().to_vec()))
     };
 
@@ -5180,7 +6593,10 @@ mod v160_api_tests {
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(ev)) = hub.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = hub.try_recv_ext()
+            {
                 let is_end = matches!(ev, TurnStreamEvent::End { .. });
                 received.push(ev);
                 if is_end {
@@ -5261,7 +6677,10 @@ mod v160_api_tests {
         let mut saw_end = false;
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline && !saw_end {
-            if let Some(ApiExtEvent::TurnStream(ev)) = hub.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = hub.try_recv_ext()
+            {
                 match ev {
                     TurnStreamEvent::Error { message } => {
                         assert!(message.contains("409"));
@@ -5505,7 +6924,10 @@ mod v160_api_tests {
         let mut received = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(ev)) = client.try_recv_ext() {
+            if let Some(
+                ApiExtEvent::TurnStream(ev) | ApiExtEvent::TurnStreamSession { event: ev, .. },
+            ) = client.try_recv_ext()
+            {
                 let is_end = matches!(ev, TurnStreamEvent::End { .. });
                 received.push(ev);
                 if is_end {
@@ -5658,7 +7080,6 @@ mod v160_api_tests {
             provider: Some("anthropic".into()),
             model: Some("claude-sonnet-4-5".into()),
             reasoning_effort: Some("max".into()),
-            permission_mode: None,
         });
         match wait_ext() {
             ApiExtEvent::SessionModelSet { session_id, result } => {
@@ -5776,309 +7197,81 @@ mod v160_api_tests {
         server_handle.join().unwrap();
     }
 
-    fn read_http_request_raw_blocking(stream: &mut StdTcpStream) -> (String, Vec<u8>) {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut raw = Vec::new();
-        let mut tmp = [0u8; 1024];
-        let header_end = loop {
-            match stream.read(&mut tmp) {
-                Ok(0) => break raw.len(),
-                Ok(n) => {
-                    raw.extend_from_slice(&tmp[..n]);
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                }
-                Err(_) => break raw.len(),
-            }
-        };
-        let header_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
-        let content_len: usize = header_str
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    v.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-        while raw.len() < header_end + content_len {
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => raw.extend_from_slice(&tmp[..n]),
-            }
-        }
-        let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
-        (header_str, body)
+    #[test]
+    fn theme_external_asset_payload_extracts_asset_key_and_guards_download_url() {
+        // 1) asset://<key> 伪协议：提取真实 assetKey，绝不发送 downloadUrl（防 400 DISALLOWED_URL）
+        let p_custom = build_theme_external_asset_payload("p3r-reload", "asset://hd_wallpapers_4k");
+        assert_eq!(p_custom.get("themeId"), Some(&json!("p3r-reload")));
+        assert_eq!(p_custom.get("assetKey"), Some(&json!("hd_wallpapers_4k")));
+        assert!(p_custom.get("downloadUrl").is_none());
+
+        // 2) https:// 真实白名单外链：允许作为 downloadUrl 发送，默认 assetKey 回退 wallpapers4k
+        let https_url = "https://github.com/cyanwell/dsh-agent-soul/releases/download/v2.6/pack.zip";
+        let p_https = build_theme_external_asset_payload("custom-aurora", https_url);
+        assert_eq!(p_https.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert_eq!(p_https.get("downloadUrl"), Some(&json!(https_url)));
+
+        // 3) 非 https 协议或空串：不发送 downloadUrl
+        let p_http = build_theme_external_asset_payload("custom-aurora", "http://example.com/a.zip");
+        assert_eq!(p_http.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert!(p_http.get("downloadUrl").is_none());
+
+        let p_empty = build_theme_external_asset_payload("p3r-reload", "   ");
+        assert_eq!(p_empty.get("assetKey"), Some(&json!("wallpapers4k")));
+        assert!(p_empty.get("downloadUrl").is_none());
     }
 
     #[test]
-    fn test_phase0_turn_request_attachments_sse_end_to_end() {
-        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let req_str = read_http_request_blocking(&mut sock);
-            assert!(
-                req_str.starts_with("POST /api/turn HTTP/1.1"),
-                "unexpected request: {req_str}"
-            );
-            assert!(req_str.contains("\"sessionId\":\"s_att_sse\""), "req={req_str}");
-            assert!(req_str.contains("\"attachments\":["), "req={req_str}");
-            assert!(req_str.contains("\"id\":\"att_99\""), "req={req_str}");
-            assert!(req_str.contains("\"mime\":\"image/png\""), "req={req_str}");
-            assert!(req_str.contains("\"filename\":\"shot.png\""), "req={req_str}");
-            assert!(!req_str.contains("stagedPath"), "req must not contain stagedPath: {req_str}");
-
-            let head = concat!(
-                "HTTP/1.1 200 OK\r\n",
-                "Content-Type: text/event-stream; charset=utf-8\r\n",
-                "Cache-Control: no-cache\r\n",
-                "Transfer-Encoding: chunked\r\n",
-                "Connection: close\r\n\r\n"
-            );
-            sock.write_all(head.as_bytes()).unwrap();
-            let f = "data: {\"kind\":\"end\",\"sessionId\":\"s_att_sse\",\"steps\":1,\"maxSteps\":40,\"canContinue\":false}\n\n";
-            let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", f.len(), f);
-            sock.write_all(chunk.as_bytes()).unwrap();
-            sock.flush().unwrap();
-            let _ = sock.shutdown(Shutdown::Both);
-        });
-
-        let client = ApiHub::new(format!("http://{addr}"), Some("tok-att".into())).unwrap();
-        let req = TurnRequest::new(
-            "s_att_sse".into(),
-            Some("请分析附件".into()),
-            Some(40),
-            false,
-        )
-        .with_attachments(vec![AttachmentRefDto {
-            id: "att_99".into(),
-            sha256: "a".repeat(64),
-            mime: "image/png".into(),
-            bytes: 1024,
-            kind: "image".into(),
-            filename: Some("shot.png".into()),
-        }]);
-        client.start_turn_stream_with_request(req);
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_end = false;
-        while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(TurnStreamEvent::End { .. })) =
-                client.try_recv_ext()
-            {
-                saw_end = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        server_handle.join().unwrap();
-        assert!(saw_end);
-    }
-
-    #[test]
-    fn test_phase0_stage_attachment_bytes_200_413_415_401() {
-        let png_sample: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0x7F];
-        let expected_png = png_sample.clone();
-
-        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_handle = std::thread::spawn(move || {
-            for case_idx in 0..4 {
-                let (mut sock, _) = listener.accept().unwrap();
-                let (headers, body) = read_http_request_raw_blocking(&mut sock);
-                let headers_lower = headers.to_ascii_lowercase();
-                assert!(
-                    headers.starts_with("POST /api/attachments/stage HTTP/1.1"),
-                    "case={case_idx} headers={headers}"
-                );
-                let (status_line, resp_body) = match case_idx {
-                    0 => {
-                        assert!(
-                            headers_lower.contains("x-soul-token: secret-stage-tok"),
-                            "missing x-soul-token: {headers}"
-                        );
-                        assert!(
-                            headers_lower.contains("content-type: image/png"),
-                            "missing content-type: {headers}"
-                        );
-                        assert!(
-                            headers_lower.contains("x-attachment-filename: clip.png"),
-                            "missing filename header: {headers}"
-                        );
-                        assert!(
-                            headers_lower.contains("x-session-id: sess-42"),
-                            "missing session header: {headers}"
-                        );
-                        assert_eq!(body, expected_png, "raw binary payload must match byte-for-byte");
-                        (
-                            "HTTP/1.1 200 OK",
-                            r#"{"ok":true,"attachment":{"id":"att_stage_1","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","mime":"image/png","bytes":11,"kind":"image","filename":"clip.png"}}"#,
-                        )
-                    }
-                    1 => (
-                        "HTTP/1.1 413 Payload Too Large",
-                        r#"{"ok":false,"code":"PAYLOAD_TOO_LARGE","error":"超过 8MB 上限"}"#,
-                    ),
-                    2 => (
-                        "HTTP/1.1 415 Unsupported Media Type",
-                        r#"{"ok":false,"code":"UNSUPPORTED_MEDIA_TYPE","error":"魔数校验失败"}"#,
-                    ),
-                    _ => (
-                        "HTTP/1.1 401 Unauthorized",
-                        r#"{"ok":false,"code":"UNAUTHORIZED","error":"缺少有效 x-soul-token"}"#,
-                    ),
-                };
-                let resp = format!(
-                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                    resp_body.len()
-                );
-                sock.write_all(resp.as_bytes()).unwrap();
-                sock.flush().unwrap();
-                let _ = sock.shutdown(Shutdown::Both);
-            }
-        });
-
-        let authed =
-            ApiHub::new(format!("http://{addr}"), Some("secret-stage-tok".into())).unwrap();
-
-        // 1. 200 OK raw binary
-        let att = authed
-            .stage_attachment_bytes(png_sample, "image/png", Some("clip.png"), Some("sess-42"))
-            .expect("200 OK should parse AttachmentRefDto");
-        assert_eq!(att.id, "att_stage_1");
-        assert_eq!(att.mime, "image/png");
-        assert_eq!(att.bytes, 11);
-        assert_eq!(att.kind, "image");
-        assert_eq!(att.filename.as_deref(), Some("clip.png"));
-
-        // 2. 413 Payload Too Large
-        let err_413 = authed
-            .stage_attachment_bytes(vec![0u8; 16], "image/png", None, None)
-            .unwrap_err();
-        assert!(err_413.contains("413") && err_413.contains("PAYLOAD_TOO_LARGE"), "err={err_413}");
-
-        // 3. 415 Unsupported Media Type
-        let err_415 = authed
-            .stage_attachment_bytes(b"not-a-png".to_vec(), "image/png", None, None)
-            .unwrap_err();
-        assert!(
-            err_415.contains("415") && err_415.contains("UNSUPPORTED_MEDIA_TYPE"),
-            "err={err_415}"
+    fn store_install_payload_forwards_manifest_url() {
+        let url = "https://raw.githubusercontent.com/cyanwell/dsh-agent-soul/v4main/themes/aurora/manifest.json";
+        let p_camel = build_store_install_payload(
+            "aurora",
+            Some(json!({ "id": "aurora", "manifestUrl": url })),
         );
+        assert_eq!(p_camel.get("id"), Some(&json!("aurora")));
+        assert_eq!(p_camel.get("manifestUrl"), Some(&json!(url)));
 
-        // 4. 401 Unauthorized
-        let unauthed = ApiHub::new(format!("http://{addr}"), None).unwrap();
-        let err_401 = unauthed
-            .stage_attachment_bytes(vec![1, 2, 3], "image/png", None, None)
-            .unwrap_err();
-        assert!(err_401.contains("401") && err_401.contains("UNAUTHORIZED"), "err={err_401}");
-
-        server_handle.join().unwrap();
-    }
-
-    #[test]
-    fn test_phase0_low3_readonly_why_and_percent_filename_header_encoding() {
-        // 1. 403 SOUL_READONLY 仅带 `why`（无 `error`）时，错误信息应完整保留 code 与 why
-        let ro_body = r#"{"ok":false,"code":"SOUL_READONLY","why":"AGENT_SOUL_READONLY=1 禁止写入暂存区"}"#.as_bytes();
-        let err_403 = parse_attachment_stage_response(StatusCode::FORBIDDEN, ro_body).unwrap_err();
-        assert!(
-            err_403.contains("403")
-                && err_403.contains("SOUL_READONLY")
-                && err_403.contains("禁止写入暂存区"),
-            "err_403={err_403}"
+        let p_snake = build_store_install_payload(
+            "aurora",
+            Some(json!({ "id": "aurora", "manifest_url": url })),
         );
+        assert_eq!(p_snake.get("manifestUrl"), Some(&json!(url)));
 
-        // 2. 含字面 `%` 的 ASCII 文件名必须百分号编码，保证服务端 decodeURIComponent 无损往返
-        let encoded = encode_header_value_safe("100%real_shot.png");
-        assert_eq!(encoded, "100%25real_shot.png");
-        assert_eq!(encode_header_value_safe("plain_shot.png"), "plain_shot.png");
+        let p_none = build_store_install_payload("aurora", Some(json!({ "id": "aurora" })));
+        assert!(p_none.get("manifestUrl").is_none());
     }
 
     #[test]
-    fn test_phase1_delegation_five_http_routes_and_sse_delegated_task_opened_end_to_end() {
+    fn test_reranker_four_routes_end_to_end() {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = std::thread::spawn(move || {
-            // 5 个 REST 控制端点 + 1 个 /api/turn SSE 流（携带 delegated_task_opened）
-            for _ in 0..6 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().unwrap();
                 let req = read_http_request_blocking(&mut sock);
-                let lower = req.to_ascii_lowercase();
-                assert!(
-                    lower.contains("x-soul-token: phase1-secret-tok"),
-                    "all Phase 1 routes must carry x-soul-token: {req}"
-                );
-
-                if req.starts_with("POST /api/turn HTTP/1.1") {
-                    assert!(req.contains("\"toolPolicy\":\"delegate-only\""), "req={req}");
-                    let head = concat!(
-                        "HTTP/1.1 200 OK\r\n",
-                        "Content-Type: text/event-stream; charset=utf-8\r\n",
-                        "Cache-Control: no-cache\r\n",
-                        "Transfer-Encoding: chunked\r\n",
-                        "Connection: close\r\n\r\n"
-                    );
-                    sock.write_all(head.as_bytes()).unwrap();
-                    let frames = [
-                        "data: {\"kind\":\"start\",\"sessionId\":\"fg_sse_1\",\"maxSteps\":8,\"continueTurn\":false}\n\n",
-                        "data: {\"kind\":\"delegated_task_opened\",\"sessionId\":\"fg_sse_1\",\"taskId\":\"t_open_1\",\"workerSid\":\"wk_1\",\"emotion\":\"curious\",\"replyToUser\":\"收到，后台先跑着~\",\"queueStatus\":\"running\"}\n\n",
-                        "data: {\"kind\":\"end\",\"sessionId\":\"fg_sse_1\",\"steps\":1,\"maxSteps\":8,\"canContinue\":false}\n\n",
-                    ];
-                    for f in frames {
-                        let chunk = format!("{:x}\r\n{}\r\n", f.len(), f);
-                        sock.write_all(chunk.as_bytes()).unwrap();
-                    }
-                    sock.write_all(b"0\r\n\r\n").unwrap();
-                    sock.flush().unwrap();
-                    let _ = sock.shutdown(Shutdown::Both);
-                    continue;
-                }
-
-                let (status_line, body) = if req.starts_with("GET /api/companion/delegation/status ") {
+                let (status_line, body) = if req.starts_with("GET /api/echo/reranker/status?refresh=1 ") {
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"ok":true,"brainMode":"route_a","workerSid":"wk_1","modalExpanded":false,"runningTask":{"id":"t_1","foregroundSid":"fg_1","workerSid":"wk_1","status":"running","emotion":"think","preview":"检查单测"},"queuedTask":null,"recentTasks":[],"closedTasksSinceCompact":1,"queueLimit":1}"#,
+                        r#"{"ok":true,"hardware":{"platform":"win32","arch":"x64","cpuCores":16,"totalRamGb":32,"hasDiscreteGpu":true,"gpuName":"RTX 4060","gpuVramMb":8192,"gpuVendor":"nvidia","probeSource":"nvidia-smi","summary":"16 核 CPU · 32 GB 内存 · 8 GB 独显","detectedAt":"2026-12-10T00:00:00Z"},"recommendation":{"recommendedTier":"v2-m3","tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","executionMode":"gpu-with-cpu-fallback","headline":"推荐安装最强精排档","reason":"配有 8 GB 独显，推荐 v2-m3","summary":"16 核 CPU"},"tiers":[{"tier":"v2-m3","modelId":"BAAI/bge-reranker-v2-m3","displayName":"最强精排 · bge-reranker-v2-m3","shortName":"bge-reranker-v2-m3 (ONNX INT8)","approxSizeMb":550,"latencyHint":"GPU 15-35 ms","recommendedFor":"4 GB+ 独显","strengths":"多语长文本最强","recommended":true,"installed":false,"installedBytes":0,"missingFiles":["model_quantized.onnx"],"installedAt":null},{"tier":"off","modelId":null,"displayName":"暂不安装","shortName":"纯 P0","approxSizeMb":0,"latencyHint":"< 30 ms","recommendedFor":"内存 < 8 GB","strengths":"零下载","recommended":false,"installed":true,"installedBytes":0,"missingFiles":[],"installedAt":null}],"installedTiers":[],"activeInstalledTier":"off","download":{"state":"idle","activeTier":null,"useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":0,"bytesDownloaded":0,"bytesTotal":0,"pct":0,"startedAt":null,"finishedAt":null,"error":null},"mirrorDefault":true,"ms":9}"#,
                     )
-                } else if req.starts_with("POST /api/companion/brain-mode ") {
-                    assert!(req.contains("\"brainMode\":\"route_b\""), "req={req}");
-                    assert!(req.contains("\"boundSessionId\":\"main_s_9\""), "req={req}");
-                    assert!(req.contains("\"modalExpanded\":true"), "req={req}");
+                } else if req.starts_with("POST /api/echo/reranker/install ") {
+                    assert!(req.contains("\"tier\":\"v2-m3\""), "req={req}");
+                    assert!(req.contains("\"useMirror\":true"), "req={req}");
+                    assert!(!req.contains("\"url\""), "must not send url override: {req}");
                     (
-                        "HTTP/1.1 200 OK",
-                        r#"{"ok":true,"brainMode":"route_b","boundSessionId":"main_s_9","modalExpanded":true}"#,
+                        "HTTP/1.1 202 Accepted",
+                        r#"{"ok":true,"accepted":true,"tier":"v2-m3","useMirror":true,"download":{"state":"downloading","activeTier":"v2-m3","useMirror":true,"currentFile":"model_quantized.onnx","filesCompleted":0,"filesTotal":3,"bytesDownloaded":1048576,"bytesTotal":576716800,"pct":1,"startedAt":"2026-12-10T00:00:01Z","finishedAt":null,"error":null},"ms":4}"#,
                     )
-                } else if req.starts_with("POST /api/companion/delegation/abort ") {
-                    assert!(req.contains("\"taskId\":\"t_1\""), "req={req}");
-                    assert!(req.contains("\"runQueuedNext\":true"), "req={req}");
+                } else if req.starts_with("POST /api/echo/reranker/cancel ") {
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"ok":true,"aborted":true,"taskId":"t_1"}"#,
+                        r#"{"ok":true,"cancelled":true,"tier":"v2-m3","download":{"state":"cancelled","activeTier":"v2-m3","useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":3,"bytesDownloaded":1048576,"bytesTotal":576716800,"pct":1,"startedAt":"2026-12-10T00:00:01Z","finishedAt":"2026-12-10T00:00:02Z","error":null},"ms":2}"#,
                     )
-                } else if req.starts_with("POST /api/companion/delegation/replace ") {
-                    assert!(req.contains("\"foregroundSid\":\"fg_1\""), "req={req}");
-                    assert!(req.contains("\"rawUserInput\":\"改成跑全量测试\""), "req={req}");
-                    assert!(req.contains("\"emotion\":\"happy\""), "req={req}");
-                    assert!(req.contains("\"replyToUser\":\"好的，换掉排队里的旧任务\""), "req={req}");
+                } else if req.starts_with("POST /api/echo/reranker/uninstall ") {
+                    assert!(req.contains("\"tier\":\"v2-m3\""), "req={req}");
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"ok":true,"replaced":true,"taskId":"t_2","workerSid":"wk_1","queueStatus":"queued"}"#,
-                    )
-                } else if req.starts_with("POST /api/companion/delegation/close-modal ") {
-                    assert!(req.contains("\"taskId\":\"t_1\""), "req={req}");
-                    assert!(req.contains("\"foregroundSid\":\"fg_1\""), "req={req}");
-                    assert!(req.contains("\"summaryNote\":\"已核对结论\""), "req={req}");
-                    (
-                        "HTTP/1.1 200 OK",
-                        r#"{"ok":true,"closed":true,"taskId":"t_1","foregroundSid":"fg_1","workerSid":"wk_1","injectedSummary":"后台任务已归档","compactSuggested":false,"closedTasksSinceCompact":2}"#,
+                        r#"{"ok":true,"tier":"v2-m3","removed":true,"installedTiers":[],"download":{"state":"idle","activeTier":null,"useMirror":true,"currentFile":null,"filesCompleted":0,"filesTotal":0,"bytesDownloaded":0,"bytesTotal":0,"pct":0,"startedAt":null,"finishedAt":null,"error":null},"ms":3}"#,
                     )
                 } else {
                     (
@@ -6096,261 +7289,186 @@ mod v160_api_tests {
             }
         });
 
-        let client =
-            ApiHub::new(format!("http://{addr}"), Some("phase1-secret-tok".into())).unwrap();
-
-        let wait_ext = || -> ApiExtEvent {
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-rerank".into())).unwrap();
+        let wait_ev = || -> ApiEvent {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
-                if let Some(ev) = client.try_recv_ext() {
+                if let Some(ev) = client.try_recv() {
                     return ev;
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
-            panic!("timed out waiting for ApiExtEvent");
+            panic!("timed out waiting for ApiEvent");
         };
 
-        // 1. GET /api/companion/delegation/status
-        client.fetch_delegation_status();
-        match wait_ext() {
-            ApiExtEvent::CompanionDelegationStatus(Ok(st)) => {
-                assert!(st.ok);
-                assert_eq!(st.running_task.as_ref().unwrap().id, "t_1");
-                assert_eq!(st.queue_limit, 1);
+        client.fetch_reranker_status(true);
+        match wait_ev() {
+            ApiEvent::RerankerStatus {
+                force_refresh,
+                result: Ok(st),
+            } => {
+                assert!(force_refresh && st.ok);
+                assert_eq!(
+                    st.recommendation.as_ref().unwrap().recommended_tier,
+                    "v2-m3"
+                );
+                assert_eq!(st.tiers.len(), 2);
+                assert_eq!(st.tiers[1].model_id, None);
+                assert_eq!(st.hardware.as_ref().unwrap().gpu_vram_mb, 8192);
             }
-            other => panic!("unexpected #1: {other:?}"),
+            other => panic!("unexpected event #1: {other:?}"),
         }
 
-        // 2. POST /api/companion/brain-mode
-        client.set_companion_brain_mode(
-            "route_b".into(),
-            Some("main_s_9".into()),
-            Some(true),
-        );
-        match wait_ext() {
-            ApiExtEvent::CompanionBrainModeSet(Ok(r)) => {
-                assert!(r.ok);
-                assert_eq!(r.brain_mode.as_deref(), Some("route_b"));
-                assert_eq!(r.bound_session_id.as_deref(), Some("main_s_9"));
-                assert_eq!(r.modal_expanded, Some(true));
+        client.install_reranker("v2-m3".into(), true);
+        match wait_ev() {
+            ApiEvent::RerankerInstall {
+                tier,
+                use_mirror,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "v2-m3");
+                assert!(use_mirror && r.ok && r.accepted);
+                assert_eq!(r.download.as_ref().unwrap().state, "downloading");
             }
-            other => panic!("unexpected #2: {other:?}"),
+            other => panic!("unexpected event #2: {other:?}"),
         }
 
-        // 3. POST /api/companion/delegation/abort
-        client.abort_delegated_task(Some("t_1".into()), true);
-        match wait_ext() {
-            ApiExtEvent::CompanionDelegationAborted(Ok(r)) => {
-                assert!(r.ok && r.aborted == Some(true));
+        client.cancel_reranker();
+        match wait_ev() {
+            ApiEvent::RerankerCancel(Ok(r)) => {
+                assert!(r.ok && r.cancelled);
+                assert_eq!(r.download.as_ref().unwrap().state, "cancelled");
             }
-            other => panic!("unexpected #3: {other:?}"),
+            other => panic!("unexpected event #3: {other:?}"),
         }
 
-        // 4. POST /api/companion/delegation/replace
-        client.replace_queued_delegated_task(
-            "fg_1".into(),
-            "改成跑全量测试".into(),
-            Some("happy".into()),
-            Some("好的，换掉排队里的旧任务".into()),
-        );
-        match wait_ext() {
-            ApiExtEvent::CompanionDelegationReplaced(Ok(r)) => {
-                assert!(r.ok && r.replaced == Some(true));
-                assert_eq!(r.task_id.as_deref(), Some("t_2"));
+        client.uninstall_reranker("v2-m3".into());
+        match wait_ev() {
+            ApiEvent::RerankerUninstall {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "v2-m3");
+                assert!(r.ok && r.removed);
+                assert_eq!(r.installed_tiers.unwrap_or_default().len(), 0);
             }
-            other => panic!("unexpected #4: {other:?}"),
+            other => panic!("unexpected event #4: {other:?}"),
         }
 
-        // 5. POST /api/companion/delegation/close-modal
-        client.close_delegation_modal(
-            "t_1".into(),
-            "fg_1".into(),
-            Some("已核对结论".into()),
-        );
-        match wait_ext() {
-            ApiExtEvent::CompanionDelegationModalClosed(Ok(r)) => {
-                assert!(r.ok && r.closed);
-                assert_eq!(r.closed_tasks_since_compact, 2);
-            }
-            other => panic!("unexpected #5: {other:?}"),
-        }
-
-        // 6. SSE /api/turn delegated_task_opened
-        let req = TurnRequest::new("fg_sse_1".into(), Some("查一下构建".into()), None, false)
-            .with_companion(
-                Some("delegate-only".into()),
-                crate::models::CompanionTurnOptions::default(),
-            );
-        client.start_turn_stream_with_request(req);
-        let mut saw_delegated = false;
-        let mut saw_end = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !saw_end {
-            if let Some(ApiExtEvent::TurnStream(ev)) = client.try_recv_ext() {
-                match ev {
-                    TurnStreamEvent::DelegatedTaskOpened {
-                        session_id,
-                        task_id,
-                        worker_sid,
-                        emotion,
-                        reply_to_user,
-                        queue_status,
-                    } => {
-                        assert_eq!(session_id, "fg_sse_1");
-                        assert_eq!(task_id, "t_open_1");
-                        assert_eq!(worker_sid, "wk_1");
-                        assert_eq!(emotion, "curious");
-                        assert_eq!(reply_to_user, "收到，后台先跑着~");
-                        assert_eq!(queue_status, "running");
-                        saw_delegated = true;
-                    }
-                    TurnStreamEvent::End { .. } => saw_end = true,
-                    _ => {}
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        }
         server_handle.join().unwrap();
-        assert!(saw_delegated && saw_end);
     }
 
     #[test]
-    fn test_phase2_stage_attachment_async_grant_read_paths_and_turn_grants_e2e() {
-        let png_sample: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-        let expected_png = png_sample.clone();
-
+    fn test_echo_embedder_four_routes_end_to_end() {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = std::thread::spawn(move || {
-            for idx in 0..4 {
+            for _ in 0..4 {
                 let (mut sock, _) = listener.accept().unwrap();
-                if idx == 0 {
-                    let (headers, body) = read_http_request_raw_blocking(&mut sock);
-                    let hl = headers.to_ascii_lowercase();
-                    assert!(headers.starts_with("POST /api/attachments/stage HTTP/1.1"));
-                    assert!(hl.contains("x-soul-token: phase2-tok"));
-                    assert!(hl.contains("x-attachment-filename: %e6%88%aa%e5%9b%be.png"));
-                    assert_eq!(body, expected_png);
-                    let resp_body = r#"{"ok":true,"attachment":{"id":"att_p2_async","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","mime":"image/png","bytes":12,"kind":"image","filename":"截图.png"}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    sock.write_all(resp.as_bytes()).unwrap();
-                    sock.flush().unwrap();
-                    let _ = sock.shutdown(Shutdown::Both);
-                    continue;
-                }
-
                 let req = read_http_request_blocking(&mut sock);
-                let rl = req.to_ascii_lowercase();
-                assert!(rl.contains("x-soul-token: phase2-tok"), "idx={idx} req={req}");
-
-                if idx == 1 {
-                    assert!(req.starts_with("POST /api/companion/grant-read-paths HTTP/1.1"));
-                    assert!(req.contains("\"sessionId\":\"s_p2_live\""));
-                    assert!(req.contains("app.log"));
-                    let resp_body = r#"{"ok":true,"sessionId":"s_p2_live","granted":[{"path":"D:\\Logs\\app.log","kind":"file","displayName":"app.log"}],"rejected":[]}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    sock.write_all(resp.as_bytes()).unwrap();
-                } else if idx == 2 {
-                    assert!(req.starts_with("POST /api/companion/grant-read-paths HTTP/1.1"));
-                    let resp_body = r#"{"ok":false,"code":"SOUL_READONLY","why":"只读模式禁止授权"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    sock.write_all(resp.as_bytes()).unwrap();
+                let (status_line, body) = if req.starts_with("GET /api/echo/embedder/status ") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"activeTier":"bge-small-zh","effectiveSearchTier":"bge-small-zh","recommendedTier":"qwen3-0.6b","hardware":{"gpuName":"NVIDIA RTX","hasDiscreteGpu":true,"totalRamGb":24.0},"tiers":[{"tier":"bge-small-zh","modelId":"BAAI/bge-small-zh-v1.5","displayName":"出厂轻量 · bge-small-zh (512d)","dimension":512,"approxSizeMb":24,"installed":true,"active":true,"bundled":true,"windowCount":477949,"coveragePct":100},{"tier":"qwen3-0.6b","modelId":"onnx-community/Qwen3-Embedding-0.6B-ONNX","displayName":"高配旗舰 · Qwen3-Embedding-0.6B (1024d)","dimension":1024,"approxSizeMb":596,"installed":false,"active":false,"bundled":false,"windowCount":0,"coveragePct":0}],"download":{"state":"idle","activeTier":null,"pct":0,"bytesDownloaded":0,"bytesTotal":0,"error":null},"buildJob":{"running":false,"tier":null,"processedWords":0,"writtenWindows":0,"lastError":null}}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/install ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"useMirror\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 202 Accepted",
+                        r#"{"ok":true,"tier":"qwen3-0.6b","download":{"state":"downloading","activeTier":"qwen3-0.6b","pct":15,"bytesDownloaded":93000000,"bytesTotal":624000000,"error":null}}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/activate ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"startBuild\":true"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"activeTier":"qwen3-0.6b","effectiveSearchTier":"bge-small-zh","buildStarted":true}"#,
+                    )
+                } else if req.starts_with("POST /api/echo/embedder/build-windows ") {
+                    assert!(req.contains("\"tier\":\"qwen3-0.6b\""), "req={req}");
+                    assert!(req.contains("\"maxWords\":2000"), "req={req}");
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"ok":true,"started":true,"tier":"qwen3-0.6b","message":"已启动后台增量建窗 (2000 词)"}"#,
+                    )
                 } else {
-                    assert!(req.starts_with("POST /api/turn HTTP/1.1"));
-                    assert!(req.contains("\"grantedReadPaths\":["), "req={req}");
-                    assert!(req.contains("app.log"), "req={req}");
-                    let head = concat!(
-                        "HTTP/1.1 200 OK\r\n",
-                        "Content-Type: text/event-stream; charset=utf-8\r\n",
-                        "Cache-Control: no-cache\r\n",
-                        "Transfer-Encoding: chunked\r\n",
-                        "Connection: close\r\n\r\n"
-                    );
-                    sock.write_all(head.as_bytes()).unwrap();
-                    let f = "data: {\"kind\":\"end\",\"sessionId\":\"s_p2_live\",\"steps\":1,\"maxSteps\":8,\"canContinue\":false}\n\n";
-                    let chunk = format!("{:x}\r\n{}\r\n0\r\n\r\n", f.len(), f);
-                    sock.write_all(chunk.as_bytes()).unwrap();
-                }
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"ok":false,"error":"unexpected route"}"#,
+                    )
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).unwrap();
                 sock.flush().unwrap();
                 let _ = sock.shutdown(Shutdown::Both);
             }
         });
 
-        let client = ApiHub::new(format!("http://{addr}"), Some("phase2-tok".into())).unwrap();
-        let wait_ext = || -> ApiExtEvent {
+        let client = ApiClient::new(format!("http://{addr}"), Some("tok-emb".into())).unwrap();
+        let wait_ev = || -> ApiEvent {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
-                if let Some(ev) = client.try_recv_ext() {
+                if let Some(ev) = client.try_recv() {
                     return ev;
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
-            panic!("timed out waiting for Phase 2 ApiExtEvent");
+            panic!("timed out waiting for ApiEvent");
         };
 
-        // 1. stage_attachment_async（中文文件名走百分号编码头）
-        client.stage_attachment_async(
-            "stg_1".into(),
-            "截图.png".into(),
-            "image/png".into(),
-            png_sample,
-        );
-        match wait_ext() {
-            ApiExtEvent::AttachmentStaged { client_id, result } => {
-                assert_eq!(client_id, "stg_1");
-                let att = result.expect("async stage should succeed");
-                assert_eq!(att.id, "att_p2_async");
-                assert_eq!(att.mime, "image/png");
+        client.fetch_echo_embedder_status();
+        match wait_ev() {
+            ApiEvent::EchoEmbedderStatus(Ok(st)) => {
+                assert!(st.ok);
+                assert_eq!(st.recommended_tier, "qwen3-0.6b");
+                assert_eq!(st.tiers.len(), 2);
             }
-            other => panic!("unexpected #1: {other:?}"),
+            other => panic!("unexpected event #1: {other:?}"),
         }
 
-        // 2. grant_read_paths 200 OK
-        client.grant_read_paths("s_p2_live".into(), vec![r"D:\Logs\app.log".into()]);
-        match wait_ext() {
-            ApiExtEvent::ReadPathsGranted { result } => {
-                let r = result.expect("grant should parse");
-                assert!(r.ok && r.granted.len() == 1 && r.granted[0].display_name == "app.log");
+        client.echo_embedder_install("qwen3-0.6b".into(), true);
+        match wait_ev() {
+            ApiEvent::EchoEmbedderInstall {
+                tier,
+                use_mirror,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(use_mirror && r.ok);
+                assert_eq!(r.download.as_ref().unwrap().pct, 15);
             }
-            other => panic!("unexpected #2: {other:?}"),
+            other => panic!("unexpected event #2: {other:?}"),
         }
 
-        // 3. grant_read_paths 403 SOUL_READONLY
-        client.grant_read_paths("s_p2_live".into(), vec![r"D:\Logs\app.log".into()]);
-        match wait_ext() {
-            ApiExtEvent::ReadPathsGranted { result } => {
-                let r = result.expect("readonly 403 should parse structurally");
-                assert!(!r.ok && r.code.as_deref() == Some("SOUL_READONLY"));
+        client.echo_embedder_activate("qwen3-0.6b".into(), Some(true));
+        match wait_ev() {
+            ApiEvent::EchoEmbedderActivate {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(r.ok && r.build_started);
+                assert_eq!(r.effective_search_tier.as_deref(), Some("bge-small-zh"));
             }
-            other => panic!("unexpected #3: {other:?}"),
+            other => panic!("unexpected event #3: {other:?}"),
         }
 
-        // 4. POST /api/turn 实线透传 grantedReadPaths
-        let req = TurnRequest::new("s_p2_live".into(), Some("看看日志".into()), None, false)
-            .with_attachments_and_grants(Vec::new(), vec![r"D:\Logs\app.log".into()]);
-        client.start_turn_stream_with_request(req);
-        let mut saw_end = false;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Some(ApiExtEvent::TurnStream(TurnStreamEvent::End { .. })) =
-                client.try_recv_ext()
-            {
-                saw_end = true;
-                break;
+        client.echo_embedder_build_windows("qwen3-0.6b".into(), Some(2000));
+        match wait_ev() {
+            ApiEvent::EchoEmbedderBuildWindows {
+                tier,
+                result: Ok(r),
+            } => {
+                assert_eq!(tier, "qwen3-0.6b");
+                assert!(r.ok && r.started);
             }
-            std::thread::sleep(Duration::from_millis(4));
+            other => panic!("unexpected event #4: {other:?}"),
         }
+
         server_handle.join().unwrap();
-        assert!(saw_end);
     }
 }

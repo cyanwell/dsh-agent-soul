@@ -388,7 +388,7 @@ static class Program
         if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir)) return 0;
         int selfPid = Process.GetCurrentProcess().Id;
         string runtimeDir = Path.Combine(targetDir, "runtime");
-        string[] names = new string[] { "AgentSoul", "AgentSoulNative", "agent-soul-kernel", "node" };
+        string[] names = new string[] { "AgentSoul", "AgentSoulNative", "agent-soul-kernel", "always-on-engine", "node" };
         List<Process> targets = new List<Process>();
 
         for (int n = 0; n < names.Length; n++)
@@ -465,11 +465,28 @@ static class Program
     static bool IsPreservedUserPath(string normRel)
     {
         if (string.IsNullOrEmpty(normRel)) return false;
-        string low = normRel.ToLowerInvariant();
-        if (low == "config.json" || low == "config.local.json" || low == "self.md") return true;
+        string low = normRel.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+        while (low.StartsWith("./")) low = low.Substring(2);
+        if (low == "config.json" || low == "config.local.json" || low == "self.md" || low == "token.txt") return true;
         if (low == "data" || low.StartsWith("data/")) return true;
         if (low == "workspace" || low.StartsWith("workspace/")) return true;
         return false;
+    }
+
+    static void TryBackupUserConfigs(string dir, string targetVer)
+    {
+        try
+        {
+            string cfgMain = Path.Combine(dir, "config.json");
+            string cfgLocal = Path.Combine(dir, "config.local.json");
+            if (!File.Exists(cfgMain) && !File.Exists(cfgLocal)) return;
+            string ts = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string bakDir = Path.Combine(Path.Combine(Path.Combine(dir, "data"), "backups"), "pre-setup-" + targetVer + "-" + ts);
+            Directory.CreateDirectory(bakDir);
+            if (File.Exists(cfgMain)) File.Copy(cfgMain, Path.Combine(bakDir, "config.json"), true);
+            if (File.Exists(cfgLocal)) File.Copy(cfgLocal, Path.Combine(bakDir, "config.local.json"), true);
+        }
+        catch { }
     }
 
     static void ExtractEntryWithRetry(ZipArchiveEntry entry, string target)
@@ -553,6 +570,7 @@ static class Program
         try { if (File.Exists(curTxt)) prevVer = File.ReadAllText(curTxt, Encoding.UTF8).Trim(); } catch { prevVer = ""; }
 
         string newVer = AppVer();
+        if (upgrading) TryBackupUserConfigs(dir, newVer);
         string payloadTmp = Path.Combine(Path.GetTempPath(), "as-payload-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".zip");
         int extracted = 0;
         int preserved = 0;

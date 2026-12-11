@@ -82,6 +82,13 @@ export function openDatabase(filePath, options) {
   const dbOpts = { readOnly: o.readOnly === true };
   if (o.readBigInts === true) dbOpts.readBigInts = true;
   const db = new mod.DatabaseSync(filePath, dbOpts);
+  try {
+    Object.defineProperty(db, '__readOnly', {
+      value: o.readOnly === true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch { /* ignore */ }
   return db;
 }
 

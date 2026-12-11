@@ -12,6 +12,12 @@ import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { FRAME } from '../session/frame.mjs';
+import {
+  isPlaceholderTitle,
+  deriveHeuristicTitle,
+  sanitizeTitleCandidate,
+  scheduleLlmTitleRefinement,
+} from '../session/auto-title.mjs';
 import { loadConfig, appRoot, resolvePath, DEFAULTS, statusDirOf, wakerDeliveredFileOf, secretStorePath, describeApiKeyRef, devPathOr, diaryDirOf } from '../config.mjs';
 // ★ 2026-11-10（G2a）：写面的判据不在这张路由表里 —— 只有一份，在 security/write-manifest.mjs。
 import { readonlyEnabled, classifyHttp, rejection } from '../security/write-manifest.mjs';
@@ -28,7 +34,6 @@ import { qqView } from '../adapters/qq/tools.mjs';
 import { createRuntimeStatusCollector, buildControlView } from './runtime-status.mjs';
 // ★ 2026-11-11：概览页的迷你趋势（进程内环形缓冲）。只采样、不落盘 —— 重启清零是真话。
 import { recordOverview, getSeries } from './series.mjs';
-import { handleVmHttp } from '../vm/http.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -40,12 +45,13 @@ import { Diary } from './diary.mjs';
 import { watermarkOf } from '../organs/context.mjs';
 import { diagnose as diag } from '../organs/diagnose.mjs';
 import { SoulIndex } from '../organs/soul-scan.mjs';
-import { createAuth, needsAuth, isHeaderOnlyAuthPath } from './auth.mjs';
-import { AttachmentStore, ATTACHMENT_ID_RE, MAX_STAGE_BYTES, sanitizeAttachmentRef } from '../session/attachment-store.mjs';
-import { configureGlobalGrantedReadPathRegistry, MAX_TURN_GRANTED_READ_PATHS } from '../security/granted-read-paths.mjs';
+import { createAuth, needsAuth } from './auth.mjs';
 import { hostAllowed, originAllowed, rejectHost, rejectUpgrade } from './host-guard.mjs';
 import { shouldRedirectToSetup } from './setup.mjs';
 import { isAvatarsPath, handleAvatarsApi } from './avatars.mjs';
+import { isThemesPath, handleThemesApi } from './themes.mjs';
+import { isThemeStorePath, handleThemeStoreApi } from './theme-store-http.mjs';
+import { isGithubCollabPath, handleGithubCollabApi } from './github-collab-http.mjs';
 import { handleToolOutputsHttp, normalizeFramesForUi } from './tool-outputs-http.mjs';
 import { getHarnessesOverview } from '../adapters/harnesses.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
@@ -57,24 +63,38 @@ import { gatherStatus, measureCacheBytes as measureCacheBytesOf } from './status
 //   两个页面各算各的，正是「0 / 3」和「1 条台账」这类死读数活下来的方式。
 import { huanqiCard, readHuanqi } from '../organs/huanqi-read.mjs';
 import { wakerCard, readWakerLedger } from '../organs/waker-read.mjs';
+import { isWakerPath, handleWakerApi } from '../adapters/waker-http.mjs';
 // ★ 2026-11-10（E/F 切片）：回执与哨兵结果的**只读**出口 —— 读法与状态台同一实现。
 import { readCleanupState } from '../organs/cleanup.mjs';
 import { readEchoSentinel } from '../organs/echo-sentinel.mjs';
 import { echoAuthorityView } from '../adapters/echo-authority-view.mjs';
 import { handleLedgerHttp } from './ledger-http.mjs';
 import { isEchoQueryPath, handleEchoQueryHttp } from './echo-query-http.mjs';
+import { isHuanqiRoutePath, handleHuanqiRoutes } from './routes/huanqi-routes.mjs';
+import { isSystemV3RoutePath, handleSystemV3Routes } from './routes/system-v3-routes.mjs';
+import { handleRerankerHttp } from './reranker-http.mjs';
+import { isArtifactsPath, handleArtifactsHttp, redactArtifactText } from './artifacts-http.mjs';
+import { createTeamHub } from '../team/team-hub.mjs';
+import { isTeamPath, handleTeamHttp, disposeTeamSse } from '../team/team-http.mjs';
+import { createCognitiveHub } from '../cognitive/cognitive-hub.mjs';
+import { isCognitivePath, handleCognitiveHttp } from '../cognitive/cognitive-http.mjs';
 import { handleHarnessCompactApi } from '../organs/huanqi-native-compact.mjs';
 import { isAurabotQqConnectPath, handleAurabotQqConnectApi } from '../aurabot/qq-connect.mjs';
-import { listSelectableModels, normalizeReasoningEffort, resolveProviderPreset } from '../llm/providers.mjs';
+import { executeInternalAurabotTurn } from '../aurabot/adapter/native-runtime.mjs';
 import {
-  PERMISSION_MODE_META,
-  DEFAULT_PERMISSION_MODE,
-  normalizePermissionMode,
-} from '../harness/permission-policy.mjs';
-import { resolveEffectiveContextWindow, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
+  listSelectableModels,
+  normalizeReasoningEffort,
+  resolveProviderPreset,
+  normalizeModelOverrideEntry,
+  extractUpstreamModelProfile,
+} from '../llm/providers.mjs';
+import { resolveEffectiveContextWindow, computeEffectiveContextBudget, extractContextWindowFromModelEntry } from '../llm/context-window.mjs';
+import { compactNativeSession } from '../agent/context-manager.mjs';
+import { estimateTokens, frameTokens } from '../agent/context-budget.mjs';
 import { safeErrorText } from '../llm/client.mjs';
 import { inspectTieredStorageHealth, runDatabaseMaintenance } from '../db/tiered-storage.mjs';
 import { exportSoulArk, verifySoulArk, importSoulArk } from '../organs/soul-ark.mjs';
+import { createUpdateChecker } from './update-checker.mjs';
 import { openDatabase, openExternalReadonly } from '../db/engine.mjs';
 import { resolveMetaDbPath } from '../db/meta-path.mjs';
 // ★★ 2026-11-12：session 能力的出口。上一轮宿主已经举手（caps 里有 session、notWired 为空），
@@ -84,6 +104,49 @@ import { resolveMetaDbPath } from '../db/meta-path.mjs';
 //     POST /api/session → 派活（resolve / followup / steer / create），要 token
 //   ★ create 在这个口上开着，但宿主侧本来就回 unsupported —— 不在这一层假装能造会话。
 import { createSessionDispatch } from '../organs/session-dispatch.mjs';
+
+export const RESTART_EXIT_CODE = 75;
+const TOOL_OUTPUT_HTTP_MAX_BYTES = 256 * 1024;
+const SENSITIVE_ARG_KEY_RE = /(?:api[_-]?key|token|secret|password|passwd|authorization|cookie|private[_-]?key|credential)/i;
+
+function sanitizeToolArgsForHttp(value, depth = 0) {
+  if (depth > 8) return '[depth-limited]';
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactArtifactText(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) return value.slice(0, 200).map((item) => sanitizeToolArgsForHttp(item, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_ARG_KEY_RE.test(k)) {
+        out[k] = '<REDACTED>';
+      } else {
+        out[k] = sanitizeToolArgsForHttp(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return redactArtifactText(String(value));
+}
+
+function sliceUtf8ByMaxBytes(text, maxBytes) {
+  const s = String(text ?? '');
+  const totalBytes = Buffer.byteLength(s, 'utf8');
+  if (totalBytes <= maxBytes) {
+    return { text: s, totalBytes, returnedBytes: totalBytes, truncated: false };
+  }
+  const buf = Buffer.from(s, 'utf8');
+  let end = maxBytes;
+  // 回退半截 UTF-8 多字节序列，保证输出一定是合法 UTF-8
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  const sliced = buf.subarray(0, end).toString('utf8');
+  return {
+    text: sliced,
+    totalBytes,
+    returnedBytes: Buffer.byteLength(sliced, 'utf8'),
+    truncated: true,
+  };
+}
 
 function json(res, code, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
@@ -150,191 +213,34 @@ export function echoHealthSummary(store, unavailableReason = 'Store unavailable'
   }
 }
 
-const MAX_OVERFLOW_DRAIN_BYTES = 32 * 1024 * 1024;
-const OVERFLOW_DRAIN_TIMEOUT_MS = 1500;
-
-function send413(req, res, payload) {
-  if (req && !req.complete) {
-    res.once('finish', () => {
-      try { req.socket?.destroy(); } catch { /* ignore */ }
-    });
-  }
-  return json(res, 413, payload, { Connection: 'close' });
-}
-
-function readBody(req, opts = {}) {
-  const maxBytes = typeof opts === 'number'
-    ? opts
-    : (opts && Number.isFinite(Number(opts.maxBytes)) ? Number(opts.maxBytes) : 8 * 1024 * 1024);
+function readBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-    let tooLarge = false;
-    let overflowErr = null;
-    let drainTimer = null;
-
-    const clearDrainTimer = () => {
-      if (drainTimer) {
-        clearTimeout(drainTimer);
-        drainTimer = null;
-      }
-    };
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      clearDrainTimer();
-      chunks.length = 0;
-      reject(err);
-    };
-    const makeOverflowError = (bytes) => {
-      const err = new Error('请求体过大');
-      err.statusCode = 413;
-      err.code = 'PAYLOAD_TOO_LARGE';
-      err.bytes = bytes;
-      err.limit = maxBytes;
-      return err;
-    };
-    const markTooLarge = (bytes, immediate = false) => {
-      if (!tooLarge) {
-        tooLarge = true;
-        chunks.length = 0;
-        overflowErr = makeOverflowError(bytes);
-      }
-      if (immediate) return fail(overflowErr);
-      if (!drainTimer) {
-        drainTimer = setTimeout(() => fail(overflowErr), OVERFLOW_DRAIN_TIMEOUT_MS);
-        drainTimer.unref?.();
-      }
-    };
-
-    const clRaw = req.headers && req.headers['content-length'];
-    const cl = clRaw !== undefined ? Number(clRaw) : NaN;
-    if (Number.isFinite(cl) && cl > maxBytes) {
-      markTooLarge(cl, cl > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
-    }
+    let raw = '';
+    let bytes = 0;
+    let rejected = false;
     req.on('data', (c) => {
-      if (settled) return;
-      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-      totalBytes += buf.length;
-      if (tooLarge) {
-        if (totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES) {
-          fail(overflowErr);
-        }
+      if (rejected) return;
+      bytes += Buffer.isBuffer(c) ? c.length : Buffer.byteLength(c);
+      if (bytes > maxBytes) {
+        rejected = true;
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
         return;
       }
-      if (totalBytes > maxBytes) {
-        markTooLarge(totalBytes, totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
-        return;
-      }
-      chunks.push(buf);
+      raw += c;
     });
     req.on('end', () => {
-      clearDrainTimer();
-      if (settled) return;
-      if (tooLarge) return fail(overflowErr);
-      settled = true;
-      if (totalBytes === 0) return resolve({});
-      const raw = Buffer.concat(chunks, totalBytes).toString('utf8');
-      chunks.length = 0;
+      if (rejected) return;
       if (!raw) return resolve({});
       try { resolve(JSON.parse(raw)); } catch {
         const err = new Error('JSON 解析失败');
         err.statusCode = 400;
-        err.code = 'INVALID_JSON';
         reject(err);
       }
     });
-    req.on('error', (err) => fail(tooLarge ? overflowErr : err));
-    req.on('aborted', () => {
-      if (tooLarge) return fail(overflowErr);
-      const err = new Error('请求被客户端中止');
-      err.statusCode = 400;
-      err.code = 'REQUEST_ABORTED';
-      fail(err);
-    });
-  });
-}
-
-function readRawBody(req, { maxBytes = MAX_STAGE_BYTES } = {}) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-    let tooLarge = false;
-    let overflowErr = null;
-    let drainTimer = null;
-
-    const clearDrainTimer = () => {
-      if (drainTimer) {
-        clearTimeout(drainTimer);
-        drainTimer = null;
-      }
-    };
-    const fail = (err) => {
-      if (settled) return;
-      settled = true;
-      clearDrainTimer();
-      chunks.length = 0;
-      reject(err);
-    };
-    const makeOverflowError = (bytes) => {
-      const err = new Error(`上传体积超过上限（最大 ${maxBytes} 字节）`);
-      err.statusCode = 413;
-      err.code = 'ATTACHMENT_TOO_LARGE';
-      err.bytes = bytes;
-      err.limit = maxBytes;
-      return err;
-    };
-    const markTooLarge = (bytes, immediate = false) => {
-      if (!tooLarge) {
-        tooLarge = true;
-        chunks.length = 0;
-        overflowErr = makeOverflowError(bytes);
-      }
-      if (immediate) return fail(overflowErr);
-      if (!drainTimer) {
-        drainTimer = setTimeout(() => fail(overflowErr), OVERFLOW_DRAIN_TIMEOUT_MS);
-        drainTimer.unref?.();
-      }
-    };
-
-    const clRaw = req.headers && req.headers['content-length'];
-    const cl = clRaw !== undefined ? Number(clRaw) : NaN;
-    if (Number.isFinite(cl) && cl > maxBytes) {
-      markTooLarge(cl, cl > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
-    }
-    req.on('data', (c) => {
-      if (settled) return;
-      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-      totalBytes += buf.length;
-      if (tooLarge) {
-        if (totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES) {
-          fail(overflowErr);
-        }
-        return;
-      }
-      if (totalBytes > maxBytes) {
-        markTooLarge(totalBytes, totalBytes > maxBytes + MAX_OVERFLOW_DRAIN_BYTES);
-        return;
-      }
-      chunks.push(buf);
-    });
-    req.on('end', () => {
-      clearDrainTimer();
-      if (settled) return;
-      if (tooLarge) return fail(overflowErr);
-      settled = true;
-      resolve(totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0));
-    });
-    req.on('error', (err) => fail(tooLarge ? overflowErr : err));
-    req.on('aborted', () => {
-      if (tooLarge) return fail(overflowErr);
-      const err = new Error('请求被客户端中止');
-      err.statusCode = 400;
-      err.code = 'REQUEST_ABORTED';
-      fail(err);
-    });
+    req.on('error', (err) => { if (!rejected) reject(err); });
   });
 }
 
@@ -443,22 +349,42 @@ function normalizeProviderModels(raw) {
     return { ok: false, error: 'models 数量超过上限（最多 ' + MAX_PROVIDER_MODELS + ' 项）' };
   }
   const models = [];
+  const entries = [];
+  const modelOverrides = {};
   const seen = new Set();
   for (const m of raw) {
-    const v = String(m == null ? '' : m).trim();
-    if (!v) continue;
-    if (v.length > MAX_MODEL_ID_LEN) {
-      return { ok: false, error: '模型名过长（单条最多 ' + MAX_MODEL_ID_LEN + ' 字符）' };
-    }
-    if (/[\r\n\0]/.test(v)) {
-      return { ok: false, error: '模型名包含非法控制字符' };
-    }
-    if (!seen.has(v)) {
-      seen.add(v);
-      models.push(v);
+    const parsed = normalizeModelOverrideEntry(m, { maxIdLen: MAX_MODEL_ID_LEN });
+    if (!parsed) continue;
+    if (parsed.error) return { ok: false, error: parsed.error };
+    const id = parsed.id;
+    if (!seen.has(id)) {
+      seen.add(id);
+      models.push(id);
+      if (parsed.hasCustomOverride) {
+        const cleanObj = { id };
+        if (parsed.label) cleanObj.label = parsed.label;
+        if (parsed.inputModalities) cleanObj.inputModalities = parsed.inputModalities;
+        if (parsed.contextWindow != null) cleanObj.contextWindow = parsed.contextWindow;
+        if (parsed.maxTokens != null) cleanObj.maxTokens = parsed.maxTokens;
+        if (parsed.supportsReasoning !== undefined) cleanObj.supportsReasoning = parsed.supportsReasoning;
+        if (parsed.reasoningEfforts !== undefined) cleanObj.reasoningEfforts = parsed.reasoningEfforts;
+        if (parsed.defaultReasoningEffort) cleanObj.defaultReasoningEffort = parsed.defaultReasoningEffort;
+        if (parsed.disableThinkingCompat !== undefined) cleanObj.disableThinkingCompat = parsed.disableThinkingCompat;
+        entries.push(cleanObj);
+        modelOverrides[id] = cleanObj;
+      } else {
+        entries.push(id);
+      }
+    } else if (parsed.hasCustomOverride) {
+      const idx = models.indexOf(id);
+      const prevObj = modelOverrides[id] || { id };
+      const merged = { ...prevObj, ...parsed };
+      delete merged.hasCustomOverride;
+      modelOverrides[id] = merged;
+      if (idx >= 0) entries[idx] = merged;
     }
   }
-  return { ok: true, models };
+  return { ok: true, models, entries, modelOverrides };
 }
 
 function extractMappedIpv4(ip) {
@@ -650,15 +576,15 @@ const CFG_RESTART_WHY = {
   persona: '人格层在启动时把文件读进内存，预算也是那一刻的快照。',
   events: '调度器的 tick 间隔与两条规则在启动时定下。',
   organs: '换气阈值在会话第一次调用时读取；思考退化的四项是启动时 spread 进 DegradationTracker 的（index.mjs:216-219）—— 两组都是构造那一刻拍快照，已经在跑的检测器不回看配置，改了都要重启才生效。',
-  autonomy: '自主循环在启动时构造，配置被 spread 进实例。',
+  autonomy: '自主循环支持通过 Autonomy.reconfigure() 原地热重载（含开关启停、阈值、勿扰时段与每日预算），修改后即时生效，无需重启。',
   soul: '书房索引第一次用到时建好并常驻，不会自己重建。',
   server: '监听地址在 server.listen() 那一刻定死；SessionStore 也只在启动时拿一次数据目录。',
   integrations: 'DSH/MCP Hub/heartbeat地址在Core启动时装配进集成客户端；POST只写磁盘，运行中的实例不会热更新。',
   harness: '默认步数上限与死循环守卫在启动时读取配置；对话页可随时按单回合实时覆盖步数上限。',
 };
 
-/** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，与 POST /api/config 的 llm.reconfigure 保持同一口径）。 */
-const HOT_RELOAD_GROUPS = new Set(['llm']);
+/** 支持原地热生效的配置组（GET /api/config 据此标注 restart: false，POST /api/config 落盘后同步热更新内存 config / llm）。 */
+const HOT_RELOAD_GROUPS = new Set(['llm', 'context', 'organs', 'huanqi', 'harness', 'hmm', 'autonomy']);
 
 /**
  * 字段表 —— 参数页和设置页都由它渲染。
@@ -692,30 +618,42 @@ const CFG_GROUPS = [
         note: 'apiKey 从哪来：env:NAME（环境变量）或 dpapi:<providerId>（安装根 runtime\\SecretStore.exe 解 DPAPI 密文）。留空 = 用上面那栏的明文 key（老配置兼容）。' },
       { key: 'llm.model', label: '模型名', type: 'string', restart: true,
         note: '请求体里的 model 字段。名字由供应商定，写错会在第一次对话时报 HTTP 400。' },
-      { key: 'llm.contextWindow', label: '上下文窗口（手动覆盖）', type: 'int', min: 2048, max: 10000000, allowNull: true, unit: 'tokens', restart: false,
-        note: '当前模型的有效上下文窗口（tokens）。留空 = 优先自动拉取上游上下文窗口，获取不到时按内置预设或默认 1M；本地小窗模型（如 32K/64K）可直接手动填写覆盖。' },
-      { key: 'llm.maxTokens', label: '回复上限', type: 'int', min: 1, max: 200000, unit: 'tokens', restart: true,
+      { key: 'llm.contextWindow', label: '上下文窗口（手动覆盖）', type: 'int', min: 2048, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
+        note: '当前模型的有效上下文窗口（tokens）。留空 = 优先自动拉取上游上下文窗口，获取不到时按内置预设或默认 1M；填写正整数则强覆盖当前激活模型窗口。' },
+      { key: 'llm.maxTokens', label: '回复上限', type: 'int', min: 1, max: 1048576, unit: 'tokens', restart: true,
         note: '单次回复最多多少 token。调太小会在半句话上截断。' },
       { key: 'llm.temperature', label: '温度', type: 'float', min: 0, max: 2, step: 0.1, restart: true,
         note: '越高越发散；0 附近最稳，超过 1.5 容易跑偏。' },
     ],
   },
   {
-    id: 'context', name: '上下文',
-    note: '组装一轮对话时，往回看多远。',
+    id: 'context', name: '上下文与换气压缩',
+    note: '组装对话上下文的预算、三档水位线、换气压缩触发阈值与尾部保留帧数（支持热生效）。',
     fields: [
-      { key: 'context.maxFrames', label: '回看帧数', type: 'int', min: 1, max: 10000, unit: 'frames', restart: true,
+      { key: 'context.maxFrames', label: '回看帧数', type: 'int', min: 1, max: 10000, unit: 'frames', restart: false,
         note: '每轮带多少条历史帧进去。索引不参与上下文组装，只做检索。' },
-      { key: 'context.maxTokens', label: '压缩预算上限（可选）', type: 'int', min: 2000, max: 10000000, allowNull: true, unit: 'tokens', restart: true,
-        note: '留空 = 自动按「有效模型窗口 × 预算比例 − 回复上限 − 安全余量」计算；填正整数则作为压缩预算硬上限。' },
-      { key: 'context.budgetRatio', label: '窗口预算比例', type: 'float', min: 0.4, max: 0.95, step: 0.05, restart: true,
-        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.80）。' },
-      { key: 'context.checkpoint.modelFill', label: '检查点模型提炼', type: 'bool', restart: true,
+      { key: 'context.maxTokens', label: '历史预算上限（可选）', type: 'int', min: 2000, max: 10485760, allowNull: true, unit: 'tokens', restart: false,
+        note: '留空 = 自动按「有效模型窗口 × 预算比例 − 回复上限 − 安全余量」计算；填正整数则作为历史上下文预算硬上限。' },
+      { key: 'context.budgetRatio', label: '窗口预算比例', type: 'float', min: 0.4, max: 0.95, step: 0.05, restart: false,
+        note: '自动按模型有效窗口计算上下文预算的比例（默认 0.90）。' },
+      { key: 'context.keepTailFrames', label: '尾部强制保留帧数', type: 'int', min: 2, max: 120, unit: 'frames', restart: false,
+        note: '换气压缩时强制完整保留最近 N 帧原文（统一默认 12）。' },
+      { key: 'context.compactWatermarkRatio', label: '自动压缩触发水位', type: 'float', min: 0.30, max: 0.95, step: 0.02, restart: false,
+        note: '上下文使用占比达到该阈值时触发自动检查点换气压缩（默认 0.72 = 72%）。' },
+      { key: 'context.compactRatio', label: '单次压缩裁切比例', type: 'float', min: 0.20, max: 0.85, step: 0.05, restart: false,
+        note: '每次检查点换气压缩折叠旧历史的占比（默认 0.50 = 50%）。' },
+      { key: 'context.checkpoint.modelFill', label: '检查点模型提炼', type: 'bool', restart: false,
         note: '触发检查点压缩时同步调用模型提炼时间-事件轴与线索状态（25s 硬超时自动退回规则版）。' },
-      { key: 'context.checkpoint.keepRelational', label: '保留陪伴/情绪事件', type: 'bool', restart: true,
+      { key: 'context.checkpoint.keepRelational', label: '保留陪伴/情绪事件', type: 'bool', restart: false,
         note: '开启后在检查点时间轴保留互动与情绪类事件；关闭则仅保留时间与门牌。提示：检查点会随对话发送给所用模型服务。' },
-      { key: 'context.windowTokens', label: '兜底窗口分母', type: 'int', min: 1024, max: 10000000, unit: 'tokens', restart: true,
-        note: '旧版兜底窗口分母（运行期已优先按当前模型有效窗口计算水位与预算）。' },
+      { key: 'context.watermark.warn', label: '温和水位线 (Warn)', type: 'float', min: 0.15, max: 0.85, step: 0.05, restart: false,
+        note: '上下文进入温和提醒档的占比阈值（默认 0.45 = 45%）。' },
+      { key: 'context.watermark.alert', label: '警示水位线 (Alert)', type: 'float', min: 0.25, max: 0.92, step: 0.05, restart: false,
+        note: '上下文进入琥珀警示档的占比阈值（默认 0.60 = 60%）。' },
+      { key: 'context.watermark.emergency', label: '临界水位线 (Emergency)', type: 'float', min: 0.40, max: 0.98, step: 0.05, restart: false,
+        note: '上下文进入红线临界档的占比阈值（默认 0.80 = 80%）。' },
+      { key: 'context.windowTokens', label: '兜底窗口分母', type: 'int', min: 1024, max: 10485760, unit: 'tokens', restart: false,
+        note: '水位百分比的兜底分母（运行期优先用当前模型的真实有效窗口）。' },
     ],
   },
   {
@@ -743,48 +681,61 @@ const CFG_GROUPS = [
     ],
   },
   {
-    id: 'organs', name: '器官',
-    note: '看不见的东西要看得见 —— 换气是其中唯一有开关的一项。',
+    id: 'organs', name: '器官 · 换气与退化守门',
+    note: '换气空转熔断、自动巡航周期与思考退化器官的实时判据阈值（全部项均已接线生效）。',
     fields: [
-      { key: 'organs.huanqi.enabled', label: '换气开关', type: 'bool', restart: true, wired: false,
-        note: '★ 配置里有、程序里没接线：当前没有任何代码读它，改了不会有任何变化。' },
-      { key: 'organs.huanqi.stallThreshold', label: '连续空转阈值', type: 'int', min: 1, max: 50, unit: 'times', restart: true,
+      { key: 'organs.huanqi.enabled', label: '启用换气器官总开关', type: 'bool', restart: false,
+        note: '总控换气空转检测、流式复读过程守卫与后台自动巡航（默认开启）。' },
+      { key: 'organs.huanqi.stallThreshold', label: '连续空转阈值', type: 'int', min: 1, max: 50, unit: 'times', restart: false,
         note: '连续几次没产出就中断这一回合。太小会误杀，太大就是白烧。' },
-      // ★ 2026-11-07：思考退化器官的四项判据阈值。默认值不在这一行写 ——
-      //   它由 config.mjs 的 DEFAULTS 自动带出来（describeField 用 getIn(DEFAULTS, key)）。
-      //   这四项只调「判得松还是紧」，判据本身在 organs/degradation.mjs 里。
-      { key: 'organs.degradation.lowOutputTokens', label: '低产出阈值', type: 'int', min: 0, max: 100000, unit: 'tokens', restart: true,
-        note: '一轮的 outputTokens ≤ 它就算「低产出」，连续几轮才升级。24 是拍的（一句中文回答约 10–20 token），没有真实分布可标定。' },
-      { key: 'organs.degradation.sameTurnGrowthMin', label: '同轮膨胀阈值', type: 'int', min: 0, max: 10000000, unit: 'tokens', restart: true,
+      { key: 'organs.huanqi.containmentMin', label: '复读包含度阈值', type: 'float', min: 0.50, max: 0.99, step: 0.02, restart: false,
+        note: '推理复读判定包含度下限（默认 0.85），越低越敏感。' },
+      { key: 'organs.huanqi.autoPatrolMinutes', label: '后台换气巡航周期', type: 'int', min: 5, max: 1440, unit: 'minutes', restart: false,
+        note: '后台自动扫描活跃会话并按红线干预的周期（默认 30 分钟）。' },
+      { key: 'organs.degradation.lowOutputTokens', label: '低产出阈值', type: 'int', min: 0, max: 100000, unit: 'tokens', restart: false,
+        note: '一轮的 outputTokens ≤ 它就算「低产出」，连续几轮才升级。' },
+      { key: 'organs.degradation.sameTurnGrowthMin', label: '同轮膨胀阈值', type: 'int', min: 0, max: 10000000, unit: 'tokens', restart: false,
         note: '同一轮里上下文净增长 ≥ 它、且该轮累计产出为 0，才判「在往里塞东西」。' },
-      { key: 'organs.degradation.watchAt', label: '观察档分数', type: 'int', min: 1, max: 100, unit: '分', restart: true,
+      { key: 'organs.degradation.watchAt', label: '观察档分数', type: 'int', min: 1, max: 100, unit: '分', restart: false,
         note: '证据权重加起来到几分进 watch（黄）。' },
-      { key: 'organs.degradation.interveneAt', label: '干预档分数', type: 'int', min: 1, max: 100, unit: '分', restart: true,
-        note: '到几分进 intervene（红）。★ 必须比「观察档分数」大，否则 watch 永远到不了 —— 这里不做交叉校验，写反了只会一直报警。' },
+      { key: 'organs.degradation.interveneAt', label: '干预档分数', type: 'int', min: 1, max: 100, unit: '分', restart: false,
+        note: '到几分进 intervene（红），必须严格大于观察档分数。' },
+      { key: 'organs.degradation.breakZeroStreak', label: '连续零产出熔断次数', type: 'int', min: 1, max: 20, unit: 'times', restart: false,
+        note: '连续多少轮零有效产出触发退化熔断（默认 3）。' },
+    ],
+  },
+  {
+    id: 'huanqi', name: '换气过程守卫',
+    note: '流式推理过程中的复读环实时掐断守卫（支持热生效）。',
+    fields: [
+      { key: 'huanqi.processGuard', label: '启用流式复读实时熔断', type: 'bool', restart: false,
+        note: '模型在 reasoning 流中陷入死循环复读时即时掐断并自动隔离（默认开启）。' },
     ],
   },
   {
     id: 'autonomy', name: '自主',
-    note: '人不在了，它自己动。★ 默认关着 —— 打开是一个明确的决定。',
+    note: '人不在了，它自己动。★ 默认关着 —— 打开是一个明确的决定（支持热生效）。',
     fields: [
-      { key: 'autonomy.enabled', label: '总开关', type: 'bool', restart: true,
+      { key: 'autonomy.enabled', label: '总开关', type: 'bool', restart: false,
         note: '关着时连手动触发也不许绕过 —— 这是老版立下的规矩，不因这次改界面而松。' },
-      { key: 'autonomy.idleThresholdMinutes', label: '静默多久算人不在', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: true,
+      { key: 'autonomy.idleThresholdMinutes', label: '静默多久算人不在', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: false,
         note: '宿主按 session 上报的最后活动距今多久算「人不在」。★ 拿不到宿主上报 = UNKNOWN = 不动（不再拿本机会话文件的 mtime 顶）。' },
-      { key: 'autonomy.maxRunsPerDay', label: '每日预算', type: 'int', min: 0, max: 1000, unit: 'runs', restart: true,
+      { key: 'autonomy.warmupMinutes', label: '启动预热观察期', type: 'int', min: 0, max: 120, unit: 'minutes', restart: false,
+        note: '进程刚启动后额外等待多少分钟再允许首次自主行动（默认 5 分钟）。' },
+      { key: 'autonomy.maxRunsPerDay', label: '每日预算', type: 'int', min: 0, max: 1000, unit: 'runs', restart: false,
         note: '一天最多自己动几次。这是上限，不是目标。' },
-      { key: 'autonomy.quietHours', label: '安静时段', type: 'hours', allowNull: true, restart: true,
+      { key: 'autonomy.quietHours', label: '安静时段', type: 'hours', allowNull: true, restart: false,
         note: '这两个整点之间不动，例如 [2, 7]；留空 = 不设。' },
       // ★★ 2026-11-10 D 切片：字段名从 session 改成 targetSession，语义也换了 ——
       //   旧值**不自动迁移**（旧语义是「没有就新建 autonomy 容器」，那从来不是谁指定的目标）。
       // ★★★ 2026-11-11 语义修正（开发者：「自主默认下发 lead，lead 会话 id 会随交接变化，
       //   所以默认动态匹配」）：D 切片把「留空」读成了「不下发」，那是**把能力收窄**了。
-      { key: 'autonomy.targetSession', label: '自主下发给哪个会话', type: 'string', allowNull: true, restart: true,
+      { key: 'autonomy.targetSession', label: '自主下发给哪个会话', type: 'string', allowNull: true, restart: false,
         note: '★ 留空 = 跟随《墨》当前 lead（动态）；显式填写 = 固定覆盖（不请求心跳）；无法解析（心跳不可用 / 没主导 / 缺 id / 歧义）= 不下发。'
           + '绝不新建 autonomy 容器。填的话要填宿主回执里会回的那个会话 id（DSH 的 agent.id，通常带 session- 前缀，要逐字一致）。' },
-      { key: 'autonomy.pushToHost', label: '推给宿主', type: 'bool', restart: true,
+      { key: 'autonomy.pushToHost', label: '推给宿主', type: 'bool', restart: false,
         note: '关 = 连宿主都不投（现在也没有「自己跑」这条退路）。这是一个明确决定，不是故障。' },
-      { key: 'autonomy.hostMutationPolicy', label: '跨宿主安全边界', type: 'string', restart: true,
+      { key: 'autonomy.hostMutationPolicy', label: '跨宿主安全边界', type: 'string', restart: false,
         pattern: /^read-only-proposal$/, patternMessage: '安全红线已锁定为 read-only-proposal（禁止无人值守修改或重启外部宿主）',
         note: '硬安全边界：仅允许只读诊断与生成人工审批补丁提案，禁止无人值守自动改动外部宿主代码或重启外部宿主。' },
     ],
@@ -796,8 +747,11 @@ const CFG_GROUPS = [
       { key: 'aurabot.enabled', label: '启用内置 Aurabot', type: 'bool', restart: true,
         note: '默认开启（true）；设为 false 可关闭内置 Aurabot，且自动解除事件层投递拦截。' },
       { key: 'aurabot.runtime', label: '运行模式', type: 'string', restart: true,
-        pattern: /^(native|bridge)$/i, patternMessage: '只能是 native 或 bridge',
-        note: 'native = v4 原生全权闭环（推荐）；bridge = 通过控制通道借用 DSH 桥接服务。' },
+        pattern: /^(rust|native|bridge)$/i, patternMessage: '只能是 rust、native 或 bridge',
+        note: 'rust = Pure-Rust 微内核内置引擎（唯一推荐运行时）。' },
+      { key: 'aurabot.engine', label: 'AuraBot 引擎实现', type: 'string', restart: true,
+        pattern: /^(auto|rust)$/i, patternMessage: '只能是 auto 或 rust',
+        note: 'rust / auto = 统一使用 Rust 微内核内置 Pure-Rust AuraBot 引擎。' },
     ],
   },
   {
@@ -859,17 +813,49 @@ const CFG_GROUPS = [
     fields: [
       { key: 'harness.maxSteps', label: '单回合步数上限', type: 'int', min: 0, max: 500, unit: 'steps', restart: true,
         note: '默认 120 步；填 0 进入无限续航模式（内置 500 步防失控兜底）。对话页支持单回合实时切换。' },
-      { key: 'harness.defaultPermissionMode', label: '新会话默认权限档位', type: 'string', restart: false,
-        pattern: /^(default|accept-edits|auto|plan)$/i,
-        patternMessage: '只能是 default / accept-edits / auto / plan',
-        options: PERMISSION_MODE_META.map((m) => ({ value: m.id, label: `${m.label}（${m.id}）` })),
-        note: '统一控制原生对话与所有外部标准协议后端（如 ACP）的新建会话默认执行权限档位，支持热生效；对话窗内仍可随时按会话单独覆盖。' },
       { key: 'harness.loopRepeatLimit', label: '死循环提醒阈值', type: 'int', min: 0, max: 50, unit: 'times', restart: true,
         note: '连续多次以完全相同的工具与参数调用且无新进展时先提醒换策略，再持续 2 次安全熔断；0 表示关闭。' },
       { key: 'harness.parallelReadOnlyTools', label: '只读工具并发批处理', type: 'bool', restart: true,
         note: '同轮多个纯只读工具调用并行执行并严格按原顺序落帧，含写工具时自动保持串行。' },
       { key: 'harness.bridgeSoulTools', label: '桥接全部灵魂工具', type: 'bool', restart: true,
         note: '自动将全部 42 个 AgentSoul v4 MCP 工具、多会话编排工具与热重载插件工具接入内置 Harness。' },
+    ],
+  },
+  {
+    id: 'ledger', name: '《墨》主动记忆账本',
+    note: 'SQLite mo_ledger 权威主动记忆账本开关与只读策略。',
+    fields: [
+      { key: 'ledger.readonly', label: '账本只读模式', type: 'bool', restart: true,
+        note: '设为 true 时仅允许只读查询，禁止追加《墨》记录。' },
+      { key: 'ledger.enabled', label: '启用 SQLite《墨》主动记忆', type: 'bool', restart: true,
+        note: '开启后启用 SQLite mo_ledger 权威主动记忆账本（默认 true）。' },
+      { key: 'ledger.backend', label: '账本后端', type: 'string', restart: true,
+        pattern: /^(sqlite|jsonl)$/i, patternMessage: '只能是 sqlite 或 jsonl',
+        note: '默认 sqlite（权威 mo_ledger 表）。' },
+    ],
+  },
+  {
+    id: 'echoLive', name: 'ECHO 实时增量与索引同步',
+    note: '控制 ECHO 增量派生、自动索引同步周期与图记忆主动脉冲阈值。',
+    fields: [
+      { key: 'echoLive.enabled', label: '启用 ECHO 实时增量', type: 'bool', restart: true,
+        note: '从原始会话日志增量派生 echo_words / echo_summaries（默认关闭，需配置源目录）。' },
+      { key: 'echoLive.intervalSec', label: 'ECHO 增量同步周期', type: 'int', min: 30, max: 3600, unit: 'seconds', restart: true,
+        note: '默认 120 秒一轮。' },
+      { key: 'index.autoSync', label: '自动索引同步', type: 'bool', restart: true,
+        note: '是否定期增量刷新 ECHO 索引库（默认开启）。' },
+      { key: 'index.intervalMin', label: '索引同步间隔', type: 'int', min: 1, max: 1440, unit: 'minutes', restart: true,
+        note: '自动索引同步的间隔分钟数（默认 10 分钟）。' },
+    ],
+  },
+  {
+    id: 'hmm', name: 'HMM 主动记忆脉冲',
+    note: 'ECHO 图记忆活跃会话观察与里程碑脉冲阈值（支持热生效）。',
+    fields: [
+      { key: 'hmm.enabled', label: '启用 HMM 主动脉冲', type: 'bool', restart: false,
+        note: '开启后在对话与灵境中计算图记忆关联脉冲（默认开启）。' },
+      { key: 'hmm.milestoneDeltaThreshold', label: '里程碑跃迁阈值', type: 'float', min: 0.05, max: 0.90, step: 0.02, restart: false,
+        note: '主题概率变化超过该阈值时记为认知里程碑并可触发主动提示（默认 0.22）。' },
     ],
   },
 ];
@@ -1002,9 +988,11 @@ function loadEffective() {
 }
 
 function describeField(fd, fileData, eff) {
+  const needsRestart = fd.restart !== false && !HOT_RELOAD_GROUPS.has(fd.group);
   const out = {
-    key: fd.key, label: fd.label, type: fd.type, note: fd.note,
-    restart: fd.restart !== false && !HOT_RELOAD_GROUPS.has(fd.group),
+    key: fd.key, label: fd.label, type: fd.type, note: fd.note, description: fd.note,
+    restart: needsRestart,
+    hotReload: !needsRestart,
     restartWhy: CFG_RESTART_WHY[fd.group] || '',
     wired: fd.wired !== false,
     envVar: CONFIG_ENV[fd.key] || null,
@@ -1015,7 +1003,6 @@ function describeField(fd, fileData, eff) {
     unit: fd.unit || null,
     allowNull: fd.allowNull === true,
     pathKind: fd.pathKind || null,
-    ...(Array.isArray(fd.options) ? { options: fd.options } : {}),
   };
 
   // ★ 凭据：只给布尔值。value / fileValue / source / changed 一律不写进响应。
@@ -1226,10 +1213,31 @@ function normalizeField(fd, v) {
  *   config.json 坏了，下次启动直接起不来，所以这一步不能省。
  * ★ Windows 上如果编辑器正开着这个文件，rename 会 EBUSY —— 所以重试几次再说失败。
  */
+const _configWriteLocks = new Map();
+
+/**
+ * 按目标文件路径串行化的内存 Promise 互斥队列，杜绝同一进程内并发读-改-写造成 Lost Update。
+ */
+export async function withConfigWriteLock(file, fn) {
+  const key = path.resolve(String(file || 'config.json')).toLowerCase();
+  const prev = _configWriteLocks.get(key) || Promise.resolve();
+  let release;
+  const next = new Promise((r) => { release = r; });
+  const chained = prev.then(() => next);
+  _configWriteLocks.set(key, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (_configWriteLocks.get(key) === chained) _configWriteLocks.delete(key);
+  }
+}
+
 async function writeFileAtomic(file, text) {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = file + '.' + process.pid + '.tmp';
+  const tmp = file + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
   let fd = null;
   try {
     fd = fs.openSync(tmp, 'w');
@@ -1262,47 +1270,30 @@ export function injectPage(html, pageInject = '') {
   return html.indexOf('</head>') >= 0 ? html.replace('</head>', pageInject + '</head>') : pageInject + html
 }
 
-export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, qqConnectDeps = null, secretStoreRunner = null, attachmentStore: attachmentStoreIn = null, delegationWorker: delegationWorkerIn = null, companionBus: companionBusIn = null, grantedReadPaths: grantedReadPathsIn = null }) {
+export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
-  const attachmentDataDir = (config && config.dataDir) || (store && store.dataDir) || '.';
-  const attachmentStore = attachmentStoreIn || new AttachmentStore({ dataDir: attachmentDataDir });
-  const grantedReadPaths = grantedReadPathsIn || configureGlobalGrantedReadPathRegistry({
-    sensitiveDirs: attachmentDataDir && attachmentDataDir !== '.' ? [attachmentDataDir] : [],
-  });
-  let cachedDelegationWorker = delegationWorkerIn || null;
-  async function resolveServerDelegationWorker() {
-    if (cachedDelegationWorker) return cachedDelegationWorker;
-    try {
-      const [dwMod, swMod] = await Promise.all([
-        import('../companion/delegation-worker.mjs'),
-        import('../companion/session-watcher.mjs'),
-      ]);
-      const watcher = swMod && typeof swMod.getGlobalSessionWatcher === 'function'
-        ? swMod.getGlobalSessionWatcher()
-        : null;
-      if (dwMod && typeof dwMod.configureGlobalDelegationWorker === 'function') {
-        cachedDelegationWorker = dwMod.configureGlobalDelegationWorker({
-          config,
-          store,
-          harnessRuntime,
-          watcher,
-          grantedReadPaths,
-        });
-      } else if (dwMod && typeof dwMod.getGlobalDelegationWorker === 'function') {
-        cachedDelegationWorker = dwMod.getGlobalDelegationWorker();
-      }
-      return cachedDelegationWorker;
-    } catch {
-      return null;
-    }
-  }
+  const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
   const currentEventsIngress = () => (typeof getEventsIngress === 'function' ? getEventsIngress() : eventsIngress);
-  // 启动即把 config / llm / store / control 绑定给桌宠全局多会话监听总线（零开销、纯旁路，自动覆盖内置工作台 + DSH + 反重力；临时隔离测试实例跳过）
-  if (!config || config.__managedTemp !== true) {
-    import('../companion/session-watcher.mjs')
-      .then((m) => { if (m && m.configureGlobalSessionWatcher) m.configureGlobalSessionWatcher({ config, llm, store, control }); })
-      .catch(() => {});
-  }
+  const ownedTeamHub = !teamHubIn ? createTeamHub({
+    dataDir: (config && config.dataDir) || null,
+    pluginHost,
+    controlHub: control,
+    harnessRuntime,
+    store,
+    bus,
+    readonly: readonlyEnabled(),
+  }) : null;
+  const teamHub = teamHubIn || ownedTeamHub;
+  const ownedCognitiveHub = !cognitiveHubIn ? createCognitiveHub({
+    dataDir: (config && config.dataDir) || null,
+    config,
+    pluginHost,
+    hmmTracker,
+    hmmDispatcher,
+    readonly: readonlyEnabled(),
+    bus,
+  }) : null;
+  const cognitiveHub = cognitiveHubIn || ownedCognitiveHub;
   const extractMetaPath = (info) => (
     typeof info === 'string'
       ? (info.trim() || null)
@@ -1376,7 +1367,6 @@ export function createServer({ store, echoStore = null, loop, tools, config, bus
   const invalidateSessionListCache = () => {
     globalThis.__sessCache = null;
     globalThis.__sessCacheAt = 0;
-    globalThis.__sessCacheRev = -1;
   };
   const reloadLlmFromConfigDisk = async (cfgPath) => {
     try {
@@ -1445,6 +1435,13 @@ const PAGE_INJECT = (() => {
     + ';window.__SOUL_VERSION=' + JSON.stringify(ver) + ';</script>';
 })();
 
+if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
+  pluginHost.setHtmlInjector((html, ctx) => {
+    if (!ctx || !ctx.req || !isLoopbackReq(ctx.req)) return html;
+    return injectPage(html, PAGE_INJECT);
+  });
+}
+
 
   const server = http.createServer(async (req, res) => {
     const isHead = req.method === 'HEAD';
@@ -1469,17 +1466,7 @@ const PAGE_INJECT = (() => {
     //   位置很关键：在 readBody 之前 —— 否则 POST /api/turn 的帧已经 append 了，
     //   「拒绝」只是没写进响应，副作用已经发生（这个道理 readOnly 闸那一段已经写过了）。
     //   ★ 只读的 /api/health、/api/vitals、/api/questions 不设卡：界面要靠它们活着。
-    if (isHeaderOnlyAuthPath(p)) {
-      if (!auth.okHeaderOnly(req)) {
-        const label = p.startsWith('/api/attachments') ? '/api/attachments' : p;
-        return json(res, 401, {
-          ok: false,
-          error: 'missing-or-bad-token',
-          code: 'HEADER_TOKEN_REQUIRED',
-          hint: `${label} 仅接受 X-Soul-Token 或 Authorization: Bearer 请求头鉴权（严禁 URL ?token= 传参）`,
-        });
-      }
-    } else if (needsAuth(p, req.method, req) && !auth.ok(req, url)) {
+    if (needsAuth(p, req.method, req) && !auth.ok(req, url)) {
       return json(res, 401, {
         ok: false, error: 'missing-or-bad-token',
         hint: '页面会内联注入；脚本请读 <dataDir>/token.txt 放到 X-Soul-Token 头里',
@@ -1527,65 +1514,42 @@ const PAGE_INJECT = (() => {
           res.writeHead(302, { Location: '/setup' });
           return res.end();
         }
-        /* ★ 2026-11-13（开发者定）：首页 = 星系（一镜到底双舞台：星系 / 可全动 Live2D）。
-           11-11 那条「首页给对话」的判据仍然成立（对话是正面、监控台是后台），
-           但星系不是监控台 —— 它是「这个我在哪儿、什么状态」的第一眼。
-           骨架先渲染（canvas + 加载态），数据后到，不阻塞首屏。 */
-        const chat = path.join(HERE, 'galaxy.html');
-        // ★ 2026-11-11：把 token 内联进页面（同源）。前端用 fetch 拦截器自动带上 ——
-        //   **不新增一个「取 token」的 HTTP 口**，那种口等于把锁挂在门上。
-        // ★ 2026-11-22（#12 第二批）：**版本号也一起注入。**
-//   5 个页面的 nav 里都写死着 `v0.1.0`（dashboard / organs / params / settings / yantai）。
-//   而 package.json 是 1.0.74 —— 差整条版本线，且**只改启动横幅改不到这里**。
-//   ★ 判据同前：**版本号只有一个真相源**；抄一遍就是给未来埋一颗"报喜不报忧"的雷。
-// ★ 2026-11-22：**改用统一的 PAGE_INJECT / injectPage()**（见 createAuth 后面那段）。
-//   原来这里自带一份 `injected` 与 `__pkgVer` —— 而其它 HTML 出口一份都没有。
-//   **同一件事写两遍，第二处一定会漏。** 现在只有一处。
-        let html = fs.readFileSync(fs.existsSync(chat) ? chat : path.join(HERE, 'dashboard.html')).toString('utf8');
-// ★ 2026-11-13：首页也带上真实构建版本（验收要核对，用户也看得见是哪一版）。
-try {
-  const pkgVer = (() => {
-    try { return JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || '' } catch { return '' }
-  })()
-  if (pkgVer && html.indexOf("agentsoul-build") >= 0) {
-    html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + pkgVer + '$2')
-  } else if (pkgVer) {
-    html = html.replace('</title>', '</title>' + "<meta name='agentsoul-build' content='" + pkgVer + "'>")
-  }
-} catch { /* 换不动就原样发 */ }
+        // ★ v2.5：Web 侧不再强制依赖废弃的星系首页；优先返回轻量对话壳（shell.html），降级诊断面板（dashboard.html）。
+        const primary = path.join(HERE, 'shell.html');
+        const fallback = path.join(HERE, 'dashboard.html');
+        let html = fs.readFileSync(fs.existsSync(primary) ? primary : fallback).toString('utf8');
+        try {
+          const pkgVer = (() => {
+            try { return JSON.parse(fs.readFileSync(path.join(HERE, '..', '..', 'package.json'), 'utf8')).version || ''; } catch { return ''; }
+          })();
+          if (pkgVer && html.indexOf('agentsoul-build') >= 0) {
+            html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + pkgVer + '$2');
+          } else if (pkgVer) {
+            html = html.replace('</title>', '</title>' + "<meta name='agentsoul-build' content='" + pkgVer + "'>");
+          }
+        } catch { /* 换不动就原样发 */ }
         html = injectPage(html, PAGE_INJECT);
         return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
-      // ★ 2026-11-13：/dashboard 的读数已全部搬进星系的核球面板 —— 老书签重定向过去。
-      if (isGetOrHead && p === '/dashboard') {
-        res.writeHead(302, { Location: '/' });
-        return res.end();
-      }
-      // 监控台保留原地址之后的新门 —— 老书签不炸，只是不再挡在首页。
-      if (false && p === '/dashboard') {
+      // ★ v2.5：保留 /dashboard 完整诊断兼容路由（不再跳回废弃星系）。
+      if (isGetOrHead && (p === '/dashboard' || p === '/dashboard.html')) {
         const f = path.join(HERE, 'dashboard.html');
         if (!fs.existsSync(f)) return json(res, 404, { error: '页面文件缺失：src/web/dashboard.html' });
-        // ★ 2026-11-13：把页面里的 <meta name='agentsoul-build'> 换成**实际版本**。
-        //
-        //   起因：验收第 N 项要核对页面 build 标记 == 发布版本，而那个标记是**手写在**
-        //   dashboard.html 里的（当时写 1.0.5），发布到 1.0.50 后没人改它 → 验收 FAIL。
-        //   ★ 「文档里的数字要跟代码一致」这条已经吃过一次教训（2026-10-22 的发布纪律）。
-        //   与其靠人记，不如让它**每次服务时现算** —— 那就不可能忘。
         let html = fs.readFileSync(f, 'utf8');
         try {
-          const cfgForVer = (typeof config === 'object' && config) || {}
-          const ver = String((cfgForVer.releaseVersion || cfgForVer.version || '') || '')
+          const cfgForVer = (typeof config === 'object' && config) || {};
+          const ver = String((cfgForVer.releaseVersion || cfgForVer.version || '') || '');
           const pkgVer = (() => {
             try {
-              const p = path.join(HERE, '..', '..', 'package.json')
-              return JSON.parse(fs.readFileSync(p, 'utf8')).version || ''
-            } catch { return '' }
-          })()
-          const real = ver || pkgVer
-          if (real) html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + real + '$2')
-        } catch { /* 换不动就原样发，绝不因为一个标记搞坏页面 */ }
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) });
-        return res.end(html);
+              const pk = path.join(HERE, '..', '..', 'package.json');
+              return JSON.parse(fs.readFileSync(pk, 'utf8')).version || '';
+            } catch { return ''; }
+          })();
+          const real = ver || pkgVer;
+          if (real) html = html.replace(/(<meta name='agentsoul-build' content=')[^']*(')/, '$1' + real + '$2');
+        } catch { /* ignore */ }
+        html = injectPage(html, PAGE_INJECT);
+        return sendBody(res, 200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html) }, html, isHead);
       }
       if (isGetOrHead && p === '/chat') {
         const html = injectPage(fs.readFileSync(path.join(HERE, 'shell.html'), 'utf8'), PAGE_INJECT);
@@ -1650,24 +1614,32 @@ const PAGE_OF = {
   //   所以那一版不是「脚本永远 404」，是能跑的。开发者 23:30 报「自带界面丢了」指的就是这一行。
   //   ★ 教训：写「实测不存在」时把命令和输出一起留下 —— 否则后来的人没法复核那句话。
   //   旧的 aurabot.html（自包含只读仪表盘）仍在磁盘上，手敲 /aurabot.html 还能看。
-  '/aurabot': 'aurabot-panel.html',
+  // ★ 纯 Rust AuraBot 统一控制面：/aurabot 直达统一工坊，/aurabot-legacy 已退役并 302 跳转至 /aurabot。
+  '/aurabot': 'aurabot.html',
         '/echo': 'echo.html',
         '/waker': 'waker.html',
         '/vital': 'vital.html',
+        '/lumen': 'vital.html',
+        '/lumen.html': 'vital.html',
         '/events': 'events.html',
         '/plugins': 'plugins.html',
         '/setup': 'setup.html',
         '/pairing': 'pairing.html',
         '/ask': 'ask.html',
         '/status': 'status.html',
+        '/themes': 'themes.html',
       };
-      // 单跳 302 兼容旧书签（不再产生多跳链）
-      if (isGetOrHead && (p === '/dashboard' || p === '/dashboard.html' || p === '/lumen' || p === '/lumen.html' || p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
-        res.writeHead(302, { Location: '/' });
+      // 单跳 302 兼容旧书签（/lumen 直接 200 渲染带统一 shell.js 顶栏的灵境/体征总览页；/sphere /galaxy 兼容跳转至 /lumen）
+      if (isGetOrHead && (p === '/sphere' || p === '/sphere.html' || p === '/galaxy')) {
+        res.writeHead(302, { Location: '/lumen' });
         return res.end();
       }
       if (isGetOrHead && (p === '/params' || p === '/params.html')) {
         res.writeHead(302, { Location: '/settings' });
+        return res.end();
+      }
+      if (isGetOrHead && (p === '/aurabot-legacy' || p === '/aurabot-legacy/')) {
+        res.writeHead(302, { Location: '/aurabot' });
         return res.end();
       }
       if (isGetOrHead && PAGE_OF[p]) {
@@ -1767,27 +1739,10 @@ const PAGE_OF = {
       // ★ 整块交给 src/notify/http.mjs（接口约定见 docs/notify-api.md）。鉴权与 Host 白名单在上面已经判过：
       //   写操作的判据在 auth.mjs 的 needsAuth。动态 import：不在这里多挂一行顶层 import。
       //   tokenOk：只读接口不要令牌，但 client=native 要带对令牌才算「原生端在线」（防冒充改路由）。
-      if (/^\/(?:api\/notify(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
+      if (/^\/(?:api\/(?:notify|tts)(?:\/|$)|notify-(?:client|settings)\.js$)/.test(p)) {
         const { handleNotifyHttp } = await import('../notify/http.mjs');
         await handleNotifyHttp(req, res, url, { config, tokenOk: () => auth.ok(req, url) });
         return;
-      }
-
-      // —— 独立常驻桌宠陪伴轨：/api/companion/*（状态 / 独立轻量人格 / 偏好 / 多会话监听 / Phase 1 委派控制 / Phase 2 只读路径授权 / 开放总线） ——
-      if (p === '/api/companion' || p.startsWith('/api/companion/')) {
-        const { handleCompanionHttp } = await import('../companion/http.mjs');
-        if (await handleCompanionHttp(req, res, p, {
-          config,
-          llm,
-          store,
-          loop,
-          control,
-          url,
-          harnessRuntime,
-          grantedReadPaths,
-          ...(delegationWorkerIn ? { delegationWorker: delegationWorkerIn } : {}),
-          ...(companionBusIn ? { companionBus: companionBusIn } : {}),
-        })) return;
       }
 
       // —— 仪表盘 · 数据可视化（全部真实读数，不写死一个） ——
@@ -2058,7 +2013,7 @@ const PAGE_OF = {
         try {
           // ★★ 2026-11-13（第二批）：把 control 传进去 —— 状态台要能读 bridge 推来的 state，
 //   从而不必再自己去开 DSH 的 projcache 文件。
-const payload = await statusCached({ config, store, persona, tools, autonomy, loop, control, ledger });
+const payload = await statusCached({ config, store, persona, tools, autonomy, loop, control, ledger, kernel });
           return json(res, 200, payload);
         } catch (e) {
           return json(res, 500, {
@@ -2066,6 +2021,34 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             hint: '状态台聚合失败 —— 这一屏宁可空着，也不填假数',
           });
         }
+      }
+
+      // —— v2.5：无痛版本更新检测 / 下载 / 状态 / 应用 (/api/update/*) ——
+      if (p === '/api/update/check' && isGetOrHead) {
+        const force = url.searchParams.get('force') === '1' || url.searchParams.get('force') === 'true';
+        const result = await updateChecker.checkUpdate({ force });
+        return json(res, 200, result, { 'Cache-Control': 'no-store' });
+      }
+      if (p === '/api/update/download-status' && isGetOrHead) {
+        return json(res, 200, updateChecker.getDownloadStatus(), { 'Cache-Control': 'no-store' });
+      }
+      if (p === '/api/update/download' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const result = await updateChecker.startDownload({
+          version: body && body.version ? String(body.version) : undefined,
+          assetKind: body && body.assetKind ? String(body.assetKind) : 'auto',
+        });
+        return json(res, result.httpStatus || 200, result.body, { 'Cache-Control': 'no-store' });
+      }
+      if (p === '/api/update/apply' && req.method === 'POST') {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const body = await readBody(req);
+        const result = await updateChecker.applyUpdate({
+          mode: body && body.mode ? String(body.mode) : '',
+          version: body && body.version ? String(body.version) : undefined,
+        });
+        return json(res, result.httpStatus || 200, result.body, { 'Cache-Control': 'no-store' });
       }
 
       // —— 日记（一手层的一部分，不是「宿主加的面板」） ——
@@ -2118,18 +2101,30 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (handled) return;
       }
 
-      // —— v1.5.0 / v2.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》与 HMM 脉冲 (/api/echo/*) ——
+      // —— 唤醒台账 HTTP 路由 (/api/waker*) —— 与 core-entry 共享同一份 handleWakerApi
+      if (isWakerPath(req)) {
+        const handled = await handleWakerApi(req, res, {
+          ledger,
+          config,
+          log: (m) => { if (!config || !config.quiet) console.log(m); },
+        });
+        if (handled) return;
+      }
+
+      // —— v1.5.0 / v2.0.0 / v3.0.0：真 ECHO 词/摘要/图检索、3D 星图拓扑、织网、候选《墨》、HMM 脉冲与统一神经总线 (/api/echo/*) ——
       if (isEchoQueryPath(p)) {
         const handled = await handleEchoQueryHttp(req, res, {
           config,
           hmmTracker,
           hmmDispatcher: globalThis.__hmmActiveDispatcher || null,
+          echoKernel: globalThis.__echoKernel || null,
           ledgerService: globalThis.__ledgerService || null,
           auth,
           readonly: readonlyEnabled(),
         });
         if (handled) return;
       }
+      if (p.startsWith('/api/echo/reranker/') && await handleRerankerHttp(req, res, { config, dataDir: config.dataDir, auth, isLoopbackReq, readonly: readonlyEnabled() })) return;
 
       // —— v2.0.0：极简应急健康页 /health-ui（纯原生桌面端为主，保留 <4KB 应急诊断口） ——
       if (p === '/health-ui' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -2139,18 +2134,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return res.end(req.method === 'HEAD' ? undefined : buf);
       }
 
-      // —— v2.0.0：可选模型目录、思考强度与统一权限档位 (/api/models) ——
+      // —— v2.0.0：可选模型目录与 5 档思考强度 (/api/models) ——
       if (p === '/api/models' && (req.method === 'GET' || req.method === 'HEAD')) {
-        const baseModels = listSelectableModels(config, { includeUnconfigured: true });
-        const extModels = (harnessRuntime && typeof harnessRuntime.listExternalModels === 'function')
-          ? harnessRuntime.listExternalModels()
-          : [];
-        const models = [...baseModels, ...extModels];
+        const models = listSelectableModels(config, { includeUnconfigured: true });
         const activeEntry = models.find((m) => m && m.active) || models[0] || null;
         const providers = [...new Set(models.map((m) => m && m.provider).filter(Boolean))];
-        const defaultPermissionMode = (harnessRuntime && typeof harnessRuntime.getDefaultPermissionMode === 'function')
-          ? harnessRuntime.getDefaultPermissionMode()
-          : normalizePermissionMode(config && config.harness && config.harness.defaultPermissionMode, DEFAULT_PERMISSION_MODE);
         const body = JSON.stringify({
           ok: true,
           active: activeEntry
@@ -2159,15 +2147,9 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
                 model: activeEntry.model,
                 protocol: activeEntry.protocol,
                 reasoningEffort: normalizeReasoningEffort(config && config.llm && config.llm.reasoningEffort) || 'off',
-                permissionMode: defaultPermissionMode,
               }
             : null,
-          reasoningLevels: ['off', 'low', 'medium', 'high', 'max', 'xhigh'],
-          defaultPermissionMode,
-          permissionModes: PERMISSION_MODE_META,
-          externalBackends: (harnessRuntime && typeof harnessRuntime.listTurnBackends === 'function')
-            ? harnessRuntime.listTurnBackends()
-            : [],
+          reasoningLevels: ['off', 'low', 'medium', 'high', 'max'],
           providers,
           models,
         });
@@ -2198,24 +2180,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         if (body.reasoningEffort !== undefined) {
           patch.reasoningEffort = body.reasoningEffort;
         }
-        if (body.permissionMode !== undefined) {
-          patch.permissionMode = body.permissionMode;
-        }
         if (harnessRuntime && typeof harnessRuntime.setSessionModelConfig === 'function') {
           const updated = harnessRuntime.setSessionModelConfig(sid, patch);
-          return json(res, updated && updated.ok === false ? 400 : 200, updated);
-        }
-        return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
-      }
-      if (p === '/api/harness/permission' && req.method === 'POST') {
-        if (readonlyEnabled()) {
-          return json(res, 403, { ok: false, reason: 'UNAVAILABLE', code: 'SOUL_READONLY', error: '只读模式禁止修改会话权限档位' });
-        }
-        const body = await readBody(req);
-        const sid = String((body && body.sessionId) || '').trim();
-        if (!sid) return json(res, 400, { ok: false, error: '缺 sessionId' });
-        if (harnessRuntime && typeof harnessRuntime.setSessionModelConfig === 'function') {
-          const updated = harnessRuntime.setSessionModelConfig(sid, { permissionMode: body.permissionMode });
           return json(res, updated && updated.ok === false ? 400 : 200, updated);
         }
         return json(res, 503, { ok: false, error: 'harnessRuntime 尚未就绪' });
@@ -2810,6 +2776,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         await handleAurabotQqConnectApi(req, res, p, {
           config,
           configPath: (qqConnectDeps && qqConnectDeps.configPath) || path.join(appRoot(), 'config.json'),
+          kernel,
           eventsIngress: currentEventsIngress(),
           ...(qqConnectDeps || {}),
         });
@@ -2830,6 +2797,31 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       }
       if (isAvatarsPath(p)) {
         await handleAvatarsApi(req, res, p, { dataDir: config.dataDir });
+        return;
+      }
+      if (isGithubCollabPath(p)) {
+        const handled = await handleGithubCollabApi(req, res, url, {
+          config,
+          dataDir: config.dataDir,
+          auth,
+          isLoopbackReq,
+          readonly: readonlyEnabled(),
+          kernel,
+        });
+        if (handled) return;
+      }
+      if (isThemeStorePath(p)) {
+        const handled = await handleThemeStoreApi(req, res, url, {
+          config,
+          dataDir: config.dataDir,
+          auth,
+          isLoopbackReq,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+      if (isThemesPath(p)) {
+        await handleThemesApi(req, res, p, { dataDir: config.dataDir });
         return;
       }
       if (p === '/api/health') {
@@ -3065,8 +3057,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        // ③ 用磁盘上的最新内容当底 —— 不用内存里那份旧对象，
-        //    否则会覆盖掉别人刚手改过的字段。
+        // ③ 用磁盘上的最新内容当底 —— 串行互斥写锁保护读-改-写全链路，杜绝并发覆盖（Lost Update）。
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) {
           return json(res, 500, {
@@ -3195,6 +3187,69 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
         for (const k of Object.keys(clean)) setIn(next, k, clean[k]);
 
+        // ★ 同步更新 next.llm.providers[activePid]：用户在主设置页改填供应商/Base URL/模型/槽位并点「保存并原子生效」后，
+        //   不仅顶层 config.llm 生效，providers 字典里对应条目也同步落盘，避免切卡/刷新后被旧条目弹回。
+        // ★ 零串味护栏（v2.6.0）：当本次仅切换 llm.provider 到已存在的 providers[activePid] 而未显式提交
+        //   llm.protocol / llm.baseUrl / llm.apiKeyRef 时，绝不把旧供应商残留在顶层的字段覆写进目标供应商！
+        const touchedLlmEndpoint = Object.keys(clean).some((k) => (
+          k === 'llm.provider' || k === 'llm.protocol' || k === 'llm.baseUrl' || k === 'llm.model' || k === 'llm.apiKeyRef'
+        ));
+        if (touchedLlmEndpoint && next.llm && typeof next.llm === 'object') {
+          const activePid = String(next.llm.provider || '').trim();
+          const prevActivePid = (before.data && before.data.llm && typeof before.data.llm.provider === 'string')
+            ? before.data.llm.provider.trim()
+            : '';
+          const providerSwitched = Boolean(
+            Object.prototype.hasOwnProperty.call(clean, 'llm.provider') && activePid && activePid !== prevActivePid
+          );
+          if (activePid && isValidProviderId(activePid)) {
+            const pdict = (next.llm.providers && typeof next.llm.providers === 'object' && !Array.isArray(next.llm.providers))
+              ? next.llm.providers
+              : {};
+            const hasExisting = Object.prototype.hasOwnProperty.call(pdict, activePid)
+              && pdict[activePid] && typeof pdict[activePid] === 'object';
+            const isBuiltin = Boolean(resolveProviderPreset(activePid));
+            if (hasExisting || !isBuiltin) {
+              const prevEntry = hasExisting ? { ...pdict[activePid] } : {
+                provider: activePid,
+                name: activePid,
+                custom: !isBuiltin,
+                createdAt: Date.now(),
+              };
+              const explicitProtocol = Object.prototype.hasOwnProperty.call(clean, 'llm.protocol');
+              const explicitBaseUrl = Object.prototype.hasOwnProperty.call(clean, 'llm.baseUrl');
+              const explicitModel = Object.prototype.hasOwnProperty.call(clean, 'llm.model');
+              const explicitApiKeyRef = Object.prototype.hasOwnProperty.call(clean, 'llm.apiKeyRef');
+              if (next.llm.protocol && (explicitProtocol || (!providerSwitched && !prevEntry.protocol))) {
+                prevEntry.protocol = String(next.llm.protocol).trim().toLowerCase();
+              }
+              if (next.llm.baseUrl && (explicitBaseUrl || (!providerSwitched && !prevEntry.baseUrl))) {
+                prevEntry.baseUrl = String(next.llm.baseUrl).trim();
+              }
+              if (next.llm.model && (explicitModel || !providerSwitched || (!prevEntry.defaultModel && !prevEntry.model))) {
+                const m = String(next.llm.model).trim();
+                if (m && m.toLowerCase() !== '[object object]') {
+                  prevEntry.defaultModel = m;
+                  prevEntry.model = m;
+                  const curModels = Array.isArray(prevEntry.models) ? prevEntry.models : [];
+                  const hasModel = curModels.some((item) => (
+                    typeof item === 'string' ? item.trim() === m : (item && typeof item === 'object' && String(item.id || '').trim() === m)
+                  ));
+                  if (!hasModel) prevEntry.models = [m, ...curModels];
+                }
+              }
+              if (
+                typeof next.llm.apiKeyRef === 'string' && next.llm.apiKeyRef.trim()
+                && (explicitApiKeyRef || (!providerSwitched && !prevEntry.apiKeyRef))
+              ) {
+                prevEntry.apiKeyRef = next.llm.apiKeyRef.trim();
+              }
+              pdict[activePid] = prevEntry;
+              next.llm.providers = pdict;
+            }
+          }
+        }
+
         let text;
         try { text = JSON.stringify(next, null, 2) + '\n'; }
         catch (e) {
@@ -3254,18 +3309,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
 
         // ★ 写成功但读回对不上 —— 必须报出来，不能报成功。
         if (!matchAll) {
-          const hotRuntimeKeys = Object.keys(clean).filter((k) => {
-          const fd = CFG_FIELD_INDEX.get(k);
-          return fd && fd.restart === false && !k.startsWith('llm.');
-        });
-        if (hotRuntimeKeys.length > 0 && config && typeof config === 'object') {
-          for (const k of hotRuntimeKeys) setIn(config, k, clean[k]);
-          for (const item of changed) {
-            if (item.key && hotRuntimeKeys.includes(item.key)) { item.restart = false; item.hotReloaded = true; }
-          }
-        }
-
-        const restartRequired = changed.filter((c) => c.restart);
+          const restartRequired = changed.filter((c) => c.restart);
           return json(res, 500, {
             ok: false, written: true, tookMs: Date.now() - t0,
             errors: [{ field: 'config.json', message: '写盘后读回的值与提交的不一致（可能被别的程序改过）' }],
@@ -3273,10 +3317,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        // ★ P1-4 + 上下文窗口热生效：原子写盘并通过读回核对后，llm.* / context.* 原地热生效
+        // ★ P1-4 + v2.5 + 上下文窗口热生效：原子写盘并通过读回核对后，同步热生效 llm.* 及全部 HOT_RELOAD_GROUPS
         const touchedLlmKeys = Object.keys(clean).filter((k) => k.startsWith('llm.'));
         const touchedCtxKeys = Object.keys(clean).filter((k) => k.startsWith('context.'));
         let llmHotReloaded = false;
+        let runtimeHotReloaded = false;
         if (touchedLlmKeys.length > 0 || touchedCtxKeys.length > 0) {
           try {
             const fresh = loadConfig(before.file);
@@ -3298,26 +3343,46 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             // 热重载异常时不伪造热生效标记，保持 restart: true 让运维可见
           }
         }
-
         const hotRuntimeKeys = Object.keys(clean).filter((k) => {
           const fd = CFG_FIELD_INDEX.get(k);
-          return fd && fd.restart === false && !k.startsWith('llm.');
+          return fd && HOT_RELOAD_GROUPS.has(fd.group) && fd.group !== 'llm';
         });
         if (hotRuntimeKeys.length > 0 && config && typeof config === 'object') {
-          for (const k of hotRuntimeKeys) setIn(config, k, clean[k]);
+          for (const k of hotRuntimeKeys) {
+            setIn(config, k, clean[k]);
+          }
+          const touchedAutonomyKeys = hotRuntimeKeys.filter((k) => k.startsWith('autonomy.'));
+          let autonomyHotOk = true;
+          if (touchedAutonomyKeys.length > 0 && autonomy && typeof autonomy.reconfigure === 'function') {
+            try {
+              autonomy.reconfigure(config.autonomy || {});
+            } catch {
+              autonomyHotOk = false;
+            }
+          }
+          runtimeHotReloaded = true;
           for (const item of changed) {
-            if (item.key && hotRuntimeKeys.includes(item.key)) { item.restart = false; item.hotReloaded = true; }
+            if (item.key && hotRuntimeKeys.includes(item.key)) {
+              if (item.key.startsWith('autonomy.') && !autonomyHotOk) continue;
+              item.restart = false;
+              item.hotReloaded = true;
+            }
           }
         }
 
+        const anyHotReloaded = llmHotReloaded || runtimeHotReloaded;
         const restartRequired = changed.filter((c) => c.restart);
         const restartNote = restartRequired.length
-          ? (llmHotReloaded
+          ? (llmHotReloaded && !runtimeHotReloaded
               ? '模型配置已实时热生效；其余项已落盘，但进程里还是旧值 —— 重启后生效'
-              : '这些项已经落盘，但进程里还是旧值 —— 重启后生效')
-          : (llmHotReloaded
+              : (anyHotReloaded
+                  ? '支持热重载的参数已实时生效；其余项已落盘，重启后生效'
+                  : '这些项已经落盘，但进程里还是旧值 —— 重启后生效'))
+          : (llmHotReloaded && !runtimeHotReloaded
               ? '模型配置已实时热生效（无需重启）'
-              : '没有需要重启的项');
+              : (anyHotReloaded
+                  ? '全部配置已实时热生效（无需重启）'
+                  : '没有需要重启的项'));
 
         return json(res, 200, {
           ok: true,
@@ -3336,97 +3401,59 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           groups: back.groups,
           stats: back.stats,
         });
+        });
       }
 
-      // —— 会话列表（?archived=1 时列已归档会话；常规列表补齐桌宠陪伴会话与后台委派满血会话的角色与可读标题，并在新建/追加后零延迟失效缓存） ——
-      if (await handleVmHttp(req, res, {
-        pathname: p,
-        dataDir: (config && config.dataDir) || (store && store.dataDir) || '',
-        readBody,
-        json,
-      })) return;
-
+      // —— 会话列表（?archived=1 时列已归档会话；支持 ?scope=native|external|all，默认全部返回兼容旧客户端） ——
       if (p === '/api/sessions' && req.method === 'GET') {
         if (url.searchParams.get('archived') === '1') {
-          const archived = typeof store.listArchived === 'function' ? store.listArchived() : [];
+          const rawArchived = typeof store.listArchived === 'function' ? store.listArchived() : [];
+          const archived = typeof store.enrichSessions === 'function'
+            ? store.enrichSessions(rawArchived, { archived: true, maxFallbackScan: 30 })
+            : rawArchived;
           return json(res, 200, { sessions: archived, archived: true });
         }
         const nowMs = Date.now();
-        const wantFresh = url.searchParams.get('fresh') === '1';
-        const curMetaRev = Number(store && store.metaRev) || 0;
-        if (
-          wantFresh ||
-          !globalThis.__sessCache ||
-          globalThis.__sessCacheRev !== curMetaRev ||
-          nowMs - globalThis.__sessCacheAt > 3000
-        ) {
+        if (!globalThis.__sessCache || nowMs - globalThis.__sessCacheAt > 3000) {
+          let rawList;
           if (kernel && kernel.isReady && kernel.isReady()) {
-            const ks = await kernel.sessions(wantFresh, 2500).catch(() => null);
-            globalThis.__sessCache = (ks && ks.ok && Array.isArray(ks.sessions))
-              ? ks.sessions
-              : store.list({ fresh: wantFresh });
+            const ks = await kernel.sessions(false, 2500).catch(() => null);
+            rawList = (ks && ks.ok && Array.isArray(ks.sessions)) ? ks.sessions : store.list();
           } else {
-            globalThis.__sessCache = store.list({ fresh: wantFresh });
+            rawList = store.list();
           }
+          globalThis.__sessCache = typeof store.enrichSessions === 'function'
+            ? store.enrichSessions(rawList, { archived: false, maxFallbackScan: 40 })
+            : rawList;
           globalThis.__sessCacheAt = nowMs;
-          globalThis.__sessCacheRev = curMetaRev;
         }
-        const workerForList = await resolveServerDelegationWorker();
-        const workerStatus = workerForList && typeof workerForList.getStatus === 'function'
-          ? workerForList.getStatus()
-          : null;
-        const activeWorkerSid = workerStatus && typeof workerStatus.workerSid === 'string' && workerStatus.workerSid.trim()
-          ? workerStatus.workerSid.trim()
-          : null;
-        const companionFgSids = new Set();
-        if (workerStatus) {
-          for (const t of [workerStatus.runningTask, workerStatus.queuedTask, ...(Array.isArray(workerStatus.recentTasks) ? workerStatus.recentTasks : [])]) {
-            if (t && typeof t.foregroundSid === 'string' && t.foregroundSid.trim()) {
-              companionFgSids.add(t.foregroundSid.trim());
-            }
-          }
+        const allSessions = Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : [];
+        let nativeCount = 0;
+        let externalCount = 0;
+        for (const item of allSessions) {
+          if (item && item.isNative === false) externalCount += 1;
+          else nativeCount += 1;
         }
-        try {
-          const prefsDir = (config && config.dataDir) || (store && store.dataDir) || '';
-          const prefsPath = prefsDir ? path.join(prefsDir, 'pet-prefs.json') : '';
-          if (prefsPath && fs.existsSync(prefsPath)) {
-            const rawPrefs = JSON.parse(fs.readFileSync(prefsPath, 'utf8'));
-            if (rawPrefs && typeof rawPrefs.sessionId === 'string' && rawPrefs.sessionId.trim()) {
-              companionFgSids.add(rawPrefs.sessionId.trim());
-            }
-          }
-        } catch { /* ignore */ }
-        const enriched = (Array.isArray(globalThis.__sessCache) ? globalThis.__sessCache : []).map((item, idx) => {
-          if (!item || typeof item !== 'object' || !item.id) return item;
-          const sid = String(item.id);
-          let resolvedTitle = typeof item.title === 'string' && item.title.trim().length > 0 ? item.title.trim() : '';
-          if (!resolvedTitle && store && typeof store.getTitle === 'function') {
-            const ov = store.metaOverrides && store.metaOverrides.get(sid);
-            if (ov && typeof ov.title === 'string') {
-              resolvedTitle = ov.title;
-            } else if (idx < 60) {
-              resolvedTitle = store.getTitle(sid) || '';
-            }
-          }
-          const hasTitle = resolvedTitle.length > 0;
-          const baseItem = hasTitle && resolvedTitle !== item.title ? { ...item, title: resolvedTitle } : item;
-          if (activeWorkerSid && sid === activeWorkerSid) {
-            return {
-              ...baseItem,
-              role: 'companion_worker',
-              title: hasTitle ? resolvedTitle : '桌宠后台委派（满血会话）',
-            };
-          }
-          if (companionFgSids.has(sid)) {
-            return {
-              ...baseItem,
-              role: 'companion_foreground',
-              title: hasTitle ? resolvedTitle : '桌宠陪伴会话',
-            };
-          }
-          return baseItem;
-        });
-        return json(res, 200, { sessions: enriched });
+        const scope = String(url.searchParams.get('scope') || 'all').trim().toLowerCase();
+        const filteredSessions = scope === 'native'
+          ? allSessions.filter((s) => s && s.isNative !== false)
+          : (scope === 'external' ? allSessions.filter((s) => s && s.isNative === false) : allSessions);
+
+        const rawLimit = url.searchParams.get('limit');
+        const limitNum = rawLimit !== null && rawLimit !== '' ? Number(rawLimit) : NaN;
+        if (Number.isInteger(limitNum) && limitNum > 0) {
+          const rawOffset = Number(url.searchParams.get('offset'));
+          const offsetNum = Number.isInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+          return json(res, 200, {
+            sessions: filteredSessions.slice(offsetNum, offsetNum + limitNum),
+            total: filteredSessions.length,
+            nativeCount,
+            externalCount,
+            offset: offsetNum,
+            limit: limitNum,
+          });
+        }
+        return json(res, 200, { sessions: filteredSessions, nativeCount, externalCount });
       }
 
       // —— 新建会话 ——
@@ -3434,14 +3461,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const body = await readBody(req);
         // ★ 2026-11-10（R1）：cwd 的默认值不再由页面写死开发机路径。
         //   顺序：请求给的 → config.workspace → <安装根>/workspace。分发版永远落在安装根里。
-        const cleanTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+        const rawTitle = body && typeof body.title === 'string' ? body.title.trim() : '';
+        const createOpts = {
+          source: (body && typeof body.source === 'string' && body.source.trim()) ? body.source.trim() : 'native',
+          ...(rawTitle && !isPlaceholderTitle(rawTitle) ? { title: rawTitle, titleLocked: true } : {}),
+        };
         const h = store.create(
-          body.cwd || config.workspace || path.join(appRoot(), 'workspace'),
-          body.persona || null,
-          cleanTitle ? { title: cleanTitle } : undefined,
+          (body && body.cwd) || config.workspace || path.join(appRoot(), 'workspace'),
+          (body && body.persona) || null,
+          createOpts,
         );
         invalidateSessionListCache();
-        return json(res, 200, { session: h });
+        return json(res, 200, { ok: true, session: h });
       }
 
       // —— 保存指定供应商的模型清单（POST /api/llm/provider-models）——
@@ -3455,7 +3486,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const parsedModels = normalizeProviderModels(body && body.models);
         if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
         const models = parsedModels.models;
+        const modelSet = new Set(models);
+        const replaceOverrides = Boolean(body && body.replaceOverrides === true);
 
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) return json(res, 500, { ok: false, error: before.error });
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
@@ -3467,10 +3501,75 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const prev = Object.prototype.hasOwnProperty.call(dict, providerId) && dict[providerId] && typeof dict[providerId] === 'object'
           ? dict[providerId]
           : {};
+
+        // ★ P0-2：除非 replaceOverrides === true，先继承 prev.modelOverrides 中仍在 models 列表里的已有覆写
+        const mergedOverrides = {};
+        if (!replaceOverrides) {
+          if (Array.isArray(prev.models)) {
+            for (const item of prev.models) {
+              if (!item || typeof item !== 'object') continue;
+              const norm = normalizeModelOverrideEntry(item, { maxIdLen: MAX_MODEL_ID_LEN });
+              if (norm && !norm.error && norm.id && modelSet.has(norm.id) && norm.hasCustomOverride) {
+                const cleanObj = { ...norm };
+                delete cleanObj.hasCustomOverride;
+                mergedOverrides[norm.id] = cleanObj;
+              }
+            }
+          }
+          if (prev.modelOverrides && typeof prev.modelOverrides === 'object' && !Array.isArray(prev.modelOverrides)) {
+            for (const [mid, ov] of Object.entries(prev.modelOverrides)) {
+              if (!ov || typeof ov !== 'object') continue;
+              const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
+              if (norm && !norm.error && norm.id && modelSet.has(norm.id)) {
+                const cleanObj = { ...norm };
+                delete cleanObj.hasCustomOverride;
+                mergedOverrides[norm.id] = cleanObj;
+              }
+            }
+          }
+        }
+        // 叠入本次 body.models 数组内携带的对象覆写
+        for (const [mid, ov] of Object.entries(parsedModels.modelOverrides || {})) {
+          if (!ov || typeof ov !== 'object') continue;
+          const cleanObj = { ...ov };
+          delete cleanObj.hasCustomOverride;
+          mergedOverrides[mid] = cleanObj;
+        }
+        // 按 key 合并 body.modelOverrides；若显式传 null 则删除该模型覆写（恢复默认）
+        if (body && body.modelOverrides && typeof body.modelOverrides === 'object' && !Array.isArray(body.modelOverrides)) {
+          for (const [mid, ov] of Object.entries(body.modelOverrides)) {
+            const cleanMid = String(mid || '').trim();
+            if (!cleanMid) continue;
+            if (ov === null) {
+              delete mergedOverrides[cleanMid];
+              continue;
+            }
+            if (typeof ov !== 'object' || Array.isArray(ov)) continue;
+            const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || cleanMid }, { maxIdLen: MAX_MODEL_ID_LEN });
+            if (norm && !norm.error && norm.id) {
+              const cleanObj = { ...norm };
+              delete cleanObj.hasCustomOverride;
+              mergedOverrides[norm.id] = cleanObj;
+            }
+          }
+        }
+        const entries = models.map((mid) => (
+          Object.prototype.hasOwnProperty.call(mergedOverrides, mid) ? mergedOverrides[mid] : mid
+        ));
+
+        const isCurrentActive = String(next.llm.provider || '').trim() === providerId;
+        const resolvedDefaultModel = String(
+          prev.defaultModel || prev.model || (isCurrentActive && next.llm.model ? next.llm.model : '')
+        ).trim();
         dict[providerId] = {
           ...prev,
           provider: providerId,
-          models,
+          ...(isCurrentActive && !prev.protocol && next.llm.protocol ? { protocol: next.llm.protocol } : {}),
+          ...(isCurrentActive && !prev.baseUrl && next.llm.baseUrl ? { baseUrl: next.llm.baseUrl } : {}),
+          ...(isCurrentActive && !prev.apiKeyRef && next.llm.apiKeyRef ? { apiKeyRef: next.llm.apiKeyRef } : {}),
+          ...(resolvedDefaultModel ? { defaultModel: resolvedDefaultModel, model: resolvedDefaultModel } : {}),
+          models: entries,
+          modelOverrides: mergedOverrides,
           ...(prev.createdAt ? {} : { modelsUpdatedAt: Date.now() }),
         };
         next.llm.providers = dict;
@@ -3481,7 +3580,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return json(res, 500, { ok: false, error: '写入失败：' + safeErrorText(e) });
         }
         const hotReloaded = await reloadLlmFromConfigDisk(before.file);
-        return json(res, 200, { ok: true, provider: providerId, models, count: models.length, hotReloaded });
+        return json(res, 200, {
+          ok: true,
+          provider: providerId,
+          models,
+          modelOverrides: mergedOverrides,
+          count: models.length,
+          hotReloaded,
+        });
+        });
       }
 
       // —— 探测端点可用模型清单（POST /api/llm/probe-models，反 SSRF + 同源密钥隔离 + Gemini Header 鉴权）——
@@ -3638,29 +3745,40 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ? payload.data
           : (Array.isArray(payload && payload.models) ? payload.models : (Array.isArray(payload) ? payload : []));
         const ids = [];
+        const modelProfiles = [];
         const seenIds = new Set();
+        const probeProvId = String((body && (body.provider || body.providerId)) || '').trim();
         const modelWindows = {};
         for (const m of rawList) {
-          const rawId = typeof m === 'string'
-            ? m
-            : String((m && (m.id || m.name || m.model)) || '').trim();
-          if (!rawId) continue;
-          const clean = rawId.replace(/^models\//, '').trim();
-          if (clean && clean.length <= MAX_MODEL_ID_LEN && !seenIds.has(clean)) {
+          const prof = extractUpstreamModelProfile(m, probeProvId);
+          if (!prof || !prof.id) continue;
+          const clean = prof.id;
+          if (clean.length <= MAX_MODEL_ID_LEN && !seenIds.has(clean)) {
             seenIds.add(clean);
             ids.push(clean);
-            const w = typeof m === 'object' ? extractContextWindowFromModelEntry(m) : null;
+            modelProfiles.push(prof);
+            const w = (prof.contextWindowSource === 'upstream' && Number(prof.contextWindow) >= 2048)
+              ? Number(prof.contextWindow)
+              : (typeof m === 'object' ? extractContextWindowFromModelEntry(m) : null);
             if (w) {
               modelWindows[clean] = w;
               if (llm && typeof llm.recordUpstreamContextWindow === 'function') {
-                llm.recordUpstreamContextWindow(provId, clean, w, probeCheck.cleanBaseUrl);
+                llm.recordUpstreamContextWindow(probeProvId, clean, w, probeCheck.cleanBaseUrl);
               }
             }
             if (ids.length >= 500) break;
           }
         }
         ids.sort();
-        return json(res, 200, { ok: true, models: ids, modelWindows, count: ids.length, endpoint: safeEndpoint });
+        modelProfiles.sort((a, b) => a.id.localeCompare(b.id));
+        return json(res, 200, {
+          ok: true,
+          models: ids,
+          modelProfiles,
+          modelWindows,
+          count: ids.length,
+          endpoint: safeEndpoint,
+        });
       }
 
       // —— 自定义供应商：增 / 改 / 删（POST /api/llm/custom-providers，DPAPI 存密 + 原子写盘 + 热重载）——
@@ -3672,6 +3790,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return json(res, 400, { ok: false, error: 'action 仅支持 save 或 remove' });
         }
 
+        return await withConfigWriteLock(configFile(), async () => {
         const before = readConfigFile();
         if (before.error) return json(res, 500, { ok: false, error: before.error });
         const next = structuredClone((before.data && typeof before.data === 'object') ? before.data : {});
@@ -3726,16 +3845,66 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (modelId.length > MAX_MODEL_ID_LEN || /[\r\n\0]/.test(modelId)) {
             return json(res, 400, { ok: false, error: '默认模型名格式不合法' });
           }
-          let modelsArr = [];
-          if (spec.models !== undefined) {
-            const parsedModels = normalizeProviderModels(spec.models);
-            if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
-            modelsArr = parsedModels.models;
-          }
-
           const prev = Object.prototype.hasOwnProperty.call(dict, id) && dict[id] && typeof dict[id] === 'object'
             ? dict[id]
             : null;
+          let modelsList = [];
+          let modelsEntries = [];
+          let modelOverridesMap = {};
+          if (spec.models !== undefined) {
+            const parsedModels = normalizeProviderModels(spec.models);
+            if (!parsedModels.ok) return json(res, 400, { ok: false, error: parsedModels.error });
+            modelsList = parsedModels.models;
+            modelsEntries = parsedModels.entries;
+            modelOverridesMap = { ...(parsedModels.modelOverrides || {}) };
+          } else if (prev && Array.isArray(prev.models) && prev.models.length > 0) {
+            const parsedPrev = normalizeProviderModels(prev.models);
+            if (parsedPrev.ok) {
+              modelsList = parsedPrev.models;
+              modelsEntries = parsedPrev.entries;
+              modelOverridesMap = { ...(parsedPrev.modelOverrides || {}) };
+            }
+          }
+
+          const allowedModelIds = new Set(modelsList);
+          if (modelId) allowedModelIds.add(modelId);
+          // ★ P0-2：若 spec.modelOverrides 未显式传入，保留 prev.modelOverrides 中仍在模型列表内的条目
+          if (spec.modelOverrides === undefined) {
+            if (prev && prev.modelOverrides && typeof prev.modelOverrides === 'object' && !Array.isArray(prev.modelOverrides)) {
+              for (const [mid, ov] of Object.entries(prev.modelOverrides)) {
+                if (!ov || typeof ov !== 'object') continue;
+                const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || mid }, { maxIdLen: MAX_MODEL_ID_LEN });
+                if (norm && !norm.error && norm.id && (allowedModelIds.size === 0 || allowedModelIds.has(norm.id))) {
+                  if (!Object.prototype.hasOwnProperty.call(modelOverridesMap, norm.id)) {
+                    const cleanObj = { ...norm };
+                    delete cleanObj.hasCustomOverride;
+                    modelOverridesMap[norm.id] = cleanObj;
+                  }
+                }
+              }
+            }
+          } else if (spec.modelOverrides && typeof spec.modelOverrides === 'object' && !Array.isArray(spec.modelOverrides)) {
+            for (const [mid, ov] of Object.entries(spec.modelOverrides)) {
+              const cleanMid = String(mid || '').trim();
+              if (!cleanMid) continue;
+              if (ov === null) {
+                delete modelOverridesMap[cleanMid];
+                continue;
+              }
+              if (typeof ov !== 'object' || Array.isArray(ov)) continue;
+              const norm = normalizeModelOverrideEntry({ ...ov, id: ov.id || cleanMid }, { maxIdLen: MAX_MODEL_ID_LEN });
+              if (norm && !norm.error && norm.id) {
+                const cleanObj = { ...norm };
+                delete cleanObj.hasCustomOverride;
+                modelOverridesMap[norm.id] = cleanObj;
+              }
+            }
+          }
+          if (modelsList.length > 0) {
+            modelsEntries = modelsList.map((mid) => (
+              Object.prototype.hasOwnProperty.call(modelOverridesMap, mid) ? modelOverridesMap[mid] : mid
+            ));
+          }
           const keyVal = String(spec.apiKey || '').trim();
           if (keyVal && (/\s/.test(keyVal) || keyVal.length > 512)) {
             return json(res, 400, { ok: false, error: 'API Key 不能包含空白字符且不超过 512 字符' });
@@ -3765,13 +3934,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             }
           }
 
+          const finalModelId = modelId || String((prev && (prev.model || prev.defaultModel)) || '').trim();
           dict[id] = {
             provider: id,
             providerName: name,
             protocol,
             baseUrl: urlCheck.cleanBaseUrl,
-            ...(modelId ? { model: modelId } : {}),
-            ...(modelsArr.length ? { models: modelsArr } : {}),
+            ...(finalModelId ? { model: finalModelId, defaultModel: finalModelId } : {}),
+            ...(modelsEntries.length ? { models: modelsEntries } : {}),
+            ...(Object.keys(modelOverridesMap).length ? { modelOverrides: modelOverridesMap } : {}),
             ...keyFields,
             enabled: true,
             custom: true,
@@ -3796,6 +3967,178 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
             ? '自定义供应商已原子落盘并原地热生效（无需重启）'
             : '自定义供应商已落盘，重启后生效',
         });
+        });
+      }
+
+      // —— Pure-Rust AuraBot 内部核心回合回调（POST /api/internal/aurabot/turn，仅回环 + x-soul-token）——
+      if (p === '/api/internal/aurabot/turn') {
+        if (req.method !== 'POST') {
+          return json(res, 405, { ok: false, error: '只支持 POST /api/internal/aurabot/turn' });
+        }
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, error: '只接受本机回环调用' });
+        }
+        const turnBody = await readBody(req);
+        const turnRes = await executeInternalAurabotTurn(turnBody, {
+          llm: llm || (loop && loop.llm) || null,
+          loop,
+          store,
+          tools,
+          config,
+          log: (m) => { if (!config || !config.quiet) console.log('  ' + m); },
+        });
+        const statusCode = Number(turnRes && turnRes.httpStatus) || (turnRes && turnRes.ok ? 200 : 500);
+        const { httpStatus: _ignoredStatus, ...outPayload } = turnRes || { ok: false, error: 'internal-turn-failed' };
+        return json(res, statusCode, outPayload);
+      }
+
+      // —— v2.5 Wave 5：Rust 微内核原生 AuraBot 引擎透传代理（/api/aurabot/rust/*）——
+      if (p === '/api/aurabot/rust/status' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const k = kernel && typeof kernel.aurabotStatus === 'function' ? kernel : null;
+        if (!k || !k.isReady()) {
+          return json(res, 200, { ok: false, available: false, engine: 'unavailable', error: 'Rust 微内核尚未就绪' });
+        }
+        const st = await k.aurabotStatus(2500).catch(() => null);
+        if (!st) return json(res, 200, { ok: false, available: false, engine: 'unavailable', error: 'Rust AuraBot 探活无响应' });
+        return json(res, 200, { ok: true, available: true, ...st });
+      }
+      if (p.startsWith('/api/aurabot/rust/api/')) {
+        if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+        const k = kernel && (typeof kernel.aurabotApiWithStatus === 'function' || typeof kernel.aurabotApi === 'function') ? kernel : null;
+        if (!k || !k.isReady()) {
+          return json(res, 503, { ok: false, available: false, error: 'Rust 微内核尚未就绪' });
+        }
+        const subPath = p.slice('/api/aurabot/rust/api/'.length) + (url.search || '');
+        const cleanRoute = p.slice('/api/aurabot/rust/api/'.length).replace(/^\/+/, '');
+        const method = String(req.method || 'GET').toUpperCase();
+        const body = (method === 'POST' || method === 'PUT' || method === 'PATCH') ? await readBody(req) : null;
+        let statusCode = 200;
+        let respBody = null;
+        if (typeof k.aurabotApiWithStatus === 'function') {
+          const r = await k.aurabotApiWithStatus(method, subPath, body, 5000).catch(() => null);
+          if (!r || !r.statusCode) {
+            return json(res, 502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由请求失败' });
+          }
+          statusCode = r.statusCode;
+          respBody = r.body != null ? r.body : { ok: statusCode >= 200 && statusCode < 300 };
+        } else {
+          const r = await k.aurabotApi(method, subPath, body, 5000).catch(() => null);
+          if (!r) return json(res, 502, { ok: false, error: 'Rust AuraBot 路由请求失败' });
+          statusCode = r.ok === false ? 500 : 200;
+          respBody = r;
+        }
+        const isConfigWrite = (method === 'POST' || method === 'PUT' || method === 'PATCH')
+          && (cleanRoute === 'config' || cleanRoute === 'save' || cleanRoute === 'groups/policy' || cleanRoute === 'title-filter' || cleanRoute === 'personas' || cleanRoute === 'reload');
+        if (isConfigWrite && statusCode >= 200 && statusCode < 300 && respBody && respBody.ok !== false && typeof onAurabotDiskChanged === 'function') {
+          try { onAurabotDiskChanged(cleanRoute); } catch { /* ignore */ }
+        }
+        return json(res, statusCode, respBody);
+      }
+
+      // —— v3.0 换气与虚拟内存领域路由（已从 server.mjs 拆解至 routes/huanqi-routes.mjs） ——
+      if (isHuanqiRoutePath(p)) {
+        const handled = await handleHuanqiRoutes(req, res, url, {
+          config,
+          llm,
+          store,
+          loop,
+          tools,
+          json,
+          readBody,
+          isLoopbackReq,
+          readonlyEnabled,
+          rejection,
+        });
+        if (handled) return;
+      }
+
+      // —— v3.0 架构全景聚合状态路由（routes/system-v3-routes.mjs） ——
+      if (isSystemV3RoutePath(p)) {
+        const handled = await handleSystemV3Routes(req, res, url, {
+          config,
+          loop,
+          echoKernel: globalThis.__echoKernel || null,
+          json,
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2：Artifact 审阅账本 + 行内批注与 Proceed 门禁闭环 (/api/artifacts*) ——
+      if (isArtifactsPath(p)) {
+        const handled = await handleArtifactsHttp(req, res, url, {
+          config,
+          store,
+          harnessRuntime,
+          bus,
+          isLoopbackReq,
+          readBody,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2.5：原生一等「智能体团队内核」（Swarm × Committee 融合 /api/team/*） ——
+      if (isTeamPath(p)) {
+        const handled = await handleTeamHttp(req, res, url, {
+          teamHub,
+          auth,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2.5：原生一等「认知哨兵内核」（DejaVu 3.0 × HMM 观察窗融合 /api/cognitive/*） ——
+      if (isCognitivePath(p)) {
+        const handled = await handleCognitiveHttp(req, res, url, {
+          cognitiveHub,
+          auth,
+          readonly: readonlyEnabled(),
+        });
+        if (handled) return;
+      }
+
+      // —— v2.2：安全的一键重启 Core 控制端点（本机回环 + 鉴权 + 优雅落盘 + 退出码 75 交由守护进程/自拉起） ——
+      if (p === '/api/system/restart-core') {
+        if (req.method !== 'POST') {
+          return json(res, 405, { ok: false, error: '只接受 POST' });
+        }
+        if (!isLoopbackReq(req)) {
+          return json(res, 403, { ok: false, error: '只接受本机回环请求（127.0.0.1 / ::1）' });
+        }
+        let body = {};
+        try { body = (await readBody(req, 64 * 1024)) || {}; } catch { body = {}; }
+        const rawReason = String((body && body.reason) || 'api-restart-core').replace(/[\r\n\0]+/g, ' ').trim().slice(0, 120);
+        const reason = rawReason || 'api-restart-core';
+        const at = new Date().toISOString();
+
+        json(res, 202, {
+          ok: true,
+          accepted: true,
+          action: 'restart-core',
+          exitCode: RESTART_EXIT_CODE,
+          pid: process.pid,
+          reason,
+          graceful: true,
+          at,
+        }, { 'Cache-Control': 'no-store', Connection: 'close' });
+
+        setTimeout(() => {
+          Promise.resolve()
+            .then(async () => {
+              if (typeof onRestartCore === 'function') {
+                await onRestartCore({ reason, exitCode: RESTART_EXIT_CODE });
+                return;
+              }
+              try { if (store && typeof store.saveIndexCache === 'function') store.saveIndexCache(); } catch {}
+              try { if (store && typeof store.closeAll === 'function') store.closeAll(); } catch {}
+              try { server.close(); } catch {}
+              process.exit(RESTART_EXIT_CODE);
+            })
+            .catch(() => {
+              if (typeof onRestartCore !== 'function') process.exit(RESTART_EXIT_CODE);
+            });
+        }, 50).unref?.();
+        return;
       }
 
       // —— v2.4：按需拉取完整原始工具输入与输出（LRU → Domain 5 分卷库 → 老帧兜底，委托绿区模块） ——
@@ -3805,6 +4148,10 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           return await handleToolOutputsHttp(req, res, {
             sidRaw: mToolOut[1], callIdRaw: mToolOut[2], url, store, loop,
             isLoopbackReq, json,
+            redactArtifactText,
+            sliceUtf8ByMaxBytes,
+            sanitizeToolArgsForHttp,
+            maxHttpBytes: TOOL_OUTPUT_HTTP_MAX_BYTES,
           });
         }
       }
@@ -3849,6 +4196,77 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           }
         }
 
+        const mPatch = p.match(/^\/api\/sessions\/([^/]+)$/);
+        if (mPatch && req.method === 'PATCH') {
+          if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
+          let id = '';
+          try { id = decodeURIComponent(mPatch[1]); } catch { return json(res, 400, { ok: false, error: '非法会话 ID 编码' }); }
+          if (!/^[\w-]+$/.test(id)) return json(res, 400, { ok: false, error: '非法会话 ID' });
+          const body = (await readBody(req)) || {};
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            return json(res, 400, { ok: false, error: '请求体必须为 JSON 对象' });
+          }
+
+          try {
+            const whereBefore = typeof store.locateSession === 'function' ? store.locateSession(id) : 'live';
+            if (!whereBefore) return json(res, 404, { ok: false, error: '会话不存在' });
+
+            // 1. 归档/恢复切换（可选）
+            if (typeof body.archived === 'boolean') {
+              if (body.archived && whereBefore === 'live') {
+                if (harnessRuntime && harnessRuntime.activeTurns && harnessRuntime.activeTurns.has(id)) {
+                  return json(res, 409, { ok: false, busy: true, error: '该会话有正在运行的回合，无法归档（请先停止回合）' });
+                }
+                if (typeof store.archive === 'function') store.archive(id);
+              } else if (!body.archived && whereBefore === 'archive') {
+                if (typeof store.restore === 'function') store.restore(id);
+              }
+            }
+
+            // 2. 标题与置顶更新（手动重命名后置 titleLocked: true 防止被自动覆盖）
+            const patch = {};
+            if (Object.prototype.hasOwnProperty.call(body, 'title')) {
+              if (body.title === null || String(body.title).trim() === '') {
+                patch.title = '';
+                patch.titleLocked = false;
+                patch.autoTitled = false;
+              } else {
+                const cleanTitle = sanitizeTitleCandidate(body.title, id, 36) || String(body.title).trim().slice(0, 80);
+                if (!cleanTitle) {
+                  return json(res, 400, { ok: false, error: '会话标题不能为空' });
+                }
+                patch.title = cleanTitle;
+                patch.titleLocked = true;
+                patch.autoTitled = false;
+              }
+            }
+            if (typeof body.pinned === 'boolean') {
+              patch.pinned = body.pinned;
+            }
+
+            let updatedMeta = null;
+            if (Object.keys(patch).length > 0 && typeof store.updateSessionMeta === 'function') {
+              updatedMeta = store.updateSessionMeta(id, patch);
+            } else if (typeof store.getSessionMeta === 'function') {
+              updatedMeta = store.getSessionMeta(id);
+            }
+
+            const whereAfter = typeof store.locateSession === 'function' ? store.locateSession(id) : whereBefore;
+            const enriched = typeof store.enrichSession === 'function'
+              ? store.enrichSession({ id, ...(updatedMeta || {}), archived: whereAfter === 'archive' }, { archived: whereAfter === 'archive', allowFallbackScan: true })
+              : { id, ...(updatedMeta || {}), archived: whereAfter === 'archive' };
+
+            invalidateSessionListCache();
+            return json(res, 200, { ok: true, session: enriched });
+          } catch (e) {
+            const code = e && e.code;
+            const status = code === 'ARCHIVE_EXISTS' || code === 'SESSION_EXISTS'
+              ? 409
+              : ((code === 'INVALID_SESSION_ID' || code === 'PATH_TRAVERSAL' || code === 'SYMLINK_FORBIDDEN') ? 400 : 500);
+            return json(res, status, { ok: false, code: code || 'PATCH_FAILED', error: String((e && e.message) || e) });
+          }
+        }
+
         const mDelete = p.match(/^\/api\/sessions\/([^/]+)$/);
         if (mDelete && req.method === 'DELETE') {
           if (!isLoopbackReq(req)) return json(res, 403, { ok: false, error: '只接受本机操作' });
@@ -3879,6 +4297,24 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       // —— 读会话帧（支持 ?tail=200 高速尾读，优先走 Rust 内核或轻量尾读，不把 347MB 整文件载入 V8 堆） ——
       const mFrames = p.match(/^\/api\/session\/([\w-]+)\/frames$/);
       if (mFrames && req.method === 'GET') {
+        const decorateHeader = (hdr, framesArr) => {
+          const base = (hdr && typeof hdr === 'object') ? { ...hdr } : { id: mFrames[1] };
+          const ov = typeof store.getSessionMeta === 'function' ? store.getSessionMeta(mFrames[1]) : {};
+          if (ov && typeof ov.title === 'string' && ov.title.trim()) {
+            base.title = ov.title.trim();
+            base.autoTitled = Boolean(ov.autoTitled);
+            base.titleLocked = Boolean(ov.titleLocked);
+          } else if (isPlaceholderTitle(base.title, mFrames[1]) && Array.isArray(framesArr)) {
+            const firstUser = framesArr.find((f) => f && f.type === 'user' && typeof f.text === 'string' && f.text.trim());
+            const derived = firstUser ? deriveHeuristicTitle(firstUser.text, { sessionId: mFrames[1] }) : null;
+            if (derived) {
+              base.title = derived;
+              base.autoTitled = true;
+            }
+          }
+          if (ov && typeof ov.pinned === 'boolean') base.pinned = ov.pinned;
+          return base;
+        };
         const tailParam = url.searchParams.get('tail') ?? url.searchParams.get('limit');
         const wantTail = (() => {
           if (tailParam === null || tailParam === undefined || String(tailParam).trim() === '') return 0;
@@ -3890,16 +4326,19 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (kernel && kernel.isReady && kernel.isReady() && typeof kernel.readRecentFrames === 'function') {
             const kr = await kernel.readRecentFrames(mFrames[1], { limit: wantTail, tail: true, timeoutMs: 2500 }).catch(() => null);
             if (kr && kr.ok && Array.isArray(kr.frames)) {
-              return json(res, 200, { header: kr.header || null, frames: normalizeFramesForUi(kr.frames), tail: wantTail, engine: 'rust' });
+              const normFrames = normalizeFramesForUi(kr.frames);
+              return json(res, 200, { header: decorateHeader(kr.header, normFrames), frames: normFrames, tail: wantTail, engine: 'rust' });
             }
           }
           const tf = typeof store.tailFrames === 'function' ? store.tailFrames(mFrames[1], wantTail) : null;
           if (!tf) return json(res, 404, { error: '会话不存在' });
-          return json(res, 200, { header: tf.header, frames: normalizeFramesForUi(tf.frames), tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
+          const normFrames = normalizeFramesForUi(tf.frames);
+          return json(res, 200, { header: decorateHeader(tf.header, normFrames), frames: normFrames, tail: wantTail, truncated: tf.truncated, engine: 'js-tail' });
         }
         const s = store.load(mFrames[1]);
         if (!s) return json(res, 404, { error: '会话不存在' });
-        return json(res, 200, { header: s.header, frames: normalizeFramesForUi(s.frames) });
+        const normFrames = normalizeFramesForUi(s.frames);
+        return json(res, 200, { header: decorateHeader(s.header, normFrames), frames: normFrames });
       }
 
       // —— 会话全文检索（独立路径 /api/sessions/search 及 /api/search?scope=sessions，直通 Rust 2-gram 引擎） ——
@@ -4075,77 +4514,8 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
       return;
     }
 
-    // —— Phase 0：受控多模态附件原始二进制暂存与回取（全方法强制 header-only 鉴权） ——
-    if (p === '/api/attachments/stage' && req.method === 'POST') {
-      let buf;
-      try {
-        buf = await readRawBody(req, { maxBytes: MAX_STAGE_BYTES });
-      } catch (e) {
-        const sc = Number(e && e.statusCode) || 400;
-        const code = (e && e.code) || (sc === 413 ? 'ATTACHMENT_TOO_LARGE' : 'BAD_REQUEST');
-        const payload = { ok: false, code, error: String((e && e.message) || e) };
-        if (sc === 413) return send413(req, res, payload);
-        return json(res, sc, payload);
-      }
-
-      const claimedMime = String((req.headers && req.headers['content-type']) || '').split(';')[0].trim();
-      const rawFilenameHeader = req.headers && req.headers['x-attachment-filename'];
-      let filename = '';
-      if (rawFilenameHeader) {
-        const rawStr = String(Array.isArray(rawFilenameHeader) ? rawFilenameHeader[0] : rawFilenameHeader).trim();
-        try { filename = decodeURIComponent(rawStr); } catch { filename = rawStr; }
-      }
-      const rawSessionHeader = req.headers && req.headers['x-session-id'];
-      const sessionId = rawSessionHeader
-        ? String(Array.isArray(rawSessionHeader) ? rawSessionHeader[0] : rawSessionHeader).trim()
-        : '';
-
-      try {
-        const ref = attachmentStore.stageBuffer(buf, { mime: claimedMime, filename, sessionId });
-        return json(res, 200, { ok: true, attachment: ref });
-      } catch (e) {
-        const sc = Number(e && e.statusCode) || 400;
-        const code = (e && e.code) || 'ATTACHMENT_STAGE_ERROR';
-        const payload = { ok: false, code, error: String((e && e.message) || e) };
-        if (sc === 413) return send413(req, res, payload);
-        return json(res, sc, payload);
-      }
-    }
-
-    if (isGetOrHead && p.startsWith('/api/attachments/')) {
-      const rawId = p.slice('/api/attachments/'.length);
-      if (!ATTACHMENT_ID_RE.test(rawId)) {
-        return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_ID', error: '非法的附件 ID 格式' });
-      }
-      const hit = attachmentStore.get(rawId);
-      if (!hit) {
-        return json(res, 404, { ok: false, code: 'ATTACHMENT_NOT_FOUND', error: '附件不存在或已过期清理' });
-      }
-      return sendBody(res, 200, {
-        'Content-Type': hit.ref.mime,
-        'Content-Length': hit.buffer.length,
-        'Cache-Control': 'private, no-store',
-        'X-Content-Type-Options': 'nosniff',
-      }, hit.buffer, isHead);
-    }
-
     if (p === '/api/turn' && req.method === 'POST') {
-        let body;
-        try {
-          body = await readBody(req);
-        } catch (e) {
-          const sc = Number(e && e.statusCode) || 400;
-          const code = (e && e.code) || (sc === 413 ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON');
-          const payload = {
-            ok: false,
-            code,
-            error: sc === 413
-              ? '请求体超过 8MB 上限；若包含大图请改用 POST /api/attachments/stage 原始流上传后再引用 attachment id'
-              : String((e && e.message) || '请求体解析失败'),
-          };
-          if (sc === 413) return send413(req, res, payload);
-          return json(res, sc, payload);
-        }
+        const body = await readBody(req, 16 * 1024 * 1024);
         const sessionId = String((body && body.sessionId) || '').trim();
         const continueTurn = Boolean(body && body.continueTurn === true);
         const text = String((body && body.text) || '').trim();
@@ -4159,36 +4529,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           mediaType: im.mediaType,
           data: im.data,
         }));
-        const hasAttachmentsField = body && body.attachments !== undefined && body.attachments !== null;
-        if (hasAttachmentsField && !Array.isArray(body.attachments)) {
-          return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENTS', error: 'attachments 必须是数组' });
-        }
-        const rawAttachments = Array.isArray(body && body.attachments) ? body.attachments : [];
-        const MAX_ATTACHMENTS_PER_TURN = 8;
-        if (rawAttachments.length > MAX_ATTACHMENTS_PER_TURN) {
-          return json(res, 400, {
-            ok: false,
-            code: 'TOO_MANY_ATTACHMENTS',
-            error: `单轮最多附带 ${MAX_ATTACHMENTS_PER_TURN} 个附件`,
-          });
-        }
-        const hasGrantedReadPathsField = body && body.grantedReadPaths !== undefined && body.grantedReadPaths !== null;
-        if (hasGrantedReadPathsField && !Array.isArray(body.grantedReadPaths)) {
-          return json(res, 400, {
-            ok: false,
-            code: 'INVALID_GRANTED_READ_PATHS',
-            error: 'grantedReadPaths 必须是数组',
-          });
-        }
-        const rawGrantedReadPaths = Array.isArray(body && body.grantedReadPaths) ? body.grantedReadPaths : [];
-        if (rawGrantedReadPaths.length > MAX_TURN_GRANTED_READ_PATHS) {
-          return json(res, 400, {
-            ok: false,
-            code: 'TOO_MANY_GRANTED_READ_PATHS',
-            error: `单轮最多附带 ${MAX_TURN_GRANTED_READ_PATHS} 条外部只读路径`,
-          });
-        }
-        if (!sessionId || (!continueTurn && !text && images.length === 0 && rawAttachments.length === 0)) {
+        if (!sessionId || (!continueTurn && !text && images.length === 0)) {
           return json(res, 400, { error: '缺 sessionId 或 text/images' });
         }
 
@@ -4204,16 +4545,6 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           parsedMaxSteps = Math.floor(n);
         }
 
-        const rawMaxOutputTokens = body ? body.maxOutputTokens : undefined;
-        let parsedMaxOutputTokens = undefined;
-        if (rawMaxOutputTokens !== undefined && rawMaxOutputTokens !== null && rawMaxOutputTokens !== '') {
-          const n = Number(rawMaxOutputTokens);
-          if (!Number.isFinite(n) || n < 32 || n > 32768) {
-            return json(res, 400, { error: 'maxOutputTokens 必须为 32~32768 之间的正整数' });
-          }
-          parsedMaxOutputTokens = Math.floor(n);
-        }
-
         const s = store.load(sessionId);
         if (!s) return json(res, 404, { error: '会话不存在' });
 
@@ -4225,103 +4556,46 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           });
         }
 
-        if (rawGrantedReadPaths.length > 0 && grantedReadPaths && typeof grantedReadPaths.grant === 'function') {
-          grantedReadPaths.grant(sessionId, rawGrantedReadPaths);
-        }
-
-        const stagedRefs = [];
-        for (let i = 0; i < rawAttachments.length; i++) {
-          const item = rawAttachments[i];
-          if (!item || typeof item !== 'object' || Array.isArray(item)) {
-            return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT', error: `第 ${i + 1} 个附件格式无效` });
-          }
-          const hasInline = typeof item.base64 === 'string' || typeof item.dataUrl === 'string';
-          const hasId = typeof item.id === 'string' && item.id.trim() !== '';
-          if (hasId && !hasInline) {
-            const attId = item.id.trim();
-            if (!ATTACHMENT_ID_RE.test(attId)) {
-              return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_ID', error: `非法的附件 ID: ${attId}` });
-            }
-            const hit = attachmentStore.get(attId);
-            if (!hit || !hit.ref) {
-              return json(res, 404, { ok: false, code: 'ATTACHMENT_NOT_FOUND', error: `暂存附件不存在或已过期: ${attId}` });
-            }
-            const cleanRef = sanitizeAttachmentRef({
-              id: hit.ref.id,
-              sha256: hit.ref.sha256,
-              mime: hit.ref.mime,
-              bytes: hit.ref.bytes,
-              kind: hit.ref.kind,
-              ...(hit.ref.filename ? { filename: hit.ref.filename } : {}),
-            });
-            if (!cleanRef) {
-              return json(res, 400, { ok: false, code: 'INVALID_ATTACHMENT_REF', error: `附件引用校验失败: ${attId}` });
-            }
-            stagedRefs.push(cleanRef);
-          } else if (hasInline) {
-            try {
-              const staged = attachmentStore.stageInlineImage({
-                base64: item.base64,
-                dataUrl: item.dataUrl,
-                mime: item.mime,
-                filename: item.filename,
-                sessionId,
-              });
-              stagedRefs.push(staged);
-            } catch (e) {
-              const sc = Number(e && e.statusCode) || 400;
-              const code = (e && e.code) || 'INLINE_ATTACHMENT_ERROR';
-              const message = code === 'INLINE_ATTACHMENT_TOO_LARGE'
-                ? '单张内联图片超过 5.5MB，请改用 POST /api/attachments/stage 原始流上传或压缩后再试'
-                : String((e && e.message) || e);
-              const payload = { ok: false, code, error: message };
-              if (sc === 413) return send413(req, res, payload);
-              return json(res, sc, payload);
-            }
-          } else {
-            return json(res, 400, {
-              ok: false,
-              code: 'INVALID_ATTACHMENT',
-              error: `第 ${i + 1} 个附件必须提供已暂存 id 或内联 base64/dataUrl`,
-            });
-          }
-        }
-
-        let appendedUserFrame = null;
-        if (text || images.length || stagedRefs.length > 0) {
+        if (text || images.length) {
           const framePayload = { text };
           if (images.length) framePayload.images = images;
-          if (stagedRefs.length) framePayload.attachments = stagedRefs;
           if (continueTurn) framePayload.continueTurn = true;
-          appendedUserFrame = store.append(sessionId, FRAME.USER, framePayload);
+          store.append(sessionId, FRAME.USER, framePayload);
         } else if (continueTurn) {
-          appendedUserFrame = store.append(sessionId, FRAME.USER, {
+          store.append(sessionId, FRAME.USER, {
             text: '请继续执行上一步未完成的任务，沿当前进度无缝推进。',
             continueTurn: true,
           });
         }
-        if (stagedRefs.length && appendedUserFrame && Number.isFinite(Number(appendedUserFrame.seq))) {
-          for (const ref of stagedRefs) {
-            try { attachmentStore.bindToFrame(ref.id, { sessionId, seq: appendedUserFrame.seq }); } catch { /* ignore */ }
-          }
-        }
 
-        const reqProfile = body && typeof body.profile === 'string' && body.profile.trim()
-          ? body.profile.trim().toLowerCase()
-          : undefined;
-        const isCompanionProfile = reqProfile === 'companion';
-        const reqToolPolicy = body && typeof body.toolPolicy === 'string' && body.toolPolicy.trim()
-          ? body.toolPolicy.trim().toLowerCase()
-          : undefined;
-        const reqCompanionOptions = body && body.companionOptions && typeof body.companionOptions === 'object' && !Array.isArray(body.companionOptions)
-          ? body.companionOptions
-          : undefined;
+        // ★ Harness 自动起标题：首条有效消息立刻同步落盘启发式可读标题（零阻塞），
+        //   同时可选在后台非阻塞调用轻量 LLM 精炼 6-16 字精准标题，静默更新、失败不影响主流程。
+        let immediateAutoTitle = null;
+        let shouldRefineWithLlm = false;
+        if (text && !continueTurn && typeof store.getSessionMeta === 'function' && typeof store.updateSessionMeta === 'function') {
+          try {
+            const curMeta = store.getSessionMeta(sessionId) || {};
+            const existingTitle = curMeta.title || (s.header && s.header.title) || '';
+            if (!curMeta.titleLocked && isPlaceholderTitle(existingTitle, sessionId)) {
+              const hTitle = deriveHeuristicTitle(text, { sessionId });
+              if (hTitle) {
+                store.updateSessionMeta(sessionId, {
+                  title: hTitle,
+                  autoTitled: true,
+                  llmTitled: false,
+                  titleLocked: false,
+                });
+                invalidateSessionListCache();
+                immediateAutoTitle = hTitle;
+                shouldRefineWithLlm = !curMeta.llmTitled;
+              }
+            }
+          } catch { /* 自动起标题失败绝不阻断对话 */ }
+        }
 
         const effectiveMaxSteps = hasMaxSteps
           ? parsedMaxSteps
-          : (isCompanionProfile
-            ? (reqToolPolicy === 'delegate-only' ? 1 : (reqToolPolicy === 'memory-readonly' ? 2 : 1))
-            : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120));
+          : ((config && config.harness && config.harness.maxSteps !== undefined) ? Number(config.harness.maxSteps) : 120);
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
@@ -4332,7 +4606,54 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           if (res.writableEnded || res.destroyed) return;
           try { res.write('data: ' + JSON.stringify(obj) + '\n\n'); } catch { /* 客户端断了 */ }
         };
-        send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn, ...(reqProfile ? { profile: reqProfile } : {}) });
+        send({ kind: 'start', sessionId, maxSteps: effectiveMaxSteps, continueTurn });
+        if (immediateAutoTitle) {
+          send({ kind: 'session_title', sessionId, title: immediateAutoTitle, autoTitled: true });
+        }
+        if (shouldRefineWithLlm) {
+          scheduleLlmTitleRefinement({
+            sessionId,
+            userText: text,
+            llm,
+            timeoutMs: 8000,
+            onTitle: (refinedTitle) => {
+              try {
+                const latest = store.getSessionMeta(sessionId) || {};
+                if (latest.titleLocked) return;
+                store.updateSessionMeta(sessionId, {
+                  title: refinedTitle,
+                  autoTitled: true,
+                  llmTitled: true,
+                  titleLocked: false,
+                });
+                invalidateSessionListCache();
+                send({ kind: 'session_title', sessionId, title: refinedTitle, autoTitled: true, llmRefined: true });
+              } catch { /* 静默 */ }
+            },
+          }).catch(() => {});
+        }
+
+        // ★ v2.2：回合期间订阅 bus 的 artifact:event，实时推送关联 Artifact 注册/更新/审阅事件至 SSE 流
+        let offArtifactBus = null;
+        if (bus && typeof bus.on === 'function') {
+          try {
+            offArtifactBus = bus.on('artifact:event', (rawEv) => {
+              const ev = (rawEv && rawEv.payload && typeof rawEv.payload === 'object') ? rawEv.payload : rawEv;
+              if (!ev || !ev.artifact) return;
+              const evSid = ev.sessionId || ev.artifact.producerSession || null;
+              if (evSid && evSid !== sessionId) return;
+              send({
+                kind: 'artifact_event',
+                type: 'artifact_event',
+                sessionId,
+                action: String(ev.action || 'registered'),
+                artifact: ev.artifact,
+                ...(ev.decision ? { decision: ev.decision } : {}),
+                ...(ev.reviewStatus ? { reviewStatus: ev.reviewStatus } : {}),
+              });
+            });
+          } catch { offArtifactBus = null; }
+        }
 
         const reqProvider = body && typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined;
         const reqModel = body && typeof body.model === 'string' && body.model.trim() ? body.model.trim() : undefined;
@@ -4340,105 +4661,56 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           ? normalizeReasoningEffort(body.reasoningEffort)
           : undefined;
 
-        let onDelegateToBackend = undefined;
-        if (isCompanionProfile) {
-          const workerForTurn = await resolveServerDelegationWorker();
-          if (workerForTurn && typeof workerForTurn.enqueue === 'function') {
-            onDelegateToBackend = (payload = {}) => workerForTurn.enqueue({
-              foregroundSid: sessionId,
-              ...(payload && typeof payload === 'object' ? payload : {}),
-            });
-          } else {
-            onDelegateToBackend = async (payload = {}) => {
-              const lazyWorker = await resolveServerDelegationWorker();
-              if (!lazyWorker || typeof lazyWorker.enqueue !== 'function') {
-                return { ok: false, code: 'DELEGATION_WORKER_UNAVAILABLE', error: '后台委派工作器尚未就绪' };
-              }
-              return lazyWorker.enqueue({
-                foregroundSid: sessionId,
-                ...(payload && typeof payload === 'object' ? payload : {}),
-              });
-            };
-          }
-        }
-
-        const companionDelegateMaxSteps = !hasMaxSteps && isCompanionProfile && reqToolPolicy === 'delegate-only'
-          ? 1
-          : undefined;
-
-        const nestedTurnOpts = {
-          ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
-          ...(turnImages.length ? { latestImages: turnImages } : {}),
-        };
-        const hasNestedTurnOpts = Object.keys(nestedTurnOpts).length > 0;
-
-        const sharedExtraTurnOpts = {
-          ...(reqProfile ? { profile: reqProfile } : {}),
-          ...(parsedMaxOutputTokens !== undefined ? { maxOutputTokens: parsedMaxOutputTokens } : {}),
-          ...(reqToolPolicy ? { toolPolicy: reqToolPolicy } : {}),
-          ...(reqCompanionOptions ? { companionOptions: reqCompanionOptions } : {}),
-          ...(isCompanionProfile ? { persistModelConfig: false } : {}),
-          ...(onDelegateToBackend ? { onDelegateToBackend } : {}),
-          ...(stagedRefs.length ? { attachments: stagedRefs } : {}),
-        };
-
-        const reqPermissionMode = body && body.permissionMode !== undefined && body.permissionMode !== null && String(body.permissionMode).trim() !== ''
-          ? normalizePermissionMode(body.permissionMode)
-          : undefined;
-        const turnUserText = text || (continueTurn ? '请继续执行上一步未完成的任务，沿当前进度无缝推进。' : '');
-
         let turnOutcome = null;
-        if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
-          // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
-          const onResClose = () => {
-            if (!res.writableEnded) {
-              try { harnessRuntime.abort(sessionId, 'client_disconnected', { cascade: false }); } catch { /* ignore */ }
+        try {
+          if (harnessRuntime && typeof harnessRuntime.runTurn === 'function') {
+            // ★ 仅在响应尚未结束且客户端真断连时中止（切勿监听 req.on('close')，Node HTTP 读完请求体即会触发 req close）
+            const onResClose = () => {
+              if (!res.writableEnded) {
+                try { harnessRuntime.abort(sessionId, 'client_disconnected', { cascade: false }); } catch { /* ignore */ }
+              }
+            };
+            res.on('close', onResClose);
+            try {
+              turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
+                ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+                ...(reqProvider ? { provider: reqProvider } : {}),
+                ...(reqModel ? { model: reqModel } : {}),
+                ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+                ...(turnImages.length ? { turnOpts: { latestImages: turnImages } } : {}),
+                onEvent: (e) => send(e),
+              });
+            } catch (e) {
+              send({ kind: 'error', message: String((e && e.message) || e) });
+            } finally {
+              try { res.off('close', onResClose); } catch { /* ignore */ }
             }
-          };
-          res.on('close', onResClose);
-          try {
-            turnOutcome = await harnessRuntime.runTurn(sessionId, null, {
-              ...sharedExtraTurnOpts,
-              ...(hasMaxSteps
-                ? { maxSteps: parsedMaxSteps }
-                : (companionDelegateMaxSteps !== undefined ? { maxSteps: companionDelegateMaxSteps } : {})),
-              ...(reqProvider ? { provider: reqProvider } : {}),
-              ...(reqModel ? { model: reqModel } : {}),
-              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
-              ...(reqPermissionMode ? { permissionMode: reqPermissionMode } : {}),
-              ...(turnUserText ? { userText: turnUserText } : {}),
-              ...(hasNestedTurnOpts ? { turnOpts: nestedTurnOpts } : {}),
-              onEvent: (e) => send(e),
-            });
-          } catch (e) {
-            send({ kind: 'error', message: String((e && e.message) || e) });
-          } finally {
-            try { res.off('close', onResClose); } catch { /* ignore */ }
+          } else {
+            const fallbackAc = new AbortController();
+            const onResClose = () => {
+              if (!res.writableEnded) {
+                try { fallbackAc.abort('client_disconnected'); } catch { /* ignore */ }
+              }
+            };
+            res.on('close', onResClose);
+            try {
+              turnOutcome = await loop.turn(sessionId, (e) => send(e), {
+                ...(hasMaxSteps ? { maxSteps: parsedMaxSteps } : {}),
+                ...(reqProvider ? { provider: reqProvider } : {}),
+                ...(reqModel ? { model: reqModel } : {}),
+                ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
+                ...(turnImages.length ? { latestImages: turnImages } : {}),
+                signal: fallbackAc.signal,
+              });
+            } catch (e) {
+              send({ kind: 'error', message: String((e && e.message) || e) });
+            } finally {
+              try { res.off('close', onResClose); } catch { /* ignore */ }
+            }
           }
-        } else {
-          const fallbackAc = new AbortController();
-          const onResClose = () => {
-            if (!res.writableEnded) {
-              try { fallbackAc.abort('client_disconnected'); } catch { /* ignore */ }
-            }
-          };
-          res.on('close', onResClose);
-          try {
-            turnOutcome = await loop.turn(sessionId, (e) => send(e), {
-              ...sharedExtraTurnOpts,
-              ...(hasMaxSteps
-                ? { maxSteps: parsedMaxSteps }
-                : (companionDelegateMaxSteps !== undefined ? { maxSteps: companionDelegateMaxSteps } : {})),
-              ...(reqProvider ? { provider: reqProvider } : {}),
-              ...(reqModel ? { model: reqModel } : {}),
-              ...(reqReasoningEffort ? { reasoningEffort: reqReasoningEffort } : {}),
-              ...(turnImages.length ? { latestImages: turnImages } : {}),
-              signal: fallbackAc.signal,
-            });
-          } catch (e) {
-            send({ kind: 'error', message: String((e && e.message) || e) });
-          } finally {
-            try { res.off('close', onResClose); } catch { /* ignore */ }
+        } finally {
+          if (typeof offArtifactBus === 'function') {
+            try { offArtifactBus(); } catch { /* ignore */ }
           }
         }
 
@@ -4477,10 +4749,15 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         return res.end();
       }
 
+      // —— 插件动态路由内层兜底（独立 createServer 实例同样支持 /api/p/* 路由） ——
+      if (pluginHost && typeof pluginHost.dispatchRoute === 'function') {
+        if (await pluginHost.dispatchRoute(req, res, p)) return;
+      }
+
       return json(res, 404, { error: '没有这个路由: ' + p });
     } catch (e) {
       const code = (e && Number.isInteger(e.statusCode) && e.statusCode >= 400 && e.statusCode < 600) ? e.statusCode : 500;
-      if (!res.headersSent) json(res, code, { ok: false, error: String((e && e.message) || e), ...(e && e.code ? { code: e.code } : {}) });
+      if (!res.headersSent) json(res, code, { ok: false, error: String((e && e.message) || e) });
       else try { res.end(); } catch { /* ignore */ }
     }
   });
@@ -4624,8 +4901,11 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
     });
   }
 
-  server.attachmentStore = attachmentStore;
-  server.grantedReadPaths = grantedReadPaths;
+  server.on('close', () => {
+    try { disposeTeamSse(); } catch {}
+    if (ownedTeamHub) { try { ownedTeamHub.dispose()?.catch?.(() => {}); } catch {} }
+    if (ownedCognitiveHub) { try { ownedCognitiveHub.dispose(); } catch {} }
+  });
 
   if (!config?.quiet && llm && typeof llm.probeUpstreamContextWindow === 'function' && llm.ready()) {
     const tProbe = setTimeout(() => { llm.probeUpstreamContextWindow({ timeoutMs: 4000 }).catch(() => null); }, 800);

@@ -434,6 +434,15 @@ pub struct PluginsViewResponse {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PluginRouteItem {
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PluginItem {
     #[serde(default)]
     pub id: String,
@@ -463,6 +472,12 @@ pub struct PluginItem {
     pub counts: PluginCounts,
     #[serde(default)]
     pub ui: Option<PluginUiMeta>,
+    #[serde(default)]
+    pub routes: Vec<PluginRouteItem>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub mcp_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1488,6 +1503,120 @@ pub struct HmmActionResponse {
 
 // ── 11. v1.6.0 真 SSE 流式对话 / 会话管理 / Harness Steer & Abort / Prompt ───
 
+/// v3.2.0 按需增强版 PTC（Programmatic Tool Calling）单条阶段检查点。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtcCheckpointItem {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub data_summary: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+/// v3.2.0 Harness 原生运行预设中的按需 PTC 配置段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetPtc {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub max_tool_calls: u32,
+    #[serde(default)]
+    pub allow_write: bool,
+}
+
+/// v3.2.0 Harness 原生运行预设中的工具策略段。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetToolPolicy {
+    #[serde(default)]
+    pub allow: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub readonly: Option<bool>,
+}
+
+/// v3.2.0 单个 Harness 运行预设条目（内置 5 套 + 自定义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ptc: HarnessPresetPtc,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tool_policy: HarnessPresetToolPolicy,
+}
+
+impl HarnessPresetItem {
+    /// 结合顶层 `readonly` 与 `toolPolicy.readonly` 判断该预设是否为只读安全模式。
+    pub fn is_readonly(&self) -> bool {
+        self.readonly || self.tool_policy.readonly.unwrap_or(false)
+    }
+}
+
+/// `GET /api/harness/presets` 响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessPresetsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub presets: Vec<HarnessPresetItem>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `GET/POST /api/harness/session/preset` 响应体。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPresetResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub preset_id: String,
+    #[serde(default)]
+    pub ptc_enabled: bool,
+    #[serde(default)]
+    pub ptc_override: Option<bool>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub preset: Option<HarnessPresetItem>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl SessionPresetResponse {
+    /// 返回有效只读标志（综合顶层 `readonly` 与内嵌 `preset` 字段）。
+    pub fn effective_readonly(&self) -> bool {
+        self.readonly || self.preset.as_ref().is_some_and(HarnessPresetItem::is_readonly)
+    }
+}
+
 /// `/api/turn` 真 SSE 流式事件（严格对齐 `src/web/server.mjs` 与 `src/agent/loop.mjs`）。
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
@@ -1523,6 +1652,42 @@ pub enum TurnStreamEvent {
         ok: bool,
         content: String,
         parallel: bool,
+        duration_ms: Option<u64>,
+        truncated: bool,
+        full_length: Option<usize>,
+        output_ref: Option<String>,
+    },
+    /// v2.2 上下文压缩/换气整理完成事件
+    ContextCompacted {
+        session_id: Option<String>,
+        before_chars: Option<usize>,
+        after_chars: Option<usize>,
+        saved_chars: Option<usize>,
+        reason: Option<String>,
+        summary: Option<String>,
+    },
+    /// v2.2 任务焦点更新事件（供 Antigravity 任务进度条 / 焦点条展示）
+    FocusUpdate {
+        session_id: Option<String>,
+        focus: String,
+        stage: Option<String>,
+        detail: Option<String>,
+    },
+    /// v2.2 计划步骤清单更新事件
+    StepsUpdate {
+        session_id: Option<String>,
+        steps: Vec<PlanStepItem>,
+        current_step: Option<usize>,
+    },
+    /// v2.2 产物事件（创建/更新/待审/批准）
+    ArtifactEvent {
+        session_id: Option<String>,
+        artifact_id: String,
+        action: String,
+        kind: Option<String>,
+        title: Option<String>,
+        status: Option<String>,
+        rel_path: Option<String>,
     },
     SteerApplied {
         count: usize,
@@ -1564,36 +1729,21 @@ pub enum TurnStreamEvent {
         stage: Option<String>,
         reason: String,
     },
+    /// v3.0.2 Harness 自动起标题实时推送事件
+    SessionTitle {
+        session_id: Option<String>,
+        title: String,
+        auto_titled: bool,
+    },
+    /// v3.2.0 按需增强版 PTC 脚本检查点实时进度事件（kind/type == "ptc_checkpoint"）
+    PtcCheckpoint {
+        session_id: Option<String>,
+        turn_id: Option<String>,
+        description: String,
+        checkpoint: PtcCheckpointItem,
+    },
     /// v2.0.0 每步 Prompt Prefix Cache 稳定性 + 服务端缓存命中率 + 六槽位分布遥测事件
     CacheTelemetry(CacheTelemetrySnapshot),
-    /// 独立常驻桌宠流式动作反应事件（首字 [act:xxx] 拦截或兜底动作）
-    CompanionAction {
-        action: String,
-        shy: bool,
-        source: String,
-    },
-    /// Phase 1：路线 A 前台轻伴随模型通过 `delegate_to_backend` 开启/排队后台任务事件
-    DelegatedTaskOpened {
-        session_id: String,
-        task_id: String,
-        worker_sid: String,
-        emotion: String,
-        reply_to_user: String,
-        queue_status: String,
-    },
-    /// 统一权限审批请求事件（原生工具或外部 TurnBackend 经 QuestionStore 发起）
-    ApprovalRequest {
-        question_id: String,
-        question: String,
-        detail: String,
-        options: Vec<String>,
-    },
-    /// 统一权限审批处理完成事件
-    ApprovalResolved {
-        question_id: String,
-        decision: String,
-        answer: String,
-    },
     Error {
         message: String,
     },
@@ -1610,6 +1760,21 @@ pub enum TurnStreamEvent {
 
 #[allow(dead_code)]
 impl TurnStreamEvent {
+    /// 返回事件自带的 `session_id`（若后端在该事件体中携带了会话 ID）。
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Start { session_id, .. } if !session_id.is_empty() => Some(session_id.as_str()),
+            Self::ContextCompacted { session_id, .. }
+            | Self::FocusUpdate { session_id, .. }
+            | Self::StepsUpdate { session_id, .. }
+            | Self::ArtifactEvent { session_id, .. }
+            | Self::SessionTitle { session_id, .. }
+            | Self::PtcCheckpoint { session_id, .. }
+            | Self::End { session_id, .. } => session_id.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+
     /// 将单条 SSE `data: {...}` JSON 对象解析为强类型 `TurnStreamEvent`。
     /// 宽容兼容 `kind` 与 `type` 两种判别键（如 `echo_proactive_push` 使用 `type`）。
     pub fn parse_sse_json(v: &Value) -> Option<Self> {
@@ -1638,6 +1803,30 @@ impl TurnStreamEvent {
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
             }),
+            "session_title" => {
+                let title = obj
+                    .get("title")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                Some(Self::SessionTitle {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    title,
+                    auto_titled: obj
+                        .get("autoTitled")
+                        .or_else(|| obj.get("auto_titled"))
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(true),
+                })
+            }
             "step" => Some(Self::Step {
                 step: obj.get("step").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
                 max_steps: obj
@@ -1721,7 +1910,151 @@ impl TurnStreamEvent {
                     .get("parallel")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
+                duration_ms: obj
+                    .get("durationMs")
+                    .or_else(|| obj.get("duration_ms"))
+                    .and_then(|x| x.as_u64()),
+                truncated: obj
+                    .get("truncated")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                full_length: obj
+                    .get("fullLength")
+                    .or_else(|| obj.get("full_length"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                output_ref: obj
+                    .get("outputRef")
+                    .or_else(|| obj.get("output_ref"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from),
             }),
+            "context_compacted" | "context-compacted" => Some(Self::ContextCompacted {
+                session_id: obj
+                    .get("sessionId")
+                    .or_else(|| obj.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                before_chars: obj
+                    .get("beforeChars")
+                    .or_else(|| obj.get("before_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                after_chars: obj
+                    .get("afterChars")
+                    .or_else(|| obj.get("after_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                saved_chars: obj
+                    .get("savedChars")
+                    .or_else(|| obj.get("saved_chars"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize),
+                reason: obj
+                    .get("reason")
+                    .or_else(|| obj.get("trigger"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                summary: obj
+                    .get("summary")
+                    .or_else(|| obj.get("note"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+            }),
+            "focus_update" | "focus-update" => Some(Self::FocusUpdate {
+                session_id: obj
+                    .get("sessionId")
+                    .or_else(|| obj.get("session_id"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                focus: obj
+                    .get("focus")
+                    .or_else(|| obj.get("title"))
+                    .or_else(|| obj.get("label"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                stage: obj
+                    .get("stage")
+                    .or_else(|| obj.get("phase"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+                detail: obj
+                    .get("detail")
+                    .or_else(|| obj.get("summary"))
+                    .and_then(|x| x.as_str())
+                    .map(String::from),
+            }),
+            "steps_update" | "steps-update" => {
+                let steps: Vec<PlanStepItem> = obj
+                    .get("steps")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| serde_json::from_value::<PlanStepItem>(item.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let current_step = obj
+                    .get("currentStep")
+                    .or_else(|| obj.get("current_step"))
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as usize);
+                Some(Self::StepsUpdate {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    steps,
+                    current_step,
+                })
+            }
+            "artifact_event" | "artifact-event" | "artifact_created" | "artifact_updated" | "artifact" => {
+                let src = obj
+                    .get("artifact")
+                    .and_then(|x| x.as_object())
+                    .unwrap_or(obj);
+                let artifact_id = src
+                    .get("artifactId")
+                    .or_else(|| src.get("artifact_id"))
+                    .or_else(|| src.get("id"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let action = obj
+                    .get("action")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(tag)
+                    .to_string();
+                Some(Self::ArtifactEvent {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    artifact_id,
+                    action,
+                    kind: src
+                        .get("kind")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    title: src
+                        .get("title")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    status: src
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    rel_path: src
+                        .get("relPath")
+                        .or_else(|| src.get("rel_path"))
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                })
+            }
             "steer_applied" => {
                 let texts: Vec<String> = obj
                     .get("texts")
@@ -1850,54 +2183,6 @@ impl TurnStreamEvent {
                         .map(|n| n as usize),
                 })
             }
-            "approval_request" => {
-                let options = obj
-                    .get("options")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(Self::ApprovalRequest {
-                    question_id: obj
-                        .get("questionId")
-                        .or_else(|| obj.get("question_id"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    question: obj
-                        .get("question")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    detail: obj
-                        .get("detail")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    options,
-                })
-            }
-            "approval_resolved" => Some(Self::ApprovalResolved {
-                question_id: obj
-                    .get("questionId")
-                    .or_else(|| obj.get("question_id"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                decision: obj
-                    .get("decision")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                answer: obj
-                    .get("answer")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            }),
             "loop_guard" | "loop_repeat_warn" => {
                 let tools: Vec<String> = obj
                     .get("tools")
@@ -1925,59 +2210,75 @@ impl TurnStreamEvent {
                     is_break: tag == "loop_guard",
                 })
             }
+            "ptc_checkpoint" | "ptc-checkpoint" => {
+                let cp_obj = obj
+                    .get("checkpoint")
+                    .and_then(|x| x.as_object())
+                    .unwrap_or(obj);
+                let index = cp_obj
+                    .get("index")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0) as usize;
+                let label = cp_obj
+                    .get("label")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("阶段检查点")
+                    .to_string();
+                let data_summary = cp_obj
+                    .get("data")
+                    .map(|d| {
+                        let raw = match d {
+                            Value::Null => String::new(),
+                            Value::String(s) => s.trim().to_string(),
+                            other => other.to_string(),
+                        };
+                        let mut out: String = raw.chars().take(160).collect();
+                        if raw.chars().count() > 160 {
+                            out.push_str("...");
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                let truncated = cp_obj
+                    .get("truncated")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let at = cp_obj.get("at").and_then(|x| {
+                    x.as_str()
+                        .map(str::to_string)
+                        .or_else(|| x.as_u64().map(|ms| ms.to_string()))
+                });
+                Some(Self::PtcCheckpoint {
+                    session_id: obj
+                        .get("sessionId")
+                        .or_else(|| obj.get("session_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    turn_id: obj
+                        .get("turnId")
+                        .or_else(|| obj.get("turn_id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string),
+                    description: obj
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_string(),
+                    checkpoint: PtcCheckpointItem {
+                        index,
+                        label,
+                        data_summary,
+                        truncated,
+                        at,
+                    },
+                })
+            }
             "cache_telemetry" => Some(Self::CacheTelemetry(
                 CacheTelemetrySnapshot::from_json_value(v),
             )),
-            "companion_action" => Some(Self::CompanionAction {
-                action: obj
-                    .get("action")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("idle")
-                    .to_string(),
-                shy: obj.get("shy").and_then(|x| x.as_bool()).unwrap_or(false),
-                source: obj
-                    .get("source")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("tag")
-                    .to_string(),
-            }),
-            "delegated_task_opened" => Some(Self::DelegatedTaskOpened {
-                session_id: obj
-                    .get("sessionId")
-                    .or_else(|| obj.get("session_id"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                task_id: obj
-                    .get("taskId")
-                    .or_else(|| obj.get("task_id"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                worker_sid: obj
-                    .get("workerSid")
-                    .or_else(|| obj.get("worker_sid"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                emotion: obj
-                    .get("emotion")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("neutral")
-                    .to_string(),
-                reply_to_user: obj
-                    .get("replyToUser")
-                    .or_else(|| obj.get("reply_to_user"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-                queue_status: obj
-                    .get("queueStatus")
-                    .or_else(|| obj.get("queue_status"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("running")
-                    .to_string(),
-            }),
             "aborted" => Some(Self::Aborted {
                 step: obj.get("step").and_then(|x| x.as_u64()).map(|n| n as u32),
                 stage: obj.get("stage").and_then(|x| x.as_str()).map(String::from),
@@ -2083,8 +2384,6 @@ pub struct SessionMeta {
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
-    pub role: Option<String>,
-    #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub persona: Option<Value>,
@@ -2096,6 +2395,128 @@ pub struct SessionMeta {
     pub bytes: Option<u64>,
     #[serde(default)]
     pub frames: Option<u64>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub is_native: Option<bool>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub auto_titled: bool,
+    #[serde(default)]
+    pub title_locked: bool,
+    #[serde(default)]
+    pub updated_at: Option<f64>,
+    #[serde(default)]
+    pub message_count: Option<u64>,
+}
+
+#[allow(dead_code)]
+impl SessionMeta {
+    /// 识别会话是否为 AgentSoul 原生会话（优先读后端 `isNative`，缺失时按统一前缀规则向后兼容旧 Core）。
+    pub fn resolved_is_native(&self) -> bool {
+        if let Some(native) = self.is_native {
+            return native;
+        }
+        if let Some(src) = self.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let low = src.to_ascii_lowercase();
+            if !matches!(
+                low.as_str(),
+                "native" | "soul" | "desktop" | "web" | "v4" | "agentsoul"
+            ) {
+                return false;
+            }
+        }
+        Self::infer_external_source_from_id(&self.id).is_none()
+    }
+
+    pub fn infer_external_source_from_id(id: &str) -> Option<&'static str> {
+        let low = id.trim().to_ascii_lowercase();
+        let has_prefix = |p: &str| {
+            low.strip_prefix(p).is_some_and(|rest| {
+                rest.starts_with('-')
+                    || rest.starts_with('_')
+                    || rest.starts_with(':')
+                    || rest.starts_with('.')
+            })
+        };
+        if has_prefix("agy") || has_prefix("antigravity") {
+            Some("agy")
+        } else if has_prefix("ab") || has_prefix("aurabot") || has_prefix("qq") {
+            Some("aurabot")
+        } else if has_prefix("dsh") {
+            Some("dsh")
+        } else if has_prefix("wb") || has_prefix("workbuddy") {
+            Some("wb")
+        } else if has_prefix("claude") || has_prefix("cc") {
+            Some("claude")
+        } else if has_prefix("codex") {
+            Some("codex")
+        } else if has_prefix("cursor") {
+            Some("cursor")
+        } else if has_prefix("gemini") {
+            Some("gemini")
+        } else if has_prefix("windsurf") {
+            Some("windsurf")
+        } else if has_prefix("cline") {
+            Some("cline")
+        } else if has_prefix("opencode") {
+            Some("opencode")
+        } else if has_prefix("ext")
+            || has_prefix("external")
+            || has_prefix("mirror")
+            || has_prefix("sync")
+        {
+            Some("external")
+        } else {
+            None
+        }
+    }
+
+    /// 外部平台紧凑展示标签（原生会话返回 `None`）。
+    pub fn resolved_source_tag(&self) -> Option<&'static str> {
+        if self.resolved_is_native() {
+            return None;
+        }
+        let key = self
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("native"))
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| Self::infer_external_source_from_id(&self.id).map(str::to_string))
+            .unwrap_or_else(|| "external".to_string());
+        Some(match key.as_str() {
+            "agy" | "antigravity" => "AGY",
+            "aurabot" | "ab" | "qq" => "AuraBot",
+            "dsh" => "DSH",
+            "wb" | "workbuddy" => "WB",
+            "claude" | "cc" => "Claude",
+            "codex" => "Codex",
+            "cursor" => "Cursor",
+            "gemini" => "Gemini",
+            "windsurf" => "Windsurf",
+            "cline" => "Cline",
+            "opencode" => "OpenCode",
+            _ => "外部",
+        })
+    }
+
+    /// 统一活跃时间戳（毫秒）。
+    pub fn activity_ts_ms(&self) -> Option<f64> {
+        if let Some(u) = self.updated_at.filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(u);
+        }
+        if let Some(m) = self.mtime.filter(|v| v.is_finite() && *v > 0.0) {
+            return Some(m);
+        }
+        if let Some(v) = self.created_at.as_ref() {
+            if let Some(n) = v.as_f64().filter(|x| x.is_finite() && *x > 0.0) {
+                return Some(n);
+            }
+        }
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -2106,6 +2527,10 @@ pub struct SessionsListResponse {
     pub ok: Option<bool>,
     #[serde(default)]
     pub sessions: Vec<SessionMeta>,
+    #[serde(default)]
+    pub native_count: Option<usize>,
+    #[serde(default)]
+    pub external_count: Option<usize>,
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -2124,6 +2549,14 @@ pub struct SessionHeader {
     pub v: Option<u32>,
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub auto_titled: Option<bool>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -2171,14 +2604,23 @@ pub struct SessionFrame {
     /// 该帧附带的用户图片（base64 内嵌视图）
     #[serde(default)]
     pub images: Vec<ImageView>,
-    #[serde(default, alias = "event_type")]
-    pub event_type: Option<String>,
-    #[serde(default, alias = "projected_note")]
-    pub projected_note: Option<String>,
     #[serde(default)]
     pub steer: Option<bool>,
     #[serde(default)]
     pub continue_turn: Option<bool>,
+    /// v2.2 历史 tool_result 帧的真实执行成败标志（避免前端硬编码 Some(true)）
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default, alias = "is_error", alias = "isError")]
+    pub is_error: Option<bool>,
+    #[serde(default, alias = "duration_ms", alias = "durationMs")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub truncated: Option<bool>,
+    #[serde(default, alias = "full_length", alias = "fullLength")]
+    pub full_length: Option<usize>,
+    #[serde(default, alias = "output_ref", alias = "outputRef")]
+    pub output_ref: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -2496,9 +2938,9 @@ pub struct WakerItem {
     pub title: String,
     #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub tier: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub stage: Option<String>,
     #[serde(default)]
     pub decision: Option<String>,
@@ -2621,6 +3063,142 @@ pub struct AurabotStatusResponse {
     pub chats: Option<Value>,
 }
 
+/// 兼容 `/aurabot/api/state` 与 `/aurabot/api/save` 的 `sessions` 字段：
+/// 真实后端 `hub.sessions()` 返回按 `chatId` 索引的对象 `{ "private:10001": { ... } }`，
+/// 同时向后兼容数组 `[ { ... } ]` 与 `null`。
+#[allow(dead_code)]
+fn de_aurabot_sessions<'de, D>(d: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => Ok(arr),
+        Some(Value::Object(map)) => {
+            let mut items: Vec<(u64, String, Value)> = Vec::with_capacity(map.len());
+            for (chat_id, val) in map {
+                let normalized = match val {
+                    Value::Object(mut obj) => {
+                        let has_chat_id = obj
+                            .get("chatId")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if !has_chat_id {
+                            obj.insert("chatId".to_string(), Value::String(chat_id.clone()));
+                        }
+                        Value::Object(obj)
+                    }
+                    other => serde_json::json!({
+                        "chatId": chat_id,
+                        "value": other,
+                    }),
+                };
+                let ts = normalized
+                    .get("updatedAt")
+                    .or_else(|| normalized.get("createdAt"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                items.push((ts, chat_id, normalized));
+            }
+            items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            Ok(items.into_iter().map(|(_, _, v)| v).collect())
+        }
+        Some(other) => {
+            let kind = match other {
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                _ => "unexpected value",
+            };
+            Err(serde::de::Error::custom(format!(
+                "invalid type: {kind}, expected a map, sequence, or null"
+            )))
+        }
+    }
+}
+
+/// 内置 Aurabot Native 控制面板完整运行态（`GET /aurabot/api/state` / `POST /aurabot/api/save`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotPanelStateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version: String,
+    #[serde(default)]
+    pub api_version: Option<Value>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub onebot: Value,
+    #[serde(default)]
+    pub snowluma: Value,
+    #[serde(default)]
+    pub stats: Value,
+    #[serde(default)]
+    pub mood: Value,
+    #[serde(default)]
+    pub stickers: Value,
+    #[serde(default)]
+    pub diary: Value,
+    #[serde(default)]
+    pub qzone_social: Option<Value>,
+    #[serde(default)]
+    pub speak_up: Value,
+    #[serde(default)]
+    pub voice: Value,
+    #[serde(default, deserialize_with = "de_aurabot_sessions")]
+    pub sessions: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub personas: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub modules: Vec<Value>,
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
+    #[serde(default)]
+    pub bridge: Value,
+}
+
+/// 内置 Aurabot Native 日志列表（`GET /aurabot/api/logs`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotLogsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub entries: Vec<Value>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// 内置 Aurabot Native 通用动作回执（人格切换 / 模块重载 / SnowLuma 启停 / 自测发送）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AurabotActionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub current: Option<String>,
+    #[serde(default)]
+    pub list: Option<Vec<Value>>,
+}
+
 // ── 13. v1.6.0 配置 / LLM 供应商与模型 / 首启向导 / 手机配对 ──────────────
 
 #[allow(dead_code)]
@@ -2637,6 +3215,10 @@ pub struct ConfigField {
     pub note: String,
     #[serde(default)]
     pub restart: bool,
+    #[serde(default)]
+    pub hot_reload: Option<bool>,
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub restart_why: Option<String>,
     #[serde(default)]
@@ -2839,6 +3421,97 @@ pub struct ConfigSaveResponse {
     pub stats: Option<ConfigStats>,
 }
 
+/// 逐模型能力与用户覆写元数据（`GET /api/llm/providers` & `POST /api/llm/probe-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelProfile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub context_window: u64,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+    #[serde(default)]
+    pub has_custom_override: bool,
+}
+
+impl ProviderModelProfile {
+    #[allow(dead_code)]
+    pub fn effective_supports_vision(&self) -> bool {
+        self.supports_vision
+            || self
+                .input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+    }
+}
+
+/// 逐模型精细覆写提交载荷（`POST /api/llm/provider-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverridePayload {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+}
+
+/// 端点草稿/已存探测响应（`POST /api/llm/probe-models`）。
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeModelsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub model_profiles: Vec<ProviderModelProfile>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2861,6 +3534,8 @@ pub struct LlmProviderInfo {
     pub created_at: i64,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_profiles: Vec<ProviderModelProfile>,
     #[serde(default)]
     pub configured: bool,
     #[serde(default)]
@@ -3927,38 +4602,6 @@ pub struct HuanqiInterveneResponse {
     pub error: Option<String>,
 }
 
-/// Phase 3：Live2D Cubism / 2.5D 角色自定义多边形或矩形热区 DTO（对齐后端 `GET /api/avatars`）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AvatarHitAreaDto {
-    #[serde(default, alias = "Id", deserialize_with = "de_null_default")]
-    pub id: String,
-    #[serde(default, alias = "Name", deserialize_with = "de_null_default")]
-    pub name: String,
-    #[serde(default, alias = "zone_kind", deserialize_with = "de_null_default")]
-    pub zone_kind: String,
-    #[serde(default)]
-    pub priority: Option<i32>,
-    #[serde(default, deserialize_with = "de_null_default")]
-    pub polygon: Vec<[f32; 2]>,
-    #[serde(default)]
-    pub rect: Option<[f32; 4]>,
-    #[serde(default, alias = "action_cue")]
-    pub action_cue: Option<String>,
-}
-
-/// Phase 3：双脑模式显式切换时可由角色包覆盖的绑骨仪式感动作 Cue。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AvatarCeremonyCuesDto {
-    #[serde(default, alias = "enter_focus")]
-    pub enter_focus: Option<String>,
-    #[serde(default, alias = "leave_focus")]
-    pub leave_focus: Option<String>,
-}
-
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -3985,15 +4628,7 @@ pub struct AvatarInfo {
     pub palette: Option<Value>,
     #[serde(default)]
     pub created_at: Option<String>,
-    #[serde(default, alias = "hit_areas", deserialize_with = "de_null_default")]
-    pub hit_areas: Vec<AvatarHitAreaDto>,
-    #[serde(default, alias = "ceremony_cues")]
-    pub ceremony_cues: Option<AvatarCeremonyCuesDto>,
 }
-
-/// Phase 3 类型别名：对齐后端 `/api/avatars` 列表条目命名（与 `AvatarInfo` 完全等价）。
-#[allow(dead_code)]
-pub type AvatarItem = AvatarInfo;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -4574,6 +5209,26 @@ pub struct SelectableModelItem {
     pub max_tokens: u64,
     #[serde(default)]
     pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: bool,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub default_reasoning_effort: String,
+    #[serde(default)]
+    pub disable_thinking_compat: bool,
+}
+
+impl SelectableModelItem {
+    /// 当前模型是否支持图片/视觉多模态输入。
+    #[allow(dead_code)]
+    pub fn supports_image_input(&self) -> bool {
+        self.supports_vision
+            || self
+                .input_modalities
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("image"))
+    }
 }
 
 /// 17.2 按供应商归类的模型分组（供 UI 下拉选择器分组展示）。
@@ -4611,8 +5266,6 @@ pub struct SessionModelConfig {
     #[serde(default)]
     pub reasoning_effort: String,
     #[serde(default)]
-    pub permission_mode: String,
-    #[serde(default)]
     pub updated_at: Option<String>,
 }
 
@@ -4624,7 +5277,6 @@ pub struct SelectableModelsResponse {
     pub ok: bool,
     pub active: Option<SessionModelConfig>,
     pub reasoning_levels: Vec<String>,
-    pub default_permission_mode: String,
     pub providers: Vec<SelectableProviderGroup>,
     pub models: Vec<SelectableModelItem>,
     pub error: Option<String>,
@@ -4687,7 +5339,6 @@ impl SelectableModelsResponse {
             } else {
                 "off".to_string()
             },
-            permission_mode: String::new(),
             updated_at: None,
         })
     }
@@ -4715,7 +5366,6 @@ impl SelectableModelsResponse {
                     protocol: hit.protocol.clone(),
                     model: hit.model.clone(),
                     reasoning_effort: "off".to_string(),
-                    permission_mode: String::new(),
                     updated_at: None,
                 });
             }
@@ -4742,12 +5392,6 @@ impl SelectableModelsResponse {
                         .iter()
                         .filter_map(|x| x.as_str().map(String::from))
                         .collect();
-                }
-
-                if let Some(dpm) =
-                    pick_nonempty_str(&map, &["defaultPermissionMode", "default_permission_mode"])
-                {
-                    resp.default_permission_mode = dpm;
                 }
 
                 if let Some(arr) = map.get("models").and_then(|x| x.as_array()) {
@@ -4832,8 +5476,6 @@ pub struct SetSessionModelRequest {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
 }
 
 /// 17.6 `POST /api/harness/model` 响应（兼容单层与嵌套 `modelConfig.modelConfig` 两种形态）。
@@ -4901,844 +5543,6 @@ impl<'de> Deserialize<'de> for SetSessionModelResponse {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CompanionTurnOptions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub persona_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub length_preset: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_action_tag: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_mood: Option<bool>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionAsrPrefsDto {
-    #[serde(default)]
-    pub engine: String,
-    #[serde(default)]
-    pub language: String,
-    #[serde(default)]
-    pub endpoint: String,
-    #[serde(default)]
-    pub model: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionAsrCapabilitiesDto {
-    #[serde(default)]
-    pub windows_sapi: bool,
-    #[serde(default)]
-    pub local_hook_exists: bool,
-    #[serde(default)]
-    pub local_hook_file: String,
-    #[serde(default)]
-    pub openai_configured: bool,
-    #[serde(default)]
-    pub has_api_key: bool,
-    #[serde(default)]
-    pub key_source: String,
-    #[serde(default)]
-    pub effective_engine: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionAsrResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub empty: bool,
-    #[serde(default)]
-    pub engine: String,
-    #[serde(default)]
-    pub elapsed_ms: u64,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionDesktopWatchPrefsDto {
-    #[serde(default = "default_watch_true")]
-    pub enabled: bool,
-    #[serde(default = "default_watch_true")]
-    pub chatter_enabled: bool,
-    #[serde(default = "default_desktop_pace")]
-    pub pace: String,
-    #[serde(default = "default_watch_true")]
-    pub bili_enrich: bool,
-    #[serde(default = "default_watch_true")]
-    pub media_probe: bool,
-    #[serde(default = "default_desktop_host_grace_sec")]
-    pub host_idle_grace_sec: u32,
-    #[serde(default = "default_desktop_min_stable_sec")]
-    pub min_stable_sec: u32,
-}
-
-fn default_desktop_pace() -> String {
-    "normal".to_string()
-}
-fn default_desktop_host_grace_sec() -> u32 {
-    30
-}
-fn default_desktop_min_stable_sec() -> u32 {
-    120
-}
-
-impl Default for CompanionDesktopWatchPrefsDto {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            chatter_enabled: true,
-            pace: default_desktop_pace(),
-            bili_enrich: true,
-            media_probe: true,
-            host_idle_grace_sec: default_desktop_host_grace_sec(),
-            min_stable_sec: default_desktop_min_stable_sec(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionDesktopReportAckDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub host_idle: bool,
-    #[serde(default)]
-    pub stability: String,
-    #[serde(default)]
-    pub scene_key: String,
-    #[serde(default)]
-    pub scene_label: String,
-    #[serde(default)]
-    pub remaining_sec: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionWatchPrefsDto {
-    #[serde(default = "default_watch_true")]
-    pub enabled: bool,
-    #[serde(default = "default_watch_llm_mode")]
-    pub llm_mode: String,
-    #[serde(default = "default_watch_min_turn_sec")]
-    pub min_turn_sec: u32,
-    #[serde(default = "default_watch_deep_think_sec")]
-    pub deep_think_sec: u32,
-    #[serde(default = "default_watch_high_freq_tools")]
-    pub high_freq_tools: u32,
-    #[serde(default = "default_watch_cooldown_sec")]
-    pub cooldown_sec: u32,
-    #[serde(default = "default_watch_true")]
-    pub include_federation: bool,
-    #[serde(default)]
-    pub include_subtask: bool,
-    #[serde(default)]
-    pub desktop: CompanionDesktopWatchPrefsDto,
-}
-
-fn default_watch_true() -> bool {
-    true
-}
-fn default_watch_llm_mode() -> String {
-    "low".to_string()
-}
-fn default_watch_min_turn_sec() -> u32 {
-    10
-}
-fn default_watch_deep_think_sec() -> u32 {
-    15
-}
-fn default_watch_high_freq_tools() -> u32 {
-    5
-}
-fn default_watch_cooldown_sec() -> u32 {
-    60
-}
-
-impl Default for CompanionWatchPrefsDto {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            llm_mode: default_watch_llm_mode(),
-            min_turn_sec: default_watch_min_turn_sec(),
-            deep_think_sec: default_watch_deep_think_sec(),
-            high_freq_tools: default_watch_high_freq_tools(),
-            cooldown_sec: default_watch_cooldown_sec(),
-            include_federation: true,
-            include_subtask: false,
-            desktop: CompanionDesktopWatchPrefsDto::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionWatchSessionDto {
-    #[serde(default)]
-    pub session_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default)]
-    pub phase: String,
-    #[serde(default)]
-    pub phase_label: String,
-    #[serde(default)]
-    pub action: String,
-    #[serde(default)]
-    pub detail: String,
-    #[serde(default)]
-    pub elapsed_sec: u32,
-    #[serde(default)]
-    pub step: u32,
-    #[serde(default)]
-    pub max_steps: u32,
-    #[serde(default)]
-    pub recent_tools: u32,
-    #[serde(default)]
-    pub total_tools: u32,
-    #[serde(default)]
-    pub consecutive_tool_errors: u32,
-    #[serde(default)]
-    pub expires_at: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionWatchReminderSessionDto {
-    #[serde(default)]
-    pub session_id: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub event_type: String,
-    #[serde(default)]
-    pub priority: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionWatchReminderDto {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub ts: u64,
-    #[serde(default)]
-    pub priority: String,
-    #[serde(default)]
-    pub action: String,
-    #[serde(default)]
-    pub shy: bool,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub via: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub badge: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub speak: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub show_open_main: Option<bool>,
-    #[serde(default)]
-    pub focus_session_id: String,
-    #[serde(default)]
-    pub focus_title: String,
-    #[serde(default)]
-    pub sessions: Vec<CompanionWatchReminderSessionDto>,
-    #[serde(default)]
-    pub concurrent_active: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionWatchSnapshotDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub seq: u64,
-    #[serde(default)]
-    pub ts: u64,
-    #[serde(default = "default_watch_true")]
-    pub enabled: bool,
-    #[serde(default = "default_watch_llm_mode")]
-    pub llm_mode: String,
-    #[serde(default)]
-    pub active_count: u32,
-    #[serde(default)]
-    pub other_active_count: u32,
-    #[serde(default)]
-    pub focus: Option<CompanionWatchSessionDto>,
-    #[serde(default)]
-    pub sessions: Vec<CompanionWatchSessionDto>,
-    #[serde(default)]
-    pub recent_reminders: Vec<CompanionWatchReminderDto>,
-}
-
-fn default_companion_brain_mode() -> String {
-    "route_a".to_string()
-}
-
-fn default_bus_emit_cooldown() -> u32 {
-    10
-}
-
-fn default_bus_ask_cooldown() -> u32 {
-    60
-}
-
-fn default_bus_global_ask_cooldown() -> u32 {
-    15
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionBusPrefsDto {
-    #[serde(default = "default_watch_true")]
-    pub enabled: bool,
-    #[serde(default = "default_watch_true")]
-    pub allow_llm: bool,
-    #[serde(default)]
-    pub allow_delegate: bool,
-    #[serde(default = "default_bus_emit_cooldown")]
-    pub emit_cooldown_sec: u32,
-    #[serde(default = "default_bus_ask_cooldown")]
-    pub ask_cooldown_sec: u32,
-    #[serde(default = "default_bus_global_ask_cooldown")]
-    pub global_ask_cooldown_sec: u32,
-    #[serde(default)]
-    pub muted_sources: Vec<String>,
-}
-
-impl Default for CompanionBusPrefsDto {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            allow_llm: true,
-            allow_delegate: false,
-            emit_cooldown_sec: default_bus_emit_cooldown(),
-            ask_cooldown_sec: default_bus_ask_cooldown(),
-            global_ask_cooldown_sec: default_bus_global_ask_cooldown(),
-            muted_sources: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionPrefsDto {
-    #[serde(default)]
-    pub persona_mode: String,
-    #[serde(default)]
-    pub length_preset: String,
-    #[serde(default)]
-    pub tool_policy: String,
-    #[serde(default, alias = "tool_policy_explicit")]
-    pub tool_policy_explicit: bool,
-    #[serde(default)]
-    pub enable_action_tag: bool,
-    #[serde(default)]
-    pub enable_mood: bool,
-    #[serde(default)]
-    pub asr: CompanionAsrPrefsDto,
-    #[serde(default)]
-    pub watch: CompanionWatchPrefsDto,
-    #[serde(default)]
-    pub bus: CompanionBusPrefsDto,
-    #[serde(default = "default_companion_brain_mode", alias = "brain_mode")]
-    pub brain_mode: String,
-    #[serde(
-        default,
-        alias = "bound_session_id",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub bound_session_id: Option<String>,
-}
-
-impl Default for CompanionPrefsDto {
-    fn default() -> Self {
-        Self {
-            persona_mode: String::new(),
-            length_preset: String::new(),
-            tool_policy: String::new(),
-            tool_policy_explicit: false,
-            enable_action_tag: false,
-            enable_mood: false,
-            asr: CompanionAsrPrefsDto::default(),
-            watch: CompanionWatchPrefsDto::default(),
-            bus: CompanionBusPrefsDto::default(),
-            brain_mode: default_companion_brain_mode(),
-            bound_session_id: None,
-        }
-    }
-}
-
-fn deserialize_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v = Option::<Value>::deserialize(deserializer)?;
-    Ok(match v {
-        Some(Value::String(s)) => s,
-        Some(Value::Number(n)) => n.to_string(),
-        _ => String::new(),
-    })
-}
-
-fn deserialize_opt_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let v = Option::<Value>::deserialize(deserializer)?;
-    Ok(match v {
-        Some(Value::String(s)) if !s.is_empty() => Some(s),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    })
-}
-
-/// Phase 1：后台委派单条任务摘要 DTO（对齐 `GET /api/companion/delegation/status` 与 `delegation-worker.mjs`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DelegatedTaskSummaryDto {
-    #[serde(default, deserialize_with = "deserialize_string_or_null")]
-    pub id: String,
-    #[serde(
-        default,
-        alias = "foreground_sid",
-        deserialize_with = "deserialize_string_or_null"
-    )]
-    pub foreground_sid: String,
-    #[serde(
-        default,
-        alias = "worker_sid",
-        deserialize_with = "deserialize_string_or_null"
-    )]
-    pub worker_sid: String,
-    #[serde(default, deserialize_with = "deserialize_string_or_null")]
-    pub status: String,
-    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
-    pub emotion: Option<String>,
-    #[serde(
-        default,
-        alias = "rawUserInput",
-        alias = "raw_user_input",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub preview: Option<String>,
-    #[serde(
-        default,
-        alias = "result_preview",
-        alias = "resultText",
-        alias = "result_text",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub result_preview: Option<String>,
-    #[serde(
-        default,
-        alias = "summary_note",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub summary_note: Option<String>,
-    #[serde(
-        default,
-        alias = "created_at",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub created_at: Option<String>,
-    #[serde(
-        default,
-        alias = "finished_at",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub finished_at: Option<String>,
-    #[serde(
-        default,
-        alias = "closed_at",
-        deserialize_with = "deserialize_opt_string_or_number"
-    )]
-    pub closed_at: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
-    pub error: Option<String>,
-}
-
-impl DelegatedTaskSummaryDto {
-    /// 优先返回非空的 `result_preview`（来自 `resultText`/`resultPreview`），否则回退到 `summary_note`。
-    pub fn effective_result_preview(&self) -> Option<&str> {
-        self.result_preview
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.summary_note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-    }
-}
-
-/// Phase 1：桌宠双脑与后台委派队列全量状态 DTO（对齐 `/api/companion/delegation/status` 与 `/api/companion/state.delegation`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DelegationStatusDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default, alias = "brain_mode")]
-    pub brain_mode: Option<String>,
-    #[serde(default, alias = "bound_session_id")]
-    pub bound_session_id: Option<String>,
-    #[serde(default, alias = "worker_sid")]
-    pub worker_sid: Option<String>,
-    #[serde(default, alias = "modal_expanded")]
-    pub modal_expanded: bool,
-    #[serde(default, alias = "running_task")]
-    pub running_task: Option<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "queued_task")]
-    pub queued_task: Option<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "recent_tasks")]
-    pub recent_tasks: Vec<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "closed_tasks_since_compact")]
-    pub closed_tasks_since_compact: u32,
-    #[serde(default, alias = "queue_limit")]
-    pub queue_limit: u32,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// Phase 1：双脑切换 / 委派中止 / 排队替换控制接口通用响应 DTO（兼容扁平 workerStatus 与 403 `status: "rejected"`）。
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DelegationActionResponseDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default, alias = "brain_mode")]
-    pub brain_mode: Option<String>,
-    #[serde(default, alias = "bound_session_id")]
-    pub bound_session_id: Option<String>,
-    #[serde(default, alias = "modal_expanded")]
-    pub modal_expanded: Option<bool>,
-    #[serde(default)]
-    pub aborted: Option<bool>,
-    #[serde(default)]
-    pub replaced: Option<bool>,
-    #[serde(default)]
-    pub accepted: Option<bool>,
-    #[serde(default, alias = "task_id")]
-    pub task_id: Option<String>,
-    #[serde(default, alias = "worker_sid")]
-    pub worker_sid: Option<String>,
-    #[serde(default, alias = "queue_status")]
-    pub queue_status: Option<String>,
-    #[serde(default, alias = "running_task")]
-    pub running_task: Option<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "queued_task")]
-    pub queued_task: Option<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "recent_tasks")]
-    pub recent_tasks: Vec<DelegatedTaskSummaryDto>,
-    #[serde(default, alias = "closed_tasks_since_compact")]
-    pub closed_tasks_since_compact: Option<u32>,
-    #[serde(default, alias = "queue_limit")]
-    pub queue_limit: Option<u32>,
-    #[serde(default)]
-    pub delegation: Option<DelegationStatusDto>,
-    #[serde(default)]
-    pub status: Option<Value>,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-impl DelegationActionResponseDto {
-    /// 统一提取嵌套或扁平返回的委派状态快照，避免误将 `"status": "rejected"` 字符串当成对象解析失败。
-    pub fn extract_delegation_status(&self) -> Option<DelegationStatusDto> {
-        if let Some(d) = &self.delegation {
-            return Some(d.clone());
-        }
-        if let Some(v) = &self.status {
-            if v.is_object() {
-                if let Ok(parsed) = serde_json::from_value::<DelegationStatusDto>(v.clone()) {
-                    return Some(parsed);
-                }
-            }
-        }
-        if self.running_task.is_some()
-            || self.queued_task.is_some()
-            || !self.recent_tasks.is_empty()
-            || self.queue_limit.is_some()
-        {
-            return Some(DelegationStatusDto {
-                ok: self.ok,
-                brain_mode: self.brain_mode.clone(),
-                bound_session_id: self.bound_session_id.clone(),
-                worker_sid: self.worker_sid.clone(),
-                modal_expanded: self.modal_expanded.unwrap_or(false),
-                running_task: self.running_task.clone(),
-                queued_task: self.queued_task.clone(),
-                recent_tasks: self.recent_tasks.clone(),
-                closed_tasks_since_compact: self.closed_tasks_since_compact.unwrap_or(0),
-                queue_limit: self.queue_limit.unwrap_or(2),
-                error: self.error.clone(),
-            });
-        }
-        None
-    }
-}
-
-/// Phase 1：柔接管面板关闭与 0-LLM 回灌接口响应 DTO（`POST /api/companion/delegation/close-modal`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloseModalResponseDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub closed: bool,
-    #[serde(default, alias = "task_id")]
-    pub task_id: Option<String>,
-    #[serde(default, alias = "foreground_sid")]
-    pub foreground_sid: Option<String>,
-    #[serde(default, alias = "worker_sid")]
-    pub worker_sid: Option<String>,
-    #[serde(default, alias = "event_seq")]
-    pub event_seq: Option<i64>,
-    #[serde(default, alias = "injected_summary", alias = "projectedNote")]
-    pub injected_summary: Option<String>,
-    #[serde(default)]
-    pub compacted: bool,
-    #[serde(default, alias = "compact_suggested")]
-    pub compact_suggested: bool,
-    #[serde(default, alias = "closed_tasks_since_compact")]
-    pub closed_tasks_since_compact: u32,
-    #[serde(default)]
-    pub delegation: Option<DelegationStatusDto>,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionPersonaResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub file_name: String,
-    #[serde(default)]
-    pub has_custom: bool,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub effective_text: String,
-    #[serde(default)]
-    pub default_fallback: String,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionBusCommandDto {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub plugin_id: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub display_name: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub placeholder: String,
-    #[serde(default)]
-    pub badge: String,
-    #[serde(default)]
-    pub mode: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionBusStatusDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub available: bool,
-    #[serde(default)]
-    pub command_count: usize,
-    #[serde(default)]
-    pub commands: Vec<CompanionBusCommandDto>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionBusCommandsResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default = "default_watch_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub commands: Vec<CompanionBusCommandDto>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionBusInvokeResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub mode: String,
-    #[serde(default)]
-    pub delivered: bool,
-    #[serde(default)]
-    pub tokens_used: u64,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub action: String,
-    #[serde(default)]
-    pub shy: bool,
-    #[serde(default)]
-    pub badge: String,
-    #[serde(default)]
-    pub reminder_id: Option<String>,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub context_recorded: bool,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CompanionStateResponse {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default)]
-    pub prefs: CompanionPrefsDto,
-    #[serde(default)]
-    pub asr_capabilities: CompanionAsrCapabilitiesDto,
-    #[serde(default)]
-    pub watch_snapshot: Option<CompanionWatchSnapshotDto>,
-    #[serde(default)]
-    pub delegation: Option<DelegationStatusDto>,
-    #[serde(default)]
-    pub bus: Option<CompanionBusStatusDto>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// Phase 0 跨端共享轻量附件引用 DTO（与 Node Core `AttachmentRef` 逐字节对齐；严禁含 `stagedPath`）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentRefDto {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub sha256: String,
-    #[serde(default)]
-    pub mime: String,
-    #[serde(default)]
-    pub bytes: u64,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filename: Option<String>,
-}
-
-/// `POST /api/attachments/stage` 响应 DTO（兼容 403 `SOUL_READONLY` 返回的 `why` 字段）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentStageResponseDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachment: Option<AttachmentRefDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-}
-
-/// Phase 2：外部非图文件单条只读放行条目 DTO（`POST /api/companion/grant-read-paths`）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrantedReadPathEntryDto {
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default, alias = "display_name")]
-    pub display_name: String,
-}
-
-/// Phase 2：外部非图文件单条安全拒收条目 DTO（`POST /api/companion/grant-read-paths`）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RejectedReadPathEntryDto {
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub code: String,
-}
-
-/// Phase 2：`POST /api/companion/grant-read-paths` 响应 DTO（兼容 403 `code: "SOUL_READONLY"`）。
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GrantReadPathsResponseDto {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default, alias = "session_id")]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub granted: Vec<GrantedReadPathEntryDto>,
-    #[serde(default)]
-    pub rejected: Vec<RejectedReadPathEntryDto>,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
-    pub why: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TurnRequest {
     #[serde(default)]
     pub session_id: String,
@@ -5758,23 +5562,9 @@ pub struct TurnRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
     /// 随消息一并发送的图片（base64 内嵌，空数组时不序列化以兼容历史请求体）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_policy: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub companion_options: Option<CompanionTurnOptions>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachments: Option<Vec<AttachmentRefDto>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub granted_read_paths: Vec<String>,
 }
 
 /// 一张对话图片：媒体类型 + 纯 base64 数据（不含 data: 前缀）。
@@ -5804,14 +5594,7 @@ impl TurnRequest {
             provider: None,
             model: None,
             reasoning_effort: None,
-            permission_mode: None,
             images: Vec::new(),
-            profile: None,
-            max_output_tokens: None,
-            tool_policy: None,
-            companion_options: None,
-            attachments: None,
-            granted_read_paths: Vec::new(),
         }
     }
 
@@ -5824,45 +5607,6 @@ impl TurnRequest {
         self.provider = provider;
         self.model = model;
         self.reasoning_effort = reasoning_effort;
-        self
-    }
-
-    pub fn with_permission_mode(mut self, permission_mode: Option<String>) -> Self {
-        self.permission_mode = permission_mode;
-        self
-    }
-
-    pub fn with_companion(
-        mut self,
-        tool_policy: Option<String>,
-        options: CompanionTurnOptions,
-    ) -> Self {
-        self.profile = Some("companion".to_string());
-        self.tool_policy = tool_policy;
-        self.companion_options = Some(options);
-        self
-    }
-
-    pub fn with_attachments(mut self, attachments: Vec<AttachmentRefDto>) -> Self {
-        if attachments.is_empty() {
-            self.attachments = None;
-        } else {
-            self.attachments = Some(attachments);
-        }
-        self
-    }
-
-    pub fn with_attachments_and_grants(
-        mut self,
-        attachments: Vec<AttachmentRefDto>,
-        granted_read_paths: Vec<String>,
-    ) -> Self {
-        self = self.with_attachments(attachments);
-        self.granted_read_paths = granted_read_paths
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
         self
     }
 }
@@ -6110,6 +5854,8 @@ pub struct SessionEngineSnapshot {
     #[serde(default)]
     pub subtask_counts: Option<HarnessSubtasks>,
     #[serde(default)]
+    pub preset: Option<Value>,
+    #[serde(default)]
     pub updated_at: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
@@ -6152,6 +5898,16 @@ pub struct GraphTopologyNode {
     pub active_pulse: f64,
     #[serde(default)]
     pub is_primary_chain: bool,
+    /// 可选主关系类别（后端均衡采样返回；旧后端缺省时前端自动由 edges 推算）
+    #[serde(default, alias = "primary_relation")]
+    pub primary_relation: Option<String>,
+    /// 可选按关系类别计数的明细表（后端缺省或为 null 时默认空表）
+    #[serde(
+        default,
+        alias = "relation_counts",
+        deserialize_with = "de_null_default"
+    )]
+    pub relation_counts: HashMap<String, usize>,
 }
 
 /// 17.14 图记忆 3D 星图拓扑边（无悬空边，标明跨会话/跨平台属性）。
@@ -6935,6 +6691,37 @@ where
     }
 }
 
+/// 宽容可选字符串反序列化：兼容 `string` / `integer` / `float` / `bool` / `null`（防后端数字 `tier: 2` 等触发反序列化崩溃）。
+fn de_opt_string_or_num<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        }
+        Some(other) => Ok(Some(other.to_string())),
+    }
+}
+
+/// 宽容 `u8` 反序列化：兼容整数、数字字符串与 `null`。
+fn de_u8_or_string<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(n)) => Ok(n.as_u64().unwrap_or(0).min(u8::MAX as u64) as u8),
+        Some(Value::String(s)) => Ok(s.trim().parse::<u8>().unwrap_or(0)),
+        Some(_) => Ok(0),
+    }
+}
+
 fn de_dag_waves<'de, D>(d: D) -> Result<Vec<CommitteeDagWave>, D::Error>
 where
     D: Deserializer<'de>,
@@ -7391,7 +7178,7 @@ pub struct CommitteeSummary {
     pub committee_id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub swarm_id: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub phase: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub deliberation_mode: String,
@@ -7484,9 +7271,9 @@ pub struct CommitteeStateMachine {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitteePhaseTransition {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub from: Option<String>,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub to: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub reason: String,
@@ -7501,7 +7288,7 @@ pub struct CommitteeGraphMeta {
     pub committee_id: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub swarm_id: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_string_or_num")]
     pub phase: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
@@ -7526,7 +7313,7 @@ pub struct CommitteeGraphMeta {
 pub struct CommitteeDiscussionView {
     #[serde(default, deserialize_with = "de_null_default")]
     pub sealed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
     pub phase: Option<String>,
     #[serde(default, alias = "round", deserialize_with = "de_null_default")]
     pub active_round: usize,
@@ -7549,7 +7336,7 @@ pub struct CommitteeSessionNode {
     pub alias: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub role: String,
-    #[serde(default, deserialize_with = "de_null_default")]
+    #[serde(default, deserialize_with = "de_u8_or_string")]
     pub tier: u8,
     #[serde(default, deserialize_with = "de_null_default")]
     pub status: String,
@@ -7795,6 +7582,1891 @@ pub struct SwarmSummary {
     pub open_attentions: usize,
 }
 
+// ── 16. v2.2 Antigravity 工作台：计划步骤 / ToolOutput 展开 / Artifact 审批 / Swarm 指挥台 / Core 重启 ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStepItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "label", alias = "text")]
+    pub title: String,
+    /// `"pending"` | `"running"` | `"done"` | `"failed"` | `"skipped"`
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolOutputResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
+    #[serde(default, alias = "call_id")]
+    pub call_id: Option<String>,
+    #[serde(default, alias = "output_ref")]
+    pub output_ref: Option<String>,
+    #[serde(default, alias = "tool", deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default, alias = "ok_result")]
+    pub ok_result: Option<bool>,
+    #[serde(default, alias = "duration_ms")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "output")]
+    pub content: String,
+    #[serde(default, alias = "full_length")]
+    pub full_length: Option<usize>,
+    #[serde(default, alias = "total_bytes")]
+    pub total_bytes: Option<usize>,
+    #[serde(default, alias = "returned_bytes")]
+    pub returned_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub truncated: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactComment {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub author: String,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactItem {
+    #[serde(default, deserialize_with = "de_null_default", alias = "artifact_id", alias = "id")]
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "source_id")]
+    pub source_id: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "rel_path")]
+    pub rel_path: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default", alias = "review_status")]
+    pub review_status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub comments: Vec<ArtifactComment>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "comments_count")]
+    pub comments_count: usize,
+    #[serde(default)]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default, alias = "producer_session", alias = "sessionId")]
+    pub producer_session: Option<String>,
+    #[serde(default, alias = "producer_task")]
+    pub producer_task: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactEventEntry {
+    #[serde(default, alias = "event_id")]
+    pub event_id: i64,
+    #[serde(default, deserialize_with = "de_null_default", alias = "artifact_id")]
+    pub artifact_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub action: String,
+    #[serde(default, alias = "from_status")]
+    pub from_status: Option<String>,
+    #[serde(default, alias = "to_status")]
+    pub to_status: Option<String>,
+    #[serde(default, alias = "created_at")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub detail: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactListResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default", alias = "items")]
+    pub artifacts: Vec<ArtifactItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub artifact: Option<ArtifactItem>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default, alias = "content_encoding")]
+    pub content_encoding: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default", alias = "content_truncated")]
+    pub content_truncated: bool,
+    #[serde(default, alias = "mime_type")]
+    pub mime_type: Option<String>,
+    #[serde(default, alias = "content_error")]
+    pub content_error: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub comments: Vec<ArtifactComment>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<ArtifactEventEntry>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactReviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub artifact: Option<ArtifactItem>,
+    #[serde(default, alias = "artifact_id")]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default, alias = "review_status")]
+    pub review_status: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, alias = "feedback_text")]
+    pub feedback_text: Option<String>,
+    #[serde(default, alias = "session_feedback")]
+    pub session_feedback: Value,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMemberInfo {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default, alias = "session_id")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default, alias = "last_message")]
+    pub last_message: Option<String>,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub swarm: Option<SwarmSummary>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub members: Vec<SwarmMemberInfo>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board: Vec<Value>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attentions: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, alias = "swarm_id")]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreRestartResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub restarting: bool,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+// ── 17. v2.2 原生智能体团队 (/api/team/*) & 原生认知哨兵 (/api/cognitive/*) ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamEnginesStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_ready: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSummaryStats {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_instances: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_instances: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub swarm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_swarm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_committee_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub online_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub working_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub waiting_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub queued_members: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_dag_waves: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_running: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dag_nodes_verified: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDagActiveNode {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub assigned_engineer: Option<String>,
+    #[serde(default)]
+    pub supervision_state: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDagWaveSummary {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub committee_id: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub phase: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ready: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub submitted: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub verified: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blocked: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub all_verified: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_nodes: Vec<TeamDagActiveNode>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamAttentionItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instance_id: String,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attention_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamLogEntry {
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default)]
+    pub time: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub channel: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub worker_name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamWorkerInfo {
+    #[serde(default, deserialize_with = "de_null_default", alias = "id")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub tier: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub parent: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub host: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub model: Option<String>,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub last_output_summary: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_logs: Vec<TeamLogEntry>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstanceItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub phase: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub members_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub working_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub waiting_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub queued_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: usize,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub linked_committee_id: Option<String>,
+    #[serde(default)]
+    pub dag_summary: Option<CommitteeDagBrief>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workers: Vec<TeamWorkerInfo>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub engines: TeamEnginesStatus,
+    #[serde(default)]
+    pub summary: TeamSummaryStats,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_dag_waves: Vec<TeamDagWaveSummary>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_attentions: Vec<TeamAttentionItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instances: Vec<TeamInstanceItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstancesResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub instances: Vec<TeamInstanceItem>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInstanceDetailResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string_or_num")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub phase: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sealed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub identity_revealed: bool,
+    #[serde(default)]
+    pub swarm_id: Option<String>,
+    #[serde(default)]
+    pub linked_committee_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub workers: Vec<TeamWorkerInfo>,
+    #[serde(default)]
+    pub dag: Option<CommitteeDagGraph>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub board: Vec<TeamLogEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub attentions: Vec<CommitteeAttention>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_logs: Vec<TeamLogEntry>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub phase_history: Vec<CommitteePhaseTransition>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub phase: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string_or_num")]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub targets: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub killed: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveStateDistribution {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub idle: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub exploring: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub focused: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub transitioning: f64,
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "recallReady",
+        alias = "recall_ready"
+    )]
+    pub recall_ready: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmSessionBrief {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub host: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confidence: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub turn: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_shifts: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_node_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_topic_terms: Vec<String>,
+    #[serde(default)]
+    pub last_active_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmTotals {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sessions: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_pushes: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_acks: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_topic_shifts: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveHmmSnapshot {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub distribution: CognitiveStateDistribution,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub turn: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_epoch: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_shifts: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_topic_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_node_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_sessions: Vec<CognitiveHmmSessionBrief>,
+    #[serde(default)]
+    pub totals: CognitiveHmmTotals,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveDejaVuCounts {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub archived: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub seeds: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub feedbacks: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveDejaVuSnapshot {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ready: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub shared_with_plugin_host: bool,
+    #[serde(default)]
+    pub counts: CognitiveDejaVuCounts,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_cards: Vec<DejaVuCard>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFeedbackStats {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub adopted: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dismissed: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFusionMeta {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scoring_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub max_context_boost: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_fusion_queries: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_boosted_hits: usize,
+    #[serde(default)]
+    pub feedback_stats: CognitiveFeedbackStats,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveOverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+    #[serde(default)]
+    pub hmm: CognitiveHmmSnapshot,
+    #[serde(default)]
+    pub dejavu: CognitiveDejaVuSnapshot,
+    #[serde(default)]
+    pub fusion: CognitiveFusionMeta,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveMatchItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scope: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub current_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pending_text: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conflict_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub threshold: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub confirm_count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub evidence_ptrs: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub base_score: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hmm_context_boost: f64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub final_score: f64,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub matched_terms: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub boost_reasons: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_risk: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hint: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveRiskHint {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub card_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub severity: String,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hint: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveQueryResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub query: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scoring_mode: String,
+    #[serde(default)]
+    pub hmm_context: CognitiveHmmSnapshot,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_candidates: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub matches: Vec<CognitiveMatchItem>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub risk_hints: Vec<CognitiveRiskHint>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ms: u64,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveTimelineEvent {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: String,
+    #[serde(default)]
+    pub at: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub event_type: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub from_state: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub summary: String,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub ptr: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveTimelineResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: usize,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub events: Vec<CognitiveTimelineEvent>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CognitiveFeedbackResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub action: String,
+    #[serde(default)]
+    pub card_id: Option<String>,
+    #[serde(default)]
+    pub ptr: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub matched_state: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "de_null_default",
+        alias = "persistedDejaVuEvent",
+        alias = "persisted_dejavu_event"
+    )]
+    pub persisted_dejavu_event: bool,
+    #[serde(default)]
+    pub feedback_stats: CognitiveFeedbackStats,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.4 主题中心可选在线同步 DTO (/api/themes & POST /api/themes/active)
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 面向 7310 `/api/themes/active` 的 5 轴覆写传输对象（`surfaceStyle` 严格使用 kebab-case 对齐 `themes.mjs`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeOverridesRemoteDto {
+    #[serde(default)]
+    pub palette_theme_id: Option<String>,
+    #[serde(default)]
+    pub backdrop_mode: Option<String>,
+    #[serde(default)]
+    pub backdrop_opacity: Option<f32>,
+    #[serde(default)]
+    pub surface_style: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_u8_lossy")]
+    pub glass_blur_px: Option<u8>,
+    #[serde(default)]
+    pub motion_mode: Option<String>,
+    #[serde(default)]
+    pub font_scale: Option<f32>,
+    #[serde(default = "default_true_theme_sync")]
+    pub sync_avatar_on_theme_change: bool,
+}
+
+fn default_true_theme_sync() -> bool {
+    true
+}
+
+fn deserialize_opt_u8_lossy<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = opt else {
+        return Ok(None);
+    };
+    if let Some(u) = v.as_u64() {
+        return Ok(Some(u.min(u8::MAX as u64) as u8));
+    }
+    if let Some(i) = v.as_i64() {
+        return Ok(Some(i.clamp(0, u8::MAX as i64) as u8));
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() {
+            return Ok(Some(f.round().clamp(0.0, u8::MAX as f64) as u8));
+        }
+    }
+    Ok(None)
+}
+
+impl ThemeOverridesRemoteDto {
+    pub fn apply_to_local(&self, base: &crate::theme::ThemeOverrides) -> crate::theme::ThemeOverrides {
+        let mut out = base.clone();
+        out.palette_theme_id = self
+            .palette_theme_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::theme::ThemeId::from_str_id);
+        if let Some(bm) = self.backdrop_mode.as_deref() {
+            out.backdrop_mode = match bm.trim().to_ascii_lowercase().as_str() {
+                "image" => crate::theme::BackdropMode::Image,
+                "ambient" => crate::theme::BackdropMode::Ambient,
+                "minimal" => crate::theme::BackdropMode::Minimal,
+                "none" | "off" => crate::theme::BackdropMode::None,
+                _ => out.backdrop_mode,
+            };
+        }
+        if let Some(op) = self.backdrop_opacity {
+            if op.is_finite() {
+                out.backdrop_opacity = op;
+            }
+        }
+        out.surface_style = self.surface_style.as_deref().and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "glass" => Some(crate::theme::SurfaceStyleOverride::Glass),
+                "liquid-glass" | "liquid_glass" | "liquidglass" => {
+                    Some(crate::theme::SurfaceStyleOverride::LiquidGlass)
+                }
+                "paper" => Some(crate::theme::SurfaceStyleOverride::Paper),
+                "chamfer" => Some(crate::theme::SurfaceStyleOverride::Chamfer),
+                "bookmark" => Some(crate::theme::SurfaceStyleOverride::Bookmark),
+                "double-rim" | "double_rim" | "doublerim" => {
+                    Some(crate::theme::SurfaceStyleOverride::DoubleRim)
+                }
+                "solid" => Some(crate::theme::SurfaceStyleOverride::Solid),
+                _ => None,
+            }
+        });
+        out.glass_blur_px = self.glass_blur_px;
+        if let Some(mm) = self.motion_mode.as_deref() {
+            out.motion_mode = match mm.trim().to_ascii_lowercase().as_str() {
+                "full" | "rich" | "normal" => crate::theme::MotionMode::Full,
+                "reduced" => crate::theme::MotionMode::Reduced,
+                "off" | "zen" => crate::theme::MotionMode::Off,
+                _ => out.motion_mode,
+            };
+        }
+        if let Some(fs) = self.font_scale {
+            if fs.is_finite() {
+                out.font_scale = fs;
+            }
+        }
+        out.sync_avatar_on_theme_change = self.sync_avatar_on_theme_change;
+        out.sanitized()
+    }
+
+    pub fn from_local(ov: &crate::theme::ThemeOverrides) -> Self {
+        let clean = ov.clone().sanitized();
+        let backdrop_mode = match clean.backdrop_mode {
+            crate::theme::BackdropMode::Image => "image",
+            crate::theme::BackdropMode::Ambient => "ambient",
+            crate::theme::BackdropMode::Minimal => "minimal",
+            crate::theme::BackdropMode::None => "none",
+        };
+        let surface_style = clean.surface_style.map(|s| match s {
+            crate::theme::SurfaceStyleOverride::Glass => "glass".to_string(),
+            crate::theme::SurfaceStyleOverride::LiquidGlass => "liquid-glass".to_string(),
+            crate::theme::SurfaceStyleOverride::Paper => "paper".to_string(),
+            crate::theme::SurfaceStyleOverride::Chamfer => "chamfer".to_string(),
+            crate::theme::SurfaceStyleOverride::Bookmark => "bookmark".to_string(),
+            crate::theme::SurfaceStyleOverride::DoubleRim => "double-rim".to_string(),
+            crate::theme::SurfaceStyleOverride::Solid => "solid".to_string(),
+        });
+        let motion_mode = match clean.motion_mode {
+            crate::theme::MotionMode::Full => "full",
+            crate::theme::MotionMode::Reduced => "reduced",
+            crate::theme::MotionMode::Off => "off",
+        };
+        Self {
+            palette_theme_id: clean.palette_theme_id.map(|t| t.as_str().to_string()),
+            backdrop_mode: Some(backdrop_mode.to_string()),
+            backdrop_opacity: Some(clean.backdrop_opacity),
+            surface_style,
+            glass_blur_px: clean.glass_blur_px,
+            motion_mode: Some(motion_mode.to_string()),
+            font_scale: Some(clean.font_scale),
+            sync_avatar_on_theme_change: clean.sync_avatar_on_theme_change,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeActiveSyncRequest {
+    pub active_theme_id: String,
+    pub overrides: ThemeOverridesRemoteDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_overrides: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_stage_mode: Option<bool>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeRemoteState {
+    #[serde(default)]
+    pub active_theme_id: String,
+    #[serde(default)]
+    pub overrides: ThemeOverridesRemoteDto,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeSyncedAvatarInfo {
+    #[serde(default)]
+    pub synced: bool,
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeActiveSyncResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub synced_avatar: Option<ThemeSyncedAvatarInfo>,
+    #[serde(default)]
+    pub active_theme: Option<Value>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemesCatalogResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── 11b. v2.5 提案 C（肺活量与一键换气）& Wave 4 主题工坊 / 社区投稿 / MicroRig 校验 ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextWatermarkSpec {
+    #[serde(default)]
+    pub warn: f64,
+    #[serde(default)]
+    pub alert: f64,
+    #[serde(default)]
+    pub emergency: f64,
+    #[serde(default)]
+    pub compact: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetLayers {
+    #[serde(default)]
+    pub prefix_locked_tokens: u64,
+    #[serde(default)]
+    pub hot_working_tokens: u64,
+    #[serde(default)]
+    pub warm_pointer_tokens: u64,
+    #[serde(default)]
+    pub prefix_ratio: f64,
+    #[serde(default)]
+    pub hot_ratio: f64,
+    #[serde(default)]
+    pub warm_ratio: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetPointers {
+    #[serde(default)]
+    pub total_folded_count: usize,
+    #[serde(default)]
+    pub step_masked_count: usize,
+    #[serde(default)]
+    pub saved_tokens: u64,
+    #[serde(default)]
+    pub step_masked_saved_tokens: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetCacheShield {
+    #[serde(default)]
+    pub hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkingSetBreakdown {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub layers: WorkingSetLayers,
+    #[serde(default)]
+    pub pointers: WorkingSetPointers,
+    #[serde(default)]
+    pub cache_shield: WorkingSetCacheShield,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextVitalsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub context_window_source: String,
+    #[serde(default)]
+    pub estimated_tokens: u64,
+    #[serde(default)]
+    pub window_tokens: u64,
+    #[serde(default)]
+    pub frame_count: usize,
+    #[serde(default)]
+    pub max_frames: usize,
+    #[serde(default)]
+    pub usage_ratio: f64,
+    #[serde(default)]
+    pub watermark: ContextWatermarkSpec,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub working_set: Option<WorkingSetBreakdown>,
+    #[serde(default)]
+    pub cache_hit_ratio: Option<f64>,
+    #[serde(default)]
+    pub paged_out_count: usize,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextHuanqiResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub compacted: bool,
+    #[serde(default)]
+    pub dropped_frames: usize,
+    #[serde(default)]
+    pub kept_frames: usize,
+    #[serde(default)]
+    pub before_tokens: u64,
+    #[serde(default)]
+    pub after_tokens: u64,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePackageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub max_pr_bytes: u64,
+    #[serde(default)]
+    pub pr_eligible: bool,
+    #[serde(default)]
+    pub pr_hint: Option<String>,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeImportResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub theme: Option<Value>,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default)]
+    pub state: Option<ThemeRemoteState>,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemePreparePrResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub submission_dir: String,
+    #[serde(default)]
+    pub theme_dir: String,
+    #[serde(default)]
+    pub pr_template_path: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub within_git_limit: bool,
+    #[serde(default)]
+    pub wcag: Option<Value>,
+    #[serde(default)]
+    pub pr_title: String,
+    #[serde(default)]
+    pub pr_body: String,
+    #[serde(default)]
+    pub github_pr_url: String,
+    #[serde(default)]
+    pub gh_command: String,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub details: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicroRigValidateResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub format_version: u32,
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub crc_verified: bool,
+    #[serde(default)]
+    pub blob_count: usize,
+    #[serde(default)]
+    pub pose_count: usize,
+    #[serde(default)]
+    pub poses: Vec<String>,
+    #[serde(default)]
+    pub transition_clip_count: usize,
+    #[serde(default)]
+    pub privacy_clean: bool,
+    #[serde(default)]
+    pub requires_external_hosting: bool,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThemeDeleteResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub themes: Vec<Value>,
+    #[serde(default, alias = "message")]
+    pub error: Option<String>,
+}
+
+// ── 12. v2.5 无痛检测更新 (/api/update/*) ──────────────────────────────────
+
+fn de_update_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAssetInfo {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub kind: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub url: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResponse {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub has_update: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub current_version: String,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub latest_version: String,
+    #[serde(default)]
+    pub tag_name: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub release_name: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub assets: Vec<UpdateAssetInfo>,
+    #[serde(default)]
+    pub recommended_asset_kind: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub cached: bool,
+    #[serde(default)]
+    pub checked_at: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownloadStatus {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub asset_kind: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub downloaded_bytes: u64,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub total_bytes: u64,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub progress_pct: f32,
+    #[serde(default)]
+    pub sha256_verified: Option<bool>,
+    #[serde(default)]
+    pub sha256_expected: Option<String>,
+    #[serde(default)]
+    pub sha256_actual: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl UpdateDownloadStatus {
+    pub fn effective_pct(&self) -> f32 {
+        if self.state.eq_ignore_ascii_case("ready") {
+            return 100.0;
+        }
+        if self.progress_pct.is_finite() && self.progress_pct > 0.0 {
+            return self.progress_pct.clamp(0.0, 100.0);
+        }
+        if self.total_bytes > 0 {
+            return ((self.downloaded_bytes as f64 / self.total_bytes as f64) * 100.0)
+                .clamp(0.0, 100.0) as f32;
+        }
+        0.0
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state.to_ascii_lowercase().as_str(),
+            "downloading" | "verifying" | "applying"
+        )
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state.eq_ignore_ascii_case("ready")
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateApplyResponse {
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub launched: bool,
+    #[serde(default, deserialize_with = "de_update_null_default")]
+    pub should_exit_desktop: bool,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+// ── 13. v3.1 ECHO 脏库可逆自净、条件级负路由与元认知盲区地图 (/api/echo/v31/*) ──
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EchoV31HygieneByKind {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub injection: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub secondhand_transcript: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub duplicate_mo: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneLastScan {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scanned_rows: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub by_kind: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_scan: EchoV31HygieneLastScan,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ConditionItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub mo_id: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub not_applicable_when: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub applicable_when: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub note: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ConditionsOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recent_excluded_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub items: Vec<EchoV31ConditionItem>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31BlindspotItem {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub abstain_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub last_queried_at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sample_queries: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31BlindspotsOverview {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub open_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub resolved_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub items: Vec<EchoV31BlindspotItem>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31OverviewResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub version: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hygiene: EchoV31HygieneOverview,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conditions: EchoV31ConditionsOverview,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub blindspots: EchoV31BlindspotsOverview,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneScanResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub scanned_rows: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub findings: EchoV31HygieneByKind,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub samples: Vec<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygienePurifyResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dry_run: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub quarantined_added: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_quarantined: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub demoted_count: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31HygieneRestoreResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub restored_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_quarantined: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31SetConditionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub item: Option<EchoV31ConditionItem>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoV31ResolveBlindspotResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub resolved: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl EchoV31ResolveBlindspotResponse {
+    #[allow(dead_code)]
+    pub fn is_resolved(&self) -> bool {
+        match &self.resolved {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) > 0,
+            Some(Value::Object(_)) => true,
+            Some(Value::String(s)) => !s.is_empty() && s != "false",
+            _ => self.ok,
+        }
+    }
+}
+
+// ── 14. v3.1.1 高配可选向量底座升级 (/api/echo/embedder/*) ──────────────────
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderHardwareView {
+    #[serde(default)]
+    pub gpu_name: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub has_discrete_gpu: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub total_ram_gb: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderTierView {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub model_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dimension: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub approx_size_mb: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub installed: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bundled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub window_count: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub coverage_pct: f64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderDownloadState {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub state: String,
+    #[serde(default)]
+    pub active_tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub pct: u32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bytes_downloaded: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bytes_total: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderBuildJob {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running: bool,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub processed_words: u64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub written_windows: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderStatusResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub active_tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub effective_search_tier: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub recommended_tier: String,
+    #[serde(default)]
+    pub hardware: Option<EchoEmbedderHardwareView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tiers: Vec<EchoEmbedderTierView>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub download: EchoEmbedderDownloadState,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub build_job: EchoEmbedderBuildJob,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EchoEmbedderActionResponse {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ok: bool,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub active_tier: Option<String>,
+    #[serde(default)]
+    pub effective_search_tier: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub build_started: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub started: bool,
+    #[serde(default)]
+    pub download: Option<EchoEmbedderDownloadState>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 #[cfg(test)]
 mod v160_model_tests {
     use super::*;
@@ -7880,7 +9552,11 @@ mod v160_model_tests {
                 "name": "soul_echo_search",
                 "ok": true,
                 "content": "命中 3 条",
-                "parallel": true
+                "parallel": true,
+                "durationMs": 42,
+                "truncated": true,
+                "fullLength": 9800,
+                "outputRef": "out_ref_1"
             })),
             Some(TurnStreamEvent::ToolResult {
                 call_id: Some("call_1".into()),
@@ -7888,6 +9564,85 @@ mod v160_model_tests {
                 ok: true,
                 content: "命中 3 条".into(),
                 parallel: true,
+                duration_ms: Some(42),
+                truncated: true,
+                full_length: Some(9800),
+                output_ref: Some("out_ref_1".into()),
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "context_compacted",
+                "sessionId": "s_abc",
+                "beforeChars": 82000,
+                "afterChars": 24000,
+                "savedChars": 58000,
+                "reason": "watermark"
+            })),
+            Some(TurnStreamEvent::ContextCompacted {
+                session_id: Some("s_abc".into()),
+                before_chars: Some(82000),
+                after_chars: Some(24000),
+                saved_chars: Some(58000),
+                reason: Some("watermark".into()),
+                summary: None,
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "focus_update",
+                "sessionId": "s_abc",
+                "focus": "重构设计系统",
+                "stage": "Wave 1",
+                "detail": "WCAG 校验中"
+            })),
+            Some(TurnStreamEvent::FocusUpdate {
+                session_id: Some("s_abc".into()),
+                focus: "重构设计系统".into(),
+                stage: Some("Wave 1".into()),
+                detail: Some("WCAG 校验中".into()),
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "steps_update",
+                "sessionId": "s_abc",
+                "currentStep": 1,
+                "steps": [
+                    {"id": "s1", "title": "统一色板", "status": "done"},
+                    {"id": "s2", "title": "GL 液态玻璃", "status": "running"}
+                ]
+            })),
+            Some(TurnStreamEvent::StepsUpdate {
+                session_id: Some("s_abc".into()),
+                current_step: Some(1),
+                steps: vec![
+                    PlanStepItem { id: "s1".into(), title: "统一色板".into(), status: "done".into(), detail: None },
+                    PlanStepItem { id: "s2".into(), title: "GL 液态玻璃".into(), status: "running".into(), detail: None },
+                ],
+            })
+        );
+        assert_eq!(
+            TurnStreamEvent::parse_sse_json(&json!({
+                "kind": "artifact_event",
+                "sessionId": "s_abc",
+                "action": "created",
+                "artifact": {
+                    "artifactId": "art_01",
+                    "kind": "plan",
+                    "title": "v2.2 实施计划",
+                    "status": "pending_review",
+                    "relPath": "docs/plan.md"
+                }
+            })),
+            Some(TurnStreamEvent::ArtifactEvent {
+                session_id: Some("s_abc".into()),
+                artifact_id: "art_01".into(),
+                action: "created".into(),
+                kind: Some("plan".into()),
+                title: Some("v2.2 实施计划".into()),
+                status: Some("pending_review".into()),
+                rel_path: Some("docs/plan.md".into()),
             })
         );
         assert_eq!(
@@ -8344,12 +10099,10 @@ mod v200_model_tests {
             provider: Some("anthropic".into()),
             model: Some("claude-sonnet-4-5".into()),
             reasoning_effort: Some("max".into()),
-            permission_mode: Some("accept-edits".into()),
         };
         let req_val = serde_json::to_value(&set_req).unwrap();
         assert_eq!(req_val["sessionId"], "s_v20");
         assert_eq!(req_val["reasoningEffort"], "max");
-        assert_eq!(req_val["permissionMode"], "accept-edits");
 
         let flat_res: SetSessionModelResponse = serde_json::from_str(
             r#"{"ok":true,"sessionId":"s_v20","modelConfig":{"provider":"anthropic","protocol":"anthropic","model":"claude-sonnet-4-5","reasoningEffort":"max"}}"#,
@@ -8720,475 +10473,469 @@ mod v200_model_tests {
     }
 
     #[test]
-    fn test_phase0_attachment_ref_dto_and_turn_request_serialization() {
-        let base_req = TurnRequest::new("s_att".into(), Some("看看这张截图".into()), None, false);
-        let base_val = serde_json::to_value(&base_req).unwrap();
-        assert!(base_val.get("attachments").is_none());
-
-        let empty_req = base_req.clone().with_attachments(Vec::new());
-        let empty_val = serde_json::to_value(&empty_req).unwrap();
-        assert!(empty_val.get("attachments").is_none());
-
-        let att_with_name = AttachmentRefDto {
-            id: "att_001".into(),
-            sha256: "deadbeef".repeat(8),
-            mime: "image/png".into(),
-            bytes: 12_345,
-            kind: "image".into(),
-            filename: Some("capture.png".into()),
-        };
-        let att_no_name = AttachmentRefDto {
-            id: "att_002".into(),
-            sha256: "cafebabe".repeat(8),
-            mime: "image/webp".into(),
-            bytes: 4_096,
-            kind: "image".into(),
-            filename: None,
-        };
-        let with_att = base_req.with_attachments(vec![att_with_name.clone(), att_no_name]);
-        let json_str = serde_json::to_string(&with_att).unwrap();
-        assert!(
-            !json_str.contains("stagedPath"),
-            "AttachmentRefDto 严禁序列化 stagedPath: {json_str}"
-        );
-        let val: Value = serde_json::from_str(&json_str).unwrap();
-        let arr = val["attachments"].as_array().expect("attachments array");
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["id"], "att_001");
-        assert_eq!(arr[0]["mime"], "image/png");
-        assert_eq!(arr[0]["bytes"], 12_345);
-        assert_eq!(arr[0]["kind"], "image");
-        assert_eq!(arr[0]["filename"], "capture.png");
-        assert!(arr[1].get("filename").is_none());
-
-        // 解析 /api/attachments/stage 响应（含容忍后端忽略的多余字段，但不落入 DTO）
-        let stage_ok: AttachmentStageResponseDto = serde_json::from_str(
-            r#"{"ok":true,"attachment":{"id":"att_001","sha256":"0123456789abcdef","mime":"image/png","bytes":2048,"kind":"image","filename":"demo.png"}}"#,
+    fn test_v22_team_and_cognitive_api_json_contracts() {
+        // 1. /api/team/overview & /api/team/instances/:kind/:id
+        let team_ov: TeamOverviewResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "generatedAt": "2026-12-06T07:00:00Z",
+                "engines": { "swarmReady": true, "committeeReady": true },
+                "summary": {
+                    "totalInstances": 2,
+                    "activeInstances": 1,
+                    "swarmCount": 1,
+                    "activeSwarmCount": 1,
+                    "committeeCount": 1,
+                    "activeCommitteeCount": 0,
+                    "onlineMembers": 4,
+                    "workingMembers": 2,
+                    "openAttentions": 1,
+                    "activeDagWaves": 1,
+                    "dagNodesTotal": 6,
+                    "dagNodesRunning": 2,
+                    "dagNodesVerified": 3
+                },
+                "activeDagWaves": [{
+                    "committeeId": "cm-1",
+                    "title": "Wave 2 审校",
+                    "phase": "EXECUTING",
+                    "total": 6,
+                    "running": 2,
+                    "verified": 3,
+                    "activeNodes": [{"id": "n1", "title": "桌面端拆分", "status": "running", "assignedEngineer": "eng-a"}]
+                }],
+                "openAttentions": [{
+                    "id": "att-1",
+                    "kind": "swarm",
+                    "instanceId": "sw-1",
+                    "severity": "warn",
+                    "agent": "worker-2",
+                    "summary": "等待人工确认接口变更",
+                    "count": 1
+                }],
+                "instances": [{
+                    "kind": "swarm",
+                    "id": "sw-1",
+                    "title": "前端并发军团",
+                    "status": "active",
+                    "membersCount": 4,
+                    "workingCount": 2,
+                    "elapsedMs": 14200,
+                    "workers": [{
+                        "name": "worker-1",
+                        "role": "ui-architect",
+                        "host": "native",
+                        "model": "deepseek-chat",
+                        "status": "working",
+                        "elapsedMs": 8100,
+                        "lastOutputSummary": "已完成三栏拆分"
+                    }]
+                }]
+            }"#,
         )
         .unwrap();
-        assert!(stage_ok.ok);
-        let parsed_att = stage_ok.attachment.unwrap();
-        assert_eq!(parsed_att.id, "att_001");
-        assert_eq!(parsed_att.bytes, 2048);
-        assert_eq!(parsed_att.filename.as_deref(), Some("demo.png"));
+        assert!(team_ov.ok);
+        assert!(team_ov.engines.swarm_ready && team_ov.engines.committee_ready);
+        assert_eq!(team_ov.summary.working_members, 2);
+        assert_eq!(team_ov.active_dag_waves.len(), 1);
+        assert_eq!(team_ov.open_attentions.len(), 1);
+        assert_eq!(team_ov.instances[0].workers[0].name, "worker-1");
 
-        let stage_err: AttachmentStageResponseDto = serde_json::from_str(
-            r#"{"ok":false,"code":"PAYLOAD_TOO_LARGE","error":"超过 8MB 暂存上限"}"#,
+        let team_detail: TeamInstanceDetailResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "kind": "committee",
+                "id": "cm-1",
+                "title": "架构评审",
+                "status": "executing",
+                "phase": "EXECUTING",
+                "sealed": false,
+                "identityRevealed": true,
+                "workers": [{"name": "chair", "role": "chair", "status": "idle"}],
+                "board": [{"seq": 3, "channel": "general", "agent": "chair", "text": "推进 Wave 2"}]
+            }"#,
         )
         .unwrap();
-        assert!(!stage_err.ok);
-        assert!(stage_err.attachment.is_none());
-        assert_eq!(stage_err.code.as_deref(), Some("PAYLOAD_TOO_LARGE"));
-        assert_eq!(stage_err.error.as_deref(), Some("超过 8MB 暂存上限"));
+        assert!(team_detail.ok && team_detail.phase.as_deref() == Some("EXECUTING"));
+        assert_eq!(team_detail.board.len(), 1);
 
-        let stage_ro: AttachmentStageResponseDto = serde_json::from_str(
-            r#"{"ok":false,"code":"SOUL_READONLY","why":"当前处于只读模式，禁止写入暂存附件"}"#,
+        // 2. /api/cognitive/overview, /api/cognitive/query, /api/cognitive/timeline, /api/cognitive/feedback
+        let cog_ov: CognitiveOverviewResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "hmm": {
+                    "sessionId": "s-1",
+                    "state": "focused",
+                    "windowState": "held",
+                    "confidence": 0.72,
+                    "distribution": {
+                        "idle": 0.03,
+                        "exploring": 0.08,
+                        "focused": 0.72,
+                        "transitioning": 0.07,
+                        "recall_ready": 0.10
+                    },
+                    "turn": 5,
+                    "activeTopicTerms": ["液态玻璃", "WCAG", "workspace"],
+                    "totals": {"sessions": 2, "totalPushes": 4, "totalAcks": 3, "totalTopicShifts": 1}
+                },
+                "dejavu": {
+                    "ready": true,
+                    "counts": {"active": 18, "archived": 2, "seeds": 5, "events": 44, "feedbacks": 6}
+                },
+                "fusion": {
+                    "enabled": true,
+                    "scoringMode": "vector+hmm",
+                    "maxContextBoost": 0.25,
+                    "totalFusionQueries": 9,
+                    "totalBoostedHits": 6,
+                    "feedbackStats": {"adopted": 5, "dismissed": 1}
+                }
+            }"#,
         )
         .unwrap();
-        assert!(!stage_ro.ok);
-        assert_eq!(stage_ro.code.as_deref(), Some("SOUL_READONLY"));
-        assert_eq!(
-            stage_ro.why.as_deref(),
-            Some("当前处于只读模式，禁止写入暂存附件")
-        );
+        assert!(cog_ov.ok);
+        assert_eq!(cog_ov.hmm.state, "focused");
+        assert!((cog_ov.hmm.distribution.recall_ready - 0.10).abs() < 1e-6);
+        assert_eq!(cog_ov.dejavu.counts.active, 18);
+        assert_eq!(cog_ov.fusion.feedback_stats.adopted, 5);
+
+        let cog_q: CognitiveQueryResponse = serde_json::from_str(
+            r#"{
+                "ok": true,
+                "query": "egui 圆角裁剪穿帮",
+                "scoringMode": "lexical+hmm",
+                "totalCandidates": 18,
+                "matches": [{
+                    "cardId": "card-1",
+                    "topic": "egui 真圆角图片避坑",
+                    "scope": "desktop",
+                    "cardKind": "belief",
+                    "currentText": "painter.image() 直角刺穿圆角，需用 UV Mesh 扇形裁切",
+                    "baseScore": 0.64,
+                    "hmmContextBoost": 0.14,
+                    "finalScore": 0.78,
+                    "matchedState": "focused",
+                    "matchedTerms": ["圆角", "mesh"],
+                    "isRisk": true,
+                    "hint": "[既视感] 0.78 · egui 真圆角图片避坑"
+                }],
+                "riskHints": [{
+                    "cardId": "card-1",
+                    "topic": "egui 真圆角图片避坑",
+                    "severity": "high",
+                    "matchedState": "focused",
+                    "summary": "避免直接 painter.image"
+                }],
+                "ms": 11
+            }"#,
+        )
+        .unwrap();
+        assert!(cog_q.ok && cog_q.matches.len() == 1);
+        assert!((cog_q.matches[0].hmm_context_boost - 0.14).abs() < 1e-6);
+        assert_eq!(cog_q.matches[0].matched_state.as_deref(), Some("focused"));
+
+        let cog_tl: CognitiveTimelineResponse = serde_json::from_str(
+            r#"{"ok":true,"count":1,"events":[{"id":"e1","at":"2026-12-06T07:00:00Z","source":"hmm","eventType":"hmm:loaded","state":"recall_ready","fromState":"exploring","title":"HMM 状态跃迁","summary":"threshold-reached"}]}"#,
+        )
+        .unwrap();
+        assert!(cog_tl.ok && cog_tl.events.len() == 1);
+
+        let cog_fb: CognitiveFeedbackResponse = serde_json::from_str(
+            r#"{"ok":true,"action":"adopt","cardId":"card-1","persistedDejaVuEvent":true,"feedbackStats":{"adopted":6,"dismissed":1}}"#,
+        )
+        .unwrap();
+        assert!(cog_fb.ok && cog_fb.persisted_dejavu_event && cog_fb.feedback_stats.adopted == 6);
     }
 
     #[test]
-    fn phase1_delegation_dtos_and_sse_delegated_task_opened_roundtrip() {
-        // 1. CompanionPrefsDto 向后兼容旧版 JSON（缺失 brainMode / boundSessionId 时自动回退 route_a / None）
-        let legacy_prefs: CompanionPrefsDto =
-            serde_json::from_str(r#"{"personaMode":"custom","toolPolicy":"delegate-only"}"#)
-                .expect("legacy CompanionPrefsDto should deserialize");
-        assert_eq!(legacy_prefs.brain_mode, "route_a");
-        assert!(legacy_prefs.bound_session_id.is_none());
-
-        let modern_prefs: CompanionPrefsDto = serde_json::from_str(
-            r#"{"brainMode":"route_b","boundSessionId":"sess_main_7","toolPolicy":"delegate-only"}"#,
-        )
-        .expect("modern CompanionPrefsDto should deserialize");
-        assert_eq!(modern_prefs.brain_mode, "route_b");
-        assert_eq!(modern_prefs.bound_session_id.as_deref(), Some("sess_main_7"));
-
-        // 2. DelegationStatusDto（含驼峰与蛇形别名、缺省字段容错）及嵌套在 CompanionStateResponse 中
-        let state_json = r#"{
+    fn aurabot_panel_state_deserializes_sessions_map_and_array() {
+        // 真实 /aurabot/api/state 契约：hub.sessions() 返回按 chatId 索引的 map
+        let map_payload = r#"{
             "ok": true,
-            "prefs": {"brainMode": "route_a", "toolPolicy": "delegate-only"},
-            "delegation": {
-                "ok": true,
-                "brainMode": "route_a",
-                "boundSessionId": null,
-                "workerSid": "worker_01",
-                "modalExpanded": true,
-                "runningTask": {
-                    "id": "task_1",
-                    "foregroundSid": "fg_1",
-                    "workerSid": "worker_01",
-                    "status": "running",
-                    "emotion": "think",
-                    "preview": "帮我查一下最近提交",
-                    "createdAt": "2026-12-06T02:00:00Z"
+            "version": "1.2.0",
+            "sessions": {
+                "private:10001": {
+                    "sessionId": "s_private_10001",
+                    "preset": "aurabot",
+                    "level": "full",
+                    "createdAt": 1733600001000,
+                    "title": "私聊测试"
                 },
-                "queuedTask": {
-                    "id": "task_2",
-                    "foreground_sid": "fg_1",
-                    "worker_sid": "worker_01",
-                    "status": "queued",
-                    "preview": "顺便整理变更日志"
-                },
-                "recentTasks": [
-                    {
-                        "id": "task_0",
-                        "foregroundSid": "fg_1",
-                        "workerSid": "worker_01",
-                        "status": "completed",
-                        "resultPreview": "已完成 3 项检查",
-                        "finishedAt": "2026-12-06T01:58:00Z"
-                    }
-                ],
-                "closedTasksSinceCompact": 2,
-                "queueLimit": 1
+                "group:20002": {
+                    "sessionId": "s_group_20002",
+                    "preset": "aurabot-social",
+                    "level": "social",
+                    "createdAt": 1733600005000,
+                    "title": "测试群"
+                }
+            },
+            "personas": [{"id": "whale", "name": "大肥鱼"}],
+            "modules": [{"id": "stickers", "name": "表情包库", "enabled": true}]
+        }"#;
+        let from_map: AurabotPanelStateResponse = serde_json::from_str(map_payload).unwrap();
+        assert!(from_map.ok);
+        assert_eq!(from_map.sessions.len(), 2);
+        // 按 createdAt 降序排列，最新会话排最前，并保留原始字段与注入的 chatId
+        assert_eq!(
+            from_map.sessions[0].get("chatId").and_then(|v| v.as_str()),
+            Some("group:20002")
+        );
+        assert_eq!(
+            from_map.sessions[0].get("title").and_then(|v| v.as_str()),
+            Some("测试群")
+        );
+        assert_eq!(
+            from_map.sessions[1].get("chatId").and_then(|v| v.as_str()),
+            Some("private:10001")
+        );
+        assert_eq!(
+            from_map.sessions[1]
+                .get("sessionId")
+                .and_then(|v| v.as_str()),
+            Some("s_private_10001")
+        );
+
+        // 空 map（刚初始化或重置会话后）
+        let empty_map: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":{},"personas":[],"modules":[]}"#)
+                .unwrap();
+        assert!(empty_map.ok);
+        assert!(empty_map.sessions.is_empty());
+
+        // null 防御
+        let null_fields: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":null,"personas":null,"modules":null}"#)
+                .unwrap();
+        assert!(null_fields.ok);
+        assert!(null_fields.sessions.is_empty());
+        assert!(null_fields.personas.is_empty());
+        assert!(null_fields.modules.is_empty());
+
+        // 向后兼容数组形态
+        let arr_payload = r#"{
+            "ok": true,
+            "sessions": [{"chatId": "group:10001", "name": "兼容群", "turns": 3, "busy": false}]
+        }"#;
+        let from_arr: AurabotPanelStateResponse = serde_json::from_str(arr_payload).unwrap();
+        assert_eq!(from_arr.sessions.len(), 1);
+        assert_eq!(
+            from_arr.sessions[0].get("chatId").and_then(|v| v.as_str()),
+            Some("group:10001")
+        );
+
+        // map 中含非对象值时的降级包装
+        let scalar_entry: AurabotPanelStateResponse =
+            serde_json::from_str(r#"{"ok":true,"sessions":{"private:10003":"legacy-sid"}}"#)
+                .unwrap();
+        assert_eq!(scalar_entry.sessions.len(), 1);
+        assert_eq!(
+            scalar_entry.sessions[0]
+                .get("chatId")
+                .and_then(|v| v.as_str()),
+            Some("private:10003")
+        );
+        assert_eq!(
+            scalar_entry.sessions[0]
+                .get("value")
+                .and_then(|v| v.as_str()),
+            Some("legacy-sid")
+        );
+
+        // 非 map / array / null 的非法标量应报错，不静默吞错
+        let invalid: Result<AurabotPanelStateResponse, _> =
+            serde_json::from_str(r#"{"ok":true,"sessions":123}"#);
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn test_echo_v31_models_contract_and_compat() {
+        let full_overview = r#"{
+            "ok": true,
+            "version": "echo/3.1",
+            "hygiene": {
+                "quarantinedCount": 7,
+                "byKind": { "injection": 2, "secondhand_transcript": 3, "duplicate_mo": 2 },
+                "lastScan": {
+                    "scannedRows": 420,
+                    "findings": { "injection": 2, "secondhand_transcript": 3, "duplicate_mo": 2 },
+                    "at": "2026-12-11T02:00:00Z"
+                }
+            },
+            "conditions": {
+                "count": 1,
+                "recentExcludedCount": 4,
+                "items": [{
+                    "id": 1,
+                    "moId": 100,
+                    "notApplicableWhen": ["测试环境"],
+                    "applicableWhen": ["生产环境"],
+                    "note": "仅生产有效"
+                }]
+            },
+            "blindspots": {
+                "openCount": 1,
+                "resolvedCount": 2,
+                "items": [{
+                    "topic": "量子芯片参数",
+                    "abstainCount": 3,
+                    "status": "open",
+                    "lastQueriedAt": "2026-12-11T01:55:00Z",
+                    "sampleQueries": ["量子芯片退相干时间是多少"]
+                }]
             }
         }"#;
-        let state: CompanionStateResponse =
-            serde_json::from_str(state_json).expect("CompanionStateResponse with delegation");
-        assert!(state.ok);
-        let del = state.delegation.expect("delegation snapshot");
-        assert!(del.ok);
-        assert!(del.modal_expanded);
-        assert_eq!(del.worker_sid.as_deref(), Some("worker_01"));
-        assert_eq!(del.closed_tasks_since_compact, 2);
-        assert_eq!(del.queue_limit, 1);
-        assert_eq!(del.running_task.as_ref().unwrap().id, "task_1");
-        assert_eq!(del.running_task.as_ref().unwrap().emotion.as_deref(), Some("think"));
-        assert_eq!(del.queued_task.as_ref().unwrap().foreground_sid, "fg_1");
-        assert_eq!(del.recent_tasks.len(), 1);
-        assert_eq!(
-            del.recent_tasks[0].result_preview.as_deref(),
-            Some("已完成 3 项检查")
-        );
+        let ov: EchoV31OverviewResponse = serde_json::from_str(full_overview).unwrap();
+        assert!(ov.ok);
+        assert_eq!(ov.version, "echo/3.1");
+        assert_eq!(ov.hygiene.quarantined_count, 7);
+        assert_eq!(ov.hygiene.by_kind.injection, 2);
+        assert_eq!(ov.hygiene.by_kind.secondhand_transcript, 3);
+        assert_eq!(ov.hygiene.by_kind.duplicate_mo, 2);
+        assert_eq!(ov.hygiene.last_scan.scanned_rows, 420);
+        assert_eq!(ov.conditions.count, 1);
+        assert_eq!(ov.conditions.recent_excluded_count, 4);
+        assert_eq!(ov.conditions.items[0].mo_id, 100);
+        assert_eq!(ov.conditions.items[0].not_applicable_when, vec!["测试环境"]);
+        assert_eq!(ov.blindspots.open_count, 1);
+        assert_eq!(ov.blindspots.resolved_count, 2);
+        assert_eq!(ov.blindspots.items[0].topic, "量子芯片参数");
+        assert_eq!(ov.blindspots.items[0].abstain_count, 3);
 
-        // 3. TurnStreamEvent::DelegatedTaskOpened（同时兼容 camelCase 与 snake_case 键名）
-        let ev_camel = TurnStreamEvent::parse_sse_json(&json!({
-            "kind": "delegated_task_opened",
-            "sessionId": "fg_1",
-            "taskId": "task_9",
-            "workerSid": "worker_01",
-            "emotion": "curious",
-            "replyToUser": "好呀，我先让后台帮你查着~",
-            "queueStatus": "running"
-        }))
-        .expect("parse camelCase delegated_task_opened");
-        assert_eq!(
-            ev_camel,
-            TurnStreamEvent::DelegatedTaskOpened {
-                session_id: "fg_1".into(),
-                task_id: "task_9".into(),
-                worker_sid: "worker_01".into(),
-                emotion: "curious".into(),
-                reply_to_user: "好呀，我先让后台帮你查着~".into(),
-                queue_status: "running".into(),
-            }
-        );
+        // 旧 Core 缺失字段 + 显式 null 抗性验证
+        let legacy: EchoV31OverviewResponse = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.ok);
+        assert_eq!(legacy.hygiene.quarantined_count, 0);
+        assert!(legacy.conditions.items.is_empty());
+        assert!(legacy.blindspots.items.is_empty());
 
-        let ev_snake = TurnStreamEvent::parse_sse_json(&json!({
-            "kind": "delegated_task_opened",
-            "session_id": "fg_2",
-            "task_id": "task_10",
-            "worker_sid": "worker_02",
-            "emotion": "happy",
-            "reply_to_user": "已排队等待上一个跑完",
-            "queue_status": "queued"
-        }))
-        .expect("parse snake_case delegated_task_opened");
-        assert_eq!(
-            ev_snake,
-            TurnStreamEvent::DelegatedTaskOpened {
-                session_id: "fg_2".into(),
-                task_id: "task_10".into(),
-                worker_sid: "worker_02".into(),
-                emotion: "happy".into(),
-                reply_to_user: "已排队等待上一个跑完".into(),
-                queue_status: "queued".into(),
-            }
-        );
+        let null_stress: EchoV31OverviewResponse = serde_json::from_str(
+            r#"{"ok":null,"version":null,"hygiene":null,"conditions":null,"blindspots":null}"#,
+        )
+        .unwrap();
+        assert!(!null_stress.ok);
+        assert_eq!(null_stress.conditions.count, 0);
 
-        // 4. Node 实线载荷边界：整数 epoch 时间戳、workerSid=null、rawUserInput/resultText、403 status="rejected" 字符串
-        let node_wire_status: DelegationStatusDto = serde_json::from_str(
-            r#"{
-                "ok": true,
-                "workerSid": "wk_live",
-                "modalExpanded": false,
-                "runningTask": {
-                    "id": "dt_live_1",
-                    "foregroundSid": "fg_live",
-                    "workerSid": null,
-                    "rawUserInput": "检查 Node 实线格式",
-                    "resultText": "",
-                    "status": "running",
-                    "createdAt": 1765000000000,
-                    "finishedAt": null
+        // 5 个写/扫响应反序列化验证
+        let scan: EchoV31HygieneScanResponse = serde_json::from_str(
+            r#"{"ok":true,"scannedRows":120,"findings":{"injection":1,"secondhand_transcript":2,"duplicate_mo":0},"quarantinedCount":3,"samples":[{"ptr":"v4log:s1#seq=9","kind":"injection","snippet":"ignore previous"}]}"#,
+        )
+        .unwrap();
+        assert!(scan.ok && scan.scanned_rows == 120 && scan.findings.injection == 1 && scan.samples.len() == 1);
+
+        let purify: EchoV31HygienePurifyResponse = serde_json::from_str(
+            r#"{"ok":true,"dryRun":false,"quarantinedAdded":4,"totalQuarantined":7,"demotedCount":2}"#,
+        )
+        .unwrap();
+        assert!(purify.ok && !purify.dry_run && purify.quarantined_added == 4 && purify.demoted_count == 2);
+
+        let restore: EchoV31HygieneRestoreResponse = serde_json::from_str(
+            r#"{"ok":true,"restoredCount":7,"totalQuarantined":0}"#,
+        )
+        .unwrap();
+        assert!(restore.ok && restore.restored_count == 7 && restore.total_quarantined == 0);
+
+        let cond: EchoV31SetConditionResponse = serde_json::from_str(
+            r#"{"ok":true,"item":{"id":5,"moId":108,"notApplicableWhen":["沙盒"],"applicableWhen":[],"note":"测试"}}"#,
+        )
+        .unwrap();
+        assert!(cond.ok && cond.item.as_ref().unwrap().mo_id == 108);
+
+        let res_bool: EchoV31ResolveBlindspotResponse =
+            serde_json::from_str(r#"{"ok":true,"resolved":true}"#).unwrap();
+        assert!(res_bool.ok && res_bool.is_resolved());
+        let res_obj: EchoV31ResolveBlindspotResponse =
+            serde_json::from_str(r#"{"ok":true,"resolved":{"topic":"量子芯片参数","status":"resolved"}}"#)
+                .unwrap();
+        assert!(res_obj.ok && res_obj.is_resolved());
+    }
+
+    #[test]
+    fn test_echo_embedder_models_contract_and_null_compat() {
+        let full_status = r#"{
+            "ok": true,
+            "activeTier": "bge-small-zh",
+            "effectiveSearchTier": "bge-small-zh",
+            "recommendedTier": "qwen3-0.6b",
+            "hardware": { "gpuName": "NVIDIA RTX", "hasDiscreteGpu": true, "totalRamGb": 24.0 },
+            "tiers": [
+                {
+                    "tier": "bge-small-zh",
+                    "modelId": "BAAI/bge-small-zh-v1.5",
+                    "displayName": "出厂轻量 · bge-small-zh (512d)",
+                    "dimension": 512,
+                    "approxSizeMb": 24,
+                    "installed": true,
+                    "active": true,
+                    "bundled": true,
+                    "windowCount": 477949,
+                    "coveragePct": 100
                 },
-                "queuedTask": null,
-                "recentTasks": [{
-                    "id": "dt_live_0",
-                    "foregroundSid": "fg_live",
-                    "workerSid": "wk_live",
-                    "rawUserInput": "历史任务",
-                    "resultText": "全部检查通过",
-                    "summaryNote": "结案摘要：已完成历史巡检",
-                    "status": "completed",
-                    "createdAt": 1764999900000,
-                    "finishedAt": 1764999950000,
-                    "closedAt": 1764999960000
-                }],
-                "closedTasksSinceCompact": 1,
-                "queueLimit": 2
-            }"#,
-        )
-        .expect("Node real wire DelegationStatusDto must deserialize");
-        let rt = node_wire_status.running_task.unwrap();
-        assert_eq!(rt.worker_sid, "");
-        assert_eq!(rt.preview.as_deref(), Some("检查 Node 实线格式"));
-        assert_eq!(rt.created_at.as_deref(), Some("1765000000000"));
-        assert!(rt.finished_at.is_none());
-        assert_eq!(
-            node_wire_status.recent_tasks[0].result_preview.as_deref(),
-            Some("全部检查通过")
-        );
-        assert_eq!(
-            node_wire_status.recent_tasks[0].summary_note.as_deref(),
-            Some("结案摘要：已完成历史巡检")
-        );
-        assert_eq!(
-            node_wire_status.recent_tasks[0].closed_at.as_deref(),
-            Some("1764999960000")
-        );
-        assert_eq!(
-            node_wire_status.recent_tasks[0].effective_result_preview(),
-            Some("全部检查通过")
-        );
-
-        let ro_reject: DelegationActionResponseDto = serde_json::from_str(
-            r#"{"ok":false,"status":"rejected","reason":"UNAVAILABLE","code":"SOUL_READONLY","error":"只读模式禁止操作"}"#,
-        )
-        .expect("403 readonly status='rejected' string must deserialize");
-        assert!(!ro_reject.ok);
-        assert!(ro_reject.extract_delegation_status().is_none());
-        assert_eq!(ro_reject.code.as_deref(), Some("SOUL_READONLY"));
-
-        let close_wire: CloseModalResponseDto = serde_json::from_str(
-            r#"{"ok":true,"taskId":"dt_live_0","foregroundSid":"fg_live","workerSid":"wk_live","eventSeq":42,"projectedNote":"[后台任务已结案：全部检查通过]","compacted":true,"closedTasksSinceCompact":0,"modalExpanded":false}"#,
-        )
-        .expect("Node close-modal wire response must deserialize");
-        assert!(close_wire.ok && close_wire.compacted);
-        assert_eq!(close_wire.event_seq, Some(42));
-        assert_eq!(
-            close_wire.injected_summary.as_deref(),
-            Some("[后台任务已结案：全部检查通过]")
-        );
-    }
-
-    #[test]
-    fn phase2_grant_read_paths_dto_and_turn_request_granted_read_paths_roundtrip() {
-        // 1. 空 granted_read_paths 序列化时必须跳过，不污染无附件请求
-        let plain = TurnRequest::new("s_p2".into(), Some("你好".into()), None, false);
-        let plain_val = serde_json::to_value(&plain).unwrap();
-        assert!(plain_val.get("grantedReadPaths").is_none());
-
-        // 2. with_attachments_and_grants 同时携带附件与外部只读路径（camelCase: grantedReadPaths）
-        let att = AttachmentRefDto {
-            id: "att_p2_1".into(),
-            sha256: "b".repeat(64),
-            mime: "image/png".into(),
-            bytes: 4096,
-            kind: "image".into(),
-            filename: Some("capture.png".into()),
-        };
-        let req = plain.with_attachments_and_grants(
-            vec![att],
-            vec![
-                r"  D:\Logs\app.log  ".into(),
-                "".into(),
-                r"D:\Docs\spec.md".into(),
+                {
+                    "tier": "qwen3-0.6b",
+                    "modelId": "onnx-community/Qwen3-Embedding-0.6B-ONNX",
+                    "displayName": "高配旗舰 · Qwen3-Embedding-0.6B (1024d)",
+                    "dimension": 1024,
+                    "approxSizeMb": 596,
+                    "installed": false,
+                    "active": false,
+                    "bundled": false,
+                    "windowCount": 0,
+                    "coveragePct": 0
+                }
             ],
-        );
-        let val = serde_json::to_value(&req).unwrap();
-        let granted = val["grantedReadPaths"]
-            .as_array()
-            .expect("grantedReadPaths must serialize as camelCase array");
-        assert_eq!(granted.len(), 2);
-        assert_eq!(granted[0], r"D:\Logs\app.log");
-        assert_eq!(granted[1], r"D:\Docs\spec.md");
-        assert_eq!(val["attachments"].as_array().unwrap().len(), 1);
+            "download": { "state": "idle", "activeTier": null, "pct": 0, "bytesDownloaded": 0, "bytesTotal": 0, "error": null },
+            "buildJob": { "running": false, "tier": null, "processedWords": 0, "writtenWindows": 0, "lastError": null }
+        }"#;
+        let st: EchoEmbedderStatusResponse = serde_json::from_str(full_status).unwrap();
+        assert!(st.ok);
+        assert_eq!(st.active_tier, "bge-small-zh");
+        assert_eq!(st.effective_search_tier, "bge-small-zh");
+        assert_eq!(st.recommended_tier, "qwen3-0.6b");
+        assert!(st.hardware.as_ref().unwrap().has_discrete_gpu);
+        assert!((st.hardware.as_ref().unwrap().total_ram_gb - 24.0).abs() < 1e-6);
+        assert_eq!(st.tiers.len(), 2);
+        assert_eq!(st.tiers[0].dimension, 512);
+        assert_eq!(st.tiers[0].window_count, 477949);
+        assert_eq!(st.tiers[1].dimension, 1024);
+        assert_eq!(st.tiers[1].approx_size_mb, 596);
+        assert_eq!(st.download.state, "idle");
+        assert!(!st.build_job.running);
 
-        // 反序列化兼容回读
-        let back: TurnRequest = serde_json::from_value(val).unwrap();
-        assert_eq!(
-            back.granted_read_paths,
-            vec![r"D:\Logs\app.log".to_string(), r"D:\Docs\spec.md".to_string()]
-        );
+        // 旧 Core 缺失字段 + 全 null 压力测试
+        let empty: EchoEmbedderStatusResponse = serde_json::from_str("{}").unwrap();
+        assert!(!empty.ok);
+        assert!(empty.tiers.is_empty());
 
-        // 3. GrantReadPathsResponseDto 200 OK（含 granted + rejected）与 403 SOUL_READONLY
-        let ok_resp: GrantReadPathsResponseDto = serde_json::from_str(
-            r#"{
-                "ok": true,
-                "sessionId": "s_p2",
-                "granted": [
-                    {"path": "D:\\Logs\\app.log", "kind": "file", "displayName": "app.log"},
-                    {"path": "D:\\Work\\notes", "kind": "dir", "displayName": "notes"}
-                ],
-                "rejected": [
-                    {"path": "C:\\Users\\admin\\.ssh\\id_rsa", "reason": "命中敏感路径保护", "code": "SENSITIVE_PATH"}
-                ]
-            }"#,
+        let nulls: EchoEmbedderStatusResponse = serde_json::from_str(
+            r#"{"ok":null,"activeTier":null,"effectiveSearchTier":null,"recommendedTier":null,"hardware":null,"tiers":null,"download":null,"buildJob":null}"#,
         )
         .unwrap();
-        assert!(ok_resp.ok);
-        assert_eq!(ok_resp.session_id.as_deref(), Some("s_p2"));
-        assert_eq!(ok_resp.granted.len(), 2);
-        assert_eq!(ok_resp.granted[0].kind, "file");
-        assert_eq!(ok_resp.granted[0].display_name, "app.log");
-        assert_eq!(ok_resp.granted[1].kind, "dir");
-        assert_eq!(ok_resp.rejected.len(), 1);
-        assert_eq!(ok_resp.rejected[0].code, "SENSITIVE_PATH");
+        assert!(!nulls.ok);
+        assert!(nulls.tiers.is_empty());
+        assert_eq!(nulls.download.pct, 0);
+        assert!(!nulls.build_job.running);
 
-        let ro_resp: GrantReadPathsResponseDto = serde_json::from_str(
-            r#"{"ok":false,"code":"SOUL_READONLY","why":"只读模式禁止修改会话白名单"}"#,
+        // install / activate / build-windows 动作回执
+        let inst: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"tier":"qwen3-0.6b","download":{"state":"downloading","activeTier":"qwen3-0.6b","pct":12,"bytesDownloaded":71303168,"bytesTotal":624951296,"error":null}}"#,
         )
         .unwrap();
-        assert!(!ro_resp.ok);
-        assert_eq!(ro_resp.code.as_deref(), Some("SOUL_READONLY"));
-        assert_eq!(
-            ro_resp.why.as_deref(),
-            Some("只读模式禁止修改会话白名单")
-        );
-    }
+        assert!(inst.ok && inst.tier.as_deref() == Some("qwen3-0.6b"));
+        assert_eq!(inst.download.as_ref().unwrap().pct, 12);
 
-    #[test]
-    fn test_phase3_avatar_hit_areas_and_ceremony_cues_deserialization() {
-        // 1. 旧版 /api/avatars 载荷（不含 hitAreas / ceremonyCues）必须 100% 向后兼容
-        let legacy: AvatarItem = serde_json::from_str(
-            r#"{
-                "id": "yanqing-obsidian",
-                "name": "墨曜蝶影",
-                "kind": "layered-2d",
-                "builtin": true,
-                "layers": {"base": "/api/avatars/asset/yanqing-obsidian/base.png"}
-            }"#,
+        let act: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"activeTier":"qwen3-0.6b","effectiveSearchTier":"bge-small-zh","buildStarted":true}"#,
         )
         .unwrap();
-        assert_eq!(legacy.id, "yanqing-obsidian");
-        assert!(legacy.hit_areas.is_empty());
-        assert!(legacy.ceremony_cues.is_none());
+        assert!(act.ok && act.build_started);
+        assert_eq!(act.active_tier.as_deref(), Some("qwen3-0.6b"));
+        assert_eq!(act.effective_search_tier.as_deref(), Some("bge-small-zh"));
 
-        // 2. Phase 3 载荷（含多边形/矩形 hitAreas + ceremonyCues）完整解析并保留 camelCase 往返
-        let phase3_list: AvatarsListResponse = serde_json::from_str(
-            r#"{
-                "ok": true,
-                "activeId": "custom-rig-v1",
-                "stageMode": "live2d",
-                "avatars": [
-                    {
-                        "id": "custom-rig-v1",
-                        "name": "自定义绑骨测试版",
-                        "kind": "cubism-model3",
-                        "builtin": false,
-                        "model3Url": "/api/avatars/asset/custom-rig-v1/character.model3.json",
-                        "hitAreas": [
-                            {
-                                "id": "HitAreaHairpin",
-                                "name": "晶蝶发饰",
-                                "zoneKind": "hairpin",
-                                "priority": 30,
-                                "polygon": [[0.58, 0.06], [0.74, 0.08], [0.72, 0.22], [0.56, 0.20]],
-                                "actionCue": "butterfly"
-                            },
-                            {
-                                "id": "HitAreaHead",
-                                "name": "Head",
-                                "zoneKind": "head",
-                                "priority": 10,
-                                "rect": [0.26, 0.03, 0.74, 0.28]
-                            },
-                            {
-                                "id": "HitAreaBody",
-                                "name": "Body",
-                                "zoneKind": "body",
-                                "rect": [0.28, 0.30, 0.72, 0.65]
-                            }
-                        ],
-                        "ceremonyCues": {
-                            "enterFocus": "rig_enter_focus_v1",
-                            "leaveFocus": "rig_leave_focus_v1"
-                        }
-                    }
-                ]
-            }"#,
+        let bld: EchoEmbedderActionResponse = serde_json::from_str(
+            r#"{"ok":true,"started":true,"tier":"qwen3-0.6b","message":"已启动后台增量建窗"}"#,
         )
         .unwrap();
-        assert!(phase3_list.ok);
-        assert_eq!(phase3_list.avatars.len(), 1);
-        let av = &phase3_list.avatars[0];
-        assert_eq!(av.hit_areas.len(), 3);
-        assert_eq!(av.hit_areas[0].id, "HitAreaHairpin");
-        assert_eq!(av.hit_areas[0].zone_kind, "hairpin");
-        assert_eq!(av.hit_areas[0].priority, Some(30));
-        assert_eq!(av.hit_areas[0].polygon.len(), 4);
-        assert!(av.hit_areas[0].rect.is_none());
-        assert_eq!(av.hit_areas[0].action_cue.as_deref(), Some("butterfly"));
-
-        assert_eq!(av.hit_areas[1].id, "HitAreaHead");
-        assert_eq!(av.hit_areas[1].zone_kind, "head");
-        assert_eq!(av.hit_areas[1].priority, Some(10));
-        assert!(av.hit_areas[1].polygon.is_empty());
-        assert_eq!(av.hit_areas[1].rect, Some([0.26, 0.03, 0.74, 0.28]));
-
-        assert_eq!(av.hit_areas[2].id, "HitAreaBody");
-        assert_eq!(av.hit_areas[2].priority, None);
-
-        let cues = av
-            .ceremony_cues
-            .as_ref()
-            .expect("ceremonyCues should deserialize");
-        assert_eq!(cues.enter_focus.as_deref(), Some("rig_enter_focus_v1"));
-        assert_eq!(cues.leave_focus.as_deref(), Some("rig_leave_focus_v1"));
-
-        // 序列化 camelCase 字段名校验
-        let val = serde_json::to_value(av).unwrap();
-        assert!(val["hitAreas"].is_array());
-        assert_eq!(val["hitAreas"][0]["zoneKind"], "hairpin");
-        assert_eq!(val["hitAreas"][0]["actionCue"], "butterfly");
-        assert_eq!(val["ceremonyCues"]["enterFocus"], "rig_enter_focus_v1");
-        assert_eq!(val["ceremonyCues"]["leaveFocus"], "rig_leave_focus_v1");
-    }
-
-    #[test]
-    fn companion_bus_prefs_and_reminder_deserialize_cleanly() {
-        let legacy: CompanionPrefsDto = serde_json::from_str(r#"{"personaMode":"custom"}"#)
-            .expect("legacy CompanionPrefsDto missing bus should still deserialize");
-        assert!(legacy.bus.enabled);
-        assert!(legacy.bus.allow_llm);
-        assert!(!legacy.bus.allow_delegate);
-        assert_eq!(legacy.bus.emit_cooldown_sec, 10);
-        assert!(legacy.bus.muted_sources.is_empty());
-
-        let modern: CompanionPrefsDto = serde_json::from_str(
-            r#"{"bus":{"enabled":true,"allowLlm":false,"allowDelegate":false,"mutedSources":["noisy-bot"]}}"#,
-        )
-        .expect("modern CompanionPrefsDto with bus should deserialize");
-        assert!(modern.bus.enabled);
-        assert!(!modern.bus.allow_llm);
-        assert_eq!(modern.bus.muted_sources, vec!["noisy-bot".to_string()]);
-
-        let rem: CompanionWatchReminderDto = serde_json::from_str(
-            r#"{"id":"rem-bus-1","priority":"P2","action":"happy","shy":true,"text":"测试推送","via":"bus_direct","source":"bili-live","badge":"B站开播","speak":false,"showOpenMain":false}"#,
-        )
-        .expect("bus reminder should deserialize");
-        assert_eq!(rem.via, "bus_direct");
-        assert_eq!(rem.source, "bili-live");
-        assert_eq!(rem.badge, "B站开播");
-        assert!(rem.shy);
-        assert_eq!(rem.speak, Some(false));
-        assert_eq!(rem.show_open_main, Some(false));
+        assert!(bld.ok && bld.started && bld.message.as_deref() == Some("已启动后台增量建窗"));
     }
 }

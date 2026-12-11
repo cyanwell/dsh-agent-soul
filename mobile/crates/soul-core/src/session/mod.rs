@@ -10,7 +10,6 @@
 pub mod frame;
 pub mod images;
 pub mod store;
-pub mod title;
 
 pub use frame::{Frame, FrameType};
 pub use store::{FrameLite, IndexLine, Page, SessionMeta, SessionStore};

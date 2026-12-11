@@ -19,7 +19,6 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRustEngineClient } from './lib/rust-client.mjs';
@@ -146,6 +145,9 @@ function acquireRuntime(ctx, log) {
   // In `dev`, core-entry boots PluginHost first and then HPA shadow runtime in the same process.
   // When HPA activates without explicit paths while a primary runtime is already alive, reuse it
   // instead of spawning a second engine process or writing stray files inside the repo.
+  // ★ 借用不占引用计数：运行时的生死只归主实例（PluginHost）管。以前这里 refCount += 1，
+  //   用户在插件页停用时主实例只把 2 减到 1，dispose 永远不跑，桌面感知 / 模型判定 /
+  //   主动搭话一直跑到重启。现在主实例一释放就整体 dispose，借用方随之失效（见 isDisposed）。
   if (isHpaShadow && !explicitPluginDataDir && !explicitDataDir && runtimePool.size > 0) {
     let pickKey = null;
     for (const [k, v] of runtimePool.entries()) {
@@ -153,26 +155,42 @@ function acquireRuntime(ctx, log) {
     }
     if (!pickKey) pickKey = [...runtimePool.keys()].pop();
     const entry = runtimePool.get(pickKey);
-    entry.refCount += 1;
-    return { poolKey: pickKey, runtime: entry.runtime, reused: true };
+    return { poolKey: pickKey, runtime: entry.runtime, reused: true, borrowed: true };
   }
 
+  // ★ 没有数据目录就拒绝激活，绝不回退到系统临时目录：
+  //   <pluginDataDir>/sensors/*.mjs 会被 import 执行，临时目录谁都能往里放脚本。
+  if (!explicitDataDir && !explicitPluginDataDir) {
+    throw new Error('always-on-intent 缺少数据目录（dataDir / pluginDataDir），且没有可借用的主实例，拒绝在临时目录装载');
+  }
   const dataDir = explicitDataDir || '';
   const pluginDataDir = path.resolve(
-    explicitPluginDataDir ||
-      (dataDir
-        ? path.join(dataDir, 'plugins', 'always-on-intent', 'data')
-        : path.join(os.tmpdir(), 'agentsoul-always-on-intent-ephemeral'))
+    explicitPluginDataDir || path.join(dataDir, 'plugins', 'always-on-intent', 'data')
   );
 
   if (runtimePool.has(pluginDataDir)) {
     const entry = runtimePool.get(pluginDataDir);
     entry.refCount += 1;
+    if (Array.isArray(entry.owners)) entry.owners.push(ctx);
     return { poolKey: pluginDataDir, runtime: entry.runtime, reused: true };
   }
 
   const engineDataDir = path.join(pluginDataDir, 'engine');
   const builtinSensorsDir = path.join(HERE, 'sensors-builtin');
+  // 宿主服务（llm / store / bus / dejavu）只从「仍持有引用的宿主上下文」取：
+  //   · 共同持有者先卸载时，自动改用还活着的那个 ctx，不再抓着已卸载的 ctx 不放；
+  //   · 运行时 dispose 之后一律取不到 —— 借用方的定时器、路由或残留回调还可能摸到这份运行时，
+  //     不能让它们继续调模型、写会话。
+  let disposed = false;
+  const owners = [ctx];
+  const hostService = (name) => {
+    if (disposed) return null;
+    for (let i = owners.length - 1; i >= 0; i--) {
+      const owner = owners[i];
+      if (owner && typeof owner.getService === 'function') return owner.getService(name);
+    }
+    return null;
+  };
   const rust = createRustEngineClient({
     pluginRoot: HERE,
     dataDir: engineDataDir,
@@ -189,8 +207,8 @@ function acquireRuntime(ctx, log) {
     dataDir,
     pluginDataDir,
     identityPath,
-    getDejaVu: () => (typeof ctx.getService === 'function' ? ctx.getService('dejavu') : null),
-    getStore: () => (typeof ctx.getService === 'function' ? ctx.getService('store') : null),
+    getDejaVu: () => hostService('dejavu'),
+    getStore: () => hostService('store'),
     log,
   });
 
@@ -228,9 +246,9 @@ function acquireRuntime(ctx, log) {
     emotionEngine,
     sensor,
     pluginDataDir,
-    getLlm: () => (typeof ctx.getService === 'function' ? ctx.getService('llm') : null),
-    getStore: () => (typeof ctx.getService === 'function' ? ctx.getService('store') : null),
-    getBus: () => (typeof ctx.getService === 'function' ? ctx.getService('bus') : null),
+    getLlm: () => hostService('llm'),
+    getStore: () => hostService('store'),
+    getBus: () => hostService('bus'),
     getHostConfig: () => hostConfig,
     appStartedAtMs: Date.now(),
     log,
@@ -247,8 +265,14 @@ function acquireRuntime(ctx, log) {
   });
 
   // Non-blocking background warm-up so `activate()` finishes in < 50ms (HPA PLUGIN_ACTIVATE_TIMEOUT = 5s)
-  let disposed = false;
   const warmupTimer = setTimeout(async () => {
+    if (disposed) return;
+    try {
+      orchestrator.ensureBusSubscribed();
+      await orchestrator.ensureAutoBootstrap();
+    } catch (e) {
+      log(`后台自动冷启动初始化异常：${String(e?.message || e)}`, 'warn');
+    }
     if (disposed) return;
     try {
       await envProbe.probe(false);
@@ -275,22 +299,28 @@ function acquireRuntime(ctx, log) {
     sensor,
     dropInRunner,
     orchestrator,
+    isDisposed: () => disposed,
     async dispose() {
       disposed = true;
       clearTimeout(warmupTimer);
+      try { orchestrator.dispose(); } catch {}
       dropInRunner.dispose();
       sensor.dispose();
       await rust.dispose();
     },
   };
 
-  runtimePool.set(pluginDataDir, { refCount: 1, runtime });
+  runtimePool.set(pluginDataDir, { refCount: 1, owners, runtime });
   return { poolKey: pluginDataDir, runtime, reused: false };
 }
 
-async function releaseRuntime(poolKey, log) {
+async function releaseRuntime(poolKey, log, ctx) {
   const entry = runtimePool.get(poolKey);
   if (!entry) return;
+  if (Array.isArray(entry.owners)) {
+    const idx = entry.owners.lastIndexOf(ctx);
+    if (idx >= 0) entry.owners.splice(idx, 1);
+  }
   entry.refCount -= 1;
   if (entry.refCount <= 0) {
     runtimePool.delete(poolKey);
@@ -303,9 +333,29 @@ export async function activate(ctx) {
   const log = (msg, level = 'info') => {
     try { ctx.log(String(msg || ''), level); } catch {}
   };
+  const envRo = ['1', 'true', 'on', 'yes'].includes(String(process.env.AGENT_SOUL_READONLY || '').trim().toLowerCase());
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || envRo);
+  if (isReadonly) {
+    // 只读模式（AGENT_SOUL_READONLY=1）：零子进程、零定时器、零落盘，仅提供只读状态响应
+    const roHandler = async (req, res) => {
+      if (!isLoopbackReq(req)) { sendJson(res, 403, { ok: false, error: '仅允许本机回环访问' }); return; }
+      const method = String((req && req.method) || 'GET').toUpperCase();
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 403, { ok: false, code: 'SOUL_READONLY', error: '只读模式已开启，禁止修改常驻意图状态' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, readonly: true, running: false, message: '只读模式下常驻意图后台引擎未启动' });
+    };
+    ctx.registerRoute('*', '/api/p/always-on-intent', roHandler);
+    ctx.registerRoute('*', '/api/p/always-on-intent/*', roHandler);
+    log('always-on-intent 已以只读模式挂载（未启动后台引擎与定时器）');
+    return;
+  }
   const isHpaLegacy = Boolean(ctx.meta && ctx.meta.legacy);
-  const { poolKey, runtime, reused } = acquireRuntime(ctx, log);
+  const { poolKey, runtime, reused, borrowed = false } = acquireRuntime(ctx, log);
   const { dataDir, rust, profileSync, envProbe, emotionEngine, sensor, dropInRunner, orchestrator } = runtime;
+  // 借用方（HPA 影子）的周期任务由主实例负责，这里只登记不干活；运行时被主实例释放后也一律停手
+  const timersLive = () => !borrowed && !(typeof runtime.isDisposed === 'function' && runtime.isDisposed());
 
   const uiPath = path.join(HERE, 'ui', 'panel.html');
   const userDocPath = path.join(HERE, 'docs', 'USER-INIT-GUIDE.md');
@@ -334,12 +384,15 @@ export async function activate(ctx) {
 
   // 3. Managed timers (`capability: timer`)
   const tickTimer = ctx.setInterval(() => {
+    if (!timersLive()) return;
     rust.rpc({ cmd: 'tick_runtime', nowMs: Date.now() }).catch(() => {});
   }, 15_000);
   const auditTimer = ctx.setInterval(() => {
+    if (!timersLive()) return;
     orchestrator.runAuditIfDue({ force: false }).catch((e) => log(`定时审计检查异常：${String(e?.message || e)}`, 'warn'));
   }, 5 * 60_000);
   const profileTimer = ctx.setInterval(() => {
+    if (!timersLive()) return;
     profileSync.refresh().catch(() => {});
   }, 6 * 3600_000);
 
@@ -383,8 +436,44 @@ export async function activate(ctx) {
       return { status: r.ok === false ? 502 : 200, data: r };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/desktop-sample') {
-      sensor.injectSample(body);
-      return { status: 200, data: { ok: true, snapshot: sensor.getSnapshot() } };
+      const payload = (body && typeof body === 'object') ? body : {};
+      const hasProcessName = Boolean(String(payload.processName || '').trim());
+      if (payload.probeNow === true || !hasProcessName) {
+        const probed = await sensor.probeOnceNow({
+          timeoutMs: Number(payload.timeoutMs) || 4500,
+        });
+        if (!probed.ok) {
+          return {
+            status: 422,
+            data: {
+              ok: false,
+              probed: false,
+              error: probed.error || '当前运行环境无法读取桌面前台窗口句柄（可传入手动模拟样本）',
+              snapshot: null,
+            },
+          };
+        }
+        return {
+          status: 200,
+          data: { ok: true, probed: true, snapshot: probed.snapshot },
+        };
+      }
+      const snap = sensor.injectSample(payload, {
+        force: payload.force !== false,
+        allowSelfSnapshot: true,
+      });
+      if (!snap) {
+        return {
+          status: 422,
+          data: {
+            ok: false,
+            probed: false,
+            error: '无法应用模拟样本（请确认 processName 非空且探针未停止）',
+            snapshot: null,
+          },
+        };
+      }
+      return { status: 200, data: { ok: true, probed: false, simulated: true, snapshot: snap } };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/feedback') {
       const r = await orchestrator.handleFeedback(body);
@@ -528,8 +617,10 @@ export async function activate(ctx) {
       };
     }
     if (method === 'POST' && p === '/api/p/always-on-intent/emotion/rule-pool/toggle-lock') {
-      const res = emotionEngine.toggleRulePoolLock(String(body.ruleId || ''), Boolean(body.locked));
       const rb = await rust.rpc({ cmd: 'get_rulebook' }).catch(() => ({ rules: [] }));
+      const ruleId = String(body.ruleId || '');
+      const matchedRule = (rb?.rules || []).find((r) => r.id === ruleId) || null;
+      const res = emotionEngine.toggleRulePoolLock(ruleId, Boolean(body.locked), matchedRule);
       return {
         status: res.ok ? 200 : 400,
         data: { ...res, emotion: emotionEngine.getStatusSnapshot(rb?.rules || []) },
@@ -866,7 +957,8 @@ export async function activate(ctx) {
         return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
       }
       if (act === 'toggle_rule_lock') {
-        const r = emotionEngine.toggleRulePoolLock(args.ruleId, Boolean(args.locked));
+        const matchedRule = rules.find((r) => r.id === String(args.ruleId || '')) || null;
+        const r = emotionEngine.toggleRulePoolLock(args.ruleId, Boolean(args.locked), matchedRule);
         return { ...r, emotion: emotionEngine.getStatusSnapshot(rules) };
       }
       if (act === 'reset_rule_pool') {
@@ -881,7 +973,8 @@ export async function activate(ctx) {
     clearManagedTimer(ctx, tickTimer);
     clearManagedTimer(ctx, auditTimer);
     clearManagedTimer(ctx, profileTimer);
-    await releaseRuntime(poolKey, log);
+    // 借用方没占引用计数，解除时不能去减主实例的计数
+    if (!borrowed) await releaseRuntime(poolKey, log, ctx);
   });
 
   const info = rust.info();

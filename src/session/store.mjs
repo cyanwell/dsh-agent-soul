@@ -11,8 +11,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FRAME, newSessionId, nowMs, sessionHeader, extractText } from './frame.mjs';
+import {
+  classifySessionSource,
+  isPlaceholderTitle,
+  deriveHeuristicTitle,
+  extractFirstUserMessage,
+  sanitizeTitleCandidate,
+} from './auto-title.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { span as spanSync } from '../util/sync-timer.mjs';
+import { appendWithRotate } from '../util/fs-watch.mjs';
 
 /**
  * 把一个查询切成检索单元。
@@ -33,24 +41,6 @@ import { span as spanSync } from '../util/sync-timer.mjs';
 function tlOf(row) {
   if (row.tl === null || row.tl === undefined) row.tl = String(row.text || '').toLowerCase();
   return row.tl;
-}
-
-export function deriveAutoTitle(text, maxLen = 22) {
-  if (typeof text !== 'string') return '';
-  let s = text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/[#>*_~\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  // 连续去掉常见礼貌/口头前缀，让标题更聚焦主题
-  const prefixRe = /^(你好[，,！!\s]*|请问[，,：\s]*|帮我(?:看看|查一下|写一下|做一下)?[，,：\s]*|麻烦(?:你|帮我)?[，,：\s]*)/;
-  while (prefixRe.test(s)) s = s.replace(prefixRe, '').trim();
-  if (!s) return '';
-  const chars = [...s];
-  return chars.length > maxLen ? chars.slice(0, maxLen).join('') + '…' : s;
 }
 
 export function tokenize(text) {
@@ -153,10 +143,6 @@ export class SessionStore {
     this.listAt = 0;
     /** 会话清单缓存的形状戳（见 #rootStamp）—— 对不上就重扫 */
     this.metaStamp = null;
-    /** O(1) 实时元信息覆写（append 写入后立即同步 bytes/mtime，免受 _sessions.meta.jsonl 静态目录戳陈旧影响） */
-    this.metaOverrides = new Map();
-    /** 会话元信息单调递增版本号：create / append / archive / restore / remove 时自增，供 HTTP 层零延迟失效列表缓存 */
-    this.metaRev = 0;
     /**
      * 索引缓存文件 —— 把 1007 个 index.jsonl 拼成一个大文件，启动读一次。
      * ★ 实测：逐目录读 1006 个文件 + 15 万次 JSON.parse = 6.9 秒；
@@ -183,6 +169,12 @@ export class SessionStore {
     this.dirtySessions = new Set();
     /** 原生 Rust 内核客户端（可选）：挂载后实时同步追加行并跳过沉重的 JS 堆全量索引。 */
     this.kernel = null;
+    /** 会话元信息轻量覆盖索引（标题 / 置顶 / 来源 / 自动标题标记），避免改写几百 MB 的 frames.jsonl */
+    this.overlayFile = path.join(dataDir, '_sessions.overlay.json');
+    this.overlayMap = null;
+    this.overlayStamp = null;
+    /** 首条用户消息启发式标题的内存缓存（key=sid, value={ mtime, title }） */
+    this.heuristicTitleCache = new Map();
   }
 
   attachKernel(kernel) {
@@ -208,16 +200,37 @@ export class SessionStore {
     const d = this.dir(id);
     fs.mkdirSync(d, { recursive: true });
 
-    const cleanTitle = typeof o.title === 'string' ? o.title.trim() : '';
-    const header = sessionHeader(id, cwd, preset || null, cleanTitle || undefined);
-    const headerLine = JSON.stringify(header) + '\n';
-    fs.writeFileSync(path.join(d, 'frames.jsonl'), headerLine, 'utf8');
+    const header = sessionHeader(id, cwd, preset || null);
+    if (o.title && String(o.title).trim()) {
+      header.title = String(o.title).trim();
+    }
+    if (o.source && String(o.source).trim()) {
+      header.source = String(o.source).trim();
+    }
+    fs.writeFileSync(path.join(d, 'frames.jsonl'), JSON.stringify(header) + '\n', 'utf8');
     fs.writeFileSync(path.join(d, 'index.jsonl'), '', 'utf8');
 
     this.cache.set(id, { header, frames: [header], nextSeq: 1, stamp: this.#stamp(id) });
-    this.metaOverrides.set(id, { mtime: header.t, bytes: Buffer.byteLength(headerLine, 'utf8') });
     this.listCache = null;
-    this.metaRev += 1;
+
+    // 同步落盘会话元信息 overlay（若指定了 title 或 source，或显式标记原生来源）
+    try {
+      const patch = {};
+      if (o.title && String(o.title).trim()) {
+        patch.title = String(o.title).trim();
+        patch.titleLocked = o.titleLocked !== false;
+        patch.autoTitled = false;
+      }
+      if (o.source && String(o.source).trim()) {
+        patch.source = String(o.source).trim();
+      } else if (!o.id) {
+        patch.source = 'native';
+      }
+      if (Object.keys(patch).length > 0) {
+        this.updateSessionMeta(id, patch);
+      }
+    } catch { /* 元信息写失败不影响新建会话 */ }
+
     return header;
   }
 
@@ -252,11 +265,10 @@ export class SessionStore {
     }
     const cached = this.#loadMetaCache(stamp);
     if (cached && !(opts && opts.fresh)) {
-      const merged = this.#applyMetaOverrides(cached);
-      this.listCache = merged;
+      this.listCache = cached;
       this.listAt = now;
       this.metaStamp = stamp;
-      return merged;
+      return cached;
     }
 
     const out = [];
@@ -264,32 +276,11 @@ export class SessionStore {
       const m = this.#metaOf(name);
       if (m) out.push(m);
     }
-    const merged = this.#applyMetaOverrides(out);
-    merged.sort((a, b) => b.mtime - a.mtime);
-    this.listCache = merged;
+    out.sort((a, b) => b.mtime - a.mtime);
+    this.listCache = out;
     this.listAt = now;
     this.metaStamp = stamp;
-    this.#saveMetaCache(merged, stamp);
-    return merged;
-  }
-
-  /** 将 append/create 产生的 O(1) 实时 mtime/bytes 覆写合入会话列表，确保活跃会话立刻浮顶且体积准确。 */
-  #applyMetaOverrides(list) {
-    if (!this.metaOverrides || this.metaOverrides.size === 0) return list;
-    let touched = false;
-    const out = list.map((m) => {
-      const ov = m && m.id ? this.metaOverrides.get(m.id) : null;
-      if (!ov) return m;
-      const nextMtime = Math.max(Number(m.mtime) || 0, ov.mtime || 0);
-      const nextBytes = Math.max(Number(m.bytes) || 0, ov.bytes || 0);
-      const nextTitle = ov.title || m.title;
-      if (nextMtime !== m.mtime || nextBytes !== m.bytes || nextTitle !== m.title) {
-        touched = true;
-        return { ...m, mtime: nextMtime, bytes: nextBytes, ...(nextTitle ? { title: nextTitle } : {}) };
-      }
-      return m;
-    });
-    if (touched) out.sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0));
+    this.#saveMetaCache(out, stamp);
     return out;
   }
 
@@ -365,12 +356,12 @@ export class SessionStore {
       //   因为其中一个会话是 308MB。改成只读头 4KB 后掉到 130ms。
       const h = JSON.parse(got.line);
       if (h.type !== FRAME.SESSION) return null;
-      const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : undefined;
       return {
         id: h.id,
+        title: typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null,
+        source: typeof h.source === 'string' && h.source.trim() ? h.source.trim() : undefined,
         cwd: h.cwd,
         persona: h.persona,
-        ...(title ? { title } : {}),
         createdAt: h.t,
         mtime: got.mtimeMs,
         bytes: got.size,
@@ -1100,10 +1091,10 @@ export class SessionStore {
       try {
         let __stack = '';
         try { __stack = String(new Error().stack || '').split('\n').slice(2, 5).map((l) => l.trim().replace(/^at\s+/, '').replace(/^.*agent-soul[\\/]/, '')).join(' <- '); } catch { /* ignore */ }
-        fs.appendFileSync(path.join(path.dirname(this.root), 'fs-slow.log'), JSON.stringify({
+        appendWithRotate(path.join(path.dirname(this.root), 'fs-slow.log'), JSON.stringify({
           at: new Date().toISOString(), fn: 'store.load', path: id.slice(0, 40),
           sizeMB: Math.round(__size / 1048576), pid: process.pid, stack: __stack.slice(0, 320),
-        }) + '\n', 'utf8');
+        }) + '\n');
       } catch { /* 记不进去不影响 */ }
     }
     for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
@@ -1236,58 +1227,6 @@ export class SessionStore {
   }
 
   /** 追加一帧 + 立刻写索引（同一次调用） */
-  /** 安全更新会话首行 header 的 title（供首句自动取名与重命名复用） */
-  setTitle(id, rawTitle) {
-    const cleanTitle = typeof rawTitle === 'string'
-      ? rawTitle.replace(/[\r\n\x00-\x1f\x7f]/g, ' ').trim().slice(0, 120)
-      : '';
-    if (!cleanTitle) return false;
-    const f = path.join(this.dir(id), 'frames.jsonl');
-    if (!fs.existsSync(f)) return false;
-    try {
-      const content = fs.readFileSync(f, 'utf8');
-      const nl = content.indexOf('\n');
-      if (nl < 0) return false;
-      const header = JSON.parse(content.slice(0, nl));
-      if (!header || header.type !== FRAME.SESSION) return false;
-      header.title = cleanTitle;
-      const updated = JSON.stringify(header) + content.slice(nl);
-      fs.writeFileSync(f, updated, 'utf8');
-      const e = this.cache.get(id);
-      if (e) {
-        if (e.header) e.header.title = cleanTitle;
-        if (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION) e.frames[0].title = cleanTitle;
-        e.stamp = this.#stamp(id);
-      }
-      const prevOv = this.metaOverrides.get(id) || {};
-      this.metaOverrides.set(id, { ...prevOv, title: cleanTitle });
-      this.listCache = null;
-      this.metaRev += 1;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** 快速获取会话标题（先查内存覆写/缓存，再只读首行 4KB） */
-  getTitle(id) {
-    const ov = this.metaOverrides && this.metaOverrides.get(id);
-    if (ov && typeof ov.title === 'string') return ov.title || null;
-    const cached = this.cache.get(id);
-    if (cached && cached.header && cached.header.title) return cached.header.title;
-    const got = readFirstLineWithStat(path.join(this.dir(id), 'frames.jsonl'));
-    if (!got || !got.line) return null;
-    try {
-      const h = JSON.parse(got.line);
-      const t = h && typeof h.title === 'string' && h.title.trim() ? h.title.trim() : '';
-      const prevOv = this.metaOverrides.get(id) || {};
-      this.metaOverrides.set(id, { ...prevOv, title: t });
-      return t || null;
-    } catch {
-      return null;
-    }
-  }
-
   append(id, type, payload) {
     // ★ 2026-11-07：list() 的 TTL 从 5 秒提到 30 秒（1006 个会话重读首行要 1.26 秒，
     //   5 秒等于「几乎每次都重算」）。但那是缓存的代价必须在这里付 ——
@@ -1334,24 +1273,10 @@ export class SessionStore {
     }
 
     const frame = { seq, t: nowMs(), type, ...clean };
-    const writtenBytes = this.#appendFrame(id, frame);
-    this.metaOverrides.set(id, {
-      mtime: frame.t,
-      bytes: Math.max(0, sz) + (Number.isFinite(writtenBytes) ? writtenBytes : 0),
-    });
-    this.metaRev += 1;
+    this.#appendFrame(id, frame);
     if (!useTailSeq) {
       const e = this.cache.get(id);
-      if (e) {
-        e.frames.push(frame);
-        e.nextSeq = seq + 1;
-        e.stamp = this.#stamp(id);
-        const hdr = e.header || (e.frames && e.frames[0] && e.frames[0].type === FRAME.SESSION ? e.frames[0] : null);
-        if (type === FRAME.USER && typeof clean.text === 'string' && hdr && !hdr.title) {
-          const autoTitle = deriveAutoTitle(clean.text);
-          if (autoTitle) this.setTitle(id, autoTitle);
-        }
-      }
+      if (e) { e.frames.push(frame); e.nextSeq = seq + 1; e.stamp = this.#stamp(id); }
     }
 
     // ★★★ 2026-11-18 04:10 修「写入即索引」在检索层不成立。
@@ -1455,11 +1380,9 @@ export class SessionStore {
     this.cache.delete(sid);
     this.ix.delete(sid);
     this.dirtySessions.delete(sid);
-    this.metaOverrides.delete(sid);
     this.listCache = null;
     this.listAt = 0;
     this.metaStamp = null;
-    this.metaRev += 1;
     this.ixDirty = true;
     this.ixRev = (this.ixRev || 0) + 1;
   }
@@ -1526,6 +1449,7 @@ export class SessionStore {
       if (!st.isDirectory()) return false;
       this.closeSession(sid);
       fs.rmSync(liveDir, { recursive: true, force: true });
+      this.#deleteOverlayEntry(sid);
       this.#invalidateSessionCaches(sid);
       return true;
     }
@@ -1546,6 +1470,7 @@ export class SessionStore {
     if (!st.isDirectory()) return false;
     this.closeSession(sid);
     fs.rmSync(arcDir, { recursive: true, force: true });
+    this.#deleteOverlayEntry(sid);
     this.#invalidateSessionCaches(sid);
     return true;
   }
@@ -1621,9 +1546,7 @@ export class SessionStore {
   }
 
   #appendFrame(id, frame) {
-    const line = JSON.stringify(frame) + '\n';
-    fs.writeSync(this.#wfd(id, 'frames'), line);
-    const writtenBytes = Buffer.byteLength(line, 'utf8');
+    fs.writeSync(this.#wfd(id, 'frames'), JSON.stringify(frame) + '\n');
 
     // ★ 索引就在这一步产生 —— 同一次写入，不是事后扫描
     // ★ 截断到 500 字符：索引是「门牌」，不是原文。
@@ -1638,7 +1561,6 @@ export class SessionStore {
       this.#ixPush(id, row);
       this.ixDirty = true;
     }
-    return writtenBytes;
   }
 
   /** 取最近 n 帧（上下文组装用；大会话走轻量尾读，不把整文件加载进 V8 堆） */
@@ -1736,5 +1658,293 @@ export class SessionStore {
     //   跨会话要重新排 —— 否则会话边界的顺序会盖过相关度。
     out.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.t - b.t);
     return out.slice(0, Math.max(1, limit));
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // Harness 会话元信息覆盖（标题 / 自动起标题 / 置顶 / 来源分类）
+  // ═══════════════════════════════════════════════════════════════════════
+
+  #loadOverlayMap() {
+    let stamp = 'missing';
+    try {
+      const st = fs.statSync(this.overlayFile);
+      stamp = st.size + ':' + st.mtimeMs;
+    } catch { stamp = 'missing'; }
+    if (this.overlayMap && this.overlayStamp === stamp) return this.overlayMap;
+    const map = new Map();
+    if (stamp !== 'missing') {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.overlayFile, 'utf8'));
+        const entries = (parsed && parsed.sessions && typeof parsed.sessions === 'object')
+          ? parsed.sessions
+          : ((parsed && typeof parsed === 'object') ? parsed : {});
+        for (const [k, v] of Object.entries(entries)) {
+          if (v && typeof v === 'object') map.set(k, { ...v });
+        }
+      } catch { /* 坏文件回退空表，不阻塞会话列表 */ }
+    }
+    this.overlayMap = map;
+    this.overlayStamp = stamp;
+    return map;
+  }
+
+  #saveOverlayMap() {
+    if (process.env.AGENT_SOUL_READONLY === '1') return;
+    if (!this.overlayMap) return;
+    try {
+      fs.mkdirSync(path.dirname(this.overlayFile), { recursive: true });
+      const sessions = {};
+      for (const [k, v] of this.overlayMap.entries()) {
+        if (v && typeof v === 'object' && Object.keys(v).length > 0) sessions[k] = v;
+      }
+      const payload = JSON.stringify({ v: 1, updatedAt: Date.now(), sessions }, null, 2) + '\n';
+      const tmp = this.overlayFile + '.tmp.' + process.pid;
+      fs.writeFileSync(tmp, payload, 'utf8');
+      try {
+        fs.renameSync(tmp, this.overlayFile);
+      } catch {
+        fs.writeFileSync(this.overlayFile, payload, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+      try {
+        const st = fs.statSync(this.overlayFile);
+        this.overlayStamp = st.size + ':' + st.mtimeMs;
+      } catch {}
+    } catch { /* 写不进去不抛错 */ }
+  }
+
+  #deleteOverlayEntry(sid) {
+    const map = this.#loadOverlayMap();
+    if (map.delete(sid)) {
+      this.#saveOverlayMap();
+    }
+    this.heuristicTitleCache.delete(sid);
+  }
+
+  #readSidecarMeta(id, archived = false) {
+    try {
+      const base = archived ? this.archiveRoot : this.root;
+      const { targetAbs } = this.#resolveSafeSessionDir(base, id);
+      const fp = path.join(targetAbs, 'meta.json');
+      if (!fs.existsSync(fp)) return null;
+      const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      return obj && typeof obj === 'object' ? obj : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #writeSidecarMeta(id, metaObj, archived = false) {
+    if (process.env.AGENT_SOUL_READONLY === '1') return;
+    try {
+      const base = archived ? this.archiveRoot : this.root;
+      const { targetAbs } = this.#resolveSafeSessionDir(base, id);
+      if (!fs.existsSync(targetAbs)) return;
+      const fp = path.join(targetAbs, 'meta.json');
+      const tmp = fp + '.tmp.' + process.pid;
+      const payload = JSON.stringify(metaObj, null, 2) + '\n';
+      fs.writeFileSync(tmp, payload, 'utf8');
+      try {
+        fs.renameSync(tmp, fp);
+      } catch {
+        fs.writeFileSync(fp, payload, 'utf8');
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    } catch { /* sidecar 写失败不影响主流程 */ }
+  }
+
+  /** 检查会话是否存在（返回 'live' | 'archive' | null）。 */
+  locateSession(id) {
+    try {
+      const { targetAbs: liveDir } = this.#resolveSafeSessionDir(this.root, id);
+      if (fs.existsSync(liveDir) && !fs.lstatSync(liveDir).isSymbolicLink() && fs.statSync(liveDir).isDirectory()) {
+        return 'live';
+      }
+    } catch {}
+    try {
+      const { targetAbs: arcDir } = this.#resolveSafeSessionDir(this.archiveRoot, id);
+      if (fs.existsSync(arcDir) && !fs.lstatSync(arcDir).isSymbolicLink() && fs.statSync(arcDir).isDirectory()) {
+        return 'archive';
+      }
+    } catch {}
+    return null;
+  }
+
+  /** 获取单个会话的覆盖元信息（优先内存 overlayMap，缺失时读 sidecar meta.json）。 */
+  getSessionMeta(id) {
+    const sid = String(id || '').trim();
+    if (!sid) return {};
+    const map = this.#loadOverlayMap();
+    const hit = map.get(sid);
+    if (hit) return { ...hit };
+    const sidecar = this.#readSidecarMeta(sid, false) || this.#readSidecarMeta(sid, true);
+    if (sidecar) {
+      map.set(sid, { ...sidecar });
+      return { ...sidecar };
+    }
+    return {};
+  }
+
+  /**
+   * 更新单个会话元信息（title / pinned / autoTitled / llmTitled / titleLocked / source / updatedAt）。
+   * - 同步写 sidecar `meta.json` 与 `_sessions.overlay.json`，绝不重写 `frames.jsonl`。
+   */
+  updateSessionMeta(id, patch = {}) {
+    const sid = this.#validateSessionId(id);
+    const where = this.locateSession(sid);
+    if (!where) return null;
+    const archived = where === 'archive';
+    const map = this.#loadOverlayMap();
+    const prev = { ...(this.#readSidecarMeta(sid, archived) || {}), ...(map.get(sid) || {}) };
+    const next = { ...prev };
+
+    if (Object.prototype.hasOwnProperty.call(patch, 'title')) {
+      if (patch.title === null || patch.title === '') {
+        delete next.title;
+        next.autoTitled = false;
+        next.titleLocked = false;
+      } else {
+        const clean = sanitizeTitleCandidate(patch.title, sid, 36) || String(patch.title).trim().slice(0, 80);
+        if (clean) next.title = clean;
+      }
+    }
+    if (typeof patch.pinned === 'boolean') next.pinned = patch.pinned;
+    if (typeof patch.autoTitled === 'boolean') next.autoTitled = patch.autoTitled;
+    if (typeof patch.llmTitled === 'boolean') next.llmTitled = patch.llmTitled;
+    if (typeof patch.titleLocked === 'boolean') next.titleLocked = patch.titleLocked;
+    if (typeof patch.source === 'string' && patch.source.trim()) next.source = patch.source.trim();
+    if (typeof patch.external === 'boolean') next.external = patch.external;
+    next.updatedAt = Number.isFinite(Number(patch.updatedAt)) ? Number(patch.updatedAt) : Date.now();
+
+    map.set(sid, next);
+    this.#writeSidecarMeta(sid, next, archived);
+    this.#saveOverlayMap();
+    this.heuristicTitleCache.delete(sid);
+    this.listCache = null;
+    return { ...next };
+  }
+
+  /** 从首条用户消息兜底生成启发式标题（带 mtime 缓存，不阻塞主线程）。 */
+  resolveFallbackTitle(id, mtime = 0, archived = false) {
+    const sid = String(id || '').trim();
+    if (!sid) return null;
+    const mKey = Math.trunc(Number(mtime) || 0);
+    const cached = this.heuristicTitleCache.get(sid);
+    if (cached && cached.mtime === mKey) return cached.title;
+    try {
+      const base = archived ? this.archiveRoot : this.root;
+      const { targetAbs } = this.#resolveSafeSessionDir(base, sid);
+      const fp = path.join(targetAbs, 'frames.jsonl');
+      const firstUser = extractFirstUserMessage(fp, 65536);
+      const title = firstUser ? deriveHeuristicTitle(firstUser, { sessionId: sid }) : null;
+      this.heuristicTitleCache.set(sid, { mtime: mKey, title: title || null });
+      // 防内存无限增长
+      if (this.heuristicTitleCache.size > 4000) {
+        const firstKey = this.heuristicTitleCache.keys().next().value;
+        if (firstKey !== undefined) this.heuristicTitleCache.delete(firstKey);
+      }
+      return title || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 规范化并富化单条会话元信息（完全向后兼容既有字段）。
+   */
+  enrichSession(raw, opts = {}) {
+    if (!raw || typeof raw !== 'object') return null;
+    const sid = String(raw.id || '').trim();
+    if (!sid) return null;
+    const archived = Boolean(opts.archived || raw.archived);
+    const map = this.#loadOverlayMap();
+    const ov = map.get(sid) || {};
+    const cls = classifySessionSource({
+      id: sid,
+      source: ov.source || raw.source,
+      external: ov.external ?? raw.external,
+      isNative: raw.isNative,
+    });
+
+    const mtimeNum = Number(raw.mtime || 0);
+    const createdNum = Number(raw.createdAt || raw.t || 0);
+    const updatedAt = Math.max(
+      Number.isFinite(Number(ov.updatedAt)) ? Number(ov.updatedAt) : 0,
+      Number.isFinite(mtimeNum) ? mtimeNum : 0,
+      Number.isFinite(createdNum) ? createdNum : 0,
+    ) || Date.now();
+
+    let title = null;
+    let autoTitled = Boolean(ov.autoTitled);
+    const titleLocked = Boolean(ov.titleLocked);
+
+    if (typeof ov.title === 'string' && ov.title.trim() && !isPlaceholderTitle(ov.title, sid)) {
+      title = ov.title.trim();
+    } else if (typeof raw.title === 'string' && raw.title.trim() && !isPlaceholderTitle(raw.title, sid)) {
+      title = raw.title.trim();
+    } else if (opts.allowFallbackScan && (cls.isNative || opts.scanExternal)) {
+      const budget = opts._scanBudget;
+      if (!budget || budget.remaining > 0) {
+        const cached = this.heuristicTitleCache.get(sid);
+        const needDisk = !(cached && cached.mtime === Math.trunc(mtimeNum || 0));
+        if (!needDisk || !budget || budget.remaining > 0) {
+          if (needDisk && budget) budget.remaining -= 1;
+          const fb = this.resolveFallbackTitle(sid, mtimeNum, archived);
+          if (fb) {
+            title = fb;
+            autoTitled = true;
+          }
+        }
+      }
+    }
+
+    const framesNum = Number(raw.frames);
+    const msgCount = Number.isFinite(Number(raw.messageCount))
+      ? Number(raw.messageCount)
+      : (Number.isFinite(framesNum) && framesNum > 0 ? Math.max(0, framesNum - 1) : 0);
+
+    return {
+      ...raw,
+      id: sid,
+      source: cls.source,
+      isNative: cls.isNative,
+      title: title || null,
+      autoTitled,
+      titleLocked,
+      pinned: Boolean(ov.pinned),
+      createdAt: raw.createdAt ?? raw.t ?? updatedAt,
+      mtime: Number.isFinite(mtimeNum) && mtimeNum > 0 ? mtimeNum : updatedAt,
+      updatedAt,
+      messageCount: msgCount,
+      ...(archived ? { archived: true } : {}),
+    };
+  }
+
+  /**
+   * 批量规范化、兜底自动起标题并排序会话列表（置顶优先 → 活跃时间倒序）。
+   */
+  enrichSessions(rawList, opts = {}) {
+    const arr = Array.isArray(rawList) ? rawList : [];
+    const maxFallbackScan = Number.isFinite(Number(opts.maxFallbackScan)) ? Number(opts.maxFallbackScan) : 40;
+    const scanBudget = { remaining: Math.max(0, maxFallbackScan) };
+    const out = [];
+    for (const item of arr) {
+      const enriched = this.enrichSession(item, {
+        archived: Boolean(opts.archived),
+        allowFallbackScan: opts.allowFallbackScan !== false,
+        scanExternal: Boolean(opts.scanExternal),
+        _scanBudget: scanBudget,
+      });
+      if (enriched) out.push(enriched);
+    }
+    out.sort((a, b) => {
+      const pa = a.pinned ? 1 : 0;
+      const pb = b.pinned ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      const ta = Number(a.updatedAt || a.mtime || a.createdAt || 0);
+      const tb = Number(b.updatedAt || b.mtime || b.createdAt || 0);
+      return tb - ta;
+    });
+    return out;
   }
 }

@@ -67,24 +67,6 @@ export const EVENT_WRITE_DOMAIN = Object.freeze({
   ],
   note: '事件账只有这一份；manifest 之外的任何模块都不许 append 这些文件。只读的外来账不复制成第二份权威。',
 });
-
-// ═══════════════════════════════════════════════════════════════════════
-// 〇·二 · 受控多模态附件暂存写域（2026-12-06 · Phase 0）
-//
-// ★ 唯一写者：**core 自己**（src/session/attachment-store.mjs）。
-// ★ 目录固定落在 <AGENT_SOUL_DATA>/attachments，单附件落盘 <id>.bin + <id>.meta.json，
-//   严格经过文件头魔数校验与 8MB 上限约束；对外仅暴露轻量 AttachmentRef（严禁 stagedPath）。
-// ★ 只读模式（AGENT_SOUL_READONLY=1）下 POST /api/attachments/stage 一律返回 SOUL_READONLY 拒绝。
-// ═══════════════════════════════════════════════════════════════════════
-export const ATTACHMENT_WRITE_DOMAIN = Object.freeze({
-  id: 'attachment-stage/2026-12-06',
-  dirRel: 'attachments',
-  dirFrom: 'AGENT_SOUL_DATA',
-  soleWriter: 'agent-soul-core',
-  writerFile: 'src/session/attachment-store.mjs',
-  files: ['<id>.bin', '<id>.meta.json'],
-  note: '受控多模态附件内容寻址暂存域；仅允许经魔数校验的图像原子落盘，TTL 仅清已折叠检查点旧附件或孤儿附件。',
-});
 // ═══════════════════════════════════════════════════════════════════════
 // 一 · MCP：工具 × action
 //
@@ -244,6 +226,22 @@ export const MCP_WRITE_MANIFEST = {
       + '不落盘；两者都没有就回 QQ_STATE_UNCACHED —— 不会为了「有东西可读」去写一份缓存文件',
   },
 
+  // —— Aurabot 全局联动工具面（仅当内置 Aurabot 挂载且面板 bridge.dshTools=true 时动态暴露）——
+  aurabot_status: {
+    kind: 'read',
+    why: 'src/aurabot/src/core/bridge.js ops.info()：只读返回内置 Aurabot 在线态/开关/心情/已加载模块清单，不写盘、不发消息',
+  },
+  aurabot_qq_send: {
+    kind: 'write',
+    on: '*',
+    why: 'src/aurabot/src/core/bridge.js ops.send() → hub.deliver()：经白名单/总开关/试运行/outbox 向目标 QQ 好友或群发送真实外部消息',
+  },
+  aurabot_call: {
+    kind: 'write',
+    on: '*',
+    why: 'src/aurabot/src/core/bridge.js ops.call()：可调用 Aurabot 模块导出方法（含记忆写入/模块状态修改等副作用），统一按 write 管控',
+  },
+
   // —— 跨平台联邦通信协作（4 个一等工具）——
   soul_federation_peers: {
     kind: 'read',
@@ -279,12 +277,6 @@ export const MCP_WRITE_MANIFEST = {
     on: ['ack'],
     default: 'state',
     why: 'db/echo-graph-hmm.mjs：state/observe/reset 仅操作会话级内存临时权重（零写盘）；仅显式 action=ack 才向 echo-graph.db 写入 gn.calls + 1',
-  },
-  soul_companion_bus: {
-    kind: 'write',
-    on: ['emit', 'ask', 'invoke'],
-    default: 'status',
-    why: 'companion/bus.mjs：action=status/commands 为纯只读状态与指令清单（0 写盘）；action=emit 推桌宠气泡并可向陪伴会话写入 <=120 字 0-LLM 简记帧；action=ask 向陪伴会话发起受控伴聊模型请求；action=invoke 主动触发已注册的 @ 插件指令',
   },
 };
 
@@ -357,9 +349,15 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/chat/pair-code': '生成手机配对码（只在内存里，但它授权一台新设备）',
   'POST /api/chat/revoke': '撤销已配对的手机：改写 <dataDir>/chat-devices.json',
   'POST /api/pair': '手机通道兑换配对码：写 <dataDir>/chat-devices.json',
+  // ★ 2.6 记忆同步（agent-soul-memsync/v1）：手机通道的导入口与 7310 的本机开关
+  'POST /api/memory/import': '手机通道记忆同步导入一页：写 SQLite mo_ledger 导入批次 + mo_ledger_visibility，并改写 <dataDir>/memsync-state.json',
+  'POST /api/chat/memsync': '设置记忆同步 accept（off/pull/push/both）：写 <dataDir>/memsync-state.json',
+  'POST /api/chat/memsync/reset-epoch': '清掉某个手机来源的同步纪元（firstRowHash）：写 <dataDir>/memsync-state.json',
   'POST /api/avatars/active': '切换当前 Live2D 角色或默认舞台模式：写 <dataDir>/avatars/state.json',
   'POST /api/avatars/import': '导入 Live2D / 2.5D 角色立绘资源：写 <dataDir>/avatars/<id>/',
   'DELETE /api/avatars': '删除用户导入的角色立绘目录',
+  'POST /api/themes/active': '切换激活主题与视觉覆盖参数：原子写 <dataDir>/themes/state.json（并按需联动 <dataDir>/avatars/state.json）',
+  'POST /api/themes/import': '校验并导入自定义主题包与图片资产：写 <dataDir>/themes/<id>/',
   // ★ v1.4.0：插件微内核 / 原生 Harness / 跨平台联邦 / 双核自愈与 Rust 代理写面
   'POST /api/plugins/discover': '重新扫描并登记用户插件目录',
   'POST /api/plugins/scaffold': '在 <dataDir>/plugins/<id>/ 下创建热加载插件脚手架',
@@ -387,6 +385,7 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/echo/hmm/reset': '强制回收指定会话的临时图记忆权重',
   // ★ v1.6.0：Aurabot QQ 一键打通连接与内嵌 Harness 换气检查点压缩写面
   'POST /api/aurabot/qq-connect': '一键打通 Aurabot QQ / OneBot 连接：原子写 config.json 并热重连入出站通道',
+  'POST /api/internal/aurabot/turn': 'Pure-Rust AuraBot 内部回环回合回调：经 SocialToolGuard + Core AgentLoop/LlmClient 生成社交安全回复',
   'POST /api/harness/compact': '对指定原生 Harness 会话执行换气检查点压缩：只追加写入 summary 与审计事件帧',
   // ★ v2.0.0：图记忆跨平台织网 / 候选《墨》审核 / 会话模型与思考强度 / 四域库维护 / 灵魂方舟 Soul Ark
   'POST /api/echo/graph/enrich': '增量构建 echo-graph.db 三类跨平台拓扑桥边（mo_anchor / semantic_bridge / co_entity）',
@@ -399,23 +398,48 @@ export const HTTP_WRITE_ROUTES = {
   'POST /api/llm/probe-models': '按协议向指定模型端点发起模型探测（携带鉴权上下文与外呼请求）',
   'POST /api/llm/custom-providers': '增/改/删自定义模型供应商（DPAPI 存密 + 原子写 config.json + 热重载）',
   'POST /api/llm/provider-models': '更新指定供应商的快捷模型清单（原子写 config.json + 热重载）',
-  // ★ Desktop Pet Companion：桌宠独立轻量人格与偏好持久化（绝不修改主 config.json）
-  'POST /api/companion/persona': '保存桌宠独立精简人格文件 <dataDir>/companion-persona.md（可选切换 personaMode）',
-  'POST /api/companion/config': '保存桌宠偏好至 <dataDir>/companion-prefs.json（支持 DPAPI 加密语音密钥）',
-  'POST /api/companion/asr': '转写桌宠按键说话 16kHz WAV 语音（临时文件即时销毁，不留录音残余）',
-  // ★ Phase 1：桌宠双脑路线切换与后台委派固定工作会话控制写面
-  'POST /api/companion/brain-mode': '切换桌宠双脑路线（route_a / route_b）与附身绑定会话，持久化偏好并同步防自扰仲裁状态',
-  'POST /api/companion/delegation/abort': '中止后台委派固定工作会话当前运行任务（可选立即续跑排队任务）',
-  'POST /api/companion/delegation/replace': '覆写替换后台委派固定工作会话中的排队任务',
-  'POST /api/companion/delegation/close-modal': '关闭后台委派任务接管弹窗，写入 0-LLM delegated_task_closed 事件帧并按边界折叠与解除弹窗抑制',
-  // ★ Phase 0：受控多模态附件原始二进制暂存（魔数校验 + 8MB 上限 + 内容寻址原子落盘）
-  'POST /api/attachments/stage': '暂存原始二进制图像附件至 <dataDir>/attachments/<id>.bin 与 <id>.meta.json（只读模式一律拒写 SOUL_READONLY）',
-  // ★ Phase 2：会话级外部只读白名单授权（只读模式按写面拒绝 SOUL_READONLY，严禁授予写权限）
-  'POST /api/companion/grant-read-paths': '向指定会话的只读路径白名单追加经校验的外部文件/目录授权（严禁写权限，只读模式拒绝）',
-  // ★ Live2D 桌宠统一开放总线写面（0-Token 直推 + 陪伴会话模型请求；只读模式一律拒写 SOUL_READONLY）
-  'POST /api/companion/bus/emit': '向 Live2D 桌宠发起 0-Token 直接气泡/动作推送，并向活跃陪伴会话写入 <=120 字 0-LLM 简记帧',
-  'POST /api/companion/bus/ask': '向活跃陪伴会话串行发起受控伴聊模型请求（默认禁委派、限流与免打扰仲裁）',
-  'POST /api/companion/bus/invoke': '主动触发已注册到桌宠开放总线的 @ 插件小指令（支持 0-Token 气泡直推与简记落盘）',
+  // ★ v2.2：Artifact 审阅账本写面与原生认知哨兵写面
+  'POST /api/artifacts': '登记新 Artifact 元数据（含托管内联正文落盘）至 meta.sqlite artifacts 表',
+  'POST /api/cognitive/query': '融合 HMM 认知状态加权执行既视感召回与风险/经验提示',
+  'POST /api/cognitive/feedback': '记录认知哨兵采纳/忽略反馈并持久化至 DejaVu belief_events 与 HMM 图节点正反馈',
+  // ★ v2.5：无痛版本更新下载与应用写面 + 对话区一键优雅换气写面 + 社区皮肤中心打包/PR 写面
+  'POST /api/update/download': '从 GitHub 白名单域名流式下载指定发行版安装包与 SHA256SUMS.txt 至 <dataDir>/updates/',
+  'POST /api/update/apply': '校验 SHA256 后打开更新目录、启动安装包或触发便携版就地更新脚本',
+  'POST /api/context/huanqi': '对指定原生会话执行一键优雅换气检查点压缩：追加写入 summary 帧',
+  'POST /api/themes/package': '校验并打包用户主题为 .soultheme 单文件落盘至 <dataDir>/themes/exports/',
+  'POST /api/themes/prepare-pr': '生成符合 v4main 规范的 themes/<slug>/ 投稿目录与 PR 模板落盘至 <dataDir>/themes/pr-submissions/',
+  'POST /api/themes/validate-microrig': '只读校验本地 .microrig 活体包魔数/清单/隐私红线（POST 传路径故需鉴权）',
+  // ★ v2.6：在线社区主题商店与 GitHub CLI 社区协作（一键反馈提 Issue / 主题 PR / 脱敏诊断快照）
+  'POST /api/themes/store/install': '从白名单 GitHub 域名拉取并校验 WCAG/体积/隐私后安装社区主题至 <dataDir>/themes/',
+  'POST /api/themes/store/uninstall': '卸载用户已安装的社区主题（内置主题不可删除）',
+  'POST /api/themes/store/external-asset': '按需下载并校验 SHA256 后安全解压外置主题大资源（如 P3R 4K 壁纸包）至用户壁纸目录',
+  'POST /api/github/install-hint': '返回 GitHub CLI (gh) 一键安装与 OAuth 登录指引',
+  'POST /api/github/auth-login': '安全唤起本机 gh auth login --web 浏览器授权登录',
+  'POST /api/github/diagnostics': '收集强制经 privacy-guard 脱敏的系统诊断快照供提交 Issue 前预览',
+  'POST /api/github/issue': '双重脱敏后通过本机 gh CLI 创建 GitHub Issue（或降级生成预填 URL）',
+  'POST /api/github/theme-pr': '校验 WCAG/体积/隐私三门禁后通过 gh CLI 提交社区主题 PR 至 v4main',
+  // ★ v3.1：ECHO v3.1 可逆记忆自净 / 条件级负路由 / 元认知盲区地图写面
+  'POST /api/echo/v31/hygiene/scan': '触发 ECHO v3.1 历史脏库污染扫描（POST 操作入口，记录扫描遥测）',
+  'POST /api/echo/v31/hygiene/purify': '零删除可逆记忆自净：向旁路表 echo_hygiene_quarantine 写入隔离记录并沉降生态位',
+  'POST /api/echo/v31/hygiene/restore': '可逆恢复 echo_hygiene_quarantine 旁路表隔离条目（更新 restored_at）',
+  'POST /api/echo/v31/conditions': '向旁路表 mo_ledger_conditions 登记《墨》条件级负路由规则（零触碰 MO_APPEND_ONLY）',
+  'POST /api/echo/v31/blindspots/resolve': '将元认知盲区地图（echo-blindspots.json）指定主题标记为已解盲',
+  // ★ v3.1.1：ECHO 多底座 Embedding 升级体系（受控下载、底座激活与后台句窗向量构建写面）
+  'POST /api/echo/embedder/install': '从白名单镜像站按需流式下载旗舰向量底座（Qwen3-Embedding-0.6B ONNX INT8）至本地模型目录',
+  'POST /api/echo/embedder/activate': '原子写入 <dataDir>/echo-embedder.json 切换活跃向量底座（并可选启动后台句窗构建）',
+  'POST /api/echo/embedder/build-windows': '在后台非阻塞启动指定向量底座的句窗向量增量构建任务（绝不覆盖旧模型向量）',
+  // ★ v3.2.0：补全全部 ECHO v3 神经总线 / Darwin 进化 / ONNX Reranker 写面路由（100% 对齐 echo-query-http & reranker-http）
+  'POST /api/echo/kernel/recall': '交互式触发 ECHO v3 神经反射弧透视召回（L0/L1/L2，非只读态同步更新轨迹与盲区地图）',
+  'POST /api/echo/kernel/fitness/action': '人工生态位干预：置顶 L0 金牌 (pin) / 唤醒 L2 休眠 (wake) / 手动降噪休眠 (dormant) 并落盘 echo-fitness.json',
+  'POST /api/echo/darwin/evolve': '手动启动一轮 Darwin-ECHO 权重竞争进化并按双闸门落盘 echo-genome.json',
+  'POST /api/echo/darwin/rollback': '将 Darwin-ECHO 参数基因组一键原子回滚至历史任意一代',
+  'POST /api/echo/darwin/policy': '更新 Darwin-ECHO 每周空闲自动进化开关与单轮判官题数上限',
+  'POST /api/echo/reranker/install': '从受控白名单按需流式下载本机 Cross-Encoder 精排模型至 <dataDir>/models/reranker/',
+  'POST /api/echo/reranker/cancel': '取消进行中的精排模型按需下载并清理临时文件',
+  'POST /api/echo/reranker/uninstall': '安全卸载指定档位精排模型目录',
+  // ★ v3.2.0：原生 Preset 持久化与会话级 Preset / 按需 PTC 开关写面
+  'POST /api/harness/presets': '新增或更新自定义 Harness Preset 并原子写入 <dataDir>/harness-presets.json',
+  'POST /api/harness/session/preset': '设置指定会话的活跃 Preset 与按需 PTC 开关（social-readonly 下强制禁用 PTC）',
 };
 
 /** 带路径参数的 HTTP 写面模式（如 /api/sessions/:id/archive 等）。 */
@@ -438,11 +462,60 @@ export const HTTP_WRITE_ROUTE_PATTERNS = Object.freeze([
     pattern: /^\/api\/sessions\/[^/]+$/,
     why: '彻底删除活跃或已归档的会话目录（不可恢复）',
   },
+  {
+    method: 'PATCH',
+    route: 'PATCH /api/sessions/:id',
+    pattern: /^\/api\/sessions\/[^/]+$/,
+    why: '更新会话标题、置顶或归档状态（写 meta.json 与 _sessions.overlay.json）',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/artifacts/:id/review',
+    pattern: /^\/api\/artifacts\/[^/]+\/review$/,
+    why: '持久化 Artifact 审阅状态与行内批注并向关联会话上下文队列注入审阅反馈',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/steer',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/steer$/,
+    why: '向 Swarm 指定 Worker 或全体成员写入纠偏指令板报并尝试实时插话/唤醒',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/p/soul-swarm/swarms/:id/kill',
+    pattern: /^\/api\/p\/soul-swarm\/swarms\/[^/]+\/kill$/,
+    why: '安全终止 Swarm 指定 Worker 或整个 Swarm 实例并写入审计事件',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/steer',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/steer$/,
+    why: '统一向 Swarm / Committee 团队或指定成员写入纠偏指令并实时插话/唤醒',
+  },
+  {
+    method: 'POST',
+    route: 'POST /api/team/instances/:kind/:id/kill',
+    pattern: /^\/api\/team\/instances\/[^/]+\/[^/]+\/kill$/,
+    why: '统一安全终止 Swarm / Committee 指定成员或解散整个团队并记录审计事件',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/themes/:id',
+    pattern: /^\/api\/themes\/[^/]+$/,
+    why: '删除用户自定义主题包目录 <dataDir>/themes/<id>（内置主题返回 403 不可删除）',
+  },
+  {
+    method: 'DELETE',
+    route: 'DELETE /api/harness/presets/:id',
+    pattern: /^\/api\/harness\/presets\/[^/]+$/,
+    why: '删除用户自定义 Harness Preset 或还原被覆盖的内置 Preset（纯内置返回 400 保护）',
+  },
 ]);
 
 /** 控制面例外 —— 不属于写面，但必须在 manifest 里有一格（否则「manifest 外无隐式放行」这句话有洞）。 */
 export const HTTP_CONTROL_ROUTES = {
   'POST /api/shutdown': 'loopback-only 优雅关闭（index.mjs:362-396）：只认回环 + 只认 POST；只读模式不拦它',
+  'POST /api/system/restart-core': 'loopback-only + token 优雅重启 Core（落盘后以退出码 75 交由守护进程/自拉起重启）',
 };
 
 /** 「方法即读」的两条。★ 这一条有边界，写在下面 §三。 */
@@ -493,6 +566,8 @@ export const HTTP_GET_READ_ROUTES = [
   '/setup', '/pairing', '/vital', '/events', '/plugins',
   '/api/setup/status', '/api/chat/status', '/api/index/status', '/api/resources', '/api/capabilities',
   '/api/harnesses', '/api/sessions/search', '/api/avatars',
+  // ★ 2.6：记忆同步开关的只读视图（不生成 instance-id.json，只读状态文件）
+  '/api/chat/memsync',
   '/api/plugins', '/api/plugins/snapshots', '/api/harness/status',
   '/api/federation/peers', '/api/federation/topology', '/api/federation/messages', '/api/federation/inbox', '/api/federation/workspaces',
   '/api/p/dsh/status', '/api/p/watchdog/status', '/api/p/soul-echo-telemetry/status',
@@ -505,14 +580,26 @@ export const HTTP_GET_READ_ROUTES = [
   // ★ v2.0.0：图记忆 3D 星图拓扑 / 候选《墨》 / 可选模型与思考强度 / 引擎六槽位与缓存遥测 / 四域存储健康 / 灵魂方舟只读校验 / 应急健康页
   '/api/echo/graph/topology', '/api/echo/hmm/candidates', '/api/models',
   '/api/harness/engine', '/api/storage/health', '/api/ark/verify', '/health-ui',
-  // ★ Desktop Pet Companion：桌宠状态 / 独立轻量人格 / 偏好 / Phase 1 后台委派状态 / Phase 2 只读路径白名单查询 / 开放总线只读状态（0 写盘）
-  '/api/companion', '/api/companion/state', '/api/companion/persona', '/api/companion/config',
-  '/api/companion/delegation/status',
-  '/api/companion/grant-read-paths',
-  '/api/companion/bus/status',
-  '/api/companion/bus/commands',
-  // ★ Phase 0：受控多模态附件只读二进制回取（GET /api/attachments/:id）：0 写盘，且全方法强制 header-only x-soul-token 鉴权（严禁 query ?token=）
-  '/api/attachments',
+  // ★ v2.2.0：Artifact 只读列举与详情、工具完整输出按需只读拉取、Swarm 只读看板、原生团队与认知哨兵只读面
+  '/api/artifacts', '/api/p/soul-swarm/swarms',
+  '/api/team/overview', '/api/team/instances',
+  '/api/cognitive/overview', '/api/cognitive/timeline',
+  // ★ v2.4 / v2.5 / v2.6：主题中心、在线主题商店、GitHub CLI 状态、无痛检测更新与对话区肺活量只读视图
+  '/themes', '/api/themes', '/api/themes/store', '/api/github/status', '/api/update/check', '/api/update/download-status', '/api/context/vitals',
+  // ★ v3.1：ECHO v3.1 卫生治理总览、条件负路由清单与元认知盲区地图只读视图
+  '/api/echo/v31/overview', '/api/echo/v31/conditions', '/api/echo/v31/blindspots',
+  // ★ v3.1.1：ECHO 多底座 Embedding 硬件推荐、安装状态、句窗覆盖率与后台进度只读视图
+  '/api/echo/embedder/status',
+  // ★ v3.2.0：补全全部 ECHO v3 混合检索 / 神经总线 / Darwin / ONNX Reranker 只读视图（100% 对齐 echo-query-http & reranker-http）
+  '/api/echo/hybrid-search',
+  '/api/echo/kernel/status',
+  '/api/echo/kernel/traces',
+  '/api/echo/kernel/fitness',
+  '/api/echo/darwin/status',
+  '/api/echo/reranker/status',
+  // ★ v3.2.0：Harness 原生 Preset 列表与会话级预设只读视图
+  '/api/harness/presets',
+  '/api/harness/session/preset',
 ];
 
 /**

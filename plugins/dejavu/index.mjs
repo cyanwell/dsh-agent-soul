@@ -29,7 +29,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const meta = {
   id: 'dejavu',
   name: '既视感 3.0（认识卡召回 + 新会话记忆初始化）',
-  version: '3.0.0',
+  version: '3.1.0',
   description: 'AgentSoul v4 记忆激活与新会话连续性插件',
   license: 'MIT',
   ui: {
@@ -40,6 +40,7 @@ export const meta = {
 };
 
 export async function activate(ctx) {
+  const isReadonly = Boolean(ctx.readonly || (ctx.meta && ctx.meta.readonly) || process.env.AGENT_SOUL_READONLY === '1');
   const hostConfig = ctx.config || {};
   const dataDir = ctx.dataDir || hostConfig.dataDir || '';
   const pluginDataDir = ctx.pluginDataDir || (dataDir ? path.join(dataDir, 'plugins', 'dejavu', 'data') : '');
@@ -51,23 +52,27 @@ export async function activate(ctx) {
   const modelDir = resolveModelDir({ dataDir, hostConfig, pluginCfg });
   const uiHtmlPath = path.join(HERE, 'ui', 'dejavu.html');
 
-  // 初始化表结构（幂等，若复用既有 echo-graph.db 完整保留存量认识卡）
-  try {
-    const initDb = openSqlite(dbPath, { mode: 'readwrite' });
-    try { ensureDejaVuSchema(initDb); } finally { try { initDb.close(); } catch {} }
-  } catch (e) {
-    ctx.log('初始化既视感数据库异常：' + String(e?.message || e), 'warn');
+  // 初始化表结构（幂等，若复用既有 echo-graph.db 完整保留存量认识卡；只读模式绝不建库/写库）
+  if (!isReadonly) {
+    try {
+      const initDb = openSqlite(dbPath, { mode: 'readwrite' });
+      try { ensureDejaVuSchema(initDb); } finally { try { initDb.close(); } catch {} }
+    } catch (e) {
+      ctx.log('初始化既视感数据库异常：' + String(e?.message || e), 'warn');
+    }
   }
 
   const log = (msg, level = 'info') => {
     try { ctx.log(String(msg || ''), level); } catch {}
   };
 
-  const engine = createDejaVuEngine({
+  const sharedDejaVu = typeof ctx.getService === 'function' ? ctx.getService('__nativeDejaVu') : null;
+  const engine = (sharedDejaVu && sharedDejaVu.engine) || createDejaVuEngine({
     dbPath,
     modelDir,
     extraNonHumanPrefixes: pluginCfg.extraNonHumanPrefixes,
     config: pluginCfg.engine,
+    readonly: isReadonly,
     log,
   });
 
@@ -111,26 +116,50 @@ export async function activate(ctx) {
   ctx.registerService('dejavu', { engine, worker, continuity, dbPath, metaPath });
   ctx.registerService('dejavuContinuity', continuity);
 
+  let engineWarmed = Boolean(
+    (sharedDejaVu && sharedDejaVu.engine && (typeof engine.status !== 'function' || engine.status()?.ready !== false))
+    || (typeof engine.status === 'function' && engine.status()?.ready === true)
+  );
+  let warmInFlight = null;
+  const triggerWarmAsync = () => {
+    if (engineWarmed || warmInFlight || typeof engine.warm !== 'function') return;
+    warmInFlight = Promise.resolve()
+      .then(() => engine.warm())
+      .then(() => { engineWarmed = true; })
+      .catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'))
+      .finally(() => { warmInFlight = null; });
+  };
+
   // 1.5 注册 Harness <runtime_tail> 临时包尾提供者（适配上游 PR #39；老版本宿主无此方法时自动兼容跳过）
   //     触发认识卡主动推送时只进本次请求末尾的 <runtime_tail> 段，不落盘、不破坏前缀缓存
   if (typeof ctx.registerTailProvider === 'function') {
     ctx.registerTailProvider({
       id: 'dejavu-card',
-      timeoutMs: 1200,
+      timeoutMs: 3000,
       handler: async ({ sessionId = '', latestUserText = '' } = {}) => {
         const text = String(latestUserText || '').trim();
         if (!text) return null;
-        const r = await engine.recall({
-          text,
-          sessionId: String(sessionId || ''),
-          dryRun: false,
-        });
-        if (!r || !r.hit || !r.hint) return null;
-        return {
-          id: 'dejavu-card',
-          title: '既视感认识卡',
-          text: String(r.hint),
-        };
+        // 未预热完成时直接安全返回（异步触发后台预热），避免冷加载 ONNX 拖垮首轮对话
+        const readyNow = engineWarmed || (typeof engine.status === 'function' && engine.status()?.ready === true);
+        if (!readyNow) {
+          if (!isReadonly) triggerWarmAsync();
+          return null;
+        }
+        try {
+          const r = await engine.recall({
+            text,
+            sessionId: String(sessionId || ''),
+            dryRun: false,
+          });
+          if (!r || !r.hit || !r.hint) return null;
+          return {
+            id: 'dejavu-card',
+            title: '既视感认识卡',
+            text: String(r.hint),
+          };
+        } catch {
+          return null;
+        }
       },
     });
   }
@@ -143,6 +172,7 @@ export async function activate(ctx) {
     dbPath,
     dataDir,
     uiHtmlPath,
+    readonly: isReadonly,
     log,
   });
   ctx.registerRoute('*', '/api/p/dejavu', httpHandler);
@@ -243,13 +273,15 @@ export async function activate(ctx) {
     handler: async (args = {}) => continuity.preview(args || {}),
   });
 
-  // 4. 后台预热与受管异步工人
-  ctx.setTimeout(() => {
-    engine.warm().catch((e) => log('[dejavu] 预热跳过（向量模型不可用或延迟加载）：' + String(e?.message || e).slice(0, 120), 'warn'));
-  }, 1500);
+  // 4. 后台预热与受管异步工人（只读模式绝不启动后台写库工人）
+  if (!isReadonly) {
+    ctx.setTimeout(() => {
+      triggerWarmAsync();
+    }, 1500);
 
-  if (pluginCfg.worker.enabled !== false) {
-    worker.start();
+    if (pluginCfg.worker.enabled !== false) {
+      worker.start();
+    }
   }
 
   ctx.onDispose(() => {

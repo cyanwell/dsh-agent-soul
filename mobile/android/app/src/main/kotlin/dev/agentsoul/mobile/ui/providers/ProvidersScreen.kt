@@ -1,19 +1,10 @@
 package dev.agentsoul.mobile.ui.providers
 
-import dev.agentsoul.mobile.ui.theme.SoulSpacing
-
 import android.app.Application
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.draw.clip
-import dev.agentsoul.mobile.ui.theme.widgetShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,8 +42,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.agentsoul.mobile.core.KeyState
 import dev.agentsoul.mobile.core.LlmReadiness
 import dev.agentsoul.mobile.core.ModelSelection
-import dev.agentsoul.mobile.core.ModelOverride
-import dev.agentsoul.mobile.core.ModelProfileView
 import dev.agentsoul.mobile.core.ProbeInput
 import dev.agentsoul.mobile.core.ProviderInput
 import dev.agentsoul.mobile.core.ProviderView
@@ -60,7 +49,6 @@ import dev.agentsoul.mobile.core.SoulEngine
 import dev.agentsoul.mobile.core.SoulException
 import dev.agentsoul.mobile.ui.EngineVm
 import dev.agentsoul.mobile.ui.ErrorLine
-import dev.agentsoul.mobile.ui.components.SoulChip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -85,55 +73,14 @@ data class CustomDraft(
     val editing: Boolean = false,
     val id: String = "",
     val name: String = "",
-    /** openai / anthropic / gemini，默认 openai 兼容。 */
-    val protocol: String = "openai",
     val baseUrl: String = "",
     val model: String = "",
     /** 用户自己改过标识就不再自动生成。 */
     val idTouched: Boolean = false,
 ) {
     companion object {
-        fun of(p: ProviderView) = CustomDraft(
-            editing = true,
-            id = p.id,
-            name = p.name,
-            protocol = p.protocol.trim().lowercase().ifEmpty { "openai" },
-            baseUrl = p.baseUrl,
-            model = p.defaultModel,
-            idTouched = true,
-        )
+        fun of(p: ProviderView) = CustomDraft(editing = true, id = p.id, name = p.name, baseUrl = p.baseUrl, model = p.defaultModel, idTouched = true)
     }
-}
-
-/** 自定义供应商能选的协议（soul-llm 三种都实现了）：引擎认的写法 → 表单上的名字。 */
-private val CUSTOM_PROTOCOLS = listOf("openai" to "OpenAI 兼容", "anthropic" to "Anthropic Messages", "gemini" to "Gemini")
-
-/** 协议的显示名；不认识的原样显示。 */
-internal fun protocolLabel(protocol: String): String = when (protocol.trim().lowercase()) {
-    "", "openai" -> "OpenAI 兼容"
-    "anthropic" -> "Anthropic"
-    "gemini" -> "Gemini"
-    else -> protocol
-}
-
-/** 思考挡位的中文（引擎认的仍是 off / low / medium / high / max）。 */
-internal fun effortLabel(effort: String): String = when (effort) {
-    "off" -> "关"
-    "low" -> "低"
-    "medium" -> "中"
-    "high" -> "高"
-    "max" -> "最高"
-    else -> effort
-}
-
-/**
- * 选模型时带的思考强度（A31）：模型不支持思考（或能力查不到）就不发，传 null；
- * 支持时沿用当前已选的挡位（这个模型也有这一挡才行），否则用它的默认挡。
- */
-internal fun pickEffort(profile: ModelProfileView?, current: String?): String? = when {
-    profile == null || !profile.supportsReasoning -> null
-    current != null && (current == "off" || current in profile.reasoningEfforts) -> current
-    else -> profile.defaultReasoningEffort
 }
 
 /** 内置预设的别名（与 soul-llm 预设表一致）：自定义供应商不能占用。撞了引擎也会拦，这里只是提前避开。 */
@@ -161,14 +108,6 @@ class ProvidersVm(app: Application) : EngineVm(app) {
     private val _ui = MutableStateFlow(ProvidersUi())
     val ui: StateFlow<ProvidersUi> = _ui.asStateFlow()
 
-    // —— 逐模型能力（UI-CONTRACT §1.10）——
-    // 放在 init 前面：init 里的 refresh() 在 IO 线程上就会用到它们
-    private val _profiles = MutableStateFlow<Map<String, ModelProfileView>>(emptyMap())
-    val profiles: StateFlow<Map<String, ModelProfileView>> = _profiles.asStateFlow()
-    private val _fieldError = MutableStateFlow<Pair<String, String>?>(null)
-    /** 覆写被 Rust 拒绝时点名的字段（camelCase）和原因。 */
-    val fieldError: StateFlow<Pair<String, String>?> = _fieldError.asStateFlow()
-
     init {
         refresh()
     }
@@ -182,8 +121,6 @@ class ProvidersVm(app: Application) : EngineVm(app) {
             val want = select ?: u.selected ?: r.provider
             u.copy(providers = list, readiness = r, selected = if (list.any { it.id == want }) want else r.provider)
         }
-        // 正在用的模型的能力：思考挡位那一排要用；取不到就不显示那一排，不报错
-        if (r.model.isNotBlank()) runCatching { e.modelProfile(r.provider, r.model) }.getOrNull()?.let(::put)
     }
 
     /** 做一件事：先显示进度，成功显示结果；失败时清掉进度，错误由 [error] 显示。 */
@@ -233,32 +170,20 @@ class ProvidersVm(app: Application) : EngineVm(app) {
         }
     }
 
-    /** 点一个模型就选用，思考强度按 [pickEffort] 带上（先查这个模型的能力，同步调用，在 IO 线程上）。 */
     fun select(id: String, model: String) = act(null) { e ->
-        val prof = runCatching { e.modelProfile(id, model) }.getOrNull()
-        prof?.let(::put)
-        val effort = pickEffort(prof, e.status().llm.reasoningEffort)
-        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = effort))
+        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = null))
         load(e, id)
         val name = _ui.value.providers.firstOrNull { it.id == id }?.name ?: id
-        val think = r.reasoningEffort?.let { " · 思考 ${effortLabel(it)}" } ?: ""
-        if (r.ready) "已选用：$name / ${r.model}$think" else "已选用，但还不能用：${r.reason}"
+        if (r.ready) "已选用：$name / ${r.model}" else "已选用，但还不能用：${r.reason}"
     }
 
-    /** 给正在用的模型换思考挡位（A31 前一半；会话级覆写等 FFI 17）。 */
-    fun setEffort(id: String, model: String, effort: String) = act(null) { e ->
-        val r = e.selectModel(ModelSelection(provider = id, model = model, reasoningEffort = effort))
-        load(e, id)
-        "思考强度：${effortLabel(r.reasoningEffort ?: effort)}，下一步起生效"
-    }
-
-    /** 保存自定义供应商（协议可选 OpenAI 兼容 / Anthropic Messages / Gemini）；成功后关掉表单，并把它选进下面的卡片。 */
+    /** 保存自定义供应商（只有 openai 兼容协议）；成功后关掉表单，并把它选进下面的卡片。 */
     fun saveCustom(d: CustomDraft, key: String, onSaved: () -> Unit) = act(null) { e ->
         val v = e.saveProvider(
             ProviderInput(
                 id = d.id.trim(),
                 name = d.name.trim(),
-                protocol = d.protocol,
+                protocol = "openai",
                 baseUrl = d.baseUrl.trim(),
                 model = d.model.trim().ifEmpty { null },
                 models = null,
@@ -269,31 +194,6 @@ class ProvidersVm(app: Application) : EngineVm(app) {
         _ui.update { it.copy(probed = emptyList(), probedFor = null) }
         withContext(Dispatchers.Main) { onSaved() }
         "已保存「${v.name}」。下一步：测试连接，或者探测模型后点一个选用"
-    }
-
-    private fun put(v: ModelProfileView) = _profiles.update { it + ("${v.provider}/${v.model}" to v) }
-
-    fun loadProfile(id: String, model: String) = io { e -> put(e.modelProfile(id, model)) }
-
-    fun saveOverride(o: ModelOverride) = act(null) { e ->
-        _fieldError.value = null
-        val v = try {
-            e.setModelOverride(o)
-        } catch (x: SoulException.Invalid) {
-            _fieldError.value = x.field to x.detail
-            throw x
-        }
-        put(v)
-        // 覆写里的默认挡位优先于选模型时的挡位：生效的挡位可能变了，重读一次
-        _ui.update { it.copy(readiness = e.status().llm) }
-        "已保存「${v.name}」的模型配置，下一步起生效"
-    }
-
-    fun clearOverride(id: String, model: String) = act(null) { e ->
-        _fieldError.value = null
-        put(e.clearModelOverride(id, model))
-        _ui.update { it.copy(readiness = e.status().llm) }
-        "已恢复默认"
     }
 
     fun removeCustom(id: String) = act(null) { e ->
@@ -313,8 +213,8 @@ private fun keyLabel(p: ProviderView): String = when (p.keyState) {
 
 @Composable
 private fun SectionCard(title: String, content: @Composable () -> Unit) {
-    dev.agentsoul.mobile.ui.components.SoulCard(Modifier.fillMaxWidth(), padding = 0.dp) {
-        Column(Modifier.padding(SoulSpacing.gutter), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
             content()
         }
@@ -333,34 +233,38 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
     val current = ui.providers.firstOrNull { it.id == ui.selected }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = SoulSpacing.gutter, vertical = SoulSpacing.m),
-        verticalArrangement = Arrangement.spacedBy(SoulSpacing.itemX),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("供应商与密钥", style = MaterialTheme.typography.titleLarge)
         ReadinessLine(ui)
         if (draft == null) ErrorLine(err) { vm.dismissError() }
         ui.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("providers_notice")) }
 
-        // 供应商快速选型网格（电脑端 settings_panel.rs:3326-3375）：预设在前、自定义在后，手机上 2 列（宽屏 3 列）
-        SectionCard("模型供应商快速选型") {
+        SectionCard("内置供应商") {
+            BuiltinPicker(builtins, selected = current?.takeIf { it.preset }, onPick = vm::choose)
             Text(
-                "点一张卡片看详情、存 key、探测模型。OpenAI 兼容、Anthropic、Gemini 三种协议手机上都能用；" +
-                    "中转站、自建服务请加「自定义供应商」，并选对它用的协议。",
+                "Claude 官方、Gemini 官方和 DeepSeek 的 Anthropic 接口要等协议做完才能用。中转站、自建服务请用下面的「自定义供应商」。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            ProviderGrid(
-                list = builtins + customs,
-                selected = ui.selected,
-                onPick = vm::choose,
-                onEdit = { p ->
-                    vm.dismissError()
-                    draft = CustomDraft.of(p)
-                },
-                onDelete = { confirmDelete = it },
-            )
+        }
+
+        SectionCard("自定义供应商（中转站 / 自建服务，openai 兼容）") {
             if (customs.isEmpty()) {
-                Text("还没有自定义供应商。中转站或自建服务的 Base URL 一般形如 https://relay.example.com/v1。", style = MaterialTheme.typography.bodySmall)
+                Text("还没有。中转站或自建服务的 Base URL 一般形如 https://relay.example.com/v1。", style = MaterialTheme.typography.bodySmall)
+            }
+            customs.forEach { p ->
+                CustomRow(
+                    p = p,
+                    selected = p.id == ui.selected,
+                    onClick = { vm.choose(p.id) },
+                    onEdit = {
+                        vm.dismissError()
+                        draft = CustomDraft.of(p)
+                    },
+                    onDelete = { confirmDelete = p },
+                )
             }
             OutlinedButton(
                 onClick = {
@@ -408,90 +312,67 @@ fun ProvidersScreen(vm: ProvidersVm = viewModel()) {
 private fun ReadinessLine(ui: ProvidersUi) {
     val r = ui.readiness ?: return
     val name = ui.providers.firstOrNull { it.id == r.provider }?.name ?: r.provider
-    val think = r.reasoningEffort?.let { " · 思考 ${effortLabel(it)}" } ?: ""
     Text(
-        if (r.ready) "正在使用：$name / ${r.model}$think · 可以对话" else "正在使用：$name / ${r.model}$think · 还不能用：${r.reason ?: "没配好"}",
+        if (r.ready) "正在使用：$name / ${r.model} · 可以对话" else "正在使用：$name / ${r.model} · 还不能用：${r.reason ?: "没配好"}",
         style = MaterialTheme.typography.bodyMedium,
         color = if (r.ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
         modifier = Modifier.testTag("providers_readiness"),
     )
 }
 
-/** 供应商卡片网格：每张卡显示名称、标识、key 状态或「协议还没做」，正在用的带标记；自定义的卡片右下有编辑、删除。 */
 @Composable
-private fun ProviderGrid(
-    list: List<ProviderView>,
-    selected: String?,
-    onPick: (String) -> Unit,
-    onEdit: (ProviderView) -> Unit,
-    onDelete: (ProviderView) -> Unit,
-) {
-    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth().testTag("providers_grid")) {
-        val cols = if (maxWidth >= 560.dp) 3 else 2
-        Column(verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-            list.chunked(cols).forEach { row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-                    row.forEach { p ->
-                        ProviderCard(p, selected = p.id == selected, onPick = onPick, onEdit = onEdit, onDelete = onDelete, modifier = Modifier.weight(1f))
-                    }
-                    repeat(cols - row.size) { Box(Modifier.weight(1f)) }
+private fun BuiltinPicker(list: List<ProviderView>, selected: ProviderView?, onPick: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth().testTag("providers_builtin")) {
+            Text(
+                selected?.let { "${it.name}（${it.id}）" } ?: "选一个内置供应商",
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(" ▾")
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            list.forEach { p ->
+                val state = when {
+                    !p.protocolSupported -> "协议还没做"
+                    else -> keyLabel(p)
                 }
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(p.name + if (p.active) " · 使用中" else "")
+                            Text("${p.id} · $state", style = MaterialTheme.typography.labelSmall)
+                        }
+                    },
+                    onClick = {
+                        open = false
+                        onPick(p.id)
+                    },
+                    enabled = p.protocolSupported,
+                    modifier = Modifier.testTag("builtin_item_${p.id}"),
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ProviderCard(
-    p: ProviderView,
-    selected: Boolean,
-    onPick: (String) -> Unit,
-    onEdit: (ProviderView) -> Unit,
-    onDelete: (ProviderView) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val pal = dev.agentsoul.mobile.ui.theme.Soul.palette
-    val t = dev.agentsoul.mobile.ui.theme.Soul.type
-    val shape = pal.widgetShape()
-    val enabled = p.protocolSupported
-    val accent = if (p.active) pal.ok else pal.accentPrimary
-    Column(
-        modifier
-            .heightIn(min = 76.dp)
-            .clip(shape)
-            .background(if (selected) dev.agentsoul.mobile.ui.theme.mix(pal.surface2, accent, 0.16f) else pal.surface2)
-            .border(if (selected) 1.5.dp else pal.borderWidth.dp, if (selected) accent else pal.hairline, shape)
-            .clickable(enabled = enabled) { onPick(p.id) }
-            .padding(SoulSpacing.itemX)
-            .testTag(if (p.preset) "builtin_item_${p.id}" else "custom_item_${p.id}"),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+private fun CustomRow(p: ProviderView, selected: Boolean, onClick: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).testTag("custom_item_${p.id}"),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(p.name, style = t.body.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold, color = if (enabled) pal.textPrimary else pal.textMuted), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(p.id, style = t.micro.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        val state = when {
-            !p.protocolSupported -> "协议还没做"
-            p.active -> "使用中 · " + keyLabel(p)
-            else -> keyLabel(p)
+        Column(Modifier.weight(1f).padding(vertical = 4.dp)) {
+            Text((if (selected) "▶ " else "") + p.name + if (p.active) " · 使用中" else "", style = MaterialTheme.typography.bodyMedium)
+            Text("${p.baseUrl} · ${keyLabel(p)}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(
-            state,
-            style = t.micro.copy(
-                color = when {
-                    !enabled -> pal.textMuted
-                    p.active -> pal.ok
-                    p.keyState == KeyState.NEEDS_REENTRY -> pal.err
-                    else -> pal.textSecondary
-                },
-            ),
-        )
-        if (p.custom) {
-            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.xs)) {
-                TextButton(onClick = { onEdit(p) }) { Text("编辑", style = t.caption) }
-                TextButton(onClick = { onDelete(p) }, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除", style = t.caption.copy(color = pal.err)) }
-            }
-        }
+        TextButton(onClick = onEdit) { Text("编辑") }
+        TextButton(onClick = onDelete, modifier = Modifier.testTag("custom_delete_${p.id}")) { Text("删除") }
     }
 }
+
 @Composable
 private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
     // 明文 key 只在这个输入框里待到点「保存 key」为止，提交后立刻清空；用 remember，不进可保存的界面状态
@@ -500,7 +381,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
     SectionCard("当前选中：${p.name}") {
         Text("地址：${p.baseUrl}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("provider_base_url"))
         Text(
-            "协议：" + (if (p.protocolSupported) protocolLabel(p.protocol) else "${p.protocol}（手机端还没实现）") + " · " + keyLabel(p),
+            "协议：" + (if (p.protocolSupported) "openai 兼容" else "${p.protocol}（手机端还没实现）") + " · " + keyLabel(p),
             style = MaterialTheme.typography.bodySmall,
             color = if (p.keyState == KeyState.NEEDS_REENTRY) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         )
@@ -511,7 +392,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 label = { Text(if (p.keyState == KeyState.STORED) "API Key（已保存；重新填会覆盖）" else "API Key（只存加密后的密文）") },
                 modifier = Modifier.fillMaxWidth().testTag("provider_key"),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         vm.saveKey(p.id, key.text.toString())
@@ -525,7 +406,7 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
                 }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { vm.test(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_test")) { Text("测试连接") }
             OutlinedButton(onClick = { vm.probe(p.id) }, enabled = p.protocolSupported && !ui.working, modifier = Modifier.testTag("provider_probe")) { Text("探测模型") }
         }
@@ -543,104 +424,20 @@ private fun ProviderDetail(p: ProviderView, ui: ProvidersUi, vm: ProvidersVm) {
         }
         val shown = models.filter { filter.isBlank() || it.contains(filter.trim(), ignoreCase = true) }.take(40)
         if (shown.isNotEmpty()) Text("点一个模型就选用：", style = MaterialTheme.typography.labelMedium)
-        val profiles by vm.profiles.collectAsStateWithLifecycle()
-        val fieldError by vm.fieldError.collectAsStateWithLifecycle()
-        var editing by rememberSaveable(p.id) { mutableStateOf<String?>(null) }
         shown.forEach { m ->
             val using = ui.readiness?.let { it.provider == p.id && it.model == m } == true
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    Modifier.weight(1f).clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = SoulSpacing.s).testTag("provider_model_$m"),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(m + if (using) "（正在使用）" else "", style = MaterialTheme.typography.bodyMedium)
-                }
-                // 逐模型能力（电脑端 settings_panel.rs:4186-4310 每行的「配置」）
-                TextButton(
-                    onClick = {
-                        editing = if (editing == m) null else m
-                        if (editing == m) vm.loadProfile(p.id, m)
-                    },
-                    modifier = Modifier.testTag("provider_model_cfg_$m"),
-                ) { Text(if (editing == m) "收起" else "配置") }
-            }
-            // 思考强度（A31）：只给正在用、而且支持思考的模型显示；不支持思考的不显示，选用时也不发挡位
-            if (using) {
-                profiles["${p.id}/$m"]?.takeIf { it.supportsReasoning }?.let { prof ->
-                    // using 为真时 readiness 一定不为空（编译器据此智能转换）
-                    EffortRow(prof, current = ui.readiness.reasoningEffort, working = ui.working) { vm.setEffort(p.id, m, it) }
-                }
-            }
-            if (editing == m) {
-                profiles["${p.id}/$m"]?.let { prof ->
-                    dev.agentsoul.mobile.ui.harness.ProfileBadges(prof)
-                    dev.agentsoul.mobile.ui.harness.ModelHarnessEditor(
-                        v = prof,
-                        working = ui.working,
-                        fieldError = fieldError,
-                        onSave = { vm.saveOverride(it) },
-                        onReset = { vm.clearOverride(p.id, m) },
-                    )
-                } ?: Text("读取中……", style = MaterialTheme.typography.bodySmall)
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = p.protocolSupported && !ui.working) { vm.select(p.id, m) }.padding(vertical = 6.dp).testTag("provider_model_$m"),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(if (using) "● " else "○ ", color = if (using) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(m + if (using) "（正在使用）" else "", style = MaterialTheme.typography.bodyMedium)
             }
         }
         if (models.size > shown.size) Text("还有 ${models.size - shown.size} 个，输入关键字筛选", style = MaterialTheme.typography.labelSmall)
     }
 }
 
-/**
- * 思考强度一排：「关」+ 这个模型支持的挡位。选中的是当前挡位，还没指定时按模型的默认挡。
- * 这个模型的「配置」里定了默认挡位时，请求按那一挡发（UI-CONTRACT §1.10），这里置灰并说明。
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun EffortRow(prof: ModelProfileView, current: String?, working: Boolean, onPick: (String) -> Unit) {
-    val pinned = !prof.userOverride?.defaultReasoningEffort.isNullOrBlank()
-    val chosen = current ?: prof.defaultReasoningEffort
-    Column(
-        Modifier.fillMaxWidth().padding(start = SoulSpacing.l, bottom = SoulSpacing.s).testTag("provider_effort_row"),
-        verticalArrangement = Arrangement.spacedBy(SoulSpacing.xs),
-    ) {
-        Text("思考强度", style = MaterialTheme.typography.labelMedium)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            (listOf("off") + prof.reasoningEfforts).distinct().forEach { e ->
-                SoulChip(
-                    effortLabel(e),
-                    selected = chosen == e,
-                    onClick = { if (current != e) onPick(e) },
-                    enabled = !working && !pinned,
-                    modifier = Modifier.testTag("provider_effort_$e"),
-                )
-            }
-        }
-        when {
-            pinned -> Text("这个模型的「配置」里定了默认挡位，请求按那一挡发；要换挡请到「配置」里改。", style = MaterialTheme.typography.bodySmall)
-            current == null -> Text("还没指定挡位：现在请求里不带思考参数，由服务商按它的默认来。点一挡就按那一挡发。", style = MaterialTheme.typography.bodySmall)
-        }
-    }
-}
-
-/** 表单里随协议变的说明、地址示例和模型示例。局域网 Ollama 免 key 只认 openai 协议（soul-llm is_keyless），所以只在 openai 下提。 */
-private fun protocolHints(protocol: String): Triple<String, String, String> = when (protocol) {
-    "anthropic" -> Triple(
-        "Anthropic Messages 接口：Claude 官方，或者提供这种接口的中转站。",
-        "https://api.anthropic.com",
-        "如 claude-sonnet-4-5",
-    )
-    "gemini" -> Triple(
-        "Gemini generateContent 接口：Gemini 官方，或者提供这种接口的中转站。",
-        "https://generativelanguage.googleapis.com/v1beta",
-        "如 gemini-2.5-flash",
-    )
-    else -> Triple(
-        "任何 OpenAI 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。",
-        "https://relay.example.com/v1",
-        "如 deepseek-v4.1-flash",
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CustomDialog(
     initial: CustomDraft,
@@ -659,24 +456,12 @@ private fun CustomDialog(
     val urlOk = url.startsWith("http://") || url.startsWith("https://")
     val idOk = ID_RULE.matches(id)
     val canSave = d.name.isNotBlank() && urlOk && d.model.isNotBlank() && idOk && !working
-    val (intro, urlExample, modelExample) = protocolHints(d.protocol)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (d.editing) "编辑自定义供应商" else "添加自定义供应商") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(SoulSpacing.m)) {
-                Text("协议", style = MaterialTheme.typography.labelMedium)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CUSTOM_PROTOCOLS.forEach { (value, label) ->
-                        SoulChip(
-                            label,
-                            selected = d.protocol == value,
-                            onClick = { d = d.copy(protocol = value) },
-                            modifier = Modifier.testTag("custom_protocol_$value"),
-                        )
-                    }
-                }
-                Text(intro, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("custom_protocol_hint"))
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("任何 openai 兼容的地址都行：中转站、公司网关、局域网里的 Ollama。", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(
                     value = d.name,
                     onValueChange = { d = d.copy(name = it) },
@@ -688,7 +473,7 @@ private fun CustomDialog(
                     value = d.baseUrl,
                     onValueChange = { d = d.copy(baseUrl = it) },
                     label = { Text("Base URL") },
-                    placeholder = { Text(urlExample) },
+                    placeholder = { Text("https://relay.example.com/v1") },
                     singleLine = true,
                     isError = url.isNotEmpty() && !urlOk,
                     supportingText = { if (url.isNotEmpty() && !urlOk) Text("要以 http:// 或 https:// 开头") },
@@ -699,7 +484,7 @@ private fun CustomDialog(
                     value = d.model,
                     onValueChange = { d = d.copy(model = it) },
                     label = { Text("默认模型") },
-                    placeholder = { Text(modelExample) },
+                    placeholder = { Text("如 deepseek-v4.1-flash") },
                     supportingText = { Text("保存后也能探测模型再选") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("custom_model"),
@@ -723,11 +508,7 @@ private fun CustomDialog(
             }
         },
         confirmButton = {
-            Button(onClick = {
-                onSave(d.copy(id = id), key.text.toString())
-                // key 明文只待到提交为止：保存失败也清掉（UI-CONTRACT §3.1 第 4 条），失败时请重新填
-                key.clearText()
-            }, enabled = canSave, modifier = Modifier.testTag("custom_save")) { Text("保存") }
+            Button(onClick = { onSave(d.copy(id = id), key.text.toString()) }, enabled = canSave, modifier = Modifier.testTag("custom_save")) { Text("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
     )

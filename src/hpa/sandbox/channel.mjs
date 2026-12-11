@@ -42,10 +42,25 @@ export class ChannelSandbox {
     this._crashedWith = null;
     this._resolveReady = null;
     this._rejectReady = null;
+    this._awaitingReady = false;
+  }
+
+  /** 根据是否有在飞操作（等待 ready 或 pending RPC）动态 ref/unref 传输层，既防提前退出又防空闲挂死 */
+  _syncTransportRef() {
+    if (!this.transport) return;
+    const busy = !this._closed && (this._awaitingReady || this._pending.size > 0);
+    try {
+      if (busy) {
+        if (typeof this.transport.ref === 'function') this.transport.ref();
+      } else if (typeof this.transport.unref === 'function') {
+        this.transport.unref();
+      }
+    } catch { /* ignore */ }
   }
 
   /** 起传输线并等沙箱报 ready */
   async start() {
+    this._awaitingReady = true;
     const ready = new Promise((resolve, reject) => {
       this._resolveReady = resolve;
       this._rejectReady = reject;
@@ -56,8 +71,14 @@ export class ChannelSandbox {
       onError: (e) => this._fail(e),
       onClose: () => this._close(SANDBOX_CODES.SANDBOX_TERMINATED),
     });
+    this._syncTransportRef();
 
-    await ready;
+    try {
+      await ready;
+    } finally {
+      this._awaitingReady = false;
+      this._syncTransportRef();
+    }
     return this;
   }
 
@@ -73,17 +94,20 @@ export class ChannelSandbox {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(id);
+        this._syncTransportRef();
         reject(hpaError(SANDBOX_CODES.SANDBOX_TIMEOUT, `沙箱操作 ${op} 超时（${this.timeoutMs}ms）`));
       }, this.timeoutMs);
       if (timer.unref) timer.unref();
 
       this._pending.set(id, { resolve, reject, timer });
+      this._syncTransportRef();
 
       try {
         this._send(opMessage(id, op, payload));
       } catch (e) {
         this._pending.delete(id);
         clearTimeout(timer);
+        this._syncTransportRef();
         reject(hpaError(SANDBOX_CODES.SANDBOX_CRASHED, `发给沙箱失败：${(e && e.message) || e}`));
       }
     });
@@ -119,7 +143,12 @@ export class ChannelSandbox {
     if (!m || typeof m !== 'object') return;
 
     if (m.t === MSG.READY) {
-      if (this._resolveReady) this._resolveReady();
+      this._awaitingReady = false;
+      const res = this._resolveReady;
+      this._resolveReady = null;
+      this._rejectReady = null;
+      this._syncTransportRef();
+      if (res) res();
       return;
     }
 
@@ -128,6 +157,7 @@ export class ChannelSandbox {
       if (!p) return;
       this._pending.delete(m.id);
       clearTimeout(p.timer);
+      this._syncTransportRef();
       if (m.ok) p.resolve(m.value === undefined ? null : m.value);
       else p.reject(hpaError((m.error && m.error.code) || SANDBOX_CODES.SANDBOX_OP_FAILED, (m.error && m.error.message) || '沙箱操作失败'));
       return;
@@ -174,15 +204,18 @@ export class ChannelSandbox {
   /** 收敛：所有在飞的请求一起失败，ready 也失败 */
   _crash(code, message) {
     this._closed = true;
+    this._awaitingReady = false;
     if (!this._crashedWith) this._crashedWith = message || code;
     if (this._rejectReady) {
       this._rejectReady(hpaError(code, message || '沙箱不可用'));
       this._rejectReady = null;
+      this._resolveReady = null;
     }
     for (const [id, p] of this._pending) {
       this._pending.delete(id);
       clearTimeout(p.timer);
       p.reject(hpaError(code, message || '沙箱不可用'));
     }
+    this._syncTransportRef();
   }
 }

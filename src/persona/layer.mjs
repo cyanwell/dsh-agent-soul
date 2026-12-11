@@ -5,7 +5,7 @@
 //   也就是说先丢的正是最要紧的总纲。SELF.md 独立 12288 就是为了兜这个。
 //
 //   新系统把它做成显式规则：
-//     1. 每层声明自己的预算与优先级（默认 80000B，对齐旧系统 SELF 12288 + AGENTS 65536）
+//     1. 每层声明自己的预算与优先级（默认 100000B，覆盖 4 份人格 ~83KB 不误裁）
 //     2. 超预算时按优先级从**最可换**的开始裁
 //     3. **裁剪结果写进正文** —— 模型看得见「哪层被裁了」，不假装完整
 
@@ -19,7 +19,7 @@ export const TIER = {
 };
 
 export class PersonaLayer {
-  constructor({ budget = 80000 } = {}) {
+  constructor({ budget = 100000 } = {}) {
     this.budget = budget;
     this.entries = [];   // { name, tier, text, mtime }
     this.loadedAt = 0;

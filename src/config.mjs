@@ -94,19 +94,26 @@ export const DEFAULTS = {
     modelWindows: {},              // 可选按模型手动覆盖映射：{ 'provider/model' | 'model': contextWindow }
     maxTokens: 4096,
     temperature: 0.7,
-    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, contextWindow, maxTokens, temperature } }
+    // ★ 多供应商配置：{ [id]: { enabled, providerName, protocol, baseUrl, authStyle, apiKey, apiKeyRef, model, models, modelOverrides, contextWindow, maxTokens, temperature } }
     providers: {},
   },
 
-  // 上下文与时间-事件检查点压缩（Design §8.1.1：按当前模型有效窗口自动算预算，支持手动覆盖上限）
+  // 上下文与换气压缩预算（单一真相源，支持用户自定义调节）
   context: {
     maxFrames: 60,
-    maxTokens: null,               // null = 自动按模型有效窗口×budgetRatio−回复预留−安全余量计算；填正整数则作为硬上限
-    budgetRatio: 0.80,
+    maxTokens: null,
+    budgetRatio: 0.90,
     safetyMargin: 4096,
-    // 尾部强制保留的帧数：最近的对话是它正在做的事，不能被折。
-    keepTailFrames: 10,
-    windowTokens: 1048576,         // 旧兜底分母（运行期优先使用当前模型有效窗口）
+    // 尾部强制保留的帧数（统一为 12，消除历史 10/12 漂移）
+    keepTailFrames: 12,
+    compactWatermarkRatio: 0.72,   // 触发自动压缩水位占比
+    compactRatio: 0.50,            // 单次检查点压缩比例（0.2..0.85）
+    windowTokens: 1048576,         // 兜底窗口分母（运行期优先用当前模型有效窗口）
+    watermark: {
+      warn: 0.45,
+      alert: 0.60,
+      emergency: 0.80,
+    },
     checkpoint: {
       format: 'thread-timeline-v1',
       modelFill: true,             // 同步调用模型填写时间轴语义，超时自动退回规则版
@@ -119,7 +126,7 @@ export const DEFAULTS = {
   // 人格层：指向书房或任意 markdown
   persona: {
     files: [],
-    budget: 80000,                 // 字节上限；超了按 tier 从低到高裁
+    budget: 100000,                // 字节上限（2026-12-10 从 80000 抬升至 100000，确保 4 份人格 ~83KB 不被误裁）；超了按 tier 从低到高裁
   },
 
   // 事件层
@@ -191,16 +198,26 @@ export const DEFAULTS = {
 
   // 器官
   organs: {
-    huanqi: { enabled: true, stallThreshold: 3 },
+    huanqi: {
+      enabled: true,
+      stallThreshold: 3,
+      containmentMin: 0.85,
+      autoPatrolMinutes: 30,
+    },
     // ★ 2026-11-07：数值抄自 organs/degradation.mjs 的 DEFAULT（那是没人配置时的兜底）。
     //   两处必须同值 —— 面板要显示「默认是几」，那个数只能有一个口径。
-    //   ★ 四项都是「拍的」，还没被真实数据标定过（理由写在 degradation.mjs 的注释里）。
     degradation: {
       lowOutputTokens: 24,       // 产出 ≤ 它算「低」：一句中文回答约 10–20 token
       sameTurnGrowthMin: 8000,   // 同一轮里涨这么多，才算「在往里塞东西」
       watchAt: 2,                // 几分进 watch
       interveneAt: 4,            // 几分进 intervene
+      breakZeroStreak: 3,        // 连续 0 产出熔断阈值
     },
+  },
+
+  // 换气过程守卫（流式推理复读熔断）
+  huanqi: {
+    processGuard: true,
   },
 
   // 自主循环——★ 默认关着。要它自己动，得明确打开
@@ -213,6 +230,7 @@ export const DEFAULTS = {
     //   显式填写 = 固定覆盖。两者都不新建 autonomy 容器。
     targetSession: null,
     idleThresholdMinutes: 15,
+    warmupMinutes: 5,
     // ★ 2026-11-11（开发者定 8）：这里和 organs/autonomy.mjs 的 DEFAULT_AUTONOMY 是**两处默认值** ——
     //   实测踩到：那边改成 8，配置里没写，界面仍显示 /24。因为运行时读的是**这一份**。
     //   **同一个数写两遍，早晚有一处是旧的。** 改这两处要一起改；更好的做法是让 config.mjs 引用
@@ -223,10 +241,11 @@ export const DEFAULTS = {
     hostMutationPolicy: 'read-only-proposal', // 跨宿主安全红线：禁止无人值守自动改宿主源码或重启宿主
   },
 
-  // 内置 Aurabot Native（完整灵魂内置能力，可显式 enabled:false 关闭）
+  // 内置 Aurabot Native（完整灵魂内置能力，可显式 enabled:false 关闭；engine 支持 rust | auto | node）
   aurabot: {
     enabled: true,
     runtime: 'native',
+    engine: 'auto',
   },
 
   // 原生 Rust 内核（高性能索引 / 搜索 / 诊断 / 扫描）
@@ -308,6 +327,7 @@ export const DEFAULTS = {
   //   · autoMigrateJsonl: true   —— 发现尚未迁移的历史 JSONL 时允许按迁移引擎无损导入并退役为只读归档；
   //   · readonly: false          —— 下游部署可显式置 true 表达全只读态，默认 false 零破坏。
   ledger: {
+    enabled: true,
     backend: 'sqlite',
     autoMigrateJsonl: true,
     readonly: false,
@@ -432,10 +452,9 @@ export const DEFAULTS = {
     upstreamPort: 3080,
   },
 
-  // 原生完全体 Harness 引擎配置（步数续航 / 统一权限档位 / 智能死循环守卫 / 只读并发 / 灵魂全工具桥接）
+  // 原生完全体 Harness 引擎配置（步数续航 / 智能死循环守卫 / 只读并发 / 灵魂全工具桥接）
   harness: {
     maxSteps: 120,
-    defaultPermissionMode: 'default',
     softWrapMargin: 4,
     loopRepeatLimit: 4,
     parallelReadOnlyTools: true,
@@ -725,7 +744,7 @@ export function wakerLedgerFileOf(cfg) {
  * ★ 判据：显式配置优先；没配就自动发现本机那三份「我是谁」（**文件存在才用**）。
  *   装到别人机器上三份都不存在 → 仍然是空人格（与以前一字不差，不会读开发机的路径）。
  * ★ tier 怎么分：定长自我层是 CORE（永不裁），两份 AGENTS.md 是 WORK（超预算时可压）。
- *   三者合计约 67KB < 默认 80KB，正好放得下；超了也是先裁 WORK，不会把 SELF 裁掉。
+ *   默认预算 100000B（100KB），可完整容纳 4 份人格（~83KB）；超了也是先裁 WORK，不会把 SELF 裁掉。
  */
 // ★★★ 2026-11-17：SELF.md 的路径解析 —— **只写这一处**。
 //

@@ -1,0 +1,98 @@
+{
+  "schema": "agentsoul.theme/v1",
+  "id": "neo-celadon-editorial",
+  "codeNum": "03",
+  "name": "天青宋韵 · Celadon",
+  "shortLabel": "天青",
+  "subtitle": "暖宣纸乌丝栏 · 松烟墨正体 · 汝窑青瓷与朱砂印",
+  "description": "白昼暖月白宣纸基底，辅以 0.65px 乌丝栏细墨线、松烟墨高对比排版、汝窑深青瓷与朱砂篆印点缀。",
+  "author": "AgentSoul",
+  "version": "1.0.0",
+  "colorScheme": "light",
+  "aliases": [
+    "paper",
+    "light",
+    "neo_celadon_editorial",
+    "celadon-light"
+  ],
+  "tags": [
+    "light",
+    "paper",
+    "editorial",
+    "celadon"
+  ],
+  "tokens": {
+    "surface": {
+      "void": "#F4F1EA",
+      "canvas": "#F4F1EA",
+      "card": "#FAF8F3",
+      "elevated": "#EBE8DF",
+      "input": "#FFFEFB",
+      "code": "#EAE7DE",
+      "glass": "rgba(250, 248, 243, 0.94)",
+      "glassStrong": "rgba(253, 251, 247, 0.98)"
+    },
+    "text": {
+      "primary": "#1E2421",
+      "secondary": "#3B4643",
+      "muted": "#54605C",
+      "code": "#1B2220"
+    },
+    "accent": {
+      "primary": "#20625B",
+      "secondary": "#2F5070",
+      "highlight": "#1B5E58",
+      "warm": "#824508",
+      "gradient": "linear-gradient(135deg, #20625B 0%, #2F5070 100%)",
+      "glow": "rgba(32, 98, 91, 0.24)"
+    },
+    "semantic": {
+      "ok": "#196348",
+      "warn": "#874908",
+      "err": "#9C2B21",
+      "info": "#244D75"
+    },
+    "border": {
+      "subtle": "rgba(188, 191, 180, 0.56)",
+      "default": "#BCBFB4",
+      "glow": "rgba(36, 106, 99, 0.50)",
+      "specular": "#FFFFFF"
+    },
+    "decor": {
+      "seal": "#B83E32",
+      "bookmarkPrimary": "#246A63",
+      "bookmarkSecondary": "#B83E32",
+      "doubleRim": "rgba(158, 162, 150, 0.38)",
+      "auroraSweep": null
+    }
+  },
+  "surface": {
+    "style": "paper",
+    "radiusPx": 6,
+    "glassBlurPx": 6,
+    "borderWidthPx": 0.65,
+    "chamferPx": 0,
+    "chamferCorners": [0, 0, 0, 0],
+    "doubleRimInsetPx": 0,
+    "noiseAmount": 0.035,
+    "floatingIsland": false
+  },
+  "backdrop": {
+    "mode": "ambient",
+    "image": null,
+    "fallbackAsset": null,
+    "opacity": 0.2,
+    "scrim": "linear-gradient(180deg, rgba(244, 241, 234, 0.58), rgba(244, 241, 234, 0.82))",
+    "ambient": "radial-gradient(circle at 18% 14%, rgba(32, 98, 91, 0.08), transparent 46%), radial-gradient(circle at 86% 80%, rgba(184, 62, 50, 0.05), transparent 48%)"
+  },
+  "motion": {
+    "defaultMode": "reduced",
+    "sheen": false,
+    "aurora": false
+  },
+  "companion": {
+    "avatarId": null,
+    "stageMode": null
+  },
+  "preview": null
+}

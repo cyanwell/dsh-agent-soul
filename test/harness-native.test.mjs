@@ -1009,7 +1009,7 @@ describe('dsh-external-harness 反转插件架构（在线调用 + 离线 standb
 
     // 验证日志和状态回执绝不含派发正文
     assert.equal(pluginLogs.join('\n').includes(secretPayload), false);
-    assert.equal(JSON.stringify(plugin.status()).includes(secretPayload), false);
+    assert.equal(JSON.stringify(plugin.meta.statusView()).includes(secretPayload), false);
 
     // 验证回执 sessionId 不一致时明确拒绝
     mismatchNext = true;

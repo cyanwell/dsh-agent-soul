@@ -60,6 +60,50 @@ try {
   store = openMetaStore({ path: dbPath, mode: 'readonly' });
   step('open', Date.now() - t);
 
+  if (!deep) {
+    t = Date.now();
+    const fast = store.echoStats({ fast: true });
+    step('echoStatsFast', Date.now() - t);
+    if (!fast.available) {
+      writeOut({
+        ok: false,
+        at: new Date().toISOString(),
+        stage: 'done',
+        mode: 'fast',
+        ms: Date.now() - startedAt,
+        db: dbPath,
+        steps,
+        available: false,
+        code: fast.code || 'ECHO_INDEX_MISSING',
+        missing: fast.missing || [],
+      });
+      process.exit(0);
+    }
+    const kinds = (fast.problems || []).map((p) => p.kind);
+    writeOut({
+      ok: true,
+      at: new Date().toISOString(),
+      stage: 'done',
+      mode: 'fast',
+      deepChecked: false,
+      ms: Date.now() - startedAt,
+      db: dbPath,
+      steps,
+      available: true,
+      sources: (fast.sources || []).length,
+      words: fast.words,
+      summaries: fast.summaries,
+      ftsDocsize: fast.ftsDocsize || null,
+      aligned: fast.aligned,
+      searchable: fast.aligned,
+      orphanWords: null,
+      orphanSummaries: null,
+      problemKinds: kinds,
+      problems: kinds.length,
+    });
+    process.exit(0);
+  }
+
   t = Date.now();
   const info = echoIndexInfo(store.db);
   step('echoIndexInfo', Date.now() - t);
@@ -67,7 +111,9 @@ try {
   const partial = {
     ok: true,
     at: new Date().toISOString(),
-    stage: deep ? 'info-done' : 'done',
+    stage: 'info-done',
+    mode: 'deep',
+    deepChecked: true,
     ms: Date.now() - startedAt,
     db: dbPath,
     steps,
@@ -83,7 +129,6 @@ try {
     problemKinds: info.aligned ? [] : ['misaligned'],
     problems: info.aligned ? 0 : 1,
   };
-  if (!deep) { writeOut(partial); process.exit(0); }
 
   t = Date.now();
   let orphan = { words: null, summaries: null };

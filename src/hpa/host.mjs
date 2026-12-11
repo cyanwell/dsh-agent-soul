@@ -194,21 +194,11 @@ const neg = negotiate(
     return this._settle(id, rec, neg.degraded, warnings);
   }
 
-  /** 激活全部：无依赖插件并行激活，有依赖插件按注册顺序激活 */
+  /** 按注册顺序激活全部 */
   async activateAll() {
-    const pending = this.registry.all().filter((rec) => rec.state === STATE.REGISTERED);
-    const independent = [];
-    const dependent = [];
-    for (const rec of pending) {
-      const hasDeps = (rec.requires && rec.requires.length > 0) || (rec.optional && rec.optional.length > 0);
-      if (hasDeps) dependent.push(rec);
-      else independent.push(rec);
-    }
-
-    const results = independent.length > 0
-      ? await Promise.all(independent.map((rec) => this.activate(rec.id)))
-      : [];
-    for (const rec of dependent) {
+    const results = [];
+    for (const rec of this.registry.all()) {
+      if (rec.state !== STATE.REGISTERED) continue;
       results.push(await this.activate(rec.id));
     }
     const audit = this.registry.auditDeclarations();
@@ -365,22 +355,6 @@ const neg = negotiate(
 
   listTools() {
     return this.ctx.listTools();
-  }
-
-  listBlocks() {
-    return this.ctx.listBlocks();
-  }
-
-  /** 渲染声明式原生 UI 原语块 */
-  async renderBlock(kind, payload = {}) {
-    const entry = this.ctx.getBlock(kind);
-    if (!entry) return makeError(ERROR_CODES.NOT_FOUND, `UI 块类型未注册：${kind}`);
-    try {
-      const tree = await entry.handler(payload);
-      return { ok: true, kind, pluginId: entry.pluginId, tree };
-    } catch (e) {
-      return makeError(ERROR_CODES.TOOL_EXEC_FAILED, `UI 块 ${kind} 渲染失败：${(e && e.message) || e}`, entry.pluginId);
-    }
   }
 
   listRoutes() {

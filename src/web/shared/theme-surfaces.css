@@ -1,0 +1,383 @@
+/* ============================================================================
+   AgentSoul v4 Declarative Surface Craft & Motion Discipline System
+   6 Bespoke Surface Crafts: glass | liquid-glass | double-rim | chamfer | paper | bookmark
+   + gemini-starcat Holographic Iridescent Sweep
+   + p3r-reload Persona 3 Reload Tactical Cyan & Crimson Rim
+   + data-motion="reduced" | "zen" Tranquil Degradation
+   ============================================================================ */
+
+/* ── 1. GLASS — 墨曜冰棱玻璃（默认高定通透材质） ───────────────────────────── */
+[data-surface-style="glass"] .as-card,
+[data-surface-style="glass"] .as-drawer,
+[data-surface-style="glass"] .as-modal,
+[data-surface-style="glass"] .as-theme-popover {
+  backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
+  -webkit-backdrop-filter: blur(var(--glass-blur-px, 16px)) saturate(var(--glass-saturate-pct, 148%));
+  border-width: var(--surface-border-width, 1px);
+}
+
+/* ── 1b. LIQUID-GLASS — 光学液态折射玻璃（Horizon 瓷白/深空双极性内棱镜高光） ─ */
+[data-surface-style="liquid-glass"] .as-card,
+[data-surface-style="liquid-glass"] .as-drawer,
+[data-surface-style="liquid-glass"] .as-modal,
+[data-surface-style="liquid-glass"] .as-theme-popover {
+  backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
+  -webkit-backdrop-filter: blur(var(--glass-blur-px, 18px)) saturate(162%);
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  box-shadow:
+    inset 0 1px 0 rgba(196, 236, 255, 0.42),
+    inset 1px 0 0 rgba(148, 212, 255, 0.20),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.22),
+    0 20px 54px rgba(0, 4, 18, 0.56);
+}
+
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-card,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-drawer,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-modal,
+[data-surface-style="liquid-glass"][data-color-scheme="light"] .as-theme-popover {
+  border-color: rgba(255, 255, 255, 0.84);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(29, 91, 255, 0.14),
+    0 18px 48px rgba(8, 28, 84, 0.14);
+}
+
+/* ── 2. DOUBLE-RIM — 典藏双檐镶边（器物级内外双框 + 四角精刻星铆） ─────────── */
+[data-surface-style="double-rim"] .as-card,
+[data-surface-style="double-rim"] .as-drawer,
+[data-surface-style="double-rim"] .as-modal,
+[data-surface-style="double-rim"] .as-theme-popover {
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  box-shadow:
+    var(--shadow-glass),
+    inset 0 0 0 var(--double-rim-inset, 5px) transparent,
+    inset 0 0 0 calc(var(--double-rim-inset, 5px) + 1px) var(--border-subtle);
+}
+
+[data-surface-style="double-rim"] .as-card {
+  background-image:
+    linear-gradient(90deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(180deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(270deg, var(--border-glow) 12px, transparent 12px),
+    linear-gradient(0deg, var(--border-glow) 12px, transparent 12px);
+  background-repeat: no-repeat;
+  background-size: 100% 1px, 1px 100%, 100% 1px, 1px 100%;
+  background-position: top left, top left, bottom right, bottom right;
+}
+
+[data-surface-style="double-rim"] .as-card:hover {
+  box-shadow:
+    var(--shadow-elevated),
+    inset 0 0 0 var(--double-rim-inset, 5px) transparent,
+    inset 0 0 0 calc(var(--double-rim-inset, 5px) + 1px) var(--border-glow);
+}
+
+[data-surface-style="double-rim"] .as-btn {
+  box-shadow: inset 0 0 0 2px transparent, inset 0 0 0 3px var(--border-subtle);
+}
+
+/* ── 3. CHAMFER — 切角工业机甲（45° 精确斜切装甲 + 精密扫描线） ─────────────── */
+[data-surface-style="chamfer"] .as-card,
+[data-surface-style="chamfer"] .as-modal,
+[data-surface-style="chamfer"] .as-theme-popover {
+  border-radius: 2px;
+  clip-path: polygon(
+    12px 0%,
+    100% 0%,
+    100% calc(100% - 12px),
+    calc(100% - 12px) 100%,
+    0% 100%,
+    0% 12px
+  );
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  background-image:
+    repeating-linear-gradient(
+      180deg,
+      rgba(255, 255, 255, 0.015) 0px,
+      rgba(255, 255, 255, 0.015) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+}
+
+[data-surface-style="chamfer"] .as-card::after {
+  left: 12px;
+  right: 0;
+  height: 2px;
+  opacity: 0.92;
+}
+
+[data-surface-style="chamfer"] .as-drawer {
+  border-radius: 2px;
+  clip-path: polygon(
+    14px 0%,
+    100% 0%,
+    100% 100%,
+    0% 100%,
+    0% 14px
+  );
+}
+
+[data-surface-style="chamfer"] .as-btn {
+  border-radius: 2px;
+  clip-path: polygon(7px 0%, 100% 0%, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0% 100%, 0% 7px);
+}
+
+/* ── 4. PAPER — 宣纸手作书房（内联微纤维纸纹 + 温润亚光叠层） ───────────────── */
+[data-surface-style="paper"] .as-card,
+[data-surface-style="paper"] .as-drawer,
+[data-surface-style="paper"] .as-modal,
+[data-surface-style="paper"] .as-theme-popover {
+  backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
+  -webkit-backdrop-filter: blur(min(var(--glass-blur-px, 10px), 10px)) saturate(108%);
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cfilter id='p'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23p)' opacity='0.045'/%3E%3C/svg%3E");
+  box-shadow:
+    0 2px 6px rgba(22, 32, 51, 0.045),
+    0 12px 26px rgba(22, 32, 51, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+}
+
+[data-surface-style="paper"] .as-card::after {
+  opacity: 0.35;
+}
+
+[data-surface-style="paper"][data-color-scheme="dark"] .as-card,
+[data-surface-style="paper"][data-color-scheme="dark"] .as-drawer,
+[data-surface-style="paper"][data-color-scheme="dark"] .as-modal {
+  box-shadow:
+    0 8px 24px rgba(2, 5, 14, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+/* ── 5. BOOKMARK — 藏书票签装帧（左侧 3.5px 撞色丝带书脊 + 右上书签刻痕） ──── */
+[data-surface-style="bookmark"] .as-card {
+  border: var(--surface-border-width, 1px) solid var(--border-default);
+  border-left: 3.5px solid var(--accent-ice);
+  border-top-left-radius: 3px;
+  border-bottom-left-radius: 3px;
+  background-image:
+    linear-gradient(135deg, transparent calc(100% - 14px), var(--border-subtle) calc(100% - 14px), var(--border-subtle) calc(100% - 13px), transparent calc(100% - 13px));
+  box-shadow:
+    0 4px 14px rgba(24, 18, 12, 0.07),
+    inset 1px 0 0 rgba(255, 255, 255, 0.22);
+}
+
+[data-surface-style="bookmark"] .as-card:hover {
+  border-left-color: var(--accent-violet);
+}
+
+[data-surface-style="bookmark"] .as-drawer {
+  border-left: 3px solid var(--accent-ice);
+}
+
+[data-surface-style="bookmark"] .as-modal {
+  border-top: 3.5px solid var(--accent-ice);
+}
+
+/* ── 6. GEMINI-STARCAT 专属极光镭射扫光（Iridescent Prism Sweep） ─────────── */
+@keyframes as-iridescent-flow {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+[data-theme="gemini-starcat"] .as-card::after,
+[data-theme-iridescent="1"] .as-card::after {
+  height: 1.5px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    #7AD7FF 20%,
+    #C084FC 44%,
+    #F48FD4 68%,
+    #FCD34D 84%,
+    transparent 100%
+  );
+  background-size: 220% 100%;
+  animation: as-iridescent-flow var(--ambient-pulse-sec, 6.5s) ease-in-out infinite;
+  opacity: 0.92;
+}
+
+[data-theme="gemini-starcat"] .as-card:hover,
+[data-theme-iridescent="1"] .as-card:hover {
+  box-shadow:
+    var(--shadow-elevated),
+    0 0 28px rgba(122, 215, 255, 0.16),
+    0 0 38px rgba(244, 143, 212, 0.12);
+}
+
+[data-theme="gemini-starcat"] .as-btn-primary,
+[data-theme-iridescent="1"] .as-btn-primary {
+  background: linear-gradient(125deg, #62CEFF 0%, #B77CFF 48%, #F48FD4 100%);
+  background-size: 180% 180%;
+  animation: as-iridescent-flow 7s ease-in-out infinite;
+}
+
+[data-theme="gemini-starcat"] .as-topbar,
+[data-theme-iridescent="1"] .as-topbar {
+  border-bottom-color: rgba(216, 180, 254, 0.24);
+  box-shadow:
+    0 6px 26px rgba(10, 6, 24, 0.44),
+    inset 0 -1px 0 rgba(122, 215, 255, 0.18);
+}
+
+[data-theme="gemini-starcat"] .as-nav-item.active,
+[data-theme-iridescent="1"] .as-nav-item.active {
+  background: linear-gradient(135deg, rgba(122, 215, 255, 0.24), rgba(244, 143, 212, 0.24));
+  box-shadow:
+    inset 0 0 0 1px rgba(192, 168, 255, 0.44),
+    0 2px 14px rgba(244, 143, 212, 0.20);
+}
+
+/* ── 6b. P3R-RELOAD 与 9 位 P3R AI 娘独立主题切角高能边（静息零空转，严格对齐桌面端右上+左下斜切） ── */
+[data-theme="p3r-reload"] .as-card,
+[data-theme="p3r-reload"] .as-modal,
+[data-theme="p3r-reload"] .as-theme-popover,
+[data-theme^="p3r-"] .as-card,
+[data-theme^="p3r-"] .as-modal,
+[data-theme^="p3r-"] .as-theme-popover {
+  border-radius: 2px;
+  clip-path: polygon(
+    0% 0%,
+    calc(100% - 12px) 0%,
+    100% 12px,
+    100% 100%,
+    12px 100%,
+    0% calc(100% - 12px)
+  );
+}
+
+[data-theme="p3r-reload"] .as-topbar,
+[data-theme^="p3r-"] .as-topbar {
+  max-width: min(1440px, calc(100vw - 24px));
+  margin: 8px auto 0;
+  left: 0;
+  right: 0;
+  border-radius: 999px;
+  border-bottom: 1.5px solid color-mix(in srgb, var(--accent-ice, #49E6FF) 78%, transparent);
+  box-shadow:
+    0 10px 30px rgba(2, 6, 20, 0.52),
+    0 2px 14px color-mix(in srgb, var(--accent-ice, #49E6FF) 28%, transparent);
+}
+
+[data-theme="p3r-reload"] .as-card::after,
+[data-theme^="p3r-"] .as-card::after {
+  left: 0;
+  right: 12px;
+  background: var(--accent-gradient, linear-gradient(90deg, #49E6FF 0%, #38A8FF 62%, #E11D48 100%));
+  opacity: 0.95;
+}
+
+[data-theme="p3r-reload"] .as-nav-item.active,
+[data-theme^="p3r-"] .as-nav-item.active {
+  background: var(--accent-ice, #49E6FF);
+  color: #06102B;
+  font-weight: 700;
+  transform: skewX(-10deg);
+  box-shadow: inset 3px 0 0 #E11D48, 3px 3px 0 rgba(var(--accent-rgb, 73, 230, 255), 0.36);
+}
+
+[data-theme="p3r-reload"] .as-nav-item.active > *,
+[data-theme^="p3r-"] .as-nav-item.active > * {
+  transform: skewX(10deg);
+}
+
+[data-theme="p3r-gpt"] .as-nav-item.active,
+[data-theme="p3r-qwen"] .as-nav-item.active {
+  background: #101935;
+  color: #FFFFFF;
+  box-shadow: inset 3px 0 0 var(--accent-ice, #5A6CE0), 3px 3px 0 rgba(16, 25, 53, 0.22);
+}
+
+/* ── 6c. HORIZON VOID / PORCELAIN 纯深空黑洞与瓷白晴空事件视界（零位图底图，纯 CSS 多层光子环） ── */
+[data-theme="horizon-void"] body::before {
+  background-image:
+    radial-gradient(540px 150px at 50% 48%, rgba(56, 189, 248, 0.20) 0%, rgba(20, 142, 255, 0.08) 46%, transparent 74%),
+    radial-gradient(240px 240px at 50% 48%, rgba(1, 3, 10, 0.96) 0%, rgba(1, 3, 10, 0.92) 48%, rgba(107, 230, 255, 0.56) 52%, rgba(20, 142, 255, 0.22) 60%, transparent 74%),
+    radial-gradient(circle at 50% 48%, #07122a 0%, #030816 52%, #01030a 100%);
+  opacity: 1;
+}
+
+[data-theme="horizon-porcelain"] body::before {
+  background-image:
+    radial-gradient(540px 150px at 50% 48%, rgba(29, 91, 255, 0.14) 0%, rgba(56, 189, 248, 0.06) 46%, transparent 74%),
+    radial-gradient(232px 232px at 50% 48%, rgba(8, 22, 54, 0.54) 0%, rgba(11, 30, 70, 0.42) 47%, rgba(29, 91, 255, 0.48) 52%, rgba(56, 189, 248, 0.18) 60%, transparent 74%),
+    radial-gradient(circle at 50% 48%, #fbfdff 0%, #f3f7fd 54%, #e6effa 100%);
+  opacity: 1;
+}
+
+[data-theme="horizon-void"] .as-topbar,
+[data-theme="horizon-porcelain"] .as-topbar {
+  max-width: min(1440px, calc(100vw - 24px));
+  margin: 8px auto 0;
+  left: 0;
+  right: 0;
+  border-radius: 999px;
+}
+
+[data-theme="horizon-porcelain"] .as-card {
+  border-color: rgba(255, 255, 255, 0.86);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 18px 48px rgba(8, 28, 84, 0.12);
+}
+
+/* ── 7. MOTION MODES: REDUCED & ZEN 静谧降级规则 ───────────────────────────── */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 90ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-motion="reduced"] .as-card:hover,
+[data-motion="reduced"] .as-card-hover:hover,
+[data-motion="reduced"] .as-btn:hover {
+  transform: none !important;
+}
+
+/* Zen 禅意静谧模式：彻底关闭流光/呼吸/脉冲/位移，收敛壁纸浓度，极致专注 */
+[data-motion="zen"] *,
+[data-motion="zen"] *::before,
+[data-motion="zen"] *::after {
+  animation: none !important;
+  transition-duration: 60ms !important;
+  scroll-behavior: auto !important;
+}
+
+[data-motion="zen"] body::before {
+  opacity: calc(var(--bg-art-opacity, 0.76) * 0.35) !important;
+  filter: saturate(0.65);
+}
+
+[data-motion="zen"] .as-card::before,
+[data-motion="zen"] .as-card:hover::before {
+  opacity: 0 !important;
+}
+
+[data-motion="zen"] .as-card:hover,
+[data-motion="zen"] .as-card-hover:hover,
+[data-motion="zen"] .as-btn:hover,
+[data-motion="zen"] .as-btn:active,
+[data-motion="zen"] .as-nav-item:active {
+  transform: none !important;
+}
+
+[data-motion="zen"] .as-dot.pulse,
+[data-motion="zen"] .as-chip-pulse {
+  box-shadow: none !important;
+}
+
+/* ── 8. JOUSKA v3.2 全站统一对称悬空液璃剧场（「居中平衡 ↔ 铺满全宽」） ── */
+[data-theater="centered"] .as-page,
+[data-theater="centered"] .chat-root {
+  max-width: 1120px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+
+[data-theater="full"] .as-page,
+[data-theater="full"] .chat-root {
+  max-width: none !important;
+}

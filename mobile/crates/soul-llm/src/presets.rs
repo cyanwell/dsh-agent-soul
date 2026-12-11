@@ -47,9 +47,6 @@ pub struct Preset {
 pub struct PresetTable {
     pub source: String,
     pub source_sha256: String,
-    /// 抽出来的预设数据逐字节相同的其他源文件版本（例如 dev 与 v4main 两条线），防漂移测试也认（见 gen-presets.mjs）。
-    #[serde(default)]
-    pub equivalent_source_sha256: Vec<String>,
     pub generator: String,
     pub protocols: Vec<String>,
     pub reasoning_effort_levels: Vec<String>,
@@ -88,15 +85,11 @@ pub fn default_base(protocol: &str) -> &'static str {
 }
 
 /// 归一化 5 档思考强度：返回 `off` / `low` / `medium` / `high` / `max`，无效值返回空串。
-/// 别名照电脑端 dev `5773650` 的 `normalizeReasoningEffort`：`xhigh` / `extra_high` / `extra-high` 归 `max`，
-/// `minimal` / `min` 归 `low`（别家 API 的档位名，导入配置或电脑端同步过来时会遇到）。
 pub fn normalize_reasoning_effort(raw: &str) -> &'static str {
     let s = raw.trim().to_lowercase();
     match s.as_str() {
         "" => "",
         "none" | "disabled" | "false" | "0" | "off" => "off",
-        "xhigh" | "extra_high" | "extra-high" => "max",
-        "minimal" | "min" => "low",
         "low" => "low",
         "medium" => "medium",
         "high" => "high",
@@ -164,27 +157,6 @@ fn deepseek_v4_friendly_name(model_id: &str) -> String {
     parts.join(" ")
 }
 
-/// 只查预设表：先查所在供应商的预设，再查全部预设；都没有返回 None（不做名称推断）。
-/// 窗口解析要靠它区分「预设」和「默认」两种来源。
-pub fn lookup_preset_model(provider_id: &str, model_id: &str) -> Option<ModelInfo> {
-    let m_key = model_id.trim();
-    if m_key.is_empty() {
-        return None;
-    }
-    if let Some(p) = resolve_provider_preset(provider_id)
-        && let Some(exact) = p.models.iter().find(|m| m.id == m_key)
-    {
-        return Some(info_from(p.id.clone(), exact));
-    }
-    for p in presets() {
-        if let Some(hit) = p.models.iter().find(|m| m.id == m_key) {
-            let provider = if provider_id.is_empty() { p.id.clone() } else { provider_id.to_string() };
-            return Some(info_from(provider, hit));
-        }
-    }
-    None
-}
-
 /// 推断模型能力：先查所在供应商的预设，再查全部预设，最后按名称关键词给保守的猜测（不猜图片支持）。
 pub fn resolve_static_model_info(provider_id: &str, model_id: &str) -> ModelInfo {
     static V4: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)deepseek[-_/]?(?:v4|flash)").expect("合法正则"));
@@ -199,8 +171,18 @@ pub fn resolve_static_model_info(provider_id: &str, model_id: &str) -> ModelInfo
         LazyLock::new(|| Regex::new(r"(?i)(?:deepseek|claude|gpt-4|gpt-5|o1|o3|o4|gemini|kimi|qwen|glm)").expect("合法正则"));
 
     let m_key = model_id.trim();
-    if let Some(hit) = lookup_preset_model(provider_id, model_id) {
-        return hit;
+    if !m_key.is_empty() {
+        if let Some(p) = resolve_provider_preset(provider_id)
+            && let Some(exact) = p.models.iter().find(|m| m.id == m_key)
+        {
+            return info_from(p.id.clone(), exact);
+        }
+        for p in presets() {
+            if let Some(hit) = p.models.iter().find(|m| m.id == m_key) {
+                let provider = if provider_id.is_empty() { p.id.clone() } else { provider_id.to_string() };
+                return info_from(provider, hit);
+            }
+        }
     }
     let low = m_key.to_lowercase();
     let is_v4 = V4.is_match(&low);
@@ -239,10 +221,10 @@ mod tests {
         let text = std::fs::read_to_string(&src).unwrap_or_else(|e| panic!("读不到仓库的 {}：{e}", src.display()));
         let normalized = text.replace("\r\n", "\n");
         let sha: String = Sha256::digest(normalized.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        let t = table();
-        assert!(
-            sha == t.source_sha256 || t.equivalent_source_sha256.contains(&sha),
-            "仓库的 providers.mjs 变了（sha256={sha}）：运行 node mobile/tools/gen-presets.mjs 重新生成 assets/presets.json，再复核差异"
+        assert_eq!(
+            sha,
+            table().source_sha256,
+            "仓库的 providers.mjs 变了：运行 node mobile/tools/gen-presets.mjs 重新生成 assets/presets.json，再复核差异"
         );
     }
 
@@ -273,22 +255,7 @@ mod tests {
 
     #[test]
     fn reasoning_effort_normalization() {
-        for (raw, want) in [
-            ("", ""),
-            ("none", "off"),
-            ("Disabled", "off"),
-            ("false", "off"),
-            ("0", "off"),
-            ("MAX", "max"),
-            ("medium", "medium"),
-            ("turbo", ""),
-            // 电脑端 dev 5773650 加的别名
-            ("xhigh", "max"),
-            ("Extra-High", "max"),
-            ("extra_high", "max"),
-            ("minimal", "low"),
-            ("min", "low"),
-        ] {
+        for (raw, want) in [("", ""), ("none", "off"), ("Disabled", "off"), ("false", "off"), ("0", "off"), ("MAX", "max"), ("medium", "medium"), ("turbo", "")] {
             assert_eq!(normalize_reasoning_effort(raw), want, "{raw:?}");
         }
     }

@@ -102,8 +102,9 @@ test('worker：宿主拒绝登记时，沙箱拿到 error 而不是静默成功'
   await sandbox.terminate();
 });
 
-test('worker：deactivate 之后沙箱内资源清零', async () => {
+test('worker：deactivate 之后沙箱内资源清零', async (t) => {
   const { sandbox } = await boot(WorkerSandbox, PLUGIN);
+  t.after(() => sandbox.terminate());
   assert.deepStrictEqual(await sandbox.deactivate(), { ok: true });
   const ping = await sandbox.ping();
   assert.deepStrictEqual(ping.tools, []);

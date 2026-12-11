@@ -28,6 +28,7 @@ import {
   ensureGraphSchema,
   encodeEdgeTarget,
 } from './echo-graph.mjs';
+import { classifyEchoWordContent } from './echo-content-class.mjs';
 
 const DEFAULT_MO_WEIGHT = 0.90;
 const DEFAULT_SEMANTIC_THRESHOLD = 0.78;
@@ -37,6 +38,7 @@ const DEFAULT_CO_ENTITY_WEIGHT = 0.42;
 const DEFAULT_CO_ENTITY_MIN_SHARED = 2;
 const DEFAULT_CO_ENTITY_TOP_K = 4;
 const DEFAULT_MAX_CO_ENTITY_NODES = 8000;
+const DEFAULT_MAX_NODE_DEGREE = 12;
 const DEFAULT_MAX_WALL_MS = 25000;
 
 const ENTITY_STOPWORDS = new Set([
@@ -959,11 +961,12 @@ export function buildSemanticBridgeEdges(metaDb, graphDb, opts = {}) {
     }
   }
 
-  // 合并双向边（去重无向对，双向写入 ge）
-  const plannedEdges = [];
-  const pairDedup = new Set();
-  const touchedIndices = new Set();
-  let crossPlatformEdges = 0;
+  // 合并双向边（去重无向对 + 单节点最大度数硬顶防超级枢纽，双向写入 ge）
+  const maxNodeDegree = Number.isFinite(Number(opts.maxNodeDegree)) && Number(opts.maxNodeDegree) > 0
+    ? Math.max(1, Math.floor(Number(opts.maxNodeDegree)))
+    : DEFAULT_MAX_NODE_DEGREE;
+  const candidatePairs = [];
+  const pairDedup = new Map();
 
   for (let i = 0; i < n; i += 1) {
     for (const hit of topByNode[i]) {
@@ -971,21 +974,41 @@ export function buildSemanticBridgeEdges(metaDb, graphDb, opts = {}) {
       const lo = i < j ? i : j;
       const hi = i < j ? j : i;
       const pk = lo + '|' + hi;
-      if (pairDedup.has(pk)) continue;
-      pairDedup.add(pk);
-      const A = samples[lo];
-      const B = samples[hi];
-      touchedIndices.add(lo);
-      touchedIndices.add(hi);
-      if (A.sid !== B.sid) crossPlatformEdges += 2;
-      plannedEdges.push({
-        srcSid: A.sid,
-        srcNodeId: A.nodeId,
-        dstSid: B.sid,
-        dstNodeId: B.nodeId,
-        weight: round4(hit.sim),
-      });
+      const prev = pairDedup.get(pk);
+      if (!prev || hit.sim > prev.sim) {
+        const rec = { lo, hi, sim: hit.sim, rankScore: hit.rankScore };
+        pairDedup.set(pk, rec);
+        if (!prev) candidatePairs.push(rec);
+        else { prev.sim = hit.sim; prev.rankScore = hit.rankScore; }
+      }
     }
+  }
+  candidatePairs.sort((a, b) => (b.sim - a.sim) || (b.rankScore - a.rankScore));
+
+  const plannedEdges = [];
+  const touchedIndices = new Set();
+  const degreeCount = new Map();
+  let crossPlatformEdges = 0;
+
+  for (const pair of candidatePairs) {
+    const { lo, hi, sim } = pair;
+    const degLo = degreeCount.get(lo) || 0;
+    const degHi = degreeCount.get(hi) || 0;
+    if (degLo >= maxNodeDegree || degHi >= maxNodeDegree) continue;
+    degreeCount.set(lo, degLo + 1);
+    degreeCount.set(hi, degHi + 1);
+    const A = samples[lo];
+    const B = samples[hi];
+    touchedIndices.add(lo);
+    touchedIndices.add(hi);
+    if (A.sid !== B.sid) crossPlatformEdges += 2;
+    plannedEdges.push({
+      srcSid: A.sid,
+      srcNodeId: A.nodeId,
+      dstSid: B.sid,
+      dstNodeId: B.nodeId,
+      weight: round4(sim),
+    });
   }
 
   if (!dryRun && graphDb) {
@@ -1141,6 +1164,8 @@ export function buildCoEntityEdges(metaDb, graphDb, opts = {}) {
             dialogueWhere + ' ORDER BY t DESC, word_ord DESC LIMIT ?'
           ).all(sid, quota);
           for (const r of wRows) {
+            const txt = String(r.text || '');
+            if (classifyEchoWordContent({ text: txt, role: 'user' }) === 'injection') continue;
             addDoc({
               sid,
               nodeId: 'w:' + Number(r.word_ord),
@@ -1148,7 +1173,7 @@ export function buildCoEntityEdges(metaDb, graphDb, opts = {}) {
               session: String(r.session || ''),
               seq: Number(r.seq || 0),
               tMs: Date.parse(r.t) || 0,
-              text: String(r.text || ''),
+              text: txt,
             });
           }
         } catch {}
@@ -1246,31 +1271,52 @@ export function buildCoEntityEdges(metaDb, graphDb, opts = {}) {
     pushCoTopK(b, a, shared, xplat);
   }
 
-  const plannedEdges = [];
-  const emittedPairs = new Set();
-  const touchedDocs = new Set();
-  let crossPlatformEdges = 0;
+  const maxNodeDegree = Number.isFinite(Number(opts.maxNodeDegree)) && Number(opts.maxNodeDegree) > 0
+    ? Math.max(1, Math.floor(Number(opts.maxNodeDegree)))
+    : DEFAULT_MAX_NODE_DEGREE;
+  const candidatePairs = [];
+  const emittedPairs = new Map();
 
   for (let i = 0; i < docs.length; i += 1) {
     for (const h of topByDoc[i]) {
       const lo = i < h.otherIdx ? i : h.otherIdx;
       const hi = i < h.otherIdx ? h.otherIdx : i;
       const pk = lo + '|' + hi;
-      if (emittedPairs.has(pk)) continue;
-      emittedPairs.add(pk);
-      const A = docs[lo];
-      const B = docs[hi];
-      touchedDocs.add(lo);
-      touchedDocs.add(hi);
-      if (A.sid !== B.sid) crossPlatformEdges += 2;
-      plannedEdges.push({
-        srcSid: A.sid,
-        srcNodeId: A.nodeId,
-        dstSid: B.sid,
-        dstNodeId: B.nodeId,
-        weight: round4(weight),
-      });
+      const prev = emittedPairs.get(pk);
+      if (!prev || h.rank > prev.rank) {
+        const rec = { lo, hi, rank: h.rank, shared: h.shared };
+        emittedPairs.set(pk, rec);
+        if (!prev) candidatePairs.push(rec);
+        else { prev.rank = h.rank; prev.shared = h.shared; }
+      }
     }
+  }
+  candidatePairs.sort((a, b) => (b.rank - a.rank) || (b.shared - a.shared));
+
+  const plannedEdges = [];
+  const touchedDocs = new Set();
+  const degreeCount = new Map();
+  let crossPlatformEdges = 0;
+
+  for (const pair of candidatePairs) {
+    const { lo, hi } = pair;
+    const degLo = degreeCount.get(lo) || 0;
+    const degHi = degreeCount.get(hi) || 0;
+    if (degLo >= maxNodeDegree || degHi >= maxNodeDegree) continue;
+    degreeCount.set(lo, degLo + 1);
+    degreeCount.set(hi, degHi + 1);
+    const A = docs[lo];
+    const B = docs[hi];
+    touchedDocs.add(lo);
+    touchedDocs.add(hi);
+    if (A.sid !== B.sid) crossPlatformEdges += 2;
+    plannedEdges.push({
+      srcSid: A.sid,
+      srcNodeId: A.nodeId,
+      dstSid: B.sid,
+      dstNodeId: B.nodeId,
+      weight: round4(weight),
+    });
   }
 
   if (!dryRun && graphDb) {

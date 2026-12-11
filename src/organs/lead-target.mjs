@@ -330,3 +330,80 @@ export function leadFromLedger(ledgerFile, sessions) {
   };
 }
 
+const DIRECT_SESSION_MARKERS = Object.freeze([
+  'meta.json',
+  'frames.jsonl',
+  'messages.jsonl',
+  'transcript.jsonl',
+  'events.jsonl',
+  'state.json',
+  'session.json',
+]);
+
+function isExcludedSessionEntryName(name) {
+  if (!name || typeof name !== 'string') return true;
+  if (name.startsWith('.')) return true;
+  if (name.startsWith('mnemon-run-')) return true;
+  return false;
+}
+
+/**
+ * 扫描 sessions/ 目录供 lead 账本兜底匹配（P-01 修复）：
+ * - 支持两层目录布局：一级既是直接会话目录，也兼容按工作区/宿主分层的二级会话目录；
+ * - 一二级严格排除 `mnemon-run-*` 与隐藏目录（`.` 开头）；
+ * - 按 `id` 去重，保持与历史 `{ id }` 结构完全兼容。
+ */
+export function scanSessionsDirForLead(rootDir) {
+  if (!rootDir || typeof rootDir !== 'string') return [];
+  let topEntries;
+  try {
+    topEntries = fs.readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  const pushSession = (id, relDir) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    out.push(relDir && relDir !== id ? { id, dir: relDir } : { id });
+  };
+
+  for (const ent of topEntries) {
+    const name = ent.name;
+    if (isExcludedSessionEntryName(name)) continue;
+    if (!ent.isDirectory()) continue;
+    const full = path.join(rootDir, name);
+
+    let subEntries = [];
+    try {
+      subEntries = fs.readdirSync(full, { withFileTypes: true });
+    } catch {
+      pushSession(name, name);
+      continue;
+    }
+
+    const hasDirectMarker = subEntries.some(
+      (c) => !c.isDirectory() && DIRECT_SESSION_MARKERS.includes(c.name)
+    );
+    if (hasDirectMarker) {
+      pushSession(name, name);
+      continue;
+    }
+
+    const childDirs = subEntries.filter(
+      (c) => c.isDirectory() && !isExcludedSessionEntryName(c.name)
+    );
+    if (childDirs.length > 0) {
+      for (const child of childDirs) {
+        pushSession(child.name, name + '/' + child.name);
+      }
+    } else {
+      // 兼容仅有空目录（或自定义文件）的一级会话目录
+      pushSession(name, name);
+    }
+  }
+  return out;
+}
+
+

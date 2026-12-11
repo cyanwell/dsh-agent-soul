@@ -1,22 +1,30 @@
+mod cognitive_panel;
 mod committee_panel;
 mod dejavu_panel;
 mod echo_panel;
 mod echo_doctor_panel;
 mod echo_hmm_panel;
+mod echo_v3_observatory;
 mod federation_panel;
 mod plugins_panel;
+mod team_panel;
 mod vital_panel;
 
+#[allow(unused_imports)]
+pub use cognitive_panel::{render_cognitive_panel, render_cognitive_panel_with_actions};
 pub use committee_panel::render_committee_panel;
 pub use dejavu_panel::render_dejavu_panel;
 pub use echo_panel::render_echo_panel;
+pub use echo_v3_observatory::EchoV3ObservatoryState;
 pub use federation_panel::render_federation_panel;
 pub use plugins_panel::{render_dualcore_panel, render_plugins_panel};
+pub use team_panel::{render_team_panel, TeamKindFilter};
 pub use vital_panel::{render_vital_panel, render_vital_panel_with_state};
 
 use crate::api::{ApiExtEvent, EchoSurface, SearchMode};
 use crate::models::{
-    AutonomyResponse, AvatarsListResponse, CleanupResponse, CommitteeGraphResponse,
+    AutonomyResponse, AvatarsListResponse, CleanupResponse, CognitiveOverviewResponse,
+    CognitiveQueryResponse, CognitiveTimelineEvent, CommitteeGraphResponse,
     CommitteeOverviewResponse, DejaVuCard, DejaVuContinuityStatusResponse, DejaVuEvent,
     DejaVuRecallResponse, DejaVuSeed, DejaVuStatusResponse, DiagnoseResponse, DiaryDocResponse,
     DiaryListResponse, DshTurboStatusResponse, DualCoreStatusResponse, EchoAuthorityViewResponse,
@@ -29,17 +37,19 @@ use crate::models::{
     IndexSyncTriggerResponse, LedgerAppendResponse, LedgerItem, LedgerStatsResponse,
     LedgerTraceResponse, McpHubActionResponse, McpHubStatusResponse, OrgansResponse,
     PluginSnapshot, PluginsViewResponse, SearchResponse, StorageMaintainResponse,
-    SwarmOverviewResponse, TieredStorageHealthResponse, VitalsResponse,
+    SwarmOverviewResponse, TeamInstanceDetailResponse, TeamInstanceItem, TeamOverviewResponse,
+    TieredStorageHealthResponse, VitalsResponse,
 };
-use crate::theme::{active_palette, palette};
-use crate::ui_kit::{paint_glass_panel_into_slot, paint_icon, IconKind};
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::ui_kit::{paint_icon, paint_obsidian_micro_brackets, IconKind};
 use egui::text::LayoutJob;
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin,
     Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Ui,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::f32::consts::{PI, TAU};
 
 /// 供自检审计的五大业务工作台固定文案清单（严禁出现任何易乱码 Unicode / Emoji / 箭头符号）
@@ -87,6 +97,21 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "自动自转",
     "聚焦跨平台桥边",
     "重置视角",
+    "关系星座视图",
+    "平台拓扑视图",
+    "仅看主干",
+    "显示全部",
+    "《墨》锚点",
+    "语义星桥",
+    "共现实体",
+    "推理链条",
+    "时序邻接",
+    "《墨》锚点星环",
+    "语义星桥星区",
+    "共现实体星区",
+    "推理链星区",
+    "时序银道带",
+    "在 ECHO 中检索",
     "鎏金星芒: 墨锚点",
     "钴蓝: DSH",
     "紫罗兰: Antigravity",
@@ -135,6 +160,10 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "微内核插件工坊与时光机",
     "拍摄时光机快照",
     "刷新插件",
+    "打开面板",
+    "Web 面板",
+    "查看路由/工具",
+    "收起详情",
     "热重载",
     "启用",
     "停用",
@@ -152,8 +181,12 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "清空缓存",
     "双核互备自愈看护",
     "MCP Client Hub 外部服务器管理",
+    "新增 MCP Server",
+    "添加并连接",
     "一键重连",
     "断开连接",
+    "移除",
+    "确认移除",
     "刷新 MCP Hub",
     // ⑤ Federation
     "跨平台联邦星图",
@@ -186,6 +219,56 @@ pub(crate) const PANEL_UI_LABELS: &[&str] = &[
     "刷新监控",
     "打开 Web 监控",
     "打开工作台",
+    // ⑧ v2.2 原生融合团队指挥台与认知哨兵
+    "智能体团队指挥台 (Swarm x Committee)",
+    "全部团队",
+    "Swarm 编队",
+    "Committee 委员会",
+    "刷新团队",
+    "DAG 活跃波次总览",
+    "发送 Steer",
+    "终止团队",
+    "确认终止",
+    "认知哨兵 (DejaVu 3.0 x HMM 融合观察窗)",
+    "刷新认知状态",
+    "HMM 5 态归一化概率分布",
+    "融合检索",
+    "采纳",
+    "忽略",
+    "统一认知时间线",
+    // ⑨ v2.6 认知双子页与主动意图情绪池 (Always-On Intent v2.5)
+    "认知哨兵 (DejaVu x HMM)",
+    "主动意图与情绪池 (v2.5)",
+    "常驻主动意图与情绪池工作台",
+    "当前主导情绪",
+    "情绪引擎开关",
+    "活跃规则与传感器",
+    "最近情绪校准",
+    "刷新状态",
+    "一键历史情绪校准",
+    "手动采样桌面传感器",
+    "逐规则情绪池矩阵",
+    "锁定情绪池",
+    "解锁情绪池",
+    "重置池",
+    "已锁定",
+    "自动演化",
+    "已启用",
+    "已暂停",
+    "紧急安全护栏",
+    "打开 Web 完整工坊",
+    "主动意图插件未启用或暂未就绪",
+    "一键冷启动初始化",
+    "桌面传感器",
+    "情绪气质预设",
+    "均衡",
+    "活泼",
+    "温柔",
+    "傲娇",
+    "沉稳",
+    "近期对话情绪演化轨",
+    "主动意图规则列表",
+    "确认删除",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,17 +279,19 @@ pub enum EchoSubTab {
     Hmm,
     IndexSync,
     Doctor,
+    Observatory,
     Diary,
 }
 
 impl EchoSubTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Search,
         Self::StarMap,
         Self::Ledger,
         Self::Hmm,
         Self::IndexSync,
         Self::Doctor,
+        Self::Observatory,
         Self::Diary,
     ];
 
@@ -218,6 +303,7 @@ impl EchoSubTab {
             Self::Hmm => "HMM 推理窗口",
             Self::IndexSync => "索引与同步",
             Self::Doctor => "15项体检与哨兵",
+            Self::Observatory => "神经观测台 v3.1",
             Self::Diary => "日记档案",
         }
     }
@@ -230,6 +316,7 @@ impl EchoSubTab {
             Self::Hmm => IconKind::Sparkles,
             Self::IndexSync => IconKind::RefreshSync,
             Self::Doctor => IconKind::DualCoreShield,
+            Self::Observatory => IconKind::VitalPulse,
             Self::Diary => IconKind::Layers,
         }
     }
@@ -239,11 +326,12 @@ impl EchoSubTab {
         match self {
             Self::Search => tp.accent_secondary,
             Self::StarMap => tp.accent_highlight,
-            Self::Ledger => palette::AURORA_TEAL,
+            Self::Ledger => crate::theme::active_palette().accent_highlight,
             Self::Hmm => tp.accent_primary,
-            Self::IndexSync => palette::NEON_CYAN,
-            Self::Doctor => palette::AMBER,
-            Self::Diary => palette::ROSE_GOLD,
+            Self::IndexSync => crate::theme::active_palette().semantic_ok,
+            Self::Doctor => crate::theme::active_palette().semantic_warn,
+            Self::Observatory => tp.accent_primary,
+            Self::Diary => crate::theme::active_palette().seal_red,
         }
     }
 }
@@ -278,8 +366,8 @@ impl VitalSubTab {
         let tp = active_palette();
         match self {
             Self::Overview => tp.accent_secondary,
-            Self::Huanqi => palette::AMBER,
-            Self::Autonomy => palette::NEON_CYAN,
+            Self::Huanqi => crate::theme::active_palette().semantic_warn,
+            Self::Autonomy => crate::theme::active_palette().semantic_ok,
         }
     }
 }
@@ -313,8 +401,8 @@ impl DejaVuSubTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::Cards => palette::NEON_CYAN,
-            Self::Continuity => palette::AMBER,
+            Self::Cards => crate::theme::active_palette().semantic_ok,
+            Self::Continuity => crate::theme::active_palette().semantic_warn,
             Self::SeedsEvents => tp.accent_primary,
         }
     }
@@ -349,10 +437,690 @@ impl CommitteeSubTab {
     pub fn accent(self) -> Color32 {
         let tp = active_palette();
         match self {
-            Self::StateMachine => palette::ROSE_GOLD,
-            Self::Dag => palette::ICE_BLUE,
+            Self::StateMachine => crate::theme::active_palette().seal_red,
+            Self::Dag => crate::theme::active_palette().semantic_info,
             Self::SwarmAudit => tp.accent_primary,
         }
+    }
+}
+
+/// 认知工作台双子页枚举（默认 `Sentinel` 保持 100% 向后兼容）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CognitiveSubTab {
+    #[default]
+    Sentinel,
+    AlwaysOnIntent,
+}
+
+impl CognitiveSubTab {
+    pub const ALL: [Self; 2] = [Self::Sentinel, Self::AlwaysOnIntent];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Sentinel => "认知哨兵 (DejaVu x HMM)",
+            Self::AlwaysOnIntent => "主动意图与情绪池 (v2.5)",
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Sentinel => IconKind::EyeDejaVu,
+            Self::AlwaysOnIntent => IconKind::Sparkles,
+        }
+    }
+
+    pub fn accent(self) -> Color32 {
+        let tp = active_palette();
+        match self {
+            Self::Sentinel => tp.semantic_ok,
+            Self::AlwaysOnIntent => tp.accent_highlight,
+        }
+    }
+}
+
+/// 单条规则情绪池中的候选情绪与权重项。
+#[derive(Debug, Clone, Default)]
+pub struct EmotionPoolCandidate {
+    pub emotion: String,
+    #[allow(dead_code)]
+    pub cluster: String,
+    pub weight: f32,
+}
+
+/// 逐规则情绪池展示行（映射 `/api/p/always-on-intent/emotion` 的 `effectiveRulePools`）。
+#[derive(Debug, Clone, Default)]
+pub struct EmotionPoolRow {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub domain: String,
+    #[allow(dead_code)]
+    pub outreach: String,
+    pub source: String,
+    pub locked: bool,
+    pub is_urgent: bool,
+    pub last_emitted: Option<String>,
+    pub candidates: Vec<EmotionPoolCandidate>,
+}
+
+/// 主动意图规则行（映射 `/api/p/always-on-intent/status` 的顶层 `rules[]`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlwaysOnRuleRow {
+    pub id: String,
+    pub title: String,
+    pub domain: String,
+    pub enabled: bool,
+    pub pinned: bool,
+    pub priority: i32,
+    pub outreach: String,
+    pub tone_preset: String,
+}
+
+/// 真实对话/校准驱动的情绪演化轨迹节点（映射 `emotion.emotionTimeline[]`）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EmotionTimelinePoint {
+    pub at_ms: u64,
+    pub at: String,
+    pub session_id: String,
+    pub emotion: String,
+    pub emotion_zh: String,
+    pub cluster: String,
+    pub mood_valence: f32,
+    pub mood_arousal: f32,
+    pub intensity: f32,
+    pub source: String,
+    pub reason: String,
+}
+
+/// 主动意图与情绪池原生工作台操作指令（交由主应用异步调用 `/api/p/always-on-intent/*`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlwaysOnIntentAction {
+    Refresh,
+    InitProfile { preset: String },
+    ToggleSensor(bool),
+    ToggleEmotion(bool),
+    SetEmotionPreset(String),
+    RunCalibrate,
+    #[allow(dead_code)]
+    TriggerDesktopSample,
+    ProbeDesktopNow,
+    ToggleRule { id: String, enabled: bool },
+    DeleteRule(String),
+    ToggleRuleLock { rule_id: String, locked: bool },
+    ResetRulePool(String),
+}
+
+/// 主动意图与情绪池 (Always-On Intent v2.5) 原生状态机。
+#[derive(Debug, Clone)]
+pub struct AlwaysOnIntentState {
+    pub loaded: bool,
+    pub busy: bool,
+    pub enabled: bool,
+    pub initialized: bool,
+    pub auto_bootstrapped: bool,
+    pub sensor_enabled: bool,
+    pub emotion_enabled: bool,
+    pub dominant_emotion: String,
+    pub mood_valence: f32,
+    pub mood_arousal: f32,
+    pub mood_intensity: f32,
+    pub live_last_source: Option<String>,
+    pub live_last_reason: Option<String>,
+    pub live_last_updated_ms: Option<u64>,
+    pub sensor_summary: String,
+    pub rules_count: usize,
+    pub rules: Vec<AlwaysOnRuleRow>,
+    pub emotion_timeline: Vec<EmotionTimelinePoint>,
+    pub emotion_pools: Vec<EmotionPoolRow>,
+    pub calibration_busy: bool,
+    pub last_calibrated_at: Option<String>,
+    pub notice: Option<(String, bool)>,
+    pub raw_status_json: Option<Value>,
+    // 扩展展示与离线降级态
+    pub preset_label: String,
+    pub init_preset_choice: String,
+    pub confirm_delete_rule_id: Option<String>,
+    pub recent_emotions: Vec<String>,
+    pub plugin_offline: bool,
+    pub offline_reason: Option<String>,
+    pub pending_action: Option<AlwaysOnIntentAction>,
+}
+
+impl Default for AlwaysOnIntentState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            busy: false,
+            enabled: false,
+            initialized: false,
+            auto_bootstrapped: false,
+            sensor_enabled: false,
+            emotion_enabled: false,
+            dominant_emotion: "neutral".to_string(),
+            mood_valence: 0.0,
+            mood_arousal: 0.15,
+            mood_intensity: 0.35,
+            live_last_source: None,
+            live_last_reason: None,
+            live_last_updated_ms: None,
+            sensor_summary: "未采样".to_string(),
+            rules_count: 0,
+            rules: Vec::new(),
+            emotion_timeline: Vec::new(),
+            emotion_pools: Vec::new(),
+            calibration_busy: false,
+            last_calibrated_at: None,
+            notice: None,
+            raw_status_json: None,
+            preset_label: "balanced".to_string(),
+            init_preset_choice: "companion_balanced".to_string(),
+            confirm_delete_rule_id: None,
+            recent_emotions: Vec::new(),
+            plugin_offline: false,
+            offline_reason: None,
+            pending_action: None,
+        }
+    }
+}
+
+impl AlwaysOnIntentState {
+    /// 返回当前主导情绪标准码，供主窗口「绕边情绪流光边框」直接消费。
+    pub fn current_mood_label(&self) -> &str {
+        let s = self.dominant_emotion.trim();
+        if s.is_empty() {
+            "neutral"
+        } else {
+            s
+        }
+    }
+
+    /// 返回当前主导情绪的中文语义名。
+    pub fn current_mood_zh(&self) -> &'static str {
+        emotion_code_label_zh(self.current_mood_label())
+    }
+
+    /// 取出最近一次 UI 触发的待处理动作（兼容无返回值的 `render_cognitive_panel` 调用方）。
+    #[allow(dead_code)]
+    pub fn take_pending_action(&mut self) -> Option<AlwaysOnIntentAction> {
+        self.pending_action.take()
+    }
+
+    /// 标记插件未启用或离线，触发优雅引导卡片而非报错白屏。
+    #[allow(dead_code)]
+    pub fn mark_offline(&mut self, reason: impl Into<String>) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        self.plugin_offline = true;
+        self.offline_reason = Some(reason.into());
+    }
+
+    /// 解析 `GET /api/p/always-on-intent/status` 返回的完整 JSON 快照。
+    #[allow(dead_code)]
+    pub fn apply_status_json(&mut self, val: &Value) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        self.raw_status_json = Some(val.clone());
+
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("always-on-intent 插件暂不可用");
+            self.plugin_offline = true;
+            self.offline_reason = Some(err.to_string());
+            return;
+        }
+        self.plugin_offline = false;
+        self.offline_reason = None;
+
+        let top_initialized = val.get("initialized").and_then(Value::as_bool);
+        let top_auto_boot = val.get("autoBootstrapped").and_then(Value::as_bool);
+        let top_sensor = val.get("sensorEnabled").and_then(Value::as_bool);
+        let settings = val.get("settings").and_then(Value::as_object);
+
+        self.initialized = top_initialized
+            .or_else(|| settings.and_then(|s| s.get("initialized").and_then(Value::as_bool)))
+            .unwrap_or(false);
+        self.auto_bootstrapped = top_auto_boot
+            .or_else(|| settings.and_then(|s| s.get("autoBootstrapped").and_then(Value::as_bool)))
+            .unwrap_or(false);
+        self.sensor_enabled = top_sensor
+            .or_else(|| settings.and_then(|s| s.get("sensorEnabled").and_then(Value::as_bool)))
+            .or_else(|| {
+                val.get("desktop")
+                    .and_then(|d| d.get("paused"))
+                    .and_then(Value::as_bool)
+                    .map(|paused| !paused)
+            })
+            .unwrap_or(false);
+        self.enabled = self.initialized || self.sensor_enabled;
+
+        // 解析顶层 rules[]（兼容旧版 rulebook.rules[] 兜底）
+        let raw_rules = val
+            .get("rules")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                val.get("rulebook")
+                    .and_then(|rb| rb.get("rules"))
+                    .and_then(Value::as_array)
+            });
+        if let Some(arr) = raw_rules {
+            let mut parsed_rules = Vec::with_capacity(arr.len());
+            for r in arr {
+                let id = r
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let title = r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id)
+                    .to_string();
+                let domain = r
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mixed")
+                    .to_string();
+                let enabled = r.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let pinned = r.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                let priority = r.get("priority").and_then(Value::as_i64).unwrap_or(0) as i32;
+                let outreach = r
+                    .get("outreach")
+                    .or_else(|| r.get("then").and_then(|t| t.get("outreach")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("OUT_AMBIENT")
+                    .to_string();
+                let tone_preset = r
+                    .get("tonePreset")
+                    .or_else(|| r.get("then").and_then(|t| t.get("tonePreset")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("gentle_short")
+                    .to_string();
+                parsed_rules.push(AlwaysOnRuleRow {
+                    id,
+                    title,
+                    domain,
+                    enabled,
+                    pinned,
+                    priority,
+                    outreach,
+                    tone_preset,
+                });
+            }
+            parsed_rules.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.priority.cmp(&a.priority))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            self.rules = parsed_rules;
+        }
+
+        // 统计活跃规则数
+        if let Some(cnt) = val
+            .get("maintainabilityMetrics")
+            .and_then(|m| m.get("enabledRules"))
+            .and_then(Value::as_u64)
+        {
+            self.rules_count = cnt as usize;
+        } else if !self.rules.is_empty() {
+            self.rules_count = self.rules.iter().filter(|r| r.enabled).count();
+        }
+
+        // 解析桌面传感器摘要
+        if let Some(desktop) = val.get("desktop").and_then(Value::as_object) {
+            let paused = desktop
+                .get("paused")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let snap = desktop.get("snapshot").and_then(Value::as_object);
+            let app_cat = snap
+                .and_then(|s| s.get("appCategory"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rhythm = snap
+                .and_then(|s| s.get("rhythm"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let state_tag = if paused { "已暂停" } else { "采样中" };
+            if !app_cat.is_empty() && !rhythm.is_empty() {
+                self.sensor_summary = format!("{state_tag} · {app_cat} / {rhythm}");
+            } else if !app_cat.is_empty() {
+                self.sensor_summary = format!("{state_tag} · {app_cat}");
+            } else {
+                self.sensor_summary = format!("{state_tag} · 等待桌面事件");
+            }
+        }
+
+        // 解析情绪子对象（同时兼容直接传入 emotion 对象的情况）
+        if let Some(em) = val.get("emotion").filter(|e| e.is_object()) {
+            self.apply_emotion_inner(em);
+        } else if val.get("effectiveRulePools").is_some() || val.get("profile").is_some() {
+            self.apply_emotion_inner(val);
+        }
+    }
+
+    /// 解析 `GET /api/p/always-on-intent/emotion` 或情绪写接口返回 JSON。
+    #[allow(dead_code)]
+    pub fn apply_emotion_json(&mut self, val: &Value) {
+        self.loaded = true;
+        self.busy = false;
+        self.calibration_busy = false;
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let err = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("情绪引擎操作失败");
+            self.notice = Some((err.to_string(), false));
+            return;
+        }
+        self.plugin_offline = false;
+        self.offline_reason = None;
+        if let Some(em) = val.get("emotion").filter(|e| e.is_object()) {
+            self.apply_emotion_inner(em);
+        } else {
+            self.apply_emotion_inner(val);
+        }
+    }
+
+    fn apply_emotion_inner(&mut self, em: &Value) {
+        if let Some(en) = em.get("enabled").and_then(Value::as_bool) {
+            self.emotion_enabled = en;
+        }
+        if let Some(preset) = em
+            .get("profile")
+            .and_then(|p| p.get("preset"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.preset_label = preset.trim().to_string();
+        }
+        if let Some(recent) = em.get("recentEmotions").and_then(Value::as_array) {
+            self.recent_emotions = recent
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(cal_at) = em
+            .get("lastCalibrationReport")
+            .and_then(|r| {
+                r.get("calibratedAt")
+                    .or_else(|| r.get("generatedAt"))
+                    .or_else(|| r.get("at"))
+            })
+            .and_then(Value::as_str)
+            .or_else(|| em.get("updatedAt").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.last_calibrated_at = Some(cal_at.trim().to_string());
+        }
+
+        // 解析逐规则情绪池
+        if let Some(pools_obj) = em.get("effectiveRulePools").and_then(Value::as_object) {
+            let mut rows = Vec::with_capacity(pools_obj.len());
+            for (key, entry) in pools_obj {
+                let rule_id = entry
+                    .get("ruleId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(key.as_str())
+                    .to_string();
+                let rule_name = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&rule_id)
+                    .to_string();
+                let domain = entry
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mixed")
+                    .to_string();
+                let outreach = entry
+                    .get("outreach")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OUT_AMBIENT")
+                    .to_string();
+                let source = entry
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("profile_default")
+                    .to_string();
+                let locked = entry
+                    .get("locked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_urgent = entry
+                    .get("isUrgent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let last_emitted = entry
+                    .get("lastEmittedEmotion")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let mut candidates = Vec::new();
+                if let Some(items) = entry.get("items").and_then(Value::as_array) {
+                    for it in items {
+                        if let Some(code) = it.get("emotion").and_then(Value::as_str) {
+                            let w = it.get("weight").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                            let cluster = it
+                                .get("cluster")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            candidates.push(EmotionPoolCandidate {
+                                emotion: code.trim().to_ascii_lowercase(),
+                                cluster,
+                                weight: w.clamp(0.0, 1.0),
+                            });
+                        }
+                    }
+                }
+                candidates.sort_by(|a, b| {
+                    b.weight
+                        .partial_cmp(&a.weight)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                rows.push(EmotionPoolRow {
+                    rule_id,
+                    rule_name,
+                    domain,
+                    outreach,
+                    source,
+                    locked,
+                    is_urgent,
+                    last_emitted,
+                    candidates,
+                });
+            }
+            rows.sort_by(|a, b| {
+                b.locked
+                    .cmp(&a.locked)
+                    .then_with(|| b.is_urgent.cmp(&a.is_urgent))
+                    .then_with(|| a.rule_id.cmp(&b.rule_id))
+            });
+            if self.rules_count == 0 {
+                self.rules_count = rows.len();
+            }
+            self.emotion_pools = rows;
+        }
+
+        // 解析真实对话驱动的 liveState 与 emotionTimeline[]
+        let live_state = em.get("liveState").and_then(Value::as_object);
+        if let Some(ls) = live_state {
+            self.live_last_source = ls
+                .get("lastSource")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            self.live_last_reason = ls
+                .get("lastReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            self.live_last_updated_ms = ls.get("lastUpdatedAtMs").and_then(Value::as_u64);
+        }
+
+        if let Some(tl) = em.get("emotionTimeline").and_then(Value::as_array) {
+            let mut points = Vec::with_capacity(tl.len());
+            for item in tl {
+                let code = item
+                    .get("emotion")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "neutral".to_string());
+                let zh = item
+                    .get("emotionZh")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| emotion_code_label_zh(&code).to_string());
+                let (def_v, def_a) = emotion_code_va(&code);
+                let mood_valence = item
+                    .get("moodValence")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(-1.0, 1.0))
+                    .unwrap_or(def_v);
+                let mood_arousal = item
+                    .get("moodArousal")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(-1.0, 1.0))
+                    .unwrap_or(def_a);
+                let intensity = item
+                    .get("intensity")
+                    .and_then(Value::as_f64)
+                    .map(|x| (x as f32).clamp(0.0, 1.0))
+                    .unwrap_or(0.5);
+                points.push(EmotionTimelinePoint {
+                    at_ms: item.get("atMs").and_then(Value::as_u64).unwrap_or(0),
+                    at: item
+                        .get("at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    session_id: item
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    emotion: code,
+                    emotion_zh: zh,
+                    cluster: item
+                        .get("cluster")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    mood_valence,
+                    mood_arousal,
+                    intensity,
+                    source: item
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason: item
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+            self.emotion_timeline = points;
+        }
+
+        // 优先直接使用后端实时情绪状态（dominantEmotion / liveState），仅缺失时回退静态兜底表
+        let explicit_dom = em
+            .get("dominantEmotion")
+            .or_else(|| em.get("dominant_emotion"))
+            .or_else(|| live_state.and_then(|ls| ls.get("dominantEmotion")))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let picked = explicit_dom
+            .or_else(|| self.emotion_timeline.last().map(|p| p.emotion.clone()))
+            .or_else(|| self.recent_emotions.last().cloned())
+            .or_else(|| {
+                em.get("profile")
+                    .and_then(|p| p.get("emotionSensitivities"))
+                    .and_then(Value::as_object)
+                    .and_then(|sens| {
+                        sens.iter()
+                            .filter_map(|(k, v)| v.as_f64().map(|n| (k.clone(), n)))
+                            .max_by(|a, b| {
+                                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|(k, _)| k.to_ascii_lowercase())
+                    })
+            })
+            .unwrap_or_else(|| "neutral".to_string());
+
+        self.dominant_emotion = picked;
+        let (default_v, default_a) = emotion_code_va(&self.dominant_emotion);
+        self.mood_valence = em
+            .get("moodValence")
+            .or_else(|| em.get("mood_valence"))
+            .or_else(|| live_state.and_then(|ls| ls.get("moodValence")))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(-1.0, 1.0))
+            .unwrap_or(default_v);
+        self.mood_arousal = em
+            .get("moodArousal")
+            .or_else(|| em.get("mood_arousal"))
+            .or_else(|| live_state.and_then(|ls| ls.get("moodArousal")))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(-1.0, 1.0))
+            .unwrap_or(default_a);
+        self.mood_intensity = em
+            .get("intensity")
+            .or_else(|| live_state.and_then(|ls| ls.get("intensity")))
+            .and_then(Value::as_f64)
+            .map(|x| (x as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.35);
+    }
+}
+
+pub(super) fn emotion_code_label_zh(code: &str) -> &'static str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "happy" => "开心明快",
+        "tease" => "调侃坏笑",
+        "warm" => "温柔关切",
+        "think" => "专注思索",
+        "curious" => "好奇倾听",
+        "shock" => "干脆告警",
+        "shy" => "害羞反差",
+        "pout" => "轻嗔吐槽",
+        "sleepy" => "慵懒留白",
+        _ => "平静稳态",
+    }
+}
+
+pub(super) fn emotion_code_va(code: &str) -> (f32, f32) {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "happy" => (0.78, 0.68),
+        "tease" => (0.52, 0.58),
+        "warm" => (0.66, 0.25),
+        "curious" => (0.42, 0.55),
+        "think" => (0.10, 0.36),
+        "shy" => (0.22, 0.42),
+        "sleepy" => (0.08, -0.45),
+        "pout" => (-0.28, 0.48),
+        "shock" => (-0.35, 0.88),
+        _ => (0.00, 0.15),
     }
 }
 
@@ -381,10 +1149,10 @@ impl HmmWindowPhase {
         let tp = active_palette();
         match self {
             Self::Observing => tp.accent_secondary,
-            Self::Loaded => palette::NEON_CYAN,
-            Self::Held => palette::AURORA_TEAL,
+            Self::Loaded => crate::theme::active_palette().semantic_ok,
+            Self::Held => crate::theme::active_palette().accent_highlight,
             Self::Updated => tp.accent_primary,
-            Self::Unloaded => palette::AMBER,
+            Self::Unloaded => crate::theme::active_palette().semantic_warn,
         }
     }
 }
@@ -454,6 +1222,124 @@ impl HmmSessionWindow {
     }
 }
 
+/// 3D 记忆星图双视角布局模式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarMapViewMode {
+    /// 关系星座视图（默认）：按 5 大关系类别划分为 5 个清晰天球星区与轨道层
+    RelationConstellation,
+    /// 平台拓扑视图：按来源平台（MoAnchor / DSH / Antigravity / Native）分区
+    PlatformTopology,
+}
+
+impl StarMapViewMode {
+    pub const ALL: [Self; 2] = [Self::RelationConstellation, Self::PlatformTopology];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::RelationConstellation => "关系星座视图",
+            Self::PlatformTopology => "平台拓扑视图",
+        }
+    }
+}
+
+/// 3D 天文星图 5 大关系类别（统一色相、天球星区与筛选索引）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarRelationKind {
+    MoAnchor,
+    SemanticBridge,
+    CoEntity,
+    BlockChain,
+    Adjacent,
+}
+
+impl StarRelationKind {
+    pub const ALL: [Self; 5] = [
+        Self::MoAnchor,
+        Self::SemanticBridge,
+        Self::CoEntity,
+        Self::BlockChain,
+        Self::Adjacent,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::MoAnchor => 0,
+            Self::SemanticBridge => 1,
+            Self::CoEntity => 2,
+            Self::BlockChain => 3,
+            Self::Adjacent => 4,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "mo_anchor",
+            Self::SemanticBridge => "semantic_bridge",
+            Self::CoEntity => "co_entity",
+            Self::BlockChain => "block_chain",
+            Self::Adjacent => "adjacent",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "《墨》锚点",
+            Self::SemanticBridge => "语义星桥",
+            Self::CoEntity => "共现实体",
+            Self::BlockChain => "推理链条",
+            Self::Adjacent => "时序邻接",
+        }
+    }
+
+    pub fn sector_title(self) -> &'static str {
+        match self {
+            Self::MoAnchor => "《墨》锚点星环",
+            Self::SemanticBridge => "语义星桥星区",
+            Self::CoEntity => "共现实体星区",
+            Self::BlockChain => "推理链星区",
+            Self::Adjacent => "时序银道带",
+        }
+    }
+
+    /// 宽容解析后端边/节点关系字符串（兼容历史与新后端命名）
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mo_anchor" | "mo" | "anchor" => Some(Self::MoAnchor),
+            "semantic_bridge" | "semantic" | "bridge" => Some(Self::SemanticBridge),
+            "co_entity" | "cooccur" | "entity" => Some(Self::CoEntity),
+            "block_chain" | "chain" | "reasoning_chain" | "same_block" => Some(Self::BlockChain),
+            "adjacent" | "temporal" | "seq_adjacent" | "next" => Some(Self::Adjacent),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        Self::from_str_opt(raw).unwrap_or(Self::Adjacent)
+    }
+
+    /// 天文星图标准色（浅色宣纸/瓷白主题自动切换高对比深宝石色调，杜绝浅底浅线发灰）
+    pub fn color(self) -> Color32 {
+        let tp = active_palette();
+        if tp.is_light {
+            match self {
+                Self::MoAnchor => Color32::from_rgb(0xB4, 0x62, 0x0A),       // 深琥珀金
+                Self::SemanticBridge => Color32::from_rgb(0x0B, 0x7A, 0x72), // 深海碧青
+                Self::CoEntity => Color32::from_rgb(0x6D, 0x3F, 0xCF),       // 深星靛紫
+                Self::BlockChain => Color32::from_rgb(0xC9, 0x45, 0x24),     // 深朱珊瑚
+                Self::Adjacent => Color32::from_rgb(0x24, 0x56, 0x9C),       // 深钴银蓝
+            }
+        } else {
+            match self {
+                Self::MoAnchor => Color32::from_rgb(0xF6, 0xC8, 0x6E),       // 暖星金 #F6C86E
+                Self::SemanticBridge => Color32::from_rgb(0x4C, 0xE0, 0xD2), // 极光青 #4CE0D2
+                Self::CoEntity => Color32::from_rgb(0xB6, 0x8C, 0xFF),       // 星云紫 #B68CFF
+                Self::BlockChain => Color32::from_rgb(0xFF, 0x8B, 0x6A),     // 珊瑚橙 #FF8B6A
+                Self::Adjacent => Color32::from_rgb(0x7E, 0xA8, 0xD8),       // 苍穹银蓝 #7EA8D8
+            }
+        }
+    }
+}
+
 /// 3D 记忆星图轨道相机与布局缓存状态
 #[derive(Debug, Clone)]
 pub struct StarMapState {
@@ -468,6 +1354,17 @@ pub struct StarMapState {
     pub selected_node_id: Option<String>,
     pub layout_fingerprint: u64,
     pub layout_positions: Vec<[f32; 3]>,
+    pub view_mode: StarMapViewMode,
+    pub layout_mode_cached: StarMapViewMode,
+    pub relation_enabled: [bool; 5],
+    pub relation_alpha: [f32; 5],
+    pub backbone_only: bool,
+    pub search_query: String,
+    pub search_match_cursor: usize,
+    pub focus_target_yaw: Option<f32>,
+    pub focus_target_pitch: Option<f32>,
+    pub focus_target_zoom: Option<f32>,
+    pub node_primary_relations: Vec<StarRelationKind>,
 }
 
 impl Default for StarMapState {
@@ -484,6 +1381,17 @@ impl Default for StarMapState {
             selected_node_id: None,
             layout_fingerprint: 0,
             layout_positions: Vec::new(),
+            view_mode: StarMapViewMode::RelationConstellation,
+            layout_mode_cached: StarMapViewMode::RelationConstellation,
+            relation_enabled: [true; 5],
+            relation_alpha: [1.0; 5],
+            backbone_only: true,
+            search_query: String::new(),
+            search_match_cursor: 0,
+            focus_target_yaw: None,
+            focus_target_pitch: None,
+            focus_target_zoom: None,
+            node_primary_relations: Vec::new(),
         }
     }
 }
@@ -495,25 +1403,137 @@ impl StarMapState {
         self.vel_yaw = 0.0;
         self.vel_pitch = 0.0;
         self.zoom = 1.0;
+        self.focus_target_yaw = None;
+        self.focus_target_pitch = None;
+        self.focus_target_zoom = None;
+    }
+
+    pub fn is_relation_enabled(&self, kind: StarRelationKind) -> bool {
+        self.relation_enabled[kind.index()]
+    }
+
+    pub fn relation_fade(&self, kind: StarRelationKind) -> f32 {
+        self.relation_alpha[kind.index()].clamp(0.0, 1.0)
+    }
+
+    pub fn any_relation_disabled(&self) -> bool {
+        self.relation_enabled.iter().any(|&v| !v)
+    }
+
+    pub fn reset_relations(&mut self) {
+        self.relation_enabled = [true; 5];
+    }
+
+    pub fn toggle_relation(&mut self, kind: StarRelationKind) {
+        let idx = kind.index();
+        let enabled_cnt = self.relation_enabled.iter().filter(|&&v| v).count();
+        if self.relation_enabled[idx] && enabled_cnt <= 1 {
+            // 若点击的是唯一保留的关系类别，自动恢复全部开启，避免全黑空屏
+            self.relation_enabled = [true; 5];
+        } else {
+            self.relation_enabled[idx] = !self.relation_enabled[idx];
+        }
+    }
+
+    pub fn solo_relation(&mut self, kind: StarRelationKind) {
+        let idx = kind.index();
+        let is_already_solo = self
+            .relation_enabled
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == (i == idx));
+        if is_already_solo {
+            self.relation_enabled = [true; 5];
+        } else {
+            self.relation_enabled = [false; 5];
+            self.relation_enabled[idx] = true;
+        }
+    }
+
+    /// 逐帧平滑插值关系可见透明度，返回是否仍在动画过渡中
+    pub fn step_relation_fades(&mut self, dt: f32) -> bool {
+        let mut animating = false;
+        let k = (1.0 - (-10.0 * dt).exp()).clamp(0.08, 1.0);
+        for i in 0..5 {
+            let target = if self.relation_enabled[i] { 1.0 } else { 0.0 };
+            let diff = target - self.relation_alpha[i];
+            if diff.abs() > 0.008 {
+                self.relation_alpha[i] += diff * k;
+                animating = true;
+            } else {
+                self.relation_alpha[i] = target;
+            }
+        }
+        animating
+    }
+
+    /// 根据 3D 球面坐标反解轨道相机目标角度，将目标星平滑旋转到前景视野中央
+    pub fn focus_on_position(&mut self, pos3: [f32; 3]) {
+        let r_xz = (pos3[0] * pos3[0] + pos3[2] * pos3[2]).sqrt();
+        let target_yaw = (-pos3[0]).atan2(pos3[2]);
+        let target_pitch = pos3[1].atan2(r_xz.max(0.001)).clamp(-1.12, 1.12);
+        self.focus_target_yaw = Some(target_yaw);
+        self.focus_target_pitch = Some(target_pitch);
+        self.focus_target_zoom = Some(self.zoom.max(1.22).min(1.65));
+        self.vel_yaw = 0.0;
+        self.vel_pitch = 0.0;
+        self.auto_rotate = false;
+    }
+
+    /// 步进聚焦镜头插值，返回是否仍在平滑移动中
+    pub fn step_focus_camera(&mut self, dt: f32) -> bool {
+        let (Some(ty), Some(tp)) = (self.focus_target_yaw, self.focus_target_pitch) else {
+            return false;
+        };
+        let k = (1.0 - (-7.5 * dt).exp()).clamp(0.06, 1.0);
+        let mut dy = (ty - self.yaw) % TAU;
+        if dy > PI {
+            dy -= TAU;
+        } else if dy < -PI {
+            dy += TAU;
+        }
+        let dp = tp - self.pitch;
+        let dz = self.focus_target_zoom.map(|tz| tz - self.zoom).unwrap_or(0.0);
+
+        if dy.abs() < 0.004 && dp.abs() < 0.004 && dz.abs() < 0.006 {
+            self.yaw = ty.rem_euclid(TAU);
+            self.pitch = tp;
+            if let Some(tz) = self.focus_target_zoom {
+                self.zoom = tz;
+            }
+            self.focus_target_yaw = None;
+            self.focus_target_pitch = None;
+            self.focus_target_zoom = None;
+            false
+        } else {
+            self.yaw = (self.yaw + dy * k).rem_euclid(TAU);
+            self.pitch = (self.pitch + dp * k).clamp(-1.28, 1.28);
+            if let Some(tz) = self.focus_target_zoom {
+                self.zoom += (tz - self.zoom) * k;
+            }
+            true
+        }
     }
 }
 
-const LEDGER_STAR_GRAY: Color32 = Color32::from_rgb(0x94, 0xA3, 0xB8);
-
-pub(super) const LEDGER_TYPES: [(&str, &str, Color32); 8] = [
-    ("fact", "事实", palette::ICE_BLUE),
-    ("gain", "得", palette::NEON_CYAN),
-    ("promise", "承诺", palette::AMBER),
-    ("lead", "主导", palette::VIOLET),
-    ("loss", "失", palette::SOFT_RED),
-    ("shelved", "搁置", LEDGER_STAR_GRAY),
-    ("container", "容器", palette::AURORA_TEAL),
-    ("persona", "人格", palette::ROSE_GOLD),
-];
+pub(super) fn ledger_types() -> [(&'static str, &'static str, Color32); 8] {
+    let tp = active_palette();
+    [
+        ("fact", "事实", tp.semantic_info),
+        ("gain", "得", tp.semantic_ok),
+        ("promise", "承诺", tp.semantic_warn),
+        ("lead", "主导", tp.accent_secondary),
+        ("loss", "失", tp.semantic_err),
+        ("shelved", "搁置", tp.text_muted),
+        ("container", "容器", tp.accent_highlight),
+        ("persona", "人格", tp.seal_red),
+    ]
+}
 
 pub struct PanelsState {
     // ── ECHO / 3D 记忆星图 / 《墨》 / HMM / 索引 / 体检 / 日记 7 子页状态 ──
     pub echo_sub_tab: EchoSubTab,
+    pub echo_v3: EchoV3ObservatoryState,
 
     // 子页 1：4 路检索引擎 + 一手原文抽屉
     pub search_query: String,
@@ -636,6 +1656,7 @@ pub struct PanelsState {
     pub snapshots: Vec<PluginSnapshot>,
     pub plugins_error: Option<String>,
     pub plugin_busy: bool,
+    pub expanded_plugin_details: HashSet<String>,
 
     // ── Harness & 双核自愈 & MCP Client Hub 状态 ───────────────────────────
     pub harness_status: Option<HarnessStatusResponse>,
@@ -649,6 +1670,15 @@ pub struct PanelsState {
     pub mcp_hub_busy: bool,
     pub mcp_hub_last_action: Option<McpHubActionResponse>,
     pub mcp_hub_error: Option<String>,
+    pub mcp_add_open: bool,
+    pub mcp_add_id: String,
+    pub mcp_add_name: String,
+    pub mcp_add_transport: String,
+    pub mcp_add_target: String,
+    pub mcp_add_args: String,
+    pub mcp_add_env: String,
+    pub mcp_add_error: Option<String>,
+    pub mcp_confirm_remove_id: Option<String>,
 
     // ── 跨平台联邦星图 & 自愈投递台状态 ────────────────────────────────────
     pub fed_peers: Vec<FederationPeer>,
@@ -723,12 +1753,44 @@ pub struct PanelsState {
     pub swarm_overview: Option<SwarmOverviewResponse>,
     pub committee_selected_id: Option<String>,
     pub committee_graph: Option<CommitteeGraphResponse>,
+
+    // ── v2.2 子 Tab 弹簧动效池 + 原生融合团队指挥台 (/api/team/*) + 认知哨兵 (/api/cognitive/*) ──
+    pub sub_tab_springs: crate::ui_motion::SpringPool,
+
+    pub team_loaded: bool,
+    pub team_auto_refresh: bool,
+    pub team_filter: TeamKindFilter,
+    pub team_search: String,
+    pub team_error: Option<String>,
+    pub team_overview: Option<TeamOverviewResponse>,
+    pub team_instances: Vec<TeamInstanceItem>,
+    pub team_selected: Option<(String, String)>,
+    pub team_detail: Option<TeamInstanceDetailResponse>,
+    pub team_steer_target: Option<String>,
+    pub team_steer_input: String,
+    pub team_action_busy: bool,
+    pub team_kill_confirm: Option<String>,
+
+    pub cognitive_loaded: bool,
+    pub cognitive_error: Option<String>,
+    pub cognitive_overview: Option<CognitiveOverviewResponse>,
+    pub cognitive_query_input: String,
+    pub cognitive_query_busy: bool,
+    pub cognitive_query_result: Option<CognitiveQueryResponse>,
+    pub cognitive_timeline_source: Option<String>,
+    pub cognitive_timeline: Vec<CognitiveTimelineEvent>,
+    pub cognitive_feedback_marks: BTreeMap<String, String>,
+
+    // ── v2.6 认知双子页与主动意图情绪池 (Always-On Intent v2.5) ──────────────
+    pub cognitive_sub_tab: CognitiveSubTab,
+    pub always_on_intent: AlwaysOnIntentState,
 }
 
 impl Default for PanelsState {
     fn default() -> Self {
         Self {
             echo_sub_tab: EchoSubTab::Search,
+            echo_v3: EchoV3ObservatoryState::default(),
 
             search_query: String::new(),
             search_mode: SearchMode::EchoFts,
@@ -841,6 +1903,7 @@ impl Default for PanelsState {
             snapshots: Vec::new(),
             plugins_error: None,
             plugin_busy: false,
+            expanded_plugin_details: HashSet::new(),
 
             harness_status: None,
             dsh_turbo: None,
@@ -853,6 +1916,15 @@ impl Default for PanelsState {
             mcp_hub_busy: false,
             mcp_hub_last_action: None,
             mcp_hub_error: None,
+            mcp_add_open: false,
+            mcp_add_id: String::new(),
+            mcp_add_name: String::new(),
+            mcp_add_transport: "stdio".to_string(),
+            mcp_add_target: String::new(),
+            mcp_add_args: String::new(),
+            mcp_add_env: String::new(),
+            mcp_add_error: None,
+            mcp_confirm_remove_id: None,
 
             fed_peers: Vec::new(),
             fed_inbox_peer: "dsh".to_string(),
@@ -920,11 +1992,46 @@ impl Default for PanelsState {
             swarm_overview: None,
             committee_selected_id: None,
             committee_graph: None,
+
+            sub_tab_springs: crate::ui_motion::SpringPool::new(),
+
+            team_loaded: false,
+            team_auto_refresh: true,
+            team_filter: TeamKindFilter::All,
+            team_search: String::new(),
+            team_error: None,
+            team_overview: None,
+            team_instances: Vec::new(),
+            team_selected: None,
+            team_detail: None,
+            team_steer_target: None,
+            team_steer_input: String::new(),
+            team_action_busy: false,
+            team_kill_confirm: None,
+
+            cognitive_loaded: false,
+            cognitive_error: None,
+            cognitive_overview: None,
+            cognitive_query_input: String::new(),
+            cognitive_query_busy: false,
+            cognitive_query_result: None,
+            cognitive_timeline_source: None,
+            cognitive_timeline: Vec::new(),
+            cognitive_feedback_marks: BTreeMap::new(),
+
+            cognitive_sub_tab: CognitiveSubTab::Sentinel,
+            always_on_intent: AlwaysOnIntentState::default(),
         }
     }
 }
 
 impl PanelsState {
+    /// 供主窗口「绕边情绪流光边框」直接读取当前主动意图主导情绪标签。
+    #[allow(dead_code)]
+    pub fn current_mood_label(&self) -> &str {
+        self.always_on_intent.current_mood_label()
+    }
+
     /// 统一消费全部 ECHO / 3D 星图 / 候选《墨》 / 四域存储 / Vital / Diary / MCP / Avatar 扩展事件，
     /// 返回可选 Toast 提示 `(text, ok)`。
     #[allow(dead_code)]
@@ -1428,6 +2535,17 @@ impl PanelsState {
                         }
                         self.mcp_hub_last_action = Some(v.clone());
                         if v.ok {
+                            if action == "add" {
+                                self.mcp_add_open = false;
+                                self.mcp_add_id.clear();
+                                self.mcp_add_name.clear();
+                                self.mcp_add_target.clear();
+                                self.mcp_add_args.clear();
+                                self.mcp_add_env.clear();
+                                self.mcp_add_error = None;
+                            } else if action.starts_with("remove:") {
+                                self.mcp_confirm_remove_id = None;
+                            }
                             Some((format!("MCP Hub 操作完成: {action}"), true))
                         } else {
                             let err = v
@@ -1620,6 +2738,134 @@ impl PanelsState {
                 }
                 Err(_) => None,
             },
+            // ── v2.2 原生融合智能体团队 (/api/team/*) & 认知哨兵 (/api/cognitive/*) ──
+            ApiExtEvent::TeamOverview(res) => match res {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    if self.team_instances.is_empty() && !v.instances.is_empty() {
+                        self.team_instances = v.instances.clone();
+                    }
+                    self.team_overview = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamInstances(res) => match res {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    self.team_instances = v.instances.clone();
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamDetail { kind, id, result } => match result {
+                Ok(v) => {
+                    self.team_error = v.error.clone();
+                    if self.team_selected.as_ref() == Some(&(kind.clone(), id.clone())) {
+                        self.team_detail = Some(v.clone());
+                    }
+                    None
+                }
+                Err(e) => {
+                    self.team_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::TeamSteered { result, .. } => {
+                self.team_action_busy = false;
+                match result {
+                    Ok(v) if v.ok => Some((
+                        v.message
+                            .clone()
+                            .unwrap_or_else(|| "已向智能体团队注入 Steer 纠偏指令".to_string()),
+                        true,
+                    )),
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "团队 Steer 指令未生效".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("发送团队 Steer 失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::TeamKilled { result, .. } => {
+                self.team_action_busy = false;
+                match result {
+                    Ok(v) if v.ok => Some((
+                        v.message
+                            .clone()
+                            .unwrap_or_else(|| "已执行团队/分身安全终止".to_string()),
+                        true,
+                    )),
+                    Ok(v) => Some((
+                        v.error
+                            .clone()
+                            .unwrap_or_else(|| "终止操作未生效".to_string()),
+                        false,
+                    )),
+                    Err(e) => Some((format!("终止团队实例失败: {e}"), false)),
+                }
+            }
+            ApiExtEvent::CognitiveOverview(res) => match res {
+                Ok(v) => {
+                    self.cognitive_error = v.error.clone();
+                    self.cognitive_overview = Some(v.clone());
+                    None
+                }
+                Err(e) => {
+                    self.cognitive_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::CognitiveQuery(res) => {
+                self.cognitive_query_busy = false;
+                match res {
+                    Ok(v) => {
+                        self.cognitive_error = v.error.clone();
+                        self.cognitive_query_result = Some(v.clone());
+                        None
+                    }
+                    Err(e) => {
+                        self.cognitive_error = Some(e.clone());
+                        Some((format!("认知融合检索失败: {e}"), false))
+                    }
+                }
+            }
+            ApiExtEvent::CognitiveTimeline(res) => match res {
+                Ok(v) => {
+                    self.cognitive_error = v.error.clone();
+                    self.cognitive_timeline = v.events.clone();
+                    None
+                }
+                Err(e) => {
+                    self.cognitive_error = Some(e.clone());
+                    None
+                }
+            },
+            ApiExtEvent::CognitiveFeedback(res) => match res {
+                Ok(v) if v.ok => {
+                    let act = if v.action.is_empty() {
+                        "已记录".to_string()
+                    } else {
+                        v.action.clone()
+                    };
+                    Some((format!("已提交认知反哺权重更新 ({act})"), true))
+                }
+                Ok(v) => Some((
+                    v.error
+                        .clone()
+                        .unwrap_or_else(|| "提交认知反哺失败".to_string()),
+                    false,
+                )),
+                Err(e) => Some((format!("提交认知反哺失败: {e}"), false)),
+            },
             _ => None,
         }
     }
@@ -1811,34 +3057,17 @@ impl PanelsState {
 // 双主题自适应高定暗玻璃公共组件 & 矢量绘制辅助（全模块共用）
 // ════════════════════════════════════════════════════════════════════════════
 
-/// 双主题自适应暗玻璃容器卡片（自动响应「墨曜蝶影」与「大肥鱼·深海鲸歌」双主题色板）。
+/// 四界自适应液态光学玻璃容器卡片（统一收敛委托至 `ui_kit::block_card` + OpenGL 3.3 Liquid Glass）。
 pub(super) fn themed_glass_card(
     ui: &mut Ui,
     accent: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
-    let bg_slot = ui.painter().add(Shape::Noop);
-    let inner = Frame::NONE
-        .inner_margin(Margin::same(14))
-        .show(ui, add_contents);
-    let rect = inner.response.rect;
-    let accent_col = accent.unwrap_or(tp.accent_secondary);
-    let fill = accent
-        .map(|c| palette::mix_color(tp.bg_card, c, 0.055, 228))
-        .unwrap_or(tp.bg_glass);
-    paint_glass_panel_into_slot(
-        ui.painter(),
-        bg_slot,
-        rect,
-        14.0,
-        fill,
-        accent_col,
-        accent.is_some(),
-    );
+    crate::ui_kit::block_card(ui, &tp, accent, add_contents);
 }
 
-/// 左侧带 3px 语义色发光竖条的高定暗玻璃卡片（自动跟随双主题底色与边框）。
+/// 左侧带 3px 抗锯齿语义色柱的七曜 SDF 语义卡片（自动服从 45° 斜切 / 6px 菱形双框 / 0.65px 宣纸乌丝栏 / 液态折射）。
 pub(super) fn render_semantic_accent_card(
     ui: &mut Ui,
     accent: Color32,
@@ -1846,86 +3075,67 @@ pub(super) fn render_semantic_accent_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
         .inner_margin(Margin {
-            left: 19,
+            left: 18,
             right: 14,
-            top: 12,
-            bottom: 12,
+            top: 11,
+            bottom: 11,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             add_contents(ui);
         });
     let rect = inner.response.rect;
-    let cr = CornerRadius::same(13);
-    let tint = if highlighted { 0.09 } else { 0.045 };
-    let fill = palette::mix_color(tp.bg_card, accent, tint, if highlighted { 236 } else { 226 });
-    let border_col = palette::mix_color(
-        tp.border_glass,
+    let tint = if highlighted {
+        if tp.is_light { 0.055 } else { 0.095 }
+    } else if tp.is_light {
+        0.02
+    } else {
+        0.045
+    };
+    let fill = palette::mix_color(
+        tp.bg_glass_strong,
         accent,
-        if highlighted { 0.72 } else { 0.36 },
-        if highlighted { 195 } else { 138 },
+        tint,
+        if tp.is_light {
+            if highlighted { 248 } else { 242 }
+        } else if highlighted {
+            228
+        } else {
+            212
+        },
     );
-
-    let mut shapes = Vec::with_capacity(8);
-    shapes.push(Shape::rect_filled(
-        rect.expand2(vec2(1.0, 1.8)).translate(vec2(0.0, 2.2)),
-        CornerRadius::same(14),
-        Color32::from_rgba_unmultiplied(2, 4, 10, 84),
-    ));
-    shapes.push(Shape::rect_filled(rect, cr, fill));
-    if rect.width() > 36.0 {
-        let inset = 16.0_f32.min(rect.width() * 0.18);
-        shapes.push(Shape::line_segment(
-            [
-                pos2(rect.left() + inset, rect.top() + 1.0),
-                pos2(rect.right() - inset, rect.top() + 1.0),
-            ],
-            Stroke::new(
-                1.0_f32,
-                palette::mix_color(
-                    palette::STARLIGHT,
-                    accent,
-                    0.45,
-                    if highlighted { 112 } else { 64 },
-                ),
-            ),
-        ));
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        None,
+        Some(fill),
+        Some(accent),
+        Some(accent),
+        highlighted,
+        ui.ctx().input(|i| i.pointer.hover_pos()),
+    );
+    st.left_bar_width = 3.0;
+    if highlighted {
+        st.border_color = palette::mix_color(tp.border_glass, accent, 0.62, 215);
     }
-    shapes.push(Shape::rect_stroke(
-        rect,
-        cr,
-        Stroke::new(if highlighted { 1.25_f32 } else { 1.0_f32 }, border_col),
-        StrokeKind::Inside,
-    ));
-    if rect.height() > 16.0 {
-        let bar_top = rect.top() + 8.0;
-        let bar_bot = rect.bottom() - 8.0;
-        let bar_rect = Rect::from_min_max(
-            pos2(rect.left() + 4.5, bar_top),
-            pos2(rect.left() + 7.5, bar_bot),
+    if tp.glass_refraction > 0.02 {
+        st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+    }
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
+    if cur_theme == ThemeId::ObsidianPrism {
+        paint_obsidian_micro_brackets(
+            ui.painter(),
+            rect,
+            palette::with_alpha(accent, if highlighted { 215 } else { 125 }),
+            7.0,
         );
-        shapes.push(Shape::rect_filled(
-            bar_rect.expand2(vec2(2.2, 2.0)),
-            CornerRadius::same(4),
-            palette::with_alpha(accent, if highlighted { 64 } else { 38 }),
-        ));
-        shapes.push(Shape::rect_filled(bar_rect, CornerRadius::same(2), accent));
-        let core_h = (bar_bot - bar_top) * 0.46;
-        let core_rect = Rect::from_center_size(bar_rect.center(), vec2(1.2, core_h.max(4.0)));
-        shapes.push(Shape::rect_filled(
-            core_rect,
-            CornerRadius::same(1),
-            palette::with_alpha(palette::STARLIGHT, if highlighted { 165 } else { 110 }),
-        ));
     }
-    ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
 pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, elapsed: f32) {
-    let tp = active_palette();
     let col = phase.color();
     let short_zh = match phase {
         HmmWindowPhase::Observing => "观察中",
@@ -1941,10 +3151,11 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
         HmmWindowPhase::Updated => "updated",
         HmmWindowPhase::Unloaded => "unloaded",
     };
+    let tp = active_palette();
     let text = format!("{short_zh} · {code_en}");
     let galley = ui
         .painter()
-        .layout_no_wrap(text, FontId::proportional(11.5), palette::STARLIGHT);
+        .layout_no_wrap(text, FontId::proportional(11.0), tp.text_primary);
     let w = (26.0 + galley.size().x + 12.0).ceil();
     let h = 26.0_f32;
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -1981,7 +3192,7 @@ pub(super) fn render_hmm_phase_glow_badge(ui: &mut Ui, phase: HmmWindowPhase, el
             p.circle_filled(dc, 5.0, palette::with_alpha(col, 42));
         }
         p.circle_filled(dc, 3.1, col);
-        p.circle_filled(dc + vec2(-0.8, -0.8), 1.1, palette::STARLIGHT);
+        p.circle_filled(dc + vec2(-0.8, -0.8), 1.1, crate::theme::active_palette().specular_rim);
 
         p.galley(
             pos2(rect.left() + 23.0, rect.center().y - galley.size().y * 0.5),
@@ -2058,22 +3269,22 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 palette::with_alpha(scol, (58.0 * pulse) as u8),
             );
             p.circle_filled(c, 4.4, scol);
-            p.circle_filled(c, 1.9, palette::STARLIGHT);
+            p.circle_filled(c, 1.9, crate::theme::active_palette().specular_rim);
             p.text(
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.8),
+                FontId::proportional(11.0),
                 scol,
             );
         } else if i < cur_idx {
             p.circle_filled(c, 3.6, palette::with_alpha(scol, 185));
-            p.circle_filled(c, 1.4, palette::with_alpha(palette::STARLIGHT, 175));
+            p.circle_filled(c, 1.4, palette::with_alpha(crate::theme::active_palette().specular_rim, 175));
             p.text(
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.3),
+                FontId::proportional(11.0),
                 tp.text_secondary,
             );
         } else {
@@ -2087,7 +3298,7 @@ pub(super) fn paint_hmm_phase_dot_matrix(ui: &mut Ui, phase: HmmWindowPhase, ela
                 pos2(c.x, label_y),
                 Align2::CENTER_CENTER,
                 *lbl,
-                FontId::proportional(9.2),
+                FontId::proportional(11.0),
                 tp.text_muted,
             );
         }
@@ -2161,7 +3372,7 @@ pub(super) fn paint_bezier_comet(
     painter.circle_filled(
         head,
         head_radius,
-        palette::with_alpha(palette::STARLIGHT, (240.0 * env) as u8),
+        palette::with_alpha(crate::theme::active_palette().specular_rim, (240.0 * env) as u8),
     );
 }
 
@@ -2175,8 +3386,8 @@ pub(super) fn paint_canvas_latency_badge(
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(10.5),
-        palette::STARLIGHT,
+        FontId::proportional(crate::theme::type_scale::MICRO),
+        tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(28.0, 9.0));
     let cr = CornerRadius::same(11);
@@ -2200,7 +3411,7 @@ pub(super) fn paint_canvas_latency_badge(
         palette::with_alpha(accent, (64.0 * pulse) as u8),
     );
     painter.circle_filled(dot_c, 2.5, accent);
-    painter.circle_filled(dot_c + vec2(-0.6, -0.6), 0.9, palette::STARLIGHT);
+    painter.circle_filled(dot_c + vec2(-0.6, -0.6), 0.9, crate::theme::active_palette().specular_rim);
     painter.galley(
         pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
         galley,
@@ -2236,24 +3447,7 @@ pub(super) fn render_panel_header(
     right_ui: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
-    ui.horizontal(|ui| {
-        render_icon_disc(ui, icon, accent, 34.0, elapsed);
-        ui.add_space(4.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                RichText::new(title)
-                    .size(18.5)
-                    .strong()
-                    .color(tp.text_primary),
-            );
-            ui.label(RichText::new(subtitle).size(11.5).color(tp.text_secondary));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            right_ui(ui);
-        });
-    });
+    crate::ui_kit::workspace_header(ui, &tp, icon, title, subtitle, accent, elapsed, right_ui);
 }
 
 pub(super) fn render_section_title(
@@ -2267,10 +3461,7 @@ pub(super) fn render_section_title(
     ui.horizontal(|ui| {
         render_inline_icon(ui, icon, 14.5, accent, elapsed);
         ui.label(
-            RichText::new(title)
-                .size(13.5)
-                .strong()
-                .color(tp.text_primary),
+            crate::ui_kit::bold_text(title, 14.0, tp.text_primary),
         );
     });
 }
@@ -2311,9 +3502,18 @@ pub(super) fn render_segmented_glass_bar_wrapped(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let tp = active_palette();
+    let cur_theme = active_theme();
+    let is_editorial = matches!(
+        cur_theme,
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory
+    );
     let bg_slot = ui.painter().add(Shape::Noop);
     let inner = Frame::NONE
-        .inner_margin(Margin::symmetric(8, 5))
+        .inner_margin(if is_editorial {
+            Margin::symmetric(2, 5)
+        } else {
+            Margin::symmetric(8, 5)
+        })
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -2322,27 +3522,31 @@ pub(super) fn render_segmented_glass_bar_wrapped(
             });
         });
     let rect = inner.response.rect;
-    let cr = CornerRadius::same(14);
-    let mut shapes = vec![
-        Shape::rect_filled(rect, cr, tp.bg_glass_strong),
-        Shape::rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0_f32, palette::mix_color(tp.border_glass, accent, 0.34, 150)),
-            StrokeKind::Inside,
-        ),
-    ];
-    if rect.width() > 36.0 {
-        let inset = 14.0_f32.min(rect.width() * 0.2);
-        shapes.push(Shape::line_segment(
-            [
-                pos2(rect.left() + inset, rect.top() + 1.0),
-                pos2(rect.right() - inset, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, palette::mix_color(palette::STARLIGHT, accent, 0.4, 72)),
-        ));
+    if is_editorial {
+        // 03 天青 / 08 白昼温室：告别胖圆角托盘，改用清爽通栏宣纸底 + 0.65px 乌丝栏底线
+        ui.painter().set(
+            bg_slot,
+            Shape::line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                Stroke::new(0.65_f32, palette::with_alpha(tp.hairline, 200)),
+            ),
+        );
+    } else {
+        let mut st = SdfSurfaceStyle::from_theme(
+            &tp,
+            Some(if tp.use_chamfer { 0.0 } else { 12.0 }),
+            Some(tp.bg_glass_strong),
+            Some(accent),
+            None,
+            true,
+            None,
+        );
+        st.shadow_blur = 6.0;
+        if tp.glass_refraction > 0.02 {
+            st.blur_layer = BlurSourceLayer::L1StageBackdrop;
+        }
+        soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &st);
     }
-    ui.painter().set(bg_slot, Shape::Vec(shapes));
 }
 
 pub(super) fn filter_chip(
@@ -2358,79 +3562,12 @@ pub(super) fn filter_chip(
         Some(n) => format!("{label}  {n}"),
         None => label.to_string(),
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(txt, FontId::proportional(11.5), tp.text_primary);
-    let w = (galley.size().x + 20.0).ceil();
-    let h = 25.0_f32;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(13);
-        let fill = if active {
-            palette::mix_color(tp.bg_elevated, accent, 0.22, 236)
-        } else if resp.hovered() {
-            palette::mix_color(tp.bg_elevated, accent, 0.10, 218)
-        } else {
-            palette::with_alpha(tp.bg_input, 196)
-        };
-        let border = if active {
-            palette::with_alpha(accent, 210)
-        } else if resp.hovered() {
-            palette::with_alpha(accent, 125)
-        } else {
-            tp.border_glass
-        };
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-        let text_col = if active {
-            palette::STARLIGHT
-        } else if resp.hovered() {
-            tp.text_primary
-        } else {
-            tp.text_secondary
-        };
-        p.galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            text_col,
-        );
-    }
-    resp
+    crate::ui_kit::interactive_chip(ui, &tp, &txt, active, accent)
 }
 
 pub(super) fn render_chip_badge(ui: &mut Ui, text: &str, color: Color32) {
     let tp = active_palette();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(11.0), color);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(11);
-        p.rect_filled(rect, cr, palette::mix_color(tp.bg_card, color, 0.14, 216));
-        p.rect_stroke(
-            rect,
-            cr,
-            Stroke::new(1.0_f32, palette::with_alpha(color, 118)),
-            StrokeKind::Inside,
-        );
-        p.galley(
-            pos2(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            palette::mix_color(palette::STARLIGHT, color, 0.45, 255),
-        );
-    }
+    crate::ui_kit::semantic_badge(ui, &tp, text, color);
 }
 
 pub(super) fn render_kpi_glass_tile(
@@ -2450,8 +3587,8 @@ pub(super) fn render_kpi_glass_tile(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(RichText::new(title).size(11.0).color(tp.text_muted));
-                ui.label(RichText::new(value).size(18.0).strong().color(accent));
-                ui.label(RichText::new(subtitle).size(10.5).color(tp.text_secondary));
+                ui.label(crate::ui_kit::bold_text(value, 20.0, accent));
+                ui.label(RichText::new(subtitle).size(11.0).color(tp.text_secondary));
             });
         });
     });
@@ -2459,16 +3596,25 @@ pub(super) fn render_kpi_glass_tile(
 
 pub(super) fn render_mini_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     let tp = active_palette();
-    Frame::NONE
-        .fill(palette::with_alpha(tp.bg_input, 190))
-        .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.border_glass, 120)))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(9, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).size(10.5).color(tp.text_muted));
-            ui.label(RichText::new(value).size(14.0).strong().color(color));
-        });
+    let slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE.inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(label).size(11.0).color(tp.text_muted));
+        ui.label(crate::ui_kit::bold_text(value, 14.0, color));
+    });
+    let mut st = SdfSurfaceStyle::from_theme(
+        &tp,
+        Some(if tp.use_chamfer { 0.0 } else if tp.is_light { 4.0 } else { 9.0 }),
+        Some(palette::with_alpha(tp.bg_input, if tp.is_light { 232 } else { 196 })),
+        Some(color),
+        None,
+        false,
+        None,
+    );
+    st.shadow_blur = 0.0;
+    st.shadow_color = Color32::TRANSPARENT;
+    st.blur_layer = BlurSourceLayer::None;
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), slot, inner.response.rect, &st);
 }
 
 pub(super) fn render_empty_glass_notice(
@@ -2480,10 +3626,12 @@ pub(super) fn render_empty_glass_notice(
 ) {
     let tp = active_palette();
     themed_glass_card(ui, Some(accent), |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             render_icon_disc(ui, icon, accent, 28.0, elapsed);
             ui.add_space(4.0);
-            ui.label(RichText::new(text).size(12.0).color(tp.text_secondary));
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.5).color(tp.text_secondary)).wrap(),
+            );
         });
     });
 }
@@ -2514,7 +3662,7 @@ pub(super) fn draw_aurora_progress(ui: &mut Ui, frac: f32, color: Color32, heigh
         p.circle_filled(
             pos2(fill_r.right() - height * 0.4, fill_r.center().y),
             (height * 0.34).max(1.5),
-            palette::STARLIGHT,
+            crate::theme::active_palette().specular_rim,
         );
     }
 }
@@ -2555,7 +3703,7 @@ pub(super) fn paint_glow_core_orb(
     );
     painter.add(Shape::closed_line(
         ring,
-        Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 95)),
+        Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().specular_rim, 95)),
     ));
 }
 
@@ -2563,8 +3711,8 @@ pub(super) fn paint_canvas_pill(painter: &Painter, center: Pos2, text: &str, acc
     let tp = active_palette();
     let galley = painter.layout_no_wrap(
         text.to_string(),
-        FontId::proportional(10.5),
-        palette::STARLIGHT,
+        FontId::proportional(crate::theme::type_scale::MICRO),
+        tp.text_primary,
     );
     let rect = Rect::from_center_size(center, galley.size() + vec2(16.0, 8.0));
     let cr = CornerRadius::same(10);
@@ -2581,7 +3729,7 @@ pub(super) fn paint_canvas_pill(painter: &Painter, center: Pos2, text: &str, acc
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        palette::mix_color(palette::STARLIGHT, accent, 0.35, 255),
+        tp.text_primary,
     );
 }
 
@@ -2596,7 +3744,7 @@ pub(super) fn paint_starfield_dots(painter: &Painter, rect: Rect, count: usize, 
         painter.circle_filled(
             pos2(rect.left() + sx, rect.top() + sy),
             r,
-            palette::with_alpha(palette::STARLIGHT, a),
+            palette::with_alpha(crate::theme::active_palette().specular_rim, a),
         );
     }
 }
@@ -2654,7 +3802,7 @@ pub(super) fn ellipse_pts(c: Pos2, rx: f32, ry: f32, tilt: f32, segs: usize) -> 
 }
 
 pub(super) fn ledger_type_color(ty: &str) -> Color32 {
-    LEDGER_TYPES
+    ledger_types()
         .iter()
         .find(|(k, _, _)| *k == ty)
         .map(|(_, _, c)| *c)
@@ -2662,7 +3810,7 @@ pub(super) fn ledger_type_color(ty: &str) -> Color32 {
 }
 
 pub(super) fn ledger_type_label(ty: &str) -> &'static str {
-    LEDGER_TYPES
+    ledger_types()
         .iter()
         .find(|(k, _, _)| *k == ty)
         .map(|(_, zh, _)| *zh)
@@ -2734,7 +3882,7 @@ pub(super) fn build_highlighted_job(text: &str, needle: &str) -> LayoutJob {
     let hi = TextFormat {
         font_id: FontId::proportional(12.5),
         color: tp.bg_void,
-        background: palette::NEON_CYAN,
+        background: crate::theme::active_palette().semantic_ok,
         ..Default::default()
     };
 

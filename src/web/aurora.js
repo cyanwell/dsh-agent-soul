@@ -7,19 +7,57 @@
 (function () {
   var ID = 'as-sky';
   var THEME_KEY = 'as-theme';
+  var CACHE_KEY = 'as-theme-cache-v1';
+  var STYLE_ID = 'as-theme-vars';
+
+  function injectCachedCss(cssText) {
+    if (!cssText || typeof document === 'undefined') return;
+    var el = document.getElementById(STYLE_ID);
+    if (!el) {
+      el = document.createElement('style');
+      el.id = STYLE_ID;
+      el.setAttribute('data-source', 'aurora-compat');
+      (document.head || document.documentElement).appendChild(el);
+    }
+    if (el.textContent !== cssText) el.textContent = cssText;
+  }
 
   function syncTheme() {
+    var root = document.documentElement;
     try {
+      var rawCache = localStorage.getItem(CACHE_KEY);
+      if (rawCache) {
+        var cached = JSON.parse(rawCache);
+        if (cached && cached.activeThemeId) {
+          if (cached.cssText) injectCachedCss(cached.cssText);
+          root.setAttribute('data-theme', cached.activeThemeId);
+          root.setAttribute('data-color-scheme', cached.colorScheme === 'light' ? 'light' : 'dark');
+          if (cached.surfaceStyle) root.setAttribute('data-surface-style', cached.surfaceStyle);
+          if (cached.motionMode) root.setAttribute('data-motion', cached.motionMode);
+          root.setAttribute('data-theme-iridescent', cached.iridescent ? '1' : '0');
+          return;
+        }
+      }
       var saved = localStorage.getItem(THEME_KEY);
-      if (saved === 'paper' || saved === 'dark') {
-        document.documentElement.setAttribute('data-theme', saved);
-      } else if (!document.documentElement.getAttribute('data-theme')) {
-        document.documentElement.setAttribute('data-theme', 'dark');
+      if (saved === 'paper' || saved === 'light') {
+        root.setAttribute('data-theme', 'paper');
+        root.setAttribute('data-color-scheme', 'light');
+      } else if (saved === 'dark') {
+        root.setAttribute('data-theme', 'dark');
+        root.setAttribute('data-color-scheme', 'dark');
+      } else if (!root.getAttribute('data-theme')) {
+        root.setAttribute('data-theme', 'dark');
+        root.setAttribute('data-color-scheme', 'dark');
       }
     } catch (_) {
       /* ignore storage restrictions */
     }
   }
+
+  syncTheme();
+  window.addEventListener('storage', function (ev) {
+    if (ev && (ev.key === CACHE_KEY || ev.key === THEME_KEY)) syncTheme();
+  });
 
   function mountSky() {
     syncTheme();

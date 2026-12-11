@@ -36,17 +36,6 @@ import { createProcessGuard } from './process-guard.mjs';
 import { HuanqiBreak } from '../llm/client.mjs';
 import { DeclWindow } from './decl-window.mjs';
 import {
-  DELEGATE_TOOL_NAME,
-  mapDelegateEmotionToAction,
-  resolveCompanionTurnProfile,
-  resolveCompanionDataDir,
-} from '../companion/profile.mjs';
-import {
-  createStreamingActionTagFilter,
-  parseCompanionReply,
-} from '../companion/reply-parser.mjs';
-import { createCompanionMood } from '../companion/mood-lite.mjs';
-import {
   extractToolDigest,
   renderToolPointer,
   shouldFoldToolOutput,
@@ -54,17 +43,28 @@ import {
   getActiveToolLogClient,
   countLines,
 } from '../tools/digest-protocol.mjs';
+import { formatReflexTailSection } from '../memory/echo-kernel.mjs';
+import {
+  computeWorkingSetBreakdown,
+  shouldTriggerEpochCompaction,
+  extractPagedOutContract,
+  createPagedOutRegistry,
+} from '../memory/huanqi/working-set.mjs';
 import { TOOL_LOG_READ_MANUAL_NOTE } from '../tools/tool-log-read.mjs';
+import { PTC_ON_DEMAND_MANUAL_NOTE } from '../harness/ptc-tool.mjs';
+import { isRuntimeInjectionText, isShortGreetingOrNoise } from '../db/echo-graph-hmm.mjs';
 
 export const DEFAULT_MAX_STEPS = 120;
 export const HARD_SAFETY_CAP = 500;
 export const DEFAULT_LOOP_REPEAT_LIMIT = 4;
+/** SSE tool_result 轻量预览最大字符数（完整原文由 LRU / 帧存储按需拉取） */
+export const TOOL_RESULT_PREVIEW_CHARS = 800;
+/** 进程内完整工具输出 LRU 保留条数上限 */
+export const TOOL_OUTPUT_LRU_MAX = 200;
+/** 单条完整工具输出内存缓存硬上限（512KB，HTTP 读取口再按 256KB 安全封顶） */
+export const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
 /** 包尾排障留底最多保留的会话数（只在内存里，超出按最久未更新淘汰）。 */
 const LAST_RUNTIME_TAIL_SESSIONS = 32;
-
-const TOOL_OUTPUT_LRU_LIMIT = 200;
-const TOOL_OUTPUT_RECORD_MAX_CHARS = 512 * 1024;
-const TOOL_RESULT_PREVIEW_CHARS = 800;
 
 const READING_FOCUS_TOOLS = new Set([
   'read_file', 'read_file_range', 'list_dir', 'glob', 'glob_files', 'grep', 'grep_files',
@@ -594,9 +594,7 @@ export class AgentLoop {
    * 与尾部瞬态上下文 ephemeralTail（动态时钟/gapMinutes/水位），严禁把实时时钟或水位写入 ①②③！
    */
   #buildSixSlotParts(sessionId, opts = {}) {
-    const comp = (opts && opts.companion) || null;
-    const useCustomCompanionPersona = Boolean(comp && !comp.inheritMainPersona);
-    const p = useCustomCompanionPersona ? '' : this.personaText();
+    const p = this.personaText();
     const wantDynamic = Boolean(opts && opts.computeEphemeralTail);
     const selfEnv = {
       at: (opts && opts.frozenAt instanceof Date) ? opts.frozenAt : new Date(),
@@ -604,37 +602,39 @@ export class AgentLoop {
       gapMinutes: Number.isFinite(this.__idleMs) ? Math.round(this.__idleMs / 60000) : undefined,
       lastNote: this.__lastNote,
     };
-    const { staticText: selfSkeleton, liveText: selfLive } = useCustomCompanionPersona
-      ? { staticText: '', liveText: '' }
-      : splitStaticAndLiveSelf(this.__selfLayer, selfEnv, wantDynamic);
+    const { staticText: selfSkeleton, liveText: selfLive } = splitStaticAndLiveSelf(
+      this.__selfLayer,
+      selfEnv,
+      wantDynamic
+    );
 
-    // Slot ① persona：普通模式为静态 SELF 骨架 + 人格；桌宠 custom 模式仅用独立精简人格，不沿用主会话工程正文
-    let slotPersona = '';
-    if (useCustomCompanionPersona) {
-      slotPersona = String(comp.slotPersonaText || '').trim();
-    } else {
-      const personaParts = [];
-      if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
-      if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
-      slotPersona = personaParts.join('\n\n');
-    }
+    // Slot ① persona：静态 SELF 骨架 + 人格 / 长期约定 + 静态 Preset 前缀（严禁实时时间戳/gapMinutes/动态水位，永不剪裁）
+    const personaParts = [];
+    if (selfSkeleton) personaParts.push('===== 自我层（SELF） =====\n' + selfSkeleton);
+    if (p) personaParts.push('===== 人格 / 长期约定 =====' + p);
+    const presetPrefix = opts && opts.preset && typeof opts.preset.systemPrefix === 'string'
+      ? opts.preset.systemPrefix.trim()
+      : '';
+    if (presetPrefix) personaParts.push(presetPrefix);
+    const slotPersona = personaParts.join('\n\n');
 
-    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 时间连续性协议（桌宠陪伴轨使用静态冻结口语协议 + Few-shot，严禁变动）
-    let slotManual = '';
-    if (comp && comp.slotManualText) {
-      slotManual = String(comp.slotManualText);
-    } else {
-      const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
-        '需要调用工具时直接调用；不需要时直接用中文回答。';
-      const reg = (opts && opts.tools) || this.tools;
-      const toolLine = reg && reg.tools && reg.tools.size
-        ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
-        : '\n\n当前没有注册任何工具。';
-      const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
-        ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
-        : '';
-      slotManual = base + toolLine + toolLogNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
-    }
+    // Slot ② manual：基础行为协议 + 工具清单 + 折叠回查协议 + 按需 PTC 极简指引（仅开启时） + 时间连续性协议（随工具集慢变，永不剪裁）
+    const base = '你是一个持续存在的 agent。你拥有长期会话记忆，每一步都会被记录。' +
+      '需要调用工具时直接调用；不需要时直接用中文回答。';
+    const reg = (opts && opts.tools) || this.tools;
+    const toolLine = reg && reg.tools && reg.tools.size
+      ? '\n\n可用工具：' + [...reg.tools.keys()].sort().join('、')
+      : '\n\n当前没有注册任何工具。';
+    const toolLogNote = reg && reg.tools && reg.tools.has('tool_log_read')
+      ? '\n\n' + TOOL_LOG_READ_MANUAL_NOTE
+      : '';
+    const ptcEnabledInSession = Boolean(
+      opts && opts.preset && opts.preset.ptc && opts.preset.ptc.enabled === true
+      && !opts.preset.readonly
+      && reg && reg.tools && reg.tools.has('soul_ptc_exec')
+    );
+    const ptcManualNote = ptcEnabledInSession ? '\n\n' + PTC_ON_DEMAND_MANUAL_NOTE : '';
+    const slotManual = base + toolLine + toolLogNote + ptcManualNote + '\n\n' + TIME_AWARENESS_MANUAL_NOTE;
 
     // Slot ③ index：慢变会话索引 / 调用方给的规则上下文（严禁实时时钟/水位/记忆召回）
     const indexParts = [];
@@ -644,9 +644,6 @@ export class AgentLoop {
     // ★ 包尾改造：HMM 活跃链（记忆召回）与问答状态会随话题、随问答变化 ——
     //   放在 ③ 里一变就让 system 起的整段前缀失效，所以一律交给包尾（tailSections），每次请求重新生成。
     const tailSections = [];
-    if (comp && comp.moodTailSection) {
-      tailSections.push(comp.moodTailSection);
-    }
     try {
       const disp = this.__hmmDispatcher;
       if (disp && typeof disp.getLoadedChainBlock === 'function') {
@@ -654,24 +651,22 @@ export class AgentLoop {
         if (chainBlock) tailSections.push({ id: 'hmm-chain', text: chainBlock });
       }
     } catch { /* ignore */ }
-    if (!comp) {
-      try {
-        const st = globalThis.__questionStore;
-        if (st && typeof st.digest === 'function') {
-          const d = st.digest(sessionId);
-          const rows = [];
-          for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
-          for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
-          if (rows.length) {
-            tailSections.push({
-              id: 'questions',
-              text: '===== 你问过的问题 =====\n' + rows.join('\n')
-                + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）',
-            });
-          }
+    try {
+      const st = globalThis.__questionStore;
+      if (st && typeof st.digest === 'function') {
+        const d = st.digest(sessionId);
+        const rows = [];
+        for (const q of d.answered || []) rows.push('·（已回答）问：' + q.question + '　→ 答：' + q.answer);
+        for (const q of d.open || []) rows.push('·（还没答）问：' + q.question);
+        if (rows.length) {
+          tailSections.push({
+            id: 'questions',
+            text: '===== 你问过的问题 =====\n' + rows.join('\n')
+              + '\n（★ 答案是**人给的**，可以当事实用；还没答的不要自己替他答。）',
+          });
         }
-      } catch { /* ignore */ }
-    }
+      }
+    } catch { /* ignore */ }
     if (opts && opts.extraSystemContext && String(opts.extraSystemContext).trim()) {
       indexParts.push(String(opts.extraSystemContext).trim());
     }
@@ -710,7 +705,9 @@ export class AgentLoop {
               }
               return usedTokens ? usedTokens(this.store, sessionId, p) : undefined;
             })(),
-            windowTokens: effWin.contextWindow || (this.config && this.config.context && this.config.context.windowTokens) || 128000,
+            windowTokens: effWin.contextWindow
+              || (this.config && this.config.context && this.config.context.windowTokens)
+              || 1048576,
             watermark: this.config && this.config.context && this.config.context.watermark,
           });
           dynParts.push('===== 此刻 =====\n' + (ckptAgeLine ? ctxBlock + '\n' + ckptAgeLine : ctxBlock));
@@ -807,8 +804,7 @@ export class AgentLoop {
    */
   async turn(sessionId, onEvent, turnOpts = {}) {
     const emit = (e) => { try { onEvent && onEvent(e); } catch { /* 不让 UI 错误毁掉回合 */ } };
-    const isCompanionTurn = String((turnOpts && turnOpts.profile) || '').trim().toLowerCase() === 'companion';
-    const rawBaseTools = (turnOpts && turnOpts.tools) || this.tools;
+    const activeTools = (turnOpts && turnOpts.tools) || this.tools;
     const baseLlmCallOpts = (turnOpts && turnOpts.llmCall) || {};
     const currentTurnId = 'turn_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
     // ★ 同轮思考临时透传缓存（Design §6.4）：严格仅存于本次 turn() 局部内存栈帧，
@@ -819,99 +815,15 @@ export class AgentLoop {
     const resolveLifecycleActive = typeof (turnOpts && turnOpts.isLifecycleActive) === 'function'
       ? (k) => Boolean(turnOpts.isLifecycleActive(k))
       : (k) => this.isLifecycleActive(k);
-
-    const initialSavedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
-    let resolvedProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || initialSavedModelCfg.provider || undefined;
-    let resolvedModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || initialSavedModelCfg.model || undefined;
-    const rawEffortInit = (turnOpts && turnOpts.reasoningEffort !== undefined)
-      ? turnOpts.reasoningEffort
-      : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : initialSavedModelCfg.reasoningEffort);
-    let resolvedEffort = rawEffortInit !== undefined && rawEffortInit !== '' ? normalizeReasoningEffort(rawEffortInit) : undefined;
     const initSignal = (turnOpts && turnOpts.signal) || baseLlmCallOpts.signal || null;
-
-    const probeCallOpts = {
-      ...baseLlmCallOpts,
-      ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
-    };
-    const probeProfile = this.llm && typeof this.llm.resolveProfile === 'function'
-      ? this.llm.resolveProfile(probeCallOpts)
-      : {
-          id: resolvedProvider || (this.llm && this.llm.provider) || '',
-          protocol: (this.llm && this.llm.protocol) || 'openai',
-          model: resolvedModel || (this.llm && this.llm.model) || '',
-          reasoningEffort: resolvedEffort || 'off',
-        };
-
-    // ★ Desktop Pet Companion 轨：独立轻量人格 + v41f/DeepSeek 五重短回复适配 + 工具裁剪
-    let companionCtx = null;
-    let companionMood = null;
-    if (isCompanionTurn) {
-      companionCtx = resolveCompanionTurnProfile({
-        config: this.config,
-        baseTools: rawBaseTools,
-        effectiveProfile: probeProfile,
-        turnOpts,
-      });
-      if (!resolvedProvider && companionCtx.modelOverride && companionCtx.modelOverride.provider) {
-        resolvedProvider = companionCtx.modelOverride.provider;
-      }
-      if (!resolvedModel && companionCtx.modelOverride && companionCtx.modelOverride.model) {
-        resolvedModel = companionCtx.modelOverride.model;
-      }
-      if (resolvedProvider || resolvedModel) {
-        const reProbe = this.llm && typeof this.llm.resolveProfile === 'function'
-          ? this.llm.resolveProfile({
-              ...probeCallOpts,
-              ...(resolvedProvider ? { provider: resolvedProvider } : {}),
-              ...(resolvedModel ? { model: resolvedModel } : {}),
-            })
-          : { ...probeProfile, id: resolvedProvider || probeProfile.id, model: resolvedModel || probeProfile.model };
-        companionCtx = resolveCompanionTurnProfile({
-          config: this.config,
-          baseTools: rawBaseTools,
-          effectiveProfile: reProbe,
-          turnOpts,
-        });
-      }
-      resolvedEffort = companionCtx.llmParams.reasoningEffort;
-      if (companionCtx.enableMood) {
-        companionMood = createCompanionMood({ dataDir: resolveCompanionDataDir(this.config) });
-        try {
-          const tail = this.store.recent(sessionId, 8);
-          for (let i = tail.length - 1; i >= 0; i--) {
-            if (tail[i] && tail[i].type === FRAME.USER && tail[i].text) {
-              companionMood.observe(String(tail[i].text), { readonly: readonlyEnabled() });
-              break;
-            }
-          }
-          companionCtx.moodTailSection = companionMood.tailSection();
-        } catch { /* 心情推算异常绝不阻塞陪伴对话 */ }
-      }
-    }
-
-    const activeTools = companionCtx ? companionCtx.tools : rawBaseTools;
-    const rawExplicitMaxTokens = turnOpts && turnOpts.maxOutputTokens !== undefined
-      ? Number(turnOpts.maxOutputTokens)
-      : (baseLlmCallOpts.maxTokens !== undefined ? Number(baseLlmCallOpts.maxTokens) : NaN);
-    const resolvedMaxTokens = companionCtx
-      ? companionCtx.llmParams.maxTokens
-      : (Number.isFinite(rawExplicitMaxTokens) && rawExplicitMaxTokens > 0 ? Math.floor(rawExplicitMaxTokens) : undefined);
 
     const resolveEffectiveStepCall = () => {
       const savedModelCfg = this.__sessionModelConfigs.get(sessionId) || {};
-      const stepProvider = companionCtx
-        ? resolvedProvider
-        : ((turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined);
-      const stepModel = companionCtx
-        ? resolvedModel
-        : ((turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined);
-      const stepRawEffort = companionCtx
-        ? resolvedEffort
-        : ((turnOpts && turnOpts.reasoningEffort !== undefined)
-            ? turnOpts.reasoningEffort
-            : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort));
+      const stepProvider = (turnOpts && turnOpts.provider) || baseLlmCallOpts.provider || savedModelCfg.provider || undefined;
+      const stepModel = (turnOpts && turnOpts.model) || baseLlmCallOpts.model || savedModelCfg.model || undefined;
+      const stepRawEffort = (turnOpts && turnOpts.reasoningEffort !== undefined)
+        ? turnOpts.reasoningEffort
+        : (baseLlmCallOpts.reasoningEffort !== undefined ? baseLlmCallOpts.reasoningEffort : savedModelCfg.reasoningEffort);
       const stepEffort = stepRawEffort !== undefined && stepRawEffort !== '' ? normalizeReasoningEffort(stepRawEffort) : undefined;
       const sig = initSignal;
       const merged = {
@@ -919,8 +831,6 @@ export class AgentLoop {
         ...(stepProvider ? { provider: stepProvider } : {}),
         ...(stepModel ? { model: stepModel } : {}),
         ...(stepEffort ? { reasoningEffort: stepEffort } : {}),
-        ...(resolvedMaxTokens !== undefined ? { maxTokens: resolvedMaxTokens } : {}),
-        ...(companionCtx ? { temperature: companionCtx.llmParams.temperature } : {}),
         promptCacheKey: (turnOpts && turnOpts.promptCacheKey) || baseLlmCallOpts.promptCacheKey || ('soul:' + sessionId),
         ...(sig ? { signal: sig } : {}),
       };
@@ -939,9 +849,7 @@ export class AgentLoop {
 
     let { llmCallOpts, effectiveProfile, profileKey: currentProfileKey, signal } = resolveEffectiveStepCall();
 
-    const budget = companionCtx
-      ? { unlimited: false, maxSteps: companionCtx.maxSteps, stepCap: companionCtx.maxSteps }
-      : resolveStepBudget(turnOpts, this.config);
+    const budget = resolveStepBudget(turnOpts, this.config);
     const { unlimited, maxSteps, stepCap } = budget;
 
     const rawRepeatLimit = turnOpts && turnOpts.loopRepeatLimit !== undefined
@@ -963,6 +871,7 @@ export class AgentLoop {
 
     let steps = 0;
     let lastText = '';
+    let turnToolCount = 0;
     let nearLimitNotified = false;
     const turnStartedAt = Date.now();
     let lastLlmStartAt = turnStartedAt;
@@ -1282,16 +1191,12 @@ export class AgentLoop {
 
     // 既视感 3.0 插件解耦接入：新会话初始化仅首轮一次性注入，以普通上下文帧落盘
     // （FRAME.SYSTEM kind='dejavu-continuity'），并入首轮对话历史，与其余上下文等同，
-    // 在触发压缩检查点或预算裁剪时按普通历史正常压缩；
-    // 桌宠独立人格模式默认不注入主会话连续性初始化，保持最简行为逻辑
+    // 在触发压缩检查点或预算裁剪时按普通历史正常压缩
     const pluginHost = this.__pluginHost || globalThis.__pluginHost || null;
-    const allowContinuityInit = !companionCtx || companionCtx.inheritMainPersona;
-    const continuitySvc = allowContinuityInit
-      ? (this.__dejavuContinuity
-        || (pluginHost && typeof pluginHost.getService === 'function'
-          ? pluginHost.getService('dejavuContinuity')
-          : null))
-      : null;
+    const continuitySvc = this.__dejavuContinuity
+      || (pluginHost && typeof pluginHost.getService === 'function'
+        ? pluginHost.getService('dejavuContinuity')
+        : null);
     if (continuitySvc && typeof continuitySvc.consume === 'function' && sessionId) {
       try {
         const existing = this.store.recent(sessionId, 40);
@@ -1322,6 +1227,8 @@ export class AgentLoop {
 
     const finishAborted = (stage, partialText = '') => {
       const reason = String((signal && signal.reason) || 'aborted');
+      failOpenSteps();
+      emitFocus({ phase: 'idle', tool: null, label: '回合已中止' });
       try {
         this.store.append(sessionId, FRAME.EVENT, {
           kind: 'turn-aborted',
@@ -1330,7 +1237,7 @@ export class AgentLoop {
           reason,
         });
       } catch { /* ignore */ }
-      emit({ kind: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
+      emit({ kind: 'aborted', type: 'aborted', sessionId, step: steps, maxSteps, stage, reason });
       return {
         text: partialText || lastText,
         steps,
@@ -1370,29 +1277,68 @@ export class AgentLoop {
       });
     };
 
-    const ctxCfg = (this.config && this.config.context) || {};
-    const maxFramesCfg = ctxCfg.maxFrames || 60;
     const explicitTurnBudget = Number(turnOpts && turnOpts.maxTokens) > 0 ? Number(turnOpts.maxTokens) : null;
-    const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Number(ctxCfg.maxTokens) : null;
-    const checkpointBaseCfg = (ctxCfg.checkpoint && typeof ctxCfg.checkpoint === 'object') ? ctxCfg.checkpoint : {};
+    const resolveLiveCtxParams = () => {
+      const ctxCfg = (this.config && this.config.context) || {};
+      const maxFramesCfg = Number(ctxCfg.maxFrames) > 0 ? Math.floor(Number(ctxCfg.maxFrames)) : 60;
+      const explicitCfgBudget = Number(ctxCfg.maxTokens) > 0 ? Math.floor(Number(ctxCfg.maxTokens)) : null;
+      const checkpointBaseCfg = (ctxCfg.checkpoint && typeof ctxCfg.checkpoint === 'object') ? ctxCfg.checkpoint : {};
+      const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
+        ? Math.floor(Number(turnOpts.keepTailFrames))
+        : (Number(ctxCfg.keepTailFrames) > 0 ? Math.floor(Number(ctxCfg.keepTailFrames)) : 12);
+      const keepRawTailCfg = (turnOpts && turnOpts.keepRawTail !== undefined)
+        ? Number(turnOpts.keepRawTail)
+        : (ctxCfg.keepRawTail !== undefined ? Number(ctxCfg.keepRawTail) : 6);
+      const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
+        ? Number(turnOpts.foldToolChars)
+        : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
+      const presetCompaction = (turnOpts && turnOpts.preset && turnOpts.preset.compaction && typeof turnOpts.preset.compaction === 'object')
+        ? turnOpts.preset.compaction
+        : null;
+      const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
+        ? Number(turnOpts.compactWatermarkRatio)
+        : (presetCompaction && Number.isFinite(Number(presetCompaction.watermarkRatio))
+          ? Number(presetCompaction.watermarkRatio)
+          : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72));
+      const compactRatioCfg = (turnOpts && turnOpts.compactRatio !== undefined)
+        ? Number(turnOpts.compactRatio)
+        : (presetCompaction && Number.isFinite(Number(presetCompaction.compactRatio))
+          ? Number(presetCompaction.compactRatio)
+          : (ctxCfg.compactRatio !== undefined ? Number(ctxCfg.compactRatio) : 0.50));
+      const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
+        || ctxCfg.prefixCacheMode
+        || 'turn-fold';
+      return {
+        ctxCfg,
+        maxFramesCfg,
+        explicitCfgBudget,
+        checkpointBaseCfg,
+        keepTailCfg,
+        keepRawTailCfg,
+        foldToolCharsCfg,
+        watermarkRatioCfg,
+        compactRatioCfg,
+        prefixCacheModeCfg,
+      };
+    };
+    let {
+      ctxCfg,
+      maxFramesCfg,
+      explicitCfgBudget,
+      checkpointBaseCfg,
+      keepTailCfg,
+      keepRawTailCfg,
+      foldToolCharsCfg,
+      watermarkRatioCfg,
+      compactRatioCfg,
+      prefixCacheModeCfg,
+    } = resolveLiveCtxParams();
     if (!this.__tokenCalibrator) this.__tokenCalibrator = createTokenUsageCalibrator();
     let prevStepMessages = null;
     let prevStepBudget = null;
-    const keepTailCfg = Number(turnOpts && turnOpts.keepTailFrames) > 0
-      ? Number(turnOpts.keepTailFrames)
-      : (ctxCfg.keepTailFrames || 12);
-    const keepRawTailCfg = (turnOpts && turnOpts.keepRawTail !== undefined)
-      ? Number(turnOpts.keepRawTail)
-      : (ctxCfg.keepRawTail !== undefined ? Number(ctxCfg.keepRawTail) : 6);
-    const foldToolCharsCfg = (turnOpts && turnOpts.foldToolChars !== undefined)
-      ? Number(turnOpts.foldToolChars)
-      : (ctxCfg.foldToolChars !== undefined ? Number(ctxCfg.foldToolChars) : 2400);
-    const watermarkRatioCfg = (turnOpts && turnOpts.compactWatermarkRatio !== undefined)
-      ? Number(turnOpts.compactWatermarkRatio)
-      : (ctxCfg.compactWatermarkRatio !== undefined ? Number(ctxCfg.compactWatermarkRatio) : 0.72);
-    const prefixCacheModeCfg = (turnOpts && turnOpts.prefixCacheMode)
-      || ctxCfg.prefixCacheMode
-      || 'turn-fold';
+    // 自动换气步间冷却：非 model-switch 刚自动压缩过后，至少间隔 3 步或新增历史 >= 8000 tokens 才允许再次自动压缩
+    let lastAutoCompactStep = -Infinity;
+    let lastAutoCompactHistoryTokens = 0;
 
     // ★ v2.0.0 Prompt Prefix Cache 冻结锚点：
     //   1. 单轮起始时定位当前轮最新一条 FRAME.USER 的 seq 作为锚点，多步工具循环内绝不移动、绝不篡改历史帧；
@@ -1412,7 +1358,7 @@ export class AgentLoop {
     const turnFrozenAt = new Date();
     const frozenEphemeralTail = this.#buildSixSlotParts(sessionId, {
       tools: activeTools,
-      companion: companionCtx,
+      preset: (turnOpts && turnOpts.preset) || null,
       computeEphemeralTail: true,
       frozenAt: turnFrozenAt,
     }).ephemeralTail;
@@ -1462,6 +1408,12 @@ export class AgentLoop {
       : null);
     // 回合本该结束时才到的纠偏（见循环末尾）：已落盘，提示带进下一步的包尾
     let lateSteerCount = 0;
+    // 本回合内缓存规范化工具定义，避免 120 步长循环每步重复深拷贝排序 JSON Schema（降 CPU 与 GC 分配）
+    let cachedToolsKey = '';
+    let cachedCanonicalSpecs = [];
+    // ★ v3.0 ECHO 统一神经记忆总线本回合追踪态（步骤 1 唤起并冻结整轮，回合结束回传微观适应度）
+    let frozenEchoKernelSection = null;
+    let turnEchoTraceId = null;
 
     try {
     while (steps < stepCap) {
@@ -1493,6 +1445,50 @@ export class AgentLoop {
       const steerTailNote = steerNoteFor(lateSteerCount + await applySteers(steps));
       lateSteerCount = 0;
 
+      // ★ v3.0：ECHO 统一神经记忆总线（L0 脊髓反射 <5ms -> L1 四路 RRF+CRAG -> 避让热工作集，整轮冻结不破缓存）
+      if (steps === 1 && this.__echoKernel && typeof this.__echoKernel.recall === 'function') {
+        try {
+          const tailForEcho = this.store.recent(sessionId, 24);
+          let latestUserText = '';
+          const activePtrs = [];
+          for (let i = tailForEcho.length - 1; i >= 0; i--) {
+            const f = tailForEcho[i];
+            if (!f) continue;
+            if (!latestUserText && f.type === FRAME.USER && f.text) {
+              latestUserText = String(f.text);
+            }
+            if (f.toolPtr) activePtrs.push(String(f.toolPtr));
+            if (f.seq != null) activePtrs.push(`v4log:${sessionId}#seq=${f.seq}`);
+          }
+          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
+            if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
+            const pagedOutPtrs = this.__pagedOutRegistry.list(sessionId);
+            const kRes = await Promise.resolve(this.__echoKernel.recall({
+              sessionId,
+              query: latestUserText,
+              stage: 'auto',
+              limit: 4,
+              activePtrs,
+              pagedOutPtrs,
+            })).catch(() => null);
+            if (kRes && kRes.ok) {
+              turnEchoTraceId = kRes.traceId || null;
+              if (kRes.trace) {
+                emit({
+                  kind: 'echo_trace',
+                  type: 'echo_trace',
+                  sessionId,
+                  step: steps,
+                  trace: kRes.trace,
+                });
+              }
+              const sec = formatReflexTailSection(kRes);
+              if (sec) frozenEchoKernelSection = sec;
+            }
+          }
+        } catch { /* ECHO 神经反射异常绝不阻断主对话 */ }
+      }
+
       // ★ v1.5.0：图记忆 HMM 会话级临时权重主动联想（每轮仅步骤 1 计算一次并在整轮内冻结，避免步 2 消失破缓存）
       if (steps === 1 && typeof this.__hmmObserver === 'function') {
         try {
@@ -1504,7 +1500,7 @@ export class AgentLoop {
               break;
             }
           }
-          if (latestUserText.trim()) {
+          if (latestUserText.trim() && !isRuntimeInjectionText(latestUserText) && !isShortGreetingOrNoise(latestUserText)) {
             const pulse = await Promise.resolve(this.__hmmObserver({ sessionId, text: latestUserText })).catch(() => null);
             if (pulse && pulse.pushed) {
               const p = pulse.pushed;
@@ -1528,7 +1524,7 @@ export class AgentLoop {
                   '（提示：本轮仅推送 1 条最强相关记忆以保持专注；如需回溯完整上下文请按门牌调用 soul_echo_open。）',
                 ].filter(Boolean).join('\n');
               }
-              emit({ type: 'echo_proactive_push', sessionId, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
+              emit({ kind: 'echo_proactive_push', type: 'echo_proactive_push', sessionId, step: steps, pushed: p, topicShifted: Boolean(pulse.topicShifted) });
             }
           }
         } catch { /* 图脉冲异常绝不影响主对话 */ }
@@ -1574,12 +1570,20 @@ export class AgentLoop {
         ? { id: 'runtime-context', title: '本轮运行时上下文', text: String(rawRuntimeCtx) }
         : null;
 
-      // 先取 specs() 并按工具名+schema 键字典序规范化，确保工具表跨轮跨重启 100% 逐字节一致
+      // 先取 specs() 并按工具名+schema 键字典序规范化（同回合工具表未变时直接复用缓存，降每步 CPU/GC）
       const rawSpecs = activeTools && typeof activeTools.specs === 'function' ? activeTools.specs() : [];
-      const canonicalSpecs = canonicalizeTools(rawSpecs);
+      const toolsKey = rawSpecs.length + ':' + rawSpecs.map((t) => (t && t.name) || '').join('\0');
+      let canonicalSpecs;
+      if (toolsKey === cachedToolsKey) {
+        canonicalSpecs = cachedCanonicalSpecs;
+      } else {
+        canonicalSpecs = canonicalizeTools(rawSpecs);
+        cachedToolsKey = toolsKey;
+        cachedCanonicalSpecs = canonicalSpecs;
+      }
       const headerSlots = this.#buildSixSlotParts(sessionId, {
         tools: activeTools,
-        companion: companionCtx,
+        preset: (turnOpts && turnOpts.preset) || null,
         sessionIndex: rawSessionIndex,
         extraSystemContext: rawExtraCtx,
         computeEphemeralTail: false,
@@ -1612,7 +1616,53 @@ export class AgentLoop {
             sessionId,
             latestUserText,
           });
-        } catch { pluginTailSections = []; }
+          if (Array.isArray(pluginTailSections) && pluginTailSections.length > 0) {
+            const dejavuHits = pluginTailSections.filter((s) => (
+              s && typeof s === 'object'
+              && (s.id === 'dejavu-card' || s.pluginId === 'dejavu' || String(s.id || '').startsWith('dejavu'))
+              && String(s.text || '').trim().length > 0
+            ));
+            if (dejavuHits.length > 0) {
+              const rawPreview = String(dejavuHits[0].text || '')
+                .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+                .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+                .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+                .replace(/\s+/g, ' ')
+                .trim();
+              const preview = rawPreview.length > 120 ? rawPreview.slice(0, 120) + '…' : rawPreview;
+              emit({
+                kind: 'dejavu_hit',
+                type: 'dejavu_hit',
+                sessionId,
+                step: steps,
+                count: dejavuHits.length,
+                preview,
+              });
+            }
+          }
+        } catch (tailErr) {
+          pluginTailSections = [];
+          const errCode = String((tailErr && tailErr.code) || (tailErr && tailErr.name) || 'PLUGIN_TAIL_ERROR');
+          const safeMsg = String((tailErr && tailErr.message) || tailErr || 'unknown')
+            .replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s:'"]+/gi, '<USER_HOME>')
+            .replace(/\/(?:Users|home)\/[^/\s:'"]+/g, '<USER_HOME>')
+            .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._~+/=-]{8,})\b/gi, '<REDACTED>')
+            .slice(0, 180);
+          this._pluginTailErrorCount = (this._pluginTailErrorCount || 0) + 1;
+          this._lastPluginTailError = {
+            at: new Date().toISOString(),
+            sessionId: String(sessionId || ''),
+            code: errCode,
+            message: safeMsg,
+          };
+          if (!this._pluginTailErrLogged) this._pluginTailErrLogged = new Set();
+          if (this._pluginTailErrLogged.size > 200) this._pluginTailErrLogged.clear();
+          const dedupKey = `${String(sessionId || '')}:${errCode}:${safeMsg.slice(0, 64)}`;
+          if (!this._pluginTailErrLogged.has(dedupKey)) {
+            this._pluginTailErrLogged.add(dedupKey);
+            console.warn(`[agent-loop] pluginTailSections 采集异常（已降级跳过）session=${String(sessionId || '').slice(0, 24)} code=${errCode} err=${safeMsg}`);
+          }
+        }
       }
 
       // ★ 包尾分段（顺序即呈现顺序；时空运行态在最前、素材与提醒由 context-manager 接在最后）：
@@ -1620,6 +1670,7 @@ export class AgentLoop {
       //   → 插话纠偏提示
       const stepTailSections = [
         ...(Array.isArray(headerSlots.tailSections) ? headerSlots.tailSections : []),
+        frozenEchoKernelSection,
         ...(Array.isArray(pluginTailSections) ? pluginTailSections : []),
         runtimeCtxSection,
         ...pendingTailNotes,
@@ -1632,7 +1683,21 @@ export class AgentLoop {
         ? turnOpts.latestImages
         : null;
 
-      // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > 默认 1M）
+      // 每步热读最新 this.config.context，确保设置窗热改 context.* 在运行期立刻生效
+      ({
+        ctxCfg,
+        maxFramesCfg,
+        explicitCfgBudget,
+        checkpointBaseCfg,
+        keepTailCfg,
+        keepRawTailCfg,
+        foldToolCharsCfg,
+        watermarkRatioCfg,
+        compactRatioCfg,
+        prefixCacheModeCfg,
+      } = resolveLiveCtxParams());
+
+      // ★ 按当前模型有效窗口动态计算本步预算（用户手动指定 > 上游接口自动拉取 > 内置预设 > context.windowTokens / 默认 1M）
       const stepWinInfo = resolveEffectiveContextWindow({
         config: this.config,
         llm: this.llm,
@@ -1680,9 +1745,9 @@ export class AgentLoop {
           return rec ? rec.args : null;
         },
         turnThinkingMap,
-        maxFrames: companionCtx ? Math.min(maxFramesCfg, 36) : Math.max(maxFramesCfg, 160),
+        maxFrames: Math.max(maxFramesCfg, 160),
         maxTokens: stepBudgetTokens,
-        keepTailFrames: companionCtx ? Math.min(keepTailCfg, 10) : keepTailCfg,
+        keepTailFrames: keepTailCfg,
         keepRawTail: keepRawTailCfg,
         foldToolChars: foldToolCharsCfg,
         compactWatermarkRatio: watermarkRatioCfg,
@@ -1695,30 +1760,47 @@ export class AgentLoop {
       // 先做无副作用装配，再结合真实 usage 校准值与切模型窗口变化决定是否触发异步两段式检查点压缩
       let prepared = buildPrepared(false);
       let asyncCompacted = null;
-      const calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
+      let calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
         modelId: effectiveProfile.model,
         sessionId,
         rawEstimated: prepared.totalTokens,
       });
-      const calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
+      let calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
       const shrunkByModelSwitch = prevStepBudget !== null
         && stepBudgetTokens < prevStepBudget
         && calibratedTotalTokens >= stepBudgetTokens;
 
+      // ★ 换气 v3.0 Stage 2 Cache-Aware 守门（仅在 Stage 1 步级无损遮蔽后仍超水位且预计净省值得击穿 KV Cache 时触发）
+      const historySlotTokens = Number(prepared?.slotTokens?.history || 0) + Number(prepared?.slotTokens?.input || 0);
+      const stepsSinceLastCompact = steps - lastAutoCompactStep;
+      const historyGrowthSinceCompact = historySlotTokens - lastAutoCompactHistoryTokens;
+      const epochGate = shouldTriggerEpochCompaction({
+        calibratedWatermark,
+        watermarkThreshold: watermarkRatioCfg,
+        shrunkByModelSwitch,
+        historySlotTokens,
+        budgetTokens: stepBudgetTokens,
+        stepsSinceLastCompact,
+        historyGrowthSinceCompact,
+        compactRatio: compactRatioCfg,
+      });
+
       if (
         turnOpts?.autoCompact !== false
         && !readonlyEnabled()
-        && (calibratedWatermark >= watermarkRatioCfg || shrunkByModelSwitch)
+        && epochGate.allow
         && prepared.frames.length > keepTailCfg
       ) {
+        const preCompactFrames = Array.isArray(prepared.frames) ? prepared.frames.slice(0, Math.max(0, prepared.frames.length - keepTailCfg)) : [];
         const cRes = await compactNativeSessionAsync({
           store: this.store,
           sessionId,
           reason: shrunkByModelSwitch ? 'model-switch' : 'watermark',
           keepTailFrames: keepTailCfg,
-          ratio: ctxCfg.compactRatio,
+          ratio: compactRatioCfg,
           maxFrames: Math.max(maxFramesCfg, 400),
           force: shrunkByModelSwitch,
+          budgetTokens: stepBudgetTokens,
           llm: this.llm,
           cachedMessages: prevStepMessages,
           callOpts: llmCallOpts,
@@ -1726,8 +1808,25 @@ export class AgentLoop {
         });
         if (cRes && cRes.ok && cRes.compacted) {
           asyncCompacted = cRes;
+          // 换气 × ECHO 双向契约：把本次换出到冷库的门牌记入 pagedOutRegistry，供后续 ECHO 精准冷库回页
+          if (!this.__pagedOutRegistry) this.__pagedOutRegistry = createPagedOutRegistry();
+          const pagedContract = extractPagedOutContract(preCompactFrames, sessionId);
+          this.__pagedOutRegistry.record(sessionId, pagedContract.pagedOutPtrs);
+          if (!shrunkByModelSwitch) {
+            lastAutoCompactStep = steps;
+          }
           turnThinkingMap.clear();
           prepared = buildPrepared(false);
+          const postHistoryTokens = Number(prepared?.slotTokens?.history || 0) + Number(prepared?.slotTokens?.input || 0);
+          if (!shrunkByModelSwitch) {
+            lastAutoCompactHistoryTokens = postHistoryTokens;
+          }
+          calibratedTotalTokens = this.__tokenCalibrator.refineEstimate({
+            modelId: effectiveProfile.model,
+            sessionId,
+            rawEstimated: prepared.totalTokens,
+          });
+          calibratedWatermark = stepBudgetTokens > 0 ? calibratedTotalTokens / stepBudgetTokens : prepared.watermarkRatio;
         }
       }
 
@@ -1749,8 +1848,10 @@ export class AgentLoop {
       const compactedInfo = asyncCompacted || prepared.compacted;
       if (compactedInfo && compactedInfo.compacted) {
         turnAnchorUserSeq = findLatestUserSeq();
+        emitFocus({ phase: 'compacting', tool: null, label: '已自动压缩整理上下文' });
         emit({
           kind: 'context_compacted',
+          type: 'context_compacted',
           sessionId,
           step: steps,
           format: compactedInfo.format || null,
@@ -1777,58 +1878,27 @@ export class AgentLoop {
         return finishAborted('before-llm');
       }
 
+      lastLlmStartAt = Date.now();
+      emitFocus({
+        phase: 'thinking',
+        tool: null,
+        label: steps === 1 ? '正在思考与规划…' : '正在分析工具结果并规划下一步…',
+      });
+
       // ★ 器官观察点：调用前
       const obs = { step: steps, sessionId, text: '', reasoning: '', hasOutput: false };
       for (const o of this.organs) { try { o.beforeCall && o.beforeCall(obs); } catch {} }
 
-      // ★ 换气（过程判据）：监视推理过程
-      const guard = (this.config.huanqi && this.config.huanqi.processGuard !== false)
+      // ★ 换气（过程判据）：监视推理过程（兼顾 organs.huanqi.enabled 总开关与 huanqi.processGuard）
+      const hqMasterEnabled = !(this.config.organs && this.config.organs.huanqi && this.config.organs.huanqi.enabled === false);
+      const guard = (hqMasterEnabled && !(this.config.huanqi && this.config.huanqi.processGuard === false))
         ? createProcessGuard(this.config.huanqi && this.config.huanqi.processGuardOptions)
-        : null;
-
-      const isDelegateOnlyCompanion = Boolean(companionCtx && companionCtx.toolPolicy === 'delegate-only');
-      const bufferedDelegateTextDeltas = [];
-      let bufferedDelegateAction = null;
-
-      const actionTagFilter = (companionCtx && companionCtx.enableActionTag)
-        ? createStreamingActionTagFilter((act) => {
-            const actionEv = {
-              kind: 'companion_action',
-              sessionId,
-              action: act.action,
-              shy: Boolean(act.shy),
-              source: act.source || 'tag',
-            };
-            if (isDelegateOnlyCompanion) {
-              // ★ 路线 A 流式缓冲动作事件：待确认未命中 delegate_to_backend 后再释放，杜绝动作双发
-              bufferedDelegateAction = actionEv;
-              return;
-            }
-            emit(actionEv);
-          })
         : null;
 
       const invokeLlmOnce = async (reqMessages, reqTail) => {
         const res = await callLlmWithAbort(reqMessages, canonicalSpecs, (ch) => {
           if (signal && signal.aborted) return;
-          if (ch.type === 'text') {
-            obs.text += ch.delta;
-            if (actionTagFilter) {
-              const cleanDelta = actionTagFilter.push(ch.delta);
-              if (cleanDelta) {
-                if (isDelegateOnlyCompanion) {
-                  bufferedDelegateTextDeltas.push(cleanDelta);
-                } else {
-                  emit({ kind: 'delta', type: 'text', delta: cleanDelta });
-                }
-              }
-              return;
-            }
-            if (isDelegateOnlyCompanion) {
-              if (ch.delta) bufferedDelegateTextDeltas.push(ch.delta);
-              return;
-            }
-          }
+          if (ch.type === 'text') obs.text += ch.delta;
           if (ch.type === 'reasoning') obs.reasoning += ch.delta;
           emit({ kind: 'delta', ...ch });
           if (guard && ch.type === 'reasoning') {
@@ -1840,16 +1910,6 @@ export class AgentLoop {
             }
           }
         }, reqTail);
-        if (actionTagFilter) {
-          const tailDelta = actionTagFilter.flush();
-          if (tailDelta) {
-            if (isDelegateOnlyCompanion) {
-              bufferedDelegateTextDeltas.push(tailDelta);
-            } else {
-              emit({ kind: 'delta', type: 'text', delta: tailDelta });
-            }
-          }
-        }
         if (guard) {
           const vf = guard.final();
           if (vf && vf.shouldBreak) throw new HuanqiBreak(vf);
@@ -1946,7 +2006,16 @@ export class AgentLoop {
             tailSpan: d.tailSpan || 0,
             repeatRatio: d.repeatRatio || 0,
           });
-          emit({ kind: 'huanqi-break', reason: d.reason || null, chars: d.chars || 0 });
+          emit({
+            kind: 'huanqi-break',
+            type: 'huanqi-break',
+            sessionId,
+            step: steps,
+            reason: d.reason || null,
+            chars: Number(d.chars) || 0,
+            tailSpan: Number(d.tailSpan) || 0,
+            repeatRatio: Number(d.repeatRatio) || 0,
+          });
 
           // ★ 换气双栖自愈：流式过程判据掐断时，若为原生内嵌会话则原地检查点压缩隔离污染段
           let nativeCompact = null;
@@ -1961,26 +2030,30 @@ export class AgentLoop {
                 sessionId,
                 reason: 'huanqi-break',
                 keepTailFrames: Math.min(keepTailCfg, 8),
+                compactRatio: compactRatioCfg,
                 force: true,
               });
               if (cRes && cRes.ok && cRes.compacted) {
                 nativeCompact = cRes;
                 emit({
                   kind: 'context_compacted',
+                  type: 'context_compacted',
                   sessionId,
                   step: steps,
-                  savedTokens: cRes.savedTokens,
-                  summarySeq: cRes.summarySeq,
-                  coveredFromSeq: cRes.coveredFromSeq,
-                  coveredToSeq: cRes.coveredToSeq,
-                  compactedFrames: cRes.compactedFrames,
-                  ptr: cRes.ptr,
+                  savedTokens: Number(cRes.savedTokens) || 0,
+                  summarySeq: cRes.summarySeq ?? null,
+                  coveredFromSeq: cRes.coveredFromSeq ?? null,
+                  coveredToSeq: cRes.coveredToSeq ?? null,
+                  compactedFrames: Number(cRes.compactedFrames) || 0,
+                  ptr: cRes.ptr || null,
                   reason: 'huanqi-break',
                 });
               }
             }
           } catch { /* 自愈压缩失败绝不掩盖原始 huanqiBreak */ }
 
+          failOpenSteps();
+          emitFocus({ phase: 'idle', tool: null, label: '已触发换气过程熔断' });
           return {
             text: obs.text || lastText,
             steps,
@@ -1990,8 +2063,10 @@ export class AgentLoop {
           };
         }
         const msg = String((e && e.message) || e);
+        failOpenSteps();
+        emitFocus({ phase: 'idle', tool: null, label: '回合执行出错' });
         this.store.append(sessionId, FRAME.ERROR, { message: msg });
-        emit({ kind: 'error', message: msg });
+        emit({ kind: 'error', type: 'error', sessionId, step: steps, message: msg });
         return { text: lastText, steps, maxSteps, error: msg };
       }
 
@@ -2061,6 +2136,15 @@ export class AgentLoop {
         cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
+        stepMasked: prepared.stepMasked,
+        workingSet: computeWorkingSetBreakdown({
+          slotTokens: prepared.slotTokens,
+          totalTokens: prepared.totalTokens,
+          budgetTokens: prepared.budgetTokens,
+          foldedTools: prepared.foldedTools,
+          stepMasked: prepared.stepMasked,
+          cacheHitRatio: usageTelemetry ? usageTelemetry.cacheHitRatio : null,
+        }),
         at: new Date().toISOString(),
       };
       this.__sessionEngineSnapshots.set(sessionId, {
@@ -2082,6 +2166,8 @@ export class AgentLoop {
         usage: usageTelemetry,
         runtimeTail: tailTelemetry,
         foldedTools: prepared.foldedTools,
+        stepMasked: prepared.stepMasked,
+        workingSet: telemetryEvent.workingSet,
         updatedAt: telemetryEvent.at,
       });
       emit(telemetryEvent);
@@ -2100,227 +2186,14 @@ export class AgentLoop {
         obs.reasoning = String(result.reasoning);
       }
 
-      // ★ Phase 1 路线 A（C1 单轮规范化落帧）：必须在落 result.text 之前拦截 delegate_to_backend
-      //   1. 合并抑制同轮先吐出的 result.text，绝不双写 FRAME.ASSISTANT 或重复发 text SSE；
-      //   2. 绝不向前台写入 FRAME.TOOL_CALL / FRAME.TOOL_RESULT（根除四协议 400 与跨轮串台）；
-      //   3. 仅落 1 条标准 FRAME.ASSISTANT + 1 条无 text 字段的审计 FRAME.EVENT 并立刻终止本轮。
-      const rawToolCalls = Array.isArray(result && result.toolCalls) ? result.toolCalls : [];
-      const delegateCall = isDelegateOnlyCompanion
-        ? rawToolCalls.find((tc) => tc && tc.name === DELEGATE_TOOL_NAME)
-        : null;
-
-      if (delegateCall) {
-        const rawArgs = (delegateCall.args && typeof delegateCall.args === 'object' && !Array.isArray(delegateCall.args))
-          ? delegateCall.args
-          : {};
-        const argsTruncated = typeof rawArgs.__raw === 'string' && rawArgs.__raw.length > 0;
-        const rawReply = (!argsTruncated && typeof rawArgs.reply_to_user === 'string')
-          ? rawArgs.reply_to_user.trim()
-          : '';
-        let warning = null;
-        let finalReply = '';
-        if (argsTruncated) {
-          warning = 'delegate_args_truncated';
-          finalReply = '好，我这就去后台帮你处理一下。';
-        } else if (rawReply) {
-          const parsedReply = parseCompanionReply(rawReply, {
-            maxBubbleChars: companionCtx.llmParams.softMaxChars * 2,
-          });
-          finalReply = parsedReply.cleanText || rawReply;
-        } else {
-          warning = 'delegate_reply_empty';
-          finalReply = '好，我这就去后台帮你处理一下。';
-        }
-
-        const { emotion, action, shy } = mapDelegateEmotionToAction(argsTruncated ? 'think' : rawArgs.emotion);
-        const suppressedDuplicateText = Boolean(String((result && result.text) || '').trim());
-
-        let rawUserInput = '';
-        let attachments = [];
-        const recentTurns = [];
-        try {
-          const recentFrames = (this.store && typeof this.store.recent === 'function')
-            ? this.store.recent(sessionId, 40)
-            : [];
-          let latestUserIdx = -1;
-          for (let i = recentFrames.length - 1; i >= 0; i--) {
-            if (recentFrames[i] && recentFrames[i].type === FRAME.USER) {
-              latestUserIdx = i;
-              break;
-            }
-          }
-          if (latestUserIdx >= 0) {
-            const latestUser = recentFrames[latestUserIdx];
-            rawUserInput = String(latestUser.text || '');
-            if (Array.isArray(latestUser.attachments) && latestUser.attachments.length) {
-              attachments = latestUser.attachments.map((a) => ({ ...a }));
-            }
-            const priorDialog = [];
-            for (let i = latestUserIdx - 1; i >= 0 && priorDialog.length < 6; i--) {
-              const f = recentFrames[i];
-              if (!f) continue;
-              if (f.type === FRAME.USER || f.type === FRAME.ASSISTANT) {
-                const txt = String(f.text || '').trim();
-                if (txt) {
-                  priorDialog.push({
-                    role: f.type === FRAME.USER ? 'user' : 'assistant',
-                    text: txt,
-                    ...(Number.isFinite(Number(f.seq)) ? { seq: Number(f.seq) } : {}),
-                  });
-                }
-              }
-            }
-            priorDialog.reverse();
-            recentTurns.push(...priorDialog);
-          }
-        } catch { /* ignore */ }
-        if (!attachments.length && Array.isArray(turnOpts?.attachments) && turnOpts.attachments.length) {
-          attachments = turnOpts.attachments.map((a) => ({ ...a }));
-        }
-
-        let receipt = null;
-        if (turnOpts && typeof turnOpts.onDelegateToBackend === 'function') {
-          try {
-            receipt = await Promise.resolve(turnOpts.onDelegateToBackend({
-              foregroundSid: sessionId,
-              rawUserInput,
-              recentTurns,
-              attachments,
-              emotion,
-              replyToUser: finalReply,
-            }));
-          } catch (err) {
-            receipt = {
-              accepted: false,
-              queueStatus: 'error',
-              rejectedReason: String((err && err.message) || err),
-            };
-          }
-        }
-
-        const taskId = (receipt && typeof receipt.taskId === 'string' && receipt.taskId.trim())
-          ? receipt.taskId.trim()
-          : ('dt_' + crypto.randomBytes(6).toString('hex'));
-        const workerSid = (receipt && typeof receipt.workerSid === 'string' && receipt.workerSid.trim())
-          ? receipt.workerSid.trim()
-          : null;
-        const accepted = receipt ? (receipt.accepted !== false) : true;
-        const queueStatus = (receipt && typeof receipt.queueStatus === 'string' && receipt.queueStatus.trim())
-          ? receipt.queueStatus.trim()
-          : (accepted ? 'accepted' : 'rejected');
-        const queueState = (receipt && receipt.queueState !== undefined) ? receipt.queueState : null;
-        const rejectedReason = (receipt && receipt.rejectedReason) ? String(receipt.rejectedReason) : null;
-
-        const companionActionMeta = {
-          action,
-          emotion,
-          shy,
-          source: 'delegate_tool',
-        };
-
-        this.store.append(sessionId, FRAME.ASSISTANT, {
-          text: finalReply,
-          turnId: currentTurnId,
-          companionAction: companionActionMeta,
-          delegatedTaskId: taskId,
-        });
-        // 严禁填写 text 字段，防污染 index.jsonl 与 ECHO 原文检索
-        this.store.append(sessionId, FRAME.EVENT, {
-          eventType: 'delegated_task_opened',
-          delegatedTaskId: taskId,
-          emotion,
-          workerSid,
-          queueStatus,
-          ...(accepted === false ? { accepted: false } : {}),
-          ...(rejectedReason ? { rejectedReason } : {}),
-          ...(suppressedDuplicateText ? { suppressedDuplicateText: true } : {}),
-          ...(warning ? { warning, argsTruncated } : {}),
-        });
-
-        emit({
-          kind: 'companion_action',
-          sessionId,
-          action: companionActionMeta.action,
-          emotion: companionActionMeta.emotion,
-          shy: companionActionMeta.shy,
-          source: companionActionMeta.source,
-        });
-        emit({ kind: 'text', text: finalReply });
-        emit({
-          kind: 'delegated_task_opened',
-          sessionId,
-          taskId,
-          workerSid,
-          emotion,
-          replyToUser: finalReply,
-          queueStatus,
-          queueState,
-          accepted,
-          ...(rejectedReason ? { rejectedReason } : {}),
-          ...(warning ? { warning, argsTruncated } : {}),
-        });
-
-        return {
-          text: finalReply,
-          steps,
-          maxSteps,
-          delegated: {
-            taskId,
-            workerSid,
-            emotion,
-            queueStatus,
-            queueState,
-            accepted,
-            ...(rejectedReason ? { rejectedReason } : {}),
-          },
-        };
-      }
-
-      // ★ 路线 A 纯闲聊直出：未命中 delegate_to_backend，立即释放本步缓冲的动作与流式文本 delta
-      if (isDelegateOnlyCompanion) {
-        if (bufferedDelegateAction) {
-          emit(bufferedDelegateAction);
-        }
-        for (const chunk of bufferedDelegateTextDeltas) {
-          if (chunk) emit({ kind: 'delta', type: 'text', delta: chunk });
-        }
-      }
-
-      // 落 assistant 帧（有正文或有推理都记；桌宠陪伴轨自动剥离控制标签与泄漏思考块并补发兜底动作）
+      // 落 assistant 帧（有正文或有推理都记）
       if (result.text || result.reasoning) {
-        let finalAssistantText = result.text;
-        let companionActionMeta = null;
-        if (companionCtx && result.text) {
-          const parsed = parseCompanionReply(result.text, {
-            maxBubbleChars: companionCtx.llmParams.softMaxChars * 2,
-          });
-          if (parsed.cleanText) {
-            finalAssistantText = parsed.cleanText;
-          }
-          const emittedDuringStream = actionTagFilter ? actionTagFilter.getAction() : null;
-          companionActionMeta = emittedDuringStream
-            ? { action: emittedDuringStream.action, shy: Boolean(emittedDuringStream.shy), source: emittedDuringStream.source || 'tag' }
-            : { action: parsed.action, shy: Boolean(parsed.shy), source: parsed.source || 'fallback' };
-          if (!emittedDuringStream) {
-            emit({
-              kind: 'companion_action',
-              sessionId,
-              action: companionActionMeta.action,
-              shy: companionActionMeta.shy,
-              source: companionActionMeta.source,
-            });
-          }
-        }
         this.store.append(sessionId, FRAME.ASSISTANT, {
-          text: finalAssistantText,
+          text: result.text,
           turnId: currentTurnId,
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
-          ...(companionActionMeta ? { companionAction: companionActionMeta } : {}),
         });
-        if (finalAssistantText) {
-          lastText = finalAssistantText;
-          emit({ kind: 'text', text: finalAssistantText });
-        }
+        if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
       }
 
       // ★ 换气 · 跨轮判据 + 双栖原地自愈
@@ -2335,7 +2208,17 @@ export class AgentLoop {
           escalated: declHit.escalated,
           top: declHit.top,
         });
-        emit({ kind: 'huanqi-decl-' + declHit.level, median: declHit.median, window: declHit.window });
+        emit({
+          kind: 'huanqi-decl-' + declHit.level,
+          type: 'huanqi-decl-' + declHit.level,
+          sessionId,
+          step: steps,
+          level: declHit.level,
+          median: Number(declHit.median) || 0,
+          window: Array.isArray(declHit.window) ? declHit.window : [],
+          chars: Number(declHit.chars) || 0,
+          escalated: Boolean(declHit.escalated),
+        });
 
         if (declHit.level === 'intervene' && !this.__intervening) {
           const sid = sessionId;
@@ -2360,24 +2243,28 @@ export class AgentLoop {
                   if (res && res.compacted) {
                     emit({
                       kind: 'context_compacted',
+                      type: 'context_compacted',
                       sessionId: sid,
                       step: steps,
-                      savedTokens: res.savedTokens,
-                      summarySeq: res.summarySeq,
-                      coveredFromSeq: res.coveredFromSeq,
-                      coveredToSeq: res.coveredToSeq,
-                      compactedFrames: res.compactedFrames,
-                      ptr: res.ptr,
+                      savedTokens: Number(res.savedTokens) || 0,
+                      summarySeq: res.summarySeq ?? null,
+                      coveredFromSeq: res.coveredFromSeq ?? null,
+                      coveredToSeq: res.coveredToSeq ?? null,
+                      compactedFrames: Number(res.compactedFrames) || 0,
+                      ptr: res.ptr || null,
                       reason: 'huanqi-intervene',
                     });
                   }
                   emit({
                     kind: 'huanqi-intervene-result',
-                    mode: res && res.mode,
-                    stage: res && res.stage,
-                    ok: res && res.ok,
-                    summarySeq: res && res.summarySeq,
-                    savedTokens: res && res.savedTokens,
+                    type: 'huanqi-intervene-result',
+                    sessionId: sid,
+                    step: steps,
+                    mode: (res && res.mode) || null,
+                    stage: (res && res.stage) || null,
+                    ok: Boolean(res && res.ok),
+                    summarySeq: (res && res.summarySeq) ?? null,
+                    savedTokens: Number(res && res.savedTokens) || 0,
                   });
                 } catch {}
               })
@@ -2394,6 +2281,7 @@ export class AgentLoop {
                 sessionId: sid,
                 reason: 'huanqi-intervene',
                 keepTailFrames: keepTailCfg,
+                compactRatio: compactRatioCfg,
                 force: true,
               });
               this.store.append(sid, FRAME.EVENT, {
@@ -2412,24 +2300,28 @@ export class AgentLoop {
                 thinkingProfileKey = '';
                 emit({
                   kind: 'context_compacted',
+                  type: 'context_compacted',
                   sessionId: sid,
                   step: steps,
-                  savedTokens: cRes.savedTokens,
-                  summarySeq: cRes.summarySeq,
-                  coveredFromSeq: cRes.coveredFromSeq,
-                  coveredToSeq: cRes.coveredToSeq,
-                  compactedFrames: cRes.compactedFrames,
-                  ptr: cRes.ptr,
+                  savedTokens: Number(cRes.savedTokens) || 0,
+                  summarySeq: cRes.summarySeq ?? null,
+                  coveredFromSeq: cRes.coveredFromSeq ?? null,
+                  coveredToSeq: cRes.coveredToSeq ?? null,
+                  compactedFrames: Number(cRes.compactedFrames) || 0,
+                  ptr: cRes.ptr || null,
                   reason: 'huanqi-intervene',
                 });
               }
               emit({
                 kind: 'huanqi-intervene-result',
+                type: 'huanqi-intervene-result',
+                sessionId: sid,
+                step: steps,
                 mode: 'native',
                 stage: cRes && cRes.compacted ? 'native-compacted' : 'native-skip',
                 ok: Boolean(cRes && cRes.ok),
-                summarySeq: cRes && cRes.summarySeq,
-                savedTokens: cRes && cRes.savedTokens,
+                summarySeq: (cRes && cRes.summarySeq) ?? null,
+                savedTokens: Number(cRes && cRes.savedTokens) || 0,
               });
             } catch (e) {
               try { this.store.append(sid, FRAME.ERROR, { message: '换气原生自愈失败：' + String((e && e.message) || e).slice(0, 200) }); } catch {}
@@ -2457,10 +2349,6 @@ export class AgentLoop {
 
       // 有工具调用 → 暂存本步内存态思考块 → 执行（只读全批支持并发，含写工具严格串行） → 落盘轻量帧 + Domain 5 → 死循环守卫 → 继续循环
       if (toolCalls.length) {
-        if (isDelegateOnlyCompanion) {
-          // 路线 A 严禁向前台写入未闭合 TOOL_CALL / TOOL_RESULT 或进入第二轮 LLM
-          return { text: lastText, steps, maxSteps };
-        }
         if (signal && signal.aborted) {
           return finishAborted('before-tools');
         }
@@ -2502,12 +2390,21 @@ export class AgentLoop {
           for (const call of toolCalls) {
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args, parallel: true });
           }
-          // 2. Promise.all 并发执行
+          // 2. Promise.all 并发执行，每个调用独立精确计时
+          turnToolCount += toolCalls.length;
           const rawResults = await Promise.all(
             toolCalls.map((call) => {
               const callStartedAt = Date.now();
               return Promise.resolve()
-                .then(() => activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink }))
+                .then(() => activeTools.execute(call.name, call.args, {
+                  sessionId,
+                  turnId: currentTurnId,
+                  signal,
+                  runtimeTailSink,
+                  activeTools,
+                  onEvent: emit,
+                  ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+                }))
                 .then((res) => ({ res: res || { ok: false, error: '未知工具返回' }, durationMs: Math.max(0, Date.now() - callStartedAt) }))
                 .catch((err) => ({
                   res: { ok: false, error: String((err && err.message) || err) },
@@ -2532,6 +2429,9 @@ export class AgentLoop {
             emitStructuredToolSideEffects(a.r, a.ok, a.content);
             batchOutcomes.push({ ok: a.ok, content: a.content, durationMs: a.durationMs });
           }
+          waveStep.durationMs = Math.max(0, Date.now() - waveStartedAt);
+          waveStep.status = batchOutcomes.every((x) => x.ok) ? 'done' : 'failed';
+          emitSteps();
           if (signal && signal.aborted) {
             return finishAborted('after-tools');
           }
@@ -2539,17 +2439,28 @@ export class AgentLoop {
           const serialArtifacts = [];
           for (const call of toolCalls) {
             if (signal && signal.aborted) {
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
+              for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
               return finishAborted('during-tools');
             }
-            const callStartedAt = Date.now();
             const fc = classifyToolFocus(call);
             emitFocus({ phase: fc.phase, tool: fc.tool, label: fc.label });
             emit({ kind: 'tool', type: 'tool', sessionId, step: steps, callId: call.id, name: call.name, args: call.args });
 
+            const callStartedAt = Date.now();
+            turnToolCount += 1;
             let r;
             try {
               // runtimeTailSink：工具的一次性回执（如 _hmmChain）交给包尾，不写进会落盘的工具结果
-              r = await activeTools.execute(call.name, call.args, { sessionId, turnId: currentTurnId, signal, runtimeTailSink });
+              r = await activeTools.execute(call.name, call.args, {
+                sessionId,
+                turnId: currentTurnId,
+                signal,
+                runtimeTailSink,
+                activeTools,
+                onEvent: emit,
+                ...(turnOpts && turnOpts.preset ? { preset: turnOpts.preset, ptcConfig: turnOpts.preset.ptc, readonly: Boolean(turnOpts.preset.readonly) } : {}),
+              });
             } catch (err) {
               r = { ok: false, error: String((err && err.message) || err) };
             }
@@ -2561,7 +2472,6 @@ export class AgentLoop {
             batchOutcomes.push({ ok: art.ok, content: art.content, durationMs: art.durationMs });
 
             if (signal && signal.aborted) {
-              // 仅把已执行完成的调用成对落盘，避免孤立 TOOL_CALL
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_CALL, a.callFramePayload);
               for (const a of serialArtifacts) this.store.append(sessionId, FRAME.TOOL_RESULT, a.resultFramePayload);
               return finishAborted('during-tools');
@@ -2679,10 +2589,68 @@ export class AgentLoop {
       }
 
       // 没有工具调用、器官也没否决、也没有迟到的纠偏 → 这一回合真的结束了
+      // ★ v3.0：把本回合最终回复喂回 ECHO 神经总线，驱动微观适应度真实闭环（采纳晋升 L0 / 无视沉降 L2_dormant）
+      if (turnEchoTraceId && this.__echoKernel && typeof this.__echoKernel.observeOutcome === 'function') {
+        try {
+          const outcome = this.__echoKernel.observeOutcome({
+            traceId: turnEchoTraceId,
+            sessionId,
+            replyText: lastText || '',
+          });
+          if (outcome && Array.isArray(outcome.shifts) && outcome.shifts.length > 0) {
+            emit({
+              kind: 'echo_fitness_shift',
+              type: 'echo_fitness_shift',
+              sessionId,
+              shifts: outcome.shifts,
+            });
+          }
+        } catch { /* 反馈闭环异常绝不影响主回复返回 */ }
+      }
+      // ★ v3.2.0：真实对话回合完成后向事件总线广播 conversation:turn_completed（驱动情绪引擎连续演化，异常隔离绝不阻塞主对话）
+      try {
+        const bus = this.__bus
+          || (pluginHost && pluginHost.bus)
+          || (pluginHost && typeof pluginHost.getService === 'function' ? pluginHost.getService('bus') : null);
+        if (bus && typeof bus.emit === 'function') {
+          let latestUserText = '';
+          try {
+            const recentForEmotion = this.store && typeof this.store.recent === 'function'
+              ? this.store.recent(sessionId, 20)
+              : [];
+            for (let i = recentForEmotion.length - 1; i >= 0; i--) {
+              if (recentForEmotion[i] && recentForEmotion[i].type === FRAME.USER && recentForEmotion[i].text) {
+                latestUserText = String(recentForEmotion[i].text);
+                break;
+              }
+            }
+          } catch { /* ignore */ }
+          const emitRes = bus.emit('conversation:turn_completed', {
+            sessionId,
+            userText: latestUserText,
+            assistantText: lastText || '',
+            toolCount: turnToolCount,
+            steps,
+            atMs: Date.now(),
+          });
+          if (emitRes && typeof emitRes.catch === 'function') emitRes.catch(() => {});
+        }
+      } catch { /* 情绪事件发射异常绝不打断主对话 */ }
+
+      turnSteps.push({
+        title: turnSteps.length === 0 ? '分析需求并生成回复' : '汇总结果并生成回复',
+        status: 'done',
+        toolCount: 0,
+        durationMs: Math.max(0, Date.now() - lastLlmStartAt),
+      });
+      emitSteps();
+      emitFocus({ phase: 'idle', tool: null, label: '本轮已完成' });
       return { text: lastText, steps, maxSteps };
     }
 
     // 到达步数上限（结构化友好停顿 + 一键无缝续跑回执）
+    failOpenSteps();
+    emitFocus({ phase: 'idle', tool: null, label: '已达步数上限，等待续跑' });
     const limitMessage = unlimited
       ? `无限续航模式已触及单回合防失控安全上限（${steps} / ${stepCap} 步），阶段成果已保存，可一键继续续航。`
       : `当前回合已达到步数上限（${steps} / ${maxSteps} 步），阶段成果已保存，可一键继续执行。`;

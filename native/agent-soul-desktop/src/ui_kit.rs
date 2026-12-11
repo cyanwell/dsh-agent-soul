@@ -1,10 +1,876 @@
-use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::soul_gfx::{self, SdfSurfaceStyle};
+use crate::theme::{
+    active_motion_mode, active_palette, active_theme, bold_family_for, font_family_bold,
+    font_family_serif, font_scale, palette, scaled_px, serif_family_for, type_scale, MotionMode,
+    ThemeId, ThemePalette,
+};
+use crate::ui_motion;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Painter, Pos2,
-    Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Layout, Margin,
+    Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 三阶排印原语（真 Bold / 展示 Serif / 等宽遥测 Mono · 严格对齐 6 档 Type Scale）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 真 Bold 字重富文本（自动使用 `FontFamily::Name("Bold")`，自动响应 `font_scale`）。
+#[allow(dead_code)]
+#[inline]
+pub fn bold_text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::new(
+            scaled_px(size.max(type_scale::MICRO)),
+            font_family_bold(),
+        ))
+        .color(color)
+}
+
+/// 展示衬线标题富文本（自动使用 `FontFamily::Name("Serif")`，自动响应 `font_scale`）。
+#[allow(dead_code)]
+#[inline]
+pub fn serif_heading(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::new(
+            scaled_px(size.max(type_scale::SUBTITLE)),
+            font_family_serif(),
+        ))
+        .color(color)
+}
+
+/// 等宽代码 / 遥测指标富文本（自动响应 `font_scale`）。
+#[allow(dead_code)]
+#[inline]
+pub fn mono_meta(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s.into())
+        .font(FontId::monospace(scaled_px(size.max(type_scale::MICRO))))
+        .color(color)
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.2 统一规范组件（Raycast 键帽 / Warp 对象化卡片 / 唯一徽章 / 唯一芯片 / 唯一页头）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// Raycast 硬件键帽（微渐变顶面 + 1px 迎光顶高光 + 2px 底部沉影 + 等宽键帽字，自适应字号缩放）。
+pub fn kbd_chip(ui: &mut Ui, tp: &ThemePalette, keys: &str) {
+    let s = font_scale();
+    let font = FontId::monospace(scaled_px(type_scale::MICRO));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(keys.to_string(), font, tp.text_secondary);
+    let w = (galley.size().x + 12.0 * s).max(22.0 * s).ceil();
+    let h = (galley.size().y + 7.0).max(21.0 * s).ceil();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let r_u8 = tp.badge_radius().min(5);
+        let r = r_u8 as f32;
+        let cr = CornerRadius::same(r_u8);
+
+        // 底部 2px 物理沉影底座
+        let base_shadow = rect.translate(vec2(0.0, 1.5));
+        p.rect_filled(
+            base_shadow,
+            cr,
+            if tp.is_light {
+                palette::mix_color(tp.surface_3, tp.text_primary, 0.14, 210)
+            } else {
+                palette::with_alpha(tp.bg_deep, 235)
+            },
+        );
+
+        // 键帽顶面竖向微渐变
+        let top_c = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.surface_3
+        };
+        let bot_c = if tp.is_light {
+            tp.surface_2
+        } else {
+            tp.surface_1
+        };
+        p.add(build_rounded_vertical_gradient_shape(rect, r, top_c, bot_c));
+
+        // 1px 外框与顶部 1px 迎光高光细丝
+        p.rect_stroke(
+            rect,
+            cr,
+            Stroke::new(1.0_f32, tp.hairline),
+            StrokeKind::Inside,
+        );
+        if rect.width() > 10.0 {
+            p.add(build_fading_hairline_shape(
+                rect.left() + 3.0,
+                rect.right() - 3.0,
+                rect.top() + 1.0,
+                1.0,
+                palette::with_alpha(tp.specular_rim, if tp.is_light { 210 } else { 96 }),
+            ));
+        }
+
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5 - 0.5,
+        );
+        p.galley(text_pos, galley, tp.text_secondary);
+    }
+}
+
+/// 在 `KineticMonolith` 主题四角绘制精密工业方括号 `[ ]` 装饰角标。
+#[allow(dead_code)]
+pub fn paint_chamfer_brackets(painter: &Painter, rect: Rect, color: Color32, arm: f32) {
+    let a = arm.clamp(4.0, 14.0);
+    let st = Stroke::new(1.25_f32, color);
+    let inset = rect.shrink(1.5);
+    // 左上
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.left(), inset.top() + a),
+            inset.left_top(),
+            pos2(inset.left() + a, inset.top()),
+        ],
+        st,
+    ));
+    // 右上
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.right() - a, inset.top()),
+            inset.right_top(),
+            pos2(inset.right(), inset.top() + a),
+        ],
+        st,
+    ));
+    // 右下
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.right(), inset.bottom() - a),
+            inset.right_bottom(),
+            pos2(inset.right() - a, inset.bottom()),
+        ],
+        st,
+    ));
+    // 左下
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.left() + a, inset.bottom()),
+            inset.left_bottom(),
+            pos2(inset.left(), inset.bottom() - a),
+        ],
+        st,
+    ));
+}
+
+/// 在 `ObsidianPrism` (01 玄曜棱镜) 非 10px 斜切的对角微角（左上与右下 `3px` 角）绘制极克制 7px 精密 L 形角标，
+/// 严格避让右上与左下 10px 45° 斜切边，绝不压边穿帮。
+pub fn paint_obsidian_micro_brackets(painter: &Painter, rect: Rect, color: Color32, arm: f32) {
+    if rect.width() < 20.0 || rect.height() < 16.0 {
+        return;
+    }
+    let a = arm.clamp(4.0, 12.0).min(rect.width() * 0.25).min(rect.height() * 0.35);
+    let st = Stroke::new(1.2_f32, color);
+    let inset = rect.shrink(1.5);
+    // 左上微角 L 形角标（3px 微切对角）
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.left(), inset.top() + a),
+            inset.left_top(),
+            pos2(inset.left() + a, inset.top()),
+        ],
+        st,
+    ));
+    // 右下微角 L 形角标（3px 微切对角）
+    painter.add(Shape::line(
+        vec![
+            pos2(inset.right(), inset.bottom() - a),
+            inset.right_bottom(),
+            pos2(inset.right() - a, inset.bottom()),
+        ],
+        st,
+    ));
+}
+
+/// 七曜主题控件语义角色（驱动 `paint_themed_control_surface` 自动切换七曜专属轮廓骨相）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRole {
+    Standard,
+    PrimaryCta,
+    NavItem,
+    SubtleTab,
+    DangerCta,
+}
+
+/// 七曜主题控件变形统一绘制原语：按 `tp.id` 与 `role` 真实重塑按钮/页签轮廓骨相
+/// （01 玄曜 45° 斜切与锐利光条 / 03&08 宣纸手账去胖圆药丸方钮与底线 / 09 星象 6px 菱形香槟描边 / 02&04&10 克制液态玻璃）。
+#[allow(clippy::too_many_arguments)]
+pub fn paint_themed_control_surface(
+    painter: &Painter,
+    rect: Rect,
+    tp: &ThemePalette,
+    role: ControlRole,
+    accent: Color32,
+    active: bool,
+    hovered: bool,
+    radius_override: Option<f32>,
+) {
+    for sh in build_themed_control_surface_shapes(
+        rect,
+        tp,
+        role,
+        accent,
+        active,
+        hovered,
+        radius_override,
+    ) {
+        painter.add(sh);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_themed_control_surface_shapes(
+    rect: Rect,
+    tp: &ThemePalette,
+    role: ControlRole,
+    accent: Color32,
+    active: bool,
+    hovered: bool,
+    radius_override: Option<f32>,
+) -> Vec<Shape> {
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return Vec::new();
+    }
+    let mut shapes = Vec::with_capacity(6);
+    let cta_col = if role == ControlRole::DangerCta {
+        tp.semantic_err
+    } else {
+        accent
+    };
+    let is_nav = matches!(role, ControlRole::NavItem | ControlRole::SubtleTab);
+    let is_cta = matches!(role, ControlRole::PrimaryCta | ControlRole::DangerCta);
+
+    match tp.id {
+        // ── 01 · 玄曜棱镜 / 12 · P3R Reload：45° 非对称斜切 + 左侧斜切高亮块 + 无圆框锐利电光条 ──
+        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
+            if is_nav {
+                if active || hovered {
+                    let cut = (rect.height() * 0.24).clamp(3.0, 6.0);
+                    let fill = if active {
+                        palette::mix_color(tp.surface_2, cta_col, 0.14, 178)
+                    } else {
+                        palette::mix_color(tp.surface_1, cta_col, 0.06, 112)
+                    };
+                    let mut st = SdfSurfaceStyle::from_theme(
+                        tp,
+                        None,
+                        Some(fill),
+                        Some(cta_col),
+                        None,
+                        false,
+                        None,
+                    );
+                    st.shape = soul_gfx::ClipShape::Chamfer45 {
+                        corners: [1.5, cut, 1.5, cut],
+                    };
+                    st.border_width = if active { 0.8 } else { 0.0 };
+                    st.border_color = palette::with_alpha(cta_col, if active { 118 } else { 0 });
+                    st.shadow_blur = 0.0;
+                    st.shadow_color = Color32::TRANSPARENT;
+                    st.shimmer_strength = 0.0;
+                    st.refraction_strength = 0.0;
+                    st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                    shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+
+                    if active {
+                        let bar_w = if role == ControlRole::NavItem {
+                            (rect.width() - 8.0).max(12.0)
+                        } else {
+                            (rect.width() * 0.64).max(10.0)
+                        };
+                        let bot_bar = Rect::from_center_size(
+                            pos2(rect.center().x, rect.bottom() - 1.2),
+                            vec2(bar_w, 2.0),
+                        );
+                        shapes.push(Shape::rect_filled(bot_bar, CornerRadius::ZERO, cta_col));
+                        if role == ControlRole::NavItem {
+                            let top_bar = Rect::from_center_size(
+                                pos2(rect.center().x, rect.top() + 0.8),
+                                vec2((bar_w * 0.45).max(8.0), 1.0),
+                            );
+                            shapes.push(Shape::rect_filled(
+                                top_bar,
+                                CornerRadius::ZERO,
+                                palette::with_alpha(cta_col, 130),
+                            ));
+                        }
+                    } else {
+                        let hov_bar = Rect::from_center_size(
+                            pos2(rect.center().x, rect.bottom() - 1.0),
+                            vec2((rect.width() * 0.42).max(8.0), 1.2),
+                        );
+                        shapes.push(Shape::rect_filled(
+                            hov_bar,
+                            CornerRadius::ZERO,
+                            palette::with_alpha(cta_col, 145),
+                        ));
+                    }
+                }
+            } else {
+                let cut = if is_cta {
+                    (rect.height() * 0.30).clamp(4.5, 9.0)
+                } else {
+                    (rect.height() * 0.24).clamp(3.5, 7.0)
+                };
+                let fill = if is_cta {
+                    let tint = if hovered { 0.30 } else { 0.22 };
+                    palette::mix_color(tp.bg_elevated, cta_col, tint, 238)
+                } else {
+                    let tint = if active {
+                        0.15
+                    } else if hovered {
+                        0.09
+                    } else {
+                        0.0
+                    };
+                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 224)
+                };
+                let left_bar = if is_cta {
+                    Some(cta_col)
+                } else if active {
+                    Some(palette::with_alpha(cta_col, 210))
+                } else {
+                    None
+                };
+                let mut st = SdfSurfaceStyle::from_theme(
+                    tp,
+                    None,
+                    Some(fill),
+                    Some(cta_col),
+                    left_bar,
+                    is_cta || hovered,
+                    None,
+                );
+                st.shape = soul_gfx::ClipShape::Chamfer45 {
+                    corners: [2.0, cut, 2.0, cut],
+                };
+                st.left_bar_width = if is_cta { 4.0 } else if active { 2.5 } else { 0.0 };
+                st.border_width = if is_cta { 1.15 } else { 1.0 };
+                st.border_color = if is_cta {
+                    palette::with_alpha(cta_col, if hovered { 244 } else { 205 })
+                } else if active || hovered {
+                    palette::with_alpha(cta_col, if active { 196 } else { 165 })
+                } else {
+                    tp.hairline
+                };
+                st.shadow_blur = 0.0;
+                st.shadow_color = Color32::TRANSPARENT;
+                st.refraction_strength = 0.0;
+                st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                if is_cta && hovered {
+                    st.dual_rail_glow = 0.28;
+                }
+                shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+            }
+        }
+
+        // ── 03 天青宋韵 & 08 白昼温室：彻底去胖圆药丸！无框纯字底线 + 4px/6px 宣纸细墨方钮 ──
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+            let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
+                4.0_f32
+            } else {
+                6.0_f32
+            };
+            let r = radius_override
+                .map(|v| v.clamp(0.0, max_r))
+                .unwrap_or(max_r);
+            let cr = CornerRadius::same(r.round() as u8);
+
+            if is_nav {
+                if active {
+                    shapes.push(Shape::rect_filled(
+                        rect,
+                        cr,
+                        palette::mix_color(tp.surface_1, cta_col, 0.06, 152),
+                    ));
+                    let bar_w = if role == ControlRole::NavItem {
+                        (rect.width() - 10.0).max(14.0)
+                    } else {
+                        (rect.width() * 0.66).max(12.0)
+                    };
+                    let line_rect = Rect::from_center_size(
+                        pos2(rect.center().x, rect.bottom() - 1.2),
+                        vec2(bar_w, 2.0),
+                    );
+                    shapes.push(Shape::rect_filled(line_rect, CornerRadius::same(1), cta_col));
+                } else if hovered {
+                    shapes.push(Shape::rect_filled(
+                        rect,
+                        cr,
+                        palette::with_alpha(tp.surface_2, 148),
+                    ));
+                    let bar_w = (rect.width() * 0.45).max(10.0);
+                    let line_rect = Rect::from_center_size(
+                        pos2(rect.center().x, rect.bottom() - 1.0),
+                        vec2(bar_w, 1.2),
+                    );
+                    shapes.push(Shape::rect_filled(
+                        line_rect,
+                        CornerRadius::same(1),
+                        palette::with_alpha(cta_col, 136),
+                    ));
+                }
+            } else {
+                let fill = if is_cta {
+                    let tint = if hovered { 0.17 } else { 0.12 };
+                    palette::mix_color(tp.surface_1, cta_col, tint, 248)
+                } else if active {
+                    palette::mix_color(tp.surface_1, cta_col, 0.10, 246)
+                } else if hovered {
+                    palette::mix_color(tp.surface_2, cta_col, 0.06, 244)
+                } else {
+                    palette::with_alpha(tp.surface_1, 242)
+                };
+                let border_w = if is_cta {
+                    0.9_f32
+                } else if hovered || active {
+                    0.8_f32
+                } else {
+                    0.7_f32
+                };
+                let border_col = if is_cta {
+                    palette::with_alpha(cta_col, if hovered { 220 } else { 176 })
+                } else if active || hovered {
+                    palette::mix_color(tp.hairline, cta_col, if active { 0.72 } else { 0.48 }, 210)
+                } else {
+                    tp.hairline
+                };
+                shapes.push(Shape::rect_filled(rect, cr, fill));
+                shapes.push(Shape::rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(border_w, border_col),
+                    StrokeKind::Inside,
+                ));
+                if is_cta && rect.height() >= 14.0 {
+                    let bar_r = Rect::from_min_max(
+                        pos2(rect.left() + 1.0, rect.top() + 3.5),
+                        pos2(rect.left() + 3.4, rect.bottom() - 3.5),
+                    );
+                    shapes.push(Shape::rect_filled(bar_r, CornerRadius::same(1), cta_col));
+                }
+            }
+        }
+
+        // ── 09 · 星象仪轨：6px 对称菱形切角 + 0.8px 香槟金细描边 ──
+        ThemeId::AstrolabeLattice => {
+            let cut = radius_override
+                .filter(|&v| v > 0.5 && v <= 6.5)
+                .unwrap_or(6.0)
+                .min(rect.height() * 0.34);
+            let show_surface = !is_nav || active || hovered;
+            if show_surface {
+                let fill = if is_cta {
+                    palette::mix_color(
+                        tp.bg_elevated,
+                        cta_col,
+                        if hovered { 0.24 } else { 0.17 },
+                        232,
+                    )
+                } else if is_nav {
+                    if active {
+                        palette::mix_color(tp.bg_elevated, cta_col, 0.16, 214)
+                    } else {
+                        palette::mix_color(tp.surface_2, cta_col, 0.06, 132)
+                    }
+                } else {
+                    let tint = if active {
+                        0.14
+                    } else if hovered {
+                        0.08
+                    } else {
+                        0.02
+                    };
+                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 214)
+                };
+                let stroke_col = if is_cta || active {
+                    palette::mix_color(tp.accent_primary, cta_col, 0.45, if hovered { 232 } else { 196 })
+                } else if hovered {
+                    palette::with_alpha(tp.accent_primary, 168)
+                } else {
+                    palette::with_alpha(tp.accent_primary, 112)
+                };
+                let mut st = SdfSurfaceStyle::from_theme(
+                    tp,
+                    None,
+                    Some(fill),
+                    Some(cta_col),
+                    if is_cta { Some(cta_col) } else { None },
+                    is_cta || active,
+                    None,
+                );
+                st.shape = soul_gfx::ClipShape::Chamfer45 {
+                    corners: [cut, cut, cut, cut],
+                };
+                st.border_width = 0.8;
+                st.border_color = stroke_col;
+                st.double_border_inset = 0.0;
+                st.shadow_blur = 0.0;
+                st.shadow_color = Color32::TRANSPARENT;
+                st.refraction_strength = 0.0;
+                st.blur_layer = soul_gfx::BlurSourceLayer::None;
+                shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+
+                if is_nav && active {
+                    let bar_w = (rect.width() * 0.48).max(10.0);
+                    let bar = Rect::from_center_size(
+                        pos2(rect.center().x, rect.bottom() - 1.5),
+                        vec2(bar_w, 1.6),
+                    );
+                    shapes.push(Shape::rect_filled(
+                        bar,
+                        CornerRadius::ZERO,
+                        palette::mix_color(tp.accent_primary, cta_col, 0.35, 232),
+                    ));
+                }
+            }
+        }
+
+        // ── 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透精致圆角玻璃 ──
+        ThemeId::SpatialAstralStudy
+        | ThemeId::AbyssalBiolume
+        | ThemeId::GoldenDuskStudy
+        | ThemeId::GeminiStarcat
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => {
+            let default_r = if matches!(
+                tp.id,
+                ThemeId::SpatialAstralStudy
+                    | ThemeId::HorizonPorcelain
+                    | ThemeId::HorizonVoid
+            ) {
+                (rect.height() * 0.5).min(14.0)
+            } else {
+                (rect.height() * 0.40).min(10.0)
+            };
+            let r = radius_override
+                .unwrap_or(default_r)
+                .clamp(0.0, rect.height() * 0.5);
+            let cr = CornerRadius::same(r.round() as u8);
+            let show_surface = !is_nav || active || hovered;
+
+            if show_surface {
+                if is_cta && hovered {
+                    shapes.push(Shape::rect_filled(
+                        rect.expand(1.2),
+                        CornerRadius::same((r.round() as u8).saturating_add(1)),
+                        palette::with_alpha(cta_col, 24),
+                    ));
+                }
+
+                let fill = if is_cta {
+                    let tint = if hovered { 0.26 } else { 0.18 };
+                    palette::mix_color(tp.bg_elevated, cta_col, tint, 224)
+                } else if is_nav {
+                    if active {
+                        palette::mix_color(tp.bg_elevated, cta_col, 0.17, 210)
+                    } else {
+                        palette::mix_color(tp.bg_glass_strong, cta_col, 0.06, 138)
+                    }
+                } else {
+                    let tint = if active {
+                        0.14
+                    } else if hovered {
+                        0.09
+                    } else {
+                        0.02
+                    };
+                    palette::mix_color(tp.bg_glass_strong, cta_col, tint, 198)
+                };
+
+                let [_, _, _, fa] = fill.to_srgba_unmultiplied();
+                let top_c = palette::shift_rgb(fill, 5, 6, 9, fa);
+                let bot_c = palette::shift_rgb(fill, -2, -2, -1, fa);
+                shapes.push(build_rounded_vertical_gradient_shape(rect, r, top_c, bot_c));
+
+                let border_col = if is_cta {
+                    palette::with_alpha(cta_col, if hovered { 222 } else { 172 })
+                } else if active {
+                    palette::with_alpha(cta_col, if hovered { 205 } else { 176 })
+                } else if hovered {
+                    palette::mix_color(tp.border_glass, cta_col, 0.52, 168)
+                } else {
+                    palette::with_alpha(tp.border_glass, 148)
+                };
+                shapes.push(Shape::rect_stroke(
+                    rect,
+                    cr,
+                    Stroke::new(1.0_f32, border_col),
+                    StrokeKind::Inside,
+                ));
+
+                if rect.width() > 22.0 && (is_cta || active || hovered) {
+                    let inset = (r * 0.65).clamp(5.0, rect.width() * 0.24);
+                    let rim_a = if is_cta {
+                        if hovered { 82 } else { 58 }
+                    } else if active {
+                        68
+                    } else {
+                        36
+                    };
+                    shapes.push(build_fading_hairline_shape(
+                        rect.left() + inset,
+                        rect.right() - inset,
+                        rect.top() + 1.0,
+                        1.0,
+                        palette::mix_color(tp.specular_rim, cta_col, 0.28, rim_a),
+                    ));
+                }
+
+                if is_nav && active {
+                    let bar_w = if role == ControlRole::NavItem {
+                        (rect.width() * 0.46).max(12.0)
+                    } else {
+                        (rect.width() * 0.40).max(10.0)
+                    };
+                    let bar = Rect::from_center_size(
+                        pos2(rect.center().x, rect.bottom() - 1.8),
+                        vec2(bar_w, 2.0),
+                    );
+                    shapes.push(Shape::rect_filled(
+                        bar,
+                        CornerRadius::same(1),
+                        palette::with_alpha(cta_col, 232),
+                    ));
+                }
+            }
+        }
+    }
+
+    shapes
+}
+
+/// Warp 对象化内容卡片（全仓唯一规范卡片原语，底层统一贯通 `soul_gfx` Single-Pass 万能 SDF 着色器）：
+/// - 随当前七曜 `ThemeSpec` 自动呈现非对称 45° 斜切角、20px 液态真毛玻璃折射、0.5px 宣纸乌丝栏、
+///   香槟金内缩双框、奶油纸卡或暖烟玻璃，以及左侧 3px 抗锯齿语义色柱与主题微仪轨角标；
+/// - 无头测试 / 非 GL 环境优雅回退至 `soul_gfx::fallback_cpu` 高精多边形 Mesh。
+#[allow(dead_code)]
+pub fn block_card(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let bg_slot = ui.painter().add(Shape::Noop);
+    let inner = Frame::NONE
+        .inner_margin(Margin::same(14))
+        .show(ui, add_contents);
+    let rect = inner.response.rect;
+    let accent_col = accent.unwrap_or(tp.accent_primary);
+    let hover_pos = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .filter(|&m| rect.expand(56.0).contains(m));
+    let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
+    let style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+    if tp.id == ThemeId::ObsidianPrism {
+        paint_obsidian_micro_brackets(
+            ui.painter(),
+            rect,
+            palette::with_alpha(accent_col, 172),
+            7.0,
+        );
+    } else if accent.is_some() && rect.width() >= 180.0 && rect.height() >= 46.0 {
+        let elapsed = ui.ctx().input(|i| i.time as f32);
+        soul_gfx::stage_widgets::paint_card_theme_ornament(ui.painter(), rect, tp, elapsed);
+    }
+}
+
+/// 硬件 8-bit GL Stencil 栈式异形裁切内容卡片：内部任意文本、图表、图片均受 45° 斜切或圆角 SDF 像素级裁切。
+#[allow(dead_code)]
+pub fn clipped_block_card<R>(
+    ui: &mut Ui,
+    rect: Rect,
+    tp: &ThemePalette,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let hover_pos = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .filter(|&m| rect.expand(56.0).contains(m));
+    let left_bar = accent.map(|c| palette::with_alpha(c, if tp.is_light { 196 } else { 216 }));
+    let style = SdfSurfaceStyle::from_theme(tp, None, None, accent, left_bar, true, hover_pos);
+    soul_gfx::with_sdf_clipped_surface(ui, rect, &style, Margin::same(14), add_contents)
+}
+
+/// 唯一规范语义徽章（全仓替代分散的多套 badge/pill 重复实现，八曜对比度与圆角自适应）。
+#[allow(dead_code)]
+pub fn semantic_badge(ui: &mut Ui, tp: &ThemePalette, label: &str, color: Color32) {
+    let bg = palette::mix_color(
+        tp.surface_1,
+        color,
+        if tp.is_light { 0.10 } else { 0.14 },
+        if tp.is_light { 240 } else { 222 },
+    );
+    let border = palette::with_alpha(color, if tp.is_light { 136 } else { 122 });
+    let cr = CornerRadius::same(tp.badge_radius());
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(cr)
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            let fam = bold_family_for(ui.ctx());
+            ui.label(
+                RichText::new(label)
+                    .font(FontId::new(scaled_px(type_scale::MICRO), fam))
+                    .color(color),
+            );
+        });
+}
+
+/// 唯一规范可交互筛选/切换芯片（统一悬停阻尼、字号缩放自适应与八曜高对比态）。
+pub fn interactive_chip(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    label: &str,
+    active: bool,
+    accent: Color32,
+) -> Response {
+    let s = font_scale();
+    let fsize = scaled_px(type_scale::MICRO);
+    let font = if active {
+        FontId::new(fsize, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(fsize)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+    let w = (galley.size().x + 18.0).ceil();
+    let h = (galley.size().y + 10.0).max(24.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hov = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_hov"), resp.hovered(), 0.14);
+    let act = ui_motion::animate_bool(ui.ctx(), resp.id.with("ichip_act"), active, 0.16);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(tp.chip_radius());
+        let mix_t = (0.16 * act + 0.08 * hov).clamp(0.0, 0.28);
+        let fill = palette::mix_color(
+            tp.surface_2,
+            accent,
+            mix_t,
+            if tp.is_light { 242 } else { 228 },
+        );
+        let stroke_col = palette::mix_color(
+            tp.hairline,
+            accent,
+            (0.75 * act + 0.45 * hov).clamp(0.0, 1.0),
+            if active { 210 } else { 150 },
+        );
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
+
+        let text_col = if active {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(tp.text_secondary, tp.text_primary, hov * 0.7, 255)
+        };
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp
+}
+
+/// 唯一规范工作台页头（优先挂载 16 枚精灵图集高清徽章，无头环境自动回退纯矢量图标；浅色系启用展示衬线标题）。
+#[allow(dead_code)]
+pub fn workspace_header(
+    ui: &mut Ui,
+    tp: &ThemePalette,
+    icon: IconKind,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+    elapsed: f32,
+    actions: impl FnOnce(&mut Ui),
+) {
+    block_card(ui, tp, Some(accent), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (ir, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            let cr = CornerRadius::same(if tp.use_chamfer { 4 } else { 9 });
+            ui.painter().rect_filled(
+                ir,
+                cr,
+                palette::mix_color(tp.surface_2, accent, 0.14, 232),
+            );
+            ui.painter().rect_stroke(
+                ir,
+                cr,
+                Stroke::new(1.0_f32, palette::with_alpha(accent, 130)),
+                StrokeKind::Inside,
+            );
+            let painted_badge = icon.canonical_badge_id().is_some_and(|badge_id| {
+                crate::ui_assets::paint_context_atlas_badge(
+                    ui.ctx(),
+                    ui.painter(),
+                    ir.shrink(3.0),
+                    badge_id,
+                    4.0,
+                    Color32::WHITE,
+                )
+            });
+            if !painted_badge {
+                paint_icon(ui.painter(), ir.center(), 16.0, icon, accent, elapsed);
+            }
+
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if tp.is_light {
+                    let fam = serif_family_for(ui.ctx());
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::new(type_scale::TITLE, fam))
+                            .color(tp.text_primary),
+                    );
+                } else {
+                    let fam = bold_family_for(ui.ctx());
+                    ui.label(
+                        RichText::new(title)
+                            .font(FontId::new(type_scale::TITLE, fam))
+                            .color(tp.text_primary),
+                    );
+                }
+                if !subtitle.is_empty() {
+                    ui.label(
+                        RichText::new(subtitle)
+                            .size(type_scale::CAPTION)
+                            .color(tp.text_secondary),
+                    );
+                }
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), actions);
+        });
+    });
+}
 
 /// 全量纯矢量图标枚举（零 Emoji / 零生僻 Unicode，永不出现 Windows 豆腐块 `□`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +934,35 @@ impl IconKind {
         Self::VoiceWave,
         Self::FloatingPet,
     ];
+
+    /// 映射至 `assets/v22/atlas-badges-*.png` 中 16 枚标准徽章 ID，确保全站 16 枚徽章 100% 盘活。
+    pub fn canonical_badge_id(self) -> Option<&'static str> {
+        match self {
+            Self::BrandOrb | Self::Butterfly => Some("whale_core"),
+            Self::Whale => Some("deep_whale_song"),
+            Self::MoonGlass => Some("astral_study"),
+            Self::CeladonLeaf => Some("ru_celadon"),
+            Self::Layers => Some("kinetic_monolith"),
+            Self::Galaxy => Some("compass_astrolabe"),
+            Self::Sparkles => Some("inspiration_spark"),
+            Self::FederationMesh => Some("agent_fleet"),
+            Self::EyeDejaVu => Some("crescent_wave_moon"),
+            Self::SearchEcho => Some("echo_constellation"),
+            Self::InkLedger => Some("cinnabar_seal_hun"),
+            Self::CommitteeGroup => Some("obsidian_inkstone"),
+            Self::VitalPulse => Some("jade_pendant"),
+            Self::PluginCube => Some("ink_brush_quill"),
+            Self::ArkShield | Self::DualCoreShield | Self::Lock => Some("security_shield"),
+            Self::VoiceWave | Self::FloatingPet => Some("lantern_warmth"),
+            Self::RefreshSync
+            | Self::Check
+            | Self::Warn
+            | Self::Error
+            | Self::Play
+            | Self::Close
+            | Self::ChevronRight => None,
+        }
+    }
 }
 
 /// 纯矢量绘制抗锯齿图标（全部使用 `egui::Painter` 几何原语，尺寸与基线精确对齐）
@@ -79,6 +974,12 @@ pub fn paint_icon(
     color: Color32,
     elapsed: f32,
 ) {
+    let tp = active_palette();
+    let glint = if tp.is_light {
+        tp.text_primary
+    } else {
+        tp.specular_rim
+    };
     let r = (size * 0.5).max(3.0);
     let sw = (size * 0.095).clamp(1.25, 2.2);
     let stroke = Stroke::new(sw, color);
@@ -94,19 +995,19 @@ pub fn paint_icon(
             painter.circle_filled(
                 center + vec2(-r * 0.11, -r * 0.11),
                 (r * 0.12).max(1.0),
-                palette::STARLIGHT,
+                glint,
             );
             // 倾斜椭圆星环
             let ring_pts = ellipse_points(center, r * 0.92, r * 0.38, -0.46, 28);
             painter.add(Shape::closed_line(
                 ring_pts,
-                Stroke::new((sw * 0.85).max(1.1), palette::with_alpha(palette::ICE_BLUE, 210)),
+                Stroke::new((sw * 0.85).max(1.1), palette::with_alpha(tp.semantic_info, 210)),
             ));
             // 沿环微旋轨道粒子
             let theta = elapsed * 1.15;
             let orb = ellipse_point(center, r * 0.92, r * 0.38, -0.46, theta);
-            painter.circle_filled(orb, (r * 0.24).max(2.0), palette::with_alpha(palette::STARLIGHT, 70));
-            painter.circle_filled(orb, (r * 0.13).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(orb, (r * 0.24).max(2.0), palette::with_alpha(glint, 70));
+            painter.circle_filled(orb, (r * 0.13).max(1.3), glint);
         }
 
         IconKind::Galaxy => {
@@ -118,7 +1019,7 @@ pub fn paint_icon(
             painter.circle_filled(center, r * 0.25, color);
             let s1 = ellipse_point(center, r * 0.92, r * 0.42, -0.52, elapsed * 0.8 + 0.5);
             let s2 = ellipse_point(center, r * 0.82, r * 0.36, 0.72, -elapsed * 0.65 + 2.4);
-            painter.circle_filled(s1, (r * 0.14).max(1.4), palette::STARLIGHT);
+            painter.circle_filled(s1, (r * 0.14).max(1.4), glint);
             painter.circle_filled(s2, (r * 0.12).max(1.2), color);
         }
 
@@ -159,7 +1060,7 @@ pub fn paint_icon(
             // 蝶身与微触角
             painter.line_segment(
                 [center + vec2(0.0, -r * 0.42), center + vec2(0.0, r * 0.54)],
-                Stroke::new((sw * 1.05).max(1.4), palette::STARLIGHT),
+                Stroke::new((sw * 1.05).max(1.4), glint),
             );
             painter.line_segment(
                 [center + vec2(0.0, -r * 0.42), center + vec2(-r * 0.26, -r * 0.78)],
@@ -186,7 +1087,7 @@ pub fn paint_icon(
             painter.add(Shape::line(pts, stroke));
             let tip = center + vec2(r * 0.88, r * 0.08);
             painter.circle_filled(tip, (r * 0.22).max(2.0), palette::with_alpha(color, 72));
-            painter.circle_filled(tip, (r * 0.12).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(tip, (r * 0.12).max(1.3), glint);
         }
 
         IconKind::SearchEcho => {
@@ -197,7 +1098,7 @@ pub fn paint_icon(
             painter.circle_stroke(lens_c, lens_r, stroke);
             // 内高光弧
             let arc = arc_points(lens_c, lens_r * 0.62, PI * 1.12, PI * 1.52, 8);
-            painter.add(Shape::line(arc, Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 150))));
+            painter.add(Shape::line(arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 150))));
             // 手柄
             let h0 = lens_c + vec2(lens_r * 0.72, lens_r * 0.72);
             let h1 = center + vec2(r * 0.84, r * 0.84);
@@ -222,8 +1123,8 @@ pub fn paint_icon(
             ));
             painter.add(Shape::closed_line(drop_pts, stroke));
             // 内折微光弧
-            let glint = arc_points(center + vec2(0.0, r * 0.20), r * 0.34, 0.35, 1.35, 8);
-            painter.add(Shape::line(glint, Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 170))));
+            let glint_arc = arc_points(center + vec2(0.0, r * 0.20), r * 0.34, 0.35, 1.35, 8);
+            painter.add(Shape::line(glint_arc, Stroke::new(1.0_f32, palette::with_alpha(glint, 170))));
         }
 
         IconKind::PluginCube => {
@@ -243,7 +1144,7 @@ pub fn paint_icon(
             painter.line_segment([center, hex[1]], soft_stroke);
             painter.line_segment([center, hex[5]], soft_stroke);
             painter.line_segment([center, hex[3]], stroke);
-            painter.circle_filled(center, (r * 0.13).max(1.3), palette::STARLIGHT);
+            painter.circle_filled(center, (r * 0.13).max(1.3), glint);
         }
 
         IconKind::DualCoreShield => {
@@ -267,7 +1168,7 @@ pub fn paint_icon(
             let right_n = center + vec2(r * 0.26, -r * 0.02);
             painter.line_segment([left_n, right_n], soft_stroke);
             painter.circle_filled(left_n, (r * 0.15).max(1.5), color);
-            painter.circle_filled(right_n, (r * 0.15).max(1.5), palette::STARLIGHT);
+            painter.circle_filled(right_n, (r * 0.15).max(1.5), glint);
         }
 
         IconKind::FederationMesh => {
@@ -280,12 +1181,12 @@ pub fn paint_icon(
             painter.line_segment([n2, n0], soft_stroke);
             // 中心汇聚虚影点
             painter.circle_filled(center + vec2(0.0, r * 0.12), (r * 0.10).max(1.1), palette::with_alpha(color, 130));
-            let node_fill = active_palette().bg_card;
+            let node_fill = tp.surface_1;
             for (idx, p) in [n0, n1, n2].into_iter().enumerate() {
                 painter.circle_filled(p, r * 0.26, node_fill);
                 painter.circle_stroke(p, r * 0.26, stroke);
                 if idx == 0 {
-                    painter.circle_filled(p, (r * 0.11).max(1.2), palette::STARLIGHT);
+                    painter.circle_filled(p, (r * 0.11).max(1.2), glint);
                 }
             }
         }
@@ -326,7 +1227,7 @@ pub fn paint_icon(
                 painter,
                 center + vec2(r * 0.56, -r * 0.52),
                 r * 0.34,
-                palette::with_alpha(palette::STARLIGHT, 210),
+                palette::with_alpha(glint, 210),
             );
         }
 
@@ -382,12 +1283,7 @@ pub fn paint_icon(
         }
 
         IconKind::ChevronRight => {
-            let pts = vec![
-                center + vec2(-r * 0.28, -r * 0.58),
-                center + vec2(r * 0.36, 0.0),
-                center + vec2(-r * 0.28, r * 0.58),
-            ];
-            painter.add(Shape::line(pts, stroke));
+            paint_chevron_rotated(painter, center, size, 0.0, color);
         }
 
         IconKind::Lock => {
@@ -463,12 +1359,12 @@ pub fn paint_icon(
             let belly = arc_points(body_c + vec2(r * 0.08, r * 0.05), r * 0.36, 0.25, PI * 0.85, 8);
             painter.add(Shape::line(
                 belly,
-                Stroke::new(1.0_f32, palette::with_alpha(palette::STARLIGHT, 165)),
+                Stroke::new(1.0_f32, palette::with_alpha(glint, 165)),
             ));
             painter.circle_filled(
                 body_c + vec2(r * 0.32, -r * 0.06),
                 (r * 0.13).max(1.3),
-                palette::STARLIGHT,
+                glint,
             );
             let spout_base = body_c + vec2(r * 0.12, -r * 0.46);
             painter.line_segment(
@@ -482,7 +1378,7 @@ pub fn paint_icon(
             painter.circle_filled(
                 spout_base + vec2(r * 0.20, -r * 0.36),
                 (r * 0.09).max(1.0),
-                palette::STARLIGHT,
+                glint,
             );
         }
 
@@ -505,7 +1401,7 @@ pub fn paint_icon(
 
             // 内部灵魂方舟船弧 + 护佑星芒
             let ark_hull = arc_points(center + vec2(0.0, r * 0.02), r * 0.46, 0.22, PI - 0.22, 10);
-            painter.add(Shape::line(ark_hull, Stroke::new((sw * 0.95).max(1.1), palette::STARLIGHT)));
+            painter.add(Shape::line(ark_hull, Stroke::new((sw * 0.95).max(1.1), glint)));
             painter.line_segment(
                 [center + vec2(-r * 0.40, r * 0.12), center + vec2(r * 0.40, r * 0.12)],
                 soft_stroke,
@@ -514,7 +1410,7 @@ pub fn paint_icon(
                 painter,
                 center + vec2(0.0, -r * 0.24),
                 r * 0.28,
-                palette::with_alpha(palette::STARLIGHT, 230),
+                palette::with_alpha(glint, 230),
             );
         }
 
@@ -546,7 +1442,7 @@ pub fn paint_icon(
             painter.circle_filled(
                 center + vec2(-r * 0.10, -r * 0.08),
                 (r * 0.12).max(1.2),
-                palette::STARLIGHT,
+                glint,
             );
         }
 
@@ -572,7 +1468,7 @@ pub fn paint_icon(
             painter.circle_stroke(head_c, r * 0.28, stroke);
             let sh_c = arc_points(center + vec2(0.0, r * 0.64), r * 0.44, PI * 1.14, PI * 1.86, 10);
             painter.add(Shape::line(sh_c, stroke));
-            painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), palette::STARLIGHT);
+            painter.circle_filled(head_c + vec2(0.0, -r * 0.03), (r * 0.09).max(1.1), glint);
         }
 
         IconKind::MoonGlass => {
@@ -658,7 +1554,31 @@ pub fn paint_icon(
     }
 }
 
-/// 绘制多层双色微渐变暗玻璃面板（双层柔和深空阴影 + 竖向冷星辉圆角渐变 Mesh + 顶部极光溢光与渐隐水晶高光细丝 + 1px 玻璃描边）
+/// 纯矢量可平滑旋转折叠箭头（`open_t`: `0.0` = 朝右，`1.0` = 顺时针旋转 90° 朝下；零豆腐块风险）。
+pub fn paint_chevron_rotated(
+    painter: &Painter,
+    center: Pos2,
+    size: f32,
+    open_t: f32,
+    color: Color32,
+) {
+    let r = (size * 0.5).max(3.0);
+    let sw = (size * 0.12).clamp(1.25, 2.0);
+    let angle = open_t.clamp(0.0, 1.0) * FRAC_PI_2;
+    let ca = angle.cos();
+    let sa = angle.sin();
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        pos2(center.x + dx * ca - dy * sa, center.y + dx * sa + dy * ca)
+    };
+    let pts = vec![
+        rot(-r * 0.28, -r * 0.54),
+        rot(r * 0.34, 0.0),
+        rot(-r * 0.28, r * 0.54),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(sw, color)));
+}
+
+/// 绘制七曜自适应 SDF 光学玻璃面板（统一贯通 `soul_gfx::paint_sdf_surface`）
 pub fn paint_glass_panel(
     painter: &Painter,
     rect: Rect,
@@ -667,12 +1587,34 @@ pub fn paint_glass_panel(
     accent: Color32,
     top_shimmer: bool,
 ) {
-    for shape in build_glass_panel_shapes(rect, radius, fill, accent, top_shimmer) {
-        painter.add(shape);
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
     }
+    let tp = active_palette();
+    let eff_fill = resolve_themed_fill(fill);
+    let radius_override = if radius <= 0.5 || (radius - 14.0).abs() < 0.6 {
+        None
+    } else {
+        Some(radius)
+    };
+    let hover_pos = painter
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .filter(|&m| rect.expand(56.0).contains(m));
+    let acc = if top_shimmer { Some(accent) } else { None };
+    let style = SdfSurfaceStyle::from_theme(
+        &tp,
+        radius_override,
+        Some(eff_fill),
+        acc,
+        None,
+        top_shimmer,
+        hover_pos,
+    );
+    soul_gfx::paint_sdf_surface(painter, rect, &style);
 }
 
-/// 将多层双色微渐变暗玻璃面板写入预留占位槽（内容自动覆盖其上，尺寸严格自适应）。
+/// 将七曜自适应 SDF 光学玻璃面板写入预留占位槽（内容自动覆盖其上，尺寸严格自适应）。
 pub fn paint_glass_panel_into_slot(
     painter: &Painter,
     slot: egui::layers::ShapeIdx,
@@ -704,14 +1646,11 @@ pub fn paint_pill_tray_into_slot(
     painter.set(slot, Shape::Vec(build_pill_tray_shapes(rect, radius, accent)));
 }
 
-/// 四界主题智能底色映射：当外部面板仍传入经典 `palette::BG_*` 常量时，
-/// 自动平滑折射为当前主题对应的底色（支持深海鲸歌、星穹月光与浅色月白青釉），确保全站浑然一体。
+/// 七曜主题智能底色映射：当外部面板仍传入经典 `palette::BG_*` 常量时，
+/// 自动平滑折射为当前主题 `ThemePalette` 对应的底色，确保七曜全站浑然一体。
 #[inline]
 fn resolve_themed_fill(fill: Color32) -> Color32 {
     let theme = active_theme();
-    if theme == ThemeId::YanqingObsidian {
-        return fill;
-    }
     let tp = active_palette();
     if fill == palette::BG_GLASS {
         tp.bg_glass
@@ -743,7 +1682,7 @@ fn resolve_themed_fill(fill: Color32) -> Color32 {
     }
 }
 
-/// 全站统一氛围底光（实时响应四界主题：墨曜蝶影 / 深海鲸歌 / 星穹月光 / 月白青釉）。
+/// 全站统一氛围底光（实时响应七曜旗舰主题）。
 pub fn paint_ambient_panel_backdrop(
     painter: &Painter,
     rect: Rect,
@@ -760,73 +1699,178 @@ pub fn paint_ambient_panel_backdrop(
     let min_dim = rect.width().min(rect.height());
     let max_dim = rect.width().max(rect.height());
 
-    // 1. 四角极低透明缓慢呼吸径向极光/月晕/青釉水波辉光
-    let breath_a = 0.5 + 0.5 * (elapsed * 0.46).sin();
-    let breath_b = 0.5 + 0.5 * (elapsed * 0.38 + 2.1).sin();
-    let breath_c = 0.5 + 0.5 * (elapsed * 0.34 + 4.3).sin();
+    // 1. 四角极低透明缓慢呼吸径向极光/月晕/青釉水波/暖暮余晖（严格响应 MotionMode）
+    let breath_a = ui_motion::motion_pulse(elapsed as f64, 0.46);
+    let breath_b = ui_motion::motion_pulse(elapsed as f64 + 5.5, 0.38);
+    let breath_c = ui_motion::motion_pulse(elapsed as f64 + 12.6, 0.34);
 
     let primary_glow = match theme {
-        ThemeId::YanqingObsidian => accent,
-        ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.40, 255),
+        ThemeId::AbyssalBiolume => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
+        ThemeId::ObsidianPrism => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
+        }
+        ThemeId::SpatialAstralStudy => palette::mix_color(tp.accent_primary, accent, 0.45, 255),
+        ThemeId::NeoCeladonEditorial => {
+            palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.40, 255)
+        }
+        ThemeId::SunlitConservatory => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.35, 255)
+        }
+        ThemeId::AstrolabeLattice => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
+        }
+        ThemeId::GoldenDuskStudy => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.42, 255)
+        }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.36, 255)
+        }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_primary, tp.decor_seal, 0.24, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.38, 255)
+        }
     };
     let tl_alpha = if is_light {
-        (16.0 + 8.0 * breath_a).round() as u8
+        (14.0 + 6.0 * breath_a).round() as u8
+    } else if tp.use_chamfer {
+        (7.0 + 4.0 * breath_a).round() as u8
     } else {
-        (11.0 + 7.0 * breath_a).round() as u8
+        (10.0 + 6.0 * breath_a).round() as u8
     };
     paint_radial_glow(
         painter,
-        pos2(rect.left() + rect.width() * 0.08, rect.top() + rect.height() * 0.06),
+        pos2(
+            rect.left() + rect.width() * 0.08,
+            rect.top() + rect.height() * 0.06,
+        ),
         (max_dim * 0.48).clamp(180.0, 520.0),
         primary_glow,
         tl_alpha,
     );
 
     let sec_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(accent, palette::VIOLET, 0.45, 255),
-        ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.40, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_highlight, palette::VIOLET, 0.42, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255),
+        ThemeId::AbyssalBiolume => {
+            palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.40, 255)
+        }
+        ThemeId::ObsidianPrism => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.42, 255)
+        }
+        ThemeId::SpatialAstralStudy => palette::mix_color(accent, tp.accent_secondary, 0.45, 255),
+        ThemeId::NeoCeladonEditorial => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.45, 255)
+        }
+        ThemeId::SunlitConservatory => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.42, 255)
+        }
+        ThemeId::AstrolabeLattice => {
+            palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
+        }
+        ThemeId::GoldenDuskStudy => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.40, 255)
+        }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.44, 255)
+        }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_secondary, tp.accent_highlight, 0.40, 255)
+        }
     };
     let br_alpha = if is_light {
-        (13.0 + 6.0 * breath_b).round() as u8
+        (12.0 + 5.0 * breath_b).round() as u8
+    } else if tp.use_chamfer {
+        (6.0 + 3.5 * breath_b).round() as u8
     } else {
-        (9.0 + 5.5 * breath_b).round() as u8
+        (8.0 + 5.0 * breath_b).round() as u8
     };
     paint_radial_glow(
         painter,
-        pos2(rect.right() - rect.width() * 0.08, rect.bottom() - rect.height() * 0.06),
+        pos2(
+            rect.right() - rect.width() * 0.08,
+            rect.bottom() - rect.height() * 0.06,
+        ),
         (max_dim * 0.44).clamp(160.0, 480.0),
         sec_col,
         br_alpha,
     );
 
     let tr_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(palette::ICE_BLUE, accent, 0.35, 255),
-        ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255),
+        ThemeId::AbyssalBiolume => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.35, 255)
+        }
+        ThemeId::ObsidianPrism => palette::mix_color(tp.accent_secondary, tp.accent_warm, 0.25, 255),
+        ThemeId::SpatialAstralStudy => palette::mix_color(tp.accent_primary, accent, 0.35, 255),
+        ThemeId::NeoCeladonEditorial => {
+            palette::mix_color(tp.accent_highlight, tp.accent_secondary, 0.35, 255)
+        }
+        ThemeId::SunlitConservatory => {
+            palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.35, 255)
+        }
+        ThemeId::AstrolabeLattice => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.30, 255)
+        }
+        ThemeId::GoldenDuskStudy => {
+            palette::mix_color(tp.accent_highlight, tp.accent_warm, 0.36, 255)
+        }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.accent_highlight, tp.accent_primary, 0.38, 255)
+        }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_highlight, tp.decor_seal, 0.22, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.24, 255)
+        }
     };
     let tr_alpha = if is_light {
-        (10.0 + 4.5 * breath_c).round() as u8
+        (9.0 + 4.0 * breath_c).round() as u8
     } else {
         (6.0 + 3.5 * breath_c).round() as u8
     };
     paint_radial_glow(
         painter,
-        pos2(rect.right() - rect.width() * 0.14, rect.top() + rect.height() * 0.10),
+        pos2(
+            rect.right() - rect.width() * 0.14,
+            rect.top() + rect.height() * 0.10,
+        ),
         (min_dim * 0.42).clamp(120.0, 340.0),
         tr_col,
         tr_alpha,
     );
 
     let bl_col = match theme {
-        ThemeId::YanqingObsidian => palette::mix_color(palette::DEEP_OCEAN, accent, 0.30, 255),
-        ThemeId::DeepSeekWhale => palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.28, 255),
-        ThemeId::MoonlightGlass => palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255),
-        ThemeId::CeladonLight => palette::mix_color(tp.accent_primary, tp.accent_warm, 0.18, 255),
+        ThemeId::AbyssalBiolume => {
+            palette::mix_color(tp.accent_primary, tp.accent_highlight, 0.28, 255)
+        }
+        ThemeId::ObsidianPrism => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
+        }
+        ThemeId::SpatialAstralStudy => palette::mix_color(tp.semantic_info, accent, 0.30, 255),
+        ThemeId::NeoCeladonEditorial => {
+            palette::mix_color(tp.accent_primary, tp.accent_warm, 0.18, 255)
+        }
+        ThemeId::SunlitConservatory => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.28, 255)
+        }
+        ThemeId::AstrolabeLattice => {
+            palette::mix_color(tp.accent_secondary, tp.accent_primary, 0.32, 255)
+        }
+        ThemeId::GoldenDuskStudy => {
+            palette::mix_color(tp.accent_warm, tp.accent_secondary, 0.30, 255)
+        }
+        ThemeId::GeminiStarcat => {
+            palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.36, 255)
+        }
+        ThemeId::P3rReload => {
+            palette::mix_color(tp.accent_primary, tp.accent_secondary, 0.35, 255)
+        }
+        ThemeId::HorizonPorcelain | ThemeId::HorizonVoid => {
+            palette::mix_color(tp.semantic_info, tp.accent_secondary, 0.32, 255)
+        }
     };
     let bl_alpha = if is_light {
         (9.0 + 4.0 * (1.0 - breath_a)).round() as u8
@@ -835,7 +1879,10 @@ pub fn paint_ambient_panel_backdrop(
     };
     paint_radial_glow(
         painter,
-        pos2(rect.left() + rect.width() * 0.14, rect.bottom() - rect.height() * 0.10),
+        pos2(
+            rect.left() + rect.width() * 0.14,
+            rect.bottom() - rect.height() * 0.10,
+        ),
         (min_dim * 0.38).clamp(110.0, 320.0),
         bl_col,
         bl_alpha,
@@ -843,6 +1890,15 @@ pub fn paint_ambient_panel_backdrop(
 
     // 2. 极细天球星盘 / 深海鎏金潮汐背景弧线
     let clipped = painter.with_clip_rect(rect);
+    if theme == ThemeId::AstrolabeLattice {
+        soul_gfx::stage_widgets::paint_astrolabe_brass_arcs(
+            &clipped,
+            rect,
+            tp.accent_primary,
+            tp.accent_secondary,
+            elapsed,
+        );
+    }
     let arc_center_tr = pos2(rect.right() + min_dim * 0.16, rect.top() - min_dim * 0.12);
     let arc_r1 = (min_dim * 0.68).clamp(180.0, 620.0);
     let arc_r2 = arc_r1 * 0.74;
@@ -933,6 +1989,7 @@ pub fn paint_fading_hairline(
 }
 
 /// 绘制上下两端渐隐至透明的竖向极光能量细丝（用于助手气泡与抽屉左沿高光）。
+#[allow(dead_code)]
 pub fn paint_vertical_fading_hairline(
     painter: &Painter,
     x: f32,
@@ -961,7 +2018,7 @@ pub fn paint_vertical_fading_hairline(
     painter.add(Shape::mesh(mesh));
 }
 
-fn build_fading_hairline_shape(
+pub(crate) fn build_fading_hairline_shape(
     x0: f32,
     x1: f32,
     y: f32,
@@ -1064,50 +2121,112 @@ fn build_pill_tray_shapes(rect: Rect, radius: f32, accent: Color32) -> Vec<Shape
     }
     let tp = active_palette();
     let mut shapes = Vec::with_capacity(6);
-    let r_u8 = radius.clamp(0.0, 40.0).round() as u8;
-    let cr = CornerRadius::same(r_u8);
 
-    // 1. 极微外部暗底托衬
-    shapes.push(Shape::rect_filled(
-        rect.expand(0.7),
-        CornerRadius::same(r_u8.saturating_add(1)),
-        palette::with_alpha(tp.bg_deep, 0x56),
-    ));
+    match tp.id {
+        // 01 玄曜棱镜 / 12 P3R Reload：非对称 45° 斜切战术暗轨，零圆胶囊
+        ThemeId::ObsidianPrism | ThemeId::P3rReload => {
+            let cut = (rect.height() * 0.24).clamp(4.0, 8.0);
+            let mut st = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_tray),
+                Some(accent),
+                None,
+                false,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [2.0, cut, 2.0, cut],
+            };
+            st.border_width = 0.9;
+            st.border_color = palette::mix_color(tp.hairline, accent, 0.22, 168);
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        }
+        // 03 天青宋韵 & 08 白昼温室：极清雅宣纸/手账页签基条 + 0.7px 乌丝栏底线（去胖药丸深槽）
+        ThemeId::NeoCeladonEditorial | ThemeId::SunlitConservatory => {
+            let max_r = if tp.id == ThemeId::NeoCeladonEditorial {
+                4.0_f32
+            } else {
+                6.0_f32
+            };
+            let cr = CornerRadius::same(radius.clamp(0.0, max_r).round() as u8);
+            shapes.push(Shape::rect_filled(
+                rect,
+                cr,
+                palette::with_alpha(tp.surface_2, 148),
+            ));
+            shapes.push(Shape::line_segment(
+                [
+                    pos2(rect.left() + 2.0, rect.bottom() - 0.5),
+                    pos2(rect.right() - 2.0, rect.bottom() - 0.5),
+                ],
+                Stroke::new(0.7_f32, palette::with_alpha(tp.hairline, 195)),
+            ));
+        }
+        // 09 星象仪轨：6px 对称菱形切角深靛轨 + 0.8px 香槟细框
+        ThemeId::AstrolabeLattice => {
+            let cut = (rect.height() * 0.24).clamp(4.0, 6.0);
+            let mut st = SdfSurfaceStyle::from_theme(
+                &tp,
+                None,
+                Some(tp.bg_tray),
+                Some(accent),
+                None,
+                false,
+                None,
+            );
+            st.shape = soul_gfx::ClipShape::Chamfer45 {
+                corners: [cut, cut, cut, cut],
+            };
+            st.border_width = 0.8;
+            st.border_color = palette::with_alpha(tp.accent_primary, 132);
+            st.double_border_inset = 0.0;
+            st.shadow_blur = 0.0;
+            st.shadow_color = Color32::TRANSPARENT;
+            st.refraction_strength = 0.0;
+            st.blur_layer = soul_gfx::BlurSourceLayer::None;
+            shapes.extend(soul_gfx::build_sdf_surface_shapes(rect, &st));
+        }
+        // 02 星穹液璃 / 04 深海鲸歌 / 10 暖暮书斋 / 11 星语猫娘 / 13-14 HORIZON：通透圆角玻璃托盘
+        ThemeId::SpatialAstralStudy
+        | ThemeId::AbyssalBiolume
+        | ThemeId::GoldenDuskStudy
+        | ThemeId::GeminiStarcat
+        | ThemeId::HorizonPorcelain
+        | ThemeId::HorizonVoid => {
+            let eff_r = radius.clamp(0.0, rect.height() * 0.5);
+            let r_u8 = eff_r.round() as u8;
+            let cr = CornerRadius::same(r_u8);
+            let [_, _, _, alpha] = tp.bg_tray.to_srgba_unmultiplied();
+            let top_col = palette::shift_rgb(tp.bg_tray, -2, -2, -1, alpha);
+            let bot_col = palette::shift_rgb(tp.bg_tray, 3, 4, 7, alpha);
+            shapes.push(build_rounded_vertical_gradient_shape(
+                rect, eff_r, top_col, bot_col,
+            ));
 
-    // 2. 内凹竖向微渐变（实时响应双世界托盘色板）
-    let [_, _, _, alpha] = tp.bg_tray.to_srgba_unmultiplied();
-    let top_col = palette::shift_rgb(tp.bg_tray, -3, -3, -2, alpha);
-    let bot_col = palette::shift_rgb(tp.bg_tray, 3, 5, 8, alpha);
-    shapes.push(build_rounded_vertical_gradient_shape(
-        rect, radius, top_col, bot_col,
-    ));
+            let border = palette::mix_color(tp.border_glass, accent, 0.22, 142);
+            shapes.push(Shape::rect_stroke(
+                rect,
+                cr,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            ));
 
-    // 3. 1px 凹槽玻璃边界
-    let border = palette::mix_color(tp.border_glass, accent, 0.24, 152);
-    shapes.push(Shape::rect_stroke(
-        rect,
-        cr,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    ));
-
-    // 4. 顶部内影 + 底部极细星辉/海沫受光丝
-    if rect.width() > 28.0 && rect.height() > 10.0 {
-        let inset = (radius * 0.72).min(rect.width() * 0.2);
-        shapes.push(build_fading_hairline_shape(
-            rect.left() + inset,
-            rect.right() - inset,
-            rect.top() + 1.2,
-            1.0,
-            palette::with_alpha(tp.bg_deep, 0x7E),
-        ));
-        shapes.push(build_fading_hairline_shape(
-            rect.left() + inset,
-            rect.right() - inset,
-            rect.bottom() - 0.8,
-            1.0,
-            palette::mix_color(tp.text_primary, accent, 0.30, 56),
-        ));
+            if rect.width() > 28.0 && rect.height() > 10.0 {
+                let inset = (eff_r * 0.72).min(rect.width() * 0.2);
+                shapes.push(build_fading_hairline_shape(
+                    rect.left() + inset,
+                    rect.right() - inset,
+                    rect.bottom() - 0.8,
+                    1.0,
+                    palette::mix_color(tp.specular_rim, accent, 0.28, 46),
+                ));
+            }
+        }
     }
 
     shapes
@@ -1125,116 +2244,25 @@ fn build_glass_panel_shapes(
     }
     let tp = active_palette();
     let eff_fill = resolve_themed_fill(fill);
-    let mut shapes = Vec::with_capacity(9);
-    let r_u8 = radius.clamp(0.0, 48.0).round() as u8;
-    let cr = CornerRadius::same(r_u8);
-
-    let is_light = active_theme().is_light();
-    let shadow_base = if is_light {
-        Color32::from_rgb(0x16, 0x35, 0x33)
+    let radius_override = if radius <= 0.5 || (radius - 14.0).abs() < 0.6 {
+        None
     } else {
-        tp.bg_deep
+        Some(radius)
     };
-
-    // 1. 外围双层柔和阴影（浅色青釉主题轻盈通透，深色主题深邃立体）
-    let far_shadow = rect.expand2(vec2(3.8, 4.2)).translate(vec2(0.0, 5.2));
-    shapes.push(Shape::rect_filled(
-        far_shadow,
-        CornerRadius::same(r_u8.saturating_add(4)),
-        palette::with_alpha(shadow_base, if is_light { 0x10 } else { 0x38 }),
-    ));
-    let near_shadow = rect.expand2(vec2(1.4, 1.8)).translate(vec2(0.0, 2.4));
-    shapes.push(Shape::rect_filled(
-        near_shadow,
-        CornerRadius::same(r_u8.saturating_add(2)),
-        palette::with_alpha(shadow_base, if is_light { 0x18 } else { 0x5E }),
-    ));
-
-    // 2. 双色竖向微渐变玻璃体
-    let [_, _, _, fill_a] = eff_fill.to_srgba_unmultiplied();
-    let top_base = if is_light {
-        palette::shift_rgb(eff_fill, 3, 3, 2, fill_a)
-    } else {
-        palette::shift_rgb(eff_fill, 4, 5, 8, fill_a)
-    };
-    let top_col = palette::mix_color(top_base, accent, if is_light { 0.03 } else { 0.055 }, fill_a);
-    let bot_col = if is_light {
-        palette::shift_rgb(eff_fill, -4, -3, -3, fill_a)
-    } else {
-        palette::shift_rgb(eff_fill, -2, -2, -1, fill_a)
-    };
-    shapes.push(build_rounded_vertical_gradient_shape(
-        rect, radius, top_col, bot_col,
-    ));
-
-    // 3. 顶部极光/月光/青瓷高光细丝 (Specular Rim)
-    let spec_base = if is_light {
-        Color32::from_rgb(0xFF, 0xFF, 0xFF)
-    } else {
-        tp.text_primary
-    };
-    if rect.width() > 24.0 && rect.height() > 14.0 {
-        let inset = (radius * 0.65).min(rect.width() * 0.22);
-        let x0 = rect.left() + inset;
-        let xm = rect.center().x;
-        let x1 = rect.right() - inset;
-        let y_top = rect.top() + 1.1;
-
-        if top_shimmer {
-            let band_h = (rect.height() * 0.24).clamp(7.0, 26.0);
-            let y_bot = (y_top + band_h).min(rect.bottom() - 2.0);
-
-            let mut band = Mesh::default();
-            let c_edge = Color32::TRANSPARENT;
-            let c_mid = palette::with_alpha(accent, if is_light { 18 } else { 26 });
-            band.vertices.push(Vertex { pos: pos2(x0, y_top), uv: WHITE_UV, color: c_edge });
-            band.vertices.push(Vertex { pos: pos2(xm, y_top), uv: WHITE_UV, color: c_mid });
-            band.vertices.push(Vertex { pos: pos2(x1, y_top), uv: WHITE_UV, color: c_edge });
-            band.vertices.push(Vertex { pos: pos2(x0, y_bot), uv: WHITE_UV, color: c_edge });
-            band.vertices.push(Vertex { pos: pos2(xm, y_bot), uv: WHITE_UV, color: c_edge });
-            band.vertices.push(Vertex { pos: pos2(x1, y_bot), uv: WHITE_UV, color: c_edge });
-            band.add_triangle(0, 1, 4);
-            band.add_triangle(0, 4, 3);
-            band.add_triangle(1, 2, 5);
-            band.add_triangle(1, 5, 4);
-            shapes.push(Shape::mesh(band));
-
-            let rim_col = palette::mix_color(spec_base, accent, if is_light { 0.22 } else { 0.34 }, if is_light { 165 } else { 118 });
-            shapes.push(build_fading_hairline_shape(x0, x1, y_top, 1.15, rim_col));
-        } else {
-            let subtle_rim = palette::mix_color(spec_base, accent, 0.20, if is_light { 110 } else { 44 });
-            shapes.push(build_fading_hairline_shape(x0, x1, y_top, 1.0, subtle_rim));
-        }
-    }
-
-    // 4. 外层 1px 玻璃描边（自动对齐四界主题色板与 border_glow 极光辉光）
-    let base_border = if top_shimmer {
-        palette::mix_color(tp.border_glass, tp.border_glow, 0.35, if is_light { 195 } else { 165 })
-    } else {
-        tp.border_glass
-    };
-    let border_col = palette::mix_color(base_border, accent, if is_light { 0.22 } else { 0.32 }, if is_light { 188 } else { 152 });
-    shapes.push(Shape::rect_stroke(
-        rect,
-        cr,
-        Stroke::new(1.0_f32, border_col),
-        StrokeKind::Inside,
-    ));
-
-    // 5. 极细内高光描边（0.75px 内折射环，通透立体）
-    if rect.width() > 8.0 && rect.height() > 8.0 {
-        shapes.push(Shape::rect_stroke(
-            rect.shrink(1.0),
-            CornerRadius::same(r_u8.saturating_sub(1)),
-            Stroke::new(0.75_f32, palette::with_alpha(spec_base, if is_light { 0x48 } else { 0x18 })),
-            StrokeKind::Inside,
-        ));
-    }
-
-    shapes
+    let acc = if top_shimmer { Some(accent) } else { None };
+    let style = SdfSurfaceStyle::from_theme(
+        &tp,
+        radius_override,
+        Some(eff_fill),
+        acc,
+        None,
+        top_shimmer,
+        None,
+    );
+    soul_gfx::build_sdf_surface_shapes(rect, &style)
 }
 
-/// 暗玻璃容器卡片（实时响应双世界色板，底层自动绘制双层阴影、双色微渐变玻璃与顶部极光溢光）
+/// 暗玻璃容器卡片（底层统一走 `soul_gfx::paint_sdf_surface_into_slot`，实时同步七曜专属几何与材质）
 #[allow(dead_code)]
 pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
     let tp = active_palette();
@@ -1243,15 +2271,18 @@ pub fn glass_card(ui: &mut Ui, accent: Option<Color32>, add_contents: impl FnOnc
         .inner_margin(Margin::same(14))
         .show(ui, add_contents);
     let rect = inner.response.rect;
-    let accent_col = accent.unwrap_or(tp.accent_secondary);
     let fill = accent
         .map(|c| palette::mix_color(tp.bg_card, c, 0.05, 226))
         .unwrap_or(tp.bg_glass);
-    let shapes = build_glass_panel_shapes(rect, 14.0, fill, accent_col, accent.is_some());
-    ui.painter().set(bg_slot, Shape::Vec(shapes));
+    let hover_pos = ui
+        .ctx()
+        .input(|i| i.pointer.hover_pos())
+        .filter(|&m| rect.expand(56.0).contains(m));
+    let style = SdfSurfaceStyle::from_theme(&tp, None, Some(fill), accent, None, false, hover_pos);
+    soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
 }
 
-/// 旗舰级顶栏圆角胶囊导航按钮（实时响应双世界色板 + 140-180ms 丝滑阻尼动效 + 底部 2px 双层流光条）
+/// 旗舰级顶栏导航按钮（随 `font_scale` 自适应撑开，全面接入八曜主题变形系统）
 pub fn nav_pill_button(
     ui: &mut Ui,
     icon: IconKind,
@@ -1261,176 +2292,57 @@ pub fn nav_pill_button(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(12.5);
+    let s = font_scale();
+    let fsize = scaled_px(12.0);
+    let font = if active {
+        FontId::new(fsize, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(fsize)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = 14.5_f32;
-    let pad_l = 11.0_f32;
-    let gap = 6.5_f32;
-    let pad_r = 12.0_f32;
+    let icon_sz = (13.5 * s).clamp(11.5, 17.0);
+    let pad_l = 9.5_f32;
+    let gap = 5.5_f32;
+    let pad_r = 10.5_f32;
     let w = (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil();
-    let h = 32.0_f32;
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("nav_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("nav_act"), active, 0.18);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("nav_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("nav_act"), active, 0.18);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(10);
-
-        if act > 0.03 {
-            p.rect_filled(
-                rect.expand(1.4),
-                CornerRadius::same(11),
-                palette::with_alpha(accent, (24.0 * act) as u8),
-            );
-        }
-
-        let vis = act.max(hov);
-        if vis > 0.01 {
-            let mix_tint = 0.17 * act + 0.05 * hov * (1.0 - act);
-            let alpha = ((165.0 * hov).max(226.0 * act)).min(238.0) as u8;
-            let base = palette::mix_color(tp.bg_elevated, accent, mix_tint, alpha);
-            let top_c = palette::shift_rgb(base, 5, 6, 9, alpha);
-            let bot_c = palette::shift_rgb(base, -2, -2, -1, alpha);
-            p.add(build_rounded_vertical_gradient_shape(rect, 10.0, top_c, bot_c));
-
-            let stroke_col = if act > 0.04 {
-                let hov_boost = 28.0 * hov;
-                palette::with_alpha(accent, (68.0 + 104.0 * act + hov_boost).min(220.0) as u8)
-            } else {
-                palette::mix_color(tp.border_glass, tp.text_primary, 0.35 * hov, (112.0 * hov) as u8)
-            };
-            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
-
-            if rect.width() > 22.0 {
-                let rim_a = ((34.0 * hov).max(76.0 * act)) as u8;
-                let rim_c = palette::mix_color(tp.text_primary, accent, 0.42 * act, rim_a);
-                p.add(build_fading_hairline_shape(
-                    rect.left() + 8.0,
-                    rect.right() - 8.0,
-                    rect.top() + 1.0,
-                    1.0,
-                    rim_c,
-                ));
-            }
-        }
-
-        if act > 0.02 {
-            let bar_w = (rect.width() * 0.46 * act).max(12.0 * act);
-            let bar_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 2.0),
-                vec2(bar_w, 2.2),
-            );
-            p.rect_filled(
-                bar_rect.expand2(vec2(4.0, 1.8)),
-                CornerRadius::same(4),
-                palette::with_alpha(accent, (62.0 * act) as u8),
-            );
-            p.rect_filled(
-                bar_rect,
-                CornerRadius::same(2),
-                palette::with_alpha(accent, (240.0 * act) as u8),
-            );
-            let core_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 2.0),
-                vec2((bar_w * 0.42).max(4.0 * act), 1.1),
-            );
-            p.rect_filled(
-                core_rect,
-                CornerRadius::same(1),
-                palette::with_alpha(tp.text_primary, (165.0 * act) as u8),
-            );
-        }
-
-        let icon_mix = (act + 0.58 * hov * (1.0 - act)).clamp(0.0, 1.0);
-        let icon_col = palette::mix_color(tp.text_secondary, accent, icon_mix, 255);
-        let text_col = if act > 0.5 {
-            tp.text_primary
-        } else {
-            palette::mix_color(tp.text_secondary, tp.text_primary, (hov * 0.85 + act).clamp(0.0, 1.0), 255)
-        };
-
-        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y);
-        paint_icon(p, icon_center, icon_sz, icon, icon_col, elapsed);
-
-        let text_pos = pos2(
-            rect.left() + pad_l + icon_sz + gap,
-            rect.center().y - galley.size().y * 0.5,
+        paint_themed_control_surface(
+            p,
+            rect,
+            &tp,
+            ControlRole::NavItem,
+            accent,
+            active,
+            response.hovered(),
+            None,
         );
-        p.galley(text_pos, galley, text_col);
-    }
-
-    response
-}
-
-/// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，支持紧凑模式避免 1024px 9 标签裁剪）。
-pub fn nav_pill_button_in_tray(
-    ui: &mut Ui,
-    icon: IconKind,
-    label: &str,
-    active: bool,
-    accent: Color32,
-    compact: bool,
-    elapsed: f32,
-) -> Response {
-    let tp = active_palette();
-    let font_sz = if compact { 11.5 } else { 12.5 };
-    let font = FontId::proportional(font_sz);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = if compact { 13.0_f32 } else { 14.5_f32 };
-    let pad_l = if compact { 7.5_f32 } else { 10.5_f32 };
-    let gap = if compact { 4.5_f32 } else { 6.0_f32 };
-    let pad_r = if compact { 8.0_f32 } else { 11.0_f32 };
-    let w = (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil();
-    let h = 32.0_f32;
-
-    let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("tnav_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("tnav_act"), active, 0.16);
-
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let cr = CornerRadius::same(10);
-
-        // 非激活态悬停时绘制轻柔悬浮底膜，激活态由外层流体弹簧胶囊统一承托
-        if hov > 0.02 && act < 0.85 {
-            let h_vis = hov * (1.0 - act);
-            let fill = palette::mix_color(tp.bg_elevated, accent, 0.07 * h_vis, (150.0 * h_vis) as u8);
-            let stroke_col = palette::mix_color(
-                tp.border_glass,
-                accent,
-                0.35 * h_vis,
-                (110.0 * h_vis) as u8,
-            );
-            p.rect_filled(rect, cr, fill);
-            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
-        }
 
         let icon_mix = (act + 0.58 * hov * (1.0 - act)).clamp(0.0, 1.0);
         let icon_col = palette::mix_color(tp.text_secondary, accent, icon_mix, 255);
-        let text_col = if act > 0.5 {
-            tp.text_primary
+        let text_col = if active {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
         } else {
             palette::mix_color(
                 tp.text_secondary,
@@ -1453,7 +2365,94 @@ pub fn nav_pill_button_in_tray(
     response
 }
 
-/// 将流体弹簧滑动激活胶囊写入预留槽位（含外晕、竖向微渐变玻璃体、1px 描边与底部发光流光条）。
+/// 顶栏弹簧滑动胶囊专用导航按钮（激活底板由外层流体弹簧指示器统一绘制，悬停走八曜主题变形系统）。
+pub fn nav_pill_button_in_tray(
+    ui: &mut Ui,
+    icon: IconKind,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    compact: bool,
+    elapsed: f32,
+) -> Response {
+    let tp = active_palette();
+    let s = font_scale();
+    let font_sz = scaled_px(if compact { 11.2 } else { 12.0 });
+    let font = if active {
+        FontId::new(font_sz, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(font_sz)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+    let icon_sz = (if compact { 12.5_f32 } else { 13.5_f32 } * s).clamp(11.0, 17.0);
+    let pad_l = if compact { 7.0_f32 } else { 9.5_f32 };
+    let gap = if compact { 4.2_f32 } else { 5.5_f32 };
+    let pad_r = if compact { 7.5_f32 } else { 10.0_f32 };
+    let w = (pad_l + icon_sz + gap + galley.size().x + pad_r).ceil();
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
+
+    let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("tnav_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("tnav_act"), active, 0.16);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        // 非激活态悬停时按七曜主题变形系统绘制悬停指示，激活态由外层弹簧槽统一承托
+        if !active && response.hovered() {
+            paint_themed_control_surface(
+                p,
+                rect,
+                &tp,
+                ControlRole::NavItem,
+                accent,
+                false,
+                true,
+                None,
+            );
+        }
+
+        let icon_mix = (act + 0.58 * hov * (1.0 - act)).clamp(0.0, 1.0);
+        let icon_col = palette::mix_color(tp.text_secondary, accent, icon_mix, 255);
+        let text_col = if active {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(
+                tp.text_secondary,
+                tp.text_primary,
+                (hov * 0.85 + act).clamp(0.0, 1.0),
+                255,
+            )
+        };
+
+        let icon_center = pos2(rect.left() + pad_l + icon_sz * 0.5, rect.center().y);
+        paint_icon(p, icon_center, icon_sz, icon, icon_col, elapsed);
+
+        let text_pos = pos2(
+            rect.left() + pad_l + icon_sz + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        p.galley(text_pos, galley, text_col);
+    }
+
+    response
+}
+
+/// 将流体弹簧滑动激活指示器写入预留槽位（全面按七曜主题变形系统切换：玄曜光条 / 宣纸底线 / 星象菱框 / 液璃胶囊）。
 pub fn paint_spring_nav_capsule_into_slot(
     painter: &Painter,
     slot: egui::layers::ShapeIdx,
@@ -1465,86 +2464,19 @@ pub fn paint_spring_nav_capsule_into_slot(
         return;
     }
     let tp = active_palette();
-    let is_light = active_theme().is_light();
-    let cr = CornerRadius::same(10);
-    let mut shapes = Vec::with_capacity(8);
-
-    // 1. 柔和外晕
-    shapes.push(Shape::rect_filled(
-        rect.expand(1.8),
-        CornerRadius::same(11),
-        palette::with_alpha(accent, if is_light { 22 } else { 30 }),
-    ));
-
-    // 2. 水晶竖向微渐变体
-    let base = if is_light {
-        palette::mix_color(tp.bg_input, accent, 0.10, 244)
-    } else {
-        palette::mix_color(tp.bg_elevated, accent, 0.19, 234)
-    };
-    let [_, _, _, alpha] = base.to_srgba_unmultiplied();
-    let top_c = palette::shift_rgb(base, 5, 6, 8, alpha);
-    let bot_c = palette::shift_rgb(base, -2, -2, -1, alpha);
-    shapes.push(build_rounded_vertical_gradient_shape(rect, 10.0, top_c, bot_c));
-
-    // 3. 极光发光边框
-    shapes.push(Shape::rect_stroke(
+    let shapes = build_themed_control_surface_shapes(
         rect,
-        cr,
-        Stroke::new(1.05_f32, palette::with_alpha(accent, if is_light { 165 } else { 190 })),
-        StrokeKind::Inside,
-    ));
-
-    // 4. 顶部反光细丝
-    if rect.width() > 22.0 {
-        let rim_base = if is_light {
-            Color32::from_rgb(0xFF, 0xFF, 0xFF)
-        } else {
-            tp.text_primary
-        };
-        shapes.push(build_fading_hairline_shape(
-            rect.left() + 8.0,
-            rect.right() - 8.0,
-            rect.top() + 1.0,
-            1.0,
-            palette::mix_color(rim_base, accent, 0.36, if is_light { 140 } else { 88 }),
-        ));
-    }
-
-    // 5. 底部双层流光条
-    let bar_w = (rect.width() * 0.50).max(14.0);
-    let bar_rect = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 2.0), vec2(bar_w, 2.2));
-    shapes.push(Shape::rect_filled(
-        bar_rect.expand2(vec2(4.5, 1.8)),
-        CornerRadius::same(4),
-        palette::with_alpha(accent, if is_light { 44 } else { 68 }),
-    ));
-    shapes.push(Shape::rect_filled(
-        bar_rect,
-        CornerRadius::same(2),
-        palette::with_alpha(accent, 240),
-    ));
-    let core_rect = Rect::from_center_size(
-        pos2(rect.center().x, rect.bottom() - 2.0),
-        vec2((bar_w * 0.42).max(5.0), 1.1),
+        &tp,
+        ControlRole::NavItem,
+        accent,
+        true,
+        false,
+        None,
     );
-    shapes.push(Shape::rect_filled(
-        core_rect,
-        CornerRadius::same(1),
-        palette::with_alpha(
-            if is_light {
-                Color32::from_rgb(0xFF, 0xFF, 0xFF)
-            } else {
-                tp.text_primary
-            },
-            175,
-        ),
-    ));
-
     painter.set(slot, Shape::Vec(shapes));
 }
 
-/// 旗舰级暗玻璃操作胶囊按钮（实时响应双世界色板 + 140ms 丝滑阻尼悬停 + 双色渐变水晶底）
+/// 旗舰级操作按钮（全面按八曜主题变形系统切换轮廓骨相，自适应字号缩放，保持原签名 100% 兼容）
 pub fn action_pill_button(
     ui: &mut Ui,
     icon: Option<IconKind>,
@@ -1554,89 +2486,69 @@ pub fn action_pill_button(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(12.0);
+    let s = font_scale();
+    let fsize = scaled_px(12.5);
+    let font = if primary {
+        FontId::new(fsize, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(fsize)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let icon_sz = if icon.is_some() { 13.5_f32 } else { 0.0 };
+    let icon_sz = if icon.is_some() {
+        (13.5 * s).clamp(11.5, 17.0)
+    } else {
+        0.0
+    };
     let gap = if icon.is_some() && !label.is_empty() { 6.0_f32 } else { 0.0 };
     let pad_x = if label.is_empty() { 8.0_f32 } else { 11.5_f32 };
     let w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
-    let h = 28.0_f32;
+    let h = (galley.size().y + 12.0).max(28.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("act_hov"), response.hovered(), 0.14);
-    let prs = ui.ctx().animate_bool_with_time(
-        response.id.with("act_prs"),
-        response.is_pointer_button_down_on(),
-        0.08,
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("act_hov"),
+        response.hovered(),
+        0.14,
     );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(14);
-
-        let fill = if primary {
-            let tint = 0.17 + 0.10 * hov + 0.07 * prs;
-            palette::mix_color(tp.bg_elevated, accent, tint, 238)
+        let role = if primary {
+            if accent == tp.semantic_err || accent == tp.seal_red {
+                ControlRole::DangerCta
+            } else {
+                ControlRole::PrimaryCta
+            }
         } else {
-            let tint = 0.04 + 0.10 * hov + 0.06 * prs;
-            palette::mix_color(tp.bg_glass_strong, accent, tint, 228)
+            ControlRole::Standard
         };
-        let border = if primary {
-            palette::with_alpha(accent, (148.0 + 78.0 * hov + 20.0 * prs).min(248.0) as u8)
-        } else {
-            palette::mix_color(tp.border_glass, accent, 0.24 + 0.56 * hov, (150.0 + 60.0 * hov) as u8)
-        };
-
-        if hov > 0.02 || primary {
-            let outer_a = if primary {
-                (16.0 + 22.0 * hov) as u8
-            } else {
-                (18.0 * hov) as u8
-            };
-            let inner_a = if primary {
-                (26.0 + 28.0 * hov) as u8
-            } else {
-                (26.0 * hov) as u8
-            };
-            p.rect_filled(rect.expand(2.6), CornerRadius::same(16), palette::with_alpha(accent, outer_a));
-            p.rect_filled(rect.expand(1.2), CornerRadius::same(15), palette::with_alpha(accent, inner_a));
-        }
-
-        let [_, _, _, fa] = fill.to_srgba_unmultiplied();
-        let top_shift = if prs > 0.5 { 1 } else { 5 };
-        let top_c = palette::shift_rgb(fill, top_shift, top_shift + 1, top_shift + 3, fa);
-        let bot_c = palette::shift_rgb(fill, -2, -2, -1, fa);
-        p.add(build_rounded_vertical_gradient_shape(rect, 14.0, top_c, bot_c));
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
-
-        if rect.width() > 22.0 {
-            let rim_a = if primary {
-                (62.0 + 36.0 * hov) as u8
-            } else {
-                (30.0 + 36.0 * hov) as u8
-            };
-            p.add(build_fading_hairline_shape(
-                rect.left() + 9.0,
-                rect.right() - 9.0,
-                rect.top() + 1.0,
-                1.0,
-                palette::mix_color(tp.text_primary, accent, 0.25, rim_a),
-            ));
-        }
+        paint_themed_control_surface(
+            p,
+            rect,
+            &tp,
+            role,
+            accent,
+            primary,
+            response.hovered(),
+            None,
+        );
 
         let mut cursor_x = rect.left() + pad_x;
         if let Some(kind) = icon {
             let ic = pos2(cursor_x + icon_sz * 0.5, rect.center().y);
             let icon_col = if primary {
-                palette::mix_color(accent, tp.text_primary, 0.18 * hov, 255)
+                if tp.is_light {
+                    accent
+                } else {
+                    palette::mix_color(accent, tp.text_primary, 0.18 * hov, 255)
+                }
             } else {
                 palette::mix_color(tp.text_secondary, accent, 0.30 + 0.70 * hov, 255)
             };
@@ -1645,7 +2557,11 @@ pub fn action_pill_button(
         }
         if !label.is_empty() {
             let text_col = if primary {
-                tp.text_primary
+                if tp.is_light {
+                    accent
+                } else {
+                    tp.text_primary
+                }
             } else {
                 palette::mix_color(tp.text_secondary, tp.text_primary, 0.55 + 0.45 * hov, 255)
             };
@@ -1660,44 +2576,98 @@ pub fn action_pill_button(
     response
 }
 
-/// 呼吸发光状态胶囊（左侧脉冲光点 + 半透明暗玻璃状态标签，双世界自适应）
-pub fn status_beacon(ui: &mut Ui, label: &str, color: Color32, pulsing: bool, elapsed: f32) {
+fn render_status_beacon_inner(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    pulsing: bool,
+    elapsed: f32,
+    clickable: bool,
+) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.5);
+    let s = font_scale();
+    let font = FontId::proportional(scaled_px(11.0));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
     let w = (10.0 + 10.0 + 6.0 + galley.size().x + 11.0).ceil();
-    let h = 26.0_f32;
-    let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let h = (galley.size().y + 10.0).max(26.0 * s).ceil();
+    let sense = if clickable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(w, h), sense);
+    if clickable && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(13);
-        let fill = palette::mix_color(tp.bg_glass_strong, color, 0.11, 224);
-        let border = palette::with_alpha(color, 115);
-
-        p.rect_filled(rect, cr, fill);
-        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        let radius_hint = if tp.is_light {
+            Some(4.0)
+        } else if tp.use_chamfer {
+            None
+        } else {
+            Some(13.0)
+        };
+        paint_themed_control_surface(
+            p,
+            rect,
+            &tp,
+            ControlRole::Standard,
+            color,
+            pulsing,
+            clickable && response.hovered(),
+            radius_hint,
+        );
 
         let dot_c = pos2(rect.left() + 14.0, rect.center().y);
         if pulsing {
-            let phase = (elapsed * 2.6).sin() * 0.5 + 0.5;
-            let halo_r = 5.2 + phase * 3.4;
-            let halo_a = (86.0 * (1.0 - phase * 0.65)) as u8;
+            let phase = ui_motion::motion_pulse(elapsed as f64, 2.6);
+            let halo_r = 5.0 + phase * 2.8;
+            let halo_a = (76.0 * (1.0 - phase * 0.65)) as u8;
             p.circle_filled(dot_c, halo_r, palette::with_alpha(color, halo_a));
         } else {
-            p.circle_filled(dot_c, 5.2, palette::with_alpha(color, 44));
+            p.circle_filled(dot_c, 4.8, palette::with_alpha(color, 38));
         }
-        p.circle_filled(dot_c, 3.2, color);
-        p.circle_filled(dot_c + vec2(-0.8, -0.8), 1.1, tp.text_primary);
+        p.circle_filled(dot_c, 3.1, color);
+        let glint = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.text_primary
+        };
+        p.circle_filled(dot_c + vec2(-0.7, -0.7), 1.0, glint);
 
+        let text_col = if tp.is_light {
+            palette::mix_color(tp.text_primary, color, 0.30, 255)
+        } else {
+            palette::mix_color(tp.text_primary, color, 0.28, 255)
+        };
         p.galley(
             pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5),
             galley,
-            palette::mix_color(tp.text_primary, color, 0.35, 255),
+            text_col,
         );
     }
+
+    response
+}
+
+/// 呼吸发光状态胶囊（左侧脉冲光点 + 七曜主题自适应表面标签）
+pub fn status_beacon(ui: &mut Ui, label: &str, color: Color32, pulsing: bool, elapsed: f32) {
+    let _ = render_status_beacon_inner(ui, label, color, pulsing, elapsed, false);
+}
+
+/// 可点击呼吸发光状态胶囊按钮（供顶栏内核状态唤起 L2 双光轨诊断弹窗，七曜自动变形）
+pub fn status_beacon_button(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    pulsing: bool,
+    elapsed: f32,
+) -> Response {
+    render_status_beacon_inner(ui, label, color, pulsing, elapsed, true)
 }
 
 /// 平滑抗锯齿发光环形仪表（支持任意 0.0..=1.0 比例、中心主值与标题，双世界自适应）
@@ -1740,13 +2710,13 @@ pub fn paint_metric_ring(
         }
     }
 
-    let val_sz = (r * 0.40).clamp(11.0, 18.0);
-    let title_sz = (r * 0.25).clamp(9.0, 11.5);
+    let val_sz = (r * 0.40).clamp(type_scale::MICRO, 18.0);
+    let title_sz = (r * 0.25).clamp(type_scale::MICRO, type_scale::CAPTION);
     painter.text(
         center + vec2(0.0, -r * 0.14),
         Align2::CENTER_CENTER,
         value,
-        FontId::proportional(val_sz),
+        FontId::new(val_sz, bold_family_for(painter.ctx())),
         tp.text_primary,
     );
     painter.text(
@@ -1825,7 +2795,7 @@ pub fn paint_sparkline(painter: &Painter, rect: Rect, values: &[f32], color: Col
     }
 }
 
-/// 底部 Soul 六层一镜到底快捷胶囊（实时响应双世界色板）
+/// 底部 Soul 六层一镜到底快捷胶囊（随 `font_scale` 自适应，全面接入八曜主题变形系统）
 pub fn layer_dock_pill(
     ui: &mut Ui,
     label: &str,
@@ -1835,98 +2805,80 @@ pub fn layer_dock_pill(
     elapsed: f32,
 ) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(12.0);
+    let s = font_scale();
+    let fsize = scaled_px(11.5);
+    let font = if active {
+        FontId::new(fsize, bold_family_for(ui.ctx()))
+    } else {
+        FontId::proportional(fsize)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_primary);
-    let w = (10.0 + 7.0 + 6.0 + galley.size().x + 11.0).ceil();
-    let h = 28.0_f32;
+    let w = (9.0 + 6.5 + 5.5 + galley.size().x + 10.0).ceil();
+    let h = (galley.size().y + 7.0).max(21.0 * s).ceil();
 
     let (rect, response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("dock_hov"), response.hovered(), 0.14);
-    let act = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("dock_act"), active, 0.18);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("dock_hov"),
+        response.hovered(),
+        0.14,
+    );
+    let act = ui_motion::animate_bool(ui.ctx(), response.id.with("dock_act"), active, 0.18);
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let cr = CornerRadius::same(14);
-
-        let vis = act.max(hov);
-        if vis > 0.01 {
-            let tint = 0.22 * act + 0.06 * hov * (1.0 - act);
-            let alpha = ((175.0 * hov).max(232.0 * act)).min(242.0) as u8;
-            let fill = palette::mix_color(tp.bg_elevated, accent, tint, alpha);
-            let top_c = palette::shift_rgb(fill, 5, 6, 9, alpha);
-            let bot_c = palette::shift_rgb(fill, -2, -2, -1, alpha);
-
-            if act > 0.04 {
-                p.rect_filled(
-                    rect.expand(1.5),
-                    CornerRadius::same(15),
-                    palette::with_alpha(accent, (26.0 * act) as u8),
-                );
-            }
-            p.add(build_rounded_vertical_gradient_shape(rect, 14.0, top_c, bot_c));
-
-            let stroke_col = if act > 0.04 {
-                palette::with_alpha(accent, (105.0 + 115.0 * act + 20.0 * hov).min(240.0) as u8)
-            } else {
-                palette::mix_color(tp.border_glass, tp.text_primary, 0.45 * hov, (118.0 * hov) as u8)
-            };
-            p.rect_stroke(rect, cr, Stroke::new(1.0_f32, stroke_col), StrokeKind::Inside);
-
-            if rect.width() > 24.0 {
-                let rim_a = ((34.0 * hov).max(74.0 * act)) as u8;
-                p.add(build_fading_hairline_shape(
-                    rect.left() + 9.0,
-                    rect.right() - 9.0,
-                    rect.top() + 1.0,
-                    1.0,
-                    palette::mix_color(tp.text_primary, accent, 0.35 * act, rim_a),
-                ));
-            }
-        }
-
-        if act > 0.04 {
-            let bar_w = (rect.width() * 0.44 * act).max(10.0 * act);
-            let bar = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 1.8),
-                vec2(bar_w, 2.0),
-            );
-            p.rect_filled(
-                bar.expand2(vec2(3.5, 1.4)),
-                CornerRadius::same(4),
-                palette::with_alpha(accent, (56.0 * act) as u8),
-            );
-            p.rect_filled(bar, CornerRadius::same(2), palette::with_alpha(accent, (230.0 * act) as u8));
-        }
-
-        let dot_c = pos2(rect.left() + 13.5, rect.center().y);
-        if active {
-            let pulse = 0.5 + 0.5 * (elapsed * 3.0).sin();
-            p.circle_filled(dot_c, 6.2 + pulse * 2.4, palette::with_alpha(status_color, 36));
-            p.circle_filled(dot_c, 4.4 + pulse * 1.6, palette::with_alpha(status_color, 76));
-        } else {
-            p.circle_filled(dot_c, 4.5 + hov * 1.2, palette::with_alpha(status_color, (34.0 + 28.0 * hov) as u8));
-        }
-        p.circle_filled(dot_c, 2.7, status_color);
-        p.circle_filled(dot_c + vec2(-0.7, -0.7), 0.95, tp.text_primary);
-
-        let text_col = palette::mix_color(
-            tp.text_secondary,
-            tp.text_primary,
-            (hov * 0.85 + act).clamp(0.0, 1.0),
-            255,
+        paint_themed_control_surface(
+            p,
+            rect,
+            &tp,
+            ControlRole::SubtleTab,
+            accent,
+            active,
+            response.hovered(),
+            None,
         );
+
+        let dot_c = pos2(rect.left() + 12.0, rect.center().y);
+        if active {
+            let pulse = ui_motion::motion_pulse(elapsed as f64, 3.0);
+            p.circle_filled(dot_c, 4.6 + pulse * 1.6, palette::with_alpha(status_color, 44));
+        } else {
+            p.circle_filled(
+                dot_c,
+                3.8 + hov * 0.8,
+                palette::with_alpha(status_color, (30.0 + 24.0 * hov) as u8),
+            );
+        }
+        p.circle_filled(dot_c, 2.3, status_color);
+        let glint = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.text_primary
+        };
+        p.circle_filled(dot_c + vec2(-0.6, -0.6), 0.8, glint);
+
+        let text_col = if active {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(
+                tp.text_secondary,
+                tp.text_primary,
+                (hov * 0.85 + act).clamp(0.0, 1.0),
+                255,
+            )
+        };
         p.galley(
-            pos2(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5),
+            pos2(rect.left() + 19.5, rect.center().y - galley.size().y * 0.5),
             galley,
             text_col,
         );
@@ -1935,17 +2887,18 @@ pub fn layer_dock_pill(
     response
 }
 
-/// 精致暗玻璃迷你滑动开关（实时响应双世界色板）
+/// 精致迷你滑动开关（实时响应八曜色板与字号缩放）
 pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color32) -> Response {
     let tp = active_palette();
-    let font = FontId::proportional(11.5);
+    let s = font_scale();
+    let font = FontId::proportional(scaled_px(11.0));
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, tp.text_secondary);
     let track_w = 28.0_f32;
     let track_h = 16.0_f32;
     let w = (8.0 + track_w + 7.0 + galley.size().x + 9.0).ceil();
-    let h = 26.0_f32;
+    let h = (galley.size().y + 10.0).max(26.0 * s).ceil();
 
     let (rect, mut response) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if response.hovered() {
@@ -1956,12 +2909,13 @@ pub fn toggle_pill_switch(ui: &mut Ui, on: &mut bool, label: &str, accent: Color
         response.mark_changed();
     }
 
-    let anim = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("sw_on"), *on, 0.14);
-    let hov = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("sw_hov"), response.hovered(), 0.12);
+    let anim = ui_motion::animate_bool(ui.ctx(), response.id.with("sw_on"), *on, 0.14);
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        response.id.with("sw_hov"),
+        response.hovered(),
+        0.12,
+    );
 
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
@@ -2079,7 +3033,704 @@ fn paint_four_point_star(painter: &Painter, c: Pos2, r: f32, color: Color32) {
         c + vec2(r, 0.0),
         c + vec2(0.0, w),
     ];
+    let tp = active_palette();
+    let core_col = if tp.is_light {
+        tp.text_primary
+    } else {
+        tp.specular_rim
+    };
     painter.add(Shape::convex_polygon(vert, color, Stroke::NONE));
     painter.add(Shape::convex_polygon(horiz, color, Stroke::NONE));
-    painter.circle_filled(c, (w * 0.55).max(1.0), palette::STARLIGHT);
+    painter.circle_filled(c, (w * 0.55).max(1.0), core_col);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// v2.2 统一规范交互控件（替代全部原生 egui Slider / DragValue / ComboBox / small_button）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 精致微胶囊按钮（全仓替代裸 `ui.small_button`，全面接入八曜主题变形系统、字号缩放与 WCAG 高对比度）。
+pub fn micro_pill_button(ui: &mut Ui, label: &str, accent: Color32, primary: bool) -> Response {
+    let tp = active_palette();
+    let s = font_scale();
+    let fam = if primary {
+        bold_family_for(ui.ctx())
+    } else {
+        egui::FontFamily::Proportional
+    };
+    let font = FontId::new(scaled_px(type_scale::MICRO), fam);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tp.text_primary);
+    let w = (galley.size().x + 16.0).ceil();
+    let h = (galley.size().y + 8.0).max(22.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("mpill_hov"),
+        resp.hovered(),
+        0.12,
+    );
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let role = if primary {
+            if accent == tp.semantic_err || accent == tp.seal_red {
+                ControlRole::DangerCta
+            } else {
+                ControlRole::PrimaryCta
+            }
+        } else {
+            ControlRole::Standard
+        };
+        let radius_hint = if tp.is_light {
+            Some(4.0)
+        } else if tp.use_chamfer {
+            None
+        } else {
+            Some(7.0)
+        };
+        paint_themed_control_surface(p, rect, &tp, role, accent, primary, resp.hovered(), radius_hint);
+        let text_col = if primary {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            palette::mix_color(tp.text_secondary, tp.text_primary, hov * 0.8, 255)
+        };
+        p.galley(
+            pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_col,
+        );
+    }
+    resp
+}
+
+/// 精致定制滑块（全仓替代原生 `egui::Slider`）：4px 光学细轨道 + 主题填充条 + 悬停微放大旋钮。
+pub fn styled_slider<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    width: f32,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let span = (max_v - min_v).max(1e-9);
+    let mut cur = value.to_f64().clamp(min_v, max_v);
+
+    let w = width.max(96.0);
+    let h = 24.0_f32;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(w, h), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let pad_x = 8.0_f32;
+    let track_x0 = rect.left() + pad_x;
+    let track_x1 = (rect.right() - pad_x).max(track_x0 + 4.0);
+    let track_w = (track_x1 - track_x0).max(1.0);
+
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - track_x0) / track_w).clamp(0.0, 1.0) as f64;
+            let raw = min_v + t * span;
+            let next = if Num::INTEGRAL { raw.round() } else { raw };
+            let next_num = Num::from_f64(next.clamp(min_v, max_v));
+            if (next_num.to_f64() - cur).abs() > 1e-9 {
+                *value = next_num;
+                cur = value.to_f64();
+                resp.mark_changed();
+            }
+        }
+    }
+
+    let hov = ui_motion::animate_bool(
+        ui.ctx(),
+        resp.id.with("sslider_hov"),
+        resp.hovered() || resp.dragged(),
+        0.12,
+    );
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cy = rect.center().y;
+        let track_r = Rect::from_min_max(pos2(track_x0, cy - 2.5), pos2(track_x1, cy + 2.5));
+        p.rect_filled(
+            track_r,
+            CornerRadius::same(3),
+            palette::mix_color(tp.surface_3, tp.hairline, 0.35, 220),
+        );
+
+        let frac = ((cur - min_v) / span).clamp(0.0, 1.0) as f32;
+        let knob_x = track_x0 + track_w * frac;
+        if knob_x > track_x0 + 1.0 {
+            let fill_r = Rect::from_min_max(pos2(track_x0, cy - 2.5), pos2(knob_x, cy + 2.5));
+            p.rect_filled(fill_r, CornerRadius::same(3), accent);
+        }
+
+        let knob_c = pos2(knob_x, cy);
+        let knob_rad = 6.2 + hov * 1.4;
+        if hov > 0.05 {
+            p.circle_filled(
+                knob_c,
+                knob_rad + 4.0,
+                palette::with_alpha(accent, (38.0 * hov) as u8),
+            );
+        }
+        let knob_fill = if tp.is_light {
+            tp.surface_4
+        } else {
+            tp.text_primary
+        };
+        p.circle_filled(knob_c, knob_rad, knob_fill);
+        p.circle_stroke(knob_c, knob_rad, Stroke::new(1.8_f32, accent));
+    }
+    resp
+}
+
+/// 精致数值步进器（全仓替代原生 `egui::DragValue`）：玻璃槽 + 纯矢量 `-` / `+` + 支持拖拽微调。
+pub fn styled_stepper<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    step: f64,
+    suffix: &str,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let cur_v = value.to_f64().clamp(min_v, max_v);
+    let step_v = step.max(if Num::INTEGRAL { 1.0 } else { 0.1 });
+
+    let label_txt = if Num::INTEGRAL {
+        format!("{}{}", cur_v.round() as i64, suffix)
+    } else {
+        format!("{:.1}{}", cur_v, suffix)
+    };
+    let font = FontId::monospace(type_scale::MICRO);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label_txt, font, tp.text_primary);
+    let val_w = (galley.size().x + 16.0).max(56.0);
+    let btn_w = 22.0_f32;
+    let total_w = (btn_w * 2.0 + val_w).ceil();
+    let h = 24.0_f32;
+
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(total_w, h), Sense::click_and_drag());
+    let minus_rect = Rect::from_min_size(rect.min, vec2(btn_w, h));
+    let plus_rect = Rect::from_min_size(pos2(rect.right() - btn_w, rect.top()), vec2(btn_w, h));
+    let mid_rect = Rect::from_min_max(
+        pos2(minus_rect.right(), rect.top()),
+        pos2(plus_rect.left(), rect.bottom()),
+    );
+
+    if resp.hovered() {
+        if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+            if minus_rect.contains(pos) || plus_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+        }
+    }
+
+    let mut next_v = cur_v;
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if minus_rect.contains(pos) {
+                next_v = (cur_v - step_v).clamp(min_v, max_v);
+            } else if plus_rect.contains(pos) {
+                next_v = (cur_v + step_v).clamp(min_v, max_v);
+            }
+        }
+    } else if resp.dragged() {
+        let dx = resp.drag_delta().x as f64;
+        if dx.abs() > 0.25 {
+            let delta = (dx * 0.25) * step_v;
+            next_v = (cur_v + delta).clamp(min_v, max_v);
+        }
+    }
+
+    let clamped_num = Num::from_f64(if Num::INTEGRAL { next_v.round() } else { next_v });
+    if (clamped_num.to_f64() - cur_v).abs() > 1e-9 {
+        *value = clamped_num;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(if tp.use_chamfer { 3 } else { 7 });
+        p.rect_filled(rect, cr, tp.bg_input);
+        let bd = if resp.hovered() || resp.dragged() {
+            palette::with_alpha(accent, 185)
+        } else {
+            tp.hairline
+        };
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+        // 分割细线
+        let div_st = Stroke::new(1.0_f32, palette::with_alpha(tp.hairline, 150));
+        p.line_segment(
+            [
+                pos2(minus_rect.right(), rect.top() + 4.0),
+                pos2(minus_rect.right(), rect.bottom() - 4.0),
+            ],
+            div_st,
+        );
+        p.line_segment(
+            [
+                pos2(plus_rect.left(), rect.top() + 4.0),
+                pos2(plus_rect.left(), rect.bottom() - 4.0),
+            ],
+            div_st,
+        );
+
+        // 纯矢量 `-` 与 `+` 符号（零字符偏差）
+        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+        let minus_col = if cur_v <= min_v + 1e-9 {
+            tp.text_muted
+        } else if hover_pos.is_some_and(|hp| minus_rect.contains(hp)) {
+            accent
+        } else {
+            tp.text_secondary
+        };
+        let plus_col = if cur_v >= max_v - 1e-9 {
+            tp.text_muted
+        } else if hover_pos.is_some_and(|hp| plus_rect.contains(hp)) {
+            accent
+        } else {
+            tp.text_secondary
+        };
+        let mc = minus_rect.center();
+        p.line_segment(
+            [pos2(mc.x - 4.0, mc.y), pos2(mc.x + 4.0, mc.y)],
+            Stroke::new(1.4_f32, minus_col),
+        );
+        let pc = plus_rect.center();
+        p.line_segment(
+            [pos2(pc.x - 4.0, pc.y), pos2(pc.x + 4.0, pc.y)],
+            Stroke::new(1.4_f32, plus_col),
+        );
+        p.line_segment(
+            [pos2(pc.x, pc.y - 4.0), pos2(pc.x, pc.y + 4.0)],
+            Stroke::new(1.4_f32, plus_col),
+        );
+
+        // 中央数值文本
+        p.galley(
+            pos2(
+                mid_rect.center().x - galley.size().x * 0.5,
+                mid_rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            tp.text_primary,
+        );
+    }
+
+    resp
+}
+
+/// 精致液态玻璃下拉选择器（全仓替代原生 `egui::ComboBox`）：
+/// 胶囊触发器 + 旋转矢量箭头 + `liquid_glass` 弹出菜单，点击选项或外部即收起。
+pub fn styled_dropdown(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    selected_label: &str,
+    width: f32,
+    accent: Color32,
+    add_options: impl FnOnce(&mut Ui, &mut bool),
+) -> Response {
+    let tp = active_palette();
+    let popup_id = ui.make_persistent_id(id_salt);
+    let mut is_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(popup_id).unwrap_or(false));
+
+    let s = font_scale();
+    let w = width.max(120.0);
+    let h = (28.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        is_open = !is_open;
+    }
+
+    let open_t = ui_motion::animate_bool(ui.ctx(), popup_id.with("rot"), is_open, 0.14);
+    let hov = ui_motion::animate_bool(ui.ctx(), popup_id.with("hov"), resp.hovered(), 0.12);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(tp.chip_radius());
+        let fill = palette::mix_color(
+            tp.bg_input,
+            accent,
+            (0.06 * hov + 0.08 * open_t).clamp(0.0, 0.18),
+            if tp.is_light { 244 } else { 232 },
+        );
+        let bd = if is_open || resp.hovered() {
+            palette::with_alpha(accent, 195)
+        } else {
+            tp.hairline
+        };
+        p.rect_filled(rect, cr, fill);
+        p.rect_stroke(rect, cr, Stroke::new(1.0_f32, bd), StrokeKind::Inside);
+
+        let text_clip = Rect::from_min_max(
+            pos2(rect.left() + 10.0, rect.top() + 2.0),
+            pos2((rect.right() - 24.0).max(rect.left() + 16.0), rect.bottom() - 2.0),
+        );
+        let galley = p.layout_no_wrap(
+            selected_label.to_string(),
+            FontId::proportional(scaled_px(type_scale::CAPTION)),
+            tp.text_primary,
+        );
+        p.with_clip_rect(text_clip).galley(
+            pos2(
+                text_clip.left(),
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            tp.text_primary,
+        );
+
+        paint_chevron_rotated(
+            p,
+            pos2(rect.right() - 13.0, rect.center().y),
+            4.2,
+            open_t,
+            if is_open { accent } else { tp.text_secondary },
+        );
+    }
+
+    if is_open {
+        let mut close_now = false;
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_now = true;
+        }
+        let screen = ui.ctx().screen_rect();
+        let pop_w = w.min((screen.width() - 24.0).max(140.0));
+        let pop_x = rect.left().clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(screen.left() + 8.0));
+        let pop_y = (rect.bottom() + 4.0).min((screen.bottom() - 160.0).max(screen.top() + 8.0));
+        let mouse_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+
+        let area_resp = egui::Area::new(popup_id.with("menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(pop_x, pop_y))
+            .show(ui.ctx(), |ui| {
+                ui.set_min_width(pop_w);
+                ui.set_max_width(pop_w);
+                let slot = ui.painter().add(Shape::Noop);
+                let inner = Frame::NONE
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(popup_id.with("scroll"))
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                add_options(ui, &mut close_now);
+                            });
+                    });
+                crate::liquid_glass::paint_liquid_glass_panel_into_slot(
+                    ui.painter(),
+                    slot,
+                    inner.response.rect,
+                    if tp.use_chamfer { 0.0 } else { 10.0 },
+                    &tp,
+                    Some(accent),
+                    mouse_pos,
+                );
+            });
+
+        if ui.ctx().input(|i| i.pointer.any_click()) {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if !area_resp.response.rect.contains(pos) && !rect.contains(pos) {
+                    close_now = true;
+                }
+            }
+        }
+        if close_now {
+            is_open = false;
+        }
+    }
+
+    ui.ctx().data_mut(|d| d.insert_temp(popup_id, is_open));
+    resp
+}
+
+/// 精致下拉菜单选项行（配套 `styled_dropdown` 使用）。
+pub fn styled_dropdown_option(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    accent: Color32,
+) -> Response {
+    let tp = active_palette();
+    let s = font_scale();
+    let w = ui.available_width().max(100.0);
+    let h = (26.0 * s).ceil();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let cr = CornerRadius::same(tp.badge_radius());
+        if selected {
+            p.rect_filled(
+                rect,
+                cr,
+                palette::mix_color(tp.surface_2, accent, 0.16, 236),
+            );
+        } else if resp.hovered() {
+            p.rect_filled(rect, cr, palette::with_alpha(tp.surface_3, 210));
+        }
+        let fam = if selected {
+            bold_family_for(ui.ctx())
+        } else {
+            egui::FontFamily::Proportional
+        };
+        let col = if selected {
+            if tp.is_light {
+                accent
+            } else {
+                tp.text_primary
+            }
+        } else {
+            tp.text_secondary
+        };
+        let galley = p.layout_no_wrap(
+            label.to_string(),
+            FontId::new(scaled_px(type_scale::MICRO + 0.5), fam),
+            col,
+        );
+        p.with_clip_rect(rect.shrink2(vec2(8.0, 2.0))).galley(
+            pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            col,
+        );
+    }
+    resp
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// L2 统一模态壳（ModalPop 弹簧缩放/淡入 + 渐进 Cinema Rack Focus 景深暗幕）
+// ═════════════════════════════════════════════════════════════════════════════
+
+/// 根据归一化弹簧进度 `pop_t` (`0.0..=1.0`) 与当前 `MotionMode` 计算模态 `(opacity, scale, offset_y)`。
+#[inline]
+pub fn modal_pop_anim_values(pop_t: f32) -> (f32, f32, f32) {
+    let t = pop_t.clamp(0.0, 1.0);
+    match active_motion_mode() {
+        MotionMode::Full => (t, 0.96 + 0.04 * t, (1.0 - t) * 10.0),
+        MotionMode::Reduced => (t, 1.0, 0.0),
+        MotionMode::Off => (if t > 0.01 { 1.0 } else { 0.0 }, 1.0, 0.0),
+    }
+}
+
+/// 统一 L2 模态壳：提供渐进景深暗幕、背景点击关闭、Esc 关闭以及 `ModalPop` 弹簧入场/退场动画。
+/// 返回 `true` 表示用户触发了关闭（点击遮罩或按 `Esc`）。
+#[allow(dead_code)]
+pub fn show_themed_modal(
+    ctx: &egui::Context,
+    id: egui::Id,
+    tp: &ThemePalette,
+    pop_t: f32,
+    width: f32,
+    max_height: f32,
+    accent: Color32,
+    allow_esc: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let (opacity, scale, offset_y) = modal_pop_anim_values(pop_t);
+    if opacity <= 0.01 {
+        return false;
+    }
+
+    let screen = ctx.screen_rect();
+    let mut close_requested = false;
+    if allow_esc && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close_requested = true;
+    }
+
+    // 1. 渐进景深模糊暗幕 + 遮罩点击拦截
+    egui::Area::new(id.with("backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), bg_rect, tp, opacity);
+            if bg_resp.clicked() && opacity > 0.25 {
+                close_requested = true;
+            }
+        });
+
+    // 2. 居中有界模态卡片本体
+    let modal_w = (width * scale).min((screen.width() - 32.0).max(280.0));
+    let modal_h = max_height.min((screen.height() - 48.0).max(200.0));
+    egui::Area::new(id.with("surface"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, offset_y))
+        .show(ctx, |ui| {
+            ui.multiply_opacity(opacity);
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let inner = Frame::NONE
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
+                    ui.set_max_height(modal_h);
+                    add_contents(ui);
+                });
+            let rect = inner.response.rect;
+            let fill = palette::with_alpha(
+                tp.bg_glass_strong,
+                if tp.is_light { 248 } else { 236 },
+            );
+            let style =
+                SdfSurfaceStyle::from_theme(tp, None, Some(fill), Some(accent), None, true, None);
+            soul_gfx::paint_sdf_surface_into_slot(ui.painter(), bg_slot, rect, &style);
+        });
+
+    close_requested
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::set_active_theme;
+
+    #[test]
+    fn themed_control_surface_and_widgets_render_across_all_seven_themes() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(12.0, 12.0), vec2(128.0, 28.0));
+        let roles = [
+            ControlRole::Standard,
+            ControlRole::PrimaryCta,
+            ControlRole::NavItem,
+            ControlRole::SubtleTab,
+            ControlRole::DangerCta,
+        ];
+
+        for theme in ThemeId::ALL {
+            let tp = theme.palette();
+            for role in roles {
+                let s_active = build_themed_control_surface_shapes(
+                    rect,
+                    &tp,
+                    role,
+                    tp.accent_primary,
+                    true,
+                    false,
+                    None,
+                );
+                assert!(
+                    !s_active.is_empty(),
+                    "active surface must emit shapes for {:?} / {:?}",
+                    theme,
+                    role
+                );
+                let s_hover = build_themed_control_surface_shapes(
+                    rect,
+                    &tp,
+                    role,
+                    tp.accent_primary,
+                    false,
+                    true,
+                    None,
+                );
+                assert!(
+                    !s_hover.is_empty(),
+                    "hovered surface must emit shapes for {:?} / {:?}",
+                    theme,
+                    role
+                );
+            }
+            let tray = build_pill_tray_shapes(rect, 12.0, tp.accent_primary);
+            assert!(!tray.is_empty(), "pill tray must emit shapes for {:?}", theme);
+        }
+
+        // 无头测试全套升级控件（含 status_beacon_button 与 01 玄曜微角角标）
+        for theme in ThemeId::ALL {
+            set_active_theme(theme);
+            let tp = theme.palette();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    block_card(ui, &tp, Some(tp.accent_primary), |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = nav_pill_button(ui, IconKind::Galaxy, "灵境", true, tp.accent_primary, 1.0);
+                            let _ = nav_pill_button_in_tray(
+                                ui,
+                                IconKind::Butterfly,
+                                "对话",
+                                false,
+                                tp.accent_secondary,
+                                false,
+                                1.0,
+                            );
+                            let _ = action_pill_button(
+                                ui,
+                                Some(IconKind::Sparkles),
+                                "执行",
+                                tp.accent_primary,
+                                true,
+                                1.0,
+                            );
+                            let _ = action_pill_button(
+                                ui,
+                                None,
+                                "取消",
+                                tp.semantic_err,
+                                true,
+                                1.0,
+                            );
+                            let beacon_resp = status_beacon_button(
+                                ui,
+                                "Core :7310 · 9ms",
+                                tp.semantic_ok,
+                                true,
+                                1.0,
+                            );
+                            assert!(beacon_resp.rect.width() > 40.0);
+                            status_beacon(ui, "就绪", tp.semantic_info, false, 1.0);
+                            let _ = layer_dock_pill(ui, "记忆", tp.semantic_ok, true, tp.accent_primary, 1.0);
+                            let _ = micro_pill_button(ui, "刷新", tp.accent_primary, true);
+                        });
+                    });
+                    let slot = ui.painter().add(Shape::Noop);
+                    paint_spring_nav_capsule_into_slot(
+                        ui.painter(),
+                        slot,
+                        Rect::from_min_size(pos2(20.0, 120.0), vec2(96.0, 28.0)),
+                        tp.accent_primary,
+                    );
+                    let tray_slot = ui.painter().add(Shape::Noop);
+                    paint_pill_tray_into_slot(
+                        ui.painter(),
+                        tray_slot,
+                        Rect::from_min_size(pos2(20.0, 160.0), vec2(260.0, 34.0)),
+                        14.0,
+                        tp.accent_primary,
+                    );
+                });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+        set_active_theme(ThemeId::default());
+    }
 }

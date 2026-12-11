@@ -17,18 +17,21 @@ use super::models::{
     PriceModel, PriceSet, PricingTable, RequestEvent, SeenModel,
 };
 use super::widgets::{
-    card_frame, clamp_galley, empty_state, muted_line, number_field, onyx_select, paint_tabular,
-    paint_tag, pill_tabs, primary_button, search_box, secondary_button, segmented, status_dot,
+    clamp_galley, empty_state, muted_line, number_field, onyx_select, paint_tabular, paint_tag,
+    pill_tabs, primary_button, pt_sdf_card, search_box, secondary_button, segmented, status_dot,
     text_field, text_in, text_width, tool_button, trunc_galley, TagStyle,
 };
 use crate::onyx::{
     alpha, apply_onyx_style, mono, onyx, opacity, paint_linear_gradient_rect, paint_onyx_icon,
     sans, OnyxIcon, OnyxTokens,
 };
+use crate::soul_gfx::{self, BlurSourceLayer, SdfSurfaceStyle};
+use crate::theme::{active_palette, active_theme, palette, ThemeId};
+use crate::ui_kit::paint_obsidian_micro_brackets;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Pos2, Rect,
-    ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Key, Margin, Order, Pos2,
+    Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use serde_json::{json, Value};
 use std::f32::consts::{PI, TAU};
@@ -644,6 +647,7 @@ enum Intent {
 
 pub struct Dashboard {
     pub open: bool,
+    was_open_last_frame: bool,
     pub tab: DashTab,
     pub maximized: bool,
     pub prefs_dirty: bool,
@@ -687,6 +691,7 @@ impl Default for Dashboard {
     fn default() -> Self {
         Self {
             open: false,
+            was_open_last_frame: false,
             tab: DashTab::Overview,
             maximized: false,
             prefs_dirty: false,
@@ -1055,9 +1060,25 @@ impl Dashboard {
         if self.open_rx.is_some() {
             self.poll_open_result(ctx.input(|i| i.time));
         }
-        if !self.open {
+        let pop_t = crate::ui_motion::animate_bool(
+            ctx,
+            Id::new("pt_dashboard_modal_pop"),
+            self.open,
+            0.17,
+        );
+        if !self.open && pop_t <= 0.01 {
+            self.was_open_last_frame = false;
             return;
         }
+        if self.open && !self.was_open_last_frame {
+            soul_gfx::bump_modal_rack_focus_epoch();
+            self.was_open_last_frame = true;
+        } else if !self.open {
+            self.was_open_last_frame = false;
+        }
+        let (modal_opacity, modal_scale, modal_dy) = crate::ui_kit::modal_pop_anim_values(pop_t);
+        let tp = active_palette();
+        let cur_theme = active_theme();
         let t = onyx();
         let now = ctx.input(|i| i.time);
         // 渲染前先记下是否有下拉浮层：Esc 先关浮层，不连带关掉整个仪表盘
@@ -1088,35 +1109,44 @@ impl Dashboard {
             (clamped, vec2(w, h))
         };
 
+        // L2 Cinema Rack Focus 全屏景深模糊渐进暗幕（随 ModalPop 同步淡入/淡出）
+        egui::Area::new(Id::new("pt_dashboard_rack_focus_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                soul_gfx::paint_rack_focus_backdrop_alpha(ui.painter(), screen, &tp, modal_opacity);
+            });
+
+        let anim_size = size * modal_scale;
+        let anim_pos = pos2(
+            pos.x + (size.x - anim_size.x) * 0.5,
+            pos.y + (size.y - anim_size.y) * 0.5 + modal_dy,
+        );
+
         let mut close = false;
         egui::Window::new("Powertools")
             .id(Id::new("pt_dashboard_window"))
+            .order(Order::Middle)
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
             .movable(false)
-            .fixed_pos(pos)
-            .fixed_size(size)
-            .frame(
-                Frame::NONE
-                    .fill(t.card)
-                    .stroke(Stroke::new(1.0_f32, t.border))
-                    .corner_radius(CornerRadius::same(14))
-                    .shadow(Shadow {
-                        offset: [0, 20],
-                        blur: 56,
-                        spread: 0,
-                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
-                    }),
-            )
+            .fixed_pos(anim_pos)
+            .fixed_size(anim_size)
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
+                ui.multiply_opacity(modal_opacity);
                 apply_onyx_style(ui.style_mut(), t);
+                let win_slot = ui.painter().add(Shape::Noop);
+                let win_rect = Rect::from_min_size(anim_pos, anim_size);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                ui.set_min_size(size);
-                if self.header(ui, t, now, size.x, pos) {
+                ui.set_min_size(anim_size);
+                if self.header(ui, t, now, anim_size.x, anim_pos) {
                     close = true;
                 }
-                let body_h = (size.y - 50.0).max(60.0);
+                let body_h = (anim_size.y - 50.0).max(60.0);
                 ScrollArea::vertical()
                     .id_salt(("pt_dash_scroll", self.tab.as_str()))
                     .auto_shrink([false, false])
@@ -1151,6 +1181,38 @@ impl Dashboard {
                                 }
                             });
                     });
+
+                // 主窗走 `soul_gfx` SDF 表面（`L2ModalRackFocus` 景深毛玻璃 + 七曜浅色/切角适配）
+                let win_fill = if tp.is_light {
+                    palette::with_alpha(tp.surface_0, 246)
+                } else {
+                    palette::with_alpha(tp.bg_glass_strong, 224)
+                };
+                let mut win_st = SdfSurfaceStyle::from_theme(
+                    &tp,
+                    None,
+                    Some(win_fill),
+                    Some(tp.accent_primary),
+                    None,
+                    true,
+                    ui.ctx().input(|i| i.pointer.hover_pos()),
+                );
+                win_st.blur_layer = BlurSourceLayer::L2ModalRackFocus;
+                win_st.shadow_blur = if tp.is_light { 16.0 } else { 24.0 };
+                win_st.refraction_strength = if tp.is_light {
+                    0.12
+                } else {
+                    tp.glass_refraction.max(0.32)
+                };
+                soul_gfx::paint_sdf_surface_into_slot(ui.painter(), win_slot, win_rect, &win_st);
+                if cur_theme == ThemeId::ObsidianPrism {
+                    paint_obsidian_micro_brackets(
+                        ui.painter(),
+                        win_rect,
+                        palette::with_alpha(tp.accent_primary, 190),
+                        9.0,
+                    );
+                }
             });
 
         if ctx.input(|i| i.key_pressed(Key::Escape))
@@ -1170,11 +1232,15 @@ impl Dashboard {
         if self.ev_query_changed_at.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if self.indicator.animating(now) {
+        let lite_or_no_motion = crate::theme::is_low_power_lite_mode()
+            || crate::theme::active_motion_mode() == crate::theme::MotionMode::Off;
+        if self.indicator.animating(now) && !lite_or_no_motion {
             ctx.request_repaint();
-        } else if self.current_loading() || now < self.spin_until {
+        } else if (self.current_loading() || now < self.spin_until) && !lite_or_no_motion {
             // 刷新图标转圈 30fps 足够，等回包期间不必满帧重绘
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        } else if self.current_loading() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
         for notice in [&mut self.price_notice, &mut self.page_notice] {
             if let Some((_, _, until)) = notice {
@@ -1189,27 +1255,18 @@ impl Dashboard {
         }
     }
 
-    /// 顶栏：品牌 + 胶囊滑块 Tabs + 刷新 / 完整页 / 关闭。返回是否关闭。
+    /// 顶栏：品牌 + 七曜自适应滑块 Tabs + 刷新 / 完整页 / 关闭。返回是否关闭。
     fn header(&mut self, ui: &mut Ui, t: &OnyxTokens, now: f64, w: f32, win_pos: Pos2) -> bool {
+        let tp = active_palette();
         let (rect, drag) = ui.allocate_exact_size(vec2(w, 50.0), Sense::drag());
         if drag.dragged() && !self.maximized {
             self.pos = Some(win_pos + drag.drag_delta());
         }
         let p = ui.painter().clone();
-        p.rect_filled(
-            rect,
-            CornerRadius {
-                nw: 14,
-                ne: 14,
-                sw: 0,
-                se: 0,
-            },
-            t.head_bg(),
-        );
         p.hline(
-            rect.x_range(),
+            (rect.left() + 8.0)..=(rect.right() - 8.0),
             rect.bottom() - 0.5,
-            Stroke::new(1.0_f32, t.border),
+            Stroke::new(tp.border_width.max(0.75), tp.hairline),
         );
 
         // 左：品牌
@@ -1219,7 +1276,7 @@ impl Dashboard {
             pos2(rect.left() + 14.0 + 8.0, cy),
             16.0,
             OnyxIcon::Sliders,
-            t.primary,
+            tp.accent_primary,
             2.0,
             0.0,
             false,
@@ -1229,10 +1286,10 @@ impl Dashboard {
             Align2::LEFT_CENTER,
             "Powertools",
             sans(14.0),
-            t.foreground,
+            tp.text_primary,
         );
 
-        // 中：胶囊滑块 Tabs
+        // 中：七曜自适应滑块 Tabs
         let font = sans(12.0);
         let widths: Vec<f32> = DashTab::ALL
             .iter()
@@ -1241,11 +1298,17 @@ impl Dashboard {
         let tab_h = 24.0;
         let track_w = widths.iter().sum::<f32>() + 2.0 * (widths.len() - 1) as f32 + 6.0;
         let track = Rect::from_center_size(rect.center(), vec2(track_w, tab_h + 6.0));
-        p.rect_filled(track, CornerRadius::same(15), t.tabs_track());
+        let track_r = if tp.use_chamfer { 3u8 } else if tp.is_light { 5u8 } else { 15u8 };
+        let ind_r = if tp.use_chamfer { 2u8 } else if tp.is_light { 4u8 } else { 12u8 };
+        p.rect_filled(
+            track,
+            CornerRadius::same(track_r),
+            palette::with_alpha(t.tabs_track(), if tp.is_light { 225 } else { 196 }),
+        );
         p.rect_stroke(
             track,
-            CornerRadius::same(15),
-            Stroke::new(1.0_f32, t.border),
+            CornerRadius::same(track_r),
+            Stroke::new(tp.border_width.max(0.75), tp.hairline),
             StrokeKind::Inside,
         );
         let mut tab_rects = Vec::with_capacity(widths.len());
@@ -1263,21 +1326,31 @@ impl Dashboard {
             .indicator
             .update(active, target_rel, now)
             .translate(track.min.to_vec2());
-        p.rect_filled(
-            ind.translate(vec2(0.0, 1.0)),
-            CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+        if !tp.is_light {
+            p.rect_filled(
+                ind.translate(vec2(0.0, 1.0)),
+                CornerRadius::same(ind_r),
+                palette::with_alpha(tp.bg_deep, 64),
+            );
+        }
+        p.rect_filled(ind, CornerRadius::same(ind_r), tp.surface_1);
+        p.rect_stroke(
+            ind,
+            CornerRadius::same(ind_r),
+            Stroke::new(0.8_f32, palette::with_alpha(tp.accent_primary, 138)),
+            StrokeKind::Inside,
         );
-        p.rect_filled(ind, CornerRadius::same(12), t.card);
         for (i, tab) in DashTab::ALL.iter().enumerate() {
             let resp = ui.interact(tab_rects[i], Id::new(("pt_dash_tab", i)), Sense::click());
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            let col = if i == active || resp.hovered() {
-                t.foreground
+            let col = if i == active {
+                if tp.is_light { tp.accent_primary } else { tp.text_primary }
+            } else if resp.hovered() {
+                tp.text_primary
             } else {
-                t.muted_foreground
+                tp.text_muted
             };
             p.text(
                 tab_rects[i].center(),
@@ -1551,14 +1624,43 @@ impl Dashboard {
         kpi: Option<&KpiItem>,
         lines: &[KpiLine],
     ) -> bool {
+        let tp = active_palette();
         let p = ui.painter().clone();
-        paint_linear_gradient_rect(&p, rect, 12.0, 155.0, t.kpi_glaze(), t.card, 0.7);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0_f32, t.border),
-            StrokeKind::Inside,
+        let kpi_fill = palette::with_alpha(
+            t.kpi_glaze(),
+            if tp.is_light { 246 } else { 222 },
         );
+        let mut kst = SdfSurfaceStyle::from_theme(
+            &tp,
+            None,
+            Some(kpi_fill),
+            Some(tp.accent_primary),
+            None,
+            true,
+            ui.ctx().input(|i| i.pointer.hover_pos()),
+        );
+        kst.blur_layer = BlurSourceLayer::None;
+        soul_gfx::paint_sdf_surface(&p, rect, &kst);
+        if !tp.use_chamfer && !tp.is_light {
+            // 非切角深色主题叠加轻柔左上斜角釉面微光（严格内缩 1px 零刺边）
+            paint_linear_gradient_rect(
+                &p,
+                rect.shrink(1.0),
+                (tp.card_radius.clamp(6.0, 14.0) - 1.0).max(2.0),
+                155.0,
+                palette::with_alpha(tp.accent_primary, 16),
+                Color32::TRANSPARENT,
+                0.55,
+            );
+        }
+        if active_theme() == ThemeId::ObsidianPrism {
+            paint_obsidian_micro_brackets(
+                &p,
+                rect,
+                palette::with_alpha(tp.accent_primary, 130),
+                6.5,
+            );
+        }
         let inner = Rect::from_min_max(
             pos2(rect.left() + 16.0, rect.top() + 15.0),
             pos2(rect.right() - 16.0, rect.bottom() - 15.0),
@@ -1750,7 +1852,7 @@ impl Dashboard {
         if !has_cost && self.heat_metric == HeatMetric::Cost {
             self.heat_metric = HeatMetric::Tokens;
         }
-        card_frame(t).show(ui, |ui| {
+        pt_sdf_card(ui, None, |ui| {
             ui.set_width(w - 2.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             // 卡片头：左标题，右 Token | 请求 | 费用 胶囊切换
@@ -1822,7 +1924,7 @@ impl Dashboard {
             "暂无请求".to_string()
         };
         let mut drill: Option<String> = None;
-        card_frame(t).show(ui, |ui| {
+        pt_sdf_card(ui, None, |ui| {
             ui.set_width(w - 2.0);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let (head, _) = ui.allocate_exact_size(vec2(w - 2.0, 46.0), Sense::hover());
@@ -2053,7 +2155,7 @@ impl Dashboard {
         let inner_w = w - 2.0;
         let table_w = inner_w.max(840.0);
         let draw = |ui: &mut Ui| paint_events_table(ui, t, &data.items, table_w, off);
-        card_frame(t).show(ui, |ui| {
+        pt_sdf_card(ui, None, |ui| {
             ui.set_width(inner_w);
             if table_w > inner_w + 0.5 {
                 ScrollArea::horizontal()
@@ -2329,7 +2431,7 @@ impl Dashboard {
                     }
                 });
             }
-            card_frame(t).show(ui, |ui| {
+            pt_sdf_card(ui, None, |ui| {
                 ui.set_width(w - 2.0);
                 paint_price_table(ui, t, &table, discount, w - 2.0);
             });
@@ -2672,7 +2774,7 @@ struct DistCard<'a> {
 
 /// 分布卡外壳：卡片头 + 环图区。
 fn dist_card(ui: &mut Ui, t: &OnyxTokens, card_w: f32, card: &DistCard<'_>) {
-    card_frame(t).show(ui, |ui| {
+    pt_sdf_card(ui, None, |ui| {
         ui.set_width(card_w - 2.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let (head, _) = ui.allocate_exact_size(vec2(card_w - 2.0, 44.0), Sense::hover());
@@ -3080,7 +3182,7 @@ fn paint_events_table(ui: &mut Ui, t: &OnyxTokens, items: &[RequestEvent], table
                 13.0,
                 hit_col,
             );
-            let tag_w = text_width(&p, "骤降", sans(10.0)) + 10.0;
+            let tag_w = text_width(&p, "骤降", sans(11.0)) + 10.0;
             paint_tag(
                 &p,
                 t,
@@ -3323,7 +3425,7 @@ fn paint_price_editor(
     let num_w = ((w - 300.0 - del_w) / 4.0).clamp(72.0, 120.0);
     let model_w = w - num_w * 4.0 - del_w;
     let mut remove: Option<usize> = None;
-    card_frame(t).show(ui, |ui| {
+    pt_sdf_card(ui, None, |ui| {
         ui.set_width(w - 2.0);
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let heads = [

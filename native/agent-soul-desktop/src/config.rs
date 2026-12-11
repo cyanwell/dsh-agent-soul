@@ -14,21 +14,6 @@ pub struct LaunchConfig {
     pub token: Option<String>,
     pub self_check: bool,
     pub auto_start_core: bool,
-    pub pet_mode: bool,
-    pub pet_wing_mode: bool,
-    pub pet_wing_session_id: Option<String>,
-    pub pet_wing_anchor: Option<[i32; 2]>,
-    pub emotion_dry_run: bool,
-    pub emotion_calibrate: bool,
-    pub dry_run_input: Option<PathBuf>,
-    pub dry_run_queries: Vec<String>,
-    pub dry_run_limit: usize,
-    pub dry_run_seed: u64,
-    pub dry_run_json: bool,
-    pub emotion_bias: Option<String>,
-    pub emotion_sens_overrides: Option<String>,
-    pub emotion_profile_path: Option<PathBuf>,
-    pub save_emotion_profile: Option<PathBuf>,
     pub app_root: Option<PathBuf>,
 }
 
@@ -52,122 +37,12 @@ impl LaunchConfig {
             .filter(|s| !s.is_empty());
         let mut self_check = false;
         let mut auto_start_core = true;
-        let mut pet_mode = false;
-        let mut pet_wing_mode = false;
-        let mut pet_wing_session_id: Option<String> = None;
-        let mut pet_wing_anchor: Option<[i32; 2]> = None;
-        let mut emotion_dry_run = false;
-        let mut emotion_calibrate = false;
-        let mut dry_run_input: Option<PathBuf> = None;
-        let mut dry_run_queries: Vec<String> = Vec::new();
-        let mut dry_run_limit: usize = 60;
-        let mut dry_run_seed: u64 = 20261205;
-        let mut dry_run_json = false;
-        let mut emotion_bias: Option<String> = None;
-        let mut emotion_sens_overrides: Option<String> = None;
-        let mut emotion_profile_path: Option<PathBuf> = None;
-        let mut save_emotion_profile: Option<PathBuf> = None;
 
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
                 "--self-check" => self_check = true,
                 "--no-autostart" => auto_start_core = false,
-                "--pet" | "--desktop-pet" => pet_mode = true,
-                "--pet-wing" => pet_wing_mode = true,
-                "--session" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            pet_wing_session_id = Some(t.to_string());
-                        }
-                        i += 1;
-                    } else {
-                        return Err("--session 缺少会话 ID 参数".into());
-                    }
-                }
-                "--anchor" => {
-                    if let Some(val) = args.get(i + 1) {
-                        pet_wing_anchor = Some(parse_anchor_xy(val)?);
-                        i += 1;
-                    } else {
-                        return Err("--anchor 缺少坐标参数".into());
-                    }
-                }
-                "--emotion-dry-run" => emotion_dry_run = true,
-                "--emotion-calibrate" | "--calibrate-emotion" => emotion_calibrate = true,
-                "--json" => dry_run_json = true,
-                "--bias" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            emotion_bias = Some(t.to_string());
-                        }
-                        i += 1;
-                    }
-                }
-                "--sens" | "--sensitivity" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            emotion_sens_overrides = Some(t.to_string());
-                        }
-                        i += 1;
-                    }
-                }
-                "--profile" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            emotion_profile_path = Some(PathBuf::from(t));
-                        }
-                        i += 1;
-                    }
-                }
-                "--save-profile" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            save_emotion_profile = Some(PathBuf::from(t));
-                        }
-                        i += 1;
-                    }
-                }
-                "--input" => {
-                    if let Some(val) = args.get(i + 1) {
-                        let t = val.trim();
-                        if !t.is_empty() {
-                            dry_run_input = Some(PathBuf::from(t));
-                        }
-                        i += 1;
-                    }
-                }
-                "--queries" => {
-                    if let Some(val) = args.get(i + 1) {
-                        dry_run_queries = val
-                            .split([',', '，'])
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        i += 1;
-                    }
-                }
-                "--limit" => {
-                    if let Some(val) = args.get(i + 1) {
-                        if let Ok(n) = val.trim().parse::<usize>() {
-                            dry_run_limit = n.clamp(5, 300);
-                        }
-                        i += 1;
-                    }
-                }
-                "--seed" => {
-                    if let Some(val) = args.get(i + 1) {
-                        if let Ok(n) = val.trim().parse::<u64>() {
-                            dry_run_seed = n;
-                        }
-                        i += 1;
-                    }
-                }
                 "--port" => {
                     if let Some(val) = args.get(i + 1) {
                         port = val
@@ -220,16 +95,6 @@ impl LaunchConfig {
                         token = Some(t);
                     }
                 }
-                arg if arg.starts_with("--session=") => {
-                    let t = arg["--session=".len()..].trim().to_string();
-                    if !t.is_empty() {
-                        pet_wing_session_id = Some(t);
-                    }
-                }
-                arg if arg.starts_with("--anchor=") => {
-                    let val = &arg["--anchor=".len()..];
-                    pet_wing_anchor = Some(parse_anchor_xy(val)?);
-                }
                 _ => {}
             }
             i += 1;
@@ -253,41 +118,9 @@ impl LaunchConfig {
             token,
             self_check,
             auto_start_core,
-            pet_mode,
-            pet_wing_mode,
-            pet_wing_session_id,
-            pet_wing_anchor,
-            emotion_dry_run,
-            emotion_calibrate,
-            dry_run_input,
-            dry_run_queries,
-            dry_run_limit,
-            dry_run_seed,
-            dry_run_json,
-            emotion_bias,
-            emotion_sens_overrides,
-            emotion_profile_path,
-            save_emotion_profile,
             app_root,
         })
     }
-}
-
-/// 解析 `--anchor x,y` 物理像素坐标（完整支持多显示器左副屏负坐标，如 `-1840,240`）。
-pub fn parse_anchor_xy(raw: &str) -> Result<[i32; 2], String> {
-    let trimmed = raw.trim();
-    let Some((xs, ys)) = trimmed.split_once(',') else {
-        return Err(format!("无效锚点坐标参数: {raw}（格式应为 x,y）"));
-    };
-    let x = xs
-        .trim()
-        .parse::<i32>()
-        .map_err(|_| format!("无效锚点 X 坐标: {raw}"))?;
-    let y = ys
-        .trim()
-        .parse::<i32>()
-        .map_err(|_| format!("无效锚点 Y 坐标: {raw}"))?;
-    Ok([x, y])
 }
 
 /// 严格校验目标 API URL：仅允许本机回环 HTTP 地址（防 SSRF / 凭据注入 / CRLF 注入）。
@@ -379,16 +212,150 @@ pub fn discover_app_root() -> Option<PathBuf> {
 fn is_agent_soul_root(dir: &Path) -> bool {
     dir.join("src").join("index.mjs").is_file()
         || dir.join("app").join("current.txt").is_file()
+        || (dir.join("current.txt").is_file() && dir.join("app").is_dir())
         || (dir.join("src").join("web").is_dir() && dir.join("package.json").is_file())
 }
 
-/// 自动解析分发版版本号目录 `app/<ver>` 或源码根本身。
+/// 解析合法的版本目录名（剔除 UTF-8 BOM 与空白，拦截路径穿越字符）。
+fn parse_clean_version_str(raw: &str) -> Option<String> {
+    let ver = raw.trim().trim_start_matches('\u{feff}').trim();
+    if ver.is_empty()
+        || ver.contains("..")
+        || ver.contains('/')
+        || ver.contains('\\')
+        || ver.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
+/// 解析严格 SemVer 核心三元组 `(major, minor, patch)`：
+/// 剥除空白与前导 `v`/`V`，忽略 `-prerelease` 与 `+build` 后缀，按数值逐段解析。
+pub fn parse_semver_core(ver: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = ver.trim().trim_start_matches('\u{feff}').trim();
+    let trimmed = trimmed.trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let core = no_build.split('-').next().unwrap_or(no_build).trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// 严格 SemVer 数值比较（剥除前导 `v`/`V` 并忽略 `-prerelease` / `+build` 后按 `major.minor.patch` 比较）。
+/// 若任一方无法解析为有效 SemVer，则回退为去前导 `v` 后的大小写不敏感字典序，绝不 panic。
+pub fn compare_semver(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_semver_core(a), parse_semver_core(b)) {
+        (Some(ta), Some(tb)) => ta.cmp(&tb),
+        _ => {
+            let na = a.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+            let nb = b.trim().trim_start_matches(['v', 'V']).to_ascii_lowercase();
+            na.cmp(&nb)
+        }
+    }
+}
+
+/// 轻量 SemVer 解析（兼容可选 `v`/`V` 前缀与 `-prerelease` 后缀），用于判断新旧版本大小。
+fn parse_semver_tuple(ver: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = ver.trim().trim_start_matches(['v', 'V']);
+    let (core, is_prerelease) = match trimmed.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (trimmed, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch, !is_prerelease))
+}
+
+/// 比较两个 SemVer 字符串：若 `candidate` 严格新于 `existing` 则返回 `true`。
+fn is_semver_newer(candidate: &str, existing: &str) -> bool {
+    match (parse_semver_tuple(candidate), parse_semver_tuple(existing)) {
+        (Some(a), Some(b)) => a > b,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// 原子写入 `app/current.txt`（UTF-8 无 BOM + `\n`），避免中途崩溃损坏版本指针。
+fn write_current_txt_atomic(target: &Path, version: &str) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let tmp = target.with_extension(format!("txt.{}.tmp", std::process::id()));
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(format!("{version}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    // Windows 下若目标文件已存在，fs::rename 在部分文件系统/权限下可能失败，先尝试直接 rename，失败后移除旧文件再 rename
+    if fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(target);
+        if let Err(e) = fs::rename(&tmp, target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 自愈 2.5.0 老升级脚本将新版本号误写到安装根目录 `current.txt` 而非 `app/current.txt` 的遗留问题：
+/// 若 `<root>/current.txt` 读出合法 `root_ver` 且 `<root>/app/<root_ver>/src/index.mjs` 真实存在，
+/// 而 `<root>/app/current.txt` 不存在或其版本号比 `root_ver` 更旧，则原子更新 `app/current.txt` 为 `root_ver\n`
+/// （UTF-8 无 BOM）并移除多余的根目录 `current.txt`。
+pub fn heal_misplaced_root_current_txt(app_root: &Path) -> bool {
+    let root_current = app_root.join("current.txt");
+    let Ok(raw_root) = fs::read_to_string(&root_current) else {
+        return false;
+    };
+    let Some(root_ver) = parse_clean_version_str(&raw_root) else {
+        return false;
+    };
+    let candidate_entry = app_root.join("app").join(&root_ver).join("src").join("index.mjs");
+    if !candidate_entry.is_file() {
+        return false;
+    }
+
+    let app_current = app_root.join("app").join("current.txt");
+    let existing_ver = fs::read_to_string(&app_current)
+        .ok()
+        .and_then(|s| parse_clean_version_str(&s));
+
+    let should_migrate = match existing_ver.as_deref() {
+        None => true,
+        Some(cur_ver) => is_semver_newer(&root_ver, cur_ver),
+    };
+    if !should_migrate {
+        return false;
+    }
+
+    if write_current_txt_atomic(&app_current, &root_ver).is_ok() {
+        let _ = fs::remove_file(&root_current);
+        return true;
+    }
+    false
+}
+
+/// 自动解析分发版版本号目录 `app/<ver>` 或源码根本身（自动执行 2.5.0 根目录 `current.txt` 自愈迁移）。
 pub fn resolve_code_dir(app_root: &Path) -> PathBuf {
+    let _ = heal_misplaced_root_current_txt(app_root);
     let current_txt = app_root.join("app").join("current.txt");
     if let Ok(raw) = fs::read_to_string(&current_txt) {
-        let ver = raw.trim().trim_start_matches('\u{feff}').trim();
-        if !ver.is_empty() && !ver.contains("..") && !ver.contains('/') && !ver.contains('\\') {
-            let ver_dir = app_root.join("app").join(ver);
+        if let Some(ver) = parse_clean_version_str(&raw) {
+            let ver_dir = app_root.join("app").join(&ver);
             if ver_dir.join("src").join("index.mjs").is_file() {
                 return ver_dir;
             }
@@ -428,23 +395,93 @@ pub fn discover_token(app_root: Option<&Path>) -> Option<String> {
     None
 }
 
-/// 按规范探测 Windows 系统 CJK 字体路径列表。
-pub fn discover_cjk_font_paths() -> Vec<PathBuf> {
+/// 收集本机字体搜索目录（优先用户已装现代字体目录，其次系统 Fonts 目录）。
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(local_app) = env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            let user_fonts = PathBuf::from(trimmed)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            if user_fonts.is_dir() {
+                dirs.push(user_fonts);
+            }
+        }
+    }
     let win_fonts = env::var("SystemRoot")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| PathBuf::from(s).join("Fonts"))
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\Fonts"));
+    if win_fonts.is_dir() {
+        dirs.push(win_fonts);
+    }
+    dirs
+}
 
-    let ordered = ["msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc"];
+fn discover_fonts_by_candidates(ordered: &[&str]) -> Vec<PathBuf> {
+    let dirs = font_search_dirs();
     let mut found = Vec::new();
     for name in ordered {
-        let p = win_fonts.join(name);
-        if p.is_file() {
-            found.push(p);
+        for dir in &dirs {
+            let p = dir.join(name);
+            if p.is_file() && !found.contains(&p) {
+                found.push(p);
+                break;
+            }
         }
     }
     found
+}
+
+/// 按规范探测 Windows 系统 CJK 常规体字体路径列表（优先 MiSans / HarmonyOS Sans / 微软雅黑）。
+pub fn discover_cjk_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "MiSans-Regular.ttf",
+        "MiSans-Normal.ttf",
+        "HarmonyOS_Sans_SC_Regular.ttf",
+        "msyh.ttc",
+        "msyhbd.ttc",
+        "simhei.ttf",
+        "simsun.ttc",
+    ])
+}
+
+/// 探测真 Bold 字重 CJK 字体路径列表（优先 MiSans Bold / HarmonyOS Sans Bold / 微软雅黑粗体）。
+pub fn discover_bold_cjk_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "MiSans-Bold.ttf",
+        "MiSans-Semibold.ttf",
+        "HarmonyOS_Sans_SC_Bold.ttf",
+        "msyhbd.ttc",
+        "simhei.ttf",
+    ])
+}
+
+/// 探测等宽代码 / 遥测字体路径列表（优先 Cascadia Mono / JetBrains Mono / Consolas）。
+pub fn discover_mono_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "CascadiaMono.ttf",
+        "CascadiaCode.ttf",
+        "JetBrainsMono-Regular.ttf",
+        "JetBrainsMonoNL-Regular.ttf",
+        "consola.ttf",
+        "lucon.ttf",
+    ])
+}
+
+/// 探测展示衬线字体路径列表（优先思源宋体 / 华文宋体 / 宋体，用于宋韵宣纸大标题与引文）。
+pub fn discover_serif_font_paths() -> Vec<PathBuf> {
+    discover_fonts_by_candidates(&[
+        "SourceHanSerifCN-Regular.otf",
+        "SourceHanSerifSC-Regular.otf",
+        "NotoSerifCJKsc-Regular.otf",
+        "STSONG.TTF",
+        "simsun.ttc",
+        "simfang.ttf",
+    ])
 }
 
 /// Live2D 纹理及深空墨曜背景的本地路径清单（全部支持多路径探测与优雅回退）。
@@ -563,14 +600,41 @@ pub fn discover_assets(app_root: Option<&Path>) -> AssetManifest {
     }
 }
 
-/// 编译期内嵌的官方应用图标（256x256 PNG），避免依赖外部磁盘路径或默认系统白纸图标。
-const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../build/assets/agentsoul-256.png");
+/// 编译期内嵌的官方液璃星鲸应用图标（256x256 PNG），覆盖窗口标题栏、系统托盘与顶栏品牌 Logo。
+pub const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../assets/agentsoul-prism-256.png");
 
-/// 将编译期内嵌的官方图标 PNG 解码为 RGBA8 `egui::IconData`，
+/// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 `egui::ColorImage`，供顶栏左上角品牌图标无磁盘兜底。
+pub fn load_embedded_app_icon_color_image() -> Option<egui::ColorImage> {
+    let icon = decode_icon_png(EMBEDDED_APP_ICON_PNG)?;
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    ))
+}
+
+/// 将编译期内嵌的官方默认大肥鱼图标 PNG 解码为 RGBA8 `egui::IconData`，
 /// 供主程序入口 `ViewportBuilder::default().with_icon(...)` 挂载窗口与任务栏图标。
 #[allow(dead_code)]
 pub fn load_embedded_app_icon() -> Option<egui::IconData> {
     decode_icon_png(EMBEDDED_APP_ICON_PNG)
+}
+
+/// 运行期公私双轨窗口图标加载器：
+/// 优先通过 `V22AssetLocator::resolve_app_icon(256)` 探测本机私享皮肤覆盖（如命中则切换为私享图标）；
+/// 未命中或磁盘读取失败时自动回退至编译期内嵌的公开默认大肥鱼旗舰图标。
+#[allow(dead_code)]
+pub fn load_runtime_app_icon(app_root: Option<&Path>) -> Option<egui::IconData> {
+    let locator = crate::ui_assets::V22AssetLocator::discover(app_root);
+    if let Some((icon_path, is_private)) = locator.resolve_app_icon(256) {
+        if is_private {
+            if let Ok(bytes) = fs::read(&icon_path) {
+                if let Some(icon) = decode_icon_png(&bytes) {
+                    return Some(icon);
+                }
+            }
+        }
+    }
+    load_embedded_app_icon()
 }
 
 fn decode_icon_png(bytes: &[u8]) -> Option<egui::IconData> {
@@ -615,53 +679,73 @@ mod tests {
     }
 
     #[test]
-    fn phase1_pet_wing_cli_parses_session_and_negative_anchor() {
-        let args = vec![
-            "AgentSoulNative.exe".to_string(),
-            "--pet-wing".to_string(),
-            "--port".to_string(),
-            "7388".to_string(),
-            "--no-autostart".to_string(),
-            "--session".to_string(),
-            "sess_pet_42".to_string(),
-            "--anchor".to_string(),
-            "-1840,240".to_string(),
-        ];
-        let cfg = LaunchConfig::parse_from(&args, |_| None).expect("parse --pet-wing args");
-        assert!(cfg.pet_wing_mode);
-        assert!(!cfg.pet_mode);
-        assert!(!cfg.auto_start_core);
-        assert_eq!(cfg.port, 7388);
-        assert_eq!(cfg.pet_wing_session_id.as_deref(), Some("sess_pet_42"));
-        assert_eq!(cfg.pet_wing_anchor, Some([-1840, 240]));
+    fn resolve_code_dir_heals_misplaced_root_current_txt_safely() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "as-desktop-current-txt-heal-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
 
-        // 等号写法与双负坐标同样支持
-        let eq_args = vec![
-            "AgentSoulNative.exe".to_string(),
-            "--pet-wing".to_string(),
-            "--session=sess_eq".to_string(),
-            "--anchor=-2560,-120".to_string(),
-        ];
-        let cfg2 = LaunchConfig::parse_from(&eq_args, |_| None).expect("parse = forms");
-        assert!(cfg2.pet_wing_mode);
-        assert_eq!(cfg2.pet_wing_session_id.as_deref(), Some("sess_eq"));
-        assert_eq!(cfg2.pet_wing_anchor, Some([-2560, -120]));
+        // 1. 2.5.0 老升级脚本遗留：app/current.txt 仍为 2.5.0，根目录 current.txt 写了 3.1.0（含 BOM），app/3.1.0/src/index.mjs 存在
+        let old_entry = tmp_root.join("app").join("2.5.0").join("src").join("index.mjs");
+        let new_entry = tmp_root.join("app").join("3.1.0").join("src").join("index.mjs");
+        fs::create_dir_all(old_entry.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_entry.parent().unwrap()).unwrap();
+        fs::write(&old_entry, "// old core").unwrap();
+        fs::write(&new_entry, "// new core").unwrap();
+        fs::write(tmp_root.join("app").join("current.txt"), "2.5.0\n").unwrap();
+        fs::write(tmp_root.join("current.txt"), "\u{feff}3.1.0\r\n").unwrap();
 
-        // 非法锚点报错
-        let bad_args = vec![
-            "AgentSoulNative.exe".to_string(),
-            "--pet-wing".to_string(),
-            "--anchor".to_string(),
-            "not-a-coord".to_string(),
-        ];
-        assert!(LaunchConfig::parse_from(&bad_args, |_| None).is_err());
+        let resolved = resolve_code_dir(&tmp_root);
+        assert_eq!(resolved, tmp_root.join("app").join("3.1.0"));
+        let healed_bytes = fs::read(tmp_root.join("app").join("current.txt")).unwrap();
+        assert_eq!(
+            healed_bytes, b"3.1.0\n",
+            "app/current.txt must be UTF-8 without BOM + LF"
+        );
+        assert!(
+            !tmp_root.join("current.txt").exists(),
+            "misplaced root current.txt should be removed after migration"
+        );
 
-        // 常规 --pet 启动不受影响
-        let pet_args = vec!["AgentSoulNative.exe".to_string(), "--pet".to_string()];
-        let pet_cfg = LaunchConfig::parse_from(&pet_args, |_| None).expect("parse --pet");
-        assert!(pet_cfg.pet_mode);
-        assert!(!pet_cfg.pet_wing_mode);
-        assert!(pet_cfg.pet_wing_session_id.is_none());
-        assert!(pet_cfg.pet_wing_anchor.is_none());
+        // 2. 根目录 current.txt 版本更旧（2.4.0 < 3.1.0）-> 绝不降级 app/current.txt
+        let older_entry = tmp_root.join("app").join("2.4.0").join("src").join("index.mjs");
+        fs::create_dir_all(older_entry.parent().unwrap()).unwrap();
+        fs::write(&older_entry, "// older").unwrap();
+        fs::write(tmp_root.join("current.txt"), "2.4.0\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(
+            fs::read_to_string(tmp_root.join("app").join("current.txt")).unwrap(),
+            "3.1.0\n"
+        );
+
+        // 3. 根目录 current.txt 指向不存在的目录或路径穿越 -> 拒绝迁移
+        fs::write(tmp_root.join("current.txt"), "9.9.9\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        fs::write(tmp_root.join("current.txt"), "../evil\n").unwrap();
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+
+        // 4. app/current.txt 缺失时也能自动从根 current.txt 自愈创建
+        fs::remove_file(tmp_root.join("app").join("current.txt")).unwrap();
+        fs::write(tmp_root.join("current.txt"), "3.1.0").unwrap();
+        assert!(is_agent_soul_root(&tmp_root));
+        assert_eq!(resolve_code_dir(&tmp_root), tmp_root.join("app").join("3.1.0"));
+        assert_eq!(fs::read(tmp_root.join("app").join("current.txt")).unwrap(), b"3.1.0\n");
+        assert!(!tmp_root.join("current.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn compare_semver_handles_numeric_ordering_and_prefixes() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_semver("3.1.1", "3.0.1"), Ordering::Greater);
+        assert_eq!(compare_semver("3.2.0", "3.1.1"), Ordering::Greater);
+        assert_eq!(compare_semver("3.1.10", "3.1.2"), Ordering::Greater);
+        assert_eq!(compare_semver("3.2.0", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("v3.2.0", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("v3.2.0-rc.1", "3.2.0"), Ordering::Equal);
+        assert_eq!(compare_semver("3.0.1", "3.1.1"), Ordering::Less);
+        assert_eq!(compare_semver("2.9.9", "3.0.0"), Ordering::Less);
     }
 }

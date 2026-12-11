@@ -1,0 +1,1338 @@
+// src/memory/echo-kernel.mjs —— AgentSoul v3.0 统一记忆神经总线（EchoMemoryKernel）
+// ============================================================================
+// 将 ECHO v3.0 全栈子引擎收编为唯一中枢，彻底消除孤立模块与重复查库：
+//   1. L0 脊髓反射弧 (<5ms) + L1 四路混合直觉 (FTS5/Vector/Ledger/Bridge-2Hop + CRAG) + L2 海马体深潜 (ONNX Reranker)；
+//   2. 与换气 v3.0 双向契约：自动避让当前热工作集 activePtrs（零重复灌入），优先回页刚被换出的 pagedOutPtrs；
+//   3. 微观适应度真实闭环：每轮对话结束后 observeOutcome() 自动判定采纳/无视，驱动晋升 L0 或沉降 L2_dormant（原话永不删）；
+//   4. 宏观 Darwin-ECHO 权重竞争进化 + LLM 判官双序盲评（默认关闭自动烧额度，仅手动触发或用户显式开启每周开关，强脱敏、单轮 ≤ 20 题、20 代一键回滚）；
+//   5. 统一 echo_trace 实时遥测环形缓冲，供桌面端与 Web 端「ECHO 神经观测台」毫秒级可视化。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { openMetaStore } from '../db/index.mjs';
+import { resolveMetaDbPath } from '../db/meta-path.mjs';
+import {
+  echoHybridSearch,
+  setDefaultEchoGenome,
+  getDefaultEchoGenome,
+} from '../db/echo-hybrid-search.mjs';
+import { createReflexArcEngine, REFLEX_MODES } from '../db/echo-reflex.mjs';
+import { createMemoryFitnessStore, FITNESS_TIERS } from '../db/echo-fitness.mjs';
+import {
+  DEFAULT_ECHO_GENOME,
+  HARD_LLM_JUDGE_MAX_CASES,
+  loadActiveGenome,
+  rollbackGenome,
+  runEvolutionCycle,
+  createOpenAiCompatibleLlmJudge,
+  getGenomeFilePath,
+} from '../db/echo-evolution.mjs';
+import { getDefaultRerankerManager, createOnnxReranker } from '../db/echo-reranker.mjs';
+import {
+  classifyEchoText,
+  isInjectedText,
+  isSecondhandTranscript,
+  stripPromptWrappers,
+} from '../db/echo-injection-guard.mjs';
+import {
+  scanEchoHygiene,
+  purifyEchoHygiene,
+  restoreEchoHygiene,
+  getHygieneSummary,
+} from './echo-hygiene.mjs';
+import {
+  listLedgerConditions,
+  setLedgerCondition,
+} from './echo-conditions.mjs';
+import { createBlindspotStore } from './echo-blindspot.mjs';
+import { createDefaultDarwinEvaluator } from './darwin-evaluator.mjs';
+import {
+  getDefaultEmbedderManager,
+  hasWindowVectorsForTier,
+} from './echo-embedder-manager.mjs';
+import { createEchoEmbedder } from '../../tools/echo-embed.mjs';
+
+export { stripPromptWrappers, classifyEchoText, isInjectedText, isSecondhandTranscript };
+
+const MAX_RECENT_TRACES = 60;
+const MAX_PENDING_TRACES = 128;
+const WEEKLY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function safeId(prefix = 'etr') {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function normalizePtr(ptr) {
+  return String(ptr || '').trim();
+}
+
+function canonicalPtrKey(ptr) {
+  const s = normalizePtr(ptr);
+  if (!s) return '';
+  return s.replace(/^(?:v4log|log):/i, 'log:');
+}
+
+function compactForOverlap(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[\s\u3000`*_~>#|[\]()（）「」『』【】""''.,!?;:，。！？；：、\-—]/g, '');
+}
+
+/**
+ * 判定召回条目是否属于「自我引用回声室 / 注入面 / 二手合帧转录污染（Self-Echo / Wrapper Pollution）」：
+ *   1. 复用 echo-injection-guard.mjs 单一真相源拦截注入面与二手跨会话群聊转录（权威《墨》除外）；
+ *   2. 属于普通对话日志且与本轮 query 正文高度重合（如刚贴入/刚复述的同一段话）。
+ */
+export function isSelfEchoMemory(item, queryText) {
+  if (!item) return false;
+  const raw = String(item.snippet || item.text || '').trim();
+  if (!raw) return false;
+
+  const ptr = normalizePtr(item.ptr || item.key);
+  const isLedger = /^(?:墨:|mo:|ledger:)/i.test(ptr) || item.source === 'ledger' || item.kind === 'mo_ledger';
+
+  // 即使在任何日志/摘要面，ECHO 注入块头也绝不喂回
+  const cls = classifyEchoText(raw);
+  if (cls.kind === 'injection' && (!isLedger || /\[ECHO\s+L[012]/.test(raw))) {
+    return true;
+  }
+
+  // 权威《墨》规则与台账永不按字面复述或包装特征误杀
+  if (isLedger) return false;
+
+  // 二手跨会话群聊/私聊合帧转录不作为一手回声喂回
+  if (cls.kind === 'secondhand_transcript') {
+    return true;
+  }
+
+  const qNorm = compactForOverlap(stripPromptWrappers(queryText, { forQuery: true }));
+  const sNorm = compactForOverlap(stripPromptWrappers(raw));
+  if (qNorm.length < 24 || sNorm.length < 18) return false;
+
+  // 若摘录的连续核心段直接被当前 query 包含，或 query 绝大部分直接落在该日志条内
+  const probeLen = Math.min(32, sNorm.length);
+  if (probeLen >= 20 && qNorm.includes(sNorm.slice(0, probeLen))) return true;
+  if (qNorm.length <= 240 && sNorm.includes(qNorm)) return true;
+
+  // 4-gram Jaccard / containment 判定（专抓粘贴半段分析或刚复述文本）
+  const qGrams = new Set();
+  for (let i = 0; i <= qNorm.length - 4; i += 1) qGrams.add(qNorm.slice(i, i + 4));
+  if (qGrams.size < 8) return false;
+  let hits = 0;
+  const sGramsCount = Math.max(1, sNorm.length - 3);
+  const sampleStep = sGramsCount > 120 ? Math.floor(sGramsCount / 120) : 1;
+  let sampled = 0;
+  for (let i = 0; i <= sNorm.length - 4; i += sampleStep) {
+    sampled += 1;
+    if (qGrams.has(sNorm.slice(i, i + 4))) hits += 1;
+  }
+  return sampled >= 8 && (hits / sampled) >= 0.6;
+}
+
+const CITE_EN_STOP = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'been', 'will',
+  'your', 'into', 'about', 'more', 'some', 'when', 'what', 'where', 'which',
+  'should', 'would', 'could', 'there', 'their', 'http', 'https', 'json', 'true',
+  'false', 'null', 'undefined', 'error', 'config', 'status', 'default', 'check',
+  'file', 'line', 'code', 'data', 'test', 'mode', 'user', 'system', 'info',
+]);
+
+const CITE_ZH_STOP_CHUNKS = new Set([
+  '以下内容', '需要注意', '可以参考', '建议检查', '已经完成', '没有问题', '排查记录',
+  '配置说明', '注意事项', '系统运行', '默认配置', '相关记忆', '历史记录', '目前状态',
+]);
+
+function extractReplyTokens(text) {
+  const s = String(text || '').toLowerCase();
+  const out = new Set();
+  for (const m of s.matchAll(/[a-z0-9_./:-]{3,}/g)) {
+    const tok = m[0];
+    if (!CITE_EN_STOP.has(tok)) out.add(tok);
+  }
+  return out;
+}
+
+/**
+ * 判定一条记忆在助手回复中是否被实际采纳引用（v3.2.0 校准：排除停用词与提问词泄漏）：
+ *   - 显式包含门牌 ptr，或
+ *   - 命中该记忆中（且非用户提问已自带泄漏的）精确符号，或
+ *   - 命中该记忆相对用户提问新增的 >= 2 个高区分度技术词或中文实词短语。
+ */
+export function isMemoryCitedInReply(item, replyText, replyTokens = null, queryText = '') {
+  const reply = String(replyText || '');
+  if (!reply || !item) return false;
+  const replyLow = reply.toLowerCase();
+  const ptr = normalizePtr(item.ptr);
+  if (ptr && reply.includes(ptr)) return true;
+
+  const qRaw = String(queryText || '');
+  const qLow = qRaw.toLowerCase();
+  const qToks = qRaw ? extractReplyTokens(qRaw) : new Set();
+
+  const syms = Array.isArray(item.exactSymbolsMatched) ? item.exactSymbolsMatched : [];
+  for (const sym of syms) {
+    const clean = String(sym || '').replace(/~$/, '').toLowerCase();
+    if (clean.length >= 3 && !CITE_EN_STOP.has(clean) && !qLow.includes(clean) && replyLow.includes(clean)) {
+      return true;
+    }
+  }
+
+  const snippet = String(item.snippet || item.text || '').trim();
+  if (!snippet) return false;
+  const rToks = replyTokens || extractReplyTokens(reply);
+  const itemToks = extractReplyTokens(snippet);
+  let sharedTech = 0;
+  for (const t of itemToks) {
+    if (t.length >= 4 && !CITE_EN_STOP.has(t) && !qToks.has(t) && !qLow.includes(t) && rToks.has(t)) {
+      sharedTech += 1;
+      if (sharedTech >= 2) return true;
+    }
+  }
+
+  // 中文实词片段检查：排除提问词泄漏与通用停用短语，切出 >= 4 连续汉字短语，合并新增技术词+中文实词命中 >= 2 即判采纳
+  const zhChunks = snippet.match(/[\u4e00-\u9fff]{4,10}/g) || [];
+  let zhHits = 0;
+  for (const ch of zhChunks.slice(0, 12)) {
+    const probe = ch.slice(0, 4);
+    if (CITE_ZH_STOP_CHUNKS.has(probe)) continue;
+    if (qRaw && qRaw.includes(probe)) continue;
+    if (reply.includes(probe)) {
+      zhHits += 1;
+      if (sharedTech + zhHits >= 2) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 渲染注入 <runtime_tail> 的紧凑 ECHO 反射弧记忆段（不污损前缀缓存）。
+ */
+export function formatReflexTailSection(recallResult) {
+  if (!recallResult) return null;
+  if (recallResult.abstained) {
+    if (recallResult.blindspotAdvisory) {
+      return {
+        id: 'echo-reflex-kernel',
+        title: 'ECHO v3.1 认知盲区自检',
+        text: `[ECHO L1 认知盲区自检 · ${Number(recallResult.ms || 0)}ms] ${String(recallResult.blindspotAdvisory)}`,
+      };
+    }
+    return null;
+  }
+  if (!Array.isArray(recallResult.results) || recallResult.results.length === 0) {
+    return null;
+  }
+  const stage = recallResult.stage || 'L1';
+  const verdict = recallResult.verdict || 'high';
+  const topItems = recallResult.results.slice(0, verdict === 'ambiguous' ? 2 : 3);
+
+  const lines = [];
+  if (stage === 'L0') {
+    lines.push(`[ECHO L0 脊髓反射 · ${recallResult.ms}ms] 以下高确定性约束/记忆已自动短路唤起：`);
+  } else if (verdict === 'ambiguous') {
+    lines.push(`[ECHO ${stage} 弱相关门牌线索 · ${recallResult.ms}ms] 仅附门牌不灌正文，如需核实请调用 soul_echo_open：`);
+  } else {
+    lines.push(`[ECHO ${stage} 神经召回 · ${recallResult.ms}ms · conf=${Number(recallResult.confidence || 0).toFixed(2)}]`);
+  }
+
+  for (let i = 0; i < topItems.length; i += 1) {
+    const it = topItems[i];
+    const flags = [];
+    if (it.pagedInFromCold) flags.push('冷库回页');
+    if (it.superseded) flags.push('已废止旧结论');
+    if (it.bridgedVia && it.bridgedVia.length) flags.push('2-hop:' + it.bridgedVia[0]);
+    if (it.fitnessTier === FITNESS_TIERS.L0) flags.push('L0金牌');
+    const tag = flags.length ? ` [${flags.join(' · ')}]` : '';
+    if (verdict === 'ambiguous' && stage !== 'L0') {
+      lines.push(`  ${i + 1}. 门牌 ${it.ptr || it.key}${tag}（score=${Number(it.score || 0).toFixed(4)}）`);
+    } else {
+      const cleanedSnip = stripPromptWrappers(it.snippet || it.text || '');
+      const snip = String(cleanedSnip || it.snippet || it.text || '').replace(/\s+/g, ' ').slice(0, 220);
+      lines.push(`  ${i + 1}. ${it.ptr || it.key}${tag}: ${snip}`);
+    }
+  }
+
+  if (Array.isArray(recallResult.supersededWarnings) && recallResult.supersededWarnings.length > 0) {
+    lines.push('  ⚠ 废止告警：' + recallResult.supersededWarnings.slice(0, 2).join('；'));
+  }
+
+  return {
+    id: 'echo-reflex-kernel',
+    title: 'ECHO v3 神经记忆反射',
+    text: lines.join('\n'),
+  };
+}
+
+/**
+ * 创建统一记忆神经总线实例（EchoMemoryKernel）。
+ */
+export function createEchoMemoryKernel(options = {}) {
+  const isReadonly = options.readonly === true;
+  const dataDir = isReadonly ? null : (options.dataDir || null);
+  const config = options.config || {};
+  const metaPathResolver = typeof options.resolveMetaPath === 'function'
+    ? options.resolveMetaPath
+    : () => options.metaDbPath || resolveMetaDbPath(config);
+  const fitnessPath = isReadonly ? null : (options.fitnessPath || (dataDir ? path.join(dataDir, 'echo-fitness.json') : null));
+  const genomeDir = isReadonly ? null : (options.genomeDir || dataDir || null);
+  const modelsRoot = options.modelsRoot
+    || (config?.memory?.modelsRoot)
+    || (options.dataDir ? path.join(path.dirname(options.dataDir), 'models') : null);
+
+  // 1. 初始化微观适应度持久化仓库 & ECHO v3.1 独立元认知盲区地图（只读模式下零写盘）
+  const fitnessStore = options.fitnessStore || createMemoryFitnessStore({
+    filePath: fitnessPath,
+    inMemory: isReadonly || !fitnessPath,
+  });
+  const blindspotStore = options.blindspotStore || createBlindspotStore({
+    dataDir: isReadonly ? null : dataDir,
+    filePath: isReadonly ? null : (options.blindspotPath || null),
+  });
+  const embedderManager = options.embedderManager
+    || (dataDir ? getDefaultEmbedderManager(dataDir, { modelsRoot, resolveDbPath: metaPathResolver }) : null);
+  const embedderFactory = typeof options.embedderFactory === 'function'
+    ? options.embedderFactory
+    : (tier) => createEchoEmbedder({ tier, dataDir, modelsRoot });
+  const cachedEmbedderByTier = new Map();
+  let lastHygieneScan = null;
+  let recentNegativeConditionExcluded = 0;
+
+  // 2. 加载并热注入活跃 Darwin 基因组（若有历史优胜基因则立刻生效）
+  let activeGenomeState = {
+    genome: { ...DEFAULT_ECHO_GENOME },
+    generation: 0,
+    history: [],
+    source: 'default',
+  };
+  if (genomeDir) {
+    try {
+      const loaded = loadActiveGenome(genomeDir);
+      if (loaded && loaded.genome) {
+        activeGenomeState = { ...loaded, source: loaded.exists ? 'disk' : 'default' };
+        setDefaultEchoGenome(loaded.genome);
+      }
+    } catch { /* 保持默认基因 */ }
+  }
+
+  // 3. 初始化 L0/L1/L2 反射弧引擎（不持久化短暂打开随后关闭的 readonly db 句柄）
+  let reflexEngine = null;
+  let lastDbPath = null;
+  let lastRefreshAt = 0;
+  let cachedOnnxReranker = null;
+  let cachedOnnxTier = null;
+
+  // 4. 实时可观测统计与追踪缓冲
+  const recentTraces = [];
+  const pendingTraces = new Map(); // traceId -> { traceId, sessionId, query, items, at }
+  const counters = {
+    totalRecalls: 0,
+    l0ShortCircuits: 0,
+    l1Recalls: 0,
+    l2DeepRecalls: 0,
+    cragHigh: 0,
+    cragAmbiguous: 0,
+    cragAbstain: 0,
+    dedupedByActivePtrs: 0,
+    selfEchoFiltered: 0,
+    coldPageIns: 0,
+    rerankerApplied: 0,
+    outcomesObserved: 0,
+    citationsRecorded: 0,
+    ignoresRecorded: 0,
+    promotionsToL0: 0,
+    demotionsToDormant: 0,
+    hygieneFilteredTotal: 0,
+    negativeConditionExcluded: 0,
+    blindspotHits: 0,
+  };
+
+  // Darwin-ECHO 策略配置（严格默认关闭自动烧额度，遵循用户拍板的选项 A）
+  const darwinPolicy = {
+    autoWeeklyEnabled: Boolean(config?.echo?.darwin?.autoWeeklyEnabled === true),
+    maxJudgeCases: Math.min(
+      HARD_LLM_JUDGE_MAX_CASES,
+      Math.max(1, Number(config?.echo?.darwin?.maxJudgeCases) || HARD_LLM_JUDGE_MAX_CASES),
+    ),
+    lastEvolutionAt: null,
+    lastEvolutionSummary: null,
+    running: false,
+  };
+
+  let weeklyTimer = null;
+  let cachedReadonlyStore = null;
+  let cachedReadonlyDbPath = null;
+
+  function closeCachedReadonlyStore() {
+    if (cachedReadonlyStore) {
+      try { cachedReadonlyStore.close(); } catch {}
+      cachedReadonlyStore = null;
+      cachedReadonlyDbPath = null;
+    }
+  }
+
+  function withReadonlyDb(fn) {
+    if (options.db) return fn(options.db);
+    const dbPath = metaPathResolver();
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      closeCachedReadonlyStore();
+      return null;
+    }
+    if (cachedReadonlyStore && cachedReadonlyDbPath !== dbPath) {
+      closeCachedReadonlyStore();
+    }
+    if (!cachedReadonlyStore) {
+      cachedReadonlyStore = openMetaStore({ path: dbPath, mode: 'readonly' });
+      cachedReadonlyDbPath = dbPath;
+    }
+    try {
+      return fn(cachedReadonlyStore.db, dbPath);
+    } catch (err) {
+      // 若底层连接异常（如外部重建替换文件导致句柄失效），关闭后重试一次新鲜连接
+      closeCachedReadonlyStore();
+      if (fs.existsSync(dbPath)) {
+        cachedReadonlyStore = openMetaStore({ path: dbPath, mode: 'readonly' });
+        cachedReadonlyDbPath = dbPath;
+        return fn(cachedReadonlyStore.db, dbPath);
+      }
+      throw err;
+    }
+  }
+
+  function withReadwriteDb(fn) {
+    if (options.db) return fn(options.db, lastDbPath);
+    const dbPath = metaPathResolver();
+    if (!dbPath || !fs.existsSync(dbPath)) {
+      throw Object.assign(new Error('ECHO 索引库尚未建立（meta.sqlite 不存在）'), { code: 'ECHO_INDEX_MISSING' });
+    }
+    const store = openMetaStore({ path: dbPath, mode: 'readwrite' });
+    try {
+      return fn(store.db, dbPath);
+    } finally {
+      try { store.close(); } catch {}
+    }
+  }
+
+  function ensureReflexEngine(db, dbPath) {
+    const retainDb = Boolean(options.db);
+    const needInit = !reflexEngine || (dbPath && dbPath !== lastDbPath);
+    if (needInit) {
+      if (reflexEngine && typeof reflexEngine.dispose === 'function') {
+        try { reflexEngine.dispose(); } catch {}
+      }
+      reflexEngine = createReflexArcEngine({
+        db: retainDb ? db : null,
+        fitnessStore,
+        defaultSearchOptions: {
+          genome: activeGenomeState.genome || getDefaultEchoGenome() || DEFAULT_ECHO_GENOME,
+        },
+      });
+      if (!retainDb && db && typeof reflexEngine.refreshL0Index === 'function') {
+        reflexEngine.refreshL0Index(db, undefined, { retainDb: false });
+      }
+      lastDbPath = dbPath || lastDbPath;
+      lastRefreshAt = Date.now();
+    } else if (Date.now() - lastRefreshAt > 60_000) {
+      try {
+        if (typeof reflexEngine.refreshL0Index === 'function') {
+          reflexEngine.refreshL0Index(db, undefined, { retainDb });
+        }
+        lastRefreshAt = Date.now();
+      } catch {}
+    }
+    return reflexEngine;
+  }
+
+  async function resolveOptionalRerankerFn(stage, verdict) {
+    if (typeof options.rerankerFn === 'function') return options.rerankerFn;
+    if (stage !== 'L2' && verdict !== 'ambiguous') return null;
+    try {
+      const rerankDataDir = dataDir || (modelsRoot ? path.dirname(modelsRoot) : null);
+      if (!options.rerankerManager && !rerankDataDir) return null;
+      const mgr = options.rerankerManager || getDefaultRerankerManager(rerankDataDir);
+      const status = await mgr.getStatus({ forceRefreshHardware: false });
+      const installedTier = status && status.activeInstalledTier && status.activeInstalledTier !== 'off'
+        ? status.activeInstalledTier
+        : null;
+      if (!installedTier) return null;
+      if (!cachedOnnxReranker || cachedOnnxTier !== installedTier) {
+        if (cachedOnnxReranker && typeof cachedOnnxReranker.dispose === 'function') {
+          try { await cachedOnnxReranker.dispose(); } catch {}
+        }
+        cachedOnnxReranker = createOnnxReranker({
+          dataDir: rerankDataDir || mgr.dataDir,
+          preferredTier: installedTier,
+        });
+        cachedOnnxTier = installedTier;
+      }
+      const onnx = cachedOnnxReranker;
+      if (!onnx || typeof onnx.rerank !== 'function') return null;
+      return async (q, cands) => {
+        const rr = await onnx.rerank(q, cands);
+        if (!rr || !rr.reranked || !Array.isArray(rr.items)) return [];
+        return rr.items.map((it) => ({
+          index: Number.isInteger(it.index)
+            ? it.index
+            : (Number.isInteger(it.originalRank) ? it.originalRank - 1 : undefined),
+          key: it.key,
+          ptr: it.ptr,
+          score: Number(it.rerankScore !== undefined ? it.rerankScore : it.score),
+        }));
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function resolveActiveEmbedder(db, explicitEmbedder, vectorDb = null) {
+    if (explicitEmbedder) return { embedder: explicitEmbedder, tier: explicitEmbedder.tier || null };
+    if (!embedderManager) return { embedder: null, tier: null };
+    try {
+      const effectiveTier = embedderManager.getEffectiveSearchTier(db, { vectorDb });
+      const hasVecs = effectiveTier === 'qwen3-0.6b'
+        ? true
+        : hasWindowVectorsForTier(db, 'bge-small-zh', { vectorDb });
+      if (!hasVecs) return { embedder: null, tier: effectiveTier };
+      let promise = cachedEmbedderByTier.get(effectiveTier);
+      if (!promise) {
+        promise = Promise.resolve().then(() => embedderFactory(effectiveTier));
+        cachedEmbedderByTier.set(effectiveTier, promise);
+        promise.catch(() => {
+          if (cachedEmbedderByTier.get(effectiveTier) === promise) {
+            cachedEmbedderByTier.delete(effectiveTier);
+          }
+        });
+      }
+      const loaded = await promise;
+      return { embedder: loaded || null, tier: effectiveTier };
+    } catch {
+      return { embedder: null, tier: null };
+    }
+  }
+
+  function recordTrace(trace) {
+    recentTraces.unshift(trace);
+    if (recentTraces.length > MAX_RECENT_TRACES) recentTraces.length = MAX_RECENT_TRACES;
+  }
+
+  /**
+   * 统一神经召回入口：L0 (<5ms) -> L1 (四路 RRF + CRAG) -> (按需 L2 + P1 Reranker)
+   * 同时执行换气 v3 双向契约（过滤已在热窗的 activePtrs、标记刚换出的 pagedOutPtrs）。
+   */
+  async function recall({
+    sessionId = 'default',
+    query = '',
+    stage = 'auto',
+    limit = 6,
+    activePtrs = [],
+    pagedOutPtrs = [],
+    embedder = options.embedder || null,
+    vectorDb = options.vectorDb || null,
+    viewer = undefined,
+    forceDeep = false,
+  } = {}) {
+    const rawQ = String(query || '').trim();
+    const q = stripPromptWrappers(rawQ, { forQuery: true }) || rawQ;
+    const t0 = Date.now();
+    const traceId = safeId('etr');
+
+    if (!q) {
+      return {
+        ok: true,
+        traceId,
+        stage: 'NONE',
+        verdict: 'abstain',
+        abstained: true,
+        abstainReason: 'empty_query',
+        confidence: 0,
+        results: [],
+        supersededWarnings: [],
+        ms: 0,
+      };
+    }
+
+    counters.totalRecalls += 1;
+    const activeSet = new Set((Array.isArray(activePtrs) ? activePtrs : []).map(canonicalPtrKey).filter(Boolean));
+    const pagedOutSet = new Set((Array.isArray(pagedOutPtrs) ? pagedOutPtrs : []).map(canonicalPtrKey).filter(Boolean));
+    const genome = activeGenomeState.genome || getDefaultEchoGenome() || DEFAULT_ECHO_GENOME;
+
+    let out = null;
+    const execRecall = async (db, dbPath) => {
+      const engine = ensureReflexEngine(db, dbPath);
+      const effectiveMode = forceDeep || stage === 'L2'
+        ? REFLEX_MODES.DEEP
+        : (stage === 'L0' ? REFLEX_MODES.REFLEX_ONLY : REFLEX_MODES.AUTO);
+
+      const rerankerFn = await resolveOptionalRerankerFn(
+        effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1',
+        null,
+      );
+      const { embedder: resolvedEmbedder } = await resolveActiveEmbedder(db, embedder, vectorDb);
+
+      let res;
+      if (typeof engine.evokeMemory === 'function') {
+        res = await engine.evokeMemory(q, {
+          db,
+          mode: effectiveMode,
+          limit: Math.max(limit + activeSet.size, limit),
+          embedder: resolvedEmbedder,
+          vectorDb,
+          rerankerFn,
+          viewer,
+          genome,
+          ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
+        });
+      } else {
+        res = await echoHybridSearch(db, q, {
+          limit: Math.max(limit + activeSet.size, limit),
+          embedder: resolvedEmbedder,
+          vectorDb,
+          rerankerFn,
+          viewer,
+          genome,
+          ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
+        });
+      }
+
+      // Step 2.3 修复：当 L1（含 L1_amygdala）判定 ambiguous 时，真正触发可选 ONNX Reranker 精排二审！
+      const preStage = String(res?.levelUsed || res?.level || res?.stage || '').toUpperCase();
+      const preVerdict = res?.verdict || res?.crag?.verdict || null;
+      if (preStage.startsWith('L1') && preVerdict === 'ambiguous') {
+        const ambigReranker = await resolveOptionalRerankerFn('L1', 'ambiguous');
+        if (typeof ambigReranker === 'function') {
+          try {
+            const rerankedL1 = await echoHybridSearch(db, q, {
+              limit: Math.max(limit + activeSet.size, limit),
+              embedder: resolvedEmbedder,
+              vectorDb,
+              rerankerFn: ambigReranker,
+              rerankTopN: 14,
+              viewer,
+              genome,
+              ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
+            });
+            if (rerankedL1 && rerankedL1.reranker && rerankedL1.reranker.applied) {
+              res = {
+                ...res,
+                verdict: rerankedL1.verdict,
+                abstained: rerankedL1.abstained,
+                abstainReason: rerankedL1.abstainReason,
+                confidence: rerankedL1.confidence,
+                crag: rerankedL1.crag,
+                reranker: rerankedL1.reranker,
+                results: rerankedL1.results,
+                items: rerankedL1.items,
+                trace: { ...(res.trace || {}), reranked: true },
+              };
+            }
+          } catch { /* 精排二审异常不影响原 L1 结果 */ }
+        }
+      }
+
+      const rawItems = Array.isArray(res?.results)
+        ? res.results
+        : (Array.isArray(res?.items) ? res.items : []);
+      let deduped = 0;
+      let selfEchoDropped = 0;
+      let coldIns = 0;
+      const filtered = [];
+      for (const item of rawItems) {
+        const p = canonicalPtrKey(item.ptr);
+        if (p && activeSet.has(p)) {
+          deduped += 1;
+          continue;
+        }
+        if (isSelfEchoMemory(item, q)) {
+          selfEchoDropped += 1;
+          continue;
+        }
+        const pagedInFromCold = Boolean(p && pagedOutSet.has(p));
+        if (pagedInFromCold) coldIns += 1;
+        const fitEntry = typeof fitnessStore.get === 'function' ? fitnessStore.get(item.ptr || item.key) : null;
+        filtered.push({
+          ...item,
+          pagedInFromCold,
+          fitnessScore: fitEntry ? fitEntry.fitness : (item.fitness?.score ?? item.fitnessScore ?? 0.5),
+          fitnessTier: fitEntry ? fitEntry.tier : (item.fitness?.tier || item.fitnessTier || FITNESS_TIERS.L1),
+        });
+        if (filtered.length >= limit) break;
+      }
+
+      counters.dedupedByActivePtrs += deduped;
+      counters.selfEchoFiltered += selfEchoDropped;
+      counters.coldPageIns += coldIns;
+
+      const resolvedStage = String(res?.levelUsed || res?.level || res?.stage || (effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1')).toUpperCase();
+      if (resolvedStage.startsWith('L0')) counters.l0ShortCircuits += 1;
+      else if (resolvedStage.startsWith('L2')) counters.l2DeepRecalls += 1;
+      else counters.l1Recalls += 1;
+
+      const verdict = res?.verdict || res?.crag?.verdict || (filtered.length > 0 ? 'high' : 'abstain');
+      const abstained = Boolean(res?.abstained || verdict === 'abstain' || filtered.length === 0);
+      if (abstained) counters.cragAbstain += 1;
+      else if (verdict === 'ambiguous') counters.cragAmbiguous += 1;
+      else counters.cragHigh += 1;
+
+      const resolvedReranker = res?.reranker || res?.l2?.reranker || null;
+      if (resolvedReranker?.applied || res?.trace?.reranked) counters.rerankerApplied += 1;
+
+      const resolvedChannels = res?.channels || res?.l1?.hybridMeta?.channels || res?.l2?.hybridMeta?.channels || null;
+      const v31HygieneTotal = Number(resolvedChannels?.v31?.hygieneFiltered?.total ?? res?.meta?.hygieneFiltered?.total ?? 0);
+      const v31NegExcluded = Number(
+        resolvedChannels?.v31?.excludedByNegativeConditionCount
+        ?? (Array.isArray(res?.meta?.excludedByNegativeCondition) ? res.meta.excludedByNegativeCondition.length : 0),
+      );
+      if (v31HygieneTotal > 0) counters.hygieneFilteredTotal += v31HygieneTotal;
+      if (v31NegExcluded > 0) {
+        counters.negativeConditionExcluded += v31NegExcluded;
+        recentNegativeConditionExcluded += v31NegExcluded;
+      }
+
+      const resolvedConfidence = Number(
+        res?.confidence
+        ?? res?.l1?.confidence
+        ?? res?.l2?.confidence
+        ?? res?.crag?.confidence
+        ?? (resolvedStage.startsWith('L0') && !abstained ? Math.min(1, Number(res?.l0?.hits?.[0]?.score) || 0.95) : 0),
+      );
+      const resolvedAbstainReason = res?.abstainReason
+        || res?.l1?.abstainReason
+        || res?.l2?.abstainReason
+        || res?.crag?.abstainReason
+        || null;
+
+      // ECHO v3.1 元认知盲区闭环：弃权自动记录并自检，高置信命中自动解盲
+      let blindspotCheck = null;
+      let blindspotAdvisory = null;
+      if (abstained) {
+        const preCheck = blindspotStore.selfCheck(q);
+        blindspotStore.recordAbstain({
+          query: q,
+          reason: resolvedAbstainReason || 'abstain',
+          sessionId: String(sessionId),
+          confidence: resolvedConfidence,
+        });
+        blindspotCheck = blindspotStore.selfCheck(q);
+        if (preCheck.hitBlindspot || (blindspotCheck && blindspotCheck.abstainCount >= 2)) {
+          counters.blindspotHits += 1;
+          blindspotAdvisory = blindspotCheck.advisory;
+        }
+      } else if (filtered.length > 0 && resolvedConfidence >= 0.55) {
+        blindspotStore.markResolvedByRecall({
+          query: q,
+          topPtr: filtered[0]?.ptr || filtered[0]?.key || null,
+          confidence: resolvedConfidence,
+        });
+      }
+
+      const ms = Date.now() - t0;
+      const supersededWarnings = Array.isArray(res?.supersededWarnings)
+        ? res.supersededWarnings
+        : (res?.supersededWarning && res.supersededWarning.message ? [res.supersededWarning.message] : []);
+      const trace = {
+        traceId,
+        at: nowIso(),
+        sessionId: String(sessionId),
+        queryPreview: q.length > 96 ? q.slice(0, 96) + '…' : q,
+        stage: resolvedStage,
+        verdict: abstained ? 'abstain' : verdict,
+        confidence: resolvedConfidence,
+        abstained,
+        abstainReason: resolvedAbstainReason,
+        blindspotTopic: blindspotCheck && blindspotCheck.hitBlindspot ? blindspotCheck.topic : null,
+        returnedCount: abstained ? 0 : filtered.length,
+        dedupedByActivePtrs: deduped,
+        coldPageIns: coldIns,
+        rerankerApplied: Boolean(resolvedReranker?.applied || res?.trace?.reranked),
+        channels: resolvedChannels ? {
+          fts: resolvedChannels.fts?.count || 0,
+          vector: resolvedChannels.vector?.count || 0,
+          ledger: resolvedChannels.ledger?.count || 0,
+          bridge: resolvedChannels.bridge?.count || 0,
+        } : null,
+        returnedPtrs: abstained ? [] : filtered.map((x) => x.ptr || x.key),
+        supersededWarnings,
+        ms,
+      };
+      recordTrace(trace);
+
+      if (!abstained && filtered.length > 0) {
+        pendingTraces.set(traceId, {
+          traceId,
+          sessionId: String(sessionId),
+          query: q,
+          items: filtered,
+          at: Date.now(),
+        });
+        if (pendingTraces.size > MAX_PENDING_TRACES) {
+          const oldestKey = pendingTraces.keys().next().value;
+          if (oldestKey) pendingTraces.delete(oldestKey);
+        }
+      }
+
+      return {
+        ok: true,
+        traceId,
+        stage: resolvedStage,
+        verdict: abstained ? 'abstain' : verdict,
+        confidence: trace.confidence,
+        abstained,
+        abstainReason: trace.abstainReason,
+        blindspot: blindspotCheck,
+        blindspotAdvisory,
+        dedupedByActivePtrs: deduped,
+        coldPageIns: coldIns,
+        supersededWarnings,
+        channels: resolvedChannels,
+        reranker: resolvedReranker,
+        results: abstained ? [] : filtered,
+        trace,
+        ms,
+      };
+    };
+
+    try {
+      if (options.db) {
+        out = await execRecall(options.db, lastDbPath);
+      } else {
+        const dbPath = metaPathResolver();
+        if (!dbPath || !fs.existsSync(dbPath)) {
+          return {
+            ok: true,
+            traceId,
+            stage: 'DEGRADED',
+            verdict: 'abstain',
+            abstained: true,
+            abstainReason: 'meta_db_unavailable',
+            confidence: 0,
+            results: [],
+            supersededWarnings: [],
+            ms: Date.now() - t0,
+          };
+        }
+        const store = openMetaStore({ path: dbPath, mode: 'readonly' });
+        try {
+          out = await execRecall(store.db, dbPath);
+        } finally {
+          try { store.close(); } catch {}
+        }
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        traceId,
+        stage: 'ERROR',
+        verdict: 'abstain',
+        abstained: true,
+        abstainReason: String((err && err.message) || err).slice(0, 160),
+        confidence: 0,
+        results: [],
+        supersededWarnings: [],
+        ms: Date.now() - t0,
+      };
+    }
+
+    return out;
+  }
+
+  /**
+   * 回合终态反馈闭环：把实际采纳/无视结果写回微观适应度生态位（晋升 L0 / 沉降 L2_dormant）。
+   */
+  function observeOutcome({
+    traceId = null,
+    sessionId = null,
+    replyText = '',
+    usedIds = null,
+    ignoredIds = null,
+  } = {}) {
+    let pending = traceId ? pendingTraces.get(traceId) : null;
+    if (!pending && sessionId) {
+      // 取该会话最近一条未结算 trace
+      for (const [k, v] of pendingTraces.entries()) {
+        if (v.sessionId === String(sessionId)) pending = v;
+      }
+    }
+    if (!pending) {
+      return { ok: true, observed: false, reason: 'no_pending_trace' };
+    }
+    pendingTraces.delete(pending.traceId);
+    counters.outcomesObserved += 1;
+
+    const explicitUsed = Array.isArray(usedIds) ? new Set(usedIds.map(String)) : null;
+    const explicitIgnored = Array.isArray(ignoredIds) ? new Set(ignoredIds.map(String)) : null;
+    const replyTokens = replyText ? extractReplyTokens(replyText) : null;
+    const queryText = pending.query || '';
+
+    const shifts = [];
+    const runBatchUpdate = () => {
+      for (const item of pending.items) {
+        const memId = String(item.ptr || item.key || '');
+        if (!memId) continue;
+        const beforeTier = typeof fitnessStore.get === 'function' ? (fitnessStore.get(memId)?.tier || FITNESS_TIERS.L1) : FITNESS_TIERS.L1;
+
+        let cited = false;
+        if (explicitUsed) cited = explicitUsed.has(memId);
+        else if (explicitIgnored && explicitIgnored.has(memId)) cited = false;
+        else cited = isMemoryCitedInReply(item, replyText, replyTokens, queryText);
+
+        let updated = null;
+        if (cited) {
+          counters.citationsRecorded += 1;
+          if (typeof fitnessStore.recordReward === 'function') {
+            // v3.2.0 在线反馈：温和调权 [0.88, 1.12]，不再自动晋升 L0
+            updated = fitnessStore.recordReward(memId, {
+              source: 'cited',
+              weight: 1.0,
+              allowAutoPromoteL0: false,
+              meta: { ptr: item.ptr, kind: item.kind, snippet: String(item.snippet || '').slice(0, 120) },
+            });
+          }
+        } else {
+          counters.ignoresRecorded += 1;
+          if (typeof fitnessStore.recordPenalty === 'function') {
+            // v3.2.0 在线反馈：温和降权，不再 3 次未引用即封杀 L2_dormant
+            updated = fitnessStore.recordPenalty(memId, {
+              source: 'ignored',
+              allowAutoDormantOnIgnored: false,
+              meta: { ptr: item.ptr, kind: item.kind },
+            });
+          }
+        }
+
+        const afterTier = updated?.tier || beforeTier;
+        if (afterTier !== beforeTier) {
+          if (afterTier === FITNESS_TIERS.L0) counters.promotionsToL0 += 1;
+          if (afterTier === FITNESS_TIERS.L2) counters.demotionsToDormant += 1;
+          shifts.push({ id: memId, from: beforeTier, to: afterTier, fitness: updated?.fitness ?? null });
+        }
+      }
+    };
+    if (typeof fitnessStore.batch === 'function') fitnessStore.batch(runBatchUpdate);
+    else runBatchUpdate();
+
+    if (shifts.length > 0 && reflexEngine && typeof reflexEngine.refreshL0Index === 'function') {
+      try {
+        withReadonlyDb((db) => reflexEngine.refreshL0Index(db, undefined, { retainDb: Boolean(options.db) }));
+      } catch {}
+    }
+
+    return {
+      ok: true,
+      observed: true,
+      traceId: pending.traceId,
+      itemCount: pending.items.length,
+      shifts,
+    };
+  }
+
+  /**
+   * 人工生态位干预：置顶至 L0 金牌、唤醒 L2_dormant 或手动沉降降噪（原话永不删）。
+   */
+  function applyFitnessAction({ id, action, note = '' } = {}) {
+    const memId = String(id || '').trim();
+    if (!memId) throw Object.assign(new Error('id is required'), { code: 'INVALID_INPUT' });
+    let rec = null;
+    const runAction = () => {
+      if (action === 'pin') {
+        // 显式人工置顶：赋予高适应度并锁定到 L0_reflex（pinnedHardRule: true）
+        for (let i = 0; i < 4; i += 1) {
+          rec = fitnessStore.recordReward(memId, {
+            source: 'adopted',
+            weight: 2.0,
+            pinnedHardRule: true,
+            meta: { pinned: true, note: String(note || '').slice(0, 120) },
+          });
+        }
+      } else if (action === 'wake') {
+        rec = fitnessStore.recordReward(memId, {
+          source: 'adopted',
+          weight: 2.0,
+          allowResurrectSuperseded: true,
+          meta: { woke: true },
+        });
+      } else if (action === 'dormant') {
+        for (let i = 0; i < 4; i += 1) {
+          rec = fitnessStore.recordPenalty(memId, {
+            source: 'dismissed',
+            meta: { manualDormant: true },
+          });
+        }
+      } else {
+        throw Object.assign(new Error('action must be pin | wake | dormant'), { code: 'INVALID_INPUT' });
+      }
+    };
+    if (typeof fitnessStore.batch === 'function') fitnessStore.batch(runAction);
+    else runAction();
+
+    if (reflexEngine && typeof reflexEngine.refreshL0Index === 'function') {
+      try { withReadonlyDb((db) => reflexEngine.refreshL0Index(db, undefined, { retainDb: Boolean(options.db) })); } catch {}
+    }
+    return { ok: true, id: memId, action, record: rec };
+  }
+
+  /**
+   * Darwin-ECHO 权重竞争进化（支持离线客观分或双闸门 LLM 判官盲评）。
+   * 严格执行：默认不自动烧额度；强脱敏；单轮 maxJudgeCases 硬封顶 <= 20 题；20 代原子回滚。
+   */
+  async function evolveNow({
+    generations = 6,
+    populationSize = 8,
+    seed = Date.now() & 0xffff,
+    withLlmJudge = false,
+    maxJudgeCases = darwinPolicy.maxJudgeCases,
+    llmJudgeFn = null,
+    llmEndpoint = null,
+    evaluateGenomeFn = null,
+    evaluateHoldoutFn = null,
+    selectJudgeCasesFn = null,
+    embedder = null,
+    fixturePath = '',
+    allowSyntheticPromote = false,
+    dryRun = false,
+  } = {}) {
+    if (darwinPolicy.running) {
+      return { ok: false, code: 'EVOLUTION_BUSY', error: 'Darwin-ECHO 进化任务正在运行中，请稍候' };
+    }
+    darwinPolicy.running = true;
+    let defaultEvaluator = null;
+    try {
+      const cappedCases = Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Number(maxJudgeCases) || HARD_LLM_JUDGE_MAX_CASES));
+      let judgeFn = llmJudgeFn;
+      if (withLlmJudge && !judgeFn && llmEndpoint && llmEndpoint.baseUrl && llmEndpoint.apiKey && llmEndpoint.model) {
+        judgeFn = createOpenAiCompatibleLlmJudge(llmEndpoint);
+      }
+
+      let evalFn = evaluateGenomeFn;
+      let holdoutFn = evaluateHoldoutFn;
+      let pickJudgeCases = selectJudgeCasesFn;
+      if (typeof evalFn !== 'function') {
+        defaultEvaluator = await createDefaultDarwinEvaluator({
+          fixturePath,
+          embedder: embedder || options.embedder || null,
+        });
+        // v3.2.0 双榜门禁：Dev 榜搜索 + Holdout 榜验真
+        evalFn = defaultEvaluator.devCount > 0 && defaultEvaluator.holdoutCount > 0
+          ? defaultEvaluator.evaluateDev
+          : defaultEvaluator.evaluateGenome;
+        if (typeof holdoutFn !== 'function' && defaultEvaluator.holdoutCount > 0) {
+          holdoutFn = defaultEvaluator.evaluateHoldout;
+        }
+        if (typeof pickJudgeCases !== 'function') {
+          pickJudgeCases = defaultEvaluator.selectJudgeCases;
+        }
+      }
+
+      // v3.2.0 生产护栏：切断用 9 句 builtin-mini 假库 / 128d 伪向量自动覆盖线上生产基因组
+      const blockedBySyntheticGuard = Boolean(
+        !dryRun
+        && defaultEvaluator
+        && (defaultEvaluator.isMiniFixture || defaultEvaluator.isSyntheticEmbedder)
+        && allowSyntheticPromote !== true,
+      );
+      const effectiveDryRun = Boolean(dryRun || blockedBySyntheticGuard);
+
+      const effectiveJudgeFn = (withLlmJudge && typeof judgeFn === 'function') ? judgeFn : null;
+      const res = await runEvolutionCycle({
+        generations: Math.max(1, Math.min(20, Number(generations) || 6)),
+        populationSize: Math.max(4, Math.min(16, Number(populationSize) || 8)),
+        seed,
+        dataDir: genomeDir,
+        dryRun: effectiveDryRun,
+        llmJudgeFn: effectiveJudgeFn,
+        llmJudgeMaxCases: cappedCases,
+        evaluateGenomeFn: evalFn,
+        evaluateHoldoutFn: holdoutFn || null,
+        selectJudgeCasesFn: pickJudgeCases || null,
+        baselineGenome: activeGenomeState.genome || DEFAULT_ECHO_GENOME,
+      });
+
+      const finalPromoted = blockedBySyntheticGuard ? false : Boolean(res.promoted);
+      const finalRejectReason = blockedBySyntheticGuard
+        ? 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION'
+        : res.rejectReason;
+
+      darwinPolicy.lastEvolutionAt = nowIso();
+      darwinPolicy.lastEvolutionSummary = {
+        promoted: finalPromoted,
+        baselineScore: res.baseline?.objectiveScore ?? null,
+        championScore: res.champion?.objectiveScore ?? null,
+        delta: res.objectiveDelta ?? 0,
+        usedLlmJudge: Boolean(effectiveJudgeFn),
+        dryRun: effectiveDryRun,
+        blockedBySyntheticGuard,
+      };
+
+      if (!effectiveDryRun && finalPromoted && res.champion?.genome) {
+        if (genomeDir) {
+          const reloaded = loadActiveGenome(genomeDir);
+          activeGenomeState = { ...reloaded, source: reloaded.exists ? 'disk' : 'default' };
+        } else {
+          activeGenomeState = {
+            genome: res.champion.genome,
+            generation: (activeGenomeState.generation || 0) + 1,
+            history: activeGenomeState.history || [],
+            source: 'memory',
+          };
+        }
+        setDefaultEchoGenome(activeGenomeState.genome);
+      }
+
+      return {
+        ok: true,
+        ...res,
+        promoted: finalPromoted,
+        rejectReason: finalRejectReason,
+        blockedBySyntheticGuard,
+        evaluatorSource: defaultEvaluator ? defaultEvaluator.source : 'custom',
+        isSyntheticEmbedder: defaultEvaluator ? Boolean(defaultEvaluator.isSyntheticEmbedder) : false,
+        queryCount: defaultEvaluator ? defaultEvaluator.queryCount : null,
+      };
+    } finally {
+      if (defaultEvaluator) {
+        try { defaultEvaluator.cleanup(); } catch {}
+      }
+      darwinPolicy.running = false;
+    }
+  }
+
+  function rollbackEvolution(targetGeneration = null) {
+    if (!genomeDir) {
+      return { ok: false, code: 'NO_GENOME_DIR', error: '未配置基因组落盘目录' };
+    }
+    const rollbackOpts = Number.isInteger(targetGeneration) ? { targetGeneration } : {};
+    const res = rollbackGenome(genomeDir, rollbackOpts);
+    if (res && res.ok && res.genome) {
+      const reloaded = loadActiveGenome(genomeDir);
+      activeGenomeState = { ...reloaded, source: reloaded.exists ? 'disk' : 'default' };
+      setDefaultEchoGenome(activeGenomeState.genome);
+    }
+    return res;
+  }
+
+  function setAutoWeeklyPolicy({ enabled, maxJudgeCases } = {}) {
+    if (typeof enabled === 'boolean') darwinPolicy.autoWeeklyEnabled = enabled;
+    if (Number.isFinite(Number(maxJudgeCases))) {
+      darwinPolicy.maxJudgeCases = Math.min(HARD_LLM_JUDGE_MAX_CASES, Math.max(1, Math.trunc(Number(maxJudgeCases))));
+    }
+    if (darwinPolicy.autoWeeklyEnabled && !weeklyTimer) {
+      weeklyTimer = setInterval(() => {
+        if (!darwinPolicy.autoWeeklyEnabled || darwinPolicy.running) return;
+        evolveNow({ generations: 4, withLlmJudge: false }).catch(() => {});
+      }, WEEKLY_INTERVAL_MS);
+      if (typeof weeklyTimer.unref === 'function') weeklyTimer.unref();
+    } else if (!darwinPolicy.autoWeeklyEnabled && weeklyTimer) {
+      clearInterval(weeklyTimer);
+      weeklyTimer = null;
+    }
+    return { ...darwinPolicy };
+  }
+
+  function getFitnessSnapshot(limit = 50) {
+    const l0 = typeof fitnessStore.listByTier === 'function' ? fitnessStore.listByTier(FITNESS_TIERS.L0) : [];
+    const active = typeof fitnessStore.listByTier === 'function' ? fitnessStore.listByTier(FITNESS_TIERS.L1) : [];
+    const dormant = typeof fitnessStore.listByTier === 'function' ? fitnessStore.listByTier(FITNESS_TIERS.L2) : [];
+    l0.sort((a, b) => (b.fitness || 0) - (a.fitness || 0));
+    dormant.sort((a, b) => (a.fitness || 0) - (b.fitness || 0));
+    return {
+      total: l0.length + active.length + dormant.length,
+      counts: {
+        l0Reflex: l0.length,
+        l1Active: active.length,
+        l2Dormant: dormant.length,
+      },
+      l0Reflex: l0.slice(0, limit),
+      l2Dormant: dormant.slice(0, limit),
+    };
+  }
+
+  function getDarwinSnapshot() {
+    let loaded = activeGenomeState;
+    if (genomeDir) {
+      try {
+        const fresh = loadActiveGenome(genomeDir);
+        if (fresh && fresh.genome) {
+          loaded = { ...fresh, source: fresh.exists ? 'disk' : 'default' };
+        }
+      } catch {}
+    }
+    return {
+      ok: true,
+      generation: loaded.generation || 0,
+      source: loaded.source || 'default',
+      genomePath: genomeDir ? getGenomeFilePath(genomeDir) : null,
+      activeGenome: loaded.genome || DEFAULT_ECHO_GENOME,
+      history: Array.isArray(loaded.history) ? loaded.history.slice(-20) : [],
+      policy: { ...darwinPolicy },
+    };
+  }
+
+  function getObservabilitySnapshot() {
+    const fit = getFitnessSnapshot(20);
+    return {
+      ok: true,
+      version: 'echo-kernel/3.0',
+      counters: { ...counters },
+      fitness: fit.counts,
+      darwin: {
+        generation: activeGenomeState.generation || 0,
+        autoWeeklyEnabled: darwinPolicy.autoWeeklyEnabled,
+        maxJudgeCases: darwinPolicy.maxJudgeCases,
+        running: darwinPolicy.running,
+        lastEvolutionAt: darwinPolicy.lastEvolutionAt,
+        lastEvolutionSummary: darwinPolicy.lastEvolutionSummary,
+      },
+      recentTracesCount: recentTraces.length,
+      latestTrace: recentTraces[0] || null,
+    };
+  }
+
+  function getRecentTraces(limit = 30) {
+    return recentTraces.slice(0, Math.max(1, Math.min(MAX_RECENT_TRACES, Number(limit) || 30)));
+  }
+
+  // ── ECHO v3.1 治理 / 条件负路由 / 盲区地图统一入口 ──────────────────────────
+  function scanHygiene(opts = {}) {
+    const res = withReadonlyDb((db) => scanEchoHygiene(db, opts));
+    if (!res) {
+      return {
+        ok: true,
+        scannedRows: 0,
+        findings: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+        quarantinedCount: 0,
+        byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+        samples: [],
+      };
+    }
+    lastHygieneScan = {
+      at: nowIso(),
+      scannedRows: res.scannedRows,
+      findings: res.findings,
+      quarantinedCount: res.quarantinedCount,
+    };
+    return res;
+  }
+
+  function purifyHygiene(opts = {}) {
+    if (opts && opts.dryRun === true) {
+      const res = withReadonlyDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: true, fitnessStore: null }));
+      return res || {
+        ok: true,
+        dryRun: true,
+        quarantinedAdded: 0,
+        totalQuarantined: 0,
+        demotedCount: 0,
+      };
+    }
+    return withReadwriteDb((db) => purifyEchoHygiene(db, { ...opts, dryRun: false, fitnessStore }));
+  }
+
+  function restoreHygiene(opts = {}) {
+    return withReadwriteDb((db) => restoreEchoHygiene(db, opts));
+  }
+
+  function listConditions() {
+    const items = withReadonlyDb((db) => listLedgerConditions(db));
+    return Array.isArray(items) ? items : [];
+  }
+
+  function setCondition(opts = {}) {
+    return withReadwriteDb((db) => setLedgerCondition(db, opts));
+  }
+
+  function listBlindspots(limit = 50) {
+    return blindspotStore.getBlindspotOverview(limit);
+  }
+
+  function resolveBlindspot(topic) {
+    return blindspotStore.resolveBlindspot(topic);
+  }
+
+  function getV31Overview() {
+    const hygieneSummary = withReadonlyDb((db) => getHygieneSummary(db)) || {
+      quarantinedCount: 0,
+      byKind: { injection: 0, secondhand_transcript: 0, duplicate_mo: 0 },
+    };
+    const conditionItems = listConditions();
+    const blindspotOverview = blindspotStore.getBlindspotOverview(50);
+    return {
+      ok: true,
+      version: 'echo/3.1',
+      hygiene: {
+        quarantinedCount: hygieneSummary.quarantinedCount,
+        byKind: hygieneSummary.byKind,
+        lastScan: lastHygieneScan,
+      },
+      conditions: {
+        count: conditionItems.length,
+        recentExcludedCount: recentNegativeConditionExcluded,
+        items: conditionItems,
+      },
+      blindspots: {
+        openCount: blindspotOverview.openCount,
+        resolvedCount: blindspotOverview.resolvedCount,
+        items: blindspotOverview.items,
+      },
+    };
+  }
+
+  function close() {
+    if (weeklyTimer) {
+      clearInterval(weeklyTimer);
+      weeklyTimer = null;
+    }
+    if (reflexEngine && typeof reflexEngine.dispose === 'function') {
+      try { reflexEngine.dispose(); } catch {}
+    }
+    if (cachedOnnxReranker && typeof cachedOnnxReranker.dispose === 'function') {
+      cachedOnnxReranker.dispose().catch(() => {});
+      cachedOnnxReranker = null;
+      cachedOnnxTier = null;
+    }
+    cachedEmbedderByTier.clear();
+    closeCachedReadonlyStore();
+  }
+
+  async function getActiveEmbedder(db, { vectorDb = null } = {}) {
+    const out = await resolveActiveEmbedder(db, options.embedder || null, vectorDb);
+    return out ? out.embedder : null;
+  }
+
+  return {
+    recall,
+    observeOutcome,
+    applyFitnessAction,
+    evolveNow,
+    rollbackEvolution,
+    setAutoWeeklyPolicy,
+    getFitnessSnapshot,
+    getDarwinSnapshot,
+    getObservabilitySnapshot,
+    getRecentTraces,
+    getV31Overview,
+    scanHygiene,
+    purifyHygiene,
+    restoreHygiene,
+    listConditions,
+    setCondition,
+    listBlindspots,
+    resolveBlindspot,
+    getActiveEmbedder,
+    fitnessStore,
+    blindspotStore,
+    embedderManager,
+    close,
+  };
+}
+
+export default {
+  createEchoMemoryKernel,
+  formatReflexTailSection,
+  isMemoryCitedInReply,
+  isSelfEchoMemory,
+  stripPromptWrappers,
+  classifyEchoText,
+};

@@ -35,14 +35,14 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
         IconKind::FederationMesh,
         "跨平台联邦星图",
         "多平台联邦星际节点连线画布、实时状态矩阵与跨端协作消息派发",
-        palette::ROSE_GOLD,
+        crate::theme::active_palette().seal_red,
         elapsed,
         |ui| {
             status_beacon(
                 ui,
                 &format!("{} 在线 / {} 节点", online_peers, state.fed_peers.len()),
                 if online_peers > 0 {
-                    palette::NEON_CYAN
+                    crate::theme::active_palette().semantic_ok
                 } else {
                     tp.accent_primary
                 },
@@ -68,13 +68,13 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
     ui.add_space(10.0);
 
     if let Some(err) = state.fed_error.as_deref() {
-        themed_glass_card(ui, Some(palette::SOFT_RED), |ui| {
+        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_err), |ui| {
             ui.horizontal(|ui| {
-                render_inline_icon(ui, IconKind::Error, 14.0, palette::SOFT_RED, elapsed);
+                render_inline_icon(ui, IconKind::Error, 14.0, crate::theme::active_palette().semantic_err, elapsed);
                 ui.label(
                     RichText::new(format!("联邦接口异常: {err}"))
-                        .size(12.0)
-                        .color(palette::SOFT_RED),
+                        .size(12.5)
+                        .color(crate::theme::active_palette().semantic_err),
                 );
             });
         });
@@ -99,7 +99,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                         render_chip_badge(
                             ui,
                             &format!("当前目标: {}", state.fed_target),
-                            palette::NEON_CYAN,
+                            crate::theme::active_palette().semantic_ok,
                         );
                     });
                 });
@@ -130,7 +130,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                             ui,
                             IconKind::FederationMesh,
                             "联邦节点矩阵",
-                            palette::ROSE_GOLD,
+                            crate::theme::active_palette().seal_red,
                             elapsed,
                         );
                         ui.add_space(8.0);
@@ -162,24 +162,21 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                             let unread = peer.map(|x| x.unread_count).unwrap_or(0);
                             let is_sel = state.fed_target == id;
                             let col = match status {
-                                "online" => palette::NEON_CYAN,
+                                "online" => crate::theme::active_palette().semantic_ok,
                                 "standby" => tp.accent_secondary,
                                 _ => tp.text_muted,
                             };
 
                             themed_glass_card(
                                 ui,
-                                Some(if is_sel { palette::ROSE_GOLD } else { col }),
+                                Some(if is_sel { crate::theme::active_palette().seal_red } else { col }),
                                 |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 2.0;
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    RichText::new(label)
-                                                        .size(13.0)
-                                                        .strong()
-                                                        .color(tp.text_primary),
+                                                    crate::ui_kit::bold_text(label, 12.5, tp.text_primary),
                                                 );
                                                 render_chip_badge(
                                                     ui,
@@ -190,7 +187,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                                     render_chip_badge(
                                                         ui,
                                                         &format!("未读 {unread}"),
-                                                        palette::AMBER,
+                                                        crate::theme::active_palette().semantic_warn,
                                                     );
                                                 }
                                             });
@@ -200,7 +197,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                                     peer.and_then(|x| x.last_seen_at.as_deref())
                                                         .unwrap_or("—")
                                                 ))
-                                                .size(10.5)
+                                                .size(11.0)
                                                 .color(tp.text_muted),
                                             );
                                         });
@@ -254,18 +251,18 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         // 派发台
-                        themed_glass_card(ui, Some(palette::NEON_CYAN), |ui| {
+                        themed_glass_card(ui, Some(crate::theme::active_palette().semantic_ok), |ui| {
                             render_section_title(
                                 ui,
                                 IconKind::Butterfly,
                                 "跨平台消息派发台 (POST /api/federation/send)",
-                                palette::NEON_CYAN,
+                                crate::theme::active_palette().semantic_ok,
                                 elapsed,
                             );
                             ui.add_space(8.0);
 
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("目标:").size(11.5).color(tp.text_muted));
+                                ui.label(RichText::new("目标:").size(11.0).color(tp.text_muted));
                                 for t in [
                                     "dsh",
                                     "antigravity",
@@ -275,7 +272,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                     "broadcast",
                                 ] {
                                     let act = state.fed_target == t;
-                                    if filter_chip(ui, t, None, act, palette::NEON_CYAN, elapsed)
+                                    if filter_chip(ui, t, None, act, crate::theme::active_palette().semantic_ok, elapsed)
                                         .clicked()
                                     {
                                         state.fed_target = t.to_string();
@@ -285,7 +282,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                             ui.add_space(5.0);
 
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("类型:").size(11.5).color(tp.text_muted));
+                                ui.label(RichText::new("类型:").size(11.0).color(tp.text_muted));
                                 for k in ["message", "task", "handoff", "event"] {
                                     let act = state.fed_kind == k;
                                     if filter_chip(
@@ -303,13 +300,13 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                 }
                                 ui.add_space(8.0);
                                 ui.label(
-                                    RichText::new("优先级:").size(11.5).color(tp.text_muted),
+                                    RichText::new("优先级:").size(11.0).color(tp.text_muted),
                                 );
                                 for pr in ["normal", "high", "urgent"] {
                                     let act = state.fed_priority == pr;
                                     let c = match pr {
-                                        "urgent" => palette::SOFT_RED,
-                                        "high" => palette::AMBER,
+                                        "urgent" => crate::theme::active_palette().semantic_err,
+                                        "high" => crate::theme::active_palette().semantic_warn,
                                         _ => tp.accent_primary,
                                     };
                                     if filter_chip(ui, pr, None, act, c, elapsed).clicked() {
@@ -340,7 +337,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                     ui,
                                     &mut state.fed_auto_spawn_session,
                                     "找不到 ID 自动拉起新会话",
-                                    palette::NEON_CYAN,
+                                    crate::theme::active_palette().semantic_ok,
                                 );
                                 render_chip_badge(
                                     ui,
@@ -350,9 +347,9 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                         "严格模式: 仅投递既有会话"
                                     },
                                     if state.fed_auto_spawn_session {
-                                        palette::NEON_CYAN
+                                        crate::theme::active_palette().semantic_ok
                                     } else {
-                                        palette::AMBER
+                                        crate::theme::active_palette().semantic_warn
                                     },
                                 );
                             });
@@ -386,7 +383,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                     } else {
                                         "自愈直投会话"
                                     },
-                                    palette::NEON_CYAN,
+                                    crate::theme::active_palette().semantic_ok,
                                     can_send,
                                     elapsed,
                                 )
@@ -498,11 +495,11 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                             if let Some(deliv) = &state.fed_last_deliver {
                                 ui.add_space(7.0);
                                 let col = if deliv.ok && deliv.delivered {
-                                    palette::NEON_CYAN
+                                    crate::theme::active_palette().semantic_ok
                                 } else if deliv.queued_to_inbox {
                                     tp.accent_secondary
                                 } else {
-                                    palette::AMBER
+                                    crate::theme::active_palette().semantic_warn
                                 };
                                 Frame::NONE
                                     .fill(palette::mix_color(tp.bg_input, col, 0.10, 220))
@@ -606,13 +603,13 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                             RichText::new(
                                                 "当前视图暂无跨平台消息，可在上方直接派发测试。",
                                             )
-                                            .size(11.5)
+                                            .size(11.0)
                                             .color(tp.text_muted),
                                         );
                                     } else {
                                         for m in list.iter().rev() {
                                             let st_col = if m.status.contains("ws") {
-                                                palette::NEON_CYAN
+                                                crate::theme::active_palette().semantic_ok
                                             } else {
                                                 tp.accent_secondary
                                             };
@@ -641,7 +638,7 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                                         render_chip_badge(
                                                             ui,
                                                             &m.to_peer,
-                                                            palette::NEON_CYAN,
+                                                            crate::theme::active_palette().semantic_ok,
                                                         );
                                                         render_chip_badge(
                                                             ui,
@@ -651,23 +648,20 @@ pub fn render_federation_panel(ui: &mut Ui, api: &ApiHub, state: &mut PanelsStat
                                                         render_chip_badge(ui, &m.status, st_col);
                                                         ui.label(
                                                             RichText::new(&m.created_at)
-                                                                .size(10.0)
+                                                                .size(11.0)
                                                                 .color(tp.text_muted),
                                                         );
                                                     });
                                                     if !m.title.is_empty() {
                                                         ui.add_space(3.0);
                                                         ui.label(
-                                                            RichText::new(&m.title)
-                                                                .strong()
-                                                                .size(12.5)
-                                                                .color(tp.text_primary),
+                                                            crate::ui_kit::bold_text(&m.title, 12.5, tp.text_primary),
                                                         );
                                                     }
                                                     if !m.body.is_empty() {
                                                         ui.label(
                                                             RichText::new(&m.body)
-                                                                .size(11.5)
+                                                                .size(11.0)
                                                                 .color(tp.text_secondary),
                                                         );
                                                     }
@@ -704,7 +698,7 @@ fn draw_federation_star_map(
 
     // 1. 3 圈极淡星际雷达同心环 + 极淡十字经纬细线 + 慢旋柔光雷达扫描扇叶
     let radar_rings: [(f32, Color32, u8, f32); 3] = [
-        (0.38, palette::NEON_CYAN, 36, 0.85),
+        (0.38, crate::theme::active_palette().semantic_ok, 36, 0.85),
         (0.69, tp.accent_secondary, 34, 0.90),
         (1.00, tp.accent_primary, 52, 1.05),
     ];
@@ -756,7 +750,7 @@ fn draw_federation_star_map(
         sweep.vertices.push(Vertex {
             pos: center,
             uv: WHITE_UV,
-            color: palette::with_alpha(palette::NEON_CYAN, 20),
+            color: palette::with_alpha(crate::theme::active_palette().semantic_ok, 20),
         });
         for s in 0..=segs {
             let f = s as f32 / segs as f32;
@@ -778,7 +772,7 @@ fn draw_federation_star_map(
         );
         p.line_segment(
             [center, head_p],
-            Stroke::new(1.0_f32, palette::with_alpha(palette::NEON_CYAN, 48)),
+            Stroke::new(1.0_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 48)),
         );
     }
 
@@ -807,7 +801,7 @@ fn draw_federation_star_map(
             .unwrap_or(*fallback_label);
 
         let col = match status {
-            "online" => palette::NEON_CYAN,
+            "online" => crate::theme::active_palette().semantic_ok,
             "standby" => tp.accent_secondary,
             _ => tp.text_muted,
         };
@@ -893,17 +887,17 @@ fn draw_federation_star_map(
             Stroke::new(if is_sel { 2.2_f32 } else { 1.4_f32 }, col),
         );
         p.circle_filled(node_p, 4.4, col);
-        p.circle_filled(node_p + vec2(-1.2, -1.2), 1.6, palette::STARLIGHT);
+        p.circle_filled(node_p + vec2(-1.2, -1.2), 1.6, crate::theme::active_palette().specular_rim);
 
         if unread > 0 {
             let badge_c = node_p + vec2(r * 0.92, -r * 0.92);
-            p.circle_filled(badge_c, 9.6, palette::with_alpha(palette::AMBER, 52));
-            p.circle_filled(badge_c, 7.8, palette::AMBER);
+            p.circle_filled(badge_c, 9.6, palette::with_alpha(crate::theme::active_palette().semantic_warn, 52));
+            p.circle_filled(badge_c, 7.8, crate::theme::active_palette().semantic_warn);
             p.text(
                 badge_c,
                 Align2::CENTER_CENTER,
                 format!("{unread}"),
-                FontId::proportional(9.5),
+                FontId::proportional(11.0),
                 tp.bg_void,
             );
         }
@@ -912,7 +906,7 @@ fn draw_federation_star_map(
             node_p + vec2(0.0, r + 8.0),
             Align2::CENTER_TOP,
             label,
-            FontId::proportional(11.2),
+            FontId::proportional(11.0),
             if is_sel || status == "online" || is_hovered {
                 tp.text_primary
             } else {
@@ -936,11 +930,11 @@ fn draw_federation_star_map(
         let t = i as f32 / 11.0;
         let gr = hub_r * (0.65 + t * 2.25) * hub_breathe;
         let col = if t < 0.45 {
-            palette::mix_color(palette::NEON_CYAN, tp.accent_primary, t / 0.45, 255)
+            palette::mix_color(crate::theme::active_palette().semantic_ok, tp.accent_primary, t / 0.45, 255)
         } else {
             palette::mix_color(
                 tp.accent_primary,
-                palette::AURORA_INDIGO,
+                tp.accent_secondary,
                 (t - 0.45) / 0.55,
                 255,
             )
@@ -959,7 +953,7 @@ fn draw_federation_star_map(
             a0,
             a0 + 0.52,
             8,
-            Stroke::new(1.1_f32, palette::with_alpha(palette::NEON_CYAN, 118)),
+            Stroke::new(1.1_f32, palette::with_alpha(crate::theme::active_palette().semantic_ok, 118)),
         );
     }
     for s in 0..8 {
@@ -975,7 +969,18 @@ fn draw_federation_star_map(
         );
     }
     paint_glow_core_orb(&p, center, hub_r, tp.accent_primary, elapsed, 0.6);
-    paint_icon(&p, center, 19.0, IconKind::BrandOrb, palette::STARLIGHT, elapsed);
+    paint_icon(
+        &p,
+        center,
+        19.0,
+        IconKind::BrandOrb,
+        if tp.is_light {
+            tp.text_primary
+        } else {
+            tp.specular_rim
+        },
+        elapsed,
+    );
     paint_canvas_pill(
         &p,
         center + vec2(0.0, 44.0),

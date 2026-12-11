@@ -10,7 +10,7 @@ html,body{margin:0;height:100%;background:transparent;color:#F6FAFF;overflow:hid
 nav{position:fixed;left:0;right:0;top:0;height:38px;display:flex;align-items:center;gap:1px;padding:0 14px;z-index:9;background:rgba(6,13,24,.80);border-bottom:1px solid rgba(150,200,255,.10);font-size:12px;white-space:nowrap;overflow-x:auto}
 nav .brand{font-size:12.5px;letter-spacing:.04em;color:#F6FAFF;margin-right:16px;flex:none}
 nav .brand i{font-style:normal;color:#6FE3B4}
-nav .brand em{font-style:normal;font-size:9px;letter-spacing:.22em;color:#7B8CA3;margin-left:7px}
+nav .brand em{font-style:normal;font-size:11px;letter-spacing:.22em;color:#7B8CA3;margin-left:7px}
 nav a{display:flex;align-items:center;gap:5px;color:#A9BACC;text-decoration:none;padding:5px 10px;border-radius:6px;flex:none}
 nav a b{width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.5}
 nav a:hover{color:#F6FAFF;background:rgba(111,182,255,.10)}
@@ -21,20 +21,20 @@ nav a.on{color:#F6FAFF;background:rgba(111,182,255,.16)}
   font-size:11px;letter-spacing:.03em;pointer-events:none;transition:opacity .28s ease-out}
 #corner .row{display:flex;justify-content:space-between;gap:10px;padding:3px 0;color:#8FA3BA}
 #corner .row b{color:#F6FAFF;font-weight:400;font-variant-numeric:tabular-nums}
-#corner .meta{margin-top:8px;padding-top:8px;border-top:1px solid rgba(150,200,255,.10);color:#7B8CA3;font-size:10px;line-height:1.65}
+#corner .meta{margin-top:8px;padding-top:8px;border-top:1px solid rgba(150,200,255,.10);color:#7B8CA3;font-size:11px;line-height:1.65}
 .vig{position:fixed;inset:0;pointer-events:none;z-index:2;background:radial-gradient(96% 74% at 50% 46%,rgba(4,7,14,.34) 0%,rgba(4,7,14,.20) 46%,rgba(4,7,14,.62) 82%,rgba(4,7,14,.94) 100%)}
 header{position:fixed;left:28px;top:62px;z-index:5;pointer-events:none}
 /* ★ 2026-11-11：标题压在极光最亮处只有 1.21:1 —— 给它一块径向暗底，可读性优先于「干净」 */
 header::before{content:'';position:absolute;inset:-26px -64px -22px -34px;z-index:-1;border-radius:26px;
   background:radial-gradient(64% 100% at 18% 46%,rgba(4,7,14,.90),rgba(4,7,14,.55) 52%,rgba(4,7,14,0) 84%)}
-.kick{font-size:9.5px;letter-spacing:.36em;color:#7B8CA3;text-transform:uppercase}
+.kick{font-size:11px;letter-spacing:.36em;color:#7B8CA3;text-transform:uppercase}
 h1{margin:8px 0 3px;font-size:24px;font-weight:400;letter-spacing:.06em;font-family:"Lanxi-超粗黑","Microsoft YaHei",sans-serif}
 h1 i{font-style:normal;color:#6FE3B4}
 .sub{font-size:11.5px;color:#C2D0E0;letter-spacing:.03em}
-body.bloom-on #stamp::after{content:" · bloom";color:#6FE3B4;font-size:10px;letter-spacing:.08em}
+body.bloom-on #stamp::after{content:" · bloom";color:#6FE3B4;font-size:11px;letter-spacing:.08em}
 #stamp{position:fixed;right:28px;top:64px;z-index:5;font-size:11px;color:#9FB0C4;font-variant-numeric:tabular-nums;letter-spacing:.04em;text-align:right;padding:4px 10px;border-radius:10px;background:rgba(4,7,14,.62)}
 #labels{position:fixed;inset:0;z-index:3;pointer-events:none}
-.lb{position:absolute;transform:translate(-50%,-50%);font-size:10.5px;letter-spacing:.16em;color:#D5E2F0;white-space:nowrap;padding:2px 9px;border-radius:999px;background:rgba(5,11,21,.62);border:1px solid rgba(150,200,255,.14);text-shadow:0 1px 2px rgba(0,0,0,.9);transition:color .2s,opacity .2s,background .2s}
+.lb{position:absolute;transform:translate(-50%,-50%);font-size:11px;letter-spacing:.16em;color:#D5E2F0;white-space:nowrap;padding:2px 9px;border-radius:999px;background:rgba(5,11,21,.62);border:1px solid rgba(150,200,255,.14);text-shadow:0 1px 2px rgba(0,0,0,.9);transition:color .2s,opacity .2s,background .2s}
 .lb b{font-weight:400;color:#F6FAFF}
 .lb .r{display:inline-block;width:13px;height:13px;vertical-align:-2px;margin-right:5px}
 .lb .r svg{display:block;width:13px;height:13px;transform:rotate(-90deg)}
@@ -56,19 +56,19 @@ body.bloom-on #stamp::after{content:" · bloom";color:#6FE3B4;font-size:10px;let
 #hover b{font-weight:400;color:#6FE3B4}
 #moons{position:fixed;inset:0;z-index:5;pointer-events:none}
 /* 卫星标签：只在 L3 出现，跟卫星一起转，所以每帧都要重写 left/top */
-#moons .mo{position:absolute;transform:translate(-50%,-50%);font-size:10px;letter-spacing:.02em;
+#moons .mo{position:absolute;transform:translate(-50%,-50%);font-size:11px;letter-spacing:.02em;
   color:#DCEFFF;background:rgba(6,14,26,.62);border:1px solid rgba(150,200,255,.20);
   border-radius:999px;padding:1px 8px;white-space:nowrap;opacity:0;transition:opacity .3s;
   text-shadow:0 1px 2px rgba(0,0,0,.9)}
 #moons .mo b{font-weight:400;color:#8FD6FF;margin-right:4px}
-#moons .mo.or{font-size:9.5px;border-color:rgba(120,220,170,.28);color:#BCEFD6}
+#moons .mo.or{font-size:11px;border-color:rgba(120,220,170,.28);color:#BCEFD6}
 #moons .mo.or b{color:#6FE3B4}
 #moons .mo.or.alert{border-color:rgba(255,150,120,.45);color:#FFC9B8}
 #moons .mo.or.alert b{color:#FF8A7A}
 #lead{position:fixed;z-index:5;height:1px;background:linear-gradient(90deg,rgba(150,200,255,.5),rgba(150,200,255,.08));transform-origin:0 50%;opacity:0;transition:opacity .26s;pointer-events:none}
 #lead.show{opacity:1}
 #panel h2{margin:0 0 2px;font-size:16px;font-weight:400;letter-spacing:.05em}
-#panel .pm{font-size:10.5px;color:#7B8CA3;letter-spacing:.14em;margin-bottom:14px}
+#panel .pm{font-size:11px;color:#7B8CA3;letter-spacing:.14em;margin-bottom:14px}
 #panel .pi{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid rgba(180,215,255,.10);font-size:12px}
 #panel .pi b{font-weight:400;color:#A9BACC}
 #panel .pi span{color:#F6FAFF;text-align:right;font-variant-numeric:tabular-nums}
@@ -79,7 +79,7 @@ body.bloom-on #stamp::after{content:" · bloom";color:#6FE3B4;font-size:10px;let
 .chip:hover{color:#F6FAFF;border-color:rgba(190,225,255,.34)}
 .chip.on{color:#F6FAFF;border-color:rgba(190,225,255,.46);box-shadow:inset 0 1px 0 rgba(220,240,255,.26),0 8px 26px rgba(0,0,0,.5)}
 .chip u{width:6px;height:6px;border-radius:50%;text-decoration:none;flex:none;box-shadow:0 0 10px currentColor}
-.chip s{text-decoration:none;color:#7B8CA3;font-size:10px;letter-spacing:.1em}
+.chip s{text-decoration:none;color:#7B8CA3;font-size:11px;letter-spacing:.1em}
 #fallback{position:fixed;inset:0;display:none;place-items:center;z-index:9;color:#9FB0C4}
 .altview{display:inline-block;margin-top:8px;font-size:11.5px;color:var(--as-dim);text-decoration:none;border:1px solid var(--as-edge-2);border-radius:5px;padding:2px 9px}
 .altview:hover{color:var(--as-ink);border-color:var(--as-amber)}
@@ -1439,7 +1439,7 @@ function applyData(s){
     const lvCol = lv === "error" ? "#FF8A7A" : lv === "warn" ? "#F2C15C" : lv === "ok" ? "#6FE3B4" : "#6FA8FF";
     const dash = (Math.min(1, okN / total) * 2 * Math.PI * 5).toFixed(1);
     it.el.innerHTML = '<span class="r"><svg viewBox="0 0 13 13"><circle cx="6.5" cy="6.5" r="5" stroke="rgba(160,200,240,.28)"></circle><circle cx="6.5" cy="6.5" r="5" stroke="' + lvCol + '" stroke-dasharray="' + dash + ' 99"></circle></svg></span>'
-      + "<b>" + it.L.ro + "</b> " + it.L.en + ' <s style="text-decoration:none;font-size:9.5px;letter-spacing:.1em;color:' + lvCol + '">' + lv + " · " + its.length + "</s>";
+      + "<b>" + it.L.ro + "</b> " + it.L.en + ' <s style="text-decoration:none;font-size:11px;letter-spacing:.1em;color:' + lvCol + '">' + lv + " · " + its.length + "</s>";
     const lvW = lv === "ok" ? 1.0 : lv === "warn" ? 0.86 : lv === "error" ? 1.12 : 0.70;
     it.baseAlpha = (0.86 + 0.58*okR) * lvW;
     it.mat.uniforms.uAlpha.value = it.baseAlpha * ((selected === null || selected === it.L.k) ? 1 : 0.12);
@@ -1510,7 +1510,7 @@ function chartRing(pct, label, color){
     + '<text x="38" y="43" text-anchor="middle" font-size="16" fill="#F6FAFF" font-family="Consolas,monospace">' + p.toFixed(0) + '%</text>'
     + '</svg>'
     + '<div style="flex:1"><div style="font-size:11.5px;color:#A9BACC">' + label + '</div>'
-    + '<div style="font-size:10px;color:#7B8CA3;margin-top:2px">' + (p >= 80 ? "接近上限" : p >= 60 ? "偏高" : "健康") + '</div></div>'
+    + '<div style="font-size:11px;color:#7B8CA3;margin-top:2px">' + (p >= 80 ? "接近上限" : p >= 60 ? "偏高" : "健康") + '</div></div>'
     + '</div>';
 }
 
@@ -1522,10 +1522,10 @@ function chartLayerBars(L){
     const col = lv === "error" ? "#FF7A68" : lv === "warn" ? "#F2C15C" : lv === "ok" ? "#3FE3A8" : "#6FB6FF";
     const w = Math.max(6, Math.min(100, n / 9 * 100));
     h += '<div style="display:flex;align-items:center;gap:7px;margin:3px 0">'
-      + '<span style="width:56px;font-size:10px;color:#A9BACC;text-align:right">' + it.L.ro + " " + it.L.en + '</span>'
+      + '<span style="width:56px;font-size:11px;color:#A9BACC;text-align:right">' + it.L.ro + " " + it.L.en + '</span>'
       + '<span style="flex:1;height:5px;background:rgba(150,200,255,.10);border-radius:3px;overflow:hidden">'
       + '<span style="display:block;height:100%;width:' + w.toFixed(0) + '%;background:' + col + ';border-radius:3px"></span></span>'
-      + '<span style="width:22px;font-size:10px;color:#C9D8E6;text-align:right;font-variant-numeric:tabular-nums">' + n + '</span>'
+      + '<span style="width:22px;font-size:11px;color:#C9D8E6;text-align:right;font-variant-numeric:tabular-nums">' + n + '</span>'
       + '</div>';
   });
   return h + '</div>';
@@ -1533,7 +1533,7 @@ function chartLayerBars(L){
 
 function chartSpark(series, key, label, color){
   const arr = (series || []).map(function(x){ return Number(x[key]) || 0; });
-  if (arr.length < 2) return '<div style="font-size:10px;color:#7B8CA3;padding:3px 0">' + label + " · 采样不足</div>";
+  if (arr.length < 2) return '<div style="font-size:11px;color:#7B8CA3;padding:3px 0">' + label + " · 采样不足</div>";
   const w = 268, h = 32, pad = 3;
   const mn = Math.min.apply(null, arr), mx = Math.max.apply(null, arr);
   const rng = (mx - mn) || 1;
@@ -1543,7 +1543,7 @@ function chartSpark(series, key, label, color){
     return x.toFixed(1) + "," + y.toFixed(1);
   }).join(" ");
   return '<div style="padding:2px 0 3px">'
-    + '<div style="display:flex;justify-content:space-between;font-size:10px;color:#8FA3BA"><span>' + label + '</span>'
+    + '<div style="display:flex;justify-content:space-between;font-size:11px;color:#8FA3BA"><span>' + label + '</span>'
     + '<span style="color:' + color + ';font-variant-numeric:tabular-nums">' + arr[arr.length - 1].toLocaleString() + '</span></div>'
     + '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' + w + ' ' + h + '" style="display:block">'
     + '<polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" opacity=".9"/>'
@@ -1597,7 +1597,7 @@ function renderPanel(){
       h += '<div style="margin-top:10px;padding-top:8px;border-top:1px solid #e0d9cb">'
         + '<div class="note" style="margin-bottom:4px">选中判决 · <b style="color:' + vc + '">' + (cc || "未判") + " · " + String(V.stage || "") + "</b></div>"
         + '<div style="font-size:12px;line-height:1.55;color:#3a342c">' + String(V.title || "").slice(0, 70) + "</div>";
-      if (V.note) h += '<div class="note" style="font-size:10.5px;margin-top:4px">' + String(V.note).slice(0, 260) + "</div>";
+      if (V.note) h += '<div class="note" style="font-size:11px;margin-top:4px">' + String(V.note).slice(0, 260) + "</div>";
       h += "</div>";
     }
     h += '<div class="note" style="margin:12px 0 4px">六层 · 每层指标数</div>';
@@ -1654,7 +1654,7 @@ function renderPanel(){
     h += '<div class="note" style="margin-bottom:6px">这一层的器官（点一下飞过去）</div>';
     myOrgans.forEach(function(o){
       const lvTxt = ({ ok: "正常", warn: "注意", alert: "异常" })[o.level] || (o.level || "—");
-      h += '<div class="pi" style="cursor:pointer" onclick="flyToOrgan(\'' + o.key + '\')"><b>' + String(o.name) + ' <s style="text-decoration:none;color:#7B8CA3;font-size:10px">' + lvTxt + '</s></b><span>' + (o.value === null || o.value === undefined ? "—" : String(o.value)) + "</span></div>";
+      h += '<div class="pi" style="cursor:pointer" onclick="flyToOrgan(\'' + o.key + '\')"><b>' + String(o.name) + ' <s style="text-decoration:none;color:#7B8CA3;font-size:11px">' + lvTxt + '</s></b><span>' + (o.value === null || o.value === undefined ? "—" : String(o.value)) + "</span></div>";
     });
     h += '<div class="note" style="margin:10px 0 4px">这一层的指标</div>';
   }
@@ -1662,7 +1662,7 @@ function renderPanel(){
   its.forEach(function(x){
     const v = (x.value === null || x.value === undefined) ? "—" : (String(x.value) + (x.unit || ""));
     h += "<div class=\"pi" + (x.na ? " na" : "") + "\"><b>" + String(x.label || "") + "</b><span>" + v + "</span></div>";
-    if (x.sub) h += "<div class=\"note\" style=\"margin:2px 0 6px;font-size:10.5px\">" + String(x.sub) + "</div>";
+    if (x.sub) h += "<div class=\"note\" style=\"margin:2px 0 6px;font-size:11px\">" + String(x.sub) + "</div>";
   });
   if (L.note) h += "<div class=\"note\">" + String(L.note) + "</div>";
   /* ★ 2026-11-13：Ⅵ 事件层的面板尾部接上真实事件流（/api/live）——
@@ -1676,7 +1676,7 @@ function renderPanel(){
       h += '<div class="note" style="margin-top:12px">选中事件 · ' + String(EV.stage || "") + " · 宪章 " + String(EV.charter || "—") + "</div>";
       h += '<div class="pi"><b>' + String(EV.title || "").slice(0, 60) + "</b></div>";
       if (EV.note) h += '<div class="note">' + String(EV.note).slice(0, 400) + "</div>";
-      h += '<div class="note" style="font-size:10px">' + String(EV.t || "").replace("T", " ").slice(0, 19) + " · 再点一次别的事件切换</div>";
+      h += '<div class="note" style="font-size:11px">' + String(EV.t || "").replace("T", " ").slice(0, 19) + " · 再点一次别的事件切换</div>";
     }
     h += '<div class="note" style="margin-top:12px">事件流 · 待处理 ' + (LW.pending || 0) + " / 被拦 " + (LW.blocked || 0) + " / 全本 " + (LW.total || 0) + " 条</div>";
     (LIVE.recent || []).slice(0, 14).forEach(function(ev){
@@ -1685,8 +1685,8 @@ function renderPanel(){
       const when = String(ev.t || "").replace("T", " ").slice(5, 16);
       h += '<div class="pi" style="align-items:flex-start;gap:8px;padding:6px 0">'
         + '<b style="flex:1;min-width:0;font-size:11px;line-height:1.5;color:#C9D8E6">' + String(ev.title || "").slice(0, 46) + "</b>"
-        + '<span style="font-size:10px;color:' + col + ';white-space:nowrap">' + st + "</span></div>"
-        + '<div class="note" style="margin:-2px 0 6px;font-size:10px">' + when + " · 宪章 " + String(ev.charter || "—") + "</div>";
+        + '<span style="font-size:11px;color:' + col + ';white-space:nowrap">' + st + "</span></div>"
+        + '<div class="note" style="margin:-2px 0 6px;font-size:11px">' + when + " · 宪章 " + String(ev.charter || "—") + "</div>";
     });
   }
   el.innerHTML = h;

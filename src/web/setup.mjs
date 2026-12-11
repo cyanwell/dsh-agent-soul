@@ -6,6 +6,7 @@
 //
 // ★ 完整灵魂形态：不提供精简模式（mode: memory），不拆外挂包。
 // ★ 首页跳转只针对真正的新安装：没完成过向导、且一个会话都没有。老用户永远不会被拦。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,9 +30,14 @@ export function readSetupState(dataDir) {
 export function markSetupComplete(dataDir, now = new Date()) {
   const f = setupStatePath(dataDir);
   fs.mkdirSync(path.dirname(f), { recursive: true });
-  const tmp = f + '.tmp-' + process.pid;
-  fs.writeFileSync(tmp, JSON.stringify({ completedAt: now.toISOString() }, null, 2), 'utf8');
-  fs.renameSync(tmp, f);
+  const tmp = f + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ completedAt: now.toISOString() }, null, 2), 'utf8');
+    fs.renameSync(tmp, f);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
   return readSetupState(dataDir);
 }
 
@@ -106,6 +112,22 @@ function hasAnySessionFast(store) {
   try { return store.list().length > 0; } catch { return false; }
 }
 
+function hasExistingUserData(dataDir) {
+  if (!dataDir) return false;
+  try {
+    const abs = path.resolve(String(dataDir));
+    const secretsDir = path.join(abs, 'secrets');
+    if (fs.existsSync(secretsDir) && fs.readdirSync(secretsDir).some((f) => f.toLowerCase().endsWith('.dpapi'))) {
+      return true;
+    }
+    const metaFile = path.join(abs, 'meta.sqlite');
+    if (fs.existsSync(metaFile) && fs.statSync(metaFile).size > 0) {
+      return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
 export function shouldRedirectToSetup({ dataDir, store }) {
   const key = dataDir ? path.resolve(String(dataDir)) : '';
   if (key && _setupDoneCache.has(key)) return false;
@@ -113,7 +135,7 @@ export function shouldRedirectToSetup({ dataDir, store }) {
     if (key) _setupDoneCache.add(key);
     return false;
   }
-  const hasAny = hasAnySessionFast(store);
+  const hasAny = hasAnySessionFast(store) || hasExistingUserData(dataDir);
   if (hasAny && key) _setupDoneCache.add(key);
   return !hasAny;
 }
@@ -285,10 +307,12 @@ export function saveSetupConfig(payload, { root = appRoot() } = {}) {
         }
         next.llm.apiKeyRef = ref;
         next.llm.apiKey = '';
-      } else {
+        updated.push('llm.apiKeyRef');
+      } else if (l.clearApiKeyRef === true || !next.llm.apiKeyRef) {
+        // 保护已有 DPAPI / env 密钥槽位：仅在显式 clearApiKeyRef:true 或原本为空时才置空
         next.llm.apiKeyRef = '';
+        updated.push('llm.apiKeyRef');
       }
-      updated.push('llm.apiKeyRef');
     }
     if (typeof l.apiKey === 'string' && l.apiKey.trim() && l.keyless !== true) {
       next.llm.apiKey = l.apiKey.trim();
@@ -340,10 +364,15 @@ export function saveSetupConfig(payload, { root = appRoot() } = {}) {
   }
 
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
-  const tmp = cfgPath + '.tmp-' + process.pid;
+  const tmp = cfgPath + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
   const serialized = JSON.stringify(next, null, 2) + '\n';
-  fs.writeFileSync(tmp, serialized, 'utf8');
-  fs.renameSync(tmp, cfgPath);
+  try {
+    fs.writeFileSync(tmp, serialized, 'utf8');
+    fs.renameSync(tmp, cfgPath);
+  } catch (err) {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 
   return {
     ok: true,

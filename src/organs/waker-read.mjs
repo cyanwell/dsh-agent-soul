@@ -11,7 +11,7 @@
 // wakeCount/wokenAt/decision/charter/charterNote/decidedAt/note/fromSession.
 
 import fs from 'node:fs';
-import { normalizeRecord, viewsOf, badgeOf, STAGES, DECISIONS, CHARTERS } from './waker.mjs';
+import { normalizeRecord, normalizeAuditEntry, viewsOf, badgeOf, STAGES, DECISIONS, CHARTERS } from './waker.mjs';
 import { wakerLedgerFileOf, wakerDeliveredFileOf } from '../config.mjs';
 
 /** 单本台账的解析上限。真台账 45KB / 43 条；64MB 是给「异常文件」留的闸，不是常规路径。 */
@@ -32,13 +32,16 @@ export function readWakerLedger(opts) {
     exists: false, mtimeMs: null, bytes: null, updatedAt: null,
     total: 0, stages: {}, decisions: {}, charters: {}, unknownStage: 0,
     views: { act: [], done: [], audit: [], auto: [], blocked: [] }, counts: { act: 0, done: 0, audit: 0, auto: 0, blocked: 0 },
-    badge: 0, duplicateKeys: 0, last: null, why: null,
+    badge: 0, duplicateKeys: 0, last: null, auditLog: [], why: null,
   };
   if (!liveLedger && !file) { out.why = '没有台账路径（Core ledger 或 config.statusDir / soul.root 均未提供）'; return out; }
 
-  let raw, j = null;
+  let raw, rawAudit = [], j = null;
   if (liveLedger) {
     raw = liveLedger.events;
+    rawAudit = Array.isArray(liveLedger.auditLog)
+      ? liveLedger.auditLog
+      : (liveLedger.data && Array.isArray(liveLedger.data.auditLog) ? liveLedger.data.auditLog : []);
     out.exists = true;
     out.updatedAt = liveLedger.data && liveLedger.data.updatedAt || null;
     if (file) {
@@ -59,6 +62,7 @@ export function readWakerLedger(opts) {
     catch (e) { out.why = '解析失败：' + String((e && e.message) || e); return out; }
     raw = Array.isArray(j) ? j : (j && Array.isArray(j.events) ? j.events : null);
     if (!raw) { out.why = '没有 events 数组（格式不对）：' + file; return out; }
+    rawAudit = (j && !Array.isArray(j) && Array.isArray(j.auditLog)) ? j.auditLog : [];
     out.updatedAt = (j && !Array.isArray(j) && j.updatedAt) ? j.updatedAt : null;
   }
 
@@ -90,6 +94,7 @@ export function readWakerLedger(opts) {
     if (!last || String(ev.t) > String(last.t)) last = ev;
   }
   out.last = last ? { t: last.t, title: last.title, from: last.from, stage: last.stage, decision: last.decision, charter: last.charter } : null;
+  out.auditLog = rawAudit.slice(-100).map(normalizeAuditEntry);
 
   out.ok = true;
   return out;
@@ -126,12 +131,14 @@ export function wakerCard(led) {
     const where = l.file ? '（' + l.file + '）' : '';
     return { name: '台账', key: 'waker', value: '—', note: '无读数：' + (l.why || '读不到') + where, level: 'warn' };
   }
-  const stamp = new Date(l.mtimeMs).toLocaleString('zh-CN', { hour12: false });
+  const stamp = Number.isFinite(l.mtimeMs)
+    ? new Date(l.mtimeMs).toLocaleString('zh-CN', { hour12: false })
+    : '尚未落盘';
   return {
     name: '台账', key: 'waker',
     value: l.badge + ' 未处理',
     note: '要你执行 ' + l.counts.act + ' · 待审计 ' + l.counts.audit + ' · 已执行 ' + l.counts.done
-      + ' · 自定 ' + l.counts.auto + ' · 全本 ' + l.total + ' 条（' + l.file + ' @ ' + stamp + '）',
+      + ' · 自定 ' + l.counts.auto + ' · 已拦截 ' + l.counts.blocked + ' · 全本 ' + l.total + ' 条（' + l.file + ' @ ' + stamp + '）',
     level: l.counts.audit > 0 ? 'warn' : 'ok',
   };
 }

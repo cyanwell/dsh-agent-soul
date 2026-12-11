@@ -88,9 +88,10 @@ export async function installWithStore(host, spec) {
   }
   const res = await provider.install(spec);
   if (!res || res.ok === false || !res.descriptor) {
+    // ★ 契约里没有 INTERNAL_ERROR（取到的是 undefined）；商店给不出可用结果，按商店服务不可用处理
     return res && res.ok === false
       ? res
-      : makeError(ERROR_CODES.INTERNAL_ERROR, '商店 install 未返回有效的 descriptor');
+      : makeError(ERROR_CODES.SERVICE_UNAVAILABLE, '商店 install 未返回有效的 descriptor');
   }
 
   const reg = host.register(res.descriptor, res.defaults || {});
@@ -119,7 +120,7 @@ export async function upgradeWithStore(host, id, spec) {
   if (!res || res.ok === false || !res.descriptor) {
     return res && res.ok === false
       ? res
-      : makeError(ERROR_CODES.INTERNAL_ERROR, '商店 upgrade 未返回有效的 descriptor', id);
+      : makeError(ERROR_CODES.SERVICE_UNAVAILABLE, '商店 upgrade 未返回有效的 descriptor', id);
   }
 
   const rel = await reloadPlugin(host, id, res.descriptor, res.defaults || {});
