@@ -1157,6 +1157,14 @@ impl Default for PersonaSelectionView {
     }
 }
 
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// 完整脱敏配置草稿视图（物理不含任何明文密钥字段）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -1186,7 +1194,9 @@ pub struct AurabotPublicConfigView {
     pub forward: ForwardConfigView,
     pub onebot: OneBotPublicView,
     pub snowluma: SnowLumaPublicView,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub model: ModelConfigView,
+    #[serde(default, deserialize_with = "de_null_default")]
     pub vision_model: ModelConfigView,
     pub compaction_threshold: f64,
     pub deepseek_offpeak_saver: bool,

@@ -44,7 +44,7 @@ use crate::peer_probe::{connect_loopback, parse_loopback_http_url};
 
 const TURN_FLUSH_INTERVAL_MS: u64 = 400;
 const OUTBOX_FLUSH_INTERVAL_SECS: u64 = 10;
-const CORE_TURN_TIMEOUT_SECS: u64 = 90;
+const CORE_TURN_TIMEOUT_SECS: u64 = 180;
 const VOICE_PAUSE_MS: u64 = 1200;
 const BUBBLE_PAUSE_MS: u64 = 350;
 const GROUP_MEMBER_CACHE_TTL_MS: u64 = 120_000;

@@ -1172,6 +1172,18 @@ mod tests {
         assert!(diff_obj.get("bili").is_none());
         assert!(diff_obj.get("visionModel").is_none());
 
+        // 2b-2. 线上真实配置包含 visionModel: null 时必须无损反序列化并完成水合
+        let null_vm: AurabotPublicConfigView = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "dryRun": false,
+            "ownerName": "tester",
+            "visionModel": null
+        }))
+        .expect("visionModel: null must deserialize cleanly");
+        assert!(null_vm.enabled);
+        assert!(!null_vm.dry_run);
+        assert_eq!(null_vm.owner_name, "tester");
+
         // 2c. P3 AurabotPersonaView 兼容 body 与 content/prompt 反序列化
         let p_from_content: AurabotPersonaView = serde_json::from_value(serde_json::json!({
             "id": "demo-card",

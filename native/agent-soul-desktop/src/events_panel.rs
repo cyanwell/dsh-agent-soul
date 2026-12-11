@@ -389,10 +389,14 @@ impl EventsPanelState {
                             .map(str::to_string);
                         self.aurabot_studio.update_truth_paths(cfg_path, data_dir);
                         let cfg_node = val.get("config").unwrap_or(val);
-                        if let Ok(pub_cfg) =
-                            serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone())
-                        {
-                            self.aurabot_studio.apply_remote_config(pub_cfg);
+                        match serde_json::from_value::<AurabotPublicConfigView>(cfg_node.clone()) {
+                            Ok(pub_cfg) => {
+                                self.aurabot_studio.apply_remote_config(pub_cfg);
+                            }
+                            Err(e) => {
+                                self.aurabot_studio
+                                    .set_notice(format!("AuraBot 配置解析失败：{e}"), true);
+                            }
                         }
                     }
                 }

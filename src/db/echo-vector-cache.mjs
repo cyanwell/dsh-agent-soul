@@ -270,7 +270,8 @@ export function loadWindowMatrix(db, echoSourceId, modelKey) {
     kind: 'window', echoSourceId, modelKey,
     fingerprint: windowSnapshotFingerprint(fpNow, windowState, authority.generation, wordFpNow),
   }, decodeWindowSnapshot);
-  if (fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && windowSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap)) {
+  const snapVerified = fromSnap && Number(fromSnap.sourceGeneration) === authority.generation && fromSnap.wordFingerprint === wordFpNow && Number.isSafeInteger(fromSnap.n) && fromSnap.n > 0 && (!strictMode() || windowSnapshotMatchesRows(db, echoSourceId, modelKey, fromSnap));
+  if (snapVerified) {
     fromSnap.sourceId = authority.sourceId;
     fromSnap.authority = authority;
     fromSnap.modelKey = modelKey;
