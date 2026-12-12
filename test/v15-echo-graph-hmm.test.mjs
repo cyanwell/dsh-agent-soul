@@ -361,6 +361,7 @@ test('2. HMM 临时权重多轮累积 → Top-1 专注主动推送 + 完整推�
 
       // 第 4 轮：显式采纳确认（acknowledgePush）后，gn.calls 才精准 +1
       const ack = tracker.acknowledgePush({
+        verifiedHumanAction: true,
         sessionId: 'sess-hmm-1',
         ptr: pushedPtr,
         graphDb: graph.db,
@@ -621,7 +622,7 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     const rOpenUnauthAck = await httpReq(port, 'GET', '/api/echo/open?ptr=' + encodeURIComponent('log:session-silicone-lab#seq=3') + '&ack=1');
     assert.equal(rOpenUnauthAck.status, 200);
     assert.equal(rOpenUnauthAck.json.acknowledged, false);
-    assert.equal(rOpenUnauthAck.json.ackSkipped, 'auth-required');
+    assert.equal(rOpenUnauthAck.json.ackSkipped, 'human-confirmation-required');
 
     // 4d. POST /api/echo/hmm/* 鉴权拦截 + 完整 observe → state → graph boost → ack → reset 闭环
     const rNoAuth = await httpReq(port, 'POST', '/api/echo/hmm/observe', { body: { sessionId: 'http-s1', text: '辊压' } });
@@ -659,7 +660,7 @@ test('4. handleEchoQueryHttp 全套 HTTP 契约：真实 ECHO 检索与帧库分
     // POST /api/echo/hmm/ack 精准写入 gn.calls + 1
     const ackRes = await httpReq(port, 'POST', '/api/echo/hmm/ack', {
       headers: authHeaders,
-      body: { sessionId: 'http-s1', ptr: obs2.json.pushed.ptr },
+      body: { sessionId: 'http-s1', ptr: obs2.json.pushed.ptr, verifiedHumanAction: true },
     });
     assert.equal(ackRes.status, 200);
     assert.equal(ackRes.json.ok, true);
@@ -754,7 +755,7 @@ test('5. 无库降级安全（无 500 崩溃、无本机路径泄漏）与跨平
   }
 
   // ackGraphCalls 在空句柄下安全降级不抛错
-  const safeAck = ackGraphCalls(null, 'sid-x', ['w:0']);
+  const safeAck = ackGraphCalls(null, 'sid-x', ['w:0'], { verifiedHumanAction: true });
   assert.equal(safeAck.ok, false);
   assert.equal(safeAck.code, 'GRAPH_UNAVAILABLE');
   assert.equal(safeAck.updated, 0);

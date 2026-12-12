@@ -409,15 +409,15 @@ test('3. 负向淘汰沉降 L2_dormant + 全忆永不删：L1 彻底静默降噪
     assert.equal(blockedRes.tier, FITNESS_TIERS.L2);
 
     // 3c. v3.2.0：连续 3 次普通 ignored 不再自动封杀；显式 dismissed / allowAutoDormantOnIgnored 才沉降回 L2_dormant
-    const p1 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
+    const p1 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored', diagnosticOnly: false, verifiedHumanAction: true });
     assert.equal(p1.missStreak, 1);
     assert.equal(p1.tier, FITNESS_TIERS.L1);
 
-    const p2 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
+    const p2 = fitnessStore.recordPenalty(siliconeId, { source: 'ignored', diagnosticOnly: false, verifiedHumanAction: true });
     assert.equal(p2.missStreak, 2);
     assert.equal(p2.tier, FITNESS_TIERS.L1);
 
-    const p3Online = fitnessStore.recordPenalty(siliconeId, { source: 'ignored' });
+    const p3Online = fitnessStore.recordPenalty(siliconeId, { source: 'ignored', diagnosticOnly: false, verifiedHumanAction: true });
     assert.equal(p3Online.missStreak, 3);
     assert.equal(p3Online.tier, FITNESS_TIERS.L1, 'v3.2.0 在线 3 次未引用不再自动封杀 L2_dormant');
 
@@ -522,7 +522,7 @@ test('5. 原子 JSON 持久化重启零丢失（.tmp -> rename 无残余临时�
         meta: { ptr: 'log:s1#1', triggers: ['核心部署'] },
       });
     }
-    storeA.recordReward('mem:active-2', { source: 'cited' });
+    storeA.recordReward('mem:active-2', { source: 'cited', diagnosticOnly: false, verifiedHumanAction: true });
     for (let i = 0; i < 3; i += 1) {
       storeA.recordPenalty('mem:noisy-3', { source: 'dismissed' });
     }
@@ -581,9 +581,9 @@ test('6. 负样本彻底静默闭嘴（L0 + L1 CRAG）& L1 适应度温和加权
     // 6b. L1 温和适应度加权：同一主题两条活跃记忆，提高其中一条适应度后排位提升
     const aecId = fixture.wordKeys.audioAec;
     const altId = fixture.wordKeys.audioAlt;
-    fitnessStore.recordReward(altId, { source: 'cited' });
-    fitnessStore.recordReward(altId, { source: 'cited' });
-    fitnessStore.recordPenalty(aecId, { source: 'ignored' }); // 仍在 L1 (missStreak=1, fitness=0.375)
+    fitnessStore.recordReward(altId, { source: 'cited', diagnosticOnly: false, verifiedHumanAction: true });
+    fitnessStore.recordReward(altId, { source: 'cited', diagnosticOnly: false, verifiedHumanAction: true });
+    fitnessStore.recordPenalty(aecId, { source: 'ignored', diagnosticOnly: false, verifiedHumanAction: true }); // 仍在 L1 (missStreak=1, fitness=0.375)
 
     const l1Res = await engine.reflexL1('音频管线排障桌面录制延迟怎么处理？');
     assert.equal(l1Res.verdict, 'high');

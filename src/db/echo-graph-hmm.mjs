@@ -10,7 +10,7 @@
  *   3. 阈值触发 + Top-1 专注推送 + 冷却保护：
  *      累积临时权重达到 pushThreshold 后，每轮严格只推送 1 条最强相关记忆（非数组轰炸），
  *      并附带从最早种子到目标节点的完整可追溯推理链（reasoningTrace）与门牌原文片段。
- *   4. 采纳记分隔离：仅在 acknowledgePush 被显式调用时，才对 echo-graph.db 执行 gn.calls + 1，
+ *   4. 采纳记分隔离：仅在调用方明确核验人工操作时，才对 echo-graph.db 执行 gn.calls + 1，
  *      消除「召回即加权」的正反馈污染。
  */
 
@@ -884,6 +884,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     nowMs = Date.now(),
     echoSourceId = null,
     milestone = false,
+    useLegacyImplicitFitness = opts.useLegacyImplicitFitness === true,
     host = null,
     workspace = null,
   } = {}) {
@@ -896,6 +897,10 @@ export function createEchoGraphHmmTracker(opts = {}) {
     const turn = session.turn;
 
     const hasMeta = Boolean(metaDb && typeof metaDb.prepare === 'function');
+    const legacyFitness = useLegacyImplicitFitness === true;
+    // Stored edge strengths mix static weights with historical implicit reinforcement.
+    const edgeWeight = (edge) => legacyFitness ? clampEdgeWeight(edge.weight) : 1;
+    const edgeOrder = legacyFitness ? 'weight DESC, src, dst, kind' : 'src, dst, kind';
     const graphHealth = graphDb ? inspectGraphHealth(graphDb) : { schemaReady: false, hasNodes: false, ready: false, nodes: 0 };
     const corpusStats = hasMeta ? getMetaCorpusStats(metaDb, tsNow) : { totalWordCount: 0, hasContentClass: false, hasLen: false };
     const totalWordCount = corpusStats.totalWordCount;
@@ -1066,7 +1071,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
 
     const nsMap = readNamespaceMap(metaDb);
 
-    // 第 3 层：沿 echo-graph.db 的 ge 边进行 1–2 跳有界预扩展（ORDER BY weight DESC + 逆度惩罚 + 噪音枢纽跳过 + 斩断 2-hop 回声自激）
+    // Bounded graph expansion with inverse-degree penalties and hub skipping.
     const hop1Steps = [];
     const hop2Steps = [];
     const hop1Targets = new Set();
@@ -1102,7 +1107,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         let edges1 = [];
         try {
           const stmt1 = graphDb.prepare(
-            'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph1 + ') ORDER BY weight DESC LIMIT ?'
+            'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph1 + ') ORDER BY ' + edgeOrder + ' LIMIT ?'
           );
           edges1 = stmt1.all.apply(stmt1, [sid].concat(eligibleSeedIds, [cfg.hopLimit]));
         } catch {
@@ -1123,7 +1128,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           const dst = target.nodeId;
           if (dstSid === sid && dst === src) continue;
 
-          const ew = clampEdgeWeight(e.weight);
+          const ew = edgeWeight(e);
           const viaKind = String(e.kind || 'adjacent');
           const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
           const seedTermsArr = Array.from(parentSeed.terms);
@@ -1157,7 +1162,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
         }
       }
 
-      // 第 2 跳扩散（跨平台前沿各自走 (sid, src) 索引，ORDER BY weight DESC + 逆度惩罚 + 斩断回声自激）
+      // Second hop uses the same deterministic edge order and inverse-degree penalty.
       if (cfg.maxHops >= 2 && hop2FrontierBySid.size > 0) {
         for (const [frontierSid, fMap] of hop2FrontierBySid) {
           const rawFrontierIds = Array.from(fMap.entries())
@@ -1177,7 +1182,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
           let edges2 = [];
           try {
             const stmt2 = graphDb.prepare(
-              'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph2 + ') ORDER BY weight DESC LIMIT ?'
+              'SELECT src, dst, kind, weight FROM ge WHERE sid = ? AND src IN (' + ph2 + ') ORDER BY ' + edgeOrder + ' LIMIT ?'
             );
             edges2 = stmt2.all.apply(stmt2, [frontierSid].concat(frontierIds, [cfg.hopLimit]));
           } catch {
@@ -1200,7 +1205,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
             // 斩断 2-hop 回声自激：目标已是本轮种子时，严禁 2-hop 回声再叠加分数！
             if (seedHits.has(dstKey)) continue;
 
-            const ew = clampEdgeWeight(e.weight);
+            const ew = edgeWeight(e);
             const viaKind = String(e.kind || 'adjacent');
             const kindMul = GRAPH_EDGE_WEIGHTS[viaKind] ?? 0.55;
             const rawDelta = cfg.hopDecay * ew * kindMul * parentStep.rawDelta * degPenalty;
@@ -1327,7 +1332,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
               session: String(n.session || ''),
               seq: Number(n.seq || 0),
               tMs: Number(n.t_ms || 0),
-              calls: Number(n.calls || 0),
+              calls: legacyFitness ? Number(n.calls || 0) : 0,
             });
           }
         } catch {}
@@ -1363,7 +1368,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     for (const [sid, nidSet] of allTouchedBySid) {
       for (const nid of nidSet) touchedPairsForDamp.push({ sid, nodeId: nid });
     }
-    const persistedDampMap = graphDb && graphHealth.schemaReady
+    const persistedDampMap = legacyFitness && graphDb && graphHealth.schemaReady
       ? readGraphDampingMap(graphDb, touchedPairsForDamp)
       : new Map();
 
@@ -1965,7 +1970,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
   }
 
-  function acknowledgePush({ sessionId = null, ptr = null, nodeId = null, sid = null, graphDb = null, metaDb = null } = {}) {
+  function acknowledgePush({ sessionId = null, ptr = null, nodeId = null, sid = null, graphDb = null, metaDb = null, verifiedHumanAction = false } = {}) {
     const s = sessionId ? sessions.get(String(sessionId).trim()) : null;
     let resolvedSid = sid ? String(sid).trim() : '';
     let resolvedNodeId = nodeId ? String(nodeId).trim() : '';
@@ -2015,7 +2020,11 @@ export function createEchoGraphHmmTracker(opts = {}) {
       };
     }
 
-    const ackRes = ackGraphCalls(graphDb, resolvedSid, [resolvedNodeId]);
+    if (verifiedHumanAction !== true) {
+      return { ok: true, diagnosticOnly: true, acknowledged: false, updated: 0,
+        sessionId: s?.sessionId || sessionId, sid: resolvedSid, nodeId: resolvedNodeId, ptr: resolvedPtr || null };
+    }
+    const ackRes = ackGraphCalls(graphDb, resolvedSid, [resolvedNodeId], { verifiedHumanAction: true });
     if (s && ackRes.ok) {
       s.totalAcks += 1;
       const nowIso = new Date().toISOString();
@@ -2033,15 +2042,15 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
       s.ignoreStreaks.delete(nk);
       s.dampedNodes.delete(nk);
-      if (graphDb && ackRes.updated > 0) {
-        try {
-          const dampRes = recordGraphNoiseDamping(graphDb, { sid: resolvedSid, nodeId: resolvedNodeId, reset: true });
-          if (dampRes && dampRes.ok === false && !ackRes.dampingResetWarning) {
-            ackRes.dampingResetWarning = dampRes.error || dampRes.code || 'damping_reset_failed';
-          }
-        } catch (err) {
-          ackRes.dampingResetWarning = String((err && err.message) || err);
+    }
+    if (graphDb && ackRes.updated > 0) {
+      try {
+        const dampRes = recordGraphNoiseDamping(graphDb, { sid: resolvedSid, nodeId: resolvedNodeId, reset: true });
+        if (dampRes && dampRes.ok === false && !ackRes.dampingResetWarning) {
+          ackRes.dampingResetWarning = dampRes.error || dampRes.code || 'damping_reset_failed';
         }
+      } catch (err) {
+        ackRes.dampingResetWarning = String((err && err.message) || err);
       }
     }
 
@@ -2059,17 +2068,13 @@ export function createEchoGraphHmmTracker(opts = {}) {
     };
   }
 
-  /**
-   * 隐式采纳与降噪闭环：
-   *   - 当助手回复显式引用了当前 activeChain 的 primaryPtr / primarySession 或高重叠关键工程实体时，
-   *     自动触发正反馈采纳（gn.calls + 1 并强化推理链边权，且解除任何软阻尼）；
-   *   - 若某链连续 3 轮被推后完全无视，则记入软阻尼（写入 gdamp 表，永不删除原文或节点，仅降触发优先级）。
-   */
+  /** Assistant text produces diagnostics. Verified human actions may update graph state. */
   function evaluateImplicitAdoption({
     sessionId,
     assistantText,
     graphDb = null,
     readonly = false,
+    verifiedHumanAction = false,
     edgeReinforceDelta = 0.05,
     ignoreThreshold = 3,
     nowMs = Date.now(),
@@ -2080,6 +2085,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return {
         ok: true,
         evaluated: false,
+        diagnosticOnly: verifiedHumanAction !== true || readonly,
         sessionId: id,
         outcome: 'no-active-chain',
         adopted: false,
@@ -2156,6 +2162,29 @@ export function createEchoGraphHmmTracker(opts = {}) {
       }
     }
 
+    if (verifiedHumanAction !== true || readonly) {
+      return {
+        ok: true,
+        evaluated: true,
+        diagnosticOnly: true,
+        sessionId: id,
+        outcome: matchedReason ? 'adopted' : 'ignored',
+        adopted: Boolean(matchedReason),
+        damped: false,
+        callsUpdated: 0,
+        edgesReinforced: 0,
+        persistedDamping: false,
+        ignoredStreak: session.ignoreStreaks.get(nodeKey) || 0,
+        damping: session.dampedNodes.get(nodeKey) ?? 1,
+        reason: matchedReason,
+        matchedSignals,
+        chainId: chain.chainId,
+        primaryPtr: chain.primaryPtr,
+        sid: chain.primarySid,
+        nodeId: chain.primaryNodeId,
+      };
+    }
+
     // 2. 命中隐式采纳 → 正反馈（calls + 1 + 强化推理链边权 + 解除软阻尼）
     if (matchedReason) {
       session.ignoreStreaks.set(nodeKey, 0);
@@ -2175,7 +2204,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       let edgesReinforced = 0;
       let persistCode = null;
       if (!readonly && graphDb) {
-        const ackRes = ackGraphCalls(graphDb, chain.primarySid, [chain.primaryNodeId]);
+        const ackRes = ackGraphCalls(graphDb, chain.primarySid, [chain.primaryNodeId], { verifiedHumanAction: true });
         if (ackRes.ok) callsUpdated = ackRes.updated;
         else persistCode = ackRes.code || 'GRAPH_ACK_FAILED';
 
@@ -2218,6 +2247,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return {
         ok: true,
         evaluated: true,
+        diagnosticOnly: false,
         sessionId: id,
         outcome: 'adopted',
         adopted: true,
@@ -2282,6 +2312,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
       return {
         ok: true,
         evaluated: true,
+        diagnosticOnly: false,
         sessionId: id,
         outcome: 'damped',
         adopted: false,
@@ -2302,6 +2333,7 @@ export function createEchoGraphHmmTracker(opts = {}) {
     return {
       ok: true,
       evaluated: true,
+      diagnosticOnly: false,
       sessionId: id,
       outcome: 'ignored',
       adopted: false,

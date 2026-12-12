@@ -247,6 +247,7 @@ export function createDeterministicEmbedder(dimension = BENCH_DIM) {
 
   return {
     kind: 'deterministic',
+    isSynthetic: true,
     modelId,
     dimension,
     modelSpec,
@@ -315,18 +316,25 @@ export function loadBenchmarkFixture(fixturePath = DEFAULT_FIXTURE_PATH) {
 }
 
 export async function buildBenchmarkEnv(fixture, embedder, options = {}) {
+  if (typeof embedder.init === 'function') await embedder.init();
+  const { words = [], moLedger = [], supersedes = [], graphEdges = [] } = fixture.corpus;
+  // Batch ONNX document encoding. The baseline and candidate share this exact index.
+  const documents = [...words, ...moLedger];
+  const preencoded = new Map();
+  if (typeof embedder.embedDocuments === 'function') {
+    for (let i = 0; i < documents.length; i += 16) {
+      const batch = documents.slice(i, i + 16);
+      const vectors = await embedder.embedDocuments(batch.map((d) => d.text));
+      batch.forEach((d, j) => preencoded.set(d, vectors[j].vector || vectors[j]));
+    }
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-golden-bench-'));
   const metaPath = path.join(tmpDir, 'meta.sqlite');
   const store = openMetaStore({ path: metaPath, mode: 'readwrite' });
   store.migrate();
   const db = store.db;
 
-  if (typeof embedder.init === 'function') {
-    await embedder.init();
-  }
-
   const now = '2026-12-10T00:00:00.000Z';
-  const { words = [], moLedger = [], supersedes = [], graphEdges = [] } = fixture.corpus;
 
   // 1. Seed authoritative echo_index_sources
   db.prepare([
@@ -444,7 +452,7 @@ export async function buildBenchmarkEnv(fixture, embedder, options = {}) {
     insWordFts.run(searchText, w.text, BENCH_SOURCE_ID, wordOrd, w.sessionId, w.seq);
     insDoc.run(w.id, 'word', wordOrd, null, w.sessionId, w.t, w.text, JSON.stringify(w.tags || []));
 
-    const vec = await embedder.embedDocument(w.text);
+    const vec = preencoded.get(w) || await embedder.embedDocument(w.text);
     vectorRows.push({ wordOrd, contentHash, vector: vec });
     allDocVectors.set(w.id, vec);
     wordOrdToDocId.set(wordOrd, w.id);
@@ -488,7 +496,7 @@ export async function buildBenchmarkEnv(fixture, embedder, options = {}) {
     insMoFts.run(searchText, m.text, m.id);
     insDoc.run(m.id, 'mo', null, moRowId, 'mo', m.t, m.text, JSON.stringify(m.tags || []));
 
-    const vec = await embedder.embedDocument(m.text);
+    const vec = preencoded.get(m) || await embedder.embedDocument(m.text);
     allDocVectors.set(m.id, vec);
     moRowIdToDocId.set(moRowId, m.id);
     docIdToMoRowId.set(m.id, moRowId);
@@ -1091,7 +1099,7 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
       id: q.id,
       category: q.category,
       shouldAbstain: isAbstainCase,
-      abstained: Boolean(res.abstained),
+      abstained: Boolean(res.abstained) || rankedIds.length === 0,
       abstainReason: res.abstainReason || null,
       topIds: rankedIds.slice(0, 5),
       recallAt5,
@@ -1126,6 +1134,7 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
     abstainQueries: abstainCases.length,
     OverallTop1Acc: round4(avg(positive.map((x) => (x.top1Hit ? 1 : 0)))),
     FalseAbstainRate: round4(avg(positive.map((x) => (x.falseAbstain ? 1 : 0)))),
+    AbstainRate: round4(avg(perQuery.map((x) => Number(x.abstained)))),
     AvgLatencyMs: round3(avg(latencies)),
   };
 
@@ -1177,32 +1186,160 @@ export async function evaluateMode(env, fixture, mode, options = {}) {
   };
 }
 
+export const SYNTHETIC_WARNING = '[DIAGNOSTIC_SYNTHETIC_EMBEDDER]';
+
+export function isSyntheticBenchmarkEmbedder(embedder) {
+  return embedder.isSynthetic === true || embedder.isSyntheticEmbedder === true || embedder.kind === 'deterministic'
+    || /synthetic|deterministic|sha256|hash[-_/ ]?(?:embed|vector)|mock|diagnostic/i
+      .test(embedder.modelId || embedder.modelSpec?.modelId || embedder.fingerprint?.modelId || '');
+}
+
+export async function resolveBenchmarkEmbedder(options = {}) {
+  if (options.embedder && typeof options.embedder === 'object') return options.embedder;
+  const mode = options.embedderMode || options.embedder || 'auto';
+  if (!['auto', 'real', 'synthetic'].includes(mode)) throw new Error('Expected --embedder=real|auto|synthetic');
+  if (mode === 'synthetic') return createDeterministicEmbedder(BENCH_DIM);
+  if (options.embedUrl && options.embedModel) {
+    return createHttpEmbedder({ url: options.embedUrl, model: options.embedModel, apiKey: options.embedApiKey });
+  }
+
+  const { resolveEmbedderModelDir, isEmbedderDirReady } = await import('./echo-embed.mjs');
+  const failures = [];
+  for (const tier of ['bge-small-zh', 'qwen3-0.6b']) {
+    const roots = [options.modelsRoot || process.env.ECHO_MODELS_ROOT, path.join(REPO_ROOT, 'models')];
+    for (const modelsRoot of new Set(roots)) {
+      const dataDir = options.dataDir || process.env.AGENT_SOUL_DATA_DIR || process.env.AGENT_SOUL_DATA
+        || path.join(REPO_ROOT, 'data');
+      const modelDir = resolveEmbedderModelDir(tier, { dataDir, modelsRoot });
+      if (!modelDir || !isEmbedderDirReady(modelDir, tier)) continue;
+      try {
+        const { loadDarwinOnnxEmbedder } = await import('../src/db/echo-evolution.mjs');
+        return await loadDarwinOnnxEmbedder({ tier, modelDir });
+      } catch (err) {
+        failures.push(`${tier}: ${err.code || err.name || 'load failed'}`);
+      }
+    }
+  }
+  if (mode === 'real') {
+    throw new Error(`No usable local ONNX embedder (bge-small-zh or qwen3)${failures.length ? ` [${failures.join(', ')}]` : ''}`);
+  }
+  return createDeterministicEmbedder(BENCH_DIM);
+}
+
+// Add operationally plausible documents with overlapping topics and independent identifiers.
+function scaleFixture(fixture, scale) {
+  if (scale === 1) return fixture;
+  const corpus = fixture.corpus;
+  const { words: seedWords = [], moLedger = [], sessions: seedSessions = [] } = corpus;
+  const distractorCount = (seedWords.length + moLedger.length) * (scale - 1);
+  const topics = [
+    ['发布流水线', '检查镜像摘要与滚动更新日志', '先保留旧版本，再在预发布环境验证'],
+    ['数据库索引', '抽样检查查询计划和慢查询计数', '低峰时间重建索引并比对行数'],
+    ['缓存回收', '记录工作进程内存和重试队列', '继续观察两个采样周期后决定是否回滚'],
+    ['权限审计', '确认服务账号和工作区策略', '保留审计原件并安排独立复核'],
+    ['并发故障', '统计超时响应和连接池水位', '使用隔离工作负载复现故障'],
+    ['构建配置', '核对输入版本、测试清单和部署参数', '由值班人员复查环境差异'],
+  ];
+  const words = [...seedWords];
+  const sessions = [...seedSessions];
+  const usedSessions = new Set(sessions.map((s) => s.id));
+  const usedDocIds = new Set([...words, ...moLedger].map((doc) => doc.id));
+  let sessionId;
+  for (let i = 0; i < distractorCount; i += 1) {
+    const seq = i % 8 + 1;
+    if (seq === 1) {
+      sessionId = `golden-scale-audit-${Math.floor(i / 8)}`;
+      while (usedSessions.has(sessionId)) sessionId += '-extra';
+      usedSessions.add(sessionId);
+      sessions.push({ id: sessionId, title: '运维复核记录' });
+    }
+    let id = `${sessionId}-${seq}`;
+    while (usedDocIds.has(id)) id += '-extra';
+    usedDocIds.add(id);
+    const [topic, observation, action] = topics[i % topics.length];
+    words.push({
+      id, sessionId, seq, role: seq % 2 ? 'user' : 'assistant',
+      t: new Date(Date.UTC(2026, 10, 1, 0, i)).toISOString(),
+      text: `变更记录 OPS-${51000 + i} · ${topic}。在测试区 node-${i % 23} ${observation}。${action}。当前结果仅适用于该节点。`,
+    });
+  }
+  return { ...fixture, corpus: { ...corpus, sessions, words } };
+}
+
+function parseScales(value) {
+  if (value === undefined) return [1];
+  const scales = (Array.isArray(value) ? value : String(value).split(',')).map(Number);
+  if (!scales.length || scales.some((v) => !Number.isInteger(v) || v < 1 || v > 100)
+    || new Set(scales).size !== scales.length) throw new Error('Scale curve requires unique integer factors from 1 to 100');
+  return scales;
+}
+
 export async function runBenchmark(options = {}) {
+  const { path: fixturePath, data: fixture } = loadBenchmarkFixture(options.fixturePath || DEFAULT_FIXTURE_PATH);
+  const scales = parseScales(options.scaleCurve);
+  const embedder = await resolveBenchmarkEmbedder(options);
+  const diagnosticSyntheticEmbedder = isSyntheticBenchmarkEmbedder(embedder);
+  if (diagnosticSyntheticEmbedder && options.embedderMode === 'real') {
+    throw new Error('Requested real embedder resolved to a synthetic source');
+  }
+  const warning = diagnosticSyntheticEmbedder
+    ? `${SYNTHETIC_WARNING} Synthetic vectors are for diagnostics only. No production certification.`
+    : null;
+  if (warning) (options.warn || console.error)(`\x1b[31m${warning}\x1b[0m`);
+  const runs = [];
+  for (const scale of scales) {
+    runs.push(await runAtScale(options, fixturePath, scaleFixture(fixture, scale), embedder));
+  }
+  const main = runs[scales.indexOf(1) >= 0 ? scales.indexOf(1) : 0];
+  return {
+    ...main,
+    diagnosticSyntheticEmbedder,
+    productionCertified: false,
+    warnings: warning ? [warning] : [],
+    ...(options.scaleCurve === undefined ? {} : {
+      scaleCurve: runs.map((run, i) => {
+        const metrics = (r) => ({
+          RecallAt5: r.metrics.RecallAt5, MRRAt10: r.metrics.MRRAt10,
+          AbstainRate: r.diagnostics.AbstainRate, P95LatencyMs: r.metrics.P95LatencyMs,
+          embedder: run.embedder,
+        });
+        return {
+          scale: scales[i],
+          corpusDocuments: run.corpus.words + run.corpus.moLedger,
+          distractorDocuments: run.corpus.words - (fixture.corpus.words?.length || 0),
+          ...(run.mode === 'compare' ? { legacy: metrics(run.legacy), hybrid: metrics(run.hybrid) }
+            : { [run.mode]: metrics(run) }),
+        };
+      }),
+    }),
+  };
+}
+
+async function runAtScale(options, fixturePath, fixture, embedder) {
   const mode = options.mode || 'compare';
   if (!['legacy', 'hybrid', 'compare'].includes(mode)) {
     throw new Error(`Unsupported --mode=${mode}. Expected legacy | hybrid | compare`);
   }
-
-  const { path: fixturePath, data: fixture } = loadBenchmarkFixture(options.fixturePath || DEFAULT_FIXTURE_PATH);
-  const embedder = options.embedder || (
-    options.embedUrl && options.embedModel
-      ? createHttpEmbedder({ url: options.embedUrl, model: options.embedModel, apiKey: options.embedApiKey })
-      : createDeterministicEmbedder(BENCH_DIM)
-  );
-
   const env = await buildBenchmarkEnv(fixture, embedder, { keepDb: Boolean(options.keepDb) });
   try {
     const baseMeta = {
       benchmark: fixture.name,
       version: fixture.version,
       fixturePath: path.relative(REPO_ROOT, fixturePath).replace(/\\/g, '/'),
-      embedder: embedder.modelId,
+      embedder: embedder.modelId || embedder.modelSpec?.modelId || embedder.fingerprint?.modelId,
+      embedderModel: {
+        kind: embedder.kind || 'external',
+        dimension: embedder.dimension ?? embedder.modelSpec?.dimension ?? null,
+        revision: embedder.modelSpec?.revision ?? null,
+        sha256: embedder.modelSpec?.modelSha256 ?? null,
+        device: typeof embedder.device === 'function' ? embedder.device() : null,
+      },
       corpus: {
-        sessions: fixture.corpus.sessions.length,
-        words: fixture.corpus.words.length,
-        moLedger: fixture.corpus.moLedger.length,
-        supersedes: fixture.corpus.supersedes.length,
-        graphEdges: fixture.corpus.graphEdges.length,
+        sessions: fixture.corpus.sessions?.length || 0,
+        words: fixture.corpus.words?.length || 0,
+        moLedger: fixture.corpus.moLedger?.length || 0,
+        supersedes: fixture.corpus.supersedes?.length || 0,
+        graphEdges: fixture.corpus.graphEdges?.length || 0,
       },
       totalQueries: fixture.queries.length,
     };
@@ -1300,6 +1437,16 @@ export function formatBenchmarkReport(report) {
     }
   }
   lines.push('========================================================================');
+  if (report.warnings?.length) lines.push(...report.warnings.map((warning) => `\x1b[31m${warning}\x1b[0m`));
+  if (report.scaleCurve) {
+    lines.push('Scale | Corpus | Mode   | Recall@5 | MRR@10 | Abstain | P95 ms');
+    for (const row of report.scaleCurve) {
+      for (const mode of ['legacy', 'hybrid']) {
+        const r = row[mode];
+        if (r) lines.push(`x${row.scale} | ${row.corpusDocuments} | ${mode} | ${pct(r.RecallAt5)} | ${pct(r.MRRAt10)} | ${pct(r.AbstainRate)} | ${r.P95LatencyMs}`);
+      }
+    }
+  }
   return lines.join('\n');
 }
 
@@ -1329,6 +1476,9 @@ export function parseCliArgs(argv) {
     else if (arg === '--fixture') opts.fixturePath = argv[++i];
     else if (arg.startsWith('--top-k=')) opts.topK = Number(arg.slice('--top-k='.length));
     else if (arg === '--top-k') opts.topK = Number(argv[++i]);
+    else if (arg.startsWith('--embedder=')) opts.embedderMode = arg.slice('--embedder='.length);
+    else if (arg.startsWith('--scale-curve=')) opts.scaleCurve = parseScales(arg.slice('--scale-curve='.length));
+    else if (arg.startsWith('--models-root=')) opts.modelsRoot = arg.slice('--models-root='.length);
     else if (arg.startsWith('--embed-url=')) opts.embedUrl = arg.slice('--embed-url='.length);
     else if (arg.startsWith('--embed-model=')) opts.embedModel = arg.slice('--embed-model='.length);
     else throw new Error(`Unknown CLI option: ${arg}`);
@@ -1351,7 +1501,7 @@ if (isDirectRun()) {
   try {
     const opts = parseCliArgs(process.argv.slice(2));
     if (opts.help) {
-      console.log('Usage: node tools/echo-golden-benchmark.mjs [--mode=legacy|hybrid|compare] [--json] [--fixture=<path>] [--top-k=10] [--per-query]');
+      console.log('Usage: node tools/echo-golden-benchmark.mjs [--mode=legacy|hybrid|compare] [--json] [--fixture=<path>] [--top-k=10] [--per-query] [--embedder=real|auto|synthetic] [--scale-curve=1,10,30] [--models-root=<dir>]');
       process.exit(0);
     }
     const report = await runBenchmark(opts);

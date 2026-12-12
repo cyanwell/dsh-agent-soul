@@ -6,6 +6,7 @@
  *   2. 便携端未随包携带 test/fixtures 时，自动使用内置 5 类精选语料驱动真实 SQLite + echoHybridSearch。
  */
 
+import { describeDarwinEvaluation } from '../db/echo-evolution.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -327,7 +328,6 @@ function adaptExternalEmbedder(rawEmb) {
     modelId,
     dimension: dim,
     modelSpec,
-    isSynthetic: false,
     async embedQuery(t) {
       if (hasSingle) return await rawEmb.embedQuery(t);
       const out = await rawEmb.embedQueries([t]);
@@ -372,8 +372,9 @@ export async function createDefaultDarwinEvaluator({
 } = {}) {
   const { fixture, source } = resolveFixture(fixturePath);
   const adapted = adaptExternalEmbedder(externalEmbedder);
-  const isSyntheticEmbedder = !adapted;
   const isMiniFixture = source === 'builtin-mini';
+  const evaluationProvenance = describeDarwinEvaluation(fixture, adapted ? externalEmbedder : null);
+  const { isSyntheticEmbedder } = evaluationProvenance;
   const embedder = adapted || createSelfContainedEmbedder(BENCH_DIM);
   const env = await buildSelfContainedEnv(fixture, embedder);
   const { dev: devQueries, holdout: holdoutQueries } = splitQueriesDevHoldout(fixture.queries, holdoutRatio);
@@ -598,6 +599,7 @@ export async function createDefaultDarwinEvaluator({
     source,
     isSyntheticEmbedder,
     isMiniFixture,
+    evaluationProvenance,
     embedderModelId: embedder.modelId,
     embedderDimension: embedder.dimension,
     queryCount: fixture.queries.length,

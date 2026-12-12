@@ -1061,7 +1061,7 @@ export const TOOLS = [
     description: 'ECHO 图记忆 HMM 会话级临时权重与 Top-1 专注主动推送。'
       + 'action=state 查看当前会话活跃链网与回收统计（只读）；'
       + 'action=observe 喂入当前轮对话文本，按 HMM 话题连贯度抬升相关链网临时权重，突破阈值时仅推送 1 条最强相关记忆及完整可追溯推理链，换话题时自动衰减回收（零写盘）；'
-      + 'action=ack 仅在采纳推送记忆时对 echo-graph.db 执行 gn.calls + 1；'
+      + 'action=ack 返回采纳诊断，不写入图库或会话权重；'
       + 'action=reset 立即回收指定会话临时权重。',
     inputSchema: {
       type: 'object',
@@ -1682,19 +1682,16 @@ async function callToolCore(name, args, ctx = {}) {
     const dbPath = metaDbPath(cfg);
     const graphPath = process.env.SOUL_ECHO_GRAPH || (dbPath ? path.join(path.dirname(dbPath), 'echo-graph.db') : '');
     if (action === 'ack') {
-      if (readonlyEnabled()) {
-        return JSON.stringify({ ok: false, status: 'rejected', code: 'SOUL_READONLY', message: '只读模式禁止更新 echo-graph.db calls' }, null, 2);
+      // Model-callable acknowledgements can resolve pointers without acquiring a writable graph handle.
+      let metaDb = null;
+      if (dbPath && fs.existsSync(dbPath) && a.ptr) {
+        try {
+          const { openMetaStore } = await import('../db/index.mjs');
+          metaDb = echoReaderFor(dbPath, openMetaStore).db;
+        } catch { /* the tracker can also resolve known session pointers */ }
       }
-      let graphDb = null;
-      try {
-        if (graphPath && fs.existsSync(graphPath)) {
-          graphDb = openDatabase(graphPath, { readOnly: false });
-        }
-        const ackRes = tracker.acknowledgePush({ sessionId: sid || undefined, ptr: a.ptr, nodeId: a.nodeId, sid: a.sid, graphDb });
-        return JSON.stringify(ackRes, null, 2);
-      } finally {
-        try { if (graphDb) graphDb.close(); } catch {}
-      }
+      const ackRes = tracker.acknowledgePush({ sessionId: sid || undefined, ptr: a.ptr, nodeId: a.nodeId, sid: a.sid, metaDb });
+      return JSON.stringify(ackRes, null, 2);
     }
     if (action === 'observe') {
       const text = String(a.text || '').trim();

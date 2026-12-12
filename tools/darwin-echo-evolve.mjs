@@ -25,6 +25,7 @@ import {
   computeObjectiveFitness,
   createOpenAiCompatibleLlmJudge,
   loadActiveGenome,
+  describeDarwinEvaluation,
   rollbackGenome,
   runEvolutionCycle,
 } from '../src/db/echo-evolution.mjs';
@@ -32,6 +33,7 @@ import {
   loadBenchmarkFixture,
   createDeterministicEmbedder,
   buildBenchmarkEnv,
+  resolveBenchmarkEmbedder,
 } from './echo-golden-benchmark.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -286,6 +288,7 @@ export async function createGoldenBenchmarkEvaluator(options = {}) {
   return {
     fixturePath: absFixturePath,
     fixture,
+    evaluationProvenance: describeDarwinEvaluation(fixture, embedder),
     env,
     evaluateGenome,
     selectJudgeCases,
@@ -312,6 +315,9 @@ export function parseCliArgs(argv) {
     dataDir: process.env.AGENT_SOUL_DATA_DIR || DEFAULT_DATA_DIR,
     fixturePath: DEFAULT_FIXTURE_PATH,
     dryRun: false,
+    embedderMode: 'synthetic',
+    promoteApproved: false,
+    approvalTicketPath: null,
     rollback: false,
     targetGen: null,
     json: false,
@@ -322,6 +328,10 @@ export function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--dry-run') opts.dryRun = true;
+    else if (arg === '--promote-approved') opts.promoteApproved = true;
+    else if (arg.startsWith('--approval-ticket=')) opts.approvalTicketPath = arg.slice('--approval-ticket='.length);
+    else if (arg.startsWith('--embedder=')) opts.embedderMode = arg.slice('--embedder='.length);
+    else if (arg.startsWith('--models-root=')) opts.modelsRoot = arg.slice('--models-root='.length);
     else if (arg === '--rollback') opts.rollback = true;
     else if (arg === '--with-llm-judge') opts.withLlmJudge = true;
     else if (arg === '--json') opts.json = true;
@@ -355,7 +365,7 @@ export function formatEvolutionReport(res) {
   const c = res.champion.metrics;
   lines.push('============================================================================');
   lines.push(`Darwin-ECHO Weight Competition Evolution (seed=${res.seed}, gens=${res.generations}, pop=${res.populationSize})`);
-  lines.push(`Mode: ${res.dryRun ? 'DRY-RUN (no disk write)' : 'LIVE (atomic persist on pass)'} | Evals: ${res.totalEvaluations} (cacheHits=${res.cacheHits})`);
+  lines.push(`Mode: ${res.dryRun ? 'DRY-RUN (no disk write)' : 'PROPOSAL (active genome requires approval)'} | Evals: ${res.totalEvaluations} (cacheHits=${res.cacheHits})`);
   lines.push('============================================================================');
   lines.push('Objective Golden Benchmark (80 queries):');
   lines.push('  Metric                     | Baseline | Champion | Delta');
@@ -384,6 +394,7 @@ export function formatEvolutionReport(res) {
   } else {
     lines.push('  Gate 2 (LLM Pairwise Blind Judge)      : OFF (pass --with-llm-judge to enable)');
   }
+  if (res.proposal) lines.push(`  Proposal: ${res.proposal.path}`);
   lines.push(`  Final Promotion                        : ${res.promoted ? 'PROMOTED' : `REJECTED (${res.rejectReason})`}`);
   if (res.persisted) {
     lines.push(`  Persisted File                         : ${res.persisted.path} (gen=${res.persisted.generation}, history=${res.persisted.historyLength})`);
@@ -400,14 +411,19 @@ export function formatEvolutionReport(res) {
   return lines.join('\n');
 }
 
-export async function runDarwinCli(opts) {
+export async function runDarwinCli(opts, {
+  createEvaluator = createGoldenBenchmarkEvaluator, resolveEmbedder = resolveBenchmarkEmbedder, verifyApprovalTicket,
+} = {}) {
   if (opts.rollback) {
     const rb = rollbackGenome(opts.dataDir, {
+      verifyApprovalTicket,
       ...(Number.isInteger(opts.targetGen) ? { targetGeneration: opts.targetGen } : {}),
     });
     return { action: 'rollback', ...rb };
   }
 
+  if (opts.promoteApproved && !opts.approvalTicketPath) throw new Error('--promote-approved requires --approval-ticket=<path>');
+  const approvalTicket = opts.promoteApproved ? JSON.parse(fs.readFileSync(opts.approvalTicketPath, 'utf8')) : null;
   let llmJudgeFn = null;
   if (opts.withLlmJudge) {
     if (!opts.llmUrl || !opts.llmApiKey || !opts.llmModel) {
@@ -422,7 +438,8 @@ export async function runDarwinCli(opts) {
     });
   }
 
-  const evaluator = await createGoldenBenchmarkEvaluator({ fixturePath: opts.fixturePath });
+  const embedder = await resolveEmbedder({ embedderMode: opts.embedderMode || 'synthetic', modelsRoot: opts.modelsRoot });
+  const evaluator = await createEvaluator({ fixturePath: opts.fixturePath, embedder });
   try {
     const activeLoaded = loadActiveGenome(opts.dataDir);
     const result = await runEvolutionCycle({
@@ -440,6 +457,10 @@ export async function runDarwinCli(opts) {
       llmJudgeMinWinRate: opts.judgeMinWinRate,
       dataDir: opts.dataDir,
       dryRun: opts.dryRun,
+      promoteApproved: opts.promoteApproved,
+      approvalTicket,
+      verifyApprovalTicket,
+      evaluationProvenance: evaluator.evaluationProvenance,
     });
 
     // 无向量缓存的端到端真实复测（核验 P95LatencyMs 与各项指标零水分）
@@ -485,13 +506,16 @@ if (isDirectRun()) {
         '  --with-llm-judge          Enable pairwise swap-checked LLM blind judge',
         '  --judge-max-cases=8       Max blind-judge cases (hard cap 20)',
         '  --data-dir=<dir>          Directory for echo-genome.json (default ./data)',
-        '  --dry-run                 Evaluate and report without writing echo-genome.json',
+        '  --embedder=real|auto|synthetic   Default synthetic (proposal only)',
+        '  --promote-approved --approval-ticket=<path>    Candidate-bound HMAC-SHA256 release ticket',
+        '  --dry-run                 Evaluate without writing a proposal or active genome',
         '  --rollback                Roll back echo-genome.json to previous generation',
         '  --json                    Print JSON output',
       ].join('\n'));
       process.exit(0);
     }
     const out = await runDarwinCli(opts);
+    if ((opts.promoteApproved && !out.promoted) || (opts.rollback && !out.ok)) process.exitCode = 1;
     if (opts.json) {
       process.stdout.write(JSON.stringify(out, null, 2) + '\n');
     } else if (out.action === 'rollback') {

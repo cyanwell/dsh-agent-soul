@@ -585,7 +585,7 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
       assert.ok(dispatcher.getLoadedChainBlock('sess-damp-unload').length > 0);
 
       // 仅复述用户问句中的词（不含 snippet 独有新证据如 CRC32 / 容器 / 门牌），绝不可假阳性采纳！
-      const ig1 = dispatcher.evaluateImplicitAdoption({
+      const ig1 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true,
         sessionId: 'sess-damp-unload',
         assistantText: '好的，我们稍后再一起看看这个打包方案的具体步骤。',
         graphDb: graph.db,
@@ -593,14 +593,14 @@ test('4. 仿真大库 4 层止噪验收：4 句泛化排查 0 误推，2 句专�
       assert.equal(ig1.adopted, false);
       assert.equal(ig1.outcome, 'ignored');
 
-      const ig2 = dispatcher.evaluateImplicitAdoption({
+      const ig2 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true,
         sessionId: 'sess-damp-unload',
         assistantText: '先把当前任务拆成三个阶段推进。',
         graphDb: graph.db,
       });
       assert.equal(ig2.outcome, 'ignored');
 
-      const ig3 = dispatcher.evaluateImplicitAdoption({
+      const ig3 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true,
         sessionId: 'sess-damp-unload',
         assistantText: '现在开始检查目录结构和测试脚本。',
         graphDb: graph.db,

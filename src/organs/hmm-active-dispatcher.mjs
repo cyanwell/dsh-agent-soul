@@ -1046,14 +1046,13 @@ export function createHmmActiveDispatcher({
     };
   }
 
-  /**
-   * 隐式采纳与降噪闭环：代理至底层 tracker.evaluateImplicitAdoption。
-   */
+  /** Forward citation diagnostics and verified human actions to the tracker. */
   function evaluateImplicitAdoption({
     sessionId,
     assistantText,
     graphDb = null,
     readonly = false,
+    verifiedHumanAction = false,
     edgeReinforceDelta = 0.05,
     ignoreThreshold = 3,
     nowMs: explicitNowMs = undefined,
@@ -1067,11 +1066,12 @@ export function createHmmActiveDispatcher({
       assistantText,
       graphDb,
       readonly,
+      verifiedHumanAction: verifiedHumanAction === true,
       edgeReinforceDelta,
       ignoreThreshold,
       nowMs: ts,
     });
-    if (res && (res.damped === true || res.unloaded === true)) {
+    if (verifiedHumanAction === true && !readonly && res && (res.damped === true || res.unloaded === true)) {
       const sid = String(sessionId == null ? '' : sessionId).trim() || 'default';
       const win = windows.get(sid);
       if (win) {

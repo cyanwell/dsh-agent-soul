@@ -571,7 +571,7 @@ test('4. BUG-07/08/09/11: HTTP 惰性 embedder + 真实 namespace + 显式 model
       const fitStore = createMemoryFitnessStore({ filePath: fitFile });
       fitStore.batch(() => {
         for (let i = 0; i < 200; i += 1) {
-          fitStore.recordReward('mem:batch:' + i, { source: 'cited' });
+          fitStore.recordReward('mem:batch:' + i, { source: 'cited', diagnosticOnly: false, verifiedHumanAction: true });
         }
       });
       assert.equal(renameCount, 1, `batch() 内 200 次操作应仅原子落盘 1 次，实际=${renameCount}`);
@@ -819,7 +819,7 @@ test('6. Step 3: 锚点级废止不株连多主题 + CRAG 孤立端口 OOV 硬�
     const prodKernel = createEchoMemoryKernel({ dataDir: dir, db: seeded.db });
     const blocked = await prodKernel.evolveNow({ generations: 1, populationSize: 4, dryRun: false });
     assert.equal(blocked.promoted, false, '未传入真实本地 embedder 时严禁假库晋级覆盖生产 echo-genome.json');
-    assert.equal(blocked.rejectReason, 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION');
+    assert.equal(blocked.promotionBlockedReason, 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION');
     assert.equal(fs.existsSync(path.join(dir, 'echo-genome.json')), false, '被生产护栏拦截后不得写出 echo-genome.json');
     prodKernel.close();
 

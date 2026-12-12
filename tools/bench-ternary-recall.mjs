@@ -7,7 +7,7 @@
  *   - 双轨防虚高 Query 采样：
  *       * 轨 A（主判定，真实非对称 Query）：Golden 80 + 补充零隐私真实中文/技术问句，
  *         调用本机真实 Embedder（512d bge-small-zh / 1024d Qwen3-Embedding-0.6B）现场编码；
- *       * 轨 B（离线 Leave-Session-Out 基线）：均匀抽取库内窗口向量作 query，
+ *       * 轨 B（离线 word_ord ±2 排除基线）：均匀抽取库内窗口向量作 query，
  *         严格排除 |word_ord - q_word_ord| <= 2 的全部行，彻底消除自查与重叠窗泄漏。
  *   - 与 Rust 64-bit POPCNT 100% 逐位数学等价的 32-bit 位切片三进制内积：
  *       T_i = gamma * (1/D) * sum(|x_ij|), q_ij in {-1, 0, +1}
@@ -496,7 +496,83 @@ if (!isMainThread) {
   const rawScores1 = new Int16Array(n);
   const rawScores2 = new Int16Array(n);
 
+  function measureQuery(msg, qVec, center, floatFirst) {
+    const { gamma, M, modeKey } = msg;
+    const centered = modeKey.endsWith('CenteredFwht');
+    const scaled = centered || modeKey.endsWith('Norm');
+    const twoLevel = modeKey.startsWith('twoLevel');
+    const top = new TopKMinHeap(100);
+    const coarse = scaled ? new TopKMinHeap(M) : null;
+    const scores = scaled ? null : rawScores1;
+    const excluded = (i) => center != null && Math.abs(wordOrd[i] - center) <= LEAVE_WINDOW_RADIUS;
+
+    function floatScan() {
+      const start = performance.now();
+      top.reset();
+      for (let i = 0; i < n; i += 1) if (!excluded(i)) top.push(exactDotF64(flat, i, qVec, dim), i);
+      top.toSorted();
+      return performance.now() - start;
+    }
+
+    function ternarySearch() {
+      const start = performance.now();
+      let q = qVec;
+      if (centered && fwhtSigns) {
+        tmpVec.set(qVec);
+        fwhtInPlace(tmpVec, dim, fwhtSigns);
+        q = tmpVec;
+      }
+      let hiPos, hiNeg, loPos, loNeg;
+      if (twoLevel) {
+        ({ hiPos, hiNeg, loPos, loNeg } = quantize2LevelQuery(q, dim, gamma));
+      } else {
+        hiPos = new Uint32Array(words);
+        hiNeg = new Uint32Array(words);
+        quantize1TritVector(q, 0, dim, gamma, hiPos, hiNeg, 0);
+      }
+      const pop32 = (x) => POPCNT16[x & 0xffff] + POPCNT16[x >>> 16];
+      const dot = (qp, qn, dp, dn) => pop32(qp & dp) + pop32(qn & dn) - pop32(qp & dn) - pop32(qn & dp);
+      for (let i = 0; i < n; i += 1) {
+        if (excluded(i)) continue;
+        let score = 0;
+        const base = i * words;
+        for (let w = 0; w < words; w += 1) {
+          const dp = dPos[base + w], dn = dNeg[base + w];
+          const hi = dot(hiPos[w], hiNeg[w], dp, dn);
+          score += twoLevel ? 2 * hi + dot(loPos[w], loNeg[w], dp, dn) : hi;
+        }
+        if (scaled) coarse.push(score * docScale[i], i);
+        else scores[i] = score;
+      }
+      const range = twoLevel ? 3 * dim : dim;
+      const candidates = scaled ? coarse.toSorted().indices
+        : selectTopMFromIntScores(scores, n, wordOrd, center, M, -range, range);
+      const split = performance.now();
+      top.reset();
+      for (const i of candidates) top.push(exactDotF64(flat, i, qVec, dim), i);
+      top.toSorted();
+      const end = performance.now();
+      return { stage0Ms: split - start, stage1Ms: end - split, e2eMs: end - start };
+    }
+
+    if (floatFirst) {
+      const floatScanMs = floatScan();
+      return { ...ternarySearch(), floatScanMs };
+    }
+    return { ...ternarySearch(), floatScanMs: floatScan() };
+  }
+
   parentPort.on('message', (msg) => {
+    if (msg.type === 'measure_latency') {
+      const { qVectors, excludeCenters } = msg;
+      for (let i = 0; i < Math.min(5, qVectors.length); i += 1) {
+        measureQuery(msg, qVectors[i], excludeCenters?.[i], i % 2 === 0);
+      }
+      const results = qVectors.map((q, i) => measureQuery(msg, q, excludeCenters?.[i], i % 2 === 0));
+      parentPort.postMessage({ type: 'latency_done', results });
+      return;
+    }
+
     if (msg.type === 'gt') {
       const { qStart, qVectors, excludeCenters } = msg;
       const heap = new TopKMinHeap(100);
@@ -721,6 +797,7 @@ if (!isMainThread) {
 function parseArgs(argv) {
   const opts = {
     db: DEFAULT_DB_PATH,
+    synthetic: false,
     model: 'all',
     queries: 120,
     track: 'both',
@@ -741,7 +818,8 @@ function parseArgs(argv) {
       i += 1;
       return argv[i];
     };
-    if (a === '--db') opts.db = next();
+    if (a === '--synthetic') opts.synthetic = true;
+    else if (a === '--db') opts.db = next();
     else if (a.startsWith('--db=')) opts.db = a.slice(5);
     else if (a === '--model') opts.model = next();
     else if (a.startsWith('--model=')) opts.model = a.slice(8);
@@ -769,10 +847,11 @@ function parseArgs(argv) {
     else if (a.startsWith('--workers=')) opts.workers = Math.max(1, parseInt(a.slice(10), 10));
     else if (a === '-h' || a === '--help') {
       console.log(`Usage: node tools/bench-ternary-recall.mjs [options]
+  --synthetic                       Use a deterministic diagnostic corpus (Track B)
   --db <path>                       SQLite path (default: ${DEFAULT_DB_PATH})
   --model <prefix|all>              Model key prefix or 'all' (default: all active models)
   --queries <N>                     Query count per track (default: 120)
-  --track <a|b|both>                Track A (real asymmetric), Track B (leave-session-out), or both (default: both)
+  --track <a|b|both>                Track A (real asymmetric), Track B (word_ord ±2 exclusion), or both (default: both)
   --precond <raw|centered-fwht|both> Preconditioning mode (default: both)
   --out <jsonPath>                  Write full structured JSON report
   --models-root <dir>               Optional extra models root dir
@@ -1053,6 +1132,21 @@ function loadModelVectorsReadOnly(modelEntry, openDatabase) {
 /**
  * 统计工具：mean / p05 / min（p05 为升序排序后下标 floor(0.05 * (len - 1))）
  */
+function summarizeLatency(samples) {
+  const percentile = (field) => {
+    const sorted = samples.map((s) => s[field]).sort((a, b) => a - b);
+    return Object.fromEntries([50, 95, 99].map((p) => [
+      `p${p}`, sorted[Math.ceil(p * sorted.length / 100) - 1],
+    ]));
+  };
+  const result = Object.fromEntries(['stage0Ms', 'stage1Ms', 'e2eMs', 'floatScanMs']
+    .map((field) => [field, percentile(field)]));
+  result.speedup = Object.fromEntries(['p50', 'p95', 'p99'].map((p) => [
+    p, result.e2eMs[p] > 0 ? result.floatScanMs[p] / result.e2eMs[p] : null,
+  ]));
+  return { samples: samples.length, ...result };
+}
+
 function summarizeValues(vals) {
   if (!vals.length) return { mean: 0, p05: 0, min: 0 };
   const sorted = vals.slice().sort((a, b) => a - b);
@@ -1128,6 +1222,7 @@ function pct(v) {
 class BenchWorkerPool {
   constructor(numWorkers, sharedData) {
     this.workers = [];
+    this.n = sharedData.n;
     const selfFile = fileURLToPath(import.meta.url);
     for (let i = 0; i < numWorkers; i += 1) {
       const w = new Worker(selfFile, { workerData: sharedData });
@@ -1238,6 +1333,26 @@ class BenchWorkerPool {
         for (const r of p) merged[r.qIdx] = r;
       }
       return merged;
+    });
+  }
+
+  async measureLatency(track, modeKey, gamma, M) {
+    const precond = modeKey.endsWith('CenteredFwht') ? 'centered-fwht' : 'raw';
+    await this.runQuantize(this.n, gamma, precond);
+    const worker = this.workers[0];
+    return new Promise((resolve, reject) => {
+      const onError = (err) => { worker.off('message', onMessage); reject(err); };
+      const onMessage = ({ type, results }) => {
+        if (type !== 'latency_done') return;
+        worker.off('message', onMessage);
+        worker.off('error', onError);
+        resolve(summarizeLatency(results));
+      };
+      worker.on('message', onMessage);
+      worker.once('error', onError);
+      worker.postMessage({
+        type: 'measure_latency', qVectors: track.vectors, excludeCenters: track.excludeCenters, modeKey, gamma, M,
+      });
     });
   }
 
@@ -1475,6 +1590,35 @@ function sampleTrackBQueries(flat, wordOrd, n, dim, wantQ) {
   return { vectors, excludeCenters, sampledIndices };
 }
 
+function loadSyntheticVectors(n, dim) {
+  const flatSab = new SharedArrayBuffer(n * dim * 4);
+  const wordOrdSab = new SharedArrayBuffer(n * 4);
+  const meanSab = new SharedArrayBuffer(dim * 4);
+  const flat = new Float32Array(flatSab);
+  const wordOrd = new Int32Array(wordOrdSab);
+  const mean = new Float32Array(meanSab);
+  let state = 20261212;
+  for (let i = 0; i < n; i += 1) {
+    wordOrd[i] = i + 1;
+    let norm = 0;
+    for (let j = 0; j < dim; j += 1) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const x = state / 2 ** 31 - 1;
+      flat[i * dim + j] = x;
+      norm += x * x;
+    }
+    for (let j = 0; j < dim; j += 1) {
+      const k = i * dim + j;
+      flat[k] /= Math.sqrt(norm);
+      mean[j] += flat[k] / n;
+    }
+  }
+  return {
+    n, dim, flat, wordOrd, flatSab, wordOrdSab, meanSab, loadMs: 0, normSampleMin: 1, normSampleMax: 1,
+    anisotropy: { meanVecNorm: Math.hypot(...mean), avgPairwiseCosEst: null, topMeanDim: 0, topMeanVal: mean[0] },
+  };
+}
+
 async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, embedMod) {
   console.log('\n' + '='.repeat(114));
   console.log(
@@ -1490,7 +1634,8 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
   }
 
   // 1. 只读加载全部 Float32 向量
-  const loaded = loadModelVectorsReadOnly(modelEntry, openDatabase);
+  const loaded = opts.synthetic ? loadSyntheticVectors(modelEntry.rowCount, modelEntry.dimension)
+    : loadModelVectorsReadOnly(modelEntry, openDatabase);
   const float32Mb = (loaded.n * loaded.dim * 4) / (1024 * 1024);
   const ternaryBitsMb = (loaded.n * (loaded.dim / 32) * 4 * 2) / (1024 * 1024);
   const scaleF32Mb = (loaded.n * 4) / (1024 * 1024);
@@ -1553,7 +1698,8 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
 
     if (opts.track === 'a' || opts.track === 'both') {
       console.log(`  [Track A] Encoding ${queryPack.texts.length} real asymmetric queries (golden=${queryPack.goldenCount}, supp=${queryPack.supplementalCount})...`);
-      const enc = await encodeTrackAQueries(modelEntry, queryPack, opts, embedMod);
+      const enc = opts.synthetic ? { skipped: true, reason: 'Synthetic corpus supports Track B only' }
+        : await encodeTrackAQueries(modelEntry, queryPack, opts, embedMod);
       if (enc.skipped) {
         console.log(`  [Track A] SKIPPED: ${enc.reason}`);
         modelReport.tracks.trackA = { skipped: true, reason: enc.reason };
@@ -1593,11 +1739,11 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
       const gtMs = Math.round(performance.now() - tGt);
       const avgExcluded = gt.reduce((s, x) => s + x.excludedCount, 0) / gt.length;
       console.log(
-        `  [Track B] Exact Float32 Leave-Session-Out GT (${tb.vectors.length} queries, excl |Δword_ord|<=${LEAVE_WINDOW_RADIUS}, avgExcl=${avgExcluded.toFixed(1)} rows/q) done in ${gtMs} ms`,
+        `  [Track B] Exact Float32 GT (word_ord ±2 exclusion) (${tb.vectors.length} queries, excl |Δword_ord|<=${LEAVE_WINDOW_RADIUS}, avgExcl=${avgExcluded.toFixed(1)} rows/q) done in ${gtMs} ms`,
       );
       activeTracks.push({
         key: 'trackB',
-        label: 'Track B (Leave-Session-Out)',
+        label: 'Track B (word_ord ±2 exclusion)',
         vectors: tb.vectors,
         excludeCenters: tb.excludeCenters,
         gt,
@@ -1706,6 +1852,7 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
       if (mInfo.underSampled && recMScope.length > 0 && recMScope.every((m) => m < 100)) {
         console.log('      [Note] M_ratio < 100 physically caps R@100 <= M/100; refer to R@20/R@10 and re-verify once N >= 50,000.');
       }
+      const latency = {};
       for (const [mKey, mLabel] of modesToShow) {
         const rec = pickRecommendation(tr.grid, mKey, recMScope);
         recs[mKey] = rec;
@@ -1715,12 +1862,18 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
         console.log(
           `      ${mLabel.padEnd(44)}: ${rec.anyPassed ? 'PASS' : 'FAIL'} (${rec.passCount}/${rec.totalCombos}) | best γ=${b.gamma.toFixed(2)}, M=${b.M} | R@100=${pct(b.recall100.mean)} (p05=${pct(b.recall100.p05)}) | R@20=${pct(b.recall20.mean)} (p05=${pct(b.recall20.p05)}) | R@10=${pct(b.recall10.mean)} | maxGap20=${b.max_missed_score_gap.toFixed(6)}`,
         );
+        const timing = await pool.measureLatency(tr, mKey, b.gamma, b.M);
+        latency[mKey] = { gamma: b.gamma, M: b.M, ...timing };
+        const fmt = (key) => ['p50', 'p95', 'p99'].map((p) => timing[key][p]?.toFixed(3) ?? 'n/a').join('/');
+        console.log(`        P50/P95/P99 stage0Ms=${fmt('stage0Ms')} stage1Ms=${fmt('stage1Ms')} e2eMs=${fmt('e2eMs')} floatScanMs=${fmt('floatScanMs')} speedup=${fmt('speedup')}x`);
       }
       if (baseRecs) recs.baseWindowRecommendations = baseRecs;
 
       modelReport.tracks[tr.key] = {
         ...tr.meta,
         recommendations: recs,
+        latencyScope: 'Single-worker search from an embedded query through ranked results. Index build, embedding and worker IPC excluded.',
+        latency,
         grid: tr.grid,
       };
     }
@@ -1731,17 +1884,21 @@ async function benchmarkSingleModel(modelEntry, opts, queryPack, openDatabase, e
   return modelReport;
 }
 
-async function main() {
+export async function runTernaryBenchmark(argv = process.argv.slice(2)) {
   selfTestBitExactEquivalence();
-  const opts = parseArgs(process.argv.slice(2));
+  const opts = parseArgs(argv);
   const { openDatabase } = await import('../src/db/engine.mjs');
   const embedMod = await import('./echo-embed.mjs');
 
   console.log('ECHO-T0 Wave 1 Ternary Recall Benchmark (STRICT READ-ONLY | Bit-Exact & FWHT SelfTest: PASS)');
-  console.log(`DB: ${path.resolve(opts.db)} | model=${opts.model} | queries=${opts.queries} | track=${opts.track} | precond=${opts.precond} | workers=${opts.workers}`);
+  console.log(`DB: ${opts.synthetic ? 'synthetic (in-memory)' : path.resolve(opts.db)} | model=${opts.model} | queries=${opts.queries} | track=${opts.track} | precond=${opts.precond} | workers=${opts.workers}`);
   console.log(`Hard Gates: mean(R@100)>=${pct(GATE.recall100Mean)}, mean(R@20)>=${pct(GATE.recall20Mean)}, mean(R@10)>=${pct(GATE.recall10Mean)}, p05(R@20)>=${pct(GATE.recall20P05)}`);
 
-  const catalog = inspectWindowModels(opts.db, openDatabase);
+  const catalog = opts.synthetic ? [{
+    modelKey: 'synthetic', shortKey: 'synthetic', modelId: 'synthetic-diagnostic', dimension: 128,
+    rowCount: 512, minWordOrd: 1, maxWordOrd: 512, active: true, dbLabel: 'in-memory', dbPath: null,
+    skipReason: null, echoSourceId: null,
+  }] : inspectWindowModels(opts.db, openDatabase);
   console.log('\nDiscovered echo_word_windows models:');
   for (const m of catalog) {
     console.log(
@@ -1764,7 +1921,8 @@ async function main() {
   const fullReport = {
     schema: 'echo-t0-ternary-recall-bench/1',
     generatedAt: new Date().toISOString(),
-    dbPath: path.resolve(opts.db),
+    dbPath: opts.synthetic ? null : path.resolve(opts.db),
+    synthetic: opts.synthetic,
     options: {
       model: opts.model,
       queries: opts.queries,
@@ -1800,10 +1958,11 @@ async function main() {
     fs.writeFileSync(outAbs, JSON.stringify(fullReport, null, 2), 'utf8');
     console.log(`\n[OK] Full JSON report written to: ${outAbs}`);
   }
+  return fullReport;
 }
 
-if (isMainThread) {
-  main().catch((err) => {
+if (isMainThread && process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  runTernaryBenchmark().catch((err) => {
     console.error('[FATAL]', err && err.stack ? err.stack : err);
     process.exitCode = 1;
   });

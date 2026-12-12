@@ -252,7 +252,8 @@ export function scanEchoHygiene(dbOrStore, { sampleLimit = 5000 } = {}) {
   };
 }
 
-function demotePtrInFitnessStore(fitnessStore, ptr, kind) {
+function demotePtrInFitnessStore(fitnessStore, ptr, kind, verifiedHumanAction) {
+  if (verifiedHumanAction !== true || fitnessStore?.isDormant?.(ptr)) return false;
   if (!fitnessStore || typeof fitnessStore.recordPenalty !== 'function') return false;
   let demoted = false;
   for (let i = 0; i < 4; i += 1) {
@@ -274,11 +275,11 @@ function demotePtrInFitnessStore(fitnessStore, ptr, kind) {
 
 /**
  * 可逆自净：零 DELETE！仅将检出的污染条目写入 echo_hygiene_quarantine 旁路表，
- * 并可选在 fitnessStore 中温和沉降至 L2_dormant。
+ * 返回待审的沉降候选。经人工确认后才能写入 L2_dormant。
  */
 export function purifyEchoHygiene(
   dbOrStore,
-  { dryRun = false, limit = 500, sampleLimit = 5000, fitnessStore = null } = {},
+  { dryRun = false, limit = 500, sampleLimit = 5000, fitnessStore = null, verifiedHumanAction = false } = {},
 ) {
   const db = unwrapDb(dbOrStore);
   const safeLimit = Math.max(1, Math.min(5000, Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 500));
@@ -288,14 +289,10 @@ export function purifyEchoHygiene(
     maxCandidates: safeLimit * 3,
   });
 
-  const toAdd = [];
-  const seenPtr = new Set();
-  for (const c of candidates) {
-    if (!c.ptr || activeSet.has(c.ptr) || seenPtr.has(c.ptr)) continue;
-    seenPtr.add(c.ptr);
-    toAdd.push(c);
-    if (toAdd.length >= safeLimit) break;
-  }
+  const distinctCandidates = [...new Map(candidates.filter((item) => item.ptr).map((item) => [item.ptr, item])).values()];
+  const toAdd = distinctCandidates.filter((item) => !activeSet.has(item.ptr)).slice(0, safeLimit);
+  const demotionCandidates = [...toAdd, ...distinctCandidates.filter((item) => activeSet.has(item.ptr))]
+    .filter((item) => !fitnessStore?.isDormant?.(item.ptr)).slice(0, safeLimit);
 
   if (dryRun) {
     return {
@@ -306,6 +303,7 @@ export function purifyEchoHygiene(
       quarantinedAdded: toAdd.length,
       totalQuarantined: activeSet.size,
       demotedCount: 0,
+      demotionCandidates,
     };
   }
 
@@ -338,10 +336,10 @@ export function purifyEchoHygiene(
     throw err;
   }
 
-  if (fitnessStore && toAdd.length > 0) {
+  if (verifiedHumanAction === true && fitnessStore && demotionCandidates.length > 0) {
     const applyDemotions = () => {
-      for (const item of toAdd) {
-        if (demotePtrInFitnessStore(fitnessStore, item.ptr, item.kind)) {
+      for (const item of demotionCandidates) {
+        if (demotePtrInFitnessStore(fitnessStore, item.ptr, item.kind, verifiedHumanAction)) {
           demotedCount += 1;
         }
       }
@@ -363,6 +361,7 @@ export function purifyEchoHygiene(
     totalQuarantined: summary.quarantinedCount,
     byKind: summary.byKind,
     demotedCount,
+    demotionCandidates,
   };
 }
 

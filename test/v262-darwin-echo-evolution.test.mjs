@@ -1,3 +1,4 @@
+import { fingerprintDarwinDataset, getDarwinApprovalBinding, darwinApprovalPayload } from '../src/db/echo-evolution.mjs';
 // test/v262-darwin-echo-evolution.test.mjs —— Darwin-ECHO 权重竞争进化 + LLM 判官双序盲评回归测试
 // 全程只在 os.tmpdir() 隔离目录运行，绝不触碰生产数据，绝不发起任何外部网络调用。
 
@@ -40,6 +41,29 @@ import {
   parseCliArgs,
 } from '../tools/darwin-echo-evolve.mjs';
 import { openMetaStore, buildSearchText } from '../src/db/index.mjs';
+
+// The test harness provides evaluation provenance and a verifier across the release boundary.
+const TEST_PROVENANCE = {
+  ...fingerprintDarwinDataset({ corpus: { words: [{ text: 'Review staging turnover records.' }] },
+    queries: [{ query: 'Which staging task finished?' }] }),
+  embedderBackend: 'onnx',
+  embedderSha256: createHash('sha256').update('fixture-model-artifact').digest('hex'),
+};
+function signTestTicket(binding) {
+  const approver = 'release-test-operator';
+  const payload = darwinApprovalPayload(approver, binding);
+  return { schema: 'echo-darwin-release/1', approver, ...binding,
+    signature: createHash('sha256').update('isolated-verifier:' + payload).digest('hex') };
+}
+function verifyTestTicket(ticket, binding) {
+  return ticket.signature === signTestTicket(binding).signature;
+}
+function approvalFor(genome) {
+  return { promoteApproved: true, evaluationProvenance: TEST_PROVENANCE, verifyApprovalTicket: verifyTestTicket,
+    approvalTicket: signTestTicket(getDarwinApprovalBinding(genome, TEST_PROVENANCE)) };
+}
+
+
 
 function makeTmpDir(prefix = 'as-darwin-echo-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -310,8 +334,13 @@ test('5. 双闸门严格阻拦：客观高分被 LLM 判官否决不晋级；客
       { id: 'c4', query: '测试查询 4', resultsA: [{ snippet: 'A4' }], resultsB: [{ snippet: 'B4' }] },
     ];
 
+    const wouldWin = await runEvolutionCycle({ evaluateGenomeFn: synthEval, generations: 4,
+      populationSize: 6, seed: 42, minGain: 0.5, dryRun: true });
+    const validApproval = approvalFor(wouldWin.champion.genome);
+
     // 5a. 客观分大涨，但 LLM 判官是位置偏置假判官（永远选槽 A）-> 必须拦截，绝不落盘！
     const blockedByJudge = await runEvolutionCycle({
+      ...validApproval,
       evaluateGenomeFn: synthEval,
       generations: 4,
       populationSize: 6,
@@ -343,6 +372,7 @@ test('5. 双闸门严格阻拦：客观高分被 LLM 判官否决不晋级；客
       diagnostics: { FalseAbstainRate: 0.04 },
     });
     const blockedByObj = await runEvolutionCycle({
+      ...approvalFor(DEFAULT_ECHO_GENOME),
       evaluateGenomeFn: flatEval,
       generations: 3,
       populationSize: 4,
@@ -364,6 +394,7 @@ test('5. 双闸门严格阻拦：客观高分被 LLM 判官否决不晋级；客
 
     // 5c. 客观分大涨 + 公平内容敏感 LLM 判官一致支持 B -> 双闸门全过并原子落盘！
     const promoted = await runEvolutionCycle({
+      ...validApproval,
       evaluateGenomeFn: synthEval,
       generations: 4,
       populationSize: 6,
@@ -409,6 +440,7 @@ test('6. echo-genome.json 原子落盘、最近 20 代裁剪、一键回滚与 e
         rrfK: 20 + gen * 2,
       });
       saveActiveGenome(dir, {
+        ...approvalFor(g),
         generation: gen,
         genome: g,
         objectiveScore: 70 + gen * 0.5,
@@ -428,7 +460,7 @@ test('6. echo-genome.json 原子落盘、最近 20 代裁剪、一键回滚与 e
     assert.equal(loaded.history[loaded.history.length - 1].generation, 24);
 
     // 一键回滚到上一代（24 -> 23）
-    const rb1 = rollbackGenome(dir);
+    const rb1 = rollbackGenome(dir, { verifyApprovalTicket: verifyTestTicket });
     assert.equal(rb1.ok, true);
     assert.equal(rb1.rolledBackFrom, 24);
     assert.equal(rb1.generation, 23);
@@ -436,7 +468,7 @@ test('6. echo-genome.json 原子落盘、最近 20 代裁剪、一键回滚与 e
     assert.equal(loadActiveGenome(dir).generation, 23);
 
     // 指定回滚到第 10 代
-    const rb10 = rollbackGenome(dir, { targetGeneration: 10 });
+    const rb10 = rollbackGenome(dir, { targetGeneration: 10, verifyApprovalTicket: verifyTestTicket });
     assert.equal(rb10.ok, true);
     assert.equal(rb10.generation, 10);
     assert.equal(rb10.genome.rrfK, 40);
@@ -534,8 +566,8 @@ test('7. 真实 80 题 Golden Benchmark 离线竞争进化实测提分 + CLI 落
         balanced: { fts: 0.15, vector: 0.75, ledger: 0.10 },
       },
     });
-    saveActiveGenome(dir, { generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
-    saveActiveGenome(liveDir, { generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
+    saveActiveGenome(dir, { ...approvalFor(suboptimalBaseline), generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
+    saveActiveGenome(liveDir, { ...approvalFor(suboptimalBaseline), generation: 0, genome: suboptimalBaseline, note: 'suboptimal-seed' });
 
     // 7b. dry-run：在真实 80 题 Golden Benchmark 上跑 4 代 × 6 个体，验证冠军严格提分且不修改磁盘代数
     const dryOpts = parseCliArgs([
@@ -554,7 +586,8 @@ test('7. 真实 80 题 Golden Benchmark 离线竞争进化实测提分 + CLI 落
       `预期进化冠军分(${dryRes.champion.objectiveScore}) > 次优基线分(${dryRes.baseline.objectiveScore})`,
     );
     assert.equal(dryRes.gates.objective.passed, true);
-    assert.equal(dryRes.promoted, true);
+    assert.equal(dryRes.qualifiesForPromotion, true);
+    assert.equal(dryRes.promoted, false);
     assert.equal(dryRes.persisted, null, 'dry-run 绝不能落盘');
     assert.equal(loadActiveGenome(dir).generation, 0, 'dry-run 不得推进落盘代数');
 
@@ -567,14 +600,48 @@ test('7. 真实 80 题 Golden Benchmark 离线竞争进化实测提分 + CLI 落
       `--data-dir=${liveDir}`,
     ]);
     const liveRes = await runDarwinCli(liveOpts);
-    assert.equal(liveRes.promoted, true);
-    assert.ok(liveRes.persisted && liveRes.persisted.ok);
-    const saved = loadActiveGenome(liveDir);
-    assert.equal(saved.exists, true);
-    assert.equal(saved.generation, 1);
-    assert.equal(saved.history.length, 2);
+    assert.equal(liveRes.qualifiesForPromotion, true);
+    assert.equal(liveRes.promoted, false);
+    assert.deepEqual(loadActiveGenome(liveDir).genome, suboptimalBaseline);
+    assert.equal(loadActiveGenome(liveDir).generation, 0);
+    const proposal = JSON.parse(fs.readFileSync(liveRes.proposal.path, 'utf8'));
+    assert.deepEqual(proposal.champion.genome, liveRes.champion.genome);
 
-    const rbRes = await runDarwinCli(parseCliArgs(['--rollback', `--data-dir=${liveDir}`]));
+    // The CLI parses a ticket file and publishes through the real evolution/persistence path.
+    // The explicit harness supplies deterministic scores and the trusted verifier for portability.
+    const harness = {
+      resolveEmbedder: async () => ({}),
+      createEvaluator: async () => ({
+        evaluationProvenance: TEST_PROVENANCE,
+        evaluateGenome: async (g) => ({
+          metrics: { RecallAt5: g.rrfK / 200, MRRAt10: g.rrfK / 200,
+            StaleFactSuppressionRate: 1, NegationTop1Acc: 1, AbstainPrecision: 1, P95LatencyMs: 5 },
+          diagnostics: { FalseAbstainRate: 0 },
+        }),
+        cleanup() {},
+      }),
+      verifyApprovalTicket: verifyTestTicket,
+    };
+    const releaseArgs = ['--generations=3', '--population=6', '--seed=42', '--min-gain=0',
+      '--embedder=real', `--data-dir=${liveDir}`];
+    const draft = await runDarwinCli(parseCliArgs(releaseArgs), harness);
+    assert.ok(draft.proposal);
+    assert.equal(draft.promoted, false);
+    const ticket = signTestTicket(draft.approvalBinding);
+    const ticketPath = path.join(liveDir, 'approval.json');
+    fs.writeFileSync(ticketPath, JSON.stringify({ ...ticket, candidateGenome: draft.champion.genome }), 'utf8');
+    const approved = await runDarwinCli(parseCliArgs([
+      ...releaseArgs, '--promote-approved', `--approval-ticket=${ticketPath}`,
+    ]), harness);
+    assert.equal(approved.promoted, true);
+    assert.equal(approved.candidateSelection, 'ticket');
+    assert.equal(approved.persisted.generation, 1);
+    const active = loadActiveGenome(liveDir);
+    assert.deepEqual(active.genome, draft.champion.genome);
+    assert.equal(active.history.length, 2);
+    assert.deepEqual(active.history.at(-1).approvalTicket, ticket);
+
+    const rbRes = await runDarwinCli(parseCliArgs(['--rollback', `--data-dir=${liveDir}`]), harness);
     assert.equal(rbRes.action, 'rollback');
     assert.equal(rbRes.ok, true);
     assert.equal(rbRes.generation, 0, '一键回滚应精确退回第 0 代初始基因');

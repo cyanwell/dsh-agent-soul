@@ -140,6 +140,30 @@ function atomicWriteJsonSync(filePath, payload) {
   }
 }
 
+// Legacy scores mix human and implicit feedback. Keep explicit governance, neutralize scores.
+export function createFitnessRecallView(store, { useLegacyImplicitFitness = false } = {}) {
+  if (useLegacyImplicitFitness === true) return store;
+  function get(id) {
+    const rec = store.get?.(id);
+    if (!rec) return null;
+    const tier = rec.superseded || (rec.meta?.manualDormant === true && rec.tier === FITNESS_TIERS.L2)
+      ? FITNESS_TIERS.L2
+      : rec.pinnedHardRule && rec.tier === FITNESS_TIERS.L0 ? FITNESS_TIERS.L0 : FITNESS_TIERS.L1;
+    return { ...rec, tier, fitness: 0.5, wins: 0 };
+  }
+  return {
+    get,
+    has: (id) => store.has?.(id) ?? get(id) !== null,
+    isDormant: (id) => get(id)?.tier === FITNESS_TIERS.L2,
+    isL0: (id) => get(id)?.tier === FITNESS_TIERS.L0,
+    getFitnessMultiplier: () => 1,
+    listL0Promoted: () => (store.listL0Promoted?.() || [])
+      .filter((rec) => rec.pinnedHardRule)
+      .map((rec) => get(rec.id))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  };
+}
+
 /**
  * 创建微观记忆适应度自然选择存储引擎。
  *
@@ -182,6 +206,14 @@ export function createMemoryFitnessStore(options = {}) {
   const l0Ids = new Set();
   /** @type {Set<Function>} */
   const listeners = new Set();
+  const outcomeDiagnostics = [];
+  function recordOutcomeDiagnostic(id, source, opts) {
+    const entry = { id, source, at: normalizeNowMs(opts.nowMs), diagnosticOnly: true };
+    outcomeDiagnostics.push(entry);
+    if (outcomeDiagnostics.length > 256) outcomeDiagnostics.shift();
+    return { ...entry };
+  }
+
   let batchDepth = 0;
   let batchDirty = false;
 
@@ -354,6 +386,10 @@ export function createMemoryFitnessStore(options = {}) {
     const source = typeof opts.source === 'string' && opts.source.trim()
       ? opts.source.trim()
       : 'adopted';
+    if (opts.diagnosticOnly === true
+      || (source === 'cited' && (opts.diagnosticOnly !== false || opts.verifiedHumanAction !== true))) {
+      return recordOutcomeDiagnostic(key, source, opts);
+    }
     const baseAlpha = Object.prototype.hasOwnProperty.call(REWARD_SOURCES, source)
       ? REWARD_SOURCES[source]
       : 0.20;
@@ -454,6 +490,10 @@ export function createMemoryFitnessStore(options = {}) {
     const source = typeof opts.source === 'string' && opts.source.trim()
       ? opts.source.trim()
       : 'ignored';
+    if (opts.diagnosticOnly === true
+      || (source === 'ignored' && (opts.diagnosticOnly !== false || opts.verifiedHumanAction !== true))) {
+      return recordOutcomeDiagnostic(key, source, opts);
+    }
     const baseBeta = Object.prototype.hasOwnProperty.call(PENALTY_SOURCES, source)
       ? PENALTY_SOURCES[source]
       : 0.25;
@@ -728,6 +768,7 @@ export function createMemoryFitnessStore(options = {}) {
     batch,
     reload,
     onChange,
+    getOutcomeDiagnostics: () => outcomeDiagnostics.map((entry) => ({ ...entry })),
     snapshot: serializeState,
   };
 }

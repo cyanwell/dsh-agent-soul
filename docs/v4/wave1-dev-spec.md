@@ -64,7 +64,10 @@ prerequisite: Wave 0 审计通过并合入 v4-dev
 | `tools/darwin-echo-evolve.mjs` | GPT |
 | `src/memory/echo-kernel.mjs` | GPT |
 | `src/db/echo-fitness.mjs` | GPT |
+| `src/db/echo-graph.mjs`（Round 2 授权：`useLegacyImplicitFitness=false` 默认中性图排序） | GPT |
 | `src/db/echo-graph-hmm.mjs` | GPT |
+| `src/memory/echo-hygiene.mjs`（Round 2 授权：自净默认不绕过人工确认静默沉降） | GPT |
+| `src/adapters/mcp-tools.mjs`（Round 2 授权：仅限确保模型侧 `acknowledgePush` 默认不带 `verifiedHumanAction`） | GPT |
 | `src/organs/hmm-active-dispatcher.mjs` | GPT |
 | `src/db/echo-evolution.mjs` | GPT |
 | `src/memory/darwin-evaluator.mjs` | GPT |

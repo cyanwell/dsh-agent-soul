@@ -37,7 +37,6 @@ import {
   MO_GRAPH_SID,
   echoGraphSearch,
   inspectGraphHealth,
-  ackGraphCalls,
   ensureGraphSchema,
   getGraphTopologySample,
 } from '../db/echo-graph.mjs';
@@ -969,6 +968,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         echoSession,
         halfLifeDays,
         ephemeralWeights: useEw,
+        useLegacyImplicitFitness: parseBoolParam(url.searchParams.get('useLegacyImplicitFitness')),
       });
 
       if (!r.ok) {
@@ -1118,46 +1118,25 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         source: safeSourceSummary(r.source),
         ms: 0,
       };
-      let nodeIdForAck = null;
       const sidForAck = r.source ? r.source.echoSourceId : null;
 
       if (r.kind === 'word') {
         payload.namespace = r.namespace;
         payload.word = r.word;
         payload.context = readWordNeighbors(opened.store.db, sidForAck, r.namespace, r.word.session, r.word.seq, contextRadius);
-        nodeIdForAck = 'w:' + r.word.wordOrd;
       } else {
         const cleanSummary = Object.assign({}, r.summary);
         delete cleanSummary.fullJson;
         payload.summary = cleanSummary;
         payload.srcSeqs = r.srcSeqs;
         payload.opensFrame = false;
-        nodeIdForAck = 's:' + r.summary.cmpId;
       }
 
-      // 严格守护：默认 GET 零写入；仅在显式 ack=1 且非只读且通过鉴权时才执行采纳记分
-      if (wantAck && !isHead && sidForAck && nodeIdForAck) {
-        if (isReadonlyMode(deps)) {
-          payload.acknowledged = false;
-          payload.ackSkipped = 'readonly';
-        } else if (deps && deps.auth && typeof deps.auth.ok === 'function' && !deps.auth.ok(req, url)) {
-          payload.acknowledged = false;
-          payload.ackSkipped = 'auth-required';
-        } else {
-          const gRw = openGraphHandle(deps, graphDbPath, 'readwrite');
-          try {
-            if (gRw.db) {
-              const ackRes = ackGraphCalls(gRw.db, sidForAck, [nodeIdForAck]);
-              payload.acknowledged = Boolean(ackRes.ok && ackRes.updated > 0);
-              payload.ackUpdated = ackRes.updated;
-            } else {
-              payload.acknowledged = false;
-              payload.ackSkipped = 'graph-missing';
-            }
-          } finally {
-            if (gRw.owned && gRw.store) { try { gRw.store.close(); } catch {} }
-          }
-        }
+      // GET always remains read-only, including legacy links with ack=1.
+      if (wantAck && !isHead) {
+        payload.acknowledged = false;
+        payload.diagnosticOnly = true;
+        payload.ackSkipped = 'human-confirmation-required';
       }
 
       payload.ms = Date.now() - t0;
@@ -1307,6 +1286,11 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入图记忆采纳计数' });
     if (!body) return true;
 
+    if (body.verifiedHumanAction !== true) {
+      sendJson(res, 403, { ok: false, code: 'HUMAN_CONFIRMATION_REQUIRED', updated: 0 });
+      return true;
+    }
+
     const sessionId = body.sessionId ? String(body.sessionId).trim() : null;
     const ptr = body.ptr ? String(body.ptr).trim() : null;
     const nodeId = body.nodeId ? String(body.nodeId).trim() : null;
@@ -1332,6 +1316,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
         nodeId,
         sid,
         graphDb: graph.db,
+        verifiedHumanAction: true,
         metaDb: opened.store ? opened.store.db : null,
       });
       if (ackRes && ackRes.ok) clearTopologyCache();
@@ -1642,6 +1627,7 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       activePtrs: Array.isArray(body.activePtrs) ? body.activePtrs : [],
       pagedOutPtrs: Array.isArray(body.pagedOutPtrs) ? body.pagedOutPtrs : [],
       forceDeep: Boolean(body.forceDeep),
+      useLegacyImplicitFitness: body.useLegacyImplicitFitness === true,
     });
     sendJson(res, 200, out);
     return true;
@@ -1655,8 +1641,12 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       requireKernel: true,
     });
     if (!body) return true;
+    if (body.verifiedHumanAction !== true) {
+      sendJson(res, 403, { ok: false, code: 'HUMAN_CONFIRMATION_REQUIRED' });
+      return true;
+    }
     try {
-      const result = echoKernel.applyFitnessAction({ id: body.id, action: body.action, note: body.note });
+      const result = echoKernel.applyFitnessAction({ id: body.id, action: body.action, note: body.note, verifiedHumanAction: true });
       sendJson(res, 200, Object.assign(result, { ms: Date.now() - t0 }));
     } catch (e) {
       sendJson(res, 400, { ok: false, code: e.code || 'FITNESS_ACTION_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
@@ -1699,12 +1689,21 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
       requireKernel: true,
     });
     if (!body) return true;
+    // The deployment selects the evaluation backend and verifies the actual candidate binding.
+    const verifier = deps?.verifyDarwinApproval;
+    const approvalRequested = body.promoteApproved === true && body.approvalTicket
+      && typeof verifier === 'function';
     const out = await echoKernel.evolveNow({
       generations: clampInt(body.generations, 6, 1, 20),
       populationSize: clampInt(body.populationSize, 8, 4, 16),
       withLlmJudge: Boolean(body.withLlmJudge),
       maxJudgeCases: clampInt(body.maxJudgeCases, 20, 1, 20),
       dryRun: Boolean(body.dryRun),
+      promoteApproved: Boolean(approvalRequested),
+      approvalTicket: approvalRequested ? body.approvalTicket : null,
+      verifyApprovalTicket: approvalRequested ? (ticket, binding) => verifier({ req, ticket, binding }) : undefined,
+      fixturePath: approvalRequested ? deps.darwinReleaseEvaluation?.fixturePath : undefined,
+      embedder: approvalRequested ? deps.darwinReleaseEvaluation?.embedder : undefined,
     });
     sendJson(res, out && out.ok === false && out.code === 'EVOLUTION_BUSY' ? 409 : 200, Object.assign({}, out, { ms: Date.now() - t0 }));
     return true;
@@ -1719,7 +1718,9 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
     });
     if (!body) return true;
     const targetGen = body.generation !== undefined && body.generation !== null ? Number(body.generation) : null;
-    const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null);
+    const verifier = deps?.verifyDarwinApproval;
+    const out = echoKernel.rollbackEvolution(Number.isFinite(targetGen) ? targetGen : null,
+      typeof verifier === 'function' ? { verifyApprovalTicket: (ticket, binding) => verifier({ req, ticket, binding }) } : undefined);
     sendJson(res, out && out.ok ? 200 : 400, Object.assign({}, out, { ms: Date.now() - t0 }));
     return true;
   }
@@ -1779,20 +1780,21 @@ export async function handleEchoQueryHttp(req, res, deps = {}) {
   if (p === '/api/echo/v31/hygiene/purify') {
     const body = await guardPost(req, res, url, deps, { method, readonlyMsg: '只读模式下禁止写入 echo_hygiene_quarantine 隔离表' });
     if (!body) return true;
+    const verifiedHumanAction = body.verifiedHumanAction === true;
     const dryRun = body.dryRun === true;
     const limit = clampInt(body.limit, 500, 1, 5000);
     const sampleLimit = clampInt(body.sampleLimit, 5000, 1, 20000);
 
     if (echoKernel && typeof echoKernel.purifyHygiene === 'function') {
       try {
-        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit }), { ms: Date.now() - t0 }));
+        sendJson(res, 200, Object.assign({}, echoKernel.purifyHygiene({ dryRun, limit, sampleLimit, verifiedHumanAction }), { ms: Date.now() - t0 }));
       } catch (e) {
         sendJson(res, e && e.code === 'ECHO_INDEX_MISSING' ? 503 : 500, { ok: false, code: (e && e.code) || 'HYGIENE_PURIFY_FAILED', error: sanitizeErrorText(e), ms: Date.now() - t0 });
       }
       return true;
     }
     return withMetaFallback(deps, metaDbPath, dryRun ? 'readonly' : 'readwrite', res, t0, 'HYGIENE_PURIFY_FAILED', (db) =>
-      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, fitnessStore: (deps && deps.fitnessStore) || null }),
+      purifyEchoHygiene(db, { dryRun, limit, sampleLimit, verifiedHumanAction, fitnessStore: (deps && deps.fitnessStore) || null }),
     );
   }
 

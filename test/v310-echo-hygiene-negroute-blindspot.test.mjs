@@ -233,7 +233,7 @@ test('2. echo-hygiene 零 DELETE 可逆治理、只读库安全与混合检索�
 
     // 2e. 真正执行 purify：写入旁路表 + 温和沉降 fitnessStore + 零 DELETE 原表
     const fitnessStore = createMemoryFitnessStore({ inMemory: true });
-    const purified = purifyEchoHygiene(env.db, { dryRun: false, limit: 100, fitnessStore });
+    const purified = purifyEchoHygiene(env.db, { dryRun: false, limit: 100, fitnessStore, verifiedHumanAction: true });
     assert.equal(purified.ok, true);
     assert.equal(purified.quarantinedAdded, 5);
     assert.equal(purified.totalQuarantined, 5);

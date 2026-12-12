@@ -1,3 +1,5 @@
+import { fingerprintDarwinDataset, getDarwinApprovalBinding, darwinApprovalPayload } from '../src/db/echo-evolution.mjs';
+import { createHash } from 'node:crypto';
 // test/v300-echo-kernel-bus.test.mjs —— AgentSoul v3.0 Wave 1 端到端闭环验收测试
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,6 +17,29 @@ import { createDefaultDarwinEvaluator } from '../src/memory/darwin-evaluator.mjs
 import { saveActiveGenome, DEFAULT_ECHO_GENOME, validateAndClampGenome } from '../src/db/echo-evolution.mjs';
 import { handleEchoQueryHttp, isEchoQueryPath } from '../src/web/echo-query-http.mjs';
 import { handleSystemV3Routes } from '../src/web/routes/system-v3-routes.mjs';
+
+// The test harness provides evaluation provenance and a verifier across the release boundary.
+const TEST_PROVENANCE = {
+  ...fingerprintDarwinDataset({ corpus: { words: [{ text: 'Review staging turnover records.' }] },
+    queries: [{ query: 'Which staging task finished?' }] }),
+  embedderBackend: 'onnx',
+  embedderSha256: createHash('sha256').update('fixture-model-artifact').digest('hex'),
+};
+function signTestTicket(binding) {
+  const approver = 'release-test-operator';
+  const payload = darwinApprovalPayload(approver, binding);
+  return { schema: 'echo-darwin-release/1', approver, ...binding,
+    signature: createHash('sha256').update('isolated-verifier:' + payload).digest('hex') };
+}
+function verifyTestTicket(ticket, binding) {
+  return ticket.signature === signTestTicket(binding).signature;
+}
+function approvalFor(genome) {
+  return { promoteApproved: true, evaluationProvenance: TEST_PROVENANCE, verifyApprovalTicket: verifyTestTicket,
+    approvalTicket: signTestTicket(getDarwinApprovalBinding(genome, TEST_PROVENANCE)) };
+}
+
+
 
 function seedTestMetaDb() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'echo-v3-kernel-'));
@@ -160,16 +185,16 @@ test('2. EchoMemoryKernel 神经总线：换气 activePtrs 去重、冷库回页
     const fitOnline = kernel.getFitnessSnapshot();
     assert.equal(fitOnline.counts.l0Reflex, 0, 'v3.2.0 在线反馈不应自动晋升 L0_reflex');
 
-    kernel.applyFitnessAction({ id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则置顶' });
+    kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则置顶' });
     const fit1 = kernel.getFitnessSnapshot();
     assert.ok(fit1.counts.l0Reflex >= 1, '人工 pin 应晋升至 L0_reflex');
 
     // 手动让一条记忆休眠沉降，再一键唤醒
-    kernel.applyFitnessAction({ id: 'log:sess-e#seq=6', action: 'dormant' });
+    kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-e#seq=6', action: 'dormant' });
     const fit2 = kernel.getFitnessSnapshot();
     assert.ok(fit2.l2Dormant.some((x) => x.id === 'log:sess-e#seq=6'));
 
-    kernel.applyFitnessAction({ id: 'log:sess-e#seq=6', action: 'wake' });
+    kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-e#seq=6', action: 'wake' });
     const fit3 = kernel.getFitnessSnapshot();
     assert.ok(!fit3.l2Dormant.some((x) => x.id === 'log:sess-e#seq=6'));
 
@@ -307,7 +332,7 @@ test('4. 回归：Reflex 真实走 evokeMemory + 短连接只读 DB 连续多次
         replyText: '已按 log:sess-d#seq=4 修复 ECONNREFUSED 3002 网关启动顺序问题。',
       });
     }
-    kernel.applyFitnessAction({ id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则' });
+    kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则' });
     const rL0 = await kernel.recall({ sessionId: 's-ephemeral', query: 'ECONNREFUSED 3002 端口排查' });
     assert.equal(rL0.ok, true);
     assert.equal(rL0.stage, 'L0', '人工置顶 L0 硬规则后应真正走 L0 脊髓反射弧短路');
@@ -319,7 +344,7 @@ test('4. 回归：Reflex 真实走 evokeMemory + 短连接只读 DB 连续多次
     assert.equal(rL2.stage, 'L2');
 
     // 手动 dormant 必须记录合法惩罚源 'dismissed'（而非无效的 'user_dismiss'）
-    const dormRes = kernel.applyFitnessAction({ id: 'log:sess-e#seq=6', action: 'dormant' });
+    const dormRes = kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-e#seq=6', action: 'dormant' });
     assert.equal(dormRes.record.lastSource, 'dismissed');
 
     const obs = kernel.getObservabilitySnapshot();
@@ -351,11 +376,12 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
     exactSymbolBoost: 0.25,
     supersededPenalty: 0.45,
   });
-  saveActiveGenome(env.tmpDir, { generation: 0, genome: suboptimal, note: 'init-suboptimal' });
+  saveActiveGenome(env.tmpDir, { ...approvalFor(suboptimal), generation: 0, genome: suboptimal, note: 'init-suboptimal' });
 
   const kernel = createEchoMemoryKernel({
     dataDir: env.tmpDir,
     db: env.db,
+    verifyDarwinApprovalTicket: verifyTestTicket,
   });
 
   // 启动即应成功从磁盘字符串目录加载活跃基因组（source === 'disk'）
@@ -381,7 +407,7 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
   };
 
   try {
-    const evoRes = await kernel.evolveNow({
+    const cycle = {
       generations: 3,
       populationSize: 6,
       seed: 7,
@@ -403,8 +429,9 @@ test('5. 回归：Darwin-Evaluator 真实写入 mo_ledger_supersede + POST /api/
           rationale: 'prefers hit',
         });
       },
-      dryRun: false,
-    });
+    };
+    const draft = await kernel.evolveNow({ ...cycle, dryRun: true });
+    const evoRes = await kernel.evolveNow({ ...cycle, ...approvalFor(draft.champion.genome) });
     assert.equal(evoRes.ok, true);
     assert.equal(evoRes.promoted, true);
     assert.equal(judgeCasesSeen, 5, 'llmJudgeMaxCases 必须正确透传');

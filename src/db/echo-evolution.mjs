@@ -9,6 +9,7 @@
 //   5. 双闸门晋级铁律（客观分达标无硬回退 + 可选 LLM 判官净胜率 >= 0.55）+ <dataDir>/echo-genome.json
 //      原子热落盘与最近 20 代历史回滚。
 
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PUBLIC_VIEWER, redactForViewer } from '../security/audience-policy.mjs';
@@ -534,8 +535,9 @@ export function checkHardRegression(baselineBench, candidateBench, policy = {}) 
   const base = extractBenchMetrics(baselineBench);
   const cand = extractBenchMetrics(candidateBench);
 
-  const maxDrop = Number.isFinite(Number(policy.maxSubMetricDrop)) ? Number(policy.maxSubMetricDrop) : 0.05;
-  const maxFalseAbstainRise = Number.isFinite(Number(policy.maxFalseAbstainRise)) ? Number(policy.maxFalseAbstainRise) : 0.03;
+  const tolerance = (value) => value != null && Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
+  const maxDrop = tolerance(policy.maxSubMetricDrop);
+  const maxFalseAbstainRise = tolerance(policy.maxFalseAbstainRise);
   const maxP95LatencyMs = Number.isFinite(Number(policy.maxP95LatencyMs)) ? Number(policy.maxP95LatencyMs) : 30;
   const latencySlackMs = Number.isFinite(Number(policy.latencySlackMs)) ? Number(policy.latencySlackMs) : 10;
 
@@ -1134,10 +1136,206 @@ export function loadActiveGenome(dataDir) {
   };
 }
 
-/**
- * 原子保存新一轮优胜基因组，自动维护最近 20 代历史（含每代客观分、LLM 判官摘要、时间戳）。
- */
+const SYNTHETIC_SOURCE = /synthetic|deterministic|hash[-_/ ]?(?:embed|vector)|builtin-mini|golden-benchmark|fixture-mini|mock|diagnostic/i;
+
+export function isSyntheticEvolutionSource(value) {
+  return SYNTHETIC_SOURCE.test(String(value || ''));
+}
+
+const APPROVAL_SCHEMA = 'echo-darwin-release/1';
+const KNOWN_SYNTHETIC_QUERIES = new Set([
+  'd9d8a762ced1f62ed1ce9f84ca27b079006763896bef0993c1e43f9af2cb18a7',
+  '1198ed1fbd8f6d68aec3a53c879505e6e455323dd08feb3ae3e3e0daadc74988',
+]);
+const KNOWN_SYNTHETIC_CORPORA = new Set([
+  'bf4efdef87570c41413150d19b94ca54bb98c7b2c9dbc597adfcc463fb66963f',
+  '13fead31a9d95553433475717fb6cfcc1ddde2eeb825e74294ea1460f96bf6af',
+]);
+const verifiedEmbedders = new WeakMap();
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+const isDigest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value) && !/^0+$/u.test(value);
+
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+}
+
+function normalizeCanonicalText(text) {
+  return String(text)
+    .normalize('NFKC')
+    .replace(/\p{Cf}+/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+function textSetFingerprint(values) {
+  return sha256(JSON.stringify(values.filter((text) => typeof text === 'string')
+    .map(normalizeCanonicalText).sort()));
+}
+
+let cachedBuiltinSyntheticSets = null;
+function loadBuiltinSyntheticSets() {
+  if (cachedBuiltinSyntheticSets) return cachedBuiltinSyntheticSets;
+  const sets = [];
+  const candidates = [
+    new URL('../../test/fixtures/echo-golden-benchmark.json', import.meta.url),
+    new URL('../../test/fixtures/echo-golden-mini.json', import.meta.url),
+  ];
+  for (const url of candidates) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(url, 'utf8'));
+      const qSet = new Set((raw?.queries || [])
+        .map((q) => (typeof q?.query === 'string' ? normalizeCanonicalText(q.query) : ''))
+        .filter(Boolean));
+      const cSet = new Set([...(raw?.corpus?.words || []), ...(raw?.corpus?.moLedger || [])]
+        .map((r) => (typeof r?.text === 'string' ? normalizeCanonicalText(r.text) : ''))
+        .filter(Boolean));
+      if (qSet.size > 0 || cSet.size > 0) sets.push({ qSet, cSet });
+    } catch { /* optional fixture */ }
+  }
+  cachedBuiltinSyntheticSets = sets;
+  return sets;
+}
+
+function hasHighOverlapWithBuiltinSynthetic(fixture) {
+  const queries = (fixture?.queries || [])
+    .map((q) => (typeof q?.query === 'string' ? normalizeCanonicalText(q.query) : ''))
+    .filter(Boolean);
+  const corpus = [...(fixture?.corpus?.words || []), ...(fixture?.corpus?.moLedger || [])]
+    .map((r) => (typeof r?.text === 'string' ? normalizeCanonicalText(r.text) : ''))
+    .filter(Boolean);
+  for (const { qSet, cSet } of loadBuiltinSyntheticSets()) {
+    if (queries.length > 0 && qSet.size > 0) {
+      let qHits = 0;
+      for (const q of queries) if (qSet.has(q)) qHits += 1;
+      if (qHits / queries.length >= 0.5 || qHits / qSet.size >= 0.5) return true;
+    }
+    if (corpus.length > 0 && cSet.size > 0) {
+      let cHits = 0;
+      for (const c of corpus) if (cSet.has(c)) cHits += 1;
+      if (cHits / corpus.length >= 0.5 || cHits / cSet.size >= 0.5) return true;
+    }
+  }
+  return false;
+}
+
+export function fingerprintDarwinDataset(fixture) {
+  const { corpus, queries } = fixture || {};
+  if (!corpus || !Array.isArray(queries) || queries.length === 0
+    || queries.some((q) => typeof q?.query !== 'string' || !q.query.trim())) {
+    throw new TypeError('Darwin evaluation requires a corpus and nonempty queries');
+  }
+  return {
+    datasetSha256: sha256(canonicalJson({ corpus, queries })),
+    querySetSha256: textSetFingerprint(queries.map((q) => q.query)),
+    corpusTextSha256: textSetFingerprint([...(corpus.words || []), ...(corpus.moLedger || [])].map((row) => row?.text)),
+  };
+}
+
+// This loader attests to the exact object backed by locally instantiated ONNX.
+export async function loadDarwinOnnxEmbedder({ tier, modelDir } = {}) {
+  const { createEchoEmbedder } = await import('../../tools/echo-embed.mjs');
+  const model = await createEchoEmbedder({ tier, modelDir, useFingerprintCache: false });
+  const digest = model.fingerprint?.modelSha256;
+  if (!isDigest(digest) || digest !== model.modelSpec?.modelSha256) throw new Error('ONNX model fingerprint is unavailable');
+  const embedder = Object.freeze({
+    ...model, kind: 'onnx', modelId: model.modelSpec.modelId,
+    modelSpec: Object.freeze({ ...model.modelSpec }),
+    fingerprint: Object.freeze({ ...model.fingerprint }),
+    async embedQuery(text) {
+      const [row] = await model.embedQueries([text]);
+      return row.vector || row;
+    },
+    async embedDocument(text) {
+      const [row] = await model.embedDocuments([text]);
+      return row.vector || row;
+    },
+  });
+  verifiedEmbedders.set(embedder, Object.freeze({ embedderBackend: 'onnx', embedderSha256: digest }));
+  return embedder;
+}
+
+export function inspectDarwinEmbedder(embedder) {
+  if (!embedder || embedder.kind === 'deterministic' || embedder.isSynthetic === true
+    || embedder.isSyntheticEmbedder === true) return null;
+  return verifiedEmbedders.get(embedder) || null;
+}
+
+export function describeDarwinEvaluation(fixture, embedder) {
+  const fingerprints = fingerprintDarwinDataset(fixture);
+  const backend = inspectDarwinEmbedder(embedder);
+  return {
+    ...fingerprints,
+    isSyntheticFixture: fixture.synthetic === true || KNOWN_SYNTHETIC_QUERIES.has(fingerprints.querySetSha256)
+      || KNOWN_SYNTHETIC_CORPORA.has(fingerprints.corpusTextSha256)
+      || hasHighOverlapWithBuiltinSynthetic(fixture),
+    isSyntheticEmbedder: !backend,
+    ...backend,
+    embedderModelId: embedder?.modelId || embedder?.modelSpec?.modelId || null,
+  };
+}
+
+export function getDarwinApprovalBinding(genome, provenance = {}) {
+  return {
+    genomeSha256: sha256(serializeGenomeKey(genome)),
+    datasetSha256: provenance.datasetSha256,
+    querySetSha256: provenance.querySetSha256,
+    corpusTextSha256: provenance.corpusTextSha256,
+    embedderBackend: provenance.embedderBackend,
+    embedderSha256: provenance.embedderSha256,
+  };
+}
+
+export function darwinApprovalPayload(approver, binding) {
+  return canonicalJson({ ...binding, schema: APPROVAL_SCHEMA, approver });
+}
+
+function verifyHmacTicket(ticket, binding) {
+  const key = process.env.ECHO_DARWIN_APPROVAL_KEY;
+  if (!isDigest(key)) return false;
+  const expected = createHmac('sha256', Buffer.from(key, 'hex'))
+    .update(darwinApprovalPayload(ticket.approver, binding)).digest();
+  return timingSafeEqual(Buffer.from(ticket.signature, 'hex'), expected);
+}
+
+function checkPromotion({ genome, promoteApproved, approvalTicket, verifyApprovalTicket, evaluationProvenance, dryRun }) {
+  const provenance = evaluationProvenance || {};
+  if (provenance.isSyntheticFixture === true || provenance.isSyntheticEmbedder === true
+    || KNOWN_SYNTHETIC_QUERIES.has(provenance.querySetSha256)
+    || KNOWN_SYNTHETIC_CORPORA.has(provenance.corpusTextSha256)
+    || isSyntheticEvolutionSource(provenance.embedderModelId)) {
+    return { reason: 'SYNTHETIC_EVALUATOR_BLOCKED_FROM_PRODUCTION' };
+  }
+  if (dryRun) return { reason: 'DRY_RUN' };
+  if (promoteApproved !== true || !approvalTicket) return { reason: 'PROMOTION_APPROVAL_REQUIRED' };
+  const approvedGenome = validateAndClampGenome(genome);
+  const binding = Object.freeze(getDarwinApprovalBinding(approvedGenome, provenance));
+  if (binding.embedderBackend !== 'onnx'
+    || !['datasetSha256', 'querySetSha256', 'corpusTextSha256', 'embedderSha256'].every((k) => isDigest(binding[k]))) {
+    return { reason: 'UNVERIFIED_EVALUATOR_PROVENANCE' };
+  }
+  if (typeof approvalTicket !== 'object' || approvalTicket.schema !== APPROVAL_SCHEMA
+    || typeof approvalTicket.approver !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,127}$/u.test(approvalTicket.approver)
+    || !isDigest(approvalTicket.signature)
+    || Object.entries(binding).some(([key, value]) => approvalTicket[key] !== value)) {
+    return { reason: 'INVALID_APPROVAL_TICKET' };
+  }
+  const ticket = Object.freeze({ schema: APPROVAL_SCHEMA, approver: approvalTicket.approver, ...binding, signature: approvalTicket.signature });
+  try {
+    const verifier = typeof verifyApprovalTicket === 'function' ? verifyApprovalTicket : verifyHmacTicket;
+    if (verifier(ticket, binding) === true) return { ticket, genome: approvedGenome };
+  } catch { /* a failed verifier cannot approve */ }
+  return { reason: 'UNVERIFIED_APPROVAL_TICKET' };
+}
+
 export function saveActiveGenome(dataDir, record = {}) {
+  const approval = checkPromotion(record);
+  if (!approval.ticket) return { ok: false, reason: approval.reason };
+  return persistApprovedGenome(dataDir, { ...record, genome: approval.genome }, approval.ticket);
+}
+
+function persistApprovedGenome(dataDir, record, ticket) {
   const filePath = getGenomeFilePath(dataDir);
   let prev = null;
   if (fs.existsSync(filePath)) {
@@ -1152,19 +1350,10 @@ export function saveActiveGenome(dataDir, record = {}) {
   const clampedGenome = validateAndClampGenome(record.genome || DEFAULT_ECHO_GENOME);
   const prevHistory = prev && Array.isArray(prev.history) ? [...prev.history] : [];
 
-  // 若是首次落盘且调用方传了 baselineSnapshot，先记录第 0 代基线，确保随时可一键回滚到初始基线
-  if (prevHistory.length === 0 && record.baselineSnapshot) {
-    prevHistory.push({
-      generation: 0,
-      promotedAt: record.baselineSnapshot.promotedAt || now,
-      genome: validateAndClampGenome(record.baselineSnapshot.genome || DEFAULT_ECHO_GENOME),
-      objectiveScore: Number.isFinite(Number(record.baselineSnapshot.objectiveScore))
-        ? Number(record.baselineSnapshot.objectiveScore)
-        : null,
-      metrics: record.baselineSnapshot.metrics || null,
-      llmJudgeSummary: null,
-      note: record.baselineSnapshot.note || 'initial-baseline',
-    });
+  // Freeze the shipped baseline on first release. An alternate baseline needs its own approval.
+  if (prevHistory.length === 0 && record.generation !== 0) {
+    prevHistory.push({ generation: 0, promotedAt: now, genome: validateAndClampGenome(DEFAULT_ECHO_GENOME),
+      objectiveScore: null, metrics: null, llmJudgeSummary: null, note: 'frozen-baseline' });
   }
 
   const nextGeneration = Number.isInteger(record.generation)
@@ -1183,6 +1372,11 @@ export function saveActiveGenome(dataDir, record = {}) {
   const entry = {
     generation: nextGeneration,
     promotedAt: now,
+    approvalTicket: ticket,
+    evaluationProvenance: {
+      datasetSha256: ticket.datasetSha256, querySetSha256: ticket.querySetSha256,
+      corpusTextSha256: ticket.corpusTextSha256, embedderBackend: ticket.embedderBackend, embedderSha256: ticket.embedderSha256,
+    },
     genome: clampedGenome,
     objectiveScore: Number.isFinite(Number(record.objectiveScore)) ? Number(record.objectiveScore) : null,
     metrics: record.metrics || null,
@@ -1254,6 +1448,15 @@ export function rollbackGenome(dataDir, options = {}) {
   }
 
   const target = current.history[targetIdx];
+  const isFrozenBaseline = target.generation === 0
+    && serializeGenomeKey(target.genome) === serializeGenomeKey(DEFAULT_ECHO_GENOME);
+  const approval = isFrozenBaseline ? null : checkPromotion({
+    genome: target.genome, promoteApproved: true, approvalTicket: target.approvalTicket,
+    evaluationProvenance: target.evaluationProvenance, verifyApprovalTicket: options.verifyApprovalTicket,
+  });
+  if (!isFrozenBaseline && !approval?.ticket) {
+    return { ok: false, reason: 'ROLLBACK_TARGET_UNAPPROVED', generation: current.generation };
+  }
   const remainingHistory = current.history.slice(0, targetIdx + 1);
   const now = new Date().toISOString();
 
@@ -1288,11 +1491,8 @@ export function rollbackGenome(dataDir, options = {}) {
 // ============================================================================
 
 /**
- * 运行完整一轮 Darwin-ECHO 竞争进化：
- *   - 确定性种群初始化 + 精英保留 + 锦标赛选择 + 交叉 + 退火变异；
- *   - 闸门 1：客观 Golden Benchmark 复合分严格提升（delta >= minGain）且零硬回退红线违规；
- *   - 闸门 2：若显式注入 llmJudgeFn，执行双序置换 A/B 盲评且 winsB > winsA && winRate >= minWinRate；
- *   - 双闸门全通过且 !dryRun && dataDir 时，原子落盘热生效。
+ * Search and evaluate candidate genomes. A run writes a proposal by default.
+ * Active persistence also requires approval and verified non-synthetic provenance.
  */
 export async function runEvolutionCycle({
   evaluateGenomeFn,
@@ -1315,6 +1515,10 @@ export async function runEvolutionCycle({
   llmJudgeMinWinRate = DEFAULT_LLM_JUDGE_MIN_WIN_RATE,
   dataDir = null,
   dryRun = false,
+  promoteApproved = false,
+  approvalTicket = null,
+  verifyApprovalTicket = null,
+  evaluationProvenance = null,
   note = '',
 } = {}) {
   if (typeof evaluateGenomeFn !== 'function') {
@@ -1369,70 +1573,80 @@ export async function runEvolutionCycle({
   // 1. 评估基线
   const baseline = await evalCached(initialGenome);
 
-  // 2. 初始化第 0 代种群：保留基线 + (popSize - 1) 个多尺度扰动变体
-  let population = [initialGenome];
-  for (let i = 1; i < popSize; i += 1) {
-    const initScale = i <= Math.ceil(popSize / 2) ? baseScale : Math.min(0.65, baseScale * 1.6);
-    population.push(mutateGenome(initialGenome, rng, initScale));
-  }
-
+  // A ticket may carry the exact proposal genome. Re-evaluate it without reselecting a winner
+  // from time-sensitive benchmark scores. Its canonical hash is checked before activation.
+  const ticketCandidate = promoteApproved === true && approvalTicket?.candidateGenome
+    && typeof approvalTicket.candidateGenome === 'object' && !Array.isArray(approvalTicket.candidateGenome)
+    ? validateAndClampGenome(approvalTicket.candidateGenome) : null;
   const trace = [];
-  let bestSafeChampion = baseline;
-
-  // 3. 进化主循环
-  for (let gen = 1; gen <= gens; gen += 1) {
-    const evaluated = [];
-    for (const g of population) {
-      const rec = await evalCached(g);
-      const reg = checkHardRegression(baseline.metrics, rec.metrics, regressionPolicy);
-      evaluated.push({ ...rec, regressionCheck: reg });
+  let champion;
+  if (ticketCandidate) {
+    champion = await evalCached(ticketCandidate);
+  } else {
+    let population = [initialGenome];
+    for (let i = 1; i < popSize; i += 1) {
+      const initScale = i <= Math.ceil(popSize / 2) ? baseScale : Math.min(0.65, baseScale * 1.6);
+      population.push(mutateGenome(initialGenome, rng, initScale));
     }
 
-    // 排序：优先无硬回退红线违规者，其次客观适应度降序
-    evaluated.sort((a, b) => {
-      if (a.regressionCheck.passed !== b.regressionCheck.passed) {
-        return a.regressionCheck.passed ? -1 : 1;
+    let bestSafeChampion = baseline;
+
+    // 3. 进化主循环
+    for (let gen = 1; gen <= gens; gen += 1) {
+      const evaluated = [];
+      for (const g of population) {
+        const rec = await evalCached(g);
+        const reg = checkHardRegression(baseline.metrics, rec.metrics, regressionPolicy);
+        evaluated.push({ ...rec, regressionCheck: reg });
       }
-      return b.objectiveScore - a.objectiveScore;
-    });
 
-    const genBest = evaluated[0];
-    const genAvg = round4(evaluated.reduce((acc, x) => acc + x.objectiveScore, 0) / evaluated.length);
+      // 排序：优先无硬回退红线违规者，其次客观适应度降序
+      evaluated.sort((a, b) => {
+        if (a.regressionCheck.passed !== b.regressionCheck.passed) {
+          return a.regressionCheck.passed ? -1 : 1;
+        }
+        return b.objectiveScore - a.objectiveScore;
+      });
 
-    if (genBest.regressionCheck.passed && genBest.objectiveScore > bestSafeChampion.objectiveScore) {
-      bestSafeChampion = genBest;
+      const genBest = evaluated[0];
+      const genAvg = round4(evaluated.reduce((acc, x) => acc + x.objectiveScore, 0) / evaluated.length);
+
+      if (genBest.regressionCheck.passed && genBest.objectiveScore > bestSafeChampion.objectiveScore) {
+        bestSafeChampion = genBest;
+      }
+
+      trace.push({
+        generation: gen,
+        bestScore: genBest.objectiveScore,
+        avgScore: genAvg,
+        safeBestScore: bestSafeChampion.objectiveScore,
+        safeCount: evaluated.filter((x) => x.regressionCheck.passed).length,
+      });
+
+      if (gen === gens) break;
+
+      // 温和退火变异尺度
+      const annealScale = Math.max(0.05, baseScale * (1 - 0.55 * ((gen - 1) / gens)));
+
+      // 精英保留 + 锦标赛选择 + 交叉 + 变异构造下一代
+      const nextPop = [];
+      for (let e = 0; e < elites; e += 1) {
+        nextPop.push(evaluated[e].genome);
+      }
+      while (nextPop.length < popSize) {
+        const p1 = tournamentSelect(evaluated, rng, tSize);
+        const p2 = tournamentSelect(evaluated, rng, tSize);
+        let child = rng.next() < 0.70 ? crossoverGenome(p1.genome, p2.genome, rng) : p1.genome;
+        child = mutateGenome(child, rng, annealScale);
+        nextPop.push(child);
+      }
+      population = nextPop;
     }
 
-    trace.push({
-      generation: gen,
-      bestScore: genBest.objectiveScore,
-      avgScore: genAvg,
-      safeBestScore: bestSafeChampion.objectiveScore,
-      safeCount: evaluated.filter((x) => x.regressionCheck.passed).length,
-    });
-
-    if (gen === gens) break;
-
-    // 温和退火变异尺度
-    const annealScale = Math.max(0.05, baseScale * (1 - 0.55 * ((gen - 1) / gens)));
-
-    // 精英保留 + 锦标赛选择 + 交叉 + 变异构造下一代
-    const nextPop = [];
-    for (let e = 0; e < elites; e += 1) {
-      nextPop.push(evaluated[e].genome);
-    }
-    while (nextPop.length < popSize) {
-      const p1 = tournamentSelect(evaluated, rng, tSize);
-      const p2 = tournamentSelect(evaluated, rng, tSize);
-      let child = rng.next() < 0.70 ? crossoverGenome(p1.genome, p2.genome, rng) : p1.genome;
-      child = mutateGenome(child, rng, annealScale);
-      nextPop.push(child);
-    }
-    population = nextPop;
+    champion = bestSafeChampion;
   }
 
   // 4. 闸门 1：Dev/客观分严格提升 + 零硬回退违规
-  const champion = bestSafeChampion;
   const objectiveDelta = round4(champion.objectiveScore - baseline.objectiveScore);
   const regressionCheck = checkHardRegression(baseline.metrics, champion.metrics, regressionPolicy);
   const objectiveGatePassed = regressionCheck.passed && objectiveDelta >= requiredGain - 1e-9;
@@ -1510,7 +1724,12 @@ export async function runEvolutionCycle({
   }
 
   // 6. 双榜 + 双闸门晋级决策 + 原子持久化
-  const promoted = objectiveGatePassed && holdoutGate.passed && llmJudgeResult.passed;
+  const qualifiesForPromotion = objectiveGatePassed && holdoutGate.passed && llmJudgeResult.passed;
+  const approval = checkPromotion({ genome: champion.genome, promoteApproved, approvalTicket,
+    verifyApprovalTicket, evaluationProvenance, dryRun });
+  const promotionBlockedReason = approval.reason || null;
+  const approvalBinding = getDarwinApprovalBinding(champion.genome, evaluationProvenance || {});
+  let promoted = false;
   let rejectReason = null;
   if (!regressionCheck.passed) {
     rejectReason = 'HARD_REGRESSION_VIOLATION';
@@ -1523,9 +1742,10 @@ export async function runEvolutionCycle({
   }
 
   let persisted = null;
-  if (promoted && !dryRun && dataDir) {
-    persisted = saveActiveGenome(dataDir, {
-      genome: champion.genome,
+  let proposal = null;
+  if (qualifiesForPromotion && !promotionBlockedReason && dataDir) {
+    persisted = persistApprovedGenome(dataDir, {
+      genome: approval.genome,
       objectiveScore: champion.objectiveScore,
       metrics: champion.metrics,
       llmJudgeSummary: llmJudgeResult.enabled
@@ -1541,14 +1761,33 @@ export async function runEvolutionCycle({
         }
         : null,
       note: note || `darwin-echo seed=${seed} gens=${gens} pop=${popSize} delta=+${objectiveDelta}`,
-      baselineSnapshot: {
-        genome: baseline.genome,
-        objectiveScore: baseline.objectiveScore,
-        metrics: baseline.metrics,
-        note: 'pre-evolution-baseline',
-      },
-    });
+    }, approval.ticket);
   }
+
+  if (persisted?.ok) promoted = true;
+  if (!promoted && !dryRun && dataDir) {
+    const proposalPath = path.join(dataDir, 'echo-genome-proposals', `proposal-${randomUUID()}.json`);
+    writeFileAtomic(proposalPath, JSON.stringify({
+      schemaVersion: GENOME_SCHEMA_VERSION,
+      seed,
+      baseline: { genome: baseline.genome, objectiveScore: baseline.objectiveScore, metrics: baseline.metrics },
+      champion: { genome: champion.genome, objectiveScore: champion.objectiveScore, metrics: champion.metrics },
+      qualifiesForPromotion,
+      rejectReason,
+      promotionBlockedReason,
+      approvalBinding,
+      candidateSelection: ticketCandidate ? 'ticket' : 'search',
+      evaluationProvenance,
+      search: { generations: gens, populationSize: popSize, minGain: requiredGain, objectiveDelta },
+      gates: {
+        objective: { passed: objectiveGatePassed, regressionCheck },
+        holdout: { enabled: holdoutGate.enabled, passed: holdoutGate.passed },
+        llmJudge: { enabled: llmJudgeResult.enabled, passed: llmJudgeResult.passed },
+      },
+    }, null, 2) + '\n');
+    proposal = { path: proposalPath };
+  }
+  if (!promoted && !rejectReason) rejectReason = promotionBlockedReason || 'NO_GENOME_DIR';
 
   return {
     ok: true,
@@ -1583,8 +1822,13 @@ export async function runEvolutionCycle({
       llmJudge: llmJudgeResult,
     },
     promoted,
+    qualifiesForPromotion,
+    promotionBlockedReason,
+    approvalBinding,
+    candidateSelection: ticketCandidate ? 'ticket' : 'search',
     rejectReason,
     persisted,
+    proposal,
     diffs: diffGenomes(baseline.genome, champion.genome),
     trace,
   };

@@ -290,6 +290,7 @@ function loadNodeAudienceMap(metaDb, nodes, customResolver = null) {
 
 export function echoGraphSearch(metaDb, graphDb, query, opts) {
   const o = opts || {};
+  const legacy = o.useLegacyImplicitFitness === true;
   const hasExplicitViewer = Object.prototype.hasOwnProperty.call(o, 'viewer') && o.viewer !== undefined;
   const viewer = resolveViewerOrDefault(o.viewer);
   const nonOwner = hasExplicitViewer && !isPrivilegedViewer(viewer);
@@ -425,7 +426,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     if (graphDb && graphHealth.schemaReady) {
       const nph = seedNodes.map(function () { return '?'; }).join(',');
       const edgeStmt = graphDb.prepare(
-        'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') limit ?'
+        'select src, dst, kind, weight from ge where sid = ? and src in (' + nph + ') order by src, dst, kind limit ?'
       );
       const edges = edgeStmt.all.apply(edgeStmt, [sid].concat(seedNodes, [hopLimit]));
       expandedTotal += edges.length;
@@ -434,7 +435,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
         const target = decodeEdgeTarget(sid, e.dst);
         if (!target.nodeId) continue;
         const k = keyOf(target.sid, target.nodeId);
-        const w = Number(e.weight) || 0;
+        const w = legacy ? Number(e.weight) || 0 : 1;
         const kindMul = GRAPH_EDGE_WEIGHTS[e.kind] ?? 0.55;
         const weightedRel = Math.min(1.5, w * kindMul);
         if (!relW.has(k) || relW.get(k) < weightedRel) {
@@ -519,14 +520,15 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
     }
   }
 
-  const dampMap = graphDb && graphHealth.schemaReady ? readGraphDampingMap(graphDb, touchedPairs) : new Map();
+  const dampMap = legacy && graphDb && graphHealth.schemaReady ? readGraphDampingMap(graphDb, touchedPairs) : new Map();
   const seedSessions = new Set(wordRows.map(function (w) { return w.session; }));
   const scored = [];
   for (const [k, item] of nodeMap) {
     const n = item.node;
     const isSeed = seedKeySet.has(k);
     const ts = timeScore(Number(n.t_ms), nowMs, halfLife);
-    const cs = callScore(n.calls);
+    const calls = legacy ? Number(n.calls) : 0;
+    const cs = callScore(calls);
     const ss = seedSessions.has(n.session) ? 1 : 0;
     const rs = Number(relW.get(k)) || (isSeed ? 1 : 0);
     const edgeInfo = relMeta.get(k) || null;
@@ -546,7 +548,7 @@ export function echoGraphSearch(metaDb, graphDb, query, opts) {
       session: n.session,
       seq: n.seq,
       tMs: Number(n.t_ms),
-      calls: Number(n.calls),
+      calls,
       damping: damping,
       baseScore: baseScore,
       ephemeralWeight: ew,
@@ -622,7 +624,8 @@ export function inspectGraphHealth(db) {
   }
 }
 
-export function recordCalls(db, echoSourceId, nodeIds) {
+export function recordCalls(db, echoSourceId, nodeIds, { verifiedHumanAction = false } = {}) {
+  if (verifiedHumanAction !== true) return 0;
   if (!Array.isArray(nodeIds) || nodeIds.length === 0) return 0;
   // ★ 2026-12-02 修复：表与列名统一为真实的 gn (sid, node_id)，不再引用不存在的旧表 echo_graph_nodes (echo_source_id)。
   const stmt = db.prepare('update gn set calls = calls + 1 where sid = ? and node_id = ?');
@@ -642,7 +645,11 @@ export function recordCalls(db, echoSourceId, nodeIds) {
  *   1. ackGraphCalls(graphDb, echoSourceId, ['w:1', 'w:2'])  // 或单个字符串 'w:1'
  *   2. ackGraphCalls(graphDb, [{ sid, nodeId }, ...])
  */
-export function ackGraphCalls(graphDb, echoSourceId, nodeIds) {
+export function ackGraphCalls(graphDb, echoSourceId, nodeIds, options = {}) {
+  const confirmation = Array.isArray(echoSourceId) ? nodeIds : options;
+  if (confirmation?.verifiedHumanAction !== true) {
+    return { ok: true, diagnosticOnly: true, updated: 0, requested: 0, items: [] };
+  }
   if (!graphDb || typeof graphDb.prepare !== 'function') {
     return { ok: false, code: 'GRAPH_UNAVAILABLE', updated: 0, requested: 0, items: [] };
   }

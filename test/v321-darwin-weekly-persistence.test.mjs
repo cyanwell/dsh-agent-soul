@@ -1,3 +1,5 @@
+import { fingerprintDarwinDataset, getDarwinApprovalBinding, darwinApprovalPayload } from '../src/db/echo-evolution.mjs';
+import { createHash } from 'node:crypto';
 // test/v321-darwin-weekly-persistence.test.mjs —— Darwin-ECHO 每周自动进化持久化与跨关机到期调度回归测试
 // 全程只在 os.tmpdir() 隔离目录运行，绝不触碰生产数据，绝不发起任何外部网络调用。
 
@@ -16,6 +18,29 @@ import {
   saveActiveGenome,
 } from '../src/db/echo-evolution.mjs';
 import { handleEchoQueryHttp } from '../src/web/echo-query-http.mjs';
+
+// The test harness provides evaluation provenance and a verifier across the release boundary.
+const TEST_PROVENANCE = {
+  ...fingerprintDarwinDataset({ corpus: { words: [{ text: 'Review staging turnover records.' }] },
+    queries: [{ query: 'Which staging task finished?' }] }),
+  embedderBackend: 'onnx',
+  embedderSha256: createHash('sha256').update('fixture-model-artifact').digest('hex'),
+};
+function signTestTicket(binding) {
+  const approver = 'release-test-operator';
+  const payload = darwinApprovalPayload(approver, binding);
+  return { schema: 'echo-darwin-release/1', approver, ...binding,
+    signature: createHash('sha256').update('isolated-verifier:' + payload).digest('hex') };
+}
+function verifyTestTicket(ticket, binding) {
+  return ticket.signature === signTestTicket(binding).signature;
+}
+function approvalFor(genome) {
+  return { promoteApproved: true, evaluationProvenance: TEST_PROVENANCE, verifyApprovalTicket: verifyTestTicket,
+    approvalTicket: signTestTicket(getDarwinApprovalBinding(genome, TEST_PROVENANCE)) };
+}
+
+
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -301,6 +326,7 @@ test('4. 边界保护：首次开启不瞬间阻塞、对齐离线基因组时�
 
   // 4a. 已有离线基因组文件但无策略文件时，启动自动对齐 lastEvolutionAt
   saveActiveGenome(tmpDir, {
+    ...approvalFor(DEFAULT_ECHO_GENOME),
     generation: 1,
     promotedAt: nineDaysAgoIso,
     genome: DEFAULT_ECHO_GENOME,

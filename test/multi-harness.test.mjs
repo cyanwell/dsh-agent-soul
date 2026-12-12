@@ -333,7 +333,7 @@ test('echo-graph: inspectGraphHealth verifies gn table & non-empty nodes, and re
     // 插入节点后：ready=true，且 recordCalls 真实递增 gn.calls
     db.prepare("INSERT INTO gn (sid, node_id, kind, session, seq, t_ms, calls) VALUES ('src-1', 'w:1', 'word', 's1', 1, 1000, 0)").run();
     assert.deepEqual(inspectGraphHealth(db), { schemaReady: true, hasNodes: true, ready: true, nodes: 1 });
-    assert.equal(recordCalls(db, 'src-1', ['w:1']), 1);
+    assert.equal(recordCalls(db, 'src-1', ['w:1'], { verifiedHumanAction: true }), 1);
     const row = db.prepare("SELECT calls FROM gn WHERE sid = 'src-1' AND node_id = 'w:1'").get();
     assert.equal(Number(row.calls), 1);
   } finally {

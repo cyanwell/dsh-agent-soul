@@ -639,7 +639,7 @@ test('4. 隐式采纳正反馈（gn.calls + 1 & 边权强化）与连续 3 轮�
         if (rowE) edgeWeightBefore = Number(rowE.weight);
       }
 
-      const adoptRes = dispatcher.evaluateImplicitAdoption({
+      const adoptRes = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true,
         sessionId: 'sess-adopt',
         assistantText: `结合历史门牌 ${ac.primaryPtr} 的实测结论，建议直接复用实例化顶点缓冲方案。`,
         graphDb: graph.db,
@@ -680,17 +680,17 @@ test('4. 隐式采纳正反馈（gn.calls + 1 & 边权强化）与连续 3 轮�
       assert.equal(igLoad.chainAction, 'loaded');
       const igChain = igLoad.activeChain;
 
-      const ig1 = dispatcher.evaluateImplicitAdoption({ sessionId: 'sess-ignore', assistantText: '今天天气不错，午饭可以吃面。', graphDb: graph.db });
+      const ig1 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true, sessionId: 'sess-ignore', assistantText: '今天天气不错，午饭可以吃面。', graphDb: graph.db });
       assert.equal(ig1.outcome, 'ignored');
       assert.equal(ig1.damped, false);
       assert.equal(ig1.ignoredStreak, 1);
 
-      const ig2 = dispatcher.evaluateImplicitAdoption({ sessionId: 'sess-ignore', assistantText: '顺便整理一下桌面壁纸。', graphDb: graph.db });
+      const ig2 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true, sessionId: 'sess-ignore', assistantText: '顺便整理一下桌面壁纸。', graphDb: graph.db });
       assert.equal(ig2.outcome, 'ignored');
       assert.equal(ig2.damped, false);
       assert.equal(ig2.ignoredStreak, 2);
 
-      const ig3 = dispatcher.evaluateImplicitAdoption({ sessionId: 'sess-ignore', assistantText: '晚上准备散步半小时。', graphDb: graph.db });
+      const ig3 = dispatcher.evaluateImplicitAdoption({ verifiedHumanAction: true, sessionId: 'sess-ignore', assistantText: '晚上准备散步半小时。', graphDb: graph.db });
       assert.equal(ig3.outcome, 'damped');
       assert.equal(ig3.damped, true);
       assert.equal(ig3.ignoredStreak, 3);
@@ -706,7 +706,7 @@ test('4. 隐式采纳正反馈（gn.calls + 1 & 边权强化）与连续 3 轮�
       assert.equal(wordCountMeta, 7, '软阻尼永不删除 meta.sqlite 任何原文');
 
       // 新会话观测同一节点时，持久化软阻尼使该节点有效触发权重降低（不会轻易破阈值刷屏）
-      const probeTracker = createEchoGraphHmmTracker({ pushThreshold: 0.65, minTurnsForPush: 2 });
+      const probeTracker = createEchoGraphHmmTracker({ useLegacyImplicitFitness: true, pushThreshold: 0.65, minTurnsForPush: 2 });
       probeTracker.observeTurn({ sessionId: 'sess-after-damp', text: 'meta_write_lock 与 EchoGraphHmmTracker', metaDb: meta.db, graphDb: graph.db, nowMs: baseMs + 4000 });
       const probe2 = probeTracker.observeTurn({ sessionId: 'sess-after-damp', text: 'meta_write_lock 锁等待退避逻辑', metaDb: meta.db, graphDb: graph.db, nowMs: baseMs + 5000 });
       const dampedCand = probe2.topCandidates.find((c) => c.sid === igChain.primarySid && c.nodeId === igChain.primaryNodeId);
