@@ -21,6 +21,7 @@ import {
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { createMemoryFitnessStore, FITNESS_TIERS } from './echo-fitness.mjs';
 import { makePtr } from './ptr.mjs';
+import { emptyEchoRecall, isEchoReadLocked, withShortEchoReadTimeout } from './echo-query-worker.mjs';
 
 export const REFLEX_LEVELS = Object.freeze({
   L0: 'L0',
@@ -301,7 +302,7 @@ function hydrateMemoryFromDb(db, id, meta = {}) {
 /**
  * 为 L2 深潜结果批量水合完整原文（避免 280 字 snippet 截断），确保全忆库原话 100% 完整溯源。
  */
-function hydrateFullTextsForL2(db, items) {
+export function hydrateFullTextsForL2(db, items) {
   if (!db || !Array.isArray(items) || items.length === 0) return items;
   const hasWords = tableExists(db, 'echo_words');
   const hasLedger = tableExists(db, 'mo_ledger');
@@ -408,7 +409,7 @@ export function createReflexArcEngine(options = {}) {
   let savedExtraRules = Array.isArray(options.extraRules) ? options.extraRules.slice() : [];
 
   // ── L0 常驻内存倒排索引（查询期零 DB、零向量、零大模型） ──────────────────────
-  const l0Index = {
+  let l0Index = {
     /** @type {Map<string, object>} */
     entriesById: new Map(),
     /** @type {Map<string, Set<string>>} */
@@ -445,6 +446,19 @@ export function createReflexArcEngine(options = {}) {
     if (set.size === 0) map.delete(key);
   }
 
+  const countCategory = {
+    hard_constraint: 'hardConstraints',
+    exact_symbol: 'exactSymbols',
+    superseded_warning: 'supersededWarnings',
+    fitness_promoted: 'fitnessPromoted',
+  };
+
+  function updateL0Counts(entry, delta) {
+    l0Index.counts.total += delta;
+    const key = countCategory[entry.category];
+    if (Object.hasOwn(l0Index.counts, key)) l0Index.counts[key] += delta;
+  }
+
   function removeL0Entry(entryId) {
     const existing = l0Index.entriesById.get(entryId);
     if (!existing) return false;
@@ -455,7 +469,7 @@ export function createReflexArcEngine(options = {}) {
       l0Index.explicitPhrases = l0Index.explicitPhrases.filter((p) => p.id !== entryId);
     }
     l0Index.entriesById.delete(entryId);
-    recountL0();
+    updateL0Counts(existing, -1);
     return true;
   }
 
@@ -497,6 +511,7 @@ export function createReflexArcEngine(options = {}) {
     };
 
     l0Index.entriesById.set(entryId, entry);
+    updateL0Counts(entry, 1);
     for (const sym of entry.symbols) indexAddMapSet(l0Index.symbolIndex, sym, entryId);
     for (const trg of entry.triggers) {
       indexAddMapSet(l0Index.triggerIndex, trg, entryId);
@@ -505,31 +520,14 @@ export function createReflexArcEngine(options = {}) {
     for (const tok of entry.tokens) indexAddMapSet(l0Index.tokenIndex, tok, entryId);
   }
 
-  function recountL0() {
-    let hardConstraints = 0;
-    let exactSymbols = 0;
-    let supersededWarnings = 0;
-    let fitnessPromoted = 0;
-    for (const e of l0Index.entriesById.values()) {
-      if (e.category === 'hard_constraint') hardConstraints += 1;
-      else if (e.category === 'exact_symbol') exactSymbols += 1;
-      else if (e.category === 'superseded_warning') supersededWarnings += 1;
-      else if (e.category === 'fitness_promoted') fitnessPromoted += 1;
-    }
-    l0Index.counts = {
-      total: l0Index.entriesById.size,
-      hardConstraints,
-      exactSymbols,
-      supersededWarnings,
-      fitnessPromoted,
-    };
-  }
-
   function upsertFitnessPromotedEntry(rec) {
     // v3.2.0 L0 收窄：仅收录人工显式置顶的 pinnedHardRule（不再把自动反馈刷高的普通记忆塞入 L0）
     if (!rec || rec.tier !== FITNESS_TIERS.L0 || rec.superseded || !rec.pinnedHardRule) return;
     const entryId = 'fit:' + rec.id;
-    const hydrated = hydrateMemoryFromDb(activeDb, rec.id, rec.meta || {});
+    const meta = rec.meta || {};
+    const hydrated = activeDb && !meta.text
+      ? withShortEchoReadTimeout(activeDb, () => hydrateMemoryFromDb(activeDb, rec.id, meta))
+      : hydrateMemoryFromDb(null, rec.id, meta);
     const text = hydrated.text || (rec.meta && rec.meta.snippet) || '';
     const extraSymbols = Array.isArray(rec.meta && rec.meta.symbols) ? rec.meta.symbols : [];
     const extraTriggers = Array.isArray(rec.meta && rec.meta.triggers) ? rec.meta.triggers : [];
@@ -551,7 +549,6 @@ export function createReflexArcEngine(options = {}) {
       wins: rec.wins,
       pinnedHardRule: true,
     });
-    recountL0();
   }
 
   /**
@@ -572,18 +569,48 @@ export function createReflexArcEngine(options = {}) {
       savedExtraRules = extraRulesOverride.slice();
     }
 
-    l0Index.entriesById.clear();
-    l0Index.symbolIndex.clear();
-    l0Index.triggerIndex.clear();
-    l0Index.tokenIndex.clear();
-    l0Index.explicitPhrases = [];
+    let ledgerRows = [];
+    let supersededMap = new Map();
+    if (activeDb && !refreshOpts.ledgerIndex) {
+      try {
+        withShortEchoReadTimeout(activeDb, () => {
+          // Probe explicitly, since tableExists intentionally absorbs SQLite errors.
+          activeDb.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+          if (!tableExists(activeDb, 'mo_ledger')) return;
+          supersededMap = getSupersededMap(activeDb);
+          const promises = activeDb.prepare("SELECT row_id, t, type, text FROM mo_ledger WHERE type='promise' ORDER BY row_id").all();
+          const selected = new Map(promises.map((row) => [Number(row.row_id), row]));
+          const byId = activeDb.prepare('SELECT row_id, t, type, text FROM mo_ledger WHERE row_id=?');
+          for (const oldId of supersededMap.keys()) {
+            for (const id of [oldId, resolveSupersedeTarget(supersededMap, oldId)]) {
+              if (id == null || selected.has(id)) continue;
+              const row = byId.get(id);
+              if (row) selected.set(id, row);
+            }
+          }
+          ledgerRows = [...selected.values()].sort((a, b) => a.row_id - b.row_id);
+        });
+      } catch (err) {
+        if (!retainDb) activeDb = prevDb;
+        if (!isEchoReadLocked(err)) throw err;
+        emptyEchoRecall('ECHO_QUERY_BUSY');
+        return { ok: false, ms: roundMs(performance.now() - t0), counts: { ...l0Index.counts } };
+      }
+    }
+
+    if (refreshOpts.ledgerIndex) l0Index = refreshOpts.ledgerIndex;
+    else {
+      l0Index.entriesById.clear();
+      l0Index.symbolIndex.clear();
+      l0Index.triggerIndex.clear();
+      l0Index.tokenIndex.clear();
+      l0Index.explicitPhrases = [];
+      l0Index.counts = { total: 0, hardConstraints: 0, exactSymbols: 0, supersededWarnings: 0, fitnessPromoted: 0 };
+    }
 
     // 1 & 2. 从 SQLite《墨》装载硬约束 + 精确符号 + 废止旧事实告警热缓存
-    if (activeDb && tableExists(activeDb, 'mo_ledger')) {
-      const supersededMap = getSupersededMap(activeDb);
-      const rows = activeDb
-        .prepare('SELECT row_id, t, type, text, by, ref, feel FROM mo_ledger ORDER BY row_id ASC')
-        .all();
+    if (ledgerRows.length) {
+      const rows = ledgerRows;
       const rowById = new Map();
       for (const r of rows) rowById.set(Number(r.row_id), r);
 
@@ -676,7 +703,6 @@ export function createReflexArcEngine(options = {}) {
       }
     }
 
-    recountL0();
     l0Index.lastRefreshedAt = Date.now();
     if (!retainDb) {
       activeDb = prevDb;
@@ -709,7 +735,7 @@ export function createReflexArcEngine(options = {}) {
   }
 
   // 初始化时构建一次 L0 内存倒排索引
-  refreshL0Index(activeDb, savedExtraRules);
+  refreshL0Index(activeDb, savedExtraRules, { ledgerIndex: options.ledgerIndex });
 
   /**
    * L0 · 脊髓反射弧（目标 < 5ms，实测通常 < 0.5ms；纯内存倒排索引，零 DB、零向量、零 LLM）。
@@ -1016,6 +1042,7 @@ export function createReflexArcEngine(options = {}) {
       limit: fetchLimit,
       rerankerFn: undefined, // L1 绝不运行重型 Cross-Encoder，保持 10-35ms 预算
       returnAbstainedCandidates: false,
+      offload: true,
     };
 
     const hybrid = await echoHybridSearch(dbHandle, rawQuery, hybridOpts);
@@ -1256,7 +1283,10 @@ export function createReflexArcEngine(options = {}) {
       rerankTopN: Math.max(1, Math.trunc(Number(opts.rerankTopN || cfg.l2RerankTopN))),
       excludeSuperseded: false, // 深潜永远允许回看历史原话与废止链
       returnAbstainedCandidates: true,
+      offload: true,
+      workerHydrateLimit: limit,
     });
+    opts.signal?.throwIfAborted();
 
     // 深潜模式：优先使用正常召回结果；若显式要求 includeRawOnAbstain 且有原始候选也可回捞
     let baseItems = Array.isArray(hybrid.results) ? hybrid.results : [];
@@ -1267,7 +1297,10 @@ export function createReflexArcEngine(options = {}) {
     }
 
     // 批量水合全忆库完整原文（绝不因 280 字 snippet 截断丢细节）
-    const hydratedItems = hydrateFullTextsForL2(dbHandle, baseItems.slice(0, limit));
+    const selectedItems = baseItems.slice(0, limit);
+    const hydratedItems = hybrid.workerHydrated || selectedItems.length === 0
+      ? selectedItems
+      : withShortEchoReadTimeout(dbHandle, () => hydrateFullTextsForL2(dbHandle, selectedItems));
 
     let dormantRecoveredCount = 0;
     const enriched = hydratedItems.map((item) => {
@@ -1523,6 +1556,7 @@ export function createReflexArcEngine(options = {}) {
     deepRecallL2,
     evokeMemory,
     getL0Stats,
+    getL0IndexSnapshot: () => l0Index,
     dispose,
   };
 }

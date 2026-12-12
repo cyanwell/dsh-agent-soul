@@ -366,6 +366,8 @@ export function projectTurnFoldFrames(frames, opts = {}) {
   const isLifecycleActive = typeof opts.isLifecycleActive === 'function' ? opts.isLifecycleActive : null;
   const getActiveRawOutput = typeof opts.getActiveRawOutput === 'function' ? opts.getActiveRawOutput : null;
   const getActiveRawArgs = typeof opts.getActiveRawArgs === 'function' ? opts.getActiveRawArgs : null;
+  const readRawOutput = (frame) => frame.callId ? getActiveRawOutput?.(frame.callId, frame) : null;
+  const readRawArgs = (frame) => frame.callId ? getActiveRawArgs?.(frame.callId, frame) : null;
   const maxChars = Number.isFinite(Number(opts.stickyMaxToolChars))
     ? Math.max(1000, Math.floor(Number(opts.stickyMaxToolChars)))
     : DEFAULT_CONTEXT_MANAGER_OPTS.stickyMaxToolChars;
@@ -378,7 +380,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     if (!f) continue;
     if (f.type === FRAME.USER) lastUserIdx = i;
     if (f.type === FRAME.TOOL_CALL && f.callId && f.args && typeof f.args === 'object') {
-      callArgsByCallId.set(f.callId, f.args);
+      callArgsByCallId.set(toolCallStepKey(f.turnId, f.step, f.callId), f.args);
     }
   }
 
@@ -399,7 +401,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     if (typeof spec.supersedeKey === 'string') return spec.supersedeKey;
     if (typeof spec.supersedeKey === 'function') {
       try {
-        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        const pairedArgs = (f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
         return String(spec.supersedeKey(pairedArgs, f.content) || '');
       } catch {
         return '';
@@ -460,7 +462,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
       if (!f || f.type !== FRAME.TOOL_RESULT) continue;
       const isCur = Boolean(currentTurnId && f.turnId && f.turnId === currentTurnId);
       if (isCur) continue;
-      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const memRaw = readRawOutput(f);
       if (memRaw !== null && memRaw !== undefined) {
         pastTurnToolChars += String(memRaw).length;
       } else {
@@ -491,7 +493,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     for (const waveIdx of currentTurnWaves.keys()) {
       const wf = list[waveIdx];
       if (!wf) continue;
-      const memRaw = getActiveRawOutput && wf.callId ? getActiveRawOutput(wf.callId) : null;
+      const memRaw = readRawOutput(wf);
       const rawText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof wf.inlineContent === 'string' ? wf.inlineContent : String(wf.content ?? wf.pointerText ?? ''));
@@ -509,13 +511,13 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     if (f.type === FRAME.TOOL_CALL) {
       if (isCurrentTurn) {
-        const rawArgs = getActiveRawArgs && f.callId ? getActiveRawArgs(f.callId) : null;
+        const rawArgs = readRawArgs(f);
         return rawArgs !== null && rawArgs !== undefined
           ? { ...f, __projectedArgs: rawArgs }
           : { ...f, __projectedArgs: f.args };
       }
       if (turnFoldDeferred) {
-        const rawArgs = getActiveRawArgs && f.callId ? getActiveRawArgs(f.callId) : null;
+        const rawArgs = readRawArgs(f);
         return rawArgs !== null && rawArgs !== undefined
           ? { ...f, __projectedArgs: rawArgs }
           : { ...f, __projectedArgs: f.args };
@@ -564,14 +566,14 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     //    - 最近 stepMaskKeepSteps 步（默认 3 步）及报错/写操作/活跃锁：保留完整原文（超 32KB 做确定性封顶）；
     //    - 超过 3 步的旧只读大观察：触发换气 v3.1 Stage 1 分批步级无损指针遮蔽（零 LLM 成本、不破前缀纪元、随时可按门牌回页）
     if (isCurrentTurn && f.foldPolicy !== 'immediate') {
-      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const memRaw = readRawOutput(f);
       const rawText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' ? f.inlineContent : String(f.content ?? f.pointerText ?? ''));
 
       const waveInfo = currentTurnWaves.get(idx);
       if (waveInfo && stepMaskPressureActive) {
-        const pairedArgs = (f.callId && callArgsByCallId.get(f.callId)) || {};
+        const pairedArgs = (f.callId && callArgsByCallId.get(toolCallStepKey(f.turnId, f.step, f.callId))) || {};
         const maskRes = tryStepMaskToolResult({
           frame: f,
           rawText,
@@ -642,7 +644,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
     // 1b. cache-aware-turn-fold 延迟折卷期（累计历史工具字符 < turnFoldPressureChars）：
     //     保持与当轮内完全一致的原文投影（超 32KB 同样走一次性确定性截断），确保跨回合前缀 100% 逐字节不变！
     if (turnFoldDeferred && f.foldPolicy !== 'immediate') {
-      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const memRaw = readRawOutput(f);
       const keptText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' && f.inlineContent
@@ -669,7 +671,7 @@ export function projectTurnFoldFrames(frames, opts = {}) {
 
     // 2. 活跃生命周期锁（scope 为 result 或 both）：保留展开态
     if (lcActive && (f.lifecycleScope === 'result' || f.lifecycleScope === 'both')) {
-      const memRaw = getActiveRawOutput && f.callId ? getActiveRawOutput(f.callId) : null;
+      const memRaw = readRawOutput(f);
       const keptText = memRaw !== null && memRaw !== undefined
         ? String(memRaw)
         : (typeof f.inlineContent === 'string' && f.inlineContent
@@ -1866,6 +1868,105 @@ function prependToLastOrPushUser(msgs, text) {
   pushMergedUserMessage(msgs, txt);
 }
 
+// Keep turn and step ownership through both projection and repair without adding wire fields.
+const projectedToolTurns = new WeakMap();
+const projectedToolOwners = new WeakMap();
+
+function findLatestUnpairedOwner(candidates, turnId) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return undefined;
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const candidate = candidates[i];
+    if (!candidate.result && (turnId == null || candidate.turnId === turnId)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function pairToolMessages(messages, repair, frameOwners = null) {
+  const groups = new Map();
+  const owners = new Map();
+  const paired = new Set();
+  let missing = 0;
+  let orphaned = 0;
+  let invalidCalls = 0;
+  for (const msg of messages) {
+    if (msg?.role === 'user' || msg?.role === 'system') owners.clear();
+    if (msg?.role === 'assistant' && Array.isArray(msg.tool_calls)) {
+      const calls = new Map();
+      for (const call of msg.tool_calls) {
+        const id = call?.id;
+        if (typeof id !== 'string' || !id.trim() || !call.function?.name || calls.has(id)) {
+          invalidCalls += 1;
+          continue;
+        }
+        const pair = { call, result: null, ownerMsg: msg, turnId: projectedToolTurns.get(msg) };
+        calls.set(id, pair);
+        let candidates = owners.get(id);
+        if (!candidates) owners.set(id, candidates = []);
+        candidates.push(pair);
+      }
+      groups.set(msg, calls);
+    } else if (msg?.role === 'tool') {
+      const id = msg.tool_call_id;
+      const turnId = projectedToolTurns.get(msg);
+      const explicitOwner = frameOwners?.has(msg)
+        ? frameOwners.get(msg)
+        : (projectedToolOwners.has(msg) ? projectedToolOwners.get(msg) : undefined);
+      const pair = explicitOwner !== undefined
+        ? groups.get(explicitOwner)?.get(id)
+        : findLatestUnpairedOwner(owners.get(id), turnId);
+      if (pair && !pair.result) {
+        pair.result = msg;
+        projectedToolOwners.set(msg, pair.ownerMsg);
+        paired.add(msg);
+      } else {
+        orphaned += 1;
+      }
+    }
+  }
+  const out = [];
+  for (const msg of messages) {
+    if (msg?.role === 'tool' && (repair || paired.has(msg))) continue;
+    const calls = groups.get(msg);
+    if (repair && calls && calls.size !== msg.tool_calls.length) {
+      if (calls.size) msg.tool_calls = Array.from(calls.values(), ({ call }) => call);
+      else delete msg.tool_calls;
+    }
+    if (repair && calls?.size === 0 && !msg.content) continue;
+    out.push(msg);
+    if (calls) {
+      for (const [id, { result }] of calls) {
+        if (result) out.push(result);
+        else if (repair) {
+          out.push({ role: 'tool', tool_call_id: id, content: '[tool result unavailable]' });
+          missing += 1;
+        }
+      }
+    }
+  }
+  if (repair && (missing || orphaned || invalidCalls)) {
+    console.warn(`[tool-protocol] repaired history: missing=${missing}, orphaned=${orphaned}, invalid_calls=${invalidCalls}`);
+  }
+  return out;
+}
+
+/** Repair history after budget trimming, immediately before passing it to the LLM. */
+export function repairToolMessageProtocol(messages) {
+  const repaired = pairToolMessages(messages, true);
+  messages.length = 0;
+  for (const msg of repaired) messages.push(msg);
+  return messages;
+}
+
+function explicitToolStepKey(frame) {
+  return frame.step == null ? null : JSON.stringify([frame.turnId ?? null, frame.step]);
+}
+
+export function toolCallStepKey(turnId, step, callId) {
+  return JSON.stringify([turnId ?? null, step, callId]);
+}
+
 /** 将历史帧序列转为消息数组并定位锚点 user 索引（自动合并并发 TOOL_CALL，绝不产生连续两条 user，且 messages 中 0 条中间 system）。 */
 export function framesToDialogWithMeta(frames, {
   latestImages = null,
@@ -1873,6 +1974,7 @@ export function framesToDialogWithMeta(frames, {
   turnThinkingMap = null,
   stickyImagesUntilEpoch = DEFAULT_CONTEXT_MANAGER_OPTS.stickyImagesUntilEpoch,
   maxStickyImages = DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages,
+  repairToolProtocol = false,
 } = {}) {
   const list = Array.isArray(frames) ? frames : [];
   const msgs = [];
@@ -1881,6 +1983,22 @@ export function framesToDialogWithMeta(frames, {
   const hasLatestImages = Array.isArray(latestImages) && latestImages.length > 0;
   const keepStickyImages = stickyImagesUntilEpoch === true;
   const imgBudget = Math.max(1, Math.floor(Number(maxStickyImages) || DEFAULT_CONTEXT_MANAGER_OPTS.maxStickyImages));
+  const stepAssistants = new Map();
+  const callGroups = new Map();
+  const frameOwners = new WeakMap();
+  const legacyResults = new Map();
+  let legacyGroup = null;
+  let previousAssistant = null;
+  let turnBoundary = 0;
+  const legacyKey = (turn, frame) => JSON.stringify([turn, frame.turnId ?? null, frame.callId]);
+  for (const frame of list) {
+    if (frame?.type === FRAME.USER) turnBoundary += 1;
+    if (frame?.type === FRAME.TOOL_RESULT && frame.step == null) {
+      const key = legacyKey(turnBoundary, frame);
+      if (!legacyResults.has(key)) legacyResults.set(key, Number(frame.batchSize) || 0);
+    }
+  }
+  turnBoundary = 0;
 
   // ★ 换气 v3.1 历史图片粘滞保护（stickyImagesUntilEpoch）：
   //   - true：在未超图上限且未触发 Epoch 压缩前，保留前序轮次旧图，防止跨轮发新消息/新图时原地抹除旧图击穿 KV Cache；
@@ -1923,6 +2041,11 @@ export function framesToDialogWithMeta(frames, {
     if (!f) continue;
     switch (f.type) {
       case FRAME.USER: {
+        turnBoundary += 1;
+        legacyGroup = null;
+        previousAssistant = null;
+        stepAssistants.clear();
+        callGroups.clear();
         let keepImgs = null;
         if (keepImageIndices.has(idx) && Array.isArray(f.images) && f.images.length) {
           const restored = [];
@@ -1971,7 +2094,14 @@ export function framesToDialogWithMeta(frames, {
       }
       case FRAME.ASSISTANT: {
         const aMsg = { role: 'assistant', content: f.text || '' };
-        if (f.turnId) aMsg.__turnId = f.turnId;
+        const key = explicitToolStepKey(f);
+        const owner = key === null ? null : stepAssistants.get(key);
+        if (owner) {
+          owner.content = [owner.content, aMsg.content].filter(Boolean).join('\n\n');
+          break;
+        }
+        if (key !== null) stepAssistants.set(key, aMsg);
+        previousAssistant = { message: aMsg, turnId: f.turnId ?? null };
         msgs.push(aMsg);
         break;
       }
@@ -2045,31 +2175,60 @@ export function framesToDialogWithMeta(frames, {
           type: 'function',
           function: { name: f.name, arguments: JSON.stringify(canonArgs) },
         };
-        const prev = msgs.length ? msgs[msgs.length - 1] : null;
-        const sameTurn = !f.turnId || !prev || !prev.__turnId || prev.__turnId === f.turnId;
-        let assistantMsg;
-        // 同一步同时产出文本/思考和 toolCalls 时，合并至单条 assistant(tool_calls)，修复消息割裂（Design §6.4）
-        if (prev && prev.role === 'assistant' && sameTurn) {
-          if (Array.isArray(prev.tool_calls)) {
-            prev.tool_calls.push(tc);
-          } else {
-            prev.tool_calls = [tc];
-          }
-          assistantMsg = prev;
-        } else {
-          assistantMsg = { role: 'assistant', content: '', tool_calls: [tc] };
-          if (f.turnId) assistantMsg.__turnId = f.turnId;
-          msgs.push(assistantMsg);
+        const key = explicitToolStepKey(f);
+        const turnId = f.turnId ?? null;
+        const callKey = legacyKey(turnBoundary, f);
+        const batchSize = legacyResults.get(callKey) || 0;
+        const startsAfterText = previousAssistant?.turnId === turnId
+          && previousAssistant.message === msgs.at(-1) && !previousAssistant.message.tool_calls;
+        let assistantMsg = key === null ? null : stepAssistants.get(key);
+        // A declared batch is sealed by its calls, even if a result never arrived.
+        if (key === null && legacyGroup?.turnId === turnId && batchSize !== 1
+            && (legacyGroup.expected > 0
+              ? legacyGroup.count < legacyGroup.expected
+              : (legacyGroup.pending.size > 0
+                && (!startsAfterText || !legacyGroup.hasOpeningText
+                  || [...legacyGroup.pending].every((pending) => legacyResults.has(pending)))))) {
+          assistantMsg = legacyGroup.message;
+        }
+        if (!assistantMsg) {
+          // Older frames omit step. A text frame immediately before the first call
+          // can supply its content, while subsequent calls use the inferred batch.
+          assistantMsg = key === null && startsAfterText
+            ? previousAssistant.message : { role: 'assistant', content: '' };
+          if (assistantMsg !== msgs.at(-1)) msgs.push(assistantMsg);
+          if (key !== null) stepAssistants.set(key, assistantMsg);
+          else legacyGroup = { turnId, message: assistantMsg, hasOpeningText: startsAfterText, pending: new Set(), count: 0, expected: 0 };
+        }
+        projectedToolTurns.set(assistantMsg, turnId);
+        (assistantMsg.tool_calls ??= []).push(tc);
+        if (key === null) {
+          legacyGroup.pending.add(callKey);
+          legacyGroup.count += 1;
+          legacyGroup.expected = Math.max(legacyGroup.expected, batchSize);
+          callGroups.set(callKey, legacyGroup);
         }
         if (turnThinkingMap && typeof turnThinkingMap.get === 'function' && f.callId && !assistantMsg.__thinking) {
-          const think = turnThinkingMap.get(f.callId);
+          const think = (key !== null ? turnThinkingMap.get(toolCallStepKey(f.turnId, f.step, f.callId)) : null)
+            || turnThinkingMap.get(f.callId);
           if (think) assistantMsg.__thinking = think;
         }
         break;
       }
-      case FRAME.TOOL_RESULT:
-        msgs.push({ role: 'tool', tool_call_id: f.callId, content: frameToolText(f) });
+      case FRAME.TOOL_RESULT: {
+        const key = explicitToolStepKey(f);
+        const callKey = legacyKey(turnBoundary, f);
+        callGroups.get(callKey)?.pending.delete(callKey);
+        const message = { role: 'tool', tool_call_id: f.callId, content: frameToolText(f) };
+        projectedToolTurns.set(message, f.turnId);
+        if (key !== null) {
+          const ownerAssistant = stepAssistants.get(key);
+          frameOwners.set(message, ownerAssistant);
+          if (ownerAssistant) projectedToolOwners.set(message, ownerAssistant);
+        }
+        msgs.push(message);
         break;
+      }
       default:
         break;
     }
@@ -2098,11 +2257,9 @@ export function framesToDialogWithMeta(frames, {
     }
   }
 
-  for (const m of msgs) {
-    if (m && Object.prototype.hasOwnProperty.call(m, '__turnId')) delete m.__turnId;
-  }
-
-  return { messages: msgs, anchorUserIndex };
+  const anchor = msgs[anchorUserIndex];
+  const messages = pairToolMessages(msgs, repairToolProtocol, frameOwners);
+  return { messages, anchorUserIndex: anchor ? messages.indexOf(anchor) : -1 };
 }
 
 /** 将历史帧序列转为消息数组（自动合并并发 TOOL_CALL，绝不产生连续两条 user）。 */
@@ -2592,6 +2749,7 @@ export function prepareHarnessContext({
       turnThinkingMap: turnThinkingMap && turnThinkingMap.size > 0 ? turnThinkingMap : null,
       stickyImagesUntilEpoch,
       maxStickyImages,
+      repairToolProtocol: true,
     });
     const assembled = assembleSixSlotMessages({
       persona,

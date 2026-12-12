@@ -20,6 +20,8 @@ import {
   canonicalizeTools,
   computePrefixFingerprint,
   analyzePrefixCacheStability,
+  repairToolMessageProtocol,
+  toolCallStepKey,
 } from './context-manager.mjs';
 import { normalizeReasoningEffort } from '../llm/providers.mjs';
 import {
@@ -396,6 +398,7 @@ export class AgentLoop {
         outputRef: String(record.outputRef || buildToolOutputRef(sid, cid)),
         ...(record.toolPtr ? { toolPtr: String(record.toolPtr) } : {}),
         parallel: Boolean(record.parallel),
+        ...(record.turnId ? { turnId: record.turnId } : {}),
         step: Number.isFinite(Number(record.step)) ? Number(record.step) : null,
         createdAt: record.createdAt || new Date().toISOString(),
       };
@@ -1132,6 +1135,7 @@ export class AgentLoop {
         outputRef,
         toolPtr,
         parallel,
+        turnId: currentTurnId,
         step: steps,
       });
 
@@ -1139,6 +1143,7 @@ export class AgentLoop {
         callId: call.id,
         name: call.name,
         turnId: currentTurnId,
+        step: steps,
         ...(toolPtr ? { toolPtr } : {}),
         args: argFold.didFold ? argFold.foldedArgs : call.args,
         ...(argFold.didFold ? { foldedArgs: argFold.foldedArgs, argsFolded: true, argSavedChars: argFold.savedChars } : {}),
@@ -1154,6 +1159,7 @@ export class AgentLoop {
         callId: call.id,
         name: call.name,
         turnId: currentTurnId,
+        step: steps,
         ok,
         ...(toolPtr ? { toolPtr } : {}),
         folded,
@@ -1309,7 +1315,7 @@ export class AgentLoop {
       // ★ 包尾随单次调用的 callOpts 走（messages 永远只是正文）：LlmClient 在报文组装时把它接在最后，
       //   chatRetry 的每次重试、400 降级重发都用同一份正文 + 同一份包尾，包尾始终在最后。
       const callOpts = runtimeTail ? { ...(llmCallOpts || {}), runtimeTail } : llmCallOpts;
-      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(messages, specs, onDelta, 3, callOpts));
+      const llmPromise = Promise.resolve().then(() => this.llm.chatRetry(repairToolMessageProtocol(messages), specs, onDelta, 3, callOpts));
       if (!signal) return llmPromise;
       if (signal.aborted) {
         llmPromise.catch(() => {});
@@ -1550,7 +1556,9 @@ export class AgentLoop {
               limit: 4,
               activePtrs,
               pagedOutPtrs,
+              signal,
             })).catch(() => null);
+            if (signal?.aborted) return finishAborted('during-recall');
             if (kRes && kRes.ok) {
               turnEchoTraceId = kRes.traceId || null;
               turnEchoTrace = kRes.trace || null;
@@ -1851,6 +1859,12 @@ export class AgentLoop {
         ...(turnOpts?.checkpointOpts && typeof turnOpts.checkpointOpts === 'object' ? turnOpts.checkpointOpts : {}),
       };
 
+      const rawOutputForFrame = (callId, frame) => {
+        const record = this.getToolOutput(sessionId, callId);
+        if (!record || (record.turnId && record.turnId !== frame.turnId)
+          || (frame.step != null && record.step !== frame.step)) return null;
+        return record;
+      };
       const buildPrepared = (allowSyncAutoCompact = false) => prepareHarnessContext({
         store: this.store,
         sessionId,
@@ -1871,14 +1885,8 @@ export class AgentLoop {
         stickyImagesUntilEpoch: stickyImagesUntilEpochCfg,
         currentTurnId,
         isLifecycleActive: resolveLifecycleActive,
-        getActiveRawOutput: (callId) => {
-          const rec = this.getToolOutput(sessionId, callId);
-          return rec ? rec.content : null;
-        },
-        getActiveRawArgs: (callId) => {
-          const rec = this.getToolOutput(sessionId, callId);
-          return rec ? rec.args : null;
-        },
+        getActiveRawOutput: (id, frame) => rawOutputForFrame(id, frame)?.content ?? null,
+        getActiveRawArgs: (id, frame) => rawOutputForFrame(id, frame)?.args ?? null,
         turnThinkingMap,
         maxFrames: Math.max(maxFramesCfg, 160),
         maxTokens: stepBudgetTokens,
@@ -2186,6 +2194,8 @@ export class AgentLoop {
             try {
               this.store.append(sessionId, FRAME.ASSISTANT, {
                 text: obs.text || '',
+                turnId: currentTurnId,
+                step: steps,
                 ...(obs.reasoning ? { reasoning: obs.reasoning } : {}),
               });
             } catch { /* ignore */ }
@@ -2198,6 +2208,8 @@ export class AgentLoop {
           if (obs.text || obs.reasoning) {
             this.store.append(sessionId, FRAME.ASSISTANT, {
               text: obs.text || '',
+              turnId: currentTurnId,
+              step: steps,
               ...(obs.reasoning ? { reasoning: obs.reasoning } : {}),
             });
           }
@@ -2394,6 +2406,8 @@ export class AgentLoop {
         if (result && (result.text || result.reasoning)) {
           this.store.append(sessionId, FRAME.ASSISTANT, {
             text: result.text || '',
+            turnId: currentTurnId,
+            step: steps,
             ...(result.reasoning ? { reasoning: result.reasoning } : {}),
           });
         }
@@ -2409,6 +2423,7 @@ export class AgentLoop {
         this.store.append(sessionId, FRAME.ASSISTANT, {
           text: result.text,
           turnId: currentTurnId,
+          step: steps,
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
         });
         if (result.text) { lastText = result.text; emit({ kind: 'text', text: result.text }); }
@@ -2571,7 +2586,7 @@ export class AgentLoop {
           return finishAborted('before-tools');
         }
 
-        // ★ 轮内内存态思考透传登记（Design §6.4）：按 callId 绑定本步思考载荷，仅存于本 turn() 内存
+        // ★ 轮内思考载荷按回合、步骤与调用 ID 绑定，仅存于本 turn() 内存。
         const stepThinking = (result && result.thinkingPayload)
           ? result.thinkingPayload
           : (result && result.reasoning && (effectiveProfile.protocol === 'openai' || !effectiveProfile.protocol)
@@ -2580,7 +2595,7 @@ export class AgentLoop {
         if (stepThinking) {
           thinkingProfileKey = currentProfileKey;
           for (const tc of toolCalls) {
-            if (tc && tc.id) turnThinkingMap.set(tc.id, stepThinking);
+            if (tc && tc.id) turnThinkingMap.set(toolCallStepKey(currentTurnId, steps, tc.id), stepThinking);
           }
         }
 

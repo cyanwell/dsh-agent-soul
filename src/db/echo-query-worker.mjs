@@ -2,8 +2,348 @@
 // 避免在十余 GB 生产 meta.sqlite 上，每次 /api/echo/search 都在 Node 主线程触发
 // echo_words_fts 全表 GROUP BY 扫描（耗时 14–107 秒），彻底消除主线程冻结。
 
-import { parentPort, workerData } from 'node:worker_threads';
+import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+import { statSync } from 'node:fs';
 import { openMetaStore, buildQueryPlan, containsNeedle, makePtr } from './index.mjs';
+import { openDatabase } from './engine.mjs';
+import { resolveTernaryKernelEndpoint } from './echo-ternary-client.mjs';
+import { openVectorsStore, resolveVectorsDbForMetaDb } from './vectors-store.mjs';
+
+const ECHO_BUSY_TIMEOUT_MS = 20;
+const HYBRID_DEADLINE_MS = 15_000;
+let hybridWorker;
+let nextRequestId = 0;
+let nextObserverId = 0;
+const windowObservers = new WeakMap();
+const shortReadLeases = new WeakMap();
+
+export function isEchoReadLocked(err) {
+  return /^(?:STORE_BUSY|SQLITE_(?:BUSY|LOCKED)(?:_\w+)?)$/.test(err?.code || '') || (Number(err?.errcode) & 255) === 5
+    || (Number(err?.errcode) & 255) === 6 || /database (?:table )?is (?:locked|busy)/i.test(err?.message || '');
+}
+
+export function emptyEchoRecall(code) {
+  if (code !== 'ECHO_QUERY_ABORTED') console.warn('[echo-query] recall degraded: ' + code);
+  return { ok: true, abstained: true, abstainReason: code, verdict: 'abstain', confidence: 0, results: [], items: [] };
+}
+
+export function awaitEchoAbortable(value, signal) {
+  if (!signal) return value;
+  const work = Promise.resolve(value);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    const finish = (settle) => (result) => {
+      signal.removeEventListener('abort', abort);
+      settle(result);
+    };
+    work.then(finish(resolve), finish(reject));
+  });
+}
+
+export function withShortEchoReadTimeout(db, read) {
+  let lease = shortReadLeases.get(db);
+  if (!lease) {
+    const original = Number(db.prepare('PRAGMA busy_timeout').get().timeout);
+    if (original === 0) return read();
+    db.exec('PRAGMA busy_timeout = 0');
+    lease = { count: 0, original };
+    shortReadLeases.set(db, lease);
+  }
+  lease.count += 1;
+  const release = () => {
+    if (--lease.count !== 0) return;
+    shortReadLeases.delete(db);
+    if (db.isOpen !== false) db.exec('PRAGMA busy_timeout = ' + lease.original);
+  };
+  let result;
+  try { result = read(); }
+  catch (err) { release(); throw err; }
+  if (result && typeof result.then === 'function') return Promise.resolve(result).finally(release);
+  release();
+  return result;
+}
+
+function updateWorkerLifetime(state) {
+  if (state.stopped) return;
+  if (state.retiring && ![...state.pending.values()].some((pending) => !pending.cancelCode)) {
+    if (!state.terminating) {
+      state.terminating = true;
+      state.worker.terminate().catch(() => {});
+    }
+  } else if (state.pending.size === 0) {
+    state.worker.unref();
+  }
+}
+
+function settleHybrid(state, id, result, code) {
+  const pending = state.pending.get(id);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  pending.signal?.removeEventListener('abort', pending.abort);
+  state.pending.delete(id);
+  updateWorkerLifetime(state);
+  pending.resolve(code ? emptyEchoRecall(code) : result);
+}
+
+function getHybridWorker() {
+  if (hybridWorker) return hybridWorker;
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { hybrid: true }, execArgv: [], env: SHARE_ENV,
+  });
+  const state = { worker, pending: new Map(), cancelled: new Map(), stopped: false, retiring: false, terminating: false };
+  hybridWorker = state;
+  const stop = () => {
+    if (state.stopped) return;
+    state.stopped = true;
+    if (hybridWorker === state) hybridWorker = undefined;
+    for (const [id, pending] of state.pending) {
+      settleHybrid(state, id, null, pending.cancelCode || 'ECHO_QUERY_WORKER_UNAVAILABLE');
+    }
+    for (const timer of state.cancelled.values()) clearTimeout(timer);
+    state.cancelled.clear();
+  };
+  worker.on('error', stop);
+  worker.on('exit', stop);
+  worker.on('message', async (msg) => {
+    if (state.stopped) return;
+    const pending = state.pending.get(msg.id);
+    if (msg.callback) {
+      if (!pending || pending.cancelCode) return;
+      try {
+        const value = await pending.callbacks[msg.callback](...msg.args);
+        if (state.pending.has(msg.id) && !pending.cancelCode) worker.postMessage({ callbackId: msg.callbackId, value });
+      } catch (err) {
+        if (state.pending.has(msg.id) && !pending.cancelCode) {
+          worker.postMessage({ callbackId: msg.callbackId, error: {
+            message: String(err?.message || err),
+            code: typeof err?.code === 'string' ? err.code : undefined,
+            errcode: typeof err?.errcode === 'number' ? err.errcode : undefined,
+          } });
+        }
+      }
+    } else {
+      clearTimeout(state.cancelled.get(msg.id));
+      state.cancelled.delete(msg.id);
+      settleHybrid(state, msg.id, msg.result, pending?.cancelCode || msg.code);
+    }
+  });
+  return state;
+}
+
+// data_version values are local to a SQLite connection. Only compare samples
+// from the same caller connection, which remains open while the worker reads.
+function readWindowObserver(db, dbPath) {
+  if (db.isTransaction || db.isOpen === false) return null;
+  try {
+    const file = statSync(dbPath, { bigint: true });
+    const identity = `${file.dev}:${file.ino}:${file.birthtimeNs}`;
+    let observer = windowObservers.get(db);
+    if (!observer) {
+      observer = { id: ++nextObserverId, identity };
+      windowObservers.set(db, observer);
+    }
+    if (observer.identity !== identity) return null;
+    const versions = withShortEchoReadTimeout(db, () => [
+      db.prepare('PRAGMA data_version').get().data_version,
+      db.prepare('SELECT total_changes() AS n').get().n,
+    ]);
+    return [observer.id, identity, file.mtimeNs, file.ctimeNs, file.size, ...versions].join(':');
+  } catch {
+    return null;
+  }
+}
+
+/** Dispatch file-backed hybrid retrieval while keeping model callbacks with their owners. */
+export function queryHybridInWorker(db, query, options, defaultGenome) {
+  const dbPath = db.location?.();
+  if (!dbPath || db.isTransaction || options.vectorSearchFn) return null;
+  const { db: _db, store, dbOrStore, embedder, reranker, rerankerFn, vectorDb, signal, ...rest } = options;
+  const vectorHandle = vectorDb?.db ?? vectorDb;
+  const vectorDbPath = vectorHandle?.location?.();
+  if (vectorDb && (!vectorDbPath || vectorHandle.isTransaction)) return null;
+  const callbacks = {};
+  if (typeof embedder?.embedQueries === 'function') callbacks.embed = embedder.embedQueries.bind(embedder);
+  if (typeof rerankerFn === 'function') callbacks.rerank = rerankerFn;
+  const workerOptions = {
+    ...rest,
+    genome: rest.genome ?? defaultGenome,
+    ternaryEndpoint: resolveTernaryKernelEndpoint(rest.ternaryEndpoint || rest.kernelEndpoint || null),
+    ...(callbacks.embed ? { embedder: {
+      dimension: embedder.dimension || embedder.fingerprint?.dimension || embedder.modelSpec?.dimension,
+      modelId: embedder.fingerprint?.modelId || embedder.modelSpec?.modelId || embedder.modelId,
+    } } : {}),
+    ...(callbacks.rerank ? { rerank: true } : {}),
+  };
+  const observe = rest.enableVector !== false && (rest.queryVector || callbacks.embed);
+  const startedAt = Date.now();
+  const dispatch = (windowVersion, deadlineMs) => dispatchQuery(
+    { dbPath, vectorDbPath, query, options: workerOptions, windowVersion }, callbacks, signal, deadlineMs,
+  );
+  const version = observe ? readWindowObserver(db, dbPath) : null;
+  if (!version) return dispatch(null);
+  return dispatch(version).then((result) => {
+    if (!result || result.abstainReason?.startsWith('ECHO_QUERY_') || readWindowObserver(db, dbPath) === version) return result;
+    // A writer committed while this request was in flight. Re-run once using
+    // the worker's own SQLite validation, without borrowing the caller stamp.
+    return dispatch(null, Math.max(1, HYBRID_DEADLINE_MS - (Date.now() - startedAt)));
+  });
+}
+
+export function buildEchoL0InWorker(dbPath, signal) {
+  return dispatchQuery({ dbPath, buildL0: true }, {}, signal);
+}
+
+function dispatchQuery(request, callbacks, signal, deadlineMs = HYBRID_DEADLINE_MS) {
+  if (signal?.aborted) return Promise.resolve(emptyEchoRecall('ECHO_QUERY_ABORTED'));
+  return new Promise((resolve) => {
+    let state;
+    try { state = getHybridWorker(); }
+    catch { resolve(emptyEchoRecall('ECHO_QUERY_WORKER_UNAVAILABLE')); return; }
+    const { worker } = state;
+    const id = ++nextRequestId;
+    const cancelled = new Int32Array(new SharedArrayBuffer(4));
+    const cancel = (code) => {
+      const pending = state.pending.get(id);
+      if (!pending || pending.cancelCode) return;
+      pending.cancelCode = code;
+      Atomics.store(cancelled, 0, 1);
+      clearTimeout(pending.timer);
+      // Drain healthy siblings on this worker. Fresh requests go to a different
+      // worker once a cancellation fails to acknowledge within its grace period.
+      state.cancelled.set(id, setTimeout(() => {
+        state.cancelled.delete(id);
+        state.retiring = true;
+        if (hybridWorker === state) hybridWorker = undefined;
+        updateWorkerLifetime(state);
+      }, 1000).unref());
+      try { worker.postMessage({ cancel: id }); }
+      catch { settleHybrid(state, id, null, code); return; }
+      if (code === 'ECHO_QUERY_TIMEOUT') settleHybrid(state, id, null, code);
+      else pending.timer = setTimeout(() => settleHybrid(state, id, null, code), 75);
+    };
+    const abort = () => cancel('ECHO_QUERY_ABORTED');
+    const timer = setTimeout(() => cancel('ECHO_QUERY_TIMEOUT'), deadlineMs);
+    state.pending.set(id, { resolve, timer, callbacks, signal, abort });
+    signal?.addEventListener('abort', abort, { once: true });
+    worker.ref();
+    try { worker.postMessage({ id, cancelled, ...request }); }
+    catch { settleHybrid(state, id, null, 'ECHO_QUERY_WORKER_INPUT'); }
+  });
+}
+
+function serveHybridQueries() {
+  const callbacks = new Map();
+  const active = new Map();
+  let nextCallbackId = 0;
+  const rpc = (id, callback, args) => new Promise((resolve, reject) => {
+    const callbackId = ++nextCallbackId;
+    callbacks.set(callbackId, { id, resolve, reject });
+    parentPort.postMessage({ id, callbackId, callback, args });
+  });
+  parentPort.on('message', async (msg) => {
+    if (msg.cancel) {
+      const controller = active.get(msg.cancel);
+      if (!controller) return;
+      controller.abort();
+      for (const [key, pending] of callbacks) {
+        if (pending.id !== msg.cancel) continue;
+        callbacks.delete(key);
+        pending.reject(controller.signal.reason);
+      }
+      return;
+    }
+    if (msg.callbackId) {
+      const pending = callbacks.get(msg.callbackId);
+      if (!pending) return;
+      callbacks.delete(msg.callbackId);
+      if (msg.error !== undefined) pending.reject(Object.assign(new Error(msg.error.message), {
+        code: msg.error.code, errcode: msg.error.errcode,
+      }));
+      else pending.resolve(msg.value);
+      return;
+    }
+    const { id, dbPath, vectorDbPath, query, options, buildL0, cancelled, windowVersion } = msg;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const checkCancelled = () => {
+      if (Atomics.load(cancelled, 0)) controller.abort();
+      signal.throwIfAborted();
+    };
+    const modelCallback = (kind) => (...args) => {
+      checkCancelled();
+      return rpc(id, kind, args);
+    };
+    active.set(id, controller);
+    let db;
+    let vectorStore;
+    let response;
+    try {
+      checkCancelled();
+      db = openDatabase(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = ' + ECHO_BUSY_TIMEOUT_MS);
+      // Check for an exclusive lock before channel helpers can absorb SQLite errors.
+      db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+      if (buildL0) {
+        const { createReflexArcEngine } = await import('./echo-reflex.mjs');
+        checkCancelled();
+        db.exec('BEGIN DEFERRED');
+        try {
+          db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+          const engine = createReflexArcEngine({ db, autoSyncFitness: false });
+          checkCancelled();
+          const l0Index = engine.getL0IndexSnapshot();
+          response = l0Index.lastRefreshedAt
+            ? { id, result: { ok: true, l0Index } }
+            : { id, code: 'ECHO_QUERY_BUSY' };
+        } finally { db.exec('ROLLBACK'); }
+        return;
+      }
+      const { echoHybridSearch } = await import('./echo-hybrid-search.mjs');
+      if (windowVersion) {
+        const { setWindowObserverVersion } = await import('./echo-vector-cache.mjs');
+        setWindowObserverVersion(db, windowVersion);
+      }
+      checkCancelled();
+      const splitPath = vectorDbPath || (options.preferMetaOnly !== true ? resolveVectorsDbForMetaDb(db) : null);
+      if (splitPath) {
+        try { vectorStore = openVectorsStore(splitPath, { readOnly: true, timeoutMs: ECHO_BUSY_TIMEOUT_MS }); }
+        catch (err) { if (vectorDbPath || isEchoReadLocked(err)) throw err; }
+      }
+      const result = await echoHybridSearch(db, query, {
+        ...options,
+        signal,
+        checkCancelled,
+        ...(options.embedder ? { embedder: { ...options.embedder, embedQueries: modelCallback('embed') } } : {}),
+        ...(options.rerank ? { rerankerFn: modelCallback('rerank') } : {}),
+        preferMetaOnly: !vectorStore,
+        vectorDb: vectorStore?.db,
+      });
+      checkCancelled();
+      if (options.workerHydrateLimit) {
+        const { hydrateFullTextsForL2 } = await import('./echo-reflex.mjs');
+        checkCancelled();
+        const items = result.results.length || !options.includeRawOnAbstain ? result.results : result.rawCandidates;
+        if (items?.length) {
+          const head = hydrateFullTextsForL2(db, items.slice(0, options.workerHydrateLimit));
+          items.splice(0, head.length, ...head);
+        }
+        result.workerHydrated = true;
+      }
+      response = { id, result };
+    } catch (err) {
+      response = { id, code: signal.aborted ? 'ECHO_QUERY_ABORTED'
+        : isEchoReadLocked(err) ? 'ECHO_QUERY_BUSY' : 'ECHO_QUERY_WORKER_FAILED' };
+    } finally {
+      try { vectorStore?.close(); } catch {}
+      try { db?.close(); } catch {}
+      active.delete(id);
+      if (response) parentPort.postMessage(response);
+    }
+  });
+}
 
 const DEFAULT_SNIPPET_CHARS = 280;
 const ECHO_SEARCH_BATCH = 64;
@@ -375,4 +715,8 @@ function main() {
   }
 }
 
-main();
+const entryPath = (value) => process.platform === 'win32' ? value?.toLowerCase() : value;
+if (!isMainThread && parentPort && entryPath(process.argv[1]) === entryPath(fileURLToPath(import.meta.url))) {
+  if (workerData?.hybrid === true) serveHybridQueries();
+  else main();
+}

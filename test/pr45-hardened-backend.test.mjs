@@ -719,8 +719,8 @@ test('5. /api/turn 图片魔数校验 + 双分支透传 latestImages + context-m
     { type: FRAME.ASSISTANT, text: '收到新图' },
     { type: FRAME.USER, text: '第三轮纯文字追问' },
   ];
-  const dHist = framesToDialogWithMeta(framesNoSeq).messages;
-  assert.equal(typeof dHist[0].content, 'string', '老图帧的图片必须被丢弃');
+  const dHist = framesToDialogWithMeta(framesNoSeq, { stickyImagesUntilEpoch: false }).messages;
+  assert.equal(dHist[0].content, '第一轮老图', '关闭图片粘滞时旧帧仅保留原文字');
   assert.equal(Array.isArray(dHist[2].content), true, '最新带图帧（无 seq 时按数组下标）必须保留全部图片');
   const keptImgs = dHist[2].content.filter((b) => b.type === 'image');
   assert.equal(keptImgs.length, 2);
@@ -729,15 +729,24 @@ test('5. /api/turn 图片魔数校验 + 双分支透传 latestImages + context-m
 
   // 当本轮显式传 latestImages 时：丢弃历史帧旧图，只在最新用户消息挂载本轮 latestImages
   const dLatest = framesToDialogWithMeta(framesNoSeq, {
+    stickyImagesUntilEpoch: false,
     latestImages: [{ type: 'image', mediaType: 'image/webp', data: 'CURRENT_IMG' }],
   }).messages;
-  assert.equal(typeof dLatest[0].content, 'string');
-  assert.equal(typeof dLatest[2].content, 'string', '传入 latestImages 时历史帧旧图必须全部丢弃');
+  assert.equal(dLatest[0].content, '第一轮老图');
+  assert.equal(dLatest[2].content, '第二轮两张图', '关闭图片粘滞并传入 latestImages 时旧帧仅保留原文字');
   assert.equal(Array.isArray(dLatest[4].content), true);
   assert.deepEqual(
     dLatest[4].content.filter((b) => b.type === 'image').map((b) => b.data),
     ['CURRENT_IMG'],
   );
+  const sticky = framesToDialogWithMeta(framesNoSeq, {
+    latestImages: [{ type: 'image', mediaType: 'image/webp', data: 'CURRENT_IMG' }],
+  }).messages;
+  assert.deepEqual([sticky[0], sticky[2], sticky[4]].map((m) => m.content), [
+    [{ type: 'text', text: '第一轮老图' }, { type: 'image', mediaType: 'image/png', data: 'OLD_IMG_A' }],
+    [{ type: 'text', text: '第二轮两张图' }, { type: 'image', mediaType: 'image/png', data: 'NEW_IMG_1' }, { type: 'image', mediaType: 'image/jpeg', data: 'NEW_IMG_2' }],
+    [{ type: 'text', text: '第三轮纯文字追问' }, { type: 'image', mediaType: 'image/webp', data: 'CURRENT_IMG' }],
+  ]);
 
   // image_url 去重校验
   const framesImgUrl = [

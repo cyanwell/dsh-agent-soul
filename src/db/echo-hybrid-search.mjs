@@ -13,6 +13,8 @@ import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { searchWindowVectors, searchWindowVectorsAsync } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
+import { isMainThread } from 'node:worker_threads';
+import { awaitEchoAbortable, emptyEchoRecall, isEchoReadLocked, queryHybridInWorker, withShortEchoReadTimeout } from './echo-query-worker.mjs';
 import { classifyEchoText } from './echo-injection-guard.mjs';
 import {
   isToolFrame,
@@ -171,13 +173,14 @@ function unwrapDb(dbOrStore) {
   throw new TypeError('expected SQLite database handle or MetaStore instance');
 }
 
-function tableExists(db, tableName) {
+function tableExists(db, tableName, propagateLock = false) {
   try {
     const row = db
       .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?")
       .get(tableName);
     return Boolean(row && row.name === tableName);
-  } catch {
+  } catch (err) {
+    if (propagateLock && isEchoReadLocked(err)) throw err;
     return false;
   }
 }
@@ -960,7 +963,7 @@ function searchFtsChannel(db, query, intent, units, opts, viewerCtx, hygieneCtx)
 }
 
 function listWindowModelRows(targetDb) {
-  if (!targetDb || !tableExists(targetDb, 'echo_vector_models')) return [];
+  if (!targetDb || !tableExists(targetDb, 'echo_vector_models', true)) return [];
   try {
     return targetDb
       .prepare("SELECT model_key, model_id, dimension, created_at FROM echo_vector_models WHERE preprocess_spec LIKE '%sentence-window%' ORDER BY created_at DESC")
@@ -972,7 +975,8 @@ function listWindowModelRows(targetDb) {
         createdAt: String(r.created_at || ''),
       }))
       .filter((r) => Boolean(r.modelKey));
-  } catch {
+  } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
     return [];
   }
 }
@@ -980,19 +984,19 @@ function listWindowModelRows(targetDb) {
 function probeWindowVectorPresence(targetDb, sourceIds, modelKey) {
   const present = new Set();
   if (!targetDb || !modelKey || !Array.isArray(sourceIds) || sourceIds.length === 0) return present;
-  if (!tableExists(targetDb, 'echo_word_windows')) return present;
+  if (!tableExists(targetDb, 'echo_word_windows', true)) return present;
   try {
     const stmt = targetDb.prepare('SELECT 1 AS x FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ? LIMIT 1');
     for (const sid of sourceIds) {
       if (stmt.get(sid, modelKey)) present.add(sid);
     }
-  } catch { /* ignore */ }
+  } catch (err) { if (isEchoReadLocked(err)) throw err; }
   return present;
 }
 
 function countWindowVectorsForModel(targetDb, sourceIds, modelKey) {
   if (!targetDb || !modelKey || !Array.isArray(sourceIds) || sourceIds.length === 0) return 0;
-  if (!tableExists(targetDb, 'echo_word_windows')) return 0;
+  if (!tableExists(targetDb, 'echo_word_windows', true)) return 0;
   let total = 0;
   try {
     const stmt = targetDb.prepare('SELECT COUNT(*) AS n FROM echo_word_windows WHERE echo_source_id = ? AND model_key = ?');
@@ -1000,7 +1004,7 @@ function countWindowVectorsForModel(targetDb, sourceIds, modelKey) {
       const r = stmt.get(sid, modelKey);
       total += Number(r && r.n) || 0;
     }
-  } catch { /* ignore */ }
+  } catch (err) { if (isEchoReadLocked(err)) throw err; }
   return total;
 }
 
@@ -1036,7 +1040,7 @@ function resolveWindowSearchPlan(metaDb, candidateSourceIds, explicitModelKey, o
         try {
           ownedExtStore = openVectorsStore(vecPath, { readOnly: true });
           if (ownedExtStore && ownedExtStore.db) probeDbs.push(ownedExtStore.db);
-        } catch { /* ignore */ }
+        } catch (err) { if (isEchoReadLocked(err)) throw err; }
       }
     }
     probeDbs.push(metaDb);
@@ -1174,16 +1178,16 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   try {
     if (typeof opts.vectorSearchFn === 'function') {
       status.mode = 'injected';
-      const out = await opts.vectorSearchFn(query, {
+      const out = await awaitEchoAbortable(opts.vectorSearchFn(query, {
         db,
         limit: vecLimit,
         echoSourceId: resolvedSourceId,
         intent,
-      });
+      }), opts.signal);
       rawHits = Array.isArray(out) ? out : (out && Array.isArray(out.results) ? out.results : []);
       status.available = true;
     } else if (opts.queryVector || (opts.embedder && typeof opts.embedder.embedQueries === 'function')) {
-      if (!tableExists(db, 'echo_index_sources')) {
+      if (!tableExists(db, 'echo_index_sources', true)) {
         status.degraded = true;
         status.reason = 'vector_tables_missing';
         return { items: [], status };
@@ -1223,7 +1227,9 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       }
 
       if (!qVec && opts.embedder) {
-        const embedded = await opts.embedder.embedQueries([query]);
+        const embedded = await awaitEchoAbortable(opts.embedder.embedQueries([query]), opts.signal);
+        opts.signal?.throwIfAborted();
+        opts.checkCancelled?.();
         qVec = embedded && embedded[0] ? embedded[0].vector : null;
       }
       if (!qVec) {
@@ -1259,6 +1265,8 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       let lastError = null;
 
       for (const srcId of plan.activeSources) {
+        opts.checkCancelled?.();
+        opts.signal?.throwIfAborted();
         try {
           const res = await searchWindowVectorsAsync(db, qVec, {
             modelKey,
@@ -1266,7 +1274,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
             limit: vecFetchLimit,
             vectorDb: opts.vectorDb || null,
             preferMetaOnly: opts.preferMetaOnly === true,
-            kernelEndpoint: opts.kernelEndpoint || null,
+            kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
             disableTernary: opts.disableTernary === true,
           });
           coveredSources.push(srcId);
@@ -1278,6 +1286,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
             });
           }
         } catch (srcErr) {
+          if (isEchoReadLocked(srcErr)) throw srcErr;
           if (srcErr && srcErr.code === 'ECHO_WINDOW_SOURCE_EMPTY') {
             skippedEmptySources.push(srcId);
           } else {
@@ -1319,6 +1328,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       return { items: [], status };
     }
   } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
     status.available = false;
     status.degraded = true;
     status.reason = (err && err.code) || 'vector_search_failed';
@@ -1332,14 +1342,14 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
 
   // 按 wordOrd 批量水合原文、元数据与真实命名空间（BUG-08：绝不硬编码 'log'）
   const sourceNsById = new Map();
-  if (tableExists(db, 'echo_index_sources')) {
+  if (tableExists(db, 'echo_index_sources', true)) {
     try {
       for (const s of db.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
         sourceNsById.set(String(s.echo_source_id), String(s.namespace || 'log'));
       }
-    } catch { /* ignore */ }
+    } catch (err) { if (isEchoReadLocked(err)) throw err; }
   }
-  const hasWordsTable = tableExists(db, 'echo_words');
+  const hasWordsTable = tableExists(db, 'echo_words', true);
   const wordMetaByKey = new Map();
   if (hasWordsTable) {
     const audCols = optionalAudienceCols(db, 'echo_words', 'w');
@@ -1363,7 +1373,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         for (const r of rows) {
           wordMetaByKey.set(sid + '\u0000' + Number(r.word_ord), r);
         }
-      } catch { /* ignore */ }
+      } catch (err) { if (isEchoReadLocked(err)) throw err; }
     }
   }
 
@@ -1684,9 +1694,10 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
       const vecPath = resolveVectorsDbForMetaDb(db);
       if (vecPath) {
         try {
-          ownedExtStore = openVectorsStore(vecPath, { readOnly: true });
+          ownedExtStore = openVectorsStore(vecPath, { readOnly: true, timeoutMs: 0 });
           extVecDb = ownedExtStore.db;
-        } catch {
+        } catch (err) {
+          if (isEchoReadLocked(err)) throw err;
           extVecDb = null;
         }
       }
@@ -1745,7 +1756,7 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
           limit: scanLimit,
           vectorDb: opts.vectorDb || null,
           preferMetaOnly: opts.preferMetaOnly === true,
-          kernelEndpoint: opts.kernelEndpoint || null,
+          kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
           disableTernary: opts.disableTernary === true,
         });
         status.scanned += Number(res && res.scanned) || 0;
@@ -1756,7 +1767,8 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
             echoSourceId: hit.echoSourceId || srcId,
           });
         }
-      } catch {
+      } catch (err) {
+        if (isEchoReadLocked(err)) throw err;
         // 单源异常不阻断主流程
       }
     }
@@ -1811,7 +1823,9 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
         for (const s of db.prepare('SELECT echo_source_id, namespace FROM echo_index_sources').all()) {
           sourceNsById.set(String(s.echo_source_id), String(s.namespace || 'log'));
         }
-      } catch { /* ignore */ }
+      } catch (err) {
+        if (isEchoReadLocked(err)) throw err;
+      }
     }
     const wordMetaByKey = new Map();
     if (tableExists(db, 'echo_words')) {
@@ -1832,7 +1846,9 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
           for (const r of rows) {
             wordMetaByKey.set(`${sid}\u0000${Number(r.word_ord)}`, r);
           }
-        } catch { /* ignore */ }
+        } catch (err) {
+        if (isEchoReadLocked(err)) throw err;
+      }
       }
     }
 
@@ -1913,6 +1929,7 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
     status.ms = Date.now() - t0;
     return { items: out, status };
   } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
     status.degraded = true;
     status.reason = (err && err.code) || 'hopfield_search_failed';
     status.ms = Date.now() - t0;
@@ -3192,7 +3209,7 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
     : DEFAULT_SUPERSEDED_PENALTY;
 
   try {
-    const rawOut = await rerankerFn(query, head.map((c, idx) => ({
+    const rawOut = await awaitEchoAbortable(rerankerFn(query, head.map((c, idx) => ({
       index: idx,
       key: c.key,
       ptr: c.ptr,
@@ -3207,7 +3224,7 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
       rrfScore: c.rrfScore,
       score: c.score,
       superseded: c.superseded,
-    })));
+    }))), options.signal);
 
     if (!Array.isArray(rawOut) || rawOut.length === 0) {
       meta.degraded = true;
@@ -3297,13 +3314,59 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
  *   - returnAbstainedCandidates?: boolean（默认 false；true 时弃权仍在 rawCandidates 返回被抑制候选供调试）
  */
 export async function echoHybridSearch(dbOrStore, query, options = {}) {
-  const t0 = Date.now();
   const db = unwrapDb(dbOrStore);
+  options.signal?.throwIfAborted();
   const q = String(query == null ? '' : query).trim();
   if (!q) {
     throw Object.assign(new Error('query must be a non-empty string'), { code: 'INVALID_INPUT' });
   }
+  if (isMainThread && (options.offload === true || db.__readOnly === true)) {
+    const inWorker = queryHybridInWorker(db, q, options, defaultEchoGenome);
+    if (inWorker) return inWorker;
+    let vectorDb = options.vectorDb?.db ?? options.vectorDb;
+    if (db.location?.() || vectorDb?.location?.()) {
+      // Connection-local transactions and callback-injected searches need their original connection.
+      let ownedVectors;
+      try {
+        return await withShortEchoReadTimeout(db, () => {
+          db.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+          if (!vectorDb && options.preferMetaOnly !== true) {
+            const splitPath = resolveVectorsDbForMetaDb(db);
+            if (splitPath) {
+              try {
+                ownedVectors = openVectorsStore(splitPath, { readOnly: true, timeoutMs: 0 });
+                vectorDb = ownedVectors.db;
+              } catch (err) { if (isEchoReadLocked(err)) throw err; }
+            }
+          }
+          const opts = { ...options, vectorDb, preferMetaOnly: !vectorDb };
+          if (!vectorDb || vectorDb === db) return searchHybridOnConnection(db, q, opts);
+          return withShortEchoReadTimeout(vectorDb, () => {
+            vectorDb.prepare('SELECT name FROM sqlite_schema LIMIT 1').get();
+            return searchHybridOnConnection(db, q, opts);
+          });
+        });
+      } catch (err) {
+        if (isEchoReadLocked(err)) return emptyEchoRecall('ECHO_QUERY_BUSY');
+        throw err;
+      } finally {
+        ownedVectors?.close();
+      }
+    }
+  }
+  if (isMainThread) {
+    try {
+      return await searchHybridOnConnection(db, q, options);
+    } catch (err) {
+      if (isEchoReadLocked(err)) return emptyEchoRecall('ECHO_QUERY_BUSY');
+      throw err;
+    }
+  }
+  return searchHybridOnConnection(db, q, options);
+}
 
+async function searchHybridOnConnection(db, q, options) {
+  const t0 = Date.now();
   const limit = Math.max(1, Math.min(50, Number.isFinite(Number(options.limit)) ? Math.trunc(Number(options.limit)) : 10));
   const genome = (options.genome && typeof options.genome === 'object') ? options.genome : defaultEchoGenome;
   const effRrfK = Number.isFinite(Number(genome?.rrfK)) ? Math.round(Number(genome.rrfK)) : RRF_K;
@@ -3352,8 +3415,12 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
   // 2. 三路独立召回 + 独立第 5 路 Hopfield 灰度扩展 + Layer 0 工具强符号回溯 + 跨表级联废止传播 + 第 4 路实体桥接 2-Hop 展开
   const ftsRes = searchFtsChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
   const vecRes = await searchVectorChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx);
+  opts.checkCancelled?.();
+  opts.signal?.throwIfAborted();
   const ledgerRes = searchLedgerChannel(db, q, intent, units, opts, viewerCtx, hygieneCtx, conditionCtx);
   const hopfieldRes = await searchHopfieldTwoHopChannel(db, q, intent, units, vecRes, ftsRes, ledgerRes, opts, viewerCtx, hygieneCtx);
+  opts.checkCancelled?.();
+  opts.signal?.throwIfAborted();
 
   // Layer 0 强符号兜底回溯：当查询含强符号且对话主召回稀缺时，从 tool_symbol_index 回溯同会话后 12 帧对话
   let toolSymbolFollowups = 0;
@@ -3469,6 +3536,8 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
 
   // 4. 可选 P1 Cross-Encoder 精排插件槽（含 30ms 强符号高置信快轨）
   const rerankOut = await applyOptionalReranker(q, fusedCandidates, opts.rerankerFn, { ...opts, intent });
+  opts.checkCancelled?.();
+  opts.signal?.throwIfAborted();
   const rankedCandidates = rerankOut.candidates;
 
   // 5. CRAG 三态自纠偏门控

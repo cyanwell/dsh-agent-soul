@@ -231,9 +231,12 @@ export function openVectorsStore(filePath, options = {}) {
     fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
   }
   const db = openDatabase(filePath, { readOnly });
-  configureConnection(db, { readOnly, timeoutMs, memory: isMemory });
-  if (!readOnly) {
-    ensureVectorsSchema(db);
+  try {
+    configureConnection(db, { readOnly, timeoutMs, memory: isMemory });
+    if (!readOnly) ensureVectorsSchema(db);
+  } catch (err) {
+    try { db.close(); } catch {}
+    throw err;
   }
   let closed = false;
   return {

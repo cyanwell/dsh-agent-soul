@@ -736,7 +736,7 @@ test('4. turn-fold 上下文投影、Swarm 生命周期锁加锁/解锁、supers
       },
     };
 
-    const loop = new AgentLoop({ store, llm: mockLlm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] } } });
+    const loop = new AgentLoop({ store, llm: mockLlm, tools, config: { huanqi: { processGuard: false }, persona: { files: [] }, context: { prefixCacheMode: 'turn-fold' } } });
     loop.__swarmManager = mockSwarmManager;
     loop.__toolLogClient = toolLogClient;
 
@@ -1053,7 +1053,7 @@ test('6. 老会话帧运行期虚拟折叠（零改盘挂 v4log: 门牌）与 to
     const framesPath = path.join(dir, 'sessions', sid, 'frames.jsonl');
     const diskHashBefore = crypto.createHash('sha256').update(fs.readFileSync(framesPath)).digest('hex');
 
-    // 新回合续聊该老会话：默认 turn-fold 自动对过往老帧做内存虚拟折叠
+    // 新回合续聊该老会话：显式选择 turn-fold，逐回合验证老帧的内存虚拟折叠。
     const prep1 = prepareHarnessContext({
       store,
       sessionId: sid,
@@ -1061,6 +1061,7 @@ test('6. 老会话帧运行期虚拟折叠（零改盘挂 v4log: 门牌）与 to
       manual: 'M',
       input: '继续下一步核查',
       currentTurnId: 'turn_after_upgrade',
+      prefixCacheMode: 'turn-fold',
     });
     const prep2 = prepareHarnessContext({
       store,
@@ -1069,6 +1070,7 @@ test('6. 老会话帧运行期虚拟折叠（零改盘挂 v4log: 门牌）与 to
       manual: 'M',
       input: '继续下一步核查',
       currentTurnId: 'turn_after_upgrade',
+      prefixCacheMode: 'turn-fold',
     });
 
     assert.equal(prep1.foldedTools.virtualFoldedCount >= 2, true, '老帧应触发运行期虚拟折叠');
