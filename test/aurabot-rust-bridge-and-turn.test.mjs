@@ -606,6 +606,9 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
       isOwner: true,
       userMessage: '画一只小黑猫',
       imageGenEnabled: true,
+      img2imgEnabled: true,
+      hasCharacterRef: true,
+      turnRefImages: [{ index: 0, token: 'tr_12345678_abcd_0', label: 'ref.png' }],
     }, { llm: llmStub, loop: loopEnabled, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
 
     assert.equal(resOn.ok, true);
@@ -624,6 +627,42 @@ test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, 
     assert.equal(Array.isArray(resOn.generatedImages), true);
     assert.equal(resOn.generatedImages.length, 2);
     assert.ok(resOn.generatedImages[0].endsWith('draw-1.png'));
+
+    // C) 图生图参数透传：use_self_ref + turn_ref_indices -> useSelfRef + turnRefTokens（越界索引被静默忽略）
+    drawCalls.length = 0;
+    let img2imgRes = null;
+    let runtimeTailSeen = '';
+    const loopImg2Img = {
+      llm: llmStub,
+      async turn(_sid, _input, opts) {
+        runtimeTailSeen = typeof opts.runtimeContext === 'function' ? opts.runtimeContext() : '';
+        img2imgRes = await opts.tools.execute('qq_draw_image', {
+          prompt: '在海边夕阳下回眸微笑',
+          use_self_ref: true,
+          turn_ref_indices: [0, 99, -1],
+        });
+        return { text: '按三视图和参考图画好啦！', usage: { promptTokens: 15, completionTokens: 8, totalTokens: 23 } };
+      },
+    };
+    const resImg2Img = await executeInternalAurabotTurn({
+      chatKey: 'group:1001',
+      isGroup: true,
+      groupId: '1001',
+      userId: '888',
+      isOwner: true,
+      userMessage: '参考这张图画一下你自己',
+      imageGenEnabled: true,
+      img2imgEnabled: true,
+      hasCharacterRef: true,
+      turnRefImages: [{ index: 0, token: 'tr_99999999_beef_0', label: 'sunset.jpg' }],
+    }, { llm: llmStub, loop: loopImg2Img, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+    assert.equal(resImg2Img.ok, true);
+    assert.equal(img2imgRes.ok, true);
+    assert.equal(img2imgRes.usedSelfRef, true);
+    assert.equal(drawCalls.length, 1);
+    assert.equal(drawCalls[0].useSelfRef, true);
+    assert.deepEqual(drawCalls[0].turnRefTokens, ['tr_99999999_beef_0']);
+    assert.ok(runtimeTailSeen.includes('索引 0 (sunset.jpg)'));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

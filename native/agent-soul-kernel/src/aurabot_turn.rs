@@ -25,7 +25,11 @@ use agent_soul_aurabot::chat::outbound_guard::{
     OutboundAction, OutboundCause, OutboundTier,
 };
 use agent_soul_aurabot::chat::reply_parser::{parse_reply, ReplyAction, ReplyParseOptions};
-use agent_soul_aurabot::companion::{ImageGenRequest, MemoryFileStore, MoodStore, StickerLibrary};
+use agent_soul_aurabot::companion::{
+    default_character_ref_prompt, load_character_ref_images, load_turn_ref_image_by_token,
+    persist_turn_ref_images, ImageGenRequest, MemoryFileStore, MoodStore, ReferenceImageInput,
+    StickerLibrary, TurnRefImageInfo,
+};
 use agent_soul_aurabot::config::{redact_secrets, AurabotConfig};
 use agent_soul_aurabot::media::{
     fetch_image_bytes_guarded, path_to_file_url, read_local_image_strict,
@@ -1059,9 +1063,12 @@ fn build_core_turn_payload(
     model_override: Value,
     encoded_images: &[EncodedTurnImage],
     vision_mode: &str,
+    has_character_ref: bool,
+    turn_ref_images: &[TurnRefImageInfo],
 ) -> Value {
     let is_group = turn.chat.kind == ChatKind::Group;
     let group_id_str = turn.chat.group_id.clone().unwrap_or_default();
+    let draw_ready = is_image_gen_ready(cfg);
     json!({
         "chatKey": turn.chat.chat_id,
         "isGroup": is_group,
@@ -1077,7 +1084,10 @@ fn build_core_turn_payload(
         "modelOverride": model_override,
         "images": encoded_images,
         "visionMode": vision_mode,
-        "imageGenEnabled": is_image_gen_ready(cfg),
+        "imageGenEnabled": draw_ready,
+        "img2imgEnabled": draw_ready && cfg.image_gen.img2img,
+        "hasCharacterRef": has_character_ref,
+        "turnRefImages": turn_ref_images,
     })
 }
 
@@ -1144,6 +1154,15 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         collect_turn_images(runtime, &cfg, &turn.media_segments).await;
     let user_message = format_user_message_with_animation_hint(&turn.prompt_text, has_animated);
 
+    let img2img_ready = is_image_gen_ready(&cfg) && cfg.image_gen.img2img;
+    let has_character_ref = img2img_ready
+        && !load_character_ref_images(&cfg, &runtime.aurabot_dir).is_empty();
+    let turn_ref_images = if img2img_ready && !encoded_images.is_empty() {
+        persist_turn_ref_images(&runtime.aurabot_dir, &encoded_images, now_millis())
+    } else {
+        Vec::new()
+    };
+
     let payload = build_core_turn_payload(
         turn,
         &cfg,
@@ -1156,6 +1175,8 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         model_override,
         &encoded_images,
         vision_mode,
+        has_character_ref,
+        &turn_ref_images,
     );
 
     let core_url = runtime.core_url.read().clone();
@@ -1617,11 +1638,39 @@ pub async fn run_draw_command_job(
         return;
     }
 
+    // `/draw @self ...` 或 `/draw 自拍 ...` 自动挂载角色三视图参考锚点（走图生图一致性管线）
+    let trimmed_prompt = prompt.trim();
+    let (want_self_ref, effective_prompt_raw) = if let Some(rest) = trimmed_prompt
+        .strip_prefix("@self")
+        .or_else(|| trimmed_prompt.strip_prefix("self:"))
+    {
+        (true, rest.trim())
+    } else if trimmed_prompt.starts_with("自拍") || trimmed_prompt.starts_with("画自己") {
+        (true, trimmed_prompt)
+    } else {
+        (false, trimmed_prompt)
+    };
+    let mut reference_images: Vec<ReferenceImageInput> = Vec::new();
+    let mut final_prompt = effective_prompt_raw.to_string();
+    if want_self_ref && cfg.image_gen.img2img {
+        let char_refs = load_character_ref_images(&cfg, &runtime.aurabot_dir);
+        if !char_refs.is_empty() {
+            reference_images.extend(char_refs);
+            let lock_prefix = if cfg.image_gen.character_ref_prompt.trim().is_empty() {
+                default_character_ref_prompt()
+            } else {
+                cfg.image_gen.character_ref_prompt.trim()
+            };
+            final_prompt = format!("{lock_prefix}\n\nScene prompt: {effective_prompt_raw}");
+        }
+    }
+
     let req = ImageGenRequest {
-        prompt: prompt.clone(),
+        prompt: final_prompt,
         shape: None,
         size: None,
         as_gif,
+        reference_images,
     };
 
     match runtime
@@ -1706,6 +1755,10 @@ pub struct InternalDrawToolRequest {
     pub size: Option<String>,
     #[serde(default)]
     pub as_gif: bool,
+    #[serde(default)]
+    pub use_self_ref: bool,
+    #[serde(default)]
+    pub turn_ref_tokens: Vec<String>,
 }
 
 /// 执行 Core `qq_draw_image` 工具回调：复用同一套 `GroupDrawCooldownGuard` + `ImageGenClient` + `PaintingStore` 落盘，
@@ -1760,11 +1813,43 @@ pub async fn execute_internal_draw_tool(
         return Err("当前配置未开放非主人画动图哦".to_string());
     }
 
+    let mut reference_images: Vec<ReferenceImageInput> = Vec::new();
+    let mut used_self_ref = false;
+    let mut final_prompt = prompt.clone();
+
+    if cfg.image_gen.img2img {
+        if req.use_self_ref {
+            let char_refs = load_character_ref_images(&cfg, &runtime.aurabot_dir);
+            if !char_refs.is_empty() {
+                used_self_ref = true;
+                reference_images.extend(char_refs);
+                let lock_prefix = if cfg.image_gen.character_ref_prompt.trim().is_empty() {
+                    default_character_ref_prompt()
+                } else {
+                    cfg.image_gen.character_ref_prompt.trim()
+                };
+                final_prompt = format!("{lock_prefix}\n\nScene prompt: {prompt}");
+            }
+        }
+        for tok in req.turn_ref_tokens.iter().take(3) {
+            if reference_images.len() >= 4 {
+                break;
+            }
+            if let Some(turn_ref) = load_turn_ref_image_by_token(&runtime.aurabot_dir, tok) {
+                reference_images.push(turn_ref);
+            }
+        }
+    }
+
+    let ref_count = reference_images.len();
+    let mode_label = if ref_count > 0 { "img2img" } else { "txt2img" };
+
     let ig_req = ImageGenRequest {
-        prompt: prompt.clone(),
+        prompt: final_prompt,
         shape: req.shape.filter(|s| !s.trim().is_empty()),
         size: req.size.filter(|s| !s.trim().is_empty()),
         as_gif: req.as_gif,
+        reference_images,
     };
 
     match runtime
@@ -1788,8 +1873,11 @@ pub async fn execute_internal_draw_tool(
                 "media",
                 "DRAW_TOOL_OK",
                 &format!(
-                    "对话生图工具已出图 ({}, model={}, size={}, bytes={})",
+                    "对话生图工具已出图 ({}, mode={}, refs={}, selfRef={}, model={}, size={}, bytes={})",
                     chat.chat_id,
+                    mode_label,
+                    ref_count,
+                    used_self_ref,
                     out.model,
                     out.size,
                     out.bytes.len()
@@ -1799,6 +1887,9 @@ pub async fn execute_internal_draw_tool(
             Ok(json!({
                 "ok": true,
                 "path": saved_path.to_string_lossy().to_string(),
+                "mode": mode_label,
+                "refCount": ref_count,
+                "usedSelfRef": used_self_ref,
                 "model": out.model,
                 "size": out.size,
                 "ext": out.ext,
@@ -2106,6 +2197,8 @@ mod tests {
             Value::Null,
             &imgs,
             "auto",
+            false,
+            &[],
         );
         assert_eq!(payload["visionMode"], "auto");
         assert_eq!(payload["dynamicContext"], "动态心情与记忆");
@@ -2242,6 +2335,85 @@ mod tests {
         )
         .expect("CoreTurnResponse");
         assert_eq!(parsed.generated_images, vec!["C:\\tmp\\paintings\\a.png"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_img2img_character_refs_turn_refs_and_multipart_body() {
+        let base = std::env::temp_dir().join(format!("as-img2img-refs-{}", now_millis()));
+        let refs_dir = base.join("refs");
+        std::fs::create_dir_all(&refs_dir).unwrap();
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R',
+        ];
+        std::fs::write(refs_dir.join("yanqing-sheet.png"), &png_bytes).unwrap();
+        // 放一个非图片干扰文件与父级外的文件验证隔离
+        std::fs::write(refs_dir.join("notes.txt"), b"not an image").unwrap();
+        std::fs::write(base.join("outside.png"), &png_bytes).unwrap();
+
+        // 1) characterRefImages 为空时自动扫描 refs/ 仅加载合法图片
+        let cfg_auto = AurabotConfig::from_json_str(
+            &json!({ "imageGen": { "enabled": true, "img2img": true } }).to_string(),
+        )
+        .unwrap();
+        let auto_refs = load_character_ref_images(&cfg_auto, &base);
+        assert_eq!(auto_refs.len(), 1);
+        assert_eq!(auto_refs[0].filename, "yanqing-sheet.png");
+        assert_eq!(auto_refs[0].mime, "image/png");
+
+        // 2) 显式 characterRefImages 中的 `..` 路径穿越必须被拦掉
+        let cfg_trav = AurabotConfig::from_json_str(
+            &json!({
+                "imageGen": {
+                    "enabled": true,
+                    "img2img": true,
+                    "characterRefImages": ["../outside.png", "refs/yanqing-sheet.png"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let safe_refs = load_character_ref_images(&cfg_trav, &base);
+        assert_eq!(safe_refs.len(), 1);
+        assert_eq!(safe_refs[0].filename, "yanqing-sheet.png");
+
+        // 3) 本回合入站图落盘与 token 白名单读取
+        let enc = EncodedTurnImage::from_bytes(&png_bytes, Some("cat.png".to_string())).unwrap();
+        let infos = persist_turn_ref_images(&base, &[enc], now_millis());
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].index, 0);
+        let loaded = load_turn_ref_image_by_token(&base, &infos[0].token).expect("valid token");
+        assert_eq!(loaded.bytes, png_bytes);
+        assert!(load_turn_ref_image_by_token(&base, "../../outside").is_none());
+
+        // 4) 验证 multipart/form-data 单图(image)与多图(image[]) 编码结构
+        let mp_single = agent_soul_aurabot::companion::build_multipart_image_edit_body(
+            "TESTBND",
+            "gpt-image-2.6-sunburst",
+            "cafe scene",
+            "1024x1536",
+            false,
+            &safe_refs,
+        );
+        let mp_single_str = String::from_utf8_lossy(&mp_single);
+        assert!(mp_single_str.contains("name=\"model\"\r\n\r\ngpt-image-2.6-sunburst"));
+        assert!(mp_single_str.contains("name=\"image\"; filename=\"yanqing-sheet.png\""));
+        assert!(mp_single_str.contains("--TESTBND--\r\n"));
+
+        let multi = vec![safe_refs[0].clone(), loaded];
+        let mp_multi = agent_soul_aurabot::companion::build_multipart_image_edit_body(
+            "TESTBND",
+            "gpt-image-2.6-sunburst",
+            "dual ref",
+            "1024x1024",
+            true,
+            &multi,
+        );
+        let mp_multi_str = String::from_utf8_lossy(&mp_multi);
+        assert!(mp_multi_str.contains("name=\"output_format\"\r\n\r\ngif"));
+        assert!(mp_multi_str.contains("name=\"image[]\"; filename=\"yanqing-sheet.png\""));
 
         let _ = std::fs::remove_dir_all(&base);
     }

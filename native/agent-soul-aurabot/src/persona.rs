@@ -472,9 +472,15 @@ pub fn render_rules_text(
         } else {
             String::new()
         };
-        lines.push(format!(
-            "- 你会画画：{who}画{cd_note}，别人让你画图时用 qq_draw_image 工具画好直接发出去，别说自己不会画；如果要画你自己，先用 ECHO 记忆工具确认你自己的外貌特征再写英文/详细画面提示词。"
-        ));
+        if ig.img2img {
+            lines.push(format!(
+                "- 你会画画且支持图生图：{who}画{cd_note}，别人让你画图时用 qq_draw_image 工具画好直接发出去，别说自己不会画。如果要画你自己（自拍、换装、不同情景下的你），务必在 qq_draw_image 里传 use_self_ref: true，系统会自动挂载你的角色三视图参考锚点锁死你的外貌特征，你只需专注描述新情景、服装、姿态、光线与构图；如果对方发来图片让你改图、转风格或结合参考图画你，传 turn_ref_indices（如 [0]，可与 use_self_ref: true 叠加）；画与你无关的纯风景/动物/物品时 use_self_ref 保持 false。"
+            ));
+        } else {
+            lines.push(format!(
+                "- 你会画画：{who}画{cd_note}，别人让你画图时用 qq_draw_image 工具画好直接发出去，别说自己不会画；如果要画你自己，先用 ECHO 记忆工具确认你自己的外貌特征再写英文/详细画面提示词。"
+            ));
+        }
     }
 
     lines.push(

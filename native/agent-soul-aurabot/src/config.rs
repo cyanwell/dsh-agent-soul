@@ -396,6 +396,8 @@ pub struct ImageGenConfig {
     pub allow_gif: bool,
     pub file_first_over_1mb: bool,
     pub gallery_shown: usize,
+    pub character_ref_images: Vec<String>,
+    pub character_ref_prompt: String,
     pub custom: CustomImageGenConfig,
     pub codex: CodexImageGenConfig,
 }
@@ -418,6 +420,8 @@ impl Default for ImageGenConfig {
             allow_gif: false,
             file_first_over_1mb: true,
             gallery_shown: 20,
+            character_ref_images: Vec::new(),
+            character_ref_prompt: String::new(),
             custom: CustomImageGenConfig::default(),
             codex: CodexImageGenConfig::default(),
         }
@@ -1466,6 +1470,8 @@ impl AurabotConfig {
                 allow_gif: self.image_gen.allow_gif,
                 file_first_over_1mb: self.image_gen.file_first_over_1mb,
                 gallery_shown: self.image_gen.gallery_shown,
+                character_ref_images: self.image_gen.character_ref_images.clone(),
+                character_ref_prompt: self.image_gen.character_ref_prompt.clone(),
                 custom: self.image_gen.custom.clone(),
                 codex: self.image_gen.codex.clone(),
             },
@@ -1847,6 +1853,8 @@ pub struct PublicImageGenConfig {
     pub allow_gif: bool,
     pub file_first_over_1mb: bool,
     pub gallery_shown: usize,
+    pub character_ref_images: Vec<String>,
+    pub character_ref_prompt: String,
     pub custom: CustomImageGenConfig,
     pub codex: CodexImageGenConfig,
 }

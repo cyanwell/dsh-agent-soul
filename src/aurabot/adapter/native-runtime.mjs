@@ -1179,16 +1179,50 @@ export async function executeInternalAurabotTurn(payload = {}, {
         : null);
 
   const extraSocialTools = {};
+  const img2imgEnabled = Boolean(body.img2imgEnabled);
+  const hasCharacterRef = Boolean(body.hasCharacterRef);
+  const turnRefImages = Array.isArray(body.turnRefImages)
+    ? body.turnRefImages
+        .filter((x) => x && typeof x === 'object' && typeof x.token === 'string' && x.token.trim())
+        .map((x, idx) => ({
+          index: Number.isInteger(x.index) ? x.index : idx,
+          token: String(x.token).trim(),
+          label: typeof x.label === 'string' && x.label.trim() ? x.label.trim() : `图片#${idx}`,
+        }))
+    : [];
+
   if (Boolean(body.imageGenEnabled) && effectiveDraw) {
+    const drawDescParts = [
+      '按文字画面提示词生成一张图片（或动图）并自动排入本回合聊天发图队列。',
+    ];
+    if (img2imgEnabled && hasCharacterRef) {
+      drawDescParts.push('【角色一致性三视图锚点已就绪】当画你自己（自拍、换装、不同情景下的你）时，务必设 use_self_ref=true，系统会自动挂载你的三视图作为形象参考锁死脸型、发色、瞳色与发饰，你只需专注描述新情景、服装、姿态、光线与构图；画与你无关的纯风景/物品时 use_self_ref 保持 false。');
+    } else {
+      drawDescParts.push('画自己时请先用 ECHO 记忆工具确认外貌特征再写详细画面描述。');
+    }
+    if (img2imgEnabled) {
+      drawDescParts.push('支持图生图：当对方本回合发来了图片并要求改图、转风格或照图参考时，传入 turn_ref_indices（如 [0]），可与 use_self_ref=true 同时开启实现“以你的形象+参考对方图”双图融合。');
+    }
+    drawDescParts.push('调用成功后只需自然回复一句互动文字即可，无需在回复里贴文件路径或 Markdown 图片链接。');
+
     extraSocialTools.qq_draw_image = {
       name: 'qq_draw_image',
-      description: '按文字画面提示词生成一张图片（或动图）并自动排入本回合聊天发图队列。画自己时请先用 ECHO 记忆工具确认外貌特征再写详细画面描述；调用成功后只需自然回复一句互动文字即可，无需在回复里贴文件路径或 Markdown 图片链接。',
+      description: drawDescParts.join(' '),
       parameters: {
         type: 'object',
         properties: {
           prompt: {
             type: 'string',
             description: '详细的画面描述提示词（支持中英文；包含主体、服饰、姿态、光线、场景、画风细节）',
+          },
+          use_self_ref: {
+            type: 'boolean',
+            description: '是否挂载自身角色三视图作为形象参考锚点（类似 Visual LoRA）：画自己/自拍/不同情景或换装的你时务必设为 true；画无关风景或小动物时设为 false',
+          },
+          turn_ref_indices: {
+            type: 'array',
+            items: { type: 'integer', minimum: 0, maximum: 2 },
+            description: '可选图生图参考索引列表（0 起算，引用本回合对方发来的第几张图片用于改图、转风格或姿势/服装参考；可与 use_self_ref=true 叠加）',
           },
           shape: {
             type: 'string',
@@ -1215,6 +1249,24 @@ export async function executeInternalAurabotTurn(payload = {}, {
           return { ok: false, error: `本回合最多只能生成 ${MAX_DRAWS_PER_TURN} 张图片` };
         }
         drawCallCount += 1;
+
+        const useSelfRef = Boolean(img2imgEnabled && (args.use_self_ref ?? args.useSelfRef));
+        const rawIndices = Array.isArray(args.turn_ref_indices)
+          ? args.turn_ref_indices
+          : (Array.isArray(args.turnRefIndices) ? args.turnRefIndices : []);
+        const turnRefTokens = [];
+        if (img2imgEnabled && rawIndices.length > 0 && turnRefImages.length > 0) {
+          for (const rawIdx of rawIndices) {
+            const idxNum = Number(rawIdx);
+            if (!Number.isInteger(idxNum) || idxNum < 0) continue;
+            const hit = turnRefImages.find((item) => item.index === idxNum) || turnRefImages[idxNum];
+            if (hit && hit.token && !turnRefTokens.includes(hit.token)) {
+              turnRefTokens.push(hit.token);
+            }
+            if (turnRefTokens.length >= 3) break;
+          }
+        }
+
         try {
           const res = await effectiveDraw({
             chatKey,
@@ -1223,6 +1275,8 @@ export async function executeInternalAurabotTurn(payload = {}, {
             userId: body.userId ? String(body.userId) : null,
             isOwner: Boolean(body.isOwner),
             prompt,
+            useSelfRef,
+            ...(turnRefTokens.length > 0 ? { turnRefTokens } : {}),
             shape: typeof args.shape === 'string' && args.shape.trim() ? args.shape.trim() : undefined,
             size: typeof args.size === 'string' && args.size.trim() ? args.size.trim() : undefined,
             asGif: Boolean(args.as_gif ?? args.asGif),
@@ -1239,6 +1293,9 @@ export async function executeInternalAurabotTurn(payload = {}, {
           }
           return {
             ok: true,
+            mode: res.mode || (useSelfRef || turnRefTokens.length > 0 ? 'img2img' : 'txt2img'),
+            usedSelfRef: Boolean(res.usedSelfRef ?? useSelfRef),
+            refCount: Number(res.refCount || 0),
             model: res.model || '',
             size: res.size || '',
             bytes: Number(res.bytes || 0),
@@ -1299,6 +1356,10 @@ export async function executeInternalAurabotTurn(payload = {}, {
 
       const runtimeTailParts = [];
       if (dynamicContext) runtimeTailParts.push(dynamicContext);
+      if (img2imgEnabled && turnRefImages.length > 0) {
+        const refHints = turnRefImages.map((r) => `索引 ${r.index} (${r.label})`).join('、');
+        runtimeTailParts.push(`【本回合可图生图参考图片】${refHints}（调用 qq_draw_image 时可传 turn_ref_indices: [0] 改图或融合）`);
+      }
       if (historySummary) runtimeTailParts.push(historySummary);
       const baseRuntimeContext = runtimeTailParts.join('\n\n');
 

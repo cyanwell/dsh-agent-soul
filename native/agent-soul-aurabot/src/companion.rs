@@ -20,7 +20,8 @@ use serde_json::{json, Value};
 use crate::chat::hub::ChatTarget;
 use crate::config::{redact_secrets, AurabotConfig};
 use crate::media::{
-    detect_image_format, send_image_buffer, GroupDrawCooldownGuard, PaintingStore,
+    detect_image_format, detect_strict_image_format, send_image_buffer, EncodedTurnImage,
+    GroupDrawCooldownGuard, PaintingStore, MAX_SINGLE_IMAGE_BYTES,
 };
 use crate::onebot::{now_millis, OneBotSegment};
 
@@ -603,6 +604,13 @@ fn bigram_tokens(text: &str) -> Vec<String> {
 
 // ────────────────────────── 5. ImageGenClient ──────────────────────────
 
+#[derive(Debug, Clone)]
+pub struct ReferenceImageInput {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    pub mime: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageGenRequest {
@@ -613,6 +621,261 @@ pub struct ImageGenRequest {
     pub size: Option<String>,
     #[serde(default)]
     pub as_gif: bool,
+    #[serde(skip)]
+    pub reference_images: Vec<ReferenceImageInput>,
+}
+
+/// 挂载角色三视图参考时的默认身份锁提示词（允许按场景自由换装与构图，禁止输出三视图排版）。
+pub fn default_character_ref_prompt() -> &'static str {
+    "Using the exact same character identity from the reference sheet (identical face, eye color/iris details, hair color/gradient/style, iconic hair accessories, and proportions), depict her naturally inside the requested scene. Freely adapt her outfit, pose, expression, and lighting to match the scene prompt. Output ONE single cohesive natural illustration/scene with NO turnaround layout, NO split panels, and NO plain reference-sheet background."
+}
+
+/// 从 `aurabot_dir/refs/` 安全加载角色三视图/设定参考图（严格限制位于 `refs/` 目录内 + 魔数 + 8MB 上限，最多 3 张）。
+/// 若 `cfg.image_gen.character_ref_images` 为空，自动扫描 `aurabot_dir/refs/` 取前 2 张合法图片。
+pub fn load_character_ref_images(
+    cfg: &AurabotConfig,
+    aurabot_dir: &Path,
+) -> Vec<ReferenceImageInput> {
+    let refs_dir = aurabot_dir.join("refs");
+    let Ok(canon_refs_dir) = fs::canonicalize(&refs_dir) else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !cfg.image_gen.character_ref_images.is_empty() {
+        for raw in &cfg.image_gen.character_ref_images {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(trimmed);
+            let target = if p.is_absolute() {
+                p
+            } else {
+                let safe_rel = p
+                    .components()
+                    .all(|c| !matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+                if !safe_rel {
+                    continue;
+                }
+                if trimmed.starts_with("refs/") || trimmed.starts_with("refs\\") {
+                    aurabot_dir.join(&p)
+                } else {
+                    refs_dir.join(&p)
+                }
+            };
+            if let Ok(canon) = fs::canonicalize(&target) {
+                if canon.starts_with(&canon_refs_dir) && canon.is_file() {
+                    candidates.push(canon);
+                }
+            }
+            if candidates.len() >= 3 {
+                break;
+            }
+        }
+    } else if let Ok(rd) = fs::read_dir(&canon_refs_dir) {
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        candidates.extend(files.into_iter().take(2));
+    }
+
+    let mut out = Vec::new();
+    for path in candidates {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() as usize > MAX_SINGLE_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Some(fmt) = detect_strict_image_format(&bytes) else {
+            continue;
+        };
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("ref.{}", fmt.ext));
+        out.push(ReferenceImageInput {
+            bytes,
+            filename,
+            mime: fmt.mime.to_string(),
+        });
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRefImageInfo {
+    pub index: usize,
+    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// 将本回合入站图片（最多前 3 张）缓存到 `aurabot_dir/cache/turn-refs/<token>.<ext>`，
+/// 并自动清理超过 30 分钟的过期缓存；返回仅含安全 token 的元数据供 Core 传递给 `qq_draw_image`。
+pub fn persist_turn_ref_images(
+    aurabot_dir: &Path,
+    encoded_images: &[EncodedTurnImage],
+    now_ms: u64,
+) -> Vec<TurnRefImageInfo> {
+    if encoded_images.is_empty() {
+        return Vec::new();
+    }
+    let dir = aurabot_dir.join("cache").join("turn-refs");
+    if fs::create_dir_all(&dir).is_err() {
+        return Vec::new();
+    }
+
+    // 轻量清理 30 分钟前的旧缓存文件，防止磁盘膨胀
+    if let Ok(rd) = fs::read_dir(&dir) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(30 * 60));
+        if let Some(cut) = cutoff {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Ok(meta) = ent.metadata() {
+                        if let Ok(mtime) = meta.modified() {
+                            if mtime < cut {
+                                let _ = fs::remove_file(&p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let salt = uuid::Uuid::new_v4().simple().to_string();
+    let salt_short = &salt[..8];
+    for (idx, img) in encoded_images.iter().take(3).enumerate() {
+        let Ok(bytes) = B64.decode(img.data.trim()) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+            continue;
+        }
+        let Some(fmt) = detect_strict_image_format(&bytes) else {
+            continue;
+        };
+        let token = format!("tr_{now_ms}_{salt_short}_{idx}");
+        let file_path = dir.join(format!("{token}.{}", fmt.ext));
+        if fs::write(&file_path, &bytes).is_ok() {
+            out.push(TurnRefImageInfo {
+                index: idx,
+                token,
+                label: img.name.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// 严格按白名单 token 从 `aurabot_dir/cache/turn-refs/` 读取本回合入站参考图（零路径穿越）。
+pub fn load_turn_ref_image_by_token(
+    aurabot_dir: &Path,
+    token: &str,
+) -> Option<ReferenceImageInput> {
+    let tok = token.trim();
+    if tok.len() < 8
+        || tok.len() > 64
+        || !tok
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        return None;
+    }
+    let dir = aurabot_dir.join("cache").join("turn-refs");
+    let canon_dir = fs::canonicalize(&dir).ok()?;
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let cand = dir.join(format!("{tok}.{ext}"));
+        if !cand.is_file() {
+            continue;
+        }
+        let canon = fs::canonicalize(&cand).ok()?;
+        if !canon.starts_with(&canon_dir) {
+            continue;
+        }
+        let meta = fs::metadata(&canon).ok()?;
+        if meta.len() == 0 || meta.len() as usize > MAX_SINGLE_IMAGE_BYTES {
+            continue;
+        }
+        let bytes = fs::read(&canon).ok()?;
+        let fmt = detect_strict_image_format(&bytes)?;
+        return Some(ReferenceImageInput {
+            bytes,
+            filename: format!("{tok}.{}", fmt.ext),
+            mime: fmt.mime.to_string(),
+        });
+    }
+    None
+}
+
+/// 零外部依赖构造 RFC 2046 `multipart/form-data` 请求体，用于 OpenAI 兼容 `/v1/images/edits` 图生图接口。
+pub fn build_multipart_image_edit_body(
+    boundary: &str,
+    model: &str,
+    prompt: &str,
+    size: &str,
+    as_gif: bool,
+    refs: &[ReferenceImageInput],
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(
+        refs.iter().map(|r| r.bytes.len()).sum::<usize>() + prompt.len() + 1024,
+    );
+    let push_text = |buf: &mut Vec<u8>, name: &str, val: &str| {
+        buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        buf.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        buf.extend_from_slice(val.as_bytes());
+        buf.extend_from_slice(b"\r\n");
+    };
+
+    push_text(&mut body, "model", model);
+    push_text(&mut body, "prompt", prompt);
+    push_text(&mut body, "size", size);
+    push_text(&mut body, "n", "1");
+    if as_gif {
+        push_text(&mut body, "output_format", "gif");
+    }
+
+    let field_name = if refs.len() <= 1 { "image" } else { "image[]" };
+    for (idx, img) in refs.iter().enumerate() {
+        let safe_name: String = img
+            .filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        let fname = if safe_name.is_empty() {
+            format!("ref_{idx}.png")
+        } else {
+            safe_name
+        };
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{fname}\"\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", img.mime).as_bytes());
+        body.extend_from_slice(&img.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,7 +1041,18 @@ impl ImageGenClient {
         if base.is_empty() {
             return Err("未配置 imageGen.baseUrl".to_string());
         }
-        let endpoint = if base.ends_with("/images/generations") {
+        let use_img2img = ig.img2img && !req.reference_images.is_empty();
+        let endpoint = if use_img2img {
+            if base.ends_with("/images/edits") {
+                base.to_string()
+            } else if base.ends_with("/images/generations") {
+                format!("{}/images/edits", base.trim_end_matches("/images/generations"))
+            } else if base.ends_with("/v1") {
+                format!("{base}/images/edits")
+            } else {
+                format!("{base}/v1/images/edits")
+            }
+        } else if base.ends_with("/images/generations") {
             base.to_string()
         } else if base.ends_with("/v1") {
             format!("{base}/images/generations")
@@ -808,18 +1082,36 @@ impl ImageGenClient {
                 )
             });
 
-        let mut payload = json!({
-            "model": model,
-            "prompt": full_prompt,
-            "size": size,
-            "n": 1,
-        });
-        if req.as_gif {
-            payload["output_format"] = json!("gif");
-        }
-
         let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
-        let mut builder = self.http.post(&endpoint).json(&payload);
+        let mut builder = if use_img2img {
+            let boundary = format!("----AgentSoulImgEditBoundary{}", now_millis());
+            let mp_body = build_multipart_image_edit_body(
+                &boundary,
+                &model,
+                &full_prompt,
+                &size,
+                req.as_gif,
+                &req.reference_images,
+            );
+            self.http
+                .post(&endpoint)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(mp_body)
+        } else {
+            let mut payload = json!({
+                "model": model,
+                "prompt": full_prompt,
+                "size": size,
+                "n": 1,
+            });
+            if req.as_gif {
+                payload["output_format"] = json!("gif");
+            }
+            self.http.post(&endpoint).json(&payload)
+        };
         if let Some(ref key) = api_key {
             builder = builder.header("Authorization", format!("Bearer {key}"));
         }
