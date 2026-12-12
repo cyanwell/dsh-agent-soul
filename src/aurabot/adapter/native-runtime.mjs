@@ -797,12 +797,19 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
 }
 
 /**
+ * 社交回合允许按配置注入的扩展安全工具白名单（与只读 ECHO 工具分轨，永不放行任何本机执行/文件系统/内核控制工具）。
+ */
+export const SOCIAL_SAFE_EXTRA_TOOLS = new Set([
+  'qq_draw_image',
+]);
+
+/**
  * 构造纯社交安全只读工具视图（纵深防御硬锁）：
  *   - 永远拒绝 LOCAL_EXEC_FORBIDDEN_TOOLS 中的全部本机执行/文件系统/内核控制工具；
- *   - 仅暴露 SOCIAL_SAFE_BASE_TOOLS 白名单内的只读 ECHO 记忆检索工具；
+ *   - 仅暴露 SOCIAL_SAFE_BASE_TOOLS 白名单内的只读 ECHO 记忆检索工具，以及显式注入且在 SOCIAL_SAFE_EXTRA_TOOLS 白名单内的受控社交工具（如 qq_draw_image）；
  *   - soul_echo_graph 强制 track=false（零图库写入），所有返回正文经 redactBody 出口脱敏。
  */
-export function createSocialSafeToolView(baseTools) {
+export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
   const sanitizeOutput = (res) => {
     if (typeof res === 'string') return redactBody(res);
     if (res && typeof res === 'object') {
@@ -814,7 +821,21 @@ export function createSocialSafeToolView(baseTools) {
     return res;
   };
 
-  const canExpose = (name) => {
+  const extraMap = new Map();
+  if (extraSocialTools && typeof extraSocialTools === 'object') {
+    const entries = extraSocialTools instanceof Map
+      ? extraSocialTools.entries()
+      : Object.entries(extraSocialTools);
+    for (const [rawName, def] of entries) {
+      const n = String(rawName || '').trim();
+      if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n) || !SOCIAL_SAFE_EXTRA_TOOLS.has(n)) continue;
+      if (def && typeof def.execute === 'function') {
+        extraMap.set(n, def);
+      }
+    }
+  }
+
+  const canExposeBase = (name) => {
     const n = String(name || '').trim();
     if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) return false;
     return SOCIAL_SAFE_BASE_TOOLS.has(n);
@@ -825,25 +846,32 @@ export function createSocialSafeToolView(baseTools) {
       const m = new Map();
       if (baseTools && baseTools.tools) {
         for (const [k, v] of baseTools.tools) {
-          if (canExpose(k)) m.set(k, v);
+          if (canExposeBase(k)) m.set(k, v);
         }
+      }
+      for (const [k, v] of extraMap) {
+        m.set(k, v);
       }
       return m;
     },
     specs() {
       const out = [];
+      const seen = new Set();
       if (baseTools && typeof baseTools.specs === 'function') {
         try {
           for (const sp of baseTools.specs()) {
             const name = sp && sp.function && sp.function.name;
-            if (name && canExpose(name)) out.push(sp);
+            if (name && canExposeBase(name) && !seen.has(name)) {
+              seen.add(name);
+              out.push(sp);
+            }
           }
-          return out;
         } catch { /* fall through */ }
       }
-      if (baseTools && baseTools.tools) {
+      if (seen.size === 0 && baseTools && baseTools.tools) {
         for (const [k, t] of baseTools.tools) {
-          if (!canExpose(k)) continue;
+          if (!canExposeBase(k) || seen.has(k)) continue;
+          seen.add(k);
           out.push({
             type: 'function',
             function: {
@@ -854,15 +882,39 @@ export function createSocialSafeToolView(baseTools) {
           });
         }
       }
+      for (const [k, t] of extraMap) {
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push({
+          type: 'function',
+          function: {
+            name: t.name || k,
+            description: t.description || '',
+            parameters: t.parameters || { type: 'object', properties: {} },
+          },
+        });
+      }
       return out;
     },
     execute(name, args, ctx) {
       const n = String(name || '').trim();
-      if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n) || !SOCIAL_SAFE_BASE_TOOLS.has(n)) {
+      if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) {
         return Promise.resolve({
           ok: false,
           code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
           error: `安全隔离：AuraBot 社交回合禁止调用本机工具 ${n || '(empty)'}`,
+        });
+      }
+      if (extraMap.has(n)) {
+        const def = extraMap.get(n);
+        const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+        return Promise.resolve(def.execute(safeArgs, ctx)).then(sanitizeOutput);
+      }
+      if (!SOCIAL_SAFE_BASE_TOOLS.has(n)) {
+        return Promise.resolve({
+          ok: false,
+          code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
+          error: `安全隔离：AuraBot 社交回合禁止调用本机工具 ${n}`,
         });
       }
       if (!baseTools || typeof baseTools.execute !== 'function') {
@@ -1045,6 +1097,8 @@ export async function executeInternalAurabotTurn(payload = {}, {
   store = null,
   tools = null,
   config = null,
+  kernel = null,
+  drawImage = null,
   log = () => {},
 } = {}) {
   const t0 = Date.now();
@@ -1101,12 +1155,107 @@ export async function executeInternalAurabotTurn(payload = {}, {
     }
   }
 
-  const socialTools = createSocialSafeToolView(tools);
   const chatKey = String(body.chatKey || (body.isGroup ? `group:${body.groupId || 'unknown'}` : `private:${body.userId || 'unknown'}`)).trim();
   const senderLabel = String(body.senderName || body.userId || '').trim();
   const formattedUserText = senderLabel && body.isGroup
     ? `[${senderLabel}] ${userMessage}`
     : userMessage;
+
+  // 若本回合开启了生图且 Rust Kernel 或注入的生图回调就绪，向社交安全工具视图挂载受控 qq_draw_image
+  const generatedImages = [];
+  const MAX_DRAWS_PER_TURN = 2;
+  let drawCallCount = 0;
+  const effectiveDraw = typeof drawImage === 'function'
+    ? drawImage
+    : (kernel && typeof kernel.aurabotDraw === 'function' && (typeof kernel.isReady !== 'function' || kernel.isReady())
+        ? async (drawReq) => {
+            const resp = await kernel.aurabotDraw(drawReq, 130000);
+            if (!resp || !resp.ok || !resp.body || !resp.body.ok) {
+              const errMsg = (resp && resp.body && resp.body.error) || (resp && resp.error) || '生图服务返回失败';
+              return { ok: false, error: formatSafeLlmError(errMsg, 200) };
+            }
+            return resp.body;
+          }
+        : null);
+
+  const extraSocialTools = {};
+  if (Boolean(body.imageGenEnabled) && effectiveDraw) {
+    extraSocialTools.qq_draw_image = {
+      name: 'qq_draw_image',
+      description: '按文字画面提示词生成一张图片（或动图）并自动排入本回合聊天发图队列。画自己时请先用 ECHO 记忆工具确认外貌特征再写详细画面描述；调用成功后只需自然回复一句互动文字即可，无需在回复里贴文件路径或 Markdown 图片链接。',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: {
+            type: 'string',
+            description: '详细的画面描述提示词（支持中英文；包含主体、服饰、姿态、光线、场景、画风细节）',
+          },
+          shape: {
+            type: 'string',
+            enum: ['her', 'square', 'portrait', 'landscape', 'wide'],
+            description: '可选构图比例：square(1:1)、portrait(3:4)、landscape(4:3)、wide(16:9)、her(默认)',
+          },
+          size: {
+            type: 'string',
+            description: '可选分辨率，如 1024x1024、2k；通常留空使用默认配置即可',
+          },
+          as_gif: {
+            type: 'boolean',
+            description: '是否生成动图 GIF（默认 false）',
+          },
+        },
+        required: ['prompt'],
+      },
+      async execute(args = {}) {
+        const prompt = String(args.prompt || '').trim();
+        if (!prompt) {
+          return { ok: false, error: 'prompt 不能为空，请描述要画的画面内容' };
+        }
+        if (drawCallCount >= MAX_DRAWS_PER_TURN) {
+          return { ok: false, error: `本回合最多只能生成 ${MAX_DRAWS_PER_TURN} 张图片` };
+        }
+        drawCallCount += 1;
+        try {
+          const res = await effectiveDraw({
+            chatKey,
+            isGroup: Boolean(body.isGroup),
+            groupId: body.groupId ? String(body.groupId) : null,
+            userId: body.userId ? String(body.userId) : null,
+            isOwner: Boolean(body.isOwner),
+            prompt,
+            shape: typeof args.shape === 'string' && args.shape.trim() ? args.shape.trim() : undefined,
+            size: typeof args.size === 'string' && args.size.trim() ? args.size.trim() : undefined,
+            asGif: Boolean(args.as_gif ?? args.asGif),
+          });
+          if (!res || !res.ok || !res.path) {
+            return {
+              ok: false,
+              error: formatSafeLlmError((res && res.error) || '生图失败', 200),
+            };
+          }
+          const savedPath = String(res.path).trim();
+          if (savedPath && !generatedImages.includes(savedPath)) {
+            generatedImages.push(savedPath);
+          }
+          return {
+            ok: true,
+            model: res.model || '',
+            size: res.size || '',
+            bytes: Number(res.bytes || 0),
+            queuedForDelivery: true,
+            note: '图片已成功生成并将在你回复后自动发送到聊天窗口；直接自然说一句话即可，不需要在文字里写本地路径或 Markdown 图片语法。',
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: formatSafeLlmError(String((err && err.message) || err), 200),
+          };
+        }
+      },
+    };
+  }
+
+  const socialTools = createSocialSafeToolView(tools, extraSocialTools);
 
   let visionRejectedByUpstream = false;
 
@@ -1159,7 +1308,7 @@ export async function executeInternalAurabotTurn(payload = {}, {
           : baseRuntimeContext;
         return withRequestContext({ source: 'chat' }, () => loop.turn(sid, null, {
           tools: socialTools,
-          maxSteps: 4,
+          maxSteps: 6,
           systemContext: systemPrompt ? () => systemPrompt : undefined,
           runtimeContext: rtText ? () => rtText : undefined,
           latestImages: imgs,
@@ -1186,10 +1335,11 @@ export async function executeInternalAurabotTurn(payload = {}, {
       }
 
       const reply = String((res && res.text) || '').trim();
-      if (reply && !(res && res.error) && !(res && res.aborted)) {
+      if ((reply || generatedImages.length > 0) && !(res && res.error) && !(res && res.aborted)) {
         return {
           ok: true,
           reply,
+          ...(generatedImages.length > 0 ? { generatedImages } : {}),
           model: resolveModelName(),
           usage: normalizeTurnUsage(res && res.usage),
           ms: Date.now() - t0,

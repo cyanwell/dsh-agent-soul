@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -684,8 +684,27 @@ impl ImageGenClient {
         Self { http }
     }
 
-    /// 运行时读取生图 API Key：`cfg.image_gen.api_key` -> 环境变量 -> 私有密钥文件。
+    /// 运行时读取生图 API Key：`cfg.image_gen.api_key` -> 环境变量 -> 私有密钥文件 -> `aurabot_dir/local/.ssll-api-key`。
     pub fn resolve_api_key(cfg: &AurabotConfig) -> Option<String> {
+        Self::resolve_api_key_in_dir(cfg, None)
+    }
+
+    /// 运行时读取生图 API Key（支持相对 `aurabot_dir` 解析私有密钥文件与自动发现 `local/.ssll-api-key`）。
+    pub fn resolve_api_key_in_dir(
+        cfg: &AurabotConfig,
+        aurabot_dir: Option<&Path>,
+    ) -> Option<String> {
+        fn read_first_line_secret(path: &Path) -> Option<String> {
+            let raw = fs::read_to_string(path).ok()?;
+            let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
+            let first = trimmed.lines().next().unwrap_or("").trim();
+            if first.is_empty() {
+                None
+            } else {
+                Some(first.to_string())
+            }
+        }
+
         let inline = cfg.image_gen.api_key.trim();
         if !inline.is_empty() {
             return Some(inline.to_string());
@@ -705,10 +724,30 @@ impl ImageGenClient {
             .map(ToString::to_string)
             .or_else(|| std::env::var("AURABOT_IMAGE_KEY_FILE").ok());
         if let Some(kf) = key_file {
-            if let Ok(raw) = fs::read_to_string(kf.trim()) {
-                let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.lines().next().unwrap_or("").trim().to_string());
+            let trimmed = kf.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let resolved = if p.is_absolute() {
+                    Some(p)
+                } else if let Some(base) = aurabot_dir {
+                    let safe_rel = p
+                        .components()
+                        .all(|c| !matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir));
+                    safe_rel.then(|| base.join(&p))
+                } else {
+                    Some(p)
+                };
+                if let Some(target) = resolved {
+                    if let Some(secret) = read_first_line_secret(&target) {
+                        return Some(secret);
+                    }
+                }
+            }
+        }
+        if let Some(base) = aurabot_dir {
+            for rel in ["local/.ssll-api-key", "local/.image-api-key"] {
+                if let Some(secret) = read_first_line_secret(&base.join(rel)) {
+                    return Some(secret);
                 }
             }
         }
@@ -720,6 +759,16 @@ impl ImageGenClient {
         &self,
         cfg: &AurabotConfig,
         req: &ImageGenRequest,
+    ) -> Result<ImageGenOutput, String> {
+        self.generate_in_dir(cfg, req, None).await
+    }
+
+    /// 调用 OpenAI 兼容 `/v1/images/generations` 生成图片字节流（支持从 `aurabot_dir/local/.ssll-api-key` 自动解析密钥）。
+    pub async fn generate_in_dir(
+        &self,
+        cfg: &AurabotConfig,
+        req: &ImageGenRequest,
+        aurabot_dir: Option<&Path>,
     ) -> Result<ImageGenOutput, String> {
         let ig = &cfg.image_gen;
         if !ig.enabled {
@@ -769,7 +818,7 @@ impl ImageGenClient {
             payload["output_format"] = json!("gif");
         }
 
-        let api_key = Self::resolve_api_key(cfg);
+        let api_key = Self::resolve_api_key_in_dir(cfg, aurabot_dir);
         let mut builder = self.http.post(&endpoint).json(&payload);
         if let Some(ref key) = api_key {
             builder = builder.header("Authorization", format!("Bearer {key}"));

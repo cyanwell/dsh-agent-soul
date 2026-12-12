@@ -785,6 +785,13 @@ export function createKernelClient(opts = {}) {
     return requestJsonWithStatus(method, '/kernel/aurabot/api/' + cleanSub, body, ms);
   }
 
+  function aurabotDraw(payload, ms = 130000) {
+    if (!ready || !port) {
+      return Promise.resolve({ ok: false, statusCode: 0, body: null, error: 'Rust 微内核尚未就绪' });
+    }
+    return requestJsonWithStatus('POST', '/kernel/aurabot/draw', payload && typeof payload === 'object' ? payload : {}, ms);
+  }
+
   // Domain 5: Pure-Rust rolling-shard tool logs proxy
   function toolLogsPut(rec, ms = 4000) {
     if (!ready || !port || !rec || typeof rec !== 'object') return Promise.resolve(null);
@@ -888,6 +895,7 @@ export function createKernelClient(opts = {}) {
     aurabotStatus,
     aurabotApi,
     aurabotApiWithStatus,
+    aurabotDraw,
     requestJsonWithStatus,
     toolLogsPut,
     toolLogsGet,

@@ -521,3 +521,110 @@ test('4. Wave 0: dynamicContext via runtimeContext, visionMode (auto/on/off), un
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('5. qq_draw_image social tool: gated by imageGenEnabled, capped at 2/turn, returns generatedImages, keeps local exec blocked', async () => {
+  const dir = makeTmpDir('as-ab-draw-tool-');
+  try {
+    const store = new SessionStore(dir);
+    const drawCalls = [];
+    const fakeDraw = async (req) => {
+      drawCalls.push(req);
+      return {
+        ok: true,
+        path: path.join(dir, 'paintings', `draw-${drawCalls.length}.png`),
+        model: 'gpt-image-2.6-sunburst',
+        size: '1024x1024',
+        bytes: 4096,
+      };
+    };
+
+    const baseTools = {
+      tools: new Map([
+        ['soul_echo_search', { name: 'soul_echo_search', description: 'echo search', parameters: { type: 'object', properties: {} } }],
+        ['exec', { name: 'exec', description: 'forbidden shell', parameters: { type: 'object', properties: {} } }],
+      ]),
+      specs() {
+        return [
+          { type: 'function', function: { name: 'soul_echo_search', description: 'echo', parameters: { type: 'object', properties: {} } } },
+          { type: 'function', function: { name: 'exec', description: 'shell', parameters: { type: 'object', properties: {} } } },
+        ];
+      },
+      async execute(n) {
+        return { ok: true, content: `ran:${n}` };
+      },
+    };
+
+    const llmStub = {
+      provider: 'ssll',
+      model: 'deepseek-v4.1-flash',
+      ready: () => true,
+      resolveProfile: () => ({ provider: 'ssll', model: 'deepseek-v4.1-flash' }),
+    };
+
+    // A) imageGenEnabled=false 时绝不暴露 qq_draw_image
+    let specsWhenDisabled = [];
+    const loopDisabled = {
+      llm: llmStub,
+      async turn(_sid, _input, opts) {
+        specsWhenDisabled = opts.tools.specs().map((s) => s.function.name);
+        return { text: '没开画图', usage: { promptTokens: 5, completionTokens: 2, totalTokens: 7 } };
+      },
+    };
+    const resOff = await executeInternalAurabotTurn({
+      chatKey: 'group:1001',
+      isGroup: true,
+      groupId: '1001',
+      userMessage: '画个小猫',
+      imageGenEnabled: false,
+    }, { llm: llmStub, loop: loopDisabled, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+    assert.equal(resOff.ok, true);
+    assert.deepEqual(specsWhenDisabled, ['soul_echo_search']);
+    assert.equal(resOff.generatedImages, undefined);
+
+    // B) imageGenEnabled=true 时暴露 qq_draw_image，封禁 exec，限流每回合最多 2 张，并透传 generatedImages
+    let specsWhenEnabled = [];
+    let execDenied = null;
+    let drawRes1 = null;
+    let drawRes2 = null;
+    let drawRes3 = null;
+    const loopEnabled = {
+      llm: llmStub,
+      async turn(_sid, _input, opts) {
+        specsWhenEnabled = opts.tools.specs().map((s) => s.function.name);
+        execDenied = await opts.tools.execute('exec', { cmd: 'whoami' });
+        drawRes1 = await opts.tools.execute('qq_draw_image', { prompt: '一只在书房打盹的小黑猫', shape: 'square' });
+        drawRes2 = await opts.tools.execute('qq_draw_image', { prompt: '第二张', as_gif: true });
+        drawRes3 = await opts.tools.execute('qq_draw_image', { prompt: '第三张超限' });
+        return { text: '画好啦，给你看看！', usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 } };
+      },
+    };
+    const resOn = await executeInternalAurabotTurn({
+      chatKey: 'group:1001',
+      isGroup: true,
+      groupId: '1001',
+      userId: '888',
+      isOwner: true,
+      userMessage: '画一只小黑猫',
+      imageGenEnabled: true,
+    }, { llm: llmStub, loop: loopEnabled, store, tools: baseTools, config: { workspace: dir }, drawImage: fakeDraw });
+
+    assert.equal(resOn.ok, true);
+    assert.deepEqual(specsWhenEnabled, ['soul_echo_search', 'qq_draw_image']);
+    assert.equal(execDenied.ok, false);
+    assert.equal(execDenied.code, 'TOOL_DENIED_BY_SOCIAL_GUARD');
+    assert.equal(drawRes1.ok, true);
+    assert.equal(drawRes1.queuedForDelivery, true);
+    assert.equal(drawRes2.ok, true);
+    assert.equal(drawRes3.ok, false);
+    assert.ok(drawRes3.error.includes('最多只能生成 2 张'));
+    assert.equal(drawCalls.length, 2);
+    assert.equal(drawCalls[0].isOwner, true);
+    assert.equal(drawCalls[0].shape, 'square');
+    assert.equal(drawCalls[1].asGif, true);
+    assert.equal(Array.isArray(resOn.generatedImages), true);
+    assert.equal(resOn.generatedImages.length, 2);
+    assert.ok(resOn.generatedImages[0].endsWith('draw-1.png'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1115,6 +1115,19 @@ async fn aurabot_kernel_status_handler(State(st): State<AppState>) -> Json<Value
     Json(st.aurabot.status_summary())
 }
 
+async fn aurabot_kernel_draw_handler(
+    State(st): State<AppState>,
+    Json(payload): Json<aurabot_turn::InternalDrawToolRequest>,
+) -> impl IntoResponse {
+    match aurabot_turn::execute_internal_draw_tool(&st.aurabot, payload).await {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
 async fn shutdown_handler(State(st): State<AppState>) -> Json<Value> {
     let _ = st.shutdown_tx.send(true);
     Json(json!({ "ok": true, "shuttingDown": true }))
@@ -1340,6 +1353,7 @@ fn build_app(state: AppState) -> Router {
         .route("/kernel/dsh-proxy/purge", post(dsh_proxy_purge_handler))
         .route("/kernel/fs/sweep-stats", post(fs_sweep_handler))
         .route("/kernel/aurabot/status", get(aurabot_kernel_status_handler))
+        .route("/kernel/aurabot/draw", post(aurabot_kernel_draw_handler))
         .route("/kernel/echo/ternary/search", post(echo_ternary_search_handler))
         .route("/kernel/echo/ternary/sync", post(echo_ternary_sync_handler))
         .route("/kernel/echo/ternary/status", get(echo_ternary_status_handler))

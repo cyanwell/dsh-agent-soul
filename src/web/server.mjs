@@ -3985,6 +3985,7 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
           store,
           tools,
           config,
+          kernel,
           log: (m) => { if (!config || !config.quiet) console.log('  ' + m); },
         });
         const statusCode = Number(turnRes && turnRes.httpStatus) || (turnRes && turnRes.ok ? 200 : 500);

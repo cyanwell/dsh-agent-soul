@@ -468,6 +468,24 @@ struct CoreTurnResponse {
     usage: Option<CoreTurnUsage>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    generated_images: Vec<String>,
+}
+
+fn is_image_gen_ready(cfg: &AurabotConfig) -> bool {
+    let disabled_imagegen = cfg
+        .modules
+        .iter()
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("imagegen") && !v.enabled);
+    if disabled_imagegen {
+        return false;
+    }
+    let ig = &cfg.image_gen;
+    (ig.enabled
+        && ((!ig.base_url.trim().is_empty() && !ig.model.trim().is_empty())
+            || !ig.custom.url.trim().is_empty()
+            || ig.provider.eq_ignore_ascii_case("codex")))
+        || cfg.local.image
 }
 
 fn read_core_soul_token(kernel_data_dir: &Path) -> Option<String> {
@@ -1059,6 +1077,7 @@ fn build_core_turn_payload(
         "modelOverride": model_override,
         "images": encoded_images,
         "visionMode": vision_mode,
+        "imageGenEnabled": is_image_gen_ready(cfg),
     })
 }
 
@@ -1207,7 +1226,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
         },
     );
 
-    if parsed.silent || parsed.actions.is_empty() {
+    if parsed.silent || (parsed.actions.is_empty() && resp.generated_images.is_empty()) {
         runtime.api_state.log_event(
             "info",
             "turn",
@@ -1227,6 +1246,7 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
     let mut delivered_parts: Vec<String> = Vec::new();
     let mut delivered_any = false;
     let mut last_mid: Option<i64> = None;
+    let mut sent_images: HashSet<String> = HashSet::new();
 
     for (idx, action) in parsed.actions.into_iter().enumerate() {
         match action {
@@ -1376,12 +1396,32 @@ pub async fn execute_turn_once(runtime: &AurabotRuntimeState, turn: &TurnSnapsho
                 }
             }
             ReplyAction::Image { source } => {
+                let norm_key = source.trim().to_ascii_lowercase();
                 let sent = send_reply_image_action(runtime, &gateway, &turn.chat.chat_id, &source).await;
                 if sent {
                     delivered_any = true;
+                    sent_images.insert(norm_key);
                     delivered_parts.push(format!("[图片:{source}]"));
                 }
             }
+        }
+    }
+
+    // 投递本回合 `qq_draw_image` 工具自动生成的画作（去重 + 经由同一套受信目录白名单与魔数校验）
+    for img_path in &resp.generated_images {
+        let trimmed = img_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm_key = trimmed.to_ascii_lowercase();
+        if sent_images.contains(&norm_key) {
+            continue;
+        }
+        let sent = send_reply_image_action(runtime, &gateway, &turn.chat.chat_id, trimmed).await;
+        if sent {
+            delivered_any = true;
+            sent_images.insert(norm_key);
+            delivered_parts.push(format!("[图片:{trimmed}]"));
         }
     }
 
@@ -1584,7 +1624,11 @@ pub async fn run_draw_command_job(
         as_gif,
     };
 
-    match runtime.image_gen.generate(&cfg, &req).await {
+    match runtime
+        .image_gen
+        .generate_in_dir(&cfg, &req, Some(&runtime.aurabot_dir))
+        .await
+    {
         Ok(out) => {
             let store = PaintingStore::new(runtime.aurabot_dir.join("paintings"));
             let saved_path: Option<PathBuf> = store.save_painting(&out.bytes, &prompt).ok();
@@ -1637,6 +1681,139 @@ pub async fn run_draw_command_job(
             let _ = gateway
                 .send_segments(&chat.chat_id, &[OneBotSegment::text(msg.clone())], &msg)
                 .await;
+        }
+    }
+}
+
+/// Core 社交回合内 `qq_draw_image` 工具回调请求体（仅回环调用）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InternalDrawToolRequest {
+    #[serde(default)]
+    pub chat_key: String,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub is_owner: bool,
+    pub prompt: String,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub as_gif: bool,
+}
+
+/// 执行 Core `qq_draw_image` 工具回调：复用同一套 `GroupDrawCooldownGuard` + `ImageGenClient` + `PaintingStore` 落盘，
+/// 返回受信目录内的本地图片路径，由当前回合的 `execute_turn_once` 统一经白名单/魔数门禁投递到 QQ。
+pub async fn execute_internal_draw_tool(
+    runtime: &AurabotRuntimeState,
+    req: InternalDrawToolRequest,
+) -> Result<Value, String> {
+    let prompt = req.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err("prompt 不能为空".to_string());
+    }
+    if prompt.chars().count() > 2000 {
+        return Err("prompt 过长（上限 2000 字符）".to_string());
+    }
+
+    let cfg = runtime.api_state.config.read().clone();
+    if !is_image_gen_ready(&cfg) {
+        return Err("生图功能未启用或未配置模型".to_string());
+    }
+
+    let chat = if req.is_group {
+        let gid = req
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| req.chat_key.strip_prefix("group:").map(ToString::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        ChatTarget::group(gid.clone(), gid)
+    } else {
+        let uid = req
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| req.chat_key.strip_prefix("private:").map(ToString::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        ChatTarget::private(uid.clone(), uid)
+    };
+
+    let now = now_millis();
+    let perm = runtime
+        .draw_cooldown
+        .check_draw_permission(&cfg, &chat, req.is_owner, now);
+    if !perm.allowed {
+        return Err(perm.message);
+    }
+    if req.as_gif && !cfg.image_gen.allow_gif && !req.is_owner {
+        return Err("当前配置未开放非主人画动图哦".to_string());
+    }
+
+    let ig_req = ImageGenRequest {
+        prompt: prompt.clone(),
+        shape: req.shape.filter(|s| !s.trim().is_empty()),
+        size: req.size.filter(|s| !s.trim().is_empty()),
+        as_gif: req.as_gif,
+    };
+
+    match runtime
+        .image_gen
+        .generate_in_dir(&cfg, &ig_req, Some(&runtime.aurabot_dir))
+        .await
+    {
+        Ok(out) => {
+            if out.bytes.is_empty() {
+                return Err("生图接口返回空字节流".to_string());
+            }
+            let store = PaintingStore::new(runtime.aurabot_dir.join("paintings"));
+            let saved_path = store
+                .save_painting(&out.bytes, &prompt)
+                .map_err(|e| format!("保存画作失败: {e}"))?;
+            runtime
+                .draw_cooldown
+                .record_non_owner_draw(&chat, req.is_owner, now_millis());
+            runtime.api_state.log_event(
+                "info",
+                "media",
+                "DRAW_TOOL_OK",
+                &format!(
+                    "对话生图工具已出图 ({}, model={}, size={}, bytes={})",
+                    chat.chat_id,
+                    out.model,
+                    out.size,
+                    out.bytes.len()
+                ),
+                None,
+            );
+            Ok(json!({
+                "ok": true,
+                "path": saved_path.to_string_lossy().to_string(),
+                "model": out.model,
+                "size": out.size,
+                "ext": out.ext,
+                "bytes": out.bytes.len(),
+            }))
+        }
+        Err(err) => {
+            runtime.api_state.log_event(
+                "error",
+                "media",
+                "DRAW_TOOL_ERR",
+                &format!("对话生图工具失败 ({}): {err}", chat.chat_id),
+                None,
+            );
+            Err(err)
         }
     }
 }
@@ -2004,6 +2181,67 @@ mod tests {
             .await
             .expect("trusted generated PNG should be allowed");
         assert_eq!(b2, png_bytes);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_image_gen_local_key_discovery_and_turn_response_generated_images() {
+        let base = std::env::temp_dir().join(format!("as-ig-key-{}", now_millis()));
+        let local_dir = base.join("local");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let fake_tok = format!("{}{}", "tok", "_unit_test_local_key");
+        std::fs::write(local_dir.join(".ssll-api-key"), format!("{fake_tok}\n")).unwrap();
+
+        let cfg = AurabotConfig::from_json_str(
+            &json!({
+                "imageGen": {
+                    "enabled": true,
+                    "provider": "openai",
+                    "baseUrl": "https://api.example.com/v1",
+                    "model": "gpt-image-2.6-sunburst",
+                    "apiKey": ""
+                }
+            })
+            .to_string(),
+        )
+        .expect("cfg");
+
+        assert!(is_image_gen_ready(&cfg));
+        let found = agent_soul_aurabot::companion::ImageGenClient::resolve_api_key_in_dir(
+            &cfg,
+            Some(&base),
+        );
+        assert_eq!(found.as_deref(), Some(fake_tok.as_str()));
+
+        // 验证相对 imageGenKeyFile 的 `..` 路径穿越不会逃逸出 aurabot_dir
+        let bad_cfg = AurabotConfig::from_json_str(
+            &json!({
+                "imageGen": { "enabled": true, "apiKey": "" },
+                "imageGenKeyFile": "../../outside.key"
+            })
+            .to_string(),
+        )
+        .expect("bad_cfg");
+        // 仍安全回退到 local/.ssll-api-key，而不是去读外部路径
+        let safe_found = agent_soul_aurabot::companion::ImageGenClient::resolve_api_key_in_dir(
+            &bad_cfg,
+            Some(&base),
+        );
+        assert_eq!(safe_found.as_deref(), Some(fake_tok.as_str()));
+
+        // 验证 CoreTurnResponse 反序列化 generatedImages
+        let parsed: CoreTurnResponse = serde_json::from_str(
+            &json!({
+                "ok": true,
+                "reply": "画好了！",
+                "model": "deepseek-v4.1-flash",
+                "generatedImages": ["C:\\tmp\\paintings\\a.png"]
+            })
+            .to_string(),
+        )
+        .expect("CoreTurnResponse");
+        assert_eq!(parsed.generated_images, vec!["C:\\tmp\\paintings\\a.png"]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
