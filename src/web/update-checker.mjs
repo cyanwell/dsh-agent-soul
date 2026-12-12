@@ -985,19 +985,23 @@ export function createUpdateChecker(opts = {}) {
       if (ext !== '.exe') {
         return { httpStatus: 400, body: { ok: false, error: '当前已下载的更新包不是 .exe 安装包，无法使用 launch_setup' } };
       }
-      const launchTimer = setTimeout(() => {
-        try {
-          spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
-        } catch { /* ignore */ }
-      }, launchDelayMs);
-      launchTimer.unref?.();
+      // Windows 下由桌面端（位于 JobObject 之外）收到 filePath 后直接静默拉起安装器并自动重启，
+      // 避免 Core 子进程在桌面退出时被 JobObject 误杀；非 Windows 保持由 Core 拉起。
+      if (process.platform !== 'win32') {
+        const launchTimer = setTimeout(() => {
+          try {
+            spawnProcess(verified.filePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+          } catch { /* ignore */ }
+        }, launchDelayMs);
+        launchTimer.unref?.();
+      }
       return {
         httpStatus: 200,
         body: {
           ok: true,
           mode: m,
           shouldExitDesktop: true,
-          message: '即将拉起安装程序，请等待当前桌面端退出完成升级',
+          message: '即将静默安装更新并自动重启…',
           dirPath: verified.dirPath,
           filePath: verified.filePath,
         },
