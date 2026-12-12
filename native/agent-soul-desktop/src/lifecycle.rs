@@ -447,6 +447,30 @@ pub fn save_desktop_theme_pref(data_dir: &Path, theme: ThemeId) -> Result<(), St
     })
 }
 
+/// 读取「关窗停 Core」偏好（`desktop-prefs.json` 中的 `stopCoreOnExit`），缺失或损坏时默认返回 `true`。
+pub fn load_stop_core_on_exit_pref(data_dir: &Path) -> bool {
+    let path = data_dir.join(DESKTOP_PREFS_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    val.get("stopCoreOnExit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
+/// 保存「关窗停 Core」偏好到 `desktop-prefs.json`（保留其余既有字段，原子落盘）。
+pub fn save_stop_core_on_exit_pref(data_dir: &Path, stop_on_exit: bool) -> Result<(), String> {
+    mutate_desktop_prefs(data_dir, |obj| {
+        obj.insert(
+            "stopCoreOnExit".to_string(),
+            serde_json::Value::Bool(stop_on_exit),
+        );
+    })
+}
+
 /// 读取指定数据目录 `desktop-prefs.json` 中的 5 轴主题定制覆写（缺失或损坏时回退默认值并清洗边界）。
 pub fn load_desktop_theme_overrides_in_dir(data_dir: &Path) -> crate::theme::ThemeOverrides {
     let path = data_dir.join(DESKTOP_PREFS_FILENAME);
@@ -1687,9 +1711,11 @@ impl CoreLifecycle {
                 #[cfg(not(windows))]
                 let job_attached = false;
 
+                let prefs_dir = resolve_desktop_prefs_dir(cfg.app_root.as_deref());
+                let saved_stop_on_exit = load_stop_core_on_exit_pref(&prefs_dir);
                 Self {
                     ownership: CoreOwnership::SpawnedByDesktop { pid, job_attached },
-                    stop_on_exit: true,
+                    stop_on_exit: saved_stop_on_exit,
                     child: Some(child),
                     #[cfg(windows)]
                     job,
@@ -2499,6 +2525,36 @@ mod tests {
         // 切回铺满全宽
         assert!(save_theater_centered_pref(&data_dir, false).is_ok());
         assert!(!load_theater_centered_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_stop_core_on_exit_pref_roundtrip_and_default() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "agentsoul_stop_core_pref_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let data_dir = tmp_root.join("data");
+        let _ = fs::create_dir_all(&data_dir);
+
+        // 缺失时默认返回 true（关窗停 Core）
+        assert!(load_stop_core_on_exit_pref(&data_dir));
+
+        // 写入主题偏好后再保存 stopCoreOnExit=false，验证互不覆盖
+        assert!(save_desktop_theme_pref(&data_dir, ThemeId::P3rReload).is_ok());
+        assert!(save_stop_core_on_exit_pref(&data_dir, false).is_ok());
+        assert!(!load_stop_core_on_exit_pref(&data_dir));
+        assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
+
+        // 切回 true 并再次校验
+        assert!(save_stop_core_on_exit_pref(&data_dir, true).is_ok());
+        assert!(load_stop_core_on_exit_pref(&data_dir));
         assert_eq!(load_desktop_theme_pref(&data_dir), ThemeId::P3rReload);
 
         let _ = fs::remove_dir_all(&tmp_root);

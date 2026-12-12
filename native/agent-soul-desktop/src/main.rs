@@ -6889,13 +6889,22 @@ impl AgentSoulApp {
                             );
                             if self.lifecycle.is_spawned_by_self() {
                                 render_micro_dot(ui);
-                                toggle_pill_switch(
+                                let stop_resp = toggle_pill_switch(
                                     ui,
                                     &mut self.lifecycle.stop_on_exit,
                                     "关窗停 Core",
                                     tp.semantic_ok,
                                 )
                                 .on_hover_text("关闭窗口时自动停止本客户端托管启动的 Core 进程");
+                                if stop_resp.changed() {
+                                    let prefs_dir = lifecycle::resolve_desktop_prefs_dir(
+                                        self.cfg.app_root.as_deref(),
+                                    );
+                                    let _ = lifecycle::save_stop_core_on_exit_pref(
+                                        &prefs_dir,
+                                        self.lifecycle.stop_on_exit,
+                                    );
+                                }
                             }
                             render_micro_dot(ui);
                             let token_ok = self.cfg.token.is_some();
