@@ -9,6 +9,7 @@
 //   5. 预留可选 rerankerFn(query, candidates) 插件槽，供 P1 ONNX Cross-Encoder 精排无缝直插。
 
 import { buildSearchText, isCjkChar } from './search.mjs';
+import { computeZScore } from './echo-isotropy.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { searchWindowVectors, searchWindowVectorsAsync } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
@@ -79,6 +80,8 @@ export const DEFAULT_CRAG_THRESHOLDS = Object.freeze({
   minLexicalForKeep: 0.16,
   abstainVectorMin: 0.48,
   highVectorMin: 0.72,
+  abstainZMin: 2.6,
+  highZMin: 4.5,
   highLexicalMin: 0.65,
   highRerankMin: 0.70,
   abstainRerankMin: 0.35,
@@ -106,7 +109,7 @@ const SUPERSEDE_NEG_VOICE_RE = /(?:废止|废弃|淘汰|停用原|替代原|不�
 // 通用低区分度开发泛词（用于防止“日志报错了怎么处理”类泛化负样本靠泛词凑高词面覆盖）
 const GENERIC_ZH_BIGRAMS = new Set([
   '日志', '报错', '错误', '异常', '处理', '解决', '办法', '方法', '配置', '修改',
-  '界面', '页面', '加载', '启动', '运行', '系统', '程序', '功能', '问题', '原因',
+  '界面', '页面', '加载', '启动', '运行', '系统', '程序', '功能', '问题', '原因', '现象',
   '步骤', '流程', '说明', '记录', '查看', '检查', '使用', '默认', '设置', '参数',
   '文件', '目录', '数据', '服务', '工具', '模式', '状态', '提示', '内容', '信息',
   '端口', '接口', '方案', '版本', '规则', '代码', '模块', '组件', '脚本', '策略',
@@ -323,7 +326,7 @@ export function extractQueryDomainTerms(query, intentArg = null) {
   const pushTerm = (term, kind) => {
     const clean = String(term || '').trim();
     const low = clean.toLowerCase();
-    if (!low || seen.has(low)) return;
+    if (!low || isBareNumericTerm(low) || seen.has(low)) return;
     seen.add(low);
     terms.push({ term: clean, low, kind });
   };
@@ -335,7 +338,7 @@ export function extractQueryDomainTerms(query, intentArg = null) {
 
   // 2. 英文专词（剔除通用技术泛词、纯数字端口、已被强符号包含的子串）
   for (const w of units.asciiWords || []) {
-    if (w.length < 3 || /^\d+$/.test(w)) continue;
+    if (w.length < 3 || isBareNumericTerm(w)) continue;
     if (EN_STOP_WORDS.has(w) || GENERIC_EN_TECH_TERMS.has(w)) continue;
     if (terms.some((t) => t.low.includes(w))) continue;
     pushTerm(w, 'en_domain');
@@ -370,6 +373,13 @@ export function extractQueryDomainTerms(query, intentArg = null) {
   }
 
   return terms;
+}
+
+function isBareNumericTerm(term) {
+  // Preserve prefixed versions and identifiers, including those containing "e".
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(term)
+    || /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?-(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(term)
+    || /^[\p{Nd}\p{Pd}\s._+:~/,\u2212\uFF0E\uFF0F\uFF1A\uFF5E]+$/u.test(term);
 }
 
 function matchesDomainTerm(dt, lowText) {
@@ -412,7 +422,8 @@ function extractQueryUnits(query, intent) {
   // 1. 英文/数字实词（去除停用词与单字符）
   const asciiWords = [];
   const asciiSeen = new Set();
-  for (const m of raw.matchAll(/[A-Za-z0-9_.-]+/g)) {
+  // Keep positive exponents intact for both 12e+3 and 1.e+03 so they cannot split into spurious "1.e" terms.
+  for (const m of raw.matchAll(/(?:[A-Za-z0-9_.-]|(?<=(?:\d\.?|\.\d)[eE])\+(?=\d))+/g)) {
     const tok = String(m[0] || '').replace(/^[.-]+|[.-]+$/g, '');
     const low = tok.toLowerCase();
     if (low.length < 2 || EN_STOP_WORDS.has(low) || asciiSeen.has(low)) continue;
@@ -1185,6 +1196,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
         intent,
       }), opts.signal);
       rawHits = Array.isArray(out) ? out : (out && Array.isArray(out.results) ? out.results : []);
+      status.geometry = out?.geometry ?? opts.geometry;
       status.available = true;
     } else if (opts.queryVector || (opts.embedder && typeof opts.embedder.embedQueries === 'function')) {
       if (!tableExists(db, 'echo_index_sources', true)) {
@@ -1272,6 +1284,8 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
             modelKey,
             echoSourceId: srcId,
             limit: vecFetchLimit,
+            isotropyFrame: opts.isotropyFrame,
+            useIsotropy: opts.useIsotropy,
             vectorDb: opts.vectorDb || null,
             preferMetaOnly: opts.preferMetaOnly === true,
             kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
@@ -1282,6 +1296,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
           for (const hit of rows) {
             mergedHits.push({
               ...hit,
+              geometry: res.geometry,
               echoSourceId: hit.echoSourceId || srcId,
             });
           }
@@ -1445,6 +1460,9 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
       supersededBy: null,
       validUntil: null,
       vectorScore: score,
+      geometry: h.geometry ?? status.geometry,
+      rawScore: h.rawScore ?? score,
+      zScore: h.zScore ?? null,
       overlap,
     });
   }
@@ -1452,6 +1470,7 @@ async function searchVectorChannel(db, query, intent, units, opts, viewerCtx, hy
   out.sort((a, b) => b.vectorScore - a.vectorScore);
   const cappedOut = out.slice(0, vecLimit);
   status.count = cappedOut.length;
+  status.geometry = effectiveCragGeometry(cappedOut);
   return { items: cappedOut, status, hopfieldContext };
 }
 
@@ -1664,7 +1683,7 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
   }
 
   const seedTop1 = vecItems[0];
-  const top1VecScore = Number(seedTop1 && seedTop1.vectorScore);
+  const top1VecScore = Number(seedTop1.rawScore ?? seedTop1.vectorScore);
   status.seedTop1Score = Number.isFinite(top1VecScore) ? Number(top1VecScore.toFixed(6)) : null;
 
   // 2. 1-hop 尚未高覆盖直接满足门控：top1WeightedLex < 0.45 && top1VecScore < 0.72
@@ -1754,6 +1773,8 @@ async function searchHopfieldTwoHopChannel(db, query, intent, units, vecRes, fts
           modelKey: hCtx.modelKey,
           echoSourceId: srcId,
           limit: scanLimit,
+          // Hopfield expands raw seeds and recomputes original-query cosines in raw space.
+          useIsotropy: false,
           vectorDb: opts.vectorDb || null,
           preferMetaOnly: opts.preferMetaOnly === true,
           kernelEndpoint: opts.ternaryEndpoint || opts.kernelEndpoint || null,
@@ -1976,10 +1997,6 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
   for (const r of rows) rowById.set(Number(r.row_id), r);
 
   const matchedById = new Map();
-  const supersededPenalty = Number.isFinite(Number(opts.supersededPenalty))
-    ? Math.max(0.01, Math.min(0.99, Number(opts.supersededPenalty)))
-    : DEFAULT_SUPERSEDED_PENALTY;
-
   const makeLedgerItem = (row, overlap, rawScore, supRec, promotedFrom = null) => {
     const rowId = Number(row.row_id);
     const isSup = Boolean(supRec);
@@ -1992,7 +2009,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     const typeBonus = (row.type === 'promise' || row.type === 'lead') ? 1.15 : (row.type === 'fact' ? 1.08 : 1.0);
     const negBoost = Number.isFinite(Number(opts.negationBoost)) ? Number(opts.negationBoost) : 1.25;
     const negBonus = (intent.hasNegation && overlap.negationMatched) ? negBoost : 1.0;
-    const effectiveScore = rawScore * typeBonus * negBonus * (isSup ? supersededPenalty : 1.0);
+    const effectiveScore = rawScore * typeBonus * negBonus * (isSup ? opts.supersededPenalty : 1.0);
 
     const promotedFromText = promotedFrom && rowById.has(Number(promotedFrom))
       ? String(rowById.get(Number(promotedFrom)).text || '')
@@ -2013,7 +2030,7 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
       authority: isSup ? 'ledger_superseded' : 'ledger_active',
       superseded: isSup,
-      supersededBy: supRec ? supRec.newMoId : null,
+      supersededBy: supRec ? resolveSupersedeTarget(supersededMap, rowId) : null,
       validUntil: supRec ? supRec.validUntil : null,
       supersedeReason: supRec ? supRec.reason : null,
       promotedFromSupersede: promotedFrom,
@@ -2608,7 +2625,12 @@ export function fuseHybridCandidates({
       map.set(item.key, entry);
     } else {
       if (item.vectorScore !== undefined && item.vectorScore !== null) {
-        entry.vectorScore = entry.vectorScore === null ? item.vectorScore : Math.max(entry.vectorScore, item.vectorScore);
+        if (channelName === 'vector' || entry.vectorScore === null) {
+          entry.vectorScore = item.vectorScore;
+          entry.rawScore = item.rawScore;
+          entry.zScore = item.zScore;
+          entry.geometry = item.geometry;
+        }
       }
       if (item.hopfieldScore !== undefined && item.hopfieldScore !== null) {
         entry.hopfieldScore = entry.hopfieldScore === null ? item.hopfieldScore : Math.max(entry.hopfieldScore, item.hopfieldScore);
@@ -2706,7 +2728,9 @@ export function fuseHybridCandidates({
       rrf += (weights.fts * ftsMod) / (k + entry.ranks.fts);
     }
     if (entry.ranks.vector !== null) {
-      const vecScore = entry.vectorScore !== null && entry.vectorScore !== undefined ? Number(entry.vectorScore) : 0;
+      const vecScore = entry.geometry?.mode === 'softwhite'
+        ? (entry.zScore ?? computeZScore(entry.vectorScore, entry.geometry)) / DEFAULT_CRAG_THRESHOLDS.highZMin
+        : Number(entry.vectorScore ?? 0);
       const vecMod = (symCov > 0 || weightedLex >= 0.18 || vecScore >= 0.50)
         ? 1.0
         : (0.45 + 1.10 * Math.max(0, vecScore));
@@ -2729,7 +2753,7 @@ export function fuseHybridCandidates({
     if (entry.ranks.hopfield !== null) {
       // CRAG 铁律 3：独立第 5 路权重严格克制在 hopfieldWeight=0.14（低于 bridgeWeight=0.22），
       // 仅按原始查询余弦 rawQueryCos 温和调制，且绝不计入 independentSources 多路共振。
-      const rawCos = entry.vectorScore !== null && entry.vectorScore !== undefined ? Number(entry.vectorScore) : 0;
+      const rawCos = entry.rawScore ?? entry.vectorScore ?? 0;
       const hopMod = (symCov > 0 || weightedLex >= 0.18 || rawCos >= 0.45)
         ? 1.0
         : (0.50 + 1.00 * Math.max(0, rawCos));
@@ -2858,16 +2882,49 @@ export function fuseHybridCandidates({
   return fused;
 }
 
+function isHopfieldWithoutVector(candidate) {
+  return candidate.isHopfieldOnly === true
+    || (Array.isArray(candidate.channels) && candidate.channels.includes('hopfield')
+      && !candidate.channels.includes('vector'));
+}
+
+// Use provenance on surviving evidence. Channel metadata describes pre-fusion
+// retrieval and must never decide how a surviving candidate is scored.
+function effectiveCragGeometry(candidates, fallback) {
+  return candidates?.find(c => c && !c.superseded && !isHopfieldWithoutVector(c) && c.geometry)?.geometry ?? fallback;
+}
+
 // ── CRAG 三态自纠偏门控（high / ambiguous / abstain）──────────────────────────
 export function evaluateCragGate({
   query,
-  intent,
+  intent = classifyQueryIntent(query),
   candidates = [],
   channels = {},
+  geometry: geometryFallback,
+  rerankerApplied = false,
   thresholds = {},
   k = RRF_K,
 }) {
   const th = Object.assign({}, DEFAULT_CRAG_THRESHOLDS, thresholds || {});
+  const geometry = effectiveCragGeometry(candidates, geometryFallback);
+  const geometryFor = c => c?.geometry ?? geometryFallback ?? geometry;
+  const soft = geometryFor(candidates?.[0])?.mode === 'softwhite';
+  const locks = { oovLock: false, geometryZLock: false, rerankLock: false,
+    topZScore: null, geometryMode: soft ? 'softwhite' : 'raw' };
+  function zFor(c) {
+    if (!c || c.superseded || isHopfieldWithoutVector(c)) return null;
+    const g = geometryFor(c);
+    if (g?.mode !== 'softwhite') return null;
+    if (Number.isFinite(c.zScore)) return c.zScore;
+    if (Number.isFinite(c.vectorScore) && Number.isFinite(g.noiseMean) && g.noiseStd > 0) {
+      return computeZScore(c.vectorScore, g);
+    }
+    return null;
+  }
+  for (const c of candidates || []) {
+    const z = zFor(c);
+    if (z !== null && (locks.topZScore === null || z > locks.topZScore)) locks.topZScore = z;
+  }
 
   if (!candidates || candidates.length === 0) {
     return {
@@ -2877,6 +2934,7 @@ export function evaluateCragGate({
       abstainReason: '三路检索均未命中任何相关记忆证据（零召回），已弃权不强推',
       needsVerification: false,
       verificationHint: null,
+      locks,
       signals: {
         top1Score: 0,
         top1Norm: 0,
@@ -2895,14 +2953,21 @@ export function evaluateCragGate({
   const top2 = candidates.length > 1 ? candidates[1] : null;
   const maxTheoreticalRrf = 1 / (k + 1);
   const top1Norm = Math.min(1.5, top1.score / maxTheoreticalRrf);
-  const lexicalCoverage = top1.overlap ? Number(top1.overlap.lexicalCoverage || 0) : 0;
-  const weightedLexicalCoverage = top1.overlap && top1.overlap.weightedLexicalCoverage !== undefined
-    ? Number(top1.overlap.weightedLexicalCoverage)
-    : lexicalCoverage;
-  const onlyGenericHits = Boolean(top1.overlap && top1.overlap.onlyGenericHits);
-  const exactSymbolCoverage = top1.overlap ? Number(top1.overlap.exactSymbolCoverage || 0) : 0;
-  const vectorCosine = top1.vectorScore !== null && top1.vectorScore !== undefined ? Number(top1.vectorScore) : null;
-  const rerankScore = top1.rerankScore !== null && top1.rerankScore !== undefined ? Number(top1.rerankScore) : null;
+  // Explicit L0 results can reach the kernel without a hybrid overlap record.
+  const overlap = top1.overlap ?? (top1.category && top1.text
+    ? evaluateTextOverlap(top1.text, intent, extractQueryUnits(query, intent)) : null);
+  const lexicalCoverage = Number(overlap?.lexicalCoverage ?? 0);
+  const weightedLexicalCoverage = Number(overlap?.weightedLexicalCoverage ?? lexicalCoverage);
+  const onlyGenericHits = Boolean(overlap?.onlyGenericHits);
+  const exactSymbolCoverage = Number(overlap?.exactSymbolCoverage ?? 0);
+  const vectorCosine = soft ? top1.vectorScore ?? null : top1.rawScore ?? top1.vectorScore ?? null;
+  const verifiedRerank = top1.reranked === true || (top1.reranked !== false && rerankerApplied === true);
+  const rerankProb = verifiedRerank && Number.isFinite(top1.rerankProb) && top1.rerankProb >= 0 && top1.rerankProb <= 1
+    ? top1.rerankProb : null;
+  const rerankScore = rerankProb ?? (Number.isFinite(top1.rerankScore) ? top1.rerankScore : null);
+  const topZ = zFor(top1);
+  const highVector = soft ? topZ !== null && topZ >= th.highZMin
+    : vectorCosine !== null && vectorCosine >= th.highVectorMin;
   const margin = top2 && top1.score > 0
     ? Math.max(0, (top1.score - top2.score) / top1.score)
     : 1;
@@ -2910,7 +2975,6 @@ export function evaluateCragGate({
   // CRAG 铁律 3/4：hopfield 派生自 vector，不计入独立多路共振也不给 confidence 托底加分
   const nonHopfieldChannels = rawChannels.filter((c) => c !== 'hopfield');
   const multiChannelHits = nonHopfieldChannels.length > 0 ? nonHopfieldChannels.length : 1;
-  const top1IsHopfieldOnly = Boolean(rawChannels.includes('hopfield') && !rawChannels.includes('vector'));
   const top1Superseded = Boolean(top1.superseded);
   const top1BridgeHit = Boolean(top1.bridgedVia && top1.bridgedVia.length > 0);
   const top1PromotedLedger = Boolean(
@@ -2923,7 +2987,8 @@ export function evaluateCragGate({
   // 综合信心分 [0, 1]（使用去泛词加权覆盖率防止泛化问句靠通用词虚高）
   const lexPart = weightedLexicalCoverage;
   const symPart = intent.hasExactSymbols ? exactSymbolCoverage : weightedLexicalCoverage;
-  const vecPart = vectorCosine !== null ? Math.max(0, Math.min(1, vectorCosine)) : 0;
+  const vecPart = soft ? (topZ >= th.abstainZMin ? Math.min(1, topZ / th.highZMin) : 0)
+    : Math.max(0, Math.min(1, vectorCosine));
   const rerankPart = rerankScore !== null ? Math.max(0, Math.min(1, rerankScore)) : 0;
 
   let confidence;
@@ -2959,11 +3024,7 @@ export function evaluateCragGate({
     top3DomainMinMissing = domainTerms.length;
     for (const cand of candidates.slice(0, 3)) {
       if (!cand) continue;
-      // 对于合法 2-hop 桥接候选或废止晋升新《墨》，将其关联 1-hop 种子/旧《墨》正文联合评估领域词覆盖
-      const combined = String(cand.text || cand.snippet || '')
-        + (cand.bridgedVia && cand.bridgeSeedText ? (' ' + String(cand.bridgeSeedText)) : '')
-        + (cand.promotedFromText ? (' ' + String(cand.promotedFromText)) : '');
-      const low = combined.toLowerCase();
+      const low = String(cand.text || cand.snippet || '').toLowerCase();
       let matched = 0;
       for (const dt of domainTerms) {
         if (matchesDomainTerm(dt, low)) matched += 1;
@@ -2993,27 +3054,16 @@ export function evaluateCragGate({
     top1BridgeHit,
   };
 
-  // 0. CRAG OOV 专词覆盖率硬锁：domainTerms >= 2 && Top3覆盖率 < 35% && 缺失 >= 2 -> 强制 ABSTAIN
-  //    豁免条件：
-  //    - 精排高分（rerankScore >= 0.85）；
-  //    - 强符号完整命中（exactSymbolCoverage >= 0.99）；
-  //    - 已验证的引号专名桥接；
-  //    - 强语义向量支撑且原文确实命中至少 1 项领域专词（vectorCosine >= 0.50 && top3DomainBestCov > 0）：
-  //      避免复合证伪/同义改写长句在向量已精准锁定目标文档时被词面硬锁误删全部证据（保留交给下游或精排判真伪）。
-  const rerankOovExempt = rerankScore !== null && rerankScore >= 0.85;
-  const fullStrongSymbolHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.99;
-  const verifiedQuotedBridge = Boolean(top1.bridgedFromQuoted && (weightedLexicalCoverage >= 0.05 || lexicalCoverage >= 0.06));
-  // CRAG 铁律 4：绝不给 hopfield 候选任何 OOV 硬锁豁免
-  const strongVectorPartialDomainExempt = !top1IsHopfieldOnly && vectorCosine !== null && vectorCosine >= 0.50 && top3DomainBestCov > 0;
-  if (
-    domainTerms.length >= 2
-    && top3DomainBestCov < 0.35
-    && top3DomainMinMissing >= 2
-    && !rerankOovExempt
-    && !fullStrongSymbolHit
-    && !verifiedQuotedBridge
-    && !strongVectorPartialDomainExempt
-  ) {
+  // Only a Cross-Encoder probability can release the OOV lock.
+  const strongSymbol = intent.hasExactSymbols && exactSymbolCoverage >= 0.99
+    && (intent.strongSymbols ?? intent.exactSymbols ?? []).some(sym => !isBareNumericTerm(sym));
+  locks.oovLock = domainTerms.length >= 2 && top3DomainBestCov < 0.35 && top3DomainMinMissing >= 2
+    && !(rerankProb >= 0.85 && !isHopfieldWithoutVector(top1));
+  locks.rerankLock = !strongSymbol && verifiedRerank && Number.isFinite(rerankScore) && rerankScore < 0.10;
+  locks.geometryZLock = soft && !strongSymbol && (locks.topZScore ?? -Infinity) < th.abstainZMin
+    && (onlyGenericHits || weightedLexicalCoverage < th.minLexicalForKeep)
+    && !(rerankProb >= th.highRerankMin);
+  if (locks.oovLock) {
     return {
       verdict: 'abstain',
       confidence: Math.min(confidence, 0.22),
@@ -3021,8 +3071,14 @@ export function evaluateCragGate({
       abstainReason: `CRAG OOV 专词覆盖率硬锁触发：查询含 ${domainTerms.length} 个领域专词，Top-3 覆盖率 ${(top3DomainBestCov * 100).toFixed(1)}% (<35%) 且缺失 ${top3DomainMinMissing} 项，已强制弃权`,
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
+  }
+
+  if (locks.geometryZLock || locks.rerankLock) {
+    return { verdict: 'abstain', confidence: Math.min(confidence, 0.22), abstained: true,
+      abstainReason: locks.rerankLock ? 'CRAG 精排概率低于 0.10' : 'CRAG Z-score 与词面证据不足',
+      needsVerification: false, verificationHint: null, signals, locks };
   }
 
   // 1. 判定 abstain（宁缺毋滥，阻断低重叠/全泛词噪音强推；同时检查 Top-3 防止单条噪声占住 Top-1 导致误弃权）
@@ -3035,16 +3091,17 @@ export function evaluateCragGate({
     if (c.overlap && c.overlap.onlyGenericHits) return false;
     if (c.kind === 'mo_ledger' && (c.promotedFromSupersede || cLex >= 0.26 || cSym >= 0.5)) return true;
     if (intent.hasExactSymbols && cSym >= 0.5 && cLex >= 0.25) return true;
-    const cChannels = Array.isArray(c.channels) ? c.channels : [];
-    const cIsHopfieldOnly = Boolean(cChannels.includes('hopfield') && !cChannels.includes('vector'));
-    if (!cIsHopfieldOnly && c.vectorScore !== null && c.vectorScore !== undefined && Number(c.vectorScore) >= 0.52 && (cLex >= 0.12 || Number(c.vectorScore) >= 0.60)) return true;
-    return false;
+    // Secondary hits can come from a different source and geometry than Top-1.
+    if (isHopfieldWithoutVector(c)) return false;
+    if (geometryFor(c)?.mode === 'softwhite') return (zFor(c) ?? -Infinity) >= th.abstainZMin;
+    const score = c.rawScore ?? c.vectorScore;
+    return score >= 0.52 && (cLex >= 0.12 || score >= 0.60);
   });
 
   const noLexical = weightedLexicalCoverage < th.minLexicalForKeep && !top1PromotedLedger && !top1BridgeHit;
   const zeroLexical = lexicalCoverage === 0 && exactSymbolCoverage === 0 && !top1PromotedLedger && !top1BridgeHit;
   const effectiveVecMin = zeroLexical ? Math.max(th.abstainVectorMin, 0.62) : th.abstainVectorMin;
-  const noStrongVector = vectorCosine === null || vectorCosine < effectiveVecMin;
+  const noStrongVector = soft ? locks.topZScore < th.abstainZMin : vectorCosine === null || vectorCosine < effectiveVecMin;
   const noStrongRerank = rerankScore === null || rerankScore < th.abstainRerankMin;
 
   if (noLexical && noStrongVector && noStrongRerank && !hasStrongTop3Support) {
@@ -3055,7 +3112,7 @@ export function evaluateCragGate({
       abstainReason: 'Top-1 候选去泛词重叠过低且无足够语义/精排证据支撑，触发 CRAG 弃权（避免强推噪音）',
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
   }
 
@@ -3065,7 +3122,7 @@ export function evaluateCragGate({
     && !top1PromotedLedger
     && !top1BridgeHit
     && !hasStrongTop3Support
-    && (vectorCosine === null || vectorCosine < th.highVectorMin)
+    && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
     return {
@@ -3075,7 +3132,7 @@ export function evaluateCragGate({
       abstainReason: '查询仅触发通用开发泛词且缺乏专有实体与高语义区分度，触发 CRAG 宁缺毋滥弃权',
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
   }
 
@@ -3086,7 +3143,7 @@ export function evaluateCragGate({
     && !top1BridgeHit
     && !hasStrongTop3Support
     && weightedLexicalCoverage < 0.30
-    && (vectorCosine === null || vectorCosine < th.highVectorMin)
+    && !highVector
     && (rerankScore === null || rerankScore < th.highRerankMin)
   ) {
     return {
@@ -3096,7 +3153,7 @@ export function evaluateCragGate({
       abstainReason: '查询包含精确符号（' + intent.exactSymbols.slice(0, 3).join(', ') + '），但候选均未命中该符号且语义支撑不足，已弃权',
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
   }
 
@@ -3108,18 +3165,19 @@ export function evaluateCragGate({
       abstainReason: '综合证据置信度（' + confidence + '）低于弃权阈值（' + th.abstainConfidence + '），已弃权',
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
   }
 
   // 2. 判定 high（高置信直出）
   const strongExactHit = intent.hasExactSymbols && exactSymbolCoverage >= 0.5 && lexicalCoverage >= 0.35;
-  const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45 || (vectorCosine !== null && vectorCosine >= 0.62));
+  const strongMultiChannel = multiChannelHits >= 2 && (lexicalCoverage >= 0.45 || (soft ? highVector : vectorCosine >= 0.62));
   const strongSingleChannel = lexicalCoverage >= th.highLexicalMin
-    || (vectorCosine !== null && vectorCosine >= th.highVectorMin)
+    || highVector
     || (rerankScore !== null && rerankScore >= th.highRerankMin);
 
-  if (!top1Superseded && (strongExactHit || strongMultiChannel || strongSingleChannel || confidence >= th.highConfidence)) {
+  const confidenceHigh = confidence >= th.highConfidence && (!soft || weightedLexicalCoverage >= th.minLexicalForKeep);
+  if (!top1Superseded && (strongExactHit || strongMultiChannel || strongSingleChannel || confidenceHigh)) {
     return {
       verdict: 'high',
       confidence,
@@ -3127,7 +3185,7 @@ export function evaluateCragGate({
       abstainReason: null,
       needsVerification: false,
       verificationHint: null,
-      signals,
+      signals, locks,
     };
   }
 
@@ -3143,7 +3201,7 @@ export function evaluateCragGate({
     abstainReason: null,
     needsVerification: true,
     verificationHint,
-    signals,
+    signals, locks,
   };
 }
 
@@ -3174,42 +3232,40 @@ export function canFastTrackSkipRerank(intent, candidates = []) {
   const top2 = candidates.length > 1 ? candidates[1] : null;
   const margin = top2 && top1.score > 0 ? Math.max(0, (top1.score - top2.score) / top1.score) : 1;
 
-  if ((vecScore !== null && vecScore >= 0.72) || (multiCh >= 2 && margin >= 0.25)) {
+  const highVector = top1.geometry?.mode === 'softwhite'
+    ? top1.zScore >= DEFAULT_CRAG_THRESHOLDS.highZMin : vecScore >= DEFAULT_CRAG_THRESHOLDS.highVectorMin;
+  if (highVector || (multiCh >= 2 && margin >= 0.25)) {
     return {
       skip: true,
-      reason: (vecScore !== null && vecScore >= 0.72) ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track',
+      reason: highVector ? 'strong_symbol_high_vector_fast_track' : 'strong_symbol_dual_channel_margin_fast_track',
     };
   }
   return { skip: false, reason: 'confidence_needs_rerank' };
 }
 
 // ── P1 Cross-Encoder 精排插件槽 ──────────────────────────────────────────────
-async function applyOptionalReranker(query, candidates, rerankerFn, options = {}) {
+async function collectRerankScores(query, candidates, rerankerFn, options = {}) {
   const meta = { enabled: false, applied: false, degraded: false, fastTracked: false, skipReason: null, topN: 0, error: null };
   if (typeof rerankerFn !== 'function' || candidates.length === 0) {
-    return { candidates, meta };
+    return { meta };
   }
 
   meta.enabled = true;
   if (options.forceRerank !== true && options.intent) {
     const ft = canFastTrackSkipRerank(options.intent, candidates);
-    if (ft.skip) {
+    if (ft.skip && !evaluateCragGate({ query, intent: options.intent, candidates }).locks.oovLock) {
       meta.fastTracked = true;
       meta.skipReason = ft.reason;
-      return { candidates, meta };
+      return { meta };
     }
   }
 
   const topN = Math.max(1, Math.min(candidates.length, Number(options.rerankTopN) || 14));
   meta.topN = topN;
   const head = candidates.slice(0, topN);
-  const tail = candidates.slice(topN);
-  const supersededPenalty = Number.isFinite(Number(options.supersededPenalty))
-    ? Math.max(0.01, Math.min(0.99, Number(options.supersededPenalty)))
-    : DEFAULT_SUPERSEDED_PENALTY;
 
   try {
-    const rawOut = await awaitEchoAbortable(rerankerFn(query, head.map((c, idx) => ({
+    const response = await awaitEchoAbortable(rerankerFn(query, head.map((c, idx) => ({
       index: idx,
       key: c.key,
       ptr: c.ptr,
@@ -3226,10 +3282,15 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
       superseded: c.superseded,
     }))), options.signal);
 
+    if (response?.reranked === false) {
+      meta.skipReason = 'reranker_not_applied';
+      return { meta };
+    }
+    const rawOut = Array.isArray(response) ? response : response?.items;
     if (!Array.isArray(rawOut) || rawOut.length === 0) {
       meta.degraded = true;
       meta.error = 'reranker_empty_output';
-      return { candidates, meta };
+      return { meta };
     }
 
     const scoreByIndex = new Map();
@@ -3243,48 +3304,54 @@ async function applyOptionalReranker(query, candidates, rerankerFn, options = {}
     } else {
       for (let i = 0; i < rawOut.length; i += 1) {
         const item = rawOut[i];
-        if (!item || typeof item !== 'object') continue;
-        const sc = Number(item.score !== undefined ? item.score : item.rerankScore);
+        if (!item || typeof item !== 'object' || item.reranked === false) continue;
+        const sc = item.rerankProb ?? item.rerankScore ?? item.score;
         if (!Number.isFinite(sc)) continue;
-        if (Number.isInteger(item.index)) scoreByIndex.set(item.index, sc);
+        const index = item.index ?? (Number.isInteger(item.originalRank) ? item.originalRank - 1 : null);
+        if (Number.isInteger(index)) scoreByIndex.set(index, sc);
         if (typeof item.key === 'string') scoreByKey.set(item.key, sc);
         if (typeof item.ptr === 'string') scoreByPtr.set(item.ptr, sc);
       }
     }
 
-    const maxRrf = Math.max(1e-9, ...head.map((c) => c.score));
-    const rerankedHead = head.map((c, idx) => {
-      let rs = scoreByIndex.has(idx) ? scoreByIndex.get(idx) : null;
-      if (rs === null && scoreByKey.has(c.key)) rs = scoreByKey.get(c.key);
-      if (rs === null && c.ptr && scoreByPtr.has(c.ptr)) rs = scoreByPtr.get(c.ptr);
-      if (rs === null) return c;
-
-      const normRrf = c.score / maxRrf;
-      const clampedRs = Math.max(0, Math.min(1, rs));
-      // 严防已废止旧《墨》借 Cross-Encoder 精排诈尸
-      const fusedScore = (0.70 * clampedRs + 0.30 * normRrf) * (c.superseded ? supersededPenalty : 1.0);
-      return {
-        ...c,
-        reranked: true,
-        rerankScore: Number(clampedRs.toFixed(6)),
-        score: Number(fusedScore.toFixed(6)),
-      };
-    });
-
-    rerankedHead.sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
-      return b.rrfScore - a.rrfScore;
-    });
-
-    meta.applied = true;
-    return { candidates: [...rerankedHead, ...tail], meta };
+    const scores = head.map((c, idx) => scoreByIndex.get(idx) ?? scoreByKey.get(c.key) ?? scoreByPtr.get(c.ptr));
+    meta.applied = scores.some(Number.isFinite);
+    if (!meta.applied) meta.skipReason = 'reranker_not_applied';
+    return { scores, meta };
   } catch (err) {
     if (options.failOnRerankerError === true) throw err;
     meta.degraded = true;
     meta.error = String((err && err.message) || err).slice(0, 160);
-    return { candidates, meta };
+    return { meta };
   }
+}
+
+// Keep the submitted order until each score is attached. Ledger validity and
+// L0 boosts must already reflect the snapshot taken after the model returned.
+function applyRerankScores(candidates, { scores, meta }, penalty) {
+  if (!meta.applied) return candidates;
+  const head = candidates.slice(0, meta.topN);
+  const maxRrf = Math.max(1e-9, ...head.map(c => c.score));
+  const ranked = head.map((c, idx) => {
+    const rs = scores[idx];
+    if (!Number.isFinite(rs)) return c;
+    const clampedRs = Math.max(0, Math.min(1, rs));
+    const fusedScore = (0.70 * clampedRs + 0.30 * (c.score / maxRrf)) * (c.superseded ? penalty : 1);
+    return {
+      ...c,
+      reranked: true,
+      rerankScore: Number(clampedRs.toFixed(6)),
+      // Out-of-range plug-in scores may rank, but cannot release a hard lock.
+      rerankProb: rs >= 0 && rs <= 1 ? rs : null,
+      score: Number(fusedScore.toFixed(6)),
+    };
+  });
+  ranked.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.superseded !== b.superseded) return a.superseded ? 1 : -1;
+    return b.rrfScore - a.rrfScore;
+  });
+  return [...ranked, ...candidates.slice(meta.topN)];
 }
 
 /**
@@ -3365,6 +3432,184 @@ export async function echoHybridSearch(dbOrStore, query, options = {}) {
   return searchHybridOnConnection(db, q, options);
 }
 
+function ledgerIdForPrior(hit) {
+  for (const value of [hit.ptr, hit.key, hit.id]) {
+    const match = /^(?:墨|mo|ledger):(\d+)$/i.exec(value ?? '');
+    if (match) return Number(match[1]);
+  }
+  const id = Number(hit.moId ?? hit.rowId);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, hygiene) {
+  // Vector expansion and reranking can each yield. Resolve both candidates
+  // and advisories against one live map at each boundary.
+  const supersededMap = getSupersededMap(db);
+  const visible = tableExists(db, 'mo_ledger_visibility', true);
+  const ledgerExists = tableExists(db, 'mo_ledger', true);
+  const read = ledgerExists ? db.prepare(visible
+    ? 'SELECT m.*,v.audience,v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id=m.row_id WHERE m.row_id=?'
+    : 'SELECT * FROM mo_ledger WHERE row_id=?') : null;
+  const rows = new Map();
+  function load(id) {
+    if (!id || !read) return null;
+    if (!rows.has(id)) rows.set(id, read.get(id));
+    const row = rows.get(id);
+    return row && (!opts.since || row.t >= opts.since) && (!opts.until || row.t <= opts.until) ? row : null;
+  }
+  const warnings = new Map();
+  const resolved = new Map();
+  function keep(hit) {
+    const key = hit.ptr ?? hit.key ?? hit.id;
+    if (!resolved.has(key) || hit.score > resolved.get(key).score) resolved.set(key, hit);
+  }
+  function liveEligible(row) {
+    return row && (!viewerCtx.hasExplicitViewer || allowed({
+      audience: row.audience || 'self', scene: row.scene || 'direct',
+    }, viewerCtx.viewer)) && shouldKeepByHygiene('墨:' + row.row_id, row.text, hygiene);
+  }
+  function replacementFor(id) {
+    const targetId = resolveSupersedeTarget(supersededMap, id);
+    const row = supersededMap.has(targetId) ? null : load(targetId);
+    return liveEligible(row) ? row : null;
+  }
+  function recordWarning(item, rec, target) {
+    const id = item.rowId;
+    if (warnings.has(id) || viewerCtx.nonOwner) return;
+    warnings.set(id, {
+      oldRowId: id, oldPtr: item.ptr, oldText: item.text,
+      newRowId: target?.row_id ?? null, newPtr: target ? '墨:' + target.row_id : null,
+      newText: target?.text ?? null, validUntil: rec.validUntil, reason: rec.reason,
+      matchedSymbols: item.matchedSymbols, score: item.score,
+    });
+  }
+  // Warnings are independently matched in L0 and can survive an L0 hit cap.
+  const warningHits = warningItems.map(w => ({
+    ptr: w.oldPtr, rowId: w.oldRowId, superseded: true, matchedSymbols: w.matchedSymbols, score: w.score,
+  }));
+  for (const hit of [...hits, ...warningHits]) {
+    const id = ledgerIdForPrior(hit);
+    if (id === null) {
+      keep(hit);
+      continue;
+    }
+    const row = load(id);
+    if (!liveEligible(row)) continue;
+    const ptr = '墨:' + id;
+    const text = String(row.text || '');
+    const current = { ...hit, key: 'mo:' + id, ptr, rowId: id, text, snippet: text.slice(0, 280),
+      t: row.t, ledgerType: row.type, kind: 'mo_ledger' };
+    const rec = supersededMap.get(id);
+    if (!rec) {
+      if (!hit.superseded) keep({ ...current, superseded: false, supersededBy: null });
+      continue;
+    }
+    const target = replacementFor(id);
+    const newRowId = target?.row_id ?? null;
+    const newPtr = target ? '墨:' + newRowId : null;
+    const newText = target ? String(target.text || '') : null;
+    recordWarning(current, rec, target);
+    const historical = { ...current, category: 'superseded_warning', authority: 'ledger_superseded',
+      superseded: true, supersededBy: newRowId, validUntil: rec.validUntil, supersedeReason: rec.reason,
+      replacement: target ? { rowId: newRowId, ptr: newPtr, text: newText } : null };
+    delete historical.l0Boost;
+    keep(historical);
+    if (target) keep({
+      id: 'supersede-replacement:mo:' + newRowId, key: 'mo:' + newRowId, ptr: newPtr,
+      rowId: newRowId, text: newText, snippet: newText.slice(0, 280), t: target.t, ledgerType: target.type,
+      kind: 'mo_ledger', category: 'supersede_replacement', authority: 'ledger_active',
+      superseded: false, supersededBy: null, promotedFromSupersede: id,
+      score: hit.score, matchedSymbols: hit.matchedSymbols,
+    });
+  }
+  // Build live ref-anchor index so original log frames explicitly cited by a newly superseded ledger entry
+  // are also retired immediately (while preserving shared anchors referenced by any still-active ledger entry).
+  const liveActiveMoRefs = new Set();
+  const liveSupersededRefToMoId = new Map();
+  if (supersededMap.size > 0 && tableExists(db, 'mo_ledger')) {
+    try {
+      const refRows = db.prepare("SELECT row_id, ref FROM mo_ledger WHERE ref IS NOT NULL AND ref != ''").all();
+      for (const r of refRows) {
+        const rid = Number(r.row_id);
+        const norm = normalizeAnchorPtr(r.ref);
+        if (!norm) continue;
+        if (!supersededMap.has(rid)) liveActiveMoRefs.add(norm);
+      }
+      for (const r of refRows) {
+        const rid = Number(r.row_id);
+        if (!supersededMap.has(rid)) continue;
+        const norm = normalizeAnchorPtr(r.ref);
+        if (!norm || liveActiveMoRefs.has(norm)) continue;
+        if (!liveSupersededRefToMoId.has(norm)) liveSupersededRefToMoId.set(norm, rid);
+      }
+    } catch (err) {
+      if (isEchoReadLocked(err)) throw err;
+    }
+  }
+  let ledgerChanged = false;
+  for (const item of fused) {
+    let id = item.kind === 'mo_ledger' ? item.rowId : item.cascadedFromMoId;
+    if (id == null && item.kind !== 'mo_ledger' && item.ptr) {
+      const refMoId = liveSupersededRefToMoId.get(normalizeAnchorPtr(item.ptr));
+      if (refMoId != null) {
+        id = refMoId;
+        item.cascadedFromMoId = refMoId;
+      }
+    }
+    const rec = supersededMap.get(id);
+    if (!rec) continue;
+    const target = replacementFor(id);
+    const newRowId = target?.row_id ?? null;
+    if (item.superseded && item.supersededBy === newRowId && item.validUntil === rec.validUntil
+        && !item.l0Boost) continue;
+    ledgerChanged = true;
+    if (!item.superseded) {
+      item.score = Math.max(0, item.score - (item.l0Boost ?? 0)) * opts.supersededPenalty;
+    }
+    delete item.l0Boost;
+    item.superseded = true;
+    item.supersededBy = newRowId;
+    item.validUntil = rec.validUntil;
+    item.supersedeReason = rec.reason;
+    if (item.kind !== 'mo_ledger') {
+      const oldRow = load(id);
+      if (oldRow) recordWarning({ rowId: id, ptr: '墨:' + id, text: String(oldRow.text || ''), matchedSymbols: item.matchedSymbols, score: item.score }, rec, target);
+      continue;
+    }
+    item.authority = 'ledger_superseded';
+    recordWarning(item, rec, target);
+  }
+  const items = [...warnings.values()];
+  const primary = items[0];
+  const supersededWarning = primary ? {
+    triggered: true, count: items.length, items,
+    message: `⚠️ 命中已废止旧事实 ${primary.oldPtr}，请切勿沿用旧结论。`
+      + (primary.newPtr ? `现行有效结论为 ${primary.newPtr}：${primary.newText}` : ''),
+  } : null;
+  return { l0Hits: [...resolved.values()].sort((a, b) => b.score - a.score), supersededWarning, ledgerChanged };
+}
+
+// Priors are not an independent retrieval channel. Match by pointer as well as
+// key (fitness records can use either), and never revive superseded evidence.
+function mergeL0Priors(candidates, hits, intent, units, hygiene, k) {
+  let boosted = 0;
+  for (const hit of hits) {
+    if (hit.superseded || !hit.text || !Number.isFinite(hit.score) || hit.score <= 0) continue;
+    let item = candidates.find(c => c.key === hit.key || (hit.ptr && c.ptr === hit.ptr));
+    if (item?.superseded || item?.l0Boost) continue;
+    if (!item) {
+      if (!shouldKeepByHygiene(hit.ptr, hit.text, hygiene)) continue;
+      item = { ...hit, surface: 'l0', channels: ['l0'], ranks: {}, score: 0, rrfScore: 0,
+        vectorScore: null, rerankScore: null, overlap: evaluateTextOverlap(hit.text, intent, units) };
+      candidates.push(item);
+    }
+    item.l0Boost = Math.min(1, hit.score) * 0.08 / (k + 1);
+    item.score = Number((item.score + item.l0Boost).toFixed(6));
+    boosted++;
+  }
+  if (boosted) candidates.sort((a, b) => b.score - a.score);
+}
+
 async function searchHybridOnConnection(db, q, options) {
   const t0 = Date.now();
   const limit = Math.max(1, Math.min(50, Number.isFinite(Number(options.limit)) ? Math.trunc(Number(options.limit)) : 10));
@@ -3374,7 +3619,9 @@ async function searchHybridOnConnection(db, q, options) {
     ? options.supersededPenalty
     : (Number.isFinite(Number(genome?.supersededPenalty)) ? Number(genome.supersededPenalty) : undefined);
   const effNegationBoost = Number.isFinite(Number(genome?.negationBoost)) ? Number(genome.negationBoost) : 1.25;
-  const opts = Object.assign({}, options, { limit, ...(effSupersededPenalty !== undefined ? { supersededPenalty: effSupersededPenalty } : {}), negationBoost: effNegationBoost });
+  const supersededPenalty = Number.isFinite(Number(effSupersededPenalty))
+    ? Math.max(0.01, Math.min(0.99, Number(effSupersededPenalty))) : DEFAULT_SUPERSEDED_PENALTY;
+  const opts = { ...options, limit, supersededPenalty, negationBoost: effNegationBoost };
 
   const hasExplicitViewer = Object.prototype.hasOwnProperty.call(opts, 'viewer') && opts.viewer !== undefined;
   const viewer = resolveViewerOrDefault(opts.viewer);
@@ -3527,6 +3774,16 @@ async function searchHybridOnConnection(db, q, options) {
     batchTemplateSignatures,
   });
 
+  const priors = !nonOwner && Array.isArray(opts.l0Hits) ? opts.l0Hits : [];
+  const warnings = !nonOwner && Array.isArray(opts.l0WarningItems) ? opts.l0WarningItems : [];
+  let liveL0 = priors.length || warnings.length
+    ? refreshLedgerEvidence(db, priors, warnings, rawFusedCandidates, opts, viewerCtx, hygieneCtx) : null;
+  let ledgerChanged = liveL0?.ledgerChanged ?? false;
+  if (ledgerChanged) rawFusedCandidates.sort((a, b) => b.score - a.score);
+  if (liveL0 && opts.useL0Boost !== false) {
+    mergeL0Priors(rawFusedCandidates, liveL0.l0Hits, intent, units, hygieneCtx, effRrfK);
+  }
+
   // 3b. 融合后对全渠道候选补扫内联负路由条件（保证含内联 "不适用于:" 的对话/级联晋升条目也严格遵守条件级负路由）
   const fusedCandidates = rawFusedCandidates.filter((item) => {
     const ptr = item.ptr || item.key || '';
@@ -3535,10 +3792,21 @@ async function searchHybridOnConnection(db, q, options) {
   });
 
   // 4. 可选 P1 Cross-Encoder 精排插件槽（含 30ms 强符号高置信快轨）
-  const rerankOut = await applyOptionalReranker(q, fusedCandidates, opts.rerankerFn, { ...opts, intent });
+  const rerankOut = await collectRerankScores(q, fusedCandidates, opts.rerankerFn, { ...opts, intent });
   opts.checkCancelled?.();
   opts.signal?.throwIfAborted();
-  const rankedCandidates = rerankOut.candidates;
+  // A declined or failed reranker may also have yielded to a ledger writer.
+  if (rerankOut.meta.topN > 0 && (liveL0 || fusedCandidates.some(c => c.kind === 'mo_ledger' || c.cascadedFromMoId || c.ptr))) {
+    liveL0 = refreshLedgerEvidence(db, liveL0?.l0Hits ?? [], liveL0?.supersededWarning?.items ?? [],
+      fusedCandidates, opts, viewerCtx, hygieneCtx);
+    ledgerChanged ||= liveL0.ledgerChanged;
+  }
+  let rankedCandidates = applyRerankScores(fusedCandidates, rerankOut, supersededPenalty);
+  if (ledgerChanged) {
+    // Keep newly historical items behind active evidence, even across the rerank cutoff.
+    rankedCandidates = opts.excludeSuperseded === true ? rankedCandidates.filter(c => !c.superseded)
+      : rankedCandidates.sort((a, b) => Number(Boolean(a.superseded)) - Number(Boolean(b.superseded)));
+  }
 
   // 5. CRAG 三态自纠偏门控
   const channels = {
@@ -3558,14 +3826,9 @@ async function searchHybridOnConnection(db, q, options) {
     ...(Number.isFinite(Number(genome.cragAbstainConf)) ? { abstainConfidence: Number(genome.cragAbstainConf) } : {}),
     ...(Number.isFinite(Number(genome.cragMinLexical)) ? { minLexicalForKeep: Number(genome.cragMinLexical) } : {}),
   } : null;
-  const crag = evaluateCragGate({
-    query: q,
-    intent,
-    candidates: rankedCandidates,
-    channels,
-    thresholds: genomeCrag ? Object.assign({}, genomeCrag, opts.cragThresholds || {}) : opts.cragThresholds,
-    k: effRrfK,
-  });
+  const cragContext = { thresholds: { ...genomeCrag, ...opts.cragThresholds }, k: effRrfK };
+  const geometry = effectiveCragGeometry(rankedCandidates);
+  const crag = evaluateCragGate({ query: q, intent, candidates: rankedCandidates, geometry, ...cragContext });
 
   const cleanResultItem = (item) => ({
     key: item.key,
@@ -3577,6 +3840,11 @@ async function searchHybridOnConnection(db, q, options) {
     reranked: Boolean(item.reranked),
     rerankScore: item.rerankScore,
     vectorScore: item.vectorScore,
+    rawScore: item.rawScore,
+    zScore: item.zScore,
+    geometry: item.geometry,
+    rerankProb: item.rerankProb,
+    l0Boost: item.l0Boost,
     ...(item.hopfieldScore !== undefined && item.hopfieldScore !== null ? { hopfieldScore: Number(item.hopfieldScore.toFixed(6)) } : {}),
     channels: item.channels,
     ranks: item.ranks,
@@ -3631,6 +3899,11 @@ async function searchHybridOnConnection(db, q, options) {
       rrfK: effRrfK,
     },
     channels,
+    geometry,
+    ...(opts.includeCragEvidence ? { cragContext, cragEvidence: rankedCandidates.slice(0, limit) } : {}),
+    l0Hits: liveL0?.l0Hits ?? [],
+    supersededWarning: liveL0?.supersededWarning ?? null,
+    l0BoostApplied: rankedCandidates.some(c => c.l0Boost > 0),
     reranker: rerankOut.meta,
     crag,
     verdict: crag.verdict,
@@ -3649,6 +3922,7 @@ async function searchHybridOnConnection(db, q, options) {
     results: finalResults,
     items: finalResults,
     meta: {
+      ledgerChanged,
       hygieneFiltered: { ...hygieneCtx.filtered },
       excludedByNegativeCondition: conditionCtx.excluded,
     },

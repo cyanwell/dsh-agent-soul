@@ -333,7 +333,7 @@ test('4. 回归：Reflex 真实走 evokeMemory + 短连接只读 DB 连续多次
       });
     }
     kernel.applyFitnessAction({ verifiedHumanAction: true, id: 'log:sess-d#seq=4', action: 'pin', note: '人工硬规则' });
-    const rL0 = await kernel.recall({ sessionId: 's-ephemeral', query: 'ECONNREFUSED 3002 端口排查' });
+    const rL0 = await kernel.recall({ l0Mode: 'bypass', sessionId: 's-ephemeral', query: 'ECONNREFUSED 3002 端口排查' });
     assert.equal(rL0.ok, true);
     assert.equal(rL0.stage, 'L0', '人工置顶 L0 硬规则后应真正走 L0 脊髓反射弧短路');
     assert.equal(rL0.results[0].ptr, 'log:sess-d#seq=4');

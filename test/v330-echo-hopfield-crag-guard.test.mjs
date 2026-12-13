@@ -492,7 +492,7 @@ test('4. CRAG 零污染铁律：不计入 independentSources、不豁免 OOV 硬
     ptr: 'log:oov#seq=99',
     text: '实验室讨论了普通风扇的控制方式', // 仅蹭中 1 项“控制”，其余领域专词全缺失（domainTerms=3, 覆盖=33.3%<35%, 缺失=2）
     score: 0.01,
-    vectorScore: 0.56, // 若是 1-hop vector 会触发 strongVectorPartialDomainExempt，但 hopfield 绝不豁免！
+    vectorScore: 0.56,
     hopfieldScore: 0.89,
     channels: ['hopfield'],
     overlap: {
@@ -513,14 +513,28 @@ test('4. CRAG 零污染铁律：不计入 independentSources、不豁免 OOV 硬
   });
   assert.equal(cragOov.verdict, 'abstain', 'hopfield 候选绝不可豁免 CRAG OOV 专词硬锁');
   assert.equal(cragOov.abstained, true);
+  const rerankedHopfield = evaluateCragGate({
+    query: oovQuery, intent: oovIntent,
+    candidates: [{ ...hopOovCand, reranked: true, rerankProb: 0.95 }],
+  });
+  assert.equal(rerankedHopfield.locks.oovLock, true);
+  assert.equal(rerankedHopfield.verdict, 'abstain');
 
-  // 对照验证：相同候选若换成真实 1-hop vector 通道则受 strongVectorPartialDomainExempt 豁免，证明拦截确实针对 hopfield 生效
-  const cragVecCtrl = evaluateCragGate({
+  // 对照验证（Wave 2 双锁 CRAG 收紧）：无精排时 1-hop 裸向量也不得绕过 OOV 硬锁；
+  // 只有 1-hop vector 同时具备高置信精排（rerankProb >= 0.85）才可豁免，而 hopfield 即使带高分也绝不豁免
+  const cragVecNoRerank = evaluateCragGate({
     query: oovQuery,
     intent: oovIntent,
     candidates: [{ ...hopOovCand, channels: ['vector'] }],
   });
-  assert.notEqual(cragVecCtrl.verdict, 'abstain', '对照组：1-hop vector 在满足 strongVectorPartialDomainExempt 时正常放行');
+  assert.equal(cragVecNoRerank.verdict, 'abstain', 'Wave 2 双锁 CRAG：无精排时 1-hop vector 同样受 OOV 专词硬锁约束');
+  const cragVecWithRerank = evaluateCragGate({
+    query: oovQuery,
+    intent: oovIntent,
+    candidates: [{ ...hopOovCand, channels: ['vector'], rerankProb: 0.90, rerankScore: 0.90 }],
+    rerankerApplied: true,
+  });
+  assert.notEqual(cragVecWithRerank.verdict, 'abstain', '对照组：1-hop vector 在高置信精排（>= 0.85）下可豁免 OOV 硬锁');
 
   // 4d. 端到端 echoHybridSearch：OOV 无答案问句即使开启 enableHopfield=true 仍必须 100% 诚实弃权
   const env = buildSyntheticHopfieldDb();

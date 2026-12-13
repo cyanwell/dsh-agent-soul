@@ -3,7 +3,7 @@
 // 核心哲学：「全忆永不删 + 三级反射弧分级唤起 + 适应度自然选择降噪」
 //   - L0 · 脊髓反射弧（< 5ms，零向量、零大模型、零查询期 SQLite IO）：
 //       常驻内存倒排索引：硬约束/红线、精确符号触发器、mo_ledger_supersede 废止旧事实告警热缓存、
-//       以及由 fitnessStore 晋升的 L0_reflex 金牌记忆。命中即刻短路返回，废止旧事实附带 supersededWarning。
+//       以及由 fitnessStore 晋升的 L0_reflex 金牌记忆。默认提分并附带废止告警，仅完整硬规则匹配可直接返回。
 //   - L1 · 类 DejaVu 杏仁核直觉反射（目标 10–35ms）：
 //       复用 echoHybridSearch（三路动态 RRF + CRAG 三态门控），结合 fitnessStore 过滤 L2_dormant 吵闹记忆、
 //       温和加权高适应度活跃记忆；严格执行 CRAG 宁缺毋滥（high 静默浮现 / ambiguous 仅返门牌线索 / abstain 闭嘴）。
@@ -12,11 +12,11 @@
 //       保证全忆库中任何一条历史原话永远找得到。
 
 import { performance } from 'node:perf_hooks';
+import { isPrivilegedViewer, resolveViewerOrDefault } from '../security/audience-policy.mjs';
 import {
   classifyQueryIntent,
   echoHybridSearch,
   evaluateCragGate,
-  RRF_K,
 } from './echo-hybrid-search.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
 import { createMemoryFitnessStore, FITNESS_TIERS } from './echo-fitness.mjs';
@@ -37,6 +37,7 @@ export const REFLEX_MODES = Object.freeze({
 
 export const DEFAULT_REFLEX_CONFIG = Object.freeze({
   l0MaxHits: 8,
+  l0Mode: 'boost_only',
   l0BypassThreshold: 0.72,
   l1DefaultLimit: 8,
   l2DefaultLimit: 30,
@@ -156,16 +157,8 @@ function adaptRerankerFn(rerankerOrFn) {
   if (!rerankerOrFn) return null;
   if (typeof rerankerOrFn === 'function') return rerankerOrFn;
   if (typeof rerankerOrFn === 'object' && typeof rerankerOrFn.rerank === 'function') {
-    return async (query, candidates) => {
-      const res = await rerankerOrFn.rerank(query, candidates);
-      if (!res || !Array.isArray(res.items)) return [];
-      return res.items.map((it) => ({
-        index: Number.isInteger(it.index) ? it.index : undefined,
-        key: it.key,
-        ptr: it.ptr,
-        score: Number(it.rerankScore !== undefined ? it.rerankScore : it.score),
-      }));
-    };
+    // Preserve the response envelope so a declined rerank cannot become scores.
+    return (query, candidates) => rerankerOrFn.rerank(query, candidates);
   }
   return null;
 }
@@ -365,6 +358,7 @@ function buildPointerHintItem(item, verificationHint) {
     superseded: Boolean(item.superseded),
     supersededBy: item.supersededBy ?? null,
     validUntil: item.validUntil ?? null,
+    l0Boost: item.l0Boost,
     hintOnly: true,
     verificationHint: verificationHint || null,
   };
@@ -379,6 +373,7 @@ function buildPointerHintItem(item, verificationHint) {
  * @param {Function|object|null} [options.rerankerFn] P1 Cross-Encoder 精排函数或 createOnnxReranker() 实例
  * @param {Array<object>} [options.extraRules] 额外注入 L0 的硬约束/精确符号规则
  * @param {number} [options.l0MaxHits=8]
+ * @param {'boost_only'|'bypass'} [options.l0Mode='boost_only']
  * @param {number} [options.l0BypassThreshold=0.72]
  * @param {number} [options.l1DefaultLimit=8]
  * @param {number} [options.l2DefaultLimit=30]
@@ -397,6 +392,7 @@ export function createReflexArcEngine(options = {}) {
 
   const cfg = {
     l0MaxHits: Math.max(1, Math.trunc(Number(options.l0MaxHits ?? DEFAULT_REFLEX_CONFIG.l0MaxHits))),
+    l0Mode: options.l0Mode === 'bypass' ? 'bypass' : DEFAULT_REFLEX_CONFIG.l0Mode,
     l0BypassThreshold: Number.isFinite(Number(options.l0BypassThreshold))
       ? Number(options.l0BypassThreshold)
       : DEFAULT_REFLEX_CONFIG.l0BypassThreshold,
@@ -743,7 +739,7 @@ export function createReflexArcEngine(options = {}) {
   function reflexL0(query, opts = {}) {
     const t0 = performance.now();
     const rawQuery = String(query == null ? '' : query).trim();
-    if (!rawQuery) {
+    if (!rawQuery || (opts.viewer !== undefined && !isPrivilegedViewer(resolveViewerOrDefault(opts.viewer)))) {
       return {
         ok: true,
         level: REFLEX_LEVELS.L0,
@@ -903,6 +899,7 @@ export function createReflexArcEngine(options = {}) {
           rawHits.push({
             id: 'supersede-replacement:mo:' + info.newRowId,
             key: 'mo:' + info.newRowId,
+            rowId: info.newRowId,
             ptr: info.newPtr,
             kind: 'mo_ledger',
             category: 'supersede_replacement',
@@ -980,15 +977,11 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    // v3.2.0 解除激进短路：mode='auto' 下仅「人工硬规则（hard_constraint/pinnedHardRule）精确符号/显式触发词/直接子串命中」才短路；
-    // 其余 L0 命中（如废止告警或普通词面）绝不截断 L1，改为作为 l0Advisories / supersededWarning 旁路附加给 L1！
-    const allowBypass = opts.allowBypass !== false;
-    const hasExactHardRuleHit = hits.some((h) => {
-      if (!(h.category === 'hard_constraint' || h.pinnedHardRule === true)) return false;
-      const reasons = Array.isArray(h.matchReasons) ? h.matchReasons : [];
-      return reasons.includes('exact_symbol') || reasons.includes('trigger_phrase') || reasons.includes('direct_substring');
-    });
-    const bypassedSlowPath = allowBypass && hasExactHardRuleHit;
+    const exactHardRule = hits.some(h => h.category === 'hard_constraint' && h.pinnedHardRule
+      && h.text.trim().toLowerCase() === rawQuery.toLowerCase());
+    const threshold = opts.l0BypassThreshold ?? cfg.l0BypassThreshold;
+    const legacyBypass = (opts.l0Mode ?? cfg.l0Mode) === 'bypass' && hits[0]?.score >= threshold;
+    const bypassedSlowPath = opts.allowBypass !== false && (exactHardRule || legacyBypass);
 
     return {
       ok: true,
@@ -1042,10 +1035,16 @@ export function createReflexArcEngine(options = {}) {
       limit: fetchLimit,
       rerankerFn: undefined, // L1 绝不运行重型 Cross-Encoder，保持 10-35ms 预算
       returnAbstainedCandidates: false,
+      includeCragEvidence: true,
       offload: true,
     };
 
     const hybrid = await echoHybridSearch(dbHandle, rawQuery, hybridOpts);
+
+    const diagnostics = { crag: hybrid.crag, l0BoostApplied: Boolean(hybrid.l0BoostApplied),
+      l0Hits: hybrid.l0Hits, cragContext: hybrid.cragContext };
+    const liveWarning = hybrid.supersededWarning ?? null;
+    const evidence = new Map(hybrid.cragEvidence?.map(c => [c.key, c]));
 
     // 若底层 CRAG 已判定弃权，立刻彻底闭嘴
     if (hybrid.abstained || !Array.isArray(hybrid.results) || hybrid.results.length === 0) {
@@ -1061,7 +1060,8 @@ export function createReflexArcEngine(options = {}) {
         items: [],
         hints: [],
         filteredDormantCount: 0,
-        supersededWarning: null,
+        supersededWarning: liveWarning,
+        ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
           channels: hybrid.channels,
@@ -1113,7 +1113,8 @@ export function createReflexArcEngine(options = {}) {
         items: [],
         hints: [],
         filteredDormantCount,
-        supersededWarning: null,
+        supersededWarning: liveWarning,
+        ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
           channels: hybrid.channels,
@@ -1124,34 +1125,15 @@ export function createReflexArcEngine(options = {}) {
 
     // 若有条目被过滤或顺位调整，用权威 evaluateCragGate 复核留存候选的 CRAG 裁决（保留 weightedLexicalCoverage 与 onlyGenericHits 防漏判）
     let crag = hybrid.crag;
-    if (filteredDormantCount > 0) {
-      const intentObj = classifyQueryIntent(rawQuery);
-      const totalExact = Math.max(1, (intentObj.exactSymbols || []).length);
-      const reevalCandidates = kept.map((c) => ({
-        ...c,
-        score: c.rawHybridScore,
-        overlap: {
-          lexicalCoverage: Number(c.lexicalCoverage || 0),
-          weightedLexicalCoverage: Number(
-            c.weightedLexicalCoverage !== undefined ? c.weightedLexicalCoverage : (c.lexicalCoverage || 0),
-          ),
-          onlyGenericHits: Boolean(c.onlyGenericHits),
-          exactSymbolCoverage: intentObj.hasExactSymbols
-            ? Math.min(1, (Array.isArray(c.exactSymbolsMatched) ? c.exactSymbolsMatched.length : 0) / totalExact)
-            : 0,
-          matchedSymbols: c.exactSymbolsMatched || [],
-        },
-      }));
+    if (filteredDormantCount > 0 || kept[0]?.key !== hybrid.results[0]?.key) {
       crag = evaluateCragGate({
         query: rawQuery,
-        intent: intentObj,
-        candidates: reevalCandidates,
-        channels: hybrid.channels,
-        thresholds: opts.cragThresholds,
-        k: RRF_K,
+        candidates: kept.map(c => evidence.get(c.key) ?? c),
+        ...hybrid.cragContext,
       });
     }
 
+    diagnostics.crag = crag;
     // 严格执行 CRAG 三态输出语义
     if (crag.verdict === 'abstain' || crag.abstained) {
       return {
@@ -1166,7 +1148,8 @@ export function createReflexArcEngine(options = {}) {
         items: [],
         hints: [],
         filteredDormantCount,
-        supersededWarning: null,
+        supersededWarning: liveWarning,
+        ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
           channels: hybrid.channels,
@@ -1176,8 +1159,9 @@ export function createReflexArcEngine(options = {}) {
     }
 
     const sliced = kept.slice(0, limit);
+    if (opts.includeCragEvidence) diagnostics.cragEvidence = sliced.map(c => evidence.get(c.key) ?? c);
     const supInKept = sliced.filter((x) => x.superseded);
-    const supersededWarning = supInKept.length > 0
+    const supersededWarning = liveWarning ?? (supInKept.length > 0
       ? {
           triggered: true,
           count: supInKept.length,
@@ -1192,7 +1176,7 @@ export function createReflexArcEngine(options = {}) {
             reason: x.supersedeReason || '',
           })),
         }
-      : null;
+      : null);
 
     if (crag.verdict === 'ambiguous') {
       // ambiguous：仅返回门牌线索，不直接塞正文噪音
@@ -1211,6 +1195,7 @@ export function createReflexArcEngine(options = {}) {
         hints,
         filteredDormantCount,
         supersededWarning,
+        ...diagnostics,
         hybridMeta: {
           intent: hybrid.intent,
           channels: hybrid.channels,
@@ -1233,6 +1218,7 @@ export function createReflexArcEngine(options = {}) {
       hints: [],
       filteredDormantCount,
       supersededWarning,
+      ...diagnostics,
       hybridMeta: {
         intent: hybrid.intent,
         channels: hybrid.channels,
@@ -1283,6 +1269,7 @@ export function createReflexArcEngine(options = {}) {
       rerankTopN: Math.max(1, Math.trunc(Number(opts.rerankTopN || cfg.l2RerankTopN))),
       excludeSuperseded: false, // 深潜永远允许回看历史原话与废止链
       returnAbstainedCandidates: true,
+      useL0Boost: false,
       offload: true,
       workerHydrateLimit: limit,
     });
@@ -1366,8 +1353,12 @@ export function createReflexArcEngine(options = {}) {
       candidateLimit,
       dormantRecoveredCount,
       recoveredFromAbstained,
+      crag: hybrid.crag,
       reranker: hybrid.reranker,
-      supersededWarning,
+      supersededWarning: hybrid.supersededWarning ?? supersededWarning,
+      l0Hits: hybrid.l0Hits,
+      cragContext: hybrid.cragContext,
+      cragEvidence: hybrid.cragEvidence,
       items: enriched,
       hybridMeta: {
         intent: hybrid.intent,
@@ -1390,10 +1381,18 @@ export function createReflexArcEngine(options = {}) {
     // 1. 任何模式都先走 L0 脊髓反射弧（亚毫秒）
     const l0 = reflexL0(query, {
       limit: opts.l0Limit,
+      viewer: opts.viewer,
+      l0Mode: opts.l0Mode,
+      l0BypassThreshold: opts.l0BypassThreshold,
       allowBypass: mode !== REFLEX_MODES.DEEP && opts.forceL1 !== true,
     });
 
-    if (mode === REFLEX_MODES.REFLEX_ONLY) {
+    const flags = {
+      l0Bypassed: mode === REFLEX_MODES.REFLEX_ONLY || l0.bypassedSlowPath,
+      l0BoostApplied: false,
+    };
+
+    if (flags.l0Bypassed && mode !== REFLEX_MODES.DEEP) {
       const verdict = l0.hits.length > 0 ? 'high' : 'abstain';
       const totalMs = roundMs(performance.now() - totalStart);
       return {
@@ -1409,9 +1408,12 @@ export function createReflexArcEngine(options = {}) {
         items: l0.hits,
         hints: [],
         l0,
+        l0Hits: l0.hits,
+        ...flags,
         l1: null,
         l2: null,
         trace: {
+          ...flags,
           l0Ms: l0.latencyMs,
           l1Ms: 0,
           l2Ms: 0,
@@ -1426,42 +1428,12 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    if (mode === REFLEX_MODES.AUTO && l0.bypassedSlowPath) {
-      const totalMs = roundMs(performance.now() - totalStart);
-      return {
-        ok: true,
-        query: String(query == null ? '' : query).trim(),
-        mode,
-        levelUsed: REFLEX_LEVELS.L0,
-        verdict: 'high',
-        action: 'reflex_hit',
-        abstained: false,
-        bypassedSlowPath: true,
-        supersededWarning: l0.supersededWarning,
-        items: l0.hits,
-        hints: [],
-        l0,
-        l1: null,
-        l2: null,
-        trace: {
-          l0Ms: l0.latencyMs,
-          l1Ms: 0,
-          l2Ms: 0,
-          totalMs,
-          levelUsed: REFLEX_LEVELS.L0,
-          verdict: 'high',
-          bypassedSlowPath: true,
-          filteredDormantCount: 0,
-          dormantRecoveredCount: 0,
-          reranked: false,
-        },
-      };
-    }
-
     if (mode === REFLEX_MODES.DEEP) {
-      const l2 = await deepRecallL2(query, opts);
+      const l2 = await deepRecallL2(query, { ...opts, l0Hits: l0.hits, l0WarningItems: l0.supersededWarning?.items });
       const totalMs = roundMs(performance.now() - totalStart);
-      const mergedWarning = l0.supersededWarning || l2.supersededWarning || null;
+      const mergedWarning = l2.supersededWarning ?? null;
+      const l0Advisories = l2.l0Hits ?? [];
+      const liveL0 = { ...l0, hits: l0Advisories, advisories: l0Advisories, supersededWarning: mergedWarning };
       return {
         ok: true,
         query: String(query == null ? '' : query).trim(),
@@ -1474,10 +1446,16 @@ export function createReflexArcEngine(options = {}) {
         supersededWarning: mergedWarning,
         items: l2.items,
         hints: [],
-        l0,
+        l0: liveL0,
+        l0Hits: liveL0.hits,
+        ...flags,
         l1: null,
+        crag: l2.crag,
+        cragContext: l2.cragContext,
+        cragEvidence: l2.cragEvidence,
         l2,
         trace: {
+          ...flags,
           l0Ms: l0.latencyMs,
           l1Ms: 0,
           l2Ms: l2.latencyMs,
@@ -1492,11 +1470,16 @@ export function createReflexArcEngine(options = {}) {
       };
     }
 
-    // mode === 'auto' 且 L0 未短路 -> 进入 L1 类 DejaVu 杏仁核直觉反射，并将未短路的 L0 命中作为旁路 l0Advisories / supersededWarning 附加
-    const l1 = await reflexL1(query, opts);
+    // Merge before CRAG. Keep advisory diagnostics even if the gate abstains.
+    const useL0Boost = (opts.l0Mode ?? cfg.l0Mode) === 'boost_only';
+    const l1 = await reflexL1(query, {
+      ...opts, l0Hits: l0.hits, l0WarningItems: l0.supersededWarning?.items, useL0Boost,
+    });
+    flags.l0BoostApplied = Boolean(l1.l0BoostApplied);
     const totalMs = roundMs(performance.now() - totalStart);
-    const mergedWarning = l0.supersededWarning || l1.supersededWarning || null;
-    const l0Advisories = Array.isArray(l0.hits) ? l0.hits : [];
+    const mergedWarning = l1.supersededWarning ?? null;
+    const l0Advisories = l1.l0Hits ?? [];
+    const liveL0 = { ...l0, hits: l0Advisories, advisories: l0Advisories, supersededWarning: mergedWarning };
 
     return {
       ok: true,
@@ -1508,13 +1491,19 @@ export function createReflexArcEngine(options = {}) {
       abstained: l1.abstained,
       bypassedSlowPath: false,
       supersededWarning: mergedWarning,
+      crag: l1.crag,
+      cragContext: l1.cragContext,
+      cragEvidence: l1.cragEvidence,
       l0Advisories,
       items: l1.items,
       hints: l1.hints,
-      l0,
+      l0: liveL0,
+      l0Hits: liveL0.hits,
+      ...flags,
       l1,
       l2: null,
       trace: {
+        ...flags,
         l0Ms: l0.latencyMs,
         l1Ms: l1.latencyMs,
         l2Ms: 0,

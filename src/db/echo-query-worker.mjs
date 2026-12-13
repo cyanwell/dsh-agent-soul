@@ -179,13 +179,20 @@ export function queryHybridInWorker(db, query, options, defaultGenome) {
   };
   const observe = rest.enableVector !== false && (rest.queryVector || callbacks.embed);
   const startedAt = Date.now();
+  // An explicit split handle may switch frames independently of the meta DB.
+  const readVersion = () => {
+    const meta = readWindowObserver(db, dbPath);
+    if (!meta || !vectorDbPath) return meta;
+    const split = readWindowObserver(vectorHandle, vectorDbPath);
+    return split ? meta + '|' + split : null;
+  };
   const dispatch = (windowVersion, deadlineMs) => dispatchQuery(
     { dbPath, vectorDbPath, query, options: workerOptions, windowVersion }, callbacks, signal, deadlineMs,
   );
-  const version = observe ? readWindowObserver(db, dbPath) : null;
+  const version = observe ? readVersion() : null;
   if (!version) return dispatch(null);
   return dispatch(version).then((result) => {
-    if (!result || result.abstainReason?.startsWith('ECHO_QUERY_') || readWindowObserver(db, dbPath) === version) return result;
+    if (!result || result.abstainReason?.startsWith('ECHO_QUERY_') || readVersion() === version) return result;
     // A writer committed while this request was in flight. Re-run once using
     // the worker's own SQLite validation, without borrowing the caller stamp.
     return dispatch(null, Math.max(1, HYBRID_DEADLINE_MS - (Date.now() - startedAt)));
@@ -311,6 +318,10 @@ function serveHybridQueries() {
       if (splitPath) {
         try { vectorStore = openVectorsStore(splitPath, { readOnly: true, timeoutMs: ECHO_BUSY_TIMEOUT_MS }); }
         catch (err) { if (vectorDbPath || isEchoReadLocked(err)) throw err; }
+      }
+      if (windowVersion && vectorDbPath && vectorStore) {
+        const { setWindowObserverVersion } = await import('./echo-vector-cache.mjs');
+        setWindowObserverVersion(vectorStore.db, windowVersion);
       }
       const result = await echoHybridSearch(db, query, {
         ...options,

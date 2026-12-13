@@ -257,7 +257,7 @@ test('1. L0 脊髓反射弧：100 次查询 P95 < 5ms，精准命中硬约束、
     assert.ok(p95 < 5, `L0 P95 耗时应严格 < 5ms，实测 P95=${p95}ms (P50=${p50}ms, Max=${maxMs}ms)`);
 
     // 校验硬约束命中与短路
-    const hardRes = await engine.evokeMemory('可以把 mo_ledger 历史行删掉重写吗？', { mode: REFLEX_MODES.AUTO });
+    const hardRes = await engine.evokeMemory('可以把 mo_ledger 历史行删掉重写吗？', { mode: REFLEX_MODES.AUTO, l0Mode: 'bypass' });
     assert.equal(hardRes.levelUsed, REFLEX_LEVELS.L0);
     assert.equal(hardRes.bypassedSlowPath, true);
     assert.equal(hardRes.trace.l1Ms, 0);
@@ -342,7 +342,7 @@ test('2. 正向选择自然演化：采纳 3 次自动晋升至 L0_reflex，并�
     assert.equal(stats.L2_dormant, 0);
 
     // 订阅实时联动：无需手工重启或重建，reflexL0 立即在 < 5ms 内命中该人工硬规则！
-    const evoked = await engine.evokeMemory('氧化铝坩埚烧结保温几小时？', { mode: REFLEX_MODES.AUTO });
+    const evoked = await engine.evokeMemory('氧化铝坩埚烧结保温几小时？', { mode: REFLEX_MODES.AUTO, l0Mode: 'bypass' });
     assert.equal(evoked.levelUsed, REFLEX_LEVELS.L0);
     assert.equal(evoked.bypassedSlowPath, true);
     assert.ok(evoked.trace.l0Ms < 5);

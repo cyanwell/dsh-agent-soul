@@ -17,6 +17,7 @@ import { resolveVectorsDbForMetaDb } from '../db/vectors-store.mjs';
 import { awaitEchoAbortable, buildEchoL0InWorker, emptyEchoRecall, isEchoReadLocked, withShortEchoReadTimeout } from '../db/echo-query-worker.mjs';
 import {
   echoHybridSearch,
+  evaluateCragGate,
   setDefaultEchoGenome,
   getDefaultEchoGenome,
 } from '../db/echo-hybrid-search.mjs';
@@ -727,6 +728,8 @@ export function createEchoMemoryKernel(options = {}) {
         db: retainDb ? db : null,
         ledgerIndex: retainDb ? ledgerIndex : undefined,
         fitnessStore: legacy ? fitnessStore : neutralFitness,
+        l0Mode: options.l0Mode,
+        l0BypassThreshold: options.l0BypassThreshold,
         defaultSearchOptions: {
           genome: activeGenomeState.genome || getDefaultEchoGenome() || DEFAULT_ECHO_GENOME,
         },
@@ -831,6 +834,11 @@ export function createEchoMemoryKernel(options = {}) {
     sessionId = 'default',
     query = '',
     stage = 'auto',
+    mode,
+    l0Mode = options.l0Mode,
+    l0BypassThreshold = options.l0BypassThreshold,
+    useIsotropy = options.useIsotropy,
+    isotropyFrame = options.isotropyFrame,
     limit = 6,
     activePtrs = [],
     pagedOutPtrs = [],
@@ -873,24 +881,30 @@ export function createEchoMemoryKernel(options = {}) {
       abstainReason: reason, confidence: 0, results: [], supersededWarnings: [], ms: Date.now() - t0,
     });
     const execRecall = async (db, engine, selectedVectorDb, selection) => {
-      const effectiveMode = forceDeep || stage === 'L2'
+      const effectiveMode = forceDeep || stage === 'L2' || mode === REFLEX_MODES.DEEP
         ? REFLEX_MODES.DEEP
-        : (stage === 'L0' ? REFLEX_MODES.REFLEX_ONLY : REFLEX_MODES.AUTO);
+        : (stage === 'L0' || mode === REFLEX_MODES.REFLEX_ONLY ? REFLEX_MODES.REFLEX_ONLY : REFLEX_MODES.AUTO);
 
       signal?.throwIfAborted();
-      const rerankerFn = await awaitEchoAbortable(resolveOptionalRerankerFn(
+      const reflexOnly = effectiveMode === REFLEX_MODES.REFLEX_ONLY;
+      const rerankerFn = reflexOnly ? null : await awaitEchoAbortable(resolveOptionalRerankerFn(
         effectiveMode === REFLEX_MODES.DEEP ? 'L2' : 'L1',
         null,
       ), signal);
-      const { embedder: resolvedEmbedder } = await awaitEchoAbortable(resolveActiveEmbedder(db, embedder, selectedVectorDb, selection), signal);
+      const { embedder: resolvedEmbedder } = reflexOnly ? {} :
+        await awaitEchoAbortable(resolveActiveEmbedder(db, embedder, selectedVectorDb, selection), signal);
       signal?.throwIfAborted();
-      const vectorOptions = selectedVectorDb ? { vectorDb: selectedVectorDb } : { preferMetaOnly: true };
+      const vectorOptions = { useIsotropy, isotropyFrame,
+        ...(selectedVectorDb ? { vectorDb: selectedVectorDb } : { preferMetaOnly: true }) };
 
       let res;
       if (typeof engine.evokeMemory === 'function') {
         res = await engine.evokeMemory(q, {
           db,
           mode: effectiveMode,
+          includeCragEvidence: true,
+          l0Mode,
+          l0BypassThreshold,
           signal,
           limit: Math.max(limit + activeSet.size, limit),
           embedder: resolvedEmbedder,
@@ -906,6 +920,7 @@ export function createEchoMemoryKernel(options = {}) {
           embedder: resolvedEmbedder,
           ...vectorOptions,
           offload: true,
+          includeCragEvidence: true,
           signal,
           rerankerFn,
           viewer,
@@ -929,13 +944,17 @@ export function createEchoMemoryKernel(options = {}) {
               offload: true,
               signal,
               rerankerFn: ambigReranker,
+              l0Hits: res.l0Hits,
+              l0WarningItems: res.supersededWarning?.items,
+              useL0Boost: (l0Mode ?? 'boost_only') === 'boost_only',
+              includeCragEvidence: true,
               rerankTopN: 14,
               viewer,
               genome,
               ...(options.cragThresholds ? { cragThresholds: options.cragThresholds } : {}),
             });
             if (rerankedL1?.abstainReason === 'ECHO_QUERY_BUSY') return degradedRecall('ECHO_QUERY_BUSY');
-            if (rerankedL1 && rerankedL1.reranker && rerankedL1.reranker.applied) {
+            if (rerankedL1?.reranker?.applied || rerankedL1?.meta?.ledgerChanged) {
               res = {
                 ...res,
                 verdict: rerankedL1.verdict,
@@ -943,10 +962,15 @@ export function createEchoMemoryKernel(options = {}) {
                 abstainReason: rerankedL1.abstainReason,
                 confidence: rerankedL1.confidence,
                 crag: rerankedL1.crag,
+                cragEvidence: rerankedL1.cragEvidence,
+                cragContext: rerankedL1.cragContext,
+                supersededWarning: rerankedL1.supersededWarning,
+                l0Hits: rerankedL1.l0Hits,
+                l0BoostApplied: rerankedL1.l0BoostApplied,
                 reranker: rerankedL1.reranker,
                 results: rerankedL1.results,
                 items: rerankedL1.items,
-                trace: { ...(res.trace || {}), reranked: true },
+                trace: { ...(res.trace || {}), reranked: rerankedL1.reranker.applied },
               };
             }
           } catch { /* 精排二审异常不影响原 L1 结果 */ }
@@ -992,7 +1016,32 @@ export function createEchoMemoryKernel(options = {}) {
       else if (resolvedStage.startsWith('L2')) counters.l2DeepRecalls += 1;
       else counters.l1Recalls += 1;
 
-      const verdict = res?.verdict || res?.crag?.verdict || (filtered.length > 0 ? 'high' : 'abstain');
+      // Both Reflex paths can truncate before rawItems reaches the kernel.
+      // Recheck the delivered order against the full evidence behind each
+      // pointer, even when no further deduplication was necessary here.
+      const dropped = filtered.length < rawItems.length;
+      let crag = res?.crag;
+      if (!res?.abstained && (dropped || Array.isArray(res?.cragEvidence))) {
+        const evidence = new Map(res?.cragEvidence?.map(c => [c.key, c]));
+        crag = evaluateCragGate({
+          query: q,
+          candidates: filtered.map(c => ({ ...evidence.get(c.key), ...c })),
+          ...res?.cragContext,
+        });
+        // A downgrade must also remove any text that only a high verdict could deliver.
+        if (crag.verdict === 'ambiguous' && !resolvedStage.startsWith('L2')) {
+          for (const item of filtered) {
+            delete item.text;
+            delete item.snippet;
+            delete item.hitWindowText;
+            item.hintOnly = true;
+            item.verificationHint = crag.verificationHint;
+          }
+        }
+      }
+      const rechecked = crag !== res?.crag;
+      const verdict = (rechecked ? crag.verdict : res?.verdict ?? crag?.verdict)
+        ?? (filtered.length > 0 ? 'high' : 'abstain');
       const abstained = Boolean(res?.abstained || verdict === 'abstain' || filtered.length === 0);
       if (abstained) counters.cragAbstain += 1;
       else if (verdict === 'ambiguous') counters.cragAmbiguous += 1;
@@ -1014,17 +1063,15 @@ export function createEchoMemoryKernel(options = {}) {
       }
 
       const resolvedConfidence = Number(
-        res?.confidence
+        (rechecked ? crag.confidence : res?.confidence)
         ?? res?.l1?.confidence
         ?? res?.l2?.confidence
         ?? res?.crag?.confidence
         ?? (resolvedStage.startsWith('L0') && !abstained ? Math.min(1, Number(res?.l0?.hits?.[0]?.score) || 0.95) : 0),
       );
-      const resolvedAbstainReason = res?.abstainReason
-        || res?.l1?.abstainReason
-        || res?.l2?.abstainReason
-        || res?.crag?.abstainReason
-        || null;
+      const resolvedAbstainReason = rechecked ? crag.abstainReason : (
+        res?.abstainReason || res?.l1?.abstainReason || res?.l2?.abstainReason || crag?.abstainReason || null
+      );
 
       // ECHO v3.1 元认知盲区闭环：弃权自动记录并自检，高置信命中自动解盲
       let blindspotCheck = null;
@@ -1068,6 +1115,8 @@ export function createEchoMemoryKernel(options = {}) {
         returnedCount: abstained ? 0 : filtered.length,
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
+        l0Bypassed: Boolean(res?.l0Bypassed),
+        l0BoostApplied: Boolean(res?.l0BoostApplied),
         rerankerApplied: Boolean(resolvedReranker?.applied || res?.trace?.reranked),
         channels: resolvedChannels ? {
           fts: resolvedChannels.fts?.count || 0,
@@ -1108,6 +1157,11 @@ export function createEchoMemoryKernel(options = {}) {
         dedupedByActivePtrs: deduped,
         coldPageIns: coldIns,
         supersededWarnings,
+        crag,
+        supersededWarning: res?.supersededWarning ?? null,
+        l0Hits: res?.l0Hits ?? [],
+        l0Bypassed: trace.l0Bypassed,
+        l0BoostApplied: trace.l0BoostApplied,
         channels: resolvedChannels,
         reranker: resolvedReranker,
         results: abstained ? [] : filtered,

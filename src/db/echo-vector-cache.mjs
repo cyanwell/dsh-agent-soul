@@ -27,6 +27,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { makePtr } from './ptr.mjs';
+import { prepareIsotropyProjection } from './echo-isotropy.mjs';
 import { injectedSqlWhere, readWindowVectorState } from './echo-windows.mjs';
 import { readSnapshot, writeSnapshot, dropSnapshots } from './echo-vector-snapshot.mjs';
 
@@ -158,7 +159,7 @@ function storeFor(db) {
   return s;
 }
 
-function vectorFingerprint(db, kind, echoSourceId, modelKey, throughWordOrd = null) {
+function vectorFingerprint(db, kind, echoSourceId, modelKey, throughWordOrd = null, split = false) {
   const isWindow = kind === 'window';
   if (isWindow && !hashRegistered.has(db)) {
     // Hash the actual bytes for legacy stores and out-of-band writes. Only the
@@ -178,9 +179,11 @@ function vectorFingerprint(db, kind, echoSourceId, modelKey, throughWordOrd = nu
   const rows = isWindow
     ? db.prepare([
       'SELECT w.word_ord,w.window_ord,w.char_start,w.char_end,w.vector_dimension,',
-      'w.source_content_hash,w.vector_sha256,length(w.vector_blob) AS vector_bytes,e.content_hash,e.session,e.seq,',
+      'w.source_content_hash,w.vector_sha256,length(w.vector_blob) AS vector_bytes,',
+      split ? '' : 'e.content_hash,e.session,e.seq,',
       'echo_window_blob_sha256(w.vector_blob) AS blob_sha256',
-      'FROM echo_word_windows w LEFT JOIN echo_words e ON e.echo_source_id=w.echo_source_id AND e.word_ord=w.word_ord',
+      'FROM echo_word_windows w',
+      split ? '' : 'LEFT JOIN echo_words e ON e.echo_source_id=w.echo_source_id AND e.word_ord=w.word_ord',
       'WHERE w.echo_source_id=? AND w.model_key=?',
       throughWordOrd === null ? '' : 'AND w.word_ord<=?',
       'ORDER BY w.word_ord,w.window_ord',
@@ -334,6 +337,84 @@ function readWindowChangeStamp(db) {
 
 function sameWindowChangeStamp(a, b) {
   return a?.connection === b.connection && a.dataVersion === b.dataVersion && a.ownChanges === b.ownChanges;
+}
+
+// Raw object identity includes path, source, model and the verified A5/A6
+// revision. Appends also publish a new object, even if the backing store grew in place.
+const projections = new WeakMap();
+export function projectedWindowMatrix(raw, frame) {
+  const projection = prepareIsotropyProjection(frame, raw.sourceId, raw.modelKey, raw.dim);
+  if (!projection) throw new RangeError('Invalid isotropy projection for window matrix');
+  const { frameId, frameContentHash } = projection;
+  const hit = projections.get(raw);
+  if (hit?.frameId === frameId && hit.frameContentHash === frameContentHash) return hit;
+  const { n, dim } = raw;
+  const Storage = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer : ArrayBuffer;
+  const flat = new Float32Array(new Storage(n * dim * 4));
+  const norms = new Float64Array(new Storage(n * 8));
+  const unit = new Float32Array(dim);
+  for (let i = 0; i < n; i++) {
+    const off = i * dim;
+    const norm = raw.norms[i] || 1;
+    for (let j = 0; j < dim; j++) unit[j] = raw.flat[off+j] / norm;
+    const row = projection.project(unit, flat.subarray(off, off + dim));
+    let ss = 0;
+    for (let j = 0; j < dim; j++) ss += row[j] * row[j];
+    norms[i] = Math.sqrt(ss);
+  }
+  const view = { frameId, frameContentHash, flat, norms };
+  projections.set(raw, view);
+  return view;
+}
+
+// Split stores have no echo_words join. Keep their exact rows in the same
+// bounded LRU, and validate selected pointers against hot/archive storage later.
+export function loadSplitWindowMatrix(db, source, modelKey, dim, n) {
+  const key = 'split|' + source + '|' + modelKey;
+  const store = storeFor(db);
+  const cacheable = !strictMode() && !cacheDisabled() && !db.isTransaction;
+  const stamp = readWindowChangeStamp(db);
+  const hit = cacheable && store.entries.get(key);
+  const observer = windowObserverVersions.get(db);
+  if (hit && hit.n === n && hit.dim === dim && (sameWindowChangeStamp(hit.changeStamp, stamp)
+      || (observer !== undefined && observer === hit.observer))) return hit;
+  const fingerprint = vectorFingerprint(db, 'window', source, modelKey, null, true);
+  const stable = () => {
+    if (!sameWindowChangeStamp(stamp, readWindowChangeStamp(db))) {
+      throw Object.assign(new Error('Split windows changed during validation'), { code: 'ECHO_WINDOW_STALE' });
+    }
+  };
+  if (hit && hit.fingerprint === fingerprint && hit.n === n && hit.dim === dim) {
+    stable();
+    hit.changeStamp = stamp;
+    hit.observer = observer;
+    touchStoreEntry(store, key, hit);
+    return hit;
+  }
+  const start = Date.now();
+  const flat = new Float32Array(n * dim), norms = new Float64Array(n);
+  const locations = [];
+  const rows = db.prepare(`SELECT word_ord,window_ord,char_start,char_end,source_content_hash,vector_dimension,vector_blob
+    FROM echo_word_windows WHERE echo_source_id=? AND model_key=? ORDER BY word_ord,window_ord`);
+  for (const row of rows.iterate(source, modelKey)) {
+    const i = locations.length;
+    if (i >= n || row.vector_dimension !== dim || row.vector_blob?.byteLength !== dim * 4) {
+      throw Object.assign(new Error('Invalid split window'), { code: 'ECHO_WINDOW_CORRUPT' });
+    }
+    const bytes = row.vector_blob;
+    new Uint8Array(flat.buffer, i * dim * 4, dim * 4).set(bytes);
+    let ss = 0;
+    for (let j = 0; j < dim; j++) ss += flat[i * dim + j] ** 2;
+    norms[i] = Math.sqrt(ss);
+    locations.push({ wordOrd: row.word_ord, windowOrd: row.window_ord, charStart: row.char_start,
+      charEnd: row.char_end, sourceContentHash: row.source_content_hash });
+  }
+  stable();
+  if (locations.length !== n) throw Object.assign(new Error('Split windows changed'), { code: 'ECHO_WINDOW_STALE' });
+  const raw = { flat, norms, locations, dim, n, sourceId: source, modelKey, fingerprint, changeStamp: stamp, observer,
+    checkedAt: Date.now(), buildMs: Date.now() - start };
+  if (cacheable) setStoreEntry(store, key, raw);
+  return raw;
 }
 
 export function loadWindowMatrix(db, echoSourceId, modelKey) {

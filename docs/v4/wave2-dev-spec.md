@@ -88,7 +88,7 @@ prerequisite: Wave 1 审计通过并合入 v4-dev
 | `src/db/echo-query-worker.mjs` | GPT |
 | `src/memory/echo-kernel.mjs` | GPT |
 | `tools/bench-isotropy-ab.mjs`（新建） | GPT |
-| `test/v4-w2-*.test.mjs`（新建）及因 L0 默认改为 `boost_only` 需更新显式模式的旧测试（须逐条说明） | GPT |
+| `test/v4-w2-*.test.mjs`（新建）及因 L0 默认改为 `boost_only` 或双锁 CRAG 收紧需更新显式对照的旧测试（含 `test/v330-echo-hopfield-crag-guard.test.mjs`，须逐条说明且同步强化高分 Hopfield 不可豁免断言） | GPT |
 | `native/**`、`src/aurabot/**`、`src/agent/loop.mjs`、`src/agent/context-manager.mjs`、`test/v4-w0-audit-*.test.mjs` | ReadOnly |
 
 ## DS4 必须新增的测试

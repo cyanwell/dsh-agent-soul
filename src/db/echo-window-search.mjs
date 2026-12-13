@@ -16,7 +16,8 @@
 //     每个 BLOB 构造一个 Uint8Array —— 21 万次分配，不是磁盘。）
 //   现在向量矩阵由 echo-vector-cache.mjs 常驻内存：首次 ~8.7s，之后 **~0.3s**。
 
-import { loadWindowMatrix, assertFreshRows, readEchoAuthority, strictMode } from './echo-vector-cache.mjs';
+import { loadWindowMatrix, loadSplitWindowMatrix, projectedWindowMatrix, assertFreshRows, readEchoAuthority, strictMode } from './echo-vector-cache.mjs';
+import { loadActiveIsotropyFrame, prepareIsotropyProjection, computeZScore } from './echo-isotropy.mjs';
 import { searchTernaryKernel, isTernaryEnabled } from './echo-ternary-client.mjs';
 // 2026-11-27: parallel scoring. Falls back to the serial loop whenever the fast path
 // is unavailable, so this import can never make a search fail.
@@ -115,6 +116,35 @@ function resolveWindowHitPtr(metaDb, libraryDir, namespace, echoSourceId, wordOr
   return null;
 }
 
+function resolveFrame(db, options, dim) {
+  if (options.useIsotropy === false) return null;
+  const { echoSourceId, modelKey, isotropyFrame } = options;
+  const frame = isotropyFrame ?? loadActiveIsotropyFrame(db, echoSourceId, modelKey, dim);
+  return prepareIsotropyProjection(frame, echoSourceId, modelKey, dim);
+}
+
+function geometry(frame) {
+  const { frameId, whitenK, whitenEps, noiseMean, noiseStd } = frame || {};
+  return { mode: frame ? 'softwhite' : 'raw', frameId: frameId ?? null, whitenK: whitenK ?? 0,
+    whitenEps: whitenEps ?? null, noiseMean: noiseMean ?? null, noiseStd: noiseStd ?? null };
+}
+
+function scanProjected(raw, query, frame) {
+  const { n, dim } = raw;
+  let ss = 0;
+  for (let j = 0; j < dim; j++) ss += query[j] * query[j];
+  const norm = Math.sqrt(ss) || 1;
+  const view = projectedWindowMatrix(raw, frame);
+  const projected = frame.project(Float32Array.from(query, x => x / norm));
+  const scores = scanMatrix(view, projected, n, dim);
+  const diagnostic = i => {
+    let dot = 0;
+    for (let j = 0; j < dim; j++) dot += query[j] * raw.flat[i * dim + j];
+    return { rawScore: raw.norms[i] ? dot / (norm * raw.norms[i]) : 0, zScore: computeZScore(scores[i], frame) };
+  };
+  return { scores, diagnostic };
+}
+
 function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
   const modelKey = options.modelKey;
   const echoSourceId = options.echoSourceId;
@@ -170,13 +200,19 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
   const namespace = (srcMeta && srcMeta.namespace) || 'log';
   const libraryDir = options.libraryDir || resolveLibraryDirFromMetaDb(metaDb);
 
-  const twoStage = searchVectorsTwoStage(vecDb, queryVector, {
-    modelKey,
-    table: 'echo_word_windows',
-    echoSourceId,
-    topK: limit,
-    coarseK: options.coarseK,
-  });
+  const frame = extStats.count >= 32 ? resolveFrame(vecDb, options, dim) : null;
+  let twoStage;
+  if (frame) {
+    const raw = loadSplitWindowMatrix(vecDb, echoSourceId, modelKey, dim, extStats.count);
+    const { scores, diagnostic } = scanProjected(raw, queryVector, frame);
+    const picks = topKIndices(raw.n, limit, scores, (a, b) => scores[b] - scores[a] || a - b);
+    twoStage = { mode: 'float32', totalScanned: raw.n,
+      results: picks.map(i => ({ ...raw.locations[i], score: scores[i], ...diagnostic(i) })) };
+  } else {
+    twoStage = searchVectorsTwoStage(vecDb, queryVector, {
+      modelKey, table: 'echo_word_windows', echoSourceId, topK: limit, coarseK: options.coarseK,
+    });
+  }
 
   const results = [];
   try {
@@ -185,6 +221,8 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
       if (!loc) continue;
       results.push({
         score: r.score,
+        rawScore: r.rawScore ?? r.score,
+        zScore: r.zScore ?? null,
         ptr: loc.ptr,
         wordOrd: r.wordOrd,
         windowOrd: r.windowOrd,
@@ -211,6 +249,7 @@ function searchWindowInExternalVecDb(metaDb, vecDb, queryVector, options) {
     granularity: 'sentence-window',
     store: 'vectors.sqlite',
     mode: twoStage.mode,
+    geometry: geometry(frame),
     scanned: twoStage.totalScanned,
     authority: {
       sourceId: authority.sourceId,
@@ -272,29 +311,10 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
   //   陈旧/损坏检测在构建时做，错误码与旧实现一致（ECHO_WINDOW_STALE / CORRUPT / SOURCE_EMPTY）。
   const m = loadWindowMatrix(db, echoSourceId, modelKey);
 
-  // 查询向量归一化（存储端已归一化，点积即余弦；输入不一定归一，这里归一）。
-  let qn = 0;
-  for (let i = 0; i < dim; i += 1) qn += q[i] * q[i];
-  const qnorm = Math.sqrt(qn) || 1;
-
-  const { n, flat, norms, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs } = m;
-
-  // 分数：与旧实现同一累加顺序（i 从 0 到 dim-1，float64 累加），
-  // 模长在建缓存时算好 —— 所以分数与旧口径**逐位相同**。
-  // ★ 2026-11-27：并行打分。每个 worker 跑的算式与下面这段**一模一样**（同样的
-  //   累加顺序、同样的除法），所以分数逐位相同；不同的只是谁算哪几行。
-  //   拿不到共享矩阵 / worker 起不来 / 超时 → 一律回落到串行，绝不改变结果。
-  const parallel = parallelScores(flat, norms, n, dim, q);
-  const scores = parallel || new Float64Array(n);
-  if (!parallel) {
-    for (let k = 0; k < n; k += 1) {
-      const off = k * dim;
-      let dot = 0;
-      for (let i = 0; i < dim; i += 1) dot += q[i] * flat[off + i];
-      const vnorm = norms[k];
-      scores[k] = vnorm === 0 ? 0 : dot / (qnorm * vnorm);
-    }
-  }
+  const { n, wordOrd, windowOrd, charStart, charEnd, sessions, sessionIds, seqs } = m;
+  const frame = n >= 32 ? resolveFrame(db, options, dim) : null;
+  const { scores, diagnostic } = frame ? scanProjected(m, q, frame)
+    : { scores: scanMatrix(m, q, n, dim) };
 
   // 指针字符串只在需要比较或入选时生成（相等分数很罕见）。
   const ptrCache = new Map();
@@ -319,6 +339,7 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
 
   const results = picked.map((k) => ({
     score: scores[k],
+    ...(diagnostic ? diagnostic(k) : { rawScore: scores[k], zScore: null }),
     ptr: ptrOf(k),
     wordOrd: wordOrd[k],
     windowOrd: windowOrd[k],
@@ -326,7 +347,32 @@ function searchWindowVectorsInMeta(db, queryVector, options = {}, storeLabel = '
     charEnd: charEnd[k],
   }));
 
-  return { modelKey, granularity: 'sentence-window', store: storeLabel, scanned: n, authority: { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId:'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation }, generation: authority.generation, state: authority.state, results };
+  return { modelKey, granularity: 'sentence-window', geometry: geometry(frame), store: storeLabel, scanned: n, authority: { sourceId:authority.sourceId, generation:authority.generation, state:authority.state, snapshotId:'window:' + authority.sourceId + ':' + modelKey + ':g' + authority.generation }, generation: authority.generation, state: authority.state, results };
+}
+
+function scanMatrix({ flat, norms }, q, n, dim) {
+  let qn = 0;
+  for (let i = 0; i < dim; i += 1) qn += q[i] * q[i];
+  const qnorm = Math.sqrt(qn) || 1;
+
+  // 分数：与旧实现同一累加顺序（i 从 0 到 dim-1，float64 累加），
+  // 模长在建缓存时算好 —— 所以分数与旧口径**逐位相同**。
+  // ★ 2026-11-27：并行打分。每个 worker 跑的算式与下面这段**一模一样**（同样的
+  //   累加顺序、同样的除法），所以分数逐位相同；不同的只是谁算哪几行。
+  //   拿不到共享矩阵 / worker 起不来 / 超时 → 一律回落到串行，绝不改变结果。
+  const parallel = parallelScores(flat, norms, n, dim, q);
+  const scores = parallel || new Float64Array(n);
+  if (!parallel) {
+    for (let k = 0; k < n; k += 1) {
+      const off = k * dim;
+      let dot = 0;
+      for (let i = 0; i < dim; i += 1) dot += q[i] * flat[off + i];
+      const vnorm = norms[k];
+      scores[k] = vnorm === 0 ? 0 : dot / (qnorm * vnorm);
+    }
+  }
+
+  return scores;
 }
 
 function resolveDbFilePath(db) {
@@ -526,7 +572,8 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
     }
 
     // 仅支持 64 维对齐向量走位切片三进制内核（其余维度静默回落同步版）
-    if (dim < 64 || (dim % 64) !== 0) {
+    // The native coarse index is raw. Select the exact float path before dispatch.
+    if (dim < 64 || dim % 64 !== 0 || resolveFrame(useExternal ? activeVecDb : db, options, dim)) {
       return searchWindowVectors(db, queryVector, options);
     }
 
@@ -575,6 +622,7 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
         granularity: 'sentence-window',
         store: useExternal ? 'vectors.sqlite (ternary-t0)' : 'meta.sqlite (ternary-t0)',
         mode: 'ternary-t0',
+        geometry: geometry(null),
         scanned: Number(ternaryRes.scanned) || 0,
         ternary: {
           simdTier: ternaryRes.simdTier || null,
@@ -592,7 +640,7 @@ export async function searchWindowVectorsAsync(db, queryVector, options = {}) {
         },
         generation: authority.generation,
         state: authority.state,
-        results,
+        results: results.map(hit => ({ ...hit, rawScore: hit.score, zScore: null })),
       };
     }
   } finally {
