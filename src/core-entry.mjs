@@ -62,7 +62,7 @@ import { SessionStore } from './session/store.mjs';
 import { ToolRegistry } from './tools/registry.mjs';
 import { LlmClient, isKeylessProfile } from './llm/client.mjs';
 import { AgentLoop } from './agent/loop.mjs';
-import { createServer, RESTART_EXIT_CODE } from './web/server.mjs';
+import { createServer, RESTART_EXIT_CODE, resolveRustAurabotProxyTimeoutMs } from './web/server.mjs';
 // ★ 2026-11-22：外层鉴权闸要用 createAuth + needsAuth（见 :1106 那一段的长注释）
 import { createAuth, needsAuth } from './web/auth.mjs';
 import { hostAllowed, rejectHost } from './web/host-guard.mjs';
@@ -154,7 +154,7 @@ import { createDshHarnessPlugin } from './plugins/dsh-harness-plugin.mjs';
 import { createPeerWatchdogPlugin } from './plugins/peer-watchdog-plugin.mjs';
 import { createFederationMesh } from './federation/mesh.mjs';
 import { createSessionRouter } from './federation/session-router.mjs';
-import { isFederationPath, handleFederationApi } from './federation/http.mjs';
+import { isFederationPath, isWave7FederationPath, handleFederationApi } from './federation/http.mjs';
 import { createHmmActiveDispatcher } from './organs/hmm-active-dispatcher.mjs';
 import { setMcpToolDeps, setAurabotGlobalTools } from './adapters/mcp-tools.mjs';
 // ★ 2026-11-13：echo 体检页（照 v3 的 dsh-soul-echo，15 项）。
@@ -1907,7 +1907,9 @@ server.on('request', (req, res) => {
         .catch(() => { try { res.destroy(); } catch {} });
       return;
     }
-    if (isFederationPath(p0)) {
+    // P0-5：放行 Wave 7 跨宿主协调路由（/api/federation/jobs*、/api/federation/coordination/*），
+    // 让其准确落入 server.mjs 的完整 coordinationEngine + Wave 7 Origin/Identity 安全校验层
+    if (isFederationPath(p0) && !isWave7FederationPath(p0)) {
       Promise.resolve(handleFederationApi(req, res, p0, {
         mesh: federationMesh,
         sessionRouter,
@@ -2046,7 +2048,7 @@ server.on('request', (req, res) => {
             parsedBody = {};
           }
         }
-        kernel.aurabotApiWithStatus(m, sub, parsedBody, 8000)
+        kernel.aurabotApiWithStatus(m, sub, parsedBody, resolveRustAurabotProxyTimeoutMs(subPathRaw))
           .then((r) => {
             if (!r || !r.statusCode) {
               return sendOut(502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由无响应' });
@@ -2060,7 +2062,7 @@ server.on('request', (req, res) => {
       });
       return;
     }
-    if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir })) return;
+    if (handleAurabotStatus(req, res, { dir: canonicalAurabotDir, runtimeStatus: getAurabotStatusSnapshot })) return;
   } catch {
     // 端点自己出错不许把正常路由带下去；落到下面照常处理（会被当未知路由 404）
   }

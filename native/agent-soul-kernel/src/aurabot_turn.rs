@@ -3325,7 +3325,7 @@ mod tests {
 
         // 3. 授予有效 Rust 租约后，presenceCoreOutbox=true 走 Core Outbox 命令协议且绝不旁路直调 OneBot
         let now = now_millis();
-        rt.acquire_rust_presence_lease("onebot:onebot", 1, 60_000, now)
+        rt.acquire_rust_presence_lease("qq_onebot", 1, 60_000, now)
             .expect("acquire lease");
 
         let queued_res = gw

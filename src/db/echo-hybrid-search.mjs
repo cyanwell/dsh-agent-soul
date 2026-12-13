@@ -3096,7 +3096,7 @@ export function evaluateCragGate({
   // 综合信心分 [0, 1]（使用去泛词加权覆盖率防止泛化问句靠通用词虚高）
   const lexPart = weightedLexicalCoverage;
   const symPart = intent.hasExactSymbols ? exactSymbolCoverage : weightedLexicalCoverage;
-  const vecPart = soft ? (topZ >= th.abstainZMin ? Math.min(1, topZ / th.highZMin) : 0)
+  const vecPart = soft ? Math.max(0, Math.min(1, (topZ ?? 0) / th.highZMin))
     : Math.max(0, Math.min(1, vectorCosine));
   const rerankPart = rerankScore !== null ? Math.max(0, Math.min(1, rerankScore)) : 0;
 

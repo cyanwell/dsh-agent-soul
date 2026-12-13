@@ -18,6 +18,7 @@
 //   唯一的副作用在 start() 里（那一处单独的注释标出来了）。
 // ============================================================================
 
+import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { openStore, isReadonlyFlag } from './store.mjs'
@@ -44,6 +45,7 @@ import { createBridgeEventsCounter } from './ingress-bridge-count.mjs'
 import { buildStatus } from './status.mjs'
 import { EVENT_WRITE_DOMAIN } from '../security/write-manifest.mjs'
 import { createChannelLeaseManager } from '../presence/lease.mjs'
+import { loadPresenceConfig } from '../presence/config.mjs'
 
 export const MODES = Object.freeze({ off: 'off', directWs: 'direct-ws', bridgeEvents: 'bridge-events' })
 export const MODE_LIST = [MODES.off, MODES.directWs, MODES.bridgeEvents]
@@ -504,8 +506,52 @@ export function createEventsIngress (opts = {}) {
     //   这一步只读账 + 写幂等的事件账，不做任何网络动作。
     try { deriver.derive() } catch { /* 同上：派生失败不阻止接入启动 */ }
 
+  /**
+   * 判定 OneBot 通道首选所有权（P0-3b）：
+   * 1. 优先读取 <dataDir>/presence/config.json 的 runtime.preferredOwner；
+   * 2. 若规范配置不存在，则兼容读取旧 <dataDir>/aurabot/config.json（或环境变量指定目录）的 rustDirectWs；
+   * 3. 亦兼容内存 config.presence.runtime.preferredOwner 显式覆写；默认 'core_direct_ws'。
+   */
+  function resolvePreferredOwner () {
+    const memPref = config && config.presence && config.presence.runtime && config.presence.runtime.preferredOwner
+    if (memPref === 'rust_connector' || memPref === 'core_direct_ws') {
+      return memPref
+    }
+    const cfgDataDir = String((config && config.dataDir) || '').trim()
+    if (cfgDataDir) {
+      try {
+        const loaded = loadPresenceConfig({ dataDir: cfgDataDir })
+        if (loaded && loaded.exists && loaded.config && loaded.config.runtime) {
+          return loaded.config.runtime.preferredOwner === 'rust_connector' ? 'rust_connector' : 'core_direct_ws'
+        }
+      } catch { /* ignore read error and fall back */ }
+    }
+    const legacyCandidates = []
+    if (opts.aurabotConfigPath) legacyCandidates.push(String(opts.aurabotConfigPath))
+    if (cfgDataDir) legacyCandidates.push(path.join(cfgDataDir, 'aurabot', 'config.json'))
+    if (env && env.AGENT_SOUL_AURABOT_DIR) legacyCandidates.push(path.join(String(env.AGENT_SOUL_AURABOT_DIR), 'config.json'))
+    if (env && env.AURABOT_DATA_DIR) legacyCandidates.push(path.join(String(env.AURABOT_DATA_DIR), 'config.json'))
+    for (const fp of legacyCandidates) {
+      try {
+        if (!fp || !fs.existsSync(fp)) continue
+        const raw = JSON.parse(fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, ''))
+        if (raw && typeof raw === 'object') {
+          if (
+            raw.rustDirectWs === true
+            || (raw.snowluma && typeof raw.snowluma === 'object' && raw.snowluma.rustDirectWs === true)
+            || (raw.onebot && typeof raw.onebot === 'object' && raw.onebot.rustDirectWs === true)
+          ) {
+            return 'rust_connector'
+          }
+          break
+        }
+      } catch { /* ignore unreadable legacy config */ }
+    }
+    return 'core_direct_ws'
+  }
+
     if (resolved.mode === MODES.directWs) {
-      // P0-01：Core 旧 direct-ws 建连前强制检查并申请单一所有权通道租约，杜绝与 rust_connector 双消费裂脑
+      // P0-01 / P0-3b：Core 旧 direct-ws 建连前先按单一所有权仲裁 preferredOwner，再申请通道租约，杜绝与 rust_connector 抢租/双消费裂脑
       if (!leaseManager) {
         const cfgDataDir = String((config && config.dataDir) || '').trim()
         leaseManager = createChannelLeaseManager({
@@ -515,75 +561,103 @@ export function createEventsIngress (opts = {}) {
         })
       }
       const leaseChannelId = String(ob.channelId || 'qq_onebot').trim() || 'qq_onebot'
-      const leaseInstanceId = 'core-events-' + bootId
-      const leaseTtlMs = Math.max(5000, Math.min(300_000, Number(ob.leaseTtlMs) || 30_000))
-      const acq = leaseManager.acquire({
-        channelId: leaseChannelId,
-        runtime: 'core_direct_ws',
-        instanceId: leaseInstanceId,
-        configVersion: 1,
-        ttlMs: leaseTtlMs,
-        transportConnected: false,
-      })
-      if (!acq || !acq.ok) {
+      const preferredOwner = resolvePreferredOwner()
+      if (preferredOwner === 'rust_connector') {
+        const currentHolder = (leaseManager && typeof leaseManager.getLease === 'function')
+          ? leaseManager.getLease(leaseChannelId)
+          : null
         leaseYield = {
           channelId: leaseChannelId,
-          code: (acq && acq.code) || 'CHANNEL_LEASE_CONFLICT',
-          holder: (acq && acq.activeLease) || null,
+          code: 'PREFERRED_OWNER_RUST_CONNECTOR',
+          preferredOwner: 'rust_connector',
+          delegatedTo: 'rust_connector',
+          holder: currentHolder,
           at: new Date(now()).toISOString(),
         }
-        log('[events] 通道租约让权（fail-closed）：channel=' + leaseChannelId + ' code=' + leaseYield.code + '，放弃 direct-ws 建连')
+        log('[events] 通道 ' + leaseChannelId + ' 已由 rust_connector 托管（preferredOwner=rust_connector），core_direct_ws 主动让权不抢占租约')
       } else {
-        leaseYield = null
-        directWsLease = {
+        const leaseInstanceId = 'core-events-' + bootId
+        const leaseTtlMs = Math.max(5000, Math.min(300_000, Number(ob.leaseTtlMs) || 30_000))
+        const acq = leaseManager.acquire({
           channelId: leaseChannelId,
           runtime: 'core_direct_ws',
           instanceId: leaseInstanceId,
-          leaseEpoch: acq.leaseEpoch,
-          leaseHandle: acq.leaseHandle,
+          configVersion: 1,
           ttlMs: leaseTtlMs,
-        }
-        onebot = createOneBotIngress({
-          store,
-          url: String(ob.wsUrl || ''),
-          tokenProvider: async () => token,
-          allow: ob.allow,
-          maxReconnect: Number(ob.maxReconnect) || 3,
-          backoffMs: Array.isArray(ob.backoffMs) ? ob.backoffMs : [250, 500, 1000],
-          selfId: ob.selfId || '',
-          bootId,
-          redact,
-          log,
-          now,
-          onFlush,
-          transport,
-          onAurabotEvent,
-          // ★★ 2026-11-12：notice 旁路 —— 只记「谁戳了她」，不进帧账。
-          //   判据：target_id 是自己 → 有人戳了她 → 记下这个人。
-          //   ★ 群聊记 group_id；私聊没 group_id 就不记（私聊戳回去本来不需要目标）。
-          onNotice: (n) => {
-            try { engage.notePokeNotice(n) } catch (e) { log('[engage] 记 pokers 失败：' + String((e && e.message) || e)) }
-          },
+          transportConnected: false,
         })
-        const renewIntervalMs = Math.max(2000, Math.floor(leaseTtlMs / 3))
-        directWsLeaseTimer = setInterval(() => {
-          if (!directWsLease || !leaseManager) return
-          const r = leaseManager.renew({
-            channelId: directWsLease.channelId,
-            runtime: directWsLease.runtime,
-            instanceId: directWsLease.instanceId,
-            leaseEpoch: directWsLease.leaseEpoch,
-            leaseHandle: directWsLease.leaseHandle,
-            ttlMs: directWsLease.ttlMs,
-            transportConnected: Boolean(onebot && typeof onebot.snapshot === 'function' && onebot.snapshot().state === 'connected'),
-          })
-          if (!r || !r.ok) {
-            log('[events] direct-ws 租约续约失败（code=' + ((r && r.code) || 'LEASE_LOST') + '），断开连接防双消费者裂脑')
-            if (onebot) { try { onebot.stop() } catch {} }
-            releaseDirectWsLease()
+        if (!acq || !acq.ok) {
+          leaseYield = {
+            channelId: leaseChannelId,
+            code: (acq && acq.code) || 'CHANNEL_LEASE_CONFLICT',
+            preferredOwner,
+            holder: (acq && acq.activeLease) || null,
+            at: new Date(now()).toISOString(),
           }
-        }, renewIntervalMs)
-        if (directWsLeaseTimer.unref) directWsLeaseTimer.unref()
+          log('[events] 通道租约让权（fail-closed）：channel=' + leaseChannelId + ' code=' + leaseYield.code + '，放弃 direct-ws 建连')
+        } else {
+          leaseYield = null
+          directWsLease = {
+            channelId: leaseChannelId,
+            runtime: 'core_direct_ws',
+            instanceId: leaseInstanceId,
+            leaseEpoch: acq.leaseEpoch,
+            leaseHandle: acq.leaseHandle,
+            ttlMs: leaseTtlMs,
+          }
+          const renewDirectWsLease = (connectedOverride) => {
+            if (!directWsLease || !leaseManager) return null
+            const isConnected = connectedOverride !== undefined
+              ? Boolean(connectedOverride)
+              : Boolean(onebot && typeof onebot.snapshot === 'function' && onebot.snapshot().state === 'connected')
+            const r = leaseManager.renew({
+              channelId: directWsLease.channelId,
+              runtime: directWsLease.runtime,
+              instanceId: directWsLease.instanceId,
+              leaseEpoch: directWsLease.leaseEpoch,
+              leaseHandle: directWsLease.leaseHandle,
+              ttlMs: directWsLease.ttlMs,
+              transportConnected: isConnected,
+            })
+            if (!r || !r.ok) {
+              log('[events] direct-ws 租约续约失败（code=' + ((r && r.code) || 'LEASE_LOST') + '），断开连接防双消费者裂脑')
+              if (onebot) { try { onebot.stop() } catch {} }
+              releaseDirectWsLease()
+            }
+            return r
+          }
+          onebot = createOneBotIngress({
+            store,
+            url: String(ob.wsUrl || ''),
+            tokenProvider: async () => token,
+            allow: ob.allow,
+            maxReconnect: Number(ob.maxReconnect) || 3,
+            backoffMs: Array.isArray(ob.backoffMs) ? ob.backoffMs : [250, 500, 1000],
+            selfId: ob.selfId || '',
+            bootId,
+            redact,
+            log,
+            now,
+            onFlush,
+            transport,
+            onAurabotEvent,
+            // P0-3c：OneBot WS open/close/error 状态变化时立即触发一次 renew 刷新租约 transportConnected
+            onStateChange: (ev) => {
+              renewDirectWsLease(Boolean(ev && ev.connected))
+            },
+            // ★★ 2026-11-12：notice 旁路 —— 只记「谁戳了她」，不进帧账。
+            //   判据：target_id 是自己 → 有人戳了她 → 记下这个人。
+            //   ★ 群聊记 group_id；私聊没 group_id 就不记（私聊戳回去本来不需要目标）。
+            onNotice: (n) => {
+              try { engage.notePokeNotice(n) } catch (e) { log('[engage] 记 pokers 失败：' + String((e && e.message) || e)) }
+            },
+          })
+          const renewIntervalMs = Math.max(2000, Math.min(10_000, Math.floor(leaseTtlMs / 3)))
+          directWsLeaseTimer = setInterval(() => {
+            renewDirectWsLease()
+          }, renewIntervalMs)
+          if (directWsLeaseTimer.unref) directWsLeaseTimer.unref()
+        }
       }
     }
     // lead-relay 是**另一条**只读访问（不在互斥范围内：它读的是文件，不占 WS）。

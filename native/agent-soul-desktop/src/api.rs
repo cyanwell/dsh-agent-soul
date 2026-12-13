@@ -1006,10 +1006,7 @@ impl ApiHub {
                 .finish();
 
             let candidates: Vec<String> = match mode {
-                SearchMode::RustKernel => vec![
-                    format!("/api/kernel/search?{encoded}"),
-                    format!("/api/sessions/search?{encoded}"),
-                ],
+                SearchMode::RustKernel => vec![format!("/api/sessions/search?{encoded}")],
                 _ => vec![format!("/api/search?{encoded}")],
             };
 
@@ -1529,10 +1526,10 @@ impl ApiHub {
         let cfg = Arc::clone(&self.cfg);
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            // 优先 /api/dualcore/status，若 404 自动回退到 peer-watchdog 插件动态路由 /api/p/watchdog/status
+            // 优先 peer-watchdog 插件真实路由 /api/p/watchdog/status，仅 404 时兼容回退旧路径 /api/dualcore/status
             let mut last_err = String::from("双核看护接口不可用");
             let mut parsed: Option<DualCoreStatusResponse> = None;
-            for path in ["/api/dualcore/status", "/api/p/watchdog/status"] {
+            for path in ["/api/p/watchdog/status", "/api/dualcore/status"] {
                 match http_request(&cfg, Method::GET, path, None, Duration::from_secs(4)).await {
                     Ok((st, body)) if st.is_success() => {
                         match serde_json::from_slice::<DualCoreStatusResponse>(&body) {
@@ -1565,7 +1562,7 @@ impl ApiHub {
             let t0 = Instant::now();
             let mut last_err = String::from("双核探测接口不可用");
             let mut outcome: Option<(bool, String)> = None;
-            for path in ["/api/dualcore/probe", "/api/p/watchdog/probe"] {
+            for path in ["/api/p/watchdog/probe", "/api/dualcore/probe"] {
                 match http_request(
                     &cfg,
                     Method::POST,
@@ -4807,22 +4804,34 @@ impl ApiHub {
         });
     }
 
-    /// 列出全部 Swarm 军团（优先 `GET /api/swarms`，404 回退 `/api/p/soul-swarm/overview`）。
+    /// 列出全部 Swarm 军团（优先插件真实路由 `GET /api/p/soul-swarm/overview`，仅 404 回退旧 `/api/swarms`）。
     #[allow(dead_code)]
     pub fn list_swarms(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res = match http_request(&cfg, Method::GET, "/api/swarms", None, Duration::from_secs(6)).await {
+            let res = match http_request(
+                &cfg,
+                Method::GET,
+                "/api/p/soul-swarm/overview",
+                None,
+                Duration::from_secs(6),
+            )
+            .await
+            {
                 Ok((status, body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<SwarmOverviewResponse>(status, &body, "/api/swarms")
+                    parse_lenient_response::<SwarmOverviewResponse>(
+                        status,
+                        &body,
+                        "/api/p/soul-swarm/overview",
+                    )
                 }
                 _ => {
                     request_json_lenient::<SwarmOverviewResponse>(
                         &cfg,
                         Method::GET,
-                        "/api/p/soul-swarm/overview",
+                        "/api/swarms",
                         None,
                         Duration::from_secs(6),
                     )
@@ -4833,22 +4842,33 @@ impl ApiHub {
         });
     }
 
-    /// 读取指定 Swarm 军团明细、成员与公告板（`GET /api/swarms/:id`）。
+    /// 读取指定 Swarm 军团明细、成员与公告板（优先 `GET /api/p/soul-swarm/swarms/:id`，404 回退 `/api/team/instances/swarm/:id`）。
     #[allow(dead_code)]
     pub fn get_swarm(&self, swarm_id: String) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let ep = format!("/api/swarms/{}", encode_segment(&swarm_id));
-            let res = request_json_lenient::<SwarmDetailResponse>(
-                &cfg,
-                Method::GET,
-                &ep,
-                None,
-                Duration::from_secs(6),
-            )
-            .await;
+            let seg = encode_segment(&swarm_id);
+            let primary = format!("/api/p/soul-swarm/swarms/{seg}");
+            let fallback = format!("/api/team/instances/swarm/{seg}");
+            let res = match http_request(&cfg, Method::GET, &primary, None, Duration::from_secs(6))
+                .await
+            {
+                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<SwarmDetailResponse>(status, &body, &primary)
+                }
+                _ => {
+                    request_json_lenient::<SwarmDetailResponse>(
+                        &cfg,
+                        Method::GET,
+                        &fallback,
+                        None,
+                        Duration::from_secs(6),
+                    )
+                    .await
+                }
+            };
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -4860,27 +4880,44 @@ impl ApiHub {
         });
     }
 
-    /// 向 Swarm 军团或特定成员注入 Steer 纠偏指令（`POST /api/swarms/:id/steer`）。
+    /// 向 Swarm 军团或特定成员注入 Steer 纠偏指令（优先 `POST /api/p/soul-swarm/swarms/:id/steer`，404 回退 `/api/team/instances/swarm/:id/steer`）。
     #[allow(dead_code)]
     pub fn steer_swarm(&self, swarm_id: String, target_member: Option<String>, text: String) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let ep = format!("/api/swarms/{}/steer", encode_segment(&swarm_id));
+            let seg = encode_segment(&swarm_id);
+            let primary = format!("/api/p/soul-swarm/swarms/{seg}/steer");
+            let fallback = format!("/api/team/instances/swarm/{seg}/steer");
             let body = serde_json::to_vec(&json!({
                 "target": target_member,
                 "text": text,
             }))
             .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<SwarmActionResponse>(
+            let res = match http_request(
                 &cfg,
                 Method::POST,
-                &ep,
-                Some(body),
+                &primary,
+                Some(body.clone()),
                 Duration::from_secs(8),
             )
-            .await;
+            .await
+            {
+                Ok((status, resp_body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<SwarmActionResponse>(status, &resp_body, &primary)
+                }
+                _ => {
+                    request_json_lenient::<SwarmActionResponse>(
+                        &cfg,
+                        Method::POST,
+                        &fallback,
+                        Some(body),
+                        Duration::from_secs(8),
+                    )
+                    .await
+                }
+            };
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -4893,26 +4930,43 @@ impl ApiHub {
         });
     }
 
-    /// 终止指定 Swarm 军团或子成员（`POST /api/swarms/:id/kill`）。
+    /// 终止指定 Swarm 军团或子成员（优先 `POST /api/p/soul-swarm/swarms/:id/kill`，404 回退 `/api/team/instances/swarm/:id/kill`）。
     #[allow(dead_code)]
     pub fn kill_swarm(&self, swarm_id: String, target_member: Option<String>) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let ep = format!("/api/swarms/{}/kill", encode_segment(&swarm_id));
+            let seg = encode_segment(&swarm_id);
+            let primary = format!("/api/p/soul-swarm/swarms/{seg}/kill");
+            let fallback = format!("/api/team/instances/swarm/{seg}/kill");
             let body = serde_json::to_vec(&json!({
                 "target": target_member,
             }))
             .unwrap_or_else(|_| b"{}".to_vec());
-            let res = request_json_lenient::<SwarmActionResponse>(
+            let res = match http_request(
                 &cfg,
                 Method::POST,
-                &ep,
-                Some(body),
+                &primary,
+                Some(body.clone()),
                 Duration::from_secs(8),
             )
-            .await;
+            .await
+            {
+                Ok((status, resp_body)) if status != StatusCode::NOT_FOUND => {
+                    parse_lenient_response::<SwarmActionResponse>(status, &resp_body, &primary)
+                }
+                _ => {
+                    request_json_lenient::<SwarmActionResponse>(
+                        &cfg,
+                        Method::POST,
+                        &fallback,
+                        Some(body),
+                        Duration::from_secs(8),
+                    )
+                    .await
+                }
+            };
             send_ext(
                 &tx_ext,
                 &repaint,
@@ -4925,35 +4979,42 @@ impl ApiHub {
         });
     }
 
-    /// 一键平滑重启 AgentSoul Core（优先 `POST /api/core/restart`，404 时优雅回退 `POST /api/restart`）。
+    /// 一键平滑重启 AgentSoul Core（优先 `POST /api/system/restart-core`，仅 404 时优雅回退旧路径 `/api/core/restart` 与 `/api/restart`）。
     pub fn restart_core(&self) {
         let cfg = Arc::clone(&self.cfg);
         let tx_ext = self.tx_ext.clone();
         let repaint = Arc::clone(&self.repaint_ctx);
         self.rt.spawn(async move {
-            let res = match http_request(
-                &cfg,
-                Method::POST,
-                "/api/core/restart",
-                Some(b"{}".to_vec()),
-                Duration::from_secs(6),
-            )
-            .await
-            {
-                Ok((status, body)) if status != StatusCode::NOT_FOUND => {
-                    parse_lenient_response::<CoreRestartResponse>(status, &body, "/api/core/restart")
+            let mut final_res: Option<Result<CoreRestartResponse, String>> = None;
+            for path in ["/api/system/restart-core", "/api/core/restart", "/api/restart"] {
+                match http_request(
+                    &cfg,
+                    Method::POST,
+                    path,
+                    Some(b"{}".to_vec()),
+                    Duration::from_secs(6),
+                )
+                .await
+                {
+                    Ok((status, body)) if status == StatusCode::NOT_FOUND => {
+                        final_res = Some(parse_lenient_response::<CoreRestartResponse>(
+                            status, &body, path,
+                        ));
+                        continue;
+                    }
+                    Ok((status, body)) => {
+                        final_res = Some(parse_lenient_response::<CoreRestartResponse>(
+                            status, &body, path,
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        final_res = Some(Err(e));
+                        break;
+                    }
                 }
-                _ => {
-                    request_json_lenient::<CoreRestartResponse>(
-                        &cfg,
-                        Method::POST,
-                        "/api/restart",
-                        Some(b"{}".to_vec()),
-                        Duration::from_secs(6),
-                    )
-                    .await
-                }
-            };
+            }
+            let res = final_res.unwrap_or_else(|| Err("Core 重启接口不可用".to_string()));
             send_ext(&tx_ext, &repaint, ApiExtEvent::CoreRestarted(res));
         });
     }

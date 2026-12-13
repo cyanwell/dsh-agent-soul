@@ -16,6 +16,7 @@
 //     ③ **单次 items 上限** —— 最多 5 条（防止一次削掉半个会话）
 //   ★ 三条都不是「防坏人」，是「防手滑」和「防自己循环」。
 import fs from 'node:fs'
+import { declStats } from '../agent/process-guard.mjs'
 
 const PURGE_GUARD = {
   windowMs: 5 * 60 * 1000,
@@ -34,8 +35,76 @@ const purgeHistory = new Map()   // sessionId → [时间戳...]
 //     动 bridge 要重启 DSH，而这件事 v4 自己能管。
 const autoLastAt = new Map()   // sessionId → 上次自动干预时间
 
-// 兼容现有启动接线；预览关闭期间，HTTP 不保存也不使用会话目录。
-export function setSessionsDir () {}
+// 保存原生会话存储目录供 /api/huanqi/panel 在无外部宿主（sessions 能力缺失）时只读降级扫描；
+// 注意：/api/huanqi/context/composition 预览仍保持 503 CONTEXT_PREVIEW_DISABLED，绝不开放。
+let _nativeSessionsDir = null
+export function setSessionsDir (dir) {
+  _nativeSessionsDir = (typeof dir === 'string' && dir.trim()) ? dir.trim() : null
+}
+
+function scanNativeSessionsFallback ({ activeMinutes = 180, minChars = 300, maxTurns = 60 } = {}) {
+  if (!_nativeSessionsDir || !fsx.existsSync(_nativeSessionsDir)) {
+    return { scanned: 0, byLevel: {}, sessions: [], viaBridge: false }
+  }
+  const cutoff = Date.now() - Math.max(1, Number(activeMinutes) || 180) * 60 * 1000
+  let entries = []
+  try {
+    entries = fsx.readdirSync(_nativeSessionsDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {
+    return { scanned: 0, byLevel: {}, sessions: [], viaBridge: false }
+  }
+  const results = []
+  for (const d of entries) {
+    const fp = pathx.join(_nativeSessionsDir, d.name, 'frames.jsonl')
+    let st
+    try { st = fsx.statSync(fp) } catch { continue }
+    if (!st.isFile() || st.mtimeMs < cutoff) continue
+    let raw = ''
+    try { raw = fsx.readFileSync(fp, 'utf8') } catch { continue }
+    const lines = raw.trim().split('\n').filter(Boolean).slice(-400)
+    const turns = []
+    for (const line of lines) {
+      let fr
+      try { fr = JSON.parse(line) } catch { continue }
+      if (!fr || fr.type !== 'assistant') continue
+      const reasoning = typeof fr.reasoning === 'string' ? fr.reasoning : ''
+      if (!reasoning) continue
+      turns.push({ reasoning })
+    }
+    const useTurns = turns.slice(-maxTurns)
+    const long = useTurns.filter((t) => t.reasoning.length >= minChars)
+    const ageMinutes = Math.max(0, Math.round((Date.now() - st.mtimeMs) / 60000))
+    if (!long.length) {
+      results.push({
+        sessionId: d.name,
+        level: 'unknown',
+        median: null,
+        window: [],
+        longTurns: 0,
+        totalTurns: useTurns.length,
+        ageMinutes,
+      })
+      continue
+    }
+    const uniq = long.map((t) => declStats(t.reasoning).uniqRatio)
+    const win = uniq.slice(-3)
+    const srt = win.slice().sort((a, b) => a - b)
+    const median = srt[Math.floor(srt.length / 2)]
+    const level = median <= 0.10 ? 'intervene' : median <= 0.15 ? 'warn' : median <= 0.25 ? 'watch' : 'none'
+    results.push({
+      sessionId: d.name,
+      level,
+      median: Math.round(median * 1000) / 1000,
+      window: win.map((x) => Math.round(x * 1000) / 1000),
+      longTurns: long.length,
+      totalTurns: turns.length,
+      ageMinutes,
+    })
+  }
+  results.sort((a, b) => (a.median === null ? 9 : a.median) - (b.median === null ? 9 : b.median))
+  const byLevel = results.reduce((acc, r) => { acc[r.level] = (acc[r.level] || 0) + 1; return acc }, {})
+  return { scanned: results.length, byLevel, sessions: results, viaBridge: false }
+}
 
 let _purgedFile = null
 const purgedSeqs = new Map()   // sessionId → Set<seq>
@@ -582,12 +651,27 @@ export async function handleContextApi (req, res, o) {
     //   一份数据两件事：① 所有活跃会话的档位（谁在往红线走）② 已经清过什么。
     //   ★ 只读：GET 一次扫一遍（几十秒），不做缓存 —— 面板看的就是**现在**。
     if (p === '/api/huanqi/panel') {
-      if (!_scanner) { sendJson(res, 503, { ok: false, error: '扫描器没接上' }); return true }
       const t0 = Date.now()
       let scan = null
-      try { scan = await _scanner({ activeMinutes: 180 }) } catch (e) {
-        sendJson(res, 500, { ok: false, error: '扫描失败：' + String((e && e.message) || e) })
-        return true
+      let degraded = false
+      let degradedReason = null
+      if (!_scanner) {
+        degraded = true
+        degradedReason = '外部宿主扫描器未接上，已降级为原生会话只读扫描'
+        scan = scanNativeSessionsFallback({ activeMinutes: 180 })
+      } else {
+        try {
+          scan = await _scanner({ activeMinutes: 180 })
+        } catch (e) {
+          // P0-4：无外部宿主声明 sessions 能力（如独立运行或仅连 Antigravity MCP）时绝不抛 500，优雅降级扫描原生会话存储
+          const rawReason = String((e && e.message) || e || '宿主扫描不可用')
+            .replace(/[A-Za-z]:\\[^\s"'`]+/g, '<path>')
+            .replace(/\/(?:Users|home|etc|var|opt|tmp|root)\/[^\s"'`]+/g, '<path>')
+            .slice(0, 180)
+          degraded = true
+          degradedReason = rawReason || '当前无外部宿主提供 sessions 能力，已降级为只读视图'
+          scan = scanNativeSessionsFallback({ activeMinutes: 180 })
+        }
       }
       const list = (scan && Array.isArray(scan.sessions)) ? scan.sessions : []
       // 只把「有过长推理」的列出来 —— longTurns=0 的会话判据算不出来，列出来是噪音。
@@ -605,7 +689,9 @@ export async function handleContextApi (req, res, o) {
         at: new Date().toISOString(),
         activeMinutes: 180,
         scanned: list.length,
-        viaBridge: !!(scan && scan.viaBridge),
+        viaBridge: !degraded && !!(scan && scan.viaBridge),
+        degraded,
+        ...(degraded ? { degradedReason } : {}),
         judged: rows.length,
         byLevel: (scan && scan.byLevel) || {},
         sessions: rows,

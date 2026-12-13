@@ -651,7 +651,7 @@ test('9. P1-14 多源刷新: 同步拉取 events/outbox/waker/ask，区分未接
       if (url === '/api/waker') {
         return { ok: true, views: { act: [] }, counts: { act: 0 } };
       }
-      if (url === '/api/presence/ask') {
+      if (url === '/api/questions') {
         return { ok: false, status: 404, error: 'Not Found' };
       }
       return { ok: false, status: 404 };
@@ -660,8 +660,8 @@ test('9. P1-14 多源刷新: 同步拉取 events/outbox/waker/ask，区分未接
 
   await flush();
 
-  // 验证 5 个端点均被拉取
-  for (const ep of ['/api/presence/status', '/api/presence/events', '/api/presence/outbox', '/api/waker', '/api/presence/ask']) {
+  // 验证 5 个端点均被拉取（默认 Ask 端点对齐 /api/questions）
+  for (const ep of ['/api/presence/status', '/api/presence/events', '/api/presence/outbox', '/api/waker', '/api/questions']) {
     assert.ok(called.includes(ep), `刷新必须拉取 ${ep}`);
   }
 

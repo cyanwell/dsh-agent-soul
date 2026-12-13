@@ -8,6 +8,16 @@
 
 ---
 
+## [4.0.1] — 2026-12-13
+
+v4.0.1 生产实测热修版：针对本机生产端 v4.0.0 全链路体检中定位的 7 项 P0 与 6 项 P1 问题完成 Node/Web + Rust 双端闭环修复与回归验真。
+
+- **灵犀（`presence`）与桌面端全链路修复**：`PresenceStatusResponse.brand` 兼容对象/字符串并补充 `transportConnected`、`EventsIngressView.last_error` 兼容错误对象/字符串且面板显式报异常；统一 Rust/Node 通道 ID 为 `qq_onebot`、消除 400 死循环并补齐 WS 建连/断连即时 `transportConnected` 续约与 `preferredOwner` 让权仲裁；Web `presence-studio.js` 默认对齐 `/api/questions` 兼容 `open`；Rust Kernel 启动消费 `snowluma.auto_start`，`server.mjs` 放宽 SnowLuma/TTS 代理超时至 15s；修复旧 AuraBot 迁移 4 处偏差并收口 `/api/aurabot` 脱敏输出。
+- **全站 P0/P1 路由与降级修复**：`/api/huanqi/panel` 无外部 Bridge 时优雅降级返回 200；`core-entry.mjs` 解除对 Wave 7 `/api/federation/jobs*` 与 `/api/federation/coordination/*` 的 503 截胡；桌面端对齐 `/api/system/restart-core`、`/api/p/soul-swarm/swarms/:id*`、`/api/sessions/search` 与 `/api/p/watchdog/*`。
+- **ECHO 软白化 CRAG 连续性修复**：`src/db/echo-hybrid-search.mjs` 消除 `softwhite` 下 `vecPart` 在 `topZ < 2.6` 处的断崖清零，保留全部 Wave 2 锁不变量。
+
+---
+
 ## [4.0.0] — 2026-12-13
 
 AgentSoul v4.0.0 正式大版本发布：完成 **Wave 0–10 全栈架构升级**与**社区反馈拖放附件 + `gh` CLI 一键 Issue/PR 协作闭环**，涵盖大库零阻塞稳态、可证明换气与离线 RSI 治理、几何软白化与精确带符号重排、VCTX-100M 零新工具虚拟上下文、Harness v4.0 长程工程底座、5+ 宿主 Ed25519 跨宿主协调、灵犀（`presence`）原生事件层、`.soultheme` v1.1 动态开放视觉协议，以及 Creative Studio v5 拆层/视觉 QA Gate 与像素穿透 Live2D 桌宠。

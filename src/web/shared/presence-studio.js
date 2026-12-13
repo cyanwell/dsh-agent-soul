@@ -587,11 +587,15 @@ export function normalizePresenceStatus(raw, options = {}) {
     }
     : { act: wakerPending.length, done: 0, audit: 0, auto: 0, blocked: 0 };
 
-  // Ask 待答问题归一化
+  // Ask 待答问题归一化（兼容 /api/questions 返回的 open，以及 pending / items / pendingQuestions）
   const askRaw = isPlainObject(raw.ask) ? raw.ask : {};
-  const askPending = Array.isArray(askRaw.pending)
-    ? askRaw.pending
-    : (Array.isArray(raw.pendingQuestions) ? raw.pendingQuestions : []);
+  const askPending = Array.isArray(askRaw.open)
+    ? askRaw.open
+    : (Array.isArray(askRaw.pending)
+      ? askRaw.pending
+      : (Array.isArray(askRaw.items)
+        ? askRaw.items
+        : (Array.isArray(raw.pendingQuestions) ? raw.pendingQuestions : [])));
 
   // Outbox 投递账本归一化
   const outboxRaw = isPlainObject(raw.outbox) ? raw.outbox : {};
@@ -1214,7 +1218,7 @@ export function mountPresenceCenter(container, options = {}) {
   const outboxUrl = options.outboxUrl || '/api/presence/outbox';
   const legacyStatusUrl = options.legacyStatusUrl || '/api/aurabot';
   const wakerUrl = options.wakerUrl || '/api/waker';
-  const askUrl = options.askUrl || '/api/presence/ask';
+  const askUrl = options.askUrl || '/api/questions';
   const onWakerDecision = typeof options.onWakerDecision === 'function' ? options.onWakerDecision : null;
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
   const staleThresholdMs = Number(options.staleThresholdMs) > 0 ? Number(options.staleThresholdMs) : 120_000;
@@ -1556,9 +1560,9 @@ export function mountPresenceCenter(container, options = {}) {
     // 3D. Ask 待答问题面板（与 Waker 明确分治）
     const askListChildren = model.ask.pending.length > 0
       ? model.ask.pending.map((item, idx) => {
-        const id = String((item && (item.id || item.askId)) || `ask-${idx + 1}`);
-        const question = String((item && (item.question || item.prompt || item.title)) || '等待人类补充决策');
-        const from = String((item && (item.from || item.source)) || 'core');
+        const id = String((item && (item.id || item.questionId || item.askId)) || `ask-${idx + 1}`);
+        const question = String((item && (item.question || item.text || item.prompt || item.title)) || '等待人类补充决策');
+        const from = String((item && (item.from || item.source || item.sessionId)) || 'core');
         const ctx = String((item && (item.context || item.note)) || '').trim();
         return el(doc, 'div', {
           className: 'pr-item',
@@ -1833,9 +1837,11 @@ export function mountPresenceCenter(container, options = {}) {
         }
 
         if (askSub.kind === 'ok') {
-          const pending = Array.isArray(askSub.data.pending)
-            ? askSub.data.pending
-            : (Array.isArray(askSub.data.items) ? askSub.data.items : []);
+          const pending = Array.isArray(askSub.data.open)
+            ? askSub.data.open
+            : (Array.isArray(askSub.data.pending)
+              ? askSub.data.pending
+              : (Array.isArray(askSub.data.items) ? askSub.data.items : []));
           merged.ask = { pending };
           sources.ask = { state: pending.length > 0 ? 'ok' : 'empty', error: '' };
         } else if (askSub.kind === 'unmounted') {

@@ -2742,7 +2742,7 @@ pub struct EventsIngressView {
     pub connected: bool,
     #[serde(default)]
     pub last_event_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_error_text")]
     pub last_error: Option<String>,
     #[serde(default)]
     pub dedup_count: u64,
@@ -3150,6 +3150,8 @@ pub struct PresenceLeaseItem {
     #[serde(default)]
     pub stale: Option<bool>,
     #[serde(default)]
+    pub transport_connected: Option<bool>,
+    #[serde(default)]
     pub expires_at: Option<String>,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
@@ -3332,7 +3334,7 @@ pub struct PresenceStatusResponse {
     pub ok: bool,
     #[serde(default)]
     pub schema: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_brand_name")]
     pub brand: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub state: String,
@@ -7057,6 +7059,82 @@ where
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s),
         Some(other) => Ok(other.to_string()),
+    }
+}
+
+/// 宽容品牌名反序列化：兼容 `null` / JSON String / Core `PRESENCE_BRAND` JSON Object（提取 `name`）。
+fn de_opt_brand_name<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Object(map)) => {
+            for key in ["name", "title", "label", "module", "id"] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(trimmed.to_string()));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Some(other) => Ok(Some(other.to_string())),
+    }
+}
+
+/// 宽容错误字段反序列化：兼容 `null` / String / Core 结构化错误对象（如 `{"code":"RECONNECT_GAVE_UP","detail":"...","at":"..."}`）。
+fn de_opt_error_text<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(Value::Object(map)) => {
+            let code = map
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let detail = map
+                .get("detail")
+                .or_else(|| map.get("message"))
+                .or_else(|| map.get("error"))
+                .or_else(|| map.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (code, detail) {
+                (Some(c), Some(d)) => Ok(Some(format!("[{c}] {d}"))),
+                (Some(c), None) => Ok(Some(format!("[{c}]"))),
+                (None, Some(d)) => Ok(Some(d.to_string())),
+                (None, None) => {
+                    if map.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(Value::Object(map).to_string()))
+                    }
+                }
+            }
+        }
+        Some(other) => Ok(Some(other.to_string())),
     }
 }
 
@@ -11483,5 +11561,125 @@ mod v200_model_tests {
         )
         .unwrap();
         assert!(bld.ok && bld.started && bld.message.as_deref() == Some("已启动后台增量建窗"));
+    }
+
+    #[test]
+    fn test_p0_1_presence_status_real_core_brand_object_and_transport_connected() {
+        // 真实 Core `GET /api/presence/status` 返回样本（brand 为对象、lease 含 transportConnected）
+        let core_real_json = r#"{
+            "ok": true,
+            "schema": "agentsoul.presence.config/v1",
+            "brand": {
+                "name": "灵犀",
+                "subtitle": "原生事件与存在感",
+                "module": "presence",
+                "crate": "agent-soul-presence",
+                "apiPrefix": "/api/presence"
+            },
+            "state": "running",
+            "reason": "active_lease_connected",
+            "configExists": true,
+            "configVersion": 1,
+            "leases": {
+                "total": 1,
+                "active": 1,
+                "stale": 0,
+                "items": [
+                    {
+                        "channelId": "qq_onebot",
+                        "runtime": "rust_connector",
+                        "owner": "rust_connector",
+                        "state": "active",
+                        "active": true,
+                        "transportConnected": true,
+                        "configVersion": 1,
+                        "leaseEpoch": 9,
+                        "acquiredAt": "2026-12-13T08:00:00.000Z",
+                        "acquiredAtMs": 1797148800000,
+                        "lastHeartbeatAt": "2026-12-13T08:05:00.000Z",
+                        "lastHeartbeatAtMs": 1797149100000,
+                        "expiresAt": "2026-12-13T08:05:30.000Z",
+                        "expiresAtMs": 1797149130000,
+                        "checkedAt": "2026-12-13T08:05:01.000Z",
+                        "ttlMs": 30000
+                    }
+                ]
+            },
+            "outbox": {
+                "total": 12,
+                "counts": { "queued": 0, "sent": 10, "unconfirmed": 1, "failed": 1 }
+            },
+            "checkedAt": "2026-12-13T08:05:01.000Z"
+        }"#;
+        let parsed: PresenceStatusResponse =
+            serde_json::from_str(core_real_json).expect("deserialize real /api/presence/status");
+        assert!(parsed.ok);
+        assert_eq!(parsed.brand.as_deref(), Some("灵犀"));
+        assert_eq!(parsed.state, "running");
+        let leases = parsed.leases.expect("leases present");
+        assert_eq!(leases.items.len(), 1);
+        assert_eq!(leases.items[0].channel_id, "qq_onebot");
+        assert_eq!(leases.items[0].transport_connected, Some(true));
+        assert_eq!(leases.items[0].effective_epoch(), 9);
+
+        // 旧字符串形态 brand 同样兼容
+        let legacy_brand: PresenceStatusResponse = serde_json::from_str(
+            r#"{"ok":true,"brand":"灵犀","state":"offline","leases":{"total":1,"active":0,"stale":0,"items":[{"channelId":"qq_onebot","state":"active","transportConnected":false}]}}"#,
+        )
+        .expect("deserialize legacy string brand");
+        assert_eq!(legacy_brand.brand.as_deref(), Some("灵犀"));
+        assert_eq!(
+            legacy_brand.leases.unwrap().items[0].transport_connected,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn test_p0_2_events_ingress_last_error_object_string_and_null() {
+        // 真实 Core `GET /api/events` 返回样本（ingress.lastError 为结构化对象）
+        let real_events_obj_err = r#"{
+            "bus": { "emitted": 42 },
+            "scheduler": { "ticks": 12 },
+            "recent": [],
+            "ingress": {
+                "port": "events-ingress-core",
+                "v": 1,
+                "mode": "direct-ws",
+                "summary": "reconnecting",
+                "ready": false,
+                "enabled": true,
+                "connected": false,
+                "lastEventAt": "2026-12-13T07:59:10.000Z",
+                "lastError": {
+                    "code": "RECONNECT_GAVE_UP",
+                    "detail": "已快速重连 3 次仍失败，转入每 30s 一次的低频复查",
+                    "at": "2026-12-13T08:00:00.000Z"
+                },
+                "dedupCount": 4,
+                "lastSource": "onebot",
+                "events": { "count": 0, "total": 0, "items": [] }
+            }
+        }"#;
+        let ev: EventsResponse =
+            serde_json::from_str(real_events_obj_err).expect("deserialize real /api/events");
+        let ig = ev.ingress.expect("ingress present");
+        assert_eq!(
+            ig.last_error.as_deref(),
+            Some("[RECONNECT_GAVE_UP] 已快速重连 3 次仍失败，转入每 30s 一次的低频复查")
+        );
+
+        // String 型与 null 型同样 100% 兼容
+        let ev_str: EventsResponse = serde_json::from_str(
+            r#"{"ingress":{"lastError":"plain network error"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ev_str.ingress.unwrap().last_error.as_deref(),
+            Some("plain network error")
+        );
+
+        let ev_null: EventsResponse =
+            serde_json::from_str(r#"{"ingress":{"lastError":null}}"#).unwrap();
+        assert_eq!(ev_null.ingress.unwrap().last_error, None);
     }
 }

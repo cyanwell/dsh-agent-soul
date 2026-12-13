@@ -494,12 +494,13 @@ export async function handlePresenceApi(
       const loaded = loadPresenceConfig({ dataDir });
       const leases = leaseManager && typeof leaseManager.listLeases === 'function' ? leaseManager.listLeases() : [];
       const leaseHealth = leaseManager && typeof leaseManager.getStoreHealth === 'function' ? leaseManager.getStoreHealth() : { ok: true };
+      const liveChannelHealth = typeof channelHealth === 'function' ? channelHealth({ leases, nowMs: now() }) : channelHealth;
       const statusInfo = resolvePresenceState({
         configExists: loaded.exists,
         config: loaded.config,
         configError: loaded.errorCode || (!leaseHealth.ok ? leaseHealth.code : null),
         leases,
-        channelHealth,
+        channelHealth: liveChannelHealth,
         lastError,
         nowMs: now(),
       });
@@ -556,12 +557,13 @@ export async function handlePresenceApi(
       const loaded = loadPresenceConfig({ dataDir });
       const leases = leaseManager && typeof leaseManager.listLeases === 'function' ? leaseManager.listLeases() : [];
       const leaseHealth = leaseManager && typeof leaseManager.getStoreHealth === 'function' ? leaseManager.getStoreHealth() : { ok: true };
+      const liveChannelHealth = typeof channelHealth === 'function' ? channelHealth({ leases, nowMs }) : channelHealth;
       const statusInfo = resolvePresenceState({
         configExists: loaded.exists,
         config: loaded.config,
         configError: loaded.errorCode || (!leaseHealth.ok ? leaseHealth.code : null),
         leases,
-        channelHealth,
+        channelHealth: liveChannelHealth,
         lastError,
         nowMs,
       });
@@ -734,9 +736,15 @@ export async function handlePresenceApi(
       }
 
       let result;
-      if (p.endsWith('/acquire')) result = leaseManager.acquire(body);
-      else if (p.endsWith('/renew')) result = leaseManager.renew(body);
-      else result = leaseManager.release(body);
+      const leasePayload = { ...body };
+      if (body.transportConnected === undefined && body.transport_connected !== undefined) {
+        leasePayload.transportConnected = Boolean(body.transport_connected);
+      } else if (body.transportConnected !== undefined) {
+        leasePayload.transportConnected = Boolean(body.transportConnected);
+      }
+      if (p.endsWith('/acquire')) result = leaseManager.acquire(leasePayload);
+      else if (p.endsWith('/renew')) result = leaseManager.renew(leasePayload);
+      else result = leaseManager.release(leasePayload);
 
       sendSafeJson(res, result.statusCode || (result.ok ? 200 : 400), result);
       return true;

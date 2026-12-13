@@ -25,8 +25,8 @@ pub const PRESENCE_OWNER_RUST_CONNECTOR: &str = "rust_connector";
 pub const PRESENCE_OWNER_CORE_DIRECT_WS: &str = "core_direct_ws";
 /// Node Core 通用别名。
 pub const PRESENCE_OWNER_CORE: &str = "core";
-/// 默认 OneBot 通道标识前缀。
-pub const DEFAULT_PRESENCE_CHANNEL_ID: &str = "onebot:default";
+/// 默认 OneBot 通道规范标识（与 Node Core `src/events/index.mjs` 及 `src/presence/lease.mjs` 正则 `^[a-zA-Z0-9._-]{1,64}$` 严格对齐）。
+pub const DEFAULT_PRESENCE_CHANNEL_ID: &str = "qq_onebot";
 /// 灵犀品牌模块标识。
 pub const PRESENCE_BRAND_ID: &str = "presence";
 
@@ -50,13 +50,37 @@ pub fn is_allowed_outbox_action(action: &str) -> bool {
     OUTBOX_ALLOWED_ACTIONS.contains(&action.trim())
 }
 
-/// 根据配置中的 `gateway` 字段推导规范通道 ID。
+/// 根据配置中的 `gateway` 字段推导规范通道 ID：
+/// - OneBot / SnowLuma / QQ 系网关统一规范为 `"qq_onebot"`，与 Node Core `src/events/index.mjs` 及 `presence/config.json` 严格一致；
+/// - 其他自定义网关仅保留 Core 租约校验允许的 `[a-zA-Z0-9._-]` 字符（绝不拼冒号 `:`），截断至 64 字符，空值回落 `"qq_onebot"`。
 pub fn derive_presence_channel_id(gateway: &str) -> String {
     let gw = gateway.trim().to_ascii_lowercase();
-    if gw.is_empty() {
+    if gw.is_empty()
+        || matches!(
+            gw.as_str(),
+            "snowluma" | "onebot" | "napcat" | "llonebot" | "lagrange" | "qq" | "qq_onebot"
+        )
+        || gw.starts_with("onebot:")
+        || gw.starts_with("qq:")
+    {
+        return DEFAULT_PRESENCE_CHANNEL_ID.to_string();
+    }
+    let sanitized: String = gw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
         DEFAULT_PRESENCE_CHANNEL_ID.to_string()
     } else {
-        format!("onebot:{gw}")
+        trimmed.to_string()
     }
 }
 
@@ -816,9 +840,28 @@ mod tests {
         }
 
         let via_public = PublicPresenceConfig::from(&cfg.to_public());
-        assert_eq!(via_public.channel_id, "onebot:snowluma");
+        assert_eq!(via_public.channel_id, "qq_onebot");
         assert_eq!(via_public.onebot_http_url, "http://127.0.0.1:5098");
         assert_eq!(via_public.onebot_ws_url, "ws://127.0.0.1:5097");
+    }
+
+    #[test]
+    fn test_derive_presence_channel_id_matches_core_lease_contract() {
+        for gw in ["", "snowluma", "SnowLuma", "onebot", "napcat", "qq", "qq_onebot", "onebot:snowluma"] {
+            let cid = derive_presence_channel_id(gw);
+            assert_eq!(cid, "qq_onebot", "gateway `{gw}` must map to qq_onebot");
+        }
+        let custom = derive_presence_channel_id("webhook:alerts/v1");
+        assert_eq!(custom, "webhook_alerts_v1");
+        for sample in ["", "snowluma", "onebot", "webhook:alerts/v1", "custom.ch-1"] {
+            let cid = derive_presence_channel_id(sample);
+            assert!(!cid.is_empty() && cid.len() <= 64);
+            assert!(
+                cid.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')),
+                "channelId `{cid}` must satisfy Core lease regex ^[a-zA-Z0-9._-]{{1,64}}$"
+            );
+        }
     }
 
     #[test]
@@ -826,12 +869,12 @@ mod tests {
         let now = 1_700_000_000_000u64;
 
         // 1. 未获取租约 → fail-closed
-        let unacq = PresenceLeaseState::unacquired("onebot:snowluma");
+        let unacq = PresenceLeaseState::unacquired("qq_onebot");
         assert!(!unacq.can_rust_consume(now));
         assert_eq!(unacq.fail_closed_reason(now), Some("lease_unacquired"));
 
         // 2. Core 持有租约 → fail-closed
-        let core_held = PresenceLeaseState::held_by_core("onebot:snowluma", 4, now + 30_000);
+        let core_held = PresenceLeaseState::held_by_core("qq_onebot", 4, now + 30_000);
         assert!(!core_held.can_rust_consume(now));
         assert!(core_held.is_held_by_peer(now));
         assert_eq!(
@@ -845,7 +888,7 @@ mod tests {
             "leaseEpoch": 5,
             "leaseHandle": "canary-lease-handle-never-expose",
             "lease": {
-                "channelId": "onebot:snowluma",
+                "channelId": "qq_onebot",
                 "state": "active",
                 "runtime": "rust_connector",
                 "instanceId": "rust-kernel-100",
@@ -856,10 +899,10 @@ mod tests {
         });
         let mut rust_held =
             PresenceLeaseState::from_core_lease_response(&core_resp).expect("parse core lease");
-        assert!(rust_held.can_rust_consume_channel("onebot:snowluma", now));
-        assert!(!rust_held.can_rust_consume_channel("onebot:onebot", now));
+        assert!(rust_held.can_rust_consume_channel("qq_onebot", now));
+        assert!(!rust_held.can_rust_consume_channel("webhook_alt", now));
         assert_eq!(
-            rust_held.fail_closed_reason_for_channel("onebot:onebot", now),
+            rust_held.fail_closed_reason_for_channel("webhook_alt", now),
             Some("lease_channel_mismatch")
         );
         assert_eq!(rust_held.lease_handle.as_deref(), Some("canary-lease-handle-never-expose"));
@@ -891,12 +934,12 @@ mod tests {
     #[test]
     fn test_core_outbox_envelope_enforces_whitelist_and_lease() {
         let now = 1_700_000_000_000u64;
-        let lease = PresenceLeaseState::for_rust_connector("onebot:snowluma", 7, now + 60_000);
+        let lease = PresenceLeaseState::for_rust_connector("qq_onebot", 7, now + 60_000);
 
         let ok_env = CoreOutboxEnvelope::new(
             "cmd-001",
             "idem-001",
-            "onebot:snowluma",
+            "qq_onebot",
             "group:90000001",
             "send_group_msg",
             7,
@@ -911,7 +954,7 @@ mod tests {
         let wrong_ch_env = CoreOutboxEnvelope::new(
             "cmd-001b",
             "idem-001b",
-            "onebot:onebot",
+            "webhook_alt",
             "group:90000001",
             "send_group_msg",
             7,
@@ -929,7 +972,7 @@ mod tests {
         let forbidden_env = CoreOutboxEnvelope::new(
             "cmd-002",
             "idem-002",
-            "onebot:snowluma",
+            "qq_onebot",
             "group:90000001",
             "set_group_whole_ban",
             7,
@@ -948,7 +991,7 @@ mod tests {
             ok_env.validate_for_core_dispatch(&lease, now + 60_000),
             Err("lease_expired")
         );
-        let core_lease = PresenceLeaseState::held_by_core("onebot:snowluma", 7, now + 60_000);
+        let core_lease = PresenceLeaseState::held_by_core("qq_onebot", 7, now + 60_000);
         assert_eq!(
             ok_env.validate_for_core_dispatch(&core_lease, now),
             Err("lease_held_by_core")

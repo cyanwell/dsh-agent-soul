@@ -152,6 +152,12 @@ agent-soul/
 
 ## 最新版本摘要
 
+### 4.0.1 灵犀全链路打通、全站 P0/P1 实测热修与 ECHO 软白化 CRAG 连续性修复（2026-12-13）
+
+- **灵犀（`presence`）原生事件层与桌面端全链路打通**：修复桌面端 `PresenceStatusResponse.brand` 与 `EventsIngressView.last_error` 双 DTO 对象反序列化报错；统一 Rust/Node 通道 ID 为 `qq_onebot`（消除 `onebot:snowluma` 400 刷屏死循环）并补齐 `transportConnected` 实时上报与 `preferredOwner` 主权仲裁；Web 灵犀页对齐 `/api/questions`；Rust Kernel 启动消费 `snowluma.auto_start` 并放宽 `server.mjs` 代理超时至 15s；修复旧 AuraBot 迁移丢白名单群 / `ownerLevel` 归零 / 截断 `/v1` 路径 4 处偏差并收口 `GET /api/aurabot` 脱敏。
+- **全站 P0/P1 路由与降级热修**：修复 `GET /api/huanqi/panel` 无外部 Bridge 时抛 HTTP 500（改为优雅降级扫描原生会话帧并返回 200）；解除 `core-entry.mjs` 对 Wave 7 `/api/federation/jobs*` 的 503 截胡；修复桌面端一键重启 Core（对齐 `/api/system/restart-core`）、Swarm 单体操作、RustKernel 检索与双核看护 4 处路由错位。
+- **ECHO 软白化 CRAG 连续性修复**：消除 `echo-hybrid-search.mjs` 软白化下 `vecPart` 在 `topZ < 2.6` 处的 `0.578 → 0` 阶跃清零误杀，完整保留 `geometryZLock` 双锁拦截不变量。
+
 ### 4.0.0 全栈架构正式大版本：ECHO 公理化与离线 RSI、VCTX-100M、Harness v4.0、5+ 宿主 Ed25519 协调、灵犀事件层、`.soultheme` v1.1 与像素穿透桌宠（2026-12-13）
 
 - **ECHO 记忆引擎公理化升级与可证明换气（Wave 0–4）**：

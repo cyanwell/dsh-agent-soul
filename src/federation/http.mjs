@@ -192,6 +192,16 @@ export function isWave7HarnessPath(pathname) {
   return HARNESS_PAIR_RE.test(p) || HARNESS_VERIFY_START_RE.test(p) || HARNESS_VERIFY_STATUS_RE.test(p);
 }
 
+export function isWave7FederationPath(pathname) {
+  const p = String(pathname || '');
+  return (
+    p === '/api/federation/jobs'
+    || p.startsWith('/api/federation/jobs/')
+    || p === '/api/federation/coordination'
+    || p.startsWith('/api/federation/coordination/')
+  );
+}
+
 export function isFederationPath(pathname) {
   const p = String(pathname || '');
   return p === '/api/federation' || p.startsWith('/api/federation/');

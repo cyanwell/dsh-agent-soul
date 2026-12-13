@@ -13,6 +13,20 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+const ABS_PATH_RE = /(?:[A-Za-z]:\\[^\s"'`]+|\/(?:Users|home|etc|var|opt|tmp|root|proc|sys)\/[^\s"'`]+)/gi
+
+function redactAbsPaths (s) {
+  if (typeof s !== 'string') return s
+  return s.replace(ABS_PATH_RE, '<path>')
+}
+
+function maskIdentityId (raw) {
+  const s = String(raw == null ? '' : raw).trim()
+  if (!s) return ''
+  if (s.length <= 4) return '****'
+  return s.slice(0, 2) + '****' + s.slice(-2)
+}
+
 // ★ 路径来自实际环境（aurabot 是 DSH 插件，配置在 plugins-data 下）
 // ★ 2026-11-21（#11 同类）：原来写死 D 盘。分发版上这是**一条不存在的路径**，
 //   而它会被直接报给用户（"Cannot find module '.../D:/AI/...'"）。
@@ -144,6 +158,88 @@ export function aurabotStatus (opts = {}) {
   return out
 }
 
+/**
+ * P1-4：对 GET /api/aurabot HTTP 响应执行严格脱敏兼容收口：
+ * - 剔除本机绝对路径（dir / dataDir / configPath / config.workspaceDir）；
+ * - 掩码明文 QQ 账号，移除 chats.items 中的真实群号与群名自由文本、mood.reason 自由文本；
+ * - 保留并对齐桌面端 AurabotStatusResponse 与旧版 Presence fallback 所需的安全兼容字段。
+ */
+export function sanitizeAurabotStatusForHttp (raw, runtimeStatus = null) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const rt = typeof runtimeStatus === 'function'
+    ? (() => { try { return runtimeStatus() } catch { return null } })()
+    : (runtimeStatus && typeof runtimeStatus === 'object' ? runtimeStatus : null)
+
+  const rawCfg = src.config && typeof src.config === 'object' ? src.config : null
+  let safeConfig = null
+  if (rawCfg) {
+    const botRaw = rawCfg.botQq !== undefined ? rawCfg.botQq : rawCfg.botQQ
+    const ownerRaw = rawCfg.ownerQq !== undefined ? rawCfg.ownerQq : rawCfg.ownerQQ
+    const maskedBot = botRaw != null && String(botRaw).trim() ? maskIdentityId(botRaw) : undefined
+    const maskedOwner = ownerRaw != null && String(ownerRaw).trim() ? maskIdentityId(ownerRaw) : undefined
+    safeConfig = {
+      ...(rawCfg.enabled !== undefined ? { enabled: Boolean(rawCfg.enabled) } : {}),
+      ...(rawCfg.dryRun !== undefined ? { dryRun: Boolean(rawCfg.dryRun) } : {}),
+      ...(rawCfg.setupDone !== undefined ? { setupDone: Boolean(rawCfg.setupDone) } : {}),
+      ...(rawCfg.ownerName !== undefined ? { ownerName: redactAbsPaths(String(rawCfg.ownerName || '')).slice(0, 32) } : {}),
+      ...(rawCfg.ownerLevel !== undefined ? { ownerLevel: rawCfg.ownerLevel } : {}),
+      ...(rawCfg.gateway !== undefined ? { gateway: String(rawCfg.gateway || '').slice(0, 32) } : {}),
+      ...(rawCfg.longTasks !== undefined ? { longTasks: Boolean(rawCfg.longTasks) } : {}),
+      ...(maskedBot !== undefined ? { botQq: maskedBot, botQQ: maskedBot } : {}),
+      ...(maskedOwner !== undefined ? { ownerQq: maskedOwner, ownerQQ: maskedOwner } : {}),
+      botConfigured: Boolean(maskedBot),
+      ownerConfigured: Boolean(maskedOwner),
+      workspaceConfigured: Boolean(rawCfg.workspaceDir && String(rawCfg.workspaceDir).trim()),
+    }
+  }
+
+  const unconfigured = Boolean(src.unconfigured || (!src.configExists && !src.error))
+  const derivedState = (rt && typeof rt.state === 'string' && rt.state)
+    ? rt.state
+    : (unconfigured
+      ? 'unconfigured'
+      : (safeConfig && safeConfig.enabled === false ? 'disabled' : 'offline'))
+
+  const out = {
+    ok: Boolean(src.ok),
+    deprecated: true,
+    canonicalPath: '/api/presence/status',
+    builtin: rt && rt.builtin !== undefined ? Boolean(rt.builtin) : true,
+    state: derivedState,
+    ready: Boolean(rt && rt.ready),
+    ...(rt && rt.mode ? { mode: String(rt.mode) } : {}),
+    unconfigured,
+    configExists: Boolean(src.configExists),
+    config: safeConfig,
+    ...(src.configured ? { configured: { ...src.configured } } : {}),
+    counts: src.counts && typeof src.counts === 'object'
+      ? {
+        stickers: Number(src.counts.stickers) || 0,
+        personas: Number(src.counts.personas) || 0,
+        ...(src.counts.voiceCache !== undefined ? { voiceCache: Number(src.counts.voiceCache) || 0 } : {}),
+        ...(src.counts.chatlog !== undefined ? { chatlog: Number(src.counts.chatlog) || 0 } : {}),
+      }
+      : { stickers: 0, personas: 0 },
+    ...(src.mood && typeof src.mood === 'object'
+      ? {
+        mood: {
+          value: Number(src.mood.value),
+          at: src.mood.at || null,
+          historyLen: Number(src.mood.historyLen) || 0,
+        },
+      }
+      : {}),
+    ...(src.chats && typeof src.chats === 'object'
+      ? { chats: { count: Number(src.chats.count) || 0 } }
+      : {}),
+    ...(src.diary && typeof src.diary === 'object'
+      ? { diary: { count: src.diary.count == null ? null : Number(src.diary.count) } }
+      : {}),
+    error: src.error ? redactAbsPaths(String(src.error)).slice(0, 160) : null,
+  }
+  return out
+}
+
 /** 处理 GET /api/aurabot。命中返回 true。 */
 export function handleAurabotStatus (req, res, opts = {}) {
   let p = ''
@@ -164,6 +260,7 @@ export function handleAurabotStatus (req, res, opts = {}) {
   }
 
   if (req.method !== 'GET') { reply(405, { ok: false, error: '只接受 GET' }); return true }
-  reply(200, aurabotStatus(opts))
+  const rawStatus = aurabotStatus(opts)
+  reply(200, sanitizeAurabotStatusForHttp(rawStatus, opts.runtimeStatus))
   return true
 }

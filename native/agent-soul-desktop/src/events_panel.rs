@@ -168,6 +168,7 @@ pub struct EventsPanelState {
     pub waker: Option<WakerResponse>,
     pub questions: Option<QuestionsResponse>,
     pub events: Option<EventsResponse>,
+    pub events_error: Option<String>,
     pub outbox: Option<OutboxResponse>,
 
     // 加载与错误状态
@@ -218,6 +219,7 @@ impl Default for EventsPanelState {
             waker: None,
             questions: None,
             events: None,
+            events_error: None,
             outbox: None,
             probe_busy: false,
             connect_busy: false,
@@ -930,8 +932,15 @@ impl EventsPanelState {
 
             ApiExtEvent::Events(res) => {
                 self.refreshing = false;
-                if let Ok(e) = res {
-                    self.events = Some(e.clone());
+                match res {
+                    Ok(e) => {
+                        self.events = Some(e.clone());
+                        self.events_error = None;
+                    }
+                    Err(err) => {
+                        self.events_error = Some(err.clone());
+                        self.last_error = Some(format!("加载事件总线失败: {err}"));
+                    }
                 }
                 None
             }
@@ -1104,6 +1113,15 @@ fn render_presence_lease_badge_strip(ui: &mut Ui, state: &EventsPanelState, elap
             );
             if !lease.channel_id.trim().is_empty() {
                 mini_badge(ui, &format!("ch: {}", lease.channel_id), tp.semantic_info);
+            }
+            if !expired_or_stale {
+                if let Some(tc) = lease.transport_connected {
+                    if tc {
+                        mini_badge(ui, "WS 连通", tp.semantic_ok);
+                    } else {
+                        mini_badge(ui, "WS 未连通", tp.semantic_warn);
+                    }
+                }
             }
         } else if has_new_presence {
             let ps = state.presence_status.as_ref().unwrap();
@@ -3116,6 +3134,25 @@ fn render_bus_outbox_tab(
             });
             ui.add_space(6.0);
 
+            if let Some(err) = state.events_error.as_deref().filter(|s| !s.is_empty()) {
+                Frame::NONE
+                    .fill(palette::mix_color(tp.bg_card, tp.semantic_err, 0.14, 232))
+                    .stroke(Stroke::new(1.0_f32, palette::with_alpha(tp.semantic_err, 175)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            mini_badge(ui, "事件拉取异常", tp.semantic_err);
+                            ui.label(
+                                RichText::new(truncate_chars(err, 140))
+                                    .size(11.0)
+                                    .color(tp.text_primary),
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
             if let Some(ev) = &state.events {
                 if let Some(ig) = &ev.ingress {
                     ui.label(
@@ -4161,5 +4198,21 @@ mod events_p0_tests {
             ..Default::default()
         };
         assert_eq!(ok_with_receipt.honest_delivery_state(), "sent");
+
+        // 5) P0-2：ApiExtEvent::Events(Err(...)) 绝不能静默吞错，必须记录到 events_error 与 last_error
+        let _ = st.apply_ext_event(&ApiExtEvent::Events(Err(
+            "decode error: invalid type".to_string(),
+        )));
+        assert_eq!(
+            st.events_error.as_deref(),
+            Some("decode error: invalid type")
+        );
+        assert!(st
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("decode error: invalid type"));
+        let _ = st.apply_ext_event(&ApiExtEvent::Events(Ok(EventsResponse::default())));
+        assert!(st.events_error.is_none());
     }
 }

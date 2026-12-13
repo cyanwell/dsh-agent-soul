@@ -59,7 +59,7 @@ import { generateOnboardingPrompt } from '../adapters/onboarding-prompts.mjs';
 import { createPairingRegistry } from '../federation/pairing.mjs';
 import { createCoordinationEngine } from '../federation/coordination.mjs';
 import { createVerificationEngine } from '../federation/verification.mjs';
-import { isFederationPath, isWave7HarnessPath, handleWave7CoordinationApi, handleFederationApi } from '../federation/http.mjs';
+import { isFederationPath, isWave7HarnessPath, isWave7FederationPath, handleWave7CoordinationApi, handleFederationApi } from '../federation/http.mjs';
 // ★ 退化卡的读数由器官定义（degradationCard），server 只负责把它摆到面板上 ——
 //   判据和显示分家，就会各漂各的（「两把尺子」这个坑本项目付过一次代价）。
 import { degradationCard, DEFAULT as DEGRADATION_DEFAULT } from '../organs/degradation.mjs';
@@ -1365,6 +1365,24 @@ function createDefaultGitStatusProvider(repoRoot) {
   });
 }
 
+const RUST_AURABOT_SLOW_ROUTES = new Set([
+  'snowluma/start',
+  'snowluma/attach',
+  'snowluma/stop',
+  'tts/test',
+]);
+
+/**
+ * 解析 Rust AuraBot 透传代理超时（P1-1b）：
+ * - 对 SnowLuma 启动/附着/停止与 TTS 试音等 Windows 冷启动慢操作放宽至 15000ms；
+ * - 常规状态与配置查询放宽至 8000ms，消除 5s 假 502。
+ */
+export function resolveRustAurabotProxyTimeoutMs(routePath) {
+  const clean = String(routePath || '').split('?')[0].replace(/^\/+|\/+$/g, '').toLowerCase();
+  if (RUST_AURABOT_SLOW_ROUTES.has(clean)) return 15000;
+  return 8000;
+}
+
 export function createServer({ store, echoStore = null, loop, tools, config, bus, sched, persona, autonomy, ledger, control, degradation, eventsIngress = null, getEventsIngress = null, sessionDispatch: sessionDispatchIn = null, llm = null, cleanup = null, echoSentinel = null, echoLive = null, managerProofHandler = null, kernel = null, indexAutoSync = null, aurabotStatus = null, onAurabotDiskChanged = null, pluginHost = null, federationMesh = null, harnessRuntime = null, dshTurbo = null, ledgerService = null, hmmTracker = null, hmmDispatcher = null, teamHub: teamHubIn = null, cognitiveHub: cognitiveHubIn = null, qqConnectDeps = null, secretStoreRunner = null, onRestartCore = null, updateChecker: updateCheckerIn = null, codingController = null, devAccountService = null, pairingRegistry: pairingRegistryIn = null, coordinationEngine: coordinationEngineIn = null, verificationEngine: verificationEngineIn = null, verificationStore: verificationStoreIn = null, mcpEvidenceProvider = null, echoEvidenceProvider = null, wave7DraftRunner = null, wave7ExecutionRunner = null, wave7VerificationProbes = null, wave7VerificationRunner = null, resolveWave7HostContext = null, presenceLeaseManager = null, presenceBridge = null, presenceEventStore = null, presenceWebhookVerifier = null, coreOutbox = null, live2dPetController = null }) {
   const execSecretStore = typeof secretStoreRunner === 'function' ? secretStoreRunner : runSecretStore;
   const updateChecker = updateCheckerIn || createUpdateChecker({ dataDir: (config && config.dataDir) || undefined });
@@ -1870,10 +1888,7 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
         }
       }
 
-      const isWave7CoordRoute = isWave7HarnessPath(p)
-        || p === '/api/federation/jobs'
-        || p.startsWith('/api/federation/jobs/')
-        || p === '/api/federation/coordination/pause';
+      const isWave7CoordRoute = isWave7HarnessPath(p) || isWave7FederationPath(p);
       if (isWave7CoordRoute || isFederationPath(p)) {
         // Wave 7 敏感读/写路由全量强制本机 loopback；传统联邦写路由同步强制 loopback
         if ((isWave7CoordRoute || !isGetOrHead) && !isLoopbackReq(req)) {
@@ -1955,12 +1970,52 @@ if (pluginHost && typeof pluginHost.setHtmlInjector === 'function') {
           return json(res, 403, { ok: false, code: 'FORBIDDEN_ORIGIN', error: 'Origin 未通过完整本机回环同源校验' }, { 'Cache-Control': 'no-store' });
         }
         const exactHostOrigin = resolveExactLoopbackHostOrigin(req, actualPort);
+        const resolveLivePresenceChannelHealth = ({ leases = [], nowMs = Date.now() } = {}) => {
+          const health = {};
+          const activeByChannel = new Map();
+          for (const l of Array.isArray(leases) ? leases : []) {
+            if (l && l.channelId && l.state === 'active' && l.active === true) {
+              activeByChannel.set(l.channelId, l);
+            }
+          }
+          // 1. 优先采信 Core direct-ws 的实时 OneBot WS 连接态（但绝不覆盖由 rust_connector 持有的活跃租约）
+          const ing = currentEventsIngress();
+          if (ing && typeof ing.status === 'function') {
+            try {
+              const st = ing.status();
+              const obSnap = st && st.sources && st.sources.onebot;
+              const chId = (st && st.directWsLease && st.directWsLease.channelId)
+                || (config && config.events && config.events.ingress && config.events.ingress.onebot && config.events.ingress.onebot.channelId)
+                || 'qq_onebot';
+              const activeHolder = activeByChannel.get(chId);
+              if (obSnap && (!activeHolder || activeHolder.runtime === 'core_direct_ws')) {
+                health[chId] = {
+                  connected: Boolean(obSnap.connected || obSnap.state === 'connected'),
+                  checkedAtMs: nowMs,
+                  runtime: 'core_direct_ws',
+                };
+              }
+            } catch { /* ignore ingress status snapshot failure */ }
+          }
+          // 2. 透传租约自身上报的实时 transportConnected（如 rust_connector 心跳上报）
+          for (const [cid, lease] of activeByChannel.entries()) {
+            if (!health[cid] && typeof lease.transportConnected === 'boolean') {
+              health[cid] = {
+                connected: lease.transportConnected,
+                checkedAtMs: Number(lease.lastHeartbeatAtMs || lease.acquiredAtMs || nowMs),
+                runtime: lease.runtime || 'unknown',
+              };
+            }
+          }
+          return health;
+        };
         const handled = await handlePresenceApi(req, res, p, {
           dataDir: (config && config.dataDir) || null,
           leaseManager: presenceLeaseMgr,
           bridge: resolvedPresenceBridge,
           webhookVerifier: resolvedPresenceWebhookVerifier,
           eventStore: resolvedPresenceEventStore,
+          channelHealth: resolveLivePresenceChannelHealth,
           auth: headerOnlyAuth,
           requireAuth: true,
           readonly: readonlyEnabled(),
@@ -4530,17 +4585,18 @@ const payload = await statusCached({ config, store, persona, tools, autonomy, lo
         const cleanRoute = p.slice('/api/aurabot/rust/api/'.length).replace(/^\/+/, '');
         const method = String(req.method || 'GET').toUpperCase();
         const body = (method === 'POST' || method === 'PUT' || method === 'PATCH') ? await readBody(req) : null;
+        const proxyTimeoutMs = resolveRustAurabotProxyTimeoutMs(cleanRoute);
         let statusCode = 200;
         let respBody = null;
         if (typeof k.aurabotApiWithStatus === 'function') {
-          const r = await k.aurabotApiWithStatus(method, subPath, body, 5000).catch(() => null);
+          const r = await k.aurabotApiWithStatus(method, subPath, body, proxyTimeoutMs).catch(() => null);
           if (!r || !r.statusCode) {
             return json(res, 502, { ok: false, error: (r && r.error) || 'Rust AuraBot 路由请求失败' });
           }
           statusCode = r.statusCode;
           respBody = r.body != null ? r.body : { ok: statusCode >= 200 && statusCode < 300 };
         } else {
-          const r = await k.aurabotApi(method, subPath, body, 5000).catch(() => null);
+          const r = await k.aurabotApi(method, subPath, body, proxyTimeoutMs).catch(() => null);
           if (!r) return json(res, 502, { ok: false, error: 'Rust AuraBot 路由请求失败' });
           statusCode = r.ok === false ? 500 : 200;
           respBody = r;

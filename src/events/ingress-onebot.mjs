@@ -51,6 +51,8 @@ export function createOneBotIngress (opts = {}) {
     onAurabotEvent = null,
     // ★ notice 旁路（不落账）。签名 (rawNotice) => void；抛错只记 note，不影响主链路。
     onNotice = null,
+    // ★ WS 传输连通状态变化回调（open / close / error / stop）。签名 ({ state, connected, event, reason, code }) => void。
+    onStateChange = null,
     transport = null,
     portSource = '',
   } = opts
@@ -102,6 +104,20 @@ export function createOneBotIngress (opts = {}) {
       clearTimeout(stableTimer)
       stableTimer = null
     }
+  }
+
+  function emitStateChange (event, reason = '', code = undefined) {
+    if (typeof onStateChange !== 'function') return
+    try {
+      onStateChange({
+        event,
+        state: state.state,
+        connected: Boolean(state.connected),
+        reason,
+        code,
+        at: new Date(now()).toISOString(),
+      })
+    } catch { /* 状态回调异常不影响 WS 主链路 */ }
   }
 
   const note = (code, detail) => {
@@ -181,6 +197,7 @@ export function createOneBotIngress (opts = {}) {
         consecutiveReconnects = 0
       }
       log('[onebot] connected ' + safeWsUrl(url))
+      emitStateChange('open', 'WS 已连接')
       if (typeof onFlush === 'function') onFlush()
     }
     sock.onmessage = (m) => {
@@ -204,18 +221,22 @@ export function createOneBotIngress (opts = {}) {
     //   所以 error 与 close 共用一次失败处理，且**同一个 socket 只算一次**（两者可能都来）。
     //   ★ 这个 settled 闸门是原型遗留里必须保住的一条，不是可选优化。
     let settled = false
-    const fail = (why, code) => {
+    const fail = (eventKind, why, code) => {
       if (settled) return
       settled = true
       clearStableTimer()
       if (ws === sock) ws = null
       state.connected = false
-      if (stopped || state.state === WS_STATES.giveup) return
+      if (stopped || state.state === WS_STATES.giveup) {
+        emitStateChange(eventKind, why, code)
+        return
+      }
       note('DISCONNECTED', why + '（code ' + code + '）')
       schedule()
+      emitStateChange(eventKind, why, code)
     }
-    sock.onerror = (e) => fail('WS 连接/传输失败', e && e.code)
-    sock.onclose = (e) => fail('WS 断开', e && e.code)
+    sock.onerror = (e) => fail('error', 'WS 连接/传输失败', e && e.code)
+    sock.onclose = (e) => fail('close', 'WS 断开', e && e.code)
   }
 
   function schedule () {

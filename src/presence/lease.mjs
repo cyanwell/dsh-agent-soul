@@ -381,10 +381,14 @@ export function createChannelLeaseManager({
     ttlMs = defaultTtlMs,
     leaseHandle = '',
     leaseToken = '',
-    transportConnected = false,
+    transportConnected,
+    transport_connected,
   } = {}) {
     const v = validateRuntimeAndChannel(channelId, runtime, instanceId);
     if (!v.ok) return v;
+    const effectiveConnected = transportConnected !== undefined
+      ? Boolean(transportConnected)
+      : Boolean(transport_connected);
 
     return runWriteTransaction((workMap) => {
       const nowMs = now();
@@ -427,7 +431,7 @@ export function createChannelLeaseManager({
         }
         rec.configVersion = cfgVer;
         rec.ttlMs = ttl;
-        rec.transportConnected = Boolean(transportConnected);
+        rec.transportConnected = effectiveConnected;
         rec.lastHeartbeatAtMs = nowMs;
         rec.expiresAtMs = nowMs + ttl;
         return {
@@ -451,7 +455,7 @@ export function createChannelLeaseManager({
       rec.configVersion = cfgVer;
       rec.ttlMs = ttl;
       rec.leaseHandle = crypto.randomBytes(24).toString('hex');
-      rec.transportConnected = Boolean(transportConnected);
+      rec.transportConnected = effectiveConnected;
       rec.acquiredAtMs = nowMs;
       rec.lastHeartbeatAtMs = nowMs;
       rec.expiresAtMs = nowMs + ttl;
@@ -479,9 +483,14 @@ export function createChannelLeaseManager({
     leaseToken,
     ttlMs,
     transportConnected,
+    transport_connected,
   } = {}) {
     const v = validateRuntimeAndChannel(channelId, runtime, instanceId);
     if (!v.ok) return v;
+    const hasConnectedInput = transportConnected !== undefined || transport_connected !== undefined;
+    const effectiveConnected = transportConnected !== undefined
+      ? Boolean(transportConnected)
+      : Boolean(transport_connected);
 
     return runWriteTransaction((workMap) => {
       const nowMs = now();
@@ -502,7 +511,7 @@ export function createChannelLeaseManager({
 
       const ttl = clampTtl(ttlMs !== undefined ? ttlMs : rec.ttlMs, rec.ttlMs, maxTtlMs);
       rec.ttlMs = ttl;
-      if (transportConnected !== undefined) rec.transportConnected = Boolean(transportConnected);
+      if (hasConnectedInput) rec.transportConnected = effectiveConnected;
       rec.lastHeartbeatAtMs = nowMs;
       rec.expiresAtMs = nowMs + ttl;
 

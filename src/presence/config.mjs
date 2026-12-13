@@ -304,6 +304,61 @@ export function sanitizePublicEndpoint(raw) {
   }
 }
 
+const SAFE_OWNER_LEVEL_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+
+function normalizeOwnerLevel(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return Math.max(0, Math.min(10, Math.floor(v)));
+  }
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!s) return 0;
+    if (/^-?\d+$/.test(s)) {
+      return toBoundedInt(Number(s), 0, 0, 10);
+    }
+    if (SAFE_OWNER_LEVEL_RE.test(s) && !SENSITIVE_VALUE_RE.test(s) && !ABS_PATH_RE.test(s)) {
+      return s;
+    }
+  }
+  return 0;
+}
+
+/**
+ * 脱敏未知字段中的 URL：仅去除 userinfo、hash 与含敏感键/值的 query 参数，
+ * 保留正常 API 路径（如 https://api2.ssll.asia/v1 的 /v1 不再被误截断）。
+ */
+function sanitizeUnknownUrl(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  if (ABS_PATH_RE.test(s) || /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/')) {
+    return null;
+  }
+  try {
+    const u = new URL(s);
+    const proto = u.protocol.toLowerCase();
+    if (proto !== 'http:' && proto !== 'https:' && proto !== 'ws:' && proto !== 'wss:') {
+      return null;
+    }
+    const host = u.hostname.toLowerCase();
+    if (!host) return null;
+    const portPart = u.port ? `:${u.port}` : '';
+    const pathname = u.pathname && u.pathname !== '/'
+      ? (SENSITIVE_VALUE_RE.test(u.pathname) || ABS_PATH_RE.test(u.pathname) ? '' : u.pathname)
+      : '';
+    const cleanParams = new URLSearchParams();
+    for (const [k, v] of u.searchParams.entries()) {
+      if (SENSITIVE_KEY_RE.test(k) || SENSITIVE_SUBSTR_KEY_RE.test(k) || SENSITIVE_VALUE_RE.test(v)) {
+        continue;
+      }
+      cleanParams.append(k, v);
+    }
+    const qs = cleanParams.toString();
+    return `${proto}//${host}${portPart}${pathname}${qs ? `?${qs}` : ''}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 深度净化未知旧配置对象：移除所有敏感键及含凭据的 URL，绝不把明文秘密扩散到规范配置 JSON。
  */
@@ -313,9 +368,9 @@ function stripSecretsFromUnknown(value, depth = 0) {
     if (SENSITIVE_VALUE_RE.test(value) || ABS_PATH_RE.test(value)) {
       return '[REDACTED_REF]';
     }
-    // 剔除带 userinfo 或 token query 的 URL
+    // 剔除带 userinfo 或敏感 query 参数的 URL，同时保留正常路径（如 /v1）
     if (/^(?:https?|wss?):\/\//i.test(value)) {
-      const safe = sanitizePublicEndpoint(value);
+      const safe = sanitizeUnknownUrl(value);
       return safe || '[REDACTED_ENDPOINT]';
     }
     return value;
@@ -464,7 +519,7 @@ export function normalizePresenceConfig(raw, nowMs = Date.now()) {
     dryRun: Boolean(r.dryRun),
     setupDone: Boolean(r.setupDone),
     ownerName: toSafeLabel(r.ownerName, ''),
-    ownerLevel: toBoundedInt(r.ownerLevel, 0, 0, 10),
+    ownerLevel: normalizeOwnerLevel(r.ownerLevel),
     ownerIds,
     ownerIdsByChannel,
     botIds: toStringArray(r.botIds),
@@ -936,15 +991,34 @@ export function migrateLegacyAurabotConfig({ dataDir, legacyConfigPath = null, n
     });
   }
 
-  // 映射旧群策略
+  // 映射旧群策略（兼容 groupPolicy / group_policy / allow.groups / allowedGroups / groups）
   const rawGp = isPlainObject(legacyJson.groupPolicy)
     ? legacyJson.groupPolicy
     : (isPlainObject(legacyJson.group_policy) ? legacyJson.group_policy : {});
+  const rawAllow = isPlainObject(legacyJson.allow) ? legacyJson.allow : {};
+  const allowGroups = toStringArray(
+    rawGp.allowGroups
+    || rawGp.allow_groups
+    || rawAllow.groups
+    || legacyJson.allowedGroups
+    || legacyJson.allowed_groups
+    || legacyJson.groups
+  );
+  const groupPolicyEnabled = rawGp.enabled !== undefined
+    ? Boolean(rawGp.enabled)
+    : Boolean(rawAllow.enabled || rawAllow.all || allowGroups.length > 0);
   const groupPolicy = {
-    enabled: Boolean(rawGp.enabled),
-    allowGroups: toStringArray(rawGp.allowGroups || rawGp.allow_groups || legacyJson.groups),
+    enabled: groupPolicyEnabled,
+    allowGroups,
     requireMention: rawGp.requireMention !== false && rawGp.require_mention !== false,
   };
+
+  // 当旧配置显式启用 rustDirectWs 时，将首选所有权迁为 rust_connector
+  const preferredOwner = (
+    legacyJson.rustDirectWs === true
+    || (isPlainObject(sl) && sl.rustDirectWs === true)
+    || (isPlainObject(ob) && ob.rustDirectWs === true)
+  ) ? 'rust_connector' : 'core_direct_ws';
 
   // 保留所有未知字段（但彻底剥离其中任何明文凭据与认证 URL，完整原件已保存在 0o600 备份中）
   const legacyUnknownFields = {};
@@ -970,8 +1044,9 @@ export function migrateLegacyAurabotConfig({ dataDir, legacyConfigPath = null, n
   };
 
   const uniqueOwners = toStringArray(ownerIds);
+  const defaultCfg = createDefaultPresenceConfig(nowMs);
   const migratedConfig = normalizePresenceConfig({
-    ...createDefaultPresenceConfig(nowMs),
+    ...defaultCfg,
     enabled: Boolean(legacyJson.enabled),
     dryRun: Boolean(legacyJson.dryRun),
     setupDone: Boolean(legacyJson.setupDone),
@@ -984,6 +1059,10 @@ export function migrateLegacyAurabotConfig({ dataDir, legacyConfigPath = null, n
       discord: [],
     },
     botIds: toStringArray(botIds),
+    runtime: {
+      ...defaultCfg.runtime,
+      preferredOwner,
+    },
     channels,
     groupPolicy,
     companion: isPlainObject(legacyJson.companion) ? legacyJson.companion : undefined,
