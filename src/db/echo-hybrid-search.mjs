@@ -11,6 +11,12 @@
 import { buildSearchText, isCjkChar } from './search.mjs';
 import { computeZScore } from './echo-isotropy.mjs';
 import { getSupersededMap, resolveSupersedeTarget } from './ledger-service.mjs';
+import {
+  signedEdgeRerank,
+  buildExactSupersedeEdges,
+  normalizeExactPtr,
+  parseExactScopedPtr,
+} from './echo-signed-rerank.mjs';
 import { searchWindowVectors, searchWindowVectorsAsync } from './echo-window-search.mjs';
 import { resolveVectorsDbForMetaDb, openVectorsStore } from './vectors-store.mjs';
 import { makePtr } from './ptr.mjs';
@@ -1973,6 +1979,11 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
   status.available = true;
   const supersededMap = getSupersededMap(db);
   const hasVis = tableExists(db, 'mo_ledger_visibility');
+  let hasMutCol = false;
+  try {
+    hasMutCol = db.prepare('PRAGMA table_info(mo_ledger)').all().some((c) => String(c.name) === 'mutability');
+  } catch { /* ignore */ }
+  const mutSelect = hasMutCol ? ', m.mutability' : '';
   const where = [];
   const params = [];
   if (opts.since) {
@@ -1985,10 +1996,10 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
   }
 
   const sql = hasVis
-    ? 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.by_user, v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id'
+    ? `SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.by_user${mutSelect}, v.audience, v.scene FROM mo_ledger m LEFT JOIN mo_ledger_visibility v ON v.row_id = m.row_id`
       + (where.length ? ' WHERE ' + where.join(' AND ') : '')
       + ' ORDER BY m.row_id DESC'
-    : 'SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.by_user FROM mo_ledger m'
+    : `SELECT m.row_id, m.t, m.type, m.text, m.by, m.ref, m.feel, m.by_user${mutSelect} FROM mo_ledger m`
       + (where.length ? ' WHERE ' + where.join(' AND ') : '')
       + ' ORDER BY m.row_id DESC';
 
@@ -2029,10 +2040,12 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
       text: safeText,
       snippet: safeText.length > 280 ? safeText.slice(0, 280) + '…' : safeText,
       authority: isSup ? 'ledger_superseded' : 'ledger_active',
+      mutability: isAppendOnlyLedgerRow(row) ? 'append_only' : (row.mutability || 'mutable'),
       superseded: isSup,
       supersededBy: supRec ? resolveSupersedeTarget(supersededMap, rowId) : null,
       validUntil: supRec ? supRec.validUntil : null,
       supersedeReason: supRec ? supRec.reason : null,
+      ...(isAppendOnlyLedgerRow(row) && supersededMap.has(rowId) ? { appendOnlySupersedeBlocked: true } : {}),
       promotedFromSupersede: promotedFrom,
       promotedFromText,
       overlap,
@@ -2060,7 +2073,9 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     if (checkNegativeConditionForCandidate(moPtr, rowId, String(row.text || ''), query, conditionCtx)) {
       continue;
     }
-    const supRec = supersededMap.get(rowId) || null;
+    const rawSupRec = supersededMap.get(rowId) || null;
+    // P0-2 / A1 invariant #4: append_only ledger entries (e.g. diary/experience/feeling) are physically immune to supersede.
+    const supRec = isAppendOnlyLedgerRow(row) ? null : rawSupRec;
     if (supRec && opts.excludeSuperseded === true) {
       // 即使排除旧条，仍探测它是否命中以便把它的新替代条目拉上来
       const probeText = String(row.text || '') + (row.feel ? ' ' + String(row.feel) : '');
@@ -2124,20 +2139,21 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
     return b.rowId - a.rowId;
   });
 
-  // 收集全部现行有效（未废止）《墨》的归一化 ref 锚点集合，供级联废止防株连共享原话
+  // 收集全部现行有效（未废止或 append_only 永久活跃）《墨》的归一化 ref 锚点集合，供级联废止防株连共享原话
   const activeMoRefs = new Set();
   for (const r of rows) {
     const rid = Number(r.row_id);
-    if (!supersededMap.has(rid) && r.ref) {
+    if ((!supersededMap.has(rid) || isAppendOnlyLedgerRow(r)) && r.ref) {
       const normRef = normalizeAnchorPtr(r.ref);
       if (normRef) activeMoRefs.add(normRef);
     }
   }
 
-  // 供跨表级联废止传播使用：返回每一条废止关系的旧/新《墨》行文本、锚点 ref 与时间边界
+  // 供跨表级联废止传播使用：返回每一条废止关系的旧/新《墨》行文本、锚点 ref 与时间边界（跳过 append_only）
   const supersedeChains = [];
   for (const [oldId, supRec] of supersededMap.entries()) {
     const oldRow = rowById.get(oldId);
+    if (!oldRow || isAppendOnlyLedgerRow(oldRow)) continue;
     const finalNewId = resolveSupersedeTarget(supersededMap, oldId);
     const newRow = finalNewId ? rowById.get(finalNewId) : null;
     if (oldRow && newRow) {
@@ -2159,12 +2175,73 @@ function searchLedgerChannel(db, query, intent, units, opts, viewerCtx, hygieneC
   return { items: out.slice(0, cap), status, supersededMap, supersedeChains, activeMoRefs, rowById, makeLedgerItem };
 }
 
+const APPEND_ONLY_LEDGER_TYPES = new Set(['diary', 'experience', 'feeling']);
+
+function isAppendOnlyLedgerRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.mutability === 'append_only') return true;
+  const tp = String(row.type ?? row.ledgerType ?? '').trim().toLowerCase();
+  return APPEND_ONLY_LEDGER_TYPES.has(tp);
+}
+
+function loadAppendOnlyMoIds(db) {
+  const out = new Set();
+  if (!db || !tableExists(db, 'mo_ledger', true)) return out;
+  try {
+    const cols = db.prepare('PRAGMA table_info(mo_ledger)').all();
+    const hasMut = cols.some((c) => String(c.name) === 'mutability');
+    const sql = hasMut
+      ? "SELECT row_id FROM mo_ledger WHERE mutability = 'append_only' OR LOWER(COALESCE(type,'')) IN ('diary','experience','feeling')"
+      : "SELECT row_id FROM mo_ledger WHERE LOWER(COALESCE(type,'')) IN ('diary','experience','feeling')";
+    for (const r of db.prepare(sql).all()) {
+      const rid = Number(r.row_id);
+      if (Number.isInteger(rid) && rid > 0) out.add(rid);
+    }
+  } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
+  }
+  return out;
+}
+
+/**
+ * P0-1 / A1 invariant #1: Check in SQLite whether an unqualified (namespace, session, seq) pointer
+ * collides across >1 distinct `echo_source_id` in the database (even when the current query filters
+ * to a single `echoSourceId`).
+ */
+function isPointerAmbiguousInDb(db, rawOrNormPtr, cache = null) {
+  if (!db || !rawOrNormPtr) return false;
+  const parsed = parseExactScopedPtr(rawOrNormPtr);
+  if (!parsed || parsed.kind !== 'word') return false;
+  const key = `${parsed.namespace}:${parsed.session}#${parsed.seq}`;
+  if (cache && cache.has(key)) return cache.get(key);
+
+  let ambiguous = false;
+  try {
+    if (tableExists(db, 'echo_words', true)) {
+      if (tableExists(db, 'echo_index_sources', true)) {
+        const row = db.prepare(
+          'SELECT COUNT(DISTINCT w.echo_source_id) AS n' +
+          ' FROM echo_words w JOIN echo_index_sources s ON s.echo_source_id = w.echo_source_id' +
+          ' WHERE LOWER(s.namespace) = ? AND LOWER(w.session) = ? AND w.seq = ?'
+        ).get(parsed.namespace, parsed.session, parsed.seq);
+        if (row && Number(row.n) > 1) ambiguous = true;
+      } else {
+        const row = db.prepare(
+          'SELECT COUNT(DISTINCT echo_source_id) AS n FROM echo_words WHERE LOWER(session) = ? AND seq = ?'
+        ).get(parsed.session, parsed.seq);
+        if (row && Number(row.n) > 1) ambiguous = true;
+      }
+    }
+  } catch (err) {
+    if (isEchoReadLocked(err)) throw err;
+  }
+  if (cache) cache.set(key, ambiguous);
+  return ambiguous;
+}
+
 function normalizeAnchorPtr(rawPtr) {
-  const s = String(rawPtr || '').trim();
-  if (!s) return null;
-  const m = /^(?:v4log|log):([^#]+)#(?:seq=)?(\d+)$/i.exec(s);
-  if (m) return `log:${m[1]}#${Number(m[2])}`;
-  return s.toLowerCase();
+  // Preserve namespace (v4log: vs log:) per A1 invariant #1 to prevent cross-namespace collisions.
+  return normalizeExactPtr(rawPtr);
 }
 
 // ── 跨表级联废止传播（v3.2.0 重构：前置 query 相关性 + oldRow.ref 精确锚点优先 + 严收词面兜底 + 防多主题株连）─
@@ -2189,8 +2266,10 @@ function stripReplacedOldTail(text) {
   return String(text || '').replace(/(?:替代原|取代原|废弃原|废止原|不再使用|淘汰原)[^，。；;\n]*/g, ' ');
 }
 
-function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem, activeMoRefs = new Set(), hopfieldItems = []) {
-  if (!Array.isArray(supersedeChains) || supersedeChains.length === 0) return { cascadedWords: 0, promotedLedgers: 0 };
+function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeChains, intent, units, makeLedgerItem, activeMoRefs = new Set(), hopfieldItems = [], db = null) {
+  if (!Array.isArray(supersedeChains) || supersedeChains.length === 0) {
+    return { cascadedWords: 0, lexicalDiagnostics: 0, skippedAmbiguousCrossSource: 0, promotedLedgers: 0 };
+  }
 
   // 1. 前置当前 query 相关性过滤：与当前问句无关的废止链绝不跨表扫描或插队
   const relevantChains = [];
@@ -2223,7 +2302,28 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
 
   const existingLedgerIds = new Set(ledgerItems.map((x) => x.rowId).filter((x) => x != null));
   let cascadedWords = 0;
+  let lexicalDiagnostics = 0;
+  let skippedAmbiguousCrossSource = 0;
   let promotedLedgers = 0;
+  const dbAmbigCache = new Map();
+
+  // Detect ambiguous multi-source pointers sharing identical (namespace, session, seq) per A1 invariant #1
+  const ptrSources = new Map();
+  for (const list of [ftsItems, vectorItems, hopfieldItems]) {
+    if (!Array.isArray(list)) continue;
+    for (const it of list) {
+      if (!it || it.kind === 'mo_ledger') continue;
+      const np = normalizeAnchorPtr(it.ptr);
+      const sid = it.echoSourceId ? String(it.echoSourceId).trim().toLowerCase() : null;
+      if (!np || !sid) continue;
+      let set = ptrSources.get(np);
+      if (!set) {
+        set = new Set();
+        ptrSources.set(np, set);
+      }
+      set.add(sid);
+    }
+  }
 
   const promoteNewLedger = (sig) => {
     if (existingLedgerIds.has(sig.newId) || typeof makeLedgerItem !== 'function') return;
@@ -2261,10 +2361,23 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
         continue;
       }
 
-      // 路径 A：优先按 oldRow.ref 精确锚点压制（且不株连也是其他活跃《墨》锚点的共享原话）
+      // 路径 A：仅沿 oldRow.ref 精确锚点压制（严格区分 namespace + DB 级防跨源歧义 + 防 append_only + 不株连共享活跃锚点）
       const anchorExactMatch = Boolean(sig.oldRef && normItemPtr && sig.oldRef === normItemPtr);
       if (anchorExactMatch) {
         if (isSharedActiveAnchor) continue;
+        if (item.mutability === 'append_only' || isAppendOnlyLedgerRow(sig.oldRow)) {
+          continue;
+        }
+        const distinctSids = ptrSources.get(normItemPtr);
+        const dbAmbiguous = !sig.oldEchoSourceId && isPointerAmbiguousInDb(db, sig.oldRef, dbAmbigCache);
+        if (dbAmbiguous || (distinctSids && distinctSids.size > 1 && !sig.oldEchoSourceId)) {
+          // A1 invariant #1 / P0-1: refuse ambiguous cross-source suppression even under single-source query filter
+          skippedAmbiguousCrossSource += 1;
+          continue;
+        }
+        if (sig.oldEchoSourceId && item.echoSourceId && String(item.echoSourceId).trim().toLowerCase() !== String(sig.oldEchoSourceId).trim().toLowerCase()) {
+          continue;
+        }
         item.superseded = true;
         item.supersededBy = sig.newId;
         item.validUntil = sig.validUntil;
@@ -2276,10 +2389,10 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
         break;
       }
 
-      // 若该原话已是其他现行活跃《墨》的权威锚点，禁止词面兜底误株连
+      // 若该原话已是其他现行活跃《墨》的权威锚点，跳过后续词面诊断
       if (isSharedActiveAnchor) continue;
 
-      // 路径 B：无锚点词面兜底（严收阈值 + 多主题防株连守卫）
+      // 路径 B（Wave 3 W3-A + A1 不变量 #4）：词面匹配降级为纯诊断字段，绝不连坐降权无精确指针的同主题原话
       if (sig.oldOnly.length === 0 || sig.shared.length === 0) continue;
 
       let sharedHits = 0;
@@ -2294,11 +2407,8 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
       for (const t of sig.newOnly) if (wordSet.has(t)) newOnlyHits += 1;
       const newOnlyRatio = sig.newOnly.length > 0 ? newOnlyHits / sig.newOnly.length : 0;
 
-      // 多主题长原话防株连守卫：长原话中与旧《墨》无关的独有 token 占比过高时视为多主题记录，拒绝整帧压制
       const oldRelatedCount = sharedHits + oldOnlyHits;
       const multiTopicSafe = txt.length <= 420 || (wordSet.size > 0 && (oldRelatedCount / wordSet.size) >= 0.30);
-
-      // 严收门槛：sharedHits >= 3 && sharedRatio >= 0.60 && oldOnlyHits >= 2 && oldOnlyRatio >= 0.50（当旧独有词本身只有 1 个极强值词如 0.75/旧文件名时，要求该词命中且 sharedHits >= 3 && sharedRatio >= 0.60）
       const strictOldMatch = (oldOnlyHits >= 2 && oldOnlyRatio >= 0.50)
         || (sig.oldOnly.length === 1 && oldOnlyHits === 1 && oldOnlyRatio === 1.0);
       if (
@@ -2308,13 +2418,12 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
         && newOnlyRatio < 0.25
         && multiTopicSafe
       ) {
-        item.superseded = true;
-        item.supersededBy = sig.newId;
-        item.validUntil = sig.validUntil;
-        item.authority = 'echo_word_superseded';
-        item.cascadedFromMoId = sig.oldId;
-        item.cascadeMatchMode = 'lexical_strict';
-        cascadedWords += 1;
+        item.lexicalSupersedeDiagnostic = {
+          mode: 'lexical_diagnostic_only',
+          matchedOldMoId: sig.oldId,
+          newMoId: sig.newId,
+        };
+        lexicalDiagnostics += 1;
         promoteNewLedger(sig);
         break;
       }
@@ -2324,7 +2433,7 @@ function applyCascadingSupersede(ftsItems, vectorItems, ledgerItems, supersedeCh
   for (const item of ftsItems) inspectWord(item);
   for (const item of vectorItems) inspectWord(item);
   for (const item of hopfieldItems) inspectWord(item);
-  return { cascadedWords, promotedLedgers };
+  return { cascadedWords, lexicalDiagnostics, skippedAmbiguousCrossSource, promotedLedgers };
 }
 
 // ── 路 4：轻量 2-Hop 实体桥接展开（v3.2.0 治理：门控防空转 + 书名号/路径末两段 + DF>60 剔除 + bridgeWeight=0.22）
@@ -3331,18 +3440,23 @@ async function collectRerankScores(query, candidates, rerankerFn, options = {}) 
 function applyRerankScores(candidates, { scores, meta }, penalty) {
   if (!meta.applied) return candidates;
   const head = candidates.slice(0, meta.topN);
-  const maxRrf = Math.max(1e-9, ...head.map(c => c.score));
+  const safePenalty = Number.isFinite(penalty) && penalty > 0 ? penalty : DEFAULT_SUPERSEDED_PENALTY;
+  // Recover pre-penalty RRF scale for already-penalized items so penalty is strictly idempotent (A3)
+  const unpenalized = head.map((c) => (c.superseded && safePenalty > 0 ? c.score / safePenalty : c.score));
+  const maxRrf = Math.max(1e-9, ...unpenalized);
   const ranked = head.map((c, idx) => {
     const rs = scores[idx];
     if (!Number.isFinite(rs)) return c;
     const clampedRs = Math.max(0, Math.min(1, rs));
-    const fusedScore = (0.70 * clampedRs + 0.30 * (c.score / maxRrf)) * (c.superseded ? penalty : 1);
+    const normRrf = Math.min(1, unpenalized[idx] / maxRrf);
+    const fusedScore = (0.70 * clampedRs + 0.30 * normRrf) * (c.superseded ? safePenalty : 1);
     return {
       ...c,
       reranked: true,
       rerankScore: Number(clampedRs.toFixed(6)),
       // Out-of-range plug-in scores may rank, but cannot release a hard lock.
       rerankProb: rs >= 0 && rs <= 1 ? rs : null,
+      supersededPenaltyApplied: Boolean(c.superseded),
       score: Number(fusedScore.toFixed(6)),
     };
   });
@@ -3483,6 +3597,8 @@ function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, h
       matchedSymbols: item.matchedSymbols, score: item.score,
     });
   }
+  const appendOnlyMoIds = loadAppendOnlyMoIds(db);
+  const dbAmbigCache = new Map();
   // Warnings are independently matched in L0 and can survive an L0 hit cap.
   const warningHits = warningItems.map(w => ({
     ptr: w.oldPtr, rowId: w.oldRowId, superseded: true, matchedSymbols: w.matchedSymbols, score: w.score,
@@ -3497,9 +3613,11 @@ function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, h
     if (!liveEligible(row)) continue;
     const ptr = '墨:' + id;
     const text = String(row.text || '');
+    const isAppendOnly = appendOnlyMoIds.has(id) || isAppendOnlyLedgerRow(row);
     const current = { ...hit, key: 'mo:' + id, ptr, rowId: id, text, snippet: text.slice(0, 280),
-      t: row.t, ledgerType: row.type, kind: 'mo_ledger' };
-    const rec = supersededMap.get(id);
+      t: row.t, ledgerType: row.type, kind: 'mo_ledger',
+      mutability: isAppendOnly ? 'append_only' : (row.mutability || 'mutable') };
+    const rec = isAppendOnly ? null : supersededMap.get(id);
     if (!rec) {
       if (!hit.superseded) keep({ ...current, superseded: false, supersededBy: null });
       continue;
@@ -3523,7 +3641,7 @@ function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, h
     });
   }
   // Build live ref-anchor index so original log frames explicitly cited by a newly superseded ledger entry
-  // are also retired immediately (while preserving shared anchors referenced by any still-active ledger entry).
+  // are also retired immediately (while preserving shared anchors, append_only refs, and DB-ambiguous cross-source refs).
   const liveActiveMoRefs = new Set();
   const liveSupersededRefToMoId = new Map();
   if (supersededMap.size > 0 && tableExists(db, 'mo_ledger')) {
@@ -3533,29 +3651,52 @@ function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, h
         const rid = Number(r.row_id);
         const norm = normalizeAnchorPtr(r.ref);
         if (!norm) continue;
-        if (!supersededMap.has(rid)) liveActiveMoRefs.add(norm);
+        if (!supersededMap.has(rid) || appendOnlyMoIds.has(rid)) liveActiveMoRefs.add(norm);
       }
       for (const r of refRows) {
         const rid = Number(r.row_id);
-        if (!supersededMap.has(rid)) continue;
+        if (!supersededMap.has(rid) || appendOnlyMoIds.has(rid)) continue;
         const norm = normalizeAnchorPtr(r.ref);
         if (!norm || liveActiveMoRefs.has(norm)) continue;
+        // P0-1: check DB-level cross-source ambiguity even when current query filters to one echoSourceId
+        if (isPointerAmbiguousInDb(db, r.ref, dbAmbigCache)) continue;
         if (!liveSupersededRefToMoId.has(norm)) liveSupersededRefToMoId.set(norm, rid);
       }
     } catch (err) {
       if (isEchoReadLocked(err)) throw err;
     }
   }
+  // Detect multi-source pointer collisions within fused candidates to avoid cross-source retirement (A1)
+  const fusedPtrSources = new Map();
+  for (const item of fused) {
+    if (!item || item.kind === 'mo_ledger' || !item.ptr || !item.echoSourceId) continue;
+    const norm = normalizeAnchorPtr(item.ptr);
+    if (!norm) continue;
+    let sset = fusedPtrSources.get(norm);
+    if (!sset) {
+      sset = new Set();
+      fusedPtrSources.set(norm, sset);
+    }
+    sset.add(String(item.echoSourceId).trim().toLowerCase());
+  }
+
   let ledgerChanged = false;
   for (const item of fused) {
+    if (item.mutability === 'append_only' || isAppendOnlyLedgerRow(item)) continue;
     let id = item.kind === 'mo_ledger' ? item.rowId : item.cascadedFromMoId;
     if (id == null && item.kind !== 'mo_ledger' && item.ptr) {
-      const refMoId = liveSupersededRefToMoId.get(normalizeAnchorPtr(item.ptr));
-      if (refMoId != null) {
-        id = refMoId;
-        item.cascadedFromMoId = refMoId;
+      const normPtr = normalizeAnchorPtr(item.ptr);
+      const sset = normPtr ? fusedPtrSources.get(normPtr) : null;
+      if ((!sset || sset.size <= 1) && !isPointerAmbiguousInDb(db, item.ptr, dbAmbigCache)) {
+        const refMoId = normPtr ? liveSupersededRefToMoId.get(normPtr) : null;
+        if (refMoId != null && !appendOnlyMoIds.has(refMoId)) {
+          id = refMoId;
+          item.cascadedFromMoId = refMoId;
+          item.cascadeMatchMode = 'anchor_ref';
+        }
       }
     }
+    if (appendOnlyMoIds.has(id)) continue;
     const rec = supersededMap.get(id);
     if (!rec) continue;
     const target = replacementFor(id);
@@ -3563,8 +3704,9 @@ function refreshLedgerEvidence(db, hits, warningItems, fused, opts, viewerCtx, h
     if (item.superseded && item.supersededBy === newRowId && item.validUntil === rec.validUntil
         && !item.l0Boost) continue;
     ledgerChanged = true;
-    if (!item.superseded) {
+    if (!item.superseded && !item.supersededPenaltyApplied) {
       item.score = Math.max(0, item.score - (item.l0Boost ?? 0)) * opts.supersededPenalty;
+      item.supersededPenaltyApplied = true;
     }
     delete item.l0Boost;
     item.superseded = true;
@@ -3726,6 +3868,7 @@ async function searchHybridOnConnection(db, q, options) {
     ledgerRes.makeLedgerItem,
     ledgerRes.activeMoRefs,
     hopfieldRes.items,
+    db,
   );
   if (cascadeStats.promotedLedgers > 0) {
     ledgerRes.status.count = ledgerRes.items.length;
@@ -3808,7 +3951,9 @@ async function searchHybridOnConnection(db, q, options) {
       : rankedCandidates.sort((a, b) => Number(Boolean(a.superseded)) - Number(Boolean(b.superseded)));
   }
 
-  // 5. CRAG 三态自纠偏门控
+  // 5. CRAG 三态自纠偏门控 — STRICT A3 / P0-4 INVARIANT:
+  //   Evaluated strictly on PRE-SIGNED-RERANK ordering & raw evidence (rerankProb / vectorScore / zScore / FTS).
+  //   Graph scores or signed reordering MUST NEVER unlock OOV hard-lock or flip CRAG verdict/confidence/abstained!
   const channels = {
     fts: ftsRes.status,
     vector: vecRes.status,
@@ -3827,8 +3972,182 @@ async function searchHybridOnConnection(db, q, options) {
     ...(Number.isFinite(Number(genome.cragMinLexical)) ? { minLexicalForKeep: Number(genome.cragMinLexical) } : {}),
   } : null;
   const cragContext = { thresholds: { ...genomeCrag, ...opts.cragThresholds }, k: effRrfK };
-  const geometry = effectiveCragGeometry(rankedCandidates);
-  const crag = evaluateCragGate({ query: q, intent, candidates: rankedCandidates, geometry, ...cragContext });
+  const preSignedCandidates = rankedCandidates;
+  const geometry = effectiveCragGeometry(preSignedCandidates);
+  const crag = evaluateCragGate({ query: q, intent, candidates: preSignedCandidates, geometry, ...cragContext });
+
+  // 5b. Top-48 Directed Signed-Edge Rerank (W3-B + A1/A2/A3):
+  //   - Runs strictly AFTER CRAG verdict & OOV lock are finalized (cannot alter CRAG or evidence fields).
+  //   - Skips append_only rows and their referenced frames (P0-2) and DB-ambiguous cross-source pointers (P0-1).
+  //   - Preserves full IEEE-754 precision for score/signedScore + explicit signedRank (P0-3).
+  //   - `opts.enableSignedRerank === false` disables graph reranking while keeping exact supersede protection intact.
+  const enableSignedRerank = opts.enableSignedRerank !== false;
+  let signedRerankSummary = {
+    enabled: enableSignedRerank,
+    applied: false,
+    topN: 0,
+    posEdgesApplied: 0,
+    negEdgesApplied: 0,
+    suppressedCount: 0,
+    projectedCount: 0,
+    skippedAppendOnly: 0,
+    skippedAmbiguousCrossSource: 0,
+    elapsedMs: 0,
+  };
+  if (enableSignedRerank && rankedCandidates.length > 1) {
+    const topN = Math.min(48, rankedCandidates.length);
+    const head = rankedCandidates.slice(0, topN);
+    const tail = rankedCandidates.slice(topN);
+    const nowMs = Date.now();
+
+    const liveSupMap = getSupersededMap(db);
+    const appendOnlyMoIds = loadAppendOnlyMoIds(db);
+    const dbAmbigCache = new Map();
+    const enrichedSupMap = new Map();
+    const refByOldId = new Map();
+    for (const ch of (ledgerRes.supersedeChains || [])) {
+      if (ch && ch.oldId != null && ch.oldRef && !appendOnlyMoIds.has(ch.oldId)) {
+        refByOldId.set(ch.oldId, ch.oldRef);
+      }
+    }
+    if (liveSupMap.size > 0 && tableExists(db, 'mo_ledger', true)) {
+      try {
+        const refRows = db.prepare("SELECT row_id, ref FROM mo_ledger WHERE ref IS NOT NULL AND ref != ''").all();
+        for (const r of refRows) {
+          const rid = Number(r.row_id);
+          if (liveSupMap.has(rid) && !appendOnlyMoIds.has(rid) && !refByOldId.has(rid)) {
+            refByOldId.set(rid, normalizeAnchorPtr(r.ref));
+          }
+        }
+      } catch (err) {
+        if (isEchoReadLocked(err)) throw err;
+      }
+    }
+    let skippedAppendOnlyMap = 0;
+    let skippedAmbiguousMap = 0;
+    for (const [oldId, rec] of liveSupMap.entries()) {
+      // P0-2: NEVER emit negative supersede edge targeting an append_only entry or its referenced frame
+      if (appendOnlyMoIds.has(oldId)) {
+        skippedAppendOnlyMap += 1;
+        continue;
+      }
+      let safeOldRef = refByOldId.get(oldId) ?? null;
+      // P0-1: NEVER emit negative edge for an unqualified ref that collides across >1 source in DB
+      if (safeOldRef && isPointerAmbiguousInDb(db, safeOldRef, dbAmbigCache)) {
+        safeOldRef = null;
+        skippedAmbiguousMap += 1;
+      }
+      enrichedSupMap.set(oldId, {
+        supersededBy: rec.newMoId ?? null,
+        oldRef: safeOldRef,
+      });
+    }
+
+    const rerankInputs = head.map((c, idx) => {
+      const parsedTs = c.t ? Date.parse(c.t) : NaN;
+      const ageHours = Number.isFinite(parsedTs) ? Math.max(0, (nowMs - parsedTs) / 3_600_000) : 0;
+      const normPtr = normalizeAnchorPtr(c.ptr);
+      const isSharedActiveAnchor = Boolean(
+        c.kind !== 'mo_ledger' && normPtr && ledgerRes.activeMoRefs && ledgerRes.activeMoRefs.has(normPtr)
+      );
+      const isAppendOnlyItem = c.mutability === 'append_only'
+        || isAppendOnlyLedgerRow(c)
+        || (c.kind === 'mo_ledger' && appendOnlyMoIds.has(c.rowId));
+      return {
+        id: c.key || c.ptr || `cand-${idx}`,
+        key: c.key,
+        rowId: c.rowId,
+        kind: c.kind,
+        ptr: c.ptr,
+        ref: c.ref,
+        echoSourceId: c.echoSourceId || null,
+        namespace: c.namespace || null,
+        session: c.session || null,
+        seq: c.seq,
+        baseScore: c.score,
+        ageHours,
+        mutability: isAppendOnlyItem ? 'append_only' : (c.mutability || null),
+        ledgerType: c.ledgerType || null,
+        isSuperseded: Boolean(c.superseded),
+        supersededBy: c.supersededBy ?? null,
+        isSharedActiveAnchor,
+      };
+    });
+
+    const edgeDiag = {};
+    const signedEdges = buildExactSupersedeEdges(rerankInputs, enrichedSupMap, { diagnostics: edgeDiag });
+
+    // Optional positive cooperative edges between an active mo_ledger row and its exact active anchor word
+    const activeLedgerIdxByRef = new Map();
+    for (let i = 0; i < head.length; i++) {
+      const c = head[i];
+      if (c.kind === 'mo_ledger' && !c.superseded && c.ref) {
+        const np = normalizeAnchorPtr(c.ref);
+        if (np) activeLedgerIdxByRef.set(np, i);
+      }
+    }
+    for (let i = 0; i < head.length; i++) {
+      const c = head[i];
+      if (c.kind === 'mo_ledger' || c.superseded || !c.ptr) continue;
+      const np = normalizeAnchorPtr(c.ptr);
+      const moIdx = np ? activeLedgerIdxByRef.get(np) : undefined;
+      if (moIdx !== undefined && moIdx !== i) {
+        signedEdges.push({ fromIdx: moIdx, toIdx: i, kind: 'mo_anchor', polarity: 1, weight: 0.45 });
+      }
+    }
+    if (Array.isArray(opts.signedPositiveEdges)) {
+      for (const pe of opts.signedPositiveEdges) {
+        if (pe && pe.polarity === 1) signedEdges.push(pe);
+      }
+    }
+
+    if (signedEdges.length > 0) {
+      const srRes = signedEdgeRerank(rerankInputs, signedEdges, opts.signedRerankOpts || {});
+      const hasEffectiveEdges = srRes.stats.posEdgesApplied > 0 || srRes.stats.negEdgesApplied > 0;
+      signedRerankSummary = {
+        enabled: true,
+        applied: hasEffectiveEdges,
+        topN,
+        posEdgesApplied: srRes.stats.posEdgesApplied,
+        negEdgesApplied: srRes.stats.negEdgesApplied,
+        suppressedCount: srRes.stats.suppressedCount,
+        projectedCount: srRes.stats.projectedCount,
+        skippedAppendOnly: skippedAppendOnlyMap + (edgeDiag.skippedAppendOnly || 0) + (srRes.stats.skippedAppendOnly || 0),
+        skippedAmbiguousCrossSource: skippedAmbiguousMap + (edgeDiag.skippedAmbiguousCrossSource || 0),
+        elapsedMs: Number(srRes.stats.elapsedMs.toFixed(4)),
+      };
+      if (hasEffectiveEdges) {
+        // P0-3: Preserve full IEEE-754 precision on rankScore/signedScore + explicit signedRank so
+        // tiny positive scores (e.g. 5e-8 vs 2.5e-8) NEVER collapse equal under 6-decimal rounding.
+        const reorderedHead = srRes.items.map((srItem) => {
+          const orig = head[srItem.originalIdx];
+          const nextRankScore = srItem.rankScore;
+          return {
+            ...orig,
+            evidenceScore: orig.evidenceScore ?? orig.score,
+            signedScore: nextRankScore,
+            signedDelta: nextRankScore - orig.score,
+            signedRank: srItem.signedRank,
+            suppressionTier: srItem.suppressionTier,
+            suppressedBy: srItem.suppressedBy ?? orig.suppressedBy ?? null,
+            score: nextRankScore,
+          };
+        });
+        if (ledgerChanged) {
+          reorderedHead.sort((a, b) => {
+            const supDiff = Number(Boolean(a.superseded)) - Number(Boolean(b.superseded));
+            if (supDiff !== 0) return supDiff;
+            if (b.score !== a.score) return b.score - a.score;
+            return (a.signedRank ?? 0) - (b.signedRank ?? 0);
+          });
+        }
+        rankedCandidates = [...reorderedHead, ...tail];
+      }
+    } else {
+      signedRerankSummary.skippedAppendOnly = skippedAppendOnlyMap + (edgeDiag.skippedAppendOnly || 0);
+      signedRerankSummary.skippedAmbiguousCrossSource = skippedAmbiguousMap + (edgeDiag.skippedAmbiguousCrossSource || 0);
+    }
+  }
 
   const cleanResultItem = (item) => ({
     key: item.key,
@@ -3851,6 +4170,14 @@ async function searchHybridOnConnection(db, q, options) {
     authority: item.authority,
     superseded: Boolean(item.superseded),
     supersededBy: item.supersededBy ?? null,
+    ...(item.suppressedBy !== undefined && item.suppressedBy !== null ? { suppressedBy: item.suppressedBy } : {}),
+    ...(item.evidenceScore !== undefined ? { evidenceScore: item.evidenceScore } : {}),
+    ...(item.signedScore !== undefined ? { signedScore: item.signedScore, signedDelta: item.signedDelta } : {}),
+    ...(item.signedRank !== undefined ? { signedRank: item.signedRank } : {}),
+    ...(item.suppressionTier !== undefined ? { suppressionTier: item.suppressionTier } : {}),
+    ...(item.appendOnlySupersedeBlocked ? { appendOnlySupersedeBlocked: true } : {}),
+    ...(item.cascadeMatchMode ? { cascadeMatchMode: item.cascadeMatchMode } : {}),
+    ...(item.lexicalSupersedeDiagnostic ? { lexicalSupersedeDiagnostic: item.lexicalSupersedeDiagnostic } : {}),
     validUntil: item.validUntil ?? null,
     ...(item.supersedeReason ? { supersedeReason: item.supersedeReason } : {}),
     ...(item.promotedFromSupersede ? { promotedFromSupersede: item.promotedFromSupersede } : {}),
@@ -3900,11 +4227,12 @@ async function searchHybridOnConnection(db, q, options) {
     },
     channels,
     geometry,
-    ...(opts.includeCragEvidence ? { cragContext, cragEvidence: rankedCandidates.slice(0, limit) } : {}),
+    ...(opts.includeCragEvidence ? { cragContext, cragEvidence: preSignedCandidates.slice(0, limit) } : {}),
     l0Hits: liveL0?.l0Hits ?? [],
     supersededWarning: liveL0?.supersededWarning ?? null,
     l0BoostApplied: rankedCandidates.some(c => c.l0Boost > 0),
     reranker: rerankOut.meta,
+    signedRerank: signedRerankSummary,
     crag,
     verdict: crag.verdict,
     confidence: crag.confidence,

@@ -40,6 +40,10 @@ const DEFAULT_CO_ENTITY_TOP_K = 4;
 const DEFAULT_MAX_CO_ENTITY_NODES = 8000;
 const DEFAULT_MAX_NODE_DEGREE = 12;
 const DEFAULT_MAX_WALL_MS = 25000;
+export const CONFLICT_EDGE_KIND = 'conflict_supersede';
+export const CONFLICT_RETIRE_KIND = 'conflict_retire';
+const CONFLICT_CHAIN_MAX_HOPS = 16;
+const APPEND_ONLY_LEDGER_TYPES = new Set(['diary', 'experience', 'feeling']);
 
 const ENTITY_STOPWORDS = new Set([
   'http', 'https', 'json', 'utf8', 'utf-8', 'null', 'true', 'false', 'undefined',
@@ -1357,6 +1361,380 @@ export function buildCoEntityEdges(metaDb, graphDb, opts = {}) {
 }
 
 /**
+ * Ensure isolated side-table `ge_conflict` exists in `echo-graph.db` (A1 invariant #2).
+ * Stored separately from `ge` so directed conflict/supersede edges NEVER enter ordinary
+ * HMM forward propagation, node degree counts, or positive-edge sampling.
+ */
+export function ensureConflictEdgeSchema(graphDb) {
+  if (!graphDb || typeof graphDb.exec !== 'function') return;
+  ensureGraphSchema(graphDb);
+  graphDb.exec([
+    'CREATE TABLE IF NOT EXISTS ge_conflict (',
+    '  src_sid TEXT NOT NULL,',
+    '  src_node_id TEXT NOT NULL,',
+    '  dst_sid TEXT NOT NULL,',
+    '  dst_node_id TEXT NOT NULL,',
+    "  kind TEXT NOT NULL DEFAULT 'conflict_supersede',",
+    '  weight REAL NOT NULL CHECK (weight >= 0),',
+    '  supersede_id INTEGER NOT NULL DEFAULT 0,',
+    '  old_mo_id INTEGER NOT NULL,',
+    '  new_mo_id INTEGER,',
+    '  valid_until TEXT,',
+    "  reason TEXT NOT NULL DEFAULT '',",
+    '  PRIMARY KEY (src_sid, src_node_id, dst_sid, dst_node_id, kind)',
+    ');',
+    'CREATE INDEX IF NOT EXISTS idx_ge_conflict_dst ON ge_conflict(dst_sid, dst_node_id);',
+    'CREATE INDEX IF NOT EXISTS idx_ge_conflict_old_mo ON ge_conflict(old_mo_id);',
+  ].join('\n'));
+}
+
+function isLedgerRowAppendOnly(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (row.mutability === 'append_only') return true;
+  const tp = String(row.type || '').trim().toLowerCase();
+  return APPEND_ONLY_LEDGER_TYPES.has(tp);
+}
+
+/**
+ * ④ Directed `conflict_supersede` / `conflict_retire` side-table incremental builder (W3-A + A1).
+ *
+ * Strictly obeys A1 invariants:
+ *   - Independent incremental watermark `gstate('conflict_supersede_id')` on `mo_ledger_supersede.id`.
+ *   - Writes ONLY directed edges `new -> old` into isolated side-table `ge_conflict` (NEVER writes
+ *     reverse edges and NEVER writes into positive-edge table `ge`).
+ *   - Weights remain non-negative (`>= 0`); polarity `-1` is derived from `kind`.
+ *   - Pure retirements (`new_mo_id IS NULL`) record `conflict_retire` without fabricating replacement nodes.
+ *   - Detects cycles and caps chains at 16 hops; never emits false endpoints.
+ *   - Physically skips `append_only` rows, shared active anchors, and ambiguous cross-source pointers.
+ */
+export function buildConflictSupersedeEdges(metaDb, graphDb, opts = {}) {
+  const t0 = Date.now();
+  const dryRun = Boolean(opts.dryRun);
+  const forceRebuild = Boolean(opts.forceRebuild);
+  const weight = Number.isFinite(Number(opts.conflictWeight)) && Number(opts.conflictWeight) > 0
+    ? Number(opts.conflictWeight)
+    : 1.0;
+
+  if (!metaDb || !tableExists(metaDb, 'mo_ledger_supersede') || !tableExists(metaDb, 'mo_ledger')) {
+    return {
+      skipped: true,
+      reason: 'no-mo_ledger_supersede',
+      processedRows: 0,
+      directedEdgesUpserted: 0,
+      pureRetirements: 0,
+      skippedAppendOnly: 0,
+      skippedSharedActiveAnchor: 0,
+      skippedCycles: 0,
+      skippedHopLimit: 0,
+      skippedAmbiguousCrossSource: 0,
+      watermark: 0,
+      ms: Date.now() - t0,
+    };
+  }
+
+  const prevMark = forceRebuild ? 0 : readGstate(graphDb, 'conflict_supersede_id');
+  const newSupRows = metaDb.prepare(
+    'SELECT id, old_mo_id, new_mo_id, reason, valid_until FROM mo_ledger_supersede WHERE id > ? ORDER BY id ASC'
+  ).all(prevMark);
+
+  if (newSupRows.length === 0) {
+    return {
+      skipped: true,
+      reason: 'up-to-date',
+      processedRows: 0,
+      directedEdgesUpserted: 0,
+      pureRetirements: 0,
+      skippedAppendOnly: 0,
+      skippedSharedActiveAnchor: 0,
+      skippedCycles: 0,
+      skippedHopLimit: 0,
+      skippedAmbiguousCrossSource: 0,
+      watermark: prevMark,
+      ms: Date.now() - t0,
+    };
+  }
+
+  // Load full supersede chain table for accurate cycle/hop resolution & active anchor checks
+  const allSupRows = metaDb.prepare(
+    'SELECT id, old_mo_id, new_mo_id, reason, valid_until FROM mo_ledger_supersede ORDER BY id ASC'
+  ).all();
+  const supByOld = new Map();
+  for (const r of allSupRows) {
+    const oldId = Number(r.old_mo_id);
+    if (!Number.isInteger(oldId) || oldId <= 0) continue;
+    const rawNew = r.new_mo_id === null || r.new_mo_id === undefined ? null : Number(r.new_mo_id);
+    const newId = Number.isInteger(rawNew) && rawNew > 0 ? rawNew : null;
+    supByOld.set(oldId, {
+      id: Number(r.id),
+      oldId,
+      newId,
+      reason: String(r.reason || ''),
+      validUntil: r.valid_until || null,
+    });
+  }
+
+  const hasMutabilityCol = columnExists(metaDb, 'mo_ledger', 'mutability');
+  const moSelectSql = hasMutabilityCol
+    ? 'SELECT row_id, type, ref, mutability FROM mo_ledger'
+    : 'SELECT row_id, type, ref FROM mo_ledger';
+  const allMoRows = metaDb.prepare(moSelectSql).all();
+  const moById = new Map();
+  const activeScopedAnchorKeys = new Set();
+
+  const hasWords = tableExists(metaDb, 'echo_words');
+  const hasSources = tableExists(metaDb, 'echo_index_sources');
+  const stmtRefWordExact = (hasWords && hasSources)
+    ? metaDb.prepare(
+        'SELECT w.echo_source_id AS sid, w.word_ord, s.namespace, w.session, w.seq' +
+        ' FROM echo_words w JOIN echo_index_sources s ON s.echo_source_id = w.echo_source_id' +
+        ' WHERE LOWER(s.namespace) = ? AND LOWER(w.session) = ? AND w.seq = ?'
+      )
+    : null;
+  const stmtRefWordCountSourcesFallback = (hasWords && !hasSources)
+    ? metaDb.prepare('SELECT COUNT(DISTINCT echo_source_id) AS n FROM echo_words WHERE LOWER(session) = ? AND seq = ?')
+    : null;
+
+  for (const m of allMoRows) {
+    const rid = Number(m.row_id);
+    if (!Number.isInteger(rid) || rid <= 0) continue;
+    moById.set(rid, m);
+    // Append-only rows are permanently active and protect their anchor refs (P0-2)
+    if ((!supByOld.has(rid) || isLedgerRowAppendOnly(m)) && m.ref) {
+      const parsed = parseRefSimple(m.ref);
+      if (parsed && (parsed.kind === 'log' || parsed.kind === 'v4log')) {
+        activeScopedAnchorKeys.add(`${parsed.namespace}:${parsed.session.toLowerCase()}#${parsed.seq}`);
+      }
+    }
+  }
+
+  const resolveChain = (startOldId) => {
+    let cur = startOldId;
+    const visited = new Set([cur]);
+    let hops = 0;
+    while (supByOld.has(cur)) {
+      const rec = supByOld.get(cur);
+      if (rec.newId === null) {
+        return { status: 'pure_retire', finalNewId: null, hops };
+      }
+      if (visited.has(rec.newId)) {
+        return { status: 'cycle', finalNewId: null, hops };
+      }
+      if (hops >= CONFLICT_CHAIN_MAX_HOPS) {
+        return { status: 'hop_limit', finalNewId: null, hops };
+      }
+      visited.add(rec.newId);
+      cur = rec.newId;
+      hops += 1;
+    }
+    return cur === startOldId
+      ? { status: 'unresolved', finalNewId: null, hops: 0 }
+      : { status: 'resolved', finalNewId: cur, hops };
+  };
+
+  let maxSupId = prevMark;
+  let skippedAppendOnly = 0;
+  let skippedSharedActiveAnchor = 0;
+  let skippedCycles = 0;
+  let skippedHopLimit = 0;
+  let skippedAmbiguousCrossSource = 0;
+  let pureRetirements = 0;
+
+  const planned = [];
+  const dedup = new Set();
+  const pushEdge = (row) => {
+    const k = `${row.srcSid}\u0000${row.srcNodeId}\u0001${row.dstSid}\u0000${row.dstNodeId}\u0001${row.kind}`;
+    if (dedup.has(k)) return;
+    dedup.add(k);
+    planned.push(row);
+  };
+
+  // Identify all old_mo_ids currently participating in cycles, hop-limit violations, or append_only
+  // so stale edges from earlier builds are purged cleanly from ge_conflict (P1-6 + P0-2).
+  const invalidOldMoIds = new Set();
+  for (const oldId of supByOld.keys()) {
+    const oldMo = moById.get(oldId);
+    if (!oldMo || isLedgerRowAppendOnly(oldMo)) {
+      invalidOldMoIds.add(oldId);
+      continue;
+    }
+    const r = resolveChain(oldId);
+    if (r.status === 'cycle' || r.status === 'hop_limit' || r.status === 'unresolved') {
+      invalidOldMoIds.add(oldId);
+    }
+  }
+
+  for (const supRow of newSupRows) {
+    const supId = Number(supRow.id);
+    if (supId > maxSupId) maxSupId = supId;
+    const oldId = Number(supRow.old_mo_id);
+    if (!Number.isInteger(oldId) || oldId <= 0) continue;
+
+    const oldMo = moById.get(oldId);
+    if (!oldMo) continue;
+    if (isLedgerRowAppendOnly(oldMo)) {
+      skippedAppendOnly += 1;
+      continue;
+    }
+
+    const resolved = resolveChain(oldId);
+    if (resolved.status === 'cycle') {
+      skippedCycles += 1;
+      continue;
+    }
+    if (resolved.status === 'hop_limit') {
+      skippedHopLimit += 1;
+      continue;
+    }
+
+    const isPureRetire = resolved.status === 'pure_retire';
+    const finalNewId = isPureRetire ? null : resolved.finalNewId;
+    if (!isPureRetire && (!finalNewId || !moById.has(finalNewId))) continue;
+
+    const kind = isPureRetire ? CONFLICT_RETIRE_KIND : CONFLICT_EDGE_KIND;
+    const srcSid = MO_GRAPH_SID;
+    const srcNodeId = isPureRetire ? 'mo:retired' : `mo:${finalNewId}`;
+    if (isPureRetire) pureRetirements += 1;
+
+    // Directed edge 1: new_mo -> old_mo (never reverse!)
+    pushEdge({
+      srcSid,
+      srcNodeId,
+      dstSid: MO_GRAPH_SID,
+      dstNodeId: `mo:${oldId}`,
+      kind,
+      weight: round4(weight),
+      supersedeId: supId,
+      oldMoId: oldId,
+      newMoId: finalNewId,
+      validUntil: supRow.valid_until || null,
+      reason: String(supRow.reason || ''),
+    });
+
+    // Directed edge 2: exact scoped anchor word referenced by oldMo.ref (strict A1 identity check)
+    const parsedRef = parseRefSimple(oldMo.ref);
+    if (parsedRef && (parsedRef.kind === 'log' || parsedRef.kind === 'v4log') && stmtRefWordExact) {
+      const anchorKey = `${parsedRef.namespace}:${parsedRef.session.toLowerCase()}#${parsedRef.seq}`;
+      if (activeScopedAnchorKeys.has(anchorKey)) {
+        skippedSharedActiveAnchor += 1;
+        continue;
+      }
+      try {
+        const hits = stmtRefWordExact.all(parsedRef.namespace.toLowerCase(), parsedRef.session.toLowerCase(), parsedRef.seq);
+        if (hits.length === 0) continue;
+        const distinctSids = new Set(hits.map((h) => String(h.sid)));
+        if (distinctSids.size > 1) {
+          // A1 invariant #1 / P0-1: ambiguous cross-source match on same (namespace, session, seq) — never guess
+          skippedAmbiguousCrossSource += 1;
+          continue;
+        }
+        const h = hits[0];
+        pushEdge({
+          srcSid,
+          srcNodeId,
+          dstSid: String(h.sid),
+          dstNodeId: `w:${Number(h.word_ord)}`,
+          kind,
+          weight: round4(weight),
+          supersedeId: supId,
+          oldMoId: oldId,
+          newMoId: finalNewId,
+          validUntil: supRow.valid_until || null,
+          reason: String(supRow.reason || ''),
+        });
+      } catch { /* ignore lookup errors on partial schemas */ }
+    } else if (parsedRef && (parsedRef.kind === 'log' || parsedRef.kind === 'v4log') && stmtRefWordCountSourcesFallback) {
+      try {
+        const cnt = stmtRefWordCountSourcesFallback.get(parsedRef.session.toLowerCase(), parsedRef.seq);
+        if (cnt && Number(cnt.n) > 1) {
+          skippedAmbiguousCrossSource += 1;
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  let purgedInvalidEdges = 0;
+  if (!dryRun && graphDb) {
+    ensureConflictEdgeSchema(graphDb);
+    const deleteByOldMo = graphDb.prepare('DELETE FROM ge_conflict WHERE old_mo_id = ?');
+    const upsertConflict = graphDb.prepare(
+      'INSERT INTO ge_conflict (src_sid, src_node_id, dst_sid, dst_node_id, kind, weight, supersede_id, old_mo_id, new_mo_id, valid_until, reason)' +
+      ' VALUES (?,?,?,?,?,?,?,?,?,?,?)' +
+      ' ON CONFLICT(src_sid, src_node_id, dst_sid, dst_node_id, kind) DO UPDATE SET' +
+      '   weight = MAX(ge_conflict.weight, excluded.weight),' +
+      '   supersede_id = MAX(ge_conflict.supersede_id, excluded.supersede_id),' +
+      '   new_mo_id = excluded.new_mo_id,' +
+      '   valid_until = excluded.valid_until,' +
+      '   reason = excluded.reason'
+    );
+    graphDb.exec('BEGIN IMMEDIATE');
+    try {
+      if (forceRebuild) {
+        // P1-6: clear stale edges completely before rebuilding valid acyclic graph
+        const cleared = graphDb.prepare('DELETE FROM ge_conflict').run();
+        purgedInvalidEdges += Number(cleared?.changes || 0);
+      } else if (invalidOldMoIds.size > 0) {
+        // P1-6: purge every stale edge belonging to a newly formed cycle / hop-limit / append_only entry
+        for (const badOldId of invalidOldMoIds) {
+          const delRes = deleteByOldMo.run(badOldId);
+          purgedInvalidEdges += Number(delRes?.changes || 0);
+        }
+      }
+      for (const e of planned) {
+        upsertConflict.run(
+          e.srcSid,
+          e.srcNodeId,
+          e.dstSid,
+          e.dstNodeId,
+          e.kind,
+          e.weight,
+          e.supersedeId,
+          e.oldMoId,
+          e.newMoId,
+          e.validUntil,
+          e.reason
+        );
+      }
+      writeGstate(graphDb, 'conflict_supersede_id', maxSupId);
+      graphDb.exec('COMMIT');
+    } catch (err) {
+      try { graphDb.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  return {
+    skipped: false,
+    processedRows: newSupRows.length,
+    directedEdgesUpserted: planned.length,
+    purgedInvalidEdges,
+    pureRetirements,
+    skippedAppendOnly,
+    skippedSharedActiveAnchor,
+    skippedCycles,
+    skippedHopLimit,
+    skippedAmbiguousCrossSource,
+    watermark: maxSupId,
+    ms: Date.now() - t0,
+  };
+}
+
+/**
+ * Read directed conflict edges from the isolated `ge_conflict` side-table.
+ */
+export function loadConflictSupersedeEdges(graphDb, opts = {}) {
+  if (!graphDb || !tableExists(graphDb, 'ge_conflict')) return [];
+  const limit = Number.isInteger(opts.limit) && opts.limit > 0 ? opts.limit : 5000;
+  try {
+    return graphDb.prepare(
+      'SELECT src_sid, src_node_id, dst_sid, dst_node_id, kind, weight, supersede_id, old_mo_id, new_mo_id, valid_until, reason' +
+      ' FROM ge_conflict ORDER BY supersede_id ASC LIMIT ?'
+    ).all(limit);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * 统一三类跨会话 / 跨平台拓扑桥边增量构建入口。
  *
  * @param {object} metaDb   只读 meta.sqlite 连接句柄
@@ -1421,6 +1799,10 @@ export function buildEchoGraphBridges(metaDb, graphDb, opts = {}) {
     ? { skipped: true, reason: 'disabled', scannedNodes: 0, uniqueEntities: 0, keptEntities: 0, droppedHubEntities: 0, edgesUpserted: 0, crossPlatformEdges: 0, ms: 0 }
     : buildCoEntityEdges(metaDb, graphDb, subOpts);
 
+  const conflictSupersede = o.enableConflictSupersede === false
+    ? { skipped: true, reason: 'disabled', processedRows: 0, directedEdgesUpserted: 0, pureRetirements: 0, ms: 0 }
+    : buildConflictSupersedeEdges(metaDb, graphDb, subOpts);
+
   const nodesUpserted = (moAnchor.nodesUpserted || 0);
   const edgesUpserted = (moAnchor.edgesUpserted || 0) + (semanticBridge.edgesUpserted || 0) + (coEntity.edgesUpserted || 0);
   const crossPlatformEdges = (moAnchor.crossPlatformEdges || 0) + (semanticBridge.crossPlatformEdges || 0) + (coEntity.crossPlatformEdges || 0);
@@ -1434,10 +1816,12 @@ export function buildEchoGraphBridges(metaDb, graphDb, opts = {}) {
     moAnchor,
     semanticBridge,
     coEntity,
+    conflictSupersede,
     totals: {
       nodesUpserted,
       edgesUpserted,
       crossPlatformEdges,
+      conflictEdgesUpserted: conflictSupersede.directedEdgesUpserted || 0,
     },
     ms: Date.now() - t0,
   };

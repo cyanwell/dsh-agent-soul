@@ -44,6 +44,12 @@ import {
   tryStepMaskToolResult,
 } from '../memory/huanqi/step-masker.mjs';
 import { computeWorkingSetBreakdown } from '../memory/huanqi/working-set.mjs';
+import {
+  packContextWithDsb,
+  INFEASIBLE_HARD_BUDGET,
+  formatFoldedPointer,
+  formatCounterfactualWarning,
+} from '../memory/huanqi/dsb-packer.mjs';
 
 export const SIX_SLOT_ORDER = Object.freeze([
   'persona',
@@ -108,6 +114,7 @@ export const DEFAULT_CONTEXT_MANAGER_OPTS = Object.freeze({
   stepMaskBatchStride: DEFAULT_STEP_MASK_CONFIG.batchStride,
   stickyImagesUntilEpoch: true,
   maxStickyImages: 8,
+  packerMode: null, // optional: 'dsb' | 'greedy' | 'knapsack-density'
 });
 
 function extractMessageFirstText(msg) {
@@ -2381,6 +2388,142 @@ function groupHistoryIntoTurns(historyMessages) {
  *   预算口径照旧把包尾算进总量，裁剪顺序不变（先素材、再时空运行态、再最老历史）。
  *   不传（默认 false）时保持旧行为：素材并入最后一条 user，提醒拼进 system。
  */
+/**
+ * Optional thin hook for Wave 3 Blume-Capel dSB / Greedy / Knapsack-Density memory candidate packing (W3-C + A4).
+ *
+ * Strictly observes A4 invariants:
+ *   - Unified cost C(s) accounts for envelope + full (+1) + counterfactual warning (-1) + folded pointers (0).
+ *   - Returns `{ ok: false, code: 'INFEASIBLE_HARD_BUDGET' }` if hard constraints exceed budget; NEVER silently drops them.
+ *   - Marks packed hard-constraint items with `pinnedHardConstraint: true` so generic material trimming cannot remove them.
+ */
+export function packMemoryCandidatesForContext(candidates, couplings = [], opts = {}) {
+  const rawMode = String(opts.packerMode || opts.mode || '').trim().toLowerCase();
+  const mode = (rawMode === 'dsb' || rawMode === 'greedy' || rawMode === 'knapsack-density') ? rawMode : null;
+  if (!mode || !Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const normalized = candidates.map((c, idx) => {
+    const id = c?.id ?? `mem-${idx}`;
+    const ptr = c?.ptr ? String(c.ptr).trim() : null;
+    const text = String(c?.text ?? c?.snippet ?? '').trim();
+    const body = text || `${id}${ptr ? ` (${ptr})` : ''}`;
+    const renderedFullText = ptr ? `[${ptr}] ${body}` : body;
+    // P0-5 / A4: measure ACTUAL serialized text (including formatted `[ptr] ` prefix), never body-only
+    const renderedFullTokens = Math.max(1, estimateTokens(renderedFullText));
+    const callerCost = Number.isFinite(Number(c?.tokenCost)) && Number(c.tokenCost) > 0
+      ? Math.round(Number(c.tokenCost))
+      : 0;
+    const tokenCost = Math.max(callerCost, renderedFullTokens);
+
+    const renderedPtrTokens = Math.max(1, estimateTokens(formatFoldedPointer({ ...c, id, ptr }) + ', '));
+    const callerPtrCost = Number.isFinite(Number(c?.pointerTokenCost)) && Number(c.pointerTokenCost) >= 0
+      ? Math.round(Number(c.pointerTokenCost))
+      : 0;
+    const pointerTokenCost = Math.max(callerPtrCost, renderedPtrTokens);
+
+    const renderedWarnTokens = Math.max(1, estimateTokens(`- ${formatCounterfactualWarning({ ...c, id, ptr })}`));
+    const callerWarnCost = Number.isFinite(Number(c?.warningTokenCost)) && Number(c.warningTokenCost) > 0
+      ? Math.round(Number(c.warningTokenCost))
+      : 0;
+    const warningTokenCost = Math.max(callerWarnCost, renderedWarnTokens);
+
+    return {
+      ...c,
+      id,
+      ptr,
+      text: body,
+      renderedFullText,
+      tokenCost,
+      pointerTokenCost,
+      warningTokenCost,
+    };
+  });
+
+  const envelopeTokens = Number.isFinite(Number(opts.envelopeTokens)) && Number(opts.envelopeTokens) >= 0
+    ? Math.round(Number(opts.envelopeTokens))
+    : 16;
+  const budget = Math.max(0, Math.floor(Number.isFinite(Number(opts.budget)) ? Number(opts.budget) : 1200));
+
+  const packRes = packContextWithDsb(normalized, couplings, {
+    ...opts,
+    mode,
+    budget,
+    envelopeTokens,
+  });
+
+  if (!packRes.ok && packRes.code === INFEASIBLE_HARD_BUDGET) {
+    return {
+      ...packRes,
+      materialItems: [],
+    };
+  }
+
+  const outItems = [];
+  for (const sel of packRes.selected) {
+    const src = normalized[sel.originalIdx];
+    outItems.push({
+      id: `mem-full:${sel.id}`,
+      priority: sel.isHardConstraint ? 0 : 20,
+      pinnedHardConstraint: Boolean(sel.isHardConstraint),
+      text: src.renderedFullText,
+    });
+  }
+  if (packRes.counterfactuals.length > 0) {
+    outItems.push({
+      id: 'mem-counterfactuals',
+      priority: 15,
+      pinnedHardConstraint: false,
+      text: packRes.counterfactuals.map((w) => `- ${w.warningLine}`).join('\n'),
+    });
+  }
+  if (packRes.foldedPointers.length > 0) {
+    outItems.push({
+      id: 'mem-folded-pointers',
+      priority: 80,
+      pinnedHardConstraint: false,
+      text: `Folded memory pointers: ${packRes.foldedPointers.map((f) => f.pointerRef).join(', ')}`,
+    });
+  }
+
+  // Post-render token verification against budget (P0-5): trim non-hard items if formatting pushed over budget;
+  // if hard constraints alone exceed budget after serialization, explicitly return INFEASIBLE_HARD_BUDGET.
+  const measureOut = (items) => (items.length > 0 ? estimateTokens(items.map((x) => x.text).join('\n\n')) : 0) + envelopeTokens;
+  let renderedTotal = measureOut(outItems);
+  while (renderedTotal > budget && outItems.some((x) => !x.pinnedHardConstraint)) {
+    let dropIdx = -1;
+    for (let i = 0; i < outItems.length; i++) {
+      if (outItems[i].pinnedHardConstraint) continue;
+      if (dropIdx < 0 || outItems[i].priority >= outItems[dropIdx].priority) {
+        dropIdx = i;
+      }
+    }
+    if (dropIdx < 0) break;
+    outItems.splice(dropIdx, 1);
+    renderedTotal = measureOut(outItems);
+  }
+  if (renderedTotal > budget) {
+    return {
+      ...packRes,
+      ok: false,
+      code: INFEASIBLE_HARD_BUDGET,
+      infeasible: true,
+      usedTokens: renderedTotal,
+      minRequiredTokens: renderedTotal,
+      materialItems: [],
+      metrics: {
+        ...packRes.metrics,
+        budgetCompliant: false,
+        infeasibleHardBudget: true,
+      },
+    };
+  }
+
+  return {
+    ...packRes,
+    usedTokens: Math.max(packRes.usedTokens, renderedTotal),
+    materialItems: outItems,
+  };
+}
+
 export function assembleSixSlotMessages({
   persona = '',
   manual = '',
@@ -2397,6 +2540,11 @@ export function assembleSixSlotMessages({
   runtimeTail = false,
   maxTokens = DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens,
   minHistoryTurns = DEFAULT_CONTEXT_MANAGER_OPTS.minHistoryTurns,
+  packerMode = DEFAULT_CONTEXT_MANAGER_OPTS.packerMode,
+  memoryCandidates = null,
+  memoryCouplings = [],
+  memoryBudget = null,
+  memoryEnvelopeTokens = 16,
 } = {}) {
   const s1 = String(persona || '').trim();
   const s2 = String(manual || '').trim();
@@ -2415,17 +2563,24 @@ export function assembleSixSlotMessages({
 
   const systemMsg = { role: 'system', content: fullSystemContent };
 
+  const budget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
+    ? Number(maxTokens)
+    : DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens;
+  let memoryPackerResult = null;
+  const effectiveMaterialItems = Array.isArray(materialItems) ? materialItems.slice() : [];
+
   // 归一 Slot ⑤ 素材条目列表（支持带 priority 的多块素材 + 单个字符串 material）
   const normalizedItems = [];
-  if (Array.isArray(materialItems)) {
-    for (let i = 0; i < materialItems.length; i++) {
-      const item = materialItems[i];
+  if (Array.isArray(effectiveMaterialItems)) {
+    for (let i = 0; i < effectiveMaterialItems.length; i++) {
+      const item = effectiveMaterialItems[i];
       if (!item) continue;
       const text = typeof item === 'string' ? item.trim() : String(item.text || '').trim();
       if (!text) continue;
       normalizedItems.push({
         id: (typeof item === 'object' && item.id) ? String(item.id) : `mat-${i}`,
         priority: (typeof item === 'object' && Number.isFinite(Number(item.priority))) ? Number(item.priority) : 50,
+        pinnedHardConstraint: Boolean(typeof item === 'object' && item.pinnedHardConstraint === true),
         order: i,
         text,
       });
@@ -2449,9 +2604,6 @@ export function assembleSixSlotMessages({
   const fixedTailSections = tailMode ? normalizeTailSections(tailSections) : [];
   let builtTail = null;
 
-  const budget = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
-    ? Number(maxTokens)
-    : DEFAULT_CONTEXT_MANAGER_OPTS.maxTokens;
   const minTurns = Math.max(0, Math.floor(Number(minHistoryTurns) ?? DEFAULT_CONTEXT_MANAGER_OPTS.minHistoryTurns));
 
   const buildCurrent = () => {
@@ -2484,16 +2636,22 @@ export function assembleSixSlotMessages({
   let assembled = buildCurrent();
   let totalTokens = measure(assembled);
 
-  // 预算裁剪第 1 顺位：砍 Slot ⑤ 素材（priority 大的先走；同优先级从后往前走）
-  while (totalTokens > budget && keptMaterials.length > 0) {
-    let dropIdx = 0;
-    for (let i = 1; i < keptMaterials.length; i++) {
+  // 预算裁剪第 1 顺位：砍 Slot ⑤ 非硬红线素材（priority 大的先走；同优先级从后往前走；A4 #6 保护 pinnedHardConstraint 绝不被通用裁剪移除）
+  while (totalTokens > budget && keptMaterials.some((x) => !x.pinnedHardConstraint)) {
+    let dropIdx = -1;
+    for (let i = 0; i < keptMaterials.length; i++) {
       const a = keptMaterials[i];
+      if (a.pinnedHardConstraint) continue;
+      if (dropIdx < 0) {
+        dropIdx = i;
+        continue;
+      }
       const b = keptMaterials[dropIdx];
       if (a.priority > b.priority || (a.priority === b.priority && a.order > b.order)) {
         dropIdx = i;
       }
     }
+    if (dropIdx < 0) break;
     const [removed] = keptMaterials.splice(dropIdx, 1);
     droppedMaterials.push(removed.id);
     assembled = buildCurrent();
@@ -2589,6 +2747,120 @@ export function assembleSixSlotMessages({
     }
   }
 
+  // Optional Wave 3 memory packer hook — STRICT A4 / P0-5 / P1-7 / P1-8 INVARIANT:
+  //   Runs AFTER history trimming locks stable `messages` and `computePrefixFingerprint`.
+  //   Consumes ONLY the remaining budget window (`budget - baseTotalTokens`) capped by explicit `memoryBudget`
+  //   (when explicitly provided, i.e. not null/undefined). NEVER retroactively trims extra history turns or
+  //   alters prefix fingerprint, and verifies final rendered `totalTokens <= budget` (returning
+  //   `INFEASIBLE_HARD_BUDGET` if hard constraints cannot fit after full serialization).
+  if (packerMode && Array.isArray(memoryCandidates) && memoryCandidates.length > 0) {
+    const baseTotalTokens = totalTokens;
+    const baseMaterialsSnapshot = keptMaterials.slice();
+    const availableWindow = Math.max(0, budget - baseTotalTokens);
+    // P1-7: only treat memoryBudget as explicit when NOT null/undefined/empty (avoid Number(null) === 0!)
+    const hasExplicitMemBudget = memoryBudget !== null
+      && memoryBudget !== undefined
+      && memoryBudget !== ''
+      && Number.isFinite(Number(memoryBudget))
+      && Number(memoryBudget) >= 0;
+    const requestedMemBudget = hasExplicitMemBudget
+      ? Math.floor(Number(memoryBudget))
+      : Math.min(6000, availableWindow);
+    const effectiveMemBudget = Math.min(requestedMemBudget, availableWindow);
+
+    // Measure exact runtimeTail envelope overhead when injecting a material section into tailMode
+    let tailEnvelopeDelta = 0;
+    if (tailMode) {
+      const probeTail = buildRuntimeTail([
+        keptTail ? { id: 'runtime-state', title: '本轮时空与运行态', text: keptTail } : null,
+        ...fixedTailSections,
+        { id: 'material', title: '本轮背景素材', text: keptMaterials.length > 0 ? `${keptMaterials.map((x) => x.text).join('\n\n')}\n\nPROBE` : 'PROBE' },
+        alerts ? { id: 'alerts', text: alerts } : null,
+      ]);
+      const probeTokens = probeTail ? estimateMessageTokens({ role: 'user', content: probeTail.text }) : 0;
+      const curTailTokens = builtTail ? estimateMessageTokens({ role: 'user', content: builtTail.text }) : 0;
+      tailEnvelopeDelta = Math.max(0, probeTokens - curTailTokens - estimateTokens('PROBE'));
+    }
+    const effEnvelope = Math.max(
+      Number.isFinite(Number(memoryEnvelopeTokens)) && Number(memoryEnvelopeTokens) >= 0 ? Math.round(Number(memoryEnvelopeTokens)) : 16,
+      tailEnvelopeDelta,
+    );
+
+    memoryPackerResult = packMemoryCandidatesForContext(memoryCandidates, memoryCouplings, {
+      packerMode,
+      budget: effectiveMemBudget,
+      envelopeTokens: effEnvelope,
+    });
+
+    if (memoryPackerResult && memoryPackerResult.ok && Array.isArray(memoryPackerResult.materialItems) && memoryPackerResult.materialItems.length > 0) {
+      const packedItems = memoryPackerResult.materialItems.map((item, idx) => ({
+        id: item.id || `mem-packed-${idx}`,
+        priority: Number.isFinite(Number(item.priority)) ? Number(item.priority) : 50,
+        pinnedHardConstraint: Boolean(item.pinnedHardConstraint === true),
+        order: keptMaterials.length + idx,
+        text: String(item.text || '').trim(),
+      })).filter((x) => x.text);
+
+      // Append packed items into material slot (in tailMode this goes strictly into runtimeTail,
+      // keeping `assembled` messages & `computePrefixFingerprint` 100% bit-identical!)
+      const tryRenderWithPacked = (items) => {
+        keptMaterials = [...baseMaterialsSnapshot, ...items];
+        assembled = buildCurrent();
+        totalTokens = measure(assembled);
+        return totalTokens;
+      };
+
+      const workingPacked = packedItems.slice();
+      tryRenderWithPacked(workingPacked);
+
+      // P0-5 post-assembly verification: trim non-hard packed items if final serialized message exceeds budget
+      while (totalTokens > budget && workingPacked.some((x) => !x.pinnedHardConstraint)) {
+        let dropIdx = -1;
+        for (let i = 0; i < workingPacked.length; i++) {
+          if (workingPacked[i].pinnedHardConstraint) continue;
+          if (dropIdx < 0 || workingPacked[i].priority >= workingPacked[dropIdx].priority) {
+            dropIdx = i;
+          }
+        }
+        if (dropIdx < 0) break;
+        const [removed] = workingPacked.splice(dropIdx, 1);
+        droppedMaterials.push(removed.id);
+        tryRenderWithPacked(workingPacked);
+      }
+
+      if (totalTokens > budget) {
+        // Hard constraints rendered into full message still exceed total `budget` -> roll back memory injection
+        // to preserve total budget compliance & prefix stability, and explicitly report INFEASIBLE_HARD_BUDGET (P0-5).
+        const overflowTokens = totalTokens;
+        keptMaterials = baseMaterialsSnapshot;
+        assembled = buildCurrent();
+        totalTokens = measure(assembled);
+        memoryPackerResult = {
+          ...memoryPackerResult,
+          ok: false,
+          code: INFEASIBLE_HARD_BUDGET,
+          infeasible: true,
+          usedTokens: overflowTokens - baseTotalTokens,
+          totalTokens: overflowTokens,
+          budgetTokens: budget,
+          materialItems: [],
+          metrics: {
+            ...memoryPackerResult.metrics,
+            budgetCompliant: false,
+            infeasibleHardBudget: true,
+          },
+        };
+      } else {
+        const actualMemoryDelta = Math.max(0, totalTokens - baseTotalTokens);
+        memoryPackerResult = {
+          ...memoryPackerResult,
+          usedTokens: Math.max(memoryPackerResult.usedTokens, actualMemoryDelta),
+          effectiveBudget: effectiveMemBudget,
+        };
+      }
+    }
+  }
+
   // 计算六槽位精确分布（无显式 input 时，从锚点/末条 user 分离出 Slot ⑥ input token，便于观测）
   const rawHistoryTokens = keptHistory.reduce((acc, m) => acc + estimateMessageTokens(m), 0);
   let inputTokens = input != null ? estimateTokens(String(input)) : 0;
@@ -2644,6 +2916,7 @@ export function assembleSixSlotMessages({
     droppedMaterials,
     droppedHistoryMessages,
     runtimeTail: builtTail,
+    ...(memoryPackerResult ? { memoryPacker: memoryPackerResult } : {}),
   };
 }
 
@@ -2696,6 +2969,11 @@ export function prepareHarnessContext({
   getActiveRawArgs = null,
   turnThinkingMap = null,
   checkpointOpts = {},
+  packerMode = DEFAULT_CONTEXT_MANAGER_OPTS.packerMode,
+  memoryCandidates = null,
+  memoryCouplings = [],
+  memoryBudget = null,
+  memoryEnvelopeTokens = 16,
 } = {}) {
   const sid = String(sessionId || '');
   const fetchLimit = Math.max(60, Number(maxFrames) || 160);
@@ -2765,6 +3043,11 @@ export function prepareHarnessContext({
       runtimeTail: runtimeTail !== false,
       maxTokens: budget,
       minHistoryTurns: 1,
+      packerMode,
+      memoryCandidates,
+      memoryCouplings,
+      memoryBudget,
+      memoryEnvelopeTokens,
     });
     return { raw, win, folded: projected, dialogMeta, assembled };
   };
@@ -2868,5 +3151,6 @@ export function prepareHarnessContext({
     droppedHistoryMessages: pass.assembled.droppedHistoryMessages,
     // 包尾（buildRuntimeTail 的产物；全空时为 null = 不发信封）。指纹只覆盖正文，包尾永远不进前缀统计。
     runtimeTail: pass.assembled.runtimeTail || null,
+    ...(pass.assembled.memoryPacker ? { memoryPacker: pass.assembled.memoryPacker } : {}),
   };
 }
