@@ -86,7 +86,7 @@ async function replay(mode) {
     for (turn = 1; turn <= TURNS; turn += 1) {
       step = 0;
       store.append(sid, FRAME.USER, { text: `第 ${turn} 轮：读取模块并复核该轮的测试日志。` });
-      const result = await loop.turn(sid, () => {}, { maxSteps: 5 });
+      const result = await loop.turn(sid, () => {}, { maxSteps: 5, approvedTools: TOOL_NAMES });
       assert.equal(result.error, undefined);
       assert.equal(step, TOOL_NAMES.length + 1);
     }

@@ -1,6 +1,9 @@
 # AgentSoul
 
-> **v3.3.0 更新摘要**：**ECHO-T0 三进制记忆加速内核（Wave 1–2）**（Rust `agent-soul-kernel v0.6.0` 运行时 `AVX2+POPCNT+FMA` 动态分发 + `Centered + FWHT` 正交旋转 + 1-Trit 库端/2-Level 查询端双三进制位平面 + 只读 `.f32mmap` Stage 1 精确余弦精排 + `.tvec` 5-trits/byte 快照与 $\mathbb{F}_3[x]$ CRC，477,949 条 512d 真实句窗实测 **15.5×** 内存压缩且 `R@20 = 100.00% / R@100 = 99.85%`，支持 `Base + DeltaTail` 增量同步、Windows 无锁代次切换与超时/离线零报错无感降级）；**换气（HuanQi）v3.1 × 逻辑 5 段式上下文编译协议（CCP v1.0）**（默认 `cache-aware-turn-fold` + `step-masker` `batchStride=3` 保护 KV 前缀缓存、检查点 `user` 化消除中间 `system`、`$0` 零云端维护 `FocusState` 与 `<2KB` 零正文 `CompileManifest` 审计清单）；**Hopfield 实时一步多跳灰度通道（Wave 4）**（独立第 5 路默认关闭、严守 4 条 CRAG 零污染铁律）；**AuraBot 纯 Rust 多模态直传 + 桌面顶栏重构 + Darwin 每周自动进化持久化（Wave 0）**（打通 QQ 图片/动图直传与防 SSRF 校验、拆离 `dynamicContext` 保护前缀缓存、修复 `AgentSoulNative.exe` 7 项导航溢出遮挡与 4 档响应密度）。
+> **v4.0.0 正式发布摘要**：完成 **Wave 0–10 全栈架构演进**与**社区反馈拖放附件 + `gh` CLI 一键 Issue/PR 闭环**——
+> - **ECHO 记忆与换气内核（Wave 0–5）**：大库非阻塞工作线程与字节指纹增量快照、可证明换气前缀复用（真实 `AgentLoop` 回放 **`99.12%`** vs 旧模式 `55.71%`）、RSI M1/M2 防自反馈与 225/225 分区泄漏审计、自适应软白化 + 无量纲 Z-score CRAG（L0 误截率降至 **`0.0%`**）、精确作用域指针负边 + 经典确定性 Blume-Capel `dSB` 三态打包（60 子图净值相对 Greedy `+33.67%` / Knapsack `+9.41%`，同主题误伤率 `0.0%`）、`GeneVault` 只追加事务仓（9 类故障 × 100 次回滚 `100/100 PASS`）与离线 RSI 合并门禁，以及 **VCTX-100M** 零新增 LLM 工具虚拟上下文引擎（`100.00 MiB` 压测 Worker 扫描 `718.79 ms`、堆增量 `13.62 MB`、主线程 P99 `19.35 ms`）；同步公开数学基础文档 [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md)。
+> - **工程底座、多宿主与原生事件层（Wave 6–8）**：Harness v4.0 持久化 `TaskRun` / Worktree 隔离 / 独立审查循环与 RFC 8628 开发者工作台；5 主平台（Codex / Claude Code / Antigravity / OpenCode / Generic MCP）+ 2 兼容入口（DSH / ZCode）四态实测自接入与 Ed25519 一次性签署跨宿主协调；「**灵犀（`presence`）**」原生事件层跨进程通道租约防重连冲突与六层联动。
+> - **开放视觉协议、Live2D 像素穿透桌宠与社区协作（Wave 9–10）**：`.soultheme` v1.1 免重编译动态原生主题运行时 + R1/R2/R3 自动视觉审核；Creative Studio v5 双引擎语义拆层、`qa_gate` 8 项自动化视觉门禁、`.soulrig v5` 与桌面端逐像素 Alpha 穿透桌宠；反馈弹窗原生拖放去 EXIF 截图/脱敏日志并由 `gh` CLI 一键发起 Issue / PR。
 
 从单一宿主解耦出来的**独立灵魂层运行时**——把会话原文、分层记忆检索、只追加账本、人格层与多端活体形象收归独立软件管理，通过标准协议接入任意 AI Harness。
 
@@ -35,9 +38,9 @@
 | 维度 | 当前基线（实测口径） | 详见文档 |
 |---|---|---|
 | **MCP 工具面** | **42 个**核心工具（34 个 `soul_*` + 8 个 `qq_*`）+ 插件动态扩展 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
-| **ECHO 记忆检索** | 4 层索引（FTS5 词面 / 摘要 / 长文本向量 / ~192 字句子窗口向量，本地 `BAAI/bge-small-zh-v1.5` DirectML/CPU）+ 独立图库 `echo-graph.db`（常见查询 35–332 ms） | [docs/ECHO-ARCHITECTURE.md](docs/ECHO-ARCHITECTURE.md) |
-| **核心器官** | `autonomy` · `compaction` · `context` · `huanqi`（停滞刹车） · `ledger` · `soul-ark`（脱敏迁移） · `waker` | [docs/已知限制.md](docs/已知限制.md) |
-| **宿主兼容** | DSH / Antigravity / Claude Code / Codex / ZCode（`/settings` 自动探测并复制 MCP 配置） | [docs/BOOTSTRAP-PROMPTS.md](docs/BOOTSTRAP-PROMPTS.md) |
+| **ECHO 记忆与数学基础** | 4 层索引 + `echo-graph.db` / `ge_conflict` 负边侧表 + 软白化 Z-score CRAG + `GeneVault` 只追加版本仓 + VCTX-100M 零新工具虚拟上下文 | [docs/ECHO-ARCHITECTURE.md](docs/ECHO-ARCHITECTURE.md) · [数学基础](docs/v4/echo-mathematical-foundations.md) |
+| **核心器官与事件层** | `autonomy` · `compaction` · `context` · `huanqi`（dSB 三态打包） · `ledger` · `presence`（灵犀） · `soul-ark` · `waker` | [docs/已知限制.md](docs/已知限制.md) |
+| **宿主兼容与跨宿主协调** | 5 主平台（Codex / Claude Code / Antigravity / OpenCode / Generic MCP）+ 2 兼容（DSH / ZCode），四态实测验真与 Ed25519 审批协调 | [docs/BOOTSTRAP-PROMPTS.md](docs/BOOTSTRAP-PROMPTS.md) |
 | **依赖形态** | Node 后端零第三方 npm 依赖 + 纯 Rust 原生内核/桌面端/形象引擎 | [CONTRIBUTING.md](CONTRIBUTING.md) |
 
 ---
@@ -98,7 +101,7 @@
 
 | 端形态 | 实现与定位 | 核心内容 |
 |---|---|---|
-| **原生桌面端**（默认主程序） | `native/agent-soul-desktop` → `AgentSoulNative.exe`（Rust `eframe/egui` + OpenGL 3.3 SDF，无 WebView 依赖，支持 CPU 回退） | **7 栏工作台**（星系·灵境 / 黄金三栏对话 + 右翼活体舞台 / 团队 / 认知 / ECHO 含 3D 星图 / 事件含 Aurabot 面板 / 设置含灵魂方舟）+ 七曜旗舰主题 + 透明悬浮桌宠 |
+| **原生桌面端**（默认主程序） | `native/agent-soul-desktop` → `AgentSoulNative.exe`（Rust `eframe/egui` + OpenGL 3.3 SDF，无 WebView 依赖，支持 CPU 回退） | **7 栏工作台**（灵境 / 对话 + 活体舞台 / 记忆 / 团队 / 灵犀事件层 / 插件 / 设置含 Live2D 与桌宠）+ `.soultheme` v1.1 动态开放主题 + 逐像素 Alpha 穿透桌宠 + 拖放附件反馈弹窗 |
 | **Web 控制台**（回退/浏览器访问） | `src/web/`（零构建静态页，监听 `http://127.0.0.1:7310`） | `/lumen` 星系、`/dashboard` 概览、`/organs` 器官、`/echo` 回声、`/yantai` 账本、`/waker` 台账、`/settings` 设置 |
 | **Android 移动端** | `mobile/`（纯 Rust 核心 `soul-core` / `soul-llm` / `soul-ffi` + UniFFI + Kotlin/Compose 薄壳） | 所有账本闸门、审批、密钥与回合语义收归 Rust 核心，UI 严格遵循 [`mobile/UI-CONTRACT.md`](mobile/UI-CONTRACT.md) 8 条红线 |
 
@@ -113,10 +116,14 @@ agent-soul/
 │   ├── adapters/           #   MCP 工具、控制通道与宿主/出站适配
 │   ├── cognitive/          #   原生融合认知与 HMM 记忆脉冲
 │   ├── db/                 #   SQLite meta / vectors / echo-graph / mo_ledger
-│   ├── federation/         #   跨平台联邦协作总线与会话路由
+│   ├── federation/         #   跨平台联邦协作总线、Ed25519 配对与一次性审批协调
+│   ├── harness/            #   Harness v4.0 TaskRun / Worktrees / Review / Watchdog / PTC
+│   ├── memory/             #   EchoMemoryKernel / GeneVault / 离线 RSI / dSB 换气打包
 │   ├── organs/             #   autonomy / compaction / ledger / soul-ark / waker
+│   ├── presence/           #   灵犀原生事件层（跨进程租约、统一 Envelope 与六层联动）
 │   ├── team/               #   原生融合智能体团队与专家委员会
-│   └── web/                #   Web 控制台与 HTTP/SSE 服务
+│   ├── vctx/               #   VCTX-100M 零新工具虚拟上下文（分页、路标树、仲裁、MMU）
+│   └── web/                #   Web 控制台、主题 v1.1 审核、Live2D 接口与 HTTP/SSE 服务
 ├── native/                 # Rust 原生组件（Rust-First 演进主力）
 │   ├── agent-soul-desktop/ #   原生 GPU 桌面端（soul_gfx / stage / workspace）
 │   ├── agent-soul-kernel/  #   Tokio + Axum 高性能本地 IO/检索/反代内核
@@ -144,6 +151,25 @@ agent-soul/
 ---
 
 ## 最新版本摘要
+
+### 4.0.0 全栈架构正式大版本：ECHO 公理化与离线 RSI、VCTX-100M、Harness v4.0、5+ 宿主 Ed25519 协调、灵犀事件层、`.soultheme` v1.1 与像素穿透桌宠（2026-12-13）
+
+- **ECHO 记忆引擎公理化升级与可证明换气（Wave 0–4）**：
+  - **大库止血 & 协议稳态（Wave 0）**：窗口快照按源/模型/维度字节摘要 SHA-256 增量校验、只读混合检索与 L0 冷启动迁入独立 `echo-query-worker.mjs`（独占写锁下事件循环零长阻塞、优雅降级 `ECHO_QUERY_BUSY`）、工具调用按 `turnId + step` 精准配对与发送前就地修复；
+  - **可证明换气 & 防自反馈 RSI M1/M2（Wave 1）**：真实 `AgentLoop` 10 轮 30 请求回放验证缓存感知模式跨轮前缀复用率 **`99.12%`**（旧模式 `55.71%`）且 `20/20` 逐字节无损回查；助手回复仅记诊断不污染默认权重（1,000 轮 `0` 隐式写回），Darwin 改为提案 + HMAC-SHA256 候选绑定票据发布，W1-C 评测分区泄漏审计检出 `225/225` 注入泄漏；
+  - **软白化几何帧 & 无量纲 Z-score CRAG（Wave 2）**：低秩主轴谱压缩 + 自适应阻尼 + WASM SIMD 加速（512d 复用帧投影 `0.0048 ms/条`），L0 默认先验提分替代盲目短路使 80 题误截率降至 **`0.0%`**，纯 Hopfield 禁豁免 OOV 硬锁；
+  - **精确作用域指针负边 & Blume-Capel dSB 三态打包（Wave 3）**：物理隔离侧表 `ge_conflict` 与 `append_only` 免疫将同主题无辜原话误伤率由 `100%` 降至 **`0.0%`**；经典确定性 36 步 `dSB` 打包器（非量子）在 60 子图消融中相对 Greedy 净值 **`+33.67%`** / Knapsack **`+9.41%`**，硬预算超窗显式返 `INFEASIBLE_HARD_BUDGET`；公开数学公理与边界分析见 [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md)；
+  - **`GeneVault` 只追加事务仓 & 离线 RSI（Wave 4）**：不可变 `RecallSnapshot` 版本束、SHA-256 哈希链日志、跨进程租约锁与 `expectedActiveEpoch` CAS（9 类故障 × 100 次安全回滚 **`100/100 PASS`**、`0` 混读）；6 类离线确定性提案器、严格 A6 反数据窥探消融与硬拒合成基准的独立合并门禁。
+- **VCTX-100M 零新工具虚拟上下文引擎（Wave 5）**：
+  - 零新增 LLM 工具（`addedLlmTools === 0`），通过 `corpus:` 门牌、`realpath` 防逃逸、跨块/多行 PEM 脱敏、`64 KiB` 不可突破输出硬顶、零 LLM 脱值路标树、两阶段预算仲裁（30 轮 `0` 溢出）与 128 MiB RAM / 512 MiB 磁盘 LRU MMU 处理百兆语料；真实 `100.00 MiB` 压测 Worker 扫描 `718.79 ms`、堆增量 `13.62 MB`、主线程 P99 `19.35 ms`。
+- **Harness v4.0、5+ 宿主 Ed25519 协调与灵犀事件层（Wave 6–8）**：
+  - **Harness v4.0（Wave 6）**：SQLite WAL 持久化 `TaskRun` 与 SHA-256 检查点冷启动对账、Git Worktree 隔离、文件写域锁、独立审查修复循环、Project Hooks、Watchdog 监督与 RFC 8628 开发者工作台；
+  - **多宿主自接入与跨宿主协调（Wave 7）**：`GET /api/harnesses?apiVersion=2` 覆盖 5 主平台 + 2 兼容入口四态实测验真，支持版本化自接入提示词、Ed25519 公钥配对、RFC 8785 修订哈希签名、一次性单消费审批账本与隔离 9 字节 `BRIDGE_OK` 闭环验收；
+  - **灵犀（`presence`）原生事件层（Wave 8）**：无损迁移并剥离明文密钥、跨进程 CAS 通道租约根治双运行时冲突、统一 Envelope 与原始字节 Webhook HMAC 防重放，六层联动 Outbox / Waker / 认知情绪 / 跨宿主协调并兼容 `/api/aurabot/*`。
+- **`.soultheme` v1.1 动态开放主题、Creative Studio v5 视觉门禁、像素穿透桌宠与拖放反馈 PR（Wave 9–10 + 社区协作）**：
+  - **`.soultheme` v1.1（Wave 9）**：桌面端 `theme_runtime_v11.rs` 解除编译期 `ThemeId` 限制，支持自定义字体、静态净化 SVG 图标与 `sceneSlots` 场景插槽免重编译运行，配套 R1（含 `border.default >= 1.65:1`）/ R2 / R3 自动视觉审核与事务化导入回滚；
+  - **Creative Studio v5 & 像素穿透桌宠（Wave 10）**：`studio-rig` 新增双引擎语义拆层接口（Nano Banana 3 契约 + 本地 See-Through 兜底）、8 项自动化视觉 `qa_gate` 与 `.soulrig v5`；统一 `AvatarPackageManifest` 接口与桌面端 `pet_hit_mask.rs` 逐像素 Alpha 命中穿透浮窗及「Live2D 与桌宠」7 区段设置页；
+  - **反馈拖放附件 & `gh` CLI 一键 Issue/PR**：桌面反馈弹窗支持直接拖放截图/日志/补丁，自动执行字节级 EXIF/XMP 剥离、魔数/SVG/Zip Slip 拦截与文本脱敏，预览内容哈希联动校验后通过 `gh` CLI 零 shell 注入一键发 Issue 或 Fork PR。
 
 ### 3.3.0 ECHO-T0 三进制记忆加速内核、换气 v3.1 逻辑 5 段式 CCP 上下文编译、Hopfield 灰度多跳与 AuraBot 多模态直传（2026-12-11）
 
@@ -208,7 +234,7 @@ agent-soul/
 - **AuraBot 纯 Rust 转写吸收 & 事件层 Soul 化原生工坊**：新增零外网依赖纯 Rust 核心库 `native/agent-soul-aurabot/`（7,639 行，含 RFC6455 WS、OneBot v11 双通道/断线补发、`leak-guard` 防泄露清洗与 SQLite 账本）并挂载进常驻微内核 `agent-soul-kernel`；桌面端事件层落地 6 组 16 视图 Soul 原生「AuraBot 工坊」，彻底消灭外部浏览器外跳。
 - **无痛检测更新 + Harness 逐模型精细自定义 + 换气设置与肺活量微条 + 社区皮肤中心 (`themes/`)**：底栏常驻版本更新入口与启动单次温和提醒（SHA256 校验 + 便携版原地热替 / 手动打开目录双模式）；支持逐模型视觉开关（含传图门禁）、上下文窗口、MaxTokens 与思考强度挡位预选；开放全部 27 项换气/水位/自治/ECHO 参数与对话区「肺活量」呼吸微条；顶层 `themes/` 建仓并支持 `.soultheme` 一键打包、一键生成 `v4main` PR 投稿包及 `.microrig` 活体校验。
 
-完整发布说明见 [`release-notes-3.3.0.md`](release-notes-3.3.0.md)；历史全部版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整历史版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -216,9 +242,9 @@ agent-soul/
 
 | 文档 | 内容说明 |
 |---|---|
-| [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含实测口径注记） |
+| [`CHANGELOG.md`](CHANGELOG.md) | 完整历史版本变更记录（含 v4.0.0 里程碑与实测口径注记） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 双分支模型、6 大协作域、游戏插件契约、Rust-First 宪章与合规红线 |
-| [`release-notes-3.3.0.md`](release-notes-3.3.0.md) | 当前最新版本发布说明与实测验收清单 |
+| [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md) | ECHO 记忆系统的纯数学公理化理论、几何边界与反例构造 |
 | [`docs/BOOTSTRAP-PROMPTS.md`](docs/BOOTSTRAP-PROMPTS.md) | 新用户从零装配 & v3 老用户渐进迁移宿主提示词 |
 | [`docs/ECHO-ARCHITECTURE.md`](docs/ECHO-ARCHITECTURE.md) | ECHO 四层检索、两套向量模型、性能实测与 `echo-graph.db` 图记忆架构 |
 | [`docs/RELEASE-GUIDE.md`](docs/RELEASE-GUIDE.md) | 启动脚本避坑、本机部署、分发包构建、GitHub Release 与自检工具 |

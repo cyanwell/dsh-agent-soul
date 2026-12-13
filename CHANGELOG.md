@@ -8,11 +8,75 @@
 
 ---
 
-### 4.0.0-dev · Wave 1（2026-12-12）
+## [4.0.0] — 2026-12-13
 
-- 三进制检索基准新增分段延迟百分位与浮点扫描对照。Golden 80 题新增真实 ONNX 向量和语料规模曲线，候选与 Legacy 共用模型，合成结果显式标记为诊断。
-- 新增换气前缀复用回放、公开基准统一入口、反馈重放审计与评测分区泄漏审计。
-- 助手回复只记录适应度和图采纳诊断。历史隐式权重仅在显式 A/B 对照中参与内核检索。Darwin 默认生成提案，发布需明确签认并通过真实数据来源检查。
+AgentSoul v4.0.0 正式大版本发布：完成 **Wave 0–10 全栈架构升级**与**社区反馈拖放附件 + `gh` CLI 一键 Issue/PR 协作闭环**，涵盖大库零阻塞稳态、可证明换气与离线 RSI 治理、几何软白化与精确带符号重排、VCTX-100M 零新工具虚拟上下文、Harness v4.0 长程工程底座、5+ 宿主 Ed25519 跨宿主协调、灵犀（`presence`）原生事件层、`.soultheme` v1.1 动态开放视觉协议，以及 Creative Studio v5 拆层/视觉 QA Gate 与像素穿透 Live2D 桌宠。
+
+### Wave 0 · 大库止血与工具协议稳态
+
+- **窗口快照按源/模型/维度字节指纹增量校验**：按数据库、索引源与模型键隔离窗口快照，通过 SQLite 侧 BLOB SHA-256 摘要 + `PRAGMA data_version` / `total_changes()` 交叉验证替代逐 float 扫描，命中缓存零 BLOB 读取、增量仅读新增行，同长度原位改写与跨连接删除即时生效。
+- **非阻塞反射与独立查询工作线程**：将只读文件库混合检索、L0 账本索引冷启动与 L2 原文水合迁入 `echo-query-worker.mjs`（20 ms 锁超时、15 s 请求上限、贯通 `AbortSignal` 取消并回收失响应线程）；元数据库/向量分库独占写锁期间主线程 50 ms 定时器实测保持 `61–64 ms`，遇锁优雅降级返回空召回并记 `ECHO_QUERY_BUSY`。
+- **工具调用协议按 `turnId + step` 精准配对**：按步合并同批调用（兼容无步号老帧 `batchSize` 还原）、在预算裁剪之前就地修复缺失/孤儿/重复工具结果并补 `[tool result unavailable]`，避免错位消息触发协议类 400；校准 3 条过时默认配置测试断言。
+
+### Wave 1 · 可证明换气、基准体系与 RSI M1/M2 防自反馈
+
+- **可复现公开基准与换气前缀复用实测**：三进制检索基准新增粗排/精排/总耗时 P50/P95/P99 与纯浮点扫描加速比；Golden 80 题支持真实本地 ONNX 与 ×1/×10/×30 干扰规模曲线（`Hybrid` 在 ×1/×10/×30 下 Recall@5 保持 `100.0%`）；真实 `AgentLoop` 10 轮 30 请求回放中，缓存感知模式跨轮前缀复用率 **`99.12%`**（旧模式 `55.71%`），双模式均 `20/20` 逐字节无损回查工具原文；新增公开基准统一入口与三套外部适配器契约校验。
+- **RSI M1/M2 防自反馈与审批发布门禁**：助手回复引用与忽略仅记诊断、不再隐式改写默认内核适应度或图边权（保留 `useLegacyImplicitFitness: true` 供显式 A/B）；人工治理写入口强制要求 `verifiedHumanAction: true`（1,000 轮回放验证 0 隐式权重/图写回、2,000/2,000 门牌回查成功）；Darwin 默认仅生成提案至 `echo-genome-proposals/`，正式发布与回滚要求真实非合成 ONNX 来源证明及 HMAC-SHA256 候选绑定票据（`echo-darwin-release/1`）。
+- **评测分区防泄漏审计（W1-C）**：新增 `tools/echo-rsi-audit-splits.mjs`，核查会话/文档谱系、NFKC 精确重复、5-gram MinHash + 精确 Jaccard、重叠窗与前向时间泄漏，225 组注入泄漏 100% 检出。
+
+### Wave 2 · 软白化几何帧、无量纲 Z-score CRAG 与 L0 先验重构
+
+- **低秩主轴谱压缩与自适应软白化**：新增 `src/db/echo-isotropy.mjs`（≥ 32 条样本、固定种子低秩子空间迭代、语料自适应阻尼、5,000 对背景标定），内置 WebAssembly SIMD 投影与 JS 回退（512d 12,000 条建帧 `0.794 s`、复用帧投影 `0.0048 ms/条`）；严格校验特征值、正交单位范数与内容 SHA-256，原始向量 BLOB 零改写。
+- **无量纲 Z-score CRAG 与 OOV 硬锁加固**：白化候选按无量纲 Z-score（`2.6σ / 4.5σ`）参与 CRAG 判定，原始余弦仅留诊断；仅真实执行过的 Cross-Encoder 精排概率 `>= 0.85` 且具备一跳向量支撑时可豁免 OOV，纯 Hopfield 候选禁止豁免；领域词提取与强符号共用科学计数法/数值区间排除规则；Kernel 去重截断后按最终交付候选重判 CRAG，精排返回后重读实时废止链防止并发失效条目标高分。
+- **L0 默认先验提分替代盲目短路**：L0 默认在 CRAG 前以首位 RRF 分 `8%` 上限合并先验（硬规则仅全文匹配短路），80 题实测误截率由 `1.25%` 降至 **`0.0%`**。
+
+### Wave 3 · 精确指针负边、带符号图重排与 Blume-Capel dSB 三态打包
+
+- **精确作用域指针废止与 `signedEdgeRerank`**：新增 `src/db/echo-signed-rerank.mjs` 与物理隔离侧表 `ge_conflict`（独立于 `ge` 与 HMM 正向传播）；严格执行 DB 级跨源歧义检查与全链路 `append_only`（如日记及引用原话）免疫，CRAG 与 OOV 判定严格前置在带符号重排之前；36 案例消融显示同主题无辜原话误伤率与 `append_only` 误覆写率均由 `100.0%` 降至 **`0.0%`**，Top-48 稳态 P95 **`0.3876 ms`**。
+- **经典确定性 Blume-Capel dSB 三态换气打包器**：新增 `src/memory/huanqi/dsb-packer.mjs`（36 步确定性经典数值算法，非量子计算），按实际序列化 `[ptr] body` 与 `runtimeTail` 差分计量统一成本，硬约束超窗显式回滚并返 `INFEASIBLE_HARD_BUDGET`；后置在历史裁剪之后仅消费剩余窗口，逐位保护 `computePrefixFingerprint` 与工具配对。60 子图混合消融中，净价值相对 Greedy 提升 **`+33.67%`**、相对 Knapsack-Density 提升 **`+9.41%`**（冗余触发率 `0.0%`，64/128 节点 P95 分别为 `0.3845 ms / 0.4247 ms`）；诚实披露纯无耦合控制组仅 `+1.01%` 边际补缝收益。
+- **公理化数学基础归档**：沉淀公开技术文档 [`docs/v4/echo-mathematical-foundations.md`](docs/v4/echo-mathematical-foundations.md)，系统给出六条原文记忆公理、谱压缩几何边界与反例分析。
+
+### Wave 4 · GeneVault 只追加事务仓与离线 RSI 引擎
+
+- **只追加不可变 `GeneVault` 事务仓**：新增 `src/memory/echo-gene-vault.mjs`，维护完整 `RecallSnapshot` 版本束、SHA-256 哈希链状态日志（`vault-transitions.jsonl`）、跨进程租约护栏单写者锁、强制 `expectedActiveEpoch` CAS、`PREPARE → 护栏校验 → 原子 rename → COMMIT` 与尾行截断自愈（`fsync` 错误严格透传）；`echo-kernel.mjs` 入口深冻结几何帧防止并发混读。9 类对抗故障 × 100 次安全回滚演练 **`100/100 PASS`**（P95 `133.1 ms`、`0` 并发混读、`0` 原话/人签《墨》丢失）。
+- **离线确定性提案器与独立合并门禁**：新增 `src/memory/darwin-search.mjs`（禁用 `Math.random`，实现 `static` / `random_grid` / `scalar_ga` / `qutrit_qiea` / `sep_cma_es` / `map_elites` 六类 ≤ 8 维慢变量提案器，诚实分列 `uniqueEvaluations` 与 `cacheHits`）、`tools/echo-rsi-merge-gate.mjs`（硬拒合成指纹与缺配对 CI、忽略不可信提案放水策略、签发全字段绑定单次消费票据）、`tools/echo-rsi-shadow.mjs` 与严格 A6 反数据窥探消融 `tools/echo-rsi-ablation.mjs`（每方法仅 1 冻结候选单次盲审 `holdout`）；新增 6 条 fail-closed 鉴权的 `/api/echo/vault/*` & `/api/echo/isotropy/status` 观测与审批路由。
+
+### Wave 5 · VCTX-100M 零新工具虚拟上下文引擎
+
+- **零新增 LLM 工具接入（`addedLlmTools === 0`）**：新增 `src/vctx/`（`corpus-ptr.mjs`、`corpus-pager.mjs`、`struct-tree.mjs`、`budget-arbiter.mjs`、`corpus-mmu.mjs`）并与既有 `ptr.mjs` / `ptc-runtime.mjs` / `ptc-worker.cjs` 薄合流，统一支持 `corpus:` 门牌、`realpath` 防符号链接/junction 逃逸、跨块与任意长度多行 PEM/高危 KV 入口脱敏、原始 UTF-8 零漂移偏移、单遍严格 JSON 物化，以及不可突破的 **`64 KiB`**（`65,536 B`）输出硬顶。
+- **脱值路标结构树、两阶段预算仲裁与双层 LRU MMU**：零 LLM 生成脱值路标树（规范 6 元键 + 全字节流式 SHA-256 + 磁盘缓存完整性及数值泄漏双校验）；固定槽超预算显式返回 `VCTX_FIXED_SLOTS_EXCEED_BUDGET`（30 轮增长 `0` 溢出）；128 MiB 内存 / 512 MiB 磁盘 LRU MMU 支持先预留后分配、紧致切片拷贝与真实目录瞬时峰值守卫。真实 **`100.00 MiB`**（`51,200` 页 / `1,068,605` 行）端到端压测：Worker `scanLines` **`718.79 ms`**、堆增量 **`13.62 MB`**、主线程事件循环 P99 **`19.35 ms`**、结构树挂载 `1,267.54 ms`、热/冷切换 `0.067 ms / 62.287 ms`。
+
+### Wave 6 · Harness v4.0 工程底座与 Codex 风格开发者工作台
+
+- **`TaskRun` 持久执行层与冷启动对账**：新增 `src/harness/{task-run,run-store,checkpoint,watchdog,tool-executor,tool-policy,ownership}.mjs`，基于 SQLite WAL + `synchronous=FULL` 与带 SHA-256 校验的滚动检查点（保留最近 3 份、剥离敏感/推理字段、自动截断损坏 JSONL 尾帧），支持父子任务预算单调继承、级联取消、乐观锁续跑与未确认外部写操作防盲目重试对账。
+- **隔离并行开发、独立审查与开发者工作台**：新增 `src/harness/{git-service,worktrees,review-engine,review-triggers,project-hooks,package-publisher,coding-http}.mjs` 与 `src/web/dev-account-http.mjs`，打通 Git Worktree 隔离、文件所有权写锁、绑定变更快照的 P0/P1 审查修复循环、项目级 Pre/Post Hooks、RFC 8628 设备码开发者账号授权与隐私预检投稿代理。
+
+### Wave 7 · 5+ 宿主自接入协议与 Ed25519 跨宿主协调
+
+- **7 项宿主注册表与四态实测验真**：保留旧版 5 宿主默认契约完全兼容，升级 `GET /api/harnesses?apiVersion=2` 提供 5 主平台（`codex` / `claude-code` / `antigravity` / `opencode` / `generic-mcp`）+ 2 兼容入口（`dsh` / `zcode`）的四态实测视图（未安装 / 已安装待接入 / 仅 MCP / 全链路已接入），杜绝仅凭路径存在或 HTTP 200 误报假绿。
+- **Ed25519 配对、一次性签署审批与闭环验收**：新增 `src/federation/{pairing,coordination,verification}.mjs` 与 `src/adapters/onboarding-prompts.mjs`，落地每实例 Ed25519 公钥配对（`begin/confirm/rotate/revoke`）、RFC 8785 规范 JSON 修订哈希签名、单次消费 CAS 审批账本、只读草稿隔离与急停暂停；提供 `POST /api/harnesses/:id/verify-loop` 隔离空工作区精确 9 字节 `BRIDGE_OK` 闭环验收与 Web/Native 双端自接入 + 协调队列界面。
+
+### Wave 8 · 灵犀（`presence`）原生事件层与六层联动
+
+- **原生统一事件引擎与防双运行时租约**：确立「**灵犀（`presence`）**」原生事件与存在感架构，新增 `src/presence/{config,lease,envelope,coordination-bridge,http}.mjs`；实现旧 AuraBot 配置一次性备份无损迁移（剥离明文密钥、禁止明文写盘）、跨进程 CAS 通道租约（杜绝 Rust Kernel 与 Core 同时直连同一 OneBot 网关造成重复入账与双重回复）、统一多平台 Envelope、原始字节 Webhook HMAC 持久防重放，以及结构白名单公开 DTO（零路径/凭据泄露）。
+- **六层联动与平滑兼容**：通过 `coordination-bridge.mjs` 打通事件层、Outbox 统一出站、Waker 审批台账、认知/情绪引擎与 Wave 7 跨宿主协调器的联动闭环，并保留 `/api/aurabot/*` 兼容路由供平滑过渡。
+
+### Wave 9 · `.soultheme` v1.1 开放视觉协议与动态原生运行时
+
+- **免重编译动态主题运行时与开放协议**：升级 `.soultheme` 协议至 `v1.1`（兼容现有 `agentsoul.soultheme/v1` 与 20 套注册主题），在 Rust 桌面端新增 `native/agent-soul-desktop/src/theme_runtime_v11.rs` 打破编译期 `ThemeId` 枚举限制，支持自定义字体、严格单根闭树静态 SVG 图标覆盖与规范化 `sceneSlots` 场景插槽动态加载；导入采用事务化同 ID 原子提交，失败无损回滚。
+- **自动化视觉 QA 审核门禁（R1/R2/R3）**：新增 `src/web/theme-audit.mjs`，覆盖 R1 可读性（含新增双底色 `border.default >= 1.65:1` 门禁与存量主题迁移）、R2 安全与版权（真实图片/字体结构解码校验、禁止损坏魔数伪装、外部资产白名单与字节大小强校验）及 R3 响应式约束；同步升级跨端 Theme Studio 创作与投稿链路。
+
+### Wave 10 · Creative Studio v5 双引擎拆层、视觉 QA Gate 与 Live2D 像素穿透桌宠
+
+- **双引擎语义拆层与 8 项自动化视觉 QA Gate**：在 `native/studio-rig` 新增 `decomposer_v5.rs`（统一 Nano Banana 3 云端主后端契约与本地 See-Through/分割兜底，固定源画布坐标与逐层语义清单）、`qa_gate.rs`（覆盖 Z-order 无环、Alpha 缝隙、白边溢色、面部锚点、UV/网格自交、头转撕裂、显存预算与语义完整度的逐层/整模型硬门禁与定点返修）与 `container_v5.rs`（`.soulrig v5` 资产包并兼容既有 `SOULRIG1`）。
+- **统一 Live2D 接口与像素级 Alpha 穿透桌宠**：新增 `src/web/live2d-pet-http.mjs` 统一 `AvatarPackageManifest` 能力协商、异步导入/QA 任务追踪、磁盘 `catalog.json` 持久化防篡改校验与严格 CAS/鉴权收紧；桌面端新增 `native/agent-soul-desktop/src/pet_hit_mask.rs` 逐像素 Alpha 命中穿透（透明区自动穿透底层窗口、角色本体响应拖拽/互动、高 DPI/多屏重算与快捷恢复交互），并上线双端对齐的「Live2D 与桌宠」7 区段设置页。
+
+### 社区协作体验 · 反馈弹窗拖放附件与 `gh` CLI 一键 Issue / PR
+
+- **原生拖放附件与全链路脱敏净化**：桌面端 `github_feedback_ui.rs` 与后端 `github-collab-http.mjs` 新增文件拖放与附件管理，自动执行字节级 EXIF/XMP/tEXt/iTXt 元数据剥离（PNG/JPEG/WebP）、文件魔数校验（拦截 PE/ELF 伪装文本、SVG 脚本与 Zip Slip/路径穿越）及文本凭据/邮箱/IP/路径脱敏；任意附件增删或模式切换即时使预览 `contentHash` 失效强制复核。
+- **`gh` CLI 一键直发 Issue / Fork Patch PR**：小日志自动内联、大日志自动走 Gist、去 EXIF 截图走 Fork 分支挂载，全参数列表传参零 shell 注入，未安装或未登录 `gh` 时保留浏览器降级路径。
+
+---
 
 ### 3.3.0（2026-12-11）
 
