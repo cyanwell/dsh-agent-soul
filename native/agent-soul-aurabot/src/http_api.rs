@@ -97,10 +97,11 @@ impl AurabotApiState {
         })
     }
 
+    /// 返回脱敏的逻辑相对配置路径（P0-05：绝不暴露本机盘符或绝对路径）。
     pub fn config_path_str(&self) -> Option<String> {
         self.config_path
             .as_ref()
-            .map(|p| p.display().to_string())
+            .map(|_| "aurabot/config.json".to_string())
     }
 
     pub fn data_dir(&self) -> Option<PathBuf> {
@@ -111,11 +112,12 @@ impl AurabotApiState {
             .or_else(|| self.personas.dir().parent().map(PathBuf::from))
     }
 
+    /// 返回脱敏的逻辑相对数据目录名（P0-05：绝不暴露本机盘符或绝对路径）。
     pub fn data_dir_str(&self) -> Option<String> {
         self.config_path
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|p| p.display().to_string())
+            .map(|_| "aurabot".to_string())
     }
 
     /// 读取合并基底：当磁盘 `config_path` 存在且可解析时优先以最新磁盘配置为准，
@@ -224,7 +226,12 @@ async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
     let log_file = state
         .runtime_log
         .log_file_path()
-        .map(|p| p.display().to_string());
+        .map(|_| "aurabot.log".to_string());
+    let config_present = state
+        .config_path
+        .as_ref()
+        .map(|p| p.exists())
+        .unwrap_or(false);
 
     Json(json!({
         "ok": true,
@@ -244,6 +251,7 @@ async fn get_status(State(state): State<Arc<AurabotApiState>>) -> Json<Value> {
         "recentErrorCount": log_counts.error,
         "lastError": last_err,
         "logFile": log_file,
+        "configPresent": config_present,
         "configPath": state.config_path_str(),
         "dataDir": state.data_dir_str(),
     }))
@@ -1051,7 +1059,7 @@ async fn get_logs(
     );
     Json(json!({
         "ok": true,
-        "logFile": res.log_file,
+        "logFile": res.log_file.as_ref().map(|_| "aurabot.log"),
         "total": res.total,
         "counts": res.counts,
         "entries": res.entries,

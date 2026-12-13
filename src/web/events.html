@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="agentsoul-build" content="0.0.0">
-<title>AgentSoul · 事件中心与 AuraBot 原生工坊</title>
+<title>AgentSoul · 灵犀 · 原生事件与外联中心</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
@@ -29,12 +29,12 @@
     border-radius: 999px;
     font-family: var(--font-mono, ui-monospace, Consolas, monospace);
     font-size: 11px;
-    background: rgba(138, 196, 255, 0.16);
-    color: var(--accent-ice, #8ac4ff);
+    background: var(--status-info-bg);
+    color: var(--accent-ice);
   }
   .tab-badge.hot {
-    background: rgba(245, 185, 113, 0.22);
-    color: var(--status-warn, #f5b971);
+    background: var(--status-warn-bg);
+    color: var(--status-warn);
   }
   .tab-panel {
     display: none;
@@ -135,7 +135,7 @@
     margin-top: 6px;
     padding: 6px 10px;
     border-radius: 8px;
-    background: rgba(167, 139, 250, 0.08);
+    background: var(--bg-active);
     border-left: 2px solid var(--accent-violet);
     font-size: 12px;
     color: var(--text-secondary);
@@ -151,7 +151,7 @@
   }
   .ask-card.block {
     border-left: 3px solid var(--status-warn);
-    box-shadow: 0 0 24px rgba(245, 185, 113, 0.08);
+    box-shadow: var(--shadow-sm);
   }
   .ask-q { font-size: 15px; font-weight: 600; color: var(--text-primary); line-height: 1.55; }
   .ask-detail { margin-top: 7px; font-size: 13px; color: var(--text-secondary); white-space: pre-wrap; line-height: 1.65; }
@@ -191,16 +191,21 @@
 <div class="as-page">
   <div class="ev-head">
     <div>
-      <h1>事件中心与 AuraBot 原生工坊</h1>
+      <h1>灵犀 · 原生事件与外联中心</h1>
       <div style="font-size:12.5px;color:var(--text-muted);margin-top:4px">
-        与 Rust 桌面端完全对齐：AuraBot 原生工坊 · QQ / OneBot 一键打通 · 唤醒台账 · 人工提问 · 事件总线与出站
+        灵犀原生六态与单租约 · 六层深度协同 · AuraBot 兼容工坊 · QQ / OneBot 一键打通 · 唤醒台账 · 人工提问 · 事件总线与出站
       </div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <a class="as-btn as-btn-ghost" href="/aurabot" style="text-decoration:none">独立工坊视图 (/aurabot)</a>
+      <a class="as-btn as-btn-ghost" href="/aurabot" style="text-decoration:none">独立灵犀与工坊视图 (/aurabot)</a>
       <button class="as-btn as-btn-ghost" id="btnRefresh" type="button">立即刷新</button>
     </div>
   </div>
+
+  <!-- Wave 8 灵犀总控挂载点（自动支持旧版 AuraBot 兼容视图回退，零硬编码色值、零 innerHTML） -->
+  <section id="sec-presence-center" style="margin-bottom:18px">
+    <div id="presenceCenterMount"></div>
+  </section>
 
   <!-- 5 大子 Tab（顺序与命名严格对齐 Rust 桌面端） -->
   <div class="as-tabs" id="evTabs" style="margin-bottom:18px" role="tablist">
@@ -320,8 +325,8 @@ import { mountAurabotStudio } from '/shared/aurabot-studio.js';
 
 initShell({
   active: 'events',
-  title: '事件中心与 AuraBot 原生工坊',
-  subtitle: 'AuraBot 工坊 · QQ 一键打通 · 唤醒台账 · 异步提问 · 事件总线',
+  title: '灵犀 · 原生事件与外联中心',
+  subtitle: '灵犀原生六态与单租约 · AuraBot 兼容工坊 · QQ 一键打通 · 唤醒台账 · 异步提问',
 });
 
 const $ = (id) => document.getElementById(id);
@@ -356,6 +361,31 @@ function switchTab(t, updateHash = true) {
 const studio = mountAurabotStudio($('abStudioMount'), {
   onNavigateQqConnect: () => switchTab('qq-connect', true),
 });
+
+let presenceCenter = null;
+async function mountWave8PresenceCenter() {
+  const host = $('presenceCenterMount');
+  if (!host) return;
+  try {
+    const { mountPresenceCenter } = await import('/shared/presence-studio.js');
+    presenceCenter = mountPresenceCenter(host, {
+      apiGet,
+      apiPost,
+      statusUrl: '/api/presence/status',
+      legacyStatusUrl: '/api/aurabot',
+      wakerUrl: '/api/waker',
+    });
+  } catch (err) {
+    const fallback = document.createElement('div');
+    fallback.className = 'as-card';
+    const empty = document.createElement('div');
+    empty.className = 'as-empty';
+    empty.textContent = '灵犀总控模块暂不可用，已自动保留下方旧版 AuraBot 兼容视图：' + String((err && err.message) || err);
+    fallback.appendChild(empty);
+    host.replaceChildren(fallback);
+  }
+}
+void mountWave8PresenceCenter();
 
 function fmtAgo(iso) {
   const ms = Date.parse(iso);
@@ -1012,8 +1042,15 @@ $('btnRestartSnowluma').addEventListener('click', () => restartSnowlumaGateway()
 $('btnQqConnect').addEventListener('click', () => runQqConnect());
 
 $('btnRefresh').addEventListener('click', async () => {
-  await Promise.all([studio.refresh(), refreshAbBadge(), loadWaker(), loadAsk(), loadBusAndOutbox()]);
-  toast('事件中心与工坊数据已刷新', 'ok');
+  await Promise.all([
+    presenceCenter ? presenceCenter.refresh() : Promise.resolve(),
+    studio.refresh(),
+    refreshAbBadge(),
+    loadWaker(),
+    loadAsk(),
+    loadBusAndOutbox(),
+  ]);
+  toast('灵犀事件中心与工坊数据已刷新', 'ok');
 });
 
 const h = location.hash.replace(/^#/, '');

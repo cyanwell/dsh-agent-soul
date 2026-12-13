@@ -2369,7 +2369,8 @@ mod tests {
             nanos
         ));
         fs::create_dir_all(&dir).expect("mkdir tmp");
-        let expected_cfg_path = dir.join("aurabot").join("config.json").display().to_string();
+        let abs_dir_str = dir.display().to_string();
+        let expected_logical_cfg_path = "aurabot/config.json";
 
         // 1) 首次启动内核 AurabotRuntimeState，执行四类写盘接口
         {
@@ -2396,7 +2397,11 @@ mod tests {
             assert_eq!(v1.get("savedToDisk").and_then(Value::as_bool), Some(true));
             assert_eq!(
                 v1.get("configPath").and_then(Value::as_str),
-                Some(expected_cfg_path.as_str())
+                Some(expected_logical_cfg_path)
+            );
+            assert!(
+                !v1.to_string().contains(&abs_dir_str),
+                "POST /kernel/aurabot/api/config must not leak absolute path"
             );
 
             let (st2, _, v2) = oneshot_json(
@@ -2451,12 +2456,20 @@ mod tests {
         {
             let app2 = build_app(make_test_state(&dir));
 
-            let (st_st, _, v_st) =
+            let (st_st, raw_st, v_st) =
                 oneshot_json(&app2, http::Method::GET, "/kernel/aurabot/status", None).await;
             assert_eq!(st_st, StatusCode::OK);
             assert_eq!(
                 v_st.get("configPath").and_then(Value::as_str),
-                Some(expected_cfg_path.as_str())
+                Some(expected_logical_cfg_path)
+            );
+            assert_eq!(
+                v_st.get("configPresent").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(
+                !raw_st.contains(&abs_dir_str),
+                "GET /kernel/aurabot/status must not leak absolute path"
             );
             assert_eq!(
                 v_st.pointer("/config/enabled").and_then(Value::as_bool),
@@ -2485,14 +2498,18 @@ mod tests {
                 Some(510)
             );
 
-            // 验证 /kernel/aurabot/api/reload 路由可用且返回 configPath
-            let (st_rel, _, v_rel) =
+            // 验证 /kernel/aurabot/api/reload 路由可用且返回逻辑相对 configPath（零绝对路径）
+            let (st_rel, raw_rel, v_rel) =
                 oneshot_json(&app2, http::Method::POST, "/kernel/aurabot/api/reload", None).await;
             assert_eq!(st_rel, StatusCode::OK);
             assert_eq!(v_rel.get("reloaded").and_then(Value::as_bool), Some(true));
             assert_eq!(
                 v_rel.get("configPath").and_then(Value::as_str),
-                Some(expected_cfg_path.as_str())
+                Some(expected_logical_cfg_path)
+            );
+            assert!(
+                !raw_rel.contains(&abs_dir_str),
+                "POST /kernel/aurabot/api/reload must not leak absolute path"
             );
         }
 

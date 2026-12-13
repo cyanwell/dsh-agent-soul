@@ -21,12 +21,13 @@ use std::time::Duration;
 
 use agent_soul_aurabot::chat::access::{check_allowed, is_owner};
 use agent_soul_aurabot::chat::commands::{
-    execute_command, parse_command, CommandAction, CommandExecContext, MuteStore,
+    derive_command_identity_domain, execute_command, parse_command, CommandAction,
+    CommandExecContext, CommandIdentityDomain, MuteStore,
 };
 use agent_soul_aurabot::chat::group_policy::{
     decide_group_reply, policy_for, topic_relevance, GroupReplyInput, GroupReplyMode,
 };
-use agent_soul_aurabot::chat::hub::{BufferedMessage, ChatHub, ChatKind, ChatTarget, OutboxGateway};
+use agent_soul_aurabot::chat::hub::{BufferedMessage, ChatHub, ChatKind, ChatTarget};
 use agent_soul_aurabot::chat::inbound::{
     parse_onebot_event, to_onebot_event, InboundEvent, ParsedMessage, PokeEvent,
 };
@@ -43,11 +44,19 @@ use agent_soul_aurabot::onebot::{
     DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ITEMS,
 };
 use agent_soul_aurabot::persona::PersonaStore;
+use agent_soul_aurabot::presence_bridge::{
+    derive_presence_channel_id, project_public_endpoint_url, PresenceLeaseState,
+    PublicPresenceConfig, PRESENCE_OWNER_RUST_CONNECTOR,
+};
 use agent_soul_aurabot::snowluma::{check_webui, detect_install};
 use agent_soul_aurabot::storage::AurabotStorage;
 use agent_soul_aurabot::ws_rfc6455::{
     ReconnectPolicy, WsAuthMode, WsClient, WsClientOptions, WsMessage,
 };
+use bytes::Bytes;
+use http::Method;
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
@@ -55,6 +64,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use crate::aurabot_turn::{
     flush_outbox, run_draw_command_job, spawn_background_loops, OneBotOutboxGateway,
 };
+use crate::peer_probe::{connect_loopback, parse_loopback_http_url};
 use crate::turbo_proxy::DEFAULT_SOUL_URL;
 
 pub const AURABOT_RUST_ENGINE_VERSION: &str = "rust-v2.5";
@@ -218,6 +228,8 @@ impl GroupActivityTracker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WsConnectSpec {
     should_connect: bool,
+    lease_block_reason: Option<&'static str>,
+    channel_id: String,
     ws_url: String,
     http_url: String,
     ws_token: String,
@@ -231,6 +243,7 @@ pub struct AurabotRuntimeState {
     pub db_path: PathBuf,
     pub kernel_data_dir: PathBuf,
     pub aurabot_dir: PathBuf,
+    pub instance_id: String,
     pub core_url: Arc<RwLock<String>>,
     pub onebot: Arc<DynamicOneBotClient>,
     pub outbox: Arc<AsyncMutex<LocalOutboxQueue>>,
@@ -244,6 +257,7 @@ pub struct AurabotRuntimeState {
     pub chat_locks: Arc<SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     pub turn_semaphore: Arc<Semaphore>,
     pub active_sessions: Arc<SyncMutex<HashSet<String>>>,
+    pub presence_lease: Arc<RwLock<PresenceLeaseState>>,
     pub ws_online: Arc<AtomicBool>,
     pub ws_worker_active: Arc<AtomicBool>,
     pub ws_state: Arc<RwLock<WsState>>,
@@ -284,6 +298,7 @@ impl AurabotRuntimeState {
         DEFAULT_SOUL_URL.to_string()
     }
 
+    #[allow(dead_code)]
     pub fn init(data_dir: &Path) -> Self {
         Self::init_with_core_url(data_dir, None)
     }
@@ -301,7 +316,7 @@ impl AurabotRuntimeState {
         let cfg = match AurabotConfig::load_from_path(&config_path) {
             Ok(c) => c,
             Err(err) => {
-                let detail = format!("path={} err={}", config_path.display(), err);
+                let detail = format!("file=config.json err={err}");
                 eprintln!("[kernel-aurabot] 读取配置失败，回落默认安全配置: {detail}");
                 boot_warnings.push((
                     "error",
@@ -317,7 +332,7 @@ impl AurabotRuntimeState {
         let storage = match AurabotStorage::open_file(&db_path) {
             Ok(s) => Arc::new(s),
             Err(err) => {
-                let detail = format!("db={} err={}", db_path.display(), err);
+                let detail = format!("file=aurabot.db err={err}");
                 eprintln!("[kernel-aurabot] 打开 SQLite 失败，回落内存账本: {detail}");
                 boot_warnings.push((
                     "error",
@@ -333,8 +348,9 @@ impl AurabotRuntimeState {
             }
         };
 
-        let eff_http = cfg.effective_http_url().to_string();
-        let eff_ws = cfg.effective_ws_url().to_string();
+        let eff_http = project_public_endpoint_url(cfg.effective_http_url());
+        let eff_ws = project_public_endpoint_url(cfg.effective_ws_url());
+        let channel_id = derive_presence_channel_id(&cfg.gateway);
         if cfg.gateway.eq_ignore_ascii_case("snowluma")
             && (cfg.snowluma.http_url.trim().is_empty() || cfg.snowluma.ws_url.trim().is_empty())
             && (!eff_http.is_empty() || !eff_ws.is_empty())
@@ -344,7 +360,7 @@ impl AurabotRuntimeState {
                 "gateway",
                 "GATEWAY_URL_FALLBACK",
                 "当前 gateway=snowluma 但 snowluma HTTP/WS 地址留空，已自动平滑回退到 onebot 端点".to_string(),
-                Some(format!("effectiveHttp={eff_http} effectiveWs={eff_ws}")),
+                Some(format!("channel={channel_id} http={eff_http} ws={eff_ws}")),
             ));
         }
 
@@ -364,9 +380,10 @@ impl AurabotRuntimeState {
         };
         let outbound_policy = OutboundPolicyGovernor::new(initial_tier, &cfg.owner_qq, 50);
 
+        let initial_lease = Self::resolve_initial_presence_lease(&cfg);
         let boot_summary = format!(
-            "AuraBot 原生宿主已初始化（gateway={}, enabled={}, dryRun={}, http={}, ws={}）",
-            cfg.gateway, cfg.enabled, cfg.dry_run, eff_http, eff_ws
+            "AuraBot 原生宿主已初始化（channel={}, gateway={}, enabled={}, dryRun={}, http={}, ws={}）",
+            channel_id, cfg.gateway, cfg.enabled, cfg.dry_run, eff_http, eff_ws
         );
         let api_state = AurabotApiState::with_config_path(
             cfg,
@@ -382,6 +399,7 @@ impl AurabotRuntimeState {
         }
 
         let (reload_tx, _reload_rx) = watch::channel(0u64);
+        let instance_id = format!("rust-kernel-{}-{}", std::process::id(), now_millis());
 
         Self {
             api_state,
@@ -389,6 +407,7 @@ impl AurabotRuntimeState {
             db_path,
             kernel_data_dir: data_dir.to_path_buf(),
             aurabot_dir: base,
+            instance_id,
             core_url: Arc::new(RwLock::new(Self::resolve_core_url(core_url))),
             onebot,
             outbox: Arc::new(AsyncMutex::new(outbox_queue)),
@@ -402,6 +421,7 @@ impl AurabotRuntimeState {
             chat_locks: Arc::new(SyncMutex::new(HashMap::new())),
             turn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TURNS)),
             active_sessions: Arc::new(SyncMutex::new(HashSet::new())),
+            presence_lease: Arc::new(RwLock::new(initial_lease)),
             ws_online: Arc::new(AtomicBool::new(false)),
             ws_worker_active: Arc::new(AtomicBool::new(false)),
             ws_state: Arc::new(RwLock::new(WsState::Standby)),
@@ -489,14 +509,401 @@ impl AurabotRuntimeState {
         ws_url.starts_with("ws://") || ws_url.starts_with("wss://")
     }
 
+    /// 解析启动初始通道租约（P0-01 唯一权威收口）：
+    /// - 彻底禁止从私有本地文件自行授租！唯一租约权威为 Node Core (`/api/presence/leases/*`)；
+    /// - 若环境变量显式声明其他主体（如 `core_direct_ws` / `core`）持有通道，立即记录为异主持有（fail-closed）；
+    /// - 否则始终初始化为未获取态 `PresenceLeaseState::unacquired(channel_id)`，须经 Core 权威授租后才可建连。
+    fn resolve_initial_presence_lease(cfg: &AurabotConfig) -> PresenceLeaseState {
+        let channel_id = derive_presence_channel_id(&cfg.gateway);
+        for key in ["AGENT_SOUL_PRESENCE_LEASE_OWNER", "PRESENCE_LEASE_OWNER"] {
+            if let Ok(raw) = std::env::var(key) {
+                let owner = raw.trim();
+                if !owner.is_empty() && owner != PRESENCE_OWNER_RUST_CONNECTOR {
+                    return PresenceLeaseState::held_by_owner(
+                        channel_id,
+                        owner,
+                        1,
+                        u64::MAX / 2,
+                        true,
+                    );
+                }
+            }
+        }
+        PresenceLeaseState::unacquired(channel_id)
+    }
+
+    /// 读取供回环调用 Node Core 的内部鉴权令牌（仅驻留内存请求头，严禁日志回显）。
+    pub fn read_core_auth_token(&self) -> Option<String> {
+        for env_key in ["AGENT_SOUL_TOKEN", "SOUL_AUTH_TOKEN"] {
+            if let Ok(raw) = std::env::var(env_key) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        let token_path = self.kernel_data_dir.join("token.txt");
+        if let Ok(raw) = fs::read_to_string(&token_path) {
+            let trimmed = raw.trim_start_matches('\u{FEFF}').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+
+    async fn post_core_presence_json(&self, path: &str, payload: &Value) -> Result<(u16, Value), String> {
+        let base = self.core_url.read().trim().trim_end_matches('/').to_string();
+        let endpoint = format!("{base}{path}");
+        let parsed = parse_loopback_http_url(&endpoint)?;
+        let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("serialize_err:{e}"))?;
+        let mut req_builder = http::Request::builder()
+            .method(Method::POST)
+            .uri(&parsed.path_and_query)
+            .header("host", &parsed.host_header)
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .header("content-length", body_bytes.len().to_string());
+        if let Some(tok) = self.read_core_auth_token() {
+            req_builder = req_builder.header("x-soul-token", tok);
+        }
+        let req = req_builder
+            .body(Full::new(Bytes::from(body_bytes)))
+            .map_err(|e| format!("build_req_err:{e}"))?;
+
+        let stream = connect_loopback(&parsed, Duration::from_secs(3))
+            .await
+            .map_err(|e| format!("core_connect_err:{e}"))?;
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("core_handshake_err:{e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let resp = tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+            .await
+            .map_err(|_| "core_request_timeout".to_string())?
+            .map_err(|e| format!("core_send_err:{e}"))?;
+        let status = resp.status().as_u16();
+        let bytes = tokio::time::timeout(Duration::from_secs(5), resp.into_body().collect())
+            .await
+            .map_err(|_| "core_body_timeout".to_string())?
+            .map_err(|e| format!("core_body_err:{e}"))?
+            .to_bytes();
+        let parsed_val: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+        Ok((status, parsed_val))
+    }
+
+    /// 向 Node Core 唯一租约权威发起 `/api/presence/leases/acquire` 事务申请通道单租约（P0-01）。
+    #[allow(dead_code)]
+    pub async fn acquire_lease_from_core(
+        &self,
+        channel_id: &str,
+        ttl_ms: u64,
+    ) -> Result<PresenceLeaseState, String> {
+        let ch = channel_id.trim();
+        if ch.is_empty() {
+            return Err("lease_channel_empty".to_string());
+        }
+        let payload = json!({
+            "channelId": ch,
+            "runtime": PRESENCE_OWNER_RUST_CONNECTOR,
+            "instanceId": self.instance_id,
+            "configVersion": 1,
+            "ttlMs": ttl_ms.clamp(5_000, 300_000),
+        });
+        let (status, body) = self
+            .post_core_presence_json("/api/presence/leases/acquire", &payload)
+            .await?;
+
+        if status == 409 {
+            // Core 告知其他主体持有租约 → 立刻同步为 fail-closed 异主状态
+            if let Some(active) = body.get("activeLease") {
+                if let Ok(peer) = PresenceLeaseState::from_core_lease_response(active) {
+                    *self.presence_lease.write() = peer;
+                }
+            }
+            let code = body
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("CHANNEL_LEASE_CONFLICT");
+            return Err(code.to_string());
+        }
+
+        if status < 200 || status >= 300 || body.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = body
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("CORE_LEASE_REJECTED");
+            return Err(format!("{code}:http_{status}"));
+        }
+
+        let granted = PresenceLeaseState::from_core_lease_response(&body)
+            .map_err(|e| format!("invalid_core_lease_response:{e}"))?;
+        let now = now_millis();
+        if !granted.can_rust_consume_channel(ch, now) {
+            return Err(granted
+                .fail_closed_reason_for_channel(ch, now)
+                .unwrap_or("lease_invalid")
+                .to_string());
+        }
+        {
+            let mut guard = self.presence_lease.write();
+            let same_channel_reacquire = guard.channel_id == granted.channel_id
+                && guard.instance_id == granted.instance_id
+                && !guard.instance_id.is_empty()
+                && body.get("reacquired").and_then(Value::as_bool) == Some(true)
+                && granted.lease_epoch == guard.lease_epoch;
+            if !same_channel_reacquire && guard.lease_epoch > 0 && granted.lease_epoch <= guard.lease_epoch {
+                return Err("lease_epoch_not_monotonic".to_string());
+            }
+            *guard = granted.clone();
+        }
+        let next_gen = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next_gen);
+        Ok(granted)
+    }
+
+    /// 向 Node Core 发起 `/api/presence/leases/renew` 心跳续约；失败即立刻撤销本地租约退回 standby。
+    #[allow(dead_code)]
+    pub async fn renew_lease_with_core(&self, ttl_ms: u64) -> Result<PresenceLeaseState, String> {
+        let cur = self.presence_lease.read().clone();
+        let Some(handle) = cur.lease_handle.clone() else {
+            return Err("missing_lease_handle".to_string());
+        };
+        let payload = json!({
+            "channelId": cur.channel_id,
+            "runtime": PRESENCE_OWNER_RUST_CONNECTOR,
+            "instanceId": if cur.instance_id.is_empty() { self.instance_id.clone() } else { cur.instance_id.clone() },
+            "leaseEpoch": cur.lease_epoch,
+            "leaseHandle": handle,
+            "ttlMs": ttl_ms.clamp(5_000, 300_000),
+        });
+        let res = self
+            .post_core_presence_json("/api/presence/leases/renew", &payload)
+            .await;
+        match res {
+            Ok((status, body))
+                if (200..300).contains(&status)
+                    && body.get("ok").and_then(Value::as_bool) == Some(true) =>
+            {
+                let mut updated = PresenceLeaseState::from_core_lease_response(&body)
+                    .map_err(|e| format!("invalid_core_renew_response:{e}"))?;
+                if updated.lease_handle.is_none() {
+                    updated.lease_handle = cur.lease_handle;
+                }
+                let now = now_millis();
+                if !updated.can_rust_consume_channel(&cur.channel_id, now) {
+                    self.release_presence_lease();
+                    return Err("renewed_lease_invalid".to_string());
+                }
+                *self.presence_lease.write() = updated.clone();
+                Ok(updated)
+            }
+            Ok((status, body)) => {
+                self.release_presence_lease();
+                let code = body
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LEASE_RENEW_REJECTED");
+                Err(format!("{code}:http_{status}"))
+            }
+            Err(err) => {
+                self.release_presence_lease();
+                Err(err)
+            }
+        }
+    }
+
+    /// 向 Node Core 发起 `/api/presence/leases/release` 显式归还租约并撤销本地持仓。
+    #[allow(dead_code)]
+    pub async fn release_lease_with_core(&self) {
+        let cur = self.presence_lease.read().clone();
+        if let Some(handle) = cur.lease_handle.clone() {
+            let payload = json!({
+                "channelId": cur.channel_id,
+                "runtime": PRESENCE_OWNER_RUST_CONNECTOR,
+                "instanceId": if cur.instance_id.is_empty() { self.instance_id.clone() } else { cur.instance_id.clone() },
+                "leaseEpoch": cur.lease_epoch,
+                "leaseHandle": handle,
+            });
+            let _ = self
+                .post_core_presence_json("/api/presence/leases/release", &payload)
+                .await;
+        }
+        self.release_presence_lease();
+    }
+
+    /// 获取当前通道租约快照。
+    #[allow(dead_code)]
+    pub fn presence_lease_snapshot(&self) -> PresenceLeaseState {
+        self.presence_lease.read().clone()
+    }
+
+    /// 更新当前通道租约状态并立即唤醒 WS 监督协程做热切换（建连或 fail-closed 退回 standby）。
+    #[allow(dead_code)]
+    pub fn set_presence_lease(&self, lease: PresenceLeaseState) {
+        *self.presence_lease.write() = lease;
+        let next_gen = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next_gen);
+    }
+
+    /// 尝试以 `rust_connector` 身份写入通道单租约（严格要求 `lease_epoch > current.lease_epoch` 单调递增，且拒绝抢占异主）。
+    #[allow(dead_code)]
+    pub fn acquire_rust_presence_lease(
+        &self,
+        channel_id: impl Into<String>,
+        lease_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<PresenceLeaseState, &'static str> {
+        if lease_epoch == 0 {
+            return Err("lease_epoch_zero");
+        }
+        if ttl_ms == 0 {
+            return Err("invalid_ttl");
+        }
+        let next = {
+            let mut guard = self.presence_lease.write();
+            if guard.is_held_by_peer(now_ms) {
+                return Err(guard
+                    .fail_closed_reason(now_ms)
+                    .unwrap_or("lease_held_by_other_owner"));
+            }
+            if !guard.is_monotonic_next_epoch(lease_epoch) {
+                return Err("lease_epoch_not_monotonic");
+            }
+            let expires_at_ms = now_ms.saturating_add(ttl_ms);
+            let mut granted =
+                PresenceLeaseState::for_rust_connector(channel_id, lease_epoch, expires_at_ms);
+            granted.instance_id = self.instance_id.clone();
+            *guard = granted.clone();
+            granted
+        };
+        let next_gen = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next_gen);
+        Ok(next)
+    }
+
+    /// 续期当前 Rust 通道租约（要求纪元一致且尚未过期）。
+    #[allow(dead_code)]
+    pub fn renew_rust_presence_lease(
+        &self,
+        expected_epoch: u64,
+        ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<PresenceLeaseState, &'static str> {
+        let updated = {
+            let mut guard = self.presence_lease.write();
+            guard.renew(expected_epoch, ttl_ms, now_ms)?;
+            guard.clone()
+        };
+        Ok(updated)
+    }
+
+    /// 释放/撤销当前 Rust 通道租约并通知 WS 监督协程立刻断开退回 standby。
+    #[allow(dead_code)]
+    pub fn release_presence_lease(&self) {
+        {
+            let mut guard = self.presence_lease.write();
+            guard.revoke();
+        }
+        let next_gen = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next_gen);
+    }
+
+    /// 返回编译期零密钥的灵犀公开配置视图。
+    #[allow(dead_code)]
+    pub fn public_presence_config(&self) -> PublicPresenceConfig {
+        let cfg = self.api_state.config.read();
+        PublicPresenceConfig::from(&*cfg)
+    }
+
+    /// 当前活跃配置对应的规范通道 ID。
+    pub fn active_channel_id(&self) -> String {
+        let cfg = self.api_state.config.read();
+        derive_presence_channel_id(&cfg.gateway)
+    }
+
+    /// 带通道单租约守卫与通道一致性校核的 WS 自动连接门禁（纯函数，严格 fail-closed）：
+    /// 除满足基础 `should_auto_connect_ws` 外，必须同时持有与当前网关通道精确匹配且未过期的 `rust_connector` 租约。
+    pub fn should_auto_connect_ws_with_lease(
+        cfg: &AurabotConfig,
+        no_connect_env: Option<&str>,
+        rust_direct_ws_env: Option<&str>,
+        lease: &PresenceLeaseState,
+        now_ms: u64,
+    ) -> bool {
+        if !Self::should_auto_connect_ws(cfg, no_connect_env, rust_direct_ws_env) {
+            return false;
+        }
+        let expected_channel = derive_presence_channel_id(&cfg.gateway);
+        lease.can_rust_consume_channel(&expected_channel, now_ms)
+    }
+
+    /// 出站与入站共用的单租约阻断判定（P0-01 & P0-02）：
+    /// - Core 或其他主体持有租约 → 阻断；
+    /// - 已授出租约通道不匹配、过期或失活 → 阻断；
+    /// - WS worker 活跃但未持有与当前通道匹配的有效租约 → 阻断。
+    pub fn outbound_lease_block_reason(
+        &self,
+        expected_channel_id: &str,
+        now_ms: u64,
+    ) -> Option<&'static str> {
+        let lease = self.presence_lease.read().clone();
+        if !lease.is_owned_by_rust() || lease.is_held_by_peer(now_ms) {
+            return lease
+                .fail_closed_reason_for_channel(expected_channel_id, now_ms)
+                .or(Some("lease_held_by_other_owner"));
+        }
+        if lease.lease_epoch > 0 && !lease.can_rust_consume_channel(expected_channel_id, now_ms) {
+            return lease
+                .fail_closed_reason_for_channel(expected_channel_id, now_ms)
+                .or(Some("lease_expired"));
+        }
+        if self.ws_worker_active.load(Ordering::Acquire)
+            && !lease.can_rust_consume_channel(expected_channel_id, now_ms)
+        {
+            return lease
+                .fail_closed_reason_for_channel(expected_channel_id, now_ms)
+                .or(Some("lease_unacquired"));
+        }
+        None
+    }
+
+    /// 检查当前入站帧是否应被单租约与通道一致性门禁阻断。
+    fn should_block_inbound_by_lease(&self, now_ms: u64) -> Option<&'static str> {
+        let expected_channel = self.active_channel_id();
+        self.outbound_lease_block_reason(&expected_channel, now_ms)
+    }
+
     fn current_ws_spec(&self) -> WsConnectSpec {
         let cfg = self.api_state.config.read().clone();
         let no_connect = std::env::var("AURABOT_NO_CONNECT").ok();
         let direct_env = std::env::var("AURABOT_RUST_DIRECT_WS").ok();
-        let should_connect =
+        let lease = self.presence_lease.read().clone();
+        let now = now_millis();
+        let channel_id = derive_presence_channel_id(&cfg.gateway);
+        let base_ok =
             Self::should_auto_connect_ws(&cfg, no_connect.as_deref(), direct_env.as_deref());
+        let lease_block_reason = if base_ok {
+            lease.fail_closed_reason_for_channel(&channel_id, now)
+        } else {
+            None
+        };
+        let should_connect = Self::should_auto_connect_ws_with_lease(
+            &cfg,
+            no_connect.as_deref(),
+            direct_env.as_deref(),
+            &lease,
+            now,
+        );
         WsConnectSpec {
             should_connect,
+            lease_block_reason,
+            channel_id,
             ws_url: cfg.effective_ws_url().to_string(),
             http_url: cfg.effective_http_url().to_string(),
             ws_token: cfg.effective_ws_token().to_string(),
@@ -559,10 +966,34 @@ impl AurabotRuntimeState {
                     break;
                 }
 
-                let spec = rt.current_ws_spec();
+                let mut spec = rt.current_ws_spec();
                 {
                     let cfg = rt.api_state.config.read().clone();
                     rt.onebot.refresh(&cfg);
+                }
+
+                // 若基础开关与 WS 地址均就绪但本地尚无权威租约，尝试向 Node Core 唯一租约权威申请
+                if !spec.should_connect && spec.lease_block_reason.is_some() {
+                    let disable_core_lease = std::env::var("PRESENCE_DISABLE_CORE_LEASE_AUTO").ok();
+                    if !is_truthy_flag(disable_core_lease.as_deref()) {
+                        match rt.acquire_lease_from_core(&spec.channel_id, 30_000).await {
+                            Ok(_) => {
+                                spec = rt.current_ws_spec();
+                            }
+                            Err(err) => {
+                                rt.api_state.log_event(
+                                    "info",
+                                    "gateway",
+                                    "WS_CORE_LEASE_WAIT",
+                                    &format!(
+                                        "未获得 Core 权威通道租约 (channel={}, reason={err})，保持 fail-closed standby",
+                                        spec.channel_id
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
 
                 if !spec.should_connect {
@@ -584,6 +1015,8 @@ impl AurabotRuntimeState {
                             || is_falsy_flag(direct_env.as_deref())
                         {
                             "rustDirectWs=false"
+                        } else if let Some(lease_reason) = spec.lease_block_reason {
+                            lease_reason
                         } else {
                             "effective_ws_url 为空或非法"
                         };
@@ -591,7 +1024,10 @@ impl AurabotRuntimeState {
                             "info",
                             "gateway",
                             "WS_STANDBY",
-                            &format!("控制面已就绪，WS 处于 standby 待命模式（{reason}）"),
+                            &format!(
+                                "控制面已就绪，WS 处于 standby 待命模式（channel={}, reason={reason}）",
+                                spec.channel_id
+                            ),
                             None,
                         );
                         logged_standby = true;
@@ -608,6 +1044,7 @@ impl AurabotRuntimeState {
                                 break;
                             }
                         }
+                        _ = tokio::time::sleep(Duration::from_secs(10)), if spec.lease_block_reason.is_some() => {}
                     }
                     continue;
                 }
@@ -623,6 +1060,7 @@ impl AurabotRuntimeState {
                 }
 
                 let mut reload_triggered = false;
+                let safe_ws_endpoint = project_public_endpoint_url(&spec.ws_url);
 
                 match WsClient::connect(&spec.ws_url, opts).await {
                     Ok(mut client) => {
@@ -649,8 +1087,8 @@ impl AurabotRuntimeState {
                                     "ws",
                                     "WS_CONNECTED",
                                     &format!(
-                                        "OneBot WS 已连通 ({})，登录身份: {}({})",
-                                        spec.ws_url, info.nickname, info.user_id
+                                        "OneBot WS 已连通 (channel={}, endpoint={})，登录身份: {}({})",
+                                        spec.channel_id, safe_ws_endpoint, info.nickname, info.user_id
                                     ),
                                     None,
                                 );
@@ -663,25 +1101,73 @@ impl AurabotRuntimeState {
                                     "ws",
                                     "WS_CONNECTED",
                                     &format!(
-                                        "OneBot WS 已连通 ({})，但 get_login_info 暂未核验通过: {err}",
-                                        spec.ws_url
+                                        "OneBot WS 已连通 (channel={}, endpoint={})，但 get_login_info 暂未核验通过: {err}",
+                                        spec.channel_id, safe_ws_endpoint
                                     ),
                                     None,
                                 );
                             }
                         }
 
-                        // 连接恢复后立即触发一次断线补发冲刷
+                        // 连接恢复后立即触发一次断线补发冲刷（内部严格受租约与白名单门禁约束）
                         let rt_flush = rt.clone();
                         tokio::spawn(async move {
                             let _ = flush_outbox(&rt_flush).await;
                         });
 
+                        let mut lease_check_interval =
+                            tokio::time::interval(Duration::from_secs(2));
+                        lease_check_interval
+                            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
                         loop {
                             tokio::select! {
+                                _ = lease_check_interval.tick() => {
+                                    let now = now_millis();
+                                    let lease_now = rt.presence_lease.read().clone();
+                                    if !lease_now.can_rust_consume_channel(&spec.channel_id, now) {
+                                        let reason = lease_now
+                                            .fail_closed_reason_for_channel(&spec.channel_id, now)
+                                            .unwrap_or("lease_invalid");
+                                        rt.api_state.log_event(
+                                            "warn",
+                                            "ws",
+                                            "WS_LEASE_LOST",
+                                            &format!(
+                                                "通道单租约失效、通道不匹配或已被接管 (channel={}, reason={reason})，立即断开 OneBot WS 退回 standby",
+                                                spec.channel_id
+                                            ),
+                                            None,
+                                        );
+                                        let _ = client.close(1000, "presence-lease-lost").await;
+                                        reload_triggered = true;
+                                        break;
+                                    }
+                                    // 若持有 Core 签发句柄且距到期不足 12 秒，主动向 Core 事务续约
+                                    if lease_now.lease_handle.is_some()
+                                        && lease_now.expires_at_ms.saturating_sub(now) <= 12_000
+                                    {
+                                        if let Err(err) = rt.renew_lease_with_core(30_000).await {
+                                            rt.api_state.log_event(
+                                                "warn",
+                                                "ws",
+                                                "WS_LEASE_RENEW_ERR",
+                                                &format!(
+                                                    "Core 权威租约续约失败 (channel={}, err={err})，立即断开退回 standby",
+                                                    spec.channel_id
+                                                ),
+                                                None,
+                                            );
+                                            let _ = client.close(1000, "presence-lease-renew-failed").await;
+                                            reload_triggered = true;
+                                            break;
+                                        }
+                                    }
+                                }
                                 changed = sd_rx.changed() => {
                                     if changed.is_err() || *sd_rx.borrow() {
                                         let _ = client.close(1000, "kernel-shutdown").await;
+                                        rt.release_lease_with_core().await;
                                         rt.ws_online.store(false, Ordering::Release);
                                         rt.ws_worker_active.store(false, Ordering::Release);
                                         *rt.ws_state.write() = WsState::Disconnected;
@@ -698,7 +1184,7 @@ impl AurabotRuntimeState {
                                             "info",
                                             "ws",
                                             "WS_CONFIG_RELOAD",
-                                            "检测到 AuraBot 网关/启用配置热更新，正在平滑断开旧 WS 连接并重连",
+                                            "检测到 AuraBot 网关/租约/启用配置热更新，正在平滑断开旧 WS 连接并重连",
                                             None,
                                         );
                                         let _ = client.close(1000, "config-reload").await;
@@ -709,6 +1195,12 @@ impl AurabotRuntimeState {
                                 msg = client.recv_message() => {
                                     match msg {
                                         Ok(Some(WsMessage::Text(raw_text))) => {
+                                            let now = now_millis();
+                                            if !rt.presence_lease.read().can_rust_consume_channel(&spec.channel_id, now) {
+                                                let _ = client.close(1000, "presence-lease-lost").await;
+                                                reload_triggered = true;
+                                                break;
+                                            }
                                             rt.handle_ws_text_frame(&raw_text).await;
                                         }
                                         Ok(Some(WsMessage::Close(frame))) => {
@@ -761,8 +1253,11 @@ impl AurabotRuntimeState {
                             "error",
                             "ws",
                             "WS_CONNECT_ERR",
-                            &format!("OneBot WS 连接失败（第 {failures} 次，{wait_sec}s 后重试）"),
-                            Some(&format!("url={} err={err}", spec.ws_url)),
+                            &format!(
+                                "OneBot WS 连接失败（channel={}, 第 {failures} 次，{wait_sec}s 后重试）",
+                                spec.channel_id
+                            ),
+                            Some(&format!("endpoint={} err={err}", safe_ws_endpoint)),
                         );
                     }
                 }
@@ -801,6 +1296,16 @@ impl AurabotRuntimeState {
     /// parse → 60s 去重 → SQLite 留痕 → 忽略自发 → 斜杠命令（主人离线直通）→
     /// 权限/静音校验 → 群头衔双冷却过滤 → 群策略状态机 → `ChatHub::ingest_message`。
     pub async fn handle_ws_text_frame(&self, raw_text: &str) {
+        if let Some(reason) = self.should_block_inbound_by_lease(now_millis()) {
+            self.api_state.log_event(
+                "warn",
+                "ws",
+                "WS_INBOUND_LEASE_BLOCKED",
+                &format!("通道单租约守卫已拦截入站帧（{reason}），保持 fail-closed"),
+                None,
+            );
+            return;
+        }
         let Ok(raw_val) = serde_json::from_str::<Value>(raw_text) else {
             return;
         };
@@ -925,12 +1430,14 @@ impl AurabotRuntimeState {
             return;
         }
 
-        // 4. 优先检查斜杠命令（主人即使在 cfg.enabled == false 时仍可执行）
+        // 4. 优先检查斜杠命令（P0-03：由协议可信字段派生不可覆盖的身份域，群聊一律归入 social_isolated；
+        //    仅验证通过的主人私聊 OwnerPrivate 允许在 cfg.enabled == false 时离线直通）
         if let Some(cmd) = parse_command(&msg.text) {
+            let domain = derive_command_identity_domain(cfg, &msg);
             let owner = is_owner(cfg, &msg.user_id);
             let access = check_allowed(cfg, &msg);
-            if owner || access.allowed {
-                self.handle_slash_command(cfg, &msg, &cmd, owner, now).await;
+            if domain == CommandIdentityDomain::OwnerPrivate || (cfg.enabled && (owner || access.allowed)) {
+                self.handle_slash_command(cfg, &msg, &cmd, domain, owner, now).await;
                 return;
             }
         }
@@ -1051,6 +1558,7 @@ impl AurabotRuntimeState {
         cfg: &AurabotConfig,
         msg: &ParsedMessage,
         cmd: &agent_soul_aurabot::chat::commands::ParsedCommand,
+        identity_domain: CommandIdentityDomain,
         is_owner_sender: bool,
         now_ms: u64,
     ) {
@@ -1083,11 +1591,35 @@ impl AurabotRuntimeState {
             let gateway = OneBotOutboxGateway::new(self.clone(), OutboundCause::Reply);
             let segs = [OneBotSegment::text(outcome.reply.clone())];
             let _ = gateway
-                .send_segments(&msg.chat_id, &segs, &outcome.reply)
+                .dispatch_segments_honest(&msg.chat_id, &segs, &outcome.reply)
                 .await;
         }
 
         if !outcome.allowed {
+            return;
+        }
+
+        // P0-03 第二道纵深硬锁：凡涉及全局配置、人格切换、群策略落盘或 memories.json 写入的动作，
+        // 必须严格满足 identity_domain == CommandIdentityDomain::OwnerPrivate，否则 0 写入硬拦截。
+        let is_host_mutation = matches!(
+            outcome.action,
+            CommandAction::SwitchPersona { .. }
+                | CommandAction::ToggleEnabled { .. }
+                | CommandAction::SetGroupOverride { .. }
+                | CommandAction::Remember { .. }
+        );
+        if is_host_mutation && identity_domain != CommandIdentityDomain::OwnerPrivate {
+            self.api_state.log_event(
+                "warn",
+                "commands",
+                "CMD_SOCIAL_ISOLATION_BLOCKED",
+                &format!(
+                    "拦截社交隔离域中的宿主写副作用命令 (chat={}, cmd={})",
+                    msg.chat_id,
+                    cmd.kind.canonical_name()
+                ),
+                None,
+            );
             return;
         }
 
@@ -1266,23 +1798,27 @@ impl AurabotRuntimeState {
 
         let log_counts = self.api_state.runtime_log.counts();
         let last_err = self.api_state.runtime_log.last_error();
+        // P0-05：所有公开状态接口彻底零绝对路径泄露，仅暴露逻辑相对名与布尔可用态
         let log_file = self
             .api_state
             .runtime_log
             .log_file_path()
-            .map(|p| p.display().to_string());
-
-        let data_dir_str = self
-            .config_path
-            .parent()
-            .map(|p| p.display().to_string());
-        let config_path_str = self.config_path.display().to_string();
+            .map(|_| "aurabot.log".to_string());
+        let data_dir_str = "aurabot";
+        let config_path_str = "aurabot/config.json";
+        let config_present = self.config_path.exists();
 
         let effective_bot_qq = if !pub_cfg.bot_qq.is_empty() {
             pub_cfg.bot_qq.clone()
         } else {
             login.user_id.clone()
         };
+        let lease_now = now_millis();
+        let lease = self.presence_lease.read().clone();
+        let expected_channel = derive_presence_channel_id(&cfg.gateway);
+        let lease_valid = lease.can_rust_consume_channel(&expected_channel, lease_now);
+        let lease_block_reason = lease.fail_closed_reason_for_channel(&expected_channel, lease_now);
+        let presence_cfg = PublicPresenceConfig::from(&cfg);
 
         json!({
             "ok": true,
@@ -1304,6 +1840,19 @@ impl AurabotRuntimeState {
             "wsWorkerActive": worker_active,
             "mode": if worker_active { "direct-ws" } else { "standby" },
             "online": online,
+            "presenceLease": {
+                "channelId": lease.channel_id,
+                "expectedChannelId": expected_channel,
+                "owner": lease.effective_runtime(),
+                "runtime": lease.effective_runtime(),
+                "state": lease.state,
+                "leaseEpoch": lease.lease_epoch,
+                "expiresAtMs": lease.expires_at_ms,
+                "active": lease.active,
+                "validForRust": lease_valid,
+                "blockReason": lease_block_reason,
+            },
+            "presenceConfig": presence_cfg,
             "login": {
                 "loggedIn": login.logged_in,
                 "userId": login.user_id,
@@ -1323,19 +1872,64 @@ impl AurabotRuntimeState {
             "recentErrorCount": log_counts.error,
             "lastError": last_err,
             "logFile": log_file,
+            "configPresent": config_present,
             "configPath": config_path_str,
             "dataDir": data_dir_str,
             "config": pub_cfg,
+            "pathsConfigured": {
+                "config": config_present,
+                "db": self.db_path.exists(),
+            },
             "paths": {
-                "config": self.config_path.to_string_lossy(),
-                "db": self.db_path.to_string_lossy(),
+                "config": "aurabot/config.json",
+                "db": "aurabot/aurabot.db",
             }
+        })
+    }
+
+    /// 灵犀（Presence）对外零密钥、零本机绝对路径的公开只读状态快照（P0-05）。
+    #[allow(dead_code)]
+    pub fn public_presence_status(&self) -> Value {
+        let cfg = self.api_state.config.read().clone();
+        let presence_cfg = PublicPresenceConfig::from(&cfg);
+        let online = self.ws_online.load(Ordering::Acquire);
+        let worker_active = self.ws_worker_active.load(Ordering::Acquire);
+        let ws_state = *self.ws_state.read();
+        let lease_now = now_millis();
+        let lease = self.presence_lease.read().clone();
+        let expected_channel = derive_presence_channel_id(&cfg.gateway);
+        json!({
+            "ok": true,
+            "brand": "presence",
+            "engine": "rust",
+            "version": AURABOT_RUST_ENGINE_VERSION,
+            "enabled": presence_cfg.enabled,
+            "dryRun": presence_cfg.dry_run,
+            "online": online,
+            "wsState": ws_state.as_str(),
+            "mode": if worker_active { "direct-ws" } else { "standby" },
+            "configAvailable": self.config_path.exists(),
+            "dbAvailable": self.db_path.exists(),
+            "presenceLease": {
+                "channelId": lease.channel_id,
+                "expectedChannelId": expected_channel,
+                "owner": lease.effective_runtime(),
+                "runtime": lease.effective_runtime(),
+                "state": lease.state,
+                "leaseEpoch": lease.lease_epoch,
+                "expiresAtMs": lease.expires_at_ms,
+                "active": lease.active,
+                "validForRust": lease.can_rust_consume_channel(&expected_channel, lease_now),
+                "blockReason": lease.fail_closed_reason_for_channel(&expected_channel, lease_now),
+            },
+            "presenceConfig": presence_cfg,
         })
     }
 
     /// 返回给 `/kernel/health` 嵌入的紧凑脱敏探针摘要。
     pub fn health_probe(&self) -> Value {
-        let pub_cfg = self.api_state.config.read().to_public();
+        let cfg = self.api_state.config.read().clone();
+        let pub_cfg = cfg.to_public();
         let outbox_depth = self
             .api_state
             .storage
@@ -1345,6 +1939,9 @@ impl AurabotRuntimeState {
         let online = self.ws_online.load(Ordering::Acquire);
         let worker_active = self.ws_worker_active.load(Ordering::Acquire);
         let ws_state = *self.ws_state.read();
+        let lease_now = now_millis();
+        let lease = self.presence_lease.read().clone();
+        let expected_channel = derive_presence_channel_id(&cfg.gateway);
 
         json!({
             "engine": "rust",
@@ -1358,6 +1955,18 @@ impl AurabotRuntimeState {
             "outboxDepth": outbox_depth,
             "allowedGroupsCount": pub_cfg.allow.groups.len(),
             "gateway": pub_cfg.gateway,
+            "presenceLease": {
+                "channelId": lease.channel_id,
+                "expectedChannelId": expected_channel,
+                "owner": lease.effective_runtime(),
+                "runtime": lease.effective_runtime(),
+                "state": lease.state,
+                "leaseEpoch": lease.lease_epoch,
+                "expiresAtMs": lease.expires_at_ms,
+                "active": lease.active,
+                "validForRust": lease.can_rust_consume_channel(&expected_channel, lease_now),
+                "blockReason": lease.fail_closed_reason_for_channel(&expected_channel, lease_now),
+            },
         })
     }
 }
@@ -1409,5 +2018,444 @@ fn current_local_hour() -> u8 {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         (((secs / 3600) + 8) % 24) as u8
+    }
+}
+
+#[cfg(test)]
+mod presence_lease_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_ws_connect_guard_fail_closed_without_valid_rust_lease() {
+        let now = 1_700_000_000_000u64;
+        let cfg = AurabotConfig::from_json_str(
+            &json!({
+                "enabled": true,
+                "gateway": "onebot",
+                "onebot": { "wsUrl": "ws://127.0.0.1:3003/" }
+            })
+            .to_string(),
+        )
+        .expect("parse cfg");
+
+        // 1. 未获取租约 → fail-closed
+        let unacq = PresenceLeaseState::unacquired("onebot:onebot");
+        assert!(!AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg, None, None, &unacq, now
+        ));
+
+        // 2. Core 持有租约 → fail-closed，绝不抢连
+        let core_lease = PresenceLeaseState::held_by_core("onebot:onebot", 3, now + 60_000);
+        assert!(!AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg,
+            None,
+            None,
+            &core_lease,
+            now
+        ));
+
+        // 3. 租约已过期 → fail-closed
+        let expired = PresenceLeaseState::for_rust_connector("onebot:onebot", 2, now);
+        assert!(!AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg, None, None, &expired, now
+        ));
+
+        // 4. 租约通道不匹配 → 严格 fail-closed（防热切换沿用旧通道租约）
+        let wrong_channel =
+            PresenceLeaseState::for_rust_connector("onebot:snowluma", 4, now + 30_000);
+        assert!(!AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg,
+            None,
+            None,
+            &wrong_channel,
+            now
+        ));
+
+        // 5. Rust 持有通道匹配且有效未过期租约 → 允许连接
+        let valid = PresenceLeaseState::for_rust_connector("onebot:onebot", 4, now + 30_000);
+        assert!(AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg, None, None, &valid, now
+        ));
+
+        // 6. 即便持有有效租约，AURABOT_NO_CONNECT=1 仍严格禁止连接
+        assert!(!AurabotRuntimeState::should_auto_connect_ws_with_lease(
+            &cfg,
+            Some("1"),
+            None,
+            &valid,
+            now
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_inbound_frame_blocked_when_core_holds_lease_or_lease_expired() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-presence-lease-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+
+        // P0-01：即便磁盘存在遗留单租约文件，Rust 启动也严禁自行授租
+        let legacy_lease_dir = dir.join("presence");
+        fs::create_dir_all(&legacy_lease_dir).expect("mkdir presence");
+        let future_ms = now_millis() + 120_000;
+        let fake_file_lease = json!({
+            "channelId": "onebot:snowluma",
+            "owner": "rust_connector",
+            "leaseEpoch": 99,
+            "expiresAtMs": future_ms,
+            "active": true
+        });
+        fs::write(
+            legacy_lease_dir.join("lease.json"),
+            fake_file_lease.to_string(),
+        )
+        .expect("write stale single lease file");
+
+        let rt = AurabotRuntimeState::init(&dir);
+        let now = now_millis();
+        assert!(
+            !rt.presence_lease_snapshot().can_rust_consume(now),
+            "Rust startup must never self-grant from local single-lease file"
+        );
+
+        // Core 持有通道租约 → acquire 被拒且入站帧被阻断
+        rt.set_presence_lease(PresenceLeaseState::held_by_core(
+            "onebot:snowluma",
+            5,
+            now + 60_000,
+        ));
+        assert_eq!(
+            rt.acquire_rust_presence_lease("onebot:snowluma", 6, 30_000, now),
+            Err("lease_held_by_core")
+        );
+
+        let sample_frame = json!({
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 10000001u64,
+            "user_id": 10000002u64,
+            "message_id": 9101,
+            "sender": { "user_id": 10000002u64, "nickname": "tester" },
+            "message": [{ "type": "text", "data": { "text": "hello" } }]
+        })
+        .to_string();
+
+        rt.handle_ws_text_frame(&sample_frame).await;
+        assert_eq!(rt.received_today.load(Ordering::Relaxed), 0);
+
+        // 租约过期 → 同样 fail-closed 阻断入站帧
+        rt.set_presence_lease(PresenceLeaseState::for_rust_connector(
+            "onebot:snowluma",
+            7,
+            now.saturating_sub(1_000),
+        ));
+        rt.handle_ws_text_frame(&sample_frame).await;
+        assert_eq!(rt.received_today.load(Ordering::Relaxed), 0);
+
+        // P0-05：status_summary / public_presence_status / health_probe 全部 0 绝对路径泄露
+        let summary = rt.status_summary();
+        let pub_status = rt.public_presence_status();
+        let health = rt.health_probe();
+        let dir_str = dir.display().to_string();
+        assert!(
+            !summary.to_string().contains(&dir_str),
+            "status_summary must contain ZERO absolute local paths"
+        );
+        assert!(
+            !pub_status.to_string().contains(&dir_str),
+            "public_presence_status must contain ZERO absolute local paths"
+        );
+        assert!(
+            !health.to_string().contains(&dir_str),
+            "health_probe must contain ZERO absolute local paths"
+        );
+        assert_eq!(
+            summary.get("configPath").and_then(Value::as_str),
+            Some("aurabot/config.json")
+        );
+        assert_eq!(
+            summary.get("dataDir").and_then(Value::as_str),
+            Some("aurabot")
+        );
+        assert!(summary.get("configPresent").and_then(Value::as_bool).is_some());
+        assert_eq!(
+            summary.pointer("/paths/config").and_then(Value::as_str),
+            Some("aurabot/config.json")
+        );
+        assert_eq!(
+            summary.pointer("/paths/db").and_then(Value::as_str),
+            Some("aurabot/aurabot.db")
+        );
+        assert_eq!(
+            summary
+                .get("presenceLease")
+                .and_then(|v| v.get("blockReason"))
+                .and_then(Value::as_str),
+            Some("lease_expired")
+        );
+        assert_eq!(
+            summary
+                .get("presenceConfig")
+                .and_then(|v| v.get("brand"))
+                .and_then(Value::as_str),
+            Some("presence")
+        );
+
+        // P0-01：非单调递增 epoch 必须被拒（当前 epoch=7，传 7 或 6 均拒）
+        assert_eq!(
+            rt.acquire_rust_presence_lease("onebot:snowluma", 7, 30_000, now),
+            Err("lease_epoch_not_monotonic")
+        );
+        assert_eq!(
+            rt.acquire_rust_presence_lease("onebot:snowluma", 6, 30_000, now),
+            Err("lease_epoch_not_monotonic")
+        );
+
+        // 单调递增获取 → 续期 → 释放（退回 fail-closed）
+        let acquired = rt
+            .acquire_rust_presence_lease("onebot:snowluma", 8, 30_000, now)
+            .expect("acquire monotonic rust lease");
+        assert!(acquired.can_rust_consume_channel("onebot:snowluma", now));
+        let renewed = rt
+            .renew_rust_presence_lease(8, 60_000, now + 5_000)
+            .expect("renew rust lease");
+        assert_eq!(renewed.expires_at_ms, now + 65_000);
+        rt.release_presence_lease();
+        assert!(!rt.presence_lease_snapshot().can_rust_consume(now + 5_000));
+        assert_eq!(rt.public_presence_config().brand, "presence");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_p0_03_owner_group_slash_commands_blocked_zero_disk_writes_while_dm_allowed() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-p0-03-slash-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        let ab_dir = dir.join("aurabot");
+        fs::create_dir_all(&ab_dir).expect("mkdir ab");
+
+        let seed_cfg = json!({
+            "enabled": true,
+            "dryRun": true,
+            "gateway": "onebot",
+            "botQq": "10000001",
+            "ownerQq": "10000002",
+            "allow": { "groups": ["90000001"], "private": ["10000002"] },
+            "persona": { "current": "default" }
+        });
+        fs::write(ab_dir.join("config.json"), seed_cfg.to_string()).expect("write cfg");
+
+        let rt = AurabotRuntimeState::init(&dir);
+
+        // 1. 主人在群聊发送 /off 与 /remember → 必须硬拒且 0 配置修改、0 memories.json 写入
+        for (mid, text) in [(7001i64, "/off"), (7002i64, "/remember 群里越权记忆")] {
+            let grp_ev = json!({
+                "post_type": "message",
+                "message_type": "group",
+                "self_id": 10000001u64,
+                "group_id": 90000001u64,
+                "user_id": 10000002u64,
+                "message_id": mid,
+                "sender": { "user_id": 10000002u64, "nickname": "owner" },
+                "message": [{ "type": "text", "data": { "text": text } }]
+            })
+            .to_string();
+            rt.handle_ws_text_frame(&grp_ev).await;
+        }
+        assert!(
+            rt.api_state.config.read().enabled,
+            "owner group /off must NOT mutate global enabled config"
+        );
+        assert!(
+            !ab_dir.join("memories.json").exists(),
+            "owner group /remember must NOT write memories.json"
+        );
+
+        // 2. 主人私聊发送 /remember 与 /off → 正常放行并落盘
+        for (mid, text) in [(7003i64, "/remember 私聊合法记忆"), (7004i64, "/off")] {
+            let dm_ev = json!({
+                "post_type": "message",
+                "message_type": "private",
+                "self_id": 10000001u64,
+                "user_id": 10000002u64,
+                "message_id": mid,
+                "sender": { "user_id": 10000002u64, "nickname": "owner" },
+                "message": [{ "type": "text", "data": { "text": text } }]
+            })
+            .to_string();
+            rt.handle_ws_text_frame(&dm_ev).await;
+        }
+        assert!(
+            !rt.api_state.config.read().enabled,
+            "owner private /off must mutate enabled config"
+        );
+        let mem_raw = fs::read_to_string(ab_dir.join("memories.json")).expect("memories written");
+        assert!(mem_raw.contains("私聊合法记忆"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_p0_01_core_lease_authority_http_acquire_renew_release_and_conflict() {
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let conflict_mode = Arc::new(AtomicBool::new(false));
+        let conflict_c = conflict_mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/api/presence/leases/acquire",
+                post(move |Json(body): Json<Value>| {
+                    let conflict_c = conflict_c.clone();
+                    async move {
+                        let ch = body
+                            .get("channelId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("onebot:snowluma")
+                            .to_string();
+                        let inst = body
+                            .get("instanceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("inst")
+                            .to_string();
+                        let now = now_millis();
+                        if conflict_c.load(Ordering::Acquire) {
+                            return (
+                                http::StatusCode::CONFLICT,
+                                Json(json!({
+                                    "ok": false,
+                                    "code": "CHANNEL_LEASE_CONFLICT",
+                                    "activeLease": {
+                                        "channelId": ch,
+                                        "state": "active",
+                                        "runtime": "core_direct_ws",
+                                        "instanceId": "core-1",
+                                        "leaseEpoch": 12,
+                                        "expiresAtMs": now + 30_000
+                                    }
+                                })),
+                            );
+                        }
+                        (
+                            http::StatusCode::OK,
+                            Json(json!({
+                                "ok": true,
+                                "leaseEpoch": 11,
+                                "leaseHandle": "mock-handle-001",
+                                "lease": {
+                                    "channelId": ch,
+                                    "state": "active",
+                                    "runtime": "rust_connector",
+                                    "instanceId": inst,
+                                    "configVersion": 1,
+                                    "leaseEpoch": 11,
+                                    "expiresAtMs": now + 30_000
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/presence/leases/renew",
+                post(|Json(body): Json<Value>| async move {
+                    let ch = body
+                        .get("channelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("onebot:snowluma")
+                        .to_string();
+                    let now = now_millis();
+                    (
+                        http::StatusCode::OK,
+                        Json(json!({
+                            "ok": true,
+                            "leaseEpoch": 11,
+                            "lease": {
+                                "channelId": ch,
+                                "state": "active",
+                                "runtime": "rust_connector",
+                                "leaseEpoch": 11,
+                                "expiresAtMs": now + 45_000
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/api/presence/leases/release",
+                post(|| async { (http::StatusCode::OK, Json(json!({ "ok": true, "released": true }))) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock core");
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "as-kernel-core-lease-http-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("mkdir tmp");
+
+        let core_url = format!("http://127.0.0.1:{port}");
+        let rt = AurabotRuntimeState::init_with_core_url(&dir, Some(&core_url));
+
+        // 1. 从 Core 申请租约成功
+        let granted = rt
+            .acquire_lease_from_core("onebot:snowluma", 30_000)
+            .await
+            .expect("core lease acquire");
+        assert_eq!(granted.lease_epoch, 11);
+        assert!(granted.can_rust_consume_channel("onebot:snowluma", now_millis()));
+
+        // 2. 续约成功
+        let renewed = rt
+            .renew_lease_with_core(45_000)
+            .await
+            .expect("core lease renew");
+        assert!(renewed.expires_at_ms > granted.expires_at_ms);
+
+        // 3. 释放成功 → fail-closed
+        rt.release_lease_with_core().await;
+        assert!(!rt.presence_lease_snapshot().can_rust_consume(now_millis()));
+
+        // 4. Core 返回 409 CHANNEL_LEASE_CONFLICT → 同步为 core_direct_ws 且严格拒绝
+        conflict_mode.store(true, Ordering::Release);
+        let conflict_err = rt
+            .acquire_lease_from_core("onebot:snowluma", 30_000)
+            .await
+            .expect_err("expected 409 conflict");
+        assert_eq!(conflict_err, "CHANNEL_LEASE_CONFLICT");
+        assert_eq!(
+            rt.presence_lease_snapshot().effective_runtime(),
+            "core_direct_ws"
+        );
+        assert!(!rt.presence_lease_snapshot().can_rust_consume(now_millis()));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

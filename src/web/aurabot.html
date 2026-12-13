@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="agentsoul-build" content="0.0.0">
-<title>AgentSoul · AuraBot 原生工坊</title>
+<title>AgentSoul · 灵犀 · 原生事件与外联中心</title>
 <link rel="stylesheet" href="/shared/tokens.css">
 <link rel="stylesheet" href="/shared/base.css">
 <link rel="stylesheet" href="/shared/components.css">
@@ -13,31 +13,66 @@
 <div class="as-page">
   <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px">
     <div>
-      <h1 style="margin:0;font-size:22px;font-weight:600">AuraBot 原生工坊</h1>
+      <h1 style="margin:0;font-size:22px;font-weight:600">灵犀 · 原生事件与外联中心</h1>
       <div style="font-size:12.5px;color:var(--text-muted);margin-top:4px">
-        与 Rust 桌面端及 <code>/events</code> 共享同一套统一控制面与单一真相配置通道（<code>/api/aurabot/rust/api/*</code>）
+        灵犀原生事件总控（<code>/api/presence/*</code>）与旧版 AuraBot 兼容工坊视图（<code>/api/aurabot/rust/api/*</code>）双轨并存
       </div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <a class="as-btn as-btn-ghost" href="/events#qq-connect" style="text-decoration:none">QQ / OneBot 一键打通 →</a>
-      <a class="as-btn as-btn-ghost" href="/events" style="text-decoration:none">返回事件中心</a>
+      <a class="as-btn as-btn-ghost" href="/events" style="text-decoration:none">返回灵犀事件中心</a>
     </div>
   </div>
 
-  <div id="abStandaloneMount"></div>
+  <section id="sec-presence-center" style="margin-bottom:18px">
+    <div id="presenceCenterMount"></div>
+  </section>
+
+  <details class="as-card" id="legacyAurabotCompatSection" open>
+    <summary style="cursor:pointer;font-size:13.5px;font-weight:600;color:var(--text-secondary);user-select:none;margin-bottom:12px">
+      旧版 AuraBot 兼容工坊视图
+    </summary>
+    <div id="abStandaloneMount"></div>
+  </details>
 </div>
 
 <script type="module">
 import { initShell } from '/shared/shell.js';
+import { apiGet, apiPost } from '/shared/api.js';
 import { mountAurabotStudio } from '/shared/aurabot-studio.js';
 
 initShell({
   active: 'events',
-  title: 'AuraBot 原生工坊',
-  subtitle: '统一 AuraBot 原生控制面（6 组视图 · 离线模拟 · 脱敏备份）',
+  title: '灵犀 · 原生事件与外联中心',
+  subtitle: '灵犀六态单租约 · 六层协同 · 旧版 AuraBot 兼容工坊',
 });
 
+// 先独立初始化旧版 AuraBot 兼容工坊，再动态加载灵犀模块防连坐（P2-02）
 mountAurabotStudio(document.getElementById('abStandaloneMount'));
+
+async function mountWave8PresenceCenter() {
+  const presenceHost = document.getElementById('presenceCenterMount');
+  if (!presenceHost) return;
+  try {
+    const { mountPresenceCenter } = await import('/shared/presence-studio.js');
+    mountPresenceCenter(presenceHost, {
+      apiGet,
+      apiPost,
+      statusUrl: '/api/presence/status',
+      legacyStatusUrl: '/api/aurabot',
+      wakerUrl: '/api/waker',
+    });
+  } catch (err) {
+    const fallback = document.createElement('div');
+    fallback.className = 'as-card';
+    const empty = document.createElement('div');
+    empty.className = 'as-empty';
+    empty.textContent = '灵犀总控模块暂不可用，已保留下方旧版 AuraBot 兼容工坊：' + String((err && err.message) || err);
+    fallback.appendChild(empty);
+    presenceHost.replaceChildren(fallback);
+  }
+}
+void mountWave8PresenceCenter();
 </script>
 <script src="/notify-client.js" defer></script>
 </body>

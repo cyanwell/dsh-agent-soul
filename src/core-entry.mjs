@@ -115,6 +115,8 @@ import { renderContext, usedTokens } from './organs/context.mjs';
 import { DegradationTracker } from './organs/degradation.mjs';
 // ★ 2026-11-10：Aurabot 只读事件 → core 的唯一事件账（宿主半没有搬，见 src/events/index.mjs 头注释）。
 import { createEventsIngress } from './events/index.mjs';
+import { migrateLegacyAurabotConfig } from './presence/config.mjs';
+import { createChannelLeaseManager } from './presence/lease.mjs';
 // ★ 2026-11-12：会话调度器**只在这里建一次** —— web 的 /api/session 与事件层的投递器
 //   必须共用同一个实例，否则 counts / noHost 各算各的，面板上两个数对不上。
 import { createSessionDispatch } from './organs/session-dispatch.mjs';
@@ -244,6 +246,25 @@ try {
 //   彻底消除 Rust 读 `<dataDir>/aurabot` 而 Node 写 `~/.dsh/plugins-data/aurabot` 导致的重启回档！
 const canonicalAurabotDir = resolveAurabotDataDir(config.dataDir);
 process.env.AURABOT_DATA_DIR = canonicalAurabotDir;
+// Wave 8 P1-11：非只读模式下首启幂等无损迁移旧 AuraBot 配置至 <dataDir>/presence/config.json（绝不修改或删除旧原件）
+if (config.dataDir && !readonlyEnabled()) {
+  try {
+    const mig = migrateLegacyAurabotConfig({
+      dataDir: config.dataDir,
+      legacyConfigPath: path.join(canonicalAurabotDir, 'config.json'),
+    });
+    if (mig && mig.migrated && !config.quiet) {
+      console.log('  [presence] 已幂等无损迁移旧 AuraBot 配置至灵犀规范配置（旧原件已完整保留）');
+    }
+  } catch (error) {
+    if (!config.quiet) console.warn('  [presence] 启动迁移检查异常（不影响运行）：' + String((error && error.message) || error));
+  }
+}
+// Wave 8 P0-01：Core Web API 与 events direct-ws 共享同一单一所有权通道租约管理器
+const presenceLeaseManager = createChannelLeaseManager({
+  dataDir: config.dataDir || null,
+  persist: Boolean(config.dataDir) && !readonlyEnabled(),
+});
 const store = new SessionStore(config.dataDir);
 const kernel = createKernelClient({
   appRoot: config.appRoot || ROOT,
@@ -736,6 +757,7 @@ function buildEventsIngress() {
   return createEventsIngress({
   config,
   env: process.env,
+  presenceLeaseManager,
   // ★★ 2026-11-13（架构收敛）：把控制通道交给 events —— 回复读取要能走 bridge。
   //   useBridgeSessions=false 时它不被使用，但传进去没有副作用。
   control,
@@ -1656,6 +1678,7 @@ async function syncAurabotConfigForQqConnect({ httpUrl = '', wsUrl = '', botQq =
 const server = createServer({
   store, echoStore: getEchoStore, loop, tools, config, bus, sched, persona, autonomy, ledger,
   control, degradation, eventsIngress, getEventsIngress: () => eventsIngress, sessionDispatch, llm, cleanup, echoSentinel, echoLive,
+  presenceLeaseManager,
   managerProofHandler, kernel, indexAutoSync,
   pluginHost, federationMesh, harnessRuntime, dshTurbo,
   ledgerService, hmmTracker, hmmDispatcher, echoKernel, teamHub, cognitiveHub,

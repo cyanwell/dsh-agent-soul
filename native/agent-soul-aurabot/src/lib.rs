@@ -11,6 +11,7 @@
 //! - [`companion`]：磁盘兼容 `StickerLibrary` / `MoodStore` / `DiaryStore` / `MemoryFileStore` 与 OpenAI 兼容生图客户端；
 //! - [`media`]：画作图库、群生图分权冷却、大图防 `ECONNRESET` 发图管线与表情包索引；
 //! - [`persona`]：多节人设读写、规则渲染与社交分身只读工具安全隔离；
+//! - [`presence_bridge`]：灵犀（Presence）编译期零密钥公开配置 DTO、单租约守卫与 Core Outbox 命令封装；
 //! - [`storage`]：`rusqlite` 聊天流水、档案、分时间窗 Token 用量账本与补发队列持久化；
 //! - [`http_api`]：`axum::Router` `/aurabot/api/*` 脱敏控制面与全功能管理路由。
 
@@ -21,6 +22,7 @@ pub mod http_api;
 pub mod media;
 pub mod onebot;
 pub mod persona;
+pub mod presence_bridge;
 pub mod runtime_log;
 pub mod snowluma;
 pub mod storage;

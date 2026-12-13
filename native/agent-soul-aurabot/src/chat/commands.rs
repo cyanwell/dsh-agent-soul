@@ -73,6 +73,46 @@ impl CommandKind {
     pub fn is_owner_only(&self) -> bool {
         !matches!(self, Self::Help | Self::Ping | Self::Mood)
     }
+
+    /// 判定该命令是否会产生宿主持久化状态/配置/记忆副作用（P0-03 社交隔离防提权红线）：
+    /// 凡修改全局配置、切换人格、写入 `memories.json` 或写入 `mutes.json` 的命令，
+    /// 仅允许已验证的 **主人私聊 (`CommandIdentityDomain::OwnerPrivate`)** 执行，群聊一律禁止。
+    pub fn mutates_host_state(&self, arg: &str) -> bool {
+        match self {
+            Self::On
+            | Self::Off
+            | Self::Quiet
+            | Self::Chatty
+            | Self::Normal
+            | Self::Remember
+            | Self::Mute
+            | Self::Unmute => true,
+            Self::Persona => !arg.trim().is_empty(),
+            Self::Help | Self::Status | Self::Reset | Self::Mood | Self::Draw | Self::Gif | Self::Ping => {
+                false
+            }
+        }
+    }
+}
+
+/// 由协议可信字段（`msg.kind` + `is_owner`）派生的不可覆盖斜杠命令身份域。
+/// 群聊（哪怕发送者是主人本人）一律归入 `SocialIsolated`，严禁越权改配置或写本地记忆。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandIdentityDomain {
+    OwnerPrivate,
+    SocialIsolated,
+}
+
+pub fn derive_command_identity_domain(
+    cfg: &AurabotConfig,
+    msg: &ParsedMessage,
+) -> CommandIdentityDomain {
+    if msg.kind == ChatKind::Private && is_owner(cfg, &msg.user_id) {
+        CommandIdentityDomain::OwnerPrivate
+    } else {
+        CommandIdentityDomain::SocialIsolated
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,16 +372,25 @@ pub struct CommandExecContext<'a> {
     pub now_ms: u64,
 }
 
-/// 检查某条命令是否允许当前发送者执行：
-/// - 主人即使在 `cfg.enabled == false` 时也允许执行全部命令（例如 `/on`、`/status`、`/ping`）；
-/// - 非主人仅在 `cfg.enabled == true` 且命令非仅主人权限时允许执行。
+/// 检查某条命令是否允许当前发送者执行（P0-03 严格协议身份域门禁）：
+/// - 首先按协议可信字段派生 [`CommandIdentityDomain`]：凡群聊（哪怕发送者是主人本人）均为 `SocialIsolated`；
+/// - 任何修改全局配置、切换人格、写入 `memories.json` 或持久化静音表的命令，仅允许 `OwnerPrivate`（主人私聊）；
+/// - 主人私聊即使在 `cfg.enabled == false` 时仍允许执行（例如 `/on`、`/status`、`/ping`）；
+/// - 社交域在 `cfg.enabled == false` 时一律拒绝（不再允许群聊离线直通）。
 pub fn can_execute_command(cfg: &AurabotConfig, msg: &ParsedMessage, cmd: &ParsedCommand) -> bool {
-    let owner = is_owner(cfg, &msg.user_id);
-    if owner {
+    let domain = derive_command_identity_domain(cfg, msg);
+    if domain == CommandIdentityDomain::SocialIsolated && cmd.kind.mutates_host_state(&cmd.arg) {
+        return false;
+    }
+    if domain == CommandIdentityDomain::OwnerPrivate {
         return true;
     }
     if !cfg.enabled {
         return false;
+    }
+    let owner = is_owner(cfg, &msg.user_id);
+    if owner {
+        return true;
     }
     !cmd.kind.is_owner_only()
 }
@@ -353,6 +402,19 @@ pub fn execute_command(
     ctx: &CommandExecContext<'_>,
 ) -> CommandOutcome {
     let owner = is_owner(ctx.cfg, &msg.user_id);
+    let domain = derive_command_identity_domain(ctx.cfg, msg);
+    if domain == CommandIdentityDomain::SocialIsolated && cmd.kind.mutates_host_state(&cmd.arg) {
+        return CommandOutcome {
+            allowed: false,
+            reply: if !ctx.cfg.enabled {
+                String::new()
+            } else {
+                "群聊处于社交隔离域，禁止修改全局配置、切换人格或写入本地记忆（请改用主人私聊或本机控制面）"
+                    .to_string()
+            },
+            action: CommandAction::None,
+        };
+    }
     if !can_execute_command(ctx.cfg, msg, cmd) {
         return CommandOutcome {
             allowed: false,
@@ -635,6 +697,109 @@ pub fn execute_command(
                     text: text.to_string(),
                 },
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod social_isolation_tests {
+    use super::*;
+    use crate::chat::inbound::ParsedMessage;
+
+    fn make_msg(kind: ChatKind, user_id: &str, text: &str) -> ParsedMessage {
+        let is_group = kind == ChatKind::Group;
+        ParsedMessage {
+            kind,
+            chat_id: if is_group {
+                "group:90000001".to_string()
+            } else {
+                format!("private:{user_id}")
+            },
+            group_id: if is_group {
+                "90000001".to_string()
+            } else {
+                String::new()
+            },
+            user_id: user_id.to_string(),
+            nickname: "tester".to_string(),
+            card: String::new(),
+            sender_title: String::new(),
+            role: String::new(),
+            text: text.to_string(),
+            message_id: Some(1001),
+            mentions: Vec::new(),
+            at_self: false,
+            at_all: false,
+            at_others: Vec::new(),
+            reply_id: None,
+            timestamp_ms: 1_700_000_000_000,
+            images: Vec::new(),
+            stickers: Vec::new(),
+            records: Vec::new(),
+            forwards: Vec::new(),
+            raw_segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_owner_in_group_cannot_mutate_config_persona_or_memory() {
+        let mut cfg = AurabotConfig::default();
+        cfg.enabled = true;
+        cfg.owner_qq = "10000002".to_string();
+        let mutes = MuteStore::in_memory();
+        let personas = vec!["default".to_string(), "alt".to_string()];
+        let ctx = CommandExecContext {
+            cfg: &cfg,
+            mutes: &mutes,
+            available_personas: &personas,
+            mood_label: None,
+            received_today: 0,
+            sent_today: 0,
+            now_ms: 1_700_000_000_000,
+        };
+
+        for raw in [
+            "/off",
+            "/on",
+            "/persona alt",
+            "/remember 群里偷偷写入记忆",
+            "/quiet",
+            "/chatty",
+            "/normal",
+            "/mute 10",
+        ] {
+            let cmd = parse_command(raw).expect("parse cmd");
+            let grp_msg = make_msg(ChatKind::Group, "10000002", raw);
+            assert_eq!(
+                derive_command_identity_domain(&cfg, &grp_msg),
+                CommandIdentityDomain::SocialIsolated
+            );
+            assert!(!can_execute_command(&cfg, &grp_msg, &cmd), "group must deny {raw}");
+            let out = execute_command(&cmd, &grp_msg, &ctx);
+            assert!(!out.allowed, "group execute must deny {raw}");
+            assert_eq!(out.action, CommandAction::None, "group action must be None for {raw}");
+        }
+
+        // 无副作用只读命令在群聊仍允许主人查询
+        let ping_cmd = parse_command("/ping").expect("parse ping");
+        let grp_ping = make_msg(ChatKind::Group, "10000002", "/ping");
+        assert!(can_execute_command(&cfg, &grp_ping, &ping_cmd));
+        let ping_out = execute_command(&ping_cmd, &grp_ping, &ctx);
+        assert!(ping_out.allowed);
+        assert_eq!(ping_out.action, CommandAction::None);
+
+        // 主人私聊正常放行配置/人格/记忆写入
+        for raw in ["/off", "/persona alt", "/remember 私聊偏好记录"] {
+            let cmd = parse_command(raw).expect("parse dm cmd");
+            let dm_msg = make_msg(ChatKind::Private, "10000002", raw);
+            assert_eq!(
+                derive_command_identity_domain(&cfg, &dm_msg),
+                CommandIdentityDomain::OwnerPrivate
+            );
+            assert!(can_execute_command(&cfg, &dm_msg, &cmd), "owner DM must allow {raw}");
+            let out = execute_command(&cmd, &dm_msg, &ctx);
+            assert!(out.allowed, "owner DM execute must allow {raw}");
+            assert_ne!(out.action, CommandAction::None);
         }
     }
 }

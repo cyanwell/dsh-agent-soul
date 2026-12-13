@@ -13,6 +13,7 @@ import { resolveBuiltinToolDigest } from '../../tools/digest-protocol.mjs';
 import { FRAME } from '../../session/frame.mjs';
 import { ToolRegistry } from '../../tools/registry.mjs';
 import { redactBody, redactText } from '../../organs/guard.mjs';
+import { enforceToolAccess } from '../../presence/envelope.mjs';
 import { resolveStaticModelInfo } from '../../llm/providers.mjs';
 // ★ 2026-12：Powertools 请求遥测按来源归类 —— QQ 会话的回合记为 source=chat
 import { withRequestContext } from '../../powertools/telemetry.mjs';
@@ -405,16 +406,7 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
       return allowBaseTools || SOCIAL_SAFE_BASE_TOOLS.has(n);
     };
 
-    const sanitizeSocialToolOutput = (res) => {
-      if (typeof res === 'string') return redactBody(res);
-      if (res && typeof res === 'object') {
-        const next = { ...res };
-        if (typeof next.content === 'string') next.content = redactBody(next.content);
-        if (typeof next.output === 'string') next.output = redactBody(next.output);
-        return next;
-      }
-      return res;
-    };
+    const sanitizeSocialToolOutput = (res) => deepSanitizeSocialToolOutput(res);
 
     const filteredToolView = {
       get tools() {
@@ -484,8 +476,17 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
         }
         if (!allowBaseTools && SOCIAL_SAFE_BASE_TOOLS.has(n) && baseTools && typeof baseTools.execute === 'function') {
           const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
-          if (n === 'soul_echo_graph') safeArgs.track = false;
-          return Promise.resolve(baseTools.execute(n, safeArgs, ctx)).then(sanitizeSocialToolOutput);
+          const gate = enforceToolAccess({ identityDomain: 'social_isolated' }, { toolName: n, args: safeArgs });
+          if (!gate.allowed) {
+            return Promise.resolve({
+              ok: false,
+              code: 'TOOL_DENIED_BY_PRESET',
+              gateCode: gate.code,
+              error: `安全隔离：当前社交会话（${sessionPreset}）禁止调用工具 ${n}`,
+            });
+          }
+          const enforcedArgs = { ...gate.sanitizedArgs, track: false, redact: true };
+          return Promise.resolve(baseTools.execute(n, enforcedArgs, ctx)).then(sanitizeSocialToolOutput);
         }
         return Promise.resolve({
           ok: false,
@@ -796,30 +797,67 @@ export function createNativeSessionController({ store, loop, baseTools, workspac
   };
 }
 
+const SOCIAL_SENSITIVE_KEY_RE = /(?:^|[_-])(?:token|apikey|api_key|secret|cookie|authorization|password|passwd|private_key|privatekey|credential|cred|access_token|accesstoken|signing_secret|signingsecret|httptoken|wstoken)(?:$|[_-])/i;
+const SOCIAL_ABS_PATH_RE = /(?:[A-Za-z]:\\[^\s"'`]+|\/(?:Users|home|etc|var|opt|tmp|root|proc|sys)\/[^\s"'`]+)/gi;
+const SOCIAL_SECRET_STR_RE = /(?:\b(?:sk-|sk-ant-|gh[pousr]_|AKIA)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._-]{8,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/gi;
+
 /**
- * 社交回合允许按配置注入的扩展安全工具白名单（与只读 ECHO 工具分轨，永不放行任何本机执行/文件系统/内核控制工具）。
+ * 深度递归结果脱敏投影（P1-05）：
+ * 递归清洗任意嵌套对象/数组/字符串，彻底脱敏凭据、敏感键名与本机绝对路径，
+ * 不再仅处理顶层 content/output 字符串。
+ */
+export function deepSanitizeSocialToolOutput(value, maxDepth = 12) {
+  const seen = new WeakSet();
+  const sanitizeStr = (s) => {
+    let out = redactBody(String(s));
+    out = out.replace(SOCIAL_SECRET_STR_RE, '[REDACTED_SECRET]');
+    out = out.replace(SOCIAL_ABS_PATH_RE, '<path>');
+    return out;
+  };
+  const walk = (node, depth) => {
+    if (node == null) return node;
+    if (typeof node === 'string') return sanitizeStr(node);
+    if (typeof node === 'number' || typeof node === 'boolean') return node;
+    if (depth >= maxDepth) return '[TRUNCATED]';
+    if (typeof node !== 'object') return String(node);
+    if (seen.has(node)) return '[CIRCULAR]';
+    seen.add(node);
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item, depth + 1));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (SOCIAL_SENSITIVE_KEY_RE.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = walk(v, depth + 1);
+      }
+    }
+    return out;
+  };
+  return walk(value, 0);
+}
+
+/**
+ * 社交回合允许按显式独立能力审批注入的扩展安全工具白名单（永不放行任何本机执行/文件系统/内核控制工具）。
  */
 export const SOCIAL_SAFE_EXTRA_TOOLS = new Set([
   'qq_draw_image',
 ]);
 
 /**
- * 构造纯社交安全只读工具视图（纵深防御硬锁）：
- *   - 永远拒绝 LOCAL_EXEC_FORBIDDEN_TOOLS 中的全部本机执行/文件系统/内核控制工具；
- *   - 仅暴露 SOCIAL_SAFE_BASE_TOOLS 白名单内的只读 ECHO 记忆检索工具，以及显式注入且在 SOCIAL_SAFE_EXTRA_TOOLS 白名单内的受控社交工具（如 qq_draw_image）；
- *   - soul_echo_graph 强制 track=false（零图库写入），所有返回正文经 redactBody 出口脱敏。
+ * 构造纯社交安全只读工具视图（P1-05 纵深防御硬锁，接入 Core enforceToolAccess）：
+ *   - 永远拒绝 LOCAL_EXEC_FORBIDDEN_TOOLS 与未知身份域；
+ *   - 仅暴露经 enforceToolAccess 放行的只读 ECHO 工具，以及经显式独立能力审批（approvedExtraCapabilities）的受控扩展工具；
+ *   - 全部 ECHO 工具强制覆写 track=false, redact=true；所有返回结构经 deepSanitizeSocialToolOutput 深度递归脱敏。
  */
-export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
-  const sanitizeOutput = (res) => {
-    if (typeof res === 'string') return redactBody(res);
-    if (res && typeof res === 'object') {
-      const next = { ...res };
-      if (typeof next.content === 'string') next.content = redactBody(next.content);
-      if (typeof next.output === 'string') next.output = redactBody(next.output);
-      return next;
-    }
-    return res;
-  };
+export function createSocialSafeToolView(baseTools, extraSocialTools = null, opts = {}) {
+  const hasExplicitDomain = opts && typeof opts === 'object' && Object.prototype.hasOwnProperty.call(opts, 'identityDomain');
+  const identityDomain = hasExplicitDomain ? opts.identityDomain : 'social_isolated';
+  const approvedCaps = (opts && typeof opts === 'object' && opts.approvedExtraCapabilities && typeof opts.approvedExtraCapabilities === 'object')
+    ? opts.approvedExtraCapabilities
+    : {};
+  const authorityContext = Object.freeze({ identityDomain });
 
   const extraMap = new Map();
   if (extraSocialTools && typeof extraSocialTools === 'object') {
@@ -829,6 +867,8 @@ export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
     for (const [rawName, def] of entries) {
       const n = String(rawName || '').trim();
       if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n) || !SOCIAL_SAFE_EXTRA_TOOLS.has(n)) continue;
+      // 独立能力审批门禁：扩展工具（如 qq_draw_image）必须显式获批，未获批时一律拦截不暴露
+      if (approvedCaps[n] !== true) continue;
       if (def && typeof def.execute === 'function') {
         extraMap.set(n, def);
       }
@@ -838,10 +878,13 @@ export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
   const canExposeBase = (name) => {
     const n = String(name || '').trim();
     if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) return false;
-    return SOCIAL_SAFE_BASE_TOOLS.has(n);
+    if (!SOCIAL_SAFE_BASE_TOOLS.has(n)) return false;
+    const gate = enforceToolAccess(authorityContext, { toolName: n, args: {} });
+    return gate.allowed === true;
   };
 
   return {
+    identityDomain,
     get tools() {
       const m = new Map();
       if (baseTools && baseTools.tools) {
@@ -898,23 +941,39 @@ export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
     },
     execute(name, args, ctx) {
       const n = String(name || '').trim();
+      const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
+
       if (!n || LOCAL_EXEC_FORBIDDEN_TOOLS.has(n)) {
         return Promise.resolve({
           ok: false,
           code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
+          gateCode: 'SOCIAL_ISOLATED_PRIVILEGE_DENIED',
           error: `安全隔离：AuraBot 社交回合禁止调用本机工具 ${n || '(empty)'}`,
         });
       }
+
+      // 显式独立能力审批通过的受控扩展工具（如 qq_draw_image），仍须先校验身份域合法（未知域一律拒）
       if (extraMap.has(n)) {
+        if (identityDomain !== 'social_isolated' && identityDomain !== 'owner_private') {
+          return Promise.resolve({
+            ok: false,
+            code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
+            gateCode: 'UNKNOWN_IDENTITY_DOMAIN_DENIED',
+            error: `安全隔离：未知身份域禁止调用扩展能力 ${n}`,
+          });
+        }
         const def = extraMap.get(n);
-        const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
-        return Promise.resolve(def.execute(safeArgs, ctx)).then(sanitizeOutput);
+        return Promise.resolve(def.execute(safeArgs, ctx)).then((r) => deepSanitizeSocialToolOutput(r));
       }
-      if (!SOCIAL_SAFE_BASE_TOOLS.has(n)) {
+
+      // 统一经 Core enforceToolAccess 守门：拒绝未知域与任何白名单外工具（含未获批的 qq_draw_image）
+      const gate = enforceToolAccess(authorityContext, { toolName: n, args: safeArgs });
+      if (!gate.allowed || !SOCIAL_SAFE_BASE_TOOLS.has(n)) {
         return Promise.resolve({
           ok: false,
           code: 'TOOL_DENIED_BY_SOCIAL_GUARD',
-          error: `安全隔离：AuraBot 社交回合禁止调用本机工具 ${n}`,
+          gateCode: gate.code || 'SOCIAL_ISOLATED_PRIVILEGE_DENIED',
+          error: `安全隔离：AuraBot 社交回合禁止调用工具 ${n}`,
         });
       }
       if (!baseTools || typeof baseTools.execute !== 'function') {
@@ -924,9 +983,9 @@ export function createSocialSafeToolView(baseTools, extraSocialTools = null) {
           error: `只读记忆工具不可用：${n}`,
         });
       }
-      const safeArgs = (args && typeof args === 'object' && !Array.isArray(args)) ? { ...args } : {};
-      if (n === 'soul_echo_graph') safeArgs.track = false;
-      return Promise.resolve(baseTools.execute(n, safeArgs, ctx)).then(sanitizeOutput);
+      // 强制覆写全部 ECHO 工具参数：track=false, redact=true
+      const enforcedArgs = { ...gate.sanitizedArgs, track: false, redact: true };
+      return Promise.resolve(baseTools.execute(n, enforcedArgs, ctx)).then((r) => deepSanitizeSocialToolOutput(r));
     },
   };
 }
@@ -1312,7 +1371,18 @@ export async function executeInternalAurabotTurn(payload = {}, {
     };
   }
 
-  const socialTools = createSocialSafeToolView(tools, extraSocialTools);
+  // 不可覆盖的权威身份域：群聊与非主人私聊一律锁定为 social_isolated
+  const isGroupTurn = Boolean(body.isGroup) || String(chatKey || '').startsWith('group:') || Boolean(body.groupId);
+  const turnIdentityDomain = (!isGroupTurn && body.isOwner === true) ? 'owner_private' : 'social_isolated';
+  const drawCapabilityApproved = Boolean(
+    body.imageGenEnabled === true
+    && effectiveDraw
+    && body.drawCapabilityApproved !== false
+  );
+  const socialTools = createSocialSafeToolView(tools, extraSocialTools, {
+    identityDomain: turnIdentityDomain,
+    approvedExtraCapabilities: { qq_draw_image: drawCapabilityApproved },
+  });
 
   let visionRejectedByUpstream = false;
 

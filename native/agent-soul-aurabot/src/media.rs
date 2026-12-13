@@ -195,10 +195,10 @@ impl EncodedTurnImage {
     }
 }
 
-/// 判断目标 IP 是否命中 SSRF 拦截黑名单。
-///
-/// 明确放行 `198.18.0.0/15`（兼容代理 TUN / Clash fake-ip 环境）；
-/// 严格拦截回环、内网、链路本地（含云元数据 `169.254.169.254`）、CGNAT、组播、保留地址及 IPv4-mapped IPv6。
+/// 判断目标 IP 是否命中 SSRF 拦截黑名单（P1-10 严格阻断，零豁免）：
+/// 严格拦截回环、内网、链路本地（含云元数据 `169.254.169.254`）、CGNAT、
+/// `198.18.0.0/15`（基准测试 / fake-IP 段，不再豁免）、组播、保留地址、
+/// IPv4-mapped IPv6、IPv4-compatible IPv6、NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)、6to4 与 Teredo。
 pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ssrf_v4(v4),
@@ -208,18 +208,16 @@ pub fn is_blocked_ssrf_ip(ip: IpAddr) -> bool {
 
 fn is_blocked_ssrf_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    // 明确放行 198.18.0.0/15（兼容本机代理 fake-ip）
-    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
-        return false;
-    }
     o[0] == 0 // 0.0.0.0/8
-        || o[0] == 10 // 10.0.0.0/8
+        || o[0] == 10 // 10.0.0.0/8 private
         || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
         || o[0] == 127 // 127.0.0.0/8 loopback
         || (o[0] == 169 && o[1] == 254) // 169.254.0.0/16 link-local / cloud metadata
         || (o[0] == 172 && (16..=31).contains(&o[1])) // 172.16.0.0/12 private
         || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // 192.0.0.0/24, 192.0.2.0/24
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 6to4 relay
         || (o[0] == 192 && o[1] == 168) // 192.168.0.0/16 private
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmark / fake-ip (P1-10 严禁放行)
         || (o[0] == 198 && o[1] == 51 && o[2] == 100) // 198.51.100.0/24 TEST-NET-2
         || (o[0] == 203 && o[1] == 0 && o[2] == 113) // 203.0.113.0/24 TEST-NET-3
         || o[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
@@ -243,6 +241,42 @@ fn is_blocked_ssrf_v6(v6: Ipv6Addr) -> bool {
             (segs[7] & 0xFF) as u8,
         );
         return is_blocked_ssrf_v4(compat);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 -> 抽取低 32 位 IPv4 校验
+    if segs[0] == 0x0064
+        && segs[1] == 0xFF9B
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        let embedded = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xFF) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xFF) as u8,
+        );
+        return is_blocked_ssrf_v4(embedded);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 -> 一律拦截
+    if segs[0] == 0x0064 && segs[1] == 0xFF9B && segs[2] == 0x0001 {
+        return true;
+    }
+    // 6to4 prefix 2002::/16 -> 抽取内嵌 IPv4 校验
+    if segs[0] == 0x2002 {
+        let embedded = Ipv4Addr::new(
+            (segs[1] >> 8) as u8,
+            (segs[1] & 0xFF) as u8,
+            (segs[2] >> 8) as u8,
+            (segs[2] & 0xFF) as u8,
+        );
+        return is_blocked_ssrf_v4(embedded);
+    }
+    // Teredo 2001:0000::/32 与 Discard-only 100::/64
+    if (segs[0] == 0x2001 && segs[1] == 0x0000)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+    {
+        return true;
     }
     v6.is_loopback()
         || v6.is_unspecified()
@@ -408,10 +442,82 @@ pub async fn read_local_image_strict(path: &Path, max_bytes: usize) -> Result<Ve
     Ok(bytes)
 }
 
-fn has_env_proxy() -> bool {
-    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]
-        .iter()
-        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false))
+/// 解析允许 `get_image.file` 读取本机图片的受控媒体根目录白名单（P1-10）。
+pub fn resolve_allowed_media_roots(explicit_roots: &[PathBuf]) -> Vec<PathBuf> {
+    if !explicit_roots.is_empty() {
+        return explicit_roots.to_vec();
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for env_key in ["AGENT_SOUL_MEDIA_ROOT", "AURABOT_MEDIA_ROOT"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    for env_key in ["AGENT_SOUL_AURABOT_DIR", "AURABOT_DATA_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let base = PathBuf::from(trimmed);
+                for sub in [
+                    "stickers",
+                    "cache",
+                    "generated",
+                    "paintings",
+                    "imagegen",
+                    "media",
+                    "qq-cache",
+                ] {
+                    roots.push(base.join(sub));
+                }
+            }
+        }
+    }
+    roots.push(std::env::temp_dir().join("agent-soul-media"));
+    roots
+}
+
+fn strip_verbatim_disk_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        return Err("安全拦截：规范化路径指向 UNC 网络共享".to_string());
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+        {
+            return Ok(PathBuf::from(rest));
+        }
+        return Err("安全拦截：规范化路径指向非法设备命名空间".to_string());
+    }
+    Ok(path)
+}
+
+/// 严格校验本地图片路径处于允许的受控媒体根目录内（通过 `canonicalize()` 防止 `..` 与符号链接越界）。
+pub fn validate_local_image_within_roots(
+    source: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    let local_path = validate_safe_local_image_source(source)?;
+    if allowed_roots.is_empty() {
+        return Err("安全拦截：未配置受控媒体根目录白名单，拒绝读取本机文件".to_string());
+    }
+    let canonical_target = std::fs::canonicalize(&local_path)
+        .map_err(|e| format!("安全拦截：无法规范化本地媒体路径: {e}"))?;
+
+    for root in allowed_roots {
+        if let Ok(canonical_root) = std::fs::canonicalize(root) {
+            if canonical_target.starts_with(&canonical_root) {
+                return strip_verbatim_disk_prefix(canonical_target);
+            }
+        }
+    }
+    Err("安全拦截：本地媒体路径超出受控媒体根目录白名单（拒绝越界或符号链接逃逸）".to_string())
 }
 
 async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
@@ -429,20 +535,25 @@ async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketA
     match host {
         Host::Ipv4(v4) => {
             if is_blocked_ssrf_ip(IpAddr::V4(v4)) {
-                return Err(format!("SSRF 防护拦截内网/回环 IPv4 地址: {v4}"));
+                return Err(format!("SSRF 防护拦截受限/内网 IPv4 地址: {v4}"));
             }
             Ok(None)
         }
         Host::Ipv6(v6) => {
             if is_blocked_ssrf_ip(IpAddr::V6(v6)) {
-                return Err(format!("SSRF 防护拦截内网/回环 IPv6 地址: {v6}"));
+                return Err(format!("SSRF 防护拦截受限/内网 IPv6 地址: {v6}"));
             }
             Ok(None)
         }
         Host::Domain(domain) => {
             let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty() || lower == "localhost" || lower.ends_with(".localhost") {
-                return Err(format!("SSRF 防护拦截本地主机名: {domain}"));
+            if lower.is_empty()
+                || lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err(format!("SSRF 防护拦截本地/内网主机名: {domain}"));
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
                 .await
@@ -464,10 +575,10 @@ async fn validate_http_url_ssrf(url: &Url) -> Result<Option<(String, Vec<SocketA
     }
 }
 
-/// 安全拉取单张图片原始字节：
+/// 安全拉取单张图片原始字节（P1-10 严格 SSRF + 连接绑定 + 禁用代理绕过）：
 /// - 支持 `base64://...`、`data:image/...;base64,...`；
-/// - 当 `allow_local == true` 时支持本地绝对路径 / `file://`，且强制通过严格图片魔数校验（绝不外泄任意本地文本文件）；
-/// - 对 `http://` / `https://` 采用 `redirect::Policy::none()` 手动逐跳最多 5 跳 + 每跳 DNS/IP SSRF 校验（放行 `198.18.0.0/15` fake-ip）+ 流式字节上限硬拦截 + 严格图片魔数校验。
+/// - 当 `allow_local == true` 时支持本地绝对路径 / `file://`，且强制通过严格图片魔数校验；
+/// - 对 `http://` / `https://` 采用 `redirect::Policy::none()` + `.no_proxy()` + 每跳 DNS/IP 严格分类阻断（含 fake-IP/NAT64/私网/元数据）与 `resolve_to_addrs` 连接绑定。
 pub async fn fetch_image_bytes_guarded(
     source: &str,
     max_bytes: usize,
@@ -505,34 +616,22 @@ pub async fn fetch_image_bytes_guarded(
         return read_local_image_strict(&local_path, limit).await;
     }
 
-    // 3. HTTP(S) 逐跳防 SSRF 下载
+    // 3. HTTP(S) 逐跳防 SSRF 下载（强制 no_proxy + 每跳地址绑定，绝不跳过代理或 fake-IP 校验）
     let fut = async move {
         let mut current_url =
             Url::parse(trimmed).map_err(|e| format!("无效的图片 URL: {e}"))?;
-        let env_proxy = has_env_proxy();
 
         for hop in 0..=MAX_IMAGE_REDIRECT_HOPS {
             let resolved_domain = validate_http_url_ssrf(&current_url).await?;
 
             let mut builder = reqwest::Client::builder()
+                .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(timeout_secs.clamp(1, 8)))
                 .timeout(timeout_dur);
 
-            // 无外部代理且非 fake-ip 时锁定本次 DNS 解析结果，杜绝 DNS rebinding
-            if !env_proxy {
-                if let Some((ref dom, ref addrs)) = resolved_domain {
-                    let has_fake_ip = addrs.iter().any(|a| match a.ip() {
-                        IpAddr::V4(v4) => {
-                            let o = v4.octets();
-                            o[0] == 198 && (o[1] == 18 || o[1] == 19)
-                        }
-                        IpAddr::V6(_) => false,
-                    });
-                    if !has_fake_ip {
-                        builder = builder.resolve_to_addrs(dom, addrs);
-                    }
-                }
+            if let Some((ref dom, ref addrs)) = resolved_domain {
+                builder = builder.resolve_to_addrs(dom, addrs);
             }
 
             let client = builder
@@ -626,9 +725,23 @@ fn looks_like_remote_or_inline_source(s: &str) -> bool {
 }
 
 /// 依次按 `seg.url → seg.file (仅远程/内联，绝不直接读本地文件) → onebot.get_image(seg.file)`（的 `base64/file/url`）解析单张入站图片字节。
+/// `get_image.file` 若指向本机文件，强制校验位于受控媒体根目录白名单内（P1-10）。
 pub async fn resolve_inbound_segment_bytes(
     seg: &InboundMediaSegment,
     onebot: Option<&OneBotClient>,
+    max_bytes: usize,
+    timeout_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let allowed_roots = resolve_allowed_media_roots(&[]);
+    resolve_inbound_segment_bytes_in_roots(seg, onebot, &allowed_roots, max_bytes, timeout_secs)
+        .await
+}
+
+/// 带显式受控媒体根目录白名单的入站图片解析入口（P1-10）。
+pub async fn resolve_inbound_segment_bytes_in_roots(
+    seg: &InboundMediaSegment,
+    onebot: Option<&OneBotClient>,
+    allowed_media_roots: &[PathBuf],
     max_bytes: usize,
     timeout_secs: u64,
 ) -> Result<Vec<u8>, String> {
@@ -660,29 +773,62 @@ pub async fn resolve_inbound_segment_bytes(
         }
     }
 
-    // 3. 回退本地受信 OneBot get_image(seg.file) 的 base64 / file / url（仅此处允许安全校验后的本地文件读取）
+    // 3. 回退本地受信 OneBot get_image(seg.file) 的 base64 / file / url
+    //    P1-10：get_image.file 本地文件必须严格通过 `validate_local_image_within_roots` 受控根目录校验
     if let Some(client) = onebot {
         if !file_trimmed.is_empty() {
             match client.get_image(file_trimmed).await {
                 Ok(data) => {
-                    if let Some(b64) = data.get("base64").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                        let prefixed = if b64.starts_with("base64://") || b64.to_ascii_lowercase().starts_with("data:") {
+                    if let Some(b64) = data
+                        .get("base64")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let prefixed = if b64.starts_with("base64://")
+                            || b64.to_ascii_lowercase().starts_with("data:")
+                        {
                             b64.to_string()
                         } else {
                             format!("base64://{b64}")
                         };
-                        match fetch_image_bytes_guarded(&prefixed, max_bytes, timeout_secs, false).await {
+                        match fetch_image_bytes_guarded(&prefixed, max_bytes, timeout_secs, false)
+                            .await
+                        {
                             Ok(bytes) => return Ok(bytes),
                             Err(e) => errors.push(format!("get_image.base64: {e}")),
                         }
                     }
-                    if let Some(f) = data.get("file").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                        match fetch_image_bytes_guarded(f, max_bytes, timeout_secs, true).await {
-                            Ok(bytes) => return Ok(bytes),
-                            Err(e) => errors.push(format!("get_image.file: {e}")),
+                    if let Some(f) = data
+                        .get("file")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if looks_like_remote_or_inline_source(f) {
+                            match fetch_image_bytes_guarded(f, max_bytes, timeout_secs, false).await
+                            {
+                                Ok(bytes) => return Ok(bytes),
+                                Err(e) => errors.push(format!("get_image.file: {e}")),
+                            }
+                        } else {
+                            match validate_local_image_within_roots(f, allowed_media_roots) {
+                                Ok(canon_path) => {
+                                    match read_local_image_strict(&canon_path, max_bytes).await {
+                                        Ok(bytes) => return Ok(bytes),
+                                        Err(e) => errors.push(format!("get_image.file: {e}")),
+                                    }
+                                }
+                                Err(e) => errors.push(format!("get_image.file: {e}")),
+                            }
                         }
                     }
-                    if let Some(u) = data.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(u) = data
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         match fetch_image_bytes_guarded(u, max_bytes, timeout_secs, false).await {
                             Ok(bytes) => return Ok(bytes),
                             Err(e) => errors.push(format!("get_image.url: {e}")),
@@ -1173,7 +1319,7 @@ mod tests {
 
     #[test]
     fn test_ssrf_ip_rules() {
-        // 必须拦截的内网 / 回环 / 云元数据 / IPv4-mapped IPv6
+        // 必须拦截的内网 / 回环 / 云元数据 / fake-IP (198.18.0.0/15) / IPv4-mapped / NAT64 / 6to4
         for blocked in [
             "127.0.0.1",
             "127.0.0.53",
@@ -1183,6 +1329,8 @@ mod tests {
             "172.16.0.1",
             "100.64.0.1",
             "0.0.0.0",
+            "198.18.0.1",
+            "198.19.255.254",
             "224.0.0.1",
             "::1",
             "::",
@@ -1191,20 +1339,18 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:192.168.1.1",
+            "::ffff:198.18.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(is_blocked_ssrf_ip(ip), "expected SSRF block for {blocked}");
         }
 
-        // 必须放行 198.18.0.0/15 (代理 fake-ip) 及公网 IP
-        for allowed in [
-            "198.18.0.1",
-            "198.19.255.254",
-            "::ffff:198.18.0.1",
-            "8.8.8.8",
-            "114.114.114.114",
-            "2606:4700:4700::1111",
-        ] {
+        // 仅放行真实公网 IP
+        for allowed in ["8.8.8.8", "114.114.114.114", "2606:4700:4700::1111"] {
             let ip: IpAddr = allowed.parse().unwrap();
             assert!(!is_blocked_ssrf_ip(ip), "expected SSRF allow for {allowed}");
         }
@@ -1345,15 +1491,22 @@ mod tests {
     #[tokio::test]
     async fn test_p0_untrusted_seg_file_cannot_read_local_host_png_but_trusted_get_image_can() {
         let tmp = std::env::temp_dir().join(format!("as-media-p0-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let host_png = tmp.join("private_host.png");
+        let allowed_root = tmp.join("allowed-media");
+        let outside_dir = tmp.join("outside-host");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let allowed_png = allowed_root.join("qq_cache_ok.png");
+        let outside_png = outside_dir.join("private_host.png");
         let expected_png = sample_png();
-        std::fs::write(&host_png, &expected_png).unwrap();
-        let host_path_str = host_png.to_string_lossy().to_string();
-        let host_file_url = path_to_file_url(&host_png);
+        std::fs::write(&allowed_png, &expected_png).unwrap();
+        std::fs::write(&outside_png, &expected_png).unwrap();
+        let allowed_path_str = allowed_png.to_string_lossy().to_string();
+        let outside_path_str = outside_png.to_string_lossy().to_string();
+        let host_file_url = path_to_file_url(&allowed_png);
 
         // 1. 不可信入站 seg.file 传入宿主机真实存在的 PNG 绝对路径或 file:/// URL：必须被拒绝！
-        for untrusted in [&host_path_str, &host_file_url] {
+        for untrusted in [&allowed_path_str, &outside_path_str, &host_file_url] {
             let seg = InboundMediaSegment {
                 seg_type: "image".into(),
                 file: untrusted.clone(),
@@ -1362,17 +1515,24 @@ mod tests {
                 sub_type: Some(0),
                 emoji_id: None,
             };
-            let res = resolve_inbound_segment_bytes(&seg, None, MAX_SINGLE_IMAGE_BYTES, 5).await;
+            let res = resolve_inbound_segment_bytes_in_roots(
+                &seg,
+                None,
+                &[allowed_root.clone()],
+                MAX_SINGLE_IMAGE_BYTES,
+                5,
+            )
+            .await;
             assert!(
                 res.is_err(),
                 "untrusted seg.file must NEVER read host local file: {untrusted}"
             );
         }
 
-        // 2. 通过本地受信 OneBot get_image 返回的 data.file 本地合法 PNG：必须正常通过！
+        // 2. 通过本地受信 OneBot get_image 返回位于受控根目录内的本地合法 PNG：必须正常通过！
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let srv_path = host_path_str.clone();
+        let srv_path = allowed_path_str.clone();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
@@ -1402,16 +1562,106 @@ mod tests {
             sub_type: Some(0),
             emoji_id: None,
         };
-        let bytes = resolve_inbound_segment_bytes(
+        let bytes = resolve_inbound_segment_bytes_in_roots(
             &seg_via_onebot,
             Some(&client),
+            &[allowed_root.clone()],
             MAX_SINGLE_IMAGE_BYTES,
             5,
         )
         .await
-        .expect("trusted onebot.get_image returning local PNG should succeed");
+        .expect("trusted onebot.get_image returning PNG inside allowed media root should succeed");
         assert_eq!(bytes, expected_png);
         server.await.unwrap();
+
+        // 3. P1-10：get_image.file 返回受控根目录之外的宿主机 PNG，必须被根目录白名单硬拦截！
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv_outside = outside_path_str.clone();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = serde_json::json!({
+                "status": "ok",
+                "retcode": 0,
+                "data": { "file": srv_outside }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client2 = OneBotClient::new(format!("http://{addr2}"), "", "", "");
+        let err_outside = resolve_inbound_segment_bytes_in_roots(
+            &seg_via_onebot,
+            Some(&client2),
+            &[allowed_root.clone()],
+            MAX_SINGLE_IMAGE_BYTES,
+            5,
+        )
+        .await
+        .expect_err("get_image.file outside allowed media root MUST be rejected");
+        assert!(err_outside.contains("受控媒体根目录"));
+        server2.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_p1_10_ssrf_blocks_fake_ip_nat64_internal_hosts_and_root_traversal() {
+        for blocked_url in [
+            "http://198.18.0.1/fake-ip.png",
+            "https://198.19.12.34:443/a.png",
+            "http://[64:ff9b::127.0.0.1]/nat64.png",
+            "http://[64:ff9b::169.254.169.254]/meta",
+            "http://[2002:7f00:0001::1]/6to4.png",
+            "http://localhost/local.png",
+            "http://metadata.internal/latest",
+        ] {
+            let err = fetch_image_bytes_guarded(blocked_url, 1024, 3, false)
+                .await
+                .expect_err(&format!("expected SSRF block for {blocked_url}"));
+            assert!(
+                err.contains("SSRF"),
+                "expected SSRF error for {blocked_url}, got: {err}"
+            );
+        }
+
+        // 重定向 Location 跳转至 fake-IP / 元数据 / 内网 IPv6 时每一跳必须被 validate_http_url_ssrf 拦截
+        let base_url = Url::parse("https://cdn.example.com/img/1.png").unwrap();
+        for redir_loc in [
+            "http://198.18.0.1/internal.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/loopback.png",
+            "http://[64:ff9b::10.0.0.1]/nat64-priv.png",
+        ] {
+            let next_url = base_url.join(redir_loc).unwrap();
+            let err = validate_http_url_ssrf(&next_url)
+                .await
+                .expect_err(&format!("redirect target must be blocked: {redir_loc}"));
+            assert!(err.contains("SSRF"));
+        }
+
+        // validate_local_image_within_roots：拒绝空根目录、越界路径与 `..` 遍历
+        let tmp = std::env::temp_dir().join(format!("as-media-root-{}", uuid::Uuid::new_v4()));
+        let root = tmp.join("root");
+        let sibling = tmp.join("sibling");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let ok_file = root.join("ok.png");
+        let esc_file = sibling.join("esc.png");
+        std::fs::write(&ok_file, sample_png()).unwrap();
+        std::fs::write(&esc_file, sample_png()).unwrap();
+
+        assert!(validate_local_image_within_roots(&ok_file.to_string_lossy(), &[]).is_err());
+        assert!(validate_local_image_within_roots(&esc_file.to_string_lossy(), &[root.clone()]).is_err());
+        let trav = format!("{}\\..\\sibling\\esc.png", root.to_string_lossy());
+        assert!(validate_local_image_within_roots(&trav, &[root.clone()]).is_err());
+        assert!(validate_local_image_within_roots(&ok_file.to_string_lossy(), &[root.clone()]).is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
